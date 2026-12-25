@@ -1024,7 +1024,7 @@ const DEMO_DEFS = [
   { id: "order_policy", label: "Order Policy", path: "demos/order_policy.wasm", desc: "766 B raw / 459 B gzip order-import policy compiled to standalone WASM." },
   { id: "lens", label: "Lens", path: "demos/lens/index.html", isFrame: true, desc: "Offline JSONL log inspector running Slime WASM in a Web Worker." },
   { id: "apex_vela", label: "Apex Vela", path: "demos/apex_vela.html", isFrame: true, desc: "3D single-seater WebGPU racing game compiled from Slime (< 0.5 MB WASM)." },
-  { id: "studio", label: "Studio Cartridge", isSlot: true, desc: "Reserved v0.4 slot for the upcoming Slime Studio Cartridge build." },
+  { id: "studio", label: "Studio Cartridge", path: "demos/studio.html", isFrame: true, desc: "Multi-target v0.4 flagship cartridge: 8-voice @no_alloc synth, SDF scene, undo/scrub tape, and WebGPU shader in one locked offline HTML bundle." },
 ];
 
 function renderDemosPanel() {
@@ -1043,15 +1043,6 @@ function renderDemosPanel() {
   panel.append(bar);
 
   const def = DEMO_DEFS.find((d) => d.id === activeDemoId) || DEMO_DEFS[0];
-  if (def.isSlot) {
-    const slot = el("div", "card slot-card");
-    slot.append(
-      el("h3", "card-title", "Slime Studio Cartridge (v0.4 reserved slot)"),
-      el("p", "empty-state", "Ready to mount the v0.4 multi-host cartridge bundle under site/demos/studio/ once Ticket 10 lands.")
-    );
-    panel.append(slot);
-    return;
-  }
 
   const card = el("div", "card");
   const head = el("div", "card-head");

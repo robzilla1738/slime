@@ -459,6 +459,141 @@ fn vendored_versions_are_checked_on_every_edge_even_after_diamond_unification() 
 }
 
 #[test]
+fn multi_target_lockfile_allows_both_targets_when_independent_and_rejects_mismatch() {
+    let ws = temp_ws("multi_target_lock");
+    write_file(
+        &ws.join("shared/slime.toml"),
+        "[package]\nname = \"shared\"\nversion = \"0.4.0\"\n",
+    );
+    write_file(
+        &ws.join("shared/src/lib.slime"),
+        "pub fn add_one(x: i32) -> i32 { x + 1 }\n",
+    );
+
+    let native_pkg = compile_package(
+        &ws.join("shared"),
+        &CompilePkgOptions {
+            target: TargetKind::Native,
+            profile: BuildProfile::Release,
+            locked: false,
+            offline: true,
+        },
+    )
+    .expect("compile native shared");
+    assert_eq!(native_pkg.lockfile.targets, vec![TargetKind::Native, TargetKind::Web]);
+    let toml = native_pkg.lockfile.to_toml();
+    assert!(toml.contains("targets = [\"native\", \"web\"]"), "unexpected lockfile:\n{toml}");
+    assert_eq!(Lockfile::parse(&toml).expect("reparse multi-target lock"), native_pkg.lockfile);
+    native_pkg.lockfile.save(&ws.join("shared/slime.lock")).expect("save lock");
+
+    // Same committed lockfile passes --locked --offline on BOTH Native and Web.
+    for target in [TargetKind::Native, TargetKind::Web] {
+        compile_package(
+            &ws.join("shared"),
+            &CompilePkgOptions {
+                target,
+                profile: BuildProfile::Release,
+                locked: true,
+                offline: true,
+            },
+        )
+        .unwrap_or_else(|e| panic!("expected locked {target:?} build to pass: {e:?}"));
+    }
+
+    // Legacy single-target lockfile passes for its target and rejects the other with E0221.
+    let legacy_native = Lockfile {
+        targets: vec![TargetKind::Native],
+        ..native_pkg.lockfile.clone()
+    };
+    let legacy_toml = legacy_native.to_toml();
+    assert!(legacy_toml.contains("target = \"native\""), "unexpected legacy lock:\n{legacy_toml}");
+    legacy_native.save(&ws.join("shared/slime.lock")).expect("save legacy lock");
+    assert!(compile_package(
+        &ws.join("shared"),
+        &CompilePkgOptions {
+            target: TargetKind::Native,
+            profile: BuildProfile::Release,
+            locked: true,
+            offline: true,
+        },
+    )
+    .is_ok());
+    let mismatch = compile_package(
+        &ws.join("shared"),
+        &CompilePkgOptions {
+            target: TargetKind::Web,
+            profile: BuildProfile::Release,
+            locked: true,
+            offline: true,
+        },
+    )
+    .expect_err("legacy native-only lock must reject web");
+    assert_eq!(mismatch[0].code.as_ref().map(|c| c.0), Some("E0221"));
+    assert!(mismatch[0].message.contains("lockfile target mismatch"));
+
+    // Narrowing package.targets invalidates a multi-target lockfile.
+    native_pkg.lockfile.save(&ws.join("shared/slime.lock")).expect("restore multi lock");
+    write_file(
+        &ws.join("shared/slime.toml"),
+        "[package]\nname = \"shared\"\nversion = \"0.4.0\"\ntargets = [\"native\"]\n",
+    );
+    let narrowed = compile_package(
+        &ws.join("shared"),
+        &CompilePkgOptions {
+            target: TargetKind::Native,
+            profile: BuildProfile::Release,
+            locked: true,
+            offline: true,
+        },
+    )
+    .expect_err("narrowed targets must fail against multi-target lock");
+    assert_eq!(narrowed[0].code.as_ref().map(|c| c.0), Some("E0221"));
+
+    // Target-specific dependencies emit single-target lockfiles.
+    write_file(
+        &ws.join("dep/slime.toml"),
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(&ws.join("dep/src/lib.slime"), "pub fn v() -> i32 { 7 }\n");
+    write_file(
+        &ws.join("scoped/slime.toml"),
+        "[package]\nname = \"scoped\"\nversion = \"0.1.0\"\n[target.web.dependencies]\ndep = \"../dep\"\n",
+    );
+    write_file(&ws.join("scoped/src/lib.slime"), "pub fn f() -> i32 { 1 }\n");
+    let scoped_native = compile_package(
+        &ws.join("scoped"),
+        &CompilePkgOptions {
+            target: TargetKind::Native,
+            profile: BuildProfile::Release,
+            locked: false,
+            offline: true,
+        },
+    )
+    .expect("compile scoped native");
+    assert_eq!(scoped_native.lockfile.targets, vec![TargetKind::Native]);
+    scoped_native.lockfile.save(&ws.join("scoped/slime.lock")).expect("save scoped lock");
+    let scoped_err = compile_package(
+        &ws.join("scoped"),
+        &CompilePkgOptions {
+            target: TargetKind::Web,
+            profile: BuildProfile::Release,
+            locked: true,
+            offline: true,
+        },
+    )
+    .expect_err("target-specific native lock must reject web");
+    assert_eq!(scoped_err[0].code.as_ref().map(|c| c.0), Some("E0221"));
+
+    // Parser rejects ambiguous or malformed target declarations.
+    let base = "lock_version = 1\ntoolchain = \"slime-0.3.0\"\n";
+    assert!(Lockfile::parse(&format!("{base}target = \"native\"\ntargets = [\"native\"]\n")).is_err());
+    assert!(Lockfile::parse(&format!("{base}targets = []\n")).is_err());
+    assert!(Lockfile::parse(&format!("{base}targets = [\"web\", \"web\"]\n")).is_err());
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
 fn package_entry_must_be_in_the_locked_source_set() {
     let ws = temp_ws("locked_entry");
     let root = ws.join("app");

@@ -6,8 +6,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 STUDIO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_ROOT="$(cd "$STUDIO_DIR/../.." && pwd)"
 SLIME="${SLIME:-$REPO_ROOT/target/release/slime}"
-OUT="$SCRIPT_DIR/dist"
-STAGE="$SCRIPT_DIR/build"
+OUT="${OUT_DIR:-$SCRIPT_DIR/dist}"
+STAGE="${STAGE_DIR:-$SCRIPT_DIR/build}"
 
 if [[ ! -x "$SLIME" ]]; then
   echo "error: slime binary not found at $SLIME (run cargo build --release --bin slime)" >&2
@@ -16,19 +16,10 @@ fi
 
 rm -rf "$OUT" "$STAGE"
 mkdir -p "$OUT" "$STAGE/web" "$STAGE/worklet"
-cp -R "$STUDIO_DIR/core" "$STAGE/core"
 
-echo "=== [Web] Building Slime Studio core (web + web-worklet + simd128) ==="
-# Stage a copy because slime.lock binds a single target ("native" vs "web") — see E0221 dogfood note.
-"$SLIME" build "$STAGE/core" --lib --target web --release --offline --simd128 --out "$STAGE/web"
-"$SLIME" build "$STAGE/core" --lib --target web-worklet --release --offline --simd128 --locked --emit-shaders --out "$STAGE/worklet"
-EXPECTED_SHA="$(awk -F'"' '/^sha256 = /{print $2}' "$STUDIO_DIR/core/slime.lock")"
-ACTUAL_SHA="$(awk -F'"' '/^sha256 = /{print $2}' "$STAGE/core/slime.lock")"
-if [[ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]]; then
-  echo "error: web build package sha256 ($ACTUAL_SHA) != committed slime.lock ($EXPECTED_SHA)" >&2
-  exit 1
-fi
-echo "  package sha256 verified against core/slime.lock: $ACTUAL_SHA"
+echo "=== [Web] Building Slime Studio core (web + web-worklet + simd128, locked) ==="
+"$SLIME" build "$STUDIO_DIR/core" --lib --target web --release --locked --offline --simd128 --out "$STAGE/web"
+"$SLIME" build "$STUDIO_DIR/core" --lib --target web-worklet --release --locked --offline --simd128 --emit-shaders --out "$STAGE/worklet"
 
 echo "=== [Web] Verifying 0 B unassigned byte ledger ==="
 "$SLIME" size "$STAGE/web/slime_studio_core.wasm" --why --source "$STUDIO_DIR/core/src/main.slime" --target web --json > "$STAGE/web_why.json"

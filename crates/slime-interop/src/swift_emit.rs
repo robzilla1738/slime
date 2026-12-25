@@ -279,53 +279,15 @@ pub fn emit_swift_wrapper(
     }
 
     // Structs.
-    for s in &module.structs {
+    for (s_idx, s) in module.structs.iter().enumerate() {
         if let Some(doc) = &s.doc {
             let _ = writeln!(out, "/// {}", doc.replace('\n', " "));
         }
-        let _ = writeln!(out, "public struct {}: Equatable, Sendable {{", s.name);
-        for f in &s.fields {
-            if let Some(doc) = &f.doc {
-                let _ = writeln!(out, "    /// {}", doc.replace('\n', " "));
-            }
-            let _ = writeln!(out, "    public var {}: {}", sw_ident(&f.name), swift_type_name(module, &f.ty));
+        if struct_is_inline_c_backed(module, crate::abi::StructId(s_idx)) {
+            emit_inline_c_struct(module, cmod, s, &mut out);
+        } else {
+            emit_swift_owned_struct(module, cmod, s, &mut out);
         }
-        let init_params: Vec<String> = s
-            .fields
-            .iter()
-            .map(|f| format!("{}: {}", sw_ident(&f.name), swift_type_name(module, &f.ty)))
-            .collect();
-        let _ = writeln!(out, "    public init({}) {{", init_params.join(", "));
-        for f in &s.fields {
-            let fnm = sw_ident(&f.name);
-            let _ = writeln!(out, "        self.{fnm} = {fnm}");
-        }
-        let _ = writeln!(out, "    }}");
-        let _ = writeln!(out, "    internal init(cValue: {cmod}.{}) {{", s.name);
-        for f in &s.fields {
-            let fnm = sw_ident(&f.name);
-            let expr = from_c_field_expr(module, cmod, &f.ty, &format!("cValue.{}", f.name));
-            let _ = writeln!(out, "        self.{fnm} = {expr}");
-        }
-        let _ = writeln!(out, "    }}");
-        let _ = writeln!(out, "    internal var cValue: {cmod}.{} {{", s.name);
-        let _ = writeln!(out, "        var out = {cmod}.{}()", s.name);
-        for f in &s.fields {
-            let fnm = sw_ident(&f.name);
-            if let AbiType::Array(elem, len) = &f.ty {
-                let _ = writeln!(out, "        precondition(self.{fnm}.count == {len}, \"expected {len} elements\")");
-                let _ = writeln!(out, "        withUnsafeMutableBytes(of: &out.{}) {{ dst in", f.name);
-                let c_elem = c_swift_type(module, cmod, elem);
-                let _ = writeln!(out, "            let typed = dst.bindMemory(to: {c_elem}.self)");
-                let _ = writeln!(out, "            for _i in 0..<{len} {{ typed[_i] = {} }}", to_c_expr(module, cmod, elem, &format!("self.{fnm}[_i]")));
-                let _ = writeln!(out, "        }}");
-            } else {
-                let _ = writeln!(out, "        out.{} = {}", f.name, to_c_expr(module, cmod, &f.ty, &format!("self.{fnm}")));
-            }
-        }
-        let _ = writeln!(out, "        return out");
-        let _ = writeln!(out, "    }}");
-        let _ = writeln!(out, "}}");
         let _ = writeln!(out);
     }
 
@@ -419,20 +381,17 @@ pub fn emit_swift_wrapper(
                     let sname = format!("{cmod}.Slime{}", module.mangle_type_name(&p.ty));
                     let buf = format!("_buf_{i}");
                     let c_elem = c_swift_type(module, cmod, elem);
+                    let is_inline_struct = matches!(elem.as_ref(), AbiType::Struct(id) if struct_is_inline_c_backed(module, *id));
                     if type_is_swift_c_direct(module, elem) {
-                        if *mutable {
-                            nested_closures.push((
-                                None,
-                                format!("{pname}.withUnsafeMutableBufferPointer {{ {buf} in"),
-                            ));
-                            call_args.push(format!("{sname}(ptr: {buf}.baseAddress, len: {buf}.count)"));
-                        } else {
-                            nested_closures.push((
-                                None,
-                                format!("{pname}.withUnsafeBufferPointer {{ {buf} in"),
-                            ));
-                            call_args.push(format!("{sname}(ptr: {buf}.baseAddress, len: {buf}.count)"));
-                        }
+                        let method = if *mutable { "withUnsafeMutableBufferPointer" } else { "withUnsafeBufferPointer" };
+                        nested_closures.push((None, format!("{pname}.{method} {{ {buf} in")));
+                        call_args.push(format!("{sname}(ptr: {buf}.baseAddress, len: {buf}.count)"));
+                    } else if is_inline_struct {
+                        let raw_buf = format!("_raw_buf_{i}");
+                        let method = if *mutable { "withUnsafeMutableBufferPointer" } else { "withUnsafeBufferPointer" };
+                        nested_closures.push((None, format!("{pname}.{method} {{ {raw_buf} in")));
+                        nested_closures.push((None, format!("{raw_buf}.withMemoryRebound(to: {c_elem}.self) {{ {buf} in")));
+                        call_args.push(format!("{sname}(ptr: {buf}.baseAddress, len: {buf}.count)"));
                     } else {
                         let tmp = format!("_tmp_{i}");
                         let to_e = to_c_expr(module, cmod, elem, "$0");
@@ -469,9 +428,13 @@ pub fn emit_swift_wrapper(
                         call_args.push(format!("&_arg_{i}"));
                     }
                     Passing::MutRef => {
-                        let _ = writeln!(out, "    var _arg_{i} = {}", to_c_expr(module, cmod, ty, &pname));
-                        call_args.push(format!("&_arg_{i}"));
-                        postlude.push(format!("{pname} = {}", from_c_expr(module, cmod, ty, &format!("_arg_{i}"))));
+                        if matches!(ty, AbiType::Struct(id) if struct_is_inline_c_backed(module, *id)) {
+                            call_args.push(format!("&{pname}.raw"));
+                        } else {
+                            let _ = writeln!(out, "    var _arg_{i} = {}", to_c_expr(module, cmod, ty, &pname));
+                            call_args.push(format!("&_arg_{i}"));
+                            postlude.push(format!("{pname} = {}", from_c_expr(module, cmod, ty, &format!("_arg_{i}"))));
+                        }
                     }
                     _ => call_args.push(to_c_expr(module, cmod, ty, &pname)),
                 },
@@ -806,14 +769,39 @@ fn emit_metal_helpers(mod_pascal: &str, shaders: &SwiftShaderInfo, out: &mut Str
         let _ = writeln!(out, "        desc.colorAttachments[0].pixelFormat = colorPixelFormat");
         if shaders.vertex_columns.iter().any(|c| c.active && c.location.is_some()) {
             let _ = writeln!(out, "        let vd = MTLVertexDescriptor()");
-            for (buf_idx, c) in shaders.vertex_columns.iter().filter(|c| c.active && c.location.is_some()).enumerate() {
+            // Metal shares buffer slots across vertex stage resources and vertex attributes;
+            // slot 30 is reserved by Naga for runtime-sized array lengths.
+            let _ = writeln!(
+                out,
+                "        let reservedBuffers = Set(metalBindings.filter {{ $0.entry == vertexEntry && $0.namespace == \"buffer\" }}.map {{ $0.slot }})"
+            );
+            let _ = writeln!(out, "        var nextBuffer = 0");
+            let _ = writeln!(out, "        func nextVertexSlot() -> Int {{");
+            let _ = writeln!(
+                out,
+                "            while reservedBuffers.contains(nextBuffer) || nextBuffer == 30 {{ nextBuffer += 1 }}"
+            );
+            let _ = writeln!(
+                out,
+                "            precondition(nextBuffer < 30, \"Metal vertex buffer slots exhausted\")"
+            );
+            let _ = writeln!(out, "            defer {{ nextBuffer += 1 }}");
+            let _ = writeln!(out, "            return nextBuffer");
+            let _ = writeln!(out, "        }}");
+            for (i, c) in shaders
+                .vertex_columns
+                .iter()
+                .filter(|c| c.active && c.location.is_some())
+                .enumerate()
+            {
                 let loc = c.location.unwrap_or(0);
                 let mtl_fmt = mtl_vertex_format(c.format.as_deref().unwrap_or(""));
+                let _ = writeln!(out, "        let _slot_{i} = nextVertexSlot()");
                 let _ = writeln!(out, "        vd.attributes[{loc}].format = {mtl_fmt}");
                 let _ = writeln!(out, "        vd.attributes[{loc}].offset = 0");
-                let _ = writeln!(out, "        vd.attributes[{loc}].bufferIndex = {buf_idx}");
-                let _ = writeln!(out, "        vd.layouts[{buf_idx}].stride = {}", c.stride_bytes);
-                let _ = writeln!(out, "        vd.layouts[{buf_idx}].stepFunction = .perInstance");
+                let _ = writeln!(out, "        vd.attributes[{loc}].bufferIndex = _slot_{i}");
+                let _ = writeln!(out, "        vd.layouts[_slot_{i}].stride = {}", c.stride_bytes);
+                let _ = writeln!(out, "        vd.layouts[_slot_{i}].stepFunction = .perInstance");
             }
             let _ = writeln!(out, "        desc.vertexDescriptor = vd");
         }
@@ -856,6 +844,221 @@ fn mtl_vertex_format(fmt: &str) -> &'static str {
         "sint32x4" => ".int4",
         _ => ".invalid",
     }
+}
+
+fn struct_is_inline_c_backed(module: &ExportModule, id: crate::abi::StructId) -> bool {
+    let mut visiting = BTreeSet::new();
+    type_is_inline_c_backed(module, &AbiType::Struct(id), &mut visiting)
+}
+
+fn type_is_inline_c_backed(
+    module: &ExportModule,
+    ty: &AbiType,
+    visiting: &mut BTreeSet<usize>,
+) -> bool {
+    match ty {
+        AbiType::Void
+        | AbiType::Bool
+        | AbiType::I8
+        | AbiType::U8
+        | AbiType::I16
+        | AbiType::U16
+        | AbiType::I32
+        | AbiType::U32
+        | AbiType::I64
+        | AbiType::U64
+        | AbiType::Isize
+        | AbiType::Usize
+        | AbiType::F32
+        | AbiType::F64
+        | AbiType::Vec2
+        | AbiType::Vec3
+        | AbiType::Vec4
+        | AbiType::Mat4 => true,
+        AbiType::Str | AbiType::Slice { .. } | AbiType::Handle(_) => false,
+        AbiType::Array(elem, _) | AbiType::Option(elem) => {
+            type_is_inline_c_backed(module, elem, visiting)
+        }
+        AbiType::Tuple(elems) => elems
+            .iter()
+            .all(|e| type_is_inline_c_backed(module, e, visiting)),
+        AbiType::Result { ok, err } => {
+            type_is_inline_c_backed(module, ok, visiting)
+                && type_is_inline_c_backed(module, err, visiting)
+        }
+        AbiType::Enum(id) => module.enums[id.0].variants.iter().all(|v| {
+            v.payload
+                .as_ref()
+                .map_or(true, |p| type_is_inline_c_backed(module, p, visiting))
+        }),
+        AbiType::Struct(id) => {
+            if !visiting.insert(id.0) {
+                return true;
+            }
+            let ok = module.structs[id.0]
+                .fields
+                .iter()
+                .all(|f| type_is_inline_c_backed(module, &f.ty, visiting));
+            visiting.remove(&id.0);
+            ok
+        }
+    }
+}
+
+fn emit_inline_c_struct(
+    module: &ExportModule,
+    cmod: &str,
+    s: &crate::abi::AbiStruct,
+    out: &mut String,
+) {
+    // Pure value structs store the C struct inline as their sole property so `inout` calls,
+    // `init(cValue:)`, `cValue`, and slice `withMemoryRebound` incur zero heap allocations
+    // and zero copies even when fields hold fixed-size C arrays like `[Voice; 8]`.
+    let _ = writeln!(out, "public struct {}: Equatable, Sendable {{", s.name);
+    let _ = writeln!(out, "    internal var raw: {cmod}.{}", s.name);
+    for f in &s.fields {
+        if let Some(doc) = &f.doc {
+            let _ = writeln!(out, "    /// {}", doc.replace('\n', " "));
+        }
+        let fnm = sw_ident(&f.name);
+        let sw_ty = swift_type_name(module, &f.ty);
+        let _ = writeln!(out, "    public var {fnm}: {sw_ty} {{");
+        if let AbiType::Array(elem, len) = &f.ty {
+            let c_elem = c_swift_type(module, cmod, elem);
+            let _ = writeln!(out, "        get {{");
+            let _ = writeln!(out, "            var _c = raw");
+            let _ = writeln!(out, "            return withUnsafeBytes(of: &_c.{}) {{ _s in", f.name);
+            let _ = writeln!(out, "                let _t = _s.bindMemory(to: {c_elem}.self)");
+            let _ = writeln!(
+                out,
+                "                return (0..<{len}).map {{ {} }}",
+                from_c_expr(module, cmod, elem, "_t[$0]")
+            );
+            let _ = writeln!(out, "            }}");
+            let _ = writeln!(out, "        }}");
+            let _ = writeln!(out, "        set {{");
+            let _ = writeln!(out, "            precondition(newValue.count == {len}, \"expected {len} elements\")");
+            let _ = writeln!(out, "            withUnsafeMutableBytes(of: &raw.{}) {{ _dst in", f.name);
+            let _ = writeln!(out, "                let _typed = _dst.bindMemory(to: {c_elem}.self)");
+            let _ = writeln!(
+                out,
+                "                for _i in 0..<{len} {{ _typed[_i] = {} }}",
+                to_c_expr(module, cmod, elem, "newValue[_i]")
+            );
+            let _ = writeln!(out, "            }}");
+            let _ = writeln!(out, "        }}");
+        } else {
+            let _ = writeln!(out, "        get {{ {} }}", from_c_expr(module, cmod, &f.ty, &format!("raw.{}", f.name)));
+            let _ = writeln!(out, "        set {{ raw.{} = {} }}", f.name, to_c_expr(module, cmod, &f.ty, "newValue"));
+        }
+        let _ = writeln!(out, "    }}");
+    }
+    let init_params: Vec<String> = s
+        .fields
+        .iter()
+        .map(|f| format!("{}: {}", sw_ident(&f.name), swift_type_name(module, &f.ty)))
+        .collect();
+    let _ = writeln!(out, "    public init({}) {{", init_params.join(", "));
+    let _ = writeln!(out, "        var _raw = {cmod}.{}()", s.name);
+    for f in &s.fields {
+        let fnm = sw_ident(&f.name);
+        if let AbiType::Array(elem, len) = &f.ty {
+            let c_elem = c_swift_type(module, cmod, elem);
+            let _ = writeln!(out, "        precondition({fnm}.count == {len}, \"expected {len} elements\")");
+            let _ = writeln!(out, "        withUnsafeMutableBytes(of: &_raw.{}) {{ _dst in", f.name);
+            let _ = writeln!(out, "            let _typed = _dst.bindMemory(to: {c_elem}.self)");
+            let _ = writeln!(
+                out,
+                "            for _i in 0..<{len} {{ _typed[_i] = {} }}",
+                to_c_expr(module, cmod, elem, &format!("{fnm}[_i]"))
+            );
+            let _ = writeln!(out, "        }}");
+        } else {
+            let _ = writeln!(out, "        _raw.{} = {}", f.name, to_c_expr(module, cmod, &f.ty, &fnm));
+        }
+    }
+    let _ = writeln!(out, "        self.raw = _raw");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "    internal init(cValue: {cmod}.{}) {{ self.raw = cValue }}", s.name);
+    let _ = writeln!(out, "    internal var cValue: {cmod}.{} {{ raw }}", s.name);
+    let _ = writeln!(out, "    public static func == (lhs: Self, rhs: Self) -> Bool {{");
+    for (idx, f) in s.fields.iter().enumerate() {
+        let l_raw = format!("lhs.raw.{}", f.name);
+        let r_raw = format!("rhs.raw.{}", f.name);
+        if let AbiType::Array(elem, len) = &f.ty {
+            let c_elem = c_swift_type(module, cmod, elem);
+            let l_expr = from_c_expr(module, cmod, elem, "_lt[_i]");
+            let r_expr = from_c_expr(module, cmod, elem, "_rt[_i]");
+            let _ = writeln!(out, "        var _la_{idx} = {l_raw}; var _ra_{idx} = {r_raw}");
+            let _ = writeln!(out, "        let _eq_{idx} = withUnsafeBytes(of: &_la_{idx}) {{ _lb in");
+            let _ = writeln!(out, "            withUnsafeBytes(of: &_ra_{idx}) {{ _rb in");
+            let _ = writeln!(out, "                let _lt = _lb.bindMemory(to: {c_elem}.self)");
+            let _ = writeln!(out, "                let _rt = _rb.bindMemory(to: {c_elem}.self)");
+            let _ = writeln!(out, "                for _i in 0..<{len} {{ if !({l_expr} == {r_expr}) {{ return false }} }}");
+            let _ = writeln!(out, "                return true");
+            let _ = writeln!(out, "            }}");
+            let _ = writeln!(out, "        }}");
+            let _ = writeln!(out, "        if !_eq_{idx} {{ return false }}");
+        } else {
+            let l_expr = from_c_expr(module, cmod, &f.ty, &l_raw);
+            let r_expr = from_c_expr(module, cmod, &f.ty, &r_raw);
+            let _ = writeln!(out, "        if !({l_expr} == {r_expr}) {{ return false }}");
+        }
+    }
+    let _ = writeln!(out, "        return true");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "}}");
+}
+
+fn emit_swift_owned_struct(
+    module: &ExportModule,
+    cmod: &str,
+    s: &crate::abi::AbiStruct,
+    out: &mut String,
+) {
+    let _ = writeln!(out, "public struct {}: Equatable, Sendable {{", s.name);
+    for f in &s.fields {
+        if let Some(doc) = &f.doc {
+            let _ = writeln!(out, "    /// {}", doc.replace('\n', " "));
+        }
+        let _ = writeln!(out, "    public var {}: {}", sw_ident(&f.name), swift_type_name(module, &f.ty));
+    }
+    let init_params: Vec<String> = s
+        .fields
+        .iter()
+        .map(|f| format!("{}: {}", sw_ident(&f.name), swift_type_name(module, &f.ty)))
+        .collect();
+    let _ = writeln!(out, "    public init({}) {{", init_params.join(", "));
+    for f in &s.fields {
+        let fnm = sw_ident(&f.name);
+        let _ = writeln!(out, "        self.{fnm} = {fnm}");
+    }
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "    internal init(cValue: {cmod}.{}) {{", s.name);
+    for f in &s.fields {
+        let fnm = sw_ident(&f.name);
+        let expr = from_c_field_expr(module, cmod, &f.ty, &format!("cValue.{}", f.name));
+        let _ = writeln!(out, "        self.{fnm} = {expr}");
+    }
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "    internal var cValue: {cmod}.{} {{", s.name);
+    let _ = writeln!(out, "        var out = {cmod}.{}()", s.name);
+    for f in &s.fields {
+        let fnm = sw_ident(&f.name);
+        if let AbiType::Array(elem, len) = &f.ty {
+            let _ = writeln!(out, "        precondition(self.{fnm}.count == {len}, \"expected {len} elements\")");
+            let _ = writeln!(out, "        withUnsafeMutableBytes(of: &out.{}) {{ dst in", f.name);
+            let c_elem = c_swift_type(module, cmod, elem);
+            let _ = writeln!(out, "            let typed = dst.bindMemory(to: {c_elem}.self)");
+            let _ = writeln!(out, "            for _i in 0..<{len} {{ typed[_i] = {} }}", to_c_expr(module, cmod, elem, &format!("self.{fnm}[_i]")));
+            let _ = writeln!(out, "        }}");
+        } else {
+            let _ = writeln!(out, "        out.{} = {}", f.name, to_c_expr(module, cmod, &f.ty, &format!("self.{fnm}")));
+        }
+    }
+    let _ = writeln!(out, "        return out");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "}}");
 }
 
 fn type_is_swift_c_direct(module: &ExportModule, ty: &AbiType) -> bool {

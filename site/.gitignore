@@ -4,3 +4,4 @@ demos/*.wgsl
 demos/*.json
 demos/lens/
 demos/apex_vela.html
+demos/studio.html

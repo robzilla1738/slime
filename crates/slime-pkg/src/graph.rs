@@ -103,12 +103,27 @@ impl PackageGraph {
             });
         }
         packages.sort_by(|a, b| a.name.cmp(&b.name));
+        let targets = if self.is_target_independent() {
+            vec![TargetKind::Native, TargetKind::Web]
+        } else {
+            vec![self.target]
+        };
         Lockfile {
             lock_version: LOCKFILE_VERSION,
             toolchain: TOOLCHAIN_VERSION.to_owned(),
-            target: self.target,
+            targets,
             packages,
         }
+    }
+
+    fn is_target_independent(&self) -> bool {
+        self.packages.values().all(|pkg| {
+            pkg.manifest.target_dependencies.values().all(BTreeMap::is_empty)
+                && pkg.manifest.package.as_ref().is_some_and(|meta| {
+                    meta.targets.contains(&TargetKind::Native)
+                        && meta.targets.contains(&TargetKind::Web)
+                })
+        })
     }
 }
 

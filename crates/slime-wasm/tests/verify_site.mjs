@@ -229,9 +229,9 @@ try {
   await evalJs(cdp, `[...document.querySelectorAll("#panel-demos .chip")].find(b => b.textContent === "Apex Vela").click()`);
   await waitFor(cdp, `document.querySelector("#panel-demos iframe")?.contentDocument?.title === "Apex Vela"`, 10000, "Apex Vela iframe");
 
-  // Check Studio Cartridge reserved slot
+  // Check embedded Slime Studio Cartridge iframe loads HTTP 200
   await evalJs(cdp, `[...document.querySelectorAll("#panel-demos .chip")].find(b => b.textContent === "Studio Cartridge").click()`);
-  assert.ok(await evalJs(cdp, `document.getElementById("panel-demos").textContent.includes("reserved slot")`));
+  await waitFor(cdp, `document.querySelector("#panel-demos iframe")?.contentDocument?.title === "Slime Studio"`, 10000, "Slime Studio iframe");
 
   // Mobile overflow checks: 390px and 320px
   await evalJs(cdp, `document.querySelector('[data-tab="output"]').click()`);

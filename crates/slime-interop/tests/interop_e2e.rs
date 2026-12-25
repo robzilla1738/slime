@@ -1121,3 +1121,298 @@ fn decimal_byte_budget_ledger_and_size_diff() {
         assert!(child.wait().unwrap().success());
     }
 }
+
+#[test]
+fn swift_metal_vertex_buffer_slots_avoid_reserved_buffer_bindings() {
+    use slime_interop::{
+        emit_swift_wrapper, SwiftEmitOptions, SwiftMetalBinding, SwiftShaderEntry,
+        SwiftShaderInfo, SwiftVertexColumn,
+    };
+
+    let m = ExportModule::new("shader_slots");
+    let swift = emit_swift_wrapper(
+        &m,
+        &SwiftEmitOptions {
+            c_module_name: "ShaderSlotsC".to_owned(),
+            camel_case_functions: false,
+            shaders: Some(SwiftShaderInfo {
+                module_name: "shader_slots".to_owned(),
+                msl_source: String::new(),
+                entries: vec![
+                    SwiftShaderEntry {
+                        source_name: "vs_main".to_owned(),
+                        msl_name: "vs_main".to_owned(),
+                        stage: "vertex".to_owned(),
+                    },
+                    SwiftShaderEntry {
+                        source_name: "fs_main".to_owned(),
+                        msl_name: "fs_main".to_owned(),
+                        stage: "fragment".to_owned(),
+                    },
+                ],
+                vertex_columns: vec![
+                    SwiftVertexColumn {
+                        table_name: "Quad".to_owned(),
+                        column_name: "pos".to_owned(),
+                        location: Some(0),
+                        format: Some("float32x2".to_owned()),
+                        stride_bytes: 8,
+                        active: true,
+                    },
+                    SwiftVertexColumn {
+                        table_name: "Quad".to_owned(),
+                        column_name: "pad".to_owned(),
+                        location: None,
+                        format: Some("float32".to_owned()),
+                        stride_bytes: 4,
+                        active: false,
+                    },
+                    SwiftVertexColumn {
+                        table_name: "Quad".to_owned(),
+                        column_name: "color".to_owned(),
+                        location: Some(1),
+                        format: Some("float32x4".to_owned()),
+                        stride_bytes: 16,
+                        active: true,
+                    },
+                ],
+                metal_bindings: vec![
+                    SwiftMetalBinding {
+                        entry: "vs_main".to_owned(),
+                        group: 0,
+                        binding: 0,
+                        namespace: "buffer".to_owned(),
+                        slot: 0,
+                    },
+                    SwiftMetalBinding {
+                        entry: "vs_main".to_owned(),
+                        group: 0,
+                        binding: 1,
+                        namespace: "buffer".to_owned(),
+                        slot: 2,
+                    },
+                    SwiftMetalBinding {
+                        entry: "fs_main".to_owned(),
+                        group: 0,
+                        binding: 2,
+                        namespace: "buffer".to_owned(),
+                        slot: 1,
+                    },
+                ],
+            }),
+        },
+        |_, _| slime_interop::Passing::Value,
+        |_| None,
+    )
+    .expect("emit swift shader wrapper");
+
+    assert!(swift.contains("$0.entry == vertexEntry && $0.namespace == \"buffer\""));
+    assert!(swift.contains("reservedBuffers.contains(nextBuffer) || nextBuffer == 30"));
+    assert!(swift.contains("vd.attributes[0].bufferIndex = _slot_0"));
+    assert!(swift.contains("vd.layouts[_slot_0].stride = 8"));
+    assert!(swift.contains("vd.attributes[1].bufferIndex = _slot_1"));
+    assert!(swift.contains("vd.layouts[_slot_1].stride = 16"));
+
+    #[cfg(target_os = "macos")]
+    {
+        let tmp = TempDir::new("swift_metal_slots");
+        let h_path = tmp.path().join("shader_slots.h");
+        let map_path = tmp.path().join("module.modulemap");
+        let sw_path = tmp.path().join("ShaderSlots.swift");
+        let main_path = tmp.path().join("main.swift");
+        let bin_path = tmp.path().join("check_slots");
+
+        fs::write(&h_path, emit_c_header(&m, &CEmitOptions::default()).unwrap()).unwrap();
+        fs::write(&map_path, slime_interop::emit_module_map("ShaderSlotsC", "shader_slots.h")).unwrap();
+        fs::write(&sw_path, &swift).unwrap();
+        fs::write(
+            &main_path,
+            r#"import Metal
+let dev = MTLCreateSystemDefaultDevice()!
+let lib = try dev.makeLibrary(source: """
+#include <metal_stdlib>
+using namespace metal;
+struct In { float2 pos [[attribute(0)]]; float4 color [[attribute(1)]]; };
+vertex float4 vs_main(In in [[stage_in]], constant float4& u0 [[buffer(0)]], constant float4& u2 [[buffer(2)]]) {
+    return float4(in.pos, 0.0, 1.0) + u0 + u2;
+}
+fragment float4 fs_main(float4 p [[stage_in]], constant float4& u1 [[buffer(1)]]) { return u1; }
+""", options: nil)
+let desc = ShaderSlotsShaders.makeRenderPipelineDescriptor(library: lib)
+let vd = desc.vertexDescriptor!
+precondition(vd.attributes[0].bufferIndex == 1, "expected loc 0 at buffer 1, got \(vd.attributes[0].bufferIndex)")
+precondition(vd.attributes[1].bufferIndex == 3, "expected loc 1 at buffer 3, got \(vd.attributes[1].bufferIndex)")
+precondition(vd.layouts[1].stride == 8)
+precondition(vd.layouts[3].stride == 16)
+let _ = try dev.makeRenderPipelineState(descriptor: desc)
+print("SLOTS_OK")
+"#,
+        )
+        .unwrap();
+
+        let status = Command::new("swiftc")
+            .args(["-O", "-I"])
+            .arg(tmp.path())
+            .arg(&sw_path)
+            .arg(&main_path)
+            .args(["-o"])
+            .arg(&bin_path)
+            .status()
+            .expect("invoke swiftc");
+        assert!(status.success(), "swiftc failed for metal slot test");
+        let out = Command::new(&bin_path).output().expect("run slot check");
+        assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("SLOTS_OK"));
+    }
+}
+
+#[test]
+fn swift_inline_c_backed_structs_with_fixed_arrays_are_zero_alloc() {
+    use slime_interop::{emit_module_map, emit_slime_c_header, emit_swift_wrapper, Passing, SwiftEmitOptions};
+
+    let mut m = ExportModule::new("rt_state");
+    let voice = m.add_struct(AbiStruct {
+        name: "Voice".to_owned(),
+        fields: vec![
+            AbiField { name: "phase".to_owned(), ty: AbiType::F32, doc: None },
+            AbiField { name: "gate".to_owned(), ty: AbiType::U32, doc: None },
+        ],
+        doc: None,
+    });
+    let state = m.add_struct(AbiStruct {
+        name: "DspState".to_owned(),
+        fields: vec![
+            AbiField { name: "voices".to_owned(), ty: AbiType::Array(Box::new(AbiType::Struct(voice)), 8), doc: None },
+            AbiField { name: "scope".to_owned(), ty: AbiType::Array(Box::new(AbiType::F32), 64), doc: None },
+            AbiField { name: "rms".to_owned(), ty: AbiType::F32, doc: None },
+        ],
+        doc: None,
+    });
+    m.add_function(AbiFunc {
+        name: "dsp_tick".to_owned(),
+        export_symbol: "dsp_tick".to_owned(),
+        params: vec![
+            AbiParam { name: "state".to_owned(), ty: AbiType::Struct(state) },
+            AbiParam { name: "voices_out".to_owned(), ty: AbiType::Slice { elem: Box::new(AbiType::Struct(voice)), mutable: true } },
+        ],
+        ret: AbiType::F32,
+        no_alloc: true,
+        doc: None,
+    });
+    m.validate().unwrap();
+
+    let passing = |fname: &str, idx: usize| {
+        if fname == "dsp_tick" && idx == 0 { Passing::MutRef } else { Passing::Value }
+    };
+    let swift = emit_swift_wrapper(
+        &m,
+        &SwiftEmitOptions {
+            c_module_name: "RtStateC".to_owned(),
+            camel_case_functions: false,
+            shaders: None,
+        },
+        passing,
+        |_| None,
+    )
+    .expect("emit swift rt wrapper");
+
+    assert!(swift.contains("internal var raw: RtStateC.DspState"));
+    assert!(swift.contains("RtStateC.dsp_tick(&state.raw,"));
+    assert!(swift.contains("withMemoryRebound(to: RtStateC.Voice.self)"));
+    assert!(!swift.contains("var _arg_0 = state.cValue"));
+    assert!(!swift.contains("voices_out.map"));
+
+    #[cfg(target_os = "macos")]
+    {
+        let tmp = TempDir::new("swift_zero_alloc");
+        let h_path = tmp.path().join("rt_state.h");
+        let c_path = tmp.path().join("rt_state.c");
+        let o_path = tmp.path().join("rt_state.o");
+        let map_path = tmp.path().join("module.modulemap");
+        let sw_path = tmp.path().join("RtState.swift");
+        let main_path = tmp.path().join("main.swift");
+        let bin_path = tmp.path().join("check_rt");
+
+        let header = emit_slime_c_header(&m, &CEmitOptions::default(), passing, |_| None).unwrap();
+        fs::write(&h_path, &header).unwrap();
+        fs::write(&map_path, emit_module_map("RtStateC", "rt_state.h")).unwrap();
+        fs::write(
+            &c_path,
+            r#"#include "rt_state.h"
+float dsp_tick(DspState *s, SlimeMutSlice_Voice out) {
+    s->voices[0].phase += 0.25f;
+    s->voices[0].gate += 1;
+    s->scope[0] = s->voices[0].phase;
+    s->rms = s->scope[0] * 0.5f;
+    if (out.ptr && out.len > 0) {
+        out.ptr[0] = s->voices[0];
+    }
+    return s->rms;
+}
+"#,
+        )
+        .unwrap();
+        fs::write(&sw_path, &swift).unwrap();
+        fs::write(
+            &main_path,
+            r#"import Darwin
+import Foundation
+var state = DspState(
+    voices: Array(repeating: Voice(phase: 0, gate: 0), count: 8),
+    scope: Array(repeating: 0, count: 64),
+    rms: 0
+)
+var out = Array(repeating: Voice(phase: 0, gate: 0), count: 2)
+var empty: [Voice] = []
+_ = dsp_tick(state: &state, voices_out: &empty)
+_ = dsp_tick(state: &state, voices_out: &out)
+precondition(out[0].gate == 2 && abs(out[0].phase - 0.5) < 1e-5)
+precondition(state == state)
+var other = state
+other.rms = 99
+precondition(state != other)
+
+func blocksInUse() -> Int {
+    var st = malloc_statistics_t()
+    malloc_zone_statistics(nil, &st)
+    return Int(st.blocks_in_use)
+}
+let before = blocksInUse()
+for _ in 0..<1000 {
+    _ = dsp_tick(state: &state, voices_out: &out)
+}
+let after = blocksInUse()
+precondition(after == before, "expected zero alloc delta, got \(after - before)")
+precondition(state.rms == 1002.0 * 0.25 * 0.5)
+print("ZERO_ALLOC_OK")
+"#,
+        )
+        .unwrap();
+
+        assert!(Command::new("clang")
+            .args(["-std=c11", "-O2", "-c"])
+            .arg(&c_path)
+            .args(["-o"])
+            .arg(&o_path)
+            .status()
+            .expect("clang compile")
+            .success());
+        assert!(Command::new("swiftc")
+            .args(["-O", "-I"])
+            .arg(tmp.path())
+            .arg(&sw_path)
+            .arg(&main_path)
+            .arg(&o_path)
+            .args(["-o"])
+            .arg(&bin_path)
+            .status()
+            .expect("swiftc compile")
+            .success());
+        let run = Command::new(&bin_path).output().expect("run zero alloc check");
+        assert!(
+            run.status.success() && String::from_utf8_lossy(&run.stdout).contains("ZERO_ALLOC_OK"),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+}

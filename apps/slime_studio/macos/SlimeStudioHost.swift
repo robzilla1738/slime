@@ -9,7 +9,6 @@ import ImageIO
 import Metal
 import MetalKit
 import Darwin
-import SlimeStudioCoreC
 
 private let kSampleRate: Float = 48_000.0
 private let kBlockFrames = 128
@@ -55,18 +54,6 @@ struct SoaQuadBuffers {
             color[i] = SIMD4<Float>(q.color.x, q.color.y, q.color.z, q.color.w)
         }
     }
-
-    mutating func fill(from quads: [SlimeStudioCoreC.InstanceQuad], count: Int) {
-        for i in 0..<count {
-            let q = quads[i]
-            pos[i] = SIMD2<Float>(q.pos.x, q.pos.y)
-            size[i] = SIMD2<Float>(q.size.x, q.size.y)
-            kind[i] = q.shape_kind
-            energy[i] = q.energy
-            phase[i] = q.phase
-            color[i] = SIMD4<Float>(q.color.x, q.color.y, q.color.z, q.color.w)
-        }
-    }
 }
 
 private func makeStudioPipeline(device: MTLDevice, pixelFormat: MTLPixelFormat) throws -> MTLRenderPipelineState {
@@ -82,21 +69,6 @@ private func makeStudioPipeline(device: MTLDevice, pixelFormat: MTLPixelFormat) 
     att.sourceAlphaBlendFactor = .one
     att.destinationAlphaBlendFactor = .oneMinusSourceAlpha
     att.alphaBlendOperation = .add
-    // Shift vertex column buffer indices to 1..6 so Naga's `constant FrameUniform& [[buffer(0)]]`
-    // never collides with vertex attribute 0 in Metal's shared vertex buffer slot table.
-    if let vd = desc.vertexDescriptor {
-        let shifted = MTLVertexDescriptor()
-        for loc in 0..<6 {
-            let src = vd.attributes[loc]!
-            let srcLayout = vd.layouts[loc]!
-            shifted.attributes[loc].format = src.format
-            shifted.attributes[loc].offset = src.offset
-            shifted.attributes[loc].bufferIndex = loc + 1
-            shifted.layouts[loc + 1].stride = srcLayout.stride
-            shifted.layouts[loc + 1].stepFunction = srcLayout.stepFunction
-        }
-        desc.vertexDescriptor = shifted
-    }
     return try device.makeRenderPipelineState(descriptor: desc)
 }
 
@@ -194,29 +166,25 @@ private func runVerify(outDir: String, durationSec: Double) throws {
     goldenR.withUnsafeBufferPointer { pcmData.append(Data(buffer: $0)) }
     try pcmData.write(to: URL(fileURLWithPath: "\(outDir)/swift_golden.pcm"))
 
-    // 2. Timed 120 Hz / 48 kHz zero-alloc real-time loop BEFORE initializing Metal
-    //    so Metal's background compiler GCD threads cannot pollute `malloc_zone_statistics`.
-    var cDsp = SlimeStudioCoreC.dsp_init(kSampleRate)
-    let cParams = SlimeStudioCoreC.dsp_default_params()
-    var cScene = SlimeStudioCoreC.studio_init()
-    var cQuads = Array(repeating: SlimeStudioCoreC.InstanceQuad(), count: kMaxQuads)
+    // 2. Timed 120 Hz / 48 kHz zero-alloc real-time loop using the generated safe Swift API
+    //    BEFORE initializing Metal so Metal's background compiler GCD threads cannot pollute
+    //    `malloc_zone_statistics`.
+    var rtDsp = dsp_init(sample_rate: kSampleRate)
+    let rtParams = default_params()
+    var rtScene = studio_init()
+    let emptyQuad = InstanceQuad(pos: Vec2(x: 0, y: 0), size: Vec2(x: 0, y: 0), shape_kind: 0, energy: 0, phase: 0, pad: 0, color: Vec4(x: 0, y: 0, z: 0, w: 0))
+    var rtQuads = Array(repeating: emptyQuad, count: kMaxQuads)
     var rtL = Array(repeating: Float(0), count: kBlockFrames)
     var rtR = Array(repeating: Float(0), count: kBlockFrames)
-    SlimeStudioCoreC.dsp_event(&cDsp, SlimeStudioCoreC.DspCmd(kind: 0, channel: 0, key: 60, velocity: 0.8), kSampleRate)
-    SlimeStudioCoreC.dsp_event(&cDsp, SlimeStudioCoreC.DspCmd(kind: 0, channel: 0, key: 67, velocity: 0.7), kSampleRate)
+    dsp_event(state: &rtDsp, cmd: DspCmd(kind: 0, channel: 0, key: 60, velocity: 0.8), sample_rate: kSampleRate)
+    dsp_event(state: &rtDsp, cmd: DspCmd(kind: 0, channel: 0, key: 67, velocity: 0.7), sample_rate: kSampleRate)
 
     // Warmup both NoteOn/NoteOff branches and instance builder before sampling heap baseline.
     for w in 0..<12 {
-        rtL.withUnsafeMutableBufferPointer { lb in
-            rtR.withUnsafeMutableBufferPointer { rb in
-                SlimeStudioCoreC.dsp_process(&cDsp, cParams, kSampleRate, SlimeStudioCoreC.SlimeMutSlice_F32(ptr: lb.baseAddress, len: lb.count), SlimeStudioCoreC.SlimeMutSlice_F32(ptr: rb.baseAddress, len: rb.count))
-            }
-        }
-        SlimeStudioCoreC.studio_step(&cScene, 1.0 / 120.0, cDsp.rms_level, cDsp.mod_value, cParams.bpm)
-        _ = cQuads.withUnsafeMutableBufferPointer { qb in
-            SlimeStudioCoreC.studio_build_instances(cScene, cDsp, SlimeStudioCoreC.SlimeMutSlice_InstanceQuad(ptr: qb.baseAddress, len: qb.count))
-        }
-        if w == 5 { SlimeStudioCoreC.dsp_event(&cDsp, SlimeStudioCoreC.DspCmd(kind: 1, channel: 0, key: 67, velocity: 0.0), kSampleRate) }
+        dsp_process(state: &rtDsp, params: rtParams, sample_rate: kSampleRate, left: &rtL, right: &rtR)
+        studio_step(scene: &rtScene, dt: 1.0 / 120.0, energy: rtDsp.rms_level, mod_val: rtDsp.mod_value, bpm: rtParams.bpm)
+        _ = studio_build_instances(scene: rtScene, dsp: rtDsp, out: &rtQuads)
+        if w == 5 { dsp_event(state: &rtDsp, cmd: DspCmd(kind: 1, channel: 0, key: 67, velocity: 0.0), sample_rate: kSampleRate) }
     }
     usleep(1000)
 
@@ -233,25 +201,19 @@ private func runVerify(outDir: String, durationSec: Double) throws {
         let tStart = DispatchTime.now().uptimeNanoseconds
         let blocksThisTick = (tick % 8 == 0) ? 4 : 3
         for _ in 0..<blocksThisTick {
-            rtL.withUnsafeMutableBufferPointer { lb in
-                rtR.withUnsafeMutableBufferPointer { rb in
-                    SlimeStudioCoreC.dsp_process(&cDsp, cParams, kSampleRate, SlimeStudioCoreC.SlimeMutSlice_F32(ptr: lb.baseAddress, len: lb.count), SlimeStudioCoreC.SlimeMutSlice_F32(ptr: rb.baseAddress, len: rb.count))
-                }
-            }
+            dsp_process(state: &rtDsp, params: rtParams, sample_rate: kSampleRate, left: &rtL, right: &rtR)
         }
-        SlimeStudioCoreC.studio_step(&cScene, 1.0 / 120.0, cDsp.rms_level, cDsp.mod_value, cParams.bpm)
-        _ = cQuads.withUnsafeMutableBufferPointer { qb in
-            SlimeStudioCoreC.studio_build_instances(cScene, cDsp, SlimeStudioCoreC.SlimeMutSlice_InstanceQuad(ptr: qb.baseAddress, len: qb.count))
-        }
+        studio_step(scene: &rtScene, dt: 1.0 / 120.0, energy: rtDsp.rms_level, mod_val: rtDsp.mod_value, bpm: rtParams.bpm)
+        _ = studio_build_instances(scene: rtScene, dsp: rtDsp, out: &rtQuads)
         let elapsedNs = DispatchTime.now().uptimeNanoseconds - tStart
         audioElapsedUs[tick] = Double(elapsedNs) / 1000.0
         if elapsedNs > tickNs { missedDeadlines += 1 }
         if tick % 120 == 0 {
             let key: UInt32 = 57 + UInt32((tick / 120) % 12)
-            SlimeStudioCoreC.dsp_event(&cDsp, SlimeStudioCoreC.DspCmd(kind: 0, channel: 0, key: key, velocity: 0.72), kSampleRate)
+            dsp_event(state: &rtDsp, cmd: DspCmd(kind: 0, channel: 0, key: key, velocity: 0.72), sample_rate: kSampleRate)
         } else if tick % 120 == 90 {
             let key: UInt32 = 57 + UInt32((tick / 120) % 12)
-            SlimeStudioCoreC.dsp_event(&cDsp, SlimeStudioCoreC.DspCmd(kind: 1, channel: 0, key: key, velocity: 0.0), kSampleRate)
+            dsp_event(state: &rtDsp, cmd: DspCmd(kind: 1, channel: 0, key: key, velocity: 0.0), sample_rate: kSampleRate)
         }
         nextDeadline += tickNs
         let now = DispatchTime.now().uptimeNanoseconds
@@ -294,7 +256,6 @@ private func runVerify(outDir: String, durationSec: Double) throws {
     dsp_process(state: &refDsp, params: refParams, sample_rate: kSampleRate, left: &blkL, right: &blkR)
     studio_step(scene: &refScene, dt: 1.0 / 120.0, energy: refDsp.rms_level, mod_val: refDsp.mod_value, bpm: 120.0)
 
-    let emptyQuad = InstanceQuad(pos: Vec2(x: 0, y: 0), size: Vec2(x: 0, y: 0), shape_kind: 0, energy: 0, phase: 0, pad: 0, color: Vec4(x: 0, y: 0, z: 0, w: 0))
     var quads = Array(repeating: emptyQuad, count: kMaxQuads)
     let instCount = Int(studio_build_instances(scene: refScene, dsp: refDsp, out: &quads))
     var soa = SoaQuadBuffers(capacity: kMaxQuads)
@@ -360,10 +321,13 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, MTKViewDelegate 
     var device: MTLDevice?
     var queue: MTLCommandQueue?
     var pipeline: MTLRenderPipelineState?
-    var cDsp = SlimeStudioCoreC.dsp_init(kSampleRate)
-    let cParams = SlimeStudioCoreC.dsp_default_params()
-    var cScene = SlimeStudioCoreC.studio_init()
-    var cQuads = Array(repeating: SlimeStudioCoreC.InstanceQuad(), count: kMaxQuads)
+    var dsp = dsp_init(sample_rate: kSampleRate)
+    let params = default_params()
+    var scene = studio_init()
+    var quads = Array(
+        repeating: InstanceQuad(pos: Vec2(x: 0, y: 0), size: Vec2(x: 0, y: 0), shape_kind: 0, energy: 0, phase: 0, pad: 0, color: Vec4(x: 0, y: 0, z: 0, w: 0)),
+        count: kMaxQuads
+    )
     var soa = SoaQuadBuffers(capacity: kMaxQuads)
     var rtL = Array(repeating: Float(0), count: kBlockFrames)
     var rtR = Array(repeating: Float(0), count: kBlockFrames)
@@ -376,9 +340,9 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, MTKViewDelegate 
         device = dev
         queue = q
         pipeline = try? makeStudioPipeline(device: dev, pixelFormat: .bgra8Unorm)
-        SlimeStudioCoreC.dsp_event(&cDsp, SlimeStudioCoreC.DspCmd(kind: 0, channel: 0, key: 60, velocity: 0.8), kSampleRate)
-        SlimeStudioCoreC.dsp_event(&cDsp, SlimeStudioCoreC.DspCmd(kind: 0, channel: 0, key: 64, velocity: 0.7), kSampleRate)
-        SlimeStudioCoreC.dsp_event(&cDsp, SlimeStudioCoreC.DspCmd(kind: 0, channel: 0, key: 67, velocity: 0.75), kSampleRate)
+        dsp_event(state: &dsp, cmd: DspCmd(kind: 0, channel: 0, key: 60, velocity: 0.8), sample_rate: kSampleRate)
+        dsp_event(state: &dsp, cmd: DspCmd(kind: 0, channel: 0, key: 64, velocity: 0.7), sample_rate: kSampleRate)
+        dsp_event(state: &dsp, cmd: DspCmd(kind: 0, channel: 0, key: 67, velocity: 0.75), sample_rate: kSampleRate)
 
         let win = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 960, height: 600),
@@ -406,21 +370,15 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, MTKViewDelegate 
               let cb = q.makeCommandBuffer(),
               let enc = cb.makeRenderCommandEncoder(descriptor: rpd)
         else { return }
-        rtL.withUnsafeMutableBufferPointer { lb in
-            rtR.withUnsafeMutableBufferPointer { rb in
-                SlimeStudioCoreC.dsp_process(&cDsp, cParams, kSampleRate, SlimeStudioCoreC.SlimeMutSlice_F32(ptr: lb.baseAddress, len: lb.count), SlimeStudioCoreC.SlimeMutSlice_F32(ptr: rb.baseAddress, len: rb.count))
-            }
-        }
-        SlimeStudioCoreC.studio_step(&cScene, 1.0 / 120.0, cDsp.rms_level, cDsp.mod_value, cParams.bpm)
-        let instCount = Int(cQuads.withUnsafeMutableBufferPointer { qb in
-            SlimeStudioCoreC.studio_build_instances(cScene, cDsp, SlimeStudioCoreC.SlimeMutSlice_InstanceQuad(ptr: qb.baseAddress, len: qb.count))
-        })
-        soa.fill(from: cQuads, count: instCount)
+        dsp_process(state: &dsp, params: params, sample_rate: kSampleRate, left: &rtL, right: &rtR)
+        studio_step(scene: &scene, dt: 1.0 / 120.0, energy: dsp.rms_level, mod_val: dsp.mod_value, bpm: params.bpm)
+        let instCount = Int(studio_build_instances(scene: scene, dsp: dsp, out: &quads))
+        soa.fill(from: quads, count: instCount)
         var uniform = FrameUniformData(
             resolution: SIMD2<Float>(Float(view.drawableSize.width), Float(view.drawableSize.height)),
-            timeSec: cScene.time_sec,
-            modValue: cDsp.mod_value,
-            energy: cDsp.rms_level,
+            timeSec: scene.time_sec,
+            modValue: dsp.mod_value,
+            energy: dsp.rms_level,
             playing: 1.0,
             pad0: 0,
             pad1: 0

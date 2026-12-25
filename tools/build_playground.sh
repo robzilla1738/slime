@@ -65,6 +65,10 @@ const page = read("apps/apex_vela/web/page.html")
 fs.writeFileSync(path.join(out, "apex_vela.html"), page);
 ' "$TMP/apex_vela" "$DEMOS_DIR"
 
+echo "==> Building Slime Studio (WebGPU + AudioWorklet flagship cartridge)"
+SLIME="$COMPILER" OUT_DIR="$TMP/studio_dist" STAGE_DIR="$TMP/studio_stage" bash apps/slime_studio/web/build_web.sh
+cp "$TMP/studio_dist/slime_studio.html" "$DEMOS_DIR/studio.html"
+
 echo "==> Building Lens (zero-esbuild ESM bundle for HTTP & GitHub Pages)"
 mkdir -p "$DEMOS_DIR/lens"
 "$COMPILER" build packages/lens_core/src/lib.slime --lib --target web --release --out "$DEMOS_DIR/lens"
@@ -127,6 +131,15 @@ manifest.push({
   path: "demos/apex_vela.html",
   raw_bytes: apexBytes.byteLength,
   gzip_bytes: zlib.gzipSync(apexBytes, { level: 9 }).byteLength,
+  is_html: true,
+});
+const studioBytes = fs.readFileSync(path.join(siteDir, "demos/studio.html"));
+manifest.push({
+  id: "slime_studio",
+  label: "Slime Studio Cartridge (single-file HTML)",
+  path: "demos/studio.html",
+  raw_bytes: studioBytes.byteLength,
+  gzip_bytes: zlib.gzipSync(studioBytes, { level: 9 }).byteLength,
   is_html: true,
 });
 fs.writeFileSync(path.join(siteDir, "demos/manifest.json"), JSON.stringify(manifest, null, 2) + "\n");

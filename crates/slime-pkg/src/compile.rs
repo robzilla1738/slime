@@ -19,7 +19,7 @@ use slime_mir::Module as MirModule;
 
 use crate::graph::{resolve_with_replacement, PackageGraph};
 use crate::iface::PackageInterface;
-use crate::lockfile::{verify_lockfile, Lockfile};
+use crate::lockfile::{verify_lockfile_for_target, Lockfile};
 use crate::manifest::{Manifest, TargetKind};
 
 /// Options controlling [`compile_package`] and [`compile_workspace`].
@@ -97,7 +97,7 @@ pub(crate) fn compile_graph(
         }
         let expected = Lockfile::load(&lock_path)
             .map_err(|e| vec![Diagnostic::error(e).with_code("E0220")])?;
-        if let Err(errs) = verify_lockfile(&lockfile, &expected) {
+        if let Err(errs) = verify_lockfile_for_target(&lockfile, &expected, options.target) {
             return Err(errs
                 .into_iter()
                 .map(|m| Diagnostic::error(m).with_code("E0221"))
