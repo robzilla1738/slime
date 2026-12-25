@@ -1,12 +1,25 @@
 //! Bethlehem in a snow globe. This file joins the parts: it answers touches,
-//! moves the camera, tells the story and writes each frame's drawing list.
+//! moves the eye, tells the story and sets the words over the picture.
 use globe_shade.{v01_still}
-use globe_core.{Axes, axes_look, axes_yaw, axes_euler, norm3, cross3, len3, mix3, damp, fu, sat, lerpf, sstep, put}
-use globe_scene.{FLOOR, STABLE_R, FIELD_A, FIELD_R, HOUSE_A, HOUSE_R, ROAD_A, PATH_R, polar, land}
+use globe_core.{Axes, axes_look, axes_yaw, norm3, len3, mix3, damp, fu, sat, lerpf, sstep, wrap_angle}
 use globe_mesh.{GRID, VERT, PIECES, P_FIGURES}
-use globe_stage.{Stage, new_stage, Scene, new_scene, setup, resize, make, draw, place, shade_by, puff, ROOM_V, ROOM_I}
+use globe_glyph.{wide, cell_of, SPACE, STAR, NOTE, HUSH}
+use globe_stage.{Stage, new_stage, Scene, new_scene, setup, resize, make, draw, place, sign, ROOM_V, ROOM_I}
+use globe_story.{CHAPTERS, Mood, mood, hang, light, Shot, whole, close, cast, star, verse, cite, parts, begins, length}
 
-struct Globe { begun: bool, time: f32, s: Stage, sc: Scene, p: [f32; 32] }
+@copy struct Finger { id: f32, x: f32, y: f32, down: bool, fresh: bool, gone: bool }
+
+struct Globe {
+    begun: bool, time: f32, s: Stage, sc: Scene, p: [f32; 32],
+    phone: bool, scale: f32, slow: f32, shown: f32,
+    // the story
+    ch: u32, t: f32, from: f32, told: Mood, open: bool, hint: f32,
+    // the hand on the globe
+    old: [Finger; 4], turn: f32, spin: f32, up: f32, zoom: f32, still: f32, lag: f32,
+    pinch: f32, moved: f32, held: f32, way: vec2, shake: f32, storm: f32, push: vec3,
+    // what the ear should notice
+    mute: bool, tink: u32, whoosh: f32,
+}
 
 @no_alloc @export("need")
 pub fn need(k: u32) -> u32 {
@@ -19,15 +32,44 @@ pub fn need(k: u32) -> u32 {
 }
 @no_alloc @export("start")
 pub fn start(mut g: Globe, seed: u32) {
+    let v = vec3(0.0, 0.0, 0.0)
+    let f = Finger { id: -1.0, x: 0.0, y: 0.0, down: false, fresh: false, gone: false }
     g.begun = false
     g.time = 0.0
     g.s = new_stage()
     g.sc = new_scene()
     for i in 0u32..32u32 { g.p[i] = 0.0 }
-    g.p[1] = 4.6
+    g.phone = false
+    g.scale = 1.0
+    g.slow = 0.0
+    g.shown = 0.0
+    g.ch = 0u32
+    g.t = 0.0
+    g.from = whole(0u32).yaw - 1.3
+    g.told = mood(0u32, 0.0)
+    g.open = false
+    g.hint = 0.0
+    for i in 0u32..4u32 { g.old[i] = f }
+    g.turn = 0.0
+    g.spin = 0.0
+    g.up = 0.0
+    g.zoom = 1.0
+    g.still = 99.0
+    g.lag = 0.0
+    g.pinch = 0.0
+    g.moved = 0.0
+    g.held = 0.0
+    g.way = vec2(0.0, 0.0)
+    g.shake = 0.0
+    g.storm = 1.0
+    g.push = v
+    g.mute = false
+    g.tink = 0u32
+    g.whoosh = 0.0
 }
+/// A tap may also be the moment to ask for the motion sensors.
 @no_alloc @export("wants")
-pub fn wants(g: Globe) -> u32 { 0u32 }
+pub fn wants(g: Globe) -> u32 { if g.open { 1u32 } else { 0u32 } }
 @no_alloc @export("poke")
 pub fn poke(mut g: Globe, k: u32, v: f32) { g.p[k] = v }
 @no_alloc @export("probe")
@@ -38,6 +80,12 @@ pub fn probe(g: Globe, k: u32) -> f32 {
     if k == 3u32 { return g.s.stand.first.to_f32() }
     if k == 4u32 { return g.s.stand.many.to_f32() }
     if k == 5u32 { return g.s.round.to_f32() }
+    if k == 6u32 { return g.ch.to_f32() }
+    if k == 7u32 { return g.t }
+    if k == 8u32 { return g.turn }
+    if k == 9u32 { return g.storm }
+    if k == 10u32 { return g.scale }
+    if k == 11u32 { return g.shake }
     g.time
 }
 @no_alloc @export("sound")
@@ -47,85 +95,479 @@ pub fn sound(mut g: Globe, mut echo: [f32], mut wave: [f32], n: u32, rate: f32) 
 
 @no_alloc @export("frame")
 pub fn frame(mut g: Globe, inp: [f32], mut vb: [f32], mut ib: [u32], mut d: [f32], mut c: [u32], mut grid: [f32], mut cell: [u32]) {
-    let dt = inp[0]
+    let dt = min(inp[0], 0.1)
     g.time += dt
     let dpr = min(inp[15], 2.0)
     let w = max(fu(inp[1] * dpr), 16u32)
     let h = max(fu(inp[2] * dpr), 16u32)
+    let fast = g.p[9] > 0.0
     if !g.begun {
         g.begun = true
+        g.phone = inp[8] > 0.0
+        g.s.coarse = if g.phone { 1.22 } else { 1.0 }
+        g.s.flakes = if g.phone { 9000u32 } else { 14000u32 }
         setup(mut c, mut d, mut g.s, "BETHLEHEM")
         return
     }
     if g.p[15] > 0.0 && g.s.made < P_FIGURES { g.s.made = P_FIGURES }
-    if g.p[9] == 0.0 || g.s.made < fu(g.p[12]) { let _left = make(mut c, mut g.s, mut vb, mut ib, mut grid, mut cell, if g.p[9] > 0.0 { 4000000 } else { 6000 }) }
-    if inp[9] > 0.0 || g.p[9] > 0.0 && g.s.made < fu(g.p[12]) { return }
-    if w != g.s.cw || h != g.s.ch { resize(mut c, mut d, mut g.s, w, h, 1.0) }
+    let last = if fast { fu(g.p[12]) } else { PIECES }
+    if g.s.made < last {
+        // Before the curtain rises, work as fast as the picture allows.
+        let quota = if fast { 4000000 } else if g.shown <= 0.0 { 60000 } else { 5000 }
+        let _left = make(mut c, mut g.s, mut vb, mut ib, mut grid, mut cell, quota)
+    }
+    if inp[9] > 0.0 || fast && g.s.made < last { return }
+    if w != g.s.cw || h != g.s.ch { resize(mut c, mut d, mut g.s, w, h, g.scale) }
     g.s.inst = 0u32
     g.s.puffs = 0u32
     g.sc.occs = 0u32
     g.s.words = 0u32
-    show(mut g, mut d, dt)
-    draw(mut c, mut d, mut g.s, g.sc, fu(max(g.p[10], 20000.0)))
+    if g.p[7] > 0.0 {
+        alone(mut g, mut d)
+        draw(mut c, mut d, mut g.s, g.sc, fu(max(g.p[10], 20000.0)))
+        return
+    }
+    hands(mut g, inp, dt)
+    story(mut g, dt)
+    show(mut g, mut d, inp, dt)
+    letters(mut g, mut d, inp, dpr)
+    let soak = if g.p[10] > 0.0 { g.p[10] } else if g.shown <= 0.0 { 60000.0 } else { 16000.0 }
+    draw(mut c, mut d, mut g.s, g.sc, fu(soak))
+    pace(mut g, mut c, mut d, inp, dt)
 }
 
-@no_alloc
-fn show(mut g: Globe, mut d: [f32], dt: f32) {
-    let a = g.p[0]
-    let far = g.p[1]
-    let up = g.p[2]
-    let aim = vec3(g.p[3], g.p[4], g.p[5])
+/// Draw fewer dots when the picture cannot keep up.
+@no_alloc fn pace(mut g: Globe, mut c: [u32], mut d: [f32], inp: [f32], dt: f32) {
+    if g.shown < 2.0 || g.p[9] > 0.0 { return }
+    g.slow = damp(g.slow, dt, 1.2, dt)
+    if g.slow > 0.0262 && g.scale > 0.52 {
+        g.scale = g.scale * 0.84
+        g.slow = 0.012
+        if g.s.flakes > 6000u32 { g.s.flakes -= 1500u32 }
+        resize(mut c, mut d, mut g.s, g.s.cw, g.s.ch, g.scale)
+    }
+}
+
+// ---------------------------------------------------------------- the hand
+
+/// How the row of stars lies: middle, height, step between them.
+@no_alloc fn row(inp: [f32]) -> vec3 {
+    let step = clamp(inp[1] * 0.082, 26.0, 38.0)
+    vec3(inp[1] * 0.5, inp[2] - max(inp[6], 12.0) - 26.0, step)
+}
+@no_alloc fn go(mut g: Globe, ch: u32) {
+    g.from = yaw_now(g)
+    g.ch = ch % CHAPTERS
+    g.t = 0.0
+}
+@no_alloc fn step_by(mut g: Globe, n: u32) {
+    let ch = g.ch + n
+    go(mut g, ch)
+}
+/// The story moves on, but first the snow must fly.
+@no_alloc fn hurry(mut g: Globe) {
+    let end = length(g.ch) - 3.0
+    if g.t < end && g.t > 2.5 { g.t = end }
+}
+@no_alloc fn hands(mut g: Globe, inp: [f32], dt: f32) {
+    g.still += dt
+    g.shake = max(g.shake - dt * 0.55, 0.0)
+    g.push = g.push * (1.0 - min(dt * 6.0, 1.0))
+    let n = min(fu(inp[14]), 4u32)
+    let size = min(inp[1], inp[2])
+    let mut dx = 0.0
+    let mut dy = 0.0
+    let mut on = 0u32
+    let mut ax = 0.0
+    let mut ay = 0.0
+    let mut bx = 0.0
+    let mut by = 0.0
+    for i in 0u32..n {
+        let k = 16u32 + i * 4u32
+        let id = inp[k]
+        let x = inp[k + 1u32]
+        let y = inp[k + 2u32]
+        let phase = fu(inp[k + 3u32])
+        let mut found = 9u32
+        for j in 0u32..4u32 { if g.old[j].down && g.old[j].id == id { found = j } }
+        if (phase & 1u32) != 0u32 || found == 9u32 {
+            if found == 9u32 { for j in 0u32..4u32 { if !g.old[j].down && found == 9u32 { found = j } } }
+            if found == 9u32 { continue }
+            g.old[found] = Finger { id: id, x: x, y: y, down: true, fresh: true, gone: false }
+            g.moved = 0.0
+            g.held = 0.0
+            if n > 1u32 { g.moved = 99.0 }
+        }
+        let f = g.old[found]
+        dx += x - f.x
+        dy += y - f.y
+        g.moved += abs(x - f.x) + abs(y - f.y)
+        g.old[found].x = x
+        g.old[found].y = y
+        if on == 0u32 { ax = x; ay = y } else { bx = x; by = y }
+        on += 1u32
+        if (phase & 2u32) != 0u32 {
+            g.old[found].down = false
+            if g.moved < 9.0 && g.held < 0.5 { tap(mut g, inp, x, y) }
+        }
+    }
+    // A finger the page no longer speaks of has gone.
+    for j in 0u32..4u32 {
+        if !g.old[j].down { continue }
+        let mut here = false
+        for i in 0u32..n { if inp[16u32 + i * 4u32] == g.old[j].id { here = true } }
+        if !here { g.old[j].down = false }
+    }
+    if on > 0u32 {
+        g.held += dt
+        g.still = 0.0
+        let many = on.to_f32()
+        dx = dx / many
+        dy = dy / many
+    }
+    if on == 1u32 {
+        let k = 3.4 / size
+        g.turn += dx * k
+        g.up += dy * k * 0.55
+        let rate = dx * k / max(dt, 0.004)
+        g.spin = damp(g.spin, rate, 18.0, dt)
+        // Back and forth, quickly, is a shake.
+        let v = vec2(dx, dy) * (1.0 / (max(dt, 0.004) * size))
+        g.way = g.way + (v - g.way) * min(dt * 24.0, 1.0)
+        let fast = sqrt(v.x * v.x + v.y * v.y)
+        if fast > 1.3 && v.x * g.way.x + v.y * g.way.y < 0.0 {
+            g.shake += 0.24 + min(fast * 0.05, 0.25)
+            g.way = v
+        }
+        g.push = g.push + vec3(0.0, 0.0 - dy, 0.0) * (0.9 / size)
+    } else {
+        g.turn += g.spin * dt
+        g.spin = damp(g.spin, 0.0, 1.7, dt)
+    }
+    if on >= 2u32 {
+        let l = sqrt((ax - bx) * (ax - bx) + (ay - by) * (ay - by))
+        if g.pinch > 0.0 { g.zoom = g.zoom * g.pinch / max(l, 10.0) }
+        g.pinch = l
+        g.moved = 99.0
+        g.spin = 0.0
+    } else { g.pinch = 0.0 }
+    if inp[12] != 0.0 {
+        g.zoom = g.zoom * exp(clamp(inp[12], -240.0, 240.0) * 0.0011)
+        g.still = min(g.still, 2.0)
+    }
+    g.zoom = clamp(g.zoom, 0.50, 1.55)
+    g.up = clamp(g.up, -0.22, 0.95)
+    // The phone itself is shaken.
+    if inp[40] > 0.0 {
+        let a = vec3(inp[41], inp[42], inp[43])
+        let l = len3(a)
+        if l > 7.0 {
+            g.shake += min((l - 7.0) * 0.022, 0.30)
+            g.push = g.push + a * 0.010
+        }
+    }
+    let keys = fu(inp[7])
+    if (keys & 1u32) != 0u32 { step_by(mut g, CHAPTERS - 1u32) }
+    if (keys & 2u32) != 0u32 { step_by(mut g, 1u32) }
+    if (keys & 4u32) != 0u32 { g.shake += 1.6 }
+    if (keys & 8u32) != 0u32 { g.mute = !g.mute }
+    if g.shake > 1.0 {
+        g.shake = min(g.shake, 1.7)
+        if g.storm < 0.75 { g.whoosh = 1.0 }
+        g.storm = max(g.storm, min(g.shake, 1.35))
+        g.hint = 9.0
+        hurry(mut g)
+    }
+    // Left alone, the globe turns back to its story.
+    if on == 0u32 && g.still > 4.0 {
+        g.turn = wrap_angle(g.turn)
+        let r = 0.75 * sat((g.still - 4.0) * 0.5)
+        g.turn = damp(g.turn, 0.0, r, dt)
+        g.up = damp(g.up, 0.0, r, dt)
+        g.zoom = damp(g.zoom, 1.0, r, dt)
+    }
+}
+@no_alloc fn tap(mut g: Globe, inp: [f32], x: f32, y: f32) {
+    let r = row(inp)
+    if y > r.y - 30.0 && g.open {
+        let k = (x - r.x) / r.z + 3.5
+        if k > -0.6 && k < 7.6 {
+            go(mut g, fu(floor(k + 0.5)))
+            g.storm = max(g.storm, 0.8)
+            g.whoosh = max(g.whoosh, 0.5)
+            return
+        }
+        if x > inp[1] - max(inp[5], 0.0) - 62.0 {
+            g.mute = !g.mute
+            return
+        }
+    }
+    g.tink += 1u32
+    g.push = g.push + vec3(0.0, 0.05, 0.0)
+}
+
+// ---------------------------------------------------------------- the story
+
+/// How far in the eye has gone at this moment, 0 the whole globe, 1 close.
+@no_alloc fn depth_of(ch: u32, t: f32) -> f32 {
+    let end = length(ch)
+    let go_in = if ch == 5u32 { sstep(0.6, 6.0, t) } else { sstep(1.2, 8.2, t) }
+    go_in * (1.0 - (if ch == 7u32 { 0.0 } else { sstep(end - 3.2, end - 0.2, t) }))
+}
+@no_alloc fn yaw_now(g: Globe) -> f32 {
+    let to = whole(g.ch).yaw
+    let a = g.from + wrap_angle(to - g.from) * sstep(0.0, 3.0, g.t)
+    let k = depth_of(g.ch, g.t)
+    let c = close(g.ch, g.t).yaw
+    a + wrap_angle(c - a) * k
+}
+@no_alloc fn towards(a: Mood, b: Mood, k: f32) -> Mood {
+    Mood {
+        sky: mix3(a.sky, b.sky, k), far: mix3(a.far, b.far, k), moon: lerpf(a.moon, b.moon, k), windows: lerpf(a.windows, b.windows, k),
+        manger: lerpf(a.manger, b.manger, k), fire: lerpf(a.fire, b.fire, k), glory: lerpf(a.glory, b.glory, k), star: lerpf(a.star, b.star, k), home: lerpf(a.home, b.home, k),
+        star_at: mix3(a.star_at, b.star_at, k),
+    }
+}
+/// Which piece must be made before a chapter can open.
+@no_alloc fn waits_for(ch: u32) -> u32 {
+    if ch == 0u32 { return P_FIGURES + 3u32 }
+    if ch == 1u32 { return P_FIGURES + 8u32 }
+    if ch == 2u32 { return P_FIGURES + 14u32 }
+    if ch < 5u32 { return P_FIGURES + 15u32 }
+    if ch == 5u32 { return P_FIGURES + 19u32 }
+    PIECES
+}
+@no_alloc fn story(mut g: Globe, dt: f32) {
+    let ready = g.s.made >= waits_for(g.ch) || g.p[15] > 0.0
+    if !g.open {
+        // The curtain: the world is carved and lit before anyone sees it.
+        if ready && g.s.round >= 3u32 { g.open = true }
+        return
+    }
+    g.shown += dt
+    let end = length(g.ch)
+    if g.t < 0.25 && !ready { g.storm = max(g.storm, 0.8) } else { g.t += dt }
+    // Nobody is hurried on while they are looking round.
+    if g.still < 5.0 && g.t > end - 3.4 && g.t < end - 3.0 && g.storm < 0.5 { g.t = end - 3.4 }
+    if g.t > end - 2.8 && g.t < end { g.storm = max(g.storm, 0.95 * sstep(end - 2.8, end - 1.0, g.t)) }
+    if g.t >= end { step_by(mut g, 1u32) }
+    if g.p[16] > 0.0 {
+        g.ch = fu(g.p[16]) - 1u32
+        g.t = g.p[17]
+        g.from = whole(g.ch).yaw
+        g.storm = g.p[13]
+        g.shown = 20.0
+        g.hint = if g.p[18] > 0.0 { 3.0 } else { 9.0 }
+    }
+    g.storm = damp(g.storm, 0.0, 0.62, dt)
+    let m = mood(g.ch, g.t)
+    g.told = towards(g.told, m, if g.p[16] > 0.0 { 1.0 } else { 1.0 - exp(0.0 - dt * 1.5) })
+}
+
+@no_alloc fn show(mut g: Globe, mut d: [f32], inp: [f32], dt: f32) {
     let asp = g.s.sw.to_f32() / g.s.sh.to_f32()
-    let eye = aim + vec3(sin(a) * cos(up), sin(up), cos(a) * cos(up)) * far
+    let a = whole(g.ch)
+    let b = close(g.ch, g.t)
+    // Turned far from the story, the eye draws back to take in the whole.
+    let away = sstep(0.35, 1.5, abs(wrap_angle(g.turn)))
+    let k = depth_of(g.ch, g.t) * (1.0 - away)
+    let yaw = yaw_now(g) + g.turn
+    let up = clamp(lerpf(a.up, b.up, k) + g.up, -0.05, 1.05)
+    let far = lerpf(a.far, b.far, k)
+    let mut aim = mix3(a.aim, b.aim, k)
+    let mut wide_ = a.wide * pow(b.wide / a.wide, k) * g.zoom
+    // Wide windows leave the left for the words.
+    let side = sstep(1.05, 1.45, asp)
+    if side < 1.0 { wide_ = wide_ / min(asp, 1.0) * lerpf(1.0, 0.94, k) }
+    if g.p[1] > 0.0 {
+        aim = vec3(g.p[3], g.p[4], g.p[5])
+        wide_ = g.p[6]
+    }
+    let dist = if g.p[1] > 0.0 { g.p[1] } else { far }
+    let y = if g.p[1] > 0.0 { g.p[0] } else { yaw }
+    let u = if g.p[1] > 0.0 { g.p[2] } else { up }
+    let mut eye = aim + vec3(sin(y) * cos(u), sin(u), cos(y) * cos(u)) * dist
+    let l = len3(eye)
+    if l < 1.16 { eye = eye * (1.16 / max(l, 0.1)) }
     g.sc.eye = eye
     g.sc.e = axes_look(norm3(aim - eye), vec3(0.0, 1.0, 0.0))
-    g.sc.ty = 0.27 / min(asp, 1.0)
-    if g.p[6] > 0.0 { g.sc.ty = g.p[6] }
+    g.sc.ty = wide_
+    g.sc.shift = vec2(0.26 * side, 0.0 - 0.21 * (1.0 - side) * k)
+    let words = g.sc.dim
+    g.sc.dim = vec2((1.0 - side) * k, side * k)
     g.sc.time = g.time
     g.sc.gain = 1.0
     g.sc.index = 1.2
-    g.sc.room = vec4(cos(a), 0.0 - sin(a), 1.0, 1.0)
-    let sky = vec3(0.16, 0.23, 0.42)
-    g.sc.lit[0] = vec4(sky.x, sky.y, sky.z, 1.0)
-    g.sc.lit[1] = vec4(0.55, 0.70, 1.0, 0.9)
-    let m = norm3(vec3(-0.5, 0.62, 0.55))
-    g.sc.spot[1] = vec4(m.x, m.y, m.z, 0.0)
-    g.sc.lit[2] = vec4(1.0, 0.52, 0.18, 1.2)
-    g.sc.lit[3] = vec4(1.0, 0.68, 0.36, 0.034)
-    g.sc.spot[3] = vec4(0.0, FLOOR + 0.125, STABLE_R + 0.066, 0.062)
-    g.sc.lit[6] = vec4(0.85, 0.92, 1.0, 0.05)
-    g.sc.spot[6] = vec4(0.0, 0.62, 0.05, 0.03)
-    g.sc.mood = vec4(0.012, 0.024, 0.060, 1.0)
-    g.sc.key = 3.0
+    g.sc.room = vec4(cos(y), 0.0 - sin(y), 1.0, if g.open { sstep(0.0, 2.6, g.shown) } else { 0.0 })
+    if g.p[9] > 0.0 { g.sc.room.w = 1.0 }
+    hang(mut g.sc)
+    light(mut g.sc, g.told, g.time)
+    // The water lags behind the glass, so the snow swirls when it is turned.
+    g.lag = damp(g.lag, g.spin, 0.9, dt)
     g.sc.step = min(dt, 0.04)
     g.sc.luck = fract(g.time * 7.137)
-    g.sc.stir = g.p[13]
-    g.sc.whirl = vec4(0.1, g.p[13] * 0.5, 0.05, 0.02)
-    g.sc.focus = far
-    g.sc.blur = g.p[14]
-    let only = g.p[7]
-    if only > 0.0 {
-        // One figure alone, for looking at.
-        g.s.only = fu(only) - 1u32
-        g.sc.index = 1.0001
-        g.sc.lit[0] = vec4(0.45, 0.50, 0.60, 1.0)
-        g.sc.lit[1] = vec4(1.0, 0.86, 0.70, 2.6)
-        g.sc.lit[3].w = 0.0
-        g.sc.lit[6].w = 0.0
-        g.sc.mood = vec4(0.05, 0.06, 0.08, 0.0)
-        let yaw = axes_yaw(g.p[11])
-        for k in 0u32..fu(max(g.p[8], 1.0)) {
-            let id = fu(only) - 1u32 + k
-            place(mut d, mut g.s, mut g.sc, id, vec3(k.to_f32() * 0.23 - 0.345, 0.42, 0.2), 0.25, yaw, vec4(0.0, 0.0, 0.0, 0.0))
-        }
-        return
-    }
+    g.sc.stir = g.storm
+    g.sc.push = g.push
+    g.sc.whirl = vec4(0.06 + clamp(g.lag - g.spin, -2.0, 2.0) * 0.55, g.storm * 0.5, 0.05, 0.02)
+    g.sc.storm = 0.0
+    g.sc.focus = dist
+    g.sc.blur = 0.0
     g.s.only = 99u32
-    puff(mut d, mut g.s, vec4(0.0, 0.62, 0.05, 0.30), vec4(0.85, 0.92, 1.0, 1.0), vec4(1.0, 0.0, 1.0, 1.0))
-    let b = vec3(0.0, FLOOR, STABLE_R)
-    let still = vec4(0.0, 0.0, 0.0, 0.0)
-    place(mut d, mut g.s, mut g.sc, 21u32, b + vec3(0.0, 0.0, 0.045), 0.17, axes_yaw(0.0), still)
-    place(mut d, mut g.s, mut g.sc, 22u32, b + vec3(0.0, 0.0510, 0.046), 0.205, axes_euler(0.62, 0.0, 0.0), still)
-    place(mut d, mut g.s, mut g.sc, 0u32, b + vec3(-0.075, 0.0, 0.030), 0.17, axes_yaw(1.2), still)
-    place(mut d, mut g.s, mut g.sc, 1u32, b + vec3(0.075, 0.0, 0.010), 0.175, axes_yaw(-1.0), still)
+    if !g.open { return }
+    let end = length(g.ch)
+    let come = sstep(0.5, 2.3, g.t) * (1.0 - sstep(end - 1.7, end - 0.3, g.t))
+    if come > 0.01 { cast(mut d, mut g.s, mut g.sc, g.ch, g.t, come, g.time) }
+    star(mut d, mut g.s, g.told, 1.0)
+}
+/// One figure alone, for looking at.
+@no_alloc fn alone(mut g: Globe, mut d: [f32]) {
+    let y = g.p[0]
+    let u = g.p[2]
+    let aim = vec3(g.p[3], g.p[4], g.p[5])
+    let eye = aim + vec3(sin(y) * cos(u), sin(u), cos(y) * cos(u)) * g.p[1]
+    g.sc.eye = eye
+    g.sc.e = axes_look(norm3(aim - eye), vec3(0.0, 1.0, 0.0))
+    g.sc.ty = g.p[6]
+    g.sc.time = g.time
+    g.sc.room = vec4(1.0, 0.0, 1.0, 1.0)
+    let first = fu(g.p[7]) - 1u32
+    g.s.only = first
+    g.sc.index = 1.0001
+    g.sc.lit[0] = vec4(0.45, 0.50, 0.60, 1.0)
+    g.sc.lit[1] = vec4(1.0, 0.86, 0.70, 2.6)
+    g.sc.spot[1] = vec4(-0.516, 0.640, 0.569, 0.0)
+    g.sc.mood = vec4(0.05, 0.06, 0.08, 0.0)
+    for k in 0u32..fu(max(g.p[8], 1.0)) {
+        place(mut d, mut g.s, mut g.sc, first + k, vec3(k.to_f32() * 0.23 - 0.345, 0.42, 0.2), 0.25, axes_yaw(g.p[11]), vec4(0.0, 0.0, 0.0, 0.0))
+    }
+}
+
+// ---------------------------------------------------------------- the lettering
+
+const GAP: f32 = 0.105
+const BLANK: f32 = 0.40
+
+@no_alloc fn long(t: str, from: u32, to: u32) -> f32 {
+    let b = t.as_bytes()
+    let mut x = 0.0
+    for i in from..to {
+        let k = cell_of(b[i].to_u32())
+        x += if k == SPACE { BLANK } else { wide(k) + GAP }
+    }
+    x
+}
+/// How the letters look: size in dots, colour, how strong, and how long since
+/// the first was written (letters follow each other in).
+@copy struct Hand { unit: f32, tone: vec3, a: f32, age: f32, each: f32, shine: f32 }
+
+/// One line of letters from `x`; returns where it ends.
+@no_alloc fn write(mut d: [f32], mut s: Stage, t: str, from: u32, to: u32, x0: f32, y: f32, h: Hand, first: u32) -> f32 {
+    let b = t.as_bytes()
+    let mut x = x0
+    for i in from..to {
+        let k = cell_of(b[i].to_u32())
+        if k == SPACE { x += BLANK * h.unit; continue }
+        let n = (i + first).to_f32() * h.each
+        let c = sstep(n, n + 0.9, h.age)
+        sign(mut d, mut s, k, x, y + (1.0 - c) * h.unit * 0.16, h.unit, h.tone, h.a * c, h.shine)
+        x += (wide(k) + GAP) * h.unit
+    }
+    x
+}
+/// Words set in lines no wider than `room`; `mid` puts each line in the
+/// middle. Returns how many lines there were. With `dry` nothing is drawn.
+@no_alloc fn set_in(mut d: [f32], mut s: Stage, t: str, x: f32, y: f32, room: f32, lead: f32, mid: bool, h: Hand, dry: bool) -> u32 {
+    let b = t.as_bytes()
+    let n = t.len().to_u32()
+    let mut from = 0u32
+    let mut lines = 0u32
+    while from < n {
+        // Take words while they fit.
+        let mut to = from
+        let mut i = from
+        while i <= n {
+            if i == n || b[i].to_u32() == 32u32 {
+                if long(t, from, i) * h.unit > room && to > from { break }
+                to = i
+            }
+            i += 1u32
+        }
+        if !dry {
+            let l = long(t, from, to) * h.unit
+            let _e = write(mut d, mut s, t, from, to, if mid { x - l * 0.5 } else { x }, y + lines.to_f32() * lead, h, 0u32)
+        }
+        lines += 1u32
+        from = to + 1u32
+    }
+    lines
+}
+@no_alloc fn letters(mut g: Globe, mut d: [f32], inp: [f32], dpr: f32) {
+    let w = inp[1]
+    let h = inp[2]
+    let side = w / h > 1.25
+    let gold = vec3(1.0, 0.86, 0.60)
+    let pale = vec3(0.93, 0.88, 0.80)
+    let u = (if side { clamp(h * 0.0285, 15.0, 30.0) } else { clamp(min(w, h * 0.62) * 0.0455, 14.0, 27.0) }) * dpr
+    if !g.open || g.shown < 3.0 {
+        // The title, while the world is carved and as the curtain rises.
+        let a = sstep(0.2, 1.4, g.time) * (1.0 - sstep(0.6, 2.4, g.shown))
+        let big = Hand { unit: u * 1.75, tone: gold, a: a, age: g.time - 0.3, each: 0.09, shine: 0.6 }
+        let t = "Bethlehem"
+        let l = long(t, 0u32, 9u32) * big.unit
+        let _e = write(mut d, mut g.s, t, 0u32, 9u32, (w * dpr - l) * 0.5, h * dpr * 0.47, big, 0u32)
+        let small = Hand { unit: u * 0.86, tone: pale, a: a * 0.75, age: g.time - 1.4, each: 0.04, shine: 0.0 }
+        let v = "The Christmas story, after Luke and Matthew"
+        let _n = set_in(mut d, mut g.s, v, w * dpr * 0.5, h * dpr * 0.47 + u * 2.2, w * dpr * 0.84, u * 1.4, true, small, false)
+        let done = g.s.made.to_f32() / waits_for(0u32).to_f32() * 6.0 + min(g.s.round.to_f32(), 2.0)
+        for i in 0u32..8u32 {
+            let on = sat(done - i.to_f32() + 0.2)
+            sign(mut d, mut g.s, STAR, (w * 0.5 + (i.to_f32() - 3.5) * 24.0) * dpr - u * 0.35, h * dpr * 0.47 + u * 5.4, u * 0.7, gold, a * (0.16 + 0.84 * on), on)
+        }
+        if g.shown < 1.6 { return }
+    }
+    let calm = sstep(2.0, 4.0, g.shown)
+    // The verse.
+    let left = max(inp[3], 0.0) + w * 0.062
+    for i in 0u32..parts(g.ch) {
+        let from = begins(g.ch, i)
+        let end = if i + 1u32 < parts(g.ch) { begins(g.ch, i + 1u32) - 0.9 } else { length(g.ch) - 2.4 }
+        if g.t < from || g.t > end + 0.9 { continue }
+        let t = verse(g.ch, i)
+        let a = (1.0 - sstep(end, end + 0.8, g.t)) * calm
+        let hand = Hand { unit: u, tone: gold, a: a, age: g.t - from, each: 0.028, shine: 0.35 }
+        let lead = u * 1.68
+        let room = (if side { w * 0.31 } else { min(w * 0.86, 620.0) }) * dpr
+        let mut n = set_in(mut d, mut g.s, t, 0.0, 0.0, room, lead, !side, hand, true)
+        // Even lines: as narrow as the same number of lines allows.
+        let mut trim = 0.96
+        while trim > 0.6 && set_in(mut d, mut g.s, t, 0.0, 0.0, room * trim, lead, !side, hand, true) == n { trim -= 0.04 }
+        let room = room * (trim + 0.04)
+        let x = if side { left * dpr } else { w * dpr * 0.5 }
+        let y = if side { h * dpr * 0.47 - (n.to_f32() - 1.0) * lead * 0.5 } else { (max(inp[4], 14.0) + h * 0.028) * dpr + u }
+        let _m = set_in(mut d, mut g.s, t, x, y, room, lead, !side, hand, false)
+        let c = cite(g.ch, i)
+        let low = y + (n.to_f32() - 1.0) * lead + u * 1.75
+        let faint = Hand { unit: u * 0.70, tone: pale, a: a * 0.80, age: g.t - from - 1.2, each: 0.05, shine: 0.0 }
+        let _k = set_in(mut d, mut g.s, c, x, low, room, lead, !side, faint, false)
+    }
+    // Eight stars, one for each chapter.
+    let r = row(inp)
+    for i in 0u32..CHAPTERS {
+        let here = i == g.ch
+        let k = (if here { 1.05 } else { 0.62 }) * 15.0 * dpr
+        let x = (r.x + (i.to_f32() - 3.5) * r.z) * dpr
+        // A star's middle lies half a unit in and 0.42 up.
+        sign(mut d, mut g.s, STAR, x - k * 0.50, r.y * dpr + k * 0.42, k, if here { gold } else { pale }, calm * (if here { 1.0 } else { 0.42 }), if here { 1.0 } else { 0.0 })
+    }
+    let k = 15.0 * dpr
+    let nx = (w - max(inp[5], 0.0) - (if side { 40.0 } else { 26.0 })) * dpr
+    sign(mut d, mut g.s, if g.mute { HUSH } else { NOTE }, nx - k * 0.5, r.y * dpr + k * 0.42, k, pale, calm * 0.62, 0.0)
+    // What a hand can do, said once.
+    if g.hint < 8.0 && g.shown > 9.0 {
+        g.hint += inp[0]
+        let a = sstep(0.0, 1.0, g.hint) * (1.0 - sstep(6.6, 7.8, g.hint))
+        let say = "Turn it, or shake it"
+        let f = Hand { unit: 12.5 * dpr, tone: pale, a: a * 0.72, age: 99.0, each: 0.0, shine: 0.0 }
+        let _h = set_in(mut d, mut g.s, say, r.x * dpr, (r.y - 30.0) * dpr, w * dpr, 20.0, true, f, false)
+    }
 }

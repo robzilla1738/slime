@@ -942,6 +942,8 @@ pub fn f22_last(i: Flat, @binding(0, 0) @uniform frame: Frame, @binding(1, 5) so
     let mut c = unsqueeze(min(source_map.sample_level(soft, i.uv, 0.0).xyz, vec3(3.9, 3.9, 3.9)))
     let g = glow_map.sample_level(soft, i.uv, 0.0).xyz
     c = mix(c, g, 0.085)
+    // Dimmed where the words stand.
+    c = c * (1.0 - 0.62 * frame.many.z * ramp(0.44, 0.10, i.uv.y)) * (1.0 - 0.80 * frame.many.z * ramp(0.86, 0.95, i.uv.y)) * (1.0 - 0.66 * frame.many.w * ramp(0.50, 0.16, i.uv.x))
     let q = (i.uv - 0.5) * vec2(min(frame.res.x / frame.res.y, 1.0), min(frame.res.y / frame.res.x, 1.0))
     c = c * (1.0 - 0.75 * ramp(0.30, 0.80, len2(q)))
     // Keep some of the colour that a plain curve would bleach.

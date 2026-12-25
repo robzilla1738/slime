@@ -1,0 +1,447 @@
+//! The Christmas story in eight chapters, after Luke 2 and Matthew 2: who is
+//! there and what they do, how the lamps burn, where the eye goes, and the
+//! words. The words are the World English Bible, which is in the public domain.
+use globe_shade.{v01_still}
+use globe_core.{Axes, axes_yaw, axes_euler, axes_mul, sat, sstep, lerpf, mix3}
+use globe_scene.{FLOOR, STABLE_R, FIELD_A, FIELD_R, HOUSE_A, HOUSE_R, ROAD_A, PATH_R, polar, land}
+use globe_mesh.{fire_at}
+use globe_stage.{Stage, Scene, place, shade_by, puff}
+
+pub const CHAPTERS: u32 = 8u32
+
+const MARY_KNEELS: u32 = 0u32
+const JOSEPH_STANDS: u32 = 1u32
+const MARY_RIDES: u32 = 2u32
+const JOSEPH_WALKS: u32 = 3u32
+const SHEPHERD_CROOK: u32 = 4u32
+const SHEPHERD_KNEELS: u32 = 5u32
+const SHEPHERD_LAMB: u32 = 6u32
+const ANGEL: u32 = 7u32
+const GOLD_KNEELS: u32 = 8u32
+const INCENSE_STANDS: u32 = 9u32
+const MYRRH_STANDS: u32 = 10u32
+const GOLD_RIDES: u32 = 11u32
+const MARY_SITS: u32 = 14u32
+const HOST: u32 = 15u32
+const DONKEY: u32 = 16u32
+const OX: u32 = 17u32
+const SHEEP: u32 = 18u32
+const SHEEP_LIES: u32 = 19u32
+const CAMEL: u32 = 20u32
+const MANGER: u32 = 21u32
+const CHILD: u32 = 22u32
+
+/// How tall a grown figure of height 1 stands in the glass.
+const TALL: f32 = 0.170
+
+// ---------------------------------------------------------------- the words
+
+/// Part `i` of the words of chapter `ch`; empty when there is no such part.
+@no_alloc pub fn verse(ch: u32, i: u32) -> str {
+    if ch == 0u32 {
+        if i == 0u32 { return "Joseph also went up from Galilee, out of the city of Nazareth, into Judea, to David's city, which is called Bethlehem," }
+        if i == 1u32 { return "to enroll himself with Mary, who was pledged to be married to him as wife, being pregnant." }
+    }
+    if ch == 1u32 {
+        if i == 0u32 { return "She gave birth to her firstborn son. She wrapped him in bands of cloth and laid him in a feeding trough," }
+        if i == 1u32 { return "because there was no room for them in the inn." }
+    }
+    if ch == 2u32 {
+        if i == 0u32 { return "There were shepherds in the same country staying in the field, and keeping watch by night over their flock." }
+        if i == 1u32 { return "Don't be afraid, for behold, I bring you good news of great joy which will be to all the people." }
+        if i == 2u32 { return "For there is born to you today, in David's city, a Savior, who is Christ the Lord." }
+    }
+    if ch == 3u32 {
+        if i == 0u32 { return "Suddenly, there was with the angel a multitude of the heavenly army praising God and saying," }
+        if i == 1u32 { return "Glory to God in the highest, on earth peace, good will toward men." }
+    }
+    if ch == 4u32 && i == 0u32 { return "They came with haste and found both Mary and Joseph, and the baby was lying in the feeding trough." }
+    if ch == 5u32 && i == 0u32 { return "Behold, the star, which they saw in the east, went before them until it came and stood over where the young child was." }
+    if ch == 6u32 {
+        if i == 0u32 { return "They came into the house and saw the young child with Mary, his mother, and they fell down and worshiped him." }
+        if i == 1u32 { return "Opening their treasures, they offered to him gifts: gold, frankincense, and myrrh." }
+    }
+    if ch == 7u32 && i == 0u32 { return "But Mary kept all these sayings, pondering them in her heart." }
+    ""
+}
+/// Where it is written.
+@no_alloc pub fn cite(ch: u32, i: u32) -> str {
+    if ch == 0u32 { return if i == 0u32 { "Luke 2:4, World English Bible" } else { "Luke 2:5" } }
+    if ch == 1u32 { return "Luke 2:7" }
+    if ch == 2u32 { return if i == 0u32 { "Luke 2:8" } else if i == 1u32 { "Luke 2:10" } else { "Luke 2:11" } }
+    if ch == 3u32 { return if i == 0u32 { "Luke 2:13" } else { "Luke 2:14" } }
+    if ch == 4u32 { return "Luke 2:16" }
+    if ch == 5u32 { return "Matthew 2:9" }
+    if ch == 6u32 { return "Matthew 2:11" }
+    "Luke 2:19, World English Bible"
+}
+/// How many parts a chapter's words have.
+@no_alloc pub fn parts(ch: u32) -> u32 {
+    if ch == 2u32 { 3u32 } else if ch == 0u32 || ch == 1u32 || ch == 3u32 || ch == 6u32 { 2u32 } else { 1u32 }
+}
+/// When part `i` begins, in seconds after its chapter does.
+@no_alloc pub fn begins(ch: u32, i: u32) -> f32 {
+    let f = i.to_f32()
+    if ch == 2u32 { return if i == 0u32 { 2.6 } else if i == 1u32 { 12.6 } else { 21.8 } }
+    if ch == 0u32 { return 2.8 + f * 10.2 }
+    if ch == 3u32 { return 2.4 + f * 7.6 }
+    2.8 + f * 9.0
+}
+/// How long a chapter lasts when nobody hurries it.
+@no_alloc pub fn length(ch: u32) -> f32 {
+    if ch == 2u32 { return 33.0 }
+    if ch == 0u32 || ch == 6u32 { return 26.0 }
+    if ch == 5u32 { return 22.0 }
+    if ch == 3u32 { return 23.0 }
+    if ch == 7u32 { return 26.0 }
+    if ch == 4u32 { return 20.0 }
+    24.0
+}
+
+// ---------------------------------------------------------------- the lamps
+
+/// How strongly each lamp burns, and what the sky does.
+@copy
+pub struct Mood {
+    pub sky: vec3, pub far: vec3,
+    pub moon: f32, pub windows: f32, pub manger: f32, pub fire: f32, pub glory: f32, pub star: f32, pub home: f32,
+    pub star_at: vec3,
+}
+@no_alloc pub fn mood(ch: u32, t: f32) -> Mood {
+    let mut m = Mood { sky: vec3(0.17, 0.24, 0.44), far: vec3(0.013, 0.026, 0.066), moon: 0.9, windows: 1.25, manger: 0.0, fire: 0.0, glory: 0.0, star: 0.022, home: 0.0, star_at: vec3(0.0, 0.62, 0.05) }
+    if ch == 0u32 {
+        // Dusk still lies in the west.
+        m.sky = vec3(0.27, 0.25, 0.43)
+        m.far = vec3(0.050, 0.030, 0.062)
+        m.moon = 1.05
+    }
+    if ch == 1u32 || ch == 4u32 || ch == 7u32 {
+        m.manger = 0.034
+        m.star = 0.050
+    }
+    if ch == 7u32 { m.star = 0.060 }
+    if ch == 2u32 {
+        let g = sstep(10.6, 13.4, t)
+        m.fire = 0.026
+        m.star = 0.030
+        m.glory = 0.062 * g
+        m.moon = lerpf(0.95, 0.70, g)
+        m.far = mix3(m.far, vec3(0.040, 0.036, 0.056), g)
+    }
+    if ch == 3u32 {
+        let g = sstep(0.4, 6.0, t)
+        m.fire = 0.020
+        m.glory = 0.055 + 0.045 * g
+        m.star = 0.040
+        m.sky = mix3(m.sky, vec3(0.40, 0.38, 0.47), g)
+        m.far = mix3(m.far, vec3(0.062, 0.052, 0.078), g)
+    }
+    if ch == 5u32 {
+        m.star = 0.075
+        m.sky = vec3(0.15, 0.24, 0.47)
+        m.far = vec3(0.010, 0.026, 0.074)
+        m.home = 0.012
+        m.star_at = star_way(t)
+    }
+    if ch == 6u32 {
+        m.star = 0.070
+        m.home = 0.030
+        m.star_at = star_way(99.0)
+    }
+    m
+}
+/// The star goes before the travellers and stands over the house.
+@no_alloc fn star_way(t: f32) -> vec3 {
+    let k = sstep(1.0, 19.0, t)
+    let q = polar(lerpf(3.02, HOUSE_A, k), lerpf(0.30, 0.44, k))
+    vec3(q.x, lerpf(0.50, 0.130, k), q.y)
+}
+/// Where the lamps that stay put hang.
+@no_alloc pub fn hang(mut sc: Scene) {
+    sc.spot[1] = vec4(-0.516, 0.640, 0.569, 0.0)
+    sc.spot[3] = vec4(0.0, FLOOR + 0.125, STABLE_R + 0.066, 0.062)
+    let f = fire_at()
+    sc.spot[4] = vec4(f.x, f.y + 0.050, f.z, 0.040)
+    let g = polar(FIELD_A, 0.60)
+    sc.spot[5] = vec4(g.x, 0.20, g.y, 0.080)
+    sc.spot[6] = vec4(0.0, 0.62, 0.05, 0.030)
+    let h = polar(HOUSE_A, HOUSE_R + 0.040)
+    sc.spot[7] = vec4(h.x, FLOOR + 0.150, h.y, 0.050)
+}
+/// Set the lamps to a mood.
+@no_alloc pub fn light(mut sc: Scene, m: Mood, time: f32) {
+    let flick = 0.88 + 0.12 * sin(time * 11.0) * sin(time * 7.3) + 0.06 * sin(time * 23.0)
+    sc.lit[0] = vec4(m.sky.x, m.sky.y, m.sky.z, 1.0)
+    sc.lit[1] = vec4(0.55, 0.70, 1.0, m.moon)
+    sc.lit[2] = vec4(1.0, 0.52, 0.18, m.windows)
+    sc.lit[3] = vec4(1.0, 0.68, 0.36, m.manger * (0.97 + 0.03 * sin(time * 1.7)))
+    sc.lit[4] = vec4(1.0, 0.42, 0.11, m.fire * flick)
+    sc.lit[5] = vec4(1.0, 0.86, 0.60, m.glory)
+    sc.lit[6] = vec4(0.85, 0.92, 1.0, m.star)
+    sc.lit[7] = vec4(1.0, 0.62, 0.28, m.home)
+    sc.spot[6] = vec4(m.star_at.x, m.star_at.y, m.star_at.z, 0.030)
+    sc.mood = vec4(m.far.x, m.far.y, m.far.z, 1.0)
+    // The strongest lamp near the figures is the one whose shadows are drawn.
+    sc.key = if m.glory > 0.02 { 5.0 } else if m.fire > 0.0 { 4.0 } else if m.home > 0.01 { 7.0 } else if m.manger > 0.0 { 3.0 } else { 6.0 }
+}
+
+// ---------------------------------------------------------------- the eye
+
+/// Where the eye is: round, up, how far from what it looks at, and how wide it sees.
+@copy pub struct Shot { pub yaw: f32, pub up: f32, pub far: f32, pub aim: vec3, pub wide: f32 }
+
+/// The whole globe, seen from the side where chapter `ch` happens.
+@no_alloc pub fn whole(ch: u32) -> Shot {
+    let mut yaw = 0.0
+    if ch == 0u32 { yaw = ROAD_A }
+    if ch == 2u32 || ch == 3u32 { yaw = FIELD_A }
+    if ch == 5u32 { yaw = 3.05 }
+    if ch == 6u32 { yaw = HOUSE_A }
+    Shot { yaw: yaw, up: 0.13, far: 4.9, aim: vec3(0.0, -0.17, 0.0), wide: 0.280 }
+}
+/// Up close, at moment `t`.
+@no_alloc pub fn close(ch: u32, t: f32) -> Shot {
+    let mut s = whole(ch)
+    if ch == 0u32 {
+        let a = walk_at(t) - 0.03
+        let q = polar(a, 0.66)
+        return Shot { yaw: a - 0.16, up: 0.16, far: 2.05, aim: vec3(q.x, -0.235, q.y), wide: 0.150 }
+    }
+    if ch == 1u32 { return Shot { yaw: 0.20 - t * 0.016, up: 0.10, far: 1.75, aim: vec3(0.0, -0.285, 0.55), wide: 0.150 } }
+    if ch == 2u32 {
+        let g = sstep(9.5, 14.0, t)
+        let q = polar(FIELD_A, 0.52)
+        return Shot { yaw: FIELD_A - 0.22 + t * 0.012, up: 0.09, far: lerpf(1.95, 2.10, g), aim: vec3(q.x, lerpf(-0.27, -0.165, g), q.y), wide: lerpf(0.150, 0.200, g) }
+    }
+    if ch == 3u32 {
+        s.up = 0.03
+        s.far = 3.9
+        s.aim = vec3(0.0, 0.02, 0.0)
+        s.wide = 0.265
+        s.yaw = FIELD_A + 0.15 - t * 0.012
+        return s
+    }
+    if ch == 4u32 { return Shot { yaw: -0.26 + t * 0.022, up: 0.20, far: 1.95, aim: vec3(0.0, -0.285, 0.58), wide: 0.170 } }
+    if ch == 5u32 {
+        let a = ride_at(t) - 0.17
+        let q = polar(a, 0.60)
+        return Shot { yaw: a + 0.10, up: 0.10, far: 2.35, aim: vec3(q.x, -0.12, q.y), wide: 0.225 }
+    }
+    if ch == 6u32 {
+        let q = polar(HOUSE_A, 0.60)
+        return Shot { yaw: HOUSE_A - 0.24 + t * 0.018, up: 0.15, far: 1.95, aim: vec3(q.x, -0.265, q.y), wide: 0.172 }
+    }
+    // Mary and the child, and then slowly away from it all.
+    let k = sstep(9.0, 24.0, t)
+    Shot { yaw: 0.34 - t * 0.012, up: lerpf(0.10, 0.13, k), far: lerpf(1.60, 4.9, k), aim: vec3(0.0, lerpf(-0.30, -0.17, k), lerpf(0.56, 0.0, k)), wide: lerpf(0.115, 0.280, k) }
+}
+
+// ---------------------------------------------------------------- the people
+
+@no_alloc fn road(a: f32) -> f32 { PATH_R + 0.018 * sin(a * 3.0 + 0.6) + 0.010 * sin(a * 7.0) }
+@no_alloc fn walk_at(t: f32) -> f32 { 4.74 + t * 0.0235 }
+@no_alloc fn ride_at(t: f32) -> f32 { 2.72 + t * 0.0225 }
+@no_alloc pub fn glory_at() -> vec3 {
+    let q = polar(FIELD_A + 0.10, 0.44)
+    vec3(q.x, -0.150, q.y)
+}
+/// A place `out` from the middle on the bearing `a`, `side` along the way round.
+@no_alloc fn beside(a: f32, out: f32, side: f32) -> vec3 {
+    let q = polar(a, out) + vec2(cos(a), 0.0 - sin(a)) * side
+    vec3(q.x, land(q), q.y)
+}
+@no_alloc fn walker(mut d: [f32], mut s: Stage, mut sc: Scene, id: u32, a: f32, high: f32, size: f32, k: vec4, tip: f32) {
+    let q = polar(a, road(a))
+    let e = polar(a + 0.05, road(a + 0.05))
+    let w = polar(a - 0.05, road(a - 0.05))
+    let yaw = atan2(e.x - w.x, e.y - w.y)
+    let y = (land(q) + land(e) + land(w)) * 0.3333
+    place(mut d, mut s, mut sc, id, vec3(q.x, y + high, q.y), size, axes_mul(axes_yaw(yaw), axes_euler(tip, 0.0, 0.0)), k)
+}
+@no_alloc fn family(mut d: [f32], mut s: Stage, mut sc: Scene, k: vec4, near: f32) {
+    let b = vec3(0.0, FLOOR, STABLE_R)
+    place(mut d, mut s, mut sc, MANGER, b + vec3(0.0, 0.0, 0.045), TALL, axes_yaw(0.0), k)
+    place(mut d, mut s, mut sc, CHILD, b + vec3(0.0, 0.0510, 0.046), 0.205, axes_euler(0.62, 0.0, 0.0), k)
+    place(mut d, mut s, mut sc, MARY_KNEELS, b + vec3(-0.075 - near, 0.0, 0.030), TALL, axes_yaw(1.2), k)
+    place(mut d, mut s, mut sc, JOSEPH_STANDS, b + vec3(0.075 + near, 0.0, 0.010), 0.175, axes_yaw(-1.0), k)
+    shade_by(mut sc, b + vec3(-0.080, 0.050, 0.025), 0.030)
+    shade_by(mut sc, b + vec3(0.080, 0.060, 0.005), 0.030)
+    // A quiet light about the child.
+    puff(mut d, mut s, vec4(0.0, FLOOR + 0.085, STABLE_R + 0.040, 0.115), vec4(1.0, 0.70, 0.36, 0.22 * (1.0 - k.z)), vec4(0.0, 0.0, 1.0, 0.8))
+}
+@no_alloc fn beasts(mut d: [f32], mut s: Stage, mut sc: Scene, k: vec4) {
+    let b = vec3(0.0, FLOOR, STABLE_R)
+    place(mut d, mut s, mut sc, OX, b + vec3(-0.115, 0.0, -0.085), 0.150, axes_yaw(0.80), k)
+    place(mut d, mut s, mut sc, DONKEY, b + vec3(0.110, 0.0, -0.095), 0.150, axes_yaw(-0.62), k)
+}
+@no_alloc fn flock(mut d: [f32], mut s: Stage, mut sc: Scene, k: vec4) {
+    for i in 0u32..5u32 {
+        let f = i.to_f32()
+        let a = FIELD_A + 0.30 + 0.115 * f - (if i == 4u32 { 0.86 } else { 0.0 })
+        let p = beside(a, 0.635 - 0.075 * abs(sin(f * 2.6)), 0.0)
+        place(mut d, mut s, mut sc, SHEEP_LIES, p, 0.105 + 0.006 * sin(f * 5.0), axes_yaw(a - 1.2 + f * 1.7), k)
+        shade_by(mut sc, p + vec3(0.0, 0.020, 0.0), 0.022)
+    }
+    for i in 0u32..4u32 {
+        let f = i.to_f32()
+        let a = FIELD_A - 0.30 - 0.125 * f
+        let p = beside(a, 0.615 + 0.055 * sin(f * 2.1 + 0.8), 0.0)
+        place(mut d, mut s, mut sc, SHEEP, p, 0.110 + 0.006 * cos(f * 4.0), axes_yaw(a + 0.8 + f * 1.3), k)
+        shade_by(mut sc, p + vec3(0.0, 0.030, 0.0), 0.022)
+    }
+}
+@no_alloc fn fire(mut d: [f32], mut s: Stage, a: f32, time: f32) {
+    let f = fire_at()
+    for i in 0u32..4u32 {
+        let k = i.to_f32()
+        puff(mut d, mut s, vec4(f.x + 0.007 * sin(k * 2.2), f.y + 0.036 + 0.004 * cos(k * 3.0), f.z + 0.007 * cos(k * 2.2), 0.036 - 0.003 * k), vec4(1.0, 0.6, 0.2, 0.62 * a), vec4(2.0, k * 0.23 + 0.1, 0.62, 1.0))
+    }
+    puff(mut d, mut s, vec4(f.x, f.y + 0.030, f.z, 0.12), vec4(1.0, 0.42, 0.12, 0.30 * a), vec4(0.0, 0.0, 1.0, 1.0))
+    // Sparks go up with the smoke.
+    for i in 0u32..7u32 {
+        let k = i.to_f32()
+        let life = fract(time * (0.30 + 0.05 * k) + k * 0.37)
+        let w = 0.012 + 0.030 * life
+        puff(mut d, mut s, vec4(f.x + w * sin(k * 2.4 + time * 1.3), f.y + 0.05 + 0.17 * life, f.z + w * cos(k * 3.1 + time), 0.0055), vec4(1.0, 0.45, 0.12, 1.3 * a * (1.0 - life)), vec4(5.0, k, 1.0, 1.0))
+    }
+}
+@no_alloc fn angel(mut d: [f32], mut s: Stage, mut sc: Scene, a: f32, time: f32) {
+    if a <= 0.01 { return }
+    let g = glory_at()
+    let y = g.y + 0.010 * sin(time * 1.1) + 0.05 * (1.0 - a)
+    let at = vec3(g.x, y, g.z)
+    place(mut d, mut s, mut sc, ANGEL, at, 0.235, axes_yaw(FIELD_A - 0.02), vec4(2.4, 0.0, 1.0 - a, 1.0))
+    let back = polar(FIELD_A, 1.0)
+    puff(mut d, mut s, vec4(at.x - back.x * 0.05, y + 0.155, at.z - back.y * 0.05, 0.40), vec4(1.0, 0.82, 0.50, 0.34 * a), vec4(4.0, 0.0, 1.0, 1.0))
+    puff(mut d, mut s, vec4(at.x, y + 0.222, at.z, 0.048), vec4(1.0, 0.86, 0.52, 0.75 * a), vec4(3.0, 0.0, 1.0, 1.0))
+}
+
+/// Everybody in chapter `ch` at `t` seconds into it. `a` is how far they have
+/// come out of the snow, 0 to 1.
+@no_alloc
+pub fn cast(mut d: [f32], mut s: Stage, mut sc: Scene, ch: u32, t: f32, a: f32, time: f32) {
+    let still = vec4(0.0, 0.0, 1.0 - a, 0.0)
+    if ch == 0u32 {
+        let at = walk_at(t)
+        let step = 4.2
+        walker(mut d, mut s, mut sc, JOSEPH_WALKS, at + 0.150, 0.0, 0.176, vec4(step, 0.0, 1.0 - a, 0.0), 0.0)
+        let bob = 0.0016 * sin(time * step * 2.0)
+        walker(mut d, mut s, mut sc, DONKEY, at - 0.030, bob, 0.165, vec4(step, 0.25, 1.0 - a, 0.0), 0.0)
+        walker(mut d, mut s, mut sc, MARY_RIDES, at - 0.042, 0.165 * 0.60 + bob, 0.155, vec4(0.0, 0.0, 1.0 - a, 0.0), 0.02 * sin(time * step))
+        for i in 0u32..3u32 {
+            let f = i.to_f32()
+            let q = polar(at + 0.150 - 0.095 * f, road(at + 0.15 - 0.095 * f))
+            shade_by(mut sc, vec3(q.x, land(q) + 0.055, q.y), 0.032)
+        }
+    }
+    if ch == 1u32 {
+        family(mut d, mut s, mut sc, still, 0.0)
+        beasts(mut d, mut s, mut sc, still)
+    }
+    if ch == 2u32 || ch == 3u32 {
+        let up = if ch == 2u32 { sstep(10.4, 13.0, t) } else { 1.0 }
+        flock(mut d, mut s, mut sc, still)
+        let c = beside(FIELD_A, 0.585, 0.105)
+        let e = beside(FIELD_A, 0.600, -0.115)
+        let h = beside(FIELD_A, 0.700, 0.150)
+        place(mut d, mut s, mut sc, SHEPHERD_CROOK, c, 0.170, axes_yaw(FIELD_A - 1.35 - 0.75 * up), still)
+        place(mut d, mut s, mut sc, SHEPHERD_KNEELS, e, 0.165, axes_yaw(FIELD_A + 1.25 + 0.65 * up), still)
+        place(mut d, mut s, mut sc, SHEPHERD_LAMB, h, 0.158, axes_yaw(FIELD_A - 1.50 - 0.60 * up), still)
+        shade_by(mut sc, c + vec3(0.0, 0.06, 0.0), 0.030)
+        shade_by(mut sc, e + vec3(0.0, 0.05, 0.0), 0.032)
+        shade_by(mut sc, h + vec3(0.0, 0.06, 0.0), 0.028)
+        fire(mut d, mut s, a, time)
+        angel(mut d, mut s, mut sc, up * a, time)
+    }
+    if ch == 3u32 {
+        // The multitude: rank on rank, up into the dome.
+        for i in 0u32..21u32 {
+            let row = if i < 9u32 { 0u32 } else if i < 16u32 { 1u32 } else { 2u32 }
+            let n = if row == 0u32 { 9.0 } else if row == 1u32 { 7.0 } else { 5.0 }
+            let j = i.to_f32() - (if row == 0u32 { 0.0 } else if row == 1u32 { 9.0 } else { 16.0 }) - (n - 1.0) * 0.5
+            let f = row.to_f32()
+            let come = sstep(0.8 + 0.18 * i.to_f32(), 3.4 + 0.18 * i.to_f32(), t) * a
+            if come <= 0.01 { continue }
+            let b = FIELD_A + j * (0.25 - 0.012 * f)
+            let r = 0.62 - 0.17 * f + 0.02 * sin(i.to_f32() * 2.3)
+            let q = polar(b, r)
+            let y = 0.145 + 0.190 * f - 0.013 * j * j + 0.010 * sin(time * 0.9 + i.to_f32() * 1.7) + 0.10 * (1.0 - come)
+            place(mut d, mut s, mut sc, HOST, vec3(q.x, y, q.y), 0.150 - 0.010 * f, axes_yaw(lerpf(b, FIELD_A, 0.5)), vec4(2.6, i.to_f32() * 0.17, 1.0 - come, 1.0))
+        }
+        let g = sstep(1.0, 6.0, t) * a
+        for i in 0u32..5u32 {
+            let j = i.to_f32() - 2.0
+            let q = polar(FIELD_A + j * 0.42, 0.34)
+            puff(mut d, mut s, vec4(q.x, 0.36 - 0.05 * j * j, q.y, 0.46), vec4(1.0, 0.80, 0.48, 0.16 * g), vec4(if i == 2u32 { 4.0 } else { 0.0 }, j, 1.0, 1.0))
+        }
+    }
+    if ch == 4u32 {
+        family(mut d, mut s, mut sc, still, 0.012)
+        beasts(mut d, mut s, mut sc, still)
+        let b = vec3(0.0, 0.0, STABLE_R)
+        let p = vec3(-0.150, land(vec2(-0.150, STABLE_R + 0.135)), 0.135) + b
+        let q = vec3(0.140, land(vec2(0.140, STABLE_R + 0.120)), 0.120) + b
+        let r = vec3(0.225, land(vec2(0.225, STABLE_R + 0.060)), 0.060) + b
+        place(mut d, mut s, mut sc, SHEPHERD_KNEELS, q, 0.160, axes_yaw(-2.15), still)
+        place(mut d, mut s, mut sc, SHEPHERD_LAMB, p, 0.158, axes_yaw(2.05), still)
+        place(mut d, mut s, mut sc, SHEPHERD_CROOK, r, 0.170, axes_yaw(-1.75), still)
+        let l = vec3(-0.055, land(vec2(-0.055, STABLE_R + 0.175)), 0.175) + b
+        place(mut d, mut s, mut sc, SHEEP_LIES, l, 0.100, axes_yaw(2.3), still)
+        let m = vec3(-0.245, land(vec2(-0.245, STABLE_R + 0.080)), 0.080) + b
+        place(mut d, mut s, mut sc, SHEEP, m, 0.105, axes_yaw(1.3), still)
+        shade_by(mut sc, p + vec3(0.0, 0.06, 0.0), 0.028)
+        shade_by(mut sc, q + vec3(0.0, 0.05, 0.0), 0.030)
+        shade_by(mut sc, r + vec3(0.0, 0.06, 0.0), 0.026)
+        shade_by(mut sc, l + vec3(0.0, 0.02, 0.0), 0.020)
+    }
+    if ch == 5u32 {
+        let at = ride_at(t)
+        for i in 0u32..3u32 {
+            let f = i.to_f32()
+            let b = at - 0.270 * f
+            let step = 3.0 + 0.10 * f
+            let sway = 0.0022 * sin(time * step * 2.0 + f)
+            walker(mut d, mut s, mut sc, CAMEL, b, sway, 0.158, vec4(step, 0.31 * f, 1.0 - a, 0.0), 0.0)
+            walker(mut d, mut s, mut sc, GOLD_RIDES + i, b - 0.002, 0.158 * 1.02 + sway, 0.150, vec4(0.0, 0.0, 1.0 - a, 0.0), 0.030 * sin(time * step + f))
+            let q = polar(b, road(b))
+            shade_by(mut sc, vec3(q.x, land(q) + 0.10, q.y), 0.040)
+        }
+    }
+    if ch == 6u32 {
+        let o = HOUSE_R + 0.055
+        let m = beside(HOUSE_A, o, 0.022)
+        place(mut d, mut s, mut sc, MARY_SITS, vec3(m.x, FLOOR, m.z), 0.170, axes_yaw(HOUSE_A - 0.10), still)
+        let j = beside(HOUSE_A, HOUSE_R + 0.115, -0.115)
+        place(mut d, mut s, mut sc, JOSEPH_STANDS, j, 0.175, axes_yaw(HOUSE_A + 0.55), still)
+        let g = beside(HOUSE_A, HOUSE_R + 0.175, 0.105)
+        let i = beside(HOUSE_A, HOUSE_R + 0.175, -0.060 - 0.105)
+        let y = beside(HOUSE_A, HOUSE_R + 0.145, 0.195)
+        place(mut d, mut s, mut sc, GOLD_KNEELS, g, 0.165, axes_yaw(HOUSE_A - 2.25), still)
+        place(mut d, mut s, mut sc, INCENSE_STANDS, i, 0.172, axes_yaw(HOUSE_A + 1.90), still)
+        place(mut d, mut s, mut sc, MYRRH_STANDS, y, 0.172, axes_yaw(HOUSE_A - 1.80), still)
+        for k in 0u32..2u32 {
+            let f = k.to_f32()
+            let c = beside(HOUSE_A - 0.62 - 0.26 * f, 0.66 - 0.05 * f, 0.0)
+            place(mut d, mut s, mut sc, CAMEL, c, 0.158, axes_yaw(HOUSE_A + 0.6 + f * 0.8), still)
+            shade_by(mut sc, c + vec3(0.0, 0.09, 0.0), 0.040)
+        }
+        shade_by(mut sc, vec3(m.x, FLOOR + 0.05, m.z), 0.030)
+        shade_by(mut sc, j + vec3(0.0, 0.07, 0.0), 0.028)
+        shade_by(mut sc, g + vec3(0.0, 0.05, 0.0), 0.030)
+        shade_by(mut sc, i + vec3(0.0, 0.07, 0.0), 0.028)
+        shade_by(mut sc, y + vec3(0.0, 0.07, 0.0), 0.028)
+        puff(mut d, mut s, vec4(m.x, FLOOR + 0.105, m.z, 0.13), vec4(1.0, 0.72, 0.40, 0.20 * a), vec4(0.0, 0.0, 1.0, 1.0))
+    }
+    if ch == 7u32 {
+        family(mut d, mut s, mut sc, still, 0.0)
+        beasts(mut d, mut s, mut sc, still)
+        let l = vec3(0.120, land(vec2(0.120, STABLE_R + 0.150)), STABLE_R + 0.150)
+        place(mut d, mut s, mut sc, SHEEP_LIES, l, 0.105, axes_yaw(-2.4), still)
+        shade_by(mut sc, l + vec3(0.0, 0.02, 0.0), 0.020)
+    }
+}
+/// The star itself.
+@no_alloc pub fn star(mut d: [f32], mut s: Stage, m: Mood, a: f32) {
+    let k = m.star * 16.0
+    puff(mut d, mut s, vec4(m.star_at.x, m.star_at.y, m.star_at.z, 0.22 + 0.10 * min(k, 1.3)), vec4(0.85, 0.92, 1.0, (0.25 + 0.75 * min(k, 1.2)) * a), vec4(1.0, 0.0, 1.0, 1.0))
+}
