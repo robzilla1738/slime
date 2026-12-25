@@ -2,7 +2,14 @@
 # Run after verifying the archive digest, from any working directory.
 set -euo pipefail
 prefix=$(cd "$(dirname "$0")/.." && pwd)
-(cd "$prefix" && sha256sum --check --quiet files.sha256)
+if command -v sha256sum >/dev/null 2>&1; then
+    (cd "$prefix" && sha256sum --check --quiet files.sha256)
+elif command -v shasum >/dev/null 2>&1; then
+    (cd "$prefix" && shasum -a 256 --check --quiet files.sha256)
+else
+    echo "Missing sha256sum / shasum" >&2
+    exit 1
+fi
 
 resolve_tool() {
     local candidate
@@ -85,7 +92,9 @@ ld_lld_bin=$(resolve_tool "${lld_candidates[@]}" || true)
 
 node -e 'if (Number(process.versions.node.split(".")[0]) < 18) throw Error("Node 18 or newer required")'
 "$prefix/bin/slime" --version
-"$prefix/bin/slime-lens" verify
+if [[ -x "$prefix/bin/slime-lens" ]]; then
+    "$prefix/bin/slime-lens" verify
+fi
 "$clang_bin" --version | head -1
 "$wasm_ld_bin" --version
 if [[ -n "$ld_lld_bin" ]]; then

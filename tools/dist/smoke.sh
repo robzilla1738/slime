@@ -3,7 +3,9 @@
 set -euo pipefail
 prefix=$(cd "$(dirname "$0")/.." && pwd)
 "$prefix/bin/slime-verify"
-"$prefix/bin/slime-lens" smoke
+if [[ -x "$prefix/bin/slime-lens" ]]; then
+    "$prefix/bin/slime-lens" smoke
+fi
 slime="$prefix/bin/slime"
 work=$(mktemp -d)
 echo "Testing in $work"
@@ -36,7 +38,17 @@ cat >>demo_app/slime.toml <<'TOML'
 [dependencies]
 demo_lib = { path = "../demo_lib" }
 TOML
-sed -i '/^@!budget/a use demo_lib.{VecPair, dot2}' demo_app/main.slime
+python3 - <<'PY'
+from pathlib import Path
+p = Path("demo_app/main.slime")
+lines = p.read_text().splitlines(keepends=True)
+out = []
+for line in lines:
+    out.append(line)
+    if line.startswith("@!budget"):
+        out.append("use demo_lib.{VecPair, dot2}\n")
+p.write_text("".join(out))
+PY
 cat >>demo_app/main.slime <<'SLIME'
 test "offline dependency" {
     let v = VecPair { x: 3.0, y: 4.0 }
@@ -59,6 +71,19 @@ cp -R "$prefix/share/slime"/{packages,std,bench} .
 SLIME_BIN="$slime" node packages/priority_queue/tests/graphs.mjs
 SLIME="$slime" node packages/owned_index/check.mjs
 SLIME="$slime" node packages/stream_parser/check.mjs
+# Verify stream_parser works when copied alone without sibling std/.
+standalone=$(mktemp -d "${TMPDIR:-/tmp}/slime-scan-solo.XXXXXX")
+cp -R "$prefix/share/slime/packages/stream_parser" "$standalone/stream_parser"
+SLIME="$slime" node "$standalone/stream_parser/check.mjs"
+rm -rf "$standalone"
+# Verify bundled POSIX stream runtime test compiles and passes offline.
+streams_tmp=$(mktemp -d "${TMPDIR:-/tmp}/slime-streams.XXXXXX")
+clang -std=c11 -O2 -Wall -Wextra -Werror -pedantic \
+    "$prefix/share/slime/runtime/slime-rt-native/slime_streams.c" \
+    "$prefix/share/slime/runtime/slime-rt-native/test_streams.c" \
+    -o "$streams_tmp/test_streams"
+"$streams_tmp/test_streams" "$streams_tmp"
+rm -rf "$streams_tmp"
 "$prefix/bin/slime-verify"
 SLIME="$slime" "$prefix/bin/slime-check-upgrade"
 echo "Installed toolchain smoke test passed"

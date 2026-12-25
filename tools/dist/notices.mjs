@@ -13,7 +13,8 @@ for(const id of ids){
 }
 const external=packages.filter(p=>ids.has(p.id) && !workspace_members.includes(p.id));
 external.sort((a,b)=>a.id.localeCompare(b.id,"en"));
-const text=["Third-party crates in the Linux CLI dependency graph, including build tools."];
+const platformLabel=process.argv[3] || "CLI";
+const text=[`Third-party crates in the ${platformLabel} dependency graph, including build tools.`];
 for(const p of external){
   const dir=dirname(p.manifest_path);
   const names=new Set(readdirSync(dir,{withFileTypes:true})
