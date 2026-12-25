@@ -7,10 +7,19 @@ use crate::templates::ProjectTemplate;
 pub enum RunBackend {
     /// Deterministic MIR Reference Oracle (`slime-vm`).
     Vm,
-    /// Native x86-64 Cranelift JIT (`slime-cranelift`).
+    /// Native Cranelift JIT (`slime-cranelift`).
     Jit,
-    /// Ahead-of-time LLVM 18 `-O3` executable (`slime-llvm`).
+    /// Ahead-of-time LLVM `-O3` executable (`slime-llvm`).
     Native,
+}
+
+/// Execution backend selected for `slime test`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TestBackend {
+    /// Deterministic MIR Reference Oracle (`slime-vm`).
+    Vm,
+    /// Native Cranelift JIT (`slime-cranelift`).
+    Jit,
 }
 
 /// Output target selected for `slime build`.
@@ -87,7 +96,7 @@ pub enum Command {
         /// Check formatting without rewriting the file.
         check: bool,
     },
-    /// `slime run <file> [--fn <name>] [--arg <spec>]... [--backend vm|jit|native] [--json]`
+    /// `slime run <file> [--fn <name>] [--arg <spec>]... [--backend vm|jit|native] [--jit-verify] [--json]`
     Run {
         /// Source file path.
         file: String,
@@ -97,15 +106,21 @@ pub enum Command {
         args: Vec<String>,
         /// Execution backend.
         backend: RunBackend,
+        /// Enable Cranelift shadow/epoch memory verifier (requires `--backend jit`).
+        jit_verify: bool,
         /// Emit JSON result.
         json: bool,
     },
-    /// `slime test <file|pkg> [--locked] [--offline] [--json] [--filter <pat>]`
+    /// `slime test <file|pkg> [--backend vm|jit] [--jit-verify] [--locked] [--offline] [--json] [--filter <pat>]`
     Test {
         /// Source file or package directory / `slime.toml` path.
         file: String,
         /// Substring filter for test names.
         filter: Option<String>,
+        /// Execution backend.
+        backend: TestBackend,
+        /// Enable Cranelift shadow/epoch memory verifier (requires `--backend jit`).
+        jit_verify: bool,
         /// Enforce `slime.lock` verification.
         locked: bool,
         /// Forbid network/non-local fetches.
@@ -452,6 +467,7 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
     let mut func = None;
     let mut fn_args = Vec::new();
     let mut backend = RunBackend::Vm;
+    let mut jit_verify = false;
     let mut json = false;
     let mut i = 0;
     while i < args.len() {
@@ -467,6 +483,7 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
                     _ => return Err(format!("unknown backend `{b}` (expected vm|jit|native)")),
                 };
             }
+            "--jit-verify" => jit_verify = true,
             "--json" => json = true,
             f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime run`")),
             pos => {
@@ -478,11 +495,15 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
         }
         i += 1;
     }
+    if jit_verify && backend != RunBackend::Jit {
+        return Err("--jit-verify requires --backend jit".to_owned());
+    }
     Ok(Command::Run {
         file: file.ok_or_else(|| "missing <file> for `slime run`".to_owned())?,
         func,
         args: fn_args,
         backend,
+        jit_verify,
         json,
     })
 }
@@ -490,6 +511,8 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
 fn parse_test(args: &[String]) -> Result<Command, String> {
     let mut file = None;
     let mut filter = None;
+    let mut backend = TestBackend::Vm;
+    let mut jit_verify = false;
     let mut locked = false;
     let mut offline = false;
     let mut json = false;
@@ -497,6 +520,15 @@ fn parse_test(args: &[String]) -> Result<Command, String> {
     while i < args.len() {
         match args[i].as_str() {
             "--filter" => filter = Some(next_arg(args, &mut i, "--filter")?),
+            "--backend" => {
+                let b = next_arg(args, &mut i, "--backend")?;
+                backend = match b.as_str() {
+                    "vm" => TestBackend::Vm,
+                    "jit" => TestBackend::Jit,
+                    _ => return Err(format!("unknown test backend `{b}` (expected vm|jit)")),
+                };
+            }
+            "--jit-verify" => jit_verify = true,
             "--locked" => locked = true,
             "--offline" => offline = true,
             "--json" => json = true,
@@ -510,9 +542,14 @@ fn parse_test(args: &[String]) -> Result<Command, String> {
         }
         i += 1;
     }
+    if jit_verify && backend != TestBackend::Jit {
+        return Err("--jit-verify requires --backend jit".to_owned());
+    }
     Ok(Command::Test {
         file: file.ok_or_else(|| "missing <file|pkg> for `slime test`".to_owned())?,
         filter,
+        backend,
+        jit_verify,
         locked,
         offline,
         json,
@@ -1045,6 +1082,10 @@ Commands:
   map [--sig] [--path DIR] [glob] [--json]       List packages, files, AST items, and signatures
   explain <E0xxx|E_*|topic> [--json]             Explain a compiler error code or language topic
   explain --list [--json]                        List all error codes and documentation topics
+  explain codegen <file|pkg> --fn NAME [--target native|web|gpu] [--opt speed|size|none]
+                  [--target-cpu generic|x86-64-v3|apple-m1|native]
+                  [--simd128|--no-simd128] [--json]
+                                                 Explain MIR, traps, allocs, SIMD, bytes, and GPU bindings
   check <file|pkg> [--locked] [--offline] [--json]
                                                  Parse, resolve, and type-check source or package
   upgrade-diff <path> [--baseline OLD.wasm] [--json]
@@ -1052,10 +1093,10 @@ Commands:
   upgrade-diff OLD NEW [--consumer DIR]... [--repin] [--json]
                                                  Check package changes and consumers (exit 3 on breakage)
   fmt <file> [--check]                           Format source (or verify formatting)
-  run <file> [--fn F] [--arg T:V] [--backend vm|jit|native] [--json]
+  run <file> [--fn F] [--arg T:V] [--backend vm|jit|native] [--jit-verify] [--json]
                                                  Compile and execute a Slime function
-  test <file|pkg> [--filter PAT] [--locked] [--offline] [--json]
-                                                 Run all `test \"name\" { ... }` blocks in VM
+  test <file|pkg> [--filter PAT] [--backend vm|jit] [--jit-verify] [--locked] [--offline] [--json]
+                                                 Run all `test \"name\" { ... }` blocks in VM or verified JIT
   build <file|pkg> [--target native|web|web-worklet|clap|c|swift|rust|windows-x86_64-msvc] [--lib] [--window]
                    [--release|--dev] [--debug] [--opt size|speed]
                    [--target-cpu generic|x86-64-v3|apple-m1|native]

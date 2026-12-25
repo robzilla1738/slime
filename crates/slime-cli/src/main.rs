@@ -2,6 +2,7 @@
 
 mod args;
 mod cartridge;
+mod codegen_explain;
 mod commands;
 mod debugging;
 mod explain;
@@ -88,15 +89,18 @@ fn main() {
             func,
             args,
             backend,
+            jit_verify,
             json,
-        } => commands::cmd_run(&file, func.as_deref(), &args, backend, json),
+        } => commands::cmd_run(&file, func.as_deref(), &args, backend, jit_verify, json),
         Command::Test {
             file,
             filter,
+            backend,
+            jit_verify,
             locked,
             offline,
             json,
-        } => commands::cmd_test(&file, filter.as_deref(), locked, offline, json),
+        } => commands::cmd_test(&file, filter.as_deref(), backend, jit_verify, locked, offline, json),
         Command::Build {
             file,
             target,

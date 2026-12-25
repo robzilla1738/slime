@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::time::{Duration, Instant};
 
-use slime_cranelift::{JitOptions, LiveSession, VerifyMode};
+use slime_cranelift::{CraneliftError, JitOptions, LiveSession, VerifyMode};
 use slime_db::SlimeDb;
 use slime_diagnostics::{
     render_diagnostics_human, render_diagnostics_json, ColorMode, Diagnostic, FileId, RenderConfig,
@@ -36,7 +36,7 @@ use slime_syntax::ast::ItemKind;
 use slime_syntax::{format_source, parse};
 use slime_vm::{Value, Vm, VmError};
 
-use crate::args::{BuildTarget, RunBackend};
+use crate::args::{BuildTarget, RunBackend, TestBackend};
 pub(crate) use crate::cartridge::cmd_why;
 use crate::cartridge::{
     build_clap_cartridge, build_rust_cartridge, build_swift_cartridge,
@@ -109,7 +109,7 @@ pub(crate) fn json_escape(s: &str) -> String {
     out
 }
 
-fn module_stem(file: &str) -> String {
+pub(crate) fn module_stem(file: &str) -> String {
     Path::new(file)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -121,13 +121,13 @@ pub(crate) fn read_source(file: &str) -> Result<String, String> {
     fs::read_to_string(file).map_err(|e| format!("failed to read `{file}`: {e}"))
 }
 
-fn render_diags(file: &str, source: &str, diags: &[Diagnostic], json: bool) -> String {
+pub(crate) fn render_diags(file: &str, source: &str, diags: &[Diagnostic], json: bool) -> String {
     let mut sm = SourceMap::new();
     sm.add_file(file, source);
     render_mapped_diags(&sm, diags, json)
 }
 
-fn render_mapped_diags(sm: &SourceMap, diags: &[Diagnostic], json: bool) -> String {
+pub(crate) fn render_mapped_diags(sm: &SourceMap, diags: &[Diagnostic], json: bool) -> String {
     if json {
         render_diagnostics_json(diags, sm)
     } else {
@@ -146,7 +146,7 @@ pub(crate) fn compile_verified_mir(file: &str, source: &str) -> Result<MirModule
     compile_verified_mir_with_profile(file, source, BuildProfile::Dev, TargetKind::Native)
 }
 
-fn compile_verified_mir_with_profile(
+pub(crate) fn compile_verified_mir_with_profile(
     file: &str,
     source: &str,
     profile: BuildProfile,
@@ -160,7 +160,7 @@ fn compile_verified_mir_with_profile(
     Ok(mir)
 }
 
-fn resolve_package_dir(input: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_package_dir(input: &str) -> Option<PathBuf> {
     let p = Path::new(input);
     if p.is_dir() && p.join("slime.toml").is_file() {
         return Some(p.to_path_buf());
@@ -190,7 +190,7 @@ fn find_repo_runtime_dir() -> Option<PathBuf> {
     path.join("slime-rt-native/slime_window_x11.c").is_file().then_some(path)
 }
 
-fn detect_app_adapter(
+pub(crate) fn detect_app_adapter(
     interop: Option<&slime_interop::ExportModule>,
     mir: &MirModule,
 ) -> Option<slime_llvm::AppAdapterSpec> {
@@ -589,12 +589,13 @@ pub fn cmd_fmt(file: &str, check: bool) -> Result<i32, String> {
     Ok(0)
 }
 
-/// `slime run <file> [--fn F] [--arg T:V] [--backend vm|jit|native] [--json]`
+/// `slime run <file> [--fn F] [--arg T:V] [--backend vm|jit|native] [--jit-verify] [--json]`
 pub fn cmd_run(
     file: &str,
     func_opt: Option<&str>,
     raw_args: &[String],
     backend: RunBackend,
+    jit_verify: bool,
     json: bool,
 ) -> Result<i32, String> {
     let source = read_source(file)?;
@@ -648,14 +649,14 @@ pub fn cmd_run(
             }
         }
         RunBackend::Jit => {
-            let mut session = LiveSession::new(
-                mir,
-                JitOptions {
-                    verify_mode: VerifyMode::Full,
-                    ..JitOptions::default()
-                },
-            )
-            .map_err(|e| e.to_string())?;
+            let mut jit_opts = JitOptions {
+                verify_mode: VerifyMode::Full,
+                ..JitOptions::default()
+            };
+            if jit_verify {
+                jit_opts = jit_opts.with_verify(true);
+            }
+            let mut session = LiveSession::new(mir, jit_opts).map_err(|e| e.to_string())?;
             let v = session.call_by_name(&target_name, vals).map_err(|e| e.to_string())?;
             ("jit", format_value(&v), value_to_json(&v))
         }
@@ -721,10 +722,12 @@ pub fn cmd_run(
     Ok(0)
 }
 
-/// `slime test <file|pkg> [--filter PAT] [--locked] [--offline] [--json]`
+/// `slime test <file|pkg> [--filter PAT] [--backend vm|jit] [--jit-verify] [--locked] [--offline] [--json]`
 pub fn cmd_test(
     file: &str,
     filter: Option<&str>,
+    backend: TestBackend,
+    jit_verify: bool,
     locked: bool,
     offline: bool,
     json: bool,
@@ -779,9 +782,25 @@ pub fn cmd_test(
         tests.push((label, f.name.clone()));
     }
 
+    let backend_name = match backend {
+        TestBackend::Vm => "vm",
+        TestBackend::Jit => "jit",
+    };
+    let mut jit_opts = JitOptions {
+        verify_mode: VerifyMode::Full,
+        ..JitOptions::default()
+    };
+    if jit_verify {
+        jit_opts = jit_opts.with_verify(true);
+    }
+    let effective_verify = backend == TestBackend::Jit && jit_opts.verify_memory;
+
     if tests.is_empty() {
         if json {
-            println!("{{\"file\":\"{}\",\"passed\":0,\"failed\":0,\"tests\":[]}}", json_escape(file));
+            println!(
+                "{{\"file\":\"{}\",\"backend\":\"{backend_name}\",\"jit_verify\":{effective_verify},\"passed\":0,\"failed\":0,\"tests\":[]}}",
+                json_escape(file)
+            );
         } else {
             println!("running 0 tests in {file}");
         }
@@ -795,32 +814,38 @@ pub fn cmd_test(
 
     for (i, (test_name, fn_name)) in tests.iter().enumerate() {
         let t0 = Instant::now();
-        let mut vm = Vm::new(&mir);
         let mut caps = TestCaps {
             replay: slime_replay::ReplayCapabilityProvider::new(&mir),
         };
-        let outcome = vm.call_by_name_with_caps(fn_name, Vec::new(), &mut caps, None);
-        let ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let (ok, err_msg) = match outcome {
-            Ok(_) => {
-                passed += 1;
-                (true, None)
-            }
-            Err(e) => {
-                failed += 1;
-                let message = match &e {
-                    VmError::Trap { code, message, span } => {
-                        let location = slime_diagnostics::Span::new(FileId(span.file), span.start, span.end);
-                        match sources.locate(location) {
-                            Some((src, start, _)) => format!("{}:{start}: {code:?}: {message}", src.name()),
-                            None => e.to_string(),
-                        }
+        let err_msg = match backend {
+            TestBackend::Vm => {
+                let mut vm = Vm::new(&mir);
+                match vm.call_by_name_with_caps(fn_name, Vec::new(), &mut caps, None) {
+                    Ok(_) => None,
+                    Err(VmError::Trap { code, message, span }) => {
+                        Some(format_located_trap(&sources, span, code, &message))
                     }
-                    _ => e.to_string(),
-                };
-                (false, Some(message))
+                    Err(e) => Some(e.to_string()),
+                }
             }
+            TestBackend::Jit => match LiveSession::new(mir.clone(), jit_opts.clone()) {
+                Ok(mut session) => match session.call_by_name_with_caps(fn_name, Vec::new(), &mut caps) {
+                    Ok(_) => None,
+                    Err(CraneliftError::Trap { code, message, span }) => {
+                        Some(format_located_trap(&sources, span, code, &message))
+                    }
+                    Err(e) => Some(e.to_string()),
+                },
+                Err(e) => Some(e.to_string()),
+            },
         };
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let ok = err_msg.is_none();
+        if ok {
+            passed += 1;
+        } else {
+            failed += 1;
+        }
         if !json {
             if ok {
                 println!("test {test_name} ... ok ({ms:.2} ms)");
@@ -846,7 +871,7 @@ pub fn cmd_test(
 
     if json {
         println!(
-            "{{\"file\":\"{}\",\"passed\":{passed},\"failed\":{failed},\"elapsed_ms\":{total_ms:.3},\"tests\":{results_json}}}",
+            "{{\"file\":\"{}\",\"backend\":\"{backend_name}\",\"jit_verify\":{effective_verify},\"passed\":{passed},\"failed\":{failed},\"elapsed_ms\":{total_ms:.3},\"tests\":{results_json}}}",
             json_escape(file)
         );
     } else {
@@ -855,7 +880,20 @@ pub fn cmd_test(
     Ok(if failed == 0 { 0 } else { 1 })
 }
 
-fn try_compile_shaders(file: &str, source: &str) -> Result<Option<slime_gpu::CompiledGpuBundle>, String> {
+fn format_located_trap(
+    sources: &SourceMap,
+    span: slime_mir::Span,
+    code: TrapCode,
+    message: &str,
+) -> String {
+    let location = slime_diagnostics::Span::new(FileId(span.file), span.start, span.end);
+    match sources.locate(location) {
+        Some((src, start, _)) => format!("{}:{start}: {code:?}: {message}", src.name()),
+        None => format!("trap {code:?} ({}): {message}", code as u32),
+    }
+}
+
+pub(crate) fn try_compile_shaders(file: &str, source: &str) -> Result<Option<slime_gpu::CompiledGpuBundle>, String> {
     let gpu_mod = match compile_to_gpu(&module_stem(file), source) {
         Ok(g) => g,
         Err(diags) => {
@@ -884,7 +922,7 @@ fn interop_module_name(stem: &str) -> String {
     cleaned
 }
 
-fn try_compile_interop(file: &str, source: &str) -> Result<Option<slime_interop::ExportModule>, String> {
+pub(crate) fn try_compile_interop(file: &str, source: &str) -> Result<Option<slime_interop::ExportModule>, String> {
     let name = interop_module_name(&module_stem(file));
     let interop = match compile_to_interop(&name, source) {
         Ok(m) => m,

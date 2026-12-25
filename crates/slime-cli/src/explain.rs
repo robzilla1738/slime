@@ -10,6 +10,7 @@ use crate::commands::json_escape;
 pub(crate) enum ExplainArgs {
     List { json: bool },
     Entry { query: String, json: bool },
+    Codegen(crate::codegen_explain::CodegenArgs),
 }
 
 #[derive(Clone, Copy)]
@@ -30,6 +31,9 @@ struct TopicEntry {
 
 impl ExplainArgs {
     pub(crate) fn parse(args: &[String]) -> Result<Self, String> {
+        if args.first().map(String::as_str) == Some("codegen") {
+            return crate::codegen_explain::CodegenArgs::parse(&args[1..]).map(Self::Codegen);
+        }
         let mut list = false;
         let mut json = false;
         let mut query = None;
@@ -55,7 +59,7 @@ impl ExplainArgs {
             return Ok(Self::List { json });
         }
         let query = query.ok_or_else(|| {
-            "usage: slime explain <E0xxx|E_*|topic> [--json]  (or `slime explain --list [--json]`)"
+            "usage: slime explain <E0xxx|E_*|topic> [--json]  (or `--list`, or `codegen <file|pkg> --fn <NAME> [--target native|web|gpu] [--json]`)"
                 .to_owned()
         })?;
         Ok(Self::Entry { query, json })
@@ -63,6 +67,7 @@ impl ExplainArgs {
 
     pub(crate) fn run(self) -> Result<i32, String> {
         match self {
+            Self::Codegen(args) => args.run(),
             Self::List { json } => {
                 if json {
                     println!("{}", list_json());
