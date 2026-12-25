@@ -14,3 +14,4 @@ globe_shade = { path = "../shade" }
 globe_stage = { path = "../stage" }
 globe_glyph = { path = "../glyph" }
 globe_story = { path = "../story" }
+globe_sound = { path = "../sound" }

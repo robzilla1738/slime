@@ -87,15 +87,9 @@ const TALL: f32 = 0.170
     if ch == 3u32 { return 2.4 + f * 7.6 }
     2.8 + f * 9.0
 }
-/// How long a chapter lasts when nobody hurries it.
+/// How long a chapter lasts when nobody hurries it: as long as its carol.
 @no_alloc pub fn length(ch: u32) -> f32 {
-    if ch == 2u32 { return 33.0 }
-    if ch == 0u32 || ch == 6u32 { return 26.0 }
-    if ch == 5u32 { return 22.0 }
-    if ch == 3u32 { return 23.0 }
-    if ch == 7u32 { return 26.0 }
-    if ch == 4u32 { return 20.0 }
-    24.0
+    match ch { 0u32 => 26.0, 1u32 => 27.0, 2u32 => 33.5, 3u32 => 27.0, 4u32 => 23.5, 5u32 => 22.0, 6u32 => 26.0, _ => 30.0 }
 }
 
 // ---------------------------------------------------------------- the lamps

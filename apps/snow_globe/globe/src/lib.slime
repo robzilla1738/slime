@@ -1,5 +1,6 @@
 //! Bethlehem in a snow globe. This file joins the parts: it answers touches,
 //! moves the eye, tells the story and sets the words over the picture.
+use globe_sound.{Music, Hears, new_music, render}
 use globe_shade.{v01_still}
 use globe_core.{Axes, axes_look, axes_yaw, norm3, len3, mix3, damp, fu, sat, lerpf, sstep, wrap_angle}
 use globe_mesh.{GRID, VERT, PIECES, P_FIGURES}
@@ -13,12 +14,12 @@ struct Globe {
     begun: bool, time: f32, s: Stage, sc: Scene, p: [f32; 32],
     phone: bool, scale: f32, slow: f32, shown: f32,
     // the story
-    ch: u32, t: f32, from: f32, told: Mood, open: bool, hint: f32,
+    ch: u32, t: f32, from: f32, told: Mood, open: bool, asked: bool, wait: f32, hint: f32,
     // the hand on the globe
     old: [Finger; 4], turn: f32, spin: f32, up: f32, zoom: f32, still: f32, lag: f32,
     pinch: f32, moved: f32, held: f32, way: vec2, shake: f32, storm: f32, push: vec3,
     // what the ear should notice
-    mute: bool, tink: u32, whoosh: f32,
+    mute: bool, tink: u32, music: Music,
 }
 
 @no_alloc @export("need")
@@ -48,6 +49,8 @@ pub fn start(mut g: Globe, seed: u32) {
     g.from = whole(0u32).yaw - 1.3
     g.told = mood(0u32, 0.0)
     g.open = false
+    g.asked = false
+    g.wait = 0.0
     g.hint = 0.0
     for i in 0u32..4u32 { g.old[i] = f }
     g.turn = 0.0
@@ -65,7 +68,7 @@ pub fn start(mut g: Globe, seed: u32) {
     g.push = v
     g.mute = false
     g.tink = 0u32
-    g.whoosh = 0.0
+    g.music = new_music()
 }
 /// A tap may also be the moment to ask for the motion sensors.
 @no_alloc @export("wants")
@@ -90,7 +93,9 @@ pub fn probe(g: Globe, k: u32) -> f32 {
 }
 @no_alloc @export("sound")
 pub fn sound(mut g: Globe, mut echo: [f32], mut wave: [f32], n: u32, rate: f32) {
-    for i in 0u32..n * 2u32 { wave[i] = 0.0 }
+    let ch = if g.p[16] > 0.0 { fu(g.p[16]) - 1u32 } else { g.ch }
+    let h = Hears { play: g.open || g.p[16] > 0.0, ch: ch, taps: g.tink, storm: sat(g.storm * 0.6), fire: sat(g.told.fire * 40.0), hush: g.mute }
+    render(mut g.music, h, mut echo, mut wave, n, rate)
 }
 
 @no_alloc @export("frame")
@@ -267,13 +272,16 @@ pub fn frame(mut g: Globe, inp: [f32], mut vb: [f32], mut ib: [u32], mut d: [f32
         }
     }
     let keys = fu(inp[7])
+    if !g.open {
+        if keys != 0u32 { g.still = 0.0 }
+        return
+    }
     if (keys & 1u32) != 0u32 { step_by(mut g, CHAPTERS - 1u32) }
     if (keys & 2u32) != 0u32 { step_by(mut g, 1u32) }
     if (keys & 4u32) != 0u32 { g.shake += 1.6 }
     if (keys & 8u32) != 0u32 { g.mute = !g.mute }
     if g.shake > 1.0 {
         g.shake = min(g.shake, 1.7)
-        if g.storm < 0.75 { g.whoosh = 1.0 }
         g.storm = max(g.storm, min(g.shake, 1.35))
         g.hint = 9.0
         hurry(mut g)
@@ -294,7 +302,6 @@ pub fn frame(mut g: Globe, inp: [f32], mut vb: [f32], mut ib: [u32], mut d: [f32
         if k > -0.6 && k < 7.6 {
             go(mut g, fu(floor(k + 0.5)))
             g.storm = max(g.storm, 0.8)
-            g.whoosh = max(g.whoosh, 0.5)
             return
         }
         if x > inp[1] - max(inp[5], 0.0) - 62.0 {
@@ -341,7 +348,12 @@ pub fn frame(mut g: Globe, inp: [f32], mut vb: [f32], mut ib: [u32], mut d: [f32
     let ready = g.s.made >= waits_for(g.ch) || g.p[15] > 0.0
     if !g.open {
         // The curtain: the world is carved and lit before anyone sees it.
-        if ready && g.s.round >= 3u32 { g.open = true }
+        // The first touch raises it, since only then may a page make a sound.
+        if g.still < 0.1 || g.p[16] > 0.0 { g.asked = true }
+        if ready && g.s.round >= 3u32 {
+            g.wait += dt
+            if g.asked && g.wait > 0.3 || g.wait > 14.0 || g.p[16] > 0.0 { g.open = true }
+        }
         return
     }
     g.shown += dt
@@ -522,6 +534,11 @@ const BLANK: f32 = 0.40
         for i in 0u32..8u32 {
             let on = sat(done - i.to_f32() + 0.2)
             sign(mut d, mut g.s, STAR, (w * 0.5 + (i.to_f32() - 3.5) * 24.0) * dpr - u * 0.35, h * dpr * 0.47 + u * 5.4, u * 0.7, gold, a * (0.16 + 0.84 * on), on)
+        }
+        if g.wait > 0.8 && !g.asked {
+            let b = a * sstep(0.8, 2.0, g.wait) * (0.72 + 0.28 * sin(g.wait * 2.4))
+            let ask = Hand { unit: u * 0.86, tone: gold, a: b, age: 99.0, each: 0.0, shine: 0.0 }
+            let _a = set_in(mut d, mut g.s, "Touch to begin", w * dpr * 0.5, h * dpr * 0.47 + u * 8.6, w * dpr, u * 1.4, true, ask, false)
         }
         if g.shown < 1.6 { return }
     }

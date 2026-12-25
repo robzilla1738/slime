@@ -55,7 +55,11 @@ fn lum(c: vec3) -> f32 { dot(c, vec3(0.2126, 0.7152, 0.0722)) }
 fn unit(v: vec3) -> vec3 { v / max(lenv(v), 0.000001) }
 fn turn(q: vec4, v: vec3) -> vec3 { v + 2.0 * cross(q.xyz, cross(q.xyz, v) + v * q.w) }
 /// Colours stay squeezed below 1 while edges are smoothed.
-fn squeeze(c: vec3) -> vec3 { c / (1.0 + max(c.x, max(c.y, c.z)) * 0.25) }
+fn squeeze(light: vec3) -> vec3 {
+    // At the edge of a triangle, what is carried across it can overshoot.
+    let c = clamp(light, vec3(0.0, 0.0, 0.0), vec3(400.0, 400.0, 400.0))
+    c / (1.0 + max(c.x, max(c.y, c.z)) * 0.25)
+}
 fn unsqueeze(c: vec3) -> vec3 { c / max(1.0 - max(c.x, max(c.y, c.z)) * 0.25, 0.004) }
 fn dither(p: vec2) -> f32 { fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))) }
 
@@ -481,10 +485,10 @@ fn shine(n: vec3, v: vec3, l: vec3, rough: f32) -> f32 {
 @gpu(fragment)
 pub fn f03_world(i: Vary, @binding(0, 0) @uniform frame: Frame) -> @location(0) vec4 {
     let kind = floor(i.c.w + 0.5)
-    let mut base = i.c.xyz
+    let mut base = max(i.c.xyz, vec3(0.0, 0.0, 0.0))
     let mut n = unit(i.n.xyz)
     let v = unit(frame.eye.xyz - i.w)
-    let mut rough = i.n.w
+    let mut rough = clamp(i.n.w, 0.05, 1.0)
     let time = frame.eye.w
     let q = i.o.xyz
     let far = lenv(fwidth(q)) * 640.0
@@ -672,8 +676,8 @@ pub fn f04_stand(i: Vary, @binding(0, 0) @uniform frame: Frame, @binding(1, 4) i
     // The little world turns on its stand; the stand itself stays put.
     let a = atan2(o.x, o.z)
     let mut metal = ramp(0.45, 0.55, brass0)
-    let mut base = i.c.xyz
-    let mut rough = i.n.w
+    let mut base = max(i.c.xyz, vec3(0.0, 0.0, 0.0))
+    let mut rough = clamp(i.n.w, 0.05, 1.0)
     // The plaque on the front.
     let az = atan2(p.x, p.z)
     let pq = vec2(a * 0.865, p.y + 0.6375)
