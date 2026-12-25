@@ -290,6 +290,7 @@ pub fn emit_module_with_sources(
         let _ = writeln!(out, "declare {t} @llvm.cttz.{t}({t}, i1 immarg)");
     }
     let _ = writeln!(out, "declare void @llvm.trap() noreturn nounwind");
+    let _ = writeln!(out, "declare void @llvm.assume(i1) nounwind");
     match (options.target, options.trap_mode) {
         (Target::Wasm32, TrapMode::TrapCode) => {
             let _ = writeln!(out, "@__slime_trap_code = global i32 0, align 4");
@@ -386,18 +387,9 @@ pub fn emit_module_with_sources(
         let _ = writeln!(out);
     }
 
-    // Initialize debug + TBAA metadata pools before emitting table helpers.
-    let mut debug = sources.map(|sources| DebugInfo::new(sources, options)).transpose()?;
-    let max_cols = m
-        .table_types
-        .iter()
-        .map(|tt| m.soa_columns_for(&tt.elem_ty).len())
-        .max()
-        .unwrap_or(0);
-    let tbaa = crate::tbaa::Tbaa::new(max_cols, uses_tables || uses_columns, debug.as_mut());
-
     // Emit SoA table runtime helpers ONLY if used.
     let mut table_conv_types = Vec::new();
+    let mut no_flat_tables = std::collections::HashSet::new();
     for f in &m.functions {
         for b in &f.blocks {
             for s in &b.stmts {
@@ -408,6 +400,7 @@ pub fn emit_module_with_sources(
                     } => {
                         if let Ok((Type::Table(etid), _)) = slime_mir::place_type(m, f, table) {
                             table_conv_types.push(etid.0);
+                            no_flat_tables.insert(etid.0);
                         }
                     }
                     Statement::Assign {
@@ -416,6 +409,14 @@ pub fn emit_module_with_sources(
                     } => {
                         if let Ok((Type::Columns(etid), _)) = slime_mir::place_type(m, f, columns) {
                             table_conv_types.push(etid.0);
+                            no_flat_tables.insert(etid.0);
+                        }
+                    }
+                    Statement::TableRetainMut { table, .. }
+                    | Statement::TablePairMut { table, .. }
+                    | Statement::TableForEachPairMut { table, .. } => {
+                        if let Ok((Type::Table(etid), _)) = slime_mir::place_type(m, f, table) {
+                            no_flat_tables.insert(etid.0);
                         }
                     }
                     _ => {}
@@ -425,6 +426,17 @@ pub fn emit_module_with_sources(
     }
     table_conv_types.sort();
     table_conv_types.dedup();
+
+    // Initialize debug + TBAA metadata pools before emitting table helpers.
+    let mut debug = sources.map(|sources| DebugInfo::new(sources, options)).transpose()?;
+    let max_cols = m
+        .table_types
+        .iter()
+        .enumerate()
+        .map(|(i, tt)| table_storage_cols(m, i as u32, &tt.elem_ty, options.target, &no_flat_tables).len())
+        .max()
+        .unwrap_or(0);
+    let tbaa = crate::tbaa::Tbaa::new(max_cols, uses_tables || uses_columns, debug.as_mut());
 
     let mut drop_tbl_ids = Vec::new();
     let mut drop_col_ids = Vec::new();
@@ -441,7 +453,7 @@ pub fn emit_module_with_sources(
         used_elem_types.sort();
         used_elem_types.dedup();
         for etid in &used_elem_types {
-            emit_table_helpers_for_type(&mut out, m, *etid, options.target, &tbaa)?;
+            emit_table_helpers_for_type(&mut out, m, *etid, options.target, &tbaa, &no_flat_tables)?;
         }
         drop_tbl_ids = used_elem_types;
     }
@@ -465,7 +477,7 @@ pub fn emit_module_with_sources(
         drop_col_ids = used_col_types;
     }
 
-    emit_drop_helpers(&mut out, m, options.target, &drop_tbl_ids, &drop_col_ids)?;
+    emit_drop_helpers(&mut out, m, options.target, &drop_tbl_ids, &drop_col_ids, &no_flat_tables)?;
 
     // Collect `columns.retain_mut` callbacks so LLVM always inlines them into the
     // `noalias` bitmask compactor loop and auto-vectorizes the eval pass.
@@ -474,28 +486,30 @@ pub fn emit_module_with_sources(
     for f in &m.functions {
         for b in &f.blocks {
             for s in &b.stmts {
-                match s {
-                    Statement::ColumnsRetainMut { callback, .. } => {
-                        retain_callbacks.insert(*callback);
-                    }
-                    Statement::TableRetainMut { callback, .. }
-                    | Statement::TablePairMut { callback, .. }
-                    | Statement::TableForEachPairMut { callback, .. } => {
-                        addr_taken_fns.insert(*callback);
-                    }
-                    Statement::Assign { rvalue, .. } => {
-                        collect_funcrefs_in_rvalue(rvalue, &mut addr_taken_fns);
-                    }
-                    _ => {}
+                if let Statement::ColumnsRetainMut { callback, .. } = s {
+                    retain_callbacks.insert(*callback);
                 }
+                collect_funcrefs_in_stmt(s, &mut addr_taken_fns);
             }
-            if let Terminator::Call { callee, args, .. } = &b.terminator {
-                if !matches!(callee, Operand::FuncRef(_)) {
-                    collect_funcrefs_in_operand(callee, &mut addr_taken_fns);
+            match &b.terminator {
+                Terminator::Call { callee, args, .. } => {
+                    if !matches!(callee, Operand::FuncRef(_)) {
+                        collect_funcrefs_in_operand(callee, &mut addr_taken_fns);
+                    }
+                    for a in args {
+                        collect_funcrefs_in_operand(a, &mut addr_taken_fns);
+                    }
                 }
-                for a in args {
-                    collect_funcrefs_in_operand(a, &mut addr_taken_fns);
+                Terminator::Branch { cond, .. } => {
+                    collect_funcrefs_in_operand(cond, &mut addr_taken_fns);
                 }
+                Terminator::SwitchInt { discr, .. } => {
+                    collect_funcrefs_in_operand(discr, &mut addr_taken_fns);
+                }
+                Terminator::Return { value, .. } => {
+                    collect_funcrefs_in_operand(value, &mut addr_taken_fns);
+                }
+                Terminator::Goto(_) | Terminator::Trap { .. } | Terminator::Unreachable { .. } => {}
             }
         }
     }
@@ -541,6 +555,7 @@ pub fn emit_module_with_sources(
             &mut slice_checks,
             &mut pending_retain_fns,
             &sroa_enum_rets,
+            &no_flat_tables,
             force_inline,
             debug.as_mut(),
         )?;
@@ -1053,7 +1068,7 @@ define ptr @__slime_bump_alloc(i32 %size, i32 %align) nounwind "wasm-export-name
   ret ptr %p
 }}
 
-define internal ptr @__slime_alloc_aligned(i64 %bytes, i32 %align) nounwind {{
+define internal ptr @__slime_alloc_aligned(i64 %bytes, i32 %align) nounwind #0 {{
 entry:
   %mask32 = sub i32 %align, 1
   %extra = and i32 %align, %mask32
@@ -1109,7 +1124,7 @@ oom:
         Target::Native => {
             let _ = writeln!(out, "declare ptr @malloc(i64)");
             let _ = writeln!(out, "declare void @free(ptr)");
-            let _ = writeln!(out, "define internal ptr @__slime_alloc(i64 %bytes) nounwind {{");
+            let _ = writeln!(out, "define internal ptr @__slime_alloc(i64 %bytes) nounwind #0 {{");
             let _ = writeln!(out, "  %sz_is_z = icmp eq i64 %bytes, 0");
             let _ = writeln!(out, "  %sz = select i1 %sz_is_z, i64 8, i64 %bytes");
             let _ = writeln!(out, "  %p = call ptr @malloc(i64 %sz)");
@@ -1121,7 +1136,7 @@ oom:
             let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::OutOfMemory as u32);
             let _ = writeln!(out, "  unreachable");
             let _ = writeln!(out, "}}");
-            let _ = writeln!(out, "define internal void @__slime_free(ptr %p) nounwind {{");
+            let _ = writeln!(out, "define internal void @__slime_free(ptr %p) nounwind #0 {{");
             let _ = writeln!(out, "  %null = icmp eq ptr %p, null");
             let _ = writeln!(out, "  br i1 %null, label %done, label %do_free");
             let _ = writeln!(out, "do_free:");
@@ -1221,7 +1236,7 @@ fn emit_table_runtime_common(out: &mut String) {
     // Self-contained memcpy/memmove so freestanding wasm32 never emits undefined libc symbols.
     let _ = writeln!(
         out,
-        "define internal void @__slime_memcpy(ptr %dst, ptr %src, i64 %len) nounwind nobuiltin {{"
+        "define internal void @__slime_memcpy(ptr %dst, ptr %src, i64 %len) nounwind nobuiltin #0 {{"
     );
     let _ = writeln!(out, "entry:");
     let _ = writeln!(out, "  br label %loop");
@@ -1242,7 +1257,7 @@ fn emit_table_runtime_common(out: &mut String) {
 
     let _ = writeln!(
         out,
-        "define internal void @__slime_memmove(ptr %dst, ptr %src, i64 %len) nounwind nobuiltin {{"
+        "define internal void @__slime_memmove(ptr %dst, ptr %src, i64 %len) nounwind nobuiltin #0 {{"
     );
     let _ = writeln!(out, "entry:");
     let _ = writeln!(out, "  %di = ptrtoint ptr %dst to i64");
@@ -1270,7 +1285,7 @@ fn emit_table_runtime_common(out: &mut String) {
     // Common handle validation, slot retirement (FIFO free list + never wrap u32::MAX!), and drop.
     let _ = writeln!(
         out,
-        "define internal i32 @__slime_tbl_resolve(ptr %t, %slime.Handle %h) nounwind {{"
+        "define internal i32 @__slime_tbl_resolve(ptr %t, %slime.Handle %h) nounwind #0 {{"
     );
     let _ = writeln!(out, "entry:");
     let _ = writeln!(out, "  %tid_p = getelementptr %slime.Table, ptr %t, i32 0, i32 3");
@@ -1315,7 +1330,7 @@ fn emit_table_runtime_common(out: &mut String) {
 
     let _ = writeln!(
         out,
-        "define internal i1 @__slime_tbl_contains(ptr %t, %slime.Handle %h) nounwind {{"
+        "define internal i1 @__slime_tbl_contains(ptr %t, %slime.Handle %h) nounwind #0 {{"
     );
     let _ = writeln!(out, "entry:");
     let _ = writeln!(out, "  %tid_p = getelementptr %slime.Table, ptr %t, i32 0, i32 3");
@@ -1351,7 +1366,7 @@ fn emit_table_runtime_common(out: &mut String) {
 
     let _ = writeln!(
         out,
-        "define internal void @__slime_tbl_retire(ptr %t, i32 %slot) nounwind {{"
+        "define internal void @__slime_tbl_retire(ptr %t, i32 %slot) nounwind #0 {{"
     );
     let _ = writeln!(out, "entry:");
     let _ = writeln!(out, "  %slots_p = getelementptr %slime.Table, ptr %t, i32 0, i32 6");
@@ -1390,7 +1405,7 @@ fn emit_table_runtime_common(out: &mut String) {
 
     let _ = writeln!(
         out,
-        "define internal %slime.Handle @__slime_tbl_handle_at(ptr %t, i32 %didx) nounwind {{"
+        "define internal %slime.Handle @__slime_tbl_handle_at(ptr %t, i32 %didx) nounwind #0 {{"
     );
     let _ = writeln!(out, "entry:");
     let _ = writeln!(out, "  %len_p = getelementptr %slime.Table, ptr %t, i32 0, i32 1");
@@ -1420,7 +1435,7 @@ fn emit_table_runtime_common(out: &mut String) {
 
     let _ = writeln!(
         out,
-        "define internal void @__slime_tbl_drop(ptr %t, i32 %col_count) nounwind {{"
+        "define internal void @__slime_tbl_drop(ptr %t, i32 %col_count) nounwind #0 {{"
     );
     let _ = writeln!(out, "entry:");
     let _ = writeln!(out, "  %cols_p = getelementptr %slime.Table, ptr %t, i32 0, i32 0");
@@ -1464,10 +1479,12 @@ fn emit_drop_helpers(
     target: Target,
     tbl_ids: &[u32],
     col_ids: &[u32],
+    no_flat_tables: &std::collections::HashSet<u32>,
 ) -> Result<(), CodegenError> {
     struct DropEmitter<'a> {
         m: &'a Module,
         target: Target,
+        no_flat_tables: &'a std::collections::HashSet<u32>,
         out: String,
         tmp: usize,
         lbl: usize,
@@ -1500,7 +1517,7 @@ fn emit_drop_helpers(
                         let _ = writeln!(self.out, "  call void @__slime_drop_tbl_{}(ptr {ptr})", id.0);
                         return;
                     }
-                    let cols = self.m.soa_columns_for(&def.elem_ty).len();
+                    let cols = table_storage_cols(self.m, id.0, &def.elem_ty, self.target, self.no_flat_tables).len();
                     let _ = writeln!(self.out, "  call void @__slime_tbl_drop(ptr {ptr}, i32 {cols})");
                     return;
                 }
@@ -1619,19 +1636,24 @@ fn emit_drop_helpers(
         let mut de = DropEmitter {
             m,
             target,
+            no_flat_tables,
             out: String::new(),
             tmp: 0,
             lbl: 0,
             pending: Vec::new(),
         };
-        let _ = writeln!(de.out, "define internal void @__slime_drop_elem_{prefix}_{id}(ptr %row) nounwind {{");
+        let _ = writeln!(de.out, "define internal void @__slime_drop_elem_{prefix}_{id}(ptr %row) nounwind #0 {{");
         let _ = writeln!(de.out, "entry:");
         de.emit_ty("%row", &elem_ty);
         let _ = writeln!(de.out, "  ret void\n}}");
 
         let hdr_ty = if is_col { "%slime.Columns" } else { "%slime.Table" };
-        let cols = m.soa_columns_for(&elem_ty).len();
-        let _ = writeln!(de.out, "define internal void @__slime_drop_{prefix}_{id}(ptr %t) nounwind {{");
+        let cols = if is_col {
+            m.soa_columns_for(&elem_ty).len()
+        } else {
+            table_storage_cols(m, id, &elem_ty, target, no_flat_tables).len()
+        };
+        let _ = writeln!(de.out, "define internal void @__slime_drop_{prefix}_{id}(ptr %t) nounwind #0 {{");
         let _ = writeln!(de.out, "entry:");
         let _ = writeln!(de.out, "  %row_buf = alloca {row_lty}");
         let _ = writeln!(de.out, "  %len_p = getelementptr {hdr_ty}, ptr %t, i32 0, i32 1");
@@ -1669,12 +1691,74 @@ mod columns;
 #[path = "table_retain.rs"]
 mod table_retain;
 
+struct TableCol {
+    field_idx: usize,
+    vec_lane: Option<(usize, usize)>,
+    ty: Type,
+    width: Option<u32>,
+}
+
+fn vec_scalar_len(ty: &Type) -> Option<usize> {
+    match ty {
+        Type::Vec2 => Some(2),
+        Type::Vec3 => Some(3),
+        Type::Vec4 => Some(4),
+        _ => None,
+    }
+}
+
+/// Expands `vec2`/`vec3`/`vec4` fields into separate unit-stride `f32` columns
+/// for private `table<T>` storage that is never converted to `columns<T>` or
+/// passed to `TableRetainMut`/`TablePairMut`/`TableForEachPairMut`.
+fn table_storage_cols(
+    m: &Module,
+    etid: u32,
+    elem_ty: &Type,
+    target: Target,
+    no_flat_tables: &std::collections::HashSet<u32>,
+) -> Vec<TableCol> {
+    let flatten = m
+        .table_types
+        .get(etid as usize)
+        .is_some_and(|tt| tt.buffer.is_none())
+        && !no_flat_tables.contains(&etid);
+    let specs = m.soa_columns_for(elem_ty);
+    let mut cols = Vec::with_capacity(specs.len());
+    for (fi, (_, ty)) in specs.into_iter().enumerate() {
+        if flatten {
+            if let Some(n) = vec_scalar_len(&ty) {
+                for lane in 0..n {
+                    cols.push(TableCol {
+                        field_idx: fi,
+                        vec_lane: Some((lane, n)),
+                        ty: Type::F32,
+                        width: None,
+                    });
+                }
+                continue;
+            }
+        }
+        let width = match elem_ty {
+            Type::Struct(id) => field_width(m, *id, fi, target),
+            _ => None,
+        };
+        cols.push(TableCol {
+            field_idx: fi,
+            vec_lane: None,
+            ty,
+            width,
+        });
+    }
+    cols
+}
+
 fn emit_table_helpers_for_type(
     out: &mut String,
     m: &Module,
     etid: u32,
     target: Target,
     tbaa: &crate::tbaa::Tbaa,
+    no_flat_tables: &std::collections::HashSet<u32>,
 ) -> Result<(), CodegenError> {
     let tt = &m.table_types[etid as usize];
     if let Some(layout) = &tt.buffer {
@@ -1683,27 +1767,22 @@ fn emit_table_helpers_for_type(
     }
     let hdr_tbaa = tbaa.hdr_suffix();
     let cols_tbaa = tbaa.cols_suffix();
-    let col_specs = m.soa_columns_for(&tt.elem_ty);
+    let col_specs = table_storage_cols(m, etid, &tt.elem_ty, target, no_flat_tables);
     let col_count = col_specs.len();
     let row_ty = llvm_type(m, &tt.elem_ty);
     let is_struct = matches!(tt.elem_ty, Type::Struct(_));
     let col_meta: Vec<(String, u64)> = col_specs
         .iter()
-        .enumerate()
-        .map(|(i, (_, ty))| {
-            let width = match tt.elem_ty {
-                Type::Struct(id) => field_width(m, id, i, target),
-                _ => None,
-            };
-            let (sz, _) = storage_layout(m, ty, target, width);
-            (storage_type(m, ty, width), sz.max(1) as u64)
+        .map(|col| {
+            let (sz, _) = storage_layout(m, &col.ty, target, col.width);
+            (storage_type(m, &col.ty, col.width), sz.max(1) as u64)
         })
         .collect();
 
     // 1. new(table_id, cap) -> %slime.Table
     let _ = writeln!(
         out,
-        "define internal %slime.Table @__slime_tbl{}_new(i32 %tid, i32 %cap0) nounwind {{",
+        "define internal %slime.Table @__slime_tbl{}_new(i32 %tid, i32 %cap0) nounwind #0 {{",
         etid
     );
     let _ = writeln!(out, "entry:");
@@ -1740,7 +1819,7 @@ fn emit_table_helpers_for_type(
     // 2. grow_cols(ptr %t, i32 %new_cap)
     let _ = writeln!(
         out,
-        "define internal void @__slime_tbl{}_grow(ptr %t, i32 %ncap) nounwind {{",
+        "define internal void @__slime_tbl{}_grow(ptr %t, i32 %ncap) nounwind #0 {{",
         etid
     );
     let _ = writeln!(out, "entry:");
@@ -1783,7 +1862,7 @@ fn emit_table_helpers_for_type(
     // 3. grow_slots(ptr %t)
     let _ = writeln!(
         out,
-        "define internal void @__slime_tbl{}_grow_slots(ptr %t) nounwind {{",
+        "define internal void @__slime_tbl{}_grow_slots(ptr %t) nounwind #0 {{",
         etid
     );
     let _ = writeln!(out, "entry:");
@@ -1848,7 +1927,7 @@ fn emit_table_helpers_for_type(
     // 4. write_row(ptr %t, i32 %didx, row_ty %val)
     let _ = writeln!(
         out,
-        "define internal void @__slime_tbl{}_write_at(ptr %t, i32 %didx, {} %val) nounwind {{",
+        "define internal void @__slime_tbl{}_write_at(ptr %t, i32 %didx, {} %val) nounwind #0 {{",
         etid, row_ty
     );
     let _ = writeln!(out, "entry:");
@@ -1856,12 +1935,24 @@ fn emit_table_helpers_for_type(
     let _ = writeln!(out, "  %cols_p = getelementptr %slime.Table, ptr %t, i32 0, i32 0");
     let _ = writeln!(out, "  %cols = load ptr, ptr %cols_p{hdr_tbaa}");
     for (ci, (cty, _)) in col_meta.iter().enumerate() {
-        let col_tbaa = tbaa.col_suffix(ci, &col_specs[ci].1);
+        let col = &col_specs[ci];
+        let col_tbaa = tbaa.col_suffix(ci, &col.ty);
         let _ = writeln!(out, "  %cp{} = getelementptr ptr, ptr %cols, i32 {}", ci, ci);
         let _ = writeln!(out, "  %c{} = load ptr, ptr %cp{}{}", ci, ci, cols_tbaa);
         let _ = writeln!(out, "  %ep{} = getelementptr inbounds {}, ptr %c{}, i64 %didx64", ci, cty, ci);
         if is_struct {
-            let _ = writeln!(out, "  %fv{} = extractvalue {} %val, {}", ci, row_ty, ci);
+            if let Some((lane, n)) = col.vec_lane {
+                if lane == 0 {
+                    let _ = writeln!(out, "  %vf{} = extractvalue {} %val, {}", col.field_idx, row_ty, col.field_idx);
+                }
+                let _ = writeln!(out, "  %fv{} = extractvalue [{} x float] %vf{}, {}", ci, n, col.field_idx, lane);
+                let _ = writeln!(out, "  store {} %fv{}, ptr %ep{}{}", cty, ci, ci, col_tbaa);
+            } else {
+                let _ = writeln!(out, "  %fv{} = extractvalue {} %val, {}", ci, row_ty, col.field_idx);
+                let _ = writeln!(out, "  store {} %fv{}, ptr %ep{}{}", cty, ci, ci, col_tbaa);
+            }
+        } else if let Some((lane, _)) = col.vec_lane {
+            let _ = writeln!(out, "  %fv{} = extractvalue {} %val, {}", ci, row_ty, lane);
             let _ = writeln!(out, "  store {} %fv{}, ptr %ep{}{}", cty, ci, ci, col_tbaa);
         } else {
             let _ = writeln!(out, "  store {} %val, ptr %ep{}{}", cty, ci, col_tbaa);
@@ -1873,7 +1964,7 @@ fn emit_table_helpers_for_type(
     // 5. read_row(ptr %t, i32 %didx) -> row_ty
     let _ = writeln!(
         out,
-        "define internal {} @__slime_tbl{}_read_at(ptr %t, i32 %didx) nounwind {{",
+        "define internal {} @__slime_tbl{}_read_at(ptr %t, i32 %didx) nounwind #0 {{",
         row_ty, etid
     );
     let _ = writeln!(out, "entry:");
@@ -1882,24 +1973,48 @@ fn emit_table_helpers_for_type(
     let _ = writeln!(out, "  %cols = load ptr, ptr %cols_p{hdr_tbaa}");
     if is_struct {
         let mut prev = "undef".to_string();
+        let mut vec_prev = String::new();
         for (ci, (cty, _)) in col_meta.iter().enumerate() {
-            let col_tbaa = tbaa.col_suffix(ci, &col_specs[ci].1);
+            let col = &col_specs[ci];
+            let col_tbaa = tbaa.col_suffix(ci, &col.ty);
+            let _ = writeln!(out, "  %cp{} = getelementptr ptr, ptr %cols, i32 {}", ci, ci);
+            let _ = writeln!(out, "  %c{} = load ptr, ptr %cp{}{}", ci, ci, cols_tbaa);
+            let _ = writeln!(out, "  %ep{} = getelementptr inbounds {}, ptr %c{}, i64 %didx64", ci, cty, ci);
+            let _ = writeln!(out, "  %fv{} = load {}, ptr %ep{}{}", ci, cty, ci, col_tbaa);
+            if let Some((lane, n)) = col.vec_lane {
+                let base = if lane == 0 { "undef" } else { &vec_prev };
+                let vcur = format!("%vacc{}", ci);
+                let _ = writeln!(out, "  {} = insertvalue [{} x float] {}, float %fv{}, {}", vcur, n, base, ci, lane);
+                vec_prev = vcur;
+                if lane + 1 == n {
+                    let cur = format!("%acc{}", ci);
+                    let _ = writeln!(out, "  {} = insertvalue {} {}, [{} x float] {}, {}", cur, row_ty, prev, n, vec_prev, col.field_idx);
+                    prev = cur;
+                }
+            } else {
+                let cur = format!("%acc{}", ci);
+                let _ = writeln!(out, "  {} = insertvalue {} {}, {} %fv{}, {}", cur, row_ty, prev, cty, ci, col.field_idx);
+                prev = cur;
+            }
+        }
+        let _ = writeln!(out, "  ret {} {}", row_ty, prev);
+    } else if col_specs.len() > 1 {
+        let mut prev = "undef".to_string();
+        for (ci, (cty, _)) in col_meta.iter().enumerate() {
+            let col = &col_specs[ci];
+            let col_tbaa = tbaa.col_suffix(ci, &col.ty);
             let _ = writeln!(out, "  %cp{} = getelementptr ptr, ptr %cols, i32 {}", ci, ci);
             let _ = writeln!(out, "  %c{} = load ptr, ptr %cp{}{}", ci, ci, cols_tbaa);
             let _ = writeln!(out, "  %ep{} = getelementptr inbounds {}, ptr %c{}, i64 %didx64", ci, cty, ci);
             let _ = writeln!(out, "  %fv{} = load {}, ptr %ep{}{}", ci, cty, ci, col_tbaa);
             let cur = format!("%acc{}", ci);
-            let _ = writeln!(
-                out,
-                "  {} = insertvalue {} {}, {} %fv{}, {}",
-                cur, row_ty, prev, cty, ci, ci
-            );
+            let _ = writeln!(out, "  {} = insertvalue {} {}, {} %fv{}, {}", cur, row_ty, prev, cty, ci, ci);
             prev = cur;
         }
         let _ = writeln!(out, "  ret {} {}", row_ty, prev);
     } else {
         let cty = &col_meta[0].0;
-        let col_tbaa = tbaa.col_suffix(0, &col_specs[0].1);
+        let col_tbaa = tbaa.col_suffix(0, &col_specs[0].ty);
         let _ = writeln!(out, "  %cp0 = getelementptr ptr, ptr %cols, i32 0");
         let _ = writeln!(out, "  %c0 = load ptr, ptr %cp0{cols_tbaa}");
         let _ = writeln!(out, "  %ep0 = getelementptr inbounds {}, ptr %c0, i64 %didx64", cty);
@@ -1911,7 +2026,7 @@ fn emit_table_helpers_for_type(
     // 6. insert(ptr %t, row_ty %val) -> %slime.Handle
     let _ = writeln!(
         out,
-        "define internal %slime.Handle @__slime_tbl{}_insert(ptr %t, {} %val) nounwind {{",
+        "define internal %slime.Handle @__slime_tbl{}_insert(ptr %t, {} %val) nounwind #0 {{",
         etid, row_ty
     );
     let _ = writeln!(out, "entry:");
@@ -2006,7 +2121,7 @@ fn emit_table_helpers_for_type(
     // 6b. try_insert(ptr %t, row_ty %val) -> { i1, %slime.Handle } (fixed capacity, zero allocation)
     let _ = writeln!(
         out,
-        "define internal {{ i1, %slime.Handle }} @__slime_tbl{}_try_insert(ptr %t, {} %val) nounwind {{",
+        "define internal {{ i1, %slime.Handle }} @__slime_tbl{}_try_insert(ptr %t, {} %val) nounwind #0 {{",
         etid, row_ty
     );
     let _ = writeln!(out, "entry:");
@@ -2093,7 +2208,7 @@ fn emit_table_helpers_for_type(
     // 7. remove_stable(ptr %t, %slime.Handle %h) -> i1
     let _ = writeln!(
         out,
-        "define internal i1 @__slime_tbl{}_remove(ptr %t, %slime.Handle %h) nounwind {{",
+        "define internal i1 @__slime_tbl{}_remove(ptr %t, %slime.Handle %h) nounwind #0 {{",
         etid
     );
     let _ = writeln!(out, "entry:");
@@ -2179,7 +2294,7 @@ fn emit_table_helpers_for_type(
     // 8. swap_remove(ptr %t, %slime.Handle %h) -> i1
     let _ = writeln!(
         out,
-        "define internal i1 @__slime_tbl{}_swap_remove(ptr %t, %slime.Handle %h) nounwind {{",
+        "define internal i1 @__slime_tbl{}_swap_remove(ptr %t, %slime.Handle %h) nounwind #0 {{",
         etid
     );
     let _ = writeln!(out, "entry:");
@@ -2246,7 +2361,7 @@ fn emit_table_helpers_for_type(
     // 9. reserve(ptr %t, i32 %add)
     let _ = writeln!(
         out,
-        "define internal void @__slime_tbl{}_reserve(ptr %t, i32 %add) nounwind {{",
+        "define internal void @__slime_tbl{}_reserve(ptr %t, i32 %add) nounwind #0 {{",
         etid
     );
     let _ = writeln!(out, "entry:");
@@ -2408,15 +2523,73 @@ fn collect_funcrefs_in_operand(op: &Operand, out: &mut std::collections::HashSet
     }
 }
 
+fn collect_funcrefs_in_stmt(stmt: &Statement, out: &mut std::collections::HashSet<slime_mir::FuncId>) {
+    match stmt {
+        Statement::Assign { rvalue, .. } => collect_funcrefs_in_rvalue(rvalue, out),
+        Statement::TableRetainMut { callback, extra_args, .. }
+        | Statement::TableForEachPairMut { callback, extra_args, .. }
+        | Statement::ColumnsRetainMut { callback, extra_args, .. } => {
+            out.insert(*callback);
+            for op in extra_args {
+                collect_funcrefs_in_operand(op, out);
+            }
+        }
+        Statement::TablePairMut { callback, handle_a, handle_b, extra_args, .. } => {
+            out.insert(*callback);
+            collect_funcrefs_in_operand(handle_a, out);
+            collect_funcrefs_in_operand(handle_b, out);
+            for op in extra_args {
+                collect_funcrefs_in_operand(op, out);
+            }
+        }
+        Statement::WriteGlobal { value: op, .. }
+        | Statement::TableReserve { additional: op, .. }
+        | Statement::ColumnsReserve { additional: op, .. }
+        | Statement::ColumnsPush { value: op, .. }
+        | Statement::TableRemove { handle: op, .. }
+        | Statement::TableSwapRemove { handle: op, .. }
+        | Statement::ColumnsRemove { index: op, .. }
+        | Statement::ColumnsSwapRemove { index: op, .. }
+        | Statement::Assert { cond: op, .. } => collect_funcrefs_in_operand(op, out),
+        Statement::TableSet { handle: a, value: b, .. }
+        | Statement::TableSetAt { dense_index: a, value: b, .. }
+        | Statement::ColumnsSetAt { index: a, value: b, .. } => {
+            collect_funcrefs_in_operand(a, out);
+            collect_funcrefs_in_operand(b, out);
+        }
+        Statement::CapabilityCall { args, .. } => {
+            for op in args {
+                collect_funcrefs_in_operand(op, out);
+            }
+        }
+        Statement::Drop { .. }
+        | Statement::ColumnsClear { .. }
+        | Statement::ColumnsPop { .. }
+        | Statement::StorageLive { .. }
+        | Statement::StorageDead { .. }
+        | Statement::Nop { .. } => {}
+    }
+}
+
 fn collect_funcrefs_in_rvalue(rv: &Rvalue, out: &mut std::collections::HashSet<slime_mir::FuncId>) {
     match rv {
         Rvalue::Use(op)
         | Rvalue::UnaryOp { operand: op, .. }
         | Rvalue::Cast { operand: op, .. }
+        | Rvalue::TableNew { capacity: op, .. }
+        | Rvalue::TableContains { handle: op, .. }
         | Rvalue::TableInsert { value: op, .. }
         | Rvalue::TableTryInsert { value: op, .. }
-        | Rvalue::ColumnsTryPush { value: op, .. } => collect_funcrefs_in_operand(op, out),
-        Rvalue::BinaryOp { lhs, rhs, .. } => {
+        | Rvalue::TableGet { handle: op, .. }
+        | Rvalue::TableGetMut { handle: op, .. }
+        | Rvalue::TableGetAt { dense_index: op, .. }
+        | Rvalue::TableHandleAt { dense_index: op, .. }
+        | Rvalue::ColumnsNew { capacity: op, .. }
+        | Rvalue::ColumnsTryPush { value: op, .. }
+        | Rvalue::ColumnsGetAt { index: op, .. }
+        | Rvalue::Alloc { count: op, .. } => collect_funcrefs_in_operand(op, out),
+        Rvalue::BinaryOp { lhs, rhs, .. }
+        | Rvalue::Subslice { start: lhs, end: rhs, .. } => {
             collect_funcrefs_in_operand(lhs, out);
             collect_funcrefs_in_operand(rhs, out);
         }
@@ -2425,7 +2598,20 @@ fn collect_funcrefs_in_rvalue(rv: &Rvalue, out: &mut std::collections::HashSet<s
                 collect_funcrefs_in_operand(op, out);
             }
         }
-        _ => {}
+        Rvalue::Borrow { .. }
+        | Rvalue::EnumTag(_)
+        | Rvalue::StaticBytes(_)
+        | Rvalue::Len(_)
+        | Rvalue::ReadGlobal(_)
+        | Rvalue::TableLen { .. }
+        | Rvalue::BufferView { .. }
+        | Rvalue::ColumnsLen { .. }
+        | Rvalue::ColumnsCap { .. }
+        | Rvalue::ColumnsProject { .. }
+        | Rvalue::ColumnsViewLen { .. }
+        | Rvalue::ColumnsViewField { .. }
+        | Rvalue::TableIntoColumns { .. }
+        | Rvalue::ColumnsIntoTable { .. } => {}
     }
 }
 
@@ -2689,6 +2875,7 @@ struct FnEmitter<'a> {
     slice_checks: &'a mut std::collections::BTreeSet<(u32, u32)>,
     pending_retain_fns: &'a mut Vec<String>,
     sroa_enum_rets: &'a std::collections::HashMap<slime_mir::FuncId, (slime_mir::EnumId, u32)>,
+    no_flat_tables: &'a std::collections::HashSet<u32>,
     // Fixed-size operation scratch belongs in the entry block. An alloca
     // inside a loop would keep growing the stack until function return.
     scratch: String,
@@ -2712,9 +2899,20 @@ struct FnEmitter<'a> {
     fast_loop_sites: std::collections::HashSet<(u32, usize)>,
     fast_loop_slices: std::collections::HashMap<LocalId, (String, String, String)>,
     preheader_redirects: std::collections::HashSet<(u32, u32)>,
+    outline_ctx: Option<OutlineCtx>,
+}
+
+struct OutlineCtx {
+    loop_blocks: std::collections::HashSet<u32>,
+    exit_blocks: Vec<u32>,
+    has_return: bool,
+    live_out_len: usize,
+    ret_lty: String,
+    out_ty: String,
 }
 
 impl<'a> FnEmitter<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         m: &'a Module,
         f: &'a Function,
@@ -2723,6 +2921,7 @@ impl<'a> FnEmitter<'a> {
         slice_checks: &'a mut std::collections::BTreeSet<(u32, u32)>,
         pending_retain_fns: &'a mut Vec<String>,
         sroa_enum_rets: &'a std::collections::HashMap<slime_mir::FuncId, (slime_mir::EnumId, u32)>,
+        no_flat_tables: &'a std::collections::HashSet<u32>,
     ) -> Self {
         Self {
             m,
@@ -2732,6 +2931,7 @@ impl<'a> FnEmitter<'a> {
             slice_checks,
             pending_retain_fns,
             sroa_enum_rets,
+            no_flat_tables,
             scratch: String::new(),
             out: String::new(),
             tmp: 0,
@@ -2752,10 +2952,21 @@ impl<'a> FnEmitter<'a> {
             fast_loop_sites: std::collections::HashSet::new(),
             fast_loop_slices: std::collections::HashMap::new(),
             preheader_redirects: std::collections::HashSet::new(),
+            outline_ctx: None,
         }
     }
 
     fn block_label(&self, target_bb: u32) -> String {
+        if let Some(ref ctx) = self.outline_ctx {
+            if !ctx.loop_blocks.contains(&target_bb) {
+                let idx = ctx
+                    .exit_blocks
+                    .iter()
+                    .position(|&b| b == target_bb)
+                    .expect("external exit block recorded in outline_ctx");
+                return format!("__slime_out_exit_{idx}");
+            }
+        }
         if !self.in_fast_loop {
             if let Some(cur) = self.cur_block {
                 if self.preheader_redirects.contains(&(cur, target_bb)) {
@@ -3761,7 +3972,7 @@ impl<'a> FnEmitter<'a> {
                     let _ = writeln!(self.out, "  call void @__slime_drop_tbl_{}(ptr {ptr})", id.0);
                     return;
                 }
-                let columns = self.m.soa_columns_for(&def.elem_ty).len();
+                let columns = table_storage_cols(self.m, id.0, &def.elem_ty, self.opts.target, self.no_flat_tables).len();
                 let _ = writeln!(self.out, "  call void @__slime_tbl_drop(ptr {ptr}, i32 {columns})");
                 return;
             }
@@ -6158,7 +6369,35 @@ impl<'a> FnEmitter<'a> {
             Terminator::Return { value, .. } => {
                 let ret_lty = llvm_type(self.m, &self.f.ret_ty);
                 let (v, _) = self.eval_operand(value)?;
-                if ret_lty == "{}" {
+                if let Some((out_ty, exit_len, need_tag, fi_ret, ctx_ret_lty)) =
+                    self.outline_ctx.as_ref().map(|ctx| {
+                        let nt = ctx.exit_blocks.len() + usize::from(ctx.has_return) > 1;
+                        (
+                            ctx.out_ty.clone(),
+                            ctx.exit_blocks.len(),
+                            nt,
+                            usize::from(nt) + ctx.live_out_len,
+                            ctx.ret_lty.clone(),
+                        )
+                    })
+                {
+                    if out_ty == "void" {
+                        let _ = writeln!(self.out, "  ret void");
+                    } else {
+                        let mut cur = "undef".to_owned();
+                        if need_tag {
+                            let next = self.next_tmp();
+                            let _ = writeln!(self.out, "  {next} = insertvalue {out_ty} {cur}, i32 {exit_len}, 0");
+                            cur = next;
+                        }
+                        if !ctx_ret_lty.is_empty() {
+                            let next = self.next_tmp();
+                            let _ = writeln!(self.out, "  {next} = insertvalue {out_ty} {cur}, {ctx_ret_lty} {v}, {fi_ret}");
+                            cur = next;
+                        }
+                        let _ = writeln!(self.out, "  ret {out_ty} {cur}");
+                    }
+                } else if ret_lty == "{}" {
                     let _ = writeln!(self.out, "  ret void");
                 } else if let Some(&(eid, words)) = self.sroa_enum_rets.get(&self.f.id) {
                     let packed = self.pack_sroa_enum(eid.0, words, &v);
@@ -6236,6 +6475,7 @@ impl<'a> FnEmitter<'a> {
     fn emit_loop_guard_and_clone(
         &mut self,
         plan: &crate::slice_dom::LoopBoundPlan,
+        outlined: Option<&SlowLoopOutline>,
     ) -> Result<(), CodegenError> {
         let h = plan.header;
         let _ = writeln!(self.out, "lp_chk_{h}:");
@@ -6248,55 +6488,93 @@ impl<'a> FnEmitter<'a> {
         } else {
             limit_raw
         };
-        let mut all_ok = "true".to_owned();
+        let slow_lbl = if outlined.is_some() {
+            format!("lp_slow_{h}")
+        } else {
+            format!("bb{h}")
+        };
         let mut cached_slices = std::collections::HashMap::new();
-        for &slid in &plan.slices {
-            let (sptr, sty) = self.emit_place_ptr(&Place::local(slid))?;
-            let Type::Slice { elem, .. } = sty else {
-                all_ok = "false".to_owned();
-                break;
+        for (i, &slid) in plan.slices.iter().enumerate() {
+            let is_last = i + 1 == plan.slices.len();
+            let next_lbl = if is_last {
+                format!("bb{h}_fast")
+            } else {
+                self.next_lbl("lp_chk_next")
             };
-            let s_ok = if let Some((data_p, len_i64, len_i32)) = self.slice_dom.lookup(slid, plan.preheader) {
+            let (mut sptr, sty) = self.emit_place_ptr(&Place::local(slid))?;
+            let elem = match sty {
+                Type::Slice { elem, .. } => elem,
+                Type::Ref { inner, .. } => match *inner {
+                    Type::Slice { elem, .. } => {
+                        let loaded = self.next_tmp();
+                        let _ = writeln!(self.out, "  {loaded} = load ptr, ptr {sptr}");
+                        sptr = loaded;
+                        elem
+                    }
+                    _ => {
+                        let _ = writeln!(self.out, "  br label %{slow_lbl}");
+                        break;
+                    }
+                },
+                _ => {
+                    let _ = writeln!(self.out, "  br label %{slow_lbl}");
+                    break;
+                }
+            };
+            if let Some((data_p, len_i64, len_i32)) = self.slice_dom.lookup(slid, plan.preheader) {
                 cached_slices.insert(slid, (data_p, len_i64.clone(), len_i32));
-                let c = self.next_tmp();
-                let _ = writeln!(self.out, "  {c} = icmp ule i64 {limit_i64}, {len_i64}");
-                c
+                let lim_ok = self.next_tmp();
+                let _ = writeln!(self.out, "  {lim_ok} = icmp ule i64 {limit_i64}, {len_i64}");
+                let _ = writeln!(
+                    self.out,
+                    "  br i1 {lim_ok}, label %{next_lbl}, label %{slow_lbl}{}",
+                    self.tbaa.cold_trap_false()
+                );
             } else {
                 let (data_p, len_i64, len_i32, _, _, len_bad, nz_pbad) =
                     self.emit_slice_header_conds(&sptr, &elem, self.view_widths[slid.index()]);
                 cached_slices.insert(slid, (data_p, len_i64.clone(), len_i32));
-                let len_ok = self.next_tmp();
-                let _ = writeln!(self.out, "  {len_ok} = xor i1 {len_bad}, true");
-                let hdr_ok = if let Some((nz, pbad)) = nz_pbad {
-                    let bad_nz = self.next_tmp();
-                    let ptr_ok = self.next_tmp();
-                    let comb = self.next_tmp();
-                    let _ = writeln!(self.out, "  {bad_nz} = and i1 {nz}, {pbad}");
-                    let _ = writeln!(self.out, "  {ptr_ok} = xor i1 {bad_nz}, true");
-                    let _ = writeln!(self.out, "  {comb} = and i1 {len_ok}, {ptr_ok}");
-                    comb
-                } else {
-                    len_ok
-                };
+                let lim_lbl = self.next_lbl("lp_lim");
+                let _ = writeln!(
+                    self.out,
+                    "  br i1 {len_bad}, label %{slow_lbl}, label %{lim_lbl}{}",
+                    self.tbaa.cold_trap_true()
+                );
+                let _ = writeln!(self.out, "{lim_lbl}:");
                 let lim_ok = self.next_tmp();
-                let both = self.next_tmp();
                 let _ = writeln!(self.out, "  {lim_ok} = icmp ule i64 {limit_i64}, {len_i64}");
-                let _ = writeln!(self.out, "  {both} = and i1 {hdr_ok}, {lim_ok}");
-                both
-            };
-            if all_ok == "true" {
-                all_ok = s_ok;
-            } else {
-                let next = self.next_tmp();
-                let _ = writeln!(self.out, "  {next} = and i1 {all_ok}, {s_ok}");
-                all_ok = next;
+                if let Some((nz, pbad)) = nz_pbad {
+                    let nz_lbl = self.next_lbl("lp_nz");
+                    let p_lbl = self.next_lbl("lp_ptr");
+                    let _ = writeln!(
+                        self.out,
+                        "  br i1 {lim_ok}, label %{nz_lbl}, label %{slow_lbl}{}",
+                        self.tbaa.cold_trap_false()
+                    );
+                    let _ = writeln!(self.out, "{nz_lbl}:");
+                    let _ = writeln!(self.out, "  br i1 {nz}, label %{p_lbl}, label %{next_lbl}");
+                    let _ = writeln!(self.out, "{p_lbl}:");
+                    let _ = writeln!(
+                        self.out,
+                        "  br i1 {pbad}, label %{slow_lbl}, label %{next_lbl}{}",
+                        self.tbaa.cold_trap_true()
+                    );
+                } else {
+                    let _ = writeln!(
+                        self.out,
+                        "  br i1 {lim_ok}, label %{next_lbl}, label %{slow_lbl}{}",
+                        self.tbaa.cold_trap_false()
+                    );
+                }
+            }
+            if !is_last {
+                let _ = writeln!(self.out, "{next_lbl}:");
             }
         }
-        let _ = writeln!(
-            self.out,
-            "  br i1 {all_ok}, label %bb{h}_fast, label %bb{h}{}",
-            self.tbaa.cold_trap_false()
-        );
+
+        if let Some(info) = outlined {
+            self.emit_slow_loop_call(plan, info)?;
+        }
 
         self.in_fast_loop = true;
         self.fast_loop_preheader = Some(plan.preheader);
@@ -6325,6 +6603,654 @@ impl<'a> FnEmitter<'a> {
         self.fast_loop_slices.clear();
         Ok(())
     }
+
+    fn emit_ret_or_sroa(&mut self, ret_lty: &str, val: Option<&str>) {
+        if ret_lty.is_empty() {
+            let _ = writeln!(self.out, "  ret void");
+        } else if let Some(&(eid, words)) = self.sroa_enum_rets.get(&self.f.id) {
+            let packed = self.pack_sroa_enum(eid.0, words, val.expect("non-void return value"));
+            let _ = writeln!(self.out, "  ret {} {packed}", sroa_enum_ret_ty(words));
+        } else {
+            let _ = writeln!(self.out, "  ret {ret_lty} {}", val.expect("non-void return value"));
+        }
+    }
+
+    fn emit_slow_loop_call(
+        &mut self,
+        plan: &crate::slice_dom::LoopBoundPlan,
+        info: &SlowLoopOutline,
+    ) -> Result<(), CodegenError> {
+        let h = plan.header;
+        let _ = writeln!(self.out, "lp_slow_{h}:");
+        let mut arg_strs = Vec::with_capacity(info.live_in.len());
+        for (&lid, &is_slice_ref) in info.live_in.iter().zip(&info.slice_ref_in) {
+            let val = self.load_local(lid);
+            if is_slice_ref {
+                let hdr = self.next_tmp();
+                let _ = writeln!(self.out, "  {hdr} = load %slime.Slice, ptr {val}");
+                arg_strs.push(format!("%slime.Slice {hdr}"));
+            } else {
+                let lty = llvm_type(self.m, &self.f.locals[lid.index()].ty);
+                arg_strs.push(format!("{lty} {val}"));
+            }
+        }
+        let call_res = (info.out_ty != "void").then(|| self.next_tmp());
+        let assign = call_res.as_ref().map_or(String::new(), |v| format!("{v} = "));
+        let _ = writeln!(self.out, "  {assign}call {} @{}({})", info.out_ty, info.name, arg_strs.join(", "));
+        let need_tag = info.exit_blocks.len() + usize::from(info.has_return) > 1;
+        let mut fi = 0usize;
+        if let Some(ref res) = call_res {
+            let tag = need_tag.then(|| {
+                let t = self.next_tmp();
+                let _ = writeln!(self.out, "  {t} = extractvalue {} {res}, 0", info.out_ty);
+                fi += 1;
+                t
+            });
+            let mut extracted = Vec::with_capacity(info.live_out.len());
+            for &lid in &info.live_out {
+                let v = self.next_tmp();
+                let _ = writeln!(self.out, "  {v} = extractvalue {} {res}, {fi}", info.out_ty);
+                extracted.push((lid, v));
+                fi += 1;
+            }
+            let ret_val = (!info.ret_lty.is_empty()).then(|| {
+                let rv = self.next_tmp();
+                let _ = writeln!(self.out, "  {rv} = extractvalue {} {res}, {fi}", info.out_ty);
+                rv
+            });
+            let store_live_outs = |em: &mut Self| {
+                for (lid, v) in &extracted {
+                    let ty = em.f.locals[lid.index()].ty.clone();
+                    em.store_place(&Place::local(*lid), &format!("%l{}", lid.0), &ty, v);
+                }
+            };
+            let emit_exit_assumes = |em: &mut Self, ebb: u32| {
+                if let Some(lids) = plan.exit_bounded_locals.get(&ebb) {
+                    let lim_ty = llvm_type(em.m, &em.f.locals[plan.limit_local.index()].ty);
+                    let lim_val = em.load_local(plan.limit_local);
+                    for lid in lids {
+                        if let Some((_, v)) = extracted.iter().find(|(l, _)| l == lid) {
+                            let cmp = em.next_tmp();
+                            let _ = writeln!(em.out, "  {cmp} = icmp ult {lim_ty} {v}, {lim_val}");
+                            let _ = writeln!(em.out, "  call void @llvm.assume(i1 {cmp})");
+                        }
+                    }
+                }
+            };
+            if let Some(tag) = tag {
+                let exit_lbls: Vec<String> = (0..info.exit_blocks.len())
+                    .map(|k| self.next_lbl(&format!("lp_slow_ex{k}")))
+                    .collect();
+                let ret_lbl = info.has_return.then(|| self.next_lbl("lp_slow_ret"));
+                let unreach_lbl = self.next_lbl("lp_slow_unreach");
+                let _ = writeln!(self.out, "  switch i32 {tag}, label %{unreach_lbl} [");
+                for (k, lbl) in exit_lbls.iter().enumerate() {
+                    let _ = writeln!(self.out, "    i32 {k}, label %{lbl}");
+                }
+                if let Some(ref rlbl) = ret_lbl {
+                    let _ = writeln!(self.out, "    i32 {}, label %{rlbl}", info.exit_blocks.len());
+                }
+                let _ = writeln!(self.out, "  ]");
+                let _ = writeln!(self.out, "{unreach_lbl}:");
+                let _ = writeln!(self.out, "  unreachable");
+                for (&ebb, lbl) in info.exit_blocks.iter().zip(&exit_lbls) {
+                    let _ = writeln!(self.out, "{lbl}:");
+                    emit_exit_assumes(self, ebb);
+                    store_live_outs(self);
+                    let _ = writeln!(self.out, "  br label %bb{ebb}");
+                }
+                if let Some(rlbl) = ret_lbl {
+                    let _ = writeln!(self.out, "{rlbl}:");
+                    self.emit_ret_or_sroa(&info.ret_lty, ret_val.as_deref());
+                }
+            } else if info.has_return {
+                self.emit_ret_or_sroa(&info.ret_lty, ret_val.as_deref());
+            } else {
+                emit_exit_assumes(self, info.exit_blocks[0]);
+                store_live_outs(self);
+                let _ = writeln!(self.out, "  br label %bb{}", info.exit_blocks[0]);
+            }
+        } else if info.has_return {
+            let _ = writeln!(self.out, "  ret void");
+        } else {
+            let _ = writeln!(self.out, "  br label %bb{}", info.exit_blocks[0]);
+        }
+        Ok(())
+    }
+
+    fn try_outline_slow_loop(
+        &mut self,
+        plan: &crate::slice_dom::LoopBoundPlan,
+    ) -> Result<Option<SlowLoopOutline>, CodegenError> {
+        let Some(info) = analyze_slow_loop_outline(
+            self.m,
+            self.f,
+            self.opts.target,
+            &self.view_widths,
+            &self.preheader_redirects,
+            plan,
+        ) else {
+            return Ok(None);
+        };
+        let mut params = Vec::with_capacity(info.live_in.len());
+        for (i, (&lid, &is_slice_ref)) in info.live_in.iter().zip(&info.slice_ref_in).enumerate() {
+            if is_slice_ref {
+                params.push(format!("%slime.Slice %p{i}"));
+            } else {
+                let lty = llvm_type(self.m, &self.f.locals[lid.index()].ty);
+                params.push(format!("{lty} %p{i}"));
+            }
+        }
+        let mut body_out = String::new();
+        let _ = writeln!(
+            body_out,
+            "define internal {} @{}({}) cold noinline nounwind #0 {{",
+            info.out_ty,
+            info.name,
+            params.join(", ")
+        );
+        let _ = writeln!(body_out, "entry_allocas:");
+        let mut helper = FnEmitter::new(
+            self.m,
+            self.f,
+            self.opts,
+            self.tbaa,
+            self.slice_checks,
+            self.pending_retain_fns,
+            self.sroa_enum_rets,
+            self.no_flat_tables,
+        );
+        helper.cloned_loop_blocks = plan.blocks.clone();
+        helper.outline_ctx = Some(OutlineCtx {
+            loop_blocks: plan.blocks.clone(),
+            exit_blocks: info.exit_blocks.clone(),
+            has_return: info.has_return,
+            live_out_len: info.live_out.len(),
+            ret_lty: info.ret_lty.clone(),
+            out_ty: info.out_ty.clone(),
+        });
+        for l in &self.f.locals {
+            let lty = storage_type(self.m, &l.ty, helper.view_widths[l.id.index()]);
+            if lty != "{}" {
+                let _ = writeln!(helper.out, "  %l{} = alloca {lty}", l.id.0);
+            }
+        }
+        for (i, (&lid, &is_slice_ref)) in info.live_in.iter().zip(&info.slice_ref_in).enumerate() {
+            if is_slice_ref {
+                let _ = writeln!(helper.out, "  %slice{i} = alloca %slime.Slice");
+                let _ = writeln!(helper.out, "  store %slime.Slice %p{i}, ptr %slice{i}");
+                let _ = writeln!(helper.out, "  store ptr %slice{i}, ptr %l{}", lid.0);
+            } else {
+                let ty = self.f.locals[lid.index()].ty.clone();
+                helper.store_place(&Place::local(lid), &format!("%l{}", lid.0), &ty, &format!("%p{i}"));
+            }
+        }
+        let _ = writeln!(helper.out, "  br label %bb{}", plan.header);
+        for block in &self.f.blocks {
+            if !plan.blocks.contains(&block.id.0) {
+                continue;
+            }
+            helper.cur_block = Some(block.id.0);
+            let _ = writeln!(helper.out, "bb{}:", block.id.0);
+            for (si, stmt) in block.stmts.iter().enumerate() {
+                helper.cur_stmt = si;
+                helper.emit_stmt(stmt)?;
+            }
+            helper.emit_term(&block.terminator)?;
+        }
+        let need_tag = info.exit_blocks.len() + usize::from(info.has_return) > 1;
+        for k in 0..info.exit_blocks.len() {
+            let _ = writeln!(helper.out, "__slime_out_exit_{k}:");
+            if info.out_ty == "void" {
+                let _ = writeln!(helper.out, "  ret void");
+            } else {
+                let mut cur = "undef".to_owned();
+                let mut fi = 0usize;
+                if need_tag {
+                    let next = helper.next_tmp();
+                    let _ = writeln!(helper.out, "  {next} = insertvalue {} {cur}, i32 {k}, {fi}", info.out_ty);
+                    cur = next;
+                    fi += 1;
+                }
+                for &lid in &info.live_out {
+                    let v = helper.load_local(lid);
+                    let lty = llvm_type(self.m, &self.f.locals[lid.index()].ty);
+                    let next = helper.next_tmp();
+                    let _ = writeln!(helper.out, "  {next} = insertvalue {} {cur}, {lty} {v}, {fi}", info.out_ty);
+                    cur = next;
+                    fi += 1;
+                }
+                let _ = writeln!(helper.out, "  ret {} {cur}", info.out_ty);
+            }
+        }
+        body_out.push_str(&helper.scratch);
+        body_out.push_str(&helper.out);
+        let _ = writeln!(body_out, "}}\n");
+        self.pending_retain_fns.push(body_out);
+        Ok(Some(info))
+    }
+}
+
+struct SlowLoopOutline {
+    name: String,
+    live_in: Vec<LocalId>,
+    slice_ref_in: Vec<bool>,
+    live_out: Vec<LocalId>,
+    exit_blocks: Vec<u32>,
+    has_return: bool,
+    ret_lty: String,
+    out_ty: String,
+}
+
+fn collect_locals_in_operand(op: &Operand, uses: &mut std::collections::HashSet<LocalId>) {
+    match op {
+        Operand::Copy(p) | Operand::Move(p) => {
+            uses.insert(p.local);
+            for proj in &p.projections {
+                if let Projection::Index(idx) = proj {
+                    uses.insert(*idx);
+                }
+            }
+        }
+        Operand::Const(_) | Operand::FuncRef(_) => {}
+    }
+}
+
+fn collect_locals_in_place(p: &Place, uses: &mut std::collections::HashSet<LocalId>) {
+    uses.insert(p.local);
+    for proj in &p.projections {
+        if let Projection::Index(idx) = proj {
+            uses.insert(*idx);
+        }
+    }
+}
+
+fn analyze_slow_loop_outline(
+    m: &Module,
+    f: &Function,
+    target: Target,
+    view_widths: &[Option<u32>],
+    preheader_redirects: &std::collections::HashSet<(u32, u32)>,
+    plan: &crate::slice_dom::LoopBoundPlan,
+) -> Option<SlowLoopOutline> {
+    if plan.blocks.contains(&f.entry_block.0) {
+        return None;
+    }
+    if preheader_redirects.iter().any(|(p, _)| plan.blocks.contains(p)) {
+        return None;
+    }
+    let mut exit_blocks = std::collections::BTreeSet::new();
+    let mut has_return = false;
+    let mut block_uses: std::collections::HashMap<u32, std::collections::HashSet<LocalId>> =
+        std::collections::HashMap::new();
+    let mut block_defs: std::collections::HashMap<u32, std::collections::HashSet<LocalId>> =
+        std::collections::HashMap::new();
+    let mut block_succs_in: std::collections::HashMap<u32, Vec<u32>> =
+        std::collections::HashMap::new();
+    let mut all_written = std::collections::HashSet::new();
+    let mut all_touched = std::collections::HashSet::new();
+
+    for b in &f.blocks {
+        if !plan.blocks.contains(&b.id.0) {
+            continue;
+        }
+        let mut succs = Vec::new();
+        let mut record_edge = |tb: u32| {
+            if plan.blocks.contains(&tb) {
+                succs.push(tb);
+            } else {
+                exit_blocks.insert(tb);
+            }
+        };
+        let mut up_uses = std::collections::HashSet::new();
+        let mut seen_defs = std::collections::HashSet::new();
+        for s in &b.stmts {
+            match s {
+                Statement::Assign { place, rvalue, .. } => {
+                    let mut rhs_uses = std::collections::HashSet::new();
+                    match rvalue {
+                        Rvalue::Use(op)
+                        | Rvalue::UnaryOp { operand: op, .. }
+                        | Rvalue::Cast { operand: op, .. } => collect_locals_in_operand(op, &mut rhs_uses),
+                        Rvalue::BinaryOp { lhs, rhs, .. } => {
+                            collect_locals_in_operand(lhs, &mut rhs_uses);
+                            collect_locals_in_operand(rhs, &mut rhs_uses);
+                        }
+                        Rvalue::Aggregate { operands, .. } => {
+                            for op in operands {
+                                collect_locals_in_operand(op, &mut rhs_uses);
+                            }
+                        }
+                        Rvalue::EnumTag(p) | Rvalue::Len(p) => collect_locals_in_place(p, &mut rhs_uses),
+                        _ => return None,
+                    }
+                    for u in rhs_uses {
+                        all_touched.insert(u);
+                        if !seen_defs.contains(&u) {
+                            up_uses.insert(u);
+                        }
+                    }
+                    all_touched.insert(place.local);
+                    if place.projections.is_empty() {
+                        if matches!(f.locals[place.local.index()].ty, Type::Ref { .. }) {
+                            return None;
+                        }
+                        seen_defs.insert(place.local);
+                        all_written.insert(place.local);
+                    } else {
+                        if matches!(place.projections.as_slice(), [Projection::Deref])
+                            && matches!(f.locals[place.local.index()].ty, Type::Ref { .. })
+                        {
+                            return None;
+                        }
+                        if !seen_defs.contains(&place.local) {
+                            up_uses.insert(place.local);
+                        }
+                        for proj in &place.projections {
+                            if let Projection::Index(idx) = proj {
+                                all_touched.insert(*idx);
+                                if !seen_defs.contains(idx) {
+                                    up_uses.insert(*idx);
+                                }
+                            }
+                        }
+                    }
+                }
+                Statement::Assert { cond, .. } => {
+                    let mut cuses = std::collections::HashSet::new();
+                    collect_locals_in_operand(cond, &mut cuses);
+                    for u in cuses {
+                        all_touched.insert(u);
+                        if !seen_defs.contains(&u) {
+                            up_uses.insert(u);
+                        }
+                    }
+                }
+                Statement::StorageLive { .. } | Statement::StorageDead { .. } | Statement::Nop { .. } => {}
+                _ => return None,
+            }
+        }
+        let mut tuses = std::collections::HashSet::new();
+        match &b.terminator {
+            Terminator::Goto(tb) => record_edge(tb.0),
+            Terminator::Branch { cond, then_block, else_block, .. } => {
+                collect_locals_in_operand(cond, &mut tuses);
+                record_edge(then_block.0);
+                record_edge(else_block.0);
+            }
+            Terminator::SwitchInt { discr, targets, otherwise, .. } => {
+                collect_locals_in_operand(discr, &mut tuses);
+                for (_, tb) in targets {
+                    record_edge(tb.0);
+                }
+                record_edge(otherwise.0);
+            }
+            Terminator::Return { value, .. } => {
+                collect_locals_in_operand(value, &mut tuses);
+                has_return = true;
+            }
+            Terminator::Trap { .. } | Terminator::Unreachable { .. } => {}
+            Terminator::Call { .. } => return None,
+        }
+        for u in tuses {
+            all_touched.insert(u);
+            if !seen_defs.contains(&u) {
+                up_uses.insert(u);
+            }
+        }
+        block_uses.insert(b.id.0, up_uses);
+        block_defs.insert(b.id.0, seen_defs);
+        block_succs_in.insert(b.id.0, succs);
+    }
+
+    let mut read_outside = std::collections::HashSet::new();
+    for b in &f.blocks {
+        if plan.blocks.contains(&b.id.0) {
+            continue;
+        }
+        for s in &b.stmts {
+            match s {
+                Statement::Assign { place, rvalue, .. } => {
+                    if !place.projections.is_empty() {
+                        collect_locals_in_place(place, &mut read_outside);
+                    }
+                    match rvalue {
+                        Rvalue::Use(op)
+                        | Rvalue::UnaryOp { operand: op, .. }
+                        | Rvalue::Cast { operand: op, .. }
+                        | Rvalue::TableNew { capacity: op, .. }
+                        | Rvalue::TableContains { handle: op, .. }
+                        | Rvalue::TableInsert { value: op, .. }
+                        | Rvalue::TableTryInsert { value: op, .. }
+                        | Rvalue::TableGet { handle: op, .. }
+                        | Rvalue::TableGetMut { handle: op, .. }
+                        | Rvalue::TableGetAt { dense_index: op, .. }
+                        | Rvalue::TableHandleAt { dense_index: op, .. }
+                        | Rvalue::ColumnsNew { capacity: op, .. }
+                        | Rvalue::ColumnsTryPush { value: op, .. }
+                        | Rvalue::ColumnsGetAt { index: op, .. }
+                        | Rvalue::Alloc { count: op, .. } => collect_locals_in_operand(op, &mut read_outside),
+                        Rvalue::BinaryOp { lhs, rhs, .. }
+                        | Rvalue::Subslice { start: lhs, end: rhs, .. } => {
+                            collect_locals_in_operand(lhs, &mut read_outside);
+                            collect_locals_in_operand(rhs, &mut read_outside);
+                        }
+                        Rvalue::Aggregate { operands, .. } => {
+                            for op in operands {
+                                collect_locals_in_operand(op, &mut read_outside);
+                            }
+                        }
+                        Rvalue::Borrow { place: p, .. }
+                        | Rvalue::EnumTag(p)
+                        | Rvalue::Len(p)
+                        | Rvalue::TableLen { table: p }
+                        | Rvalue::BufferView { table: p, .. }
+                        | Rvalue::ColumnsLen { columns: p }
+                        | Rvalue::ColumnsCap { columns: p }
+                        | Rvalue::ColumnsProject { columns: p, .. }
+                        | Rvalue::ColumnsViewLen { view: p }
+                        | Rvalue::ColumnsViewField { view: p, .. }
+                        | Rvalue::TableIntoColumns { table: p }
+                        | Rvalue::ColumnsIntoTable { columns: p, .. } => collect_locals_in_place(p, &mut read_outside),
+                        Rvalue::StaticBytes(_) | Rvalue::ReadGlobal(_) => {}
+                    }
+                }
+                Statement::WriteGlobal { value: op, .. }
+                | Statement::TableReserve { additional: op, .. }
+                | Statement::ColumnsReserve { additional: op, .. }
+                | Statement::ColumnsPush { value: op, .. }
+                | Statement::TableRemove { handle: op, .. }
+                | Statement::TableSwapRemove { handle: op, .. }
+                | Statement::ColumnsRemove { index: op, .. }
+                | Statement::ColumnsSwapRemove { index: op, .. }
+                | Statement::Assert { cond: op, .. } => collect_locals_in_operand(op, &mut read_outside),
+                Statement::TableSet { handle: a, value: b, .. }
+                | Statement::TableSetAt { dense_index: a, value: b, .. }
+                | Statement::ColumnsSetAt { index: a, value: b, .. } => {
+                    collect_locals_in_operand(a, &mut read_outside);
+                    collect_locals_in_operand(b, &mut read_outside);
+                }
+                Statement::TableRetainMut { extra_args, .. }
+                | Statement::TableForEachPairMut { extra_args, .. }
+                | Statement::ColumnsRetainMut { extra_args, .. }
+                | Statement::CapabilityCall { args: extra_args, .. } => {
+                    for op in extra_args {
+                        collect_locals_in_operand(op, &mut read_outside);
+                    }
+                }
+                Statement::TablePairMut { handle_a, handle_b, extra_args, .. } => {
+                    collect_locals_in_operand(handle_a, &mut read_outside);
+                    collect_locals_in_operand(handle_b, &mut read_outside);
+                    for op in extra_args {
+                        collect_locals_in_operand(op, &mut read_outside);
+                    }
+                }
+                Statement::Drop { place: p, .. } => collect_locals_in_place(p, &mut read_outside),
+                Statement::ColumnsClear { .. }
+                | Statement::ColumnsPop { .. }
+                | Statement::StorageLive { .. }
+                | Statement::StorageDead { .. }
+                | Statement::Nop { .. } => {}
+            }
+        }
+        match &b.terminator {
+            Terminator::Branch { cond, .. } => collect_locals_in_operand(cond, &mut read_outside),
+            Terminator::SwitchInt { discr, .. } => collect_locals_in_operand(discr, &mut read_outside),
+            Terminator::Return { value, .. } => collect_locals_in_operand(value, &mut read_outside),
+            Terminator::Call { callee, args, .. } => {
+                collect_locals_in_operand(callee, &mut read_outside);
+                for a in args {
+                    collect_locals_in_operand(a, &mut read_outside);
+                }
+            }
+            Terminator::Goto(_) | Terminator::Trap { .. } | Terminator::Unreachable { .. } => {}
+        }
+    }
+
+    let mut live_out: Vec<LocalId> = all_written
+        .into_iter()
+        .filter(|lid| read_outside.contains(lid) && !is_zst(m, &f.locals[lid.index()].ty, target))
+        .collect();
+    live_out.sort_by_key(|l| l.0);
+    if exit_blocks.is_empty() && !has_return {
+        return None;
+    }
+
+    let live_out_set: std::collections::HashSet<LocalId> = live_out.iter().copied().collect();
+    let mut live_in_map: std::collections::HashMap<u32, std::collections::HashSet<LocalId>> =
+        plan.blocks.iter().map(|&bid| (bid, std::collections::HashSet::new())).collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &bid in &plan.blocks {
+            let mut out = std::collections::HashSet::new();
+            for &s in &block_succs_in[&bid] {
+                if let Some(lin) = live_in_map.get(&s) {
+                    out.extend(lin.iter().copied());
+                }
+            }
+            let b = &f.blocks[f.blocks.iter().position(|x| x.id.0 == bid)?];
+            let exits_here = match &b.terminator {
+                Terminator::Goto(t) => !plan.blocks.contains(&t.0),
+                Terminator::Branch { then_block, else_block, .. } => {
+                    !plan.blocks.contains(&then_block.0) || !plan.blocks.contains(&else_block.0)
+                }
+                Terminator::SwitchInt { targets, otherwise, .. } => {
+                    !plan.blocks.contains(&otherwise.0) || targets.iter().any(|(_, t)| !plan.blocks.contains(&t.0))
+                }
+                _ => false,
+            };
+            if exits_here {
+                out.extend(live_out_set.iter().copied());
+            }
+            let mut new_in = block_uses[&bid].clone();
+            for x in out {
+                if !block_defs[&bid].contains(&x) {
+                    new_in.insert(x);
+                }
+            }
+            let cur = live_in_map.get_mut(&bid)?;
+            if new_in != *cur {
+                *cur = new_in;
+                changed = true;
+            }
+        }
+    }
+
+    let mut live_in: Vec<LocalId> = live_in_map[&plan.header]
+        .iter()
+        .copied()
+        .filter(|lid| !is_zst(m, &f.locals[lid.index()].ty, target))
+        .collect();
+    live_in.sort_by_key(|l| l.0);
+
+    // Avoid spilling large multi-slice live-in sets on a cold fallback call site
+    // inside already-inlined kernels (e.g., 5-slice graph loops).
+    if live_in.len() > 6 || live_out.len() > 6 {
+        return None;
+    }
+    let mut slice_ref_in = Vec::with_capacity(live_in.len());
+    let mut slice_args = 0usize;
+    for &lid in &all_touched {
+        let ty = &f.locals[lid.index()].ty;
+        let is_slice_like = matches!(ty, Type::Slice { .. })
+            || matches!(ty, Type::Ref { inner, .. } if matches!(inner.as_ref(), Type::Slice { .. }));
+        if !is_slice_like && view_widths[lid.index()].is_some() {
+            return None;
+        }
+        if m.type_needs_drop(ty)
+            || matches!(ty, Type::Table(_) | Type::Columns(_) | Type::ColumnsView { .. } | Type::Func(_))
+            || m.adapted_slice(ty)
+        {
+            return None;
+        }
+        if matches!(ty, Type::Ref { inner, .. } if !matches!(inner.as_ref(), Type::Slice { .. })) {
+            return None;
+        }
+    }
+    for &lid in &live_in {
+        let ty = &f.locals[lid.index()].ty;
+        let is_sref = matches!(ty, Type::Ref { inner, .. } if matches!(inner.as_ref(), Type::Slice { .. }));
+        if is_sref || matches!(ty, Type::Slice { .. }) {
+            slice_args += 1;
+            if slice_args > 2 {
+                return None;
+            }
+        } else if llvm_type_size_align(m, ty, target).0 > 64 {
+            return None;
+        }
+        slice_ref_in.push(is_sref);
+    }
+    for &lid in &live_out {
+        if llvm_type_size_align(m, &f.locals[lid.index()].ty, target).0 > 64 {
+            return None;
+        }
+    }
+
+    let exit_blocks: Vec<u32> = exit_blocks.into_iter().collect();
+    let ret_lty = if has_return {
+        let r = llvm_type(m, &f.ret_ty);
+        if r == "{}" { String::new() } else { r }
+    } else {
+        String::new()
+    };
+    let need_tag = exit_blocks.len() + usize::from(has_return) > 1;
+    let mut out_fields = Vec::new();
+    if need_tag {
+        out_fields.push("i32".to_owned());
+    }
+    for &lid in &live_out {
+        out_fields.push(llvm_type(m, &f.locals[lid.index()].ty));
+    }
+    if !ret_lty.is_empty() {
+        out_fields.push(ret_lty.clone());
+    }
+    let out_ty = if out_fields.is_empty() {
+        "void".to_owned()
+    } else {
+        format!("{{ {} }}", out_fields.join(", "))
+    };
+    Some(SlowLoopOutline {
+        name: format!("__slime_slow_lp_{}_{}", f.id.0, plan.header),
+        live_in,
+        slice_ref_in,
+        live_out,
+        exit_blocks,
+        has_return,
+        ret_lty,
+        out_ty,
+    })
+}
+
+fn is_small_inline_hint(f: &Function) -> bool {
+    let mut stmts = 0usize;
+    for b in &f.blocks {
+        stmts += b.stmts.len();
+        if matches!(b.terminator, Terminator::Call { .. }) {
+            return false;
+        }
+    }
+    f.blocks.len() <= 20 && stmts <= 80
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6337,6 +7263,7 @@ fn emit_function(
     slice_checks: &mut std::collections::BTreeSet<(u32, u32)>,
     pending_retain_fns: &mut Vec<String>,
     sroa_enum_rets: &std::collections::HashMap<slime_mir::FuncId, (slime_mir::EnumId, u32)>,
+    no_flat_tables: &std::collections::HashSet<u32>,
     force_inline: bool,
     mut debug: Option<&mut DebugInfo<'_>>,
 ) -> Result<(), CodegenError> {
@@ -6361,7 +7288,17 @@ fn emit_function(
         Some(info) => info.begin_function(f)?,
         None => String::new(),
     };
-    let inline_attr = if force_inline { " alwaysinline" } else { "" };
+    let inline_attr = if force_inline {
+        " alwaysinline"
+    } else if !is_exported
+        && debug.is_none()
+        && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3)
+        && is_small_inline_hint(f)
+    {
+        " inlinehint"
+    } else {
+        ""
+    };
     let _ = writeln!(
         out,
         "define {}{} @{}({}) nounwind{inline_attr} #0{annotation} {{",
@@ -6371,7 +7308,7 @@ fn emit_function(
         params.join(", ")
     );
     let _ = writeln!(out, "entry_allocas:");
-    let mut em = FnEmitter::new(m, f, options, tbaa, slice_checks, pending_retain_fns, sroa_enum_rets);
+    let mut em = FnEmitter::new(m, f, options, tbaa, slice_checks, pending_retain_fns, sroa_enum_rets, no_flat_tables);
     let loop_plans = if debug.is_none() && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3) {
         em.slice_dom.loop_plans.clone()
     } else {
@@ -6420,7 +7357,19 @@ fn emit_function(
     }
     let _ = writeln!(em.out, "  br label %bb{}", f.entry_block.0);
 
+    let mut outlined_plans = Vec::with_capacity(loop_plans.len());
+    let mut outlined_blocks = std::collections::HashSet::new();
+    for plan in &loop_plans {
+        let info = em.try_outline_slow_loop(plan)?;
+        if info.is_some() {
+            outlined_blocks.extend(plan.blocks.iter().copied());
+        }
+        outlined_plans.push(info);
+    }
     for block in &f.blocks {
+        if outlined_blocks.contains(&block.id.0) {
+            continue;
+        }
         em.cur_block = Some(block.id.0);
         let _ = writeln!(em.out, "bb{}:", block.id.0);
         for (si, stmt) in block.stmts.iter().enumerate() {
@@ -6436,8 +7385,8 @@ fn emit_function(
         }
         if let Some(info) = &mut debug { info.annotate(&mut em.out, start, block.terminator.span()); }
     }
-    for plan in &loop_plans {
-        em.emit_loop_guard_and_clone(plan)?;
+    for (plan, outlined) in loop_plans.iter().zip(outlined_plans.iter()) {
+        em.emit_loop_guard_and_clone(plan, outlined.as_ref())?;
     }
 
     out.push_str(&em.scratch);

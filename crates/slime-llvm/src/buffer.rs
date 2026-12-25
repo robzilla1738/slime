@@ -22,7 +22,7 @@ pub(super) fn emit(out: &mut String, m: &Module, id: u32, target: Target, bits: 
     let _ = writeln!(
         out,
         r#"
-define internal %slime.Table @__slime_tbl{id}_new(i32 %tid, i32 %cap) nounwind {{
+define internal %slime.Table @__slime_tbl{id}_new(i32 %tid, i32 %cap) nounwind #0 {{
   %n = zext i32 %cap to i64
   %bytes = mul i64 %n, {size}
   %data = call ptr @__slime_alloc(i64 %bytes)
@@ -32,7 +32,7 @@ define internal %slime.Table @__slime_tbl{id}_new(i32 %tid, i32 %cap) nounwind {
   ret %slime.Table %t2
 }}
 
-define internal void @__slime_tbl{id}_reserve(ptr %t, i32 %add) nounwind {{
+define internal void @__slime_tbl{id}_reserve(ptr %t, i32 %add) nounwind #0 {{
   %lp = getelementptr %slime.Table, ptr %t, i32 0, i32 1
   %cp = getelementptr %slime.Table, ptr %t, i32 0, i32 2
   %len = load i32, ptr %lp
@@ -65,7 +65,7 @@ done:
   ret void
 }}
 
-define internal void @__slime_tbl{id}_write_at(ptr %t, i32 %idx, {row} %val) nounwind {{
+define internal void @__slime_tbl{id}_write_at(ptr %t, i32 %idx, {row} %val) nounwind #0 {{
   %data = load ptr, ptr %t
   %i = zext i32 %idx to i64
   %p = getelementptr {stored}, ptr %data, i64 %i
@@ -74,7 +74,7 @@ define internal void @__slime_tbl{id}_write_at(ptr %t, i32 %idx, {row} %val) nou
   ret void
 }}
 
-define internal {row} @__slime_tbl{id}_read_at(ptr %t, i32 %idx) nounwind {{
+define internal {row} @__slime_tbl{id}_read_at(ptr %t, i32 %idx) nounwind #0 {{
   %data = load ptr, ptr %t
   %i = zext i32 %idx to i64
   %p = getelementptr {stored}, ptr %data, i64 %i
@@ -82,7 +82,7 @@ define internal {row} @__slime_tbl{id}_read_at(ptr %t, i32 %idx) nounwind {{
   {unpack}
 }}
 
-define internal %slime.Handle @__slime_tbl{id}_handle_at(ptr %t, i32 %idx) nounwind {{
+define internal %slime.Handle @__slime_tbl{id}_handle_at(ptr %t, i32 %idx) nounwind #0 {{
   %tp = getelementptr %slime.Table, ptr %t, i32 0, i32 3
   %tid = load i32, ptr %tp
   %h0 = insertvalue %slime.Handle undef, i32 %tid, 0
@@ -91,7 +91,7 @@ define internal %slime.Handle @__slime_tbl{id}_handle_at(ptr %t, i32 %idx) nounw
   ret %slime.Handle %h2
 }}
 
-define internal %slime.Handle @__slime_tbl{id}_insert(ptr %t, {row} %val) nounwind {{
+define internal %slime.Handle @__slime_tbl{id}_insert(ptr %t, {row} %val) nounwind #0 {{
   call void @__slime_tbl{id}_reserve(ptr %t, i32 1)
   %lp = getelementptr %slime.Table, ptr %t, i32 0, i32 1
   %len = load i32, ptr %lp
@@ -102,7 +102,7 @@ define internal %slime.Handle @__slime_tbl{id}_insert(ptr %t, {row} %val) nounwi
   ret %slime.Handle %h
 }}
 
-define internal i1 @__slime_tbl{id}_swap_remove(ptr %t, %slime.Handle %h) nounwind {{
+define internal i1 @__slime_tbl{id}_swap_remove(ptr %t, %slime.Handle %h) nounwind #0 {{
   %idx = extractvalue %slime.Handle %h, 1
   %lp = getelementptr %slime.Table, ptr %t, i32 0, i32 1
   %len = load i32, ptr %lp

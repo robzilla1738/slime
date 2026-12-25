@@ -983,3 +983,213 @@ int main(void) {
         assert!(run.status.success(), "loop_ver native failed (exit {:?})", run.status.code());
     }
 }
+
+#[test]
+fn sroa_enum_rets_skips_funcref_stored_in_columns_or_table() {
+    let mut m = Module::new("sroa_container_escape");
+    let eid = m.add_enum(slime_mir::EnumDef {
+        id: slime_mir::EnumId(0),
+        name: "Flag".into(),
+        variants: vec![
+            slime_mir::VariantDef { name: "A".into(), payload: vec![], span: sp() },
+            slime_mir::VariantDef { name: "B".into(), payload: vec![Type::I64], span: sp() },
+        ],
+        is_copy: true,
+        span: sp(),
+    });
+    let sig_id = slime_mir::FuncSigId(m.func_sigs.len() as u32);
+    m.func_sigs.push(slime_mir::FuncSig {
+        params: vec![],
+        ret: Type::Enum(eid),
+    });
+    let fn_ty = Type::Func(sig_id);
+    let tbl_etid = m.add_table_type("TblFn", fn_ty.clone());
+    let tbl_id = m.add_table("tbl_fn", tbl_etid);
+    let col_etid = m.add_table_type("ColFn", fn_ty);
+
+    let make_cb = |m: &mut Module, name: &str| {
+        let mut f = Function::new(name, Type::Enum(eid), sp());
+        f.is_pub = false;
+        let ret = f.add_local("r", Type::Enum(eid), false, sp());
+        let b0 = f.add_block();
+        f.block_mut(b0).push(Statement::Assign {
+            place: Place::local(ret),
+            rvalue: Rvalue::Aggregate {
+                kind: slime_mir::AggregateKind::Enum { enum_id: eid, variant: 0 },
+                operands: vec![],
+            },
+            span: sp(),
+        });
+        f.block_mut(b0).set_term(Terminator::Return { value: Operand::copy_local(ret), span: sp() });
+        m.add_function(f)
+    };
+    let cb_col = make_cb(&mut m, "cb_in_columns");
+    let cb_tbl = make_cb(&mut m, "cb_in_table");
+    let cb_plain = make_cb(&mut m, "cb_plain_internal");
+
+    let mut main_f = Function::new("entry_fn", Type::Unit, sp());
+    main_f.is_pub = true;
+    let cols = main_f.add_local("cols", Type::Columns(col_etid), true, sp());
+    let tbl = main_f.add_local("tbl", Type::Table(tbl_etid), true, sp());
+    let h = main_f.add_local("h", Type::Handle(tbl_id), false, sp());
+    let plain_res = main_f.add_local("plain_res", Type::Enum(eid), false, sp());
+    let b0 = main_f.add_block();
+    let b1 = main_f.add_block();
+    main_f.block_mut(b0).push(Statement::Assign {
+        place: Place::local(cols),
+        rvalue: Rvalue::ColumnsNew { elem_type: col_etid, capacity: Operand::Const(ConstValue::U32(4)) },
+        span: sp(),
+    });
+    main_f.block_mut(b0).push(Statement::ColumnsPush {
+        columns: Place::local(cols),
+        value: Operand::FuncRef(cb_col),
+        span: sp(),
+    });
+    main_f.block_mut(b0).push(Statement::Assign {
+        place: Place::local(tbl),
+        rvalue: Rvalue::TableNew { table_id: tbl_id, capacity: Operand::Const(ConstValue::U32(4)) },
+        span: sp(),
+    });
+    main_f.block_mut(b0).push(Statement::Assign {
+        place: Place::local(h),
+        rvalue: Rvalue::TableInsert { table: Place::local(tbl), value: Operand::FuncRef(cb_tbl) },
+        span: sp(),
+    });
+    main_f.block_mut(b0).push(Statement::TableSet {
+        table: Place::local(tbl),
+        handle: Operand::copy_local(h),
+        value: Operand::FuncRef(cb_tbl),
+        span: sp(),
+    });
+    main_f.block_mut(b0).set_term(Terminator::Call {
+        callee: Operand::FuncRef(cb_plain),
+        args: vec![],
+        dst: Some(Place::local(plain_res)),
+        next: b1,
+        span: sp(),
+    });
+    main_f.block_mut(b1).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span: sp() });
+    m.add_function(main_f);
+
+    let ir = emit_module(&m, &CodegenOptions { target: Target::Native, opt_level: OptLevel::O3, ..Default::default() })
+        .expect("emit sroa_container_escape")
+        .llvm_ir;
+    assert!(ir.contains(&format!("define internal %enum.E{} @cb_in_columns()", eid.0)), "{ir}");
+    assert!(ir.contains(&format!("define internal %enum.E{} @cb_in_table()", eid.0)), "{ir}");
+    assert!(ir.contains("define internal { i32, i64 } @cb_plain_internal()"), "{ir}");
+}
+
+#[test]
+fn table_vec_fields_flatten_to_scalar_columns_with_matching_attrs() {
+    let mut m = Module::new("tbl_vec_flat");
+    let sid = m.add_struct(StructDef {
+        id: StructId(0),
+        name: "Particle".into(),
+        fields: vec![
+            FieldDef { name: "pos".into(), ty: Type::Vec2, default_value: None, span: sp() },
+            FieldDef { name: "vel".into(), ty: Type::Vec2, default_value: None, span: sp() },
+            FieldDef { name: "life".into(), ty: Type::F32, default_value: None, span: sp() },
+        ],
+        is_copy: true,
+        is_world: false,
+        span: sp(),
+    });
+    let etid = m.add_table_type("Particle", Type::Struct(sid));
+    let tid = m.add_table("particles", etid);
+    let mut f = Function::new("make_particles", Type::Unit, sp());
+    f.is_pub = true;
+    let tbl = f.add_local("tbl", Type::Table(etid), false, sp());
+    let b0 = f.add_block();
+    f.block_mut(b0).push(Statement::Assign {
+        place: Place::local(tbl),
+        rvalue: Rvalue::TableNew { table_id: tid, capacity: Operand::Const(ConstValue::U32(8)) },
+        span: sp(),
+    });
+    f.block_mut(b0).push(Statement::Drop { place: Place::local(tbl), span: sp() });
+    f.block_mut(b0).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span: sp() });
+    m.add_function(f);
+
+    let opts = CodegenOptions {
+        target: Target::Native,
+        opt_level: OptLevel::O3,
+        target_cpu: slime_llvm::TargetCpu::AppleM1,
+        ..Default::default()
+    };
+    let ir = emit_module(&m, &opts).expect("emit tbl_vec_flat").llvm_ir;
+    assert!(ir.contains("call ptr @__slime_alloc(i64 40)"), "expected 5 ptr slots:\n{ir}");
+    assert!(ir.contains("!\"slime_tbl_col_4\""), "expected 5 disjoint TBAA tags:\n{ir}");
+    assert!(ir.contains("store float %fv0"), "expected flattened scalar f32 store:\n{ir}");
+    assert!(ir.contains("call void @__slime_tbl_drop(ptr %l0, i32 5)"), "expected 5-column drop:\n{ir}");
+    for line in ir.lines().filter(|l| l.starts_with("define internal ")) {
+        assert!(line.contains(" #0 {"), "internal helper missing #0 attr: {line}");
+    }
+}
+
+#[test]
+fn outlined_slow_loop_emits_cold_noinline_and_exit_bound_assume() {
+    use slime_mir::BinOp;
+
+    let mut m = Module::new("slow_lp_outline");
+    let slice_ty = Type::Slice { elem: Box::new(Type::I32), mutable: false };
+    let mut f = Function::new("find_pos", Type::U64, sp());
+    f.is_pub = true;
+    let vals = f.add_param("vals", slice_ty, false, sp());
+    let start = f.add_param("start", Type::U64, false, sp());
+    let end = f.add_param("end", Type::U64, false, sp());
+    let i = f.add_local("i", Type::U64, true, sp());
+    let idx_copy = f.add_local("idx_copy", Type::U64, false, sp());
+    let cond = f.add_local("cond", Type::Bool, false, sp());
+    let is_hit = f.add_local("is_hit", Type::Bool, false, sp());
+    let next_i = f.add_local("next_i", Type::U64, false, sp());
+    let ret_val = f.add_local("ret_val", Type::U64, false, sp());
+
+    let b_entry = f.add_block();
+    let b_hdr = f.add_block();
+    let b_body = f.add_block();
+    let b_chk = f.add_block();
+    let b_hit = f.add_block();
+    let b_cont = f.add_block();
+    let b_exit = f.add_block();
+    f.block_mut(b_entry).push(Statement::Assign { place: Place::local(i), rvalue: Rvalue::Use(Operand::copy_local(start)), span: sp() });
+    f.block_mut(b_entry).set_term(Terminator::Goto(b_hdr));
+    f.block_mut(b_hdr).push(Statement::Assign {
+        place: Place::local(cond),
+        rvalue: Rvalue::BinaryOp { op: BinOp::Lt, lhs: Operand::copy_local(i), rhs: Operand::copy_local(end) },
+        span: sp(),
+    });
+    f.block_mut(b_hdr).set_term(Terminator::Branch { cond: Operand::copy_local(cond), then_block: b_body, else_block: b_exit, span: sp() });
+    f.block_mut(b_body).push(Statement::Assign { place: Place::local(idx_copy), rvalue: Rvalue::Use(Operand::copy_local(i)), span: sp() });
+    f.block_mut(b_body).push(Statement::Assign {
+        place: Place::local(is_hit),
+        rvalue: Rvalue::BinaryOp {
+            op: BinOp::Eq,
+            lhs: Operand::Copy(Place { local: vals, projections: vec![slime_mir::Projection::Index(idx_copy)] }),
+            rhs: Operand::Const(ConstValue::I32(7)),
+        },
+        span: sp(),
+    });
+    f.block_mut(b_body).set_term(Terminator::Goto(b_chk));
+    f.block_mut(b_chk).set_term(Terminator::Branch { cond: Operand::copy_local(is_hit), then_block: b_hit, else_block: b_cont, span: sp() });
+    f.block_mut(b_hit).push(Statement::Assign {
+        place: Place::local(ret_val),
+        rvalue: Rvalue::BinaryOp { op: BinOp::CheckedAdd, lhs: Operand::copy_local(idx_copy), rhs: Operand::Const(ConstValue::U64(1)) },
+        span: sp(),
+    });
+    f.block_mut(b_hit).set_term(Terminator::Return { value: Operand::copy_local(ret_val), span: sp() });
+    f.block_mut(b_cont).push(Statement::Assign {
+        place: Place::local(next_i),
+        rvalue: Rvalue::BinaryOp { op: BinOp::CheckedAdd, lhs: Operand::copy_local(i), rhs: Operand::Const(ConstValue::U64(1)) },
+        span: sp(),
+    });
+    f.block_mut(b_cont).push(Statement::Assign { place: Place::local(i), rvalue: Rvalue::Use(Operand::copy_local(next_i)), span: sp() });
+    f.block_mut(b_cont).set_term(Terminator::Goto(b_hdr));
+    f.block_mut(b_exit).set_term(Terminator::Return { value: Operand::Const(ConstValue::U64(0)), span: sp() });
+    m.add_function(f);
+
+    let ir = emit_module(&m, &CodegenOptions { target: Target::Native, opt_level: OptLevel::O3, ..Default::default() })
+        .expect("emit slow_lp_outline")
+        .llvm_ir;
+    assert!(ir.contains("@__slime_slow_lp_0_"), "expected outlined slow loop:\n{ir}");
+    assert!(ir.contains("cold noinline nounwind #0 {"), "expected cold noinline attr:\n{ir}");
+    assert!(ir.contains("call void @llvm.assume(i1 "), "expected bounded-exit llvm.assume:\n{ir}");
+}

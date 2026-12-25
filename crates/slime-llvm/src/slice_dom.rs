@@ -38,6 +38,9 @@ pub(crate) struct LoopBoundPlan {
     /// Exact `(block_id, stmt_index)` sites inside `blocks` whose `Projection::Index`
     /// on a slice in `slices` is proven `< limit` in the versioned fast path.
     pub(crate) fast_sites: HashSet<(u32, usize)>,
+    /// External exit block -> immutable `body_bounded_defs` locals guaranteed `< limit_local`
+    /// on every edge from `blocks` to that exit block.
+    pub(crate) exit_bounded_locals: HashMap<u32, Vec<LocalId>>,
 }
 
 pub(crate) struct SliceDom {
@@ -647,6 +650,48 @@ fn compute_loop_bound_plans(
         if slices.is_empty() || fast_sites.is_empty() {
             continue;
         }
+        let mut exit_bounded_locals: HashMap<u32, Vec<LocalId>> = HashMap::new();
+        let lim_ty = &f.locals[limit_local.index()].ty;
+        if matches!(lim_ty, Type::U32 | Type::U64) && !body_bounded_defs.is_empty() {
+            let mut exit_preds: HashMap<u32, Vec<usize>> = HashMap::new();
+            for &bi in &loop_set {
+                let mut push = |tb: u32| {
+                    if !block_ids.contains(&tb) {
+                        exit_preds.entry(tb).or_default().push(bi);
+                    }
+                };
+                match &f.blocks[bi].terminator {
+                    Terminator::Goto(t) => push(t.0),
+                    Terminator::Branch { then_block, else_block, .. } => {
+                        push(then_block.0);
+                        push(else_block.0);
+                    }
+                    Terminator::SwitchInt { targets, otherwise, .. } => {
+                        for (_, t) in targets {
+                            push(t.0);
+                        }
+                        push(otherwise.0);
+                    }
+                    Terminator::Call { next, .. } => push(next.0),
+                    Terminator::Return { .. }
+                    | Terminator::Trap { .. }
+                    | Terminator::Unreachable { .. } => {}
+                }
+            }
+            for (ebb, preds) in exit_preds {
+                if preds.iter().all(|&bi| pre_inc.contains(&bi) && bi != h && bi != body_idx) {
+                    let mut lids: Vec<LocalId> = body_bounded_defs
+                        .iter()
+                        .copied()
+                        .filter(|lid| f.locals[lid.index()].ty == *lim_ty)
+                        .collect();
+                    lids.sort_by_key(|l| l.0);
+                    if !lids.is_empty() {
+                        exit_bounded_locals.insert(ebb, lids);
+                    }
+                }
+            }
+        }
         slices.sort_by_key(|l| l.0);
         claimed.extend(block_ids.iter().copied());
         plans.push(LoopBoundPlan {
@@ -656,6 +701,7 @@ fn compute_loop_bound_plans(
             limit_local,
             slices,
             fast_sites,
+            exit_bounded_locals,
         });
     }
     plans

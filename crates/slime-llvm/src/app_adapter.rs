@@ -146,7 +146,7 @@ pub(crate) fn emit_app_adapter(
             Target::Native => "{ ptr, i64 }",
             Target::Wasm32 => "{ ptr, i32 }",
         };
-        let _ = writeln!(out, "define internal void @__slime_app_pack_now() nounwind {{");
+        let _ = writeln!(out, "define internal void @__slime_app_pack_now() nounwind #0 {{");
         let _ = writeln!(out, "entry:");
         let _ = writeln!(out, "  %sl = alloca {}, align 8", slice_lty);
         let _ = writeln!(out, "  %sp0 = getelementptr {}, ptr %sl, i32 0, i32 0", slice_lty);
