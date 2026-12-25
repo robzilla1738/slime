@@ -98,44 +98,65 @@ pub(crate) fn fix_path(
     plan: bool,
     edition: Option<Edition>,
 ) -> Result<Vec<FixFileReport>, String> {
+    let files = collect_target_files(raw)?;
+    let mut pkg_db: Option<(SlimeDb, std::collections::HashSet<PathBuf>)> = None;
     if let Some(pkg_dir) = crate::commands::resolve_package_dir(raw) {
         let mut db = SlimeDb::new();
-        if db.load_package(&pkg_dir, slime_pkg::TargetKind::Native).is_ok() {
-            let entry_files: Vec<PathBuf> = db
-                .workspace()
-                .map(|ws| {
-                    ws.packages
-                        .values()
-                        .filter(|p| {
-                            p.root.canonicalize().ok() == pkg_dir.canonicalize().ok()
-                                || p.root == pkg_dir
-                        })
-                        .map(|p| p.entry_file.clone())
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !entry_files.is_empty() {
-                let mut reports = Vec::with_capacity(entry_files.len());
-                for file in &entry_files {
-                    let label = file.display().to_string();
-                    let source = read_source(&label)?;
-                    let report = fix_source_with_pkg(&mut db, file, &label, &source, edition);
-                    if !plan && report.rewritten != report.original {
-                        fs::write(file, &report.rewritten)
-                            .map_err(|e| format!("failed to write `{label}`: {e}"))?;
-                    }
-                    reports.push(report);
-                }
-                return Ok(reports);
+        match db.load_package(&pkg_dir, slime_pkg::TargetKind::Native) {
+            Ok(_) => {
+                let pkg_canon = pkg_dir.canonicalize().ok();
+                let entry_set = db
+                    .workspace()
+                    .map(|ws| {
+                        ws.packages
+                            .values()
+                            .filter(|p| {
+                                pkg_canon
+                                    .as_ref()
+                                    .zip(p.root.canonicalize().ok().as_ref())
+                                    .map_or(p.root == pkg_dir, |(a, b)| a == b)
+                            })
+                            .map(|p| {
+                                p.entry_file
+                                    .canonicalize()
+                                    .unwrap_or_else(|_| p.entry_file.clone())
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                pkg_db = Some((db, entry_set));
+            }
+            Err(diags) => {
+                let msg = diags
+                    .iter()
+                    .map(|d| d.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                eprintln!(
+                    "warning: failed to load package `{}` ({msg}); checking files standalone",
+                    pkg_dir.display()
+                );
             }
         }
     }
-    let files = collect_target_files(raw)?;
+
     let mut reports = Vec::with_capacity(files.len());
     for file in &files {
         let label = file.display().to_string();
         let source = read_source(&label)?;
-        let report = fix_source(&label, &source, edition);
+        let file_canon = file.canonicalize().unwrap_or_else(|_| file.clone());
+        let report = match pkg_db.as_mut() {
+            Some((db, entry_set)) if entry_set.contains(&file_canon) => {
+                let rep = fix_with_checker(&label, &source, edition, |src| {
+                    check_pkg_file(db, file, &label, src)
+                });
+                // Restore file overlay state matching disk when `--plan` leaves it unchanged.
+                let db_src = if plan { &source } else { &rep.rewritten };
+                let _ = db.update_overlay(file, db_src);
+                rep
+            }
+            _ => fix_source(&label, &source, edition),
+        };
         if !plan && report.rewritten != report.original {
             fs::write(file, &report.rewritten)
                 .map_err(|e| format!("failed to write `{label}`: {e}"))?;
@@ -159,10 +180,16 @@ fn check_pkg_file(
     if let Some(hir) = db.hir(rep.file) {
         slime_hir::check_unresolved_imports(hir, &mut diags);
     }
+    append_mir_diagnostics(db, rep.file, fid, label, &sources, &mut diags);
     for d in &mut diags {
         for l in &mut d.labels {
-            if l.span.file.is_dummy() {
+            if l.span.file.is_dummy() || l.span.file == rep.file {
                 l.span.file = fid;
+            }
+        }
+        for s in &mut d.suggestions {
+            if s.span.file.is_dummy() || s.span.file == rep.file {
+                s.span.file = fid;
             }
         }
     }
@@ -171,114 +198,38 @@ fn check_pkg_file(
     (sources, diags)
 }
 
-fn fix_source_with_pkg(
-    db: &mut SlimeDb,
-    path: &Path,
+fn append_mir_diagnostics(
+    db: &SlimeDb,
+    db_fid: slime_diagnostics::FileId,
+    local_fid: slime_diagnostics::FileId,
     file_name: &str,
-    source: &str,
-    edition: Option<Edition>,
-) -> FixFileReport {
-    let (_, initial_diags) = check_pkg_file(db, path, file_name, source);
-    let errors_before = error_count(&initial_diags);
-    #[cfg(test)]
-    let had_suggestions = initial_diags.iter().any(|d| !d.suggestions.is_empty());
-
-    let mut current = source.to_owned();
-    let mut current_diags = initial_diags;
-    let mut current_errors = errors_before;
-    let mut applied = Vec::new();
-    let mut skipped = 0usize;
-    let mut edition_edits = 0usize;
-
-    if edition == Some(Edition::V05) {
-        let mut sm = SourceMap::new();
-        let fid = sm.add_file(file_name, &current);
-        let brace_edits = synthesize_edition_05_brace_edits(&current, fid);
-        if !brace_edits.is_empty() {
-            let (cand, accepted) = apply_non_overlapping_edits(&current, &brace_edits);
-            if cand != current {
-                let (_, cand_diags) = check_pkg_file(db, path, file_name, &cand);
-                let cand_errors = error_count(&cand_diags);
-                if cand_errors <= current_errors {
-                    edition_edits = accepted.len();
-                    applied.extend(accepted);
-                    current = cand;
-                    current_diags = cand_diags;
-                    current_errors = cand_errors;
-                } else {
-                    skipped += accepted.len();
+    sources: &SourceMap,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let has_frontend_errors = diags.iter().any(|d| d.severity == Severity::Error);
+    if has_frontend_errors {
+        return;
+    }
+    if let (Some(hir), Some(check)) = (db.hir(db_fid), db.check_result(db_fid)) {
+        let mir_res =
+            slime_lower::lower_to_mir_with_profile(file_name, hir, check, BuildProfile::Dev)
+                .and_then(|mut mir| {
+                    slime_lower::verify_mir(&mut mir)?;
+                    Ok(mir)
+                });
+        if let Err(mut mir_diags) = mir_res {
+            for d in &mut mir_diags {
+                for label in &mut d.labels {
+                    label.span.file = local_fid;
+                }
+                for s in &mut d.suggestions {
+                    s.span.file = local_fid;
                 }
             }
+            let ctx = FixContext::default();
+            synthesize_suggestions(&mut mir_diags, sources, &ctx);
+            diags.extend(mir_diags);
         }
-    }
-
-    for _ in 0..MAX_FIX_ROUNDS {
-        if current_errors == 0 {
-            break;
-        }
-        let safe_edits: Vec<Suggestion> = current_diags
-            .iter()
-            .flat_map(|d| d.suggestions.iter())
-            .filter(|s| s.is_safe())
-            .cloned()
-            .collect();
-        let unsafe_count: usize = current_diags
-            .iter()
-            .flat_map(|d| d.suggestions.iter())
-            .filter(|s| !s.is_safe())
-            .count();
-        if safe_edits.is_empty() {
-            skipped += unsafe_count;
-            break;
-        }
-        let (batch_src, batch_accepted) = apply_non_overlapping_edits(&current, &safe_edits);
-        if batch_src != current {
-            let (_, batch_diags) = check_pkg_file(db, path, file_name, &batch_src);
-            let batch_errors = error_count(&batch_diags);
-            if batch_errors < current_errors {
-                applied.extend(batch_accepted);
-                current = batch_src;
-                current_diags = batch_diags;
-                current_errors = batch_errors;
-                continue;
-            }
-        }
-        let mut improved = false;
-        for edit in &safe_edits {
-            let (cand_src, cand_accepted) =
-                apply_non_overlapping_edits(&current, std::slice::from_ref(edit));
-            if cand_src == current || cand_accepted.is_empty() {
-                continue;
-            }
-            let (_, cand_diags) = check_pkg_file(db, path, file_name, &cand_src);
-            let cand_errors = error_count(&cand_diags);
-            if cand_errors < current_errors {
-                applied.extend(cand_accepted);
-                current = cand_src;
-                current_diags = cand_diags;
-                current_errors = cand_errors;
-                improved = true;
-                break;
-            }
-        }
-        if !improved {
-            skipped += safe_edits.len() + unsafe_count;
-            break;
-        }
-    }
-
-    // Restore original overlay text inside `db` if dry-run doesn't write it? Caller uses fresh db per call.
-    FixFileReport {
-        file: file_name.to_owned(),
-        original: source.to_owned(),
-        rewritten: current,
-        errors_before,
-        errors_after: current_errors,
-        #[cfg(test)]
-        had_suggestions,
-        applied,
-        skipped,
-        edition_edits,
     }
 }
 
@@ -292,32 +243,7 @@ pub(crate) fn check_source_full(file_name: &str, source: &str) -> (SourceMap, Ve
     if let Some(hir) = db.hir(rep.file) {
         slime_hir::check_unresolved_imports(hir, &mut diags);
     }
-    let has_frontend_errors = diags.iter().any(|d| d.severity == Severity::Error);
-    if !has_frontend_errors {
-        if let (Some(hir), Some(check)) = (db.hir(rep.file), db.check_result(rep.file)) {
-            let mir_res =
-                slime_lower::lower_to_mir_with_profile(file_name, hir, check, BuildProfile::Dev)
-                    .and_then(|mut mir| {
-                        slime_lower::verify_mir(&mut mir)?;
-                        Ok(mir)
-                    });
-            if let Err(mut mir_diags) = mir_res {
-                // Ensure MIR diagnostics reference this file's `FileId` before fix synthesis.
-                for d in &mut mir_diags {
-                    for label in &mut d.labels {
-                        label.span.file = fid;
-                    }
-                    for s in &mut d.suggestions {
-                        s.span.file = fid;
-                    }
-                }
-                let ctx = FixContext::default();
-                synthesize_suggestions(&mut mir_diags, &sources, &ctx);
-                diags.extend(mir_diags);
-            }
-        }
-    }
-    // Synthesize any suggestions for unresolved-import diagnostics appended after `db.diagnostics`.
+    append_mir_diagnostics(&db, rep.file, fid, file_name, &sources, &mut diags);
     let ctx = FixContext::default();
     synthesize_suggestions(&mut diags, &sources, &ctx);
     (sources, diags)
@@ -329,7 +255,18 @@ fn error_count(diags: &[Diagnostic]) -> usize {
 
 /// Applies safe, verified autofixes (and optional `--edition 0.5` brace migration) in memory.
 pub(crate) fn fix_source(file_name: &str, source: &str, edition: Option<Edition>) -> FixFileReport {
-    let (_sm0, initial_diags) = check_source_full(file_name, source);
+    fix_with_checker(file_name, source, edition, |src| {
+        check_source_full(file_name, src)
+    })
+}
+
+fn fix_with_checker(
+    file_name: &str,
+    source: &str,
+    edition: Option<Edition>,
+    mut check_fn: impl FnMut(&str) -> (SourceMap, Vec<Diagnostic>),
+) -> FixFileReport {
+    let (_sm0, initial_diags) = check_fn(source);
     let errors_before = error_count(&initial_diags);
     #[cfg(test)]
     let had_suggestions = initial_diags.iter().any(|d| !d.suggestions.is_empty());
@@ -349,7 +286,7 @@ pub(crate) fn fix_source(file_name: &str, source: &str, edition: Option<Edition>
         if !brace_edits.is_empty() {
             let (candidate, accepted) = apply_non_overlapping_edits(&current, &brace_edits);
             if candidate != current {
-                let (_, cand_diags) = check_source_full(file_name, &candidate);
+                let (_, cand_diags) = check_fn(&candidate);
                 let cand_errors = error_count(&cand_diags);
                 if cand_errors <= current_errors {
                     edition_edits = accepted.len();
@@ -387,7 +324,7 @@ pub(crate) fn fix_source(file_name: &str, source: &str, edition: Option<Edition>
 
         let (batch_src, batch_accepted) = apply_non_overlapping_edits(&current, &safe_edits);
         if batch_src != current {
-            let (_, batch_diags) = check_source_full(file_name, &batch_src);
+            let (_, batch_diags) = check_fn(&batch_src);
             let batch_errors = error_count(&batch_diags);
             if batch_errors < current_errors {
                 applied.extend(batch_accepted);
@@ -401,11 +338,12 @@ pub(crate) fn fix_source(file_name: &str, source: &str, edition: Option<Edition>
         // Combined batch did not strictly reduce errors; probe single edits greedily.
         let mut improved = false;
         for edit in &safe_edits {
-            let (cand_src, cand_accepted) = apply_non_overlapping_edits(&current, std::slice::from_ref(edit));
+            let (cand_src, cand_accepted) =
+                apply_non_overlapping_edits(&current, std::slice::from_ref(edit));
             if cand_src == current || cand_accepted.is_empty() {
                 continue;
             }
-            let (_, cand_diags) = check_source_full(file_name, &cand_src);
+            let (_, cand_diags) = check_fn(&cand_src);
             let cand_errors = error_count(&cand_diags);
             if cand_errors < current_errors {
                 applied.extend(cand_accepted);

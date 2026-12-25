@@ -83,6 +83,16 @@ pub fn entry(a: i32, b: i32) -> i32 {
     assert!(ctx_line_out.contains("\"token_budget\":40"), "{ctx_line_out}");
     assert!(ctx_line_out.contains("\"truncated\":true"), "{ctx_line_out}");
 
+    // Strict tiny budget (< 5 tokens): definition stays within floor(3 * 3.5) = 10 bytes.
+    let ctx_tiny = Command::new(slime_bin())
+        .args(["context", "helper", "--path", dir_str, "--tokens", "3", "--json"])
+        .output()
+        .expect("run slime context tiny budget");
+    let ctx_tiny_out = String::from_utf8_lossy(&ctx_tiny.stdout);
+    assert!(ctx_tiny.status.success(), "{ctx_tiny_out}");
+    assert!(ctx_tiny_out.contains("\"definition\":\"fn helper(\""), "{ctx_tiny_out}");
+    assert!(!ctx_tiny_out.contains("...[truncated]"), "{ctx_tiny_out}");
+
     // 3. `slime guide` (--list, --section, full token budget < 6000).
     let guide_list = Command::new(slime_bin())
         .args(["guide", "--list", "--json"])
@@ -121,14 +131,30 @@ pub fn entry(a: i32, b: i32) -> i32 {
         .expect("run slime fmt --check again");
     assert!(fmt_recheck.status.success(), "{}", String::from_utf8_lossy(&fmt_recheck.stdout));
 
-    // 5. `slime fix <pkg> --plan --json` loads package context cleanly.
+    // 5. `slime fix <pkg> --plan --json` loads package context and visits all `.slime` files in `src/`.
+    let bad_extra_path = src_dir.join("helper_bad.slime");
+    fs::write(
+        &bad_extra_path,
+        "enum Kind { One, Two }\nfn pick() -> Kind { Kind::One }\n",
+    )
+    .expect("write helper_bad.slime");
     let fix_pkg = Command::new(slime_bin())
         .args(["fix", dir_str, "--plan", "--json"])
         .output()
         .expect("run slime fix pkg");
     assert!(fix_pkg.status.success(), "{}", String::from_utf8_lossy(&fix_pkg.stderr));
     let fix_pkg_out = String::from_utf8_lossy(&fix_pkg.stdout);
-    assert!(fix_pkg_out.contains("\"errors_after\":0"), "{fix_pkg_out}");
+    assert!(fix_pkg_out.contains("lib.slime"), "expected entry file in report: {fix_pkg_out}");
+    assert!(fix_pkg_out.contains("extra.slime"), "expected non-entry src/extra.slime in report: {fix_pkg_out}");
+    assert!(fix_pkg_out.contains("helper_bad.slime"), "expected non-entry src/helper_bad.slime in report: {fix_pkg_out}");
+    assert!(fix_pkg_out.contains("\"errors_before\":1,\"errors_after\":0"), "expected helper_bad.slime fixed: {fix_pkg_out}");
+    assert!(
+        fs::read_to_string(&bad_extra_path)
+            .expect("read helper_bad.slime")
+            .contains("Kind::One"),
+        "--plan must not rewrite files on disk"
+    );
+    fs::remove_file(&bad_extra_path).expect("remove helper_bad.slime");
 
     // 6. Full stdio `slime mcp` NDJSON session calling all 6 tools.
     let escaped_dir = dir_str.replace('\\', "\\\\").replace('"', "\\\"");
@@ -174,9 +200,9 @@ pub fn entry(a: i32, b: i32) -> i32 {
         assert!(reply.contains("\"isError\":false"), "tool returned error: {reply}");
     }
 
-    // 7. Also verify Content-Length framing on `slime mcp`.
+    // 7. Also verify case-insensitive Content-Length framing on `slime mcp`.
     let cl_body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
-    let cl_req = format!("Content-Length: {}\r\n\r\n{cl_body}", cl_body.len());
+    let cl_req = format!("content-length: {}\r\n\r\n{cl_body}", cl_body.len());
     let mut child2 = Command::new(slime_bin())
         .arg("mcp")
         .stdin(Stdio::piped())

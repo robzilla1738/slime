@@ -106,7 +106,10 @@ fn read_framed<R: BufRead>(reader: &mut R) -> Result<Option<(Framing, String)>, 
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
+        if let Some((_, rest)) = trimmed
+            .split_once(':')
+            .filter(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+        {
             let len: usize = rest
                 .trim()
                 .parse()

@@ -288,11 +288,19 @@ fn truncate_to_tokens(text: &str, max_tokens: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_owned();
     }
-    let mut cut = max_bytes.saturating_sub(16);
+    let suffix = "...[truncated]";
+    if max_bytes <= suffix.len() {
+        let mut cut = max_bytes;
+        while cut > 0 && !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        return text[..cut].to_owned();
+    }
+    let mut cut = max_bytes - suffix.len();
     while cut > 0 && !text.is_char_boundary(cut) {
         cut -= 1;
     }
-    format!("{}...[truncated]", &text[..cut])
+    format!("{}{suffix}", &text[..cut])
 }
 
 /// Gathers a deterministic, token-budgeted context slice for `symbol` or `file:line`.

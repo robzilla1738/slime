@@ -642,11 +642,18 @@ pub(crate) fn fmt_path(raw: &str, check: bool) -> Result<FmtReport, String> {
                 continue;
             }
         };
-        if let Ok(twice) = format_source(&formatted) {
-            if twice != formatted {
+        match format_source(&formatted) {
+            Ok(twice) if twice != formatted => {
                 rep.errors += 1;
                 rep.error_messages
                     .push(format!("{label}: formatter is not idempotent"));
+                continue;
+            }
+            Ok(_) => {}
+            Err(diags) => {
+                rep.errors += 1;
+                rep.error_messages
+                    .push(render_diags(&label, &formatted, &diags, false));
                 continue;
             }
         }
