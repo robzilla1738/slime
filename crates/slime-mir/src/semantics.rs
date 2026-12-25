@@ -99,7 +99,7 @@ pub const CROSS_BACKEND_SEMANTICS_MATRIX: &[SemanticsMatrixEntry] = &[
     },
     SemanticsMatrixEntry {
         category: "casts",
-        feature: "Integer widening/narrowing & signedness casts (12 integer CastKinds; 32 CastKinds total)",
+        feature: "Integer widening/narrowing & signedness casts (14 integer CastKinds; 32 CastKinds total)",
         contract: "Checked narrowing/sign casts trap TrapCode::IntegerOverflow (1) outside target range; trunc/wrap casts are exact bit patterns; BoolToU32/U32ToBool convert canonical 0/1 flags.",
         vm: SupportLevel::Full,
         cranelift: SupportLevel::Full,
@@ -245,7 +245,7 @@ pub const CROSS_BACKEND_SEMANTICS_MATRIX: &[SemanticsMatrixEntry] = &[
         cranelift: SupportLevel::Full,
         llvm_native: SupportLevel::Full,
         llvm_wasm32: SupportLevel::Full,
-        notes: "Proven disjoint constant or same-iteration split_at_mut ranges coexist; intervening mutation/growth traps E_ALIAS_CONFLICT.",
+        notes: "Proven disjoint constant or same-iteration split_at_mut ranges coexist; intervening mutation/growth is rejected at compile time with E_ALIAS_CONFLICT.",
     },
     SemanticsMatrixEntry {
         category: "table",
