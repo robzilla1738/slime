@@ -198,5 +198,17 @@ pub fn main() -> i32 uses { Clock } {
 
         let (ok_div, p_div) = prove_edit_json(&req(diverged));
         assert!(!ok_div && p_div.contains("\"verdict\":\"diverged\""), "got {p_div}");
+
+        // Skipping a recorded capability call must also yield `diverged`.
+        let skipped_req = req(&fixed).replacen(
+            "{",
+            "{\"recorded_caps\":[{\"cap\":\"Clock\",\"method\":\"delta_secs\"}],",
+            1,
+        );
+        let (ok_skip, p_skip) = prove_edit_json(&skipped_req);
+        assert!(
+            !ok_skip && p_skip.contains("\"verdict\":\"diverged\"") && p_skip.contains("skipped recorded capability"),
+            "got {p_skip}"
+        );
     }
 }

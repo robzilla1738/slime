@@ -456,6 +456,17 @@ pub fn prove_edit_json(req_json: &str) -> (bool, String) {
 
     let (verdict, summary, crash_step, val_str) = if let Some(div) = caps.diverged {
         ("diverged", div, Some(events.len()), None)
+    } else if caps.cursor < caps.expected.len() {
+        let (ec, em) = &caps.expected[caps.cursor];
+        (
+            "diverged",
+            format!(
+                "skipped recorded capability call `{ec}.{em}` at index {}",
+                caps.cursor
+            ),
+            Some(events.len()),
+            None,
+        )
     } else {
         match result {
             Ok(v) => {

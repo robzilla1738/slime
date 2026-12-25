@@ -518,16 +518,18 @@ function loadExample(id, preserveTab = false) {
   syncExclToggle();
   syncEditorView();
   if (engine) {
+    lastTrace = null;
+    lastProve = null;
+    recordedBaselineCaps = [];
     runCheck(found.entry);
     if (!preserveTab && found.defaultTab) selectTab(found.defaultTab);
-    if (found.id === "slimerun_rewind") {
-      lastTrace = null;
-      lastProve = null;
-      recordedBaselineCaps = [];
+    if (found.id === "slimerun_rewind" && !lastTrace) {
       refreshRewind(found.entry);
     }
     runProgram(found.entry);
-    if (activeTab === "rewind" && found.id !== "slimerun_rewind") refreshRewind(found.entry);
+    if (activeTab === "rewind" && found.id !== "slimerun_rewind" && !lastTrace) {
+      refreshRewind(found.entry);
+    }
     if (activeTab === "mir") refreshMir();
     if (activeTab === "shaders") refreshShaders();
     if (activeTab === "tests") refreshTests();
