@@ -159,6 +159,156 @@ pub enum OwnedCheckOutcome {
     Fallback(CheckResult),
 }
 
+/// Cached per-function signatures for fast `same_bindings` incremental checking
+/// on pure function/test modules.
+pub struct CheckSigCache {
+    fn_sigs: HashMap<DefId, FnSigInfo>,
+    has_defaults: bool,
+    pointer_width: PointerWidth,
+}
+
+/// Builds a [`CheckSigCache`] from a clean module for subsequent incremental edits.
+pub fn build_sig_cache(hir: &HirModule, pointer_width: PointerWidth) -> CheckSigCache {
+    let mut checker = Checker::new(hir, pointer_width);
+    let has_defaults = checker.collect_signatures();
+    CheckSigCache {
+        fn_sigs: checker.fn_sigs,
+        has_defaults,
+        pointer_width,
+    }
+}
+
+/// Fast owned check for `same_bindings` pure fn/test modules: reuses cached
+/// `FnSigInfo`s, checks only `rechecked_ids`, and removes `old_rechecked_ranges`
+/// directly from `previous.expr_types` when `hir_delta == 0`.
+#[allow(clippy::too_many_arguments)]
+pub fn check_module_same_bindings_owned(
+    hir: &HirModule,
+    mut previous: CheckResult,
+    sig_cache: &mut CheckSigCache,
+    changed_defs: &[DefId],
+    rechecked_ids: &[DefId],
+    changed_sigs: bool,
+    reusable: &[(DefId, std::ops::Range<u32>, std::ops::Range<u32>)],
+    old_rechecked_ranges: &[(u32, u32)],
+    hir_delta: i64,
+) -> OwnedCheckOutcome {
+    if sig_cache.pointer_width != previous.pointer_width
+        || sig_cache.fn_sigs.len() != hir.fns.len()
+        || !hir.consts.is_empty()
+        || !hir.structs.is_empty()
+        || !hir.enums.is_empty()
+        || !hir.traits.is_empty()
+        || !hir.impls.is_empty()
+        || !hir.trait_impls_by_pair.is_empty()
+        || !hir.duplicate_inherent_methods.is_empty()
+    {
+        return OwnedCheckOutcome::Fallback(previous);
+    }
+
+    let mut checker = Checker::new(hir, previous.pointer_width);
+    checker.fn_sigs = std::mem::take(&mut sig_cache.fn_sigs);
+    let mut new_default = false;
+    if changed_sigs {
+        for &def_id in changed_defs {
+            if let Some(f) = hir.fns.get(&def_id) {
+                if checker.collect_fn_signature(def_id, f) {
+                    new_default = true;
+                }
+            }
+        }
+    }
+    for &def_id in rechecked_ids {
+        if let (Some(f), Some(sig)) = (hir.fns.get(&def_id), checker.fn_sigs.get(&def_id)) {
+            for (p, (_, _, ty, _, _)) in f.params.iter().zip(&sig.params) {
+                checker.local_types.insert(p.local, ty.clone());
+            }
+        }
+    }
+
+    checker.shader_only = gpu_resources::validate(checker.hir, &mut checker.diagnostics);
+    for &def_id in rechecked_ids {
+        if let Some(f) = hir.fns.get(&def_id) {
+            checker.check_fn(f);
+        } else if let Some(t) = hir.tests.iter().find(|t| t.def_id == def_id) {
+            checker.check_test_item(t);
+        }
+    }
+    if sig_cache.has_defaults || new_default {
+        checker.check_default_cycles();
+    }
+    let fn_sigs = std::mem::take(&mut checker.fn_sigs);
+    let mut result = checker.finish();
+    let ranges = merge_reusable_ranges(reusable);
+    if result.diagnostics.has_errors() {
+        if !changed_sigs {
+            sig_cache.fn_sigs = fn_sigs;
+        }
+        result.expr_types.reserve(previous.expr_types.len());
+        for (&id, ty) in &previous.expr_types {
+            if let Some(dst) = map_merged_range(&ranges, id) {
+                result.expr_types.insert(dst, ty.clone());
+            }
+        }
+        for (&id, args) in &previous.call_type_args {
+            if let Some(dst) = map_merged_range(&ranges, id) {
+                result.call_type_args.insert(dst, args.clone());
+            }
+        }
+        return OwnedCheckOutcome::WithErrors {
+            current: result,
+            previous,
+        };
+    }
+    sig_cache.fn_sigs = fn_sigs;
+    if new_default {
+        sig_cache.has_defaults = true;
+    }
+
+    let direct_count: u32 = old_rechecked_ranges
+        .iter()
+        .map(|&(s, e)| e.saturating_sub(s))
+        .sum();
+    if hir_delta == 0 && direct_count <= 512 {
+        for &(s, e) in old_rechecked_ranges {
+            for id in s..e {
+                let hid = HirId(id);
+                previous.expr_types.remove(&hid);
+                previous.call_type_args.remove(&hid);
+            }
+        }
+        previous.expr_types.extend(result.expr_types);
+        previous.call_type_args.extend(result.call_type_args);
+        result.expr_types = previous.expr_types;
+        result.call_type_args = previous.call_type_args;
+        return OwnedCheckOutcome::Clean(result);
+    }
+
+    let all_identity = reusable.iter().all(|(_, old, new)| old == new);
+    if all_identity {
+        let in_reusable = |id: HirId| map_merged_range(&ranges, id).is_some();
+        previous.expr_types.retain(|id, _| in_reusable(*id));
+        previous.call_type_args.retain(|id, _| in_reusable(*id));
+        previous.expr_types.extend(result.expr_types);
+        previous.call_type_args.extend(result.call_type_args);
+        result.expr_types = previous.expr_types;
+        result.call_type_args = previous.call_type_args;
+        return OwnedCheckOutcome::Clean(result);
+    }
+    result.expr_types.reserve(previous.expr_types.len());
+    for (id, ty) in previous.expr_types {
+        if let Some(dst) = map_merged_range(&ranges, id) {
+            result.expr_types.insert(dst, ty);
+        }
+    }
+    for (id, args) in previous.call_type_args {
+        if let Some(dst) = map_merged_range(&ranges, id) {
+            result.call_type_args.insert(dst, args);
+        }
+    }
+    OwnedCheckOutcome::Clean(result)
+}
+
 /// Owned variant of incremental checking that moves untouched `expr_types` and
 /// `call_type_args` entries out of `previous` without cloning unchanged types
 /// on error-free revisions.
@@ -168,26 +318,19 @@ pub fn try_check_module_incremental_owned(
     reusable: &[(DefId, std::ops::Range<u32>, std::ops::Range<u32>)],
     def_remap: Option<&HashMap<DefId, DefId>>,
 ) -> OwnedCheckOutcome {
+    let reused_set: HashSet<DefId> = reusable.iter().map(|entry| entry.0).collect();
     let mut checker = Checker::new(hir, previous.pointer_width);
     checker.collect_signatures();
     checker.validate_type_contracts();
-    checker.check_all_items(&reusable.iter().map(|entry| entry.0).collect());
+    checker.check_all_items(&reused_set);
     checker.check_default_cycles();
     let mut result = checker.finish();
 
     let all_identity = def_remap.is_none()
         && reusable.iter().all(|(_, old, new)| old == new);
+    let ranges = merge_reusable_ranges(reusable);
     if all_identity && !result.diagnostics.has_errors() {
-        let mut ranges: Vec<(u32, u32)> = reusable
-            .iter()
-            .filter(|(_, old, _)| old.start < old.end)
-            .map(|(_, old, _)| (old.start, old.end))
-            .collect();
-        ranges.sort_unstable_by_key(|&(start, _)| start);
-        let in_reusable = |id: HirId| {
-            let pos = ranges.partition_point(|&(start, _)| start <= id.0);
-            pos > 0 && id.0 < ranges[pos - 1].1
-        };
+        let in_reusable = |id: HirId| map_merged_range(&ranges, id).is_some();
         previous.expr_types.retain(|id, _| in_reusable(*id));
         previous.call_type_args.retain(|id, _| in_reusable(*id));
         previous.expr_types.extend(result.expr_types);
@@ -197,24 +340,7 @@ pub fn try_check_module_incremental_owned(
         return OwnedCheckOutcome::Clean(result);
     }
 
-    let mut ranges: Vec<(u32, u32, i64)> = reusable
-        .iter()
-        .filter(|(_, old, _)| old.start < old.end)
-        .map(|(_, old, new)| {
-            assert_eq!(old.len(), new.len());
-            (old.start, old.end, i64::from(new.start) - i64::from(old.start))
-        })
-        .collect();
-    ranges.sort_unstable_by_key(|&(start, _, _)| start);
-    let destination = |id: HirId| -> Option<HirId> {
-        let pos = ranges.partition_point(|&(start, _, _)| start <= id.0);
-        let &(start, end, delta) = ranges.get(pos.checked_sub(1)?)?;
-        if id.0 >= start && id.0 < end {
-            Some(HirId((i64::from(id.0) + delta) as u32))
-        } else {
-            None
-        }
-    };
+    let destination = |id: HirId| map_merged_range(&ranges, id);
     result.expr_types.reserve(previous.expr_types.len());
 
     if result.diagnostics.has_errors() {
@@ -296,6 +422,49 @@ pub fn try_check_module_incremental_owned(
         }
     }
     OwnedCheckOutcome::Clean(result)
+}
+
+fn merge_reusable_ranges(
+    reusable: &[(DefId, std::ops::Range<u32>, std::ops::Range<u32>)],
+) -> Vec<(u32, u32, i64)> {
+    let mut ranges: Vec<(u32, u32, i64)> = reusable
+        .iter()
+        .filter(|(_, old, _)| old.start < old.end)
+        .map(|(_, old, new)| {
+            assert_eq!(old.len(), new.len());
+            (old.start, old.end, i64::from(new.start) - i64::from(old.start))
+        })
+        .collect();
+    ranges.sort_unstable_by_key(|&(start, _, _)| start);
+    let mut merged: Vec<(u32, u32, i64)> = Vec::with_capacity(ranges.len().min(4));
+    for (start, end, delta) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if last.1 == start && last.2 == delta {
+                last.1 = end;
+                continue;
+            }
+        }
+        merged.push((start, end, delta));
+    }
+    merged
+}
+
+#[inline]
+fn map_merged_range(ranges: &[(u32, u32, i64)], id: HirId) -> Option<HirId> {
+    if ranges.len() <= 4 {
+        for &(start, end, delta) in ranges {
+            if id.0 < start {
+                return None;
+            }
+            if id.0 < end {
+                return Some(HirId((i64::from(id.0) + delta) as u32));
+            }
+        }
+        return None;
+    }
+    let pos = ranges.partition_point(|&(start, _, _)| start <= id.0);
+    let &(start, end, delta) = ranges.get(pos.checked_sub(1)?)?;
+    (id.0 >= start && id.0 < end).then_some(HirId((i64::from(id.0) + delta) as u32))
 }
 
 fn check_module_incremental_inner(
@@ -652,53 +821,66 @@ impl<'a> Checker<'a> {
             .collect()
     }
 
-    fn collect_signatures(&mut self) {
-        for (&def_id, f) in &self.hir.fns {
-            let mut params = Vec::new();
-            for p in &f.params {
-                let ty = if let Some(t) = &p.ty {
-                    self.lower_hir_type(t)
-                } else if p.is_self {
-                    f.owner
-                        .map(|o| self_type_for_def(self.hir, o))
-                        .unwrap_or(Ty::Error)
-                } else {
-                    Ty::Error
-                };
-                if matches!(&ty, Ty::Range(elem) if !matches!(elem.as_ref(), Ty::Int(_) | Ty::TypeParam(..))) {
-                    self.diagnostics.push(Diagnostic::error("Range requires an integer element type")
-                        .with_code("E0304").with_primary(p.span, "expected Range of integers"));
-                }
-                self.local_types.insert(p.local, ty.clone());
-                params.push((
-                    p.name.clone(),
-                    p.mode,
-                    ty,
-                    p.default.is_some(),
-                    p.refinement.clone(),
-                ));
+    fn collect_fn_signature(&mut self, def_id: DefId, f: &HirFn) -> bool {
+        let mut has_default = false;
+        let mut params = Vec::with_capacity(f.params.len());
+        for p in &f.params {
+            let ty = if let Some(t) = &p.ty {
+                self.lower_hir_type(t)
+            } else if p.is_self {
+                f.owner
+                    .map(|o| self_type_for_def(self.hir, o))
+                    .unwrap_or(Ty::Error)
+            } else {
+                Ty::Error
+            };
+            if matches!(&ty, Ty::Range(elem) if !matches!(elem.as_ref(), Ty::Int(_) | Ty::TypeParam(..))) {
+                self.diagnostics.push(Diagnostic::error("Range requires an integer element type")
+                    .with_code("E0304").with_primary(p.span, "expected Range of integers"));
             }
-            let ret = f
-                .ret
-                .as_ref()
-                .map(|t| self.lower_hir_type(t))
-                .unwrap_or(Ty::Unit);
-            let generic_bounds = self.resolve_generic_bounds(f);
-            self.fn_sigs.insert(
-                def_id,
-                FnSigInfo {
-                    params,
-                    ret,
-                    needs: f.needs.clone(),
-                    num_generics: f.generics.len(),
-                    impl_generics_count: f.impl_generics_count,
-                    generic_bounds,
-                },
-            );
+            if p.default.is_some() {
+                has_default = true;
+            }
+            self.local_types.insert(p.local, ty.clone());
+            params.push((
+                p.name.clone(),
+                p.mode,
+                ty,
+                p.default.is_some(),
+                p.refinement.clone(),
+            ));
+        }
+        let ret = f
+            .ret
+            .as_ref()
+            .map(|t| self.lower_hir_type(t))
+            .unwrap_or(Ty::Unit);
+        let generic_bounds = self.resolve_generic_bounds(f);
+        self.fn_sigs.insert(
+            def_id,
+            FnSigInfo {
+                params,
+                ret,
+                needs: f.needs.clone(),
+                num_generics: f.generics.len(),
+                impl_generics_count: f.impl_generics_count,
+                generic_bounds,
+            },
+        );
+        has_default
+    }
+
+    fn collect_signatures(&mut self) -> bool {
+        let mut has_defaults = false;
+        for (&def_id, f) in &self.hir.fns {
+            if self.collect_fn_signature(def_id, f) {
+                has_defaults = true;
+            }
         }
         for (&def_id, c) in &self.hir.consts {
             self.const_types.insert(def_id, self.lower_hir_type(&c.ty));
         }
+        has_defaults
     }
 
     // -------------------------------------------------------------------------
@@ -1056,13 +1238,15 @@ impl<'a> Checker<'a> {
         // recheck must inspect every body, but need not clone their syntax.
         let hir = self.hir;
         self.shader_only = gpu_resources::validate(self.hir, &mut self.diagnostics);
-        let consts: Vec<_> = self.hir.consts.values().cloned().collect();
-        for c in &consts {
-            if let Some(ref val) = c.value {
-                let expected = self.const_types.get(&c.def_id).cloned().unwrap_or(Ty::Error);
-                let got = self.check_expr(val, Some(&expected));
-                if !self.tctx.unify_coerce(&got, &expected) {
-                    self.type_mismatch(val.span, &expected, &got);
+        if !self.hir.consts.is_empty() {
+            let consts: Vec<_> = self.hir.consts.values().cloned().collect();
+            for c in &consts {
+                if let Some(ref val) = c.value {
+                    let expected = self.const_types.get(&c.def_id).cloned().unwrap_or(Ty::Error);
+                    let got = self.check_expr(val, Some(&expected));
+                    if !self.tctx.unify_coerce(&got, &expected) {
+                        self.type_mismatch(val.span, &expected, &got);
+                    }
                 }
             }
         }
@@ -1082,19 +1266,23 @@ impl<'a> Checker<'a> {
             if reused.contains(&t.def_id) {
                 continue;
             }
-            self.in_test = true;
-            self.cur_ret_ty = None;
-            self.current_fn_params.clear();
-            self.active_type_param_bounds.clear();
-            self.active_caps = t.needs.iter().cloned().collect();
-            self.active_mut_iters.clear();
-            self.moved_locals.clear();
-            self.borrowed_views.clear();
-            let _ = self.check_block(&t.body, None);
-            self.in_test = false;
-            self.active_caps.clear();
-            self.borrowed_views.clear();
+            self.check_test_item(t);
         }
+    }
+
+    fn check_test_item(&mut self, t: &slime_hir::HirTest) {
+        self.in_test = true;
+        self.cur_ret_ty = None;
+        self.current_fn_params.clear();
+        self.active_type_param_bounds.clear();
+        self.active_caps = t.needs.iter().cloned().collect();
+        self.active_mut_iters.clear();
+        self.moved_locals.clear();
+        self.borrowed_views.clear();
+        let _ = self.check_block(&t.body, None);
+        self.in_test = false;
+        self.active_caps.clear();
+        self.borrowed_views.clear();
     }
 
     fn check_fn(&mut self, f: &HirFn) {

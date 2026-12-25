@@ -137,7 +137,7 @@ pub struct CompletionItem {
 pub struct SymbolOccurrence {
     /// Source span of the reference or declaration.
     pub span: Span,
-    /// Stable cross-edit key (e.g., `fn:step_arena`, `local:0:p`).
+    /// Stable cross-edit key (e.g., `fn:step_arena`; empty for locals keyed by `target_local`).
     pub key: String,
     /// Target `DefId`, if resolved to a top-level/member definition.
     pub target_def: Option<DefId>,
@@ -178,6 +178,56 @@ impl FileIndex {
     /// Builds a [`FileIndex`] from a lowered [`HirModule`] and its [`CheckResult`].
     pub fn build(hir: &HirModule, check: &CheckResult) -> Self {
         Self::refresh(hir, check, "", None, &BTreeSet::new(), None, None, false).0
+    }
+
+    /// Fast path for `same_bindings` edits on pure fn/test modules (no structs,
+    /// enums, traits, impls, type aliases, or consts).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn refresh_same_bindings(
+        hir: &HirModule,
+        check: &CheckResult,
+        mut previous: Self,
+        old_range: std::ops::Range<u32>,
+        byte_delta: i64,
+        local_delta: i64,
+        excluded_old_spans: &[Span],
+        removed_fn_keys: &[String],
+        changed_defs: &[DefId],
+        restored: HashSet<DefId>,
+    ) -> (Self, usize) {
+        if restored.is_empty() {
+            return Self::finish_refresh(Self::default(), hir, check, restored, false);
+        }
+        relocate::restore_same_bindings(
+            &mut previous,
+            hir,
+            old_range,
+            byte_delta,
+            local_delta,
+            excluded_old_spans,
+            changed_defs,
+        );
+        let mut rev = previous.rev_deps;
+        let mut remove_edges = |from: &str| {
+            if let Some(tos) = previous.deps.remove(from) {
+                for to in tos {
+                    if let Some(set) = rev.get_mut(&to) {
+                        set.remove(from);
+                        if set.is_empty() {
+                            rev.remove(&to);
+                        }
+                    }
+                }
+            }
+        };
+        for key in removed_fn_keys {
+            remove_edges(key);
+        }
+        for t in &hir.tests {
+            remove_edges(&format!("test:{}", t.name));
+        }
+        previous.rev_deps = rev;
+        Self::finish_refresh(previous, hir, check, restored, true)
     }
 
     /// Relocate cached navigation using a lightweight prior snapshot captured
@@ -458,7 +508,10 @@ impl FileIndex {
         };
         self.occurrences
             .iter()
-            .filter(|o| o.key == occ.key)
+            .filter(|o| match occ.target_local {
+                Some(local) => o.target_local == Some(local),
+                None => o.key == occ.key,
+            })
             .map(|o| Location {
                 file: o.span.file,
                 span: o.span,
@@ -1374,7 +1427,7 @@ impl<'a> IndexBuilder<'a> {
                 if let Some(linfo) = self.hir.local(*local_id) {
                     self.idx.occurrences.push(SymbolOccurrence {
                         span,
-                        key: format!("local:{}:{}", local_id.0, linfo.name),
+                        key: String::new(),
                         target_def: None,
                         target_local: Some(*local_id),
                         target_span: linfo.span,
@@ -1468,10 +1521,9 @@ impl<'a> IndexBuilder<'a> {
     }
 
     fn push_local(&mut self, id: LocalId, name: &str, ty: String, span: Span) {
-        let key = format!("local:{}:{name}", id.0);
         self.idx.occurrences.push(SymbolOccurrence {
             span,
-            key,
+            key: String::new(),
             target_def: None,
             target_local: Some(id),
             target_span: span,

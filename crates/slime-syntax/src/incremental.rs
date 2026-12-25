@@ -24,6 +24,8 @@ fn boundary(item: &Item) -> bool {
 pub struct ReparseEdit {
     /// Range of replaced items in the previous `module.items`.
     pub old_items: std::ops::Range<usize>,
+    /// Byte span in the previous source covering `old_items` (proven unchanged outside).
+    pub old_range: std::ops::Range<u32>,
     /// Number of newly parsed items spliced at `old_items.start`.
     pub new_item_count: usize,
     /// Byte length delta (`source.len() - previous.len()`) applied to suffix spans.
@@ -47,6 +49,7 @@ pub fn reparse_module_range(
     if previous == source {
         return Some(ReparseEdit {
             old_items: 0..0,
+            old_range: 0..0,
             new_item_count: 0,
             byte_delta: 0,
         });
@@ -75,8 +78,9 @@ pub fn reparse_module_range(
     let right = items.partition_point(|item| item.span.end as usize <= old_end);
     let offset = items[right..].iter().position(boundary)?;
     let last = right + offset;
+    let old_item_end = items[last].span.end;
     let delta = source.len() as i64 - previous.len() as i64;
-    let end = (i64::from(items[last].span.end) + delta) as usize;
+    let end = (i64::from(old_item_end) + delta) as usize;
     if start >= end || !source.is_char_boundary(start) || !source.is_char_boundary(end) {
         return None;
     }
@@ -108,6 +112,7 @@ pub fn reparse_module_range(
     module.items.splice(first..=last, fragment.items.drain(..));
     Some(ReparseEdit {
         old_items: first..last + 1,
+        old_range: start as u32..old_item_end,
         new_item_count,
         byte_delta: delta,
     })

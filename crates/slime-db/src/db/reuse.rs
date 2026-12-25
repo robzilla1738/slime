@@ -72,7 +72,9 @@ pub(super) fn plan_from_ranges(
         .map(|f| &f.node_ids)
         .chain(hir.tests.iter().map(|t| &t.node_ids))
         .collect();
-    intervals.sort_unstable_by_key(|r| r.start);
+    if intervals.windows(2).any(|pair| pair[0].start > pair[1].start) {
+        intervals.sort_unstable_by_key(|r| r.start);
+    }
     if intervals.windows(2).any(|pair| pair[0].end > pair[1].start) {
         return reuse;
     }
@@ -88,12 +90,13 @@ pub(super) fn plan_from_ranges(
     }
     for (id, old_range, new_range) in unchanged_ranges {
         let key = if let Some(f) = hir.fns.get(id) {
-            if signatures.contains(&fn_key(hir, f))
+            let k = fn_key(hir, f);
+            if signatures.contains(&k)
                 && (f.owner.is_some() || f.trait_id.is_some() || !hir.capabilities.is_empty())
             {
                 return Reuse::default();
             }
-            fn_key(hir, f)
+            k
         } else if let Some(t) = hir.tests.iter().find(|t| t.def_id == *id) {
             format!("test:{}", t.name)
         } else {

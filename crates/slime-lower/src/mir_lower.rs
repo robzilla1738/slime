@@ -163,6 +163,274 @@ pub fn snapshot_fn_meta(hir: &HirModule) -> Vec<PrevFnMeta> {
         .collect()
 }
 
+/// Returns true if all function semantic keys and registered MIR names are unique.
+pub fn has_unique_fn_keys(hir: &HirModule) -> bool {
+    let mut keys = std::collections::HashSet::with_capacity(hir.fns.len());
+    let mut reg_names: std::collections::HashSet<std::borrow::Cow<'_, str>> =
+        std::collections::HashSet::with_capacity(hir.fns.len());
+    for f in hir.fns.values() {
+        let owner_name = f
+            .owner
+            .or(f.trait_id)
+            .and_then(|id| hir.def(id).map(|d| d.name.as_str()));
+        if !keys.insert((owner_name, f.name.as_str())) {
+            return false;
+        }
+        if callbacks::is_template(f) || f.body.is_none() || f.attrs.gpu_stage.is_some() {
+            continue;
+        }
+        let reg: std::borrow::Cow<'_, str> = if let Some(owner) = f.owner {
+            let oname = hir.def(owner).map(|d| d.name.as_str()).unwrap_or("T");
+            std::borrow::Cow::Owned(format!("{oname}_{}", f.name))
+        } else {
+            std::borrow::Cow::Borrowed(f.name.as_str())
+        };
+        if !reg_names.insert(reg) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Compact `DefId -> FuncId` index for in-place `same_bindings` MIR updates.
+pub struct MirFnIndex {
+    def_to_func: HashMap<DefId, FuncId>,
+    unique_names: bool,
+}
+
+/// Build a [`MirFnIndex`] matching `register_functions` order for a clean module.
+pub fn build_mir_fn_index(
+    hir: &HirModule,
+    shader_only: &std::collections::HashSet<DefId>,
+    unique_names: bool,
+) -> Option<MirFnIndex> {
+    if !unique_names {
+        return None;
+    }
+    let mut fn_ids: Vec<DefId> = hir.fns.keys().copied().collect();
+    fn_ids.sort();
+    let mut def_to_func = HashMap::with_capacity(fn_ids.len());
+    let mut next = 0u32;
+    for did in fn_ids {
+        let f = &hir.fns[&did];
+        if callbacks::is_template(f)
+            || f.body.is_none()
+            || f.attrs.gpu_stage.is_some()
+            || shader_only.contains(&did)
+        {
+            continue;
+        }
+        def_to_func.insert(did, FuncId(next));
+        next += 1;
+    }
+    Some(MirFnIndex {
+        def_to_func,
+        unique_names,
+    })
+}
+
+/// Outcome of [`lower_to_mir_in_place_same_bindings`].
+#[allow(clippy::large_enum_variant)]
+pub enum InPlaceMirOutcome {
+    /// Updated module and unchanged [`FuncId`]s ready for verification.
+    Updated(Module, Vec<FuncId>),
+    /// Precondition failed; caller falls back with the untouched prior module.
+    Fallback(Module),
+}
+
+/// In-place `same_bindings` MIR update for pure fn/test modules: re-lowers only
+/// `changed_fn_ids` and shifts suffix spans without re-registering all functions.
+pub fn lower_to_mir_in_place_same_bindings(
+    name: &str,
+    hir: &HirModule,
+    check: &CheckResult,
+    same: MirSameBindings<'_>,
+    fn_index: &MirFnIndex,
+    changed_fn_ids: &[DefId],
+) -> InPlaceMirOutcome {
+    let MirSameBindings {
+        previous,
+        edit_old_range,
+        byte_delta,
+        ..
+    } = same;
+    let pure = fn_index.unique_names
+        && hir.structs.is_empty()
+        && hir.enums.is_empty()
+        && hir.traits.is_empty()
+        && hir.impls.is_empty()
+        && hir.type_aliases.is_empty()
+        && hir.consts.is_empty()
+        && hir.capabilities.is_empty()
+        && hir.imports.is_empty()
+        && previous.structs.is_empty()
+        && previous.enums.is_empty()
+        && previous.table_types.is_empty()
+        && previous.tables.is_empty()
+        && previous.globals.is_empty()
+        && previous.func_sigs.is_empty()
+        && previous.assertion_messages.is_empty()
+        && previous.functions.len() >= fn_index.def_to_func.len();
+    if !pure {
+        return InPlaceMirOutcome::Fallback(previous);
+    }
+    let mut fids = Vec::with_capacity(changed_fn_ids.len());
+    for &did in changed_fn_ids {
+        let Some(hfn) = hir.fns.get(&did) else {
+            return InPlaceMirOutcome::Fallback(previous);
+        };
+        if callbacks::is_template(hfn)
+            || hfn.body.is_none()
+            || hfn.attrs.gpu_stage.is_some()
+            || check.shader_only.contains(&did)
+        {
+            return InPlaceMirOutcome::Fallback(previous);
+        }
+        let Some(&fid) = fn_index.def_to_func.get(&did) else {
+            return InPlaceMirOutcome::Fallback(previous);
+        };
+        if fid.index() >= previous.functions.len() {
+            return InPlaceMirOutcome::Fallback(previous);
+        }
+        fids.push((did, fid));
+    }
+
+    let orig_len = previous.functions.len();
+    let mut ctx = MirLowerCtx::new(name, hir, check);
+    ctx.module = previous;
+    ctx.external_func_map = Some(&fn_index.def_to_func);
+    let mut saved_slots: Vec<(FuncId, Function)> = Vec::with_capacity(fids.len());
+    for &(did, fid) in &fids {
+        let hfn = &hir.fns[&did];
+        let header = ctx.build_fn_header(hir, hfn, fid);
+        if !registered_function_contract_matches(&ctx.module.functions[fid.index()], &header) {
+            for (rfid, prev_fn) in saved_slots {
+                ctx.module.functions[rfid.index()] = prev_fn;
+            }
+            ctx.module.functions.truncate(orig_len);
+            return InPlaceMirOutcome::Fallback(ctx.module);
+        }
+        let saved = std::mem::replace(&mut ctx.module.functions[fid.index()], header);
+        saved_slots.push((fid, saved));
+        if let Some(body) = &hfn.body {
+            ctx.lower_fn_body(hfn, fid, body);
+        }
+        let broken = !ctx.diagnostics.is_empty()
+            || ctx.module.functions.len() != orig_len
+            || !ctx.module.structs.is_empty()
+            || !ctx.module.enums.is_empty()
+            || !ctx.module.table_types.is_empty()
+            || !ctx.module.tables.is_empty()
+            || !ctx.module.globals.is_empty()
+            || !ctx.module.func_sigs.is_empty()
+            || !ctx.module.assertion_messages.is_empty()
+            || !registered_function_matches(
+                &ctx.module.functions[fid.index()],
+                &saved_slots.last().expect("pushed").1,
+            );
+        if broken {
+            for (rfid, prev_fn) in saved_slots {
+                ctx.module.functions[rfid.index()] = prev_fn;
+            }
+            ctx.module.functions.truncate(orig_len);
+            return InPlaceMirOutcome::Fallback(ctx.module);
+        }
+    }
+    if byte_delta != 0 {
+        for (idx, func) in ctx.module.functions.iter_mut().enumerate() {
+            if fids.iter().any(|&(_, fid)| fid.index() == idx) {
+                continue;
+            }
+            if func.span.start >= edit_old_range.end {
+                let s = i64::from(func.span.start) + byte_delta;
+                let e = i64::from(func.span.end) + byte_delta;
+                if s >= 0 && e >= s && e <= i64::from(u32::MAX) {
+                    let old_sp = func.span;
+                    let new_sp = MirSpan::new(old_sp.file, s as u32, e as u32);
+                    if !func.relocate_source_spans_in_place(old_sp, new_sp) {
+                        for (rfid, prev_fn) in saved_slots {
+                            ctx.module.functions[rfid.index()] = prev_fn;
+                        }
+                        return InPlaceMirOutcome::Fallback(ctx.module);
+                    }
+                }
+            }
+        }
+    }
+    let reused: Vec<FuncId> = (0..fn_index.def_to_func.len())
+        .filter(|&i| !fids.iter().any(|&(_, fid)| fid.index() == i))
+        .map(|i| FuncId(i as u32))
+        .collect();
+    InPlaceMirOutcome::Updated(ctx.module, reused)
+}
+
+/// Owned reuse descriptor for `same_bindings` edits, avoiding per-function
+/// `PrevFnMeta` string cloning and full-text source comparisons outside `edit_old_range`.
+pub struct MirSameBindings<'a> {
+    /// Previously verified MIR module moved out of the caller's cache.
+    pub previous: Module,
+    /// Stable definitions validated by incremental type checking.
+    pub definitions: &'a BTreeSet<DefId>,
+    /// Byte span in the previous source covering replaced items (proven unchanged outside).
+    pub edit_old_range: std::ops::Range<u32>,
+    /// Byte shift applied to suffix items past `edit_old_range.end`.
+    pub byte_delta: i64,
+    /// True when the prior revision had unique function keys and registered MIR names.
+    pub unique_names: bool,
+}
+
+/// Lower a `same_bindings` development revision, moving verified unchanged
+/// `Function` bodies directly out of `same.previous` without cloning `PrevFnMeta`.
+pub fn lower_to_mir_reusing_same_bindings(
+    name: &str,
+    hir: &HirModule,
+    check: &CheckResult,
+    profile: BuildProfile,
+    mut same: MirSameBindings<'_>,
+) -> Result<(Module, Vec<FuncId>), Vec<Diagnostic>> {
+    let mut ctx = MirLowerCtx::new(name, hir, check);
+    if profile == BuildProfile::Release {
+        return lower_to_mir_reusing_owned(name, hir, check, profile, None);
+    }
+    ctx.register_types();
+    ctx.register_functions();
+    let mut reused = Vec::new();
+    let reg_len = ctx.module.functions.len();
+    let can_reuse = same.unique_names
+        && same.previous.functions.len() >= reg_len
+        && registered_contracts_match(&ctx.module, &same.previous);
+    if can_reuse {
+        let trailing_tests_only = same
+            .previous
+            .functions
+            .iter()
+            .skip(reg_len)
+            .all(|f| f.name.starts_with("__test_"));
+        let allowed: Vec<bool> = ctx
+            .module
+            .functions
+            .iter()
+            .zip(&same.previous.functions)
+            .map(|(cur, prev)| {
+                cur.id == prev.id
+                    && cur.name == prev.name
+                    && registered_function_contract_matches(prev, cur)
+            })
+            .collect();
+        let all_allowed = trailing_tests_only && allowed.iter().all(|&ok| ok);
+        ctx.lower_all_bodies_same_bindings(&mut same, &allowed, all_allowed, &mut reused);
+    } else {
+        ctx.lower_all_bodies(None, &mut reused);
+    }
+    if profile == BuildProfile::Dev {
+        ctx.lower_tests();
+    }
+    if !ctx.diagnostics.is_empty() {
+        return Err(ctx.diagnostics);
+    }
+    Ok((ctx.module, reused))
+}
+
 /// Owned counterpart of [`MirReuse`] moving unchanged `Function` bodies in place
 /// without cloning the previous MIR module or retaining the previous HIR.
 pub struct MirReuseOwned<'a> {
@@ -601,6 +869,7 @@ struct MirLowerCtx<'a> {
     table_types: HashMap<Type, (ElemTypeId, slime_mir::TableId)>,
     buffer_types: collections::BufferTypes,
     func_map: HashMap<DefId, FuncId>,
+    external_func_map: Option<&'a HashMap<DefId, FuncId>>,
     specializations: HashMap<callbacks::Specialization, FuncId>,
     specialization_time: std::time::Duration,
     type_args: Vec<Ty>,
@@ -634,6 +903,7 @@ impl<'a> MirLowerCtx<'a> {
             table_types: HashMap::new(),
             buffer_types: HashMap::new(),
             func_map: HashMap::new(),
+            external_func_map: None,
             specializations: HashMap::new(),
             specialization_time: std::time::Duration::ZERO,
             type_args: Vec::new(),
@@ -1014,89 +1284,183 @@ impl<'a> MirLowerCtx<'a> {
             || matches!(ty, Ty::Named(id, _) if self.hir.structs.contains_key(id) && !ty.is_copy(self.hir))
     }
 
+    #[inline]
+    fn lookup_func(&self, did: &DefId) -> Option<FuncId> {
+        self.external_func_map
+            .map_or_else(|| self.func_map.get(did).copied(), |m| m.get(did).copied())
+    }
+
+    fn build_fn_header(&mut self, hir: &HirModule, f: &HirFn, id: FuncId) -> Function {
+        let fn_name = mir_registered_name(hir, f);
+        let ret_ty = f
+            .ret
+            .as_ref()
+            .map(|r| self.lower_hir_type(r))
+            .unwrap_or(Type::Unit);
+        let mut mfn = Function::new(fn_name, ret_ty, Self::mir_span(f.span));
+        mfn.id = id;
+        mfn.is_pub = f.vis.is_pub() || f.attrs.export.is_some();
+        mfn.is_no_alloc = f.attrs.is_no_alloc;
+        mfn.is_step = f.attrs.is_step;
+        mfn.is_render = f.attrs.is_render;
+        mfn.gpu_stage = f.attrs.gpu_stage.map(|s| match s {
+            HirGpuStage::Vertex => GpuStage::Vertex,
+            HirGpuStage::Fragment => GpuStage::Fragment,
+            HirGpuStage::Compute => GpuStage::Compute,
+        });
+        mfn.needs = CapabilitySet::from_names(f.needs.iter().cloned());
+        if f.body.as_ref().is_some_and(block_uses_host_replay) {
+            mfn.needs.insert("Replay");
+        }
+        for p in &f.params {
+            let base_ty = if let Some(ref t) = p.ty {
+                self.lower_hir_type(t)
+            } else if p.is_self {
+                f.owner
+                    .and_then(|o| self.struct_map.get(&o).copied().map(Type::Struct)
+                        .or_else(|| self.enum_map.get(&o).copied().map(Type::Enum)))
+                    .unwrap_or(Type::Unit)
+            } else {
+                Type::Unit
+            };
+            let pty = if let Type::Slice { elem, .. } = base_ty {
+                if p.mode == ParamMode::Mut {
+                    Type::Ref {
+                        mutable: true,
+                        inner: Box::new(Type::Slice {
+                            mutable: true,
+                            elem,
+                        }),
+                    }
+                } else {
+                    Type::Slice {
+                        mutable: false,
+                        elem,
+                    }
+                }
+            } else if p.mode == ParamMode::Mut
+                || (p.mode == ParamMode::Read && !self.module.is_type_copy(&base_ty)
+                    && (matches!(base_ty, Type::Struct(_)) || p.ty.as_ref().is_some_and(|t|
+                        self.read_by_reference(&slime_check::resolve_hir_type(self.hir, t)))))
+            {
+                Type::Ref {
+                    mutable: p.mode == ParamMode::Mut,
+                    inner: Box::new(base_ty),
+                }
+            } else {
+                base_ty
+            };
+            let param = mfn.add_param(
+                p.name.clone(),
+                pty,
+                p.mode == ParamMode::Mut,
+                Self::mir_span(p.span),
+            );
+            if let Some(bits) = p.ty.as_ref().and_then(|ty| self.view_bits(ty)) {
+                mfn.narrow_views.insert(param, bits);
+            }
+        }
+        mfn
+    }
+
     fn register_functions(&mut self) {
-        let mut fn_ids: Vec<DefId> = self.hir.fns.keys().copied().collect();
+        let hir = self.hir;
+        let mut fn_ids: Vec<DefId> = hir.fns.keys().copied().collect();
         fn_ids.sort();
         for did in fn_ids {
-            let f = self.hir.fns[&did].clone();
+            let f = &hir.fns[&did];
             // Skip generic templates, trait signatures, externs, and `@gpu` entry points.
-            if callbacks::is_template(&f) || f.body.is_none() || f.attrs.gpu_stage.is_some()
+            if callbacks::is_template(f) || f.body.is_none() || f.attrs.gpu_stage.is_some()
                 || self.check.shader_only.contains(&did) {
                 continue;
             }
-            let fn_name = mir_registered_name(self.hir, &f);
-            let ret_ty = f
-                .ret
-                .as_ref()
-                .map(|r| self.lower_hir_type(r))
-                .unwrap_or(Type::Unit);
-            let mut mfn = Function::new(fn_name, ret_ty, Self::mir_span(f.span));
-            mfn.is_pub = f.vis.is_pub() || f.attrs.export.is_some();
-            mfn.is_no_alloc = f.attrs.is_no_alloc;
-            mfn.is_step = f.attrs.is_step;
-            mfn.is_render = f.attrs.is_render;
-            mfn.gpu_stage = f.attrs.gpu_stage.map(|s| match s {
-                HirGpuStage::Vertex => GpuStage::Vertex,
-                HirGpuStage::Fragment => GpuStage::Fragment,
-                HirGpuStage::Compute => GpuStage::Compute,
-            });
-            mfn.needs = CapabilitySet::from_names(f.needs.iter().cloned());
-            if f.body.as_ref().is_some_and(block_uses_host_replay) {
-                mfn.needs.insert("Replay");
-            }
-            for p in &f.params {
-                let base_ty = if let Some(ref t) = p.ty {
-                    self.lower_hir_type(t)
-                } else if p.is_self {
-                    f.owner
-                        .and_then(|o| self.struct_map.get(&o).copied().map(Type::Struct)
-                            .or_else(|| self.enum_map.get(&o).copied().map(Type::Enum)))
-                        .unwrap_or(Type::Unit)
-                } else {
-                    Type::Unit
-                };
-                let pty = if let Type::Slice { elem, .. } = base_ty {
-                    if p.mode == ParamMode::Mut {
-                        Type::Ref {
-                            mutable: true,
-                            inner: Box::new(Type::Slice {
-                                mutable: true,
-                                elem,
-                            }),
-                        }
-                    } else {
-                        Type::Slice {
-                            mutable: false,
-                            elem,
-                        }
-                    }
-                } else if p.mode == ParamMode::Mut
-                    || (p.mode == ParamMode::Read && !self.module.is_type_copy(&base_ty)
-                        && (matches!(base_ty, Type::Struct(_)) || p.ty.as_ref().is_some_and(|t|
-                            self.read_by_reference(&slime_check::resolve_hir_type(self.hir, t)))))
-                {
-                    Type::Ref {
-                        mutable: p.mode == ParamMode::Mut,
-                        inner: Box::new(base_ty),
-                    }
-                } else {
-                    base_ty
-                };
-                let param = mfn.add_param(
-                    p.name.clone(),
-                    pty,
-                    p.mode == ParamMode::Mut,
-                    Self::mir_span(p.span),
-                );
-                if let Some(bits) = p.ty.as_ref().and_then(|ty| self.view_bits(ty)) {
-                    mfn.narrow_views.insert(param, bits);
-                }
-            }
+            let next_id = FuncId(self.module.functions.len() as u32);
+            let mfn = self.build_fn_header(hir, f, next_id);
             let fid = self.module.add_function(mfn);
             if f.vis.is_pub() || f.attrs.export.is_some() || f.attrs.is_step {
                 self.module.entry_points.push(fid);
             }
             self.func_map.insert(did, fid);
+        }
+    }
+
+    fn lower_all_bodies_same_bindings(
+        &mut self,
+        same: &mut MirSameBindings<'_>,
+        allowed: &[bool],
+        all_allowed: bool,
+        reused: &mut Vec<FuncId>,
+    ) {
+        let hir = self.hir;
+        let mut entries: Vec<(DefId, FuncId)> =
+            self.func_map.iter().map(|(&d, &f)| (d, f)).collect();
+        entries.sort_by_key(|(d, _)| d.0);
+        let mut prev_slots: Vec<Option<Function>> =
+            std::mem::take(&mut same.previous.functions)
+                .into_iter()
+                .map(Some)
+                .collect();
+        let has_asserts = !same.previous.assertion_messages.is_empty();
+        let suffix_new_start = i64::from(same.edit_old_range.end) + same.byte_delta;
+        for (did, fid) in entries {
+            let hfn = &hir.fns[&did];
+            if same.definitions.contains(&did) && allowed.get(fid.index()).copied().unwrap_or(false) {
+                let old_src_span = if hfn.span.end <= same.edit_old_range.start {
+                    Some(hfn.span)
+                } else if i64::from(hfn.span.start) >= suffix_new_start {
+                    let s = i64::from(hfn.span.start) - same.byte_delta;
+                    let e = i64::from(hfn.span.end) - same.byte_delta;
+                    (s >= 0 && e >= s && e <= i64::from(u32::MAX))
+                        .then(|| SrcSpan::new(hfn.span.file, s as u32, e as u32))
+                } else {
+                    None
+                };
+                if let Some(old_src_span) = old_src_span {
+                    let old_span = Self::mir_span(old_src_span);
+                    if prev_slots
+                        .get(fid.index())
+                        .and_then(|slot| slot.as_ref())
+                        .is_some_and(|prev| prev.span == old_span)
+                    {
+                        if let Some(mut function) = prev_slots[fid.index()].take() {
+                            let new_span = Self::mir_span(hfn.span);
+                            let callees_ok = all_allowed || function.has_allowed_func_ids(allowed);
+                            if callees_ok
+                                && function.relocate_source_spans_in_place(old_span, new_span)
+                                && registered_function_matches(
+                                    &function,
+                                    &self.module.functions[fid.index()],
+                                )
+                            {
+                                if has_asserts {
+                                    for (span, message) in
+                                        same.previous.assertion_messages.range(old_span..)
+                                    {
+                                        if span.start >= old_span.end
+                                            || span.end > old_span.end
+                                            || span.file != old_span.file
+                                        {
+                                            break;
+                                        }
+                                        let start = new_span.start + (span.start - old_span.start);
+                                        let end = new_span.start + (span.end - old_span.start);
+                                        self.module.assertion_messages.insert(
+                                            MirSpan::new(new_span.file, start, end),
+                                            message.clone(),
+                                        );
+                                    }
+                                }
+                                self.module.functions[fid.index()] = function;
+                                reused.push(fid);
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(body) = &hfn.body {
+                self.lower_fn_body(hfn, fid, body);
+            }
         }
     }
 
@@ -1245,8 +1609,8 @@ impl<'a> MirLowerCtx<'a> {
     }
 
     fn lower_tests(&mut self) {
-        let tests = self.hir.tests.clone();
-        for (idx, t) in tests.iter().enumerate() {
+        let hir = self.hir;
+        for (idx, t) in hir.tests.iter().enumerate() {
             let slug: String = t
                 .name
                 .chars()
@@ -3289,7 +3653,7 @@ impl<'a> MirLowerCtx<'a> {
         } = &callee.kind
         {
             if let Some(hfn) = self.hir.fns.get(did).cloned() {
-                if self.func_map.contains_key(did) || (callbacks::is_template(&hfn) && hfn.body.is_some()) {
+                if self.lookup_func(did).is_some() || (callbacks::is_template(&hfn) && hfn.body.is_some()) {
                     return self.lower_known_call(bc, &hfn, args, call_hir_id, span);
                 }
             }
@@ -3524,7 +3888,7 @@ impl<'a> MirLowerCtx<'a> {
         call_hir_id: HirId,
         span: MirSpan,
     ) -> Operand {
-        let fid = self.func_map.get(&hfn.def_id).copied();
+        let fid = self.lookup_func(&hfn.def_id);
         let mut call_args = Vec::new();
         let mut window_views = HashMap::new();
         let mut needs_slice_spec = false;
@@ -4394,7 +4758,7 @@ impl<'a> MirLowerCtx<'a> {
                 })
             {
                 if let Some(hfn) = self.hir.fns.get(&mid).cloned() {
-                    if self.func_map.contains_key(&mid)
+                    if self.lookup_func(&mid).is_some()
                         || (callbacks::is_template(&hfn) && hfn.body.is_some())
                     {
                         return self.lower_known_call(bc, &hfn, args, call_hir_id, span);
@@ -4417,7 +4781,7 @@ impl<'a> MirLowerCtx<'a> {
                 })
             {
                 if let Some(hfn) = self.hir.fns.get(&mid).cloned() {
-                    if self.func_map.contains_key(&mid)
+                    if self.lookup_func(&mid).is_some()
                         || (callbacks::is_template(&hfn) && hfn.body.is_some())
                     {
                         let mut actual = Vec::with_capacity(args.len() + 1);

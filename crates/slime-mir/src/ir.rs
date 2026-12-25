@@ -388,33 +388,55 @@ impl Function {
 
     /// Rekey every executable function reference after declaration-order IDs
     /// change. The caller discards this copied body if any target is absent.
+    /// Verify every referenced [`FuncId`] satisfies `allowed`, without allocating a map.
+    pub fn has_allowed_func_ids(&mut self, allowed: &[bool]) -> bool {
+        self.visit_func_ids_mut(|id| {
+            allowed
+                .get(id.index())
+                .copied()
+                .unwrap_or(false)
+                .then_some(*id)
+        })
+        .is_some()
+    }
+
     pub fn remap_function_ids(
         &mut self,
         id: FuncId,
         ids: &std::collections::HashMap<FuncId, FuncId>,
     ) -> Option<()> {
-        fn operand(value: &mut Operand, ids: &std::collections::HashMap<FuncId, FuncId>) -> Option<()> {
+        self.id = id;
+        self.visit_func_ids_mut(|target| ids.get(target).copied())
+    }
+
+    fn visit_func_ids_mut(
+        &mut self,
+        mut map: impl FnMut(&FuncId) -> Option<FuncId>,
+    ) -> Option<()> {
+        fn operand(value: &mut Operand, map: &mut impl FnMut(&FuncId) -> Option<FuncId>) -> Option<()> {
             if let Operand::FuncRef(id) = value {
-                *id = *ids.get(id)?;
+                *id = map(id)?;
             }
             Some(())
         }
-        fn operands(values: &mut [Operand], ids: &std::collections::HashMap<FuncId, FuncId>) -> Option<()> {
-            for value in values { operand(value, ids)?; }
+        fn operands(values: &mut [Operand], map: &mut impl FnMut(&FuncId) -> Option<FuncId>) -> Option<()> {
+            for value in values {
+                operand(value, map)?;
+            }
             Some(())
         }
-        fn rvalue(value: &mut Rvalue, ids: &std::collections::HashMap<FuncId, FuncId>) -> Option<()> {
+        fn rvalue(value: &mut Rvalue, map: &mut impl FnMut(&FuncId) -> Option<FuncId>) -> Option<()> {
             match value {
                 Rvalue::Use(value) | Rvalue::UnaryOp { operand: value, .. }
-                | Rvalue::Cast { operand: value, .. } => operand(value, ids)?,
+                | Rvalue::Cast { operand: value, .. } => operand(value, map)?,
                 Rvalue::BinaryOp { lhs, rhs, .. } => {
-                    operand(lhs, ids)?;
-                    operand(rhs, ids)?;
+                    operand(lhs, map)?;
+                    operand(rhs, map)?;
                 }
-                Rvalue::Aggregate { operands: values, .. } => operands(values, ids)?,
+                Rvalue::Aggregate { operands: values, .. } => operands(values, map)?,
                 Rvalue::Subslice { start, end, .. } => {
-                    operand(start, ids)?;
-                    operand(end, ids)?;
+                    operand(start, map)?;
+                    operand(end, map)?;
                 }
                 Rvalue::TableNew { capacity, .. } | Rvalue::Alloc { count: capacity, .. }
                 | Rvalue::TableContains { handle: capacity, .. }
@@ -423,52 +445,51 @@ impl Function {
                 | Rvalue::TableGet { handle: capacity, .. }
                 | Rvalue::TableGetMut { handle: capacity, .. }
                 | Rvalue::TableGetAt { dense_index: capacity, .. }
-                | Rvalue::TableHandleAt { dense_index: capacity, .. } => operand(capacity, ids)?,
+                | Rvalue::TableHandleAt { dense_index: capacity, .. } => operand(capacity, map)?,
                 Rvalue::Borrow { .. } | Rvalue::EnumTag(_) | Rvalue::StaticBytes(_)
                 | Rvalue::Len(_) | Rvalue::ReadGlobal(_) | Rvalue::TableLen { .. }
                 | Rvalue::BufferView { .. } => {}
             }
             Some(())
         }
-        self.id = id;
         for block in &mut self.blocks {
             for statement in &mut block.stmts {
                 match statement {
-                    Statement::Assign { rvalue: value, .. } => rvalue(value, ids)?,
+                    Statement::Assign { rvalue: value, .. } => rvalue(value, &mut map)?,
                     Statement::WriteGlobal { value, .. } | Statement::TableReserve { additional: value, .. }
-                    | Statement::Assert { cond: value, .. } => operand(value, ids)?,
+                    | Statement::Assert { cond: value, .. } => operand(value, &mut map)?,
                     Statement::TableSet { handle, value, .. } => {
-                        operand(handle, ids)?;
-                        operand(value, ids)?;
+                        operand(handle, &mut map)?;
+                        operand(value, &mut map)?;
                     }
                     Statement::TableRemove { handle, .. }
-                    | Statement::TableSwapRemove { handle, .. } => operand(handle, ids)?,
+                    | Statement::TableSwapRemove { handle, .. } => operand(handle, &mut map)?,
                     Statement::TableSetAt { dense_index, value, .. } => {
-                        operand(dense_index, ids)?;
-                        operand(value, ids)?;
+                        operand(dense_index, &mut map)?;
+                        operand(value, &mut map)?;
                     }
                     Statement::TableRetainMut { callback, extra_args, .. }
                     | Statement::TableForEachPairMut { callback, extra_args, .. } => {
-                        *callback = *ids.get(callback)?;
-                        operands(extra_args, ids)?;
+                        *callback = map(callback)?;
+                        operands(extra_args, &mut map)?;
                     }
                     Statement::TablePairMut { callback, handle_a, handle_b, extra_args, .. } => {
-                        *callback = *ids.get(callback)?;
-                        operand(handle_a, ids)?;
-                        operand(handle_b, ids)?;
-                        operands(extra_args, ids)?;
+                        *callback = map(callback)?;
+                        operand(handle_a, &mut map)?;
+                        operand(handle_b, &mut map)?;
+                        operands(extra_args, &mut map)?;
                     }
-                    Statement::CapabilityCall { args, .. } => operands(args, ids)?,
+                    Statement::CapabilityCall { args, .. } => operands(args, &mut map)?,
                     Statement::Drop { .. } | Statement::StorageLive { .. }
                     | Statement::StorageDead { .. } | Statement::Nop { .. } => {}
                 }
             }
             match &mut block.terminator {
                 Terminator::Branch { cond, .. } | Terminator::SwitchInt { discr: cond, .. }
-                | Terminator::Return { value: cond, .. } => operand(cond, ids)?,
+                | Terminator::Return { value: cond, .. } => operand(cond, &mut map)?,
                 Terminator::Call { callee, args, .. } => {
-                    operand(callee, ids)?;
-                    operands(args, ids)?;
+                    operand(callee, &mut map)?;
+                    operands(args, &mut map)?;
                 }
                 Terminator::Goto(_) | Terminator::Trap { .. } | Terminator::Unreachable { .. } => {}
             }

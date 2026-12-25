@@ -227,7 +227,6 @@ fn apply_shifts(
             occ.target_span = if occ.is_def { occ.span } else { info.span };
             if id != local {
                 occ.target_local = Some(id);
-                occ.key = format!("local:{}:{}", id.0, info.name);
             }
         } else if let Some(id) = occ.target_def {
             let new_id = match remapped_defs {
@@ -251,6 +250,96 @@ fn apply_shifts(
         removed_fn_keys,
         order_preserved,
     }
+}
+
+/// Fast path for `same_bindings` edits on pure fn/test modules: skips building
+/// `PrevIndexSnapshot`, `Shift` vectors, and `HashMap` lookups across all
+/// unchanged functions, only dropping `excluded_old_spans` and uniformly shifting
+/// suffix entries past `old_range.end`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn restore_same_bindings(
+    index: &mut FileIndex,
+    new: &HirModule,
+    old_range: std::ops::Range<u32>,
+    byte_delta: i64,
+    local_delta: i64,
+    excluded_old_spans: &[Span],
+    changed_defs: &[DefId],
+) {
+    let is_excluded = |span: Span| {
+        excluded_old_spans
+            .iter()
+            .any(|ex| span.start >= ex.start && span.end <= ex.end)
+    };
+    let shift_span = |span: &mut Span| {
+        if byte_delta != 0 && span.start >= old_range.end {
+            span.start = (i64::from(span.start) + byte_delta) as u32;
+            span.end = (i64::from(span.end) + byte_delta) as u32;
+        }
+    };
+    let need_def_refresh = byte_delta != 0 || !changed_defs.is_empty();
+    let touch_spans = byte_delta != 0 || local_delta != 0 || !excluded_old_spans.is_empty();
+    if !touch_spans && !need_def_refresh {
+        return;
+    }
+    index.symbols.retain_mut(|sym| {
+        if sym.kind != super::SymbolKind::Function || is_excluded(sym.span) {
+            return false;
+        }
+        shift_span(&mut sym.span);
+        shift_span(&mut sym.selection_span);
+        true
+    });
+    index.hovers.retain_mut(|hover| {
+        if is_excluded(hover.span) {
+            return false;
+        }
+        shift_span(&mut hover.span);
+        true
+    });
+    index.scopes.retain_mut(|(span, _)| {
+        if is_excluded(*span) {
+            return false;
+        }
+        shift_span(span);
+        true
+    });
+    index.occurrences.retain_mut(|occ| {
+        if is_excluded(occ.span) {
+            return false;
+        }
+        let in_suffix = occ.span.start >= old_range.end;
+        if in_suffix && byte_delta != 0 {
+            occ.span.start = (i64::from(occ.span.start) + byte_delta) as u32;
+            occ.span.end = (i64::from(occ.span.end) + byte_delta) as u32;
+        }
+        if let Some(local) = occ.target_local {
+            let id = if in_suffix && local_delta != 0 {
+                LocalId((i64::from(local.0) + local_delta) as u32)
+            } else {
+                local
+            };
+            if id != local {
+                occ.target_local = Some(id);
+            }
+            if in_suffix && (byte_delta != 0 || local_delta != 0) {
+                occ.target_span = if occ.is_def {
+                    occ.span
+                } else {
+                    new.locals[id.0 as usize].span
+                };
+            }
+        } else if let Some(id) = occ.target_def {
+            if need_def_refresh {
+                occ.target_span = if occ.is_def {
+                    occ.span
+                } else {
+                    new.defs[id.0 as usize].span
+                };
+            }
+        }
+        true
+    });
 }
 
 /// Returns the functions whose complete navigation entries have been restored.
