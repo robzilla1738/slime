@@ -637,7 +637,56 @@ fn collect_used_table_elem_types(
         | Statement::TableRetainMut { table, .. }
         | Statement::TablePairMut { table, .. }
         | Statement::TableForEachPairMut { table, .. } => push_place(table),
-        Statement::Drop { place, .. } => push_place(place),
+        Statement::Drop { place, .. } => {
+            if let Ok((ty, _)) = slime_mir::place_type(m, f, place) {
+                collect_table_elem_types_in_ty(m, &ty, out, &mut Vec::new());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_table_elem_types_in_ty(
+    m: &Module,
+    ty: &Type,
+    out: &mut Vec<u32>,
+    seen: &mut Vec<Type>,
+) {
+    if seen.contains(ty) {
+        return;
+    }
+    seen.push(ty.clone());
+    match ty {
+        Type::Table(etid) => {
+            out.push(etid.0);
+            if let Some(def) = m.table_types.get(etid.index()) {
+                if def.buffer.is_none() && m.type_needs_drop(&def.elem_ty) {
+                    collect_table_elem_types_in_ty(m, &def.elem_ty, out, seen);
+                }
+            }
+        }
+        Type::Array(elem, _) => collect_table_elem_types_in_ty(m, elem, out, seen),
+        Type::Tuple(elems) => {
+            for elem in elems {
+                collect_table_elem_types_in_ty(m, elem, out, seen);
+            }
+        }
+        Type::Struct(id) => {
+            if let Some(def) = m.structs.get(id.index()) {
+                for field in &def.fields {
+                    collect_table_elem_types_in_ty(m, &field.ty, out, seen);
+                }
+            }
+        }
+        Type::Enum(id) => {
+            if let Some(def) = m.enums.get(id.index()) {
+                for variant in &def.variants {
+                    for payload in &variant.payload {
+                        collect_table_elem_types_in_ty(m, payload, out, seen);
+                    }
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -2741,6 +2790,7 @@ impl<'a> FnEmitter<'a> {
         let fields: Vec<_> = match ty {
             Type::Table(id) => {
                 let def = &self.m.table_types[id.index()];
+                let elem_ty = def.elem_ty.clone();
                 if def.buffer.is_some() {
                     let data = self.next_tmp();
                     let _ = writeln!(self.out, "  {data} = load ptr, ptr {ptr}");
@@ -2748,7 +2798,40 @@ impl<'a> FnEmitter<'a> {
                     let _ = writeln!(self.out, "  store %slime.Table zeroinitializer, ptr {ptr}");
                     return;
                 }
-                let columns = self.m.soa_columns_for(&def.elem_ty).len();
+                let columns = self.m.soa_columns_for(&elem_ty).len();
+                if self.m.type_needs_drop(&elem_ty) {
+                    let len_p = self.next_tmp();
+                    let len = self.next_tmp();
+                    let row_buf = self.next_tmp();
+                    let row_lty = llvm_type(self.m, &elem_ty);
+                    let init = self.next_lbl("tbl_drop_init");
+                    let check = self.next_lbl("tbl_drop_chk");
+                    let body = self.next_lbl("tbl_drop_body");
+                    let latch = self.next_lbl("tbl_drop_latch");
+                    let done = self.next_lbl("tbl_drop_done");
+                    let idx = self.next_tmp();
+                    let more = self.next_tmp();
+                    let rv = self.next_tmp();
+                    let next = self.next_tmp();
+                    let _ = writeln!(self.scratch, "  {row_buf} = alloca {row_lty}");
+                    let _ = writeln!(self.out, "  {len_p} = getelementptr %slime.Table, ptr {ptr}, i32 0, i32 1");
+                    let _ = writeln!(self.out, "  {len} = load i32, ptr {len_p}");
+                    let _ = writeln!(self.out, "  br label %{init}\n{init}:\n  br label %{check}\n{check}:");
+                    let _ = writeln!(self.out, "  {idx} = phi i32 [ 0, %{init} ], [ {next}, %{latch} ]");
+                    let _ = writeln!(self.out, "  {more} = icmp ult i32 {idx}, {len}");
+                    let _ = writeln!(self.out, "  br i1 {more}, label %{body}, label %{done}");
+                    let _ = writeln!(self.out, "{body}:");
+                    let _ = writeln!(
+                        self.out,
+                        "  {rv} = call {row_lty} @__slime_tbl{}_read_at(ptr {ptr}, i32 {idx})",
+                        id.0
+                    );
+                    let _ = writeln!(self.out, "  store {row_lty} {rv}, ptr {row_buf}");
+                    self.emit_table_drops(&row_buf, &elem_ty);
+                    let _ = writeln!(self.out, "  br label %{latch}\n{latch}:");
+                    let _ = writeln!(self.out, "  {next} = add i32 {idx}, 1");
+                    let _ = writeln!(self.out, "  br label %{check}\n{done}:");
+                }
                 let _ = writeln!(self.out, "  call void @__slime_tbl_drop(ptr {ptr}, i32 {columns})");
                 return;
             }
