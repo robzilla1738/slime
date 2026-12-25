@@ -145,4 +145,5 @@ interop/c_u8_field
 interop/c_u8_slice
 interop/link_memset
 interop/web_array_field
+interop/web_bool_slice
 interop/web_host_heap

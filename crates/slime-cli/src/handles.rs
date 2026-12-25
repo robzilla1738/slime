@@ -229,7 +229,12 @@ fn c_record_entry(
             ));
             private.push("void *".into());
             args.push("output".into());
-            finish = decode.transfer(&f.ret, &func.ret_ty, "result", "output")?;
+            let value = if matches!(f.ret, AbiType::Array(..)) {
+                "result.data"
+            } else {
+                "result"
+            };
+            finish = decode.transfer(&f.ret, &func.ret_ty, value, "output")?;
         } else {
             private.push(format!("{ret} *"));
             args.push("&result".to_owned());
@@ -254,6 +259,11 @@ fn c_record_entry(
             let (value, repr, mutable) = match mode {
                 Type::Ref { inner, mutable } => (format!("(*a{i})"), inner.as_ref(), *mutable),
                 _ => (format!("a{i}"), mode, false),
+            };
+            let value = if matches!(p.ty, AbiType::Array(..)) {
+                format!("{value}.data")
+            } else {
+                value
             };
             let bytes = format!("buf{i}");
             body.push_str(&format!(
@@ -340,7 +350,8 @@ fn private_scalar(ty: &AbiType) -> Option<&'static str> {
 fn is_record(ty: &AbiType) -> bool {
     matches!(
         ty,
-        AbiType::Struct(_)
+        AbiType::Array(_, _)
+            | AbiType::Struct(_)
             | AbiType::Enum(_)
             | AbiType::Option(_)
             | AbiType::Result { .. }

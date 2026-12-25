@@ -313,6 +313,8 @@ fn c_nested_booleans_reject_invalid_values() {
 @export pub fn check_option(x: Option<bool>, y: bool) -> bool {
     match x { .Some(v) => v && y, .None => false }
 }
+@export pub fn bool_at(x: [bool]) -> bool { x[0usize] }
+@export pub fn flag_at(x: [Flags]) -> bool { x[0usize].bit }
 "#,
     )
     .expect("write bool record exports");
@@ -325,10 +327,19 @@ int main(int argc, char **argv) {
     (void)argv;
     Flags flag = {1,5};
     SlimeOption_Bool opt = {1,1};
+    uint8_t bit = 1;
+    SlimeSlice_Bool bits = {&bit,1};
+    SlimeSlice_Flags flags = {&flag,1};
     if (argc == 2) flag.bit = 2;
     if (argc == 3) opt.value = 2;
+    if (argc == 4) bit = 2;
+    if (argc == 5) flag.bit = 2;
+    if (argc == 4) { bool_at(bits); return 0; }
+    if (argc == 5) { flag_at(flags); return 0; }
     assert(check_flags(flag,1) == 1);
     assert(check_option(opt,1) == 1);
+    assert(bool_at(bits) == 1);
+    assert(flag_at(flags) == 1);
     return 0;
 }
 "#,
@@ -364,13 +375,95 @@ int main(int argc, char **argv) {
             "client",
         ]));
         run(&mut Command::new(dir.join("client")));
-        for arguments in [vec!["bad-flag"], vec!["bad", "option"]] {
+        for arguments in [
+            vec!["bad-flag"],
+            vec!["bad", "option"],
+            vec!["bad", "slice", "bool"],
+            vec!["bad", "slice", "field", "bool"],
+        ] {
             let invalid = Command::new(dir.join("client"))
                 .args(arguments)
                 .status()
                 .expect("run invalid bool record caller");
             assert_eq!(invalid.code(), Some(13));
         }
+    }
+}
+
+#[test]
+fn c_fixed_arrays_preserve_width_and_value_semantics() {
+    let dir = std::env::temp_dir().join(format!("slime-fixed-arrays-{}", std::process::id()));
+    fs::create_dir(&dir).expect("create fixed array fixture");
+    fs::write(
+        dir.join("arrays.slime"),
+        r#"
+@export pub fn sum_bytes(a: [u8; 4]) -> u32 {
+    a[0usize].to_u32() + a[1usize].to_u32() + a[2usize].to_u32() + a[3usize].to_u32()
+}
+@export pub fn reverse(a: [u8; 4]) -> [u8; 4] {
+    [a[3usize], a[2usize], a[1usize], a[0usize]]
+}
+@export pub fn sum_words(a: [u32; 3]) -> u32 {
+    a[0usize] + a[1usize] + a[2usize]
+}
+@export pub fn reverse_words(a: [u32; 3]) -> [u32; 3] {
+    [a[2usize], a[1usize], a[0usize]]
+}
+"#,
+    )
+    .expect("write array exports");
+    fs::write(
+        dir.join("client.c"),
+        r#"
+#include "arrays.h"
+#include <assert.h>
+int main(void) {
+    SlimeArray_4_U8 bytes = {{1,2,3,4}};
+    assert(sum_bytes(bytes) == 10);
+    SlimeArray_4_U8 reversed = reverse(bytes);
+    assert(reversed.data[0] == 4 && reversed.data[1] == 3);
+    assert(reversed.data[2] == 2 && reversed.data[3] == 1);
+    assert(bytes.data[0] == 1 && bytes.data[3] == 4);
+    SlimeArray_3_U32 words = {{10,20,30}};
+    assert(sum_words(words) == 60);
+    SlimeArray_3_U32 reversed_words = reverse_words(words);
+    assert(reversed_words.data[0] == 30 && reversed_words.data[1] == 20);
+    assert(reversed_words.data[2] == 10 && words.data[0] == 10);
+    return 0;
+}
+"#,
+    )
+    .expect("write array caller");
+    run(Command::new(env!("CARGO_BIN_EXE_slime"))
+        .current_dir(&dir)
+        .args([
+            "build",
+            "arrays.slime",
+            "--target",
+            "native",
+            "--lib",
+            "--release",
+            "--out",
+            ".",
+        ]));
+    for (compiler, standard, file) in [
+        ("cc", "-std=c11", "client.c"),
+        ("c++", "-std=c++17", "client.cpp"),
+    ] {
+        if file.ends_with(".cpp") {
+            fs::copy(dir.join("client.c"), dir.join(file)).expect("C++ caller");
+        }
+        run(Command::new(compiler).current_dir(&dir).args([
+            standard,
+            "-Wall",
+            "-Werror",
+            "-pedantic-errors",
+            file,
+            "libarrays.a",
+            "-o",
+            "client",
+        ]));
+        run(&mut Command::new(dir.join("client")));
     }
 }
 

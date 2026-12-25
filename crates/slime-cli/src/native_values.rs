@@ -12,7 +12,12 @@ pub fn needs_conversion(api: &ExportModule, ty: &Abi) -> bool {
             .fields
             .iter()
             .any(|f| matches!(f.ty, Abi::Bool) || needs_conversion(api, &f.ty)),
-        Abi::Array(inner, _) => matches!(inner.as_ref(), Abi::Bool) || needs_conversion(api, inner),
+        Abi::Array(inner, _) => {
+            matches!(
+                inner.as_ref(),
+                Abi::Bool | Abi::I8 | Abi::I16 | Abi::U8 | Abi::U16
+            ) || needs_conversion(api, inner)
+        }
         _ => false,
     }
 }

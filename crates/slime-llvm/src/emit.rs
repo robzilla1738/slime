@@ -2331,6 +2331,22 @@ impl<'a> FnEmitter<'a> {
         }
     }
 
+    // A foreign slice can contain arbitrary bytes. Check Boolean bytes at
+    // the point of use, including fields reached through a slice element.
+    // This leaves untouched elements unread and avoids scanning the view.
+    fn indexes_slice(&self, place: &Place) -> bool {
+        let mut prefix = Place::local(place.local);
+        for projection in &place.projections {
+            if matches!(projection, Projection::Index(_))
+                && matches!(place_type(self.m, self.f, &prefix), Ok((Type::Slice { .. }, _)))
+            {
+                return true;
+            }
+            prefix.projections.push(projection.clone());
+        }
+        false
+    }
+
     // MIR arithmetic and by-value calls use i32 carriers. Convert at the
     // storage boundary so array views and C slices agree on element stride.
     fn convert_storage(&mut self, val: &str, ty: &Type, bits: u32, load: bool) -> String {
@@ -2386,6 +2402,21 @@ impl<'a> FnEmitter<'a> {
                 let (ptr, ty) = self.emit_place_ptr(p)?;
                 if is_zst(self.m, &ty, self.opts.target) {
                     return Ok(("zeroinitializer".into(), ty));
+                }
+                if ty == Type::Bool && self.indexes_slice(p) {
+                    let raw = self.next_tmp();
+                    let invalid = self.next_tmp();
+                    let value = self.next_tmp();
+                    let bad = self.next_lbl("bool_slice_invalid");
+                    let good = self.next_lbl("bool_slice_valid");
+                    let _ = writeln!(self.out, "  {raw} = load i8, ptr {ptr}");
+                    let _ = writeln!(self.out, "  {invalid} = icmp ugt i8 {raw}, 1");
+                    let _ = writeln!(self.out, "  br i1 {invalid}, label %{bad}, label %{good}");
+                    let _ = writeln!(self.out, "{bad}:");
+                    self.emit_trap(TrapCode::InvalidEnumTag);
+                    let _ = writeln!(self.out, "{good}:");
+                    let _ = writeln!(self.out, "  {value} = trunc i8 {raw} to i1");
+                    return Ok((value, ty));
                 }
                 let width = self.place_width(p).filter(|_| ty.is_int() || matches!(ty, Type::Array(..)));
                 let lty = storage_type(self.m, &ty, width);

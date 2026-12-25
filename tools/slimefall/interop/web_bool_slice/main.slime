@@ -1,0 +1,1 @@
+@export pub fn bool_at(x: [bool]) -> bool { x[0usize] }
