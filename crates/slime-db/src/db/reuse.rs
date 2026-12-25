@@ -26,7 +26,7 @@ impl Reuse {
 
 /// Cached types contain nominal DefIds. A name match alone cannot justify
 /// reusing them when a move, insertion or removal renumbers the module.
-fn same_bindings(old: &HirModule, new: &HirModule) -> bool {
+pub(super) fn same_bindings(old: &HirModule, new: &HirModule) -> bool {
     old.defs.len() == new.defs.len()
         && old
             .defs

@@ -5,6 +5,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use slime_db::{CompletionKind, SlimeDb, SymbolKind};
+use slime_pkg::TargetKind;
 
 fn repo_root() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -110,6 +111,43 @@ test "unrelated test" {
     assert!(r_sig.rechecked_defs.contains(&"fn:caller".to_string()));
     assert!(r_sig.reused_callers.is_empty());
     assert!(r_sig.affected_tests.contains(&"uses helper transitively".to_string()));
+}
+
+#[test]
+fn target_switch_reuses_index_only_when_indexed_semantics_agree() {
+    let source = "fn value() -> i32 { 7 }\nfn caller() -> i32 { value() }\n";
+    let mut db = SlimeDb::new();
+    let first = db.set_file_for_target("target.slime", source, TargetKind::Native);
+    assert!(db.diagnostics(first.file).is_empty());
+    let before = db.file_index(first.file).unwrap().clone();
+    let changed = db.set_file_for_target("target.slime", source, TargetKind::Web);
+    assert!(changed.target_changed);
+    assert!(changed.index_reused);
+    assert_eq!(db.file_index(first.file).unwrap().hovers, before.hovers);
+    assert_eq!(db.file_index(first.file).unwrap().occurrences, before.occurrences);
+
+    let mut cold = SlimeDb::new();
+    let fresh = cold.set_file_for_target("target.slime", source, TargetKind::Web);
+    assert_eq!(db.file_index(changed.file).unwrap().hovers, cold.file_index(fresh.file).unwrap().hovers);
+    assert_eq!(db.file_index(changed.file).unwrap().occurrences, cold.file_index(fresh.file).unwrap().occurrences);
+
+    let edited = source.replace("7", "8");
+    let changed = db.set_file_for_target("target.slime", edited, TargetKind::Native);
+    assert!(!changed.index_reused);
+
+    let invalid = "fn broken() -> i32 { missing }";
+    let mut failed = SlimeDb::new();
+    failed.set_file_for_target("invalid.slime", invalid, TargetKind::Native);
+    let changed = failed.set_file_for_target("invalid.slime", invalid, TargetKind::Web);
+    assert!(!changed.index_reused);
+
+    let wide = "fn wide() -> usize { 4294967296usize }";
+    let mut layout = SlimeDb::new();
+    let native = layout.set_file_for_target("wide.slime", wide, TargetKind::Native);
+    assert!(layout.diagnostics(native.file).is_empty());
+    let web = layout.set_file_for_target("wide.slime", wide, TargetKind::Web);
+    assert!(!web.index_reused);
+    assert!(!layout.diagnostics(web.file).is_empty());
 }
 
 #[test]

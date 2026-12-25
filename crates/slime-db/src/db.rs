@@ -43,6 +43,8 @@ pub struct UpdateReport {
     pub reused_defs: Vec<String>,
     /// Verified MIR function bodies retained from the preceding revision.
     pub mir_reused_functions: usize,
+    /// Navigation index retained because the source and indexed semantics agree.
+    pub index_reused: bool,
     /// Changes to generic parameters and constraints.
     pub changed_generics: Vec<String>,
     /// Changes to function or test capability and allocation contracts.
@@ -169,6 +171,7 @@ impl SlimeDb {
                         rechecked_defs: Vec::new(),
                         reused_defs: entry.fingerprints.defs.keys().cloned().collect(),
                         mir_reused_functions: entry.verified.as_ref().map_or(0, |mir| mir.functions.len()),
+                        index_reused: true,
                         changed_generics: Vec::new(),
                         changed_effects: Vec::new(),
                         target_changed: false,
@@ -289,10 +292,30 @@ impl SlimeDb {
         if let Some(old) = prev {
             affected.extend(old.index.affected_tests_for(&changed));
         }
+        // A target switch can require a fresh checker and MIR while leaving
+        // navigation byte-for-byte identical. The index depends on source
+        // spans, bindings and checked expression types, not pointer width
+        // directly. Retain it only after those inputs agree exactly.
+        let index_reused = prev.is_some_and(|old| {
+            old.text == text
+                && old.parse_diags.is_empty()
+                && parse_diags.is_empty()
+                && old.hir.diagnostics.is_empty()
+                && hir.diagnostics.is_empty()
+                && old.check.diagnostics.is_empty()
+                && check.diagnostics.is_empty()
+                && old.fingerprints == fingerprints
+                && reuse::same_bindings(&old.hir, &hir)
+                && old.check.expr_types == check.expr_types
+                && old.check.call_type_args == check.call_type_args
+        });
         let previous_index = prior.as_mut().map(|old| {
             (std::mem::take(&mut old.index), &old.hir, old.text.as_str())
         });
-        let index = FileIndex::refresh(&hir, &check, &text, previous_index, &reuse.keys);
+        let index = match previous_index {
+            Some((index, _, _)) if index_reused => index,
+            previous => FileIndex::refresh(&hir, &check, &text, previous, &reuse.keys),
+        };
         affected.extend(index.affected_tests_for(&changed));
         let prev = prior.as_ref();
         if target_changed || config_changed {
@@ -314,6 +337,7 @@ impl SlimeDb {
             rechecked_defs: fingerprints.defs.keys().filter(|k| !reuse.keys.contains(*k)).cloned().collect(),
             reused_defs: reuse.keys.into_iter().collect(),
             mir_reused_functions,
+            index_reused,
             affected_tests: affected.into_iter().collect(),
             elapsed_us: 0,
         };
