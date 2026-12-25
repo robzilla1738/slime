@@ -6034,6 +6034,7 @@ impl<'a> Checker<'a> {
             return;
         }
         fn scan_block(
+            checker: &Checker<'_>,
             block: &HirBlock,
             print_span: &mut Option<Span>,
             callees: &mut Vec<DefId>,
@@ -6041,26 +6042,31 @@ impl<'a> Checker<'a> {
             for s in &block.stmts {
                 match &s.kind {
                     HirStmtKind::Let { init, else_branch, .. } => {
-                        scan_expr(init, print_span, callees);
+                        scan_expr(checker, init, print_span, callees);
                         if let Some(eb) = else_branch {
-                            scan_block(eb, print_span, callees);
+                            scan_block(checker, eb, print_span, callees);
                         }
                     }
                     HirStmtKind::Expr { expr, .. } => {
-                        scan_expr(expr, print_span, callees);
+                        scan_expr(checker, expr, print_span, callees);
                     }
                     HirStmtKind::Assign { target, value, .. } => {
-                        scan_expr(target, print_span, callees);
-                        scan_expr(value, print_span, callees);
+                        scan_expr(checker, target, print_span, callees);
+                        scan_expr(checker, value, print_span, callees);
                     }
                     HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
                 }
             }
             if let Some(t) = &block.tail {
-                scan_expr(t, print_span, callees);
+                scan_expr(checker, t, print_span, callees);
             }
         }
-        fn scan_expr(expr: &HirExpr, print_span: &mut Option<Span>, callees: &mut Vec<DefId>) {
+        fn scan_expr(
+            checker: &Checker<'_>,
+            expr: &HirExpr,
+            print_span: &mut Option<Span>,
+            callees: &mut Vec<DefId>,
+        ) {
             match &expr.kind {
                 HirExprKind::Call { callee, args, .. } => {
                     match &callee.kind {
@@ -6074,81 +6080,123 @@ impl<'a> Checker<'a> {
                             res: Resolution::Def(did),
                             ..
                         } => callees.push(*did),
-                        _ => scan_expr(callee, print_span, callees),
+                        _ => scan_expr(checker, callee, print_span, callees),
                     }
                     for a in args {
-                        scan_expr(&a.value, print_span, callees);
+                        scan_expr(checker, &a.value, print_span, callees);
                     }
                 }
-                HirExprKind::MethodCall { base, args, .. } => {
-                    scan_expr(base, print_span, callees);
+                HirExprKind::MethodCall { base, method, args, .. } => {
+                    scan_expr(checker, base, print_span, callees);
+                    if let Some(base_ty) = checker.expr_types.get(&base.id) {
+                        let resolved = checker.tctx.resolve(base_ty);
+                        let owner = match resolved {
+                            Ty::Named(did, _) => Some(did),
+                            Ty::TypeRef(inner) => match checker.tctx.resolve(&inner) {
+                                Ty::Named(did, _) => Some(did),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let Some(owner) = owner {
+                            if let Some(&tid) = checker.call_trait_ids.get(&expr.id) {
+                                if let Some(cands) =
+                                    checker.hir.all_trait_impl_methods.get(&(owner, method.clone()))
+                                {
+                                    for c in cands {
+                                        if c.trait_id == tid {
+                                            callees.push(c.fn_id);
+                                        }
+                                    }
+                                }
+                            } else if let Some(&mid) =
+                                checker.hir.inherent_methods.get(&(owner, method.clone()))
+                            {
+                                callees.push(mid);
+                            } else if let Some(cands) =
+                                checker.hir.all_trait_impl_methods.get(&(owner, method.clone()))
+                            {
+                                for c in cands {
+                                    callees.push(c.fn_id);
+                                }
+                            } else if let Some(&(_, mid)) =
+                                checker.hir.trait_impl_methods.get(&(owner, method.clone()))
+                            {
+                                callees.push(mid);
+                            }
+                        }
+                    }
                     for a in args {
-                        scan_expr(&a.value, print_span, callees);
+                        scan_expr(checker, &a.value, print_span, callees);
                     }
                 }
-                HirExprKind::Block(b) | HirExprKind::Loop(b) => scan_block(b, print_span, callees),
+                HirExprKind::Block(b) | HirExprKind::Loop(b) => {
+                    scan_block(checker, b, print_span, callees);
+                }
                 HirExprKind::If { cond, then_branch, else_branch, .. } => {
-                    scan_expr(cond, print_span, callees);
-                    scan_block(then_branch, print_span, callees);
+                    scan_expr(checker, cond, print_span, callees);
+                    scan_block(checker, then_branch, print_span, callees);
                     if let Some(e) = else_branch {
-                        scan_expr(e, print_span, callees);
+                        scan_expr(checker, e, print_span, callees);
                     }
                 }
                 HirExprKind::While { cond, body, .. } => {
-                    scan_expr(cond, print_span, callees);
-                    scan_block(body, print_span, callees);
+                    scan_expr(checker, cond, print_span, callees);
+                    scan_block(checker, body, print_span, callees);
                 }
                 HirExprKind::For { iter, body, .. } => {
-                    scan_expr(iter, print_span, callees);
-                    scan_block(body, print_span, callees);
+                    scan_expr(checker, iter, print_span, callees);
+                    scan_block(checker, body, print_span, callees);
                 }
                 HirExprKind::Match { scrutinee, arms } => {
-                    scan_expr(scrutinee, print_span, callees);
+                    scan_expr(checker, scrutinee, print_span, callees);
                     for a in arms {
                         if let Some(g) = &a.guard {
-                            scan_expr(g, print_span, callees);
+                            scan_expr(checker, g, print_span, callees);
                         }
-                        scan_expr(&a.body, print_span, callees);
+                        scan_expr(checker, &a.body, print_span, callees);
                     }
                 }
                 HirExprKind::Binary { lhs, rhs, .. } => {
-                    scan_expr(lhs, print_span, callees);
-                    scan_expr(rhs, print_span, callees);
+                    scan_expr(checker, lhs, print_span, callees);
+                    scan_expr(checker, rhs, print_span, callees);
                 }
                 HirExprKind::Unary { expr: e, .. }
                 | HirExprKind::Try(e)
                 | HirExprKind::Field { base: e, .. }
                 | HirExprKind::TypeApply { expr: e, .. }
-                | HirExprKind::Closure { body: e, .. } => scan_expr(e, print_span, callees),
+                | HirExprKind::Closure { body: e, .. } => {
+                    scan_expr(checker, e, print_span, callees);
+                }
                 HirExprKind::Index { base, index } => {
-                    scan_expr(base, print_span, callees);
-                    scan_expr(index, print_span, callees);
+                    scan_expr(checker, base, print_span, callees);
+                    scan_expr(checker, index, print_span, callees);
                 }
                 HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
                     for e in es {
-                        scan_expr(e, print_span, callees);
+                        scan_expr(checker, e, print_span, callees);
                     }
                 }
                 HirExprKind::StructLit { fields, rest, .. } => {
                     for (_, e, _) in fields {
-                        scan_expr(e, print_span, callees);
+                        scan_expr(checker, e, print_span, callees);
                     }
                     if let Some(r) = rest {
-                        scan_expr(r, print_span, callees);
+                        scan_expr(checker, r, print_span, callees);
                     }
                 }
                 HirExprKind::ArrayRepeat { value, count, .. } => {
-                    scan_expr(value, print_span, callees);
-                    scan_expr(count, print_span, callees);
+                    scan_expr(checker, value, print_span, callees);
+                    scan_expr(checker, count, print_span, callees);
                 }
                 HirExprKind::MapLit(entries) => {
                     for (k, v) in entries {
-                        scan_expr(k, print_span, callees);
-                        scan_expr(v, print_span, callees);
+                        scan_expr(checker, k, print_span, callees);
+                        scan_expr(checker, v, print_span, callees);
                     }
                 }
                 HirExprKind::Return(Some(e)) | HirExprKind::Break(Some(e)) => {
-                    scan_expr(e, print_span, callees);
+                    scan_expr(checker, e, print_span, callees);
                 }
                 _ => {}
             }
@@ -6162,7 +6210,7 @@ impl<'a> Checker<'a> {
                 let Some(body) = &f.body else { continue };
                 let mut print_span = None;
                 let mut callees = Vec::new();
-                scan_block(body, &mut print_span, &mut callees);
+                scan_block(self, body, &mut print_span, &mut callees);
                 if fid != root {
                     if let Some(sp) = print_span {
                         let root_name = self.hir.fns.get(&root).map_or("?", |rf| rf.name.as_str());

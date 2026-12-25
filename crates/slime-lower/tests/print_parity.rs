@@ -253,6 +253,18 @@ fn print_is_rejected_in_no_alloc_and_gpu_and_for_structs() {
             "fn helper() { print(\"x\") }\n@gpu(compute) fn k() { helper() }",
             "E_GPU_EFFECT",
         ),
+        (
+            "struct Logger { x: i32 }\nimpl Logger { fn log(self) { println(self.x) } }\n@gpu(compute) pub fn k() { let l = Logger { x: 1 }; l.log() }",
+            "E_GPU_EFFECT",
+        ),
+        (
+            "struct Logger { x: i32 }\nimpl Logger { fn static_log() { println(1) } }\n@gpu(compute) pub fn k() { Logger.static_log() }",
+            "E_GPU_EFFECT",
+        ),
+        (
+            "trait Log { fn emit(self) }\nstruct Logger { x: i32 }\nimpl Log for Logger { fn emit(self) { println(self.x) } }\n@gpu(compute) pub fn k() { let l = Logger { x: 1 }; l.emit() }",
+            "E_GPU_EFFECT",
+        ),
     ];
     for (src, code) in cases {
         let codes: Vec<&'static str> = match compile_to_mir_for_target("neg", src, BuildProfile::Dev, PointerWidth::W64) {

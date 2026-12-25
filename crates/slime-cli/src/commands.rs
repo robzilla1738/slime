@@ -417,6 +417,7 @@ fn build_native_harness(
     ret: &MirType,
     vals: &[Value],
     has_print: bool,
+    split_result: bool,
 ) -> Result<String, String> {
     let ret_c = c_type_for_mir(ret)
         .ok_or_else(|| format!("native CLI harness does not yet print return type `{ret:?}`"))?;
@@ -445,21 +446,28 @@ fn build_native_harness(
         sig_params.join(", ")
     };
     let call_expr = format!("{fn_name}({})", call_args.join(", "));
+    let out_stream = if split_result { "rf" } else { "stdout" };
     let body = match ret {
         MirType::Unit if has_print => format!("  {call_expr};\n"),
         MirType::Unit => format!("  {call_expr};\n  puts(\"()\");\n"),
-        MirType::Bool => format!("  printf(\"%s\\n\", {call_expr} ? \"true\" : \"false\");\n"),
-        MirType::I32 => format!("  printf(\"%d\\n\", (int)({call_expr}));\n"),
-        MirType::I64 => format!("  printf(\"%lld\\n\", (long long)({call_expr}));\n"),
-        MirType::U32 => format!("  printf(\"%u\\n\", (unsigned)({call_expr}));\n"),
-        MirType::U64 => format!("  printf(\"%llu\\n\", (unsigned long long)({call_expr}));\n"),
-        MirType::F32 => format!("  printf(\"%.9g\\n\", (double)({call_expr}));\n"),
-        MirType::F64 => format!("  printf(\"%.17g\\n\", {call_expr});\n"),
+        MirType::Bool => format!("  fprintf({out_stream}, \"%s\\n\", {call_expr} ? \"true\" : \"false\");\n"),
+        MirType::I32 => format!("  fprintf({out_stream}, \"%d\\n\", (int)({call_expr}));\n"),
+        MirType::I64 => format!("  fprintf({out_stream}, \"%lld\\n\", (long long)({call_expr}));\n"),
+        MirType::U32 => format!("  fprintf({out_stream}, \"%u\\n\", (unsigned)({call_expr}));\n"),
+        MirType::U64 => format!("  fprintf({out_stream}, \"%llu\\n\", (unsigned long long)({call_expr}));\n"),
+        MirType::F32 => format!("  fprintf({out_stream}, \"%.9g\\n\", (double)({call_expr}));\n"),
+        MirType::F64 => format!("  fprintf({out_stream}, \"%.17g\\n\", {call_expr});\n"),
         _ => unreachable!(),
     };
-    Ok(format!(
-        "#include <stdint.h>\n#include <stdio.h>\nextern {ret_c} {fn_name}({decl_args});\nint main(void) {{\n{body}  return 0;\n}}\n"
-    ))
+    if split_result {
+        Ok(format!(
+            "#include <stdint.h>\n#include <stdio.h>\nextern {ret_c} {fn_name}({decl_args});\nint main(int argc, char **argv) {{\n  FILE *rf = (argc > 1) ? fopen(argv[1], \"w\") : NULL;\n  if (!rf) return 2;\n{body}  fclose(rf);\n  return 0;\n}}\n"
+        ))
+    } else {
+        Ok(format!(
+            "#include <stdint.h>\n#include <stdio.h>\nextern {ret_c} {fn_name}({decl_args});\nint main(void) {{\n{body}  return 0;\n}}\n"
+        ))
+    }
 }
 
 fn is_llvm_ident_char(c: char) -> bool {
@@ -710,16 +718,33 @@ pub fn cmd_run(
                 entry_sym = target_name.as_str();
                 ir_owned = emitted.llvm_ir;
             }
-            let harness = build_native_harness(entry_sym, &param_tys, &ret_ty, &vals, has_print)?;
+            let split_result = has_print && ret_ty != MirType::Unit;
+            let harness = build_native_harness(entry_sym, &param_tys, &ret_ty, &vals, has_print, split_result)?;
             let bin = std::env::temp_dir().join(format!(
                 "slime_run_{}_{}",
                 module_stem(file),
                 std::process::id()
             ));
+            let res_file = std::env::temp_dir().join(format!(
+                "slime_run_res_{}_{}.txt",
+                module_stem(file),
+                std::process::id()
+            ));
             let _ = compile_native(&ir_owned, &bin, &opts, Some(&harness))
                 .map_err(|e| e.to_string())?;
-            let out_res = ProcessCommand::new(&bin).output();
+            let mut proc = ProcessCommand::new(&bin);
+            if split_result {
+                proc.arg(&res_file);
+            }
+            let out_res = proc.output();
             let _ = fs::remove_file(&bin);
+            let result_raw = if split_result {
+                let text = fs::read_to_string(&res_file).ok();
+                let _ = fs::remove_file(&res_file);
+                text
+            } else {
+                None
+            };
             let out = out_res.map_err(|e| format!("failed to execute native binary: {e}"))?;
             if !out.status.success() {
                 let code = out.status.code().unwrap_or(1);
@@ -743,14 +768,19 @@ pub fn cmd_run(
             if has_print && ret_ty == MirType::Unit {
                 ("native", "()".to_owned(), "null".to_owned(), raw)
             } else {
-                let s = raw.trim().to_owned();
+                let (val_src, printed_out) = if split_result {
+                    (result_raw.unwrap_or_default(), raw)
+                } else {
+                    (raw, String::new())
+                };
+                let s = val_src.trim().to_owned();
                 let is_json_num = !s.starts_with('+') && s.parse::<f64>().is_ok_and(f64::is_finite);
                 let js = if is_json_num || s == "true" || s == "false" || s == "null" {
                     s.clone()
                 } else {
                     format!("\"{}\"", json_escape(&s))
                 };
-                ("native", s, js, String::new())
+                ("native", s, js, printed_out)
             }
         }
     };
@@ -1965,7 +1995,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                         });
                         (
                             rename_llvm_main(&emitted.llvm_ir),
-                            build_native_harness("__slime_user_main", &ptys, &main_fn.ret_ty, &[], has_print)?,
+                            build_native_harness("__slime_user_main", &ptys, &main_fn.ret_ty, &[], has_print, false)?,
                         )
                     } else {
                         (

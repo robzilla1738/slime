@@ -1159,3 +1159,34 @@ assert.equal(map.x_slime_sha256, createHash('sha256').update(wasm).digest('hex')
     );
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn run_json_separates_stdout_and_result_across_all_backends() {
+    let tmp = unique_tmp("print_json_parity");
+    let src = tmp.join("prog.slime");
+    fs::write(
+        &src,
+        "pub fn main() -> i32 {\n    println(\"hi\")\n    print(\"ans=\")\n    42\n}\n",
+    )
+    .expect("write prog.slime");
+    let sp = src.to_str().expect("utf8 path");
+    for backend in ["vm", "jit", "native"] {
+        let out = run_slime(&["run", sp, "--backend", backend, "--json"], None);
+        assert!(
+            out.status.success(),
+            "{backend} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let raw = String::from_utf8_lossy(&out.stdout);
+        assert!(valid_json(&raw), "{backend} invalid json: {raw}");
+        assert!(
+            raw.contains("\"result\":42"),
+            "{backend} expected result 42, got: {raw}"
+        );
+        assert!(
+            raw.contains("\"stdout\":\"hi\\nans=\""),
+            "{backend} expected separated stdout, got: {raw}"
+        );
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
