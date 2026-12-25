@@ -11,5 +11,8 @@ slime-diagnostics = { path = "../slime-diagnostics" }
 slime-mir = { path = "../slime-mir" }
 flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
 
+[dev-dependencies]
+slime-syntax = { path = "../slime-syntax" }
+
 [lints]
 workspace = true
