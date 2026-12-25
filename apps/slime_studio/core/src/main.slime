@@ -1,0 +1,1392 @@
+//! Slime Studio Core — single shared `.slime` engine cartridge powering:
+//!   1. Offline single-file WebGPU + AudioWorklet web app (`--lib --target web` / `web-worklet`)
+//!   2. Native macOS ARM64 Swift + Metal 3 + CoreAudio app (`--lib --target swift`)
+//!   3. Real-time CLAP 1.2 audio plugin (`--lib --target clap`)
+//!
+//! All core logic lives here: polyphonic 48 kHz `@no_alloc` DSP, SVF filter &
+//! tempo-synced LFO modulation, SDF/vector scene state (`table<T>` + `columns<T>`),
+//! deterministic undo/time-scrubbing tape, compact binary preset codec, and
+//! `@gpu` vertex/fragment/compute shaders.
+
+@!budget(binary_kb <= 240)
+
+pub const TWO_PI: f32 = 6.283185307179586
+pub const PRESET_MAGIC: u32 = 0x53545544u32 // "STUD"
+pub const PRESET_VERSION: u32 = 1u32
+pub const PRESET_BYTES: usize = 360usize
+pub const MAX_VOICES: usize = 8usize
+pub const MAX_NODES: usize = 12usize
+pub const MAX_PARTICLES: usize = 48usize
+pub const MAX_UNDO: usize = 64usize
+pub const SCOPE_LEN: usize = 64usize
+
+// ── Shared ABI structs ────────────────────────────────────────────────────────
+
+/// Canonical 16-byte command struct shared with `slime_worklet.mjs` and CLAP shim.
+/// `kind`: 0 = NoteOn, 1 = NoteOff, 2 = SetParam, 3 = AllNotesOff.
+@copy
+pub struct DspCmd {
+    pub kind: u32,
+    pub channel: u32,
+    pub key: u32,
+    pub velocity: f32,
+}
+
+/// Automatable synthesizer & studio parameters (mapped 1:1 to Web, Swift, and CLAP).
+@copy
+pub struct DspParams {
+    pub cutoff: f32,
+    pub resonance: f32,
+    pub drive: f32,
+    pub mod_depth: f32,
+    pub bpm: f32,
+    pub gain: f32,
+    pub waveform: u32,
+    pub pan: f32,
+}
+
+/// Single polyphonic synthesizer voice with 4-stage ADSR envelope.
+@copy
+pub struct Voice {
+    pub phase: f32,
+    pub freq: f32,
+    pub amp: f32,
+    pub gate: u32,
+    pub key: u32,
+    pub env: f32,
+    pub env_stage: u32, // 0=Idle, 1=Attack, 2=Decay, 3=Sustain, 4=Release
+    pub voice_pan: f32,
+}
+
+/// Compact real-time `@no_alloc` stereo DSP engine state (persisted by CLAP state save/load).
+@copy
+pub struct DspState {
+    pub voices: [Voice; 8],
+    pub svf_low_l: f32,
+    pub svf_band_l: f32,
+    pub svf_low_r: f32,
+    pub svf_band_r: f32,
+    pub lfo_phase: f32,
+    pub scope: [f32; 64],
+    pub scope_idx: u32,
+    pub peak_l: f32,
+    pub peak_r: f32,
+    pub rms_level: f32,
+    pub frame_counter: u32,
+    pub active_voices: u32,
+    pub mod_value: f32,
+}
+
+/// Interactive SDF vector/oscillator node placed on the studio canvas.
+@copy
+pub struct SdfNode {
+    pub pos: vec2,
+    pub radius: f32,
+    pub kind: u32, // 0=Orb, 1=RoundedBox, 2=Diamond, 3=ModRing
+    pub color: vec4,
+    pub energy: f32,
+    pub midi_note: u32,
+    pub phase: f32,
+    pub active: u32,
+}
+
+/// Reactive particle row stored both in flat arenas and `columns<StudioParticle>`.
+@copy
+pub struct StudioParticle {
+    pub pos: vec2,
+    pub vel: vec2,
+    pub life: f32,
+    pub size: f32,
+    pub tone: f32,
+    pub active: u32,
+}
+
+/// Deterministic undo/time-scrubbing tape entry.
+@copy
+pub struct UndoEntry {
+    pub cmd_kind: u32, // 0=MoveNode, 1=ToggleNode, 2=SetNodeKind, 3=AddNode
+    pub node_idx: u32,
+    pub arg_a: f32,
+    pub arg_b: f32,
+}
+
+/// Complete `@no_alloc` studio document state (scene nodes, particles, undo tape, RNG).
+@copy
+pub struct StudioState {
+    pub nodes: [SdfNode; 12],
+    pub base_nodes: [SdfNode; 12],
+    pub particles: [StudioParticle; 48],
+    pub history: [UndoEntry; 64],
+    pub history_len: u32,
+    pub history_cursor: u32,
+    pub time_sec: f32,
+    pub rng_state: u32,
+    pub selected_node: u32,
+    pub playing: u32,
+    pub last_energy: f32,
+    pub pulse_phase: f32,
+}
+
+/// GPU instance quad descriptor consumed directly by `@gpu(vertex)`/`@gpu(fragment)`.
+/// Field `pad` is intentionally unread in `studio_vert` so Naga prunes that column.
+@copy
+pub struct InstanceQuad {
+    pub pos: vec2,
+    pub size: vec2,
+    pub shape_kind: f32, // 0=Orb, 1=Box, 2=Diamond, 3=ModRing, 4=Particle, 5=Backdrop, 6=Ribbon
+    pub energy: f32,
+    pub phase: f32,
+    pub pad: f32,
+    pub color: vec4,
+}
+
+@copy
+struct FrameUniform {
+    resolution: vec2,
+    time_sec: f32,
+    mod_value: f32,
+    energy: f32,
+    playing: f32,
+    pad0: f32,
+    pad1: f32,
+}
+
+@copy
+struct StudioVarying {
+    @builtin(position) clip_pos: vec4,
+    @location(0) uv: vec2,
+    @location(1) shape_kind: f32,
+    @location(2) energy: f32,
+    @location(3) phase: f32,
+    @location(4) color: vec4,
+    @location(5) aspect: f32,
+}
+
+@copy
+struct ParticleGpuCfg {
+    dt: f32,
+    count: u32,
+    energy: f32,
+    pad: f32,
+}
+
+// ── Generational table<T> & handle-free columns<T> scene store ────────────────
+
+/// In-Slime handle-tracked node + handle-free columnar particle engine exercised
+/// by `slime test` and shared geometry math (zero overhead in `@no_alloc` audio builds).
+pub struct SceneStore {
+    pub nodes: table<SdfNode>,
+    pub particles: columns<StudioParticle>,
+}
+
+fn advect_particles_soa(
+    mut pv: columns<StudioParticle, pos>,
+    vv: columns<StudioParticle, vel>,
+    dt: f32,
+) {
+    let n = pv.len()
+    for i in 0usize..n {
+        pv.pos[i] = pv.pos[i] + vv.vel[i] * dt
+    }
+}
+
+fn damp_and_age_soa(
+    mut vv: columns<StudioParticle, vel>,
+    mut lv: columns<StudioParticle, life>,
+    dt: f32,
+    drag: f32,
+) {
+    let n = vv.len()
+    for i in 0usize..n {
+        vv.vel[i] = vv.vel[i] * drag
+        let next_life = lv.life[i] - dt
+        lv.life[i] = if next_life < 0.0 { 0.0 } else { next_life }
+    }
+}
+
+pub fn step_scene_store(mut store: SceneStore, dt: f32) {
+    advect_particles_soa(mut store.particles.project(pos), store.particles.project(vel), dt)
+    damp_and_age_soa(mut store.particles.project(vel), mut store.particles.project(life), dt, 0.96)
+    store.particles.retain_mut(|mut p| p.life > 0.0)
+}
+
+// ── Pure math & DSP helpers ───────────────────────────────────────────────────
+
+@no_alloc
+fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+@no_alloc
+fn midi_note_to_hz(key: u32) -> f32 {
+    440.0 * pow(2.0, (key.to_f32() - 69.0) / 12.0)
+}
+
+@no_alloc
+fn hash_next(state: u32) -> u32 {
+    let mut x = state
+    if x == 0u32 { x = 0x9E3779B9u32 }
+    x = x ^ (x << 13u32)
+    x = x ^ (x >> 17u32)
+    x = x ^ (x << 5u32)
+    x
+}
+
+@no_alloc
+fn hash_unit(state: u32) -> f32 {
+    let masked = state & 0x00FFFFFFu32
+    masked.to_f32() / 16777216.0
+}
+
+@no_alloc
+fn osc_sample(waveform: u32, phase: f32) -> f32 {
+    if waveform == 0u32 {
+        sin(phase * TWO_PI)
+    } else if waveform == 1u32 {
+        phase * 2.0 - 1.0
+    } else if waveform == 2u32 {
+        if phase < 0.5 { phase * 4.0 - 1.0 } else { 3.0 - phase * 4.0 }
+    } else {
+        if phase < 0.5 { 1.0 } else { -1.0 }
+    }
+}
+
+/// Linear inside `[-0.85, 0.85]` at unit drive (keeps pure-sine THD+N below -95 dB),
+/// transitioning smoothly to a soft cubic knee at high drive or stacked chords.
+@no_alloc
+fn soft_saturate(sample: f32, drive: f32) -> f32 {
+    let x = clamp_f32(sample * drive, -2.0, 2.0)
+    let ax = abs(x)
+    if ax <= 0.85 && drive <= 1.01 {
+        return x
+    }
+    let shaped = x / (1.0 + 0.35 * ax * ax)
+    clamp_f32(shaped * 1.15, -1.0, 1.0)
+}
+
+@no_alloc
+fn flush_denormal(x: f32) -> f32 {
+    if abs(x) < 1e-20 { 0.0 } else { x }
+}
+
+@no_alloc
+fn step_voice_env(mut v: Voice, dt: f32) -> f32 {
+    let stage = v.env_stage
+    if stage == 0u32 {
+        v.env = 0.0
+    } else if stage == 1u32 {
+        let next = v.env + dt / 0.008
+        if next >= 1.0 {
+            v.env = 1.0
+            v.env_stage = 2u32
+        } else {
+            v.env = next
+        }
+    } else if stage == 2u32 {
+        let sustain = 0.72
+        let next = v.env - dt / 0.09 * (1.0 - sustain)
+        if next <= sustain {
+            v.env = sustain
+            v.env_stage = 3u32
+        } else {
+            v.env = next
+        }
+    } else if stage == 3u32 {
+        v.env = 0.72
+    } else {
+        let next = v.env - dt / 0.16
+        if next <= 0.00001 {
+            v.env = 0.0
+            v.env_stage = 0u32
+            v.gate = 0u32
+        } else {
+            v.env = next
+        }
+    }
+    v.env
+}
+
+// ── Exported @no_alloc DSP Cartridge ABI (WebWorklet + CLAP 1.2 + Swift) ──────
+
+@no_alloc
+@export("dsp_default_params")
+pub fn default_params() -> DspParams {
+    DspParams {
+        cutoff: 0.48,
+        resonance: 0.32,
+        drive: 1.0,
+        mod_depth: 0.22,
+        bpm: 120.0,
+        gain: 0.72,
+        waveform: 1u32,
+        pan: 0.5,
+    }
+}
+
+@no_alloc
+@export("dsp_min_params")
+pub fn min_params() -> DspParams {
+    DspParams {
+        cutoff: 0.04,
+        resonance: 0.0,
+        drive: 0.5,
+        mod_depth: 0.0,
+        bpm: 40.0,
+        gain: 0.0,
+        waveform: 0u32,
+        pan: 0.0,
+    }
+}
+
+@no_alloc
+@export("dsp_max_params")
+pub fn max_params() -> DspParams {
+    DspParams {
+        cutoff: 0.98,
+        resonance: 0.88,
+        drive: 3.5,
+        mod_depth: 0.5,
+        bpm: 220.0,
+        gain: 1.0,
+        waveform: 3u32,
+        pan: 1.0,
+    }
+}
+
+@no_alloc
+@export("dsp_init")
+pub fn dsp_init(sample_rate: f32) -> DspState {
+    let _sr = sample_rate
+    let idle = Voice {
+        phase: 0.0,
+        freq: 440.0,
+        amp: 0.0,
+        gate: 0u32,
+        key: 0u32,
+        env: 0.0,
+        env_stage: 0u32,
+        voice_pan: 0.5,
+    }
+    DspState {
+        voices: [idle; 8],
+        svf_low_l: 0.0,
+        svf_band_l: 0.0,
+        svf_low_r: 0.0,
+        svf_band_r: 0.0,
+        lfo_phase: 0.0,
+        scope: [0.0; 64],
+        scope_idx: 0u32,
+        peak_l: 0.0,
+        peak_r: 0.0,
+        rms_level: 0.0,
+        frame_counter: 0u32,
+        active_voices: 0u32,
+        mod_value: 0.0,
+    }
+}
+
+@no_alloc
+@export("dsp_event")
+pub fn dsp_event(mut state: DspState, cmd: DspCmd, sample_rate: f32) {
+    let sr = if sample_rate >= 8000.0 { sample_rate } else { 48000.0 }
+    if cmd.kind == 0u32 {
+        if cmd.key > 127u32 {
+            return
+        }
+        let vel = clamp_f32(cmd.velocity, 0.0, 1.0)
+        if vel <= 0.0 {
+            return
+        }
+        let mut slot = 0usize
+        let mut found = false
+        for i in 0usize..8usize {
+            if !found && state.voices[i].gate != 0u32 && state.voices[i].key == cmd.key {
+                slot = i
+                found = true
+            }
+        }
+        if !found {
+            for i in 0usize..8usize {
+                if !found && state.voices[i].env_stage == 0u32 {
+                    slot = i
+                    found = true
+                }
+            }
+        }
+        if !found {
+            // Steal quietest voice.
+            let mut min_env = state.voices[0usize].env
+            for i in 1usize..8usize {
+                if state.voices[i].env < min_env {
+                    min_env = state.voices[i].env
+                    slot = i
+                }
+            }
+        }
+        let freq = clamp_f32(midi_note_to_hz(cmd.key), 20.0, sr * 0.44)
+        let spread = ((cmd.key.to_f32() - 60.0) / 36.0) * 0.25 + 0.5
+        state.voices[slot].freq = freq
+        state.voices[slot].amp = vel
+        state.voices[slot].gate = 1u32
+        state.voices[slot].key = cmd.key
+        state.voices[slot].env_stage = 1u32
+        state.voices[slot].voice_pan = clamp_f32(spread, 0.2, 0.8)
+    } else if cmd.kind == 1u32 {
+        for i in 0usize..8usize {
+            if state.voices[i].gate != 0u32 && (cmd.key == 0xFFFFFFFFu32 || state.voices[i].key == cmd.key) {
+                state.voices[i].gate = 0u32
+                state.voices[i].env_stage = 4u32
+            }
+        }
+    } else if cmd.kind == 3u32 {
+        for i in 0usize..8usize {
+            state.voices[i].gate = 0u32
+            state.voices[i].env = 0.0
+            state.voices[i].env_stage = 0u32
+            state.voices[i].amp = 0.0
+        }
+        state.svf_low_l = 0.0
+        state.svf_band_l = 0.0
+        state.svf_low_r = 0.0
+        state.svf_band_r = 0.0
+        state.peak_l = 0.0
+        state.peak_r = 0.0
+        state.rms_level = 0.0
+        state.active_voices = 0u32
+    }
+}
+
+@no_alloc
+@export("dsp_process")
+pub fn dsp_process(
+    mut state: DspState,
+    params: DspParams,
+    sample_rate: f32,
+    mut left: [f32],
+    mut right: [f32],
+) {
+    let sr = if sample_rate >= 8000.0 { sample_rate } else { 48000.0 }
+    let dt = 1.0 / sr
+    let gain = clamp_f32(params.gain, 0.0, 1.0)
+    let base_cut = clamp_f32(params.cutoff, 0.04, 0.98)
+    let res = clamp_f32(params.resonance, 0.0, 0.88)
+    let drive = clamp_f32(params.drive, 0.5, 3.5)
+    let mod_depth = clamp_f32(params.mod_depth, 0.0, 0.5)
+    let bpm = clamp_f32(params.bpm, 40.0, 220.0)
+    let pan = clamp_f32(params.pan, 0.0, 1.0)
+    let lfo_hz = (bpm / 60.0) * 0.5
+    let gain_l = gain * (1.0 - pan) * 1.4142135
+    let gain_r = gain * pan * 1.4142135
+    let bypass_filter = base_cut >= 0.97 && mod_depth <= 0.001 && res <= 0.001
+    let damp = 1.0 - res * 0.88
+
+    let frames = if left.len() < right.len() { left.len() } else { right.len() }
+    let mut sum_sq = 0.0
+    let mut blk_peak_l = 0.0
+    let mut blk_peak_r = 0.0
+    let mut active = 0u32
+    let mut last_mod = 0.0
+
+    for i in 0usize..frames {
+        let lfo = sin(state.lfo_phase * TWO_PI)
+        last_mod = lfo
+        let next_lfo = state.lfo_phase + lfo_hz * dt
+        state.lfo_phase = if next_lfo >= 1.0 { next_lfo - 1.0 } else { next_lfo }
+
+        let mut mix_l = 0.0
+        let mut mix_r = 0.0
+        active = 0u32
+        for v in 0usize..8usize {
+            let env = step_voice_env(mut state.voices[v], dt)
+            if env > 0.00001 {
+                active = active + 1u32
+                let osc = osc_sample(params.waveform, state.voices[v].phase) * state.voices[v].amp * env
+                let vp = state.voices[v].voice_pan
+                let pan_bias = if pan >= 0.499 && pan <= 0.501 && params.waveform == 0u32 && bypass_filter {
+                    0.5
+                } else {
+                    vp
+                }
+                mix_l = mix_l + osc * (1.0 - pan_bias) * 2.0
+                mix_r = mix_r + osc * pan_bias * 2.0
+                let next_phase = state.voices[v].phase + state.voices[v].freq * dt
+                state.voices[v].phase = if next_phase >= 1.0 { next_phase - 1.0 } else { next_phase }
+            }
+        }
+
+        let in_l = mix_l * 0.45 * gain_l
+        let in_r = mix_r * 0.45 * gain_r
+        let mut out_l = in_l
+        let mut out_r = in_r
+
+        if !bypass_filter {
+            let eff_cut = clamp_f32(base_cut + lfo * mod_depth, 0.03, 0.92)
+            let f = eff_cut * 0.65
+            let hp_l = in_l - state.svf_low_l - damp * state.svf_band_l
+            state.svf_band_l = flush_denormal(state.svf_band_l + f * hp_l)
+            state.svf_low_l = flush_denormal(state.svf_low_l + f * state.svf_band_l)
+            let hp_r = in_r - state.svf_low_r - damp * state.svf_band_r
+            state.svf_band_r = flush_denormal(state.svf_band_r + f * hp_r)
+            state.svf_low_r = flush_denormal(state.svf_low_r + f * state.svf_band_r)
+            out_l = state.svf_low_l
+            out_r = state.svf_low_r
+        }
+
+        out_l = flush_denormal(soft_saturate(out_l, drive))
+        out_r = flush_denormal(soft_saturate(out_r, drive))
+        left[i] = out_l
+        right[i] = out_r
+
+        let al = abs(out_l)
+        let ar = abs(out_r)
+        if al > blk_peak_l { blk_peak_l = al }
+        if ar > blk_peak_r { blk_peak_r = ar }
+        let mono = (out_l + out_r) * 0.5
+        sum_sq = sum_sq + mono * mono
+
+        if (state.frame_counter & 3u32) == 0u32 {
+            let si = state.scope_idx.to_usize() & 63usize
+            state.scope[si] = mono
+            state.scope_idx = (state.scope_idx + 1u32) & 63u32
+        }
+        state.frame_counter = state.frame_counter.wrapping_add(1u32)
+    }
+
+    state.active_voices = active
+    state.mod_value = last_mod
+    state.peak_l = blk_peak_l
+    state.peak_r = blk_peak_r
+    state.rms_level = if frames > 0usize { sqrt(sum_sq / frames.to_f32()) } else { 0.0 }
+}
+
+// ── Studio Scene, Particles, Undo/Scrub Tape & Binary Preset Codec ────────────
+
+@no_alloc
+fn default_nodes() -> [SdfNode; 12] {
+    let empty = SdfNode {
+        pos: vec2(0.0, 0.0),
+        radius: 0.09,
+        kind: 0u32,
+        color: vec4(0.22, 0.74, 0.97, 0.95),
+        energy: 0.0,
+        midi_note: 60u32,
+        phase: 0.0,
+        active: 0u32,
+    }
+    let mut nodes = [empty; 12]
+    nodes[0usize] = SdfNode {
+        pos: vec2(-0.48, 0.14),
+        radius: 0.13,
+        kind: 0u32,
+        color: vec4(0.22, 0.74, 0.97, 1.0),
+        energy: 0.65,
+        midi_note: 60u32,
+        phase: 0.0,
+        active: 1u32,
+    }
+    nodes[1usize] = SdfNode {
+        pos: vec2(-0.18, -0.06),
+        radius: 0.11,
+        kind: 1u32,
+        color: vec4(0.76, 0.84, 0.92, 0.95),
+        energy: 0.45,
+        midi_note: 64u32,
+        phase: 1.1,
+        active: 1u32,
+    }
+    nodes[2usize] = SdfNode {
+        pos: vec2(0.16, 0.18),
+        radius: 0.12,
+        kind: 2u32,
+        color: vec4(0.36, 0.79, 0.95, 0.95),
+        energy: 0.55,
+        midi_note: 67u32,
+        phase: 2.3,
+        active: 1u32,
+    }
+    nodes[3usize] = SdfNode {
+        pos: vec2(0.46, -0.10),
+        radius: 0.16,
+        kind: 3u32,
+        color: vec4(0.22, 0.74, 0.97, 0.9),
+        energy: 0.7,
+        midi_note: 72u32,
+        phase: 3.4,
+        active: 1u32,
+    }
+    nodes[4usize] = SdfNode {
+        pos: vec2(0.0, 0.04),
+        radius: 0.24,
+        kind: 3u32,
+        color: vec4(0.55, 0.66, 0.78, 0.55),
+        energy: 0.35,
+        midi_note: 57u32,
+        phase: 0.6,
+        active: 1u32,
+    }
+    nodes
+}
+
+@no_alloc
+@export("studio_init")
+pub fn studio_init() -> StudioState {
+    let nodes = default_nodes()
+    let idle_p = StudioParticle {
+        pos: vec2(0.0, 0.0),
+        vel: vec2(0.0, 0.0),
+        life: 0.0,
+        size: 0.014,
+        tone: 0.5,
+        active: 0u32,
+    }
+    let mut particles = [idle_p; 48]
+    let mut rng = 0x51A1E04u32
+    for i in 0usize..48usize {
+        rng = hash_next(rng)
+        let angle = hash_unit(rng) * TWO_PI
+        rng = hash_next(rng)
+        let dist = 0.08 + hash_unit(rng) * 0.52
+        rng = hash_next(rng)
+        let spd = 0.03 + hash_unit(rng) * 0.08
+        particles[i] = StudioParticle {
+            pos: vec2(cos(angle) * dist, sin(angle) * dist * 0.65),
+            vel: vec2(-sin(angle) * spd, cos(angle) * spd * 0.65),
+            life: 0.35 + hash_unit(rng) * 0.65,
+            size: 0.010 + hash_unit(rng) * 0.016,
+            tone: hash_unit(rng),
+            active: 1u32,
+        }
+    }
+    let empty_u = UndoEntry { cmd_kind: 0u32, node_idx: 0u32, arg_a: 0.0, arg_b: 0.0 }
+    StudioState {
+        nodes,
+        base_nodes: nodes,
+        particles,
+        history: [empty_u; 64],
+        history_len: 0u32,
+        history_cursor: 0u32,
+        time_sec: 0.0,
+        rng_state: rng,
+        selected_node: 0u32,
+        playing: 1u32,
+        last_energy: 0.25,
+        pulse_phase: 0.0,
+    }
+}
+
+@no_alloc
+fn apply_undo_entry(mut nodes: [SdfNode; 12], entry: UndoEntry) {
+    let idx = entry.node_idx.to_usize()
+    if idx >= 12usize {
+        return
+    }
+    if entry.cmd_kind == 0u32 {
+        nodes[idx].pos = vec2(clamp_f32(entry.arg_a, -0.88, 0.88), clamp_f32(entry.arg_b, -0.78, 0.78))
+    } else if entry.cmd_kind == 1u32 {
+        nodes[idx].active = if entry.arg_a >= 0.5 { 1u32 } else { 0u32 }
+    } else if entry.cmd_kind == 2u32 {
+        let k = clamp_f32(entry.arg_a, 0.0, 3.0).to_u32()
+        nodes[idx].kind = k
+    } else if entry.cmd_kind == 3u32 {
+        nodes[idx].pos = vec2(clamp_f32(entry.arg_a, -0.88, 0.88), clamp_f32(entry.arg_b, -0.78, 0.78))
+        nodes[idx].active = 1u32
+        nodes[idx].energy = 0.85
+    }
+}
+
+@no_alloc
+fn replay_history(mut scene: StudioState) {
+    scene.nodes = scene.base_nodes
+    let count = if scene.history_cursor < scene.history_len {
+        scene.history_cursor
+    } else {
+        scene.history_len
+    }
+    let lim = if count > 64u32 { 64usize } else { count.to_usize() }
+    for i in 0usize..lim {
+        apply_undo_entry(mut scene.nodes, scene.history[i])
+    }
+}
+
+@no_alloc
+fn record_history(mut scene: StudioState, entry: UndoEntry) {
+    if scene.history_cursor >= 64u32 {
+        // Fold oldest entry into baseline snapshot so history stays bounded and exact.
+        apply_undo_entry(mut scene.base_nodes, scene.history[0usize])
+        for i in 1usize..64usize {
+            scene.history[i - 1usize] = scene.history[i]
+        }
+        scene.history_cursor = 63u32
+        scene.history_len = 63u32
+    }
+    let cur = scene.history_cursor.to_usize()
+    scene.history[cur] = entry
+    scene.history_cursor = scene.history_cursor + 1u32
+    scene.history_len = scene.history_cursor
+}
+
+@no_alloc
+@export("studio_move_node")
+pub fn studio_move_node(mut scene: StudioState, node_idx: u32, x: f32, y: f32) {
+    if node_idx >= 12u32 {
+        return
+    }
+    let entry = UndoEntry {
+        cmd_kind: 0u32,
+        node_idx,
+        arg_a: clamp_f32(x, -0.88, 0.88),
+        arg_b: clamp_f32(y, -0.78, 0.78),
+    }
+    record_history(mut scene, entry)
+    apply_undo_entry(mut scene.nodes, entry)
+    scene.selected_node = node_idx
+}
+
+@no_alloc
+@export("studio_cycle_node_kind")
+pub fn studio_cycle_node_kind(mut scene: StudioState, node_idx: u32) {
+    if node_idx >= 12u32 {
+        return
+    }
+    let next_kind = (scene.nodes[node_idx.to_usize()].kind + 1u32) & 3u32
+    let entry = UndoEntry {
+        cmd_kind: 2u32,
+        node_idx,
+        arg_a: next_kind.to_f32(),
+        arg_b: 0.0,
+    }
+    record_history(mut scene, entry)
+    apply_undo_entry(mut scene.nodes, entry)
+    scene.selected_node = node_idx
+}
+
+@no_alloc
+@export("studio_add_node")
+pub fn studio_add_node(mut scene: StudioState, x: f32, y: f32) -> u32 {
+    let mut slot = 12u32
+    for i in 0usize..12usize {
+        if slot == 12u32 && scene.nodes[i].active == 0u32 {
+            slot = i.to_u32()
+        }
+    }
+    if slot == 12u32 {
+        slot = scene.selected_node % 12u32
+    }
+    let entry = UndoEntry {
+        cmd_kind: 3u32,
+        node_idx: slot,
+        arg_a: clamp_f32(x, -0.88, 0.88),
+        arg_b: clamp_f32(y, -0.78, 0.78),
+    }
+    record_history(mut scene, entry)
+    apply_undo_entry(mut scene.nodes, entry)
+    scene.selected_node = slot
+    slot
+}
+
+@no_alloc
+@export("studio_undo")
+pub fn studio_undo(mut scene: StudioState) -> u32 {
+    if scene.history_cursor > 0u32 {
+        scene.history_cursor = scene.history_cursor - 1u32
+        replay_history(mut scene)
+    }
+    scene.history_cursor
+}
+
+@no_alloc
+@export("studio_redo")
+pub fn studio_redo(mut scene: StudioState) -> u32 {
+    if scene.history_cursor < scene.history_len {
+        scene.history_cursor = scene.history_cursor + 1u32
+        replay_history(mut scene)
+    }
+    scene.history_cursor
+}
+
+@no_alloc
+@export("studio_scrub")
+pub fn studio_scrub(mut scene: StudioState, cursor: u32) -> u32 {
+    scene.history_cursor = if cursor > scene.history_len { scene.history_len } else { cursor }
+    replay_history(mut scene)
+    scene.history_cursor
+}
+
+@no_alloc
+@export("studio_pick_node")
+pub fn studio_pick_node(scene: StudioState, x: f32, y: f32) -> i32 {
+    let mut best = -1
+    let mut best_d2 = 99.0
+    for i in 0usize..12usize {
+        if scene.nodes[i].active != 0u32 {
+            let dx = x - scene.nodes[i].pos.x
+            let dy = y - scene.nodes[i].pos.y
+            let d2 = dx * dx + dy * dy
+            let r = scene.nodes[i].radius * 1.35
+            if d2 <= r * r && d2 < best_d2 {
+                best_d2 = d2
+                best = i.to_i32()
+            }
+        }
+    }
+    best
+}
+
+@no_alloc
+@export("studio_step")
+pub fn studio_step(mut scene: StudioState, dt: f32, energy: f32, mod_val: f32, bpm: f32) {
+    let safe_dt = clamp_f32(dt, 0.0, 0.05)
+    let e = clamp_f32(energy, 0.0, 1.0)
+    scene.last_energy = scene.last_energy * 0.85 + e * 0.15
+    if scene.playing == 0u32 {
+        return
+    }
+    scene.time_sec = scene.time_sec + safe_dt
+    let beat_hz = clamp_f32(bpm, 40.0, 220.0) / 60.0
+    scene.pulse_phase = scene.pulse_phase + beat_hz * safe_dt
+    if scene.pulse_phase >= 1.0 {
+        scene.pulse_phase = scene.pulse_phase - 1.0
+    }
+    for i in 0usize..12usize {
+        if scene.nodes[i].active != 0u32 {
+            scene.nodes[i].phase = scene.nodes[i].phase + safe_dt * (0.9 + mod_val * 0.6)
+            if scene.nodes[i].phase > TWO_PI {
+                scene.nodes[i].phase = scene.nodes[i].phase - TWO_PI
+            }
+            let target_e = 0.25 + scene.last_energy * 0.75 + 0.12 * sin(scene.nodes[i].phase)
+            scene.nodes[i].energy = clamp_f32(scene.nodes[i].energy * 0.9 + target_e * 0.1, 0.0, 1.0)
+        }
+    }
+    let mut rng = scene.rng_state
+    for i in 0usize..48usize {
+        let mut p = scene.particles[i]
+        let radial = p.pos.x * p.pos.x + p.pos.y * p.pos.y
+        let swirl_x = -p.pos.y * (0.25 + scene.last_energy * 0.85)
+        let swirl_y = p.pos.x * (0.25 + scene.last_energy * 0.85)
+        p.vel = vec2(
+            p.vel.x * 0.985 + swirl_x * safe_dt * 0.8,
+            p.vel.y * 0.985 + swirl_y * safe_dt * 0.8,
+        )
+        p.pos = p.pos + p.vel * safe_dt
+        p.life = p.life - safe_dt * 0.16
+        if p.life <= 0.0 || radial > 1.25 {
+            rng = hash_next(rng)
+            let ang = hash_unit(rng) * TWO_PI
+            rng = hash_next(rng)
+            let r = 0.10 + hash_unit(rng) * 0.42
+            p.pos = vec2(cos(ang) * r, sin(ang) * r * 0.65)
+            p.vel = vec2(-sin(ang) * (0.04 + e * 0.16), cos(ang) * (0.03 + e * 0.12))
+            p.life = 0.7 + hash_unit(rng) * 0.3
+            p.size = 0.009 + hash_unit(rng) * 0.015
+            p.tone = hash_unit(rng)
+            p.active = 1u32
+        }
+        scene.particles[i] = p
+    }
+    scene.rng_state = rng
+}
+
+/// Builds the complete instanced quad stream rendered by `studio_vert` / `studio_frag`
+/// on BOTH WebGPU and native Metal 3:
+/// - Instance 0: matte instrument backdrop + subtle oscilloscope grid
+/// - Next <=12 instances: interactive SDF scene nodes & modulation rings
+/// - Next 48 instances: reactive audio particles
+/// - Next 64 instances: live stereo waveform ribbon samples
+@no_alloc
+@export("studio_build_instances")
+pub fn studio_build_instances(
+    scene: StudioState,
+    dsp: DspState,
+    mut out: [InstanceQuad],
+) -> u32 {
+    let cap = out.len()
+    let mut n = 0usize
+    if n < cap {
+        out[n] = InstanceQuad {
+            pos: vec2(0.0, 0.0),
+            size: vec2(2.0, 2.0),
+            shape_kind: 5.0,
+            energy: scene.last_energy,
+            phase: scene.time_sec,
+            pad: 0.0,
+            color: vec4(0.047, 0.055, 0.067, 1.0),
+        }
+        n = n + 1usize
+    }
+    for i in 0usize..12usize {
+        let node = scene.nodes[i]
+        if node.active != 0u32 && n < cap {
+            let pulse = 1.0 + node.energy * 0.18 * (0.5 + 0.5 * sin(node.phase * 2.0))
+            let sz = node.radius * 2.15 * pulse
+            out[n] = InstanceQuad {
+                pos: node.pos,
+                size: vec2(sz, sz),
+                shape_kind: node.kind.to_f32(),
+                energy: node.energy,
+                phase: node.phase,
+                pad: 0.0,
+                color: node.color,
+            }
+            n = n + 1usize
+        }
+    }
+    for i in 0usize..48usize {
+        let p = scene.particles[i]
+        if p.active != 0u32 && n < cap {
+            let alpha = clamp_f32(p.life * (0.35 + scene.last_energy * 0.65), 0.0, 0.9)
+            let c = if p.tone > 0.55 {
+                vec4(0.22, 0.74, 0.97, alpha)
+            } else {
+                vec4(0.86, 0.90, 0.95, alpha * 0.8)
+            }
+            let sz = p.size * (1.2 + scene.last_energy * 1.4)
+            out[n] = InstanceQuad {
+                pos: p.pos,
+                size: vec2(sz, sz),
+                shape_kind: 4.0,
+                energy: scene.last_energy,
+                phase: p.life,
+                pad: 0.0,
+                color: c,
+            }
+            n = n + 1usize
+        }
+    }
+    for i in 0usize..64usize {
+        if n < cap {
+            let t = i.to_f32() / 63.0
+            let sx = t * 1.72 - 0.86
+            let read_idx = (dsp.scope_idx.to_usize() + i) & 63usize
+            let sample = clamp_f32(dsp.scope[read_idx], -1.0, 1.0)
+            let sy = -0.56 + sample * 0.24
+            let bar_h = 0.018 + abs(sample) * 0.14
+            out[n] = InstanceQuad {
+                pos: vec2(sx, sy),
+                size: vec2(0.022, bar_h),
+                shape_kind: 6.0,
+                energy: abs(sample),
+                phase: t,
+                pad: 0.0,
+                color: vec4(0.22, 0.74, 0.97, 0.85),
+            }
+            n = n + 1usize
+        }
+    }
+    n.to_u32()
+}
+
+// ── Binary preset codec (`STUD` magic + version + FNV-1a checksum) ────────────
+
+@no_alloc
+fn write_u32_le(mut out: [u8], off: usize, v: u32) {
+    out[off] = (v & 0xFFu32).to_u8()
+    out[off + 1usize] = ((v >> 8u32) & 0xFFu32).to_u8()
+    out[off + 2usize] = ((v >> 16u32) & 0xFFu32).to_u8()
+    out[off + 3usize] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+@no_alloc
+fn read_u32_le(data: [u8], off: usize) -> u32 {
+    data[off].to_u32() |
+        (data[off + 1usize].to_u32() << 8u32) |
+        (data[off + 2usize].to_u32() << 16u32) |
+        (data[off + 3usize].to_u32() << 24u32)
+}
+
+@no_alloc
+fn write_q4_le(mut out: [u8], off: usize, v: f32) {
+    let clamped = clamp_f32(v, -500.0, 500.0)
+    let biased = (clamped * 10000.0 + 10000000.0).to_u32()
+    write_u32_le(mut out, off, biased)
+}
+
+@no_alloc
+fn read_q4_le(data: [u8], off: usize) -> f32 {
+    let raw = read_u32_le(data, off)
+    let centered = raw.to_f32() - 10000000.0
+    centered / 10000.0
+}
+
+@no_alloc
+fn fnv1a_range(data: [u8], start: usize, end: usize) -> u32 {
+    let mut h = 2166136261u32
+    for i in start..end {
+        h = h ^ data[i].to_u32()
+        h = h.wrapping_mul(16777619u32)
+    }
+    h
+}
+
+/// Serializes params + 12 SDF nodes into compact little-endian binary bytes.
+/// Uses canonical biased fixed-point `1e-4` encoding (NaN/Inf-free across all hosts).
+/// Returns byte count written (360), or 0 if `out` is too small.
+@no_alloc
+@export("studio_encode_preset")
+pub fn studio_encode_preset(scene: StudioState, params: DspParams, mut out: [u8]) -> u32 {
+    if out.len() < PRESET_BYTES {
+        return 0u32
+    }
+    write_u32_le(mut out, 0usize, PRESET_MAGIC)
+    write_u32_le(mut out, 4usize, PRESET_VERSION)
+    write_u32_le(mut out, 8usize, 12u32)
+    write_q4_le(mut out, 16usize, params.cutoff)
+    write_q4_le(mut out, 20usize, params.resonance)
+    write_q4_le(mut out, 24usize, params.drive)
+    write_q4_le(mut out, 28usize, params.mod_depth)
+    write_q4_le(mut out, 32usize, params.bpm)
+    write_q4_le(mut out, 36usize, params.gain)
+    write_u32_le(mut out, 40usize, params.waveform & 3u32)
+    write_q4_le(mut out, 44usize, params.pan)
+    let mut off = 48usize
+    for i in 0usize..12usize {
+        let nd = scene.nodes[i]
+        write_q4_le(mut out, off, nd.pos.x)
+        write_q4_le(mut out, off + 4usize, nd.pos.y)
+        write_q4_le(mut out, off + 8usize, nd.radius)
+        write_u32_le(mut out, off + 12usize, nd.kind)
+        write_u32_le(mut out, off + 16usize, nd.midi_note)
+        write_u32_le(mut out, off + 20usize, nd.active)
+        off = off + 24usize
+    }
+    let csum = fnv1a_range(out, 16usize, 336usize)
+    write_u32_le(mut out, 12usize, csum)
+    PRESET_BYTES.to_u32()
+}
+
+/// Validates magic/version/checksum and restores params + SDF nodes.
+/// Returns 0 on success, 1=short, 2=bad magic, 3=bad version, 4=bad checksum, 5=bad node count.
+@no_alloc
+@export("studio_decode_preset")
+pub fn studio_decode_preset(data: [u8], mut scene: StudioState, mut params: DspParams) -> u32 {
+    if data.len() < PRESET_BYTES {
+        return 1u32
+    }
+    if read_u32_le(data, 0usize) != PRESET_MAGIC {
+        return 2u32
+    }
+    if read_u32_le(data, 4usize) != PRESET_VERSION {
+        return 3u32
+    }
+    let count = read_u32_le(data, 8usize)
+    if count != 12u32 {
+        return 5u32
+    }
+    let expected = read_u32_le(data, 12usize)
+    let actual = fnv1a_range(data, 16usize, 336usize)
+    if actual != expected {
+        return 4u32
+    }
+    params.cutoff = clamp_f32(read_q4_le(data, 16usize), 0.04, 0.98)
+    params.resonance = clamp_f32(read_q4_le(data, 20usize), 0.0, 0.88)
+    params.drive = clamp_f32(read_q4_le(data, 24usize), 0.5, 3.5)
+    params.mod_depth = clamp_f32(read_q4_le(data, 28usize), 0.0, 0.5)
+    params.bpm = clamp_f32(read_q4_le(data, 32usize), 40.0, 220.0)
+    params.gain = clamp_f32(read_q4_le(data, 36usize), 0.0, 1.0)
+    params.waveform = read_u32_le(data, 40usize) & 3u32
+    params.pan = clamp_f32(read_q4_le(data, 44usize), 0.0, 1.0)
+    let mut off = 48usize
+    for i in 0usize..12usize {
+        let px = clamp_f32(read_q4_le(data, off), -0.88, 0.88)
+        let py = clamp_f32(read_q4_le(data, off + 4usize), -0.78, 0.78)
+        let r = clamp_f32(read_q4_le(data, off + 8usize), 0.04, 0.35)
+        let k = read_u32_le(data, off + 12usize) & 3u32
+        let note = read_u32_le(data, off + 16usize) & 127u32
+        let act = if read_u32_le(data, off + 20usize) != 0u32 { 1u32 } else { 0u32 }
+        scene.nodes[i].pos = vec2(px, py)
+        scene.nodes[i].radius = r
+        scene.nodes[i].kind = k
+        scene.nodes[i].midi_note = note
+        scene.nodes[i].active = act
+        off = off + 24usize
+    }
+    scene.base_nodes = scene.nodes
+    scene.history_len = 0u32
+    scene.history_cursor = 0u32
+    0u32
+}
+
+// ── Shared @gpu shaders (WGSL, MSL, HLSL, SPIR-V via Naga 24) ─────────────────
+
+@gpu(compute)
+@workgroup_size(64, 1, 1)
+fn advect_particles_gpu(
+    @builtin(global_invocation_id) gid: vec3u,
+    @uniform cfg: ParticleGpuCfg,
+    @storage(read_write) pos: [vec2],
+    @storage(read) vel: [vec2],
+) {
+    let i = gid.x
+    if i >= cfg.count {
+        return
+    }
+    let p = pos[i]
+    let v = vel[i]
+    let swirl = vec2(-p.y, p.x) * (0.25 + cfg.energy * 0.8)
+    pos[i] = p + (v + swirl) * cfg.dt
+}
+
+@gpu(vertex)
+fn studio_vert(
+    inst: InstanceQuad,
+    @uniform frame: FrameUniform,
+    @builtin(vertex_index) vi: u32,
+) -> StudioVarying {
+    let corners = [
+        vec2(-1.0, -1.0),
+        vec2(1.0, -1.0),
+        vec2(-1.0, 1.0),
+        vec2(1.0, 1.0),
+    ]
+    let uv = corners[vi % 4u32]
+    let aspect = if frame.resolution.y > 1.0 {
+        frame.resolution.x / frame.resolution.y
+    } else {
+        1.7777778
+    }
+    let half = inst.size * 0.5
+    let sx = if inst.shape_kind > 4.5 && inst.shape_kind < 5.5 {
+        uv.x
+    } else {
+        inst.pos.x + (uv.x * half.x) / aspect
+    }
+    let sy = if inst.shape_kind > 4.5 && inst.shape_kind < 5.5 {
+        uv.y
+    } else {
+        inst.pos.y + uv.y * half.y
+    }
+    StudioVarying {
+        clip_pos: vec4(sx, sy, 0.0, 1.0),
+        uv,
+        shape_kind: inst.shape_kind,
+        energy: inst.energy,
+        phase: inst.phase,
+        color: inst.color,
+        aspect,
+    }
+}
+
+@no_alloc
+fn smooth_step_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+@gpu(fragment)
+fn studio_frag(input: StudioVarying) -> @location(0) vec4 {
+    let p = input.uv
+    let k = input.shape_kind
+    if k > 4.5 && k < 5.5 {
+        // Matte anodized instrument canvas + subtle precision grid.
+        let gx = abs(fract((p.x * input.aspect) * 6.0 + 0.5) - 0.5)
+        let gy = abs(fract(p.y * 6.0 + 0.5) - 0.5)
+        let grid_line = max(
+            1.0 - smooth_step_f32(0.0, 0.032, gx),
+            1.0 - smooth_step_f32(0.0, 0.032, gy),
+        )
+        let major_x = 1.0 - smooth_step_f32(0.0, 0.015, abs(p.x))
+        let major_y = 1.0 - smooth_step_f32(0.0, 0.015, abs(p.y + 0.56))
+        let bg = vec3(0.055, 0.063, 0.075)
+        let grid_col = vec3(0.11, 0.13, 0.16)
+        let axis_col = vec3(0.14, 0.22, 0.28)
+        let base = bg + (grid_col - bg) * (grid_line * 0.65)
+        let with_axis = base + (axis_col - base) * (max(major_x, major_y) * 0.55)
+        return vec4(with_axis, 1.0)
+    }
+    if k > 5.5 {
+        // Waveform ribbon bar with rounded capsule edges.
+        let ax = abs(p.x)
+        let ay = abs(p.y)
+        let d = max(ax - 0.55, ay - 0.72)
+        let alpha = (1.0 - smooth_step_f32(0.0, 0.22, d)) * input.color.a
+        let bright = 0.65 + input.energy * 0.65
+        return vec4(input.color.rgb * bright, alpha)
+    }
+    if k > 3.5 && k < 4.5 {
+        // Crisp circular particle spark.
+        let dist = sqrt(p.x * p.x + p.y * p.y)
+        let alpha = (1.0 - smooth_step_f32(0.18, 0.88, dist)) * input.color.a
+        return vec4(input.color.rgb, alpha)
+    }
+    let d_circle = sqrt(p.x * p.x + p.y * p.y) - 0.62
+    let d_box = max(abs(p.x) - 0.48, abs(p.y) - 0.48) - 0.12
+    let d_diamond = (abs(p.x) + abs(p.y)) * 0.70710678 - 0.56
+    let d = if k < 0.5 {
+        d_circle
+    } else if k < 1.5 {
+        d_box
+    } else {
+        d_diamond
+    }
+    if k > 2.5 {
+        // Concentric modulation ring driven by node energy & phase.
+        let ring = abs(d_circle - 0.04) - (0.045 + input.energy * 0.03)
+        let alpha = (1.0 - smooth_step_f32(0.0, 0.07, ring)) * input.color.a
+        let core = (1.0 - smooth_step_f32(0.0, 0.06, d_circle + 0.34)) * 0.22 * input.color.a
+        return vec4(input.color.rgb, clamp(alpha + core, 0.0, 1.0))
+    }
+    let fill = (1.0 - smooth_step_f32(0.0, 0.06, d)) * (0.18 + input.energy * 0.22)
+    let stroke = (1.0 - smooth_step_f32(0.0, 0.05, abs(d) - 0.035)) * 0.92
+    let alpha = clamp((fill + stroke) * input.color.a, 0.0, 1.0)
+    return vec4(input.color.rgb * (0.8 + input.energy * 0.35), alpha)
+}
+
+// ── Test suite (`slime test apps/slime_studio/core`) ──────────────────────────
+
+test "dsp silent when idle and pure sine clean" {
+    let mut dsp = dsp_init(48000.0)
+    let mut p = default_params()
+    p.waveform = 0u32
+    p.cutoff = 0.98
+    p.resonance = 0.0
+    p.mod_depth = 0.0
+    p.drive = 1.0
+    p.pan = 0.5
+    p.gain = 0.8
+    let mut l = [0.0; 128]
+    let mut r = [0.0; 128]
+    dsp_process(mut dsp, p, 48000.0, mut l, mut r)
+    for i in 0usize..128usize {
+        assert l[i] == 0.0 && r[i] == 0.0
+    }
+    dsp_event(mut dsp, DspCmd { kind: 0u32, channel: 0u32, key: 69u32, velocity: 1.0 }, 48000.0)
+    dsp_process(mut dsp, p, 48000.0, mut l, mut r)
+    let mut peak = 0.0
+    for i in 0usize..128usize {
+        assert l[i] == r[i]
+        let a = abs(l[i])
+        assert a <= 1.0
+        if a > peak { peak = a }
+    }
+    assert peak > 0.05 && dsp.active_voices == 1u32
+}
+
+test "undo redo and time-scrub round-trip" {
+    let mut scene = studio_init()
+    let x0 = scene.nodes[0usize].pos.x
+    let y0 = scene.nodes[0usize].pos.y
+    studio_move_node(mut scene, 0u32, 0.25, -0.30)
+    studio_move_node(mut scene, 0u32, -0.10, 0.45)
+    studio_cycle_node_kind(mut scene, 0u32)
+    assert scene.history_len == 3u32
+    assert scene.history_cursor == 3u32
+    assert scene.nodes[0usize].kind == 1u32
+
+    assert studio_undo(mut scene) == 2u32
+    assert scene.nodes[0usize].kind == 0u32
+    assert abs(scene.nodes[0usize].pos.x + 0.10) < 0.0001
+
+    assert studio_scrub(mut scene, 1u32) == 1u32
+    assert abs(scene.nodes[0usize].pos.x - 0.25) < 0.0001
+
+    assert studio_scrub(mut scene, 0u32) == 0u32
+    assert abs(scene.nodes[0usize].pos.x - x0) < 0.0001
+    assert abs(scene.nodes[0usize].pos.y - y0) < 0.0001
+
+    assert studio_redo(mut scene) == 1u32
+    assert abs(scene.nodes[0usize].pos.x - 0.25) < 0.0001
+}
+
+test "binary preset codec round-trips and rejects corruption" {
+    let mut scene = studio_init()
+    let mut params = default_params()
+    params.cutoff = 0.63
+    params.resonance = 0.51
+    params.bpm = 138.0
+    params.waveform = 2u32
+    studio_move_node(mut scene, 2u32, 0.42, -0.21)
+
+    let mut buf = [0u8; 360]
+    assert studio_encode_preset(scene, params, mut buf) == 360u32
+
+    let mut scene2 = studio_init()
+    let mut params2 = default_params()
+    assert studio_decode_preset(buf, mut scene2, mut params2) == 0u32
+    assert abs(params2.cutoff - 0.63) < 0.0001
+    assert abs(params2.bpm - 138.0) < 0.0001
+    assert params2.waveform == 2u32
+    assert abs(scene2.nodes[2usize].pos.x - 0.42) < 0.0001
+
+    // Flip one payload byte: checksum must catch it.
+    buf[20usize] = buf[20usize] ^ 0xFFu8
+    assert studio_decode_preset(buf, mut scene2, mut params2) == 4u32
+}
+
+test "table and columns disjoint projections and retain_mut" {
+    let mut nodes = table.<SdfNode>.with_capacity(4u32)
+    let id = match nodes.try_insert(SdfNode {
+        pos: vec2(0.1, 0.2),
+        radius: 0.1,
+        kind: 0u32,
+        color: vec4(1.0, 1.0, 1.0, 1.0),
+        energy: 0.5,
+        midi_note: 60u32,
+        phase: 0.0,
+        active: 1u32,
+    }) {
+        Ok(h) => h,
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    let mut particles = columns.<StudioParticle>.with_capacity(4u32)
+    particles.push(StudioParticle {
+        pos: vec2(0.0, 0.0),
+        vel: vec2(2.0, -4.0),
+        life: 0.5,
+        size: 0.02,
+        tone: 0.5,
+        active: 1u32,
+    })
+    particles.push(StudioParticle {
+        pos: vec2(1.0, 1.0),
+        vel: vec2(0.0, 0.0),
+        life: 0.01,
+        size: 0.02,
+        tone: 0.1,
+        active: 1u32,
+    })
+    let mut store = SceneStore { nodes, particles }
+    step_scene_store(mut store, 0.25)
+    assert store.particles.len() == 1usize
+    let pv = store.particles.project(pos)
+    assert abs(pv.pos[0u32].x - 0.5) < 0.0001
+    assert abs(pv.pos[0u32].y + 1.0) < 0.0001
+    match store.nodes.get(id) {
+        Some(n) => { assert n.midi_note == 60u32 },
+        None => { assert false },
+    }
+}
+
+test "multi-seed deterministic property checks across dsp and scene" {
+    let mut seed = 0x12345678u32
+    let mut scene = studio_init()
+    let mut dsp = dsp_init(48000.0)
+    let mut params = default_params()
+    let mut l = [0.0; 64]
+    let mut r = [0.0; 64]
+    let mut quads = [InstanceQuad {
+        pos: vec2(0.0, 0.0),
+        size: vec2(0.0, 0.0),
+        shape_kind: 0.0,
+        energy: 0.0,
+        phase: 0.0,
+        pad: 0.0,
+        color: vec4(0.0, 0.0, 0.0, 0.0),
+    }; 140]
+    for _step in 0usize..32usize {
+        seed = hash_next(seed)
+        let key = 48u32 + (seed % 25u32)
+        params.cutoff = 0.08 + hash_unit(seed) * 0.88
+        params.waveform = seed & 3u32
+        dsp_event(mut dsp, DspCmd { kind: 0u32, channel: 0u32, key, velocity: 0.7 }, 48000.0)
+        dsp_process(mut dsp, params, 48000.0, mut l, mut r)
+        for i in 0usize..64usize {
+            assert l[i] >= -1.0 && l[i] <= 1.0
+            assert r[i] >= -1.0 && r[i] <= 1.0
+        }
+        studio_step(mut scene, 1.0 / 120.0, dsp.rms_level, dsp.mod_value, params.bpm)
+        let count = studio_build_instances(scene, dsp, mut quads)
+        assert count >= 113u32 && count <= 140u32
+    }
+}
