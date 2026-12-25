@@ -324,6 +324,11 @@ pub(crate) fn build_swift_cartridge(
     let c_mod_name = format!("{mod_pascal}C");
     let header_name = format!("{stem}.h");
     let modulemap = emit_module_map(&c_mod_name, &header_name);
+    // Namespace the C header inside each XCFramework slice's Headers/ tree so
+    // package names like `complex`, `math`, `time`, or `string` never shadow
+    // Darwin / C standard library headers (`<complex.h>`, `<math.h>`, ...).
+    let xcf_header_rel = format!("{c_mod_name}/{header_name}");
+    let xcf_modulemap = emit_module_map(&c_mod_name, &xcf_header_rel);
 
     let hdr = if let Some(em) = interop {
         emit_slime_c_header(em, &CEmitOptions::default(), &passing, |name| {
@@ -429,9 +434,12 @@ pub(crate) fn build_swift_cartridge(
                     String::from_utf8_lossy(&ar.stderr)
                 ));
             }
-            fs::write(hdir.join(&header_name), &hdr)
+            let hmod_dir = hdir.join(&c_mod_name);
+            fs::create_dir_all(&hmod_dir)
+                .map_err(|e| format!("failed to create slice header dir {}: {e}", hmod_dir.display()))?;
+            fs::write(hmod_dir.join(&header_name), &hdr)
                 .map_err(|e| format!("failed to write slice header: {e}"))?;
-            fs::write(hdir.join("module.modulemap"), &modulemap)
+            fs::write(hdir.join("module.modulemap"), &xcf_modulemap)
                 .map_err(|e| format!("failed to write slice modulemap: {e}"))?;
 
             xcf_cmd
