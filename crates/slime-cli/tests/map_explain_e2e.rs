@@ -151,6 +151,14 @@ assert [f["path"] for f in data["files"]] == ["demo_pkg/src/lib.slime"]
     assert!(htext.contains("pub fn step(x: f32, dt: f32) -> f32"), "{htext}");
     assert!(htext.contains("capability Clock"), "{htext}");
 
+    // Missing literal path fails non-zero rather than matching as a glob.
+    let missing = run_slime(&["map", "/tmp/definitely_missing_slime_dir_map_e2e"]);
+    assert_eq!(missing.status.code(), Some(2), "{missing:?}");
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("does not exist"),
+        "{missing:?}"
+    );
+
     // Bad flag returns exit 2.
     assert_eq!(run_slime(&["map", "--bogus"]).status.code(), Some(2));
     let _ = fs::remove_dir_all(&ws);

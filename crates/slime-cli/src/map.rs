@@ -104,11 +104,10 @@ impl MapArgs {
                     (PathBuf::from("."), Some(arg.clone()))
                 } else {
                     let candidate = Path::new(arg);
-                    if candidate.exists() {
-                        (candidate.to_path_buf(), None)
-                    } else {
-                        (PathBuf::from("."), Some(arg.clone()))
+                    if !candidate.exists() {
+                        return Err(format!("path `{arg}` does not exist"));
                     }
+                    (candidate.to_path_buf(), None)
                 }
             }
             (None, [first, second]) => {

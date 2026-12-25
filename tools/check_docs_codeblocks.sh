@@ -32,6 +32,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 
 root = sys.argv[1]
 slime_bin = sys.argv[2]
@@ -58,7 +59,7 @@ LEGACY_SPEC_FIRST_LINE_COUNTS = {
     ("docs/spec/02-memory-and-tables.md", "@no_alloc"): 2,
 }
 
-FENCE_RE = re.compile(r"^```(slime[^\n]*)\n(.*?)^```[ \t]*$", re.M | re.S)
+FENCE_RE = re.compile(r"^[ \t]*```(slime[^\n]*)\n(.*?)^[ \t]*```[ \t]*$", re.M | re.S)
 
 counts = {"check": 0, "run": 0, "compile_fail": 0, "ignore": 0, "legacy_fragment": 0}
 failures = []
@@ -115,7 +116,7 @@ with tempfile.TemporaryDirectory(prefix="slime-docblocks-") as tmp:
         for match in FENCE_RE.finditer(text):
             block_idx += 1
             info = match.group(1).strip()
-            code = match.group(2)
+            code = textwrap.dedent(match.group(2))
             line_no = text[: match.start()].count("\n") + 1
             label = f"{rel}:{line_no} ({info})"
             mode, expected_codes = parse_info(info)
