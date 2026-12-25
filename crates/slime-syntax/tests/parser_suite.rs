@@ -361,3 +361,79 @@ fn reserved_words_are_located_at_the_binding() {
     }
     assert_clean_roundtrip("fn draw() uses { Gpu } {}");
 }
+
+#[test]
+fn disambiguates_newline_enum_shorthand_from_postfix_chaining() {
+    use slime_syntax::ast::{ExprKind, ItemKind, StmtKind};
+    use slime_syntax::{parse_with_edition, Edition};
+
+    assert_eq!(Edition::default(), Edition::V04);
+    assert_eq!(Edition::parse("0.4"), Ok(Edition::V04));
+    assert_eq!(Edition::parse("0.5"), Ok(Edition::V05));
+    assert!(Edition::parse("0.9").is_err());
+    assert_eq!(Edition::V05.to_string(), "0.5");
+
+    let src = "fn f() -> Color {\n    let x = 1\n    .Red\n}\nfn g(cond: bool) -> Opt {\n    if cond {\n        return\n        .Some(1)\n    }\n    .None\n}\n";
+    let parsed = parse_with_edition(FileId(0), src, Edition::V05);
+    assert!(
+        !parsed.diagnostics.has_errors(),
+        "unexpected diagnostics: {:?}",
+        parsed.diagnostics
+    );
+
+    let ItemKind::Fn(f) = &parsed.module.items[0].kind else {
+        panic!("expected fn f");
+    };
+    let body = f.body.as_ref().expect("fn f body");
+    assert_eq!(body.stmts.len(), 1, "expected `let x = 1` as separate stmt");
+    assert!(matches!(
+        body.tail.as_deref().map(|e| &e.kind),
+        Some(ExprKind::EnumShorthand { name, args: None }) if name.name == "Red"
+    ));
+
+    let ItemKind::Fn(g) = &parsed.module.items[1].kind else {
+        panic!("expected fn g");
+    };
+    let gbody = g.body.as_ref().expect("fn g body");
+    assert!(matches!(
+        gbody.tail.as_deref().map(|e| &e.kind),
+        Some(ExprKind::EnumShorthand { name, args: None }) if name.name == "None"
+    ));
+    let StmtKind::Expr { expr: if_expr, .. } = &gbody.stmts[0].kind else {
+        panic!("expected if stmt");
+    };
+    let ExprKind::If { then_branch, .. } = &if_expr.kind else {
+        panic!("expected if expr");
+    };
+    assert_eq!(then_branch.stmts.len(), 1, "expected bare `return` stmt");
+    assert!(matches!(
+        then_branch.tail.as_deref().map(|e| &e.kind),
+        Some(ExprKind::EnumShorthand { name, args: Some(a) }) if name.name == "Some" && a.len() == 1
+    ));
+
+    // Lowercase field/method calls and tuple indices still chain across newlines.
+    let chain = "fn h(x: S) -> i32 {\n    x\n        .inner()\n        .0\n}\n";
+    let parsed_chain = parse(FileId(0), chain);
+    assert!(!parsed_chain.diagnostics.has_errors(), "{:?}", parsed_chain.diagnostics);
+    let ItemKind::Fn(h) = &parsed_chain.module.items[0].kind else {
+        panic!("expected fn h");
+    };
+    let hbody = h.body.as_ref().expect("fn h body");
+    assert!(hbody.stmts.is_empty(), "lowercase chain must stay one expression");
+    assert!(matches!(
+        hbody.tail.as_deref().map(|e| &e.kind),
+        Some(ExprKind::Field { field, .. }) if field.name == "0"
+    ));
+
+    // Same-line `.Variant` stays postfix.
+    let same_line = "fn k() -> Color { Color.Red }\n";
+    let parsed_same = parse(FileId(0), same_line);
+    assert!(!parsed_same.diagnostics.has_errors(), "{:?}", parsed_same.diagnostics);
+    let ItemKind::Fn(k) = &parsed_same.module.items[0].kind else {
+        panic!("expected fn k");
+    };
+    assert!(matches!(
+        k.body.as_ref().expect("k body").tail.as_deref().map(|e| &e.kind),
+        Some(ExprKind::Field { field, .. }) if field.name == "Red"
+    ));
+}

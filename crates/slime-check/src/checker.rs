@@ -23,7 +23,7 @@ mod linear;
 use crate::exhaust::check_match_exhaustiveness;
 use crate::ty::{subst_ty, ConstLen, FloatTy, InferKind, IntTy, Ty, TypeCtx, VecElem};
 
-pub use slime_hir::PointerWidth;
+pub use slime_hir::{Edition, PointerWidth};
 
 /// Resolves declared types, including alias arguments, before concrete substitution.
 pub fn resolve_hir_type(hir: &HirModule, hty: &HirType) -> Ty {
@@ -222,18 +222,34 @@ pub struct CheckResult {
     pub gpu_dispatches: Vec<crate::gpu_exclusivity::GpuDispatchSchedule>,
 }
 
-/// Runs all static semantic checks on a lowered [`HirModule`].
+/// Runs all static semantic checks on a lowered [`HirModule`] using [`Edition::V04`] rules.
 pub fn check_module(hir: &HirModule) -> CheckResult {
-    check_module_for_target(hir, PointerWidth::W64)
+    check_module_for_target_with_edition(hir, PointerWidth::W64, Edition::V04)
 }
 
-/// Checks a module for the selected target, including pointer-sized literal bounds.
+/// Runs all static semantic checks on a lowered [`HirModule`] under the given [`Edition`].
+pub fn check_module_with_edition(hir: &HirModule, edition: Edition) -> CheckResult {
+    check_module_for_target_with_edition(hir, PointerWidth::W64, edition)
+}
+
+/// Checks a module for the selected target using [`Edition::V04`] rules.
 pub fn check_module_for_target(hir: &HirModule, pointer_width: PointerWidth) -> CheckResult {
+    check_module_for_target_with_edition(hir, pointer_width, Edition::V04)
+}
+
+/// Checks a module for the selected target and [`Edition`], including pointer-sized literal bounds.
+pub fn check_module_for_target_with_edition(
+    hir: &HirModule,
+    pointer_width: PointerWidth,
+    edition: Edition,
+) -> CheckResult {
     let mut checker = Checker::new(hir, pointer_width);
+    checker.edition = edition;
     checker.collect_signatures();
     checker.validate_type_contracts();
     checker.check_all_items(&HashSet::new());
     checker.check_gpu_print_reachability();
+    checker.check_entry_point_cap_reachability();
     checker.check_default_cycles();
     checker.finish()
 }
@@ -936,6 +952,7 @@ type ClosureCaptures = (Vec<(LocalId, Span)>, Vec<(LocalId, Span)>);
 
 struct Checker<'a> {
     pointer_width: PointerWidth,
+    edition: Edition,
     integers: Vec<IntegerLiteral>,
     hir: &'a HirModule,
     tctx: TypeCtx,
@@ -956,6 +973,20 @@ struct Checker<'a> {
     active_const_params: HashSet<u32>,
     /// Whether inside a `test` block (`?` allowed for any `Result`/`Option`).
     in_test: bool,
+    /// Whether inside `fn main()` or a `test` block (requires active target runtime providers).
+    in_entry_point: bool,
+    /// Currently checked function `DefId` (for entry-point capability reachability).
+    current_fn_id: Option<DefId>,
+    /// Direct callees of the currently checked `test` item.
+    current_test_callees: Vec<DefId>,
+    /// Direct callee graph recorded during checking.
+    fn_direct_callees: HashMap<DefId, Vec<DefId>>,
+    /// Unavailable runtime capability calls directly inside each function (including inside `with`).
+    fn_direct_unavailable_caps: HashMap<DefId, Vec<(String, Span)>>,
+    /// Test item entry points `(name, direct_callees)` checked after `check_all_items`.
+    test_roots: Vec<(String, Vec<DefId>)>,
+    /// Lexical stack of in-scope local/param/pattern binding names for `W0101` checking.
+    in_scope_names: Vec<String>,
     /// Capabilities available in the current scope (`needs` + active `provide`).
     active_caps: HashSet<String>,
     /// Whether inside a `@step` function (forbids presentation/IO capabilities).
@@ -998,6 +1029,7 @@ impl<'a> Checker<'a> {
             || hir.enums.values().any(|e| e.attrs.is_linear);
         Self {
             pointer_width,
+            edition: Edition::V04,
             hir,
             tctx: TypeCtx::new(),
             diagnostics: DiagnosticBag::new(),
@@ -1014,6 +1046,13 @@ impl<'a> Checker<'a> {
             active_type_param_bounds: HashMap::new(),
             active_const_params: HashSet::new(),
             in_test: false,
+            in_entry_point: false,
+            current_fn_id: None,
+            current_test_callees: Vec::new(),
+            fn_direct_callees: HashMap::new(),
+            fn_direct_unavailable_caps: HashMap::new(),
+            test_roots: Vec::new(),
+            in_scope_names: Vec::new(),
             active_caps: HashSet::new(),
             in_step: false,
             current_gpu_stage: None,
@@ -1679,10 +1718,15 @@ impl<'a> Checker<'a> {
 
     fn check_test_item(&mut self, t: &slime_hir::HirTest) {
         self.in_test = true;
+        self.in_entry_point = true;
+        self.current_fn_id = None;
+        self.current_test_callees.clear();
+        self.in_scope_names.clear();
         self.cur_ret_ty = None;
         self.current_fn_params.clear();
         self.active_type_param_bounds.clear();
         self.active_caps = t.needs.iter().cloned().collect();
+        self.check_entry_point_caps(&t.needs, t.span);
         self.active_mut_iters.clear();
         self.moved_locals.clear();
         self.borrowed_views.clear();
@@ -1697,6 +1741,7 @@ impl<'a> Checker<'a> {
             let mut visited = HashSet::new();
             let _ = self.check_forall_param_ty(&ty, p.span, &mut visited);
             self.local_types.insert(p.local, ty);
+            self.push_scope_local(p.local);
         }
         let _ = self.check_block(&t.body, None);
         if !self.closure_captures.is_empty() {
@@ -1714,7 +1759,13 @@ impl<'a> Checker<'a> {
                 &mut self.diagnostics,
             );
         }
+        let test_callees = std::mem::take(&mut self.current_test_callees);
+        if !test_callees.is_empty() {
+            self.test_roots.push((t.name.clone(), test_callees));
+        }
         self.in_test = false;
+        self.in_entry_point = false;
+        self.in_scope_names.clear();
         self.active_caps.clear();
         self.borrowed_views.clear();
         self.escaping_closure_locals.clear();
@@ -1769,9 +1820,18 @@ impl<'a> Checker<'a> {
             }
         }
         self.in_test = false;
+        self.in_entry_point = f.name == "main";
+        self.current_fn_id = Some(f.def_id);
+        self.in_scope_names.clear();
+        for p in &f.params {
+            self.push_scope_local(p.local);
+        }
         self.in_step = f.attrs.is_step;
         self.current_gpu_stage = f.attrs.gpu_stage;
         self.active_caps = f.needs.iter().cloned().collect();
+        if self.in_entry_point {
+            self.check_entry_point_caps(&f.needs, f.span);
+        }
         self.active_mut_iters.clear();
         self.moved_locals.clear();
         self.borrowed_views.clear();
@@ -1872,6 +1932,9 @@ impl<'a> Checker<'a> {
         self.cur_ret_ty = None;
         self.current_fn_params.clear();
         self.active_type_param_bounds.clear();
+        self.in_entry_point = false;
+        self.current_fn_id = None;
+        self.in_scope_names.clear();
         self.in_step = false;
         self.current_gpu_stage = None;
         self.active_caps.clear();
@@ -1891,17 +1954,20 @@ impl<'a> Checker<'a> {
     // -------------------------------------------------------------------------
 
     fn check_block(&mut self, block: &HirBlock, expected: Option<&Ty>) -> Ty {
+        let saved_scope = self.in_scope_names.len();
         for stmt in &block.stmts {
             self.check_stmt(stmt);
         }
-        if let Some(ref tail) = block.tail {
+        let ty = if let Some(ref tail) = block.tail {
             self.check_expr(tail, expected)
         } else if matches!(block.stmts.last().map(|s| &s.kind), Some(HirStmtKind::Expr { expr, .. })
             if self.expr_types.get(&expr.id) == Some(&Ty::Never)) {
             Ty::Never
         } else {
             Ty::Unit
-        }
+        };
+        self.in_scope_names.truncate(saved_scope);
+        ty
     }
 
     fn check_stmt(&mut self, stmt: &HirStmt) {
@@ -2118,7 +2184,13 @@ impl<'a> Checker<'a> {
                         .unwrap_or(Ty::Error),
                     None => self.tctx.fresh(InferKind::Float),
                 },
-                Literal::String(_) | Literal::RawString { .. } => Ty::Str,
+                Literal::String(s) => {
+                    if self.edition == Edition::V04 {
+                        self.warn_v04_interpolation_braces(s, expr.span);
+                    }
+                    Ty::Str
+                }
+                Literal::RawString { .. } => Ty::Str,
                 Literal::Char(_) => Ty::Char,
                 Literal::Bool(_) => Ty::Bool,
             },
@@ -3120,9 +3192,61 @@ impl<'a> Checker<'a> {
                 Ty::Error
             }
             Ty::Capability(cap) => {
-                // e.g. `Gpu.Null`, `Audio.Capture`
-                let _ = cap;
-                Ty::Capability(cap)
+                if let Some(spec) = builtin_cap_spec(&cap) {
+                    if spec.provider_values.contains(&field) {
+                        return Ty::Capability(cap);
+                    }
+                    if spec.methods.contains(&field) {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "capability operation `{cap}.{field}` must be called with `()`"
+                            ))
+                            .with_code("E0310")
+                            .with_primary(field_span, "missing call parentheses")
+                            .with_help(format!("write `{cap}.{field}()`")),
+                        );
+                        return Ty::Error;
+                    }
+                    if spec.provider_ctors.contains(&field) {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "capability provider `{cap}.{field}` must be called with `(...)`"
+                            ))
+                            .with_code("E0310")
+                            .with_primary(field_span, "missing provider arguments")
+                            .with_help(format!("write `{cap}.{field}(...)`")),
+                        );
+                        return Ty::Error;
+                    }
+                    self.emit_unknown_cap_op(
+                        &cap,
+                        field,
+                        spec.methods,
+                        spec.provider_values,
+                        field_span,
+                        true,
+                    );
+                    return Ty::Error;
+                }
+                if let Some(cdef) = self.hir.capabilities.get(&cap) {
+                    let mut ops: Vec<&str> = cdef.ops.keys().map(String::as_str).collect();
+                    ops.sort_unstable();
+                    if cdef.ops.contains_key(field) {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "capability operation `{cap}.{field}` must be called with `()`"
+                            ))
+                            .with_code("E0310")
+                            .with_primary(field_span, "missing call parentheses")
+                            .with_help(format!("write `{cap}.{field}()`")),
+                        );
+                        return Ty::Error;
+                    }
+                    self.emit_unknown_cap_op(&cap, field, &ops, &[], field_span, true);
+                    return Ty::Error;
+                }
+                self.emit_unknown_cap_op(&cap, field, &[], &[], field_span, true);
+                Ty::Error
             }
             Ty::Error | Ty::Never => Ty::Error,
             other => {
@@ -3172,6 +3296,7 @@ impl<'a> Checker<'a> {
         } = &callee.kind
         {
             if let Some(sig) = self.fn_sigs.get(def_id).cloned() {
+                self.record_call_edge(*def_id);
                 self.require_capabilities(&sig.needs, call_span);
                 let g_vars: Vec<Ty> = (0..sig.num_generics)
                     .map(|i| {
@@ -3580,15 +3705,44 @@ impl<'a> Checker<'a> {
                 Some(ty)
             }
             BuiltinSym::FnDot => {
-                let _a = args.first().map(|a| self.check_expr(&a.value, None));
-                let _b = args.get(1).map(|a| self.check_expr(&a.value, None));
+                if args.len() != 2 {
+                    self.diagnostics.push(
+                        Diagnostic::error("dot expects two floating-point vectors")
+                            .with_code("E0309")
+                            .with_primary(span, "incorrect argument count"),
+                    );
+                    return Some(Ty::Error);
+                }
+                let a = self.check_expr(&args[0].value, None);
+                let b = self.check_expr(&args[1].value, Some(&a));
+                if !matches!(self.tctx.resolve(&a), Ty::Vec(VecElem::F32, _) | Ty::Error)
+                    || !self.tctx.unify(&a, &b)
+                {
+                    self.diagnostics.push(
+                        Diagnostic::error("dot expects matching floating-point vectors")
+                            .with_code("E0301")
+                            .with_primary(span, "expected two vec2, vec3 or vec4 values"),
+                    );
+                }
                 Some(Ty::Float(FloatTy::F32))
             }
             BuiltinSym::FnCross => {
-                for a in args {
-                    let _ = self.check_expr(&a.value, None);
+                if args.len() != 2 {
+                    self.diagnostics.push(
+                        Diagnostic::error("cross expects two vec3 operands")
+                            .with_code("E0309")
+                            .with_primary(span, "incorrect argument count"),
+                    );
+                    return Some(Ty::Error);
                 }
-                Some(Ty::Vec(VecElem::F32, 3))
+                let vec3 = Ty::Vec(VecElem::F32, 3);
+                for a in args {
+                    let got = self.check_expr(&a.value, Some(&vec3));
+                    if !self.tctx.unify(&got, &vec3) {
+                        self.type_mismatch(a.span, &vec3, &got);
+                    }
+                }
+                Some(vec3)
             }
             BuiltinSym::FnSimulate => {
                 let w_ty = args
@@ -3758,51 +3912,9 @@ impl<'a> Checker<'a> {
             }
         }
 
-        // Capability calls: `Clock.delta_secs()`, `Input.held(.Space)`, `Gpu.draw_instanced(...)`, `Gpu.Null`, etc.
+        // Capability calls: `Clock.delta_secs()`, `Input.held(.Space)`, `Gpu.draw_instanced(...)`, etc.
         if let Ty::Capability(cap_name) = &resolved {
-            if cap_name == "Gpu" && matches!(method, "workgroup_barrier" | "storage_barrier") {
-                if self.current_gpu_stage != Some(slime_hir::GpuStage::Compute) {
-                    self.diagnostics.push(
-                        Diagnostic::error(format!(
-                            "`Gpu.{method}()` is only legal inside `@gpu(compute)` functions"
-                        ))
-                        .with_code("E0331")
-                        .with_primary(call_span, "barrier outside compute shader"),
-                    );
-                }
-                if !args.is_empty() {
-                    self.diagnostics.push(
-                        Diagnostic::error(format!("`Gpu.{method}()` takes no arguments"))
-                            .with_code("E0309")
-                            .with_primary(call_span, "expected 0 arguments"),
-                    );
-                }
-                return Ty::Unit;
-            }
-            let is_provider_ctor =
-                matches!(method, "Fixed" | "Scripted" | "Virtual" | "Seeded" | "Memory" | "Mock");
-            if !is_provider_ctor {
-                self.require_capabilities(std::slice::from_ref(cap_name), call_span);
-            }
-            for a in args {
-                let _ = self.check_expr(&a.value, None);
-            }
-            return match (cap_name.as_str(), method) {
-                ("Clock", "delta_secs") => Ty::Float(FloatTy::F32),
-                ("Input", "pressed" | "held" | "released") => Ty::Bool,
-                ("Gpu", "draw_instanced" | "dispatch") => Ty::Unit,
-                _ if is_provider_ctor => Ty::Capability(cap_name.clone()),
-                _ => {
-                    if let Some(cdef) = self.hir.capabilities.get(cap_name) {
-                        if let Some(&oid) = cdef.ops.get(method) {
-                            if let Some(sig) = self.fn_sigs.get(&oid) {
-                                return sig.ret.clone();
-                            }
-                        }
-                    }
-                    Ty::Unit
-                }
-            };
+            return self.check_capability_call(cap_name, method, args, call_span);
         }
 
         // Static associated calls on TypeRef (`Arena.new(...)`, `table.<Particle>.with_capacity(...)`, `Tape.generate(...)`, `mat4.identity()`).
@@ -3890,6 +4002,7 @@ impl<'a> Checker<'a> {
                         self.resolve_type_param_trait_method(tp_idx, &tp_name, m, method_span, args)
                     {
                         if let Some(sig) = self.fn_sigs.get(&mid).cloned() {
+                            self.record_call_edge(mid);
                             self.require_capabilities(&sig.needs, call_span);
                             let tp_ty = Ty::TypeParam(tp_idx, tp_name);
                             let sig = subst_trait_self_sig(&sig, trait_id, &tp_ty);
@@ -3953,6 +4066,7 @@ impl<'a> Checker<'a> {
                     };
                     if let Some(mid) = resolved_mid {
                         if let Some(sig) = self.fn_sigs.get(&mid).cloned() {
+                            self.record_call_edge(mid);
                             self.require_capabilities(&sig.needs, call_span);
                             let g_vars: Vec<Ty> = (0..sig.num_generics)
                                 .map(|i| {
@@ -3992,6 +4106,7 @@ impl<'a> Checker<'a> {
                 self.resolve_type_param_trait_method(tp_idx, tp_name, method, method_span, args)
             {
                 if let Some(sig) = self.fn_sigs.get(&mid).cloned() {
+                    self.record_call_edge(mid);
                     if sig.params.first().is_some_and(|p| p.1 == ParamMode::Mut) {
                         self.mut_access_exprs.insert(base.id);
                         self.check_receiver_mut_exclusivity(base, args, call_span);
@@ -4049,6 +4164,7 @@ impl<'a> Checker<'a> {
             };
             if let Some(mid) = resolved_mid {
                 if let Some(sig) = self.fn_sigs.get(&mid).cloned() {
+                    self.record_call_edge(mid);
                     if sig.params.first().is_some_and(|p| p.1 == ParamMode::Mut) {
                         self.check_receiver_mut_exclusivity(base, args, call_span);
                         if let Some(root) = self.place_root_local(base) {
@@ -4287,7 +4403,7 @@ impl<'a> Checker<'a> {
             // Vector methods
             (Ty::Vec(VecElem::F32, _), "len" | "len_sq") => Some(Ty::Float(FloatTy::F32)),
             (Ty::Vec(el, n), "normalize") => Some(Ty::Vec(*el, *n)),
-            (Ty::Vec(_, _), "dot") => {
+            (Ty::Vec(VecElem::F32, _), "dot") => {
                 for a in args {
                     let _ = self.check_expr(&a.value, Some(recv));
                 }
@@ -4548,6 +4664,7 @@ impl<'a> Checker<'a> {
         let before_moved = self.moved_locals.clone();
         let mut merged_moved: Option<HashMap<LocalId, Span>> = None;
         for arm in arms {
+            let saved_scope = self.in_scope_names.len();
             self.moved_locals = before_moved.clone();
             self.bind_pattern(&arm.pattern, &sc_resolved);
             let depth = self.split_owners.len();
@@ -4582,6 +4699,7 @@ impl<'a> Checker<'a> {
                 }
             }
             let bty = self.check_expr(&arm.body, Some(&out_ty));
+            self.in_scope_names.truncate(saved_scope);
             self.split_owners.truncate(depth);
             if bty != Ty::Never {
                 let arm_moved = self.moved_locals.clone();
@@ -4639,6 +4757,7 @@ impl<'a> Checker<'a> {
                 pushed_mut_iter = true;
             }
         }
+        let saved_scope = self.in_scope_names.len();
         match (&iter_res, binders.len()) {
             (Ty::Table(elem), 2) => {
                 self.bind_pattern(&binders[0].1, &Ty::Id(elem.clone()));
@@ -4745,6 +4864,7 @@ impl<'a> Checker<'a> {
         self.loops.push(None);
         let _ = self.check_block(body, Some(&Ty::Unit));
         self.loops.pop();
+        self.in_scope_names.truncate(saved_scope);
         if pushed_mut_iter {
             let _ = self.active_mut_iters.pop();
         }
@@ -4762,6 +4882,7 @@ impl<'a> Checker<'a> {
             Ty::Fn { params, ret, needs } => Some((params, *ret, needs)),
             _ => None,
         });
+        let saved_scope = self.in_scope_names.len();
         let mut param_tys = Vec::new();
         for (i, (mode, pat, ann)) in params.iter().enumerate() {
             let pty = if let Some(t) = ann {
@@ -4782,6 +4903,7 @@ impl<'a> Checker<'a> {
         let outer_loops = std::mem::take(&mut self.loops);
         let body_ty = self.check_expr(body, exp_ret.as_ref());
         self.loops = outer_loops;
+        self.in_scope_names.truncate(saved_scope);
         let ret_ty = if let Some(ref er) = exp_ret {
             let _ = self.tctx.unify_coerce(&body_ty, er);
             er.clone()
@@ -4849,6 +4971,7 @@ impl<'a> Checker<'a> {
                     }
                     if let Some(local) = field.shorthand_local {
                         self.local_types.insert(local, ty.clone());
+                        self.push_scope_local(local);
                     }
                     if let Some(inner) = &field.pattern {
                         self.bind_pattern(inner, ty);
@@ -4867,6 +4990,7 @@ impl<'a> Checker<'a> {
                 local, subpattern, ..
             } => {
                 self.local_types.insert(*local, resolved.clone());
+                self.push_scope_local(*local);
                 if let Some(sub) = subpattern {
                     self.bind_pattern(sub, &resolved);
                     // The outer binding owns the whole value. A second move
@@ -4963,6 +5087,273 @@ impl<'a> Checker<'a> {
     // Exclusivity, Mutable Iteration, Move, and Capability Helpers
     // -------------------------------------------------------------------------
 
+    fn push_scope_local(&mut self, local: LocalId) {
+        if let Some(name) = self.hir.local(local).map(|l| l.name.as_str()) {
+            if name != "_" {
+                self.in_scope_names.push(name.to_owned());
+            }
+        }
+    }
+
+    fn warn_v04_interpolation_braces(&mut self, literal: &str, span: Span) {
+        for ident in find_interpolation_idents(literal) {
+            let in_scope = self.in_scope_names.iter().any(|n| n == ident)
+                || self.hir.consts.values().any(|c| c.name == ident);
+            if in_scope {
+                self.diagnostics.push(
+                    Diagnostic::warning(format!(
+                        "string literal contains `{{{ident}}}` matching in-scope binding `{ident}`; in edition 0.5 this will interpolate"
+                    ))
+                    .with_code("W0101")
+                    .with_primary(span, "literal braces match an in-scope binding")
+                    .with_help(format!(
+                        "escape literal braces as `{{{{{ident}}}}}` to preserve literal output in edition 0.5"
+                    )),
+                );
+            }
+        }
+    }
+
+    fn record_call_edge(&mut self, callee: DefId) {
+        if let Some(caller) = self.current_fn_id {
+            self.fn_direct_callees.entry(caller).or_default().push(callee);
+        } else if self.in_test {
+            self.current_test_callees.push(callee);
+        }
+    }
+
+    fn record_unavailable_cap_call(&mut self, cap: &str, span: Span) {
+        if is_cap_runtime_active(cap) {
+            return;
+        }
+        if let Some(fid) = self.current_fn_id {
+            self.fn_direct_unavailable_caps
+                .entry(fid)
+                .or_default()
+                .push((cap.to_owned(), span));
+        }
+    }
+
+    fn emit_unavailable_cap_provider(&mut self, cap: &str, span: Span, detail: Option<String>) {
+        let msg = detail.unwrap_or_else(|| {
+            format!("no runtime provider for capability `{cap}` is available on this target yet")
+        });
+        let help = if builtin_cap_spec(cap).is_some() {
+            format!(
+                "library functions may declare `uses {{ {cap} }}`; host and deterministic providers for `{cap}` land in v0.5 T11"
+            )
+        } else {
+            format!(
+                "library functions may declare `uses {{ {cap} }}`; runtime binding of user-defined capabilities lands in v0.5 T11"
+            )
+        };
+        self.diagnostics.push(
+            Diagnostic::error(msg)
+                .with_code("E0315")
+                .with_primary(span, format!("unavailable capability `{cap}`"))
+                .with_help(help),
+        );
+    }
+
+    fn check_entry_point_caps(&mut self, caps: &[String], span: Span) {
+        for cap in caps {
+            if !is_cap_runtime_active(cap) {
+                self.emit_unavailable_cap_provider(cap, span, None);
+            }
+        }
+    }
+
+    fn check_capability_call(
+        &mut self,
+        cap_name: &str,
+        method: &str,
+        args: &[HirCallArg],
+        call_span: Span,
+    ) -> Ty {
+        if let Some(cdef) = self.hir.capabilities.get(cap_name) {
+            if let Some(&oid) = cdef.ops.get(method) {
+                self.require_capabilities(&[cap_name.to_owned()], call_span);
+                self.record_unavailable_cap_call(cap_name, call_span);
+                let Some(sig) = self.fn_sigs.get(&oid).cloned() else {
+                    for a in args {
+                        let _ = self.check_expr(&a.value, None);
+                    }
+                    return Ty::Error;
+                };
+                if args.len() != sig.params.len() {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "`{cap_name}.{method}` expects {} argument(s), found {}",
+                            sig.params.len(),
+                            args.len()
+                        ))
+                        .with_code("E0309")
+                        .with_primary(call_span, "incorrect argument count"),
+                    );
+                }
+                for (i, a) in args.iter().enumerate() {
+                    let expected = sig.params.get(i).map(|(_, _, ty, _, _)| ty);
+                    let got = self.check_expr(&a.value, expected);
+                    if let Some(exp) = expected {
+                        if !self.tctx.unify_coerce(&got, exp) {
+                            self.type_mismatch(a.span, exp, &got);
+                        }
+                    }
+                }
+                return sig.ret;
+            }
+            let mut ops: Vec<&str> = cdef.ops.keys().map(String::as_str).collect();
+            ops.sort_unstable();
+            for a in args {
+                let _ = self.check_expr(&a.value, None);
+            }
+            self.emit_unknown_cap_op(cap_name, method, &ops, &[], call_span, false);
+            return Ty::Error;
+        }
+
+        let Some(spec) = builtin_cap_spec(cap_name) else {
+            for a in args {
+                let _ = self.check_expr(&a.value, None);
+            }
+            self.emit_unknown_cap_op(cap_name, method, &[], &[], call_span, false);
+            return Ty::Error;
+        };
+
+        if cap_name == "Gpu" && matches!(method, "workgroup_barrier" | "storage_barrier") {
+            if self.current_gpu_stage != Some(slime_hir::GpuStage::Compute) {
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "`Gpu.{method}()` is only legal inside `@gpu(compute)` functions"
+                    ))
+                    .with_code("E0331")
+                    .with_primary(call_span, "barrier outside compute shader"),
+                );
+            }
+            if !args.is_empty() {
+                self.diagnostics.push(
+                    Diagnostic::error(format!("`Gpu.{method}()` takes no arguments"))
+                        .with_code("E0309")
+                        .with_primary(call_span, "expected 0 arguments"),
+                );
+            }
+            return Ty::Unit;
+        }
+
+        if spec.provider_ctors.contains(&method) {
+            for a in args {
+                let _ = self.check_expr(&a.value, None);
+            }
+            return Ty::Capability(cap_name.to_owned());
+        }
+
+        if !spec.methods.contains(&method) {
+            for a in args {
+                let _ = self.check_expr(&a.value, None);
+            }
+            self.emit_unknown_cap_op(
+                cap_name,
+                method,
+                spec.methods,
+                spec.provider_ctors,
+                call_span,
+                false,
+            );
+            return Ty::Error;
+        }
+
+        self.require_capabilities(&[cap_name.to_owned()], call_span);
+        self.record_unavailable_cap_call(cap_name, call_span);
+        let expected_arity = match (cap_name, method) {
+            ("Clock", "delta_secs") => Some(0),
+            ("Input", "pressed" | "held" | "released") => Some(1),
+            _ => None,
+        };
+        if let Some(arity) = expected_arity {
+            if args.len() != arity {
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "`{cap_name}.{method}` expects {arity} argument(s), found {}",
+                        args.len()
+                    ))
+                    .with_code("E0309")
+                    .with_primary(call_span, "incorrect argument count"),
+                );
+            }
+        }
+        for a in args {
+            let _ = self.check_expr(&a.value, None);
+        }
+        match (cap_name, method) {
+            ("Clock", "delta_secs") => Ty::Float(FloatTy::F32),
+            ("Input", "pressed" | "held" | "released") => Ty::Bool,
+            ("Gpu", "draw_instanced" | "dispatch") => Ty::Unit,
+            _ => Ty::Error,
+        }
+    }
+
+    fn emit_unknown_cap_op(
+        &mut self,
+        cap_name: &str,
+        member: &str,
+        methods: &[&str],
+        providers: &[&str],
+        span: Span,
+        is_field: bool,
+    ) {
+        let mut msg = if is_field {
+            format!("unknown provider `{member}` on capability `{cap_name}`")
+        } else if methods.is_empty() && builtin_cap_spec(cap_name).is_some() {
+            format!(
+                "unknown operation `{member}` on capability `{cap_name}` (no built-in operations are defined yet; planned for v0.5 T11)"
+            )
+        } else {
+            format!("unknown operation `{member}` on capability `{cap_name}`")
+        };
+        if !methods.is_empty() {
+            msg.push_str(&format!("; valid operations: {}", methods.join(", ")));
+        } else if !providers.is_empty() {
+            msg.push_str(&format!("; valid providers: {}", providers.join(", ")));
+        }
+
+        let primary_label = if is_field {
+            "unknown capability provider"
+        } else {
+            "unknown capability operation"
+        };
+        let candidates = if is_field {
+            if providers.is_empty() { methods } else { providers }
+        } else if methods.is_empty() {
+            providers
+        } else {
+            methods
+        };
+        let help = if let Some((best, dist)) = nearest_match(member, candidates) {
+            let max_len = member.chars().count().max(best.chars().count());
+            let prefix = if dist <= 3 || dist * 2 <= max_len {
+                format!("did you mean `{cap_name}.{best}`?")
+            } else {
+                format!("nearest valid member: `{cap_name}.{best}`")
+            };
+            if !methods.is_empty() && !providers.is_empty() {
+                format!(
+                    "{prefix} (operations: {}; providers: {})",
+                    methods.join(", "),
+                    providers.join(", ")
+                )
+            } else {
+                prefix
+            }
+        } else {
+            format!("declare `capability {cap_name} {{ fn {member}(...) }}` for custom operations")
+        };
+        self.diagnostics.push(
+            Diagnostic::error(msg)
+                .with_code("E0310")
+                .with_primary(span, primary_label)
+                .with_help(help),
+        );
+    }
+
     fn require_capabilities(&mut self, required: &[String], span: Span) {
         for cap in required {
             if !self.active_caps.contains(cap) {
@@ -4979,6 +5370,8 @@ impl<'a> Checker<'a> {
                             "add `uses {{ {cap} }}` to the enclosing function or wrap the call in `with {{ ... }} {{ ... }}`"
                         )),
                 );
+            } else if self.in_entry_point && !is_cap_runtime_active(cap) {
+                self.emit_unavailable_cap_provider(cap, span, None);
             }
         }
     }
@@ -6559,6 +6952,65 @@ impl<'a> Checker<'a> {
         )
     }
 
+    fn check_entry_point_cap_reachability(&mut self) {
+        if self.fn_direct_unavailable_caps.is_empty() {
+            return;
+        }
+        let mut main_roots: Vec<(String, DefId, Vec<DefId>)> = self
+            .hir
+            .fns
+            .iter()
+            .filter(|(_, f)| f.name == "main")
+            .map(|(&id, f)| {
+                let callees = self.fn_direct_callees.get(&id).cloned().unwrap_or_default();
+                (f.name.clone(), id, callees)
+            })
+            .collect();
+        main_roots.sort_by_key(|(_, id, _)| id.0);
+        let test_roots = std::mem::take(&mut self.test_roots);
+        let fn_direct_unavailable = std::mem::take(&mut self.fn_direct_unavailable_caps);
+        let fn_direct_callees = std::mem::take(&mut self.fn_direct_callees);
+
+        let mut report = |root_label: &str, root_fn: Option<DefId>, start_callees: &[DefId]| {
+            let mut visited = HashSet::new();
+            let mut reported = HashSet::new();
+            if let Some(id) = root_fn {
+                visited.insert(id);
+            }
+            let mut stack: Vec<DefId> = start_callees.to_vec();
+            while let Some(fid) = stack.pop() {
+                if !visited.insert(fid) {
+                    continue;
+                }
+                if let Some(caps) = fn_direct_unavailable.get(&fid) {
+                    let callee_name = self.hir.fns.get(&fid).map_or("?", |f| f.name.as_str());
+                    for (cap, cap_span) in caps {
+                        if reported.insert(cap.clone()) {
+                            self.emit_unavailable_cap_provider(
+                                cap,
+                                *cap_span,
+                                Some(format!(
+                                    "no runtime provider for capability `{cap}` is available on this target yet (`{root_label}` reaches `{callee_name}`)"
+                                )),
+                            );
+                        }
+                    }
+                }
+                if let Some(next) = fn_direct_callees.get(&fid) {
+                    stack.extend(next.iter().copied());
+                }
+            }
+        };
+
+        for (name, id, callees) in &main_roots {
+            report(name, Some(*id), callees);
+        }
+        for (name, callees) in &test_roots {
+            let label = format!("test \"{name}\"");
+            report(&label, None, callees);
+        }
+    }
+
     fn check_gpu_print_reachability(&mut self) {
         let gpu_roots: Vec<DefId> = self
             .hir
@@ -6951,6 +7403,145 @@ fn check_swizzle(el: VecElem, dim: u8, s: &str) -> Option<Ty> {
     } else {
         Some(Ty::Vec(el, s.len() as u8))
     }
+}
+
+struct BuiltinCapSpec {
+    name: &'static str,
+    methods: &'static [&'static str],
+    provider_ctors: &'static [&'static str],
+    provider_values: &'static [&'static str],
+    runtime_active: bool,
+}
+
+const BUILTIN_CAP_SPECS: &[BuiltinCapSpec] = &[
+    BuiltinCapSpec {
+        name: "Gpu",
+        methods: &["draw_instanced", "dispatch", "workgroup_barrier", "storage_barrier"],
+        provider_ctors: &[],
+        provider_values: &["Null", "Headless"],
+        runtime_active: true,
+    },
+    BuiltinCapSpec {
+        name: "Clock",
+        methods: &["delta_secs"],
+        provider_ctors: &["Fixed"],
+        provider_values: &[],
+        runtime_active: false,
+    },
+    BuiltinCapSpec {
+        name: "Input",
+        methods: &["pressed", "held", "released"],
+        provider_ctors: &["Scripted"],
+        provider_values: &[],
+        runtime_active: false,
+    },
+    BuiltinCapSpec {
+        name: "Window",
+        methods: &[],
+        provider_ctors: &["Virtual"],
+        provider_values: &[],
+        runtime_active: false,
+    },
+    BuiltinCapSpec {
+        name: "Audio",
+        methods: &[],
+        provider_ctors: &[],
+        provider_values: &["Capture"],
+        runtime_active: false,
+    },
+    BuiltinCapSpec {
+        name: "Fs",
+        methods: &[],
+        provider_ctors: &["Memory"],
+        provider_values: &["Memory"],
+        runtime_active: false,
+    },
+    BuiltinCapSpec {
+        name: "Net",
+        methods: &[],
+        provider_ctors: &["Mock"],
+        provider_values: &["Mock"],
+        runtime_active: false,
+    },
+    BuiltinCapSpec {
+        name: "Random",
+        methods: &[],
+        provider_ctors: &["Seeded"],
+        provider_values: &[],
+        runtime_active: false,
+    },
+];
+
+fn builtin_cap_spec(name: &str) -> Option<&'static BuiltinCapSpec> {
+    BUILTIN_CAP_SPECS.iter().find(|s| s.name == name)
+}
+
+fn is_cap_runtime_active(name: &str) -> bool {
+    builtin_cap_spec(name).is_some_and(|spec| spec.runtime_active)
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b_chars: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
+    let mut curr = vec![0usize; b_chars.len() + 1];
+    for (i, ca) in a.chars().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b_chars.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b_chars.len()]
+}
+
+fn nearest_match<'a>(target: &str, candidates: &[&'a str]) -> Option<(&'a str, usize)> {
+    candidates
+        .iter()
+        .copied()
+        .map(|cand| (cand, edit_distance(target, cand)))
+        .min_by_key(|&(_, dist)| dist)
+}
+
+fn find_interpolation_idents(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            if bytes.get(i + 1) == Some(&b'{') {
+                i += 2;
+                continue;
+            }
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() && bytes[j] != b'}' && bytes[j] != b'{' {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'}') && j > start {
+                let inner = &s[start..j];
+                if is_ident_str(inner) && !out.contains(&inner) {
+                    out.push(inner);
+                }
+                i = j + 1;
+                continue;
+            }
+        } else if bytes[i] == b'}' && bytes.get(i + 1) == Some(&b'}') {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn is_ident_str(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 fn extract_provider_cap(expr: &HirExpr) -> Option<String> {

@@ -28,10 +28,19 @@ pub struct ParseResult {
     pub diagnostics: DiagnosticBag,
 }
 
-/// Parses a Slime source file into a typed AST with error recovery.
+/// Parses a Slime source file into a typed AST using [`Edition::V04`] rules.
 ///
 /// Guarantees zero panics on arbitrary or malformed UTF-8 input.
 pub fn parse(file: FileId, source: &str) -> ParseResult {
+    parse_with_edition(file, source, crate::Edition::V04)
+}
+
+/// Parses a Slime source file into a typed AST under the given language [`crate::Edition`].
+///
+/// Guarantees zero panics on arbitrary or malformed UTF-8 input.
+pub fn parse_with_edition(file: FileId, source: &str, edition: crate::Edition) -> ParseResult {
+    // Edition currently gates checker diagnostics (e.g. W0101); T08 will branch interpolation here.
+    let _ = edition;
     parse_from(file, source, 0)
 }
 
@@ -291,12 +300,29 @@ impl<'a> Parser<'a> {
         docs
     }
 
+    /// True when a newline-leading `.` begins a primary enum shorthand (`.Variant`)
+    /// rather than postfix field or method chaining on the previous line.
+    fn is_newline_enum_shorthand(&self) -> bool {
+        self.cur_has_newline()
+            && self.check(&TokenKind::Dot)
+            && matches!(
+                self.peek_at(1).map(|t| &t.kind),
+                Some(TokenKind::Ident(name))
+                    if name.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+            )
+    }
+
+    #[inline]
+    fn is_dot_continuation(&self) -> bool {
+        self.check(&TokenKind::Dot) && !self.is_newline_enum_shorthand()
+    }
+
     #[inline]
     fn at_stmt_terminator(&self) -> bool {
         matches!(self.cur_kind(), TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof)
             || (self.cur_has_newline()
                 && self.last_ended_stmt
-                && !self.cur_kind().is_continuation())
+                && (!self.cur_kind().is_continuation() || self.is_newline_enum_shorthand()))
     }
 
     fn eat_term(&mut self) {
@@ -1903,7 +1929,7 @@ impl<'a> Parser<'a> {
             if self.delim_depth == 0
                 && self.cur_has_newline()
                 && self.last_ended_stmt
-                && !self.check(&TokenKind::Dot)
+                && !self.is_dot_continuation()
             {
                 break;
             }
@@ -2820,7 +2846,7 @@ impl<'a> Parser<'a> {
                 && self.cur_has_newline()
                 && self.last_ended_stmt
                 && (self.looks_like_match_arm_pattern_on_new_line()
-                    || !self.check(&TokenKind::Dot))
+                    || !self.is_dot_continuation())
             {
                 break;
             }

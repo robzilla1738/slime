@@ -29,4 +29,5 @@ pub use lower::{
 };
 
 pub use scopes::ModuleScopes;
+pub use slime_syntax::Edition;
 pub use std_imports::{check_unresolved_imports, resolve_std_module};
