@@ -57,7 +57,7 @@ test "wrapping add commutes" (forall a: i32, b: i32) {
 - `invariant_transition(initial, cfg, step, transition_ok) -> ExploreResult`: verifies `(state, action, next)` transitions including self-loops and revisits.
 - `linearizable(initial_ref, ops, max_states, ref_step) -> LinearizeResult`: memoized Wing-Gong linearization checker for bounded concurrent histories (`ops.len() <= 64`). Check `truncated` to distinguish budget exhaustion from a proven counterexample.
 
-`std/verify.slime` is embedded in `slime-wasm`'s virtual filesystem (`use std.verify.{...}`); standalone CLI builds include `std/verify.slime` directly in the package:
+Embedded `std.*` modules (including `std.verify`) resolve via standalone `use std.<mod>.*` or `use std.<mod>.{...}` across CLI, package, and `slime-wasm` builds with embedded `test` blocks stripped (unknown imports fail with `E0211`):
 
 ```text
 let cfg = ExploreConfig { action_count: 1u32, max_depth: 8u32, max_states: 32u32 }

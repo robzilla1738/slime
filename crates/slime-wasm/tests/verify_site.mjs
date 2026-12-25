@@ -149,10 +149,16 @@ try {
   await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
   await cdp.send("Page.navigate", { url: baseUrl });
 
-  // Wait for engine load and initial execution
+  // Wait for engine load and initial execution (Hello Slime showcase)
   await waitFor(cdp, `document.getElementById("status-pill")?.textContent?.startsWith("OK")`, 15000, "initial OK check");
   const initVal = await evalJs(cdp, `document.querySelector(".value-display")?.textContent`);
   assert.equal(initVal, "42", `Expected 42 output, got ${initVal}`);
+  const initStdout = await evalJs(cdp, `document.querySelector(".stdout-block")?.textContent`);
+  assert.equal(
+    initStdout,
+    "Hello, Slime!\nfirst person: alice\nage = 31\nscore with bonus = 42\n",
+    `Unexpected initial stdout: ${JSON.stringify(initStdout)}`
+  );
 
   // Toolbar uniform height check
   const heights = await evalJs(cdp, `
@@ -169,13 +175,23 @@ try {
     attrCount: document.querySelectorAll("#code-highlight .tok-attr").length,
     commentCount: document.querySelectorAll("#code-highlight .tok-comment").length,
     typeCount: document.querySelectorAll("#code-highlight .tok-type").length,
+    builtinCount: document.querySelectorAll("#code-highlight .tok-builtin").length,
     highlightMatches: document.getElementById("code-highlight").textContent === (document.getElementById("code-input").value.endsWith("\\n") ? document.getElementById("code-input").value + "\\n" : document.getElementById("code-input").value),
   })`);
   assert.equal(chromeMeta.version, "v0.4.0", `Unexpected version badge: ${chromeMeta.version}`);
   assert.ok(chromeMeta.links.length >= 4, `Expected GitHub/Spec/SKILL.md links, got ${JSON.stringify(chromeMeta.links)}`);
-  assert.ok(chromeMeta.kwCount > 0 && chromeMeta.attrCount > 0 && chromeMeta.commentCount > 0 && chromeMeta.typeCount > 0, `Missing highlight tokens: ${JSON.stringify(chromeMeta)}`);
+  assert.ok(chromeMeta.kwCount > 0 && chromeMeta.builtinCount > 0 && chromeMeta.commentCount > 0 && chromeMeta.typeCount > 0, `Missing highlight tokens: ${JSON.stringify(chromeMeta)}`);
   assert.equal(chromeMeta.highlightMatches, true, "Syntax highlight text drifted from textarea value");
   await saveShot(cdp, "01-desktop-dark-output.png");
+
+  // Switch to Ownership & E0404 example, verify @no_alloc attr token, trigger E0404 live, and toggle light mode screenshot
+  await evalJs(cdp, `{
+    const s = document.getElementById("example-select");
+    s.value = "ownership";
+    s.dispatchEvent(new Event("change"));
+  }`);
+  await waitFor(cdp, `document.getElementById("status-pill")?.textContent?.startsWith("OK") && document.querySelector(".value-display")?.textContent === "42" && !document.getElementById("btn-excl-toggle").hidden`, 10000, "ownership example");
+  assert.ok(await evalJs(cdp, `document.querySelectorAll("#code-highlight .tok-attr").length > 0`), "Expected @no_alloc attr token");
 
   // Trigger E0404 live and switch to light mode screenshot
   await evalJs(cdp, `document.getElementById("btn-excl-toggle").click()`);

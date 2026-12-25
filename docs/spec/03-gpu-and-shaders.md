@@ -81,7 +81,7 @@ fn tiled_scale(
 ## 2. Static `@gpu` Subset Validation
 
 Before Naga lowering, `slime-mir` and `slime-gpu` enforce:
-1. **Purity & `@no_alloc`:** Empty `needs { }` (`E_GPU_EFFECT`), zero allocations (`E_ALLOC_IN_NO_ALLOC`), no `extern "c"` calls.
+1. **Purity & `@no_alloc`:** Empty `needs { }` (`E_GPU_EFFECT`), zero allocations (`E_ALLOC_IN_NO_ALLOC`), no `print`/`println` (direct or transitive, including via inherent, associated, or trait impl methods; `E_GPU_EFFECT`), and no `extern "c"` calls.
 2. **DAG call graph:** Direct or mutual recursion is forbidden (`E_GPU_RECURSION`).
 3. **Legal types (`E_GPU_ILLEGAL_TYPE` / `E0510`):** `bool`, `i32`, `u32`, `f32`, `vec2/3/4*`, `mat2/3/4`, `[T; N]`, legal `@copy` structs, `@storage` slices/`gpu_buf<T>`/`gpu_columns<T>`, and opaque handles (`texture2d<f32>`, `texturecube<f32>`, `depth_texture2d`, `sampler`, `comparison_sampler`) restricted to `@binding(group, slot)` parameters (`E0330`). Rejects `String`, `Vec`, `Map`, `Set`, `table`, `columns`, `usize`/`isize`, `i64`/`u64`/`f64`, closures, and non-POD enums.
 4. **Stage interfaces:** Vertex `@location(n)` outputs must match fragment `@location(n)` inputs. Fragment-only ops (`discard`, `dpdx`/`dpdy`/`fwidth`, implicit-derivative `sample`) are rejected in vertex/compute stages and helpers reachable from them.

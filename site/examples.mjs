@@ -1,5 +1,64 @@
 export const EXAMPLES = [
   {
+    id: "hello_slime",
+    label: "Hello Slime (v0.4)",
+    entry: "main",
+    defaultTab: "output",
+    summary: "First-class println, generic trait method calls, non-Copy Vec<T> place indexing, text-keyed Map<String, i32>, and closure variables.",
+    source: `//! Welcome to Slime v0.4 — zero-GC, lifetime-free systems language.
+//! Exercises println, generic trait methods, non-Copy Vec<T> place indexing,
+//! text-keyed Map<String, i32> with zero-alloc str lookup, and closure vars.
+
+trait Greet {
+    fn score(self) -> i32
+}
+
+struct Person {
+    name: String,
+    age: i32,
+}
+
+impl Greet for Person {
+    fn score(self) -> i32 {
+        self.age + self.name.len().to_i32()
+    }
+}
+
+fn measure<T: Greet>(item: T) -> i32 {
+    item.score()
+}
+
+pub fn main() -> i32 {
+    println("Hello, Slime!")
+
+    let mut people: Vec<Person> = Vec.new()
+    people.push(Person { name: String.from("alice"), age: 30 })
+    people.push(Person { name: String.from("bob"), age: 25 })
+    people[0usize].age = 31
+    print("first person: ")
+    println(people[0usize].name)
+    print("age = ")
+    println(people[0usize].age)
+
+    let mut scores: Map<String, i32> = Map.new()
+    scores.insert(String.from("alice"), measure(people[0usize]))
+    let bonus = 6
+    let apply_bonus = |x: i32| x + bonus
+    let total = match scores.get("alice") {
+        .Some(v) => apply_bonus(v),
+        .None => 0,
+    }
+    print("score with bonus = ")
+    println(total)
+    total
+}
+
+test "hello slime exercises daily-driver features" {
+    assert main() == 42
+}
+`,
+  },
+  {
     id: "ownership",
     label: "Ownership & E0404",
     entry: "main",

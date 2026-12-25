@@ -18,9 +18,13 @@ Slime achieves compile-time memory safety with **zero garbage collection**, **ze
 | `mut x: T` | `f(mut x)` | Scoped, exclusive mutable inout view (`mut` required at call site, `E0406`) |
 | `take x: T` | `f(take x)` or rvalue | Transfers ownership into callee (copies if `T: Copy`) |
 
-Method receivers follow `self`, `mut self` (no `mut` before the dot), and `take self`. Borrowed views and borrowing closures cannot escape their call frame via return values or struct fields (`E_BORROW_ESCAPE`).
+Method receivers follow `self`, `mut self` (no `mut` before the dot), and `take self`. Built-in `print`/`println` borrow `String` without consuming it. Borrowed views and borrowing closures cannot escape their call frame via return values or struct fields (`E_BORROW_ESCAPE` / `E0409`).
 
-### 1.3 Deterministic RAII & Recursive Heap Containers
+### 1.3 Non-`Copy` `Vec<T>` Place Indexing
+- Non-`Copy` `Vec<T>` elements may be indexed in place to read `Copy` fields (`v[i].age`, `v[i].meta.score`), borrow fields or elements (`v[i].name.len()`, `v[i].name.as_str()`, `v[i].name == "alice"`, `println(v[i].name)`, `greet(v[i])`), and mutate in place (`v[i].age = 31`, `v[i].name = String.from("bob")`, `v[i].children.push(...)`), with deterministic `BOUNDS` traps on out-of-range indices.
+- Moving out a whole non-`Copy` element (`let p = v[i]`, `take v[i]`), moving a non-`Copy` field (`let s = v[i].name`), or calling `v.get(i)` still fails with `E0401`. Escaping views (`let s = v[i].name.as_str()`) fail with `E0409`.
+
+### 1.4 Deterministic RAII & Recursive Heap Containers
 - MIR inserts destructors in reverse declaration order at scope exit, early `return`/`?`, `break`/`continue`, or overwrite. Field initializers evaluate in written order; a failing `?` drops only initialized owners.
 - **Recursive heap-backed types (`Vec<Node<T>>`, `table<Node<T>>`, `columns<Node<T>>`, `Map<K, Node<T>>`):** Cycles routed through heap indirection have finite element stride and emit exact multi-level recursive drop glue across all backends. Direct unboxed value cycles fail with `E0408`.
 
@@ -34,6 +38,7 @@ At every program point, an exclusive mutable access (`mut`) cannot overlap any o
 3. **Range loans (`E_ALIAS_CONFLICT`):** Shared (`v[..]`) and exclusive (`mut a[1usize..3usize]`) windows borrow backing storage; sibling loans must be provably disjoint when either is exclusive. Loop-carried dynamic bounds (`BoundVal::Local(k)`) invalidate when reassigned or defined inside a CFG cycle.
 4. **No structural mutation during iteration (`E0403`):** Calling `remove`, `insert`, `push`, or `clear` inside `for ... in` is rejected; use `retain_mut`.
 5. **Scoped mutable local captures:** Non-escaping callbacks (`retain_mut`, `for_each_pair_mut`, `sort_by`, and higher-order `fn(...)` parameters) exclusively borrow outer `let mut` scalars and aggregates under the Law of Exclusivity (`E0404` on conflicting concurrent access; `E0409` if a split/view escapes). `sort_by` requires `Copy` elements (`E0401` otherwise).
+6. **First-class closure variables:** Closures may be bound to locals (`let f = |x| ...; f(5)`), aliased, nested, and passed to HOFs. Non-capturing closure variables satisfy `fn(...)` parameter and return types directly. Capturing closure variables lower to zero-allocation concrete env locals: `Copy` immutable captures snapshot at creation, non-`Copy` immutable captures borrow, and `mut` captures take an exclusive borrow with NLL lifetimes (`E0404` while live; outer local usable again after the closure's last use; two overlapping live `mut`-capturing closures fail with `E_ALIAS_CONFLICT`; escaping captures fail with `E0409`).
 
 ---
 
@@ -200,8 +205,8 @@ pub fn bad(early: bool) -> Result<i64, i32> {
 
 ## 6. Deterministic `Map`/`Set`, `@no_alloc` & Trap Codes
 
-- **`Map<K, V>` and `Set<T>`** preserve insertion order with a fixed platform-independent hash (identical iteration and snapshots across native and `wasm32`). `remove` preserves order; `swap_remove` is O(1) unordered.
-- **Transitive `@no_alloc`:** verifies the full call graph for zero heap allocation (`E_ALLOC_IN_NO_ALLOC`) and no unverified indirect calls (`E_INDIRECT_IN_NO_ALLOC`). Mandatory on all `@gpu` functions and `web-worklet`/`clap` real-time entry points. Trace failures with `slime query <file> explain-allocation --fn <NAME>`.
+- **`Map<K, V>` and `Set<T>`** preserve insertion order with a fixed platform-independent hash (identical iteration and snapshots across native and `wasm32`). Text keys (`Map<String, V>` for both `Copy` and non-`Copy` `V`, `Map<str, V>`, `Set<String>`, `Set<str>`) hash and compare UTF-8 bytes deterministically and accept zero-alloc `str` lookups (`m.get("alice")`, `m.contains_key("alice")`, `m.remove("alice")`), with RAII drops on overwrite, `remove`, `clear`, rehash, and scope exit. `Map<String, NonCopy>.get(...)` rejects moving out owned values (`E0401`). `remove` preserves order; `swap_remove` is O(1) unordered.
+- **Transitive `@no_alloc`:** verifies the full call graph for zero heap allocation (`E_ALLOC_IN_NO_ALLOC`, including `print`/`println`) and no unverified indirect calls (`E_INDIRECT_IN_NO_ALLOC`). Mandatory on all `@gpu` functions and `web-worklet`/`clap` real-time entry points. Trace failures with `slime query <file> explain-allocation --fn <NAME>`.
 
 ```slime,compile_fail(E_ALLOC_IN_NO_ALLOC)
 @no_alloc

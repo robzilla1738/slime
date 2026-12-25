@@ -12,7 +12,7 @@ Slime compiles one locked `.slime` package into sub-megabyte standalone apps and
 | Drop-in TypeScript + WASM library | **`< 50,000 B`** gzipped | `.wasm` + `.d.ts` + zero-dep `.mjs` loader |
 | Standalone native or WebGPU/WASM app | **`< 1,000,000 B`** raw | Strictly decimal (`1 MB = 1,000,000 B`, distinct from `1,024 KiB`) |
 
-Key mechanisms: whole-program MIR reachability shaking (removing unused functions, capabilities, stdlib, `forall`, `std.verify`, and `@world`/`Tape` code), freestanding LLVM `wasm-ld` + bundled musl math bitcode (bit-identical SHA-256 `.wasm` across Linux x86-64 and macOS ARM64 with `--release --locked --offline`), static effect monomorphization, numeric trap codes (`0..=17`), and `--release` rejection of dev-only `Replay.*` calls (`E_RELEASE_DEV_CAP`).
+Key mechanisms: whole-program MIR reachability shaking (removing unused functions, capabilities, stdlib, `forall`, `std.verify`, `@world`/`Tape`, and unused `print`/`println` helpers/imports), freestanding LLVM `wasm-ld` + bundled musl math bitcode (bit-identical SHA-256 `.wasm` across Linux x86-64 and macOS ARM64 with `--release --locked --offline`), static effect monomorphization, numeric trap codes (`0..=17`), and `--release` rejection of dev-only `Replay.*` calls (`E_RELEASE_DEV_CAP`). When used, `print`/`println` emit minimal POSIX `write(1, ...)` stack formatting on native or optional `env.__slime_print_str(ptr, len)` on `wasm32` (wired via `slime_host.mjs` `onPrint` / stdout / line-buffered `console.log`).
 
 ---
 
@@ -95,7 +95,7 @@ slime check <file|pkg> [--locked] [--offline] [--json]
 slime upgrade-diff <path> [--baseline OLD.wasm] [--json]
 slime upgrade-diff OLD NEW [--consumer DIR]... [--repin] [--json]
 slime fmt <file> [--check]
-slime run <file> [--fn F] [--arg T:V] [--backend vm|jit|native] [--jit-verify] [--json]
+slime run <file> [--fn F] [--arg T:V] [--backend vm|jit|native] [--jit-verify] [--json]  # --json splits "stdout" and "result"
 slime test <file|pkg> [--filter PAT] [--backend vm|jit] [--jit-verify]
            [--gpu-oracle] [--fuzz-cases N] [--seed S] [--locked] [--offline] [--json]
 slime build <file|pkg> [--target native|web|web-worklet|clap|c|swift|rust|windows-x86_64-msvc]

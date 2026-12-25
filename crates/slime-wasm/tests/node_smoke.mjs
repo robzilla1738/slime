@@ -248,6 +248,53 @@ assert.ok(computeShader.wgsl.includes("workgroupBarrier()"), computeShader.wgsl)
 assert.ok(computeShader.msl.includes("threadgroup"), computeShader.msl);
 assert.ok(computeShader.hlsl.includes("groupshared"), computeShader.hlsl);
 
+// 13. Daily-driver showcase: print/println, generic trait method call, non-Copy Vec<T> place indexing,
+//     text-keyed Map<String, i32> zero-alloc str lookup, and first-class closure variable.
+const dailyDriver = `
+trait Greet {
+    fn score(self) -> i32
+}
+
+struct Person {
+    name: String,
+    age: i32,
+}
+
+impl Greet for Person {
+    fn score(self) -> i32 {
+        self.age + self.name.len().to_i32()
+    }
+}
+
+fn measure<T: Greet>(item: T) -> i32 {
+    item.score()
+}
+
+pub fn main() -> i32 {
+    println("Hello, Slime!")
+    let mut people: Vec<Person> = Vec.new()
+    people.push(Person { name: String.from("alice"), age: 30 })
+    people[0usize].age = 31
+    print("name=")
+    println(people[0usize].name)
+    let mut scores: Map<String, i32> = Map.new()
+    scores.insert(String.from("alice"), measure(people[0usize]))
+    let bonus = 6
+    let apply_bonus = |x: i32| x + bonus
+    let total = match scores.get("alice") {
+        .Some(v) => apply_bonus(v),
+        .None => 0,
+    }
+    println(total)
+    total
+}
+`;
+const ddRun = engine.run(dailyDriver, "main", 500_000);
+assert.equal(ddRun.ok, true, JSON.stringify(ddRun));
+assert.equal(ddRun.value, "42");
+assert.equal(ddRun.stdout, "Hello, Slime!\nname=alice\n42\n");
+assert.deepEqual(ddRun.diagnostics, []);
+
 console.log(
-  `PASS slime_wasm.wasm (${sizeInfo.raw_bytes} B raw / ${sizeInfo.gzip_bytes} B gz-9): all 12 engine checks passed.`
+  `PASS slime_wasm.wasm (${sizeInfo.raw_bytes} B raw / ${sizeInfo.gzip_bytes} B gz-9): all 13 engine checks passed.`
 );

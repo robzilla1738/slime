@@ -11,8 +11,8 @@ Opt-in deterministic replay (`@world`, `Tape<I>`, `Run<W, I>`) and property/mode
 ## 1. Six Interlocking Design Pillars
 
 1. **Zero-GC Value Memory, `columns<T>`, `table<T>`, and Opt-In `@linear`**
-   - Single ownership, move-by-default heap types (`String`, `Vec<T>`, `Map<K, V>`, `Set<T>`, `table<T>`, `columns<T>`), opt-in `@copy` POD types, call-site `mut`/`take` modes, and the static **Law of Exclusivity**.
-   - Deterministic MIR RAII drops—including recursive heap-backed containers (`Vec<Rec<T>>`)—with **zero `'a` lifetimes**.
+   - Single ownership, move-by-default heap types (`String`, `Vec<T>`, `Map<K, V>`, `Set<T>`, `table<T>`, `columns<T>`), opt-in `@copy` POD types, call-site `mut`/`take` modes, non-`Copy` `Vec<T>` place indexing (`v[i].field`), text-keyed `Map`/`Set`, first-class closure variables, and the static **Law of Exclusivity**.
+   - Deterministic MIR RAII drops—including recursive heap-backed containers (`Vec<Rec<T>>`)—with **zero `'a` lifetimes**, plus monomorphized generic trait method calls (`T: Trait`) and zero-overhead built-in `print`/`println`.
    - Handle-free dense SoA **`columns<T>`** with disjoint `cols.project(...)` views sits alongside generational **`table<T>`** (`Id<T>`). Opt-in **`@linear`** types prevent silent scope-exit drops on critical handles (`E_LINEAR_UNCONSUMED`).
 
 2. **Explicit Unified CPU + GPU Compute (`@gpu` via Naga 24)**

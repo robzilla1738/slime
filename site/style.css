@@ -28,6 +28,7 @@
   --tok-kw: #b8f35d;
   --tok-attr: #e7b44b;
   --tok-type: #5ec2db;
+  --tok-builtin: #c4a7f5;
   --tok-str: #86e0aa;
   --tok-num: #f0b37e;
   --tok-op: #9fb0bc;
@@ -57,6 +58,7 @@
   --tok-kw: #3d6106;
   --tok-attr: #8a5600;
   --tok-type: #0f5c7a;
+  --tok-builtin: #6440a8;
   --tok-str: #17663b;
   --tok-num: #91430f;
   --tok-op: #4f5d66;
@@ -449,6 +451,7 @@ button, input, select, textarea {
 .tok-kw { color: var(--tok-kw); }
 .tok-attr { color: var(--tok-attr); }
 .tok-type { color: var(--tok-type); }
+.tok-builtin { color: var(--tok-builtin); }
 .tok-str { color: var(--tok-str); }
 .tok-num { color: var(--tok-num); }
 .tok-op { color: var(--tok-op); }
@@ -655,6 +658,16 @@ button, input, select, textarea {
   overflow: auto;
   white-space: pre;
   color: var(--ink);
+}
+
+.stdout-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.stdout-block {
+  max-height: 220px;
 }
 
 /* Diagnostics */

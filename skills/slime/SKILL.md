@@ -1,6 +1,6 @@
 ---
 name: slime
-description: Write, inspect, test, verify, debug, and package Slime (.slime) v0.4 code using compiler-verified syntax, Law of Exclusivity, columns<T>/table<T>, const generics, @linear handles, forall property tests, std.verify, @no_alloc, @gpu workgroup/exclusivity, and Engine Cartridge build targets.
+description: Write, inspect, test, verify, debug, and package Slime (.slime) v0.4 code using compiler-verified syntax, print/println, generic trait methods, Law of Exclusivity, non-Copy Vec indexing, text-keyed Map/Set, first-class closures, columns<T>/table<T>, const generics, @linear handles, forall property tests, std.verify, @no_alloc, @gpu workgroup/exclusivity, and Engine Cartridge build targets.
 ---
 
 # Slime Agent Guide (v0.4)
@@ -15,7 +15,9 @@ Every `slime` code block below is compiled, executed, or checked for its exact d
 - **Optional semicolons** at newlines. Keep binary operators at the end of the previous line; method chains may start with `.`.
 - **34 keywords:** `assert break capability const continue else enum extern false fn for if impl in let loop match mod mut needs provide pub return self Self struct take test trait true type use where while`.
 - **No** `'a` lifetimes, `unsafe`, `null`, `nil`, `fails`, `try`, `catch`, `throw`, `class`, `extends`, or `as`.
-- **Numeric defaults & casts:** unsuffixed ints default to `i32` (`i8 i16 i32 i64 isize u8 u16 u32 u64 usize`); unsuffixed floats default to `f32` (`f32`/`f64`). No implicit widening/narrowing — use `.to_i32()`, `.to_u32()`, `.to_f32()`, `u8.try_from(x)`.
+- **Numeric defaults & casts:** unsuffixed ints default to `i32` (`i8 i16 i32 i64 isize u8 u16 u32 u64 usize`); unsuffixed floats default to `f32` (`f32`/`f64`). No implicit widening/narrowing — use `.to_i32()`, `.to_u32()`, `.to_f32()`, `u8.try_from(x)`. IEEE-754 bitcasts use `.to_bits()`, `f32.from_bits(u32)`, and `f64.from_bits(u64)`.
+- **Built-in console output:** `print(x)`, `println(x)`, and zero-arg `println()` support `str`, `String` (borrowed, non-consuming), `bool`, all signed/unsigned ints, `f32`, and `f64` (`E0302` otherwise; `E0309` on bad arity/labels). Rejected in `@no_alloc` (`E_ALLOC_IN_NO_ALLOC`) and `@gpu` (direct/transitive, including via methods, `E_GPU_EFFECT`). Zero runtime/import overhead when unused.
+- **Standalone stdlib imports:** `use std.<mod>.*` / `use std.<mod>.{...}` resolves embedded `std/` modules across CLI, package, and `slime-wasm` builds (embedded `test` blocks are stripped). Unresolved `use` declarations emit `E0211`.
 - **Checked arithmetic everywhere** (debug and release trap with `OVERFLOW = 1` / `DIV_ZERO = 2`). Use `.wrapping_add`, `.saturating_sub`, or `.checked_mul` explicitly.
 - **Explicit generic calls** use `.<T>`: `columns.<Particle>.with_capacity(16u32)`.
 - **Parameter passing modes:** `x: T` (read view), `mut x: T` (caller writes `f(mut x)` or `E0406`), `take x: T` (move ownership).
@@ -168,11 +170,14 @@ test "table handles and pair_mut" {
 }
 ```
 
-## 4. Const Generics `[T; N]`, Recursive Containers & Scoped `mut` Captures
+## 4. Const Generics, Generic Traits, Non-`Copy` `Vec`, Text Maps & Closure Variables
 
 - **Const integer generics:** parameterize structs/functions by `const N: usize` for fixed inline `[T; N]` buffers (literals or forwarded `const N`; no type-level arithmetic).
+- **Generic trait method calls:** inside bounded functions, structs, or `impl` blocks (`fn f<T: Trait>(x: T)`, multi-bounds `T: A + B`, `where` clauses, supertraits), call instance methods `x.method(...)` (`self`, `mut self`, `take self`) and associated functions `T.assoc(...)` with `Self -> T` substitution across chained calls. Missing impls fail with `E0318` (naming the type and trait), ambiguous bounds with `E0317`, and missing methods with `E0310`.
 - **Recursive heap containers:** cycles passing through heap indirection (`Vec<Node<T>>`, `table<Node<T>>`, `columns<Node<T>>`, `Map<K, Node<T>>`) have finite stride and emit full multi-level RAII drop glue. Direct recursive value cycles fail with `E0408`.
-- **Traversing non-`Copy` `Vec<T>` elements:** indexing (`v[i]`) and `.get(i)` reject non-`Copy` elements with `E0401`. Use `v.retain_mut(|mut item| ...)` to inspect or mutate in place, or drain with `v.pop()`, `v.remove(i)`, or `v.swap_remove(i)`.
+- **Non-`Copy` `Vec<T>` place indexing:** `v[i].field`, `v[i].field = ...`, `v[i].name.len()`, `println(v[i].name)`, borrowed calls (`greet(v[i])`), and `v[i].children.push(...)` work in place with deterministic `BOUNDS` traps. Whole-element moves (`let p = v[i]`, `take v[i]`), non-`Copy` field moves (`let s = v[i].name`), and `.get(i)` still fail with `E0401`; escaping views (`let s = v[i].name.as_str()`) fail with `E0409`. Use `v.retain_mut(...)`, `pop()`, `remove(i)`, or `swap_remove(i)` to filter or drain owned items.
+- **Text-keyed `Map`/`Set`:** `Map<String, V>` (both `Copy` and non-`Copy` `V`), `Map<str, V>`, `Set<String>`, and `Set<str>` use deterministic UTF-8 byte hashing/equality with zero-alloc `str` lookups (`m.get("alice")`, `m.contains_key("alice")`, `m.remove("alice")`) and full RAII drop glue on overwrite/remove/clear/rehash/exit. `Map<String, NonCopy>.get(...)` fails with `E0401`.
+- **First-class closure variables:** `let f = |x| ...; f(5)` works for non-capturing closures (usable as `fn(...)` values, aliases, args, and return values) and zero-alloc capturing closures (`Copy` snapshots, non-`Copy` borrows, exclusive `mut` borrows, nested closures, `retain_mut`/`sort_by`). NLL exclusivity rejects conflicting outer reads/writes while a `mut`-capturing closure variable stays live (`E0404`; overlapping live `mut` closures fail with `E_ALIAS_CONFLICT`), and outer locals remain usable after the closure's last use. Escaping captures fail with `E0409`.
 - **Scoped mutable local captures:** non-escaping callbacks (`retain_mut`, `for_each_pair_mut`, `sort_by`) exclusively borrow outer `let mut` scalars and aggregates under the Law of Exclusivity. `sort_by` requires `Copy` elements (`E0401` otherwise).
 
 ```slime,run
@@ -217,6 +222,50 @@ test "const generics, recursive Vec, and scoped mut captures" {
         a < b
     })
     assert arr[0usize] == 1 && arr[3usize] == 9 && comps > 0u32
+}
+```
+
+Generic trait methods, `println`, non-`Copy` `Vec<T>` place indexing, text-keyed `Map<String, V>` with zero-alloc `str` lookup, and first-class closure variables:
+
+```slime,run
+trait Scored {
+    fn score(self) -> i32
+}
+
+struct Person {
+    name: String,
+    age: i32,
+}
+
+impl Scored for Person {
+    fn score(self) -> i32 { self.age + self.name.len().to_i32() }
+}
+
+fn measure<T: Scored>(item: T) -> i32 {
+    item.score()
+}
+
+test "daily-driver print, traits, Vec place index, text Map, and closure vars" {
+    let mut people: Vec<Person> = Vec.new()
+    people.push(Person { name: String.from("alice"), age: 30 })
+    people[0usize].age = 31
+    println(people[0usize].name)
+
+    let mut scores: Map<String, i32> = Map.new()
+    scores.insert(String.from("alice"), measure(people[0usize]))
+
+    let mut hits = 0
+    let bump = |d: i32| { hits += d; hits }
+    let a = bump(2)
+    let b = bump(4)
+    assert a == 2 && b == 6 && hits == 6
+
+    let add_hits = |x: i32| x + hits
+    let total = match scores.get("alice") {
+        .Some(v) => add_hits(v),
+        .None => 0,
+    }
+    assert total == 42 && people[0usize].age == 31
 }
 ```
 
@@ -305,7 +354,7 @@ test "xor is self-inverse" (forall x: u32, mask: u32) {
 }
 ```
 
-`std.verify` API (embedded in `slime-wasm`/Playground VFS as `use std.verify.{...}`; for standalone `slime` CLI runs, include `std/verify.slime` in your package — concatenating the file directly also runs its embedded `test` blocks):
+`std.verify` API (`use std.verify.{...}` resolves automatically in standalone `slime` CLI, package builds, and `slime-wasm`/Playground VFS with embedded `test` blocks stripped; unknown imports fail with `E0211`):
 
 ```text
 use std.verify.{
@@ -329,7 +378,7 @@ let lin = linearizable(0u64, ops, 1024u32, ref_step)            // check lin.tru
 
 `@no_alloc` proves zero heap allocations across the entire transitive call graph.
 - Allowed: `try_push`, `try_insert`, `retain_mut`, `pair_mut`, `for_each_pair_mut`, fixed arrays, stack values.
-- Rejected: `new`, `with_capacity`, `reserve`, `push`, `insert`, `into_table`, growing `Vec`/`String`/`Map` (`E_ALLOC_IN_NO_ALLOC`), and unverified indirect calls (`E_INDIRECT_IN_NO_ALLOC`).
+- Rejected: `print`/`println`, `new`, `with_capacity`, `reserve`, `push`, `insert`, `into_table`, growing `Vec`/`String`/`Map` (`E_ALLOC_IN_NO_ALLOC`), and unverified indirect calls (`E_INDIRECT_IN_NO_ALLOC`).
 - Trace the shortest allocation chain with `slime query <file> explain-allocation --fn <NAME>`.
 
 ```slime,compile_fail(E_ALLOC_IN_NO_ALLOC)
@@ -346,7 +395,7 @@ pub fn bad(mut cols: columns<Sample>) {
 
 ## 8. Unified CPU + GPU Shaders (`@gpu`, `@workgroup_var`, Exclusivity & Oracle)
 
-`@gpu(vertex|fragment|compute)` functions are pure, `@no_alloc`, non-recursive (`E_GPU_RECURSION`), with empty `needs { }` (`E_GPU_EFFECT`). Naga lowers them to WGSL, SPIR-V, MSL, and HLSL.
+`@gpu(vertex|fragment|compute)` functions are pure, `@no_alloc`, non-recursive (`E_GPU_RECURSION`), with empty `needs { }` (`E_GPU_EFFECT`) and no `print`/`println` (direct or transitive, including via method calls, `E_GPU_EFFECT`). Naga lowers them to WGSL, SPIR-V, MSL, and HLSL.
 - Legal types: `bool`, `i32`, `u32`, `f32`, `vec2/3/4*`, `mat2/3/4`, `[T; N]`, legal `@copy` structs, `@storage(read|read_write)` slices or `gpu_buf<T>`/`gpu_columns<T>`, and `@binding(group, slot)` textures/samplers.
 - `@uniform` uses `std140`; `@storage` uses `std430`. Inspect with `slime inspect layout <file> --type <T>` and `slime inspect draw <file>`.
 - **Workgroup memory & barriers:** declare `@workgroup_var var tile: [T; N]` and call `Gpu.workgroup_barrier()`. Barriers inside divergent control flow fail with `E_GPU_DIVERGENT_BARRIER`.
@@ -446,7 +495,7 @@ fn bad_dispatch(buf: gpu_buf<f32>) needs { Gpu } {
 
 ## 9. Standard Library (`std/`)
 
-Run `slime explain std.<module>` for exact signatures:
+Run `slime explain std.<module>` for exact signatures; import with `use std.<module>.*` or `use std.<module>.{...}` (embedded `test` blocks are stripped; unknown imports emit `E0211`):
 - `std.math`: pure `@no_alloc` GPU-compatible math (`lerp`, `clamp01`, `smoothstep`, `mat4_ortho`, PRNG).
 - `std.io`: freestanding `@no_alloc` byte cursors, total comparisons, checked parse/format into `[u8]`.
 - `std.collections`: `RingQueue16`, `MinHeap16`, `insertion_sort_stable`, `Deque<T>` (`try_push_*`).

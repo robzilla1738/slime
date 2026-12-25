@@ -175,12 +175,13 @@ const SLIME_KEYWORDS = new Set([
   "type", "use", "where", "while",
 ]);
 const SLIME_TYPES = new Set([
-  "Self", "Option", "Result", "Vec", "Some", "None", "Ok", "Err", "String",
+  "Self", "Option", "Result", "Vec", "Map", "Set", "Some", "None", "Ok", "Err", "String",
   "bool", "char", "str", "i8", "i16", "i32", "i64", "i128", "isize",
   "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64",
   "vec2", "vec3", "vec4", "vec2i", "vec3i", "vec4i", "vec2u", "vec3u", "vec4u",
-  "mat3", "mat4", "table", "columns", "gpu_buf", "gpu_columns",
+  "mat2", "mat3", "mat4", "table", "columns", "gpu_buf", "gpu_columns",
 ]);
+const SLIME_BUILTINS = new Set(["print", "println"]);
 const MULTI_OPS = [
   "..=", "<<=", ">>=", "..", "->", "=>", "==", "!=", "<=", ">=",
   "&&", "||", "<<", ">>", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
@@ -319,6 +320,12 @@ function highlightSlime(source) {
       const word = source.slice(start, i);
       if (SLIME_KEYWORDS.has(word)) emit("tok-kw", start, i);
       else if (word === "true" || word === "false") emit("tok-num", start, i);
+      else if (SLIME_BUILTINS.has(word)) {
+        let j = i;
+        while (source[j] === " ") j++;
+        if (source[j] === "(") emit("tok-builtin", start, i);
+        else out += escapeHtml(word);
+      }
       else if (SLIME_TYPES.has(word) || (word[0] >= "A" && word[0] <= "Z" && /[a-z]/.test(word))) emit("tok-type", start, i);
       else out += escapeHtml(word);
       continue;
@@ -698,6 +705,14 @@ function playWaveform(samples) {
   showToast("Playing VM-rendered PCM buffer");
 }
 
+function appendStdoutBlock(parent, stdout) {
+  if (!stdout) return;
+  const wrap = el("div", "stdout-wrap");
+  wrap.append(el("span", "stat-label", "stdout"));
+  wrap.append(el("pre", "code-block stdout-block", stdout));
+  parent.append(wrap);
+}
+
 function renderOutputPanel() {
   const panel = panels.output;
   panel.replaceChildren();
@@ -711,9 +726,7 @@ function renderOutputPanel() {
     head.append(el("h3", "card-title", `VM Trap: ${lastRun.trap.code}`));
     head.append(el("span", "status-pill status-err", "Trapped"));
     card.append(head, el("p", "diag-msg", lastRun.trap.message));
-    if (lastRun.stdout) {
-      card.append(el("pre", "code-block", lastRun.stdout));
-    }
+    appendStdoutBlock(card, lastRun.stdout);
     if (lastRun.trap.line) {
       const locBtn = el("button", "btn btn-sm", `Jump to line ${lastRun.trap.line}`);
       locBtn.addEventListener("click", () => jumpToLineCol(lastRun.trap.line, lastRun.trap.col || 1));
@@ -735,9 +748,7 @@ function renderOutputPanel() {
   head.append(el("h3", "card-title", `${lastRun.entry}() -> ${lastRun.value_type}`));
   head.append(el("span", "status-pill status-ok", `${lastRun.elapsedMs} ms`));
   card.append(head, el("p", "value-display", lastRun.value));
-  if (lastRun.stdout) {
-    card.append(el("pre", "code-block", lastRun.stdout));
-  }
+  appendStdoutBlock(card, lastRun.stdout);
 
   const pct = Math.min(100, (lastRun.steps / lastRun.max_steps) * 100);
   const fuel = el("div", "fuel-track");
