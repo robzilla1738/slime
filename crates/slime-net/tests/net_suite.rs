@@ -10,8 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use slime_net::hpack::{decode_int, encode_int, huffman_decode, huffman_encode};
-use slime_net::http2::{H2Event, H2FrameHeader, MAX_ALLOWED_FRAME_SIZE};
-use slime_net::rpc::{LoopbackRpcTransport, RpcHandler};
+use slime_net::http2::{H2Event, H2FrameHeader, MAX_ALLOWED_FRAME_SIZE, MAX_HEADER_BLOCK_BYTES};
+use slime_net::rpc::{LoopbackRpcTransport, RpcHandler, RpcTransport};
 use slime_net::{
     base64_encode, decode_chunked, encode_chunked, sha1, sha256_hex, ws_accept_key, H2Connection,
     H2ErrorCode, H2Frame, H2FrameType, H2StreamState, HpackDecoder, HpackEncoder, HpackError,
@@ -123,6 +123,29 @@ fn http1_bounds_chunked_linear_reply_and_pool() {
         Http1Request::parse(dup_cl, &cfg, None),
         Err(Http1Error::Malformed(_))
     ));
+    let plus_cl = b"POST / HTTP/1.1\r\nContent-Length: +5\r\n\r\nhello";
+    assert!(matches!(
+        Http1Request::parse(plus_cl, &cfg, None),
+        Err(Http1Error::Malformed("invalid Content-Length"))
+    ));
+    assert_eq!(
+        decode_chunked(b"+5\r\nhello\r\n0\r\n\r\n", 64),
+        Err(Http1Error::Malformed("invalid hex chunk size"))
+    );
+    // Http1Response::parse parity guards (header name, duplicate CL, TE+CL, unsupported TE, '+').
+    for bad_resp in [
+        &b"HTTP/1.1 200 OK\r\nBad Name: 1\r\n\r\n"[..],
+        &b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab"[..],
+        &b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"[..],
+        &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n"[..],
+        &b"HTTP/1.1 200 OK\r\nContent-Length: +1\r\n\r\na"[..],
+    ] {
+        assert!(
+            matches!(Http1Response::parse(bad_resp, &cfg), Err(Http1Error::Malformed(_))),
+            "expected malformed response for {:?}",
+            String::from_utf8_lossy(bad_resp)
+        );
+    }
     let expired = Http1Config {
         deadline: Duration::from_nanos(1),
         ..cfg
@@ -499,8 +522,39 @@ fn h2spec_conformance_suite() {
     );
     checks += 1;
 
+    // 25. Unbounded CONTINUATION bomb rejected at 64 KiB + send_data rejected on HalfClosedLocal/Closed.
+    let mut bomb_srv = H2Connection::new(true);
+    bomb_srv.consume_preface(CLIENT_PREFACE).expect("pref");
+    bomb_srv
+        .receive_frame(H2Frame::headers(1, vec![0x82; 16_384], false, false))
+        .expect("hdr open");
+    let mut hit_cap = false;
+    for _ in 0..((MAX_HEADER_BLOCK_BYTES / 16_384) + 2) {
+        match bomb_srv.receive_frame(H2Frame::continuation(1, vec![0x82; 16_384], false)) {
+            Err(e) if e.code == H2ErrorCode::FrameSizeError => {
+                hit_cap = true;
+                break;
+            }
+            Ok(_) => {}
+            Err(e) => panic!("unexpected CONTINUATION error: {e}"),
+        }
+    }
+    assert!(hit_cap);
+    let mut closed_cli = H2Connection::new(false);
+    closed_cli
+        .send_headers(1, &[(":method", "GET")], true, true)
+        .expect("end stream");
+    assert_eq!(
+        closed_cli
+            .send_data(1, b"late".to_vec(), false)
+            .expect_err("send_data after END_STREAM")
+            .code,
+        H2ErrorCode::StreamClosed
+    );
+    checks += 1;
+
     println!("H2SPEC_CONFORMANCE: {checks}/{checks} PASS");
-    assert!(checks >= 24);
+    assert!(checks >= 25);
 }
 
 #[test]
@@ -679,11 +733,31 @@ fn autobahn_ws_conformance_suite() {
     assert_eq!(WsReassembler::new(64).push_frame(f).expect("msg"), Some(WsMessage::Close(None, String::new())));
     checks += 1;
 
-    // 20. Max message backpressure enforced on single frame and fragmented reassembly.
+    // 20. Max message backpressure enforced on single frame and fragmented reassembly (including direct push_frame).
     let tiny_cfg = WsConfig::server(16);
     let too_big = WsFrame { fin: true, opcode: WsOpcode::Binary, payload: vec![0; 17] }.encode(Some([0; 4]));
     assert_eq!(WsFrame::decode(&too_big, &tiny_cfg), Err(WsError::MessageTooBig));
     let mut tiny_r = WsReassembler::new(16);
+    assert_eq!(
+        tiny_r.push_frame(WsFrame { fin: true, opcode: WsOpcode::Binary, payload: vec![1; 17] }),
+        Err(WsError::MessageTooBig)
+    );
+    assert_eq!(
+        tiny_r.push_frame(WsFrame { fin: false, opcode: WsOpcode::Text, payload: vec![b'a'; 17] }),
+        Err(WsError::MessageTooBig)
+    );
+    assert_eq!(
+        tiny_r.push_frame(WsFrame { fin: true, opcode: WsOpcode::Close, payload: vec![0x03] }),
+        Err(WsError::Protocol("1-byte close payload is illegal"))
+    );
+    assert_eq!(
+        tiny_r.push_frame(WsFrame { fin: true, opcode: WsOpcode::Close, payload: 1006u16.to_be_bytes().to_vec() }),
+        Err(WsError::InvalidCloseCode(1006))
+    );
+    assert_eq!(
+        tiny_r.push_frame(WsFrame { fin: true, opcode: WsOpcode::Ping, payload: vec![0; 126] }),
+        Err(WsError::Protocol("control frame payload exceeds 125 bytes"))
+    );
     assert!(tiny_r.push_frame(WsFrame { fin: false, opcode: WsOpcode::Binary, payload: vec![1; 10] }).expect("p1").is_none());
     assert_eq!(
         tiny_r.push_frame(WsFrame { fin: true, opcode: WsOpcode::Continuation, payload: vec![2; 7] }),
@@ -887,9 +961,32 @@ fn order_service_39_scenarios() {
         auth_token: auth.clone(),
         payload: b"ORD-3".to_vec(),
     };
-    let h1_resp = srv.dispatch_http1(&get_env.to_http1_bytes(), &http_cfg);
+    let h1_resp = srv.dispatch_http1(&get_env.to_http1_bytes().expect("h1 req"), &http_cfg);
     assert_eq!(h1_resp.status, 200);
     assert_eq!(RpcResponse::decode_binary(&h1_resp.body).expect("h1 body").result.expect("ok"), r3); passed += 1;
+    // Security regressions: CRLF/space injection, mismatched request_id, non-final base64 padding.
+    let mut crlf_env = get_env.clone();
+    crlf_env.method = "bad\r\nX-Injected: 1".into();
+    assert_eq!(crlf_env.to_http1_bytes(), Err(RpcError::BadFrame("invalid HTTP/1.1 RPC method token")));
+    struct WrongIdTransport(IfaceDigest);
+    impl RpcTransport for WrongIdTransport {
+        fn round_trip(&mut self, _: &[u8]) -> Result<Vec<u8>, RpcError> {
+            Ok(RpcResponse { request_id: 999, server_digest: self.0, result: Ok(vec![]) }.encode_binary())
+        }
+    }
+    let mut bad_id_cli = RpcClient::new(digest_v1, WrongIdTransport(digest_v1));
+    assert_eq!(
+        bad_id_cli.call("OrderService.get", b"ORD-1".to_vec(), None, auth.clone()),
+        Err(RpcError::BadFrame("RPC response request_id mismatch"))
+    );
+    let bad_b64_json = format!(
+        "{{\"id\":1,\"iface\":\"{}\",\"method\":\"OrderService.get\",\"idempotency_key\":null,\"auth_token\":null,\"payload\":\"Zg==Zg==\"}}",
+        digest_v1.to_hex()
+    );
+    assert_eq!(
+        RpcEnvelope::decode_json(&bad_b64_json),
+        Err(RpcError::BadFrame("invalid base64 JSON payload"))
+    );
     let h1_bad = srv.dispatch_http1(b"GARBAGE\r\n\r\n", &http_cfg);
     assert_eq!(h1_bad.status, 400); passed += 1;
     assert_eq!(

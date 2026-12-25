@@ -330,6 +330,9 @@ impl WsReassembler {
 
     /// Feed one decoded frame into the reassembler, returning a complete message when ready.
     pub fn push_frame(&mut self, frame: WsFrame) -> Result<Option<WsMessage>, WsError> {
+        if frame.opcode.is_control() && frame.payload.len() > 125 {
+            return Err(WsError::Protocol("control frame payload exceeds 125 bytes"));
+        }
         match frame.opcode {
             WsOpcode::Ping => Ok(Some(WsMessage::Ping(frame.payload))),
             WsOpcode::Pong => Ok(Some(WsMessage::Pong(frame.payload))),
@@ -337,7 +340,13 @@ impl WsReassembler {
                 if frame.payload.is_empty() {
                     return Ok(Some(WsMessage::Close(None, String::new())));
                 }
+                if frame.payload.len() == 1 {
+                    return Err(WsError::Protocol("1-byte close payload is illegal"));
+                }
                 let code = u16::from_be_bytes([frame.payload[0], frame.payload[1]]);
+                if !WsCloseCode::is_valid_wire(code) {
+                    return Err(WsError::InvalidCloseCode(code));
+                }
                 let reason = std::str::from_utf8(&frame.payload[2..])
                     .map_err(|_| WsError::InvalidUtf8)?
                     .to_string();
@@ -368,6 +377,9 @@ impl WsReassembler {
             kind @ (WsOpcode::Text | WsOpcode::Binary) => {
                 if self.pending_kind.is_some() {
                     return Err(WsError::Protocol("new data frame before FIN"));
+                }
+                if frame.payload.len() > self.max_message_bytes {
+                    return Err(WsError::MessageTooBig);
                 }
                 if frame.fin {
                     return finish_data_message(kind, frame.payload).map(Some);

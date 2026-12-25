@@ -132,14 +132,13 @@ impl<'a> Http1Request<'a> {
             let (name, raw_val) = line
                 .split_once(':')
                 .ok_or(Http1Error::Malformed("header missing ':'"))?;
-            if name.is_empty() || name.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+            if !is_valid_header_name(name) {
                 return Err(Http1Error::Malformed("invalid header name"));
             }
             let val = raw_val.trim();
             if name.eq_ignore_ascii_case("content-length") {
-                let parsed = val
-                    .parse::<usize>()
-                    .map_err(|_| Http1Error::Malformed("invalid Content-Length"))?;
+                let parsed = parse_strict_decimal(val)
+                    .ok_or(Http1Error::Malformed("invalid Content-Length"))?;
                 if content_length.is_some_and(|prev| prev != parsed) {
                     return Err(Http1Error::Malformed("conflicting Content-Length"));
                 }
@@ -282,19 +281,33 @@ impl Http1Response {
                 return Err(Http1Error::HeaderLimit);
             }
             let (k, v) = line.split_once(':').ok_or(Http1Error::Malformed("header missing ':'"))?;
+            if !is_valid_header_name(k) {
+                return Err(Http1Error::Malformed("invalid header name"));
+            }
             let val = v.trim();
             if k.eq_ignore_ascii_case("content-length") {
-                let n = val.parse::<usize>().map_err(|_| Http1Error::Malformed("bad Content-Length"))?;
+                let n = parse_strict_decimal(val)
+                    .ok_or(Http1Error::Malformed("bad Content-Length"))?;
+                if content_length.is_some_and(|prev| prev != n) {
+                    return Err(Http1Error::Malformed("conflicting Content-Length"));
+                }
                 if n > cfg.max_body_bytes {
                     return Err(Http1Error::BodyLimit);
                 }
                 content_length = Some(n);
-            } else if k.eq_ignore_ascii_case("transfer-encoding") && val.eq_ignore_ascii_case("chunked") {
-                chunked = true;
+            } else if k.eq_ignore_ascii_case("transfer-encoding") {
+                if val.eq_ignore_ascii_case("chunked") {
+                    chunked = true;
+                } else {
+                    return Err(Http1Error::Malformed("unsupported Transfer-Encoding"));
+                }
             } else if k.eq_ignore_ascii_case("connection") && val.eq_ignore_ascii_case("close") {
                 keep_alive = false;
             }
             headers.push((k.to_string(), val.to_string()));
+        }
+        if chunked && content_length.is_some() {
+            return Err(Http1Error::Malformed("both Transfer-Encoding and Content-Length"));
         }
         let body_start = head_end + 4;
         let (body, consumed) = if chunked {
@@ -347,8 +360,8 @@ pub fn decode_chunked(input: &[u8], max_body_bytes: usize) -> Result<(Vec<u8>, u
         let size_line = std::str::from_utf8(&input[pos..pos + crlf])
             .map_err(|_| Http1Error::Malformed("non-UTF8 chunk size"))?;
         let hex = size_line.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(hex, 16)
-            .map_err(|_| Http1Error::Malformed("invalid hex chunk size"))?;
+        let size =
+            parse_strict_hex(hex).ok_or(Http1Error::Malformed("invalid hex chunk size"))?;
         pos += crlf + 2;
         if size == 0 {
             if input.len() < pos + 2 {
@@ -481,6 +494,24 @@ fn check_deadline(started_at: Option<Instant>, deadline: Duration) -> Result<(),
         }
     }
     Ok(())
+}
+
+fn is_valid_header_name(name: &str) -> bool {
+    !name.is_empty() && !name.bytes().any(|b| b <= 0x20 || b >= 0x7f)
+}
+
+fn parse_strict_decimal(val: &str) -> Option<usize> {
+    if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    val.parse::<usize>().ok()
+}
+
+fn parse_strict_hex(val: &str) -> Option<usize> {
+    if val.is_empty() || !val.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    usize::from_str_radix(val, 16).ok()
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {

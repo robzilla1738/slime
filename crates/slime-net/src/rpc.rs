@@ -177,8 +177,11 @@ impl RpcEnvelope {
         })
     }
 
-    /// Encode this RPC envelope as an HTTP/1.1 POST request.
-    pub fn to_http1_bytes(&self) -> Vec<u8> {
+    /// Encode this RPC envelope as an HTTP/1.1 POST request, rejecting invalid method tokens.
+    pub fn to_http1_bytes(&self) -> Result<Vec<u8>, RpcError> {
+        if self.method.is_empty() || self.method.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+            return Err(RpcError::BadFrame("invalid HTTP/1.1 RPC method token"));
+        }
         let body = self.encode_binary();
         let mut req = format!(
             "POST /__slime_rpc/{} HTTP/1.1\r\nHost: local\r\nContent-Type: application/x-slime-rpc\r\nContent-Length: {}\r\n\r\n",
@@ -187,7 +190,7 @@ impl RpcEnvelope {
         )
         .into_bytes();
         req.extend_from_slice(&body);
-        req
+        Ok(req)
     }
 }
 
@@ -522,6 +525,9 @@ impl<T: RpcTransport> RpcClient<T> {
         };
         let resp_bytes = self.transport.round_trip(&env.encode_binary())?;
         let resp = RpcResponse::decode_binary(&resp_bytes)?;
+        if resp.request_id != id {
+            return Err(RpcError::BadFrame("RPC response request_id mismatch"));
+        }
         if resp.server_digest != self.iface_digest {
             return Err(RpcError::IncompatibleInterface {
                 server: hex_prefix(&resp.server_digest.0),
@@ -609,7 +615,8 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    for chunk in bytes.chunks_exact(4) {
+    let total_chunks = bytes.len() / 4;
+    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
         let v0 = b64_val(chunk[0])?;
         let v1 = b64_val(chunk[1])?;
         let v2 = if chunk[2] == b'=' {
@@ -622,6 +629,9 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
         } else {
             Some(b64_val(chunk[3])?)
         };
+        if (v2.is_none() || v3.is_none()) && idx + 1 != total_chunks {
+            return None;
+        }
         out.push((v0 << 2) | (v1 >> 4));
         match (v2, v3) {
             (Some(a), Some(b)) => {

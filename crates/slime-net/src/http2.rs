@@ -19,6 +19,9 @@ pub const DEFAULT_MAX_FRAME_SIZE: usize = 16_384;
 /// Maximum legal `SETTINGS_MAX_FRAME_SIZE` (16,777,215 bytes).
 pub const MAX_ALLOWED_FRAME_SIZE: usize = 16_777_215;
 
+/// Maximum buffered `HEADERS` + `CONTINUATION` block size (64 KiB) to prevent OOM DoS.
+pub const MAX_HEADER_BLOCK_BYTES: usize = 64 * 1024;
+
 /// RFC 9113 §7 error codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -531,6 +534,13 @@ impl H2Connection {
                 "send_data on unknown stream",
             ));
         };
+        if matches!(stream.state, H2StreamState::HalfClosedLocal | H2StreamState::Closed) {
+            return Err(H2Error::stream(
+                H2ErrorCode::StreamClosed,
+                stream_id,
+                "send_data on locally closed stream",
+            ));
+        }
         if stream.send_window < n {
             return Err(H2Error::stream(
                 H2ErrorCode::FlowControlError,
@@ -816,8 +826,20 @@ impl H2Connection {
                 let end_stream = (h.flags & 0x1) != 0;
                 let end_headers = (h.flags & 0x4) != 0;
                 if end_headers {
+                    if payload.len() > MAX_HEADER_BLOCK_BYTES {
+                        return Err(H2Error::conn(
+                            H2ErrorCode::FrameSizeError,
+                            "header block exceeds 64 KiB limit",
+                        ));
+                    }
                     self.finish_headers(h.stream_id, end_stream, payload)
                 } else {
+                    if payload.len() > MAX_HEADER_BLOCK_BYTES {
+                        return Err(H2Error::conn(
+                            H2ErrorCode::FrameSizeError,
+                            "header block exceeds 64 KiB limit",
+                        ));
+                    }
                     self.pending_headers = Some((h.stream_id, end_stream, payload.to_vec()));
                     Ok(None)
                 }
@@ -833,6 +855,16 @@ impl H2Connection {
                     return Err(H2Error::conn(
                         H2ErrorCode::ProtocolError,
                         "CONTINUATION stream_id mismatch",
+                    ));
+                }
+                if buf
+                    .len()
+                    .checked_add(frame.payload.len())
+                    .map_or(true, |n| n > MAX_HEADER_BLOCK_BYTES)
+                {
+                    return Err(H2Error::conn(
+                        H2ErrorCode::FrameSizeError,
+                        "CONTINUATION header block exceeds 64 KiB limit",
                     ));
                 }
                 buf.extend_from_slice(&frame.payload);
