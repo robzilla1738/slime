@@ -83,6 +83,10 @@ fn pair_views(a: User, b: User) -> (view User, view User) from a, b { (a, b) }
 fn mixed_pair(mut a: User, b: User) -> (mut User, view User) from a, b { (a, b) }
 fn project_inner(u: User) -> view Inner { u.inner }
 fn project_view_chain(u: view User) -> view Inner { u.inner }
+fn forward_local_view(u: User) -> view User from u {
+    let v = view_user(u, true)
+    v
+}
 
 fn use_string_from_contextual() -> i32 {
     let from = 40
@@ -280,6 +284,16 @@ fn use_both_mut(v: mut User, u: User) -> i32 { v.score() + u.score() }
         ("nll_sibling_call_alias_shared", "fn bad() { let mut u = User { name: String.new(), inner: Inner { score: 0 } }\nlet _ = use_both(get_mut(mut u), u) }", "E0404"),
         ("return_alias_tuple_same_mut", "fn bad(mut u: User) -> (mut User, mut User) from u { (u, u) }", "E0404"),
         ("return_alias_tuple_parent_child_mut", "fn bad(mut u: User) -> (mut User, mut Inner) from u { (u, u.inner) }", "E0404"),
+        ("return_alias_tuple_local_mut_view", "fn bad(mut u: User) -> (mut User, mut User) from u { let v = get_mut(mut u)\n(u, v) }", "E0404"),
+        ("return_alias_tuple_two_mut_calls", "fn bad(mut u: User) -> (mut User, mut User) from u { (get_mut(mut u), get_mut(mut u)) }", "E0404"),
+        ("nll_subview_conflict_on_parent_view", "fn chain_mut(v: mut User) -> mut Inner { v.inner }\nfn bad() { let mut u = User { name: String.new(), inner: Inner { score: 0 } }\nlet v = get_mut(mut u)\nlet c = chain_mut(v)\nv.bump()\nlet _ = c.score }", "E0404"),
+        ("nll_method_receiver_mut_vs_arg_view", "impl User { fn take_view(mut self, other: view User) -> i32 { self.inner.score + other.score() } }\nfn bad() { let mut u = User { name: String.new(), inner: Inner { score: 0 } }\nlet _ = u.take_view(get_view(u)) }", "E0404"),
+        ("nll_method_receiver_mut_view_vs_arg_owner", "impl User { fn compare(self, other: User) -> i32 { self.inner.score + other.score() } }\nfn bad() { let mut u = User { name: String.new(), inner: Inner { score: 0 } }\nlet _ = get_mut(mut u).compare(u) }", "E0404"),
+        ("nll_call_vs_call_mut_and_shared", "fn both_views(a: mut User, b: view User) -> i32 { a.score() + b.score() }\nfn bad() { let mut u = User { name: String.new(), inner: Inner { score: 0 } }\nlet _ = both_views(get_mut(mut u), get_view(u)) }", "E0404"),
+        ("nll_call_vs_call_two_mut", "fn two_mut(a: mut User, b: mut User) -> i32 { a.score() + b.score() }\nfn bad() { let mut u = User { name: String.new(), inner: Inner { score: 0 } }\nlet _ = two_mut(get_mut(mut u), get_mut(mut u)) }", "E0404"),
+        ("nll_reassign_view_tracks_new_owner", "fn bad() { let mut a = User { name: String.new(), inner: Inner { score: 0 } }\nlet mut b = User { name: String.new(), inner: Inner { score: 1 } }\nlet mut v = get_view(a)\nv = get_view(b)\nb.bump()\nlet _ = v.score() }", "E0404"),
+        ("nll_nested_assign_target_index", "struct BoxArr { arr: [Inner; 2] }\nfn idx_from_v(v: view User) -> usize { 0usize }\nfn bad() { let mut u = User { name: String.new(), inner: Inner { score: 0 } }\nlet mut box_arr = BoxArr { arr: [Inner { score: 0 }, Inner { score: 1 }] }\nlet v = get_view(u)\nu.bump()\nbox_arr.arr[idx_from_v(v)].score = 5 }", "E0404"),
+        ("nll_deep_loop_fixed_point", "fn bad() { let mut u = User { name: String.new(), inner: Inner { score: 0 } }\nlet v0 = get_view(u)\nlet mut v1 = get_view(u)\nlet mut v2 = get_view(u)\nlet mut v3 = get_view(u)\nlet mut v4 = get_view(u)\nlet mut i = 0\nwhile i < 5 { u.bump()\nv4 = v3\nv3 = v2\nv2 = v1\nv1 = v0\ni += 1 }\nlet _ = v4.score() }", "E0404"),
     ];
 
     assert!(cases.len() >= 60, "expected >= 60 negative cases, got {}", cases.len());

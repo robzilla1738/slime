@@ -6363,8 +6363,54 @@ impl<'a> Checker<'a> {
                 self.borrowed_views.get(lid).map_or_else(|| vec![*lid], |view| view.owners.clone()),
             HirExprKind::Field { base, .. }
             | HirExprKind::Index { base, .. }
-            | HirExprKind::MethodCall { base, .. }
             | HirExprKind::Try(base) => self.view_owners(base),
+            HirExprKind::Call { callee, args, .. } => {
+                let mut owners = Vec::new();
+                if let HirExprKind::Path { res: Resolution::Builtin(BuiltinSym::Some | BuiltinSym::Ok | BuiltinSym::Err), .. } = &callee.kind {
+                    if let Some(arg) = args.first() {
+                        owners = self.view_owners(&arg.value);
+                    }
+                } else if let HirExprKind::Path { res: Resolution::Def(did), .. } = &callee.kind {
+                    if let Some(sig) = self.fn_sigs.get(did) {
+                        for (i, arg) in args.iter().enumerate() {
+                            if sig.return_loans.borrows_param(i) {
+                                for id in self.view_owners(&arg.value) {
+                                    if !owners.contains(&id) { owners.push(id); }
+                                }
+                            }
+                        }
+                    }
+                }
+                owners
+            }
+            HirExprKind::MethodCall { base, method, args, .. } => {
+                let mut owners = Vec::new();
+                if let Some(mid) = views::resolve_method_def(self.hir, base, method, expr.id, &self.expr_types, &self.call_trait_ids) {
+                    if let Some(sig) = self.fn_sigs.get(&mid) {
+                        if sig.return_loans.borrows_param(0) {
+                            owners.extend(self.view_owners(base));
+                        }
+                        for (i, arg) in args.iter().enumerate() {
+                            if sig.return_loans.borrows_param(i + 1) {
+                                for id in self.view_owners(&arg.value) {
+                                    if !owners.contains(&id) { owners.push(id); }
+                                }
+                            }
+                        }
+                        return owners;
+                    }
+                }
+                self.view_owners(base)
+            }
+            HirExprKind::Match { arms, .. } => {
+                let mut owners = Vec::new();
+                for arm in arms {
+                    for id in self.view_owners(&arm.body) {
+                        if !owners.contains(&id) { owners.push(id); }
+                    }
+                }
+                owners
+            }
             HirExprKind::Block(block) => block.tail.as_ref().map_or_else(Vec::new, |e| self.view_owners(e)),
             HirExprKind::Tuple(elems) | HirExprKind::Array(elems) => {
                 let mut owners = Vec::new();
@@ -7500,7 +7546,7 @@ fn col_name_sets_overlap(a: Option<&[String]>, b: Option<&[String]>) -> bool {
 
 fn contains_view(ty: &Ty) -> bool {
     match ty {
-        Ty::Slice(_) | Ty::ColumnsView { .. } => true,
+        Ty::Slice(_) | Ty::View(_) | Ty::MutView(_) | Ty::ColumnsView { .. } => true,
         Ty::Tuple(fields) | Ty::Named(_, fields) => fields.iter().any(contains_view),
         Ty::Array(t, _) | Ty::Option(t) | Ty::VecList(t) | Ty::Table(t) | Ty::Columns(t) | Ty::Set(t) => contains_view(t),
         Ty::Result(a, b) | Ty::Map(a, b) => contains_view(a) || contains_view(b),

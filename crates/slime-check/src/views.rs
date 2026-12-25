@@ -470,30 +470,52 @@ pub(crate) fn check_return_view_expr(
         &mut origins,
     );
 
-    // Reject duplicate/overlapping mutable views returned inside one tuple expression.
+    // Reject duplicate/overlapping mutable views returned inside one tuple expression
+    // (resolving view bindings and helper calls back to their underlying owners).
     if let (Ty::Tuple(ts), HirExprKind::Tuple(es)) = (ret_ty, &expr.kind) {
         let mut mut_slots: Vec<(LocalId, Vec<String>, Span)> = Vec::new();
         for (t, e) in ts.iter().zip(es.iter()) {
-            if contains_mut_view(t) {
+            if !contains_mut_view(t) {
+                continue;
+            }
+            let slot_targets: Vec<(LocalId, Vec<String>, Span)> =
                 if let Some((root, fields)) = extract_place_path(e) {
-                    if let Some((_, prev_fields, prev_span)) = mut_slots
-                        .iter()
-                        .find(|(r, pf, _)| *r == root && paths_overlap(pf, &fields))
-                    {
-                        let rname = hir.local(root).map_or("?", |l| l.name.as_str());
-                        let _ = prev_fields;
-                        diags.push(
-                            Diagnostic::error(format!(
-                                "cannot return overlapping mutable views of `{rname}` in the same tuple"
-                            ))
-                            .with_code("E0404")
-                            .with_primary(e.span, "aliases another mutable view in this return tuple")
-                            .with_secondary(*prev_span, "first mutable view borrowed here")
-                            .with_help("borrow disjoint fields or return a single mutable view"),
-                        );
+                    if let Some(owners) = borrowed_views.get(&root) {
+                        owners.iter().map(|&o| (o, Vec::new(), e.span)).collect()
                     } else {
-                        mut_slots.push((root, fields, e.span));
+                        vec![(root, fields, e.span)]
                     }
+                } else {
+                    let mut origins = Vec::new();
+                    collect_expr_view_origins(
+                        hir,
+                        e,
+                        Some(t),
+                        expr_types,
+                        fn_sigs,
+                        call_trait_ids,
+                        borrowed_views,
+                        &mut origins,
+                    );
+                    origins.into_iter().map(|(o, sp)| (o, Vec::new(), sp)).collect()
+                };
+            for (root, fields, span) in slot_targets {
+                if let Some((_, _, prev_span)) = mut_slots
+                    .iter()
+                    .find(|(r, pf, _)| *r == root && paths_overlap(pf, &fields))
+                {
+                    let rname = hir.local(root).map_or("?", |l| l.name.as_str());
+                    diags.push(
+                        Diagnostic::error(format!(
+                            "cannot return overlapping mutable views of `{rname}` in the same tuple"
+                        ))
+                        .with_code("E0404")
+                        .with_primary(span, "aliases another mutable view in this return tuple")
+                        .with_secondary(*prev_span, "first mutable view borrowed here")
+                        .with_help("borrow disjoint fields or return a single mutable view"),
+                    );
+                } else {
+                    mut_slots.push((root, fields, span));
                 }
             }
         }
@@ -513,9 +535,6 @@ pub(crate) fn check_return_view_expr(
             &param_index_by_local,
             local_types,
             expr_types,
-            fn_sigs,
-            call_trait_ids,
-            borrowed_views,
             diags,
         );
     }
@@ -601,47 +620,44 @@ fn check_mut_return_slots(
     param_index_by_local: &HashMap<LocalId, usize>,
     local_types: &HashMap<LocalId, Ty>,
     expr_types: &crate::checker::HirIdMap<Ty>,
-    fn_sigs: &HashMap<DefId, FnSigInfo>,
-    call_trait_ids: &crate::checker::HirIdMap<DefId>,
-    borrowed_views: &HashMap<LocalId, Vec<LocalId>>,
     diags: &mut Vec<Diagnostic>,
 ) {
     match (ret_ty, &expr.kind) {
         (_, HirExprKind::If { then_branch, else_branch, .. }) => {
             if let Some(t) = &then_branch.tail {
-                check_mut_return_slots(hir, t, ret_ty, params, param_index_by_local, local_types, expr_types, fn_sigs, call_trait_ids, borrowed_views, diags);
+                check_mut_return_slots(hir, t, ret_ty, params, param_index_by_local, local_types, expr_types, diags);
             }
             if let Some(e) = else_branch {
-                check_mut_return_slots(hir, e, ret_ty, params, param_index_by_local, local_types, expr_types, fn_sigs, call_trait_ids, borrowed_views, diags);
+                check_mut_return_slots(hir, e, ret_ty, params, param_index_by_local, local_types, expr_types, diags);
             }
         }
         (_, HirExprKind::Block(b)) => {
             if let Some(t) = &b.tail {
-                check_mut_return_slots(hir, t, ret_ty, params, param_index_by_local, local_types, expr_types, fn_sigs, call_trait_ids, borrowed_views, diags);
+                check_mut_return_slots(hir, t, ret_ty, params, param_index_by_local, local_types, expr_types, diags);
             }
         }
         (_, HirExprKind::Match { arms, .. }) => {
             for arm in arms {
-                check_mut_return_slots(hir, &arm.body, ret_ty, params, param_index_by_local, local_types, expr_types, fn_sigs, call_trait_ids, borrowed_views, diags);
+                check_mut_return_slots(hir, &arm.body, ret_ty, params, param_index_by_local, local_types, expr_types, diags);
             }
         }
         (Ty::Tuple(ts), HirExprKind::Tuple(es)) => {
             for (t, e) in ts.iter().zip(es.iter()) {
-                check_mut_return_slots(hir, e, t, params, param_index_by_local, local_types, expr_types, fn_sigs, call_trait_ids, borrowed_views, diags);
+                check_mut_return_slots(hir, e, t, params, param_index_by_local, local_types, expr_types, diags);
             }
         }
         (Ty::Option(inner), HirExprKind::Call { callee, args, .. })
             if matches!(&callee.kind, HirExprKind::Path { res: Resolution::Builtin(BuiltinSym::Some), .. }) =>
         {
             if let Some(arg) = args.first() {
-                check_mut_return_slots(hir, &arg.value, inner, params, param_index_by_local, local_types, expr_types, fn_sigs, call_trait_ids, borrowed_views, diags);
+                check_mut_return_slots(hir, &arg.value, inner, params, param_index_by_local, local_types, expr_types, diags);
             }
         }
         (Ty::Result(ok, _), HirExprKind::Call { callee, args, .. })
             if matches!(&callee.kind, HirExprKind::Path { res: Resolution::Builtin(BuiltinSym::Ok), .. }) =>
         {
             if let Some(arg) = args.first() {
-                check_mut_return_slots(hir, &arg.value, ok, params, param_index_by_local, local_types, expr_types, fn_sigs, call_trait_ids, borrowed_views, diags);
+                check_mut_return_slots(hir, &arg.value, ok, params, param_index_by_local, local_types, expr_types, diags);
             }
         }
         (Ty::MutView(_), _) => {
@@ -678,7 +694,6 @@ fn check_mut_return_slots(
                     );
                 }
             }
-            let _ = (fn_sigs, call_trait_ids, borrowed_views);
         }
         _ => {}
     }
@@ -823,6 +838,11 @@ fn collect_expr_view_origins(
                 }
             }
             collect_expr_view_origins(hir, base, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out);
+            for arg in args {
+                if expr_types.get(&arg.value.id).map_or(true, contains_return_view) {
+                    collect_expr_view_origins(hir, &arg.value, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out);
+                }
+            }
         }
         HirExprKind::Provide { body, .. } => {
             if let Some(tail) = &body.tail {
@@ -840,7 +860,7 @@ fn collect_expr_view_origins(
     }
 }
 
-fn resolve_method_def(
+pub(super) fn resolve_method_def(
     hir: &slime_hir::HirModule,
     base: &HirExpr,
     method: &str,
@@ -976,15 +996,8 @@ impl<'a> LoanAnalyzer<'a> {
 
     fn add_place_loan(&self, expr: &HirExpr, mutable: bool, origin: Span, out: &mut Vec<Loan>) {
         if let Some((root, fields)) = extract_place_path(expr) {
-            if let Some(existing) = self.loans_by_local.get(&root) {
-                for l in existing {
-                    let mut merged = l.clone();
-                    merged.mutable |= mutable;
-                    merged.origin = origin;
-                    Self::push_loan(out, merged);
-                }
-                return;
-            }
+            // Record the direct parent local loan as well as all transitive ancestor loans
+            // so mutating/reading an intermediate view (`v`) while a sub-view (`c`) is live is caught.
             Self::push_loan(
                 out,
                 Loan {
@@ -994,6 +1007,14 @@ impl<'a> LoanAnalyzer<'a> {
                     origin,
                 },
             );
+            if let Some(existing) = self.loans_by_local.get(&root) {
+                for l in existing {
+                    let mut merged = l.clone();
+                    merged.mutable |= mutable;
+                    merged.origin = origin;
+                    Self::push_loan(out, merged);
+                }
+            }
         } else {
             let mut inner = Vec::new();
             self.collect_expr_loans(expr, &mut inner);
@@ -1266,6 +1287,23 @@ impl<'a> LoanAnalyzer<'a> {
                 HirStmtKind::Assign { target, value, .. } => {
                     self.collect_expr(target);
                     self.collect_expr(value);
+                    if let HirExprKind::Path {
+                        segments,
+                        res: Resolution::Local(lid),
+                    } = &target.kind
+                    {
+                        if segments.len() == 1
+                            && self.local_types.get(lid).is_some_and(contains_return_view)
+                        {
+                            let new_loans = self.loans_for_init(value);
+                            if !new_loans.is_empty() {
+                                let entry = self.loans_by_local.entry(*lid).or_default();
+                                for l in new_loans {
+                                    Self::push_loan(entry, l);
+                                }
+                            }
+                        }
+                    }
                 }
                 HirStmtKind::Expr { expr, .. } => self.collect_expr(expr),
                 HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
@@ -1316,14 +1354,34 @@ impl<'a> LoanAnalyzer<'a> {
                 for a in args {
                     self.collect_expr(&a.value);
                 }
-                self.check_sibling_arg_conflicts(args, expr.span);
+                self.check_call_participants_conflicts(None, args, expr.span);
             }
-            HirExprKind::MethodCall { base, args, .. } => {
+            HirExprKind::MethodCall {
+                base,
+                method,
+                args,
+                ..
+            } => {
                 self.collect_expr(base);
                 for a in args {
                     self.collect_expr(&a.value);
                 }
-                self.check_sibling_arg_conflicts(args, expr.span);
+                let base_is_mut = self.mut_access_exprs.contains(&base.id)
+                    || resolve_method_def(
+                        self.hir,
+                        base,
+                        method,
+                        expr.id,
+                        self.expr_types,
+                        self.call_trait_ids,
+                    )
+                    .and_then(|mid| self.fn_sigs.get(&mid))
+                    .is_some_and(|sig| {
+                        sig.params
+                            .first()
+                            .is_some_and(|p| matches!(p.1, ParamMode::Mut | ParamMode::Take))
+                    });
+                self.check_call_participants_conflicts(Some((base, base_is_mut)), args, expr.span);
             }
             HirExprKind::Binary { lhs, rhs, .. } => {
                 self.collect_expr(lhs);
@@ -1367,42 +1425,85 @@ impl<'a> LoanAnalyzer<'a> {
         }
     }
 
-    fn check_sibling_arg_conflicts(&mut self, args: &[HirCallArg], call_span: Span) {
-        let mut arg_loans: Vec<(usize, Vec<Loan>, Span)> = Vec::new();
-        for (i, a) in args.iter().enumerate() {
-            let ls = self.expr_loans(&a.value);
-            if !ls.is_empty() {
-                arg_loans.push((i, ls, a.span));
-            }
+    fn check_call_participants_conflicts(
+        &mut self,
+        receiver: Option<(&HirExpr, bool)>,
+        args: &[HirCallArg],
+        call_span: Span,
+    ) {
+        let mut participants: Vec<(&HirExpr, bool, Span, Vec<Loan>)> = Vec::new();
+        if let Some((base, is_mut)) = receiver {
+            participants.push((base, is_mut, base.span, self.expr_loans(base)));
         }
-        if arg_loans.is_empty() {
-            return;
+        for a in args {
+            let is_mut = matches!(a.mode, ArgMode::Mut | ArgMode::Take);
+            participants.push((&a.value, is_mut, a.span, self.expr_loans(&a.value)));
         }
-        for (li, ls, lspan) in &arg_loans {
-            for (ai, a) in args.iter().enumerate() {
-                if *li == ai {
+        for i in 0..participants.len() {
+            for j in (i + 1)..participants.len() {
+                let (expr_i, mut_i, span_i, ref loans_i) = participants[i];
+                let (expr_j, mut_j, span_j, ref loans_j) = participants[j];
+                let mut found = false;
+
+                // 1. Loan-vs-loan conflict (covers call-vs-call and view-vs-call).
+                for li in loans_i {
+                    for lj in loans_j {
+                        if li.owner == lj.owner
+                            && paths_overlap(&li.fields, &lj.fields)
+                            && (li.mutable || lj.mutable)
+                        {
+                            self.emit_call_alias_diag(li.owner, span_j, span_i, call_span);
+                            found = true;
+                            break;
+                        }
+                    }
+                    if found {
+                        break;
+                    }
+                }
+                if found {
                     continue;
                 }
-                let Some((root, fields)) = extract_place_path(&a.value) else {
-                    continue;
-                };
-                let is_mut = matches!(a.mode, ArgMode::Mut | ArgMode::Take);
-                for loan in ls {
-                    if loan.owner == root && paths_overlap(&loan.fields, &fields) && (is_mut || loan.mutable) {
-                        let owner_name = self.hir.local(root).map_or("?", |l| l.name.as_str());
-                        self.diags.push(
-                            Diagnostic::error(format!(
-                                "cannot alias `{owner_name}` with a returned view of `{owner_name}` in the same call"
-                            ))
-                            .with_code("E0404")
-                            .with_primary(a.span, "conflicting access to borrowed owner")
-                            .with_secondary(*lspan, "returned view borrows the same owner here")
-                            .with_secondary(call_span, "overlapping borrows in call"),
-                        );
+
+                // 2. Loan-vs-place conflict (covers receiver/arg aliasing a returned view).
+                if let Some((root, fields)) = extract_place_path(expr_j) {
+                    if loans_i
+                        .iter()
+                        .any(|l| l.owner == root && paths_overlap(&l.fields, &fields) && (mut_j || l.mutable))
+                    {
+                        self.emit_call_alias_diag(root, span_j, span_i, call_span);
+                        continue;
+                    }
+                }
+                if let Some((root, fields)) = extract_place_path(expr_i) {
+                    if loans_j
+                        .iter()
+                        .any(|l| l.owner == root && paths_overlap(&l.fields, &fields) && (mut_i || l.mutable))
+                    {
+                        self.emit_call_alias_diag(root, span_i, span_j, call_span);
                     }
                 }
             }
         }
+    }
+
+    fn emit_call_alias_diag(
+        &mut self,
+        owner: LocalId,
+        conflict_span: Span,
+        loan_span: Span,
+        call_span: Span,
+    ) {
+        let owner_name = self.hir.local(owner).map_or("?", |l| l.name.as_str());
+        self.diags.push(
+            Diagnostic::error(format!(
+                "cannot alias `{owner_name}` with a returned view of `{owner_name}` in the same call"
+            ))
+            .with_code("E0404")
+            .with_primary(conflict_span, "conflicting access to borrowed owner")
+            .with_secondary(loan_span, "returned view borrows the same owner here")
+            .with_secondary(call_span, "overlapping borrows in call"),
+        );
     }
 
     fn check_access_against_live(
@@ -1422,11 +1523,6 @@ impl<'a> LoanAnalyzer<'a> {
             let Some(loans) = self.loans_by_local.get(&holder) else {
                 continue;
             };
-            // Don't flag reading/writing through a sub-view that shares the same owner unless
-            // the access is directly on the owner itself.
-            if self.loans_by_local.contains_key(&owner) {
-                continue;
-            }
             for loan in loans {
                 if loan.owner == owner && paths_overlap(&loan.fields, fields) && (is_mut || loan.mutable) {
                     if !self.emitted.insert((holder.0, span.start, span.end)) {
@@ -1490,25 +1586,34 @@ impl<'a> LoanAnalyzer<'a> {
                         self.check_access_against_live(root, &fields, target.span, true, live);
                     }
                 }
-                if let HirExprKind::Field { base, .. } = &target.kind {
-                    if let Some((root, _)) = extract_place_path(base) {
-                        if self.loans_by_local.contains_key(&root) {
-                            live.insert(root);
-                        }
-                    }
-                }
-                if let HirExprKind::Index { base, index } = &target.kind {
-                    if let Some((root, _)) = extract_place_path(base) {
-                        if self.loans_by_local.contains_key(&root) {
-                            live.insert(root);
-                        }
-                    }
-                    self.walk_expr(index, live, emit);
-                }
+                self.walk_target_indices(target, live, emit);
                 self.walk_expr(value, live, emit);
             }
             HirStmtKind::Expr { expr, .. } => self.walk_expr(expr, live, emit),
             HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
+        }
+    }
+
+    fn walk_target_indices(&mut self, target: &HirExpr, live: &mut HashSet<LocalId>, emit: bool) {
+        match &target.kind {
+            HirExprKind::Field { base, .. } => {
+                if let Some((root, _)) = extract_place_path(base) {
+                    if self.loans_by_local.contains_key(&root) {
+                        live.insert(root);
+                    }
+                }
+                self.walk_target_indices(base, live, emit);
+            }
+            HirExprKind::Index { base, index } => {
+                if let Some((root, _)) = extract_place_path(base) {
+                    if self.loans_by_local.contains_key(&root) {
+                        live.insert(root);
+                    }
+                }
+                self.walk_expr(index, live, emit);
+                self.walk_target_indices(base, live, emit);
+            }
+            _ => {}
         }
     }
 
@@ -1579,7 +1684,7 @@ impl<'a> LoanAnalyzer<'a> {
             }
             HirExprKind::Loop(body) => {
                 let mut loop_live = live.clone();
-                for _ in 0..4 {
+                loop {
                     let prev = loop_live.clone();
                     self.walk_block(body, &mut loop_live, false);
                     loop_live.extend(live.iter().copied());
@@ -1594,7 +1699,7 @@ impl<'a> LoanAnalyzer<'a> {
             }
             HirExprKind::While { cond, body } => {
                 let mut loop_live = live.clone();
-                for _ in 0..4 {
+                loop {
                     let prev = loop_live.clone();
                     self.walk_block(body, &mut loop_live, false);
                     self.walk_expr(cond, &mut loop_live, false);
@@ -1611,7 +1716,7 @@ impl<'a> LoanAnalyzer<'a> {
             }
             HirExprKind::For { iter, body, .. } => {
                 let mut loop_live = live.clone();
-                for _ in 0..4 {
+                loop {
                     let prev = loop_live.clone();
                     self.walk_block(body, &mut loop_live, false);
                     loop_live.extend(live.iter().copied());
