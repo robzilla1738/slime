@@ -57,12 +57,12 @@ impl FnEmitter<'_> {
             let _ = writeln!(self.out, "  {offset} = mul i64 {index}, {stride}");
             let _ = writeln!(
                 self.out,
-                "  {result} = getelementptr i8, ptr {data}, i64 {offset}"
+                "  {result} = getelementptr inbounds i8, ptr {data}, i64 {offset}"
             );
         } else {
             let _ = writeln!(
                 self.out,
-                "  {result} = getelementptr {}, ptr {data}, i64 {index}",
+                "  {result} = getelementptr inbounds {}, ptr {data}, i64 {index}",
                 storage_type(self.m, elem, width)
             );
         }

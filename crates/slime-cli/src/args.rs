@@ -126,7 +126,8 @@ pub enum Command {
         /// Shipping profile (`--release`: strips dev/test/replay/HUD/scrubber).
         release: bool,
         opt: Option<slime_llvm::OptLevel>,
-        simd128: bool,
+        target_cpu: slime_llvm::TargetCpu,
+        simd128: Option<bool>,
         host_allocator: bool,
         /// Emit native DWARF or a WebAssembly source map.
         debug: bool,
@@ -525,7 +526,8 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
     let mut window = false;
     let mut release = false;
     let mut opt = None;
-    let mut simd128 = false;
+    let mut target_cpu = None;
+    let mut simd128 = None;
     let mut host_allocator = false;
     let mut debug = false;
     let mut locked = false;
@@ -564,7 +566,12 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
             "--lib" => lib = true,
             "--window" => window = true,
             "--release" => release = true,
-            "--simd128" => simd128 = true,
+            "--target-cpu" => {
+                let value = next_arg(args, &mut i, "--target-cpu")?;
+                target_cpu = Some(slime_llvm::TargetCpu::parse(&value).map_err(|e| e.message)?);
+            }
+            "--simd128" => simd128 = Some(true),
+            "--no-simd128" => simd128 = Some(false),
             "--host-allocator" => host_allocator = true,
             "--opt" => {
                 let value = next_arg(args, &mut i, "--opt")?;
@@ -613,9 +620,13 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
     if host_allocator && target != BuildTarget::Web {
         return Err("--host-allocator requires --target web".into());
     }
-    if simd128 && !matches!(target, BuildTarget::Web | BuildTarget::WebWorklet) {
-        return Err("--simd128 requires --target web or web-worklet".into());
+    if simd128.is_some() && !matches!(target, BuildTarget::Web | BuildTarget::WebWorklet) {
+        return Err("--simd128/--no-simd128 requires --target web or web-worklet".into());
     }
+    if target_cpu.is_some() && matches!(target, BuildTarget::Web | BuildTarget::WebWorklet) {
+        return Err("--target-cpu is only supported on native targets (use --simd128 for web)".into());
+    }
+    let target_cpu = target_cpu.unwrap_or_default();
     if bundle_html && target == BuildTarget::WebWorklet {
         return Err("--bundle-html is not supported with --target web-worklet".into());
     }
@@ -624,6 +635,7 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
     }
     Ok(Command::Build {
         opt,
+        target_cpu,
         simd128,
         host_allocator,
         file: file.ok_or_else(|| "missing <file|pkg> for `slime build`".to_owned())?,
@@ -1045,7 +1057,9 @@ Commands:
   test <file|pkg> [--filter PAT] [--locked] [--offline] [--json]
                                                  Run all `test \"name\" { ... }` blocks in VM
   build <file|pkg> [--target native|web|web-worklet|clap|c|swift|rust|windows-x86_64-msvc] [--lib] [--window]
-                   [--release|--dev] [--debug] [--opt size|speed] [--simd128 (web|web-worklet)]
+                   [--release|--dev] [--debug] [--opt size|speed]
+                   [--target-cpu generic|x86-64-v3|apple-m1|native]
+                   [--simd128|--no-simd128 (web|web-worklet)]
                    [--host-allocator (web)] [--locked] [--offline] [--emit-iface] [--out DIR]
                    [--emit-llvm] [--emit-shaders] [--bundle-html] [--budget-bytes N]
                    [--gzip-budget-bytes N] [--budget-kib N] [--gzip-budget-kib N] [--json]

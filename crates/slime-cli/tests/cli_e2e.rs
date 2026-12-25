@@ -834,3 +834,77 @@ fn release_profiles_preserve_entrypoints_and_checks() {
         assert!(!run_slime(&flags, Some(&tmp)).status.success());
     }
 }
+
+#[test]
+fn target_cpu_simd128_defaults_and_wasm_path_determinism() {
+    let tmp = unique_tmp("target_cpu_repro");
+    let dir_a = tmp.join("alpha/pkg");
+    let dir_b = tmp.join("beta/nested/other_pkg");
+    let tmp_a = tmp.join("tmp_a");
+    let tmp_b = tmp.join("tmp_b");
+    fs::create_dir_all(&dir_a).expect("mkdir a");
+    fs::create_dir_all(&dir_b).expect("mkdir b");
+    fs::create_dir_all(&tmp_a).expect("mkdir tmp_a");
+    fs::create_dir_all(&tmp_b).expect("mkdir tmp_b");
+    let src = r#"
+@export
+pub fn tri_mix(x: f32) -> f32 {
+    x.sin() + x.cos()
+}
+"#;
+    fs::write(dir_a.join("mix.slime"), src).expect("write a");
+    fs::write(dir_b.join("mix.slime"), src).expect("write b");
+
+    let cpu = if cfg!(target_arch = "aarch64") && cfg!(target_os = "macos") {
+        "apple-m1"
+    } else if cfg!(target_arch = "x86_64") {
+        "x86-64-v3"
+    } else {
+        "generic"
+    };
+    let native = run_slime(
+        &["build", "mix.slime", "--lib", "--target", "c", "--target-cpu", cpu, "--release", "--json", "--out", "nat"],
+        Some(&dir_a),
+    );
+    assert!(native.status.success(), "{}", String::from_utf8_lossy(&native.stderr));
+    let njson = String::from_utf8_lossy(&native.stdout);
+    assert!(njson.contains(&format!(r#""target_cpu":"{cpu}""#)), "{njson}");
+    assert!(njson.contains(r#""resolved_cpu":"#), "{njson}");
+    assert!(njson.contains(r#""target_features":["#), "{njson}");
+
+    // Rejection paths: --target-cpu on web and --no-simd128 on native.
+    assert!(!run_slime(&["build", "mix.slime", "--target", "web", "--target-cpu", cpu, "--lib"], Some(&dir_a)).status.success());
+    assert!(!run_slime(&["build", "mix.slime", "--target", "c", "--no-simd128", "--lib"], Some(&dir_a)).status.success());
+
+    // Web SIMD defaults: -Oz => false, --opt speed => true, --opt speed --no-simd128 => false.
+    let w_oz = run_slime(&["build", "mix.slime", "--lib", "--target", "web", "--release", "--json", "--out", "oz"], Some(&dir_a));
+    assert!(w_oz.status.success(), "{}", String::from_utf8_lossy(&w_oz.stderr));
+    assert!(String::from_utf8_lossy(&w_oz.stdout).contains(r#""simd128":false"#));
+
+    let w_sp_a = Command::new(env!("CARGO_BIN_EXE_slime"))
+        .current_dir(&dir_a)
+        .env("TMPDIR", &tmp_a)
+        .args(["build", "mix.slime", "--lib", "--target", "web", "--release", "--opt", "speed", "--json", "--out", "sp"])
+        .output()
+        .expect("build web speed a");
+    assert!(w_sp_a.status.success(), "{}", String::from_utf8_lossy(&w_sp_a.stderr));
+    assert!(String::from_utf8_lossy(&w_sp_a.stdout).contains(r#""simd128":true"#));
+
+    let w_sp_b = Command::new(env!("CARGO_BIN_EXE_slime"))
+        .current_dir(&dir_b)
+        .env("TMPDIR", &tmp_b)
+        .args(["build", "mix.slime", "--lib", "--target", "web", "--release", "--opt", "speed", "--json", "--out", "sp"])
+        .output()
+        .expect("build web speed b");
+    assert!(w_sp_b.status.success(), "{}", String::from_utf8_lossy(&w_sp_b.stderr));
+
+    let w_ns = run_slime(&["build", "mix.slime", "--lib", "--target", "web", "--release", "--opt", "speed", "--no-simd128", "--json", "--out", "ns"], Some(&dir_a));
+    assert!(w_ns.status.success(), "{}", String::from_utf8_lossy(&w_ns.stderr));
+    assert!(String::from_utf8_lossy(&w_ns.stdout).contains(r#""simd128":false"#));
+
+    let bytes_a = fs::read(dir_a.join("sp/mix.wasm")).expect("read wasm a");
+    let bytes_b = fs::read(dir_b.join("sp/mix.wasm")).expect("read wasm b");
+    assert_eq!(bytes_a, bytes_b, "WASM differed across distinct source/TMPDIR paths");
+    let text = String::from_utf8_lossy(&bytes_a);
+    assert!(!text.contains("target_cpu_repro") && !text.contains("tmp_a") && !text.contains("alpha/pkg"));
+}

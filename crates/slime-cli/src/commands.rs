@@ -58,7 +58,8 @@ pub struct BuildRequest<'a> {
     /// Use shipping `--release` profile (strips dev/test/replay/HUD/scrubber).
     pub release: bool,
     pub opt: Option<OptLevel>,
-    pub simd128: bool,
+    pub target_cpu: slime_llvm::TargetCpu,
+    pub simd128: Option<bool>,
     pub host_allocator: bool,
     /// Attach native symbols or emit a WebAssembly source map.
     pub debug: bool,
@@ -1181,6 +1182,9 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
         (BuildTarget::Web, _, _, _) | (BuildTarget::Native, true, true, _) => OptLevel::Oz,
         _ => OptLevel::O3,
     });
+    let is_web = matches!(req.target, BuildTarget::Web | BuildTarget::WebWorklet);
+    let simd128 = is_web && req.simd128.unwrap_or(req.release && opt == OptLevel::O3);
+    let mut resolved_cpu_info: Option<slime_llvm::ResolvedCpu> = None;
     let mut costs = crate::specializations::BuildCosts::default();
     let mut emit_build = |options: &CodegenOptions| {
         let mut emitted = slime_llvm::emit_module_with_sources(&mir, options, req.debug.then_some(&sources))
@@ -1192,6 +1196,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
         (BuildTarget::Web, _, _) => {
             let opts = CodegenOptions {
                 target: Target::Wasm32,
+                simd128,
                 opt_level: opt,
                 strip_wasm: !req.debug,
                 host_allocator: req.host_allocator,
@@ -1201,6 +1206,12 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 app_adapter: app_adapter.clone(),
                 ..CodegenOptions::default()
             };
+            resolved_cpu_info = Some(slime_llvm::resolve_target_cpu(
+                Target::Wasm32,
+                slime_llvm::TargetCpu::Generic,
+                "wasm32-unknown-unknown",
+                simd128,
+            ));
             let emitted = emit_build(&opts)?;
             if req.emit_llvm {
                 let ll = out_dir.join(format!("{stem}.ll"));
@@ -1211,7 +1222,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             let wasm_out = out_dir.join(format!("{stem}.wasm"));
             let mut symbols = Vec::new();
             slime_llvm::driver::compile_wasm_with_symbols(
-                &emitted.llvm_ir, &wasm_out, &opts, req.simd128, Some(&mut symbols),
+                &emitted.llvm_ir, &wasm_out, &opts, simd128, Some(&mut symbols),
             ).map_err(|e| e.to_string())?;
             if req.json && !mir.specializations.is_empty() {
                 costs.wasm.extend(symbols.iter().map(|s| (s.name.clone(), s.bytes)));
@@ -1301,7 +1312,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             wasm_out
         }
         (BuildTarget::WebWorklet, _, _) => {
-            build_web_worklet_cartridge(
+            let p = build_web_worklet_cartridge(
                 &stem,
                 &out_dir,
                 interop_opt.as_ref(),
@@ -1311,12 +1322,19 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 mir_profile,
                 wasm_exports,
                 export_aliases,
-                req.simd128,
+                simd128,
                 req.debug,
                 req.emit_llvm,
                 &mut emit_build,
                 &mut artifacts,
-            )?
+            )?;
+            resolved_cpu_info = Some(slime_llvm::resolve_target_cpu(
+                Target::Wasm32,
+                slime_llvm::TargetCpu::Generic,
+                "wasm32-unknown-unknown",
+                simd128,
+            ));
+            p
         }
         (BuildTarget::Clap, _, _) => {
             let rt_dir = find_repo_runtime_dir()
@@ -1332,6 +1350,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 passing,
                 &c_entries,
                 opt,
+                req.target_cpu,
                 mir_profile,
                 export_aliases,
                 req.emit_llvm,
@@ -1349,6 +1368,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 passing,
                 &c_entries,
                 opt,
+                req.target_cpu,
                 mir_profile,
                 export_aliases,
                 req.emit_llvm,
@@ -1367,6 +1387,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 passing,
                 &c_entries,
                 opt,
+                req.target_cpu,
                 mir_profile,
                 export_aliases,
                 req.emit_llvm,
@@ -1384,6 +1405,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 passing,
                 &c_entries,
                 opt,
+                req.target_cpu,
                 mir_profile,
                 export_aliases,
                 req.emit_llvm,
@@ -1397,11 +1419,18 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             export_aliases.extend(wasm_exports.into_iter().map(|name| (name.clone(), name)));
             let opts = CodegenOptions {
                 target: Target::Native,
+                target_cpu: req.target_cpu,
                 opt_level: opt,
                 profile: mir_profile,
                 export_aliases,
                 ..CodegenOptions::default()
             };
+            resolved_cpu_info = Some(slime_llvm::resolve_target_cpu(
+                Target::Native,
+                opts.target_cpu,
+                &opts.native_triple,
+                false,
+            ));
             let emitted = emit_build(&opts)?;
             let mut lib_ir = rewrite_weak_trap_ir(&emitted.llvm_ir);
             if let Some(ref em) = interop_opt {
@@ -1413,7 +1442,12 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 let hdr_path = out_dir.join(format!("{stem}.h"));
                 if !c_entries.is_empty() {
                     let source = format!("{hdr}\n{c_entries}");
-                    lib_ir = slime_llvm::driver::link_c_entries(&lib_ir, &source).map_err(|e| e.to_string())?;
+                    lib_ir = slime_llvm::driver::link_c_entries_for_cpu(
+                        &lib_ir,
+                        &source,
+                        opts.target_cpu,
+                        &opts.native_triple,
+                    ).map_err(|e| e.to_string())?;
                 }
                 fs::write(&hdr_path, hdr)
                     .map_err(|e| format!("failed to write {}: {e}", hdr_path.display()))?;
@@ -1423,7 +1457,11 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             fs::write(&ll, &lib_ir)
                 .map_err(|e| format!("failed to write {}: {e}", ll.display()))?;
             let obj_out = out_dir.join(format!("lib{stem}.o"));
-            let output = ProcessCommand::new("clang")
+            let mut clang_cmd = ProcessCommand::new("clang");
+            if let Some(flag) = opts.target_cpu.clang_flag(&opts.native_triple) {
+                clang_cmd.arg(flag);
+            }
+            let output = clang_cmd
                 .args([opts.opt_level.as_flag(), "-fPIC", "-c", "-x", "ir"])
                 .arg(&ll)
                 .arg("-o")
@@ -1488,12 +1526,19 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
 
             let opts = CodegenOptions {
                 target: Target::Native,
+                target_cpu: req.target_cpu,
                 opt_level: opt,
                 profile: mir_profile,
                 export_aliases,
                 app_adapter: Some(ad),
                 ..CodegenOptions::default()
             };
+            resolved_cpu_info = Some(slime_llvm::resolve_target_cpu(
+                Target::Native,
+                opts.target_cpu,
+                &opts.native_triple,
+                false,
+            ));
             let emitted = emit_build(&opts)?;
             let lib_ir = {
                 let mut out_ir = String::with_capacity(emitted.llvm_ir.len() + 128);
@@ -1523,6 +1568,9 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
 
             let mut cmd = ProcessCommand::new("clang");
             if req.debug { cmd.arg("-g"); }
+            if let Some(flag) = opts.target_cpu.clang_flag(&opts.native_triple) {
+                cmd.arg(flag);
+            }
             cmd.arg(if req.release { opt.as_flag() } else if req.debug { "-O0" } else { "-O2" })
                 .args(["-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"])
                 .arg(format!("-I{}", rt_dir.join("slime-rt-native").display()));
@@ -1566,6 +1614,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             }
             let opts = CodegenOptions {
                 target: Target::Native,
+                target_cpu: req.target_cpu,
                 opt_level: opt,
                 profile: mir_profile,
                 wasm_exports,
@@ -1573,6 +1622,12 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 app_adapter,
                 ..CodegenOptions::default()
             };
+            resolved_cpu_info = Some(slime_llvm::resolve_target_cpu(
+                Target::Native,
+                opts.target_cpu,
+                &opts.native_triple,
+                false,
+            ));
             let emitted = emit_build(&opts)?;
             let bin_out = out_dir.join(&stem);
 
@@ -1612,6 +1667,9 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                     .map_err(|e| format!("failed to write {}: {e}", ll.display()))?;
                 let mut cmd = ProcessCommand::new("clang");
                 if req.debug { cmd.arg("-g"); }
+                if let Some(flag) = opts.target_cpu.clang_flag(&opts.native_triple) {
+                    cmd.arg(flag);
+                }
                 cmd.arg(if req.release { opt.as_flag() } else if req.debug { "-O0" } else { "-O2" })
                     .args(["-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"])
                     .arg(format!("-I{}", rt_dir.join("slime-rt-native").display()))
@@ -1707,9 +1765,29 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             .map(|a| format!("\"{}\"", json_escape(a)))
             .collect::<Vec<_>>()
             .join(",");
+        let default_cpu = CodegenOptions::default();
+        let cpu_info = resolved_cpu_info.unwrap_or_else(|| {
+            slime_llvm::resolve_target_cpu(
+                if is_web { Target::Wasm32 } else { Target::Native },
+                if is_web { slime_llvm::TargetCpu::Generic } else { req.target_cpu },
+                if is_web { "wasm32-unknown-unknown" } else { default_cpu.native_triple.as_str() },
+                simd128,
+            )
+        });
+        let feat_json = cpu_info
+            .features
+            .iter()
+            .map(|f| format!("\"{}\"", json_escape(f)))
+            .collect::<Vec<_>>()
+            .join(",");
         println!(
-            "{{\"ok\":{all_passed},\"profile\":\"{}\",\"optimization\":\"{}\",\"simd128\":{},\"host_allocator\":{},\"artifacts\":[{arts}],\"raw_bytes\":{},\"debug_bytes\":{debug_bytes},\"specializations\":{specializations},\"size\":{size_json}}}",
-            profile_name, opt.as_flag(), req.simd128, req.host_allocator,
+            "{{\"ok\":{all_passed},\"profile\":\"{}\",\"optimization\":\"{}\",\"target_cpu\":\"{}\",\"resolved_cpu\":\"{}\",\"target_features\":[{feat_json}],\"simd128\":{},\"host_allocator\":{},\"artifacts\":[{arts}],\"raw_bytes\":{},\"debug_bytes\":{debug_bytes},\"specializations\":{specializations},\"size\":{size_json}}}",
+            profile_name,
+            opt.as_flag(),
+            json_escape(&cpu_info.requested),
+            json_escape(&cpu_info.cpu),
+            simd128,
+            req.host_allocator,
             size_rep.raw_bytes
         );
     } else {

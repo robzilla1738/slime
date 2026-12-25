@@ -13,7 +13,7 @@ use super::*;
 pub(crate) fn emit_common(out: &mut String) {
     let _ = writeln!(
         out,
-        "define internal void @__slime_col_drop(ptr %c, i32 %col_count) nounwind {{"
+        "define internal void @__slime_col_drop(ptr %c, i32 %col_count) nounwind #0 {{"
     );
     let _ = writeln!(out, "entry:");
     let _ = writeln!(out, "  %cols_p = getelementptr %slime.Columns, ptr %c, i32 0, i32 0");
@@ -30,7 +30,7 @@ pub(crate) fn emit_common(out: &mut String) {
     let _ = writeln!(out, "  %cp = getelementptr ptr, ptr %cols, i32 %i");
     let _ = writeln!(out, "  %cbuf = load ptr, ptr %cp");
     let _ = writeln!(out, "  call void @__slime_free(ptr %cbuf)");
-    let _ = writeln!(out, "  %ni = add i32 %i, 1");
+    let _ = writeln!(out, "  %ni = add nuw i32 %i, 1");
     let _ = writeln!(out, "  br label %loop");
     let _ = writeln!(out, "free_cols:");
     let _ = writeln!(out, "  call void @__slime_free(ptr %cols)");
@@ -84,7 +84,7 @@ pub(crate) fn emit_helpers_for_type(
     // 1. new(i32 %cap) -> %slime.Columns (zero allocations when cap == 0).
     let _ = writeln!(
         out,
-        "define internal %slime.Columns @__slime_col{etid}_new(i32 %cap) nounwind {{"
+        "define internal %slime.Columns @__slime_col{etid}_new(i32 %cap) nounwind #0 {{"
     );
     let _ = writeln!(out, "entry:");
     let _ = writeln!(out, "  %is_z = icmp eq i32 %cap, 0");
@@ -109,7 +109,7 @@ pub(crate) fn emit_helpers_for_type(
     // 2. reserve(ptr %c, i32 %add)
     let _ = writeln!(
         out,
-        "define internal void @__slime_col{etid}_reserve(ptr %c, i32 %add) nounwind {{"
+        "define internal void @__slime_col{etid}_reserve(ptr %c, i32 %add) nounwind #0 {{"
     );
     let _ = writeln!(out, "entry:");
     let _ = writeln!(out, "  %len_p = getelementptr %slime.Columns, ptr %c, i32 0, i32 1");
@@ -172,7 +172,7 @@ pub(crate) fn emit_helpers_for_type(
     // 3. write_at(ptr %c, i32 %idx, row_ty %val)
     let _ = writeln!(
         out,
-        "define internal void @__slime_col{etid}_write_at(ptr %c, i32 %idx, {row_ty} %val) nounwind {{"
+        "define internal void @__slime_col{etid}_write_at(ptr %c, i32 %idx, {row_ty} %val) nounwind #0 {{"
     );
     let _ = writeln!(out, "entry:");
     let _ = writeln!(out, "  %idx64 = zext i32 %idx to i64");
@@ -197,7 +197,7 @@ pub(crate) fn emit_helpers_for_type(
     // 4. read_at(ptr %c, i32 %idx) -> row_ty
     let _ = writeln!(
         out,
-        "define internal {row_ty} @__slime_col{etid}_read_at(ptr %c, i32 %idx) nounwind {{"
+        "define internal {row_ty} @__slime_col{etid}_read_at(ptr %c, i32 %idx) nounwind #0 {{"
     );
     let _ = writeln!(out, "entry:");
     let _ = writeln!(out, "  %idx64 = zext i32 %idx to i64");
@@ -227,7 +227,7 @@ pub(crate) fn emit_helpers_for_type(
     // 5. push(ptr %c, row_ty %val)
     let _ = writeln!(
         out,
-        "define internal void @__slime_col{etid}_push(ptr %c, {row_ty} %val) nounwind {{"
+        "define internal void @__slime_col{etid}_push(ptr %c, {row_ty} %val) nounwind #0 {{"
     );
     let _ = writeln!(out, "entry:");
     let _ = writeln!(out, "  %len_p = getelementptr %slime.Columns, ptr %c, i32 0, i32 1");
@@ -241,7 +241,7 @@ pub(crate) fn emit_helpers_for_type(
     let _ = writeln!(out, "  br label %ins");
     let _ = writeln!(out, "ins:");
     let _ = writeln!(out, "  call void @__slime_col{etid}_write_at(ptr %c, i32 %len, {row_ty} %val)");
-    let _ = writeln!(out, "  %nlen = add i32 %len, 1");
+    let _ = writeln!(out, "  %nlen = add nuw i32 %len, 1");
     let _ = writeln!(out, "  store i32 %nlen, ptr %len_p{hdr_tbaa}");
     let _ = writeln!(out, "  ret void");
     let _ = writeln!(out, "}}");
@@ -249,7 +249,7 @@ pub(crate) fn emit_helpers_for_type(
     // 6. try_push(ptr %c, row_ty %val) -> i1 (@no_alloc safe)
     let _ = writeln!(
         out,
-        "define internal i1 @__slime_col{etid}_try_push(ptr %c, {row_ty} %val) nounwind {{"
+        "define internal i1 @__slime_col{etid}_try_push(ptr %c, {row_ty} %val) nounwind #0 {{"
     );
     let _ = writeln!(out, "entry:");
     let _ = writeln!(out, "  %len_p = getelementptr %slime.Columns, ptr %c, i32 0, i32 1");
@@ -260,7 +260,7 @@ pub(crate) fn emit_helpers_for_type(
     let _ = writeln!(out, "  br i1 %ok, label %ins, label %full");
     let _ = writeln!(out, "ins:");
     let _ = writeln!(out, "  call void @__slime_col{etid}_write_at(ptr %c, i32 %len, {row_ty} %val)");
-    let _ = writeln!(out, "  %nlen = add i32 %len, 1");
+    let _ = writeln!(out, "  %nlen = add nuw i32 %len, 1");
     let _ = writeln!(out, "  store i32 %nlen, ptr %len_p{hdr_tbaa}");
     let _ = writeln!(out, "  ret i1 true");
     let _ = writeln!(out, "full:");
@@ -270,13 +270,13 @@ pub(crate) fn emit_helpers_for_type(
     // 7. remove(ptr %c, i32 %idx) -> row_ty (stable shift-left)
     let _ = writeln!(
         out,
-        "define internal {row_ty} @__slime_col{etid}_remove(ptr %c, i32 %idx) nounwind {{"
+        "define internal {row_ty} @__slime_col{etid}_remove(ptr %c, i32 %idx) nounwind #0 {{"
     );
     let _ = writeln!(out, "entry:");
     let _ = writeln!(out, "  %len_p = getelementptr %slime.Columns, ptr %c, i32 0, i32 1");
     let _ = writeln!(out, "  %len = load i32, ptr %len_p{hdr_tbaa}");
     let _ = writeln!(out, "  %oob = icmp uge i32 %idx, %len");
-    let _ = writeln!(out, "  br i1 %oob, label %fail, label %ok");
+    let _ = writeln!(out, "  br i1 %oob, label %fail, label %ok{}", tbaa.cold_trap_true());
     let _ = writeln!(out, "fail:");
     let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::OutOfBounds as u32);
     let _ = writeln!(out, "  unreachable");
@@ -309,13 +309,13 @@ pub(crate) fn emit_helpers_for_type(
     // 8. swap_remove(ptr %c, i32 %idx) -> row_ty
     let _ = writeln!(
         out,
-        "define internal {row_ty} @__slime_col{etid}_swap_remove(ptr %c, i32 %idx) nounwind {{"
+        "define internal {row_ty} @__slime_col{etid}_swap_remove(ptr %c, i32 %idx) nounwind #0 {{"
     );
     let _ = writeln!(out, "entry:");
     let _ = writeln!(out, "  %len_p = getelementptr %slime.Columns, ptr %c, i32 0, i32 1");
     let _ = writeln!(out, "  %len = load i32, ptr %len_p{hdr_tbaa}");
     let _ = writeln!(out, "  %oob = icmp uge i32 %idx, %len");
-    let _ = writeln!(out, "  br i1 %oob, label %fail, label %ok");
+    let _ = writeln!(out, "  br i1 %oob, label %fail, label %ok{}", tbaa.cold_trap_true());
     let _ = writeln!(out, "fail:");
     let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::OutOfBounds as u32);
     let _ = writeln!(out, "  unreachable");
@@ -337,7 +337,7 @@ pub(crate) fn emit_helpers_for_type(
     if emit_table_conv {
         let _ = writeln!(
             out,
-            "define internal %slime.Columns @__slime_tbl{etid}_into_cols(ptr %t) nounwind {{"
+            "define internal %slime.Columns @__slime_tbl{etid}_into_cols(ptr %t) nounwind #0 {{"
         );
         let _ = writeln!(out, "entry:");
         let _ = writeln!(out, "  %cols_p = getelementptr %slime.Table, ptr %t, i32 0, i32 0");
@@ -364,7 +364,7 @@ pub(crate) fn emit_helpers_for_type(
 
         let _ = writeln!(
             out,
-            "define internal %slime.Table @__slime_col{etid}_into_tbl(ptr %c, i32 %tid) nounwind {{"
+            "define internal %slime.Table @__slime_col{etid}_into_tbl(ptr %c, i32 %tid) nounwind #0 {{"
         );
         let _ = writeln!(out, "entry:");
         let _ = writeln!(out, "  %cols_p = getelementptr %slime.Columns, ptr %c, i32 0, i32 0");
@@ -409,7 +409,7 @@ pub(crate) fn emit_helpers_for_type(
         let _ = writeln!(out, "  store i32 1, ptr %sf");
         let _ = writeln!(out, "  %dp = getelementptr i32, ptr %d2s, i32 %i");
         let _ = writeln!(out, "  store i32 %i, ptr %dp");
-        let _ = writeln!(out, "  %ni = add i32 %i, 1");
+        let _ = writeln!(out, "  %ni = add nuw i32 %i, 1");
         let _ = writeln!(out, "  br label %init_hdr");
         let _ = writeln!(out, "finish:");
         let _ = writeln!(out, "  store %slime.Columns zeroinitializer, ptr %c");
@@ -542,7 +542,7 @@ fn build_bitmask_compactor_fn(
     for (p, _) in extra_params {
         sig_params.push(p.clone());
     }
-    let _ = writeln!(s, "define internal i32 @{helper_name}({}) nounwind {{", sig_params.join(", "));
+    let _ = writeln!(s, "define internal i32 @{helper_name}({}) nounwind #0 {{", sig_params.join(", "));
     let _ = writeln!(s, "entry:");
     let _ = writeln!(s, "  %row_buf = alloca {row_lty}");
     let _ = writeln!(s, "  br label %chunk_hdr");
@@ -564,7 +564,7 @@ fn build_bitmask_compactor_fn(
     let _ = writeln!(s, "eval_hdr:");
     let _ = writeln!(s, "  %j = phi i32 [ 0, %chunk_hdr ], [ %j_next, %eval_hdr ]");
     let _ = writeln!(s, "  %mask_acc = phi i64 [ 0, %chunk_hdr ], [ %mask_next, %eval_hdr ]");
-    let _ = writeln!(s, "  %r_idx = add i32 %base, %j");
+    let _ = writeln!(s, "  %r_idx = add nuw i32 %base, %j");
     let _ = writeln!(s, "  %r64 = zext i32 %r_idx to i64");
     for (ci, (cty, orig_ty, _)) in col_meta.iter().enumerate() {
         let ctbaa = tbaa.col_suffix(ci, orig_ty);
@@ -599,7 +599,7 @@ fn build_bitmask_compactor_fn(
     let _ = writeln!(s, "  %j64 = zext i32 %j to i64");
     let _ = writeln!(s, "  %kbit = shl i64 %kb, %j64");
     let _ = writeln!(s, "  %mask_next = or i64 %mask_acc, %kbit");
-    let _ = writeln!(s, "  %j_next = add i32 %j, 1");
+    let _ = writeln!(s, "  %j_next = add nuw nsw i32 %j, 1");
     let _ = writeln!(s, "  %eval_more = icmp ult i32 %j_next, %clen");
     let _ = writeln!(s, "  br i1 %eval_more, label %eval_hdr, label %eval_done");
 
@@ -655,7 +655,7 @@ fn build_bitmask_compactor_fn(
     let _ = writeln!(s, "  %sbit = trunc i64 %sbit64 to i32");
     let _ = writeln!(s, "  %sw_next = add i32 %sw, %sbit");
     let _ = writeln!(s, "  %sm_next = lshr i64 %sm, 1");
-    let _ = writeln!(s, "  %sj_next = add i32 %sj, 1");
+    let _ = writeln!(s, "  %sj_next = add nuw nsw i32 %sj, 1");
     let _ = writeln!(s, "  %smore = icmp ult i32 %sj_next, %clen");
     let _ = writeln!(s, "  br i1 %smore, label %scatter_hdr, label %chunk_latch");
 
@@ -715,7 +715,7 @@ fn build_bitmask_compactor_fn(
         s,
         "  %w_after = phi i32 [ %w_alive, %fast_alive ], [ %w, %chk_dead ], [ %sw_next, %scatter_hdr ], [ %rw, %run_hdr ]"
     );
-    let _ = writeln!(s, "  %next_base = add i32 %base, %clen");
+    let _ = writeln!(s, "  %next_base = add nuw i32 %base, %clen");
     let _ = writeln!(s, "  %more = icmp ult i32 %next_base, %orig_len");
     let _ = writeln!(s, "  br i1 %more, label %chunk_hdr, label %exit");
 
@@ -786,7 +786,7 @@ fn emit_owned_retain_mut(
     let _ = writeln!(em.out, "{l_latch}:");
     let more = em.next_tmp();
     let _ = writeln!(em.out, "  {w_next} = phi i32 [ {w_inc}, %{l_keep} ], [ {w}, %{l_drop} ]");
-    let _ = writeln!(em.out, "  {r_next} = add i32 {r}, 1");
+    let _ = writeln!(em.out, "  {r_next} = add nuw i32 {r}, 1");
     let _ = writeln!(em.out, "  {more} = icmp ult i32 {r_next}, {orig_len}");
     let _ = writeln!(em.out, "  br i1 {more}, label %{l_hdr}, label %{l_commit}");
 

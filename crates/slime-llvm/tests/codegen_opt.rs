@@ -603,3 +603,383 @@ int main(void) {
         String::from_utf8_lossy(&run.stderr)
     );
 }
+
+#[test]
+fn target_cpu_datalayout_and_matching_attributes() {
+    use slime_llvm::{resolve_target_cpu, target::canonical_datalayout, TargetCpu};
+
+    assert_eq!(TargetCpu::parse("generic").expect("parse generic"), TargetCpu::Generic);
+    assert_eq!(TargetCpu::parse("x86-64-v3").expect("parse x86-64-v3"), TargetCpu::X86_64V3);
+    assert_eq!(TargetCpu::parse("apple-m1").expect("parse apple-m1"), TargetCpu::AppleM1);
+    assert_eq!(TargetCpu::parse("native").expect("parse native"), TargetCpu::Native);
+    assert!(TargetCpu::parse("bogus").is_err());
+
+    assert!(TargetCpu::X86_64V3.validate_for_triple("arm64-apple-darwin").is_err());
+    assert!(TargetCpu::AppleM1.validate_for_triple("x86_64-unknown-linux-gnu").is_err());
+    assert!(TargetCpu::X86_64V3.validate_for_triple("x86_64-unknown-linux-gnu").is_ok());
+    assert!(TargetCpu::AppleM1.validate_for_triple("arm64-apple-darwin").is_ok());
+
+    for (target, triple) in [
+        (Target::Wasm32, "wasm32-unknown-unknown"),
+        (Target::Native, "arm64-apple-darwin"),
+        (Target::Native, "x86_64-unknown-linux-gnu"),
+        (Target::Native, "aarch64-unknown-linux-gnu"),
+    ] {
+        let dl = canonical_datalayout(target, triple).expect("canonical datalayout");
+        assert!(dl.contains("i64:64"), "missing i64:64 for {triple}: {dl}");
+    }
+
+    let wasm_base = resolve_target_cpu(Target::Wasm32, TargetCpu::Generic, "wasm32-unknown-unknown", false);
+    let wasm_simd = resolve_target_cpu(Target::Wasm32, TargetCpu::Generic, "wasm32-unknown-unknown", true);
+    assert_eq!(wasm_base.cpu, "generic");
+    assert!(!wasm_base.features.iter().any(|f| f == "+simd128"));
+    assert!(wasm_simd.features.iter().any(|f| f == "+simd128"));
+
+    let mut m = Module::new("target_attrs");
+    let mut f = Function::new("id_i32", Type::I32, sp());
+    f.is_pub = true;
+    let x = f.add_param("x", Type::I32, false, sp());
+    let b0 = f.add_block();
+    f.block_mut(b0).set_term(Terminator::Return { value: Operand::copy_local(x), span: sp() });
+    m.add_function(f);
+
+    let wasm_opts = CodegenOptions {
+        target: Target::Wasm32,
+        opt_level: OptLevel::O3,
+        simd128: true,
+        ..Default::default()
+    };
+    let wasm_ir = emit_module(&m, &wasm_opts).expect("emit wasm").llvm_ir;
+    assert!(wasm_ir.contains("source_filename = \"slime_module\""));
+    assert!(wasm_ir.contains("target datalayout = \"e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20\""));
+    assert!(wasm_ir.contains("+simd128"));
+    assert!(wasm_ir.contains("define i32 @id_i32(i32 %p0) nounwind #0 {"));
+}
+
+#[test]
+fn enum_sroa_internal_returns_preserve_public_abi() {
+    use slime_mir::{EnumDef, EnumId, VariantDef};
+
+    let mut m = Module::new("enum_sroa");
+    let e_unit = m.add_enum(EnumDef {
+        id: EnumId(0),
+        name: "UnitState".into(),
+        variants: vec![
+            VariantDef { name: "A".into(), payload: vec![], span: sp() },
+            VariantDef { name: "B".into(), payload: vec![], span: sp() },
+        ],
+        is_copy: true,
+        span: sp(),
+    });
+    let e_small = m.add_enum(EnumDef {
+        id: EnumId(1),
+        name: "SmallRes".into(),
+        variants: vec![
+            VariantDef { name: "Ok".into(), payload: vec![Type::I64], span: sp() },
+            VariantDef { name: "Err".into(), payload: vec![], span: sp() },
+        ],
+        is_copy: true,
+        span: sp(),
+    });
+    let e_pair = m.add_enum(EnumDef {
+        id: EnumId(2),
+        name: "PairRes".into(),
+        variants: vec![
+            VariantDef { name: "Ok".into(), payload: vec![Type::I64, Type::I64], span: sp() },
+            VariantDef { name: "Err".into(), payload: vec![], span: sp() },
+        ],
+        is_copy: true,
+        span: sp(),
+    });
+
+    // Internal helpers -> SROA scalarized (`i32`, `{ i32, i64 }`, `{ i32, i64, i64 }`).
+    let mut f_unit = Function::new("mk_unit", Type::Enum(e_unit), sp());
+    let flag = f_unit.add_param("flag", Type::Bool, false, sp());
+    let u_out = f_unit.add_local("out", Type::Enum(e_unit), false, sp());
+    let ub0 = f_unit.add_block();
+    let ubt = f_unit.add_block();
+    let ube = f_unit.add_block();
+    f_unit.block_mut(ub0).set_term(Terminator::Branch {
+        cond: Operand::copy_local(flag),
+        then_block: ubt,
+        else_block: ube,
+        span: sp(),
+    });
+    for (bb, variant) in [(ubt, 0u32), (ube, 1u32)] {
+        f_unit.block_mut(bb).push(Statement::Assign {
+            place: Place::local(u_out),
+            rvalue: Rvalue::Aggregate { kind: AggregateKind::Enum { enum_id: e_unit, variant }, operands: vec![] },
+            span: sp(),
+        });
+        f_unit.block_mut(bb).set_term(Terminator::Return { value: Operand::copy_local(u_out), span: sp() });
+    }
+    let id_unit = m.add_function(f_unit);
+
+    let mut f_small = Function::new("mk_small", Type::Enum(e_small), sp());
+    let sflag = f_small.add_param("flag", Type::Bool, false, sp());
+    let sval = f_small.add_param("val", Type::I64, false, sp());
+    let s_out = f_small.add_local("out", Type::Enum(e_small), false, sp());
+    let sb0 = f_small.add_block();
+    let sbt = f_small.add_block();
+    let sbe = f_small.add_block();
+    f_small.block_mut(sb0).set_term(Terminator::Branch {
+        cond: Operand::copy_local(sflag),
+        then_block: sbt,
+        else_block: sbe,
+        span: sp(),
+    });
+    f_small.block_mut(sbt).push(Statement::Assign {
+        place: Place::local(s_out),
+        rvalue: Rvalue::Aggregate {
+            kind: AggregateKind::Enum { enum_id: e_small, variant: 0 },
+            operands: vec![Operand::copy_local(sval)],
+        },
+        span: sp(),
+    });
+    f_small.block_mut(sbt).set_term(Terminator::Return { value: Operand::copy_local(s_out), span: sp() });
+    f_small.block_mut(sbe).push(Statement::Assign {
+        place: Place::local(s_out),
+        rvalue: Rvalue::Aggregate { kind: AggregateKind::Enum { enum_id: e_small, variant: 1 }, operands: vec![] },
+        span: sp(),
+    });
+    f_small.block_mut(sbe).set_term(Terminator::Return { value: Operand::copy_local(s_out), span: sp() });
+    let id_small = m.add_function(f_small);
+
+    let mut f_pair = Function::new("mk_pair", Type::Enum(e_pair), sp());
+    let pa = f_pair.add_param("a", Type::I64, false, sp());
+    let pb = f_pair.add_param("b", Type::I64, false, sp());
+    let p_out = f_pair.add_local("out", Type::Enum(e_pair), false, sp());
+    let pb0 = f_pair.add_block();
+    f_pair.block_mut(pb0).push(Statement::Assign {
+        place: Place::local(p_out),
+        rvalue: Rvalue::Aggregate {
+            kind: AggregateKind::Enum { enum_id: e_pair, variant: 0 },
+            operands: vec![Operand::copy_local(pa), Operand::copy_local(pb)],
+        },
+        span: sp(),
+    });
+    f_pair.block_mut(pb0).set_term(Terminator::Return { value: Operand::copy_local(p_out), span: sp() });
+    let id_pair = m.add_function(f_pair);
+
+    // Public wrapper must keep `%enum.E1` ABI while calling SROA'd internal helpers.
+    let mut f_pub = Function::new("pub_small", Type::Enum(e_small), sp());
+    f_pub.is_pub = true;
+    let pf = f_pub.add_param("flag", Type::Bool, false, sp());
+    let pv = f_pub.add_param("val", Type::I64, false, sp());
+    let r_u = f_pub.add_local("u", Type::Enum(e_unit), false, sp());
+    let r_s = f_pub.add_local("s", Type::Enum(e_small), false, sp());
+    let r_p = f_pub.add_local("p", Type::Enum(e_pair), false, sp());
+    let eb0 = f_pub.add_block();
+    let eb1 = f_pub.add_block();
+    let eb2 = f_pub.add_block();
+    let eb3 = f_pub.add_block();
+    f_pub.block_mut(eb0).set_term(Terminator::Call {
+        callee: Operand::FuncRef(id_unit),
+        args: vec![Operand::copy_local(pf)],
+        dst: Some(Place::local(r_u)),
+        next: eb1,
+        span: sp(),
+    });
+    f_pub.block_mut(eb1).set_term(Terminator::Call {
+        callee: Operand::FuncRef(id_pair),
+        args: vec![Operand::copy_local(pv), Operand::Const(ConstValue::I64(7))],
+        dst: Some(Place::local(r_p)),
+        next: eb2,
+        span: sp(),
+    });
+    f_pub.block_mut(eb2).set_term(Terminator::Call {
+        callee: Operand::FuncRef(id_small),
+        args: vec![Operand::copy_local(pf), Operand::copy_local(pv)],
+        dst: Some(Place::local(r_s)),
+        next: eb3,
+        span: sp(),
+    });
+    f_pub.block_mut(eb3).set_term(Terminator::Return { value: Operand::copy_local(r_s), span: sp() });
+    m.add_function(f_pub);
+
+    let opts = CodegenOptions { target: Target::Native, opt_level: OptLevel::O3, ..Default::default() };
+    let ir = emit_module(&m, &opts).expect("emit enum_sroa").llvm_ir;
+    assert!(ir.contains("define internal i32 @mk_unit("), "{ir}");
+    assert!(ir.contains("define internal { i32, i64 } @mk_small("), "{ir}");
+    assert!(ir.contains("define internal { i32, i64, i64 } @mk_pair("), "{ir}");
+    assert!(ir.contains("define %enum.E1 @pub_small("), "{ir}");
+
+    let out = temp_out("enum_sroa_nat");
+    let main_c = r#"#include <stdint.h>
+typedef struct { int32_t tag; int64_t pay[1]; } SmallRes;
+extern SmallRes pub_small(uint8_t flag, int64_t val);
+int main(void) {
+    SmallRes a = pub_small(1, 123456789LL);
+    SmallRes b = pub_small(0, 999);
+    if (a.tag != 0 || a.pay[0] != 123456789LL) return 1;
+    if (b.tag != 1) return 2;
+    return 0;
+}
+"#;
+    compile_native(&ir, &out, &opts, Some(main_c)).expect("compile enum_sroa");
+    let run = Command::new(&out).output().expect("run enum_sroa");
+    let _ = std::fs::remove_file(&out);
+    assert!(run.status.success(), "enum_sroa failed: {:?}", run.status);
+}
+
+#[test]
+fn loop_slice_versioning_preserves_trap_codes_and_early_return() {
+    use slime_mir::BinOp;
+
+    let mut m = Module::new("loop_ver");
+    let slice_i32_ty = Type::Slice { elem: Box::new(Type::I32), mutable: false };
+    let mut f = Function::new("find_comma_or_count", Type::U64, sp());
+    f.is_pub = true;
+    let vals = f.add_param("vals", slice_i32_ty, false, sp());
+    let start = f.add_param("start", Type::U64, false, sp());
+    let end = f.add_param("end", Type::U64, false, sp());
+    let i = f.add_local("i", Type::U64, true, sp());
+    let cnt = f.add_local("cnt", Type::U64, true, sp());
+    let cond = f.add_local("cond", Type::Bool, false, sp());
+    let idx_copy = f.add_local("idx_copy", Type::U64, false, sp());
+    let is_comma = f.add_local("is_comma", Type::Bool, false, sp());
+    let next_i = f.add_local("next_i", Type::U64, false, sp());
+
+    let b_entry = f.add_block();
+    let b_hdr = f.add_block();
+    let b_body = f.add_block();
+    let b_hit = f.add_block();
+    let b_cont = f.add_block();
+    let b_exit = f.add_block();
+
+    f.block_mut(b_entry).push(Statement::Assign {
+        place: Place::local(i),
+        rvalue: Rvalue::Use(Operand::copy_local(start)),
+        span: sp(),
+    });
+    f.block_mut(b_entry).push(Statement::Assign {
+        place: Place::local(cnt),
+        rvalue: Rvalue::Use(Operand::Const(ConstValue::U64(0))),
+        span: sp(),
+    });
+    f.block_mut(b_entry).set_term(Terminator::Goto(b_hdr));
+
+    f.block_mut(b_hdr).push(Statement::Assign {
+        place: Place::local(cond),
+        rvalue: Rvalue::BinaryOp {
+            op: BinOp::Lt,
+            lhs: Operand::copy_local(i),
+            rhs: Operand::copy_local(end),
+        },
+        span: sp(),
+    });
+    f.block_mut(b_hdr).set_term(Terminator::Branch {
+        cond: Operand::copy_local(cond),
+        then_block: b_body,
+        else_block: b_exit,
+        span: sp(),
+    });
+
+    f.block_mut(b_body).push(Statement::Assign {
+        place: Place::local(idx_copy),
+        rvalue: Rvalue::Use(Operand::copy_local(i)),
+        span: sp(),
+    });
+    // BinaryOp directly indexing `vals[idx_copy]` (mirrors W4 read_order comma scan).
+    f.block_mut(b_body).push(Statement::Assign {
+        place: Place::local(is_comma),
+        rvalue: Rvalue::BinaryOp {
+            op: BinOp::Eq,
+            lhs: Operand::Copy(Place {
+                local: vals,
+                projections: vec![slime_mir::Projection::Index(idx_copy)],
+            }),
+            rhs: Operand::Const(ConstValue::I32(44)),
+        },
+        span: sp(),
+    });
+    f.block_mut(b_body).set_term(Terminator::Branch {
+        cond: Operand::copy_local(is_comma),
+        then_block: b_hit,
+        else_block: b_cont,
+        span: sp(),
+    });
+
+    f.block_mut(b_hit).set_term(Terminator::Return {
+        value: Operand::copy_local(idx_copy),
+        span: sp(),
+    });
+
+    f.block_mut(b_cont).push(Statement::Assign {
+        place: Place::local(cnt),
+        rvalue: Rvalue::BinaryOp {
+            op: BinOp::CheckedAdd,
+            lhs: Operand::copy_local(cnt),
+            rhs: Operand::Const(ConstValue::U64(1)),
+        },
+        span: sp(),
+    });
+    f.block_mut(b_cont).push(Statement::Assign {
+        place: Place::local(next_i),
+        rvalue: Rvalue::BinaryOp {
+            op: BinOp::CheckedAdd,
+            lhs: Operand::copy_local(i),
+            rhs: Operand::Const(ConstValue::U64(1)),
+        },
+        span: sp(),
+    });
+    f.block_mut(b_cont).push(Statement::Assign {
+        place: Place::local(i),
+        rvalue: Rvalue::Use(Operand::copy_local(next_i)),
+        span: sp(),
+    });
+    f.block_mut(b_cont).set_term(Terminator::Goto(b_hdr));
+
+    f.block_mut(b_exit).set_term(Terminator::Return {
+        value: Operand::copy_local(cnt),
+        span: sp(),
+    });
+    m.add_function(f);
+
+    for target in [Target::Native, Target::Wasm32] {
+        let opts = CodegenOptions { target, opt_level: OptLevel::O3, ..Default::default() };
+        let ir = emit_module(&m, &opts).expect("emit loop_ver").llvm_ir;
+        assert!(ir.contains("lp_chk_"), "missing lp_chk_ on {target:?}:\n{ir}");
+        assert!(ir.contains("_fast:"), "missing fast clone on {target:?}:\n{ir}");
+        assert!(!ir.contains("freeze i1"), "unexpected freeze i1 on {target:?}");
+        let out = temp_out(if target == Target::Native { "loop_ver_nat" } else { "loop_ver_wasm" });
+        if target == Target::Wasm32 {
+            compile_wasm(&ir, &out, &opts).expect("compile loop_ver wasm");
+            let _ = std::fs::remove_file(&out);
+            continue;
+        }
+        let main_c = r#"#include <stdint.h>
+#include <stdlib.h>
+#include <sys/wait.h>
+#include <unistd.h>
+typedef struct { const int32_t *ptr; uint64_t len; } Slice;
+extern uint64_t find_comma_or_count(Slice vals, uint64_t start, uint64_t end);
+static int run_child(void (*fn)(void)) {
+    pid_t pid = fork();
+    if (pid == 0) { fn(); _Exit(0); }
+    int st = 0;
+    waitpid(pid, &st, 0);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+static const int32_t g_buf[4] = { 97, 44, 98, 99 };
+static void t_oob(void) { Slice s = { g_buf, 4 }; (void)find_comma_or_count(s, 2, 10); }
+static void t_null(void) { Slice s = { 0, 5 }; (void)find_comma_or_count(s, 0, 3); }
+static void t_ovf(void) { Slice s = { g_buf, (uint64_t)UINT32_MAX + 1 }; (void)find_comma_or_count(s, 0, 3); }
+int main(void) {
+    Slice s = { g_buf, 4 };
+    if (find_comma_or_count(s, 0, 4) != 1) return 1;   // fast path finds 44 at 1
+    if (find_comma_or_count(s, 2, 4) != 2) return 2;   // fast path counts 2 elems
+    if (find_comma_or_count(s, 0, 10) != 1) return 3;  // slow path returns early on 44 before OOB!
+    if (find_comma_or_count(s, 3, 3) != 0) return 4;   // empty range skips checks
+    if (run_child(t_oob) != 103) return 11;
+    if (run_child(t_null) != 103) return 12;
+    if (run_child(t_ovf) != 101) return 13;
+    return 0;
+}
+"#;
+        compile_native(&ir, &out, &opts, Some(main_c)).expect("compile loop_ver native");
+        let run = Command::new(&out).output().expect("run loop_ver native");
+        let _ = std::fs::remove_file(&out);
+        assert!(run.status.success(), "loop_ver native failed (exit {:?})", run.status.code());
+    }
+}

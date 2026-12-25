@@ -1,0 +1,226 @@
+//! Target triple datalayout, `--target-cpu` tuning, and resolved CPU feature detection.
+//!
+//! Never relaxes checked integer overflow or IEEE-754 floating-point semantics:
+//! only selects legal hardware instruction sets and canonical ABI datalayouts.
+
+use std::process::Command;
+use std::sync::OnceLock;
+
+use crate::emit::{CodegenError, Target};
+
+/// Explicit native CPU tuning tier for LLVM code generation and C compilation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TargetCpu {
+    #[default]
+    Generic,
+    X86_64V3,
+    AppleM1,
+    Native,
+}
+
+impl TargetCpu {
+    pub fn parse(raw: &str) -> Result<Self, CodegenError> {
+        match raw {
+            "generic" => Ok(Self::Generic),
+            "x86-64-v3" => Ok(Self::X86_64V3),
+            "apple-m1" => Ok(Self::AppleM1),
+            "native" => Ok(Self::Native),
+            other => Err(CodegenError::new(format!(
+                "unknown target CPU `{other}` (expected generic|x86-64-v3|apple-m1|native)"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Generic => "generic",
+            Self::X86_64V3 => "x86-64-v3",
+            Self::AppleM1 => "apple-m1",
+            Self::Native => "native",
+        }
+    }
+
+    /// Returns the Clang `-march=` / `-mcpu=` flag matching `self` for `triple`,
+    /// or `None` when baseline target defaults apply.
+    pub fn clang_flag(self, triple: &str) -> Option<String> {
+        let is_x86 = triple.starts_with("x86_64-") || triple.starts_with("i686-");
+        match self {
+            Self::Generic => None,
+            Self::X86_64V3 => Some("-march=x86-64-v3".to_owned()),
+            Self::AppleM1 => Some("-mcpu=apple-m1".to_owned()),
+            Self::Native if is_x86 => Some("-march=native".to_owned()),
+            Self::Native => Some("-mcpu=native".to_owned()),
+        }
+    }
+
+    /// Checks whether `self` is valid for a native target triple.
+    pub fn validate_for_triple(self, triple: &str) -> Result<(), CodegenError> {
+        let is_x86 = triple.starts_with("x86_64-") || triple.starts_with("i686-");
+        let is_arm64 = triple.starts_with("arm64-") || triple.starts_with("aarch64-");
+        match self {
+            Self::X86_64V3 if !is_x86 => Err(CodegenError::new(format!(
+                "--target-cpu x86-64-v3 is only supported on x86-64 triples (got `{triple}`)"
+            ))),
+            Self::AppleM1 if !is_arm64 => Err(CodegenError::new(format!(
+                "--target-cpu apple-m1 is only supported on ARM64 triples (got `{triple}`)"
+            ))),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Concrete CPU model and feature mask reported by the active Clang/LLVM driver.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedCpu {
+    pub requested: String,
+    pub cpu: String,
+    pub features: Vec<String>,
+}
+
+impl ResolvedCpu {
+    pub fn llvm_features_attr(&self) -> String {
+        self.features.join(",")
+    }
+}
+
+/// Canonical LLVM datalayout string for supported triples.
+///
+/// Emitting this explicitly prevents `clang -x ir` from parsing Slime IR under
+/// LLVM's generic fallback layout (which downgrades `i64` alignment to `4`).
+pub fn canonical_datalayout(target: Target, triple: &str) -> Option<&'static str> {
+    if target == Target::Wasm32 {
+        return Some("e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20");
+    }
+    if triple.starts_with("arm64-apple-") || triple.starts_with("aarch64-apple-") {
+        Some("e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32")
+    } else if triple.starts_with("aarch64-") && triple.contains("linux") {
+        Some("e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32")
+    } else if triple.starts_with("x86_64-") && triple.contains("apple") {
+        Some("e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128")
+    } else if triple.starts_with("x86_64-") && triple.contains("windows") {
+        Some("e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128")
+    } else if triple.starts_with("x86_64-") && triple.contains("linux") {
+        Some("e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128")
+    } else {
+        None
+    }
+}
+
+/// Probes Clang's emitted LLVM IR once for the exact `"target-cpu"` and
+/// `"target-features"` attributes so Slime bodies match `link_c_entries`
+/// bit-for-bit without `conflicting target features` inline barriers.
+fn probe_clang_target(triple: &str, cpu_flag: Option<&str>, simd128: bool) -> (String, Vec<String>) {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut cmd = Command::new("clang");
+    cmd.args(["-target", triple]);
+    if let Some(flag) = cpu_flag {
+        cmd.arg(flag);
+    }
+    if simd128 && triple.starts_with("wasm32") {
+        cmd.arg("-msimd128");
+    }
+    cmd.args(["-S", "-emit-llvm", "-x", "c", "-", "-o", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        return (default_cpu_name(triple).to_owned(), Vec::new());
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(b"void __slime_probe(void) {}\n");
+    }
+    let Ok(output) = child.wait_with_output() else {
+        return (default_cpu_name(triple).to_owned(), Vec::new());
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut cpu = None;
+    let mut features = Vec::new();
+    for line in text.lines() {
+        if !line.starts_with("attributes #0 ") {
+            continue;
+        }
+        if let Some(val) = extract_ir_attr(line, "\"target-cpu\"=\"") {
+            cpu = Some(val.to_owned());
+        }
+        if let Some(val) = extract_ir_attr(line, "\"target-features\"=\"") {
+            features = val
+                .split(',')
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+        }
+        break;
+    }
+    let cpu = cpu.unwrap_or_else(|| default_cpu_name(triple).to_owned());
+    (cpu, features)
+}
+
+fn extract_ir_attr<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let start = line.find(key)? + key.len();
+    let end = line[start..].find('"')? + start;
+    Some(&line[start..end])
+}
+
+fn default_cpu_name(triple: &str) -> &'static str {
+    if triple.starts_with("wasm32") {
+        "generic"
+    } else if triple.starts_with("arm64-apple-") || triple.starts_with("aarch64-apple-") {
+        "apple-m1"
+    } else if triple.starts_with("aarch64-") {
+        "generic"
+    } else {
+        "x86-64"
+    }
+}
+
+/// Resolves the concrete target CPU and feature mask for codegen and provenance.
+pub fn resolve_target_cpu(
+    target: Target,
+    requested: TargetCpu,
+    triple: &str,
+    simd128: bool,
+) -> ResolvedCpu {
+    if target == Target::Wasm32 {
+        static WASM_BASE: OnceLock<(String, Vec<String>)> = OnceLock::new();
+        static WASM_SIMD: OnceLock<(String, Vec<String>)> = OnceLock::new();
+        let slot = if simd128 { &WASM_SIMD } else { &WASM_BASE };
+        let (cpu, features) = slot.get_or_init(|| probe_clang_target("wasm32-unknown-unknown", Some("-mcpu=generic"), simd128));
+        return ResolvedCpu {
+            requested: if simd128 { "generic+simd128" } else { "generic" }.to_owned(),
+            cpu: cpu.clone(),
+            features: features.clone(),
+        };
+    }
+
+    // Cache the common host native probe to keep repeated builds fast.
+    if requested == TargetCpu::Native {
+        static NATIVE_CACHE: OnceLock<(String, String, Vec<String>)> = OnceLock::new();
+        if let Some((cached_triple, cpu, features)) = NATIVE_CACHE.get() {
+            if cached_triple == triple {
+                return ResolvedCpu {
+                    requested: requested.as_str().to_owned(),
+                    cpu: cpu.clone(),
+                    features: features.clone(),
+                };
+            }
+        }
+        let flag = requested.clang_flag(triple);
+        let (cpu, features) = probe_clang_target(triple, flag.as_deref(), false);
+        let _ = NATIVE_CACHE.set((triple.to_owned(), cpu.clone(), features.clone()));
+        return ResolvedCpu {
+            requested: requested.as_str().to_owned(),
+            cpu,
+            features,
+        };
+    }
+
+    let flag = requested.clang_flag(triple);
+    let (cpu, features) = probe_clang_target(triple, flag.as_deref(), false);
+    ResolvedCpu {
+        requested: requested.as_str().to_owned(),
+        cpu,
+        features,
+    }
+}

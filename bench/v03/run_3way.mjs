@@ -23,6 +23,7 @@ import {
 import {
   inspectGitProvenance,
   prepareRunDirectory,
+  resolveTargetCpuInfo,
   sha256File,
 } from "../lib/provenance.mjs";
 import {
@@ -486,6 +487,7 @@ function verifyBloodW6(exePath, buildTmp) {
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const targetCpu = opts.targetCpu ?? defaultTargetCpu();
+  const resolvedCpuInfo = resolveTargetCpuInfo(targetCpu, repoRoot);
   const bloodEnv = { ...process.env, BLOOD_CPU: targetCpu };
   const tsStamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
   const outDir = prepareRunDirectory(
@@ -536,7 +538,7 @@ async function main() {
   }
 
   function link3Way(macro, slimeSrc, rustLib, bloodPkgName, outName) {
-    execStrict(opts.slimeBin, ["build", slimeSrc, "--lib", "--target", "c", "--release", "--out", buildTmp]);
+    execStrict(opts.slimeBin, ["build", slimeSrc, "--lib", "--target", "c", "--target-cpu", targetCpu, "--release", "--out", buildTmp]);
     const stem = path.basename(slimeSrc, ".slime");
     const slimeObj = path.join(buildTmp, `lib${stem}.o`);
     const exe = path.join(buildTmp, outName);
@@ -827,11 +829,13 @@ async function main() {
       },
       flags: {
         target_cpu: targetCpu,
+        resolved_cpu: resolvedCpuInfo.resolved_cpu,
+        target_features: resolvedCpuInfo.target_features,
         rust_flags: rustFlags,
         clang_flags: clangFlags,
         blood_flags: ["build", "--release", "--opt", "3", "--emit", "staticlib"],
         blood_cpu_env: targetCpu,
-        slime_flags: ["build", "<file>", "--lib", "--target", "c", "--release"],
+        slime_flags: ["build", "<file>", "--lib", "--target", "c", "--target-cpu", targetCpu, "--release"],
       },
       config: {
         pilot: opts.pilot,

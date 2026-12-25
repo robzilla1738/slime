@@ -380,7 +380,38 @@ export function resolveAndVerifySlimeCli(
   };
 }
 
-export function collectHostEnvironment(repoRoot) {
+export function resolveTargetCpuInfo(requestedCpu = null, repoRoot = process.cwd()) {
+  const requested = requestedCpu ?? (
+    process.arch === "x64"
+      ? "generic"
+      : process.platform === "darwin" && process.arch === "arm64"
+        ? "apple-m1"
+        : "generic"
+  );
+  const args = ["-S", "-emit-llvm", "-x", "c", "-", "-o", "-"];
+  if (requested === "x86-64-v3") args.unshift("-march=x86-64-v3");
+  else if (requested === "apple-m1") args.unshift("-mcpu=apple-m1");
+  else if (requested === "native") args.unshift(process.arch === "x64" ? "-march=native" : "-mcpu=native");
+  const res = spawnSync("clang", args, {
+    cwd: repoRoot,
+    input: "void __slime_probe(void) {}\n",
+    encoding: "utf8",
+  });
+  const text = `${res.stdout ?? ""}`;
+  let resolvedCpu = requested;
+  let features = [];
+  for (const line of text.split("\n")) {
+    if (!line.startsWith("attributes #0 ")) continue;
+    const cpuMatch = line.match(/"target-cpu"="([^"]+)"/);
+    if (cpuMatch) resolvedCpu = cpuMatch[1];
+    const featMatch = line.match(/"target-features"="([^"]+)"/);
+    if (featMatch) features = featMatch[1].split(",").filter(Boolean);
+    break;
+  }
+  return { requested, resolved_cpu: resolvedCpu, target_features: features };
+}
+
+export function collectHostEnvironment(repoRoot, { targetCpu = null } = {}) {
   let cpuFlags = [];
   try {
     const cpuinfo = fs.readFileSync("/proc/cpuinfo", "utf8");
@@ -415,6 +446,7 @@ export function collectHostEnvironment(repoRoot) {
     kernel_release: os.release(),
     cpus: os.cpus().length,
     cpu_model: cpuModel,
+    target_cpu: resolveTargetCpuInfo(targetCpu, repoRoot),
     cpu_flags_sample: cpuFlags.filter((f) =>
       /^(sse2|sse4_1|sse4_2|avx|avx2|fma|avx512f|avx512dq|avx512bw|avx512vl|bmi1|bmi2|popcnt)$/.test(
         f,

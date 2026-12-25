@@ -6,9 +6,11 @@ mod debug;
 pub mod driver;
 pub mod emit;
 mod slice_dom;
+pub mod target;
 mod tbaa;
 mod wasm_math;
 
 pub use app_adapter::{AppAdapterObserver, AppAdapterSpec};
 pub use driver::{compile_native, compile_wasm, CompileArtifact};
 pub use emit::{emit_module, emit_module_with_sources, CodegenError, CodegenOptions, EmittedModule, OptLevel, Target, TrapMode};
+pub use target::{resolve_target_cpu, ResolvedCpu, TargetCpu};

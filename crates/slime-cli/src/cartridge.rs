@@ -121,10 +121,17 @@ pub(crate) fn link_c_entries_for_target(
     triple: Option<&str>,
     sysroot: Option<&str>,
     pic: bool,
+    target_cpu: slime_llvm::TargetCpu,
 ) -> Result<String, String> {
+    let eff_triple = triple
+        .map(str::to_owned)
+        .unwrap_or_else(|| CodegenOptions::default().native_triple);
+    target_cpu.validate_for_triple(&eff_triple).map_err(|e| e.to_string())?;
     if triple.is_none() && sysroot.is_none() && pic {
-        return slime_llvm::driver::link_c_entries(ir, source).map_err(|e| e.to_string());
+        return slime_llvm::driver::link_c_entries_for_cpu(ir, source, target_cpu, &eff_triple)
+            .map_err(|e| e.to_string());
     }
+    let cpu_flag = target_cpu.clang_flag(&eff_triple);
     let tmp = unique_temp_dir("slime_c_target");
     fs::create_dir_all(&tmp).map_err(|e| format!("failed to create temp dir: {e}"))?;
     let ll = tmp.join("module.ll");
@@ -153,6 +160,9 @@ pub(crate) fn link_c_entries_for_target(
         if let Some(t) = triple {
             bc_cmd.args(["-target", t, "-Wno-override-module"]);
         }
+        if let Some(flag) = &cpu_flag {
+            bc_cmd.arg(flag);
+        }
         if let Some(sdk) = sysroot {
             bc_cmd.args(["-isysroot", sdk]);
         }
@@ -170,6 +180,9 @@ pub(crate) fn link_c_entries_for_target(
         c_cmd.current_dir(&tmp).arg("-std=c11");
         if let Some(t) = triple {
             c_cmd.args(["-target", t]);
+        }
+        if let Some(flag) = &cpu_flag {
+            c_cmd.arg(flag);
         }
         if let Some(sdk) = sysroot {
             c_cmd.args(["-isysroot", sdk]);
@@ -287,6 +300,7 @@ pub(crate) fn build_swift_cartridge(
     passing: impl Fn(&str, usize) -> Passing,
     c_entries: &str,
     opt: OptLevel,
+    target_cpu: slime_llvm::TargetCpu,
     mir_profile: slime_mir::BuildProfile,
     export_aliases: Vec<(String, String)>,
     emit_llvm: bool,
@@ -330,8 +344,14 @@ pub(crate) fn build_swift_cartridge(
             let hdir = sdir.join("headers");
             fs::create_dir_all(&hdir)
                 .map_err(|e| format!("failed to create slice dir {}: {e}", hdir.display()))?;
+            let slice_cpu = if target_cpu == slime_llvm::TargetCpu::Native && slice.name != "macos-arm64" {
+                slime_llvm::TargetCpu::Generic
+            } else {
+                target_cpu
+            };
             let opts = CodegenOptions {
                 target: Target::Native,
+                target_cpu: slice_cpu,
                 opt_level: opt,
                 profile: mir_profile,
                 native_triple: slice.triple.to_owned(),
@@ -348,6 +368,7 @@ pub(crate) fn build_swift_cartridge(
                     Some(slice.triple),
                     Some(&slice.sdk_path),
                     true,
+                    slice_cpu,
                 )?;
             }
             let ll = sdir.join(format!("{stem}.ll"));
@@ -360,7 +381,11 @@ pub(crate) fn build_swift_cartridge(
                 artifacts.push(out_ll.display().to_string());
             }
             let obj = sdir.join(format!("lib{stem}.o"));
-            let compile = ProcessCommand::new("clang")
+            let mut cc = ProcessCommand::new("clang");
+            if let Some(flag) = slice_cpu.clang_flag(slice.triple) {
+                cc.arg(flag);
+            }
+            let compile = cc
                 .args([
                     "-target",
                     slice.triple,
@@ -491,6 +516,7 @@ pub(crate) fn build_rust_cartridge(
     passing: impl Fn(&str, usize) -> Passing,
     c_entries: &str,
     opt: OptLevel,
+    target_cpu: slime_llvm::TargetCpu,
     mir_profile: slime_mir::BuildProfile,
     export_aliases: Vec<(String, String)>,
     emit_llvm: bool,
@@ -499,6 +525,7 @@ pub(crate) fn build_rust_cartridge(
 ) -> Result<PathBuf, String> {
     let opts = CodegenOptions {
         target: Target::Native,
+        target_cpu,
         opt_level: opt,
         profile: mir_profile,
         export_aliases,
@@ -515,7 +542,7 @@ pub(crate) fn build_rust_cartridge(
         .map_err(|e| e.to_string())?;
         if !c_entries.is_empty() {
             let source = format!("{hdr}\n{c_entries}");
-            lib_ir = link_c_entries_for_target(&lib_ir, &source, None, None, true)?;
+            lib_ir = link_c_entries_for_target(&lib_ir, &source, None, None, true, target_cpu)?;
         }
         let hdr_path = out_dir.join(format!("{stem}.h"));
         fs::write(&hdr_path, &hdr)
@@ -526,7 +553,11 @@ pub(crate) fn build_rust_cartridge(
     let ll = out_dir.join(format!("{stem}.ll"));
     fs::write(&ll, &lib_ir).map_err(|e| format!("failed to write {}: {e}", ll.display()))?;
     let obj_out = out_dir.join(format!("lib{stem}.o"));
-    let output = ProcessCommand::new("clang")
+    let mut clang_cmd = ProcessCommand::new("clang");
+    if let Some(flag) = target_cpu.clang_flag(&opts.native_triple) {
+        clang_cmd.arg(flag);
+    }
+    let output = clang_cmd
         .args([opts.opt_level.as_flag(), "-fPIC", "-c", "-x", "ir"])
         .arg(&ll)
         .arg("-o")
@@ -608,6 +639,7 @@ pub(crate) fn build_windows_msvc_cartridge(
     passing: impl Fn(&str, usize) -> Passing,
     c_entries: &str,
     opt: OptLevel,
+    target_cpu: slime_llvm::TargetCpu,
     mir_profile: slime_mir::BuildProfile,
     export_aliases: Vec<(String, String)>,
     emit_llvm: bool,
@@ -615,8 +647,14 @@ pub(crate) fn build_windows_msvc_cartridge(
     artifacts: &mut Vec<String>,
 ) -> Result<PathBuf, String> {
     const TRIPLE: &str = "x86_64-pc-windows-msvc";
+    let win_cpu = if target_cpu == slime_llvm::TargetCpu::X86_64V3 {
+        target_cpu
+    } else {
+        slime_llvm::TargetCpu::Generic
+    };
     let opts = CodegenOptions {
         target: Target::Native,
+        target_cpu: win_cpu,
         opt_level: opt,
         profile: mir_profile,
         native_triple: TRIPLE.to_owned(),
@@ -634,7 +672,7 @@ pub(crate) fn build_windows_msvc_cartridge(
         .map_err(|e| e.to_string())?;
         if !c_entries.is_empty() {
             let source = format!("{hdr}\n{c_entries}");
-            lib_ir = link_c_entries_for_target(&lib_ir, &source, Some(TRIPLE), None, false)?;
+            lib_ir = link_c_entries_for_target(&lib_ir, &source, Some(TRIPLE), None, false, win_cpu)?;
         }
         let hdr_path = out_dir.join(format!("{stem}.h"));
         fs::write(&hdr_path, &hdr)
@@ -645,7 +683,11 @@ pub(crate) fn build_windows_msvc_cartridge(
     let ll = out_dir.join(format!("{stem}.ll"));
     fs::write(&ll, &lib_ir).map_err(|e| format!("failed to write {}: {e}", ll.display()))?;
     let obj_out = out_dir.join(format!("{stem}.obj"));
-    let output = ProcessCommand::new("clang")
+    let mut win_cc = ProcessCommand::new("clang");
+    if let Some(flag) = win_cpu.clang_flag(TRIPLE) {
+        win_cc.arg(flag);
+    }
+    let output = win_cc
         .args([
             "-target",
             TRIPLE,
@@ -734,6 +776,7 @@ pub(crate) fn build_web_worklet_cartridge(
 
     let opts = CodegenOptions {
         target: Target::Wasm32,
+        simd128,
         opt_level: opt,
         strip_wasm: !debug,
         host_allocator: false,
@@ -805,6 +848,7 @@ pub(crate) fn build_clap_cartridge(
     passing: impl Fn(&str, usize) -> Passing,
     c_entries: &str,
     opt: OptLevel,
+    target_cpu: slime_llvm::TargetCpu,
     mir_profile: slime_mir::BuildProfile,
     export_aliases: Vec<(String, String)>,
     emit_llvm: bool,
@@ -827,6 +871,7 @@ pub(crate) fn build_clap_cartridge(
 
     let opts = CodegenOptions {
         target: Target::Native,
+        target_cpu,
         opt_level: opt,
         profile: mir_profile,
         export_aliases: export_aliases.clone(),
@@ -842,7 +887,7 @@ pub(crate) fn build_clap_cartridge(
     .map_err(|e| e.to_string())?;
     if !c_entries.is_empty() {
         let source = format!("{hdr}\n{c_entries}");
-        lib_ir = link_c_entries_for_target(&lib_ir, &source, None, None, true)?;
+        lib_ir = link_c_entries_for_target(&lib_ir, &source, None, None, true, target_cpu)?;
     }
 
     let hdr_name = format!("{stem}.h");
@@ -890,7 +935,11 @@ pub(crate) fn build_clap_cartridge(
             .map_err(|e| format!("failed to stage slime_clap_desc.h: {e}"))?;
 
         let dsp_obj = tmp.join(format!("{stem}_dsp.o"));
-        let compile_dsp = ProcessCommand::new("clang")
+        let mut dsp_cc = ProcessCommand::new("clang");
+        if let Some(flag) = target_cpu.clang_flag(&opts.native_triple) {
+            dsp_cc.arg(flag);
+        }
+        let compile_dsp = dsp_cc
             .args([opt.as_flag(), "-fPIC", "-c", "-x", "ir"])
             .arg(&ll)
             .arg("-o")
@@ -1013,8 +1062,14 @@ pub(crate) fn build_clap_cartridge(
 
         // Cross-emit Windows x86-64 MSVC COFF DSP object for Windows .clap DLL packaging.
         const WIN_TRIPLE: &str = "x86_64-pc-windows-msvc";
+        let win_cpu = if target_cpu == slime_llvm::TargetCpu::X86_64V3 {
+            target_cpu
+        } else {
+            slime_llvm::TargetCpu::Generic
+        };
         let win_opts = CodegenOptions {
             target: Target::Native,
+            target_cpu: win_cpu,
             opt_level: opt,
             profile: mir_profile,
             native_triple: WIN_TRIPLE.to_owned(),
@@ -1025,7 +1080,7 @@ pub(crate) fn build_clap_cartridge(
         let mut win_ir = rewrite_weak_trap_ir(&win_emitted.llvm_ir);
         if !c_entries.is_empty() {
             let source = format!("{hdr}\n{c_entries}");
-            win_ir = link_c_entries_for_target(&win_ir, &source, Some(WIN_TRIPLE), None, false)?;
+            win_ir = link_c_entries_for_target(&win_ir, &source, Some(WIN_TRIPLE), None, false, win_cpu)?;
         }
         let win_ll = tmp.join(format!("{stem}_win64.ll"));
         fs::write(&win_ll, &win_ir)

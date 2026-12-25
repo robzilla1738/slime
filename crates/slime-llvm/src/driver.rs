@@ -39,6 +39,7 @@ pub fn compile_native(
     if options.target != Target::Native {
         return Err(CodegenError::new("compile_native requires Target::Native"));
     }
+    options.target_cpu.validate_for_triple(&options.native_triple)?;
     let tmp = unique_temp_dir("slime_native");
     let ll_path = tmp.join("module.ll");
     let debug = llvm_ir.contains("!llvm.dbg.cu = ");
@@ -72,6 +73,9 @@ pub fn compile_native(
 
     let mut cmd = Command::new("clang");
     if debug { cmd.arg("-g"); }
+    if let Some(cpu_flag) = options.target_cpu.clang_flag(&options.native_triple) {
+        cmd.arg(cpu_flag);
+    }
     cmd.arg(options.opt_level.as_flag())
         .arg("-x")
         .arg("ir")
@@ -169,9 +173,11 @@ pub fn compile_wasm_with_symbols(
     // with `options.opt_level.as_flag()` before linking.
     let mut cmd = Command::new("clang");
     cmd.arg("--target=wasm32-unknown-unknown")
+        .arg("-mcpu=generic")
         .arg("-nostdlib")
         .arg("-Wl,--no-entry")
-        .arg("-Wl,--gc-sections");
+        .arg("-Wl,--gc-sections")
+        .arg("-Wl,--strip-debug");
 
     if simd128 {
         cmd.arg("-msimd128");
@@ -219,7 +225,11 @@ pub fn compile_wasm_with_symbols(
     // copies. The default linker stack can be smaller than a single frame.
     let obj = tmp.join("module.o");
     let mut compile = Command::new("clang");
-    compile.arg("--target=wasm32-unknown-unknown").arg(options.opt_level.as_flag());
+    compile
+        .arg("--target=wasm32-unknown-unknown")
+        .arg("-mcpu=generic")
+        .arg("-fno-ident")
+        .arg(options.opt_level.as_flag());
     if simd128 {
         compile.arg("-msimd128");
     }
@@ -235,10 +245,15 @@ pub fn compile_wasm_with_symbols(
     let stack = wasm_stack_size(&usage)?;
     cmd.arg(format!("-Wl,--stack-first,-z,stack-size={stack}"))
         .arg(&obj).arg("-o").arg(out_path);
+    let prefix_map = format!("-ffile-prefix-map={}=/slime-build", tmp.display());
     let compile_c = |src: &Path, extra: &[String]| -> Result<PathBuf, CodegenError> {
         let obj = src.with_extension("o");
         let mut cc = Command::new("clang");
         cc.arg("--target=wasm32-unknown-unknown")
+            .arg("-mcpu=generic")
+            .arg("-fno-ident")
+            .arg("-ffp-contract=off")
+            .arg(&prefix_map)
             .arg(options.opt_level.as_flag());
         if simd128 {
             cc.arg("-msimd128");
@@ -555,6 +570,19 @@ fn parse_code_bodies(payload: &[u8]) -> Result<Vec<(usize, usize)>, CodegenError
 /// Compile C entry points and link their checked declarations with the
 /// Slime bodies before optimizing. Both inputs use the same Clang version.
 pub fn link_c_entries(ir: &str, source: &str) -> Result<String, CodegenError> {
+    link_c_entries_for_cpu(ir, source, crate::target::TargetCpu::Generic, &CodegenOptions::default().native_triple)
+}
+
+/// Same as [`link_c_entries`], applying matching `-march=`/`-mcpu=` flags so
+/// wrapper entry points and Slime bodies share identical target attributes.
+pub fn link_c_entries_for_cpu(
+    ir: &str,
+    source: &str,
+    target_cpu: crate::target::TargetCpu,
+    triple: &str,
+) -> Result<String, CodegenError> {
+    target_cpu.validate_for_triple(triple)?;
+    let cpu_flag = target_cpu.clang_flag(triple);
     let tmp = unique_temp_dir("slime_c_abi");
     let ll = tmp.join("module.ll");
     let bc = tmp.join("module.bc");
@@ -569,11 +597,20 @@ pub fn link_c_entries(ir: &str, source: &str) -> Result<String, CodegenError> {
     let result = (|| {
         fs::write(&ll, ir).and_then(|_| fs::write(&c, source))
             .map_err(|e| CodegenError::new(format!("cannot stage C exports: {e}")))?;
-        run(Command::new("clang").args(["-x", "ir", "-fPIC", "-emit-llvm", "-c"])
-            .arg(&ll).arg("-o").arg(&bc))?;
-        let linked = run(Command::new("clang").current_dir(&tmp)
-            .args(["-std=c11", "-fPIC", "-S", "-emit-llvm", "-O1", "-Xclang", "-disable-llvm-passes",
-                   "-Xclang", "-mlink-bitcode-file", "-Xclang", "module.bc", "exports.c", "-o", "-"]))?;
+        let mut bc_cmd = Command::new("clang");
+        if let Some(flag) = &cpu_flag {
+            bc_cmd.arg(flag);
+        }
+        run(bc_cmd.args(["-x", "ir", "-fPIC", "-emit-llvm", "-c"]).arg(&ll).arg("-o").arg(&bc))?;
+        let mut c_cmd = Command::new("clang");
+        c_cmd.current_dir(&tmp);
+        if let Some(flag) = &cpu_flag {
+            c_cmd.arg(flag);
+        }
+        let linked = run(c_cmd.args([
+            "-std=c11", "-fPIC", "-S", "-emit-llvm", "-O1", "-Xclang", "-disable-llvm-passes",
+            "-Xclang", "-mlink-bitcode-file", "-Xclang", "module.bc", "exports.c", "-o", "-",
+        ]))?;
         String::from_utf8(linked).map_err(|e| CodegenError::new(format!("invalid LLVM output: {e}")))
     })();
     let _ = fs::remove_dir_all(tmp);
