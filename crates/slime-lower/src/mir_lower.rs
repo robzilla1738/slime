@@ -769,7 +769,7 @@ impl<'a> MirLowerCtx<'a> {
             v
         };
         for (did, fid) in entries {
-            let hfn = self.hir.fns[&did].clone();
+            let hfn = &self.hir.fns[&did];
             if let Some(old) = reuse.filter(|old| old.definitions.contains(&did)) {
                 let previous = old.previous_hir.fns.get(&did);
                 let previous_fn = old.previous.functions.get(fid.index());
@@ -801,8 +801,11 @@ impl<'a> MirLowerCtx<'a> {
                     }
                 }
             }
-            if let Some(ref body) = hfn.body {
-                self.lower_fn_body(&hfn, fid, body);
+            if hfn.body.is_some() {
+                // Reused bodies need only their spans and source text. Clone
+                // the HIR body only when lowering must mutate this context.
+                let hfn = hfn.clone();
+                self.lower_fn_body(&hfn, fid, hfn.body.as_ref().expect("function body"));
             }
         }
     }
