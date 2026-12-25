@@ -274,7 +274,7 @@ Postfix       = '(' CallArgs? ')'
               | '?' ;
 
 CallArgs      = CallArg (',' CallArg)* ','? ;
-CallArg       = IDENT ':' Expr        // named argument
+CallArg       = IDENT ':' ('mut' | 'take')? Expr // named argument
               | ('mut' | 'take') Expr // call-site mode marker
               | Expr ;
 
@@ -296,9 +296,14 @@ ContinueExpr  = 'continue' ;
 Disambiguation rules:
 1. **`NoStructExpr`:** Struct literals `Path { ... }` are disallowed directly in `if`/`while`/`match` headers and `for` iterables to prevent ambiguity with the opening `{` of the body. Wrap in parentheses `(Foo { x: 1 })` when needed.
 2. **`RefinementExpr`:** Expressions after `where` on struct fields or function parameters exclude struct literals and stop at `,`, `)`, or `}`.
-3. **Call-site `mut` vs named arg:** `foo(mut x)` and `foo(take x)` are positional call-site mode markers (`mut` and `take` are keywords, never labels). `foo(ticks: 40)` is a named argument for value/read parameters. Combining both (`foo(ticks: mut x)`) is not valid in v0.1.
+3. **Call-site `mut` vs named arg:** `foo(mut x)` and `foo(take x)` are positional call-site mode markers (`mut` and `take` are keywords, never labels). `foo(ticks: 40)` is a named value argument; `foo(ticks: mut x)` names a mutable argument.
 4. **Closures with `||`:** In prefix position, `|| expr` always lexes/parses as a zero-parameter closure. In infix position, `||` always parses as logical OR.
 5. **Defaults after `where`:** When a struct field or function parameter has both a `where` refinement and a default value, the refinement precedes `= default_expr` (e.g., `life: f32 where self >= 0.0 = 1.0`). Default expressions on struct fields must be pure constant/constructor expressions validated against the field's `where` predicate (enabling deterministic schema upgrades in `slime dev`).
+
+Explicit call arguments evaluate exactly once in source order, regardless of
+their labels. Omitted defaults evaluate afterward in parameter declaration
+order. Evaluated values are then passed in parameter order. Supplying one
+parameter twice is an error.
 
 ### 2.5 Patterns
 ```ebnf

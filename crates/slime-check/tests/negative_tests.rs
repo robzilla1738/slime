@@ -35,6 +35,14 @@ fn assert_rejected_with(src: &str, code: &str, substr: &str) {
 }
 
 #[test]
+fn rejects_duplicate_named_and_positional_call_slots() {
+    for call in ["f(a: 1u32, a: 2u32)", "f(a: 1u32, 2u32)"] {
+        let source = format!("fn f(a: u32, b: u32) -> u32 {{ a + b }}\nfn g() -> u32 {{ {call} }}");
+        assert_rejected_with(&source, "E0309", "supplied more than once");
+    }
+}
+
+#[test]
 fn rejects_type_mismatch_and_invalid_numeric_mixing() {
     assert_rejected_with(
         "fn f() -> i32 { 1i32 + 1u32 }",

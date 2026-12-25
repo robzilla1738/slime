@@ -2257,6 +2257,13 @@ impl<'a> Checker<'a> {
                 );
                 continue;
             };
+            if satisfied[idx] {
+                self.diagnostics.push(
+                    Diagnostic::error(format!("parameter `{}` of `{fn_name}` was supplied more than once", params[idx].0))
+                        .with_code("E0309")
+                        .with_primary(arg.span, "duplicate call argument"),
+                );
+            }
             satisfied[idx] = true;
             let (ref pname, pmode, ref raw_pty, _, ref pref) = params[idx];
             let pty = subst_ty(raw_pty, g_vars);

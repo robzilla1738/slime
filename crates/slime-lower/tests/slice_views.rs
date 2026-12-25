@@ -258,3 +258,20 @@ fn mutable_range_loans_require_exclusive_writable_storage() {
         assert!(errors.iter().any(|d| d.code.is_some_and(|c| c.as_str() == code)), "{body}: {errors:?}");
     }
 }
+
+#[test]
+fn collection_view_before_later_growth_keeps_its_shared_loan() {
+    let source = r#"
+fn first(a: [u32], n: u32) -> u32 { a[0usize] + n }
+fn grow(mut v: Vec<u32>) -> u32 { v.push(9u32); 0u32 }
+fn bad() -> u32 {
+    let mut v: Vec<u32> = Vec.new()
+    v.push(7u32)
+    first(v, grow(mut v))
+}
+"#;
+    let mut mir = compile_to_mir_for_target("loan_order", source, BuildProfile::Dev, PointerWidth::W64)
+        .expect("lower");
+    let errors = verify_all(&mut mir).expect_err("later growth conflicts with earlier shared view");
+    assert!(errors.iter().any(|error| error.code == "E_ALIAS_CONFLICT"), "{errors:?}");
+}

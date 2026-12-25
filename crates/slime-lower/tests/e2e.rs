@@ -857,6 +857,7 @@ fn edit(mut m: [u32]) -> u32 {
     fill(mut m[4usize..4usize])
     sum(m[1usize..3usize])
 }
+
 @export("exercise")
 pub fn exercise() -> u32 {
     let mut m = [1u32, 2u32, 3u32, 4u32]
@@ -917,6 +918,69 @@ pub fn bounds(lo: usize, hi: usize) -> u32 {
         for (lo, hi) in [(2, 1), (1, 5)] {
             assert!(matches!(vm.call_by_name("bounds", vec![index(lo), index(hi)]),
                 Err(VmError::Trap { code: TrapCode::OutOfBounds, .. })));
+        }
+    }
+}
+
+#[test]
+fn call_arguments_evaluate_once_in_source_order_before_formal_reordering() {
+    let src = r#"
+fn zero_index(mut x: usize) -> u32 { x = 0usize; 5u32 }
+fn zero_value(mut x: u32) -> u32 { x = 0u32; 5u32 }
+fn fill(mut a: [u32], n: u32) { a[0usize] = n }
+fn choose(first: u32, second: u32) -> u32 { first * 10u32 + second }
+fn defaulted(first: u32 = 2u32, second: u32 = 3u32) -> u32 { first * 10u32 + second }
+fn first(a: [u32], n: u32) -> u32 { a[0usize] + n }
+fn grow(mut v: Vec<u32>) -> u32 {
+    for k in 0usize..1000usize { v.push(k.to_u32()) }
+    0u32
+}
+@export("range_order")
+pub fn range_order() -> u32 {
+    let mut m = [1u32, 2u32, 3u32]
+    let mut start = 1usize
+    fill(n: zero_index(mut start), a: mut m[start..2usize])
+    m[0usize] * 100u32 + m[1usize] * 10u32 + m[2usize]
+}
+@export("named_order")
+pub fn named_order() -> u32 {
+    let mut x = 1u32
+    choose(second: zero_value(mut x), first: x)
+}
+@export("positional_order")
+pub fn positional_order() -> u32 {
+    let mut x = 1u32
+    choose(x, zero_value(mut x))
+}
+@export("vec_named_order")
+pub fn vec_named_order() -> u32 {
+    let mut v: Vec<u32> = Vec.new()
+    v.push(7u32)
+    first(n: grow(mut v), a: v)
+}
+@export("default_order")
+pub fn default_order() -> u32 { defaulted(second: 9u32) }
+"#;
+    for width in [PointerWidth::W32, PointerWidth::W64] {
+        let mut mir = compile_to_mir_for_target("call_order", src, BuildProfile::Release, width).expect("lower");
+        verify_all(&mut mir).expect("verify");
+        let mut vm = Vm::new(&mir);
+        for (name, expected) in [("range_order", 523), ("named_order", 5), ("positional_order", 15), ("vec_named_order", 7), ("default_order", 29)] {
+            assert_eq!(vm.call_by_name(name, vec![]), Ok(Value::U32(expected)), "{name}");
+        }
+        if width == PointerWidth::W32 {
+            let opts = CodegenOptions {
+                target: Target::Wasm32,
+                opt_level: OptLevel::Oz,
+                wasm_exports: ["range_order", "named_order", "positional_order", "vec_named_order", "default_order"].map(String::from).into(),
+                ..Default::default()
+            };
+            let emitted = emit_module(&mir, &opts).expect("emit web IR");
+            let wasm = compile_wasm(&emitted.llvm_ir, &temp_dir("call_order").join("call_order.wasm"), &opts)
+                .expect("compile web");
+            for (name, expected) in [("range_order", 523), ("named_order", 5), ("positional_order", 15), ("vec_named_order", 7), ("default_order", 29)] {
+                assert_eq!(run_node_wasm(&wasm.path, name, &[]), (0, expected), "{name}");
+            }
         }
     }
 }

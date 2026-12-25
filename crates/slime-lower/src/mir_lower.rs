@@ -2900,112 +2900,128 @@ impl<'a> MirLowerCtx<'a> {
         let mut needs_slice_spec = false;
         let mut spec_param_tys = Vec::new();
         let mut callbacks = Vec::new();
-        for (i, p) in hfn.params.iter().enumerate() {
-            let matched = args
-                .iter()
-                .find(|a| a.label.as_deref() == Some(p.name.as_str()))
-                .or_else(|| args.iter().filter(|a| a.label.is_none()).nth(i));
+        let mut evaluated: Vec<Option<(Type, Vec<Operand>)>> = vec![None; hfn.params.len()];
+        let mut next_positional = 0;
+        // Evaluate explicit arguments in source order. Parameter order only
+        // determines where the already evaluated values are passed.
+        for a in args {
+            let i = if let Some(label) = &a.label {
+                hfn.params.iter().position(|p| p.name == *label)
+            } else {
+                let i = next_positional;
+                next_positional += 1;
+                Some(i)
+            };
+            let Some(i) = i.filter(|&i| i < hfn.params.len()) else {
+                return self.unsupported_value(Self::mir_span(a.span), "unmatched call argument");
+            };
+            if evaluated[i].is_some() {
+                return self.unsupported_value(Self::mir_span(a.span), "call argument supplied twice");
+            }
+            let p = &hfn.params[i];
             let expected_pty = fid.and_then(|id| self.module.functions[id.index()].locals.get(i))
                 .map(|l| l.ty.clone());
-            if let Some(a) = matched {
-                if matches!(p.ty.as_ref().map(|t| &t.kind), Some(HirTypeKind::Fn { .. })) {
-                    let Some((function, values)) = self.resolve_callback(bc, &a.value) else {
-                        return self.unsupported_value(Self::mir_span(a.span), "expected a non-escaping function argument");
-                    };
-                    let captures = values.iter().map(|v| self.operand_ty(&bc.func, v)).collect();
-                    callbacks.push(callbacks::Callback { index: i, function, captures });
-                    spec_param_tys.push(Type::Unit);
-                    call_args.extend(values);
-                    continue;
-                }
-                let slice_param = match &expected_pty {
-                    Some(Type::Ref { inner, .. }) => inner.is_slice(),
-                    Some(ty) => ty.is_slice(),
-                    None => matches!(p.ty.as_ref().map(|t| &t.kind), Some(HirTypeKind::Slice(_))),
+            if matches!(p.ty.as_ref().map(|t| &t.kind), Some(HirTypeKind::Fn { .. })) {
+                let Some((function, values)) = self.resolve_callback(bc, &a.value) else {
+                    return self.unsupported_value(Self::mir_span(a.span), "expected a non-escaping function argument");
                 };
-                if slice_param && matches!(self.check.expr_types.get(&a.value.id), Some(Ty::VecList(_) | Ty::String)) {
-                    let mutable = p.mode == ParamMode::Mut;
-                    let place = self.as_view(bc, &a.value, mutable, span);
-                    let ty = self.place_ty(&bc.func, &place);
-                    if mutable {
-                        let ty = Type::Ref { mutable, inner: Box::new(ty) };
-                        let tmp = bc.new_temp(ty.clone(), span);
-                        pending_borrows.push(Statement::Assign {
-                            place: Place::local(tmp), rvalue: Rvalue::Borrow { mutable, place }, span,
-                        });
-                        spec_param_tys.push(ty);
-                        call_args.push(Operand::move_local(tmp));
-                    } else {
-                        spec_param_tys.push(ty);
-                        call_args.push(Operand::Copy(place));
-                    }
-                    continue;
-                }
-                let borrow = match &expected_pty {
-                    Some(Type::Ref { mutable, .. }) => Some(*mutable),
-                    None if p.mode == ParamMode::Mut => Some(true),
-                    // A specialization has no registered signature yet. Preserve
-                    // ordinary read-mode ownership for collections and records,
-                    // and reborrow slice parameters backed by arrays.
-                    None if p.mode == ParamMode::Read && (slice_param ||
-                        self.check.expr_types.get(&a.value.id).is_some_and(|ty| {
-                            let concrete = slime_check::ty::subst_ty(ty, &self.type_args);
-                            self.read_by_reference(&concrete)
-                        })) =>
-                    {
-                        Some(false)
-                    }
-                    _ => None,
-                };
-                let window = self.range_argument(bc, &a.value, p.mode == ParamMode::Mut, &mut windows);
-                if let Some(mutable) = borrow {
-                    let place = window.unwrap_or_else(|| self.materialize_place(bc, &a.value, mutable, span));
-                    let inner = self.place_ty(&bc.func, &place);
-                    needs_slice_spec |= matches!(&expected_pty, Some(Type::Ref { inner, .. }) if inner.is_slice())
-                        && matches!(inner, Type::Array(_, _));
-                    let ref_ty = Type::Ref { mutable, inner: Box::new(inner) };
-                    let ref_tmp = bc.new_temp(ref_ty.clone(), span);
+                let captures = values.iter().map(|v| self.operand_ty(&bc.func, v)).collect();
+                callbacks.push(callbacks::Callback { index: i, function, captures });
+                let values = values.into_iter()
+                    .map(|value| self.freeze_call_operand(bc, value, span))
+                    .collect();
+                evaluated[i] = Some((Type::Unit, values));
+                continue;
+            }
+            let slice_param = match &expected_pty {
+                Some(Type::Ref { inner, .. }) => inner.is_slice(),
+                Some(ty) => ty.is_slice(),
+                None => matches!(p.ty.as_ref().map(|t| &t.kind), Some(HirTypeKind::Slice(_))),
+            };
+            if slice_param && matches!(self.check.expr_types.get(&a.value.id), Some(Ty::VecList(_) | Ty::String)) {
+                let mutable = p.mode == ParamMode::Mut;
+                let place = self.as_view(bc, &a.value, mutable, span);
+                let ty = self.place_ty(&bc.func, &place);
+                if mutable {
+                    let ty = Type::Ref { mutable, inner: Box::new(ty) };
+                    let tmp = bc.new_temp(ty.clone(), span);
                     pending_borrows.push(Statement::Assign {
-                        place: Place::local(ref_tmp),
-                        rvalue: Rvalue::Borrow { mutable, place },
-                        span,
+                        place: Place::local(tmp), rvalue: Rvalue::Borrow { mutable, place }, span,
                     });
-                    spec_param_tys.push(ref_ty);
-                    call_args.push(Operand::Move(Place::local(ref_tmp)));
+                    evaluated[i] = Some((ty, vec![Operand::move_local(tmp)]));
+                } else {
+                    let value = bc.value(ty.clone(), Rvalue::Use(Operand::Copy(place)), span);
+                    evaluated[i] = Some((ty, vec![value]));
+                }
+                continue;
+            }
+            let borrow = match &expected_pty {
+                Some(Type::Ref { mutable, .. }) => Some(*mutable),
+                None if p.mode == ParamMode::Mut => Some(true),
+                // A specialization has no registered signature yet. Preserve
+                // ordinary read-mode ownership for collections and records,
+                // and reborrow slice parameters backed by arrays.
+                None if p.mode == ParamMode::Read && (slice_param ||
+                    self.check.expr_types.get(&a.value.id).is_some_and(|ty| {
+                        let concrete = slime_check::ty::subst_ty(ty, &self.type_args);
+                        self.read_by_reference(&concrete)
+                    })) =>
+                {
+                    Some(false)
+                }
+                _ => None,
+            };
+            let window = self.range_argument(bc, &a.value, p.mode == ParamMode::Mut, &mut windows);
+            if let Some(mutable) = borrow {
+                let place = window.unwrap_or_else(|| self.materialize_place(bc, &a.value, mutable, span));
+                let inner = self.place_ty(&bc.func, &place);
+                needs_slice_spec |= matches!(&expected_pty, Some(Type::Ref { inner, .. }) if inner.is_slice())
+                    && matches!(inner, Type::Array(_, _));
+                let ref_ty = Type::Ref { mutable, inner: Box::new(inner) };
+                let ref_tmp = bc.new_temp(ref_ty.clone(), span);
+                pending_borrows.push(Statement::Assign {
+                    place: Place::local(ref_tmp),
+                    rvalue: Rvalue::Borrow { mutable, place },
+                    span,
+                });
+                evaluated[i] = Some((ref_ty, vec![Operand::Move(Place::local(ref_tmp))]));
+                continue;
+            }
+            let is_window = window.is_some();
+            let arg_op = window.map(Operand::Copy).unwrap_or_else(|| self.lower_expr(bc, &a.value));
+            let arg_ty = self.operand_ty(&bc.func, &arg_op);
+            if matches!(expected_pty, Some(Type::Slice { mutable: false, .. })) {
+                if let (Type::Slice { mutable: true, .. }, Operand::Move(place)) = (&arg_ty, &arg_op) {
+                    // Only lend the header for this call. Moving a mutable
+                    // slice would invalidate subsequent uses by its owner.
+                    let ty = Type::Ref { mutable: false, inner: Box::new(arg_ty) };
+                    let shared = bc.value(ty.clone(), Rvalue::Borrow {
+                        mutable: false,
+                        place: place.clone(),
+                    }, span);
+                    evaluated[i] = Some((ty, vec![shared]));
+                    needs_slice_spec = true;
                     continue;
                 }
-                let arg_op = window.map(Operand::Copy).unwrap_or_else(|| self.lower_expr(bc, &a.value));
-                let arg_ty = self.operand_ty(&bc.func, &arg_op);
-                if matches!(expected_pty, Some(Type::Slice { mutable: false, .. })) {
-                    if let (Type::Slice { mutable: true, .. }, Operand::Move(place)) = (&arg_ty, &arg_op) {
-                        // Only lend the header for this call. Moving a mutable
-                        // slice would invalidate subsequent uses by its owner.
-                        let ty = Type::Ref { mutable: false, inner: Box::new(arg_ty) };
-                        let shared = bc.value(ty.clone(), Rvalue::Borrow {
-                            mutable: false,
-                            place: place.clone(),
-                        }, span);
-                        spec_param_tys.push(ty);
-                        call_args.push(shared);
-                        needs_slice_spec = true;
-                        continue;
-                    }
-                    needs_slice_spec |= matches!(arg_ty, Type::Array(_, _));
-                }
-                // Evaluate by-value projections before activating exclusive call
-                // borrows. The checker has already rejected overlapping arguments.
-                let arg_op = if matches!(&arg_op, Operand::Copy(place) if !place.is_plain_local()) {
-                    bc.value(arg_ty.clone(), Rvalue::Use(arg_op), span)
-                } else {
-                    arg_op
-                };
-                spec_param_tys.push(arg_ty);
-                call_args.push(arg_op);
+                needs_slice_spec |= matches!(arg_ty, Type::Array(_, _));
+            }
+            // Capture every by-value place now, including plain locals.
+            // A later argument may mutate its source before the call.
+            let arg_op = if is_window { arg_op } else { self.freeze_call_operand(bc, arg_op, span) };
+            evaluated[i] = Some((arg_ty, vec![arg_op]));
+        }
+        // Defaults run after explicit source arguments, then values are
+        // assembled in the callee's formal order.
+        for (i, p) in hfn.params.iter().enumerate() {
+            if let Some((ty, values)) = evaluated[i].take() {
+                spec_param_tys.push(ty);
+                call_args.extend(values);
             } else if let Some(ref def_expr) = p.default {
                 let def_op = self.lower_expr(bc, def_expr);
                 spec_param_tys.push(self.operand_ty(&bc.func, &def_op));
-                call_args.push(def_op);
-            } else if let Some(expected) = expected_pty {
+                call_args.push(self.freeze_call_operand(bc, def_op, span));
+            } else if let Some(expected) = fid.and_then(|id| self.module.functions[id.index()].locals.get(i))
+                .map(|local| local.ty.clone()) {
                 spec_param_tys.push(expected);
             }
         }
@@ -3027,6 +3043,22 @@ impl<'a> MirLowerCtx<'a> {
             }
         };
         self.emit_direct_call(bc, target_fid, call_args, span)
+    }
+
+    fn freeze_call_operand(&self, bc: &mut BodyCtx, value: Operand, span: MirSpan) -> Operand {
+        if matches!(value, Operand::Const(_) | Operand::FuncRef(_)) {
+            return value;
+        }
+        let ty = self.operand_ty(&bc.func, &value);
+        let temp = bc.new_temp(ty.clone(), span);
+        bc.emit(Statement::Assign {
+            place: Place::local(temp), rvalue: Rvalue::Use(value), span,
+        });
+        if self.module.is_type_copy(&ty) {
+            Operand::Copy(Place::local(temp))
+        } else {
+            Operand::Move(Place::local(temp))
+        }
     }
 
     fn lower_method_call(
