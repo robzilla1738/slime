@@ -518,3 +518,115 @@ fn workspace_lsp_cross_package_overlays_and_navigation() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn code_lens_exposes_traps_allocs_no_alloc_and_gpu_pruned_columns() {
+    let src = r#"
+@copy
+struct Particle {
+    pos: vec2,
+    vel: vec2,
+    color: vec4,
+    age: f32,
+}
+
+@no_alloc
+fn fast_add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+fn alloc_vec() -> Vec<i32> {
+    let mut xs: Vec<i32> = Vec.new()
+    xs.push(1)
+    xs
+}
+
+@gpu(vertex)
+fn vert(p: Particle) -> @builtin(position) vec4 {
+    vec4(p.pos.x, p.pos.y, 0.0, 1.0)
+}
+"#;
+    let uri = "file:///lens_test.slime";
+    let mut srv = LspServer::new();
+    let (init_out, _) = srv.handle_raw(
+        &obj([
+            ("jsonrpc", JsonValue::String("2.0".to_string())),
+            ("id", JsonValue::Number(1.0)),
+            ("method", JsonValue::String("initialize".to_string())),
+            ("params", obj([])),
+        ])
+        .to_json_string(),
+    );
+    let caps = init_out[0]
+        .get("result")
+        .unwrap()
+        .get("capabilities")
+        .unwrap();
+    assert!(
+        caps.get("codeLensProvider").is_some(),
+        "expected codeLensProvider capability, got {caps:?}"
+    );
+    srv.handle_raw(
+        &obj([
+            ("jsonrpc", JsonValue::String("2.0".to_string())),
+            ("method", JsonValue::String("textDocument/didOpen".to_string())),
+            (
+                "params",
+                obj([(
+                    "textDocument",
+                    obj([
+                        ("uri", JsonValue::String(uri.to_string())),
+                        ("text", JsonValue::String(src.to_string())),
+                    ]),
+                )]),
+            ),
+        ])
+        .to_json_string(),
+    );
+    let (lens_out, _) = srv.handle_raw(
+        &obj([
+            ("jsonrpc", JsonValue::String("2.0".to_string())),
+            ("id", JsonValue::Number(2.0)),
+            ("method", JsonValue::String("textDocument/codeLens".to_string())),
+            (
+                "params",
+                obj([("textDocument", obj([("uri", JsonValue::String(uri.to_string()))]))]),
+            ),
+        ])
+        .to_json_string(),
+    );
+    let lenses = lens_out[0].get("result").unwrap().as_array().unwrap();
+    assert_eq!(lenses.len(), 3, "expected 3 lenses, got {lenses:?}");
+
+    let title_for = |name: &str| -> String {
+        lenses
+            .iter()
+            .find(|l| {
+                l.get("command")
+                    .and_then(|c| c.get("arguments"))
+                    .and_then(JsonValue::as_array)
+                    .and_then(|a| a.get(1))
+                    .and_then(JsonValue::as_str)
+                    == Some(name)
+            })
+            .unwrap()
+            .get("command")
+            .unwrap()
+            .get("title")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    let fast_title = title_for("fast_add");
+    assert!(fast_title.contains("@no_alloc"), "{fast_title}");
+    assert!(fast_title.contains("0 allocs"), "{fast_title}");
+
+    let alloc_title = title_for("alloc_vec");
+    assert!(!alloc_title.contains("0 allocs"), "expected >0 allocs in {alloc_title}");
+
+    let vert_title = title_for("vert");
+    assert!(vert_title.contains("@gpu(vertex)"), "{vert_title}");
+    assert!(vert_title.contains("1/4 cols (3 pruned)"), "{vert_title}");
+}

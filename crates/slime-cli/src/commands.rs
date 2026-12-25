@@ -722,12 +722,14 @@ pub fn cmd_run(
     Ok(0)
 }
 
-/// `slime test <file|pkg> [--filter PAT] [--backend vm|jit] [--jit-verify] [--locked] [--offline] [--json]`
+/// `slime test <file|pkg> [--filter PAT] [--backend vm|jit] [--jit-verify] [--fuzz-cases N] [--seed S] [--locked] [--offline] [--json]`
 pub fn cmd_test(
     file: &str,
     filter: Option<&str>,
     backend: TestBackend,
     jit_verify: bool,
+    fuzz_cases: usize,
+    seed: u64,
     locked: bool,
     offline: bool,
     json: bool,
@@ -814,30 +816,39 @@ pub fn cmd_test(
 
     for (i, (test_name, fn_name)) in tests.iter().enumerate() {
         let t0 = Instant::now();
-        let mut caps = TestCaps {
-            replay: slime_replay::ReplayCapabilityProvider::new(&mir),
-        };
-        let err_msg = match backend {
-            TestBackend::Vm => {
-                let mut vm = Vm::new(&mir);
-                match vm.call_by_name_with_caps(fn_name, Vec::new(), &mut caps, None) {
-                    Ok(_) => None,
-                    Err(VmError::Trap { code, message, span }) => {
-                        Some(format_located_trap(&sources, span, code, &message))
+        let (err_msg, extra_json) = if let Some(params) = mir.forall_tests.get(fn_name) {
+            let outcome = crate::prop_test::run_forall_test(
+                &mir, &sources, file, test_name, fn_name, params, fuzz_cases, seed,
+            );
+            let fields = crate::prop_test::forall_outcome_json_fields(&outcome);
+            (outcome.error, fields)
+        } else {
+            let mut caps = TestCaps {
+                replay: slime_replay::ReplayCapabilityProvider::new(&mir),
+            };
+            let msg = match backend {
+                TestBackend::Vm => {
+                    let mut vm = Vm::new(&mir);
+                    match vm.call_by_name_with_caps(fn_name, Vec::new(), &mut caps, None) {
+                        Ok(_) => None,
+                        Err(VmError::Trap { code, message, span }) => {
+                            Some(format_located_trap(&sources, span, code, &message))
+                        }
+                        Err(e) => Some(e.to_string()),
                     }
-                    Err(e) => Some(e.to_string()),
                 }
-            }
-            TestBackend::Jit => match LiveSession::new(mir.clone(), jit_opts.clone()) {
-                Ok(mut session) => match session.call_by_name_with_caps(fn_name, Vec::new(), &mut caps) {
-                    Ok(_) => None,
-                    Err(CraneliftError::Trap { code, message, span }) => {
-                        Some(format_located_trap(&sources, span, code, &message))
-                    }
+                TestBackend::Jit => match LiveSession::new(mir.clone(), jit_opts.clone()) {
+                    Ok(mut session) => match session.call_by_name_with_caps(fn_name, Vec::new(), &mut caps) {
+                        Ok(_) => None,
+                        Err(CraneliftError::Trap { code, message, span }) => {
+                            Some(format_located_trap(&sources, span, code, &message))
+                        }
+                        Err(e) => Some(e.to_string()),
+                    },
                     Err(e) => Some(e.to_string()),
                 },
-                Err(e) => Some(e.to_string()),
-            },
+            };
+            (msg, String::new())
         };
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         let ok = err_msg.is_none();
@@ -862,7 +873,7 @@ pub fn cmd_test(
             .unwrap_or_else(|| "null".to_owned());
         let _ = write!(
             results_json,
-            "{{\"name\":\"{}\",\"passed\":{ok},\"elapsed_ms\":{ms:.3},\"error\":{err_json}}}",
+            "{{\"name\":\"{}\",\"passed\":{ok},\"elapsed_ms\":{ms:.3},\"error\":{err_json}{extra_json}}}",
             json_escape(test_name)
         );
     }
@@ -880,7 +891,7 @@ pub fn cmd_test(
     Ok(if failed == 0 { 0 } else { 1 })
 }
 
-fn format_located_trap(
+pub(crate) fn format_located_trap(
     sources: &SourceMap,
     span: slime_mir::Span,
     code: TrapCode,
@@ -2129,8 +2140,8 @@ pub fn cmd_lsp() -> Result<i32, String> {
         .map_err(|e| format!("slime lsp error: {e}"))
 }
 
-struct TestCaps<'m> {
-    replay: slime_replay::ReplayCapabilityProvider<'m>,
+pub(crate) struct TestCaps<'m> {
+    pub(crate) replay: slime_replay::ReplayCapabilityProvider<'m>,
 }
 
 impl slime_vm::CapabilityProvider for TestCaps<'_> {

@@ -10,6 +10,7 @@ mod handles;
 mod map;
 mod native_values;
 mod native_views;
+mod prop_test;
 mod replay;
 mod specializations;
 mod templates;
@@ -97,10 +98,22 @@ fn main() {
             filter,
             backend,
             jit_verify,
+            fuzz_cases,
+            seed,
             locked,
             offline,
             json,
-        } => commands::cmd_test(&file, filter.as_deref(), backend, jit_verify, locked, offline, json),
+        } => commands::cmd_test(
+            &file,
+            filter.as_deref(),
+            backend,
+            jit_verify,
+            fuzz_cases,
+            seed,
+            locked,
+            offline,
+            json,
+        ),
         Command::Build {
             file,
             target,
@@ -250,6 +263,12 @@ fn main() {
             },
             "compare",
         ),
+        Command::KeepReplay {
+            token,
+            file,
+            name,
+            out,
+        } => prop_test::cmd_keep_replay(&token, file.as_deref(), name.as_deref(), out.as_deref()),
         Command::Keep {
             orig,
             candidate,

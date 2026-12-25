@@ -13,7 +13,7 @@ pub use app_descriptor::{
     generate_app_descriptor, validate_against_wasm_exports, AppDescriptor, InputFieldDesc,
     ObserveExport, SoaColumnDesc, APP_DESCRIPTOR_ABI_VERSION,
 };
-pub use gpu_lower::lower_to_gpu;
+pub use gpu_lower::{lower_to_gpu, summarize_gpu_entries, GpuEntrySummary};
 pub use interop_lower::{inspect_type, lower_to_interop};
 pub use mir_lower::{
     build_mir_fn_index, has_unique_fn_keys, lower_to_mir, lower_to_mir_in_place_same_bindings,

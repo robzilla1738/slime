@@ -1384,6 +1384,11 @@ fn hash_test(hir: &HirModule, t: &HirTest) -> (DefHash, DefHash) {
     let mut sh = Hasher::new();
     sh.write_str("test_sig");
     sh.write_str(&t.name);
+    sh.write_u64(t.params.len() as u64);
+    for p in &t.params {
+        sh.write_str(&p.name);
+        hash_type(&mut sh, hir, &p.ty);
+    }
     sh.write_u64(t.needs.len() as u64);
     for c in &t.needs {
         sh.write_str(c);

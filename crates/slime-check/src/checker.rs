@@ -1352,6 +1352,106 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn check_forall_param_ty(
+        &mut self,
+        ty: &Ty,
+        span: Span,
+        visited: &mut HashSet<DefId>,
+    ) -> bool {
+        let resolved = self.tctx.resolve(ty);
+        match resolved {
+            Ty::Unit
+            | Ty::Bool
+            | Ty::Int(_)
+            | Ty::Float(_)
+            | Ty::String => true,
+            Ty::VecList(elem) => self.check_forall_param_ty(&elem, span, visited),
+            Ty::Array(elem, Some(_)) => self.check_forall_param_ty(&elem, span, visited),
+            Ty::Named(def_id, args) if args.is_empty() => {
+                if !visited.insert(def_id) {
+                    self.diagnostics.push(
+                        Diagnostic::error("recursive type is not supported in `forall` property test parameters")
+                            .with_code("E0332")
+                            .with_primary(span, "unsupported recursive `forall` parameter type"),
+                    );
+                    return false;
+                }
+                let ok = if let Some(s) = self.hir.structs.get(&def_id) {
+                    if s.attrs.is_linear {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "`@linear` struct `{}` is not supported in `forall` property test parameters",
+                                s.name
+                            ))
+                            .with_code("E0332")
+                            .with_primary(span, "unsupported `forall` parameter type"),
+                        );
+                        false
+                    } else {
+                        let field_tys: Vec<Ty> = s
+                            .fields
+                            .iter()
+                            .map(|f| self.lower_hir_type(&f.ty))
+                            .collect();
+                        field_tys
+                            .iter()
+                            .all(|ft| self.check_forall_param_ty(ft, span, visited))
+                    }
+                } else if let Some(e) = self.hir.enums.get(&def_id) {
+                    if e.attrs.is_linear {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "`@linear` enum `{}` is not supported in `forall` property test parameters",
+                                e.name
+                            ))
+                            .with_code("E0332")
+                            .with_primary(span, "unsupported `forall` parameter type"),
+                        );
+                        false
+                    } else {
+                        let mut payload_tys = Vec::new();
+                        for v in &e.variants {
+                            match &v.kind {
+                                slime_hir::HirVariantKind::Unit => {}
+                                slime_hir::HirVariantKind::Tuple(ts) => {
+                                    for t in ts {
+                                        payload_tys.push(self.lower_hir_type(t));
+                                    }
+                                }
+                                slime_hir::HirVariantKind::Struct(fs) => {
+                                    for f in fs {
+                                        payload_tys.push(self.lower_hir_type(&f.ty));
+                                    }
+                                }
+                            }
+                        }
+                        payload_tys
+                            .iter()
+                            .all(|pt| self.check_forall_param_ty(pt, span, visited))
+                    }
+                } else {
+                    false
+                };
+                visited.remove(&def_id);
+                ok
+            }
+            Ty::Error => false,
+            other => {
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "type `{other:?}` is not supported in `forall` property test parameters"
+                    ))
+                    .with_code("E0332")
+                    .with_primary(
+                        span,
+                        "expected bool, int, float, String, Vec<T>, [T; N], struct, or enum",
+                    ),
+                );
+                false
+            }
+        }
+    }
+
     fn check_test_item(&mut self, t: &slime_hir::HirTest) {
         self.in_test = true;
         self.cur_ret_ty = None;
@@ -1362,6 +1462,12 @@ impl<'a> Checker<'a> {
         self.moved_locals.clear();
         self.borrowed_views.clear();
         self.escaping_closure_locals.clear();
+        for p in &t.params {
+            let ty = self.lower_hir_type(&p.ty);
+            let mut visited = HashSet::new();
+            let _ = self.check_forall_param_ty(&ty, p.span, &mut visited);
+            self.local_types.insert(p.local, ty);
+        }
         let _ = self.check_block(&t.body, None);
         if self.module_has_linear {
             linear::check_test(

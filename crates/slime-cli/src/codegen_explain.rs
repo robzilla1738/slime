@@ -1689,7 +1689,7 @@ fn ir_trap_code(line: &str) -> String {
         return "IntegerOverflow".to_owned();
     }
     if line.contains("@__slime_chk_slice_") {
-        return "Alignment".to_owned();
+        return "SliceBoundsOrAlignment".to_owned();
     }
     if let Some(pos) = line.find("@__slime_trap(i32 ") {
         let rest = &line[pos + "@__slime_trap(i32 ".len()..];
@@ -1928,7 +1928,7 @@ fn analyze_vectorization(
 }
 
 fn detect_wasm_simd(line: &str) -> Option<(u32, &'static str)> {
-    let insn = line.split('\t').nth(1).unwrap_or(line);
+    let insn = line.split_once('\t').map_or(line, |(_, r)| r).trim();
     let mnem = insn.split_whitespace().next()?;
     let is_simd = mnem.starts_with("v128.")
         || mnem.starts_with("f32x4.")
@@ -1941,7 +1941,7 @@ fn detect_wasm_simd(line: &str) -> Option<(u32, &'static str)> {
 }
 
 fn detect_neon_simd(line: &str) -> Option<(u32, &'static str)> {
-    let insn = line.split('\t').nth(1).unwrap_or(line);
+    let insn = line.split_once('\t').map_or(line, |(_, r)| r).trim();
     let mnem = insn.split_whitespace().next()?;
     if mnem.ends_with(".4s")
         || mnem.ends_with(".2d")
@@ -1957,7 +1957,7 @@ fn detect_neon_simd(line: &str) -> Option<(u32, &'static str)> {
 }
 
 fn detect_x86_simd(line: &str) -> Option<(u32, &'static str)> {
-    let insn = line.split('\t').nth(1).unwrap_or(line);
+    let insn = line.split_once('\t').map_or(line, |(_, r)| r).trim();
     let mnem = insn.split_whitespace().next()?;
     if insn.contains("zmm") {
         return Some((512, "AVX-512 (512-bit)"));
@@ -1966,6 +1966,9 @@ fn detect_x86_simd(line: &str) -> Option<(u32, &'static str)> {
         return Some((256, "AVX2 (256-bit)"));
     }
     if !insn.contains("xmm") {
+        return None;
+    }
+    if is_self_zeroing_xmm(mnem, insn) {
         return None;
     }
     let packed = mnem.ends_with("ps")
@@ -1997,6 +2000,46 @@ fn detect_x86_simd(line: &str) -> Option<(u32, &'static str)> {
         "SSE2 (128-bit)"
     };
     Some((128, label))
+}
+
+fn is_self_zeroing_xmm(mnem: &str, insn: &str) -> bool {
+    if !matches!(mnem, "xorps" | "xorpd" | "pxor" | "vxorps" | "vxorpd" | "vpxor") {
+        return false;
+    }
+    let ops_str = insn.split_once(char::is_whitespace).map_or("", |(_, r)| r);
+    let ops: Vec<&str> = ops_str
+        .split(',')
+        .map(|s| s.trim().trim_start_matches('%'))
+        .collect();
+    match ops.as_slice() {
+        [dst, src] => dst == src,
+        [dst, src1, src2] => dst == src1 && src1 == src2,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{detect_x86_simd, ir_trap_code};
+
+    #[test]
+    fn trap_label_and_x86_zeroing_idioms_are_accurate() {
+        assert_eq!(
+            ir_trap_code("call void @__slime_chk_slice_24_4(ptr %p, i64 %n)"),
+            "SliceBoundsOrAlignment"
+        );
+        assert_eq!(detect_x86_simd("  10:\txorps %xmm0, %xmm0"), None);
+        assert_eq!(detect_x86_simd("  11:\tpxor xmm1, xmm1"), None);
+        assert_eq!(detect_x86_simd("  12:\tvxorps xmm2, xmm2, xmm2"), None);
+        assert_eq!(
+            detect_x86_simd("  13:\txorps %xmm0, %xmm1"),
+            Some((128, "SSE2 (128-bit)"))
+        );
+        assert_eq!(
+            detect_x86_simd("  14:\taddps xmm0, xmm1"),
+            Some((128, "SSE2 (128-bit)"))
+        );
+    }
 }
 
 fn collect_remarks(stderr: &str, func_name: &str, export_symbol: Option<&str>) -> Vec<String> {

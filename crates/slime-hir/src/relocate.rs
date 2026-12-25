@@ -163,6 +163,7 @@ impl Relocator<'_> {
             node_ids,
             def_id,
             name: _,
+            params,
             needs: _,
             body,
             span,
@@ -173,6 +174,13 @@ impl Relocator<'_> {
         }
         if !self.shift_def_id(def_id) {
             return false;
+        }
+        for p in params {
+            self.shift_local_id(&mut p.local);
+            if !self.relocate_type(&mut p.ty) {
+                return false;
+            }
+            self.shift_span(&mut p.span);
         }
         self.shift_span(span);
         self.relocate_block(body)

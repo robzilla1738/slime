@@ -1085,6 +1085,11 @@ impl<'a> IndexBuilder<'a> {
     fn visit_test(&mut self, t: &'a slime_hir::HirTest) {
         self.set_def_key(format!("test:{}", t.name));
         self.scope_stack.push(Vec::new());
+        for p in &t.params {
+            self.visit_type(&p.ty);
+            let pty = format_hir_type(self.hir, &p.ty);
+            self.push_local(p.local, &p.name, pty, p.span);
+        }
         self.visit_block(&t.body);
         self.snapshot_scope(t.body.span);
         self.scope_stack.pop();

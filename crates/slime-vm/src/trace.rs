@@ -1,4 +1,4 @@
-use slime_mir::{FuncId, Span};
+use slime_mir::{BlockId, FuncId, Span};
 
 use crate::value::Value;
 
@@ -28,4 +28,12 @@ impl WriteTraceHook for VecWriteTracer {
     fn on_write(&mut self, event: WriteEvent) {
         self.events.push(event);
     }
+}
+
+/// Directed MIR basic-block branch edge `(func_id, from_bb, to_bb)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BranchEdgeEvent {
+    pub func: FuncId,
+    pub from: BlockId,
+    pub to: BlockId,
 }

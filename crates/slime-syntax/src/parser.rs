@@ -9,7 +9,7 @@ use crate::ast::{
     ImplItem, Item,
     ItemKind, Literal, MapEntry, MatchArm, ModItem, NeedsClause, Param, ParamMode, Path,
     PathSegment, Pattern, PatternKind, Stmt, StmtKind, StructBody, StructField, StructItem,
-    StructLitField, StructPatField, TestItem, TraitItem, TupleField, TypeAliasItem, TypeExpr,
+    StructLitField, StructPatField, TestItem, TestParam, TraitItem, TupleField, TypeAliasItem, TypeExpr,
     TypeKind, UnaryOp, UseItem, UseSuffix, UseTree, Visibility, WhereClause, WherePredicate,
 };
 use crate::lexer::lex_from;
@@ -1388,6 +1388,11 @@ impl<'a> Parser<'a> {
                 (String::new(), self.cur_span())
             }
         };
+        let params = if self.check(&TokenKind::LParen) {
+            self.parse_test_forall_params()
+        } else {
+            Vec::new()
+        };
         let needs = if self.check(&TokenKind::Needs) {
             Some(self.parse_needs_clause())
         } else {
@@ -1397,9 +1402,38 @@ impl<'a> Parser<'a> {
         TestItem {
             name,
             name_span,
+            params,
             needs,
             body,
         }
+    }
+
+    fn parse_test_forall_params(&mut self) -> Vec<TestParam> {
+        let _ = self.bump(); // `(`
+        let mut params = Vec::new();
+        match self.cur_kind() {
+            TokenKind::Ident(s) if s == "forall" => {
+                let _ = self.bump();
+            }
+            _ => {
+                self.error_expected("`forall` after `(` in test declaration");
+            }
+        }
+        while !self.check(&TokenKind::RParen) && !self.at_eof() {
+            let pstart = self.cur_span();
+            let Some(name) = self.expect_ident("property test parameter name") else {
+                break;
+            };
+            let _ = self.expect(&TokenKind::Colon, "`:` after property test parameter name");
+            let ty = self.parse_type();
+            let span = pstart.merge(ty.span);
+            params.push(TestParam { name, ty, span });
+            if self.eat(&TokenKind::Comma).is_none() {
+                break;
+            }
+        }
+        let _ = self.expect(&TokenKind::RParen, "`)` after property test parameter list");
+        params
     }
 
     // -------------------------------------------------------------------------

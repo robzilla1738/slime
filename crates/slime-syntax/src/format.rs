@@ -600,6 +600,18 @@ impl Formatter {
     fn fmt_test(&mut self, t: &TestItem) {
         self.out.push_str("test ");
         write_escaped_string(&mut self.out, &t.name);
+        if !t.params.is_empty() {
+            self.out.push_str(" (forall ");
+            for (i, p) in t.params.iter().enumerate() {
+                if i > 0 {
+                    self.out.push_str(", ");
+                }
+                self.out.push_str(&p.name.name);
+                self.out.push_str(": ");
+                self.fmt_type(&p.ty);
+            }
+            self.out.push(')');
+        }
         if let Some(needs) = &t.needs {
             self.out.push(' ');
             self.fmt_needs(needs);

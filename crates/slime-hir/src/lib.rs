@@ -17,7 +17,7 @@ pub use hir::{
     BuiltinSym, DefInfo, DefKind, GpuResource, HirBlock, HirCallArg, HirCapability, HirConst,
     HirConstArg, HirEnum, HirEnumPatPayload, HirExpr, HirExprKind, HirField, HirFn,
     HirGenericParam, HirImpl, HirImport, HirItem, HirMatchArm, HirModule, HirParam, HirPattern,
-    HirPatternKind, HirStmt, HirStmtKind, HirStruct, HirStructPatField, HirTest, HirTrait,
+    HirPatternKind, HirStmt, HirStmtKind, HirStruct, HirStructPatField, HirTest, HirTestParam, HirTrait,
     HirType, HirTypeAlias, HirTypeKind, HirVariant, HirVariantKind, LocalInfo, Resolution,
     TraitMethodCandidate,
 };

@@ -15,8 +15,9 @@ pub mod verify;
 
 pub use gpu::{check_gpu, GpuEntryReport, GpuReport};
 pub use ir::{
-    AggregateKind, BasicBlock, BinOp, CastKind, ConstValue, Function, GlobalDef, LocalDecl,
-    Module, Operand, Place, Projection, Rvalue, Statement, Terminator, UnOp,
+    AggregateKind, BasicBlock, BinOp, CastKind, ConstValue, ForallParam, ForallType,
+    ForallVariantDef, Function, GlobalDef, LocalDecl, Module, Operand, Place, Projection, Rvalue,
+    Statement, Terminator, UnOp,
 };
 pub use layout::{compute_struct_layout, compute_table_soa_layout, type_size_align};
 pub use no_alloc::check_no_alloc;

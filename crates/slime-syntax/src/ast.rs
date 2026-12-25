@@ -493,13 +493,26 @@ pub struct ExternItem {
     pub is_block: bool,
 }
 
-/// Built-in behavioral test declaration (`test "name" { ... }`).
+/// Quantified property-test parameter inside `test "name" (forall x: T, ...) { ... }`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TestParam {
+    /// Parameter binding name.
+    pub name: Ident,
+    /// Parameter type annotation.
+    pub ty: TypeExpr,
+    /// Full parameter span.
+    pub span: Span,
+}
+
+/// Built-in behavioral or property test declaration (`test "name" [(forall x: T, ...)] { ... }`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TestItem {
     /// Human-readable test name.
     pub name: String,
     /// Span of the name literal.
     pub name_span: Span,
+    /// Quantified property-test parameters from `(forall ...)`, empty for plain tests.
+    pub params: Vec<TestParam>,
     /// Optional capability clause (`needs { ... }`).
     pub needs: Option<NeedsClause>,
     /// Test body block.

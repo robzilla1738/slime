@@ -111,7 +111,7 @@ pub enum Command {
         /// Emit JSON result.
         json: bool,
     },
-    /// `slime test <file|pkg> [--backend vm|jit] [--jit-verify] [--locked] [--offline] [--json] [--filter <pat>]`
+    /// `slime test <file|pkg> [--backend vm|jit] [--jit-verify] [--fuzz-cases N] [--seed S] [--locked] [--offline] [--json] [--filter <pat>]`
     Test {
         /// Source file or package directory / `slime.toml` path.
         file: String,
@@ -121,6 +121,10 @@ pub enum Command {
         backend: TestBackend,
         /// Enable Cranelift shadow/epoch memory verifier (requires `--backend jit`).
         jit_verify: bool,
+        /// Number of seeded cases executed for each `forall` property test.
+        fuzz_cases: usize,
+        /// Root PRNG seed for deterministic `forall` property testing.
+        seed: u64,
         /// Enforce `slime.lock` verification.
         locked: bool,
         /// Forbid network/non-local fetches.
@@ -283,6 +287,17 @@ pub enum Command {
         observe: Option<String>,
         /// Emit JSON output.
         json: bool,
+    },
+    /// `slime keep --replay <token> [--file <path>] [--name <test_name>] [--out <path> | --stdout]`
+    KeepReplay {
+        /// `slime-replay-v1:...` token emitted by a failing `forall` test.
+        token: String,
+        /// Optional source file override (defaults to module path recorded in token).
+        file: Option<String>,
+        /// Optional custom test name override.
+        name: Option<String>,
+        /// Optional output file path (prints to stdout if omitted or `--stdout`).
+        out: Option<String>,
     },
     /// `slime keep <orig> --tape <tape> --candidate <edited> --after <tick> --out <test_out.slime>`
     Keep {
@@ -513,6 +528,8 @@ fn parse_test(args: &[String]) -> Result<Command, String> {
     let mut filter = None;
     let mut backend = TestBackend::Vm;
     let mut jit_verify = false;
+    let mut fuzz_cases: usize = 64;
+    let mut seed: u64 = 0;
     let mut locked = false;
     let mut offline = false;
     let mut json = false;
@@ -520,6 +537,21 @@ fn parse_test(args: &[String]) -> Result<Command, String> {
     while i < args.len() {
         match args[i].as_str() {
             "--filter" => filter = Some(next_arg(args, &mut i, "--filter")?),
+            "--fuzz-cases" => {
+                let raw = next_arg(args, &mut i, "--fuzz-cases")?;
+                fuzz_cases = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid `--fuzz-cases` `{raw}`"))?;
+                if fuzz_cases == 0 {
+                    return Err("`--fuzz-cases` must be at least 1".to_owned());
+                }
+            }
+            "--seed" => {
+                let raw = next_arg(args, &mut i, "--seed")?;
+                seed = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid `--seed` `{raw}`"))?;
+            }
             "--backend" => {
                 let b = next_arg(args, &mut i, "--backend")?;
                 backend = match b.as_str() {
@@ -550,6 +582,8 @@ fn parse_test(args: &[String]) -> Result<Command, String> {
         filter,
         backend,
         jit_verify,
+        fuzz_cases,
+        seed,
         locked,
         offline,
         json,
@@ -1022,6 +1056,37 @@ fn parse_compare(args: &[String]) -> Result<Command, String> {
 }
 
 fn parse_keep(args: &[String]) -> Result<Command, String> {
+    if args.iter().any(|a| a == "--replay") {
+        let mut token = None;
+        let mut file = None;
+        let mut name = None;
+        let mut out = None;
+        let mut stdout = false;
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--replay" => token = Some(next_arg(args, &mut i, "--replay")?),
+                "--file" => file = Some(next_arg(args, &mut i, "--file")?),
+                "--name" => name = Some(next_arg(args, &mut i, "--name")?),
+                "--out" | "-o" => out = Some(next_arg(args, &mut i, "--out")?),
+                "--stdout" => stdout = true,
+                f if f.starts_with('-') => {
+                    return Err(format!("unknown option `{f}` for `slime keep --replay`"));
+                }
+                pos => return Err(format!("unexpected extra argument `{pos}` for `slime keep --replay`")),
+            }
+            i += 1;
+        }
+        if stdout && out.is_some() {
+            return Err("cannot pass both `--stdout` and `--out` to `slime keep --replay`".to_owned());
+        }
+        return Ok(Command::KeepReplay {
+            token: token.ok_or_else(|| "missing token after `--replay`".to_owned())?,
+            file,
+            name,
+            out: if stdout { None } else { out },
+        });
+    }
     let mut orig = None;
     let mut candidate = None;
     let mut tape = None;

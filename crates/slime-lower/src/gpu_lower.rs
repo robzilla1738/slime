@@ -24,6 +24,61 @@ use slime_hir::{
 };
 use slime_syntax::ast::{AssignOp, BinaryOp, Literal, UnaryOp};
 
+/// Lightweight summary of a lowered `@gpu` entry point for editor code lenses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuEntrySummary {
+    /// Entry-point function name.
+    pub name: String,
+    /// Stage label (`"vertex"`, `"fragment"`, or `"compute"`).
+    pub stage: &'static str,
+    /// Number of referenced SoA vertex/table columns.
+    pub used_columns: usize,
+    /// Number of pruned (unreferenced) SoA vertex/table columns.
+    pub pruned_columns: usize,
+}
+
+/// Computes lightweight per-entry GPU column-pruning summaries without invoking Naga emission.
+pub fn summarize_gpu_entries(
+    name: &str,
+    hir: &HirModule,
+    check: &CheckResult,
+) -> Vec<GpuEntrySummary> {
+    let Ok(gpu) = lower_to_gpu(name, hir, check) else {
+        return Vec::new();
+    };
+    let used = gpu
+        .soa_vertex_columns
+        .iter()
+        .filter(|c| c.referenced)
+        .count();
+    let pruned = gpu
+        .soa_vertex_columns
+        .iter()
+        .filter(|c| !c.referenced)
+        .count();
+    gpu.functions
+        .iter()
+        .filter_map(|f| {
+            let stage = match f.stage? {
+                GpuStage::Vertex => "vertex",
+                GpuStage::Fragment => "fragment",
+                GpuStage::Compute => "compute",
+            };
+            let (u, p) = if f.stage == Some(GpuStage::Vertex) {
+                (used, pruned)
+            } else {
+                (0, 0)
+            };
+            Some(GpuEntrySummary {
+                name: f.name.clone(),
+                stage,
+                used_columns: u,
+                pruned_columns: p,
+            })
+        })
+        .collect()
+}
+
 /// Lowers every `@gpu(vertex|fragment|compute)` entry point and its transitively referenced
 /// helpers and `@copy` structs into a [`GpuModule`] ready for `slime_gpu::compile_gpu_module`.
 pub fn lower_to_gpu(

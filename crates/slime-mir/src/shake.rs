@@ -533,6 +533,9 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
         if let Some(cost) = module.specializations.get(&f.name) {
             out.specializations.insert(f.name.clone(), cost.clone());
         }
+        if let Some(params) = module.forall_tests.get(&f.name) {
+            out.forall_tests.insert(f.name.clone(), params.clone());
+        }
         let mut nf = f.clone();
         nf.id = func_map[&old];
         for l in &mut nf.locals {

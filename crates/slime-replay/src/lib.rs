@@ -15,7 +15,7 @@ pub use codec::{decode_tape_bin, decode_tape_json, encode_tape_bin, encode_tape_
 pub use error::ReplayError;
 pub use prop::{
     decode_replay_token, encode_replay_token, generate_args, generate_value, mutate_value,
-    render_regression_test, shrink_args, shrink_value, BranchEdge, CorpusEntry,
+    render_regression_test, render_regression_test_typed, shrink_args, shrink_value, BranchEdge, CorpusEntry,
     CoverageScheduler, EdgeCoverage, PropType, PropValue, PropVariantDef, ReplayToken, SeededRng,
     ShrinkArgsResult, ShrinkConfig, ShrinkResult, MAX_PROP_DEPTH, MAX_PROP_SEQ_LEN,
     MAX_REPLAY_TOKEN_BYTES, REPLAY_TOKEN_PREFIX, REPLAY_TOKEN_VERSION,

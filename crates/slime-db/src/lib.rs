@@ -8,6 +8,7 @@
 //! - Semantic queries: `diagnostics`, `hover`, `goto_definition`, `references`,
 //!   `document_symbols`, `completions`, `affected_tests`, and `format_file`.
 
+pub mod codelens;
 pub mod costs;
 pub mod db;
 pub mod hash;
@@ -15,6 +16,7 @@ pub mod index;
 mod mir_gc;
 pub mod workspace;
 
+pub use codelens::CodeLensInfo;
 pub use db::{QueryError, SlimeDb, UpdateReport};
 pub use hash::{compute_def_fingerprints, DefFingerprint, FileFingerprints};
 pub use index::{

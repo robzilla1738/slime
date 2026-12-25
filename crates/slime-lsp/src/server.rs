@@ -142,6 +142,10 @@ impl LspServer {
                             ("documentSymbolProvider", JsonValue::Bool(true)),
                             ("documentFormattingProvider", JsonValue::Bool(true)),
                             (
+                                "codeLensProvider",
+                                obj([("resolveProvider", JsonValue::Bool(false))]),
+                            ),
+                            (
                                 "completionProvider",
                                 obj([(
                                     "triggerCharacters",
@@ -233,6 +237,7 @@ impl LspServer {
             }
             "textDocument/completion" => (self.handle_req(id, params, Self::on_completion), false),
             "textDocument/formatting" => (self.handle_req(id, params, Self::on_formatting), false),
+            "textDocument/codeLens" => (self.handle_req(id, params, Self::on_code_lens), false),
             "slime/inspectLayout" | "slime/explainAllocation" | "slime/explainSize" => {
                 let out = id.map(|rid| match self.cost_request(method,params) {
                     Ok(report)=>vec![rpc_ok(rid,report)],
@@ -606,6 +611,44 @@ impl LspServer {
                         ("kind", JsonValue::Number(kind as f64)),
                     ])
                 }
+            })
+            .collect();
+        Ok(JsonValue::Array(items))
+    }
+
+    fn on_code_lens(&self, params: &JsonValue) -> Result<JsonValue, &'static str> {
+        let uri = params
+            .get("textDocument")
+            .and_then(|td| td.get("uri"))
+            .and_then(JsonValue::as_str)
+            .ok_or("missing textDocument.uri")?;
+        let Some(fid) = self.file_id_for_uri(uri) else {
+            return Ok(JsonValue::Array(Vec::new()));
+        };
+        let Some(src) = self.db.source(fid) else {
+            return Ok(JsonValue::Array(Vec::new()));
+        };
+        let lenses = self.db.code_lenses(fid);
+        let items: Vec<JsonValue> = lenses
+            .into_iter()
+            .map(|lens| {
+                let (line, col) = self.offset_pos(fid, src, lens.span.start as usize);
+                let range = obj([
+                    ("start", pos_json(line, col)),
+                    ("end", pos_json(line, col)),
+                ]);
+                let cmd = obj([
+                    ("title", JsonValue::String(lens.title)),
+                    ("command", JsonValue::String("slime.explainCodegen".to_string())),
+                    (
+                        "arguments",
+                        JsonValue::Array(vec![
+                            JsonValue::String(uri.to_string()),
+                            JsonValue::String(lens.fn_name),
+                        ]),
+                    ),
+                ]);
+                obj([("range", range), ("command", cmd)])
             })
             .collect();
         Ok(JsonValue::Array(items))

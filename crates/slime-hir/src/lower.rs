@@ -15,7 +15,7 @@ use crate::hir::{
     BuiltinSym, DefInfo, DefKind, HirBlock, HirCallArg, HirCapability, HirConst, HirConstArg,
     HirEnum, HirEnumPatPayload, HirExpr, HirExprKind, HirField, HirFn, HirGenericParam, HirImpl,
     HirImport, HirItem, HirMatchArm, HirParam, HirPattern, HirPatternKind, HirStmt, HirStmtKind,
-    HirStruct, HirStructPatField, HirTest, HirTrait, HirType, HirTypeAlias, HirTypeKind,
+    HirStruct, HirStructPatField, HirTest, HirTestParam, HirTrait, HirType, HirTypeAlias, HirTypeKind,
     HirVariant, HirVariantKind, LocalInfo, Resolution, TraitMethodCandidate,
 };
 use crate::ids::{DefHash, DefId, Hasher, HirId, LocalId, ModuleId};
@@ -545,6 +545,17 @@ pub fn relower_module(
                     .unwrap_or_default();
                 ctx.push_scope();
                 let first_node = ctx.next_hir_id;
+                let mut params = Vec::with_capacity(t.params.len());
+                for p in &t.params {
+                    let ty = ctx.lower_type(&p.ty);
+                    let local = ctx.alloc_local(p.name.name.clone(), false, ParamMode::Read, p.span);
+                    params.push(HirTestParam {
+                        local,
+                        name: p.name.name.clone(),
+                        ty,
+                        span: p.span,
+                    });
+                }
                 let body = ctx.lower_block(&t.body);
                 ctx.pop_scope();
                 changed_defs.push(def_id);
@@ -552,6 +563,7 @@ pub fn relower_module(
                     node_ids: first_node..ctx.next_hir_id,
                     def_id,
                     name: t.name.clone(),
+                    params,
                     needs,
                     body,
                     span: item.span,
@@ -1668,6 +1680,17 @@ impl<'a> LowerCtx<'a> {
                         .unwrap_or_default();
                     self.push_scope();
                     let first_node = self.next_hir_id;
+                    let mut params = Vec::with_capacity(t.params.len());
+                    for p in &t.params {
+                        let ty = self.lower_type(&p.ty);
+                        let local = self.alloc_local(p.name.name.clone(), false, ParamMode::Read, p.span);
+                        params.push(HirTestParam {
+                            local,
+                            name: p.name.name.clone(),
+                            ty,
+                            span: p.span,
+                        });
+                    }
                     let body = self.lower_block(&t.body);
                     self.pop_scope();
                     let idx = self.tests.len();
@@ -1675,6 +1698,7 @@ impl<'a> LowerCtx<'a> {
                         node_ids: first_node..self.next_hir_id,
                         def_id,
                         name: t.name.clone(),
+                        params,
                         needs,
                         body,
                         span: item.span,

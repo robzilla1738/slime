@@ -15,6 +15,54 @@ pub struct SpecializationCost {
     pub lowering: std::time::Duration,
 }
 
+/// Variant descriptor for [`ForallType::Enum`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForallVariantDef {
+    pub name: String,
+    pub payload: Vec<ForallType>,
+}
+
+/// Exact source-level schema for a quantified `forall` property test parameter.
+/// Stored in [`Module::forall_tests`] outside `Function`/`Statement`/`Rvalue` so
+/// codegen backends remain untouched and `--release` drops 100% of test metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ForallType {
+    Unit,
+    Bool,
+    I8,
+    I16,
+    I32,
+    I64,
+    Isize,
+    U8,
+    U16,
+    U32,
+    U64,
+    Usize,
+    F32,
+    F64,
+    String,
+    Vec(Box<ForallType>),
+    Array(Box<ForallType>, usize),
+    Struct {
+        name: String,
+        is_copy: bool,
+        fields: Vec<(String, ForallType)>,
+    },
+    Enum {
+        name: String,
+        variants: Vec<ForallVariantDef>,
+    },
+}
+
+/// One quantified parameter declared on a `test "name" (forall x: T, ...)` item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForallParam {
+    pub name: String,
+    pub source_type: String,
+    pub ty: ForallType,
+}
+
 /// A typed CFG MIR module.
 #[derive(Clone, Debug)]
 pub struct Module {
@@ -44,6 +92,9 @@ pub struct Module {
     pub functions: Vec<Function>,
     /// Keys are generated symbols, stable across function ID renumbering.
     pub specializations: std::collections::BTreeMap<String, SpecializationCost>,
+    /// Parameter schemas for `test "name" (forall ...)` functions, keyed by generated
+    /// `__test_*` symbol name so `FuncId` renumbering and `--release` shaking stay exact.
+    pub forall_tests: std::collections::BTreeMap<String, Vec<ForallParam>>,
     pub entry_points: Vec<FuncId>,
     pub world_type: Option<StructId>,
     pub budget_binary_kb: Option<u32>,
@@ -68,6 +119,7 @@ impl Module {
             globals: Vec::new(),
             functions: Vec::new(),
             specializations: Default::default(),
+            forall_tests: Default::default(),
             entry_points: Vec::new(),
             world_type: None,
             budget_binary_kb: None,

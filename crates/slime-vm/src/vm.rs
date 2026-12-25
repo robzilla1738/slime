@@ -6,7 +6,7 @@ use slime_mir::{
 };
 
 use crate::caps::{CapabilityProvider, NullCapabilities};
-use crate::trace::{WriteEvent, WriteTraceHook};
+use crate::trace::{BranchEdgeEvent, WriteEvent, WriteTraceHook};
 use crate::value::{ColumnsInstance, HandleValue, RefStep, RefTarget, TableInstance, Value};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,6 +75,7 @@ pub struct Vm<'m> {
     next_temp_id: u64,
     heap_cells: HashMap<u64, Value>,
     next_heap_id: u64,
+    edge_trace: Option<Vec<BranchEdgeEvent>>,
 }
 
 impl<'m> Vm<'m> {
@@ -105,7 +106,25 @@ impl<'m> Vm<'m> {
             next_temp_id: 1,
             heap_cells: HashMap::new(),
             next_heap_id: 1,
+            edge_trace: None,
         }
+    }
+
+    /// Enables or disables optional MIR branch-edge tracing `(func, from_bb, to_bb)`.
+    pub fn set_edge_tracing(&mut self, enabled: bool) {
+        if enabled {
+            self.edge_trace = Some(Vec::new());
+        } else {
+            self.edge_trace = None;
+        }
+    }
+
+    /// Returns and clears accumulated branch-edge events recorded since tracing was enabled.
+    pub fn take_edge_trace(&mut self) -> Vec<BranchEdgeEvent> {
+        self.edge_trace
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
     pub fn read_global(&self, gid: GlobalId) -> Option<&Value> {
@@ -671,7 +690,16 @@ impl<'m> Vm<'m> {
                 span,
             } => {
                 let c = as_bool(&self.eval_operand(frame_idx, cond, *span)?, *span)?;
-                self.frames[frame_idx].block = if c { *then_block } else { *else_block };
+                let from = self.frames[frame_idx].block;
+                let to = if c { *then_block } else { *else_block };
+                if let Some(trace) = self.edge_trace.as_mut() {
+                    trace.push(BranchEdgeEvent {
+                        func: self.frames[frame_idx].func_id,
+                        from,
+                        to,
+                    });
+                }
+                self.frames[frame_idx].block = to;
                 self.frames[frame_idx].stmt_idx = 0;
                 Ok(None)
             }
@@ -690,11 +718,19 @@ impl<'m> Vm<'m> {
                     Value::U64(x) => x,
                     _ => return Err(VmError::Runtime("SwitchInt expects int or bool".into())),
                 };
+                let from = self.frames[frame_idx].block;
                 let next = targets
                     .iter()
                     .find(|(k, _)| *k == dv)
                     .map(|(_, b)| *b)
                     .unwrap_or(*otherwise);
+                if let Some(trace) = self.edge_trace.as_mut() {
+                    trace.push(BranchEdgeEvent {
+                        func: self.frames[frame_idx].func_id,
+                        from,
+                        to: next,
+                    });
+                }
                 self.frames[frame_idx].block = next;
                 self.frames[frame_idx].stmt_idx = 0;
                 Ok(None)

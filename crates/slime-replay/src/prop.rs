@@ -2230,42 +2230,42 @@ fn write_escaped_slime_string(out: &mut String, s: &str) {
 
 fn format_f64_literal(v: f64) -> String {
     if v.is_nan() {
-        "0.0 / 0.0".into()
+        "0.0f64 / 0.0f64".into()
     } else if v.is_infinite() {
         if v.is_sign_negative() {
-            "-1.0 / 0.0".into()
+            "-1.0f64 / 0.0f64".into()
         } else {
-            "1.0 / 0.0".into()
+            "1.0f64 / 0.0f64".into()
         }
     } else if v.to_bits() == (-0.0f64).to_bits() {
-        "-0.0".into()
+        "-0.0f64".into()
     } else {
         let s = format!("{v:?}");
         if s.contains('.') || s.contains('e') || s.contains('E') {
-            s
+            format!("{s}f64")
         } else {
-            format!("{s}.0")
+            format!("{s}.0f64")
         }
     }
 }
 
 fn format_f32_literal(v: f32) -> String {
     if v.is_nan() {
-        "0.0 / 0.0".into()
+        "0.0f32 / 0.0f32".into()
     } else if v.is_infinite() {
         if v.is_sign_negative() {
-            "-1.0 / 0.0".into()
+            "-1.0f32 / 0.0f32".into()
         } else {
-            "1.0 / 0.0".into()
+            "1.0f32 / 0.0f32".into()
         }
     } else if v.to_bits() == (-0.0f32).to_bits() {
-        "-0.0".into()
+        "-0.0f32".into()
     } else {
         let s = format!("{v:?}");
         if s.contains('.') || s.contains('e') || s.contains('E') {
-            s
+            format!("{s}f32")
         } else {
-            format!("{s}.0")
+            format!("{s}.0f32")
         }
     }
 }
@@ -2280,12 +2280,15 @@ fn render_slime_expr(val: &PropValue, out: &mut String) {
         PropValue::I16(v) => {
             let _ = write!(out, "{v}");
         }
+        PropValue::I32(i32::MIN) => out.push_str("(-2147483647i32 - 1i32)"),
         PropValue::I32(v) => {
             let _ = write!(out, "{v}");
         }
+        PropValue::I64(i64::MIN) => out.push_str("(-9223372036854775807i64 - 1i64)"),
         PropValue::I64(v) => {
             let _ = write!(out, "{v}i64");
         }
+        PropValue::Isize(i64::MIN) => out.push_str("(-9223372036854775807isize - 1isize)"),
         PropValue::Isize(v) => {
             let _ = write!(out, "{v}isize");
         }
@@ -2394,20 +2397,40 @@ fn infer_slime_type(val: &PropValue) -> String {
 /// Renders a standalone, zero-dependency `.slime` `test "..."` regression block
 /// reproducing `token.args` cleanly for `slime keep --replay <token>`.
 pub fn render_regression_test(token: &ReplayToken, param_names: &[&str], body: &str) -> String {
+    render_regression_test_typed(token, param_names, &[], None, body)
+}
+
+/// Renders a standalone `.slime` regression test with explicit parameter type
+/// annotations (preserving empty `Vec<T>` element types and exact widths) and
+/// an optional test label override.
+pub fn render_regression_test_typed(
+    token: &ReplayToken,
+    param_names: &[&str],
+    param_types: &[&str],
+    test_label_override: Option<&str>,
+    body: &str,
+) -> String {
     let mut out = String::new();
-    let label = format!(
-        "regression {} (seed {}, case {})",
-        token.test_name, token.seed, token.case_index
-    );
+    let label = match test_label_override {
+        Some(custom) => custom.to_owned(),
+        None => format!(
+            "regression {} (seed {}, case {})",
+            token.test_name, token.seed, token.case_index
+        ),
+    };
     out.push_str("test ");
     write_escaped_slime_string(&mut out, &label);
     out.push_str(" {\n");
 
     for (i, arg) in token.args.iter().enumerate() {
         let name = param_names.get(i).copied();
+        let ty = param_types
+            .get(i)
+            .filter(|s| !s.is_empty())
+            .map(|s| (*s).to_owned())
+            .unwrap_or_else(|| infer_slime_type(arg));
         match arg {
             PropValue::Vec(items) => {
-                let ty = infer_slime_type(arg);
                 if let Some(n) = name {
                     let _ = writeln!(out, "    let mut {n}: {ty} = Vec.new()");
                     for item in items {
@@ -2429,7 +2452,6 @@ pub fn render_regression_test(token: &ReplayToken, param_names: &[&str], body: &
             _ => {
                 let mut expr = String::new();
                 render_slime_expr(arg, &mut expr);
-                let ty = infer_slime_type(arg);
                 match name {
                     Some(n) => {
                         let _ = writeln!(out, "    let {n}: {ty} = {expr}");

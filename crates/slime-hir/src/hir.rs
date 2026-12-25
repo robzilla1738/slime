@@ -853,7 +853,20 @@ pub struct HirConst {
     pub span: Span,
 }
 
-/// Resolved `test "name" { ... }` block.
+/// Resolved quantified property-test parameter (`forall x: T`).
+#[derive(Clone, Debug)]
+pub struct HirTestParam {
+    /// Local binding ID.
+    pub local: LocalId,
+    /// Parameter name.
+    pub name: String,
+    /// Declared parameter type.
+    pub ty: HirType,
+    /// Source span.
+    pub span: Span,
+}
+
+/// Resolved `test "name" [(forall x: T, ...)] { ... }` block.
 #[derive(Clone, Debug)]
 pub struct HirTest {
     /// Module-local node IDs allocated while lowering this definition.
@@ -862,6 +875,8 @@ pub struct HirTest {
     pub def_id: DefId,
     /// Test display name.
     pub name: String,
+    /// Quantified property-test parameters (empty for plain tests).
+    pub params: Vec<HirTestParam>,
     /// Explicit `needs { ... }` capabilities on the test.
     pub needs: Vec<String>,
     /// Test body block.

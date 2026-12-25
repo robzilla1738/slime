@@ -62,9 +62,12 @@ pub struct RefStep {
 }
 
 /// Result of `linearizable`. When `linearizable` is `true`, `witness_order`
-/// holds a valid permutation of operation indices `0..ops.len()`.
+/// holds a valid permutation of operation indices `0..ops.len()`. When the
+/// search hits `max_states` (or exceeds 64 ops), `truncated` is `true` so
+/// callers can distinguish budget exhaustion from a proven counterexample.
 pub struct LinearizeResult {
     pub linearizable: bool,
+    pub truncated: bool,
     pub checked_states: u32,
     pub witness_order: Vec<u32>,
 }
@@ -559,6 +562,7 @@ pub fn linearizable(
     if n == 0usize {
         return LinearizeResult {
             linearizable: true,
+            truncated: false,
             checked_states: 1u32,
             witness_order: Vec.new(),
         }
@@ -566,6 +570,7 @@ pub fn linearizable(
     if n > 64usize || max_states == 0u32 {
         return LinearizeResult {
             linearizable: false,
+            truncated: true,
             checked_states: 0u32,
             witness_order: Vec.new(),
         }
@@ -625,6 +630,7 @@ pub fn linearizable(
                         if checked_states >= max_states {
                             return LinearizeResult {
                                 linearizable: false,
+                                truncated: true,
                                 checked_states,
                                 witness_order: Vec.new(),
                             }
@@ -659,12 +665,14 @@ pub fn linearizable(
     if found {
         LinearizeResult {
             linearizable: true,
+            truncated: false,
             checked_states,
             witness_order: witness,
         }
     } else {
         LinearizeResult {
             linearizable: false,
+            truncated: false,
             checked_states,
             witness_order: Vec.new(),
         }

@@ -75,7 +75,8 @@ fields! {
     TypeAliasItem { name, generics, bounds, where_clause, ty }
     ConstItem { name, ty, value }
     ExternItem { items; abi, is_block }
-    TestItem { name_span, needs, body; name }
+    TestParam { name, ty, span }
+    TestItem { name_span, params, needs, body; name }
     Path { segments, span }
     PathSegment { ident, generics, span }
     TypeExpr { kind, span }

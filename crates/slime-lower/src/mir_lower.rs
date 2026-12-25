@@ -1845,6 +1845,96 @@ impl<'a> MirLowerCtx<'a> {
         }
     }
 
+    fn lower_forall_ty(
+        &self,
+        ty: &Ty,
+        visited: &mut std::collections::HashSet<DefId>,
+    ) -> Option<(String, slime_mir::ForallType)> {
+        use slime_mir::{ForallType, ForallVariantDef};
+        match ty {
+            Ty::Unit => Some(("()".into(), ForallType::Unit)),
+            Ty::Bool => Some(("bool".into(), ForallType::Bool)),
+            Ty::Int(IntTy::I8) => Some(("i8".into(), ForallType::I8)),
+            Ty::Int(IntTy::I16) => Some(("i16".into(), ForallType::I16)),
+            Ty::Int(IntTy::I32) => Some(("i32".into(), ForallType::I32)),
+            Ty::Int(IntTy::I64) => Some(("i64".into(), ForallType::I64)),
+            Ty::Int(IntTy::Isize) => Some(("isize".into(), ForallType::Isize)),
+            Ty::Int(IntTy::U8) => Some(("u8".into(), ForallType::U8)),
+            Ty::Int(IntTy::U16) => Some(("u16".into(), ForallType::U16)),
+            Ty::Int(IntTy::U32) => Some(("u32".into(), ForallType::U32)),
+            Ty::Int(IntTy::U64) => Some(("u64".into(), ForallType::U64)),
+            Ty::Int(IntTy::Usize) => Some(("usize".into(), ForallType::Usize)),
+            Ty::Float(FloatTy::F32) => Some(("f32".into(), ForallType::F32)),
+            Ty::Float(FloatTy::F64) => Some(("f64".into(), ForallType::F64)),
+            Ty::String => Some(("String".into(), ForallType::String)),
+            Ty::VecList(elem) => {
+                let (en, et) = self.lower_forall_ty(elem, visited)?;
+                Some((format!("Vec<{en}>"), ForallType::Vec(Box::new(et))))
+            }
+            Ty::Array(elem, Some(slime_check::ConstLen::Value(n))) => {
+                let (en, et) = self.lower_forall_ty(elem, visited)?;
+                Some((format!("[{en}; {n}]"), ForallType::Array(Box::new(et), *n)))
+            }
+            Ty::Named(def_id, args) if args.is_empty() => {
+                if !visited.insert(*def_id) {
+                    return None;
+                }
+                let out = if let Some(s) = self.hir.structs.get(def_id) {
+                    let mut fields = Vec::with_capacity(s.fields.len());
+                    for f in &s.fields {
+                        let fty = slime_check::resolve_hir_type(self.hir, &f.ty);
+                        let (_, ft) = self.lower_forall_ty(&fty, visited)?;
+                        fields.push((f.name.clone(), ft));
+                    }
+                    Some((
+                        s.name.clone(),
+                        ForallType::Struct {
+                            name: s.name.clone(),
+                            is_copy: s.attrs.is_copy,
+                            fields,
+                        },
+                    ))
+                } else if let Some(e) = self.hir.enums.get(def_id) {
+                    let mut variants = Vec::with_capacity(e.variants.len());
+                    for v in &e.variants {
+                        let mut payload = Vec::new();
+                        match &v.kind {
+                            slime_hir::HirVariantKind::Unit => {}
+                            slime_hir::HirVariantKind::Tuple(ts) => {
+                                for t in ts {
+                                    let pt = slime_check::resolve_hir_type(self.hir, t);
+                                    payload.push(self.lower_forall_ty(&pt, visited)?.1);
+                                }
+                            }
+                            slime_hir::HirVariantKind::Struct(fs) => {
+                                for f in fs {
+                                    let pt = slime_check::resolve_hir_type(self.hir, &f.ty);
+                                    payload.push(self.lower_forall_ty(&pt, visited)?.1);
+                                }
+                            }
+                        }
+                        variants.push(ForallVariantDef {
+                            name: v.name.clone(),
+                            payload,
+                        });
+                    }
+                    Some((
+                        e.name.clone(),
+                        ForallType::Enum {
+                            name: e.name.clone(),
+                            variants,
+                        },
+                    ))
+                } else {
+                    None
+                };
+                visited.remove(def_id);
+                out
+            }
+            _ => None,
+        }
+    }
+
     fn lower_tests(&mut self) {
         let hir = self.hir;
         for (idx, t) in hir.tests.iter().enumerate() {
@@ -1855,7 +1945,7 @@ impl<'a> MirLowerCtx<'a> {
                 .collect();
             let name = format!("__test_{idx}_{slug}");
             let span = Self::mir_span(t.span);
-            let mut func = Function::new(name, Type::Unit, span);
+            let mut func = Function::new(name.clone(), Type::Unit, span);
             func.is_pub = true;
             func.needs = CapabilitySet::from_names(t.needs.iter().cloned());
             collect_provided_caps_block(&t.body, &mut func.needs);
@@ -1864,25 +1954,47 @@ impl<'a> MirLowerCtx<'a> {
             {
                 func.needs.insert("Replay");
             }
+            let mut param_locals = Vec::with_capacity(t.params.len());
+            let mut forall_params = Vec::with_capacity(t.params.len());
+            for p in &t.params {
+                let checked_ty = slime_check::resolve_hir_type(hir, &p.ty);
+                let mir_ty = self.lower_hir_type(&p.ty);
+                let ml = func.add_param(p.name.clone(), mir_ty, false, Self::mir_span(p.span));
+                param_locals.push((p.local, ml));
+                let mut visited = std::collections::HashSet::new();
+                if let Some((source_type, fty)) = self.lower_forall_ty(&checked_ty, &mut visited) {
+                    forall_params.push(slime_mir::ForallParam {
+                        name: p.name.clone(),
+                        source_type,
+                        ty: fty,
+                    });
+                }
+            }
             let entry = func.add_block();
             func.entry_block = entry;
             let mut bc = BodyCtx {
                 func,
                 cur_block: entry,
                 locals: HashMap::new(),
-            selectors: HashMap::new(),
-            callbacks: HashMap::new(),
+                selectors: HashMap::new(),
+                callbacks: HashMap::new(),
                 is_ref_param: HashMap::new(),
                 loop_stack: Vec::new(),
                 terminated: false,
                 temp_counter: 0,
             };
+            for (hl, ml) in param_locals {
+                bc.locals.insert(hl, ml);
+            }
             let _ = self.lower_block(&mut bc, &t.body);
             if !bc.terminated {
                 bc.func.block_mut(bc.cur_block).set_term(Terminator::Return {
                     value: Operand::Const(ConstValue::Unit),
                     span,
                 });
+            }
+            if !forall_params.is_empty() {
+                self.module.forall_tests.insert(name, forall_params);
             }
             let fid = self.module.add_function(bc.func);
             self.module.entry_points.push(fid);
