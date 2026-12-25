@@ -158,7 +158,18 @@ fn c_header_rejects_names_reserved_in_c_or_cpp() {
         variants: vec![AbiEnumVariant { name: "class".into(), payload: None, tag: 0 }],
         doc: None,
     });
-    assert!(emit_c_header(&enums, &CEmitOptions::default()).is_ok());
+    let unit_header = emit_c_header(&enums, &CEmitOptions::default()).unwrap();
+    let tmp = TempDir::new("c_unit_keyword");
+    let header = tmp.path().join("enums.h");
+    fs::write(&header, unit_header).unwrap();
+    for (compiler, lang) in [("clang", "c-header"), ("clang++", "c++-header")] {
+        let output = Command::new(compiler)
+            .args(["-Werror", "-pedantic", "-x", lang, "-fsyntax-only"])
+            .arg(&header)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{compiler}: {}", String::from_utf8_lossy(&output.stderr));
+    }
     let mut collision = ExportModule::new("collision");
     collision.add_enum(AbiEnum {
         name: "State".into(),
