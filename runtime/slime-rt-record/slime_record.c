@@ -20,6 +20,10 @@ static int valid_event_kind(uint16_t k) {
     return (k >= 1 && k <= 3) || (k >= 16 && k <= 21);
 }
 
+static int is_compact_sync_kind(uint16_t k) {
+    return k >= 16u;
+}
+
 int slime_task_ring_init(slime_task_ring_t *r, uint32_t task_id, size_t word_cap) {
     if (!r) return 0;
     memset(r, 0, sizeof(*r));
@@ -40,6 +44,7 @@ void slime_task_ring_destroy(slime_task_ring_t *r) {
 }
 
 void slime_record_cap(slime_task_ring_t *r, uint16_t kind, uint32_t target_id, uint64_t seq, uint64_t arg_hash, uint64_t value) {
+    if (!r || !r->words) return;
     if (r->local_cursor + 4u > r->word_cap) {
         r->wrapped = 1;
         r->dropped++;
@@ -56,6 +61,7 @@ void slime_record_cap(slime_task_ring_t *r, uint16_t kind, uint32_t target_id, u
 }
 
 void slime_record_sync_batched(slime_task_ring_t *r, uint16_t kind, uint32_t target_id, uint64_t seq) {
+    if (!r || !r->words) return;
     if (r->local_cursor + 2u > r->word_cap) {
         r->wrapped = 1;
         r->dropped++;
@@ -73,6 +79,7 @@ void slime_record_sync_batched(slime_task_ring_t *r, uint16_t kind, uint32_t tar
 }
 
 void slime_record_flush(slime_task_ring_t *r) {
+    if (!r || !r->words) return;
     if (r->pending_sync > 0) {
         atomic_store_explicit(&r->flushed_cursor, (uint64_t)r->local_cursor, memory_order_release);
         r->pending_sync = 0;
@@ -91,7 +98,7 @@ int slime_task_ring_decode(const slime_task_ring_t *r, slime_run_event_t **out_e
         uint64_t w0 = r->words[i];
         int is_sync = (w0 & SLIME_SYNC_WORD_TAG) != 0ULL;
         uint16_t kind = (uint16_t)(w0 & 0x7fffu);
-        if (!valid_event_kind(kind)) { free(evs); return 0; }
+        if (!valid_event_kind(kind) || is_sync != is_compact_sync_kind(kind)) { free(evs); return 0; }
         uint32_t target_id = (uint32_t)((w0 >> 16) & 0xffffffffULL);
         slime_run_event_t ev;
         ev.task_id = r->task_id;

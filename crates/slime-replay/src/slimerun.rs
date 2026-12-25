@@ -243,6 +243,7 @@ impl SlimerunArchive {
     }
 
     /// Adds a deduplicated `Fs.read` reference, returning its stable index.
+    /// Backfills `content_sha256` / `inline_bytes` if the existing entry had `None`.
     pub fn register_fs_ref(&mut self, r: FsReadRef) -> u64 {
         if let Some(pos) = self.fs_refs.iter().position(|existing| {
             existing.path_hash == r.path_hash
@@ -250,6 +251,13 @@ impl SlimerunArchive {
                 && existing.size == r.size
                 && existing.mtime_ns == r.mtime_ns
         }) {
+            let existing = &mut self.fs_refs[pos];
+            if existing.content_sha256.is_none() && r.content_sha256.is_some() {
+                existing.content_sha256 = r.content_sha256;
+            }
+            if existing.inline_bytes.is_none() && r.inline_bytes.is_some() {
+                existing.inline_bytes = r.inline_bytes;
+            }
             return pos as u64;
         }
         let idx = self.fs_refs.len() as u64;
@@ -289,6 +297,7 @@ impl TaskRing {
     /// Records a 4-word (32 B) capability, `FsMetaRef`, or cancel event.
     #[inline]
     pub fn record_cap(&mut self, kind: RunEventKind, target_id: u32, seq: u64, arg_hash: u64, value: u64) {
+        debug_assert!(!kind.is_compact_sync(), "use record_sync_batched for {:?}", kind);
         if self.local_cursor + 4 > self.words.len() {
             self.wrapped = true;
             self.dropped += 1;
@@ -308,6 +317,7 @@ impl TaskRing {
     /// Records a 2-word (16 B) sync event, publishing with `Release` every 64 events.
     #[inline]
     pub fn record_sync_batched(&mut self, kind: RunEventKind, target_id: u32, seq: u64) {
+        debug_assert!(kind.is_compact_sync(), "use record_cap for {:?}", kind);
         if self.local_cursor + 2 > self.words.len() {
             self.wrapped = true;
             self.dropped += 1;
@@ -360,6 +370,14 @@ impl TaskRing {
             let kind = RunEventKind::from_u16(raw_kind).ok_or_else(|| ReplayError::InvalidTape {
                 reason: format!("unknown ring event kind {raw_kind} at word {i}"),
             })?;
+            if is_sync != kind.is_compact_sync() {
+                return Err(ReplayError::InvalidTape {
+                    reason: format!(
+                        "ring framing mismatch at word {i}: sync_tag={is_sync} for kind {}",
+                        kind.as_str()
+                    ),
+                });
+            }
             let target_id = ((w0 >> 16) & 0xffff_ffff) as u32;
             if is_sync {
                 if i + 2 > len {
@@ -803,4 +821,25 @@ fn json_esc(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_decode_rejects_mismatched_sync_tag_framing() {
+        let mut ring = TaskRing::new(0, 16);
+        ring.words[0] = SYNC_WORD_TAG | (RunEventKind::CapCall as u64);
+        ring.words[1] = 1;
+        ring.flushed_cursor.store(2, Ordering::Release);
+        assert!(ring.decode_all().is_err());
+
+        ring.words[0] = RunEventKind::ChanSend as u64;
+        ring.words[1] = 1;
+        ring.words[2] = 0;
+        ring.words[3] = 0;
+        ring.flushed_cursor.store(4, Ordering::Release);
+        assert!(ring.decode_all().is_err());
+    }
 }

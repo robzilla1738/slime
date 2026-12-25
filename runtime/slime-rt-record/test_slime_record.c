@@ -70,6 +70,23 @@ int main(void) {
     slime_record_scrub_secret(snap, sizeof(snap), 4, sizeof(secret) - 1);
     assert(slime_record_verify_no_leak(snap, sizeof(snap), secret, sizeof(secret) - 1));
 
+    /* Null guards + mismatched 2w/4w framing rejection */
+    slime_record_cap(NULL, SLIME_EV_CAP_CALL, 1, 1, 0, 0);
+    slime_record_sync_batched(NULL, SLIME_EV_CHAN_SEND, 1, 1);
+    slime_record_flush(NULL);
+    slime_task_ring_t bad;
+    assert(slime_task_ring_init(&bad, 9, 16));
+    bad.words[0] = SLIME_SYNC_WORD_TAG | SLIME_EV_CAP_CALL;
+    bad.words[1] = 1;
+    atomic_store_explicit(&bad.flushed_cursor, 2, memory_order_release);
+    slime_run_event_t *bad_evs = NULL;
+    size_t bad_cnt = 0;
+    assert(!slime_task_ring_decode(&bad, &bad_evs, &bad_cnt));
+    bad.words[0] = SLIME_EV_CHAN_SEND;
+    atomic_store_explicit(&bad.flushed_cursor, 4, memory_order_release);
+    assert(!slime_task_ring_decode(&bad, &bad_evs, &bad_cnt));
+    slime_task_ring_destroy(&bad);
+
     printf("ALL runtime/slime-rt-record tests passed.\n");
     return 0;
 }

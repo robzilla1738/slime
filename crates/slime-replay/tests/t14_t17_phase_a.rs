@@ -11,8 +11,8 @@ use std::thread;
 use std::time::Instant;
 
 use slime_replay::{
-    decode_slimerun_bin, encode_slimerun_bin, encode_slimerun_json,
-    export_quorum_intersection_bmc, generate_sim_schedule, run_sim_schedule,
+    decode_sim_schedule_from_slimerun, decode_slimerun_bin, encode_slimerun_bin,
+    encode_slimerun_json, export_quorum_intersection_bmc, generate_sim_schedule, run_sim_schedule,
     shrink_sim_to_slimerun, slimerun_from_tape, tape_from_slimerun, verify_no_secret_leak,
     DeterminismProfile, FsReadRef, PlantedBug, ReplayFidelity, RunEvent, RunEventKind, Secret,
     SeededRng, SlimerunArchive, SlimerunHeader, Tape, TapeHeader, TaskRing, SLMRUN_VERSION,
@@ -60,7 +60,7 @@ fn slimerun_codec_mixed_ring_secret_redaction_and_tape_roundtrip() {
         content_sha256: None,
         inline_bytes: None,
     });
-    // Deduplication returns same index.
+    // Deduplication returns same index and backfills content digest / inline bytes.
     assert_eq!(
         idx,
         archive.register_fs_ref(FsReadRef {
@@ -68,9 +68,14 @@ fn slimerun_codec_mixed_ring_secret_redaction_and_tape_roundtrip() {
             dev_inode: 123,
             size: 4096,
             mtime_ns: 999_000,
-            content_sha256: None,
-            inline_bytes: None,
+            content_sha256: Some([0x33; 32]),
+            inline_bytes: Some(b"cached".to_vec()),
         })
+    );
+    assert_eq!(archive.fs_refs[idx as usize].content_sha256, Some([0x33; 32]));
+    assert_eq!(
+        archive.fs_refs[idx as usize].inline_bytes.as_deref(),
+        Some(b"cached".as_slice())
     );
     let mut snap = b"hdr:".to_vec();
     snap.extend_from_slice(secret.expose());
@@ -158,7 +163,7 @@ fn ten_thousand_16thread_concurrent_runs_replay_bit_identically() {
 
     for run_id in 0..total_runs {
         let mut rng = SeededRng::new(0x5110_0000_0000 + run_id as u64);
-        let mut rings: Vec<TaskRing> = (0..16u32).map(|t| TaskRing::new(t, 32)).collect();
+        let mut rings: Vec<TaskRing> = (0..16u32).map(|t| TaskRing::new(t, 128)).collect();
         let mut chan: VecDeque<u64> = VecDeque::new();
         let mut state = 0x1234_5678u64;
         let mut atomic_ctr = 0u64;
@@ -167,55 +172,60 @@ fn ten_thousand_16thread_concurrent_runs_replay_bit_identically() {
             let op = rng.next_u64() % 4;
             match op {
                 0 => {
-                    // Capability read
+                    // Capability read (4-word record)
                     let v = rng.next_u64() % 97;
                     state = state.rotate_left(3) ^ v;
                     rings[tid].record_cap(RunEventKind::CapCall, 1, seq, 0, v);
                 }
                 1 => {
-                    // Channel send/recv
+                    // Channel send/recv (2-word batched sync + 4-word payload capture)
                     if chan.is_empty() || (rng.next_u64() & 1) == 0 {
                         let v = rng.next_u64() % 251;
                         chan.push_back(v);
                         state = state.wrapping_add(v.wrapping_mul(13));
-                        rings[tid].record_cap(RunEventKind::ChanSend, 2, seq, 1, v);
+                        rings[tid].record_sync_batched(RunEventKind::ChanSend, 2, seq);
+                        rings[tid].record_cap(RunEventKind::CapCall, 2, seq, 1, v);
                     } else if let Some(v) = chan.pop_front() {
                         state = state.wrapping_add(v.wrapping_mul(17));
-                        rings[tid].record_cap(RunEventKind::ChanRecv, 2, seq, 0, v);
+                        rings[tid].record_sync_batched(RunEventKind::ChanRecv, 2, seq);
+                        rings[tid].record_cap(RunEventKind::CapCall, 2, seq, 2, v);
                     }
                 }
                 2 => {
-                    // Lock mutation
+                    // Lock mutation (2-word batched sync + 4-word delta capture)
                     let delta = (rng.next_u64() % 53) + 1;
                     state = state.wrapping_mul(33).wrapping_add(delta);
-                    rings[tid].record_cap(RunEventKind::LockAcquire, 3, seq, 0, delta);
+                    rings[tid].record_sync_batched(RunEventKind::LockAcquire, 3, seq);
+                    rings[tid].record_cap(RunEventKind::CapCall, 3, seq, 0, delta);
                 }
                 _ => {
-                    // Atomic increment
+                    // Atomic increment (2-word batched sync + 4-word value capture)
                     atomic_ctr += 1;
                     state ^= atomic_ctr.rotate_left(7);
-                    rings[tid].record_cap(RunEventKind::AtomicStore, 4, seq, 0, atomic_ctr);
+                    rings[tid].record_sync_batched(RunEventKind::AtomicStore, 4, seq);
+                    rings[tid].record_cap(RunEventKind::CapCall, 4, seq, 0, atomic_ctr);
                 }
             }
         }
-        let mut merged: Vec<RunEvent> = Vec::with_capacity(16);
+        let mut merged: Vec<RunEvent> = Vec::with_capacity(32);
         for r in &mut rings {
             r.flush();
             let (_, wrapped, dropped) = r.stats();
             assert!(!wrapped && dropped == 0);
             merged.extend(r.decode_all().expect("decode"));
         }
+        merged.retain(|e| e.kind == RunEventKind::CapCall);
         merged.sort_by_key(|e| e.seq);
 
         // Replay deterministically purely from recorded ring events.
         let mut r_state = 0x1234_5678u64;
         for ev in merged {
-            match ev.kind {
-                RunEventKind::CapCall => r_state = r_state.rotate_left(3) ^ ev.value,
-                RunEventKind::ChanSend => r_state = r_state.wrapping_add(ev.value.wrapping_mul(13)),
-                RunEventKind::ChanRecv => r_state = r_state.wrapping_add(ev.value.wrapping_mul(17)),
-                RunEventKind::LockAcquire => r_state = r_state.wrapping_mul(33).wrapping_add(ev.value),
-                RunEventKind::AtomicStore => r_state ^= ev.value.rotate_left(7),
+            match (ev.target_id, ev.arg_hash) {
+                (1, _) => r_state = r_state.rotate_left(3) ^ ev.value,
+                (2, 1) => r_state = r_state.wrapping_add(ev.value.wrapping_mul(13)),
+                (2, 2) => r_state = r_state.wrapping_add(ev.value.wrapping_mul(17)),
+                (3, _) => r_state = r_state.wrapping_mul(33).wrapping_add(ev.value),
+                (4, _) => r_state ^= ev.value.rotate_left(7),
                 _ => {}
             }
         }
@@ -434,6 +444,15 @@ fn t17_ten_thousand_sim_runs_and_twenty_planted_bugs_caught() {
         let bin = encode_slimerun_bin(&archive).expect("encode shrunk slimerun");
         let round = decode_slimerun_bin(&bin).expect("decode shrunk slimerun");
         assert_eq!(round.events.len(), min_sched.len());
+        let reconstructed =
+            decode_sim_schedule_from_slimerun(&round).expect("decode SIMSCH01 schedule");
+        assert_eq!(reconstructed, min_sched);
+        assert_eq!(
+            run_sim_schedule(seed, &reconstructed, Some(bug)),
+            Some(viol.clone()),
+            "replayed .slimerun failed to reproduce violation for {:?}",
+            bug
+        );
         eprintln!(
             "T17_BUG {:<34} seed={seed:<3} orig={} -> shrunk={} ({})",
             bug.name(),

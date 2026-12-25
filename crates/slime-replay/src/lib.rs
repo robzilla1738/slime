@@ -31,8 +31,8 @@ pub use run::{
 };
 pub use secret::{redacted_bytes, scrub_secret_spans, verify_no_secret_leak, Secret};
 pub use sim::{
-    generate_sim_schedule, run_sim_schedule, shrink_sim_to_slimerun, PlantedBug, SimEvent,
-    SimViolation,
+    decode_sim_schedule_from_slimerun, generate_sim_schedule, run_sim_schedule,
+    shrink_sim_to_slimerun, PlantedBug, SimEvent, SimViolation,
 };
 pub use slimerun::{
     decode_slimerun_bin, encode_slimerun_bin, encode_slimerun_json, slimerun_from_tape,
