@@ -5348,6 +5348,7 @@ impl<'a> MirLowerCtx<'a> {
         if let Some(&id) = self.specializations.get(&key) {
             return id;
         }
+        #[cfg(not(target_arch = "wasm32"))]
         let started = std::time::Instant::now();
         let prior = self.specialization_time;
         let name = format!("__{}_mono_{}", hfn.name, self.synth_counter);
@@ -5406,7 +5407,10 @@ impl<'a> MirLowerCtx<'a> {
                 span,
             });
         }
+        #[cfg(not(target_arch = "wasm32"))]
         let elapsed = started.elapsed();
+        #[cfg(target_arch = "wasm32")]
+        let elapsed = std::time::Duration::ZERO;
         let lowering = elapsed.saturating_sub(self.specialization_time - prior);
         self.specialization_time = prior + elapsed;
         self.module.specializations.insert(bc.func.name.clone(), slime_mir::ir::SpecializationCost {
