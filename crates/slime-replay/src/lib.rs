@@ -9,6 +9,10 @@ pub mod prop;
 pub mod provider;
 pub mod run;
 pub mod schema;
+pub mod secret;
+pub mod sim;
+pub mod slimerun;
+pub mod smt;
 pub mod tape;
 
 pub use codec::{decode_tape_bin, decode_tape_json, encode_tape_bin, encode_tape_json};
@@ -25,6 +29,18 @@ pub use run::{
     Branch, CheckpointStore, DiffResult, DivergenceWitness, FailureReason, MinimizeResult, Run,
     RunConfig, TickDiff,
 };
+pub use secret::{redacted_bytes, scrub_secret_spans, verify_no_secret_leak, Secret};
+pub use sim::{
+    decode_sim_schedule_from_slimerun, generate_sim_schedule, run_sim_schedule,
+    shrink_sim_to_slimerun, PlantedBug, SimEvent, SimViolation,
+};
+pub use slimerun::{
+    decode_slimerun_bin, encode_slimerun_bin, encode_slimerun_json, slimerun_from_tape,
+    tape_from_slimerun, FsReadRef, ReplayFidelity, RunEvent, RunEventKind, SlimerunArchive,
+    SlimerunHeader, SnapshotChunk, TaskRing, SLMRUN_MAGIC, SLMRUN_VERSION, SYNC_BATCH_EVENTS,
+    SYNC_WORD_TAG,
+};
+pub use smt::{export_quorum_intersection_bmc, SmtExpr, SmtProblem, SmtSort};
 pub use schema::{apply_schema_plan, struct_schema_hash, validate_schema_transition, FieldAction, SchemaPlan};
 pub use tape::{
     AssertOp, DeterminismProfile, Tape, TapeAssertion, TapeHeader, MAX_STRING_LEN, MAX_TAPE_BYTES,
