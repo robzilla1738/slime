@@ -149,16 +149,38 @@ try {
   await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
   await cdp.send("Page.navigate", { url: baseUrl });
 
-  // Wait for engine load and initial execution (Hello Slime showcase)
-  await waitFor(cdp, `document.getElementById("status-pill")?.textContent?.startsWith("OK")`, 15000, "initial OK check");
-  const initVal = await evalJs(cdp, `document.querySelector(".value-display")?.textContent`);
-  assert.equal(initVal, "42", `Expected 42 output, got ${initVal}`);
-  const initStdout = await evalJs(cdp, `document.querySelector(".stdout-block")?.textContent`);
-  assert.equal(
-    initStdout,
-    "Hello, Slime!\nfirst person: alice\nage = 31\nscore with bonus = 42\n",
-    `Unexpected initial stdout: ${JSON.stringify(initStdout)}`
-  );
+  // Wait for engine load and initial v0.5 Rewind & Prove landing challenge
+  await waitFor(cdp, `document.getElementById("panel-rewind")?.textContent?.includes("STILL_BROKEN")`, 15000, "initial Rewind & Prove STILL_BROKEN");
+  const initMeta = await evalJs(cdp, `({
+    exampleId: document.getElementById("example-select")?.value,
+    edition: document.getElementById("edition-select")?.value,
+    rewindSelected: document.querySelector('[data-tab="rewind"]')?.getAttribute("aria-selected"),
+    hasSlider: !!document.querySelector("#panel-rewind .rewind-slider"),
+    readout: document.querySelector("#panel-rewind .rewind-readout")?.textContent || "",
+    provText: document.querySelector("#panel-rewind")?.textContent || "",
+  })`);
+  assert.equal(initMeta.exampleId, "slimerun_rewind", `Expected slimerun_rewind default, got ${initMeta.exampleId}`);
+  assert.equal(initMeta.edition, "0.5", `Expected default edition 0.5, got ${initMeta.edition}`);
+  assert.equal(initMeta.rewindSelected, "true", "Expected Rewind & Prove tab selected by default");
+  assert.equal(initMeta.hasSlider, true, "Expected .slimerun rewind timeline slider");
+  assert.ok(initMeta.provText.includes("last-write Provenance"), `Expected last-write provenance section: ${initMeta.provText}`);
+
+  // Scrub rewind timeline slider backward to step 1 and verify table/readout updates
+  await evalJs(cdp, `{
+    const slider = document.querySelector("#panel-rewind .rewind-slider");
+    slider.value = "1";
+    slider.dispatchEvent(new Event("input", { bubbles: true }));
+  }`);
+  await waitFor(cdp, `document.querySelector("#panel-rewind .rewind-readout")?.textContent?.includes("Step 1/")`, 5000, "rewind step 1 readout");
+  await saveShot(cdp, "01-desktop-dark-rewind.png");
+
+  // Exercise Apply 1-Line Fix -> FIXED, Test Diverged Edit -> DIVERGED, and Reset Bug -> STILL_BROKEN
+  await evalJs(cdp, `[...document.querySelectorAll("#panel-rewind button")].find(b => b.textContent === "Apply 1-Line Fix").click()`);
+  await waitFor(cdp, `document.getElementById("panel-rewind")?.textContent?.includes("FIXED") && document.getElementById("status-pill")?.textContent?.startsWith("OK")`, 10000, "prove_edit FIXED verdict");
+  await evalJs(cdp, `[...document.querySelectorAll("#panel-rewind button")].find(b => b.textContent === "Test Diverged Edit").click()`);
+  await waitFor(cdp, `document.getElementById("panel-rewind")?.textContent?.includes("DIVERGED")`, 10000, "prove_edit DIVERGED verdict");
+  await evalJs(cdp, `[...document.querySelectorAll("#panel-rewind button")].find(b => b.textContent === "Reset Bug").click()`);
+  await waitFor(cdp, `document.getElementById("panel-rewind")?.textContent?.includes("STILL_BROKEN")`, 10000, "prove_edit reset STILL_BROKEN");
 
   // Toolbar uniform height check
   const heights = await evalJs(cdp, `
@@ -175,13 +197,72 @@ try {
     attrCount: document.querySelectorAll("#code-highlight .tok-attr").length,
     commentCount: document.querySelectorAll("#code-highlight .tok-comment").length,
     typeCount: document.querySelectorAll("#code-highlight .tok-type").length,
-    builtinCount: document.querySelectorAll("#code-highlight .tok-builtin").length,
     highlightMatches: document.getElementById("code-highlight").textContent === (document.getElementById("code-input").value.endsWith("\\n") ? document.getElementById("code-input").value + "\\n" : document.getElementById("code-input").value),
   })`);
-  assert.equal(chromeMeta.version, "v0.4.0", `Unexpected version badge: ${chromeMeta.version}`);
+  assert.equal(chromeMeta.version, "v0.5.0", `Unexpected version badge: ${chromeMeta.version}`);
   assert.ok(chromeMeta.links.length >= 4, `Expected GitHub/Spec/SKILL.md links, got ${JSON.stringify(chromeMeta.links)}`);
-  assert.ok(chromeMeta.kwCount > 0 && chromeMeta.builtinCount > 0 && chromeMeta.commentCount > 0 && chromeMeta.typeCount > 0, `Missing highlight tokens: ${JSON.stringify(chromeMeta)}`);
+  assert.ok(chromeMeta.kwCount > 0 && chromeMeta.attrCount > 0 && chromeMeta.commentCount > 0 && chromeMeta.typeCount > 0, `Missing highlight tokens: ${JSON.stringify(chromeMeta)}`);
   assert.equal(chromeMeta.highlightMatches, true, "Syntax highlight text drifted from textarea value");
+
+  // Verify all 4 v0.5 presets run and pass unit tests under default ed. 0.5
+  const v05Presets = [
+    { id: "interp_fmt_v05", val: "11", stdoutPart: "score=42, pct=87.6, hex=1a, bin=11010" },
+    { id: "views_owned_v05", val: "49", stdoutPart: "key=host, val=localhost" },
+    { id: "map_views_v05", val: "57", stdoutPart: "sword=45, helm=12, total=57" },
+    { id: "comptime_codec_v05", val: "215", stdoutPart: "checksum=15" },
+  ];
+  for (const preset of v05Presets) {
+    await evalJs(cdp, `{
+      const s = document.getElementById("example-select");
+      s.value = ${JSON.stringify(preset.id)};
+      s.dispatchEvent(new Event("change"));
+    }`);
+    await waitFor(
+      cdp,
+      `document.getElementById("status-pill")?.textContent?.startsWith("OK") && document.querySelector(".value-display")?.textContent === ${JSON.stringify(preset.val)}`,
+      10000,
+      `${preset.id} result ${preset.val}`
+    );
+    const outText = await evalJs(cdp, `document.querySelector(".stdout-block")?.textContent || ""`);
+    assert.ok(outText.includes(preset.stdoutPart), `Preset ${preset.id} stdout mismatch: ${JSON.stringify(outText)}`);
+    await evalJs(cdp, `document.getElementById("btn-test").click()`);
+    await waitFor(cdp, `document.getElementById("panel-tests")?.textContent?.includes("1 passed, 0 failed")`, 10000, `${preset.id} test pass`);
+  }
+
+  // Verify Edition 0.5 -> Edition 0.4 selector toggles interpolation vs literal braces
+  await evalJs(cdp, `{
+    const s = document.getElementById("example-select");
+    s.value = "interp_fmt_v05";
+    s.dispatchEvent(new Event("change"));
+  }`);
+  await waitFor(cdp, `document.getElementById("status-pill")?.textContent?.startsWith("OK") && document.querySelector(".stdout-block")?.textContent?.includes("pct=87.6")`, 10000, "ed. 0.5 interpolation");
+  await evalJs(cdp, `{
+    const ed = document.getElementById("edition-select");
+    ed.value = "0.4";
+    ed.dispatchEvent(new Event("change"));
+  }`);
+  await waitFor(cdp, `document.querySelector(".stdout-block")?.textContent?.includes("pct={pct:.1}")`, 10000, "ed. 0.4 literal braces");
+  await evalJs(cdp, `{
+    const ed = document.getElementById("edition-select");
+    ed.value = "0.5";
+    ed.dispatchEvent(new Event("change"));
+  }`);
+  await waitFor(cdp, `document.querySelector(".stdout-block")?.textContent?.includes("pct=87.6")`, 10000, "restore ed. 0.5 interpolation");
+
+  // Verify Hello Slime (v0.4) showcase
+  await evalJs(cdp, `{
+    const s = document.getElementById("example-select");
+    s.value = "hello_slime";
+    s.dispatchEvent(new Event("change"));
+  }`);
+  await waitFor(cdp, `document.getElementById("status-pill")?.textContent?.startsWith("OK") && document.querySelector(".value-display")?.textContent === "42"`, 10000, "hello_slime OK check");
+  const initStdout = await evalJs(cdp, `document.querySelector(".stdout-block")?.textContent`);
+  assert.equal(
+    initStdout,
+    "Hello, Slime!\nfirst person: alice\nage = 31\nscore with bonus = 42\n",
+    `Unexpected hello_slime stdout: ${JSON.stringify(initStdout)}`
+  );
+  assert.ok(await evalJs(cdp, `document.querySelectorAll("#code-highlight .tok-builtin").length > 0`), "Expected println builtin highlight token");
   await saveShot(cdp, "01-desktop-dark-output.png");
 
   // Switch to Ownership & E0404 example, verify @no_alloc attr token, trigger E0404 live, and toggle light mode screenshot
@@ -352,7 +433,7 @@ try {
   assert.deepEqual(failedRequests, [], `Failed HTTP requests: ${JSON.stringify(failedRequests)}`);
   assert.deepEqual(pageErrors, [], `Page errors: ${JSON.stringify(pageErrors)}`);
   assert.deepEqual(consoleErrors, [], `Console errors: ${JSON.stringify(consoleErrors)}`);
-  console.log("PASS headless Chrome verification: 0 console errors, 0 page errors, 0 HTTP errors, all tabs + E0404 + shaders + ledger + live demos + mobile widths verified.");
+  console.log("PASS headless Chrome verification: 0 console errors, 0 page errors, 0 HTTP errors, v0.5 Rewind & Prove + edition toggle + v0.5 presets + E0404 + shaders + ledger + live demos + mobile widths verified.");
 } catch (err) {
   console.error(err);
   process.exitCode = 1;
