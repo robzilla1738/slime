@@ -1,6 +1,8 @@
-# Slime `v0.0.6` preview handoff
+# Slime contributor handoff
 
-The CLI reports `slime 0.0.6`. The compiler numbering reset preserves existing language editions and application versions. Older releases can sort higher, so verify the installed binary with `slime --version`. See the [installation notes](README.md#install) for projects that pin the compiler in `slime.lock`.
+**Next release → [v0.0.7 checklist and reproduction steps](docs/v0.0.7-handoff.md).** Start with the replay failure before promoting a release. The notes below describe the v0.0.6 preview and historical architecture.
+
+The CLI reports `slime 0.0.6`. The compiler numbering reset preserves existing language editions and application versions. Older releases can sort higher, so verify the installed binary with `slime --version`. See the [installation notes](docs/v0.0.6-release.md#upgrading-a-project) for projects that pin the compiler in `slime.lock`.
 
 ## Current preview
 
@@ -24,7 +26,7 @@ The sections below preserve the historical v0.5.0 baseline. The [preview report]
 **Baseline commit** `v0.5.0` (`b531639` + docs sync · `24` workspace crates + standalone `crates/slime-wasm` · `22` embedded `std/` modules · `24` capability-sandboxed `packages/`).
 **Previous release reference:** [`v0.4.0`](https://github.com/robzilla1738/slime/releases/tag/v0.4.0) (`c5c4381`, full report [docs/v0.4-report.md](docs/v0.4-report.md), external gates [docs/v0.4-remaining.md](docs/v0.4-remaining.md)).
 
-- **[README.md](README.md)** — 60-second v0.5 front door, install, Checkout+`Sim` example, verbatim `slime prove` walkthrough, headline numbers, prior art.
+- **[Historical README](https://github.com/robzilla1738/slime/blob/97d9aeb/README.md)** — 60-second v0.5 front door, install, Checkout+`Sim` example, verbatim `slime prove` walkthrough, headline numbers, prior art.
 - **[docs/v0.5-report.md](docs/v0.5-report.md)** — Full v0.5 commit matrix (`T01`–`T26`), live benchmarks, `T24b`/`T25b` blind study summary, disclosures, and remaining external/hardware gates.
 - **[docs/spec/00-overview.md](docs/spec/00-overview.md)** — 6-chapter Slime v0.5 specification (`check_docs_codeblocks.sh` green, `ignore = 0`).
 - **[skills/slime/SKILL.md](skills/slime/SKILL.md)** — Embedded coding-agent guide (`slime guide`, `< 6,000` est. tokens).
