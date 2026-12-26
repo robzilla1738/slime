@@ -321,6 +321,10 @@ impl Relocator<'_> {
                 self.shift_span(field_span);
                 self.relocate_expr(base)
             }
+            HirExprKind::FieldProject { base, field_local: _, field_name: _, field_span } => {
+                self.shift_span(field_span);
+                self.relocate_expr(base)
+            }
             HirExprKind::MethodCall {
                 base,
                 method: _,
@@ -391,6 +395,16 @@ impl Relocator<'_> {
             }
             HirExprKind::Provide { providers, body } => {
                 providers.iter_mut().all(|p| self.relocate_expr(p)) && self.relocate_block(body)
+            }
+            HirExprKind::FormatString { parts } => parts.iter_mut().all(|p| match p {
+                HirFormatPart::Literal(_) => true,
+                HirFormatPart::Expr { expr, spec: _, span } => {
+                    self.shift_span(span);
+                    self.relocate_expr(expr)
+                }
+            }),
+            HirExprKind::ComptimeFor { binder: _, binder_name: _, target, kind: _, body } => {
+                self.relocate_type(target) && self.relocate_block(body)
             }
         }
     }

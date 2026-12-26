@@ -1,0 +1,194 @@
+//! Layer 3 (Text & Data, `@no_alloc`) compact binary wire codec (`T09`).
+//! Supports LEB128 varint `u64`, zigzag `i64`, fixed `u32`/`i32`, `bool`, length-prefixed
+//! byte slices, and zero-macro `comptime for f in T.fields` struct encoding/decoding.
+
+@copy
+pub enum WireError {
+    Truncated,
+    Overflow,
+    BufferFull,
+    UnsupportedField,
+}
+
+@no_alloc
+pub fn wire_write_u8(mut buf: [u8], pos: usize, b: u8) -> Result<usize, WireError> {
+    if pos >= buf.len() {
+        return Err(.BufferFull)
+    }
+    buf[pos] = b
+    Ok(pos + 1usize)
+}
+
+@no_alloc
+pub fn wire_read_u8(buf: [u8], pos: usize) -> Result<(u8, usize), WireError> {
+    if pos >= buf.len() {
+        return Err(.Truncated)
+    }
+    Ok((buf[pos], pos + 1usize))
+}
+
+@no_alloc
+pub fn wire_write_bool(mut buf: [u8], pos: usize, v: bool) -> Result<usize, WireError> {
+    let b = if v { 1u8 } else { 0u8 }
+    wire_write_u8(mut buf, pos, b)
+}
+
+@no_alloc
+pub fn wire_read_bool(buf: [u8], pos: usize) -> Result<(bool, usize), WireError> {
+    let (b, next) = wire_read_u8(buf, pos)?
+    Ok((b != 0u8, next))
+}
+
+@no_alloc
+pub fn wire_write_varint_u64(mut buf: [u8], pos: usize, val: u64) -> Result<usize, WireError> {
+    let mut x = val
+    let mut p = pos
+    loop {
+        if x < 128u64 {
+            p = wire_write_u8(mut buf, p, x.wrap_u8())?
+            return Ok(p)
+        }
+        let byte = ((x & 127u64) | 128u64).wrap_u8()
+        p = wire_write_u8(mut buf, p, byte)?
+        x = x >> 7u32
+    }
+}
+
+@no_alloc
+pub fn wire_read_varint_u64(buf: [u8], pos: usize) -> Result<(u64, usize), WireError> {
+    let mut out = 0u64
+    let mut shift = 0u32
+    let mut p = pos
+    loop {
+        let (b, next) = wire_read_u8(buf, p)?
+        p = next
+        if shift >= 64u32 || (shift == 63u32 && (b & 127u8) > 1u8) {
+            return Err(.Overflow)
+        }
+        let low = (b & 127u8).to_u64()
+        out = out | (low << shift)
+        if (b & 128u8) == 0u8 {
+            return Ok((out, p))
+        }
+        shift = shift + 7u32
+    }
+}
+
+@no_alloc
+pub fn wire_zigzag_encode(v: i64) -> u64 {
+    if v < 0i64 {
+        let m = 0i64.wrapping_sub(v).wrapping_sub(1i64)
+        (m.to_u64() << 1u32) | 1u64
+    } else {
+        v.to_u64() << 1u32
+    }
+}
+
+@no_alloc
+pub fn wire_zigzag_decode(v: u64) -> i64 {
+    let half = (v >> 1u32).to_i64()
+    if (v & 1u64) == 0u64 {
+        half
+    } else {
+        0i64.wrapping_sub(half).wrapping_sub(1i64)
+    }
+}
+
+@no_alloc
+pub fn wire_write_i32(mut buf: [u8], pos: usize, val: i32) -> Result<usize, WireError> {
+    wire_write_varint_u64(mut buf, pos, wire_zigzag_encode(val.to_i64()))
+}
+
+@no_alloc
+pub fn wire_read_i32(buf: [u8], pos: usize) -> Result<(i32, usize), WireError> {
+    let (u, next) = wire_read_varint_u64(buf, pos)?
+    Ok((wire_zigzag_decode(u).to_i32(), next))
+}
+
+@no_alloc
+pub fn wire_write_u32(mut buf: [u8], pos: usize, val: u32) -> Result<usize, WireError> {
+    wire_write_varint_u64(mut buf, pos, val.to_u64())
+}
+
+@no_alloc
+pub fn wire_read_u32(buf: [u8], pos: usize) -> Result<(u32, usize), WireError> {
+    let (u, next) = wire_read_varint_u64(buf, pos)?
+    Ok((u.to_u32(), next))
+}
+
+@no_alloc
+pub fn wire_encode_struct<T>(mut buf: [u8], val: T) -> Result<usize, WireError> {
+    let mut pos = 0usize
+    comptime for f in T.fields {
+        if f.ty == "bool" {
+            pos = wire_write_bool(mut buf, pos, val.(f))?
+        } else if f.ty == "i32" {
+            pos = wire_write_i32(mut buf, pos, val.(f))?
+        } else if f.ty == "u32" {
+            pos = wire_write_u32(mut buf, pos, val.(f))?
+        } else if f.ty == "u64" {
+            pos = wire_write_varint_u64(mut buf, pos, val.(f))?
+        } else if f.ty == "i64" {
+            pos = wire_write_varint_u64(mut buf, pos, wire_zigzag_encode(val.(f)))?
+        } else {
+            return Err(.UnsupportedField)
+        }
+    }
+    Ok(pos)
+}
+
+@no_alloc
+pub fn wire_decode_struct<T>(buf: [u8], mut out: T) -> Result<T, WireError> {
+    let mut pos = 0usize
+    comptime for f in T.fields {
+        if f.ty == "bool" {
+            let (v, next) = wire_read_bool(buf, pos)?
+            out.(f) = v
+            pos = next
+        } else if f.ty == "i32" {
+            let (v, next) = wire_read_i32(buf, pos)?
+            out.(f) = v
+            pos = next
+        } else if f.ty == "u32" {
+            let (v, next) = wire_read_u32(buf, pos)?
+            out.(f) = v
+            pos = next
+        } else if f.ty == "u64" {
+            let (v, next) = wire_read_varint_u64(buf, pos)?
+            out.(f) = v
+            pos = next
+        } else if f.ty == "i64" {
+            let (u, next) = wire_read_varint_u64(buf, pos)?
+            out.(f) = wire_zigzag_decode(u)
+            pos = next
+        } else {
+            return Err(.UnsupportedField)
+        }
+    }
+    Ok(out)
+}
+
+@copy
+struct WireSample {
+    ok: bool,
+    id: u32,
+    delta: i32,
+    seq: u64,
+    offset: i64,
+}
+
+test "wire struct roundtrip" {
+    let sample = WireSample { ok: true, id: 42u32, delta: -17i32, seq: 9001u64, offset: -123456i64 }
+    let mut buf = [0u8; 64]
+    let Ok(n) = wire_encode_struct(mut buf, sample) else { assert false; return }
+    assert n > 0usize
+    let mut zero = WireSample { ok: false, id: 0u32, delta: 0i32, seq: 0u64, offset: 0i64 }
+    let Ok(dec) = wire_decode_struct(buf[0..n], mut zero) else { assert false; return }
+    assert dec.ok == sample.ok && dec.id == sample.id && dec.delta == sample.delta
+    assert dec.seq == sample.seq && dec.offset == sample.offset
+    let bad = [255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 2u8]
+    match wire_read_varint_u64(bad, 0usize) {
+        Err(WireError.Overflow) => {}
+        _ => { assert false }
+    }
+}

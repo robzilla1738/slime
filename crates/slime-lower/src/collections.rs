@@ -754,7 +754,8 @@ impl MirLowerCtx<'_> {
         s: MirSpan,
     ) -> Place {
         let mut place = self.slice_source(b, expr, s);
-        let inner_ty = match self.check.expr_types.get(&expr.id) {
+        let eff = self.effective_expr_ty(expr);
+        let inner_ty = match eff.as_ref() {
             Some(Ty::View(inner) | Ty::MutView(inner)) => Some(inner.as_ref()),
             other => other,
         };

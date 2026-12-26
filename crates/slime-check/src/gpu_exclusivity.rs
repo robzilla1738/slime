@@ -212,6 +212,14 @@ impl<'a> DispatchChecker<'a> {
                 }
                 self.visit_block(body);
             }
+            HirExprKind::FormatString { parts } => {
+                for p in parts {
+                    if let slime_hir::HirFormatPart::Expr { expr, .. } = p {
+                        self.visit_expr(expr);
+                    }
+                }
+            }
+            HirExprKind::ComptimeFor { body, .. } => self.visit_block(body),
             HirExprKind::Array(xs) | HirExprKind::Tuple(xs) => {
                 for x in xs {
                     self.visit_expr(x);
@@ -227,6 +235,7 @@ impl<'a> DispatchChecker<'a> {
             }
             HirExprKind::Unary { expr: e, .. }
             | HirExprKind::Field { base: e, .. }
+            | HirExprKind::FieldProject { base: e, .. }
             | HirExprKind::Try(e)
             | HirExprKind::TypeApply { expr: e, .. }
             | HirExprKind::Break(Some(e))

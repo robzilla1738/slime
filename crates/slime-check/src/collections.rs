@@ -50,6 +50,22 @@ impl Checker<'_> {
                 _ => return None,
             },
             Ty::Str if method == "as_bytes" => (vec![], Ty::Slice(Box::new(u8_ty)), false),
+            Ty::String | Ty::Str if method == "bytes" => (vec![], Ty::Slice(Box::new(u8_ty)), false),
+            Ty::String | Ty::Str if method == "chars" => (vec![], Ty::VecList(Box::new(Ty::Char)), false),
+            Ty::String | Ty::Str if method == "to_string" => (vec![], Ty::String, false),
+            Ty::String | Ty::Str if method == "starts_with" || method == "ends_with" || method == "contains" => {
+                (vec![Ty::Str], Ty::Bool, false)
+            }
+            Ty::String | Ty::Str if method == "find" => (vec![Ty::Str], Ty::Option(Box::new(index)), false),
+            Ty::String | Ty::Str if method == "split" => (vec![Ty::Str], Ty::VecList(Box::new(Ty::Str)), false),
+            Ty::String | Ty::Str if method == "split_once" => {
+                (vec![Ty::Str], Ty::Option(Box::new(Ty::Tuple(vec![Ty::Str, Ty::Str]))), false)
+            }
+            Ty::String | Ty::Str if method == "lines" => (vec![], Ty::VecList(Box::new(Ty::Str)), false),
+            Ty::String | Ty::Str if matches!(method, "trim" | "trim_start" | "trim_end") => {
+                (vec![], Ty::Str, false)
+            }
+            Ty::String | Ty::Str if method == "replace" => (vec![Ty::Str, Ty::Str], Ty::String, false),
             Ty::String | Ty::Str if method == "span_of" => (vec![Ty::Str], Ty::StrSpan, false),
             Ty::String | Ty::Str if method == "span64_of" => (vec![Ty::Str], Ty::StrSpan64, false),
             Ty::String | Ty::Str if method == "slice" => {

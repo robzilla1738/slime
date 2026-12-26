@@ -5,10 +5,10 @@ use slime_diagnostics::{Diagnostic, DiagnosticBag, FileId, Span};
 use crate::ast::{
     ArgMode, AssignOp, AttrArg, AttrArgOp, Attribute, BinaryOp, Block, CallArg, CapabilityItem,
     ClosureParam, ConstItem, ElseBranch, EnumItem, EnumPatPayload, EnumVariant, EnumVariantKind,
-    Expr, ExprKind, ExternItem, FnItem, FnTypeParam, ForBinder, FromClause, GenericArg,
+    Expr, ExprKind, ExternItem, FnItem, FnTypeParam, ForBinder, FormatPart, FromClause, GenericArg,
     GenericParam, Ident, ImplItem, Item,
     ItemKind, Literal, MapEntry, MatchArm, ModItem, NeedsClause, Param, ParamMode, Path,
-    PathSegment, Pattern, PatternKind, Stmt, StmtKind, StructBody, StructField, StructItem,
+    PathSegment, Pattern, PatternKind, ReflectKind, Stmt, StmtKind, StructBody, StructField, StructItem,
     StructLitField, StructPatField, TestItem, TestParam, TraitItem, TupleField, TypeAliasItem, TypeExpr,
     TypeKind, UnaryOp, UseItem, UseSuffix, UseTree, Visibility, WhereClause, WherePredicate,
 };
@@ -39,14 +39,21 @@ pub fn parse(file: FileId, source: &str) -> ParseResult {
 ///
 /// Guarantees zero panics on arbitrary or malformed UTF-8 input.
 pub fn parse_with_edition(file: FileId, source: &str, edition: crate::Edition) -> ParseResult {
-    // Edition currently gates checker diagnostics (e.g. W0101); T08 will branch interpolation here.
-    let _ = edition;
-    parse_from(file, source, 0)
+    parse_from_with_edition(file, source, 0, edition)
 }
 
 pub(crate) fn parse_from(file: FileId, source: &str, start: usize) -> ParseResult {
+    parse_from_with_edition(file, source, start, crate::Edition::V04)
+}
+
+pub(crate) fn parse_from_with_edition(
+    file: FileId,
+    source: &str,
+    start: usize,
+    edition: crate::Edition,
+) -> ParseResult {
     let lex_result = lex_from(file, source, start);
-    let mut parser = Parser::new(file, source, &lex_result.tokens, lex_result.diagnostics);
+    let mut parser = Parser::new(file, source, &lex_result.tokens, lex_result.diagnostics, edition);
     let module = parser.parse_module();
     let diagnostics = parser.diagnostics;
     ParseResult {
@@ -83,11 +90,18 @@ struct Parser<'a> {
     delim_depth: usize,
     /// Guard against stack overflow on pathologically nested input.
     depth: usize,
+    edition: crate::Edition,
     diagnostics: DiagnosticBag,
 }
 
 impl<'a> Parser<'a> {
-    fn new(file: FileId, source: &'a str, tokens: &'a [Token], diagnostics: DiagnosticBag) -> Self {
+    fn new(
+        file: FileId,
+        source: &'a str,
+        tokens: &'a [Token],
+        diagnostics: DiagnosticBag,
+        edition: crate::Edition,
+    ) -> Self {
         Self {
             file,
             source,
@@ -97,6 +111,7 @@ impl<'a> Parser<'a> {
             pending_gt: None,
             delim_depth: 0,
             depth: 0,
+            edition,
             diagnostics,
         }
     }
@@ -2338,6 +2353,27 @@ impl<'a> Parser<'a> {
                     });
                 }
 
+                // Comptime field projection: `val.(field)`
+                if self.peek_at(1).is_some_and(|t| t.kind == TokenKind::LParen) {
+                    let _ = self.bump(); // `.`
+                    let _ = self.bump(); // `(`
+                    let field_var = self
+                        .expect_ident(" inside `.(` comptime field projection")
+                        .unwrap_or_else(|| Ident::new("", self.prev_span()));
+                    let end = self
+                        .expect(&TokenKind::RParen, " to close `.(` comptime field projection")
+                        .map(|t| t.span)
+                        .unwrap_or_else(|| self.prev_span());
+                    let span = lhs.span.merge(end);
+                    return PostfixStep::Applied(Expr {
+                        kind: ExprKind::FieldProject {
+                            base: Box::new(lhs),
+                            field_var,
+                        },
+                        span,
+                    });
+                }
+
                 // Tuple index `pair.0`
                 if let Some(TokenKind::Int { text, suffix: None, .. }) =
                     self.peek_at(1).map(|t| &t.kind)
@@ -2441,9 +2477,13 @@ impl<'a> Parser<'a> {
             }
             TokenKind::String(s) => {
                 let tok = self.bump();
-                Expr {
-                    kind: ExprKind::Literal(Literal::String(s)),
-                    span: tok.span,
+                if self.edition == crate::Edition::V05 && (s.contains('{') || s.contains('}')) {
+                    self.parse_format_string(s, tok.span)
+                } else {
+                    Expr {
+                        kind: ExprKind::Literal(Literal::String(s)),
+                        span: tok.span,
+                    }
                 }
             }
             TokenKind::RawString { hashes, value } => {
@@ -2503,6 +2543,9 @@ impl<'a> Parser<'a> {
                 }
             }
             TokenKind::Ident(name) => {
+                if name == "comptime" && self.peek_at(1).is_some_and(|t| t.kind == TokenKind::For) {
+                    return self.parse_comptime_for_expr();
+                }
                 let tok = self.bump();
                 let path = Path {
                     segments: vec![PathSegment {
@@ -3025,6 +3068,213 @@ impl<'a> Parser<'a> {
             i += 1;
         }
         false
+    }
+
+    fn parse_comptime_for_expr(&mut self) -> Expr {
+        let start = self.bump().span; // `comptime`
+        let _ = self.bump(); // `for`
+        let binder = self
+            .expect_ident(" after `comptime for`")
+            .unwrap_or_else(|| Ident::new("_", self.prev_span()));
+        let _ = self.expect(&TokenKind::In, " in `comptime for` header");
+        let mut target = self.parse_type();
+        let mut kind = None;
+        if let TypeKind::Path(path) = &mut target.kind {
+            if path.segments.len() >= 2 && path.segments.last().is_some_and(|s| s.generics.is_empty()) {
+                match path.segments.last().map(|s| s.ident.name.as_str()) {
+                    Some("fields") => {
+                        let _ = path.segments.pop();
+                        if let Some(last) = path.segments.last() {
+                            path.span = path.segments[0].span.merge(last.span);
+                            target.span = path.span;
+                        }
+                        kind = Some(ReflectKind::Fields);
+                    }
+                    Some("variants") => {
+                        let _ = path.segments.pop();
+                        if let Some(last) = path.segments.last() {
+                            path.span = path.segments[0].span.merge(last.span);
+                            target.span = path.span;
+                        }
+                        kind = Some(ReflectKind::Variants);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let kind = match kind {
+            Some(k) => k,
+            None => {
+                if self.eat(&TokenKind::Dot).is_some() {
+                    let member = self.expect_ident(" (`fields` or `variants`) after `.`");
+                    match member.as_ref().map(|m| m.name.as_str()) {
+                        Some("fields") => ReflectKind::Fields,
+                        Some("variants") => ReflectKind::Variants,
+                        _ => {
+                            self.diagnostics.push(
+                                Diagnostic::error("expected `.fields` or `.variants` in `comptime for`")
+                                    .with_code("E0103")
+                                    .with_primary(self.prev_span(), "expected `fields` or `variants`"),
+                            );
+                            ReflectKind::Fields
+                        }
+                    }
+                } else {
+                    self.diagnostics.push(
+                        Diagnostic::error("expected `T.fields` or `T.variants` in `comptime for`")
+                            .with_code("E0103")
+                            .with_primary(target.span, "missing `.fields` or `.variants`"),
+                    );
+                    ReflectKind::Fields
+                }
+            }
+        };
+        let body = self.parse_block();
+        let span = start.merge(body.span);
+        Expr {
+            kind: ExprKind::ComptimeFor {
+                binder,
+                target,
+                kind,
+                body,
+            },
+            span,
+        }
+    }
+
+    fn parse_format_string(&mut self, value: String, span: Span) -> Expr {
+        let mut parts = Vec::new();
+        let mut lit = String::new();
+        let mut chars = value.char_indices().peekable();
+        let mut has_expr = false;
+
+        while let Some((idx, ch)) = chars.next() {
+            match ch {
+                '{' => {
+                    if chars.peek().is_some_and(|&(_, c)| c == '{') {
+                        let _ = chars.next();
+                        lit.push('{');
+                        continue;
+                    }
+                    if !lit.is_empty() {
+                        parts.push(FormatPart::Literal(std::mem::take(&mut lit)));
+                    }
+                    let expr_start = idx + 1;
+                    let mut depth = 1usize;
+                    let mut in_quote: Option<char> = None;
+                    let mut escaped = false;
+                    let mut expr_end = None;
+                    for (j, c) in chars.by_ref() {
+                        if let Some(q) = in_quote {
+                            if escaped {
+                                escaped = false;
+                            } else if c == '\\' {
+                                escaped = true;
+                            } else if c == q {
+                                in_quote = None;
+                            }
+                        } else {
+                            match c {
+                                '"' | '\'' => in_quote = Some(c),
+                                '{' => depth += 1,
+                                '}' => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        expr_end = Some(j);
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    let Some(end_idx) = expr_end else {
+                        self.diagnostics.push(
+                            Diagnostic::error("unterminated `{` in format string")
+                                .with_code("E0102")
+                                .with_primary(span, "missing matching `}`")
+                                .with_help("escape a literal brace as `{{`"),
+                        );
+                        return Expr {
+                            kind: ExprKind::Error,
+                            span,
+                        };
+                    };
+                    let inner = &value[expr_start..end_idx];
+                    let (expr_src, spec) = split_format_expr_and_spec(inner);
+                    let expr_src = expr_src.trim();
+                    if expr_src.is_empty() {
+                        self.diagnostics.push(
+                            Diagnostic::error("empty `{}` placeholder in format string")
+                                .with_code("E0102")
+                                .with_primary(span, "expected an expression inside `{...}`"),
+                        );
+                        return Expr {
+                            kind: ExprKind::Error,
+                            span,
+                        };
+                    }
+                    let sub_lex = crate::lexer::lex(self.file, expr_src);
+                    let mut sub_parser = Parser::new(
+                        self.file,
+                        expr_src,
+                        &sub_lex.tokens,
+                        sub_lex.diagnostics,
+                        self.edition,
+                    );
+                    let mut expr = sub_parser.parse_expr(true);
+                    if !sub_parser.at_eof() {
+                        sub_parser.diagnostics.push(
+                            Diagnostic::error("unexpected trailing tokens inside format placeholder")
+                                .with_code("E0102")
+                                .with_primary(sub_parser.cur_span(), "expected `}` or format spec `:`"),
+                        );
+                    }
+                    if sub_parser.diagnostics.has_errors() {
+                        for d in sub_parser.diagnostics.into_vec() {
+                            self.diagnostics.push(d.with_primary(span, "in format string placeholder"));
+                        }
+                    }
+                    expr.span = span;
+                    has_expr = true;
+                    parts.push(FormatPart::Expr {
+                        expr: Box::new(expr),
+                        spec,
+                        span,
+                    });
+                }
+                '}' => {
+                    if chars.peek().is_some_and(|&(_, c)| c == '}') {
+                        let _ = chars.next();
+                        lit.push('}');
+                    } else {
+                        self.diagnostics.push(
+                            Diagnostic::error("unmatched `}` in format string")
+                                .with_code("E0102")
+                                .with_primary(span, "escape literal `}` as `}}`"),
+                        );
+                        return Expr {
+                            kind: ExprKind::Error,
+                            span,
+                        };
+                    }
+                }
+                other => lit.push(other),
+            }
+        }
+        if !has_expr {
+            return Expr {
+                kind: ExprKind::Literal(Literal::String(lit)),
+                span,
+            };
+        }
+        if !lit.is_empty() {
+            parts.push(FormatPart::Literal(lit));
+        }
+        Expr {
+            kind: ExprKind::FormatString { parts },
+            span,
+        }
     }
 
     fn parse_for_expr(&mut self) -> Expr {
@@ -3660,4 +3910,42 @@ fn expr_as_path(expr: &Expr) -> Option<Path> {
             _ => return None,
         }
     }
+}
+
+fn split_format_expr_and_spec(inner: &str) -> (&str, Option<String>) {
+    let mut depth = 0usize;
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = inner[i..].chars().next().unwrap_or('\0');
+        let clen = ch.len_utf8();
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+        } else {
+            match ch {
+                '"' | '\'' => in_quote = Some(ch),
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth = depth.saturating_sub(1),
+                ':' if depth == 0 => {
+                    if bytes.get(i + 1) == Some(&b':') {
+                        i += 2;
+                        continue;
+                    }
+                    let rest = inner[i + 1..].trim();
+                    return (&inner[..i], Some(rest.to_owned()));
+                }
+                _ => {}
+            }
+        }
+        i += clen;
+    }
+    (inner, None)
 }

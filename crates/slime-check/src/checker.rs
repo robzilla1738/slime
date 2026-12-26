@@ -84,6 +84,8 @@ pub fn resolve_hir_type(hir: &HirModule, hty: &HirType) -> Ty {
         HirTypeKind::Array { elem, len } => {
             let arr_len = if let Some((idx, name)) = hir.array_const_params.get(&hty.id) {
                 Some(ConstLen::Param(*idx, name.clone()))
+            } else if let Some(expr) = hir.array_const_exprs.get(&hty.id) {
+                Some(ConstLen::Expr(Box::new(expr.clone())))
             } else {
                 len.map(ConstLen::Value)
             };
@@ -228,6 +230,17 @@ pub struct CheckResult {
     pub diagnostics: DiagnosticBag,
     /// Computed GPU dispatch barrier plans and dirty-column masks.
     pub gpu_dispatches: Vec<crate::gpu_exclusivity::GpuDispatchSchedule>,
+    /// String literals visibly coerced into owned `String` values at typed sites.
+    pub coerced_string_literals: Option<Box<HashSet<HirId>>>,
+}
+
+impl CheckResult {
+    /// Returns `true` if `id` is a string literal visibly coerced into an owned `String`.
+    pub fn is_coerced_string_literal(&self, id: HirId) -> bool {
+        self.coerced_string_literals
+            .as_deref()
+            .is_some_and(|set| set.contains(&id))
+    }
 }
 
 /// Runs all static semantic checks on a lowered [`HirModule`] using [`Edition::V04`] rules.
@@ -299,7 +312,7 @@ pub enum OwnedCheckOutcome {
         /// Complete check result for the current revision.
         current: CheckResult,
         /// Unmodified clean check result from the prior revision.
-        previous: CheckResult,
+        previous: Box<CheckResult>,
     },
     /// Nominal remapping failed; run a full check while keeping `previous`.
     Fallback(CheckResult),
@@ -431,7 +444,7 @@ pub fn check_module_same_bindings_owned(
         }
         return OwnedCheckOutcome::WithErrors {
             current: result,
-            previous,
+            previous: Box::new(previous),
         };
     }
     sig_cache.fn_sigs = fn_sigs;
@@ -584,7 +597,7 @@ pub fn try_check_module_incremental_owned(
         }
         return OwnedCheckOutcome::WithErrors {
             current: result,
-            previous,
+            previous: Box::new(previous),
         };
     }
 
@@ -808,7 +821,8 @@ fn remap_nominal_ty(ty: &Ty, definitions: &HashMap<DefId, DefId>) -> Option<Ty> 
         scalar @ (Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::Float(_) | Ty::Char
             | Ty::Str | Ty::String | Ty::GpuResource(_) | Ty::Vec(..) | Ty::Mat(_)
             | Ty::TableStats | Ty::CapacityError | Ty::HistoryError | Ty::TapeError
-            | Ty::CheckError | Ty::StrSpan | Ty::ByteSpan | Ty::StrSpan64
+            | Ty::CheckError | Ty::FmtError | Ty::ComptimeField | Ty::ComptimeVariant | Ty::ComptimeProj
+            | Ty::StrSpan | Ty::ByteSpan | Ty::StrSpan64
             | Ty::TypeParam(..) | Ty::ConstVal(_) | Ty::Capability(_) | Ty::Never) => scalar.clone(),
     })
 }
@@ -1035,6 +1049,10 @@ struct Checker<'a> {
     module_has_linear: bool,
     /// True if any checked expression contains a `.dispatch(...)` method call.
     saw_gpu_dispatch: bool,
+    /// String literals visibly coerced to owned `String`.
+    coerced_string_literals: HashSet<HirId>,
+    /// Active `comptime for` descriptor bindings in lexical scope.
+    comptime_env: HashMap<LocalId, Ty>,
 }
 
 impl<'a> Checker<'a> {
@@ -1085,6 +1103,8 @@ impl<'a> Checker<'a> {
             loops: Vec::new(),
             module_has_linear,
             saw_gpu_dispatch: false,
+            coerced_string_literals: HashSet::new(),
+            comptime_env: HashMap::new(),
         }
     }
 
@@ -1129,6 +1149,8 @@ impl<'a> Checker<'a> {
             diagnostics: self.diagnostics,
             shader_only: self.shader_only,
             gpu_dispatches,
+            coerced_string_literals: (!self.coerced_string_literals.is_empty())
+                .then(|| Box::new(self.coerced_string_literals)),
         }
     }
 
@@ -2070,13 +2092,36 @@ impl<'a> Checker<'a> {
                 let ann_ty = ty.as_ref().map(|t| self.lower_hir_type(t));
                 let init_ty = self.check_expr(init, ann_ty.as_ref());
                 let final_ty = if let Some(ref ann) = ann_ty {
-                    if !self.tctx.unify_coerce(&init_ty, ann) {
+                    if matches!(init.kind, HirExprKind::FormatString { .. })
+                        && self.tctx.resolve(ann) == Ty::Str
+                    {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "format string produces an owned `String`, not borrowed `str`",
+                            )
+                            .with_code("E0301")
+                            .with_primary(init.span, "expected `str`, found `String`")
+                            .with_help("use `String` or `@no_alloc` `fmt_into(mut buf, \"...\")`"),
+                        );
+                    } else if !self.tctx.unify_coerce(&init_ty, ann) {
                         self.type_mismatch(init.span, ann, &init_ty);
                     }
                     ann.clone()
                 } else {
                     init_ty
                 };
+                if matches!(
+                    self.tctx.resolve(&final_ty),
+                    Ty::ComptimeField | Ty::ComptimeVariant
+                ) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "comptime reflection descriptor cannot be bound or escape its `comptime for` loop",
+                        )
+                        .with_code("E0313")
+                        .with_primary(init.span, "project a property (`.name`, `.ty`, `.index`) or field (`val.(f)`) instead"),
+                    );
+                }
                 if let Some(fallback) = else_branch {
                     let result = self.check_block(fallback, None);
                     if self.tctx.resolve(&result) != Ty::Never {
@@ -2305,9 +2350,21 @@ impl<'a> Checker<'a> {
                     if self.edition == Edition::V04 {
                         self.warn_v04_interpolation_braces(s, expr.span);
                     }
-                    Ty::Str
+                    if expected.is_some_and(|e| self.tctx.resolve(e) == Ty::String) {
+                        self.coerced_string_literals.insert(expr.id);
+                        Ty::String
+                    } else {
+                        Ty::Str
+                    }
                 }
-                Literal::RawString { .. } => Ty::Str,
+                Literal::RawString { .. } => {
+                    if expected.is_some_and(|e| self.tctx.resolve(e) == Ty::String) {
+                        self.coerced_string_literals.insert(expr.id);
+                        Ty::String
+                    } else {
+                        Ty::Str
+                    }
+                }
                 Literal::Char(_) => Ty::Char,
                 Literal::Bool(_) => Ty::Bool,
             },
@@ -2359,11 +2416,13 @@ impl<'a> Checker<'a> {
                 let repeated = self.tctx.zonk(&vt, true);
                 let arr_len = if let Some((idx, name)) = self.hir.array_const_params.get(&expr.id) {
                     Some(ConstLen::Param(*idx, name.clone()))
+                } else if let Some(cexpr) = self.hir.array_const_exprs.get(&expr.id) {
+                    Some(ConstLen::Expr(Box::new(cexpr.clone())))
                 } else {
                     const_len.map(ConstLen::Value)
                 };
                 let may_repeat = matches!(arr_len, Some(ConstLen::Value(n)) if n > 1)
-                    || matches!(arr_len, Some(ConstLen::Param(..)));
+                    || matches!(arr_len, Some(ConstLen::Param(..) | ConstLen::Expr(..)));
                 if may_repeat && !repeated.is_copy(self.hir) && !matches!(repeated, Ty::TypeParam(..)) {
                     self.diagnostics.push(Diagnostic::error(format!(
                         "array repetition would copy a non-Copy value of type `{}`", repeated.display(self.hir)))
@@ -2519,6 +2578,39 @@ impl<'a> Checker<'a> {
                     self.non_copy_index_ids.insert(expr.id);
                 }
                 ty
+            }
+            HirExprKind::FieldProject {
+                base,
+                field_local,
+                field_name,
+                field_span,
+            } => {
+                self.borrowed_place_exprs.insert(base.id);
+                let bty = self.check_expr(base, None);
+                let resolved = match self.tctx.resolve(&bty) {
+                    Ty::View(inner) | Ty::MutView(inner) => self.tctx.resolve(&inner),
+                    other => other,
+                };
+                if !matches!(resolved, Ty::Named(..) | Ty::TypeParam(..) | Ty::Error) {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "comptime field projection requires a struct value, found `{}`",
+                            resolved.display(self.hir)
+                        ))
+                        .with_code("E0313")
+                        .with_primary(*field_span, "not a struct"),
+                    );
+                }
+                if !matches!(self.comptime_env.get(field_local), Some(Ty::ComptimeField)) {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "`{field_name}` is not an active `comptime for ... in T.fields` descriptor"
+                        ))
+                        .with_code("E0313")
+                        .with_primary(*field_span, "expected field descriptor"),
+                    );
+                }
+                Ty::ComptimeProj
             }
             HirExprKind::MethodCall {
                 base,
@@ -2817,6 +2909,126 @@ impl<'a> Checker<'a> {
                 let ty = self.check_block(body, expected);
                 self.active_caps = prev_caps;
                 ty
+            }
+            HirExprKind::FormatString { parts } => {
+                for p in parts {
+                    if let slime_hir::HirFormatPart::Expr { expr: inner, .. } = p {
+                        self.borrowed_place_exprs.insert(inner.id);
+                        let got = self.check_expr(inner, None);
+                        let resolved = self.tctx.zonk(&got, true);
+                        if matches!(resolved, Ty::Capability(_) | Ty::Fn { .. }) {
+                            self.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "cannot format value of type `{}`",
+                                    resolved.display(self.hir)
+                                ))
+                                .with_code("E0302")
+                                .with_primary(inner.span, "value is not formattable"),
+                            );
+                        }
+                    }
+                }
+                Ty::String
+            }
+            HirExprKind::ComptimeFor {
+                binder,
+                binder_name: _,
+                target,
+                kind,
+                body,
+            } => {
+                let target_ty = self.lower_hir_type(target);
+                let resolved_t = self.tctx.resolve(&target_ty);
+                let desc_ty = match (kind, &resolved_t) {
+                    (slime_syntax::ast::ReflectKind::Fields, Ty::Named(did, _)) => {
+                        if let Some(s) = self.hir.structs.get(did) {
+                            if s.fields.len() > 1024 {
+                                self.diagnostics.push(
+                                    Diagnostic::error(format!(
+                                        "comptime reflection over `{}` exceeds fuel limit of 1024 fields",
+                                        s.name
+                                    ))
+                                    .with_code("E0313")
+                                    .with_primary(target.span, "too many fields"),
+                                );
+                            }
+                        } else {
+                            self.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "`.fields` reflection requires a struct type, found `{}`",
+                                    resolved_t.display(self.hir)
+                                ))
+                                .with_code("E0313")
+                                .with_primary(target.span, "not a struct"),
+                            );
+                        }
+                        Ty::ComptimeField
+                    }
+                    (slime_syntax::ast::ReflectKind::Variants, Ty::Named(did, _)) => {
+                        if let Some(e) = self.hir.enums.get(did) {
+                            if e.variants.len() > 1024 {
+                                self.diagnostics.push(
+                                    Diagnostic::error(format!(
+                                        "comptime reflection over `{}` exceeds fuel limit of 1024 variants",
+                                        e.name
+                                    ))
+                                    .with_code("E0313")
+                                    .with_primary(target.span, "too many variants"),
+                                );
+                            }
+                        } else {
+                            self.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "`.variants` reflection requires an enum type, found `{}`",
+                                    resolved_t.display(self.hir)
+                                ))
+                                .with_code("E0313")
+                                .with_primary(target.span, "not an enum"),
+                            );
+                        }
+                        Ty::ComptimeVariant
+                    }
+                    (slime_syntax::ast::ReflectKind::Fields, Ty::TypeParam(..) | Ty::Error) => {
+                        Ty::ComptimeField
+                    }
+                    (slime_syntax::ast::ReflectKind::Variants, Ty::TypeParam(..) | Ty::Error) => {
+                        Ty::ComptimeVariant
+                    }
+                    (k, other) => {
+                        let attr = match k {
+                            slime_syntax::ast::ReflectKind::Fields => "fields",
+                            slime_syntax::ast::ReflectKind::Variants => "variants",
+                        };
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "`.{attr}` reflection is not supported on `{}`",
+                                other.display(self.hir)
+                            ))
+                            .with_code("E0313")
+                            .with_primary(target.span, "unsupported reflected type"),
+                        );
+                        match k {
+                            slime_syntax::ast::ReflectKind::Fields => Ty::ComptimeField,
+                            slime_syntax::ast::ReflectKind::Variants => Ty::ComptimeVariant,
+                        }
+                    }
+                };
+                self.local_types.insert(*binder, desc_ty.clone());
+                let prev = self.comptime_env.insert(*binder, desc_ty);
+                let bty = self.check_block(body, Some(&Ty::Unit));
+                if let Some(old) = prev {
+                    self.comptime_env.insert(*binder, old);
+                } else {
+                    self.comptime_env.remove(binder);
+                }
+                if matches!(self.tctx.resolve(&bty), Ty::ComptimeField | Ty::ComptimeVariant) {
+                    self.diagnostics.push(
+                        Diagnostic::error("comptime field/variant descriptor cannot escape loop")
+                            .with_code("E0313")
+                            .with_primary(expr.span, "descriptor is compile-time only"),
+                    );
+                }
+                Ty::Unit
             }
             HirExprKind::Error => Ty::Error,
         }
@@ -3347,6 +3559,33 @@ impl<'a> Checker<'a> {
                 "start" | "len" => Ty::Int(IntTy::U64),
                 _ => Ty::Error,
             },
+            Ty::ComptimeField => match field {
+                "name" | "ty" => Ty::Str,
+                "index" => Ty::Int(IntTy::Usize),
+                "attrs" => Ty::Slice(Box::new(Ty::Str)),
+                "is_copy" | "is_struct" | "is_enum" | "is_option" => Ty::Bool,
+                _ => {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!("comptime field descriptor has no property `{field}`"))
+                            .with_code("E0306")
+                            .with_primary(field_span, "expected `name`, `ty`, `index`, `attrs`, `is_copy`, `is_struct`, `is_enum`, or `is_option`"),
+                    );
+                    Ty::Error
+                }
+            },
+            Ty::ComptimeVariant => match field {
+                "name" => Ty::Str,
+                "index" => Ty::Int(IntTy::U32),
+                "field_count" => Ty::Int(IntTy::Usize),
+                _ => {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!("comptime variant descriptor has no property `{field}`"))
+                            .with_code("E0306")
+                            .with_primary(field_span, "expected `name`, `index`, or `field_count`"),
+                    );
+                    Ty::Error
+                }
+            },
             Ty::TableStats => match field {
                 "len" | "capacity" | "holes" | "retired_slots" | "growth_count" | "bytes_used" => {
                     Ty::Int(IntTy::Usize)
@@ -3372,6 +3611,9 @@ impl<'a> Checker<'a> {
                 }
             }
             Ty::TypeRef(inner) => {
+                if *inner == Ty::FmtError && field == "BufferTooSmall" {
+                    return Ty::FmtError;
+                }
                 if let Ty::Named(enum_id, _) = *inner {
                     if let Some(e) = self.hir.enums.get(&enum_id).cloned() {
                         if e.variants.iter().any(|v| v.name == field) {
@@ -3772,6 +4014,26 @@ impl<'a> Checker<'a> {
                 }
                 Some(incident)
             }
+            BuiltinSym::FnRefract => {
+                if args.len() != 3 {
+                    self.diagnostics.push(Diagnostic::error("refract expects (incident, normal, eta)")
+                        .with_code("E0309").with_primary(span, "expected 3 arguments"));
+                    return Some(Ty::Error);
+                }
+                let incident = self.check_expr(&args[0].value, None);
+                let normal = self.check_expr(&args[1].value, Some(&incident));
+                let eta = self.check_expr(&args[2].value, Some(&Ty::Float(FloatTy::F32)));
+                if !matches!(self.tctx.resolve(&incident), Ty::Vec(VecElem::F32, _))
+                    || !self.tctx.unify(&incident, &normal)
+                {
+                    self.diagnostics.push(Diagnostic::error("refract expects matching floating-point vectors")
+                        .with_code("E0301").with_primary(span, "expected two vec2, vec3 or vec4 values"));
+                }
+                if !self.tctx.unify(&eta, &Ty::Float(FloatTy::F32)) {
+                    self.type_mismatch(args[2].span, &Ty::Float(FloatTy::F32), &eta);
+                }
+                Some(incident)
+            }
             BuiltinSym::FnNormalize => {
                 let ty = args.first().map(|a| self.check_expr(&a.value, None)).unwrap_or(Ty::Error);
                 if args.len() != 1 || !matches!(self.tctx.resolve(&ty), Ty::Vec(VecElem::F32, _)) {
@@ -3884,13 +4146,14 @@ impl<'a> Checker<'a> {
                 }
                 Some(first_ty)
             }
-            BuiltinSym::FnPow | BuiltinSym::FnExp | BuiltinSym::FnLog | BuiltinSym::FnLog2 | BuiltinSym::FnTan
+            BuiltinSym::FnPow | BuiltinSym::FnExp | BuiltinSym::FnExp2 | BuiltinSym::FnLog | BuiltinSym::FnLog2 | BuiltinSym::FnTan
             | BuiltinSym::FnSqrt | BuiltinSym::FnFloor | BuiltinSym::FnCeil | BuiltinSym::FnRound
-            | BuiltinSym::FnSin | BuiltinSym::FnCos | BuiltinSym::FnFract
+            | BuiltinSym::FnSin | BuiltinSym::FnCos | BuiltinSym::FnAsin | BuiltinSym::FnAcos | BuiltinSym::FnSign | BuiltinSym::FnFract
             | BuiltinSym::FnAtan2 | BuiltinSym::FnSmoothstep | BuiltinSym::FnStep => {
                 let (name, arity) = match sym {
                     BuiltinSym::FnPow => ("pow", 2),
                     BuiltinSym::FnExp => ("exp", 1),
+                    BuiltinSym::FnExp2 => ("exp2", 1),
                     BuiltinSym::FnLog => ("log", 1),
                     BuiltinSym::FnLog2 => ("log2", 1),
                     BuiltinSym::FnTan => ("tan", 1),
@@ -3901,6 +4164,9 @@ impl<'a> Checker<'a> {
                     BuiltinSym::FnRound => ("round", 1),
                     BuiltinSym::FnSin => ("sin", 1),
                     BuiltinSym::FnCos => ("cos", 1),
+                    BuiltinSym::FnAsin => ("asin", 1),
+                    BuiltinSym::FnAcos => ("acos", 1),
+                    BuiltinSym::FnSign => ("sign", 1),
                     BuiltinSym::FnAtan2 => ("atan2", 2),
                     BuiltinSym::FnSmoothstep => ("smoothstep", 3),
                     _ => ("step", 2),
@@ -4020,16 +4286,7 @@ impl<'a> Checker<'a> {
                     self.borrowed_place_exprs.insert(a.value.id);
                     let got = self.check_expr(&a.value, None);
                     let resolved = self.tctx.zonk(&got, true);
-                    let printable = matches!(
-                        resolved,
-                        Ty::Str
-                            | Ty::String
-                            | Ty::Bool
-                            | Ty::Int(_)
-                            | Ty::Float(_)
-                            | Ty::Error
-                            | Ty::Never
-                    );
+                    let printable = !matches!(resolved, Ty::Capability(_) | Ty::Fn { .. });
                     if !printable {
                         let ty_disp = resolved.display(self.hir);
                         self.diagnostics.push(
@@ -4039,12 +4296,79 @@ impl<'a> Checker<'a> {
                             .with_code("E0302")
                             .with_primary(
                                 a.span,
-                                "expected `str`, `String`, `bool`, integer, or float",
+                                "capabilities and function values are not printable",
                             ),
                         );
                     }
                 }
                 Some(Ty::Unit)
+            }
+            BuiltinSym::FnDbg => {
+                if self.current_gpu_stage.is_some() {
+                    self.diagnostics.push(
+                        Diagnostic::error("@gpu code cannot perform host I/O (`dbg`)")
+                            .with_code("E_GPU_EFFECT")
+                            .with_primary(span, "forbidden host I/O inside `@gpu` function"),
+                    );
+                }
+                if args.len() != 1 {
+                    self.diagnostics.push(
+                        Diagnostic::error("dbg expects 1 argument")
+                            .with_code("E0309")
+                            .with_primary(span, "incorrect argument count"),
+                    );
+                    return Some(Ty::Error);
+                }
+                Some(self.check_expr(&args[0].value, expected))
+            }
+            BuiltinSym::FnFmtInto => {
+                if self.current_gpu_stage.is_some() {
+                    self.diagnostics.push(
+                        Diagnostic::error("fmt_into is not supported inside `@gpu` functions")
+                            .with_code("E_GPU_EFFECT")
+                            .with_primary(span, "unsupported inside `@gpu`"),
+                    );
+                }
+                if args.len() != 2 {
+                    self.diagnostics.push(
+                        Diagnostic::error("fmt_into expects (mut buf: [u8], format_string)")
+                            .with_code("E0309")
+                            .with_primary(span, "expected 2 arguments"),
+                    );
+                    return Some(Ty::Result(Box::new(Ty::Str), Box::new(Ty::FmtError)));
+                }
+                let buf_exp = Ty::Slice(Box::new(Ty::Int(IntTy::U8)));
+                let buf_ty = self.check_expr(&args[0].value, None);
+                if !self.tctx.unify_coerce(&buf_ty, &buf_exp) {
+                    self.type_mismatch(args[0].span, &buf_exp, &buf_ty);
+                }
+                self.mut_access_exprs.insert(args[0].value.id);
+                if let HirExprKind::FormatString { parts } = &args[1].value.kind {
+                    for p in parts {
+                        if let slime_hir::HirFormatPart::Expr { expr: inner, .. } = p {
+                            self.borrowed_place_exprs.insert(inner.id);
+                            let got = self.check_expr(inner, None);
+                            let resolved = self.tctx.zonk(&got, true);
+                            if matches!(resolved, Ty::Capability(_) | Ty::Fn { .. }) {
+                                self.diagnostics.push(
+                                    Diagnostic::error(format!(
+                                        "cannot format value of type `{}`",
+                                        resolved.display(self.hir)
+                                    ))
+                                    .with_code("E0302")
+                                    .with_primary(inner.span, "value is not formattable"),
+                                );
+                            }
+                        }
+                    }
+                    self.expr_types.insert(args[1].value.id, Ty::Str);
+                } else {
+                    let ft = self.check_expr(&args[1].value, Some(&Ty::Str));
+                    if !self.tctx.unify_coerce(&ft, &Ty::Str) {
+                        self.type_mismatch(args[1].span, &Ty::Str, &ft);
+                    }
+                }
+                Some(Ty::Result(Box::new(Ty::Str), Box::new(Ty::FmtError)))
             }
             BuiltinSym::FnReplay | BuiltinSym::FnLoadTape => {
                 for a in args {
@@ -4083,6 +4407,36 @@ impl<'a> Checker<'a> {
             return self.check_gpu_method(kind, method, type_args, args, call_span);
         }
 
+        if let Ty::ComptimeProj = resolved {
+            for a in args {
+                let _ = self.check_expr(&a.value, None);
+            }
+            return Ty::ComptimeProj;
+        }
+        if let Ty::ComptimeField | Ty::ComptimeVariant = resolved {
+            if method == "has_attr" && args.len() == 1 {
+                let at = self.check_expr(&args[0].value, Some(&Ty::Str));
+                if !self.tctx.unify_coerce(&at, &Ty::Str) {
+                    self.type_mismatch(args[0].span, &Ty::Str, &at);
+                }
+                return Ty::Bool;
+            }
+        }
+        if method == "parse"
+            && (matches!(resolved, Ty::Str | Ty::String)
+                || matches!(&resolved, Ty::View(inner) | Ty::MutView(inner) if matches!(inner.as_ref(), Ty::Str | Ty::String)))
+        {
+                if !args.is_empty() || type_args.len() != 1 {
+                    self.diagnostics.push(
+                        Diagnostic::error("`parse` expects one type argument and no runtime arguments (e.g. `s.parse.<i32>()`)")
+                            .with_code("E0309")
+                            .with_primary(call_span, "expected `.parse.<T>()`"),
+                    );
+                    return Ty::Result(Box::new(Ty::Error), Box::new(Ty::FmtError));
+                }
+                let out_ty = self.lower_hir_type(&type_args[0]);
+                return Ty::Result(Box::new(out_ty), Box::new(Ty::FmtError));
+        }
         if let Some(result) = self.collection_method(base, &resolved, method, args, call_span) {
             return result;
         }
@@ -7146,6 +7500,19 @@ impl<'a> Checker<'a> {
                 }
                 self.walk_closure_expr(cond, live, emit);
             }
+            HirExprKind::FieldProject { base, .. } => {
+                self.walk_closure_expr(base, live, emit);
+            }
+            HirExprKind::FormatString { parts } => {
+                for p in parts.iter().rev() {
+                    if let slime_hir::HirFormatPart::Expr { expr: inner, .. } = p {
+                        self.walk_closure_expr(inner, live, emit);
+                    }
+                }
+            }
+            HirExprKind::ComptimeFor { body, .. } => {
+                self.walk_closure_block(body, live, emit);
+            }
             HirExprKind::Literal(_)
             | HirExprKind::Path { .. }
             | HirExprKind::EnumShorthand { args: None, .. }
@@ -7863,7 +8230,7 @@ const BUILTIN_CAP_SPECS: &[BuiltinCapSpec] = &[
         methods: &["delta_secs"],
         provider_ctors: &["Fixed"],
         provider_values: &[],
-        runtime_active: false,
+        runtime_active: true,
     },
     BuiltinCapSpec {
         name: "Input",
@@ -7891,21 +8258,35 @@ const BUILTIN_CAP_SPECS: &[BuiltinCapSpec] = &[
         methods: &[],
         provider_ctors: &["Memory"],
         provider_values: &["Memory"],
-        runtime_active: false,
+        runtime_active: true,
     },
     BuiltinCapSpec {
         name: "Net",
         methods: &[],
         provider_ctors: &["Mock"],
         provider_values: &["Mock"],
-        runtime_active: false,
+        runtime_active: true,
     },
     BuiltinCapSpec {
         name: "Random",
         methods: &[],
         provider_ctors: &["Seeded"],
         provider_values: &[],
-        runtime_active: false,
+        runtime_active: true,
+    },
+    BuiltinCapSpec {
+        name: "Env",
+        methods: &["get", "var", "has"],
+        provider_ctors: &["Memory"],
+        provider_values: &["Os"],
+        runtime_active: true,
+    },
+    BuiltinCapSpec {
+        name: "Args",
+        methods: &["all", "get", "len"],
+        provider_ctors: &["Memory"],
+        provider_values: &["Os"],
+        runtime_active: true,
     },
 ];
 
@@ -8189,6 +8570,7 @@ fn collect_default_omitted_edges(
         HirExprKind::Unary { expr: e, .. }
         | HirExprKind::Try(e)
         | HirExprKind::Field { base: e, .. }
+        | HirExprKind::FieldProject { base: e, .. }
         | HirExprKind::TypeApply { expr: e, .. }
         | HirExprKind::Closure { body: e, .. }
         | HirExprKind::Return(Some(e))
@@ -8245,6 +8627,14 @@ fn collect_default_omitted_edges(
             for p in providers { collect_default_omitted_edges(hir, local_types, p, out); }
             walk_block(body, out);
         }
+        HirExprKind::FormatString { parts } => {
+            for p in parts {
+                if let slime_hir::HirFormatPart::Expr { expr: inner, .. } = p {
+                    collect_default_omitted_edges(hir, local_types, inner, out);
+                }
+            }
+        }
+        HirExprKind::ComptimeFor { body, .. } => walk_block(body, out),
         _ => {}
     }
 }
@@ -8337,6 +8727,7 @@ fn collect_expr_free_locals(
         HirExprKind::Unary { expr: e, .. }
         | HirExprKind::Try(e)
         | HirExprKind::Field { base: e, .. }
+        | HirExprKind::FieldProject { base: e, .. }
         | HirExprKind::TypeApply { expr: e, .. } => collect_expr_free_locals(e, bound, out),
         HirExprKind::Range { start, end, .. } => {
             if let Some(s) = start {
@@ -8361,6 +8752,18 @@ fn collect_expr_free_locals(
                 collect_expr_free_locals(p, bound, out);
             }
             collect_block_free_locals(body, bound, out);
+        }
+        HirExprKind::FormatString { parts } => {
+            for p in parts {
+                if let slime_hir::HirFormatPart::Expr { expr: inner, .. } = p {
+                    collect_expr_free_locals(inner, bound, out);
+                }
+            }
+        }
+        HirExprKind::ComptimeFor { binder, body, .. } => {
+            let mut nb = bound.clone();
+            nb.insert(*binder);
+            collect_block_free_locals(body, &nb, out);
         }
         HirExprKind::Binary { lhs, rhs, .. }
         | HirExprKind::Index {
@@ -8460,7 +8863,9 @@ fn place_root_in_expr(e: &HirExpr) -> Option<(LocalId, Span)> {
             res: Resolution::Local(lid),
             ..
         } => Some((*lid, e.span)),
-        HirExprKind::Field { base, .. } | HirExprKind::Index { base, .. } => {
+        HirExprKind::Field { base, .. }
+        | HirExprKind::FieldProject { base, .. }
+        | HirExprKind::Index { base, .. } => {
             place_root_in_expr(base)
         }
         _ => None,
@@ -8514,6 +8919,7 @@ fn collect_expr_mut_free_locals(
         HirExprKind::Unary { expr: e, .. }
         | HirExprKind::Try(e)
         | HirExprKind::Field { base: e, .. }
+        | HirExprKind::FieldProject { base: e, .. }
         | HirExprKind::TypeApply { expr: e, .. } => collect_expr_mut_free_locals(e, bound, out),
         HirExprKind::Range { start, end, .. } => {
             if let Some(s) = start {
@@ -8538,6 +8944,18 @@ fn collect_expr_mut_free_locals(
                 collect_expr_mut_free_locals(p, bound, out);
             }
             collect_block_mut_free_locals(body, bound, out);
+        }
+        HirExprKind::FormatString { parts } => {
+            for p in parts {
+                if let slime_hir::HirFormatPart::Expr { expr: inner, .. } = p {
+                    collect_expr_mut_free_locals(inner, bound, out);
+                }
+            }
+        }
+        HirExprKind::ComptimeFor { binder, body, .. } => {
+            let mut nb = bound.clone();
+            nb.insert(*binder);
+            collect_block_mut_free_locals(body, &nb, out);
         }
         HirExprKind::Binary { lhs, rhs, .. }
         | HirExprKind::Index {

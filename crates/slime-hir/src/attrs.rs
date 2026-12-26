@@ -53,6 +53,10 @@ pub struct ValidatedAttrs {
     pub is_params: bool,
     /// `@no_alloc` transitive zero-allocation contract.
     pub is_no_alloc: bool,
+    /// `@fast_math` opt-in relaxed floating-point contraction/reassociation.
+    pub is_fast_math: bool,
+    /// `@on_cancel` cleanup method invoked when a task cancels holding a `@linear` value.
+    pub is_on_cancel: bool,
     /// `@uniform` GPU uniform binding marker.
     pub is_uniform: bool,
     /// `@gpu(vertex | fragment | compute)` stage.
@@ -147,6 +151,14 @@ fn validate_for_site(
                 } else {
                     out.is_flat_interpolate = true;
                 }
+            }
+            "fast_math" => {
+                require_no_args(attr, diagnostics);
+                out.is_fast_math = true;
+            }
+            "on_cancel" => {
+                require_no_args(attr, diagnostics);
+                out.is_on_cancel = true;
             }
             "binding" => {
                 let address = match attr.args.as_slice() {

@@ -82,6 +82,12 @@ pub const SQL_SLIME: &str = include_str!("../../../std/sql.slime");
 pub const RENDER_SLIME: &str = include_str!("../../../std/render.slime");
 /// Asset magic-byte sniffer (PNG, WAV, GLB/GLTF, TTF) and bounds-checked validators.
 pub const ASSETS_SLIME: &str = include_str!("../../../std/assets.slime");
+/// Layer 3 `@no_alloc` compact binary wire codec built on `comptime for f in T.fields`.
+pub const WIRE_SLIME: &str = include_str!("../../../std/wire.slime");
+/// Layer 2 typed CLI flag parser built on `comptime for f in T.fields`.
+pub const CLI_SLIME: &str = include_str!("../../../std/cli.slime");
+/// Layer 2 generic JSON codec, structural `Eq`/`Hash`, and SQL row scanner built on `T.fields`.
+pub const SERDE_SLIME: &str = include_str!("../../../std/serde.slime");
 
 /// All bundled Slime standard library modules in canonical order.
 pub const ALL_MODULES: &[StdModule] = &[
@@ -198,6 +204,24 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/assets.slime",
         layer: StdLayer::App,
         source: ASSETS_SLIME,
+    },
+    StdModule {
+        name: "wire",
+        path: "std/wire.slime",
+        layer: StdLayer::TextData,
+        source: WIRE_SLIME,
+    },
+    StdModule {
+        name: "cli",
+        path: "std/cli.slime",
+        layer: StdLayer::Collections,
+        source: CLI_SLIME,
+    },
+    StdModule {
+        name: "serde",
+        path: "std/serde.slime",
+        layer: StdLayer::Collections,
+        source: SERDE_SLIME,
     },
 ];
 

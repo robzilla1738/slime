@@ -1124,6 +1124,8 @@ fn hash_struct_shape(hir: &HirModule, s: &HirStruct) -> DefHash {
     for f in &s.fields {
         h.write_str(&f.name);
         hash_vis(&mut h, f.vis);
+        hash_attrs(&mut h, &f.attrs);
+        hash_type(&mut h, hir, &f.ty);
         h.write_bool(f.default.is_some());
     }
     h.finish()
@@ -1598,6 +1600,12 @@ fn hash_type(h: &mut Hasher, hir: &HirModule, ty: &HirType) {
             h.write_u64(3);
             hash_type(h, hir, elem);
             h.write_u64(len.unwrap_or(usize::MAX) as u64);
+            if let Some(cexpr) = hir.array_const_exprs.get(&ty.id) {
+                h.write_bool(true);
+                h.write_str(&cexpr.display());
+            } else {
+                h.write_bool(false);
+            }
         }
         HirTypeKind::Slice(elem) => {
             h.write_u64(4);
@@ -1971,6 +1979,49 @@ fn hash_expr(h: &mut Hasher, hir: &HirModule, e: &HirExpr) {
             for p in providers {
                 hash_expr(h, hir, p);
             }
+            hash_block(h, hir, body);
+        }
+        HirExprKind::FieldProject {
+            base, field_name, ..
+        } => {
+            h.write_u64(30);
+            hash_expr(h, hir, base);
+            h.write_str(field_name);
+        }
+        HirExprKind::FormatString { parts } => {
+            h.write_u64(31);
+            h.write_u64(parts.len() as u64);
+            for part in parts {
+                match part {
+                    slime_hir::HirFormatPart::Literal(s) => {
+                        h.write_u64(0);
+                        h.write_str(s);
+                    }
+                    slime_hir::HirFormatPart::Expr { expr, spec, .. } => {
+                        h.write_u64(1);
+                        hash_expr(h, hir, expr);
+                        h.write_bool(spec.is_some());
+                        if let Some(sp) = spec {
+                            h.write_str(sp);
+                        }
+                    }
+                }
+            }
+        }
+        HirExprKind::ComptimeFor {
+            binder_name,
+            target,
+            kind,
+            body,
+            ..
+        } => {
+            h.write_u64(32);
+            h.write_str(binder_name);
+            hash_type(h, hir, target);
+            h.write_u64(match kind {
+                slime_syntax::ast::ReflectKind::Fields => 0,
+                slime_syntax::ast::ReflectKind::Variants => 1,
+            });
             hash_block(h, hir, body);
         }
         HirExprKind::Error => h.write_u64(29),

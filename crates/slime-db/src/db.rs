@@ -1149,7 +1149,7 @@ impl SlimeDb {
                                         if old_has_diags =>
                                     {
                                         old_check_sigs = None;
-                                        OwnedCheckOutcome::Fallback(previous)
+                                        OwnedCheckOutcome::Fallback(*previous)
                                     }
                                     OwnedCheckOutcome::Fallback(previous) => {
                                         old_check_sigs = None;
@@ -1181,7 +1181,7 @@ impl SlimeDb {
                         match outcome {
                             OwnedCheckOutcome::Clean(res) => (res, None),
                             OwnedCheckOutcome::WithErrors { current, previous } => {
-                                (current, Some(previous))
+                                (current, Some(*previous))
                             }
                             OwnedCheckOutcome::Fallback(previous) => {
                                 old_check_sigs = None;
@@ -1985,7 +1985,7 @@ impl SlimeDb {
                     reuse.def_remap.as_ref(),
                 ) {
                     OwnedCheckOutcome::Clean(res) => (res, None),
-                    OwnedCheckOutcome::WithErrors { current, previous } => (current, Some(previous)),
+                    OwnedCheckOutcome::WithErrors { current, previous } => (current, Some(*previous)),
                     OwnedCheckOutcome::Fallback(previous) => {
                         reuse = reuse::Reuse::default();
                         (
@@ -2002,6 +2002,7 @@ impl SlimeDb {
                     call_trait_ids: slime_check::HirIdMap::default(),
                     diagnostics: slime_diagnostics::DiagnosticBag::new(),
                     gpu_dispatches: Vec::new(),
+                    coerced_string_literals: None,
                 }));
                 let (saved_v, rec_hir) = if c.diagnostics.has_errors() || reuse.ids.is_empty() {
                     if let Some(old) = prior.as_mut() {
@@ -2034,6 +2035,7 @@ impl SlimeDb {
                 call_trait_ids: slime_check::HirIdMap::default(),
                 diagnostics: slime_diagnostics::DiagnosticBag::new(),
                 gpu_dispatches: Vec::new(),
+                coerced_string_literals: None,
             };
             let old_check = std::mem::replace(&mut old.check, dummy_check);
             let old_verified = old.verified.take();
@@ -2045,7 +2047,7 @@ impl SlimeDb {
             ) {
                 OwnedCheckOutcome::Clean(res) => (res, None, old_verified, None),
                 OwnedCheckOutcome::WithErrors { current, previous } => {
-                    (current, Some(previous), old_verified, None)
+                    (current, Some(*previous), old_verified, None)
                 }
                 OwnedCheckOutcome::Fallback(previous) => {
                     reuse = reuse::Reuse::default();

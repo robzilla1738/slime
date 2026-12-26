@@ -162,6 +162,8 @@ pub enum ConstLen {
     Value(usize),
     /// Active const generic parameter `(index, name)`.
     Param(u32, String),
+    /// Bounded const-generic arithmetic expression (`N + 1`, `N * 2`).
+    Expr(Box<slime_hir::ConstLenExpr>),
     /// Inference variable unified against a `Ty::ConstVal(n)`.
     Infer(InferVar),
 }
@@ -251,6 +253,14 @@ pub enum Ty {
     TapeError,
     /// `CheckError`
     CheckError,
+    /// `FmtError` (`@copy` error returned by `@no_alloc` `fmt_into`).
+    FmtError,
+    /// Compile-time-only descriptor bound by `comptime for field in T.fields`.
+    ComptimeField,
+    /// Compile-time-only descriptor bound by `comptime for v in T.variants`.
+    ComptimeVariant,
+    /// Compile-time-only field projection `val.(field)` inside a generic `comptime for`.
+    ComptimeProj,
     /// Fixed-length inline array `[T; N]`.
     Array(Box<Ty>, Option<ConstLen>),
     /// Concrete compile-time integer generic argument (e.g. `4` in `Ring<f32, 4>`).
@@ -354,6 +364,7 @@ impl Ty {
             BuiltinSym::HistoryError => Self::HistoryError,
             BuiltinSym::TapeError => Self::TapeError,
             BuiltinSym::CheckError => Self::CheckError,
+            BuiltinSym::FmtError => Self::FmtError,
             _ => return None,
         })
     }
@@ -407,8 +418,13 @@ impl Ty {
             Self::HistoryError => "HistoryError".to_owned(),
             Self::TapeError => "TapeError".to_owned(),
             Self::CheckError => "CheckError".to_owned(),
+            Self::FmtError => "FmtError".to_owned(),
+            Self::ComptimeField => "<comptime field>".to_owned(),
+            Self::ComptimeVariant => "<comptime variant>".to_owned(),
+            Self::ComptimeProj => "<comptime field value>".to_owned(),
             Self::Array(t, Some(ConstLen::Value(n))) => format!("[{}; {n}]", t.display(hir)),
             Self::Array(t, Some(ConstLen::Param(_, name))) => format!("[{}; {name}]", t.display(hir)),
+            Self::Array(t, Some(ConstLen::Expr(e))) => format!("[{}; {}]", t.display(hir), e.display()),
             Self::Array(t, Some(ConstLen::Infer(v))) => format!("[{}; _c{}]", t.display(hir), v.id),
             Self::Array(t, None) => format!("[{}; _]", t.display(hir)),
             Self::ConstVal(n) => n.to_string(),
@@ -471,6 +487,9 @@ impl Ty {
             | Self::StrSpan
             | Self::ByteSpan
             | Self::StrSpan64
+            | Self::FmtError
+            | Self::ComptimeField
+            | Self::ComptimeVariant
             | Self::Error => true,
             Self::Option(t) => t.is_copy_inner(hir, visiting),
             Self::Result(t, e) => {
@@ -512,6 +531,7 @@ impl Ty {
             | Self::TypeParam(_, _)
             | Self::TypeRef(_)
             | Self::Capability(_)
+            | Self::ComptimeProj
             | Self::Infer(_) => false,
         }
     }
@@ -671,6 +691,7 @@ impl TypeCtx {
                         Ty::TypeParam(idx, name) => ConstLen::Param(idx, name),
                         _ => ConstLen::Infer(v),
                     },
+                    ConstLen::Expr(expr) => self.eval_const_expr_in_ctx(&expr),
                     other => other,
                 }),
             ),
@@ -703,7 +724,9 @@ impl TypeCtx {
         if a == b {
             return true;
         }
-        if matches!(a, Ty::Error | Ty::Never) || matches!(b, Ty::Error | Ty::Never) {
+        if matches!(a, Ty::Error | Ty::Never | Ty::ComptimeProj)
+            || matches!(b, Ty::Error | Ty::Never | Ty::ComptimeProj)
+        {
             return true;
         }
 
@@ -798,6 +821,18 @@ impl TypeCtx {
                     (None, _) | (_, None) => true,
                     (Some(ConstLen::Value(x)), Some(ConstLen::Value(y))) => x == y,
                     (Some(ConstLen::Param(i, _)), Some(ConstLen::Param(j, _))) => i == j,
+                    (Some(ConstLen::Expr(ea)), Some(ConstLen::Expr(eb))) => ea == eb,
+                    (Some(ConstLen::Expr(expr)), Some(ConstLen::Value(n)))
+                    | (Some(ConstLen::Value(n)), Some(ConstLen::Expr(expr))) => {
+                        matches!(self.eval_const_expr_in_ctx(&expr), ConstLen::Value(k) if k == n)
+                    }
+                    (Some(ConstLen::Infer(v)), Some(ConstLen::Expr(expr)))
+                    | (Some(ConstLen::Expr(expr)), Some(ConstLen::Infer(v))) => {
+                        match self.eval_const_expr_in_ctx(&expr) {
+                            ConstLen::Value(n) => self.unify(&Ty::Infer(v), &Ty::ConstVal(n)),
+                            _ => true,
+                        }
+                    }
                     (Some(ConstLen::Infer(v)), Some(ConstLen::Value(n)))
                     | (Some(ConstLen::Value(n)), Some(ConstLen::Infer(v))) => {
                         self.unify(&Ty::Infer(v), &Ty::ConstVal(n))
@@ -882,6 +917,13 @@ impl TypeCtx {
         self.unify(&a, &e)
     }
 
+    fn eval_const_expr_in_ctx(&self, expr: &slime_hir::ConstLenExpr) -> ConstLen {
+        match expr.eval(&|_| None) {
+            Ok(Some(n)) => ConstLen::Value(n),
+            _ => ConstLen::Expr(Box::new(expr.clone())),
+        }
+    }
+
     fn occurs(&self, var_id: u32, ty: &Ty) -> bool {
         match self.resolve(ty) {
             Ty::Infer(v) => v.id == var_id,
@@ -915,6 +957,23 @@ impl TypeCtx {
             _ => false,
         }
     }
+}
+
+fn subst_const_expr(expr: &slime_hir::ConstLenExpr, args: &[Ty]) -> Box<slime_hir::ConstLenExpr> {
+    use slime_hir::ConstLenExpr;
+    Box::new(match expr {
+        ConstLenExpr::Lit(n) => ConstLenExpr::Lit(*n),
+        ConstLenExpr::Param(idx, name) => match args.get(*idx as usize) {
+            Some(Ty::ConstVal(k)) => ConstLenExpr::Lit(*k),
+            Some(Ty::TypeParam(p, pn)) => ConstLenExpr::Param(*p, pn.clone()),
+            _ => ConstLenExpr::Param(*idx, name.clone()),
+        },
+        ConstLenExpr::Binary { op, lhs, rhs } => ConstLenExpr::Binary {
+            op: *op,
+            lhs: subst_const_expr(lhs, args),
+            rhs: subst_const_expr(rhs, args),
+        },
+    })
 }
 
 /// Substitutes generic type parameters `TypeParam(idx, _)` using `args`.
@@ -952,6 +1011,15 @@ pub fn subst_ty(ty: &Ty, args: &[Ty]) -> Ty {
                     Some(Ty::Error) => None,
                     _ => n.clone(),
                 },
+                Some(ConstLen::Expr(expr)) => {
+                    match expr.eval(&|idx| match args.get(idx as usize) {
+                        Some(Ty::ConstVal(k)) => Some(*k),
+                        _ => None,
+                    }) {
+                        Ok(Some(k)) => Some(ConstLen::Value(k)),
+                        _ => Some(ConstLen::Expr(subst_const_expr(expr, args))),
+                    }
+                }
                 other => other.clone(),
             };
             Ty::Array(Box::new(subst_ty(t, args)), len)

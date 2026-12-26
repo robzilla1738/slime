@@ -9,8 +9,8 @@ use std::fmt::Write as _;
 use crate::ast::{
     ArgMode, AttrArg, Attribute, Block, CallArg, CapabilityItem, ClosureParam,
     ConstItem, ElseBranch, EnumItem, EnumPatPayload, EnumVariant, EnumVariantKind, Expr, ExprKind,
-    ExternItem, FnItem, ForBinder, FromClause, GenericArg, GenericParam, ImplItem, Item, ItemKind, Literal,
-    MatchArm, ModItem, Module, NeedsClause, Param, ParamMode, Path, Pattern, PatternKind, Stmt,
+    ExternItem, FnItem, ForBinder, FormatPart, FromClause, GenericArg, GenericParam, ImplItem, Item, ItemKind, Literal,
+    MatchArm, ModItem, Module, NeedsClause, Param, ParamMode, Path, Pattern, PatternKind, ReflectKind, Stmt,
     StmtKind, StructBody, StructField, StructItem, StructPatField, TestItem, TraitItem, TupleField,
     TypeAliasItem, TypeExpr, TypeKind, UnaryOp, UseItem, UseSuffix, UseTree, Visibility,
     WhereClause, WherePredicate,
@@ -947,6 +947,12 @@ impl Formatter {
                 self.out.push('.');
                 self.out.push_str(&field.name);
             }
+            ExprKind::FieldProject { base, field_var } => {
+                self.fmt_postfix_base(base, ctx);
+                self.out.push_str(".(");
+                self.out.push_str(&field_var.name);
+                self.out.push(')');
+            }
             ExprKind::MethodCall {
                 base,
                 method,
@@ -1109,6 +1115,57 @@ impl Formatter {
                     self.fmt_expr(p, ExprCtx::Normal);
                 }
                 self.out.push_str(" } ");
+                self.fmt_block(body);
+            }
+            ExprKind::FormatString { parts } => {
+                self.out.push('"');
+                for part in parts {
+                    match part {
+                        FormatPart::Literal(s) => {
+                            for ch in s.chars() {
+                                match ch {
+                                    '{' => self.out.push_str("{{"),
+                                    '}' => self.out.push_str("}}"),
+                                    '"' => self.out.push_str("\\\""),
+                                    '\\' => self.out.push_str("\\\\"),
+                                    '\n' => self.out.push_str("\\n"),
+                                    '\r' => self.out.push_str("\\r"),
+                                    '\t' => self.out.push_str("\\t"),
+                                    '\0' => self.out.push_str("\\0"),
+                                    c if c.is_control() => {
+                                        let _ = write!(self.out, "\\u{{{:x}}}", c as u32);
+                                    }
+                                    c => self.out.push(c),
+                                }
+                            }
+                        }
+                        FormatPart::Expr { expr, spec, .. } => {
+                            self.out.push('{');
+                            self.fmt_expr(expr, ExprCtx::Normal);
+                            if let Some(sp) = spec {
+                                self.out.push(':');
+                                self.out.push_str(sp);
+                            }
+                            self.out.push('}');
+                        }
+                    }
+                }
+                self.out.push('"');
+            }
+            ExprKind::ComptimeFor {
+                binder,
+                target,
+                kind,
+                body,
+            } => {
+                self.out.push_str("comptime for ");
+                self.out.push_str(&binder.name);
+                self.out.push_str(" in ");
+                self.fmt_type(target);
+                self.out.push_str(match kind {
+                    ReflectKind::Fields => ".fields ",
+                    ReflectKind::Variants => ".variants ",
+                });
                 self.fmt_block(body);
             }
             ExprKind::Error => self.out.push_str("/* error */"),

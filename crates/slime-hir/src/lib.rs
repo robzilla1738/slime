@@ -15,12 +15,12 @@ mod std_imports;
 
 pub use attrs::{validate_attrs, BudgetAttr, GpuStage, StorageAccess, ValidatedAttrs};
 pub use hir::{
-    BuiltinSym, DefInfo, DefKind, GpuResource, HirBlock, HirCallArg, HirCapability, HirConst,
-    HirConstArg, HirEnum, HirEnumPatPayload, HirExpr, HirExprKind, HirField, HirFn,
-    HirGenericParam, HirImpl, HirImport, HirItem, HirMatchArm, HirModule, HirParam, HirPattern,
-    HirPatternKind, HirStmt, HirStmtKind, HirStruct, HirStructPatField, HirTest, HirTestParam, HirTrait,
-    HirType, HirTypeAlias, HirTypeKind, HirVariant, HirVariantKind, LocalInfo, Resolution,
-    TraitMethodCandidate,
+    BuiltinSym, ConstBinOp, ConstLenExpr, DefInfo, DefKind, GpuResource, HirBlock, HirCallArg,
+    HirCapability, HirConst, HirConstArg, HirEnum, HirEnumPatPayload, HirExpr, HirExprKind,
+    HirField, HirFn, HirFormatPart, HirGenericParam, HirImpl, HirImport, HirItem, HirMatchArm,
+    HirModule, HirParam, HirPattern, HirPatternKind, HirStmt, HirStmtKind, HirStruct,
+    HirStructPatField, HirTest, HirTestParam, HirTrait, HirType, HirTypeAlias, HirTypeKind,
+    HirVariant, HirVariantKind, LocalInfo, Resolution, TraitMethodCandidate,
 };
 pub use ids::{DefHash, DefId, Hasher, HirId, LocalId, ModuleId};
 pub use lower::{

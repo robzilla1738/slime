@@ -119,7 +119,10 @@ fn scalar_math(
     args: &[Operand],
     span: MirSpan,
 ) -> Operand {
-    use BuiltinSym::{FnAtan2, FnClamp, FnLerp, FnMax, FnMin, FnPow, FnSmoothstep, FnStep};
+    use BuiltinSym::{
+        FnAcos, FnAsin, FnAtan2, FnClamp, FnExp2, FnLerp, FnMax, FnMin, FnPow, FnSign,
+        FnSmoothstep, FnStep,
+    };
     let x = args[0].clone();
     if sym == BuiltinSym::FnFract {
         let floor = bc.value(ty.clone(), Rvalue::UnaryOp {
@@ -128,6 +131,26 @@ fn scalar_math(
         return bc.value(ty, Rvalue::BinaryOp {
             op: BinOp::FSub, lhs: x, rhs: floor,
         }, span);
+    }
+    if sym == FnExp2 {
+        return bc.value(ty.clone(), Rvalue::BinaryOp {
+            op: BinOp::FPow, lhs: float_const(&ty, 2.0), rhs: x,
+        }, span);
+    }
+    if sym == FnSign {
+        let zero = float_const(&ty, 0.0);
+        let gt = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Gt, lhs: x.clone(), rhs: zero.clone() }, span);
+        let lt = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Lt, lhs: x, rhs: zero.clone() }, span);
+        return bc.select_operand(ty.clone(), gt, span, |_| float_const(&ty, 1.0), |bc| {
+            bc.select_operand(ty.clone(), lt, span, |_| float_const(&ty, -1.0), |_| zero.clone())
+        });
+    }
+    if sym == FnAsin || sym == FnAcos {
+        let sq = bc.value(ty.clone(), Rvalue::BinaryOp { op: BinOp::FMul, lhs: x.clone(), rhs: x.clone() }, span);
+        let rem = bc.value(ty.clone(), Rvalue::BinaryOp { op: BinOp::FSub, lhs: float_const(&ty, 1.0), rhs: sq }, span);
+        let root = bc.value(ty.clone(), Rvalue::UnaryOp { op: UnOp::FSqrt, operand: rem }, span);
+        let (lhs, rhs) = if sym == FnAsin { (x, root) } else { (root, x) };
+        return bc.value(ty, Rvalue::BinaryOp { op: BinOp::FAtan2, lhs, rhs }, span);
     }
     if let Some(op) = unary_float_op(sym) {
         if op == UnOp::FAbs && ty.is_int() {

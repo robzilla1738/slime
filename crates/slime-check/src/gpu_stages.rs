@@ -357,6 +357,15 @@ impl Scan<'_> {
                     self.expr(end);
                 }
             }
+            FieldProject { base, .. } => self.expr(base),
+            FormatString { parts } => {
+                for p in parts {
+                    if let slime_hir::HirFormatPart::Expr { expr: inner, .. } = p {
+                        self.expr(inner);
+                    }
+                }
+            }
+            ComptimeFor { body, .. } => self.block(body),
             Path { .. } | Continue | Break(None) | Return(None) | Literal(_) | Error => {}
         }
     }

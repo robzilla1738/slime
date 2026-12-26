@@ -982,6 +982,7 @@ pub(super) fn collection_return_loan(
         | (Ty::MapEntry(..), "or_insert" | "or_insert_with") => Some(true),
         (Ty::Owned(_), "view" | "raw" | "raw_str")
         | (Ty::String | Ty::Str | Ty::VecList(_) | Ty::Slice(_), "slice")
+        | (Ty::String | Ty::Str, "trim" | "trim_start" | "trim_end" | "split_once" | "split" | "lines" | "bytes")
         | (Ty::Str, "as_bytes") => Some(false),
         (Ty::VecList(_), "get" | "first" | "last" | "find")
         | (Ty::Map(..), "get")
@@ -1295,6 +1296,18 @@ impl<'a> LoanAnalyzer<'a> {
                 {
                     if let Some(arg) = args.first() {
                         self.collect_expr_loans(&arg.value, out, include_self_view);
+                    }
+                    return;
+                }
+                if matches!(
+                    &callee.kind,
+                    HirExprKind::Path {
+                        res: Resolution::Builtin(BuiltinSym::FnFmtInto),
+                        ..
+                    }
+                ) {
+                    if let Some(arg) = args.first() {
+                        self.add_place_loan(&arg.value, false, expr.span, out);
                     }
                     return;
                 }
@@ -1624,7 +1637,10 @@ impl<'a> LoanAnalyzer<'a> {
 
     fn collect_expr(&mut self, expr: &HirExpr) {
         match &expr.kind {
-            HirExprKind::Block(b) | HirExprKind::Loop(b) | HirExprKind::Provide { body: b, .. } => {
+            HirExprKind::Block(b)
+            | HirExprKind::Loop(b)
+            | HirExprKind::Provide { body: b, .. }
+            | HirExprKind::ComptimeFor { body: b, .. } => {
                 self.collect_block(b);
             }
             HirExprKind::If {
@@ -1750,6 +1766,7 @@ impl<'a> LoanAnalyzer<'a> {
             HirExprKind::Unary { expr: e, .. }
             | HirExprKind::Try(e)
             | HirExprKind::Field { base: e, .. }
+            | HirExprKind::FieldProject { base: e, .. }
             | HirExprKind::TypeApply { expr: e, .. }
             | HirExprKind::Return(Some(e))
             | HirExprKind::Break(Some(e)) => self.collect_expr(e),

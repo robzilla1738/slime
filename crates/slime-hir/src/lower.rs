@@ -5,18 +5,19 @@ use std::collections::HashMap;
 
 use slime_diagnostics::{Diagnostic, DiagnosticBag, Span};
 use slime_syntax::ast::{
-    Attribute, Block, EnumVariantKind, Expr, ExprKind, FnItem, GenericArg, GenericParam, Item,
+    Attribute, BinaryOp, Block, EnumVariantKind, Expr, ExprKind, FnItem, GenericArg, GenericParam, Item,
     ItemKind, Literal, Module, ParamMode, Pattern, PatternKind, Stmt, StmtKind, StructBody,
     StructField, TypeExpr, TypeKind, UseSuffix,
 };
 
 use crate::attrs::{validate_attrs, ValidatedAttrs};
 use crate::hir::{
-    BuiltinSym, DefInfo, DefKind, HirBlock, HirCallArg, HirCapability, HirConst, HirConstArg,
-    HirEnum, HirEnumPatPayload, HirExpr, HirExprKind, HirField, HirFn, HirGenericParam, HirImpl,
-    HirImport, HirItem, HirMatchArm, HirParam, HirPattern, HirPatternKind, HirStmt, HirStmtKind,
-    HirStruct, HirStructPatField, HirTest, HirTestParam, HirTrait, HirType, HirTypeAlias, HirTypeKind,
-    HirVariant, HirVariantKind, LocalInfo, Resolution, TraitMethodCandidate,
+    BuiltinSym, ConstBinOp, ConstLenExpr, DefInfo, DefKind, HirBlock, HirCallArg, HirCapability,
+    HirConst, HirConstArg, HirEnum, HirEnumPatPayload, HirExpr, HirExprKind, HirField, HirFn,
+    HirFormatPart, HirGenericParam, HirImpl, HirImport, HirItem, HirMatchArm, HirParam,
+    HirPattern, HirPatternKind, HirStmt, HirStmtKind, HirStruct, HirStructPatField, HirTest,
+    HirTestParam, HirTrait, HirType, HirTypeAlias, HirTypeKind, HirVariant, HirVariantKind,
+    LocalInfo, Resolution, TraitMethodCandidate,
 };
 use crate::ids::{DefHash, DefId, Hasher, HirId, LocalId, ModuleId};
 
@@ -137,7 +138,10 @@ pub fn relower_module(
     if expected_len != module.items.len() {
         return Err(RelowerFallback);
     }
-    if !hir.array_const_params.is_empty() || !hir.const_generic_args.is_empty() {
+    if !hir.array_const_params.is_empty()
+        || !hir.array_const_exprs.is_empty()
+        || !hir.const_generic_args.is_empty()
+    {
         return Err(RelowerFallback);
     }
     if edit.old_items.is_empty() && edit.new_item_count == 0 {
@@ -507,6 +511,7 @@ pub fn relower_module(
         capture_boundary: 0,
         type_param_scopes: Vec::new(),
         array_const_params: HashMap::new(),
+        array_const_exprs: HashMap::new(),
         const_generic_args: HashMap::new(),
         self_type_stack: Vec::new(),
         next_hir_id: old_hir_start,
@@ -592,7 +597,10 @@ pub fn relower_module(
         return Err(RelowerFallback);
     }
 
-    if !ctx.array_const_params.is_empty() || !ctx.const_generic_args.is_empty() {
+    if !ctx.array_const_params.is_empty()
+        || !ctx.array_const_exprs.is_empty()
+        || !ctx.const_generic_args.is_empty()
+    {
         return Err(RelowerFallback);
     }
     let hir_delta = i64::from(ctx.next_hir_id) - i64::from(old_hir_end);
@@ -884,7 +892,7 @@ fn expr_has_locals(expr: &HirExpr) -> bool {
         HirExprKind::Match { scrutinee, arms } => {
             expr_has_locals(scrutinee) || !arms.is_empty()
         }
-        HirExprKind::For { .. } | HirExprKind::Closure { .. } => true,
+        HirExprKind::For { .. } | HirExprKind::ComptimeFor { .. } | HirExprKind::Closure { .. } => true,
         HirExprKind::While { cond, body } => expr_has_locals(cond) || test_has_locals(body),
         HirExprKind::Provide { providers, body } => {
             providers.iter().any(expr_has_locals) || test_has_locals(body)
@@ -893,7 +901,12 @@ fn expr_has_locals(expr: &HirExpr) -> bool {
         HirExprKind::Unary { expr: inner, .. }
         | HirExprKind::Try(inner)
         | HirExprKind::Field { base: inner, .. }
+        | HirExprKind::FieldProject { base: inner, .. }
         | HirExprKind::TypeApply { expr: inner, .. } => expr_has_locals(inner),
+        HirExprKind::FormatString { parts } => parts.iter().any(|p| match p {
+            HirFormatPart::Literal(_) => false,
+            HirFormatPart::Expr { expr, .. } => expr_has_locals(expr),
+        }),
         HirExprKind::Call { callee, args, .. } => {
             expr_has_locals(callee) || args.iter().any(|a| expr_has_locals(&a.value))
         }
@@ -976,6 +989,7 @@ struct LowerCtx<'a> {
     capture_boundary: usize,
     type_param_scopes: Vec<HashMap<String, (u32, bool)>>,
     array_const_params: HashMap<HirId, (u32, String)>,
+    array_const_exprs: HashMap<HirId, ConstLenExpr>,
     const_generic_args: HashMap<HirId, HirConstArg>,
     self_type_stack: Vec<Option<DefId>>,
     next_hir_id: u32,
@@ -1026,6 +1040,7 @@ impl<'a> LowerCtx<'a> {
             capture_boundary: 0,
             type_param_scopes: Vec::new(),
             array_const_params: HashMap::new(),
+            array_const_exprs: HashMap::new(),
             const_generic_args: HashMap::new(),
             self_type_stack: Vec::new(),
             next_hir_id: 0,
@@ -1370,6 +1385,7 @@ impl<'a> LowerCtx<'a> {
                 std_ctx.enum_arity = std::mem::take(&mut self.enum_arity);
                 std_ctx.locals = std::mem::take(&mut self.locals);
                 std_ctx.array_const_params = std::mem::take(&mut self.array_const_params);
+                std_ctx.array_const_exprs = std::mem::take(&mut self.array_const_exprs);
                 std_ctx.const_generic_args = std::mem::take(&mut self.const_generic_args);
                 std_ctx.next_hir_id = self.next_hir_id;
                 std_ctx.has_local_std_mod = true;
@@ -1415,6 +1431,7 @@ impl<'a> LowerCtx<'a> {
                 self.enum_arity = std_ctx.enum_arity;
                 self.locals = std_ctx.locals;
                 self.array_const_params = std_ctx.array_const_params;
+                self.array_const_exprs = std_ctx.array_const_exprs;
                 self.const_generic_args = std_ctx.const_generic_args;
                 self.next_hir_id = std_ctx.next_hir_id;
                 self.has_shader_operations |= std_ctx.has_shader_operations;
@@ -2151,6 +2168,82 @@ impl<'a> LowerCtx<'a> {
         self.lower_type_at(ty, false)
     }
 
+    fn const_len_expr_from_ast(&mut self, expr: &Expr) -> Option<ConstLenExpr> {
+        match &expr.kind {
+            ExprKind::Literal(Literal::Int { text, base, .. }) => {
+                let val = usize::from_str_radix(&text.replace('_', ""), base.radix()).ok()?;
+                Some(ConstLenExpr::Lit(val))
+            }
+            ExprKind::Path(p) if p.segments.len() == 1 && p.segments[0].generics.is_empty() => {
+                let name = &p.segments[0].ident.name;
+                if let Some((idx, pname)) = self.lookup_const_param(name) {
+                    Some(ConstLenExpr::Param(idx, pname))
+                } else if let Some(key) = self.names.symbol(expr.span, name) {
+                    let key = key.to_owned();
+                    let val = self.constants.declaration(&key).ok().flatten()?;
+                    usize::try_from(val).ok().map(ConstLenExpr::Lit)
+                } else {
+                    None
+                }
+            }
+            ExprKind::Binary { op, lhs, rhs } => {
+                let cop = match op {
+                    BinaryOp::Add => ConstBinOp::Add,
+                    BinaryOp::Sub => ConstBinOp::Sub,
+                    BinaryOp::Mul => ConstBinOp::Mul,
+                    BinaryOp::Div => ConstBinOp::Div,
+                    BinaryOp::Rem => ConstBinOp::Rem,
+                    _ => return None,
+                };
+                let l = self.const_len_expr_from_ast(lhs)?;
+                let r = self.const_len_expr_from_ast(rhs)?;
+                Some(ConstLenExpr::Binary {
+                    op: cop,
+                    lhs: Box::new(l),
+                    rhs: Box::new(r),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn const_expr_has_param(expr: &ConstLenExpr) -> bool {
+        match expr {
+            ConstLenExpr::Lit(_) => false,
+            ConstLenExpr::Param(..) => true,
+            ConstLenExpr::Binary { lhs, rhs, .. } => {
+                Self::const_expr_has_param(lhs) || Self::const_expr_has_param(rhs)
+            }
+        }
+    }
+
+    fn lower_const_array_len(&mut self, id: HirId, expr: &Expr) -> Option<usize> {
+        if let Some((pidx, pname)) = self.const_param_from_expr(expr) {
+            self.array_const_params.insert(id, (pidx, pname));
+            return None;
+        }
+        if let Some(cexpr) = self.const_len_expr_from_ast(expr) {
+            if Self::const_expr_has_param(&cexpr) {
+                match cexpr.eval(&|_| None) {
+                    Ok(Some(n)) => return Some(n),
+                    Ok(None) => {
+                        self.array_const_exprs.insert(id, cexpr);
+                        return None;
+                    }
+                    Err(reason) => {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!("invalid array length: {reason}"))
+                                .with_code("E0320")
+                                .with_primary(expr.span, "bounded const-generic arithmetic failed"),
+                        );
+                        return None;
+                    }
+                }
+            }
+        }
+        self.array_length(expr)
+    }
+
     fn const_param_from_expr(&self, expr: &Expr) -> Option<(u32, String)> {
         let ExprKind::Path(p) = &expr.kind else {
             return None;
@@ -2337,12 +2430,7 @@ impl<'a> LowerCtx<'a> {
                 ValidatedAttrs::default(),
             ),
             TypeKind::Array { elem, len } => {
-                let const_len = if let Some((pidx, pname)) = self.const_param_from_expr(len) {
-                    self.array_const_params.insert(id, (pidx, pname));
-                    None
-                } else {
-                    self.array_length(len)
-                };
+                let const_len = self.lower_const_array_len(id, len);
                 (
                     HirTypeKind::Array {
                         elem: Box::new(self.lower_type(elem)),
@@ -2417,6 +2505,9 @@ impl<'a> LowerCtx<'a> {
                 return Resolution::Def(id);
             }
         }
+        if segments.len() == 2 && segments[0] == "FmtError" && segments[1] == "BufferTooSmall" {
+            return Resolution::Builtin(BuiltinSym::FmtError);
+        }
         if segments.len() == 1 {
             if first == "Self" {
                 return Resolution::SelfType(self.self_type_stack.last().copied().flatten());
@@ -2451,6 +2542,9 @@ impl<'a> LowerCtx<'a> {
             if let Some(&id) = self.symbols.get(&name) {
                 return Resolution::Def(id);
             }
+        }
+        if segments.len() == 2 && segments[0] == "FmtError" && segments[1] == "BufferTooSmall" {
+            return Resolution::Builtin(BuiltinSym::FmtError);
         }
         if segments.len() == 1 {
             if let Some((depth, res)) = self.lexical(first) {
@@ -2705,12 +2799,7 @@ impl<'a> LowerCtx<'a> {
                 HirExprKind::Array(elems.iter().map(|e| self.lower_expr(e)).collect())
             }
             ExprKind::ArrayRepeat { value, count } => {
-                let const_len = if let Some((pidx, pname)) = self.const_param_from_expr(count) {
-                    self.array_const_params.insert(id, (pidx, pname));
-                    None
-                } else {
-                    self.array_length(count)
-                };
+                let const_len = self.lower_const_array_len(id, count);
                 HirExprKind::ArrayRepeat {
                     value: Box::new(self.lower_expr(value)),
                     const_len,
@@ -2774,6 +2863,28 @@ impl<'a> LowerCtx<'a> {
                 inclusive: *inclusive,
             },
             ExprKind::Try { expr: inner } => HirExprKind::Try(Box::new(self.lower_expr(inner))),
+            ExprKind::FieldProject { base, field_var } => {
+                let field_local = match self.lexical(&field_var.name) {
+                    Some((_, Resolution::Local(lid))) => lid,
+                    _ => {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "unknown comptime field variable `{}`",
+                                field_var.name
+                            ))
+                            .with_code("E0313")
+                            .with_primary(field_var.span, "expected a `comptime for` field binder"),
+                        );
+                        LocalId(u32::MAX)
+                    }
+                };
+                HirExprKind::FieldProject {
+                    base: Box::new(self.lower_expr(base)),
+                    field_local,
+                    field_name: field_var.name.clone(),
+                    field_span: field_var.span,
+                }
+            }
             ExprKind::Field { base, field } => {
                 // If base is an enum name and field is a variant name (`Shape.Unit`),
                 // resolve cleanly to `HirExprKind::Path(Variant)`.
@@ -3029,6 +3140,45 @@ impl<'a> LowerCtx<'a> {
                 providers: providers.iter().map(|p| self.lower_expr(p)).collect(),
                 body: self.lower_block(body),
             },
+            ExprKind::FormatString { parts } => HirExprKind::FormatString {
+                parts: parts
+                    .iter()
+                    .map(|p| match p {
+                        slime_syntax::ast::FormatPart::Literal(s) => HirFormatPart::Literal(s.clone()),
+                        slime_syntax::ast::FormatPart::Expr { expr, spec, span } => {
+                            HirFormatPart::Expr {
+                                expr: Box::new(self.lower_expr(expr)),
+                                spec: spec.clone(),
+                                span: *span,
+                            }
+                        }
+                    })
+                    .collect(),
+            },
+            ExprKind::ComptimeFor {
+                binder,
+                target,
+                kind,
+                body,
+            } => {
+                let target_hir = self.lower_type(target);
+                self.push_scope();
+                let binder_lid = self.alloc_local(
+                    binder.name.clone(),
+                    false,
+                    ParamMode::Read,
+                    binder.span,
+                );
+                let hbody = self.lower_block(body);
+                self.pop_scope();
+                HirExprKind::ComptimeFor {
+                    binder: binder_lid,
+                    binder_name: binder.name.clone(),
+                    target: target_hir,
+                    kind: *kind,
+                    body: hbody,
+                }
+            }
             ExprKind::Error => HirExprKind::Error,
         };
 
@@ -3266,6 +3416,7 @@ impl<'a> LowerCtx<'a> {
             duplicate_inherent_methods: self.duplicate_inherent_methods,
             locals: self.locals,
             array_const_params: self.array_const_params,
+            array_const_exprs: self.array_const_exprs,
             const_generic_args: self.const_generic_args,
             diagnostics: self.diagnostics,
         }
