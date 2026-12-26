@@ -182,7 +182,8 @@ pub fn f_shape(i: ShapeV, @binding(1, 2) font_map: texture2d<f32>, @binding(2, 1
     } else if kind < 1.5 {
         // The rectangle is the letter's square; the cell has a margin of an eighth.
         let q = (i.p - i.r.xy) / i.r.zw
-        let c = vec2(i.k.y - floor(i.k.y / 8.0) * 8.0, floor(i.k.y / 8.0))
+        let g = floor(i.k.y + 0.5)
+        let c = vec2(g - floor(g / 8.0 + 0.01) * 8.0, floor(g / 8.0 + 0.01))
         let uv = clamp(vec2(0.125) + q * 0.75, vec2(0.004), vec2(0.996))
         let sd = font_map.sample_level(edge_samp, (c + uv) * 0.125, 0.0).x - 0.5 + i.k.z
         a = s01(sd * i.r.w * 0.333 / soft * 0.5 + 0.5)

@@ -177,9 +177,10 @@ fn lead(r: Race, me: Racer) -> f32 {
 @no_alloc
 fn gauge(mut h: Hud, mut p: Pen, mut d: [u32], r: Race, me: Racer, dt: f32, touch: bool, kmh: bool) {
     let c = me.car
-    let x = p.w * 0.5
-    let y = p.h - (if touch { 128.0 } else { 150.0 })
+    // In the corner, out of the car's way; in the middle between two thumbs.
     let w = 392.0
+    let x = if touch { p.w * 0.5 } else { p.w - 26.0 - w * 0.5 }
+    let y = p.h - (if touch { 128.0 } else { 148.0 })
     h.rpm = damp(h.rpm, c.rpm, 30.0, dt)
     p.fill(mut d, x - w * 0.5, y, w, 122.0, 16.0, v4(GLASS, 0.70), v4(GLASS * 0.5, 0.86))
     // Shift lights: green, red, blue, then all at once.

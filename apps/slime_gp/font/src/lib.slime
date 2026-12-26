@@ -51,7 +51,7 @@ pub fn wide(g: u32) -> f32 {
     (b[0].to_u32() - 48u32).to_f32() * UNIT + EDGE * 2.0
 }
 /// Letters stand this much closer than their margins.
-pub const TUCK: f32 = 0.045
+pub const TUCK: f32 = 0.005
 @no_alloc
 pub fn text_wide(s: str) -> f32 {
     let b = s.as_bytes()

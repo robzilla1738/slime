@@ -1,0 +1,25 @@
+[package]
+name = "slime_gp"
+version = "1.0.0"
+edition = "2026"
+[lib]
+path = "src/lib.slime"
+[dependencies]
+gp_math = { path = "../math" }
+gp_wire = { path = "../wire" }
+gp_mesh = { path = "../mesh" }
+gp_optics = { path = "../optics" }
+gp_font = { path = "../font" }
+gp_render = { path = "../render" }
+gp_track = { path = "../track" }
+gp_world = { path = "../world" }
+gp_show = { path = "../show" }
+gp_fx = { path = "../fx" }
+gp_cam = { path = "../cam" }
+gp_pen = { path = "../pen" }
+gp_hud = { path = "../hud" }
+gp_menu = { path = "../menu" }
+gp_race = { path = "../race" }
+gp_phys = { path = "../phys" }
+gp_pilot = { path = "../pilot" }
+gp_teams = { path = "../teams" }

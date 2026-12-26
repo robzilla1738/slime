@@ -1,0 +1,577 @@
+//! Slime Grand Prix. Everything the player sees, hears and drives starts in
+//! `stage_frame`, which the page calls once per picture.
+use gp_math.*
+use gp_wire.*
+use gp_mesh.{Clay, CLAY_WORDS}
+use gp_optics.{INST_WORDS}
+use gp_font.{draw_row}
+use gp_render.*
+use gp_track.{build, spot, at, city_name, circuit_name}
+use gp_world.*
+use gp_show.*
+use gp_fx.*
+use gp_cam.*
+use gp_pen.*
+use gp_hud.*
+use gp_menu.*
+use gp_race.*
+use gp_phys.*
+use gp_pilot.{straight}
+use gp_teams.{team, driver_number, points}
+
+// ---------------------------------------------------------------- the whole state
+
+/// Getting ready, in this order.
+const B_SETUP: u32 = 0u32
+const B_FORMS: u32 = 1u32
+const B_MAPS: u32 = 2u32
+const B_PAINT: u32 = 3u32
+const B_CITY: u32 = 4u32
+const B_SKY: u32 = 5u32
+const B_RUN: u32 = 6u32
+
+/// What is on the screen.
+const S_TITLE: u32 = 0u32
+const S_MAIN: u32 = 1u32
+const S_CIRCUIT: u32 = 2u32
+const S_SEASON: u32 = 3u32
+const S_TRIAL: u32 = 4u32
+const S_GARAGE: u32 = 5u32
+const S_SET: u32 = 6u32
+const S_GRID: u32 = 7u32
+const S_DRIVE: u32 = 8u32
+const S_PAUSE: u32 = 9u32
+const S_RESULT: u32 = 10u32
+
+pub struct Game {
+    r: Render, s: Scene, m: Movers, w: World, v: Show, f: Fx, c: Cam, h: Hud, p: Pen, u: Ui, maps: Maps, q: Race, o: Prefs,
+    boot: u32, k: u32, screen: u32, from: u32, seed: u32,
+    /// The city that stands, and what should happen once it does.
+    city: u32, rain: bool, mode: u32, next_city: u32, next_rain: bool, next_mode: u32, next_screen: u32, going: bool,
+    t: f32, on: f32, fade: f32,
+    /// Pictures per second, and what is done about it.
+    scale: f32, level: u32, load: f32, calm: f32, drops: u32,
+    steer: f32, pads: [bool; 20], hold: u32, hold_x: f32, view: u32, line: bool,
+    season: bool, scored: bool, over: f32, blast: f32,
+    parked: Car, spin_x: f32,
+    named: u32,
+    /// A new sky is being painted: the step it is at, from 1.
+    resky: u32,
+}
+
+@export("stage_need")
+@no_alloc
+pub fn stage_need(k: u32) -> u32 { match k { 0u32 => CLAY_WORDS, 1u32 => 16u32, 2u32 => 400000u32, 3u32 => 70000u32, 4u32 => 200000u32, 5u32 => 64u32, 6u32 => 16u32, _ => 1400000u32 } }
+
+@export("stage_start")
+@no_alloc
+pub fn stage_start(mut g: Game, seed: u32) {
+    g.boot = B_SETUP
+    g.k = 0u32
+    g.seed = seed
+    g.screen = S_TITLE
+    g.t = 0.0
+    g.scale = 1.0
+    g.level = 9u32
+    g.city = 9u32
+    g.named = 99u32
+    g.resky = 0u32
+    g.next_city = 2u32
+    g.next_mode = PARADE
+    g.next_screen = S_TITLE
+    g.going = false
+    g.fade = 0.0
+    fresh_prefs(mut g.o)
+    for i in 0u32..5u32 { g.maps.ready[i] = false }
+}
+@export("stage_load")
+@no_alloc
+pub fn stage_load(mut g: Game, saved: [u32]) {
+    load_prefs(mut g.o, saved)
+    let k = g.o.quick
+    if k == 0u32 { return }
+    g.next_city = g.o.city
+    g.next_rain = g.o.weather == 1u32
+    g.next_mode = if k < 3u32 { k - 1u32 } else { PARADE }
+    g.next_screen = if k < 3u32 { S_GRID } else { k - 10u32 }
+}
+@export("stage_save")
+@no_alloc
+pub fn stage_save(mut g: Game, mut saved: [u32]) -> u32 {
+    if !g.o.dirty { return 0u32 }
+    g.o.dirty = false
+    save_prefs(g.o, mut saved)
+}
+@export("stage_voice_start")
+@no_alloc
+pub fn stage_voice_start(mut v: [f32; 16], rate: f32) { }
+@export("stage_voice")
+@no_alloc
+pub fn stage_voice(mut v: [f32; 16], p: [f32], mut out: [f32], n: u32) { }
+
+// ---------------------------------------------------------------- the frame
+
+@export("stage_frame")
+@no_alloc
+pub fn stage_frame(mut g: Game, input: [f32], mut clay: Clay, mut index: [u32], mut d: [u32], mut land: [u32], mut w: [u32], mut voice: [f32]) {
+    dyn_reset(mut d)
+    let dt = input[0]
+    let dpr = clamp(input[3], 0.5, 3.0)
+    let cw = max(fu(input[1] * dpr), 64u32)
+    let ch = max(fu(input[2] * dpr), 64u32)
+    let edge = vec4(input[4], input[5], input[6], input[7])
+    g.t += dt
+    if g.boot == B_SETUP {
+        setup(mut g.r, mut w)
+        g.level = if g.o.level < 4u32 { g.o.level } else if input[8] > 0.5 { 1u32 } else { 2u32 }
+        quality(mut g.r, mut w, g.level)
+        blank_world(mut g.w)
+        for i in 0u32..70000u32 { land[i] = 0u32 }
+        for i in 0u32..8u32 { draw_row(mut land, i) }
+        send_names(mut w, mut d)
+        cam_reset(mut g.c)
+        fx_reset(mut g.f)
+        show_reset(mut g.v)
+        hud_reset(mut g.h)
+        g.k = 0u32
+        g.boot = B_FORMS
+        return
+    }
+    if g.boot == B_FORMS {
+        let done = form_step(mut g.w, mut g.s, mut clay, mut w, g.k)
+        g.k += 1u32
+        if done { g.boot = B_MAPS; g.k = 0u32 }
+        return
+    }
+    if g.boot == B_MAPS {
+        build(mut g.w.t, g.k)
+        let lap = 0.0
+        map_of(mut g.maps, g.w.t, g.k, lap)
+        g.k += 1u32
+        if g.k == 5u32 { g.boot = B_PAINT; g.k = 0u32 }
+        return
+    }
+    if input[9] > 0.5 { return }
+    begin(mut g.r, mut w, mut d)
+    if g.boot == B_PAINT {
+        g.r.mood = mood_of(0u32)
+        bake_patterns(mut w, 0u32)
+        world_open(mut g.w, mut g.s)
+        g.boot = B_CITY
+        g.t = 0.0
+        return
+    }
+    size(mut g, mut w, input, cw, ch, dpr)
+    pen_open(mut g.p, mut d, cw.to_f32(), ch.to_f32(), dpr, edge)
+    if g.boot == B_CITY {
+        world_step(mut g.w, mut g.s, mut clay, mut w, mut d, g.next_city)
+        if g.w.ready { g.boot = B_SKY; g.k = 0u32; settle(mut g) }
+        loading(mut g.p, mut d, g.maps, g.next_city, g.w.share * 0.96, g.t, g.next_rain, input[8] > 0.5)
+        present(mut g, mut w, mut d, true)
+        return
+    }
+    if g.boot == B_SKY {
+        bake_sky(mut g.r, mut w, mut d, g.k)
+        g.k += 1u32
+        loading(mut g.p, mut d, g.maps, g.next_city, 0.96 + 0.04 * g.k.to_f32() / SKY_STEPS.to_f32(), g.t, g.next_rain, input[8] > 0.5)
+        present(mut g, mut w, mut d, true)
+        if g.k == SKY_STEPS { g.boot = B_RUN; arrive(mut g) }
+        return
+    }
+    // Slowly to black, then on to whatever comes next.
+    if g.going {
+        g.fade = max(g.fade - dt * 4.0, 0.0)
+        if g.fade <= 0.0 {
+            g.going = false
+            if g.next_city != g.city || g.next_rain != g.rain {
+                if g.next_city != g.city { world_open(mut g.w, mut g.s); g.boot = B_CITY } else { g.boot = B_SKY; settle(mut g) }
+                g.k = 0u32
+                g.t = 0.0
+                present(mut g, mut w, mut d, true)
+                return
+            }
+            arrive(mut g)
+        }
+    } else { g.fade = min(g.fade + dt * 1.6, 1.0) }
+    if g.resky > 0u32 {
+        bake_sky(mut g.r, mut w, mut d, g.resky - 1u32)
+        g.resky = if g.resky >= SKY_STEPS { 0u32 } else { g.resky + 1u32 }
+    }
+    ui_open(mut g.u, g.p, input, edge)
+    play(mut g, input, mut w, mut d, dt, edge, dpr)
+    if g.named != g.city { g.named = g.city; c_title(mut w, match g.city { 0u32 => "Slime Grand Prix - Singapore", 1u32 => "Slime Grand Prix - London", 2u32 => "Slime Grand Prix - Istanbul", 3u32 => "Slime Grand Prix - Monaco", _ => "Slime Grand Prix - Edinburgh" }) }
+}
+@no_alloc
+fn present(mut g: Game, mut w: [u32], mut d: [u32], alone: bool) {
+    pen_close(g.p, mut w)
+    let n = g.p.n
+    draw_shapes(mut g.r, mut w, mut d, n, alone)
+}
+
+/// Light and measures of the city that now stands.
+@no_alloc
+fn settle(mut g: Game) {
+    g.r.cell = LAMP_CELL
+    g.r.gx = g.w.t.mx - 1152.0
+    g.r.gz = g.w.t.mz - 1152.0
+    g.r.half = g.w.t.half
+    g.r.lap = g.w.t.len
+    g.r.mood = mood_of(g.next_city)
+    if g.next_rain { g.r.mood = rainy(g.r.mood) }
+    g.r.fresh = true
+}
+/// The same city under heavy rain.
+@no_alloc
+fn rainy(m0: Mood) -> Mood {
+    let mut m = m0
+    let day = 1.0 - m.night
+    m.sunc = m.sunc * lerpf(1.0, 0.10, day)
+    m.soft = 0.06
+    m.cover = if day > 0.5 { 0.97 } else { 0.9 }
+    m.stars = 0.0
+    m.fog = if day > 0.5 { vec3(0.40, 0.44, 0.48) } else { m.fog * 1.5 }
+    m.fogs = m.fog * 1.1
+    m.dense = max(m.dense * 2.2, 0.0016)
+    m.wet = 1.0
+    m.pools = 0.85
+    m.rain = 1.0
+    m.wind = 0.9
+    m.cool = vec3(0.97, 1.0, 1.04)
+    m.warm = vec3(1.0, 1.0, 0.99)
+    m
+}
+/// Leave for a city, a kind of race and a screen.
+@no_alloc
+fn go(mut g: Game, city: u32, rain: bool, mode: u32, screen: u32) {
+    g.next_city = city
+    g.next_rain = rain
+    g.next_mode = mode
+    g.next_screen = screen
+    g.going = true
+}
+/// The city stands: put the cars in it.
+@no_alloc
+fn arrive(mut g: Game) {
+    g.city = g.next_city
+    g.rain = g.next_rain
+    g.mode = g.next_mode
+    g.seed = g.seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+    let wet = if g.rain { 0.9 } else { 0.0 }
+    open(mut g.q, g.w.t, Rules { mode: g.mode, laps: g.o.laps, team: g.o.team, grid: g.o.grid, level: g.o.rivals, wet: wet, seed: g.seed >> 3u32 })
+    fx_reset(mut g.f)
+    show_reset(mut g.v)
+    cam_reset(mut g.c)
+    hud_reset(mut g.h)
+    g.r.fresh = true
+    g.steer = 0.0
+    g.scored = false
+    g.over = 0.0
+    g.blast = 0.0
+    g.fade = 0.0
+    g.view = g.o.view
+    enter(mut g, g.next_screen)
+    if g.q.me < CARS { aids(mut g) }
+}
+@no_alloc
+fn aids(mut g: Game) {
+    let me = g.q.me
+    g.q.r[me].car.help = g.o.help.to_f32() * 0.5
+    g.q.r[me].car.abs = if g.o.abs { 1.0 } else { 0.0 }
+    g.q.r[me].car.tc = if g.o.tc { 1.0 } else { 0.0 }
+    g.q.r[me].car.lean = if g.o.lean { 1.0 } else { 0.0 }
+    g.q.r[me].car.auto = g.o.auto
+}
+@no_alloc
+fn enter(mut g: Game, screen: u32) {
+    let was = g.screen
+    g.screen = screen
+    g.on = 0.0
+    let at_ = match screen { 1u32 => (match was { 3u32 => 1u32, 4u32 => 2u32, 5u32 => 3u32, 6u32 => 4u32, _ => 0u32 }), 2u32 => 5u32, 4u32 => 2u32, _ => 0u32 }
+    let t = g.u.t
+    g.u.enter(at_)
+    // The letters stay when the menu opens under them.
+    if screen == S_MAIN { g.u.t = if was == S_TITLE { max(t, 2.2) } else { 1.6 } }
+    if screen == S_GARAGE { set_down(mut g.parked, g.w.t, -30.0, 0.0, 0.0); cam_cut(mut g.c); g.r.fresh = true; show_reset(mut g.v) }
+    if was == S_GARAGE { g.c.shot_t = 99.0; g.r.fresh = true; show_reset(mut g.v) }
+}
+
+/// Keep up with the screen: fewer pixels first, then simpler pictures.
+@no_alloc
+fn size(mut g: Game, mut w: [u32], input: [f32], cw: u32, ch: u32, dpr: f32) {
+    let dt = input[0]
+    let want = if g.o.level < 4u32 { g.o.level } else { g.level }
+    if want != g.level { g.level = want; quality(mut g.r, mut w, want); g.resky = 1u32 }
+    if g.boot == B_RUN && g.o.level == 4u32 && g.on > 1.0 && dt > 0.001 {
+        let busy = max(dt * 1000.0, 1.0)
+        g.load = damp(g.load, busy, 1.2, dt)
+        g.calm += dt
+        if g.calm > 2.5 {
+            if g.load > 21.0 && g.scale > 0.56 { g.scale = max(g.scale - (if g.load > 32.0 { 0.2 } else { 0.1 }), 0.55); g.calm = 0.0 }
+            else if g.load > 24.0 && g.scale <= 0.56 && g.level > 0u32 && g.drops < 2u32 { g.drops += 1u32; g.level -= 1u32; quality(mut g.r, mut w, g.level); g.resky = 1u32; g.calm = 0.0 }
+            else if g.load < 17.6 && input[11] < 9.0 && input[11] > 0.0 && g.scale < 1.0 && g.calm > 6.0 { g.scale = min(g.scale + 0.1, 1.0); g.calm = 0.0 }
+        }
+    }
+    // Never more than about four million pixels.
+    let all = cw.to_f32() * ch.to_f32()
+    let most = match g.level { 0u32 => 1300000.0, 1u32 => 2300000.0, 2u32 => 3700000.0, _ => 8400000.0 }
+    let k = min(g.scale, (most / all).sqrt())
+    let rw = max(fu(cw.to_f32() * k) / 2u32 * 2u32, 64u32)
+    let rh = max(fu(ch.to_f32() * k) / 2u32 * 2u32, 64u32)
+    resize(mut g.r, mut w, cw, ch, rw, rh)
+}
+
+/// Was this gamepad button pressed just now?
+@no_alloc
+fn tap(mut g: Game, input: [f32], b: u32) -> bool {
+    let now = input[24u32 + b] > 0.5
+    let was = g.pads[b]
+    g.pads[b] = now
+    now && !was
+}
+
+// ---------------------------------------------------------------- playing
+
+@no_alloc
+fn play(mut g: Game, input: [f32], mut w: [u32], mut d: [u32], dt: f32, edge: vec4, dpr: f32) {
+    g.on += dt
+    let driving = g.screen == S_DRIVE || g.screen == S_GRID
+    let sim = if g.screen == S_PAUSE || g.from == S_PAUSE && g.screen == S_SET { 0.0 } else { dt }
+    let me = g.q.me
+    let touch = input[8] > 0.5
+    let mut hands = hands_off()
+    let mut look = 0.0
+    let mut back = false
+    if driving { hands = drive_input(mut g, input, dt, edge, dpr) }
+    if g.screen == S_DRIVE {
+        look = if input[22].abs() > 0.15 { input[22] } else { 0.0 }
+        back = input[117] > 0.5 || input[35] > 0.5
+        if input[175] > 0.5 || tap(mut g, input, 3u32) { g.view = (g.view + 1u32) % VIEWS; g.o.view = g.view; g.o.dirty = true; g.r.fresh = true }
+        if input[186] > 0.5 { g.o.line = 1u32 - min(g.o.line, 1u32); g.o.dirty = true }
+        if input[178] > 0.5 || tap(mut g, input, 8u32) { put_back(mut g.q, g.w.t, me); g.r.fresh = true; cam_cut(mut g.c); show_reset(mut g.v) }
+        let far_corner = touch && g.u.press && g.u.x < 90.0 && g.u.y < 90.0
+        if input[170] > 0.5 || input[179] > 0.5 || tap(mut g, input, 9u32) || input[13] > 0.5 || far_corner { enter(mut g, S_PAUSE); g.u.back = false }
+    }
+    if g.screen != S_PAUSE && sim > 0.0 { tick(mut g.q, g.w.t, hands, sim) }
+
+    // ---- the camera
+    match g.screen {
+        5u32 => {
+            if input[17] > 0.5 && input[48] > 0.5 { g.spin_x = (input[49] - g.hold_x) * 0.008 } else { g.spin_x *= 0.9 }
+            g.hold_x = input[49]
+            cam_room(mut g.c, g.parked.p, g.spin_x, 0.25, dt)
+        }
+        7u32 => {
+            let more = cam_grid(mut g.c, g.w.t, g.q, g.on)
+            if g.on < 0.02 || (g.on > 3.6 && g.on - dt <= 3.6) || (g.on > 7.0 && g.on - dt <= 7.0) { g.r.fresh = true }
+            if g.mode == TIME_TRIAL || !more || g.on > 0.6 && (g.u.ok || g.u.press) { if g.mode == GRAND_PRIX { begin_lights(mut g.q) }; enter(mut g, S_DRIVE); cam_cut(mut g.c); g.r.fresh = true }
+        }
+        8u32 => {
+            let v = g.view
+            if g.q.r[me].done { cam_show(mut g.c, g.w.t, g.q, dt) } else { cam_drive(mut g.c, g.w.t, g.q.r[me].car, g.q.rest, v, look, back, dt) }
+        }
+        9u32 => { }
+        _ => { if sim > 0.0 { let shot = g.c.shot_t; cam_show(mut g.c, g.w.t, g.q, dt); if g.c.shot_t < shot { g.r.fresh = true } } }
+    }
+    effects(mut g, mut w, sim)
+
+    // ---- the flag
+    if g.screen == S_DRIVE && g.q.r[me].done {
+        g.over += dt
+        if g.over < 0.02 + dt { g.c.who = me; g.c.shot = 1u32; g.c.shot_t = 0.0; g.r.fresh = true }
+        if g.over > 5.0 { enter(mut g, S_RESULT) }
+    }
+    if me < CARS && g.q.r[me].best > 0.0 && (g.o.best[g.city] == 0.0 || g.q.r[me].best < g.o.best[g.city]) && !g.rain { g.o.best[g.city] = g.q.r[me].best; g.o.dirty = true }
+
+    scene(mut g, mut w, mut d, dt, sim)
+
+    // ---- flat things on top
+    g.p.show = 1.0
+    if g.screen == S_DRIVE && !g.q.r[me].done {
+        hud_draw(mut g.h, mut g.p, mut d, g.w.t, g.maps, g.q, touch, dt, g.o.kmh)
+        if touch { hud_touch(mut g.p, mut d, g.steer, hands.gas, hands.brake, g.q.r[me].car.boost, false) }
+    } else if g.screen == S_GRID { greet(mut g, mut d) }
+    else { menus(mut g, mut d) }
+    present(mut g, mut w, mut d, false)
+}
+/// Name of the place while the camera walks along the grid.
+@no_alloc
+fn greet(mut g: Game, mut d: [u32]) {
+    let a = sat(g.on * 2.0) * sat((10.4 - g.on) * 2.0)
+    let y = g.p.h - 190.0
+    let x = 70.0
+    g.p.wide(mut d, -100.0, y - 26.0, 900.0, 136.0, 0.0, vec4(0.01, 0.016, 0.02, 0.85 * a), vec4(0.01, 0.016, 0.02, 0.0))
+    g.p.slant(mut d, x, y - 4.0, 8.0, 92.0, 0.2, v4(LIME, a), v4(LIME, a))
+    g.p.word(mut d, city_name(g.city), x + 38.0, y, 54.0, WHITE, a, LEFT, 0.08, 0.14, 0.08)
+    g.p.word(mut d, circuit_name(g.city), x + 40.0, y + 68.0, 17.0, LIME, a, LEFT, 0.02, 0.0, 0.14)
+}
+
+@no_alloc
+fn menus(mut g: Game, mut d: [u32]) {
+    let mut out = DO_NOTHING
+    let s = g.screen
+    match s {
+        0u32 => { out = title(mut g.u, mut g.p, mut d, g.maps, true) }
+        1u32 => { out = title(mut g.u, mut g.p, mut d, g.maps, false) }
+        2u32 => { out = circuit(mut g.u, mut g.p, mut d, g.maps, mut g.o, false) }
+        3u32 => { out = season(mut g.u, mut g.p, mut d, g.maps, mut g.o) }
+        4u32 => { out = circuit(mut g.u, mut g.p, mut d, g.maps, mut g.o, true) }
+        5u32 => { out = garage(mut g.u, mut g.p, mut d, mut g.o) }
+        6u32 => { out = settings(mut g.u, mut g.p, mut d, mut g.o, false) }
+        9u32 => { out = paused(mut g.u, mut g.p, mut d, g.city) }
+        10u32 => { out = result(mut g.u, mut g.p, mut d, g.q, g.city, g.season, false) }
+        _ => { }
+    }
+    if g.going { return }
+    match out {
+        1u32 => { enter(mut g, S_MAIN) }
+        2u32 => { enter(mut g, S_CIRCUIT) }
+        3u32 => { enter(mut g, S_SEASON) }
+        4u32 => { enter(mut g, S_TRIAL) }
+        5u32 => { enter(mut g, S_GARAGE) }
+        6u32 => { g.from = s; enter(mut g, S_SET) }
+        7u32 => { g.season = false; let c = g.o.city; let r = g.o.weather == 1u32; go(mut g, c, r, GRAND_PRIX, S_GRID) }
+        8u32 => { g.season = false; let c = g.o.city; let r = g.o.weather == 1u32; go(mut g, c, r, TIME_TRIAL, S_GRID) }
+        9u32 => { g.season = true; let c = min(g.o.round, 4u32); go(mut g, c, false, GRAND_PRIX, S_GRID) }
+        10u32 => {
+            if s == S_SET && g.from == S_PAUSE { g.from = 0u32; aids(mut g); g.view = g.o.view; enter(mut g, S_PAUSE) } else { enter(mut g, S_MAIN) }
+        }
+        11u32 => { enter(mut g, S_DRIVE) }
+        12u32 => { let c = g.city; let r = g.rain; let m = g.mode; go(mut g, c, r, m, S_GRID) }
+        13u32 => { if s == S_RESULT && g.season { score(mut g) }; let c = g.city; let r = g.rain; let to = if g.season { S_SEASON } else { S_MAIN }; g.season = false; go(mut g, c, r, PARADE, to) }
+        15u32 => { score(mut g); let c = g.city; let r = g.rain; go(mut g, c, r, PARADE, S_SEASON) }
+        _ => { }
+    }
+}
+/// Points of a season's race, given once.
+@no_alloc
+fn score(mut g: Game) {
+    if g.scored || !g.o.season { return }
+    g.scored = true
+    for k in 0u32..g.q.n { let who = g.q.r[g.q.order[k]].who; g.o.pts[who] += points(k) }
+    if g.o.round < 5u32 { g.o.wins[g.o.round] = g.q.r[g.q.order[0]].who }
+    g.o.round += 1u32
+    g.o.dirty = true
+}
+
+/// Keys, fingers or pad to wheel and pedals.
+@no_alloc
+fn drive_input(mut g: Game, i: [f32], dt: f32, edge: vec4, dpr: f32) -> Drive {
+    let mut h = hands_off()
+    let me = g.q.me
+    let v = g.q.r[me].car.speed
+    let left = i[96] > 0.5 || i[100] > 0.5
+    let right = i[97] > 0.5 || i[101] > 0.5
+    let mut want = (if right { 1.0 } else { 0.0 }) - (if left { 1.0 } else { 0.0 })
+    let mut rate = if want == 0.0 { 7.5 } else if signf(want) != signf(g.steer) && g.steer.abs() > 0.05 { 11.0 } else { lerpf(5.2, 3.4, sat(v / 80.0)) }
+    h.gas = if i[98] > 0.5 || i[102] > 0.5 { 1.0 } else { 0.0 }
+    h.brake = if i[99] > 0.5 || i[103] > 0.5 { 1.0 } else { 0.0 }
+    h.boost = i[104] > 0.5
+    h.slim = i[107] > 0.5 || i[108] > 0.5
+    h.up = i[176] > 0.5
+    h.down = i[177] > 0.5
+    if i[18] > 0.5 {
+        let x = i[20]
+        let s = sat((x.abs() - 0.06) / 0.94)
+        if s > 0.0 { want = signf(x) * lerpf(s, s * s, 0.45); rate = 14.0 }
+        h.gas = max(h.gas, i[31])
+        h.brake = max(h.brake, i[30])
+        h.boost = h.boost || i[24] > 0.5
+        h.slim = h.slim || i[26] > 0.5
+        if tap(mut g, i, 5u32) { h.up = true }
+        if tap(mut g, i, 4u32) { h.down = true }
+    }
+    if i[8] > 0.5 {
+        // A thumb on the left steers; the right one has the pedals.
+        let mut seen = false
+        for k in 0u32..8u32 {
+            let b = 48u32 + k * 4u32
+            if i[b] < 0.5 { continue }
+            let x = (i[b + 1u32] - edge.x) * dpr / g.p.k
+            let y = (i[b + 2u32] - edge.y) * dpr / g.p.k
+            let id = fu(i[b])
+            if x < g.p.w * 0.45 && y > 100.0 {
+                if fu(i[b + 3u32]) % 2u32 == 1u32 { g.hold = id; g.hold_x = clamp(x, 100.0, 260.0) }
+                if g.hold == id { want = clamp((x - g.hold_x) / 78.0, -1.0, 1.0); rate = 18.0; seen = true }
+            } else if x > g.p.w - 145.0 && y > g.p.h * 0.4 { h.gas = 1.0 }
+            else if x > g.p.w - 270.0 && y > g.p.h - 142.0 { h.brake = 1.0 }
+            else if x > g.p.w - 270.0 && y > g.p.h - 230.0 { h.boost = true; h.gas = 1.0 }
+        }
+        if !seen { g.hold = 98u32 }
+    }
+    g.steer = toward(g.steer, want, rate * dt)
+    h.steer = g.steer
+    if g.o.wings && h.brake < 0.05 { let c = g.q.r[me].car.at.s; h.slim = h.slim || h.gas > 0.6 && straight(g.w.t, c, v) }
+    h
+}
+
+/// Smoke, sparks, rubber and shaking hands.
+@no_alloc
+fn effects(mut g: Game, mut w: [u32], dt: f32) {
+    if dt <= 0.0 { return }
+    let damp_ = max(g.q.wet, g.r.mood.wet * 0.55)
+    let eye = g.c.eye.p
+    for i in 0u32..g.q.n {
+        let blow = g.q.r[i].blow
+        fx_car(mut g.f, g.q.r[i].car, i, blow, g.q.r[i].blow_x, damp_, eye, dt)
+        if i == g.q.me && blow > 1.0 { c_rumble(mut w, sat(blow * 0.10), sat(blow * 0.16), 160u32) }
+        g.q.r[i].blow = 0.0
+    }
+    if g.q.me < CARS && g.screen == S_DRIVE && wrap(g.t * 12.0, 1.0) < dt * 12.0 {
+        let c = g.q.r[g.q.me].car.rumble
+        if c > 0.2 { c_rumble(mut w, c * 0.25, c * 0.5, 90u32) }
+    }
+    // Shells over the line for a podium.
+    if g.q.me < CARS && g.q.r[g.q.me].done && g.q.r[g.q.me].place < 3u32 && g.over < 40.0 {
+        if g.screen == S_RESULT { g.over += dt }
+        g.blast -= dt
+        if g.blast <= 0.0 {
+            g.seed = g.seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+            let a = (g.seed >> 8u32 & 255u32).to_f32() / 255.0
+            let b = (g.seed >> 16u32 & 255u32).to_f32() / 255.0
+            g.blast = 0.25 + a * 0.5
+            let ax = g.c.eye.ax
+            let far = vec3(ax.f.x, 0.0, ax.f.z)
+            firework(mut g.f, eye + far * (90.0 + 70.0 * b) + ax.r * ((a - 0.5) * 130.0) + vec3(0.0, 34.0 + 30.0 * b, 0.0))
+        }
+    }
+    fx_step(mut g.f, dt)
+}
+
+/// Everything that moves, then the picture.
+@no_alloc
+fn scene(mut g: Game, mut w: [u32], mut d: [u32], dt: f32, sim: f32) {
+    let zero = dyn_take(mut d, INST_WORDS, 4u32)
+    let one = vec4(1.0, 1.0, 1.0, 0.0)
+    let o = vec3(0.0, 0.0, 0.0)
+    put_inst(mut d, zero, o, axes_id(), 1.0, o, axes_id(), one, one, one)
+    c_upload(mut w, B_INST, 0u32, SRC_DYN, zero, INST_WORDS)
+    g.m.n = 0u32
+    show_open(mut g.v, mut d)
+    let eye = g.c.eye.p
+    let zoom = g.c.eye.tan / 0.5
+    let step = max(sim, 0.0001)
+    let mut own = eye
+    if g.screen == S_GARAGE {
+        show_car(mut g.v, mut g.m, mut d, g.parked, 0.0, step, g.o.team, driver_number(g.o.team * 2u32), eye, zoom, g.t, false)
+        own = g.parked.p + vec3(0.0, 0.6, 0.0)
+    } else {
+        for i in 0u32..g.q.n {
+            let me = i == g.q.me
+            show_car(mut g.v, mut g.m, mut d, g.q.r[i].car, g.q.rest, step, g.q.r[i].team, driver_number(g.q.r[i].who), eye, zoom, g.t, false)
+            if me || g.q.me >= CARS && i == g.c.who { own = g.q.r[i].car.p + vec3(0.0, 0.7, 0.0) }
+        }
+        show_lamps(mut g.v, mut g.m, mut d, g.w.t, if g.q.phase == LIGHTS { g.q.lamps } else { 0u32 })
+    }
+    show_close(mut g.v, mut w)
+    let mut glow = [vec4(0.0, 0.0, 0.0, 0.0); 8]
+    let mut tint = [vec4(0.0, 0.0, 0.0, 0.0); 8]
+    let hint = if g.screen == S_DRIVE && g.o.line > 0u32 && !g.q.r[min(g.q.me, 19u32)].done { 1.0 } else { 0.0 }
+    let mut n = fx_send(mut g.f, mut w, mut d, g.c.eye, g.w.t, g.q, hint, glow[..], tint[..], 0u32)
+    n.rain = if g.rain { 9000u32 } else { 0u32 }
+    g.r.time = g.t
+    g.r.lapse = dt
+    g.r.fade = g.fade
+    g.r.blur = if g.screen == S_GRID { 0.15 } else { 0.55 }
+    g.r.vignette = 0.6
+    draw(mut g.r, mut w, mut d, g.s, g.m, g.c.eye, n, own)
+}
