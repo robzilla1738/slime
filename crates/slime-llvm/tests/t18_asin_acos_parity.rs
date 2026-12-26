@@ -1,0 +1,303 @@
+//! T18 VM + LLVM (`-O0`, `-O3`, freestanding `wasm32`) bit-exact parity for
+//! `MirIntrinsic::{FAsinF32, FAcosF32, FAsinF64, FAcosF64}`, `@fast_math` native
+//! `llvm.{asin,acos}.*` emission, and zero-byte unused invariant.
+//! (Cranelift JIT parity vs `slime-vm` lives in `slime-cranelift/tests/t18_asin_acos_jit.rs`.)
+
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+use slime_llvm::driver::{compile_native, compile_wasm};
+use slime_llvm::{emit_module, CodegenOptions, OptLevel, Target, TrapMode};
+use slime_mir::{
+    check_no_alloc, verify_module, BuildProfile, Function, MirIntrinsic, Module, Operand, Place,
+    Span, Terminator, Type,
+};
+use slime_vm::{Value, Vm};
+
+fn sp() -> Span {
+    Span::new(0, 0, 1)
+}
+
+struct CleanDir(PathBuf);
+impl Drop for CleanDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp_dir(label: &str) -> CleanDir {
+    let d = env::temp_dir().join(format!(
+        "slime_t18_asin_{label}_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |t| t.as_nanos())
+    ));
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).expect("mkdir");
+    CleanDir(d)
+}
+
+fn add_unary_intr(m: &mut Module, name: &str, ty: Type, intr: MirIntrinsic, fast: bool) -> slime_mir::FuncId {
+    let mut f = Function::new(name, ty.clone(), sp());
+    f.add_param("x", ty, false, sp());
+    f.intrinsic = Some(intr);
+    f.is_fast_math = fast;
+    m.add_function(f)
+}
+
+fn add_pub_wrapper(m: &mut Module, name: &str, ty: Type, target: slime_mir::FuncId, no_alloc: bool) -> slime_mir::FuncId {
+    let mut f = Function::new(name, ty.clone(), sp());
+    f.is_pub = true;
+    f.is_no_alloc = no_alloc;
+    let x = f.add_param("x", ty.clone(), false, sp());
+    let y = f.add_local("y", ty, false, sp());
+    let b0 = f.add_block();
+    let b1 = f.add_block();
+    f.block_mut(b0).set_term(Terminator::Call {
+        callee: Operand::FuncRef(target),
+        args: vec![Operand::copy_local(x)],
+        dst: Some(Place::local(y)),
+        next: b1,
+        span: sp(),
+    });
+    f.block_mut(b1).set_term(Terminator::Return { value: Operand::copy_local(y), span: sp() });
+    m.add_function(f)
+}
+
+#[test]
+fn t18_asin_acos_four_backend_bit_exact_and_fast_math_and_zero_bytes() {
+    let mut m = Module::new("t18_asin_acos");
+    let i_asinf = add_unary_intr(&mut m, "i_asinf", Type::F32, MirIntrinsic::FAsinF32, false);
+    let i_acosf = add_unary_intr(&mut m, "i_acosf", Type::F32, MirIntrinsic::FAcosF32, false);
+    let i_asin = add_unary_intr(&mut m, "i_asin", Type::F64, MirIntrinsic::FAsinF64, false);
+    let i_acos = add_unary_intr(&mut m, "i_acos", Type::F64, MirIntrinsic::FAcosF64, false);
+
+    let w_asinf = add_pub_wrapper(&mut m, "slime_asinf", Type::F32, i_asinf, true);
+    let w_acosf = add_pub_wrapper(&mut m, "slime_acosf", Type::F32, i_acosf, true);
+    let w_asin = add_pub_wrapper(&mut m, "slime_asin", Type::F64, i_asin, true);
+    let w_acos = add_pub_wrapper(&mut m, "slime_acos", Type::F64, i_acos, true);
+    m.entry_points = vec![w_asinf, w_acosf, w_asin, w_acos];
+
+    verify_module(&m).expect("verify module");
+    check_no_alloc(&m).expect("asin/acos must be allowed in @no_alloc");
+
+    let f32_inputs: &[f32] = &[
+        0.0, -0.0, 0.25, -0.25, 0.5, -0.5, 0.70710677, -0.70710677,
+        0.99999994, -0.99999994, 1.0, -1.0, 1e-38, -1e-38,
+        1.5, -1.5, f32::INFINITY, f32::NEG_INFINITY, f32::NAN,
+    ];
+    let f64_inputs: &[f64] = &[
+        0.0, -0.0, 0.25, -0.25, 0.5, -0.5, std::f64::consts::FRAC_1_SQRT_2, -std::f64::consts::FRAC_1_SQRT_2,
+        0.9999999999999999, -0.9999999999999999, 1.0, -1.0, 1e-300, -1e-300,
+        1.5, -1.5, f64::INFINITY, f64::NEG_INFINITY, f64::NAN,
+    ];
+
+    // 1. VM reference (Cranelift JIT parity checked in slime-cranelift/tests/t18_asin_acos_jit.rs).
+    let mut vm = Vm::new(&m);
+
+    let mut want_asinf = Vec::new();
+    let mut want_acosf = Vec::new();
+    for &x in f32_inputs {
+        let Value::F32(vs) = vm.call_by_name("slime_asinf", vec![Value::F32(x)]).expect("vm asinf") else { panic!() };
+        want_asinf.push(vs.to_bits());
+
+        let Value::F32(vc) = vm.call_by_name("slime_acosf", vec![Value::F32(x)]).expect("vm acosf") else { panic!() };
+        want_acosf.push(vc.to_bits());
+    }
+
+    let mut want_asin = Vec::new();
+    let mut want_acos = Vec::new();
+    for &x in f64_inputs {
+        let Value::F64(vs) = vm.call_by_name("slime_asin", vec![Value::F64(x)]).expect("vm asin") else { panic!() };
+        want_asin.push(vs.to_bits());
+
+        let Value::F64(vc) = vm.call_by_name("slime_acos", vec![Value::F64(x)]).expect("vm acos") else { panic!() };
+        want_acos.push(vc.to_bits());
+    }
+
+    // 2. Native LLVM -O0 and -O3 (__slime_cr_asin[f] / __slime_cr_acos[f]).
+    let dir = temp_dir("parity");
+    let f32_hex: Vec<String> = f32_inputs.iter().map(|v| format!("0x{:08x}u", v.to_bits())).collect();
+    let f64_hex: Vec<String> = f64_inputs.iter().map(|v| format!("0x{:016x}ULL", v.to_bits())).collect();
+    let want_asinf_hex: Vec<String> = want_asinf.iter().map(|b| format!("0x{b:08x}u")).collect();
+    let want_acosf_hex: Vec<String> = want_acosf.iter().map(|b| format!("0x{b:08x}u")).collect();
+    let want_asin_hex: Vec<String> = want_asin.iter().map(|b| format!("0x{b:016x}ULL")).collect();
+    let want_acos_hex: Vec<String> = want_acos.iter().map(|b| format!("0x{b:016x}ULL")).collect();
+
+    let harness = format!(
+        r#"
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+extern float slime_asinf(float);
+extern float slime_acosf(float);
+extern double slime_asin(double);
+extern double slime_acos(double);
+static int eq_f32(float a, uint32_t want) {{
+    uint32_t got; float wf; memcpy(&got, &a, 4); memcpy(&wf, &want, 4);
+    if (isnan(a) && isnan(wf)) return 1;
+    return got == want;
+}}
+static int eq_f64(double a, uint64_t want) {{
+    uint64_t got; double wd; memcpy(&got, &a, 8); memcpy(&wd, &want, 8);
+    if (isnan(a) && isnan(wd)) return 1;
+    return got == want;
+}}
+int main(void) {{
+    uint32_t x32[] = {{ {x32} }};
+    uint32_t was[] = {{ {was} }};
+    uint32_t wac[] = {{ {wac} }};
+    for (int i = 0; i < {n32}; i++) {{
+        float x; memcpy(&x, &x32[i], 4);
+        if (!eq_f32(slime_asinf(x), was[i])) {{ fprintf(stderr, "asinf[%d]\n", i); return 1; }}
+        if (!eq_f32(slime_acosf(x), wac[i])) {{ fprintf(stderr, "acosf[%d]\n", i); return 2; }}
+    }}
+    uint64_t x64[] = {{ {x64} }};
+    uint64_t wd_as[] = {{ {wd_as} }};
+    uint64_t wd_ac[] = {{ {wd_ac} }};
+    for (int i = 0; i < {n64}; i++) {{
+        double x; memcpy(&x, &x64[i], 8);
+        if (!eq_f64(slime_asin(x), wd_as[i])) {{ fprintf(stderr, "asin[%d]\n", i); return 3; }}
+        if (!eq_f64(slime_acos(x), wd_ac[i])) {{ fprintf(stderr, "acos[%d]\n", i); return 4; }}
+    }}
+    return 0;
+}}
+"#,
+        x32 = f32_hex.join(","),
+        was = want_asinf_hex.join(","),
+        wac = want_acosf_hex.join(","),
+        n32 = f32_inputs.len(),
+        x64 = f64_hex.join(","),
+        wd_as = want_asin_hex.join(","),
+        wd_ac = want_acos_hex.join(","),
+        n64 = f64_inputs.len(),
+    );
+
+    for (label, opt) in [("o0", OptLevel::O0), ("o3", OptLevel::O3)] {
+        let opts = CodegenOptions {
+            target: Target::Native,
+            opt_level: opt,
+            trap_mode: TrapMode::TrapCode,
+            ..CodegenOptions::default()
+        };
+        let em = emit_module(&m, &opts).expect("emit native");
+        assert!(em.llvm_ir.contains("call float @__slime_cr_asinf("));
+        assert!(em.llvm_ir.contains("call float @__slime_cr_acosf("));
+        assert!(em.llvm_ir.contains("call double @__slime_cr_asin("));
+        assert!(em.llvm_ir.contains("call double @__slime_cr_acos("));
+        assert!(!em.llvm_ir.contains("@llvm.asin."));
+        assert!(!em.llvm_ir.contains("@llvm.acos."));
+        let bin = dir.0.join(format!("bin_{label}"));
+        compile_native(&em.llvm_ir, &bin, &opts, Some(&harness)).expect("compile native");
+        let run = Command::new(&bin).output().expect("run native");
+        assert!(run.status.success(), "native {label} failed: {}", String::from_utf8_lossy(&run.stderr));
+    }
+
+    // 3. Freestanding wasm32 executed via Node.
+    let w_opts = CodegenOptions {
+        target: Target::Wasm32,
+        opt_level: OptLevel::O2,
+        trap_mode: TrapMode::TrapCode,
+        wasm_exports: vec!["slime_asinf".into(), "slime_acosf".into(), "slime_asin".into(), "slime_acos".into()],
+        ..CodegenOptions::default()
+    };
+    let w_em = emit_module(&m, &w_opts).expect("emit wasm32");
+    let w_path = dir.0.join("asin_acos.wasm");
+    compile_wasm(&w_em.llvm_ir, &w_path, &w_opts).expect("compile wasm32");
+    let f32_u: Vec<String> = f32_inputs.iter().map(|v| v.to_bits().to_string()).collect();
+    let f64_u: Vec<String> = f64_inputs.iter().map(|v| format!("{}n", v.to_bits())).collect();
+    let was_u: Vec<String> = want_asinf.iter().map(|b| b.to_string()).collect();
+    let wac_u: Vec<String> = want_acosf.iter().map(|b| b.to_string()).collect();
+    let wd_as_u: Vec<String> = want_asin.iter().map(|b| format!("{b}n")).collect();
+    let wd_ac_u: Vec<String> = want_acos.iter().map(|b| format!("{b}n")).collect();
+    let js = format!(
+        r#"
+const fs = require("fs");
+const ab = new ArrayBuffer(8);
+const dv = new DataView(ab);
+const f32Bits = (v) => {{ dv.setFloat32(0, v, true); return dv.getUint32(0, true); }};
+const u32ToF32 = (b) => {{ dv.setUint32(0, b, true); return dv.getFloat32(0, true); }};
+const f64Bits = (v) => {{ dv.setFloat64(0, v, true); return dv.getBigUint64(0, true); }};
+const u64ToF64 = (b) => {{ dv.setBigUint64(0, b, true); return dv.getFloat64(0, true); }};
+WebAssembly.instantiate(fs.readFileSync({w_path:?}), {{}}).then(({{ instance }}) => {{
+  const ex = instance.exports;
+  const x32 = [{x32}]; const was = [{was}]; const wac = [{wac}];
+  for (let i = 0; i < x32.length; i++) {{
+    const x = u32ToF32(x32[i]);
+    const g1 = ex.slime_asinf(x), g2 = ex.slime_acosf(x);
+    if (!(Number.isNaN(g1) && Number.isNaN(u32ToF32(was[i]))) && f32Bits(g1) !== was[i]) process.exit(1);
+    if (!(Number.isNaN(g2) && Number.isNaN(u32ToF32(wac[i]))) && f32Bits(g2) !== wac[i]) process.exit(2);
+  }}
+  const x64 = [{x64}]; const wd_as = [{wd_as}]; const wd_ac = [{wd_ac}];
+  for (let i = 0; i < x64.length; i++) {{
+    const x = u64ToF64(x64[i]);
+    const g1 = ex.slime_asin(x), g2 = ex.slime_acos(x);
+    if (!(Number.isNaN(g1) && Number.isNaN(u64ToF64(wd_as[i]))) && f64Bits(g1) !== wd_as[i]) process.exit(3);
+    if (!(Number.isNaN(g2) && Number.isNaN(u64ToF64(wd_ac[i]))) && f64Bits(g2) !== wd_ac[i]) process.exit(4);
+  }}
+}});
+"#,
+        w_path = w_path.display().to_string(),
+        x32 = f32_u.join(","),
+        was = was_u.join(","),
+        wac = wac_u.join(","),
+        x64 = f64_u.join(","),
+        wd_as = wd_as_u.join(","),
+        wd_ac = wd_ac_u.join(","),
+    );
+    let node = Command::new("node").args(["-e", &js]).output().expect("node");
+    assert!(node.status.success(), "node wasm failed (code {:?}): {}", node.status.code(), String::from_utf8_lossy(&node.stderr));
+
+    // 4. @fast_math emits `call fast ... @llvm.{asin,acos}.{f32,f64}` on native (not wasm32).
+    let mut fm = Module::new("t18_fast_math");
+    let f_asinf = add_unary_intr(&mut fm, "f_asinf", Type::F32, MirIntrinsic::FAsinF32, true);
+    let f_acosf = add_unary_intr(&mut fm, "f_acosf", Type::F32, MirIntrinsic::FAcosF32, true);
+    let f_asin = add_unary_intr(&mut fm, "f_asin", Type::F64, MirIntrinsic::FAsinF64, true);
+    let f_acos = add_unary_intr(&mut fm, "f_acos", Type::F64, MirIntrinsic::FAcosF64, true);
+    let pf1 = add_pub_wrapper(&mut fm, "p_asinf", Type::F32, f_asinf, false);
+    let pf2 = add_pub_wrapper(&mut fm, "p_acosf", Type::F32, f_acosf, false);
+    let pf3 = add_pub_wrapper(&mut fm, "p_asin", Type::F64, f_asin, false);
+    let pf4 = add_pub_wrapper(&mut fm, "p_acos", Type::F64, f_acos, false);
+    fm.entry_points = vec![pf1, pf2, pf3, pf4];
+    let fm_nat = emit_module(&fm, &CodegenOptions { target: Target::Native, opt_level: OptLevel::O2, ..CodegenOptions::default() }).expect("emit fast native");
+    for pat in [
+        "call fast float @llvm.asin.f32(float %p0)",
+        "call fast float @llvm.acos.f32(float %p0)",
+        "call fast double @llvm.asin.f64(double %p0)",
+        "call fast double @llvm.acos.f64(double %p0)",
+    ] {
+        assert!(fm_nat.llvm_ir.contains(pat), "missing `{pat}` in fast-math IR");
+    }
+    assert!(!fm_nat.llvm_ir.contains("__slime_cr_asin"));
+    assert!(!fm_nat.llvm_ir.contains("__slime_cr_acos"));
+    let fm_bin = dir.0.join("fast_bin");
+    compile_native(
+        &fm_nat.llvm_ir,
+        &fm_bin,
+        &CodegenOptions { target: Target::Native, opt_level: OptLevel::O2, ..CodegenOptions::default() },
+        Some("extern float p_asinf(float); extern float p_acosf(float); extern double p_asin(double); extern double p_acos(double); int main(void){return (p_asinf(0.0f)==0.0f && p_acosf(1.0f)==0.0f && p_asin(0.0)==0.0 && p_acos(1.0)==0.0)?0:1;}"),
+    )
+    .expect("compile fast native");
+    assert!(Command::new(&fm_bin).output().expect("run fast native").status.success());
+
+    let fm_wasm = emit_module(&fm, &CodegenOptions { target: Target::Wasm32, opt_level: OptLevel::O2, ..CodegenOptions::default() }).expect("emit fast wasm");
+    assert!(!fm_wasm.llvm_ir.contains("@llvm.asin."));
+    assert!(fm_wasm.llvm_ir.contains("@__slime_cr_asinf("));
+
+    // 5. Zero-byte invariant: non-math module emits zero asin/acos symbols.
+    let mut tiny = Module::new("tiny_no_math");
+    let mut tf = Function::new("id", Type::I32, sp());
+    tf.is_pub = true;
+    let x = tf.add_param("x", Type::I32, false, sp());
+    let bb = tf.add_block();
+    tf.block_mut(bb).set_term(slime_mir::Terminator::Return { value: Operand::copy_local(x), span: sp() });
+    tiny.entry_points = vec![tiny.add_function(tf)];
+    let t_ir = emit_module(&tiny, &CodegenOptions { target: Target::Native, opt_level: OptLevel::O2, profile: BuildProfile::Release, ..CodegenOptions::default() }).expect("emit tiny").llvm_ir;
+    for forbidden in ["__slime_cr_asin", "__slime_cr_acos", "@llvm.asin.", "@llvm.acos."] {
+        assert!(!t_ir.contains(forbidden), "unexpected `{forbidden}` in non-math IR");
+    }
+}

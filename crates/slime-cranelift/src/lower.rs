@@ -4189,6 +4189,18 @@ fn compile_intrinsic_stub(
             )?;
             emit_stub_check_status(&mut fb, st);
         }
+        MirIntrinsic::FAsinF32 | MirIntrinsic::FAcosF32 => {
+            let helper = if matches!(intr, MirIntrinsic::FAsinF32) { Helper::F32Asin } else { Helper::F32Acos };
+            let x = fb.ins().load(types::F32, MemFlagsData::new(), args_ptr, 0);
+            let y = call_helper(&mut fb, jit, helper, &[x])?;
+            fb.ins().store(MemFlagsData::new(), y, ret_ptr, 0);
+        }
+        MirIntrinsic::FAsinF64 | MirIntrinsic::FAcosF64 => {
+            let helper = if matches!(intr, MirIntrinsic::FAsinF64) { Helper::F64Asin } else { Helper::F64Acos };
+            let x = fb.ins().load(types::F64, MemFlagsData::new(), args_ptr, 0);
+            let y = call_helper(&mut fb, jit, helper, &[x])?;
+            fb.ins().store(MemFlagsData::new(), y, ret_ptr, 0);
+        }
     }
 
     if verify_memory {
