@@ -91,6 +91,19 @@ pub fn compile_native_with_record(
     harness_c: Option<&str>,
     record_enabled: bool,
 ) -> Result<CompileArtifact, CodegenError> {
+    compile_native_with_links(llvm_ir, out_path, options, harness_c, record_enabled, &[])
+}
+
+/// Like [`compile_native_with_record`], additionally forwarding `-l<lib>` flags for
+/// `extra_link_libs` while reusing the embedded C runtime shims staged from `include_str!`.
+pub fn compile_native_with_links(
+    llvm_ir: &str,
+    out_path: &Path,
+    options: &CodegenOptions,
+    harness_c: Option<&str>,
+    record_enabled: bool,
+    extra_link_libs: &[String],
+) -> Result<CompileArtifact, CodegenError> {
     if options.target != Target::Native {
         return Err(CodegenError::new("compile_native requires Target::Native"));
     }
@@ -239,6 +252,9 @@ pub fn compile_native_with_record(
     cmd.arg("-o").arg(out_path).arg("-lm");
     if uses_tasks {
         cmd.arg("-pthread");
+    }
+    for lib in extra_link_libs {
+        cmd.arg(format!("-l{lib}"));
     }
 
     let output = cmd
