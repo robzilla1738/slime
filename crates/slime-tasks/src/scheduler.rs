@@ -1,7 +1,7 @@
 //! Work-stealing and deterministic pin-free resumable task scheduler with structured scopes.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
@@ -57,7 +57,9 @@ struct PoolShared {
     next_worker: AtomicU64,
     tasks: Mutex<BTreeMap<u64, TaskEntry>>,
     scopes: Mutex<BTreeMap<u64, ScopeState>>,
-    notify_mu: Mutex<u64>,
+    notify_gen: AtomicU64,
+    waiters: AtomicUsize,
+    notify_mu: Mutex<()>,
     notify_cv: Condvar,
     wait_graph: WaitGraph,
     hook: Option<EventHook>,
@@ -74,10 +76,41 @@ impl PoolShared {
         self.wake_all();
     }
 
+    fn push_yielded(&self, id: TaskId, worker_idx: usize) {
+        let qlen = {
+            let mut q = self.queues[worker_idx]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            q.push_back(id);
+            q.len()
+        };
+        // Current worker loops right back to pop locally; only bounce notify_gen
+        // when extra work is stealable and another worker is parked.
+        if qlen > 1 && self.waiters.load(Ordering::Acquire) > 0 {
+            self.wake_all();
+        }
+    }
+
     fn wake_all(&self) {
-        let mut gen = self.notify_mu.lock().unwrap_or_else(|e| e.into_inner());
-        *gen = gen.wrapping_add(1);
-        self.notify_cv.notify_all();
+        self.notify_gen.fetch_add(1, Ordering::SeqCst);
+        if self.waiters.load(Ordering::SeqCst) > 0 {
+            let _guard = self.notify_mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.notify_cv.notify_all();
+        }
+    }
+
+    fn wait_for_wake(&self, seen_gen: u64, respect_shutdown: bool) {
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        let guard = self.notify_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let stopped = respect_shutdown && self.shutdown.load(Ordering::Acquire);
+        if !stopped && self.notify_gen.load(Ordering::SeqCst) == seen_gen {
+            let _ = self
+                .notify_cv
+                .wait_timeout(guard, std::time::Duration::from_millis(2));
+        } else {
+            drop(guard);
+        }
+        self.waiters.fetch_sub(1, Ordering::Release);
     }
 
     fn pop_task(&self, worker_idx: usize) -> Option<TaskId> {
@@ -194,7 +227,7 @@ impl PoolShared {
                     entry.status = TaskStatus::Ready;
                 }
                 drop(tasks);
-                self.push_ready(id, worker_idx);
+                self.push_yielded(id, worker_idx);
             }
             TaskPoll::Pending => {
                 let re_enqueue = {
@@ -326,7 +359,9 @@ impl TaskPool {
             next_worker: AtomicU64::new(0),
             tasks: Mutex::new(BTreeMap::new()),
             scopes: Mutex::new(BTreeMap::new()),
-            notify_mu: Mutex::new(0),
+            notify_gen: AtomicU64::new(0),
+            waiters: AtomicUsize::new(0),
+            notify_mu: Mutex::new(()),
             notify_cv: Condvar::new(),
             wait_graph: WaitGraph::new(),
             hook,
@@ -339,11 +374,11 @@ impl TaskPool {
                 let s = Arc::clone(&shared);
                 workers.push(std::thread::spawn(move || {
                     while !s.shutdown.load(Ordering::Acquire) {
+                        let seen_gen = s.notify_gen.load(Ordering::SeqCst);
                         if let Some(id) = s.pop_task(widx) {
                             let _ = s.run_one(id, widx);
                         } else {
-                            let guard = s.notify_mu.lock().unwrap_or_else(|e| e.into_inner());
-                            let _ = s.notify_cv.wait_timeout(guard, std::time::Duration::from_millis(2));
+                            s.wait_for_wake(seen_gen, true);
                         }
                     }
                 }));
@@ -524,6 +559,7 @@ impl TaskScope {
             }
         } else {
             loop {
+                let seen_gen = self.shared.notify_gen.load(Ordering::SeqCst);
                 let remaining = {
                     let scopes = self.shared.scopes.lock().unwrap_or_else(|e| e.into_inner());
                     scopes.get(&self.id).map_or(0, |s| s.remaining)
@@ -531,11 +567,7 @@ impl TaskScope {
                 if remaining == 0 {
                     break;
                 }
-                let guard = self.shared.notify_mu.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = self
-                    .shared
-                    .notify_cv
-                    .wait_timeout(guard, std::time::Duration::from_millis(2));
+                self.shared.wait_for_wake(seen_gen, false);
             }
         }
 
