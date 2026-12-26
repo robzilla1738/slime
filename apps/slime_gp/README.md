@@ -47,26 +47,8 @@ decide where on it and how fast. **Some**: you steer, and the car stops you from
 asking more than the tyres can give. **Off**: just you and the car. A car that
 is stuck, and still trying, is put back on the track.
 
-| | |
-|---|---|
-| ![London in the rain](media/london.jpg) | ![Monaco](media/monaco.jpg) |
-| ![Singapore at night](media/singapore.jpg) | ![Edinburgh](media/edinburgh.jpg) |
-
-## Build it yourself
-
-The game uses Slime's *stage* target for the browser, which for now lives on a
-branch of the Slime repository:
-
-```bash
-git clone --branch claude/eloquent-ride-aw74md https://github.com/robzilla1738/slime
-(cd slime && cargo build --locked -p slime-cli --release)
-
-git clone https://github.com/robzilla1738/Formula-Slime
-cd Formula-Slime/packages
-../../slime/target/release/slime build game --lib --target web --release --bundle-html --out ../dist
-```
-
-Then open `dist/slime_gp.html`.
+Pictures and a 15-second film are in the
+[Formula-Slime repository](https://github.com/robzilla1738/Formula-Slime).
 
 ## What is in it
 
