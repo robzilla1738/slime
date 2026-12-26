@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "starting_commit": "a62835343930b761e8952eb3226b168860e554e2",
+  "branch": "swarm-shop-harness-36b65707",
+  "host": {
+    "os": "macOS",
+    "kernel": "Darwin 27.2.0 arm64",
+    "cpu": "Apple M5 Max",
+    "logical_cpus": 18,
+    "memory_bytes": 137438953472
+  },
+  "toolchain": {
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+    "slime": "slime 0.0.6",
+    "python": "3.15.3",
+    "sqlite_python": "3.55.0",
+    "node": "v26.15.1",
+    "sqlite_node": "3.55.0",
+    "cc": "Apple clang version 21.0.0 (clang-2100.5.3.3)",
+    "openssl": "OpenSSL 4.1.1 1 Dec 2026"
+  },
+  "merge1_commands": [
+    {
+      "command": "cargo build --locked --release -p slime-cli",
+      "exit_code": 0,
+      "summary": "Finished release profile [optimized] in 1m 20s; target/release/slime reports 'slime 0.0.6'",
+      "artifact_sha256": "b4e2c2f7bcf2b6f97dac52a52443b76d381d0645a43db0f827988d4a3138fa42"
+    },
+    {
+      "command": "target/release/slime test apps/slime_shop --locked --offline",
+      "exit_code": 0,
+      "summary": "test result: 11 passed; 0 failed (27.93 ms)"
+    },
+    {
+      "command": "bash apps/slime_shop/build.sh target/shop",
+      "exit_code": 0,
+      "summary": "Built 5 artifacts (release); libslime_shop.o raw=53568 B, code=37344 B; shop.so raw=74808 B, stripped=67776 B, gzip=15211 B; v05_caller passed",
+      "artifact_sha256": "e55ede1162cbe4bf2e9828b69fbc86ae45c4017ad80b9c6ad9aa48a1297f5909"
+    },
+    {
+      "command": "python3 -B apps/slime_shop/verify_recovery.py target/shop/shop.so",
+      "exit_code": 0,
+      "summary": "All 5 boundaries recovered (stock=5 reserved=0 ledger=7500 receipts=2); 48 concurrent submissions, payload checks and routing passed; cancellation and expired deadline rolled back, same request then succeeded"
+    },
+    {
+      "command": "python3 -B apps/slime_shop/verify_retry.py target/release/slime",
+      "exit_code": 1,
+      "summary": "FAILED on starting checkout (pre-existing mismatch, not modified by shop-harness): AssertionError changed['reason'] expected 'behavior_or_context_changed', actual 'behavior_changed'",
+      "verbatim_error": "AssertionError: {'name': 'retry_after_timeout', 'passed': False, 'elapsed_ms': 0.028, 'error': 'shop_payments/src/lib.slime:18:9: AssertFailed: assertion failed', 'reason': 'behavior_changed', 'would_reuse': False, 'reused': False, 'dependencies': ['__test_6_retry_after_timeout', '__pkg_shop_payments__checkout_status', '__pkg_shop_payments__has_receipt']}"
+    },
+    {
+      "command": "python3 -B bench/v06/diff/run.py target/release/slime",
+      "exit_code": 0,
+      "summary": "identity equivalent_observations; retry/history/reduced/shop_test needs_review retry_A state.shop.ledger_cents u64:7500 -> u64:12000; fake_success needs_review buy_A u64:4500 -> u64:0; price intended_change; unapproved_price needs_review; studio/prefix/studio_test needs_review; clock missing_coverage"
+    },
+    {
+      "command": "python3 -B bench/v06/replay/qualify.py target/release/slime",
+      "exit_code": 0,
+      "summary": "18 historical guards passed and altered release expectations failed on VM and JIT; 55 verified repairs, 110 rejected patches, {'arithmetic': 10, 'data': 14, 'control': 3, 'ownership': 8, 'cleanup': 7, 'transaction': 10, 'scheduling': 3}"
+    }
+  ],
+  "prior_reference_timing": {
+    "source": "apps/slime_shop/results/macos-arm64.json",
+    "launch_and_first_commit": { "samples": 10, "p50_ms": 58.634, "p95_ms": 66.008 },
+    "warm_commit": { "samples": 90, "p50_ms": 2.36, "p95_ms": 4.077 },
+    "warm_receipt": { "samples": 100, "p50_ms": 0.933, "p95_ms": 1.866 }
+  },
+  "scorecard_reference_report": "bench/v007/shop/scorecard_ref.json",
+  "w5_reference_check": {
+    "command": "SLIME=target/release/slime bash tools/check_order_service.sh",
+    "exit_code": 0,
+    "summary": "slime_importer.wasm raw=6197 B gzip=2980 B code=5719 B; tests 39 passed, 0 failed"
+  }
+}
