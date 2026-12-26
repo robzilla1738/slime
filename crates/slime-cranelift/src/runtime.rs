@@ -628,6 +628,8 @@ impl JitHostState {
             ("slime_rt_f32_round", rt_f32_round as *const u8),
             ("slime_rt_f32_sin", rt_f32_sin as *const u8),
             ("slime_rt_f32_cos", rt_f32_cos as *const u8),
+            ("slime_rt_f32_asin", rt_f32_asin as *const u8),
+            ("slime_rt_f32_acos", rt_f32_acos as *const u8),
             ("slime_rt_f32_exp", rt_f32_exp as *const u8),
             ("slime_rt_f32_log", rt_f32_log as *const u8),
             ("slime_rt_f32_log2", rt_f32_log2 as *const u8),
@@ -639,6 +641,8 @@ impl JitHostState {
             ("slime_rt_f64_round", rt_f64_round as *const u8),
             ("slime_rt_f64_sin", rt_f64_sin as *const u8),
             ("slime_rt_f64_cos", rt_f64_cos as *const u8),
+            ("slime_rt_f64_asin", rt_f64_asin as *const u8),
+            ("slime_rt_f64_acos", rt_f64_acos as *const u8),
             ("slime_rt_f64_exp", rt_f64_exp as *const u8),
             ("slime_rt_f64_log", rt_f64_log as *const u8),
             ("slime_rt_f64_log2", rt_f64_log2 as *const u8),
@@ -889,6 +893,14 @@ extern "C" fn rt_f32_cos(x: f32) -> f32 {
     slime_math::cosf(x)
 }
 
+extern "C" fn rt_f32_asin(x: f32) -> f32 {
+    slime_math::asinf(x)
+}
+
+extern "C" fn rt_f32_acos(x: f32) -> f32 {
+    slime_math::acosf(x)
+}
+
 extern "C" fn rt_f32_pow(a: f32, b: f32) -> f32 {
     slime_math::powf(a, b)
 }
@@ -922,6 +934,14 @@ extern "C" fn rt_f64_sin(x: f64) -> f64 {
 
 extern "C" fn rt_f64_cos(x: f64) -> f64 {
     slime_math::cos(x)
+}
+
+extern "C" fn rt_f64_asin(x: f64) -> f64 {
+    slime_math::asin(x)
+}
+
+extern "C" fn rt_f64_acos(x: f64) -> f64 {
+    slime_math::acos(x)
 }
 
 extern "C" fn rt_f64_pow(a: f64, b: f64) -> f64 {

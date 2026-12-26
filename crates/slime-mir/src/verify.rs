@@ -879,7 +879,11 @@ fn verify_function(module: &Module, func: &Function, diags: &mut Vec<MirDiagnost
             | crate::ir::MirIntrinsic::LockRelease
             | crate::ir::MirIntrinsic::LockDrop
             | crate::ir::MirIntrinsic::TaskScopeNew
-            | crate::ir::MirIntrinsic::TaskScopeJoin => {}
+            | crate::ir::MirIntrinsic::TaskScopeJoin
+            | crate::ir::MirIntrinsic::FAsinF32
+            | crate::ir::MirIntrinsic::FAcosF32
+            | crate::ir::MirIntrinsic::FAsinF64
+            | crate::ir::MirIntrinsic::FAcosF64 => {}
         }
         if func.blocks.is_empty() {
             return;

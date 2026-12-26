@@ -594,6 +594,14 @@ pub enum MirIntrinsic {
         map_leaf: FuncId,
         merge: FuncId,
     },
+    /// T18: Correctly-rounded `asin(f32)` (`0 ULP` CORE-MATH; `llvm.asin.f32 fast` under `@fast_math`).
+    FAsinF32,
+    /// T18: Correctly-rounded `acos(f32)` (`0 ULP` CORE-MATH; `llvm.acos.f32 fast` under `@fast_math`).
+    FAcosF32,
+    /// T18: Correctly-rounded `asin(f64)` (`0 ULP` CORE-MATH; `llvm.asin.f64 fast` under `@fast_math`).
+    FAsinF64,
+    /// T18: Correctly-rounded `acos(f64)` (`0 ULP` CORE-MATH; `llvm.acos.f64 fast` under `@fast_math`).
+    FAcosF64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
