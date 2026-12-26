@@ -422,8 +422,8 @@ pub fn f_world(i: Vary, @binding(0, 0) @uniform frame: Frame,
         // Fence: wires, thinned out into a haze far away.
         let q = spin2(i.uv, 0.7854) * 14.0
         let e = max(px.x, px.y) * 14.0
-        let wire = max(stripe(abs(fract(q.x) - 0.5), 0.028, e), stripe(abs(fract(q.y) - 0.5), 0.028, e))
-        let solid = mix(0.10, wire, s01(1.2 - e * 1.3))
+        let wire = max(stripe(abs(fract(q.x) - 0.5), 0.022, e), stripe(abs(fract(q.y) - 0.5), 0.022, e))
+        let solid = mix(0.07, wire, s01(1.2 - e * 1.3))
         if solid < 0.05 + 0.9 * grain(i.clip.xy, frame.par.z + 3.0) { discard() }
         s.alb = i.c.xyz * 0.5
         s.rough = 0.5
