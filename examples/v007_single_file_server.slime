@@ -1,0 +1,96 @@
+//! Single-file Slime HTTP request example for v0.0.7.
+//! Demonstrates explicit effects (`uses { Net, Clock }`), linear handle ownership
+//! (`TcpListener`, `TcpStream`), bounded monotonic deadlines, typed `IoError`
+//! handling, and clean close on every exit path.
+//!
+//! Build and run with an explicit loopback grant (ambient network access is denied):
+//!   slime build examples/v007_single_file_server.slime --target native --release --out out
+//!   SLIME_GRANT_NET=loopback ./out/v007_single_file_server
+
+pub fn main() -> i32 uses { Net, Clock } {
+    let deadline_ns = Clock.now_ns() + 5000000000u64
+
+    let listener = match Net.tcp_listen(SockAddr.loopback(0u32)) {
+        Ok(l) => l,
+        Err(e) => {
+            return if e == IoError.PermissionDenied { 13 } else { 10 }
+        }
+    }
+
+    let local = match listener.local_addr() {
+        Ok(addr) => addr,
+        Err(_) => {
+            let _ = listener.close()
+            return 20
+        }
+    }
+    print("PORT=")
+    println(local.port())
+
+    let accepted = match listener.accept(deadline_ns) {
+        Ok(pair) => pair,
+        Err(e) => {
+            let _ = listener.close()
+            return if e == IoError.TimedOut { 11 } else { 30 }
+        }
+    }
+    let (stream, _peer) = accepted
+
+    let mut total = 0usize
+    let mut header_end = 0usize
+    let mut b3 = 0u8
+    let mut b2 = 0u8
+    let mut b1 = 0u8
+    let mut done = false
+    let mut read_failed = false
+
+    while !done && total < 4096usize {
+        let mut chunk = [0u8; 64]
+        match stream.read(chunk.as_slice(), deadline_ns) {
+            Ok(0usize) => { done = true }
+            Ok(n) => {
+                let mut i = 0usize
+                while i < n {
+                    let b = chunk[i]
+                    total = total + 1usize
+                    if b3 == 13u8 && b2 == 10u8 && b1 == 13u8 && b == 10u8 {
+                        header_end = total
+                        done = true
+                        i = n
+                    } else {
+                        b3 = b2
+                        b2 = b1
+                        b1 = b
+                        i = i + 1usize
+                    }
+                }
+            }
+            Err(_) => {
+                read_failed = true
+                done = true
+            }
+        }
+    }
+
+    let rc = if read_failed {
+        40
+    } else if header_end == 0usize {
+        41
+    } else {
+        let response = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 17\r\nConnection: close\r\n\r\nhello from slime\n"
+        let wr = stream.write(response.as_bytes(), deadline_ns)
+        let _ = stream.shutdown_write()
+        match wr {
+            Ok(n) if n > 0usize => 0,
+            _ => 42,
+        }
+    }
+
+    let stream_closed = stream.close()
+    let listener_closed = listener.close()
+    match (rc, stream_closed, listener_closed) {
+        (0, Ok(_), Ok(_)) => 0,
+        (0, _, _) => 50,
+        (code, _, _) => code,
+    }
+}
