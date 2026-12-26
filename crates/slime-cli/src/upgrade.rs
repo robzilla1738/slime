@@ -846,6 +846,18 @@ fn visit_expr(expr: &Expr, state: &mut AstAuditState) {
             let mut ignored = Vec::new();
             visit_block(body, state, &mut ignored);
         }
+        ExprKind::FieldProject { base, .. } => visit_expr(base, state),
+        ExprKind::FormatString { parts } => {
+            for part in parts {
+                if let slime_syntax::ast::FormatPart::Expr { expr, .. } = part {
+                    visit_expr(expr, state);
+                }
+            }
+        }
+        ExprKind::ComptimeFor { body, .. } => {
+            let mut ignored = Vec::new();
+            visit_block(body, state, &mut ignored);
+        }
         ExprKind::Literal(_) | ExprKind::EnumShorthand { args: None, .. } | ExprKind::Continue | ExprKind::Error => {}
     }
 }

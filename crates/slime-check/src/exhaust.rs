@@ -240,6 +240,7 @@ impl<'a> Matrix<'a, '_> {
                 Case::positional(Tag::Builtin(B::Ok), "Ok", [*t.clone()]),
                 Case::positional(Tag::Builtin(B::Err), "Err", [*e.clone()]),
             ],
+            Ty::FmtError => vec![Case::unit(Tag::Builtin(B::FmtError), "BufferTooSmall")],
             Ty::Named(id, args) => {
                 let lower = |t: &HirType| subst_ty(&(self.lower)(t), args);
                 if let Some(e) = self.hir.enums.get(id) {

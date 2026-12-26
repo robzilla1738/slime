@@ -974,6 +974,13 @@ pub enum ExprKind {
         /// Field name or numeric index string.
         field: Ident,
     },
+    /// Comptime field projection (`val.(field)`).
+    FieldProject {
+        /// Receiver expression.
+        base: Box<Expr>,
+        /// Bound `comptime for` field variable name.
+        field_var: Ident,
+    },
     /// Method call (`world.particles.remove(id)` or `x.parse::<i32>()`).
     MethodCall {
         /// Receiver expression.
@@ -1086,8 +1093,49 @@ pub enum ExprKind {
         /// Scoped body block.
         body: Block,
     },
+    /// Edition 0.5 interpolated string literal (`"score = {total}, pct = {pct:.1}"`).
+    FormatString {
+        /// Alternating literal chunks and interpolated expressions.
+        parts: Vec<FormatPart>,
+    },
+    /// Pure, fuel-bounded `comptime for field in T.fields { ... }` or `T.variants { ... }`.
+    ComptimeFor {
+        /// Loop variable bound to each field or variant descriptor.
+        binder: Ident,
+        /// Reflected schema type (`T`).
+        target: TypeExpr,
+        /// Whether iterating `T.fields` or `T.variants`.
+        kind: ReflectKind,
+        /// Loop body unrolled once per field or variant.
+        body: Block,
+    },
     /// Recovered placeholder for malformed expression syntax.
     Error,
+}
+
+/// Segment inside an Edition 0.5 [`ExprKind::FormatString`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FormatPart {
+    /// Unescaped literal text chunk (with `{{`/`}}` already decoded to `{`/`}`).
+    Literal(String),
+    /// Interpolated expression with optional format specifier (e.g. `".1"`, `"x"`).
+    Expr {
+        /// Parsed expression inside `{...}`.
+        expr: Box<Expr>,
+        /// Optional format specifier following `:`.
+        spec: Option<String>,
+        /// Source span of the `{...}` placeholder.
+        span: Span,
+    },
+}
+
+/// Schema reflection source for [`ExprKind::ComptimeFor`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ReflectKind {
+    /// `T.fields` (struct fields in declaration order).
+    Fields,
+    /// `T.variants` (enum variants in declaration order).
+    Variants,
 }
 
 /// Entry in a map/event literal (`0 => .Space`).

@@ -204,10 +204,58 @@ pub(crate) fn try_patch_single_file(mut input: Box<PatchInput>) -> Result<PatchO
     }
     old_slice_defs.sort_unstable();
 
-    // Verify no function/struct/enum OUTSIDE `lo..hi` depends on anything in `patch_keys`.
+    // Verify no function/struct/enum OUTSIDE `lo..hi` depends on anything in `patch_keys`
+    // (including fine-grained `struct_shape:`/`enum_variants:`/`field:`/`variant:` projections).
     for k in &patch_keys {
         if let Some(deps) = input.index.rev_deps.get(k) {
             if deps.iter().any(|d| !patch_keys.contains(d)) {
+                return Err(input);
+            }
+        }
+        if let Some(name) = k.strip_prefix("struct:") {
+            let meta = format!("struct_meta:{name}");
+            let shape = format!("struct_shape:{name}");
+            let field_prefix = format!("field:{name}.");
+            for pk in [meta.as_str(), shape.as_str()] {
+                if input
+                    .index
+                    .rev_proj_deps
+                    .get(pk)
+                    .is_some_and(|ds| ds.iter().any(|d| !patch_keys.contains(d)))
+                {
+                    return Err(input);
+                }
+            }
+            if input
+                .index
+                .rev_proj_deps
+                .range(field_prefix.clone()..)
+                .take_while(|(pk, _)| pk.starts_with(&field_prefix))
+                .any(|(_, ds)| ds.iter().any(|d| !patch_keys.contains(d)))
+            {
+                return Err(input);
+            }
+        } else if let Some(name) = k.strip_prefix("enum:") {
+            let meta = format!("enum_meta:{name}");
+            let variants = format!("enum_variants:{name}");
+            let variant_prefix = format!("variant:{name}.");
+            for pk in [meta.as_str(), variants.as_str()] {
+                if input
+                    .index
+                    .rev_proj_deps
+                    .get(pk)
+                    .is_some_and(|ds| ds.iter().any(|d| !patch_keys.contains(d)))
+                {
+                    return Err(input);
+                }
+            }
+            if input
+                .index
+                .rev_proj_deps
+                .range(variant_prefix.clone()..)
+                .take_while(|(pk, _)| pk.starts_with(&variant_prefix))
+                .any(|(_, ds)| ds.iter().any(|d| !patch_keys.contains(d)))
+            {
                 return Err(input);
             }
         }
@@ -773,16 +821,19 @@ pub(crate) fn try_patch_single_file(mut input: Box<PatchInput>) -> Result<PatchO
         &reindex_fn_ids,
     );
 
-    let rechecked_defs: Vec<String> = changed_sigs
-        .union(&changed_bodies)
+    let rechecked_set: BTreeSet<String> = changed_sigs
+        .iter()
+        .chain(changed_bodies.iter())
+        .chain(patch_keys.iter())
         .cloned()
         .collect();
     let reused_defs: Vec<String> = fingerprints
         .defs
         .keys()
-        .filter(|k| !changed_sigs.contains(*k) && !changed_bodies.contains(*k))
+        .filter(|k| !rechecked_set.contains(*k))
         .cloned()
         .collect();
+    let rechecked_defs: Vec<String> = rechecked_set.into_iter().collect();
 
     let edit_new_items = (
         input.edit.old_items.start,
@@ -836,6 +887,7 @@ fn make_error_outcome(
         call_trait_ids: HirIdMap::default(),
         diagnostics: bad_check_diags,
         gpu_dispatches: Vec::new(),
+        coerced_string_literals: None,
     };
     let mut bad_hir_diags = DiagnosticBag::new();
     bad_hir_diags.extend(bad_hir.diagnostics.as_slice().iter().cloned());
@@ -863,6 +915,7 @@ fn make_error_outcome(
         duplicate_inherent_methods: Vec::new(),
         locals: Vec::new(),
         array_const_params: HashMap::new(),
+        array_const_exprs: HashMap::new(),
         const_generic_args: HashMap::new(),
         diagnostics: bad_hir_diags,
     };
@@ -1474,6 +1527,34 @@ fn shift_hir_expr(
             for p in providers {
                 shift_hir_expr(p, shift_def, shift_hid, shift_lid, shift_sp);
             }
+            shift_hir_block(body, shift_def, shift_hid, shift_lid, shift_sp);
+        }
+        HirExprKind::FieldProject {
+            base,
+            field_local,
+            field_span,
+            ..
+        } => {
+            shift_hir_expr(base, shift_def, shift_hid, shift_lid, shift_sp);
+            shift_lid(field_local);
+            shift_sp(field_span);
+        }
+        HirExprKind::FormatString { parts } => {
+            for p in parts {
+                if let slime_hir::HirFormatPart::Expr { expr, span, .. } = p {
+                    shift_hir_expr(expr, shift_def, shift_hid, shift_lid, shift_sp);
+                    shift_sp(span);
+                }
+            }
+        }
+        HirExprKind::ComptimeFor {
+            binder,
+            target,
+            body,
+            ..
+        } => {
+            shift_lid(binder);
+            shift_hir_type(target, shift_def, shift_hid, shift_sp);
             shift_hir_block(body, shift_def, shift_hid, shift_lid, shift_sp);
         }
     }

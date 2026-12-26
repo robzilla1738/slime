@@ -705,6 +705,15 @@ impl<'a> LinearChecker<'a> {
                 }
                 self.check_block(body, flow, mode)
             }
+            HirExprKind::FormatString { parts } => {
+                for p in parts {
+                    if let slime_hir::HirFormatPart::Expr { expr, .. } = p {
+                        let _ = self.check_expr(expr, flow, UseMode::Borrow);
+                    }
+                }
+                false
+            }
+            HirExprKind::ComptimeFor { body, .. } => self.check_block(body, flow, mode),
             HirExprKind::Unary { expr: inner, .. } => {
                 self.check_discard(inner, flow, "unary operand discards a `@linear` value");
                 false
@@ -776,7 +785,7 @@ impl<'a> LinearChecker<'a> {
                 }
                 is_lin
             }
-            HirExprKind::Field { base, .. } => {
+            HirExprKind::Field { base, .. } | HirExprKind::FieldProject { base, .. } => {
                 let base_lin = self.is_ty_linear(&self.expr_ty(base.id));
                 if is_lin && mode == UseMode::Consume {
                     self.err_unconsumed(

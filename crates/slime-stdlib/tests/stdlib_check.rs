@@ -26,7 +26,7 @@ fn repo_std_dir() -> PathBuf {
 
 #[test]
 fn all_std_modules_parse_format_roundtrip_and_type_check() {
-    assert_eq!(ALL_MODULES.len(), 19, "expected 19 std modules");
+    assert_eq!(ALL_MODULES.len(), 22, "expected 22 std modules");
     assert!(get_module("math").is_some());
     assert!(get_module("utf8").is_some());
     assert!(get_module("io").is_some());
@@ -42,11 +42,14 @@ fn all_std_modules_parse_format_roundtrip_and_type_check() {
     assert!(get_module("sql").is_some());
     assert!(get_module("render").is_some());
     assert!(get_module("assets").is_some());
+    assert!(get_module("wire").is_some());
+    assert!(get_module("cli").is_some());
+    assert!(get_module("serde").is_some());
     assert!(get_module("nonexistent").is_none());
 
     assert_eq!(modules_in_layer(StdLayer::Freestanding).count(), 3);
-    assert_eq!(modules_in_layer(StdLayer::Collections).count(), 2);
-    assert_eq!(modules_in_layer(StdLayer::TextData).count(), 3);
+    assert_eq!(modules_in_layer(StdLayer::Collections).count(), 4);
+    assert_eq!(modules_in_layer(StdLayer::TextData).count(), 4);
     assert_eq!(modules_in_layer(StdLayer::Domain).count(), 3);
     assert_eq!(modules_in_layer(StdLayer::Simulation).count(), 1);
     assert_eq!(modules_in_layer(StdLayer::Network).count(), 3);
@@ -72,6 +75,7 @@ fn all_std_modules_parse_format_roundtrip_and_type_check() {
         vec![
             "assets.slime",
             "audio.slime",
+            "cli.slime",
             "collections.slime",
             "color.slime",
             "csv.slime",
@@ -82,12 +86,14 @@ fn all_std_modules_parse_format_roundtrip_and_type_check() {
             "physics2d.slime",
             "render.slime",
             "rpc.slime",
+            "serde.slime",
             "sim.slime",
             "sql.slime",
             "store.slime",
             "ui.slime",
             "utf8.slime",
             "verify.slime",
+            "wire.slime",
             "ws.slime",
         ]
     );

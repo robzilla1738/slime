@@ -144,6 +144,8 @@ pub enum BuiltinSym {
     StrSpan64,
     /// `Owned<V>` (self-owning immutable buffer paired with `view struct V`)
     Owned,
+    /// `FmtError` (`@copy` enum returned by `@no_alloc` `fmt_into`).
+    FmtError,
     /// `Tape<I>`
     Tape,
     /// `Run<W, I>`
@@ -194,6 +196,10 @@ pub enum BuiltinSym {
     CapNet,
     /// `Random`
     CapRandom,
+    /// `Env`
+    CapEnv,
+    /// `Args`
+    CapArgs,
 
     // Built-in math & simulation prelude functions
     /// `min(a, b)`
@@ -214,6 +220,16 @@ pub enum BuiltinSym {
     FnTan,
     /// `atan2(y, x)`
     FnAtan2,
+    /// `asin(x)`
+    FnAsin,
+    /// `acos(x)`
+    FnAcos,
+    /// `sign(x)`
+    FnSign,
+    /// `exp2(x)`
+    FnExp2,
+    /// `refract(i, n, eta)`
+    FnRefract,
     /// `fract(x)`, the displacement above the floor.
     FnFract,
     /// `reflect(incident, normal)`.
@@ -254,6 +270,10 @@ pub enum BuiltinSym {
     FnPrint,
     /// `println()` / `println(value)`
     FnPrintln,
+    /// `dbg(expr)` (dev/test only; prints file:line expr = value and returns expr)
+    FnDbg,
+    /// `fmt_into(mut buf: [u8], format_str) -> Result<str, FmtError>` (`@no_alloc`)
+    FnFmtInto,
 }
 
 impl BuiltinSym {
@@ -312,6 +332,7 @@ impl BuiltinSym {
             "ByteSpan" => Self::ByteSpan,
             "StrSpan64" => Self::StrSpan64,
             "Owned" => Self::Owned,
+            "FmtError" => Self::FmtError,
             "Tape" => Self::Tape,
             "Run" => Self::Run,
             "Branch" => Self::Branch,
@@ -336,6 +357,8 @@ impl BuiltinSym {
             "Fs" => Self::CapFs,
             "Net" => Self::CapNet,
             "Random" => Self::CapRandom,
+            "Env" => Self::CapEnv,
+            "Args" => Self::CapArgs,
             "min" => Self::FnMin,
             "max" => Self::FnMax,
             "clamp" => Self::FnClamp,
@@ -345,6 +368,11 @@ impl BuiltinSym {
             "cos" => Self::FnCos,
             "tan" => Self::FnTan,
             "atan2" => Self::FnAtan2,
+            "asin" => Self::FnAsin,
+            "acos" => Self::FnAcos,
+            "sign" => Self::FnSign,
+            "exp2" => Self::FnExp2,
+            "refract" => Self::FnRefract,
             "floor" => Self::FnFloor,
             "fract" => Self::FnFract,
             "reflect" => Self::FnReflect,
@@ -365,6 +393,8 @@ impl BuiltinSym {
             "load_tape" => Self::FnLoadTape,
             "print" => Self::FnPrint,
             "println" => Self::FnPrintln,
+            "dbg" => Self::FnDbg,
+            "fmt_into" => Self::FnFmtInto,
             _ => return None,
         })
     }
@@ -380,6 +410,8 @@ impl BuiltinSym {
             Self::CapFs => Some("Fs"),
             Self::CapNet => Some("Net"),
             Self::CapRandom => Some("Random"),
+            Self::CapEnv => Some("Env"),
+            Self::CapArgs => Some("Args"),
             _ => None,
         }
     }
@@ -502,6 +534,8 @@ pub struct HirModule {
     pub locals: Vec<LocalInfo>,
     /// Const generic parameter reference for `[T; N]` types and `[expr; N]` repeats.
     pub array_const_params: HashMap<HirId, (u32, String)>,
+    /// Bounded const-generic integer arithmetic expression for `[T; N + 1]` / `[T; N * 2]`.
+    pub array_const_exprs: HashMap<HirId, ConstLenExpr>,
     /// Evaluated const generic arguments placed inside `Named.args` / `type_args`, keyed by argument `HirType.id`.
     pub const_generic_args: HashMap<HirId, HirConstArg>,
     /// Lowering and attribute validation diagnostics.
@@ -1084,6 +1118,17 @@ pub enum HirExprKind {
         /// Field span.
         field_span: Span,
     },
+    /// Comptime field projection (`val.(field)`).
+    FieldProject {
+        /// Base expression.
+        base: Box<HirExpr>,
+        /// Local ID of the bound `comptime for` descriptor variable.
+        field_local: LocalId,
+        /// Descriptor variable name.
+        field_name: String,
+        /// Span of the projection variable.
+        field_span: Span,
+    },
     /// Method call (`base.method.<T>(args)`).
     MethodCall {
         /// Base receiver.
@@ -1185,8 +1230,126 @@ pub enum HirExprKind {
         /// Scoped body block.
         body: HirBlock,
     },
+    /// Edition 0.5 string interpolation (`"score = {total}, pct = {pct:.1}"`).
+    FormatString {
+        /// Alternating literal chunks and formatted expressions.
+        parts: Vec<HirFormatPart>,
+    },
+    /// Pure, fuel-bounded `comptime for` schema reflection over `T.fields` or `T.variants`.
+    ComptimeFor {
+        /// Local ID of the field/variant descriptor variable.
+        binder: LocalId,
+        /// Name of the descriptor variable.
+        binder_name: String,
+        /// Reflected struct or enum type `T`.
+        target: HirType,
+        /// Whether iterating `T.fields` or `T.variants`.
+        kind: slime_syntax::ast::ReflectKind,
+        /// Unrolled body block.
+        body: HirBlock,
+    },
     /// Recovered error expression.
     Error,
+}
+
+/// Segment inside a [`HirExprKind::FormatString`].
+#[derive(Clone, Debug)]
+pub enum HirFormatPart {
+    /// Unescaped literal text.
+    Literal(String),
+    /// Formatted expression with optional format specifier (e.g. `".1"`, `"x"`).
+    Expr {
+        /// Expression to format.
+        expr: Box<HirExpr>,
+        /// Optional format specifier.
+        spec: Option<String>,
+        /// Placeholder span.
+        span: Span,
+    },
+}
+
+/// Arithmetic operator allowed in bounded const-generic array dimensions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ConstBinOp {
+    /// `+`
+    Add,
+    /// `-`
+    Sub,
+    /// `*`
+    Mul,
+    /// `/`
+    Div,
+    /// `%`
+    Rem,
+}
+
+/// Bounded symbolic integer expression for const-generic array lengths (`[T; N + 1]`, `[T; N * 2]`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ConstLenExpr {
+    /// Non-negative integer literal.
+    Lit(usize),
+    /// Const generic parameter `(param_index, name)`.
+    Param(u32, String),
+    /// Checked binary arithmetic expression.
+    Binary {
+        /// Arithmetic operator.
+        op: ConstBinOp,
+        /// Left operand.
+        lhs: Box<ConstLenExpr>,
+        /// Right operand.
+        rhs: Box<ConstLenExpr>,
+    },
+}
+
+impl ConstLenExpr {
+    /// Evaluates this expression using `env(param_index)` if all referenced parameters are known.
+    /// Returns `Ok(None)` when a parameter is still symbolic, or `Err(reason)` on overflow/invalid arithmetic.
+    pub fn eval(&self, env: &dyn Fn(u32) -> Option<usize>) -> Result<Option<usize>, &'static str> {
+        match self {
+            Self::Lit(n) => Ok(Some(*n)),
+            Self::Param(idx, _) => Ok(env(*idx)),
+            Self::Binary { op, lhs, rhs } => {
+                let (Some(a), Some(b)) = (lhs.eval(env)?, rhs.eval(env)?) else {
+                    return Ok(None);
+                };
+                let (a, b) = (a as i128, b as i128);
+                let out = match op {
+                    ConstBinOp::Add => a.checked_add(b),
+                    ConstBinOp::Sub => a.checked_sub(b),
+                    ConstBinOp::Mul => a.checked_mul(b),
+                    ConstBinOp::Div if b == 0 => return Err("division by zero in const array length"),
+                    ConstBinOp::Div => a.checked_div(b),
+                    ConstBinOp::Rem if b == 0 => return Err("remainder by zero in const array length"),
+                    ConstBinOp::Rem => a.checked_rem(b),
+                }
+                .ok_or("integer overflow in const array length")?;
+                if out < 0 {
+                    return Err("negative const array length");
+                }
+                u32::try_from(out)
+                    .map(|v| Some(v as usize))
+                    .map_err(|_| "const array length must fit in u32")
+            }
+        }
+    }
+
+    /// Formats this expression for diagnostics.
+    pub fn display(&self) -> String {
+        match self {
+            Self::Lit(n) => n.to_string(),
+            Self::Param(_, name) => name.clone(),
+            Self::Binary { op, lhs, rhs } => {
+                let sym = match op {
+                    ConstBinOp::Add => "+",
+                    ConstBinOp::Sub => "-",
+                    ConstBinOp::Mul => "*",
+                    ConstBinOp::Div => "/",
+                    ConstBinOp::Rem => "%",
+                };
+                format!("({} {sym} {})", lhs.display(), rhs.display())
+            }
+        }
+    }
 }
 
 /// Resolved call argument.

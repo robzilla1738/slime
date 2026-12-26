@@ -155,6 +155,11 @@ impl MirLowerCtx<'_> {
                 }
             }
             P::TupleStruct { .. } | P::Path(..) | P::Struct { .. } | P::EnumShorthand { .. } => {
+                if matches!(&pat.kind, P::Path(Resolution::Builtin(BuiltinSym::FmtError), _))
+                    && *ty == Type::U32
+                {
+                    return;
+                }
                 let Type::Enum(eid) = ty else {
                     return self.pattern_error(pat, "expected enum");
                 };

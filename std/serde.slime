@@ -1,0 +1,240 @@
+//! Layer 2 (Collections) zero-macro `comptime for f in T.fields` generic JSON codec,
+//! structural `Eq`/`Hash`/`Debug`, and SQL row scanner (`T09`).
+
+pub fn struct_eq<T>(a: T, b: T) -> bool {
+    comptime for f in T.fields {
+        if a.(f) != b.(f) {
+            return false
+        }
+    }
+    true
+}
+
+fn abs_i64_u64(v: i64) -> u64 {
+    if v < 0i64 {
+        0i64.wrapping_sub(v.wrapping_add(1i64)).to_u64().wrapping_add(1u64)
+    } else {
+        v.to_u64()
+    }
+}
+
+fn bits_i64_u64(v: i64) -> u64 {
+    if v < 0i64 {
+        0u64.wrapping_sub(abs_i64_u64(v))
+    } else {
+        v.to_u64()
+    }
+}
+
+pub fn struct_hash<T>(val: T) -> u64 {
+    let mut h = 14695981039346656037u64
+    comptime for f in T.fields {
+        h = h ^ 1099511628211u64
+        if f.ty == "bool" {
+            let b = if val.(f) { 1u64 } else { 0u64 }
+            h = (h ^ b).wrapping_mul(1099511628211u64)
+        } else if f.ty == "i32" {
+            let v: i32 = val.(f)
+            h = (h ^ bits_i64_u64(v.to_i64())).wrapping_mul(1099511628211u64)
+        } else if f.ty == "u32" {
+            h = (h ^ val.(f).to_u64()).wrapping_mul(1099511628211u64)
+        } else if f.ty == "u64" {
+            h = (h ^ val.(f)).wrapping_mul(1099511628211u64)
+        } else if f.ty == "i64" {
+            h = (h ^ bits_i64_u64(val.(f))).wrapping_mul(1099511628211u64)
+        }
+    }
+    h
+}
+
+fn push_u64_dec(mut out: String, v: u64) {
+    if v == 0u64 {
+        out.push_str("0")
+        return
+    }
+    let mut digits = [0u8; 24]
+    let mut n = 0usize
+    let mut x = v
+    while x > 0u64 {
+        digits[n] = (48u64 + (x % 10u64)).wrap_u8()
+        n += 1usize
+        x = x / 10u64
+    }
+    let mut buf = [0u8; 24]
+    let mut i = 0usize
+    while i < n {
+        buf[i] = digits[n - 1usize - i]
+        i += 1usize
+    }
+    let mut j = 0usize
+    while j < n {
+        let d = buf[j]
+        if d == 48u8 { out.push_str("0") }
+        else if d == 49u8 { out.push_str("1") }
+        else if d == 50u8 { out.push_str("2") }
+        else if d == 51u8 { out.push_str("3") }
+        else if d == 52u8 { out.push_str("4") }
+        else if d == 53u8 { out.push_str("5") }
+        else if d == 54u8 { out.push_str("6") }
+        else if d == 55u8 { out.push_str("7") }
+        else if d == 56u8 { out.push_str("8") }
+        else { out.push_str("9") }
+        j += 1usize
+    }
+}
+
+pub fn json_encode_struct<T>(val: T) -> String {
+    let mut out = String.from("{")
+    let mut first = true
+    comptime for f in T.fields {
+        if !first {
+            out.push_str(",")
+        }
+        first = false
+        out.push_str("\"")
+        out.push_str(f.name)
+        out.push_str("\":")
+        if f.ty == "bool" {
+            if val.(f) {
+                out.push_str("true")
+            } else {
+                out.push_str("false")
+            }
+        } else if f.ty == "i32" {
+            let v: i32 = val.(f)
+            if v < 0i32 {
+                out.push_str("-")
+                let m = 0i64.wrapping_sub(v.to_i64())
+                push_u64_dec(mut out, m.to_u64())
+            } else {
+                push_u64_dec(mut out, v.to_u64())
+            }
+        } else if f.ty == "u32" {
+            push_u64_dec(mut out, val.(f).to_u64())
+        } else if f.ty == "u64" {
+            push_u64_dec(mut out, val.(f))
+        } else if f.ty == "i64" {
+            let v: i64 = val.(f)
+            if v < 0i64 {
+                out.push_str("-")
+                push_u64_dec(mut out, abs_i64_u64(v))
+            } else {
+                push_u64_dec(mut out, v.to_u64())
+            }
+        } else if f.ty == "String" {
+            out.push_str("\"")
+            out.push_str(val.(f).as_str())
+            out.push_str("\"")
+        }
+    }
+    out.push_str("}")
+    out
+}
+
+fn strip_quotes(s: str) -> str {
+    let t = s.trim()
+    let n = t.len()
+    if n >= 2usize && t[0usize] == 34u8 && t[n - 1usize] == 34u8 {
+        t[1usize..(n - 1usize)]
+    } else {
+        t
+    }
+}
+
+fn decode_json_entry<T>(raw_entry: str, mut out: T) -> Result<(), FmtError> {
+    let entry = raw_entry.trim()
+    if let Some((raw_k, raw_v)) = entry.split_once(":") {
+        let key = strip_quotes(raw_k)
+        let val = raw_v.trim()
+        comptime for f in T.fields {
+            if key == f.name {
+                if f.ty == "bool" {
+                    out.(f) = val.parse.<bool>()?
+                } else if f.ty == "i32" {
+                    out.(f) = val.parse.<i32>()?
+                } else if f.ty == "u32" {
+                    out.(f) = val.parse.<u32>()?
+                } else if f.ty == "i64" {
+                    out.(f) = val.parse.<i64>()?
+                } else if f.ty == "u64" {
+                    out.(f) = val.parse.<u64>()?
+                } else if f.ty == "f64" {
+                    out.(f) = val.parse.<f64>()?
+                } else if f.ty == "String" {
+                    out.(f) = strip_quotes(val).to_string()
+                }
+            }
+        }
+        Ok(())
+    } else {
+        Err(FmtError.BufferTooSmall)
+    }
+}
+
+pub fn json_decode_struct<T>(src: str, mut out: T) -> Result<(), FmtError> {
+    let trimmed = src.trim()
+    let n = trimmed.len()
+    if n < 2usize || trimmed[0usize] != 123u8 || trimmed[n - 1usize] != 125u8 {
+        return Err(FmtError.BufferTooSmall)
+    }
+    let mut rest = trimmed[1usize..(n - 1usize)].trim()
+    if rest.len() == 0usize {
+        return Ok(())
+    }
+    loop {
+        if let Some((head, tail)) = rest.split_once(",") {
+            decode_json_entry(head, mut out)?
+            rest = tail
+        } else {
+            return decode_json_entry(rest, mut out)
+        }
+    }
+}
+
+pub fn sql_scan_row<T>(cells: [str], mut out: T) -> Result<T, FmtError> {
+    let mut idx = 0usize
+    comptime for f in T.fields {
+        if idx >= cells.len() {
+            return Err(FmtError.BufferTooSmall)
+        }
+        let cell = cells[idx]
+        if f.ty == "bool" {
+            out.(f) = cell.parse.<bool>()?
+        } else if f.ty == "i32" {
+            out.(f) = cell.parse.<i32>()?
+        } else if f.ty == "u32" {
+            out.(f) = cell.parse.<u32>()?
+        } else if f.ty == "i64" {
+            out.(f) = cell.parse.<i64>()?
+        } else if f.ty == "u64" {
+            out.(f) = cell.parse.<u64>()?
+        } else if f.ty == "f64" {
+            out.(f) = cell.parse.<f64>()?
+        } else if f.ty == "String" {
+            out.(f) = cell.to_string()
+        }
+        idx += 1usize
+    }
+    Ok(out)
+}
+
+struct SerdeRow {
+    id: i32,
+    active: bool,
+    label: String,
+}
+
+test "serde comptime eq hash json sql" {
+    let a = SerdeRow { id: 7i32, active: true, label: String.from("mug") }
+    let b = SerdeRow { id: 7i32, active: true, label: String.from("mug") }
+    assert struct_eq(a, b)
+    assert struct_hash(a) == struct_hash(b)
+    let encoded = json_encode_struct(a)
+    assert encoded == "{\"id\":7,\"active\":true,\"label\":\"mug\"}"
+    let mut dec_buf = SerdeRow { id: 0i32, active: false, label: String.from("") }
+    let Ok(_) = json_decode_struct(encoded.as_str(), mut dec_buf) else { assert false; return }
+    assert struct_eq(a, dec_buf)
+    let mut empty = SerdeRow { id: 0i32, active: false, label: String.from("") }
+    let Ok(row) = sql_scan_row(["42", "true", "hat"], mut empty) else { assert false; return }
+    assert row.id == 42i32 && row.active && row.label == "hat"
+}

@@ -183,6 +183,7 @@ variants! {
         Self::Binary { op: _, lhs, rhs } => [lhs, rhs],
         Self::Range { start, end, inclusive: _ } => [start, end],
         Self::Field { base, field } => [base, field],
+        Self::FieldProject { base, field_var } => [base, field_var],
         Self::MethodCall { base, method, turbofish, args } => [base, method, turbofish, args],
         Self::TypeApply { expr, args } => [expr, args],
         Self::Call { callee, turbofish, args } => [callee, turbofish, args],
@@ -196,6 +197,8 @@ variants! {
         Self::Assert { cond, message } => [cond, message],
         Self::Closure { params, ret, body } => [params, ret, body],
         Self::Provide { providers, body } => [providers, body],
+        Self::FormatString { parts } => [parts],
+        Self::ComptimeFor { binder, target, kind: _, body } => [binder, target, body],
     }
     ElseBranch {
         Self::Block(block) => [block],
@@ -215,5 +218,9 @@ variants! {
         Self::Unit => [],
         Self::Tuple(items) => [items],
         Self::Struct { fields, has_rest: _ } => [fields],
+    }
+    FormatPart {
+        Self::Literal(_) => [],
+        Self::Expr { expr, spec: _, span } => [expr, span],
     }
 }

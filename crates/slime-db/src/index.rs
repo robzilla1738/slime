@@ -1608,6 +1608,43 @@ impl<'a> IndexBuilder<'a> {
                 providers.iter().for_each(|p| self.visit_expr(p));
                 self.visit_block(body);
             }
+            HirExprKind::FieldProject { base, .. } => self.visit_expr(base),
+            HirExprKind::FormatString { parts } => {
+                for p in parts {
+                    if let slime_hir::HirFormatPart::Expr { expr: inner, .. } = p {
+                        self.visit_expr(inner);
+                    }
+                }
+            }
+            HirExprKind::ComptimeFor {
+                target,
+                kind,
+                body,
+                ..
+            } => {
+                self.visit_type(target);
+                if let slime_hir::HirTypeKind::Named {
+                    res: Resolution::Def(did),
+                    ..
+                } = &target.kind
+                {
+                    match kind {
+                        slime_syntax::ast::ReflectKind::Fields => {
+                            if let Some(s) = self.hir.structs.get(did) {
+                                self.record_proj_dep(format!("struct_shape:{}", s.name));
+                            }
+                        }
+                        slime_syntax::ast::ReflectKind::Variants => {
+                            if let Some(e) = self.hir.enums.get(did) {
+                                self.record_proj_dep(format!("enum_variants:{}", e.name));
+                            }
+                        }
+                    }
+                }
+                self.scope_stack.push(Vec::new());
+                self.visit_block(body);
+                self.scope_stack.pop();
+            }
             HirExprKind::Literal(_) | HirExprKind::Continue | HirExprKind::Error => {}
         }
     }

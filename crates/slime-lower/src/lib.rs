@@ -23,10 +23,9 @@ pub use mir_lower::{
     MirReuseOwned, MirSameBindings, PrevFnMeta,
 };
 
-use slime_check::{check_module_for_target, CheckResult, PointerWidth};
+use slime_check::{CheckResult, PointerWidth};
 use slime_diagnostics::{Diagnostic, FileId};
 use slime_hir::{lower_module_for_target, HirModule, ModuleId};
-use slime_syntax::parse;
 
 /// Compiler build profile controlling release invariants and dev-only stripping.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -58,7 +57,24 @@ pub fn compile_source_for_target(
     source: &str,
     pointer_width: PointerWidth,
 ) -> Result<(HirModule, CheckResult), Vec<Diagnostic>> {
-    let parsed = parse(FileId(0), source);
+    compile_source_for_target_with_edition(source, pointer_width, slime_syntax::Edition::V04)
+}
+
+/// Checks source with an explicit [`slime_syntax::Edition`] (`V04` or `V05`).
+pub fn compile_source_with_edition(
+    source: &str,
+    edition: slime_syntax::Edition,
+) -> Result<(HirModule, CheckResult), Vec<Diagnostic>> {
+    compile_source_for_target_with_edition(source, PointerWidth::W64, edition)
+}
+
+/// Checks source with explicit pointer width and [`slime_syntax::Edition`].
+pub fn compile_source_for_target_with_edition(
+    source: &str,
+    pointer_width: PointerWidth,
+    edition: slime_syntax::Edition,
+) -> Result<(HirModule, CheckResult), Vec<Diagnostic>> {
+    let parsed = slime_syntax::parse_with_edition(FileId(0), source, edition);
     if parsed.diagnostics.has_errors() {
         return Err(parsed.diagnostics.into_vec());
     }
@@ -68,7 +84,7 @@ pub fn compile_source_for_target(
     if hir_diags.iter().any(|d| d.severity == slime_diagnostics::Severity::Error) {
         return Err(hir_diags);
     }
-    let check = check_module_for_target(&hir, pointer_width);
+    let check = slime_check::check_module_for_target_with_edition(&hir, pointer_width, edition);
     if check.diagnostics.has_errors() {
         return Err(check.diagnostics.into_vec());
     }
@@ -97,7 +113,18 @@ pub fn compile_to_mir_for_target(
     profile: BuildProfile,
     pointer_width: PointerWidth,
 ) -> Result<slime_mir::Module, Vec<Diagnostic>> {
-    let (hir, check) = compile_source_for_target(source, pointer_width)?;
+    compile_to_mir_for_target_with_edition(name, source, profile, pointer_width, slime_syntax::Edition::V04)
+}
+
+/// Compiles with explicit profile, pointer width, and [`slime_syntax::Edition`].
+pub fn compile_to_mir_for_target_with_edition(
+    name: &str,
+    source: &str,
+    profile: BuildProfile,
+    pointer_width: PointerWidth,
+    edition: slime_syntax::Edition,
+) -> Result<slime_mir::Module, Vec<Diagnostic>> {
+    let (hir, check) = compile_source_for_target_with_edition(source, pointer_width, edition)?;
     lower_to_mir_with_profile(name, &hir, &check, profile)
 }
 

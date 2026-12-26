@@ -163,13 +163,11 @@ fn capability_typos_providers_arity_and_user_caps() {
 #[test]
 fn rejects_unimplemented_capability_providers_in_main_and_tests() {
     let cases = [
-        "fn main() -> f32 { with { Clock.Fixed(dt: 0.5) } { Clock.delta_secs() } }",
-        "fn dt() -> f32 uses { Clock } { Clock.delta_secs() }\nfn main() -> f32 { with { Clock.Fixed(dt: 0.5) } { dt() } }",
-        "fn main() -> f32 uses { Clock } { Clock.delta_secs() }",
-        "test \"clock\" { with { Clock.Fixed(dt: 0.5) } { let _ = Clock.delta_secs() } }",
         "enum Key { Space }\nfn read() -> bool uses { Input } { Input.held(Key.Space) }\nfn main() -> bool { with { Input.Scripted([]) } { read() } }",
-        "fn read_dt() -> f32 { with { Clock.Fixed(dt: 0.5) } { Clock.delta_secs() } }\nfn main() -> f32 { read_dt() }",
-        "fn read_dt() -> f32 { with { Clock.Fixed(dt: 0.5) } { Clock.delta_secs() } }\nfn wrap() -> f32 { read_dt() }\ntest \"transitive\" { let _ = wrap() }",
+        "enum Key { Space }\nfn read() -> bool uses { Input } { Input.held(Key.Space) }\nfn main() -> bool { read() }",
+        "enum Key { Space }\nfn read() -> bool uses { Input } { Input.held(Key.Space) }\ntest \"input\" { let _ = read() }",
+        "fn w() uses { Window } {}\nfn main() { with { Window.Virtual(width: 800, height: 600) } { w() } }",
+        "fn a() uses { Audio } {}\ntest \"audio\" { with { Audio.Capture } { a() } }",
         "capability Mail { fn send() -> bool }\nfn main() -> bool uses { Mail } { Mail.send() }",
         "capability Mail { fn send() -> bool }\ntest \"mail\" uses { Mail } { let _ = Mail.send() }",
         "capability Mail { fn send() -> bool }\nfn main() uses { Mail } {}",
@@ -183,7 +181,10 @@ fn rejects_unimplemented_capability_providers_in_main_and_tests() {
         );
     }
 
-    // Library signatures remain checkable, and Gpu.Null remains active in main/test.
+    // Clock, Fs, Net, Random, Env, Args, and Gpu are now runtime_active.
+    let active_ok = "fn main() -> f32 { with { Clock.Fixed(dt: 0.5) } { Clock.delta_secs() } }\ntest \"clock\" { with { Clock.Fixed(dt: 0.5) } { let _ = Clock.delta_secs() } }";
+    assert!(check_errors(active_ok).is_empty(), "{:?}", check_errors(active_ok));
+
     let lib_ok = "fn dt() -> f32 uses { Clock } { Clock.delta_secs() }\nfn run() -> f32 { with { Clock.Fixed(dt: 0.5) } { dt() } }";
     assert!(check_errors(lib_ok).is_empty(), "{:?}", check_errors(lib_ok));
 

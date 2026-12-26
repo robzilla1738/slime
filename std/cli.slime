@@ -1,0 +1,46 @@
+//! Layer 2 (Collections) typed CLI flag parser built on `comptime for f in T.fields` (`T09`).
+
+pub fn parse_flags<T>(args: [str], mut out: T) -> Result<T, FmtError> {
+    let mut i = 0usize
+    while i < args.len() {
+        let arg = args[i]
+        if let Some((key, val)) = arg.split_once("=") {
+            comptime for f in T.fields {
+                if key == f.name {
+                    if f.ty == "bool" {
+                        out.(f) = val.parse.<bool>()?
+                    } else if f.ty == "i32" {
+                        out.(f) = val.parse.<i32>()?
+                    } else if f.ty == "u32" {
+                        out.(f) = val.parse.<u32>()?
+                    } else if f.ty == "i64" {
+                        out.(f) = val.parse.<i64>()?
+                    } else if f.ty == "u64" {
+                        out.(f) = val.parse.<u64>()?
+                    } else if f.ty == "f64" {
+                        out.(f) = val.parse.<f64>()?
+                    } else if f.ty == "String" {
+                        out.(f) = val.to_string()
+                    }
+                }
+            }
+        }
+        i += 1usize
+    }
+    Ok(out)
+}
+
+struct CliCfg {
+    host: String,
+    port: u32,
+    verbose: bool,
+}
+
+test "cli parse_flags" {
+    let mut defaults = CliCfg { host: String.from("localhost"), port: 8080u32, verbose: false }
+    let args = ["host=example.com", "port=9090", "verbose=true"]
+    let Ok(cfg) = parse_flags(args, mut defaults) else { assert false; return }
+    assert cfg.host == "example.com"
+    assert cfg.port == 9090u32
+    assert cfg.verbose
+}
