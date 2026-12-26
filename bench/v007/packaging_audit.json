@@ -1,0 +1,103 @@
+{
+  "schema_version": 1,
+  "release_target": "0.0.7",
+  "current_manifest_version": "0.0.6",
+  "base_commit": "5ddc2b57b42705cca934d00407df6062a977bf49",
+  "deliverables_commit": "8a0cd9b",
+  "kit_commit": "72c96ca29d25",
+  "host": {
+    "platform": "darwin",
+    "arch": "arm64",
+    "cargo_rustc": "1.100.1",
+    "clang_llvm": "23.1.8",
+    "lld": "23",
+    "python": "3.15.3",
+    "node": "v26.15.1"
+  },
+  "version_check": {
+    "command": "python3 -B tools/dist/check-version.py target/release/slime",
+    "status": "pass",
+    "output": "Slime 0.0.6 matches the workspace, browser compiler and distribution manifests"
+  },
+  "toolchain_archive": {
+    "file": "slime-0.0.6-macos-arm64.tar.gz",
+    "bytes": 10033533,
+    "budget_bytes": 15728640,
+    "headroom_bytes": 5695107,
+    "within_budget": true,
+    "sha256": "83815aa1ebba67fdfd3c23ac97a37f56b25ba5b27d9a1128769837bdaf26af46",
+    "build_binary_sha256": "0ba4257a1b36991cc67d91f72045f0ebf649a451174cc128e27ffdcbcbbbf11d",
+    "installed_binary_sha256": "47f0cfeb043579b163615412c5df30faa001af33d524dd0edb9dcff7db4007e8",
+    "files_sha256": "08df1cb14897557941855c4e7673f0caaad2b56884e56392410da49945efebaf",
+    "verify_preview": "pass",
+    "audio_clap_validator": "44 run, 35 passed, 0 failed, 0 warnings, 9 skipped",
+    "isolated_sha256sums": "pass",
+    "skill_doc_codeblocks": "pass (69 verified: check=8, run=32, compile_fail=29, ignore=0)"
+  },
+  "offline_sdk_kit": {
+    "file": "slime-0.0.6-72c96ca29d25-macos-arm64.tar.gz",
+    "baseline_before_fix_bytes": 10241137,
+    "baseline_before_fix_sha256": "a0ba7302a90a16f5752e51f10d06fe807c4a6ab496abd1fb0bb25f94274244d7",
+    "fix_applied": "Enabled existing CARGO_PROFILE_RELEASE_LTO=fat, CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1, and --config tools/dist/linux-kit.toml on macOS ARM64 in tools/dist/package-kit.sh (Python gzip retained; no libdeflate dependency added).",
+    "bytes": 8279114,
+    "budget_bytes": 10000000,
+    "headroom_bytes": 1720886,
+    "within_budget": true,
+    "sha256": "6da40d3251a37077dd5830bbf9223ff21d46954326eafa36c5bcf1ee5ae5c123",
+    "notices_third_party_packages": 89,
+    "slime_smoke": "pass",
+    "files_sha256": "pass",
+    "clean_install_end_to_end": "pass"
+  },
+  "required_v007_archive_files": [
+    "share/slime/runtime/slime-rt-io/slime_io_v1.c",
+    "share/slime/runtime/slime-rt-io/slime_net_v1.c",
+    "share/slime/runtime/slime-rt-io/slime_cap_clock.c",
+    "share/slime/runtime/slime-rt-io/slime_cap_fs.c",
+    "share/slime/runtime/slime-rt-io/slime_cap_net.c",
+    "share/slime/runtime/slime-rt-store/slime_store.c",
+    "share/slime/runtime/slime-rt-store/slime_cap_db.c",
+    "share/slime/runtime/slime-rt-tls/slime_tls.c",
+    "share/slime/contracts/v007_ops.toml",
+    "share/slime/skills/slime/SKILL.md"
+  ],
+  "staging_fix": "tools/dist/stage-runtime.sh now stages contracts/v007_ops.toml into share/slime/contracts/v007_ops.toml (all listed runtime/*.c files were already staged).",
+  "api_reference": {
+    "generator": "tools/gen_v007_api_docs.py",
+    "output": "docs/v0.0.7-api-reference.md",
+    "source": "contracts/v007_ops.toml",
+    "ops_count": 65,
+    "check_mode": "pass"
+  },
+  "tutorial_verification": {
+    "doc": "docs/v0.0.7-tutorial.md",
+    "verifier": "tools/verify_v007_tutorial.py",
+    "sh_blocks_executed": 10,
+    "toolchain_clean_install": "pass",
+    "offline_sdk_kit_clean_install": "pass",
+    "demo_shop_native_raw_bytes": 33672,
+    "demo_shop_native_code_bytes": 252,
+    "demo_shop_native_gzip_bytes": 1234,
+    "demo_shop_native_dylibs": [
+      "/usr/lib/libSystem.B.dylib"
+    ]
+  },
+  "single_file_server_example": {
+    "source": "examples/v007_single_file_server.slime",
+    "check": "pass (0 errors, 0 warnings)",
+    "deny_by_default_exit": 13,
+    "loopback_fragmented_http_200": "pass",
+    "native_raw_bytes": 54008,
+    "native_code_bytes": 8888,
+    "native_gzip_bytes": 7325,
+    "native_dylibs": [
+      "/usr/lib/libSystem.B.dylib"
+    ]
+  },
+  "limitations": [
+    "Measured on macOS ARM64 only; Linux x86-64 kit/toolchain builds must run on Linux CI before v0.0.7 release promotion.",
+    "Cargo.toml, crates/slime-wasm/Cargo.toml, Cargo.lock, and tools/dist/* remain at 0.0.6 until the release-freeze version bump.",
+    "W8 Lens SDK member embedding is skipped on macOS ARM64 (linux-x64 only in bench/v03/w8/archive.mjs).",
+    "Process-crash survival in SQLite WAL mode does not establish physical power-loss durability."
+  ]
+}
