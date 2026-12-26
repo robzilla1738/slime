@@ -8859,14 +8859,18 @@ fn emit_intrinsic_function(
             let _ = writeln!(out, "  ret {ret_hdr} %p0");
         }
         MirIntrinsic::SharedGet { inner_ty, .. } => {
-            let (_, al) = llvm_type_size_align(m, inner_ty, target);
-            let pay_off = slime_mir::align_up(8, al.max(1));
-            let lty = llvm_type(m, inner_ty);
-            let _ = writeln!(out, "  %h = extractvalue {} %p0, 0", llvm_type(m, &f.locals[0].ty));
-            let _ = writeln!(out, "  %blk = inttoptr i64 %h to ptr");
-            let _ = writeln!(out, "  %pay = getelementptr i8, ptr %blk, i64 {pay_off}");
-            let _ = writeln!(out, "  %val = load {lty}, ptr %pay, align {al}");
-            let _ = writeln!(out, "  ret {ret_hdr} %val");
+            if ret_hdr == "void" {
+                let _ = writeln!(out, "  ret void");
+            } else {
+                let (_, al) = llvm_type_size_align(m, inner_ty, target);
+                let pay_off = slime_mir::align_up(8, al.max(1));
+                let lty = llvm_type(m, inner_ty);
+                let _ = writeln!(out, "  %h = extractvalue {} %p0, 0", llvm_type(m, &f.locals[0].ty));
+                let _ = writeln!(out, "  %blk = inttoptr i64 %h to ptr");
+                let _ = writeln!(out, "  %pay = getelementptr i8, ptr %blk, i64 {pay_off}");
+                let _ = writeln!(out, "  %val = load {lty}, ptr %pay, align {al}");
+                let _ = writeln!(out, "  ret {ret_hdr} %val");
+            }
         }
         MirIntrinsic::SharedRefCount { .. } => {
             let _ = writeln!(out, "  %h = extractvalue {} %p0, 0", llvm_type(m, &f.locals[0].ty));
@@ -8966,6 +8970,9 @@ fn emit_intrinsic_function(
                     call_args.push(format!("{c_lty} %dv_{}", vt.id.0));
                 }
                 for (i, l) in f.param_locals().iter().enumerate().skip(1) {
+                    if matches!(l.ty, Type::Unit) {
+                        continue;
+                    }
                     let plty = llvm_type(m, &l.ty);
                     call_args.push(format!("{plty} %p{i}"));
                 }

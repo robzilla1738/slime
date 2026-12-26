@@ -2890,6 +2890,9 @@ extern "C" fn rt_shared_drop_take(
                 return TrapCode::Panic as u32;
             };
             let n = byte_len as usize;
+            if n > buf.as_bytes().len() {
+                return TrapCode::OutOfBounds as u32;
+            }
             if n > 0
                 && with_bytes_mut(out_payload_ptr, n, |dst| {
                     dst.copy_from_slice(&buf.as_bytes()[..n]);

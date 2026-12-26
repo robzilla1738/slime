@@ -3419,6 +3419,21 @@ fn c_abi_cl_type(ty: &Type, ptr_ty: ClType) -> Result<Option<ClType>, String> {
     }
 }
 
+fn load_direct_word(fb: &mut FunctionBuilder<'_>, ptr: ClValue, ty: &Type) -> ClValue {
+    match ty {
+        Type::Unit => fb.ins().iconst(types::I64, 0),
+        Type::Bool => {
+            let b = fb.ins().load(types::I8, MemFlagsData::new(), ptr, 0);
+            fb.ins().uextend(types::I64, b)
+        }
+        Type::I32 | Type::U32 | Type::F32 => {
+            let w = fb.ins().load(types::I32, MemFlagsData::new(), ptr, 0);
+            fb.ins().uextend(types::I64, w)
+        }
+        _ => fb.ins().load(types::I64, MemFlagsData::new(), ptr, 0),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compile_extern_c_stub(
     jit: &mut JITModule,
@@ -3841,21 +3856,30 @@ fn compile_intrinsic_stub(
                 let recv = if wants_ref || !is_direct_arg_type(&vt.concrete_ty) {
                     data_ptr
                 } else {
-                    fb.ins().load(types::I64, MemFlagsData::new(), data_ptr, 0)
+                    load_direct_word(&mut fb, data_ptr, &vt.concrete_ty)
                 };
                 fb.ins().store(MemFlagsData::new(), recv, ca_ptr, 0);
                 let cst = emit_stub_dispatch_fid(&mut fb, ptr_ty, sig_ref, ctx_ptr, mf, ca_ptr, ret_ptr);
                 emit_stub_check_status(&mut fb, cst);
                 if *consumes && owned {
+                    // Re-resolve `data_id` in case `mf` freed it re-entrantly.
+                    let rst = call_helper(
+                        &mut fb,
+                        jit,
+                        Helper::FatResolve,
+                        &[ctx_ptr, data_id, owned_v, res_ptr],
+                    )?;
+                    emit_stub_check_status(&mut fb, rst);
+                    let live_ptr = fb.ins().load(ptr_ty, MemFlagsData::new(), res_ptr, 0);
                     if let Some(df) = vt.drop_fn {
                         let df_ref = matches!(
                             mir_module.functions[df.index()].locals.first().map(|l| &l.ty),
                             Some(Type::Ref { .. })
                         );
                         let darg = if df_ref || !is_direct_arg_type(&vt.concrete_ty) {
-                            data_ptr
+                            live_ptr
                         } else {
-                            fb.ins().load(types::I64, MemFlagsData::new(), data_ptr, 0)
+                            load_direct_word(&mut fb, live_ptr, &vt.concrete_ty)
                         };
                         fb.ins().store(MemFlagsData::new(), darg, ca_ptr, 0);
                         let dst = emit_stub_dispatch_fid(&mut fb, ptr_ty, sig_ref, ctx_ptr, df, ca_ptr, dret_ptr);
@@ -3937,7 +3961,7 @@ fn compile_intrinsic_stub(
                     let darg = if df_ref || !is_direct_arg_type(&vt.concrete_ty) {
                         data_ptr
                     } else {
-                        fb.ins().load(types::I64, MemFlagsData::new(), data_ptr, 0)
+                        load_direct_word(&mut fb, data_ptr, &vt.concrete_ty)
                     };
                     fb.ins().store(MemFlagsData::new(), darg, ca_ptr, 0);
                     let dst = emit_stub_dispatch_fid(&mut fb, ptr_ty, sig_ref, ctx_ptr, df, ca_ptr, dret_ptr);

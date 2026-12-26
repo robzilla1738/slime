@@ -375,7 +375,31 @@ impl<'m> Vm<'m> {
                         VmError::Runtime("Shared<T> slot vanished during drop".into())
                     })?;
                     if let Some(df) = drop_fn {
-                        let _ = self.run_nested_call(df, vec![val], span, caps, tracer)?;
+                        if matches!(
+                            self.module.functions[df.index()]
+                                .locals
+                                .first()
+                                .map(|l| &l.ty),
+                            Some(Type::Ref { .. })
+                        ) {
+                            let hid = self.next_heap_id;
+                            self.next_heap_id += 1;
+                            self.heap_cells.insert(hid, val);
+                            let res = self.run_nested_call(
+                                df,
+                                vec![Value::Ref(RefTarget::Heap {
+                                    alloc_id: hid,
+                                    steps: Vec::new(),
+                                })],
+                                span,
+                                caps,
+                                tracer,
+                            );
+                            let _ = self.heap_cells.remove(&hid);
+                            let _ = res?;
+                        } else {
+                            let _ = self.run_nested_call(df, vec![val], span, caps, tracer)?;
+                        }
                     }
                     self.free_count += 1;
                     self.drop_count += 1;
@@ -453,6 +477,27 @@ impl<'m> Vm<'m> {
                     Some(Type::Ref { .. })
                 );
                 let recv = if owned {
+                    if let Some(&actual_vt) = self.fat_cell_vtables.get(&data_id) {
+                        if actual_vt.0 as u64 != vt_id {
+                            return Err(self.record_trap(
+                                TrapCode::InvalidEnumTag,
+                                TrapOperandKind::None,
+                                data_id,
+                                vt_id,
+                                "FatPtrCall vtable mismatch on owned object",
+                                span,
+                            ));
+                        }
+                    } else {
+                        return Err(self.record_trap(
+                            TrapCode::StaleHandle,
+                            TrapOperandKind::None,
+                            data_id,
+                            vt_id,
+                            "FatPtrCall on dropped owned object",
+                            span,
+                        ));
+                    }
                     if wants_ref {
                         if !self.heap_cells.contains_key(&data_id) {
                             return Err(self.record_trap(

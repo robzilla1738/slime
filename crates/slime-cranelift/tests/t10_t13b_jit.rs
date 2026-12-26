@@ -212,6 +212,143 @@ fn t10_cranelift_jit_verify_matches_vm_for_shared_dyn_and_closures() {
     ));
 }
 
+#[test]
+fn t10_jit_verify_small_i32_and_bool_box_dyn_and_ref_shared_drop() {
+    let mut m = Module::new("t10_small_payloads");
+    let g_drops = m.add_global(GlobalDef {
+        id: slime_mir::GlobalId(0),
+        name: "drops".into(),
+        ty: Type::U64,
+        init: ConstValue::U64(0),
+        is_param: false,
+        is_mut: true,
+        span: sp(),
+    });
+    let sh_sid = m.add_struct(StructDef {
+        id: slime_mir::StructId(0),
+        name: "SharedI32".into(),
+        fields: vec![FieldDef { name: "ptr".into(), ty: Type::U64, span: sp(), default_value: None }],
+        is_copy: false,
+        is_world: false,
+        span: sp(),
+    });
+    m.shared_structs.insert(sh_sid, Type::I32);
+    let box_sid = m.add_struct(StructDef {
+        id: slime_mir::StructId(0),
+        name: "BoxSmall".into(),
+        fields: vec![
+            FieldDef { name: "data".into(), ty: Type::U64, span: sp(), default_value: None },
+            FieldDef { name: "vtable".into(), ty: Type::U64, span: sp(), default_value: None },
+        ],
+        is_copy: false,
+        is_world: false,
+        span: sp(),
+    });
+    m.fat_ptr_structs.insert(box_sid, FatPtrDef { owned: true });
+
+    let bump = |m: &mut Module, name: &str, pty: Type, inc: u64| {
+        let mut f = Function::new(name, Type::Unit, sp());
+        f.add_param("x", pty, false, sp());
+        let g = f.add_local("g", Type::U64, false, sp());
+        let n = f.add_local("n", Type::U64, false, sp());
+        let bb = f.add_block();
+        f.block_mut(bb).push(Statement::Assign { place: Place::local(g), rvalue: Rvalue::ReadGlobal(g_drops), span: sp() });
+        f.block_mut(bb).push(Statement::Assign { place: Place::local(n), rvalue: Rvalue::BinaryOp { op: BinOp::WrapAdd, lhs: Operand::copy_local(g), rhs: Operand::Const(ConstValue::U64(inc)) }, span: sp() });
+        f.block_mut(bb).push(Statement::WriteGlobal { global: g_drops, value: Operand::copy_local(n), span: sp() });
+        f.block_mut(bb).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span: sp() });
+        m.add_function(f)
+    };
+    let drop_sh_ref = bump(&mut m, "drop_sh_ref", Type::Ref { mutable: false, inner: Box::new(Type::I32) }, 1);
+    let drop_i32 = bump(&mut m, "drop_i32", Type::I32, 10);
+    let drop_bool = bump(&mut m, "drop_bool", Type::Bool, 100);
+
+    let eval_i32 = {
+        let mut f = Function::new("eval_i32", Type::I32, sp());
+        let x = f.add_param("x", Type::I32, false, sp());
+        let r = f.add_local("r", Type::I32, false, sp());
+        let bb = f.add_block();
+        f.block_mut(bb).push(Statement::Assign { place: Place::local(r), rvalue: Rvalue::BinaryOp { op: BinOp::WrapAdd, lhs: Operand::copy_local(x), rhs: Operand::Const(ConstValue::I32(2)) }, span: sp() });
+        f.block_mut(bb).set_term(Terminator::Return { value: Operand::copy_local(r), span: sp() });
+        m.add_function(f)
+    };
+    let eval_bool = {
+        let mut f = Function::new("eval_bool", Type::I32, sp());
+        let b = f.add_param("b", Type::Bool, false, sp());
+        let bb = f.add_block();
+        let bt = f.add_block();
+        let bf = f.add_block();
+        f.block_mut(bb).set_term(Terminator::Branch { cond: Operand::copy_local(b), then_block: bt, else_block: bf, span: sp() });
+        f.block_mut(bt).set_term(Terminator::Return { value: Operand::Const(ConstValue::I32(7)), span: sp() });
+        f.block_mut(bf).set_term(Terminator::Return { value: Operand::Const(ConstValue::I32(3)), span: sp() });
+        m.add_function(f)
+    };
+    let vt_i32 = m.add_vtable(VtableDef { id: slime_mir::VtableId(0), concrete_ty: Type::I32, drop_fn: Some(drop_i32), methods: vec![eval_i32] });
+    let vt_bool = m.add_vtable(VtableDef { id: slime_mir::VtableId(0), concrete_ty: Type::Bool, drop_fn: Some(drop_bool), methods: vec![eval_bool] });
+
+    let add_intr = |m: &mut Module, name: &str, params: Vec<(&str, Type)>, ret: Type, intr: MirIntrinsic| {
+        let mut f = Function::new(name, ret, sp());
+        for (pn, pt) in params {
+            f.add_param(pn, pt, false, sp());
+        }
+        f.intrinsic = Some(intr);
+        m.add_function(f)
+    };
+    let sh_new = add_intr(&mut m, "sh_new", vec![("v", Type::I32)], Type::Struct(sh_sid), MirIntrinsic::SharedNew { inner_ty: Type::I32, shared_struct: sh_sid });
+    let sh_drop = add_intr(&mut m, "sh_drop", vec![("s", Type::Struct(sh_sid))], Type::Unit, MirIntrinsic::SharedDrop { inner_ty: Type::I32, shared_struct: sh_sid, drop_fn: Some(drop_sh_ref) });
+    let mk_i32 = add_intr(&mut m, "mk_i32", vec![("v", Type::I32)], Type::Struct(box_sid), MirIntrinsic::FatPtrMake { fat_struct: box_sid, vtable: vt_i32, data_ty: Type::I32, owned: true });
+    let mk_bool = add_intr(&mut m, "mk_bool", vec![("v", Type::Bool)], Type::Struct(box_sid), MirIntrinsic::FatPtrMake { fat_struct: box_sid, vtable: vt_bool, data_ty: Type::Bool, owned: true });
+    let call_once = add_intr(&mut m, "call_once", vec![("b", Type::Struct(box_sid))], Type::I32, MirIntrinsic::FatPtrCall { fat_struct: box_sid, method_index: 0, consumes: true });
+
+    let run = {
+        let mut f = Function::new("run_small", Type::U64, sp());
+        f.is_pub = true;
+        let s = f.add_local("s", Type::Struct(sh_sid), false, sp());
+        let bi = f.add_local("bi", Type::Struct(box_sid), false, sp());
+        let bb_obj = f.add_local("bb_obj", Type::Struct(box_sid), false, sp());
+        let r1 = f.add_local("r1", Type::I32, false, sp());
+        let r2 = f.add_local("r2", Type::I32, false, sp());
+        let sum = f.add_local("sum", Type::I32, false, sp());
+        let su = f.add_local("su", Type::U32, false, sp());
+        let s64 = f.add_local("s64", Type::U64, false, sp());
+        let d = f.add_local("d", Type::U64, false, sp());
+        let out = f.add_local("out", Type::U64, false, sp());
+        let b: Vec<_> = (0..7).map(|_| f.add_block()).collect();
+        f.block_mut(b[0]).set_term(Terminator::Call { callee: Operand::FuncRef(sh_new), args: vec![Operand::Const(ConstValue::I32(5))], dst: Some(Place::local(s)), next: b[1], span: sp() });
+        f.block_mut(b[1]).set_term(Terminator::Call { callee: Operand::FuncRef(sh_drop), args: vec![Operand::move_local(s)], dst: None, next: b[2], span: sp() });
+        f.block_mut(b[2]).set_term(Terminator::Call { callee: Operand::FuncRef(mk_i32), args: vec![Operand::Const(ConstValue::I32(40))], dst: Some(Place::local(bi)), next: b[3], span: sp() });
+        f.block_mut(b[3]).set_term(Terminator::Call { callee: Operand::FuncRef(call_once), args: vec![Operand::move_local(bi)], dst: Some(Place::local(r1)), next: b[4], span: sp() });
+        f.block_mut(b[4]).set_term(Terminator::Call { callee: Operand::FuncRef(mk_bool), args: vec![Operand::Const(ConstValue::Bool(true))], dst: Some(Place::local(bb_obj)), next: b[5], span: sp() });
+        f.block_mut(b[5]).set_term(Terminator::Call { callee: Operand::FuncRef(call_once), args: vec![Operand::move_local(bb_obj)], dst: Some(Place::local(r2)), next: b[6], span: sp() });
+        let blk = f.block_mut(b[6]);
+        blk.push(Statement::Assign { place: Place::local(sum), rvalue: Rvalue::BinaryOp { op: BinOp::WrapAdd, lhs: Operand::copy_local(r1), rhs: Operand::copy_local(r2) }, span: sp() });
+        blk.push(Statement::Assign { place: Place::local(su), rvalue: Rvalue::Cast { kind: CastKind::I32ToU32Wrap, operand: Operand::copy_local(sum) }, span: sp() });
+        blk.push(Statement::Assign { place: Place::local(s64), rvalue: Rvalue::Cast { kind: CastKind::U32ToU64, operand: Operand::copy_local(su) }, span: sp() });
+        blk.push(Statement::Assign { place: Place::local(d), rvalue: Rvalue::ReadGlobal(g_drops), span: sp() });
+        blk.push(Statement::Assign { place: Place::local(out), rvalue: Rvalue::BinaryOp { op: BinOp::WrapAdd, lhs: Operand::copy_local(s64), rhs: Operand::copy_local(d) }, span: sp() });
+        blk.set_term(Terminator::Return { value: Operand::copy_local(out), span: sp() });
+        m.add_function(f)
+    };
+    m.entry_points = vec![run];
+    verify_module(&m).expect("verify small");
+
+    // 42 + 7 + (1 + 10 + 100) = 160
+    let mut vm = Vm::new(&m);
+    assert_eq!(vm.call_by_name("run_small", vec![]).expect("vm"), Value::U64(160));
+    assert_eq!(vm.alloc_count, vm.free_count);
+
+    let mut jit = LiveSession::new(
+        m,
+        JitOptions {
+            verify_mode: VerifyMode::Structural,
+            verify_memory: true,
+            ..JitOptions::default()
+        },
+    )
+    .expect("compile jit");
+    assert_eq!(jit.call_by_name("run_small", vec![]).expect("jit"), Value::U64(160));
+    assert_eq!(jit.alloc_count(), jit.free_count());
+}
+
 #[cfg(unix)]
 #[test]
 fn t13b_extern_c_libz_and_sqlite3_parity_across_vm_and_cranelift() {
