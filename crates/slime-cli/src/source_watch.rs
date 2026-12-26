@@ -14,7 +14,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 pub(crate) type Snapshot = BTreeMap<PathBuf, Option<blake3::Hash>>;
-pub(crate) const SETTLE_TIME: Duration = Duration::from_millis(3);
+pub(crate) const SETTLE_TIME: Duration = Duration::from_millis(1);
 
 #[derive(Default)]
 pub(crate) struct Inputs {

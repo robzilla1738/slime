@@ -235,6 +235,22 @@ async function start() {
   $("compare").onclick = () => { comparePending = true; };
   pause();
   let start = performance.now(), frames = 0, duration = 0;
+  const ring = new Float64Array(512);
+  let ringLen = 0, ringPos = 0, fallbackReason = reason ?? null, cpuDispatches = 0;
+  globalThis.orbitTelemetry = () => {
+    const sorted = Array.from(ring.subarray(0, ringLen)).sort((a,b) => a-b);
+    const q = p => sorted.length ? sorted[Math.min(sorted.length-1, Math.ceil(p*sorted.length)-1)] : 0;
+    const s = gpu?.stats ?? {dispatches:0,allocations:0,bytesUploaded:0,bytesReadBack:0,syncs:0,extraCopies:0};
+    return {
+      activeParticles: count, workgroupSize: 64, lastWorkgroupLanes: count % 64 || 64,
+      backend: active, hasGpu: !!gpu, fallbackReason, paused,
+      loggedSteps: used / input.length, cpuDispatches,
+      dispatches: s.dispatches, allocations: s.allocations,
+      bytesUploaded: s.bytesUploaded, bytesReadBack: s.bytesReadBack,
+      syncs: s.syncs, extraCopies: s.extraCopies,
+      frameSamples: ringLen, frameMs: {p50:q(.5),p95:q(.95),p99:q(.99)},
+    };
+  };
   window.onresize = () => { resized = true; };
 
   async function frame() {
@@ -259,6 +275,7 @@ async function start() {
     if (advance || redraw) {
       if (advance && !useGPU) {
         await cpuStep(input);
+        cpuDispatches++;
         uploaded = false;
       }
       if (gpu) {
@@ -271,7 +288,11 @@ async function start() {
       } else draw();
       if (!lost) recovering = false;
       if (advance) {
-        duration += performance.now()-before;
+        const dt = performance.now()-before;
+        duration += dt;
+        ring[ringPos] = dt;
+        ringPos = (ringPos + 1) % ring.length;
+        if (ringLen < ring.length) ringLen++;
         frames++;
       }
     }

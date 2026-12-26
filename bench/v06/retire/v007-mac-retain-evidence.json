@@ -1,0 +1,72 @@
+{
+  "host": "Apple M5 Max (Darwin arm64, 18 cores, 128 GiB RAM)",
+  "compiler": "b8b149ea891212435372d47f8863547c5198ce2",
+  "compilerFull": "b8b149ea891212435372d47f8863547c5198ce2",
+  "targetCpu": "apple-m1",
+  "objectBytes": 3880,
+  "textBytes": 2692,
+  "verification": {
+    "mixedRetain": {
+      "cases": 11388,
+      "passes": 34164,
+      "handleChecks": 36468956,
+      "densePairs": 18702463,
+      "evenChunks": 3439,
+      "oddChunks": 3561,
+      "shortEven": 34
+    },
+    "irregularRetain": {
+      "irregular": 4160,
+      "cases": 7201,
+      "passes": 21603,
+      "rows": 1388364
+    },
+    "projectedRetain": {
+      "cases": 3924,
+      "passes": 11772,
+      "survivors": 5179439,
+      "negativeZero": 9131,
+      "positiveZero": 1348462,
+      "nan": 44700,
+      "infinite": 36486
+    },
+    "columnMasksPassed": 143617
+  },
+  "roofline300RepUs": {
+    "clock": "CLOCK_UPTIME_RAW (41.67ns tick)",
+    "n": 50000,
+    "allAlive": {
+      "rawUnfilteredNeon": 10.40,
+      "neonWithAllAliveCheck": 10.49,
+      "handwrittenFusedSinglePassNeon": 10.68,
+      "slimeColumnsFilter": 11.09,
+      "gapToFusedNeonPct": 3.7,
+      "gapToRawNeonPct": 6.2
+    },
+    "tenPctAlternating": {
+      "slimeColumnsFilter": 8.20,
+      "handwrittenCNeonNoCtpop": 9.70,
+      "note": "Slime sparse_copy beats handwritten C NEON by 15.5% and sits below the historical M5 Max split-forward median (8.67us)"
+    },
+    "scanZOnlyNeon": 1.60
+  },
+  "experimentsReverted": [
+    {
+      "name": "check_full_same_target",
+      "reason": "LLVM if-converted check_full into cmn+cnt.8b+addv.8b+fmov+ccmp, executing ctpop on 100% alive chunks anyway (+0.000 to +0.008 ratio)."
+    },
+    {
+      "name": "sparse_pair_2x_unroll",
+      "reason": "Spilled base pointers [sp,#0x8]/[sp,#0x10]/[sp,#0x44] and increased text size 2692->2812 B; 200-rep low-jitter bench regressed 10% alt (1.14x) and 100% alive (1.11x)."
+    },
+    {
+      "name": "alive_all_rows_distinct_block",
+      "reason": "Avoided ccmp and ctpop on 100% alive, but added 664 B text (2692->3356 B) for only 0.9995 ratio (10.90us vs 10.90us over 300 reps) because the loop is already at 96.3% of fused NEON roofline."
+    },
+    {
+      "name": "gpr_swar_popcount_microbench",
+      "reason": "NEON cnt.8b+addv.8b+fmov measured 0.47ns vs GPR SWAR 0.82ns (1.38ns on 100% alive)."
+    }
+  ],
+  "conclusion": "Honest roofline finding: no speculative IR churn landed in crates/slime-llvm/src/columns.rs because current codegen is already within 3.7% of hand-written fused 1-pass NEON on 100% alive (11.09us vs 10.68us) and 15.5% faster than hand-written C NEON on 10% alternating (8.20us vs 9.70us). Closing the remaining 0.41us on 100% alive requires a separate single-pass fused chunk kernel or split-baseline rebuild in a future pass; all retain correctness suites remain 100% green."
+}

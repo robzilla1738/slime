@@ -1,0 +1,20 @@
+{
+  "ok": true,
+  "compiler": "b8b149ea891212435372d47f80e9918ef626463a7a696aefb8863547c5198ce2",
+  "seed": "0x20260007",
+  "batches": 32,
+  "fnsPerBatch": 320,
+  "generatedPrograms": 10240,
+  "curatedChecks": 60,
+  "backendExecutions": 41200,
+  "categories": {
+    "higher_order_generics": 1707,
+    "numeric_edges": 1707,
+    "aliases": 1707,
+    "field_loans": 1707,
+    "slices": 1706,
+    "owned_returns": 1706
+  },
+  "elapsedMs": 42514,
+  "failures": []
+}

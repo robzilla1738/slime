@@ -90,6 +90,8 @@ struct NagaLowerer<'a> {
     div_rn: Option<Handle<Function>>,
     normalize: HashMap<GpuVecSize, Handle<Function>>,
     struct_types: HashMap<(GpuStructId, Option<LayoutRule>), Handle<Type>>,
+    std140_wrappers: HashMap<String, Handle<Type>>,
+    std140_aligned_structs: Vec<(Handle<Type>, u32)>,
     scalar_types: HashMap<GpuScalar, Handle<Type>>,
     vec_types: HashMap<(GpuVecSize, GpuScalar), Handle<Type>>,
     mat_types: HashMap<(GpuVecSize, GpuVecSize), Handle<Type>>,
@@ -108,6 +110,8 @@ impl<'a> NagaLowerer<'a> {
             div_rn: None,
             normalize: HashMap::new(),
             struct_types: HashMap::new(),
+            std140_wrappers: HashMap::new(),
+            std140_aligned_structs: Vec::new(),
             scalar_types: HashMap::new(),
             vec_types: HashMap::new(),
             mat_types: HashMap::new(),
@@ -272,6 +276,130 @@ impl<'a> NagaLowerer<'a> {
         h
     }
 
+    fn needs_std140_array_wrapper(elem: &GpuType) -> bool {
+        matches!(
+            elem,
+            GpuType::Scalar(_)
+                | GpuType::Vector {
+                    size: GpuVecSize::Bi,
+                    ..
+                }
+        )
+    }
+
+    fn intern_std140_array_elem(&mut self, elem: &GpuType) -> Result<Handle<Type>, GpuError> {
+        let (key, elem_ty, elem_size) = match elem {
+            GpuType::Scalar(s) => {
+                let tag = match s {
+                    GpuScalar::Bool => "Bool",
+                    GpuScalar::I32 => "I",
+                    GpuScalar::U32 => "U",
+                    GpuScalar::F32 => "F",
+                };
+                (format!("SlimeUniformElem{tag}"), self.intern_scalar(*s), 4u32)
+            }
+            GpuType::Vector {
+                size: GpuVecSize::Bi,
+                scalar,
+            } => {
+                let tag = match scalar {
+                    GpuScalar::Bool => "VecTwoBool",
+                    GpuScalar::I32 => "VecTwoI",
+                    GpuScalar::U32 => "VecTwoU",
+                    GpuScalar::F32 => "VecTwoF",
+                };
+                (
+                    format!("SlimeUniformElem{tag}"),
+                    self.intern_vec(GpuVecSize::Bi, *scalar),
+                    8u32,
+                )
+            }
+            _ => return self.intern_type(elem, Some(LayoutRule::Std140)),
+        };
+        if let Some(&h) = self.std140_wrappers.get(&key) {
+            return Ok(h);
+        }
+        let u32_ty = self.intern_scalar(GpuScalar::U32);
+        let mut members = vec![StructMember {
+            name: Some("value".into()),
+            ty: elem_ty,
+            binding: None,
+            offset: 0,
+        }];
+        let mut offset = elem_size;
+        let mut pad_idx = 0u32;
+        while offset < 16 {
+            members.push(StructMember {
+                name: Some(format!("pad{pad_idx}")),
+                ty: u32_ty,
+                binding: None,
+                offset,
+            });
+            offset += 4;
+            pad_idx += 1;
+        }
+        let h = self.naga.types.insert(
+            Type {
+                name: Some(key.clone()),
+                inner: TypeInner::Struct { members, span: 16 },
+            },
+            Span::UNDEFINED,
+        );
+        self.std140_wrappers.insert(key, h);
+        self.std140_aligned_structs.push((h, 16));
+        Ok(h)
+    }
+
+    fn intern_std140_mat_bi(&mut self, cols: GpuVecSize) -> Handle<Type> {
+        let count = cols.count();
+        let tag = match cols {
+            GpuVecSize::Bi => "Two",
+            GpuVecSize::Tri => "Three",
+            GpuVecSize::Quad => "Four",
+        };
+        let key = format!("SlimeUniformMat{tag}ByTwo");
+        if let Some(&h) = self.std140_wrappers.get(&key) {
+            return h;
+        }
+        let vec2_ty = self.intern_vec(GpuVecSize::Bi, GpuScalar::F32);
+        let u32_ty = self.intern_scalar(GpuScalar::U32);
+        let mut members = Vec::with_capacity(count as usize * 3);
+        for c in 0..count {
+            let base = c * 16;
+            members.push(StructMember {
+                name: Some(format!("c{c}")),
+                ty: vec2_ty,
+                binding: None,
+                offset: base,
+            });
+            members.push(StructMember {
+                name: Some(format!("pad{c}a")),
+                ty: u32_ty,
+                binding: None,
+                offset: base + 8,
+            });
+            members.push(StructMember {
+                name: Some(format!("pad{c}b")),
+                ty: u32_ty,
+                binding: None,
+                offset: base + 12,
+            });
+        }
+        let h = self.naga.types.insert(
+            Type {
+                name: Some(key.clone()),
+                inner: TypeInner::Struct {
+                    members,
+                    span: count * 16,
+                },
+            },
+            Span::UNDEFINED,
+        );
+        self.std140_wrappers.insert(key, h);
+        self.std140_aligned_structs.push((h, 16));
+        h
+    }
+
     fn intern_type(
         &mut self,
         ty: &GpuType,
@@ -284,9 +412,19 @@ impl<'a> NagaLowerer<'a> {
             )),
             GpuType::Scalar(s) => Ok(self.intern_scalar(*s)),
             GpuType::Vector { size, scalar } => Ok(self.intern_vec(*size, *scalar)),
+            GpuType::Matrix {
+                cols,
+                rows: GpuVecSize::Bi,
+            } if layout_rule == Some(LayoutRule::Std140) => Ok(self.intern_std140_mat_bi(*cols)),
             GpuType::Matrix { cols, rows } => Ok(self.intern_mat(*cols, *rows)),
             GpuType::Array { elem, len } => {
-                let base = self.intern_type(elem, layout_rule)?;
+                let base = if layout_rule == Some(LayoutRule::Std140)
+                    && Self::needs_std140_array_wrapper(elem)
+                {
+                    self.intern_std140_array_elem(elem)?
+                } else {
+                    self.intern_type(elem, layout_rule)?
+                };
                 let nz = NonZeroU32::new(*len).ok_or_else(|| {
                     GpuError::new(GpuErrorKind::Lowering, "fixed array length must be >= 1")
                 })?;
@@ -386,6 +524,37 @@ impl<'a> NagaLowerer<'a> {
                 .map(|f| f.offset + f.stride.unwrap_or(0))
                 .unwrap_or(0)
         });
+        // Add explicit trailing u32 pad members for Std140 structs so MSL (which
+        // omits struct tail padding) and WGSL match `StructLayout::size` identically.
+        if layout_rule == Some(LayoutRule::Std140) && !is_io_struct {
+            if let (Some(total), Some(last_field), Some(last_def)) =
+                (sl.size, sl.fields.last(), def.fields.last())
+            {
+                let natural_end = last_field.offset + last_field.size.unwrap_or(0);
+                let trailing_vec3_auto_padded = matches!(
+                    last_def.ty,
+                    GpuType::Vector {
+                        size: GpuVecSize::Tri,
+                        ..
+                    }
+                ) && total == natural_end + 4;
+                if total > natural_end && !trailing_vec3_auto_padded {
+                    let u32_ty = self.intern_scalar(GpuScalar::U32);
+                    let mut offset = natural_end;
+                    let mut pad_idx = 0u32;
+                    while offset + 4 <= total {
+                        members.push(StructMember {
+                            name: Some(format!("_pad_tail{pad_idx}")),
+                            ty: u32_ty,
+                            binding: None,
+                            offset,
+                        });
+                        offset += 4;
+                        pad_idx += 1;
+                    }
+                }
+            }
+        }
         let alt_exists = self
             .struct_types
             .keys()
@@ -407,6 +576,9 @@ impl<'a> NagaLowerer<'a> {
             },
             nspan,
         );
+        if layout_rule == Some(LayoutRule::Std140) && !is_io_struct && sl.align >= 16 {
+            self.std140_aligned_structs.push((h, sl.align));
+        }
         self.struct_types.insert(key, h);
         Ok(h)
     }
@@ -1463,6 +1635,194 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         self.emit_expr(block, bitcast(signed, ScalarKind::Float))
     }
 
+    fn expr_layout_info(&self, expr: &GpuExpr) -> Option<(LayoutRule, bool)> {
+        match expr {
+            GpuExpr::Global(gid) => match self.lowerer.src.globals.get(gid.0 as usize)?.space {
+                GpuAddressSpace::Uniform => Some((LayoutRule::Std140, false)),
+                GpuAddressSpace::StorageRead
+                | GpuAddressSpace::StorageReadWrite
+                | GpuAddressSpace::WorkGroup => Some((LayoutRule::Std430, false)),
+                GpuAddressSpace::Handle => None,
+            },
+            GpuExpr::Param(idx) if self.storage_bindings.contains_key(idx) => {
+                Some((LayoutRule::Std430, false))
+            }
+            GpuExpr::Field { base, .. } => self.expr_layout_info(base).map(|(r, _)| (r, false)),
+            GpuExpr::Index { base, .. } => {
+                let (rule, _) = self.expr_layout_info(base)?;
+                let wrapped = rule == LayoutRule::Std140
+                    && matches!(
+                        self.infer_expr_type(base),
+                        Ok(GpuType::Array { elem, .. }) if NagaLowerer::needs_std140_array_wrapper(&elem)
+                    );
+                Some((rule, wrapped))
+            }
+            _ => None,
+        }
+    }
+
+    fn needs_std140_convert(&self, ty: &GpuType) -> bool {
+        match ty {
+            GpuType::Matrix {
+                rows: GpuVecSize::Bi,
+                ..
+            } => true,
+            GpuType::Array { elem, .. } => {
+                NagaLowerer::needs_std140_array_wrapper(elem) || self.needs_std140_convert(elem)
+            }
+            GpuType::Struct(sid) => {
+                let std140 = compute_struct_layout(self.lowerer.src, *sid, LayoutRule::Std140);
+                let std430 = compute_struct_layout(self.lowerer.src, *sid, LayoutRule::Std430);
+                if std140 != std430 {
+                    return true;
+                }
+                self.lowerer
+                    .src
+                    .structs
+                    .get(sid.0 as usize)
+                    .is_some_and(|def| {
+                        def.fields
+                            .iter()
+                            .any(|f| self.needs_std140_convert(&f.ty))
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    fn convert_from_std140(
+        &mut self,
+        val: Handle<Expression>,
+        ty: &GpuType,
+        block: &mut Block,
+    ) -> Result<Handle<Expression>, GpuError> {
+        if !self.needs_std140_convert(ty) {
+            return Ok(val);
+        }
+        match ty {
+            GpuType::Matrix {
+                cols,
+                rows: GpuVecSize::Bi,
+            } => {
+                let mut components = Vec::with_capacity(cols.count() as usize);
+                for c in 0..cols.count() {
+                    components.push(self.emit_expr(
+                        block,
+                        Expression::AccessIndex {
+                            base: val,
+                            index: c * 3,
+                        },
+                    ));
+                }
+                let mat_ty = self.lowerer.intern_mat(*cols, GpuVecSize::Bi);
+                Ok(self.emit_expr(
+                    block,
+                    Expression::Compose {
+                        ty: mat_ty,
+                        components,
+                    },
+                ))
+            }
+            GpuType::Array { elem, len } => {
+                let wrapped = NagaLowerer::needs_std140_array_wrapper(elem);
+                let mut components = Vec::with_capacity(*len as usize);
+                for i in 0..*len {
+                    let elem_val = self.emit_expr(
+                        block,
+                        Expression::AccessIndex {
+                            base: val,
+                            index: i,
+                        },
+                    );
+                    let unwrapped = if wrapped {
+                        self.emit_expr(
+                            block,
+                            Expression::AccessIndex {
+                                base: elem_val,
+                                index: 0,
+                            },
+                        )
+                    } else {
+                        self.convert_from_std140(elem_val, elem, block)?
+                    };
+                    components.push(unwrapped);
+                }
+                let arr_ty = self.lowerer.intern_type(ty, None)?;
+                Ok(self.emit_expr(
+                    block,
+                    Expression::Compose {
+                        ty: arr_ty,
+                        components,
+                    },
+                ))
+            }
+            GpuType::Struct(sid) => {
+                let fields: Vec<GpuType> = self
+                    .lowerer
+                    .src
+                    .structs
+                    .get(sid.0 as usize)
+                    .ok_or_else(|| {
+                        GpuError::with_context(
+                            GpuErrorKind::Lowering,
+                            self.func_name,
+                            format!("unknown struct id {}", sid.0),
+                        )
+                    })?
+                    .fields
+                    .iter()
+                    .map(|f| f.ty.clone())
+                    .collect();
+                let mut components = Vec::with_capacity(fields.len());
+                for (i, field_ty) in fields.iter().enumerate() {
+                    let field_val = self.emit_expr(
+                        block,
+                        Expression::AccessIndex {
+                            base: val,
+                            index: i as u32,
+                        },
+                    );
+                    components.push(self.convert_from_std140(field_val, field_ty, block)?);
+                }
+                let dst_ty = self.lowerer.intern_struct(*sid, None)?;
+                Ok(self.emit_expr(
+                    block,
+                    Expression::Compose {
+                        ty: dst_ty,
+                        components,
+                    },
+                ))
+            }
+            _ => Ok(val),
+        }
+    }
+
+    fn load_ptr_as_value(
+        &mut self,
+        expr: &GpuExpr,
+        ptr: Handle<Expression>,
+        block: &mut Block,
+    ) -> Result<Handle<Expression>, GpuError> {
+        let info = self.expr_layout_info(expr);
+        if matches!(info, Some((LayoutRule::Std140, true))) {
+            let inner_ptr = self.emit_expr(
+                block,
+                Expression::AccessIndex {
+                    base: ptr,
+                    index: 0,
+                },
+            );
+            return Ok(self.emit_expr(block, Expression::Load { pointer: inner_ptr }));
+        }
+        let loaded = self.emit_expr(block, Expression::Load { pointer: ptr });
+        if matches!(info, Some((LayoutRule::Std140, false))) {
+            let ty = self.infer_expr_type(expr)?;
+            self.convert_from_std140(loaded, &ty, block)
+        } else {
+            Ok(loaded)
+        }
+    }
+
     fn lower_expr_val(&mut self, expr: &GpuExpr, block: &mut Block) -> Result<Handle<Expression>, GpuError> {
         match expr {
             GpuExpr::Literal(l) => {
@@ -1514,7 +1874,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 let ptr = self
                     .lower_expr_ptr(expr, block)?
                     .ok_or_else(|| GpuError::with_context(GpuErrorKind::Lowering, self.func_name, "missing pointer"))?;
-                Ok(self.emit_expr(block, Expression::Load { pointer: ptr }))
+                self.load_ptr_as_value(expr, ptr, block)
             }
             GpuExpr::Field { base, index } => {
                 if let Some(base_ptr) = self.lower_expr_ptr(base, block)? {
@@ -1525,13 +1885,28 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                             index: *index,
                         },
                     );
-                    Ok(self.emit_expr(block, Expression::Load { pointer: fp }))
+                    self.load_ptr_as_value(expr, fp, block)
                 } else {
                     let bv = self.lower_expr_val(base, block)?;
                     Ok(self.emit_expr(block, Expression::AccessIndex { base: bv, index: *index }))
                 }
             }
             GpuExpr::Index { base, index } => {
+                let is_std140_mat_bi = matches!(
+                    self.expr_layout_info(base),
+                    Some((LayoutRule::Std140, _))
+                ) && matches!(
+                    self.infer_expr_type(base),
+                    Ok(GpuType::Matrix {
+                        rows: GpuVecSize::Bi,
+                        ..
+                    })
+                );
+                if is_std140_mat_bi {
+                    let bv = self.lower_expr_val(base, block)?;
+                    let idx_h = self.lower_expr_val(index, block)?;
+                    return Ok(self.emit_expr(block, Expression::Access { base: bv, index: idx_h }));
+                }
                 if let Some(base_ptr) = self.lower_expr_ptr(base, block)? {
                     let idx_h = self.lower_expr_val(index, block)?;
                     let ep = self.emit_expr(
@@ -1541,7 +1916,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                             index: idx_h,
                         },
                     );
-                    Ok(self.emit_expr(block, Expression::Load { pointer: ep }))
+                    self.load_ptr_as_value(expr, ep, block)
                 } else {
                     let bv = self.lower_expr_val(base, block)?;
                     let idx_h = self.lower_expr_val(index, block)?;
@@ -2091,6 +2466,7 @@ pub fn lower_and_emit(
     let mut lowerer = NagaLowerer::new(module);
     lowerer.lower_all()?;
     let span_table = lowerer.span_table;
+    let std140_aligned_structs = lowerer.std140_aligned_structs;
     let naga_module = lowerer.naga;
 
     let mut validator = Validator::new(ValidationFlags::all(), options.capabilities);
@@ -2128,12 +2504,13 @@ pub fn lower_and_emit(
         .with_span(resolved_span)
     })?;
 
-    let wgsl = naga::back::wgsl::write_string(
+    let raw_wgsl = naga::back::wgsl::write_string(
         &naga_module,
         &module_info,
         naga::back::wgsl::WriterFlags::empty(),
     )
     .map_err(|e| GpuError::with_context(GpuErrorKind::BackendEmit, "wgsl", e.to_string()))?;
+    let wgsl = annotate_wgsl_struct_align(&raw_wgsl, &naga_module, &std140_aligned_structs);
 
     if options.verify_wgsl_roundtrip {
         let reparsed = naga::front::wgsl::parse_str(&wgsl)
@@ -2142,6 +2519,7 @@ pub fn lower_and_emit(
         rt_validator
             .validate(&reparsed)
             .map_err(|e| GpuError::with_context(GpuErrorKind::WgslRoundTrip, "wgsl-validate", e.emit_to_string(&wgsl)))?;
+        verify_wgsl_struct_layouts(&naga_module, &reparsed, &std140_aligned_structs)?;
     }
 
     let spv_opts = naga::back::spv::Options {
@@ -2259,4 +2637,123 @@ pub fn lower_and_emit(
         hlsl,
         hlsl_entry_names,
     })
+}
+
+/// Naga 24's WGSL writer drops struct member `@align(...)` attributes.
+/// Restore explicit alignment on every `Std140` struct and wrapper type so
+/// WGSL matches the canonical `layout.rs` offsets and strides on real WebGPU.
+fn annotate_wgsl_struct_align(
+    wgsl: &str,
+    module: &Module,
+    aligned_structs: &[(Handle<Type>, u32)],
+) -> String {
+    if aligned_structs.is_empty() {
+        return wgsl.to_owned();
+    }
+    let targets: HashMap<&str, u32> = aligned_structs
+        .iter()
+        .filter_map(|(h, align)| Some((module.types[*h].name.as_deref()?, *align)))
+        .collect();
+    let mut out = String::with_capacity(wgsl.len() + targets.len() * 12);
+    let mut pending_align: Option<u32> = None;
+    for line in wgsl.split_inclusive('\n') {
+        if let Some(align) = pending_align.take() {
+            let trimmed = line.trim_start();
+            let indent = &line[..line.len() - trimmed.len()];
+            out.push_str(indent);
+            out.push_str(&format!("@align({align}) "));
+            out.push_str(trimmed);
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("struct ") {
+            if let Some(raw_name) = rest.split_whitespace().next() {
+                let name = raw_name.trim_end_matches('_');
+                if let Some(&align) = targets.get(raw_name).or_else(|| targets.get(name)) {
+                    pending_align = Some(align);
+                }
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+/// Confirm that reparsed WGSL struct spans and member offsets match the
+/// canonical `naga_module` layouts computed from `layout.rs` bit-for-bit.
+fn verify_wgsl_struct_layouts(
+    original: &Module,
+    reparsed: &Module,
+    aligned_structs: &[(Handle<Type>, u32)],
+) -> Result<(), GpuError> {
+    for &(handle, _) in aligned_structs {
+        let orig_ty = &original.types[handle];
+        let Some(name) = orig_ty.name.as_deref() else {
+            continue;
+        };
+        let TypeInner::Struct {
+            members: orig_members,
+            span: orig_span,
+        } = &orig_ty.inner
+        else {
+            continue;
+        };
+        let Some((_, re_ty)) = reparsed.types.iter().find(|(_, t)| {
+            t.name
+                .as_deref()
+                .is_some_and(|n| n == name || n.trim_end_matches('_') == name)
+        }) else {
+            continue;
+        };
+        let TypeInner::Struct {
+            members: re_members,
+            span: re_span,
+        } = &re_ty.inner
+        else {
+            continue;
+        };
+        if re_span != orig_span || re_members.len() != orig_members.len() {
+            return Err(GpuError::with_context(
+                GpuErrorKind::WgslRoundTrip,
+                name,
+                format!(
+                    "WGSL struct span mismatch: expected {orig_span} bytes ({} fields), got {re_span} bytes ({} fields)",
+                    orig_members.len(),
+                    re_members.len()
+                ),
+            ));
+        }
+        for (i, (orig_m, re_m)) in orig_members.iter().zip(re_members).enumerate() {
+            if orig_m.offset != re_m.offset {
+                return Err(GpuError::with_context(
+                    GpuErrorKind::WgslRoundTrip,
+                    format!("{name}.{}", orig_m.name.as_deref().unwrap_or(&i.to_string())),
+                    format!(
+                        "WGSL member offset mismatch: expected {}, got {}",
+                        orig_m.offset, re_m.offset
+                    ),
+                ));
+            }
+            if let (
+                TypeInner::Array {
+                    stride: orig_stride,
+                    ..
+                },
+                TypeInner::Array {
+                    stride: re_stride, ..
+                },
+            ) = (&original.types[orig_m.ty].inner, &reparsed.types[re_m.ty].inner)
+            {
+                if orig_stride != re_stride {
+                    return Err(GpuError::with_context(
+                        GpuErrorKind::WgslRoundTrip,
+                        format!("{name}.{}", orig_m.name.as_deref().unwrap_or(&i.to_string())),
+                        format!(
+                            "WGSL array stride mismatch: expected {orig_stride}, got {re_stride}"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }

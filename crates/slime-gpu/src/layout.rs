@@ -9,7 +9,8 @@
 //! - `struct`: `std140` align `round_up(max_field_align, 16)`; `std430` align `max_field_align`
 //! - `[T; N]`: `std140` stride `round_up(elem_size, max(elem_align, 16))`; `std430` `round_up(elem_size, elem_align)`
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::ops::Range;
 
 use crate::error::{GpuError, GpuErrorKind};
 use crate::ir::{
@@ -412,6 +413,190 @@ pub struct VertexColumnEntry {
     pub active: bool,
 }
 
+/// Canonical buffer layout description shared by CPU packing and shader emission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UniformLayout {
+    /// Layout rule applied (`Std140` for `@uniform`, `Std430` for `@storage`).
+    pub rule: LayoutRule,
+    /// Total byte size in GPU buffer memory.
+    pub byte_size: u32,
+    /// Required byte alignment in GPU buffer memory.
+    pub align: u32,
+    /// Packed CPU scalar/element byte size (sum of all `live_ranges`).
+    pub packed_size: u32,
+    /// Full struct layout when the binding or element type is a struct.
+    pub struct_layout: Option<StructLayout>,
+    /// Merged live byte ranges in source field order within one `byte_size` record.
+    pub live_ranges: Vec<Range<u32>>,
+}
+
+impl UniformLayout {
+    /// Build the canonical layout for a GPU type under `rule`.
+    pub fn from_type(
+        module: &GpuModule,
+        ty: &GpuType,
+        rule: LayoutRule,
+    ) -> Result<Self, GpuError> {
+        let tl = compute_type_layout(module, ty, rule)?;
+        let byte_size = tl.size.ok_or_else(|| {
+            GpuError::new(
+                GpuErrorKind::Layout,
+                "cannot build buffer layout for unsized type",
+            )
+        })?;
+        let struct_layout = match ty {
+            GpuType::Struct(sid) => Some(compute_struct_layout(module, *sid, rule)?),
+            _ => None,
+        };
+        let mut live_ranges = Vec::new();
+        let mut visiting = HashSet::new();
+        collect_live_ranges(module, ty, rule, 0, &mut live_ranges, &mut visiting)?;
+        let packed_size = live_ranges
+            .iter()
+            .try_fold(0u32, |acc, r| acc.checked_add(r.end - r.start))
+            .ok_or_else(|| GpuError::new(GpuErrorKind::Layout, "packed byte size overflow"))?;
+        Ok(Self {
+            rule,
+            byte_size,
+            align: tl.align,
+            packed_size,
+            struct_layout,
+            live_ranges,
+        })
+    }
+
+    /// True when buffer bytes contain padding or stride gaps absent from packed CPU bytes.
+    pub fn needs_repack(&self) -> bool {
+        self.live_ranges.len() != 1
+            || self.live_ranges[0].start != 0
+            || self.live_ranges[0].end != self.byte_size
+    }
+
+    /// Pack tightly contiguous CPU bytes into a zero-padded buffer record of `byte_size`.
+    pub fn pack(&self, packed: &[u8]) -> Result<Vec<u8>, GpuError> {
+        if packed.len() != self.packed_size as usize {
+            return Err(GpuError::new(
+                GpuErrorKind::Layout,
+                format!(
+                    "expected {} packed input bytes, got {}",
+                    self.packed_size,
+                    packed.len()
+                ),
+            ));
+        }
+        let mut out = vec![0u8; self.byte_size as usize];
+        let mut src = 0usize;
+        for range in &self.live_ranges {
+            let len = (range.end - range.start) as usize;
+            out[range.start as usize..range.end as usize].copy_from_slice(&packed[src..src + len]);
+            src += len;
+        }
+        Ok(out)
+    }
+
+    /// Unpack a GPU buffer record of `byte_size` back into tightly contiguous CPU bytes.
+    pub fn unpack(&self, gpu_bytes: &[u8]) -> Result<Vec<u8>, GpuError> {
+        if gpu_bytes.len() != self.byte_size as usize {
+            return Err(GpuError::new(
+                GpuErrorKind::Layout,
+                format!(
+                    "expected {} GPU buffer bytes, got {}",
+                    self.byte_size,
+                    gpu_bytes.len()
+                ),
+            ));
+        }
+        let mut out = Vec::with_capacity(self.packed_size as usize);
+        for range in &self.live_ranges {
+            out.extend_from_slice(&gpu_bytes[range.start as usize..range.end as usize]);
+        }
+        Ok(out)
+    }
+}
+
+fn push_live_range(ranges: &mut Vec<Range<u32>>, range: Range<u32>) {
+    if let Some(last) = ranges.last_mut() {
+        if last.end == range.start {
+            last.end = range.end;
+            return;
+        }
+    }
+    ranges.push(range);
+}
+
+fn collect_live_ranges(
+    module: &GpuModule,
+    ty: &GpuType,
+    rule: LayoutRule,
+    start: u32,
+    ranges: &mut Vec<Range<u32>>,
+    visiting: &mut HashSet<GpuStructId>,
+) -> Result<(), GpuError> {
+    match ty {
+        GpuType::Scalar(_) => push_live_range(ranges, start..start + 4),
+        GpuType::Vector { size, .. } => {
+            push_live_range(ranges, start..start + size.count() * 4);
+        }
+        GpuType::Matrix { cols, rows } => {
+            let tl = compute_type_layout_inner(module, ty, rule, visiting)?;
+            let col_stride = tl.stride.ok_or_else(|| {
+                GpuError::new(GpuErrorKind::Layout, "missing matrix column stride")
+            })?;
+            let col_size = rows.count() * 4;
+            for c in 0..cols.count() {
+                let offset = start + c * col_stride;
+                push_live_range(ranges, offset..offset + col_size);
+            }
+        }
+        GpuType::Array { elem, len } => {
+            let tl = compute_type_layout_inner(module, ty, rule, visiting)?;
+            let stride = tl.stride.ok_or_else(|| {
+                GpuError::new(GpuErrorKind::Layout, "missing array element stride")
+            })?;
+            let mut elem_ranges = Vec::new();
+            collect_live_ranges(module, elem, rule, 0, &mut elem_ranges, visiting)?;
+            if elem_ranges.len() == 1 && elem_ranges[0] == (0..stride) {
+                push_live_range(ranges, start..start + len * stride);
+            } else {
+                if elem_ranges.len().saturating_mul(*len as usize) > 4096 {
+                    return Err(GpuError::new(
+                        GpuErrorKind::Layout,
+                        "too many discontinuities in padded compute array",
+                    ));
+                }
+                for i in 0..*len {
+                    let offset = start + i * stride;
+                    for field in &elem_ranges {
+                        push_live_range(ranges, offset + field.start..offset + field.end);
+                    }
+                }
+            }
+        }
+        GpuType::Struct(sid) => {
+            let sl = compute_struct_layout_inner(module, *sid, rule, visiting)?;
+            let def = &module.structs[sid.0 as usize];
+            if !visiting.insert(*sid) {
+                return Err(GpuError::with_context(
+                    GpuErrorKind::Layout,
+                    &def.name,
+                    "recursive struct layout is illegal in GPU code",
+                ));
+            }
+            for (field, fl) in def.fields.iter().zip(&sl.fields) {
+                collect_live_ranges(module, &field.ty, rule, start + fl.offset, ranges, visiting)?;
+            }
+            visiting.remove(sid);
+        }
+        GpuType::RuntimeArray { .. } | GpuType::Unit | GpuType::Texture(_) | GpuType::Sampler { .. } => {
+            return Err(GpuError::new(
+                GpuErrorKind::Layout,
+                format!("unsupported element layout for {ty:?}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Complete zero-copy binding and SoA column manifest emitted for a [`GpuModule`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BindingManifest {
@@ -431,6 +616,8 @@ pub struct BindingManifest {
     pub vertex_columns: Vec<VertexColumnEntry>,
     /// Total `std430` bytes declared in `@workgroup_var` shared memory.
     pub workgroup_storage_bytes: u32,
+    /// Canonical element layouts keyed by `(group, binding)` for CPU packing/unpacking.
+    pub buffer_layouts: BTreeMap<(u32, u32), UniformLayout>,
 }
 
 impl BindingManifest {
@@ -952,31 +1139,23 @@ pub fn build_binding_manifest(module: &GpuModule) -> Result<BindingManifest, Gpu
     let mut uniforms = Vec::new();
     let mut storage_columns = Vec::new();
     let mut resources = Vec::new();
+    let mut buffer_layouts = BTreeMap::new();
     let mut workgroup_storage_bytes = 0u32;
 
     for (idx, g) in module.globals.iter().enumerate() {
         let gid = GpuGlobalId(idx as u32);
         match g.space {
             GpuAddressSpace::Uniform => {
-                let tl = compute_type_layout(module, &g.ty, LayoutRule::Std140)?;
-                let byte_size = tl.size.ok_or_else(|| {
-                    GpuError::with_context(
-                        GpuErrorKind::Layout,
-                        &g.name,
-                        "@uniform binding cannot be unsized",
-                    )
-                })?;
-                let struct_layout = match g.ty {
-                    GpuType::Struct(sid) => Some(compute_struct_layout(module, sid, LayoutRule::Std140)?),
-                    _ => None,
-                };
+                let layout = UniformLayout::from_type(module, &g.ty, LayoutRule::Std140)
+                    .map_err(|e| GpuError::with_context(e.kind, &g.name, e.message))?;
+                buffer_layouts.insert((g.group, g.binding), layout.clone());
                 uniforms.push(UniformBindingEntry {
                     name: g.name.clone(),
                     group: g.group,
                     binding: g.binding,
-                    byte_size,
-                    align: tl.align,
-                    struct_layout,
+                    byte_size: layout.byte_size,
+                    align: layout.align,
+                    struct_layout: layout.struct_layout,
                 });
             }
             GpuAddressSpace::Handle => {
@@ -1011,15 +1190,12 @@ pub fn build_binding_manifest(module: &GpuModule) -> Result<BindingManifest, Gpu
                     GpuType::RuntimeArray { elem } => elem.as_ref(),
                     other => other,
                 };
-                let tl = compute_type_layout(module, elem_ty, LayoutRule::Std430)?;
-                let elem_size = tl.size.ok_or_else(|| {
-                    GpuError::with_context(
-                        GpuErrorKind::Layout,
-                        &g.name,
-                        "@storage element type must be sized",
-                    )
-                })?;
-                let elem_stride = tl.stride.unwrap_or(align_up(elem_size, tl.align)?);
+                let layout = UniformLayout::from_type(module, elem_ty, LayoutRule::Std430)
+                    .map_err(|e| GpuError::with_context(e.kind, &g.name, e.message))?;
+                let elem_stride = align_up(layout.byte_size, layout.align)?;
+                let elem_size = layout.byte_size;
+                let elem_align = layout.align;
+                buffer_layouts.insert((g.group, g.binding), layout);
                 storage_columns.push(StorageColumnEntry {
                     name: g.name.clone(),
                     table_name: g.source_table.clone(),
@@ -1028,7 +1204,7 @@ pub fn build_binding_manifest(module: &GpuModule) -> Result<BindingManifest, Gpu
                     binding: g.binding,
                     read_write: g.space == GpuAddressSpace::StorageReadWrite,
                     elem_size,
-                    elem_align: tl.align,
+                    elem_align,
                     elem_stride,
                     referenced: used_globals.contains(&gid),
                 });
@@ -1071,5 +1247,6 @@ pub fn build_binding_manifest(module: &GpuModule) -> Result<BindingManifest, Gpu
         metal_bindings: Vec::new(),
         vertex_columns,
         workgroup_storage_bytes,
+        buffer_layouts,
     })
 }

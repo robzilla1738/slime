@@ -550,3 +550,139 @@ fn direction(p: vec4, @uniform gain: f32) -> vec4 {{
         assert!(out[rows.len()..].iter().all(|v| *v == G::Unit));
     }
 }
+
+#[test]
+fn structured_uniform_layout_matches_cpu_and_metal() {
+    let source = include_str!("../../../bench/v06/conformance/uniform-layout.slime");
+    let bundle = compile(source);
+
+    let params_layout = bundle.buffer_layout(0, 1).expect("params canonical layout");
+    assert_eq!(params_layout.byte_size, 80);
+    assert_eq!(params_layout.align, 16);
+    assert_eq!(params_layout.packed_size, 28);
+    assert!(params_layout.needs_repack());
+    assert_eq!(
+        params_layout.live_ranges,
+        [0..4, 16..20, 32..36, 48..52, 64..76]
+    );
+    let mut packed_params = Vec::new();
+    let values = [1.5f32, -2.25, 3.0, 0.75];
+    let axis = [10.0f32, -20.0, 30.0];
+    for v in values.into_iter().chain(axis) {
+        packed_params.extend(v.to_ne_bytes());
+    }
+    let gpu_params = params_layout.pack(&packed_params).expect("pack params");
+    assert_eq!(gpu_params.len(), 80);
+    assert_eq!(params_layout.unpack(&gpu_params).expect("unpack params"), packed_params);
+
+    // Poison every std140 padding byte to confirm shaders never read padding.
+    let mut poisoned_params = gpu_params.clone();
+    for i in 0..poisoned_params.len() {
+        let live = params_layout.live_ranges.iter().any(|r| r.contains(&(i as u32)));
+        if !live {
+            poisoned_params[i] = 0xff;
+        }
+    }
+
+    let nested_layout = bundle.buffer_layout(0, 5).expect("nested canonical layout");
+    assert_eq!(nested_layout.byte_size, 240);
+    assert_eq!(nested_layout.align, 16);
+    let weights = [[2.0f32, -1.0], [-0.5, 4.0]];
+    let dirs = [[1.0f32, 2.0, 3.0], [-2.0, 0.5, 1.5]];
+    let xform = [2.0f32, -1.0, 0.5, 3.0];
+    let basis = [1.0f32, 0.0, 2.0, 0.0, -1.0, 0.5, 0.25, 1.0, 1.0];
+    let gain = 2.0f32;
+    let mut packed_nested = packed_params.clone();
+    for w in weights {
+        for x in w {
+            packed_nested.extend(x.to_ne_bytes());
+        }
+    }
+    for d in dirs {
+        for x in d {
+            packed_nested.extend(x.to_ne_bytes());
+        }
+    }
+    for x in xform.into_iter().chain(basis).chain([gain]) {
+        packed_nested.extend(x.to_ne_bytes());
+    }
+    let mut gpu_nested = nested_layout.pack(&packed_nested).expect("pack nested");
+    assert_eq!(nested_layout.unpack(&gpu_nested).expect("unpack nested"), packed_nested);
+    for i in 0..gpu_nested.len() {
+        let live = nested_layout.live_ranges.iter().any(|r| r.contains(&(i as u32)));
+        if !live {
+            gpu_nested[i] = 0xff;
+        }
+    }
+
+    let mir = compile_to_mir("uniform_layout", source).expect("lower CPU uniform_layout");
+    let mut vm = Vm::new(&mir);
+    let params_val = Value::Struct {
+        id: slime_mir::StructId(1),
+        fields: vec![
+            Value::Array(values.into_iter().map(Value::F32).collect()),
+            Value::Vec3(axis),
+        ],
+    };
+    let tail_val = Value::Struct {
+        id: slime_mir::StructId(0),
+        fields: vec![Value::F32(gain)],
+    };
+    let nested_val = Value::Struct {
+        id: slime_mir::StructId(2),
+        fields: vec![
+            params_val.clone(),
+            Value::Array(weights.into_iter().map(Value::Vec2).collect()),
+            Value::Array(dirs.into_iter().map(Value::Vec3).collect()),
+            Value::Tuple(vec![
+                Value::Vec2([xform[0], xform[1]]),
+                Value::Vec2([xform[2], xform[3]]),
+            ]),
+            Value::Tuple(vec![
+                Value::Vec3([basis[0], basis[1], basis[2]]),
+                Value::Vec3([basis[3], basis[4], basis[5]]),
+                Value::Vec3([basis[6], basis[7], basis[8]]),
+            ]),
+            tail_val,
+        ],
+    };
+
+    for count in [1usize, 16, 17, 63, 64, 65] {
+        let mut input = Vec::with_capacity(count * 16);
+        let mut exp_params = Vec::with_capacity(count.div_ceil(64) * 64 * 16);
+        let mut exp_nested = Vec::with_capacity(count.div_ceil(64) * 64 * 16);
+        for i in 0..count {
+            let p = [
+                i as f32 * 0.25 - 3.0,
+                i as f32 * 0.5 - 1.0,
+                (i % 7) as f32 - 3.0,
+                i as f32 * 0.125,
+            ];
+            input.extend(p.into_iter().flat_map(f32::to_ne_bytes));
+            let Value::Vec4(wp) = vm
+                .call_by_name("apply_params", vec![Value::Vec4(p), params_val.clone()])
+                .expect("CPU apply_params")
+            else {
+                panic!("expected vec4");
+            };
+            let Value::Vec4(wn) = vm
+                .call_by_name("apply_nested", vec![Value::Vec4(p), nested_val.clone()])
+                .expect("CPU apply_nested")
+            else {
+                panic!("expected vec4");
+            };
+            exp_params.extend(wp.into_iter().flat_map(f32::to_ne_bytes));
+            exp_nested.extend(wn.into_iter().flat_map(f32::to_ne_bytes));
+        }
+        let padded = count.div_ceil(64) * 64 * 16;
+        exp_params.resize(padded, 0xa5);
+        exp_nested.resize(padded, 0xa5);
+        #[cfg(target_os = "macos")]
+        {
+            let got_params = dispatch(&bundle, 0, &input, &poisoned_params, count, 16);
+            assert_eq!(got_params, exp_params, "Metal apply_params count={count}");
+            let got_nested = dispatch(&bundle, 1, &input, &gpu_nested, count, 16);
+            assert_eq!(got_nested, exp_nested, "Metal apply_nested count={count}");
+        }
+    }
+}
