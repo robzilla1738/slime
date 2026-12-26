@@ -198,7 +198,9 @@ const char *slime_io_os_reactor_name(const slime_io_t *io);
 
 /* Zero-syscall deterministic in-memory provider (Fs.Memory, Net.Loopback, Clock.Fixed, Random.Seeded). */
 slime_io_err_t slime_io_mem_init(slime_io_t *io, uint64_t rng_seed, uint64_t unix_epoch_ms);
+#ifndef SLIME_IO_NO_RECORD
 void slime_io_mem_set_sink(slime_io_t *io, slime_record_sink_fn sink, void *sink_ctx);
+#endif
 void slime_io_mem_fs_inject_fault(slime_io_t *io, const char *path, slime_io_err_t err);
 size_t slime_io_mem_fs_power_loss(slime_io_t *io);
 void slime_io_mem_clock_advance_ns(slime_io_t *io, uint64_t delta_ns);

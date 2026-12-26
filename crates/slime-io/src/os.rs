@@ -154,6 +154,11 @@ fn unix_dev_inode(_meta: &fs::Metadata) -> u64 {
 
 /// Rooted OS filesystem provider enforcing [`FsGrant`] containment (`..` and symlink
 /// escapes blocked), readonly enforcement, size limits, and generational [`FileHandle`]s.
+///
+/// Note: because `slime-io` stays `#![forbid(unsafe_code)]` with zero external crates,
+/// [`Self::open_file`] checks `symlink_metadata` before `OpenOptions::open` (leaving a
+/// userspace TOCTOU window). Security-sensitive native hosts MUST use
+/// `runtime/slime-rt-io/slime_io_v1.c`, which walks components with `openat` + `O_NOFOLLOW`.
 pub struct RootedOsFs {
     grant: FsGrant,
     canonical_root: Option<PathBuf>,
@@ -412,15 +417,18 @@ struct OsStreamEntry {
 }
 
 impl Default for OsNet {
+    /// Denies all ambient network access by default.
     fn default() -> Self {
-        Self::new()
+        Self::denied()
     }
 }
 
 impl OsNet {
-    /// Creates a new OS network provider granting loopback (`127.0.0.1`) up to `256` streams.
+    /// Creates a new OS network provider granting loopback (`127.0.0.1`) up to `256`
+    /// streams (with DNS enabled for v0.0.6 compatibility; use [`Self::default`] or
+    /// [`Self::denied`] for deny-by-default sandboxing).
     pub fn new() -> Self {
-        Self::with_grant(NetGrant::loopback(256))
+        Self::with_grant(NetGrant::loopback_with_dns(256))
     }
 
     /// Creates an OS network provider denying all ambient networking by default.
@@ -520,6 +528,12 @@ impl NetHandleCap for OsNet {
         clock: &mut impl ClockCap,
         cancel: &CancelToken,
     ) -> IoResult<u32> {
+        if (interest & ready::WRITE) != 0 {
+            return Err(IoError::new(
+                IoErrorKind::NotSupported,
+                "OsNet::poll_ready cannot probe real OS write readiness without unsafe/libc; use slime_net_v1_tcp_poll_ready (poll(2))",
+            ));
+        }
         loop {
             cancel.check()?;
             let mut flags = 0u32;
@@ -533,9 +547,6 @@ impl NetHandleCap for OsNet {
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                         Err(_) => flags |= ready::ERROR | ready::HUP,
                     }
-                }
-                if (interest & ready::WRITE) != 0 && !entry.write_closed {
-                    flags |= ready::WRITE;
                 }
             }
             if flags != 0 {

@@ -29,6 +29,7 @@ extern "C" {
 #define SLIME_HTTP_V1_ERR_STALE_HANDLE -8
 #define SLIME_HTTP_V1_ERR_PROTOCOL    -9
 #define SLIME_HTTP_V1_ERR_INVALID_UTF8 -10
+#define SLIME_HTTP_V1_ERR_LIMIT        -11
 #define SLIME_HTTP_V1_ERR_PANIC       -255
 
 #define SLIME_HTTP_FLAG_KEEP_ALIVE      (1u << 0)

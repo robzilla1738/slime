@@ -79,6 +79,8 @@ pub struct Http1Request<'a> {
     pub body: Vec<u8>,
     /// True if connection should remain open for keep-alive reuse.
     pub keep_alive: bool,
+    /// True if the request body used `Transfer-Encoding: chunked`.
+    pub chunked: bool,
     /// Total bytes consumed from the input buffer.
     pub consumed: usize,
 }
@@ -212,6 +214,7 @@ impl<'a> Http1Request<'a> {
             headers,
             body,
             keep_alive,
+            chunked,
             consumed,
         })
     }

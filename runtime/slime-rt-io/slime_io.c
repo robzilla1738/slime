@@ -1227,10 +1227,12 @@ slime_io_err_t slime_io_mem_init(slime_io_t *io, uint64_t rng_seed, uint64_t uni
     return SLIME_IO_OK;
 }
 
+#ifndef SLIME_IO_NO_RECORD
 void slime_io_mem_set_sink(slime_io_t *io, slime_record_sink_fn sink, void *sink_ctx) {
     io->sink = sink;
     io->sink_ctx = sink_ctx;
 }
+#endif
 
 void slime_io_mem_fs_inject_fault(slime_io_t *io, const char *path, slime_io_err_t err) {
     mem_ctx_t *m = (mem_ctx_t *)io->ctx;

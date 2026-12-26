@@ -45,8 +45,9 @@ pub struct MemFs {
 }
 
 impl Default for MemFs {
+    /// Denies all ambient filesystem access by default.
     fn default() -> Self {
-        Self::new()
+        Self::denied()
     }
 }
 
@@ -744,16 +745,19 @@ pub struct LoopbackNet {
 }
 
 impl Default for LoopbackNet {
+    /// Denies all ambient network access by default.
     fn default() -> Self {
-        Self::new()
+        Self::denied()
     }
 }
 
 impl LoopbackNet {
     /// Creates an empty loopback switch with `"localhost"` mapped to `127.0.0.1`
-    /// and a default loopback grant of `256` concurrent streams.
+    /// and a default loopback grant of `256` concurrent streams (with DNS enabled
+    /// for v0.0.6 compatibility; use [`Self::default`] or [`Self::denied`] for
+    /// deny-by-default sandboxing).
     pub fn new() -> Self {
-        Self::with_grant(NetGrant::loopback(256))
+        Self::with_grant(NetGrant::loopback_with_dns(256))
     }
 
     /// Creates a loopback switch denying all network operations by default.

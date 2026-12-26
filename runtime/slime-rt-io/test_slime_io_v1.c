@@ -109,6 +109,23 @@ int main(void) {
     assert(slime_net_v1_tcp_write(net, srv, (const uint8_t *)"ok", 2, dl, &nw) == SLIME_IO_OK && nw == 2);
     assert(slime_net_v1_tcp_read(net, cli, rbuf, sizeof(rbuf), dl, &nr) == SLIME_IO_OK && nr == 2 && memcmp(rbuf, "ok", 2) == 0);
 
+    /* Real poll(2) write-readiness + backpressure test: fill send buffer until WOULD_BLOCK,
+     * then confirm poll_ready(SLIME_READY_WRITE, short_dl) times out rather than lying. */
+    uint8_t chunk[8192];
+    memset(chunk, 0x5a, sizeof(chunk));
+    int hit_wb = 0;
+    for (int i = 0; i < 4096; i++) {
+        size_t sent = 0;
+        slime_io_err_t we = slime_net_v1_tcp_write(net, srv, chunk, sizeof(chunk), 0, &sent);
+        if (we == SLIME_IO_ERR_WOULD_BLOCK) { hit_wb = 1; break; }
+        assert(we == SLIME_IO_OK);
+    }
+    assert(hit_wb == 1);
+    uint64_t short_dl = slime_io_v1_clock_deadline_after_ns(slime_io_v1_clock_now_ns(), 20000000ULL);
+    uint32_t wev = 0;
+    assert(slime_net_v1_tcp_poll_ready(net, srv, SLIME_READY_WRITE, short_dl, &wev) == SLIME_IO_ERR_TIMED_OUT);
+    printf("[c11] slime_net_v1 real poll(2) write backpressure timeout: PASS\n");
+
     /* Hard TCP RST via SO_LINGER {1,0} */
     assert(slime_net_v1_tcp_reset(net, cli) == SLIME_IO_OK);
     slime_io_err_t rst_err = slime_net_v1_tcp_read(net, srv, rbuf, sizeof(rbuf), dl, &nr);

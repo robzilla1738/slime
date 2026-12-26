@@ -30,6 +30,7 @@ int main(void) {
     assert(meta.target.len == 5 && memcmp(raw_req + meta.target.offset, "/echo", 5) == 0);
     assert((meta.flags & SLIME_HTTP_FLAG_KEEP_ALIVE) != 0);
     assert((meta.flags & SLIME_HTTP_FLAG_EXPECT_CONTINUE) != 0);
+    assert((meta.flags & SLIME_HTTP_FLAG_CHUNKED) != 0);
     assert(meta.body_len == 11 && memcmp(body, "hello-slime", 11) == 0);
 
     /* 2. Slowloris deadline, header limit, null arg check */

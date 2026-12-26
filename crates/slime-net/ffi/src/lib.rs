@@ -37,6 +37,7 @@ pub const SLIME_HTTP_V1_ERR_INVALID_ARG: i32 = -7;
 pub const SLIME_HTTP_V1_ERR_STALE_HANDLE: i32 = -8;
 pub const SLIME_HTTP_V1_ERR_PROTOCOL: i32 = -9;
 pub const SLIME_HTTP_V1_ERR_INVALID_UTF8: i32 = -10;
+pub const SLIME_HTTP_V1_ERR_LIMIT: i32 = -11;
 pub const SLIME_HTTP_V1_ERR_PANIC: i32 = -255;
 
 /// Flags for `slime_http_v1_req_meta_t.flags`.
@@ -234,6 +235,9 @@ pub unsafe extern "C" fn slime_http_v1_parse_request(
         }
         if req.expects_continue() {
             flags |= SLIME_HTTP_FLAG_EXPECT_CONTINUE;
+        }
+        if req.chunked {
+            flags |= SLIME_HTTP_FLAG_CHUNKED;
         }
         unsafe {
             *out_meta = SlimeHttpReqMetaV1 {
@@ -566,6 +570,9 @@ pub unsafe extern "C" fn slime_ws_v1_session_open(
                 unsafe { *out_handle = pack_handle((i + 1) as u32, slot.gen) };
                 return SLIME_HTTP_V1_OK;
             }
+        }
+        if tbl.len() >= u32::MAX as usize {
+            return SLIME_HTTP_V1_ERR_LIMIT;
         }
         tbl.push(WsSlot {
             gen: 1,

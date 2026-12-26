@@ -218,7 +218,7 @@ fn read_all_with_retry(net: &mut impl NetHandleCap, stream: StreamHandle, want: 
     out
 }
 
-fn run_net_conformance(net: &mut impl NetHandleCap, label: &str) {
+fn run_net_conformance(net: &mut impl NetHandleCap, label: &str, supports_write_poll: bool) {
     let listener = net
         .bind_tcp(SocketAddr::loopback(0))
         .unwrap_or_else(|e| panic!("{label}: bind loopback port 0: {e}"));
@@ -297,10 +297,19 @@ fn run_net_conformance(net: &mut impl NetHandleCap, label: &str) {
     let mut clock = FixedClock::new(1_700_000_000_000, 1_000_000);
     let cancel = CancelToken::new();
     let deadline = Deadline::after(&mut clock, 5_000_000);
-    let wr = net
-        .poll_ready(srv, ready::WRITE, deadline, &mut clock, &cancel)
-        .expect("poll write ready");
-    assert_ne!(wr & ready::WRITE, 0);
+    if supports_write_poll {
+        let wr = net
+            .poll_ready(srv, ready::WRITE, deadline, &mut clock, &cancel)
+            .expect("poll write ready");
+        assert_ne!(wr & ready::WRITE, 0);
+    } else {
+        assert_eq!(
+            net.poll_ready(srv, ready::WRITE, deadline, &mut clock, &cancel)
+                .expect_err("os write poll unsupported without libc/poll")
+                .kind,
+            IoErrorKind::NotSupported
+        );
+    }
 
     cancel.cancel();
     assert_eq!(
@@ -374,35 +383,39 @@ fn make_temp_dir(name: &str) -> PathBuf {
 
 #[test]
 fn ambient_io_is_denied_by_default() {
-    let mut mem_fs = MemFs::denied();
+    assert_eq!(FsGrant::default(), FsGrant::Denied);
+    assert_eq!(NetGrant::default(), NetGrant::denied());
+    assert!(!NetGrant::loopback(4).allow_dns);
+
+    let mut mem_fs = MemFs::default();
     assert_eq!(
         mem_fs
             .open_file("secret.txt", OpenMode::read_only())
-            .expect_err("mem fs denied")
+            .expect_err("mem fs default denied")
             .kind,
         IoErrorKind::PermissionDenied
     );
-    let mut os_fs = RootedOsFs::denied();
+    let mut os_fs = RootedOsFs::default();
     assert_eq!(
         os_fs
             .open_file("secret.txt", OpenMode::read_only())
-            .expect_err("os fs denied")
+            .expect_err("os fs default denied")
             .kind,
         IoErrorKind::PermissionDenied
     );
-    let mut mem_net = LoopbackNet::denied();
+    let mut mem_net = LoopbackNet::default();
     assert_eq!(
         mem_net
             .bind_tcp(SocketAddr::loopback(0))
-            .expect_err("mem net denied")
+            .expect_err("mem net default denied")
             .kind,
         IoErrorKind::PermissionDenied
     );
-    let mut os_net = OsNet::denied();
+    let mut os_net = OsNet::default();
     assert_eq!(
         os_net
             .bind_tcp(SocketAddr::loopback(0))
-            .expect_err("os net denied")
+            .expect_err("os net default denied")
             .kind,
         IoErrorKind::PermissionDenied
     );
@@ -505,16 +518,16 @@ fn symlink_escape_blocked_on_memory_os_and_recorded() {
 #[test]
 fn identical_net_conformance_across_memory_os_and_recorded() {
     let mut mem_net = LoopbackNet::with_grant(NetGrant::loopback(4));
-    run_net_conformance(&mut mem_net, "Memory");
+    run_net_conformance(&mut mem_net, "Memory", true);
 
     let mut os_net = OsNet::with_grant(NetGrant::loopback(4));
-    run_net_conformance(&mut os_net, "OS");
+    run_net_conformance(&mut os_net, "OS", false);
 
     let mut rec_mem_inner = LoopbackNet::with_grant(NetGrant::loopback(4));
     let mut mem_sink = CaptureSink::default();
     {
         let mut rec_mem = RecordedNet::new(&mut rec_mem_inner, &mut mem_sink);
-        run_net_conformance(&mut rec_mem, "Recorded(Memory)");
+        run_net_conformance(&mut rec_mem, "Recorded(Memory)", true);
     }
     assert!(mem_sink
         .entries()
@@ -529,7 +542,7 @@ fn identical_net_conformance_across_memory_os_and_recorded() {
     let mut os_sink = CaptureSink::default();
     {
         let mut rec_os = RecordedNet::new(&mut rec_os_inner, &mut os_sink);
-        run_net_conformance(&mut rec_os, "Recorded(OS)");
+        run_net_conformance(&mut rec_os, "Recorded(OS)", false);
     }
     assert!(os_sink
         .entries()

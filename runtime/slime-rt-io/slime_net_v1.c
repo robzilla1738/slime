@@ -319,7 +319,11 @@ slime_io_err_t slime_net_v1_tcp_connect(
             close(fd);
             return map_net_errno(e);
         }
-        int w = wait_fd(fd, POLLOUT, deadline_ns == 0 ? net_now_ns() + 5000000000ULL : deadline_ns, NULL);
+        if (deadline_ns == 0) {
+            close(fd);
+            return SLIME_IO_ERR_WOULD_BLOCK;
+        }
+        int w = wait_fd(fd, POLLOUT, deadline_ns, NULL);
         if (w == -2) { close(fd); return SLIME_IO_ERR_TIMED_OUT; }
         if (w < 0) { int e = errno; close(fd); return map_net_errno(e); }
         int so_err = 0;

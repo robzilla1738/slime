@@ -187,13 +187,22 @@ impl NetGrant {
         }
     }
 
-    /// Permits loopback (`127.0.0.1`) bind/connect on any port up to `max_connections`.
+    /// Permits loopback (`127.0.0.1`) bind/connect on any port up to `max_connections`
+    /// with DNS resolution disabled by default.
     pub fn loopback(max_connections: usize) -> Self {
         Self {
             bind_addrs: vec![SocketAddr::loopback(0)],
             connect_addrs: vec![SocketAddr::loopback(0)],
             max_connections,
+            allow_dns: false,
+        }
+    }
+
+    /// Permits loopback (`127.0.0.1`) bind/connect with explicit DNS resolution enabled.
+    pub fn loopback_with_dns(max_connections: usize) -> Self {
+        Self {
             allow_dns: true,
+            ..Self::loopback(max_connections)
         }
     }
 

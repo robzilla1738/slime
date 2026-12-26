@@ -85,6 +85,8 @@ slime_io_err_t slime_net_v1_tcp_local_addr(
     const slime_net_v1_t *net,
     uint64_t listener,
     slime_sockaddr_t *out_addr);
+/* For accept/connect/read/write/poll_ready: deadline_ns == 0 means non-blocking
+ * (returns SLIME_IO_ERR_WOULD_BLOCK immediately); UINT64_MAX means wait indefinitely. */
 slime_io_err_t slime_net_v1_tcp_accept(
     slime_net_v1_t *net,
     uint64_t listener,
