@@ -1,14 +1,22 @@
-//! Unified capability I/O traits and types for OS non-blocking and zero-syscall
-//! deterministic in-memory providers (`T11` Phase A).
+//! Unified capability I/O traits and types for OS non-blocking, zero-syscall
+//! deterministic in-memory, and recorded providers (`T11` / `v0.0.7`).
 //!
 //! Pure safe Rust (`#![forbid(unsafe_code)]`) with zero external dependencies.
+//! IDs, error codes, handle encoding, and trace op codes match `contracts/v007_ops.toml`.
 
+pub mod grant;
+pub mod handle;
 pub mod memory;
 pub mod os;
 pub mod random;
 pub mod recorded;
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+pub use grant::{resolve_os_rooted_path, validate_rooted_relative, FsGrant, NetGrant};
+pub use handle::{HandleId, HandleTable};
 
 /// Portable FNV-1a 64-bit hash shared byte-for-byte with `runtime/slime-rt-io`.
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -20,7 +28,7 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
     h
 }
 
-/// Standardized capability I/O error kind shared between Rust and C11 runtimes.
+/// Standardized capability I/O error kind shared between Rust, C11, and `contracts/v007_ops.toml`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u16)]
 pub enum IoErrorKind {
@@ -28,7 +36,7 @@ pub enum IoErrorKind {
     NotFound = 1,
     /// Entry already exists.
     AlreadyExists = 2,
-    /// Permission denied.
+    /// Permission denied or missing capability grant.
     PermissionDenied = 3,
     /// Non-blocking operation would block; retry on reactor readiness.
     WouldBlock = 4,
@@ -38,14 +46,26 @@ pub enum IoErrorKind {
     ConnectionReset = 6,
     /// Disk full (`ENOSPC` / fault injection).
     NoSpace = 7,
-    /// Generic hardware/filesystem I/O failure (`EIO` / fault injection).
+    /// Generic hardware/filesystem I/O failure (`EIO` / `EINTR` / fault injection).
     Io = 8,
     /// Invalid argument or malformed address/path.
     InvalidInput = 9,
     /// Operation unsupported by provider or platform.
     NotSupported = 10,
-    /// Timed out waiting for readiness.
+    /// Timed out waiting for readiness or deadline expiry.
     TimedOut = 11,
+    /// Operation cancelled before completion.
+    Cancelled = 12,
+    /// Clean end-of-file / peer write shutdown.
+    Eof = 13,
+    /// Connection, handle, or buffer limit exceeded.
+    LimitExceeded = 14,
+    /// Handle or peer direction is already closed.
+    Closed = 15,
+    /// Closed, forged, or mismatched logical handle generation.
+    StaleHandle = 16,
+    /// Path escaped rooted filesystem grant via `..`, absolute path, or symlink.
+    PathEscape = 17,
     /// Unclassified error.
     Other = 255,
 }
@@ -94,6 +114,87 @@ pub struct FsMetaToken {
     pub mtime_ns: u64,
 }
 
+/// Rich file metadata returned by handle/rooted `Fs` operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FileMeta {
+    /// Compact trace metadata token.
+    pub token: FsMetaToken,
+    /// True if entry is a directory.
+    pub is_dir: bool,
+    /// True if entry is a symbolic link.
+    pub is_symlink: bool,
+}
+
+/// File open options for [`FsHandleCap::open_file`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OpenMode {
+    /// Open for reading.
+    pub read: bool,
+    /// Open for writing.
+    pub write: bool,
+    /// Create file if absent.
+    pub create: bool,
+    /// Truncate existing file to 0 bytes on open.
+    pub truncate: bool,
+    /// Position writes at end of file.
+    pub append: bool,
+}
+
+impl OpenMode {
+    /// Bitmask value matching `slime_io_v1_fs_open` mode flags.
+    pub const FLAG_READ: u32 = 1 << 0;
+    /// Write mode flag.
+    pub const FLAG_WRITE: u32 = 1 << 1;
+    /// Create-if-missing flag.
+    pub const FLAG_CREATE: u32 = 1 << 2;
+    /// Truncate flag.
+    pub const FLAG_TRUNCATE: u32 = 1 << 3;
+    /// Append flag.
+    pub const FLAG_APPEND: u32 = 1 << 4;
+
+    /// Read-only open mode.
+    pub const fn read_only() -> Self {
+        Self {
+            read: true,
+            write: false,
+            create: false,
+            truncate: false,
+            append: false,
+        }
+    }
+
+    /// Read-write create-and-truncate mode.
+    pub const fn create_rw() -> Self {
+        Self {
+            read: true,
+            write: true,
+            create: true,
+            truncate: true,
+            append: false,
+        }
+    }
+
+    /// Decodes a `slime_io_v1_fs_open` bitmask.
+    pub const fn from_bits(bits: u32) -> Self {
+        Self {
+            read: (bits & Self::FLAG_READ) != 0,
+            write: (bits & Self::FLAG_WRITE) != 0,
+            create: (bits & Self::FLAG_CREATE) != 0,
+            truncate: (bits & Self::FLAG_TRUNCATE) != 0,
+            append: (bits & Self::FLAG_APPEND) != 0,
+        }
+    }
+
+    /// Encodes this open mode into a `slime_io_v1_fs_open` bitmask.
+    pub const fn to_bits(self) -> u32 {
+        (if self.read { Self::FLAG_READ } else { 0 })
+            | (if self.write { Self::FLAG_WRITE } else { 0 })
+            | (if self.create { Self::FLAG_CREATE } else { 0 })
+            | (if self.truncate { Self::FLAG_TRUNCATE } else { 0 })
+            | (if self.append { Self::FLAG_APPEND } else { 0 })
+    }
+}
+
 /// IPv4 socket address shared identically across OS and loopback providers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SocketAddr {
@@ -118,11 +219,11 @@ impl SocketAddr {
     }
 }
 
-/// Opaque TCP listener handle.
+/// Opaque legacy TCP listener handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ListenerId(pub u64);
 
-/// Opaque TCP stream handle.
+/// Opaque legacy TCP stream handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StreamId(pub u64);
 
@@ -133,6 +234,132 @@ pub struct UdpId(pub u64);
 /// Opaque monotonic timer registration handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TimerId(pub u64);
+
+/// Generation-counted logical open file handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FileHandle(pub HandleId);
+
+/// Generation-counted logical TCP listener handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ListenerHandle(pub HandleId);
+
+/// Generation-counted logical TCP stream handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StreamHandle(pub HandleId);
+
+/// Readiness bitflags matching `contracts/v007_ops.toml` (`types.ReadyFlags`).
+pub mod ready {
+    /// Readable or pending connection ready.
+    pub const READ: u32 = 1;
+    /// Writable without blocking.
+    pub const WRITE: u32 = 2;
+    /// Socket error condition (e.g. RST).
+    pub const ERROR: u32 = 4;
+    /// Peer closed write side (EOF/HUP).
+    pub const HUP: u32 = 8;
+    /// Monotonic timer fired.
+    pub const TIMER: u32 = 16;
+}
+
+/// Readiness query for one logical stream or listener handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PollInterest {
+    /// Logical handle (`StreamHandle.0` or `ListenerHandle.0`).
+    pub handle: HandleId,
+    /// Requested [`ready`] bitmask.
+    pub interest: u32,
+}
+
+/// Readiness result returned by [`NetHandleCap::poll_ready`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PollEvent {
+    /// Logical handle (`StreamHandle.0` or `ListenerHandle.0`).
+    pub handle: HandleId,
+    /// Observed [`ready`] bitmask.
+    pub events: u32,
+}
+
+/// Absolute monotonic deadline (`monotonic_abs_ns`), distinct from wall-clock `unix_ms`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Deadline {
+    /// Absolute monotonic nanoseconds timestamp. `u64::MAX` means unbounded.
+    pub at_ns: u64,
+}
+
+impl Deadline {
+    /// Sentinel unbounded deadline.
+    pub const NONE: Self = Self { at_ns: u64::MAX };
+
+    /// Creates an absolute monotonic deadline.
+    pub const fn at_ns(at_ns: u64) -> Self {
+        Self { at_ns }
+    }
+
+    /// Creates a deadline `duration_ns` in the future from `clock`.
+    pub fn after(clock: &mut impl ClockCap, duration_ns: u64) -> Self {
+        Self {
+            at_ns: clock.now_ns().saturating_add(duration_ns),
+        }
+    }
+
+    /// Returns `true` when `clock.now_ns() >= self.at_ns`.
+    pub fn is_expired(self, clock: &mut impl ClockCap) -> bool {
+        self.at_ns != u64::MAX && clock.now_ns() >= self.at_ns
+    }
+
+    /// Remaining monotonic nanoseconds before expiry (`0` if expired).
+    pub fn remaining_ns(self, clock: &mut impl ClockCap) -> u64 {
+        if self.at_ns == u64::MAX {
+            u64::MAX
+        } else {
+            self.at_ns.saturating_sub(clock.now_ns())
+        }
+    }
+
+    /// Returns [`IoErrorKind::TimedOut`] if expired.
+    pub fn check(self, clock: &mut impl ClockCap) -> IoResult<()> {
+        if self.is_expired(clock) {
+            Err(IoError::new(
+                IoErrorKind::TimedOut,
+                "monotonic deadline expired",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Cooperative cancellation token shared across I/O waits.
+#[derive(Clone, Debug, Default)]
+pub struct CancelToken {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl CancelToken {
+    /// Creates an uncancelled token.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Signals cancellation to all holders of this token.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` if [`Self::cancel`] has been called.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Returns [`IoErrorKind::Cancelled`] if cancelled.
+    pub fn check(&self) -> IoResult<()> {
+        if self.is_cancelled() {
+            Err(IoError::new(IoErrorKind::Cancelled, "operation cancelled"))
+        } else {
+            Ok(())
+        }
+    }
+}
 
 /// Captured output of a spawned process.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,7 +372,7 @@ pub struct ProcessOutput {
     pub stderr: Vec<u8>,
 }
 
-/// Capability category tag for flight-recorder boundary hooks (`T14` / `T16`).
+/// Capability category tag matching `contracts/v007_ops.toml` (`cap_kinds`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u16)]
 pub enum CapKind {
@@ -165,6 +392,108 @@ pub enum CapKind {
     Args = 7,
     /// `Process` capability.
     Process = 8,
+    /// `Db` capability.
+    Db = 9,
+    /// `Chan` capability.
+    Chan = 10,
+    /// `Task` capability.
+    Task = 11,
+    /// `Http` capability.
+    Http = 12,
+    /// `Tls` capability.
+    Tls = 13,
+}
+
+/// Recording event kind tags matching `contracts/v007_ops.toml` (`run_event_kinds`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u16)]
+pub enum RunEventKind {
+    /// Generic capability call.
+    CapCall = 1,
+    /// Filesystem metadata reference token.
+    FsMetaRef = 2,
+    /// Cancellation event.
+    Cancel = 3,
+    /// Request boundary start.
+    RequestStart = 4,
+    /// Transaction starting row prestate.
+    TxPrestate = 5,
+    /// Transaction commit intent.
+    TxCommitIntent = 6,
+    /// Definitive transaction outcome.
+    TxOutcome = 7,
+    /// Response bytes written.
+    ResponseSent = 8,
+    /// Observed client disconnect.
+    ClientDisconnect = 9,
+    /// Recording loss / redaction gap.
+    RecordGap = 10,
+    /// Logical handle opened.
+    HandleOpen = 11,
+    /// Logical handle closed.
+    HandleClose = 12,
+}
+
+/// Stable numeric trace operation IDs matching `contracts/v007_ops.toml`.
+pub mod trace_op {
+    /// `Clock.delta_secs`.
+    pub const CLOCK_DELTA_SECS: u16 = 1;
+    /// `Clock.now_ns`.
+    pub const CLOCK_NOW_NS: u16 = 2;
+    /// `Clock.unix_ms`.
+    pub const CLOCK_UNIX_MS: u16 = 3;
+    /// `Clock.sleep_until_ns`.
+    pub const CLOCK_SLEEP_UNTIL_NS: u16 = 4;
+    /// `Clock.poll_ready_timers`.
+    pub const CLOCK_POLL_READY_TIMERS: u16 = 5;
+    /// `Clock.deadline_after_ns`.
+    pub const CLOCK_DEADLINE_AFTER_NS: u16 = 6;
+    /// `Clock.is_expired`.
+    pub const CLOCK_IS_EXPIRED: u16 = 7;
+
+    /// `Fs.open`.
+    pub const FS_OPEN: u16 = 101;
+    /// `File.read`.
+    pub const FS_READ: u16 = 102;
+    /// `File.write`.
+    pub const FS_WRITE: u16 = 103;
+    /// `Fs.stat`.
+    pub const FS_STAT: u16 = 104;
+    /// `File.sync`.
+    pub const FS_SYNC: u16 = 105;
+    /// `Fs.rename`.
+    pub const FS_RENAME: u16 = 106;
+    /// `File.close`.
+    pub const FS_CLOSE: u16 = 107;
+    /// `Fs.sync_dir`.
+    pub const FS_SYNC_DIR: u16 = 108;
+    /// `Fs.remove`.
+    pub const FS_REMOVE: u16 = 109;
+    /// `Fs.mkdir_all`.
+    pub const FS_MKDIR_ALL: u16 = 110;
+    /// `Fs.read_dir`.
+    pub const FS_READ_DIR: u16 = 111;
+
+    /// `Net.tcp_listen`.
+    pub const NET_TCP_LISTEN: u16 = 201;
+    /// `TcpListener.local_addr`.
+    pub const NET_LOCAL_ADDR: u16 = 202;
+    /// `TcpListener.accept`.
+    pub const NET_ACCEPT: u16 = 203;
+    /// `Net.tcp_connect`.
+    pub const NET_TCP_CONNECT: u16 = 204;
+    /// `TcpStream.read`.
+    pub const NET_READ: u16 = 205;
+    /// `TcpStream.write`.
+    pub const NET_WRITE: u16 = 206;
+    /// `TcpStream.poll_ready`.
+    pub const NET_POLL_READY: u16 = 207;
+    /// `TcpStream.shutdown_write`.
+    pub const NET_SHUTDOWN_WRITE: u16 = 208;
+    /// `TcpStream.close`.
+    pub const NET_TCP_CLOSE: u16 = 209;
+    /// `TcpListener.close`.
+    pub const NET_LISTENER_CLOSE: u16 = 210;
 }
 
 /// Boundary event passed to [`CapRecordSink`] without allocating on the hot path.
@@ -172,7 +501,7 @@ pub enum CapKind {
 pub struct RecordEvent {
     /// Capability category.
     pub cap: CapKind,
-    /// Capability-specific operation code.
+    /// Capability-specific operation code from [`trace_op`].
     pub op: u16,
     /// Canonical argument hash.
     pub arg_hash: u64,
@@ -180,14 +509,23 @@ pub struct RecordEvent {
     pub status: u16,
     /// Optional metadata token for `Fs` operations.
     pub meta: Option<FsMetaToken>,
-    /// Optional scalar return summary (bytes transferred, timer id, random word, etc.).
+    /// Optional scalar return summary (bytes transferred, handle id, timer id, random word, etc.).
     pub value: u64,
 }
 
-/// Optional zero-allocation flight-recorder sink for T14 `.slimerun` integration.
+/// Zero-allocation flight-recorder sink for T14 `.slimerun` integration.
 pub trait CapRecordSink {
     /// Records one completed capability boundary call.
     fn record(&mut self, event: RecordEvent);
+}
+
+/// Zero-overhead disabled recording sink (compiles to a no-op with zero events).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoopSink;
+
+impl CapRecordSink for NoopSink {
+    #[inline(always)]
+    fn record(&mut self, _event: RecordEvent) {}
 }
 
 /// Standard output/error capability.
@@ -198,7 +536,7 @@ pub trait ConsoleCap {
     fn write_stderr(&mut self, data: &[u8]) -> IoResult<()>;
 }
 
-/// Filesystem capability (with atomic rename, explicit sync, sorted `read_dir`, and metadata tokens).
+/// Legacy path-based filesystem capability (retained for v0.0.6 callers).
 pub trait FsCap {
     /// Reads full file contents.
     fn read(&mut self, path: &str) -> IoResult<Vec<u8>>;
@@ -220,7 +558,37 @@ pub trait FsCap {
     fn stat(&mut self, path: &str) -> IoResult<FsMetaToken>;
 }
 
-/// Non-blocking TCP, UDP, and DNS capability.
+/// v0.0.7 rooted handle-based filesystem capability using generation-counted [`FileHandle`]s.
+pub trait FsHandleCap {
+    /// Opens a file strictly inside the configured root grant.
+    fn open_file(&mut self, path: &str, mode: OpenMode) -> IoResult<FileHandle>;
+    /// Reads up to `buf.len()` bytes starting at the handle cursor; `Ok(0)` indicates EOF.
+    fn read_file(&mut self, handle: FileHandle, buf: &mut [u8]) -> IoResult<usize>;
+    /// Writes up to `data.len()` bytes starting at the handle cursor (may be short).
+    fn write_file(&mut self, handle: FileHandle, data: &[u8]) -> IoResult<usize>;
+    /// Returns metadata for an open file handle.
+    fn file_meta(&mut self, handle: FileHandle) -> IoResult<FileMeta>;
+    /// Flushes durable data/metadata for an open file handle.
+    fn sync_file(&mut self, handle: FileHandle) -> IoResult<()>;
+    /// Closes an open file handle, surfacing durability/close errors and retiring its generation.
+    fn close_file(&mut self, handle: FileHandle) -> IoResult<()>;
+    /// Returns metadata for `path` strictly inside the configured root.
+    fn stat_path(&mut self, path: &str) -> IoResult<FileMeta>;
+    /// Atomically renames `from` to `to` strictly inside the configured root.
+    fn rename_rooted(&mut self, from: &str, to: &str) -> IoResult<()>;
+    /// Explicitly fsyncs a directory inside the configured root where supported.
+    fn sync_dir(&mut self, path: &str) -> IoResult<()>;
+    /// Removes a file or empty directory strictly inside the configured root.
+    fn remove_rooted(&mut self, path: &str) -> IoResult<()>;
+    /// Creates directory and missing parents strictly inside the configured root.
+    fn mkdir_all_rooted(&mut self, path: &str) -> IoResult<()>;
+    /// Returns sorted direct child entry names inside the configured root.
+    fn read_dir_rooted(&mut self, path: &str) -> IoResult<Vec<String>>;
+    /// Returns the number of currently live open file handles.
+    fn live_file_handles(&self) -> usize;
+}
+
+/// Legacy non-blocking TCP, UDP, and DNS capability (retained for v0.0.6 callers).
 pub trait NetCap {
     /// Opens a non-blocking TCP listener at `addr`.
     fn tcp_listen(&mut self, addr: SocketAddr) -> IoResult<ListenerId>;
@@ -252,11 +620,44 @@ pub trait NetCap {
     fn dns_resolve(&mut self, host: &str) -> IoResult<Vec<[u8; 4]>>;
 }
 
+/// v0.0.7 grant-enforced, generation-counted TCP transport capability.
+pub trait NetHandleCap {
+    /// Binds a non-blocking TCP listener at `addr` (port `0` picks an ephemeral port).
+    fn bind_tcp(&mut self, addr: SocketAddr) -> IoResult<ListenerHandle>;
+    /// Queries the bound local address of `listener`.
+    fn listener_local_addr(&self, listener: ListenerHandle) -> IoResult<SocketAddr>;
+    /// Accepts a pending connection, enforcing connection limits (`WouldBlock` if none).
+    fn accept_tcp(&mut self, listener: ListenerHandle) -> IoResult<(StreamHandle, SocketAddr)>;
+    /// Connects to `addr`, enforcing [`NetGrant`] and connection limits.
+    fn connect_tcp(&mut self, addr: SocketAddr) -> IoResult<StreamHandle>;
+    /// Non-blocking read into caller-owned `buf` (`Ok(0)` = EOF, `WouldBlock` = retry).
+    fn read_stream(&mut self, stream: StreamHandle, buf: &mut [u8]) -> IoResult<usize>;
+    /// Non-blocking write from caller-owned `buf` (may be short; `WouldBlock` on backpressure).
+    fn write_stream(&mut self, stream: StreamHandle, buf: &[u8]) -> IoResult<usize>;
+    /// Queries readiness for `interest` without busy-spinning past `deadline`.
+    fn poll_ready(
+        &mut self,
+        stream: StreamHandle,
+        interest: u32,
+        deadline: Deadline,
+        clock: &mut impl ClockCap,
+        cancel: &CancelToken,
+    ) -> IoResult<u32>;
+    /// Half-closes the write side (`FIN`) while preserving reads from the peer.
+    fn shutdown_write(&mut self, stream: StreamHandle) -> IoResult<()>;
+    /// Closes a stream handle and releases its connection slot.
+    fn close_stream(&mut self, stream: StreamHandle) -> IoResult<()>;
+    /// Closes a listener handle and releases its slot.
+    fn close_listener(&mut self, listener: ListenerHandle) -> IoResult<()>;
+    /// Returns `(live_listeners, live_streams)` for leak accounting.
+    fn live_net_handles(&self) -> (usize, usize);
+}
+
 /// Monotonic & wall-clock timer capability.
 pub trait ClockCap {
-    /// Monotonic nanoseconds since clock epoch.
+    /// Monotonic nanoseconds since clock epoch (never affected by wall-clock jumps).
     fn now_ns(&mut self) -> u64;
-    /// Unix timestamp in milliseconds.
+    /// Unix timestamp in milliseconds (wall clock domain).
     fn unix_ms(&mut self) -> u64;
     /// Seconds elapsed since previous `delta_secs` call.
     fn delta_secs(&mut self) -> f64;
@@ -264,6 +665,14 @@ pub trait ClockCap {
     fn sleep_until_ns(&mut self, deadline_ns: u64) -> TimerId;
     /// Returns IDs of all timers whose deadlines have passed in deadline order.
     fn poll_ready_timers(&mut self) -> Vec<TimerId>;
+    /// Computes an absolute monotonic deadline `duration_ns` from `now_ns()`.
+    fn deadline_after_ns(&mut self, duration_ns: u64) -> u64 {
+        self.now_ns().saturating_add(duration_ns)
+    }
+    /// Returns `true` iff `now_ns() >= deadline_ns`.
+    fn is_expired(&mut self, deadline_ns: u64) -> bool {
+        deadline_ns != u64::MAX && self.now_ns() >= deadline_ns
+    }
 }
 
 /// Randomness capability (OS entropy or portable deterministic `SeededRandom`).

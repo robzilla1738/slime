@@ -4,14 +4,19 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
-use std::path::Path;
+use std::net::{
+    Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs, UdpSocket,
+};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::{
-    fnv1a64, ArgsCap, ClockCap, ConsoleCap, EnvCap, FsCap, FsMetaToken, IoError, IoErrorKind,
-    IoResult, ListenerId, NetCap, ProcessCap, ProcessOutput, SocketAddr, StreamId, TimerId, UdpId,
+    fnv1a64, ready, resolve_os_rooted_path, ArgsCap, CancelToken, ClockCap, ConsoleCap, Deadline,
+    EnvCap, FileHandle, FileMeta, FsCap, FsGrant, FsHandleCap, FsMetaToken, HandleTable,
+    IoError, IoErrorKind, IoResult, ListenerHandle, ListenerId, NetCap, NetGrant, NetHandleCap,
+    OpenMode, ProcessCap, ProcessOutput, SocketAddr, StreamHandle, StreamId, TimerId, UdpId,
 };
 
 fn map_io_err(err: io::Error) -> IoError {
@@ -147,21 +152,293 @@ fn unix_dev_inode(_meta: &fs::Metadata) -> u64 {
     0
 }
 
-/// Real OS non-blocking TCP/UDP/DNS provider.
-#[derive(Default)]
+/// Rooted OS filesystem provider enforcing [`FsGrant`] containment (`..` and symlink
+/// escapes blocked), readonly enforcement, size limits, and generational [`FileHandle`]s.
+pub struct RootedOsFs {
+    grant: FsGrant,
+    canonical_root: Option<PathBuf>,
+    handles: HandleTable<OpenOsFile>,
+}
+
+struct OpenOsFile {
+    file: File,
+    path: PathBuf,
+    mode: OpenMode,
+}
+
+impl Default for RootedOsFs {
+    fn default() -> Self {
+        Self::denied()
+    }
+}
+
+impl RootedOsFs {
+    /// Creates a provider denying all ambient OS filesystem access.
+    pub fn denied() -> Self {
+        Self {
+            grant: FsGrant::Denied,
+            canonical_root: None,
+            handles: HandleTable::new(1),
+        }
+    }
+
+    /// Creates a provider rooted strictly inside `grant`'s directory.
+    pub fn with_grant(grant: FsGrant) -> IoResult<Self> {
+        let (canonical_root, max_handles) = match &grant {
+            FsGrant::Denied => (None, 1),
+            FsGrant::Rooted {
+                root,
+                max_open_handles,
+                ..
+            } => {
+                let canon = fs::canonicalize(root).map_err(map_io_err)?;
+                (Some(canon), (*max_open_handles).max(1))
+            }
+        };
+        Ok(Self {
+            grant,
+            canonical_root,
+            handles: HandleTable::new(max_handles),
+        })
+    }
+
+    fn resolve(&self, path: &str, write: bool) -> IoResult<(PathBuf, usize)> {
+        let (readonly, max_file_bytes) = match &self.grant {
+            FsGrant::Denied => {
+                return Err(IoError::new(
+                    IoErrorKind::PermissionDenied,
+                    "Fs grant denied (ambient OS filesystem access blocked)",
+                ));
+            }
+            FsGrant::Rooted {
+                readonly,
+                max_file_bytes,
+                ..
+            } => (*readonly, *max_file_bytes),
+        };
+        if write && readonly {
+            return Err(IoError::new(
+                IoErrorKind::PermissionDenied,
+                "Fs grant is read-only",
+            ));
+        }
+        let canon = self.canonical_root.as_ref().ok_or_else(|| {
+            IoError::new(IoErrorKind::PermissionDenied, "Fs grant has no root dir")
+        })?;
+        Ok((resolve_os_rooted_path(canon, path)?, max_file_bytes))
+    }
+
+    fn meta_from_os(path: &Path, meta: &fs::Metadata) -> FileMeta {
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        FileMeta {
+            token: FsMetaToken {
+                path_hash: fnv1a64(path.to_string_lossy().as_bytes()),
+                dev_inode: unix_dev_inode(meta),
+                size: meta.len(),
+                mtime_ns,
+            },
+            is_dir: meta.is_dir(),
+            is_symlink: meta.file_type().is_symlink(),
+        }
+    }
+}
+
+impl FsHandleCap for RootedOsFs {
+    fn open_file(&mut self, path: &str, mode: OpenMode) -> IoResult<FileHandle> {
+        if !mode.read && !mode.write && !mode.append {
+            return Err(IoError::new(
+                IoErrorKind::InvalidInput,
+                "open mode must enable read, write, or append",
+            ));
+        }
+        let need_write = mode.write || mode.create || mode.truncate || mode.append;
+        let (resolved, _) = self.resolve(path, need_write)?;
+        let mut opts = OpenOptions::new();
+        opts.read(mode.read)
+            .write(mode.write)
+            .create(mode.create)
+            .truncate(mode.truncate)
+            .append(mode.append);
+        let file = opts.open(&resolved).map_err(map_io_err)?;
+        let id = self.handles.insert(OpenOsFile {
+            file,
+            path: resolved,
+            mode,
+        })?;
+        Ok(FileHandle(id))
+    }
+
+    fn read_file(&mut self, handle: FileHandle, buf: &mut [u8]) -> IoResult<usize> {
+        let entry = self.handles.get_mut(handle.0)?;
+        if !entry.mode.read {
+            return Err(IoError::new(
+                IoErrorKind::PermissionDenied,
+                "file not opened for reading",
+            ));
+        }
+        loop {
+            match entry.file.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(map_io_err(e)),
+            }
+        }
+    }
+
+    fn write_file(&mut self, handle: FileHandle, data: &[u8]) -> IoResult<usize> {
+        let max_bytes = match &self.grant {
+            FsGrant::Rooted { max_file_bytes, .. } => *max_file_bytes,
+            FsGrant::Denied => {
+                return Err(IoError::new(
+                    IoErrorKind::PermissionDenied,
+                    "Fs grant denied",
+                ));
+            }
+        };
+        let entry = self.handles.get_mut(handle.0)?;
+        if !entry.mode.write && !entry.mode.append {
+            return Err(IoError::new(
+                IoErrorKind::PermissionDenied,
+                "file not opened for writing",
+            ));
+        }
+        if max_bytes > 0 {
+            let cur_len = entry.file.metadata().map_err(map_io_err)?.len() as usize;
+            if cur_len.saturating_add(data.len()) > max_bytes {
+                return Err(IoError::new(
+                    IoErrorKind::NoSpace,
+                    format!("write exceeds grant max_file_bytes ({max_bytes})"),
+                ));
+            }
+        }
+        loop {
+            match entry.file.write(data) {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(map_io_err(e)),
+            }
+        }
+    }
+
+    fn file_meta(&mut self, handle: FileHandle) -> IoResult<FileMeta> {
+        let entry = self.handles.get(handle.0)?;
+        let meta = entry.file.metadata().map_err(map_io_err)?;
+        Ok(Self::meta_from_os(&entry.path, &meta))
+    }
+
+    fn sync_file(&mut self, handle: FileHandle) -> IoResult<()> {
+        let entry = self.handles.get(handle.0)?;
+        entry.file.sync_all().map_err(map_io_err)
+    }
+
+    fn close_file(&mut self, handle: FileHandle) -> IoResult<()> {
+        let mut entry = self.handles.remove(handle.0)?;
+        if entry.mode.write || entry.mode.append {
+            entry.file.flush().map_err(map_io_err)?;
+        }
+        drop(entry.file);
+        Ok(())
+    }
+
+    fn stat_path(&mut self, path: &str) -> IoResult<FileMeta> {
+        let (resolved, _) = self.resolve(path, false)?;
+        let meta = fs::symlink_metadata(&resolved).map_err(map_io_err)?;
+        Ok(Self::meta_from_os(&resolved, &meta))
+    }
+
+    fn rename_rooted(&mut self, from: &str, to: &str) -> IoResult<()> {
+        let (rf, _) = self.resolve(from, true)?;
+        let (rt, _) = self.resolve(to, true)?;
+        fs::rename(rf, rt).map_err(map_io_err)
+    }
+
+    fn sync_dir(&mut self, path: &str) -> IoResult<()> {
+        let (resolved, _) = self.resolve(path, false)?;
+        let dir = File::open(resolved).map_err(map_io_err)?;
+        dir.sync_all().map_err(map_io_err)
+    }
+
+    fn remove_rooted(&mut self, path: &str) -> IoResult<()> {
+        let (resolved, _) = self.resolve(path, true)?;
+        let meta = fs::symlink_metadata(&resolved).map_err(map_io_err)?;
+        if meta.is_dir() {
+            fs::remove_dir(resolved).map_err(map_io_err)
+        } else {
+            fs::remove_file(resolved).map_err(map_io_err)
+        }
+    }
+
+    fn mkdir_all_rooted(&mut self, path: &str) -> IoResult<()> {
+        let (resolved, _) = self.resolve(path, true)?;
+        fs::create_dir_all(resolved).map_err(map_io_err)
+    }
+
+    fn read_dir_rooted(&mut self, path: &str) -> IoResult<Vec<String>> {
+        let (resolved, _) = self.resolve(path, false)?;
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(resolved).map_err(map_io_err)? {
+            let entry = entry.map_err(map_io_err)?;
+            entries.push(entry.file_name().to_string_lossy().into_owned());
+        }
+        entries.sort();
+        Ok(entries)
+    }
+
+    fn live_file_handles(&self) -> usize {
+        self.handles.live_count()
+    }
+}
+
+/// Real OS non-blocking TCP/UDP/DNS provider with [`NetGrant`] enforcement and
+/// generation-counted handles for [`NetHandleCap`].
 pub struct OsNet {
+    grant: NetGrant,
     listeners: BTreeMap<ListenerId, TcpListener>,
     streams: BTreeMap<StreamId, TcpStream>,
     udp_sockets: BTreeMap<UdpId, UdpSocket>,
+    listener_handles: HandleTable<TcpListener>,
+    stream_handles: HandleTable<OsStreamEntry>,
     next_id: u64,
 }
 
+struct OsStreamEntry {
+    stream: TcpStream,
+    write_closed: bool,
+}
+
+impl Default for OsNet {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl OsNet {
-    /// Creates a new OS network provider.
+    /// Creates a new OS network provider granting loopback (`127.0.0.1`) up to `256` streams.
     pub fn new() -> Self {
+        Self::with_grant(NetGrant::loopback(256))
+    }
+
+    /// Creates an OS network provider denying all ambient networking by default.
+    pub fn denied() -> Self {
+        Self::with_grant(NetGrant::denied())
+    }
+
+    /// Creates an OS network provider enforcing `grant`.
+    pub fn with_grant(grant: NetGrant) -> Self {
+        let max_conns = grant.max_connections.max(1);
         Self {
+            grant,
+            listeners: BTreeMap::new(),
+            streams: BTreeMap::new(),
+            udp_sockets: BTreeMap::new(),
+            listener_handles: HandleTable::new(max_conns),
+            stream_handles: HandleTable::new(max_conns),
             next_id: 1,
-            ..Self::default()
         }
     }
 
@@ -169,6 +446,133 @@ impl OsNet {
         let id = self.next_id;
         self.next_id += 1;
         id
+    }
+}
+
+impl NetHandleCap for OsNet {
+    fn bind_tcp(&mut self, addr: SocketAddr) -> IoResult<ListenerHandle> {
+        self.grant.check_bind(addr)?;
+        let listener = TcpListener::bind(to_std_addr(addr)).map_err(map_io_err)?;
+        listener.set_nonblocking(true).map_err(map_io_err)?;
+        let id = self.listener_handles.insert(listener)?;
+        Ok(ListenerHandle(id))
+    }
+
+    fn listener_local_addr(&self, listener: ListenerHandle) -> IoResult<SocketAddr> {
+        let l = self.listener_handles.get(listener.0)?;
+        from_std_addr(l.local_addr().map_err(map_io_err)?)
+    }
+
+    fn accept_tcp(&mut self, listener: ListenerHandle) -> IoResult<(StreamHandle, SocketAddr)> {
+        if self.stream_handles.live_count() >= self.grant.max_connections {
+            return Err(IoError::new(
+                IoErrorKind::LimitExceeded,
+                format!("connection limit {} reached", self.grant.max_connections),
+            ));
+        }
+        let l = self.listener_handles.get(listener.0)?;
+        let (stream, peer) = l.accept().map_err(map_io_err)?;
+        stream.set_nonblocking(true).map_err(map_io_err)?;
+        let _ = stream.set_nodelay(true);
+        let id = self.stream_handles.insert(OsStreamEntry {
+            stream,
+            write_closed: false,
+        })?;
+        Ok((StreamHandle(id), from_std_addr(peer)?))
+    }
+
+    fn connect_tcp(&mut self, addr: SocketAddr) -> IoResult<StreamHandle> {
+        self.grant.check_connect(addr)?;
+        if self.stream_handles.live_count() >= self.grant.max_connections {
+            return Err(IoError::new(
+                IoErrorKind::LimitExceeded,
+                format!("connection limit {} reached", self.grant.max_connections),
+            ));
+        }
+        let stream = TcpStream::connect(to_std_addr(addr)).map_err(map_io_err)?;
+        stream.set_nonblocking(true).map_err(map_io_err)?;
+        let _ = stream.set_nodelay(true);
+        let id = self.stream_handles.insert(OsStreamEntry {
+            stream,
+            write_closed: false,
+        })?;
+        Ok(StreamHandle(id))
+    }
+
+    fn read_stream(&mut self, stream: StreamHandle, buf: &mut [u8]) -> IoResult<usize> {
+        let entry = self.stream_handles.get_mut(stream.0)?;
+        entry.stream.read(buf).map_err(map_io_err)
+    }
+
+    fn write_stream(&mut self, stream: StreamHandle, buf: &[u8]) -> IoResult<usize> {
+        let entry = self.stream_handles.get_mut(stream.0)?;
+        if entry.write_closed {
+            return Err(IoError::new(IoErrorKind::Closed, "write half closed"));
+        }
+        entry.stream.write(buf).map_err(map_io_err)
+    }
+
+    fn poll_ready(
+        &mut self,
+        stream: StreamHandle,
+        interest: u32,
+        deadline: Deadline,
+        clock: &mut impl ClockCap,
+        cancel: &CancelToken,
+    ) -> IoResult<u32> {
+        loop {
+            cancel.check()?;
+            let mut flags = 0u32;
+            {
+                let entry = self.stream_handles.get(stream.0)?;
+                if (interest & (ready::READ | ready::HUP | ready::ERROR)) != 0 {
+                    let mut byte = [0u8; 1];
+                    match entry.stream.peek(&mut byte) {
+                        Ok(0) => flags |= ready::READ | ready::HUP,
+                        Ok(_) => flags |= ready::READ,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(_) => flags |= ready::ERROR | ready::HUP,
+                    }
+                }
+                if (interest & ready::WRITE) != 0 && !entry.write_closed {
+                    flags |= ready::WRITE;
+                }
+            }
+            if flags != 0 {
+                return Ok(flags);
+            }
+            deadline.check(clock)?;
+            let rem_ns = deadline.remaining_ns(clock);
+            let sleep_ns = rem_ns.min(1_000_000);
+            if sleep_ns > 0 {
+                thread::sleep(Duration::from_nanos(sleep_ns));
+            }
+        }
+    }
+
+    fn shutdown_write(&mut self, stream: StreamHandle) -> IoResult<()> {
+        let entry = self.stream_handles.get_mut(stream.0)?;
+        entry.write_closed = true;
+        entry.stream.shutdown(Shutdown::Write).map_err(map_io_err)
+    }
+
+    fn close_stream(&mut self, stream: StreamHandle) -> IoResult<()> {
+        let entry = self.stream_handles.remove(stream.0)?;
+        drop(entry.stream);
+        Ok(())
+    }
+
+    fn close_listener(&mut self, listener: ListenerHandle) -> IoResult<()> {
+        let l = self.listener_handles.remove(listener.0)?;
+        drop(l);
+        Ok(())
+    }
+
+    fn live_net_handles(&self) -> (usize, usize) {
+        (
+            self.listener_handles.live_count(),
+            self.stream_handles.live_count(),
+        )
     }
 }
 

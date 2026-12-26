@@ -262,7 +262,7 @@ fn recorded_fs_logs_meta_tokens_and_misc_caps_work() {
     }
     assert_eq!(sink.events.len(), 2);
     assert_eq!(sink.events[1].cap, CapKind::Fs);
-    assert_eq!(sink.events[1].op, 1);
+    assert_eq!(sink.events[1].op, slime_io::trace_op::FS_READ);
     let meta = sink.events[1].meta.expect("meta token");
     assert_eq!(meta.size, 6);
     assert_eq!(meta.path_hash, fnv1a64(b"/hello.txt"));

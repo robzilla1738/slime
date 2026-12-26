@@ -92,6 +92,13 @@ impl<'a> Http1Request<'a> {
             .map(|(_, v)| *v)
     }
 
+    /// Returns `true` if the client sent `Expect: 100-continue`.
+    pub fn expects_continue(&self) -> bool {
+        self.headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("expect") && v.eq_ignore_ascii_case("100-continue"))
+    }
+
     /// Parse one HTTP/1.1 request from `buf` under `cfg` and optional `started_at`.
     pub fn parse(
         buf: &'a [u8],
@@ -99,6 +106,23 @@ impl<'a> Http1Request<'a> {
         started_at: Option<Instant>,
     ) -> Result<Self, Http1Error> {
         check_deadline(started_at, cfg.deadline)?;
+        Self::parse_inner(buf, cfg)
+    }
+
+    /// Parse one HTTP/1.1 request with a deterministic monotonic nanosecond clock
+    /// (`elapsed_ns` since request start compared against `cfg.deadline`).
+    pub fn parse_with_elapsed_ns(
+        buf: &'a [u8],
+        cfg: &Http1Config,
+        elapsed_ns: u64,
+    ) -> Result<Self, Http1Error> {
+        if u128::from(elapsed_ns) > cfg.deadline.as_nanos() {
+            return Err(Http1Error::DeadlineExceeded);
+        }
+        Self::parse_inner(buf, cfg)
+    }
+
+    fn parse_inner(buf: &'a [u8], cfg: &Http1Config) -> Result<Self, Http1Error> {
         let Some(head_end) = find_subslice(buf, b"\r\n\r\n") else {
             if buf.len() > cfg.max_header_bytes {
                 return Err(Http1Error::HeaderLimit);
@@ -153,10 +177,12 @@ impl<'a> Http1Request<'a> {
                     return Err(Http1Error::Malformed("unsupported Transfer-Encoding"));
                 }
             } else if name.eq_ignore_ascii_case("connection") {
-                if val.eq_ignore_ascii_case("close") {
-                    keep_alive = false;
-                } else if val.eq_ignore_ascii_case("keep-alive") {
-                    keep_alive = true;
+                for tok in val.split(',').map(str::trim) {
+                    if tok.eq_ignore_ascii_case("close") {
+                        keep_alive = false;
+                    } else if tok.eq_ignore_ascii_case("keep-alive") {
+                        keep_alive = true;
+                    }
                 }
             }
             headers.push((name, val));
@@ -219,6 +245,11 @@ impl Http1Response {
             chunked: false,
             keep_alive: true,
         }
+    }
+
+    /// Returns the wire bytes for an interim `HTTP/1.1 100 Continue` response.
+    pub fn continue_100() -> Vec<u8> {
+        b"HTTP/1.1 100 Continue\r\n\r\n".to_vec()
     }
 
     /// Encode this response as HTTP/1.1 wire bytes.
@@ -301,7 +332,9 @@ impl Http1Response {
                 } else {
                     return Err(Http1Error::Malformed("unsupported Transfer-Encoding"));
                 }
-            } else if k.eq_ignore_ascii_case("connection") && val.eq_ignore_ascii_case("close") {
+            } else if k.eq_ignore_ascii_case("connection")
+                && val.split(',').any(|t| t.trim().eq_ignore_ascii_case("close"))
+            {
                 keep_alive = false;
             }
             headers.push((k.to_string(), val.to_string()));
@@ -485,6 +518,123 @@ impl<T> Http1ConnPool<T> {
     pub fn is_empty(&self) -> bool {
         self.idle.is_empty()
     }
+}
+
+/// Incremental bounded HTTP/1.1 request reader supporting arbitrary fragmentation,
+/// HTTP pipelining, slowloris deadline checks (via caller-supplied monotonic `now_ns`),
+/// and explicit reset on framing errors or peer disconnect.
+#[derive(Clone, Debug)]
+pub struct Http1ConnReader {
+    cfg: Http1Config,
+    buf: Vec<u8>,
+    req_start_ns: Option<u64>,
+    max_buf_bytes: usize,
+}
+
+impl Http1ConnReader {
+    /// Creates a bounded reader enforcing `cfg`.
+    pub fn new(cfg: Http1Config) -> Self {
+        let max_buf_bytes = cfg
+            .max_header_bytes
+            .saturating_add(cfg.max_body_bytes)
+            .saturating_add(4096);
+        Self {
+            cfg,
+            buf: Vec::new(),
+            req_start_ns: None,
+            max_buf_bytes,
+        }
+    }
+
+    /// Clears buffered bytes and active request timer (on RST or keep-alive reset).
+    pub fn reset(&mut self) {
+        self.buf.clear();
+        self.req_start_ns = None;
+    }
+
+    /// Current unread buffered bytes.
+    pub fn buffered_len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Appends a network chunk (even 1 byte at a time) while enforcing header/body caps
+    /// and starting the slowloris deadline timer on the first byte of each request.
+    pub fn feed(&mut self, chunk: &[u8], now_ns: u64) -> Result<(), Http1Error> {
+        if let Some(t0) = self.req_start_ns {
+            if u128::from(now_ns.saturating_sub(t0)) > self.cfg.deadline.as_nanos() {
+                return Err(Http1Error::DeadlineExceeded);
+            }
+        }
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        if self.req_start_ns.is_none() {
+            self.req_start_ns = Some(now_ns);
+        }
+        if self.buf.len().checked_add(chunk.len()).map_or(true, |n| n > self.max_buf_bytes) {
+            return Err(Http1Error::BodyLimit);
+        }
+        self.buf.extend_from_slice(chunk);
+        Ok(())
+    }
+
+    /// Attempts to parse the next complete (possibly pipelined) request from the buffer.
+    /// Returns `Ok(None)` when more bytes are needed. Preserves trailing pipelined bytes.
+    pub fn next_request(&mut self, now_ns: u64) -> Result<Option<OwnedHttp1Request>, Http1Error> {
+        if self.buf.is_empty() {
+            return Ok(None);
+        }
+        let started = *self.req_start_ns.get_or_insert(now_ns);
+        let elapsed = now_ns.saturating_sub(started);
+        match Http1Request::parse_with_elapsed_ns(&self.buf, &self.cfg, elapsed) {
+            Ok(req) => {
+                let consumed = req.consumed;
+                let owned = OwnedHttp1Request {
+                    method: req.method.to_owned(),
+                    target: req.target.to_owned(),
+                    version: req.version.to_owned(),
+                    headers: req
+                        .headers
+                        .iter()
+                        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                        .collect(),
+                    body: req.body,
+                    keep_alive: req.keep_alive,
+                    expects_continue: req
+                        .headers
+                        .iter()
+                        .any(|(k, v)| k.eq_ignore_ascii_case("expect") && v.eq_ignore_ascii_case("100-continue")),
+                };
+                self.buf.drain(..consumed);
+                self.req_start_ns = if self.buf.is_empty() { None } else { Some(now_ns) };
+                Ok(Some(owned))
+            }
+            Err(Http1Error::Incomplete) => Ok(None),
+            Err(e) => {
+                self.reset();
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Owned HTTP/1.1 request extracted by [`Http1ConnReader`] across pipelined reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedHttp1Request {
+    /// HTTP method.
+    pub method: String,
+    /// Request target.
+    pub target: String,
+    /// HTTP version string.
+    pub version: String,
+    /// Header pairs.
+    pub headers: Vec<(String, String)>,
+    /// Decoded request body bytes.
+    pub body: Vec<u8>,
+    /// Whether keep-alive remains enabled.
+    pub keep_alive: bool,
+    /// Whether `Expect: 100-continue` was requested.
+    pub expects_continue: bool,
 }
 
 fn check_deadline(started_at: Option<Instant>, deadline: Duration) -> Result<(), Http1Error> {

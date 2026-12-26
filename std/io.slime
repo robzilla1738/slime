@@ -4,6 +4,79 @@
 //!
 //! Zero filesystem, OS, scheduler, GUI, or allocator dependencies.
 
+/// Logical generation-counted handle (`u64((gen << 32) | slot)`, both `>= 1`).
+@copy
+pub struct HandleId {
+    pub raw: u64,
+}
+
+impl HandleId {
+    @no_alloc
+    pub fn pack(slot: u32, generation: u32) -> HandleId {
+        HandleId { raw: (generation.to_u64() << 32u32) | slot.to_u64() }
+    }
+
+    @no_alloc
+    pub fn slot(self) -> u32 {
+        (self.raw & 4294967295u64).to_u32()
+    }
+
+    @no_alloc
+    pub fn generation(self) -> u32 {
+        (self.raw >> 32u32).to_u32()
+    }
+
+    @no_alloc
+    pub fn is_valid(self) -> bool {
+        self.slot() != 0u32 && self.generation() != 0u32
+    }
+}
+
+/// Standardized capability I/O error categories matching `contracts/v007_ops.toml`.
+@copy
+pub enum IoErrorKind {
+    NotFound,
+    AlreadyExists,
+    PermissionDenied,
+    WouldBlock,
+    ConnectionRefused,
+    ConnectionReset,
+    NoSpace,
+    Io,
+    InvalidInput,
+    NotSupported,
+    TimedOut,
+    Cancelled,
+    Eof,
+    LimitExceeded,
+    Closed,
+    StaleHandle,
+    PathEscape,
+    Other,
+}
+
+/// Absolute monotonic deadline (`monotonic_abs_ns`), distinct from wall-clock `unix_ms`.
+@copy
+pub struct Deadline {
+    pub at_ns: u64,
+}
+
+impl Deadline {
+    @no_alloc
+    pub fn is_expired(self, now_ns: u64) -> bool {
+        self.at_ns != 18446744073709551615u64 && now_ns >= self.at_ns
+    }
+
+    @no_alloc
+    pub fn remaining_ns(self, now_ns: u64) -> u64 {
+        if self.at_ns == 18446744073709551615u64 {
+            18446744073709551615u64
+        } else {
+            self.at_ns.saturating_sub(now_ns)
+        }
+    }
+}
+
 /// Explicit total ordering result for freestanding comparisons.
 @copy
 pub enum Ord {

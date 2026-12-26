@@ -402,3 +402,265 @@ fn finish_data_message(kind: WsOpcode, data: Vec<u8>) -> Result<WsMessage, WsErr
         _ => Err(WsError::Protocol("unexpected data opcode")),
     }
 }
+
+/// Builds an RFC 6455 HTTP/1.1 client `Upgrade: websocket` handshake request.
+pub fn ws_build_client_handshake(host: &str, path: &str, client_key: &str) -> Result<Vec<u8>, WsError> {
+    for field in [host, path, client_key] {
+        if field.is_empty() || field.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return Err(WsError::Protocol("invalid handshake header field"));
+        }
+    }
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {client_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    Ok(req.into_bytes())
+}
+
+/// Parses and validates an RFC 6455 server upgrade request, returning `(client_key, consumed)`.
+pub fn ws_parse_server_handshake(buf: &[u8], max_header_bytes: usize) -> Result<(String, usize), WsError> {
+    let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        if buf.len() > max_header_bytes {
+            return Err(WsError::MessageTooBig);
+        }
+        return Err(WsError::Incomplete);
+    };
+    if head_end > max_header_bytes {
+        return Err(WsError::MessageTooBig);
+    }
+    let head = std::str::from_utf8(&buf[..head_end]).map_err(|_| WsError::InvalidUtf8)?;
+    let mut lines = head.split("\r\n");
+    let req_line = lines.next().ok_or(WsError::Protocol("missing request line"))?;
+    let mut sp = req_line.split(' ');
+    let method = sp.next().unwrap_or("");
+    let _target = sp.next().filter(|s| !s.is_empty()).ok_or(WsError::Protocol("bad target"))?;
+    let ver = sp.next().unwrap_or("");
+    if method != "GET" || ver != "HTTP/1.1" || sp.next().is_some() {
+        return Err(WsError::Protocol("WebSocket upgrade requires GET HTTP/1.1"));
+    }
+    let mut has_upgrade = false;
+    let mut has_conn_upgrade = false;
+    let mut has_ver_13 = false;
+    let mut key: Option<&str> = None;
+    for line in lines {
+        let (k, v) = line.split_once(':').ok_or(WsError::Protocol("malformed header"))?;
+        let val = v.trim();
+        if k.eq_ignore_ascii_case("upgrade") && val.eq_ignore_ascii_case("websocket") {
+            has_upgrade = true;
+        } else if k.eq_ignore_ascii_case("connection")
+            && val.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+        {
+            has_conn_upgrade = true;
+        } else if k.eq_ignore_ascii_case("sec-websocket-version") && val == "13" {
+            has_ver_13 = true;
+        } else if k.eq_ignore_ascii_case("sec-websocket-key") && !val.is_empty() {
+            key = Some(val);
+        }
+    }
+    if !has_upgrade || !has_conn_upgrade || !has_ver_13 {
+        return Err(WsError::Protocol("missing required WebSocket upgrade headers"));
+    }
+    let client_key = key.ok_or(WsError::Protocol("missing Sec-WebSocket-Key"))?;
+    Ok((client_key.to_owned(), head_end + 4))
+}
+
+/// Builds an RFC 6455 `101 Switching Protocols` server handshake response.
+pub fn ws_build_server_handshake_response(client_key: &str) -> Vec<u8> {
+    let accept = ws_accept_key(client_key);
+    format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    )
+    .into_bytes()
+}
+
+/// Verifies a server `101 Switching Protocols` handshake response against `expected_client_key`.
+pub fn ws_verify_client_handshake_response(
+    buf: &[u8],
+    expected_client_key: &str,
+    max_header_bytes: usize,
+) -> Result<usize, WsError> {
+    let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        if buf.len() > max_header_bytes {
+            return Err(WsError::MessageTooBig);
+        }
+        return Err(WsError::Incomplete);
+    };
+    if head_end > max_header_bytes {
+        return Err(WsError::MessageTooBig);
+    }
+    let head = std::str::from_utf8(&buf[..head_end]).map_err(|_| WsError::InvalidUtf8)?;
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().ok_or(WsError::Protocol("missing status line"))?;
+    if !status_line.starts_with("HTTP/1.1 101") {
+        return Err(WsError::Protocol("expected HTTP/1.1 101 Switching Protocols"));
+    }
+    let expected = ws_accept_key(expected_client_key);
+    let mut has_upgrade = false;
+    let mut has_conn = false;
+    let mut has_accept = false;
+    for line in lines {
+        let (k, v) = line.split_once(':').ok_or(WsError::Protocol("malformed header"))?;
+        let val = v.trim();
+        if k.eq_ignore_ascii_case("upgrade") && val.eq_ignore_ascii_case("websocket") {
+            has_upgrade = true;
+        } else if k.eq_ignore_ascii_case("connection")
+            && val.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+        {
+            has_conn = true;
+        } else if k.eq_ignore_ascii_case("sec-websocket-accept") && val == expected {
+            has_accept = true;
+        }
+    }
+    if !has_upgrade || !has_conn || !has_accept {
+        return Err(WsError::Protocol("invalid Sec-WebSocket-Accept or upgrade headers"));
+    }
+    Ok(head_end + 4)
+}
+
+/// Lifecycle state for RFC 6455 clean close handshake and reconnect management.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WsSessionState {
+    /// Active full-duplex connection.
+    Open,
+    /// Local peer sent a Close frame and is awaiting the peer's Close echo.
+    ClosingSent,
+    /// Remote peer sent a Close frame; local peer must echo Close and finish teardown.
+    ClosingReceived,
+    /// Clean or aborted close finished; ready for teardown or reconnect.
+    Closed,
+}
+
+/// Bounded outbound WebSocket byte-budget queue enforcing backpressure.
+#[derive(Clone, Debug)]
+pub struct WsFlowControl {
+    max_queued_bytes: usize,
+    queued_bytes: usize,
+}
+
+impl WsFlowControl {
+    /// Creates a flow controller allowing at most `max_queued_bytes` in flight.
+    pub const fn new(max_queued_bytes: usize) -> Self {
+        Self {
+            max_queued_bytes,
+            queued_bytes: 0,
+        }
+    }
+
+    /// Reserves `n` bytes before enqueueing a frame; returns `false` when backpressured.
+    pub fn try_reserve(&mut self, n: usize) -> bool {
+        let Some(next) = self.queued_bytes.checked_add(n) else {
+            return false;
+        };
+        if next > self.max_queued_bytes {
+            return false;
+        }
+        self.queued_bytes = next;
+        true
+    }
+
+    /// Releases `n` bytes after they have been written to the socket.
+    pub fn release(&mut self, n: usize) {
+        self.queued_bytes = self.queued_bytes.saturating_sub(n);
+    }
+
+    /// Currently queued bytes.
+    pub const fn queued(&self) -> usize {
+        self.queued_bytes
+    }
+
+    /// True if outbound queue is at capacity.
+    pub const fn is_full(&self) -> bool {
+        self.queued_bytes >= self.max_queued_bytes
+    }
+}
+
+/// Stateful WebSocket session coordinating fragmentation, Ping/Pong, backpressure,
+/// clean Close handshake, and reconnect state resets.
+#[derive(Clone, Debug)]
+pub struct WsSession {
+    /// Current close-handshake state.
+    pub state: WsSessionState,
+    /// Outbound flow-control budget.
+    pub flow: WsFlowControl,
+    reassembler: WsReassembler,
+    /// Monotonic generation incremented on each reconnect/reset.
+    pub generation: u64,
+}
+
+impl WsSession {
+    /// Creates an open session capping reassembled messages and queued outbound bytes.
+    pub const fn new(max_message_bytes: usize, max_queued_bytes: usize) -> Self {
+        Self {
+            state: WsSessionState::Open,
+            flow: WsFlowControl::new(max_queued_bytes),
+            reassembler: WsReassembler::new(max_message_bytes),
+            generation: 1,
+        }
+    }
+
+    /// Resets session state for a clean reconnect, incrementing [`Self::generation`].
+    pub fn reset_for_reconnect(&mut self, max_message_bytes: usize) {
+        self.state = WsSessionState::Open;
+        self.flow.queued_bytes = 0;
+        self.reassembler = WsReassembler::new(max_message_bytes);
+        self.generation = self.generation.saturating_add(1);
+    }
+
+    /// Processes an incoming decoded frame, returning `(message, optional_auto_reply_frame)`.
+    /// Automatically produces `Pong` for `Ping` and echoes `Close` during clean close handshake.
+    pub fn on_frame(&mut self, frame: WsFrame) -> Result<(Option<WsMessage>, Option<WsFrame>), WsError> {
+        let Some(msg) = self.reassembler.push_frame(frame)? else {
+            return Ok((None, None));
+        };
+        match &msg {
+            WsMessage::Ping(payload) => Ok((
+                Some(msg.clone()),
+                Some(WsFrame {
+                    fin: true,
+                    opcode: WsOpcode::Pong,
+                    payload: payload.clone(),
+                }),
+            )),
+            WsMessage::Close(code, _) => {
+                let reply = match self.state {
+                    WsSessionState::Open => {
+                        self.state = WsSessionState::Closed;
+                        let payload = code
+                            .map(|c| c.0.to_be_bytes().to_vec())
+                            .unwrap_or_default();
+                        Some(WsFrame {
+                            fin: true,
+                            opcode: WsOpcode::Close,
+                            payload,
+                        })
+                    }
+                    WsSessionState::ClosingSent => {
+                        self.state = WsSessionState::Closed;
+                        None
+                    }
+                    WsSessionState::ClosingReceived | WsSessionState::Closed => None,
+                };
+                Ok((Some(msg), reply))
+            }
+            _ => Ok((Some(msg), None)),
+        }
+    }
+
+    /// Initiates a local clean close handshake and returns the outbound `Close` frame.
+    pub fn initiate_close(&mut self, code: WsCloseCode, reason: &str) -> Result<WsFrame, WsError> {
+        if !WsCloseCode::is_valid_wire(code.0) {
+            return Err(WsError::InvalidCloseCode(code.0));
+        }
+        let mut payload = Vec::with_capacity(2 + reason.len());
+        payload.extend_from_slice(&code.0.to_be_bytes());
+        payload.extend_from_slice(reason.as_bytes());
+        if payload.len() > 125 {
+            return Err(WsError::Protocol("close frame exceeds 125 bytes"));
+        }
+        self.state = WsSessionState::ClosingSent;
+        Ok(WsFrame {
+            fin: true,
+            opcode: WsOpcode::Close,
+            payload,
+        })
+    }
+}
