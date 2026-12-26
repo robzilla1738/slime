@@ -19,6 +19,8 @@ mod gpu_resources;
 mod layout_cycles;
 #[path = "linear.rs"]
 mod linear;
+#[path = "t10.rs"]
+mod t10;
 #[path = "views.rs"]
 mod views;
 
@@ -170,6 +172,16 @@ fn subst_trait_self_ty(ty: &Ty, trait_id: DefId, replacement: &Ty) -> Ty {
             Box::new(subst_trait_self_ty(v, trait_id, replacement)),
         ),
         Ty::Owned(v) => Ty::Owned(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
+        Ty::Shared(v) => Ty::Shared(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
+        Ty::Iter(v) => Ty::Iter(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
+        Ty::Closure { kind, params, ret } => Ty::Closure {
+            kind: *kind,
+            params: params
+                .iter()
+                .map(|(m, t)| (*m, subst_trait_self_ty(t, trait_id, replacement)))
+                .collect(),
+            ret: Box::new(subst_trait_self_ty(ret, trait_id, replacement)),
+        },
         Ty::Set(inner) => Ty::Set(Box::new(subst_trait_self_ty(inner, trait_id, replacement))),
         Ty::Fn { params, ret, needs } => Ty::Fn {
             params: params
@@ -232,6 +244,8 @@ pub struct CheckResult {
     pub gpu_dispatches: Vec<crate::gpu_exclusivity::GpuDispatchSchedule>,
     /// String literals visibly coerced into owned `String` values at typed sites.
     pub coerced_string_literals: Option<Box<HashSet<HirId>>>,
+    /// `From::from` impl `DefId` resolved for automatic error conversion on `?`, keyed by `Try` expr ID.
+    pub try_from_impls: Option<Box<HashMap<HirId, DefId>>>,
 }
 
 impl CheckResult {
@@ -800,6 +814,18 @@ fn remap_nominal_ty(ty: &Ty, definitions: &HashMap<DefId, DefId>) -> Option<Ty> 
         Ty::Map(key, value) => Ty::Map(map(key)?, map(value)?),
         Ty::MapEntry(key, value) => Ty::MapEntry(map(key)?, map(value)?),
         Ty::Owned(inner) => Ty::Owned(map(inner)?),
+        Ty::Shared(inner) => Ty::Shared(map(inner)?),
+        Ty::Iter(inner) => Ty::Iter(map(inner)?),
+        Ty::DynTrait(tid) => Ty::DynTrait(*tid),
+        Ty::BoxDyn(tid) => Ty::BoxDyn(*tid),
+        Ty::Closure { kind, params, ret } => Ty::Closure {
+            kind: *kind,
+            params: params
+                .iter()
+                .map(|(mode, ty)| Some((*mode, remap_nominal_ty(ty, definitions)?)))
+                .collect::<Option<Vec<_>>>()?,
+            ret: map(ret)?,
+        },
         Ty::Set(inner) => Ty::Set(map(inner)?),
         Ty::Tape(inner) => Ty::Tape(map(inner)?),
         Ty::Run(world, input) => Ty::Run(map(world)?, map(input)?),
@@ -1021,6 +1047,8 @@ struct Checker<'a> {
     in_step: bool,
     /// Active `@gpu(...)` stage when checking a shader entry point.
     current_gpu_stage: Option<slime_hir::GpuStage>,
+    cur_is_no_alloc: bool,
+    try_from_impls: HashMap<HirId, DefId>,
     /// Active mutable loop iterations (Law of Exclusivity §2.4).
     active_mut_iters: Vec<ActiveMutIter>,
     /// Straight-line moved non-Copy locals.
@@ -1088,6 +1116,8 @@ impl<'a> Checker<'a> {
             active_caps: HashSet::new(),
             in_step: false,
             current_gpu_stage: None,
+            cur_is_no_alloc: false,
+            try_from_impls: HashMap::new(),
             active_mut_iters: Vec::new(),
             moved_locals: HashMap::new(),
             borrowed_views: HashMap::new(),
@@ -1151,6 +1181,8 @@ impl<'a> Checker<'a> {
             gpu_dispatches,
             coerced_string_literals: (!self.coerced_string_literals.is_empty())
                 .then(|| Box::new(self.coerced_string_literals)),
+            try_from_impls: (!self.try_from_impls.is_empty())
+                .then(|| Box::new(self.try_from_impls)),
         }
     }
 
@@ -1479,7 +1511,7 @@ impl<'a> Checker<'a> {
         visiting: &mut HashSet<DefId>,
     ) -> Option<(String, String)> {
         match ty {
-            Ty::String | Ty::Str | Ty::VecList(_) | Ty::Table(_) | Ty::Columns(_) | Ty::Map(_, _) | Ty::MapEntry(_, _) | Ty::Set(_) | Ty::Owned(_) => {
+            Ty::String | Ty::Str | Ty::VecList(_) | Ty::Table(_) | Ty::Columns(_) | Ty::Map(_, _) | Ty::MapEntry(_, _) | Ty::Set(_) | Ty::Owned(_) | Ty::Shared(_) | Ty::BoxDyn(_) | Ty::Closure { .. } | Ty::Iter(_) => {
                 Some((
                     path.to_owned(),
                     format!("type `{}` owns heap/borrowed storage and is not `Copy`", ty.display(self.hir)),
@@ -1553,7 +1585,7 @@ impl<'a> Checker<'a> {
                 path.to_owned(),
                 format!("capability `{name}` is a live host handle and cannot enter `@world` state"),
             )),
-            Ty::Array(elem, _) | Ty::VecList(elem) | Ty::Table(elem) | Ty::Columns(elem) | Ty::Set(elem) | Ty::Option(elem) | Ty::Owned(elem) => {
+            Ty::Array(elem, _) | Ty::VecList(elem) | Ty::Table(elem) | Ty::Columns(elem) | Ty::Set(elem) | Ty::Option(elem) | Ty::Owned(elem) | Ty::Shared(elem) | Ty::Iter(elem) => {
                 self.find_non_world_path(elem, path, visiting)
             }
             Ty::Map(k, v) | Ty::MapEntry(k, v) | Ty::Result(k, v) => self
@@ -1925,6 +1957,17 @@ impl<'a> Checker<'a> {
         }
         self.in_step = f.attrs.is_step;
         self.current_gpu_stage = f.attrs.gpu_stage;
+        self.cur_is_no_alloc = f.attrs.is_no_alloc;
+        for p in &f.params {
+            if let Some(pty) = p.ty.as_ref() {
+                let lowered = self.lower_hir_type(pty);
+                self.reject_t10_in_restricted_fn(&lowered, p.span);
+            }
+        }
+        if let Some(rty) = f.ret.as_ref() {
+            let lowered = self.lower_hir_type(rty);
+            self.reject_t10_in_restricted_fn(&lowered, rty.span);
+        }
         self.active_caps = f.needs.iter().cloned().collect();
         if self.in_entry_point {
             self.check_entry_point_caps(&f.needs, f.span);
@@ -2051,6 +2094,7 @@ impl<'a> Checker<'a> {
         self.in_scope_names.clear();
         self.in_step = false;
         self.current_gpu_stage = None;
+        self.cur_is_no_alloc = false;
         self.active_caps.clear();
         self.active_mut_iters.clear();
         self.moved_locals.clear();
@@ -2103,9 +2147,12 @@ impl<'a> Checker<'a> {
                             .with_primary(init.span, "expected `str`, found `String`")
                             .with_help("use `String` or `@no_alloc` `fmt_into(mut buf, \"...\")`"),
                         );
-                    } else if !self.tctx.unify_coerce(&init_ty, ann) {
+                    } else if !self.can_coerce_t10(&init_ty, ann)
+                        && !self.tctx.unify_coerce(&init_ty, ann)
+                    {
                         self.type_mismatch(init.span, ann, &init_ty);
                     }
+                    self.reject_t10_in_restricted_fn(ann, init.span);
                     ann.clone()
                 } else {
                     init_ty
@@ -2455,6 +2502,12 @@ impl<'a> Checker<'a> {
                 match op {
                     UnaryOp::Neg => {
                         let r = self.tctx.resolve(&inner_ty);
+                        if let Some((tid, mid)) = t10::find_op_trait_method(self.hir, &r, "Neg", "neg") {
+                            self.call_trait_ids.insert(expr.id, tid);
+                            if let Some(sig) = self.fn_sigs.get(&mid).cloned() {
+                                return sig.ret;
+                            }
+                        }
                         match r {
                             Ty::Int(_) | Ty::Float(_) | Ty::Vec(_, _) | Ty::Error | Ty::Never => r,
                             Ty::Infer(v) if matches!(v.kind, InferKind::Int | InferKind::Float | InferKind::General) => r,
@@ -2483,6 +2536,28 @@ impl<'a> Checker<'a> {
                     self.borrowed_place_exprs.insert(rhs.id);
                 }
                 let l_ty = self.check_expr(lhs, None);
+                let l_resolved = self.tctx.resolve(&l_ty);
+                if let Some((tname, mname)) = match op {
+                    BinaryOp::Add => Some(("Add", "add")),
+                    BinaryOp::Sub => Some(("Sub", "sub")),
+                    BinaryOp::Mul => Some(("Mul", "mul")),
+                    BinaryOp::Div => Some(("Div", "div")),
+                    _ => None,
+                } {
+                    if let Some((tid, mid)) = t10::find_op_trait_method(self.hir, &l_resolved, tname, mname) {
+                        if let Some(sig) = self.fn_sigs.get(&mid).cloned() {
+                            let rhs_exp = sig.params.get(1).map(|(_, _, t, _, _)| t.clone());
+                            let r_ty = self.check_expr(rhs, rhs_exp.as_ref());
+                            if let Some(ref re) = rhs_exp {
+                                if !self.tctx.unify_coerce(&r_ty, re) {
+                                    self.type_mismatch(rhs.span, re, &r_ty);
+                                }
+                            }
+                            self.call_trait_ids.insert(expr.id, tid);
+                            return sig.ret;
+                        }
+                    }
+                }
                 let count = Ty::Int(IntTy::U32);
                 let expected = if matches!(op, BinaryOp::Shl | BinaryOp::Shr) { &count } else { &l_ty };
                 let r_ty = self.check_expr(rhs, Some(expected));
@@ -2516,15 +2591,22 @@ impl<'a> Checker<'a> {
                             match self.cur_ret_ty.clone().map(|r| self.tctx.resolve(&r)) {
                                 Some(Ty::Result(_, ret_err)) => {
                                     if !self.tctx.unify(&err, &ret_err) {
-                                        self.diagnostics.push(
-                                            Diagnostic::error(format!(
-                                                "`?` cannot convert error type `{}` to `{}`",
-                                                err.display(self.hir),
-                                                ret_err.display(self.hir)
-                                            ))
-                                            .with_code("E0313")
-                                            .with_primary(expr.span, "incompatible error type"),
-                                        );
+                                        let ez = self.tctx.resolve(&err);
+                                        let rz = self.tctx.resolve(&ret_err);
+                                        if let Some(from_id) = t10::find_from_impl(self.hir, &rz, &ez) {
+                                            self.try_from_impls.insert(expr.id, from_id);
+                                        } else {
+                                            self.diagnostics.push(
+                                                Diagnostic::error(format!(
+                                                    "`?` cannot convert error type `{}` to `{}`",
+                                                    err.display(self.hir),
+                                                    ret_err.display(self.hir)
+                                                ))
+                                                .with_code("E0313")
+                                                .with_primary(expr.span, "incompatible error type")
+                                                .with_help("implement `trait From` for the target error type"),
+                                            );
+                                        }
                                     }
                                 }
                                 _ => {
@@ -2628,7 +2710,7 @@ impl<'a> Checker<'a> {
                         .with_help("use match buffer.split_at_mut(mid) { Some((mut left, mut right)) => { ... }, None => { ... } }"));
                 }
                 self.borrowed_place_exprs.insert(base.id);
-                let ty = self.check_method_call(expr.id, base, method, *method_span, type_args, args, expr.span);
+                let ty = self.check_method_call(expr.id, base, method, *method_span, type_args, args, expected, expr.span);
                 if self.non_copy_index_ids.contains(&base.id)
                     && matches!(self.tctx.resolve(&ty), Ty::Str | Ty::Slice(_))
                 {
@@ -2686,6 +2768,19 @@ impl<'a> Checker<'a> {
                     self.diagnostics.push(Diagnostic::error("range indexing requires an array, slice, String, or str")
                         .with_code("E0304").with_primary(base.span, "not contiguous storage"));
                     return Ty::Error;
+                }
+                if let Some((tid, mid)) = t10::find_op_trait_method(self.hir, &bty_unwrapped, "Index", "index") {
+                    if let Some(sig) = self.fn_sigs.get(&mid).cloned() {
+                        let i_exp = sig.params.get(1).map(|(_, _, t, _, _)| t.clone());
+                        let ity = self.check_expr(index, i_exp.as_ref());
+                        if let Some(ref ie) = i_exp {
+                            if !self.tctx.unify_coerce(&ity, ie) {
+                                self.type_mismatch(index.span, ie, &ity);
+                            }
+                        }
+                        self.call_trait_ids.insert(expr.id, tid);
+                        return sig.ret;
+                    }
                 }
                 if let Ty::Map(k, v) = bty_unwrapped {
                     let allow_str = self.tctx.resolve(&k) == Ty::String;
@@ -3165,6 +3260,7 @@ impl<'a> Checker<'a> {
                             needs: Vec::new(),
                         }
                     }
+                    BuiltinSym::Box => Ty::TypeRef(Box::new(Ty::BoxDyn(DefId(u32::MAX)))),
                     _ => {
                         if let Some(ty) = Ty::from_builtin(*b, Vec::new()) {
                             Ty::TypeRef(Box::new(ty))
@@ -3705,6 +3801,11 @@ impl<'a> Checker<'a> {
         expected: Option<&Ty>,
         call_span: Span,
     ) -> Ty {
+        // Allow calling non-consuming `Fn`/`FnMut` closures stored inside a `Vec`/`Array`/`Slice`
+        // (`listeners[i](x)`) without copying the closure out of the collection.
+        if matches!(callee.kind, HirExprKind::Index { .. }) {
+            self.borrowed_place_exprs.insert(callee.id);
+        }
         // Check Law of Exclusivity across all call arguments!
         self.check_exclusivity_in_args(args);
 
@@ -3793,7 +3894,9 @@ impl<'a> Checker<'a> {
                                     .with_primary(arg.span, "prefix argument with `mut`"),
                             );
                         }
-                        if !self.tctx.unify_coerce(&got, pty) {
+                        if !self.can_coerce_t10(&got, pty)
+                            && !self.tctx.unify_coerce(&got, pty)
+                        {
                             self.type_mismatch(arg.span, pty, &got);
                         }
                     }
@@ -3802,6 +3905,21 @@ impl<'a> Checker<'a> {
                     }
                 }
                 *ret
+            }
+            Ty::Closure { kind, ref params, ref ret } => {
+                if kind == crate::ty::ClosureKind::FnOnce {
+                    self.mark_moved_if_non_copy(callee, &resolved_callee);
+                }
+                for (i, arg) in args.iter().enumerate() {
+                    let exp_p = params.get(i).map(|(_, t)| t);
+                    let got = self.check_expr(&arg.value, exp_p);
+                    if let Some((_, pty)) = params.get(i) {
+                        if !self.can_coerce_t10(&got, pty) && !self.tctx.unify_coerce(&got, pty) {
+                            self.type_mismatch(arg.span, pty, &got);
+                        }
+                    }
+                }
+                (**ret).clone()
             }
             Ty::Error => {
                 for a in args {
@@ -3945,7 +4063,7 @@ impl<'a> Checker<'a> {
             if arg.mode == ArgMode::Take || pmode == ParamMode::Take {
                 self.mark_moved_if_non_copy(&arg.value, &got);
             }
-            if !self.tctx.unify_coerce(&got, &pty) {
+            if !self.can_coerce_t10(&got, &pty) && !self.tctx.unify_coerce(&got, &pty) {
                 self.type_mismatch(arg.span, &pty, &got);
             }
             if let Some(pred) = pref {
@@ -4392,6 +4510,7 @@ impl<'a> Checker<'a> {
         method_span: Span,
         type_args: &[HirType],
         args: &[HirCallArg],
+        expected: Option<&Ty>,
         call_span: Span,
     ) -> Ty {
         // Check Law of Exclusivity across call args (and check mutable iteration structural mutation!).
@@ -4402,6 +4521,28 @@ impl<'a> Checker<'a> {
 
         let base_ty = self.check_expr(base, None);
         let resolved = self.tctx.resolve(&base_ty);
+
+        if let Ty::Shared(ref inner) = resolved {
+            match method {
+                "clone" if args.is_empty() => return resolved.clone(),
+                "get" if args.is_empty() => return inner.as_ref().clone(),
+                "ref_count" if args.is_empty() => return Ty::Int(IntTy::U64),
+                _ => {}
+            }
+        }
+        if let Ty::DynTrait(tid) | Ty::BoxDyn(tid) = resolved {
+            return self.check_dyn_trait_method(tid, method, args, call_span);
+        }
+        if let Ty::Iter(ref elem) = resolved {
+            if let Some(res) = self.check_iter_method(elem, method, args, call_span) {
+                return res;
+            }
+        }
+        if method == "iter" && args.is_empty() {
+            if let Ty::Array(ref elem, _) | Ty::Slice(ref elem) | Ty::VecList(ref elem) = resolved {
+                return Ty::Iter(elem.clone());
+            }
+        }
 
         if let Ty::GpuResource(kind) = resolved {
             return self.check_gpu_method(kind, method, type_args, args, call_span);
@@ -4507,13 +4648,74 @@ impl<'a> Checker<'a> {
                     for a in args {
                         let _ = self.check_expr(&a.value, Some(&Ty::Int(IntTy::Usize)));
                     }
+                    if self.tctx.resolve(&elem) == Ty::Error {
+                        if let Some(Ty::Table(exp_elem)) = expected.map(|t| self.tctx.resolve(t)) {
+                            return Ty::Table(exp_elem);
+                        }
+                    }
                     return Ty::Table(elem);
                 }
                 (Ty::Columns(elem), "new" | "with_capacity") => {
                     for a in args {
                         let _ = self.check_expr(&a.value, Some(&Ty::Int(IntTy::Usize)));
                     }
+                    if self.tctx.resolve(&elem) == Ty::Error {
+                        if let Some(Ty::Columns(exp_elem)) = expected.map(|t| self.tctx.resolve(t)) {
+                            return Ty::Columns(exp_elem);
+                        }
+                    }
                     return Ty::Columns(elem);
+                }
+                (Ty::Shared(_), "new") if args.len() == 1 => {
+                    let val_ty = self.check_expr(&args[0].value, None);
+                    let resolved_v = self.tctx.zonk(&val_ty, true);
+                    if let Some(bad) = t10::contains_interior_mutability(self.hir, &resolved_v) {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "`Shared<T>` cannot contain interior mutability ({bad})"
+                            ))
+                            .with_code("E0330")
+                            .with_primary(args[0].span, "cycles are prevented by forbidding interior mutability in Shared<T>"),
+                        );
+                    }
+                    let out = Ty::Shared(Box::new(resolved_v));
+                    self.reject_t10_in_restricted_fn(&out, call_span);
+                    return out;
+                }
+                (Ty::BoxDyn(raw_tid), "new") if args.len() == 1 => {
+                    let val_ty = self.check_expr(&args[0].value, None);
+                    let resolved_v = self.tctx.zonk(&val_ty, true);
+                    let target_tid = if raw_tid == DefId(u32::MAX) {
+                        match expected.map(|e| self.tctx.resolve(e)) {
+                            Some(Ty::BoxDyn(tid)) => tid,
+                            _ => {
+                                self.diagnostics.push(
+                                    Diagnostic::error("`Box.new` requires a target type `Box<dyn Trait>`")
+                                        .with_code("E0301")
+                                        .with_primary(call_span, "add a type annotation `let b: Box<dyn Trait> = Box.new(...)`"),
+                                );
+                                return Ty::Error;
+                            }
+                        }
+                    } else {
+                        raw_tid
+                    };
+                    if !t10::implements_trait(self.hir, &resolved_v, target_tid)
+                        && resolved_v != Ty::Error
+                    {
+                        let tname = self.hir.traits.get(&target_tid).map_or("?", |t| t.name.as_str());
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "type `{}` does not implement trait `{tname}`",
+                                resolved_v.display(self.hir)
+                            ))
+                            .with_code("E0311")
+                            .with_primary(args[0].span, format!("expected an implementor of `{tname}`")),
+                        );
+                    }
+                    let out = Ty::BoxDyn(target_tid);
+                    self.reject_t10_in_restricted_fn(&out, call_span);
+                    return out;
                 }
                 (Ty::Tape(_), "generate") => {
                     let i_ty = self.tctx.fresh(InferKind::General);
@@ -4944,6 +5146,40 @@ impl<'a> Checker<'a> {
         // Built-in instance methods.
         if let Some(ret) = self.check_builtin_method(&resolved, method, args) {
             return ret;
+        }
+
+        // Callable struct field (`btn.on_click(arg)` where field has type `Fn`/`FnMut`/`FnOnce`).
+        if let Ty::Named(sid, ref sargs) = resolved {
+            let field_ty = self
+                .hir
+                .structs
+                .get(&sid)
+                .and_then(|s| s.fields.iter().find(|f| f.name == method))
+                .map(|f| subst_ty(&resolve_hir_type(self.hir, &f.ty), sargs));
+            if let Some(Ty::Closure { kind, params, ret }) = field_ty {
+                if kind == crate::ty::ClosureKind::FnMut {
+                    self.mut_access_exprs.insert(base.id);
+                    self.check_receiver_mut_exclusivity(base, args, call_span);
+                }
+                if args.len() != params.len() {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "field closure `{method}` expects {} argument(s), got {}",
+                            params.len(),
+                            args.len()
+                        ))
+                        .with_code("E0309")
+                        .with_primary(call_span, "argument count mismatch"),
+                    );
+                }
+                for (a, (_, pty)) in args.iter().zip(params.iter()) {
+                    let got = self.check_expr(&a.value, Some(pty));
+                    if !self.can_coerce_t10(&got, pty) && !self.tctx.unify_coerce(&got, pty) {
+                        self.type_mismatch(a.span, pty, &got);
+                    }
+                }
+                return *ret;
+            }
         }
 
         for a in args {
@@ -5511,8 +5747,13 @@ impl<'a> Checker<'a> {
         body: &HirExpr,
         expected: Option<&Ty>,
     ) -> Ty {
+        let exp_closure_kind = expected.and_then(|e| match self.tctx.resolve(e) {
+            Ty::Closure { kind, .. } => Some(kind),
+            _ => None,
+        });
         let exp_fn = expected.and_then(|e| match self.tctx.resolve(e) {
             Ty::Fn { params, ret, needs } => Some((params, *ret, needs)),
+            Ty::Closure { params, ret, .. } => Some((params, *ret, Vec::new())),
             _ => None,
         });
         let saved_scope = self.in_scope_names.len();
@@ -5549,6 +5790,33 @@ impl<'a> Checker<'a> {
             let _ = self.tctx.unify_coerce(&body_ty, &ret_hint);
             ret_hint
         };
+        if let Some(kind) = exp_closure_kind {
+            if kind == crate::ty::ClosureKind::Fn {
+                let mut bound = HashSet::new();
+                for (_, pat, _) in params {
+                    collect_pat_locals(pat, &mut bound);
+                }
+                let mut mut_caps = Vec::new();
+                collect_expr_mut_free_locals(body, &bound, &mut mut_caps);
+                if let Some((lid, cap_span)) = mut_caps.first() {
+                    let cname = self.hir.local(*lid).map_or("?", |l| l.name.as_str());
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "`Fn` closure cannot mutably capture `{cname}`"
+                        ))
+                        .with_code("E0405")
+                        .with_primary(*cap_span, "use `FnMut(...)` for mutable captures"),
+                    );
+                }
+            }
+            let cty = Ty::Closure {
+                kind,
+                params: param_tys,
+                ret: Box::new(ret_ty),
+            };
+            self.reject_t10_in_restricted_fn(&cty, body.span);
+            return cty;
+        }
         Ty::Fn {
             params: param_tys,
             ret: Box::new(ret_ty),
@@ -7091,7 +7359,9 @@ impl<'a> Checker<'a> {
             self.diagnostics.push(Diagnostic::error("a nested borrowed view cannot escape this function")
                 .with_code("E0409").with_primary(expr.span, "returning a value containing borrowed storage")
                 .with_help("return owned elements or write to a caller-provided buffer"));
-        } else if ty_may_contain_fn(&self.tctx.zonk(ret_ty, false)) {
+        } else if !matches!(self.tctx.zonk(ret_ty, false), Ty::Closure { .. })
+            && ty_may_contain_fn(&self.tctx.zonk(ret_ty, false))
+        {
             let mut caps = Vec::new();
             self.collect_escaping_closure_caps(expr, &mut caps);
             if let Some(&(cap_lid, cap_span)) = caps.first() {
@@ -8119,7 +8389,7 @@ fn contains_view(hir: &HirModule, ty: &Ty) -> bool {
 fn contains_view_inner(hir: &HirModule, ty: &Ty, visiting: &mut HashSet<DefId>) -> bool {
     match ty {
         Ty::Slice(_) | Ty::View(_) | Ty::MutView(_) | Ty::ColumnsView { .. } | Ty::MapEntry(..) => true,
-        Ty::Owned(_) | Ty::StrSpan | Ty::ByteSpan | Ty::StrSpan64 => false,
+        Ty::Owned(_) | Ty::Shared(_) | Ty::DynTrait(_) | Ty::BoxDyn(_) | Ty::Closure { .. } | Ty::Iter(_) | Ty::StrSpan | Ty::ByteSpan | Ty::StrSpan64 => false,
         Ty::Tuple(fields) => fields.iter().any(|f| contains_view_inner(hir, f, visiting)),
         Ty::Named(id, fields) => {
             if let Some(s) = hir.structs.get(id) {
@@ -8151,7 +8421,7 @@ fn contains_view_inner(hir: &HirModule, ty: &Ty, visiting: &mut HashSet<DefId>) 
 
 fn ty_may_contain_fn(ty: &Ty) -> bool {
     match ty {
-        Ty::Fn { .. } | Ty::Infer(_) | Ty::TypeParam(..) | Ty::Named(..) => true,
+        Ty::Fn { .. } | Ty::Closure { .. } | Ty::DynTrait(_) | Ty::BoxDyn(_) | Ty::Infer(_) | Ty::TypeParam(..) | Ty::Named(..) => true,
         Ty::Tuple(fields) => fields.iter().any(ty_may_contain_fn),
         Ty::Array(t, _)
         | Ty::Slice(t)

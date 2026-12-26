@@ -89,7 +89,7 @@ fn contains_return_view_inner(
 ) -> bool {
     match ty {
         Ty::Str | Ty::Slice(_) | Ty::View(_) | Ty::MutView(_) | Ty::ColumnsView { .. } | Ty::MapEntry(..) => true,
-        Ty::Owned(_) | Ty::StrSpan | Ty::ByteSpan | Ty::StrSpan64 => false,
+        Ty::Owned(_) | Ty::Shared(_) | Ty::DynTrait(_) | Ty::BoxDyn(_) | Ty::Closure { .. } | Ty::Iter(_) | Ty::StrSpan | Ty::ByteSpan | Ty::StrSpan64 => false,
         Ty::Tuple(fields) => fields.iter().any(|f| contains_return_view_inner(hir, f, visiting)),
         Ty::Named(id, fields) => {
             if let Some(h) = hir {
@@ -143,7 +143,7 @@ fn contains_mut_view_inner(
 ) -> bool {
     match ty {
         Ty::MutView(_) | Ty::MapEntry(..) => true,
-        Ty::Owned(_) | Ty::StrSpan | Ty::ByteSpan | Ty::StrSpan64 => false,
+        Ty::Owned(_) | Ty::Shared(_) | Ty::DynTrait(_) | Ty::BoxDyn(_) | Ty::Closure { .. } | Ty::Iter(_) | Ty::StrSpan | Ty::ByteSpan | Ty::StrSpan64 => false,
         Ty::Tuple(fields) => fields.iter().any(|f| contains_mut_view_inner(hir, f, visiting)),
         Ty::Named(id, fields) => {
             if let Some(h) = hir {

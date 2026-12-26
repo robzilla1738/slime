@@ -5,6 +5,28 @@ use std::collections::{HashMap, HashSet};
 use slime_hir::{BuiltinSym, DefId, HirModule};
 use slime_syntax::ast::ParamMode;
 
+/// Callable ownership kind for stored/returned closures (`T10`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ClosureKind {
+    /// Immutable/shared captures (`Fn(A) -> R`).
+    Fn,
+    /// Exclusive mutable captures (`FnMut(A) -> R`).
+    FnMut,
+    /// Consuming single-call captures (`FnOnce(A) -> R`).
+    FnOnce,
+}
+
+impl ClosureKind {
+    /// Returns the surface keyword for this closure kind (`Fn`, `FnMut`, or `FnOnce`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fn => "Fn",
+            Self::FnMut => "FnMut",
+            Self::FnOnce => "FnOnce",
+        }
+    }
+}
+
 /// Integer primitive widths.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IntTy {
@@ -235,6 +257,23 @@ pub enum Ty {
     StrSpan64,
     /// Self-owning immutable buffer paired with a `view struct` `V`
     Owned(Box<Ty>),
+    /// Atomic refcounted acyclic handle `Shared<T>`.
+    Shared(Box<Ty>),
+    /// Borrowed fat-pointer trait object `dyn Trait`.
+    DynTrait(DefId),
+    /// Owned heap fat-pointer trait object `Box<dyn Trait>`.
+    BoxDyn(DefId),
+    /// Stored/returned heap closure (`Fn` / `FnMut` / `FnOnce`).
+    Closure {
+        /// Ownership kind (`Fn` / `FnMut` / `FnOnce`).
+        kind: ClosureKind,
+        /// Parameter modes and types.
+        params: Vec<(ParamMode, Ty)>,
+        /// Return type.
+        ret: Box<Ty>,
+    },
+    /// Zero-allocation fused iterator pipeline descriptor over elements of type `T`.
+    Iter(Box<Ty>),
     /// `Tape<I>`
     Tape(Box<Ty>),
     /// `Run<W, I>`
@@ -351,6 +390,27 @@ impl Ty {
             BuiltinSym::ByteSpan => Self::ByteSpan,
             BuiltinSym::StrSpan64 => Self::StrSpan64,
             BuiltinSym::Owned => Self::Owned(Box::new(arg0(Self::Error))),
+            BuiltinSym::Shared => Self::Shared(Box::new(arg0(Self::Error))),
+            BuiltinSym::Box => match arg0(Self::Error) {
+                Self::DynTrait(tid) => Self::BoxDyn(tid),
+                Self::Named(id, _) => Self::BoxDyn(id),
+                _ => return None,
+            },
+            BuiltinSym::DynTrait => match arg0(Self::Error) {
+                Self::Named(tid, _) | Self::DynTrait(tid) => Self::DynTrait(tid),
+                _ => return None,
+            },
+            BuiltinSym::ClosureFn | BuiltinSym::ClosureFnMut | BuiltinSym::ClosureFnOnce => {
+                let kind = match sym {
+                    BuiltinSym::ClosureFn => ClosureKind::Fn,
+                    BuiltinSym::ClosureFnMut => ClosureKind::FnMut,
+                    _ => ClosureKind::FnOnce,
+                };
+                match arg0(Self::Error) {
+                    Self::Fn { params, ret, .. } => Self::Closure { kind, params, ret },
+                    _ => return None,
+                }
+            }
             BuiltinSym::Tape => Self::Tape(Box::new(arg0(Self::Error))),
             BuiltinSym::Run => Self::Run(Box::new(arg0(Self::Error)), Box::new(arg1(Self::Error))),
             BuiltinSym::Branch => Self::Branch(
@@ -407,6 +467,20 @@ impl Ty {
             Self::ByteSpan => "ByteSpan".to_owned(),
             Self::StrSpan64 => "StrSpan64".to_owned(),
             Self::Owned(v) => format!("Owned<{}>", v.display(hir)),
+            Self::Shared(t) => format!("Shared<{}>", t.display(hir)),
+            Self::DynTrait(tid) => {
+                let name = hir.traits.get(tid).map_or("?", |t| t.name.as_str());
+                format!("dyn {name}")
+            }
+            Self::BoxDyn(tid) => {
+                let name = hir.traits.get(tid).map_or("?", |t| t.name.as_str());
+                format!("Box<dyn {name}>")
+            }
+            Self::Closure { kind, params, ret } => {
+                let ps: Vec<String> = params.iter().map(|(_, t)| t.display(hir)).collect();
+                format!("{}({}) -> {}", kind.as_str(), ps.join(", "), ret.display(hir))
+            }
+            Self::Iter(elem) => format!("Iter<{}>", elem.display(hir)),
             Self::Tape(i) => format!("Tape<{}>", i.display(hir)),
             Self::Run(w, i) => format!("Run<{}, {}>", w.display(hir), i.display(hir)),
             Self::Branch(w, i, p) => {
@@ -490,6 +564,7 @@ impl Ty {
             | Self::FmtError
             | Self::ComptimeField
             | Self::ComptimeVariant
+            | Self::DynTrait(_)
             | Self::Error => true,
             Self::Option(t) => t.is_copy_inner(hir, visiting),
             Self::Result(t, e) => {
@@ -520,6 +595,10 @@ impl Ty {
             | Self::MapEntry(_, _)
             | Self::Set(_)
             | Self::Owned(_)
+            | Self::Shared(_)
+            | Self::BoxDyn(_)
+            | Self::Closure { .. }
+            | Self::Iter(_)
             | Self::Tape(_)
             | Self::Run(_, _)
             | Self::Branch(_, _, _)
@@ -671,6 +750,16 @@ impl TypeCtx {
             ),
             Ty::Set(t) => Ty::Set(Box::new(self.zonk(&t, default_literals))),
             Ty::Owned(v) => Ty::Owned(Box::new(self.zonk(&v, default_literals))),
+            Ty::Shared(t) => Ty::Shared(Box::new(self.zonk(&t, default_literals))),
+            Ty::Closure { kind, params, ret } => Ty::Closure {
+                kind,
+                params: params
+                    .into_iter()
+                    .map(|(m, t)| (m, self.zonk(&t, default_literals)))
+                    .collect(),
+                ret: Box::new(self.zonk(&ret, default_literals)),
+            },
+            Ty::Iter(e) => Ty::Iter(Box::new(self.zonk(&e, default_literals))),
             Ty::Tape(i) => Ty::Tape(Box::new(self.zonk(&i, default_literals))),
             Ty::Run(w, i) => Ty::Run(
                 Box::new(self.zonk(&w, default_literals)),
@@ -806,6 +895,19 @@ impl TypeCtx {
             }
             (Ty::Set(a), Ty::Set(b)) => self.unify(&a, &b),
             (Ty::Owned(a), Ty::Owned(b)) => self.unify(&a, &b),
+            (Ty::Shared(a), Ty::Shared(b)) => self.unify(&a, &b),
+            (Ty::DynTrait(a), Ty::DynTrait(b)) => a == b,
+            (Ty::BoxDyn(a), Ty::BoxDyn(b)) => a == b,
+            (Ty::Iter(a), Ty::Iter(b)) => self.unify(&a, &b),
+            (
+                Ty::Closure { kind: ka, params: pa, ret: ra },
+                Ty::Closure { kind: kb, params: pb, ret: rb },
+            ) if ka == kb && pa.len() == pb.len() => {
+                pa.iter()
+                    .zip(pb.iter())
+                    .all(|((_, ta), (_, tb))| self.unify(ta, tb))
+                    && self.unify(&ra, &rb)
+            }
             (Ty::Tape(a), Ty::Tape(b)) => self.unify(&a, &b),
             (Ty::Run(w1, i1), Ty::Run(w2, i2)) => self.unify(&w1, &w2) && self.unify(&i1, &i2),
             (Ty::Branch(w1, i1, p1), Ty::Branch(w2, i2, p2)) => {
@@ -937,6 +1039,8 @@ impl TypeCtx {
             | Ty::Tape(t)
             | Ty::DiffWitness(t)
             | Ty::Owned(t)
+            | Ty::Shared(t)
+            | Ty::Iter(t)
             | Ty::Slice(t)
             | Ty::View(t)
             | Ty::MutView(t)
@@ -951,7 +1055,7 @@ impl TypeCtx {
                 self.occurs(var_id, &a) || self.occurs(var_id, &b) || self.occurs(var_id, &c)
             }
             Ty::Tuple(ts) | Ty::Named(_, ts) => ts.iter().any(|t| self.occurs(var_id, t)),
-            Ty::Fn { params, ret, .. } => {
+            Ty::Fn { params, ret, .. } | Ty::Closure { params, ret, .. } => {
                 params.iter().any(|(_, t)| self.occurs(var_id, t)) || self.occurs(var_id, &ret)
             }
             _ => false,
@@ -994,6 +1098,13 @@ pub fn subst_ty(ty: &Ty, args: &[Ty]) -> Ty {
         Ty::MapEntry(k, v) => Ty::MapEntry(Box::new(subst_ty(k, args)), Box::new(subst_ty(v, args))),
         Ty::Set(t) => Ty::Set(Box::new(subst_ty(t, args))),
         Ty::Owned(v) => Ty::Owned(Box::new(subst_ty(v, args))),
+        Ty::Shared(t) => Ty::Shared(Box::new(subst_ty(t, args))),
+        Ty::Iter(e) => Ty::Iter(Box::new(subst_ty(e, args))),
+        Ty::Closure { kind, params, ret } => Ty::Closure {
+            kind: *kind,
+            params: params.iter().map(|(m, t)| (*m, subst_ty(t, args))).collect(),
+            ret: Box::new(subst_ty(ret, args)),
+        },
         Ty::Tape(i) => Ty::Tape(Box::new(subst_ty(i, args))),
         Ty::Run(w, i) => Ty::Run(Box::new(subst_ty(w, args)), Box::new(subst_ty(i, args))),
         Ty::Branch(w, i, p) => Ty::Branch(

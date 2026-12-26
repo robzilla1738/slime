@@ -12,4 +12,4 @@ pub mod ty;
 
 pub use checker::{build_sig_cache, check_module, check_module_for_target, check_module_for_target_with_edition, check_module_incremental, check_module_same_bindings_owned, check_module_with_edition, infer_fn_return_loans, try_check_module_incremental_owned, try_check_module_incremental_rekeyed, resolve_hir_type, CheckResult, CheckSigCache, Edition, HirIdHasher, HirIdMap, OwnedCheckOutcome, PointerWidth, ReturnLoanInfo};
 pub use gpu_exclusivity::{check_gpu_dispatches, GpuDispatchSchedule};
-pub use ty::{ConstLen, FloatTy, InferKind, InferVar, IntTy, Ty, TypeCtx, VecElem};
+pub use ty::{ClosureKind, ConstLen, FloatTy, InferKind, InferVar, IntTy, Ty, TypeCtx, VecElem};

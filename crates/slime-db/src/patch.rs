@@ -888,6 +888,7 @@ fn make_error_outcome(
         diagnostics: bad_check_diags,
         gpu_dispatches: Vec::new(),
         coerced_string_literals: None,
+        try_from_impls: None,
     };
     let mut bad_hir_diags = DiagnosticBag::new();
     bad_hir_diags.extend(bad_hir.diagnostics.as_slice().iter().cloned());

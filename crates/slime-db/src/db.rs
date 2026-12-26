@@ -2003,6 +2003,7 @@ impl SlimeDb {
                     diagnostics: slime_diagnostics::DiagnosticBag::new(),
                     gpu_dispatches: Vec::new(),
                     coerced_string_literals: None,
+                    try_from_impls: None,
                 }));
                 let (saved_v, rec_hir) = if c.diagnostics.has_errors() || reuse.ids.is_empty() {
                     if let Some(old) = prior.as_mut() {
@@ -2036,6 +2037,7 @@ impl SlimeDb {
                 diagnostics: slime_diagnostics::DiagnosticBag::new(),
                 gpu_dispatches: Vec::new(),
                 coerced_string_literals: None,
+                try_from_impls: None,
             };
             let old_check = std::mem::replace(&mut old.check, dummy_check);
             let old_verified = old.verified.take();

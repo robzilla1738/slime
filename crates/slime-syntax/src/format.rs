@@ -672,13 +672,43 @@ impl Formatter {
         match &ty.kind {
             TypeKind::Path(p)
                 if p.segments.len() == 1
-                    && matches!(p.segments[0].ident.name.as_str(), "view" | "mut")
+                    && matches!(p.segments[0].ident.name.as_str(), "view" | "mut" | "dyn")
                     && p.segments[0].generics.len() == 1 =>
             {
                 if let GenericArg::Type(inner) = &p.segments[0].generics[0] {
                     self.out.push_str(&p.segments[0].ident.name);
                     self.out.push(' ');
                     self.fmt_type(inner);
+                } else {
+                    self.fmt_path(p);
+                }
+            }
+            TypeKind::Path(p)
+                if p.segments.len() == 1
+                    && matches!(p.segments[0].ident.name.as_str(), "Fn" | "FnMut" | "FnOnce")
+                    && p.segments[0].generics.len() == 1 =>
+            {
+                if let GenericArg::Type(TypeExpr { kind: TypeKind::Fn { params, ret, .. }, .. }) =
+                    &p.segments[0].generics[0]
+                {
+                    self.out.push_str(&p.segments[0].ident.name);
+                    self.out.push('(');
+                    for (i, param) in params.iter().enumerate() {
+                        if i > 0 {
+                            self.out.push_str(", ");
+                        }
+                        match param.mode {
+                            ParamMode::Read => {}
+                            ParamMode::Mut => self.out.push_str("mut "),
+                            ParamMode::Take => self.out.push_str("take "),
+                        }
+                        self.fmt_type(&param.ty);
+                    }
+                    self.out.push(')');
+                    if let Some(r) = ret {
+                        self.out.push_str(" -> ");
+                        self.fmt_type(r);
+                    }
                 } else {
                     self.fmt_path(p);
                 }
