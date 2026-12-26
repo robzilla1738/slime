@@ -1,6 +1,7 @@
 //! Entrypoint for the unified `slime` compiler and developer toolchain CLI.
 
 mod args;
+mod cap_providers;
 mod cartridge;
 mod codegen_explain;
 mod commands;

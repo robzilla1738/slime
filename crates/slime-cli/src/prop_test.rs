@@ -235,6 +235,7 @@ fn eval_case(
     }
     let mut caps = TestCaps {
         replay: slime_replay::ReplayCapabilityProvider::new(mir),
+        host: crate::cap_providers::HostCapabilities::test_sandbox(),
     };
     let err = match vm.call_by_name_with_caps(fn_name, vm_args, &mut caps, None) {
         Ok(_) => None,

@@ -1,7 +1,7 @@
 //! Work-stealing and deterministic pin-free resumable task scheduler with structured scopes.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
@@ -26,18 +26,28 @@ pub type StepFn = Box<dyn FnMut(&mut TaskFrame) -> TaskPoll + Send>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TaskStatus {
     Ready,
-    Running,
     Parked,
     Done,
     Cancelled,
     Trapped,
 }
 
+const TASK_SHARDS: usize = 32;
+
+struct ReadyTask {
+    id: TaskId,
+    scope_id: u64,
+    cancel_flag: Arc<AtomicBool>,
+    frame: TaskFrame,
+    step: Option<StepFn>,
+}
+
 struct TaskEntry {
     scope_id: u64,
     status: TaskStatus,
     woken: bool,
-    frame: TaskFrame,
+    cancel_flag: Arc<AtomicBool>,
+    frame: Option<TaskFrame>,
     step: Option<StepFn>,
 }
 
@@ -53,11 +63,15 @@ struct PoolShared {
     next_scope_id: AtomicU64,
     cancel_seq: AtomicU64,
     shutdown: AtomicBool,
-    queues: Vec<Mutex<VecDeque<TaskId>>>,
+    queues: Vec<Mutex<VecDeque<ReadyTask>>>,
+    queue_lens: Vec<AtomicUsize>,
     next_worker: AtomicU64,
-    tasks: Mutex<BTreeMap<u64, TaskEntry>>,
+    tasks: Vec<Mutex<BTreeMap<u64, TaskEntry>>>,
     scopes: Mutex<BTreeMap<u64, ScopeState>>,
-    notify_mu: Mutex<u64>,
+    notify_gen: AtomicU64,
+    waiters: AtomicUsize,
+    idle_workers: AtomicUsize,
+    notify_mu: Mutex<()>,
     notify_cv: Condvar,
     wait_graph: WaitGraph,
     hook: Option<EventHook>,
@@ -65,45 +79,94 @@ struct PoolShared {
 }
 
 impl PoolShared {
-    fn push_ready(&self, id: TaskId, hint_worker: usize) {
+    fn task_shard(&self, id: TaskId) -> &Mutex<BTreeMap<u64, TaskEntry>> {
+        &self.tasks[(id.0 as usize) & (TASK_SHARDS - 1)]
+    }
+
+    fn push_ready(&self, task: ReadyTask, hint_worker: usize) {
         let idx = hint_worker % self.queues.len();
         {
             let mut q = self.queues[idx].lock().unwrap_or_else(|e| e.into_inner());
-            q.push_back(id);
+            q.push_back(task);
+            self.queue_lens[idx].store(q.len(), Ordering::Release);
         }
         self.wake_all();
     }
 
-    fn wake_all(&self) {
-        let mut gen = self.notify_mu.lock().unwrap_or_else(|e| e.into_inner());
-        *gen = gen.wrapping_add(1);
-        self.notify_cv.notify_all();
-    }
-
-    fn pop_task(&self, worker_idx: usize) -> Option<TaskId> {
-        {
-            let mut local = self.queues[worker_idx]
+    fn push_yielded(&self, task: ReadyTask, worker_idx: usize) {
+        let qlen = {
+            let mut q = self.queues[worker_idx]
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(id) = local.pop_front() {
-                return Some(id);
-            }
+            q.push_back(task);
+            let len = q.len();
+            self.queue_lens[worker_idx].store(len, Ordering::Release);
+            len
+        };
+        // Current worker loops right back to pop locally; only bounce notify_gen
+        // when extra work is stealable and another worker is parked.
+        if qlen > 1 && self.idle_workers.load(Ordering::SeqCst) > 0 {
+            self.wake_all();
+        }
+    }
+
+    fn wake_all(&self) {
+        self.notify_gen.fetch_add(1, Ordering::SeqCst);
+        if self.waiters.load(Ordering::SeqCst) > 0 {
+            let _guard = self.notify_mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.notify_cv.notify_all();
+        }
+    }
+
+    fn wait_for_wake(&self, seen_gen: u64, is_worker: bool) {
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        if is_worker {
+            self.idle_workers.fetch_add(1, Ordering::SeqCst);
+        }
+        let guard = self.notify_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let stopped = is_worker && self.shutdown.load(Ordering::Acquire);
+        if !stopped && self.notify_gen.load(Ordering::SeqCst) == seen_gen {
+            let _ = self
+                .notify_cv
+                .wait_timeout(guard, std::time::Duration::from_millis(2));
+        } else {
+            drop(guard);
+        }
+        if is_worker {
+            self.idle_workers.fetch_sub(1, Ordering::Release);
+        }
+        self.waiters.fetch_sub(1, Ordering::Release);
+    }
+
+    fn pop_local_queue(&self, worker_idx: usize) -> Option<ReadyTask> {
+        let mut local = self.queues[worker_idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let task = local.pop_front()?;
+        self.queue_lens[worker_idx].store(local.len(), Ordering::Release);
+        Some(task)
+    }
+
+    fn pop_task(&self, worker_idx: usize) -> Option<ReadyTask> {
+        if let Some(task) = self.pop_local_queue(worker_idx) {
+            return Some(task);
         }
         // Work stealing: scan siblings and steal from the back of their deque.
         let n = self.queues.len();
         for off in 1..n {
             let victim = (worker_idx + off) % n;
             let mut vq = self.queues[victim].lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(id) = vq.pop_back() {
-                return Some(id);
+            if let Some(task) = vq.pop_back() {
+                self.queue_lens[victim].store(vq.len(), Ordering::Release);
+                return Some(task);
             }
         }
         None
     }
 
     fn enqueue_wake(&self, id: TaskId) {
-        let should_push = {
-            let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        let woke = {
+            let mut tasks = self.task_shard(id).lock().unwrap_or_else(|e| e.into_inner());
             let Some(entry) = tasks.get_mut(&id.0) else {
                 return;
             };
@@ -111,18 +174,26 @@ impl PoolShared {
                 TaskStatus::Parked => {
                     entry.status = TaskStatus::Ready;
                     entry.woken = false;
-                    true
+                    let frame = entry.frame.take().unwrap_or_else(|| TaskFrame::new(id, 0));
+                    let step = entry.step.take();
+                    Some(ReadyTask {
+                        id,
+                        scope_id: entry.scope_id,
+                        cancel_flag: Arc::clone(&entry.cancel_flag),
+                        frame,
+                        step,
+                    })
                 }
-                TaskStatus::Running => {
+                TaskStatus::Ready => {
                     entry.woken = true;
-                    false
+                    None
                 }
-                _ => false,
+                _ => None,
             }
         };
-        if should_push {
+        if let Some(task) = woke {
             let w = self.next_worker.fetch_add(1, Ordering::Relaxed) as usize;
-            self.push_ready(id, w);
+            self.push_ready(task, w);
         }
     }
 
@@ -136,46 +207,57 @@ impl PoolShared {
             scope.tasks.clone()
         };
         let mut ready = Vec::new();
-        {
-            let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-            for id in to_wake {
-                if let Some(entry) = tasks.get_mut(&id.0) {
-                    if !matches!(
-                        entry.status,
-                        TaskStatus::Done | TaskStatus::Cancelled | TaskStatus::Trapped
-                    ) {
-                        entry.frame.cancelled = true;
-                        if entry.status == TaskStatus::Parked {
-                            entry.status = TaskStatus::Ready;
-                            ready.push(id);
-                        }
+        for id in to_wake {
+            let mut tasks = self.task_shard(id).lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = tasks.get_mut(&id.0) {
+                if !matches!(
+                    entry.status,
+                    TaskStatus::Done | TaskStatus::Cancelled | TaskStatus::Trapped
+                ) {
+                    entry.cancel_flag.store(true, Ordering::SeqCst);
+                    if let Some(frame) = entry.frame.as_mut() {
+                        frame.cancelled = true;
+                    }
+                    if entry.status == TaskStatus::Parked {
+                        entry.status = TaskStatus::Ready;
+                        let mut frame = entry.frame.take().unwrap_or_else(|| TaskFrame::new(id, 0));
+                        frame.cancelled = true;
+                        let step = entry.step.take();
+                        ready.push(ReadyTask {
+                            id,
+                            scope_id: entry.scope_id,
+                            cancel_flag: Arc::clone(&entry.cancel_flag),
+                            frame,
+                            step,
+                        });
                     }
                 }
             }
         }
-        for id in ready {
+        for task in ready {
             let w = self.next_worker.fetch_add(1, Ordering::Relaxed) as usize;
-            self.push_ready(id, w);
+            self.push_ready(task, w);
         }
     }
 
-    fn run_one(&self, id: TaskId, worker_idx: usize) -> bool {
-        let (scope_id, mut frame, mut step) = {
-            let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(entry) = tasks.get_mut(&id.0) else {
-                return false;
-            };
-            if entry.status != TaskStatus::Ready {
-                return false;
-            }
-            entry.status = TaskStatus::Running;
-            entry.woken = false;
-            let frame = std::mem::replace(&mut entry.frame, TaskFrame::new(id, 0));
-            let step = entry.step.take();
-            (entry.scope_id, frame, step)
-        };
+    fn run_one(&self, task: ReadyTask, worker_idx: usize) -> bool {
+        if let Some(yielded) = self.run_one_local(task) {
+            self.push_yielded(yielded, worker_idx);
+        }
+        true
+    }
 
-        let poll = if frame.cancelled {
+    fn run_one_local(&self, task: ReadyTask) -> Option<ReadyTask> {
+        let ReadyTask {
+            id,
+            scope_id,
+            cancel_flag,
+            mut frame,
+            mut step,
+        } = task;
+
+        let poll = if frame.cancelled || cancel_flag.load(Ordering::Acquire) {
+            frame.cancelled = true;
             frame.run_on_cancel(self.hook.as_ref(), &self.cancel_seq);
             TaskPoll::Cancelled
         } else if let Some(ref mut f) = step {
@@ -185,47 +267,49 @@ impl PoolShared {
         };
 
         match poll {
-            TaskPoll::Yielded => {
-                let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(entry) = tasks.get_mut(&id.0) {
-                    frame.cancelled |= entry.frame.cancelled;
-                    entry.frame = frame;
-                    entry.step = step;
-                    entry.status = TaskStatus::Ready;
-                }
-                drop(tasks);
-                self.push_ready(id, worker_idx);
-            }
+            TaskPoll::Yielded => Some(ReadyTask {
+                id,
+                scope_id,
+                cancel_flag,
+                frame,
+                step,
+            }),
             TaskPoll::Pending => {
                 let re_enqueue = {
-                    let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut tasks = self.task_shard(id).lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(entry) = tasks.get_mut(&id.0) {
-                        let cancel_flag = entry.frame.cancelled || frame.cancelled;
+                        let cancel_req = cancel_flag.load(Ordering::Acquire) || frame.cancelled;
                         let woken = entry.woken;
                         entry.woken = false;
-                        frame.cancelled = cancel_flag;
-                        entry.frame = frame;
-                        entry.step = step;
-                        if cancel_flag || woken {
+                        frame.cancelled = cancel_req;
+                        if cancel_req || woken {
                             entry.status = TaskStatus::Ready;
-                            true
+                            Some(ReadyTask {
+                                id,
+                                scope_id,
+                                cancel_flag,
+                                frame,
+                                step,
+                            })
                         } else {
+                            entry.frame = Some(frame);
+                            entry.step = step;
                             entry.status = TaskStatus::Parked;
-                            false
+                            None
                         }
                     } else {
-                        false
+                        None
                     }
                 };
-                if re_enqueue {
-                    self.push_ready(id, worker_idx);
-                }
+                re_enqueue
             }
             TaskPoll::Completed => {
                 self.finish_task(scope_id, id, frame, TaskStatus::Done, None);
+                None
             }
             TaskPoll::Cancelled => {
                 self.finish_task(scope_id, id, frame, TaskStatus::Cancelled, None);
+                None
             }
             TaskPoll::Trapped(msg) => {
                 frame.run_on_cancel(self.hook.as_ref(), &self.cancel_seq);
@@ -241,9 +325,9 @@ impl PoolShared {
                 };
                 self.finish_task(scope_id, id, frame, TaskStatus::Trapped, Some(trap));
                 self.cancel_scope(scope_id);
+                None
             }
         }
-        true
     }
 
     fn finish_task(
@@ -256,9 +340,9 @@ impl PoolShared {
     ) {
         self.wait_graph.remove_task(id);
         {
-            let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            let mut tasks = self.task_shard(id).lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = tasks.get_mut(&id.0) {
-                entry.frame = frame;
+                entry.frame = Some(frame);
                 entry.step = None;
                 entry.status = final_status;
             }
@@ -317,16 +401,22 @@ impl TaskPool {
             ScheduleMode::Deterministic => (1, true),
         };
         let queues = (0..num_queues).map(|_| Mutex::new(VecDeque::new())).collect();
+        let queue_lens = (0..num_queues).map(|_| AtomicUsize::new(0)).collect();
+        let tasks = (0..TASK_SHARDS).map(|_| Mutex::new(BTreeMap::new())).collect();
         let shared = Arc::new(PoolShared {
             next_task_id: AtomicU64::new(1),
             next_scope_id: AtomicU64::new(1),
             cancel_seq: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
             queues,
+            queue_lens,
             next_worker: AtomicU64::new(0),
-            tasks: Mutex::new(BTreeMap::new()),
+            tasks,
             scopes: Mutex::new(BTreeMap::new()),
-            notify_mu: Mutex::new(0),
+            notify_gen: AtomicU64::new(0),
+            waiters: AtomicUsize::new(0),
+            idle_workers: AtomicUsize::new(0),
+            notify_mu: Mutex::new(()),
             notify_cv: Condvar::new(),
             wait_graph: WaitGraph::new(),
             hook,
@@ -338,12 +428,48 @@ impl TaskPool {
             for widx in 0..num_queues {
                 let s = Arc::clone(&shared);
                 workers.push(std::thread::spawn(move || {
+                    let mut local_q: VecDeque<ReadyTask> = VecDeque::new();
+                    let mut polls_since_check = 0u32;
                     while !s.shutdown.load(Ordering::Acquire) {
-                        if let Some(id) = s.pop_task(widx) {
-                            let _ = s.run_one(id, widx);
+                        if let Some(task) = local_q.pop_front() {
+                            if let Some(yielded) = s.run_one_local(task) {
+                                local_q.push_back(yielded);
+                            }
+                            polls_since_check = polls_since_check.wrapping_add(1);
+                            // Periodically absorb newly pushed tasks or share load with idle siblings.
+                            if (polls_since_check & 255) == 0 {
+                                if s.queue_lens[widx].load(Ordering::Relaxed) > 0 {
+                                    while let Some(extra) = s.pop_local_queue(widx) {
+                                        local_q.push_back(extra);
+                                    }
+                                }
+                                if local_q.len() > 1
+                                    && s.idle_workers.load(Ordering::Relaxed) > 0
+                                    && s.idle_workers.load(Ordering::SeqCst) > 0
+                                {
+                                    let share = local_q.len() / 2;
+                                    for _ in 0..share {
+                                        if let Some(stolen) = local_q.pop_back() {
+                                            s.push_ready(stolen, widx);
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        if let Some(task) = s.pop_task(widx) {
+                            if let Some(yielded) = s.run_one_local(task) {
+                                local_q.push_back(yielded);
+                            }
+                            continue;
+                        }
+                        let seen_gen = s.notify_gen.load(Ordering::SeqCst);
+                        if let Some(task) = s.pop_task(widx) {
+                            if let Some(yielded) = s.run_one_local(task) {
+                                local_q.push_back(yielded);
+                            }
                         } else {
-                            let guard = s.notify_mu.lock().unwrap_or_else(|e| e.into_inner());
-                            let _ = s.notify_cv.wait_timeout(guard, std::time::Duration::from_millis(2));
+                            s.wait_for_wake(seen_gen, true);
                         }
                     }
                 }));
@@ -390,15 +516,16 @@ impl TaskPool {
     pub fn step_specific(&self, task_id: TaskId) -> bool {
         let removed = {
             let mut q = self.shared.queues[0].lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pos) = q.iter().position(|&id| id == task_id) {
-                let _ = q.remove(pos);
-                true
+            if let Some(pos) = q.iter().position(|t| t.id == task_id) {
+                let task = q.remove(pos);
+                self.shared.queue_lens[0].store(q.len(), Ordering::Release);
+                task
             } else {
-                false
+                None
             }
         };
-        if removed {
-            self.shared.run_one(task_id, 0)
+        if let Some(task) = removed {
+            self.shared.run_one(task, 0)
         } else {
             false
         }
@@ -406,20 +533,35 @@ impl TaskPool {
 
     /// Approximate heap bytes currently held by live task frames and metadata.
     pub fn approx_task_bytes(&self) -> usize {
-        let tasks = self.shared.tasks.lock().unwrap_or_else(|e| e.into_inner());
-        tasks
-            .values()
-            .map(|e| std::mem::size_of::<TaskEntry>() + e.frame.approx_heap_bytes())
+        self.shared
+            .tasks
+            .iter()
+            .map(|shard| {
+                let tasks = shard.lock().unwrap_or_else(|e| e.into_inner());
+                tasks
+                    .values()
+                    .map(|e| {
+                        std::mem::size_of::<TaskEntry>()
+                            + e.frame.as_ref().map_or(0, TaskFrame::approx_heap_bytes)
+                    })
+                    .sum::<usize>()
+            })
             .sum()
     }
 
     /// Number of currently parked tasks across the pool.
     pub fn parked_count(&self) -> usize {
-        let tasks = self.shared.tasks.lock().unwrap_or_else(|e| e.into_inner());
-        tasks
-            .values()
-            .filter(|e| e.status == TaskStatus::Parked)
-            .count()
+        self.shared
+            .tasks
+            .iter()
+            .map(|shard| {
+                let tasks = shard.lock().unwrap_or_else(|e| e.into_inner());
+                tasks
+                    .values()
+                    .filter(|e| e.status == TaskStatus::Parked)
+                    .count()
+            })
+            .sum()
     }
 }
 
@@ -470,16 +612,18 @@ impl TaskScope {
         if cancelled {
             frame.cancelled = true;
         }
+        let cancel_flag = Arc::new(AtomicBool::new(cancelled));
         {
-            let mut tasks = self.shared.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            let mut tasks = self.shared.task_shard(id).lock().unwrap_or_else(|e| e.into_inner());
             tasks.insert(
                 id.0,
                 TaskEntry {
                     scope_id: self.id,
                     status: TaskStatus::Ready,
                     woken: false,
-                    frame,
-                    step: Some(step),
+                    cancel_flag: Arc::clone(&cancel_flag),
+                    frame: None,
+                    step: None,
                 },
             );
         }
@@ -487,7 +631,16 @@ impl TaskScope {
             h(RuntimeEvent::TaskSpawn { task_id: id });
         }
         let w = self.shared.next_worker.fetch_add(1, Ordering::Relaxed) as usize;
-        self.shared.push_ready(id, w);
+        self.shared.push_ready(
+            ReadyTask {
+                id,
+                scope_id: self.id,
+                cancel_flag,
+                frame,
+                step: Some(step),
+            },
+            w,
+        );
         id
     }
 
@@ -498,8 +651,8 @@ impl TaskScope {
 
     /// Inspect a finished task's final frame bytes.
     pub fn with_frame<R>(&self, id: TaskId, f: impl FnOnce(&TaskFrame) -> R) -> Option<R> {
-        let tasks = self.shared.tasks.lock().unwrap_or_else(|e| e.into_inner());
-        tasks.get(&id.0).map(|e| f(&e.frame))
+        let tasks = self.shared.task_shard(id).lock().unwrap_or_else(|e| e.into_inner());
+        tasks.get(&id.0).and_then(|e| e.frame.as_ref().map(f))
     }
 
     /// Wait until every child task finishes (or detect a deadlock cycle in deterministic mode).
@@ -524,6 +677,7 @@ impl TaskScope {
             }
         } else {
             loop {
+                let seen_gen = self.shared.notify_gen.load(Ordering::SeqCst);
                 let remaining = {
                     let scopes = self.shared.scopes.lock().unwrap_or_else(|e| e.into_inner());
                     scopes.get(&self.id).map_or(0, |s| s.remaining)
@@ -531,11 +685,7 @@ impl TaskScope {
                 if remaining == 0 {
                     break;
                 }
-                let guard = self.shared.notify_mu.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = self
-                    .shared
-                    .notify_cv
-                    .wait_timeout(guard, std::time::Duration::from_millis(2));
+                self.shared.wait_for_wake(seen_gen, false);
             }
         }
 

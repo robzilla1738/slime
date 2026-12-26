@@ -768,7 +768,8 @@ pub fn cmd_run(
     let (backend_name, val_str, val_json, printed) = match backend {
         RunBackend::Vm => {
             let mut vm = Vm::new(&mir);
-            match vm.call_by_name(&target_name, vals) {
+            let mut host_caps = crate::cap_providers::HostCapabilities::real_os();
+            match vm.call_by_name_with_caps(&target_name, vals, &mut host_caps, None) {
                 Ok(v) => ("vm", format_value(&v), value_to_json(&v), vm.take_stdout()),
                 Err(VmError::Trap { code, message, span }) => {
                     let stdout = vm.take_stdout();
@@ -1054,6 +1055,7 @@ pub fn cmd_test(
         } else {
             let mut caps = TestCaps {
                 replay: slime_replay::ReplayCapabilityProvider::new(&mir),
+                host: crate::cap_providers::HostCapabilities::test_sandbox(),
             };
             let msg = match backend {
                 TestBackend::Vm => {
@@ -2603,6 +2605,7 @@ pub fn cmd_lsp() -> Result<i32, String> {
 
 pub(crate) struct TestCaps<'m> {
     pub(crate) replay: slime_replay::ReplayCapabilityProvider<'m>,
+    pub(crate) host: crate::cap_providers::HostCapabilities,
 }
 
 impl slime_vm::CapabilityProvider for TestCaps<'_> {
@@ -2613,7 +2616,7 @@ impl slime_vm::CapabilityProvider for TestCaps<'_> {
         if cap == "Gpu" {
             return Ok(Value::Unit);
         }
-        Err(TrapCode::MissingCapability)
+        self.host.call(cap, method, args)
     }
 }
 
