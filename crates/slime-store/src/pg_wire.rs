@@ -1,9 +1,15 @@
 //! Pure safe-Rust PostgreSQL wire protocol v3 codec, RFC 7677 `SCRAM-SHA-256`,
 //! and Extended Query TCP client (zero external crates, `#![forbid(unsafe_code)]`).
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::migrate::{plan_migration, FieldType, SchemaField, SchemaPlan, StructSchema};
 
 /// PostgreSQL wire protocol errors.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,6 +22,12 @@ pub enum PgError {
     Auth(String),
     /// Server returned an `ErrorResponse` message.
     Server(String),
+    /// TLS negotiation or certificate verification failure.
+    Tls(String),
+    /// Deadline or statement/pool timeout expired.
+    Timeout(String),
+    /// Live catalog schema diverged from the expected [`StructSchema`].
+    SchemaDrift(String),
 }
 
 impl fmt::Display for PgError {
@@ -25,6 +37,9 @@ impl fmt::Display for PgError {
             Self::Protocol(m) => write!(f, "PG protocol error: {m}"),
             Self::Auth(m) => write!(f, "PG auth error: {m}"),
             Self::Server(m) => write!(f, "PG server error: {m}"),
+            Self::Tls(m) => write!(f, "PG TLS error: {m}"),
+            Self::Timeout(m) => write!(f, "PG timeout: {m}"),
+            Self::SchemaDrift(m) => write!(f, "PG schema drift: {m}"),
         }
     }
 }
@@ -90,6 +105,15 @@ pub enum FrontendMsg {
     Sync,
     /// Graceful disconnect `Terminate`.
     Terminate,
+    /// PostgreSQL `SSLRequest` negotiation packet (`80877103`).
+    SslRequest,
+    /// Out-of-band query cancellation request (`80877102`).
+    CancelRequest {
+        /// Backend process ID received in `BackendKeyData`.
+        process_id: i32,
+        /// Secret cancel key received in `BackendKeyData`.
+        secret_key: i32,
+    },
 }
 
 impl FrontendMsg {
@@ -175,6 +199,19 @@ impl FrontendMsg {
             }
             Self::Sync => push_tagged(&mut out, b'S', &[]),
             Self::Terminate => push_tagged(&mut out, b'X', &[]),
+            Self::SslRequest => {
+                out.extend_from_slice(&8u32.to_be_bytes());
+                out.extend_from_slice(&80877103u32.to_be_bytes());
+            }
+            Self::CancelRequest {
+                process_id,
+                secret_key,
+            } => {
+                out.extend_from_slice(&16u32.to_be_bytes());
+                out.extend_from_slice(&80877102u32.to_be_bytes());
+                out.extend_from_slice(&process_id.to_be_bytes());
+                out.extend_from_slice(&secret_key.to_be_bytes());
+            }
         }
         out
     }
@@ -212,6 +249,14 @@ pub enum BackendMsg {
     BindComplete,
     /// Extended Query `NoData` (`n`).
     NoData,
+    /// Extended Query `EmptyQueryResponse` (`I`).
+    EmptyQueryResponse,
+    /// Extended Query `CloseComplete` (`3`).
+    CloseComplete,
+    /// Extended Query `PortalSuspended` (`s`).
+    PortalSuspended,
+    /// Extended Query `ParameterDescription` (`t`).
+    ParameterDescription(Vec<u32>),
     /// Result schema metadata (`T`).
     RowDescription(Vec<PgFieldDesc>),
     /// Single row (`D`), each column `None` for SQL `NULL`.
@@ -273,6 +318,16 @@ impl BackendMsg {
             Self::ParseComplete => push_tagged(&mut out, b'1', &[]),
             Self::BindComplete => push_tagged(&mut out, b'2', &[]),
             Self::NoData => push_tagged(&mut out, b'n', &[]),
+            Self::EmptyQueryResponse => push_tagged(&mut out, b'I', &[]),
+            Self::CloseComplete => push_tagged(&mut out, b'3', &[]),
+            Self::PortalSuspended => push_tagged(&mut out, b's', &[]),
+            Self::ParameterDescription(oids) => {
+                let mut b = (oids.len() as u16).to_be_bytes().to_vec();
+                for &oid in oids {
+                    b.extend_from_slice(&oid.to_be_bytes());
+                }
+                push_tagged(&mut out, b't', &b);
+            }
             Self::RowDescription(fields) => {
                 let mut b = (fields.len() as u16).to_be_bytes().to_vec();
                 for f in fields {
@@ -381,6 +436,17 @@ impl BackendMsg {
             b'1' => Ok(Self::ParseComplete),
             b'2' => Ok(Self::BindComplete),
             b'n' => Ok(Self::NoData),
+            b'I' => Ok(Self::EmptyQueryResponse),
+            b'3' => Ok(Self::CloseComplete),
+            b's' => Ok(Self::PortalSuspended),
+            b't' => {
+                let count = read_u16(&body, 0)? as usize;
+                let mut oids = Vec::with_capacity(count.min(4096));
+                for i in 0..count {
+                    oids.push(read_u32(&body, 2 + i * 4)?);
+                }
+                Ok(Self::ParameterDescription(oids))
+            }
             b'T' => {
                 let count = read_u16(&body, 0)? as usize;
                 let mut cur = &body[2..];
@@ -499,6 +565,300 @@ pub fn read_frontend_raw<R: Read>(stream: &mut R) -> Result<(u8, Vec<u8>), PgErr
     Ok((hdr[0], body))
 }
 
+/// Canonical PostgreSQL type OID constants used for typed bind/decode.
+pub const OID_BOOL: u32 = 16;
+/// PostgreSQL `BYTEA` type OID.
+pub const OID_BYTEA: u32 = 17;
+/// PostgreSQL `INT8` (`BIGINT`) type OID.
+pub const OID_INT8: u32 = 20;
+/// PostgreSQL `INT2` (`SMALLINT`) type OID.
+pub const OID_INT2: u32 = 21;
+/// PostgreSQL `INT4` (`INTEGER`) type OID.
+pub const OID_INT4: u32 = 23;
+/// PostgreSQL `TEXT` type OID.
+pub const OID_TEXT: u32 = 25;
+/// PostgreSQL `FLOAT4` (`REAL`) type OID.
+pub const OID_FLOAT4: u32 = 700;
+/// PostgreSQL `FLOAT8` (`DOUBLE PRECISION`) type OID.
+pub const OID_FLOAT8: u32 = 701;
+
+/// TLS requirement policy for PostgreSQL connections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SslMode {
+    /// Do not send `SSLRequest` (loopback tests or trusted local Unix socket).
+    Disable,
+    /// Require TLS upgrade (`SSLRequest` -> `'S'`).
+    Require,
+    /// Require TLS and verify server certificate chain against configured CA.
+    VerifyCa,
+    /// Require TLS, verify certificate chain, and verify server hostname (SAN/CN).
+    VerifyFull,
+}
+
+/// TLS verification settings passed to [`PgTlsConnector`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PgTlsConfig {
+    /// Expected DNS hostname or IP literal for verification (`VerifyFull`).
+    pub server_name: Option<String>,
+    /// Explicit CA certificate bundle path (`VerifyCa` / `VerifyFull`).
+    pub ca_cert_path: Option<PathBuf>,
+    /// Enforce TLS 1.3 minimum protocol version when true (else TLS 1.2+).
+    pub min_tls_v13: bool,
+}
+
+/// Trait implemented by external verified TLS transports (e.g. rustls/OpenSSL wrapper)
+/// so `slime-store` remains `#![forbid(unsafe_code)]` with zero mandatory TLS dependencies.
+pub trait PgTlsConnector {
+    /// Upgrades a connected TCP stream after PostgreSQL replied `'S'` to `SSLRequest`.
+    fn connect_tls(
+        &self,
+        stream: TcpStream,
+        cfg: &PgTlsConfig,
+    ) -> Result<Box<dyn PgReadWrite>, PgError>;
+}
+
+/// Object-safe bidirectional stream trait used by [`PgClient`] and [`PgPool`].
+pub trait PgReadWrite: Read + Write + Send {}
+impl<T: Read + Write + Send> PgReadWrite for T {}
+
+/// Configuration for [`PgClient::connect_with_config`] and [`PgPool`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PgConnectConfig {
+    /// Host:port address string.
+    pub addr: String,
+    /// Database role name.
+    pub user: String,
+    /// SCRAM-SHA-256 password.
+    pub password: String,
+    /// Target database name.
+    pub database: String,
+    /// TLS policy.
+    pub ssl_mode: SslMode,
+    /// Optional TLS verification configuration.
+    pub tls_config: Option<PgTlsConfig>,
+    /// Optional server-side `statement_timeout` applied immediately after connect (ms).
+    pub statement_timeout_ms: Option<u64>,
+    /// Optional TCP read/write timeout (ms).
+    pub io_timeout_ms: Option<u64>,
+    /// Maximum connection attempts for [`PgClient::connect_with_retry`].
+    pub connect_retries: u32,
+    /// Base backoff delay between connection retries (ms).
+    pub retry_backoff_ms: u64,
+}
+
+/// Typed query parameter bound with explicit PostgreSQL type OID.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PgParam {
+    /// SQL `NULL`, optionally carrying an explicit PostgreSQL type OID.
+    Null(Option<u32>),
+    /// `BOOLEAN`.
+    Bool(bool),
+    /// `SMALLINT`.
+    I16(i16),
+    /// `INTEGER`.
+    I32(i32),
+    /// `BIGINT`.
+    I64(i64),
+    /// `REAL`.
+    F32(f32),
+    /// `DOUBLE PRECISION`.
+    F64(f64),
+    /// UTF-8 `TEXT`.
+    Text(String),
+    /// Raw `BYTEA` (encoded as PostgreSQL `\x...` hex).
+    Bytea(Vec<u8>),
+}
+
+impl PgParam {
+    /// Returns the PostgreSQL type OID (`0` if untyped `NULL`).
+    pub fn oid(&self) -> u32 {
+        match self {
+            Self::Null(oid) => oid.unwrap_or(0),
+            Self::Bool(_) => OID_BOOL,
+            Self::I16(_) => OID_INT2,
+            Self::I32(_) => OID_INT4,
+            Self::I64(_) => OID_INT8,
+            Self::F32(_) => OID_FLOAT4,
+            Self::F64(_) => OID_FLOAT8,
+            Self::Text(_) => OID_TEXT,
+            Self::Bytea(_) => OID_BYTEA,
+        }
+    }
+
+    /// Encodes the parameter value using PostgreSQL text format (`None` for SQL `NULL`).
+    pub fn encode_text(&self) -> Option<Vec<u8>> {
+        match self {
+            Self::Null(_) => None,
+            Self::Bool(v) => Some(if *v { b"t".to_vec() } else { b"f".to_vec() }),
+            Self::I16(v) => Some(v.to_string().into_bytes()),
+            Self::I32(v) => Some(v.to_string().into_bytes()),
+            Self::I64(v) => Some(v.to_string().into_bytes()),
+            Self::F32(v) => Some(format_pg_float(f64::from(*v)).into_bytes()),
+            Self::F64(v) => Some(format_pg_float(*v).into_bytes()),
+            Self::Text(s) => Some(s.as_bytes().to_vec()),
+            Self::Bytea(b) => Some(encode_pg_bytea_hex(b).into_bytes()),
+        }
+    }
+}
+
+/// Typed decoded value from a PostgreSQL `DataRow` column (text or binary format).
+#[derive(Clone, Debug, PartialEq)]
+pub enum PgValue {
+    /// SQL `NULL`.
+    Null,
+    /// `BOOLEAN`.
+    Bool(bool),
+    /// `SMALLINT`.
+    I16(i16),
+    /// `INTEGER`.
+    I32(i32),
+    /// `BIGINT`.
+    I64(i64),
+    /// `REAL`.
+    F32(f32),
+    /// `DOUBLE PRECISION`.
+    F64(f64),
+    /// UTF-8 `TEXT`.
+    Text(String),
+    /// Raw `BYTEA`.
+    Bytea(Vec<u8>),
+}
+
+impl PgValue {
+    /// Decodes a single column value using `desc.type_oid` and `desc.format` (`0` = text, `1` = binary).
+    pub fn decode(desc: &PgFieldDesc, raw: Option<&[u8]>) -> Result<Self, PgError> {
+        let Some(bytes) = raw else {
+            return Ok(Self::Null);
+        };
+        if desc.format == 1 {
+            return decode_binary_value(desc.type_oid, bytes);
+        }
+        decode_text_value(desc.type_oid, bytes)
+    }
+}
+
+fn format_pg_float(v: f64) -> String {
+    if v.is_nan() {
+        "NaN".into()
+    } else if v.is_infinite() {
+        if v.is_sign_positive() {
+            "Infinity".into()
+        } else {
+            "-Infinity".into()
+        }
+    } else {
+        format!("{v}")
+    }
+}
+
+fn encode_pg_bytea_hex(data: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(2 + data.len() * 2);
+    s.push_str("\\x");
+    for &b in data {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0xf) as usize] as char);
+    }
+    s
+}
+
+fn decode_pg_bytea_hex(s: &str) -> Result<Vec<u8>, PgError> {
+    let Some(hex) = s.strip_prefix("\\x") else {
+        return Ok(s.as_bytes().to_vec());
+    };
+    if hex.len() % 2 != 0 {
+        return Err(PgError::Protocol("odd-length bytea hex".into()));
+    }
+    let hb = |b: u8| -> Result<u8, PgError> {
+        match b {
+            b'0'..=b'9' => Ok(b - b'0'),
+            b'a'..=b'f' => Ok(b - b'a' + 10),
+            b'A'..=b'F' => Ok(b - b'A' + 10),
+            _ => Err(PgError::Protocol("invalid bytea hex digit".into())),
+        }
+    };
+    let bytes = hex.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        out.push((hb(pair[0])? << 4) | hb(pair[1])?);
+    }
+    Ok(out)
+}
+
+fn decode_text_value(oid: u32, bytes: &[u8]) -> Result<PgValue, PgError> {
+    let s = std::str::from_utf8(bytes)
+        .map_err(|_| PgError::Protocol("non-UTF-8 text column".into()))?;
+    match oid {
+        OID_BOOL => match s {
+            "t" | "true" | "1" => Ok(PgValue::Bool(true)),
+            "f" | "false" | "0" => Ok(PgValue::Bool(false)),
+            _ => Err(PgError::Protocol(format!("invalid bool value `{s}`"))),
+        },
+        OID_INT2 => s
+            .parse::<i16>()
+            .map(PgValue::I16)
+            .map_err(|_| PgError::Protocol(format!("invalid int2 `{s}`"))),
+        OID_INT4 => s
+            .parse::<i32>()
+            .map(PgValue::I32)
+            .map_err(|_| PgError::Protocol(format!("invalid int4 `{s}`"))),
+        OID_INT8 => s
+            .parse::<i64>()
+            .map(PgValue::I64)
+            .map_err(|_| PgError::Protocol(format!("invalid int8 `{s}`"))),
+        OID_FLOAT4 => parse_pg_f64(s).map(|v| PgValue::F32(v as f32)),
+        OID_FLOAT8 => parse_pg_f64(s).map(PgValue::F64),
+        OID_BYTEA => decode_pg_bytea_hex(s).map(PgValue::Bytea),
+        _ => Ok(PgValue::Text(s.to_owned())),
+    }
+}
+
+fn parse_pg_f64(s: &str) -> Result<f64, PgError> {
+    match s {
+        "NaN" => Ok(f64::NAN),
+        "Infinity" => Ok(f64::INFINITY),
+        "-Infinity" => Ok(f64::NEG_INFINITY),
+        _ => s
+            .parse::<f64>()
+            .map_err(|_| PgError::Protocol(format!("invalid float `{s}`"))),
+    }
+}
+
+fn decode_binary_value(oid: u32, bytes: &[u8]) -> Result<PgValue, PgError> {
+    match oid {
+        OID_BOOL if bytes.len() == 1 => Ok(PgValue::Bool(bytes[0] != 0)),
+        OID_INT2 if bytes.len() == 2 => Ok(PgValue::I16(i16::from_be_bytes([bytes[0], bytes[1]]))),
+        OID_INT4 if bytes.len() == 4 => Ok(PgValue::I32(i32::from_be_bytes(
+            bytes.try_into().expect("4B"),
+        ))),
+        OID_INT8 if bytes.len() == 8 => Ok(PgValue::I64(i64::from_be_bytes(
+            bytes.try_into().expect("8B"),
+        ))),
+        OID_FLOAT4 if bytes.len() == 4 => Ok(PgValue::F32(f32::from_be_bytes(
+            bytes.try_into().expect("4B"),
+        ))),
+        OID_FLOAT8 if bytes.len() == 8 => Ok(PgValue::F64(f64::from_be_bytes(
+            bytes.try_into().expect("8B"),
+        ))),
+        OID_BYTEA => Ok(PgValue::Bytea(bytes.to_vec())),
+        OID_TEXT => std::str::from_utf8(bytes)
+            .map(|s| PgValue::Text(s.to_owned()))
+            .map_err(|_| PgError::Protocol("non-UTF-8 binary TEXT".into())),
+        _ => Ok(PgValue::Bytea(bytes.to_vec())),
+    }
+}
+
+/// SQL transaction isolation levels supported by [`PgClient::begin_isolation`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PgIsolation {
+    /// `READ COMMITTED`.
+    ReadCommitted,
+    /// `REPEATABLE READ`.
+    RepeatableRead,
+    /// `SERIALIZABLE`.
+    Serializable,
+}
+
 /// Result returned by [`PgClient::execute_extended`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PgQueryResult {
@@ -510,12 +870,17 @@ pub struct PgQueryResult {
     pub command_tag: String,
 }
 
-/// Minimal Extended Query PostgreSQL v3 client over TCP using `SCRAM-SHA-256`.
-pub struct PgClient {
-    stream: TcpStream,
+/// Extended Query PostgreSQL v3 client using `SCRAM-SHA-256`, generic over any `Read + Write` stream.
+pub struct PgClient<S: Read + Write = TcpStream> {
+    stream: S,
+    backend_pid: i32,
+    backend_secret: i32,
+    ready_state: u8,
+    server_params: BTreeMap<String, String>,
+    broken: bool,
 }
 
-impl PgClient {
+impl PgClient<TcpStream> {
     /// Connects to `addr`, authenticates using `SCRAM-SHA-256`, and waits for `ReadyForQuery`.
     pub fn connect_scram(
         addr: impl ToSocketAddrs,
@@ -523,7 +888,120 @@ impl PgClient {
         password: &str,
         database: &str,
     ) -> Result<Self, PgError> {
-        let mut stream = TcpStream::connect(addr).map_err(|e| PgError::Io(e.to_string()))?;
+        let stream = TcpStream::connect(addr).map_err(|e| PgError::Io(e.to_string()))?;
+        Self::handshake_scram(stream, user, password, database)
+    }
+
+    /// Sets socket read and write timeouts on the underlying TCP connection.
+    pub fn set_io_timeout(&self, timeout: Option<Duration>) -> Result<(), PgError> {
+        self.stream
+            .set_read_timeout(timeout)
+            .map_err(|e| PgError::Io(e.to_string()))?;
+        self.stream
+            .set_write_timeout(timeout)
+            .map_err(|e| PgError::Io(e.to_string()))
+    }
+}
+
+impl PgClient<Box<dyn PgReadWrite>> {
+    /// Connects using [`PgConnectConfig`], enforcing `SSLRequest` + TLS verification rules.
+    pub fn connect_with_config(
+        cfg: &PgConnectConfig,
+        tls: Option<&dyn PgTlsConnector>,
+    ) -> Result<Self, PgError> {
+        let validated_tls = match cfg.ssl_mode {
+            SslMode::Disable => None,
+            mode @ (SslMode::Require | SslMode::VerifyCa | SslMode::VerifyFull) => {
+                let tls_cfg = cfg
+                    .tls_config
+                    .as_ref()
+                    .ok_or_else(|| PgError::Tls("TLS config required for sslmode".into()))?;
+                if matches!(mode, SslMode::VerifyCa | SslMode::VerifyFull)
+                    && tls_cfg.ca_cert_path.is_none()
+                {
+                    return Err(PgError::Tls(
+                        "ca_cert_path required for verify-ca/verify-full".into(),
+                    ));
+                }
+                if mode == SslMode::VerifyFull
+                    && tls_cfg.server_name.as_deref().unwrap_or("").is_empty()
+                {
+                    return Err(PgError::Tls("server_name required for verify-full".into()));
+                }
+                let connector = tls.ok_or_else(|| {
+                    PgError::Tls("no PgTlsConnector supplied for TLS mode".into())
+                })?;
+                Some((tls_cfg, connector))
+            }
+        };
+        let mut tcp = TcpStream::connect(&cfg.addr).map_err(|e| PgError::Io(e.to_string()))?;
+        if let Some(ms) = cfg.io_timeout_ms {
+            let dur = Some(Duration::from_millis(ms));
+            tcp.set_read_timeout(dur).map_err(|e| PgError::Io(e.to_string()))?;
+            tcp.set_write_timeout(dur).map_err(|e| PgError::Io(e.to_string()))?;
+        }
+        let stream: Box<dyn PgReadWrite> = match validated_tls {
+            None => Box::new(tcp),
+            Some((tls_cfg, connector)) => {
+                tcp.write_all(&FrontendMsg::SslRequest.encode())
+                    .map_err(|e| PgError::Io(e.to_string()))?;
+                let mut reply = [0u8; 1];
+                tcp.read_exact(&mut reply)
+                    .map_err(|e| PgError::Io(e.to_string()))?;
+                match reply[0] {
+                    b'S' => connector.connect_tls(tcp, tls_cfg)?,
+                    b'N' => return Err(PgError::Tls("server refused SSLRequest ('N')".into())),
+                    other => {
+                        return Err(PgError::Protocol(format!(
+                            "unexpected SSLRequest response byte 0x{other:02x}"
+                        )));
+                    }
+                }
+            }
+        };
+        let mut client = Self::handshake_scram(stream, &cfg.user, &cfg.password, &cfg.database)?;
+        if let Some(ms) = cfg.statement_timeout_ms {
+            client.set_statement_timeout_ms(ms)?;
+        }
+        Ok(client)
+    }
+
+    /// Reconnect helper with bounded exponential backoff (safe only for initial connect / idempotent retry).
+    pub fn connect_with_retry(
+        cfg: &PgConnectConfig,
+        tls: Option<&dyn PgTlsConnector>,
+    ) -> Result<Self, PgError> {
+        let attempts = cfg.connect_retries.max(1);
+        let mut last_err = None;
+        for attempt in 0..attempts {
+            match Self::connect_with_config(cfg, tls) {
+                Ok(c) => return Ok(c),
+                Err(e @ (PgError::Auth(_) | PgError::Tls(_) | PgError::SchemaDrift(_))) => {
+                    return Err(e);
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt + 1 < attempts && cfg.retry_backoff_ms > 0 {
+                        let shift = attempt.min(5);
+                        std::thread::sleep(Duration::from_millis(
+                            cfg.retry_backoff_ms.saturating_mul(1u64 << shift),
+                        ));
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| PgError::Io("connect failed".into())))
+    }
+}
+
+impl<S: Read + Write> PgClient<S> {
+    /// Performs PostgreSQL v3 `Startup` + `SCRAM-SHA-256` handshake over any connected stream.
+    pub fn handshake_scram(
+        mut stream: S,
+        user: &str,
+        password: &str,
+        database: &str,
+    ) -> Result<Self, PgError> {
         stream
             .write_all(
                 &FrontendMsg::Startup {
@@ -545,6 +1023,9 @@ impl PgClient {
             Authed,
         }
         let mut state = ScramState::Init;
+        let mut backend_pid = 0i32;
+        let mut backend_secret = 0i32;
+        let mut server_params = BTreeMap::new();
         loop {
             match BackendMsg::read_from(&mut stream)? {
                 BackendMsg::AuthSasl(mechs) if state == ScramState::Init => {
@@ -576,11 +1057,26 @@ impl PgClient {
                 BackendMsg::AuthOk if state == ScramState::ServerVerified => {
                     state = ScramState::Authed;
                 }
-                BackendMsg::ParameterStatus { .. }
-                | BackendMsg::BackendKeyData { .. }
-                | BackendMsg::NoticeResponse(_) => {}
-                BackendMsg::ReadyForQuery(_) if state == ScramState::Authed => {
-                    return Ok(Self { stream });
+                BackendMsg::ParameterStatus { name, value } => {
+                    server_params.insert(name, value);
+                }
+                BackendMsg::BackendKeyData {
+                    process_id,
+                    secret_key,
+                } => {
+                    backend_pid = process_id;
+                    backend_secret = secret_key;
+                }
+                BackendMsg::NoticeResponse(_) => {}
+                BackendMsg::ReadyForQuery(ready_state) if state == ScramState::Authed => {
+                    return Ok(Self {
+                        stream,
+                        backend_pid,
+                        backend_secret,
+                        ready_state,
+                        server_params,
+                        broken: false,
+                    });
                 }
                 BackendMsg::ErrorResponse(e) => return Err(PgError::Server(e)),
                 other => return Err(PgError::Auth(format!("unexpected auth state/msg: {other:?}"))),
@@ -588,18 +1084,102 @@ impl PgClient {
         }
     }
 
-    /// Executes one parameterized query via the Extended Query protocol (`Parse`/`Bind`/`Describe`/`Execute`/`Sync`).
+    /// Returns `(process_id, secret_key)` from `BackendKeyData` for out-of-band cancellation.
+    pub fn backend_key(&self) -> (i32, i32) {
+        (self.backend_pid, self.backend_secret)
+    }
+
+    /// Returns last `ReadyForQuery` transaction status byte (`b'I'`, `b'T'`, or `b'E'`).
+    pub fn ready_state(&self) -> u8 {
+        self.ready_state
+    }
+
+    /// Returns server `ParameterStatus` values observed on connect/queries.
+    pub fn server_params(&self) -> &BTreeMap<String, String> {
+        &self.server_params
+    }
+
+    /// Returns whether an I/O or protocol error invalidated this connection.
+    pub fn is_broken(&self) -> bool {
+        self.broken
+    }
+
+    /// Sends an out-of-band PostgreSQL `CancelRequest` on a fresh TCP connection.
+    pub fn cancel_query(&self, addr: impl ToSocketAddrs) -> Result<(), PgError> {
+        if self.backend_pid == 0 {
+            return Err(PgError::Protocol("server did not provide BackendKeyData".into()));
+        }
+        let mut cancel_stream = TcpStream::connect(addr).map_err(|e| PgError::Io(e.to_string()))?;
+        cancel_stream
+            .write_all(
+                &FrontendMsg::CancelRequest {
+                    process_id: self.backend_pid,
+                    secret_key: self.backend_secret,
+                }
+                .encode(),
+            )
+            .map_err(|e| PgError::Io(e.to_string()))?;
+        let _ = cancel_stream.flush();
+        Ok(())
+    }
+
+    /// Executes one parameterized query via Extended Query protocol (untyped raw text params).
     pub fn execute_extended(
         &mut self,
         query: &str,
         params: &[Option<Vec<u8>>],
+    ) -> Result<PgQueryResult, PgError> {
+        self.execute_extended_inner(query, &[], params, 0)
+    }
+
+    /// Executes one query with typed [`PgParam`] values and explicit PostgreSQL type OIDs.
+    pub fn execute_params(
+        &mut self,
+        query: &str,
+        params: &[PgParam],
+    ) -> Result<PgQueryResult, PgError> {
+        let oids: Vec<u32> = params.iter().map(PgParam::oid).collect();
+        let encoded: Vec<Option<Vec<u8>>> = params.iter().map(PgParam::encode_text).collect();
+        self.execute_extended_inner(query, &oids, &encoded, 0)
+    }
+
+    /// Executes a typed query and decodes every column into [`PgValue`].
+    pub fn query_typed(
+        &mut self,
+        query: &str,
+        params: &[PgParam],
+        result_format: i16,
+    ) -> Result<Vec<Vec<PgValue>>, PgError> {
+        let oids: Vec<u32> = params.iter().map(PgParam::oid).collect();
+        let encoded: Vec<Option<Vec<u8>>> = params.iter().map(PgParam::encode_text).collect();
+        let res = self.execute_extended_inner(query, &oids, &encoded, result_format)?;
+        let mut out = Vec::with_capacity(res.rows.len());
+        for row in &res.rows {
+            if row.len() != res.fields.len() {
+                return Err(PgError::Protocol("DataRow column count mismatch".into()));
+            }
+            let mut decoded = Vec::with_capacity(row.len());
+            for (desc, cell) in res.fields.iter().zip(row.iter()) {
+                decoded.push(PgValue::decode(desc, cell.as_deref())?);
+            }
+            out.push(decoded);
+        }
+        Ok(out)
+    }
+
+    fn execute_extended_inner(
+        &mut self,
+        query: &str,
+        param_oids: &[u32],
+        params: &[Option<Vec<u8>>],
+        result_format: i16,
     ) -> Result<PgQueryResult, PgError> {
         let mut wire = Vec::new();
         wire.extend_from_slice(
             &FrontendMsg::Parse {
                 statement: String::new(),
                 query: query.to_owned(),
-                param_oids: Vec::new(),
+                param_oids: param_oids.to_vec(),
             }
             .encode(),
         );
@@ -608,7 +1188,7 @@ impl PgClient {
                 portal: String::new(),
                 statement: String::new(),
                 params: params.to_vec(),
-                result_formats: vec![0],
+                result_formats: vec![result_format],
             }
             .encode(),
         );
@@ -627,24 +1207,47 @@ impl PgClient {
             .encode(),
         );
         wire.extend_from_slice(&FrontendMsg::Sync.encode());
-        self.stream
-            .write_all(&wire)
-            .map_err(|e| PgError::Io(e.to_string()))?;
+        if let Err(e) = self.stream.write_all(&wire) {
+            self.broken = true;
+            return Err(map_io_timeout(e));
+        }
 
         let mut fields = Vec::new();
         let mut rows = Vec::new();
         let mut command_tag = String::new();
         let mut err = None;
         loop {
-            match BackendMsg::read_from(&mut self.stream)? {
-                BackendMsg::ParseComplete | BackendMsg::BindComplete | BackendMsg::NoData => {}
+            let msg = match BackendMsg::read_from(&mut self.stream) {
+                Ok(m) => m,
+                Err(e) => {
+                    self.broken = true;
+                    return Err(e);
+                }
+            };
+            match msg {
+                BackendMsg::ParseComplete
+                | BackendMsg::BindComplete
+                | BackendMsg::NoData
+                | BackendMsg::EmptyQueryResponse
+                | BackendMsg::CloseComplete
+                | BackendMsg::ParameterDescription(_)
+                | BackendMsg::PortalSuspended => {}
                 BackendMsg::RowDescription(f) => fields = f,
                 BackendMsg::DataRow(r) => rows.push(r),
-                BackendMsg::ParameterStatus { .. } | BackendMsg::NoticeResponse(_) => {}
+                BackendMsg::ParameterStatus { name, value } => {
+                    self.server_params.insert(name, value);
+                }
+                BackendMsg::NoticeResponse(_) => {}
                 BackendMsg::CommandComplete(tag) => command_tag = tag,
                 BackendMsg::ErrorResponse(msg) => err = Some(msg),
-                BackendMsg::ReadyForQuery(_) => break,
-                other => return Err(PgError::Protocol(format!("unexpected query msg: {other:?}"))),
+                BackendMsg::ReadyForQuery(state) => {
+                    self.ready_state = state;
+                    break;
+                }
+                other => {
+                    self.broken = true;
+                    return Err(PgError::Protocol(format!("unexpected query msg: {other:?}")));
+                }
             }
         }
         if let Some(msg) = err {
@@ -657,9 +1260,313 @@ impl PgClient {
         })
     }
 
+    /// Sets PostgreSQL server-side `statement_timeout` in milliseconds (`0` disables).
+    pub fn set_statement_timeout_ms(&mut self, timeout_ms: u64) -> Result<(), PgError> {
+        let sql = format!("SET statement_timeout = {timeout_ms}");
+        self.execute_params(&sql, &[]).map(|_| ())
+    }
+
+    /// Begins a transaction with default isolation.
+    pub fn begin(&mut self) -> Result<(), PgError> {
+        self.execute_params("BEGIN", &[]).map(|_| ())
+    }
+
+    /// Begins a transaction with explicit SQL isolation level.
+    pub fn begin_isolation(&mut self, level: PgIsolation) -> Result<(), PgError> {
+        let sql = match level {
+            PgIsolation::ReadCommitted => "BEGIN ISOLATION LEVEL READ COMMITTED",
+            PgIsolation::RepeatableRead => "BEGIN ISOLATION LEVEL REPEATABLE READ",
+            PgIsolation::Serializable => "BEGIN ISOLATION LEVEL SERIALIZABLE",
+        };
+        self.execute_params(sql, &[]).map(|_| ())
+    }
+
+    /// Commits the current transaction.
+    pub fn commit(&mut self) -> Result<(), PgError> {
+        self.execute_params("COMMIT", &[]).map(|_| ())
+    }
+
+    /// Rolls back the current transaction.
+    pub fn rollback(&mut self) -> Result<(), PgError> {
+        self.execute_params("ROLLBACK", &[]).map(|_| ())
+    }
+
+    /// Begins a scoped transaction that automatically rolls back on drop if uncommitted.
+    pub fn begin_tx(&mut self) -> Result<PgTx<'_, S>, PgError> {
+        self.begin()?;
+        Ok(PgTx {
+            client: self,
+            finished: false,
+        })
+    }
+
+    /// Inspects a table's columns from `information_schema.columns` into a [`StructSchema`].
+    pub fn inspect_table_schema(&mut self, table: &str) -> Result<StructSchema, PgError> {
+        let rows = self.query_typed(
+            "SELECT column_name, data_type, is_nullable FROM information_schema.columns WHERE table_schema = 'public' AND table_name = $1 ORDER BY ordinal_position",
+            &[PgParam::Text(table.to_owned())],
+            0,
+        )?;
+        if rows.is_empty() {
+            return Err(PgError::SchemaDrift(format!(
+                "table `{table}` not found in public catalog"
+            )));
+        }
+        let mut fields = Vec::with_capacity(rows.len());
+        for row in rows {
+            if row.len() != 3 {
+                return Err(PgError::Protocol("catalog query returned unexpected arity".into()));
+            }
+            let PgValue::Text(name) = &row[0] else {
+                return Err(PgError::Protocol("catalog column_name not text".into()));
+            };
+            let PgValue::Text(data_type) = &row[1] else {
+                return Err(PgError::Protocol("catalog data_type not text".into()));
+            };
+            let PgValue::Text(is_nullable) = &row[2] else {
+                return Err(PgError::Protocol("catalog is_nullable not text".into()));
+            };
+            let ty = map_pg_catalog_type(data_type)?;
+            fields.push(SchemaField {
+                name: name.clone(),
+                ty,
+                nullable: is_nullable.eq_ignore_ascii_case("YES"),
+                default_val: None,
+            });
+        }
+        Ok(StructSchema {
+            name: table.to_owned(),
+            fields,
+        })
+    }
+
+    /// Compares the live catalog schema for `expected.name` against `expected` using [`plan_migration`].
+    pub fn check_schema_drift(&mut self, expected: &StructSchema) -> Result<SchemaPlan, PgError> {
+        let live = self.inspect_table_schema(&expected.name)?;
+        plan_migration(&live, expected).map_err(|e| PgError::SchemaDrift(e.to_string()))
+    }
+
     /// Sends `Terminate` cleanly.
     pub fn close(mut self) {
         let _ = self.stream.write_all(&FrontendMsg::Terminate.encode());
+    }
+}
+
+/// Scoped transaction handle that rolls back automatically on drop unless committed.
+pub struct PgTx<'a, S: Read + Write> {
+    client: &'a mut PgClient<S>,
+    finished: bool,
+}
+
+impl<S: Read + Write> PgTx<'_, S> {
+    /// Executes a parameterized query within this transaction.
+    pub fn execute_params(
+        &mut self,
+        query: &str,
+        params: &[PgParam],
+    ) -> Result<PgQueryResult, PgError> {
+        self.client.execute_params(query, params)
+    }
+
+    /// Commits this transaction explicitly.
+    pub fn commit(mut self) -> Result<(), PgError> {
+        self.finished = true;
+        self.client.commit()
+    }
+
+    /// Rolls back this transaction explicitly.
+    pub fn rollback(mut self) -> Result<(), PgError> {
+        self.finished = true;
+        self.client.rollback()
+    }
+}
+
+impl<S: Read + Write> Drop for PgTx<'_, S> {
+    fn drop(&mut self) {
+        if !self.finished && !self.client.is_broken() && self.client.ready_state() != b'I' {
+            let _ = self.client.rollback();
+        }
+    }
+}
+
+fn map_pg_catalog_type(raw: &str) -> Result<FieldType, PgError> {
+    match raw.to_ascii_lowercase().as_str() {
+        "boolean" => Ok(FieldType::Bool),
+        "smallint" | "integer" | "bigint" => Ok(FieldType::I64),
+        "real" | "double precision" | "numeric" => Ok(FieldType::F64),
+        "text" | "character varying" | "character" => Ok(FieldType::Text),
+        "bytea" => Ok(FieldType::Bytes),
+        other => Err(PgError::SchemaDrift(format!(
+            "unsupported PostgreSQL catalog type `{other}`"
+        ))),
+    }
+}
+
+fn map_io_timeout(e: std::io::Error) -> PgError {
+    if matches!(
+        e.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    ) {
+        PgError::Timeout(e.to_string())
+    } else {
+        PgError::Io(e.to_string())
+    }
+}
+
+struct PoolInner {
+    idle: Vec<PgClient<Box<dyn PgReadWrite>>>,
+    total_live: usize,
+}
+
+/// Bounded PostgreSQL connection pool with health checks, dirty-tx rollback, and dead-conn eviction.
+pub struct PgPool {
+    cfg: PgConnectConfig,
+    max_size: usize,
+    state: Arc<(Mutex<PoolInner>, Condvar)>,
+}
+
+impl PgPool {
+    /// Creates a bounded connection pool capped at `max_size` live connections.
+    pub fn new(cfg: PgConnectConfig, max_size: usize) -> Result<Self, PgError> {
+        if max_size == 0 {
+            return Err(PgError::Protocol("PgPool max_size must be >= 1".into()));
+        }
+        Ok(Self {
+            cfg,
+            max_size,
+            state: Arc::new((
+                Mutex::new(PoolInner {
+                    idle: Vec::new(),
+                    total_live: 0,
+                }),
+                Condvar::new(),
+            )),
+        })
+    }
+
+    /// Acquires a healthy connection before `timeout`, rolling back/replacing stale ones.
+    pub fn acquire(
+        &self,
+        timeout: Duration,
+        tls: Option<&dyn PgTlsConnector>,
+    ) -> Result<PgPooledConn<'_>, PgError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let (maybe_conn, should_create) = {
+                let (mu, cv) = &*self.state;
+                let mut guard = mu
+                    .lock()
+                    .map_err(|_| PgError::Protocol("pool mutex poisoned".into()))?;
+                if let Some(c) = guard.idle.pop() {
+                    (Some(c), false)
+                } else if guard.total_live < self.max_size {
+                    guard.total_live += 1;
+                    (None, true)
+                } else {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(PgError::Timeout("connection pool checkout timed out".into()));
+                    }
+                    let _ = cv.wait_timeout(guard, deadline - now);
+                    continue;
+                }
+            };
+            if let Some(mut conn) = maybe_conn {
+                if !conn.is_broken() && conn.execute_params("SELECT 1", &[]).is_ok() {
+                    return Ok(PgPooledConn {
+                        pool: self,
+                        conn: Some(conn),
+                    });
+                }
+                // Evict dead connection and decrement live count before retrying.
+                conn.close();
+                self.decrement_live();
+                continue;
+            }
+            if should_create {
+                match PgClient::connect_with_retry(&self.cfg, tls) {
+                    Ok(conn) => {
+                        return Ok(PgPooledConn {
+                            pool: self,
+                            conn: Some(conn),
+                        });
+                    }
+                    Err(e) => {
+                        self.decrement_live();
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns `(idle_count, total_live_count)` for observability and leak checks.
+    pub fn counts(&self) -> (usize, usize) {
+        let (mu, _) = &*self.state;
+        let guard = mu.lock().unwrap_or_else(|p| p.into_inner());
+        (guard.idle.len(), guard.total_live)
+    }
+
+    fn decrement_live(&self) {
+        let (mu, cv) = &*self.state;
+        let mut guard = mu.lock().unwrap_or_else(|p| p.into_inner());
+        guard.total_live = guard.total_live.saturating_sub(1);
+        cv.notify_one();
+    }
+
+    fn return_conn(&self, mut conn: PgClient<Box<dyn PgReadWrite>>) {
+        if !conn.is_broken() && conn.ready_state() != b'I' && conn.rollback().is_err() {
+            conn.broken = true;
+        }
+        if conn.is_broken() || conn.ready_state() != b'I' {
+            conn.close();
+            self.decrement_live();
+            return;
+        }
+        let (mu, cv) = &*self.state;
+        let mut guard = mu.lock().unwrap_or_else(|p| p.into_inner());
+        guard.idle.push(conn);
+        cv.notify_one();
+    }
+}
+
+impl Drop for PgPool {
+    fn drop(&mut self) {
+        let (mu, _) = &*self.state;
+        let idle = {
+            let mut guard = mu.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut guard.idle)
+        };
+        for conn in idle {
+            conn.close();
+        }
+    }
+}
+
+/// Pooled PostgreSQL connection guard returned by [`PgPool::acquire`].
+pub struct PgPooledConn<'a> {
+    pool: &'a PgPool,
+    conn: Option<PgClient<Box<dyn PgReadWrite>>>,
+}
+
+impl std::ops::Deref for PgPooledConn<'_> {
+    type Target = PgClient<Box<dyn PgReadWrite>>;
+    fn deref(&self) -> &Self::Target {
+        self.conn.as_ref().expect("live pooled connection")
+    }
+}
+
+impl std::ops::DerefMut for PgPooledConn<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.conn.as_mut().expect("live pooled connection")
+    }
+}
+
+impl Drop for PgPooledConn<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            self.pool.return_conn(conn);
+        }
     }
 }
 

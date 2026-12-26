@@ -1,22 +1,30 @@
 //! Crash-safe `stored` WAL/CoW engine, schema evolution, `comptime` SQL checker,
-//! and pure safe-Rust PostgreSQL wire v3 client (T20 Phase A).
+//! independent on-disk inspector, strict JSON canonicalizer, and optional
+//! feature-gated (`pg`) pure safe-Rust PostgreSQL wire v3 client.
 
 #![forbid(unsafe_code)]
 
 pub mod crc;
+pub mod inspect;
+pub mod json_canon;
 pub mod migrate;
+#[cfg(feature = "pg")]
 pub mod pg_wire;
 pub mod sql_check;
 pub mod store;
 pub mod wal;
 
 pub use crc::crc32c;
+pub use inspect::{inspect_bytes, inspect_dir, InspectedStore};
+pub use json_canon::{canonicalize_json, JsonCanonError};
 pub use migrate::{
     migrate_record, migrate_record_with, plan_migration, FieldType, MigrationError, SchemaField,
     SchemaPlan, SqlValue, StructSchema,
 };
+#[cfg(feature = "pg")]
 pub use pg_wire::{
-    BackendMsg, FrontendMsg, PgClient, PgError, ScramClient, ScramServer,
+    BackendMsg, FrontendMsg, PgClient, PgConnectConfig, PgError, PgParam, PgPool, PgQueryResult,
+    PgTlsConfig, PgTlsConnector, PgTx, PgValue, ScramClient, ScramServer, SslMode,
 };
 pub use sql_check::{
     check_sql, parse_create_table, CheckedQuery, QueryKind, ResultColumn, SqlCheckError,

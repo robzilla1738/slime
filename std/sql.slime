@@ -178,6 +178,49 @@ pub fn is_migration_chain_valid(steps: [MigrationStep]) -> bool {
     true
 }
 
+/// Packed logical resource handle: `u64((generation_u32 << 32) | slot_u32)`, `gen >= 1, slot >= 1`.
+@copy
+pub struct DbHandle {
+    pub raw: u64,
+}
+
+impl DbHandle {
+    @no_alloc
+    pub fn encode(generation: u32, slot: u32) -> Option<DbHandle> {
+        if generation == 0u32 || slot == 0u32 {
+            return .None
+        }
+        Some(DbHandle { raw: (generation.to_u64() << 32u32) | slot.to_u64() })
+    }
+
+    @no_alloc
+    pub fn generation(self) -> u32 {
+        (self.raw >> 32u32).to_u32()
+    }
+
+    @no_alloc
+    pub fn slot(self) -> u32 {
+        (self.raw & 0xffffffffu64).to_u32()
+    }
+
+    @no_alloc
+    pub fn is_valid(self) -> bool {
+        self.generation() >= 1u32 && self.slot() >= 1u32
+    }
+}
+
+/// Returns `true` for canonical `DbError` codes (`contracts/v007_ops.toml`) safe to retry after rollback.
+@no_alloc
+pub fn is_db_error_retryable(code: u32) -> bool {
+    code == 1u32 || code == 2u32 || code == 17u32
+}
+
+/// Returns `true` when commit durability is unknown (`CommitUncertain = 9`); reconcile by durable ID before retry.
+@no_alloc
+pub fn is_db_error_ambiguous(code: u32) -> bool {
+    code == 9u32
+}
+
 test "sql identifier validation rejects injection patterns" {
     validate_ident([111u8, 114u8, 100u8, 101u8, 114u8, 115u8])?
     validate_ident([95u8, 105u8, 100u8, 49u8])?
@@ -230,4 +273,20 @@ test "sql row cursor and migration ordering" {
     assert !can_apply_migration(0u32, s2)
     assert is_migration_chain_valid([s1, s2])
     assert !is_migration_chain_valid([s2, s1])
+}
+
+test "db handle generation packing and error classification" {
+    match DbHandle.encode(0u32, 1u32) {
+        .None => { assert true },
+        Some(_) => { assert false },
+    }
+    match DbHandle.encode(1u32, 0u32) {
+        .None => { assert true },
+        Some(_) => { assert false },
+    }
+    let Some(h) = DbHandle.encode(3u32, 42u32) else { assert false; return }
+    assert h.is_valid() && h.generation() == 3u32 && h.slot() == 42u32
+    assert is_db_error_retryable(1u32) && is_db_error_retryable(17u32)
+    assert !is_db_error_retryable(4u32) && !is_db_error_retryable(9u32)
+    assert is_db_error_ambiguous(9u32) && !is_db_error_ambiguous(8u32)
 }
