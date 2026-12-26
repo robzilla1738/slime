@@ -135,16 +135,38 @@ slime_scope_status_t slime_task_scope_join_all(
     const char **out_trap_msg,
     slime_deadlock_report_t *out_deadlock);
 
-/* Bounded MPMC channel (stores fixed-size scalar/struct items). */
+/* Bounded & zero-capacity rendezvous MPMC channel (stores fixed-size items). */
+typedef struct slime_chan_stats_t {
+    size_t len;
+    size_t cap;
+    bool closed;
+    size_t send_waiters;
+    size_t recv_waiters;
+    size_t peak_len;
+    size_t peak_send_waiters;
+    size_t peak_recv_waiters;
+    uint64_t sent_total;
+    uint64_t recv_total;
+    uint64_t rejected_full_total;
+    uint64_t rejected_closed_total;
+} slime_chan_stats_t;
+
+uint64_t slime_monotonic_now_ns(void);
+void slime_task_pool_fire_expired_timers(slime_task_pool_t *pool, uint64_t now_ns);
+
 slime_chan_t *slime_chan_create(
     slime_task_pool_t *pool,
     size_t capacity,
     size_t elem_size,
     const char *label);
+slime_chan_t *slime_chan_create_rendezvous(
+    slime_task_pool_t *pool,
+    size_t elem_size,
+    const char *label);
 void slime_chan_destroy(slime_chan_t *chan);
 /* Returns 1 = sent, 0 = parked (check slime_chan_take_send_result on wake), -1 = closed. */
 int slime_chan_poll_send(slime_chan_t *chan, slime_task_id_t task_id, const void *item);
-/* Returns 1 = send completed, 0 = still parked, -1 = closed. */
+/* Returns 1 = send completed, 0 = still parked, -1 = closed, -2 = timed out, -3 = cancelled. */
 int slime_chan_take_send_result(slime_chan_t *chan, slime_task_id_t task_id);
 /* Returns 1 = received, 0 = parked, -1 = closed. */
 int slime_chan_poll_recv(slime_chan_t *chan, slime_task_id_t task_id, void *out_item);
@@ -152,6 +174,38 @@ int slime_chan_poll_recv(slime_chan_t *chan, slime_task_id_t task_id, void *out_
  * Return 1 = ok, 0 = full/empty, -1 = closed. */
 int slime_chan_try_send(slime_chan_t *chan, const void *item);
 int slime_chan_try_recv(slime_chan_t *chan, void *out_item);
+/* v0.0.7 atomic state & ownership-preserving channel operations. */
+/* Returns 1 = Item (copied to out_item), 0 = Empty, -1 = Closed (after drain). */
+int slime_chan_recv_state(slime_chan_t *chan, void *out_item);
+/* Returns 1 = Ok, 0 = Full (copied to out_rejected), -1 = Closed (copied to out_rejected). */
+int slime_chan_try_send_owned(slime_chan_t *chan, const void *item, void *out_rejected);
+/* Returns 1 = Ok, 0 = Pending (parked), -1 = Closed, -2 = TimedOut, -3 = Cancelled.
+ * Copies unaccepted `item` to `out_rejected` when returning < 0. */
+int slime_chan_poll_send_wait(
+    slime_chan_t *chan,
+    slime_task_id_t task_id,
+    const void *item,
+    bool has_deadline,
+    uint64_t deadline_ns,
+    uint64_t now_ns,
+    bool cancelled,
+    void *out_rejected);
+int slime_chan_take_send_wait_result(slime_chan_t *chan, slime_task_id_t task_id, void *out_rejected);
+/* Returns 1 = Item (copied to out_item), 0 = Pending (parked), -1 = Closed, -2 = TimedOut, -3 = Cancelled. */
+int slime_chan_poll_recv_wait(
+    slime_chan_t *chan,
+    slime_task_id_t task_id,
+    bool has_deadline,
+    uint64_t deadline_ns,
+    uint64_t now_ns,
+    bool cancelled,
+    void *out_item);
+/* Returns true if an unaccepted payload was removed and copied to out_rejected. */
+bool slime_chan_cancel_send_waiter(slime_chan_t *chan, slime_task_id_t task_id, void *out_rejected);
+/* Returns true if a rendezvous handoff had already committed and was copied to out_item. */
+bool slime_chan_cancel_recv_waiter(slime_chan_t *chan, slime_task_id_t task_id, void *out_item);
+size_t slime_chan_expire_waiters(slime_chan_t *chan, uint64_t now_ns);
+void slime_chan_get_stats(slime_chan_t *chan, slime_chan_stats_t *out_stats);
 size_t slime_chan_waiter_count(slime_chan_t *chan);
 void slime_chan_close(slime_chan_t *chan, slime_task_id_t by_task);
 
