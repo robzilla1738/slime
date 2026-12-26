@@ -28,6 +28,7 @@ Safari 26, Firefox 141 and newer). It works from the disk, without a server.
 | Open the wings on a straight | Shift | X |
 | Gears, with automatic gears off | E, Q | bumpers |
 | Camera, look back | C, B | Y, press the right stick |
+| Hide the display | H | |
 | Back to the track | R | |
 | Driving line, pause, fullscreen | L, Escape, F | Start |
 

@@ -630,7 +630,7 @@ fn scene(mut g: Game, mut w: [u32], mut d: [u32], dt: f32, sim: f32) {
     show_close(mut g.v, mut w)
     let mut glow = [vec4(0.0, 0.0, 0.0, 0.0); 8]
     let mut tint = [vec4(0.0, 0.0, 0.0, 0.0); 8]
-    let hint = if g.screen == S_DRIVE && g.o.line > 0u32 && !g.q.r[min(g.q.me, 19u32)].done { 1.0 } else { 0.0 }
+    let hint = if g.screen == S_DRIVE && g.o.line > 0u32 && !g.tv && !g.q.r[min(g.q.me, 19u32)].done { 1.0 } else { 0.0 }
     let mut n = fx_send(mut g.f, mut w, mut d, g.c.eye, g.w.t, g.q, hint, glow[..], tint[..], 0u32)
     n.rain = if g.rain { 9000u32 } else { 0u32 }
     g.r.time = g.t

@@ -253,20 +253,70 @@ fn cockpit(mut c: Clay) {
     c.paint(PLAIN, vec3(0.10, 0.10, 0.12))
     c.knobs(0.9, 0.0, 0.0)
     c.egg(vec3(0.0, 0.56, -0.02), vec3(0.205, 0.13, 0.14), 0.0, TAU, 0.0 - HALF_PI, HALF_PI, 9u32)
-    c.tube([vec3(0.17, 0.60, 0.02), vec3(0.20, 0.52, 0.22), vec3(0.11, 0.60, 0.42)], 3u32, 3u32, 0.045, 0.045, 9u32)
-    c.tube([vec3(-0.17, 0.60, 0.02), vec3(-0.20, 0.52, 0.22), vec3(-0.11, 0.60, 0.42)], 3u32, 3u32, 0.045, 0.045, 9u32)
     c.paint(HELMET, vec3(1.0, 1.0, 1.0))
     c.egg(vec3(0.0, 0.775, 0.02), vec3(0.118, 0.128, 0.142), 0.0, TAU, 0.0 - HALF_PI, HALF_PI, 14u32)
     c.paint(GLASS, vec3(1.0, 1.0, 1.0))
     c.egg(vec3(0.0, 0.775, 0.024), vec3(0.120, 0.129, 0.143), -1.15, 1.15, -0.10, 0.38, 10u32)
-    // Steering wheel with its screen.
-    c.paint(PLAIN, vec3(0.03, 0.03, 0.03))
-    c.knobs(0.6, 0.0, 0.0)
-    c.slab(vec3(-0.085, 0.565, 0.435), vec3(0.085, 0.665, 0.455), true)
-    c.tube([vec3(-0.135, 0.665, 0.44), vec3(-0.150, 0.610, 0.44), vec3(-0.120, 0.555, 0.44)], 3u32, 3u32, 0.016, 0.016, 8u32)
-    c.tube([vec3(0.135, 0.665, 0.44), vec3(0.150, 0.610, 0.44), vec3(0.120, 0.555, 0.44)], 3u32, 3u32, 0.016, 0.016, 8u32)
+    wheel(mut c)
+    for e in 0u32..2u32 { c.s.flip = e == 1u32; hand(mut c) }
+    c.s = stand_id()
     c.paint(DASH, vec3(1.0, 1.0, 1.0))
-    c.quad_uv(vec3(-0.054, 0.600, 0.434), vec3(-0.054, 0.660, 0.434), vec3(0.054, 0.660, 0.434), vec3(0.054, 0.600, 0.434), 0.0, 0.0, 1.8, 1.0)
+    c.quad_uv(vec3(-0.050, 0.603, 0.4325), vec3(-0.050, 0.6585, 0.4325), vec3(0.050, 0.6585, 0.4325), vec3(0.050, 0.603, 0.4325), 0.0, 0.0, 1.8, 1.0)
+}
+/// The steering wheel: a carbon plate, two grips, knobs in every colour. What
+/// lies between z 0.26 and 0.5 here is turned with the steering by the shader.
+@no_alloc
+fn wheel(mut c: Clay) {
+    c.paint(CARBON, vec3(1.0, 1.0, 1.0))
+    c.slab(vec3(-0.088, 0.590, 0.436), vec3(0.088, 0.672, 0.456), true)
+    c.slab(vec3(-0.066, 0.556, 0.436), vec3(0.066, 0.592, 0.456), true)
+    c.tube([vec3(-0.084, 0.676, 0.446), vec3(0.0, 0.684, 0.446), vec3(0.084, 0.676, 0.446)], 3u32, 4u32, 0.010, 0.010, 10u32)
+    c.tube([vec3(-0.066, 0.552, 0.446), vec3(0.0, 0.545, 0.446), vec3(0.066, 0.552, 0.446)], 3u32, 4u32, 0.010, 0.010, 10u32)
+    c.rod(vec3(0.0, 0.612, 0.455), vec3(0.0, 0.600, 0.495), 0.026, 14u32)
+    c.paint(PLAIN, vec3(0.012, 0.012, 0.013))
+    c.knobs(0.9, 0.0, 0.0)
+    for e in 0u32..2u32 {
+        let x = if e == 0u32 { -1.0 } else { 1.0 }
+        c.tube([vec3(x * 0.082, 0.672, 0.446), vec3(x * 0.124, 0.672, 0.444), vec3(x * 0.143, 0.630, 0.440), vec3(x * 0.138, 0.582, 0.440), vec3(x * 0.108, 0.556, 0.444), vec3(x * 0.066, 0.560, 0.446)], 6u32, 4u32, 0.0145, 0.0165, 12u32)
+    }
+    // Buttons beside the screen and three dials under it.
+    let tint = [vec3(0.70, 0.02, 0.02), vec3(0.02, 0.42, 0.06), vec3(0.75, 0.50, 0.02), vec3(0.03, 0.15, 0.70), vec3(0.75, 0.20, 0.45), vec3(0.75, 0.75, 0.72), vec3(0.02, 0.45, 0.55), vec3(0.75, 0.26, 0.02)]
+    for i in 0u32..8u32 {
+        let x = if i < 4u32 { -0.069 } else { 0.069 }
+        let y = 0.656 - (i % 4u32).to_f32() * 0.0165
+        c.paint(PLAIN, vec3(0.05, 0.05, 0.052))
+        c.knobs(0.4, 0.6, 0.0)
+        c.egg(vec3(x, y, 0.4355), vec3(0.0078, 0.0078, 0.004), HALF_PI, HALF_PI * 3.0, 0.0 - HALF_PI, HALF_PI, 7u32)
+        c.paint(PLAIN, tint[i])
+        c.knobs(0.35, 0.0, 0.0)
+        c.egg(vec3(x, y, 0.4330), vec3(0.0055, 0.0055, 0.004), HALF_PI, HALF_PI * 3.0, 0.0 - HALF_PI, HALF_PI, 7u32)
+    }
+    for i in 0u32..3u32 {
+        let x = (i.to_f32() - 1.0) * 0.040
+        c.paint(PLAIN, vec3(0.03, 0.03, 0.032))
+        c.knobs(0.5, 0.0, 0.0)
+        c.egg(vec3(x, 0.575, 0.4345), vec3(0.0135, 0.0135, 0.007), HALF_PI, HALF_PI * 3.0, 0.0 - HALF_PI, HALF_PI, 9u32)
+        c.paint(PLAIN, tint[(i * 2u32 + 1u32) % 8u32])
+        c.slab(vec3(x - 0.0016, 0.575, 0.4262), vec3(x + 0.0016, 0.5865, 0.4300), true)
+    }
+}
+/// The right arm: sleeve, cuff, glove, and fingers around the grip.
+@no_alloc
+fn hand(mut c: Clay) {
+    c.paint(PAINT, vec3(1.0, 1.0, 1.0))
+    c.knobs(7.0 / 255.0, 0.0, 0.0)
+    c.tube([vec3(0.166, 0.600, -0.02), vec3(0.172, 0.535, 0.08), vec3(0.170, 0.515, 0.18), vec3(0.166, 0.548, 0.29), vec3(0.160, 0.585, 0.365)], 5u32, 5u32, 0.036, 0.039, 18u32)
+    c.knobs(6.0 / 255.0, 0.0, 0.0)
+    c.tube([vec3(0.162, 0.573, 0.340), vec3(0.158, 0.594, 0.382), vec3(0.158, 0.603, 0.402)], 3u32, 3u32, 0.034, 0.039, 18u32)
+    c.egg(vec3(0.157, 0.610, 0.410), vec3(0.025, 0.043, 0.036), 0.0, TAU, 0.0 - HALF_PI, HALF_PI, 12u32)
+    for i in 0u32..4u32 {
+        let y = 0.640 - i.to_f32() * 0.0185
+        let x = 0.146 - (if i == 0u32 { 0.004 } else if i == 3u32 { 0.003 } else { 0.0 })
+        c.tube([vec3(x + 0.010, y, 0.414), vec3(x + 0.019, y + 0.001, 0.438), vec3(x + 0.004, y + 0.001, 0.4625), vec3(x - 0.018, y, 0.458)], 4u32, 3u32, 0.0088, 0.0092, 9u32)
+    }
+    // The thumb lies on the front of the wheel.
+    c.tube([vec3(0.156, 0.626, 0.408), vec3(0.136, 0.645, 0.418), vec3(0.112, 0.654, 0.426)], 3u32, 4u32, 0.0095, 0.0100, 9u32)
+    c.egg(vec3(0.111, 0.6545, 0.426), vec3(0.0100, 0.0095, 0.0095), 0.0, TAU, 0.0 - HALF_PI, HALF_PI, 6u32)
 }
 @no_alloc
 fn details(mut c: Clay) {

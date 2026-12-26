@@ -442,7 +442,7 @@ pub fn plant_parks(p: Plan, t: Track, l: Land, mut y: Yard, most: u32) {
         if water(t.city, x, z) > -5.0 || is_kept(l, x, z, -2.0) { continue }
         if p.used[net(p, x, z)] > 0u8 || p.used[net(p, x + 3.0, z)] > 0u8 || p.used[net(p, x - 3.0, z)] > 0u8 || p.used[net(p, x, z + 3.0)] > 0u8 || p.used[net(p, x, z - 3.0)] > 0u8 { continue }
         let r = g.next()
-        let form = match t.city { 0u32 => if r < 0.4 { PALM } else { BROAD }, 1u32 => if r < 0.8 { BROAD } else { MAPLE }, 2u32 => if r < 0.45 { CYPRESS } else if r < 0.7 { PINE } else { BROAD }, 3u32 => if r < 0.3 { PALM } else if r < 0.7 { PINE } else { CYPRESS }, _ => if r < 0.75 { MAPLE } else { BROAD } }
+        let form = match t.city { 0u32 => if r < 0.4 { PALM } else { BROAD }, 1u32 => if r < 0.8 { BROAD } else { MAPLE }, 2u32 => if r < 0.45 { CYPRESS } else if r < 0.7 { PINE } else { BROAD }, 3u32 => if r < 0.3 { PALM } else if r < 0.7 { PINE } else { CYPRESS }, _ => if r < (if far > 260.0 { 0.12 } else { 0.70 }) { MAPLE } else if r < 0.80 { PINE } else { BROAD } }
         put(mut y, form, vec3(x, ground(l, x, z) - 0.1, z), g.range(0.8, 1.45), g.next() * TAU, leaf_tint(t.city, form, mut g))
     }
 }

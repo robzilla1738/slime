@@ -50,10 +50,20 @@ pub fn v_leaf(@location(0) p: vec3, @location(1) e: vec2, @location(2) uv: vec2,
 pub fn v_car(@location(0) p: vec3, @location(1) e: vec2, @location(2) uv: vec2, @location(3) c: vec4, @location(4) m: vec4,
     @builtin(instance_index) k: u32, @binding(0, 0) @uniform frame: Frame, @binding(3, 0) @storage(read) insts: [Inst]) -> CarV {
     let i = insts[k]
-    let w = place(i, p)
+    // The steering wheel and the hands on it turn; the arms follow.
+    let cloth = m.x * 255.0 > 20.5 || m.y * 255.0 > 5.5
+    let k2 = if cloth && abs(p.x) < 0.215 && p.y > 0.49 && p.y < 0.72 && p.z < 0.50 { s01((p.z - 0.26) * 8.0) } else { 0.0 }
+    let an = (floor(i.c2.w * 0.0625) * 0.00195503 - 1.0) * 1.4 * k2
+    let ca = cos(an)
+    let sa = sin(an)
+    let y = p.y - 0.612
+    let q = if k2 > 0.0 { vec3(p.x * ca + y * sa, 0.612 + y * ca - p.x * sa, p.z) } else { p }
+    let n0 = unoct(e)
+    let n = if k2 > 0.0 { vec3(n0.x * ca + n0.y * sa, n0.y * ca - n0.x * sa, n0.z) } else { n0 }
+    let w = place(i, q)
     let a = frame.now * vec4(w, 1.0)
-    let b = frame.was * vec4(placed(i, p), 1.0)
-    CarV { clip: frame.vp * vec4(w, 1.0), w: w, n: turned(i, unoct(e)), uv: uv, c: c, m: m, now: a.xyw, was: b.xyw, l: p, ln: unoct(e), c0: i.c0, c1: i.c1, c2: i.c2 }
+    let b = frame.was * vec4(placed(i, q), 1.0)
+    CarV { clip: frame.vp * vec4(w, 1.0), w: w, n: turned(i, n), uv: uv, c: c, m: m, now: a.xyw, was: b.xyw, l: p, ln: unoct(e), c0: i.c0, c1: i.c1, c2: i.c2 }
 }
 @gpu(vertex)
 pub fn v_shadow(@location(0) p: vec3, @builtin(instance_index) k: u32, @binding(0, 0) @uniform frame: Frame, @binding(3, 0) @storage(read) insts: [Inst]) -> @builtin(position) vec4 {
@@ -354,23 +364,29 @@ pub fn f_world(i: Vary, @binding(0, 0) @uniform frame: Frame,
         tall = if tile { cos(b.x * 6.283) * 0.03 } else { b.y * 0.012 }
         steps = sharp
     } else if id < 7.5 {
-        // A stand full of people: heads and shoulders in rows, arms up now and then.
+        // A stand full of people: shoulders and heads in rows, arms up now and
+        // then, and gaps between them through which the row behind shows.
         let q = i.uv * vec2(1.9, 1.15)
         let cell = floor(q)
         let r = hash22(cell)
+        let r2 = hash22(cell + vec2(31.0, 7.0))
         let e = max(px.x * 1.9, px.y * 1.15)
         let wave = sin(frame.cam.w * (3.0 + r.x * 3.0) + r.y * 40.0)
-        let p = (fract(q) - vec2(0.5 + (r.x - 0.5) * 0.25, 0.0)) / vec2(1.0, 1.0 + 0.10 * wave * step(0.55, r.y))
-        let head = past(0.13 - (p * vec2(1.0, 0.9) - vec2(0.0, 0.64)).len(), e)
-        let body = past(0.33 - abs(p.x) - max(p.y - 0.36, 0.0) * 1.6, e) * past(0.52 - p.y, e)
-        let arm = past(0.05 - abs(abs(p.x) - 0.30 - 0.05 * wave), e) * past(0.95 - p.y, e) * past(p.y - 0.36, e) * step(0.82, r.y)
-        let here = step(0.12, hash(cell + vec2(9.0)))
-        let mut shirt = cos(vec3(0.0, 2.1, 4.2) + vec3(r.x * 6.283)) * 0.40 + vec3(0.5)
-        if r.y < 0.4 { shirt = i.c.xyz * 1.4 } else if r.y < 0.55 { shirt = vec3(0.75) }
-        let skin = mix(vec3(0.55, 0.35, 0.25), vec3(0.22, 0.13, 0.09), hash(cell + vec2(3.0)))
+        let p = fract(q) - vec2(0.5 + (r.x - 0.5) * 0.22, 0.10 * (r2.x - 0.5) + 0.05 * wave * step(0.6, r.y))
+        let head = past(0.105 - ((p - vec2(0.0, 0.775)) * vec2(0.68, 1.0)).len(), e)
+        let body = past(0.36 - abs(p.x) - sq(max(p.y - 0.42, 0.0)) * 5.0, e) * past(0.67 - p.y, e)
+        let arm = past(0.055 - abs(abs(p.x) - 0.33 - 0.04 * wave), e) * past(0.97 - p.y, e) * past(p.y - 0.40, e) * step(0.84, r.y)
+        let here = step(0.10, r2.y)
+        let mut shirt = (cos(vec3(0.0, 2.1, 4.2) + vec3(r.x * 6.283)) * 0.26 + vec3(0.36)) * (0.35 + 1.1 * r2.x)
+        if r.y < 0.34 { shirt = i.c.xyz * 1.4 } else if r.y < 0.50 { shirt = vec3(0.68) } else if r.y < 0.64 { shirt = vec3(0.035, 0.04, 0.055) }
+        let skin = mix(vec3(0.52, 0.33, 0.24), vec3(0.16, 0.09, 0.06), sq(hash(cell + vec2(3.0))))
+        let hair = mix(vec3(0.02, 0.016, 0.013), if r2.y > 0.8 { shirt } else { vec3(0.20, 0.12, 0.05) }, step(0.55, r2.y))
         let fade = s01(1.8 - e * 3.5)
-        let solid = mix(shirt * 0.62 + skin * 0.1, mix(mix(vec3(0.03), shirt * (0.75 + 0.25 * p.y), body), skin, max(head, arm)), fade)
-        s.alb = mix(vec3(0.05), solid * 0.75, here)
+        if fade > 0.5 && max(max(body, head), arm) * here < 0.5 && !(here < 0.5 && p.y < 0.50) { discard() }
+        let cloth = shirt * (0.55 + 0.5 * p.y) * (1.0 - 0.4 * stripe(abs(p.x) - 0.25, 0.012, e) * past(0.52 - p.y, e))
+        let face = mix(skin, hair, past(p.y - 0.80 + 0.10 * abs(p.x), e))
+        let one = mix(mix(cloth, skin, arm), face, head)
+        s.alb = mix(i.c.xyz * 0.6, mix(shirt * 0.62 + skin * 0.1, one, fade) * 0.85, here)
         s.rough = 0.9
     } else if id < 8.5 {
         // A board with a name on it. uv.x metres, uv.y 0..1; p the name, q how
@@ -743,13 +759,21 @@ pub fn f_car(i: CarV, @builtin(front_facing) front: bool, @binding(0, 0) @unifor
         let part = floor(i.m.y * 255.0 + 0.5)
         if part > 0.5 && part < 1.5 { c = i.c1.xyz }
         if part > 1.5 && part < 2.5 { c = i.c2.xyz }
-        if part > 4.5 { c = mix(vec3(0.016), i.c2.xyz, past(i.ln.y - 0.90, 0.03)) }
+        if part > 6.5 { c = i.c0.xyz * 0.5 + vec3(0.012) }
+        else if part > 5.5 { c = i.c2.xyz * 0.55 + vec3(0.03) }
+        else if part > 4.5 { c = mix(vec3(0.016), i.c2.xyz, past(i.ln.y - 0.90, 0.03)) }
         else if part > 3.5 { c = i.c0.xyz * 0.9 }
         else if part > 2.5 {
             // Wing plates: dark below, the second colour above a slanted edge.
             let a = if i.l.z < 0.0 { i.l.y - 0.66 + (i.l.z + 2.05) * 0.55 } else { 2.40 - i.l.z + (i.l.y - 0.14) * 1.2 }
             c = mix(i.c0.xyz * 0.8, i.c1.xyz * 0.9, past(a, e))
             c = mix(c, i.c2.xyz, stripe(a + 0.030, 0.007, e))
+        }
+        // The top of the chassis before the driver's eyes is matt black.
+        let mut glare = 0.0
+        if part < 0.5 && i.ln.y > 0.3 {
+            glare = past(0.150 - (i.l.z - 0.62) * 0.045 - abs(i.l.x), e) * past(i.l.z - 0.55, e) * past(1.36 - i.l.z, e)
+            c = mix(c, vec3(0.012), glare)
         }
         // Names and numbers, thrown on from the side or from above.
         let from_top = abs(i.ln.y) > 0.72
@@ -797,8 +821,11 @@ pub fn f_car(i: CarV, @builtin(front_facing) front: bool, @binding(0, 0) @unifor
         s.alb = c * (0.92 + 0.16 * flake.y)
         s.metal = 0.12
         s.rough = 0.42
-        s.coat = 0.72
+        s.coat = mix(0.72, 0.10, glare)
         s.n = (n + (vec3(flake.w, flake.x, flake.y) - vec3(0.5)) * 0.010).normalize()
+        // Overalls and gloves (parts 6 and 7), and the bare inside of the tub.
+        if part > 5.5 { s.rough = 0.96; s.coat = 0.0; s.metal = 0.0; s.f0 = 0.02 }
+        if !front { s.alb = vec3(0.030); s.rough = 0.85; s.coat = 0.0; s.metal = 0.0 }
         // Dust and rubber picked up low down.
         s.alb = mix(s.alb, vec3(0.06, 0.055, 0.05), 0.35 * ramp(0.30, 0.05, i.l.y) * nz.x)
     } else if id < 21.5 {
@@ -867,7 +894,7 @@ pub fn f_car(i: CarV, @builtin(front_facing) front: bool, @binding(0, 0) @unifor
     } else if id > 28.5 {
         // The screen on the steering wheel: revs, speed, gear.
         let q = i.uv
-        let revs = floor(i.c2.w + 0.02)
+        let revs = floor(i.c2.w + 0.02) - 16.0 * floor((i.c2.w + 0.02) * 0.0625)
         let gear = floor(told / 40000.0)
         let kmh = floor((told - gear * 40000.0) * 0.01)
         let mut on = vec3(0.004, 0.006, 0.009)

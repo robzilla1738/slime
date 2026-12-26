@@ -10,3 +10,4 @@ gp_mesh = { path = "../mesh" }
 gp_track = { path = "../track" }
 gp_land = { path = "../land" }
 gp_render = { path = "../render" }
+gp_teams = { path = "../teams" }
