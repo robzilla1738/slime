@@ -9,8 +9,8 @@ use slime_hir::{
     LocalId as HirLocal, Resolution,
 };
 use slime_mir::{
-    BinOp, ConstValue, FuncId, Function, LocalId, MirIntrinsic, Operand, Place, Rvalue,
-    Span as MirSpan, Statement, Terminator, Type,
+    AggregateKind, BinOp, ConstValue, FieldDef, FuncId, Function, LocalId, MirIntrinsic, Operand,
+    Place, Rvalue, Span as MirSpan, Statement, StructDef, StructId, Terminator, Type,
 };
 
 use super::{
@@ -266,38 +266,39 @@ impl<'a> MirLowerCtx<'a> {
                 };
                 let elem_ty = self.lower_checked_ty(elem_chk);
                 let ref_ty = Type::Ref { mutable: true, inner: Box::new(elem_ty.clone()) };
-                let cb_name = format!("__lock_cb_{}", self.synth_counter);
-                self.synth_counter += 1;
-                let mut cb = Function::new(cb_name, Type::I64, span);
-                let p_ml = cb.add_param("val", ref_ty, true, span);
-                let _extra = cb.add_param("extra", Type::U64, false, span);
-                let entry = cb.add_block();
-                cb.entry_block = entry;
-                let mut cbc = BodyCtx::empty(cb, entry);
-                cbc.is_ref_param.insert(p_ml, true);
                 let mut bound = Vec::new();
                 if let Some((_, pat, _)) = params.first() {
                     if let HirPatternKind::Binding { local, .. } = &pat.kind {
                         bound.push(*local);
-                        cbc.locals.insert(*local, p_ml);
                     }
                 }
                 let mut free = Vec::new();
                 collect_free_locals_expr(body, &bound, &mut free);
-                for hl in free {
-                    if bc.locals.contains_key(&hl) {
-                        let name = self.hir.local(hl).map_or("?", |l| l.name.as_str());
-                        self.diagnostics.push(
-                            slime_diagnostics::Diagnostic::error(format!(
-                                "`Lock.with` closure cannot capture outer local `{name}`"
-                            ))
-                            .with_code("E0323")
-                            .with_primary(
-                                slime_diagnostics::Span::new(slime_diagnostics::FileId(span.file), span.start, span.end),
-                                "pass values through the locked state or compute outside `with`",
-                            ),
-                        );
+                let cap_hls = dedup_outer_locals(bc, free);
+                let (env, extra_op) = if cap_hls.is_empty() {
+                    (None, Operand::Const(ConstValue::U64(0)))
+                } else {
+                    let Some(env) = self.pack_locals_env(bc, &cap_hls, Vec::new(), false, span) else {
                         return Some(Operand::Const(ConstValue::I64(0)));
+                    };
+                    let op = env.ctx_u64.clone();
+                    (Some(env), op)
+                };
+                let cb_name = format!("__lock_cb_{}", self.synth_counter);
+                self.synth_counter += 1;
+                let mut cb = Function::new(cb_name, Type::I64, span);
+                let p_ml = cb.add_param("val", ref_ty, true, span);
+                let extra_ml = cb.add_param("extra", Type::U64, false, span);
+                let entry = cb.add_block();
+                cb.entry_block = entry;
+                let mut cbc = BodyCtx::empty(cb, entry);
+                cbc.is_ref_param.insert(p_ml, true);
+                if let Some(ref e) = env {
+                    let _ = self.unpack_env(&mut cbc, e, extra_ml, span);
+                }
+                if let Some((_, pat, _)) = params.first() {
+                    if let HirPatternKind::Binding { local, .. } = &pat.kind {
+                        cbc.locals.insert(*local, p_ml);
                     }
                 }
                 let ret_v = self.lower_expr_coerced(&mut cbc, body, &Type::I64, span);
@@ -314,7 +315,11 @@ impl<'a> MirLowerCtx<'a> {
                     MirIntrinsic::LockWith { elem_ty, callback: cb_fid },
                     span,
                 );
-                Some(self.call_stub(bc, fid, vec![h, Operand::Const(ConstValue::U64(0))], Type::I64, span))
+                let out = self.call_stub(bc, fid, vec![h, extra_op], Type::I64, span);
+                if let Some(e) = env {
+                    self.drop_env(bc, &e, span);
+                }
+                Some(out)
             }
             _ => None,
         }
@@ -358,45 +363,27 @@ impl<'a> MirLowerCtx<'a> {
             return Operand::Const(ConstValue::Unit);
         }
 
-        // Collect every distinct outer local captured across tasks. `TaskScopeRun` carries a single
-        // portable `ctx: u64` handle across VM, Cranelift, native, and wasm32; reject extra or
-        // non-`u64` captures explicitly with `E0323` instead of dropping them.
-        let mut captured: Vec<HirLocal> = Vec::new();
+        // Collect all distinct outer locals captured across tasks. Keep the 0-alloc fast path for
+        // 0 captures or 1 direct `u64` handle; pack arbitrary multi-local / borrowed-view captures
+        // (`str`, `[T]`, `Shared<T>`, `Atomic*`, `Chan`, `Lock`, scalars, structs) into `Shared<Env>`.
+        let mut free_all: Vec<HirLocal> = Vec::new();
         for b in &spawn_bodies {
-            let mut free = Vec::new();
-            collect_free_locals_expr(b, &[], &mut free);
-            for hl in free {
-                if bc.locals.contains_key(&hl) && !captured.contains(&hl) {
-                    captured.push(hl);
-                }
-            }
+            collect_free_locals_expr(b, &[], &mut free_all);
         }
-        let shared_hl: Option<HirLocal> = match captured.as_slice() {
-            [] => None,
-            [only] if bc.func.locals[bc.locals[only].index()].ty == Type::U64 => Some(*only),
+        let captured = dedup_outer_locals(bc, free_all);
+        let (single_u64, env, ctx_op) = match captured.as_slice() {
+            [] => (None, None, Operand::Const(ConstValue::U64(0))),
+            [only] if bc.func.locals[bc.locals[only].index()].ty == Type::U64 => {
+                (Some(*only), None, Operand::copy_local(bc.locals[only]))
+            }
             _ => {
-                let names: Vec<&str> = captured
-                    .iter()
-                    .map(|hl| self.hir.local(*hl).map_or("?", |l| l.name.as_str()))
-                    .collect();
-                self.diagnostics.push(
-                    slime_diagnostics::Diagnostic::error(format!(
-                        "`tasks` scope captures unsupported locals ({}); at most one shared `u64` handle is supported",
-                        names.join(", ")
-                    ))
-                    .with_code("E0323")
-                    .with_primary(
-                        slime_diagnostics::Span::new(slime_diagnostics::FileId(span.file), span.start, span.end),
-                        "combine shared state into one `AtomicU64`/`AtomicBool`/`Chan`/`Lock`",
-                    ),
-                );
-                return Operand::Const(ConstValue::Unit);
+                let Some(env) = self.pack_locals_env(bc, &captured, Vec::new(), true, span) else {
+                    return Operand::Const(ConstValue::Unit);
+                };
+                let op = env.ctx_u64.clone();
+                (None, Some(env), op)
             }
         };
-        let ctx_op = shared_hl
-            .and_then(|hl| bc.locals.get(&hl).copied())
-            .map(Operand::copy_local)
-            .unwrap_or(Operand::Const(ConstValue::U64(0)));
 
         let mut task_fids = Vec::with_capacity(spawn_bodies.len());
         for body in spawn_bodies {
@@ -407,8 +394,10 @@ impl<'a> MirLowerCtx<'a> {
             let entry = tf.add_block();
             tf.entry_block = entry;
             let mut tbc = BodyCtx::empty(tf, entry);
-            if let Some(hl) = shared_hl {
+            if let Some(hl) = single_u64 {
                 tbc.locals.insert(hl, ctx_ml);
+            } else if let Some(ref e) = env {
+                let _ = self.unpack_env(&mut tbc, e, ctx_ml, span);
             }
             let _ = self.lower_expr(&mut tbc, body);
             if !tbc.terminated {
@@ -431,10 +420,13 @@ impl<'a> MirLowerCtx<'a> {
             self.module.add_function(sf)
         };
         let _ = self.call_stub(bc, scope_fid, vec![ctx_op], Type::I32, span);
+        if let Some(e) = env {
+            self.drop_env(bc, &e, span);
+        }
         Operand::Const(ConstValue::Unit)
     }
 
-    /// Lowers contextual `par for x in iter { body }` into deterministic binary chunk-tree reduction.
+    /// Lowers contextual `par for x in iter { body }` into `MirIntrinsic::ParForReduce`.
     pub(super) fn lower_par_for(
         &mut self,
         bc: &mut BodyCtx,
@@ -465,24 +457,23 @@ impl<'a> MirLowerCtx<'a> {
             return Operand::Const(ConstValue::Unit);
         }
 
-        // Direct `MirIntrinsic::ParForReduce` path for `par for i in lo..hi { body }`,
-        // dispatching deterministic binary chunk-tree reduction across real worker threads on native
-        // LLVM / Cranelift and identically ordered recursive binary splitting on VM / wasm32.
         if let HirExprKind::Range { start: Some(lo_e), end: Some(hi_e), inclusive } = &iter.kind {
             let r = ParRange { binders, lo_e, hi_e, inclusive: *inclusive, body, elem_ty, is_float, zero };
             return self.lower_par_for_range(bc, r, span);
         }
 
-        // Bind source sequence once and run a deterministic reduction over its elements.
+        // Sequence path (`Vec<T>`, `[T]`, `[T; N]`): expose a read-only `Slice`/`Array` + `len`,
+        // pack sequence + any outer captures into `Shared<Env>`, and dispatch via `ParForReduce`.
         let src_chk = self
             .check
             .expr_types
             .get(&iter.id)
             .map(|t| slime_check::ty::subst_ty(t, &self.type_args));
-        let (storage, len_op) = match &src_chk {
+        let (storage, len_u64) = match &src_chk {
             Some(Ty::VecList(_)) => {
                 let sp = self.materialize_place(bc, iter, false, span);
-                let len = bc.value(Type::U32, Rvalue::TableLen { table: sp.clone() }, span);
+                let len32 = bc.value(Type::U32, Rvalue::TableLen { table: sp.clone() }, span);
+                let len = super::emit_cast(bc, slime_mir::CastKind::U32ToU64, len32, Type::U64, span);
                 let view = self.buffer_view(bc, sp, false, span);
                 (view, len)
             }
@@ -490,50 +481,58 @@ impl<'a> MirLowerCtx<'a> {
                 let sp = self.materialize_place(bc, iter, false, span);
                 let st = self.place_ty(&bc.func, &sp);
                 let holder = if sp.is_plain_local() { sp.local } else { bc.value_local(Operand::Copy(sp), st, span) };
-                (holder, Operand::Const(ConstValue::U32(*k as u32)))
+                (holder, Operand::Const(ConstValue::U64(*k as u64)))
             }
             Some(Ty::Slice(_)) => {
                 let sp = self.materialize_place(bc, iter, false, span);
-                let len = bc.value(Type::U32, Rvalue::Len(sp.clone()), span);
+                let len32 = bc.value(Type::U32, Rvalue::Len(sp.clone()), span);
+                let len = super::emit_cast(bc, slime_mir::CastKind::U32ToU64, len32, Type::U64, span);
                 let st = self.place_ty(&bc.func, &sp);
                 let holder = if sp.is_plain_local() { sp.local } else { bc.value_local(Operand::Copy(sp), st, span) };
                 (holder, len)
             }
             _ => return Operand::Const(zero),
         };
-        let acc = bc.value_local(Operand::Const(zero.clone()), elem_ty.clone(), span);
-        let i_ml = bc.value_local(Operand::Const(ConstValue::U32(0)), Type::U32, span);
-        let head = bc.func.add_block();
-        let loop_bb = bc.func.add_block();
-        let done = bc.func.add_block();
-        bc.jumps(head);
-        bc.cur_block = head;
-        let cond = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Lt, lhs: Operand::copy_local(i_ml), rhs: len_op }, span);
-        bc.fork(cond, loop_bb, done, span);
-        bc.cur_block = loop_bb;
-        let cur_item = self.read_place_op(&bc.func, Place::local(storage).index(i_ml));
-        let item_ty = self.operand_ty(&bc.func, &cur_item);
-        let item_ml = bc.value_local(cur_item, item_ty, span);
-        let mut saved: Vec<(HirLocal, Option<LocalId>)> = Vec::new();
-        for (bi, (_, pat)) in binders.iter().enumerate() {
+        let mut bound = Vec::new();
+        for (_, pat) in binders {
             if let HirPatternKind::Binding { local, .. } = &pat.kind {
-                let target = if binders.len() == 2 && bi == 0 { i_ml } else { item_ml };
-                saved.push((*local, bc.locals.insert(*local, target)));
+                bound.push(*local);
             }
         }
-        let val = self.lower_block_coerced(bc, body, Some(&elem_ty)).unwrap_or(Operand::Const(zero));
-        let op = if is_float { BinOp::FAdd } else { BinOp::WrapAdd };
-        let next_acc = bc.value(elem_ty, Rvalue::BinaryOp { op, lhs: Operand::copy_local(acc), rhs: val }, span);
-        bc.emit(Statement::Assign { place: Place::local(acc), rvalue: Rvalue::Use(next_acc), span });
-        let next_i = bc.value(Type::U32, Rvalue::BinaryOp { op: BinOp::WrapAdd, lhs: Operand::copy_local(i_ml), rhs: Operand::Const(ConstValue::U32(1)) }, span);
-        bc.emit(Statement::Assign { place: Place::local(i_ml), rvalue: Rvalue::Use(next_i), span });
-        bc.jumps(head);
-        for (hl, prev) in saved.into_iter().rev() {
-            if let Some(old) = prev { bc.locals.insert(hl, old); } else { bc.locals.remove(&hl); }
+        let mut free_hls = Vec::new();
+        super::collect_free_locals_block(body, &mut bound, &mut free_hls);
+        let captured = dedup_outer_locals(bc, free_hls);
+        let src_ty = bc.func.locals[storage.index()].ty.clone();
+        let src_cap = EnvCap { hl: None, ty: src_ty, op: Operand::copy_local(storage) };
+        let Some(env) = self.pack_locals_env(bc, &captured, vec![src_cap], true, span) else {
+            return Operand::Const(zero);
+        };
+        let mut idx_binder = None;
+        let mut item_binder = None;
+        for (bi, (_, pat)) in binders.iter().enumerate() {
+            if let HirPatternKind::Binding { local, .. } = &pat.kind {
+                if binders.len() == 2 && bi == 0 {
+                    idx_binder = Some(*local);
+                } else {
+                    item_binder = Some(*local);
+                }
+            }
         }
-        bc.cur_block = done;
-        bc.terminated = false;
-        self.read_place_op(&bc.func, Place::local(acc))
+        self.emit_par_for_reduce(
+            bc,
+            ParReduceSpec {
+                len_u64,
+                ctx_op: env.ctx_u64.clone(),
+                single_u64: None,
+                env: Some(env),
+                body,
+                elem_ty,
+                is_float,
+                zero,
+                mode: ParLeafMode::Seq { idx_binder, item_binder },
+            },
+            span,
+        )
     }
 
     fn lower_par_for_range(&mut self, bc: &mut BodyCtx, r: ParRange<'_>, span: MirSpan) -> Operand {
@@ -553,44 +552,26 @@ impl<'a> MirLowerCtx<'a> {
         };
         let len_u64 = bc.value(
             Type::U64,
-            Rvalue::BinaryOp { op: BinOp::WrapSub, lhs: hi_u64.clone(), rhs: lo_u64.clone() },
+            Rvalue::BinaryOp { op: BinOp::WrapSub, lhs: hi_u64, rhs: lo_u64.clone() },
             span,
         );
-        // Bake constant `lo` into `map_leaf` or capture at most one `u64` local via `user_ctx`.
         let lo_const = match &lo_e.kind {
             HirExprKind::Literal(slime_syntax::ast::Literal::Int { base, text, .. }) => {
                 u64::from_str_radix(&text.replace('_', ""), base.radix()).ok()
             }
             _ => None,
         };
-        let mut free_hls = Vec::new();
-        let mut bound = Vec::new();
-        super::collect_free_locals_block(body, &mut bound, &mut free_hls);
         let binder_hl = binders.first().and_then(|(_, p)| match &p.kind {
             HirPatternKind::Binding { local, .. } => Some(*local),
             _ => None,
         });
-        let mut captured: Vec<HirLocal> = Vec::new();
-        for hl in free_hls {
-            if Some(hl) != binder_hl && bc.locals.contains_key(&hl) && !captured.contains(&hl) {
-                captured.push(hl);
-            }
+        let mut bound = Vec::new();
+        if let Some(hl) = binder_hl {
+            bound.push(hl);
         }
-        // Use `user_ctx` for a single captured `u64` when `lo` is constant, or for runtime `lo`
-        // itself when there are no captures; otherwise run the exact deterministic range loop so
-        // no outer capture is ever silently dropped.
-        let (cap_hl, ctx_op, lo_from_ctx) = if lo_const.is_some() && captured.is_empty() {
-            (None, Operand::Const(ConstValue::U64(0)), false)
-        } else if lo_const.is_some()
-            && captured.len() == 1
-            && bc.func.locals[bc.locals[&captured[0]].index()].ty == Type::U64
-        {
-            (Some(captured[0]), Operand::copy_local(bc.locals[&captured[0]]), false)
-        } else if lo_const.is_none() && captured.is_empty() {
-            (None, Operand::copy_local(bc.value_local(lo_u64.clone(), Type::U64, span)), true)
-        } else {
-            return self.lower_par_for_range_seq(bc, SeqRange { binder_hl, lo_u64, hi_u64, body, elem_ty, is_float, zero }, span);
-        };
+        let mut free_hls = Vec::new();
+        super::collect_free_locals_block(body, &mut bound, &mut free_hls);
+        let captured = dedup_outer_locals(bc, free_hls);
         let binder_ty = self
             .check
             .expr_types
@@ -598,7 +579,51 @@ impl<'a> MirLowerCtx<'a> {
             .or_else(|| self.check.expr_types.get(&hi_e.id))
             .map(|t| self.lower_checked_ty(&slime_check::ty::subst_ty(t, &self.type_args)))
             .unwrap_or(Type::U64);
-        let lo_off = lo_const.unwrap_or(0);
+
+        let (single_u64, env, ctx_op, lo_source) = match (lo_const, captured.as_slice()) {
+            (Some(lo), []) => (None, None, Operand::Const(ConstValue::U64(0)), LoSource::Const(lo)),
+            (Some(lo), [only]) if bc.func.locals[bc.locals[only].index()].ty == Type::U64 => {
+                (Some(*only), None, Operand::copy_local(bc.locals[only]), LoSource::Const(lo))
+            }
+            (None, []) => {
+                let lo_ml = bc.value_local(lo_u64, Type::U64, span);
+                (None, None, Operand::copy_local(lo_ml), LoSource::Ctx)
+            }
+            (Some(lo), _) => {
+                let Some(env) = self.pack_locals_env(bc, &captured, Vec::new(), true, span) else {
+                    return Operand::Const(zero);
+                };
+                let op = env.ctx_u64.clone();
+                (None, Some(env), op, LoSource::Const(lo))
+            }
+            (None, _) => {
+                let extra = vec![EnvCap { hl: None, ty: Type::U64, op: lo_u64 }];
+                let Some(env) = self.pack_locals_env(bc, &captured, extra, true, span) else {
+                    return Operand::Const(zero);
+                };
+                let op = env.ctx_u64.clone();
+                (None, Some(env), op, LoSource::EnvSlot)
+            }
+        };
+        self.emit_par_for_reduce(
+            bc,
+            ParReduceSpec {
+                len_u64,
+                ctx_op,
+                single_u64,
+                env,
+                body,
+                elem_ty,
+                is_float,
+                zero,
+                mode: ParLeafMode::Range { binder_hl, binder_ty, lo_source },
+            },
+            span,
+        )
+    }
+
+    fn emit_par_for_reduce(&mut self, bc: &mut BodyCtx, spec: ParReduceSpec<'_>, span: MirSpan) -> Operand {
+        let ParReduceSpec { len_u64, ctx_op, single_u64, env, body, elem_ty, is_float, zero, mode } = spec;
         let reduce_op = if is_float { BinOp::FAdd } else { BinOp::WrapAdd };
         let ref_mut_ty = Type::Ref { mutable: true, inner: Box::new(elem_ty.clone()) };
         let ref_ty = Type::Ref { mutable: false, inner: Box::new(elem_ty.clone()) };
@@ -615,9 +640,14 @@ impl<'a> MirLowerCtx<'a> {
         lf.entry_block = l_entry;
         let mut lbc = BodyCtx::empty(lf, l_entry);
         lbc.is_ref_param.insert(l_out, true);
-        if let Some(hl) = cap_hl {
+        let synth_slot = if let Some(hl) = single_u64 {
             lbc.locals.insert(hl, l_ctx);
-        }
+            None
+        } else if let Some(ref e) = env {
+            self.unpack_env(&mut lbc, e, l_ctx, span)
+        } else {
+            None
+        };
         let acc = lbc.value_local(Operand::Const(zero.clone()), elem_ty.clone(), span);
         let idx = lbc.value_local(Operand::copy_local(l_start), Type::U64, span);
         let head = lbc.func.add_block();
@@ -632,33 +662,57 @@ impl<'a> MirLowerCtx<'a> {
         );
         lbc.fork(cond, body_bb, done_bb, span);
         lbc.cur_block = body_bb;
-        let raw_i = if lo_from_ctx {
-            lbc.value(
-                Type::U64,
-                Rvalue::BinaryOp { op: BinOp::WrapAdd, lhs: Operand::copy_local(idx), rhs: Operand::copy_local(l_ctx) },
-                span,
-            )
-        } else if lo_off == 0 {
-            Operand::copy_local(idx)
-        } else {
-            lbc.value(
-                Type::U64,
-                Rvalue::BinaryOp { op: BinOp::WrapAdd, lhs: Operand::copy_local(idx), rhs: Operand::Const(ConstValue::U64(lo_off)) },
-                span,
-            )
-        };
-        let cast_i = match binder_ty {
-            Type::I64 => super::emit_cast(&mut lbc, slime_mir::CastKind::U64ToI64Wrap, raw_i, Type::I64, span),
-            Type::I32 => {
-                let tmp = super::emit_cast(&mut lbc, slime_mir::CastKind::U64ToI64Wrap, raw_i, Type::I64, span);
-                super::emit_cast(&mut lbc, slime_mir::CastKind::I64ToI32Trunc, tmp, Type::I32, span)
+        match mode {
+            ParLeafMode::Range { binder_hl, binder_ty, lo_source } => {
+                let raw_i = match lo_source {
+                    LoSource::Const(0) => Operand::copy_local(idx),
+                    LoSource::Const(lo) => lbc.value(
+                        Type::U64,
+                        Rvalue::BinaryOp { op: BinOp::WrapAdd, lhs: Operand::copy_local(idx), rhs: Operand::Const(ConstValue::U64(lo)) },
+                        span,
+                    ),
+                    LoSource::Ctx => lbc.value(
+                        Type::U64,
+                        Rvalue::BinaryOp { op: BinOp::WrapAdd, lhs: Operand::copy_local(idx), rhs: Operand::copy_local(l_ctx) },
+                        span,
+                    ),
+                    LoSource::EnvSlot => {
+                        let lo_ml = synth_slot.unwrap_or(l_ctx);
+                        lbc.value(
+                            Type::U64,
+                            Rvalue::BinaryOp { op: BinOp::WrapAdd, lhs: Operand::copy_local(idx), rhs: Operand::copy_local(lo_ml) },
+                            span,
+                        )
+                    }
+                };
+                let cast_i = match binder_ty {
+                    Type::I64 => super::emit_cast(&mut lbc, slime_mir::CastKind::U64ToI64Wrap, raw_i, Type::I64, span),
+                    Type::I32 => {
+                        let tmp = super::emit_cast(&mut lbc, slime_mir::CastKind::U64ToI64Wrap, raw_i, Type::I64, span);
+                        super::emit_cast(&mut lbc, slime_mir::CastKind::I64ToI32Trunc, tmp, Type::I32, span)
+                    }
+                    Type::U32 => super::emit_cast(&mut lbc, slime_mir::CastKind::U64ToU32Checked, raw_i, Type::U32, span),
+                    _ => raw_i,
+                };
+                let i_ml = lbc.value_local(cast_i, binder_ty, span);
+                if let Some(hl) = binder_hl {
+                    lbc.locals.insert(hl, i_ml);
+                }
             }
-            Type::U32 => super::emit_cast(&mut lbc, slime_mir::CastKind::U64ToU32Checked, raw_i, Type::U32, span),
-            _ => raw_i,
-        };
-        let i_ml = lbc.value_local(cast_i, binder_ty, span);
-        if let Some(hl) = binder_hl {
-            lbc.locals.insert(hl, i_ml);
+            ParLeafMode::Seq { idx_binder, item_binder } => {
+                let src_ml = synth_slot.unwrap_or(l_ctx);
+                let idx32 = super::emit_cast(&mut lbc, slime_mir::CastKind::U64ToU32Checked, Operand::copy_local(idx), Type::U32, span);
+                let idx32_ml = lbc.value_local(idx32, Type::U32, span);
+                if let Some(hl) = idx_binder {
+                    lbc.locals.insert(hl, idx32_ml);
+                }
+                if let Some(hl) = item_binder {
+                    let cur = self.read_place_op(&lbc.func, Place::local(src_ml).index(idx32_ml));
+                    let it = self.operand_ty(&lbc.func, &cur);
+                    let item_ml = lbc.value_local(cur, it, span);
+                    lbc.locals.insert(hl, item_ml);
+                }
+            }
         }
         let elem_val = self.lower_block_coerced(&mut lbc, body, Some(&elem_ty)).unwrap_or(Operand::Const(zero.clone()));
         let next_acc = lbc.value(
@@ -717,7 +771,7 @@ impl<'a> MirLowerCtx<'a> {
             });
             self.module.add_function(pf)
         };
-        self.call_stub(
+        let out = self.call_stub(
             bc,
             par_stub,
             vec![
@@ -729,44 +783,234 @@ impl<'a> MirLowerCtx<'a> {
             ],
             elem_ty,
             span,
-        )
-    }
-    fn lower_par_for_range_seq(&mut self, bc: &mut BodyCtx, r: SeqRange<'_>, span: MirSpan) -> Operand {
-        let SeqRange { binder_hl, lo_u64, hi_u64, body, elem_ty, is_float, zero } = r;
-        let reduce_op = if is_float { BinOp::FAdd } else { BinOp::WrapAdd };
-        let acc = bc.value_local(Operand::Const(zero.clone()), elem_ty.clone(), span);
-        let idx = bc.value_local(lo_u64, Type::U64, span);
-        let hi_ml = bc.value_local(hi_u64, Type::U64, span);
-        let head = bc.func.add_block();
-        let body_bb = bc.func.add_block();
-        let done_bb = bc.func.add_block();
-        bc.jumps(head);
-        bc.cur_block = head;
-        let cond = bc.value(
-            Type::Bool,
-            Rvalue::BinaryOp { op: BinOp::Lt, lhs: Operand::copy_local(idx), rhs: Operand::copy_local(hi_ml) },
-            span,
         );
-        bc.fork(cond, body_bb, done_bb, span);
-        bc.cur_block = body_bb;
-        let prev = binder_hl.and_then(|hl| bc.locals.insert(hl, idx));
-        let val = self.lower_block_coerced(bc, body, Some(&elem_ty)).unwrap_or(Operand::Const(zero));
-        let next_acc = bc.value(elem_ty, Rvalue::BinaryOp { op: reduce_op, lhs: Operand::copy_local(acc), rhs: val }, span);
-        bc.emit(Statement::Assign { place: Place::local(acc), rvalue: Rvalue::Use(next_acc), span });
-        let next_idx = bc.value(
-            Type::U64,
-            Rvalue::BinaryOp { op: BinOp::WrapAdd, lhs: Operand::copy_local(idx), rhs: Operand::Const(ConstValue::U64(1)) },
-            span,
-        );
-        bc.emit(Statement::Assign { place: Place::local(idx), rvalue: Rvalue::Use(next_idx), span });
-        bc.jumps(head);
-        if let Some(hl) = binder_hl {
-            if let Some(old) = prev { bc.locals.insert(hl, old); } else { bc.locals.remove(&hl); }
+        if let Some(e) = env {
+            self.drop_env(bc, &e, span);
         }
-        bc.cur_block = done_bb;
-        bc.terminated = false;
-        self.read_place_op(&bc.func, Place::local(acc))
+        out
     }
+
+    fn pack_locals_env(
+        &mut self,
+        bc: &mut BodyCtx,
+        hls: &[HirLocal],
+        mut extra: Vec<EnvCap>,
+        reject_tables: bool,
+        span: MirSpan,
+    ) -> Option<PackedEnv> {
+        let mut caps = Vec::with_capacity(hls.len() + extra.len());
+        for &hl in hls {
+            let ml = bc.locals[&hl];
+            let ty = bc.func.locals[ml.index()].ty.clone();
+            if reject_tables && matches!(ty, Type::Table(_)) {
+                let name = self.hir.local(hl).map_or("?", |l| l.name.as_str());
+                self.diagnostics.push(
+                    slime_diagnostics::Diagnostic::error(format!(
+                        "cannot capture owned `Vec`/table `{name}` directly across threads"
+                    ))
+                    .with_code("E0323")
+                    .with_primary(
+                        slime_diagnostics::Span::new(slime_diagnostics::FileId(span.file), span.start, span.end),
+                        "pass a read-only slice view (e.g. `xs[..]`) instead",
+                    ),
+                );
+                return None;
+            }
+            let op = match &ty {
+                Type::Struct(sid) if self.module.shared_structs.contains_key(sid) => {
+                    self.copy_carrier(bc, &Place::local(ml), *sid, span)
+                }
+                _ => self.read_place_op(&bc.func, Place::local(ml)),
+            };
+            caps.push(EnvCap { hl: Some(hl), ty, op });
+        }
+        caps.append(&mut extra);
+
+        let has_view = caps.iter().any(|c| self.ty_has_view(&c.ty));
+        let env_sid = self.module.add_struct(StructDef {
+            id: StructId(0),
+            name: format!("__t12_env_{}", self.synth_counter),
+            fields: caps
+                .iter()
+                .enumerate()
+                .map(|(i, c)| FieldDef {
+                    name: format!("f{i}"),
+                    ty: c.ty.clone(),
+                    span,
+                    default_value: None,
+                })
+                .collect(),
+            is_copy: false,
+            is_world: false,
+            span,
+        });
+        self.synth_counter += 1;
+        if has_view {
+            self.module.view_structs.insert(env_sid);
+        }
+        let env_ty = Type::Struct(env_sid);
+        let sh_sid = self.ensure_shared_struct(env_ty.clone());
+        let sh_ty = Type::Struct(sh_sid);
+        let fields: Vec<(Option<HirLocal>, Type)> = caps.iter().map(|c| (c.hl, c.ty.clone())).collect();
+        let ops: Vec<Operand> = caps.into_iter().map(|c| c.op).collect();
+        let env_local = bc.new_temp(env_ty.clone(), span);
+        bc.emit(Statement::Assign {
+            place: Place::local(env_local),
+            rvalue: Rvalue::Aggregate { kind: AggregateKind::Struct(env_sid), operands: ops },
+            span,
+        });
+        // Borrowed env wrapper: `drop_fn: None` frees only the env cell on join without dropping
+        // outer `Shared<T>`, `Atomic*`, `Chan`, `Lock`, `str`, or slice owners.
+        let new_fid = self.add_env_stub(
+            "new",
+            vec![("val", env_ty.clone(), false)],
+            sh_ty.clone(),
+            MirIntrinsic::SharedNew { inner_ty: env_ty.clone(), shared_struct: sh_sid },
+            span,
+        );
+        let get_fid = self.add_env_stub(
+            "get",
+            vec![("s", sh_ty.clone(), false)],
+            env_ty.clone(),
+            MirIntrinsic::SharedGet { inner_ty: env_ty.clone(), shared_struct: sh_sid },
+            span,
+        );
+        let drop_fid = self.add_env_stub(
+            "drop",
+            vec![("s", sh_ty.clone(), false)],
+            Type::Unit,
+            MirIntrinsic::SharedDrop { inner_ty: env_ty, shared_struct: sh_sid, drop_fn: None },
+            span,
+        );
+        let sh_local = bc.new_temp(sh_ty, span);
+        let next_bb = bc.func.add_block();
+        bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
+            callee: Operand::FuncRef(new_fid),
+            args: vec![Operand::Move(Place::local(env_local))],
+            dst: Some(Place::local(sh_local)),
+            next: next_bb,
+            span,
+        });
+        bc.cur_block = next_bb;
+        let ctx_u64 = bc.value(Type::U64, Rvalue::Use(Operand::Copy(Place::local(sh_local).field(0))), span);
+        Some(PackedEnv { env_sid, sh_sid, sh_local, ctx_u64, get_fid, drop_fid, fields })
+    }
+
+    fn add_env_stub(
+        &mut self,
+        tag: &str,
+        params: Vec<(&str, Type, bool)>,
+        ret: Type,
+        intr: MirIntrinsic,
+        span: MirSpan,
+    ) -> FuncId {
+        let mut f = Function::new(format!("__t12_env_{tag}_{}", self.synth_counter), ret, span);
+        self.synth_counter += 1;
+        for (pn, pt, is_ref) in params {
+            f.add_param(pn, pt, is_ref, span);
+        }
+        f.intrinsic = Some(intr);
+        self.module.add_function(f)
+    }
+
+    fn unpack_env(&mut self, bc: &mut BodyCtx, env: &PackedEnv, ctx_ml: LocalId, span: MirSpan) -> Option<LocalId> {
+        let sh_ty = Type::Struct(env.sh_sid);
+        let sh_tmp = bc.new_temp(sh_ty.clone(), span);
+        bc.emit(Statement::Assign {
+            place: Place::local(sh_tmp),
+            rvalue: Rvalue::Aggregate {
+                kind: AggregateKind::Struct(env.sh_sid),
+                operands: vec![Operand::copy_local(ctx_ml)],
+            },
+            span,
+        });
+        let env_val = bc.new_temp(Type::Struct(env.env_sid), span);
+        let next_bb = bc.func.add_block();
+        bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
+            callee: Operand::FuncRef(env.get_fid),
+            args: vec![Operand::Move(Place::local(sh_tmp))],
+            dst: Some(Place::local(env_val)),
+            next: next_bb,
+            span,
+        });
+        bc.cur_block = next_bb;
+        let mut synth_slot = None;
+        for (fi, (hl_opt, fty)) in env.fields.iter().enumerate() {
+            let fp = Place::local(env_val).field(fi as u32);
+            let op = match fty {
+                Type::Struct(sid) if self.module.shared_structs.contains_key(sid) => {
+                    self.copy_carrier(bc, &fp, *sid, span)
+                }
+                _ => self.read_place_op(&bc.func, fp),
+            };
+            let ml = bc.value_local(op, fty.clone(), span);
+            if let Some(hl) = hl_opt {
+                bc.locals.insert(*hl, ml);
+            } else {
+                synth_slot = Some(ml);
+            }
+        }
+        synth_slot
+    }
+
+    fn drop_env(&mut self, bc: &mut BodyCtx, env: &PackedEnv, span: MirSpan) {
+        let _ = self.call_stub(bc, env.drop_fid, vec![Operand::Move(Place::local(env.sh_local))], Type::Unit, span);
+    }
+
+    fn ty_has_view(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Slice { .. } | Type::Ref { .. } => true,
+            Type::Struct(sid) => self.module.view_structs.contains(sid),
+            Type::Array(inner, _) => self.ty_has_view(inner),
+            _ => false,
+        }
+    }
+}
+
+struct EnvCap {
+    hl: Option<HirLocal>,
+    ty: Type,
+    op: Operand,
+}
+
+struct PackedEnv {
+    env_sid: StructId,
+    sh_sid: StructId,
+    sh_local: LocalId,
+    ctx_u64: Operand,
+    get_fid: FuncId,
+    drop_fid: FuncId,
+    fields: Vec<(Option<HirLocal>, Type)>,
+}
+
+enum LoSource {
+    Const(u64),
+    Ctx,
+    EnvSlot,
+}
+
+enum ParLeafMode {
+    Range {
+        binder_hl: Option<HirLocal>,
+        binder_ty: Type,
+        lo_source: LoSource,
+    },
+    Seq {
+        idx_binder: Option<HirLocal>,
+        item_binder: Option<HirLocal>,
+    },
+}
+
+struct ParReduceSpec<'a> {
+    len_u64: Operand,
+    ctx_op: Operand,
+    single_u64: Option<HirLocal>,
+    env: Option<PackedEnv>,
+    body: &'a HirBlock,
+    elem_ty: Type,
+    is_float: bool,
+    zero: ConstValue,
+    mode: ParLeafMode,
 }
 
 struct ParRange<'a> {
@@ -780,14 +1024,14 @@ struct ParRange<'a> {
     zero: ConstValue,
 }
 
-struct SeqRange<'a> {
-    binder_hl: Option<HirLocal>,
-    lo_u64: Operand,
-    hi_u64: Operand,
-    body: &'a HirBlock,
-    elem_ty: Type,
-    is_float: bool,
-    zero: ConstValue,
+fn dedup_outer_locals(bc: &BodyCtx, free: Vec<HirLocal>) -> Vec<HirLocal> {
+    let mut out = Vec::new();
+    for hl in free {
+        if bc.locals.contains_key(&hl) && !out.contains(&hl) {
+            out.push(hl);
+        }
+    }
+    out
 }
 
 fn unwrap_spawn_expr(e: &HirExpr) -> Option<&HirExpr> {

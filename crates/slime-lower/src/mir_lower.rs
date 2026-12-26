@@ -2919,6 +2919,15 @@ impl<'a> MirLowerCtx<'a> {
                         }
                     };
                     if *op == AssignOp::Assign {
+                        let is_self_assign = place.is_plain_local()
+                            && matches!(
+                                &value.kind,
+                                HirExprKind::Path { res: Resolution::Local(hl), .. }
+                                    if bc.locals.get(hl) == Some(&place.local)
+                            );
+                        if is_self_assign {
+                            return;
+                        }
                         let pty = self.place_ty(&bc.func, &place);
                         if t10::t10_owned_contains(&self.module, &pty) {
                             t10::mark_moved_expr(bc, value);
