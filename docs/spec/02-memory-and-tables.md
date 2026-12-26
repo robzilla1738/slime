@@ -230,7 +230,32 @@ pub fn bad(early: bool) -> Result<i64, i32> {
 ## 6. Deterministic `Map`/`Set`, `@no_alloc` & Trap Codes
 
 - **`Map<K, V>` and `Set<T>`** preserve insertion order with a fixed platform-independent hash (power-of-2 deterministic maps; identical iteration and snapshots across native and `wasm32`). Full-record collection views add `Option<view V>`, `get_mut`, `.entry(...)` (`or_insert`/`or_insert_with`, single-use `E0407`), `map[k]` indexing (`BOUNDS` trap if missing), and UTF-8 slicing (`E0404`/boundary traps). Text keys (`Map<String, V>` for both `Copy` and non-`Copy` `V`, `Map<str, V>`, `Set<String>`, `Set<str>`) accept zero-alloc `str` lookups (`m.get("alice")`), with RAII drops on overwrite, `remove`, `clear`, rehash, and scope exit.
-- **MIR runtime primitives (`T10` / `T12b`, active in `slime-{mir,vm,cranelift,llvm}`):** atomic refcounted acyclic `Shared<T>`, fat-pointer `dyn Trait` / `Box<dyn Trait>` / stored `Fn`/`FnMut`/`FnOnce`, `AtomicU64`/`AtomicBool`, non-enqueueing MPMC `Chan.try_send`/`try_recv`, fair ticket `Lock`, structured `TaskScope` with LIFO `@on_cancel` cleanup, and deterministic binary chunk-tree `ParForReduce` (`0 B` when unused; `T10` frontend surface syntax in flight).
+- **Dynamic dispatch, `Shared<T>`, and concurrency (`T10` / `T12b`):** Acyclic `Shared<T>` (`Shared.new(take v)`, `.clone()`, `.get()`, rejecting interior mutability/`FnOnce`/`dyn Trait` with `E0330`), borrowed `dyn Trait` (non-`Copy` view, `E0401` in containers, `E0409` on escape), owned `Box<dyn Trait>`, and stored `Fn`/`FnMut`/`FnOnce` closures (`E0331`/`E0510` in `@no_alloc`/`@gpu`, `E0405` on `mut self` through immutable receiver) are live end-to-end across VM, Cranelift, native LLVM, and `wasm32` (`6f4a1ca`). Concurrency MIR intrinsics (`AtomicU64`/`AtomicBool`, non-enqueueing `Chan.try_send`/`try_recv`, `Lock`, `TaskScope` with LIFO `@on_cancel`, binary chunk-tree `ParForReduce`) are live across all 4 backends (`5e42de0`; `0 B` when unused).
+
+```slime,run
+trait Price {
+    fn cents(self) -> i32
+}
+
+@copy
+struct Item { unit: i32, qty: i32 }
+
+impl Price for Item {
+    fn cents(self) -> i32 { self.unit * self.qty }
+}
+
+fn quote(p: dyn Price) -> i32 { p.cents() }
+
+test "T10 dyn Trait, Box<dyn>, Shared<T>, and struct update" {
+    let base = Item { unit: 100, qty: 2 }
+    let more = Item { qty: 3, ..base }
+    let shared = Shared.new(take more)
+    let owned: Box<dyn Price> = Box.new(base)
+    let mul = |x: i32| x * 2
+    assert quote(base) == 200 && owned.cents() == 200
+    assert shared.get().cents() == 300 && mul(5) == 10
+}
+```
 - **Transitive `@no_alloc`:** verifies the full call graph for zero heap allocation (`E_ALLOC_IN_NO_ALLOC`, including `print`/`println`) and no unverified indirect calls (`E_INDIRECT_IN_NO_ALLOC`). Mandatory on all `@gpu` functions and `web-worklet`/`clap` real-time entry points. Trace failures with `slime query <file> explain-allocation --fn <NAME>`.
 
 ```slime,compile_fail(E_ALLOC_IN_NO_ALLOC)

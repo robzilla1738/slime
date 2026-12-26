@@ -67,7 +67,7 @@ To hold this specification at or below **22 pages** and keep the compiler audita
 - **No GC, no `'a` lifetimes, no `unsafe` in `.slime` source, no `null`, and no exceptions.**
 - **No magic single-body CPU/GPU OpenCL illusion** — `@gpu(compute)` and `@cpu_gpu` stay explicit while sharing structs, math, layouts, and the VM oracle.
 - **No arbitrary user macros, no dependent-type SMT prover (SMT-LIB2 export is opt-in), and no self-hosting in v0.5.**
-- **Phased note:** Backend MIR intrinsics for atomic `Shared<T>`, `dyn Trait`/`Box<dyn Trait>`, stored closures, and `TaskScope`/`Chan`/`Lock`/`ParForReduce` are live in `slime-{mir,vm,cranelift,llvm}`; full frontend surface syntax is landing separately (`T10`).
+- **`T10` shipped (`6f4a1ca`):** Atomic acyclic `Shared<T>`, borrowed `dyn Trait`, owned `Box<dyn Trait>`, stored `Fn`/`FnMut`/`FnOnce` closures, operator traits, fused iterator chains, `From` on `?`, and struct update `..prev` are live across frontend and all 4 CPU backends (`0 B` when unused).
 
 ---
 
