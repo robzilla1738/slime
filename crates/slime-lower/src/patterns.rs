@@ -166,11 +166,19 @@ impl MirLowerCtx<'_> {
                 let variants = &self.module.enums[eid.index()].variants;
                 let index = match &pat.kind {
                     P::EnumShorthand { name, .. } => variants.iter().position(|v| &v.name == name),
-                    P::TupleStruct { res, .. } | P::Struct { res, .. } | P::Path(res, _) => {
+                    P::TupleStruct { res, segments: path, .. } | P::Struct { res, segments: path, .. } | P::Path(res, path) => {
                         match res {
                             Resolution::Variant(_, i) => Some(*i),
                             Resolution::Builtin(BuiltinSym::None | BuiltinSym::Ok) => Some(0),
                             Resolution::Builtin(BuiltinSym::Some | BuiltinSym::Err) => Some(1),
+                            Resolution::Builtin(
+                                BuiltinSym::RecvState
+                                | BuiltinSym::SendOwnedResult
+                                | BuiltinSym::RecvWaitResult
+                                | BuiltinSym::SendWaitResult,
+                            ) => path
+                                .get(1)
+                                .and_then(|name| variants.iter().position(|v| &v.name == name)),
                             _ => None,
                         }
                     }

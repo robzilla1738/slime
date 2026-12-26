@@ -238,6 +238,22 @@ pub fn emit_module_with_compute(
         module
     };
 
+    let uses_tasks = conc::module_uses_tasks(m);
+    if options.target == Target::Wasm32 && uses_tasks {
+        for f in &m.functions {
+            if matches!(
+                f.intrinsic,
+                Some(
+                    slime_mir::MirIntrinsic::ChanRecvWait { .. }
+                        | slime_mir::MirIntrinsic::ChanSendWait { .. }
+                )
+            ) {
+                return Err(CodegenError::new(
+                    "[E0426] Chan.recv_wait / Chan.send_wait require parked-task resumption, which is unavailable on freestanding wasm32 (use Chan.recv_state / Chan.try_send_owned instead)",
+                ));
+            }
+        }
+    }
     let uses_tables = module_uses_tables(m);
     let uses_columns = module_uses_columns(m);
     let column_loops = uses_columns
@@ -747,6 +763,7 @@ pub fn emit_module_with_compute(
                 &mut trap_table,
                 sources,
                 worker,
+                &workers,
             )?;
         }
         if let Some(start) = start {
@@ -3518,6 +3535,10 @@ impl<'a> FnEmitter<'a> {
         detail: &str,
         fallback_label: &str,
     ) {
+        if self.worker.is_some() {
+            self.worker_failure(code);
+            return;
+        }
         if self.opts.trap_mode == TrapMode::TrapSite {
             let site_id = self.register_site(code, kind, detail, fallback_label);
             let _ = writeln!(
@@ -3532,6 +3553,10 @@ impl<'a> FnEmitter<'a> {
     }
 
     fn emit_trap(&mut self, code: TrapCode) {
+        if self.worker.is_some() {
+            self.worker_failure(code);
+            return;
+        }
         if self.opts.trap_mode == TrapMode::TrapSite {
             let detail = self
                 .m
@@ -7750,8 +7775,15 @@ impl<'a> FnEmitter<'a> {
                     }
                 }
             }
-            Terminator::Trap { code: TrapCode::Panic, .. } if self.worker.is_some() => {
-                self.worker_failure();
+            Terminator::Trap { code, span } if self.worker.is_some() => {
+                if *code == TrapCode::Panic {
+                    if let Some(op) = slime_mir::trap::task_status_for_trap(self.m, self.f, *span) {
+                        let (value, _) = self.eval_operand(&op)?;
+                        self.worker_failure_value(&value);
+                        return Ok(());
+                    }
+                }
+                self.worker_failure(*code);
             }
             Terminator::Trap { code, span } => {
                 if self.opts.trap_mode == TrapMode::TrapSite && *code == TrapCode::Panic {
@@ -8714,6 +8746,7 @@ fn emit_function(
     trap_table: &mut TrapTable,
     sources: Option<&slime_diagnostics::SourceMap>,
     worker: Option<&task_failure::Workers>,
+    all_workers: &task_failure::Workers,
 ) -> Result<(), CodegenError> {
     let ret_lty = llvm_type(m, &f.ret_ty);
     let ret_hdr = match sroa_enum_rets.get(&f.id) {
@@ -8768,7 +8801,7 @@ fn emit_function(
     };
     if let Some(intr) = &f.intrinsic {
         let _ = writeln!(out, "define internal {ret_hdr} @{name}({}) nounwind #0 {{", params.join(", "));
-        emit_intrinsic_function(out, m, f, options, intr, ret_hdr, worker);
+        emit_intrinsic_function(out, m, f, options, intr, ret_hdr, worker, all_workers);
         return Ok(());
     }
 
@@ -9015,11 +9048,12 @@ fn emit_intrinsic_function(
     intr: &slime_mir::MirIntrinsic,
     ret_hdr: &str,
     worker: Option<&task_failure::Workers>,
+    all_workers: &task_failure::Workers,
 ) {
     use slime_mir::MirIntrinsic;
     let target = options.target;
     let is_wasm = target == Target::Wasm32;
-    if conc::emit_conc_intrinsic(out, m, f, options, intr, ret_hdr) {
+    if conc::emit_conc_intrinsic(out, m, f, options, intr, ret_hdr, all_workers, worker.is_some()) {
         let _ = writeln!(out, "}}\n");
         return;
     }

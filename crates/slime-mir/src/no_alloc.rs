@@ -138,7 +138,8 @@ pub fn allocation_paths(module: &Module, root: &Function) -> Vec<AllocationPath>
             Some(crate::ir::MirIntrinsic::FatPtrMake { owned: true, .. }) => Some("BoxDynNew"),
             Some(crate::ir::MirIntrinsic::AtomicU64New)
             | Some(crate::ir::MirIntrinsic::AtomicBoolNew) => Some("AtomicNew"),
-            Some(crate::ir::MirIntrinsic::ChanNew { .. }) => Some("ChanNew"),
+            Some(crate::ir::MirIntrinsic::ChanNew { .. })
+            | Some(crate::ir::MirIntrinsic::ChanNewRendezvous { .. }) => Some("ChanNew"),
             Some(crate::ir::MirIntrinsic::LockNew { .. }) => Some("LockNew"),
             Some(crate::ir::MirIntrinsic::TaskScopeRun { .. })
             | Some(crate::ir::MirIntrinsic::TaskScopeNew)

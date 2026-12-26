@@ -543,7 +543,7 @@ impl MirLowerCtx<'_> {
                 Ty::ComptimeProj => match &arg.value.kind {
                     HirExprKind::FieldProject { base, field_local, .. } => {
                         self.resolve_comptime_proj(base, *field_local)
-                            .map(|(_, t)| t)
+                            .map(|(_, _, t)| t)
                             .unwrap_or(Ty::Error)
                     }
                     _ => Ty::Error,
@@ -755,7 +755,7 @@ impl MirLowerCtx<'_> {
                         Ty::ComptimeProj => match &expr.kind {
                             HirExprKind::FieldProject { base, field_local, .. } => {
                                 self.resolve_comptime_proj(base, *field_local)
-                                    .map(|(_, t)| t)
+                                    .map(|(_, _, t)| t)
                                     .unwrap_or(Ty::Error)
                             }
                             _ => Ty::Error,
@@ -835,7 +835,7 @@ impl MirLowerCtx<'_> {
                                 Ty::ComptimeProj => match &expr.kind {
                                     HirExprKind::FieldProject { base, field_local, .. } => {
                                         self.resolve_comptime_proj(base, *field_local)
-                                            .map(|(_, t)| t)
+                                            .map(|(_, _, t)| t)
                                             .unwrap_or(Ty::Error)
                                     }
                                     _ => Ty::Error,

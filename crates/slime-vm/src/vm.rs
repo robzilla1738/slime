@@ -1035,6 +1035,13 @@ impl<'m> Vm<'m> {
                 self.chans.insert(id, VmChan { cap, closed: false, buf: VecDeque::with_capacity(cap.min(64)) });
                 Ok(Value::U64(id))
             }
+            MirIntrinsic::ChanNewRendezvous { .. } => {
+                let id = self.next_sync_id;
+                self.next_sync_id += 1;
+                self.alloc_count += 1;
+                self.chans.insert(id, VmChan { cap: 0, closed: false, buf: VecDeque::new() });
+                Ok(Value::U64(id))
+            }
             MirIntrinsic::ChanSend { .. } => {
                 let h = arg_u64(&args, 0, "ChanSend")?;
                 let item = args.get(1).cloned().ok_or_else(|| VmError::Runtime("ChanSend expects item".into()))?;
@@ -1049,6 +1056,21 @@ impl<'m> Vm<'m> {
                 }
                 ch.buf.push_back(item);
                 Ok(Value::Bool(true))
+            }
+            MirIntrinsic::ChanTrySendOwned { .. } => {
+                let h = arg_u64(&args, 0, "ChanTrySendOwned")?;
+                let item = args.get(1).cloned().ok_or_else(|| VmError::Runtime("ChanTrySendOwned expects item".into()))?;
+                let Some(ch) = self.chans.get_mut(&h) else {
+                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "Chan dropped", span));
+                };
+                if ch.closed {
+                    return Ok(Value::I32(-1));
+                }
+                if ch.buf.len() >= ch.cap {
+                    return Ok(Value::I32(0));
+                }
+                ch.buf.push_back(item);
+                Ok(Value::I32(1))
             }
             MirIntrinsic::ChanRecv { .. } => {
                 let h = arg_u64(&args, 0, "ChanRecv")?;
@@ -1065,7 +1087,7 @@ impl<'m> Vm<'m> {
                     Ok(Value::Bool(false))
                 }
             }
-            MirIntrinsic::ChanTryRecv { .. } => {
+            MirIntrinsic::ChanTryRecv { .. } | MirIntrinsic::ChanRecvState { .. } => {
                 let h = arg_u64(&args, 0, "ChanTryRecv")?;
                 let Some(Value::Ref(rt)) = args.get(1).cloned() else {
                     return Err(VmError::Runtime("ChanTryRecv expects &mut T".into()));
@@ -1080,6 +1102,42 @@ impl<'m> Vm<'m> {
                     Ok(Value::I32(-1))
                 } else {
                     Ok(Value::I32(0))
+                }
+            }
+            MirIntrinsic::ChanRecvWait { .. } => {
+                let h = arg_u64(&args, 0, "ChanRecvWait")?;
+                let _deadline_ns = arg_u64(&args, 1, "ChanRecvWait")?;
+                let Some(Value::Ref(rt)) = args.get(2).cloned() else {
+                    return Err(VmError::Runtime("ChanRecvWait expects &mut T".into()));
+                };
+                let Some(ch) = self.chans.get_mut(&h) else {
+                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "Chan dropped", span));
+                };
+                if let Some(val) = ch.buf.pop_front() {
+                    self.write_ref_simple(&rt, val, span)?;
+                    Ok(Value::I32(1))
+                } else if ch.closed {
+                    Ok(Value::I32(-1))
+                } else {
+                    // Single-threaded VM cannot receive a concurrent wake; report TimedOut.
+                    Ok(Value::I32(-2))
+                }
+            }
+            MirIntrinsic::ChanSendWait { .. } => {
+                let h = arg_u64(&args, 0, "ChanSendWait")?;
+                let item = args.get(1).cloned().ok_or_else(|| VmError::Runtime("ChanSendWait expects item".into()))?;
+                let _deadline_ns = arg_u64(&args, 2, "ChanSendWait")?;
+                let Some(ch) = self.chans.get_mut(&h) else {
+                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "Chan dropped", span));
+                };
+                if ch.closed {
+                    Ok(Value::I32(-1))
+                } else if ch.buf.len() < ch.cap {
+                    ch.buf.push_back(item);
+                    Ok(Value::I32(1))
+                } else {
+                    // Single-threaded VM cannot observe a concurrent receiver; return TimedOut so caller keeps item.
+                    Ok(Value::I32(-2))
                 }
             }
             MirIntrinsic::ChanClose => {

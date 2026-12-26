@@ -1,0 +1,5 @@
+pub fn touch_file(path: str) -> Result<(), IoError> uses { Fs } {
+    let f = Fs.open(path, 1u32)?
+    f.close()?
+    Ok(())
+}

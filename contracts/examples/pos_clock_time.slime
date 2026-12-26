@@ -1,0 +1,9 @@
+pub fn read_clock() -> u64 uses { Clock } {
+    let t0 = Clock.now_ns()
+    let _ms = Clock.unix_ms()
+    let dl = Clock.deadline_after_ns(1000u64)
+    let _expired = Clock.is_expired(dl)
+    let _tid = Clock.sleep_until_ns(dl)
+    let _ready = Clock.poll_ready_timers()
+    t0
+}

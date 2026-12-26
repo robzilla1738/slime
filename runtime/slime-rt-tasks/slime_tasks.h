@@ -200,6 +200,13 @@ int slime_chan_poll_recv_wait(
     uint64_t now_ns,
     bool cancelled,
     void *out_item);
+/* Blocking deadline-bounded channel ops for native stackful callers (no extra OS threads). */
+int slime_chan_recv_wait_blocking(slime_chan_t *chan, uint64_t deadline_ns, void *out_item);
+int slime_chan_send_wait_blocking(
+    slime_chan_t *chan,
+    const void *item,
+    uint64_t deadline_ns,
+    void *out_rejected);
 /* Returns true if an unaccepted payload was removed and copied to out_rejected. */
 bool slime_chan_cancel_send_waiter(slime_chan_t *chan, slime_task_id_t task_id, void *out_rejected);
 /* Returns true if a rendezvous handoff had already committed and was copied to out_item. */

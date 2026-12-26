@@ -44,6 +44,13 @@ pub(super) fn transfer_error(
             Some("borrowed view cannot cross a channel/lock boundary")
         }
         Ty::Chan(payload) | Ty::Lock(payload) => transfer_error(hir, payload, Boundary::Transfer, visited, require),
+        Ty::RecvState(t) | Ty::SendOwnedResult(t) | Ty::RecvWaitResult(t) | Ty::SendWaitResult(t) => {
+            transfer_error(hir, t, boundary, visited, require)
+        }
+        Ty::BuiltinHandle(hk) if !hk.is_send() => {
+            Some("handle is not Send across threads or channels")
+        }
+        Ty::BuiltinHandle(_) => Some("`@linear` handle"),
         Ty::MutPtr(_) => Some("raw mutable pointer `MutPtr<T>`"),
         Ty::Ptr(_) => Some("raw pointer `Ptr<T>`"),
         Ty::MutView(_) => Some("exclusive mutable view `mut ...`"),
@@ -140,6 +147,25 @@ impl Checker<'_> {
                 }
                 Some(Ty::Chan(Box::new(resolved_el)))
             }
+            (Ty::Chan(elem), "rendezvous") if args.is_empty() => {
+                let el = if self.tctx.resolve(elem) == Ty::Error {
+                    match expected.map(|e| self.tctx.resolve(e)) {
+                        Some(Ty::Chan(ee)) => *ee,
+                        _ => self.tctx.fresh(InferKind::General),
+                    }
+                } else {
+                    (**elem).clone()
+                };
+                let resolved_el = self.tctx.zonk(&el, true);
+                if let Some(why) = self.check_boundary(&resolved_el, Boundary::Transfer, call_span) {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!("`Chan<T>` element is not Send ({why})"))
+                            .with_code("E0425")
+                            .with_primary(call_span, "channel payload must be safe to transfer across threads"),
+                    );
+                }
+                Some(Ty::Chan(Box::new(resolved_el)))
+            }
             (Ty::Lock(_), "new") if args.len() == 1 => {
                 let val_ty = self.check_expr(&args[0].value, None);
                 let resolved_v = self.tctx.zonk(&val_ty, true);
@@ -166,7 +192,12 @@ impl Checker<'_> {
         call_span: Span,
     ) -> Option<Ty> {
         // Parameters may have been constructed outside this function.
-        if let (Ty::Chan(payload), "send" | "recv" | "try_recv") | (Ty::Lock(payload), "with") = (recv, method) {
+        if let (
+            Ty::Chan(payload),
+            "send" | "recv" | "try_recv" | "recv_state" | "try_send_owned" | "recv_wait" | "send_wait",
+        )
+        | (Ty::Lock(payload), "with") = (recv, method)
+        {
             if let Some(why) = self.check_boundary(&self.tctx.zonk(payload, true), Boundary::Transfer, call_span) {
                 self.diagnostics.push(
                     Diagnostic::error(format!("payload is not Send ({why})"))
@@ -226,8 +257,39 @@ impl Checker<'_> {
             (Ty::Chan(elem), "recv") if args.is_empty() => {
                 Some(Ty::Option(elem.clone()))
             }
-            (Ty::Chan(_), "try_recv") if args.is_empty() => {
+            (Ty::Chan(elem), "try_recv") if args.is_empty() => {
+                let _ = elem;
                 Some(Ty::Int(IntTy::I32))
+            }
+            (Ty::Chan(elem), "recv_state") if args.is_empty() => {
+                Some(Ty::RecvState(elem.clone()))
+            }
+            (Ty::Chan(elem), "try_send_owned") if args.len() == 1 => {
+                let got = self.check_expr(&args[0].value, Some(elem));
+                if !self.tctx.unify_coerce(&got, elem) {
+                    self.type_mismatch(args[0].span, elem, &got);
+                }
+                self.mark_moved_if_non_copy(&args[0].value, elem);
+                Some(Ty::SendOwnedResult(elem.clone()))
+            }
+            (Ty::Chan(elem), "recv_wait") if args.len() == 1 => {
+                let got = self.check_expr(&args[0].value, Some(&Ty::Int(IntTy::U64)));
+                if !self.tctx.unify_coerce(&got, &Ty::Int(IntTy::U64)) {
+                    self.type_mismatch(args[0].span, &Ty::Int(IntTy::U64), &got);
+                }
+                Some(Ty::RecvWaitResult(elem.clone()))
+            }
+            (Ty::Chan(elem), "send_wait") if args.len() == 2 => {
+                let got = self.check_expr(&args[0].value, Some(elem));
+                if !self.tctx.unify_coerce(&got, elem) {
+                    self.type_mismatch(args[0].span, elem, &got);
+                }
+                self.mark_moved_if_non_copy(&args[0].value, elem);
+                let dl = self.check_expr(&args[1].value, Some(&Ty::Int(IntTy::U64)));
+                if !self.tctx.unify_coerce(&dl, &Ty::Int(IntTy::U64)) {
+                    self.type_mismatch(args[1].span, &Ty::Int(IntTy::U64), &dl);
+                }
+                Some(Ty::SendWaitResult(elem.clone()))
             }
             (Ty::Chan(_), "close") if args.is_empty() => Some(Ty::Unit),
             (Ty::Lock(elem), "with") if args.len() == 1 => {
@@ -508,6 +570,7 @@ impl HirLinearHelper for HirModule {
     fn def_is_linear(&self, ty: &Ty) -> bool {
         match ty {
             Ty::Named(did, _) => self.def(*did).is_some_and(|d| d.attrs.is_linear),
+            Ty::BuiltinHandle(_) => true,
             _ => false,
         }
     }

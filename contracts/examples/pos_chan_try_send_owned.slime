@@ -1,0 +1,20 @@
+pub fn main() {
+    let ch: Chan<i32> = Chan.bounded(1usize)
+    match ch.try_send_owned(11i32) {
+        SendOwnedResult.Ok => (),
+        _ => { assert false },
+    }
+    match ch.try_send_owned(22i32) {
+        SendOwnedResult.Full(v) => { assert v == 22i32 },
+        _ => { assert false },
+    }
+    ch.close()
+    match ch.try_send_owned(33i32) {
+        SendOwnedResult.Closed(v) => { assert v == 33i32 },
+        _ => { assert false },
+    }
+    match ch.recv_state() {
+        RecvState.Item(v) => { assert v == 11i32 },
+        _ => { assert false },
+    }
+}

@@ -963,6 +963,10 @@ fn remap_nominal_ty(ty: &Ty, definitions: &HashMap<DefId, DefId>) -> Option<Ty> 
         Ty::MutPtr(inner) => Ty::MutPtr(map(inner)?),
         Ty::Secret(inner) => Ty::Secret(map(inner)?),
         Ty::Chan(inner) => Ty::Chan(map(inner)?),
+        Ty::RecvState(inner) => Ty::RecvState(map(inner)?),
+        Ty::SendOwnedResult(inner) => Ty::SendOwnedResult(map(inner)?),
+        Ty::RecvWaitResult(inner) => Ty::RecvWaitResult(map(inner)?),
+        Ty::SendWaitResult(inner) => Ty::SendWaitResult(map(inner)?),
         Ty::Lock(inner) => Ty::Lock(map(inner)?),
         Ty::AtomicU64 => Ty::AtomicU64,
         Ty::AtomicBool => Ty::AtomicBool,
@@ -1000,7 +1004,7 @@ fn remap_nominal_ty(ty: &Ty, definitions: &HashMap<DefId, DefId>) -> Option<Ty> 
         scalar @ (Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::Float(_) | Ty::Char
             | Ty::Str | Ty::String | Ty::GpuResource(_) | Ty::Vec(..) | Ty::Mat(_)
             | Ty::TableStats | Ty::CapacityError | Ty::HistoryError | Ty::TapeError
-            | Ty::CheckError | Ty::FmtError | Ty::ComptimeField | Ty::ComptimeVariant | Ty::ComptimeProj
+            | Ty::CheckError | Ty::FmtError | Ty::IoError | Ty::DbError | Ty::FsMeta | Ty::SockAddr | Ty::BuiltinHandle(_) | Ty::ComptimeField | Ty::ComptimeVariant | Ty::ComptimeProj
             | Ty::StrSpan | Ty::ByteSpan | Ty::StrSpan64
             | Ty::TypeParam(..) | Ty::ConstVal(_) | Ty::Capability(_) | Ty::Never) => scalar.clone(),
     })
@@ -2686,6 +2690,23 @@ impl<'a> Checker<'a> {
             }
             HirStmtKind::Expr { expr, .. } => {
                 let _ = self.check_expr(expr, None);
+                if let HirExprKind::MethodCall { base, method, .. } = &expr.kind {
+                    if matches!(method.as_str(), "send" | "try_send_owned" | "send_wait")
+                        && matches!(
+                            self.expr_types.get(&base.id).map(|t| self.tctx.resolve(t)),
+                            Some(Ty::Chan(_))
+                        )
+                    {
+                        self.diagnostics.push(
+                            Diagnostic::warning(format!(
+                                "unchecked fallible channel send `.{method}(...)`; handle the return value or discard explicitly"
+                            ))
+                            .with_code("W0401")
+                            .with_primary(expr.span, "return value dropped without checking whether the send was accepted")
+                            .with_help(format!("bind the result or write `let _ = <chan>.{method}(...)` to discard explicitly")),
+                        );
+                    }
+                }
             }
             HirStmtKind::WorkgroupVar { local, name: _, ty } => {
                 if self.current_gpu_stage != Some(slime_hir::GpuStage::Compute) {
@@ -3469,9 +3490,21 @@ impl<'a> Checker<'a> {
                 kind,
                 body,
             } => {
-                let target_ty = self.lower_hir_type(target);
+                let (target_ty, reflected_parent) = match (&kind, &target.kind) {
+                    (
+                        slime_syntax::ast::ReflectKind::Fields,
+                        HirTypeKind::Named { res: Resolution::Local(lid), args, .. },
+                    ) if args.is_empty() => (
+                        self.local_types.get(lid).cloned().unwrap_or(Ty::Error),
+                        self.reflected_types.get(lid).cloned(),
+                    ),
+                    _ => (self.lower_hir_type(target), None),
+                };
                 let resolved_t = self.tctx.resolve(&target_ty);
                 let desc_ty = match (kind, &resolved_t) {
+                    (slime_syntax::ast::ReflectKind::Fields, Ty::ComptimeVariant) => {
+                        Ty::ComptimeField
+                    }
                     (slime_syntax::ast::ReflectKind::Fields, Ty::Named(did, _)) => {
                         if let Some(s) = self.hir.structs.get(did) {
                             if s.fields.len() > 1024 {
@@ -3547,7 +3580,7 @@ impl<'a> Checker<'a> {
                 };
                 self.local_types.insert(*binder, desc_ty.clone());
                 let prev = self.comptime_env.insert(*binder, desc_ty);
-                self.reflected_types.insert(*binder, resolved_t);
+                self.reflected_types.insert(*binder, reflected_parent.unwrap_or(resolved_t));
                 let bty = self.check_block(body, Some(&Ty::Unit));
                 self.reflected_types.remove(binder);
                 if let Some(old) = prev {
@@ -4153,11 +4186,12 @@ impl<'a> Checker<'a> {
                 "name" => Ty::Str,
                 "index" => Ty::Int(IntTy::U32),
                 "field_count" => Ty::Int(IntTy::Usize),
+                "is_struct" | "is_tuple" => Ty::Bool,
                 _ => {
                     self.diagnostics.push(
                         Diagnostic::error(format!("comptime variant descriptor has no property `{field}`"))
                             .with_code("E0306")
-                            .with_primary(field_span, "expected `name`, `index`, or `field_count`"),
+                            .with_primary(field_span, "expected `name`, `index`, `field_count`, `is_struct`, or `is_tuple`"),
                     );
                     Ty::Error
                 }
@@ -4189,6 +4223,43 @@ impl<'a> Checker<'a> {
             Ty::TypeRef(inner) => {
                 if *inner == Ty::FmtError && field == "BufferTooSmall" {
                     return Ty::FmtError;
+                }
+                if *inner == Ty::IoError {
+                    const IO_VARIANTS: &[&str] = &[
+                        "NotFound", "AlreadyExists", "PermissionDenied", "WouldBlock",
+                        "ConnectionRefused", "ConnectionReset", "NoSpace", "Io",
+                        "InvalidInput", "NotSupported", "TimedOut", "Cancelled",
+                        "Eof", "LimitExceeded", "Closed", "StaleHandle", "PathEscape", "Other",
+                    ];
+                    if IO_VARIANTS.contains(&field) {
+                        return Ty::IoError;
+                    }
+                }
+                if *inner == Ty::DbError {
+                    const DB_VARIANTS: &[&str] = &[
+                        "Busy", "Locked", "Constraint", "UniqueConflict", "NullViolation",
+                        "RangeError", "NoSpace", "Io", "CommitUncertain", "SchemaMismatch",
+                        "InvalidSql", "ActiveStatements", "FinalizedHandle", "StaleHandle",
+                        "TxAlreadyClosed", "Cancelled", "TimedOut", "PermissionDenied", "Other",
+                    ];
+                    if DB_VARIANTS.contains(&field) {
+                        return Ty::DbError;
+                    }
+                }
+                match inner.as_ref() {
+                    Ty::RecvState(elem) if matches!(field, "Empty" | "Closed") => {
+                        return Ty::RecvState(elem.clone());
+                    }
+                    Ty::SendOwnedResult(elem) if field == "Ok" => {
+                        return Ty::SendOwnedResult(elem.clone());
+                    }
+                    Ty::RecvWaitResult(elem) if matches!(field, "Closed" | "TimedOut" | "Cancelled") => {
+                        return Ty::RecvWaitResult(elem.clone());
+                    }
+                    Ty::SendWaitResult(elem) if field == "Ok" => {
+                        return Ty::SendWaitResult(elem.clone());
+                    }
+                    _ => {}
                 }
                 if let Ty::Named(enum_id, _) = *inner {
                     if let Some(e) = self.hir.enums.get(&enum_id).cloned() {
@@ -5060,6 +5131,9 @@ impl<'a> Checker<'a> {
         if let Some(ret) = self.check_t12_instance_method(&resolved, method, args, call_span) {
             return ret;
         }
+        if let Ty::BuiltinHandle(hk) = resolved {
+            return self.check_builtin_handle_method(base, hk, method, args, call_span);
+        }
         if let Ty::Shared(ref inner) = resolved {
             match method {
                 "clone" if args.is_empty() => {
@@ -5110,7 +5184,7 @@ impl<'a> Checker<'a> {
                         }
                         return Ty::Bool;
                     }
-                    if method == "make_unit" && args.is_empty() {
+                    if matches!(method, "make_unit" | "make_default") && args.is_empty() {
                         return Ty::Option(Box::new(target));
                     }
                 }
@@ -5218,6 +5292,9 @@ impl<'a> Checker<'a> {
                 return Ty::Secret(Box::new(rv));
             }
             if let Some(ret) = self.check_t12_static_method(&inner, method, args, expected, call_span) {
+                return ret;
+            }
+            if let Some(ret) = self.check_builtin_enum_ctor(&inner, method, args, expected, call_span) {
                 return ret;
             }
             match (*inner, method) {
@@ -6805,8 +6882,13 @@ impl<'a> Checker<'a> {
         self.record_unavailable_cap_call(cap_name, call_span);
         let expected_arity = match (cap_name, method) {
             ("Clock", "delta_secs" | "now_ns" | "unix_ms" | "poll_ready_timers") => Some(0),
-            ("Clock", "sleep_until_ns") => Some(1),
+            ("Clock", "sleep_until_ns" | "deadline_after_ns" | "is_expired") => Some(1),
             ("Input", "pressed" | "held" | "released") => Some(1),
+            ("Fs", "open" | "rename") => Some(2),
+            ("Fs", "stat" | "sync_dir" | "remove" | "mkdir_all" | "read_dir") => Some(1),
+            ("Net", "tcp_listen") => Some(1),
+            ("Net", "tcp_connect") => Some(2),
+            ("Db", "open") => Some(2),
             _ => None,
         };
         if let Some(arity) = expected_arity {
@@ -6821,24 +6903,271 @@ impl<'a> Checker<'a> {
                 );
             }
         }
-        for a in args {
-            if (cap_name, method) == ("Clock", "sleep_until_ns") {
-                let expected = Ty::Int(IntTy::U64);
-                let got = self.check_expr(&a.value, Some(&expected));
-                if !self.tctx.unify_coerce(&got, &expected) {
-                    self.type_mismatch(a.span, &expected, &got);
+        let check_arg = |this: &mut Self, idx: usize, expected: &Ty| {
+            if let Some(a) = args.get(idx) {
+                let got = this.check_expr(&a.value, Some(expected));
+                if !this.tctx.unify_coerce(&got, expected) {
+                    this.type_mismatch(a.span, expected, &got);
                 }
-            } else {
-                let _ = self.check_expr(&a.value, None);
+            }
+        };
+        match (cap_name, method) {
+            ("Clock", "sleep_until_ns" | "deadline_after_ns" | "is_expired") => {
+                check_arg(self, 0, &Ty::Int(IntTy::U64));
+            }
+            ("Fs", "open") => {
+                check_arg(self, 0, &Ty::Str);
+                check_arg(self, 1, &Ty::Int(IntTy::U32));
+                self.module_has_linear = true;
+            }
+            ("Fs", "rename") => {
+                check_arg(self, 0, &Ty::Str);
+                check_arg(self, 1, &Ty::Str);
+            }
+            ("Fs", "stat" | "sync_dir" | "remove" | "mkdir_all" | "read_dir") => {
+                check_arg(self, 0, &Ty::Str);
+            }
+            ("Net", "tcp_listen") => {
+                check_arg(self, 0, &Ty::SockAddr);
+                self.module_has_linear = true;
+            }
+            ("Net", "tcp_connect") => {
+                check_arg(self, 0, &Ty::SockAddr);
+                check_arg(self, 1, &Ty::Int(IntTy::U64));
+                self.module_has_linear = true;
+            }
+            ("Db", "open") => {
+                check_arg(self, 0, &Ty::Str);
+                check_arg(self, 1, &Ty::Int(IntTy::U64));
+                self.module_has_linear = true;
+            }
+            _ => {
+                for a in args {
+                    let _ = self.check_expr(&a.value, None);
+                }
             }
         }
         match (cap_name, method) {
             ("Clock", "delta_secs") => Ty::Float(FloatTy::F32),
-            ("Clock", "now_ns" | "unix_ms" | "sleep_until_ns" | "poll_ready_timers") => Ty::Int(IntTy::U64),
+            ("Clock", "now_ns" | "unix_ms" | "sleep_until_ns" | "poll_ready_timers" | "deadline_after_ns") => Ty::Int(IntTy::U64),
+            ("Clock", "is_expired") => Ty::Bool,
+            ("Fs", "open") => Ty::Result(Box::new(Ty::BuiltinHandle(crate::ty::HandleKind::File)), Box::new(Ty::IoError)),
+            ("Fs", "stat") => Ty::Result(Box::new(Ty::FsMeta), Box::new(Ty::IoError)),
+            ("Fs", "rename" | "sync_dir" | "remove" | "mkdir_all") => Ty::Result(Box::new(Ty::Unit), Box::new(Ty::IoError)),
+            ("Fs", "read_dir") => Ty::Result(Box::new(Ty::VecList(Box::new(Ty::String))), Box::new(Ty::IoError)),
+            ("Net", "tcp_listen") => Ty::Result(Box::new(Ty::BuiltinHandle(crate::ty::HandleKind::TcpListener)), Box::new(Ty::IoError)),
+            ("Net", "tcp_connect") => Ty::Result(Box::new(Ty::BuiltinHandle(crate::ty::HandleKind::TcpStream)), Box::new(Ty::IoError)),
+            ("Db", "open") => Ty::Result(Box::new(Ty::BuiltinHandle(crate::ty::HandleKind::DbConn)), Box::new(Ty::DbError)),
             ("Input", "pressed" | "held" | "released") => Ty::Bool,
             ("Gpu", "draw_instanced" | "dispatch") => Ty::Unit,
             _ => Ty::Error,
         }
+    }
+
+    fn check_builtin_enum_ctor(
+        &mut self,
+        inner: &Ty,
+        method: &str,
+        args: &[HirCallArg],
+        expected: Option<&Ty>,
+        call_span: Span,
+    ) -> Option<Ty> {
+        let mk = |this: &mut Self, wrap: fn(Box<Ty>) -> Ty, fallback: Option<&Ty>| -> Ty {
+            let elem = match fallback.map(|e| this.tctx.resolve(e)) {
+                Some(Ty::RecvState(e))
+                | Some(Ty::SendOwnedResult(e))
+                | Some(Ty::RecvWaitResult(e))
+                | Some(Ty::SendWaitResult(e)) => *e,
+                _ => this.tctx.fresh(InferKind::General),
+            };
+            if let Some(a) = args.first() {
+                let got = this.check_expr(&a.value, Some(&elem));
+                if !this.tctx.unify_coerce(&got, &elem) {
+                    this.type_mismatch(a.span, &elem, &got);
+                }
+                this.mark_moved_if_non_copy(&a.value, &elem);
+            }
+            wrap(Box::new(elem))
+        };
+        match (inner, method) {
+            (Ty::RecvState(_), "Item") if args.len() == 1 => Some(mk(self, Ty::RecvState, expected)),
+            (Ty::SendOwnedResult(_), "Full" | "Closed") if args.len() == 1 => {
+                Some(mk(self, Ty::SendOwnedResult, expected))
+            }
+            (Ty::RecvWaitResult(_), "Item") if args.len() == 1 => {
+                Some(mk(self, Ty::RecvWaitResult, expected))
+            }
+            (Ty::SendWaitResult(_), "Closed" | "TimedOut" | "Cancelled") if args.len() == 1 => {
+                Some(mk(self, Ty::SendWaitResult, expected))
+            }
+            _ => {
+                let _ = call_span;
+                None
+            }
+        }
+    }
+
+    fn check_builtin_handle_method(
+        &mut self,
+        base: &HirExpr,
+        hk: crate::ty::HandleKind,
+        method: &str,
+        args: &[HirCallArg],
+        call_span: Span,
+    ) -> Ty {
+        use crate::ty::HandleKind as H;
+        self.module_has_linear = true;
+        self.require_capabilities(&[hk.cap().to_owned()], call_span);
+        let check_arg = |this: &mut Self, idx: usize, expected: &Ty| {
+            if let Some(a) = args.get(idx) {
+                let got = this.check_expr(&a.value, Some(expected));
+                if !this.tctx.unify_coerce(&got, expected) {
+                    this.type_mismatch(a.span, expected, &got);
+                }
+            }
+        };
+        let io_unit = || Ty::Result(Box::new(Ty::Unit), Box::new(Ty::IoError));
+        let io_usize = || Ty::Result(Box::new(Ty::Int(IntTy::Usize)), Box::new(Ty::IoError));
+        let db_unit = || Ty::Result(Box::new(Ty::Unit), Box::new(Ty::DbError));
+        let byte_slice = Ty::Slice(Box::new(Ty::Int(IntTy::U8)));
+        let u64_ty = Ty::Int(IntTy::U64);
+        let u32_ty = Ty::Int(IntTy::U32);
+        let i32_ty = Ty::Int(IntTy::I32);
+        let i64_ty = Ty::Int(IntTy::I64);
+        let f64_ty = Ty::Float(FloatTy::F64);
+        let ret = match (hk, method) {
+            (H::File, "read") if args.len() == 1 => {
+                check_arg(self, 0, &byte_slice);
+                io_usize()
+            }
+            (H::File, "write") if args.len() == 1 => {
+                check_arg(self, 0, &byte_slice);
+                io_usize()
+            }
+            (H::File, "sync") if args.is_empty() => io_unit(),
+            (H::File, "close") if args.is_empty() => io_unit(),
+            (H::TcpListener, "local_addr") if args.is_empty() => {
+                Ty::Result(Box::new(Ty::SockAddr), Box::new(Ty::IoError))
+            }
+            (H::TcpListener, "accept") if args.len() == 1 => {
+                check_arg(self, 0, &u64_ty);
+                Ty::Result(
+                    Box::new(Ty::Tuple(vec![Ty::BuiltinHandle(H::TcpStream), Ty::SockAddr])),
+                    Box::new(Ty::IoError),
+                )
+            }
+            (H::TcpListener, "close") if args.is_empty() => io_unit(),
+            (H::TcpStream, "read") if args.len() == 2 => {
+                check_arg(self, 0, &byte_slice);
+                check_arg(self, 1, &u64_ty);
+                io_usize()
+            }
+            (H::TcpStream, "write") if args.len() == 2 => {
+                check_arg(self, 0, &byte_slice);
+                check_arg(self, 1, &u64_ty);
+                io_usize()
+            }
+            (H::TcpStream, "poll_ready") if args.len() == 2 => {
+                check_arg(self, 0, &u32_ty);
+                check_arg(self, 1, &u64_ty);
+                Ty::Result(Box::new(u32_ty), Box::new(Ty::IoError))
+            }
+            (H::TcpStream, "shutdown_write") if args.is_empty() => io_unit(),
+            (H::TcpStream, "close") if args.is_empty() => io_unit(),
+            (H::DbConn, "prepare") if args.len() == 1 => {
+                check_arg(self, 0, &Ty::Str);
+                Ty::Result(Box::new(Ty::BuiltinHandle(H::DbStmt)), Box::new(Ty::DbError))
+            }
+            (H::DbConn, "begin_tx") if args.len() == 1 => {
+                check_arg(self, 0, &u64_ty);
+                Ty::Result(Box::new(Ty::BuiltinHandle(H::DbTx)), Box::new(Ty::DbError))
+            }
+            (H::DbConn, "set_busy_deadline") if args.len() == 1 => {
+                check_arg(self, 0, &u64_ty);
+                db_unit()
+            }
+            (H::DbConn, "schema_version") if args.is_empty() => {
+                Ty::Result(Box::new(u64_ty), Box::new(Ty::DbError))
+            }
+            (H::DbConn, "close") if args.is_empty() => db_unit(),
+            (H::DbStmt, "bind_i64") if args.len() == 2 => {
+                check_arg(self, 0, &i32_ty);
+                check_arg(self, 1, &i64_ty);
+                db_unit()
+            }
+            (H::DbStmt, "bind_f64") if args.len() == 2 => {
+                check_arg(self, 0, &i32_ty);
+                check_arg(self, 1, &f64_ty);
+                db_unit()
+            }
+            (H::DbStmt, "bind_text") if args.len() == 2 => {
+                check_arg(self, 0, &i32_ty);
+                check_arg(self, 1, &Ty::Str);
+                db_unit()
+            }
+            (H::DbStmt, "bind_blob") if args.len() == 2 => {
+                check_arg(self, 0, &i32_ty);
+                check_arg(self, 1, &byte_slice);
+                db_unit()
+            }
+            (H::DbStmt, "bind_null") if args.len() == 1 => {
+                check_arg(self, 0, &i32_ty);
+                db_unit()
+            }
+            (H::DbStmt, "query") if args.len() == 1 => {
+                check_arg(self, 0, &u64_ty);
+                Ty::Result(Box::new(Ty::BuiltinHandle(H::DbRows)), Box::new(Ty::DbError))
+            }
+            (H::DbStmt, "exec") if args.len() == 1 => {
+                check_arg(self, 0, &u64_ty);
+                Ty::Result(Box::new(u64_ty), Box::new(Ty::DbError))
+            }
+            (H::DbStmt, "finalize") if args.is_empty() => db_unit(),
+            (H::DbTx, "commit") if args.is_empty() => db_unit(),
+            (H::DbTx, "rollback") if args.is_empty() => db_unit(),
+            (H::DbRows, "col_count") if args.is_empty() => u32_ty,
+            (H::DbRows, "row_count") if args.is_empty() => u64_ty,
+            (H::DbRows, "col_name") if args.len() == 1 => {
+                check_arg(self, 0, &u32_ty);
+                Ty::Result(Box::new(Ty::String), Box::new(Ty::DbError))
+            }
+            (H::DbRows, "col_type") if args.len() == 1 => {
+                check_arg(self, 0, &u32_ty);
+                Ty::Result(Box::new(u32_ty), Box::new(Ty::DbError))
+            }
+            (H::DbRows, "get_i64") if args.len() == 2 => {
+                check_arg(self, 0, &u64_ty);
+                check_arg(self, 1, &u32_ty);
+                Ty::Result(Box::new(i64_ty), Box::new(Ty::DbError))
+            }
+            (H::DbRows, "get_f64") if args.len() == 2 => {
+                check_arg(self, 0, &u64_ty);
+                check_arg(self, 1, &u32_ty);
+                Ty::Result(Box::new(f64_ty), Box::new(Ty::DbError))
+            }
+            (H::DbRows, "get_bytes") if args.len() == 2 => {
+                check_arg(self, 0, &u64_ty);
+                check_arg(self, 1, &u32_ty);
+                Ty::Result(Box::new(Ty::VecList(Box::new(Ty::Int(IntTy::U8)))), Box::new(Ty::DbError))
+            }
+            (H::DbRows, "free") if args.is_empty() => db_unit(),
+            _ => {
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "unknown method `{method}` (or wrong argument count {}) on handle `{}`",
+                        args.len(),
+                        hk.name()
+                    ))
+                    .with_code("E0310")
+                    .with_primary(call_span, "unsupported handle operation"),
+                );
+                return Ty::Error;
+            }
+        };
+        if hk.is_consuming_method(method) {
+            self.mark_moved_if_non_copy(base, &Ty::BuiltinHandle(hk));
+        }
+        ret
     }
 
     fn emit_unknown_cap_op(
@@ -9251,7 +9580,15 @@ const BUILTIN_CAP_SPECS: &[BuiltinCapSpec] = &[
     },
     BuiltinCapSpec {
         name: "Clock",
-        methods: &["delta_secs", "now_ns", "unix_ms", "sleep_until_ns", "poll_ready_timers"],
+        methods: &[
+            "delta_secs",
+            "now_ns",
+            "unix_ms",
+            "sleep_until_ns",
+            "poll_ready_timers",
+            "deadline_after_ns",
+            "is_expired",
+        ],
         provider_ctors: &["Fixed"],
         provider_values: &[],
         runtime_active: true,
@@ -9279,16 +9616,23 @@ const BUILTIN_CAP_SPECS: &[BuiltinCapSpec] = &[
     },
     BuiltinCapSpec {
         name: "Fs",
-        methods: &[],
+        methods: &["open", "stat", "rename", "sync_dir", "remove", "mkdir_all", "read_dir"],
         provider_ctors: &["Memory"],
         provider_values: &["Memory"],
         runtime_active: true,
     },
     BuiltinCapSpec {
         name: "Net",
-        methods: &[],
+        methods: &["tcp_listen", "tcp_connect"],
         provider_ctors: &["Mock"],
         provider_values: &["Mock"],
+        runtime_active: true,
+    },
+    BuiltinCapSpec {
+        name: "Db",
+        methods: &["open"],
+        provider_ctors: &["Memory", "Sqlite"],
+        provider_values: &["Memory"],
         runtime_active: true,
     },
     BuiltinCapSpec {

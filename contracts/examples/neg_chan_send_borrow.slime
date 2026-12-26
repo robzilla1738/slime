@@ -1,0 +1,4 @@
+pub fn send_borrow(x: i32) {
+    let ch: Chan<view i32> = Chan.bounded(1usize)
+    let _ = ch.send(x)
+}

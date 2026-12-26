@@ -1,0 +1,6 @@
+pub fn unconsumed_tx(path: str, dl: u64) -> Result<(), DbError> uses { Db } {
+    let mut conn = Db.open(path, dl)?
+    let _tx = conn.begin_tx(dl)?
+    conn.close()?
+    Ok(())
+}

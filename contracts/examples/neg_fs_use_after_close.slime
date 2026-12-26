@@ -1,0 +1,5 @@
+pub fn use_after_close(path: str) -> Result<(), IoError> uses { Fs } {
+    let f = Fs.open(path, 1u32)?
+    let _ = f.close()
+    f.sync()
+}

@@ -1,0 +1,6 @@
+pub fn unchecked() {
+    let ch: Chan<i32> = Chan.bounded(1usize)
+    ch.try_send_owned(1i32)
+    ch.send(2i32)
+    ch.send_wait(3i32, 0u64)
+}

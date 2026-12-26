@@ -4,10 +4,44 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 use slime_mir::{FuncId, Module, TrapCode};
-use slime_tasks::{par_for_reduce, Chan, Lock, ScheduleMode, TaskId, TaskPool, TaskPoll};
+use slime_tasks::{
+    monotonic_now_ns, par_for_reduce, Chan, Lock, RecvState, RecvWaitState, ScheduleMode,
+    SendOwnedResult, SendWaitOutcome, SendWaitState, TaskId, TaskPool, TaskPoll,
+};
+
+struct ChanWaitNotify {
+    mu: Mutex<u64>,
+    cv: Condvar,
+}
+
+impl ChanWaitNotify {
+    fn new() -> Self {
+        Self { mu: Mutex::new(0), cv: Condvar::new() }
+    }
+
+    fn gen(&self) -> u64 {
+        *self.mu.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn notify(&self) {
+        let mut g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        *g = g.wrapping_add(1);
+        self.cv.notify_all();
+    }
+
+    fn wait_since(&self, seen: u64, timeout: Duration) {
+        let g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        if *g == seen {
+            let _ = self.cv.wait_timeout(g, timeout);
+        }
+    }
+}
+
+type ChanEntry = (Arc<Chan<Vec<u8>>>, Arc<ChanWaitNotify>);
 
 use crate::trampoline::{
     call_dispatch_with_child, snapshot_dispatch_header, with_bytes, with_bytes_mut, with_host_mut,
@@ -26,7 +60,7 @@ pub(crate) struct JitSyncState {
     pool: Mutex<Option<Arc<TaskPool>>>,
     atomic_u64s: Mutex<HashMap<u64, Arc<AtomicU64>>>,
     atomic_bools: Mutex<HashMap<u64, Arc<AtomicBool>>>,
-    chans: Mutex<HashMap<u64, Arc<Chan<Vec<u8>>>>>,
+    chans: Mutex<HashMap<u64, ChanEntry>>,
     locks: Mutex<HashMap<u64, Arc<Lock<Vec<u8>>>>>,
     lock_holders: Mutex<HashMap<u64, (TaskId, std::thread::ThreadId)>>,
     scopes: Mutex<HashMap<u64, Vec<ScopeItem>>>,
@@ -333,11 +367,28 @@ pub(super) extern "C" fn rt_atomic_bool_drop(ctx: *mut JitContext, handle: u64) 
 
 pub(super) extern "C" fn rt_chan_new(ctx: *mut JitContext, cap: u64, out: *mut u8) -> u32 {
     with_host_mut(ctx, |host| {
-        let Ok(ch) = Chan::new(cap.max(1) as usize, "mir_chan") else {
+        let notify = Arc::new(ChanWaitNotify::new());
+        let wake_n = Arc::clone(&notify);
+        let wake: Arc<dyn Fn(TaskId) + Send + Sync> = Arc::new(move |_| wake_n.notify());
+        let Ok(ch) = Chan::with_runtime(cap.max(1) as usize, "mir_chan", wake, None, None) else {
             return TrapCode::Panic as u32;
         };
         let id = host.sync.alloc_id();
-        host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).insert(id, ch);
+        host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).insert(id, (ch, notify));
+        host.alloc_count += 1;
+        if write_raw_u64(out, id) { 0 } else { TrapCode::Panic as u32 }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(super) extern "C" fn rt_chan_new_rendezvous(ctx: *mut JitContext, out: *mut u8) -> u32 {
+    with_host_mut(ctx, |host| {
+        let notify = Arc::new(ChanWaitNotify::new());
+        let wake_n = Arc::clone(&notify);
+        let wake: Arc<dyn Fn(TaskId) + Send + Sync> = Arc::new(move |_| wake_n.notify());
+        let ch = Chan::rendezvous_with_runtime("mir_chan_rdv", wake, None, None, None);
+        let id = host.sync.alloc_id();
+        host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).insert(id, (ch, notify));
         host.alloc_count += 1;
         if write_raw_u64(out, id) { 0 } else { TrapCode::Panic as u32 }
     })
@@ -355,13 +406,45 @@ pub(super) extern "C" fn rt_chan_send(
         if host.task_cancelled() {
             return TrapCode::Panic as u32;
         }
-        let ch = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
-        let Some(ch) = ch else { return TrapCode::StaleHandle as u32 };
+        let entry = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
+        let Some((ch, notify)) = entry else { return TrapCode::StaleHandle as u32 };
         let Some(item) = with_bytes(src_ptr, elem_sz as usize, |b| b.to_vec()) else {
             return TrapCode::Panic as u32;
         };
         let ok = matches!(ch.try_send(item), Ok(true));
+        if ok {
+            notify.notify();
+        }
         if write_raw_u8(out, u8::from(ok)) { 0 } else { TrapCode::Panic as u32 }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(super) extern "C" fn rt_chan_try_send_owned(
+    ctx: *mut JitContext,
+    handle: u64,
+    src_ptr: *const u8,
+    elem_sz: u32,
+    out: *mut u8,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        if host.task_cancelled() {
+            return write_raw_u32(out, (-1i32) as u32).then_some(0).unwrap_or(TrapCode::Panic as u32);
+        }
+        let entry = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
+        let Some((ch, notify)) = entry else { return TrapCode::StaleHandle as u32 };
+        let Some(item) = with_bytes(src_ptr, elem_sz as usize, |b| b.to_vec()) else {
+            return TrapCode::Panic as u32;
+        };
+        let code = match ch.try_send_owned(item) {
+            SendOwnedResult::Ok => {
+                notify.notify();
+                1i32
+            }
+            SendOwnedResult::Full(_) => 0i32,
+            SendOwnedResult::Closed(_) => -1i32,
+        };
+        if write_raw_u32(out, code as u32) { 0 } else { TrapCode::Panic as u32 }
     })
     .unwrap_or(TrapCode::Panic as u32)
 }
@@ -377,14 +460,15 @@ pub(super) extern "C" fn rt_chan_recv(
         if host.task_cancelled() {
             return TrapCode::Panic as u32;
         }
-        let ch = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
-        let Some(ch) = ch else { return TrapCode::StaleHandle as u32 };
+        let entry = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
+        let Some((ch, notify)) = entry else { return TrapCode::StaleHandle as u32 };
         match ch.try_recv() {
             Ok(Some(bytes)) => {
                 let n = (elem_sz as usize).min(bytes.len());
                 if n > 0 && with_bytes_mut(dst_ptr, n, |dst| dst.copy_from_slice(&bytes[..n])).is_none() {
                     return TrapCode::Panic as u32;
                 }
+                notify.notify();
                 if write_raw_u8(out, 1) { 0 } else { TrapCode::Panic as u32 }
             }
             _ => {
@@ -406,14 +490,15 @@ pub(super) extern "C" fn rt_chan_try_recv(
         if host.task_cancelled() {
             return TrapCode::Panic as u32;
         }
-        let ch = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
-        let Some(ch) = ch else { return TrapCode::StaleHandle as u32 };
+        let entry = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
+        let Some((ch, notify)) = entry else { return TrapCode::StaleHandle as u32 };
         let code = match ch.try_recv() {
             Ok(Some(bytes)) => {
                 let n = (elem_sz as usize).min(bytes.len());
                 if n > 0 && with_bytes_mut(dst_ptr, n, |dst| dst.copy_from_slice(&bytes[..n])).is_none() {
                     return TrapCode::Panic as u32;
                 }
+                notify.notify();
                 1u32
             }
             Ok(None) => 0u32,
@@ -424,11 +509,158 @@ pub(super) extern "C" fn rt_chan_try_recv(
     .unwrap_or(TrapCode::Panic as u32)
 }
 
+pub(super) extern "C" fn rt_chan_recv_state(
+    ctx: *mut JitContext,
+    handle: u64,
+    dst_ptr: *mut u8,
+    elem_sz: u32,
+    out: *mut u8,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        if host.task_cancelled() {
+            return TrapCode::Panic as u32;
+        }
+        let entry = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
+        let Some((ch, notify)) = entry else { return TrapCode::StaleHandle as u32 };
+        let code = match ch.recv_state() {
+            RecvState::Item(bytes) => {
+                let n = (elem_sz as usize).min(bytes.len());
+                if n > 0 && with_bytes_mut(dst_ptr, n, |dst| dst.copy_from_slice(&bytes[..n])).is_none() {
+                    return TrapCode::Panic as u32;
+                }
+                notify.notify();
+                1u32
+            }
+            RecvState::Empty => 0u32,
+            RecvState::Closed => (-1i32) as u32,
+        };
+        if write_raw_u32(out, code) { 0 } else { TrapCode::Panic as u32 }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(super) extern "C" fn rt_chan_recv_wait(
+    ctx: *mut JitContext,
+    handle: u64,
+    deadline_ns: u64,
+    dst_ptr: *mut u8,
+    elem_sz: u32,
+    out: *mut u8,
+) -> u32 {
+    let Some((entry, tid, scope_failure)) = with_host_mut(ctx, |host| {
+        let entry = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
+        (entry, host.sync.next_task_id(), host.scope_failure.clone())
+    }) else {
+        return TrapCode::Panic as u32;
+    };
+    let Some((ch, notify)) = entry else { return TrapCode::StaleHandle as u32 };
+    let is_cancelled = || scope_failure.as_ref().is_some_and(|s| s.load(Ordering::Acquire) != 0);
+    let code = loop {
+        let seen = notify.gen();
+        let now = monotonic_now_ns();
+        let cancelled = is_cancelled();
+        match ch.poll_recv_wait(tid, Some(deadline_ns), now, cancelled) {
+            RecvWaitState::Item(bytes) => {
+                let n = (elem_sz as usize).min(bytes.len());
+                if n > 0 && with_bytes_mut(dst_ptr, n, |dst| dst.copy_from_slice(&bytes[..n])).is_none() {
+                    return TrapCode::Panic as u32;
+                }
+                notify.notify();
+                break 1i32;
+            }
+            RecvWaitState::Closed => break -1i32,
+            RecvWaitState::TimedOut => break -2i32,
+            RecvWaitState::Cancelled => break -3i32,
+            RecvWaitState::Pending => {
+                let rem_ns = deadline_ns.saturating_sub(monotonic_now_ns());
+                let wait = Duration::from_nanos(rem_ns).min(Duration::from_millis(5));
+                notify.wait_since(seen, wait);
+            }
+        }
+    };
+    if write_raw_u32(out, code as u32) { 0 } else { TrapCode::Panic as u32 }
+}
+
+pub(super) extern "C" fn rt_chan_send_wait(
+    ctx: *mut JitContext,
+    handle: u64,
+    src_ptr: *const u8,
+    elem_sz: u32,
+    deadline_ns: u64,
+    out: *mut u8,
+) -> u32 {
+    let Some((entry, tid, scope_failure, item)) = with_host_mut(ctx, |host| {
+        let entry = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
+        let item = with_bytes(src_ptr, elem_sz as usize, |b| b.to_vec());
+        (entry, host.sync.next_task_id(), host.scope_failure.clone(), item)
+    }) else {
+        return TrapCode::Panic as u32;
+    };
+    let Some((ch, notify)) = entry else { return TrapCode::StaleHandle as u32 };
+    let Some(item) = item else { return TrapCode::Panic as u32 };
+    let is_cancelled = || scope_failure.as_ref().is_some_and(|s| s.load(Ordering::Acquire) != 0);
+    let seen0 = notify.gen();
+    let code = match ch.poll_send_wait(tid, item, Some(deadline_ns), monotonic_now_ns(), is_cancelled()) {
+        SendWaitState::Ok => {
+            notify.notify();
+            1i32
+        }
+        SendWaitState::Closed(_) => -1i32,
+        SendWaitState::TimedOut(_) => -2i32,
+        SendWaitState::Cancelled(_) => -3i32,
+        SendWaitState::Pending => {
+            let mut last_seen = seen0;
+            loop {
+                if is_cancelled() {
+                    if ch.cancel_send_waiter(tid).is_some() {
+                        break -3i32;
+                    }
+                    if let Some(outcome) = ch.take_send_wait_outcome(tid) {
+                        break match outcome {
+                            SendWaitOutcome::Ok => 1i32,
+                            SendWaitOutcome::Closed(_) => -1i32,
+                            SendWaitOutcome::TimedOut(_) => -2i32,
+                            SendWaitOutcome::Cancelled(_) => -3i32,
+                        };
+                    }
+                }
+                if let Some(outcome) = ch.take_send_wait_outcome(tid) {
+                    break match outcome {
+                        SendWaitOutcome::Ok => 1i32,
+                        SendWaitOutcome::Closed(_) => -1i32,
+                        SendWaitOutcome::TimedOut(_) => -2i32,
+                        SendWaitOutcome::Cancelled(_) => -3i32,
+                    };
+                }
+                let now = monotonic_now_ns();
+                if now >= deadline_ns {
+                    ch.expire_waiters(now);
+                    if let Some(outcome) = ch.take_send_wait_outcome(tid) {
+                        break match outcome {
+                            SendWaitOutcome::Ok => 1i32,
+                            SendWaitOutcome::Closed(_) => -1i32,
+                            SendWaitOutcome::TimedOut(_) => -2i32,
+                            SendWaitOutcome::Cancelled(_) => -3i32,
+                        };
+                    }
+                    continue;
+                }
+                let rem_ns = deadline_ns.saturating_sub(now);
+                let wait = Duration::from_nanos(rem_ns).min(Duration::from_millis(5));
+                notify.wait_since(last_seen, wait);
+                last_seen = notify.gen();
+            }
+        }
+    };
+    if write_raw_u32(out, code as u32) { 0 } else { TrapCode::Panic as u32 }
+}
+
 pub(super) extern "C" fn rt_chan_close(ctx: *mut JitContext, handle: u64) -> u32 {
     with_host_mut(ctx, |host| {
-        let ch = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
-        let Some(ch) = ch else { return TrapCode::StaleHandle as u32 };
+        let entry = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
+        let Some((ch, notify)) = entry else { return TrapCode::StaleHandle as u32 };
         ch.close(None);
+        notify.notify();
         0
     })
     .unwrap_or(TrapCode::Panic as u32)
@@ -436,9 +668,10 @@ pub(super) extern "C" fn rt_chan_close(ctx: *mut JitContext, handle: u64) -> u32
 
 pub(super) extern "C" fn rt_chan_drop(ctx: *mut JitContext, handle: u64) -> u32 {
     with_host_mut(ctx, |host| {
-        if host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle).is_none() {
+        let Some((_, notify)) = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle) else {
             return TrapCode::StaleHandle as u32;
-        }
+        };
+        notify.notify();
         host.free_count += 1;
         host.drop_count += 1;
         0

@@ -1106,6 +1106,14 @@ typedef struct st_recv_handoff_t {
     uint8_t *item;
 } st_recv_handoff_t;
 
+typedef struct st_blk_node_t {
+    const void *src;
+    void *dst;
+    bool done;
+    struct st_blk_node_t *prev;
+    struct st_blk_node_t *next;
+} st_blk_node_t;
+
 struct slime_chan_t {
     slime_task_pool_t *pool;
     slime_sync_id_t id;
@@ -1113,6 +1121,12 @@ struct slime_chan_t {
     size_t cap;
     size_t elem_size;
     st_mutex_t mu;
+    st_cond_t wait_cv;
+    uint64_t wait_gen;
+    st_blk_node_t *blk_send_head;
+    st_blk_node_t *blk_send_tail;
+    st_blk_node_t *blk_recv_head;
+    st_blk_node_t *blk_recv_tail;
     uint8_t *buf;
     size_t head;
     size_t len;
@@ -1143,6 +1157,53 @@ struct slime_chan_t {
     size_t in_timer_scan;
     bool destroying;
 };
+
+static void chan_notify_locked(slime_chan_t *c) {
+    c->wait_gen++;
+    st_cond_broadcast(&c->wait_cv);
+}
+
+static void blk_push_tail(st_blk_node_t **head, st_blk_node_t **tail, st_blk_node_t *node) {
+    node->prev = *tail;
+    node->next = NULL;
+    if (*tail) {
+        (*tail)->next = node;
+    } else {
+        *head = node;
+    }
+    *tail = node;
+}
+
+static st_blk_node_t *blk_pop_head(st_blk_node_t **head, st_blk_node_t **tail) {
+    st_blk_node_t *n = *head;
+    if (!n) {
+        return NULL;
+    }
+    *head = n->next;
+    if (*head) {
+        (*head)->prev = NULL;
+    } else {
+        *tail = NULL;
+    }
+    n->prev = NULL;
+    n->next = NULL;
+    return n;
+}
+
+static void blk_unlink(st_blk_node_t **head, st_blk_node_t **tail, st_blk_node_t *node) {
+    if (node->prev) {
+        node->prev->next = node->next;
+    } else if (*head == node) {
+        *head = node->next;
+    }
+    if (node->next) {
+        node->next->prev = node->prev;
+    } else if (*tail == node) {
+        *tail = node->prev;
+    }
+    node->prev = NULL;
+    node->next = NULL;
+}
 
 static bool chan_enter_timer_scan_locked(slime_chan_t *c) {
     if (c && !c->destroying) {
@@ -1185,6 +1246,7 @@ static slime_chan_t *chan_create_internal(
         }
     }
     st_mutex_init(&c->mu);
+    st_cond_init(&c->wait_cv);
     pool_register_chan(pool, c);
     return c;
 }
@@ -1246,6 +1308,7 @@ void slime_chan_destroy(slime_chan_t *chan) {
     free(chan->recv_handoffs);
     free(chan->recv_timed_out);
     free(chan->buf);
+    st_cond_destroy(&chan->wait_cv);
     st_mutex_destroy(&chan->mu);
     free(chan);
 }
@@ -1446,6 +1509,17 @@ int slime_chan_poll_send_wait(
         return -1;
     }
     if (chan->cap == 0) {
+        st_blk_node_t *br = blk_pop_head(&chan->blk_recv_head, &chan->blk_recv_tail);
+        if (br) {
+            memcpy(br->dst, item, chan->elem_size);
+            br->done = true;
+            seq = ++chan->seq;
+            chan->sent_total++;
+            chan->recv_total++;
+            chan_notify_locked(chan);
+            st_mutex_unlock(&chan->mu);
+            return 1;
+        }
         st_mutex_lock(&chan->pool->mu);
         slime_task_id_t rtid = pop_live_recv_waiter_locked(chan);
         if (rtid != 0) {
@@ -1481,6 +1555,7 @@ int slime_chan_poll_send_wait(
         note_peak_len(chan);
         seq = ++chan->seq;
         chan->sent_total++;
+        chan_notify_locked(chan);
         st_mutex_lock(&chan->pool->mu);
         st_task_entry_t *te = slot_get_locked(chan->pool, task_id);
         if (te && te->waiting_chan == chan) {
@@ -1650,6 +1725,7 @@ int slime_chan_poll_recv_wait(
         memcpy(out_item, chan->buf + chan->head * chan->elem_size, chan->elem_size);
         chan->head = (chan->head + 1) % chan->cap;
         chan->len--;
+        chan_notify_locked(chan);
         (void)take_recv_timed_out_locked(chan, task_id);
         rseq = ++chan->seq;
         chan->recv_total++;
@@ -1834,6 +1910,17 @@ int slime_chan_try_send_owned(slime_chan_t *chan, const void *item, void *out_re
         return -1;
     }
     if (chan->cap == 0) {
+        st_blk_node_t *br = blk_pop_head(&chan->blk_recv_head, &chan->blk_recv_tail);
+        if (br) {
+            memcpy(br->dst, item, chan->elem_size);
+            br->done = true;
+            seq = ++chan->seq;
+            chan->sent_total++;
+            chan->recv_total++;
+            chan_notify_locked(chan);
+            st_mutex_unlock(&chan->mu);
+            return 1;
+        }
         st_mutex_lock(&chan->pool->mu);
         slime_task_id_t rtid = pop_live_recv_waiter_locked(chan);
         if (rtid == 0) {
@@ -1877,6 +1964,7 @@ int slime_chan_try_send_owned(slime_chan_t *chan, const void *item, void *out_re
         note_peak_len(chan);
         seq = ++chan->seq;
         chan->sent_total++;
+        chan_notify_locked(chan);
         st_mutex_lock(&chan->pool->mu);
         wake_recv = pop_live_recv_waiter_locked(chan);
         if (wake_recv != 0) {
@@ -1913,6 +2001,16 @@ int slime_chan_recv_state(slime_chan_t *chan, void *out_item) {
     uint64_t sseq = 0;
     st_mutex_lock(&chan->mu);
     if (chan->len == 0) {
+        if (chan->cap == 0 && chan->blk_send_head) {
+            st_blk_node_t *bs = blk_pop_head(&chan->blk_send_head, &chan->blk_send_tail);
+            memcpy(out_item, bs->src, chan->elem_size);
+            bs->done = true;
+            chan->sent_total++;
+            chan->recv_total++;
+            chan_notify_locked(chan);
+            st_mutex_unlock(&chan->mu);
+            return 1;
+        }
         if (chan->cap == 0 && chan->sw_len > 0) {
             st_mutex_lock(&chan->pool->mu);
             while (chan->sw_len > 0) {
@@ -1949,6 +2047,7 @@ int slime_chan_recv_state(slime_chan_t *chan, void *out_item) {
     memcpy(out_item, chan->buf + chan->head * chan->elem_size, chan->elem_size);
     chan->head = (chan->head + 1) % chan->cap;
     chan->len--;
+    chan_notify_locked(chan);
     rseq = ++chan->seq;
     chan->recv_total++;
     st_mutex_lock(&chan->pool->mu);
@@ -2178,6 +2277,245 @@ void slime_chan_get_stats(slime_chan_t *chan, slime_chan_stats_t *out_stats) {
     st_mutex_unlock(&chan->mu);
 }
 
+int slime_chan_recv_wait_blocking(slime_chan_t *chan, uint64_t deadline_ns, void *out_item) {
+    if (!chan || !out_item) {
+        return -1;
+    }
+    for (;;) {
+        if (chan->cap > 0) {
+            int rc = slime_chan_recv_state(chan, out_item);
+            if (rc != 0) {
+                return rc;
+            }
+            st_mutex_lock(&chan->mu);
+            if (chan->len > 0 || chan->sw_len > 0) {
+                st_mutex_unlock(&chan->mu);
+                continue;
+            }
+            if (chan->closed) {
+                st_mutex_unlock(&chan->mu);
+                return -1;
+            }
+            uint64_t now = slime_monotonic_now_ns();
+            if (now >= deadline_ns) {
+                st_mutex_unlock(&chan->mu);
+                return -2;
+            }
+            uint64_t rem_ns = deadline_ns - now;
+            unsigned long ms = (unsigned long)(rem_ns / 1000000ULL);
+            if (ms == 0) {
+                ms = 1;
+            } else if (ms > 5) {
+                ms = 5;
+            }
+            st_cond_wait_ms(&chan->wait_cv, &chan->mu, ms);
+            st_mutex_unlock(&chan->mu);
+            continue;
+        }
+        /* Zero-capacity rendezvous path. */
+        st_mutex_lock(&chan->mu);
+        if (chan->blk_send_head) {
+            st_blk_node_t *bs = blk_pop_head(&chan->blk_send_head, &chan->blk_send_tail);
+            memcpy(out_item, bs->src, chan->elem_size);
+            bs->done = true;
+            chan->sent_total++;
+            chan->recv_total++;
+            chan_notify_locked(chan);
+            st_mutex_unlock(&chan->mu);
+            return 1;
+        }
+        if (chan->sw_len > 0) {
+            st_mutex_unlock(&chan->mu);
+            int rc = slime_chan_recv_state(chan, out_item);
+            if (rc != 0) {
+                return rc;
+            }
+            continue;
+        }
+        if (chan->closed) {
+            st_mutex_unlock(&chan->mu);
+            return -1;
+        }
+        uint64_t now = slime_monotonic_now_ns();
+        if (now >= deadline_ns) {
+            st_mutex_unlock(&chan->mu);
+            return -2;
+        }
+        st_blk_node_t node;
+        node.src = NULL;
+        node.dst = out_item;
+        node.done = false;
+        blk_push_tail(&chan->blk_recv_head, &chan->blk_recv_tail, &node);
+        chan_notify_locked(chan);
+        int result = 0;
+        for (;;) {
+            if (node.done) {
+                result = 1;
+                break;
+            }
+            if (chan->closed) {
+                blk_unlink(&chan->blk_recv_head, &chan->blk_recv_tail, &node);
+                result = -1;
+                break;
+            }
+            if (chan->sw_len > 0) {
+                blk_unlink(&chan->blk_recv_head, &chan->blk_recv_tail, &node);
+                result = 0;
+                break;
+            }
+            now = slime_monotonic_now_ns();
+            if (now >= deadline_ns) {
+                blk_unlink(&chan->blk_recv_head, &chan->blk_recv_tail, &node);
+                result = -2;
+                break;
+            }
+            uint64_t rem_ns = deadline_ns - now;
+            unsigned long ms = (unsigned long)(rem_ns / 1000000ULL);
+            if (ms == 0) {
+                ms = 1;
+            } else if (ms > 5) {
+                ms = 5;
+            }
+            st_cond_wait_ms(&chan->wait_cv, &chan->mu, ms);
+        }
+        st_mutex_unlock(&chan->mu);
+        if (result != 0) {
+            return result;
+        }
+    }
+}
+
+int slime_chan_send_wait_blocking(
+    slime_chan_t *chan,
+    const void *item,
+    uint64_t deadline_ns,
+    void *out_rejected) {
+    if (!chan || !item) {
+        return -1;
+    }
+    for (;;) {
+        if (chan->cap > 0) {
+            int rc = slime_chan_try_send_owned(chan, item, out_rejected);
+            if (rc != 0) {
+                return rc;
+            }
+            st_mutex_lock(&chan->mu);
+            if (chan->len < chan->cap || chan->rw_len > 0) {
+                st_mutex_unlock(&chan->mu);
+                continue;
+            }
+            if (chan->closed) {
+                st_mutex_unlock(&chan->mu);
+                if (out_rejected) {
+                    memcpy(out_rejected, item, chan->elem_size);
+                }
+                return -1;
+            }
+            uint64_t now = slime_monotonic_now_ns();
+            if (now >= deadline_ns) {
+                st_mutex_unlock(&chan->mu);
+                if (out_rejected) {
+                    memcpy(out_rejected, item, chan->elem_size);
+                }
+                return -2;
+            }
+            uint64_t rem_ns = deadline_ns - now;
+            unsigned long ms = (unsigned long)(rem_ns / 1000000ULL);
+            if (ms == 0) {
+                ms = 1;
+            } else if (ms > 5) {
+                ms = 5;
+            }
+            st_cond_wait_ms(&chan->wait_cv, &chan->mu, ms);
+            st_mutex_unlock(&chan->mu);
+            continue;
+        }
+        /* Zero-capacity rendezvous path. */
+        st_mutex_lock(&chan->mu);
+        if (chan->closed) {
+            chan->rejected_closed_total++;
+            st_mutex_unlock(&chan->mu);
+            if (out_rejected) {
+                memcpy(out_rejected, item, chan->elem_size);
+            }
+            return -1;
+        }
+        if (chan->blk_recv_head) {
+            st_blk_node_t *br = blk_pop_head(&chan->blk_recv_head, &chan->blk_recv_tail);
+            memcpy(br->dst, item, chan->elem_size);
+            br->done = true;
+            chan->sent_total++;
+            chan->recv_total++;
+            chan_notify_locked(chan);
+            st_mutex_unlock(&chan->mu);
+            return 1;
+        }
+        if (chan->rw_len > 0) {
+            st_mutex_unlock(&chan->mu);
+            int rc = slime_chan_try_send_owned(chan, item, out_rejected);
+            if (rc != 0) {
+                return rc;
+            }
+            continue;
+        }
+        uint64_t now = slime_monotonic_now_ns();
+        if (now >= deadline_ns) {
+            st_mutex_unlock(&chan->mu);
+            if (out_rejected) {
+                memcpy(out_rejected, item, chan->elem_size);
+            }
+            return -2;
+        }
+        st_blk_node_t node;
+        node.src = item;
+        node.dst = NULL;
+        node.done = false;
+        blk_push_tail(&chan->blk_send_head, &chan->blk_send_tail, &node);
+        chan_notify_locked(chan);
+        int result = 0;
+        for (;;) {
+            if (node.done) {
+                result = 1;
+                break;
+            }
+            if (chan->closed) {
+                blk_unlink(&chan->blk_send_head, &chan->blk_send_tail, &node);
+                result = -1;
+                break;
+            }
+            if (chan->rw_len > 0) {
+                blk_unlink(&chan->blk_send_head, &chan->blk_send_tail, &node);
+                result = 0;
+                break;
+            }
+            now = slime_monotonic_now_ns();
+            if (now >= deadline_ns) {
+                blk_unlink(&chan->blk_send_head, &chan->blk_send_tail, &node);
+                result = -2;
+                break;
+            }
+            uint64_t rem_ns = deadline_ns - now;
+            unsigned long ms = (unsigned long)(rem_ns / 1000000ULL);
+            if (ms == 0) {
+                ms = 1;
+            } else if (ms > 5) {
+                ms = 5;
+            }
+            st_cond_wait_ms(&chan->wait_cv, &chan->mu, ms);
+        }
+        st_mutex_unlock(&chan->mu);
+        if (result < 0) {
+            if (out_rejected) {
+                memcpy(out_rejected, item, chan->elem_size);
+            }
+            return result;
+        }
+        if (result == 1) {
+            return 1;
+        }
+    }
+}
+
 size_t slime_chan_waiter_count(slime_chan_t *chan) {
     if (!chan) {
         return 0;
@@ -2203,6 +2541,7 @@ void slime_chan_close(slime_chan_t *chan, slime_task_id_t by_task) {
         return;
     }
     chan->closed = true;
+    chan_notify_locked(chan);
     seq = ++chan->seq;
     old_sw = chan->send_waiters;
     sw_len = chan->sw_len;
