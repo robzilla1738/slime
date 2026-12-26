@@ -14,28 +14,33 @@
 
 #include "slime_io_v1.h"
 
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
 static slime_net_v1_t *s_net = NULL;
 static int s_net_port_restricted = 0;
 static uint16_t s_net_allowed_port = 0;
+static pthread_once_t s_net_once = PTHREAD_ONCE_INIT;
 
-static slime_net_v1_t *cap_net(void) {
-    if (s_net) return s_net;
+static void init_net(void) {
     const char *grant = getenv("SLIME_GRANT_NET");
     if (grant && strcmp(grant, "loopback") == 0) {
-        if (slime_net_v1_create_loopback(256u, &s_net) == SLIME_IO_OK) return s_net;
+        if (slime_net_v1_create_loopback(256u, &s_net) == SLIME_IO_OK) return;
     } else if (grant && strncmp(grant, "127.0.0.1:", 10) == 0) {
         char *end = NULL;
         long p = strtol(grant + 10, &end, 10);
         if (end && *end == '\0' && p >= 0 && p <= 65535) {
             s_net_port_restricted = 1;
             s_net_allowed_port = (uint16_t)p;
-            if (slime_net_v1_create_loopback(256u, &s_net) == SLIME_IO_OK) return s_net;
+            if (slime_net_v1_create_loopback(256u, &s_net) == SLIME_IO_OK) return;
         }
     }
     (void)slime_net_v1_create_denied(&s_net);
+}
+
+static slime_net_v1_t *cap_net(void) {
+    (void)pthread_once(&s_net_once, init_net);
     return s_net;
 }
 

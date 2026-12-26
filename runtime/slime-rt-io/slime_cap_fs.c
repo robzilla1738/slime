@@ -14,22 +14,27 @@
 
 #include "slime_io_v1.h"
 
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
 static slime_io_v1_fs_t *s_fs = NULL;
+static pthread_once_t s_fs_once = PTHREAD_ONCE_INIT;
 
-static slime_io_v1_fs_t *cap_fs(void) {
-    if (s_fs) return s_fs;
+static void init_fs(void) {
     const char *root = getenv("SLIME_GRANT_FS_ROOT");
     if (root && root[0] != '\0') {
         const char *ro_env = getenv("SLIME_GRANT_FS_RO");
         int ro = (ro_env && strcmp(ro_env, "1") == 0) ? 1 : 0;
         if (slime_io_v1_fs_create_rooted(root, ro, 256u, &s_fs) == SLIME_IO_OK) {
-            return s_fs;
+            return;
         }
     }
     (void)slime_io_v1_fs_create_denied(&s_fs);
+}
+
+static slime_io_v1_fs_t *cap_fs(void) {
+    (void)pthread_once(&s_fs_once, init_fs);
     return s_fs;
 }
 

@@ -19,6 +19,7 @@ const DB_RPC_MAIN_C: &str = r#"
 #include <stdlib.h>
 #include <string.h>
 
+extern uint64_t slime_store_v1_monotonic_now_ns(void);
 extern uint32_t slime_cap_db_open(const uint8_t *p, uint64_t l, uint64_t dl, uint64_t *out);
 extern uint32_t slime_cap_db_dbconn_prepare(uint64_t h, const uint8_t *p, uint64_t l, uint64_t *out);
 extern uint32_t slime_cap_db_dbconn_begin_tx(uint64_t h, uint64_t dl, uint64_t *out);
@@ -58,7 +59,14 @@ static uint64_t rd_u64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return 
 static int64_t  rd_i64(const uint8_t *p) { int64_t v;  memcpy(&v, p, 8); return v; }
 static double   rd_f64(const uint8_t *p) { double v;   memcpy(&v, p, 8); return v; }
 
+static uint64_t abs_dl(uint64_t rem) {
+    if (rem == 0ULL || rem == UINT64_MAX) return rem;
+    uint64_t now = slime_store_v1_monotonic_now_ns();
+    return (rem > UINT64_MAX - now) ? UINT64_MAX : (now + rem);
+}
+
 int main(void) {
+    const uint32_t max_frame = 16u * 1024u * 1024u;
     uint8_t *buf = NULL;
     size_t cap = 0;
     for (;;) {
@@ -66,6 +74,10 @@ int main(void) {
         if (!read_all(hdr, 5)) break;
         uint8_t op = hdr[0];
         uint32_t len = rd_u32(hdr + 1);
+        if (len > max_frame) {
+            write_resp(255u, NULL, 0);
+            break;
+        }
         if (len > cap) {
             uint8_t *nb = (uint8_t *)realloc(buf, len ? len : 1);
             if (!nb) break;
@@ -81,30 +93,77 @@ int main(void) {
         const uint8_t *ptr = NULL;
         uint64_t plen = 0;
         switch (op) {
-            case 1: rc = slime_cap_db_open(buf + 8, len - 8, rd_u64(buf), &u64); write_resp(rc, &u64, 8); continue;
-            case 2: rc = slime_cap_db_dbconn_prepare(rd_u64(buf), buf + 8, len - 8, &u64); write_resp(rc, &u64, 8); continue;
-            case 3: rc = slime_cap_db_dbconn_begin_tx(rd_u64(buf), rd_u64(buf + 8), &u64); write_resp(rc, &u64, 8); continue;
-            case 4: rc = slime_cap_db_dbconn_set_busy_deadline(rd_u64(buf), rd_u64(buf + 8)); break;
-            case 5: rc = slime_cap_db_dbconn_schema_version(rd_u64(buf), &u64); write_resp(rc, &u64, 8); continue;
-            case 6: rc = slime_cap_db_dbconn_close(rd_u64(buf)); break;
-            case 7: rc = slime_cap_db_dbstmt_bind_i64(rd_u64(buf), rd_i32(buf + 8), rd_i64(buf + 12)); break;
-            case 8: rc = slime_cap_db_dbstmt_bind_f64(rd_u64(buf), rd_i32(buf + 8), rd_f64(buf + 12)); break;
-            case 9: rc = slime_cap_db_dbstmt_bind_text(rd_u64(buf), rd_i32(buf + 8), buf + 12, len - 12); break;
-            case 10: rc = slime_cap_db_dbstmt_bind_blob(rd_u64(buf), rd_i32(buf + 8), buf + 12, len - 12); break;
-            case 11: rc = slime_cap_db_dbstmt_bind_null(rd_u64(buf), rd_i32(buf + 8)); break;
-            case 12: rc = slime_cap_db_dbstmt_query(rd_u64(buf), rd_u64(buf + 8), &u64); write_resp(rc, &u64, 8); continue;
-            case 13: rc = slime_cap_db_dbstmt_exec(rd_u64(buf), rd_u64(buf + 8), &u64); write_resp(rc, &u64, 8); continue;
-            case 14: rc = slime_cap_db_dbstmt_finalize(rd_u64(buf)); break;
-            case 15: rc = slime_cap_db_dbtx_commit(rd_u64(buf)); break;
-            case 16: rc = slime_cap_db_dbtx_rollback(rd_u64(buf)); break;
-            case 17: u32 = slime_cap_db_dbrows_col_count(rd_u64(buf)); write_resp(0, &u32, 4); continue;
-            case 18: u32 = slime_cap_db_dbrows_row_count(rd_u64(buf)); write_resp(0, &u32, 4); continue;
-            case 19: rc = slime_cap_db_dbrows_col_name_ptr(rd_u64(buf), rd_u32(buf + 8), &ptr, &plen); write_resp(rc, ptr, (uint32_t)plen); continue;
-            case 20: rc = slime_cap_db_dbrows_cell_type(rd_u64(buf), rd_u32(buf + 8), rd_u32(buf + 12), &u32); write_resp(rc, &u32, 4); continue;
-            case 21: rc = slime_cap_db_dbrows_cell_i64(rd_u64(buf), rd_u32(buf + 8), rd_u32(buf + 12), &i64); write_resp(rc, &i64, 8); continue;
-            case 22: rc = slime_cap_db_dbrows_cell_f64(rd_u64(buf), rd_u32(buf + 8), rd_u32(buf + 12), &f64); write_resp(rc, &f64, 8); continue;
-            case 23: rc = slime_cap_db_dbrows_cell_bytes_ptr(rd_u64(buf), rd_u32(buf + 8), rd_u32(buf + 12), &ptr, &plen); write_resp(rc, ptr, (uint32_t)plen); continue;
-            case 24: rc = slime_cap_db_dbrows_free(rd_u64(buf)); break;
+            case 1:
+                if (len < 8u) break;
+                rc = slime_cap_db_open(buf + 8, len - 8u, abs_dl(rd_u64(buf)), &u64);
+                write_resp(rc, &u64, 8);
+                continue;
+            case 2:
+                if (len < 8u) break;
+                rc = slime_cap_db_dbconn_prepare(rd_u64(buf), buf + 8, len - 8u, &u64);
+                write_resp(rc, &u64, 8);
+                continue;
+            case 3:
+                if (len < 16u) break;
+                rc = slime_cap_db_dbconn_begin_tx(rd_u64(buf), abs_dl(rd_u64(buf + 8)), &u64);
+                write_resp(rc, &u64, 8);
+                continue;
+            case 4:
+                if (len < 16u) break;
+                rc = slime_cap_db_dbconn_set_busy_deadline(rd_u64(buf), abs_dl(rd_u64(buf + 8)));
+                break;
+            case 5:
+                if (len < 8u) break;
+                rc = slime_cap_db_dbconn_schema_version(rd_u64(buf), &u64);
+                write_resp(rc, &u64, 8);
+                continue;
+            case 6: if (len < 8u) break; rc = slime_cap_db_dbconn_close(rd_u64(buf)); break;
+            case 7: if (len < 20u) break; rc = slime_cap_db_dbstmt_bind_i64(rd_u64(buf), rd_i32(buf + 8), rd_i64(buf + 12)); break;
+            case 8: if (len < 20u) break; rc = slime_cap_db_dbstmt_bind_f64(rd_u64(buf), rd_i32(buf + 8), rd_f64(buf + 12)); break;
+            case 9: if (len < 12u) break; rc = slime_cap_db_dbstmt_bind_text(rd_u64(buf), rd_i32(buf + 8), buf + 12, len - 12u); break;
+            case 10: if (len < 12u) break; rc = slime_cap_db_dbstmt_bind_blob(rd_u64(buf), rd_i32(buf + 8), buf + 12, len - 12u); break;
+            case 11: if (len < 12u) break; rc = slime_cap_db_dbstmt_bind_null(rd_u64(buf), rd_i32(buf + 8)); break;
+            case 12:
+                if (len < 16u) break;
+                rc = slime_cap_db_dbstmt_query(rd_u64(buf), abs_dl(rd_u64(buf + 8)), &u64);
+                write_resp(rc, &u64, 8);
+                continue;
+            case 13:
+                if (len < 16u) break;
+                rc = slime_cap_db_dbstmt_exec(rd_u64(buf), abs_dl(rd_u64(buf + 8)), &u64);
+                write_resp(rc, &u64, 8);
+                continue;
+            case 14: if (len < 8u) break; rc = slime_cap_db_dbstmt_finalize(rd_u64(buf)); break;
+            case 15: if (len < 8u) break; rc = slime_cap_db_dbtx_commit(rd_u64(buf)); break;
+            case 16: if (len < 8u) break; rc = slime_cap_db_dbtx_rollback(rd_u64(buf)); break;
+            case 17: if (len < 8u) break; u32 = slime_cap_db_dbrows_col_count(rd_u64(buf)); write_resp(0, &u32, 4); continue;
+            case 18: if (len < 8u) break; u32 = slime_cap_db_dbrows_row_count(rd_u64(buf)); write_resp(0, &u32, 4); continue;
+            case 19:
+                if (len < 12u) break;
+                rc = slime_cap_db_dbrows_col_name_ptr(rd_u64(buf), rd_u32(buf + 8), &ptr, &plen);
+                write_resp(rc, ptr, (uint32_t)plen);
+                continue;
+            case 20:
+                if (len < 16u) break;
+                rc = slime_cap_db_dbrows_cell_type(rd_u64(buf), rd_u32(buf + 8), rd_u32(buf + 12), &u32);
+                write_resp(rc, &u32, 4);
+                continue;
+            case 21:
+                if (len < 16u) break;
+                rc = slime_cap_db_dbrows_cell_i64(rd_u64(buf), rd_u32(buf + 8), rd_u32(buf + 12), &i64);
+                write_resp(rc, &i64, 8);
+                continue;
+            case 22:
+                if (len < 16u) break;
+                rc = slime_cap_db_dbrows_cell_f64(rd_u64(buf), rd_u32(buf + 8), rd_u32(buf + 12), &f64);
+                write_resp(rc, &f64, 8);
+                continue;
+            case 23:
+                if (len < 16u) break;
+                rc = slime_cap_db_dbrows_cell_bytes_ptr(rd_u64(buf), rd_u32(buf + 8), rd_u32(buf + 12), &ptr, &plen);
+                write_resp(rc, ptr, (uint32_t)plen);
+                continue;
+            case 24: if (len < 8u) break; rc = slime_cap_db_dbrows_free(rd_u64(buf)); break;
             default: break;
         }
         write_resp(rc, NULL, 0);
@@ -149,6 +208,15 @@ impl DbRpcClient {
         self.stdout = child.stdout.take();
         self.child = Some(child);
         Ok(())
+    }
+
+    pub(crate) fn translate_deadline(dl: u64) -> u64 {
+        if dl == 0 || dl == u64::MAX {
+            return dl;
+        }
+        let now = slime_io::monotonic_now_ns();
+        // Keep past deadlines non-zero (1 ns remaining) so `0` retains its non-blocking sentinel meaning.
+        dl.saturating_sub(now).max(1)
     }
 
     pub(crate) fn call(&mut self, op: u8, payload: &[u8]) -> Result<(u32, Vec<u8>), u32> {

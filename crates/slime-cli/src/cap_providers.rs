@@ -323,9 +323,9 @@ impl CapabilityProvider for HostCapabilities {
             },
             Self::RealOs { fs, net, clock, rng, env, args: os_args, db, .. } => match cap {
                 "Fs" => call_fs_handle(fs, method, args),
-                "Net" => call_net_handle(net, clock, method, args),
+                "Net" => call_net_handle(net, clock, true, method, args),
                 "Clock" => call_clock(clock, method, args),
-                "Db" => call_db(db, method, args),
+                "Db" => call_db(db, true, method, args),
                 "Random" => rng.as_mut().map_or(Err(TrapCode::MissingCapability), |r| call_random(r, method)),
                 "Env" => call_env(env, method, args),
                 "Args" => call_args(os_args, method),
@@ -336,7 +336,7 @@ impl CapabilityProvider for HostCapabilities {
                 "Fs" => call_fs_mem(&mut m.fs, method, args),
                 "Net" => call_net_mem(&mut m.net, &mut m.clock, method, args),
                 "Clock" => call_clock(&mut m.clock, method, args),
-                "Db" => call_db(&mut m.db, method, args),
+                "Db" => call_db(&mut m.db, false, method, args),
                 "Random" => call_random(&mut m.rng, method),
                 "Env" => call_env(&m.env, method, args),
                 "Args" => call_args(&m.args, method),
@@ -485,9 +485,43 @@ fn call_fs_mem(fs: &mut MemFs, method: &str, args: &[Value]) -> Result<Value, Tr
     }
 }
 
+fn wait_until_deadline<T, C: ClockCap>(
+    clock: &mut C,
+    allow_sleep: bool,
+    dl: u64,
+    mut op: impl FnMut() -> slime_io::IoResult<T>,
+) -> slime_io::IoResult<T> {
+    loop {
+        match op() {
+            Err(e) if e.kind == IoErrorKind::WouldBlock => {
+                if dl == 0 {
+                    return Err(e);
+                }
+                if dl != u64::MAX {
+                    let now = clock.now_ns();
+                    if now >= dl {
+                        return Err(slime_io::IoError::new(IoErrorKind::TimedOut, "deadline exceeded"));
+                    }
+                    if !allow_sleep {
+                        return Err(e);
+                    }
+                    let rem = dl - now;
+                    std::thread::sleep(std::time::Duration::from_nanos(rem.min(1_000_000)));
+                } else if allow_sleep {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                } else {
+                    return Err(e);
+                }
+            }
+            other => return other,
+        }
+    }
+}
+
 fn call_net_handle<N: NetHandleCap, C: ClockCap>(
     net: &mut N,
     clock: &mut C,
+    allow_sleep: bool,
     method: &str,
     args: &[Value],
 ) -> Result<Value, TrapCode> {
@@ -501,7 +535,8 @@ fn call_net_handle<N: NetHandleCap, C: ClockCap>(
         }
         "tcp_connect" => {
             let addr = parse_sockaddr_val(args.first())?;
-            Ok(match net.connect_tcp(addr) {
+            let dl = val_to_u64(args.get(1))?;
+            Ok(match wait_until_deadline(clock, allow_sleep, dl, || net.connect_tcp(addr)) {
                 Ok(h) => res_ok(Value::U64(h.0.raw())),
                 Err(e) => res_err(e.kind),
             })
@@ -515,7 +550,8 @@ fn call_net_handle<N: NetHandleCap, C: ClockCap>(
         }
         "tcplistener_accept" => {
             let h = ListenerHandle(HandleId(val_to_u64(args.first())?));
-            Ok(match net.accept_tcp(h) {
+            let dl = val_to_u64(args.get(1))?;
+            Ok(match wait_until_deadline(clock, allow_sleep, dl, || net.accept_tcp(h)) {
                 Ok((s, peer)) => res_ok(Value::Tuple(vec![Value::U64(s.0.raw()), pack_sockaddr_val(peer)])),
                 Err(e) => res_err(e.kind),
             })
@@ -530,8 +566,9 @@ fn call_net_handle<N: NetHandleCap, C: ClockCap>(
         "tcpstream_read_into" => {
             let h = StreamHandle(HandleId(val_to_u64(args.first())?));
             let cap = (val_to_u64(args.get(1))? as usize).min(1_048_576);
+            let dl = val_to_u64(args.get(2))?;
             let mut buf = vec![0u8; cap];
-            Ok(match net.read_stream(h, &mut buf) {
+            Ok(match wait_until_deadline(clock, allow_sleep, dl, || net.read_stream(h, &mut buf)) {
                 Ok(n) => res_ok(bytes_to_val(&buf[..n])),
                 Err(e) => res_err(e.kind),
             })
@@ -539,7 +576,8 @@ fn call_net_handle<N: NetHandleCap, C: ClockCap>(
         "tcpstream_write" => {
             let h = StreamHandle(HandleId(val_to_u64(args.first())?));
             let data = val_to_bytes(args.get(1))?;
-            Ok(match net.write_stream(h, &data) {
+            let dl = val_to_u64(args.get(2))?;
+            Ok(match wait_until_deadline(clock, allow_sleep, dl, || net.write_stream(h, &data)) {
                 Ok(n) => res_ok(Value::U64(n as u64)),
                 Err(e) => res_err(e.kind),
             })
@@ -582,15 +620,19 @@ fn call_net_mem<C: ClockCap>(
         "tcp_listen" | "tcp_connect" | "tcplistener_local_addr" | "tcplistener_accept"
         | "tcplistener_close" | "tcpstream_read_into" | "tcpstream_write"
         | "tcpstream_poll_ready" | "tcpstream_shutdown_write" | "tcpstream_close" => {
-            call_net_handle(net, clock, method, args)
+            call_net_handle(net, clock, false, method, args)
         }
         _ => call_net(net, method, args),
     }
 }
 
-fn call_db(db: &mut DbRpcClient, method: &str, args: &[Value]) -> Result<Value, TrapCode> {
+fn call_db(db: &mut DbRpcClient, translate_dl: bool, method: &str, args: &[Value]) -> Result<Value, TrapCode> {
     let mut pay = Vec::new();
     let push_u64 = |buf: &mut Vec<u8>, v: u64| buf.extend_from_slice(&v.to_le_bytes());
+    let dl_of = |v: Option<&Value>| -> Result<u64, TrapCode> {
+        let raw = val_to_u64(v)?;
+        Ok(if translate_dl { DbRpcClient::translate_deadline(raw) } else if raw == 0 || raw == u64::MAX { raw } else { 1 })
+    };
     let push_u32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_le_bytes());
     let push_i32 = |buf: &mut Vec<u8>, v: i32| buf.extend_from_slice(&v.to_le_bytes());
     let rd_u64 = |b: &[u8]| u64::from_le_bytes(b[0..8].try_into().unwrap_or([0; 8]));
@@ -601,7 +643,7 @@ fn call_db(db: &mut DbRpcClient, method: &str, args: &[Value]) -> Result<Value, 
     let res = match method {
         "open" => {
             let p = val_to_bytes(args.first())?;
-            push_u64(&mut pay, val_to_u64(args.get(1))?);
+            push_u64(&mut pay, dl_of(args.get(1))?);
             pay.extend_from_slice(&p);
             match call_op(db, 1, &pay) {
                 Ok((0, b)) => res_ok(Value::U64(rd_u64(&b))),
@@ -620,7 +662,7 @@ fn call_db(db: &mut DbRpcClient, method: &str, args: &[Value]) -> Result<Value, 
         }
         "dbconn_begin_tx" => {
             push_u64(&mut pay, val_to_u64(args.first())?);
-            push_u64(&mut pay, val_to_u64(args.get(1))?);
+            push_u64(&mut pay, dl_of(args.get(1))?);
             match call_op(db, 3, &pay) {
                 Ok((0, b)) => res_ok(Value::U64(rd_u64(&b))),
                 Ok((rc, _)) => db_res_err(rc),
@@ -629,7 +671,7 @@ fn call_db(db: &mut DbRpcClient, method: &str, args: &[Value]) -> Result<Value, 
         }
         "dbconn_set_busy_deadline" => {
             push_u64(&mut pay, val_to_u64(args.first())?);
-            push_u64(&mut pay, val_to_u64(args.get(1))?);
+            push_u64(&mut pay, dl_of(args.get(1))?);
             match call_op(db, 4, &pay) {
                 Ok((0, _)) => res_ok(Value::Unit),
                 Ok((rc, _)) => db_res_err(rc),
@@ -703,7 +745,7 @@ fn call_db(db: &mut DbRpcClient, method: &str, args: &[Value]) -> Result<Value, 
         "dbstmt_query" | "dbstmt_exec" => {
             let op = if method == "dbstmt_query" { 12 } else { 13 };
             push_u64(&mut pay, val_to_u64(args.first())?);
-            push_u64(&mut pay, val_to_u64(args.get(1))?);
+            push_u64(&mut pay, dl_of(args.get(1))?);
             match call_op(db, op, &pay) {
                 Ok((0, b)) => res_ok(Value::U64(rd_u64(&b))),
                 Ok((rc, _)) => db_res_err(rc),

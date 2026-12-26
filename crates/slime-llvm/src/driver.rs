@@ -382,7 +382,7 @@ pub fn compile_native_staged(
         }
     }
     cmd.arg("-o").arg(out_path).arg("-lm");
-    if uses_tasks || uses_cap_db || uses_tls {
+    if uses_tasks || uses_cap_db || uses_tls || uses_cap_clock || uses_cap_fs || uses_cap_net {
         cmd.arg("-pthread");
     }
     for arg in &cap_link_args {

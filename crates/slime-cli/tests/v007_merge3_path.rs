@@ -513,6 +513,123 @@ fn merge3_native_db_wal_sigkill_durability() {
 }
 
 #[test]
+fn merge3_net_accept_deadline_parity_vm_jit_native() {
+    let dir = temp_dir("net_dl");
+    let src = dir.join("net_dl.slime");
+    fs::write(
+        &src,
+        r#"pub fn main() -> i32 uses { Net, Clock } {
+    let l = match Net.tcp_listen(SockAddr.loopback(0u32)) {
+        Ok(h) => h,
+        Err(_) => { return 10 }
+    }
+    let wb = match l.accept(0u64) {
+        Ok((s, _)) => { let _ = s.close(); 1 },
+        Err(e) => if e == IoError.WouldBlock { 0 } else { 2 },
+    }
+    let t0 = Clock.now_ns()
+    let dl = t0 + 250000000u64
+    let to = match l.accept(dl) {
+        Ok((s, _)) => { let _ = s.close(); 1 },
+        Err(e) => if e == IoError.TimedOut { 0 } else { 2 },
+    }
+    let elapsed_ms = (Clock.now_ns() - t0) / 1000000u64
+    let _ = l.close()
+    if wb == 0 && to == 0 && elapsed_ms >= 200u64 { 0 } else { 100 + wb * 10 + to }
+}
+"#,
+    )
+    .expect("write net_dl");
+    for backend in ["vm", "jit", "native"] {
+        let out = Command::new(slime_bin())
+            .args([
+                "run", src.to_str().unwrap(),
+                "--backend", backend,
+                "--grant-net", "loopback",
+                "--no-record", "--json",
+            ])
+            .output()
+            .expect("run net_dl");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{backend} failed: {stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            stdout.contains("\"result\":0") || stdout.contains("\"result\": 0"),
+            "{backend} expected result 0 (WouldBlock on dl=0, TimedOut >= 200ms on dl=+250ms): {stdout}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn merge3_db_deadline_epoch_parity_vm_jit_native() {
+    let dir = temp_dir("db_dl");
+    let db_path = dir.join("busy.db");
+    let db_str = db_path.to_str().unwrap().replace('\\', "/");
+    let src = dir.join("db_dl.slime");
+    fs::write(
+        &src,
+        format!(
+            r#"pub fn main() -> i32 uses {{ Db, Clock }} {{
+    let max_dl = 18446744073709551615u64
+    let mut conn = match Db.open("{db_str}", max_dl) {{
+        Ok(c) => c,
+        Err(_) => {{ return 10 }}
+    }}
+    let t0 = Clock.now_ns()
+    let dl = t0 + 250000000u64
+    let rc = match conn.begin_tx(dl) {{
+        Ok(tx) => {{ let _ = tx.rollback(); 1 }}
+        Err(e) => if e == DbError.TimedOut {{ 0 }} else {{ 2 }}
+    }}
+    let elapsed_ms = (Clock.now_ns() - t0) / 1000000u64
+    let _ = conn.close()
+    if rc == 0 && elapsed_ms >= 200u64 {{ 0 }} else {{ 100 + rc }}
+}}
+"#
+        ),
+    )
+    .expect("write db_dl");
+
+    // Hold a real SQLite BEGIN IMMEDIATE write lock from Python while VM, JIT, and Native contend.
+    let mut locker = Command::new("python3")
+        .args([
+            "-c",
+            "import sqlite3, sys; c = sqlite3.connect(sys.argv[1], timeout=0, isolation_level=None); c.execute('PRAGMA journal_mode=WAL'); c.execute('CREATE TABLE IF NOT EXISTS t(x INT)'); c.execute('BEGIN IMMEDIATE'); print('LOCKED', flush=True); sys.stdin.readline(); c.execute('ROLLBACK')",
+            &db_str,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn locker");
+    let mut lout = BufReader::new(locker.stdout.take().expect("locker stdout"));
+    let mut locked_line = String::new();
+    lout.read_line(&mut locked_line).expect("read LOCKED");
+    assert_eq!(locked_line.trim(), "LOCKED");
+
+    for backend in ["vm", "jit", "native"] {
+        let out = Command::new(slime_bin())
+            .args([
+                "run", src.to_str().unwrap(),
+                "--backend", backend,
+                "--grant-db", &db_str,
+                "--no-record", "--json",
+            ])
+            .output()
+            .expect("run db_dl");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{backend} failed: {stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            stdout.contains("\"result\":0") || stdout.contains("\"result\": 0"),
+            "{backend} expected TimedOut >= 200ms: {stdout}"
+        );
+    }
+
+    let _ = locker.stdin.as_mut().unwrap().write_all(b"\n");
+    let _ = locker.wait();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn merge3_missing_capability_diagnostics() {
     let dir = temp_dir("missing_cap");
     for (name, cap, src) in [
