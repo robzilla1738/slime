@@ -3,7 +3,7 @@ from copy import deepcopy
 import unittest
 from unittest.mock import patch
 
-from qualify import HERE, compare, read_capture, release_reference
+from qualify import HERE, compare, read_capture, release_reference, schedule_reference
 
 
 class QualificationTest(unittest.TestCase):
@@ -29,6 +29,19 @@ class QualificationTest(unittest.TestCase):
             altered, _ = release_reference(self.reference)
         with self.assertRaises(AssertionError):
             compare(expected, altered)
+
+    def test_schedule_sources_and_dispatch_results_remain_pinned(self):
+        expected = schedule_reference(self.reference)
+        self.assertNotEqual(self.reference, expected)
+        for field in ("candidate_sha256", "sim_history_blake3", "verdict"):
+            changed = deepcopy(expected)
+            row = next(r for r in changed["schedules"][1:] if r["case"] == "race")
+            row[field] = "changed"
+            with self.assertRaises(AssertionError):
+                compare(expected, changed)
+        with patch("qualify.digest", return_value="changed"):
+            with self.assertRaises(AssertionError):
+                schedule_reference(self.reference)
 
     def test_equal_regressions_on_both_hosts_do_not_match_reference(self):
         for fault in ("missing", "verdict", "history", "guard", "source"):

@@ -321,3 +321,36 @@ fn copy_bounded_containers_reject_owned_storage() {
         "{errors:?}"
     );
 }
+
+#[test]
+fn move_label_failed_unwrap_releases_the_entire_map() {
+    let source = include_str!("../../../bench/v06/replay/programs/move_label.slime");
+    let mut module = compile_to_mir("move_label", source).expect("compile map");
+    verify_all(&mut module).expect("insert cleanup");
+    let mut vm = Vm::new(&module);
+    vm.trace_collections();
+    let mut jit = LiveSession::new(module.clone(), JitOptions::default()).expect("compile JIT");
+    jit.trace_collections();
+    assert!(matches!(
+        vm.call_by_name("move_label", vec![Value::U32(1)]),
+        Err(VmError::Trap {
+            code: TrapCode::Panic,
+            ..
+        })
+    ));
+    assert!(matches!(
+        jit.call_by_name("move_label", vec![Value::U32(1)]),
+        Err(CraneliftError::Trap {
+            code: TrapCode::Panic,
+            ..
+        })
+    ));
+    let (created, events) = vm.collection_releases().expect("VM release history");
+    assert_eq!(vm.trap_cleanup_start(), Some(0));
+    assert_eq!(created, 5);
+    use slime_vm::value::CollectionId::Table;
+    assert_eq!(events, &[Table(4), Table(5), Table(2), Table(1), Table(3)]);
+    assert_eq!(jit.collection_releases(), Ok((created, events.to_vec())));
+    assert_eq!(vm.alloc_count, vm.free_count);
+    assert_eq!(jit.alloc_count(), jit.free_count());
+}

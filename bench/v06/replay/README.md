@@ -1,5 +1,11 @@
 # Replay checks
 
+## Failure cleanup and task captures
+
+The `move_label` repair keeps the removed label alive instead of releasing it when an unwrap panics. Replay compares the ordered releases before failure, then requires the repaired path to release each owner exactly once with the correct collection kind. The physical cleanup trace stays intact. Saved guards use the complete repaired order.
+
+The original Mac and Linux captures remain frozen. [Qualification](qualify.py) checks them first, then pins the two capture-balanced schedule sources (`race` and `nested`) independently. Both now capture the divisor once, like the reference. The dispatch histories, verdicts, counts and all other observations must still match. The [browser control](../../../crates/slime-wasm/tests/task_orders.mjs) rejects a changed capture count.
+
 ## Cross-host qualification
 
 Both recorded compilers verified **55 repairs** and rejected **110 competing patches**. Every generated regression failed on the original and passed on the repair offline on VM and JIT. The compiler identities differ. Every other field in the four captures matched, including source digests, test digests and dispatch histories.

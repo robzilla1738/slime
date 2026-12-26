@@ -106,6 +106,14 @@ struct CollectionTrace {
     created: u32,
     released: Vec<CollectionId>,
     incomplete: bool,
+    pending: Option<TrapCleanup>,
+    cleanup_start: Option<usize>,
+}
+
+struct TrapCleanup {
+    invocation: u64,
+    exit: BlockId,
+    start: usize,
 }
 
 impl CollectionTrace {
@@ -337,6 +345,12 @@ impl<'m> Vm<'m> {
         Ok((trace.created, &trace.released))
     }
 
+    /// Index of the first release caused by the terminal scalar failure.
+    /// The full trace remains available for cleanup and saved-test checks.
+    pub fn trap_cleanup_start(&self) -> Option<usize> {
+        self.collection_trace.as_ref()?.cleanup_start
+    }
+
     /// Structured metadata for the most recent trap recorded by this VM instance.
     pub fn last_trap(&self) -> Option<&VmTrapDetail> {
         self.last_trap.as_ref()
@@ -375,6 +389,10 @@ impl<'m> Vm<'m> {
         let base_depth = self.frames.len();
         if base_depth == 0 {
             self.last_trap = None;
+            if let Some(trace) = &mut self.collection_trace {
+                trace.pending = None;
+                trace.cleanup_start = None;
+            }
         }
         let first_temp = self.next_temp_id;
         self.push_frame(fid, args, None, BlockId(0), true, span)?;
@@ -1609,6 +1627,19 @@ impl<'m> Vm<'m> {
             let func = &self.module.functions[func_id.index()];
             let block = &func.blocks[block_id.index()];
 
+            // A worker failure is observed at its join. Its cleanup must
+            // remain in the caller's history, including cancellation.
+            if stmt_idx == 0 && self.task_id == 0 && !func.trap_cleanup.is_empty() {
+                if let Some(trace) = &mut self.collection_trace {
+                    if let Some(&exit) = func.trap_cleanup.get(&block_id) {
+                        trace.pending = Some(TrapCleanup {
+                            invocation: self.frames[frame_idx].invocation,
+                            exit,
+                            start: trace.released.len(),
+                        });
+                    }
+                }
+            }
             if stmt_idx < block.stmts.len() {
                 let stmt = &block.stmts[stmt_idx];
                 self.frames[frame_idx].stmt_idx += 1;
@@ -2292,6 +2323,12 @@ impl<'m> Vm<'m> {
                 Ok(Some(ret))
             }
             Terminator::Trap { code, span } => {
+                if let Some(trace) = &mut self.collection_trace {
+                    let frame = &self.frames[frame_idx];
+                    trace.cleanup_start = trace.pending.as_ref()
+                        .filter(|p| p.invocation == frame.invocation && p.exit == frame.block)
+                        .map(|p| p.start);
+                }
                 if *code == TrapCode::Panic {
                     let func = &self.module.functions[self.frames[frame_idx].func_id.index()];
                     if let Some(op) = slime_mir::trap::task_status_for_trap(self.module, func, *span) {

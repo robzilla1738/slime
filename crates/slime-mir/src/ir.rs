@@ -648,6 +648,9 @@ pub struct Function {
     /// Lexical cleanup glue for resources represented as ordinary scalar handles
     /// or carriers. A failed call runs these in order before the MIR exit drops.
     pub call_cleanup: std::collections::BTreeMap<BlockId, Vec<(LocalId, FuncId)>>,
+    /// Failure-only cleanup entry -> terminal scalar trap. Cleanup may call
+    /// drop glue across several blocks. Task joins are observable boundaries.
+    pub trap_cleanup: std::collections::BTreeMap<BlockId, BlockId>,
     pub narrow_views: std::collections::BTreeMap<LocalId, u32>,
     pub locals: Vec<LocalDecl>,
     pub ret_ty: Type,
@@ -1074,6 +1077,7 @@ impl Function {
             lexical_scopes: Vec::new(),
             narrow_views: Default::default(),
             call_cleanup: Default::default(),
+            trap_cleanup: Default::default(),
             locals: Vec::new(),
             ret_ty,
             blocks: Vec::new(),

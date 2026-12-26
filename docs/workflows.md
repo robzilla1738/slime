@@ -42,8 +42,7 @@ test "linear checkout and deterministic sim replay" {
 
 ## Rewind and `slime prove`
 
-> [!IMPORTANT]
-> The v0.0.6 preview can report an expected repair as inconclusive when collection release order changes. See the [reproduction](v0.0.7-handoff.md#01-replay-blocker).
+When a scalar operation fails, replay distinguishes releases that happened before the failure from cleanup caused by the failure. A repair can keep an owner alive past that point. Earlier releases must still match, and a saved regression checks the repaired run’s full collection history. See the [move_label regression](v0.0.7-handoff.md#01-replay-regression).
 
 In the development CLI, a recorded failure can be checked against a typed expected result. For example, if an oversized debit should leave two items in stock, the expected answer is `u32:2`. A candidate returning 999 must fail. A candidate returning normally without a supplied expectation can establish only that the trap disappeared.
 

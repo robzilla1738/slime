@@ -207,6 +207,119 @@ test "loop" { for i in 0u32..limit() { check(i) } }
     assert!(out.contains("loop"), "{out}");
 }
 
+const MOVE_LABEL: &str = include_str!("../../../bench/v06/replay/programs/move_label.slime");
+const REMOVE_LABEL: &str = "let _ = labels.remove(destination)";
+const TAKE_LABEL: &str = "let value = labels.remove(1u32).unwrap()";
+
+fn record_move_label(original: &str) -> (PathBuf, String) {
+    let dir = workspace("move_label");
+    write(&dir, "original.slime", original);
+    let args = [
+        "run", "original.slime", "--fn", "move_label",
+        "--arg", "u32:1", "--save-run", "case.slimerun",
+    ];
+    run(&dir, &args, 1);
+    let fixed = original.replace(
+        &format!("{REMOVE_LABEL}\n    {TAKE_LABEL}"),
+        &format!("{TAKE_LABEL}\n    {REMOVE_LABEL}"),
+    );
+    (dir, fixed)
+}
+
+fn prove_move_label(dir: &Path, edit: &str, exit: i32) -> String {
+    write(dir, "edit.slime", edit);
+    let args = ["prove", "case.slimerun", "--source", "edit.slime", "--expect", "u32:5", "--json"];
+    run(dir, &args, exit)
+}
+
+#[test]
+fn move_label_repair_keeps_the_completed_release_order() {
+    let (dir, fixed) = record_move_label(MOVE_LABEL);
+    for (fallback, result) in [("String.new()", 0), (r#"String.from("untitled")"#, 8)] {
+        let wrong = MOVE_LABEL.replace(
+            TAKE_LABEL,
+            &format!(
+                "let value = match labels.remove(1u32) {{ Some(v) => v, None => {fallback} }}"
+            ),
+        );
+        let report = prove_move_label(&dir, &wrong, 1);
+        assert!(
+            report.contains(&format!("expected U32(5), returned U32({result})")),
+            "{report}"
+        );
+    }
+    let report = prove_move_label(&dir, &fixed, 0);
+    assert!(report.contains("fixed_for_case"), "{report}");
+    let guard = run(
+        &dir,
+        &[
+            "keep",
+            "case.slimerun",
+            "--source",
+            "edit.slime",
+            "--expect",
+            "u32:5",
+            "--name",
+            "move_label",
+        ],
+        0,
+    );
+    assert!(
+        guard.contains(r#"releases "v1:5:t5,t4,t2,t1,t3""#),
+        "{guard}"
+    );
+
+    // Keep the same input and answer, but reverse two releases in the guard.
+    let reordered = guard.replace("t5,t4", "t4,t5");
+    let offline = workspace("move_label_offline");
+    for (test, status) in [(&guard, 0), (&reordered, 1)] {
+        write(&offline, "saved.slime", &format!("{fixed}\n{test}"));
+        for backend in ["vm", "jit"] {
+            let result = run(
+                &offline,
+                &[
+                    "test",
+                    "saved.slime",
+                    "--backend",
+                    backend,
+                    "--no-record",
+                    "--offline",
+                    "--json",
+                ],
+                status,
+            );
+            if status == 1 {
+                assert!(result.contains("collection release 1 changed"), "{result}");
+            }
+        }
+    }
+}
+
+#[test]
+fn move_label_repair_must_preserve_releases_before_the_failed_unwrap() {
+    let count = include_str!("../../../bench/v06/replay/automatic.slime")
+        .split_once("fn debit")
+        .expect("count helper")
+        .0;
+    let body = MOVE_LABEL.replace(
+        "let mut labels:",
+        "let prior = count()\n    let mut labels:",
+    );
+    let (dir, fixed) = record_move_label(&format!("{count}\n{body}"));
+    let reordered = fixed.replace("rows.len()", "rows.swap(0usize, 1usize)\n    rows.len()");
+    for (edit, exit, detail) in [
+        (fixed, 0, "fixed_for_case"),
+        (
+            reordered,
+            4,
+            "collection release 1 changed from table #2 to table #3",
+        ),
+    ] {
+        let report = prove_move_label(&dir, &edit, exit);
+        assert!(report.contains(detail), "{report}");
+    }
+}
+
 #[test]
 fn automatic_cleanup_distinguishes_identical_totals_and_results() {
     let dir = workspace("release-order");

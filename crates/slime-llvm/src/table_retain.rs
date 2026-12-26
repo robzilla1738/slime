@@ -1302,6 +1302,7 @@ mod tests {
             lexical_scopes: vec![],
             narrow_views: Default::default(),
             call_cleanup: Default::default(),
+            trap_cleanup: Default::default(),
             locals: vec![LocalDecl { id: row, name: "p".into(), ty: row_ref, is_temporary: false, mutable: true, span: Span::synthetic() }],
             ret_ty: Type::Bool,
             blocks: vec![BasicBlock { id: BlockId(0), stmts, terminator: term }],

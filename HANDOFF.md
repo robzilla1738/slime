@@ -1,6 +1,6 @@
 # Slime contributor handoff
 
-**Next release → [v0.0.7 checklist and reproduction steps](docs/v0.0.7-handoff.md).** Start with the replay failure before promoting a release. The notes below describe the v0.0.6 preview and historical architecture.
+**Next release → [v0.0.7 checklist and reproduction steps](docs/v0.0.7-handoff.md).** Keep the replay regression checks in the release suite. The notes below describe the v0.0.6 preview and historical architecture.
 
 The CLI reports `slime 0.0.6`. The compiler numbering reset preserves existing language editions and application versions. Older releases can sort higher, so verify the installed binary with `slime --version`. See the [installation notes](docs/v0.0.6-release.md#upgrading-a-project) for projects that pin the compiler in `slime.lock`.
 

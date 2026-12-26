@@ -43,11 +43,14 @@ pub fn compare_releases(
     candidate: &Vm<'_>,
     at_trap: bool,
 ) -> Result<(), String> {
-    crate::releases::compare(
-        original.collection_releases()?,
-        candidate.collection_releases()?,
-        at_trap,
-    )
+    let prior = original.collection_releases()?;
+    let now = candidate.collection_releases()?;
+    if at_trap {
+        if let Some(start) = original.trap_cleanup_start().filter(|&start| start < prior.1.len()) {
+            return crate::releases::compare_trap_cleanup(prior, now, start);
+        }
+    }
+    crate::releases::compare(prior, now, at_trap)
 }
 
 // A completed ownership scope before a scalar failure is evidence we can

@@ -14,7 +14,7 @@ Slime is a systems programming language for small native and WebAssembly program
 | [![Apex Vela racing game](site/art/apex.webp)](apps/apex_vela/) | [![Studio synthesizer and graphics editor](site/art/studio.webp)](apps/slime_studio/) | [![Undertow fluid simulation](site/art/undertow.webp)](apps/fluid/) |
 | Race three laps with stereo sound | Play the synth and change its waveform | Record a stroke and replay it on CPU or GPU |
 
-The **340 KiB ZIP** (348,172 bytes) contains five self-contained HTML files, instructions and checksums. Extract it and open a file in Chrome. Start with **Orbit** to switch 100,003 particles between CPU and GPU, then pause and choose **Compare**. Apex Vela and Orbit’s GPU path need WebGPU. Atlas needs WebGL 2.
+The **340 KiB ZIP** contains five self-contained HTML files, instructions and checksums. Extract it and open a file in Chrome. Start with **Orbit** to switch 100,003 particles between CPU and GPU, then pause and choose **Compare**. Apex Vela and Orbit’s GPU path need WebGPU. Atlas needs WebGL 2.
 
 ## One particle update on CPU and GPU
 
@@ -43,9 +43,9 @@ test "particle step" {
 
 ## Install
 
-The [v0.0.6 prerelease](https://github.com/robzilla1738/slime/releases/tag/v0.0.6) has binaries for **macOS on Apple silicon** and **Linux x86-64**. Follow the [installation and upgrade guide](docs/v0.0.6-release.md) for checksums, host tools and lockfiles.
+The [v0.0.6 release](https://github.com/robzilla1738/slime/releases/tag/v0.0.6) has binaries for **macOS on Apple silicon** and **Linux x86-64**. Follow the [installation and upgrade guide](docs/v0.0.6-release.md) for checksums, host tools and lockfiles.
 
-We reset the compiler version during development. **v0.0.6 came after v0.4.0.** Select the preview explicitly on GitHub. Your package version and language edition are separate.
+We reset the compiler version during development. **v0.0.6 came after v0.4.0.** Check the compiler with `slime --version`. Your package version and language edition are separate.
 
 ## Try Slime from source
 
@@ -99,11 +99,11 @@ Run `node tools/build_showcase.mjs` after building the release CLI. The [showcas
 
 ## Where the preview stands
 
-Some structured GPU uniforms fail validation. Automatic file saves on Mac still miss our latency targets. In the [known replay failure](docs/v0.0.7-handoff.md#01-replay-blocker), `slime prove` reports an expected repair as inconclusive when collection release order changes. Review recordings for sensitive data before sharing them.
+Some structured GPU uniforms fail validation. Automatic file saves on Mac still miss our latency targets. Replay checks the recorded case and the supplied expectations. [How replay checks cleanup](docs/workflows.md#rewind-and-slime-prove). Review recordings for sensitive data before sharing them.
 
 - [Preview limitations](docs/v0.0.6-release.md#what-remains-open) and [measurements by workload and host](docs/v0.6-report.md)
 - [v0.0.7 priorities and acceptance tests](docs/v0.0.7-handoff.md) and [original roadmap](docs/v0.6-roadmap.md)
-- [Compiler architecture and contributor handoff](HANDOFF.md), [distribution](tools/dist/README.md) and [historical benchmarks and design influences](https://github.com/robzilla1738/slime/blob/v0.0.6/README.md#historical-v05-benchmarks)
+- [Compiler architecture and contributor handoff](HANDOFF.md), [distribution](tools/dist/README.md) and [historical benchmarks and design influences](https://github.com/robzilla1738/slime/blob/00f71b1fbb836e10e5a1606d7d5edb51bec4d4f9/README.md#historical-v05-benchmarks)
 
 ## Build the website
 

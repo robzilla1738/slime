@@ -3303,6 +3303,16 @@ impl<'a> MirLowerCtx<'a> {
         }
     }
 
+    fn panic_with_cleanup(&mut self, bc: &mut BodyCtx, span: MirSpan) {
+        let start = bc.cur_block;
+        self.emit_all_owned_drops(bc, span);
+        bc.func.trap_cleanup.insert(start, bc.cur_block);
+        bc.func.block_mut(bc.cur_block).set_term(Terminator::Trap {
+            code: TrapCode::Panic,
+            span,
+        });
+    }
+
     fn lower_expr(&mut self, bc: &mut BodyCtx, expr: &HirExpr) -> Operand {
         let op = self.lower_expr_inner(bc, expr);
         if let Operand::Move(p) | Operand::Copy(p) = &op {
@@ -3947,11 +3957,7 @@ impl<'a> MirLowerCtx<'a> {
                         span,
                     });
                 } else {
-                    self.emit_all_owned_drops(bc, span);
-                    bc.func.block_mut(bc.cur_block).set_term(Terminator::Trap {
-                        code: TrapCode::Panic,
-                        span,
-                    });
+                    self.panic_with_cleanup(bc, span);
                 }
 
                 // Success path
@@ -7934,11 +7940,7 @@ impl<'a> MirLowerCtx<'a> {
                     span,
                 });
                 bc.cur_block = trap_bb;
-                self.emit_all_owned_drops(bc, span);
-                bc.func.block_mut(bc.cur_block).set_term(Terminator::Trap {
-                    code: TrapCode::Panic,
-                    span,
-                });
+                self.panic_with_cleanup(bc, span);
                 bc.cur_block = ok_bb;
                 bc.emit(Statement::Assign {
                     place: Place::local(out),
@@ -8706,6 +8708,7 @@ fn trap_on_overflow(bc: &mut BodyCtx, cond: Operand, span: MirSpan) {
     bc.func.block_mut(bc.cur_block).set_term(Terminator::Branch {
         cond, then_block: fail, else_block: ok, span,
     });
+    bc.func.trap_cleanup.insert(fail, fail);
     bc.func.block_mut(fail).set_term(Terminator::Trap { code: TrapCode::IntegerOverflow, span });
     bc.cur_block = ok;
 }

@@ -962,6 +962,13 @@ fn verify_function(module: &Module, func: &Function, diags: &mut Vec<MirDiagnost
         return;
     }
 
+    for (&start, &exit) in &func.trap_cleanup {
+        if start.index() >= func.blocks.len()
+            || !func.blocks.get(exit.index()).is_some_and(|b| matches!(b.terminator, Terminator::Trap { .. }))
+        {
+            diags.push(err("E_BAD_CFG", format!("invalid trap cleanup {start:?} -> {exit:?}"), func.span));
+        }
+    }
     for (&block, cleanup) in &func.call_cleanup {
         let mut seen = HashSet::new();
         let valid = func.blocks.get(block.index())

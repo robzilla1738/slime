@@ -77,3 +77,13 @@ its manifest, generated C client, bundled browser output, offline
 dependencies and upgrades. After delivery, verify the archive digest
 from a trusted channel before extraction, then run the installed
 `bin/slime-verify` and `bin/slime-smoke`.
+
+## Release qualification
+
+Run CI manually on the frozen ref or start a push to main with a commit subject
+beginning with `release: `. Both enable the complete source campaign, offline
+kits and 10,000-edit comparisons. Use the `distributions-linux-x86-64` and
+`distributions-macos-arm64` artifacts from that same run. Check their archive
+hashes against the respective `wasm-linux` and `wasm-macos` preview logs.
+The Mac artifact includes the demo ZIP. Verify its files against `sizes.json`
+and take the installer from the tested commit.

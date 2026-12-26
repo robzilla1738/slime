@@ -94,6 +94,28 @@ def release_reference(reference):
     return expected, guards
 
 
+def schedule_reference(reference):
+    """Pin the two capture-balanced sources without changing a single dispatch observation."""
+    expected = deepcopy(reference)
+    header, *rows = expected["schedules"]
+    # The new cases capture divisor once, like the reference program. The
+    # previous sources capture it zero or two times and now fail at cleanup.
+    sources = {
+        "race": "73e4ac1831b50898effe6b8850268e86f30617e07fa633a0a055b1f38caa205b",
+        "nested": "42cfb8ec317cf85b02b110e4a2336f4e64f85bbf4bd8b5aaa269af9322b0493f",
+    }
+    for case, checksum in sources.items():
+        filename = case + ".slime"
+        assert digest(HERE / "schedules" / filename) == checksum, filename
+        old = header["sources"][filename]
+        header["sources"][filename] = checksum
+        for row in rows:
+            if row["case"] == case:
+                assert row["candidate_sha256"] == old, case
+                row["candidate_sha256"] = checksum
+    return expected
+
+
 def verify_release_controls(cli, folder, reference, guards):
     """The old test must still pass. Corrupt only the new lifetime assertion."""
     folder.mkdir()
@@ -143,6 +165,7 @@ def main():
     assert mac_build != linux_build
     compare(expected, mac_rows)
     compare(expected, linux_rows)
+    expected = schedule_reference(expected)
     if sys.argv[1:] != ["--check-captures"]:
         cli = Path(sys.argv[1]).resolve(strict=True)
         identity = digest(cli)

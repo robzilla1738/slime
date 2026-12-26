@@ -107,6 +107,37 @@ impl ReleaseGuard {
     }
 }
 
+/// Owners still live at a scalar failure can move on the repaired path.
+/// Require the exact earlier history and a complete release of the same
+/// owners. Only the order imposed by the failure exit can differ.
+pub(super) fn compare_trap_cleanup(
+    (created, prior): (u32, &[CollectionId]),
+    (now_created, now): (u32, &[CollectionId]),
+    start: usize,
+) -> Result<(), String> {
+    compare((created, &prior[..start]), (now_created, now), true)?;
+    if created != now_created {
+        return Err(format!("collection creations changed from {created} to {now_created}"));
+    }
+    if now.len() != created as usize {
+        return Err(format!("expected {created} collection releases, observed {}", now.len()));
+    }
+    let mut owners = vec![None; created as usize + 1];
+    for &event in now {
+        let (CollectionId::Table(id) | CollectionId::Columns(id)) = event;
+        if id == 0 || id > created || owners[id as usize].replace(event).is_some() {
+            return Err(format!("invalid or duplicate collection #{id} in repair"));
+        }
+    }
+    for &event in prior {
+        let (CollectionId::Table(id) | CollectionId::Columns(id)) = event;
+        if id > created || owners[id as usize].take() != Some(event) {
+            return Err(format!("collection release changed for {event:?}"));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn compare(
     (created, prior): (u32, &[CollectionId]),
     (now_created, now): (u32, &[CollectionId]),
@@ -141,6 +172,18 @@ pub(super) fn compare(
 mod tests {
     use super::*;
     use CollectionId::{Columns, Table};
+
+    #[test]
+    fn trap_cleanup_allows_only_a_permutation_after_the_observed_prefix() {
+        let prior = (3, [Table(1), Columns(2), Table(3)].as_slice());
+        let check = |created, events: &[CollectionId]| compare_trap_cleanup(prior, (created, events), 1);
+        check(3, &[Table(1), Table(3), Columns(2)]).expect("live owners moved before return");
+        assert!(check(3, &[Table(3), Table(1), Columns(2)]).is_err());
+        assert!(check(3, &[Table(1), Columns(2)]).is_err());
+        assert!(check(3, &[Table(1), Table(3), Table(3)]).is_err());
+        assert!(check(3, &[Table(1), Table(3), Table(2)]).is_err());
+        assert!(check(4, &[Table(1), Table(3), Columns(2), Table(4)]).is_err());
+    }
 
     #[test]
     fn guards_cover_order_kind_count_and_unknown_history() {

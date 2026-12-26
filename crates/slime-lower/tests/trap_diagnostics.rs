@@ -467,6 +467,7 @@ fn direct_mir_traps_and_multifile_spans_match_across_four_backends() {
             },
             narrow_views: Default::default(),
             call_cleanup: Default::default(),
+            trap_cleanup: Default::default(),
             gpu_io: vec![],
             span,
             lexical_scopes: vec![],
