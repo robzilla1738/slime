@@ -198,7 +198,7 @@ Slime builds directly on ideas proven across modern systems languages and verifi
 
 ## Build the website
 
-Slime generates the [homepage](site/home.slime), [particle paths](site/light.slime) and [runnable examples](site/examples.slime). Run `bash tools/build_site.sh` for the website and playground or add `--home-only` for the homepage. Serve the result with `python3 -m http.server 4173 --bind 127.0.0.1 --directory dist/site`.
+Slime generates the [homepage](site/home.slime), [particle paths](site/light.slime) and [runnable examples](site/examples.slime). Install the Rust WebAssembly target with `rustup target add wasm32-unknown-unknown`. Run `bash tools/build_site.sh` for the website and playground or add `--home-only` for the homepage. Serve the result with `python3 -m http.server 4173 --bind 127.0.0.1 --directory dist/site`.
 
 ## License
 

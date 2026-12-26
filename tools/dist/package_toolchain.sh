@@ -161,7 +161,6 @@ JS
     ./audio-tests --test-threads=1 --nocapture
     echo "ISOLATED_PREVIEW: PASS"
   fi
-  echo "ISOLATED_VERIFY: PASS"
 fi
 
 if [ -n "$dist_out" ]; then
@@ -177,4 +176,9 @@ if [ -n "$dist_out" ]; then
   mkdir -p "$dist_out"
   cp "$tarball" "$tarball.sha256" "$dist_out/"
   echo "RETAINED: $dist_out/$archive and $archive.sha256"
+fi
+
+# Consumers use this last line to detect truncated verification logs.
+if [ -n "$mode" ]; then
+  echo "ISOLATED_VERIFY: PASS"
 fi
