@@ -130,15 +130,22 @@ extern int slime_add(int a, int b);
 int main(void) {{
     assert(slime_add(19, 23) == 42);
 
-    slime_task_ring_t ring;
-    assert(slime_task_ring_init(&ring, 7u, 256u) == 1);
-    slime_record_cap(&ring, SLIME_EV_CAP_CALL, 1u, 1ULL, 0xabcdULL, 42ULL);
-    slime_record_sync_batched(&ring, SLIME_EV_CHAN_SEND, 2u, 2ULL);
-    slime_record_flush(&ring);
+    const uint8_t secret[] = "TOP_SECRET_TOK";
+    const size_t secret_len = sizeof(secret) - 1;
+    uint8_t secret_field[16];
+    memcpy(secret_field, "TOP_SECRET_TOK__", 16);
+    uint64_t leak_arg = 0, leak_val = 0;
+    memcpy(&leak_arg, secret_field, 8);
+    memcpy(&leak_val, secret_field + 8, 8);
 
-    slime_run_event_t *evs = NULL;
-    size_t count = 0;
-    assert(slime_task_ring_decode(&ring, &evs, &count) == 1 && count == 2);
+    /* Negative control: unscrubbed secret encoded into SLMRUN01 MUST be caught. */
+    slime_task_ring_t leak_ring;
+    assert(slime_task_ring_init(&leak_ring, 7u, 256u) == 1);
+    slime_record_cap(&leak_ring, SLIME_EV_CAP_CALL, 1u, 1ULL, leak_arg, leak_val);
+    slime_record_flush(&leak_ring);
+    slime_run_event_t *leak_evs = NULL;
+    size_t leak_count = 0;
+    assert(slime_task_ring_decode(&leak_ring, &leak_evs, &leak_count) == 1 && leak_count == 1);
 
     slime_slimerun_header_t hdr;
     memset(&hdr, 0, sizeof(hdr));
@@ -149,12 +156,37 @@ int main(void) {{
     hdr.ring_tasks = 1u;
     hdr.ring_bytes_per_task = 2048u;
 
+    uint8_t *leak_buf = NULL;
+    size_t leak_len = 0;
+    assert(slime_slimerun_encode(&hdr, leak_evs, leak_count, &leak_buf, &leak_len) == 1);
+    assert(slime_slimerun_verify_checksum(leak_buf, leak_len) == 1);
+    assert(slime_record_verify_no_leak(leak_buf, leak_len, secret, secret_len) == 0);
+    free(leak_buf);
+    free(leak_evs);
+    slime_task_ring_destroy(&leak_ring);
+
+    /* Scrub the Secret<T> bytes in-place, preserving length and trailing "__" marker. */
+    slime_record_scrub_secret(secret_field, sizeof(secret_field), 0, secret_len);
+    uint64_t clean_arg = 0, clean_val = 0;
+    memcpy(&clean_arg, secret_field, 8);
+    memcpy(&clean_val, secret_field + 8, 8);
+    assert(clean_arg == 0ULL);
+
+    slime_task_ring_t ring;
+    assert(slime_task_ring_init(&ring, 7u, 256u) == 1);
+    slime_record_cap(&ring, SLIME_EV_CAP_CALL, 1u, 1ULL, clean_arg, clean_val);
+    slime_record_sync_batched(&ring, SLIME_EV_CHAN_SEND, 2u, 2ULL);
+    slime_record_flush(&ring);
+
+    slime_run_event_t *evs = NULL;
+    size_t count = 0;
+    assert(slime_task_ring_decode(&ring, &evs, &count) == 1 && count == 2);
+
     uint8_t *buf = NULL;
     size_t len = 0;
     assert(slime_slimerun_encode(&hdr, evs, count, &buf, &len) == 1);
     assert(slime_slimerun_verify_checksum(buf, len) == 1);
-    const uint8_t secret[] = "TOP_SECRET_TOK";
-    assert(slime_record_verify_no_leak(buf, len, secret, sizeof(secret) - 1) == 1);
+    assert(slime_record_verify_no_leak(buf, len, secret, secret_len) == 1);
 
     FILE *fp = fopen("{}", "wb");
     assert(fp != NULL);
@@ -204,4 +236,5 @@ int main(void) {{
     let data = fs::read(&run_file).expect("read native.slimerun");
     assert!(data.starts_with(b"SLMRUN01"));
     assert!(!data.windows(14).any(|w| w == b"TOP_SECRET_TOK"));
+    assert!(data.windows(2).any(|w| w == b"__"));
 }

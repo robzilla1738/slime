@@ -9,16 +9,23 @@ use std::process::Command;
 
 use slime_replay::decode_slimerun_bin;
 
+struct CleanDir(PathBuf);
+impl Drop for CleanDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn t14_c11_native_slimerun_decodes_in_rust_without_secret_leaks() {
-    let dir = env::temp_dir().join(format!("slime_t14_xref_{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("mkdir");
+    let dir = CleanDir(env::temp_dir().join(format!("slime_t14_xref_{}", std::process::id())));
+    let _ = fs::remove_dir_all(&dir.0);
+    fs::create_dir_all(&dir.0).expect("mkdir");
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let rec_dir = root.join("runtime/slime-rt-record");
-    let driver = dir.join("emit.c");
-    let bin = dir.join("emit");
-    let out_file = dir.join("xref.slimerun");
+    let driver = dir.0.join("emit.c");
+    let bin = dir.0.join("emit");
+    let out_file = dir.0.join("xref.slimerun");
 
     let c_src = format!(
         r#"
@@ -30,16 +37,13 @@ fn t14_c11_native_slimerun_decodes_in_rust_without_secret_leaks() {
 #include "slime_record.h"
 
 int main(void) {{
-    slime_task_ring_t ring;
-    assert(slime_task_ring_init(&ring, 3u, 256u) == 1);
-    slime_record_cap(&ring, SLIME_EV_CAP_CALL, 11u, 1ULL, 0x1234ULL, 777ULL);
-    slime_record_sync_batched(&ring, SLIME_EV_LOCK_ACQUIRE, 5u, 2ULL);
-    slime_record_sync_batched(&ring, SLIME_EV_LOCK_RELEASE, 5u, 3ULL);
-    slime_record_flush(&ring);
-
-    slime_run_event_t *evs = NULL;
-    size_t n = 0;
-    assert(slime_task_ring_decode(&ring, &evs, &n) == 1 && n == 3);
+    const uint8_t secret[] = "SECRET_9999";
+    const size_t secret_len = sizeof(secret) - 1;
+    uint8_t field[16];
+    memcpy(field, "SECRET_9999_TAIL", 16);
+    uint64_t leak_arg = 0, leak_val = 0;
+    memcpy(&leak_arg, field, 8);
+    memcpy(&leak_val, field + 8, 8);
 
     slime_slimerun_header_t hdr;
     memset(&hdr, 0, sizeof(hdr));
@@ -50,16 +54,45 @@ int main(void) {{
     hdr.ring_tasks = 1u;
     hdr.ring_bytes_per_task = 2048u;
 
+    /* Negative control: unscrubbed field encoded into SLMRUN01 MUST be flagged. */
+    slime_task_ring_t leak_ring;
+    assert(slime_task_ring_init(&leak_ring, 3u, 256u) == 1);
+    slime_record_cap(&leak_ring, SLIME_EV_CAP_CALL, 11u, 1ULL, leak_arg, leak_val);
+    slime_record_flush(&leak_ring);
+    slime_run_event_t *leak_evs = NULL;
+    size_t leak_n = 0;
+    assert(slime_task_ring_decode(&leak_ring, &leak_evs, &leak_n) == 1 && leak_n == 1);
+    uint8_t *leak_buf = NULL;
+    size_t leak_len = 0;
+    assert(slime_slimerun_encode(&hdr, leak_evs, leak_n, &leak_buf, &leak_len) == 1);
+    assert(slime_slimerun_verify_checksum(leak_buf, leak_len) == 1);
+    assert(slime_record_verify_no_leak(leak_buf, leak_len, secret, secret_len) == 0);
+    free(leak_buf);
+    free(leak_evs);
+    slime_task_ring_destroy(&leak_ring);
+
+    /* Scrub Secret<T> bytes [0..11] in-place, leaving "_TAIL" intact in [11..16]. */
+    slime_record_scrub_secret(field, sizeof(field), 0, secret_len);
+    uint64_t clean_arg = 0, clean_val = 0;
+    memcpy(&clean_arg, field, 8);
+    memcpy(&clean_val, field + 8, 8);
+
+    slime_task_ring_t ring;
+    assert(slime_task_ring_init(&ring, 3u, 256u) == 1);
+    slime_record_cap(&ring, SLIME_EV_CAP_CALL, 11u, 1ULL, clean_arg, clean_val);
+    slime_record_sync_batched(&ring, SLIME_EV_LOCK_ACQUIRE, 5u, 2ULL);
+    slime_record_sync_batched(&ring, SLIME_EV_LOCK_RELEASE, 5u, 3ULL);
+    slime_record_flush(&ring);
+
+    slime_run_event_t *evs = NULL;
+    size_t n = 0;
+    assert(slime_task_ring_decode(&ring, &evs, &n) == 1 && n == 3);
+
     uint8_t *buf = NULL;
     size_t len = 0;
     assert(slime_slimerun_encode(&hdr, evs, n, &buf, &len) == 1);
     assert(slime_slimerun_verify_checksum(buf, len) == 1);
-
-    /* Verify Secret<T> length-preserving redaction helper. */
-    uint8_t sample[] = "hdr:SECRET_9999:end";
-    slime_record_scrub_secret(sample, sizeof(sample) - 1, 4, 11);
-    assert(slime_record_verify_no_leak(sample, sizeof(sample) - 1, (const uint8_t *)"SECRET_9999", 11) == 1);
-    assert(slime_record_verify_no_leak(buf, len, (const uint8_t *)"SECRET_9999", 11) == 1);
+    assert(slime_record_verify_no_leak(buf, len, secret, secret_len) == 1);
 
     FILE *fp = fopen("{}", "wb");
     assert(fp != NULL);
@@ -92,7 +125,7 @@ int main(void) {{
     assert!(run.status.success());
 
     let raw = fs::read(&out_file).expect("read xref.slimerun");
-    let _ = fs::remove_dir_all(&dir);
+    assert!(!raw.windows(11).any(|w| w == b"SECRET_9999"));
 
     let archive = decode_slimerun_bin(&raw).expect("Rust decode_slimerun_bin must accept C11 SLMRUN01");
     assert_eq!(archive.header.target_triple, "aarch64-apple-darwin");
@@ -100,7 +133,10 @@ int main(void) {{
     assert_eq!(archive.events.len(), 3);
     assert_eq!(archive.events[0].task_id, 3);
     assert_eq!(archive.events[0].target_id, 11);
-    assert_eq!(archive.events[0].value, 777);
+    assert_eq!(archive.events[0].arg_hash, 0);
+    let val_bytes = archive.events[0].value.to_le_bytes();
+    assert_eq!(&val_bytes[..3], &[0, 0, 0]);
+    assert_eq!(&val_bytes[3..8], b"_TAIL");
     assert_eq!(archive.events[1].seq, 2);
     assert_eq!(archive.events[2].seq, 3);
 }
