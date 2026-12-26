@@ -1328,8 +1328,7 @@ fn emit_manifest_toml(opts: &BindOptions) -> String {
     out.push_str("edition = \"0.5\"\n");
     out.push_str("trusted = true\n");
     if let Some(lib) = &opts.link_lib {
-        out.push_str("\n[native]\n");
-        let _ = writeln!(out, "link = [\"{lib}\"]");
+        let _ = writeln!(out, "links = [\"{lib}\"]");
     }
     out
 }

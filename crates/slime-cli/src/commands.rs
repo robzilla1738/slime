@@ -722,8 +722,32 @@ pub fn cmd_run(
     no_record: bool,
     json: bool,
 ) -> Result<i32, String> {
-    let source = read_source(file)?;
-    let mir = compile_verified_mir(file, &source)?;
+    let (source, mir, _loaded_libs) = if let Some(pkg_dir) = resolve_package_dir(file) {
+        let mut sources = SourceMap::new();
+        let pkg = compile_package_with_sources(
+            &pkg_dir,
+            &CompilePkgOptions {
+                target: TargetKind::Native,
+                profile: BuildProfile::Dev,
+                locked: false,
+                offline: false,
+            },
+            &mut sources,
+        )
+        .map_err(|diags| render_mapped_diags(&sources, &diags, json))?;
+        let libs = crate::ffi_links::preload_trusted_links(&pkg.graph)?;
+        let src = pkg
+            .graph
+            .packages
+            .get(&pkg.graph.root_name)
+            .map(|p| p.entry_source.clone())
+            .unwrap_or_default();
+        (src, pkg.mir, libs)
+    } else {
+        let source = read_source(file)?;
+        let mir = compile_verified_mir(file, &source)?;
+        (source, mir, Vec::new())
+    };
     let target_name = match func_opt {
         Some(n) => n.to_owned(),
         None => {
@@ -994,7 +1018,7 @@ pub fn cmd_test(
     json: bool,
 ) -> Result<i32, String> {
     let mut sources = SourceMap::new();
-    let (ast_names, mir): (Vec<String>, _) = if let Some(pkg_dir) = resolve_package_dir(file) {
+    let (ast_names, mir, _loaded_libs): (Vec<String>, _, Vec<_>) = if let Some(pkg_dir) = resolve_package_dir(file) {
         let pkg = compile_package_with_sources(
             &pkg_dir,
             &CompilePkgOptions {
@@ -1006,7 +1030,8 @@ pub fn cmd_test(
             &mut sources,
         )
         .map_err(|diags| render_mapped_diags(&sources, &diags, json))?;
-        (pkg.hir.tests.into_iter().map(|t| t.name).collect(), pkg.mir)
+        let libs = crate::ffi_links::preload_trusted_links(&pkg.graph)?;
+        (pkg.hir.tests.into_iter().map(|t| t.name).collect(), pkg.mir, libs)
     } else {
         let source = read_source(file)?;
         let parsed = parse(FileId(0), &source);
@@ -1020,7 +1045,7 @@ pub fn cmd_test(
         }).collect();
         let mir = compile_verified_mir(file, &source)?;
         sources.add_file(file, source);
-        (names, mir)
+        (names, mir, Vec::new())
     };
     let mut tests: Vec<(String, String)> = Vec::new();
     for f in &mir.functions {
@@ -1405,7 +1430,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
 
     let mut sources = SourceMap::new();
     let pkg_dir_opt = resolve_package_dir(req.file);
-    let (stem, source, package_gpu, mut mir, interop_opt, pkg_ifaces) =
+    let (stem, source, package_gpu, mut mir, interop_opt, pkg_ifaces, pkg_links) =
         if let Some(ref pkg_dir) = pkg_dir_opt {
             let pkg = compile_package_with_sources(
                 pkg_dir,
@@ -1419,6 +1444,11 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             )
             .map_err(|diags| render_mapped_diags(&sources, &diags, req.json))?;
             if req.debug { sources = crate::debugging::package_sources(&sources, &pkg.graph); }
+            let pkg_links = if target_kind == TargetKind::Native {
+                crate::ffi_links::collect_trusted_links(&pkg.graph)?
+            } else {
+                Vec::new()
+            };
             let m = pkg.mir;
             if !req.locked {
                 let lock_path = pkg_dir.join("slime.lock");
@@ -1433,14 +1463,14 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             } else {
                 Some(pkg.interop)
             };
-            (stem, None, pkg.gpu, m, interop, Some(pkg.interfaces))
+            (stem, None, pkg.gpu, m, interop, Some(pkg.interfaces), pkg_links)
         } else {
             let src = read_source(req.file)?;
             sources.add_file(req.file, src.clone());
             let stem = module_stem(req.file);
             let m = compile_verified_mir_with_profile(req.file, &src, profile, target_kind)?;
             let interop = try_compile_interop(req.file, &src)?;
-            (stem, Some(src), None, m, interop, None)
+            (stem, Some(src), None, m, interop, None, Vec::new())
         };
 
     // Validate public native identifiers before writing interfaces or shader files.
@@ -2195,8 +2225,11 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                     .arg(rt_dir.join("slime-rt-c/slime_rt.c"))
                     .arg(rt_dir.join("slime-rt-native/slime_streams.c"))
                     .arg(&cli_main_path)
-                    .args(["-lm", "-o"])
-                    .arg(&bin_out);
+                    .arg("-lm");
+                for lib in &pkg_links {
+                    cmd.arg(format!("-l{lib}"));
+                }
+                cmd.arg("-o").arg(&bin_out);
                 let output = cmd
                     .output()
                     .map_err(|e| {
@@ -2254,11 +2287,22 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 } else {
                     (emitted.llvm_ir, "int main(void) { return 0; }\n".to_owned())
                 };
-                let compiled = compile_native_with_record(&ir_for_link, &bin_out, &opts, Some(&harness), req.record)
-                    .map_err(|e| e.to_string())?;
-                if let Some(source) = compiled.debug_harness {
-                    debug_bytes += source.metadata().map_err(|e| e.to_string())?.len();
-                    artifacts.push(source.display().to_string());
+                if pkg_links.is_empty() {
+                    let compiled = compile_native_with_record(&ir_for_link, &bin_out, &opts, Some(&harness), req.record)
+                        .map_err(|e| e.to_string())?;
+                    if let Some(source) = compiled.debug_harness {
+                        debug_bytes += source.metadata().map_err(|e| e.to_string())?.len();
+                        artifacts.push(source.display().to_string());
+                    }
+                } else {
+                    crate::ffi_links::compile_native_with_links(
+                        &ir_for_link,
+                        &bin_out,
+                        &opts,
+                        Some(&harness),
+                        req.record,
+                        &pkg_links,
+                    )?;
                 }
             }
             artifacts.push(bin_out.display().to_string());

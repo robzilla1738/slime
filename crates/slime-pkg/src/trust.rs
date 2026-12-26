@@ -29,6 +29,8 @@ pub struct TrustCard {
     pub trusted_modules: Vec<String>,
     /// Count of `extern "c"` declarations inside this package.
     pub extern_c_symbols: usize,
+    /// Native link libraries declared across this package and its transitive dependencies.
+    pub links: Vec<String>,
     /// Count of `test ... (forall ...)` property tests inside this package.
     pub forall_test_count: usize,
     /// Total source bytes across the package entry and loaded submodule `.slime` files.
@@ -59,6 +61,7 @@ impl TrustCard {
             self.transitive_capabilities.join(", ")
         );
         let _ = writeln!(out, "  extern \"c\" symbols: {}", self.extern_c_symbols);
+        let _ = writeln!(out, "  links: [{}]", self.links.join(", "));
         let _ = writeln!(out, "  forall property tests: {}", self.forall_test_count);
         let _ = writeln!(out, "  source bytes: {}", self.source_bytes);
         if let Some(mir) = self.mir_instructions {
@@ -74,7 +77,7 @@ impl TrustCard {
             None => "null".to_owned(),
         };
         format!(
-            r#"{{"schema_version":1,"name":"{}","version":"{}","trusted":{},"direct_capabilities":[{}],"transitive_capabilities":[{}],"trusted_modules":[{}],"extern_c_symbols":{},"forall_test_count":{},"source_bytes":{},"mir_instructions":{mir}}}"#,
+            r#"{{"schema_version":1,"name":"{}","version":"{}","trusted":{},"direct_capabilities":[{}],"transitive_capabilities":[{}],"trusted_modules":[{}],"extern_c_symbols":{},"links":[{}],"forall_test_count":{},"source_bytes":{},"mir_instructions":{mir}}}"#,
             json_escape(&self.name),
             json_escape(&self.version),
             self.trusted,
@@ -82,6 +85,7 @@ impl TrustCard {
             json_list(&self.transitive_capabilities),
             json_list(&self.trusted_modules),
             self.extern_c_symbols,
+            json_list(&self.links),
             self.forall_test_count,
             self.source_bytes,
         )
@@ -176,6 +180,25 @@ pub fn verify_package_permissions(graph: &PackageGraph, hir: Option<&HirModule>)
     }
 
     let mut diagnostics = Vec::new();
+    for pkg_name in &graph.topo_order {
+        if let Some(pkg) = graph.packages.get(pkg_name) {
+            if let Some(meta) = &pkg.manifest.package {
+                if !meta.links.is_empty() && !meta.trusted {
+                    diagnostics.push(
+                        Diagnostic::error(format!(
+                            "native library linking in package `{pkg_name}` requires `trusted = true` (links = [{}])",
+                            meta.links.join(", ")
+                        ))
+                        .with_code("E0221")
+                        .with_help(format!(
+                            "audit the foreign libraries, then set `trusted = true` under `[package]` in `{}/slime.toml`",
+                            pkg.root.display()
+                        )),
+                    );
+                }
+            }
+        }
+    }
     for parent_name in &graph.topo_order {
         let Some(parent) = graph.packages.get(parent_name) else {
             continue;
@@ -326,6 +349,24 @@ pub(crate) fn build_card_from_resolved(
     let source_bytes =
         pkg.entry_source.len() + pkg.sources.values().map(String::len).sum::<usize>();
     let trusted = pkg.manifest.package.as_ref().is_some_and(|m| m.trusted);
+    let mut links_set = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![pkg.name.clone()];
+    while let Some(name) = stack.pop() {
+        if !visited.insert(name.clone()) {
+            continue;
+        }
+        if let Some(p) = graph.packages.get(&name) {
+            if let Some(meta) = &p.manifest.package {
+                for lib in &meta.links {
+                    links_set.insert(lib.clone());
+                }
+            }
+            for dep in p.deps.values() {
+                stack.push(dep.clone());
+            }
+        }
+    }
     TrustCard {
         name: pkg.name.clone(),
         version: pkg.version.clone(),
@@ -337,6 +378,7 @@ pub(crate) fn build_card_from_resolved(
             .collect(),
         trusted_modules: graph.trusted_closure(&pkg.name).into_iter().collect(),
         extern_c_symbols: pkg.extern_c_symbols,
+        links: links_set.into_iter().collect(),
         forall_test_count: pkg.forall_test_count,
         source_bytes,
         mir_instructions,

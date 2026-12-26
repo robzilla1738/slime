@@ -55,7 +55,7 @@ fn binds_macos_sqlite3_header_with_linear_handles_and_clean_parse() {
 
     assert_parses_cleanly("sqlite3_sys", &res.slime_source);
     assert!(res.manifest_toml.contains("trusted = true"));
-    assert!(res.manifest_toml.contains("link = [\"sqlite3\"]"));
+    assert!(res.manifest_toml.contains("links = [\"sqlite3\"]"));
 
     // @linear wrappers for sqlite3 and sqlite3_stmt
     let sqlite3_pair = res

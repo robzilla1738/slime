@@ -49,6 +49,8 @@ pub struct PackageMeta {
     pub targets: Vec<TargetKind>,
     /// Whether this package explicitly contains audited `extern "c"` / unsafe FFI code.
     pub trusted: bool,
+    /// Native libraries linked via `-l<name>` / dynamic preload (requires `trusted = true`).
+    pub links: Vec<String>,
 }
 
 /// Dependency origin (local path, versioned vendor cache, pinned Git commit, or static registry).
@@ -218,12 +220,35 @@ impl Manifest {
                     .as_bool()
                     .ok_or_else(|| format!("package `{name}` `trusted` must be a boolean"))?,
             };
+            let mut links = match pkg.get("links") {
+                None => Vec::new(),
+                Some(value) => {
+                    let entries = value
+                        .as_array()
+                        .ok_or_else(|| format!("package `{name}` `links` must be an array of library names"))?;
+                    parse_link_libs(entries, &name)?
+                }
+            };
+            if links.is_empty() {
+                // Accept legacy `[native] link = [...]` emitted by older `slime bind` builds.
+                if let Some(legacy) = root
+                    .get("native")
+                    .and_then(TomlValue::as_table)
+                    .and_then(|t| t.get("link"))
+                {
+                    let entries = legacy
+                        .as_array()
+                        .ok_or_else(|| format!("package `{name}` `[native].link` must be an array of library names"))?;
+                    links = parse_link_libs(entries, &name)?;
+                }
+            }
             m.package = Some(PackageMeta {
                 targets,
                 name,
                 version,
                 edition,
                 trusted,
+                links,
             });
         }
 
@@ -501,4 +526,37 @@ pub(crate) fn is_valid_pkg_ident(s: &str) -> bool {
 
 pub(crate) fn is_safe_git_rev(rev: &str) -> bool {
     (7..=64).contains(&rev.len()) && rev.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Validates a native link library name (`[A-Za-z0-9_.-]+`, no leading `-`/`.`, no `..`).
+pub fn is_valid_link_lib(name: &str) -> bool {
+    if name.is_empty() || name.len() > 64 || name.contains("..") {
+        return false;
+    }
+    let Some(first) = name.bytes().next() else {
+        return false;
+    };
+    if !first.is_ascii_alphanumeric() && first != b'_' {
+        return false;
+    }
+    name.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn parse_link_libs(entries: &[TomlValue], pkg_name: &str) -> Result<Vec<String>, String> {
+    let mut links = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let lib = entry
+            .as_str()
+            .ok_or_else(|| format!("package `{pkg_name}` `links` entries must be strings"))?;
+        if !is_valid_link_lib(lib) {
+            return Err(format!(
+                "package `{pkg_name}` has invalid link library name `{lib}` (expected `[A-Za-z0-9_.-]+`, no leading `-`/`.` or `..`)"
+            ));
+        }
+        if !links.iter().any(|existing: &String| existing == lib) {
+            links.push(lib.to_owned());
+        }
+    }
+    Ok(links)
 }

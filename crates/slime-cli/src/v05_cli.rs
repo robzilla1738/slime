@@ -139,17 +139,39 @@ pub(crate) fn cmd_bind(
 
 pub(crate) fn cmd_audit(target: Option<&str>, json: bool) -> Result<i32, String> {
     let path = target.unwrap_or(".");
-    let report = audit_target(path)?;
+    let (report, links) = audit_target_with_links(path)?;
     if json {
-        println!("{}", format_audit_json(&report));
+        let raw = format_audit_json(&report);
+        let links_json = links
+            .iter()
+            .map(|l| format!("\"{}\"", json_escape(l)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if let Some(prefix) = raw.trim_end().strip_suffix('}') {
+            let prefix = prefix.trim_end();
+            let sep = if prefix.ends_with('{') { "\n" } else { ",\n" };
+            println!("{prefix}{sep}  \"links\": [{links_json}]\n}}");
+        } else {
+            println!("{raw}");
+        }
     } else {
         print!("{}", format_audit_human(&report));
+        if !links.is_empty() {
+            println!("links: [{}]", links.join(", "));
+        }
     }
     Ok(0)
 }
 
 pub(crate) fn audit_target(path: &str) -> Result<slime_interop::audit::AuditReport, String> {
+    audit_target_with_links(path).map(|(report, _)| report)
+}
+
+fn audit_target_with_links(
+    path: &str,
+) -> Result<(slime_interop::audit::AuditReport, Vec<String>), String> {
     let mut pkgs = Vec::new();
+    let mut links = Vec::new();
     if let Some(pkg_dir) = resolve_package_dir(path) {
         // Resolve manifest + dependency graph without requiring full type-check so
         // untrusted or freshly-bound FFI packages can always be audited.
@@ -160,6 +182,7 @@ pub(crate) fn audit_target(path: &str) -> Result<slime_interop::audit::AuditRepo
                 .collect::<Vec<_>>()
                 .join("\n")
         })?;
+        links = crate::ffi_links::collect_declared_links(&graph);
         for name in &graph.topo_order {
             let rp = &graph.packages[name];
             let declared_trusted = rp.manifest.package.as_ref().is_some_and(|m| m.trusted);
@@ -193,7 +216,7 @@ pub(crate) fn audit_target(path: &str) -> Result<slime_interop::audit::AuditRepo
             skipped_symbols: Vec::new(),
         });
     }
-    Ok(build_audit_report(pkgs))
+    Ok((build_audit_report(pkgs), links))
 }
 
 fn scan_source_audit(src: &str, out_syms: &mut Vec<AuditSymbol>, out_caps: &mut BTreeSet<String>) {
