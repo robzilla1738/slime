@@ -139,6 +139,7 @@ int32_t slime_cap_ws_encode_frame(
     uint8_t **out_buf,
     uint64_t *out_len) {
     if (!out_buf || !out_len) return SLIME_HTTP_V1_ERR_INVALID_ARG;
+    if (payload_len > SIZE_MAX - 32u) return SLIME_HTTP_V1_ERR_LIMIT;
     size_t cap = (size_t)payload_len + 32u;
     uint8_t *buf = (uint8_t *)malloc(cap);
     if (!buf) return SLIME_HTTP_V1_ERR_LIMIT;
@@ -175,12 +176,13 @@ int32_t slime_cap_ws_decode_frame(
     uint64_t *out_h) {
     if (!out_h || (in_len > 0 && !in_buf)) return SLIME_HTTP_V1_ERR_INVALID_ARG;
     size_t max_msg = max_msg_bytes ? (size_t)max_msg_bytes : (1024u * 1024u);
-    uint8_t *pbuf = (uint8_t *)malloc(max_msg);
+    size_t alloc_cap = (max_msg < (size_t)in_len) ? max_msg : (size_t)in_len;
+    uint8_t *pbuf = (uint8_t *)malloc(alloc_cap ? alloc_cap : 1u);
     if (!pbuf) return SLIME_HTTP_V1_ERR_LIMIT;
     slime_ws_frame_meta_v1_t meta;
     memset(&meta, 0, sizeof(meta));
     int32_t rc = slime_ws_v1_decode_frame(
-        in_buf, (size_t)in_len, is_server ? 1u : 0u, max_msg, &meta, pbuf, max_msg);
+        in_buf, (size_t)in_len, is_server ? 1u : 0u, max_msg, &meta, pbuf, alloc_cap);
     if (rc != SLIME_HTTP_V1_OK) {
         free(pbuf);
         return rc;

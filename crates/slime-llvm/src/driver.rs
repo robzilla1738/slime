@@ -259,6 +259,9 @@ pub fn compile_native_staged(
             "slime_cap_process.c",
             include_str!("../../../runtime/slime-rt-io/slime_cap_process.c"),
         )?;
+        if record_enabled {
+            cap_cflags.push("-DSLIME_STORE_RECORDING".to_owned());
+        }
     }
     if uses_cap_fs {
         stage_c("slime_io.h", include_str!("../../../runtime/slime-rt-io/slime_io.h"))?;

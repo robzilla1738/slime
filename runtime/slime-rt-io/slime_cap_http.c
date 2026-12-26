@@ -147,9 +147,13 @@ int32_t slime_cap_http_parse_request(
     if (max_header_bytes > 0u) cfg.max_header_bytes = (size_t)max_header_bytes;
     if (max_body_bytes > 0u) cfg.max_body_bytes = (size_t)max_body_bytes;
 
+    size_t hdr_cap = (size_t)(raw_len / 4u + 1u);
+    if (cfg.max_headers < hdr_cap) hdr_cap = cfg.max_headers;
+    size_t body_cap = (size_t)raw_len;
+    if (cfg.max_body_bytes < body_cap) body_cap = cfg.max_body_bytes;
     slime_http_header_span_v1_t *spans =
-        (slime_http_header_span_v1_t *)calloc(cfg.max_headers ? cfg.max_headers : 1u, sizeof(*spans));
-    uint8_t *body_buf = (uint8_t *)malloc(cfg.max_body_bytes ? cfg.max_body_bytes : 1u);
+        (slime_http_header_span_v1_t *)calloc(hdr_cap ? hdr_cap : 1u, sizeof(*spans));
+    uint8_t *body_buf = (uint8_t *)malloc(body_cap ? body_cap : 1u);
     if (!spans || !body_buf) {
         free(spans);
         free(body_buf);
@@ -158,7 +162,7 @@ int32_t slime_cap_http_parse_request(
     slime_http_req_meta_v1_t meta;
     memset(&meta, 0, sizeof(meta));
     int32_t rc = slime_http_v1_parse_request(
-        &cfg, raw, (size_t)raw_len, 0u, &meta, spans, cfg.max_headers, body_buf, cfg.max_body_bytes);
+        &cfg, raw, (size_t)raw_len, 0u, &meta, spans, hdr_cap, body_buf, body_cap);
     if (rc != SLIME_HTTP_V1_OK) {
         free(spans);
         free(body_buf);
@@ -371,7 +375,15 @@ int32_t slime_cap_http_encode_response(
     if (eh_len > 0u && extra_headers) {
         hcount += parse_extra_headers(extra_headers, (size_t)eh_len, kvs + hcount, 64u - hcount);
     }
-    size_t cap = 256u + (size_t)reason_len + (size_t)ct_len + (size_t)eh_len + (size_t)body_len;
+    size_t cap = 256u;
+    if (reason_len > SIZE_MAX - cap) return SLIME_HTTP_V1_ERR_LIMIT;
+    cap += (size_t)reason_len;
+    if (ct_len > SIZE_MAX - cap) return SLIME_HTTP_V1_ERR_LIMIT;
+    cap += (size_t)ct_len;
+    if (eh_len > SIZE_MAX - cap) return SLIME_HTTP_V1_ERR_LIMIT;
+    cap += (size_t)eh_len;
+    if (body_len > SIZE_MAX - cap) return SLIME_HTTP_V1_ERR_LIMIT;
+    cap += (size_t)body_len;
     uint32_t flags = keep_alive ? SLIME_HTTP_FLAG_KEEP_ALIVE : 0u;
     for (int attempt = 0; attempt < 4; attempt++) {
         uint8_t *buf = (uint8_t *)malloc(cap);
@@ -395,7 +407,7 @@ int32_t slime_cap_http_encode_response(
             return SLIME_HTTP_V1_OK;
         }
         free(buf);
-        if (rc != SLIME_HTTP_V1_ERR_BUFFER_SMALL) return rc;
+        if (rc != SLIME_HTTP_V1_ERR_BUFFER_SMALL || cap > SIZE_MAX / 2u) return rc;
         cap *= 2u;
     }
     return SLIME_HTTP_V1_ERR_BUFFER_SMALL;

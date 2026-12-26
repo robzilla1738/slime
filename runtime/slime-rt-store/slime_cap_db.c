@@ -240,6 +240,7 @@ uint32_t slime_cap_db_dbrows_free(uint64_t rows) {
 uint32_t slime_cap_db_canon_json(
     const uint8_t *input, uint64_t len, uint8_t **out_buf, uint64_t *out_len) {
     if (!out_buf || !out_len) return (uint32_t)SLIME_DB_ERR_RANGE;
+    if (len > SIZE_MAX - 64u) return (uint32_t)SLIME_DB_ERR_RANGE;
     size_t cap = (size_t)len + 64u;
     char *buf = (char *)malloc(cap);
     if (!buf) return (uint32_t)SLIME_DB_ERR_OTHER;

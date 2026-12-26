@@ -171,6 +171,11 @@ int main(void) {
                 uint8_t *ob = NULL;
                 uint64_t ol = 0u;
                 rc = slime_cap_db_canon_json(buf, len, &ob, &ol);
+                if (ol > max_frame) {
+                    slime_cap_db_free_buf(ob);
+                    write_resp(6u, NULL, 0u);
+                    continue;
+                }
                 write_resp(rc, ob, (uint32_t)ol);
                 slime_cap_db_free_buf(ob);
                 continue;

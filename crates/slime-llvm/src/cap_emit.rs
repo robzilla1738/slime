@@ -898,6 +898,20 @@ impl<'a> FnEmitter<'a> {
                     self.cap_store_result_ok_writer(d, &rc, |this, pay_ok| {
                         this.cap_fill_string_vec_table(pay_ok, &dty, &out_names, &out_count)
                     })?;
+                } else {
+                    let l_ok = self.next_lbl("rd_drop_ok");
+                    let l_dn = self.next_lbl("rd_drop_dn");
+                    let ok = self.next_tmp();
+                    let _ = writeln!(self.out, "  {ok} = icmp eq i32 {rc}, 0");
+                    let _ = writeln!(self.out, "  br i1 {ok}, label %{l_ok}, label %{l_dn}");
+                    let _ = writeln!(self.out, "{l_ok}:");
+                    let np = self.next_tmp();
+                    let nc = self.next_tmp();
+                    let _ = writeln!(self.out, "  {np} = load ptr, ptr {out_names}");
+                    let _ = writeln!(self.out, "  {nc} = load i64, ptr {out_count}");
+                    let _ = writeln!(self.out, "  call void @slime_cap_fs_free_names(ptr {np}, i64 {nc})");
+                    let _ = writeln!(self.out, "  br label %{l_dn}");
+                    let _ = writeln!(self.out, "{l_dn}:");
                 }
             }
 
@@ -1097,6 +1111,7 @@ impl<'a> FnEmitter<'a> {
                 let (col, _) = self.eval_operand(&args[1])?;
                 let out_p = self.cap_alloc_slot("ptr");
                 let out_l = self.cap_alloc_slot("i64");
+                let _ = writeln!(self.out, "  store ptr null, ptr {out_p}");
                 let rc = self.next_tmp();
                 let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h}, i32 {col}, ptr {out_p}, ptr {out_l})");
                 if let Some(d) = dst {
@@ -1145,6 +1160,7 @@ impl<'a> FnEmitter<'a> {
                 let (col, _) = self.eval_operand(&args[2])?;
                 let out_p = self.cap_alloc_slot("ptr");
                 let out_l = self.cap_alloc_slot("i64");
+                let _ = writeln!(self.out, "  store ptr null, ptr {out_p}");
                 let rc = self.next_tmp();
                 let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h}, i32 {row}, i32 {col}, ptr {out_p}, ptr {out_l})");
                 if let Some(d) = dst {
@@ -1158,10 +1174,15 @@ impl<'a> FnEmitter<'a> {
                 let (ip, il) = self.cap_slice_parts(&args[0])?;
                 let out_p = self.cap_alloc_slot("ptr");
                 let out_l = self.cap_alloc_slot("i64");
+                let _ = writeln!(self.out, "  store ptr null, ptr {out_p}");
                 let rc = self.next_tmp();
                 let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(ptr {ip}, i64 {il}, ptr {out_p}, ptr {out_l})");
                 if let Some(d) = dst {
                     self.cap_store_result_bytes_free(d, &rc, &out_p, &out_l, "slime_cap_db_free_buf")?;
+                } else {
+                    let bp = self.next_tmp();
+                    let _ = writeln!(self.out, "  {bp} = load ptr, ptr {out_p}");
+                    let _ = writeln!(self.out, "  call void @slime_cap_db_free_buf(ptr {bp})");
                 }
             }
             ("Db", "dbconn_last_error_detail") => {
@@ -1204,6 +1225,7 @@ impl<'a> FnEmitter<'a> {
                 let (np, nl) = self.cap_slice_parts(&args[0])?;
                 let out_p = self.cap_alloc_slot("ptr");
                 let out_l = self.cap_alloc_slot("i64");
+                let _ = writeln!(self.out, "  store ptr null, ptr {out_p}");
                 let rc = self.next_tmp();
                 let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(ptr {np}, i64 {nl}, ptr {out_p}, ptr {out_l})");
                 if let Some(d) = dst {
@@ -1251,6 +1273,7 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {ka8} = zext i1 {ka} to i8");
                 let out_p = self.cap_alloc_slot("ptr");
                 let out_l = self.cap_alloc_slot("i64");
+                let _ = writeln!(self.out, "  store ptr null, ptr {out_p}");
                 let rc = self.next_tmp();
                 let _ = writeln!(
                     self.out,
@@ -1258,6 +1281,10 @@ impl<'a> FnEmitter<'a> {
                 );
                 if let Some(d) = dst {
                     self.cap_store_result_bytes_free(d, &rc, &out_p, &out_l, "slime_cap_http_free_buf")?;
+                } else {
+                    let bp = self.next_tmp();
+                    let _ = writeln!(self.out, "  {bp} = load ptr, ptr {out_p}");
+                    let _ = writeln!(self.out, "  call void @slime_cap_http_free_buf(ptr {bp})");
                 }
             }
             ("Http", "httpreq_method" | "httpreq_path" | "httpreq_body")
@@ -1280,6 +1307,7 @@ impl<'a> FnEmitter<'a> {
                 let (np, nl) = self.cap_slice_parts(&args[1])?;
                 let out_p = self.cap_alloc_slot("ptr");
                 let out_l = self.cap_alloc_slot("i64");
+                let _ = writeln!(self.out, "  store ptr null, ptr {out_p}");
                 let rc = self.next_tmp();
                 let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h}, ptr {np}, i64 {nl}, ptr {out_p}, ptr {out_l})");
                 if let Some(d) = dst {
@@ -1332,10 +1360,15 @@ impl<'a> FnEmitter<'a> {
                 let (kp, kl) = self.cap_slice_parts(&args[0])?;
                 let out_p = self.cap_alloc_slot("ptr");
                 let out_l = self.cap_alloc_slot("i64");
+                let _ = writeln!(self.out, "  store ptr null, ptr {out_p}");
                 let rc = self.next_tmp();
                 let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(ptr {kp}, i64 {kl}, ptr {out_p}, ptr {out_l})");
                 if let Some(d) = dst {
                     self.cap_store_result_bytes_free(d, &rc, &out_p, &out_l, "slime_cap_ws_free_buf")?;
+                } else {
+                    let bp = self.next_tmp();
+                    let _ = writeln!(self.out, "  {bp} = load ptr, ptr {out_p}");
+                    let _ = writeln!(self.out, "  call void @slime_cap_ws_free_buf(ptr {bp})");
                 }
             }
             ("Ws", "server_upgrade") => {
@@ -1343,10 +1376,15 @@ impl<'a> FnEmitter<'a> {
                 let (mh, _) = self.eval_operand(&args[1])?;
                 let out_p = self.cap_alloc_slot("ptr");
                 let out_l = self.cap_alloc_slot("i64");
+                let _ = writeln!(self.out, "  store ptr null, ptr {out_p}");
                 let rc = self.next_tmp();
                 let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(ptr {rp}, i64 {rl}, i32 {mh}, ptr {out_p}, ptr {out_l})");
                 if let Some(d) = dst {
                     self.cap_store_result_bytes_free(d, &rc, &out_p, &out_l, "slime_cap_ws_free_buf")?;
+                } else {
+                    let bp = self.next_tmp();
+                    let _ = writeln!(self.out, "  {bp} = load ptr, ptr {out_p}");
+                    let _ = writeln!(self.out, "  call void @slime_cap_ws_free_buf(ptr {bp})");
                 }
             }
             ("Ws", "verify_client_upgrade") => {
@@ -1372,6 +1410,7 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {msk8} = zext i1 {masked} to i8");
                 let out_p = self.cap_alloc_slot("ptr");
                 let out_l = self.cap_alloc_slot("i64");
+                let _ = writeln!(self.out, "  store ptr null, ptr {out_p}");
                 let rc = self.next_tmp();
                 let _ = writeln!(
                     self.out,
@@ -1379,6 +1418,10 @@ impl<'a> FnEmitter<'a> {
                 );
                 if let Some(d) = dst {
                     self.cap_store_result_bytes_free(d, &rc, &out_p, &out_l, "slime_cap_ws_free_buf")?;
+                } else {
+                    let bp = self.next_tmp();
+                    let _ = writeln!(self.out, "  {bp} = load ptr, ptr {out_p}");
+                    let _ = writeln!(self.out, "  call void @slime_cap_ws_free_buf(ptr {bp})");
                 }
             }
             ("Ws", "decode_frame") => {
@@ -1409,10 +1452,15 @@ impl<'a> FnEmitter<'a> {
                 let (code, _) = self.eval_operand(&args[1])?;
                 let out_p = self.cap_alloc_slot("ptr");
                 let out_l = self.cap_alloc_slot("i64");
+                let _ = writeln!(self.out, "  store ptr null, ptr {out_p}");
                 let rc = self.next_tmp();
                 let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h}, i32 {code}, ptr {out_p}, ptr {out_l})");
                 if let Some(d) = dst {
                     self.cap_store_result_bytes_free(d, &rc, &out_p, &out_l, "slime_cap_ws_free_buf")?;
+                } else {
+                    let bp = self.next_tmp();
+                    let _ = writeln!(self.out, "  {bp} = load ptr, ptr {out_p}");
+                    let _ = writeln!(self.out, "  call void @slime_cap_ws_free_buf(ptr {bp})");
                 }
             }
 

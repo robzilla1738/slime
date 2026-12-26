@@ -330,8 +330,20 @@ fn server_surface_opt_in_record_emits_slmrun02_and_default_has_zero_recorder_sym
     let dir = temp_dir("rec");
     let db_path = dir.join("rec.db");
     let policy = dir.join("record.toml");
+    let policy_failed = dir.join("record_failed.toml");
     let capture = dir.join("capture.slimerun");
-    fs::write(&policy, "mode = \"all\"\ndeny_fields = [\"my_custom_secret\"]\n").expect("write policy");
+    let capture_ok_suppressed = dir.join("capture_ok_suppressed.slimerun");
+    let capture_failed = dir.join("capture_failed.slimerun");
+    fs::write(
+        &policy,
+        "mode = \"all\"\ndeny_fields = [\n  \"my_custom_secret\",\n]\n",
+    )
+    .expect("write policy");
+    fs::write(
+        &policy_failed,
+        "mode = \"failed\"\ndeny_fields = [\n  \"my_custom_secret\",\n]\n",
+    )
+    .expect("write policy_failed");
 
     let src = dir.join("rec_app.slime");
     fs::write(
@@ -342,23 +354,51 @@ fn server_surface_opt_in_record_emits_slmrun02_and_default_has_zero_recorder_sym
         Some(p) => p,
         None => { return 1 }
     }
+    let fail_now = match Process.env("SLIME_FORCE_FAIL") {
+        Some(v) => v.len() > 0usize,
+        None => false,
+    }
     let conn = match Db.open(dbp, max_dl) {
         Ok(c) => c,
         Err(_) => { return 2 }
     }
-    let tx = match conn.begin_tx(max_dl) {
-        Ok(t) => t,
+    let ddl = match conn.prepare("CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY, my_custom_secret TEXT, api_key TEXT, note TEXT)") {
+        Ok(s) => s,
         Err(_) => { let _ = conn.close(); return 3 }
     }
-    let st = match conn.prepare("CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY, val TEXT)") {
-        Ok(s) => s,
-        Err(_) => { let _ = tx.rollback(); let _ = conn.close(); return 4 }
+    let _ = ddl.exec(max_dl)
+    let _ = ddl.finalize()
+
+    let tx1 = match conn.begin_tx(max_dl) {
+        Ok(t) => t,
+        Err(_) => { let _ = conn.close(); return 4 }
     }
-    let _ = st.exec(max_dl)
-    let _ = st.finalize()
-    let _ = tx.commit()
+    let ins = match conn.prepare("INSERT INTO t (my_custom_secret, api_key, note) VALUES (?, ?, ?)") {
+        Ok(s) => s,
+        Err(_) => { let _ = tx1.rollback(); let _ = conn.close(); return 5 }
+    }
+    let _ = ins.bind_text(1i32, "my_custom_secret_val")
+    let _ = ins.bind_text(2i32, "sk_live_secret_value")
+    let _ = ins.bind_text(3i32, "public_ok")
+    let _ = ins.exec(max_dl)
+    let _ = ins.finalize()
+    let _ = tx1.commit()
+
+    // Second transaction captures SLMP prestate rows including sensitive columns.
+    let tx2 = match conn.begin_tx(max_dl) {
+        Ok(t) => t,
+        Err(_) => { let _ = conn.close(); return 6 }
+    }
+    let upd = match conn.prepare("UPDATE t SET note = ? WHERE id = 1") {
+        Ok(s) => s,
+        Err(_) => { let _ = tx2.rollback(); let _ = conn.close(); return 7 }
+    }
+    let _ = upd.bind_text(1i32, "public_ok_2")
+    let _ = upd.exec(max_dl)
+    let _ = upd.finalize()
+    let _ = tx2.commit()
     let _ = conn.close()
-    0
+    if fail_now { 1 } else { 0 }
 }
 "#,
     )
@@ -398,9 +438,84 @@ fn server_surface_opt_in_record_emits_slmrun02_and_default_has_zero_recorder_sym
     let bytes = fs::read(&capture).expect("read capture");
     assert!(bytes.starts_with(b"SLMRUN02"), "expected SLMRUN02 magic, got {:?}", &bytes[..bytes.len().min(16)]);
     let raw_text = String::from_utf8_lossy(&bytes);
-    assert!(!raw_text.contains("sk_live_secret_value"), "secret leaked into capture");
+    assert!(!raw_text.contains("sk_live_secret_value"), "mandatory secret leaked into capture");
+    assert!(!raw_text.contains("my_custom_secret_val"), "custom denied secret leaked into capture");
+    assert!(raw_text.contains("<REDACTED>"), "expected redaction marker in capture");
     let arch = slime_replay::RequestArchive::decode(&bytes).expect("decode SLMRUN02 from native binary");
     assert!(!arch.events.is_empty(), "expected recorded DB events in native SLMRUN02 capture");
+    assert!(
+        arch.header.redacted_fields.iter().any(|f| f == "my_custom_secret"),
+        "expected my_custom_secret in redacted_fields, got {:?}",
+        arch.header.redacted_fields
+    );
+    assert!(
+        arch.header.redacted_fields.iter().any(|f| f == "api_key"),
+        "expected api_key in redacted_fields, got {:?}",
+        arch.header.redacted_fields
+    );
+    let rec = arch.reconcile();
+    assert!(
+        !rec.gaps.iter().any(|g| g.contains("ambiguous_commit")),
+        "unexpected ambiguous_commit in reconcile: {:?}",
+        rec.gaps
+    );
+    let rewind = Command::new(slime_bin())
+        .args(["rewind", capture.to_str().unwrap()])
+        .output()
+        .expect("run slime rewind");
+    let rw_txt = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&rewind.stdout),
+        String::from_utf8_lossy(&rewind.stderr)
+    );
+    assert!(
+        !rw_txt.contains("ambiguous_commit"),
+        "slime rewind reported ambiguous_commit: {rw_txt}"
+    );
+
+    // mode = "failed" with success (ret 0) must emit NO archive file.
+    let db_ok = dir.join("rec_ok.db");
+    let run_ok = Command::new(rec_out.join("rec_app"))
+        .env("SLIME_TEST_DB_PATH", db_ok.to_str().unwrap())
+        .env("SLIME_GRANT_DB", &db_ok)
+        .args([
+            "--record-policy",
+            policy_failed.to_str().unwrap(),
+            "--record-out",
+            capture_ok_suppressed.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run ok mode=failed");
+    assert!(run_ok.status.success());
+    assert_eq!(String::from_utf8_lossy(&run_ok.stdout).trim(), "0");
+    assert!(
+        !capture_ok_suppressed.exists(),
+        "mode=failed must not emit capture on clean exit 0"
+    );
+
+    // mode = "failed" with failure (ret 1) must flush the redacted SLMRUN02 capture.
+    let db_fail = dir.join("rec_fail.db");
+    let run_fail = Command::new(rec_out.join("rec_app"))
+        .env("SLIME_TEST_DB_PATH", db_fail.to_str().unwrap())
+        .env("SLIME_GRANT_DB", &db_fail)
+        .env("SLIME_FORCE_FAIL", "1")
+        .args([
+            "--record-policy",
+            policy_failed.to_str().unwrap(),
+            "--record-out",
+            capture_failed.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run fail mode=failed");
+    assert!(run_fail.status.success());
+    assert_eq!(String::from_utf8_lossy(&run_fail.stdout).trim(), "1");
+    let fail_bytes = fs::read(&capture_failed).expect("mode=failed must emit capture on failure");
+    let fail_text = String::from_utf8_lossy(&fail_bytes);
+    assert!(fail_bytes.starts_with(b"SLMRUN02"));
+    assert!(!fail_text.contains("sk_live_secret_value"));
+    assert!(!fail_text.contains("my_custom_secret_val"));
+    let fail_arch = slime_replay::RequestArchive::decode(&fail_bytes).expect("decode failed SLMRUN02");
+    assert!(!fail_arch.events.is_empty());
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -462,11 +577,7 @@ fn server_surface_tls_and_ws_echo() {
         Err(_) => { return 5 }
     }
     let ep1 = ctx.epoch()
-    let rot_err = match ctx.rotate(cert2, key2) { Ok(_) => false, Err(_) => true }
-    let ep2 = ctx.epoch()
-    // Rotate back to ca1-signed cert for verified handshake.
-    let _ = ctx.rotate(cert1, key1)
-    let rc = if ep1 != 1u64 || rot_err || ep2 != 2u64 {
+    let rc = if ep1 != 1u64 {
         6
     } else {
         match Net.tcp_listen(SockAddr.loopback(0u32)) {
@@ -477,8 +588,9 @@ fn server_surface_tls_and_ws_echo() {
                         println(local.port())
                         let max_dl = 18446744073709551615u64
                         let mut ok_ws = false
+                        // 1st conn: cert1 (CA1) verifies; rotate to cert2; 2nd conn: CA1 rejected; 3rd conn: CA2 verifies + WS echo.
                         let mut attempts = 0i32
-                        while attempts < 2i32 {
+                        while attempts < 3i32 {
                             attempts = attempts + 1i32
                             match listener.accept(max_dl) {
                                 Ok(pair) => {
@@ -507,7 +619,7 @@ fn server_surface_tls_and_ws_echo() {
                                                                             match Ws.encode_frame(true, op, pay, false, 0u32) {
                                                                                 Ok(out_fr) => {
                                                                                     let _ = tls.write(out_fr)
-                                                                                    ok_ws = true
+                                                                                    ok_ws = attempts == 3i32
                                                                                 }
                                                                                 Err(_) => {}
                                                                             }
@@ -528,12 +640,15 @@ fn server_surface_tls_and_ws_echo() {
                                         }
                                         Err(_) => {}
                                     }
+                                    if attempts == 1i32 {
+                                        let _ = ctx.rotate(cert2, key2)
+                                    }
                                 }
                                 Err(_) => {}
                             }
                         }
                         let _ = listener.close()
-                        if ok_ws { 0 } else { 20 }
+                        if ok_ws && ctx.epoch() == 2u64 { 0 } else { 20 }
                     }
                     Err(_) => { let _ = listener.close(); 10 }
                 }
@@ -565,14 +680,37 @@ fn server_surface_tls_and_ws_echo() {
     }
     let max_dl = 18446744073709551615u64
 
-    // 1. Wrong CA must fail TLS verification.
-    let bad_ctx = match Tls.client_ctx(ca_bad, false, 0x0304u32, "http/1.1") {
+    // 1. Before rotation, CA1 succeeds and exchanges a verified WS frame.
+    let pre_ctx = match Tls.client_ctx(ca_good, false, 0x0304u32, "http/1.1") {
         Ok(c) => c,
         Err(_) => { return 4 }
     }
+    let tcp_pre = match Net.tcp_connect(SockAddr.loopback(port), max_dl) {
+        Ok(s) => s,
+        Err(_) => { let _ = pre_ctx.free(); return 5 }
+    }
+    let pre_ok = match pre_ctx.connect(tcp_pre, "127.0.0.1", 3000u32) {
+        Ok(t) => {
+            let v = t.version()
+            let _ = t.shutdown()
+            let _ = t.close()
+            v == 0x0304u32
+        }
+        Err(_) => false,
+    }
+    let _ = pre_ctx.free()
+    if !pre_ok {
+        return 6
+    }
+
+    // 2. After rotation to cert2 (CA2), CA1 MUST be rejected.
+    let bad_ctx = match Tls.client_ctx(ca_good, false, 0x0304u32, "http/1.1") {
+        Ok(c) => c,
+        Err(_) => { return 7 }
+    }
     let tcp_bad = match Net.tcp_connect(SockAddr.loopback(port), max_dl) {
         Ok(s) => s,
-        Err(_) => { let _ = bad_ctx.free(); return 5 }
+        Err(_) => { let _ = bad_ctx.free(); return 8 }
     }
     let rejected = match bad_ctx.connect(tcp_bad, "127.0.0.1", 3000u32) {
         Ok(t) => { let _ = t.close(); false }
@@ -580,13 +718,13 @@ fn server_surface_tls_and_ws_echo() {
     }
     let _ = bad_ctx.free()
     if !rejected {
-        return 6
+        return 9
     }
 
-    // 2. Trusted CA succeeds with TLS 1.3 + ALPN + RFC 6455 WS echo.
-    let good_ctx = match Tls.client_ctx(ca_good, false, 0x0304u32, "http/1.1") {
+    // 3. After rotation to cert2 (CA2), CA2 succeeds with TLS 1.3 + ALPN + RFC 6455 WS echo.
+    let good_ctx = match Tls.client_ctx(ca_bad, false, 0x0304u32, "http/1.1") {
         Ok(c) => c,
-        Err(_) => { return 7 }
+        Err(_) => { return 10 }
     }
     let tcp_ok = match Net.tcp_connect(SockAddr.loopback(port), max_dl) {
         Ok(s) => s,

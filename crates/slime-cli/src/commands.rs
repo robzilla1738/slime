@@ -503,9 +503,10 @@ fn inject_native_runtime_init(harness: String, llvm_ir: &str, record: bool) -> S
     }
     if record {
         decls.push_str("extern void slime_runtime_record_init(int argc, char **argv);\n");
+        decls.push_str("extern void slime_runtime_record_finish(int failed);\n");
         init_calls.push_str("  slime_runtime_record_init(argc, argv);\n");
     }
-    if harness.contains("int main(void) {\n") {
+    let mut updated = if harness.contains("int main(void) {\n") {
         format!(
             "{decls}{}",
             harness.replace(
@@ -523,7 +524,15 @@ fn inject_native_runtime_init(harness: String, llvm_ir: &str, record: bool) -> S
         )
     } else {
         harness
+    };
+    if record {
+        let orig = "  fprintf(stdout, \"%d\\n\", (int)(__slime_user_main()));\n";
+        let repl = "  int __slime_ret = (int)(__slime_user_main());\n  fprintf(stdout, \"%d\\n\", __slime_ret);\n  slime_runtime_record_finish(__slime_ret != 0);\n";
+        if updated.contains(orig) {
+            updated = updated.replace(orig, repl);
+        }
     }
+    updated
 }
 
 fn is_llvm_ident_char(c: char) -> bool {

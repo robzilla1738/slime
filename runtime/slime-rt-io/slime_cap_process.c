@@ -78,6 +78,13 @@ uint8_t slime_cap_process_shutdown_requested(void) {
     return s_shutdown_requested ? 1u : 0u;
 }
 
+#ifdef SLIME_STORE_RECORDING
+extern void slime_runtime_record_note_exit(int code);
+#endif
+
 void slime_cap_process_exit(int32_t code) {
+#ifdef SLIME_STORE_RECORDING
+    slime_runtime_record_note_exit((int)code);
+#endif
     exit((int)code);
 }

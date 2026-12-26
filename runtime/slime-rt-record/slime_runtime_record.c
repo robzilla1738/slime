@@ -18,10 +18,13 @@
 
 #include <ctype.h>
 #include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+#define SLIME_REC_MAX_BYTES (16u * 1024u * 1024u)
 
 static uint64_t fnv1a64(const uint8_t *data, size_t len) {
     uint64_t h = 0xcbf29ce484222325ULL;
@@ -30,6 +33,21 @@ static uint64_t fnv1a64(const uint8_t *data, size_t len) {
         h *= 0x00000100000001b3ULL;
     }
     return h;
+}
+
+static uint16_t rd_u16_le(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static uint32_t rd_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8)
+        | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t rd_u64_le(const uint8_t *p) {
+    uint64_t v = 0u;
+    for (int i = 0; i < 8; i++) v |= ((uint64_t)p[i] << (i * 8));
+    return v;
 }
 
 static void put_u16_le(uint8_t *p, uint16_t v) {
@@ -61,14 +79,37 @@ static const char *const k_mandatory_deny[] = {
     "ssn", "private_key", NULL
 };
 
+typedef struct {
+    uint64_t seq;
+    uint16_t kind;
+    char *json;
+    size_t len;
+} rec_frame_t;
+
 static pthread_mutex_t s_rec_mu = PTHREAD_MUTEX_INITIALIZER;
-static FILE *s_rec_fp = NULL;
 static int s_rec_enabled = 0;
+static int s_rec_flushed = 0;
 static int s_rec_mode = 0; /* 0=off, 1=failed, 2=all */
+static int s_rec_failed = 0;
+static int s_rec_complete = 1;
+static uint64_t s_rec_dropped_events = 0u;
+static uint64_t s_rec_dropped_bytes = 0u;
 static uint64_t s_rec_seq = 1u;
+static size_t s_rec_bytes = 0u;
 static char s_out_path[1024];
-static char *s_extra_deny[64];
+static char s_incomplete_reason[128];
+
+static char **s_extra_deny = NULL;
 static size_t s_extra_deny_len = 0u;
+static size_t s_extra_deny_cap = 0u;
+
+static char **s_redacted_fields = NULL;
+static size_t s_redacted_len = 0u;
+static size_t s_redacted_cap = 0u;
+
+static rec_frame_t *s_frames = NULL;
+static size_t s_frames_len = 0u;
+static size_t s_frames_cap = 0u;
 
 static void trim_ws(char *s) {
     size_t len = strlen(s);
@@ -78,15 +119,53 @@ static void trim_ws(char *s) {
     if (start > 0) memmove(s, s + start, strlen(s + start) + 1u);
 }
 
+static void add_unique_str(char ***arr, size_t *len, size_t *cap, const char *s, size_t slen) {
+    for (size_t i = 0; i < *len; i++) {
+        if (strlen((*arr)[i]) == slen && strncmp((*arr)[i], s, slen) == 0) return;
+    }
+    if (*len == *cap) {
+        size_t ncap = (*cap) ? (*cap * 2u) : 16u;
+        char **na = (char **)realloc(*arr, ncap * sizeof(char *));
+        if (!na) return;
+        *arr = na;
+        *cap = ncap;
+    }
+    char *tok = (char *)malloc(slen + 1u);
+    if (!tok) return;
+    for (size_t i = 0; i < slen; i++) tok[i] = (char)tolower((unsigned char)s[i]);
+    tok[slen] = '\0';
+    (*arr)[(*len)++] = tok;
+}
+
+static void parse_quoted_items(const char *p) {
+    while (p && *p) {
+        const char *q1 = strchr(p, '"');
+        if (!q1) break;
+        const char *end_br = strchr(p, ']');
+        if (end_br && end_br < q1) break;
+        const char *q2 = strchr(q1 + 1, '"');
+        if (!q2) break;
+        add_unique_str(&s_extra_deny, &s_extra_deny_len, &s_extra_deny_cap, q1 + 1, (size_t)(q2 - (q1 + 1)));
+        p = q2 + 1;
+    }
+}
+
 static void parse_policy_file(const char *path) {
     FILE *fp = fopen(path, "r");
     if (!fp) return;
-    char line[512];
+    char line[1024];
+    int in_deny_array = 0;
     while (fgets(line, sizeof(line), fp)) {
         char *hash = strchr(line, '#');
         if (hash) *hash = '\0';
         trim_ws(line);
-        if (strncmp(line, "mode", 4) == 0) {
+        if (line[0] == '\0') continue;
+        if (in_deny_array) {
+            parse_quoted_items(line);
+            if (strchr(line, ']')) in_deny_array = 0;
+            continue;
+        }
+        if (strncmp(line, "mode", 4) == 0 && (line[4] == ' ' || line[4] == '=')) {
             char *eq = strchr(line, '=');
             if (!eq) continue;
             trim_ws(eq + 1);
@@ -94,39 +173,37 @@ static void parse_policy_file(const char *path) {
             else if (strstr(eq + 1, "failed")) s_rec_mode = 1;
             else s_rec_mode = 0;
         } else if (strncmp(line, "deny_fields", 11) == 0 || strncmp(line, "redact_fields", 13) == 0) {
-            char *p = strchr(line, '[');
-            while (p && s_extra_deny_len < 64u) {
-                char *q1 = strchr(p, '"');
-                if (!q1) break;
-                char *q2 = strchr(q1 + 1, '"');
-                if (!q2) break;
-                size_t n = (size_t)(q2 - (q1 + 1));
-                char *tok = (char *)malloc(n + 1u);
-                if (tok) {
-                    for (size_t i = 0; i < n; i++) tok[i] = (char)tolower((unsigned char)q1[1 + i]);
-                    tok[n] = '\0';
-                    s_extra_deny[s_extra_deny_len++] = tok;
-                }
-                p = q2 + 1;
-            }
+            char *br = strchr(line, '[');
+            if (!br) continue;
+            parse_quoted_items(br + 1);
+            if (!strchr(br + 1, ']')) in_deny_array = 1;
         }
     }
     fclose(fp);
 }
 
-static int is_sensitive_key(const char *k) {
-    if (!k) return 0;
-    char low[128];
-    size_t i = 0;
-    for (; k[i] && i + 1 < sizeof(low); i++) low[i] = (char)tolower((unsigned char)k[i]);
-    low[i] = '\0';
+static int matches_deny_rule(const char *text, size_t len) {
+    if (!text || len == 0u) return 0;
+    char *low = (char *)malloc(len + 1u);
+    if (!low) return 0;
+    for (size_t i = 0; i < len; i++) low[i] = (char)tolower((unsigned char)text[i]);
+    low[len] = '\0';
+    int hit = 0;
     for (size_t j = 0; k_mandatory_deny[j]; j++) {
-        if (strstr(low, k_mandatory_deny[j])) return 1;
+        if (strstr(low, k_mandatory_deny[j])) { hit = 1; break; }
     }
-    for (size_t j = 0; j < s_extra_deny_len; j++) {
-        if (s_extra_deny[j] && strstr(low, s_extra_deny[j])) return 1;
+    if (!hit) {
+        for (size_t j = 0; j < s_extra_deny_len; j++) {
+            if (s_extra_deny[j] && strstr(low, s_extra_deny[j])) { hit = 1; break; }
+        }
     }
-    return 0;
+    free(low);
+    return hit;
+}
+
+static void record_redacted_field_locked(const char *name, size_t len) {
+    if (!name || len == 0u) return;
+    add_unique_str(&s_redacted_fields, &s_redacted_len, &s_redacted_cap, name, len);
 }
 
 static void json_escape_append(FILE *fp, const char *s, size_t len) {
@@ -143,91 +220,241 @@ static void json_escape_append(FILE *fp, const char *s, size_t len) {
     fputc('"', fp);
 }
 
-static void write_header_locked(void) {
-    if (!s_rec_fp) return;
-    const char *mode_s = (s_rec_mode == 2) ? "all" : (s_rec_mode == 1) ? "failed" : "off";
-    char hdr[1024];
-    int n = snprintf(
-        hdr, sizeof(hdr),
-        "{\"abi_version\":\"0.0.7-v1\",\"build_options\":\"record\",\"capability_grants\":[],"
-        "\"complete\":true,\"compiler_version\":\"0.0.7\",\"dropped_bytes\":0,\"dropped_events\":0,"
-        "\"excluded_requests\":0,\"fidelity\":\"exact\",\"format_version\":2,"
-        "\"handle_abi\":\"u64((generation_u32 << 32) | slot_u32)\",\"handler_fn\":\"main\","
-        "\"incomplete_reason\":null,\"package_sha256\":\"\",\"policy\":{\"mode\":\"%s\"},"
-        "\"provider_id\":\"native_sqlite_v1\",\"readonly_digests\":{},\"redacted_fields\":[],"
-        "\"schema_id\":\"native_v1\",\"schema_version\":1,\"seed\":0,\"source_sha256\":\"\"}",
-        mode_s);
-    if (n <= 0 || (size_t)n >= sizeof(hdr)) return;
-    uint64_t csum = fnv1a64((const uint8_t *)hdr, (size_t)n);
-    uint8_t prefix[20];
-    memcpy(prefix, "SLMRUN02", 8);
-    put_u32_le(prefix + 8, (uint32_t)n);
-    put_u64_le(prefix + 12, csum);
-    (void)fwrite(prefix, 1, sizeof(prefix), s_rec_fp);
-    (void)fwrite(hdr, 1, (size_t)n, s_rec_fp);
-    (void)fflush(s_rec_fp);
+static void write_prestate_payload_json_locked(
+    FILE *mem, const uint8_t *p, size_t len, const char *fallback_table) {
+    if (!p || len < 30u || memcmp(p, "SLMP", 4) != 0) {
+        fputs("\"table\":", mem);
+        json_escape_append(mem, fallback_table ? fallback_table : "", fallback_table ? strlen(fallback_table) : 0u);
+        return;
+    }
+    size_t pos = 4u;
+    uint32_t ver = rd_u32_le(p + pos); pos += 4u;
+    uint64_t schema_v = rd_u64_le(p + pos); pos += 8u;
+    uint64_t user_v = rd_u64_le(p + pos); pos += 8u;
+    if (ver != 1u || pos + 2u > len) {
+        fputs("\"table\":", mem);
+        json_escape_append(mem, fallback_table ? fallback_table : "", fallback_table ? strlen(fallback_table) : 0u);
+        return;
+    }
+    uint16_t tlen = rd_u16_le(p + pos); pos += 2u;
+    if (pos + tlen + 4u > len) return;
+    const char *tname = (const char *)(p + pos); pos += tlen;
+    uint32_t ddl_len = rd_u32_le(p + pos); pos += 4u;
+    if (pos + ddl_len + 8u > len) return;
+    pos += ddl_len;
+    uint32_t col_count = rd_u32_le(p + pos); pos += 4u;
+    uint32_t row_count = rd_u32_le(p + pos); pos += 4u;
+
+    const char **cols = (col_count > 0u) ? (const char **)calloc(col_count, sizeof(char *)) : NULL;
+    size_t *clens = (col_count > 0u) ? (size_t *)calloc(col_count, sizeof(size_t)) : NULL;
+    int *creacted = (col_count > 0u) ? (int *)calloc(col_count, sizeof(int)) : NULL;
+    if (col_count > 0u && (!cols || !clens || !creacted)) {
+        free(cols); free(clens); free(creacted);
+        return;
+    }
+    fprintf(mem, "\"table\":");
+    json_escape_append(mem, tname, tlen);
+    fprintf(mem, ",\"schema_version\":%llu,\"user_version\":%llu,\"columns\":[",
+        (unsigned long long)schema_v, (unsigned long long)user_v);
+    for (uint32_t c = 0; c < col_count; c++) {
+        if (pos + 2u > len) goto done;
+        uint16_t cl = rd_u16_le(p + pos); pos += 2u;
+        if (pos + cl > len) goto done;
+        cols[c] = (const char *)(p + pos);
+        clens[c] = cl;
+        creacted[c] = matches_deny_rule(cols[c], cl);
+        if (c > 0u) fputc(',', mem);
+        json_escape_append(mem, cols[c], cl);
+        pos += cl;
+    }
+    fputs("],\"rows\":[", mem);
+    for (uint32_t r = 0; r < row_count; r++) {
+        if (r > 0u) fputc(',', mem);
+        fputc('{', mem);
+        for (uint32_t c = 0; c < col_count; c++) {
+            if (pos >= len) { fputc('}', mem); goto end_rows; }
+            uint8_t tag = p[pos++];
+            if (c > 0u) fputc(',', mem);
+            json_escape_append(mem, cols[c], clens[c]);
+            fputc(':', mem);
+            if (tag == 0u) {
+                fputs("{\"t\":\"null\"}", mem);
+            } else if (tag == 1u && pos + 8u <= len) {
+                int64_t iv = (int64_t)rd_u64_le(p + pos); pos += 8u;
+                if (creacted[c]) {
+                    record_redacted_field_locked(cols[c], clens[c]);
+                    fputs("{\"t\":\"text\",\"v\":\"<REDACTED>\"}", mem);
+                } else {
+                    fprintf(mem, "{\"t\":\"i64\",\"v\":%lld}", (long long)iv);
+                }
+            } else if (tag == 2u && pos + 8u <= len) {
+                uint64_t bits = rd_u64_le(p + pos); pos += 8u;
+                if (creacted[c]) {
+                    record_redacted_field_locked(cols[c], clens[c]);
+                    fputs("{\"t\":\"text\",\"v\":\"<REDACTED>\"}", mem);
+                } else {
+                    fprintf(mem, "{\"t\":\"f64\",\"v\":%llu}", (unsigned long long)bits);
+                }
+            } else if ((tag == 3u || tag == 4u) && pos + 4u <= len) {
+                uint32_t vlen = rd_u32_le(p + pos); pos += 4u;
+                if (pos + vlen > len) { fputc('}', mem); goto end_rows; }
+                const char *vp = (const char *)(p + pos);
+                pos += vlen;
+                if (creacted[c] || matches_deny_rule(vp, vlen)) {
+                    record_redacted_field_locked(creacted[c] ? cols[c] : "value", creacted[c] ? clens[c] : 5u);
+                    fputs("{\"t\":\"text\",\"v\":\"<REDACTED>\"}", mem);
+                } else if (tag == 3u) {
+                    fputs("{\"t\":\"text\",\"v\":", mem);
+                    json_escape_append(mem, vp, vlen);
+                    fputc('}', mem);
+                } else {
+                    fputs("{\"t\":\"blob\",\"v\":\"", mem);
+                    for (uint32_t b = 0; b < vlen; b++) fprintf(mem, "%02x", (unsigned char)vp[b]);
+                    fputs("\"}", mem);
+                }
+            } else {
+                fputs("{\"t\":\"null\"}", mem);
+            }
+        }
+        fputc('}', mem);
+    }
+end_rows:
+    fputc(']', mem);
+done:
+    free(cols);
+    free(clens);
+    free(creacted);
 }
 
-static void write_frame_locked(uint16_t kind, const char *req_id, uint64_t handle, const char *detail) {
-    if (!s_rec_fp || !s_rec_enabled) return;
-    uint64_t seq = s_rec_seq++;
-    uint64_t ns = mono_ns();
-    const char *safe_detail = detail ? detail : "";
-    if (is_sensitive_key(safe_detail)) safe_detail = "<REDACTED>";
-    const char *kname = (kind == SLIME_EV_TX_PRESTATE) ? "TxPrestate"
-        : (kind == SLIME_EV_TX_COMMIT_INTENT) ? "TxCommitIntent"
-        : (kind == SLIME_EV_TX_OUTCOME) ? "TxOutcome"
-        : (kind == SLIME_EV_HANDLE_OPEN) ? "HandleOpen"
-        : (kind == SLIME_EV_HANDLE_CLOSE) ? "HandleClose"
-        : "CapCall";
-    char *buf = NULL;
-    size_t blen = 0u;
-    FILE *mem = open_memstream(&buf, &blen);
-    if (!mem) return;
-    fprintf(mem, "{\"callers\":[],\"handle\":");
-    if (handle != 0u) {
-        fprintf(mem, "{\"gen\":%u,\"packed\":%llu,\"slot\":%u}",
-            (unsigned)(handle >> 32), (unsigned long long)handle, (unsigned)(handle & 0xffffffffu));
-    } else {
-        fputs("null", mem);
+static void push_frame_locked(uint16_t kind, char *json, size_t len) {
+    if (s_rec_bytes + len > SLIME_REC_MAX_BYTES) {
+        s_rec_complete = 0;
+        s_rec_dropped_events++;
+        s_rec_dropped_bytes += (uint64_t)len;
+        strncpy(s_incomplete_reason, "byte_limit_exceeded", sizeof(s_incomplete_reason) - 1u);
+        free(json);
+        return;
     }
-    fprintf(mem, ",\"kind\":%u,\"kind_name\":\"%s\",\"monotonic_ns\":%llu,"
-        "\"payload\":{\"detail\":",
-        (unsigned)kind, kname, (unsigned long long)ns);
-    json_escape_append(mem, safe_detail, strlen(safe_detail));
-    fprintf(mem, "},\"request_id\":");
-    json_escape_append(mem, req_id ? req_id : "native", req_id ? strlen(req_id) : 6u);
-    fprintf(mem, ",\"seq\":%llu,\"span\":null,\"task_id\":0}", (unsigned long long)seq);
-    fclose(mem);
-    if (!buf) return;
+    if (s_frames_len == s_frames_cap) {
+        size_t ncap = s_frames_cap ? (s_frames_cap * 2u) : 64u;
+        rec_frame_t *nf = (rec_frame_t *)realloc(s_frames, ncap * sizeof(rec_frame_t));
+        if (!nf) {
+            s_rec_complete = 0;
+            s_rec_dropped_events++;
+            s_rec_dropped_bytes += (uint64_t)len;
+            strncpy(s_incomplete_reason, "recorder_oom", sizeof(s_incomplete_reason) - 1u);
+            free(json);
+            return;
+        }
+        s_frames = nf;
+        s_frames_cap = ncap;
+    }
+    s_frames[s_frames_len].seq = s_rec_seq++;
+    s_frames[s_frames_len].kind = kind;
+    s_frames[s_frames_len].json = json;
+    s_frames[s_frames_len].len = len;
+    s_frames_len++;
+    s_rec_bytes += len;
+}
 
-    uint8_t *csum_in = (uint8_t *)malloc(10u + blen);
-    if (csum_in) {
-        put_u64_le(csum_in, seq);
-        put_u16_le(csum_in + 8, kind);
-        memcpy(csum_in + 10, buf, blen);
-        uint64_t csum = fnv1a64(csum_in, 10u + blen);
-        free(csum_in);
-        uint8_t hdr[22];
-        put_u32_le(hdr, (uint32_t)blen);
-        put_u64_le(hdr + 4, seq);
-        put_u16_le(hdr + 12, kind);
-        put_u64_le(hdr + 14, csum);
-        (void)fwrite(hdr, 1, sizeof(hdr), s_rec_fp);
-        (void)fwrite(buf, 1, blen, s_rec_fp);
-        (void)fflush(s_rec_fp);
+static void flush_archive_locked(void) {
+    if (s_rec_flushed || !s_rec_enabled) return;
+    s_rec_flushed = 1;
+    if (s_rec_mode == 1 && !s_rec_failed) return;
+
+    FILE *fp = fopen(s_out_path, "wb");
+    if (!fp) return;
+
+    char *hdr = NULL;
+    size_t hlen = 0u;
+    FILE *hmem = open_memstream(&hdr, &hlen);
+    if (!hmem) { fclose(fp); return; }
+    const char *mode_s = (s_rec_mode == 2) ? "all" : "failed";
+    fprintf(hmem,
+        "{\"abi_version\":\"0.0.7-v1\",\"build_options\":\"record\",\"capability_grants\":[],"
+        "\"complete\":%s,\"compiler_version\":\"0.0.7\",\"dropped_bytes\":%llu,\"dropped_events\":%llu,"
+        "\"excluded_requests\":0,\"fidelity\":\"exact\",\"format_version\":2,"
+        "\"handle_abi\":\"u64((generation_u32 << 32) | slot_u32)\",\"handler_fn\":\"main\","
+        "\"incomplete_reason\":",
+        s_rec_complete ? "true" : "false",
+        (unsigned long long)s_rec_dropped_bytes,
+        (unsigned long long)s_rec_dropped_events);
+    if (!s_rec_complete && s_incomplete_reason[0] != '\0') {
+        json_escape_append(hmem, s_incomplete_reason, strlen(s_incomplete_reason));
+    } else {
+        fputs("null", hmem);
     }
-    free(buf);
+    fprintf(hmem,
+        ",\"package_sha256\":\"\",\"policy\":{\"mode\":\"%s\"},"
+        "\"provider_id\":\"native_sqlite_v1\",\"readonly_digests\":{},\"redacted_fields\":[",
+        mode_s);
+    for (size_t i = 0; i < s_redacted_len; i++) {
+        if (i > 0u) fputc(',', hmem);
+        json_escape_append(hmem, s_redacted_fields[i], strlen(s_redacted_fields[i]));
+    }
+    fputs("],\"schema_id\":\"native_v1\",\"schema_version\":1,\"seed\":0,\"source_sha256\":\"\"}", hmem);
+    fclose(hmem);
+    if (!hdr) { fclose(fp); return; }
+
+    int io_ok = 1;
+    uint8_t prefix[20];
+    memcpy(prefix, "SLMRUN02", 8);
+    put_u32_le(prefix + 8, (uint32_t)hlen);
+    put_u64_le(prefix + 12, fnv1a64((const uint8_t *)hdr, hlen));
+    if (fwrite(prefix, 1, sizeof(prefix), fp) != sizeof(prefix) || fwrite(hdr, 1, hlen, fp) != hlen) {
+        io_ok = 0;
+    }
+    free(hdr);
+
+    for (size_t i = 0; i < s_frames_len && io_ok; i++) {
+        rec_frame_t *fr = &s_frames[i];
+        uint8_t *csum_in = (uint8_t *)malloc(10u + fr->len);
+        if (!csum_in) { io_ok = 0; break; }
+        put_u64_le(csum_in, fr->seq);
+        put_u16_le(csum_in + 8, fr->kind);
+        memcpy(csum_in + 10, fr->json, fr->len);
+        uint64_t csum = fnv1a64(csum_in, 10u + fr->len);
+        free(csum_in);
+
+        uint8_t fhdr[22];
+        put_u32_le(fhdr, (uint32_t)fr->len);
+        put_u64_le(fhdr + 4, fr->seq);
+        put_u16_le(fhdr + 12, fr->kind);
+        put_u64_le(fhdr + 14, csum);
+        if (fwrite(fhdr, 1, sizeof(fhdr), fp) != sizeof(fhdr)
+            || fwrite(fr->json, 1, fr->len, fp) != fr->len) {
+            io_ok = 0;
+        }
+    }
+    if (fflush(fp) != 0) io_ok = 0;
+    if (fclose(fp) != 0) io_ok = 0;
+    (void)io_ok;
 }
 
 static void on_exit_flush(void) {
     pthread_mutex_lock(&s_rec_mu);
-    if (s_rec_fp) {
-        (void)fflush(s_rec_fp);
-        fclose(s_rec_fp);
-        s_rec_fp = NULL;
-    }
+    flush_archive_locked();
+    for (size_t i = 0; i < s_frames_len; i++) free(s_frames[i].json);
+    free(s_frames);
+    s_frames = NULL;
+    s_frames_len = 0u;
+    s_frames_cap = 0u;
     s_rec_enabled = 0;
+    pthread_mutex_unlock(&s_rec_mu);
+}
+
+void slime_runtime_record_note_exit(int code) {
+    if (code != 0) {
+        pthread_mutex_lock(&s_rec_mu);
+        s_rec_failed = 1;
+        pthread_mutex_unlock(&s_rec_mu);
+    }
+}
+
+void slime_runtime_record_finish(int failed) {
+    pthread_mutex_lock(&s_rec_mu);
+    if (failed) s_rec_failed = 1;
+    flush_archive_locked();
     pthread_mutex_unlock(&s_rec_mu);
 }
 
@@ -240,7 +467,7 @@ void slime_runtime_record_init(int argc, char **argv) {
     }
     if (!out || out[0] == '\0') return;
     pthread_mutex_lock(&s_rec_mu);
-    if (s_rec_fp) {
+    if (s_rec_enabled) {
         pthread_mutex_unlock(&s_rec_mu);
         return;
     }
@@ -251,21 +478,107 @@ void slime_runtime_record_init(int argc, char **argv) {
         return;
     }
     strncpy(s_out_path, out, sizeof(s_out_path) - 1u);
-    s_rec_fp = fopen(s_out_path, "wb");
-    if (s_rec_fp) {
-        s_rec_enabled = 1;
-        write_header_locked();
-        atexit(on_exit_flush);
-    }
+    s_rec_enabled = 1;
+    s_rec_flushed = 0;
+    s_rec_failed = 0;
+    s_rec_complete = 1;
+    s_rec_dropped_events = 0u;
+    s_rec_dropped_bytes = 0u;
+    s_rec_bytes = 0u;
+    s_incomplete_reason[0] = '\0';
+    atexit(on_exit_flush);
     pthread_mutex_unlock(&s_rec_mu);
 }
 
 #ifdef SLIME_CAP_DB_ACTIVE
+static const char *outcome_name(uint8_t o) {
+    switch (o) {
+        case SLIME_DB_OUTCOME_COMMITTED: return "committed";
+        case SLIME_DB_OUTCOME_ROLLED_BACK: return "rolled_back";
+        case SLIME_DB_OUTCOME_UNCERTAIN: return "uncertain";
+        default: return "none";
+    }
+}
+
 static void on_store_event(void *ctx, const slime_store_record_event_t *ev) {
     (void)ctx;
     if (!ev) return;
     pthread_mutex_lock(&s_rec_mu);
-    write_frame_locked(ev->event_kind, "native", ev->conn, ev->detail);
+    if (!s_rec_enabled) {
+        pthread_mutex_unlock(&s_rec_mu);
+        return;
+    }
+    if (ev->db_err != 0 || ev->incomplete || ev->outcome == SLIME_DB_OUTCOME_UNCERTAIN
+        || ev->event_kind == SLIME_EV_RECORD_GAP) {
+        s_rec_failed = 1;
+    }
+    if (ev->event_kind == SLIME_EV_RECORD_GAP || ev->incomplete) {
+        s_rec_complete = 0;
+        s_rec_dropped_events++;
+        strncpy(s_incomplete_reason, ev->detail ? ev->detail : "store_record_gap", sizeof(s_incomplete_reason) - 1u);
+    }
+
+    uint64_t seq = s_rec_seq;
+    uint64_t ns = mono_ns();
+    uint64_t handle = ev->tx ? ev->tx : ev->conn;
+    const char *kname = (ev->event_kind == SLIME_EV_TX_PRESTATE) ? "TxPrestate"
+        : (ev->event_kind == SLIME_EV_TX_COMMIT_INTENT) ? "TxCommitIntent"
+        : (ev->event_kind == SLIME_EV_TX_OUTCOME) ? "TxOutcome"
+        : (ev->event_kind == SLIME_EV_HANDLE_OPEN) ? "HandleOpen"
+        : (ev->event_kind == SLIME_EV_HANDLE_CLOSE) ? "HandleClose"
+        : (ev->event_kind == SLIME_EV_RECORD_GAP) ? "RecordGap"
+        : "CapCall";
+
+    const char *safe_detail = ev->detail ? ev->detail : "";
+    size_t dlen = strlen(safe_detail);
+    if (matches_deny_rule(safe_detail, dlen)) {
+        record_redacted_field_locked("detail", 6u);
+        safe_detail = "<REDACTED>";
+        dlen = strlen(safe_detail);
+    }
+
+    char *buf = NULL;
+    size_t blen = 0u;
+    FILE *mem = open_memstream(&buf, &blen);
+    if (!mem) {
+        pthread_mutex_unlock(&s_rec_mu);
+        return;
+    }
+    fprintf(mem, "{\"callers\":[],\"handle\":");
+    if (handle != 0u) {
+        fprintf(mem, "{\"gen\":%u,\"packed\":%llu,\"slot\":%u}",
+            (unsigned)(handle >> 32), (unsigned long long)handle, (unsigned)(handle & 0xffffffffu));
+    } else {
+        fputs("null", mem);
+    }
+    fprintf(mem, ",\"kind\":%u,\"kind_name\":\"%s\",\"monotonic_ns\":%llu,\"payload\":{",
+        (unsigned)ev->event_kind, kname, (unsigned long long)ns);
+    if (ev->event_kind == SLIME_EV_TX_PRESTATE) {
+        write_prestate_payload_json_locked(mem, ev->payload, ev->payload_len, safe_detail);
+    } else if (ev->event_kind == SLIME_EV_RECORD_GAP) {
+        fputs("\"gap_kind\":", mem);
+        json_escape_append(mem, safe_detail, dlen);
+        fputs(",\"required_field\":\"\"", mem);
+    } else {
+        fprintf(mem,
+            "\"changes\":%llu,\"db_err\":%d,\"detail\":",
+            (unsigned long long)ev->changes, (int)ev->db_err);
+        json_escape_append(mem, safe_detail, dlen);
+        fprintf(mem,
+            ",\"incomplete\":%s,\"outcome\":\"%s\",\"schema_version\":%llu,"
+            "\"sqlite_ext_err\":%d,\"stmt\":%llu,\"tx\":%llu,\"user_version\":%llu",
+            ev->incomplete ? "true" : "false",
+            outcome_name(ev->outcome),
+            (unsigned long long)ev->schema_version,
+            (int)ev->sqlite_ext_err,
+            (unsigned long long)ev->stmt,
+            (unsigned long long)ev->tx,
+            (unsigned long long)ev->user_version);
+    }
+    fprintf(mem, "},\"request_id\":\"native\",\"seq\":%llu,\"span\":null,\"task_id\":0}",
+        (unsigned long long)seq);
+    fclose(mem);
+    if (buf) push_frame_locked(ev->event_kind, buf, blen);
     pthread_mutex_unlock(&s_rec_mu);
 }
 
