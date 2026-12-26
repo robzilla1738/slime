@@ -840,6 +840,9 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
     if opt.is_some() && !release {
         return Err("--opt requires --release".into());
     }
+    if record && target != BuildTarget::Native {
+        return Err("--record requires --target native".into());
+    }
     Ok(Command::Build {
         opt,
         target_cpu,

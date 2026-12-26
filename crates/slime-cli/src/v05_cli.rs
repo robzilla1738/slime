@@ -618,12 +618,14 @@ pub(crate) struct CrashRecord<'a> {
     pub file: &'a str,
     pub func: &'a str,
     pub args: &'a [String],
+    pub is_trap: bool,
     pub trap_kind: TrapKind,
     pub trap_code: &'a str,
     pub message: &'a str,
     pub line: u32,
     pub col: u32,
     pub stdout: &'a str,
+    pub cap_trace: &'a [crate::cap_providers::RecordedCapCall],
 }
 
 pub(crate) fn save_crash_slimerun(rec: &CrashRecord<'_>) -> Result<PathBuf, String> {
@@ -674,10 +676,24 @@ pub(crate) fn save_crash_slimerun(rec: &CrashRecord<'_>) -> Result<PathBuf, Stri
         .map(|a| format!("\"{}\"", json_escape(a)))
         .collect::<Vec<_>>()
         .join(",");
+    let caps_json = rec
+        .cap_trace
+        .iter()
+        .map(|c| {
+            format!(
+                r#"{{"cap":"{}","method":"{}","ok":{}}}"#,
+                json_escape(&c.cap),
+                json_escape(&c.method),
+                c.ok
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
     let meta_json = format!(
-        r#"{{"schema":1,"file":"{}","func":"{}","trap_kind":"{}","code":"{}","message":"{}","line":{},"col":{},"step":2,"task_id":0,"args":[{args_json}],"stdout":"{}"}}"#,
+        r#"{{"schema":1,"file":"{}","func":"{}","is_trap":{},"trap_kind":"{}","code":"{}","message":"{}","line":{},"col":{},"step":2,"task_id":0,"args":[{args_json}],"stdout":"{}","caps":[{caps_json}]}}"#,
         json_escape(rec.file),
         json_escape(rec.func),
+        rec.is_trap,
         rec.trap_kind.as_str(),
         json_escape(rec.trap_code),
         json_escape(rec.message),
@@ -686,14 +702,27 @@ pub(crate) fn save_crash_slimerun(rec: &CrashRecord<'_>) -> Result<PathBuf, Stri
         json_escape(rec.stdout),
     );
     let payload_id = archive.push_payload_scrubbed(meta_json.into_bytes(), &[]);
-    archive.events.push(RunEvent {
-        task_id: 0,
-        kind: RunEventKind::CapCall,
-        target_id: 1,
-        seq: 1,
-        arg_hash: payload_id,
-        value: u64::from(rec.line),
-    });
+    if rec.cap_trace.is_empty() {
+        archive.events.push(RunEvent {
+            task_id: 0,
+            kind: RunEventKind::CapCall,
+            target_id: 1,
+            seq: 1,
+            arg_hash: payload_id,
+            value: u64::from(rec.line),
+        });
+    } else {
+        for (idx, c) in rec.cap_trace.iter().enumerate() {
+            archive.events.push(RunEvent {
+                task_id: 0,
+                kind: RunEventKind::CapCall,
+                target_id: (idx as u32).saturating_add(1),
+                seq: (idx as u64).saturating_add(1),
+                arg_hash: payload_id,
+                value: u64::from(c.ok),
+            });
+        }
+    }
     let bin = encode_slimerun_bin(&archive).map_err(|e| format!("encode .slimerun failed: {e}"))?;
     fs::write(&out_path, bin)
         .map_err(|e| format!("failed to write `{}`: {e}", out_path.display()))?;
@@ -704,6 +733,7 @@ pub(crate) fn save_crash_slimerun(rec: &CrashRecord<'_>) -> Result<PathBuf, Stri
 struct CrashMeta {
     file: String,
     func: String,
+    is_trap: bool,
     trap_kind: TrapKind,
     message: String,
     line: u32,
@@ -712,6 +742,7 @@ struct CrashMeta {
     task_id: u32,
     args: Vec<String>,
     stdout: String,
+    caps: Vec<crate::cap_providers::RecordedCapCall>,
 }
 
 fn load_slimerun_session(path: &str) -> Result<(SlimerunArchive, SessionTrace, Option<CrashMeta>), String> {
@@ -738,9 +769,25 @@ fn load_slimerun_session(path: &str) -> Result<(SlimerunArchive, SessionTrace, O
             "panic" => TrapKind::Panic,
             _ => TrapKind::Assertion,
         };
+        let caps = v
+            .get("caps")
+            .and_then(JsonValue::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        Some(crate::cap_providers::RecordedCapCall {
+                            cap: item.get("cap")?.as_str()?.to_owned(),
+                            method: item.get("method")?.as_str()?.to_owned(),
+                            ok: !matches!(item.get("ok"), Some(JsonValue::Bool(false))),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         Some(CrashMeta {
             file: v.get("file").and_then(JsonValue::as_str).unwrap_or("").to_owned(),
             func: v.get("func").and_then(JsonValue::as_str).unwrap_or("main").to_owned(),
+            is_trap: !matches!(v.get("is_trap"), Some(JsonValue::Bool(false))),
             trap_kind: kind,
             message: v.get("message").and_then(JsonValue::as_str).unwrap_or("trap").to_owned(),
             line: v.get("line").and_then(JsonValue::as_u64).unwrap_or(1) as u32,
@@ -749,6 +796,7 @@ fn load_slimerun_session(path: &str) -> Result<(SlimerunArchive, SessionTrace, O
             task_id: v.get("task_id").and_then(JsonValue::as_u64).unwrap_or(0) as u32,
             args,
             stdout: v.get("stdout").and_then(JsonValue::as_str).unwrap_or("").to_owned(),
+            caps,
         })
     });
 
@@ -767,18 +815,32 @@ fn load_slimerun_session(path: &str) -> Result<(SlimerunArchive, SessionTrace, O
     );
     if let Some(meta) = &crash_meta {
         let loc = SourceLoc::new(&meta.file, meta.line, meta.col, &meta.func);
-        session.ops.push(TraceOp::Write(WriteOp {
-            step: 1,
-            task_id: meta.task_id,
-            addr: 0,
-            new_bytes: meta.message.as_bytes().iter().take(64).copied().collect(),
-            field_path: Some("result".to_owned()),
-            loc: loc.clone(),
-            call_stack: vec![loc.clone()],
-        }));
+        for (idx, c) in meta.caps.iter().enumerate() {
+            session.ops.push(TraceOp::Cap(CapEvent {
+                step: (idx as u64).saturating_add(1),
+                task_id: meta.task_id,
+                capability: c.cap.clone(),
+                method: c.method.clone(),
+                canonical_args: String::new(),
+                outcome: if c.ok { "ok".to_owned() } else { "err".to_owned() },
+                is_secret: false,
+            }));
+        }
+        let next_step = meta.step.max((meta.caps.len() as u64).saturating_add(2));
+        if meta.is_trap {
+            session.ops.push(TraceOp::Write(WriteOp {
+                step: next_step.saturating_sub(1).max(1),
+                task_id: meta.task_id,
+                addr: 0,
+                new_bytes: meta.message.as_bytes().iter().take(64).copied().collect(),
+                field_path: Some("result".to_owned()),
+                loc: loc.clone(),
+                call_stack: vec![loc.clone()],
+            }));
+        }
         if !meta.stdout.is_empty() {
             session.ops.push(TraceOp::Cap(CapEvent {
-                step: 1,
+                step: next_step.saturating_sub(1).max(1),
                 task_id: meta.task_id,
                 capability: "Console".to_owned(),
                 method: "write".to_owned(),
@@ -787,13 +849,15 @@ fn load_slimerun_session(path: &str) -> Result<(SlimerunArchive, SessionTrace, O
                 is_secret: false,
             }));
         }
-        session.ops.push(TraceOp::Trap(TrapInfo {
-            step: meta.step,
-            task_id: meta.task_id,
-            kind: meta.trap_kind,
-            message: meta.message.clone(),
-            loc,
-        }));
+        if meta.is_trap {
+            session.ops.push(TraceOp::Trap(TrapInfo {
+                step: next_step,
+                task_id: meta.task_id,
+                kind: meta.trap_kind,
+                message: meta.message.clone(),
+                loc,
+            }));
+        }
     } else {
         for ev in &archive.events {
             session.ops.push(TraceOp::Cap(CapEvent {
@@ -1101,5 +1165,77 @@ pub(crate) fn keep_slimerun_render(
         Ok(test_src)
     } else {
         Ok(format!("wrote minimized test `{name}` to {}", out_opt.unwrap_or("")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cap_providers::RecordedCapCall;
+
+    #[test]
+    fn save_crash_slimerun_persists_cap_trace_for_ok_and_trap_runs() {
+        let dir = std::env::temp_dir().join(format!("slime_v05_cli_cap_{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let src = dir.join("app.slime");
+        fs::write(&src, "pub fn main() -> i32 { 0 }\n").expect("write src");
+        let caps = [
+            RecordedCapCall {
+                cap: "Clock".to_owned(),
+                method: "now_ms".to_owned(),
+                ok: true,
+            },
+            RecordedCapCall {
+                cap: "Fs".to_owned(),
+                method: "read".to_owned(),
+                ok: false,
+            },
+        ];
+
+        let ok_path = dir.join("ok.slimerun");
+        save_crash_slimerun(&CrashRecord {
+            save_path: Some(ok_path.to_str().expect("utf8")),
+            file: src.to_str().expect("utf8"),
+            func: "main",
+            args: &[],
+            is_trap: false,
+            trap_kind: TrapKind::Assertion,
+            trap_code: "OK",
+            message: "ok",
+            line: 1,
+            col: 1,
+            stdout: "",
+            cap_trace: &caps,
+        })
+        .expect("save ok");
+        let (ok_arch, ok_sess, _) = load_slimerun_session(ok_path.to_str().expect("utf8")).expect("load ok");
+        assert_eq!(ok_arch.events.len(), 2);
+        let ok_json = query_slimerun_render(ok_path.to_str().expect("utf8"), "events", None, None, true)
+            .expect("query ok");
+        assert!(ok_json.contains("Clock") && ok_json.contains("now_ms"), "{ok_json}");
+        assert!(ok_json.contains("Fs") && ok_json.contains("read"), "{ok_json}");
+        assert!(!ok_json.contains("TRAP("), "{ok_json}");
+        assert_eq!(ok_sess.ops.len(), 2);
+
+        let trap_path = dir.join("trap.slimerun");
+        save_crash_slimerun(&CrashRecord {
+            save_path: Some(trap_path.to_str().expect("utf8")),
+            file: src.to_str().expect("utf8"),
+            func: "main",
+            args: &[],
+            is_trap: true,
+            trap_kind: TrapKind::Overflow,
+            trap_code: "IntegerOverflow",
+            message: "overflow",
+            line: 1,
+            col: 1,
+            stdout: "",
+            cap_trace: &caps,
+        })
+        .expect("save trap");
+        let (_arch, trap_sess, _) = load_slimerun_session(trap_path.to_str().expect("utf8")).expect("load trap");
+        let steps: Vec<u64> = trap_sess.ops.iter().map(|op| op.step()).collect();
+        assert_eq!(steps, vec![1, 2, 3, 4], "expected strictly ascending steps");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
