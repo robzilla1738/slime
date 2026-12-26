@@ -27,12 +27,16 @@ fn slime_div_rn(a: f32, b: f32) -> f32 {
     // leaves a residual far below 2^31. The low 32 bits of the subtraction
     // therefore recover the entire signed residual of the 48-bit products.
     let numerator = mx << extra;
-    let estimate = u32((f32(numerator) * 8388608.0) / f32(my));
+    // Reuse one reciprocal for the two estimates. my is a normalized
+    // 24-bit integer, so its reciprocal is always normal. The exact
+    // integer residual below still decides which quotient to return.
+    let reciprocal = 1.0 / f32(my);
+    let estimate = u32((f32(numerator) * 8388608.0) * reciprocal);
     let residual = bitcast<i32>((numerator << 23u) - estimate * my);
     // The correction is tiny (below 256). Rounding its float estimate to
     // an integer gives an error well below one, even near a half-integer.
     // Either neighbor works: the exact signed rest selects the floor below.
-    let correction = i32(round(f32(residual) / f32(my)));
+    let correction = i32(round(f32(residual) * reciprocal));
     let rest = residual - correction * i32(my);
     let q = u32(i32(estimate) + correction - select(0, 1, rest < 0));
     let r = u32(select(rest, rest + i32(my), rest < 0));

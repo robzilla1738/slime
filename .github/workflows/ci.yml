@@ -536,12 +536,19 @@ jobs:
                       raise SystemExit(f"{host} application result changed at {stage['project']} {stage['size']} {stage['stage']}")
               native = json.loads(path.with_name("native.json").read_text())
               recovered = json.loads(path.with_name("recovery.json").read_text())
+              layout = json.loads(path.with_name("layout.json").read_text())
+              if (data["compiler"] != compiler or layout["compiler"] != compiler
+                      or data["transitions"] != 10000 or layout["edits"] != 10000
+                      or data["baselines"] != 4 or layout["baselines"] != 4):
+                  raise SystemExit(f"{host} selection or layout campaign incomplete or from a different compiler")
               if (native["compiler"] != compiler or recovered["compiler"] != compiler
                       or native["edits"] != 10000 or native["recoveredHits"] != 2000
                       or native["relocatedHits"] != 400 or recovered["executableMatches"] != 24
                       or recovered["retried"] != 6 or recovered["committed"] != 6):
                   raise SystemExit(f"{host} native recovery gates incomplete or from a different build")
-              return native["driver"], native["client"], native["outcomes"], inputs["link"], inputs["harness"], data["outcomeDigest"], meta["driver"], meta["reference"], rows, env["sha256"]["native_host.py"], outcomes
+              return (native["driver"], native["client"], native["outcomes"], inputs["link"],
+                      inputs["harness"], data["outcomeDigest"], layout["driver"], layout["outcomes"],
+                      meta["driver"], meta["reference"], rows, env["sha256"]["native_host.py"], outcomes)
           if outcomes("linux") != outcomes("macos"):
               raise SystemExit("Linux and macOS produced different test outcomes")
           PY

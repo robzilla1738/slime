@@ -2221,6 +2221,16 @@ pub fn lower_and_emit(
         &msl_pipeline_opts,
     )
     .map_err(|e| GpuError::with_context(GpuErrorKind::BackendEmit, "msl", e.to_string()))?;
+    // Metal clients commonly compile source with default (fast) math. That
+    // permits replacing x / y with x * reciprocal(y), introducing a second
+    // rounding error. Carry safe arithmetic in the source for every client.
+    // The pragma governs operators, while the default library sqrt can
+    // still use a fast estimate. Select the precise overload explicitly
+    // so normalization divides by the same rounded length as the VM.
+    let msl = format!(
+        "#pragma METAL fp math_mode(safe)\n{}",
+        msl.replace("metal::sqrt(", "metal::precise::sqrt("),
+    );
     let msl_entry_names = translation.entry_point_names.into_iter().map(|result|
         result.map_err(|e| GpuError::with_context(GpuErrorKind::BackendEmit, "msl", e.to_string())))
         .collect::<Result<Vec<_>, _>>()?;

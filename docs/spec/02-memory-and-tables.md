@@ -424,27 +424,7 @@ language's send and receive methods make one attempt. They return without
 waiting for space or for a message.
 
 | Method | Result |
-| ### 2.5 Parallel loops with side effects
-
-A `par for` body that returns a number contributes to a sum. A body that
-returns unit still runs once per element. The loop joins its workers before
-the next statement. Iteration order is unspecified, so use an atomic counter
-when many iterations update the same count.
-
-In `par for index, value in 3u64..6u64`, the `usize` index starts at zero
-and the value starts at three. A read-only `columns` projection provides
-only the selected, copyable fields. Passing the entire row to a function
-requires selecting all of its fields.
-
-```slime,run
-pub fn main() {
-    let a = AtomicU64.new(0u64)
-    par for i in 0usize..8usize { let _ = a.fetch_add(1u64) }
-    assert a.load() == 8u64
-}
-```
-
---- | --- |
+| --- | --- |
 | `send(value) -> bool` | `true` if the value was queued. `false` if the queue was full or the channel was closed. A non-`Copy` argument is moved at the call. |
 | `recv() -> Option<T>` | `Some(value)` removes and returns the oldest queued value. `None` means the queue was empty, whether the channel was open or closed. |
 | `try_recv() -> i32` | `1` removes the oldest queued value and returns only the status. `0` means empty and open. `-1` means empty and closed. |
@@ -475,6 +455,26 @@ pub fn main() -> i32 {
     assert match ch.recv() { None => true, Some(_) => false }
     assert !ch.send(73i32)
     value
+}
+```
+
+### 2.5 Parallel loops with side effects
+
+A `par for` body that returns a number contributes to a sum. A body that
+returns unit still runs once per element. The loop joins its workers before
+the next statement. Iteration order is unspecified, so use an atomic counter
+when many iterations update the same count.
+
+In `par for index, value in 3u64..6u64`, the `usize` index starts at zero
+and the value starts at three. A read-only `columns` projection provides
+only the selected, copyable fields. Passing the entire row to a function
+requires selecting all of its fields.
+
+```slime,run
+pub fn main() {
+    let a = AtomicU64.new(0u64)
+    par for i in 0usize..8usize { let _ = a.fetch_add(1u64) }
+    assert a.load() == 8u64
 }
 ```
 

@@ -7,6 +7,7 @@ use slime_diagnostics::{Diagnostic, FileId, SourceMap, Span};
 use slime_syntax::ast::{Expr, ExprKind, FnItem, Item, ItemKind, Param, ParamMode, TypeExpr};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct CallSites(HashMap<String, slime_check::DirectSites>);
@@ -171,6 +172,25 @@ struct FileRepair {
     repairs: Vec<repair::Repair>,
 }
 
+// Notifications can coalesce, arrive late, or concern an unrelated path.
+// Always compare the full snapshot, including after a timeout. A stale wake
+// must neither end the batch nor renew its deadline.
+fn wait_for_change(
+    inputs: &Inputs,
+    before: &Snapshot,
+    events: &mut Notifications,
+    deadline: Instant,
+) -> Option<Snapshot> {
+    loop {
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        events.receive(inputs, remaining);
+        let files = inputs.snapshot();
+        if files != *before {
+            return Some(files);
+        }
+    }
+}
+
 impl Overlay {
     pub(super) fn new(
         required: Required,
@@ -265,6 +285,24 @@ impl Overlay {
         changed > 0 && changed < self.by_file.len()
     }
 
+    // A repair only inserts arguments into the draft. A shorter caller
+    // may be between truncate and write, even across two matching scans.
+    fn short_caller(&self, inputs: &Inputs, sources: &SourceMap, files: &Snapshot) -> bool {
+        inputs.patchable.iter().any(|(path, &(file, _))| {
+            if files.get(path) == inputs.files.get(path) || !self.by_file.contains_key(&file) {
+                return false;
+            }
+            let Some(source) = sources.get(file) else {
+                return false;
+            };
+            let draft = self
+                .caller_sources
+                .get(&file)
+                .map_or(source.source(), String::as_str);
+            std::fs::metadata(path).map_or(true, |m| m.len() < draft.len() as u64)
+        })
+    }
+
     // Only a verified whole-file transition in the original direction
     // restarts the quiet period. Each caller file can do that at most once.
     pub(super) fn repair_batch(
@@ -274,7 +312,6 @@ impl Overlay {
         mut files: Snapshot,
         mut watcher: Option<&mut Notifications>,
     ) -> Option<()> {
-        use std::time::{Duration, Instant};
         const SINGLE_FILE: Duration = Duration::from_millis(75);
         const MULTI_FILE: Duration = Duration::from_millis(250);
         let mut callers = 0;
@@ -287,7 +324,11 @@ impl Overlay {
                 if Instant::now() >= deadline {
                     return None;
                 }
-                let latest = inputs.snapshot();
+                let writing = watcher.is_some() && self.short_caller(inputs, sources, &files);
+                let mut latest = inputs.snapshot();
+                if writing && latest == files {
+                    latest = wait_for_change(inputs, &files, watcher.as_deref_mut()?, deadline)?;
+                }
                 if latest == files || latest == inputs.files {
                     return None;
                 }
@@ -312,12 +353,11 @@ impl Overlay {
             // Reconcile immediately, then wake on writes instead of repeatedly
             // hashing the project while the editor is idle.
             files = inputs.snapshot();
-            while files == inputs.files {
-                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            if files == inputs.files {
+                let Some(next) = wait_for_change(inputs, &files, events, deadline) else {
                     break;
                 };
-                events.receive(inputs, remaining);
-                files = inputs.snapshot();
+                files = next;
             }
         }
         self.check_reverse(inputs, sources)
@@ -604,6 +644,14 @@ fn retry_superseded_caller_bytes_but_reject_stable_unrelated_edits() {
     assert!(overlay
         .repair_batch(&mut inputs, &mut sources, current, None)
         .is_none());
+    // A deliberate truncation must still fall back to a fresh check.
+    let mut watcher = Notifications::new(&inputs);
+    fs::write(&path, "").expect("save an empty file");
+    let empty = inputs.snapshot();
+    assert!(overlay
+        .repair_batch(&mut inputs, &mut sources, empty, Some(&mut watcher))
+        .is_none());
+    assert_eq!(inputs.files[&path], Some(blake3::hash(fixed.as_bytes())));
     assert_eq!(sources.get(file).expect("unchanged caller").source(), fixed);
     fs::remove_file(path).expect("clean fixture");
 }

@@ -436,11 +436,20 @@ fn nested_sibling_repairs_shift_only_enclosing_ends() {
 
 #[test]
 fn staggered_whole_file_repairs_and_undo_publish_one_generation_each() {
+    check_staggered_callers("staggered", false);
+}
+
+#[test]
+fn staggered_truncate_and_split_writes_preserve_the_complete_caller_batch() {
+    check_staggered_callers("split", true);
+}
+
+fn check_staggered_callers(name: &str, split: bool) {
     const CALLERS: usize = 8;
     let caller = |i: usize, suffix: &str| {
         format!("use rates.*\npub fn cost_{i}() -> i32 {{ price(2i32{suffix}) }}\n")
     };
-    let mut checks = WatchChecks::start("staggered", |root| {
+    let mut checks = WatchChecks::start(name, |root| {
         let modules = (0..CALLERS).map(|i| format!("mod item_{i}\n")).collect::<String>();
         package(root, "app", "[dependencies]\nrates = { path = \"../rates\" }\n", &modules);
         package(root, "rates", "", ORIGINAL_RATE);
@@ -457,6 +466,15 @@ fn staggered_whole_file_repairs_and_undo_publish_one_generation_each() {
         ("undo", "", &missing[..]),
     ] {
         for i in 0..CALLERS {
+            if split && (i == 0 || i == CALLERS / 2) {
+                let path = checks.root.join(format!("watch/app/src/item_{i}.slime"));
+                if i == 0 {
+                    fs::write(path, "").expect("truncate first caller");
+                    std::thread::sleep(Duration::from_millis(20));
+                } else {
+                    fs::write(path, "use rates.*\n").expect("start staggered write");
+                }
+            }
             // One longer write stalls an established stream of edits.
             // The complete rewrite spans more than one polling interval.
             if i != 0 {

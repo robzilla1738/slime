@@ -318,6 +318,44 @@ fn division_bound_rejects_second_neighbor_and_inexact_powers() {
 }
 
 #[test]
+fn emitted_metal_carries_safe_arithmetic_without_host_flags() {
+    let bundle = compile(include_str!("../../../bench/v06/conformance/quotients.slime"));
+    assert!(bundle.shaders.msl.starts_with("#pragma METAL fp math_mode(safe)\n"));
+    assert!(!bundle.shaders.wgsl.contains("#pragma"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_division_preserves_exact_powers_and_normal_quotients() {
+    let bundle = compile(include_str!("../../../bench/v06/conformance/quotients.slime"));
+    let index = bundle.manifest.entry_points.iter()
+        .position(|entry| entry.source_name == "ordinary").expect("ordinary division");
+    // Each pair multiplies the reciprocal estimate by a nontrivial numerator.
+    // Include exact powers as well as ratios close to a rounding boundary.
+    let mut seed = 0x2606u32;
+    let mut sample = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        f32::from_bits((seed & 0x87ff_ffff) | 0x3800_0000)
+    };
+    let mut a = Vec::new();
+    let mut b = Vec::new();
+    let mut expected = Vec::new();
+    for i in 0..(1025 * 4) {
+        let x = sample();
+        let y = if i < 254 { f32::from_bits(((i % 127) + 64) << 23) } else { sample() };
+        a.extend(x.to_ne_bytes());
+        b.extend(y.to_ne_bytes());
+        expected.extend((x / y).to_ne_bytes());
+    }
+    expected.resize(1088 * 16, 0xa5);
+    let actual = dispatch(&bundle, index, &a, &b, 1025, 16);
+    assert_eq!(actual.len(), expected.len());
+    for (lane, (got, want)) in actual.chunks_exact(4).zip(expected.chunks_exact(4)).enumerate() {
+        assert_eq!(got, want, "Metal ordinary division lane {lane}");
+    }
+}
+
+#[test]
 fn nearest_division_is_opt_in_and_shared() {
     let bundle = compile(include_str!(
         "../../../bench/v06/conformance/division.slime"
