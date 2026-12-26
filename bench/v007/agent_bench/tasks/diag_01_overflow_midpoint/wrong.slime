@@ -1,0 +1,4 @@
+@no_alloc
+pub fn midpoint(a: u32, b: u32) -> u32 {
+    a / 2u32 + b / 2u32
+}

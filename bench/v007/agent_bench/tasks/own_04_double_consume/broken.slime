@@ -1,0 +1,16 @@
+@linear
+pub struct Lock { pub id: u32 }
+
+@no_alloc
+fn unlock(take l: Lock) -> u32 {
+    let Lock { id } = l
+    id
+}
+
+@no_alloc
+pub fn use_lock(id: u32) -> u32 {
+    let l = Lock { id }
+    let a = unlock(take l)
+    let b = unlock(take l)
+    a + b
+}

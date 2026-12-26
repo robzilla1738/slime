@@ -1,0 +1,4 @@
+test "verify_diag_06" {
+    assert line_total(3u32, 1500u32) == 4500u64
+    assert line_total(100000u32, 100000u32) == 10000000000u64
+}

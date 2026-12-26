@@ -1,0 +1,6 @@
+{
+  "id": "perf_05_hoist_invariant",
+  "category": "performance",
+  "title": "Unbounded loop cost from recomputing prefix sum per element",
+  "prompt": "Fix `prefix_total_steps` to accumulate in one pass returning `(total, steps)` with `steps == xs.len()`."
+}

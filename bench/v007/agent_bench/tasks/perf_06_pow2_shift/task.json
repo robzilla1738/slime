@@ -1,0 +1,6 @@
+{
+  "id": "perf_06_pow2_shift",
+  "category": "performance",
+  "title": "Power-of-two scaling loses high bits via u32 shift",
+  "prompt": "Compute `scale_pow2(x, shift)` in `u64` (`x.to_u64() << shift`) with zero overflow for valid shifts."
+}

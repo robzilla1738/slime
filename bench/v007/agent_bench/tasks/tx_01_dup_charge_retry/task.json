@@ -1,0 +1,6 @@
+{
+  "id": "tx_01_dup_charge_retry",
+  "category": "transaction",
+  "title": "Retry ignores stored receipt and charges twice",
+  "prompt": "Fix `retry_ledger` so a matching prior receipt replays status 200 without adding to `ledger_cents`."
+}

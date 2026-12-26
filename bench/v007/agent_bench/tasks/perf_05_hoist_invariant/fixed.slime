@@ -1,0 +1,15 @@
+@copy
+pub struct SumOut { pub total: u64, pub steps: u32 }
+
+@no_alloc
+pub fn prefix_total_steps(xs: [u32]) -> SumOut {
+    let mut running = 0u64
+    let mut total = 0u64
+    let mut steps = 0u32
+    for i in 0usize..xs.len() {
+        running += xs[i].to_u64()
+        total += running
+        steps += 1u32
+    }
+    SumOut { total, steps }
+}

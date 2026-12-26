@@ -1,0 +1,6 @@
+{
+  "id": "gpu_03_workgroup_ceil",
+  "category": "gpu_layout",
+  "title": "Dispatch count drops partial last workgroup",
+  "prompt": "Fix `dispatch_groups(count, workgroup_size)` to round up so 100,003 particles cover the partial tail workgroup."
+}

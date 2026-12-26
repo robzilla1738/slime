@@ -1,0 +1,7 @@
+@no_alloc
+pub fn check_order(sku: u32, qty: u32, stock: u32) -> u32 {
+    if sku == 999u32 { return 409u32 }
+    if qty == 0u32 { return 400u32 }
+    if qty > stock { return 409u32 }
+    201u32
+}

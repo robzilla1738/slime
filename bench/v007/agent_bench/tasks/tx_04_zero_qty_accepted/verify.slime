@@ -1,0 +1,5 @@
+test "verify_tx_04" {
+    assert validate_order(0u32, 101u32, 1u32) == 400u32
+    assert validate_order(1u32, 101u32, 0u32) == 400u32
+    assert validate_order(1u32, 101u32, 3u32) == 200u32
+}

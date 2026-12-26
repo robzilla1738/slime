@@ -1,0 +1,6 @@
+{
+  "id": "gpu_06_nan_safe_clamp",
+  "category": "gpu_layout",
+  "title": "Clamp drops NaN input to wrong bound",
+  "prompt": "Fix `clamp_unit(x)` so values below `0.0` return `0.0`, above `1.0` return `1.0`, and `NaN` returns `0.0`."
+}

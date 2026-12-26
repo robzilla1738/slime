@@ -1,0 +1,7 @@
+{
+  "id": "diag_05_missing_match_arm",
+  "category": "diagnostics",
+  "title": "Non-exhaustive enum match",
+  "prompt": "Handle `State.Closed` in `state_code` returning `3u32` so the match is exhaustive.",
+  "expected_broken_code": "E0312"
+}

@@ -1,0 +1,6 @@
+{
+  "id": "gpu_01_std140_vec3_offset",
+  "category": "gpu_layout",
+  "title": "Missing 16-byte alignment before vec3 in uniform struct",
+  "prompt": "Fix `align_up(offset, align)` and `vec3_field_offset(prev_end)` so a `vec3<f32>` uniform field starts on a 16-byte boundary."
+}

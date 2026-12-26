@@ -1,0 +1,6 @@
+@no_alloc
+pub fn validate_order(id: u32, sku: u32, qty: u32) -> u32 {
+    if sku == 0u32 { return 400u32 }
+    let _ = id; let _ = qty;
+    200u32
+}

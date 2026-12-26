@@ -1,0 +1,5 @@
+test "verify_diag_02" {
+    assert safe_avg(100u64, 4u64) == 25u64
+    assert safe_avg(100u64, 0u64) == 0u64
+    assert safe_avg(0u64, 0u64) == 0u64
+}

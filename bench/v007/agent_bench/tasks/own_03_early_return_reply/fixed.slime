@@ -1,0 +1,17 @@
+@linear
+pub struct Reply { pub req_id: u64 }
+
+@no_alloc
+fn send_status(take r: Reply, status: u32) -> u32 {
+    let Reply { req_id: _ } = r
+    status
+}
+
+@no_alloc
+pub fn handle_qty(qty: u32, take reply: Reply) -> u32 {
+    if qty == 0u32 {
+        send_status(take reply, 400u32)
+    } else {
+        send_status(take reply, 201u32)
+    }
+}

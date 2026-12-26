@@ -1,0 +1,17 @@
+@linear
+pub struct Permit { pub cents: u64 }
+
+@no_alloc
+fn commit_permit(take p: Permit) -> u64 { let Permit { cents } = p; cents }
+@no_alloc
+fn cancel_permit(take p: Permit) -> u64 { let Permit { cents: _ } = p; 0u64 }
+
+@no_alloc
+pub fn settle_permit(cents: u64, approve: bool) -> u64 {
+    let p = Permit { cents }
+    if approve {
+        commit_permit(take p)
+    } else {
+        commit_permit(take p)
+    }
+}

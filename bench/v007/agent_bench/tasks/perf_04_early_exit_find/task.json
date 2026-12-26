@@ -1,0 +1,6 @@
+{
+  "id": "perf_04_early_exit_find",
+  "category": "performance",
+  "title": "Linear search fails to stop at first match",
+  "prompt": "Return immediately on the first match in `find_first_steps` so `steps` equals index + 1."
+}

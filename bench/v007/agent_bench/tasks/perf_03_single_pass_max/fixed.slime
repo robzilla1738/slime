@@ -1,0 +1,13 @@
+@copy
+pub struct MaxOut { pub value: u32, pub steps: u32 }
+
+@no_alloc
+pub fn max_value_with_steps(xs: [u32]) -> MaxOut {
+    let mut best = 0u32
+    let mut steps = 0u32
+    for i in 0usize..xs.len() {
+        steps += 1u32
+        if xs[i] > best { best = xs[i] }
+    }
+    MaxOut { value: best, steps }
+}

@@ -1,0 +1,7 @@
+{
+  "id": "diag_06_type_mismatch",
+  "category": "diagnostics",
+  "title": "Return type mismatch u32 vs u64",
+  "prompt": "Convert the computed total in `line_total(qty, price)` to `u64` before multiplying so it returns `u64` without overflow.",
+  "expected_broken_code": "E0301"
+}

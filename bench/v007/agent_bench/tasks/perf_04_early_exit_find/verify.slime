@@ -1,0 +1,7 @@
+test "verify_perf_04" {
+    let xs = [4u32, 8u32, 15u32, 16u32, 23u32]
+    let r = find_first_steps(xs, 8u32)
+    assert r.found && r.index == 1u32 && r.steps == 2u32
+    let miss = find_first_steps(xs, 99u32)
+    assert !miss.found && miss.steps == 5u32
+}

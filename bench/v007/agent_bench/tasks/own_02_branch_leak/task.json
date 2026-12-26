@@ -1,0 +1,7 @@
+{
+  "id": "own_02_branch_leak",
+  "category": "ownership",
+  "title": "Linear token leaked on else branch",
+  "prompt": "Consume the `@linear` `Permit` on both branches of `settle_permit`: commit on `approve == true`, cancel on `approve == false`.",
+  "expected_broken_code": "E_LINEAR_UNCONSUMED"
+}

@@ -1,0 +1,6 @@
+@no_alloc
+pub fn receipt_status(sku: u32, qty: u32, prior_sku: u32, prior_qty: u32) -> u32 {
+    if prior_qty == 0u32 { return 201u32 }
+    if prior_sku != sku || prior_qty != qty { return 409u32 }
+    200u32
+}

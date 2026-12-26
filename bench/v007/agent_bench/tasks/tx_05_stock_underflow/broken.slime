@@ -1,0 +1,4 @@
+@no_alloc
+pub fn remaining_after_debit(stock: u32, qty: u32) -> u32 {
+    stock - qty
+}
