@@ -44,9 +44,10 @@ pub use sim::{
 };
 pub use policy::{RecordMode, RecordPolicy, REDACTED_MARKER};
 pub use request_proof::{
-    emit_offline_regression_test, judge_request_proof, minimize_request_archive, rewind_archive,
-    CandidateRun, DiagnosisReport, MemDb, OfflineReplayCaps, ProofContract, RecordedRead,
-    RequestExecution, EXIT_DIFF_FOR_REVIEW, EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_PASS,
+    emit_offline_regression_test, judge_request_proof, minimize_request_archive,
+    preserve_contract_causal_requests, rewind_archive, CandidateRun, DiagnosisReport, MemDb,
+    OfflineReplayCaps, ProofContract, RecordedRead, RequestExecution, EXIT_DIFF_FOR_REVIEW,
+    EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_PASS,
 };
 pub use request_run::{
     DbCell, PrestateRow, ReconcileReport, RequestArchive, RequestEvent, RequestHeader,

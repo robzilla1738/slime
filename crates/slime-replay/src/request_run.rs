@@ -818,17 +818,20 @@ impl RequestArchive {
             per_request.insert(req, status.to_owned());
         }
 
-        let has_blocking_gap = gaps.iter().any(|g| {
-            g.starts_with("ambiguous_commit")
-                || g.starts_with("incomplete_request")
-                || g.starts_with("ring_overflow")
-                || g.starts_with("byte_limit")
-                || g.starts_with("missing_input")
-                || g.starts_with("redaction")
-                || g.starts_with("unknown_schema")
-                || g.starts_with("unsupported_effect")
-                || g.starts_with("unrecorded_schedule")
-        }) || !self.header.complete;
+        let has_blocking_gap = self.truncated_tail
+            || gaps.iter().any(|g| {
+                g.starts_with("ambiguous_commit")
+                    || g.starts_with("incomplete_request")
+                    || g.starts_with("ring_overflow")
+                    || g.starts_with("byte_limit")
+                    || g.starts_with("missing_input")
+                    || g.starts_with("redaction")
+                    || g.starts_with("unknown_schema")
+                    || g.starts_with("unsupported_effect")
+                    || g.starts_with("unrecorded_schedule")
+                    || g.starts_with("crash_truncated")
+            })
+            || !self.header.complete;
 
         ReconcileReport {
             complete: !has_blocking_gap,

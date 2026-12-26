@@ -334,12 +334,170 @@ fn unified_v007_service_template_cli_mcp_and_full_proof_contract_matrix() {
     let test_src = fs::read_to_string(&emitted).expect("read emitted test");
 
     let clean_dir = TempDir::new("clean_checkout");
-    fs::write(clean_dir.path().join("good.slime"), format!("{good_src}\n{test_src}")).expect("write good");
-    fs::write(clean_dir.path().join("bad.slime"), format!("{extra_charge_src}\n{test_src}")).expect("write bad");
+    let strip_tests = |s: &str| s.split("\ntest ").next().unwrap_or(s).to_owned();
+    let good_only = strip_tests(&good_src);
+    let extra_only = strip_tests(&extra_charge_src);
+    let balanced_retry_extra = good_only.replace(
+        "            ledger_cents: ledger_cents,\n            debit_cents: 0i64,\n            receipts_added: 0i64,\n            debits_added: 0i64,",
+        "            ledger_cents: ledger_cents + qty * unit_cents,\n            debit_cents: qty * unit_cents,\n            receipts_added: 1i64,\n            debits_added: 1i64,",
+    );
+    assert_ne!(balanced_retry_extra, good_only);
+    fs::write(clean_dir.path().join("good.slime"), format!("{good_only}\n{test_src}")).expect("write good");
+    fs::write(clean_dir.path().join("bad.slime"), format!("{extra_only}\n{test_src}")).expect("write bad");
+    fs::write(
+        clean_dir.path().join("balanced_retry_extra.slime"),
+        format!("{balanced_retry_extra}\n{test_src}"),
+    )
+    .expect("write balanced retry extra");
     run_cli(clean_dir.path(), &["test", "good.slime", "--offline", "--no-record"], 0);
     run_cli(clean_dir.path(), &["test", "bad.slime", "--offline", "--no-record"], 1);
+    run_cli(clean_dir.path(), &["test", "balanced_retry_extra.slime", "--offline", "--no-record"], 1);
 
-    // 7. MCP parity & hard refusal checks (EXACT same engine as CLI!).
+    // 6b. Emitted test from BROKEN candidate must STILL preserve `B` and pass on repaired `shop`!
+    let emitted_bad = shop.join("tests/retry_from_bad.slime");
+    run_cli(
+        dir.path(),
+        &[
+            "prove",
+            "retry.slimerun",
+            "--candidate",
+            dir.path().join("extra_charge.slime").to_str().unwrap(),
+            "--expect",
+            "shop/order.contract",
+            "--emit-test",
+            emitted_bad.to_str().unwrap(),
+            "--json",
+        ],
+        1,
+    );
+    let bad_test_src = fs::read_to_string(&emitted_bad).expect("read bad emitted");
+    fs::write(clean_dir.path().join("good_from_bad.slime"), format!("{good_only}\n{bad_test_src}")).expect("write");
+    fs::write(clean_dir.path().join("bad_from_bad.slime"), format!("{extra_only}\n{bad_test_src}")).expect("write");
+    run_cli(clean_dir.path(), &["test", "good_from_bad.slime", "--offline", "--no-record"], 0);
+    run_cli(clean_dir.path(), &["test", "bad_from_bad.slime", "--offline", "--no-record"], 1);
+
+    // 6c. `--emit-test` refuses missing `--expect` and never fabricates on `inconclusive`.
+    let no_exp_emit = dir.path().join("should_not_exist_no_exp.slime");
+    let (ne_out, _) = run_cli(
+        dir.path(),
+        &["prove", "retry.slimerun", "--candidate", "shop", "--emit-test", no_exp_emit.to_str().unwrap(), "--json"],
+        4,
+    );
+    assert!(ne_out.contains("E_INCONCLUSIVE_MISSING_INPUT"), "{ne_out}");
+    assert!(!no_exp_emit.exists());
+    let inc_emit = dir.path().join("should_not_exist_inc.slime");
+    run_cli(
+        dir.path(),
+        &["prove", miss_path.to_str().unwrap(), "--candidate", "shop", "--expect", "shop/order.contract", "--emit-test", inc_emit.to_str().unwrap(), "--json"],
+        4,
+    );
+    assert!(!inc_emit.exists(), "inconclusive prove must NOT emit a fabricated test");
+
+    // 6d. Regression tests for verifier-e2e #32 findings:
+    // - Redacted `is_retry` via `allow_fields` -> exit 4 E_INCONCLUSIVE_REDACTION_GAP
+    let red_pol = dir.path().join("narrow.toml");
+    fs::write(&red_pol, "mode = \"all\"\n[redaction]\nallow_fields = [\"qty\", \"unit_cents\", \"company\", \"discard\"]\n").expect("write");
+    let narrow_run = dir.path().join("narrow.slimerun");
+    run_cli(dir.path(), &["run", "shop", "--record", "all", "--record-policy", red_pol.to_str().unwrap(), "--record-out", narrow_run.to_str().unwrap()], 0);
+    let (nr_out, _) = run_cli(dir.path(), &["prove", narrow_run.to_str().unwrap(), "--candidate", "shop", "--expect", "shop/order.contract", "--json"], 4);
+    assert!(nr_out.contains("E_INCONCLUSIVE_REDACTION_GAP"), "{nr_out}");
+
+    // - Non-integer `qty` -> exit 4 E_INCONCLUSIVE_MISSING_INPUT
+    let mut bad_qty_arch = RequestArchive::decode(&raw_arch).expect("decode");
+    if let Some(ev) = bad_qty_arch.events.iter_mut().find(|e| e.kind == RunEventKind::RequestStart) {
+        ev.payload = Json::obj([("body", Json::obj([("sku", Json::Int(101)), ("qty", Json::s("not_a_number")), ("unit_cents", Json::Int(1500))]))]);
+    }
+    let bad_qty_path = dir.path().join("bad_qty.slimerun");
+    fs::write(&bad_qty_path, bad_qty_arch.encode().expect("encode")).expect("write");
+    let (bq_out, _) = run_cli(dir.path(), &["prove", bad_qty_path.to_str().unwrap(), "--candidate", "shop", "--expect", "shop/order.contract", "--json"], 4);
+    assert!(bq_out.contains("E_INCONCLUSIVE_MISSING_INPUT"), "{bq_out}");
+
+    // - Wrong `receipt_stock` on retry (`replay_stock = stock`, 5 instead of 7) -> exit 1 E_RESPONSE_MISMATCH
+    let wrong_retry_stock = good_src.replace(
+        "let replay_stock = if first_stock >= 0i64 { first_stock } else { stock }",
+        "let replay_stock = stock",
+    );
+    assert_ne!(wrong_retry_stock, good_src);
+    prove_case("wrong_retry_stock", &wrong_retry_stock, Some("shop/order.contract"), 1, "fail", "E_RESPONSE_MISMATCH");
+
+    // - Torn tail -> BOTH `prove` AND `rewind` return exit 4 inconclusive!
+    let mut torn_bytes = raw_arch.clone();
+    torn_bytes.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef, 0x00]);
+    let torn_path = dir.path().join("torn.slimerun");
+    fs::write(&torn_path, torn_bytes).expect("write torn");
+    run_cli(dir.path(), &["prove", torn_path.to_str().unwrap(), "--candidate", "shop", "--expect", "shop/order.contract", "--json"], 4);
+    run_cli(dir.path(), &["rewind", torn_path.to_str().unwrap(), "--at", "end", "--json"], 4);
+
+    // - Unknown `format_version: 99` -> exit 4 JSON `E_INCONCLUSIVE_UNKNOWN_SCHEMA` on prove & rewind!
+    let hdr_len = u32::from_le_bytes(raw_arch[8..12].try_into().unwrap()) as usize;
+    let hdr_str = std::str::from_utf8(&raw_arch[20..20 + hdr_len]).unwrap().replace("\"format_version\":2", "\"format_version\":99");
+    let hdr_b = hdr_str.as_bytes();
+    let mut fnv = 0xcbf29ce484222325u64;
+    for &b in hdr_b {
+        fnv ^= u64::from(b);
+        fnv = fnv.wrapping_mul(0x100000001b3);
+    }
+    let mut v99 = Vec::new();
+    v99.extend_from_slice(b"SLMRUN02");
+    v99.extend_from_slice(&(hdr_b.len() as u32).to_le_bytes());
+    v99.extend_from_slice(&fnv.to_le_bytes());
+    v99.extend_from_slice(hdr_b);
+    let v99_path = dir.path().join("v99.slimerun");
+    fs::write(&v99_path, v99).expect("write v99");
+    let (v99p, _) = run_cli(dir.path(), &["prove", v99_path.to_str().unwrap(), "--candidate", "shop", "--json"], 4);
+    assert!(v99p.contains("E_INCONCLUSIVE_UNKNOWN_SCHEMA"), "{v99p}");
+    let (v99r, _) = run_cli(dir.path(), &["rewind", v99_path.to_str().unwrap(), "--json"], 4);
+    assert!(v99r.contains("E_INCONCLUSIVE_UNKNOWN_SCHEMA"), "{v99r}");
+
+    // - Double-close (`1, 2`) and close-without-open (`0, 1`) -> exit 1 E_LEAKED_HANDLE!
+    let dbl_close = good_src.replace("handles_closed: 1i64,", "handles_closed: 2i64,");
+    prove_case("dbl_close", &dbl_close, Some("shop/order.contract"), 1, "fail", "E_LEAKED_HANDLE");
+    let close_unopened = good_src
+        .replace("handles_opened: 1i64,", "handles_opened: 0i64,")
+        .replace("handles_closed: 1i64,", "handles_closed: 1i64,");
+    prove_case("close_unopened", &close_unopened, Some("shop/order.contract"), 1, "fail", "E_LEAKED_HANDLE");
+
+    // - `--emit-test` MUST refuse overwriting `contract.readonly_digests` fixtures!
+    let fixture = dir.path().join("fixture.txt");
+    fs::write(&fixture, "IMMUTABLE_FIXTURE").expect("write fixture");
+    let base_contract = fs::read_to_string(shop.join("order.contract")).expect("read contract");
+    let fix_sha = {
+        let h = slime_pkg::sha256(b"IMMUTABLE_FIXTURE");
+        slime_pkg::encode_hex(&h)
+    };
+    let ro_contract = dir.path().join("ro.contract");
+    fs::write(
+        &ro_contract,
+        format!("{base_contract}\n[readonly_digests]\n\"{}\" = \"{fix_sha}\"\n", esc(fixture.to_str().unwrap())),
+    )
+    .expect("write ro contract");
+    let (ro_out, _) = run_cli(
+        dir.path(),
+        &[
+            "prove",
+            "retry.slimerun",
+            "--candidate",
+            "shop",
+            "--expect",
+            ro_contract.to_str().unwrap(),
+            "--emit-test",
+            fixture.to_str().unwrap(),
+            "--json",
+        ],
+        1,
+    );
+    assert!(ro_out.contains("E_REFUSED_CONTRACT_MUTATION"), "{ro_out}");
+    assert_eq!(fs::read_to_string(&fixture).expect("read fixture"), "IMMUTABLE_FIXTURE");
+
+    // - Non-service program with `--record all` MUST NOT fabricate Shop prestate/schema!
+    let calc = dir.path().join("calc.slime");
+    fs::write(&calc, "pub fn add(a: i32, b: i32) -> i32 { a + b }\npub fn main() -> i32 { add(1, 2) }\n").expect("write calc");
+    let calc_run = dir.path().join("calc.slimerun");
+    let (_, calc_err) = run_cli(dir.path(), &["run", calc.to_str().unwrap(), "--record", "all", "--record-out", calc_run.to_str().unwrap()], 1);
+    assert!(calc_err.contains("E_INCONCLUSIVE_UNSUPPORTED_EFFECT"), "{calc_err}");
+    assert!(!calc_run.exists());
+
+    // 7. MCP parity & hard refusal checks (EXACT same engine as CLI, incl. non-bool forbidden flags!).
     let retry_s = esc(retry_path.to_str().unwrap());
     let shop_s = esc(shop.to_str().unwrap());
     let contract_s = esc(shop.join("order.contract").to_str().unwrap());
@@ -349,8 +507,8 @@ fn unified_v007_service_template_cli_mcp_and_full_proof_contract_matrix() {
         format!(r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"slime_rewind","arguments":{{"path":"{retry_s}","request":"A","at":"commit","step_back":1}}}}}}"#),
         format!(r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"slime_prove","arguments":{{"path":"{retry_s}","candidate":"{shop_s}","expect":"{contract_s}"}}}}}}"#),
         format!(r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"slime_prove","arguments":{{"path":"{retry_s}","candidate":"{extra_s}","expect":"{contract_s}"}}}}}}"#),
-        format!(r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"slime_prove","arguments":{{"path":"{retry_s}","candidate":"{shop_s}","grant_live":true}}}}}}"#),
-        format!(r#"{{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{{"name":"slime_prove","arguments":{{"path":"{retry_s}","candidate":"{shop_s}","modify_contract":true}}}}}}"#),
+        format!(r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"slime_prove","arguments":{{"path":"{retry_s}","candidate":"{shop_s}","grant_live":"true"}}}}}}"#),
+        format!(r#"{{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{{"name":"slime_prove","arguments":{{"path":"{retry_s}","candidate":"{shop_s}","modify_contract":1}}}}}}"#),
         format!(r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"slime_test_plan","arguments":{{"path":"{shop_s}","offline":true}}}}}}"#),
     ]);
     assert_eq!(replies.len(), 7);

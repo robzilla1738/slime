@@ -866,6 +866,7 @@ pub struct CandidateRun {
     pub requests_executed: Vec<RequestExecution>,
     pub opened_handles: Vec<(LogicalHandle, String)>,
     pub closed_handles: Vec<LogicalHandle>,
+    pub ownership_violations: Vec<String>,
     pub inconclusive_gap: Option<(String, String)>, // (gap_kind, detail)
     pub live_io_attempted: bool,
     pub validation_probe_rejected: Option<bool>,
@@ -1208,23 +1209,34 @@ pub fn judge_request_proof(
 
     let cand_reopened = cand_db.reopen();
 
-    // 6. Ownership / handle cleanup accounting.
+    // 6. Strict ownership / handle cleanup accounting (catches leaks, double-open, double-close,
+    //    and close-without-open).
     let mut open_map: BTreeMap<LogicalHandle, String> = BTreeMap::new();
+    let mut ownership_violations = candidate.ownership_violations.clone();
     for (h, k) in &candidate.opened_handles {
-        open_map.insert(*h, k.clone());
+        if open_map.insert(*h, k.clone()).is_some() {
+            ownership_violations.push(format!("double_open:{}", h.label()));
+        }
     }
     for h in &candidate.closed_handles {
-        open_map.remove(h);
+        if open_map.remove(h).is_none() {
+            ownership_violations.push(format!("close_without_open_or_double_close:{}", h.label()));
+        }
     }
     let leaked_handles: Vec<Json> = open_map
         .iter()
         .map(|(h, k)| Json::obj([("handle", Json::s(h.label())), ("kind", Json::s(k))]))
         .collect();
+    let ownership_ok = leaked_handles.is_empty() && ownership_violations.is_empty();
     let ownership = Json::obj([
         ("opened", Json::Uint(candidate.opened_handles.len() as u64)),
         ("closed", Json::Uint(candidate.closed_handles.len() as u64)),
         ("leaked", Json::Arr(leaked_handles.clone())),
-        ("complete", Json::Bool(leaked_handles.is_empty())),
+        (
+            "violations",
+            Json::Arr(ownership_violations.iter().map(Json::s).collect()),
+        ),
+        ("complete", Json::Bool(ownership_ok)),
     ]);
 
     // 7. If we have NO contract: compare against baseline recording; any diff => DIFF_FOR_REVIEW (exit 2)!
@@ -1243,7 +1255,14 @@ pub fn judge_request_proof(
         if cand_reqs != covered_reqs.iter().cloned().collect() {
             diffs.push("request_set_changed");
         }
-        if !leaked_handles.is_empty() {
+        if !ownership_ok {
+            let mut detail_parts = Vec::new();
+            if !open_map.is_empty() {
+                detail_parts.push(format!("{} leaked handle(s)", open_map.len()));
+            }
+            if !ownership_violations.is_empty() {
+                detail_parts.push(format!("ownership violation(s): {}", ownership_violations.join(", ")));
+            }
             return DiagnosisReport {
                 schema_version: 3,
                 command: "prove".into(),
@@ -1253,14 +1272,21 @@ pub fn judge_request_proof(
                 request_id: covered_reqs.first().cloned(),
                 span: None,
                 callers: Vec::new(),
-                first_wrong_effect: Some(Json::obj([("kind", Json::s("leaked_handle")), ("leaked", Json::Arr(leaked_handles))])),
-                expected: Some(Json::obj([("leaked_count", Json::Uint(0))])),
-                actual: Some(Json::obj([("leaked_count", Json::Uint(open_map.len() as u64))])),
+                first_wrong_effect: Some(Json::obj([
+                    ("kind", Json::s("ownership_error")),
+                    ("leaked", Json::Arr(leaked_handles)),
+                    ("violations", Json::Arr(ownership_violations.iter().map(Json::s).collect())),
+                ])),
+                expected: Some(Json::obj([("leaked_count", Json::Uint(0)), ("violation_count", Json::Uint(0))])),
+                actual: Some(Json::obj([
+                    ("leaked_count", Json::Uint(open_map.len() as u64)),
+                    ("violation_count", Json::Uint(ownership_violations.len() as u64)),
+                ])),
                 ownership,
                 missing_evidence: Vec::new(),
                 confidence_scope: scope_json(archive, &covered_reqs, false),
                 next_command: format!("slime rewind {archive_path} --at end --json"),
-                detail: format!("{} leaked handle(s) at exit", open_map.len()),
+                detail: detail_parts.join("; "),
                 diff_preview: None,
                 emitted_test: None,
                 extra_fields: BTreeMap::new(),
@@ -1578,7 +1604,85 @@ pub fn judge_request_proof(
         }
     }
 
-    if contract.require_handle_cleanup && !leaked_handles.is_empty() {
+    // Verify retry receipt consistency against the candidate's own original receipt for the same
+    // `order_key` (never depends on baseline answers, so valid repairs still pass!).
+    let mut req_meta: BTreeMap<String, (String, bool)> = BTreeMap::new();
+    for ev in &archive.events {
+        if ev.kind == RunEventKind::RequestStart {
+            if let Some(body) = ev.payload.get("body").and_then(Json::as_obj) {
+                let order_key = body
+                    .get("order_key")
+                    .and_then(Json::as_str)
+                    .unwrap_or(&ev.request_id)
+                    .to_owned();
+                let is_retry = body
+                    .get("is_retry")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false);
+                req_meta.insert(ev.request_id.clone(), (order_key, is_retry));
+            }
+        }
+    }
+    let mut first_receipt: BTreeMap<String, (i64, Option<i64>)> = BTreeMap::new();
+    for req_exec in &candidate.requests_executed {
+        let Some((order_key, is_retry)) = req_meta.get(&req_exec.request_id) else {
+            continue;
+        };
+        let got_stock = crate::mini_json::parse(&req_exec.response_body)
+            .ok()
+            .and_then(|j| j.get("stock").and_then(Json::as_i64));
+        if !*is_retry {
+            first_receipt
+                .entry(order_key.clone())
+                .or_insert((req_exec.response_status, got_stock));
+        } else if let Some(&(orig_status, orig_stock)) = first_receipt.get(order_key) {
+            if (req_exec.response_status, got_stock) != (orig_status, orig_stock) {
+                return DiagnosisReport {
+                    schema_version: 3,
+                    command: "prove".into(),
+                    verdict: "fail".into(),
+                    error_code: "E_RESPONSE_MISMATCH".into(),
+                    exit_code: EXIT_FAIL,
+                    request_id: Some(req_exec.request_id.clone()),
+                    span: req_exec.span.clone(),
+                    callers: req_exec.callers.clone(),
+                    first_wrong_effect: Some(Json::obj([
+                        ("kind", Json::s("retry_receipt_mismatch")),
+                        ("order_key", Json::s(order_key)),
+                        ("request_id", Json::s(&req_exec.request_id)),
+                    ])),
+                    expected: Some(Json::obj([
+                        ("status", Json::Int(orig_status)),
+                        ("receipt_stock", orig_stock.map(Json::Int).unwrap_or(Json::Null)),
+                    ])),
+                    actual: Some(Json::obj([
+                        ("status", Json::Int(req_exec.response_status)),
+                        ("receipt_stock", got_stock.map(Json::Int).unwrap_or(Json::Null)),
+                    ])),
+                    ownership,
+                    missing_evidence: Vec::new(),
+                    confidence_scope: scope_json(archive, &covered_reqs, true),
+                    next_command: format!("slime rewind {archive_path} --request {} --json", req_exec.request_id),
+                    detail: format!(
+                        "retry request `{}` returned receipt ({}, {:?}), expected original receipt ({orig_status}, {:?}) for order `{order_key}`",
+                        req_exec.request_id, req_exec.response_status, got_stock, orig_stock
+                    ),
+                    diff_preview: None,
+                    emitted_test: None,
+                    extra_fields: BTreeMap::new(),
+                };
+            }
+        }
+    }
+
+    if contract.require_handle_cleanup && !ownership_ok {
+        let mut detail_parts = Vec::new();
+        if !open_map.is_empty() {
+            detail_parts.push(format!("{} leaked handle(s) remained open after request exit", open_map.len()));
+        }
+        if !ownership_violations.is_empty() {
+            detail_parts.push(format!("ownership violation(s): {}", ownership_violations.join(", ")));
+        }
         return DiagnosisReport {
             schema_version: 3,
             command: "prove".into(),
@@ -1588,14 +1692,21 @@ pub fn judge_request_proof(
             request_id: candidate.requests_executed.last().map(|r| r.request_id.clone()),
             span: None,
             callers: Vec::new(),
-            first_wrong_effect: Some(Json::obj([("kind", Json::s("leaked_handle")), ("leaked", Json::Arr(leaked_handles))])),
-            expected: Some(Json::obj([("leaked_count", Json::Uint(0))])),
-            actual: Some(Json::obj([("leaked_count", Json::Uint(open_map.len() as u64))])),
+            first_wrong_effect: Some(Json::obj([
+                ("kind", Json::s("ownership_error")),
+                ("leaked", Json::Arr(leaked_handles)),
+                ("violations", Json::Arr(ownership_violations.iter().map(Json::s).collect())),
+            ])),
+            expected: Some(Json::obj([("leaked_count", Json::Uint(0)), ("violation_count", Json::Uint(0))])),
+            actual: Some(Json::obj([
+                ("leaked_count", Json::Uint(open_map.len() as u64)),
+                ("violation_count", Json::Uint(ownership_violations.len() as u64)),
+            ])),
             ownership,
             missing_evidence: Vec::new(),
             confidence_scope: scope_json(archive, &covered_reqs, true),
             next_command: format!("slime rewind {archive_path} --at end --json"),
-            detail: format!("{} leaked handle(s) remained open after request exit", open_map.len()),
+            detail: detail_parts.join("; "),
             diff_preview: None,
             emitted_test: None,
             extra_fields: BTreeMap::new(),
@@ -1784,57 +1895,236 @@ pub fn minimize_request_archive(
     out
 }
 
+/// Retain every causally required request for `contract` (all requests writing to
+/// contracted tables, all retry requests, and every sibling sharing an `order_key` with a
+/// kept request) while pruning unrelated read-only noise requests.
+pub fn preserve_contract_causal_requests(
+    archive: &RequestArchive,
+    contract: &ProofContract,
+) -> RequestArchive {
+    let mut contracted_tables: BTreeSet<&str> = BTreeSet::new();
+    for path in contract.expected_i64.keys() {
+        if let Some((t, _, _)) = split3(path) {
+            contracted_tables.insert(t);
+        }
+    }
+    for t in contract.expected_row_counts.keys() {
+        contracted_tables.insert(t.as_str());
+    }
+
+    let mut order_keys: BTreeMap<String, String> = BTreeMap::new();
+    let mut kept_reqs: BTreeSet<String> = BTreeSet::new();
+    let mut kept_order_keys: BTreeSet<String> = BTreeSet::new();
+
+    for ev in &archive.events {
+        match ev.kind {
+            RunEventKind::RequestStart => {
+                if let Some(body) = ev.payload.get("body").and_then(Json::as_obj) {
+                    let ok = body
+                        .get("order_key")
+                        .and_then(Json::as_str)
+                        .unwrap_or(&ev.request_id)
+                        .to_owned();
+                    let is_retry = body
+                        .get("is_retry")
+                        .and_then(Json::as_bool)
+                        .unwrap_or(false);
+                    order_keys.insert(ev.request_id.clone(), ok.clone());
+                    if is_retry {
+                        kept_reqs.insert(ev.request_id.clone());
+                        kept_order_keys.insert(ok);
+                    }
+                }
+            }
+            RunEventKind::TxCommitIntent => {
+                let writes = ev
+                    .payload
+                    .get("writes")
+                    .and_then(Json::as_arr)
+                    .unwrap_or(&[]);
+                let touches_contract = !writes.is_empty()
+                    && (contracted_tables.is_empty()
+                        || writes.iter().any(|w| {
+                            w.get("table")
+                                .and_then(Json::as_str)
+                                .is_some_and(|t| contracted_tables.contains(t))
+                        }));
+                if touches_contract {
+                    kept_reqs.insert(ev.request_id.clone());
+                    if let Some(ok) = order_keys.get(&ev.request_id) {
+                        kept_order_keys.insert(ok.clone());
+                    }
+                }
+            }
+            RunEventKind::ResponseSent => {
+                let body = ev.payload.get("body").and_then(Json::as_str).unwrap_or("");
+                if contract
+                    .expected_response_contains
+                    .iter()
+                    .any(|n| body.contains(n))
+                {
+                    kept_reqs.insert(ev.request_id.clone());
+                    if let Some(ok) = order_keys.get(&ev.request_id) {
+                        kept_order_keys.insert(ok.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Fixed-point closure: include every sibling sharing an `order_key` with any kept request.
+    loop {
+        let before = kept_reqs.len();
+        for (req_id, ok) in &order_keys {
+            if kept_order_keys.contains(ok) {
+                kept_reqs.insert(req_id.clone());
+            } else if kept_reqs.contains(req_id) {
+                kept_order_keys.insert(ok.clone());
+            }
+        }
+        if kept_reqs.len() == before {
+            break;
+        }
+    }
+
+    if kept_reqs.is_empty() {
+        return archive.clone();
+    }
+    let mut out = archive.clone();
+    out.events.retain(|ev| {
+        ev.kind == RunEventKind::TxPrestate
+            || ev.request_id.is_empty()
+            || kept_reqs.contains(&ev.request_id)
+    });
+    out
+}
+
 /// Emit a deterministic, readable, offline Slime regression test + previewable unified diff.
 /// Fails on the broken revision and passes on the repair with ZERO network or original DB access.
+/// Refuses to fabricate missing/redacted inputs or ignore primary keys in `expected_i64`.
 pub fn emit_offline_regression_test(
     test_name: &str,
     handler_fn: &str,
     archive: &RequestArchive,
     contract: &ProofContract,
     target_path: &str,
-) -> (String, String) {
-    let prestate = archive.prestate_tables().unwrap_or_default();
-    let mut src = String::new();
-    let _ = writeln!(src, "// Auto-generated offline Slime regression test from SLMRUN02.");
-    let _ = writeln!(src, "// Schema: {} v{} | Live I/O: none", archive.header.schema_id, archive.header.schema_version);
-    let _ = writeln!(src, "test \"{test_name}\" {{");
-
-    // Emit reconstructed starting prestate literals.
-    let init_stock = find_i64_in_prestate(&prestate, "inventory", "stock").unwrap_or(10);
-    let init_reserved = find_i64_in_prestate(&prestate, "inventory", "reserved").unwrap_or(0);
-    let init_ledger = find_i64_in_prestate(&prestate, "ledger", "cents").unwrap_or(0);
+) -> Result<(String, String), String> {
+    let prestate = archive.prestate_tables()?;
+    let init_stock = find_i64_in_prestate(&prestate, "inventory", "101", "stock")
+        .ok_or("missing prestate inventory.101.stock for emitted test")?;
+    let init_reserved = find_i64_in_prestate(&prestate, "inventory", "101", "reserved")
+        .ok_or("missing prestate inventory.101.reserved for emitted test")?;
+    let init_ledger = find_i64_in_prestate(&prestate, "ledger", "main", "cents")
+        .ok_or("missing prestate ledger.main.cents for emitted test")?;
     let init_receipts = prestate
         .iter()
         .find(|t| t.table == "receipts")
         .map_or(0i64, |t| t.rows.len() as i64);
 
+    // Strictly validate every request input and assign per-`order_key` receipt tracking vars.
+    struct EmittedReq {
+        request_id: String,
+        qty: i64,
+        unit_cents: i64,
+        is_retry: bool,
+        slot_var: String,
+    }
+    let mut order_vars: BTreeMap<String, String> = BTreeMap::new();
+    let mut reqs = Vec::new();
+    for ev in &archive.events {
+        if ev.kind != RunEventKind::RequestStart {
+            continue;
+        }
+        let body = ev
+            .payload
+            .get("body")
+            .and_then(Json::as_obj)
+            .ok_or_else(|| format!("request `{}` missing structured body for emitted test", ev.request_id))?;
+        let qty = body
+            .get("qty")
+            .and_then(Json::as_i64)
+            .ok_or_else(|| format!("request `{}` missing/redacted integer `qty`", ev.request_id))?;
+        let unit_cents = body
+            .get("unit_cents")
+            .and_then(Json::as_i64)
+            .ok_or_else(|| format!("request `{}` missing/redacted integer `unit_cents`", ev.request_id))?;
+        let is_retry = match body.get("is_retry") {
+            Some(Json::Bool(b)) => *b,
+            Some(Json::Int(0)) => false,
+            Some(Json::Int(1)) => true,
+            Some(Json::Str(s)) if s == "<REDACTED>" => {
+                return Err(format!("request `{}` has redacted `is_retry`", ev.request_id));
+            }
+            Some(_) => {
+                return Err(format!("request `{}` has invalid non-bool `is_retry`", ev.request_id));
+            }
+            None => false,
+        };
+        let order_key = match body.get("order_key") {
+            Some(Json::Str(s)) if s == "<REDACTED>" => {
+                return Err(format!("request `{}` has redacted `order_key`", ev.request_id));
+            }
+            Some(Json::Str(s)) => s.clone(),
+            Some(_) => {
+                return Err(format!("request `{}` has invalid `order_key`", ev.request_id));
+            }
+            None => ev.request_id.clone(),
+        };
+        let next_idx = order_vars.len();
+        let slot_var = order_vars
+            .entry(order_key)
+            .or_insert_with(|| format!("first_stock_{next_idx}"))
+            .clone();
+        reqs.push(EmittedReq {
+            request_id: ev.request_id.clone(),
+            qty,
+            unit_cents,
+            is_retry,
+            slot_var,
+        });
+    }
+    if reqs.is_empty() {
+        return Err("cannot emit regression test from archive with zero requests".to_owned());
+    }
+
+    let mut src = String::new();
+    let _ = writeln!(src, "// Auto-generated offline Slime regression test from SLMRUN02.");
+    let _ = writeln!(src, "// Schema: {} v{} | Live I/O: none", archive.header.schema_id, archive.header.schema_version);
+    let _ = writeln!(src, "test \"{test_name}\" {{");
     let _ = writeln!(src, "    let mut stock: i64 = {init_stock}i64");
     let _ = writeln!(src, "    let mut reserved: i64 = {init_reserved}i64");
     let _ = writeln!(src, "    let mut ledger: i64 = {init_ledger}i64");
     let _ = writeln!(src, "    let mut receipts: i64 = {init_receipts}i64");
     let _ = writeln!(src, "    let mut debits: i64 = {init_receipts}i64");
-    let _ = writeln!(src, "    let mut first_stock: i64 = -1i64");
+    for var in order_vars.values() {
+        let _ = writeln!(src, "    let mut {var}: i64 = -1i64");
+    }
 
-    for ev in &archive.events {
-        if ev.kind != RunEventKind::RequestStart {
-            continue;
-        }
-        let body = ev.payload.get("body");
-        let qty = body.and_then(|b| b.get("qty")).and_then(Json::as_i64).unwrap_or(1);
-        let unit = body
-            .and_then(|b| b.get("unit_cents"))
-            .and_then(Json::as_i64)
-            .unwrap_or(1500);
-        let is_retry = body
-            .and_then(|b| b.get("is_retry"))
-            .and_then(Json::as_bool)
-            .map_or(0i64, i64::from);
-        let _ = writeln!(src, "    // request {}", ev.request_id);
+    for r in &reqs {
+        let is_retry_i = i64::from(r.is_retry);
+        let _ = writeln!(src, "    // request {}", r.request_id);
         let _ = writeln!(
             src,
-            "    let out = {handler_fn}(stock, reserved, ledger, receipts, {qty}i64, {unit}i64, {is_retry}i64, first_stock)"
+            "    let out = {handler_fn}(stock, reserved, ledger, receipts, {}i64, {}i64, {is_retry_i}i64, {})",
+            r.qty, r.unit_cents, r.slot_var
         );
-        let _ = writeln!(src, "    if first_stock < 0i64 {{ first_stock = out.receipt_stock }}");
+        if let Some(status) = contract.expected_response_status {
+            let _ = writeln!(src, "    assert out.status == {status}i64");
+        }
+        if r.is_retry {
+            let _ = writeln!(
+                src,
+                "    if {} >= 0i64 {{ assert out.receipt_stock == {} }}",
+                r.slot_var, r.slot_var
+            );
+        } else {
+            let _ = writeln!(
+                src,
+                "    if {} < 0i64 {{ {} = out.receipt_stock }}",
+                r.slot_var, r.slot_var
+            );
+        }
         let _ = writeln!(src, "    stock = out.stock");
         let _ = writeln!(src, "    reserved = out.reserved");
         let _ = writeln!(src, "    ledger = out.ledger_cents");
@@ -1846,12 +2136,21 @@ pub fn emit_offline_regression_test(
         }
     }
     for (path, &want) in &contract.expected_i64 {
-        if path.ends_with(".stock") {
-            let _ = writeln!(src, "    assert stock == {want}i64");
-        } else if path.ends_with(".reserved") {
-            let _ = writeln!(src, "    assert reserved == {want}i64");
-        } else if path.ends_with(".cents") {
-            let _ = writeln!(src, "    assert ledger == {want}i64");
+        match path.as_str() {
+            "inventory.101.stock" => {
+                let _ = writeln!(src, "    assert stock == {want}i64");
+            }
+            "inventory.101.reserved" => {
+                let _ = writeln!(src, "    assert reserved == {want}i64");
+            }
+            "ledger.main.cents" => {
+                let _ = writeln!(src, "    assert ledger == {want}i64");
+            }
+            other => {
+                return Err(format!(
+                    "cannot emit offline service assertion for unknown primary-key path `{other}`"
+                ));
+            }
         }
     }
     if let Some(&want_r) = contract.expected_row_counts.get("receipts") {
@@ -1860,7 +2159,7 @@ pub fn emit_offline_regression_test(
     if contract.check_validation_probe {
         let _ = writeln!(
             src,
-            "    let bad = {handler_fn}(stock, reserved, ledger, receipts, 9999i64, 1500i64, 0i64, first_stock)"
+            "    let bad = {handler_fn}(stock, reserved, ledger, receipts, 9999i64, 1500i64, 0i64, -1i64)"
         );
         let _ = writeln!(src, "    assert bad.status >= 400i64");
     }
@@ -1870,15 +2169,16 @@ pub fn emit_offline_regression_test(
     for line in src.lines() {
         let _ = writeln!(diff, "+{line}");
     }
-    (src, diff)
+    Ok((src, diff))
 }
 
-fn find_i64_in_prestate(tables: &[TablePrestate], table: &str, col: &str) -> Option<i64> {
+fn find_i64_in_prestate(tables: &[TablePrestate], table: &str, pk: &str, col: &str) -> Option<i64> {
     tables
         .iter()
         .find(|t| t.table == table)?
         .rows
-        .first()?
+        .iter()
+        .find(|r| r.pk == pk)?
         .cols
         .get(col)?
         .as_i64()

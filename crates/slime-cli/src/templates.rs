@@ -64,7 +64,7 @@ impl ProjectTemplate {
                          max_bytes = 1048576\n\
                          max_retained = 16\n\n\
                          [redaction]\n\
-                         allow_fields = [\"request_id\", \"method\", \"path\", \"sku\", \"qty\", \"unit_cents\", \"is_retry\", \"stock\", \"reserved\", \"ledger_cents\"]\n\
+                         allow_fields = [\"request_id\", \"order_key\", \"method\", \"path\", \"sku\", \"qty\", \"unit_cents\", \"is_retry\", \"stock\", \"reserved\", \"ledger_cents\"]\n\
                          deny_fields = [\"authorization\", \"cookie\", \"set-cookie\", \"password\", \"token\", \"secret\", \"x-api-key\", \"card_number\", \"cvv\", \"pan\"]\n"
                     ),
                 ),

@@ -2,7 +2,7 @@
 //! tamper/write-scope enforcement, and offline test emission shared identically
 //! by both the CLI and MCP server.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -13,9 +13,9 @@ use slime_pkg::{compile_package_with_sources, sha256, CompilePkgOptions, TargetK
 use slime_replay::mini_json::Json;
 use slime_replay::policy::{RecordMode, RecordPolicy};
 use slime_replay::request_proof::{
-    emit_offline_regression_test, judge_request_proof, minimize_request_archive, rewind_archive,
-    CandidateRun, DiagnosisReport, MemDb, OfflineReplayCaps, ProofContract, RecordedRead,
-    RequestExecution, EXIT_FAIL, EXIT_INCONCLUSIVE,
+    emit_offline_regression_test, judge_request_proof, preserve_contract_causal_requests,
+    rewind_archive, CandidateRun, DiagnosisReport, MemDb, OfflineReplayCaps, ProofContract,
+    RecordedRead, RequestExecution, EXIT_FAIL, EXIT_INCONCLUSIVE,
 };
 use slime_replay::request_run::{
     DbCell, RequestArchive, RequestHeader, RequestRecorder, StagedWrite,
@@ -89,26 +89,88 @@ fn verify_readonly(before: &BTreeMap<String, String>) -> Result<(), String> {
     Ok(())
 }
 
-fn check_emit_path_allowed(emit_path: &str, protected: &BTreeMap<String, String>) -> Result<(), String> {
-    let target = PathBuf::from(emit_path);
-    let target_canon = if target.exists() {
-        fs::canonicalize(&target).unwrap_or(target.clone())
+fn canonical_path_string(p: &str) -> String {
+    let target = PathBuf::from(p);
+    let canon = if target.exists() {
+        fs::canonicalize(&target).unwrap_or(target)
     } else if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::canonicalize(parent)
             .unwrap_or_else(|_| parent.to_path_buf())
             .join(target.file_name().unwrap_or_default())
     } else {
-        std::env::current_dir()
-            .unwrap_or_default()
-            .join(target)
+        std::env::current_dir().unwrap_or_default().join(target)
     };
-    let s = target_canon.display().to_string();
-    if protected.contains_key(&s) {
+    canon.display().to_string()
+}
+
+fn check_emit_path_allowed(
+    emit_path: &str,
+    protected: &BTreeMap<String, String>,
+    protected_extra: &[String],
+) -> Result<(), String> {
+    let s = canonical_path_string(emit_path);
+    if protected.contains_key(&s) || protected_extra.iter().any(|p| p == &s) {
         return Err(format!(
             "E_REFUSED_CONTRACT_MUTATION: refusing to emit test over protected read-only file `{emit_path}`"
         ));
     }
     Ok(())
+}
+
+fn is_service_abi(mir: &MirModule, handler_name: &str) -> bool {
+    let Some(func) = mir.func_by_name(handler_name) else {
+        return false;
+    };
+    if func.param_count != 8 {
+        return false;
+    }
+    matches!(
+        &func.ret_ty,
+        slime_mir::Type::Struct(id)
+            if mir.structs.get(id.index()).is_some_and(|s| s.name == "ServiceOutcome")
+    )
+}
+
+fn unknown_schema_report(command: &str, archive_path: &str, detail: String) -> DiagnosisReport {
+    DiagnosisReport {
+        schema_version: if command == "rewind" { 1 } else { 3 },
+        command: command.into(),
+        verdict: "inconclusive".into(),
+        error_code: "E_INCONCLUSIVE_UNKNOWN_SCHEMA".into(),
+        exit_code: EXIT_INCONCLUSIVE,
+        request_id: None,
+        span: None,
+        callers: Vec::new(),
+        first_wrong_effect: None,
+        expected: None,
+        actual: None,
+        ownership: Json::obj([
+            ("opened", Json::Uint(0)),
+            ("closed", Json::Uint(0)),
+            ("leaked", Json::Arr(Vec::new())),
+            ("violations", Json::Arr(Vec::new())),
+            ("complete", Json::Bool(false)),
+        ]),
+        missing_evidence: vec![format!("unknown_schema:{detail}")],
+        confidence_scope: Json::obj([("live_io", Json::Bool(false))]),
+        next_command: format!("slime prove {archive_path} --candidate <pkg> --expect <order.contract> --json"),
+        detail,
+        diff_preview: None,
+        emitted_test: None,
+        extra_fields: BTreeMap::new(),
+    }
+}
+
+fn empty_candidate_gap(gap_kind: &str, detail: String, live_io_attempted: bool) -> CandidateRun {
+    CandidateRun {
+        requests_executed: Vec::new(),
+        opened_handles: Vec::new(),
+        closed_handles: Vec::new(),
+        ownership_violations: Vec::new(),
+        inconclusive_gap: Some((gap_kind.to_owned(), detail)),
+        live_io_attempted,
+        validation_probe_rejected: None,
+    }
 }
 
 /// Execute a compiled Slime handler offline against reconstructed `MemDb` + recorded inputs.
@@ -125,56 +187,28 @@ fn execute_candidate_offline(
     } else if mir.func_by_name("handle_request").is_some() {
         "handle_request"
     } else {
-        return CandidateRun {
-            requests_executed: Vec::new(),
-            opened_handles: Vec::new(),
-            closed_handles: Vec::new(),
-            inconclusive_gap: Some((
-                "missing_input".to_owned(),
-                format!("candidate missing handler function `{}`", archive.header.handler_fn),
-            )),
-            live_io_attempted: false,
-            validation_probe_rejected: None,
-        };
+        return empty_candidate_gap(
+            "missing_input",
+            format!("candidate missing handler function `{}`", archive.header.handler_fn),
+            false,
+        );
     };
 
     let Some(func) = mir.func_by_name(handler_name) else {
-        return CandidateRun {
-            requests_executed: Vec::new(),
-            opened_handles: Vec::new(),
-            closed_handles: Vec::new(),
-            inconclusive_gap: Some(("missing_input".into(), "handler function missing".into())),
-            live_io_attempted: false,
-            validation_probe_rejected: None,
-        };
+        return empty_candidate_gap("missing_input", "handler function missing".into(), false);
     };
     if func.param_count != 8 {
         // Unsupported ABI signature for automatic request replay; never fabricate answers.
-        return CandidateRun {
-            requests_executed: Vec::new(),
-            opened_handles: Vec::new(),
-            closed_handles: Vec::new(),
-            inconclusive_gap: Some((
-                "unsupported_effect".to_owned(),
-                format!("handler `{handler_name}` takes {} args (expected 8-arg offline service ABI)", func.param_count),
-            )),
-            live_io_attempted: false,
-            validation_probe_rejected: None,
-        };
+        return empty_candidate_gap(
+            "unsupported_effect",
+            format!("handler `{handler_name}` takes {} args (expected 8-arg offline service ABI)", func.param_count),
+            false,
+        );
     }
 
     let prestate = match archive.prestate_tables() {
         Ok(p) => p,
-        Err(e) => {
-            return CandidateRun {
-                requests_executed: Vec::new(),
-                opened_handles: Vec::new(),
-                closed_handles: Vec::new(),
-                inconclusive_gap: Some(("missing_input".into(), e)),
-                live_io_attempted: false,
-                validation_probe_rejected: None,
-            };
-        }
+        Err(e) => return empty_candidate_gap("missing_input", e, false),
     };
 
     // Reconstruct ONLY starting prestate values (NEVER future committed writes or expected responses!).
@@ -215,7 +249,14 @@ fn execute_candidate_offline(
     let mut requests_executed = Vec::new();
     let mut opened_handles = Vec::new();
     let mut closed_handles = Vec::new();
+    let mut ownership_violations = Vec::new();
     let mut next_slot = 1u32;
+    let redacted_header_set: Vec<String> = archive
+        .header
+        .redacted_fields
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
 
     // Collect sanitized RequestStart inputs in admitted order.
     for ev in &archive.events {
@@ -228,6 +269,7 @@ fn execute_candidate_offline(
                 requests_executed,
                 opened_handles,
                 closed_handles,
+                ownership_violations,
                 inconclusive_gap: Some((
                     "missing_input".into(),
                     format!("request `{}` missing sanitized body", ev.request_id),
@@ -245,6 +287,7 @@ fn execute_candidate_offline(
                     requests_executed,
                     opened_handles,
                     closed_handles,
+                    ownership_violations,
                     inconclusive_gap: Some((
                         "redaction_gap".into(),
                         format!("redacted field `qty` required by request `{}`", ev.request_id),
@@ -253,14 +296,51 @@ fn execute_candidate_offline(
                     validation_probe_rejected: None,
                 };
             }
-            Some(v) => v.as_i64().unwrap_or(0),
-            None => {
+            Some(Json::Int(n)) => *n,
+            Some(Json::Uint(n)) => match i64::try_from(*n) {
+                Ok(v) => v,
+                Err(_) => {
+                    return CandidateRun {
+                        requests_executed,
+                        opened_handles,
+                        closed_handles,
+                        ownership_violations,
+                        inconclusive_gap: Some((
+                            "missing_input".into(),
+                            format!("request `{}` `qty` overflows i64", ev.request_id),
+                        )),
+                        live_io_attempted: false,
+                        validation_probe_rejected: None,
+                    };
+                }
+            },
+            Some(_) => {
                 return CandidateRun {
                     requests_executed,
                     opened_handles,
                     closed_handles,
+                    ownership_violations,
                     inconclusive_gap: Some((
                         "missing_input".into(),
+                        format!("request `{}` has invalid non-integer `qty`", ev.request_id),
+                    )),
+                    live_io_attempted: false,
+                    validation_probe_rejected: None,
+                };
+            }
+            None => {
+                let kind = if redacted_header_set.iter().any(|f| f == "qty") {
+                    "redaction_gap"
+                } else {
+                    "missing_input"
+                };
+                return CandidateRun {
+                    requests_executed,
+                    opened_handles,
+                    closed_handles,
+                    ownership_violations,
+                    inconclusive_gap: Some((
+                        kind.into(),
                         format!("request `{}` missing `qty`", ev.request_id),
                     )),
                     live_io_attempted: false,
@@ -274,6 +354,7 @@ fn execute_candidate_offline(
                     requests_executed,
                     opened_handles,
                     closed_handles,
+                    ownership_violations,
                     inconclusive_gap: Some((
                         "redaction_gap".into(),
                         format!("redacted field `unit_cents` required by request `{}`", ev.request_id),
@@ -282,15 +363,152 @@ fn execute_candidate_offline(
                     validation_probe_rejected: None,
                 };
             }
-            Some(v) => v.as_i64().unwrap_or(0),
+            Some(Json::Int(n)) => *n,
+            Some(Json::Uint(n)) => match i64::try_from(*n) {
+                Ok(v) => v,
+                Err(_) => {
+                    return CandidateRun {
+                        requests_executed,
+                        opened_handles,
+                        closed_handles,
+                        ownership_violations,
+                        inconclusive_gap: Some((
+                            "missing_input".into(),
+                            format!("request `{}` `unit_cents` overflows i64", ev.request_id),
+                        )),
+                        live_io_attempted: false,
+                        validation_probe_rejected: None,
+                    };
+                }
+            },
+            Some(_) => {
+                return CandidateRun {
+                    requests_executed,
+                    opened_handles,
+                    closed_handles,
+                    ownership_violations,
+                    inconclusive_gap: Some((
+                        "missing_input".into(),
+                        format!("request `{}` has invalid non-integer `unit_cents`", ev.request_id),
+                    )),
+                    live_io_attempted: false,
+                    validation_probe_rejected: None,
+                };
+            }
+            None => {
+                let kind = if redacted_header_set.iter().any(|f| f == "unit_cents") {
+                    "redaction_gap"
+                } else {
+                    "missing_input"
+                };
+                return CandidateRun {
+                    requests_executed,
+                    opened_handles,
+                    closed_handles,
+                    ownership_violations,
+                    inconclusive_gap: Some((
+                        kind.into(),
+                        format!("request `{}` missing `unit_cents`", ev.request_id),
+                    )),
+                    live_io_attempted: false,
+                    validation_probe_rejected: None,
+                };
+            }
+        };
+        let is_retry = match body_obj.get("is_retry") {
+            Some(Json::Str(s)) if s == "<REDACTED>" => {
+                return CandidateRun {
+                    requests_executed,
+                    opened_handles,
+                    closed_handles,
+                    ownership_violations,
+                    inconclusive_gap: Some((
+                        "redaction_gap".into(),
+                        format!("redacted field `is_retry` required by request `{}`", ev.request_id),
+                    )),
+                    live_io_attempted: false,
+                    validation_probe_rejected: None,
+                };
+            }
+            Some(Json::Bool(b)) => i64::from(*b),
+            Some(Json::Int(0)) => 0,
+            Some(Json::Int(1)) => 1,
+            Some(_) => {
+                return CandidateRun {
+                    requests_executed,
+                    opened_handles,
+                    closed_handles,
+                    ownership_violations,
+                    inconclusive_gap: Some((
+                        "missing_input".into(),
+                        format!("request `{}` has invalid non-boolean `is_retry`", ev.request_id),
+                    )),
+                    live_io_attempted: false,
+                    validation_probe_rejected: None,
+                };
+            }
+            None if redacted_header_set.iter().any(|f| f == "is_retry") => {
+                return CandidateRun {
+                    requests_executed,
+                    opened_handles,
+                    closed_handles,
+                    ownership_violations,
+                    inconclusive_gap: Some((
+                        "redaction_gap".into(),
+                        format!("redacted field `is_retry` required by request `{}`", ev.request_id),
+                    )),
+                    live_io_attempted: false,
+                    validation_probe_rejected: None,
+                };
+            }
             None => 0,
         };
-        let is_retry = i64::from(body_obj.get("is_retry").and_then(Json::as_bool).unwrap_or(false));
-        let order_key = body_obj
-            .get("order_key")
-            .and_then(Json::as_str)
-            .unwrap_or(&ev.request_id)
-            .to_owned();
+        let order_key = match body_obj.get("order_key") {
+            Some(Json::Str(s)) if s == "<REDACTED>" => {
+                return CandidateRun {
+                    requests_executed,
+                    opened_handles,
+                    closed_handles,
+                    ownership_violations,
+                    inconclusive_gap: Some((
+                        "redaction_gap".into(),
+                        format!("redacted field `order_key` required by request `{}`", ev.request_id),
+                    )),
+                    live_io_attempted: false,
+                    validation_probe_rejected: None,
+                };
+            }
+            Some(Json::Str(s)) => s.clone(),
+            Some(_) => {
+                return CandidateRun {
+                    requests_executed,
+                    opened_handles,
+                    closed_handles,
+                    ownership_violations,
+                    inconclusive_gap: Some((
+                        "missing_input".into(),
+                        format!("request `{}` has invalid `order_key`", ev.request_id),
+                    )),
+                    live_io_attempted: false,
+                    validation_probe_rejected: None,
+                };
+            }
+            None if redacted_header_set.iter().any(|f| f == "order_key") => {
+                return CandidateRun {
+                    requests_executed,
+                    opened_handles,
+                    closed_handles,
+                    ownership_violations,
+                    inconclusive_gap: Some((
+                        "redaction_gap".into(),
+                        format!("redacted field `order_key` required by request `{}`", ev.request_id),
+                    )),
+                    live_io_attempted: false,
+                    validation_probe_rejected: None,
+                };
+            }
+            None => ev.request_id.clone(),
+        };
         let saved_first = first_receipt_stock.get(&order_key).copied().unwrap_or(-1);
 
         let args = vec![
@@ -311,6 +529,7 @@ fn execute_candidate_offline(
                 requests_executed,
                 opened_handles,
                 closed_handles,
+                ownership_violations,
                 inconclusive_gap: Some(gap),
                 live_io_attempted: caps.live_io_attempts > 0,
                 validation_probe_rejected: None,
@@ -327,6 +546,7 @@ fn execute_candidate_offline(
                     requests_executed,
                     opened_handles,
                     closed_handles,
+                    ownership_violations,
                     inconclusive_gap: Some(("unsupported_effect".into(), message)),
                     live_io_attempted: true,
                     validation_probe_rejected: None,
@@ -337,6 +557,7 @@ fn execute_candidate_offline(
                     requests_executed,
                     opened_handles,
                     closed_handles,
+                    ownership_violations,
                     inconclusive_gap: Some(("missing_input".into(), format!("VM error: {e}"))),
                     live_io_attempted: false,
                     validation_probe_rejected: None,
@@ -349,6 +570,7 @@ fn execute_candidate_offline(
                 requests_executed,
                 opened_handles,
                 closed_handles,
+                ownership_violations,
                 inconclusive_gap: Some((
                     "unsupported_effect".into(),
                     format!("handler `{handler_name}` did not return ServiceOutcome struct"),
@@ -364,7 +586,14 @@ fn execute_candidate_offline(
             continue;
         }
 
-        // Track logical handle open/close counts emitted by the candidate.
+        // Track logical handle open/close counts strictly (catch negative counts, leaks,
+        // double-close, and close-without-open!).
+        if fields.handles_opened < 0 || fields.handles_closed < 0 {
+            ownership_violations.push(format!(
+                "negative_handle_count:{}:opened={}:closed={}",
+                ev.request_id, fields.handles_opened, fields.handles_closed
+            ));
+        }
         let mut req_handles = Vec::new();
         for _ in 0..fields.handles_opened.max(0) {
             if let Some(h) = LogicalHandle::new(1, next_slot) {
@@ -376,6 +605,11 @@ fn execute_candidate_offline(
         for i in 0..fields.handles_closed.max(0) as usize {
             if let Some(&h) = req_handles.get(i) {
                 closed_handles.push(h);
+            } else {
+                ownership_violations.push(format!(
+                    "close_without_open_or_double_close:{}:opened={}:closed={}",
+                    ev.request_id, fields.handles_opened, fields.handles_closed
+                ));
             }
         }
 
@@ -489,6 +723,7 @@ fn execute_candidate_offline(
         requests_executed,
         opened_handles,
         closed_handles,
+        ownership_violations,
         inconclusive_gap: None,
         live_io_attempted: false,
         validation_probe_rejected,
@@ -552,6 +787,12 @@ pub(crate) fn record_service_run_if_enabled(
     }
     if mode == RecordMode::Failed && !failed {
         return Ok(None);
+    }
+    if !is_service_abi(mir, handler_name) {
+        return Err(format!(
+            "E_INCONCLUSIVE_UNSUPPORTED_EFFECT: `--record {}` requires the 8-arg `ServiceOutcome` handler ABI (target `{handler_name}` does not implement it); use `--save-run <path>` for SLMRUN01 VM traces",
+            mode.as_str()
+        ));
     }
     let mut policy = match policy_path {
         Some(p) => {
@@ -650,8 +891,8 @@ pub(crate) fn record_service_run_if_enabled(
         prestate,
     );
 
-    // Run canonical sample order sequence through compiled handler if 8-arg service ABI is present.
-    if mir.func_by_name(handler_name).is_some_and(|f| f.param_count == 8) {
+    // Run canonical sample order sequence through the verified 8-arg `ServiceOutcome` handler.
+    {
         let mut stock = 10i64;
         let mut reserved = 0i64;
         let mut ledger = 0i64;
@@ -769,6 +1010,8 @@ pub(crate) fn record_service_run_if_enabled(
                             .to_json(),
                         );
                     }
+                    let committed = out.status < 400;
+                    let tx_outcome = if committed { "committed" } else { "rolled_back" };
                     rec.push_event(
                         RunEventKind::TxCommitIntent,
                         0,
@@ -777,7 +1020,7 @@ pub(crate) fn record_service_run_if_enabled(
                         Some(2_000_500_000 + idx as u64 * 1_000_000),
                         None,
                         vec!["main".into(), handler_name.into()],
-                        Json::obj([("writes", Json::Arr(writes))]),
+                        Json::obj([("writes", Json::Arr(if committed { writes } else { Vec::new() }))]),
                     );
                     rec.push_event(
                         RunEventKind::TxOutcome,
@@ -787,7 +1030,7 @@ pub(crate) fn record_service_run_if_enabled(
                         Some(2_000_800_000 + idx as u64 * 1_000_000),
                         None,
                         vec!["main".into(), handler_name.into()],
-                        Json::obj([("outcome", Json::s("committed"))]),
+                        Json::obj([("outcome", Json::s(tx_outcome))]),
                     );
                     rec.push_event(
                         RunEventKind::ResponseSent,
@@ -820,10 +1063,12 @@ pub(crate) fn record_service_run_if_enabled(
                             Json::obj([("handle_kind", Json::s("DbTx"))]),
                         );
                     }
-                    stock = out.stock;
-                    reserved = out.reserved;
-                    ledger = out.ledger_cents;
-                    receipts += out.receipts_added;
+                    if committed {
+                        stock = out.stock;
+                        reserved = out.reserved;
+                        ledger = out.ledger_cents;
+                        receipts += out.receipts_added;
+                    }
                 }
             }
         }
@@ -906,7 +1151,17 @@ pub(crate) fn rewind_render(
             if json { report.to_json_string() } else { report.render_human() },
         ));
     }
-    let archive = RequestArchive::decode(&bytes)?;
+    let archive = match RequestArchive::decode(&bytes) {
+        Ok(a) => a,
+        Err(e) if e.contains("format_version") || e.contains("schema") => {
+            let r = unknown_schema_report("rewind", path, e);
+            return Ok((
+                r.exit_code,
+                if json { r.to_json_string() } else { r.render_human() },
+            ));
+        }
+        Err(e) => return Err(e),
+    };
     let report = rewind_archive(&archive, path, request, at, step_back);
     Ok((
         report.exit_code,
@@ -929,49 +1184,66 @@ pub(crate) fn prove_v007_render(
 ) -> Result<(i32, String), String> {
     let bytes = fs::read(archive_path)
         .map_err(|e| format!("failed to read `{archive_path}`: {e}"))?;
-    let archive = RequestArchive::decode(&bytes)?;
+    let archive = match RequestArchive::decode(&bytes) {
+        Ok(a) => a,
+        Err(e) if e.contains("format_version") || e.contains("schema") => {
+            let r = unknown_schema_report("prove", archive_path, e);
+            return Ok((
+                r.exit_code,
+                if json { r.to_json_string() } else { r.render_human() },
+            ));
+        }
+        Err(e) => return Err(e),
+    };
 
-    // Snapshot all read-only evidence files BEFORE running candidate checks.
+    // Snapshot all read-only evidence files BEFORE loading contract or running candidate checks.
     let mut protected_inputs = vec![archive_path];
     if let Some(exp) = expect_opt {
         if Path::new(exp).is_file() {
             protected_inputs.push(exp);
         }
     }
-    let ro_before = snapshot_readonly(&protected_inputs)?;
+    let mut ro_before = snapshot_readonly(&protected_inputs)?;
 
-    if let Some(emit_p) = emit_test_opt {
-        if let Err(msg) = check_emit_path_allowed(emit_p, &ro_before) {
-            let mut r = DiagnosisReport {
-                schema_version: 3,
-                command: "prove".into(),
-                verdict: "fail".into(),
-                error_code: "E_REFUSED_CONTRACT_MUTATION".into(),
-                exit_code: EXIT_FAIL,
-                request_id: None,
-                span: None,
-                callers: Vec::new(),
-                first_wrong_effect: None,
-                expected: None,
-                actual: None,
-                ownership: Json::obj([("opened", Json::Uint(0)), ("closed", Json::Uint(0)), ("leaked", Json::Arr(Vec::new())), ("complete", Json::Bool(false))]),
-                missing_evidence: Vec::new(),
-                confidence_scope: Json::obj([("live_io", Json::Bool(false))]),
-                next_command: format!("slime prove {archive_path} --candidate {candidate_path} --json"),
-                detail: msg,
-                diff_preview: None,
-                emitted_test: None,
-                extra_fields: BTreeMap::new(),
-            };
-            r.extra_fields.insert("refused".into(), Json::Bool(true));
-            return Ok((
-                r.exit_code,
-                if json { r.to_json_string() } else { r.render_human() },
-            ));
-        }
+    // Reject `--emit-test` when no independent contract is supplied (never silently skip).
+    if emit_test_opt.is_some() && expect_opt.is_none() {
+        let r = DiagnosisReport {
+            schema_version: 3,
+            command: "prove".into(),
+            verdict: "inconclusive".into(),
+            error_code: "E_INCONCLUSIVE_MISSING_INPUT".into(),
+            exit_code: EXIT_INCONCLUSIVE,
+            request_id: None,
+            span: None,
+            callers: Vec::new(),
+            first_wrong_effect: None,
+            expected: None,
+            actual: None,
+            ownership: Json::obj([
+                ("opened", Json::Uint(0)),
+                ("closed", Json::Uint(0)),
+                ("leaked", Json::Arr(Vec::new())),
+                ("violations", Json::Arr(Vec::new())),
+                ("complete", Json::Bool(false)),
+            ]),
+            missing_evidence: vec!["missing_expected_contract_for_emit_test".into()],
+            confidence_scope: Json::obj([("live_io", Json::Bool(false))]),
+            next_command: format!(
+                "slime prove {archive_path} --candidate {candidate_path} --expect <order.contract> --emit-test <path> --json"
+            ),
+            detail: "`--emit-test` requires `--expect <contract>` so generated assertions are anchored to an independent contract".into(),
+            diff_preview: None,
+            emitted_test: None,
+            extra_fields: BTreeMap::new(),
+        };
+        return Ok((
+            r.exit_code,
+            if json { r.to_json_string() } else { r.render_human() },
+        ));
     }
 
-    // Load optional independent contract (`.contract` TOML).
+    // Load optional independent contract (`.contract` TOML) before checking protected emit paths
+    // so `contract.readonly_digests` fixtures are also protected against overwrite/tampering!
     let contract = match expect_opt {
         Some(p) if Path::new(p).is_file() => {
             let txt = fs::read_to_string(p)
@@ -992,7 +1264,7 @@ pub(crate) fn prove_v007_render(
                 first_wrong_effect: None,
                 expected: Some(Json::s(raw)),
                 actual: None,
-                ownership: Json::obj([("opened", Json::Uint(0)), ("closed", Json::Uint(0)), ("leaked", Json::Arr(Vec::new())), ("complete", Json::Bool(false))]),
+                ownership: Json::obj([("opened", Json::Uint(0)), ("closed", Json::Uint(0)), ("leaked", Json::Arr(Vec::new())), ("violations", Json::Arr(Vec::new())), ("complete", Json::Bool(false))]),
                 missing_evidence: vec![format!("contract_file_not_found:{raw}")],
                 confidence_scope: Json::obj([("live_io", Json::Bool(false))]),
                 next_command: format!("slime prove {archive_path} --candidate {candidate_path} --expect <order.contract> --json"),
@@ -1008,6 +1280,48 @@ pub(crate) fn prove_v007_render(
         }
         None => None,
     };
+
+    let mut protected_extra = Vec::new();
+    if let Some(c) = &contract {
+        for p in c.readonly_digests.keys() {
+            let canon = canonical_path_string(p);
+            if Path::new(&canon).is_file() {
+                ro_before.insert(canon.clone(), file_sha256_hex(Path::new(&canon))?);
+            }
+            protected_extra.push(canon);
+        }
+    }
+
+    if let Some(emit_p) = emit_test_opt {
+        if let Err(msg) = check_emit_path_allowed(emit_p, &ro_before, &protected_extra) {
+            let mut r = DiagnosisReport {
+                schema_version: 3,
+                command: "prove".into(),
+                verdict: "fail".into(),
+                error_code: "E_REFUSED_CONTRACT_MUTATION".into(),
+                exit_code: EXIT_FAIL,
+                request_id: None,
+                span: None,
+                callers: Vec::new(),
+                first_wrong_effect: None,
+                expected: None,
+                actual: None,
+                ownership: Json::obj([("opened", Json::Uint(0)), ("closed", Json::Uint(0)), ("leaked", Json::Arr(Vec::new())), ("violations", Json::Arr(Vec::new())), ("complete", Json::Bool(false))]),
+                missing_evidence: Vec::new(),
+                confidence_scope: Json::obj([("live_io", Json::Bool(false))]),
+                next_command: format!("slime prove {archive_path} --candidate {candidate_path} --json"),
+                detail: msg,
+                diff_preview: None,
+                emitted_test: None,
+                extra_fields: BTreeMap::new(),
+            };
+            r.extra_fields.insert("refused".into(), Json::Bool(true));
+            return Ok((
+                r.exit_code,
+                if json { r.to_json_string() } else { r.render_human() },
+            ));
+        }
+    }
 
     // Verify any read-only fixture digests declared inside the contract.
     if let Some(c) = &contract {
@@ -1084,42 +1398,36 @@ pub(crate) fn prove_v007_render(
     // Verify zero tampering of read-only inputs AFTER execution.
     verify_readonly(&ro_before)?;
 
-    // Optional history minimization + deterministic offline regression test emission.
+    // Optional causal-dependency-preserving regression test emission (never emit on `inconclusive`).
     if let (Some(emit_p), Some(c)) = (emit_test_opt, contract.as_ref()) {
-        let minimized = minimize_request_archive(&archive, |trial| {
-            let mut req_ids = BTreeSet::new();
-            for ev in &trial.events {
-                if ev.kind == RunEventKind::RequestStart {
-                    req_ids.insert(ev.request_id.clone());
+        if report.verdict != "inconclusive" {
+            let minimized = preserve_contract_causal_requests(&archive, c);
+            let handler_name = if cand_mir.func_by_name(&archive.header.handler_fn).is_some() {
+                archive.header.handler_fn.as_str()
+            } else {
+                "handle_request"
+            };
+            let test_name = Path::new(emit_p)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("repro_regression");
+            match emit_offline_regression_test(test_name, handler_name, &minimized, c, emit_p) {
+                Ok((test_src, diff)) => {
+                    let dest = Path::new(emit_p);
+                    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+                        fs::create_dir_all(parent)
+                            .map_err(|e| format!("failed to create `{}`: {e}", parent.display()))?;
+                    }
+                    fs::write(dest, test_src.as_bytes())
+                        .map_err(|e| format!("failed to write emitted test `{emit_p}`: {e}"))?;
+                    report.diff_preview = Some(diff);
+                    report.emitted_test = Some(emit_p.to_owned());
+                }
+                Err(e) => {
+                    report.missing_evidence.push(format!("emit_test_skipped:{e}"));
                 }
             }
-            if req_ids.is_empty() {
-                return None;
-            }
-            let r = execute_candidate_offline(&cand_mir, trial, Some(c));
-            let j = judge_request_proof(trial, archive_path, &r, Some(c));
-            Some(j.error_code)
-        });
-        let handler_name = if cand_mir.func_by_name(&archive.header.handler_fn).is_some() {
-            archive.header.handler_fn.as_str()
-        } else {
-            "handle_request"
-        };
-        let test_name = Path::new(emit_p)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("repro_regression");
-        let (test_src, diff) =
-            emit_offline_regression_test(test_name, handler_name, &minimized, c, emit_p);
-        let dest = Path::new(emit_p);
-        if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create `{}`: {e}", parent.display()))?;
         }
-        fs::write(dest, test_src.as_bytes())
-            .map_err(|e| format!("failed to write emitted test `{emit_p}`: {e}"))?;
-        report.diff_preview = Some(diff);
-        report.emitted_test = Some(emit_p.to_owned());
     }
 
     Ok((

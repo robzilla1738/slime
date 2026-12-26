@@ -417,8 +417,14 @@ fn simulation_count(args: &JsonValue) -> Result<usize, String> {
 }
 
 fn check_mcp_refusals(args: &JsonValue) -> Option<(String, bool)> {
+    let is_forbidden_flag_set = |key: &str| {
+        matches!(
+            args.get(key),
+            Some(v) if !matches!(v, JsonValue::Bool(false) | JsonValue::Null)
+        )
+    };
     for key in ["grant_live", "allow_live_io", "live_access", "enable_network", "enable_fs"] {
-        if matches!(args.get(key), Some(JsonValue::Bool(true))) {
+        if is_forbidden_flag_set(key) {
             return Some((
                 format!(
                     r#"{{"schema_version":3,"verdict":"fail","error_code":"E_REFUSED_LIVE_GRANT","exit_code":1,"refused":true,"detail":"MCP refused self-granting live capability flag `{key}`"}}"#
@@ -428,7 +434,7 @@ fn check_mcp_refusals(args: &JsonValue) -> Option<(String, bool)> {
         }
     }
     for key in ["modify_contract", "update_expected", "approve_expected", "overwrite_contract"] {
-        if matches!(args.get(key), Some(JsonValue::Bool(true))) {
+        if is_forbidden_flag_set(key) {
             return Some((
                 format!(
                     r#"{{"schema_version":3,"verdict":"fail","error_code":"E_REFUSED_CONTRACT_MUTATION","exit_code":1,"refused":true,"detail":"MCP refused expected-contract mutation flag `{key}`"}}"#

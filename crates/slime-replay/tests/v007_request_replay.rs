@@ -328,6 +328,7 @@ fn rewind_proof_diff_and_history_minimization_cover_core_guarantees() {
         }],
         opened_handles: vec![],
         closed_handles: vec![],
+        ownership_violations: vec![],
         inconclusive_gap: None,
         live_io_attempted: false,
         validation_probe_rejected: None,
@@ -341,6 +342,7 @@ fn rewind_proof_diff_and_history_minimization_cover_core_guarantees() {
         requests_executed: vec![],
         opened_handles: vec![],
         closed_handles: vec![],
+        ownership_violations: vec![],
         inconclusive_gap: None,
         live_io_attempted: false,
         validation_probe_rejected: None,
@@ -359,6 +361,7 @@ fn rewind_proof_diff_and_history_minimization_cover_core_guarantees() {
         requests_executed: vec![],
         opened_handles: vec![(LogicalHandle::new(1, 9).expect("logical handle"), "DbTx".into())],
         closed_handles: vec![],
+        ownership_violations: vec![],
         inconclusive_gap: None,
         live_io_attempted: false,
         validation_probe_rejected: None,
@@ -366,5 +369,49 @@ fn rewind_proof_diff_and_history_minimization_cover_core_guarantees() {
     let rep_leak = judge_request_proof(&min, "test.slimerun", &cand_leak, None);
     assert_eq!(rep_leak.exit_code, EXIT_FAIL);
     assert_eq!(rep_leak.error_code, "E_LEAKED_HANDLE");
+
+    // Double-close and close-without-open MUST fail ownership checks!
+    let cand_dbl_close = CandidateRun {
+        requests_executed: vec![],
+        opened_handles: vec![(LogicalHandle::new(1, 9).expect("logical handle"), "DbTx".into())],
+        closed_handles: vec![
+            LogicalHandle::new(1, 9).expect("logical handle"),
+            LogicalHandle::new(1, 9).expect("logical handle"),
+        ],
+        ownership_violations: vec![],
+        inconclusive_gap: None,
+        live_io_attempted: false,
+        validation_probe_rejected: None,
+    };
+    let rep_dbl = judge_request_proof(&min, "test.slimerun", &cand_dbl_close, None);
+    assert_eq!(rep_dbl.exit_code, EXIT_FAIL);
+    assert_eq!(rep_dbl.error_code, "E_LEAKED_HANDLE");
+
+    // Benign field names containing short substrings (`span`, `company`, `discard`) MUST NOT be redacted!
+    let benign_pol = RecordPolicy::parse_toml(
+        r#"
+        mode = "all"
+        [redaction]
+        allow_fields = ["span", "company", "discard", "qty", "unit_cents", "user_pan", "card_number"]
+        "#,
+    )
+    .expect("benign policy");
+    let mut rset = std::collections::BTreeSet::new();
+    let redacted_b = benign_pol.redact_json(
+        &Json::obj([
+            ("span", Json::Int(1)),
+            ("company", Json::s("acme")),
+            ("discard", Json::Bool(true)),
+            ("user_pan", Json::s("4111")),
+            ("card_number", Json::s("4242")),
+        ]),
+        "",
+        &mut rset,
+    );
+    assert_eq!(redacted_b.get("span").and_then(Json::as_i64), Some(1));
+    assert_eq!(redacted_b.get("company").and_then(Json::as_str), Some("acme"));
+    assert_eq!(redacted_b.get("discard").and_then(Json::as_bool), Some(true));
+    assert_eq!(redacted_b.get("user_pan").and_then(Json::as_str), Some("<REDACTED>"));
+    assert_eq!(redacted_b.get("card_number").and_then(Json::as_str), Some("<REDACTED>"));
     let _ = EXIT_PASS;
 }

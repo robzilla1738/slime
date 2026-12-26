@@ -161,7 +161,9 @@ impl RecordPolicy {
         let leaf = lower.rsplit('.').next().unwrap_or(&lower);
         self.deny_fields.contains(&lower)
             || self.deny_fields.contains(leaf)
-            || MANDATORY_DENY.iter().any(|m| leaf == *m || lower.contains(m))
+            || MANDATORY_DENY
+                .iter()
+                .any(|m| matches_sensitive_token(&lower, m) || matches_sensitive_token(leaf, m))
     }
 
     /// Returns `true` if `field` must be redacted prior to persistence/export.
@@ -352,6 +354,39 @@ impl RecordPolicy {
             ),
         ])
     }
+}
+
+fn matches_sensitive_token(field: &str, needle: &str) -> bool {
+    if field == needle {
+        return true;
+    }
+    if needle.contains('_') || needle.contains('-') {
+        // Multi-word entries (e.g. `set-cookie`, `card_number`, `x-api-key`) match only on
+        // non-alphanumeric boundaries so benign substrings never false-positive.
+        let mut start = 0usize;
+        while let Some(rel) = field[start..].find(needle) {
+            let pos = start + rel;
+            let before_ok = pos == 0
+                || !field[..pos]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
+            let end = pos + needle.len();
+            let after_ok = end == field.len()
+                || !field[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
+            if before_ok && after_ok {
+                return true;
+            }
+            start = pos + 1;
+        }
+        return false;
+    }
+    field
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == needle)
 }
 
 fn looks_like_credential(val: &str) -> bool {
