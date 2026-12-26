@@ -1,6 +1,6 @@
 # Slime `v0.5.0` Handoff
 
-**Current `main`:** `8b99f97` (`24` workspace crates + standalone `crates/slime-wasm` · `22` embedded `std/` modules · `24` capability-sandboxed `packages/`).
+**Current `main`:** `v0.5.0` (`b531639` + docs sync · `24` workspace crates + standalone `crates/slime-wasm` · `22` embedded `std/` modules · `24` capability-sandboxed `packages/`).
 **Previous release reference:** [`v0.4.0`](https://github.com/robzilla1738/slime/releases/tag/v0.4.0) (`c5c4381`, full report [docs/v0.4-report.md](docs/v0.4-report.md), external gates [docs/v0.4-remaining.md](docs/v0.4-remaining.md)).
 
 - **[README.md](README.md)** — 60-second v0.5 front door, install, Checkout+`Sim` example, verbatim `slime prove` walkthrough, headline numbers, prior art.
@@ -29,18 +29,19 @@ cargo build --locked --release -p slime-cli
 | **Tooling & Stdlib** | `slime-db`, `slime-lsp`, `slime-stdlib` (`22` modules), `slime-pkg` (Ed25519 Trust Cards), `slime-cli` (`mcp`, `guide`, `fix`, `prove`, ...) |
 | **Browser Engine** | Standalone `crates/slime-wasm` (`Edition::V05` Playground + interactive Rewind & Prove) |
 
-## Verified State on `8b99f97`
+## Verified State (`v0.5.0`)
 
 | Gate | Result |
 | :--- | :--- |
 | Workspace + `slime-wasm` Clippy (`-D warnings`) | **PASS** (`0` warnings) |
-| Workspace Tests (`SLIME_ENFORCE_TIMING=0`) | **`745 passed, 0 failed, 9 ignored`** (`3d3347b`) + `t18_asin_acos_*` (`9f3da97`) + `t09_1m_json_roundtrip` (`8b99f97`) |
+| Workspace Tests (`SLIME_ENFORCE_TIMING=0`) | **`758 passed, 0 failed, 9 ignored`** (`b531639`, incl. `t11_t12_t13_t14_t20_t21_parity` `10/10`, `t23_pkg_trust`, `t09_1m_json_roundtrip`, `explain`) |
 | `slime-wasm` & Headless Chrome Playground | **`10/10`** unit tests, **`15/15`** `node_smoke.mjs`, **`verify_site.mjs`** `0` console/page/HTTP errors |
-| `order_policy.wasm` (`--lib --target web --release`) | **`766 B` raw / `459 B` gzip** (`sha256=4055cdd4513fd9e418d38f7517ff7821de387dfe2b0401ec551f543ec5243749`) |
+| `order_policy.wasm` (`--lib --target web --release`) | **`766 B` raw / `459 B` gzip** (`sha256=4055cdd4513fd9e418d38f7517ff7821de387dfe2b0401ec551f543ec5243749`, **`0 B` delta**) |
+| Standalone Offline Toolchain (`package_toolchain.sh --verify`) | **`slime-0.5.0-macos-arm64.tar.gz`** (`7.95 MiB < 15 MiB`, `slime 0.5.0`, `ISOLATED_VERIFY: PASS`) |
 | `T09` Round-Trips & DB Recheck | `1,000,000` wire + `1,000,000` native JSON (`2.76 s`); `1,000`-struct DB `p95=1.130 ms` |
-| `T10` / `T12b` / `T14b` / `T15b` | Fused iterators **`-3.7%`** insns; TCP echo **`0.974x`**; **`50k` C11 TSan** `0` races; `0 B` default `--release` recorder; `10M` JIT steps (`27.87 ms`), `200/200` provenance |
+| `T10` / `T12` / `T14` / `T15` | Fused iterators **`-3.7%`** insns; multi-capture borrowed-view `tasks`/`Lock.with` + slice/Vec `par for`; TCP echo **`0.974x`**; **`50k` C11 TSan** `0` races; `0 B` default `--release` recorder; `10M` JIT steps (`27.87 ms`), `200/200` provenance |
 | `T24b` / `T25b` Blind Evals (`gemini-helium-xhigh`) | `T24` post-pilot **`10/10` first try** (`0` leaks); `T25` `114/114` isolated (`H2` `grade_ms` `0.0558x`, Holm `p=2e-6`) |
-| Docs & Editor Hygiene | `check_docs_codeblocks.sh` **`ignore=0, legacy_spec_fragments=0`**, `validate_editor.mjs` **`46` regexes / `34/34` keywords** |
+| Docs & Editor Hygiene | `check_docs_codeblocks.sh` **`33/33` (`ignore=0, legacy_spec_fragments=0`)**, `validate_editor.mjs` **`46` regexes / `34/34` keywords** |
 
 ## Verification Commands
 
@@ -50,11 +51,12 @@ cargo clippy --manifest-path crates/slime-wasm/Cargo.toml --all-targets -- -D wa
 SLIME_ENFORCE_TIMING=0 cargo test --workspace --no-fail-fast -- --skip v02_asteroids_dual_target_release_and_rule_change
 cargo test --manifest-path crates/slime-wasm/Cargo.toml
 bash tools/check_docs_codeblocks.sh && node tools/validate_editor.mjs && bash tools/perf_gate.sh
-bash tools/build_playground.sh /tmp/slime-site && node crates/slime-wasm/tests/verify_site.mjs /tmp/slime-site
+bash tools/build_site.sh && node crates/slime-wasm/tests/verify_site.mjs dist/site
+bash tools/dist/package_toolchain.sh --verify
 bash apps/slime_shop/verify_prove.sh
 ```
 
-## Remaining In-Flight & External Gates
+## Remaining External & Hardware Gates
 
-- **In-flight `.slime` surface lane (`@frontend`):** `swarm/t11-t12-t13-t14-t20-t21-lang` (inferred private `uses`, `.slime` `tasks`/`spawn`/`par for`/`Chan`/`Lock`/`Atomic*`/`extern "c"`/`Secret<T>`/`embed`/`stored`, `FAsin`/`FAcos` `vectors.rs` wiring, and `50` concurrency negative tests).
+- **All `T01`–`T26` software tickets are merged on local `main`.**
 - **External/hardware gates:** Cross-OS v0.5 CI refresh (Linux/Windows/Chrome WASM 0-ULP SHA-256), multi-provider `T25` replication, discrete Vulkan/D3D12 GPUs, audible/PipeWire/Windows/DAW audio, 30-min Studio & WebAudio soaks, physical iOS/second Mac/power-loss tests, and external 5-human onboarding studies ([docs/v0.5-report.md](docs/v0.5-report.md) §6).
