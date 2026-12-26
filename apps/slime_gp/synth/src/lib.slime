@@ -63,7 +63,7 @@ pub struct Synth {
     soft_l: f32, soft_r: f32,
     pipe: [f32; 5120], pipe_at: u32,
     near: [f32; 16384], hall: [f32; 65536], hall_at: u32, wall_l: f32, wall_r: f32, near_l: f32, near_r: f32, damp: [f32; 4], deep: f32,
-    held: f32, cheer: f32, cheer_ph: [f32; 4],
+    held: f32, still_l: f32, still_r: f32, cheer: f32, cheer_ph: [f32; 4],
 }
 
 /// A sine; `p` counts turns.
@@ -375,9 +375,13 @@ fn master(mut s: Synth, mut out: [f32], n: u32) {
     let quick = 1.0 - (-dt * 900.0).exp()
     let slow = 1.0 - (-dt * 7.0).exp()
     let master = s.now[V_MASTER]
+    // What never moves is no sound: it would only click when the sound stops.
+    let rest = 1.0 - (-dt * 60.0).exp()
     for i in 0u32..n {
-        let l = out[i] * master
-        let r = out[n + i] * master
+        s.still_l += (out[i] - s.still_l) * rest
+        s.still_r += (out[n + i] - s.still_r) * rest
+        let l = (out[i] - s.still_l) * master
+        let r = (out[n + i] - s.still_r) * master
         let top = max(l.abs(), r.abs())
         s.held += (top - s.held) * (if top > s.held { quick } else { slow })
         let turn = if s.held > 0.62 { 0.62 / s.held } else { 1.0 }
@@ -566,7 +570,7 @@ fn blank_synth() -> Synth {
         rain_: 0.0, crowd: [z; 2], roar: 0.0, knock: 0.0, knock_ph: 0.0, knock_f: z, tick: 0.0, tick_ph: 0.0, pick: 0.0, pick_ph: 0.0, lamp: 0.0, lamp_ph: 0.0, go: 0.0, go_ph: 0.0, win: 0.0, win_n: 0.0,
         step: 0u32, left: 0.0, bar: 0u32, bass: 0.0, bass_e: 0.0, bass_f: z, bass_hz: 0.0, pad: [0.0; 8], pad_hz: [0.0; 4], pad_f: [z; 2], arp: 0.0, arp_e: 0.0, arp_hz: 0.0, arp_f: z, arp_side: 0.35,
         kick: 0.0, kick_ph: 0.0, hat: 0.0, clap: 0.0, clap_f: z, hat_was: 0.0, lead: 0.0, lead_e: 0.0, lead_hz: 0.0, lead_f: z, line_l: [0.0; 65536], line_r: [0.0; 65536], at: 0u32, soft_l: 0.0, soft_r: 0.0,
-        pipe: [0.0; 5120], pipe_at: 0u32, near: [0.0; 16384], hall: [0.0; 65536], hall_at: 0u32, wall_l: 900.0, wall_r: 900.0, near_l: 0.0, near_r: 0.0, damp: [0.0; 4], deep: 0.0, held: 0.0, cheer: 0.0, cheer_ph: [0.0; 4] }
+        pipe: [0.0; 5120], pipe_at: 0u32, near: [0.0; 16384], hall: [0.0; 65536], hall_at: 0u32, wall_l: 900.0, wall_r: 900.0, near_l: 0.0, near_r: 0.0, damp: [0.0; 4], deep: 0.0, held: 0.0, still_l: 0.0, still_r: 0.0, cheer: 0.0, cheer_ph: [0.0; 4] }
 }
 test "every sound stays within the speaker" {
     let mut s = blank_synth()

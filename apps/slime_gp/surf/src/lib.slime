@@ -147,7 +147,7 @@ fn lamp_on(fr: Frame, s: Surf, v: vec3, w: vec3, a: Lamp) -> vec3 {
     let k = edge * edge * cone / (d2 + 1.0)
     if k <= 0.0 { return vec3(0.0) }
     let c = lit(s, v, l, 0.02) * a.c.xyz * k
-    c / (1.0 + max(lum(c) - 1.2, 0.0) * mix(0.10, 0.60, fr.wet.z))
+    c / (1.0 + max(lum(c) - mix(1.2, 0.7, fr.wet.z), 0.0) * mix(0.10, 0.95, fr.wet.z))
 }
 
 // ---------------------------------------------------------------- walls
