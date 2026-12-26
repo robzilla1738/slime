@@ -28,6 +28,8 @@ id_type!(ElemTypeId);
 id_type!(TableId);
 id_type!(FuncSigId);
 id_type!(FuncId);
+id_type!(ExternFnId);
+id_type!(VtableId);
 id_type!(GlobalId);
 id_type!(LocalId);
 id_type!(BlockId);

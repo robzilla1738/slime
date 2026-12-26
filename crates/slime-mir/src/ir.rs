@@ -1,8 +1,8 @@
 use crate::span::Span;
 use crate::types::{
-    BlockId, CapabilitySet, ElemTypeId, EnumDef, EnumId, FuncId, FuncSig, FuncSigId, GlobalId,
-    GpuParamAttr, GpuStage, LocalId, StructDef, StructId, TableDef, TableId, TableTypeDef,
-    TrapCode, Type,
+    BlockId, CapabilitySet, ElemTypeId, EnumDef, EnumId, ExternFnId, FuncId, FuncSig, FuncSigId,
+    GlobalId, GpuParamAttr, GpuStage, LocalId, StructDef, StructId, TableDef, TableId,
+    TableTypeDef, TrapCode, Type, VtableId,
 };
 
 /// Build observations, kept outside Function so timing cannot affect IR equality.
@@ -104,6 +104,14 @@ pub struct Module {
     pub world_type: Option<StructId>,
     pub budget_binary_kb: Option<u32>,
     pub budget_frame_ms: Option<f32>,
+    /// Atomic refcounted deeply-immutable `Shared<T>` carrier structs (`struct -> inner T`).
+    pub shared_structs: std::collections::BTreeMap<StructId, Type>,
+    /// Fat-pointer trait-object / stored-closure structs (`{ data: u64, vtable: u64 }`).
+    pub fat_ptr_structs: std::collections::BTreeMap<StructId, FatPtrDef>,
+    /// Dynamic dispatch vtables referenced by fat-pointer trait objects and stored closures.
+    pub vtables: Vec<VtableDef>,
+    /// Foreign `extern "c"` declarations callable across VM, Cranelift JIT, and native LLVM.
+    pub extern_fns: Vec<ExternFnDef>,
 }
 
 impl Module {
@@ -131,7 +139,34 @@ impl Module {
             world_type: None,
             budget_binary_kb: None,
             budget_frame_ms: None,
+            shared_structs: Default::default(),
+            fat_ptr_structs: Default::default(),
+            vtables: Vec::new(),
+            extern_fns: Vec::new(),
         }
+    }
+
+    /// Register a foreign `extern "c"` declaration and return its dense [`ExternFnId`].
+    pub fn add_extern_fn(&mut self, mut def: ExternFnDef) -> ExternFnId {
+        let id = ExternFnId(self.extern_fns.len() as u32);
+        def.id = id;
+        self.extern_fns.push(def);
+        id
+    }
+
+    /// Register a vtable entry for `dyn Trait`, `Box<dyn Trait>`, or stored closures.
+    pub fn add_vtable(&mut self, mut def: VtableDef) -> VtableId {
+        let id = VtableId(self.vtables.len() as u32);
+        def.id = id;
+        self.vtables.push(def);
+        id
+    }
+
+    /// True if any fat-pointer descriptor or `Shared<T>` struct requires heap allocation.
+    pub fn has_runtime_objects(&self) -> bool {
+        !self.shared_structs.is_empty()
+            || !self.fat_ptr_structs.is_empty()
+            || !self.vtables.is_empty()
     }
 
     /// Public C slices are always two words. This selects the internal
@@ -359,6 +394,11 @@ impl Module {
             Type::Tuple(elems) => elems.iter().any(|e| self.type_needs_drop_inner(e, visiting)),
             Type::Array(elem, _) => self.type_needs_drop_inner(elem, visiting),
             Type::Struct(sid) => {
+                if self.shared_structs.contains_key(sid)
+                    || self.fat_ptr_structs.get(sid).is_some_and(|d| d.owned)
+                {
+                    return true;
+                }
                 let key = (false, sid.0);
                 if visiting.contains(&key) {
                     return false;
@@ -420,6 +460,78 @@ pub struct GlobalDef {
     pub span: Span,
 }
 
+/// Foreign C function declaration for `extern "c"` execution across VM, Cranelift JIT, and LLVM.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternFnDef {
+    pub id: ExternFnId,
+    pub symbol: String,
+    /// Optional shared library path loaded via `dlopen` (e.g. `libz.dylib` / `libsqlite3.dylib`).
+    pub library: Option<String>,
+    pub params: Vec<Type>,
+    /// Marks raw `MutPtr<T>` parameters that taint `.slimerun` replay fidelity.
+    pub param_is_mut_ptr: Vec<bool>,
+    pub ret: Type,
+}
+
+impl ExternFnDef {
+    pub fn has_mut_ptr(&self) -> bool {
+        self.param_is_mut_ptr.iter().any(|&m| m)
+    }
+}
+
+/// Fat-pointer trait-object or stored-closure descriptor (`{ data: u64, vtable: u64 }`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FatPtrDef {
+    /// True for single-owner heap objects (`Box<dyn Trait>` / stored closures freed on drop).
+    pub owned: bool,
+}
+
+/// Dynamic dispatch vtable entry mapping a concrete implementation's methods and drop glue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VtableDef {
+    pub id: VtableId,
+    pub concrete_ty: Type,
+    /// Optional drop glue invoked before freeing an owned `Box<dyn Trait>` / closure env.
+    pub drop_fn: Option<FuncId>,
+    /// Ordered method implementations; slot `0` is the call entry for stored closures.
+    pub methods: Vec<FuncId>,
+}
+
+/// Backend runtime intrinsic attached to a `Function` stub (preserves existing MIR enums).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MirIntrinsic {
+    /// Allocate & freeze `take val: T` into an atomic refcounted `Shared<T>` handle.
+    SharedNew { inner_ty: Type, shared_struct: StructId },
+    /// Atomic `fetch_add(1)` clone returning the same `Shared<T>` handle.
+    SharedClone { shared_struct: StructId },
+    /// O(1) read of deeply-immutable `T` payload from a `Shared<T>` handle.
+    SharedGet { inner_ty: Type, shared_struct: StructId },
+    /// Atomic `Acquire` load of the current strong refcount (`u64`).
+    SharedRefCount { shared_struct: StructId },
+    /// Atomic `fetch_sub(1, AcqRel)` drop; drops inner `T` (via optional `drop_fn`) & frees at 0.
+    SharedDrop {
+        inner_ty: Type,
+        shared_struct: StructId,
+        drop_fn: Option<FuncId>,
+    },
+    /// Pack `(data, vtable_id)` into a fat-pointer struct; heap-allocates `data` when `owned`.
+    FatPtrMake {
+        fat_struct: StructId,
+        vtable: VtableId,
+        data_ty: Type,
+        owned: bool,
+    },
+    /// Indirectly dispatch `vtable.methods[method_index](data, args...)`.
+    /// When `consumes` is true (`FnOnce`), runs `drop_fn` and frees `owned` env after call.
+    FatPtrCall {
+        fat_struct: StructId,
+        method_index: u32,
+        consumes: bool,
+    },
+    /// Drop an owned fat pointer (`Box<dyn Trait>` / stored closure); no-op when borrowed.
+    FatPtrDrop { fat_struct: StructId },
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Function {
     pub id: FuncId,
@@ -445,6 +557,12 @@ pub struct Function {
     pub return_loan_shared_mask: u64,
     /// Parameter bitmask (bit `i` = param `i`) borrowed mutably by the return value.
     pub return_loan_mut_mask: u64,
+    /// Emit LLVM `fast` floating-point flags on ops/math calls (non-portable replay).
+    pub is_fast_math: bool,
+    /// Links this function stub directly to a foreign `extern "c"` declaration.
+    pub extern_c: Option<ExternFnId>,
+    /// Marks this function stub as a backend-lowered `T10` runtime intrinsic.
+    pub intrinsic: Option<MirIntrinsic>,
 }
 
 impl Function {
@@ -813,6 +931,9 @@ impl Function {
             gpu_io: Vec::new(),
             return_loan_shared_mask: 0,
             return_loan_mut_mask: 0,
+            is_fast_math: false,
+            extern_c: None,
+            intrinsic: None,
         }
     }
 

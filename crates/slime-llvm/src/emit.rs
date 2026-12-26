@@ -293,6 +293,24 @@ pub fn emit_module_with_sources(
     }
     let _ = writeln!(out);
 
+    // T13b extern "c" declarations (zero bytes when module has no extern_fns).
+    for ext in &m.extern_fns {
+        let ext_ret = llvm_type(m, &ext.ret);
+        let ext_ret = if ext_ret == "{}" { "void" } else { &ext_ret };
+        let ext_params: Vec<String> = ext
+            .params
+            .iter()
+            .filter(|t| !matches!(t, Type::Unit))
+            .map(|t| llvm_type(m, t))
+            .collect();
+        let _ = writeln!(
+            out,
+            "declare {ext_ret} @{}({})",
+            ext.symbol,
+            ext_params.join(", ")
+        );
+    }
+
     // Trap declarations / globals.
     for t in ["i32", "i64"] {
         let _ = writeln!(out, "declare {t} @llvm.ctpop.{t}({t})");
@@ -949,6 +967,9 @@ fn module_mentions_slice_types(m: &Module) -> bool {
 }
 
 fn module_uses_alloc(m: &Module) -> bool {
+    if m.has_runtime_objects() {
+        return true;
+    }
     for f in &m.functions {
         for b in &f.blocks {
             for s in &b.stmts {
@@ -6399,6 +6420,10 @@ impl<'a> FnEmitter<'a> {
         val
     }
 
+    fn fp_flags(&self) -> &'static str {
+        if self.f.is_fast_math { " fast" } else { "" }
+    }
+
     fn emit_binop(&mut self, op: BinOp, lt: &Type, l: &str, r: &str) -> Result<String, CodegenError> {
         let lty = llvm_type(self.m, lt);
         let signed = lt.is_signed_int();
@@ -6594,42 +6619,49 @@ impl<'a> FnEmitter<'a> {
                 out
             }
             BinOp::FAdd => {
-                let _ = writeln!(self.out, "  {} = fadd {} {}, {}", out, lty, l, r);
+                let ff = self.fp_flags();
+                let _ = writeln!(self.out, "  {} = fadd{} {} {}, {}", out, ff, lty, l, r);
                 out
             }
             BinOp::FSub => {
-                let _ = writeln!(self.out, "  {} = fsub {} {}, {}", out, lty, l, r);
+                let ff = self.fp_flags();
+                let _ = writeln!(self.out, "  {} = fsub{} {} {}, {}", out, ff, lty, l, r);
                 out
             }
             BinOp::FMul => {
-                let _ = writeln!(self.out, "  {} = fmul {} {}, {}", out, lty, l, r);
+                let ff = self.fp_flags();
+                let _ = writeln!(self.out, "  {} = fmul{} {} {}, {}", out, ff, lty, l, r);
                 out
             }
             BinOp::FDiv => {
-                let _ = writeln!(self.out, "  {} = fdiv {} {}, {}", out, lty, l, r);
+                let ff = self.fp_flags();
+                let _ = writeln!(self.out, "  {} = fdiv{} {} {}, {}", out, ff, lty, l, r);
                 out
             }
             BinOp::FAtan2 => {
+                let ff = self.fp_flags();
                 let symbol = math_symbol(self.opts.target, "atan2", *lt == Type::F32);
-                let _ = writeln!(self.out, "  {out} = call {lty} @{symbol}({lty} {l}, {lty} {r})");
+                let _ = writeln!(self.out, "  {out} = call{ff} {lty} @{symbol}({lty} {l}, {lty} {r})");
                 out
             }
             BinOp::FPow => {
+                let ff = self.fp_flags();
                 let symbol = math_symbol(self.opts.target, "pow", *lt == Type::F32);
                 let _ = writeln!(
                     self.out,
-                    "  {out} = call {lty} @{symbol}({lty} {l}, {lty} {r})"
+                    "  {out} = call{ff} {lty} @{symbol}({lty} {l}, {lty} {r})"
                 );
                 out
             }
             BinOp::FRem => {
+                let ff = self.fp_flags();
                 let q = self.next_tmp();
                 let tr = self.next_tmp();
                 let p = self.next_tmp();
-                let _ = writeln!(self.out, "  {} = fdiv {} {}, {}", q, lty, l, r);
-                let _ = writeln!(self.out, "  {} = call {} @llvm.trunc.{}({} {})", tr, lty, lty, lty, q);
-                let _ = writeln!(self.out, "  {} = fmul {} {}, {}", p, lty, tr, r);
-                let _ = writeln!(self.out, "  {} = fsub {} {}, {}", out, lty, l, p);
+                let _ = writeln!(self.out, "  {} = fdiv{} {} {}, {}", q, ff, lty, l, r);
+                let _ = writeln!(self.out, "  {} = call{} {} @llvm.trunc.{}({} {})", tr, ff, lty, lty, lty, q);
+                let _ = writeln!(self.out, "  {} = fmul{} {} {}, {}", p, ff, lty, tr, r);
+                let _ = writeln!(self.out, "  {} = fsub{} {} {}, {}", out, ff, lty, l, p);
                 out
             }
             BinOp::FMin | BinOp::FMax => {
@@ -6678,7 +6710,7 @@ impl<'a> FnEmitter<'a> {
                     let next = self.next_tmp();
                     let _ = writeln!(self.out, "  {} = extractvalue {} {}, {}", a, lty, l, i);
                     let _ = writeln!(self.out, "  {} = extractvalue {} {}, {}", b, lty, r, i);
-                    let _ = writeln!(self.out, "  {} = {} float {}, {}", c, fop, a, b);
+                    let _ = writeln!(self.out, "  {} = {}{} float {}, {}", c, fop, self.fp_flags(), a, b);
                     let _ = writeln!(self.out, "  {} = insertvalue {} {}, float {}, {}", next, lty, acc, c, i);
                     acc = next;
                 }
@@ -6692,7 +6724,7 @@ impl<'a> FnEmitter<'a> {
                     let c = self.next_tmp();
                     let next = self.next_tmp();
                     let _ = writeln!(self.out, "  {} = extractvalue {} {}, {}", a, lty, l, i);
-                    let _ = writeln!(self.out, "  {} = fmul float {}, {}", c, a, r);
+                    let _ = writeln!(self.out, "  {} = fmul{} float {}, {}", c, self.fp_flags(), a, r);
                     let _ = writeln!(self.out, "  {} = insertvalue {} {}, float {}, {}", next, lty, acc, c, i);
                     acc = next;
                 }
@@ -6707,12 +6739,12 @@ impl<'a> FnEmitter<'a> {
                     let p = self.next_tmp();
                     let _ = writeln!(self.out, "  {} = extractvalue {} {}, {}", a, lty, l, i);
                     let _ = writeln!(self.out, "  {} = extractvalue {} {}, {}", b, lty, r, i);
-                    let _ = writeln!(self.out, "  {} = fmul float {}, {}", p, a, b);
+                    let _ = writeln!(self.out, "  {} = fmul{} float {}, {}", p, self.fp_flags(), a, b);
                     if i == 0 {
                         sum = p;
                     } else {
                         let ns = self.next_tmp();
-                        let _ = writeln!(self.out, "  {} = fadd float {}, {}", ns, sum, p);
+                        let _ = writeln!(self.out, "  {} = fadd{} float {}, {}", ns, self.fp_flags(), sum, p);
                         sum = ns;
                     }
                 }
@@ -6740,12 +6772,12 @@ impl<'a> FnEmitter<'a> {
                         let mv = self.ext_f32("[16 x float]", l, col * 4 + row);
                         let vv = self.ext_f32("[4 x float]", r, col);
                         let p = self.next_tmp();
-                        let _ = writeln!(self.out, "  {} = fmul float {}, {}", p, mv, vv);
+                        let _ = writeln!(self.out, "  {} = fmul{} float {}, {}", p, self.fp_flags(), mv, vv);
                         if col == 0 {
                             sum = p;
                         } else {
                             let ns = self.next_tmp();
-                            let _ = writeln!(self.out, "  {} = fadd float {}, {}", ns, sum, p);
+                            let _ = writeln!(self.out, "  {} = fadd{} float {}, {}", ns, self.fp_flags(), sum, p);
                             sum = ns;
                         }
                     }
@@ -6764,12 +6796,12 @@ impl<'a> FnEmitter<'a> {
                             let av = self.ext_f32("[16 x float]", l, k * 4 + row);
                             let bv = self.ext_f32("[16 x float]", r, col * 4 + k);
                             let p = self.next_tmp();
-                            let _ = writeln!(self.out, "  {} = fmul float {}, {}", p, av, bv);
+                            let _ = writeln!(self.out, "  {} = fmul{} float {}, {}", p, self.fp_flags(), av, bv);
                             if k == 0 {
                                 sum = p;
                             } else {
                                 let ns = self.next_tmp();
-                                let _ = writeln!(self.out, "  {} = fadd float {}, {}", ns, sum, p);
+                                let _ = writeln!(self.out, "  {} = fadd{} float {}, {}", ns, self.fp_flags(), sum, p);
                                 sum = ns;
                             }
                         }
@@ -6879,9 +6911,10 @@ impl<'a> FnEmitter<'a> {
         let p1 = self.next_tmp();
         let p2 = self.next_tmp();
         let r = self.next_tmp();
-        let _ = writeln!(self.out, "  {} = fmul float {}, {}", p1, a, b);
-        let _ = writeln!(self.out, "  {} = fmul float {}, {}", p2, c, d);
-        let _ = writeln!(self.out, "  {} = fsub float {}, {}", r, p1, p2);
+        let ff = self.fp_flags();
+        let _ = writeln!(self.out, "  {} = fmul{} float {}, {}", p1, ff, a, b);
+        let _ = writeln!(self.out, "  {} = fmul{} float {}, {}", p2, ff, c, d);
+        let _ = writeln!(self.out, "  {} = fsub{} float {}, {}", r, ff, p1, p2);
         r
     }
 
@@ -6965,7 +6998,7 @@ impl<'a> FnEmitter<'a> {
                 out
             }
             UnOp::FNeg => {
-                let _ = writeln!(self.out, "  {} = fneg {} {}", out, lty, v);
+                let _ = writeln!(self.out, "  {} = fneg{} {} {}", out, self.fp_flags(), lty, v);
                 out
             }
             UnOp::Not => {
@@ -6992,7 +7025,7 @@ impl<'a> FnEmitter<'a> {
                     let a = self.ext_f32(&lty, v, i);
                     let neg = self.next_tmp();
                     let next = self.next_tmp();
-                    let _ = writeln!(self.out, "  {} = fneg float {}", neg, a);
+                    let _ = writeln!(self.out, "  {} = fneg{} float {}", neg, self.fp_flags(), a);
                     let _ = writeln!(self.out, "  {} = insertvalue {} {}, float {}, {}", next, lty, acc, neg, i);
                     acc = next;
                 }
@@ -7004,16 +7037,16 @@ impl<'a> FnEmitter<'a> {
                 for i in 0..n {
                     let a = self.ext_f32(&lty, v, i);
                     let sq = self.next_tmp();
-                    let _ = writeln!(self.out, "  {} = fmul float {}, {}", sq, a, a);
+                    let _ = writeln!(self.out, "  {} = fmul{} float {}, {}", sq, self.fp_flags(), a, a);
                     if i == 0 {
                         sum = sq;
                     } else {
                         let ns = self.next_tmp();
-                        let _ = writeln!(self.out, "  {} = fadd float {}, {}", ns, sum, sq);
+                        let _ = writeln!(self.out, "  {} = fadd{} float {}, {}", ns, self.fp_flags(), sum, sq);
                         sum = ns;
                     }
                 }
-                let _ = writeln!(self.out, "  {} = call float @llvm.sqrt.f32(float {})", out, sum);
+                let _ = writeln!(self.out, "  {} = call{} float @llvm.sqrt.f32(float {})", out, self.fp_flags(), sum);
                 out
             }
             UnOp::VecNormalize => {
@@ -7033,7 +7066,7 @@ impl<'a> FnEmitter<'a> {
                     let a = self.ext_f32(&lty, v, i);
                     let q = self.next_tmp();
                     let next = self.next_tmp();
-                    let _ = writeln!(self.out, "  {} = fdiv float {}, {}", q, a, len);
+                    let _ = writeln!(self.out, "  {} = fdiv{} float {}, {}", q, self.fp_flags(), a, len);
                     let _ = writeln!(self.out, "  {} = insertvalue {} {}, float {}, {}", next, lty, acc, q, i);
                     acc = next;
                 }
@@ -8512,6 +8545,46 @@ fn emit_function(
     };
     let params = abi::signature(m, f, options);
 
+    if let Some(eid) = f.extern_c {
+        let ext = &m.extern_fns[eid.index()];
+        if ext.symbol == f.name {
+            return Ok(());
+        }
+        let ext_ret = llvm_type(m, &ext.ret);
+        let ext_ret = if ext_ret == "{}" { "void" } else { &ext_ret };
+        let call_args: Vec<String> = f
+            .param_locals()
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| !matches!(l.ty, Type::Unit))
+            .map(|(i, l)| format!("{} %p{i}", llvm_type(m, &l.ty)))
+            .collect();
+        let _ = writeln!(
+            out,
+            "define internal {ret_hdr} @{}({}) nounwind #0 {{",
+            f.name,
+            params.join(", ")
+        );
+        if ext_ret == "void" {
+            let _ = writeln!(out, "  call void @{}({})", ext.symbol, call_args.join(", "));
+            let _ = writeln!(out, "  ret void");
+        } else {
+            let _ = writeln!(
+                out,
+                "  %rv = call {ext_ret} @{}({})",
+                ext.symbol,
+                call_args.join(", ")
+            );
+            let _ = writeln!(out, "  ret {ext_ret} %rv");
+        }
+        let _ = writeln!(out, "}}\n");
+        return Ok(());
+    }
+    if let Some(intr) = &f.intrinsic {
+        emit_intrinsic_function(out, m, f, options, intr, ret_hdr, &params);
+        return Ok(());
+    }
+
     let is_exported = f.is_pub
         || f.name == "main"
         || m.entry_points.contains(&f.id)
@@ -8732,4 +8805,246 @@ fn emit_function(
     }
     let _ = writeln!(out);
     Ok(())
+}
+
+fn emit_intrinsic_function(
+    out: &mut String,
+    m: &Module,
+    f: &Function,
+    options: &CodegenOptions,
+    intr: &slime_mir::MirIntrinsic,
+    ret_hdr: &str,
+    params: &[String],
+) {
+    use slime_mir::MirIntrinsic;
+    let _ = writeln!(
+        out,
+        "define internal {ret_hdr} @{}({}) nounwind #0 {{",
+        f.name,
+        params.join(", ")
+    );
+    let target = options.target;
+    let is_wasm = target == Target::Wasm32;
+    match intr {
+        MirIntrinsic::SharedNew { inner_ty, .. } => {
+            let (sz, al) = llvm_type_size_align(m, inner_ty, target);
+            let pay_off = slime_mir::align_up(8, al.max(1));
+            let total = pay_off.saturating_add(sz);
+            let lty = llvm_type(m, inner_ty);
+            let _ = writeln!(out, "  %blk = call ptr @__slime_alloc(i64 {total})");
+            let _ = writeln!(out, "  store i64 1, ptr %blk, align 8");
+            if sz > 0 {
+                let _ = writeln!(out, "  %pay = getelementptr i8, ptr %blk, i64 {pay_off}");
+                if abi::indirect(m, inner_ty, options).is_some() {
+                    let _ = writeln!(out, "  %val = load {lty}, ptr %p0, align {al}");
+                    let _ = writeln!(out, "  store {lty} %val, ptr %pay, align {al}");
+                } else {
+                    let _ = writeln!(out, "  store {lty} %p0, ptr %pay, align {al}");
+                }
+            }
+            let _ = writeln!(out, "  %h = ptrtoint ptr %blk to i64");
+            let _ = writeln!(out, "  %res = insertvalue {ret_hdr} undef, i64 %h, 0");
+            let _ = writeln!(out, "  ret {ret_hdr} %res");
+        }
+        MirIntrinsic::SharedClone { .. } => {
+            let _ = writeln!(out, "  %h = extractvalue {} %p0, 0", llvm_type(m, &f.locals[0].ty));
+            let _ = writeln!(out, "  %blk = inttoptr i64 %h to ptr");
+            if is_wasm {
+                let _ = writeln!(out, "  %c0 = load i64, ptr %blk, align 8");
+                let _ = writeln!(out, "  %c1 = add i64 %c0, 1");
+                let _ = writeln!(out, "  store i64 %c1, ptr %blk, align 8");
+            } else {
+                let _ = writeln!(out, "  %old = atomicrmw add ptr %blk, i64 1 monotonic, align 8");
+            }
+            let _ = writeln!(out, "  ret {ret_hdr} %p0");
+        }
+        MirIntrinsic::SharedGet { inner_ty, .. } => {
+            let (_, al) = llvm_type_size_align(m, inner_ty, target);
+            let pay_off = slime_mir::align_up(8, al.max(1));
+            let lty = llvm_type(m, inner_ty);
+            let _ = writeln!(out, "  %h = extractvalue {} %p0, 0", llvm_type(m, &f.locals[0].ty));
+            let _ = writeln!(out, "  %blk = inttoptr i64 %h to ptr");
+            let _ = writeln!(out, "  %pay = getelementptr i8, ptr %blk, i64 {pay_off}");
+            let _ = writeln!(out, "  %val = load {lty}, ptr %pay, align {al}");
+            let _ = writeln!(out, "  ret {ret_hdr} %val");
+        }
+        MirIntrinsic::SharedRefCount { .. } => {
+            let _ = writeln!(out, "  %h = extractvalue {} %p0, 0", llvm_type(m, &f.locals[0].ty));
+            let _ = writeln!(out, "  %blk = inttoptr i64 %h to ptr");
+            if is_wasm {
+                let _ = writeln!(out, "  %rc = load i64, ptr %blk, align 8");
+            } else {
+                let _ = writeln!(out, "  %rc = load atomic i64, ptr %blk acquire, align 8");
+            }
+            let _ = writeln!(out, "  ret i64 %rc");
+        }
+        MirIntrinsic::SharedDrop { inner_ty, drop_fn, .. } => {
+            let (_, al) = llvm_type_size_align(m, inner_ty, target);
+            let pay_off = slime_mir::align_up(8, al.max(1));
+            let lty = llvm_type(m, inner_ty);
+            let _ = writeln!(out, "  %h = extractvalue {} %p0, 0", llvm_type(m, &f.locals[0].ty));
+            let _ = writeln!(out, "  %blk = inttoptr i64 %h to ptr");
+            if is_wasm {
+                let _ = writeln!(out, "  %prev = load i64, ptr %blk, align 8");
+                let _ = writeln!(out, "  %next = sub i64 %prev, 1");
+                let _ = writeln!(out, "  store i64 %next, ptr %blk, align 8");
+            } else {
+                let _ = writeln!(out, "  %prev = atomicrmw sub ptr %blk, i64 1 acq_rel, align 8");
+            }
+            let _ = writeln!(out, "  %last = icmp eq i64 %prev, 1");
+            let _ = writeln!(out, "  br i1 %last, label %free_blk, label %done");
+            let _ = writeln!(out, "free_blk:");
+            if let Some(df) = *drop_fn {
+                let df_fn = &m.functions[df.index()];
+                let _ = writeln!(out, "  %pay = getelementptr i8, ptr %blk, i64 {pay_off}");
+                if matches!(df_fn.locals.first().map(|l| &l.ty), Some(Type::Ref { .. }))
+                    || abi::indirect(m, inner_ty, options).is_some()
+                {
+                    let _ = writeln!(out, "  call void @{}(ptr %pay)", df_fn.name);
+                } else {
+                    let _ = writeln!(out, "  %pval = load {lty}, ptr %pay, align {al}");
+                    let _ = writeln!(out, "  call void @{}({lty} %pval)", df_fn.name);
+                }
+            }
+            let _ = writeln!(out, "  call void @__slime_free(ptr %blk)");
+            let _ = writeln!(out, "  br label %done");
+            let _ = writeln!(out, "done:");
+            let _ = writeln!(out, "  ret void");
+        }
+        MirIntrinsic::FatPtrMake { vtable, data_ty, owned, .. } => {
+            let word = if *owned {
+                let (sz, al) = llvm_type_size_align(m, data_ty, target);
+                let alloc_sz = sz.max(8);
+                let lty = llvm_type(m, data_ty);
+                let _ = writeln!(out, "  %blk = call ptr @__slime_alloc(i64 {alloc_sz})");
+                if sz > 0 {
+                    if abi::indirect(m, data_ty, options).is_some() {
+                        let _ = writeln!(out, "  %val = load {lty}, ptr %p0, align {al}");
+                        let _ = writeln!(out, "  store {lty} %val, ptr %blk, align {al}");
+                    } else {
+                        let _ = writeln!(out, "  store {lty} %p0, ptr %blk, align {al}");
+                    }
+                }
+                let _ = writeln!(out, "  %dw = ptrtoint ptr %blk to i64");
+                "%dw"
+            } else {
+                let _ = writeln!(out, "  %dw = ptrtoint ptr %p0 to i64");
+                "%dw"
+            };
+            let _ = writeln!(out, "  %f0 = insertvalue {ret_hdr} undef, i64 {word}, 0");
+            let _ = writeln!(out, "  %f1 = insertvalue {ret_hdr} %f0, i64 {}, 1", vtable.0);
+            let _ = writeln!(out, "  ret {ret_hdr} %f1");
+        }
+        MirIntrinsic::FatPtrCall { fat_struct, method_index, consumes } => {
+            let owned = m.fat_ptr_structs.get(fat_struct).is_some_and(|d| d.owned);
+            let fat_lty = llvm_type(m, &f.locals[0].ty);
+            let _ = writeln!(out, "  %dw = extractvalue {fat_lty} %p0, 0");
+            let _ = writeln!(out, "  %vt = extractvalue {fat_lty} %p0, 1");
+            let _ = writeln!(out, "  %dptr = inttoptr i64 %dw to ptr");
+            let candidates: Vec<_> = m
+                .vtables
+                .iter()
+                .filter_map(|vt| vt.methods.get(*method_index as usize).map(|&mf| (vt, mf)))
+                .collect();
+            let _ = write!(out, "  switch i64 %vt, label %bad_vt [");
+            for (vt, _) in &candidates {
+                let _ = write!(out, " i64 {}, label %vt_{}", vt.id.0, vt.id.0);
+            }
+            let _ = writeln!(out, " ]");
+            let mut phi_arms = Vec::new();
+            for (vt, mf) in &candidates {
+                let mf_fn = &m.functions[mf.index()];
+                let wants_ref = matches!(mf_fn.locals.first().map(|l| &l.ty), Some(Type::Ref { .. }));
+                let c_lty = llvm_type(m, &vt.concrete_ty);
+                let (_, c_al) = llvm_type_size_align(m, &vt.concrete_ty, target);
+                let _ = writeln!(out, "vt_{}:", vt.id.0);
+                let mut call_args = Vec::with_capacity(f.param_count);
+                if wants_ref || abi::indirect(m, &vt.concrete_ty, options).is_some() {
+                    call_args.push("ptr %dptr".to_owned());
+                } else {
+                    let _ = writeln!(out, "  %dv_{} = load {c_lty}, ptr %dptr, align {c_al}", vt.id.0);
+                    call_args.push(format!("{c_lty} %dv_{}", vt.id.0));
+                }
+                for (i, l) in f.param_locals().iter().enumerate().skip(1) {
+                    let plty = llvm_type(m, &l.ty);
+                    call_args.push(format!("{plty} %p{i}"));
+                }
+                if ret_hdr == "void" {
+                    let _ = writeln!(out, "  call void @{}({})", mf_fn.name, call_args.join(", "));
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "  %rv_{} = call {ret_hdr} @{}({})",
+                        vt.id.0,
+                        mf_fn.name,
+                        call_args.join(", ")
+                    );
+                    phi_arms.push(format!("[ %rv_{}, %vt_{} ]", vt.id.0, vt.id.0));
+                }
+                if *consumes && owned {
+                    if let Some(df) = vt.drop_fn {
+                        let df_fn = &m.functions[df.index()];
+                        let df_ref = matches!(df_fn.locals.first().map(|l| &l.ty), Some(Type::Ref { .. }));
+                        if df_ref || abi::indirect(m, &vt.concrete_ty, options).is_some() {
+                            let _ = writeln!(out, "  call void @{}(ptr %dptr)", df_fn.name);
+                        } else {
+                            let _ = writeln!(out, "  %dd_{} = load {c_lty}, ptr %dptr, align {c_al}", vt.id.0);
+                            let _ = writeln!(out, "  call void @{}({c_lty} %dd_{})", df_fn.name, vt.id.0);
+                        }
+                    }
+                    let _ = writeln!(out, "  call void @__slime_free(ptr %dptr)");
+                }
+                let _ = writeln!(out, "  br label %done");
+            }
+            let _ = writeln!(out, "bad_vt:");
+            let _ = writeln!(out, "  call void @llvm.trap()");
+            let _ = writeln!(out, "  unreachable");
+            let _ = writeln!(out, "done:");
+            if ret_hdr == "void" {
+                let _ = writeln!(out, "  ret void");
+            } else {
+                let _ = writeln!(out, "  %out = phi {ret_hdr} {}", phi_arms.join(", "));
+                let _ = writeln!(out, "  ret {ret_hdr} %out");
+            }
+        }
+        MirIntrinsic::FatPtrDrop { fat_struct } => {
+            let owned = m.fat_ptr_structs.get(fat_struct).is_some_and(|d| d.owned);
+            if !owned {
+                let _ = writeln!(out, "  ret void");
+            } else {
+                let fat_lty = llvm_type(m, &f.locals[0].ty);
+                let _ = writeln!(out, "  %dw = extractvalue {fat_lty} %p0, 0");
+                let _ = writeln!(out, "  %vt = extractvalue {fat_lty} %p0, 1");
+                let _ = writeln!(out, "  %dptr = inttoptr i64 %dw to ptr");
+                let drops: Vec<_> = m
+                    .vtables
+                    .iter()
+                    .filter_map(|vt| vt.drop_fn.map(|df| (vt, df)))
+                    .collect();
+                let _ = write!(out, "  switch i64 %vt, label %do_free [");
+                for (vt, _) in &drops {
+                    let _ = write!(out, " i64 {}, label %vt_{}", vt.id.0, vt.id.0);
+                }
+                let _ = writeln!(out, " ]");
+                for (vt, df) in &drops {
+                    let df_fn = &m.functions[df.index()];
+                    let c_lty = llvm_type(m, &vt.concrete_ty);
+                    let (_, c_al) = llvm_type_size_align(m, &vt.concrete_ty, target);
+                    let _ = writeln!(out, "vt_{}:", vt.id.0);
+                    let df_ref = matches!(df_fn.locals.first().map(|l| &l.ty), Some(Type::Ref { .. }));
+                    if df_ref || abi::indirect(m, &vt.concrete_ty, options).is_some() {
+                        let _ = writeln!(out, "  call void @{}(ptr %dptr)", df_fn.name);
+                    } else {
+                        let _ = writeln!(out, "  %dv_{} = load {c_lty}, ptr %dptr, align {c_al}", vt.id.0);
+                        let _ = writeln!(out, "  call void @{}({c_lty} %dv_{})", df_fn.name, vt.id.0);
+                    }
+                    let _ = writeln!(out, "  br label %do_free");
+                }
+                let _ = writeln!(out, "do_free:");
+                let _ = writeln!(out, "  call void @__slime_free(ptr %dptr)");
+                let _ = writeln!(out, "  ret void");
+            }
+        }
+    }
+    let _ = writeln!(out, "}}\n");
 }

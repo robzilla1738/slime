@@ -466,7 +466,11 @@ impl LiveSession {
         let mut host = JitHostState::new_with_verify(Arc::clone(&module_arc), options.verify_memory)
             .map_err(CraneliftError::Compile)?;
 
-        let mut owner = new_jit_module(isa.clone());
+        let owner = new_jit_module_with_externs(isa.clone(), &module_arc)?;
+        #[cfg(unix)]
+        let (mut owner, extern_libs) = owner;
+        #[cfg(not(unix))]
+        let (mut owner, _extern_libs) = owner;
         let jit = owner.building();
         let mut literals = Vec::new();
         let imports = RuntimeImports::lazy();
@@ -501,6 +505,12 @@ impl LiveSession {
 
         let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
         let pinned = Arc::new(PinnedCodeGen::new(owner, 0, literals));
+        #[cfg(unix)]
+        let pinned = {
+            let mut p = Arc::try_unwrap(pinned).unwrap_or_else(|_| unreachable!());
+            p = p.with_extern_libs(extern_libs);
+            Arc::new(p)
+        };
         let epoch = Arc::new(CodeEpoch {
             session_id,
             generation: 0,
@@ -715,6 +725,16 @@ impl LiveSession {
     /// Returns total drop events observed by the host runtime.
     pub fn drop_count(&self) -> u64 {
         self.host.drop_count
+    }
+
+    /// True if any executed `extern "c"` call crossed a `MutPtr<T>` (`boundary_tainted`) edge.
+    pub fn is_boundary_tainted(&self) -> bool {
+        self.host.boundary_tainted
+    }
+
+    /// Inspect the live strong atomic reference count of a `Shared<T>` handle.
+    pub fn shared_refcount(&self, handle: u64) -> Option<u64> {
+        self.host.shared_refcount(handle)
     }
 
     /// Returns accumulated stdout emitted by `print`/`println`.
@@ -1685,6 +1705,59 @@ fn build_host_isa(options: &JitOptions) -> Result<OwnedTargetIsa, CraneliftError
     isa_builder
         .finish(settings::Flags::new(flag_builder))
         .map_err(|e| CraneliftError::Compile(format!("ISA finish failed: {}", e)))
+}
+
+#[cfg(unix)]
+fn new_jit_module_with_externs(
+    isa: OwnedTargetIsa,
+    module: &Module,
+) -> Result<(OwnedJitModule, Vec<crate::trampoline::DynamicLib>), CraneliftError> {
+    let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+    builder.symbol_lookup_fn(Box::new(|symbol| {
+        JitHostState::symbol_table()
+            .iter()
+            .find(|(name, _)| *name == symbol)
+            .map(|(_, ptr)| *ptr)
+    }));
+    let mut libs: Vec<(String, crate::trampoline::DynamicLib)> = Vec::new();
+    for ext in &module.extern_fns {
+        let lib_path = ext.library.as_deref().ok_or_else(|| {
+            CraneliftError::Compile(format!(
+                "extern \"c\" symbol `{}` requires a shared library path for Cranelift JIT",
+                ext.symbol
+            ))
+        })?;
+        let idx = if let Some(pos) = libs.iter().position(|(p, _)| p == lib_path) {
+            pos
+        } else {
+            let opened = crate::trampoline::DynamicLib::open(lib_path)
+                .map_err(CraneliftError::Compile)?;
+            libs.push((lib_path.to_owned(), opened));
+            libs.len() - 1
+        };
+        let addr = libs[idx]
+            .1
+            .symbol_addr(&ext.symbol)
+            .map_err(CraneliftError::Compile)?;
+        builder.symbol(format!("__slime_ext_{}", ext.id.0), addr);
+    }
+    Ok((
+        OwnedJitModule::new(builder),
+        libs.into_iter().map(|(_, l)| l).collect(),
+    ))
+}
+
+#[cfg(not(unix))]
+fn new_jit_module_with_externs(
+    isa: OwnedTargetIsa,
+    module: &Module,
+) -> Result<(OwnedJitModule, Vec<()>), CraneliftError> {
+    if !module.extern_fns.is_empty() {
+        return Err(CraneliftError::Compile(
+            "dynamic extern \"c\" loading in Cranelift JIT is currently Unix-only".into(),
+        ));
+    }
+    Ok((new_jit_module(isa), Vec::new()))
 }
 
 fn new_jit_module(isa: OwnedTargetIsa) -> OwnedJitModule {

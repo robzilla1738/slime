@@ -1,11 +1,12 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use crate::ir::{
-    AggregateKind, BasicBlock, GlobalDef, Module, Operand, Rvalue, Statement, Terminator,
+    AggregateKind, BasicBlock, ExternFnDef, GlobalDef, Module, Operand, Rvalue, Statement,
+    Terminator, VtableDef,
 };
 use crate::types::{
-    ElemTypeId, EnumDef, EnumId, FuncId, FuncSig, FuncSigId, GlobalId, StructDef, StructId,
-    TableDef, TableId, TableTypeDef, Type,
+    ElemTypeId, EnumDef, EnumId, ExternFnId, FuncId, FuncSig, FuncSigId, GlobalId, StructDef,
+    StructId, TableDef, TableId, TableTypeDef, Type, VtableId,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,6 +53,8 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
     let mut live_table_types = BTreeSet::new();
     let mut live_tables = BTreeSet::new();
     let mut live_sigs = BTreeSet::new();
+    let mut live_vtables = BTreeSet::new();
+    let mut live_externs = BTreeSet::new();
 
     // These element types are part of the native export contract.
     for elem in &module.adapted_slice_elements {
@@ -107,6 +110,61 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                 }
             }
         };
+
+        if let Some(eid) = f.extern_c {
+            live_externs.insert(eid);
+        }
+        if let Some(intr) = &f.intrinsic {
+            use crate::ir::MirIntrinsic;
+            match intr {
+                MirIntrinsic::SharedNew { inner_ty, shared_struct }
+                | MirIntrinsic::SharedGet { inner_ty, shared_struct } => {
+                    mark_type(module, inner_ty, &mut live_structs, &mut live_enums, &mut live_table_types, &mut live_tables, &mut live_sigs);
+                    mark_struct(module, *shared_struct, &mut live_structs, &mut live_enums, &mut live_table_types, &mut live_tables, &mut live_sigs);
+                }
+                MirIntrinsic::SharedDrop { inner_ty, shared_struct, drop_fn } => {
+                    mark_type(module, inner_ty, &mut live_structs, &mut live_enums, &mut live_table_types, &mut live_tables, &mut live_sigs);
+                    mark_struct(module, *shared_struct, &mut live_structs, &mut live_enums, &mut live_table_types, &mut live_tables, &mut live_sigs);
+                    if let Some(df) = drop_fn {
+                        visit_op(&Operand::FuncRef(*df));
+                    }
+                }
+                MirIntrinsic::SharedClone { shared_struct }
+                | MirIntrinsic::SharedRefCount { shared_struct } => {
+                    mark_struct(module, *shared_struct, &mut live_structs, &mut live_enums, &mut live_table_types, &mut live_tables, &mut live_sigs);
+                }
+                MirIntrinsic::FatPtrMake { fat_struct, vtable, data_ty, .. } => {
+                    mark_struct(module, *fat_struct, &mut live_structs, &mut live_enums, &mut live_table_types, &mut live_tables, &mut live_sigs);
+                    mark_type(module, data_ty, &mut live_structs, &mut live_enums, &mut live_table_types, &mut live_tables, &mut live_sigs);
+                    if live_vtables.insert(*vtable) {
+                        if let Some(vt) = module.vtables.get(vtable.index()) {
+                            mark_type(module, &vt.concrete_ty, &mut live_structs, &mut live_enums, &mut live_table_types, &mut live_tables, &mut live_sigs);
+                            if let Some(df) = vt.drop_fn {
+                                visit_op(&Operand::FuncRef(df));
+                            }
+                            for &mf in &vt.methods {
+                                visit_op(&Operand::FuncRef(mf));
+                            }
+                        }
+                    }
+                }
+                MirIntrinsic::FatPtrCall { fat_struct, .. }
+                | MirIntrinsic::FatPtrDrop { fat_struct } => {
+                    mark_struct(module, *fat_struct, &mut live_structs, &mut live_enums, &mut live_table_types, &mut live_tables, &mut live_sigs);
+                    for vt in &module.vtables {
+                        if live_vtables.insert(vt.id) {
+                            mark_type(module, &vt.concrete_ty, &mut live_structs, &mut live_enums, &mut live_table_types, &mut live_tables, &mut live_sigs);
+                            if let Some(df) = vt.drop_fn {
+                                visit_op(&Operand::FuncRef(df));
+                            }
+                            for &mf in &vt.methods {
+                                visit_op(&Operand::FuncRef(mf));
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         for block in &f.blocks {
             for stmt in &block.stmts {
@@ -434,6 +492,16 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
         .enumerate()
         .map(|(i, &old)| (old, FuncId(i as u32)))
         .collect();
+    let vtable_map: HashMap<VtableId, VtableId> = live_vtables
+        .iter()
+        .enumerate()
+        .map(|(i, &old)| (old, VtableId(i as u32)))
+        .collect();
+    let extern_map: HashMap<ExternFnId, ExternFnId> = live_externs
+        .iter()
+        .enumerate()
+        .map(|(i, &old)| (old, ExternFnId(i as u32)))
+        .collect();
 
     let remap_ty = |ty: &Type| -> Type {
         remap_type(ty, &struct_map, &enum_map, &tt_map, &table_map, &sig_map)
@@ -463,6 +531,36 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
         if let Some(&new) = struct_map.get(&sid) {
             out.owned_structs.insert(new);
         }
+    }
+    for (&sid, inner_ty) in &module.shared_structs {
+        if let Some(&new) = struct_map.get(&sid) {
+            out.shared_structs.insert(new, remap_ty(inner_ty));
+        }
+    }
+    for (&sid, def) in &module.fat_ptr_structs {
+        if let Some(&new) = struct_map.get(&sid) {
+            out.fat_ptr_structs.insert(new, def.clone());
+        }
+    }
+    for &old in &live_vtables {
+        let vt = &module.vtables[old.index()];
+        out.vtables.push(VtableDef {
+            id: vtable_map[&old],
+            concrete_ty: remap_ty(&vt.concrete_ty),
+            drop_fn: vt.drop_fn.and_then(|df| func_map.get(&df).copied()),
+            methods: vt.methods.iter().map(|m| func_map[m]).collect(),
+        });
+    }
+    for &old in &live_externs {
+        let ext = &module.extern_fns[old.index()];
+        out.extern_fns.push(ExternFnDef {
+            id: extern_map[&old],
+            symbol: ext.symbol.clone(),
+            library: ext.library.clone(),
+            params: ext.params.iter().map(remap_ty).collect(),
+            param_is_mut_ptr: ext.param_is_mut_ptr.clone(),
+            ret: remap_ty(&ext.ret),
+        });
     }
     for &eid in &module.linear_enums {
         if let Some(&new) = enum_map.get(&eid) {
@@ -568,6 +666,45 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
         }
         let mut nf = f.clone();
         nf.id = func_map[&old];
+        nf.extern_c = f.extern_c.map(|eid| extern_map[&eid]);
+        nf.intrinsic = f.intrinsic.as_ref().map(|intr| {
+            use crate::ir::MirIntrinsic;
+            match intr {
+                MirIntrinsic::SharedNew { inner_ty, shared_struct } => MirIntrinsic::SharedNew {
+                    inner_ty: remap_ty(inner_ty),
+                    shared_struct: struct_map[shared_struct],
+                },
+                MirIntrinsic::SharedClone { shared_struct } => MirIntrinsic::SharedClone {
+                    shared_struct: struct_map[shared_struct],
+                },
+                MirIntrinsic::SharedGet { inner_ty, shared_struct } => MirIntrinsic::SharedGet {
+                    inner_ty: remap_ty(inner_ty),
+                    shared_struct: struct_map[shared_struct],
+                },
+                MirIntrinsic::SharedRefCount { shared_struct } => MirIntrinsic::SharedRefCount {
+                    shared_struct: struct_map[shared_struct],
+                },
+                MirIntrinsic::SharedDrop { inner_ty, shared_struct, drop_fn } => MirIntrinsic::SharedDrop {
+                    inner_ty: remap_ty(inner_ty),
+                    shared_struct: struct_map[shared_struct],
+                    drop_fn: drop_fn.map(|df| func_map[&df]),
+                },
+                MirIntrinsic::FatPtrMake { fat_struct, vtable, data_ty, owned } => MirIntrinsic::FatPtrMake {
+                    fat_struct: struct_map[fat_struct],
+                    vtable: vtable_map[vtable],
+                    data_ty: remap_ty(data_ty),
+                    owned: *owned,
+                },
+                MirIntrinsic::FatPtrCall { fat_struct, method_index, consumes } => MirIntrinsic::FatPtrCall {
+                    fat_struct: struct_map[fat_struct],
+                    method_index: *method_index,
+                    consumes: *consumes,
+                },
+                MirIntrinsic::FatPtrDrop { fat_struct } => MirIntrinsic::FatPtrDrop {
+                    fat_struct: struct_map[fat_struct],
+                },
+            }
+        });
         for l in &mut nf.locals {
             l.ty = remap_ty(&l.ty);
         }

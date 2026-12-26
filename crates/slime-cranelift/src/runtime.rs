@@ -10,6 +10,7 @@ use buffer::{Buffer, fetch_table_with_cols, insert_buffer_tree, is_buffer, rt_bu
 mod columns;
 use columns::HostColumns;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use slime_mir::{pack_pair_u32, BlockId, FuncId, Module, Span, TrapCode, TrapOperandKind, Type};
@@ -70,6 +71,14 @@ pub struct JitHostState {
     next_heap_id: u64,
     /// Active materialized row borrows produced by `Rvalue::TableGetMut`.
     pending_row_borrows: Vec<PendingRowBorrow>,
+    /// Atomic reference-counted deeply-immutable `Shared<T>` heap cells.
+    shared_cells: HashMap<u64, (Arc<AtomicU64>, AlignedBuf)>,
+    next_shared_id: u64,
+    /// Single-owner heap cells backing `Box<dyn Trait>` and stored closures `(buf, shadow_id)`.
+    fat_cells: HashMap<u64, (AlignedBuf, u64)>,
+    next_fat_id: u64,
+    /// Set whenever an `extern "c"` call carrying `MutPtr<T>` executes.
+    pub boundary_tainted: bool,
     /// Scoped active capability provider installed during host calls.
     pub caps_slot: ScopedCapsSlot,
     /// Optional shadow memory and active-epoch verifier (`--jit-verify`).
@@ -119,6 +128,11 @@ impl JitHostState {
             heap_by_ptr: HashMap::new(),
             next_heap_id: 1,
             pending_row_borrows: Vec::new(),
+            shared_cells: HashMap::new(),
+            next_shared_id: 1,
+            fat_cells: HashMap::new(),
+            next_fat_id: 1,
+            boundary_tainted: false,
             caps_slot: ScopedCapsSlot::default(),
             shadow: ShadowVerifier::new(verify_memory),
             alloc_count: 0,
@@ -681,7 +695,23 @@ impl JitHostState {
             ("slime_rt_shadow_set_block", rt_shadow_set_block as *const u8),
             ("slime_rt_shadow_check_access", rt_shadow_check_access as *const u8),
             ("slime_rt_shadow_mark_slot", rt_shadow_mark_slot as *const u8),
+            ("slime_rt_mark_tainted", rt_mark_tainted as *const u8),
+            ("slime_rt_shared_new", rt_shared_new as *const u8),
+            ("slime_rt_shared_clone", rt_shared_clone as *const u8),
+            ("slime_rt_shared_get", rt_shared_get as *const u8),
+            ("slime_rt_shared_rc", rt_shared_rc as *const u8),
+            ("slime_rt_shared_drop_take", rt_shared_drop_take as *const u8),
+            ("slime_rt_fat_alloc", rt_fat_alloc as *const u8),
+            ("slime_rt_fat_resolve", rt_fat_resolve as *const u8),
+            ("slime_rt_fat_free", rt_fat_free as *const u8),
         ]
+    }
+
+    /// Returns the live strong atomic reference count of a `Shared<T>` handle.
+    pub fn shared_refcount(&self, handle: u64) -> Option<u64> {
+        self.shared_cells
+            .get(&handle)
+            .map(|(rc, _)| rc.load(Ordering::Acquire))
     }
 }
 
@@ -2739,4 +2769,231 @@ extern "C" fn rt_print_f64(ctx: *mut JitContext, val: f64, newline: u32) -> u32 
         0
     })
     .unwrap_or(1)
+}
+
+extern "C" fn rt_mark_tainted(ctx: *mut JitContext) -> u32 {
+    with_host_mut(ctx, |host| {
+        host.boundary_tainted = true;
+        0
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+extern "C" fn rt_shared_new(
+    ctx: *mut JitContext,
+    src_ptr: *const u8,
+    byte_len: u32,
+    _align: u32,
+    out_handle_ptr: *mut u8,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let n = byte_len as usize;
+        let mut buf = AlignedBuf::new_zeroed(n);
+        if n > 0 {
+            let copied = with_bytes(src_ptr, n, |src| {
+                buf.as_bytes_mut()[..n].copy_from_slice(src);
+            });
+            if copied.is_none() {
+                return TrapCode::Panic as u32;
+            }
+        }
+        let id = host.next_shared_id;
+        host.next_shared_id += 1;
+        host.alloc_count += 1;
+        host.shared_cells.insert(id, (Arc::new(AtomicU64::new(1)), buf));
+        if write_raw_u64(out_handle_ptr, id) {
+            0
+        } else {
+            TrapCode::Panic as u32
+        }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+extern "C" fn rt_shared_clone(
+    ctx: *mut JitContext,
+    handle: u64,
+    out_handle_ptr: *mut u8,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let Some((rc, _)) = host.shared_cells.get(&handle) else {
+            return TrapCode::StaleHandle as u32;
+        };
+        rc.fetch_add(1, Ordering::Relaxed);
+        if write_raw_u64(out_handle_ptr, handle) {
+            0
+        } else {
+            TrapCode::Panic as u32
+        }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+extern "C" fn rt_shared_get(
+    ctx: *mut JitContext,
+    handle: u64,
+    out_ptr: *mut u8,
+    byte_len: u32,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let Some((_, buf)) = host.shared_cells.get(&handle) else {
+            return TrapCode::StaleHandle as u32;
+        };
+        let n = byte_len as usize;
+        if n == 0 {
+            return 0;
+        }
+        if n > buf.as_bytes().len() {
+            return TrapCode::OutOfBounds as u32;
+        }
+        if with_bytes_mut(out_ptr, n, |dst| {
+            dst.copy_from_slice(&buf.as_bytes()[..n]);
+        })
+        .is_some()
+        {
+            0
+        } else {
+            TrapCode::Panic as u32
+        }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+extern "C" fn rt_shared_rc(ctx: *mut JitContext, handle: u64, out_rc_ptr: *mut u8) -> u32 {
+    with_host_mut(ctx, |host| {
+        let rc = host
+            .shared_cells
+            .get(&handle)
+            .map_or(0, |(c, _)| c.load(Ordering::Acquire));
+        if write_raw_u64(out_rc_ptr, rc) {
+            0
+        } else {
+            TrapCode::Panic as u32
+        }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+extern "C" fn rt_shared_drop_take(
+    ctx: *mut JitContext,
+    handle: u64,
+    out_payload_ptr: *mut u8,
+    byte_len: u32,
+    out_is_last_ptr: *mut u8,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let Some((rc, _)) = host.shared_cells.get(&handle) else {
+            return TrapCode::StaleHandle as u32;
+        };
+        if rc.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let Some((_, buf)) = host.shared_cells.remove(&handle) else {
+                return TrapCode::Panic as u32;
+            };
+            let n = byte_len as usize;
+            if n > 0
+                && with_bytes_mut(out_payload_ptr, n, |dst| {
+                    dst.copy_from_slice(&buf.as_bytes()[..n]);
+                })
+                .is_none()
+            {
+                return TrapCode::Panic as u32;
+            }
+            host.free_count += 1;
+            host.drop_count += 1;
+            if write_raw_u32(out_is_last_ptr, 1) {
+                0
+            } else {
+                TrapCode::Panic as u32
+            }
+        } else if write_raw_u32(out_is_last_ptr, 0) {
+            0
+        } else {
+            TrapCode::Panic as u32
+        }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+extern "C" fn rt_fat_alloc(
+    ctx: *mut JitContext,
+    src_ptr: *const u8,
+    byte_len: u32,
+    _vtable_id: u32,
+    out_data_id_ptr: *mut u8,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let n = byte_len as usize;
+        let mut buf = AlignedBuf::new_zeroed(n);
+        if n > 0 {
+            let copied = with_bytes(src_ptr, n, |src| {
+                buf.as_bytes_mut()[..n].copy_from_slice(src);
+            });
+            if copied.is_none() {
+                return TrapCode::Panic as u32;
+            }
+        }
+        let id = host.next_fat_id;
+        host.next_fat_id += 1;
+        host.alloc_count += 1;
+        let (sid, _) = host.shadow.register_heap(
+            None,
+            buf.as_mut_ptr() as usize,
+            n,
+            RegionKind::HeapCell,
+            true,
+            true,
+        );
+        host.fat_cells.insert(id, (buf, sid));
+        if write_raw_u64(out_data_id_ptr, id) {
+            0
+        } else {
+            TrapCode::Panic as u32
+        }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+extern "C" fn rt_fat_resolve(
+    ctx: *mut JitContext,
+    data_id: u64,
+    owned: u32,
+    out_ptr: *mut u8,
+) -> u32 {
+    if owned == 0 {
+        return if write_raw_u64(out_ptr, data_id) {
+            0
+        } else {
+            TrapCode::Panic as u32
+        };
+    }
+    with_host_mut(ctx, |host| {
+        let Some((buf, _)) = host.fat_cells.get_mut(&data_id) else {
+            return TrapCode::StaleHandle as u32;
+        };
+        let ptr_val = buf.as_mut_ptr() as usize as u64;
+        if write_raw_u64(out_ptr, ptr_val) {
+            0
+        } else {
+            TrapCode::Panic as u32
+        }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+extern "C" fn rt_fat_free(ctx: *mut JitContext, data_id: u64, owned: u32) -> u32 {
+    if owned == 0 {
+        return 0;
+    }
+    with_host_mut(ctx, |host| {
+        let Some((_, sid)) = host.fat_cells.remove(&data_id) else {
+            return TrapCode::StaleHandle as u32;
+        };
+        if sid != 0 {
+            host.shadow.retire_heap(sid, RetireReason::Freed);
+        }
+        host.free_count += 1;
+        host.drop_count += 1;
+        0
+    })
+    .unwrap_or(TrapCode::Panic as u32)
 }

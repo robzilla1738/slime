@@ -129,11 +129,25 @@ pub fn allocation_paths(module: &Module, root: &Function) -> Vec<AllocationPath>
             continue;
         };
         let (direct, indirect) = callees_of(f);
+        let intr_site = match &f.intrinsic {
+            Some(crate::ir::MirIntrinsic::SharedNew { .. }) => Some("SharedNew"),
+            Some(crate::ir::MirIntrinsic::SharedClone { .. }) => Some("SharedClone"),
+            Some(crate::ir::MirIntrinsic::SharedGet { .. }) => Some("SharedGet"),
+            Some(crate::ir::MirIntrinsic::SharedRefCount { .. }) => Some("SharedRefCount"),
+            Some(crate::ir::MirIntrinsic::SharedDrop { .. }) => Some("SharedDrop"),
+            Some(crate::ir::MirIntrinsic::FatPtrMake { owned: true, .. }) => Some("BoxDynNew"),
+            _ => None,
+        }
+        .map(|kind| DirectAllocSite { kind, span: f.span });
         let unknown = indirect.into_iter().map(|span| DirectAllocSite {
             kind: "IndirectCall",
             span,
         });
-        for site in direct_alloc_sites(f).into_iter().chain(unknown) {
+        for site in direct_alloc_sites(f)
+            .into_iter()
+            .chain(intr_site)
+            .chain(unknown)
+        {
             let mut hops = vec![(fid, site.span)];
             let mut cur = fid;
             while let Some(&(caller, span)) = parent.get(&cur) {

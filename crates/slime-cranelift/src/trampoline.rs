@@ -68,6 +68,8 @@ impl Drop for OwnedJitModule {
 /// pages remain valid until the last in-flight call drains and drops its `Arc`.
 pub struct PinnedCodeGen {
     _module: OwnedJitModule,
+    #[cfg(unix)]
+    _extern_libs: Vec<DynamicLib>,
     pub(crate) literals: Vec<(usize, std::sync::Arc<[u8]>)>,
     /// Monotonic generation ID in which this bundle was compiled.
     pub generation: u64,
@@ -86,9 +88,17 @@ impl PinnedCodeGen {
         }).collect();
         Self {
             literals,
+            #[cfg(unix)]
+            _extern_libs: Vec::new(),
             _module: module,
             generation,
         }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn with_extern_libs(mut self, libs: Vec<DynamicLib>) -> Self {
+        self._extern_libs = libs;
+        self
     }
 }
 
@@ -790,6 +800,13 @@ pub(crate) fn read_arg_bytes<R>(ptr: *const u8, len: usize, f: impl FnOnce(&[u8]
 pub struct DynamicLib {
     handle: *mut std::ffi::c_void,
 }
+
+// SAFETY: A `dlopen` handle is never mutated after construction and is closed once on `Drop`.
+#[cfg(unix)]
+unsafe impl Send for DynamicLib {}
+// SAFETY: Shared references to `DynamicLib` perform read-only `dlsym` lookups.
+#[cfg(unix)]
+unsafe impl Sync for DynamicLib {}
 
 #[cfg(unix)]
 extern "C" {

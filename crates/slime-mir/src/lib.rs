@@ -16,9 +16,9 @@ pub mod verify;
 
 pub use gpu::{check_gpu, GpuEntryReport, GpuReport};
 pub use ir::{
-    AggregateKind, BasicBlock, BinOp, CastKind, ConstValue, ForallParam, ForallType,
-    ForallVariantDef, Function, GlobalDef, LocalDecl, Module, Operand, Place, PrintFormat,
-    Projection, Rvalue, Statement, Terminator, UnOp,
+    AggregateKind, BasicBlock, BinOp, CastKind, ConstValue, ExternFnDef, FatPtrDef, ForallParam,
+    ForallType, ForallVariantDef, Function, GlobalDef, LocalDecl, MirIntrinsic, Module, Operand,
+    Place, PrintFormat, Projection, Rvalue, Statement, Terminator, UnOp, VtableDef,
 };
 pub use layout::{compute_struct_layout, compute_table_soa_layout, type_size_align};
 pub use no_alloc::check_no_alloc;
@@ -39,8 +39,8 @@ pub use trap::{
 pub use types::{
     align_up, BlockId, BuildProfile, CapabilitySet, ElemTypeId, EnumDef, EnumId, FieldDef,
     FieldLayout, FuncId, FuncSig, FuncSigId, GlobalId, GpuParamAttr, GpuStage, LayoutRule, LocalId,
-    SoaColumnLayout, StructDef, StructId, StructLayout, TableDef, TableId, TableSoaLayout,
-    BufferLayout, TableTypeDef, TrapCode, Type, VariantDef,
+    ExternFnId, SoaColumnLayout, StructDef, StructId, StructLayout, TableDef, TableId,
+    TableSoaLayout, BufferLayout, TableTypeDef, TrapCode, Type, VariantDef, VtableId,
 };
 pub use verify::{place_type, verify_module};
 
