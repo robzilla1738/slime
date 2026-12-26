@@ -50,6 +50,8 @@ pub struct Track {
     pub kl: [f32; 3000], pub kr: [f32; 3000],
     /// The quick line (metres right of the middle) and its speed.
     pub line: [f32; 3000], pub fast: [f32; 3000], pub lk: [f32; 3000],
+    /// The speed for whoever cannot use the quick line.
+    pub slow: [f32; 3000],
     /// Scratch, and the tables this lap is made from.
     a: [f32; 3000], b: [f32; 3000],
     g: [f32; 72], gn: u32, h: [f32; 32], hn: u32,
@@ -149,15 +151,15 @@ pub fn at(a: [f32], t: Track, s: f32) -> f32 {
 /// The place `s` metres along and `o` metres right of the middle.
 @no_alloc
 pub fn spot(t: Track, s: f32, o: f32) -> vec3 {
-    let tx = at(t.tx, t, s)
-    let tz = at(t.tz, t, s)
-    vec3(at(t.x, t, s) + tz * o, at(t.y, t, s) + road_lift(t, s, o), at(t.z, t, s) - tx * o)
+    let tx = at(t.tx[..], t, s)
+    let tz = at(t.tz[..], t, s)
+    vec3(at(t.x[..], t, s) + tz * o, at(t.y[..], t, s) + road_lift(t, s, o), at(t.z[..], t, s) - tx * o)
 }
 /// Camber and crown: how far the road at `o` lies above its middle.
 @no_alloc
 pub fn road_lift(t: Track, s: f32, o: f32) -> f32 {
     let q = clamp(o, 0.0 - t.half - 3.0, t.half + 3.0)
-    0.0 - at(t.bank, t, s) * q - q * q * 0.0009
+    0.0 - at(t.bank[..], t, s) * q - q * q * 0.0009
 }
 /// Where along the lap and how far from the middle a place is, searching
 /// around sample `hint`.
@@ -240,8 +242,8 @@ fn walk(mut t: Track, ds: f32, write: bool) -> f32 {
         let q = vec2(t.g[j * 3u32], t.g[j * 3u32 + 1u32])
         let r = vec2(t.g[(j + 1u32) % n * 3u32], t.g[(j + 1u32) % n * 3u32 + 1u32])
         // From the end of the previous corner to the start of this one.
-        let before = cut(t.g, n, (j + n - 1u32) % n)
-        let here = cut(t.g, n, j)
+        let before = cut(t.g[..], n, (j + n - 1u32) % n)
+        let here = cut(t.g[..], n, j)
         let l = len2(q.x - p.x, q.y - p.y)
         let d = (q - p) * (1.0 / l)
         let e = (r - q) * (1.0 / len2(r.x - q.x, r.y - q.y))
@@ -487,38 +489,43 @@ fn quick_line(mut t: Track) {
     soften(mut t.lk, mut t.a, n, 2u32, 4u32)
     speeds(mut t, 1.0)
 }
-/// How fast the quick line can be driven with `grip` times the dry road's.
+/// How fast the quick line, and the middle of the road, can be driven with
+/// `grip` times the dry road's.
+@no_alloc
+pub fn speeds(mut t: Track, grip: f32) {
+    profile(t.n, t.ds, grip, t.rise[..], t.lk[..], mut t.fast)
+    profile(t.n, t.ds, grip, t.rise[..], t.k[..], mut t.slow)
+}
 /// The numbers follow the car: tyres near 1.9 g without wings, and wings
 /// that add as much again by 200 km/h.
 @no_alloc
-pub fn speeds(mut t: Track, grip: f32) {
-    let n = t.n
+fn profile(n: u32, ds: f32, grip: f32, rise: [f32], bend: [f32], mut out: [f32]) {
     let mu = 1.62 * grip
     for i in 0u32..n {
-        let k = t.lk[i].abs()
+        let k = bend[i].abs()
         // k v^2 = mu (g + c v^2)
         let c = 0.0031
         let d = k - mu * c
         let v2 = if d <= 0.00005 { 9000.0 } else { mu * 9.81 / d }
-        t.fast[i] = min(v2.sqrt(), 94.0)
+        out[i] = min(v2.sqrt(), 94.0)
     }
     for q in 0u32..2u32 {
         for r in 0u32..n {
             let i = n - 1u32 - r
             let j = (i + 1u32) % n
-            let v = t.fast[j]
+            let v = out[j]
             let hold = mu * (9.81 + 0.0031 * v * v)
-            let side = v * v * t.lk[j].abs()
-            let brake = max(hold * max(1.0 - sq(side / hold), 0.03).sqrt() * 0.90 + 0.0011 * v * v + t.rise[i] * 9.81, 2.0)
-            t.fast[i] = min(t.fast[i], (v * v + 2.0 * brake * t.ds).sqrt())
+            let side = v * v * bend[j].abs()
+            let brake = max(hold * max(1.0 - sq(side / hold), 0.03).sqrt() * 0.90 + 0.0011 * v * v + rise[i] * 9.81, 2.0)
+            out[i] = min(out[i], (v * v + 2.0 * brake * ds).sqrt())
         }
         for i in 0u32..n {
             let j = (i + 1u32) % n
-            let v = t.fast[i]
+            let v = out[i]
             let hold = mu * (9.81 + 0.0031 * v * v)
-            let side = v * v * t.lk[i].abs()
-            let push = min(720000.0 / (max(v, 12.0) * 790.0), hold * 0.62 * max(1.0 - sq(side / hold), 0.02).sqrt()) - 0.00105 * v * v - t.rise[i] * 9.81
-            t.fast[j] = min(t.fast[j], max(v * v + 2.0 * push * t.ds, 25.0).sqrt())
+            let side = v * v * bend[i].abs()
+            let push = min(720000.0 / (max(v, 12.0) * 790.0), hold * 0.62 * max(1.0 - sq(side / hold), 0.02).sqrt()) - 0.00105 * v * v - rise[i] * 9.81
+            out[j] = min(out[j], max(v * v + 2.0 * push * ds, 25.0).sqrt())
         }
     }
 }
@@ -535,7 +542,7 @@ pub fn blank() -> Track {
     Track { city: 0u32, n: 0u32, len: 1.0, ds: 1.0, half: 7.0,
         x: [0.0; 3000], y: [0.0; 3000], z: [0.0; 3000], tx: [0.0; 3000], tz: [0.0; 3000],
         k: [0.0; 3000], rise: [0.0; 3000], bank: [0.0; 3000], wl: [0.0; 3000], wr: [0.0; 3000],
-        kl: [0.0; 3000], kr: [0.0; 3000], line: [0.0; 3000], fast: [0.0; 3000], lk: [0.0; 3000],
+        kl: [0.0; 3000], kr: [0.0; 3000], line: [0.0; 3000], fast: [0.0; 3000], lk: [0.0; 3000], slow: [0.0; 3000],
         a: [0.0; 3000], b: [0.0; 3000], g: [0.0; 72], gn: 0u32, h: [0.0; 32], hn: 0u32,
         near: [0u16; 82944], x0: 0.0, z0: 0.0, turns: 0u32,
         turn: [Turn { at: 0.0, from: 0.0, to: 0.0, side: 1.0, radius: 1.0, angle: 0.0 }; 24], mx: 0.0, mz: 0.0 }

@@ -8,14 +8,19 @@ use gp_phys.*
 pub struct Pilot {
     /// Share of the car's limit this driver finds, and how much that wavers.
     pub skill: f32, pub nerve: f32, pub mood: f32,
-    /// Metres off the quick line just now, and where that is heading.
-    pub lane: f32, pub goal: f32,
+    /// Metres off the quick line, and the strip of road that is free of
+    /// others: from `lo` to `hi`, right of the middle.
+    pub lane: f32, pub lo: f32, pub hi: f32,
+    /// Closer than this to the left or right somebody is driving.
+    pub wl: f32, pub wr: f32,
     /// Speed not to exceed because of the car ahead.
     pub hold: f32,
-    pub stuck: f32, pub back: f32,
+    /// Close enough to the car ahead to spend the battery on it.
+    pub push: bool,
+    pub stuck: f32, pub side: f32,
 }
 @no_alloc
-pub fn blank_pilot() -> Pilot { Pilot { skill: 0.97, nerve: 0.5, mood: 0.0, lane: 0.0, goal: 0.0, hold: 200.0, stuck: 0.0, back: 0.0 } }
+pub fn blank_pilot() -> Pilot { Pilot { skill: 0.97, nerve: 0.5, mood: 0.0, lane: 0.0, lo: -20.0, hi: 20.0, wl: -20.0, wr: 20.0, hold: 200.0, push: false, stuck: 0.0, side: 0.0 } }
 
 /// Long enough and straight enough ahead to open the wings.
 @no_alloc
@@ -23,10 +28,10 @@ pub fn straight(t: Track, s: f32, v: f32) -> bool {
     let mut u = -10.0
     let far = 60.0 + v * 1.0
     while u < far {
-        if at(t.lk, t, s + u).abs() > 0.0022 { return false }
+        if at(t.lk[..], t, s + u).abs() > 0.0022 { return false }
         u += 15.0
     }
-    at(t.fast, t, s + v * 0.7) > v * 0.97
+    at(t.fast[..], t, s + v * 0.7) > v * 0.97
 }
 
 /// Hands and feet for this moment. `pace` scales the quick line's speed.
@@ -36,12 +41,13 @@ pub fn drive(t: Track, c: Car, p: Pilot, pace: f32) -> Drive {
     let s = c.at.s
     // Aim at a point on the line, further ahead the faster it goes.
     let far = clamp(4.5 + v * 0.27, 7.0, 32.0)
-    let line = at(t.line, t, s + far) + p.lane
-    let room_l = at(t.wl, t, s + far) - 1.75
-    let room_r = at(t.wr, t, s + far) - 1.75
+    let ideal_o = at(t.line[..], t, s + far)
+    let line = clamp(clamp(ideal_o + p.lane, p.lo, p.hi), p.wl, p.wr)
+    let room_l = at(t.wl[..], t, s + far) - 1.75
+    let room_r = at(t.wr[..], t, s + far) - 1.75
     let o = clamp(line, 0.0 - min(room_l, t.half + 0.5), min(room_r, t.half + 0.5))
-    let tx = at(t.x, t, s + far) + at(t.tz, t, s + far) * o - c.p.x
-    let tz = at(t.z, t, s + far) - at(t.tx, t, s + far) * o - c.p.z
+    let tx = at(t.x[..], t, s + far) + at(t.tz[..], t, s + far) * o - c.p.x
+    let tz = at(t.z[..], t, s + far) - at(t.tx[..], t, s + far) * o - c.p.z
     let sn = c.yaw.sin()
     let cs = c.yaw.cos()
     let x = tx * cs - tz * sn
@@ -54,8 +60,11 @@ pub fn drive(t: Track, c: Car, p: Pilot, pace: f32) -> Drive {
 
     // Speed: the line's own, met a moment early.
     // Running wide of the plan costs speed until it is back on it.
-    let out = (c.at.o - clamp(at(t.line, t, s) + p.lane, 1.6 - at(t.wl, t, s), at(t.wr, t, s) - 1.6)) * signf(at(t.lk, t, s)) * -1.0
-    let want = min(at(t.fast, t, s + v * 0.10) * pace * (1.0 - 0.022 * clamp(out - 0.5, 0.0, 4.0)), p.hold)
+    let out = (c.at.o - clamp(clamp(clamp(at(t.line[..], t, s) + p.lane, p.lo, p.hi), p.wl, p.wr), 1.6 - at(t.wl[..], t, s), at(t.wr[..], t, s) - 1.6)) * signf(at(t.lk[..], t, s)) * -1.0
+    // Any other way through a corner is slower than the quick line.
+    let other = sat((line - ideal_o).abs() * 0.4 - 0.2)
+    let mine = lerpf(at(t.fast[..], t, s + v * 0.10), min(at(t.slow[..], t, s + v * 0.12), at(t.fast[..], t, s + v * 0.10)), other)
+    let want = min(mine * pace * (1.0 - 0.022 * clamp(out - 0.5, 0.0, 4.0)), p.hold)
     let gap = want - v
     let mut gas = 0.0
     let mut brake = 0.0
@@ -64,7 +73,7 @@ pub fn drive(t: Track, c: Car, p: Pilot, pace: f32) -> Drive {
     let side = max(c.wh[2].slip, c.wh[3].slip)
     if side > 1.05 { gas *= within(1.9, 1.05, side) }
     // Facing a wall: reverse out is not a thing in this car, so turn hard.
-    Drive { steer: clamp(turn / 0.34, -1.0, 1.0), gas: gas, brake: brake, up: false, down: false, slim: straight(t, s, v), boost: p.nerve > 0.8 && gap > 3.0 }
+    Drive { steer: clamp(turn / 0.34, -1.0, 1.0), gas: gas, brake: brake, up: false, down: false, slim: straight(t, s, v), boost: p.push && gap > 3.0 }
 }
 
 test "a driver laps every circuit without touching a wall" {

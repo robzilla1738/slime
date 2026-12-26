@@ -23,7 +23,7 @@ pub fn side(t: Track, i: u32, o: f32) -> vec3 {
 @no_alloc
 pub fn beside(t: Track, s: f32, o: f32) -> Stand {
     let a = spot(t, s, o)
-    onto(stand_id(), a, atan2(at(t.tx, t, s), at(t.tz, t, s)))
+    onto(stand_id(), a, atan2(at(t.tx[..], t, s), at(t.tz[..], t, s)))
 }
 
 @no_alloc
@@ -458,8 +458,8 @@ pub fn gantry(t: Track, mut s: Scene, mut c: Clay) {
 /// A footbridge with names on both sides, and stairs down.
 @no_alloc
 pub fn footbridge(t: Track, mut l: Land, mut s: Scene, mut c: Clay, at_s: f32, k: u32) {
-    let wl = at(t.wl, t, at_s) + 3.2
-    let wr = at(t.wr, t, at_s) + 3.2
+    let wl = at(t.wl[..], t, at_s) + 3.2
+    let wr = at(t.wr[..], t, at_s) + 3.2
     let a = spot(t, at_s, 0.0 - wl - 3.0)
     let b = spot(t, at_s, wr + 3.0)
     if water(t.city, a.x, a.z) > -4.0 || water(t.city, b.x, b.z) > -4.0 { return }

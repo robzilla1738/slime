@@ -99,16 +99,16 @@ pub fn blank_car() -> Car {
 pub fn set_down(mut c: Car, t: Track, s: f32, o: f32, v: f32) {
     let i = min(fu(wrap(s, t.len) / t.ds), t.n - 1u32)
     c.at = Where { s: wrap(s, t.len), o: o, i: i }
-    c.yaw = atan2(at(t.tx, t, s), at(t.tz, t, s))
-    let x = at(t.x, t, s) + at(t.tz, t, s) * o
-    let z = at(t.z, t, s) - at(t.tx, t, s) * o
+    c.yaw = atan2(at(t.tx[..], t, s), at(t.tz[..], t, s))
+    let x = at(t.x[..], t, s) + at(t.tz[..], t, s) * o
+    let z = at(t.z[..], t, s) - at(t.tx[..], t, s) * o
     c.p = vec3(x, road(t, s, o, i).x, z)
     c.vx = c.yaw.sin() * v
     c.vz = c.yaw.cos() * v
     c.vy = 0.0
     c.spin = 0.0
-    c.pitch = at(t.rise, t, s)
-    c.roll = at(t.bank, t, s)
+    c.pitch = at(t.rise[..], t, s)
+    c.roll = at(t.bank[..], t, s)
     c.pitch_v = 0.0
     c.roll_v = 0.0
     c.steer = 0.0
@@ -126,7 +126,7 @@ pub fn set_down(mut c: Car, t: Track, s: f32, o: f32, v: f32) {
 @no_alloc
 fn road(t: Track, s: f32, o: f32, i: u32) -> vec2 {
     let q = clamp(o, 0.0 - t.half - 3.0, t.half + 3.0)
-    let mut y = at(t.y, t, s) - at(t.bank, t, s) * q - q * q * 0.0009
+    let mut y = at(t.y[..], t, s) - at(t.bank[..], t, s) * q - q * q * 0.0009
     // Streets are never quite flat.
     y += 0.0035 * ((s * 0.71 + o * 0.9).sin() + (s * 0.23 - o * 0.4).sin() + 0.5 * (s * 2.3).sin())
     let e = o.abs() - t.half
@@ -382,8 +382,8 @@ pub fn step(mut c: Car, t: Track, d: Drive, wet: f32) {
     // ---- the body
     // A slope pushes back along the road and down the camber.
     let i = c.at.i
-    let climb = at(t.rise, t, c.at.s)
-    let lean = at(t.bank, t, c.at.s)
+    let climb = at(t.rise[..], t, c.at.s)
+    let lean = at(t.bank[..], t, c.at.s)
     let off = wrap_angle(c.yaw - atan2(t.tx[i], t.tz[i]))
     let push_f = 0.0 - lift * (climb * off.cos() - lean * off.sin())
     let push_s = lift * (climb * off.sin() + lean * off.cos())

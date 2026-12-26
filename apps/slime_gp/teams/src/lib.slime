@@ -1,0 +1,63 @@
+//! Ten teams and twenty drivers. All of them are made up.
+use gp_math.*
+
+pub const TEAMS: u32 = 10u32
+pub const FIELD: u32 = 20u32
+
+@copy
+pub struct Team {
+    /// Paint: main, second and third colour, and the pattern (0 to 4).
+    pub a: vec3, pub b: vec3, pub c: vec3, pub cut: u32,
+    /// The colour that stands for the team on the display.
+    pub sign: vec3,
+    pub power: f32, pub wings: f32, pub drag: f32, pub grip: f32,
+}
+@no_alloc
+pub fn team(k: u32) -> Team {
+    match k {
+        0u32 => Team { a: vec3(0.012, 0.050, 0.030), b: vec3(0.28, 0.80, 0.04), c: vec3(0.85, 0.86, 0.84), cut: 0u32, sign: vec3(0.40, 0.92, 0.12), power: 1.0, wings: 1.0, drag: 1.0, grip: 1.0 },
+        1u32 => Team { a: vec3(0.55, 0.045, 0.012), b: vec3(0.02, 0.02, 0.022), c: vec3(0.95, 0.55, 0.10), cut: 2u32, sign: vec3(0.95, 0.26, 0.08), power: 1.012, wings: 1.005, drag: 1.0, grip: 1.003 },
+        2u32 => Team { a: vec3(0.72, 0.73, 0.72), b: vec3(0.03, 0.16, 0.52), c: vec3(0.80, 0.05, 0.05), cut: 1u32, sign: vec3(0.24, 0.48, 0.98), power: 1.008, wings: 1.010, drag: 1.005, grip: 1.002 },
+        3u32 => Team { a: vec3(0.70, 0.22, 0.01), b: vec3(0.015, 0.03, 0.10), c: vec3(0.02, 0.38, 0.70), cut: 0u32, sign: vec3(1.0, 0.52, 0.05), power: 1.004, wings: 1.012, drag: 1.0, grip: 1.003 },
+        4u32 => Team { a: vec3(0.010, 0.10, 0.13), b: vec3(0.02, 0.58, 0.52), c: vec3(0.90, 0.92, 0.92), cut: 3u32, sign: vec3(0.10, 0.80, 0.74), power: 1.010, wings: 0.998, drag: 0.995, grip: 1.0 },
+        5u32 => Team { a: vec3(0.10, 0.02, 0.30), b: vec3(0.72, 0.62, 0.95), c: vec3(0.95, 0.75, 0.10), cut: 4u32, sign: vec3(0.62, 0.42, 1.0), power: 0.996, wings: 1.0, drag: 0.996, grip: 0.999 },
+        6u32 => Team { a: vec3(0.012, 0.018, 0.045), b: vec3(0.62, 0.42, 0.10), c: vec3(0.75, 0.75, 0.72), cut: 1u32, sign: vec3(0.86, 0.70, 0.34), power: 0.998, wings: 0.994, drag: 1.0, grip: 0.999 },
+        7u32 => Team { a: vec3(0.72, 0.70, 0.62), b: vec3(0.55, 0.015, 0.05), c: vec3(0.02, 0.02, 0.02), cut: 2u32, sign: vec3(0.93, 0.92, 0.88), power: 0.992, wings: 0.996, drag: 1.0, grip: 0.998 },
+        8u32 => Team { a: vec3(0.70, 0.06, 0.28), b: vec3(0.03, 0.08, 0.34), c: vec3(0.90, 0.90, 0.92), cut: 4u32, sign: vec3(1.0, 0.36, 0.62), power: 0.994, wings: 0.990, drag: 1.002, grip: 0.997 },
+        _ => Team { a: vec3(0.018, 0.018, 0.020), b: vec3(0.70, 0.62, 0.02), c: vec3(0.70, 0.62, 0.02), cut: 3u32, sign: vec3(0.96, 0.88, 0.10), power: 0.990, wings: 0.988, drag: 1.004, grip: 0.997 }
+    }
+}
+@no_alloc
+pub fn driver_name(k: u32) -> str {
+    match k {
+        0u32 => "VOSS", 1u32 => "TANAKA", 2u32 => "ROSSETTI", 3u32 => "OKAFOR", 4u32 => "LINDQVIST", 5u32 => "MOREAU", 6u32 => "HALE", 7u32 => "ARSLAN",
+        8u32 => "KOWALSKI", 9u32 => "CASTELLO", 10u32 => "BRANDT", 11u32 => "NGUYEN", 12u32 => "DUBOIS", 13u32 => "MACRAE", 14u32 => "ADEYEMI", 15u32 => "IVANOV",
+        16u32 => "WINTER", 17u32 => "KAPOOR", 18u32 => "OLSEN", _ => "FERREIRA"
+    }
+}
+@no_alloc
+pub fn driver_code(k: u32) -> str {
+    match k {
+        0u32 => "VOS", 1u32 => "TAN", 2u32 => "ROS", 3u32 => "OKA", 4u32 => "LIN", 5u32 => "MOR", 6u32 => "HAL", 7u32 => "ARS",
+        8u32 => "KOW", 9u32 => "CAS", 10u32 => "BRA", 11u32 => "NGU", 12u32 => "DUB", 13u32 => "MAC", 14u32 => "ADE", 15u32 => "IVA",
+        16u32 => "WIN", 17u32 => "KAP", 18u32 => "OLS", _ => "FER"
+    }
+}
+@no_alloc
+pub fn driver_number(k: u32) -> u32 {
+    let n = [44u32, 8u32, 16u32, 71u32, 64u32, 32u32, 4u32, 28u32, 61u32, 19u32, 27u32, 88u32, 35u32, 13u32, 52u32, 90u32, 20u32, 57u32, 6u32, 73u32]
+    n[k % 20u32]
+}
+/// How good a driver is, from 0 to 1, and how bold.
+@no_alloc
+pub fn driver_skill(k: u32) -> vec2 {
+    let s = [0.90, 0.80, 1.0, 0.86, 0.96, 0.82, 0.92, 0.84, 0.88, 0.74, 0.70, 0.62, 0.72, 0.56, 0.60, 0.44, 0.50, 0.36, 0.42, 0.28]
+    let b = [0.7, 0.5, 0.9, 0.8, 0.6, 0.5, 0.95, 0.4, 0.7, 0.6, 0.5, 0.8, 0.4, 0.9, 0.5, 0.6, 0.3, 0.7, 0.5, 0.8]
+    vec2(s[k % 20u32], b[k % 20u32])
+}
+/// Points for a place, counted from 0.
+@no_alloc
+pub fn points(place: u32) -> u32 {
+    let p = [25u32, 18u32, 15u32, 12u32, 10u32, 8u32, 6u32, 4u32, 2u32, 1u32]
+    if place < 10u32 { p[place] } else { 0u32 }
+}

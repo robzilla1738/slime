@@ -336,7 +336,7 @@ pub fn frontage(mut p: Plan, t: Track, l: Land, mut s: Scene, mut c: Clay, sg: f
         let wall = at(if sg < 0.0 { t.wl } else { t.wr }, t, mid)
         let q = spot(t, mid, sg * (wall + 8.4 + d * 0.5))
         // The front looks at the road.
-        let yaw = atan2(at(t.tx, t, mid), at(t.tz, t, mid)) + (if sg < 0.0 { HALF_PI * -1.0 } else { HALF_PI })
+        let yaw = atan2(at(t.tx[..], t, mid), at(t.tz[..], t, mid)) + (if sg < 0.0 { HALF_PI * -1.0 } else { HALF_PI })
         let mut st = onto(stand_id(), q, yaw)
         let road = q.y
         if !free(p, t, l, st, w, d, 6.6) { continue }
