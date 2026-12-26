@@ -22,7 +22,7 @@ Opt-in deterministic replay (`.slimerun` / `SLMRUN01`, `@world`, `Tape<I>`, `Run
    - Shared `@copy` structs, `@storage` helper forwarding, `@cpu_gpu` dual kernels, `@interpolate(flat)`, explicit `@binding(group, slot)` collision checks (`E0331`), pre-Naga derivative/barrier uniformity (`E_GPU_DIVERGENT_DERIVATIVE`, `E_GPU_DIVERGENT_BARRIER`), `E_GPU_BINDING_ALIAS`, `slime gpu cost`, and a deterministic `slime-vm` `--gpu-oracle`.
 
 3. **Explicit Capabilities, OS/Test Sandboxing & Single Error Channel**
-   - External effects (`Gpu`, `Input`, `Audio`, `Clock`, `Window`, `Fs`, `Net`, `Random`, `Env`, `Args`) appear in `uses { ... }` and specialize statically via `with { ... }`. `slime run` receives real OS providers (recording calls); `slime test` sandboxes to `Console` unless overridden.
+   - External effects (`Gpu`, `Input`, `Audio`, `Clock`, `Window`, `Fs`, `Net`, `Random`, `Env`, `Args`) appear in `uses { ... }` and specialize statically via `with { ... }`. See the [capability table](04-capabilities-and-worlds.md) for the source operations available with each provider.
    - Error handling uses one value channel: `Result<T, E>` (and `Option<T>`) with `?`. There is no `null` and there are no exceptions.
 
 4. **Deterministic Replay, `0 ULP` Math, Safety & Verification Contracts**

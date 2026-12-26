@@ -75,8 +75,8 @@ fn capability_typos_providers_arity_and_user_caps() {
         ("fn f() uses { Clock } { Clock.bananas(1) }", "Clock.delta_secs"),
         ("fn f() uses { Input } { Input.hld(1) }", "Input.held"),
         ("fn f() uses { Gpu } { Gpu.disptch() }", "Gpu.dispatch"),
-        ("fn f() uses { Net } { Net.launch() }", "Net.Mock"),
-        ("fn f() uses { Fs } { Fs.read(\"a\") }", "Fs.Memory"),
+        ("fn f() uses { Net } { Net.launch() }", "Net.Mock` is a provider"),
+        ("fn f() uses { Fs } { Fs.read(\"a\") }", "Fs.Memory` is a provider"),
         ("fn f() { with { Clock.Memory() } {} }", "Clock.delta_secs"),
         ("fn f() { with { Gpu.Bogus } {} }", "Gpu.Null"),
     ];

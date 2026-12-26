@@ -3064,6 +3064,22 @@ impl<'a> MirLowerCtx<'a> {
         if override_deref || bc.is_ref_param.get(&local).copied().unwrap_or(false) {
             place = place.deref();
         }
+        // A projected parallel row has no storage for omitted fields.
+        // Resolve the first field by its declaration index before applying
+        // any remaining projections into the selected value.
+        if let Type::Struct(id) = bc.func.locals[local.index()].ty {
+            if let Some(fields) = self.t12.projected_rows.get(&id) {
+                let Some((Step::Field(field), _)) = steps.last_mut() else {
+                    self.unsupported_value(Self::mir_span(cur.span), "select a field of the partial column row");
+                    return None;
+                };
+                let Some(position) = fields.iter().position(|i| i == field) else {
+                    self.unsupported_value(Self::mir_span(expr.span), "field is absent from the column projection");
+                    return None;
+                };
+                *field = position as u32;
+            }
+        }
         for (step, projected) in steps.into_iter().rev() {
             match step {
                 Step::Field(i) => {
@@ -3439,6 +3455,9 @@ impl<'a> MirLowerCtx<'a> {
             HirExprKind::Path { res, .. } => match res {
                 Resolution::Local(hl) => {
                     if let Some(&ml) = bc.locals.get(hl) {
+                        if matches!(bc.func.locals[ml.index()].ty, Type::Struct(id) if self.t12.projected_rows.contains_key(&id)) {
+                            return self.unsupported_value(span, "select a field of the partial column row");
+                        }
                         let is_view_expr = matches!(
                             self.check.expr_types.get(&expr.id),
                             Some(Ty::View(_) | Ty::MutView(_))
@@ -4038,8 +4057,12 @@ impl<'a> MirLowerCtx<'a> {
                         }
                     }
                 }
+                let prior_diagnostics = self.diagnostics.len();
                 if let Some(place) = self.lower_place(bc, expr) {
                     return self.read_place_op(&bc.func, place);
+                }
+                if self.diagnostics.len() != prior_diagnostics {
+                    return Operand::Const(ConstValue::Unit);
                 }
                 let b_op = self.lower_expr(bc, base);
                 let b_ty = self.operand_ty(&bc.func, &b_op);

@@ -6854,7 +6854,7 @@ impl<'a> Checker<'a> {
             format!("unknown provider `{member}` on capability `{cap_name}`")
         } else if methods.is_empty() && builtin_cap_spec(cap_name).is_some() {
             format!(
-                "unknown operation `{member}` on capability `{cap_name}` (no built-in operations are defined yet; planned for v0.5 T11)"
+                "unknown operation `{member}` on capability `{cap_name}` (no built-in operations are defined for this capability)"
             )
         } else {
             format!("unknown operation `{member}` on capability `{cap_name}`")
@@ -6877,7 +6877,12 @@ impl<'a> Checker<'a> {
         } else {
             methods
         };
-        let help = if let Some((best, dist)) = nearest_match(member, candidates) {
+        let help = if !is_field && methods.is_empty() && !providers.is_empty() {
+            format!(
+                "`{cap_name}.{}` is a provider. Binding it does not add methods.",
+                providers[0]
+            )
+        } else if let Some((best, dist)) = nearest_match(member, candidates) {
             let max_len = member.chars().count().max(best.chars().count());
             let prefix = if dist <= 3 || dist * 2 <= max_len {
                 format!("did you mean `{cap_name}.{best}`?")

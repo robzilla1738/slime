@@ -26,7 +26,10 @@ host. Neither script publishes a release.
   gzip encoder with `cc -std=c11` and `-ldeflate`, and verifies the gzip
   round trip before extraction. It also enables fat LTO and one codegen
   unit for the Rust release compiler while retaining unwinding and the
-  compiler backends. This configuration applies to the Linux kit build.
+  compiler backends. [Linux kit overrides](linux-kit.toml) optimize the
+  CLI and support crates for size. Slime program optimization levels
+  stay unchanged. Both platforms group identical files in the tar stream
+  for compression and keep independent copies with their own manifest entries.
 - On macOS, install the Xcode Command Line Tools for the SDK, system
   linker, `strip` and `codesign`. Put LLVM 23 and LLD 23 before the
   Xcode tools on `PATH`. CI installs Homebrew `llvm@23` and `lld`

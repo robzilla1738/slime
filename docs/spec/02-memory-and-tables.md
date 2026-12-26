@@ -417,6 +417,67 @@ test "change the original counter" {
 }
 ```
 
+### 2.4 Bounded channel operations
+
+`Chan.bounded(capacity)` creates a channel with a bounded FIFO queue. The
+language's send and receive methods make one attempt. They return without
+waiting for space or for a message.
+
+| Method | Result |
+| ### 2.5 Parallel loops with side effects
+
+A `par for` body that returns a number contributes to a sum. A body that
+returns unit still runs once per element. The loop joins its workers before
+the next statement. Iteration order is unspecified, so use an atomic counter
+when many iterations update the same count.
+
+In `par for index, value in 3u64..6u64`, the `usize` index starts at zero
+and the value starts at three. A read-only `columns` projection provides
+only the selected, copyable fields. Passing the entire row to a function
+requires selecting all of its fields.
+
+```slime,run
+pub fn main() {
+    let a = AtomicU64.new(0u64)
+    par for i in 0usize..8usize { let _ = a.fetch_add(1u64) }
+    assert a.load() == 8u64
+}
+```
+
+--- | --- |
+| `send(value) -> bool` | `true` if the value was queued. `false` if the queue was full or the channel was closed. A non-`Copy` argument is moved at the call. |
+| `recv() -> Option<T>` | `Some(value)` removes and returns the oldest queued value. `None` means the queue was empty, whether the channel was open or closed. |
+| `try_recv() -> i32` | `1` removes the oldest queued value and returns only the status. `0` means empty and open. `-1` means empty and closed. |
+| `close()` | Closes the channel to future sends. Already queued values stay available to receive. |
+
+Treat `None` as end of stream only after establishing that no further send
+can succeed. This example joins the producer before closing and draining.
+The two successful sends fit in the buffer before the join.
+
+```slime,run
+pub fn main() -> i32 {
+    let ch: Chan<i32> = Chan.bounded(2usize)
+    assert ch.try_recv() == 0i32
+    assert match ch.recv() { None => true, Some(_) => false }
+
+    tasks {
+        spawn {
+            assert ch.send(11i32)
+            assert ch.send(42i32)
+            assert !ch.send(73i32)
+        }
+    }
+    ch.close()
+    assert ch.try_recv() == 1i32
+    let value = match ch.recv() { Some(v) => v, None => 0i32 }
+    assert value == 42i32
+    assert ch.try_recv() == -1i32
+    assert match ch.recv() { None => true, Some(_) => false }
+    assert !ch.send(73i32)
+    value
+}
+```
+
 ---
 
 ## 3. Handle-Free `columns<T>` & Disjoint Projections
@@ -583,7 +644,7 @@ pub fn bad(early: bool) -> Result<i64, i32> {
 ## 6. Deterministic `Map`/`Set`, `@no_alloc` & Trap Codes
 
 - **`Map<K, V>` and `Set<T>`** preserve insertion order with a fixed platform-independent hash (power-of-2 deterministic maps; identical iteration and snapshots across native and `wasm32`). Full-record collection views add `Option<view V>`, `get_mut`, `.entry(...)` (`or_insert`/`or_insert_with`, single-use `E0407`), `map[k]` indexing (`BOUNDS` trap if missing), and UTF-8 slicing (`E0404`/boundary traps). Text keys (`Map<String, V>` for both `Copy` and non-`Copy` `V`, `Map<str, V>`, `Set<String>`, `Set<str>`) accept zero-alloc `str` lookups (`m.get("alice")`), with RAII drops on overwrite, `remove`, `clear`, rehash, and scope exit.
-- **Dynamic dispatch, `Shared<T>`, and concurrency (`T10` / `T12`):** Acyclic `Shared<T>` (`Shared.new(take v)`, `.clone()`, `.get()`, rejecting interior mutability/`FnOnce`/`dyn Trait` with `E0330`), borrowed `dyn Trait` (non-`Copy` view, `E0401` in containers, `E0409` on escape), owned `Box<dyn Trait>`, and stored `Fn`/`FnMut`/`FnOnce` closures (`E0331`/`E0510` in `@no_alloc`/`@gpu`, `E0405` on `mut self` through immutable receiver) are live end-to-end across VM, Cranelift, native LLVM, and `wasm32` (`6f4a1ca`). Contextual `tasks { spawn { ... } }` (borrowing outer `str`, `[T]`, `Shared<T>`, `Atomic*`, and `Chan<T>` across threads without `'static` bounds), `par for` over `Range`, `[T]`, `Vec<T>`, and `[T; N]` (binary chunk-tree `ParForReduce`), `AtomicU64`/`AtomicBool`, non-enqueueing `Chan.try_send`/`try_recv`, and `Lock` (`.with(...)`, LIFO `@on_cancel`) are live end-to-end across `.slime` syntax, checker, lowering, and all 4 backends (`5e42de0`, `b2f23fd`, `b531639`; `0 B` when unused).
+- **Dynamic dispatch, `Shared<T>`, and concurrency (`T10` / `T12`):** Acyclic `Shared<T>` (`Shared.new(take v)`, `.clone()`, `.get()`, rejecting interior mutability/`FnOnce`/`dyn Trait` with `E0330`), borrowed `dyn Trait` (non-`Copy` view, `E0401` in containers, `E0409` on escape), owned `Box<dyn Trait>`, and stored `Fn`/`FnMut`/`FnOnce` closures (`E0331`/`E0510` in `@no_alloc`/`@gpu`, `E0405` on `mut self` through immutable receiver) are live end-to-end across VM, Cranelift, native LLVM, and `wasm32` (`6f4a1ca`). Contextual `tasks { spawn { ... } }` (borrowing outer `str`, `[T]`, `Shared<T>`, `Atomic*`, and `Chan<T>` across threads without `'static` bounds), `par for` over `Range`, `[T]`, `Vec<T>`, and `[T; N]` (binary chunk-tree `ParForReduce`), `AtomicU64`/`AtomicBool`, [bounded channel operations](#24-bounded-channel-operations), and `Lock` (`.with(...)`, LIFO `@on_cancel`) are live end-to-end across `.slime` syntax, checker, lowering, and all 4 backends (`5e42de0`, `b2f23fd`, `b531639`; `0 B` when unused).
 
 ```slime,run
 trait Price {

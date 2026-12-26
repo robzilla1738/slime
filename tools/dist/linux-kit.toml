@@ -1,0 +1,10 @@
+# Only the offline Linux SDK uses these Cargo overrides. Keep the default
+# release optimization for the compiler pipeline, VM, runtime and backends.
+[profile.release.package]
+slime-app = { opt-level = "s" }
+slime-cli = { opt-level = "s" }
+slime-debug = { opt-level = "s" }
+slime-diagnostics = { opt-level = "s" }
+slime-interop = { opt-level = "s" }
+slime-lsp = { opt-level = "s" }
+slime-pkg = { opt-level = "s" }

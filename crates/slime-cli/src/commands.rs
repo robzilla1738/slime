@@ -955,20 +955,23 @@ pub fn cmd_run(
             }
         }
         RunBackend::Native => {
-            let (entry_sym, ir_owned);
             let opts = CodegenOptions {
                 target: Target::Native,
                 opt_level: OptLevel::O3,
+                // The native harness calls this exact function, including a
+                // private entry that the module's tests and exports never use.
+                wasm_exports: vec![target_name.clone()],
                 ..CodegenOptions::default()
             };
             let emitted = emit_module(&mir, &opts).map_err(|e| e.to_string())?;
-            if target_name == "main" {
-                entry_sym = "__slime_user_main";
-                ir_owned = rename_llvm_main(&emitted.llvm_ir);
+            // The harness owns C main even when --fn reaches Slime main
+            // indirectly through another function.
+            let entry_sym = if target_name == "main" { "__slime_user_main" } else { &target_name };
+            let ir_owned = if mir.func_by_name("main").is_some() {
+                rename_llvm_main(&emitted.llvm_ir)
             } else {
-                entry_sym = target_name.as_str();
-                ir_owned = emitted.llvm_ir;
-            }
+                emitted.llvm_ir
+            };
             let split_result = has_print && ret_ty != MirType::Unit;
             let harness = build_native_harness(entry_sym, &param_tys, &ret_ty, &vals, has_print, split_result)?;
             let bin = std::env::temp_dir().join(format!(

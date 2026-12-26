@@ -38,14 +38,16 @@ target="${CARGO_TARGET_DIR:-$work/target}"
 cd "$work"
 find crates -type f -exec touch {} +
 encoder=
+build=(cargo build --target-dir "$target" --release --locked --offline -p slime-cli)
 if [[ "$platform" == "linux-x86_64" ]]; then
   # The compiler dominates the kit. Optimize across crates only for this
   # distribution build, keeping unwind support and all backends enabled.
   export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+  build+=(--config tools/dist/linux-kit.toml)
   encoder="$work/kit-gzip"
   cc -std=c11 -Wall -Wextra -Werror -O2 tools/dist/kit-gzip.c -ldeflate -o "$encoder"
 fi
-cargo build --target-dir "$target" --release --locked --offline -p slime-cli
+"${build[@]}"
 compiler="$target/release/slime"
 version="$("$compiler" --version | awk '{print $2}')"
 name="slime-$version-${rev:0:12}-$platform"
@@ -120,13 +122,18 @@ files = sorted(
     if p.is_file() and p.name != "files.sha256"
 )
 manifest = root / "files.sha256"
+first_copy = {}
+order = {}
 with manifest.open("w", newline="\n") as fh:
     for p in files:
         digest = hashlib.sha256(p.read_bytes()).hexdigest()
+        order[p] = first_copy.setdefault(digest, p)
         rel = "./" + p.relative_to(root).as_posix()
         fh.write(f"{digest}  {rel}\n")
 
-all_entries = sorted(p for p in root.rglob("*"))
+# Keep copies of the same source (e.g. the bundled package's std) within
+# DEFLATE's 32 KiB window. Each remains an independently editable file.
+all_entries = sorted(root.rglob("*"), key=lambda p: (not p.is_dir(), order.get(p, p), p))
 tar_path = archive_path.with_suffix("")
 with tarfile.open(tar_path, mode="w", format=tarfile.GNU_FORMAT) as tf:
     def add_path(p, arcname):

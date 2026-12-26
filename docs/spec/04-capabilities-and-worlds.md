@@ -8,18 +8,32 @@ Slime keeps side effects explicit through statically specialized capabilities (`
 
 Ordinary functions have no ambient access to hardware, clocks, files, sockets, or OS entropy. Side effects declare `uses { ... }` and bind concrete providers at composition boundaries via `with { ... } { ... }`:
 
-| Capability | Checked Built-in Operations | Provider Syntax | Runtime Status (`v0.5`) |
+| Capability | Checked Built-in Operations | Provider Syntax | Runtime status (`0.0.6`) |
 | :--- | :--- | :--- | :--- |
 | `Gpu` | `draw_instanced`, `dispatch`, `workgroup_barrier`, `storage_barrier` | `Gpu.Null`, `Gpu.Headless` | Active (`Gpu.Null` in `slime test`/`slime-vm`; barriers in `@gpu(compute)` and `--gpu-oracle`) |
 | `Clock` | `delta_secs() -> f32`, `now_ns()`, `unix_ms()`, `sleep_until_ns(u64)`, `poll_ready_timers()` (last four return `u64`) | `Clock.Fixed(...)` | **Active** (`runtime_active: true`; real OS in `slime run`, sandboxed in `slime test`) |
-| `Fs` | `slime-io` file/dir operations | `Fs.Memory` | **Active** (`runtime_active: true`; real OS in `slime run`, sandboxed in `slime test`) |
-| `Net` | `slime-io` TCP/DNS operations | `Net.Loopback`, `Net.Mock` | **Active** (`runtime_active: true`; real OS in `slime run`, sandboxed in `slime test`) |
-| `Random` | `slime-io` CSPRNG / deterministic PRNG | `Random.Seeded(seed: u64)` | **Active** (`runtime_active: true`; real OS in `slime run`, sandboxed in `slime test`) |
+| `Fs` | None | `Fs.Memory` | File operations exist in the Rust host only. |
+| `Net` | None | `Net.Mock` | TCP, DNS and loopback support are host APIs. |
+| `Random` | None | `Random.Seeded(seed: u64)` | The host supplies randomness. No source methods are registered. |
 | `Env` / `Args` | `slime-io` env/CLI access | `MemEnv` / `MemArgs` | **Active** (`runtime_active: true`; real OS in `slime run`, sandboxed in `slime test`) |
 | `Input` | `pressed(key)`, `held(key)`, `released(key) -> bool` | `Input.Scripted([(tick, ev), ...])` | Type-checked in library `uses { Input }` functions; `E0315` in `main`/`test` until host input wiring |
 | `Window` / `Audio` | *(reserved for window/audio host capabilities)* | `Window.Virtual(w, h)`, `Audio.Capture` | Provider syntax reserved; calls fail with `E0310` |
 
-**OS vs zero-syscall test sandboxing (`T11`):** Private helpers infer `uses { ... }` automatically while `pub fn` package boundaries require explicit `uses { ... }` (`E0315` with machine-applicable fix hints). `slime run` receives real OS providers (`slime-io::os`, recording capability invocations into `host_caps.trace` and persisting them on `--save-run` or crash). `slime test` exposes **only `Console`** by default at runtime, rejecting ungranted OS calls with `TrapCode::MissingCapability` unless overridden with deterministic in-memory or user capability-trait providers (`with { Cap: [dyn] provider }`, `Fs.Memory`, `Net.Loopback`, `Clock.Fixed`, `Random.Seeded`).
+Private helpers infer `uses`. Public functions declare their required capabilities explicitly (`E0315`). The CLI supplies OS providers to `slime run` and limits `slime test` to `Console` by default. An ungranted runtime call traps with `MissingCapability`.
+
+A provider can exist without a callable Slime operation. The [host implementations](../../crates/slime-cli/src/cap_providers.rs) support files and networking, but the [source checker](../../crates/slime-check/src/checker.rs) registers no methods for `Fs`, `Net` or `Random`. Neither `uses` nor a provider binding adds those methods.
+
+```slime,compile_fail(E0310)
+pub fn has_config() uses { Fs } {
+    let _ = Fs.exists("config.txt")
+}
+```
+
+```slime,compile_fail(E0310)
+pub fn resolve_name() uses { Net } {
+    let _ = Net.dns_resolve("localhost")
+}
+```
 
 ### Fixed frame deltas in callbacks
 

@@ -1211,6 +1211,33 @@ assert.equal(map.x_slime_sha256, createHash('sha256').update(wasm).digest('hex')
 }
 
 #[test]
+fn native_run_keeps_the_selected_private_entry_alongside_tests() {
+    let tmp = unique_tmp("native_entry");
+    fs::write(
+        tmp.join("program.slime"),
+        r#"
+fn main() -> i32 {
+    println("hello")
+    41i32
+}
+fn add(n: i32) -> i32 { main() + n }
+test "independent" { assert true }
+"#,
+    )
+    .expect("write program");
+    for (selection, expected) in [
+        (&[][..], "hello\n41\n"),
+        (&["--fn", "add", "--arg", "i32:1"][..], "hello\n42\n"),
+    ] {
+        let mut args = vec!["run", "program.slime", "--backend", "native", "--no-record"];
+        args.extend_from_slice(selection);
+        let out = run_slime(&args, Some(&tmp));
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+    }
+}
+
+#[test]
 fn run_json_separates_stdout_and_result_across_all_backends() {
     let tmp = unique_tmp("print_json_parity");
     let src = tmp.join("prog.slime");

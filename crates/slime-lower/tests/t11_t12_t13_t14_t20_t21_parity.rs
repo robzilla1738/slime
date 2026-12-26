@@ -1063,6 +1063,144 @@ pub fn par_slice_f64_bits() -> u64 {
 }
 
 #[test]
+fn t12_parallel_unit_bodies_execute_on_all_backends() {
+    let src = r#"
+pub fn count() -> i32 {
+    let a = AtomicU64.new(0u64)
+    par for i in 0usize..8usize { let _ = a.fetch_add(1u64) }
+    a.load().to_i32()
+}
+
+pub fn many_leaves() -> i32 {
+    let a = AtomicU64.new(0u64)
+    let start = 5u64
+    let factor = 2u64
+    par for i in start..=133u64 { let _ = a.fetch_add(i * factor) }
+    a.load().to_i32()
+}
+
+pub fn empty_bounds() -> i32 {
+    let a = AtomicU64.new(3u64)
+    par for i in 4usize..4usize { let _ = a.fetch_add(100u64) }
+    par for i in 7i32..=2i32 { let _ = a.fetch_add(100u64) }
+    par for i in a.fetch_add(1u64)..a.fetch_add(2u64) { let _ = a.fetch_add(i) }
+    par for i in 10u64..a.load() { let _ = a.fetch_add(100u64) }
+    a.load().to_i32()
+}
+
+pub fn signed_range() -> i32 {
+    let a = AtomicU64.new(0u64)
+    par for i in -2i32..=2i32 { let _ = a.fetch_add((i + 3i32).to_u64()) }
+    a.load().to_i32()
+}
+
+fn upper(mut low: u64) -> u64 {
+    low = 8u64
+    5u64
+}
+
+pub fn capture_lower_first() -> i32 {
+    let a = AtomicU64.new(0u64)
+    let mut low = 2u64
+    par for i in low..upper(mut low) { let _ = a.fetch_add(i) }
+    a.load().to_i32() + low.to_i32()
+}
+
+pub fn unit_tail() -> i32 {
+    let a = AtomicU64.new(0u64)
+    par for i in 1u64..=1u64 { a.store(i) }
+    a.load().to_i32()
+}
+
+pub fn sequences() -> i32 {
+    let a = AtomicU64.new(0u64)
+    let xs = [1u64, 3u64, 7u64]
+    par for x in xs { let _ = a.fetch_add(x) }
+    let sl: [u64] = xs[1usize..]
+    par for x in sl { let _ = a.fetch_add(x * 2u64) }
+    let mut ys: Vec<u64> = Vec.new()
+    par for y in ys { let _ = a.fetch_add(100u64) }
+    ys.push(5u64)
+    par for y in ys { let _ = a.fetch_add(y * 3u64) }
+    a.load().to_i32()
+}
+"#;
+    let mir = compile_mir_opts("unit_par", src, PointerWidth::W64, Edition::V05, None, false);
+    let dispatches = mir.functions.iter().filter(|f| {
+        matches!(f.intrinsic, Some(slime_mir::MirIntrinsic::ParForReduce { .. }))
+    }).count();
+    assert_eq!(dispatches, 13);
+    run_4_backends_i32("unit_par", src, &[
+        ("count", 8),
+        ("many_leaves", 129 * (5 + 133)),
+        ("empty_bounds", 9),
+        ("signed_range", 15),
+        ("capture_lower_first", 17),
+        ("unit_tail", 1),
+        ("sequences", 46),
+    ], true);
+}
+
+#[test]
+fn t12_indexed_parallel_ranges_distinguish_offset_from_value() {
+    let src = r#"
+pub fn indexed() -> i32 {
+    let a = AtomicU64.new(0u64)
+    par for n, i in 3u64..6u64 { let _ = a.fetch_add(n.to_u64() * 10u64 + i) }
+    a.load().to_i32()
+}
+pub fn reduced() -> i32 {
+    let start = -1i32
+    par for n, i in start..=1i32 { n.to_i32() * 10i32 + i }
+}
+"#;
+    run_4_backends_i32("indexed_par", src, &[("indexed", 42), ("reduced", 30)], true);
+}
+
+#[test]
+fn t12_parallel_column_views_preserve_projection_and_declaration_order() {
+    let src = r#"
+@copy
+struct Sample { id: i32, tag: i32, weight: i32 }
+
+fn selected(xs: columns<Sample, weight, id>, gain: i32) -> i32 {
+    let total = AtomicU64.new(0u64)
+    par for i, row in xs {
+        let value = row.id * gain + row.weight + i.to_i32()
+        let _ = total.fetch_add(value.to_u64())
+    }
+    total.load().to_i32()
+}
+
+fn score(x: Sample) -> i32 { x.weight * 100i32 + x.id * 10i32 + x.tag }
+
+pub fn rows() -> i32 {
+    let mut c = columns.<Sample>.with_capacity(4u32)
+    let empty = selected(c.project(weight, id), 100i32)
+    c.push(Sample { id: 1i32, tag: 2i32, weight: 3i32 })
+    c.push(Sample { id: 4i32, tag: 5i32, weight: 6i32 })
+    let partial = selected(c.project(weight, id), 100i32)
+    let full = par for row in c.project(weight, id, tag) { score(row) }
+    empty + partial + full
+}
+"#;
+    run_4_backends_i32("par_columns", src, &[("rows", 510 + 312 + 645)], true);
+    for (edit, reason) in [
+        ("row.tag", "absent from the column projection"),
+        ("score(row)", "partial column row"),
+    ] {
+        let wrong = src.replace("row.id * gain", edit);
+        let parsed = parse_with_edition(FileId(0), &wrong, Edition::V05);
+        let hir = lower_module(ModuleId(0), &parsed.module);
+        let check = check_module_with_options(&hir, PointerWidth::W64, Edition::V05, None, false);
+        assert!(!check.diagnostics.has_errors(), "{:?}", check.diagnostics);
+        let errors = lower_to_mir_with_embed_root("bad_projection", &hir, &check, BuildProfile::Dev, None)
+            .expect_err("a partial projection does not supply the missing fields");
+        assert!(errors.iter().any(|e| e.message.contains(reason)), "{errors:?}");
+    }
+}
+
+#[test]
 fn t12_bound_spawns_join_before_buffer_reuse() {
     let src = r#"
 pub fn finish_early() -> i32 {
