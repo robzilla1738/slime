@@ -158,6 +158,32 @@ pub enum BuiltinSym {
     ClosureFnMut,
     /// `FnOnce(A) -> R` (stored consuming closure).
     ClosureFnOnce,
+    /// `Ptr<T>` (immutable raw C pointer, `trusted = true` only).
+    Ptr,
+    /// `MutPtr<T>` (mutable raw C pointer, `trusted = true` only).
+    MutPtr,
+    /// `Secret<T>` (redacted value disallowed in `print`/`println`/`fmt_into`/interpolation).
+    Secret,
+    /// Contextual `stored table<T>` / `stored Map<K, V>` persistence marker.
+    Stored,
+    /// `Chan<T>` bounded MPMC channel handle.
+    Chan,
+    /// `Lock<T>` fair FIFO ticket lock handle.
+    Lock,
+    /// `AtomicU64` sequentially-consistent atomic counter.
+    AtomicU64,
+    /// `AtomicBool` sequentially-consistent atomic flag.
+    AtomicBool,
+    /// `embed("relative/path")` compile-time byte-slice embedding.
+    FnEmbed,
+    /// `sql_check.<T>("SELECT ...")` comptime SQL schema validation.
+    FnSqlCheck,
+    /// Contextual `tasks { ... }` structured concurrency scope.
+    FnTasks,
+    /// Contextual `spawn { ... }` child task inside `tasks { ... }`.
+    FnSpawn,
+    /// Contextual `par for ...` deterministic parallel reduction.
+    FnParFor,
     /// `Tape<I>`
     Tape,
     /// `Run<W, I>`
@@ -350,6 +376,18 @@ impl BuiltinSym {
             "Fn" => Self::ClosureFn,
             "FnMut" => Self::ClosureFnMut,
             "FnOnce" => Self::ClosureFnOnce,
+            "Ptr" => Self::Ptr,
+            "MutPtr" => Self::MutPtr,
+            "Secret" => Self::Secret,
+            "Chan" => Self::Chan,
+            "Lock" => Self::Lock,
+            "AtomicU64" => Self::AtomicU64,
+            "AtomicBool" => Self::AtomicBool,
+            "embed" => Self::FnEmbed,
+            "sql_check" => Self::FnSqlCheck,
+            "__slime_tasks" => Self::FnTasks,
+            "__slime_spawn" => Self::FnSpawn,
+            "__slime_par_for" => Self::FnParFor,
             "Tape" => Self::Tape,
             "Run" => Self::Run,
             "Branch" => Self::Branch,

@@ -672,7 +672,7 @@ impl Formatter {
         match &ty.kind {
             TypeKind::Path(p)
                 if p.segments.len() == 1
-                    && matches!(p.segments[0].ident.name.as_str(), "view" | "mut" | "dyn")
+                    && matches!(p.segments[0].ident.name.as_str(), "view" | "mut" | "dyn" | "stored")
                     && p.segments[0].generics.len() == 1 =>
             {
                 if let GenericArg::Type(inner) = &p.segments[0].generics[0] {
@@ -1008,6 +1008,39 @@ impl Formatter {
                 turbofish,
                 args,
             } => {
+                if turbofish.is_empty() && args.len() == 1 {
+                    if let ExprKind::Path(p) = &callee.kind {
+                        if p.segments.len() == 1 {
+                            match p.segments[0].ident.name.as_str() {
+                                "__slime_tasks" => {
+                                    if let ExprKind::Block(b) = &args[0].value.kind {
+                                        self.out.push_str("tasks ");
+                                        self.fmt_block(b);
+                                        if wrap { self.out.push(')'); }
+                                        return;
+                                    }
+                                }
+                                "__slime_spawn" => {
+                                    if let ExprKind::Closure { body, .. } = &args[0].value.kind {
+                                        if let ExprKind::Block(b) = &body.kind {
+                                            self.out.push_str("spawn ");
+                                            self.fmt_block(b);
+                                            if wrap { self.out.push(')'); }
+                                            return;
+                                        }
+                                    }
+                                }
+                                "__slime_par_for" => {
+                                    self.out.push_str("par ");
+                                    self.fmt_expr(&args[0].value, ctx);
+                                    if wrap { self.out.push(')'); }
+                                    return;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
                 self.fmt_postfix_base(callee, ctx);
                 if !turbofish.is_empty() {
                     self.out.push('.');
@@ -1141,6 +1174,21 @@ impl Formatter {
                 for (i, p) in providers.iter().enumerate() {
                     if i > 0 {
                         self.out.push_str(", ");
+                    }
+                    if let ExprKind::Call { callee, args, .. } = &p.kind {
+                        if args.len() == 1 {
+                            if let Some(lbl) = &args[0].label {
+                                if matches!(lbl.name.as_str(), "provide" | "provide_dyn") {
+                                    self.fmt_expr(callee, ExprCtx::Normal);
+                                    self.out.push_str(": ");
+                                    if lbl.name == "provide_dyn" {
+                                        self.out.push_str("dyn ");
+                                    }
+                                    self.fmt_expr(&args[0].value, ExprCtx::Normal);
+                                    continue;
+                                }
+                            }
+                        }
                     }
                     self.fmt_expr(p, ExprCtx::Normal);
                 }

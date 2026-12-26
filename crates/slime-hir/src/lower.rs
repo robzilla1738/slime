@@ -2387,6 +2387,16 @@ impl<'a> LowerCtx<'a> {
                     }
                 } else if segments.len() == 1
                     && path.segments[0].generics.len() == 1
+                    && segments[0] == "stored"
+                {
+                    let user_res = self.resolve_type_path(&segments, path.span);
+                    if user_res == Resolution::Error {
+                        Resolution::Builtin(BuiltinSym::Stored)
+                    } else {
+                        user_res
+                    }
+                } else if segments.len() == 1
+                    && path.segments[0].generics.len() == 1
                     && matches!(segments[0].as_str(), "Fn" | "FnMut" | "FnOnce")
                 {
                     let sym = match segments[0].as_str() {

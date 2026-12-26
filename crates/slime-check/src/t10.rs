@@ -21,6 +21,10 @@ pub(super) fn contains_interior_mutability(hir: &HirModule, ty: &Ty) -> Option<S
 fn interior_mut_inner(hir: &HirModule, ty: &Ty, visited: &mut HashSet<DefId>) -> Option<String> {
     match ty {
         Ty::MutView(_) => Some("mutable view `mut ...`".to_owned()),
+        Ty::MutPtr(_) => Some("raw mutable pointer `MutPtr<T>`".to_owned()),
+        Ty::Lock(_) => Some("interior lock `Lock<T>`".to_owned()),
+        Ty::Chan(_) => Some("mutable channel `Chan<T>`".to_owned()),
+        Ty::AtomicU64 | Ty::AtomicBool => Some("atomic cell".to_owned()),
         Ty::Named(did, args) => {
             if let Some(s) = hir.structs.get(did) {
                 if is_mutable_interior_name(&s.name) {
@@ -383,7 +387,6 @@ impl Checker<'_> {
                     ret: Box::new(Ty::Bool),
                     needs: Vec::new(),
                 };
-                self.require_inline_iter_closure(&args[0].value, method);
                 let got = self.check_expr(&args[0].value, Some(&pred));
                 if !self.tctx.unify(&got, &pred) {
                     self.type_mismatch(args[0].span, &pred, &got);
@@ -451,7 +454,6 @@ impl Checker<'_> {
                     ret: Box::new(Ty::Bool),
                     needs: Vec::new(),
                 };
-                self.require_inline_iter_closure(&args[0].value, method);
                 let got = self.check_expr(&args[0].value, Some(&pred));
                 if !self.tctx.unify(&got, &pred) {
                     self.type_mismatch(args[0].span, &pred, &got);

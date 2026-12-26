@@ -28,7 +28,8 @@ fn walk(ty: &Ty, storage: Storage, uses: &Uses, visit: &mut dyn FnMut(&Ty, Stora
             }
         }
         Ty::Option(t) | Ty::Array(t, _) | Ty::Range(t) | Ty::DiffWitness(t) | Ty::Owned(t) | Ty::Iter(t) => child(t, storage),
-        Ty::Shared(t) => child(t, Indirect),
+        Ty::Shared(t) | Ty::Ptr(t) | Ty::MutPtr(t) | Ty::Chan(t) | Ty::Lock(t) => child(t, Indirect),
+        Ty::Secret(t) => child(t, storage),
         Ty::Tuple(fields) => fields.iter().for_each(|t| child(t, storage)),
         Ty::Result(a, b) => {
             child(a, storage);

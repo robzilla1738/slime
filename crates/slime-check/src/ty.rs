@@ -274,6 +274,20 @@ pub enum Ty {
     },
     /// Zero-allocation fused iterator pipeline descriptor over elements of type `T`.
     Iter(Box<Ty>),
+    /// Raw immutable C pointer `Ptr<T>` (`trusted = true` only).
+    Ptr(Box<Ty>),
+    /// Raw mutable C pointer `MutPtr<T>` (`trusted = true` only).
+    MutPtr(Box<Ty>),
+    /// Redacted value `Secret<T>` disallowed in `print`/`println`/`fmt_into`/interpolation.
+    Secret(Box<Ty>),
+    /// Bounded MPMC channel handle `Chan<T>`.
+    Chan(Box<Ty>),
+    /// Fair FIFO ticket lock protecting `T` (`Lock<T>`).
+    Lock(Box<Ty>),
+    /// Sequentially-consistent atomic `u64` cell.
+    AtomicU64,
+    /// Sequentially-consistent atomic `bool` cell.
+    AtomicBool,
     /// `Tape<I>`
     Tape(Box<Ty>),
     /// `Run<W, I>`
@@ -391,6 +405,14 @@ impl Ty {
             BuiltinSym::StrSpan64 => Self::StrSpan64,
             BuiltinSym::Owned => Self::Owned(Box::new(arg0(Self::Error))),
             BuiltinSym::Shared => Self::Shared(Box::new(arg0(Self::Error))),
+            BuiltinSym::Ptr => Self::Ptr(Box::new(arg0(Self::Error))),
+            BuiltinSym::MutPtr => Self::MutPtr(Box::new(arg0(Self::Error))),
+            BuiltinSym::Secret => Self::Secret(Box::new(arg0(Self::Error))),
+            BuiltinSym::Stored => arg0(Self::Error),
+            BuiltinSym::Chan => Self::Chan(Box::new(arg0(Self::Error))),
+            BuiltinSym::Lock => Self::Lock(Box::new(arg0(Self::Error))),
+            BuiltinSym::AtomicU64 => Self::AtomicU64,
+            BuiltinSym::AtomicBool => Self::AtomicBool,
             BuiltinSym::Box => match arg0(Self::Error) {
                 Self::DynTrait(tid) => Self::BoxDyn(tid),
                 Self::Named(id, _) => Self::BoxDyn(id),
@@ -481,6 +503,13 @@ impl Ty {
                 format!("{}({}) -> {}", kind.as_str(), ps.join(", "), ret.display(hir))
             }
             Self::Iter(elem) => format!("Iter<{}>", elem.display(hir)),
+            Self::Ptr(t) => format!("Ptr<{}>", t.display(hir)),
+            Self::MutPtr(t) => format!("MutPtr<{}>", t.display(hir)),
+            Self::Secret(t) => format!("Secret<{}>", t.display(hir)),
+            Self::Chan(t) => format!("Chan<{}>", t.display(hir)),
+            Self::Lock(t) => format!("Lock<{}>", t.display(hir)),
+            Self::AtomicU64 => "AtomicU64".to_owned(),
+            Self::AtomicBool => "AtomicBool".to_owned(),
             Self::Tape(i) => format!("Tape<{}>", i.display(hir)),
             Self::Run(w, i) => format!("Run<{}, {}>", w.display(hir), i.display(hir)),
             Self::Branch(w, i, p) => {
@@ -564,6 +593,8 @@ impl Ty {
             | Self::FmtError
             | Self::ComptimeField
             | Self::ComptimeVariant
+            | Self::Ptr(_)
+            | Self::MutPtr(_)
             | Self::Error => true,
             Self::Option(t) => t.is_copy_inner(hir, visiting),
             Self::Result(t, e) => {
@@ -595,6 +626,11 @@ impl Ty {
             | Self::Set(_)
             | Self::Owned(_)
             | Self::Shared(_)
+            | Self::Secret(_)
+            | Self::Chan(_)
+            | Self::Lock(_)
+            | Self::AtomicU64
+            | Self::AtomicBool
             | Self::BoxDyn(_)
             | Self::Closure { .. }
             | Self::Iter(_)
@@ -751,6 +787,11 @@ impl TypeCtx {
             Ty::Set(t) => Ty::Set(Box::new(self.zonk(&t, default_literals))),
             Ty::Owned(v) => Ty::Owned(Box::new(self.zonk(&v, default_literals))),
             Ty::Shared(t) => Ty::Shared(Box::new(self.zonk(&t, default_literals))),
+            Ty::Ptr(t) => Ty::Ptr(Box::new(self.zonk(&t, default_literals))),
+            Ty::MutPtr(t) => Ty::MutPtr(Box::new(self.zonk(&t, default_literals))),
+            Ty::Secret(t) => Ty::Secret(Box::new(self.zonk(&t, default_literals))),
+            Ty::Chan(t) => Ty::Chan(Box::new(self.zonk(&t, default_literals))),
+            Ty::Lock(t) => Ty::Lock(Box::new(self.zonk(&t, default_literals))),
             Ty::Closure { kind, params, ret } => Ty::Closure {
                 kind,
                 params: params
@@ -896,6 +937,11 @@ impl TypeCtx {
             (Ty::Set(a), Ty::Set(b)) => self.unify(&a, &b),
             (Ty::Owned(a), Ty::Owned(b)) => self.unify(&a, &b),
             (Ty::Shared(a), Ty::Shared(b)) => self.unify(&a, &b),
+            (Ty::Ptr(a), Ty::Ptr(b)) => self.unify(&a, &b),
+            (Ty::MutPtr(a), Ty::MutPtr(b)) => self.unify(&a, &b),
+            (Ty::Secret(a), Ty::Secret(b)) => self.unify(&a, &b),
+            (Ty::Chan(a), Ty::Chan(b)) => self.unify(&a, &b),
+            (Ty::Lock(a), Ty::Lock(b)) => self.unify(&a, &b),
             (Ty::DynTrait(a), Ty::DynTrait(b)) => a == b,
             (Ty::BoxDyn(a), Ty::BoxDyn(b)) => a == b,
             (Ty::Iter(a), Ty::Iter(b)) => self.unify(&a, &b),
@@ -1040,6 +1086,11 @@ impl TypeCtx {
             | Ty::DiffWitness(t)
             | Ty::Owned(t)
             | Ty::Shared(t)
+            | Ty::Ptr(t)
+            | Ty::MutPtr(t)
+            | Ty::Secret(t)
+            | Ty::Chan(t)
+            | Ty::Lock(t)
             | Ty::Iter(t)
             | Ty::Slice(t)
             | Ty::View(t)
@@ -1099,6 +1150,11 @@ pub fn subst_ty(ty: &Ty, args: &[Ty]) -> Ty {
         Ty::Set(t) => Ty::Set(Box::new(subst_ty(t, args))),
         Ty::Owned(v) => Ty::Owned(Box::new(subst_ty(v, args))),
         Ty::Shared(t) => Ty::Shared(Box::new(subst_ty(t, args))),
+        Ty::Ptr(t) => Ty::Ptr(Box::new(subst_ty(t, args))),
+        Ty::MutPtr(t) => Ty::MutPtr(Box::new(subst_ty(t, args))),
+        Ty::Secret(t) => Ty::Secret(Box::new(subst_ty(t, args))),
+        Ty::Chan(t) => Ty::Chan(Box::new(subst_ty(t, args))),
+        Ty::Lock(t) => Ty::Lock(Box::new(subst_ty(t, args))),
         Ty::Iter(e) => Ty::Iter(Box::new(subst_ty(e, args))),
         Ty::Closure { kind, params, ret } => Ty::Closure {
             kind: *kind,

@@ -1,0 +1,376 @@
+//! T13 (`extern "c"`, `Ptr<T>`, `MutPtr<T>`), T14 (`Secret<T>`), T20 (`stored`, `sql_check`),
+//! and T21 (`embed("relative/path")`) semantic checks.
+
+use std::collections::HashSet;
+use std::path::{Component, Path};
+
+use slime_diagnostics::{Diagnostic, Span};
+use slime_hir::{DefId, HirCallArg, HirExprKind, HirModule};
+use slime_syntax::ast::Literal;
+
+use crate::checker::{resolve_hir_type, Checker};
+use crate::ty::{subst_ty, IntTy, Ty};
+
+/// Returns `true` if `ty` is or transitively contains a redacted `Secret<T>` value.
+pub(super) fn contains_secret(hir: &HirModule, ty: &Ty) -> bool {
+    let mut visited = HashSet::new();
+    contains_secret_inner(hir, ty, &mut visited)
+}
+
+fn contains_secret_inner(hir: &HirModule, ty: &Ty, visited: &mut HashSet<DefId>) -> bool {
+    match ty {
+        Ty::Secret(_) => true,
+        Ty::Option(t) | Ty::Array(t, _) | Ty::VecList(t) | Ty::Table(t) | Ty::Columns(t)
+        | Ty::Set(t) | Ty::Slice(t) | Ty::View(t) | Ty::MutView(t) | Ty::Owned(t)
+        | Ty::Shared(t) | Ty::Chan(t) | Ty::Lock(t) => contains_secret_inner(hir, t, visited),
+        Ty::Result(a, b) | Ty::Map(a, b) => {
+            contains_secret_inner(hir, a, visited) || contains_secret_inner(hir, b, visited)
+        }
+        Ty::Tuple(ts) => ts.iter().any(|t| contains_secret_inner(hir, t, visited)),
+        Ty::Named(did, args) => {
+            if !visited.insert(*did) {
+                return false;
+            }
+            let found = hir.structs.get(did).is_some_and(|s| {
+                s.fields.iter().any(|f| {
+                    contains_secret_inner(hir, &subst_ty(&resolve_hir_type(hir, &f.ty), args), visited)
+                })
+            }) || hir.enums.get(did).is_some_and(|e| {
+                e.variants.iter().any(|v| match &v.kind {
+                    slime_hir::HirVariantKind::Unit => false,
+                    slime_hir::HirVariantKind::Tuple(ts) => ts
+                        .iter()
+                        .any(|t| contains_secret_inner(hir, &subst_ty(&resolve_hir_type(hir, t), args), visited)),
+                    slime_hir::HirVariantKind::Struct(fs) => fs
+                        .iter()
+                        .any(|f| contains_secret_inner(hir, &subst_ty(&resolve_hir_type(hir, &f.ty), args), visited)),
+                })
+            });
+            visited.remove(did);
+            found || args.iter().any(|a| contains_secret_inner(hir, a, visited))
+        }
+        _ => false,
+    }
+}
+
+/// Validates an `embed("relative/path")` string, returning the canonicalized path inside `root`.
+pub(super) fn validate_embed_path(raw: &str, root: Option<&Path>) -> Result<std::path::PathBuf, String> {
+    if raw.is_empty() {
+        return Err("embed path cannot be empty".to_owned());
+    }
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        return Err(format!("embed path `{raw}` cannot be absolute"));
+    }
+    for comp in p.components() {
+        if matches!(comp, Component::ParentDir | Component::RootDir | Component::Prefix(_)) {
+            return Err(format!("embed path `{raw}` cannot escape the package root with `..`"));
+        }
+    }
+    let base = root
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+        .ok_or_else(|| "cannot resolve package root for `embed`".to_owned())?;
+    let canon_base = std::fs::canonicalize(&base)
+        .map_err(|e| format!("invalid package root `{}`: {e}", base.display()))?;
+    let full = base.join(p);
+    let canon_full = std::fs::canonicalize(&full)
+        .map_err(|e| format!("cannot read embedded asset `{raw}`: {e}"))?;
+    if !canon_full.starts_with(&canon_base) {
+        return Err(format!("embed path `{raw}` escapes the package root via symlink"));
+    }
+    Ok(canon_full)
+}
+
+/// Extracts referenced column and `:param` identifiers from simple SQL statements for T20 checking.
+pub(super) fn check_sql_columns(sql: &str, valid_cols: &[String]) -> Vec<String> {
+    let mut referenced: Vec<String> = Vec::new();
+    let upper = sql.to_ascii_uppercase();
+
+    // SELECT <cols> FROM ...
+    if let Some(sel_idx) = upper.find("SELECT ") {
+        let after = &sql[sel_idx + 7..];
+        let after_u = &upper[sel_idx + 7..];
+        let end = after_u.find(" FROM ").unwrap_or(after.len());
+        for part in after[..end].split(',') {
+            let col = part.split_whitespace().next().unwrap_or("").trim();
+            if !col.is_empty() && col != "*" && col.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                referenced.push(col.to_owned());
+            }
+        }
+    }
+    // INSERT INTO tbl (col1, col2) ...
+    if let Some(ins_idx) = upper.find("INSERT INTO ") {
+        let after = &sql[ins_idx + 12..];
+        if let (Some(lp), Some(rp)) = (after.find('('), after.find(')')) {
+            if rp > lp {
+                for part in after[lp + 1..rp].split(',') {
+                    let col = part.trim();
+                    if !col.is_empty() && col.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                        referenced.push(col.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    // `:param` named parameters anywhere in SQL.
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b':' {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                end += 1;
+            }
+            if end > start {
+                referenced.push(sql[start..end].to_owned());
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    // WHERE <ident> <op> ... (strip single-quoted SQL literals before tokenizing).
+    if let Some(w_idx) = upper.find(" WHERE ") {
+        let rest = strip_sql_single_quoted(&sql[w_idx + 7..]);
+        let tokens: Vec<&str> = rest
+            .split(|c: char| c.is_whitespace() || matches!(c, '=' | '<' | '>' | '!' | ',' | ';'))
+            .filter(|t| !t.is_empty())
+            .collect();
+        for tok in tokens {
+            let up = tok.to_ascii_uppercase();
+            if matches!(up.as_str(), "AND" | "OR" | "NOT" | "NULL" | "IS" | "IN" | "ORDER" | "BY" | "LIMIT" | "ASC" | "DESC" | "TRUE" | "FALSE") {
+                continue;
+            }
+            if tok.starts_with(':') || tok.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            if tok == "?" {
+                continue;
+            }
+            if tok.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                referenced.push(tok.to_owned());
+            }
+        }
+    }
+
+    referenced
+        .into_iter()
+        .filter(|c| !valid_cols.iter().any(|v| v == c))
+        .collect()
+}
+
+fn strip_sql_single_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    let mut in_quote = false;
+    while let Some(c) = chars.next() {
+        if c == '\'' {
+            if in_quote && chars.peek() == Some(&'\'') {
+                let _ = chars.next();
+            } else {
+                in_quote = !in_quote;
+                out.push(' ');
+            }
+        } else if in_quote {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn nearest_col<'a>(target: &str, candidates: &'a [String]) -> Option<&'a str> {
+    candidates
+        .iter()
+        .map(|c| (c.as_str(), edit_dist(target, c)))
+        .filter(|&(_, d)| d <= 3)
+        .min_by_key(|&(_, d)| d)
+        .map(|(c, _)| c)
+}
+
+fn edit_dist(a: &str, b: &str) -> usize {
+    let ab: Vec<char> = a.chars().collect();
+    let bb: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=bb.len()).collect();
+    let mut cur = vec![0; bb.len() + 1];
+    for (i, &ca) in ab.iter().enumerate() {
+        cur[0] = i + 1;
+        for (j, &cb) in bb.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[bb.len()]
+}
+
+impl Checker<'_> {
+    /// Emits `E0221` when `extern "c"` / `Ptr<T>` / `MutPtr<T>` is used in an untrusted package.
+    pub(super) fn require_trusted_ffi(&mut self, what: &str, span: Span) {
+        if self.hir.attrs.is_trusted || self.is_trusted {
+            return;
+        }
+        self.diagnostics.push(
+            Diagnostic::error(format!(
+                "`{what}` is only permitted in `trusted = true` packages"
+            ))
+            .with_code("E0221")
+            .with_primary(span, "untrusted FFI construct")
+            .with_help("add `trusted = true` to `[package]` in `slime.toml` (or `@!trusted` for standalone modules)"),
+        );
+    }
+
+    /// Emits `E0332` if `ty` is or contains a redacted `Secret<T>` passed to output/formatting.
+    pub(super) fn reject_secret_output(&mut self, ty: &Ty, span: Span) {
+        let z = self.tctx.zonk(ty, true);
+        if contains_secret(self.hir, &z) {
+            self.diagnostics.push(
+                Diagnostic::error(format!(
+                    "cannot print, log, or interpolate `Secret` value of type `{}`",
+                    z.display(self.hir)
+                ))
+                .with_code("E0332")
+                .with_primary(span, "redacted secret cannot enter formatted output or logs")
+                .with_help("call `.expose_secret()` explicitly only at the intended secret boundary"),
+            );
+        }
+    }
+
+    /// Checks `embed("relative/path")` (`T21`), rejecting absolute or escaping paths with `E0333`.
+    pub(super) fn check_embed_call(&mut self, args: &[HirCallArg], call_span: Span) -> Ty {
+        if args.len() != 1 {
+            self.diagnostics.push(
+                Diagnostic::error("`embed` expects 1 string literal path")
+                    .with_code("E0309")
+                    .with_primary(call_span, "expected `embed(\"relative/path\")`"),
+            );
+            return Ty::Slice(Box::new(Ty::Int(IntTy::U8)));
+        }
+        match &args[0].value.kind {
+            HirExprKind::Literal(Literal::String(path) | Literal::RawString { value: path, .. }) => {
+                if let Err(reason) = validate_embed_path(path, self.embed_root.as_deref()) {
+                    self.diagnostics.push(
+                        Diagnostic::error(reason)
+                            .with_code("E0333")
+                            .with_primary(args[0].span, "invalid embedded asset path"),
+                    );
+                }
+            }
+            _ => {
+                self.diagnostics.push(
+                    Diagnostic::error("`embed` path must be a compile-time string literal")
+                        .with_code("E0333")
+                        .with_primary(args[0].span, "expected string literal"),
+                );
+            }
+        }
+        Ty::Slice(Box::new(Ty::Int(IntTy::U8)))
+    }
+
+    /// Checks `sql_check.<T>("SELECT ...")` (`T20`) against struct `T`'s fields (`E0334`).
+    pub(super) fn check_sql_check_call(
+        &mut self,
+        type_args: &[slime_hir::HirType],
+        args: &[HirCallArg],
+        call_span: Span,
+    ) -> Ty {
+        if type_args.len() != 1 || args.len() != 1 {
+            self.diagnostics.push(
+                Diagnostic::error("`sql_check` expects `sql_check.<T>(\"SELECT ...\")`")
+                    .with_code("E0309")
+                    .with_primary(call_span, "expected 1 type arg and 1 SQL string literal"),
+            );
+            return Ty::Str;
+        }
+        let schema_ty = self.lower_hir_type(&type_args[0]);
+        let valid_cols: Vec<String> = match schema_ty {
+            Ty::Named(did, _) => self
+                .hir
+                .structs
+                .get(&did)
+                .map(|s| s.fields.iter().map(|f| f.name.clone()).collect())
+                .unwrap_or_default(),
+            _ => {
+                self.diagnostics.push(
+                    Diagnostic::error("`sql_check.<T>` requires a struct type `T`")
+                        .with_code("E0334")
+                        .with_primary(type_args[0].span, "expected struct schema"),
+                );
+                return Ty::Str;
+            }
+        };
+        match &args[0].value.kind {
+            HirExprKind::Literal(Literal::String(sql) | Literal::RawString { value: sql, .. }) => {
+                for bad in check_sql_columns(sql, &valid_cols) {
+                    let mut diag = Diagnostic::error(format!(
+                        "SQL references unknown column or parameter `{bad}` for schema `{}`",
+                        schema_ty.display(self.hir)
+                    ))
+                    .with_code("E0334")
+                    .with_primary(args[0].span, format!("unknown column `{bad}`"));
+                    if let Some(hint) = nearest_col(&bad, &valid_cols) {
+                        diag = diag.with_help(format!("did you mean `{hint}`?"));
+                    }
+                    self.diagnostics.push(diag);
+                }
+            }
+            _ => {
+                self.diagnostics.push(
+                    Diagnostic::error("`sql_check` query must be a compile-time string literal")
+                        .with_code("E0334")
+                        .with_primary(args[0].span, "expected string literal"),
+                );
+            }
+        }
+        Ty::Str
+    }
+
+    /// Checks `extern "c"` declaration / call gating (`T13`).
+    pub(super) fn check_extern_def(&mut self, did: DefId, span: Span) {
+        if self.hir.def(did).is_some_and(|d| d.kind == slime_hir::DefKind::ExternFn) {
+            let name = self.hir.def(did).map_or("extern fn", |d| d.name.as_str()).to_owned();
+            self.require_trusted_ffi(&format!("extern fn {name}"), span);
+        }
+    }
+
+    /// Recursively rejects `Ptr<T>` / `MutPtr<T>` anywhere inside `ty` in untrusted packages (`E0221`).
+    pub(super) fn check_ptr_ty_trusted(&mut self, ty: &Ty, span: Span) {
+        match ty {
+            Ty::Ptr(_) => self.require_trusted_ffi("Ptr<T>", span),
+            Ty::MutPtr(_) => self.require_trusted_ffi("MutPtr<T>", span),
+            Ty::Option(t)
+            | Ty::Array(t, _)
+            | Ty::Slice(t)
+            | Ty::VecList(t)
+            | Ty::Table(t)
+            | Ty::Columns(t)
+            | Ty::Set(t)
+            | Ty::View(t)
+            | Ty::MutView(t)
+            | Ty::Owned(t)
+            | Ty::Shared(t)
+            | Ty::Secret(t)
+            | Ty::Chan(t)
+            | Ty::Lock(t) => self.check_ptr_ty_trusted(t, span),
+            Ty::Result(a, b) | Ty::Map(a, b) | Ty::MapEntry(a, b) => {
+                self.check_ptr_ty_trusted(a, span);
+                self.check_ptr_ty_trusted(b, span);
+            }
+            Ty::Tuple(ts) | Ty::Named(_, ts) => {
+                for t in ts {
+                    self.check_ptr_ty_trusted(t, span);
+                }
+            }
+            Ty::Fn { params, ret, .. } | Ty::Closure { params, ret, .. } => {
+                for (_, p) in params {
+                    self.check_ptr_ty_trusted(p, span);
+                }
+                self.check_ptr_ty_trusted(ret, span);
+            }
+            _ => {}
+        }
+    }
+}

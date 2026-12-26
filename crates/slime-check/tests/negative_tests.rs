@@ -173,9 +173,9 @@ fn rejects_invalid_try_propagation_outside_result_or_option() {
 #[test]
 fn rejects_missing_capabilities_and_io_in_step() {
     assert_rejected_with(
-        "fn pure() -> f32 { Clock.delta_secs() }",
+        "pub fn pure() -> f32 { Clock.delta_secs() }",
         "E0315",
-        "missing capability `Clock`",
+        "requires explicit `uses { Clock }`",
     );
     assert_rejected_with(
         "@step\nfn advance() uses { Gpu } {}",

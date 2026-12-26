@@ -639,7 +639,7 @@ impl<'a> MirLowerCtx<'a> {
             return;
         }
         for ml in locals.into_iter().rev() {
-            if !bc.moved_owned.contains(&ml) {
+            if !bc.moved_owned.contains(&ml) && !self.emit_conc_drop_local(bc, ml, span) {
                 let ty = bc.func.locals[ml.index()].ty.clone();
                 self.emit_t10_drop_place(bc, Place::local(ml), &ty, span);
             }
@@ -651,7 +651,7 @@ impl<'a> MirLowerCtx<'a> {
         let frames: Vec<Vec<LocalId>> = bc.owned_scopes.iter().rev().cloned().collect();
         for frame in frames {
             for ml in frame.into_iter().rev() {
-                if !bc.moved_owned.contains(&ml) {
+                if !bc.moved_owned.contains(&ml) && !self.emit_conc_drop_local(bc, ml, span) {
                     let ty = bc.func.locals[ml.index()].ty.clone();
                     self.emit_t10_drop_place(bc, Place::local(ml), &ty, span);
                 }
