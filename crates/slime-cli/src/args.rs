@@ -185,6 +185,8 @@ pub enum Command {
         release: bool,
         /// Opt-in flight recording for `--release` builds (`0 B` linked when omitted).
         record: bool,
+        /// Opt-in fault-injection barrier linking for `--target native` (`0 B` linked when omitted).
+        fault_inject: bool,
         opt: Option<slime_llvm::OptLevel>,
         target_cpu: slime_llvm::TargetCpu,
         simd128: Option<bool>,
@@ -864,6 +866,7 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
     let mut window = false;
     let mut release = false;
     let mut record = false;
+    let mut fault_inject = false;
     let mut opt = None;
     let mut target_cpu = None;
     let mut simd128 = None;
@@ -909,6 +912,7 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
             "--window" => window = true,
             "--release" => release = true,
             "--record" | "--record-runtime" => record = true,
+            "--fault-inject" => fault_inject = true,
             "--target-cpu" => {
                 let value = next_arg(args, &mut i, "--target-cpu")?;
                 target_cpu = Some(slime_llvm::TargetCpu::parse(&value).map_err(|e| e.message)?);
@@ -984,6 +988,9 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
     if record && target != BuildTarget::Native {
         return Err("--record requires --target native".into());
     }
+    if fault_inject && target != BuildTarget::Native {
+        return Err("--fault-inject requires --target native".into());
+    }
     if reuse && !(matches!(target, BuildTarget::C | BuildTarget::Rust | BuildTarget::Web | BuildTarget::WebWorklet) || (target == BuildTarget::Native && lib)) {
         return Err("build --reuse requires --target web, web-worklet, c, rust or native --lib".into());
     }
@@ -998,6 +1005,7 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
         window,
         release,
         record,
+        fault_inject,
         debug,
         locked,
         offline,
@@ -1554,7 +1562,7 @@ Commands:
                    [--release|--dev] [--debug] [--opt size|speed]
                    [--target-cpu generic|x86-64-v3|apple-m1|native]
                    [--simd128|--no-simd128 (web|web-worklet)]
-                   [--host-allocator (web)] [--locked] [--offline] [--emit-iface] [--reuse] [--out DIR]
+                   [--host-allocator (web)] [--record-runtime] [--fault-inject] [--locked] [--offline] [--emit-iface] [--reuse] [--out DIR]
                    [--emit-llvm] [--emit-shaders] [--emit-compute] [--bundle-html] [--budget-bytes N]
                    [--gzip-budget-bytes N] [--budget-kib N] [--gzip-budget-kib N] [--json]
                                                  Build native/X11, Web, AudioWorklet, CLAP, C/MSVC, Swift, or Rust cartridge

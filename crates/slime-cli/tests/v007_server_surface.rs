@@ -453,6 +453,21 @@ fn server_surface_opt_in_record_emits_slmrun02_and_default_has_zero_recorder_sym
         "expected api_key in redacted_fields, got {:?}",
         arch.header.redacted_fields
     );
+    let tables = arch.prestate_tables().expect("parse SLMP tables in SLMRUN02");
+    assert!(!tables.is_empty(), "expected non-empty prestate tables from tx2 UPDATE");
+    let t_tbl = tables
+        .iter()
+        .find(|t| t.table == "t" && !t.rows.is_empty())
+        .unwrap_or_else(|| panic!("expected non-empty prestate row in table `t`, got {tables:?}"));
+    assert_eq!(t_tbl.pk_column, "id");
+    assert!(!t_tbl.rows.is_empty(), "expected row in prestate table `t`");
+    assert_eq!(t_tbl.rows[0].pk, "1");
+    assert!(
+        !format!("{:?}", t_tbl.rows[0]).contains("sk_live_secret_value")
+            && !format!("{:?}", t_tbl.rows[0]).contains("my_custom_secret_val"),
+        "secret leaked into parsed prestate row: {:?}",
+        t_tbl.rows[0]
+    );
     let rec = arch.reconcile();
     assert!(
         !rec.gaps.iter().any(|g| g.contains("ambiguous_commit")),
@@ -912,5 +927,180 @@ fn server_surface_ops_vm_jit_native_parity() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn server_surface_stdin_readline_poll_ready_zero_and_fault_inject_flag() {
+    let dir = temp_dir("gaps74");
+
+    // 1. Process.stdin_readline(): Some("go"), Some("second"), None on EOF across VM/JIT/Native.
+    let rl_src = dir.join("rl.slime");
+    fs::write(
+        &rl_src,
+        r#"pub fn main() -> i32 uses { Process } {
+    let a = match Process.stdin_readline() {
+        Some(s) => s,
+        None => { return 1 }
+    }
+    if a != "go" { return 2 }
+    let b = match Process.stdin_readline() {
+        Some(s) => s,
+        None => { return 3 }
+    }
+    if b != "second" { return 4 }
+    match Process.stdin_readline() {
+        Some(_) => 5,
+        None => 0,
+    }
+}
+"#,
+    )
+    .expect("write rl.slime");
+    for backend in ["vm", "jit", "native"] {
+        let mut child = Command::new(slime_bin())
+            .args(["run", rl_src.to_str().unwrap(), "--backend", backend, "--io-mode", "os"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn rl");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(b"go\r\nsecond\n")
+            .expect("write stdin");
+        let out = child.wait_with_output().expect("wait rl");
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "0",
+            "stdin_readline backend={backend} failed: status={:?}\nstdout={}\nstderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 2. TcpStream.poll_ready(..., 0u64) non-blocking idle (TimedOut) vs readable (Ok).
+    let pr_src = dir.join("pr.slime");
+    fs::write(
+        &pr_src,
+        r#"pub fn main() -> i32 uses { Net, Clock } {
+    let listener = match Net.tcp_listen(SockAddr.loopback(0u32)) {
+        Ok(l) => l,
+        Err(_) => { return 1 }
+    }
+    let addr = match listener.local_addr() {
+        Ok(a) => a,
+        Err(_) => { let _ = listener.close(); return 2 }
+    }
+    let cli = match Net.tcp_connect(SockAddr.loopback(addr.port()), Clock.deadline_after_ns(2000000000u64)) {
+        Ok(c) => c,
+        Err(_) => { let _ = listener.close(); return 3 }
+    }
+    let pair = match listener.accept(Clock.deadline_after_ns(2000000000u64)) {
+        Ok(p) => p,
+        Err(_) => { let _ = cli.close(); let _ = listener.close(); return 4 }
+    }
+    let (srv, _peer) = pair
+    let idle_ok = match srv.poll_ready(1u32, 0u64) {
+        Err(e) => e == IoError.TimedOut,
+        Ok(_) => false,
+    }
+    let _ = cli.write("hi".as_bytes(), Clock.deadline_after_ns(2000000000u64))
+    let _ = srv.poll_ready(1u32, Clock.deadline_after_ns(2000000000u64))
+    let ready_ok = match srv.poll_ready(1u32, 0u64) {
+        Ok(ev) => (ev & 1u32) != 0u32,
+        Err(_) => false,
+    }
+    let _ = srv.close()
+    let _ = cli.close()
+    let _ = listener.close()
+    if !idle_ok { return 5 }
+    if !ready_ok { return 6 }
+    0
+}
+"#,
+    )
+    .expect("write pr.slime");
+    let pr_out = dir.join("pr_out");
+    let b_pr = Command::new(slime_bin())
+        .args(["build", pr_src.to_str().unwrap(), "--backend", "native", "--release", "-o"])
+        .arg(&pr_out)
+        .output()
+        .expect("build pr");
+    assert!(b_pr.status.success(), "pr build failed:\n{}", String::from_utf8_lossy(&b_pr.stderr));
+    let r_pr = Command::new(pr_out.join("pr"))
+        .env("SLIME_GRANT_NET", "loopback")
+        .output()
+        .expect("run pr");
+    assert!(
+        r_pr.status.success() && String::from_utf8_lossy(&r_pr.stdout).trim() == "0",
+        "poll_ready(0) failed: status={:?}\nstdout={}\nstderr={}",
+        r_pr.status,
+        String::from_utf8_lossy(&r_pr.stdout),
+        String::from_utf8_lossy(&r_pr.stderr)
+    );
+
+    // 3. --fault-inject links barrier symbols; default build stays zero-symbol; web rejects flag.
+    let fi_src = dir.join("fi.slime");
+    fs::write(
+        &fi_src,
+        r#"pub fn main() -> i32 uses { Db } {
+    let conn = match Db.open(":memory:", 18446744073709551615u64) {
+        Ok(c) => c,
+        Err(_) => { return 1 }
+    }
+    let brc = match Db.barrier("after_open") {
+        Ok(_) => 0,
+        Err(_) => 2,
+    }
+    let _ = conn.close()
+    brc
+}
+"#,
+    )
+    .expect("write fi.slime");
+    let def_out = dir.join("fi_def");
+    let b_def = Command::new(slime_bin())
+        .args(["build", fi_src.to_str().unwrap(), "--backend", "native", "--release", "-o"])
+        .arg(&def_out)
+        .output()
+        .expect("build fi def");
+    assert!(b_def.status.success(), "fi def failed:\n{}", String::from_utf8_lossy(&b_def.stderr));
+    let def_syms = nm_symbols(&def_out.join("fi"));
+    for forbidden in ["slime_cap_db_barrier", "slime_store_v1_barrier", "slime_store_v1_set_fault"] {
+        assert!(!def_syms.contains(forbidden), "default build leaked `{forbidden}`");
+    }
+
+    let fi_out = dir.join("fi_on");
+    let b_fi = Command::new(slime_bin())
+        .args([
+            "build", fi_src.to_str().unwrap(), "--backend", "native", "--release", "--fault-inject", "-o",
+        ])
+        .arg(&fi_out)
+        .output()
+        .expect("build fi on");
+    assert!(b_fi.status.success(), "fi on failed:\n{}", String::from_utf8_lossy(&b_fi.stderr));
+    let fi_syms = nm_symbols(&fi_out.join("fi"));
+    assert!(fi_syms.contains("slime_cap_db_barrier"), "expected slime_cap_db_barrier with --fault-inject");
+    assert!(fi_syms.contains("slime_store_v1_barrier"), "expected slime_store_v1_barrier with --fault-inject");
+    let r_fi = Command::new(fi_out.join("fi"))
+        .env("SLIME_GRANT_DB", ":memory:")
+        .output()
+        .expect("run fi");
+    assert!(
+        r_fi.status.success() && String::from_utf8_lossy(&r_fi.stdout).trim() == "0",
+        "fi run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&r_fi.stdout),
+        String::from_utf8_lossy(&r_fi.stderr)
+    );
+
+    let bad_web = Command::new(slime_bin())
+        .args(["build", fi_src.to_str().unwrap(), "--target", "web", "--fault-inject"])
+        .output()
+        .expect("build web fault-inject");
+    assert!(!bad_web.status.success(), "--fault-inject must be rejected on --target web");
+
     let _ = fs::remove_dir_all(&dir);
 }

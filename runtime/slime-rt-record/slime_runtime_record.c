@@ -223,8 +223,7 @@ static void json_escape_append(FILE *fp, const char *s, size_t len) {
 static void write_prestate_payload_json_locked(
     FILE *mem, const uint8_t *p, size_t len, const char *fallback_table) {
     if (!p || len < 30u || memcmp(p, "SLMP", 4) != 0) {
-        fputs("\"table\":", mem);
-        json_escape_append(mem, fallback_table ? fallback_table : "", fallback_table ? strlen(fallback_table) : 0u);
+        fputs("\"tables\":[]", mem);
         return;
     }
     size_t pos = 4u;
@@ -232,15 +231,20 @@ static void write_prestate_payload_json_locked(
     uint64_t schema_v = rd_u64_le(p + pos); pos += 8u;
     uint64_t user_v = rd_u64_le(p + pos); pos += 8u;
     if (ver != 1u || pos + 2u > len) {
-        fputs("\"table\":", mem);
-        json_escape_append(mem, fallback_table ? fallback_table : "", fallback_table ? strlen(fallback_table) : 0u);
+        fputs("\"tables\":[]", mem);
         return;
     }
     uint16_t tlen = rd_u16_le(p + pos); pos += 2u;
-    if (pos + tlen + 4u > len) return;
+    if (pos + tlen + 4u > len) {
+        fputs("\"tables\":[]", mem);
+        return;
+    }
     const char *tname = (const char *)(p + pos); pos += tlen;
     uint32_t ddl_len = rd_u32_le(p + pos); pos += 4u;
-    if (pos + ddl_len + 8u > len) return;
+    if (pos + ddl_len + 8u > len) {
+        fputs("\"tables\":[]", mem);
+        return;
+    }
     pos += ddl_len;
     uint32_t col_count = rd_u32_le(p + pos); pos += 4u;
     uint32_t row_count = rd_u32_le(p + pos); pos += 4u;
@@ -250,29 +254,88 @@ static void write_prestate_payload_json_locked(
     int *creacted = (col_count > 0u) ? (int *)calloc(col_count, sizeof(int)) : NULL;
     if (col_count > 0u && (!cols || !clens || !creacted)) {
         free(cols); free(clens); free(creacted);
+        fputs("\"tables\":[]", mem);
         return;
     }
-    fprintf(mem, "\"table\":");
+    uint32_t pk_col_idx = 0u;
+    int has_id_col = 0;
+    uint32_t parsed_cols = 0u;
+    fputs("\"tables\":[{\"table\":", mem);
     json_escape_append(mem, tname, tlen);
     fprintf(mem, ",\"schema_version\":%llu,\"user_version\":%llu,\"columns\":[",
         (unsigned long long)schema_v, (unsigned long long)user_v);
     for (uint32_t c = 0; c < col_count; c++) {
-        if (pos + 2u > len) goto done;
+        if (pos + 2u > len) break;
         uint16_t cl = rd_u16_le(p + pos); pos += 2u;
-        if (pos + cl > len) goto done;
+        if (pos + cl > len) break;
         cols[c] = (const char *)(p + pos);
         clens[c] = cl;
         creacted[c] = matches_deny_rule(cols[c], cl);
+        if (!has_id_col && cl == 2u && memcmp(cols[c], "id", 2) == 0) {
+            pk_col_idx = c;
+            has_id_col = 1;
+        }
         if (c > 0u) fputc(',', mem);
         json_escape_append(mem, cols[c], cl);
         pos += cl;
+        parsed_cols++;
     }
-    fputs("],\"rows\":[", mem);
-    for (uint32_t r = 0; r < row_count; r++) {
+    fputs("],\"pk_column\":", mem);
+    if (parsed_cols > 0u) {
+        json_escape_append(mem, cols[pk_col_idx], clens[pk_col_idx]);
+    } else {
+        fputs("\"id\"", mem);
+    }
+    fputs(",\"rows\":[", mem);
+    for (uint32_t r = 0; r < row_count && parsed_cols == col_count; r++) {
         if (r > 0u) fputc(',', mem);
-        fputc('{', mem);
+        size_t r_pos = pos;
+        char pk_buf[64];
+        const char *pk_ptr = NULL;
+        size_t pk_len = 0u;
+        int pk_redacted = 0;
+        /* First pass: locate pk cell text matching pk_col_idx (or row index fallback). */
         for (uint32_t c = 0; c < col_count; c++) {
-            if (pos >= len) { fputc('}', mem); goto end_rows; }
+            if (r_pos >= len) break;
+            uint8_t tag = p[r_pos++];
+            int is_pk = (c == pk_col_idx);
+            if (tag == 0u) {
+                if (is_pk) { pk_ptr = "null"; pk_len = 4u; }
+            } else if (tag == 1u && r_pos + 8u <= len) {
+                int64_t iv = (int64_t)rd_u64_le(p + r_pos); r_pos += 8u;
+                if (is_pk) {
+                    if (creacted[c]) pk_redacted = 1;
+                    else { int n = snprintf(pk_buf, sizeof(pk_buf), "%lld", (long long)iv); pk_ptr = pk_buf; pk_len = (n > 0) ? (size_t)n : 0u; }
+                }
+            } else if (tag == 2u && r_pos + 8u <= len) {
+                uint64_t bits = rd_u64_le(p + r_pos); r_pos += 8u;
+                if (is_pk) {
+                    if (creacted[c]) pk_redacted = 1;
+                    else { int n = snprintf(pk_buf, sizeof(pk_buf), "%llu", (unsigned long long)bits); pk_ptr = pk_buf; pk_len = (n > 0) ? (size_t)n : 0u; }
+                }
+            } else if ((tag == 3u || tag == 4u) && r_pos + 4u <= len) {
+                uint32_t vlen = rd_u32_le(p + r_pos); r_pos += 4u;
+                if (r_pos + vlen > len) break;
+                if (is_pk) {
+                    if (creacted[c] || matches_deny_rule((const char *)(p + r_pos), vlen)) pk_redacted = 1;
+                    else if (tag == 3u) { pk_ptr = (const char *)(p + r_pos); pk_len = vlen; }
+                }
+                r_pos += vlen;
+            }
+        }
+        if (pk_redacted) {
+            pk_ptr = "<REDACTED>";
+            pk_len = 10u;
+        } else if (!pk_ptr) {
+            int n = snprintf(pk_buf, sizeof(pk_buf), "%u", (unsigned)r);
+            pk_ptr = pk_buf;
+            pk_len = (n > 0) ? (size_t)n : 0u;
+        }
+        fputs("{\"pk\":", mem);
+        json_escape_append(mem, pk_ptr, pk_len);
+        fputs(",\"version\":1,\"cols\":{", mem);
+        for (uint32_t c = 0; c < col_count; c++) {
+            if (pos >= len) { fputs("}}", mem); goto end_rows; }
             uint8_t tag = p[pos++];
             if (c > 0u) fputc(',', mem);
             json_escape_append(mem, cols[c], clens[c]);
@@ -297,7 +360,7 @@ static void write_prestate_payload_json_locked(
                 }
             } else if ((tag == 3u || tag == 4u) && pos + 4u <= len) {
                 uint32_t vlen = rd_u32_le(p + pos); pos += 4u;
-                if (pos + vlen > len) { fputc('}', mem); goto end_rows; }
+                if (pos + vlen > len) { fputs("{\"t\":\"null\"}}}", mem); goto end_rows; }
                 const char *vp = (const char *)(p + pos);
                 pos += vlen;
                 if (creacted[c] || matches_deny_rule(vp, vlen)) {
@@ -316,11 +379,11 @@ static void write_prestate_payload_json_locked(
                 fputs("{\"t\":\"null\"}", mem);
             }
         }
-        fputc('}', mem);
+        fputs("}}", mem);
     }
 end_rows:
-    fputc(']', mem);
-done:
+    fputs("]}]", mem);
+    (void)fallback_table;
     free(cols);
     free(clens);
     free(creacted);

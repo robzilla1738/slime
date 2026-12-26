@@ -77,6 +77,7 @@ pub(crate) fn native_cap_symbol(cap: &str, method: &str) -> Option<&'static str>
         ("Process", "env") => "slime_cap_process_env",
         ("Process", "install_shutdown_signals") => "slime_cap_process_install_shutdown_signals",
         ("Process", "shutdown_requested") => "slime_cap_process_shutdown_requested",
+        ("Process", "stdin_readline") => "slime_cap_process_stdin_readline",
         ("Process", "exit") => "slime_cap_process_exit",
 
         ("Http", "parse_request") => "slime_cap_http_parse_request",
@@ -126,7 +127,7 @@ pub(crate) fn native_cap_symbol(cap: &str, method: &str) -> Option<&'static str>
 }
 
 /// Emits `declare` lines only for `@slime_cap_*` symbols referenced by `m` on `Target::Native`.
-pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target) {
+pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target, fault_inject: bool) {
     if target != Target::Native {
         return;
     }
@@ -135,6 +136,10 @@ pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target) {
         for b in &f.blocks {
             for s in &b.stmts {
                 if let Statement::CapabilityCall { cap, method, .. } = s {
+                    if fault_inject && cap == "Db" && method == "barrier" {
+                        syms.insert("slime_cap_db_barrier");
+                        continue;
+                    }
                     if let Some(sym) = native_cap_symbol(cap, method) {
                         syms.insert(sym);
                         match sym {
@@ -144,6 +149,9 @@ pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target) {
                             }
                             "slime_cap_db_canon_json" => {
                                 syms.insert("slime_cap_db_free_buf");
+                            }
+                            "slime_cap_process_stdin_readline" => {
+                                syms.insert("slime_cap_process_free_buf");
                             }
                             "slime_cap_http_encode_response" => {
                                 syms.insert("slime_cap_http_free_buf");
@@ -231,7 +239,11 @@ pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target) {
                 format!("declare i32 @{sym}(i64, i32, i32, ptr, ptr) nounwind")
             }
             "slime_cap_db_canon_json" => format!("declare i32 @{sym}(ptr, i64, ptr, ptr) nounwind"),
-            "slime_cap_db_free_buf" | "slime_cap_http_free_buf" | "slime_cap_ws_free_buf" => {
+            "slime_cap_db_barrier" => format!("declare i32 @{sym}(ptr, i64) nounwind"),
+            "slime_cap_db_free_buf"
+            | "slime_cap_process_free_buf"
+            | "slime_cap_http_free_buf"
+            | "slime_cap_ws_free_buf" => {
                 format!("declare void @{sym}(ptr) nounwind")
             }
             "slime_cap_db_dbconn_last_error_detail" => {
@@ -243,6 +255,7 @@ pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target) {
             "slime_cap_process_env" => format!("declare i32 @{sym}(ptr, i64, ptr, ptr) nounwind"),
             "slime_cap_process_install_shutdown_signals" => format!("declare void @{sym}() nounwind"),
             "slime_cap_process_shutdown_requested" => format!("declare i8 @{sym}() nounwind"),
+            "slime_cap_process_stdin_readline" => format!("declare i32 @{sym}(ptr, ptr) nounwind"),
             "slime_cap_process_exit" => format!("declare void @{sym}(i32) nounwind"),
 
             "slime_cap_http_parse_request" => {
@@ -777,6 +790,15 @@ impl<'a> FnEmitter<'a> {
             return Ok(true);
         }
         if cap == "Db" && method == "barrier" {
+            if self.fault_inject {
+                let (bp, bl) = self.cap_slice_parts(&args[0])?;
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @slime_cap_db_barrier(ptr {bp}, i64 {bl})");
+                if let Some(d) = dst {
+                    self.cap_store_result_unit(d, &rc)?;
+                }
+                return Ok(true);
+            }
             // Default release builds omit fault-injection barrier symbols completely.
             if let Some(d) = dst {
                 let (dst_ptr, dst_ty) = self.place_address(d, super::view::Access::Write)?;
@@ -1244,6 +1266,20 @@ impl<'a> FnEmitter<'a> {
                     let (dp, dty) = self.place_address(d, super::view::Access::Write)?;
                     self.store_place(d, &dp, &dty, &r1);
                 }
+            }
+            ("Process", "stdin_readline") => {
+                let out_p = self.cap_alloc_slot("ptr");
+                let out_l = self.cap_alloc_slot("i64");
+                let _ = writeln!(self.out, "  store ptr null, ptr {out_p}");
+                let _ = writeln!(self.out, "  store i64 0, ptr {out_l}");
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(ptr {out_p}, ptr {out_l})");
+                if let Some(d) = dst {
+                    self.cap_store_option_bytes(d, &rc, &out_p, &out_l)?;
+                }
+                let bp = self.next_tmp();
+                let _ = writeln!(self.out, "  {bp} = load ptr, ptr {out_p}");
+                let _ = writeln!(self.out, "  call void @slime_cap_process_free_buf(ptr {bp})");
             }
             ("Process", "exit") => {
                 let (code, _) = self.eval_operand(&args[0])?;

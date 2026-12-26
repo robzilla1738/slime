@@ -184,6 +184,18 @@ pub fn emit_module_with_compute(
     sources: Option<&slime_diagnostics::SourceMap>,
     batches: &[compute::Batch],
 ) -> Result<EmittedModule, CodegenError> {
+    emit_module_with_compute_and_barriers(module, options, sources, batches, false)
+}
+
+/// Like [`emit_module_with_compute`], optionally emitting `@slime_cap_db_barrier` calls
+/// when `fault_inject` is `true` (default `false` omits all barrier symbols completely).
+pub fn emit_module_with_compute_and_barriers(
+    module: &Module,
+    options: &CodegenOptions,
+    sources: Option<&slime_diagnostics::SourceMap>,
+    batches: &[compute::Batch],
+    fault_inject: bool,
+) -> Result<EmittedModule, CodegenError> {
     let mut explicit_roots: Vec<_> = options
         .wasm_exports
         .iter()
@@ -540,7 +552,7 @@ pub fn emit_module_with_compute(
     if column_loops {
         let _ = writeln!(out, "declare <16 x i8> @llvm.aarch64.neon.addp.v16i8(<16 x i8>, <16 x i8>)");
     }
-    cap_emit::emit_declarations(&mut out, m, options.target);
+    cap_emit::emit_declarations(&mut out, m, options.target, fault_inject);
     let _ = writeln!(out);
 
     // Emit allocator ONLY if actually used (pure compute kernels stay tiny with zero allocator!).
@@ -767,6 +779,7 @@ pub fn emit_module_with_compute(
                 sources,
                 worker,
                 &workers,
+                fault_inject,
             )?;
         }
         if let Some(start) = start {
@@ -3307,6 +3320,7 @@ struct FnEmitter<'a> {
     fast_loop_slices: std::collections::HashMap<LocalId, (String, String, String)>,
     preheader_redirects: std::collections::HashSet<(u32, u32)>,
     outline_ctx: Option<OutlineCtx>,
+    pub(crate) fault_inject: bool,
 }
 
 struct OutlineCtx {
@@ -3373,6 +3387,7 @@ impl<'a> FnEmitter<'a> {
             fast_loop_slices: std::collections::HashMap::new(),
             preheader_redirects: std::collections::HashSet::new(),
             outline_ctx: None,
+            fault_inject: false,
         }
     }
 
@@ -8219,6 +8234,7 @@ impl<'a> FnEmitter<'a> {
             self.trap_table,
             self.sources,
         );
+        helper.fault_inject = self.fault_inject;
         helper.cloned_loop_blocks = plan.blocks.clone();
         helper.outline_ctx = Some(OutlineCtx {
             loop_blocks: plan.blocks.clone(),
@@ -8755,6 +8771,7 @@ fn emit_function(
     sources: Option<&slime_diagnostics::SourceMap>,
     worker: Option<&task_failure::Workers>,
     all_workers: &task_failure::Workers,
+    fault_inject: bool,
 ) -> Result<(), CodegenError> {
     let ret_lty = llvm_type(m, &f.ret_ty);
     let ret_hdr = match sroa_enum_rets.get(&f.id) {
@@ -8870,6 +8887,7 @@ fn emit_function(
         sources,
     );
     em.worker = cleanup.as_ref();
+    em.fault_inject = fault_inject;
     let loop_plans = if worker.is_none() && debug.is_none() && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3) {
         em.slice_dom.loop_plans.clone()
     } else {

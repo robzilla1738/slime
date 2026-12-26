@@ -59,6 +59,8 @@ pub struct BuildRequest<'a> {
     pub release: bool,
     /// Opt-in flight recording for `--release` builds (`0 B` linked when omitted).
     pub record: bool,
+    /// Opt-in fault-injection barrier linking for `--target native` (`0 B` linked when omitted).
+    pub fault_inject: bool,
     pub opt: Option<OptLevel>,
     pub target_cpu: slime_llvm::TargetCpu,
     pub simd128: Option<bool>,
@@ -1086,6 +1088,7 @@ pub fn cmd_run(
             let _ = compile_native(&ir_owned, &bin, &opts, Some(&harness))
                 .map_err(|e| e.to_string())?;
             let mut proc = ProcessCommand::new(&bin);
+            proc.stdin(std::process::Stdio::inherit());
             io_cfg.apply_native_env(&mut proc);
             if split_result {
                 proc.arg(&res_file);
@@ -2222,7 +2225,13 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
     }).transpose()?;
     let mut emit_build = |options: &CodegenOptions| {
         let batches = compute.as_ref().map_or(&[][..], |c| c.batches.as_slice());
-        let mut emitted = slime_llvm::emit::emit_module_with_compute(&mir, options, req.debug.then_some(&sources), batches)
+        let mut emitted = slime_llvm::emit::emit_module_with_compute_and_barriers(
+            &mir,
+            options,
+            req.debug.then_some(&sources),
+            batches,
+            req.fault_inject,
+        )
             .map_err(|error| error.to_string())?;
         // Multi-slice cartridges emit the primary object first. A secondary
         // target must not change the CPU reported for the primary artifact.

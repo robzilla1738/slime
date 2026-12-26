@@ -6916,7 +6916,7 @@ impl<'a> Checker<'a> {
             ("Db", "open") => Some(2),
             ("Db", "canon_json" | "barrier") => Some(1),
             ("Console", "eprintln") => Some(1),
-            ("Process", "arg_count" | "install_shutdown_signals" | "shutdown_requested") => Some(0),
+            ("Process", "arg_count" | "install_shutdown_signals" | "shutdown_requested" | "stdin_readline") => Some(0),
             ("Process", "arg" | "env" | "exit") => Some(1),
             ("Http", "parse_request") => Some(4),
             ("Http", "encode_response") => Some(6),
@@ -7081,7 +7081,7 @@ impl<'a> Checker<'a> {
             ("Console", "eprintln") => Ty::Unit,
             ("Process", "arg_count") => Ty::Int(IntTy::U32),
             ("Process", "arg") => Ty::String,
-            ("Process", "env") => Ty::Option(Box::new(Ty::String)),
+            ("Process", "env" | "stdin_readline") => Ty::Option(Box::new(Ty::String)),
             ("Process", "install_shutdown_signals" | "exit") => Ty::Unit,
             ("Process", "shutdown_requested") => Ty::Bool,
             ("Http", "parse_request") => Ty::Result(
@@ -9861,7 +9861,7 @@ const BUILTIN_CAP_SPECS: &[BuiltinCapSpec] = &[
     },
     BuiltinCapSpec {
         name: "Process",
-        methods: &["arg_count", "arg", "env", "install_shutdown_signals", "shutdown_requested", "exit"],
+        methods: &["arg_count", "arg", "env", "install_shutdown_signals", "shutdown_requested", "stdin_readline", "exit"],
         provider_ctors: &[],
         provider_values: &[],
         runtime_active: true,

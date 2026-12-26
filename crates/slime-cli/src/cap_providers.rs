@@ -997,6 +997,18 @@ fn call_process_os(method: &str, args: &[Value]) -> Result<Value, TrapCode> {
         // host runs always observe `shutdown_requested() == false`.
         "install_shutdown_signals" => Ok(Value::Unit),
         "shutdown_requested" => Ok(Value::Bool(false)),
+        "stdin_readline" => {
+            let mut line = String::new();
+            Ok(match std::io::stdin().read_line(&mut line) {
+                Ok(0) | Err(_) => opt_none(),
+                Ok(_) => {
+                    while line.ends_with('\n') || line.ends_with('\r') {
+                        line.pop();
+                    }
+                    opt_some_bytes(line.as_bytes())
+                }
+            })
+        }
         "exit" => std::process::exit(val_to_i64(args.first())? as i32),
         _ => Err(TrapCode::MissingCapability),
     }
@@ -1023,6 +1035,7 @@ fn call_process_mem(args_cap: &MemArgs, env_cap: &MemEnv, method: &str, args: &[
         // host runs always observe `shutdown_requested() == false`.
         "install_shutdown_signals" => Ok(Value::Unit),
         "shutdown_requested" => Ok(Value::Bool(false)),
+        "stdin_readline" => Ok(opt_none()),
         "exit" => Err(TrapCode::Panic),
         _ => Err(TrapCode::MissingCapability),
     }

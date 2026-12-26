@@ -301,6 +301,9 @@ pub fn compile_native_staged(
             cap_cflags.push("-DSLIME_STORE_RECORDING".to_owned());
             cap_cflags.push("-DSLIME_CAP_DB_ACTIVE".to_owned());
         }
+        if llvm_ir.contains("@slime_cap_db_barrier(") {
+            cap_cflags.push("-DSLIME_STORE_FAULT_INJECT".to_owned());
+        }
         cap_link_args.push("-lsqlite3".to_owned());
     }
     if uses_cap_tls {

@@ -12,6 +12,7 @@
 
 #include <signal.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -87,4 +88,27 @@ void slime_cap_process_exit(int32_t code) {
     slime_runtime_record_note_exit((int)code);
 #endif
     exit((int)code);
+}
+
+uint32_t slime_cap_process_stdin_readline(uint8_t **out_ptr, uint64_t *out_len) {
+    if (out_ptr) *out_ptr = NULL;
+    if (out_len) *out_len = 0u;
+    char *line = NULL;
+    size_t cap = 0u;
+    ssize_t n = getline(&line, &cap, stdin);
+    if (n < 0) {
+        free(line);
+        return 1u;
+    }
+    while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) {
+        n--;
+    }
+    if (out_ptr) *out_ptr = (uint8_t *)line;
+    else free(line);
+    if (out_len) *out_len = (uint64_t)n;
+    return 0u;
+}
+
+void slime_cap_process_free_buf(uint8_t *buf) {
+    free(buf);
 }

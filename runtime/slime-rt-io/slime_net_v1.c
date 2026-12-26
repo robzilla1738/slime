@@ -141,7 +141,9 @@ static int alloc_net_slot(net_slot_t *arr, size_t cap, int fd, uint64_t *out_han
 static int wait_fd(int fd, short events, uint64_t deadline_ns, short *out_revents) {
     for (;;) {
         int timeout_ms = -1;
-        if (deadline_ns != UINT64_MAX) {
+        if (deadline_ns == 0) {
+            timeout_ms = 0;
+        } else if (deadline_ns != UINT64_MAX) {
             uint64_t now = net_now_ns();
             if (now >= deadline_ns) return -2; /* timed out */
             uint64_t rem_ms = (deadline_ns - now + 999999ULL) / 1000000ULL;
@@ -157,7 +159,7 @@ static int wait_fd(int fd, short events, uint64_t deadline_ns, short *out_revent
             return -1;
         }
         if (rc == 0) {
-            if (deadline_ns != UINT64_MAX && net_now_ns() >= deadline_ns) return -2;
+            if (deadline_ns == 0 || (deadline_ns != UINT64_MAX && net_now_ns() >= deadline_ns)) return -2;
             continue;
         }
         if (out_revents) *out_revents = pfd.revents;
@@ -261,7 +263,7 @@ slime_io_err_t slime_net_v1_tcp_listen(
     disable_sigpipe(fd);
     struct sockaddr_in sin;
     to_sin(addr, &sin);
-    if (bind(fd, (struct sockaddr *)&sin, sizeof(sin)) != 0 || listen(fd, 64) != 0 || set_nonblock(fd) != 0) {
+    if (bind(fd, (struct sockaddr *)&sin, sizeof(sin)) != 0 || listen(fd, 256) != 0 || set_nonblock(fd) != 0) {
         int e = errno;
         close(fd);
         return map_net_errno(e);
