@@ -102,7 +102,7 @@ Run `node tools/build_showcase.mjs` after building the release CLI. The [showcas
 File and network providers currently expose [no built-in Slime methods](docs/spec/04-capabilities-and-worlds.md). Some structured GPU uniforms fail validation. Automatic file saves on Mac still miss our latency targets. Replay checks the recorded case and the supplied expectations. [How replay checks cleanup](docs/workflows.md#rewind-and-slime-prove). Review recordings for sensitive data before sharing them.
 
 - [Preview limitations](docs/v0.0.6-release.md#what-remains-open) and [measurements by workload and host](docs/v0.6-report.md)
-- [v0.0.7 priorities and acceptance tests](docs/v0.0.7-handoff.md) and [original roadmap](docs/v0.6-roadmap.md)
+- [v0.0.7 roadmap](docs/v0.0.7-roadmap.md) · [Engineering handoff](docs/v0.0.7-handoff.md) · [Original roadmap](docs/v0.6-roadmap.md)
 - [Compiler architecture and contributor handoff](HANDOFF.md), [distribution](tools/dist/README.md) and [historical benchmarks and design influences](https://github.com/robzilla1738/slime/blob/00f71b1fbb836e10e5a1606d7d5edb51bec4d4f9/README.md#historical-v05-benchmarks)
 
 ## Build the website
