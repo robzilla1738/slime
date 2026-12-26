@@ -35,7 +35,9 @@ pub fn normalize_cap_value(module: &Module, dst_ty: &Type, val: &mut Value) {
                         items.len() as u32,
                     );
                     for item in items.iter() {
-                        let _ = tbl.insert(item.clone());
+                        let mut elem = item.clone();
+                        normalize_cap_value(module, &tdef.elem_ty, &mut elem);
+                        let _ = tbl.insert(elem);
                     }
                     *val = Value::Table(tbl);
                 }

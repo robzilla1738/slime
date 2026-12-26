@@ -44,6 +44,9 @@ extern uint32_t slime_cap_db_dbrows_cell_i64(uint64_t h, uint32_t r, uint32_t c,
 extern uint32_t slime_cap_db_dbrows_cell_f64(uint64_t h, uint32_t r, uint32_t c, double *out);
 extern uint32_t slime_cap_db_dbrows_cell_bytes_ptr(uint64_t h, uint32_t r, uint32_t c, const uint8_t **out_p, uint64_t *out_l);
 extern uint32_t slime_cap_db_dbrows_free(uint64_t h);
+extern uint32_t slime_cap_db_canon_json(const uint8_t *p, uint64_t l, uint8_t **out_p, uint64_t *out_l);
+extern void slime_cap_db_free_buf(uint8_t *buf);
+extern void slime_cap_db_dbconn_last_error_detail(uint64_t h, uint8_t *buf, uint64_t cap, uint64_t *out_l);
 
 static int read_all(void *buf, size_t n) {
     return n == 0 || fread(buf, 1, n, stdin) == n;
@@ -164,6 +167,22 @@ int main(void) {
                 write_resp(rc, ptr, (uint32_t)plen);
                 continue;
             case 24: if (len < 8u) break; rc = slime_cap_db_dbrows_free(rd_u64(buf)); break;
+            case 25: {
+                uint8_t *ob = NULL;
+                uint64_t ol = 0u;
+                rc = slime_cap_db_canon_json(buf, len, &ob, &ol);
+                write_resp(rc, ob, (uint32_t)ol);
+                slime_cap_db_free_buf(ob);
+                continue;
+            }
+            case 26: {
+                if (len < 8u) break;
+                uint8_t ebuf[512];
+                uint64_t elen = 0u;
+                slime_cap_db_dbconn_last_error_detail(rd_u64(buf), ebuf, sizeof(ebuf), &elen);
+                write_resp(0u, ebuf, (uint32_t)elen);
+                continue;
+            }
             default: break;
         }
         write_resp(rc, NULL, 0);

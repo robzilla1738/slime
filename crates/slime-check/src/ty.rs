@@ -216,6 +216,18 @@ pub enum HandleKind {
     DbTx,
     /// Owned materialized query result handle under capability `Db` (`!Send`).
     DbRows,
+    /// Owned parsed HTTP/1.1 request handle under capability `Http`.
+    HttpReq,
+    /// Owned RFC 6455 WebSocket session handle under capability `Ws`.
+    WsSession,
+    /// Owned decoded RFC 6455 WebSocket frame handle under capability `Ws`.
+    WsFrame,
+    /// Owned TLS server context handle under capability `Tls`.
+    TlsServerCtx,
+    /// Owned TLS client context handle under capability `Tls`.
+    TlsClientCtx,
+    /// Owned established TLS stream handle under capability `Tls`.
+    TlsStream,
 }
 
 impl HandleKind {
@@ -229,6 +241,12 @@ impl HandleKind {
             Self::DbStmt => "DbStmt",
             Self::DbTx => "DbTx",
             Self::DbRows => "DbRows",
+            Self::HttpReq => "HttpReq",
+            Self::WsSession => "WsSession",
+            Self::WsFrame => "WsFrame",
+            Self::TlsServerCtx => "TlsServerCtx",
+            Self::TlsClientCtx => "TlsClientCtx",
+            Self::TlsStream => "TlsStream",
         }
     }
 
@@ -238,12 +256,18 @@ impl HandleKind {
             Self::File => "Fs",
             Self::TcpListener | Self::TcpStream => "Net",
             Self::DbConn | Self::DbStmt | Self::DbTx | Self::DbRows => "Db",
+            Self::HttpReq => "Http",
+            Self::WsSession | Self::WsFrame => "Ws",
+            Self::TlsServerCtx | Self::TlsClientCtx | Self::TlsStream => "Tls",
         }
     }
 
     /// Whether the handle is `Send` across channels/threads (per `contracts/v007_ops.toml`).
     pub const fn is_send(self) -> bool {
-        matches!(self, Self::File | Self::TcpListener | Self::TcpStream)
+        matches!(
+            self,
+            Self::File | Self::TcpListener | Self::TcpStream | Self::HttpReq | Self::WsFrame | Self::TlsServerCtx | Self::TlsClientCtx
+        )
     }
 
     /// Whether `method` linearly consumes `self` (`take self`).
@@ -257,6 +281,12 @@ impl HandleKind {
                 | (Self::DbStmt, "finalize")
                 | (Self::DbTx, "commit" | "rollback")
                 | (Self::DbRows, "free")
+                | (Self::HttpReq, "free")
+                | (Self::WsSession, "close")
+                | (Self::WsFrame, "free")
+                | (Self::TlsServerCtx, "free")
+                | (Self::TlsClientCtx, "free")
+                | (Self::TlsStream, "close")
         )
     }
 }
@@ -505,6 +535,12 @@ impl Ty {
             BuiltinSym::DbStmt => Self::BuiltinHandle(HandleKind::DbStmt),
             BuiltinSym::DbTx => Self::BuiltinHandle(HandleKind::DbTx),
             BuiltinSym::DbRows => Self::BuiltinHandle(HandleKind::DbRows),
+            BuiltinSym::HttpReq => Self::BuiltinHandle(HandleKind::HttpReq),
+            BuiltinSym::WsSession => Self::BuiltinHandle(HandleKind::WsSession),
+            BuiltinSym::WsFrame => Self::BuiltinHandle(HandleKind::WsFrame),
+            BuiltinSym::TlsServerCtx => Self::BuiltinHandle(HandleKind::TlsServerCtx),
+            BuiltinSym::TlsClientCtx => Self::BuiltinHandle(HandleKind::TlsClientCtx),
+            BuiltinSym::TlsStream => Self::BuiltinHandle(HandleKind::TlsStream),
             BuiltinSym::Lock => Self::Lock(Box::new(arg0(Self::Error))),
             BuiltinSym::AtomicU64 => Self::AtomicU64,
             BuiltinSym::AtomicBool => Self::AtomicBool,

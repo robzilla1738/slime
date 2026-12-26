@@ -18,7 +18,14 @@ pub struct CompileArtifact {
 static NEXT_TEMP_DIR: AtomicU64 = AtomicU64::new(0);
 
 fn find_openssl_prefix() -> Option<String> {
-    for candidate in ["/opt/homebrew/opt/openssl@3", "/usr/local/opt/openssl@3", "/usr"] {
+    for candidate in [
+        "/opt/homebrew/opt/openssl@4",
+        "/opt/homebrew/opt/openssl",
+        "/usr/local/opt/openssl@4",
+        "/opt/homebrew/opt/openssl@3",
+        "/usr/local/opt/openssl@3",
+        "/usr",
+    ] {
         let hdr = Path::new(candidate).join("include/openssl/ssl.h");
         if hdr.exists() {
             return Some(candidate.to_owned());
@@ -223,8 +230,12 @@ pub fn compile_native_staged(
     let uses_cap_fs = llvm_ir.contains("@slime_cap_fs_");
     let uses_cap_net = llvm_ir.contains("@slime_cap_net_");
     let uses_cap_db = llvm_ir.contains("@slime_cap_db_");
-    let uses_tls = llvm_ir.contains("@slime_tls_");
-    let uses_http_ffi = llvm_ir.contains("@slime_http_v1_") || llvm_ir.contains("@slime_ws_v1_");
+    let uses_cap_process = llvm_ir.contains("@slime_cap_process_");
+    let uses_cap_http = llvm_ir.contains("@slime_cap_http_");
+    let uses_cap_ws = llvm_ir.contains("@slime_cap_ws_");
+    let uses_cap_tls = llvm_ir.contains("@slime_cap_tls_") || llvm_ir.contains("@slime_tls_");
+    let uses_http_ffi =
+        uses_cap_http || uses_cap_ws || llvm_ir.contains("@slime_http_v1_") || llvm_ir.contains("@slime_ws_v1_");
     let mut cap_c_srcs: Vec<PathBuf> = Vec::new();
     let mut cap_cflags: Vec<String> = Vec::new();
     let mut cap_link_args: Vec<String> = Vec::new();
@@ -241,6 +252,12 @@ pub fn compile_native_staged(
         stage_c(
             "slime_cap_clock.c",
             include_str!("../../../runtime/slime-rt-io/slime_cap_clock.c"),
+        )?;
+    }
+    if uses_cap_process {
+        stage_c(
+            "slime_cap_process.c",
+            include_str!("../../../runtime/slime-rt-io/slime_cap_process.c"),
         )?;
     }
     if uses_cap_fs {
@@ -264,18 +281,31 @@ pub fn compile_native_staged(
         stage_c("slime_net_v1.c", include_str!("../../../runtime/slime-rt-io/slime_net_v1.c"))?;
         stage_c("slime_cap_net.c", include_str!("../../../runtime/slime-rt-io/slime_cap_net.c"))?;
     }
+    if uses_cap_http || uses_cap_ws {
+        stage_c("slime_http_v1.h", include_str!("../../../runtime/slime-rt-io/slime_http_v1.h"))?;
+        if uses_cap_http {
+            stage_c("slime_cap_http.c", include_str!("../../../runtime/slime-rt-io/slime_cap_http.c"))?;
+        }
+        if uses_cap_ws {
+            stage_c("slime_cap_ws.c", include_str!("../../../runtime/slime-rt-io/slime_cap_ws.c"))?;
+        }
+    }
     if uses_cap_db {
         stage_c("slime_store.h", include_str!("../../../runtime/slime-rt-store/slime_store.h"))?;
         stage_c("slime_store.c", include_str!("../../../runtime/slime-rt-store/slime_store.c"))?;
         stage_c("slime_cap_db.c", include_str!("../../../runtime/slime-rt-store/slime_cap_db.c"))?;
         if record_enabled {
             cap_cflags.push("-DSLIME_STORE_RECORDING".to_owned());
+            cap_cflags.push("-DSLIME_CAP_DB_ACTIVE".to_owned());
         }
         cap_link_args.push("-lsqlite3".to_owned());
     }
-    if uses_tls {
+    if uses_cap_tls {
         stage_c("slime_tls.h", include_str!("../../../runtime/slime-rt-tls/slime_tls.h"))?;
         stage_c("slime_tls.c", include_str!("../../../runtime/slime-rt-tls/slime_tls.c"))?;
+        if llvm_ir.contains("@slime_cap_tls_") {
+            stage_c("slime_cap_tls.c", include_str!("../../../runtime/slime-rt-tls/slime_cap_tls.c"))?;
+        }
         if let Some(prefix) = find_openssl_prefix() {
             cap_cflags.push("-DSLIME_USE_OPENSSL".to_owned());
             cap_cflags.push(format!("-I{prefix}/include"));
@@ -288,6 +318,7 @@ pub fn compile_native_staged(
         let lib_path = ensure_net_ffi_staticlib()?;
         cap_link_args.push(lib_path.display().to_string());
     }
+    let rt_rec_c_path = tmp.join("slime_runtime_record.c");
     if record_enabled {
         fs::write(
             tmp.join("slime_record.h"),
@@ -299,6 +330,11 @@ pub fn compile_native_staged(
             include_str!("../../../runtime/slime-rt-record/slime_record.c"),
         )
         .map_err(|e| CodegenError::new(format!("failed to stage slime_record.c: {e}")))?;
+        fs::write(
+            &rt_rec_c_path,
+            include_str!("../../../runtime/slime-rt-record/slime_runtime_record.c"),
+        )
+        .map_err(|e| CodegenError::new(format!("failed to stage slime_runtime_record.c: {e}")))?;
         fs::write(
             tmp.join("slime_checkpoint.h"),
             include_str!("../../../runtime/slime-rt-checkpoint/slime_checkpoint.h"),
@@ -369,7 +405,7 @@ pub fn compile_native_staged(
             cmd.arg(flag);
         }
         if record_enabled {
-            cmd.arg(&rec_c_path).arg(&ckpt_c_path);
+            cmd.arg(&rec_c_path).arg(&rt_rec_c_path).arg(&ckpt_c_path);
         }
         if uses_tasks {
             cmd.arg(&tasks_c_path);
@@ -380,9 +416,19 @@ pub fn compile_native_staged(
         if has_shim {
             cmd.arg(&shim_path);
         }
+        cmd.arg("-x").arg("none");
     }
     cmd.arg("-o").arg(out_path).arg("-lm");
-    if uses_tasks || uses_cap_db || uses_tls || uses_cap_clock || uses_cap_fs || uses_cap_net {
+    if uses_tasks
+        || uses_cap_db
+        || uses_cap_tls
+        || uses_cap_clock
+        || uses_cap_fs
+        || uses_cap_net
+        || uses_cap_http
+        || uses_cap_ws
+        || record_enabled
+    {
         cmd.arg("-pthread");
     }
     for arg in &cap_link_args {

@@ -129,3 +129,10 @@ uint32_t slime_cap_net_tcpstream_shutdown_write(uint64_t h) {
 uint32_t slime_cap_net_tcpstream_close(uint64_t h) {
     return (uint32_t)slime_net_v1_tcp_close(cap_net(), h);
 }
+
+/* C-internal FD lookup used solely by slime_cap_tls.c (never exposed to Slime source). */
+extern int slime_net_v1_internal_stream_fd(slime_net_v1_t *net, uint64_t stream);
+
+int slime_cap_net_internal_stream_fd(uint64_t h) {
+    return slime_net_v1_internal_stream_fd(cap_net(), h);
+}

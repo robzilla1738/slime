@@ -76,3 +76,13 @@ uint64_t slime_cap_clock_poll_ready_timers(void) {
     pthread_mutex_unlock(&s_clock_mu);
     return ready;
 }
+
+uint64_t slime_cap_clock_deadline_after_ns(uint64_t duration_ns) {
+    uint64_t now = slime_cap_clock_now_ns();
+    return (duration_ns > UINT64_MAX - now) ? UINT64_MAX : (now + duration_ns);
+}
+
+uint8_t slime_cap_clock_is_expired(uint64_t deadline_ns) {
+    uint64_t now = slime_cap_clock_now_ns();
+    return (deadline_ns != UINT64_MAX && now >= deadline_ns) ? 1u : 0u;
+}

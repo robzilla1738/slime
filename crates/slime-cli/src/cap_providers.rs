@@ -330,6 +330,7 @@ impl CapabilityProvider for HostCapabilities {
                 "Env" => call_env(env, method, args),
                 "Args" => call_args(os_args, method),
                 "Console" => call_console_os(method, args),
+                "Process" => call_process_os(method, args),
                 _ => Err(TrapCode::MissingCapability),
             },
             Self::Memory(m) => match cap {
@@ -341,6 +342,7 @@ impl CapabilityProvider for HostCapabilities {
                 "Env" => call_env(&m.env, method, args),
                 "Args" => call_args(&m.args, method),
                 "Console" => call_console_mem(&mut m.console, method, args),
+                "Process" => call_process_mem(&m.args, &m.env, method, args),
                 _ => Err(TrapCode::MissingCapability),
             },
         };
@@ -471,6 +473,15 @@ fn call_fs_handle<F: FsHandleCap>(fs: &mut F, method: &str, args: &[Value]) -> R
                 Err(e) => res_err(e.kind),
             })
         }
+        "read_dir" => {
+            let path = val_to_string(args.first())?;
+            Ok(match fs.read_dir_rooted(&path) {
+                Ok(names) => res_ok(Value::Array(
+                    names.into_iter().map(|n| bytes_to_val(n.as_bytes())).collect(),
+                )),
+                Err(e) => res_err(e.kind),
+            })
+        }
         _ => Err(TrapCode::MissingCapability),
     }
 }
@@ -478,7 +489,7 @@ fn call_fs_handle<F: FsHandleCap>(fs: &mut F, method: &str, args: &[Value]) -> R
 fn call_fs_mem(fs: &mut MemFs, method: &str, args: &[Value]) -> Result<Value, TrapCode> {
     match method {
         "open" | "file_read_into" | "file_write" | "file_sync" | "file_close"
-        | "stat" | "rename" | "sync_dir" | "remove" | "mkdir_all" => {
+        | "stat" | "rename" | "sync_dir" | "remove" | "mkdir_all" | "read_dir" => {
             call_fs_handle(fs, method, args)
         }
         _ => call_fs_legacy(fs, method, args),
@@ -809,6 +820,22 @@ fn call_db(db: &mut DbRpcClient, translate_dl: bool, method: &str, args: &[Value
                 Err(v) => v,
             }
         }
+        "canon_json" => {
+            pay.extend_from_slice(&val_to_bytes(args.first())?);
+            match call_op(db, 25, &pay) {
+                Ok((0, b)) => res_ok(bytes_to_val(&b)),
+                Ok((rc, _)) => db_res_err(rc),
+                Err(v) => v,
+            }
+        }
+        "barrier" => res_ok(Value::Unit),
+        "dbconn_last_error_detail" => {
+            push_u64(&mut pay, val_to_u64(args.first())?);
+            match call_op(db, 26, &pay) {
+                Ok((0, b)) => bytes_to_val(&b),
+                _ => bytes_to_val(b""),
+            }
+        }
         _ => return Err(TrapCode::MissingCapability),
     };
     Ok(res)
@@ -879,6 +906,11 @@ fn call_clock<C: ClockCap>(clock: &mut C, method: &str, args: &[Value]) -> Resul
         "unix_ms" => Ok(Value::U64(clock.unix_ms())),
         "sleep_until_ns" => Ok(Value::U64(clock.sleep_until_ns(val_to_u64(args.first())?).0)),
         "poll_ready_timers" => Ok(Value::U64(clock.poll_ready_timers().len() as u64)),
+        "deadline_after_ns" => Ok(Value::U64(clock.now_ns().saturating_add(val_to_u64(args.first())?))),
+        "is_expired" => {
+            let dl = val_to_u64(args.first())?;
+            Ok(Value::Bool(dl != u64::MAX && clock.now_ns() >= dl))
+        }
         _ => Err(TrapCode::MissingCapability),
     }
 }
@@ -908,9 +940,13 @@ fn call_args<A: ArgsCap>(args_cap: &A, method: &str) -> Result<Value, TrapCode> 
 
 fn call_console_os(method: &str, args: &[Value]) -> Result<Value, TrapCode> {
     match method {
-        "print" | "println" => {
+        "print" | "println" | "eprintln" => {
             let text = val_to_string(args.first())?;
-            if method == "println" { println!("{text}"); } else { print!("{text}"); }
+            match method {
+                "println" => println!("{text}"),
+                "eprintln" => eprintln!("{text}"),
+                _ => print!("{text}"),
+            }
             Ok(Value::Unit)
         }
         _ => Err(TrapCode::MissingCapability),
@@ -919,12 +955,69 @@ fn call_console_os(method: &str, args: &[Value]) -> Result<Value, TrapCode> {
 
 fn call_console_mem(console: &mut CaptureConsole, method: &str, args: &[Value]) -> Result<Value, TrapCode> {
     match method {
-        "print" | "println" => {
+        "print" | "println" | "eprintln" => {
             let mut bytes = val_to_bytes(args.first())?;
-            if method == "println" { bytes.push(b'\n'); }
-            console.write_stdout(&bytes).map_err(|_| TrapCode::Panic)?;
+            if method != "print" { bytes.push(b'\n'); }
+            if method == "eprintln" {
+                console.write_stderr(&bytes).map_err(|_| TrapCode::Panic)?;
+            } else {
+                console.write_stdout(&bytes).map_err(|_| TrapCode::Panic)?;
+            }
             Ok(Value::Unit)
         }
+        _ => Err(TrapCode::MissingCapability),
+    }
+}
+
+fn opt_some_bytes(bytes: &[u8]) -> Value {
+    Value::Enum { id: EnumId(0), variant: 1, payload: vec![bytes_to_val(bytes)] }
+}
+
+fn opt_none() -> Value {
+    Value::Enum { id: EnumId(0), variant: 0, payload: Vec::new() }
+}
+
+fn call_process_os(method: &str, args: &[Value]) -> Result<Value, TrapCode> {
+    match method {
+        "arg_count" => Ok(Value::U32(std::env::args().count() as u32)),
+        "arg" => {
+            let idx = val_to_u64(args.first())? as usize;
+            let s = std::env::args().nth(idx).unwrap_or_default();
+            Ok(bytes_to_val(s.as_bytes()))
+        }
+        "env" => {
+            let name = val_to_string(args.first())?;
+            Ok(match std::env::var(&name) {
+                Ok(v) => opt_some_bytes(v.as_bytes()),
+                Err(_) => opt_none(),
+            })
+        }
+        "install_shutdown_signals" => Ok(Value::Unit),
+        "shutdown_requested" => Ok(Value::Bool(false)),
+        "exit" => std::process::exit(val_to_i64(args.first())? as i32),
+        _ => Err(TrapCode::MissingCapability),
+    }
+}
+
+fn call_process_mem(args_cap: &MemArgs, env_cap: &MemEnv, method: &str, args: &[Value]) -> Result<Value, TrapCode> {
+    match method {
+        "arg_count" => Ok(Value::U32(args_cap.args().len() as u32)),
+        "arg" => {
+            let idx = val_to_u64(args.first())? as usize;
+            let all = args_cap.args();
+            let s = all.get(idx).map(String::as_str).unwrap_or("");
+            Ok(bytes_to_val(s.as_bytes()))
+        }
+        "env" => {
+            let name = val_to_string(args.first())?;
+            Ok(match env_cap.get_var(&name) {
+                Some(v) => opt_some_bytes(v.as_bytes()),
+                None => opt_none(),
+            })
+        }
+        "install_shutdown_signals" => Ok(Value::Unit),
+        "shutdown_requested" => Ok(Value::Bool(false)),
+        "exit" => Err(TrapCode::Panic),
         _ => Err(TrapCode::MissingCapability),
     }
 }

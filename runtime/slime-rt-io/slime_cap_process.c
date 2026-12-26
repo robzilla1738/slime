@@ -1,0 +1,83 @@
+/*
+ * Generic C11 Process capability bridge (argv, env, graceful SIGINT/SIGTERM, exit).
+ * Zero application policy and zero dependencies on Fs, Net, Store, TLS, or Recorder.
+ */
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE 1
+#elif defined(__linux__)
+#define _GNU_SOURCE 1
+#else
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include <signal.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int s_argc = 0;
+static char **s_argv = NULL;
+static volatile sig_atomic_t s_shutdown_requested = 0;
+
+static void on_shutdown_signal(int sig) {
+    (void)sig;
+    s_shutdown_requested = 1;
+}
+
+void slime_cap_process_init(int argc, char **argv) {
+    s_argc = (argc > 0) ? argc : 0;
+    s_argv = argv;
+}
+
+uint32_t slime_cap_process_arg_count(void) {
+    return (uint32_t)s_argc;
+}
+
+uint32_t slime_cap_process_arg(uint32_t idx, const uint8_t **out_ptr, uint64_t *out_len) {
+    if (!s_argv || idx >= (uint32_t)s_argc || !s_argv[idx]) {
+        if (out_ptr) *out_ptr = NULL;
+        if (out_len) *out_len = 0;
+        return 1u;
+    }
+    const char *s = s_argv[idx];
+    if (out_ptr) *out_ptr = (const uint8_t *)s;
+    if (out_len) *out_len = (uint64_t)strlen(s);
+    return 0u;
+}
+
+uint32_t slime_cap_process_env(
+    const uint8_t *name, uint64_t len, const uint8_t **out_ptr, uint64_t *out_len) {
+    if (len > 0 && !name) return 1u;
+    char *key = (char *)malloc((size_t)len + 1u);
+    if (!key) return 1u;
+    if (len > 0) memcpy(key, name, (size_t)len);
+    key[len] = '\0';
+    const char *val = getenv(key);
+    free(key);
+    if (!val) {
+        if (out_ptr) *out_ptr = NULL;
+        if (out_len) *out_len = 0;
+        return 1u;
+    }
+    if (out_ptr) *out_ptr = (const uint8_t *)val;
+    if (out_len) *out_len = (uint64_t)strlen(val);
+    return 0u;
+}
+
+void slime_cap_process_install_shutdown_signals(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_shutdown_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    (void)sigaction(SIGINT, &sa, NULL);
+    (void)sigaction(SIGTERM, &sa, NULL);
+}
+
+uint8_t slime_cap_process_shutdown_requested(void) {
+    return s_shutdown_requested ? 1u : 0u;
+}
+
+void slime_cap_process_exit(int32_t code) {
+    exit((int)code);
+}

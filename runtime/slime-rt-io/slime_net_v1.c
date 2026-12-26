@@ -21,6 +21,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -95,6 +96,7 @@ typedef struct {
 } net_slot_t;
 
 struct slime_net_v1 {
+    pthread_mutex_t mu;
     int granted;
     int loopback_only;
     size_t max_conns;
@@ -167,6 +169,7 @@ slime_io_err_t slime_net_v1_create_denied(slime_net_v1_t **out_net) {
     if (!out_net) return SLIME_IO_ERR_INVALID_INPUT;
     slime_net_v1_t *n = (slime_net_v1_t *)calloc(1, sizeof(*n));
     if (!n) return SLIME_IO_ERR_OTHER;
+    if (pthread_mutex_init(&n->mu, NULL) != 0) { free(n); return SLIME_IO_ERR_OTHER; }
     *out_net = n;
     return SLIME_IO_OK;
 }
@@ -178,6 +181,12 @@ slime_io_err_t slime_net_v1_create_loopback(size_t max_connections, slime_net_v1
     n->listeners = (net_slot_t *)calloc(max_connections, sizeof(net_slot_t));
     n->streams = (net_slot_t *)calloc(max_connections, sizeof(net_slot_t));
     if (!n->listeners || !n->streams) {
+        free(n->listeners);
+        free(n->streams);
+        free(n);
+        return SLIME_IO_ERR_OTHER;
+    }
+    if (pthread_mutex_init(&n->mu, NULL) != 0) {
         free(n->listeners);
         free(n->streams);
         free(n);
@@ -204,15 +213,34 @@ void slime_net_v1_destroy(slime_net_v1_t *net) {
         }
         free(net->streams);
     }
+    pthread_mutex_destroy(&net->mu);
     free(net);
 }
 
 size_t slime_net_v1_live_listeners(const slime_net_v1_t *net) {
-    return net ? net->live_listeners : 0;
+    if (!net) return 0;
+    pthread_mutex_lock(&((slime_net_v1_t *)net)->mu);
+    size_t n = net->live_listeners;
+    pthread_mutex_unlock(&((slime_net_v1_t *)net)->mu);
+    return n;
 }
 
 size_t slime_net_v1_live_streams(const slime_net_v1_t *net) {
-    return net ? net->live_streams : 0;
+    if (!net) return 0;
+    pthread_mutex_lock(&((slime_net_v1_t *)net)->mu);
+    size_t n = net->live_streams;
+    pthread_mutex_unlock(&((slime_net_v1_t *)net)->mu);
+    return n;
+}
+
+/* C-internal FD lookup used solely by slime_cap_tls.c (never exposed to Slime source). */
+int slime_net_v1_internal_stream_fd(slime_net_v1_t *net, uint64_t stream) {
+    if (!net) return -1;
+    pthread_mutex_lock(&net->mu);
+    net_slot_t *s = lookup_net(net->streams, net->max_conns, stream);
+    int fd = s ? s->fd : -1;
+    pthread_mutex_unlock(&net->mu);
+    return fd;
 }
 
 slime_io_err_t slime_net_v1_tcp_listen(
@@ -222,7 +250,10 @@ slime_io_err_t slime_net_v1_tcp_listen(
     slime_sockaddr_t *out_bound) {
     if (!net || !out_listener) return SLIME_IO_ERR_INVALID_INPUT;
     if (!net->granted || (net->loopback_only && !is_loopback(addr))) return SLIME_IO_ERR_PERMISSION_DENIED;
-    if (net->live_listeners >= net->max_conns) return SLIME_IO_ERR_LIMIT_EXCEEDED;
+    pthread_mutex_lock(&net->mu);
+    int full = (net->live_listeners >= net->max_conns);
+    pthread_mutex_unlock(&net->mu);
+    if (full) return SLIME_IO_ERR_LIMIT_EXCEEDED;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return map_net_errno(errno);
     int yes = 1;
@@ -239,11 +270,14 @@ slime_io_err_t slime_net_v1_tcp_listen(
     if (getsockname(fd, (struct sockaddr *)&sin, &slen) == 0 && out_bound) {
         *out_bound = from_sin(&sin);
     }
-    if (!alloc_net_slot(net->listeners, net->max_conns, fd, out_listener)) {
+    pthread_mutex_lock(&net->mu);
+    if (net->live_listeners >= net->max_conns || !alloc_net_slot(net->listeners, net->max_conns, fd, out_listener)) {
+        pthread_mutex_unlock(&net->mu);
         close(fd);
         return SLIME_IO_ERR_LIMIT_EXCEEDED;
     }
     net->live_listeners++;
+    pthread_mutex_unlock(&net->mu);
     return SLIME_IO_OK;
 }
 
@@ -252,11 +286,14 @@ slime_io_err_t slime_net_v1_tcp_local_addr(
     uint64_t listener,
     slime_sockaddr_t *out_addr) {
     if (!net || !out_addr) return SLIME_IO_ERR_INVALID_INPUT;
+    pthread_mutex_lock(&((slime_net_v1_t *)net)->mu);
     const net_slot_t *l = lookup_net_const(net->listeners, net->max_conns, listener);
-    if (!l) return SLIME_IO_ERR_STALE_HANDLE;
+    int fd = l ? l->fd : -1;
+    pthread_mutex_unlock(&((slime_net_v1_t *)net)->mu);
+    if (fd < 0) return SLIME_IO_ERR_STALE_HANDLE;
     struct sockaddr_in sin;
     socklen_t slen = sizeof(sin);
-    if (getsockname(l->fd, (struct sockaddr *)&sin, &slen) != 0) return map_net_errno(errno);
+    if (getsockname(fd, (struct sockaddr *)&sin, &slen) != 0) return map_net_errno(errno);
     *out_addr = from_sin(&sin);
     return SLIME_IO_OK;
 }
@@ -268,30 +305,37 @@ slime_io_err_t slime_net_v1_tcp_accept(
     uint64_t *out_stream,
     slime_sockaddr_t *out_peer) {
     if (!net || !out_stream) return SLIME_IO_ERR_INVALID_INPUT;
+    pthread_mutex_lock(&net->mu);
     net_slot_t *l = lookup_net(net->listeners, net->max_conns, listener);
-    if (!l) return SLIME_IO_ERR_STALE_HANDLE;
-    if (net->live_streams >= net->max_conns) return SLIME_IO_ERR_LIMIT_EXCEEDED;
+    int lfd = l ? l->fd : -1;
+    int full = (net->live_streams >= net->max_conns);
+    pthread_mutex_unlock(&net->mu);
+    if (lfd < 0) return SLIME_IO_ERR_STALE_HANDLE;
+    if (full) return SLIME_IO_ERR_LIMIT_EXCEEDED;
     for (;;) {
         struct sockaddr_in sin;
         socklen_t slen = sizeof(sin);
-        int fd = accept(l->fd, (struct sockaddr *)&sin, &slen);
+        int fd = accept(lfd, (struct sockaddr *)&sin, &slen);
         if (fd >= 0) {
             int yes = 1;
             disable_sigpipe(fd);
             (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, (socklen_t)sizeof(yes));
             if (set_nonblock(fd) != 0) { int e = errno; close(fd); return map_net_errno(e); }
-            if (!alloc_net_slot(net->streams, net->max_conns, fd, out_stream)) {
+            pthread_mutex_lock(&net->mu);
+            if (net->live_streams >= net->max_conns || !alloc_net_slot(net->streams, net->max_conns, fd, out_stream)) {
+                pthread_mutex_unlock(&net->mu);
                 close(fd);
                 return SLIME_IO_ERR_LIMIT_EXCEEDED;
             }
             net->live_streams++;
+            pthread_mutex_unlock(&net->mu);
             if (out_peer) *out_peer = from_sin(&sin);
             return SLIME_IO_OK;
         }
         int e = errno;
         if (e != EAGAIN && e != EWOULDBLOCK) return map_net_errno(e);
         if (deadline_ns == 0) return SLIME_IO_ERR_WOULD_BLOCK;
-        int w = wait_fd(l->fd, POLLIN, deadline_ns, NULL);
+        int w = wait_fd(lfd, POLLIN, deadline_ns, NULL);
         if (w == -2) return SLIME_IO_ERR_TIMED_OUT;
         if (w < 0) return map_net_errno(errno);
     }
@@ -304,7 +348,10 @@ slime_io_err_t slime_net_v1_tcp_connect(
     uint64_t *out_stream) {
     if (!net || !out_stream) return SLIME_IO_ERR_INVALID_INPUT;
     if (!net->granted || (net->loopback_only && !is_loopback(addr))) return SLIME_IO_ERR_PERMISSION_DENIED;
-    if (net->live_streams >= net->max_conns) return SLIME_IO_ERR_LIMIT_EXCEEDED;
+    pthread_mutex_lock(&net->mu);
+    int full = (net->live_streams >= net->max_conns);
+    pthread_mutex_unlock(&net->mu);
+    if (full) return SLIME_IO_ERR_LIMIT_EXCEEDED;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return map_net_errno(errno);
     disable_sigpipe(fd);
@@ -333,11 +380,14 @@ slime_io_err_t slime_net_v1_tcp_connect(
             return map_net_errno(so_err ? so_err : errno);
         }
     }
-    if (!alloc_net_slot(net->streams, net->max_conns, fd, out_stream)) {
+    pthread_mutex_lock(&net->mu);
+    if (net->live_streams >= net->max_conns || !alloc_net_slot(net->streams, net->max_conns, fd, out_stream)) {
+        pthread_mutex_unlock(&net->mu);
         close(fd);
         return SLIME_IO_ERR_LIMIT_EXCEEDED;
     }
     net->live_streams++;
+    pthread_mutex_unlock(&net->mu);
     return SLIME_IO_OK;
 }
 
@@ -349,16 +399,19 @@ slime_io_err_t slime_net_v1_tcp_read(
     uint64_t deadline_ns,
     size_t *out_read) {
     if (!net || !out_read || (cap > 0 && !buf)) return SLIME_IO_ERR_INVALID_INPUT;
+    pthread_mutex_lock(&net->mu);
     net_slot_t *s = lookup_net(net->streams, net->max_conns, stream);
-    if (!s) return SLIME_IO_ERR_STALE_HANDLE;
+    int fd = s ? s->fd : -1;
+    pthread_mutex_unlock(&net->mu);
+    if (fd < 0) return SLIME_IO_ERR_STALE_HANDLE;
     for (;;) {
-        ssize_t n = recv(s->fd, buf, cap, 0);
+        ssize_t n = recv(fd, buf, cap, 0);
         if (n >= 0) { *out_read = (size_t)n; return SLIME_IO_OK; }
         int e = errno;
         if (e == EINTR) continue;
         if (e != EAGAIN && e != EWOULDBLOCK) return map_net_errno(e);
         if (deadline_ns == 0) return SLIME_IO_ERR_WOULD_BLOCK;
-        int w = wait_fd(s->fd, POLLIN, deadline_ns, NULL);
+        int w = wait_fd(fd, POLLIN, deadline_ns, NULL);
         if (w == -2) return SLIME_IO_ERR_TIMED_OUT;
         if (w < 0) return map_net_errno(errno);
     }
@@ -372,21 +425,25 @@ slime_io_err_t slime_net_v1_tcp_write(
     uint64_t deadline_ns,
     size_t *out_written) {
     if (!net || !out_written || (len > 0 && !buf)) return SLIME_IO_ERR_INVALID_INPUT;
+    pthread_mutex_lock(&net->mu);
     net_slot_t *s = lookup_net(net->streams, net->max_conns, stream);
-    if (!s) return SLIME_IO_ERR_STALE_HANDLE;
-    if (s->write_closed) return SLIME_IO_ERR_CLOSED;
+    int fd = s ? s->fd : -1;
+    int wclosed = s ? s->write_closed : 0;
+    pthread_mutex_unlock(&net->mu);
+    if (fd < 0) return SLIME_IO_ERR_STALE_HANDLE;
+    if (wclosed) return SLIME_IO_ERR_CLOSED;
     int flags = 0;
 #ifdef MSG_NOSIGNAL
     flags = MSG_NOSIGNAL;
 #endif
     for (;;) {
-        ssize_t n = send(s->fd, buf, len, flags);
+        ssize_t n = send(fd, buf, len, flags);
         if (n >= 0) { *out_written = (size_t)n; return SLIME_IO_OK; }
         int e = errno;
         if (e == EINTR) continue;
         if (e != EAGAIN && e != EWOULDBLOCK) return map_net_errno(e);
         if (deadline_ns == 0) return SLIME_IO_ERR_WOULD_BLOCK;
-        int w = wait_fd(s->fd, POLLOUT, deadline_ns, NULL);
+        int w = wait_fd(fd, POLLOUT, deadline_ns, NULL);
         if (w == -2) return SLIME_IO_ERR_TIMED_OUT;
         if (w < 0) return map_net_errno(errno);
     }
@@ -399,13 +456,16 @@ slime_io_err_t slime_net_v1_tcp_poll_ready(
     uint64_t deadline_ns,
     uint32_t *out_events) {
     if (!net || !out_events) return SLIME_IO_ERR_INVALID_INPUT;
+    pthread_mutex_lock(&net->mu);
     net_slot_t *s = lookup_net(net->streams, net->max_conns, stream);
-    if (!s) return SLIME_IO_ERR_STALE_HANDLE;
+    int fd = s ? s->fd : -1;
+    pthread_mutex_unlock(&net->mu);
+    if (fd < 0) return SLIME_IO_ERR_STALE_HANDLE;
     short pe = 0;
     if (interest & (SLIME_READY_READ | SLIME_READY_HUP)) pe |= POLLIN;
     if (interest & SLIME_READY_WRITE) pe |= POLLOUT;
     short rev = 0;
-    int w = wait_fd(s->fd, pe, deadline_ns, &rev);
+    int w = wait_fd(fd, pe, deadline_ns, &rev);
     if (w == -2) return SLIME_IO_ERR_TIMED_OUT;
     if (w < 0) return map_net_errno(errno);
     uint32_t out = 0;
@@ -419,45 +479,72 @@ slime_io_err_t slime_net_v1_tcp_poll_ready(
 
 slime_io_err_t slime_net_v1_tcp_shutdown_write(slime_net_v1_t *net, uint64_t stream) {
     if (!net) return SLIME_IO_ERR_INVALID_INPUT;
+    pthread_mutex_lock(&net->mu);
     net_slot_t *s = lookup_net(net->streams, net->max_conns, stream);
-    if (!s) return SLIME_IO_ERR_STALE_HANDLE;
+    if (!s) {
+        pthread_mutex_unlock(&net->mu);
+        return SLIME_IO_ERR_STALE_HANDLE;
+    }
+    int fd = s->fd;
     s->write_closed = 1;
-    return (shutdown(s->fd, SHUT_WR) == 0) ? SLIME_IO_OK : map_net_errno(errno);
+    pthread_mutex_unlock(&net->mu);
+    return (shutdown(fd, SHUT_WR) == 0) ? SLIME_IO_OK : map_net_errno(errno);
 }
 
 slime_io_err_t slime_net_v1_tcp_reset(slime_net_v1_t *net, uint64_t stream) {
     if (!net) return SLIME_IO_ERR_INVALID_INPUT;
+    pthread_mutex_lock(&net->mu);
     net_slot_t *s = lookup_net(net->streams, net->max_conns, stream);
-    if (!s) return SLIME_IO_ERR_STALE_HANDLE;
+    if (!s) {
+        pthread_mutex_unlock(&net->mu);
+        return SLIME_IO_ERR_STALE_HANDLE;
+    }
     struct linger lin;
     lin.l_onoff = 1;
     lin.l_linger = 0;
     (void)setsockopt(s->fd, SOL_SOCKET, SO_LINGER, &lin, (socklen_t)sizeof(lin));
-    return slime_net_v1_tcp_close(net, stream);
-}
-
-slime_io_err_t slime_net_v1_tcp_close(slime_net_v1_t *net, uint64_t stream) {
-    if (!net) return SLIME_IO_ERR_INVALID_INPUT;
-    net_slot_t *s = lookup_net(net->streams, net->max_conns, stream);
-    if (!s) return SLIME_IO_ERR_STALE_HANDLE;
     int fd = s->fd;
     s->fd = -1;
     s->used = 0;
     if (s->gen == UINT32_MAX) s->exhausted = 1;
     else s->gen++;
     net->live_streams--;
+    pthread_mutex_unlock(&net->mu);
+    return (close(fd) == 0) ? SLIME_IO_OK : map_net_errno(errno);
+}
+
+slime_io_err_t slime_net_v1_tcp_close(slime_net_v1_t *net, uint64_t stream) {
+    if (!net) return SLIME_IO_ERR_INVALID_INPUT;
+    pthread_mutex_lock(&net->mu);
+    net_slot_t *s = lookup_net(net->streams, net->max_conns, stream);
+    if (!s) {
+        pthread_mutex_unlock(&net->mu);
+        return SLIME_IO_ERR_STALE_HANDLE;
+    }
+    int fd = s->fd;
+    s->fd = -1;
+    s->used = 0;
+    if (s->gen == UINT32_MAX) s->exhausted = 1;
+    else s->gen++;
+    net->live_streams--;
+    pthread_mutex_unlock(&net->mu);
     return (close(fd) == 0) ? SLIME_IO_OK : map_net_errno(errno);
 }
 
 slime_io_err_t slime_net_v1_listener_close(slime_net_v1_t *net, uint64_t listener) {
     if (!net) return SLIME_IO_ERR_INVALID_INPUT;
+    pthread_mutex_lock(&net->mu);
     net_slot_t *l = lookup_net(net->listeners, net->max_conns, listener);
-    if (!l) return SLIME_IO_ERR_STALE_HANDLE;
+    if (!l) {
+        pthread_mutex_unlock(&net->mu);
+        return SLIME_IO_ERR_STALE_HANDLE;
+    }
     int fd = l->fd;
     l->fd = -1;
     l->used = 0;
     if (l->gen == UINT32_MAX) l->exhausted = 1;
     else l->gen++;
     net->live_listeners--;
+    pthread_mutex_unlock(&net->mu);
     return (close(fd) == 0) ? SLIME_IO_OK : map_net_errno(errno);
 }

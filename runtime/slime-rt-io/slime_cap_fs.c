@@ -131,3 +131,20 @@ uint32_t slime_cap_fs_mkdir_all(const uint8_t *path, uint64_t len) {
     free(p);
     return (uint32_t)rc;
 }
+
+uint32_t slime_cap_fs_read_dir(
+    const uint8_t *path, uint64_t len, char ***out_names, uint64_t *out_count) {
+    char *p = dup_cstr(path, len);
+    if (!p) return (uint32_t)SLIME_IO_ERR_INVALID_INPUT;
+    char **names = NULL;
+    size_t count = 0;
+    slime_io_err_t rc = slime_io_v1_fs_read_dir(cap_fs(), p, &names, &count);
+    free(p);
+    if (out_names) *out_names = names;
+    if (out_count) *out_count = (uint64_t)count;
+    return (uint32_t)rc;
+}
+
+void slime_cap_fs_free_names(char **names, uint64_t count) {
+    if (names) slime_io_free_names(names, (size_t)count);
+}

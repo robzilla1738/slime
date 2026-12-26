@@ -198,6 +198,18 @@ pub enum BuiltinSym {
     DbTx,
     /// `@linear` owned query result rows handle (`!Send`).
     DbRows,
+    /// `HttpReq` parsed HTTP/1.1 request handle.
+    HttpReq,
+    /// `WsSession` RFC 6455 WebSocket session handle.
+    WsSession,
+    /// `WsFrame` decoded RFC 6455 WebSocket frame handle.
+    WsFrame,
+    /// `TlsServerCtx` TLS server context handle.
+    TlsServerCtx,
+    /// `TlsClientCtx` TLS client context handle.
+    TlsClientCtx,
+    /// `TlsStream` established TLS stream handle.
+    TlsStream,
     /// `Lock<T>` fair FIFO ticket lock handle.
     Lock,
     /// `AtomicU64` sequentially-consistent atomic counter.
@@ -270,6 +282,16 @@ pub enum BuiltinSym {
     CapArgs,
     /// `Db`
     CapDb,
+    /// `Console`
+    CapConsole,
+    /// `Process`
+    CapProcess,
+    /// `Http`
+    CapHttp,
+    /// `Ws`
+    CapWs,
+    /// `Tls`
+    CapTls,
 
     // Built-in math & simulation prelude functions
     /// `min(a, b)`
@@ -429,6 +451,12 @@ impl BuiltinSym {
             "DbStmt" => Self::DbStmt,
             "DbTx" => Self::DbTx,
             "DbRows" => Self::DbRows,
+            "HttpReq" => Self::HttpReq,
+            "WsSession" => Self::WsSession,
+            "WsFrame" => Self::WsFrame,
+            "TlsServerCtx" => Self::TlsServerCtx,
+            "TlsClientCtx" => Self::TlsClientCtx,
+            "TlsStream" => Self::TlsStream,
             "Lock" => Self::Lock,
             "AtomicU64" => Self::AtomicU64,
             "AtomicBool" => Self::AtomicBool,
@@ -464,6 +492,11 @@ impl BuiltinSym {
             "Env" => Self::CapEnv,
             "Args" => Self::CapArgs,
             "Db" => Self::CapDb,
+            "Console" => Self::CapConsole,
+            "Process" => Self::CapProcess,
+            "Http" => Self::CapHttp,
+            "Ws" => Self::CapWs,
+            "Tls" => Self::CapTls,
             "min" => Self::FnMin,
             "max" => Self::FnMax,
             "clamp" => Self::FnClamp,
@@ -519,6 +552,11 @@ impl BuiltinSym {
             Self::CapEnv => Some("Env"),
             Self::CapArgs => Some("Args"),
             Self::CapDb => Some("Db"),
+            Self::CapConsole => Some("Console"),
+            Self::CapProcess => Some("Process"),
+            Self::CapHttp => Some("Http"),
+            Self::CapWs => Some("Ws"),
+            Self::CapTls => Some("Tls"),
             _ => None,
         }
     }

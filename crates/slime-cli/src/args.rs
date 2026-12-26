@@ -886,8 +886,9 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--target" => {
-                let t = next_arg(args, &mut i, "--target")?;
+            "--target" | "--backend" => {
+                let flag = args[i].clone();
+                let t = next_arg(args, &mut i, &flag)?;
                 target = match t.as_str() {
                     "native" => BuildTarget::Native,
                     "web" | "wasm" => BuildTarget::Web,
@@ -907,7 +908,7 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
             "--lib" => lib = true,
             "--window" => window = true,
             "--release" => release = true,
-            "--record" => record = true,
+            "--record" | "--record-runtime" => record = true,
             "--target-cpu" => {
                 let value = next_arg(args, &mut i, "--target-cpu")?;
                 target_cpu = Some(slime_llvm::TargetCpu::parse(&value).map_err(|e| e.message)?);

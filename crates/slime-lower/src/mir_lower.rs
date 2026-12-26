@@ -1564,7 +1564,9 @@ impl<'a> MirLowerCtx<'a> {
                     }
                     BuiltinSym::TapeError | BuiltinSym::FmtError | BuiltinSym::IoError | BuiltinSym::DbError => Type::U32,
                     BuiltinSym::File | BuiltinSym::TcpListener | BuiltinSym::TcpStream
-                    | BuiltinSym::DbConn | BuiltinSym::DbStmt | BuiltinSym::DbTx | BuiltinSym::DbRows => Type::U64,
+                    | BuiltinSym::DbConn | BuiltinSym::DbStmt | BuiltinSym::DbTx | BuiltinSym::DbRows
+                    | BuiltinSym::HttpReq | BuiltinSym::WsSession | BuiltinSym::WsFrame
+                    | BuiltinSym::TlsServerCtx | BuiltinSym::TlsClientCtx | BuiltinSym::TlsStream => Type::U64,
                     BuiltinSym::FsMeta => Type::Tuple(vec![Type::U64, Type::U64, Type::U64, Type::U64]),
                     BuiltinSym::SockAddr => Type::Tuple(vec![Type::U32, Type::U32]),
                     BuiltinSym::DiffWitness => {
@@ -7329,9 +7331,23 @@ impl<'a> MirLowerCtx<'a> {
                             span,
                         )
                     } else {
-                        bc.value(
+                        let not_max = bc.value(
+                            Type::Bool,
+                            Rvalue::BinaryOp {
+                                op: BinOp::Ne,
+                                lhs: arg_u64.clone(),
+                                rhs: Operand::Const(ConstValue::U64(u64::MAX)),
+                            },
+                            span,
+                        );
+                        let reached = bc.value(
                             Type::Bool,
                             Rvalue::BinaryOp { op: BinOp::Ge, lhs: Operand::Copy(Place::local(now)), rhs: arg_u64 },
+                            span,
+                        );
+                        bc.value(
+                            Type::Bool,
+                            Rvalue::BinaryOp { op: BinOp::And, lhs: not_max, rhs: reached },
                             span,
                         )
                     };
@@ -7355,7 +7371,7 @@ impl<'a> MirLowerCtx<'a> {
                     span,
                 });
                 return dst
-                    .map(|l| Operand::Copy(Place::local(l)))
+                    .map(|l| self.read_place_op(&bc.func, Place::local(l)))
                     .unwrap_or(Operand::Const(ConstValue::Unit));
             }
         }
@@ -7432,7 +7448,38 @@ impl<'a> MirLowerCtx<'a> {
             }
             let mut cargs = Vec::with_capacity(args.len() + 1);
             cargs.push(h);
-            for a in args {
+            let consumes_arg0 = matches!(
+                (hk.name(), method),
+                ("TlsServerCtx", "accept") | ("TlsClientCtx", "connect")
+            );
+            for (index, a) in args.iter().enumerate() {
+                if consumes_arg0 && index == 0 {
+                    t10::mark_moved_expr(bc, &a.value);
+                }
+                if !consumes_arg0 || index != 0 {
+                    if let Some(place) = self.lower_place(bc, &a.value) {
+                        let pty = self.place_ty(&bc.func, &place);
+                        if !self.module.is_type_copy(&pty) {
+                            let ref_tmp = bc.new_temp(
+                                Type::Ref {
+                                    mutable: false,
+                                    inner: Box::new(pty),
+                                },
+                                span,
+                            );
+                            bc.emit(Statement::Assign {
+                                place: Place::local(ref_tmp),
+                                rvalue: Rvalue::Borrow {
+                                    mutable: false,
+                                    place,
+                                },
+                                span,
+                            });
+                            cargs.push(Operand::Copy(Place::local(ref_tmp)));
+                            continue;
+                        }
+                    }
+                }
                 cargs.push(self.lower_expr(bc, &a.value));
             }
             let ret_ty = self
@@ -7450,7 +7497,7 @@ impl<'a> MirLowerCtx<'a> {
                 span,
             });
             return dst
-                .map(|l| Operand::Copy(Place::local(l)))
+                .map(|l| self.read_place_op(&bc.func, Place::local(l)))
                 .unwrap_or(Operand::Const(ConstValue::Unit));
         }
 

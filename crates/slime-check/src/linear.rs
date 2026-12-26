@@ -1432,12 +1432,23 @@ impl<'a> LinearChecker<'a> {
                         crate::ty::HandleKind::DbStmt,
                         "bind_i64" | "bind_f64" | "bind_text" | "bind_blob" | "bind_null" | "query" | "exec"
                     )
+                    | (crate::ty::HandleKind::TlsServerCtx, "rotate")
+                    | (crate::ty::HandleKind::TlsStream, "read" | "write" | "shutdown")
             ) {
                 ParamMode::Mut
             } else {
                 ParamMode::Read
             };
-            return (recv, ParamModes::List(Vec::new()));
+            let arg_modes = match (*hk, method) {
+                (crate::ty::HandleKind::TlsServerCtx, "accept") => {
+                    vec![ParamMode::Take, ParamMode::Read]
+                }
+                (crate::ty::HandleKind::TlsClientCtx, "connect") => {
+                    vec![ParamMode::Take, ParamMode::Read, ParamMode::Read]
+                }
+                _ => Vec::new(),
+            };
+            return (recv, ParamModes::List(arg_modes));
         }
         // Built-in container mutating/consuming methods.
         if matches!(method, "into_table" | "into_columns") {

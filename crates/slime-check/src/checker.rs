@@ -6914,6 +6914,18 @@ impl<'a> Checker<'a> {
             ("Net", "tcp_listen") => Some(1),
             ("Net", "tcp_connect") => Some(2),
             ("Db", "open") => Some(2),
+            ("Db", "canon_json" | "barrier") => Some(1),
+            ("Console", "eprintln") => Some(1),
+            ("Process", "arg_count" | "install_shutdown_signals" | "shutdown_requested") => Some(0),
+            ("Process", "arg" | "env" | "exit") => Some(1),
+            ("Http", "parse_request") => Some(4),
+            ("Http", "encode_response") => Some(6),
+            ("Ws", "accept_key") => Some(1),
+            ("Ws", "server_upgrade" | "session_open") => Some(2),
+            ("Ws", "verify_client_upgrade") => Some(3),
+            ("Ws", "decode_frame") => Some(3),
+            ("Ws", "encode_frame") => Some(5),
+            ("Tls", "server_ctx" | "client_ctx") => Some(4),
             _ => None,
         };
         if let Some(arity) = expected_arity {
@@ -6966,6 +6978,87 @@ impl<'a> Checker<'a> {
                 check_arg(self, 1, &Ty::Int(IntTy::U64));
                 self.module_has_linear = true;
             }
+            ("Db", "canon_json" | "barrier") => {
+                check_arg(self, 0, &Ty::Str);
+            }
+            ("Console", "eprintln") => {
+                if let Some(a) = args.first() {
+                    let got = self.check_expr(&a.value, Some(&Ty::Str));
+                    let resolved = self.tctx.zonk(&got, true);
+                    self.reject_secret_output(&resolved, a.span);
+                    if !self.tctx.unify_coerce(&got, &Ty::Str) {
+                        self.type_mismatch(a.span, &Ty::Str, &got);
+                    }
+                }
+            }
+            ("Process", "arg") => {
+                check_arg(self, 0, &Ty::Int(IntTy::U32));
+            }
+            ("Process", "env") => {
+                check_arg(self, 0, &Ty::Str);
+            }
+            ("Process", "exit") => {
+                check_arg(self, 0, &Ty::Int(IntTy::I32));
+            }
+            ("Http", "parse_request") => {
+                check_arg(self, 0, &Ty::Slice(Box::new(Ty::Int(IntTy::U8))));
+                check_arg(self, 1, &Ty::Int(IntTy::U32));
+                check_arg(self, 2, &Ty::Int(IntTy::U32));
+                check_arg(self, 3, &Ty::Int(IntTy::U32));
+                self.module_has_linear = true;
+            }
+            ("Http", "encode_response") => {
+                check_arg(self, 0, &Ty::Int(IntTy::U32));
+                check_arg(self, 1, &Ty::Str);
+                check_arg(self, 2, &Ty::Str);
+                check_arg(self, 3, &Ty::Str);
+                check_arg(self, 4, &Ty::Slice(Box::new(Ty::Int(IntTy::U8))));
+                check_arg(self, 5, &Ty::Bool);
+            }
+            ("Ws", "accept_key") => {
+                check_arg(self, 0, &Ty::Str);
+            }
+            ("Ws", "server_upgrade") => {
+                check_arg(self, 0, &Ty::Slice(Box::new(Ty::Int(IntTy::U8))));
+                check_arg(self, 1, &Ty::Int(IntTy::U32));
+            }
+            ("Ws", "verify_client_upgrade") => {
+                check_arg(self, 0, &Ty::Slice(Box::new(Ty::Int(IntTy::U8))));
+                check_arg(self, 1, &Ty::Str);
+                check_arg(self, 2, &Ty::Int(IntTy::U32));
+            }
+            ("Ws", "encode_frame") => {
+                check_arg(self, 0, &Ty::Bool);
+                check_arg(self, 1, &Ty::Int(IntTy::U32));
+                check_arg(self, 2, &Ty::Slice(Box::new(Ty::Int(IntTy::U8))));
+                check_arg(self, 3, &Ty::Bool);
+                check_arg(self, 4, &Ty::Int(IntTy::U32));
+            }
+            ("Ws", "decode_frame") => {
+                check_arg(self, 0, &Ty::Slice(Box::new(Ty::Int(IntTy::U8))));
+                check_arg(self, 1, &Ty::Bool);
+                check_arg(self, 2, &Ty::Int(IntTy::U32));
+                self.module_has_linear = true;
+            }
+            ("Ws", "session_open") => {
+                check_arg(self, 0, &Ty::Int(IntTy::U32));
+                check_arg(self, 1, &Ty::Int(IntTy::U32));
+                self.module_has_linear = true;
+            }
+            ("Tls", "server_ctx") => {
+                check_arg(self, 0, &Ty::Str);
+                check_arg(self, 1, &Ty::Str);
+                check_arg(self, 2, &Ty::Int(IntTy::U32));
+                check_arg(self, 3, &Ty::Str);
+                self.module_has_linear = true;
+            }
+            ("Tls", "client_ctx") => {
+                check_arg(self, 0, &Ty::Str);
+                check_arg(self, 1, &Ty::Bool);
+                check_arg(self, 2, &Ty::Int(IntTy::U32));
+                check_arg(self, 3, &Ty::Str);
+                self.module_has_linear = true;
+            }
             _ => {
                 for a in args {
                     let _ = self.check_expr(&a.value, None);
@@ -6983,6 +7076,46 @@ impl<'a> Checker<'a> {
             ("Net", "tcp_listen") => Ty::Result(Box::new(Ty::BuiltinHandle(crate::ty::HandleKind::TcpListener)), Box::new(Ty::IoError)),
             ("Net", "tcp_connect") => Ty::Result(Box::new(Ty::BuiltinHandle(crate::ty::HandleKind::TcpStream)), Box::new(Ty::IoError)),
             ("Db", "open") => Ty::Result(Box::new(Ty::BuiltinHandle(crate::ty::HandleKind::DbConn)), Box::new(Ty::DbError)),
+            ("Db", "canon_json") => Ty::Result(Box::new(Ty::String), Box::new(Ty::DbError)),
+            ("Db", "barrier") => Ty::Result(Box::new(Ty::Unit), Box::new(Ty::DbError)),
+            ("Console", "eprintln") => Ty::Unit,
+            ("Process", "arg_count") => Ty::Int(IntTy::U32),
+            ("Process", "arg") => Ty::String,
+            ("Process", "env") => Ty::Option(Box::new(Ty::String)),
+            ("Process", "install_shutdown_signals" | "exit") => Ty::Unit,
+            ("Process", "shutdown_requested") => Ty::Bool,
+            ("Http", "parse_request") => Ty::Result(
+                Box::new(Ty::BuiltinHandle(crate::ty::HandleKind::HttpReq)),
+                Box::new(Ty::Int(IntTy::I32)),
+            ),
+            ("Http", "encode_response") => Ty::Result(
+                Box::new(Ty::VecList(Box::new(Ty::Int(IntTy::U8)))),
+                Box::new(Ty::Int(IntTy::I32)),
+            ),
+            ("Ws", "accept_key") => Ty::Result(Box::new(Ty::String), Box::new(Ty::Int(IntTy::I32))),
+            ("Ws", "server_upgrade" | "encode_frame") => Ty::Result(
+                Box::new(Ty::VecList(Box::new(Ty::Int(IntTy::U8)))),
+                Box::new(Ty::Int(IntTy::I32)),
+            ),
+            ("Ws", "verify_client_upgrade") => {
+                Ty::Result(Box::new(Ty::Int(IntTy::U64)), Box::new(Ty::Int(IntTy::I32)))
+            }
+            ("Ws", "decode_frame") => Ty::Result(
+                Box::new(Ty::BuiltinHandle(crate::ty::HandleKind::WsFrame)),
+                Box::new(Ty::Int(IntTy::I32)),
+            ),
+            ("Ws", "session_open") => Ty::Result(
+                Box::new(Ty::BuiltinHandle(crate::ty::HandleKind::WsSession)),
+                Box::new(Ty::Int(IntTy::I32)),
+            ),
+            ("Tls", "server_ctx") => Ty::Result(
+                Box::new(Ty::BuiltinHandle(crate::ty::HandleKind::TlsServerCtx)),
+                Box::new(Ty::Int(IntTy::I32)),
+            ),
+            ("Tls", "client_ctx") => Ty::Result(
+                Box::new(Ty::BuiltinHandle(crate::ty::HandleKind::TlsClientCtx)),
+                Box::new(Ty::Int(IntTy::I32)),
+            ),
             ("Input", "pressed" | "held" | "released") => Ty::Bool,
             ("Gpu", "draw_instanced" | "dispatch") => Ty::Unit,
             _ => Ty::Error,
@@ -7114,6 +7247,7 @@ impl<'a> Checker<'a> {
             (H::DbConn, "schema_version") if args.is_empty() => {
                 Ty::Result(Box::new(u64_ty), Box::new(Ty::DbError))
             }
+            (H::DbConn, "last_error_detail") if args.is_empty() => Ty::String,
             (H::DbConn, "close") if args.is_empty() => db_unit(),
             (H::DbStmt, "bind_i64") if args.len() == 2 => {
                 check_arg(self, 0, &i32_ty);
@@ -7177,6 +7311,63 @@ impl<'a> Checker<'a> {
                 Ty::Result(Box::new(Ty::VecList(Box::new(Ty::Int(IntTy::U8)))), Box::new(Ty::DbError))
             }
             (H::DbRows, "free") if args.is_empty() => db_unit(),
+            (H::HttpReq, "method" | "path") if args.is_empty() => Ty::String,
+            (H::HttpReq, "header") if args.len() == 1 => {
+                check_arg(self, 0, &Ty::Str);
+                Ty::Option(Box::new(Ty::String))
+            }
+            (H::HttpReq, "body") if args.is_empty() => Ty::VecList(Box::new(Ty::Int(IntTy::U8))),
+            (H::HttpReq, "content_length" | "consumed" | "body_offset") if args.is_empty() => u64_ty,
+            (H::HttpReq, "keep_alive" | "chunked") if args.is_empty() => Ty::Bool,
+            (H::HttpReq, "free") if args.is_empty() => Ty::Result(Box::new(Ty::Unit), Box::new(i32_ty)),
+            (H::WsSession, "close_frame") if args.len() == 1 => {
+                check_arg(self, 0, &u32_ty);
+                Ty::Result(Box::new(Ty::VecList(Box::new(Ty::Int(IntTy::U8)))), Box::new(i32_ty))
+            }
+            (H::WsSession, "close") if args.is_empty() => Ty::Result(Box::new(Ty::Unit), Box::new(i32_ty)),
+            (H::WsFrame, "fin") if args.is_empty() => Ty::Bool,
+            (H::WsFrame, "opcode" | "close_code") if args.is_empty() => u32_ty,
+            (H::WsFrame, "consumed") if args.is_empty() => u64_ty,
+            (H::WsFrame, "payload") if args.is_empty() => Ty::VecList(Box::new(Ty::Int(IntTy::U8))),
+            (H::WsFrame, "free") if args.is_empty() => Ty::Result(Box::new(Ty::Unit), Box::new(i32_ty)),
+            (H::TlsServerCtx, "rotate") if args.len() == 2 => {
+                check_arg(self, 0, &Ty::Str);
+                check_arg(self, 1, &Ty::Str);
+                Ty::Result(Box::new(Ty::Unit), Box::new(i32_ty))
+            }
+            (H::TlsServerCtx, "epoch") if args.is_empty() => u64_ty,
+            (H::TlsServerCtx, "accept") if args.len() == 2 => {
+                check_arg(self, 0, &Ty::BuiltinHandle(H::TcpStream));
+                if let Some(a) = args.first() {
+                    self.mark_moved_if_non_copy(&a.value, &Ty::BuiltinHandle(H::TcpStream));
+                }
+                check_arg(self, 1, &u32_ty);
+                Ty::Result(Box::new(Ty::BuiltinHandle(H::TlsStream)), Box::new(i32_ty))
+            }
+            (H::TlsServerCtx, "free") if args.is_empty() => Ty::Result(Box::new(Ty::Unit), Box::new(i32_ty)),
+            (H::TlsClientCtx, "connect") if args.len() == 3 => {
+                check_arg(self, 0, &Ty::BuiltinHandle(H::TcpStream));
+                if let Some(a) = args.first() {
+                    self.mark_moved_if_non_copy(&a.value, &Ty::BuiltinHandle(H::TcpStream));
+                }
+                check_arg(self, 1, &Ty::Str);
+                check_arg(self, 2, &u32_ty);
+                Ty::Result(Box::new(Ty::BuiltinHandle(H::TlsStream)), Box::new(i32_ty))
+            }
+            (H::TlsClientCtx, "free") if args.is_empty() => Ty::Result(Box::new(Ty::Unit), Box::new(i32_ty)),
+            (H::TlsStream, "read") if args.len() == 1 => {
+                check_arg(self, 0, &byte_slice);
+                Ty::Result(Box::new(Ty::Int(IntTy::Usize)), Box::new(i32_ty))
+            }
+            (H::TlsStream, "write") if args.len() == 1 => {
+                check_arg(self, 0, &byte_slice);
+                Ty::Result(Box::new(Ty::Int(IntTy::Usize)), Box::new(i32_ty))
+            }
+            (H::TlsStream, "shutdown" | "close") if args.is_empty() => {
+                Ty::Result(Box::new(Ty::Unit), Box::new(i32_ty))
+            }
+            (H::TlsStream, "version") if args.is_empty() => u32_ty,
+            (H::TlsStream, "alpn") if args.is_empty() => Ty::String,
             _ => {
                 self.diagnostics.push(
                     Diagnostic::error(format!(
@@ -9656,9 +9847,44 @@ const BUILTIN_CAP_SPECS: &[BuiltinCapSpec] = &[
     },
     BuiltinCapSpec {
         name: "Db",
-        methods: &["open"],
+        methods: &["open", "canon_json", "barrier"],
         provider_ctors: &["Memory", "Sqlite"],
         provider_values: &["Memory"],
+        runtime_active: true,
+    },
+    BuiltinCapSpec {
+        name: "Console",
+        methods: &["eprintln"],
+        provider_ctors: &[],
+        provider_values: &[],
+        runtime_active: true,
+    },
+    BuiltinCapSpec {
+        name: "Process",
+        methods: &["arg_count", "arg", "env", "install_shutdown_signals", "shutdown_requested", "exit"],
+        provider_ctors: &[],
+        provider_values: &[],
+        runtime_active: true,
+    },
+    BuiltinCapSpec {
+        name: "Http",
+        methods: &["parse_request", "encode_response"],
+        provider_ctors: &[],
+        provider_values: &[],
+        runtime_active: true,
+    },
+    BuiltinCapSpec {
+        name: "Ws",
+        methods: &["accept_key", "server_upgrade", "verify_client_upgrade", "encode_frame", "decode_frame", "session_open"],
+        provider_ctors: &[],
+        provider_values: &[],
+        runtime_active: true,
+    },
+    BuiltinCapSpec {
+        name: "Tls",
+        methods: &["server_ctx", "client_ctx"],
+        provider_ctors: &[],
+        provider_values: &[],
         runtime_active: true,
     },
     BuiltinCapSpec {

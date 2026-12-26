@@ -1,4 +1,5 @@
-//! Selective native LLVM IR emission for v0.0.7 capability calls (`Clock`, `Fs`, `Net`, `Db`).
+//! Selective native LLVM IR emission for v0.0.7 capability calls
+//! (`Clock`, `Fs`, `Net`, `Db`, `Process`, `Console`, `Http`, `Ws`, `Tls`).
 //!
 //! Emits declarations ONLY for `@slime_cap_*` runtime symbols actually referenced by
 //! `Statement::CapabilityCall` in `Target::Native` modules (`0 B` for pure/Wasm programs).
@@ -18,6 +19,8 @@ pub(crate) fn native_cap_symbol(cap: &str, method: &str) -> Option<&'static str>
         ("Clock", "delta_secs") => "slime_cap_clock_delta_secs",
         ("Clock", "sleep_until_ns") => "slime_cap_clock_sleep_until_ns",
         ("Clock", "poll_ready_timers") => "slime_cap_clock_poll_ready_timers",
+        ("Clock", "deadline_after_ns") => "slime_cap_clock_deadline_after_ns",
+        ("Clock", "is_expired") => "slime_cap_clock_is_expired",
 
         ("Fs", "open") => "slime_cap_fs_open",
         ("Fs", "file_read") => "slime_cap_fs_file_read",
@@ -29,6 +32,7 @@ pub(crate) fn native_cap_symbol(cap: &str, method: &str) -> Option<&'static str>
         ("Fs", "sync_dir") => "slime_cap_fs_sync_dir",
         ("Fs", "remove") => "slime_cap_fs_remove",
         ("Fs", "mkdir_all") => "slime_cap_fs_mkdir_all",
+        ("Fs", "read_dir") => "slime_cap_fs_read_dir",
 
         ("Net", "tcp_listen") => "slime_cap_net_tcp_listen",
         ("Net", "tcp_connect") => "slime_cap_net_tcp_connect",
@@ -42,10 +46,12 @@ pub(crate) fn native_cap_symbol(cap: &str, method: &str) -> Option<&'static str>
         ("Net", "tcpstream_close") => "slime_cap_net_tcpstream_close",
 
         ("Db", "open") => "slime_cap_db_open",
+        ("Db", "canon_json") => "slime_cap_db_canon_json",
         ("Db", "dbconn_prepare") => "slime_cap_db_dbconn_prepare",
         ("Db", "dbconn_begin_tx") => "slime_cap_db_dbconn_begin_tx",
         ("Db", "dbconn_set_busy_deadline") => "slime_cap_db_dbconn_set_busy_deadline",
         ("Db", "dbconn_schema_version") => "slime_cap_db_dbconn_schema_version",
+        ("Db", "dbconn_last_error_detail") => "slime_cap_db_dbconn_last_error_detail",
         ("Db", "dbconn_close") => "slime_cap_db_dbconn_close",
         ("Db", "dbstmt_bind_i64") => "slime_cap_db_dbstmt_bind_i64",
         ("Db", "dbstmt_bind_f64") => "slime_cap_db_dbstmt_bind_f64",
@@ -65,6 +71,56 @@ pub(crate) fn native_cap_symbol(cap: &str, method: &str) -> Option<&'static str>
         ("Db", "dbrows_cell_f64") => "slime_cap_db_dbrows_cell_f64",
         ("Db", "dbrows_cell_bytes") => "slime_cap_db_dbrows_cell_bytes_ptr",
         ("Db", "dbrows_free") => "slime_cap_db_dbrows_free",
+
+        ("Process", "arg_count") => "slime_cap_process_arg_count",
+        ("Process", "arg") => "slime_cap_process_arg",
+        ("Process", "env") => "slime_cap_process_env",
+        ("Process", "install_shutdown_signals") => "slime_cap_process_install_shutdown_signals",
+        ("Process", "shutdown_requested") => "slime_cap_process_shutdown_requested",
+        ("Process", "exit") => "slime_cap_process_exit",
+
+        ("Http", "parse_request") => "slime_cap_http_parse_request",
+        ("Http", "encode_response") => "slime_cap_http_encode_response",
+        ("Http", "httpreq_method") => "slime_cap_http_httpreq_method",
+        ("Http", "httpreq_path") => "slime_cap_http_httpreq_path",
+        ("Http", "httpreq_header") => "slime_cap_http_httpreq_header",
+        ("Http", "httpreq_body") => "slime_cap_http_httpreq_body",
+        ("Http", "httpreq_content_length") => "slime_cap_http_httpreq_content_length",
+        ("Http", "httpreq_keep_alive") => "slime_cap_http_httpreq_keep_alive",
+        ("Http", "httpreq_chunked") => "slime_cap_http_httpreq_chunked",
+        ("Http", "httpreq_consumed") => "slime_cap_http_httpreq_consumed",
+        ("Http", "httpreq_body_offset") => "slime_cap_http_httpreq_body_offset",
+        ("Http", "httpreq_free") => "slime_cap_http_httpreq_free",
+
+        ("Ws", "accept_key") => "slime_cap_ws_accept_key",
+        ("Ws", "server_upgrade") => "slime_cap_ws_server_upgrade",
+        ("Ws", "verify_client_upgrade") => "slime_cap_ws_verify_client_upgrade",
+        ("Ws", "encode_frame") => "slime_cap_ws_encode_frame",
+        ("Ws", "decode_frame") => "slime_cap_ws_decode_frame",
+        ("Ws", "session_open") => "slime_cap_ws_session_open",
+        ("Ws", "wssession_close_frame") => "slime_cap_ws_wssession_close_frame",
+        ("Ws", "wssession_close") => "slime_cap_ws_wssession_close",
+        ("Ws", "wsframe_fin") => "slime_cap_ws_wsframe_fin",
+        ("Ws", "wsframe_opcode") => "slime_cap_ws_wsframe_opcode",
+        ("Ws", "wsframe_close_code") => "slime_cap_ws_wsframe_close_code",
+        ("Ws", "wsframe_consumed") => "slime_cap_ws_wsframe_consumed",
+        ("Ws", "wsframe_payload") => "slime_cap_ws_wsframe_payload",
+        ("Ws", "wsframe_free") => "slime_cap_ws_wsframe_free",
+
+        ("Tls", "server_ctx") => "slime_cap_tls_server_ctx",
+        ("Tls", "client_ctx") => "slime_cap_tls_client_ctx",
+        ("Tls", "tlsserverctx_rotate") => "slime_cap_tls_tlsserverctx_rotate",
+        ("Tls", "tlsserverctx_epoch") => "slime_cap_tls_tlsserverctx_epoch",
+        ("Tls", "tlsserverctx_accept") => "slime_cap_tls_tlsserverctx_accept",
+        ("Tls", "tlsserverctx_free") => "slime_cap_tls_tlsserverctx_free",
+        ("Tls", "tlsclientctx_connect") => "slime_cap_tls_tlsclientctx_connect",
+        ("Tls", "tlsclientctx_free") => "slime_cap_tls_tlsclientctx_free",
+        ("Tls", "tlsstream_read") => "slime_cap_tls_tlsstream_read",
+        ("Tls", "tlsstream_write") => "slime_cap_tls_tlsstream_write",
+        ("Tls", "tlsstream_shutdown") => "slime_cap_tls_tlsstream_shutdown",
+        ("Tls", "tlsstream_version") => "slime_cap_tls_tlsstream_version",
+        ("Tls", "tlsstream_alpn") => "slime_cap_tls_tlsstream_alpn",
+        ("Tls", "tlsstream_close") => "slime_cap_tls_tlsstream_close",
         _ => return None,
     })
 }
@@ -81,6 +137,25 @@ pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target) {
                 if let Statement::CapabilityCall { cap, method, .. } = s {
                     if let Some(sym) = native_cap_symbol(cap, method) {
                         syms.insert(sym);
+                        match sym {
+                            "slime_cap_fs_read_dir" => {
+                                syms.insert("slime_cap_fs_free_names");
+                                syms.insert("strlen");
+                            }
+                            "slime_cap_db_canon_json" => {
+                                syms.insert("slime_cap_db_free_buf");
+                            }
+                            "slime_cap_http_encode_response" => {
+                                syms.insert("slime_cap_http_free_buf");
+                            }
+                            "slime_cap_ws_accept_key"
+                            | "slime_cap_ws_server_upgrade"
+                            | "slime_cap_ws_encode_frame"
+                            | "slime_cap_ws_wssession_close_frame" => {
+                                syms.insert("slime_cap_ws_free_buf");
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -95,7 +170,10 @@ pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target) {
                 "declare i64 @".to_owned() + sym + "() nounwind"
             }
             "slime_cap_clock_delta_secs" => format!("declare float @{sym}() nounwind"),
-            "slime_cap_clock_sleep_until_ns" => format!("declare i64 @{sym}(i64) nounwind"),
+            "slime_cap_clock_sleep_until_ns" | "slime_cap_clock_deadline_after_ns" => {
+                format!("declare i64 @{sym}(i64) nounwind")
+            }
+            "slime_cap_clock_is_expired" => format!("declare i8 @{sym}(i64) nounwind"),
 
             "slime_cap_fs_open" => format!("declare i32 @{sym}(ptr, i64, i32, ptr) nounwind"),
             "slime_cap_fs_file_read" | "slime_cap_fs_file_write" => {
@@ -109,6 +187,9 @@ pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target) {
             "slime_cap_fs_sync_dir" | "slime_cap_fs_remove" | "slime_cap_fs_mkdir_all" => {
                 format!("declare i32 @{sym}(ptr, i64) nounwind")
             }
+            "slime_cap_fs_read_dir" => format!("declare i32 @{sym}(ptr, i64, ptr, ptr) nounwind"),
+            "slime_cap_fs_free_names" => format!("declare void @{sym}(ptr, i64) nounwind"),
+            "strlen" => "declare i64 @strlen(ptr) nounwind".to_owned(),
 
             "slime_cap_net_tcp_listen" => format!("declare i32 @{sym}(i32, i32, ptr) nounwind"),
             "slime_cap_net_tcp_connect" => format!("declare i32 @{sym}(i32, i32, i64, ptr) nounwind"),
@@ -149,6 +230,92 @@ pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target) {
             "slime_cap_db_dbrows_cell_bytes_ptr" => {
                 format!("declare i32 @{sym}(i64, i32, i32, ptr, ptr) nounwind")
             }
+            "slime_cap_db_canon_json" => format!("declare i32 @{sym}(ptr, i64, ptr, ptr) nounwind"),
+            "slime_cap_db_free_buf" | "slime_cap_http_free_buf" | "slime_cap_ws_free_buf" => {
+                format!("declare void @{sym}(ptr) nounwind")
+            }
+            "slime_cap_db_dbconn_last_error_detail" => {
+                format!("declare void @{sym}(i64, ptr, i64, ptr) nounwind")
+            }
+
+            "slime_cap_process_arg_count" => format!("declare i32 @{sym}() nounwind"),
+            "slime_cap_process_arg" => format!("declare i32 @{sym}(i32, ptr, ptr) nounwind"),
+            "slime_cap_process_env" => format!("declare i32 @{sym}(ptr, i64, ptr, ptr) nounwind"),
+            "slime_cap_process_install_shutdown_signals" => format!("declare void @{sym}() nounwind"),
+            "slime_cap_process_shutdown_requested" => format!("declare i8 @{sym}() nounwind"),
+            "slime_cap_process_exit" => format!("declare void @{sym}(i32) nounwind"),
+
+            "slime_cap_http_parse_request" => {
+                format!("declare i32 @{sym}(ptr, i64, i32, i32, i32, ptr) nounwind")
+            }
+            "slime_cap_http_encode_response" => {
+                format!("declare i32 @{sym}(i32, ptr, i64, ptr, i64, ptr, i64, ptr, i64, i8, ptr, ptr) nounwind")
+            }
+            "slime_cap_http_httpreq_method"
+            | "slime_cap_http_httpreq_path"
+            | "slime_cap_http_httpreq_body"
+            | "slime_cap_ws_wsframe_payload"
+            | "slime_cap_tls_tlsstream_alpn" => {
+                format!("declare void @{sym}(i64, ptr, ptr) nounwind")
+            }
+            "slime_cap_http_httpreq_header" => {
+                format!("declare i32 @{sym}(i64, ptr, i64, ptr, ptr) nounwind")
+            }
+            "slime_cap_http_httpreq_content_length"
+            | "slime_cap_http_httpreq_consumed"
+            | "slime_cap_http_httpreq_body_offset"
+            | "slime_cap_ws_wsframe_consumed"
+            | "slime_cap_tls_tlsserverctx_epoch" => format!("declare i64 @{sym}(i64) nounwind"),
+            "slime_cap_http_httpreq_keep_alive"
+            | "slime_cap_http_httpreq_chunked"
+            | "slime_cap_ws_wsframe_fin" => format!("declare i8 @{sym}(i64) nounwind"),
+            "slime_cap_http_httpreq_free"
+            | "slime_cap_ws_wssession_close"
+            | "slime_cap_ws_wsframe_opcode"
+            | "slime_cap_ws_wsframe_close_code"
+            | "slime_cap_ws_wsframe_free"
+            | "slime_cap_tls_tlsserverctx_free"
+            | "slime_cap_tls_tlsclientctx_free"
+            | "slime_cap_tls_tlsstream_shutdown"
+            | "slime_cap_tls_tlsstream_version"
+            | "slime_cap_tls_tlsstream_close" => format!("declare i32 @{sym}(i64) nounwind"),
+
+            "slime_cap_ws_accept_key" => format!("declare i32 @{sym}(ptr, i64, ptr, ptr) nounwind"),
+            "slime_cap_ws_server_upgrade" => {
+                format!("declare i32 @{sym}(ptr, i64, i32, ptr, ptr) nounwind")
+            }
+            "slime_cap_ws_verify_client_upgrade" => {
+                format!("declare i32 @{sym}(ptr, i64, ptr, i64, i32, ptr) nounwind")
+            }
+            "slime_cap_ws_encode_frame" => {
+                format!("declare i32 @{sym}(i8, i32, ptr, i64, i8, i32, ptr, ptr) nounwind")
+            }
+            "slime_cap_ws_decode_frame" => {
+                format!("declare i32 @{sym}(ptr, i64, i8, i32, ptr) nounwind")
+            }
+            "slime_cap_ws_session_open" => format!("declare i32 @{sym}(i32, i32, ptr) nounwind"),
+            "slime_cap_ws_wssession_close_frame" => {
+                format!("declare i32 @{sym}(i64, i32, ptr, ptr) nounwind")
+            }
+
+            "slime_cap_tls_server_ctx" => {
+                format!("declare i32 @{sym}(ptr, i64, ptr, i64, i32, ptr, i64, ptr) nounwind")
+            }
+            "slime_cap_tls_client_ctx" => {
+                format!("declare i32 @{sym}(ptr, i64, i8, i32, ptr, i64, ptr) nounwind")
+            }
+            "slime_cap_tls_tlsserverctx_rotate" => {
+                format!("declare i32 @{sym}(i64, ptr, i64, ptr, i64) nounwind")
+            }
+            "slime_cap_tls_tlsserverctx_accept" => {
+                format!("declare i32 @{sym}(i64, i64, i32, ptr) nounwind")
+            }
+            "slime_cap_tls_tlsclientctx_connect" => {
+                format!("declare i32 @{sym}(i64, i64, ptr, i64, i32, ptr) nounwind")
+            }
+            "slime_cap_tls_tlsstream_read" | "slime_cap_tls_tlsstream_write" => {
+                format!("declare i32 @{sym}(i64, ptr, i64, ptr) nounwind")
+            }
             _ => continue,
         };
         let _ = writeln!(out, "{sig}");
@@ -159,24 +326,47 @@ pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target) {
 impl<'a> FnEmitter<'a> {
     fn cap_slice_parts(&mut self, op: &Operand) -> Result<(String, String), CodegenError> {
         let (val, ty) = self.eval_operand(op)?;
-        let header = match ty {
-            Type::Ref { .. } => {
+        match ty {
+            Type::Ref { inner, .. } if matches!(inner.as_ref(), Type::Slice { .. }) => {
                 let loaded = self.next_tmp();
+                let p = self.next_tmp();
+                let l = self.next_tmp();
                 let _ = writeln!(self.out, "  {loaded} = load %slime.Slice, ptr {val}");
-                loaded
+                let _ = writeln!(self.out, "  {p} = extractvalue %slime.Slice {loaded}, 0");
+                let _ = writeln!(self.out, "  {l} = extractvalue %slime.Slice {loaded}, 1");
+                Ok((p, l))
             }
-            Type::Slice { .. } => val,
-            other => {
-                return Err(CodegenError::new(format!(
-                    "expected slice operand for capability call, got {other:?}"
-                )));
+            Type::Slice { .. } => {
+                let p = self.next_tmp();
+                let l = self.next_tmp();
+                let _ = writeln!(self.out, "  {p} = extractvalue %slime.Slice {val}, 0");
+                let _ = writeln!(self.out, "  {l} = extractvalue %slime.Slice {val}, 1");
+                Ok((p, l))
             }
-        };
-        let p = self.next_tmp();
-        let l = self.next_tmp();
-        let _ = writeln!(self.out, "  {p} = extractvalue %slime.Slice {header}, 0");
-        let _ = writeln!(self.out, "  {l} = extractvalue %slime.Slice {header}, 1");
-        Ok((p, l))
+            Type::Ref { inner, .. } if matches!(inner.as_ref(), Type::Table(_)) => {
+                let p = self.next_tmp();
+                let lp = self.next_tmp();
+                let l32 = self.next_tmp();
+                let l64 = self.next_tmp();
+                let _ = writeln!(self.out, "  {p} = load ptr, ptr {val}");
+                let _ = writeln!(self.out, "  {lp} = getelementptr %slime.Table, ptr {val}, i32 0, i32 1");
+                let _ = writeln!(self.out, "  {l32} = load i32, ptr {lp}");
+                let _ = writeln!(self.out, "  {l64} = zext i32 {l32} to i64");
+                Ok((p, l64))
+            }
+            Type::Table(_) => {
+                let p = self.next_tmp();
+                let l32 = self.next_tmp();
+                let l64 = self.next_tmp();
+                let _ = writeln!(self.out, "  {p} = extractvalue %slime.Table {val}, 0");
+                let _ = writeln!(self.out, "  {l32} = extractvalue %slime.Table {val}, 1");
+                let _ = writeln!(self.out, "  {l64} = zext i32 {l32} to i64");
+                Ok((p, l64))
+            }
+            other => Err(CodegenError::new(format!(
+                "expected slice or byte table operand for capability call, got {other:?}"
+            ))),
+        }
     }
 
     fn cap_sockaddr_parts(&mut self, op: &Operand) -> Result<(String, String), CodegenError> {
@@ -207,7 +397,7 @@ impl<'a> FnEmitter<'a> {
         let _ = writeln!(self.out, "  {tag_p} = getelementptr {ety}, ptr {dst_ptr}, i32 0, i32 0");
         let _ = writeln!(self.out, "  store i32 1, ptr {tag_p}");
         let _ = writeln!(self.out, "  {pay_p} = getelementptr {ety}, ptr {dst_ptr}, i32 0, i32 1");
-        let _ = writeln!(self.out, "  {rc64} = zext i32 {rc} to i64");
+        let _ = writeln!(self.out, "  {rc64} = sext i32 {rc} to i64");
         let _ = writeln!(self.out, "  store i64 {rc64}, ptr {pay_p}");
         let _ = writeln!(self.out, "  br label %{l_done}");
         let _ = writeln!(self.out, "{l_done}:");
@@ -261,7 +451,7 @@ impl<'a> FnEmitter<'a> {
         let _ = writeln!(self.out, "  {tag_p} = getelementptr {ety}, ptr {dst_ptr}, i32 0, i32 0");
         let _ = writeln!(self.out, "  store i32 1, ptr {tag_p}");
         let _ = writeln!(self.out, "  {pay_e} = getelementptr {ety}, ptr {dst_ptr}, i32 0, i32 1");
-        let _ = writeln!(self.out, "  {rc64} = zext i32 {rc} to i64");
+        let _ = writeln!(self.out, "  {rc64} = sext i32 {rc} to i64");
         let _ = writeln!(self.out, "  store i64 {rc64}, ptr {pay_e}");
         let _ = writeln!(self.out, "  br label %{l_done}");
         let _ = writeln!(self.out, "{l_done}:");
@@ -298,7 +488,7 @@ impl<'a> FnEmitter<'a> {
         let _ = writeln!(self.out, "  {tag_p} = getelementptr {ety}, ptr {dst_ptr}, i32 0, i32 0");
         let _ = writeln!(self.out, "  store i32 1, ptr {tag_p}");
         let _ = writeln!(self.out, "  {pay_e} = getelementptr {ety}, ptr {dst_ptr}, i32 0, i32 1");
-        let _ = writeln!(self.out, "  {rc64} = zext i32 {rc} to i64");
+        let _ = writeln!(self.out, "  {rc64} = sext i32 {rc} to i64");
         let _ = writeln!(self.out, "  store i64 {rc64}, ptr {pay_e}");
         let _ = writeln!(self.out, "  br label %{l_done}");
         let _ = writeln!(self.out, "{l_done}:");
@@ -384,6 +574,196 @@ impl<'a> FnEmitter<'a> {
         Ok(())
     }
 
+    fn cap_fill_byte_table_direct(
+        &mut self,
+        pay_ok: &str,
+        dst_tbl_ty: &Type,
+        ptr_slot: &str,
+        len_slot: &str,
+    ) -> Result<(), CodegenError> {
+        let Type::Table(tid) = *dst_tbl_ty else {
+            return Err(CodegenError::new(format!("expected Table dst, got {dst_tbl_ty:?}")));
+        };
+        let row_lty = llvm_type(self.m, &self.m.table_types[tid.0 as usize].elem_ty);
+        let data = self.next_tmp();
+        let len = self.next_tmp();
+        let cap32 = self.next_tmp();
+        let tbl = self.next_tmp();
+        let i_slot = self.cap_alloc_slot("i64");
+        let _ = writeln!(self.out, "  {data} = load ptr, ptr {ptr_slot}");
+        let _ = writeln!(self.out, "  {len} = load i64, ptr {len_slot}");
+        let _ = writeln!(self.out, "  {cap32} = trunc i64 {len} to i32");
+        let _ = writeln!(
+            self.out,
+            "  {tbl} = call %slime.Table @__slime_tbl{}_new(i32 {}, i32 {cap32})",
+            tid.0, tid.0
+        );
+        let _ = writeln!(self.out, "  store %slime.Table {tbl}, ptr {pay_ok}");
+        let _ = writeln!(self.out, "  store i64 0, ptr {i_slot}");
+        let l_hd = self.next_lbl("cbd_hd");
+        let l_bd = self.next_lbl("cbd_bd");
+        let l_dn = self.next_lbl("cbd_dn");
+        let _ = writeln!(self.out, "  br label %{l_hd}");
+        let _ = writeln!(self.out, "{l_hd}:");
+        let iv = self.next_tmp();
+        let cond = self.next_tmp();
+        let _ = writeln!(self.out, "  {iv} = load i64, ptr {i_slot}");
+        let _ = writeln!(self.out, "  {cond} = icmp ult i64 {iv}, {len}");
+        let _ = writeln!(self.out, "  br i1 {cond}, label %{l_bd}, label %{l_dn}");
+        let _ = writeln!(self.out, "{l_bd}:");
+        let bp = self.next_tmp();
+        let b8 = self.next_tmp();
+        let _ = writeln!(self.out, "  {bp} = getelementptr i8, ptr {data}, i64 {iv}");
+        let _ = writeln!(self.out, "  {b8} = load i8, ptr {bp}");
+        let bval = if row_lty == "i8" {
+            b8
+        } else {
+            let ext = self.next_tmp();
+            let _ = writeln!(self.out, "  {ext} = zext i8 {b8} to {row_lty}");
+            ext
+        };
+        let _ = writeln!(
+            self.out,
+            "  call %slime.Handle @__slime_tbl{}_insert(ptr {pay_ok}, {row_lty} {bval})",
+            tid.0
+        );
+        let ni = self.next_tmp();
+        let _ = writeln!(self.out, "  {ni} = add i64 {iv}, 1");
+        let _ = writeln!(self.out, "  store i64 {ni}, ptr {i_slot}");
+        let _ = writeln!(self.out, "  br label %{l_hd}");
+        let _ = writeln!(self.out, "{l_dn}:");
+        Ok(())
+    }
+
+    fn cap_store_option_bytes(
+        &mut self,
+        dst: &Place,
+        missing_rc: &str,
+        ptr_slot: &str,
+        len_slot: &str,
+    ) -> Result<(), CodegenError> {
+        let (dst_ptr, dst_ty) = self.place_address(dst, super::view::Access::Write)?;
+        let Type::Enum(eid) = dst_ty else {
+            return Err(CodegenError::new("expected Option<String> destination"));
+        };
+        let Some(some_ty) = self.m.enums[eid.0 as usize]
+            .variants
+            .get(1)
+            .and_then(|v| v.payload.first())
+            .cloned()
+        else {
+            return Err(CodegenError::new("missing Some payload on Option enum"));
+        };
+        let ety = format!("%enum.E{}", eid.0);
+        // Slime Option tags: None = 0, Some = 1.
+        let _ = writeln!(self.out, "  store {ety} zeroinitializer, ptr {dst_ptr}");
+        let is_some = self.next_tmp();
+        let l_some = self.next_lbl("opt_some");
+        let l_done = self.next_lbl("opt_done");
+        let _ = writeln!(self.out, "  {is_some} = icmp eq i32 {missing_rc}, 0");
+        let _ = writeln!(self.out, "  br i1 {is_some}, label %{l_some}, label %{l_done}");
+        let _ = writeln!(self.out, "{l_some}:");
+        let tag_p = self.next_tmp();
+        let pay_p = self.next_tmp();
+        let _ = writeln!(self.out, "  {tag_p} = getelementptr {ety}, ptr {dst_ptr}, i32 0, i32 0");
+        let _ = writeln!(self.out, "  store i32 1, ptr {tag_p}");
+        let _ = writeln!(self.out, "  {pay_p} = getelementptr {ety}, ptr {dst_ptr}, i32 0, i32 1");
+        self.cap_fill_byte_table_direct(&pay_p, &some_ty, ptr_slot, len_slot)?;
+        let _ = writeln!(self.out, "  br label %{l_done}");
+        let _ = writeln!(self.out, "{l_done}:");
+        Ok(())
+    }
+
+    fn cap_store_result_bytes_free(
+        &mut self,
+        dst: &Place,
+        rc: &str,
+        ptr_slot: &str,
+        len_slot: &str,
+        free_sym: &str,
+    ) -> Result<(), CodegenError> {
+        let dty = self.place_ty_for_cap(dst)?;
+        self.cap_store_result_ok_writer(dst, rc, |this, pay_ok| {
+            this.cap_fill_byte_table(pay_ok, &dty, ptr_slot, len_slot)?;
+            let buf = this.next_tmp();
+            let _ = writeln!(this.out, "  {buf} = load ptr, ptr {ptr_slot}");
+            let _ = writeln!(this.out, "  call void @{free_sym}(ptr {buf})");
+            Ok(())
+        })
+    }
+
+    fn cap_fill_string_vec_table(
+        &mut self,
+        pay_ok: &str,
+        dst_enum_ty: &Type,
+        names_slot: &str,
+        count_slot: &str,
+    ) -> Result<(), CodegenError> {
+        let Type::Enum(eid) = dst_enum_ty else {
+            return Err(CodegenError::new("expected Result<Vec<String>, E>"));
+        };
+        let Some(Type::Table(outer_tid)) = self.m.enums[eid.0 as usize]
+            .variants
+            .first()
+            .and_then(|v| v.payload.first())
+        else {
+            return Err(CodegenError::new("expected Table Ok payload for Vec<String>"));
+        };
+        let inner_ty = self.m.table_types[outer_tid.0 as usize].elem_ty.clone();
+        let names = self.next_tmp();
+        let count = self.next_tmp();
+        let cap32 = self.next_tmp();
+        let outer = self.next_tmp();
+        let i_slot = self.cap_alloc_slot("i64");
+        let name_p_slot = self.cap_alloc_slot("ptr");
+        let name_l_slot = self.cap_alloc_slot("i64");
+        let inner_slot = self.cap_alloc_slot("%slime.Table");
+        let _ = writeln!(self.out, "  {names} = load ptr, ptr {names_slot}");
+        let _ = writeln!(self.out, "  {count} = load i64, ptr {count_slot}");
+        let _ = writeln!(self.out, "  {cap32} = trunc i64 {count} to i32");
+        let _ = writeln!(
+            self.out,
+            "  {outer} = call %slime.Table @__slime_tbl{}_new(i32 {}, i32 {cap32})",
+            outer_tid.0, outer_tid.0
+        );
+        let _ = writeln!(self.out, "  store %slime.Table {outer}, ptr {pay_ok}");
+        let _ = writeln!(self.out, "  store i64 0, ptr {i_slot}");
+        let l_hd = self.next_lbl("rd_hd");
+        let l_bd = self.next_lbl("rd_bd");
+        let l_dn = self.next_lbl("rd_dn");
+        let _ = writeln!(self.out, "  br label %{l_hd}");
+        let _ = writeln!(self.out, "{l_hd}:");
+        let iv = self.next_tmp();
+        let cond = self.next_tmp();
+        let _ = writeln!(self.out, "  {iv} = load i64, ptr {i_slot}");
+        let _ = writeln!(self.out, "  {cond} = icmp ult i64 {iv}, {count}");
+        let _ = writeln!(self.out, "  br i1 {cond}, label %{l_bd}, label %{l_dn}");
+        let _ = writeln!(self.out, "{l_bd}:");
+        let ep = self.next_tmp();
+        let np = self.next_tmp();
+        let nl = self.next_tmp();
+        let _ = writeln!(self.out, "  {ep} = getelementptr ptr, ptr {names}, i64 {iv}");
+        let _ = writeln!(self.out, "  {np} = load ptr, ptr {ep}");
+        let _ = writeln!(self.out, "  {nl} = call i64 @strlen(ptr {np})");
+        let _ = writeln!(self.out, "  store ptr {np}, ptr {name_p_slot}");
+        let _ = writeln!(self.out, "  store i64 {nl}, ptr {name_l_slot}");
+        self.cap_fill_byte_table_direct(&inner_slot, &inner_ty, &name_p_slot, &name_l_slot)?;
+        let iv_tbl = self.next_tmp();
+        let _ = writeln!(self.out, "  {iv_tbl} = load %slime.Table, ptr {inner_slot}");
+        let _ = writeln!(
+            self.out,
+            "  call %slime.Handle @__slime_tbl{}_insert(ptr {pay_ok}, %slime.Table {iv_tbl})",
+            outer_tid.0
+        );
+        let ni = self.next_tmp();
+        let _ = writeln!(self.out, "  {ni} = add i64 {iv}, 1");
+        let _ = writeln!(self.out, "  store i64 {ni}, ptr {i_slot}");
+        let _ = writeln!(self.out, "  br label %{l_hd}");
+        let _ = writeln!(self.out, "{l_dn}:");
+        let _ = writeln!(self.out, "  call void @slime_cap_fs_free_names(ptr {names}, i64 {count})");
+        Ok(())
+    }
+
     pub(crate) fn emit_native_cap_call(
         &mut self,
         cap: &str,
@@ -391,6 +771,21 @@ impl<'a> FnEmitter<'a> {
         args: &[Operand],
         dst: Option<&Place>,
     ) -> Result<bool, CodegenError> {
+        if cap == "Console" && method == "eprintln" {
+            let (pp, pl) = self.cap_slice_parts(&args[0])?;
+            let _ = writeln!(self.out, "  call void @__slime_eprintln_raw(ptr {pp}, i64 {pl})");
+            return Ok(true);
+        }
+        if cap == "Db" && method == "barrier" {
+            // Default release builds omit fault-injection barrier symbols completely.
+            if let Some(d) = dst {
+                let (dst_ptr, dst_ty) = self.place_address(d, super::view::Access::Write)?;
+                if let Type::Enum(eid) = dst_ty {
+                    let _ = writeln!(self.out, "  store %enum.E{} zeroinitializer, ptr {dst_ptr}", eid.0);
+                }
+            }
+            return Ok(true);
+        }
         let Some(sym) = native_cap_symbol(cap, method) else {
             return Ok(false);
         };
@@ -411,13 +806,24 @@ impl<'a> FnEmitter<'a> {
                     self.store_place(d, &dp, &dty, &r);
                 }
             }
-            ("Clock", "sleep_until_ns") => {
+            ("Clock", "sleep_until_ns" | "deadline_after_ns") => {
                 let (dl, _) = self.eval_operand(&args[0])?;
                 let r = self.next_tmp();
                 let _ = writeln!(self.out, "  {r} = call i64 @{sym}(i64 {dl})");
                 if let Some(d) = dst {
                     let (dp, dty) = self.place_address(d, super::view::Access::Write)?;
                     self.store_place(d, &dp, &dty, &r);
+                }
+            }
+            ("Clock", "is_expired") => {
+                let (dl, _) = self.eval_operand(&args[0])?;
+                let r8 = self.next_tmp();
+                let r1 = self.next_tmp();
+                let _ = writeln!(self.out, "  {r8} = call i8 @{sym}(i64 {dl})");
+                let _ = writeln!(self.out, "  {r1} = icmp ne i8 {r8}, 0");
+                if let Some(d) = dst {
+                    let (dp, dty) = self.place_address(d, super::view::Access::Write)?;
+                    self.store_place(d, &dp, &dty, &r1);
                 }
             }
 
@@ -479,6 +885,19 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(ptr {pp}, i64 {pl})");
                 if let Some(d) = dst {
                     self.cap_store_result_unit(d, &rc)?;
+                }
+            }
+            ("Fs", "read_dir") => {
+                let (pp, pl) = self.cap_slice_parts(&args[0])?;
+                let out_names = self.cap_alloc_slot("ptr");
+                let out_count = self.cap_alloc_slot("i64");
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(ptr {pp}, i64 {pl}, ptr {out_names}, ptr {out_count})");
+                if let Some(d) = dst {
+                    let dty = self.place_ty_for_cap(d)?;
+                    self.cap_store_result_ok_writer(d, &rc, |this, pay_ok| {
+                        this.cap_fill_string_vec_table(pay_ok, &dty, &out_names, &out_count)
+                    })?;
                 }
             }
 
@@ -733,6 +1152,346 @@ impl<'a> FnEmitter<'a> {
                     self.cap_store_result_ok_writer(d, &rc, |this, pay_ok| {
                         this.cap_fill_byte_table(pay_ok, &dty, &out_p, &out_l)
                     })?;
+                }
+            }
+            ("Db", "canon_json") => {
+                let (ip, il) = self.cap_slice_parts(&args[0])?;
+                let out_p = self.cap_alloc_slot("ptr");
+                let out_l = self.cap_alloc_slot("i64");
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(ptr {ip}, i64 {il}, ptr {out_p}, ptr {out_l})");
+                if let Some(d) = dst {
+                    self.cap_store_result_bytes_free(d, &rc, &out_p, &out_l, "slime_cap_db_free_buf")?;
+                }
+            }
+            ("Db", "dbconn_last_error_detail") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let buf = self.cap_alloc_slot("[512 x i8]");
+                let out_l = self.cap_alloc_slot("i64");
+                let out_p = self.cap_alloc_slot("ptr");
+                let _ = writeln!(self.out, "  store i64 0, ptr {out_l}");
+                let _ = writeln!(self.out, "  store ptr {buf}, ptr {out_p}");
+                let _ = writeln!(self.out, "  call void @{sym}(i64 {h}, ptr {buf}, i64 512, ptr {out_l})");
+                if let Some(d) = dst {
+                    let dty = self.place_ty_for_cap(d)?;
+                    let (dp, _) = self.place_address(d, super::view::Access::Write)?;
+                    self.cap_fill_byte_table_direct(&dp, &dty, &out_p, &out_l)?;
+                }
+            }
+
+            ("Process", "arg_count") => {
+                let r = self.next_tmp();
+                let _ = writeln!(self.out, "  {r} = call i32 @{sym}()");
+                if let Some(d) = dst {
+                    let (dp, dty) = self.place_address(d, super::view::Access::Write)?;
+                    self.store_place(d, &dp, &dty, &r);
+                }
+            }
+            ("Process", "arg") => {
+                let (idx, _) = self.eval_operand(&args[0])?;
+                let out_p = self.cap_alloc_slot("ptr");
+                let out_l = self.cap_alloc_slot("i64");
+                let _ = writeln!(self.out, "  store ptr null, ptr {out_p}");
+                let _ = writeln!(self.out, "  store i64 0, ptr {out_l}");
+                let _ = writeln!(self.out, "  call i32 @{sym}(i32 {idx}, ptr {out_p}, ptr {out_l})");
+                if let Some(d) = dst {
+                    let dty = self.place_ty_for_cap(d)?;
+                    let (dp, _) = self.place_address(d, super::view::Access::Write)?;
+                    self.cap_fill_byte_table_direct(&dp, &dty, &out_p, &out_l)?;
+                }
+            }
+            ("Process", "env") => {
+                let (np, nl) = self.cap_slice_parts(&args[0])?;
+                let out_p = self.cap_alloc_slot("ptr");
+                let out_l = self.cap_alloc_slot("i64");
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(ptr {np}, i64 {nl}, ptr {out_p}, ptr {out_l})");
+                if let Some(d) = dst {
+                    self.cap_store_option_bytes(d, &rc, &out_p, &out_l)?;
+                }
+            }
+            ("Process", "install_shutdown_signals") => {
+                let _ = writeln!(self.out, "  call void @{sym}()");
+            }
+            ("Process", "shutdown_requested") => {
+                let r8 = self.next_tmp();
+                let r1 = self.next_tmp();
+                let _ = writeln!(self.out, "  {r8} = call i8 @{sym}()");
+                let _ = writeln!(self.out, "  {r1} = icmp ne i8 {r8}, 0");
+                if let Some(d) = dst {
+                    let (dp, dty) = self.place_address(d, super::view::Access::Write)?;
+                    self.store_place(d, &dp, &dty, &r1);
+                }
+            }
+            ("Process", "exit") => {
+                let (code, _) = self.eval_operand(&args[0])?;
+                let _ = writeln!(self.out, "  call void @{sym}(i32 {code})");
+            }
+
+            ("Http", "parse_request") => {
+                let (rp, rl) = self.cap_slice_parts(&args[0])?;
+                let (mh, _) = self.eval_operand(&args[1])?;
+                let (mhb, _) = self.eval_operand(&args[2])?;
+                let (mbb, _) = self.eval_operand(&args[3])?;
+                let out_h = self.cap_alloc_slot("i64");
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(ptr {rp}, i64 {rl}, i32 {mh}, i32 {mhb}, i32 {mbb}, ptr {out_h})");
+                if let Some(d) = dst {
+                    self.cap_store_result_scalar(d, &rc, &out_h, "i64")?;
+                }
+            }
+            ("Http", "encode_response") => {
+                let (status, _) = self.eval_operand(&args[0])?;
+                let (rsn_p, rsn_l) = self.cap_slice_parts(&args[1])?;
+                let (ct_p, ct_l) = self.cap_slice_parts(&args[2])?;
+                let (eh_p, eh_l) = self.cap_slice_parts(&args[3])?;
+                let (bd_p, bd_l) = self.cap_slice_parts(&args[4])?;
+                let (ka, _) = self.eval_operand(&args[5])?;
+                let ka8 = self.next_tmp();
+                let _ = writeln!(self.out, "  {ka8} = zext i1 {ka} to i8");
+                let out_p = self.cap_alloc_slot("ptr");
+                let out_l = self.cap_alloc_slot("i64");
+                let rc = self.next_tmp();
+                let _ = writeln!(
+                    self.out,
+                    "  {rc} = call i32 @{sym}(i32 {status}, ptr {rsn_p}, i64 {rsn_l}, ptr {ct_p}, i64 {ct_l}, ptr {eh_p}, i64 {eh_l}, ptr {bd_p}, i64 {bd_l}, i8 {ka8}, ptr {out_p}, ptr {out_l})"
+                );
+                if let Some(d) = dst {
+                    self.cap_store_result_bytes_free(d, &rc, &out_p, &out_l, "slime_cap_http_free_buf")?;
+                }
+            }
+            ("Http", "httpreq_method" | "httpreq_path" | "httpreq_body")
+            | ("Ws", "wsframe_payload")
+            | ("Tls", "tlsstream_alpn") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let out_p = self.cap_alloc_slot("ptr");
+                let out_l = self.cap_alloc_slot("i64");
+                let _ = writeln!(self.out, "  store ptr null, ptr {out_p}");
+                let _ = writeln!(self.out, "  store i64 0, ptr {out_l}");
+                let _ = writeln!(self.out, "  call void @{sym}(i64 {h}, ptr {out_p}, ptr {out_l})");
+                if let Some(d) = dst {
+                    let dty = self.place_ty_for_cap(d)?;
+                    let (dp, _) = self.place_address(d, super::view::Access::Write)?;
+                    self.cap_fill_byte_table_direct(&dp, &dty, &out_p, &out_l)?;
+                }
+            }
+            ("Http", "httpreq_header") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let (np, nl) = self.cap_slice_parts(&args[1])?;
+                let out_p = self.cap_alloc_slot("ptr");
+                let out_l = self.cap_alloc_slot("i64");
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h}, ptr {np}, i64 {nl}, ptr {out_p}, ptr {out_l})");
+                if let Some(d) = dst {
+                    self.cap_store_option_bytes(d, &rc, &out_p, &out_l)?;
+                }
+            }
+            ("Http", "httpreq_content_length" | "httpreq_consumed" | "httpreq_body_offset")
+            | ("Ws", "wsframe_consumed")
+            | ("Tls", "tlsserverctx_epoch") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let r = self.next_tmp();
+                let _ = writeln!(self.out, "  {r} = call i64 @{sym}(i64 {h})");
+                if let Some(d) = dst {
+                    let (dp, dty) = self.place_address(d, super::view::Access::Write)?;
+                    self.store_place(d, &dp, &dty, &r);
+                }
+            }
+            ("Http", "httpreq_keep_alive" | "httpreq_chunked") | ("Ws", "wsframe_fin") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let r8 = self.next_tmp();
+                let r1 = self.next_tmp();
+                let _ = writeln!(self.out, "  {r8} = call i8 @{sym}(i64 {h})");
+                let _ = writeln!(self.out, "  {r1} = icmp ne i8 {r8}, 0");
+                if let Some(d) = dst {
+                    let (dp, dty) = self.place_address(d, super::view::Access::Write)?;
+                    self.store_place(d, &dp, &dty, &r1);
+                }
+            }
+            ("Ws", "wsframe_opcode" | "wsframe_close_code") | ("Tls", "tlsstream_version") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let r = self.next_tmp();
+                let _ = writeln!(self.out, "  {r} = call i32 @{sym}(i64 {h})");
+                if let Some(d) = dst {
+                    let (dp, dty) = self.place_address(d, super::view::Access::Write)?;
+                    self.store_place(d, &dp, &dty, &r);
+                }
+            }
+            ("Http", "httpreq_free")
+            | ("Ws", "wssession_close" | "wsframe_free")
+            | ("Tls", "tlsserverctx_free" | "tlsclientctx_free" | "tlsstream_shutdown" | "tlsstream_close") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h})");
+                if let Some(d) = dst {
+                    self.cap_store_result_unit(d, &rc)?;
+                }
+            }
+
+            ("Ws", "accept_key") => {
+                let (kp, kl) = self.cap_slice_parts(&args[0])?;
+                let out_p = self.cap_alloc_slot("ptr");
+                let out_l = self.cap_alloc_slot("i64");
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(ptr {kp}, i64 {kl}, ptr {out_p}, ptr {out_l})");
+                if let Some(d) = dst {
+                    self.cap_store_result_bytes_free(d, &rc, &out_p, &out_l, "slime_cap_ws_free_buf")?;
+                }
+            }
+            ("Ws", "server_upgrade") => {
+                let (rp, rl) = self.cap_slice_parts(&args[0])?;
+                let (mh, _) = self.eval_operand(&args[1])?;
+                let out_p = self.cap_alloc_slot("ptr");
+                let out_l = self.cap_alloc_slot("i64");
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(ptr {rp}, i64 {rl}, i32 {mh}, ptr {out_p}, ptr {out_l})");
+                if let Some(d) = dst {
+                    self.cap_store_result_bytes_free(d, &rc, &out_p, &out_l, "slime_cap_ws_free_buf")?;
+                }
+            }
+            ("Ws", "verify_client_upgrade") => {
+                let (rp, rl) = self.cap_slice_parts(&args[0])?;
+                let (kp, kl) = self.cap_slice_parts(&args[1])?;
+                let (mh, _) = self.eval_operand(&args[2])?;
+                let out_c = self.cap_alloc_slot("i64");
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(ptr {rp}, i64 {rl}, ptr {kp}, i64 {kl}, i32 {mh}, ptr {out_c})");
+                if let Some(d) = dst {
+                    self.cap_store_result_scalar(d, &rc, &out_c, "i64")?;
+                }
+            }
+            ("Ws", "encode_frame") => {
+                let (fin, _) = self.eval_operand(&args[0])?;
+                let (op, _) = self.eval_operand(&args[1])?;
+                let (pp, pl) = self.cap_slice_parts(&args[2])?;
+                let (masked, _) = self.eval_operand(&args[3])?;
+                let (mkey, _) = self.eval_operand(&args[4])?;
+                let fin8 = self.next_tmp();
+                let msk8 = self.next_tmp();
+                let _ = writeln!(self.out, "  {fin8} = zext i1 {fin} to i8");
+                let _ = writeln!(self.out, "  {msk8} = zext i1 {masked} to i8");
+                let out_p = self.cap_alloc_slot("ptr");
+                let out_l = self.cap_alloc_slot("i64");
+                let rc = self.next_tmp();
+                let _ = writeln!(
+                    self.out,
+                    "  {rc} = call i32 @{sym}(i8 {fin8}, i32 {op}, ptr {pp}, i64 {pl}, i8 {msk8}, i32 {mkey}, ptr {out_p}, ptr {out_l})"
+                );
+                if let Some(d) = dst {
+                    self.cap_store_result_bytes_free(d, &rc, &out_p, &out_l, "slime_cap_ws_free_buf")?;
+                }
+            }
+            ("Ws", "decode_frame") => {
+                let (bp, bl) = self.cap_slice_parts(&args[0])?;
+                let (is_srv, _) = self.eval_operand(&args[1])?;
+                let (max_m, _) = self.eval_operand(&args[2])?;
+                let srv8 = self.next_tmp();
+                let _ = writeln!(self.out, "  {srv8} = zext i1 {is_srv} to i8");
+                let out_h = self.cap_alloc_slot("i64");
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(ptr {bp}, i64 {bl}, i8 {srv8}, i32 {max_m}, ptr {out_h})");
+                if let Some(d) = dst {
+                    self.cap_store_result_scalar(d, &rc, &out_h, "i64")?;
+                }
+            }
+            ("Ws", "session_open") => {
+                let (mm, _) = self.eval_operand(&args[0])?;
+                let (mq, _) = self.eval_operand(&args[1])?;
+                let out_h = self.cap_alloc_slot("i64");
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i32 {mm}, i32 {mq}, ptr {out_h})");
+                if let Some(d) = dst {
+                    self.cap_store_result_scalar(d, &rc, &out_h, "i64")?;
+                }
+            }
+            ("Ws", "wssession_close_frame") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let (code, _) = self.eval_operand(&args[1])?;
+                let out_p = self.cap_alloc_slot("ptr");
+                let out_l = self.cap_alloc_slot("i64");
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h}, i32 {code}, ptr {out_p}, ptr {out_l})");
+                if let Some(d) = dst {
+                    self.cap_store_result_bytes_free(d, &rc, &out_p, &out_l, "slime_cap_ws_free_buf")?;
+                }
+            }
+
+            ("Tls", "server_ctx") => {
+                let (cp, cl) = self.cap_slice_parts(&args[0])?;
+                let (kp, kl) = self.cap_slice_parts(&args[1])?;
+                let (mv, _) = self.eval_operand(&args[2])?;
+                let (ap, al) = self.cap_slice_parts(&args[3])?;
+                let out_h = self.cap_alloc_slot("i64");
+                let rc = self.next_tmp();
+                let _ = writeln!(
+                    self.out,
+                    "  {rc} = call i32 @{sym}(ptr {cp}, i64 {cl}, ptr {kp}, i64 {kl}, i32 {mv}, ptr {ap}, i64 {al}, ptr {out_h})"
+                );
+                if let Some(d) = dst {
+                    self.cap_store_result_scalar(d, &rc, &out_h, "i64")?;
+                }
+            }
+            ("Tls", "client_ctx") => {
+                let (cp, cl) = self.cap_slice_parts(&args[0])?;
+                let (sys, _) = self.eval_operand(&args[1])?;
+                let (mv, _) = self.eval_operand(&args[2])?;
+                let (ap, al) = self.cap_slice_parts(&args[3])?;
+                let sys8 = self.next_tmp();
+                let _ = writeln!(self.out, "  {sys8} = zext i1 {sys} to i8");
+                let out_h = self.cap_alloc_slot("i64");
+                let rc = self.next_tmp();
+                let _ = writeln!(
+                    self.out,
+                    "  {rc} = call i32 @{sym}(ptr {cp}, i64 {cl}, i8 {sys8}, i32 {mv}, ptr {ap}, i64 {al}, ptr {out_h})"
+                );
+                if let Some(d) = dst {
+                    self.cap_store_result_scalar(d, &rc, &out_h, "i64")?;
+                }
+            }
+            ("Tls", "tlsserverctx_rotate") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let (cp, cl) = self.cap_slice_parts(&args[1])?;
+                let (kp, kl) = self.cap_slice_parts(&args[2])?;
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h}, ptr {cp}, i64 {cl}, ptr {kp}, i64 {kl})");
+                if let Some(d) = dst {
+                    self.cap_store_result_unit(d, &rc)?;
+                }
+            }
+            ("Tls", "tlsserverctx_accept") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let (ns, _) = self.eval_operand(&args[1])?;
+                let (tm, _) = self.eval_operand(&args[2])?;
+                let out_h = self.cap_alloc_slot("i64");
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h}, i64 {ns}, i32 {tm}, ptr {out_h})");
+                if let Some(d) = dst {
+                    self.cap_store_result_scalar(d, &rc, &out_h, "i64")?;
+                }
+            }
+            ("Tls", "tlsclientctx_connect") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let (ns, _) = self.eval_operand(&args[1])?;
+                let (sp, sl) = self.cap_slice_parts(&args[2])?;
+                let (tm, _) = self.eval_operand(&args[3])?;
+                let out_h = self.cap_alloc_slot("i64");
+                let rc = self.next_tmp();
+                let _ = writeln!(
+                    self.out,
+                    "  {rc} = call i32 @{sym}(i64 {h}, i64 {ns}, ptr {sp}, i64 {sl}, i32 {tm}, ptr {out_h})"
+                );
+                if let Some(d) = dst {
+                    self.cap_store_result_scalar(d, &rc, &out_h, "i64")?;
+                }
+            }
+            ("Tls", "tlsstream_read" | "tlsstream_write") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let (bp, bl) = self.cap_slice_parts(&args[1])?;
+                let out_n = self.cap_alloc_slot("i64");
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h}, ptr {bp}, i64 {bl}, ptr {out_n})");
+                if let Some(d) = dst {
+                    self.cap_store_result_scalar(d, &rc, &out_n, "i64")?;
                 }
             }
             _ => {

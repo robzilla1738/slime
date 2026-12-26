@@ -81,6 +81,14 @@ static int db_path_granted(const char *req) {
     return strcmp(rcanon, gcanon) == 0;
 }
 
+#ifdef SLIME_STORE_RECORDING
+extern void slime_runtime_record_attach_db(uint64_t conn);
+#endif
+#ifdef SLIME_STORE_FAULT_INJECT
+#include <stdatomic.h>
+static _Atomic uint64_t s_barrier_conn = 0;
+#endif
+
 uint32_t slime_cap_db_open(const uint8_t *path, uint64_t len, uint64_t dl, uint64_t *out_conn) {
     char *p = dup_cstr(path, len);
     if (!p) return (uint32_t)SLIME_DB_ERR_INVALID_SQL;
@@ -91,6 +99,14 @@ uint32_t slime_cap_db_open(const uint8_t *path, uint64_t len, uint64_t dl, uint6
     slime_store_handle_t h = 0;
     int rc = slime_store_v1_open(p, dl, &h);
     free(p);
+    if (rc == SLIME_DB_OK) {
+#ifdef SLIME_STORE_RECORDING
+        slime_runtime_record_attach_db(h);
+#endif
+#ifdef SLIME_STORE_FAULT_INJECT
+        s_barrier_conn = h;
+#endif
+    }
     if (out_conn) *out_conn = h;
     return (uint32_t)rc;
 }
@@ -220,3 +236,51 @@ uint32_t slime_cap_db_dbrows_cell_bytes_ptr(
 uint32_t slime_cap_db_dbrows_free(uint64_t rows) {
     return (uint32_t)slime_store_v1_rows_free(rows);
 }
+
+uint32_t slime_cap_db_canon_json(
+    const uint8_t *input, uint64_t len, uint8_t **out_buf, uint64_t *out_len) {
+    if (!out_buf || !out_len) return (uint32_t)SLIME_DB_ERR_RANGE;
+    size_t cap = (size_t)len + 64u;
+    char *buf = (char *)malloc(cap);
+    if (!buf) return (uint32_t)SLIME_DB_ERR_OTHER;
+    size_t need = 0u;
+    int rc = slime_store_v1_canon_json((const char *)input, (size_t)len, buf, cap, &need);
+    if (rc == SLIME_DB_ERR_RANGE && need > cap) {
+        free(buf);
+        buf = (char *)malloc(need ? need : 1u);
+        if (!buf) return (uint32_t)SLIME_DB_ERR_OTHER;
+        rc = slime_store_v1_canon_json((const char *)input, (size_t)len, buf, need, &need);
+    }
+    if (rc != SLIME_DB_OK) {
+        free(buf);
+        return (uint32_t)rc;
+    }
+    *out_buf = (uint8_t *)buf;
+    *out_len = (uint64_t)need;
+    return (uint32_t)SLIME_DB_OK;
+}
+
+void slime_cap_db_free_buf(uint8_t *buf) {
+    free(buf);
+}
+
+void slime_cap_db_dbconn_last_error_detail(
+    uint64_t conn, uint8_t *buf, uint64_t cap, uint64_t *out_len) {
+    if (out_len) *out_len = 0u;
+    if (!buf || cap == 0u) return;
+    int db_err = 0, ext_err = 0;
+    if (slime_store_v1_last_error(conn, &db_err, &ext_err, (char *)buf, (size_t)cap) == SLIME_DB_OK) {
+        buf[cap - 1u] = '\0';
+        if (out_len) *out_len = (uint64_t)strlen((const char *)buf);
+    }
+}
+
+#ifdef SLIME_STORE_FAULT_INJECT
+uint32_t slime_cap_db_barrier(const uint8_t *name, uint64_t len) {
+    char *s = dup_cstr(name, len);
+    if (!s) return (uint32_t)SLIME_DB_ERR_INVALID_SQL;
+    int rc = slime_store_v1_barrier(s_barrier_conn, 0u, s);
+    free(s);
+    return (uint32_t)rc;
+}
+#endif

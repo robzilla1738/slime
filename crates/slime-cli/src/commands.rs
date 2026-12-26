@@ -490,6 +490,42 @@ fn build_native_harness(
     }
 }
 
+fn inject_native_runtime_init(harness: String, llvm_ir: &str, record: bool) -> String {
+    let uses_process = llvm_ir.contains("@slime_cap_process_");
+    if (!uses_process && !record) || harness.is_empty() {
+        return harness;
+    }
+    let mut decls = String::new();
+    let mut init_calls = String::new();
+    if uses_process {
+        decls.push_str("extern void slime_cap_process_init(int argc, char **argv);\n");
+        init_calls.push_str("  slime_cap_process_init(argc, argv);\n");
+    }
+    if record {
+        decls.push_str("extern void slime_runtime_record_init(int argc, char **argv);\n");
+        init_calls.push_str("  slime_runtime_record_init(argc, argv);\n");
+    }
+    if harness.contains("int main(void) {\n") {
+        format!(
+            "{decls}{}",
+            harness.replace(
+                "int main(void) {\n",
+                &format!("int main(int argc, char **argv) {{\n{init_calls}"),
+            )
+        )
+    } else if harness.contains("int main(int argc, char **argv) {\n") {
+        format!(
+            "{decls}{}",
+            harness.replace(
+                "int main(int argc, char **argv) {\n",
+                &format!("int main(int argc, char **argv) {{\n{init_calls}"),
+            )
+        )
+    } else {
+        harness
+    }
+}
+
 fn is_llvm_ident_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '.'
 }
@@ -1027,6 +1063,7 @@ pub fn cmd_run(
             };
             let split_result = has_print && ret_ty != MirType::Unit;
             let harness = build_native_harness(entry_sym, &param_tys, &ret_ty, &vals, has_print, split_result)?;
+            let harness = inject_native_runtime_init(harness, &ir_owned, false);
             let bin = std::env::temp_dir().join(format!(
                 "slime_run_{}_{}",
                 module_stem(file),
@@ -1071,6 +1108,9 @@ pub fn cmd_run(
                     "native run failed (exit {code}): {}",
                     String::from_utf8_lossy(&out.stderr)
                 ));
+            }
+            if !out.stderr.is_empty() {
+                let _ = std::io::Write::write_all(&mut std::io::stderr(), &out.stderr);
             }
             let raw = String::from_utf8_lossy(&out.stdout).into_owned();
             if has_print && ret_ty == MirType::Unit {
@@ -2766,6 +2806,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 } else {
                     (emitted.llvm_ir, "int main(void) { return 0; }\n".to_owned())
                 };
+                let harness = inject_native_runtime_init(harness, &ir_for_link, req.record);
                 let published = publication.as_ref().expect("native staging directory").root().join(&stem);
                 let compiled = compile_native_staged(
                     &ir_for_link, &bin_out, &opts, Some(&harness), req.record, &pkg_links, &published,

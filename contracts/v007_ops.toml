@@ -416,7 +416,7 @@ cancellation = "nonblocking"
 close_rollback_linearity = "n/a"
 replay_rule = "record_clock"
 since = "0.0.7"
-status = "planned_v007"
+status = "active"
 backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "supported" }
 
 [[ops]]
@@ -439,7 +439,7 @@ cancellation = "nonblocking"
 close_rollback_linearity = "n/a"
 replay_rule = "record_clock"
 since = "0.0.7"
-status = "planned_v007"
+status = "active"
 backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "supported" }
 
 # ============================================================================
@@ -688,7 +688,7 @@ cancellation = "nonblocking"
 close_rollback_linearity = "n/a"
 replay_rule = "record_input"
 since = "0.0.7"
-status = "planned_v007"
+status = "active"
 backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "memory_only" }
 
 # ============================================================================
