@@ -11,11 +11,12 @@ Every `slime` code block below is compiled, executed, or checked for its exact d
 
 ## 1. Core Syntax & Edition 0.5 Rules
 
-- **No `::` separator:** use `.` for module paths, associated functions, and enum variants (`Option.None`, `columns.<Particle>.new()`). `::` is `E0008`.
-- **Optional semicolons** at newlines. Keep binary operators at end of previous line; method chains may start with `.`.
+- **No `::` separator:** use `.` for module paths, associated functions, and user-defined enum variants (`ParseErr.Negative`, `columns.<Particle>.new()`). `::` is `E0008`. Built-in `Option`/`Result` constructors use bare `Some(v)`, `None`, `Ok(v)`, `Err(e)` (or `.Some(v)` / `.None` in `match` arms), **not** `Option.None` (`E0323`/`E0320`).
+- **Optional semicolons** at newlines. Keep binary operators at end of previous line; method chains may start with `.`. Comparison operators (`<`, `<=`, `>`, `>=`, `==`, `!=`) cannot be chained without parentheses or `&&` (`E0108`).
 - **Keywords (34):** `assert break capability const continue else enum extern false fn for if impl in let loop match mod mut pub return self Self struct take test trait true type use uses where while with`.
 - **Absent by design:** no `'a` lifetimes, `unsafe`, `null`, `nil`, `try`, `catch`, `throw`, `class`, `extends`, or `as`.
-- **Numerics & casts:** unsuffixed ints default to `i32` (`i8..i64`, `isize`, `u8..u64`, `usize`); floats default to `f32` (`f32`/`f64`). No implicit casts — use `.to_i32()`, `.to_u32()`, `.to_f32()`, `u8.try_from(x)`, `.to_bits()`, `f32.from_bits(u32)`.
+- **Value structs/enums & equality:** add `@copy` on small structs/enums that are copied by value or compared with `==`.
+- **Numerics & casts:** unsuffixed ints default to `i32` (`i8..i64`, `isize`, `u8..u64`, `usize`); floats default to `f32` (`f32`/`f64`). No implicit casts — use `.to_i32()`, `.to_i64()`, `.to_u32()`, `.to_usize()`, `.to_f32()`, `u8.try_from(x)`, `.to_bits()`, `f32.from_bits(u32)`. Array indices and range bounds use `usize` (`0usize..len`, `xs[0usize]`); bit-shift counts use `u32`.
 - **Checked arithmetic everywhere** (debug and release trap on `OVERFLOW=1` / `DIV_ZERO=2`). Use `.wrapping_add`, `.saturating_sub`, `.checked_mul` explicitly.
 - **Generic calls** use `.<T>`: `columns.<Particle>.with_capacity(16u32)`.
 - **Parameter modes:** `x: T` (read view), `mut x: T` (caller writes `f(mut x)` or `E0406`), `take x: T` (move).
@@ -310,8 +311,8 @@ Import with `use std.<module>.*` or `use std.<module>.{...}` (run `slime explain
   - `slime check <file|pkg> [--locked] [--offline] [--json]`
   - `slime fix <file|pkg> [--plan] [--edition 0.5] [--json]` (verified non-overlapping `Safe` fixes; never breaks compiling code)
   - `slime fmt <file|dir|slime.toml> [--check] [--json]` (canonical idempotent formatting)
-  - `slime test <file|pkg> [--filter PAT] [--backend vm|jit] [--jit-verify] [--gpu-oracle] [--fuzz-cases N] [--seed S] [--json]`
-  - `slime run <file> [--fn F] [--arg T:V] [--backend vm|jit|native] [--jit-verify] [--json]`
+  - `slime test <file|pkg> [--filter PAT] [--backend vm|jit] [--jit-verify] [--gpu-oracle] [--fuzz-cases N] [--seed S] [--json]` (`--jit-verify` requires `--backend jit`; standalone files cannot `use` another `.slime` file without `slime.toml` + `mod`, so put inline `test` blocks in the file or a temp copy)
+  - `slime run <file> [--fn F] [--arg T:V] [--backend vm|jit|native] [--jit-verify] [--json]` (`--jit-verify` requires `--backend jit`)
 - **MCP server (stdio JSON-RPC 2.0, NDJSON or Content-Length):**
   - `slime mcp` — tools: `slime_check`, `slime_fix`, `slime_context`, `slime_explain`, `slime_guide`, `slime_fmt`, `slime_query`, `slime_prove`, `slime_keep`, `slime_gpu_cost`, `slime_audit`.
 - **v0.5 time-travel, GPU cost, FFI & package trust:**
