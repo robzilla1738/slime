@@ -34,8 +34,8 @@ pub fn hud_draw(mut h: Hud, mut p: Pen, mut d: [u32], t: Track, m: Maps, r: Race
     clocks(mut h, mut p, mut d, r, me, dt)
     gauge(mut h, mut p, mut d, r, me, dt, touch, kmh)
     if !touch { tyres(mut p, mut d, c, r.wet) }
-    lights(mut h, mut p, mut d, r, dt)
-    news(mut h, mut p, mut d, r, me, dt)
+    lights(mut h, mut p, mut d, r, dt, touch)
+    news(mut h, mut p, mut d, r, me, dt, touch)
 }
 
 @no_alloc
@@ -196,7 +196,7 @@ fn gauge(mut h: Hud, mut p: Pen, mut d: [u32], r: Race, me: Racer, dt: f32, touc
     }
     // Gear.
     let still = r.phase < GREEN
-    if still { p.word(mut d, "N", x, y + 33.0, 72.0, WHITE, 1.0, MID, 0.06, 0.0, 0.0) }
+    if still || c.back > BACK_UP { p.word(mut d, if still { "N" } else { "R" }, x, y + 33.0, 72.0, WHITE, 1.0, MID, 0.06, 0.0, 0.0) }
     else { p.num(mut d, c.gear, 1u32, x, y + 33.0, 72.0, if c.cut > 0.0 { DIM } else { WHITE }, 1.0, MID, 0.06, 0.0); }
     // Speed.
     h.speed = damp(h.speed, c.speed, 25.0, dt)
@@ -260,14 +260,14 @@ fn tyres(mut p: Pen, mut d: [u32], c: Car, wet: f32) {
 
 /// The five red lights.
 @no_alloc
-fn lights(mut h: Hud, mut p: Pen, mut d: [u32], r: Race, dt: f32) {
+fn lights(mut h: Hud, mut p: Pen, mut d: [u32], r: Race, dt: f32, touch: bool) {
     if r.mode != GRAND_PRIX { return }
     let live = r.phase == LIGHTS
     let gone = if r.phase == GREEN { r.green } else { 0.0 }
     if !live && !(r.phase == GREEN && gone < 0.9) { return }
     let a = if live { 1.0 } else { 1.0 - gone / 0.9 }
     let x = p.w * 0.5
-    let y = if p.w < 900.0 { 290.0 } else { 40.0 }
+    let y = if p.w < 900.0 { 290.0 } else if touch { 88.0 } else { 40.0 }
     p.box(mut d, x - 190.0, y, 380.0, 84.0, 18.0, GLASS, 0.88 * a)
     for k in 0u32..5u32 {
         let q = x - 148.0 + k.to_f32() * 74.0
@@ -280,10 +280,10 @@ fn lights(mut h: Hud, mut p: Pen, mut d: [u32], r: Race, dt: f32) {
 
 /// Banners in the middle.
 @no_alloc
-fn news(mut h: Hud, mut p: Pen, mut d: [u32], r: Race, me: Racer, dt: f32) {
+fn news(mut h: Hud, mut p: Pen, mut d: [u32], r: Race, me: Racer, dt: f32, touch: bool) {
     let n = r.news[0]
     let x = p.w * 0.5
-    let mut y = if p.w < 900.0 { 400.0 } else { 150.0 }
+    let mut y = if p.w < 900.0 { 400.0 } else if touch { 184.0 } else { 150.0 }
     if n.kind != N_NONE && n.age < 3.2 {
         let a = sat(n.age * 7.0) * sat((3.2 - n.age) * 3.0)
         let push = (1.0 - sstep(0.0, 0.25, n.age)) * 40.0
@@ -308,7 +308,7 @@ fn news(mut h: Hud, mut p: Pen, mut d: [u32], r: Race, me: Racer, dt: f32) {
     }
     let y1 = p.h * 0.36
     if me.wrong > 0.8 { banner(mut p, mut d, x, y1, "WRONG WAY", RED, WHITE) }
-    else if me.lost > 1.2 && r.phase == GREEN && r.time > 7.0 { banner(mut p, mut d, x, y1, "R - BACK TO TRACK", GOLD, DARK) }
+    else if me.lost > 1.2 && r.phase == GREEN && r.time > 7.0 { banner(mut p, mut d, x, y1, if touch { "BACK TO TRACK IN A MOMENT" } else { "R - BACK TO TRACK" }, GOLD, DARK) }
     else if me.car.wing < 0.6 && (h.t * 2.0).sin() > 0.0 && r.phase == GREEN { banner(mut p, mut d, x, y1 + 40.0, "FRONT WING DAMAGED", GOLD, DARK) }
 }
 @no_alloc
@@ -330,18 +330,272 @@ fn place(mut p: Pen, mut d: [u32], x: f32, y: f32, k: u32, up: bool) {
     p.line(mut d, a, y + 24.0 + 5.0 * q, a + 7.0, y + 24.0 - 5.0 * q, 2.4, v4(c, 1.0), v4(c, 1.0), 0.0, 0.0)
     p.line(mut d, a + 7.0, y + 24.0 - 5.0 * q, a + 14.0, y + 24.0 + 5.0 * q, 2.4, v4(c, 1.0), v4(c, 1.0), 0.0, 0.0)
 }
-/// Fields to press on a touch screen. Same places as in `touch_drive`.
+
+// ---------------------------------------------------------------- thumbs
+
+/// How far a thumb slides for full lock, in the screen's own points: a good
+/// centimetre. The first two points do nothing.
+const REACH: f32 = 56.0
+const QUIET: f32 = 2.0
+pub const PAD_BRAKE: u32 = 0u32
+pub const PAD_BOOST: u32 = 1u32
+pub const PAD_GAS: u32 = 2u32
+const PAD_NONE: u32 = 9u32
+
+/// Driving on glass. One finger steers from wherever it comes down and keeps
+/// steering until it is lifted, no matter where it wanders. Everything else
+/// on the other side presses the nearest pedal.
+@copy
+pub struct Thumbs {
+    /// The finger that steers (0: nobody), where it asks for nothing, and where it is.
+    pub id: u32, pub x0: f32, pub y0: f32, pub x: f32,
+    /// How far it can go to the left and to the right for full lock.
+    left: f32, right: f32,
+    /// Where the control is drawn, and how lit.
+    sx: f32, sy: f32, lit: f32,
+    /// Steering on the right side; the gas by hand instead of by itself.
+    pub swap: bool, pub foot: bool,
+}
+/// What the fingers ask for.
+@copy
+pub struct Asked { pub steer: f32, pub held: bool, pub gas: bool, pub brake: bool, pub boost: bool, pub pause: bool }
+
 @no_alloc
-pub fn hud_touch(mut p: Pen, mut d: [u32], steer: f32, gas: f32, brake: f32, boost: bool, auto_gas: bool) {
-    let y = p.h - 96.0
-    let x0 = 150.0
-    p.box(mut d, x0 - 116.0, y - 34.0, 232.0, 68.0, 34.0, GLASS, 0.45)
-    p.dot(mut d, x0 + steer * 82.0, y, 30.0, WHITE, 0.85)
-    let x1 = p.w - 92.0
-    p.box(mut d, x1 - 46.0, y - 78.0, 92.0, 150.0, 22.0, mix3(GLASS, GREEN_, gas * 0.8), 0.55)
-    p.word(mut d, "GO", x1, y - 14.0, 26.0, WHITE, 0.9, MID, 0.04, 0.0, 0.03)
-    p.box(mut d, x1 - 152.0, y - 38.0, 92.0, 110.0, 22.0, mix3(GLASS, RED, brake * 0.8), 0.55)
-    p.word(mut d, "STOP", x1 - 106.0, y + 6.0, 22.0, WHITE, 0.9, MID, 0.04, 0.0, 0.03)
-    p.dot(mut d, x1 - 106.0, y - 84.0, 34.0, if boost { PURPLE } else { GLASS }, 0.6)
-    p.word(mut d, "BOOST", x1 - 106.0, y - 91.0, 14.0, WHITE, 0.95, MID, 0.03, 0.0, 0.0)
+pub fn no_thumbs() -> Thumbs { Thumbs { id: 0u32, x0: 0.0, y0: 0.0, x: 0.0, left: 1.0, right: 1.0, sx: 0.0, sy: 0.0, lit: 0.0, swap: false, foot: false } }
+
+/// Where a pedal is: x, y, width, height.
+@no_alloc
+pub fn pad_at(p: Pen, k: u32, swap: bool, foot: bool) -> vec4 {
+    let tall = p.w < 1100.0
+    let mut q = vec4(0.0, 0.0, 0.0, 0.0)
+    if foot {
+        q = match k {
+            2u32 => vec4(p.w - 172.0, p.h - 206.0, 156.0, 190.0),
+            0u32 => vec4(p.w - 342.0, p.h - 206.0, 156.0, 190.0),
+            _ => if tall { vec4(p.w - 140.0, p.h - 326.0, 124.0, 104.0) } else { vec4(p.w - 380.0, p.h - 326.0, 124.0, 104.0) }
+        }
+    } else {
+        q = match k {
+            0u32 => if tall { vec4(p.w - 212.0, p.h - 200.0, 196.0, 184.0) } else { vec4(p.w - 240.0, p.h - 206.0, 224.0, 190.0) },
+            1u32 => if tall { vec4(p.w - 336.0, p.h - 132.0, 112.0, 116.0) } else { vec4(p.w - 386.0, p.h - 146.0, 130.0, 130.0) },
+            _ => vec4(-9000.0, 0.0, 0.0, 0.0)
+        }
+    }
+    if swap { q.x = p.w - q.x - q.z }
+    q
+}
+@no_alloc
+pub fn pause_at(p: Pen) -> vec4 { vec4(p.w * 0.5 - 36.0, 14.0, 72.0, 58.0) }
+/// How far outside a field a finger is.
+@no_alloc
+fn beyond(q: vec4, x: f32, y: f32) -> f32 { len2(max(max(q.x - x, x - q.x - q.z), 0.0), max(max(q.y - y, y - q.y - q.w), 0.0)) }
+
+/// The pedal a finger means: the nearest, unless it is far from all of them.
+@no_alloc
+fn meant(p: Pen, x: f32, y: f32, swap: bool, foot: bool) -> u32 {
+    let mut best = PAD_NONE
+    let mut near = 170.0
+    for k in 0u32..(if foot { 3u32 } else { 2u32 }) {
+        let d = beyond(pad_at(p, k, swap, foot), x, y)
+        if d < near { near = d; best = k }
+    }
+    best
+}
+/// The wheel for a thumb `dx` away from rest: fine near the middle.
+@no_alloc
+fn wheel_of(dx: f32, left: f32, right: f32, quiet: f32) -> f32 {
+    let t = sat((dx.abs() - quiet) / max((if dx < 0.0 { left } else { right }) - quiet, 1.0))
+    signf(dx) * t * (0.72 + 0.28 * t * t)
+}
+/// Read the fingers. `i` is the page's input, `edge` what the notches take,
+/// `dpr` pixels per point. The pen must be open.
+@no_alloc
+pub fn thumbs(mut h: Thumbs, p: Pen, i: [f32], edge: vec4, dpr: f32, dt: f32) -> Asked {
+    let mut o = Asked { steer: 0.0, held: false, gas: false, brake: false, boost: false, pause: false }
+    let pt = dpr / p.k
+    let mut here = false
+    for k in 0u32..6u32 { if h.id != 0u32 && fu(i[48u32 + k * 4u32]) == h.id { here = true } }
+    if !here { h.id = 0u32 }
+    for k in 0u32..6u32 {
+        let b = 48u32 + k * 4u32
+        if i[b] < 0.5 { continue }
+        let id = fu(i[b])
+        let x = (i[b + 1u32] - edge.x) * pt
+        let y = (i[b + 2u32] - edge.y) * pt
+        if fu(i[b + 3u32]) % 2u32 == 1u32 && id != h.id && beyond(pause_at(p), x, y) < 24.0 { o.pause = true; continue }
+        let side = if h.swap { p.w - x } else { x }
+        if h.id == 0u32 && side < p.w * 0.48 && y > 84.0 { h.id = id; h.x0 = x; h.y0 = y }
+        if h.id != id {
+            if side < p.w * 0.48 { continue }
+            match meant(p, x, y, h.swap, h.foot) { 0u32 => { o.brake = true }, 1u32 => { o.boost = true }, 2u32 => { o.gas = true }, _ => { } }
+            continue
+        }
+        // Close to the edge of the glass there is less room, so less is enough.
+        // A thumb that goes further takes the middle along, and any way back
+        // counts at once.
+        let full = REACH * pt
+        let room_l = x + edge.x * pt
+        let room_r = p.w + edge.z * pt - x
+        h.left = clamp((h.x0 + edge.x * pt) * 0.85, full * 0.45, full)
+        h.right = clamp((p.w + edge.z * pt - h.x0) * 0.85, full * 0.45, full)
+        if x < h.x0 - h.left { h.left = clamp(room_l * 5.7, full * 0.45, full); h.x0 = x + h.left }
+        if x > h.x0 + h.right { h.right = clamp(room_r * 5.7, full * 0.45, full); h.x0 = x - h.right }
+        h.x = x
+        h.y0 = y
+        o.held = true
+        o.steer = wheel_of(x - h.x0, h.left, h.right, QUIET * pt)
+    }
+    h.lit = damp(h.lit, if o.held { 1.0 } else { 0.0 }, 9.0, dt)
+    o
+}
+
+/// The controls on the glass, where the fingers are.
+@no_alloc
+pub fn hud_touch(mut p: Pen, mut d: [u32], mut h: Thumbs, a: Asked, can: bool, t: f32, dt: f32) {
+    let full = 100.0
+    let held = h.id != 0u32
+    if held { h.sx = h.x0; h.sy = h.y0 } else {
+        let home = if h.swap { p.w - 172.0 } else { 172.0 }
+        let new = h.sx == 0.0
+        h.sx = if new { home } else { damp(h.sx, home, 9.0, dt) }
+        h.sy = if new { p.h - 108.0 } else { damp(h.sy, p.h - 108.0, 9.0, dt) }
+    }
+    let l = if held { h.left } else { full * 0.88 }
+    let r = if held { h.right } else { full * 0.88 }
+    let x = h.sx
+    let y = h.sy
+    let at_ = if held { h.x - h.x0 } else { 0.0 }
+    p.box(mut d, x - l - 44.0, y - 44.0, l + r + 88.0, 88.0, 44.0, GLASS, 0.50)
+    p.frame(mut d, x - l - 44.0, y - 44.0, l + r + 88.0, 88.0, 44.0, 2.0, WHITE, 0.16 + 0.10 * h.lit)
+    // Arrows light up with the wheel.
+    for k in 0u32..2u32 {
+        let way = if k == 0u32 { -1.0 } else { 1.0 }
+        let on = sat(at_ * way / (if k == 0u32 { l } else { r }))
+        let q = x + way * ((if k == 0u32 { l } else { r }) + 14.0)
+        let c = v4(mix3(WHITE, LIME, sat(on * 3.0)), 0.40 + 0.60 * on)
+        p.line(mut d, q - 6.0 * way, y - 14.0, q + 6.0 * way, y, 2.6, c, c, 0.0, 0.0)
+        p.line(mut d, q + 6.0 * way, y, q - 6.0 * way, y + 14.0, 2.6, c, c, 0.0, 0.0)
+    }
+    if at_.abs() > 4.0 { p.line(mut d, x, y, x + at_, y, 5.0, v4(LIME, 0.25), v4(LIME, 0.90), 0.0, 0.0) }
+    p.box(mut d, x - 1.5, y - 12.0, 3.0, 24.0, 1.5, WHITE, 0.45)
+    p.dot(mut d, x + at_, y, 36.0, mix3(WHITE, LIME, 0.35 * h.lit), 0.90)
+    p.dot(mut d, x + at_, y, 29.0, GLASS, 0.30)
+    if h.lit < 0.98 { p.word(mut d, "SLIDE TO STEER", x, y - 74.0, 15.0, WHITE, 0.80 * (1.0 - h.lit), MID, 0.02, 0.10, 0.06) }
+    let stop = pad_at(p, PAD_BRAKE, h.swap, h.foot)
+    let more = pad_at(p, PAD_BOOST, h.swap, h.foot)
+    let go = pad_at(p, PAD_GAS, h.swap, h.foot)
+    pad(mut p, mut d, stop, "BRAKE", RED, a.brake, 0.0)
+    pad(mut p, mut d, more, "BOOST", PURPLE, a.boost && can, if can { 0.55 + 0.45 * (t * 6.0).sin() } else { 0.0 })
+    if h.foot { pad(mut p, mut d, go, "GO", GREEN_, a.gas, 0.0) }
+    let q = pause_at(p)
+    p.box(mut d, q.x, q.y, q.z, q.w, 14.0, GLASS, 0.62)
+    for k in 0u32..2u32 { p.box(mut d, q.x + q.z * 0.5 - 12.0 + k.to_f32() * 16.0, q.y + 17.0, 8.0, 24.0, 2.0, WHITE, 0.92) }
+}
+@no_alloc
+fn pad(mut p: Pen, mut d: [u32], q: vec4, s: str, c: vec3, on: bool, call: f32) {
+    let u = if on { 1.0 } else { 0.0 }
+    p.fill(mut d, q.x, q.y, q.z, q.w, 26.0, v4(mix3(GLASS, c, 0.10 + 0.75 * u), 0.52 + 0.20 * u), v4(mix3(GLASS, c, 0.22 + 0.70 * u), 0.60 + 0.20 * u))
+    p.frame(mut d, q.x, q.y, q.z, q.w, 26.0, 2.0 + 1.5 * max(u, call), mix3(WHITE, c, 0.45 + 0.55 * max(u, call)), 0.38 + 0.62 * max(u, call))
+    let size = min(26.0, q.z * 0.17)
+    p.word(mut d, s, q.x + q.z * 0.5, q.y + (q.w - size) * 0.5, size, WHITE, 0.95, MID, 0.05, 0.0, 0.05)
+}
+
+// A phone held sideways, 844 by 340 points at three pixels each.
+fn glass() -> Pen { page(2532.0, 1020.0, 3.0, NO_EDGE) }
+/// Put a finger into a picture's input: its number, place, and 1 began, 2 lifted.
+@no_alloc
+fn finger(mut i: [f32], slot: u32, id: f32, x: f32, y: f32, phase: f32) {
+    let b = 48u32 + slot * 4u32
+    i[b] = id
+    i[b + 1u32] = x
+    i[b + 2u32] = y
+    i[b + 3u32] = phase
+}
+const NO_EDGE: vec4 = vec4(0.0, 0.0, 0.0, 0.0)
+
+test "a thumb steers from wherever it lands and is never lost" {
+    let p = glass()
+    let mut h = no_thumbs()
+    for from in 0u32..9u32 {
+        let x = 12.0 + from.to_f32() * 45.0
+        let mut i = [0.0; 256]
+        finger(mut i[..], 0u32, 5.0, x, 250.0, 1.0)
+        // Landing asks for nothing.
+        let a = thumbs(mut h, p, i[..], NO_EDGE, 3.0, 0.016)
+        assert a.held && a.steer == 0.0
+        // Out over the pedals, up to the top, over the edge: it still steers.
+        finger(mut i[..], 0u32, 5.0, x + 420.0, 8.0, 0.0)
+        let b = thumbs(mut h, p, i[..], NO_EDGE, 3.0, 0.016)
+        assert b.held && b.steer > 0.99 && !b.brake && !b.boost && !b.pause
+        // Any way back counts at once: 60 points left of there is full left.
+        finger(mut i[..], 0u32, 5.0, x + 364.0, 300.0, 0.0)
+        assert thumbs(mut h, p, i[..], NO_EDGE, 3.0, 0.016).steer.abs() < 0.02
+        finger(mut i[..], 0u32, 5.0, x + 300.0, 300.0, 0.0)
+        assert thumbs(mut h, p, i[..], NO_EDGE, 3.0, 0.016).steer < -0.99
+        // Full lock is within reach on both sides wherever it is.
+        finger(mut i[..], 0u32, 5.0, 1.0, 300.0, 0.0)
+        assert thumbs(mut h, p, i[..], NO_EDGE, 3.0, 0.016).steer < -0.99
+        finger(mut i[..], 0u32, 5.0, 84.0, 300.0, 0.0)
+        let z = thumbs(mut h, p, i[..], NO_EDGE, 3.0, 0.016)
+        assert z.steer > 0.99
+        i[48] = 0.0
+        let c = thumbs(mut h, p, i[..], NO_EDGE, 3.0, 0.016)
+        assert !c.held && c.steer == 0.0
+    }
+}
+test "small movements are small, and the wheel only ever grows with the thumb" {
+    assert wheel_of(1.5, 56.0, 56.0, 2.0) == 0.0
+    let mut was = 0.0
+    for k in 0u32..60u32 {
+        let s = wheel_of(k.to_f32(), 56.0, 56.0, 2.0)
+        assert s >= was && s - was < 0.032
+        assert (s + wheel_of(0.0 - k.to_f32(), 56.0, 56.0, 2.0)).abs() < 0.0001
+        was = s
+    }
+    assert was == 1.0
+    assert wheel_of(14.0, 56.0, 56.0, 2.0) < 0.18
+}
+test "pedals answer to the nearest finger, with no gaps between them" {
+    let p = glass()
+    for foot in 0u32..2u32 { for swap in 0u32..2u32 {
+        let mut h = no_thumbs()
+        h.foot = foot == 1u32
+        h.swap = swap == 1u32
+        let mut i = [0.0; 256]
+        // One thumb steers, the other wanders over the lower right quarter.
+        finger(mut i[..], 0u32, 3.0, if h.swap { 700.0 } else { 140.0 }, 250.0, 1.0)
+        thumbs(mut h, p, i[..], NO_EDGE, 3.0, 0.016)
+        for k in 0u32..60u32 {
+            let x = 640.0 + (k % 10u32).to_f32() * 22.0
+            let y = 235.0 + (k / 10u32).to_f32() * 20.0
+            finger(mut i[..], 0u32, 3.0, if h.swap { 720.0 } else { 160.0 }, 260.0, 0.0)
+            finger(mut i[..], 1u32, 9.0, if h.swap { 844.0 - x } else { x }, y, if k == 0u32 { 1.0 } else { 0.0 })
+            let a = thumbs(mut h, p, i[..], NO_EDGE, 3.0, 0.016)
+            assert a.held && a.steer > 0.0
+            assert a.brake || a.boost || a.gas
+        }
+        // Up by the map nothing brakes.
+        finger(mut i[..], 1u32, 9.0, if h.swap { 60.0 } else { 784.0 }, 40.0, 0.0)
+        let a = thumbs(mut h, p, i[..], NO_EDGE, 3.0, 0.016)
+        assert !a.brake && !a.boost && !a.gas
+        // The middle of a pedal is that pedal.
+        for k in 0u32..(if h.foot { 3u32 } else { 2u32 }) {
+            let q = pad_at(p, k, h.swap, h.foot)
+            assert q.x > 0.0 && q.x + q.z < p.w && q.y > 0.0 && q.y + q.w < p.h
+            assert meant(p, q.x + q.z * 0.5, q.y + q.w * 0.5, h.swap, h.foot) == k
+        }
+    } }
+}
+test "the pause button is generous, and pausing never steers" {
+    let p = glass()
+    let mut h = no_thumbs()
+    let mut i = [0.0; 256]
+    finger(mut i[..], 0u32, 4.0, 400.0, 44.0, 3.0)
+    let a = thumbs(mut h, p, i[..], NO_EDGE, 3.0, 0.016)
+    assert a.pause && !a.held
+    // A finger that was there before is not a press.
+    i[48] = 0.0
+    thumbs(mut h, p, i[..], NO_EDGE, 3.0, 0.016)
+    finger(mut i[..], 0u32, 6.0, 422.0, 30.0, 0.0)
+    assert !thumbs(mut h, p, i[..], NO_EDGE, 3.0, 0.016).pause
 }

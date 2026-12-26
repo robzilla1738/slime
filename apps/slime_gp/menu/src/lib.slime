@@ -17,6 +17,8 @@ pub struct Prefs {
     pub rivals: u32, pub laps: u32, pub weather: u32, pub grid: u32, pub city: u32,
     pub best: [f32; 5],
     pub season: bool, pub round: u32, pub pts: [u32; 20], pub wins: [u32; 5],
+    /// On a touch screen: steer with the right thumb; work the gas by hand.
+    pub swap: bool, pub foot: bool,
     pub dirty: bool,
     /// For trying things out: go straight to this kind of race (1, 2), or to
     /// this screen of the menu (from 10). Never saved by the game.
@@ -47,6 +49,8 @@ pub fn fresh_prefs(mut p: Prefs) {
     p.round = 0u32
     p.pts = [0u32; 20]
     p.wins = [99u32; 5]
+    p.swap = false
+    p.foot = false
     p.dirty = false
     p.quick = 0u32
 }
@@ -54,9 +58,9 @@ const MAGIC: u32 = 0x534C4731u32
 @no_alloc
 pub fn save_prefs(p: Prefs, mut w: [u32]) -> u32 {
     w[0] = MAGIC
-    let flag = [p.abs, p.tc, p.stop, p.auto, p.wings, p.kmh, p.season]
+    let flag = [p.abs, p.tc, p.stop, p.auto, p.wings, p.kmh, p.season, p.swap, p.foot]
     let mut bits = 0u32
-    for i in 0u32..7u32 { if flag[i] { bits |= 1u32 << i } }
+    for i in 0u32..9u32 { if flag[i] { bits |= 1u32 << i } }
     w[1] = bits
     let v = [p.team, p.help, p.line, p.level, p.sound, p.music, p.view, p.rivals, p.laps, p.weather, p.grid, p.city, p.round]
     for i in 0u32..13u32 { w[2u32 + i] = v[i] }
@@ -77,6 +81,8 @@ pub fn load_prefs(mut p: Prefs, w: [u32]) {
     p.wings = b & 16u32 != 0u32
     p.kmh = b & 32u32 != 0u32
     p.season = b & 64u32 != 0u32
+    p.swap = b & 128u32 != 0u32
+    p.foot = b & 256u32 != 0u32
     p.team = min(w[2], 9u32)
     p.help = min(w[3], 2u32)
     p.line = min(w[4], 2u32)
@@ -99,14 +105,22 @@ pub fn load_prefs(mut p: Prefs, w: [u32]) {
 
 pub struct Ui {
     pub x: f32, pub y: f32, pub press: bool, moved: bool, touch: bool,
-    pub up: bool, pub down: bool, pub left: bool, pub right: bool, pub ok: bool, pub back: bool,
+    pub up: bool, pub low: bool, pub left: bool, pub right: bool, pub ok: bool, pub back: bool,
     /// Which thing is chosen, how many there are, and how bright each glows.
     pub at: u32, n: u32, last: u32, glow: [f32; 48], dt: f32,
     pub t: f32,
     /// For the ears: the choice moved, or something was pressed.
     pub tick: bool, pub pick: bool,
     held: [f32; 4], stick: [bool; 4],
+    /// A press waits one picture: by then everything on the screen has said
+    /// how far it is from the finger, and the nearest thing is meant.
+    wait: bool, wx: f32, wy: f32, near: f32, near_k: u32, fire: u32,
+    /// A finger that stays on a value turns it on.
+    down: f32, again: bool,
 }
+const NOTHING: u32 = 99u32
+/// How far beside a field a fingertip may come down.
+const TIP: f32 = 36.0
 /// Read keys, gamepad and pointer. `p` must be open already.
 @no_alloc
 pub fn ui_open(mut u: Ui, p: Pen, i: [f32], edge: vec4) {
@@ -115,13 +129,23 @@ pub fn ui_open(mut u: Ui, p: Pen, i: [f32], edge: vec4) {
     u.dt = dt
     u.t += dt
     u.touch = i[8] > 0.5
-    let mut px = i[15]
-    let mut py = i[16]
-    u.press = false
-    for k in 0u32..8u32 { let b = 48u32 + k * 4u32; if i[b] > 0.5 && fu(i[b + 3u32]) % 2u32 == 1u32 { px = i[b + 1u32]; py = i[b + 2u32]; u.press = true } }
+    u.press = u.wait
+    u.again = false
+    if u.wait { u.fire = if u.near <= (if u.touch { TIP } else { 0.0 }) { u.near_k } else { NOTHING } }
     u.moved = i[17] > 0.5 || u.press
-    u.x = (px - edge.x) * dpr / p.k
-    u.y = (py - edge.y) * dpr / p.k
+    u.x = (i[15] - edge.x) * dpr / p.k
+    u.y = (i[16] - edge.y) * dpr / p.k
+    if u.wait || u.touch { u.x = u.wx; u.y = u.wy }
+    u.wait = false
+    let mut any = false
+    for k in 0u32..6u32 {
+        let b = 48u32 + k * 4u32
+        if i[b] < 0.5 { continue }
+        if fu(i[b + 3u32]) / 2u32 % 2u32 == 0u32 { any = true }
+        if fu(i[b + 3u32]) % 2u32 == 1u32 { u.wait = true; u.wx = (i[b + 1u32] - edge.x) * dpr / p.k; u.wy = (i[b + 2u32] - edge.y) * dpr / p.k }
+    }
+    u.near = 9999.0
+    if !any || u.wait { u.down = 0.0 } else { u.down += dt; if u.down > 0.5 { u.down = 0.39; u.again = true } }
     // Held directions repeat.
     let way = [i[98] > 0.5 || i[102] > 0.5 || i[36] > 0.5 || i[21] < -0.6, i[99] > 0.5 || i[103] > 0.5 || i[37] > 0.5 || i[21] > 0.6,
         i[96] > 0.5 || i[100] > 0.5 || i[38] > 0.5 || i[20] < -0.6, i[97] > 0.5 || i[101] > 0.5 || i[39] > 0.5 || i[20] > 0.6]
@@ -137,7 +161,7 @@ pub fn ui_open(mut u: Ui, p: Pen, i: [f32], edge: vec4) {
         u.stick[k] = way[k]
     }
     u.up = now[0]
-    u.down = now[1]
+    u.low = now[1]
     u.left = now[2]
     u.right = now[3]
     let a = i[24] > 0.5
@@ -158,13 +182,13 @@ impl Ui {
     @no_alloc
     fn keep(mut self, a: bool, b: bool) { self.glow[46] = if a { 1.0 } else { 0.0 }; self.glow[47] = if b { 1.0 } else { 0.0 } }
     @no_alloc
-    pub fn enter(mut self, at: u32) { self.at = at; self.t = 0.0; for i in 0u32..46u32 { self.glow[i] = 0.0 } }
+    pub fn enter(mut self, at: u32) { self.at = at; self.t = 0.0; self.wait = false; self.fire = NOTHING; self.down = -9.0; for i in 0u32..46u32 { self.glow[i] = 0.0 } }
     /// Up and down walk through the list (left and right too if `flat`).
     @no_alloc
     pub fn walk(mut self, flat: bool) {
         if self.last == 0u32 { return }
         let was = self.at
-        if self.down || flat && self.right { self.at = (self.at + 1u32) % self.last }
+        if self.low || flat && self.right { self.at = (self.at + 1u32) % self.last }
         if self.up || flat && self.left { self.at = (self.at + self.last - 1u32) % self.last }
         if self.at != was { self.tick = true }
     }
@@ -174,11 +198,16 @@ impl Ui {
     pub fn item(mut self, x: f32, y: f32, w: f32, h: f32) -> vec3 {
         let k = min(self.n, 45u32)
         self.n += 1u32
+        if self.wait {
+            let d = len2(max(max(x - self.wx, self.wx - x - w), 0.0), max(max(y - self.wy, self.wy - y - h), 0.0))
+            if d < self.near { self.near = d; self.near_k = k }
+        }
+        let meant = self.press && self.fire == k
         let over = self.x >= x && self.x <= x + w && self.y >= y && self.y <= y + h
-        if over && self.moved && self.at != k { self.at = k; if !self.touch { self.tick = true } }
+        if self.moved && self.at != k && (if self.touch { meant } else { over }) { self.at = k; if !self.touch { self.tick = true } }
         let on = self.at == k
         self.glow[k] = damp(self.glow[k], if on { 1.0 } else { 0.0 }, 16.0, self.dt)
-        let hit = on && (self.ok || self.press && over)
+        let hit = on && (self.ok || meant)
         let mut turn = 0.0
         if on { if self.left { turn = -1.0 }; if self.right { turn = 1.0 } }
         if hit || turn != 0.0 { self.pick = true }
@@ -200,31 +229,37 @@ pub fn button(mut u: Ui, mut p: Pen, mut d: [u32], s: str, x: f32, y: f32, w: f3
 }
 /// A line with a value; returns -1, 0 or 1.
 @no_alloc
-fn row(mut u: Ui, mut p: Pen, mut d: [u32], s: str, x: f32, y: f32, w: f32) -> i32 {
-    let q = u.item(x, y, w, 46.0)
+fn row(mut u: Ui, mut p: Pen, mut d: [u32], s: str, x: f32, y: f32, w: f32, h: f32) -> i32 {
+    let q = u.item(x, y, w, h)
     let g = q.x
-    p.fill(mut d, x, y, w, 46.0, 6.0, v4(mix3(GLASS, vec3(0.13, 0.17, 0.19), g), 0.82), v4(mix3(GLASS, vec3(0.10, 0.13, 0.15), g), 0.82))
-    p.box(mut d, x, y + 6.0, 4.0, 34.0, 2.0, LIME, g)
-    p.word(mut d, s, x + 22.0, y + 14.0, 18.0, mix3(DIM, WHITE, g), 1.0, LEFT, 0.02, 0.0, 0.05)
+    p.fill(mut d, x, y, w, h, 6.0, v4(mix3(GLASS, vec3(0.13, 0.17, 0.19), g), 0.82), v4(mix3(GLASS, vec3(0.10, 0.13, 0.15), g), 0.82))
+    p.box(mut d, x, y + 6.0, 4.0, h - 12.0, 2.0, LIME, g)
+    let mid = y + h * 0.5
+    p.word(mut d, s, x + 22.0, mid - 9.0, 18.0, mix3(DIM, WHITE, g), 1.0, LEFT, 0.02, 0.0, 0.05)
     // Arrows to press.
-    let mid = y + 23.0
     let a = 0.35 + 0.65 * g
-    arrow(mut p, mut d, x + w - 268.0, mid, -1.0, LIME, a)
+    let far = reach(w)
+    arrow(mut p, mut d, x + w - far, mid, -1.0, LIME, a)
     arrow(mut p, mut d, x + w - 22.0, mid, 1.0, LIME, a)
     if q.z > 0.5 || q.y > 0.5 && u.ok { return 1 }
     if q.z < -0.5 { return -1 }
-    if q.y > 0.5 { return if u.x < x + w - 145.0 && u.x > x + w - 300.0 { -1 } else { 1 } }
+    let more = u.again && u.fire == u.n - 1u32
+    if more { u.pick = true }
+    if q.y > 0.5 || more { return if u.x < x + w - far * 0.5 - 11.0 && u.x > x + w - far - 60.0 { -1 } else { 1 } }
     0
 }
+/// From the right end of a line to its left arrow.
+@no_alloc
+fn reach(w: f32) -> f32 { min(268.0, w * 0.54) }
 @no_alloc
 fn arrow(mut p: Pen, mut d: [u32], x: f32, y: f32, way: f32, c: vec3, a: f32) {
     p.line(mut d, x - 4.0 * way, y - 7.0, x + 3.0 * way, y, 1.6, v4(c, a), v4(c, a), 0.0, 0.0)
     p.line(mut d, x + 3.0 * way, y, x - 4.0 * way, y + 7.0, 1.6, v4(c, a), v4(c, a), 0.0, 0.0)
 }
 @no_alloc
-fn value(mut p: Pen, mut d: [u32], s: str, x: f32, y: f32, w: f32) { p.word(mut d, s, x + w - 145.0, y + 14.0, 18.0, WHITE, 1.0, MID, 0.05, 0.0, 0.04) }
+fn value(mut p: Pen, mut d: [u32], s: str, x: f32, y: f32, w: f32, h: f32) { p.word(mut d, s, x + w - reach(w) * 0.5 - 11.0, y + h * 0.5 - 9.0, 18.0, WHITE, 1.0, MID, 0.05, 0.0, 0.04) }
 @no_alloc
-fn count_(mut p: Pen, mut d: [u32], v: u32, x: f32, y: f32, w: f32) { p.num(mut d, v, 1u32, x + w - 145.0, y + 13.0, 20.0, WHITE, 1.0, MID, 0.05, 0.0) }
+fn count_(mut p: Pen, mut d: [u32], v: u32, x: f32, y: f32, w: f32, h: f32) { p.num(mut d, v, 1u32, x + w - reach(w) * 0.5 - 11.0, y + h * 0.5 - 10.0, 20.0, WHITE, 1.0, MID, 0.05, 0.0) }
 /// `v` moved by `by` within `n` values, going round.
 @no_alloc
 fn turn(v: u32, by: i32, n: u32) -> u32 { if by > 0 { (v + 1u32) % n } else if by < 0 { (v + n - 1u32) % n } else { v } }
@@ -301,6 +336,7 @@ pub fn letters(mut p: Pen, mut d: [u32], m: Maps, x: f32, y: f32, most: f32, hig
 
 @no_alloc
 pub fn title(mut u: Ui, mut p: Pen, mut d: [u32], m: Maps, wait: bool) -> u32 {
+    let touch = u.touch
     let pw = p.w
     let ph = p.h
     let x = pw * 0.5
@@ -313,7 +349,7 @@ pub fn title(mut u: Ui, mut p: Pen, mut d: [u32], m: Maps, wait: bool) -> u32 {
     p.word(mut d, "GRAND PRIX", x + size * 0.35, y + h * 0.5 + 40.0 + (1.0 - a) * 16.0, size, WHITE, a, MID, 0.05, 0.12, 0.72)
     if wait {
         let b = sat((u.t - 2.3) * 2.0) * (0.60 + 0.40 * (u.t * 3.2).sin())
-        p.word(mut d, if u.touch { "TAP TO START" } else { "PRESS ENTER" }, x, ph - 150.0, 26.0, WHITE, b, MID, 0.04, 0.10, 0.22)
+        p.word(mut d, if touch { "TAP TO START" } else { "PRESS ENTER" }, x, ph - 150.0, 26.0, WHITE, b, MID, 0.04, 0.10, 0.22)
         p.word(mut d, "FIVE CITIES. FIVE CIRCUITS. ONE WORD.", x, ph - 96.0, 14.0, DIM, a, MID, 0.0, 0.0, 0.16)
         if u.ok || u.press { u.pick = true; return DO_MAIN }
         return DO_NOTHING
@@ -327,12 +363,13 @@ pub fn title(mut u: Ui, mut p: Pen, mut d: [u32], m: Maps, wait: bool) -> u32 {
     for i in 0u32..5u32 {
         let k = i.to_f32()
         let come = 1.0 - sstep(0.0, 1.0, (u.t - k * 0.05) * 3.5)
-        let hit = if flat { button(mut u, mut p, mut d, name[i], x - 582.0 + k * 234.0, ph - 190.0 + come * 60.0, 222.0, 62.0) }
+        let hit = if flat { button(mut u, mut p, mut d, name[i], x - 582.0 + k * 234.0, ph - (if touch { 214.0 } else { 190.0 }) + come * 60.0, 222.0, if touch { 84.0 } else { 62.0 }) }
+            else if touch { button(mut u, mut p, mut d, name[i], x - 230.0, ph - 570.0 + k * 90.0, 460.0, 78.0) }
             else { button(mut u, mut p, mut d, name[i], x - 170.0, ph - 470.0 + k * 72.0, 340.0, 60.0) }
         if hit { out = to[i] }
     }
     p.word(mut d, say[min(u.at, 4u32)], x, ph - 100.0, 16.0, WHITE, 0.85, MID, 0.0, 0.0, 0.12)
-    hint(mut p, mut d, "ARROWS CHOOSE     ENTER CONFIRMS     F FULL SCREEN", u.touch)
+    hint(mut p, mut d, "ARROWS CHOOSE     ENTER CONFIRMS     F FULL SCREEN", touch)
     out
 }
 
@@ -388,40 +425,60 @@ fn cards(mut u: Ui, mut p: Pen, mut d: [u32], m: Maps, f: Prefs, c0: u32, y: f32
 /// Choose a circuit, for a race or against the clock.
 @no_alloc
 pub fn circuit(mut u: Ui, mut p: Pen, mut d: [u32], m: Maps, mut f: Prefs, trial: bool) -> u32 {
+    let touch = u.touch
     let pw = p.w
     let ph = p.h
     dim(mut p, mut d, 0.62)
     heading(mut p, mut d, if trial { "TIME TRIAL" } else { "GRAND PRIX" }, u.t)
     u.walk(false)
     let was = f.city
-    let ch = min(350.0, ph * 0.38)
-    f.city = cards(mut u, mut p, mut d, m, f, f.city, 118.0, ch)
-    if f.city != was { u.t = 0.3; f.dirty = true }
     let x = side(p)
     let wide_ = pw > 1100.0
-    let w = if wide_ { 640.0 } else { pw - x * 2.0 }
-    let mut y = 118.0 + ch + 30.0
-    if !trial {
-        let a = row(mut u, mut p, mut d, "LAPS", x, y, w)
-        if a != 0 { f.laps = clamp(if a > 0 { f.laps + 1u32 } else { f.laps - 1u32 }, 1u32, 20u32); f.dirty = true }
-        count_(mut p, mut d, f.laps, x, y, w)
-        y += 53.0
-        let b = row(mut u, mut p, mut d, "RIVALS", x, y, w)
-        if b != 0 { f.rivals = turn(f.rivals, b, 4u32); f.dirty = true }
-        value(mut p, mut d, match f.rivals { 0u32 => "GENTLE", 1u32 => "FAIR", 2u32 => "FAST", _ => "FIERCE" }, x, y, w)
-        y += 53.0
-        let c = row(mut u, mut p, mut d, "START PLACE", x, y, w)
-        if c != 0 { f.grid = turn(f.grid, c, 20u32); f.dirty = true }
-        count_(mut p, mut d, f.grid + 1u32, x, y, w)
-        y += 53.0
+    let n = if trial { 1u32 } else { 4u32 }
+    // For fingers the lines are taller. On a phone held sideways they stand in
+    // pairs, and the button beside them, so that nothing falls off the glass.
+    let low = touch && wide_
+    let top = if low { 102.0 } else { 118.0 }
+    let rows = if low { (n + 1u32) / 2u32 } else { n }.to_f32()
+    let pitch = if low { 74.0 } else if touch { clamp((ph - 370.0 - min(400.0, ph * 0.34)) / rows, 60.0, 88.0) } else { 53.0 }
+    let h = pitch - 7.0
+    let ch = if low { clamp(ph - top - rows * pitch - 46.0, 190.0, 360.0) } else if touch { min(400.0, ph * 0.34) } else { min(350.0, ph * 0.38) }
+    f.city = cards(mut u, mut p, mut d, m, f, f.city, top, ch)
+    if f.city != was { u.t = 0.3; f.dirty = true }
+    let go = 300.0
+    let w = if low { if trial { 640.0 } else { (pw - x * 2.0 - go - 40.0) * 0.5 } } else if wide_ { 640.0 } else { pw - x * 2.0 }
+    let y0 = top + ch + (if low { 22.0 } else { 30.0 })
+    for i in 0u32..n {
+        let k = if trial { 3u32 } else { i }
+        let xx = if low { x + (i % 2u32).to_f32() * (w + 14.0) } else { x }
+        let y = y0 + (if low { i / 2u32 } else { i }).to_f32() * pitch
+        let a = row(mut u, mut p, mut d, match k { 0u32 => "LAPS", 1u32 => "RIVALS", 2u32 => "START PLACE", _ => "WEATHER" }, xx, y, w, h)
+        if a != 0 {
+            f.dirty = true
+            match k {
+                0u32 => { f.laps = clamp(if a > 0 { f.laps + 1u32 } else { f.laps - 1u32 }, 1u32, 20u32) }
+                1u32 => { f.rivals = turn(f.rivals, a, 4u32) }
+                2u32 => { f.grid = turn(f.grid, a, 20u32) }
+                _ => { f.weather = turn(f.weather, a, 2u32) }
+            }
+        }
+        match k {
+            0u32 => { count_(mut p, mut d, f.laps, xx, y, w, h) }
+            1u32 => { value(mut p, mut d, match f.rivals { 0u32 => "GENTLE", 1u32 => "FAIR", 2u32 => "FAST", _ => "FIERCE" }, xx, y, w, h) }
+            2u32 => { count_(mut p, mut d, f.grid + 1u32, xx, y, w, h) }
+            _ => { value(mut p, mut d, if f.weather == 0u32 { "LOCAL" } else { "RAIN" }, xx, y, w, h) }
+        }
     }
-    let e = row(mut u, mut p, mut d, "WEATHER", x, y, w)
-    if e != 0 { f.weather = turn(f.weather, e, 2u32); f.dirty = true }
-    value(mut p, mut d, if f.weather == 0u32 { "LOCAL" } else { "RAIN" }, x, y, w)
-    y += 70.0
     let mut out = DO_NOTHING
-    if button(mut u, mut p, mut d, if trial { "DRIVE" } else { "START RACE" }, x, y, if wide_ { 310.0 } else { w }, 62.0) { out = if trial { DO_TIME } else { DO_RACE } }
-    if wide_ {
+    let say = if trial { "DRIVE" } else { "START RACE" }
+    let y = y0 + rows * pitch + (if touch { 14.0 } else { 17.0 })
+    let hit = if low { button(mut u, mut p, mut d, say, pw - x - go, y0, go - 10.0, rows * pitch - 7.0) }
+        else { button(mut u, mut p, mut d, say, x, y, if wide_ { 310.0 } else { w }, if touch { 92.0 } else { 62.0 }) }
+    if hit { out = if trial { DO_TIME } else { DO_RACE } }
+    if low {
+        p.word(mut d, circuit_name(f.city), x + 330.0, 44.0, 20.0, WHITE, 1.0, LEFT, 0.05, 0.12, 0.04)
+        p.word(mut d, if f.weather == 0u32 { sky_name(f.city) } else { "HEAVY RAIN" }, x + 330.0, 70.0, 15.0, LIME, 1.0, LEFT, 0.0, 0.0, 0.08)
+    } else if wide_ {
         // What there is to know about the place.
         let q = x + w + 40.0
         let y1 = 118.0 + ch + 34.0
@@ -433,17 +490,22 @@ pub fn circuit(mut u: Ui, mut p: Pen, mut d: [u32], m: Maps, mut f: Prefs, trial
     }
     if u.back { u.pick = true; out = DO_BACK }
     corner(mut u, mut p, mut d, mut out)
-    hint(mut p, mut d, "UP AND DOWN MOVE     LEFT AND RIGHT CHANGE     ENTER STARTS     ESC BACK", u.touch)
+    hint(mut p, mut d, "UP AND DOWN MOVE     LEFT AND RIGHT CHANGE     ENTER STARTS     ESC BACK", touch)
     out
 }
 /// Back, for those without keys.
 @no_alloc
 fn corner(mut u: Ui, mut p: Pen, mut d: [u32], mut out: u32) {
-    let pw = p.w
-    let x = pw - side(p) - 118.0
-    let over = u.x > x && u.x < x + 118.0 && u.y > 40.0 && u.y < 88.0
-    p.slant(mut d, x, 44.0, 112.0, 40.0, 0.16, v4(if over { vec3(0.13, 0.17, 0.19) } else { GLASS }, 0.85), v4(if over { vec3(0.13, 0.17, 0.19) } else { GLASS }, 0.85))
-    p.word(mut d, "BACK", x + 56.0, 55.0, 17.0, WHITE, 0.95, MID, 0.03, 0.12, 0.05)
+    let touch = u.touch
+    let w = if touch { 164.0 } else { 118.0 }
+    let h = if touch { 60.0 } else { 40.0 }
+    let x = p.w - side(p) - w
+    let y = if touch { 26.0 } else { 44.0 }
+    // Fingers may miss it by a good deal: nothing else is up there.
+    let tip = if touch { TIP } else { 0.0 }
+    let over = u.x > x - tip && u.x < x + w + tip && u.y > y - 4.0 - tip && u.y < y + h + 4.0 + tip * 0.3 && (!touch || u.press)
+    p.slant(mut d, x, y, w - 6.0, h, 0.16, v4(if over { vec3(0.13, 0.17, 0.19) } else { GLASS }, 0.85), v4(if over { vec3(0.13, 0.17, 0.19) } else { GLASS }, 0.85))
+    p.word(mut d, "BACK", x + w * 0.5 - 3.0, y + h * 0.5 - 9.0, if touch { 20.0 } else { 17.0 }, WHITE, 0.95, MID, 0.03, 0.12, 0.05)
     if over && u.press { u.pick = true; out = DO_BACK }
 }
 @no_alloc
@@ -459,22 +521,26 @@ fn about(c: u32, k: u32) -> str {
 
 @no_alloc
 pub fn settings(mut u: Ui, mut p: Pen, mut d: [u32], mut f: Prefs, first: bool) -> u32 {
+    let touch = u.touch
     let pw = p.w
     let ph = p.h
     dim(mut p, mut d, 0.66)
     heading(mut p, mut d, "SETTINGS", u.t)
     u.walk(false)
-    let two = pw > 1240.0
+    let two = pw > (if touch { 1100.0 } else { 1240.0 })
     let x0 = side(p)
-    let w = if two { 640.0 } else { pw - x0 * 2.0 }
+    let w = if two { min(if touch { 760.0 } else { 640.0 }, (pw - x0 * 2.0 - 40.0) * 0.5) } else { pw - x0 * 2.0 }
+    let top = if touch { 108.0 } else { 130.0 }
+    let pitch = if touch { clamp((ph - top - 64.0) / (if two { 6.0 } else { 12.0 }), 50.0, 86.0) } else if two { 58.0 } else { min(52.0, (ph - 220.0) / 13.0) }
+    let h = if touch { pitch - 7.0 } else { min(46.0, pitch - 4.0) }
     let mut out = DO_NOTHING
     for i in 0u32..12u32 {
         let x = if two && i >= 6u32 { x0 + w + 40.0 } else { x0 }
         let r = if two { i % 6u32 } else { i }
-        let y = 130.0 + r.to_f32() * (if two { 58.0 } else { min(52.0, (ph - 220.0) / 13.0) })
-        let name = match i { 0u32 => "STEERING HELP", 1u32 => "ANTI-LOCK BRAKES", 2u32 => "TRACTION CONTROL", 3u32 => "BRAKING HELP", 4u32 => "GEARS", 5u32 => "WINGS",
-            6u32 => "DRIVING LINE", 7u32 => "CAMERA", 8u32 => "SPEED IN", 9u32 => "PICTURE", 10u32 => "SOUND", _ => "MUSIC" }
-        let a = row(mut u, mut p, mut d, name, x, y, w)
+        let y = top + r.to_f32() * pitch
+        let name = if touch && i == 4u32 { "GAS" } else if touch && i == 5u32 { "STEERING THUMB" } else { match i { 0u32 => "STEERING HELP", 1u32 => "ANTI-LOCK BRAKES", 2u32 => "TRACTION CONTROL", 3u32 => "BRAKING HELP", 4u32 => "GEARS", 5u32 => "WINGS",
+            6u32 => "DRIVING LINE", 7u32 => "CAMERA", 8u32 => "SPEED IN", 9u32 => "PICTURE", 10u32 => "SOUND", _ => "MUSIC" } }
+        let a = row(mut u, mut p, mut d, name, x, y, w, h)
         if a != 0 {
             f.dirty = true
             match i {
@@ -482,8 +548,8 @@ pub fn settings(mut u: Ui, mut p: Pen, mut d: [u32], mut f: Prefs, first: bool) 
                 1u32 => { f.abs = !f.abs }
                 2u32 => { f.tc = !f.tc }
                 3u32 => { f.stop = !f.stop }
-                4u32 => { f.auto = !f.auto }
-                5u32 => { f.wings = !f.wings }
+                4u32 => { if touch { f.foot = !f.foot } else { f.auto = !f.auto } }
+                5u32 => { if touch { f.swap = !f.swap } else { f.wings = !f.wings } }
                 6u32 => { f.line = turn(f.line, a, 2u32) }
                 7u32 => { f.view = turn(f.view, a, 5u32) }
                 8u32 => { f.kmh = !f.kmh }
@@ -493,32 +559,37 @@ pub fn settings(mut u: Ui, mut p: Pen, mut d: [u32], mut f: Prefs, first: bool) 
             }
         }
         match i {
-            0u32 => { value(mut p, mut d, match f.help { 0u32 => "OFF", 1u32 => "SOME", _ => "FULL" }, x, y, w) }
-            1u32 => { value(mut p, mut d, onoff(f.abs), x, y, w) }
-            2u32 => { value(mut p, mut d, onoff(f.tc), x, y, w) }
-            3u32 => { value(mut p, mut d, onoff(f.stop), x, y, w) }
-            4u32 => { value(mut p, mut d, if f.auto { "AUTOMATIC" } else { "BY HAND" }, x, y, w) }
-            5u32 => { value(mut p, mut d, if f.wings { "AUTOMATIC" } else { "BY HAND" }, x, y, w) }
-            6u32 => { value(mut p, mut d, onoff(f.line > 0u32), x, y, w) }
-            7u32 => { value(mut p, mut d, match f.view { 0u32 => "CHASE", 1u32 => "FAR CHASE", 2u32 => "ROLL HOOP", 3u32 => "COCKPIT", _ => "NOSE" }, x, y, w) }
-            8u32 => { value(mut p, mut d, if f.kmh { "KM/H" } else { "MPH" }, x, y, w) }
-            9u32 => { value(mut p, mut d, match f.level { 0u32 => "LOW", 1u32 => "MEDIUM", 2u32 => "HIGH", 3u32 => "ULTRA", _ => "BY ITSELF" }, x, y, w) }
+            0u32 => { value(mut p, mut d, match f.help { 0u32 => "OFF", 1u32 => "SOME", _ => "FULL" }, x, y, w, h) }
+            1u32 => { value(mut p, mut d, onoff(f.abs), x, y, w, h) }
+            2u32 => { value(mut p, mut d, onoff(f.tc), x, y, w, h) }
+            3u32 => { value(mut p, mut d, onoff(f.stop), x, y, w, h) }
+            4u32 => { value(mut p, mut d, if touch && !f.foot || !touch && f.auto { "AUTOMATIC" } else { "BY HAND" }, x, y, w, h) }
+            5u32 => { value(mut p, mut d, if touch { if f.swap { "RIGHT" } else { "LEFT" } } else if f.wings { "AUTOMATIC" } else { "BY HAND" }, x, y, w, h) }
+            6u32 => { value(mut p, mut d, onoff(f.line > 0u32), x, y, w, h) }
+            7u32 => { value(mut p, mut d, match f.view { 0u32 => "CHASE", 1u32 => "FAR CHASE", 2u32 => "ROLL HOOP", 3u32 => "COCKPIT", _ => "NOSE" }, x, y, w, h) }
+            8u32 => { value(mut p, mut d, if f.kmh { "KM/H" } else { "MPH" }, x, y, w, h) }
+            9u32 => { value(mut p, mut d, match f.level { 0u32 => "LOW", 1u32 => "MEDIUM", 2u32 => "HIGH", 3u32 => "ULTRA", _ => "BY ITSELF" }, x, y, w, h) }
             _ => {
                 let v = if i == 10u32 { f.sound } else { f.music }
-                for k in 0u32..10u32 { p.box(mut d, x + w - 235.0 + k.to_f32() * 18.5, y + 16.0, 13.0, 14.0, 2.0, if k < v { LIME } else { vec3(0.18, 0.21, 0.23) }, 1.0) }
+                for k in 0u32..10u32 { p.box(mut d, x + w - reach(w) + 33.0 + k.to_f32() * (reach(w) - 83.0) * 0.1, y + h * 0.5 - 7.0, 13.0, 14.0, 2.0, if k < v { LIME } else { vec3(0.18, 0.21, 0.23) }, 1.0) }
             }
         }
     }
-    p.word(mut d, explain(min(u.at, 11u32), f), pw * 0.5, if two { 487.0 } else { ph - 88.0 }, min(15.0, pw * 0.0165), WHITE, 0.85, MID, 0.0, 0.0, 0.08)
-    if two { keys(mut p, mut d, x0, 520.0, pw - x0 * 2.0, 1.0) }
+    let say = explain(min(u.at, 11u32), f, touch)
+    let fine = if touch { min(17.0, 17.0 * (pw - 50.0) / max(measure(say, 17.0, 0.04), 1.0)) } else { min(15.0, pw * 0.0165) }
+    p.word(mut d, say, pw * 0.5, if touch { ph - 40.0 } else if two { 487.0 } else { ph - 88.0 }, fine, WHITE, 0.85, MID, 0.0, 0.0, if touch { 0.04 } else { 0.08 })
+    if two && !touch { keys(mut p, mut d, x0, 520.0, pw - x0 * 2.0, 1.0) }
     if u.back { u.pick = true; out = DO_BACK }
     corner(mut u, mut p, mut d, mut out)
-    hint(mut p, mut d, "UP AND DOWN MOVE     LEFT AND RIGHT CHANGE     ESC BACK", u.touch)
+    hint(mut p, mut d, "UP AND DOWN MOVE     LEFT AND RIGHT CHANGE     ESC BACK", touch)
     out
 }
 /// One line about the chosen setting, as it stands.
 @no_alloc
-fn explain(i: u32, f: Prefs) -> str {
+fn explain(i: u32, f: Prefs, touch: bool) -> str {
+    if touch && i == 4u32 { return if f.foot { "A PEDAL TO GO AND A PEDAL TO STOP." } else { "THE CAR KEEPS ITS FOOT DOWN. YOU STEER, BRAKE AND BOOST." } }
+    if touch && i == 5u32 { return "IT STEERS FROM WHEREVER IT COMES DOWN. THE OTHER ONE HAS THE PEDALS." }
+    if touch && i == 7u32 { return "WHERE YOU WATCH FROM." }
     match i {
         0u32 => match f.help { 0u32 => "THE WHEEL IS YOURS ALONE. SO IS THE SPIN.", 1u32 => "YOU STEER. THE CAR CATCHES SLIDES AND KEEPS OFF THE WALLS.", _ => "THE CAR FOLLOWS THE ROAD. YOU CHOOSE WHERE ON IT." },
         1u32 => "THE WHEELS KEEP TURNING UNDER BRAKING, SO THE CAR STILL STEERS.",
@@ -529,7 +600,7 @@ fn explain(i: u32, f: Prefs) -> str {
         6u32 => "GREEN IS FLAT OUT, RED IS BRAKING.",
         7u32 => "C CHANGES IT WHILE DRIVING.",
         8u32 => "FOR EVERY SPEED ON THE SCREEN.",
-        9u32 => "BY ITSELF: AS BEAUTIFUL AS THIS COMPUTER CAN KEEP SMOOTH.",
+        9u32 => "BY ITSELF: AS BEAUTIFUL AS THIS MACHINE CAN KEEP SMOOTH.",
         10u32 => "ENGINES, TYRES, WIND, CROWD.",
         _ => "PLAYED LIVE, NOTE BY NOTE. NOTHING IS RECORDED."
     }
@@ -554,6 +625,7 @@ pub fn keys(mut p: Pen, mut d: [u32], x: f32, y: f32, w: f32, a: f32) {
 
 @no_alloc
 pub fn garage(mut u: Ui, mut p: Pen, mut d: [u32], mut f: Prefs) -> u32 {
+    let touch = u.touch
     let pw = p.w
     let ph = p.h
     p.fill(mut d, -200.0, ph - 330.0, pw + 400.0, 540.0, 0.0, vec4(0.008, 0.014, 0.020, 0.0), vec4(0.008, 0.014, 0.020, 0.96))
@@ -562,13 +634,14 @@ pub fn garage(mut u: Ui, mut p: Pen, mut d: [u32], mut f: Prefs) -> u32 {
     u.walk(false)
     let x = pw * 0.5
     let y = ph - 246.0
-    let q = u.item(x - 420.0, y - 10.0, 840.0, 74.0)
+    let half = min(380.0, pw * 0.5 - 52.0)
+    let q = u.item(x - half - 40.0, y - 14.0, half * 2.0 + 80.0, 84.0)
     let by = if q.z > 0.0 { 1 } else if q.z < 0.0 { -1 } else if q.y > 0.5 && u.press { if u.x < x { -1 } else { 1 } } else { 0 }
     if by != 0 { f.team = turn(f.team, by, 10u32); f.dirty = true }
     let tm = team(f.team)
     p.word(mut d, team_name(f.team), x, y, 48.0, WHITE, 1.0, MID, 0.08, 0.14, 0.05)
-    arrow(mut p, mut d, x - 380.0, y + 26.0, -1.0, LIME, 0.5 + 0.5 * q.x)
-    arrow(mut p, mut d, x + 380.0, y + 26.0, 1.0, LIME, 0.5 + 0.5 * q.x)
+    arrow(mut p, mut d, x - half, y + 26.0, -1.0, LIME, 0.5 + 0.5 * q.x)
+    arrow(mut p, mut d, x + half, y + 26.0, 1.0, LIME, 0.5 + 0.5 * q.x)
     p.box(mut d, x - 60.0, y + 62.0, 120.0, 4.0, 2.0, tm.sign, 1.0)
     let name = ["POWER", "DOWNFORCE", "LOW DRAG", "GRIP"]
     let v = [within(0.985, 1.014, tm.power), within(0.984, 1.014, tm.wings), within(1.008, 0.992, tm.drag), within(0.995, 1.004, tm.grip)]
@@ -580,10 +653,10 @@ pub fn garage(mut u: Ui, mut p: Pen, mut d: [u32], mut f: Prefs) -> u32 {
         p.box(mut d, xx, y + 108.0, (step - 24.0) * (0.25 + 0.75 * v[i]), 6.0, 3.0, LIME, 1.0)
     }
     let mut out = DO_NOTHING
-    if button(mut u, mut p, mut d, "THIS ONE", x - 130.0, y + 140.0, 260.0, 54.0) { out = DO_BACK }
+    if button(mut u, mut p, mut d, "THIS ONE", x - (if touch { 190.0 } else { 130.0 }), y + (if touch { 132.0 } else { 140.0 }), if touch { 380.0 } else { 260.0 }, if touch { 80.0 } else { 54.0 }) { out = DO_BACK }
     if u.back { u.pick = true; out = DO_BACK }
     corner(mut u, mut p, mut d, mut out)
-    hint(mut p, mut d, "LEFT AND RIGHT CHANGE THE TEAM     DRAG TO TURN THE CAR     ENTER CHOOSES", u.touch)
+    hint(mut p, mut d, "LEFT AND RIGHT CHANGE THE TEAM     DRAG TO TURN THE CAR     ENTER CHOOSES", touch)
     out
 }
 
@@ -620,6 +693,7 @@ fn table(mut p: Pen, mut d: [u32], pts: [u32], mine: u32, x: f32, y: f32, w: f32
 }
 @no_alloc
 pub fn season(mut u: Ui, mut p: Pen, mut d: [u32], m: Maps, mut f: Prefs) -> u32 {
+    let touch = u.touch
     let pw = p.w
     let ph = p.h
     dim(mut p, mut d, 0.66)
@@ -629,52 +703,73 @@ pub fn season(mut u: Ui, mut p: Pen, mut d: [u32], m: Maps, mut f: Prefs) -> u32
     let w = pw - x * 2.0
     let live = f.season && f.round < 5u32
     let over = f.season && f.round >= 5u32
-    let high = min(120.0, (w - 100.0) / 7.0)
-    letters(mut p, mut d, m, pw * 0.5, 190.0, w - 60.0, high, 9.0, if live { f.round } else if over { 9u32 } else { 0u32 })
+    // On a phone held sideways: what there is to read on the left, what there
+    // is to press on the right.
+    let low = touch && ph < 860.0 && pw > 1000.0
+    let high = min(if low { 74.0 } else { 120.0 }, (w - 100.0) / 7.0)
+    let y0 = if low { 176.0 } else { 276.0 }
+    letters(mut p, mut d, m, pw * 0.5, if low { 118.0 } else { 190.0 }, w - 60.0, high, 9.0, if live { f.round } else if over { 9u32 } else { 0u32 })
     let mut out = DO_NOTHING
     if over {
         let mut o = [0u32; 20]
         ranking(f.pts[..], mut o[..])
-        p.word(mut d, "CHAMPION", pw * 0.5 - 12.0, 276.0, 28.0, GOLD, 1.0, RIGHT, 0.07, 0.12, 0.08)
-        p.word(mut d, driver_name(o[0]), pw * 0.5 + 12.0, 276.0, 28.0, WHITE, 1.0, LEFT, 0.07, 0.12, 0.08)
+        p.word(mut d, "CHAMPION", pw * 0.5 - 12.0, y0, 28.0, GOLD, 1.0, RIGHT, 0.07, 0.12, 0.08)
+        p.word(mut d, driver_name(o[0]), pw * 0.5 + 12.0, y0, 28.0, WHITE, 1.0, LEFT, 0.07, 0.12, 0.08)
     } else if live {
-        p.word(mut d, "NEXT", pw * 0.5 - 12.0, 276.0, 26.0, DIM, 1.0, RIGHT, 0.03, 0.12, 0.08)
-        p.word(mut d, city_name(f.round), pw * 0.5 + 12.0, 276.0, 26.0, WHITE, 1.0, LEFT, 0.07, 0.12, 0.08)
+        p.word(mut d, "NEXT", pw * 0.5 - 12.0, y0, 26.0, DIM, 1.0, RIGHT, 0.03, 0.12, 0.08)
+        p.word(mut d, city_name(f.round), pw * 0.5 + 12.0, y0, 26.0, WHITE, 1.0, LEFT, 0.07, 0.12, 0.08)
     } else {
-        p.word(mut d, "FIVE RACES SPELL THE CHAMPION", pw * 0.5, 276.0, 24.0, WHITE, 1.0, MID, 0.05, 0.12, 0.08)
+        p.word(mut d, "FIVE RACES SPELL THE CHAMPION", pw * 0.5, y0, 24.0, WHITE, 1.0, MID, 0.05, 0.12, 0.08)
     }
-    if live || over { table(mut p, mut d, f.pts[..], f.team * 2u32, x, 326.0, w, 10u32) }
+    let left = if low { w * 0.64 } else { w }
+    let top = y0 + (if low { 48.0 } else if live || over { 50.0 } else { 64.0 })
+    if live || over { table(mut p, mut d, f.pts[..], f.team * 2u32, x, top, left, 10u32) }
     else {
-        let y = 340.0
-        let q = min(w, 640.0)
-        let x1 = pw * 0.5 - q * 0.5
-        let a = row(mut u, mut p, mut d, "LAPS PER RACE", x1, y, q)
-        if a != 0 { f.laps = clamp(if a > 0 { f.laps + 1u32 } else { f.laps - 1u32 }, 1u32, 20u32); f.dirty = true }
-        count_(mut p, mut d, f.laps, x1, y, q)
-        let b = row(mut u, mut p, mut d, "RIVALS", x1, y + 54.0, q)
-        if b != 0 { f.rivals = turn(f.rivals, b, 4u32); f.dirty = true }
-        value(mut p, mut d, match f.rivals { 0u32 => "GENTLE", 1u32 => "FAIR", 2u32 => "FAST", _ => "FIERCE" }, x1, y + 54.0, q)
-        let c = row(mut u, mut p, mut d, "TEAM", x1, y + 108.0, q)
-        if c != 0 { f.team = turn(f.team, c, 10u32); f.dirty = true }
-        p.word(mut d, team_name(f.team), x1 + q - 145.0, y + 123.0, 16.0, team(f.team).sign, 1.0, MID, 0.05, 0.0, 0.0)
+        let pitch = if touch { 78.0 } else { 54.0 }
+        let h = if touch { 70.0 } else { 46.0 }
+        let q = if low { left } else { min(w, 640.0) }
+        let x1 = if low { x } else { pw * 0.5 - q * 0.5 }
+        for i in 0u32..3u32 {
+            let y = top + i.to_f32() * pitch
+            let a = row(mut u, mut p, mut d, match i { 0u32 => "LAPS PER RACE", 1u32 => "RIVALS", _ => "TEAM" }, x1, y, q, h)
+            if a != 0 {
+                f.dirty = true
+                match i {
+                    0u32 => { f.laps = clamp(if a > 0 { f.laps + 1u32 } else { f.laps - 1u32 }, 1u32, 20u32) }
+                    1u32 => { f.rivals = turn(f.rivals, a, 4u32) }
+                    _ => { f.team = turn(f.team, a, 10u32) }
+                }
+            }
+            match i {
+                0u32 => { count_(mut p, mut d, f.laps, x1, y, q, h) }
+                1u32 => { value(mut p, mut d, match f.rivals { 0u32 => "GENTLE", 1u32 => "FAIR", 2u32 => "FAST", _ => "FIERCE" }, x1, y, q, h) }
+                _ => { p.word(mut d, team_name(f.team), x1 + q - reach(q) * 0.5 - 11.0, y + h * 0.5 - 8.0, 16.0, team(f.team).sign, 1.0, MID, 0.05, 0.0, 0.0) }
+            }
+        }
     }
-    let y = ph - 160.0
-    let x1 = pw * 0.5
+    // One button, or two: beside the rest, or below it.
+    let big = if touch { 84.0 } else { 60.0 }
+    let bw = if low { w - left - 24.0 } else if touch { min(300.0, (w - 20.0) * 0.5) } else { 280.0 }
+    let bx = if low { x + left + 24.0 } else { pw * 0.5 - bw - 10.0 }
+    let by = if low { top } else { ph - 100.0 - big }
+    let cx = if low { bx } else { pw * 0.5 + 10.0 }
+    let cy = if low { top + big + 16.0 } else { by }
     if live {
-        if button(mut u, mut p, mut d, "TO THE GRID", x1 - 290.0, y, 280.0, 60.0) { out = DO_ROUND }
-        if button(mut u, mut p, mut d, "START OVER", x1 + 10.0, y, 280.0, 60.0) { f.season = false; f.dirty = true; u.enter(0u32) }
-    } else if button(mut u, mut p, mut d, if over { "NEW SEASON" } else { "BEGIN" }, x1 - 150.0, y, 300.0, 60.0) {
+        if button(mut u, mut p, mut d, "TO THE GRID", bx, by, bw, big) { out = DO_ROUND }
+        if button(mut u, mut p, mut d, "START OVER", cx, cy, bw, big) { f.season = false; f.dirty = true; u.enter(0u32) }
+    } else if button(mut u, mut p, mut d, if over { "NEW SEASON" } else { "BEGIN" }, if low { bx } else { pw * 0.5 - 150.0 }, by, if low { bw } else { 300.0 }, big) {
         if over { f.season = false; f.dirty = true; u.enter(0u32) }
         else { f.season = true; f.round = 0u32; f.pts = [0u32; 20]; f.wins = [99u32; 5]; f.dirty = true; out = DO_ROUND }
     }
     if u.back { u.pick = true; out = DO_BACK }
     corner(mut u, mut p, mut d, mut out)
-    hint(mut p, mut d, "ENTER CONFIRMS     ESC BACK", u.touch)
+    hint(mut p, mut d, "ENTER CONFIRMS     ESC BACK", touch)
     out
 }
 
 @no_alloc
 pub fn paused(mut u: Ui, mut p: Pen, mut d: [u32], city: u32) -> u32 {
+    let touch = u.touch
     let pw = p.w
     dim(mut p, mut d, 0.60)
     heading(mut p, mut d, "PAUSE", u.t)
@@ -683,8 +778,9 @@ pub fn paused(mut u: Ui, mut p: Pen, mut d: [u32], city: u32) -> u32 {
     let mut out = DO_NOTHING
     let name = ["CARRY ON", "START AGAIN", "SETTINGS", "LEAVE"]
     let to = [DO_RESUME, DO_AGAIN, DO_SET, DO_LEAVE]
-    for i in 0u32..4u32 { if button(mut u, mut p, mut d, name[i], x, 140.0 + i.to_f32() * 74.0, 320.0, 62.0) { out = to[i] } }
-    if pw > 1240.0 { keys(mut p, mut d, x, 520.0, pw - x * 2.0, 1.0) }
+    let pitch = if touch { clamp((p.h - 150.0) / 4.0, 80.0, 104.0) } else { 74.0 }
+    for i in 0u32..4u32 { if button(mut u, mut p, mut d, name[i], x, (if touch { 120.0 } else { 140.0 }) + i.to_f32() * pitch, if touch { 480.0 } else { 320.0 }, pitch - 12.0) { out = to[i] } }
+    if pw > 1240.0 && !touch { keys(mut p, mut d, x, 520.0, pw - x * 2.0, 1.0) }
     if u.back { u.pick = true; out = DO_RESUME }
     out
 }
@@ -692,6 +788,7 @@ pub fn paused(mut u: Ui, mut p: Pen, mut d: [u32], city: u32) -> u32 {
 /// How it ended.
 @no_alloc
 pub fn result(mut u: Ui, mut p: Pen, mut d: [u32], r: Race, city: u32, season_: bool, trial: bool) -> u32 {
+    let touch = u.touch
     let pw = p.w
     let ph = p.h
     p.wide(mut d, -200.0, -200.0, pw + 400.0, ph + 400.0, 0.0, vec4(0.008, 0.014, 0.020, 0.88), vec4(0.008, 0.014, 0.020, 0.30))
@@ -701,7 +798,7 @@ pub fn result(mut u: Ui, mut p: Pen, mut d: [u32], r: Race, city: u32, season_: 
     let me = r.r[min(r.me, 19u32)]
     let mut out = DO_NOTHING
     let w = min(760.0, pw - x * 2.0)
-    let fit = min(fu((ph - 250.0) / 32.0), 20u32)
+    let fit = min(fu((ph - (if touch { 268.0 } else { 250.0 })) / 32.0), 20u32)
     let shift = if me.place >= fit { me.place + 1u32 - fit } else { 0u32 }
     for q in 0u32..min(fit, r.n) {
         // The winner stays in sight.
@@ -739,9 +836,11 @@ pub fn result(mut u: Ui, mut p: Pen, mut d: [u32], r: Race, city: u32, season_: 
         p.word(mut d, "BEST LAP", q, 342.0, 14.0, DIM, a, LEFT, 0.0, 0.0, 0.08)
         if me.best > 0.0 { p.time(mut d, me.best, q, 364.0, 30.0, WHITE, a, LEFT) }
     }
-    let y = ph - 116.0
-    if button(mut u, mut p, mut d, if season_ { "CARRY ON" } else { "RACE AGAIN" }, x, y, 270.0, 58.0) { out = if season_ { DO_NEXT } else { DO_AGAIN } }
-    if button(mut u, mut p, mut d, "LEAVE", x + 286.0, y, 200.0, 58.0) { out = DO_LEAVE }
+    let big = if touch { 78.0 } else { 58.0 }
+    let y = ph - 58.0 - big
+    let one = if touch { min(380.0, w * 0.58) } else { 270.0 }
+    if button(mut u, mut p, mut d, if season_ { "CARRY ON" } else { "RACE AGAIN" }, x, y, one, big) { out = if season_ { DO_NEXT } else { DO_AGAIN } }
+    if button(mut u, mut p, mut d, "LEAVE", x + one + 16.0, y, if touch { w - one - 16.0 } else { 200.0 }, big) { out = DO_LEAVE }
     if u.back { u.pick = true; out = DO_LEAVE }
     out
 }
@@ -927,7 +1026,7 @@ fn tip(k: u32) -> str {
 
 fn blank_prefs() -> Prefs {
     Prefs { team: 0u32, help: 0u32, abs: false, tc: false, stop: false, auto: false, wings: false, line: 0u32, kmh: false, level: 0u32, sound: 0u32, music: 0u32, view: 0u32,
-        rivals: 0u32, laps: 0u32, weather: 0u32, grid: 0u32, city: 0u32, best: [0.0; 5], season: false, round: 0u32, pts: [0u32; 20], wins: [0u32; 5], dirty: false, quick: 0u32 }
+        rivals: 0u32, laps: 0u32, weather: 0u32, grid: 0u32, city: 0u32, best: [0.0; 5], season: false, round: 0u32, pts: [0u32; 20], wins: [0u32; 5], swap: false, foot: false, dirty: false, quick: 0u32 }
 }
 test "choices survive being saved" {
     let mut p = blank_prefs()
@@ -940,6 +1039,7 @@ test "choices survive being saved" {
     p.best[2] = 81.25
     p.round = 2u32
     p.pts[11] = 43u32
+    p.swap = true
     let mut w = [0u32; 1024]
     let n = save_prefs(p, mut w[..])
     assert n <= 1024u32
@@ -947,7 +1047,7 @@ test "choices survive being saved" {
     fresh_prefs(mut q)
     load_prefs(mut q, w[..])
     assert q.team == 4u32 && q.help == 1u32 && !q.stop && q.abs == p.abs && q.city == 3u32 && q.laps == 7u32
-    assert q.best[2] == 81.25 && q.round == 2u32 && q.pts[11] == 43u32
+    assert q.best[2] == 81.25 && q.round == 2u32 && q.pts[11] == 43u32 && q.swap && !q.foot
     // Anything else in the store is ignored.
     w[0] = 5u32
     let mut z = blank_prefs()

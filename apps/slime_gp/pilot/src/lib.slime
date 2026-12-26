@@ -95,16 +95,20 @@ pub fn key_wheel(at_: f32, want: f32, v: f32, dt: f32) -> f32 {
     let rate = if want == 0.0 { lerpf(7.0, 5.0, u) } else if want * at_ < 0.0 { lerpf(9.0, 6.5, u) } else { lerpf(4.4, 2.5, u) }
     toward(at_, want, rate * dt)
 }
-/// Full help. The car follows the road; the hands move it across: `steer` is
+/// How keenly two keys move the car across the road with full help: a tap
+/// already counts for much.
+@no_alloc
+pub fn keen(steer: f32) -> f32 { steer * (1.6 - 0.5 * steer.abs()) }
+/// Full help. The car follows the road; the hands move it across: `push` is
 /// how quickly, to the right or left. Never over the edge.
 @no_alloc
-pub fn guide(t: Track, c: Car, steer: f32) -> f32 {
+pub fn guide(t: Track, c: Car, push: f32) -> f32 {
     let v = c.speed
     let far = clamp(5.0 + v * 0.32, 8.0, 36.0)
     let i = c.at.i
     let across = c.vx * t.tz[i] - c.vz * t.tx[i]
     let room = t.half - 1.15
-    toward_lane(t, c, c.at.s + far, clamp(c.at.o + across * 0.22 + steer * (1.6 - 0.5 * steer.abs()) * (1.3 + v * 0.010), 0.0 - room, room))
+    toward_lane(t, c, c.at.s + far, clamp(c.at.o + across * 0.05 + push * (2.1 + v * 0.016), 0.0 - room, room))
 }
 /// How far the car will be over the edge of the road in the next half second,
 /// if it goes on as it does: metres, right is positive, 0 when it stays on.
@@ -198,7 +202,7 @@ test "two keys are enough for a lap with help" {
             wheel = key_wheel(wheel, key, car.speed, 1.0 / 60.0)
             let mut d = Drive { steer: wheel, feel: true, gas: 1.0, ..hands_off() }
             if help == 1u32 && car.speed > 8.0 { let q = guard(t, car); d.aim = q.x; d.led = q.y }
-            if help == 2u32 && car.speed > 5.0 { d.aim = guide(t, car, wheel); d.led = 1.0 }
+            if help == 2u32 && car.speed > 5.0 { d.aim = guide(t, car, keen(wheel)); d.led = 1.0 }
             careful(t, car, 0.0, mut d)
             for q in 0u32..8u32 { step(mut car, t, d, 0.0) }
             time += 1.0 / 60.0

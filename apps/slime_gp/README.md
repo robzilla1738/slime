@@ -4,7 +4,7 @@ A single-seater racing game in five cities. Seen from above, the circuits
 spell **S L I M E**: Singapore at night, London, Istanbul at sunset, Monaco at
 noon and Edinburgh in autumn.
 
-Everything in this folder is Slime: 31 packages, about 13,500 lines, no
+Everything in this folder is Slime: 31 packages, about 14,100 lines, no
 pictures, no models, no sound files. The game builds its cities, cars, letters
 and textures when it starts, and ships as one HTML file of 0.9 MB (about
 300 kB to download, compressed). Play it at
@@ -33,11 +33,19 @@ Safari 26, Firefox 141 and newer). It works from the disk, without a server.
 | Back to the track | R | |
 | Driving line, pause, fullscreen | L, Escape, F | Start |
 
-Phones and tablets get a slider for steering and pedals on the right.
+On a phone or tablet the car keeps its foot down by itself:
+
+- **Steer** by sliding the left thumb. It works from wherever the thumb comes
+  down, and keeps working if the thumb strays over anything else.
+- **Brake** and **boost** are under the right thumb. A touch beside a pedal
+  counts for the nearest one. At a standstill, holding the brake backs up.
+- The button at the top pauses. Time picks up speed gently afterwards.
+- Settings can put the gas on a pedal of its own and swap the thumbs.
 
 Settings has three levels of help. **Full**: the car follows the road and you
 decide where on it and how fast. **Some**: you steer, and the car stops you from
-asking more than the tyres can give. **Off**: just you and the car.
+asking more than the tyres can give. **Off**: just you and the car. A car that
+is stuck, and still trying, is put back on the track.
 
 | | |
 |---|---|
@@ -100,7 +108,7 @@ on a 2.1 GHz server core, not counting the graphics chip.
 
 ```bash
 cd apps/slime_gp
-for p in math wire mesh font track phys pilot race synth menu; do
+for p in math wire mesh font track phys pilot race synth hud menu; do
   ../../target/release/slime test $p --backend jit
 done
 ```
@@ -108,5 +116,7 @@ done
 They check among other things that the outlines read S, L, I, M, E, that a
 driver laps every circuit without touching a wall, that two keys are enough to
 do the same with steering help, that braking and
-acceleration stay within what such cars do, that twenty drivers finish a race,
+acceleration stay within what such cars do, that cars that touch keep their
+momentum and come apart, that a thumb on the glass is never lost and no touch
+falls between two pedals, that twenty drivers finish a race,
 and that no combination of sounds overloads the speaker.

@@ -16,7 +16,7 @@ use gp_hud.*
 use gp_menu.*
 use gp_race.*
 use gp_phys.*
-use gp_pilot.{straight, key_wheel, guide, guard, careful}
+use gp_pilot.{straight, key_wheel, keen, guide, guard, careful}
 use gp_teams.{team, driver_number, points}
 use gp_synth.{Synth, synth_start, synth_fill, VOICE_WORDS}
 use gp_ear.*
@@ -44,6 +44,8 @@ const S_GRID: u32 = 7u32
 const S_DRIVE: u32 = 8u32
 const S_PAUSE: u32 = 9u32
 const S_RESULT: u32 = 10u32
+/// How much the road steadies a thumb when only some help is wanted.
+const GLASS_CALM: f32 = 0.35
 
 pub struct Game {
     r: Render, s: Scene, m: Movers, w: World, v: Show, f: Fx, c: Cam, h: Hud, p: Pen, u: Ui, a: Ear, maps: Maps, q: Race, o: Prefs,
@@ -55,7 +57,10 @@ pub struct Game {
     since: f32,
     /// Pictures per second, and what is done about it.
     scale: f32, level: u32, load: f32, calm: f32, drops: u32,
-    steer: f32, pads: [bool; 20], hold: u32, hold_x: f32, view: u32, line: bool,
+    steer: f32, pads: [bool; 20], hold_x: f32,
+    /// Fingers on the glass, what they ask for, and seconds of slow motion
+    /// left after a pause.
+    th: Thumbs, asked: Asked, ease: f32, view: u32, line: bool,
     season: bool, scored: bool, over: f32, blast: f32,
     parked: Car, spin_x: f32,
     /// Display hidden; a self-driven race seen from beside the road.
@@ -67,7 +72,7 @@ pub struct Game {
 
 @export("stage_need")
 @no_alloc
-pub fn stage_need(k: u32) -> u32 { match k { 0u32 => CLAY_WORDS, 1u32 => 16u32, 2u32 => 400000u32, 3u32 => 70000u32, 4u32 => 200000u32, 5u32 => VOICE_WORDS + 16u32, 6u32 => 220000u32, _ => 1400000u32 } }
+pub fn stage_need(k: u32) -> u32 { match k { 0u32 => CLAY_WORDS, 1u32 => 16u32, 2u32 => 400000u32, 3u32 => 70000u32, 4u32 => 200000u32, 5u32 => VOICE_WORDS + 28u32, 6u32 => 220000u32, _ => 1400000u32 } }
 
 @export("stage_start")
 @no_alloc
@@ -88,6 +93,8 @@ pub fn stage_start(mut g: Game, seed: u32) {
     g.next_screen = S_TITLE
     g.going = false
     g.fade = 0.0
+    g.th = no_thumbs()
+    g.ease = 0.0
     fresh_prefs(mut g.o)
     for i in 0u32..5u32 { g.maps.ready[i] = false }
 }
@@ -251,6 +258,11 @@ fn watch(g: Game, mut o: [f32]) {
     for k in 0u32..24u32 { let d = k.to_f32() * 8.0; let c = at(g.w.t.fast[..], g.w.t, s + d); can = min(can, (c * c + 2.0 * 24.0 * d).sqrt()) }
     let news = [g.screen.to_f32(), g.q.r[me].place.to_f32(), g.q.r[me].lap.to_f32(), g.q.r[me].prog, g.q.phase.to_f32(), v, to, can, g.q.r[me].car.beta, g.q.r[me].car.wing, g.q.r[me].lost, g.q.r[me].last, g.q.r[me].gap, g.q.fast, g.q.r[me].near, g.q.time]
     for i in 0u32..16u32 { o[VOICE_WORDS + i] = news[i] }
+    // Where the car is on the road, and what the hands do.
+    let c = g.q.r[me].car
+    let i = c.at.i
+    let more = [c.at.o, at(g.w.t.line[..], g.w.t, s), c.vx * g.w.t.tz[i] - c.vz * g.w.t.tx[i], g.steer, c.spin, c.gx, c.steer, g.w.t.half, g.q.r[me].blows, at(g.w.t.k[..], g.w.t, s), c.gas, c.brake]
+    for i in 0u32..12u32 { o[VOICE_WORDS + 16u32 + i] = more[i] }
 }
 @no_alloc
 fn present(mut g: Game, mut w: [u32], mut d: [u32], alone: bool) {
@@ -394,7 +406,9 @@ fn tap(mut g: Game, input: [f32], b: u32) -> bool {
 fn play(mut g: Game, input: [f32], mut w: [u32], mut d: [u32], dt: f32, edge: vec4, dpr: f32) {
     g.on += dt
     let driving = g.screen == S_DRIVE || g.screen == S_GRID
-    let sim = if g.screen == S_PAUSE || g.from == S_PAUSE && g.screen == S_SET { 0.0 } else { dt }
+    // After a pause time itself takes a moment, so that hands find the wheel.
+    if driving { g.ease = max(g.ease - dt, 0.0) }
+    let sim = if g.screen == S_PAUSE || g.from == S_PAUSE && g.screen == S_SET { 0.0 } else { dt * (1.0 - 0.92 * sstep(0.0, 1.0, g.ease)) }
     let me = g.q.me
     let touch = input[8] > 0.5
     let mut hands = hands_off()
@@ -409,8 +423,7 @@ fn play(mut g: Game, input: [f32], mut w: [u32], mut d: [u32], dt: f32, edge: ve
         if input[180] > 0.5 && g.q.robot { g.tv = !g.tv; g.r.fresh = true }
         if input[186] > 0.5 { g.o.line = 1u32 - min(g.o.line, 1u32); g.o.dirty = true }
         if input[178] > 0.5 || tap(mut g, input, 8u32) { put_back(mut g.q, g.w.t, me); g.r.fresh = true; cam_cut(mut g.c); show_reset(mut g.v) }
-        let far_corner = touch && g.u.press && g.u.x < 90.0 && g.u.y < 90.0
-        if input[170] > 0.5 || input[179] > 0.5 || tap(mut g, input, 9u32) || input[13] > 0.5 || far_corner { enter(mut g, S_PAUSE); g.u.back = false }
+        if input[170] > 0.5 || input[179] > 0.5 || tap(mut g, input, 9u32) || input[13] > 0.5 || touch && g.asked.pause { enter(mut g, S_PAUSE); g.u.back = false }
     }
     if g.screen != S_PAUSE && sim > 0.0 { tick(mut g.q, g.w.t, hands, sim) }
 
@@ -424,7 +437,7 @@ fn play(mut g: Game, input: [f32], mut w: [u32], mut d: [u32], dt: f32, edge: ve
         7u32 => {
             let more = cam_grid(mut g.c, g.w.t, g.q, g.on)
             if g.on < 0.02 || (g.on > 3.6 && g.on - dt <= 3.6) || (g.on > 7.0 && g.on - dt <= 7.0) { g.r.fresh = true }
-            if g.mode == TIME_TRIAL || !more || g.on > 0.6 && (g.u.ok || g.u.press) { if g.mode == GRAND_PRIX { begin_lights(mut g.q) }; enter(mut g, S_DRIVE); cam_cut(mut g.c); g.r.fresh = true }
+            if g.mode == TIME_TRIAL || !more || g.on > 0.6 && (g.u.ok || g.u.press) { if g.mode == GRAND_PRIX { begin_lights(mut g.q) }; g.th = no_thumbs(); enter(mut g, S_DRIVE); cam_cut(mut g.c); g.r.fresh = true }
         }
         8u32 => {
             let v = g.view
@@ -450,7 +463,7 @@ fn play(mut g: Game, input: [f32], mut w: [u32], mut d: [u32], dt: f32, edge: ve
     if g.bare && g.screen == S_DRIVE { }
     else if g.screen == S_DRIVE && !g.q.r[me].done {
         hud_draw(mut g.h, mut g.p, mut d, g.w.t, g.maps, g.q, touch, dt, g.o.kmh)
-        if touch { hud_touch(mut g.p, mut d, g.steer, hands.gas, hands.brake, g.q.r[me].car.boost, false) }
+        if touch { let can = may_boost(g.q, me); let t = g.t; let asked = g.asked; hud_touch(mut g.p, mut d, mut g.th, asked, can, t, dt) }
     } else if g.screen == S_GRID { greet(mut g, mut d) }
     else { menus(mut g, mut d) }
     present(mut g, mut w, mut d, false)
@@ -497,7 +510,7 @@ fn menus(mut g: Game, mut d: [u32]) {
         10u32 => {
             if s == S_SET && g.from == S_PAUSE { g.from = 0u32; aids(mut g); g.view = g.o.view; enter(mut g, S_PAUSE) } else { enter(mut g, S_MAIN) }
         }
-        11u32 => { enter(mut g, S_DRIVE) }
+        11u32 => { enter(mut g, S_DRIVE); g.th = no_thumbs(); g.ease = 1.4 }
         12u32 => { let c = g.city; let r = g.rain; let m = g.mode; go(mut g, c, r, m, S_GRID) }
         13u32 => { if s == S_RESULT && g.season { score(mut g) }; let c = g.city; let r = g.rain; let to = if g.season { S_SEASON } else { S_MAIN }; g.season = false; go(mut g, c, r, PARADE, to) }
         15u32 => { score(mut g); let c = g.city; let r = g.rain; go(mut g, c, r, PARADE, S_SEASON) }
@@ -524,8 +537,9 @@ fn drive_input(mut g: Game, i: [f32], dt: f32, edge: vec4, dpr: f32) -> Drive {
     let left = i[96] > 0.5 || i[100] > 0.5 || i[160] > 0.5 || i[164] > 0.5
     let right = i[97] > 0.5 || i[101] > 0.5 || i[161] > 0.5 || i[165] > 0.5
     let mut want = (if right { 1.0 } else { 0.0 }) - (if left { 1.0 } else { 0.0 })
-    // Sticks and thumbs turn as fast as they are moved, keys at a pace of their own.
+    // How fast the wheel follows; 0 for keys, which have a pace of their own.
     let mut rate = 0.0
+    let mut thumb = false
     h.gas = if i[98] > 0.5 || i[102] > 0.5 { 1.0 } else { 0.0 }
     h.brake = if i[99] > 0.5 || i[103] > 0.5 { 1.0 } else { 0.0 }
     h.boost = i[104] > 0.5
@@ -535,7 +549,7 @@ fn drive_input(mut g: Game, i: [f32], dt: f32, edge: vec4, dpr: f32) -> Drive {
     if i[18] > 0.5 {
         let x = i[20]
         let s = sat((x.abs() - 0.06) / 0.94)
-        if s > 0.0 { want = signf(x) * lerpf(s, s * s, 0.45); rate = 14.0 }
+        if s > 0.0 { want = signf(x) * lerpf(s, s * s, 0.45); rate = 26.0 }
         h.gas = max(h.gas, i[31])
         h.brake = max(h.brake, i[30])
         h.boost = h.boost || i[24] > 0.5
@@ -543,34 +557,45 @@ fn drive_input(mut g: Game, i: [f32], dt: f32, edge: vec4, dpr: f32) -> Drive {
         if tap(mut g, i, 5u32) { h.up = true }
         if tap(mut g, i, 4u32) { h.down = true }
     }
-    if i[8] > 0.5 {
-        // A thumb on the left steers; the right one has the pedals.
-        let mut seen = false
-        for k in 0u32..8u32 {
-            let b = 48u32 + k * 4u32
-            if i[b] < 0.5 { continue }
-            let x = (i[b + 1u32] - edge.x) * dpr / g.p.k
-            let y = (i[b + 2u32] - edge.y) * dpr / g.p.k
-            let id = fu(i[b])
-            if x < g.p.w * 0.45 && y > 100.0 {
-                if fu(i[b + 3u32]) % 2u32 == 1u32 { g.hold = id; g.hold_x = clamp(x, 100.0, 260.0) }
-                if g.hold == id { want = clamp((x - g.hold_x) / 78.0, -1.0, 1.0); rate = 18.0; seen = true }
-            } else if x > g.p.w - 145.0 && y > g.p.h * 0.4 { h.gas = 1.0 }
-            else if x > g.p.w - 270.0 && y > g.p.h - 142.0 { h.brake = 1.0 }
-            else if x > g.p.w - 270.0 && y > g.p.h - 230.0 { h.boost = true; h.gas = 1.0 }
-        }
-        if !seen { g.hold = 98u32 }
+    let touch = i[8] > 0.5
+    g.asked.pause = false
+    // Glass has no levers for the gears.
+    if !g.q.r[me].done && !g.q.robot { g.q.r[me].car.auto = g.o.auto || touch }
+    if touch {
+        g.th.swap = g.o.swap
+        g.th.foot = g.o.foot
+        g.asked = thumbs(mut g.th, g.p, i, edge, dpr, dt)
+        let a = g.asked
+        h.boost = h.boost || a.boost
+        h.brake = if a.brake { 1.0 } else { h.brake }
+        if g.o.foot { h.gas = if a.gas || a.boost { 1.0 } else { h.gas } }
+        // The car keeps its foot down by itself, and sings while it waits.
+        else if h.brake < 0.05 { h.gas = if g.q.phase >= GREEN { 1.0 } else if g.q.lamps > 1u32 { 0.52 + 0.16 * (g.t * 7.0).sin() } else { 0.0 } }
+        if want == 0.0 && rate == 0.0 { want = a.steer; rate = if a.held { 30.0 } else { 14.0 }; thumb = true }
     }
-    g.steer = if rate > 0.0 { toward(g.steer, want, rate * dt) } else { key_wheel(g.steer, want, v, dt) }
+    // Sticks and thumbs answer at once, only without the steps between two pictures.
+    let keys_ = rate == 0.0
+    g.steer = if keys_ { key_wheel(g.steer, want, v, dt) } else { damp(g.steer, want, rate, dt) }
     h.steer = g.steer
     h.feel = true
     if g.q.phase == GREEN {
         let c = g.q.r[me].car
-        if g.o.help == 1u32 && v > 8.0 { let q = guard(g.w.t, c); h.aim = q.x; h.led = q.y }
-        if g.o.help == 2u32 && v > 5.0 { h.aim = guide(g.w.t, c, g.steer); h.led = 1.0 }
+        if g.o.help == 1u32 && v > 8.0 {
+            let q = guard(g.w.t, c)
+            h.aim = q.x
+            h.led = q.y
+            if thumb {
+                // Glass has no middle to feel. The road itself lends the thumb
+                // some of the calm that a stick has from its spring.
+                let calm = (1.0 - q.y) * GLASS_CALM
+                h.led = q.y + calm
+                h.aim = (q.x * q.y + guide(g.w.t, c, g.steer * 1.1) * calm) / max(h.led, 0.001)
+            }
+        }
+        if g.o.help == 2u32 && v > 5.0 { h.aim = guide(g.w.t, c, if keys_ { keen(g.steer) } else { g.steer * 1.1 }); h.led = 1.0 }
         if g.o.stop { careful(g.w.t, c, g.q.wet, mut h) }
     }
-    if g.o.wings && h.brake < 0.05 { let c = g.q.r[me].car.at.s; h.slim = h.slim || h.gas > 0.6 && straight(g.w.t, c, v) }
+    if (g.o.wings || touch) && h.brake < 0.05 { let c = g.q.r[me].car.at.s; h.slim = h.slim || h.gas > 0.6 && straight(g.w.t, c, v) }
     h
 }
 

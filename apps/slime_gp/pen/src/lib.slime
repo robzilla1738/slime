@@ -28,19 +28,18 @@ pub const LEFT: f32 = 0.0
 pub const MID: f32 = 0.5
 pub const RIGHT: f32 = 1.0
 
-/// `edge` is what the screen's notches take: left, top, right, bottom.
+/// The measures of a page of `cw` by `ch` pixels. `edge` is what the screen's
+/// notches take: left, top, right, bottom.
+@no_alloc
+pub fn page(cw: f32, ch: f32, dpr: f32, edge: vec4) -> Pen {
+    let k = max(min(ch / 900.0, cw / 1180.0), 0.56 * dpr)
+    Pen { n: 0u32, at: 0u32, k: k, w: (cw - (edge.x + edge.z) * dpr) / k, h: (ch - (edge.y + edge.w) * dpr) / k,
+        x0: edge.x * dpr, y0: edge.y * dpr, show: 1.0, dx: 0.0, dy: 0.0 }
+}
 @no_alloc
 pub fn pen_open(mut p: Pen, mut d: [u32], cw: f32, ch: f32, dpr: f32, edge: vec4) {
-    p.n = 0u32
+    p = page(cw, ch, dpr, edge)
     p.at = dyn_take(mut d, MAX_SHAPES / 2u32 * SHAPE_WORDS, 4u32)
-    p.k = max(min(ch / 900.0, cw / 1180.0), 0.56 * dpr)
-    p.w = (cw - (edge.x + edge.z) * dpr) / p.k
-    p.h = (ch - (edge.y + edge.w) * dpr) / p.k
-    p.x0 = edge.x * dpr
-    p.y0 = edge.y * dpr
-    p.show = 1.0
-    p.dx = 0.0
-    p.dy = 0.0
 }
 @no_alloc
 pub fn pen_close(p: Pen, mut w: [u32]) { if p.n > 0u32 { c_upload(mut w, B_SHAPE, 0u32, SRC_DYN, p.at, p.n * SHAPE_WORDS) } }

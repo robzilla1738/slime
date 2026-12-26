@@ -90,14 +90,19 @@ pub struct Car {
     /// rumble, sideways and forward acceleration in g.
     pub knock: f32, pub knock_x: f32, pub scrape: f32, pub rumble: f32, pub gx: f32, pub gz: f32,
     pub speed: f32, pub beta: f32,
+    /// How long a standing driver has held the brake; past `BACK_UP` the car
+    /// goes backwards.
+    pub back: f32,
 }
+/// Seconds on the brake before the reverse gear goes in.
+pub const BACK_UP: f32 = 0.30
 @no_alloc
 pub fn blank_car() -> Car {
     let w = Wheel { w: 0.0, turn: 0.0, lag: 0.0, slip: 0.0, load: 2000.0, press: 0.0, road: 0.0, fx: 0.0, fy: 0.0, temp: 82.0, tread: 1.0, disc: 0.0, on: 0u32, slide: 0.0 }
     Car { p: vec3(0.0, 0.0, 0.0), vx: 0.0, vz: 0.0, vy: 0.0, yaw: 0.0, spin: 0.0, pitch: 0.0, pitch_v: 0.0, roll: 0.0, roll_v: 0.0,
         wh: [w; 4], at: Where { s: 0.0, o: 0.0, i: 0u32 }, steer: 0.0, gas: 0.0, brake: 0.0, rpm: 4500.0, gear: 1u32, shift: 0.0, cut: 0.0,
         store: STORE, flow: 0.0, boost: false, harvest: 0.0, open: 0.0, fuel: 40.0, burn: 0.0, spec: Spec { power: 1.0, wings: 1.0, drag: 1.0, grip: 1.0 }, rubber: 1u32,
-        tow: 0.0, dirty: 0.0, wing: 1.0, abs: 1.0, tc: 1.0, help: 1.0, lean: 1.0, auto: true, knock: 0.0, knock_x: 0.0, scrape: 0.0, rumble: 0.0, gx: 0.0, gz: 0.0, speed: 0.0, beta: 0.0 }
+        tow: 0.0, dirty: 0.0, wing: 1.0, abs: 1.0, tc: 1.0, help: 1.0, lean: 1.0, auto: true, knock: 0.0, knock_x: 0.0, scrape: 0.0, rumble: 0.0, gx: 0.0, gz: 0.0, speed: 0.0, beta: 0.0, back: 0.0 }
 }
 /// Put a car on the road, `s` along and `o` right of the middle, at a speed.
 @no_alloc
@@ -123,6 +128,7 @@ pub fn set_down(mut c: Car, t: Track, s: f32, o: f32, v: f32) {
     c.knock = 0.0
     c.cut = 0.0
     c.shift = 0.0
+    c.back = 0.0
     for k in 0u32..4u32 { c.wh[k].w = v / WR[k]; c.wh[k].lag = 0.0; c.wh[k].road = wheel_road(t, c, k).x }
 }
 
@@ -204,6 +210,9 @@ pub fn step(mut c: Car, t: Track, d: Drive, wet: f32) {
     let v2 = v * v
 
     // ---- hands and feet
+    // Standing still with the brake held, a person's car goes into reverse.
+    c.back = if d.feel && d.brake > 0.4 && d.gas < 0.1 && (v < 0.8 || c.back > BACK_UP && ahead < 1.0) { min(c.back + DT, 1.0) } else { 0.0 }
+    let backing = c.back > BACK_UP
     let fast = max(ahead, 4.0)
     let front = atan2(aside + c.spin * (WZ[0] - CZ), fast)
     let reach = 0.34
@@ -217,10 +226,11 @@ pub fn step(mut c: Car, t: Track, d: Drive, wet: f32) {
         let far = if c.help > 0.0 { bite_of(d.steer) } else { bite_of(d.steer * 1.15) + signf(d.steer) * max(push - 0.87, 0.0) * 1.5 * SIDE_PEAK }
         let bite = lerpf(far, clamp(d.aim - front, 0.0 - SIDE_PEAK, SIDE_PEAK), d.led)
         want = clamp(front + bite, 0.0 - reach, reach)
+        if backing { want = d.steer * reach }
     }
     c.steer = toward(c.steer, want, DT * 3.4)
     c.gas = toward(c.gas, d.gas, DT * 14.0)
-    c.brake = toward(c.brake, d.brake, DT * 16.0)
+    c.brake = toward(c.brake, if backing { 0.0 } else { d.brake }, DT * 16.0)
     c.open = toward(c.open, if d.slim && c.brake < 0.05 { 1.0 } else { 0.0 }, DT * 3.2)
 
     // ---- air
@@ -273,7 +283,7 @@ pub fn step(mut c: Car, t: Track, d: Drive, wet: f32) {
     let wheels = (c.wh[2].w + c.wh[3].w) * 0.5
     let ratio = REV_TOP / 60.0 * TAU / (GEAR_TOP[c.gear] / WR[2])
     let turned = wheels * ratio * 60.0 / TAU
-    let idle = 4200.0 + 5600.0 * c.gas
+    let idle = 4200.0 + 5600.0 * max(c.gas, if backing { 0.22 } else { 0.0 })
     // Off the line the clutch slips and the engine keeps singing.
     let slipping = c.gear == 1u32 && turned < idle
     let target = if slipping { idle } else { max(turned, 4000.0) }
@@ -315,6 +325,7 @@ pub fn step(mut c: Car, t: Track, d: Drive, wet: f32) {
     torque = min(torque, first)
     // Engine braking.
     if c.gas < 0.05 && wheels > 12.0 { torque -= 26.0 * ratio * sat(c.rpm / 9000.0) }
+    if backing { torque = -1700.0 * within(-4.7, -3.2, ahead) }
 
     // ---- brakes; the motor takes its share at the back and fills the battery
     let mut reap = 0.0
@@ -333,7 +344,7 @@ pub fn step(mut c: Car, t: Track, d: Drive, wet: f32) {
     let mut sum_s = 0.0
     let mut turn_m = 0.0
     let lock = clamp((c.wh[2].w - c.wh[3].w) * 95.0, -1.0, 1.0) * (110.0 + 0.24 * torque.abs())
-    let hold_still = v < 0.6 && c.gas < 0.02
+    let hold_still = v < 0.6 && c.gas < 0.02 && !backing
     for k in 0u32..4u32 {
         let mut w = c.wh[k]
         let steer = if k < 2u32 { c.steer } else { 0.0 }
@@ -452,16 +463,24 @@ fn shift_to(mut c: Car, g: u32) {
     c.gear = g
 }
 
-/// Corners of the car against the walls.
+/// The car from above: half its width and length, how far the middle of that
+/// box lies ahead of the car's own, and how round its corners are.
+const BOX_X: f32 = 0.95
+const BOX_Z: f32 = 2.60
+const BOX_AT: f32 = 0.15
+const ROUND: f32 = 0.28
+
+/// Corners of the car, and the middles of its sides, against the walls. The
+/// sides matter where a wall bulges towards the road, inside a tight bend.
 @no_alloc
 fn walls(mut c: Car, t: Track) {
     let i = c.at.i
     if c.at.o - 3.0 > 0.0 - t.wl[i] && c.at.o + 3.0 < t.wr[i] { return }
     let sn = c.yaw.sin()
     let cs = c.yaw.cos()
-    for k in 0u32..4u32 {
-        let x = if k % 2u32 == 0u32 { -0.95 } else { 0.95 }
-        let z = if k < 2u32 { 2.75 } else { -2.45 }
+    for k in 0u32..6u32 {
+        let x = if k % 2u32 == 0u32 { 0.0 - BOX_X } else { BOX_X }
+        let z = BOX_AT + (if k < 2u32 { BOX_Z } else if k < 4u32 { 0.0 - BOX_Z } else { 0.0 })
         let dx = sn * z + cs * x
         let dz = cs * z - sn * x
         let along = dx * t.tx[i] + dz * t.tz[i]
@@ -480,72 +499,125 @@ fn walls(mut c: Car, t: Track) {
         let tilt = clamp(wide / (t.ds * 2.0), -0.5, 0.5)
         let n = norm3(vec3(t.tz[j] * sg - t.tx[j] * tilt * sg, 0.0, 0.0 - t.tx[j] * sg - t.tz[j] * tilt * sg))
         c.p = c.p + n * min(deep, 0.6)
-        strike(mut c, dx, dz, n, vec2(0.0, 0.0), 0.22, 0.20, 1.0)
+        strike(mut c, dx, dz, n, 0.22, 0.20)
         c.at = locate(t, c.p.x, c.p.z, i)
     }
 }
-/// A knock at (dx, dz) from the middle, along `n`. `other` is how fast the
-/// thing being hit moves, `heft` the share of the blow this car takes.
+/// A knock against something that does not move, at (dx, dz) from the middle,
+/// along `n`.
 @no_alloc
-pub fn strike(mut c: Car, dx: f32, dz: f32, n: vec3, other: vec2, bounce: f32, rub: f32, heft: f32) -> f32 {
+pub fn strike(mut c: Car, dx: f32, dz: f32, n: vec3, bounce: f32, rub: f32) -> f32 {
     // Speed of that corner: turning right carries it by (dz, -dx).
-    let px = c.vx + c.spin * dz - other.x
-    let pz = c.vz - c.spin * dx - other.y
+    let px = c.vx + c.spin * dz
+    let pz = c.vz - c.spin * dx
     let into = px * n.x + pz * n.z
     if into >= 0.0 { return 0.0 }
     let m = MASS + c.fuel
     let arm = n.x * dz - n.z * dx
-    let j = 0.0 - (1.0 + bounce) * into * heft / (1.0 / m + arm * arm / YAW_I)
-    c.vx += n.x * j / m
-    c.vz += n.z * j / m
-    c.spin += arm * j / YAW_I
+    let j = 0.0 - (1.0 + bounce) * into / (1.0 / m + arm * arm / YAW_I)
+    shove(mut c, dx, dz, n * j, 1.0)
     // Rubbing along it.
-    let tx = n.z
-    let tz = 0.0 - n.x
-    let slip = px * tx + pz * tz
-    let arm2 = tx * dz - tz * dx
-    let f = clamp(0.0 - slip * heft / (1.0 / m + arm2 * arm2 / YAW_I), 0.0 - rub * j, rub * j)
-    c.vx += tx * f / m
-    c.vz += tz * f / m
-    c.spin += arm2 * f / YAW_I
-    c.spin = clamp(c.spin, -7.0, 7.0)
-    let hit = 0.0 - into
+    let slip = px * n.z - pz * n.x
+    let arm2 = n.z * dz + n.x * dx
+    let f = clamp(0.0 - slip / (1.0 / m + arm2 * arm2 / YAW_I), 0.0 - rub * j, rub * j)
+    shove(mut c, dx, dz, vec3(n.z * f, 0.0, 0.0 - n.x * f), 1.0)
+    felt(mut c, dx, dz, 0.0 - into)
+}
+/// A push `j` (newton seconds) at (dx, dz) from the middle; `turn` is how much
+/// of it may turn the car.
+@no_alloc
+fn shove(mut c: Car, dx: f32, dz: f32, j: vec3, turn: f32) {
+    let m = MASS + c.fuel
+    c.vx += j.x / m
+    c.vz += j.z / m
+    c.spin = clamp(c.spin + (j.x * dz - j.z * dx) / YAW_I * turn, -7.0, 7.0)
+}
+/// Remember a knock for the ears, the hands and the front wing.
+@no_alloc
+fn felt(mut c: Car, dx: f32, dz: f32, hit: f32) -> f32 {
     if hit > c.knock { c.knock = hit; c.knock_x = signf(dx * c.yaw.cos() - dz * c.yaw.sin()) }
-    // Hard blows to the front take the wing with them.
+    // Hard blows to the front take the wing with them. Help spares most of it.
     let nose = dx * c.yaw.sin() + dz * c.yaw.cos()
-    if hit > 7.0 && nose > 1.0 { c.wing = max(c.wing - (hit - 7.0) * 0.030, 0.25) }
+    if hit > 7.0 && nose > 1.0 { c.wing = max(c.wing - (hit - 7.0) * lerpf(0.030, 0.010, c.help), lerpf(0.25, 0.62, c.help)) }
     hit
 }
-/// Two cars, each three discs wide. Returns how hard they met.
+
+/// Two cars, each a box with round corners. Two such boxes always meet at a
+/// corner of one of them, so every corner of each is held against the other.
+/// Returns how hard they met.
 @no_alloc
 pub fn meet(mut a: Car, mut b: Car) -> f32 {
     let dx = b.p.x - a.p.x
     let dz = b.p.z - a.p.z
     if dx * dx + dz * dz > 36.0 || (b.p.y - a.p.y).abs() > 1.5 { return 0.0 }
-    let r = 0.93
     let mut most = 0.0
-    for i in 0u32..3u32 { for j in 0u32..3u32 {
-        let za = 1.75 - i.to_f32() * 1.75
-        let zb = 1.75 - j.to_f32() * 1.75
-        let ax = a.yaw.sin() * za
-        let az = a.yaw.cos() * za
-        let bx = b.yaw.sin() * zb
-        let bz = b.yaw.cos() * zb
-        let ex = b.p.x + bx - a.p.x - ax
-        let ez = b.p.z + bz - a.p.z - az
-        let d = len2(ex, ez)
-        if d >= r * 2.0 || d < 0.001 { continue }
-        let n = vec3(ex / d, 0.0, ez / d)
-        let half = (r * 2.0 - d) * 0.5
+    for k in 0u32..8u32 {
+        // The corner of one car, seen from the other.
+        let from = if k < 4u32 { a } else { b }
+        let on = if k < 4u32 { b } else { a }
+        let x = (if k % 2u32 == 0u32 { -1.0 } else { 1.0 }) * (BOX_X - ROUND)
+        let z = BOX_AT + (if k % 4u32 < 2u32 { 1.0 } else { -1.0 }) * (BOX_Z - ROUND)
+        let fs = from.yaw.sin()
+        let fc = from.yaw.cos()
+        let cx = from.p.x + fs * z + fc * x
+        let cz = from.p.z + fc * z - fs * x
+        let os = on.yaw.sin()
+        let oc = on.yaw.cos()
+        let ex = cx - on.p.x
+        let ez = cz - on.p.z
+        let qx = ex * oc - ez * os
+        let qz = ex * os + ez * oc - BOX_AT
+        let ox = qx.abs() - (BOX_X - ROUND)
+        let oz = qz.abs() - (BOX_Z - ROUND)
+        let px = max(ox, 0.0)
+        let pz = max(oz, 0.0)
+        let out = len2(px, pz)
+        let apart = if out > 0.0 { out } else { max(ox, oz) }
+        let deep = 2.0 * ROUND - apart
+        if deep <= 0.0 { continue }
+        // Away from the box that was hit, in its own directions, then the world's.
+        let mut nx = 0.0
+        let mut nz = 0.0
+        if out > 0.0001 { nx = px / out * signf(qx); nz = pz / out * signf(qz) } else if ox > oz { nx = signf(qx) } else { nz = signf(qz) }
+        let away = vec3(nx * oc + nz * os, 0.0, nz * oc - nx * os)
+        // From the first car to the second.
+        let n = if k < 4u32 { away * -1.0 } else { away }
+        let half = min(deep, 0.5) * 0.5
         a.p = a.p - n * half
         b.p = b.p + n * half
-        let va = vec2(a.vx + a.spin * az, a.vz - a.spin * ax)
-        let vb = vec2(b.vx + b.spin * bz, b.vz - b.spin * bx)
-        let h = strike(mut a, ax + n.x * r, az + n.z * r, n * -1.0, vb, 0.15, 0.12, 0.5)
-        strike(mut b, bx - n.x * r, bz - n.z * r, n, va, 0.15, 0.12, 0.5)
-        most = max(most, h)
-    } }
+        let tx = cx - away.x * ROUND
+        let tz = cz - away.z * ROUND
+        most = max(most, clash(mut a, mut b, tx, tz, n))
+    }
     most
+}
+/// Both cars take the same blow at one place, along `n` from `a` to `b`.
+@no_alloc
+fn clash(mut a: Car, mut b: Car, x: f32, z: f32, n: vec3) -> f32 {
+    let ax = x - a.p.x
+    let az = z - a.p.z
+    let bx = x - b.p.x
+    let bz = z - b.p.z
+    let vx = b.vx + b.spin * bz - a.vx - a.spin * az
+    let vz = b.vz - b.spin * bx - a.vz + a.spin * ax
+    let into = vx * n.x + vz * n.z
+    if into >= 0.0 { return 0.0 }
+    let light = 1.0 / (MASS + a.fuel) + 1.0 / (MASS + b.fuel)
+    let ra = n.x * az - n.z * ax
+    let rb = n.x * bz - n.z * bx
+    let j = -1.15 * into / (light + (ra * ra + rb * rb) / YAW_I)
+    // Along the side they rub.
+    let sa = n.z * az + n.x * ax
+    let sb = n.z * bz + n.x * bx
+    let f = clamp((vz * n.x - vx * n.z) / (light + (sa * sa + sb * sb) / YAW_I), -0.10 * j, 0.10 * j)
+    let push = vec3(n.x * j + n.z * f, 0.0, n.z * j - n.x * f)
+    // Nobody is spun round by a touch while the car helps to steer.
+    let ta = 1.0 - 0.65 * a.help
+    let tb = 1.0 - 0.65 * b.help
+    shove(mut a, ax, az, push * -1.0, ta)
+    shove(mut b, bx, bz, push, tb)
+    felt(mut b, bx, bz, 0.0 - into)
+    felt(mut a, ax, az, 0.0 - into)
 }
 
 test "a parked car stands still and carries its own weight" {
@@ -592,4 +664,81 @@ test "flat out it passes 300, and the brakes pull more than four g" {
     print("hardest braking "); print(hard); print(" g over "); print(c.at.s - from); println(" m")
     assert hard < -4.0 && hard > -6.5
     assert c.at.s - from > 60.0 && c.at.s - from < 150.0
+}
+/// Two cars on open ground, the second `x` to the right and `z` ahead.
+@no_alloc
+fn pair(x: f32, z: f32, turn: f32) -> [Car; 2] {
+    let mut a = blank_car()
+    a.help = 0.0
+    let mut b = a
+    b.p = vec3(x, 0.0, z)
+    b.yaw = turn
+    [a, b]
+}
+test "cars that touch keep their momentum and come apart" {
+    let mut far = 0.0
+    for k in 0u32..240u32 {
+        let u = k.to_f32()
+        let q = pair(2.4 * (u * 0.7).sin(), 5.4 * (u * 1.3).cos(), u * 0.61)
+        let mut a = q[0]
+        let mut b = q[1]
+        a.vx = 9.0 * (u * 0.9).sin()
+        a.vz = 30.0
+        b.vz = 22.0
+        b.spin = (u * 0.37).sin()
+        let mx = a.vx * (MASS + a.fuel) + b.vx * (MASS + b.fuel)
+        let mz = a.vz * (MASS + a.fuel) + b.vz * (MASS + b.fuel)
+        let was = a.vx * a.vx + a.vz * a.vz + b.vx * b.vx + b.vz * b.vz + (b.spin * b.spin) * YAW_I / (MASS + b.fuel)
+        for i in 0u32..12u32 { meet(mut a, mut b) }
+        assert (a.vx * (MASS + a.fuel) + b.vx * (MASS + b.fuel) - mx).abs() < 3.0
+        assert (a.vz * (MASS + a.fuel) + b.vz * (MASS + b.fuel) - mz).abs() < 3.0
+        // Nothing gains by a crash.
+        let now = a.vx * a.vx + a.vz * a.vz + b.vx * b.vx + b.vz * b.vz + (a.spin * a.spin + b.spin * b.spin) * YAW_I / (MASS + b.fuel)
+        assert now < was * 1.0001 + 0.01
+        // Apart, they leave each other alone.
+        let p = a.p
+        far = max(far, meet(mut a, mut b))
+        assert len2(a.p.x - p.x, a.p.z - p.z) < 0.02
+    }
+    println(far)
+}
+test "side by side the cars are smooth" {
+    // Leaning on each other while one draws past: only the friction of the
+    // paint slows them, wherever along the car they touch.
+    for k in 0u32..40u32 {
+        let q = pair(1.88, -4.4 + k.to_f32() * 0.22, 0.0)
+        let mut a = q[0]
+        let mut b = q[1]
+        a.vx = 1.0
+        a.vz = 60.0
+        b.vz = 57.0
+        let h = meet(mut a, mut b)
+        assert h > 0.9
+        assert (a.vz - 60.0).abs() < 0.12 && (b.vz - 57.0).abs() < 0.12
+        assert (b.p.x - 1.88).abs() < 0.03 && b.p.x - a.p.x > 1.88
+    }
+    // A hand's breadth apart nobody notices.
+    let q = pair(1.93, 1.0, 0.0)
+    let mut a = q[0]
+    let mut b = q[1]
+    a.vx = 5.0
+    assert meet(mut a, mut b) == 0.0
+}
+test "nose against a wall, the car backs out" {
+    let mut t = blank()
+    build(mut t, 3u32)
+    let mut c = blank_car()
+    set_down(mut c, t, 400.0, 0.0, 0.0)
+    c.yaw = wrap_angle(c.yaw + 1.35)
+    // Into the wall, and stuck there.
+    for k in 0u32..1900u32 { step(mut c, t, Drive { feel: true, gas: 0.6, ..hands_off() }, 0.0) }
+    let stuck = c.at.o
+    assert c.speed < 3.0 && stuck > 1.0
+    for k in 0u32..900u32 { step(mut c, t, Drive { feel: true, brake: 1.0, ..hands_off() }, 0.0) }
+    print("backed out by "); print(stuck - c.at.o); println(" m")
+    assert stuck - c.at.o > 1.5 && c.speed < 6.0
+    // And stops when the brake is let go and pressed for good.
+    for k in 0u32..700u32 { step(mut c, t, hands_off(), 0.0) }
+    for k in 0u32..100u32 { step(mut c, t, Drive { feel: true, brake: 1.0, ..hands_off() }, 0.0) }
+    assert c.speed < 5.0
 }

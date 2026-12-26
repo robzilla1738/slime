@@ -374,7 +374,11 @@ async function start({ wasm, wgsl, manifest, name, canvas, edge, tell }, first) 
   const host = {
     size(w, h) { canvas.width = w; canvas.height = h; },
     title(t) { document.title = t; },
-    rumble(strong, weak, duration) { pad()?.vibrationActuator?.playEffect?.("dual-rumble", { duration, strongMagnitude: strong / 100, weakMagnitude: weak / 100 }).catch(() => {}); },
+    rumble(strong, weak, duration) {
+      pad()?.vibrationActuator?.playEffect?.("dual-rumble", { duration, strongMagnitude: strong / 100, weakMagnitude: weak / 100 }).catch(() => {});
+      // A phone only knows on and off: the harder, the longer.
+      if (touch) navigator.vibrate?.(Math.round(Math.min(80, duration * strong / 100)));
+    },
   };
   /** The program's own pictures have begun. */
   const lift = () => { tell(""); const v = first.veil; if (!v) return; first.veil = null; v.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 260, fill: "forwards" }).finished.then(() => v.remove(), () => v.remove()); };
