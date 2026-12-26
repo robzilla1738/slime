@@ -34,6 +34,25 @@ pub fn straight(t: Track, s: f32, v: f32) -> bool {
     at(t.fast[..], t, s + v * 0.7) > v * 0.97
 }
 
+/// How far to turn the front wheels to meet the place `o` beside the middle of
+/// the road at `s`.
+@no_alloc
+pub fn toward_lane(t: Track, c: Car, s: f32, o: f32) -> f32 {
+    let v = max(c.speed, 1.0)
+    let tx = at(t.x[..], t, s) + at(t.tz[..], t, s) * o - c.p.x
+    let tz = at(t.z[..], t, s) - at(t.tx[..], t, s) * o - c.p.z
+    let sn = c.yaw.sin()
+    let cs = c.yaw.cos()
+    let x = tx * cs - tz * sn
+    let z = tx * sn + tz * cs
+    let bend = 2.0 * x / max(x * x + z * z, 1.0)
+    let ahead = max(c.vx * sn + c.vz * cs, 3.0)
+    let front = atan2((c.vx * cs - c.vz * sn) + c.spin * 1.87, ahead)
+    let mut turn = atan2(3.4 * bend, 1.0) + 0.055 * (v * bend - c.spin) + 0.0017 * v * v * bend
+    turn = clamp(turn, front - SIDE_PEAK * 1.05, front + SIDE_PEAK * 1.05)
+    turn
+}
+
 /// Hands and feet for this moment. `pace` scales the quick line's speed.
 @no_alloc
 pub fn drive(t: Track, c: Car, p: Pilot, pace: f32) -> Drive {
@@ -46,17 +65,7 @@ pub fn drive(t: Track, c: Car, p: Pilot, pace: f32) -> Drive {
     let room_l = at(t.wl[..], t, s + far) - 1.75
     let room_r = at(t.wr[..], t, s + far) - 1.75
     let o = clamp(line, 0.0 - min(room_l, t.half + 0.5), min(room_r, t.half + 0.5))
-    let tx = at(t.x[..], t, s + far) + at(t.tz[..], t, s + far) * o - c.p.x
-    let tz = at(t.z[..], t, s + far) - at(t.tx[..], t, s + far) * o - c.p.z
-    let sn = c.yaw.sin()
-    let cs = c.yaw.cos()
-    let x = tx * cs - tz * sn
-    let z = tx * sn + tz * cs
-    let bend = 2.0 * x / max(x * x + z * z, 1.0)
-    let ahead = max(c.vx * sn + c.vz * cs, 3.0)
-    let front = atan2((c.vx * cs - c.vz * sn) + c.spin * 1.87, ahead)
-    let mut turn = atan2(3.4 * bend, 1.0) + 0.055 * (v * bend - c.spin) + 0.0017 * v * v * bend
-    turn = clamp(turn, front - SIDE_PEAK * 1.05, front + SIDE_PEAK * 1.05)
+    let turn = toward_lane(t, c, s + far, o)
 
     // Speed: the line's own, met a moment early.
     // Running wide of the plan costs speed until it is back on it.
@@ -73,7 +82,7 @@ pub fn drive(t: Track, c: Car, p: Pilot, pace: f32) -> Drive {
     let side = max(c.wh[2].slip, c.wh[3].slip)
     if side > 1.05 { gas *= within(1.9, 1.05, side) }
     // Facing a wall: reverse out is not a thing in this car, so turn hard.
-    Drive { steer: clamp(turn / 0.34, -1.0, 1.0), gas: gas, brake: brake, up: false, down: false, slim: straight(t, s, v), boost: p.push && gap > 3.0 }
+    Drive { steer: clamp(turn / 0.34, -1.0, 1.0), gas: gas, brake: brake, up: false, down: false, slim: straight(t, s, v), boost: p.push && gap > 3.0, trim: 0.0 }
 }
 
 test "a driver laps every circuit without touching a wall" {

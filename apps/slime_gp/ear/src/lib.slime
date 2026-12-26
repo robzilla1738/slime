@@ -1,0 +1,110 @@
+//! What is heard at the camera: turns the race into the numbers the
+//! synthesiser plays.
+use gp_math.*
+use gp_synth.*
+use gp_race.*
+use gp_phys.*
+use gp_render.{Eye}
+use gp_track.{Track}
+
+pub struct Ear {
+    who: [u32; 5], gain: [f32; 5], was: vec3, v: vec3, fresh: bool,
+    pub ticks: f32, pub picks: f32, pub lamps: f32, pub go: f32, pub wins: f32, pub knocks: f32, pub hard: f32,
+    lit: u32, phase: u32, music: f32,
+}
+@no_alloc
+pub fn ear_reset(mut e: Ear) { for i in 0u32..5u32 { e.who[i] = 99u32; e.gain[i] = 0.0 }; e.fresh = true; e.lit = 0u32; e.phase = 9u32; e.hard = 0.0 }
+
+/// `world`: how loud the race is; `music`: how loud the tune.
+@no_alloc
+pub fn ear_send(mut e: Ear, mut o: [f32], r: Race, t: Track, c: Eye, inside: bool, wet: f32, world: f32, music: f32, master: f32, dt: f32) {
+    for i in 0u32..VOICE_WORDS { o[i] = 0.0 }
+    if r.phase == LIGHTS && r.lamps > e.lit { e.lamps += 1.0 }
+    e.lit = r.lamps
+    if r.phase == GREEN && e.phase == LIGHTS { e.go += 1.0 }
+    e.phase = r.phase
+    e.music = damp(e.music, music, 1.6, dt)
+    o[V_MASTER] = master
+    o[V_MUSIC] = e.music
+    o[V_WORLD] = world
+    o[V_TICK] = e.ticks
+    o[V_PICK] = e.picks
+    o[V_LAMP] = e.lamps
+    o[V_GO] = e.go
+    o[V_WIN] = e.wins
+    o[V_KNOCK] = e.knocks
+    o[V_HARD] = e.hard
+    // How the listener moves; a cut to another camera is not a movement.
+    let gone = (c.p - e.was) * (1.0 / max(dt, 0.001))
+    e.v = if e.fresh || len3(gone) > 130.0 { vec3(0.0, 0.0, 0.0) } else { mix3(e.v, gone, 0.3) }
+    e.was = c.p
+    e.fresh = false
+    let me = if r.me < r.n { r.me } else { 99u32 }
+    // Loudness of every car from here.
+    let mut loud = [0.0; 20]
+    for i in 0u32..r.n {
+        let d = max(len3(r.r[i].car.p + vec3(0.0, 0.5, 0.0) - c.p), 1.5)
+        loud[i] = if i == me && inside { 0.92 } else { min(5.6 / (d + 1.8), 1.0) * (if i == me { 1.0 } else { 0.80 }) }
+    }
+    // The five loudest get a voice each. A voice fades before it changes cars.
+    for k in 0u32..ENGINES {
+        let w = e.who[k]
+        let mut rank = 0u32
+        if w < r.n { for i in 0u32..r.n { if loud[i] > loud[w] * 1.15 { rank += 1u32 } } }
+        let keep = w < r.n && rank < ENGINES
+        e.gain[k] = toward(e.gain[k], if keep { 1.0 } else { 0.0 }, dt * 7.0)
+        if !keep && e.gain[k] <= 0.0 {
+            let mut best = 99u32
+            for i in 0u32..r.n {
+                let mut taken = false
+                for q in 0u32..ENGINES { if e.who[q] == i { taken = true } }
+                if !taken && (best == 99u32 || loud[i] > loud[best]) { best = i }
+            }
+            e.who[k] = best
+        }
+        let i = e.who[k]
+        let b = V_CARS + k * 8u32
+        o[b + 4u32] = 1.0
+        o[b] = 4000.0
+        if i >= r.n { continue }
+        let rpm = r.r[i].car.rpm
+        let d = r.r[i].car.p - c.p
+        let l = max(len3(d), 0.5)
+        let u = d * (1.0 / l)
+        // Towards the listener the waves bunch up.
+        let vs = vec3(r.r[i].car.vx, 0.0, r.r[i].car.vz)
+        let shift = if i == me && l < 14.0 { 1.0 } else { clamp((340.0 + dot3(e.v, u)) / max(340.0 + dot3(vs, u), 120.0), 0.6, 1.6) }
+        o[b] = rpm
+        o[b + 1u32] = r.r[i].car.burn
+        o[b + 2u32] = loud[i] * e.gain[k]
+        o[b + 3u32] = if i == me && inside { 0.0 } else { clamp(dot3(u, c.ax.r) * min(l * 0.12, 1.0), -1.0, 1.0) }
+        o[b + 4u32] = shift
+        // Behind the car the exhaust is bright; far away the air dulls it.
+        let tail = 0.5 - 0.5 * (0.0 - u.x * r.r[i].car.yaw.sin() - u.z * r.r[i].car.yaw.cos())
+        o[b + 5u32] = (if i == me && inside { 0.55 } else { 0.45 + 0.55 * tail }) * within(420.0, 20.0, l)
+        o[b + 6u32] = if r.r[i].car.cut > 0.0 { 1.0 } else { 0.0 }
+        o[b + 7u32] = r.r[i].car.speed
+    }
+    o[V_RAIN] = wet
+    // Stands stand mostly around the start.
+    if me < r.n {
+        let s = wrap_mid(r.r[me].car.at.s, t.len)
+        o[V_CROWD] = (if r.phase < GREEN { 0.55 } else { 0.16 + 0.55 * within(420.0, 40.0, s.abs()) }) + (if r.r[me].done { 0.5 } else { 0.0 })
+        let v = r.r[me].car.speed
+        if len3(r.r[me].car.p - c.p) < 14.0 {
+            o[V_WIND] = sat(v / 92.0)
+            o[V_SPEED] = v
+            let mut sl = 0.0
+            let mut sr = 0.0
+            for k in 0u32..4u32 {
+                let w = r.r[me].car.wh[k]
+                let q = sat((w.slip - 0.92) * 1.3) * sat(w.slide * 0.22) * sat(w.load * 0.0004)
+                if k % 2u32 == 0u32 { sl = max(sl, q) } else { sr = max(sr, q) }
+            }
+            o[V_SKID_L] = (sl * 0.8 + sr * 0.3) * (1.0 - 0.7 * r.wet)
+            o[V_SKID_R] = (sr * 0.8 + sl * 0.3) * (1.0 - 0.7 * r.wet)
+            o[V_KERB] = r.r[me].car.rumble
+            o[V_SCRAPE] = sat(r.r[me].car.scrape)
+        }
+    } else { o[V_CROWD] = 0.12 }
+}

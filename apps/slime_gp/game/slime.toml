@@ -23,3 +23,5 @@ gp_race = { path = "../race" }
 gp_phys = { path = "../phys" }
 gp_pilot = { path = "../pilot" }
 gp_teams = { path = "../teams" }
+gp_synth = { path = "../synth" }
+gp_ear = { path = "../ear" }

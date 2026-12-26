@@ -37,9 +37,11 @@ pub struct Drive {
     pub up: bool, pub down: bool,
     /// Open the wings; spend the battery faster.
     pub slim: bool, pub boost: bool,
+    /// A gentle hand that keeps to the road while the player's rest.
+    pub trim: f32,
 }
 @no_alloc
-pub fn hands_off() -> Drive { Drive { steer: 0.0, gas: 0.0, brake: 0.0, up: false, down: false, slim: false, boost: false } }
+pub fn hands_off() -> Drive { Drive { steer: 0.0, gas: 0.0, brake: 0.0, up: false, down: false, slim: false, boost: false, trim: 0.0 } }
 
 @copy
 pub struct Wheel {
@@ -200,6 +202,7 @@ pub fn step(mut c: Car, t: Track, d: Drive, wet: f32) {
         let lo = clamp(front - most, 0.0 - reach, -0.015)
         let eased = if d.steer > 0.0 { d.steer * hi } else { 0.0 - d.steer * lo }
         want = lerpf(want, eased, c.help)
+        if d.trim != 0.0 { want = clamp(want + d.trim * reach * (1.0 - 0.75 * d.steer.abs()), lo, hi) }
     }
     c.steer = toward(c.steer, want, DT * 3.4)
     c.gas = toward(c.gas, d.gas, DT * 14.0)
@@ -398,6 +401,9 @@ pub fn step(mut c: Car, t: Track, d: Drive, wet: f32) {
     // Balance: the wings weigh on each axle through the springs; yaw is damped by air.
     let mut balance = turn_m - c.spin * (260.0 + 9.0 * v)
     c.beta = atan2(aside, fast)
+    // Steering help also calms the swing between two bends: the car turns
+    // as fast as its path does, no faster.
+    if c.help > 0.0 && ahead > 6.0 { balance -= (c.spin - c.gx * 9.81 / ahead) * YAW_I * 3.2 * c.help * sat(ahead * 0.05) }
     if c.lean > 0.0 && ahead > 8.0 {
         // The aid leans against a slide before it becomes a spin.
         let back = (aside - c.spin * (CZ - WZ[2])) / fast
@@ -485,7 +491,7 @@ pub fn strike(mut c: Car, dx: f32, dz: f32, n: vec3, other: vec2, bounce: f32, r
     if hit > c.knock { c.knock = hit; c.knock_x = signf(dx * c.yaw.cos() - dz * c.yaw.sin()) }
     // Hard blows to the front take the wing with them.
     let nose = dx * c.yaw.sin() + dz * c.yaw.cos()
-    if hit > 7.0 && nose > 1.0 { c.wing = max(c.wing - (hit - 7.0) * 0.045, 0.0) }
+    if hit > 7.0 && nose > 1.0 { c.wing = max(c.wing - (hit - 7.0) * 0.030, 0.25) }
     hit
 }
 /// Two cars, each three discs wide. Returns how hard they met.

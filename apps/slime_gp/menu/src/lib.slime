@@ -11,7 +11,7 @@ use gp_world.{team_name}
 
 /// The player's choices and records.
 pub struct Prefs {
-    pub team: u32, pub help: u32, pub abs: bool, pub tc: bool, pub lean: bool, pub auto: bool, pub wings: bool, pub line: u32,
+    pub team: u32, pub help: u32, pub abs: bool, pub tc: bool, pub stop: bool, pub auto: bool, pub wings: bool, pub line: u32,
     pub kmh: bool, pub level: u32, pub sound: u32, pub music: u32, pub view: u32,
     pub rivals: u32, pub laps: u32, pub weather: u32, pub grid: u32, pub city: u32,
     pub best: [f32; 5],
@@ -27,7 +27,7 @@ pub fn fresh_prefs(mut p: Prefs) {
     p.help = 2u32
     p.abs = true
     p.tc = true
-    p.lean = true
+    p.stop = true
     p.auto = true
     p.wings = true
     p.line = 1u32
@@ -53,7 +53,7 @@ const MAGIC: u32 = 0x534C4731u32
 @no_alloc
 pub fn save_prefs(p: Prefs, mut w: [u32]) -> u32 {
     w[0] = MAGIC
-    let flag = [p.abs, p.tc, p.lean, p.auto, p.wings, p.kmh, p.season]
+    let flag = [p.abs, p.tc, p.stop, p.auto, p.wings, p.kmh, p.season]
     let mut bits = 0u32
     for i in 0u32..7u32 { if flag[i] { bits |= 1u32 << i } }
     w[1] = bits
@@ -71,7 +71,7 @@ pub fn load_prefs(mut p: Prefs, w: [u32]) {
     let b = w[1]
     p.abs = b & 1u32 != 0u32
     p.tc = b & 2u32 != 0u32
-    p.lean = b & 4u32 != 0u32
+    p.stop = b & 4u32 != 0u32
     p.auto = b & 8u32 != 0u32
     p.wings = b & 16u32 != 0u32
     p.kmh = b & 32u32 != 0u32
@@ -468,7 +468,7 @@ pub fn settings(mut u: Ui, mut p: Pen, mut d: [u32], mut f: Prefs, first: bool) 
         let x = if two && i >= 6u32 { x0 + w + 40.0 } else { x0 }
         let r = if two { i % 6u32 } else { i }
         let y = 130.0 + r.to_f32() * (if two { 58.0 } else { min(52.0, (ph - 220.0) / 13.0) })
-        let name = match i { 0u32 => "STEERING HELP", 1u32 => "ANTI-LOCK BRAKES", 2u32 => "TRACTION CONTROL", 3u32 => "SPIN CONTROL", 4u32 => "GEARS", 5u32 => "WINGS",
+        let name = match i { 0u32 => "STEERING HELP", 1u32 => "ANTI-LOCK BRAKES", 2u32 => "TRACTION CONTROL", 3u32 => "BRAKING HELP", 4u32 => "GEARS", 5u32 => "WINGS",
             6u32 => "DRIVING LINE", 7u32 => "CAMERA", 8u32 => "SPEED IN", 9u32 => "PICTURE", 10u32 => "SOUND", _ => "MUSIC" }
         let a = row(mut u, mut p, mut d, name, x, y, w)
         if a != 0 {
@@ -477,7 +477,7 @@ pub fn settings(mut u: Ui, mut p: Pen, mut d: [u32], mut f: Prefs, first: bool) 
                 0u32 => { f.help = turn(f.help, a, 3u32) }
                 1u32 => { f.abs = !f.abs }
                 2u32 => { f.tc = !f.tc }
-                3u32 => { f.lean = !f.lean }
+                3u32 => { f.stop = !f.stop }
                 4u32 => { f.auto = !f.auto }
                 5u32 => { f.wings = !f.wings }
                 6u32 => { f.line = turn(f.line, a, 2u32) }
@@ -492,7 +492,7 @@ pub fn settings(mut u: Ui, mut p: Pen, mut d: [u32], mut f: Prefs, first: bool) 
             0u32 => { value(mut p, mut d, match f.help { 0u32 => "OFF", 1u32 => "SOME", _ => "FULL" }, x, y, w) }
             1u32 => { value(mut p, mut d, onoff(f.abs), x, y, w) }
             2u32 => { value(mut p, mut d, onoff(f.tc), x, y, w) }
-            3u32 => { value(mut p, mut d, onoff(f.lean), x, y, w) }
+            3u32 => { value(mut p, mut d, onoff(f.stop), x, y, w) }
             4u32 => { value(mut p, mut d, if f.auto { "AUTOMATIC" } else { "BY HAND" }, x, y, w) }
             5u32 => { value(mut p, mut d, if f.wings { "AUTOMATIC" } else { "BY HAND" }, x, y, w) }
             6u32 => { value(mut p, mut d, onoff(f.line > 0u32), x, y, w) }

@@ -67,6 +67,8 @@ pub struct Race {
     /// The player's best lap as places on the road, ten a second.
     pub ghost: [vec4; 1800], pub ghost_n: u32, pub trail: [vec4; 1800], pub trail_n: u32,
     pub launch: f32, seed: Rng,
+    /// The player's car drives itself.
+    pub robot: bool,
     /// When each racer passed the last readings along the road.
     times: [[f32; 128]; 20],
 }
@@ -114,7 +116,8 @@ pub fn open(mut r: Race, t: Track, u: Rules) {
     r.ghost_n = 0u32
     r.launch = 0.0
     r.n = if u.mode == TIME_TRIAL { 1u32 } else { CARS }
-    r.pace = match u.level { 0u32 => 0.885, 1u32 => 0.925, 2u32 => 0.955, _ => 0.980 }
+    r.pace = match u.level { 0u32 => 0.860, 1u32 => 0.915, 2u32 => 0.950, _ => 0.980 }
+    let push = match u.level { 0u32 => 0.80, 1u32 => 0.90, 2u32 => 0.97, _ => 1.0 }
     if u.mode == PARADE { r.pace = 0.955 }
     let mine = u.team * 2u32
     r.me = if u.mode == PARADE { 99u32 } else { 0u32 }
@@ -139,7 +142,7 @@ pub fn open(mut r: Race, t: Track, u: Rules) {
         a.place = q
         a.start = q
         let tm = team(a.team)
-        a.car.spec = Spec { power: tm.power, wings: tm.wings, drag: tm.drag, grip: tm.grip }
+        a.car.spec = Spec { power: tm.power * (if best == mine && u.mode != PARADE { 1.0 } else { push }), wings: tm.wings, drag: tm.drag, grip: tm.grip }
         a.car.rubber = if u.wet > 0.6 { 3u32 } else if u.mode == TIME_TRIAL { 0u32 } else { 1u32 }
         let sk = driver_skill(best)
         a.pilot.skill = r.pace * (0.974 + 0.026 * sk.x)
@@ -304,13 +307,13 @@ pub fn tick(mut r: Race, t: Track, d: Drive, dt: f32) {
     let gone = steps.to_f32() * DT
     r.time += gone
     wakes(mut r, t, dt)
-    for i in 0u32..r.n { if i != r.me || r.r[i].done { think(mut r, t, i, gone) } }
+    for i in 0u32..r.n { if i != r.me || r.r[i].done || r.robot { think(mut r, t, i, gone) } }
     let mut hands = [hands_off(); 20]
     for k in 0u32..steps {
         for i in 0u32..r.n {
             if (r.ticks + i) % 4u32 == 0u32 || k == 0u32 {
                 let over = r.r[i].done
-                if i == r.me && !over {
+                if i == r.me && !over && !r.robot {
                     hands[i] = d
                     hands[i].boost = d.boost && may_boost(r, i)
                 } else {
@@ -428,6 +431,8 @@ fn count(mut r: Race, t: Track, i: u32, dt: f32) {
             }
             if done {
                 a.done = true
+                a.car.help = 0.0
+                a.car.auto = true
                 a.total = r.time - late
                 a.place = r.done
                 r.done += 1u32
