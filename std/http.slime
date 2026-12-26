@@ -2,6 +2,8 @@
 //! Note: cancel hooks use explicit `Reply.on_cancel(take self)` because `@on_cancel`
 //! is not yet a registered attribute in `slime-hir`.
 
+pub const STATUS_CONTINUE: u16 = 100u16
+pub const STATUS_SWITCHING_PROTOCOLS: u16 = 101u16
 pub const STATUS_OK: u16 = 200u16
 pub const STATUS_CREATED: u16 = 201u16
 pub const STATUS_NO_CONTENT: u16 = 204u16
@@ -9,10 +11,38 @@ pub const STATUS_BAD_REQUEST: u16 = 400u16
 pub const STATUS_UNAUTHORIZED: u16 = 401u16
 pub const STATUS_FORBIDDEN: u16 = 403u16
 pub const STATUS_NOT_FOUND: u16 = 404u16
+pub const STATUS_REQUEST_TIMEOUT: u16 = 408u16
 pub const STATUS_CONFLICT: u16 = 409u16
 pub const STATUS_PAYLOAD_TOO_LARGE: u16 = 413u16
+pub const STATUS_TOO_MANY_REQUESTS: u16 = 429u16
+pub const STATUS_CLIENT_CLOSED: u16 = 499u16
 pub const STATUS_INTERNAL_ERROR: u16 = 500u16
 pub const STATUS_SERVICE_UNAVAILABLE: u16 = 503u16
+pub const STATUS_GATEWAY_TIMEOUT: u16 = 504u16
+
+/// Generic bounded HTTP/1.1 limits for the v1 runtime boundary.
+@copy
+pub struct HttpLimits {
+    pub max_headers: usize,
+    pub max_header_bytes: usize,
+    pub max_body_bytes: usize,
+    pub deadline_ns: u64,
+}
+
+/// Versioned HTTP/1.1 ABI error categories matching `slime_http_v1.h`.
+@copy
+pub enum HttpV1Error {
+    Incomplete,
+    Malformed,
+    HeaderLimit,
+    BodyLimit,
+    DeadlineExceeded,
+    BufferSmall,
+    InvalidArg,
+    StaleHandle,
+    Protocol,
+    InvalidUtf8,
+}
 
 @copy
 pub enum Method {

@@ -23,6 +23,12 @@ typedef enum {
     SLIME_IO_ERR_INVALID_INPUT = 9,
     SLIME_IO_ERR_NOT_SUPPORTED = 10,
     SLIME_IO_ERR_TIMED_OUT = 11,
+    SLIME_IO_ERR_CANCELLED = 12,
+    SLIME_IO_ERR_EOF = 13,
+    SLIME_IO_ERR_LIMIT_EXCEEDED = 14,
+    SLIME_IO_ERR_CLOSED = 15,
+    SLIME_IO_ERR_STALE_HANDLE = 16,
+    SLIME_IO_ERR_PATH_ESCAPE = 17,
     SLIME_IO_ERR_OTHER = 255
 } slime_io_err_t;
 
@@ -34,8 +40,69 @@ typedef enum {
     SLIME_CAP_RANDOM = 5,
     SLIME_CAP_ENV = 6,
     SLIME_CAP_ARGS = 7,
-    SLIME_CAP_PROCESS = 8
+    SLIME_CAP_PROCESS = 8,
+    SLIME_CAP_DB = 9,
+    SLIME_CAP_CHAN = 10,
+    SLIME_CAP_TASK = 11,
+    SLIME_CAP_HTTP = 12,
+    SLIME_CAP_TLS = 13
 } slime_cap_kind_t;
+
+/* Canonical v0.0.7 trace op IDs matching contracts/v007_ops.toml. */
+#define SLIME_OP_CLOCK_DELTA_SECS        1u
+#define SLIME_OP_CLOCK_NOW_NS            2u
+#define SLIME_OP_CLOCK_UNIX_MS           3u
+#define SLIME_OP_CLOCK_SLEEP_UNTIL_NS    4u
+#define SLIME_OP_CLOCK_POLL_READY_TIMERS 5u
+#define SLIME_OP_CLOCK_DEADLINE_AFTER_NS 6u
+#define SLIME_OP_CLOCK_IS_EXPIRED        7u
+
+#define SLIME_OP_FS_OPEN      101u
+#define SLIME_OP_FS_READ      102u
+#define SLIME_OP_FS_WRITE     103u
+#define SLIME_OP_FS_STAT      104u
+#define SLIME_OP_FS_SYNC      105u
+#define SLIME_OP_FS_RENAME    106u
+#define SLIME_OP_FS_CLOSE     107u
+#define SLIME_OP_FS_SYNC_DIR  108u
+#define SLIME_OP_FS_REMOVE    109u
+#define SLIME_OP_FS_MKDIR_ALL 110u
+#define SLIME_OP_FS_READ_DIR  111u
+
+#define SLIME_OP_NET_TCP_LISTEN     201u
+#define SLIME_OP_NET_LOCAL_ADDR     202u
+#define SLIME_OP_NET_ACCEPT         203u
+#define SLIME_OP_NET_TCP_CONNECT    204u
+#define SLIME_OP_NET_READ           205u
+#define SLIME_OP_NET_WRITE          206u
+#define SLIME_OP_NET_POLL_READY     207u
+#define SLIME_OP_NET_SHUTDOWN_WRITE 208u
+#define SLIME_OP_NET_TCP_CLOSE      209u
+#define SLIME_OP_NET_LISTENER_CLOSE 210u
+
+/* Canonical ReadyFlags matching contracts/v007_ops.toml. */
+#define SLIME_READY_READ  1u
+#define SLIME_READY_WRITE 2u
+#define SLIME_READY_ERROR 4u
+#define SLIME_READY_HUP   8u
+#define SLIME_READY_TIMER 16u
+
+/* OpenMode bitflags for slime_io_v1_fs_open. */
+#define SLIME_FS_OPEN_READ     (1u << 0)
+#define SLIME_FS_OPEN_WRITE    (1u << 1)
+#define SLIME_FS_OPEN_CREATE   (1u << 2)
+#define SLIME_FS_OPEN_TRUNCATE (1u << 3)
+#define SLIME_FS_OPEN_APPEND   (1u << 4)
+
+/* Generational logical handle helpers: u64((gen << 32) | slot), slot>=1, gen>=1. */
+static inline uint64_t slime_handle_pack(uint32_t slot, uint32_t gen) {
+    return ((uint64_t)gen << 32) | (uint64_t)slot;
+}
+static inline uint32_t slime_handle_slot(uint64_t h) { return (uint32_t)(h & 0xffffffffu); }
+static inline uint32_t slime_handle_gen(uint64_t h) { return (uint32_t)(h >> 32); }
+static inline int slime_handle_valid(uint64_t h) {
+    return slime_handle_slot(h) != 0u && slime_handle_gen(h) != 0u;
+}
 
 typedef struct {
     uint64_t path_hash;
@@ -131,7 +198,9 @@ const char *slime_io_os_reactor_name(const slime_io_t *io);
 
 /* Zero-syscall deterministic in-memory provider (Fs.Memory, Net.Loopback, Clock.Fixed, Random.Seeded). */
 slime_io_err_t slime_io_mem_init(slime_io_t *io, uint64_t rng_seed, uint64_t unix_epoch_ms);
+#ifndef SLIME_IO_NO_RECORD
 void slime_io_mem_set_sink(slime_io_t *io, slime_record_sink_fn sink, void *sink_ctx);
+#endif
 void slime_io_mem_fs_inject_fault(slime_io_t *io, const char *path, slime_io_err_t err);
 size_t slime_io_mem_fs_power_loss(slime_io_t *io);
 void slime_io_mem_clock_advance_ns(slime_io_t *io, uint64_t delta_ns);

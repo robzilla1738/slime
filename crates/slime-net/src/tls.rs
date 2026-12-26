@@ -403,3 +403,114 @@ fn encode_appdata_records(payload: &[u8]) -> Vec<u8> {
     }
     out
 }
+
+/// Cryptographic peer-verification failure categories returned by `runtime/slime-rt-tls`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlsVerifyError {
+    /// No explicit CA trust root or system trust store configured.
+    NoTrustRoots,
+    /// Certificate chain does not terminate at a trusted root CA.
+    UntrustedCa,
+    /// Certificate `notAfter` timestamp has passed.
+    Expired,
+    /// Certificate `notBefore` timestamp is in the future.
+    NotYetValid,
+    /// Peer hostname/IP did not match certificate SAN or CN.
+    HostnameMismatch,
+    /// Server private key does not match leaf certificate.
+    CertKeyMismatch,
+}
+
+/// Strict client trust-root configuration (verification cannot be disabled).
+///
+/// Cryptographic TLS 1.2/1.3 handshakes and X.509 chain validation execute in
+/// `runtime/slime-rt-tls/slime_tls.c` backed by OpenSSL; record framing alone
+/// never qualifies HTTPS.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TlsTrustConfig {
+    /// Optional explicit PEM CA bundle path.
+    pub ca_pem_path: Option<String>,
+    /// Whether system trust roots are loaded.
+    pub use_system_roots: bool,
+    /// Expected DNS hostname or IPv4/IPv6 literal verified against SAN/CN.
+    pub server_name: String,
+    /// Minimum accepted TLS version (`TLS_VERSION_1_2` or `TLS_VERSION_1_3`).
+    pub min_version: u16,
+}
+
+impl TlsTrustConfig {
+    /// Validates that explicit trust roots, SNI, and TLS >= 1.2 are all configured.
+    pub fn validate(&self) -> Result<(), TlsVerifyError> {
+        if self.ca_pem_path.as_deref().unwrap_or("").is_empty() && !self.use_system_roots {
+            return Err(TlsVerifyError::NoTrustRoots);
+        }
+        if self.server_name.trim().is_empty() {
+            return Err(TlsVerifyError::HostnameMismatch);
+        }
+        if !matches!(self.min_version, TLS_VERSION_1_2 | TLS_VERSION_1_3) {
+            return Err(TlsVerifyError::UntrustedCa);
+        }
+        Ok(())
+    }
+}
+
+/// Strict RFC 6125 DNS hostname / IP-literal matcher (exact or single-label leftmost wildcard).
+/// Rejects partial wildcards (`a*.example.com`), multi-wildcards (`*.*.example.com`),
+/// and empty names.
+pub fn verify_hostname(pattern: &str, host: &str) -> bool {
+    let pat = pattern.trim().to_ascii_lowercase();
+    let tgt = host.trim().to_ascii_lowercase();
+    if pat.is_empty() || tgt.is_empty() {
+        return false;
+    }
+    if tgt.parse::<std::net::IpAddr>().is_ok() {
+        return pat == tgt;
+    }
+    if let Some(rest) = pat.strip_prefix("*.") {
+        if rest.is_empty() || rest.contains('*') || !rest.contains('.') {
+            return false;
+        }
+        let Some(suffix) = tgt.strip_suffix(rest) else {
+            return false;
+        };
+        if let Some(label) = suffix.strip_suffix('.') {
+            return !label.is_empty() && !label.contains('.');
+        }
+        return false;
+    }
+    !pat.contains('*') && pat == tgt
+}
+
+/// Tracks atomic certificate-rotation epochs without restarting a listener.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TlsRotationEpoch {
+    epoch: u64,
+    active_serial_hex: String,
+}
+
+impl TlsRotationEpoch {
+    /// Creates an initial epoch with `serial_hex`.
+    pub fn new(serial_hex: impl Into<String>) -> Self {
+        Self {
+            epoch: 1,
+            active_serial_hex: serial_hex.into(),
+        }
+    }
+
+    /// Advances the active cert epoch after OpenSSL validates the new cert+key pair.
+    pub fn rotate(&mut self, next_serial_hex: impl Into<String>) -> u64 {
+        self.epoch = self.epoch.saturating_add(1);
+        self.active_serial_hex = next_serial_hex.into();
+        self.epoch
+    }
+
+    /// Active rotation epoch number.
+    pub const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Active certificate serial number in hex.
+    pub fn active_serial_hex(&self) -> &str {
+        &self.active_serial_hex
+    }
+}

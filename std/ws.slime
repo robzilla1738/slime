@@ -180,6 +180,43 @@ pub fn apply_mask(mut data: [u8], mask_key: [u8; 4], offset: usize) {
     }
 }
 
+/// RFC 6455 clean close handshake lifecycle states.
+@copy
+pub enum WsConnState {
+    Open,
+    ClosingSent,
+    ClosingReceived,
+    Closed,
+}
+
+/// Bounded outbound WebSocket byte budget enforcing backpressure.
+@copy
+pub struct WsFlowControl {
+    pub max_queued_bytes: usize,
+    pub queued_bytes: usize,
+}
+
+impl WsFlowControl {
+    @no_alloc
+    pub fn try_reserve(mut self, n: usize) -> bool {
+        if n > self.max_queued_bytes.saturating_sub(self.queued_bytes) {
+            return false
+        }
+        self.queued_bytes = self.queued_bytes + n
+        true
+    }
+
+    @no_alloc
+    pub fn release(mut self, n: usize) {
+        self.queued_bytes = self.queued_bytes.saturating_sub(n)
+    }
+
+    @no_alloc
+    pub fn is_full(self) -> bool {
+        self.queued_bytes >= self.max_queued_bytes
+    }
+}
+
 test "ws opcode and close code validation" {
     let Some(op) = Opcode.from_wire(9u8) else { assert false; return }
     assert op.to_wire() == 9u8 && op.is_control()

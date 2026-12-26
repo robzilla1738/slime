@@ -4,8 +4,10 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::{
-    fnv1a64, ArgsCap, ClockCap, ConsoleCap, EnvCap, FsCap, FsMetaToken, IoError, IoErrorKind,
-    IoResult, ListenerId, NetCap, ProcessCap, ProcessOutput, SocketAddr, StreamId, TimerId, UdpId,
+    fnv1a64, validate_rooted_relative, ArgsCap, CancelToken, ClockCap, ConsoleCap, Deadline,
+    EnvCap, FileHandle, FileMeta, FsCap, FsGrant, FsHandleCap, FsMetaToken, HandleTable,
+    IoError, IoErrorKind, IoResult, ListenerHandle, ListenerId, NetCap, NetGrant, NetHandleCap,
+    OpenMode, ProcessCap, ProcessOutput, SocketAddr, StreamHandle, StreamId, TimerId, UdpId,
 };
 
 #[derive(Clone, Debug)]
@@ -15,41 +17,82 @@ struct MemFile {
     mtime_ns: u64,
 }
 
+#[derive(Clone, Debug)]
+struct OpenMemFile {
+    path: String,
+    mode: OpenMode,
+    cursor: usize,
+}
+
 /// Deterministic virtual filesystem distinguishing committed vs uncommitted (`unsynced`)
 /// state so `T17`/`T20` power-loss tests can drop or tear unsynced writes.
-#[derive(Clone, Debug)]
+///
+/// Also implements [`FsHandleCap`] with explicit [`FsGrant`] root containment,
+/// symlink-escape blocking, generation-counted [`FileHandle`]s, and fault injection.
+#[derive(Debug)]
 pub struct MemFs {
+    grant: FsGrant,
     committed_dirs: BTreeSet<String>,
     pending_dirs: BTreeSet<String>,
     committed_files: BTreeMap<String, MemFile>,
     pending_files: BTreeMap<String, MemFile>,
     pending_removed: BTreeSet<String>,
+    symlinks: BTreeMap<String, String>,
     faults: BTreeMap<String, IoErrorKind>,
+    handles: HandleTable<OpenMemFile>,
     next_inode: u64,
     clock_ns: u64,
 }
 
 impl Default for MemFs {
+    /// Denies all ambient filesystem access by default.
     fn default() -> Self {
-        Self::new()
+        Self::denied()
     }
 }
 
 impl MemFs {
-    /// Creates an empty virtual filesystem rooted at `"/"`.
+    /// Creates an empty virtual filesystem rooted at `"/"` with a read-write root grant.
     pub fn new() -> Self {
+        Self::with_grant(FsGrant::rooted_rw("/"))
+    }
+
+    /// Creates a virtual filesystem with ambient access denied by default.
+    pub fn denied() -> Self {
+        Self::with_grant(FsGrant::Denied)
+    }
+
+    /// Creates a virtual filesystem enforcing `grant`.
+    pub fn with_grant(grant: FsGrant) -> Self {
+        let max_handles = match &grant {
+            FsGrant::Denied => 1,
+            FsGrant::Rooted {
+                max_open_handles, ..
+            } => (*max_open_handles).max(1),
+        };
         let mut committed_dirs = BTreeSet::new();
         committed_dirs.insert("/".to_owned());
         Self {
+            grant,
             committed_dirs,
             pending_dirs: BTreeSet::new(),
             committed_files: BTreeMap::new(),
             pending_files: BTreeMap::new(),
             pending_removed: BTreeSet::new(),
+            symlinks: BTreeMap::new(),
             faults: BTreeMap::new(),
+            handles: HandleTable::new(max_handles),
             next_inode: 1,
             clock_ns: 1_000,
         }
+    }
+
+    /// Registers a virtual symlink (relative to root) so symlink-escape checks match OS.
+    pub fn create_symlink(&mut self, link: &str, target: &str) -> IoResult<()> {
+        let parts = validate_rooted_relative(link)?;
+        let norm = format!("/{}", parts.join("/"));
+        self.symlinks.insert(norm, target.to_owned());
+        Ok(())
     }
 
     /// Injects a one-shot fault (`NoSpace`, `Io`, etc.) for `path` (or `"*"` for any path).
@@ -94,6 +137,44 @@ impl MemFs {
         }
     }
 
+    fn resolve_rooted(&self, raw: &str, write: bool) -> IoResult<(String, usize)> {
+        let (readonly, max_file_bytes) = match &self.grant {
+            FsGrant::Denied => {
+                return Err(IoError::new(
+                    IoErrorKind::PermissionDenied,
+                    "Fs grant denied",
+                ));
+            }
+            FsGrant::Rooted {
+                readonly,
+                max_file_bytes,
+                ..
+            } => (*readonly, *max_file_bytes),
+        };
+        if write && readonly {
+            return Err(IoError::new(
+                IoErrorKind::PermissionDenied,
+                "Fs grant is read-only",
+            ));
+        }
+        let parts = validate_rooted_relative(raw)?;
+        let mut acc = String::new();
+        for seg in &parts {
+            acc.push('/');
+            acc.push_str(seg);
+            if let Some(target) = self.symlinks.get(&acc) {
+                return Err(IoError::new(
+                    IoErrorKind::PathEscape,
+                    format!("symlink rejected by rooted grant: {raw} -> {target}"),
+                ));
+            }
+        }
+        if acc.is_empty() {
+            acc.push('/');
+        }
+        Ok((acc, max_file_bytes))
+    }
+
     fn take_fault(&mut self, norm: &str) -> IoResult<()> {
         if let Some(kind) = self.faults.remove(norm) {
             return Err(IoError::new(kind, format!("injected fault on {norm}")));
@@ -121,6 +202,263 @@ impl MemFs {
     fn dir_exists(&self, norm: &str) -> bool {
         !self.pending_removed.contains(norm)
             && (self.pending_dirs.contains(norm) || self.committed_dirs.contains(norm))
+    }
+
+    fn meta_for(&self, norm: &str) -> IoResult<FileMeta> {
+        if let Some(f) = self.lookup_file(norm) {
+            return Ok(FileMeta {
+                token: FsMetaToken {
+                    path_hash: fnv1a64(norm.as_bytes()),
+                    dev_inode: f.inode,
+                    size: f.data.len() as u64,
+                    mtime_ns: f.mtime_ns,
+                },
+                is_dir: false,
+                is_symlink: false,
+            });
+        }
+        if self.dir_exists(norm) {
+            return Ok(FileMeta {
+                token: FsMetaToken {
+                    path_hash: fnv1a64(norm.as_bytes()),
+                    dev_inode: 0,
+                    size: 0,
+                    mtime_ns: self.clock_ns,
+                },
+                is_dir: true,
+                is_symlink: false,
+            });
+        }
+        Err(IoError::new(
+            IoErrorKind::NotFound,
+            format!("missing path {norm}"),
+        ))
+    }
+}
+
+impl FsHandleCap for MemFs {
+    fn open_file(&mut self, path: &str, mode: OpenMode) -> IoResult<FileHandle> {
+        if !mode.read && !mode.write && !mode.append {
+            return Err(IoError::new(
+                IoErrorKind::InvalidInput,
+                "open mode must enable read, write, or append",
+            ));
+        }
+        let need_write = mode.write || mode.create || mode.truncate || mode.append;
+        let (norm, _) = self.resolve_rooted(path, need_write)?;
+        self.take_fault(&norm)?;
+        if let Some(parent) = parent_dir(&norm) {
+            if !self.dir_exists(&parent) {
+                return Err(IoError::new(
+                    IoErrorKind::NotFound,
+                    format!("missing parent dir {parent}"),
+                ));
+            }
+        }
+        let exists = self.lookup_file(&norm).is_some();
+        if !exists {
+            if !mode.create {
+                return Err(IoError::new(
+                    IoErrorKind::NotFound,
+                    format!("missing file {norm}"),
+                ));
+            }
+            let inode = self.next_inode;
+            self.next_inode += 1;
+            let mtime_ns = self.tick();
+            self.pending_removed.remove(&norm);
+            self.pending_files.insert(
+                norm.clone(),
+                MemFile {
+                    data: Vec::new(),
+                    inode,
+                    mtime_ns,
+                },
+            );
+        } else if mode.truncate {
+            let inode = self.lookup_file(&norm).map(|f| f.inode).unwrap_or(0);
+            let mtime_ns = self.tick();
+            self.pending_files.insert(
+                norm.clone(),
+                MemFile {
+                    data: Vec::new(),
+                    inode,
+                    mtime_ns,
+                },
+            );
+        }
+        let cursor = if mode.append {
+            self.lookup_file(&norm).map(|f| f.data.len()).unwrap_or(0)
+        } else {
+            0
+        };
+        let id = self.handles.insert(OpenMemFile {
+            path: norm,
+            mode,
+            cursor,
+        })?;
+        Ok(FileHandle(id))
+    }
+
+    fn read_file(&mut self, handle: FileHandle, buf: &mut [u8]) -> IoResult<usize> {
+        let (path, cursor, allow_read) = {
+            let h = self.handles.get(handle.0)?;
+            (h.path.clone(), h.cursor, h.mode.read)
+        };
+        if !allow_read {
+            return Err(IoError::new(
+                IoErrorKind::PermissionDenied,
+                "file not opened for reading",
+            ));
+        }
+        self.take_fault(&path)?;
+        let f = self
+            .lookup_file(&path)
+            .ok_or_else(|| IoError::new(IoErrorKind::NotFound, format!("missing file {path}")))?;
+        if cursor >= f.data.len() || buf.is_empty() {
+            return Ok(0);
+        }
+        let n = buf.len().min(f.data.len() - cursor);
+        buf[..n].copy_from_slice(&f.data[cursor..cursor + n]);
+        self.handles.get_mut(handle.0)?.cursor = cursor + n;
+        Ok(n)
+    }
+
+    fn write_file(&mut self, handle: FileHandle, data: &[u8]) -> IoResult<usize> {
+        let (path, cursor, allow_write, append) = {
+            let h = self.handles.get(handle.0)?;
+            (
+                h.path.clone(),
+                h.cursor,
+                h.mode.write || h.mode.append,
+                h.mode.append,
+            )
+        };
+        if !allow_write {
+            return Err(IoError::new(
+                IoErrorKind::PermissionDenied,
+                "file not opened for writing",
+            ));
+        }
+        let max_bytes = match &self.grant {
+            FsGrant::Rooted { max_file_bytes, .. } => *max_file_bytes,
+            FsGrant::Denied => {
+                return Err(IoError::new(
+                    IoErrorKind::PermissionDenied,
+                    "Fs grant denied",
+                ));
+            }
+        };
+        self.take_fault(&path)?;
+        let mut buf = self
+            .lookup_file(&path)
+            .map(|f| f.data.clone())
+            .ok_or_else(|| IoError::new(IoErrorKind::NotFound, format!("missing file {path}")))?;
+        let pos = if append { buf.len() } else { cursor };
+        let end = pos.checked_add(data.len()).ok_or_else(|| {
+            IoError::new(IoErrorKind::NoSpace, "file write length overflow")
+        })?;
+        if max_bytes > 0 && end > max_bytes {
+            return Err(IoError::new(
+                IoErrorKind::NoSpace,
+                format!("write exceeds grant max_file_bytes ({max_bytes})"),
+            ));
+        }
+        if buf.len() < end {
+            buf.resize(end, 0);
+        }
+        buf[pos..end].copy_from_slice(data);
+        let inode = self.lookup_file(&path).map(|f| f.inode).unwrap_or(0);
+        let mtime_ns = self.tick();
+        self.pending_removed.remove(&path);
+        self.pending_files.insert(
+            path,
+            MemFile {
+                data: buf,
+                inode,
+                mtime_ns,
+            },
+        );
+        self.handles.get_mut(handle.0)?.cursor = end;
+        Ok(data.len())
+    }
+
+    fn file_meta(&mut self, handle: FileHandle) -> IoResult<FileMeta> {
+        let path = self.handles.get(handle.0)?.path.clone();
+        self.meta_for(&path)
+    }
+
+    fn sync_file(&mut self, handle: FileHandle) -> IoResult<()> {
+        let path = self.handles.get(handle.0)?.path.clone();
+        self.sync(&path)
+    }
+
+    fn close_file(&mut self, handle: FileHandle) -> IoResult<()> {
+        let entry = self.handles.remove(handle.0)?;
+        self.take_fault(&format!("close:{}", entry.path))?;
+        Ok(())
+    }
+
+    fn stat_path(&mut self, path: &str) -> IoResult<FileMeta> {
+        let (norm, _) = self.resolve_rooted(path, false)?;
+        self.take_fault(&norm)?;
+        self.meta_for(&norm)
+    }
+
+    fn rename_rooted(&mut self, from: &str, to: &str) -> IoResult<()> {
+        let (nf, _) = self.resolve_rooted(from, true)?;
+        let (nt, _) = self.resolve_rooted(to, true)?;
+        self.rename(&nf, &nt)
+    }
+
+    fn sync_dir(&mut self, path: &str) -> IoResult<()> {
+        let (norm, _) = self.resolve_rooted(path, false)?;
+        self.take_fault(&norm)?;
+        if !self.dir_exists(&norm) {
+            return Err(IoError::new(
+                IoErrorKind::NotFound,
+                format!("missing dir {norm}"),
+            ));
+        }
+        if self.pending_dirs.remove(&norm) {
+            self.committed_dirs.insert(norm.clone());
+        }
+        let prefix = if norm == "/" {
+            "/".to_owned()
+        } else {
+            format!("{norm}/")
+        };
+        let removed: Vec<String> = self
+            .pending_removed
+            .iter()
+            .filter(|p| p.starts_with(&prefix) && !p[prefix.len()..].contains('/'))
+            .cloned()
+            .collect();
+        for p in removed {
+            self.pending_removed.remove(&p);
+            self.committed_files.remove(&p);
+            self.committed_dirs.remove(&p);
+        }
+        Ok(())
+    }
+
+    fn remove_rooted(&mut self, path: &str) -> IoResult<()> {
+        let (norm, _) = self.resolve_rooted(path, true)?;
+        self.remove(&norm)
+    }
+
+    fn mkdir_all_rooted(&mut self, path: &str) -> IoResult<()> {
+        let (norm, _) = self.resolve_rooted(path, true)?;
+        self.mkdir_all(&norm)
+    }
+
+    fn read_dir_rooted(&mut self, path: &str) -> IoResult<Vec<String>> {
+        let (norm, _) = self.resolve_rooted(path, false)?;
+        self.read_dir(&norm)
+    }
+
+    fn live_file_handles(&self) -> usize {
+        self.handles.live_count()
     }
 }
 
@@ -369,7 +707,9 @@ struct LoopbackStream {
     local: SocketAddr,
     peer: Option<StreamId>,
     rx: VecDeque<u8>,
-    closed: bool,
+    peer_eof: bool,
+    write_closed: bool,
+    rst: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -385,9 +725,10 @@ struct LoopbackUdp {
 }
 
 /// Deterministic zero-syscall multi-endpoint TCP/UDP/DNS loopback switch
-/// with partition and packet-drop fault hooks for `T17`.
-#[derive(Clone, Debug, Default)]
+/// with partition, packet-drop, backpressure, half-close, RST, and grant hooks.
+#[derive(Debug)]
 pub struct LoopbackNet {
+    grant: NetGrant,
     listeners: BTreeMap<ListenerId, LoopbackListener>,
     listener_by_addr: BTreeMap<SocketAddr, ListenerId>,
     streams: BTreeMap<StreamId, LoopbackStream>,
@@ -395,22 +736,76 @@ pub struct LoopbackNet {
     udp_by_addr: BTreeMap<SocketAddr, UdpId>,
     dns: BTreeMap<String, Vec<[u8; 4]>>,
     partitions: BTreeSet<([u8; 4], [u8; 4])>,
+    listener_handles: HandleTable<ListenerId>,
+    stream_handles: HandleTable<StreamId>,
+    rx_cap: usize,
     drop_next_udp_count: usize,
     next_id: u64,
     next_ephemeral_port: u16,
 }
 
+impl Default for LoopbackNet {
+    /// Denies all ambient network access by default.
+    fn default() -> Self {
+        Self::denied()
+    }
+}
+
 impl LoopbackNet {
-    /// Creates an empty loopback switch with `"localhost"` mapped to `127.0.0.1`.
+    /// Creates an empty loopback switch with `"localhost"` mapped to `127.0.0.1`
+    /// and a default loopback grant of `256` concurrent streams (with DNS enabled
+    /// for v0.0.6 compatibility; use [`Self::default`] or [`Self::denied`] for
+    /// deny-by-default sandboxing).
     pub fn new() -> Self {
+        Self::with_grant(NetGrant::loopback_with_dns(256))
+    }
+
+    /// Creates a loopback switch denying all network operations by default.
+    pub fn denied() -> Self {
+        Self::with_grant(NetGrant::denied())
+    }
+
+    /// Creates a loopback switch enforcing `grant`.
+    pub fn with_grant(grant: NetGrant) -> Self {
+        let max_conns = grant.max_connections.max(1);
         let mut dns = BTreeMap::new();
         dns.insert("localhost".to_owned(), vec![[127, 0, 0, 1]]);
         Self {
+            grant,
+            listeners: BTreeMap::new(),
+            listener_by_addr: BTreeMap::new(),
+            streams: BTreeMap::new(),
+            udp_sockets: BTreeMap::new(),
+            udp_by_addr: BTreeMap::new(),
             dns,
+            partitions: BTreeSet::new(),
+            listener_handles: HandleTable::new(max_conns),
+            stream_handles: HandleTable::new(max_conns),
+            rx_cap: 64 * 1024,
+            drop_next_udp_count: 0,
             next_id: 1,
             next_ephemeral_port: 49_152,
-            ..Self::default()
         }
+    }
+
+    /// Sets per-stream receive buffer capacity to test backpressure and short writes.
+    pub fn set_rx_cap(&mut self, cap: usize) {
+        self.rx_cap = cap.max(1);
+    }
+
+    /// Abruptly resets `stream`, forcing `ConnectionReset` (TCP RST) on the peer.
+    pub fn reset_stream(&mut self, stream: StreamHandle) -> IoResult<()> {
+        let sid = self.stream_handles.remove(stream.0)?;
+        if let Some(s) = self.streams.remove(&sid) {
+            if let Some(pid) = s.peer {
+                if let Some(p) = self.streams.get_mut(&pid) {
+                    p.rst = true;
+                    p.peer_eof = true;
+                    p.peer = None;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Adds a deterministic DNS record.
@@ -455,6 +850,17 @@ impl LoopbackNet {
 
     fn is_partitioned(&self, a: [u8; 4], b: [u8; 4]) -> bool {
         self.partitions.contains(&(a, b))
+    }
+
+    fn close_raw_stream(&mut self, stream: StreamId) {
+        if let Some(s) = self.streams.remove(&stream) {
+            if let Some(pid) = s.peer {
+                if let Some(p) = self.streams.get_mut(&pid) {
+                    p.peer_eof = true;
+                    p.peer = None;
+                }
+            }
+        }
     }
 }
 
@@ -516,7 +922,9 @@ impl NetCap for LoopbackNet {
                 local: client_addr,
                 peer: Some(sid),
                 rx: VecDeque::new(),
-                closed: false,
+                peer_eof: false,
+                write_closed: false,
+                rst: false,
             },
         );
         self.streams.insert(
@@ -525,7 +933,9 @@ impl NetCap for LoopbackNet {
                 local: addr,
                 peer: Some(cid),
                 rx: VecDeque::new(),
-                closed: false,
+                peer_eof: false,
+                write_closed: false,
+                rst: false,
             },
         );
         if let Some(l) = self.listeners.get_mut(&lid) {
@@ -539,8 +949,14 @@ impl NetCap for LoopbackNet {
             .streams
             .get_mut(&stream)
             .ok_or_else(|| IoError::new(IoErrorKind::NotFound, "unknown stream"))?;
+        if s.rst {
+            return Err(IoError::new(
+                IoErrorKind::ConnectionReset,
+                "connection reset by peer",
+            ));
+        }
         if s.rx.is_empty() {
-            if s.closed {
+            if s.peer_eof {
                 return Ok(0);
             }
             return Err(IoError::new(IoErrorKind::WouldBlock, "no data ready"));
@@ -560,8 +976,14 @@ impl NetCap for LoopbackNet {
                 .streams
                 .get(&stream)
                 .ok_or_else(|| IoError::new(IoErrorKind::NotFound, "unknown stream"))?;
-            if s.closed {
-                return Err(IoError::new(IoErrorKind::ConnectionReset, "stream closed"));
+            if s.rst {
+                return Err(IoError::new(
+                    IoErrorKind::ConnectionReset,
+                    "connection reset by peer",
+                ));
+            }
+            if s.write_closed {
+                return Err(IoError::new(IoErrorKind::Closed, "write half closed"));
             }
             (s.local, s.peer)
         };
@@ -580,23 +1002,31 @@ impl NetCap for LoopbackNet {
                 "network partitioned",
             ));
         }
+        let rx_cap = self.rx_cap;
         let peer = self
             .streams
             .get_mut(&pid)
             .ok_or_else(|| IoError::new(IoErrorKind::ConnectionReset, "peer gone"))?;
-        peer.rx.extend(buf.iter().copied());
-        Ok(buf.len())
+        if peer.rst {
+            return Err(IoError::new(
+                IoErrorKind::ConnectionReset,
+                "peer reset connection",
+            ));
+        }
+        let avail = rx_cap.saturating_sub(peer.rx.len());
+        if avail == 0 {
+            return Err(IoError::new(
+                IoErrorKind::WouldBlock,
+                "peer receive buffer full (backpressure)",
+            ));
+        }
+        let n = buf.len().min(avail);
+        peer.rx.extend(buf[..n].iter().copied());
+        Ok(n)
     }
 
     fn tcp_close(&mut self, stream: StreamId) {
-        if let Some(s) = self.streams.remove(&stream) {
-            if let Some(pid) = s.peer {
-                if let Some(p) = self.streams.get_mut(&pid) {
-                    p.closed = true;
-                    p.peer = None;
-                }
-            }
-        }
+        self.close_raw_stream(stream);
     }
 
     fn listener_close(&mut self, listener: ListenerId) {
@@ -681,6 +1111,153 @@ impl NetCap for LoopbackNet {
     }
 }
 
+impl NetHandleCap for LoopbackNet {
+    fn bind_tcp(&mut self, addr: SocketAddr) -> IoResult<ListenerHandle> {
+        self.grant.check_bind(addr)?;
+        let lid = self.tcp_listen(addr)?;
+        match self.listener_handles.insert(lid) {
+            Ok(id) => Ok(ListenerHandle(id)),
+            Err(e) => {
+                self.listener_close(lid);
+                Err(e)
+            }
+        }
+    }
+
+    fn listener_local_addr(&self, listener: ListenerHandle) -> IoResult<SocketAddr> {
+        let lid = *self.listener_handles.get(listener.0)?;
+        self.tcp_local_addr(lid)
+    }
+
+    fn accept_tcp(&mut self, listener: ListenerHandle) -> IoResult<(StreamHandle, SocketAddr)> {
+        if self.stream_handles.live_count() >= self.grant.max_connections {
+            return Err(IoError::new(
+                IoErrorKind::LimitExceeded,
+                format!("connection limit {} reached", self.grant.max_connections),
+            ));
+        }
+        let lid = *self.listener_handles.get(listener.0)?;
+        let (sid, peer) = self.tcp_accept(lid)?;
+        match self.stream_handles.insert(sid) {
+            Ok(id) => Ok((StreamHandle(id), peer)),
+            Err(e) => {
+                self.close_raw_stream(sid);
+                Err(e)
+            }
+        }
+    }
+
+    fn connect_tcp(&mut self, addr: SocketAddr) -> IoResult<StreamHandle> {
+        self.grant.check_connect(addr)?;
+        if self.stream_handles.live_count() >= self.grant.max_connections {
+            return Err(IoError::new(
+                IoErrorKind::LimitExceeded,
+                format!("connection limit {} reached", self.grant.max_connections),
+            ));
+        }
+        let sid = self.tcp_connect(addr)?;
+        match self.stream_handles.insert(sid) {
+            Ok(id) => Ok(StreamHandle(id)),
+            Err(e) => {
+                self.close_raw_stream(sid);
+                Err(e)
+            }
+        }
+    }
+
+    fn read_stream(&mut self, stream: StreamHandle, buf: &mut [u8]) -> IoResult<usize> {
+        let sid = *self.stream_handles.get(stream.0)?;
+        self.tcp_read(sid, buf)
+    }
+
+    fn write_stream(&mut self, stream: StreamHandle, buf: &[u8]) -> IoResult<usize> {
+        let sid = *self.stream_handles.get(stream.0)?;
+        self.tcp_write(sid, buf)
+    }
+
+    fn poll_ready(
+        &mut self,
+        stream: StreamHandle,
+        interest: u32,
+        deadline: Deadline,
+        clock: &mut impl ClockCap,
+        cancel: &CancelToken,
+    ) -> IoResult<u32> {
+        cancel.check()?;
+        let sid = *self.stream_handles.get(stream.0)?;
+        let s = self
+            .streams
+            .get(&sid)
+            .ok_or_else(|| IoError::new(IoErrorKind::StaleHandle, "unknown stream"))?;
+        let mut flags = 0u32;
+        if s.rst && (interest & (crate::ready::ERROR | crate::ready::HUP | crate::ready::READ)) != 0
+        {
+            flags |= crate::ready::ERROR | crate::ready::HUP;
+        }
+        if (interest & crate::ready::READ) != 0 && !s.rx.is_empty() {
+            flags |= crate::ready::READ;
+        }
+        if (interest & (crate::ready::HUP | crate::ready::READ)) != 0 && s.rx.is_empty() && s.peer_eof
+        {
+            flags |= crate::ready::READ | crate::ready::HUP;
+        }
+        if (interest & crate::ready::WRITE) != 0 && !s.write_closed && !s.rst {
+            if let Some(pid) = s.peer {
+                if let Some(p) = self.streams.get(&pid) {
+                    if p.rx.len() < self.rx_cap {
+                        flags |= crate::ready::WRITE;
+                    }
+                }
+            }
+        }
+        if flags != 0 {
+            return Ok(flags);
+        }
+        deadline.check(clock)?;
+        Err(IoError::new(
+            IoErrorKind::WouldBlock,
+            "no readiness event pending",
+        ))
+    }
+
+    fn shutdown_write(&mut self, stream: StreamHandle) -> IoResult<()> {
+        let sid = *self.stream_handles.get(stream.0)?;
+        let peer_id = {
+            let s = self
+                .streams
+                .get_mut(&sid)
+                .ok_or_else(|| IoError::new(IoErrorKind::StaleHandle, "unknown stream"))?;
+            s.write_closed = true;
+            s.peer
+        };
+        if let Some(pid) = peer_id {
+            if let Some(p) = self.streams.get_mut(&pid) {
+                p.peer_eof = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn close_stream(&mut self, stream: StreamHandle) -> IoResult<()> {
+        let sid = self.stream_handles.remove(stream.0)?;
+        self.close_raw_stream(sid);
+        Ok(())
+    }
+
+    fn close_listener(&mut self, listener: ListenerHandle) -> IoResult<()> {
+        let lid = self.listener_handles.remove(listener.0)?;
+        self.listener_close(lid);
+        Ok(())
+    }
+
+    fn live_net_handles(&self) -> (usize, usize) {
+        (
+            self.listener_handles.live_count(),
+            self.stream_handles.live_count(),
+        )
+    }
+}
+
 /// Deterministic discrete-event virtual clock (`Clock.Fixed`).
 #[derive(Clone, Debug)]
 pub struct FixedClock {
@@ -703,6 +1280,12 @@ impl FixedClock {
             timers: BTreeMap::new(),
             next_timer: 1,
         }
+    }
+
+    /// Sets the wall-clock Unix epoch independently of monotonic `now_ns()`
+    /// (to prove NTP/wall-clock jumps cannot break monotonic deadlines).
+    pub fn set_wall_epoch_ms(&mut self, epoch_ms: u64) {
+        self.unix_epoch_ms = epoch_ms;
     }
 
     /// Advances virtual monotonic and Unix time by `ns` nanoseconds.
