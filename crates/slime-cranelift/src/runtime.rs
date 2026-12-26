@@ -9,6 +9,9 @@ use buffer::{Buffer, fetch_table_with_cols, insert_buffer_tree, is_buffer, rt_bu
 #[path = "columns.rs"]
 mod columns;
 use columns::HostColumns;
+#[path = "conc.rs"]
+mod conc;
+use conc::JitSyncState;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -79,6 +82,8 @@ pub struct JitHostState {
     next_fat_id: u64,
     /// Set whenever an `extern "c"` call carrying `MutPtr<T>` executes.
     pub boundary_tainted: bool,
+    /// Shared T12b concurrency primitives across scoped worker threads.
+    pub(crate) sync: Arc<JitSyncState>,
     /// Scoped active capability provider installed during host calls.
     pub caps_slot: ScopedCapsSlot,
     /// Optional shadow memory and active-epoch verifier (`--jit-verify`).
@@ -133,6 +138,7 @@ impl JitHostState {
             fat_cells: HashMap::new(),
             next_fat_id: 1,
             boundary_tainted: false,
+            sync: Arc::new(JitSyncState::new()),
             caps_slot: ScopedCapsSlot::default(),
             shadow: ShadowVerifier::new(verify_memory),
             alloc_count: 0,
@@ -704,6 +710,32 @@ impl JitHostState {
             ("slime_rt_fat_alloc", rt_fat_alloc as *const u8),
             ("slime_rt_fat_resolve", rt_fat_resolve as *const u8),
             ("slime_rt_fat_free", rt_fat_free as *const u8),
+            ("slime_rt_atomic_u64_new", conc::rt_atomic_u64_new as *const u8),
+            ("slime_rt_atomic_u64_load", conc::rt_atomic_u64_load as *const u8),
+            ("slime_rt_atomic_u64_store", conc::rt_atomic_u64_store as *const u8),
+            ("slime_rt_atomic_u64_fetch_add", conc::rt_atomic_u64_fetch_add as *const u8),
+            ("slime_rt_atomic_u64_cas", conc::rt_atomic_u64_cas as *const u8),
+            ("slime_rt_atomic_u64_drop", conc::rt_atomic_u64_drop as *const u8),
+            ("slime_rt_atomic_bool_new", conc::rt_atomic_bool_new as *const u8),
+            ("slime_rt_atomic_bool_load", conc::rt_atomic_bool_load as *const u8),
+            ("slime_rt_atomic_bool_store", conc::rt_atomic_bool_store as *const u8),
+            ("slime_rt_atomic_bool_swap", conc::rt_atomic_bool_swap as *const u8),
+            ("slime_rt_atomic_bool_drop", conc::rt_atomic_bool_drop as *const u8),
+            ("slime_rt_chan_new", conc::rt_chan_new as *const u8),
+            ("slime_rt_chan_send", conc::rt_chan_send as *const u8),
+            ("slime_rt_chan_recv", conc::rt_chan_recv as *const u8),
+            ("slime_rt_chan_try_recv", conc::rt_chan_try_recv as *const u8),
+            ("slime_rt_chan_close", conc::rt_chan_close as *const u8),
+            ("slime_rt_chan_drop", conc::rt_chan_drop as *const u8),
+            ("slime_rt_lock_new", conc::rt_lock_new as *const u8),
+            ("slime_rt_lock_acquire", conc::rt_lock_acquire as *const u8),
+            ("slime_rt_lock_release", conc::rt_lock_release as *const u8),
+            ("slime_rt_lock_with", conc::rt_lock_with as *const u8),
+            ("slime_rt_lock_drop", conc::rt_lock_drop as *const u8),
+            ("slime_rt_task_scope_new", conc::rt_task_scope_new as *const u8),
+            ("slime_rt_task_spawn", conc::rt_task_spawn as *const u8),
+            ("slime_rt_task_scope_join", conc::rt_task_scope_join as *const u8),
+            ("slime_rt_par_for_reduce", conc::rt_par_for_reduce as *const u8),
         ]
     }
 

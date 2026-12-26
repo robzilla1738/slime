@@ -448,6 +448,99 @@ impl<T: Send + 'static> Chan<T> {
         Ok(Some(item))
     }
 
+    /// Attempt a non-blocking, non-enqueueing send.
+    ///
+    /// Unlike [`Self::poll_send`], returns `Ok(false)` immediately when full without
+    /// inserting into `send_waiters` or the deadlock wait-graph (preventing ghost sends
+    /// and waiter growth when polled without a registered cooperative task).
+    pub fn try_send(self: &Arc<Self>, value: T) -> Result<bool, TaskError> {
+        let wake_recv;
+        let seq;
+        {
+            let mut st = self.lock_state();
+            if st.closed {
+                return Err(TaskError::ChannelClosed);
+            }
+            if st.buf.len() >= st.cap {
+                return Ok(false);
+            }
+            st.buf.push_back(value);
+            st.seq = st.seq.saturating_add(1);
+            seq = st.seq;
+            wake_recv = st.recv_waiters.pop_front();
+            if let (Some(wg), Some(target)) = (&self.wait_graph, wake_recv) {
+                wg.clear_waiting(target);
+            }
+        }
+        if let Some(h) = &self.hook {
+            h(RuntimeEvent::ChanSend {
+                sync_id: self.id.0,
+                task_id: TaskId(0),
+                seq,
+            });
+        }
+        if let (Some(target), Some(w)) = (wake_recv, &self.wake) {
+            w(target);
+        }
+        Ok(true)
+    }
+
+    /// Attempt a non-blocking, non-enqueueing receive.
+    ///
+    /// Unlike [`Self::poll_recv`], returns `Ok(None)` immediately when empty and open
+    /// without inserting into `recv_waiters` or the deadlock wait-graph.
+    pub fn try_recv(self: &Arc<Self>) -> Result<Option<T>, TaskError> {
+        let item: T;
+        let seq: u64;
+        let mut sender_event = None;
+        {
+            let mut st = self.lock_state();
+            if let Some(v) = st.buf.pop_front() {
+                item = v;
+                st.seq = st.seq.saturating_add(1);
+                seq = st.seq;
+                if let Some((sid, sval)) = st.send_waiters.pop_front() {
+                    st.buf.push_back(sval);
+                    st.seq = st.seq.saturating_add(1);
+                    let sseq = st.seq;
+                    st.send_results.insert(sid, Ok(()));
+                    sender_event = Some((sid, sseq));
+                }
+                if let (Some(wg), Some((sid, _))) = (&self.wait_graph, sender_event) {
+                    wg.clear_waiting(sid);
+                }
+            } else if st.closed {
+                return Err(TaskError::ChannelClosed);
+            } else {
+                return Ok(None);
+            }
+        }
+        if let Some(h) = &self.hook {
+            h(RuntimeEvent::ChanRecv {
+                sync_id: self.id.0,
+                task_id: TaskId(0),
+                seq,
+            });
+            if let Some((sid, sseq)) = sender_event {
+                h(RuntimeEvent::ChanSend {
+                    sync_id: self.id.0,
+                    task_id: sid,
+                    seq: sseq,
+                });
+            }
+        }
+        if let (Some((sid, _)), Some(w)) = (sender_event, &self.wake) {
+            w(sid);
+        }
+        Ok(Some(item))
+    }
+
+    /// Return `(send_waiters, recv_waiters)` counts currently parked on this channel.
+    pub fn waiter_counts(&self) -> (usize, usize) {
+        let st = self.lock_state();
+        (st.send_waiters.len(), st.recv_waiters.len())
+    }
+
     /// Remove a cancelled or finished task from channel wait queues.
     fn remove_waiter(&self, task_id: TaskId) {
         let mut st = self.lock_state();

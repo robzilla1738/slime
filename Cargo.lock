@@ -575,6 +575,7 @@ dependencies = [
  "libc",
  "slime-math",
  "slime-mir",
+ "slime-tasks",
  "slime-vm",
 ]
 

@@ -301,7 +301,22 @@ pub fn check_gpu(module: &Module) -> Result<GpuReport, Vec<MirDiagnostic>> {
                     }
                 }
                 if let Terminator::Call { callee, span, .. } = &block.terminator {
-                    if !matches!(callee, Operand::FuncRef(_)) {
+                    if let Operand::FuncRef(fid) = callee {
+                        if module
+                            .functions
+                            .get(fid.index())
+                            .is_some_and(|tf| tf.intrinsic.is_some() || tf.extern_c.is_some())
+                        {
+                            diags.push(
+                                MirDiagnostic::error(
+                                    "E_GPU_ILLEGAL_OP",
+                                    "@gpu code cannot call host runtime intrinsics or extern \"c\" functions",
+                                    *span,
+                                )
+                                .with_func(&f.name),
+                            );
+                        }
+                    } else {
                         diags.push(
                             MirDiagnostic::error(
                                 "E_GPU_ILLEGAL_OP",

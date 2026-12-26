@@ -1,0 +1,650 @@
+//! Safe-Rust T12b concurrency runtime backing `AtomicU64`, `AtomicBool`, bounded MPMC
+//! `Chan<T>`, fair ticket `Lock<T>`, structured `TaskScope` (`slime-tasks`), and
+//! deterministic binary chunk-tree `ParForReduce` (`slime-tasks::par_for_reduce`).
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use slime_mir::{FuncId, Module, TrapCode};
+use slime_tasks::{par_for_reduce, Chan, Lock, ScheduleMode, TaskId, TaskPool, TaskPoll};
+
+use crate::trampoline::{
+    call_dispatch_with_child, snapshot_dispatch_header, with_bytes, with_bytes_mut, with_host_mut,
+    write_raw_u32, write_raw_u64, write_raw_u8, JitContext,
+};
+
+use super::JitHostState;
+
+type ScopeItem = (FuncId, Option<FuncId>, u64);
+
+/// Shared synchronization table across scoped worker threads spawned inside a `LiveSession`.
+pub(crate) struct JitSyncState {
+    next_id: AtomicU64,
+    next_tid: AtomicU64,
+    pool: Mutex<Option<Arc<TaskPool>>>,
+    atomic_u64s: Mutex<HashMap<u64, Arc<AtomicU64>>>,
+    atomic_bools: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+    chans: Mutex<HashMap<u64, Arc<Chan<Vec<u8>>>>>,
+    locks: Mutex<HashMap<u64, Arc<Lock<Vec<u8>>>>>,
+    lock_holders: Mutex<HashMap<u64, TaskId>>,
+    scopes: Mutex<HashMap<u64, Vec<ScopeItem>>>,
+}
+
+impl JitSyncState {
+    pub(crate) fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            next_tid: AtomicU64::new(100),
+            pool: Mutex::new(None),
+            atomic_u64s: Mutex::new(HashMap::new()),
+            atomic_bools: Mutex::new(HashMap::new()),
+            chans: Mutex::new(HashMap::new()),
+            locks: Mutex::new(HashMap::new()),
+            lock_holders: Mutex::new(HashMap::new()),
+            scopes: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn alloc_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn next_task_id(&self) -> TaskId {
+        TaskId(self.next_tid.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn pool(&self) -> Arc<TaskPool> {
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = guard.as_ref() {
+            return Arc::clone(p);
+        }
+        let p = Arc::new(TaskPool::new(ScheduleMode::WorkStealing { threads: 4 }, None));
+        *guard = Some(Arc::clone(&p));
+        p
+    }
+}
+
+fn spawn_child_host(module: Arc<Module>, sync: Arc<JitSyncState>) -> JitHostState {
+    let mut child = JitHostState::new_with_verify(module, false).unwrap_or_else(|_| unreachable!());
+    child.sync = sync;
+    child
+}
+
+pub(super) extern "C" fn rt_atomic_u64_new(ctx: *mut JitContext, init: u64, out: *mut u8) -> u32 {
+    with_host_mut(ctx, |host| {
+        let id = host.sync.alloc_id();
+        host.sync
+            .atomic_u64s
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, Arc::new(AtomicU64::new(init)));
+        host.alloc_count += 1;
+        if write_raw_u64(out, id) { 0 } else { TrapCode::Panic as u32 }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(super) extern "C" fn rt_atomic_u64_load(ctx: *mut JitContext, handle: u64, out: *mut u8) -> u32 {
+    with_host_mut(ctx, |host| {
+        let cell = host
+            .sync
+            .atomic_u64s
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&handle)
+            .cloned();
+        let Some(a) = cell else { return TrapCode::StaleHandle as u32 };
+        if write_raw_u64(out, a.load(Ordering::SeqCst)) { 0 } else { TrapCode::Panic as u32 }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(super) extern "C" fn rt_atomic_u64_store(ctx: *mut JitContext, handle: u64, val: u64) -> u32 {
+    with_host_mut(ctx, |host| {
+        let cell = host
+            .sync
+            .atomic_u64s
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&handle)
+            .cloned();
+        let Some(a) = cell else { return TrapCode::StaleHandle as u32 };
+        a.store(val, Ordering::SeqCst);
+        0
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(super) extern "C" fn rt_atomic_u64_fetch_add(
+    ctx: *mut JitContext,
+    handle: u64,
+    delta: u64,
+    out: *mut u8,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let cell = host
+            .sync
+            .atomic_u64s
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&handle)
+            .cloned();
+        let Some(a) = cell else { return TrapCode::StaleHandle as u32 };
+        if write_raw_u64(out, a.fetch_add(delta, Ordering::AcqRel)) { 0 } else { TrapCode::Panic as u32 }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(super) extern "C" fn rt_atomic_u64_cas(
+    ctx: *mut JitContext,
+    handle: u64,
+    expected: u64,
+    new_val: u64,
+    out: *mut u8,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let cell = host
+            .sync
+            .atomic_u64s
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&handle)
+            .cloned();
+        let Some(a) = cell else { return TrapCode::StaleHandle as u32 };
+        let prev = match a.compare_exchange(expected, new_val, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(p) | Err(p) => p,
+        };
+        if write_raw_u64(out, prev) { 0 } else { TrapCode::Panic as u32 }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(super) extern "C" fn rt_atomic_u64_drop(ctx: *mut JitContext, handle: u64) -> u32 {
+    with_host_mut(ctx, |host| {
+        if host
+            .sync
+            .atomic_u64s
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&handle)
+            .is_none()
+        {
+            return TrapCode::StaleHandle as u32;
+        }
+        host.free_count += 1;
+        host.drop_count += 1;
+        0
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(super) extern "C" fn rt_atomic_bool_new(ctx: *mut JitContext, init: u32, out: *mut u8) -> u32 {
+    with_host_mut(ctx, |host| {
+        let id = host.sync.alloc_id();
+        host.sync
+            .atomic_bools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, Arc::new(AtomicBool::new(init != 0)));
+        host.alloc_count += 1;
+        if write_raw_u64(out, id) { 0 } else { TrapCode::Panic as u32 }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(super) extern "C" fn rt_atomic_bool_load(ctx: *mut JitContext, handle: u64, out: *mut u8) -> u32 {
+    with_host_mut(ctx, |host| {
+        let cell = host
+            .sync
+            .atomic_bools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&handle)
+            .cloned();
+        let Some(a) = cell else { return TrapCode::StaleHandle as u32 };
+        if write_raw_u8(out, u8::from(a.load(Ordering::SeqCst))) { 0 } else { TrapCode::Panic as u32 }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(super) extern "C" fn rt_atomic_bool_store(ctx: *mut JitContext, handle: u64, val: u32) -> u32 {
+    with_host_mut(ctx, |host| {
+        let cell = host
+            .sync
+            .atomic_bools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&handle)
+            .cloned();
+        let Some(a) = cell else { return TrapCode::StaleHandle as u32 };
+        a.store(val != 0, Ordering::SeqCst);
+        0
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(super) extern "C" fn rt_atomic_bool_swap(
+    ctx: *mut JitContext,
+    handle: u64,
+    val: u32,
+    out: *mut u8,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let cell = host
+            .sync
+            .atomic_bools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&handle)
+            .cloned();
+        let Some(a) = cell else { return TrapCode::StaleHandle as u32 };
+        let prev = a.swap(val != 0, Ordering::AcqRel);
+        if write_raw_u8(out, u8::from(prev)) { 0 } else { TrapCode::Panic as u32 }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(super) extern "C" fn rt_atomic_bool_drop(ctx: *mut JitContext, handle: u64) -> u32 {
+    with_host_mut(ctx, |host| {
+        if host
+            .sync
+            .atomic_bools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&handle)
+            .is_none()
+        {
+            return TrapCode::StaleHandle as u32;
+        }
+        host.free_count += 1;
+        host.drop_count += 1;
+        0
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(super) extern "C" fn rt_chan_new(ctx: *mut JitContext, cap: u64, out: *mut u8) -> u32 {
+    with_host_mut(ctx, |host| {
+        let Ok(ch) = Chan::new(cap.max(1) as usize, "mir_chan") else {
+            return TrapCode::Panic as u32;
+        };
+        let id = host.sync.alloc_id();
+        host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).insert(id, ch);
+        host.alloc_count += 1;
+        if write_raw_u64(out, id) { 0 } else { TrapCode::Panic as u32 }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(super) extern "C" fn rt_chan_send(
+    ctx: *mut JitContext,
+    handle: u64,
+    src_ptr: *const u8,
+    elem_sz: u32,
+    out: *mut u8,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let ch = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
+        let Some(ch) = ch else { return TrapCode::StaleHandle as u32 };
+        let Some(item) = with_bytes(src_ptr, elem_sz as usize, |b| b.to_vec()) else {
+            return TrapCode::Panic as u32;
+        };
+        let ok = matches!(ch.try_send(item), Ok(true));
+        if write_raw_u8(out, u8::from(ok)) { 0 } else { TrapCode::Panic as u32 }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(super) extern "C" fn rt_chan_recv(
+    ctx: *mut JitContext,
+    handle: u64,
+    dst_ptr: *mut u8,
+    elem_sz: u32,
+    out: *mut u8,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let ch = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
+        let Some(ch) = ch else { return TrapCode::StaleHandle as u32 };
+        match ch.try_recv() {
+            Ok(Some(bytes)) => {
+                let n = (elem_sz as usize).min(bytes.len());
+                if n > 0 && with_bytes_mut(dst_ptr, n, |dst| dst.copy_from_slice(&bytes[..n])).is_none() {
+                    return TrapCode::Panic as u32;
+                }
+                if write_raw_u8(out, 1) { 0 } else { TrapCode::Panic as u32 }
+            }
+            _ => {
+                if write_raw_u8(out, 0) { 0 } else { TrapCode::Panic as u32 }
+            }
+        }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(super) extern "C" fn rt_chan_try_recv(
+    ctx: *mut JitContext,
+    handle: u64,
+    dst_ptr: *mut u8,
+    elem_sz: u32,
+    out: *mut u8,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let ch = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
+        let Some(ch) = ch else { return TrapCode::StaleHandle as u32 };
+        let code = match ch.try_recv() {
+            Ok(Some(bytes)) => {
+                let n = (elem_sz as usize).min(bytes.len());
+                if n > 0 && with_bytes_mut(dst_ptr, n, |dst| dst.copy_from_slice(&bytes[..n])).is_none() {
+                    return TrapCode::Panic as u32;
+                }
+                1u32
+            }
+            Ok(None) => 0u32,
+            Err(_) => (-1i32) as u32,
+        };
+        if write_raw_u32(out, code) { 0 } else { TrapCode::Panic as u32 }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(super) extern "C" fn rt_chan_close(ctx: *mut JitContext, handle: u64) -> u32 {
+    with_host_mut(ctx, |host| {
+        let ch = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
+        let Some(ch) = ch else { return TrapCode::StaleHandle as u32 };
+        ch.close(None);
+        0
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(super) extern "C" fn rt_chan_drop(ctx: *mut JitContext, handle: u64) -> u32 {
+    with_host_mut(ctx, |host| {
+        if host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle).is_none() {
+            return TrapCode::StaleHandle as u32;
+        }
+        host.free_count += 1;
+        host.drop_count += 1;
+        0
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(super) extern "C" fn rt_lock_new(
+    ctx: *mut JitContext,
+    src_ptr: *const u8,
+    elem_sz: u32,
+    out: *mut u8,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let Some(data) = with_bytes(src_ptr, elem_sz as usize, |b| b.to_vec()) else {
+            return TrapCode::Panic as u32;
+        };
+        let lk = Lock::new(data, "mir_lock", None, None, None);
+        let id = host.sync.alloc_id();
+        host.sync.locks.lock().unwrap_or_else(|e| e.into_inner()).insert(id, lk);
+        host.alloc_count += 1;
+        if write_raw_u64(out, id) { 0 } else { TrapCode::Panic as u32 }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(super) extern "C" fn rt_lock_acquire(ctx: *mut JitContext, handle: u64) -> u32 {
+    with_host_mut(ctx, |host| {
+        let lk = host.sync.locks.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
+        let Some(lk) = lk else { return TrapCode::StaleHandle as u32 };
+        let tid = host.sync.next_task_id();
+        while !lk.poll_acquire(tid) {
+            std::thread::yield_now();
+        }
+        host.sync.lock_holders.lock().unwrap_or_else(|e| e.into_inner()).insert(handle, tid);
+        0
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(super) extern "C" fn rt_lock_release(ctx: *mut JitContext, handle: u64) -> u32 {
+    with_host_mut(ctx, |host| {
+        let lk = host.sync.locks.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
+        let Some(lk) = lk else { return TrapCode::StaleHandle as u32 };
+        let Some(tid) = host.sync.lock_holders.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle) else {
+            return TrapCode::Panic as u32;
+        };
+        let _ = lk.release(tid);
+        0
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(super) extern "C" fn rt_lock_with(
+    ctx: *mut JitContext,
+    handle: u64,
+    callback_fid: u32,
+    extra: u64,
+    ret_sz: u32,
+    out: *mut u8,
+) -> u32 {
+    let Some(hdr) = snapshot_dispatch_header(ctx) else {
+        return TrapCode::Panic as u32;
+    };
+    let (lk, module, sync) = match with_host_mut(ctx, |host| {
+        let lk = host.sync.locks.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
+        (lk, Arc::clone(&host.module), Arc::clone(&host.sync))
+    }) {
+        Some((Some(lk), m, s)) => (lk, m, s),
+        Some((None, _, _)) => return TrapCode::StaleHandle as u32,
+        None => return TrapCode::Panic as u32,
+    };
+    let tid = sync.next_task_id();
+    while !lk.poll_acquire(tid) {
+        std::thread::yield_now();
+    }
+    let n = ret_sz as usize;
+    let mut ret_bytes = vec![0u8; n];
+    let st = lk.with_owner(tid, |data| {
+        let data_ptr = data.as_mut_ptr() as usize as u64;
+        let mut child = spawn_child_host(module, sync);
+        call_dispatch_with_child(hdr, &mut child, callback_fid, &[data_ptr, extra], &mut ret_bytes)
+    });
+    let _ = lk.release(tid);
+    match st {
+        Ok(0) => {
+            if n > 0 && with_bytes_mut(out, n, |dst| dst.copy_from_slice(&ret_bytes)).is_none() {
+                TrapCode::Panic as u32
+            } else {
+                0
+            }
+        }
+        Ok(code) => code,
+        Err(_) => TrapCode::Panic as u32,
+    }
+}
+
+pub(super) extern "C" fn rt_lock_drop(ctx: *mut JitContext, handle: u64) -> u32 {
+    with_host_mut(ctx, |host| {
+        if host.sync.locks.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle).is_none() {
+            return TrapCode::StaleHandle as u32;
+        }
+        host.free_count += 1;
+        host.drop_count += 1;
+        0
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(super) extern "C" fn rt_task_scope_new(ctx: *mut JitContext, out: *mut u8) -> u32 {
+    with_host_mut(ctx, |host| {
+        let id = host.sync.alloc_id();
+        host.sync.scopes.lock().unwrap_or_else(|e| e.into_inner()).insert(id, Vec::new());
+        host.alloc_count += 1;
+        if write_raw_u64(out, id) { 0 } else { TrapCode::Panic as u32 }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(super) extern "C" fn rt_task_spawn(
+    ctx: *mut JitContext,
+    scope_id: u64,
+    task_fid: u32,
+    cancel_fid: i32,
+    ctx_arg: u64,
+    out: *mut u8,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let mut scopes = host.sync.scopes.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(list) = scopes.get_mut(&scope_id) else {
+            return TrapCode::StaleHandle as u32;
+        };
+        let cancel = (cancel_fid >= 0).then_some(FuncId(cancel_fid as u32));
+        let tid = list.len() as u64 + 1;
+        list.push((FuncId(task_fid), cancel, ctx_arg));
+        if write_raw_u64(out, tid) { 0 } else { TrapCode::Panic as u32 }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(super) extern "C" fn rt_task_scope_join(ctx: *mut JitContext, scope_id: u64, out: *mut u8) -> u32 {
+    let Some(hdr) = snapshot_dispatch_header(ctx) else {
+        return TrapCode::Panic as u32;
+    };
+    let (items, module, sync) = match with_host_mut(ctx, |host| {
+        let items = host.sync.scopes.lock().unwrap_or_else(|e| e.into_inner()).remove(&scope_id);
+        if items.is_some() {
+            host.free_count += 1;
+        }
+        (items, Arc::clone(&host.module), Arc::clone(&host.sync))
+    }) {
+        Some((Some(items), m, s)) => (items, m, s),
+        Some((None, _, _)) => return TrapCode::StaleHandle as u32,
+        None => return TrapCode::Panic as u32,
+    };
+    let trap_rc = run_tasks_on_pool(hdr, module, sync, &items);
+    if write_raw_u32(out, trap_rc as u32) { 0 } else { TrapCode::Panic as u32 }
+}
+
+fn run_tasks_on_pool(
+    hdr: crate::trampoline::DispatchHeader,
+    module: Arc<Module>,
+    sync: Arc<JitSyncState>,
+    items: &[ScopeItem],
+) -> i32 {
+    if items.is_empty() {
+        return 0;
+    }
+    let pool = sync.pool();
+    let mut scope = pool.scope();
+    let first_trap = Arc::new(std::sync::atomic::AtomicI32::new(0));
+    let armed: Arc<Mutex<Vec<(usize, FuncId, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+    for (idx, &(tf, cancel_fn, ctx_arg)) in items.iter().enumerate() {
+        if let Some(cf) = cancel_fn {
+            armed.lock().unwrap_or_else(|e| e.into_inner()).push((idx, cf, ctx_arg));
+        }
+        let mod_c = Arc::clone(&module);
+        let sync_c = Arc::clone(&sync);
+        let trap_c = Arc::clone(&first_trap);
+        let _ = scope.spawn(0, move |_f| {}, Box::new(move |_frame| {
+            let mut ret = [0u8; 4];
+            let mut child = spawn_child_host(Arc::clone(&mod_c), Arc::clone(&sync_c));
+            let st = call_dispatch_with_child(hdr, &mut child, tf.0, &[ctx_arg], &mut ret);
+            let rc = if st != 0 {
+                st as i32
+            } else {
+                i32::from_ne_bytes(ret)
+            };
+            if rc != 0 {
+                let _ = trap_c.compare_exchange(0, rc, Ordering::AcqRel, Ordering::Acquire);
+            }
+            TaskPoll::Completed
+        }));
+    }
+    let _ = scope.join_all();
+    let trap_rc = first_trap.load(Ordering::Acquire);
+    if trap_rc != 0 {
+        let mut list = armed.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        list.sort_by_key(|(idx, _, _)| *idx);
+        for (_, cf, ctx_arg) in list.into_iter().rev() {
+            let mut ret = [0u8; 4];
+            let mut child = spawn_child_host(Arc::clone(&module), Arc::clone(&sync));
+            let _ = call_dispatch_with_child(hdr, &mut child, cf.0, &[ctx_arg], &mut ret);
+        }
+    }
+    trap_rc
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) extern "C" fn rt_par_for_reduce(
+    ctx: *mut JitContext,
+    threads: u64,
+    len: u64,
+    leaf: u64,
+    id_ptr: *const u8,
+    elem_sz: u32,
+    map_fid: u32,
+    merge_fid: u32,
+    user_ctx: u64,
+    out_ptr: *mut u8,
+) -> u32 {
+    let Some(hdr) = snapshot_dispatch_header(ctx) else {
+        return TrapCode::Panic as u32;
+    };
+    let Some((module, sync)) = with_host_mut(ctx, |host| {
+        (Arc::clone(&host.module), Arc::clone(&host.sync))
+    }) else {
+        return TrapCode::Panic as u32;
+    };
+    let n = elem_sz as usize;
+    let Some(identity) = with_bytes(id_ptr, n, |b| b.to_vec()) else {
+        return TrapCode::Panic as u32;
+    };
+    let trapped = Arc::new(AtomicU64::new(0));
+    let res = par_for_reduce(
+        threads.max(1) as usize,
+        len as usize,
+        leaf.max(1) as usize,
+        identity.clone(),
+        |range| {
+            let mut acc = identity.clone();
+            let acc_ptr = acc.as_mut_ptr() as usize as u64;
+            let mut child = spawn_child_host(Arc::clone(&module), Arc::clone(&sync));
+            let mut dummy = [0u8; 8];
+            let st = call_dispatch_with_child(
+                hdr,
+                &mut child,
+                map_fid,
+                &[range.start as u64, range.end as u64, acc_ptr, user_ctx],
+                &mut dummy,
+            );
+            if st != 0 {
+                let _ = trapped.compare_exchange(0, u64::from(st), Ordering::AcqRel, Ordering::Acquire);
+            }
+            acc
+        },
+        |mut left, mut right| {
+            let mut out = identity.clone();
+            let lptr = left.as_mut_ptr() as usize as u64;
+            let rptr = right.as_mut_ptr() as usize as u64;
+            let optr = out.as_mut_ptr() as usize as u64;
+            let mut child = spawn_child_host(Arc::clone(&module), Arc::clone(&sync));
+            let mut dummy = [0u8; 8];
+            let st = call_dispatch_with_child(
+                hdr,
+                &mut child,
+                merge_fid,
+                &[lptr, rptr, optr, user_ctx],
+                &mut dummy,
+            );
+            if st != 0 {
+                let _ = trapped.compare_exchange(0, u64::from(st), Ordering::AcqRel, Ordering::Acquire);
+            }
+            out
+        },
+    );
+    let tr = trapped.load(Ordering::Acquire);
+    if tr != 0 {
+        return tr as u32;
+    }
+    if n > 0 && with_bytes_mut(out_ptr, n, |dst| dst.copy_from_slice(&res[..n])).is_none() {
+        return TrapCode::Panic as u32;
+    }
+    0
+}

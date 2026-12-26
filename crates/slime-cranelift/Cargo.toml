@@ -9,6 +9,7 @@ description = "Fast Cranelift native JIT backend and <20 ms live hot-swap engine
 [dependencies]
 slime-math = { path = "../slime-math" }
 slime-mir = { path = "../slime-mir" }
+slime-tasks = { path = "../slime-tasks" }
 slime-vm = { path = "../slime-vm" }
 cranelift-codegen = "0.139.1"
 cranelift-frontend = "0.139.1"

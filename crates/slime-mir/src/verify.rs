@@ -815,6 +815,71 @@ fn verify_function(module: &Module, func: &Function, diags: &mut Vec<MirDiagnost
                     ));
                 }
             }
+            crate::ir::MirIntrinsic::LockWith { callback, .. } => {
+                if module.functions.get(callback.index()).is_none() {
+                    diags.push(err(
+                        "E_BAD_FUNC_ID",
+                        format!("LockWith callback {:?} does not exist", callback),
+                        func.span,
+                    ));
+                }
+            }
+            crate::ir::MirIntrinsic::TaskScopeRun { tasks, on_cancel } => {
+                for &fid in tasks.iter().chain(on_cancel.iter()) {
+                    if module.functions.get(fid.index()).is_none() {
+                        diags.push(err(
+                            "E_BAD_FUNC_ID",
+                            format!("TaskScopeRun target {:?} does not exist", fid),
+                            func.span,
+                        ));
+                    }
+                }
+            }
+            crate::ir::MirIntrinsic::TaskSpawn { task_fn, on_cancel } => {
+                if module.functions.get(task_fn.index()).is_none()
+                    || on_cancel.is_some_and(|c| module.functions.get(c.index()).is_none())
+                {
+                    diags.push(err(
+                        "E_BAD_FUNC_ID",
+                        format!("TaskSpawn target {:?} does not exist", task_fn),
+                        func.span,
+                    ));
+                }
+            }
+            crate::ir::MirIntrinsic::ParForReduce { map_leaf, merge, .. } => {
+                if module.functions.get(map_leaf.index()).is_none()
+                    || module.functions.get(merge.index()).is_none()
+                {
+                    diags.push(err(
+                        "E_BAD_FUNC_ID",
+                        format!("ParForReduce leaf/merge {:?}/{:?} missing", map_leaf, merge),
+                        func.span,
+                    ));
+                }
+            }
+            crate::ir::MirIntrinsic::AtomicU64New
+            | crate::ir::MirIntrinsic::AtomicU64Load
+            | crate::ir::MirIntrinsic::AtomicU64Store
+            | crate::ir::MirIntrinsic::AtomicU64FetchAdd
+            | crate::ir::MirIntrinsic::AtomicU64CompareExchange
+            | crate::ir::MirIntrinsic::AtomicU64Drop
+            | crate::ir::MirIntrinsic::AtomicBoolNew
+            | crate::ir::MirIntrinsic::AtomicBoolLoad
+            | crate::ir::MirIntrinsic::AtomicBoolStore
+            | crate::ir::MirIntrinsic::AtomicBoolSwap
+            | crate::ir::MirIntrinsic::AtomicBoolDrop
+            | crate::ir::MirIntrinsic::ChanNew { .. }
+            | crate::ir::MirIntrinsic::ChanSend { .. }
+            | crate::ir::MirIntrinsic::ChanRecv { .. }
+            | crate::ir::MirIntrinsic::ChanTryRecv { .. }
+            | crate::ir::MirIntrinsic::ChanClose
+            | crate::ir::MirIntrinsic::ChanDrop
+            | crate::ir::MirIntrinsic::LockNew { .. }
+            | crate::ir::MirIntrinsic::LockAcquire
+            | crate::ir::MirIntrinsic::LockRelease
+            | crate::ir::MirIntrinsic::LockDrop
+            | crate::ir::MirIntrinsic::TaskScopeNew
+            | crate::ir::MirIntrinsic::TaskScopeJoin => {}
         }
         if func.blocks.is_empty() {
             return;

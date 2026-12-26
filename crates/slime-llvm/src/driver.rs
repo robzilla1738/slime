@@ -154,6 +154,11 @@ pub fn compile_native_with_record(
 
     let rec_c_path = tmp.join("slime_record.c");
     let ckpt_c_path = tmp.join("slime_checkpoint.c");
+    let tasks_c_path = tmp.join("slime_tasks.c");
+    let uses_tasks = llvm_ir.contains("@slime_task_")
+        || llvm_ir.contains("@slime_chan_")
+        || llvm_ir.contains("@slime_lock_")
+        || llvm_ir.contains("@slime_par_for_reduce(");
     if record_enabled {
         fs::write(
             tmp.join("slime_record.h"),
@@ -175,6 +180,18 @@ pub fn compile_native_with_record(
             include_str!("../../../runtime/slime-rt-checkpoint/slime_checkpoint.c"),
         )
         .map_err(|e| CodegenError::new(format!("failed to stage slime_checkpoint.c: {e}")))?;
+    }
+    if uses_tasks {
+        fs::write(
+            tmp.join("slime_tasks.h"),
+            include_str!("../../../runtime/slime-rt-tasks/slime_tasks.h"),
+        )
+        .map_err(|e| CodegenError::new(format!("failed to stage slime_tasks.h: {e}")))?;
+        fs::write(
+            &tasks_c_path,
+            include_str!("../../../runtime/slime-rt-tasks/slime_tasks.c"),
+        )
+        .map_err(|e| CodegenError::new(format!("failed to stage slime_tasks.c: {e}")))?;
     }
 
     let cr_objs = match compile_cr_math_objects(&tmp, llvm_ir, None, &[]) {
@@ -201,7 +218,7 @@ pub fn compile_native_with_record(
             cmd.arg(obj);
         }
     }
-    if has_shim || record_enabled {
+    if has_shim || record_enabled || uses_tasks {
         cmd.arg("-x").arg("c").arg("-I").arg(&tmp);
         if has_shim && uses_trap_site {
             cmd.arg(&rt_c_path);
@@ -209,11 +226,20 @@ pub fn compile_native_with_record(
         if record_enabled {
             cmd.arg("-std=c11").arg(&rec_c_path).arg(&ckpt_c_path);
         }
+        if uses_tasks {
+            if !record_enabled {
+                cmd.arg("-std=c11");
+            }
+            cmd.arg(&tasks_c_path);
+        }
         if has_shim {
             cmd.arg(&shim_path);
         }
     }
     cmd.arg("-o").arg(out_path).arg("-lm");
+    if uses_tasks {
+        cmd.arg("-pthread");
+    }
 
     let output = cmd
         .output()

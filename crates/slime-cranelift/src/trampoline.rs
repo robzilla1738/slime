@@ -366,6 +366,65 @@ pub(crate) fn with_scoped_host<R>(
     f(ptr::from_mut(&mut ctx))
 }
 
+/// Snapshot of immutable epoch dispatch header words safe to pass to scoped worker threads
+/// strictly joined before the enclosing host call returns.
+#[derive(Clone, Copy)]
+pub(crate) struct DispatchHeader {
+    dispatch_table: usize,
+    dispatch_len: u64,
+    edit_words: usize,
+    max_call_depth: u32,
+}
+
+pub(crate) fn snapshot_dispatch_header(ctx_ptr: *mut JitContext) -> Option<DispatchHeader> {
+    if ctx_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `ctx_ptr` is active inside `with_scoped_host`.
+    unsafe {
+        Some(DispatchHeader {
+            dispatch_table: (*ctx_ptr).dispatch_table as usize,
+            dispatch_len: (*ctx_ptr).dispatch_len,
+            edit_words: (*ctx_ptr).edit_words as usize,
+            max_call_depth: (*ctx_ptr).max_call_depth,
+        })
+    }
+}
+
+pub(crate) fn call_dispatch_with_child(
+    hdr: DispatchHeader,
+    host: &mut JitHostState,
+    func_id: u32,
+    args: &[u64],
+    ret_buf: &mut [u8],
+) -> u32 {
+    let needed = hdr.max_call_depth as usize;
+    if host.frame_stack.len() < needed {
+        host.frame_stack.resize(needed, TrapFrameSlot::default());
+    }
+    let frame_stack_ptr = host.frame_stack.as_mut_ptr();
+    let frame_stack_len = host.frame_stack.len() as u32;
+    let host_ptr = ptr::from_mut(host);
+    let mut ctx = JitContext {
+        dispatch_table: hdr.dispatch_table as *const AtomicUsize,
+        dispatch_len: hdr.dispatch_len,
+        trap_span_file: 0,
+        trap_span_start: 0,
+        trap_span_end: 0,
+        trap_code: 0,
+        call_depth: 0,
+        max_call_depth: hdr.max_call_depth,
+        host_ptr,
+        edit_words: hdr.edit_words as *const usize,
+        trap_operand_kind: 0,
+        trap_val0: 0,
+        trap_val1: 0,
+        frame_stack_ptr,
+        frame_stack_len,
+    };
+    call_dispatch(ptr::from_mut(&mut ctx), func_id, args, ret_buf)
+}
+
 /// Invokes the compiled function currently stored at `func_id` in `ctx`'s dispatch table.
 ///
 /// Returns `0` on success, or `TrapCode as u32` on trap.

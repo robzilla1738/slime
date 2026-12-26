@@ -142,6 +142,11 @@ int slime_chan_poll_send(slime_chan_t *chan, slime_task_id_t task_id, const void
 int slime_chan_take_send_result(slime_chan_t *chan, slime_task_id_t task_id);
 /* Returns 1 = received, 0 = parked, -1 = closed. */
 int slime_chan_poll_recv(slime_chan_t *chan, slime_task_id_t task_id, void *out_item);
+/* Non-enqueueing try ops (never allocate or append waiters when full/empty).
+ * Return 1 = ok, 0 = full/empty, -1 = closed. */
+int slime_chan_try_send(slime_chan_t *chan, const void *item);
+int slime_chan_try_recv(slime_chan_t *chan, void *out_item);
+size_t slime_chan_waiter_count(slime_chan_t *chan);
 void slime_chan_close(slime_chan_t *chan, slime_task_id_t by_task);
 
 /* Fair FIFO ticket lock. */

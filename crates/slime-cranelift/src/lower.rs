@@ -3978,6 +3978,217 @@ fn compile_intrinsic_stub(
                 emit_stub_check_status(&mut fb, fst);
             }
         }
+        MirIntrinsic::AtomicU64New => {
+            let init = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);
+            let st = call_helper(&mut fb, jit, Helper::AtomicU64New, &[ctx_ptr, init, ret_ptr])?;
+            emit_stub_check_status(&mut fb, st);
+        }
+        MirIntrinsic::AtomicU64Load => {
+            let h = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);
+            let st = call_helper(&mut fb, jit, Helper::AtomicU64Load, &[ctx_ptr, h, ret_ptr])?;
+            emit_stub_check_status(&mut fb, st);
+        }
+        MirIntrinsic::AtomicU64Store => {
+            let h = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);
+            let v = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 8);
+            let st = call_helper(&mut fb, jit, Helper::AtomicU64Store, &[ctx_ptr, h, v])?;
+            emit_stub_check_status(&mut fb, st);
+        }
+        MirIntrinsic::AtomicU64FetchAdd => {
+            let h = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);
+            let d = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 8);
+            let st = call_helper(&mut fb, jit, Helper::AtomicU64FetchAdd, &[ctx_ptr, h, d, ret_ptr])?;
+            emit_stub_check_status(&mut fb, st);
+        }
+        MirIntrinsic::AtomicU64CompareExchange => {
+            let h = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);
+            let e = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 8);
+            let nv = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 16);
+            let st = call_helper(&mut fb, jit, Helper::AtomicU64Cas, &[ctx_ptr, h, e, nv, ret_ptr])?;
+            emit_stub_check_status(&mut fb, st);
+        }
+        MirIntrinsic::AtomicU64Drop => {
+            let h = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);
+            let st = call_helper(&mut fb, jit, Helper::AtomicU64Drop, &[ctx_ptr, h])?;
+            emit_stub_check_status(&mut fb, st);
+        }
+        MirIntrinsic::AtomicBoolNew => {
+            let raw = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);
+            let b = fb.ins().ireduce(types::I32, raw);
+            let st = call_helper(&mut fb, jit, Helper::AtomicBoolNew, &[ctx_ptr, b, ret_ptr])?;
+            emit_stub_check_status(&mut fb, st);
+        }
+        MirIntrinsic::AtomicBoolLoad => {
+            let h = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);
+            let st = call_helper(&mut fb, jit, Helper::AtomicBoolLoad, &[ctx_ptr, h, ret_ptr])?;
+            emit_stub_check_status(&mut fb, st);
+        }
+        MirIntrinsic::AtomicBoolStore => {
+            let h = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);
+            let raw = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 8);
+            let b = fb.ins().ireduce(types::I32, raw);
+            let st = call_helper(&mut fb, jit, Helper::AtomicBoolStore, &[ctx_ptr, h, b])?;
+            emit_stub_check_status(&mut fb, st);
+        }
+        MirIntrinsic::AtomicBoolSwap => {
+            let h = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);
+            let raw = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 8);
+            let b = fb.ins().ireduce(types::I32, raw);
+            let st = call_helper(&mut fb, jit, Helper::AtomicBoolSwap, &[ctx_ptr, h, b, ret_ptr])?;
+            emit_stub_check_status(&mut fb, st);
+        }
+        MirIntrinsic::AtomicBoolDrop => {
+            let h = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);
+            let st = call_helper(&mut fb, jit, Helper::AtomicBoolDrop, &[ctx_ptr, h])?;
+            emit_stub_check_status(&mut fb, st);
+        }
+        MirIntrinsic::ChanNew { .. } => {
+            let cap = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);
+            let st = call_helper(&mut fb, jit, Helper::ChanNew, &[ctx_ptr, cap, ret_ptr])?;
+            emit_stub_check_status(&mut fb, st);
+        }
+        MirIntrinsic::ChanSend { elem_ty } => {
+            let sz = type_size_abi(mir_module, elem_ty)?;
+            let h = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);
+            let src_ptr = if is_direct_arg_type(elem_ty) {
+                let ss = fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+                let raw = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 8);
+                let sp = fb.ins().stack_addr(ptr_ty, ss, 0);
+                fb.ins().store(MemFlagsData::new(), raw, sp, 0);
+                sp
+            } else {
+                fb.ins().load(ptr_ty, MemFlagsData::new(), args_ptr, 8)
+            };
+            let sz_v = fb.ins().iconst(types::I32, i64::from(sz));
+            let st = call_helper(&mut fb, jit, Helper::ChanSend, &[ctx_ptr, h, src_ptr, sz_v, ret_ptr])?;
+            emit_stub_check_status(&mut fb, st);
+        }
+        MirIntrinsic::ChanRecv { elem_ty } => {
+            let sz = type_size_abi(mir_module, elem_ty)?;
+            let h = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);
+            let dst_ptr = fb.ins().load(ptr_ty, MemFlagsData::new(), args_ptr, 8);
+            let sz_v = fb.ins().iconst(types::I32, i64::from(sz));
+            let st = call_helper(&mut fb, jit, Helper::ChanRecv, &[ctx_ptr, h, dst_ptr, sz_v, ret_ptr])?;
+            emit_stub_check_status(&mut fb, st);
+        }
+        MirIntrinsic::ChanTryRecv { elem_ty } => {
+            let sz = type_size_abi(mir_module, elem_ty)?;
+            let h = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);
+            let dst_ptr = fb.ins().load(ptr_ty, MemFlagsData::new(), args_ptr, 8);
+            let sz_v = fb.ins().iconst(types::I32, i64::from(sz));
+            let st = call_helper(&mut fb, jit, Helper::ChanTryRecv, &[ctx_ptr, h, dst_ptr, sz_v, ret_ptr])?;
+            emit_stub_check_status(&mut fb, st);
+        }
+        MirIntrinsic::ChanClose => {
+            let h = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);
+            let st = call_helper(&mut fb, jit, Helper::ChanClose, &[ctx_ptr, h])?;
+            emit_stub_check_status(&mut fb, st);
+        }
+        MirIntrinsic::ChanDrop => {
+            let h = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);
+            let st = call_helper(&mut fb, jit, Helper::ChanDrop, &[ctx_ptr, h])?;
+            emit_stub_check_status(&mut fb, st);
+        }
+        MirIntrinsic::LockNew { elem_ty } => {
+            let sz = type_size_abi(mir_module, elem_ty)?;
+            let src_ptr = if is_direct_arg_type(elem_ty) {
+                let ss = fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+                let raw = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);
+                let sp = fb.ins().stack_addr(ptr_ty, ss, 0);
+                fb.ins().store(MemFlagsData::new(), raw, sp, 0);
+                sp
+            } else {
+                fb.ins().load(ptr_ty, MemFlagsData::new(), args_ptr, 0)
+            };
+            let sz_v = fb.ins().iconst(types::I32, i64::from(sz));
+            let st = call_helper(&mut fb, jit, Helper::LockNew, &[ctx_ptr, src_ptr, sz_v, ret_ptr])?;
+            emit_stub_check_status(&mut fb, st);
+        }
+        MirIntrinsic::LockAcquire => {
+            let h = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);
+            let st = call_helper(&mut fb, jit, Helper::LockAcquire, &[ctx_ptr, h])?;
+            emit_stub_check_status(&mut fb, st);
+        }
+        MirIntrinsic::LockRelease => {
+            let h = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);
+            let st = call_helper(&mut fb, jit, Helper::LockRelease, &[ctx_ptr, h])?;
+            emit_stub_check_status(&mut fb, st);
+        }
+        MirIntrinsic::LockWith { callback, .. } => {
+            let ret_sz = type_size_abi(mir_module, &mir_func.ret_ty)?;
+            let h = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);
+            let extra = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 8);
+            let cb_v = fb.ins().iconst(types::I32, i64::from(callback.0));
+            let rsz_v = fb.ins().iconst(types::I32, i64::from(ret_sz));
+            let st = call_helper(&mut fb, jit, Helper::LockWith, &[ctx_ptr, h, cb_v, extra, rsz_v, ret_ptr])?;
+            emit_stub_check_status(&mut fb, st);
+        }
+        MirIntrinsic::LockDrop => {
+            let h = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);
+            let st = call_helper(&mut fb, jit, Helper::LockDrop, &[ctx_ptr, h])?;
+            emit_stub_check_status(&mut fb, st);
+        }
+        MirIntrinsic::TaskScopeNew => {
+            let st = call_helper(&mut fb, jit, Helper::TaskScopeNew, &[ctx_ptr, ret_ptr])?;
+            emit_stub_check_status(&mut fb, st);
+        }
+        MirIntrinsic::TaskSpawn { task_fn, on_cancel } => {
+            let sid = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);
+            let c_arg = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 8);
+            let tf_v = fb.ins().iconst(types::I32, i64::from(task_fn.0));
+            let cf_v = fb.ins().iconst(types::I32, on_cancel.map_or(-1, |c| i64::from(c.0)));
+            let st = call_helper(&mut fb, jit, Helper::TaskSpawn, &[ctx_ptr, sid, tf_v, cf_v, c_arg, ret_ptr])?;
+            emit_stub_check_status(&mut fb, st);
+        }
+        MirIntrinsic::TaskScopeJoin => {
+            let sid = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);
+            let st = call_helper(&mut fb, jit, Helper::TaskScopeJoin, &[ctx_ptr, sid, ret_ptr])?;
+            emit_stub_check_status(&mut fb, st);
+        }
+        MirIntrinsic::TaskScopeRun { tasks, on_cancel } => {
+            let c_arg = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);
+            let sc_slot = fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+            let sc_ptr = fb.ins().stack_addr(ptr_ty, sc_slot, 0);
+            let st = call_helper(&mut fb, jit, Helper::TaskScopeNew, &[ctx_ptr, sc_ptr])?;
+            emit_stub_check_status(&mut fb, st);
+            let sid = fb.ins().load(types::I64, MemFlagsData::new(), sc_ptr, 0);
+            let tid_slot = fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+            let tid_ptr = fb.ins().stack_addr(ptr_ty, tid_slot, 0);
+            for (i, &tf) in tasks.iter().enumerate() {
+                let tf_v = fb.ins().iconst(types::I32, i64::from(tf.0));
+                let cf_v = fb.ins().iconst(types::I32, on_cancel.get(i).map_or(-1, |c| i64::from(c.0)));
+                let spst = call_helper(&mut fb, jit, Helper::TaskSpawn, &[ctx_ptr, sid, tf_v, cf_v, c_arg, tid_ptr])?;
+                emit_stub_check_status(&mut fb, spst);
+            }
+            let jst = call_helper(&mut fb, jit, Helper::TaskScopeJoin, &[ctx_ptr, sid, ret_ptr])?;
+            emit_stub_check_status(&mut fb, jst);
+        }
+        MirIntrinsic::ParForReduce { elem_ty, map_leaf, merge } => {
+            let sz = type_size_abi(mir_module, elem_ty)?;
+            let threads = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);
+            let len = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 8);
+            let leaf = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 16);
+            let id_ptr = if is_direct_arg_type(elem_ty) {
+                let ss = fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+                let raw = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 24);
+                let sp = fb.ins().stack_addr(ptr_ty, ss, 0);
+                fb.ins().store(MemFlagsData::new(), raw, sp, 0);
+                sp
+            } else {
+                fb.ins().load(ptr_ty, MemFlagsData::new(), args_ptr, 24)
+            };
+            let user_ctx = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 32);
+            let sz_v = fb.ins().iconst(types::I32, i64::from(sz));
+            let mf_v = fb.ins().iconst(types::I32, i64::from(map_leaf.0));
+            let rg_v = fb.ins().iconst(types::I32, i64::from(merge.0));
+            let st = call_helper(
+                &mut fb,
+                jit,
+                Helper::ParForReduce,
+                &[ctx_ptr, threads, len, leaf, id_ptr, sz_v, mf_v, rg_v, user_ctx, ret_ptr],
+            )?;
+            emit_stub_check_status(&mut fb, st);
+        }
     }
 
     if verify_memory {
