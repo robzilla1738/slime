@@ -525,12 +525,68 @@ pub fn main() {
         }
     }
 
+    let buf_refill = write(
+        "buf_refill.slime",
+        r#"pub fn main() {
+    let ch: Chan<u64> = Chan.bounded(1usize)
+    let got = AtomicU64.new(0u64)
+    tasks {
+        spawn {
+            for _ in 0u64..50u64 {
+                match ch.recv_wait(18446744073709551615u64) {
+                    RecvWaitResult.Item(v) => { let _ = got.fetch_add(v) },
+                    _ => { assert false }
+                }
+            }
+        }
+        spawn {
+            for _ in 0u64..50u64 {
+                match ch.recv_wait(18446744073709551615u64) {
+                    RecvWaitResult.Item(v) => { let _ = got.fetch_add(v) },
+                    _ => { assert false }
+                }
+            }
+        }
+        spawn {
+            for i in 1u64..51u64 {
+                match ch.send_wait(i, 18446744073709551615u64) {
+                    SendWaitResult.Ok => (),
+                    _ => { assert false }
+                }
+            }
+        }
+        spawn {
+            for i in 51u64..101u64 {
+                match ch.send_wait(i, 18446744073709551615u64) {
+                    SendWaitResult.Ok => (),
+                    _ => { assert false }
+                }
+            }
+        }
+    }
+    assert got.load() == 5050u64
+}"#,
+    );
+
     let cp = cancel.to_str().expect("utf8 path");
     for backend in ["jit", "native"] {
         let out = slime_cmd(&["run", cp, "--no-record", "--backend", backend]);
         assert!(!out.status.success(), "cancel test unexpectedly succeeded on {backend}");
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(err.contains("Panic") || err.contains("code 5"), "unexpected cancel trap on {backend}: {err}");
+    }
+
+    let bp = buf_refill.to_str().expect("utf8 path");
+    for trial in 0..10 {
+        for backend in ["jit", "native"] {
+            let out = slime_cmd(&["run", bp, "--no-record", "--backend", backend]);
+            assert!(
+                out.status.success(),
+                "buf_refill trial {trial} failed on {backend}\n{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 
     let _ = fs::remove_dir_all(&dir);

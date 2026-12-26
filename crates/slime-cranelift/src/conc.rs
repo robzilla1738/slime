@@ -575,22 +575,21 @@ pub(super) extern "C" fn rt_chan_recv_wait(
     elem_sz: u32,
     out: *mut u8,
 ) -> u32 {
-    let fiber_tid = crate::trampoline::fiber::current_task_id();
-    let Some((entry, tid, scope_failure)) = with_host_mut(ctx, |host| {
+    let Some((entry, fiber, tid, scope_failure)) = with_host_mut(ctx, |host| {
         let entry = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
-        let tid = fiber_tid.unwrap_or_else(|| host.sync.next_task_id());
-        (entry, tid, host.scope_failure.clone())
+        let fiber = host.fiber.clone();
+        let tid = fiber.as_ref().map_or_else(|| host.sync.next_task_id(), |f| f.task_id());
+        (entry, fiber, tid, host.scope_failure.clone())
     }) else {
         return TrapCode::Panic as u32;
     };
     let Some((ch, notify)) = entry else { return TrapCode::StaleHandle as u32 };
-    let in_fiber = fiber_tid.is_some();
     let is_cancelled = || {
         scope_failure.as_ref().is_some_and(|s| s.load(Ordering::Acquire) != 0)
-            || crate::trampoline::fiber::current_is_cancelled()
+            || fiber.as_ref().is_some_and(|f| f.is_cancelled())
     };
     let code = loop {
-        let seen = if in_fiber { 0 } else { notify.gen() };
+        let seen = if fiber.is_some() { 0 } else { notify.gen() };
         let now = monotonic_now_ns();
         let cancelled = is_cancelled();
         let dl = (deadline_ns != u64::MAX).then_some(deadline_ns);
@@ -607,8 +606,8 @@ pub(super) extern "C" fn rt_chan_recv_wait(
             RecvWaitState::TimedOut => break -2i32,
             RecvWaitState::Cancelled => break -3i32,
             RecvWaitState::Pending => {
-                if in_fiber {
-                    crate::trampoline::fiber::yield_pending();
+                if let Some(ref f) = fiber {
+                    f.yield_pending();
                 } else {
                     let rem_ns = deadline_ns.saturating_sub(monotonic_now_ns());
                     let wait = Duration::from_nanos(rem_ns).min(Duration::from_millis(5));
@@ -629,23 +628,22 @@ pub(super) extern "C" fn rt_chan_send_wait(
     rej_ptr: *mut u8,
     out: *mut u8,
 ) -> u32 {
-    let fiber_tid = crate::trampoline::fiber::current_task_id();
-    let Some((entry, tid, scope_failure, item)) = with_host_mut(ctx, |host| {
+    let Some((entry, fiber, tid, scope_failure, item)) = with_host_mut(ctx, |host| {
         let entry = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
         let item = with_bytes(src_ptr, elem_sz as usize, |b| b.to_vec());
-        let tid = fiber_tid.unwrap_or_else(|| host.sync.next_task_id());
-        (entry, tid, host.scope_failure.clone(), item)
+        let fiber = host.fiber.clone();
+        let tid = fiber.as_ref().map_or_else(|| host.sync.next_task_id(), |f| f.task_id());
+        (entry, fiber, tid, host.scope_failure.clone(), item)
     }) else {
         return TrapCode::Panic as u32;
     };
     let Some((ch, notify)) = entry else { return TrapCode::StaleHandle as u32 };
     let Some(item) = item else { return TrapCode::Panic as u32 };
-    let in_fiber = fiber_tid.is_some();
     let is_cancelled = || {
         scope_failure.as_ref().is_some_and(|s| s.load(Ordering::Acquire) != 0)
-            || crate::trampoline::fiber::current_is_cancelled()
+            || fiber.as_ref().is_some_and(|f| f.is_cancelled())
     };
-    let seen0 = if in_fiber { 0 } else { notify.gen() };
+    let seen0 = if fiber.is_some() { 0 } else { notify.gen() };
     let dl = (deadline_ns != u64::MAX).then_some(deadline_ns);
     let (code, rejected) = match ch.poll_send_wait(tid, item, dl, monotonic_now_ns(), is_cancelled()) {
         SendWaitState::Ok => {
@@ -692,8 +690,8 @@ pub(super) extern "C" fn rt_chan_send_wait(
                     }
                     continue;
                 }
-                if in_fiber {
-                    crate::trampoline::fiber::yield_pending();
+                if let Some(ref f) = fiber {
+                    f.yield_pending();
                 } else {
                     let rem_ns = deadline_ns.saturating_sub(now);
                     let wait = Duration::from_nanos(rem_ns).min(Duration::from_millis(5));
@@ -887,7 +885,7 @@ fn run_tasks_on_pool(
         let sync_c = Arc::clone(&sync);
         let trap_c = Arc::clone(&first_trap);
         let cancel_c = Arc::clone(&cancel_scope);
-        let mut fiber: Option<crate::trampoline::fiber::TaskFiber> = None;
+        let mut fiber: Option<Box<crate::trampoline::fiber::TaskFiber>> = None;
         let _ = scope.spawn(0, move |_f| {}, Box::new(move |frame| {
             let fib = match fiber.as_mut() {
                 Some(f) => f,
@@ -896,10 +894,11 @@ fn run_tasks_on_pool(
                     let sync_f = Arc::clone(&sync_c);
                     let trap_f = Arc::clone(&trap_c);
                     let cancel_f = Arc::clone(&cancel_c);
-                    let created = crate::trampoline::fiber::TaskFiber::new(frame.id, Box::new(move || {
+                    let created = crate::trampoline::fiber::TaskFiber::new(frame.id, Box::new(move |handle| {
                         let mut ret = [0u8; 4];
                         let mut child = spawn_child_host(mod_f, sync_f);
                         child.scope_failure = Some(Arc::clone(&trap_f));
+                        child.fiber = Some(handle);
                         let st = call_dispatch_with_child(hdr, &mut child, tf.0, &[ctx_arg], &mut ret);
                         let rc = if st != 0 {
                             st as i32

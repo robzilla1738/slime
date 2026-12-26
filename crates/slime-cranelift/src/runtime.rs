@@ -87,6 +87,8 @@ pub struct JitHostState {
     pub(crate) sync: Arc<JitSyncState>,
     /// First failed sibling of this particular synchronous task scope.
     pub(crate) scope_failure: Option<Arc<std::sync::atomic::AtomicI32>>,
+    /// Explicit fiber handle for this task (avoids TLS reads across migrating fibers).
+    pub(crate) fiber: Option<crate::trampoline::fiber::FiberHandle>,
     /// Scoped active capability provider installed during host calls.
     pub caps_slot: ScopedCapsSlot,
     /// Optional shadow memory and active-epoch verifier (`--jit-verify`).
@@ -142,6 +144,7 @@ impl JitHostState {
             boundary_tainted: false,
             sync: Arc::new(JitSyncState::new()),
             scope_failure: None,
+            fiber: None,
             caps_slot: ScopedCapsSlot::default(),
             shadow: ShadowVerifier::new(verify_memory),
             alloc_count: 0,

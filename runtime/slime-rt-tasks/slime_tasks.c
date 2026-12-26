@@ -219,6 +219,14 @@ struct st_fiber_t {
 
 static _Thread_local st_fiber_t *st_cur_fiber = NULL;
 
+static __attribute__((noinline)) st_fiber_t *st_get_cur_fiber(void) {
+    st_fiber_t *p = st_cur_fiber;
+#if defined(__GNUC__)
+    __asm__ volatile("" : "+r"(p));
+#endif
+    return p;
+}
+
 extern void st_fiber_swap(st_fiber_ctx_t *from, const st_fiber_ctx_t *to);
 
 #if defined(__aarch64__)
@@ -291,7 +299,7 @@ __asm__(
 #endif
 
 static void st_fiber_trampoline(void) {
-    st_fiber_t *f = st_cur_fiber;
+    st_fiber_t *f = st_get_cur_fiber();
     f->result = f->step(f->frame, f->task_ctx);
     f->done = true;
     st_fiber_swap(&f->ctx, &f->worker_ctx);
@@ -332,7 +340,7 @@ static st_fiber_t *st_fiber_acquire(slime_task_pool_t *pool) {
     f->ctx.r[11] = (uint64_t)(uintptr_t)st_fiber_trampoline;
     f->ctx.r[12] = (uint64_t)f->stack_top;
 #else
-    uintptr_t sp = f->stack_top - 16u;
+    uintptr_t sp = f->stack_top - 8u;
     *(uint64_t *)sp = 0u;
     f->ctx.r[6] = (uint64_t)sp;
     f->ctx.r[7] = (uint64_t)(uintptr_t)st_fiber_trampoline;
@@ -1865,6 +1873,26 @@ int slime_chan_poll_send_wait(
             goto sent_ok;
         }
         st_mutex_unlock(&chan->pool->mu);
+    } else if (chan->len == 0 && chan->blk_recv_head) {
+        st_blk_node_t *br = blk_pop_head(&chan->blk_recv_head, &chan->blk_recv_tail, &chan->blk_recv_len);
+        memcpy(br->dst, item, chan->elem_size);
+        br->done = true;
+        wake_recv = br->tid;
+        seq = ++chan->seq;
+        chan->sent_total++;
+        chan->recv_total++;
+        if (wake_recv == 0) {
+            chan_notify_locked(chan);
+        }
+        st_mutex_lock(&chan->pool->mu);
+        st_task_entry_t *te = slot_get_locked(chan->pool, task_id);
+        if (te && te->waiting_chan == chan) {
+            te->waiting_chan = NULL;
+        }
+        wg_clear_wait_locked(chan->pool, task_id);
+        st_mutex_unlock(&chan->pool->mu);
+        st_mutex_unlock(&chan->mu);
+        goto sent_ok;
     } else if (chan->len < chan->cap) {
         size_t tail = (chan->head + chan->len) % chan->cap;
         memcpy(chan->buf + tail * chan->elem_size, item, chan->elem_size);
@@ -2692,9 +2720,10 @@ int slime_chan_recv_wait_blocking(slime_chan_t *chan, uint64_t deadline_ns, void
         return -1;
     }
 #if ST_HAS_FIBERS
-    st_fiber_t *fib = st_cur_fiber;
+    st_fiber_t *fib = st_get_cur_fiber();
 #endif
     for (;;) {
+    recv_retry: ;
         slime_task_id_t wake_sender = 0;
         st_mutex_lock(&chan->mu);
         if (chan->len > 0) {
@@ -2713,10 +2742,10 @@ int slime_chan_recv_wait_blocking(slime_chan_t *chan, uint64_t deadline_ns, void
                 chan->sent_total++;
                 bs->done = true;
                 wake_sender = bs->tid;
-                if (wake_sender == 0) {
+                slime_task_id_t wake_next_recv = chan->blk_recv_head ? chan->blk_recv_head->tid : 0;
+                if (wake_sender == 0 || (chan->blk_recv_head && wake_next_recv == 0)) {
                     chan_notify_locked(chan);
                 }
-                slime_task_id_t wake_next_recv = chan->blk_recv_head ? chan->blk_recv_head->tid : 0;
                 st_mutex_unlock(&chan->mu);
                 if (wake_sender != 0) {
                     wake_task(chan->pool, wake_sender);
@@ -2752,10 +2781,18 @@ int slime_chan_recv_wait_blocking(slime_chan_t *chan, uint64_t deadline_ns, void
                 record_send_res_locked(chan, wake_sender, 1, NULL);
                 break;
             }
+            slime_task_id_t wake_next_recv = (wake_sender != 0 && chan->blk_recv_head) ? chan->blk_recv_head->tid : 0;
+            bool notify_waiters = (wake_sender != 0 && chan->blk_recv_head && wake_next_recv == 0);
             st_mutex_unlock(&chan->pool->mu);
+            if (notify_waiters) {
+                chan_notify_locked(chan);
+            }
             st_mutex_unlock(&chan->mu);
             if (wake_sender != 0) {
                 wake_task(chan->pool, wake_sender);
+            }
+            if (wake_next_recv != 0) {
+                wake_task(chan->pool, wake_next_recv);
             }
             return 1;
         }
@@ -2824,7 +2861,7 @@ int slime_chan_recv_wait_blocking(slime_chan_t *chan, uint64_t deadline_ns, void
                 if (chan->len > 0) {
                     blk_unlink(&chan->blk_recv_head, &chan->blk_recv_tail, &chan->blk_recv_len, &node);
                     st_mutex_unlock(&chan->mu);
-                    break;
+                    goto recv_retry;
                 }
                 if (chan->closed) {
                     blk_unlink(&chan->blk_recv_head, &chan->blk_recv_tail, &chan->blk_recv_len, &node);
@@ -2901,7 +2938,7 @@ int slime_chan_send_wait_blocking(
         return -1;
     }
 #if ST_HAS_FIBERS
-    st_fiber_t *fib = st_cur_fiber;
+    st_fiber_t *fib = st_get_cur_fiber();
 #endif
     for (;;) {
         slime_task_id_t wake_recv = 0;
