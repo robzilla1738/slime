@@ -9,6 +9,7 @@
 #include "slime_store.h"
 
 #include <assert.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,6 +34,7 @@ typedef struct {
     uint8_t outcomes[64];
     bool saw_prestate;
     bool saw_record_gap;
+    bool saw_cap_call;
     size_t commit_intent_idx;
     size_t commit_outcome_idx;
     uint64_t prestate_schema_ver;
@@ -62,6 +64,9 @@ static void on_record(void *ctx, const slime_store_record_event_t *ev) {
     }
     if (ev->event_kind == SLIME_STORE_EV_RECORD_GAP) {
         log->saw_record_gap = true;
+    }
+    if (ev->event_kind == SLIME_STORE_EV_CAP_CALL) {
+        log->saw_cap_call = true;
     }
     if (ev->event_kind == SLIME_STORE_EV_TX_COMMIT_INTENT) {
         log->commit_intent_idx = log->count;
@@ -274,6 +279,108 @@ static void test_prestate_and_fault_matrix(void) {
     snprintf(aux, sizeof(aux), "%s-shm", path); unlink(aux);
 }
 
+static void test_exec_sql_recording_and_gap(void) {
+    slime_store_handle_t conn = 0, tx = 0;
+    assert(slime_store_v1_open(":memory:", 0, &conn) == SLIME_DB_OK);
+    assert(slime_store_v1_exec_sql(conn, "CREATE TABLE kv(id INTEGER PRIMARY KEY, val TEXT); INSERT INTO kv VALUES(1, 'init');", 0, NULL) == SLIME_DB_OK);
+
+    rec_log_t log;
+    memset(&log, 0, sizeof(log));
+    assert(slime_store_v1_set_recorder(conn, on_record, &log, 4096u) == SLIME_DB_OK);
+    assert(slime_store_v1_begin_immediate(conn, 0, &tx) == SLIME_DB_OK);
+    uint64_t changes = 0;
+    assert(slime_store_v1_exec_sql(conn, "UPDATE kv SET val = 'after' WHERE id = 1;", 0, &changes) == SLIME_DB_OK);
+    assert(changes == 1ULL);
+    assert(slime_store_v1_commit(tx) == SLIME_DB_OK);
+    assert(log.saw_prestate);
+    assert(log.saw_cap_call);
+    assert(!log.saw_record_gap);
+
+    /* DDL inside active recorded tx emits explicit RecordGap. */
+    memset(&log, 0, sizeof(log));
+    assert(slime_store_v1_begin_immediate(conn, 0, &tx) == SLIME_DB_OK);
+    assert(slime_store_v1_exec_sql(conn, "CREATE TABLE extra(id INTEGER);", 0, NULL) == SLIME_DB_OK);
+    assert(slime_store_v1_rollback(tx) == SLIME_DB_OK);
+    assert(log.saw_record_gap);
+    assert(slime_store_v1_close(conn) == SLIME_DB_OK);
+}
+
+typedef struct {
+    slime_store_handle_t conn;
+    slime_store_handle_t stmt;
+    slime_store_handle_t tx;
+    int rc;
+} race_arg_t;
+
+static void *race_close_cleanup(void *arg) {
+    race_arg_t *r = (race_arg_t *)arg;
+    uint32_t fin = 0;
+    bool rb = false;
+    (void)slime_store_v1_close_cleanup(r->conn, &fin, &rb);
+    return NULL;
+}
+
+static void *race_finalize(void *arg) {
+    race_arg_t *r = (race_arg_t *)arg;
+    (void)slime_store_v1_finalize(r->stmt);
+    return NULL;
+}
+
+static void *race_rollback(void *arg) {
+    race_arg_t *r = (race_arg_t *)arg;
+    (void)slime_store_v1_rollback(r->tx);
+    return NULL;
+}
+
+static void *race_slow_query(void *arg) {
+    race_arg_t *r = (race_arg_t *)arg;
+    slime_store_handle_t rows = 0;
+    r->rc = slime_store_v1_query_owned(r->stmt, 0, &rows);
+    if (r->rc == SLIME_DB_OK) {
+        (void)slime_store_v1_rows_free(rows);
+    }
+    return NULL;
+}
+
+static void test_concurrent_close_cleanup_and_cancel_interrupt(void) {
+    /* 1. Race close_cleanup against concurrent finalize and rollback (no UAF, no spin, no leak). */
+    for (int iter = 0; iter < 500; ++iter) {
+        slime_store_handle_t conn = 0, tx = 0, st = 0;
+        assert(slime_store_v1_open(":memory:", 0, &conn) == SLIME_DB_OK);
+        assert(slime_store_v1_begin_immediate(conn, 0, &tx) == SLIME_DB_OK);
+        assert(slime_store_v1_prepare(conn, "SELECT 1;", &st) == SLIME_DB_OK);
+        race_arg_t arg = { conn, st, tx, 0 };
+        pthread_t t_close, t_fin, t_rb;
+        assert(pthread_create(&t_close, NULL, race_close_cleanup, &arg) == 0);
+        assert(pthread_create(&t_fin, NULL, race_finalize, &arg) == 0);
+        assert(pthread_create(&t_rb, NULL, race_rollback, &arg) == 0);
+        pthread_join(t_close, NULL);
+        pthread_join(t_fin, NULL);
+        pthread_join(t_rb, NULL);
+    }
+
+    /* 2. set_cancelled interrupts an in-flight slow query immediately without blocking on conn->mu. */
+    slime_store_handle_t conn = 0, st = 0;
+    assert(slime_store_v1_open(":memory:", 0, &conn) == SLIME_DB_OK);
+    assert(slime_store_v1_prepare(
+        conn,
+        "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 20000000) SELECT SUM(x) FROM cnt;",
+        &st
+    ) == SLIME_DB_OK);
+    race_arg_t qarg = { conn, st, 0, 0 };
+    pthread_t t_q;
+    assert(pthread_create(&t_q, NULL, race_slow_query, &qarg) == 0);
+    usleep(10000);
+    uint64_t t0 = slime_store_v1_monotonic_now_ns();
+    assert(slime_store_v1_set_cancelled(conn, true) == SLIME_DB_OK);
+    uint64_t cancel_ms = (slime_store_v1_monotonic_now_ns() - t0) / 1000000ULL;
+    pthread_join(t_q, NULL);
+    assert(qarg.rc == SLIME_DB_ERR_CANCELLED);
+    assert(cancel_ms < 200ULL);
+    assert(slime_store_v1_finalize(st) == SLIME_DB_OK);
+    assert(slime_store_v1_close(conn) == SLIME_DB_OK);
+}
+
 static const char *g_kill_stage = NULL;
 
 static void kill_barrier_cb(void *ctx, slime_store_handle_t conn, slime_store_handle_t tx, const char *stage) {
@@ -444,6 +551,8 @@ static void test_five_barrier_crash_reopen(void) {
 
 int main(void) {
     test_prestate_and_fault_matrix();
+    test_exec_sql_recording_and_gap();
+    test_concurrent_close_cleanup_and_cancel_interrupt();
     test_five_barrier_crash_reopen();
     printf("slime-rt-store recording/prestate + fault matrix + 5-barrier crash-reopen tests PASS\n");
     return 0;
