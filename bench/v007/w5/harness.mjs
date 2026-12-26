@@ -411,14 +411,44 @@ async function runSplitMutationControl(wasmPath, work) {
 }
 
 async function runConnectionCapCheck(wasmPath, work) {
-  // Confirm server enforces maxConnections=128 & capacity=64 cleanly on Node reference.
-  const db = join(work, "cap1.sqlite");
-  const service = await startService({ database: db, wasm: wasmPath, capacity: 1 });
+  // Verify capacity=1 rejects a second concurrent import with 429 while writer is paused,
+  // and maxConnections=128 refuses a 129th live TCP connection until one closes.
+  const capDb = join(work, "cap1.pause");
+  const writerUrl = new URL("../../../apps/order_service/test/hooked_writer.mjs", import.meta.url);
+  const service = await startService({ database: capDb, wasm: wasmPath, capacity: 1, writerUrl });
+  const idle = [];
   try {
-    const [status, body] = await httpCall(service.port, "/import", ORDER_A);
-    assert.equal(status, 200);
-    assert.equal(body, REPLY_A[1]);
+    const first = httpCall(service.port, "/import", ORDER_A);
+    await waitForPaused(capDb);
+    assert.deepEqual(await httpCall(service.port, "/import", ORDER_B), PROBLEM(429, "queue_full"));
+    writeFileSync(capDb + ".resume", "");
+    assert.deepEqual(await first, REPLY_A);
+    assertMatchesModel(capDb, "A0", "cap1_after_429");
+
+    // Open 128 live keep-alive/idle TCP connections (server.maxConnections = 128).
+    for (let i = 0; i < 128; i++) {
+      const sock = connect(service.port, "127.0.0.1");
+      sock.on("error", () => {});
+      await once(sock, "connect");
+      idle.push(sock);
+    }
+    // Wait briefly so Node registers all 128 accepted sockets before probing #129.
+    await new Promise(resolve => setTimeout(resolve, 50));
+    await assert.rejects(
+      httpCall(service.port, "/health", undefined, { timeoutMs: 500 }),
+      "129th TCP connection must be refused/closed at maxConnections=128"
+    );
+
+    // Closing one idle socket must allow a fresh /health request to succeed again.
+    const freed = idle.pop();
+    const closed = once(freed, "close");
+    freed.destroy();
+    await closed;
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.deepEqual(await httpCall(service.port, "/health"), [200, '{"ok":true}']);
+    console.log("PASS connection_and_queue_caps: capacity=1 -> 429 queue_full, maxConnections=128 enforced and recovers");
   } finally {
+    for (const sock of idle) sock.destroy();
     await service.close();
   }
 }

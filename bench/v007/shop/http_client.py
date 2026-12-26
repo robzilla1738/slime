@@ -133,6 +133,8 @@ def send_half_close(
         sock.sendall(raw)
         wait_for_barrier()
         sock.shutdown(socket.SHUT_WR)
+        # Allow loopback TCP FIN to reach the server socket before stdin wakes its nonblocking select().
+        time.sleep(0.05)
         release_barrier()
         status, _, payload = read_http_response(sock)
         return status, payload

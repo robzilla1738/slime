@@ -2,13 +2,10 @@
 
 import argparse
 import concurrent.futures
-import json
-import sqlite3
 import sys
 import tempfile
 import threading
 import time
-from contextlib import closing
 from pathlib import Path
 
 from http_client import (
@@ -133,9 +130,12 @@ def verify_concurrent_48(spec: ServerSpec, work: Path) -> None:
             expected.check(db)
 
     db_burst = work / "race_burst_48.db"
-    burst_expected = LedgerModel()
-    exp_a = burst_expected.post(ORDER_A)
-    exp_b = burst_expected.post(ORDER_B)
+    ab_model = LedgerModel()
+    ab_pair = (ab_model.post(ORDER_A), ab_model.post(ORDER_B))
+    ba_model = LedgerModel()
+    ba_b = ba_model.post(ORDER_B)
+    ba_a = ba_model.post(ORDER_A)
+    ba_pair = (ba_a, ba_b)
     with launch_server(spec, db_burst) as server:
         # Fire all 48 clients simultaneously (24 for A, 24 for B).
         bodies = [ORDER_A if i % 2 == 0 else ORDER_B for i in range(48)]
@@ -148,26 +148,25 @@ def verify_concurrent_48(spec: ServerSpec, work: Path) -> None:
         with concurrent.futures.ThreadPoolExecutor(max_workers=48) as pool:
             results = list(pool.map(submit_synced, bodies))
 
-        # Order A and B may serialize in either order; inspect receipts directly.
         a_replies = {res for body, res in zip(bodies, results) if body is ORDER_A}
         b_replies = {res for body, res in zip(bodies, results) if body is ORDER_B}
         if len(a_replies) != 1 or len(b_replies) != 1:
             raise AssertionError(f"concurrent replies diverged: A={a_replies!r} B={b_replies!r}")
         a_reply = next(iter(a_replies))
         b_reply = next(iter(b_replies))
-        if a_reply[0] != 201 or b_reply[0] != 201:
-            raise AssertionError(f"unexpected concurrent status: A={a_reply!r} B={b_reply!r}")
+        observed_pair = (a_reply, b_reply)
+        if observed_pair == ab_pair:
+            matched_model = ab_model
+        elif observed_pair == ba_pair:
+            matched_model = ba_model
+        else:
+            raise AssertionError(
+                f"concurrent replies match neither A->B nor B->A serialization:\n"
+                f"  observed={observed_pair!r}\n  ab={ab_pair!r}\n  ba={ba_pair!r}"
+            )
         _assert_response(send_request(server.port, ORDER_A), a_reply, "burst_retry_A")
         _assert_response(send_request(server.port, ORDER_B), b_reply, "burst_retry_B")
-        with closing(sqlite3.connect(db_burst.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
-            bal = conn.execute("SELECT stock, reserved, ledger FROM balance").fetchone()
-            rows = conn.execute("SELECT id, sku, qty, response FROM receipts ORDER BY id").fetchall()
-        if bal != (5, 0, 7500) or len(rows) != 2:
-            raise AssertionError(f"burst DB state wrong: balance={bal} rows={rows!r}")
-        if rows[0][3] != a_reply[1] or rows[1][3] != b_reply[1]:
-            raise AssertionError("burst stored receipt bytes differ from returned bytes")
-        if {a_reply, b_reply} == {exp_a, exp_b}:
-            burst_expected.check(db_burst)
+        matched_model.check(db_burst)
     print("PASS concurrent_48: 3x16 waves and 48-client simultaneous burst verified")
 
 
@@ -256,6 +255,8 @@ def verify_aborts_499_504(spec: ServerSpec, work: Path) -> None:
         else:
             raise AssertionError("expected client deadline timeout while paused at before_commit")
         _expect_event(server, "before_commit")
+        # Allow loopback TCP FIN from client timeout close to reach the server before releasing.
+        time.sleep(0.05)
         server.release()
         time.sleep(0.05)
         expected.check(db)

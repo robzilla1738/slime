@@ -251,7 +251,8 @@ def main() -> None:
             "warm_commit": warm_commit_ns,
             "warm_retry": warm_retry_ns,
         },
-        "note": "Python reference includes Python interpreter RSS and omits interpreter bytes from shop.so inventory.",
+        **({"note": "Python reference includes Python interpreter RSS and omits interpreter bytes from shop.so inventory."}
+           if args.library is not None else {}),
     }
     text = json.dumps(report, indent=2) + "\n"
     out_path = args.out or (work / "scorecard.json")
