@@ -7,6 +7,7 @@ const codeInput = $("code-input");
 const codeHighlight = $("code-highlight");
 const gutter = $("gutter");
 const exampleSelect = $("example-select");
+const editionSelect = $("edition-select");
 const entrySelect = $("entry-select");
 const statusPill = $("status-pill");
 const cursorPos = $("cursor-pos");
@@ -31,6 +32,7 @@ let engine = null;
 let demoManifest = null;
 let activeTab = "rewind";
 let activeShaderLang = "wgsl";
+let activeEdition = "0.5";
 let activeDemoId = "physics";
 let activeLedgerId = "order_policy";
 let currentExample = EXAMPLES[0];
@@ -174,19 +176,20 @@ $("btn-share").addEventListener("click", async () => {
 
 // Editor gutter, syntax highlighting, & cursor tracking
 const SLIME_KEYWORDS = new Set([
-  "assert", "break", "capability", "const", "continue", "else", "enum", "extern",
+  "assert", "break", "capability", "comptime", "const", "continue", "else", "enum", "extern",
   "fn", "for", "forall", "if", "impl", "in", "let", "loop", "match", "mod", "mut",
   "pub", "return", "self", "struct", "take", "test", "trait", "type", "use",
-  "uses", "where", "while", "with",
+  "uses", "view", "where", "while", "with",
 ]);
 const SLIME_TYPES = new Set([
   "Self", "Option", "Result", "Vec", "Map", "Set", "Some", "None", "Ok", "Err", "String",
+  "Owned", "StrSpan", "FmtError", "Shared",
   "bool", "char", "str", "i8", "i16", "i32", "i64", "i128", "isize",
   "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64",
   "vec2", "vec3", "vec4", "vec2i", "vec3i", "vec4i", "vec2u", "vec3u", "vec4u",
   "mat2", "mat3", "mat4", "table", "columns", "gpu_buf", "gpu_columns",
 ]);
-const SLIME_BUILTINS = new Set(["print", "println"]);
+const SLIME_BUILTINS = new Set(["print", "println", "fmt_into", "dbg"]);
 const MULTI_OPS = [
   "..=", "<<=", ">>=", "..", "->", "=>", "==", "!=", "<=", ">=",
   "&&", "||", "<<", ">>", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
@@ -514,6 +517,8 @@ function loadExample(id, preserveTab = false) {
   currentExample = found;
   isBrokenMode = false;
   exampleSelect.value = found.id;
+  activeEdition = found.edition || "0.5";
+  if (editionSelect) editionSelect.value = activeEdition;
   codeInput.value = found.source;
   syncExclToggle();
   syncEditorView();
@@ -537,6 +542,14 @@ function loadExample(id, preserveTab = false) {
 }
 
 exampleSelect.addEventListener("change", () => loadExample(exampleSelect.value));
+if (editionSelect) {
+  editionSelect.addEventListener("change", () => {
+    activeEdition = editionSelect.value === "0.4" ? "0.4" : "0.5";
+    lastTrace = null;
+    lastProve = null;
+    if (engine) runAll();
+  });
+}
 
 // Compiler operations
 function setStatus(cls, text) {
@@ -560,7 +573,7 @@ function populateEntrySelect(functions, preferred) {
 function runCheck(preferredEntry) {
   if (!engine) return null;
   const t0 = performance.now();
-  const res = engine.check(codeInput.value);
+  const res = engine.check(codeInput.value, { edition: activeEdition });
   const ms = (performance.now() - t0).toFixed(1);
   lastDiags = res.diagnostics || [];
   const errs = lastDiags.filter((d) => d.severity === "error").length;
@@ -587,12 +600,12 @@ function refreshRewind(explicitEntry) {
   const entry = explicitEntry || entrySelect.value || "main";
   const target = currentExample?.rewindTarget || "";
   if (!lastTrace) {
-    lastTrace = engine.recordTrace(codeInput.value, entry, 200_000, { target });
+    lastTrace = engine.recordTrace(codeInput.value, entry, 200_000, { target, edition: activeEdition });
     recordedBaselineCaps = lastTrace.caps || [];
-    lastProve = engine.proveEdit(codeInput.value, entry, recordedBaselineCaps, 200_000, { target });
+    lastProve = engine.proveEdit(codeInput.value, entry, recordedBaselineCaps, 200_000, { target, edition: activeEdition });
     rewindStep = Math.max(1, lastTrace.events?.length || 1);
   } else {
-    lastProve = engine.proveEdit(codeInput.value, entry, recordedBaselineCaps, 200_000, { target });
+    lastProve = engine.proveEdit(codeInput.value, entry, recordedBaselineCaps, 200_000, { target, edition: activeEdition });
     if (lastProve.events?.length) {
       lastTrace = {
         ...lastTrace,
@@ -744,7 +757,7 @@ function runProgram(explicitEntry) {
   if (!engine) return;
   const entry = explicitEntry || entrySelect.value || "main";
   const t0 = performance.now();
-  lastRun = engine.run(codeInput.value, entry, 2_000_000);
+  lastRun = engine.run(codeInput.value, entry, 2_000_000, { edition: activeEdition });
   lastRun.elapsedMs = (performance.now() - t0).toFixed(1);
   if (lastRun.diagnostics) {
     lastDiags = lastRun.diagnostics;
@@ -1010,7 +1023,7 @@ function renderDiagnosticsPanel(res) {
 // MIR panel
 function refreshMir() {
   if (!engine) return;
-  lastMir = engine.inspectMir(codeInput.value);
+  lastMir = engine.inspectMir(codeInput.value, { edition: activeEdition });
   const panel = panels.mir;
   panel.replaceChildren();
   if (!lastMir.ok) {
@@ -1192,7 +1205,7 @@ async function startShaderPreview(canvas, statusEl) {
 function refreshShaders() {
   if (!engine) return;
   if (gpuPreviewCleanup) { gpuPreviewCleanup(); gpuPreviewCleanup = null; }
-  lastShaders = engine.emitShaders(codeInput.value);
+  lastShaders = engine.emitShaders(codeInput.value, { edition: activeEdition });
   const panel = panels.shaders;
   panel.replaceChildren();
   if (!lastShaders.ok) {
@@ -1292,7 +1305,7 @@ function refreshShaders() {
 // Tests panel
 function refreshTests() {
   if (!engine) return;
-  lastTests = engine.runTests(codeInput.value, 2_000_000);
+  lastTests = engine.runTests(codeInput.value, 2_000_000, { edition: activeEdition });
   const panel = panels.tests;
   panel.replaceChildren();
   const tests = lastTests.tests || [];

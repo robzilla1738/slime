@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use slime_diagnostics::{Diagnostic, SourceMap, Span};
 use slime_hir::ModuleScopes;
 use slime_syntax::ast::{Ident, Item, ItemKind, Module, UseSuffix};
-use slime_syntax::parse;
+use slime_syntax::{parse_with_edition, Edition};
 
 pub(crate) struct VirtualProject {
     pub(crate) sources: SourceMap,
@@ -18,11 +18,12 @@ pub(crate) fn load_project(
     entry_name: &str,
     entry_source: &str,
     extra_files: &BTreeMap<String, String>,
+    edition: Edition,
 ) -> Result<VirtualProject, (SourceMap, Vec<Diagnostic>)> {
     let mut sources = SourceMap::new();
     let mut diagnostics = Vec::new();
     let entry_id = sources.add_file(entry_name, entry_source);
-    let parsed_entry = parse(entry_id, entry_source);
+    let parsed_entry = parse_with_edition(entry_id, entry_source, edition);
     diagnostics.extend(parsed_entry.diagnostics.into_vec());
 
     let has_imports = parsed_entry
@@ -56,6 +57,7 @@ pub(crate) fn load_project(
     let mut resolver = Resolver {
         sources,
         extra_files,
+        edition,
         diagnostics,
         scopes: ModuleScopes::default(),
         loaded: BTreeSet::new(),
@@ -136,6 +138,7 @@ fn collect_imports(
 struct Resolver<'a> {
     sources: SourceMap,
     extra_files: &'a BTreeMap<String, String>,
+    edition: Edition,
     diagnostics: Vec<Diagnostic>,
     scopes: ModuleScopes,
     loaded: BTreeSet<String>,
@@ -240,7 +243,13 @@ impl<'a> Resolver<'a> {
             return;
         }
         let file_id = self.sources.add_file(display_path, source);
-        let parsed = parse(file_id, source);
+        // Embedded `std/` modules use Edition 0.4 string literals (e.g. JSON `"{"`/`"}"`).
+        let mod_edition = if mod_key.starts_with("std.") {
+            Edition::V04
+        } else {
+            self.edition
+        };
+        let parsed = parse_with_edition(file_id, source, mod_edition);
         self.diagnostics.extend(parsed.diagnostics.into_vec());
 
         let prefix = mod_key.replace('.', "__");

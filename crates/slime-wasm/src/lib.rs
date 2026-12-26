@@ -211,4 +211,30 @@ pub fn main() -> i32 uses { Clock } {
             "got {p_skip}"
         );
     }
+
+    #[test]
+    fn defaults_to_edition_05_and_honors_edition_04() {
+        let interp_src = r#"
+pub fn main() -> i32 {
+    let x = 3.14159f64
+    println("pi={x:.2}")
+    if "pi={x:.2}" == "pi=3.14" { 1 } else { 0 }
+}
+"#;
+        // Default edition is 0.5 -> interpolates.
+        let (ok, res05) = run_json(&req(interp_src));
+        assert!(ok, "edition 0.5 interp failed: {res05}");
+        assert!(res05.contains("\"value\":\"1\"") && res05.contains("\"stdout\":\"pi=3.14\\n\""), "got {res05}");
+
+        // Explicit edition 0.4 -> keeps literal braces.
+        let req04 = req(interp_src).replacen("{", "{\"edition\":\"0.4\",", 1);
+        let (ok04, res04) = run_json(&req04);
+        assert!(ok04, "edition 0.4 run failed: {res04}");
+        assert!(res04.contains("\"value\":\"0\"") && res04.contains("\"stdout\":\"pi={x:.2}\\n\""), "got {res04}");
+
+        // Invalid edition returns clean error.
+        let bad_req = req(interp_src).replacen("{", "{\"edition\":\"0.9\",", 1);
+        let (ok_bad, res_bad) = check_json(&bad_req);
+        assert!(!ok_bad && res_bad.contains("unsupported edition"), "got {res_bad}");
+    }
 }

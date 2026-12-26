@@ -27,7 +27,7 @@ pub(crate) struct JitSyncState {
     atomic_bools: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     chans: Mutex<HashMap<u64, Arc<Chan<Vec<u8>>>>>,
     locks: Mutex<HashMap<u64, Arc<Lock<Vec<u8>>>>>,
-    lock_holders: Mutex<HashMap<u64, TaskId>>,
+    lock_holders: Mutex<HashMap<u64, (TaskId, std::thread::ThreadId)>>,
     scopes: Mutex<HashMap<u64, Vec<ScopeItem>>>,
 }
 
@@ -62,6 +62,54 @@ impl JitSyncState {
         let p = Arc::new(TaskPool::new(ScheduleMode::WorkStealing { threads: 4 }, None));
         *guard = Some(Arc::clone(&p));
         p
+    }
+    fn lock_acquire(&self, handle: u64) -> u32 {
+        let lk = self.locks.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
+        let Some(lk) = lk else { return TrapCode::StaleHandle as u32 };
+        let me = std::thread::current().id();
+        if self
+            .lock_holders
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&handle)
+            .is_some_and(|(_, owner)| *owner == me)
+        {
+            return TrapCode::Panic as u32;
+        }
+        let tid = self.next_task_id();
+        while !lk.poll_acquire(tid) {
+            std::thread::yield_now();
+        }
+        self.lock_holders
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(handle, (tid, me));
+        0
+    }
+
+    fn lock_release(&self, handle: u64) -> u32 {
+        let lk = self.locks.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
+        let Some(lk) = lk else { return TrapCode::StaleHandle as u32 };
+        let me = std::thread::current().id();
+        let tid = {
+            let mut holders = self.lock_holders.lock().unwrap_or_else(|e| e.into_inner());
+            match holders.get(&handle).copied() {
+                Some((tid, owner)) if owner == me => {
+                    holders.remove(&handle);
+                    tid
+                }
+                _ => return TrapCode::Panic as u32,
+            }
+        };
+        if lk.release(tid).is_ok() { 0 } else { TrapCode::Panic as u32 }
+    }
+
+    fn lock_drop(&self, handle: u64) -> bool {
+        let removed = self.locks.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle).is_some();
+        if removed {
+            self.lock_holders.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
+        }
+        removed
     }
 }
 
@@ -390,30 +438,11 @@ pub(super) extern "C" fn rt_lock_new(
 }
 
 pub(super) extern "C" fn rt_lock_acquire(ctx: *mut JitContext, handle: u64) -> u32 {
-    with_host_mut(ctx, |host| {
-        let lk = host.sync.locks.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
-        let Some(lk) = lk else { return TrapCode::StaleHandle as u32 };
-        let tid = host.sync.next_task_id();
-        while !lk.poll_acquire(tid) {
-            std::thread::yield_now();
-        }
-        host.sync.lock_holders.lock().unwrap_or_else(|e| e.into_inner()).insert(handle, tid);
-        0
-    })
-    .unwrap_or(TrapCode::Panic as u32)
+    with_host_mut(ctx, |host| host.sync.lock_acquire(handle)).unwrap_or(TrapCode::Panic as u32)
 }
 
 pub(super) extern "C" fn rt_lock_release(ctx: *mut JitContext, handle: u64) -> u32 {
-    with_host_mut(ctx, |host| {
-        let lk = host.sync.locks.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
-        let Some(lk) = lk else { return TrapCode::StaleHandle as u32 };
-        let Some(tid) = host.sync.lock_holders.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle) else {
-            return TrapCode::Panic as u32;
-        };
-        let _ = lk.release(tid);
-        0
-    })
-    .unwrap_or(TrapCode::Panic as u32)
+    with_host_mut(ctx, |host| host.sync.lock_release(handle)).unwrap_or(TrapCode::Panic as u32)
 }
 
 pub(super) extern "C" fn rt_lock_with(
@@ -462,7 +491,7 @@ pub(super) extern "C" fn rt_lock_with(
 
 pub(super) extern "C" fn rt_lock_drop(ctx: *mut JitContext, handle: u64) -> u32 {
     with_host_mut(ctx, |host| {
-        if host.sync.locks.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle).is_none() {
+        if !host.sync.lock_drop(handle) {
             return TrapCode::StaleHandle as u32;
         }
         host.free_count += 1;
@@ -647,4 +676,41 @@ pub(super) extern "C" fn rt_par_for_reduce(
         return TrapCode::Panic as u32;
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lock_holders_enforces_owner_and_clears_on_drop() {
+        let sync = Arc::new(JitSyncState::new());
+        let id = sync.alloc_id();
+        sync.locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, Lock::new(vec![1u8; 8], "test_lock", None, None, None));
+
+        assert_eq!(sync.lock_acquire(id), 0);
+        // Same-thread reentry fails fast instead of spinning forever.
+        assert_eq!(sync.lock_acquire(id), TrapCode::Panic as u32);
+
+        // A different thread must not be allowed to release another thread's lock.
+        let other = Arc::clone(&sync);
+        let wrong_rc = std::thread::spawn(move || other.lock_release(id))
+            .join()
+            .expect("thread join");
+        assert_eq!(wrong_rc, TrapCode::Panic as u32);
+
+        assert_eq!(sync.lock_release(id), 0);
+        assert_eq!(sync.lock_release(id), TrapCode::Panic as u32);
+
+        // Dropping while held clears lock_holders immediately and invalidates subsequent ops.
+        assert_eq!(sync.lock_acquire(id), 0);
+        assert!(sync.lock_drop(id));
+        assert!(sync.lock_holders.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        assert_eq!(sync.lock_acquire(id), TrapCode::StaleHandle as u32);
+        assert_eq!(sync.lock_release(id), TrapCode::StaleHandle as u32);
+        assert!(!sync.lock_drop(id));
+    }
 }

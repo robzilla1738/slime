@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use slime_check::{check_module_for_target, PointerWidth};
+use slime_check::{check_module_for_target_with_edition, PointerWidth};
 use slime_diagnostics::{
     render_diagnostics_human, render_diagnostics_json, ColorMode, Diagnostic, FileId, RenderConfig,
     SourceMap, Span,
@@ -19,7 +19,7 @@ use slime_replay::{
     ReplayToken, REPLAY_TOKEN_VERSION,
 };
 use slime_stdlib::{get_module as get_std_module, StdLayer, ALL_MODULES as STD_MODULES};
-use slime_syntax::format_source;
+use slime_syntax::{format_source, Edition};
 use slime_vm::{ColumnsInstance, TableInstance, Value, Vm, VmConfig, VmError};
 
 use crate::json::{parse_json, write_json_str, write_opt_str, JsonValue};
@@ -39,6 +39,7 @@ pub(crate) struct Request {
     pub(crate) fuzz_cases: usize,
     pub(crate) seed: u64,
     pub(crate) pointer_width: PointerWidth,
+    pub(crate) edition: Edition,
 }
 
 pub(crate) fn parse_request(req_json: &str) -> Result<Request, String> {
@@ -97,6 +98,19 @@ pub(crate) fn parse_request(req_json: &str) -> Result<Request, String> {
         Some(64) => PointerWidth::W64,
         _ => PointerWidth::W32,
     };
+    let edition = match obj.get("edition") {
+        None | Some(JsonValue::Null) => Edition::V05,
+        Some(v) => match v.as_str() {
+            Some("0.5") => Edition::V05,
+            Some("0.4") => Edition::V04,
+            Some(other) => {
+                return Err(format!(
+                    "unsupported edition `{other}` (expected `0.4` or `0.5`)"
+                ));
+            }
+            None => return Err("field `edition` must be a string (`0.4` or `0.5`)".to_owned()),
+        },
+    };
     Ok(Request {
         source,
         file,
@@ -107,6 +121,7 @@ pub(crate) fn parse_request(req_json: &str) -> Result<Request, String> {
         fuzz_cases,
         seed,
         pointer_width,
+        edition,
     })
 }
 
@@ -142,7 +157,7 @@ pub(crate) struct CheckedUnit {
 }
 
 fn compile_checked(req: &Request) -> Result<CheckedUnit, (SourceMap, Vec<Diagnostic>)> {
-    let project = load_project(&req.file, &req.source, &req.files)?;
+    let project = load_project(&req.file, &req.source, &req.files, req.edition)?;
     let hir = lower_scoped_module(
         ModuleId(0),
         &project.module,
@@ -153,7 +168,7 @@ fn compile_checked(req: &Request) -> Result<CheckedUnit, (SourceMap, Vec<Diagnos
     if diagnostics.iter().any(Diagnostic::is_error) {
         return Err((project.sources, diagnostics));
     }
-    let check = check_module_for_target(&hir, req.pointer_width);
+    let check = check_module_for_target_with_edition(&hir, req.pointer_width, req.edition);
     diagnostics.extend(check.diagnostics.clone().into_vec());
     if diagnostics.iter().any(Diagnostic::is_error) {
         return Err((project.sources, diagnostics));
