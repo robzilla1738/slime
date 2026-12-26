@@ -1275,8 +1275,19 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
         None
     };
 
-    if req.bundle_html && app_adapter.is_none() {
-        return Err("--bundle-html requires a runnable Slime app with init and step exports".into());
+    // A package exporting `stage_frame` is a whole application: it draws,
+    // listens and sounds through the generic stage host.
+    let stage = req.bundle_html
+        && req.lib
+        && interop_opt.as_ref().is_some_and(|em| em.functions.iter().any(|f| f.name == "stage_frame"));
+    if stage {
+        for name in crate::stage::EXPORTS {
+            if !interop_opt.as_ref().is_some_and(|em| em.functions.iter().any(|f| f.name == name)) {
+                return Err(format!("a stage application must also export `{name}`"));
+            }
+        }
+    } else if req.bundle_html && app_adapter.is_none() {
+        return Err("--bundle-html requires a runnable Slime app with init and step exports, or a library exporting `stage_frame`".into());
     }
 
     let mut c_entries = String::new();
@@ -1468,7 +1479,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 simd128,
                 opt_level: opt,
                 strip_wasm: !req.debug,
-                host_allocator: req.host_allocator,
+                host_allocator: req.host_allocator || stage,
                 profile: mir_profile,
                 wasm_exports,
                 export_aliases,
@@ -1542,7 +1553,11 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 }
             }
 
-            if req.bundle_html {
+            if stage {
+                let html_out = out_dir.join(format!("{stem}.html"));
+                crate::stage::bundle(&stem, &wasm_out, wgsl_path.as_deref(), manifest_path.as_deref(), &html_out)?;
+                artifacts.push(html_out.display().to_string());
+            } else if req.bundle_html {
                 let bundler = find_repo_bundler()
                     .ok_or_else(|| "could not locate tools/bundle_web.mjs".to_owned())?;
                 let html_out = out_dir.join(format!("{stem}.html"));

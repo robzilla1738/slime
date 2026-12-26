@@ -1,0 +1,361 @@
+//! The car, sculpted from lofts, wings and tubes. Metres; the origin lies on
+//! the ground between the axles, z points forward. It comes in parts, because
+//! wheels turn, steer and travel and the rear flap opens.
+use gp_math.{PI, TAU, HALF_PI, sat, lerpf, sstep, norm3, fu, axes_euler, axes_id}
+use gp_mesh.{Clay, Stand, stand_id, onto_ax, onto}
+
+pub const FRONT_Z: f32 = 1.72
+pub const REAR_Z: f32 = -1.68
+pub const FRONT_X: f32 = 0.80
+pub const REAR_X: f32 = 0.755
+pub const FRONT_R: f32 = 0.355
+pub const REAR_R: f32 = 0.358
+/// The hinge of the rear flap, and the one of the front.
+pub const FLAP_Y: f32 = 0.905
+pub const FLAP_Z: f32 = -2.22
+
+pub const BODY: u32 = 0u32
+pub const FLAP: u32 = 1u32
+pub const TYRE_F: u32 = 2u32
+pub const TYRE_R: u32 = 3u32
+pub const COVER: u32 = 4u32
+pub const PARTS: u32 = 5u32
+pub const LEVELS: u32 = 3u32
+
+const PAINT: f32 = 20.0
+const CARBON: f32 = 21.0
+const TYRE: f32 = 22.0
+const METAL: f32 = 23.0
+const PLAIN: f32 = 24.0
+const LAMP: f32 = 25.0
+const HELMET: f32 = 26.0
+const GLASS: f32 = 27.0
+const DISC: f32 = 28.0
+
+const TUB: [f32; 88] = [
+    2.62, 0.0, 0.055, 0.300, 0.215, 0.255, 2.2, 2.2,
+    2.54, 0.0, 0.112, 0.345, 0.190, 0.262, 2.4, 2.4,
+    2.25, 0.0, 0.138, 0.420, 0.205, 0.305, 2.6, 2.6,
+    1.85, 0.0, 0.170, 0.520, 0.232, 0.370, 3.0, 3.0,
+    1.45, 0.0, 0.215, 0.605, 0.238, 0.420, 3.4, 3.4,
+    1.05, 0.0, 0.268, 0.665, 0.205, 0.440, 3.8, 3.4,
+    0.65, 0.0, 0.318, 0.700, 0.140, 0.440, 4.0, 3.4,
+    0.20, 0.0, 0.350, 0.712, 0.090, 0.430, 4.2, 3.6,
+    -0.20, 0.0, 0.355, 0.735, 0.080, 0.420, 3.6, 3.6,
+    -0.55, 0.0, 0.330, 0.745, 0.080, 0.400, 2.8, 3.6,
+    -0.90, 0.0, 0.280, 0.700, 0.080, 0.380, 2.4, 3.6
+]
+const COWL: [f32; 72] = [
+    -0.16, 0.0, 0.085, 0.930, 0.800, 0.870, 2.6, 2.6,
+    -0.22, 0.0, 0.128, 0.965, 0.745, 0.870, 2.8, 2.8,
+    -0.34, 0.0, 0.150, 0.968, 0.500, 0.840, 2.6, 2.6,
+    -0.60, 0.0, 0.190, 0.930, 0.300, 0.700, 1.9, 2.6,
+    -0.95, 0.0, 0.225, 0.850, 0.200, 0.560, 1.6, 2.6,
+    -1.30, 0.0, 0.205, 0.755, 0.180, 0.480, 1.6, 2.6,
+    -1.65, 0.0, 0.150, 0.640, 0.200, 0.420, 1.8, 2.4,
+    -1.95, 0.0, 0.098, 0.520, 0.240, 0.370, 2.0, 2.2,
+    -2.12, 0.0, 0.070, 0.440, 0.270, 0.350, 2.0, 2.0
+]
+const POD: [f32; 80] = [
+    0.62, 0.530, 0.150, 0.620, 0.470, 0.550, 4.5, 3.0,
+    0.56, 0.532, 0.172, 0.640, 0.440, 0.548, 4.5, 3.2,
+    0.40, 0.528, 0.196, 0.648, 0.350, 0.532, 4.2, 2.6,
+    0.05, 0.505, 0.225, 0.640, 0.215, 0.500, 3.6, 1.9,
+    -0.35, 0.465, 0.250, 0.605, 0.130, 0.455, 3.0, 1.9,
+    -0.75, 0.405, 0.255, 0.540, 0.100, 0.390, 2.5, 2.1,
+    -1.10, 0.330, 0.225, 0.460, 0.095, 0.325, 2.2, 2.3,
+    -1.45, 0.240, 0.170, 0.385, 0.100, 0.275, 2.0, 2.4,
+    -1.75, 0.165, 0.110, 0.330, 0.120, 0.240, 2.0, 2.4,
+    -1.95, 0.110, 0.060, 0.300, 0.160, 0.235, 2.0, 2.0
+]
+
+/// A ring turned around the x axis from (radius, x, texture v) points that
+/// run towards larger x.
+@no_alloc
+fn ring(mut c: Clay, k: [vec3], n: u32, sides: u32) {
+    let m = c.steps(sides, 10u32)
+    let v0 = c.v
+    let i0 = c.i
+    for i in 0u32..m + 1u32 {
+        let a = i.to_f32() / m.to_f32()
+        let sn = (a * TAU).sin()
+        let cs = (a * TAU).cos()
+        for j in 0u32..n { c.vert(vec3(k[j].y, k[j].x * cs, k[j].x * sn), vec3(0.0, 1.0, 0.0), a, k[j].z) }
+    }
+    c.weave(v0, m + 1u32, n, false)
+    c.smooth(v0, i0)
+    for j in 0u32..n { c.seam(v0, v0 + j, v0 + m * n + j) }
+}
+@no_alloc
+fn tyre(mut c: Clay, r: f32, half: f32) {
+    c.paint(TYRE, vec3(1.0, 1.0, 1.0))
+    let rim = 0.236
+    let k = [
+        vec3(rim, 0.0 - half * 0.80, 2.0), vec3(rim + 0.030, 0.0 - half * 0.97, 1.82), vec3(lerpf(rim, r, 0.55), 0.0 - half * 1.02, 1.50),
+        vec3(r - 0.034, 0.0 - half * 0.985, 1.16), vec3(r - 0.012, 0.0 - half * 0.93, 1.03), vec3(r - 0.003, 0.0 - half * 0.80, 0.95),
+        vec3(r, 0.0 - half * 0.35, 0.7), vec3(r, half * 0.35, 0.3),
+        vec3(r - 0.003, half * 0.80, 0.05), vec3(r - 0.012, half * 0.93, 1.03), vec3(r - 0.034, half * 0.985, 1.16),
+        vec3(lerpf(rim, r, 0.55), half * 1.02, 1.50), vec3(rim + 0.030, half * 0.97, 1.82), vec3(rim, half * 0.80, 2.0)
+    ]
+    ring(mut c, k, 14u32, 56u32)
+    // Rim: a barrel, a lip and a dished cover with blades.
+    c.paint(METAL, vec3(0.20, 0.20, 0.21))
+    c.knobs(0.32, 1.0, 0.0)
+    let o = half * 0.80
+    ring(mut c, [vec3(rim + 0.001, o - 0.004, 0.0), vec3(rim - 0.004, o + 0.006, 0.5), vec3(rim - 0.016, o + 0.004, 1.0), vec3(rim - 0.022, o - 0.012, 1.0)], 4u32, 48u32)
+    c.paint(METAL, vec3(0.050, 0.052, 0.056))
+    c.knobs(0.38, 1.0, 0.0)
+    ring(mut c, [vec3(rim - 0.020, o - 0.014, 0.0), vec3(rim * 0.60, o - 0.036, 0.4), vec3(rim * 0.30, o - 0.026, 0.8), vec3(0.052, o - 0.014, 1.0)], 4u32, 48u32)
+    if c.fine > 0.4 {
+        c.paint(METAL, vec3(0.16, 0.16, 0.17))
+        c.knobs(0.30, 1.0, 0.0)
+        for i in 0u32..10u32 {
+            let a = i.to_f32() / 10.0 * TAU
+            let p = |q: f32, w: f32, x: f32| vec3(x, q * (a + w).cos(), q * (a + w).sin())
+            let x0 = o - 0.012
+            c.quad(p(rim - 0.022, 0.07, x0), p(rim - 0.022, -0.07, x0), p(0.07, -0.16, x0 + 0.004), p(0.07, 0.16, x0 + 0.004))
+            c.quad(p(rim - 0.022, -0.07, x0), p(rim - 0.022, -0.07, x0 - 0.022), p(0.07, -0.16, x0 - 0.018), p(0.07, -0.16, x0 + 0.004))
+            c.quad(p(rim - 0.022, 0.07, x0 - 0.022), p(rim - 0.022, 0.07, x0), p(0.07, 0.16, x0 + 0.004), p(0.07, 0.16, x0 - 0.018))
+        }
+    }
+    // Wheel nut.
+    c.paint(METAL, vec3(0.75, 0.10, 0.06))
+    c.knobs(0.25, 1.0, 0.0)
+    ring(mut c, [vec3(0.050, o - 0.014, 0.0), vec3(0.046, o + 0.012, 0.0), vec3(0.030, o + 0.016, 0.0), vec3(0.0005, o + 0.016, 0.0)], 4u32, 20u32)
+    // Inside: the disc glows when it is hot.
+    c.paint(DISC, vec3(0.1, 0.1, 0.1))
+    ring(mut c, [vec3(0.165, 0.0 - half * 0.30, 0.0), vec3(0.166, 0.0 - half * 0.10, 1.0)], 2u32, 40u32)
+    c.paint(PLAIN, vec3(0.02, 0.02, 0.02))
+    c.knobs(0.7, 0.0, 0.0)
+    ring(mut c, [vec3(0.0005, 0.0 - half * 0.72, 0.0), vec3(0.150, 0.0 - half * 0.72, 0.0), vec3(rim - 0.004, 0.0 - half * 0.78, 1.0)], 3u32, 32u32)
+}
+
+@no_alloc
+fn front_wing(mut c: Clay) {
+    // Main plane, then two flaps stacked behind it.
+    c.paint(CARBON, vec3(1.0, 1.0, 1.0))
+    let main = [
+        0.0, 0.150, 2.700, 0.215, 0.06, 0.10, 0.02,
+        0.16, 0.146, 2.700, 0.225, 0.06, 0.11, 0.03,
+        0.40, 0.108, 2.665, 0.260, 0.09, 0.12, 0.05,
+        0.68, 0.096, 2.600, 0.255, 0.10, 0.11, 0.05,
+        0.895, 0.112, 2.520, 0.215, 0.09, 0.09, 0.03
+    ]
+    c.foil(main, 5u32, 4u32, 0.0, 1.0)
+    c.paint(PAINT, vec3(1.0, 1.0, 1.0))
+    c.knobs(1.0 / 255.0, 0.0, 0.0)
+    let two = [
+        0.14, 0.185, 2.500, 0.110, 0.30, 0.10, 0.05,
+        0.40, 0.158, 2.440, 0.165, 0.34, 0.10, 0.07,
+        0.68, 0.148, 2.375, 0.165, 0.36, 0.10, 0.07,
+        0.895, 0.158, 2.330, 0.130, 0.30, 0.09, 0.05
+    ]
+    c.foil(two, 4u32, 4u32, 0.0, 1.0)
+    c.paint(PAINT, vec3(1.0, 1.0, 1.0))
+    c.knobs(2.0 / 255.0, 0.0, 0.0)
+    let three = [
+        0.15, 0.235, 2.415, 0.090, 0.48, 0.09, 0.05,
+        0.40, 0.232, 2.310, 0.145, 0.56, 0.09, 0.07,
+        0.68, 0.224, 2.245, 0.145, 0.58, 0.09, 0.07,
+        0.890, 0.212, 2.225, 0.100, 0.48, 0.08, 0.05
+    ]
+    c.foil(three, 4u32, 4u32, 0.0, 1.0)
+    // End plate with a foot and a dive plane.
+    c.paint(PAINT, vec3(1.0, 1.0, 1.0))
+    c.knobs(1.0 / 255.0, 0.0, 0.0)
+    c.sheet(vec3(0.925, 0.055, 2.110), vec3(0.905, 0.300, 2.110), vec3(0.900, 0.235, 2.560), vec3(0.905, 0.060, 2.600), vec3(0.012, 0.0, 0.0), 0.35, 0.010)
+    c.paint(CARBON, vec3(1.0, 1.0, 1.0))
+    c.foil([0.905, 0.170, 2.400, 0.200, 0.24, 0.05, 0.05, 0.965, 0.195, 2.350, 0.130, 0.30, 0.05, 0.05], 2u32, 1u32, 0.0, 1.0)
+    c.slab(vec3(0.86, 0.050, 2.110), vec3(0.955, 0.060, 2.560), true)
+    c.sheet(vec3(0.120, 0.150, 2.44), vec3(0.120, 0.235, 2.44), vec3(0.112, 0.255, 2.60), vec3(0.118, 0.150, 2.66), vec3(0.0, 0.0, 0.0), 0.0, 0.012)
+}
+@no_alloc
+fn arm(mut c: Clay, a: vec3, b: vec3, wide: f32) {
+    // A suspension arm: a flat drop shape.
+    c.tube([a, b], 2u32, 1u32, 0.012, wide, 8u32)
+}
+@no_alloc
+fn suspension(mut c: Clay) {
+    c.paint(CARBON, vec3(1.0, 1.0, 1.0))
+    let x = FRONT_X - 0.10
+    arm(mut c, vec3(0.17, 0.500, 1.98), vec3(x, 0.500, 1.74), 0.020)
+    arm(mut c, vec3(0.20, 0.470, 1.42), vec3(x, 0.495, 1.71), 0.020)
+    arm(mut c, vec3(0.14, 0.262, 2.02), vec3(x, 0.215, 1.75), 0.020)
+    arm(mut c, vec3(0.20, 0.260, 1.40), vec3(x, 0.212, 1.70), 0.020)
+    arm(mut c, vec3(0.19, 0.545, 1.64), vec3(x, 0.260, 1.72), 0.016)
+    arm(mut c, vec3(0.16, 0.330, 1.92), vec3(x, 0.360, 1.86), 0.012)
+    let r = REAR_X - 0.13
+    arm(mut c, vec3(0.13, 0.455, -1.36), vec3(r, 0.510, -1.64), 0.022)
+    arm(mut c, vec3(0.08, 0.440, -1.98), vec3(r, 0.505, -1.70), 0.022)
+    arm(mut c, vec3(0.14, 0.215, -1.28), vec3(r, 0.215, -1.62), 0.022)
+    arm(mut c, vec3(0.08, 0.230, -2.00), vec3(r, 0.215, -1.72), 0.022)
+    arm(mut c, vec3(0.12, 0.300, -1.68), vec3(r, 0.355, -1.68), 0.030)
+    arm(mut c, vec3(0.15, 0.240, -1.42), vec3(r, 0.455, -1.60), 0.014)
+    // Uprights and brake ducts.
+    let duct = |z: f32, w: f32| vec2(z, w)
+    let f = duct(FRONT_Z, FRONT_X)
+    c.sheet(vec3(f.y - 0.150, 0.16, f.x - 0.20), vec3(f.y - 0.150, 0.55, f.x - 0.17), vec3(f.y - 0.155, 0.55, f.x + 0.16), vec3(f.y - 0.165, 0.18, f.x + 0.20), vec3(0.0, 0.0, 0.0), 0.3, 0.05)
+    c.sheet(vec3(r - 0.015, 0.15, REAR_Z - 0.20), vec3(r - 0.015, 0.56, REAR_Z - 0.17), vec3(r - 0.020, 0.54, REAR_Z + 0.17), vec3(r - 0.030, 0.17, REAR_Z + 0.21), vec3(0.0, 0.0, 0.0), 0.3, 0.05)
+    // Winglets over the front tyres.
+    c.sheet(vec3(0.735, 0.68, 1.50), vec3(0.735, 0.745, 1.56), vec3(0.735, 0.745, 1.84), vec3(0.735, 0.64, 1.96), vec3(0.0, 0.015, 0.0), 0.2, 0.008)
+}
+@no_alloc
+fn floor_and_tail(mut c: Clay) {
+    c.paint(CARBON, vec3(1.0, 1.0, 1.0))
+    let k = [vec2(0.0, 1.30), vec2(0.26, 1.18), vec2(0.42, 0.88), vec2(0.735, 0.60), vec2(0.760, 0.30), vec2(0.735, -0.85), vec2(0.560, -1.22), vec2(0.520, -1.80), vec2(0.0, -1.80)]
+    c.prism(k, 9u32, 0.040, 0.075, true)
+    // Underneath, in case it takes off.
+    c.quad(vec3(0.0, 0.040, 1.18), vec3(0.0, 0.040, -1.80), vec3(0.52, 0.040, -1.80), vec3(0.42, 0.040, 0.88))
+    // Fences at the inlet of the tunnels.
+    for i in 0u32..3u32 {
+        let x = 0.36 + i.to_f32() * 0.12
+        let z = 0.98 - i.to_f32() * 0.12
+        c.sheet(vec3(x + 0.10, 0.06, z - 0.42), vec3(x + 0.09, 0.17, z - 0.40), vec3(x, 0.24 - i.to_f32() * 0.03, z + 0.05), vec3(x, 0.06, z + 0.10), vec3(0.02, 0.0, 0.0), 0.0, 0.006)
+    }
+    // The raised edge of the floor.
+    c.sheet(vec3(0.735, 0.075, -0.85), vec3(0.700, 0.125, -0.80), vec3(0.745, 0.115, 0.20), vec3(0.760, 0.075, 0.30), vec3(0.01, 0.01, 0.0), 0.0, 0.006)
+    // Diffuser.
+    c.quad(vec3(0.0, 0.330, -2.20), vec3(0.0, 0.075, -1.62), vec3(0.50, 0.075, -1.62), vec3(0.52, 0.330, -2.20))
+    c.quad(vec3(0.0, 0.060, -1.62), vec3(0.0, 0.315, -2.20), vec3(0.52, 0.315, -2.20), vec3(0.50, 0.060, -1.62))
+    c.sheet(vec3(0.525, 0.060, -2.20), vec3(0.525, 0.345, -2.20), vec3(0.500, 0.095, -1.55), vec3(0.500, 0.050, -1.60), vec3(0.0, 0.0, 0.0), 0.0, 0.010)
+    for i in 0u32..2u32 {
+        let x = 0.17 + i.to_f32() * 0.17
+        c.sheet(vec3(x, 0.075, -2.17), vec3(x, 0.318, -2.19), vec3(x - 0.02, 0.075, -1.66), vec3(x - 0.02, 0.055, -1.66), vec3(0.0, 0.0, 0.0), 0.0, 0.006)
+    }
+    // Beam wing and the plates that carry the rear wing.
+    c.foil([0.0, 0.400, -2.02, 0.190, 0.34, 0.09, 0.08, 0.30, 0.405, -2.02, 0.190, 0.36, 0.09, 0.08, 0.485, 0.420, -2.04, 0.170, 0.36, 0.09, 0.08], 3u32, 3u32, 0.0, 1.0)
+    c.paint(PAINT, vec3(1.0, 1.0, 1.0))
+    c.knobs(1.0 / 255.0, 0.0, 0.0)
+    c.sheet(vec3(0.500, 0.330, -2.44), vec3(0.478, 0.930, -2.50), vec3(0.478, 0.930, -2.02), vec3(0.505, 0.330, -2.04), vec3(0.018, 0.0, 0.0), 0.22, 0.014)
+    c.paint(CARBON, vec3(1.0, 1.0, 1.0))
+    // Main plane of the rear wing, dipping in the middle.
+    c.foil([0.0, 0.795, -2.02, 0.235, 0.10, 0.11, 0.08, 0.22, 0.800, -2.02, 0.235, 0.10, 0.11, 0.08, 0.40, 0.830, -2.03, 0.225, 0.12, 0.10, 0.07, 0.478, 0.850, -2.04, 0.215, 0.12, 0.10, 0.07], 4u32, 4u32, 0.0, 1.0)
+    c.sheet(vec3(0.075, 0.420, -2.12), vec3(0.060, 0.800, -2.16), vec3(0.060, 0.800, -2.05), vec3(0.075, 0.420, -1.96), vec3(0.0, 0.0, 0.0), 0.0, 0.014)
+}
+@no_alloc
+fn cockpit(mut c: Clay) {
+    // The halo: a hoop on three feet, faired in carbon.
+    c.paint(PAINT, vec3(1.0, 1.0, 1.0))
+    c.knobs(2.0 / 255.0, 0.0, 0.0)
+    let k = [vec3(-0.305, 0.715, -0.36), vec3(-0.325, 0.830, -0.20), vec3(-0.300, 0.895, 0.10), vec3(-0.185, 0.905, 0.40), vec3(0.0, 0.900, 0.53),
+        vec3(0.185, 0.905, 0.40), vec3(0.300, 0.895, 0.10), vec3(0.325, 0.830, -0.20), vec3(0.305, 0.715, -0.36)]
+    c.tube(k, 9u32, 5u32, 0.026, 0.030, 14u32)
+    c.tube([vec3(0.0, 0.900, 0.53), vec3(0.0, 0.825, 0.66), vec3(0.0, 0.680, 0.76)], 3u32, 4u32, 0.018, 0.036, 12u32)
+    // Inside of the tub, seat, head rest.
+    c.paint(PLAIN, vec3(0.018, 0.018, 0.020))
+    c.knobs(0.85, 0.0, 0.0)
+    c.sheet(vec3(-0.21, 0.40, 0.55), vec3(-0.21, 0.40, -0.30), vec3(0.21, 0.40, -0.30), vec3(0.21, 0.40, 0.55), vec3(0.0, 0.0, 0.0), 0.0, 0.0)
+    c.sheet(vec3(-0.215, 0.40, -0.34), vec3(-0.215, 0.40, 0.62), vec3(-0.235, 0.71, 0.62), vec3(-0.235, 0.72, -0.34), vec3(0.0, 0.0, 0.0), 0.0, 0.02)
+    c.sheet(vec3(0.215, 0.40, 0.62), vec3(0.215, 0.40, -0.34), vec3(0.235, 0.72, -0.34), vec3(0.235, 0.71, 0.62), vec3(0.0, 0.0, 0.0), 0.0, 0.02)
+    c.tube([vec3(0.215, 0.735, 0.20), vec3(0.200, 0.750, -0.12), vec3(0.0, 0.750, -0.24), vec3(-0.200, 0.750, -0.12), vec3(-0.215, 0.735, 0.20)], 5u32, 4u32, 0.040, 0.034, 10u32)
+    // The driver.
+    c.paint(PLAIN, vec3(0.10, 0.10, 0.12))
+    c.knobs(0.9, 0.0, 0.0)
+    c.egg(vec3(0.0, 0.56, -0.02), vec3(0.205, 0.13, 0.14), 0.0, TAU, 0.0 - HALF_PI, HALF_PI, 9u32)
+    c.tube([vec3(0.17, 0.60, 0.02), vec3(0.20, 0.52, 0.22), vec3(0.11, 0.60, 0.42)], 3u32, 3u32, 0.045, 0.045, 9u32)
+    c.tube([vec3(-0.17, 0.60, 0.02), vec3(-0.20, 0.52, 0.22), vec3(-0.11, 0.60, 0.42)], 3u32, 3u32, 0.045, 0.045, 9u32)
+    c.paint(HELMET, vec3(1.0, 1.0, 1.0))
+    c.egg(vec3(0.0, 0.775, 0.02), vec3(0.118, 0.128, 0.142), 0.0, TAU, 0.0 - HALF_PI, HALF_PI, 14u32)
+    c.paint(GLASS, vec3(1.0, 1.0, 1.0))
+    c.egg(vec3(0.0, 0.775, 0.024), vec3(0.120, 0.129, 0.143), -1.15, 1.15, -0.10, 0.38, 10u32)
+    // Steering wheel with its screen.
+    c.paint(PLAIN, vec3(0.03, 0.03, 0.03))
+    c.knobs(0.6, 0.0, 0.0)
+    c.slab(vec3(-0.085, 0.565, 0.435), vec3(0.085, 0.665, 0.455), true)
+    c.tube([vec3(-0.135, 0.665, 0.44), vec3(-0.150, 0.610, 0.44), vec3(-0.120, 0.555, 0.44)], 3u32, 3u32, 0.016, 0.016, 8u32)
+    c.tube([vec3(0.135, 0.665, 0.44), vec3(0.150, 0.610, 0.44), vec3(0.120, 0.555, 0.44)], 3u32, 3u32, 0.016, 0.016, 8u32)
+    c.paint(PLAIN, vec3(0.20, 0.75, 1.0))
+    c.knobs(0.3, 0.0, 0.07)
+    c.quad(vec3(-0.045, 0.605, 0.434), vec3(-0.045, 0.655, 0.434), vec3(0.045, 0.655, 0.434), vec3(0.045, 0.605, 0.434))
+}
+@no_alloc
+fn details(mut c: Clay) {
+    // Air box mouth.
+    c.paint(PLAIN, vec3(0.008, 0.008, 0.009))
+    c.knobs(0.9, 0.0, 0.0)
+    c.egg(vec3(0.0, 0.872, -0.158), vec3(0.082, 0.056, 0.010), 0.0 - HALF_PI, HALF_PI, 0.0 - HALF_PI, HALF_PI, 8u32)
+    // Shark fin and camera.
+    c.paint(PAINT, vec3(1.0, 1.0, 1.0))
+    c.sheet(vec3(0.007, 0.42, -2.02), vec3(0.006, 0.80, -1.92), vec3(0.006, 0.905, -0.72), vec3(0.007, 0.60, -0.70), vec3(0.0, 0.0, 0.0), 0.0, 0.014)
+    c.paint(PLAIN, vec3(0.85, 0.62, 0.02))
+    c.knobs(0.35, 0.0, 0.0)
+    c.slab(vec3(-0.085, 1.000, -0.42), vec3(0.085, 1.045, -0.26), true)
+    c.paint(CARBON, vec3(1.0, 1.0, 1.0))
+    c.slab(vec3(-0.012, 0.940, -0.40), vec3(0.012, 1.002, -0.28), false)
+    c.rod(vec3(0.0, 0.640, 1.02), vec3(0.0, 0.780, 0.99), 0.006, 6u32)
+    // Exhaust and rain light.
+    c.paint(METAL, vec3(0.30, 0.26, 0.24))
+    c.knobs(0.35, 1.0, 0.0)
+    c.tube([vec3(0.0, 0.485, -1.95), vec3(0.0, 0.500, -2.20)], 2u32, 1u32, 0.052, 0.052, 18u32)
+    c.paint(PLAIN, vec3(0.004, 0.004, 0.004))
+    c.knobs(1.0, 0.0, 0.0)
+    c.egg(vec3(0.0, 0.499, -2.196), vec3(0.047, 0.047, 0.006), HALF_PI, HALF_PI * 3.0, 0.0 - HALF_PI, HALF_PI, 8u32)
+    c.paint(CARBON, vec3(1.0, 1.0, 1.0))
+    c.slab(vec3(-0.050, 0.265, -2.30), vec3(0.050, 0.400, -2.08), true)
+    c.paint(LAMP, vec3(1.0, 0.03, 0.02))
+    c.quad(vec3(0.040, 0.278, -2.3015), vec3(0.040, 0.388, -2.3015), vec3(-0.040, 0.388, -2.3015), vec3(-0.040, 0.278, -2.3015))
+    c.quad(vec3(-0.040, 0.278, -2.3015), vec3(-0.040, 0.388, -2.3015), vec3(0.040, 0.388, -2.3015), vec3(0.040, 0.278, -2.3015))
+}
+@no_alloc
+fn one_side(mut c: Clay, team_word: f32) {
+    front_wing(mut c)
+    suspension(mut c)
+    floor_and_tail(mut c)
+    c.paint(PAINT, vec3(1.0, 1.0, 1.0))
+    c.knobs(0.0, team_word, 0.0)
+    let v0 = c.v
+    c.loft(POD, 10u32, 6u32, 40u32, vec4(0.0, 0.0, 1.0, 0.0))
+    c.ground_shade(v0, 0.08, 0.30, 0.45)
+    // The inlet, dark and deep.
+    c.paint(PLAIN, vec3(0.006, 0.006, 0.007))
+    c.knobs(0.9, 0.0, 0.0)
+    c.egg(vec3(0.530, 0.545, 0.612), vec3(0.142, 0.068, 0.014), 0.0 - HALF_PI, HALF_PI, 0.0 - HALF_PI, HALF_PI, 8u32)
+    // Mirror on its stalk.
+    c.paint(PAINT, vec3(1.0, 1.0, 1.0))
+    c.knobs(1.0 / 255.0, 0.0, 0.0)
+    c.egg(vec3(0.590, 0.800, 0.585), vec3(0.085, 0.034, 0.045), 0.0 - HALF_PI, HALF_PI, 0.0 - HALF_PI, HALF_PI, 8u32)
+    c.paint(METAL, vec3(0.8, 0.82, 0.85))
+    c.knobs(0.05, 1.0, 0.0)
+    c.quad(vec3(0.515, 0.772, 0.583), vec3(0.515, 0.828, 0.583), vec3(0.665, 0.828, 0.583), vec3(0.665, 0.772, 0.583))
+    c.paint(CARBON, vec3(1.0, 1.0, 1.0))
+    c.rod(vec3(0.33, 0.690, 0.55), vec3(0.535, 0.785, 0.60), 0.008, 6u32)
+    c.rod(vec3(0.52, 0.645, 0.50), vec3(0.580, 0.770, 0.60), 0.007, 6u32)
+}
+
+/// One part of the car added to the clay.
+@no_alloc
+pub fn sculpt(mut c: Clay, part: u32, fine: f32) {
+    c.fine = fine
+    c.s = stand_id()
+    if part == BODY {
+        c.paint(PAINT, vec3(1.0, 1.0, 1.0))
+        let v0 = c.v
+        c.loft(TUB, 11u32, 6u32, 44u32, vec4(0.205, 0.12, 0.52, 0.0))
+        c.ground_shade(v0, 0.10, 0.25, 0.5)
+        c.loft(COWL, 9u32, 6u32, 40u32, vec4(0.0, 0.0, 1.0, 0.0))
+        one_side(mut c, 0.0)
+        c.s.flip = true
+        one_side(mut c, 0.0)
+        c.s = stand_id()
+        cockpit(mut c)
+        details(mut c)
+    } else if part == FLAP {
+        // Around its own hinge.
+        for side in 0u32..2u32 {
+            c.s.flip = side == 1u32
+            c.paint(PAINT, vec3(1.0, 1.0, 1.0))
+            c.knobs(2.0 / 255.0, 0.0, 0.0)
+            c.foil([0.0, -0.012, 0.030, 0.150, 0.62, 0.09, 0.07, 0.30, -0.010, 0.030, 0.150, 0.62, 0.09, 0.07, 0.474, 0.004, 0.024, 0.142, 0.60, 0.09, 0.06], 3u32, 3u32, 0.0, 1.0)
+        }
+        c.s = stand_id()
+    } else if part == TYRE_F {
+        tyre(mut c, FRONT_R, 0.140)
+    } else if part == TYRE_R {
+        tyre(mut c, REAR_R, 0.188)
+    } else {
+        // A blanket over a parked car's tyre: not used while racing.
+        c.paint(PLAIN, vec3(0.05, 0.05, 0.06))
+        c.knobs(0.9, 0.0, 0.0)
+        ring(mut c, [vec3(0.36, -0.20, 0.0), vec3(0.372, -0.19, 0.0), vec3(0.372, 0.19, 0.0), vec3(0.36, 0.20, 0.0)], 4u32, 24u32)
+    }
+}

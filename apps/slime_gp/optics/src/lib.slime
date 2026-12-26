@@ -1,0 +1,168 @@
+//! What every shader shares: the frame's numbers, noise, light on a surface,
+//! shadows and air. Depth is 1 up close and 0 at infinity.
+
+/// One of these per pass, bound at (0, 0). Only vec4 and mat4, so that the
+/// processor side can write it word by word.
+@copy
+pub struct Frame {
+    /// Clip from world: with the sub-pixel nudge, without, and last frame's.
+    pub vp: mat4, pub now: mat4, pub was: mat4,
+    /// Shadow atlas from world, three cascades.
+    pub s0: mat4, pub s1: mat4, pub s2: mat4,
+    /// Camera place and time.
+    pub cam: vec4,
+    /// Camera axes: right and up scaled by the lens, forward; f.w is the near plane.
+    pub r: vec4, pub u: vec4, pub f: vec4,
+    /// Towards the sun, and its light. sunc.w: 1 at night.
+    pub sun: vec4, pub sunc: vec4,
+    /// Haze: colour and density; colour towards the sun and falloff with height.
+    pub fogc: vec4, pub fogs: vec4,
+    /// Wetness, puddles, rain, wind.
+    pub wet: vec4,
+    /// Width, height, and one over each.
+    pub res: vec4,
+    /// Exposure, city, frame number, strength of the sky's light.
+    pub par: vec4,
+    /// Half the road, lap length, side of one shadow map when shafts are on, reflections on.
+    pub road: vec4,
+    /// The lamp grid: x0, z0, cell, cells across.
+    pub grid: vec4,
+    /// While baking the sky: colours overhead and low down. Afterwards zen.xyz
+    /// is how fast the camera moves. zen.w cloud cover, hor.w stars.
+    pub zen: vec4, pub hor: vec4,
+}
+pub const FRAME_WORDS: u32 = 192u32
+
+/// A thing placed in the world: three rows of its matrix now and a frame ago,
+/// and three colours. c0.w livery, c1.w number, c2.w glow.
+@copy
+pub struct Inst { pub a: vec4, pub b: vec4, pub c: vec4, pub d: vec4, pub e: vec4, pub f: vec4, pub c0: vec4, pub c1: vec4, pub c2: vec4 }
+pub const INST_WORDS: u32 = 36u32
+
+/// A street lamp: place and reach, colour, aim and cone.
+@copy
+pub struct Lamp { pub p: vec4, pub c: vec4, pub d: vec4 }
+pub const LAMP_WORDS: u32 = 12u32
+
+/// What the solid passes leave behind: light and the share of it that came
+/// from the sky; normal, roughness and mirror; motion.
+@copy
+pub struct Left { @location(0) hdr: vec4, @location(1) nrm: vec4, @location(2) vel: vec4 }
+
+@copy
+pub struct Flat { @builtin(position) clip: vec4, @location(0) uv: vec2 }
+
+// ---------------------------------------------------------------- small tools
+
+pub fn s01(x: f32) -> f32 { clamp(x, 0.0, 1.0) }
+pub fn sq(x: f32) -> f32 { x * x }
+pub fn ramp(a: f32, b: f32, x: f32) -> f32 {
+    let t = clamp((x - a) / (b - a), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+pub fn lum(c: vec3) -> f32 { dot(c, vec3(0.2126, 0.7152, 0.0722)) }
+/// A stripe of half width `w` around 0, smooth over one pixel.
+pub fn stripe(x: f32, w: f32, px: f32) -> f32 { s01((w - abs(x)) / max(px, 0.0001) + 0.5) }
+/// 1 where x is past 0, smooth over one pixel.
+pub fn past(x: f32, px: f32) -> f32 { s01(x / max(px, 0.0001) + 0.5) }
+pub fn hash1(p: f32) -> f32 {
+    let q = fract(p * 0.1031)
+    let r = q * (q + 33.33)
+    fract(r * (r + r))
+}
+pub fn hash(p: vec2) -> f32 {
+    let q = fract(vec3(p.x, p.y, p.x) * 0.1031)
+    let r = q + vec3(dot(q, vec3(q.y, q.z, q.x) + vec3(33.33)))
+    fract((r.x + r.y) * r.z)
+}
+pub fn hash22(p: vec2) -> vec2 {
+    let q = fract(vec3(p.x, p.y, p.x) * vec3(0.1031, 0.1030, 0.0973))
+    let r = q + vec3(dot(q, vec3(q.y, q.z, q.x) + vec3(33.33)))
+    fract(vec2((r.x + r.y) * r.z, (r.x + r.z) * r.y))
+}
+/// Noise that a moving average hides best, one value per pixel and frame.
+pub fn grain(p: vec2, k: f32) -> f32 { fract(52.9829189 * fract(dot(p + vec2(k * 5.588238), vec2(0.06711056, 0.00583715)))) }
+pub fn spin2(p: vec2, a: f32) -> vec2 { vec2(p.x * cos(a) - p.y * sin(a), p.x * sin(a) + p.y * cos(a)) }
+
+pub fn oct(n: vec3) -> vec2 {
+    let p = n.xz / (abs(n.x) + abs(n.y) + abs(n.z))
+    if n.y >= 0.0 { p } else { vec2((1.0 - abs(p.y)) * (if p.x >= 0.0 { 1.0 } else { -1.0 }), (1.0 - abs(p.x)) * (if p.y >= 0.0 { 1.0 } else { -1.0 })) }
+}
+pub fn unoct(e: vec2) -> vec3 {
+    let y = 1.0 - abs(e.x) - abs(e.y)
+    let t = max(-y, 0.0)
+    vec3(e.x + (if e.x >= 0.0 { -t } else { t }), y, e.y + (if e.y >= 0.0 { -t } else { t })).normalize()
+}
+/// The direction seen at a place on the screen (0..1, down).
+pub fn look(fr: Frame, uv: vec2) -> vec3 { fr.f.xyz + fr.r.xyz * (uv.x * 2.0 - 1.0) + fr.u.xyz * (1.0 - uv.y * 2.0) }
+pub fn motion(now: vec3, was: vec3) -> vec4 {
+    let d = now.xy / now.z - was.xy / was.z
+    vec4(d.x * 0.5, d.y * -0.5, 0.0, 0.0)
+}
+
+// ---------------------------------------------------------------- a surface
+
+@copy
+pub struct Surf {
+    pub alb: vec3, pub rough: f32,
+    pub n: vec3, pub metal: f32,
+    pub emit: vec3, pub ao: f32,
+    /// Reflection head on of what is not metal; a clear coat; light let through.
+    pub f0: f32, pub coat: f32, pub thin: f32,
+}
+pub fn surf(alb: vec3, rough: f32, n: vec3) -> Surf {
+    Surf { alb: alb, rough: rough, n: n, metal: 0.0, emit: vec3(0.0), ao: 1.0, f0: 0.04, coat: 0.0, thin: 0.0 }
+}
+pub fn env_brdf(f0: vec3, rough: f32, nv: f32) -> vec3 {
+    let r = vec4(-1.0, -0.0275, -0.572, 0.022) * rough + vec4(1.0, 0.0425, 1.04, -0.04)
+    let a = min(r.x * r.x, pow(2.0, -9.28 * nv)) * r.x + r.y
+    let ab = vec2(-1.04, 1.04) * a + r.zw
+    f0 * ab.x + vec3(ab.y)
+}
+/// Light from one direction, diffuse and mirrored, times the cosine.
+pub fn lit(s: Surf, v: vec3, l: vec3, soft: f32) -> vec3 {
+    let nl = dot(s.n, l)
+    let through = s.thin * s01(0.35 - nl * 0.65) * 0.6
+    let h = (v + l).normalize()
+    let nv = max(dot(s.n, v), 0.02)
+    let nh = s01(dot(s.n, h))
+    let vh = s01(dot(v, h))
+    let c = s01(nl)
+    let a = max(s.rough * s.rough, soft)
+    let a2 = a * a
+    let d = a2 / max(3.14159 * sq(nh * nh * (a2 - 1.0) + 1.0), 0.000001)
+    let g = 0.5 / max(c * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(c * c * (1.0 - a2) + a2), 0.0001)
+    let f0 = mix(vec3(s.f0), s.alb, s.metal)
+    let fr = f0 + (vec3(1.0) - f0) * pow(1.0 - vh, 5.0)
+    let mut o = s.alb * ((1.0 - s.metal) * 0.3183 * (c + through)) + fr * (d * g * c)
+    if s.coat > 0.0 {
+        let ca = max(0.0025, soft)
+        let c2 = ca * ca
+        let cd = c2 / max(3.14159 * sq(nh * nh * (c2 - 1.0) + 1.0), 0.000001)
+        let cf = (0.04 + 0.96 * pow(1.0 - vh, 5.0)) * s.coat
+        o = o * (1.0 - cf) + vec3(cf * cd * 0.25 / max(vh * vh, 0.05) * c)
+    }
+    o * 3.14159
+}
+
+/// How much of what lies `far` metres along `d` still arrives (w), and the
+/// light the air adds. `shaft` is how much of the way is in the sun.
+pub fn air(fr: Frame, d: vec3, far: f32, shaft: f32) -> vec4 {
+    let k = fr.fogs.w
+    let y = d.y * far * k
+    let bend = if abs(y) < 0.001 { 1.0 } else { (1.0 - exp(-y)) / y }
+    let od = fr.fogc.w * far * exp(-max(fr.cam.y, -20.0) * k) * min(bend, 40.0)
+    let t = exp(-od)
+    let c = dot(d, fr.sun.xyz)
+    let hg = 0.36 / pow(1.64 - 1.6 * c * 0.8, 1.5)
+    vec4((fr.fogc.xyz + fr.fogs.xyz * (hg * shaft)) * (1.0 - t), t)
+}
+
+// ---------------------------------------------------------------- patterns
+
+/// A tile of bricks or blocks: x, y inside the block (-.5...5), and its hash.
+pub fn courses(p: vec2, size: vec2, shift: f32) -> vec3 {
+    let row = floor(p.y / size.y)
+    let x = p.x / size.x + row * shift
+    vec3(fract(x) - 0.5, fract(p.y / size.y) - 0.5, hash(vec2(floor(x), row)))
+}

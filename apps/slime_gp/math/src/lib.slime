@@ -1,0 +1,302 @@
+//! Numbers, vectors, turns, matrices and noise: everything the rest of the
+//! game counts with. x is east, y up and z north, in metres.
+
+pub const PI: f32 = 3.14159265
+pub const TAU: f32 = 6.2831853
+pub const HALF_PI: f32 = 1.57079633
+
+// ---------------------------------------------------------------- scalars
+
+@no_alloc
+pub fn sat(x: f32) -> f32 { if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x } }
+@no_alloc
+pub fn lerpf(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+/// Where `x` lies between `a` and `b`, held to 0..1.
+@no_alloc
+pub fn within(a: f32, b: f32, x: f32) -> f32 { sat((x - a) / (b - a)) }
+@no_alloc
+pub fn sstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = sat((x - a) / (b - a))
+    t * t * (3.0 - 2.0 * t)
+}
+@no_alloc
+pub fn sq(x: f32) -> f32 { x * x }
+@no_alloc
+pub fn signf(x: f32) -> f32 { if x < 0.0 { -1.0 } else { 1.0 } }
+/// Whole number at or below `x`.
+@no_alloc
+pub fn fl_i(x: f32) -> i32 { x.floor().trunc_i32() }
+/// Whole part of a number, 0 if it is negative.
+@no_alloc
+pub fn fu(x: f32) -> u32 { if x > 0.0 { x.trunc_i32().to_u32() } else { 0u32 } }
+/// `x` brought into 0..`n`.
+@no_alloc
+pub fn wrap(x: f32, n: f32) -> f32 { x - (x / n).floor() * n }
+/// `x` brought into -`n`/2..`n`/2.
+@no_alloc
+pub fn wrap_mid(x: f32, n: f32) -> f32 { x - (x / n + 0.5).floor() * n }
+@no_alloc
+pub fn wrap_angle(a: f32) -> f32 { a - (a / TAU + 0.5).floor() * TAU }
+/// `a` moved towards `b` by at most `d`.
+@no_alloc
+pub fn toward(a: f32, b: f32, d: f32) -> f32 { if a < b { min(a + d, b) } else { max(a - d, b) } }
+/// Smoothing that does not depend on the frame rate.
+@no_alloc
+pub fn damp(a: f32, b: f32, rate: f32, dt: f32) -> f32 { a + (b - a) * (1.0 - (0.0 - rate * dt).exp()) }
+/// `|x|^p` with the sign of `x`.
+@no_alloc
+pub fn spow(x: f32, p: f32) -> f32 {
+    let a = x.abs()
+    if a < 0.000001 { 0.0 } else { signf(x) * a.pow(p) }
+}
+/// Catmull-Rom between `b` and `c`.
+@no_alloc
+pub fn crom(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 {
+    b + 0.5 * t * (c - a + t * (2.0 * a - 5.0 * b + 4.0 * c - d + t * (3.0 * (b - c) + d - a)))
+}
+@no_alloc
+pub fn asin1(s: f32) -> f32 { atan2(s, max(1.0 - s * s, 0.0).sqrt()) }
+
+// ---------------------------------------------------------------- chance
+
+@copy
+pub struct Rng { pub s: u32 }
+
+impl Rng {
+    @no_alloc
+    pub fn next(mut self) -> f32 {
+        let mut x = self.s
+        x = x ^ x.wrapping_shl(13u32)
+        x = x ^ x.wrapping_shr(17u32)
+        x = x ^ x.wrapping_shl(5u32)
+        self.s = x
+        (x >> 8u32).to_f32() / 16777216.0
+    }
+    @no_alloc
+    pub fn range(mut self, a: f32, b: f32) -> f32 { a + (b - a) * self.next() }
+    /// -1..1
+    @no_alloc
+    pub fn sign(mut self) -> f32 { self.next() * 2.0 - 1.0 }
+    @no_alloc
+    pub fn chance(mut self, p: f32) -> bool { self.next() < p }
+    /// 0..`n`, whole.
+    @no_alloc
+    pub fn pick(mut self, n: u32) -> u32 { min(fu(self.next() * n.to_f32()), n - 1u32) }
+}
+@no_alloc
+pub fn rng(seed: u32) -> Rng { Rng { s: seed.wrapping_mul(2654435761u32) | 1u32 } }
+
+/// The same number, 0..1, for the same whole coordinates.
+@no_alloc
+pub fn hash2(x: i32, y: i32, s: i32) -> f32 {
+    let mut n = x.wrapping_mul(374761393).wrapping_add(y.wrapping_mul(668265263)).wrapping_add(s.wrapping_mul(1442695041))
+    n = (n ^ (n >> 13)).wrapping_mul(1274126177)
+    n = n ^ (n >> 16)
+    (n & 0xFFFFFF).to_f32() / 16777215.0
+}
+@no_alloc
+pub fn vnoise(x: f32, y: f32, seed: i32) -> f32 {
+    let xi = fl_i(x)
+    let yi = fl_i(y)
+    let fx = x - xi.to_f32()
+    let fy = y - yi.to_f32()
+    let ux = fx * fx * (3.0 - 2.0 * fx)
+    let uy = fy * fy * (3.0 - 2.0 * fy)
+    lerpf(lerpf(hash2(xi, yi, seed), hash2(xi + 1, yi, seed), ux), lerpf(hash2(xi, yi + 1, seed), hash2(xi + 1, yi + 1, seed), ux), uy)
+}
+/// Layered noise, 0..1.
+@no_alloc
+pub fn fbm(x: f32, y: f32, oct: u32, seed: i32) -> f32 {
+    let mut a = 0.5
+    let mut s = 0.0
+    let mut n = 0.0
+    let mut k = 1.0
+    for i in 0u32..oct {
+        s += a * vnoise(x * k, y * k, seed + i.to_i32() * 17)
+        n += a
+        a *= 0.5
+        k *= 2.03
+    }
+    s / n
+}
+/// Layered noise with sharp crests, for rock.
+@no_alloc
+pub fn ridge(x: f32, y: f32, oct: u32, seed: i32) -> f32 {
+    let mut a = 0.5
+    let mut s = 0.0
+    let mut n = 0.0
+    let mut k = 1.0
+    let mut w = 1.0
+    for i in 0u32..oct {
+        let q = 1.0 - (vnoise(x * k, y * k, seed + i.to_i32() * 31) * 2.0 - 1.0).abs()
+        let r = q * q * w
+        w = sat(r * 1.6)
+        s += a * r
+        n += a
+        a *= 0.5
+        k *= 2.07
+    }
+    s / n
+}
+
+// ---------------------------------------------------------------- vectors
+
+@no_alloc
+pub fn dot3(a: vec3, b: vec3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+@no_alloc
+pub fn len3(v: vec3) -> f32 { dot3(v, v).sqrt() }
+@no_alloc
+pub fn norm3(v: vec3) -> vec3 {
+    let l = dot3(v, v)
+    if l < 0.0000000001 { vec3(0.0, 1.0, 0.0) } else { v * (1.0 / l.sqrt()) }
+}
+@no_alloc
+pub fn cross3(a: vec3, b: vec3) -> vec3 {
+    vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+@no_alloc
+pub fn mix3(a: vec3, b: vec3, t: f32) -> vec3 { a + (b - a) * t }
+@no_alloc
+pub fn crom3(a: vec3, b: vec3, c: vec3, d: vec3, t: f32) -> vec3 {
+    vec3(crom(a.x, b.x, c.x, d.x, t), crom(a.y, b.y, c.y, d.y, t), crom(a.z, b.z, c.z, d.z, t))
+}
+@no_alloc
+pub fn v4(a: vec3, w: f32) -> vec4 { vec4(a.x, a.y, a.z, w) }
+@no_alloc
+pub fn len2(x: f32, y: f32) -> f32 { (x * x + y * y).sqrt() }
+
+// ---------------------------------------------------------------- turns
+
+/// A turn, as three axes: right, up, forward.
+@copy
+pub struct Axes { pub r: vec3, pub u: vec3, pub f: vec3 }
+
+@no_alloc
+pub fn axes_id() -> Axes { Axes { r: vec3(1.0, 0.0, 0.0), u: vec3(0.0, 1.0, 0.0), f: vec3(0.0, 0.0, 1.0) } }
+/// Axes looking along `f`, as upright as `up` allows. Right is `up` x `f`.
+@no_alloc
+pub fn axes_look(f: vec3, up: vec3) -> Axes {
+    let ff = norm3(f)
+    let r = norm3(cross3(up, ff))
+    Axes { r: r, u: cross3(ff, r), f: ff }
+}
+/// A heading: 0 looks north, a quarter turn looks east.
+@no_alloc
+pub fn axes_yaw(a: f32) -> Axes {
+    let c = a.cos()
+    let s = a.sin()
+    Axes { r: vec3(c, 0.0, 0.0 - s), u: vec3(0.0, 1.0, 0.0), f: vec3(s, 0.0, c) }
+}
+/// Roll about z first, then pitch about x (nose down is positive), then yaw.
+@no_alloc
+pub fn axes_euler(pitch: f32, yaw: f32, roll: f32) -> Axes {
+    let cr = roll.cos()
+    let sr = roll.sin()
+    let cp = pitch.cos()
+    let sp = pitch.sin()
+    let zr = Axes { r: vec3(cr, sr, 0.0), u: vec3(0.0 - sr, cr, 0.0), f: vec3(0.0, 0.0, 1.0) }
+    let xr = Axes { r: vec3(1.0, 0.0, 0.0), u: vec3(0.0, cp, sp), f: vec3(0.0, 0.0 - sp, cp) }
+    axes_mul(axes_yaw(yaw), axes_mul(xr, zr))
+}
+/// A vector from the space of `a` into the world, and back.
+@no_alloc
+pub fn out_of(a: Axes, v: vec3) -> vec3 { a.r * v.x + a.u * v.y + a.f * v.z }
+@no_alloc
+pub fn into(a: Axes, v: vec3) -> vec3 { vec3(dot3(a.r, v), dot3(a.u, v), dot3(a.f, v)) }
+/// First `b`, then `a`.
+@no_alloc
+pub fn axes_mul(a: Axes, b: Axes) -> Axes { Axes { r: out_of(a, b.r), u: out_of(a, b.u), f: out_of(a, b.f) } }
+/// Turn `a` by the small vector `w` (radians, world) and make it square again.
+@no_alloc
+pub fn axes_spin(a: Axes, w: vec3) -> Axes {
+    let f = norm3(a.f + cross3(w, a.f))
+    let u0 = a.u + cross3(w, a.u)
+    let r = norm3(cross3(u0, f))
+    Axes { r: r, u: cross3(f, r), f: f }
+}
+/// The same turn as a quaternion (x, y, z, w), the way instances carry it.
+@no_alloc
+pub fn quat_of(a: Axes) -> vec4 {
+    let m00 = a.r.x
+    let m11 = a.u.y
+    let m22 = a.f.z
+    let t = m00 + m11 + m22
+    if t > 0.0 {
+        let s = (t + 1.0).sqrt() * 2.0
+        return vec4((a.u.z - a.f.y) / s, (a.f.x - a.r.z) / s, (a.r.y - a.u.x) / s, 0.25 * s)
+    }
+    if m00 > m11 && m00 > m22 {
+        let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0
+        return vec4(0.25 * s, (a.u.x + a.r.y) / s, (a.f.x + a.r.z) / s, (a.u.z - a.f.y) / s)
+    }
+    if m11 > m22 {
+        let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0
+        return vec4((a.u.x + a.r.y) / s, 0.25 * s, (a.f.y + a.u.z) / s, (a.f.x - a.r.z) / s)
+    }
+    let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0
+    vec4((a.f.x + a.r.z) / s, (a.f.y + a.u.z) / s, 0.25 * s, (a.r.y - a.u.x) / s)
+}
+
+// ---------------------------------------------------------------- matrices
+
+/// Four columns.
+@copy
+pub struct M4 { pub a: vec4, pub b: vec4, pub c: vec4, pub d: vec4 }
+
+@no_alloc
+pub fn m4id() -> M4 { M4 { a: vec4(1.0, 0.0, 0.0, 0.0), b: vec4(0.0, 1.0, 0.0, 0.0), c: vec4(0.0, 0.0, 1.0, 0.0), d: vec4(0.0, 0.0, 0.0, 1.0) } }
+@no_alloc
+pub fn m4v(m: M4, v: vec4) -> vec4 { m.a * v.x + m.b * v.y + m.c * v.z + m.d * v.w }
+@no_alloc
+pub fn m4mul(m: M4, n: M4) -> M4 { M4 { a: m4v(m, n.a), b: m4v(m, n.b), c: m4v(m, n.c), d: m4v(m, n.d) } }
+/// World to eye: x right, y up, z forward.
+@no_alloc
+pub fn m4view(p: vec3, e: Axes) -> M4 {
+    M4 {
+        a: vec4(e.r.x, e.u.x, e.f.x, 0.0),
+        b: vec4(e.r.y, e.u.y, e.f.y, 0.0),
+        c: vec4(e.r.z, e.u.z, e.f.z, 0.0),
+        d: vec4(0.0 - dot3(p, e.r), 0.0 - dot3(p, e.u), 0.0 - dot3(p, e.f), 1.0),
+    }
+}
+/// Eye to clip, depth 1 at `near` and 0 at infinity. `ty` is the tangent of
+/// half the height of the view; `jx`, `jy` shift the picture, in clip units.
+@no_alloc
+pub fn m4persp(ty: f32, aspect: f32, near: f32, jx: f32, jy: f32) -> M4 {
+    M4 {
+        a: vec4(1.0 / (ty * aspect), 0.0, 0.0, 0.0),
+        b: vec4(0.0, 1.0 / ty, 0.0, 0.0),
+        c: vec4(jx, jy, 0.0, 1.0),
+        d: vec4(0.0, 0.0, near, 0.0),
+    }
+}
+/// Eye to clip for a box `hx` by `hy` around the axis; depth 1 at `z0`, 0 at `z1`.
+@no_alloc
+pub fn m4ortho(hx: f32, hy: f32, z0: f32, z1: f32) -> M4 {
+    let k = 1.0 / (z0 - z1)
+    M4 {
+        a: vec4(1.0 / hx, 0.0, 0.0, 0.0),
+        b: vec4(0.0, 1.0 / hy, 0.0, 0.0),
+        c: vec4(0.0, 0.0, k, 0.0),
+        d: vec4(0.0, 0.0, 0.0 - z1 * k, 1.0),
+    }
+}
+
+// ---------------------------------------------------------------- tests
+
+test "a turn and its inverse cancel" {
+    let a = axes_euler(0.3, 1.1, -0.4)
+    let v = vec3(1.0, 2.0, 3.0)
+    let w = into(a, out_of(a, v))
+    assert (w.x - 1.0).abs() < 0.0001 && (w.y - 2.0).abs() < 0.0001 && (w.z - 3.0).abs() < 0.0001
+}
+test "wrapping keeps numbers in range" (forall k: i32) {
+    let x = (k % 100000).to_f32() * 0.37
+    let w = wrap(x, 25.0)
+    assert w >= 0.0 && w <= 25.0
+    assert wrap_angle(x).abs() <= PI + 0.01
+}
+test "noise stays between 0 and 1" (forall a: i32, b: i32) {
+    let n = fbm((a % 5000).to_f32() * 0.13, (b % 5000).to_f32() * 0.13, 4u32, 7)
+    assert n >= 0.0 && n <= 1.0
+}

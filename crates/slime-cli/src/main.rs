@@ -13,6 +13,7 @@ mod native_views;
 mod prop_test;
 mod replay;
 mod specializations;
+mod stage;
 mod templates;
 mod upgrade;
 

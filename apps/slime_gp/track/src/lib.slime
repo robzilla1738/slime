@@ -1,0 +1,579 @@
+//! Five circuits, five cities, one word. Seen from above, the laps are the
+//! letters S, L, I, M and E. A circuit starts as a handful of corners (east,
+//! north, radius); this file rounds them, walks along them every couple of
+//! metres, and works out where the walls stand, where the quick line runs and
+//! how fast it can be driven.
+use gp_math.{sat, lerpf, sstep, crom, wrap, wrap_mid, signf, fu, fl_i, norm3, len2, sq}
+
+pub const SINGAPORE: u32 = 0u32
+pub const LONDON: u32 = 1u32
+pub const ISTANBUL: u32 = 2u32
+pub const MONACO: u32 = 3u32
+pub const EDINBURGH: u32 = 4u32
+pub const CITIES: u32 = 5u32
+
+@no_alloc
+pub fn city_name(c: u32) -> str { match c { 0u32 => "SINGAPORE", 1u32 => "LONDON", 2u32 => "ISTANBUL", 3u32 => "MONACO", _ => "EDINBURGH" } }
+@no_alloc
+pub fn city_letter(c: u32) -> str { match c { 0u32 => "S", 1u32 => "L", 2u32 => "I", 3u32 => "M", _ => "E" } }
+@no_alloc
+pub fn circuit_name(c: u32) -> str { match c { 0u32 => "MARINA BAY NIGHT CIRCUIT", 1u32 => "WESTMINSTER EMBANKMENT", 2u32 => "GOLDEN HORN CIRCUIT", 3u32 => "PORT HERCULE CIRCUIT", _ => "ROYAL MILE CIRCUIT" } }
+@no_alloc
+pub fn sky_name(c: u32) -> str { match c { 0u32 => "NIGHT, AFTER RAIN", 1u32 => "BROKEN CLOUD, DAMP", 2u32 => "SUNSET, DRY", 3u32 => "CLEAR NOON, DRY", _ => "MISTY MORNING, DRY" } }
+
+/// Most samples a lap can have, and how far apart they are, roughly.
+pub const MOST: u32 = 3000u32
+const STEP: f32 = 2.0
+/// The map that knows the nearest piece of track: cells, and their size.
+pub const MAP: u32 = 288u32
+pub const CELL: f32 = 8.0
+pub const MAX_TURNS: u32 = 24u32
+
+@copy
+pub struct Turn { pub at: f32, pub from: f32, pub to: f32, pub side: f32, pub radius: f32, pub angle: f32 }
+
+pub struct Track {
+    pub city: u32,
+    pub n: u32,
+    pub len: f32,
+    pub ds: f32,
+    /// Half the width of the road.
+    pub half: f32,
+    pub x: [f32; 3000], pub y: [f32; 3000], pub z: [f32; 3000],
+    /// Unit vector along the lap, on the flat.
+    pub tx: [f32; 3000], pub tz: [f32; 3000],
+    /// Curvature, positive to the right, and slope.
+    pub k: [f32; 3000], pub rise: [f32; 3000], pub bank: [f32; 3000],
+    /// From the middle to the wall, left and right.
+    pub wl: [f32; 3000], pub wr: [f32; 3000],
+    /// Kerbs: how wide, left and right.
+    pub kl: [f32; 3000], pub kr: [f32; 3000],
+    /// The quick line (metres right of the middle) and its speed.
+    pub line: [f32; 3000], pub fast: [f32; 3000], pub lk: [f32; 3000],
+    /// Scratch, and the tables this lap is made from.
+    a: [f32; 3000], b: [f32; 3000],
+    g: [f32; 72], gn: u32, h: [f32; 32], hn: u32,
+    pub near: [u16; 82944],
+    pub x0: f32, pub z0: f32,
+    pub turns: u32,
+    pub turn: [Turn; 24],
+    /// The middle of the letter.
+    pub mx: f32, pub mz: f32,
+}
+
+// ---------------------------------------------------------------- the letters
+// Corners as east, north, radius, clockwise. The first point lies on the
+// start straight, just before the line.
+
+/// S: two long bays around the marina.
+const S_TURNS: [f32; 60] = [
+    640.0, 330.0, 200.0,
+    640.0, 0.0, 95.0,  350.0, 0.0, 60.0,  306.0, -26.0, 50.0,  258.0, 0.0, 60.0,
+    0.0, 0.0, 60.0,  0.0, 160.0, 34.0,
+    300.0, 160.0, 400.0,  480.0, 160.0, 62.0,  480.0, 440.0, 58.0,
+    0.0, 440.0, 105.0,  0.0, 1040.0, 120.0,
+    640.0, 1040.0, 40.0,  640.0, 880.0, 40.0,
+    160.0, 880.0, 62.0,  160.0, 600.0, 62.0,
+    390.0, 600.0, 90.0,  420.0, 614.0, 90.0,  450.0, 600.0, 90.0,
+    640.0, 600.0, 95.0,
+]
+/// L: up the embankment, back down, along the river.
+const L_TURNS: [f32; 51] = [
+    0.0, 330.0, 200.0,
+    0.0, 690.0, 60.0,  26.0, 736.0, 50.0,  0.0, 790.0, 70.0,
+    0.0, 1180.0, 70.0,  190.0, 1180.0, 44.0,
+    190.0, 760.0, 300.0,  200.0, 560.0, 300.0,  190.0, 380.0, 200.0,
+    190.0, 190.0, 38.0,
+    420.0, 190.0, 60.0,  462.0, 166.0, 50.0,  506.0, 190.0, 60.0,
+    780.0, 190.0, 52.0,  780.0, 0.0, 66.0,
+    400.0, 0.0, 500.0,  0.0, 0.0, 58.0,
+]
+/// I: two serifs and the Golden Horn between them.
+const I_TURNS: [f32; 51] = [
+    250.0, 1020.0, 400.0,
+    640.0, 1020.0, 64.0,  640.0, 860.0, 58.0,
+    400.0, 860.0, 46.0,
+    400.0, 634.0, 70.0,  424.0, 582.0, 60.0,  400.0, 526.0, 70.0,
+    400.0, 160.0, 46.0,
+    640.0, 160.0, 54.0,  640.0, 0.0, 60.0,
+    320.0, 0.0, 500.0,
+    0.0, 0.0, 62.0,  0.0, 160.0, 54.0,
+    240.0, 160.0, 48.0,
+    240.0, 860.0, 50.0,
+    0.0, 860.0, 58.0,  0.0, 1020.0, 60.0,
+]
+/// M: two legs by the water and a valley up to the casino.
+const M_TURNS: [f32; 48] = [
+    0.0, 330.0, 300.0,
+    0.0, 720.0, 60.0,  160.0, 720.0, 58.0,
+    420.0, 300.0, 46.0,
+    680.0, 720.0, 56.0,  840.0, 720.0, 62.0,
+    840.0, 400.0, 160.0,  826.0, 350.0, 120.0,  840.0, 300.0, 160.0,
+    840.0, 0.0, 46.0,  710.0, 0.0, 46.0,
+    710.0, 470.0, 50.0,
+    420.0, 0.0, 40.0,
+    130.0, 470.0, 50.0,
+    130.0, 0.0, 46.0,  0.0, 0.0, 44.0,
+]
+/// E: three arms down from the castle ridge.
+const E_TURNS: [f32; 60] = [
+    0.0, 340.0, 400.0,
+    0.0, 1010.0, 66.0,
+    330.0, 1010.0, 500.0,  650.0, 1010.0, 56.0,  650.0, 865.0, 52.0,
+    400.0, 865.0, 500.0,  140.0, 865.0, 50.0,
+    140.0, 580.0, 54.0,
+    310.0, 580.0, 60.0,  354.0, 604.0, 50.0,  400.0, 580.0, 60.0,
+    560.0, 580.0, 50.0,  560.0, 440.0, 50.0,
+    140.0, 440.0, 52.0,  140.0, 145.0, 54.0,
+    380.0, 145.0, 500.0,  650.0, 145.0, 50.0,  650.0, 0.0, 54.0,
+    300.0, 0.0, 600.0,  0.0, 0.0, 62.0,
+]
+/// Heights along the lap: share of the lap, metres.
+const S_HILLS: [f32; 20] = [0.0, 3.0, 0.14, 3.0, 0.22, 3.6, 0.30, 3.0, 0.42, 6.5, 0.47, 6.5, 0.55, 3.2, 0.72, 3.2, 0.80, 5.0, 0.88, 3.2]
+const L_HILLS: [f32; 18] = [0.0, 6.0, 0.12, 6.0, 0.22, 7.5, 0.30, 8.5, 0.42, 7.0, 0.55, 5.5, 0.66, 5.0, 0.80, 5.0, 0.92, 5.5]
+const I_HILLS: [f32; 22] = [0.0, 24.0, 0.10, 21.0, 0.18, 17.0, 0.30, 7.0, 0.38, 5.0, 0.48, 5.5, 0.58, 6.0, 0.66, 8.0, 0.78, 18.0, 0.86, 27.0, 0.94, 28.0]
+const M_HILLS: [f32; 30] = [0.0, 4.0, 0.06, 4.5, 0.14, 13.0, 0.20, 23.0, 0.27, 36.0, 0.33, 40.0, 0.38, 33.0, 0.46, 15.0, 0.52, 7.0, 0.58, 6.0, 0.66, 17.0, 0.73, 27.0, 0.80, 20.0, 0.88, 8.0, 0.94, 4.5]
+const E_HILLS: [f32; 26] = [0.0, 20.0, 0.08, 27.0, 0.16, 36.0, 0.22, 42.0, 0.29, 39.0, 0.36, 40.0, 0.43, 33.0, 0.52, 28.0, 0.60, 30.0, 0.68, 22.0, 0.76, 15.0, 0.84, 11.0, 0.93, 13.0]
+
+// ---------------------------------------------------------------- asking
+
+@no_alloc
+pub fn idx(t: Track, s: f32) -> u32 { min(fu(wrap(s, t.len) / t.ds), t.n - 1u32) }
+/// A quantity `s` metres into the lap, between samples.
+@no_alloc
+pub fn at(a: [f32], t: Track, s: f32) -> f32 {
+    let q = wrap(s, t.len) / t.ds
+    let i = min(fu(q), t.n - 1u32)
+    lerpf(a[i], a[if i + 1u32 == t.n { 0u32 } else { i + 1u32 }], q - i.to_f32())
+}
+/// The place `s` metres along and `o` metres right of the middle.
+@no_alloc
+pub fn spot(t: Track, s: f32, o: f32) -> vec3 {
+    let tx = at(t.tx, t, s)
+    let tz = at(t.tz, t, s)
+    vec3(at(t.x, t, s) + tz * o, at(t.y, t, s) + road_lift(t, s, o), at(t.z, t, s) - tx * o)
+}
+/// Camber and crown: how far the road at `o` lies above its middle.
+@no_alloc
+pub fn road_lift(t: Track, s: f32, o: f32) -> f32 {
+    let q = clamp(o, 0.0 - t.half - 3.0, t.half + 3.0)
+    0.0 - at(t.bank, t, s) * q - q * q * 0.0009
+}
+/// Where along the lap and how far from the middle a place is, searching
+/// around sample `hint`.
+@copy
+pub struct Where { pub s: f32, pub o: f32, pub i: u32 }
+@no_alloc
+pub fn locate(t: Track, px: f32, pz: f32, hint: u32) -> Where {
+    let n = t.n
+    let mut i = hint % n
+    let mut best = sq(t.x[i] - px) + sq(t.z[i] - pz)
+    let mut tries = 0u32
+    while tries < 400u32 {
+        let a = if i + 1u32 == n { 0u32 } else { i + 1u32 }
+        let b = if i == 0u32 { n - 1u32 } else { i - 1u32 }
+        let da = sq(t.x[a] - px) + sq(t.z[a] - pz)
+        let db = sq(t.x[b] - px) + sq(t.z[b] - pz)
+        if da < best && da <= db { best = da; i = a }
+        else if db < best { best = db; i = b }
+        else { break }
+        tries += 1u32
+    }
+    let dx = px - t.x[i]
+    let dz = pz - t.z[i]
+    let along = dx * t.tx[i] + dz * t.tz[i]
+    let side = dx * t.tz[i] - dz * t.tx[i]
+    Where { s: wrap(i.to_f32() * t.ds + along / max(1.0 - side * t.k[i], 0.3), t.len), o: side, i: i }
+}
+/// The same without a hint, for places anywhere on the map.
+@no_alloc
+pub fn find(t: Track, px: f32, pz: f32) -> Where { locate(t, px, pz, t.near[map_cell(t, px, pz)].to_u32()) }
+@no_alloc
+pub fn map_cell(t: Track, px: f32, pz: f32) -> u32 {
+    let m = MAP.to_i32() - 1
+    let cx = clamp(fl_i((px - t.x0) / CELL), 0, m)
+    let cz = clamp(fl_i((pz - t.z0) / CELL), 0, m)
+    (cz * MAP.to_i32() + cx).to_u32()
+}
+/// Distance from the middle of the road.
+@no_alloc
+pub fn far_from(t: Track, px: f32, pz: f32) -> f32 {
+    let i = t.near[map_cell(t, px, pz)].to_u32()
+    let mut best = 1000000000.0
+    for j in 0u32..9u32 {
+        let q = (i + t.n + j - 4u32) % t.n
+        best = min(best, sq(t.x[q] - px) + sq(t.z[q] - pz))
+    }
+    best.sqrt()
+}
+
+// ---------------------------------------------------------------- making
+
+@no_alloc
+fn take_in(mut to: [f32], from: [f32]) -> u32 {
+    for i in 0u32..from.len().to_u32() { to[i] = from[i] }
+    from.len().to_u32()
+}
+@no_alloc
+fn tables(mut t: Track, c: u32) {
+    match c {
+        0u32 => { t.gn = take_in(mut t.g, S_TURNS); t.hn = take_in(mut t.h, S_HILLS) }
+        1u32 => { t.gn = take_in(mut t.g, L_TURNS); t.hn = take_in(mut t.h, L_HILLS) }
+        2u32 => { t.gn = take_in(mut t.g, I_TURNS); t.hn = take_in(mut t.h, I_HILLS) }
+        3u32 => { t.gn = take_in(mut t.g, M_TURNS); t.hn = take_in(mut t.h, M_HILLS) }
+        _ => { t.gn = take_in(mut t.g, E_TURNS); t.hn = take_in(mut t.h, E_HILLS) }
+    }
+}
+
+@no_alloc
+fn put_point(mut t: Track, i: u32, x: f32, z: f32) { if i < MOST { t.a[i] = x; t.b[i] = z } }
+
+/// Walk the rounded outline, dropping a point every `ds`. With `write` off it
+/// only measures.
+@no_alloc
+fn walk(mut t: Track, ds: f32, write: bool) -> f32 {
+    let n = t.gn / 3u32
+    let mut run = 0.0
+    let mut i = 0u32
+    for j in 0u32..n {
+        let p = vec2(t.g[(j + n - 1u32) % n * 3u32], t.g[(j + n - 1u32) % n * 3u32 + 1u32])
+        let q = vec2(t.g[j * 3u32], t.g[j * 3u32 + 1u32])
+        let r = vec2(t.g[(j + 1u32) % n * 3u32], t.g[(j + 1u32) % n * 3u32 + 1u32])
+        // From the end of the previous corner to the start of this one.
+        let before = cut(t.g, n, (j + n - 1u32) % n)
+        let here = cut(t.g, n, j)
+        let l = len2(q.x - p.x, q.y - p.y)
+        let d = (q - p) * (1.0 / l)
+        let e = (r - q) * (1.0 / len2(r.x - q.x, r.y - q.y))
+        let straight = max(l - before - here, 0.0)
+        while i.to_f32() * ds < run + straight {
+            if write { let w = before + i.to_f32() * ds - run; put_point(mut t, i, p.x + d.x * w, p.y + d.y * w) }
+            i += 1u32
+        }
+        run += straight
+        // The corner itself, an arc.
+        let turn = atan2(d.y * e.x - d.x * e.y, d.x * e.x + d.y * e.y)
+        if turn.abs() < 0.0005 { continue }
+        let rad = here / (turn.abs() * 0.5).tan()
+        let sd = signf(turn)
+        let o = q - d * here
+        let m = vec2(o.x + d.y * rad * sd, o.y - d.x * rad * sd)
+        let arc = rad * turn.abs()
+        while i.to_f32() * ds < run + arc {
+            if write {
+                let a = (i.to_f32() * ds - run) / rad
+                // Turned from the way in by `a`, to the right when sd is 1.
+                let ox = 0.0 - d.y * sd
+                let oz = d.x * sd
+                let cs = a.cos()
+                let sn = a.sin() * sd
+                put_point(mut t, i, m.x + (ox * cs + oz * sn) * rad, m.y + (oz * cs - ox * sn) * rad)
+            }
+            i += 1u32
+        }
+        run += arc
+    }
+    run
+}
+/// How much of the straights corner `j` uses up on either side.
+@no_alloc
+fn cut(g: [f32], n: u32, j: u32) -> f32 {
+    let i = (j + n - 1u32) % n
+    let k = (j + 1u32) % n
+    let d = vec2(g[j * 3u32] - g[i * 3u32], g[j * 3u32 + 1u32] - g[i * 3u32 + 1u32])
+    let e = vec2(g[k * 3u32] - g[j * 3u32], g[k * 3u32 + 1u32] - g[j * 3u32 + 1u32])
+    let ld = len2(d.x, d.y)
+    let le = len2(e.x, e.y)
+    let turn = atan2(d.y * e.x - d.x * e.y, d.x * e.x + d.y * e.y).abs()
+    min(g[j * 3u32 + 2u32] * (turn * 0.5).tan(), min(ld, le) * 0.499)
+}
+/// Smooth `v` around the lap: `times` passes over neighbours `gap` away.
+@no_alloc
+fn soften(mut v: [f32], mut w: [f32], n: u32, gap: u32, times: u32) {
+    for q in 0u32..times {
+        for i in 0u32..n { w[i] = v[i] * 0.5 + (v[(i + gap) % n] + v[(i + n - gap) % n]) * 0.25 }
+        for i in 0u32..n { v[i] = w[i] }
+    }
+}
+
+@no_alloc
+pub fn build(mut t: Track, c: u32) {
+    t.city = c
+    tables(mut t, c)
+    t.half = match c { 0u32 => 6.9, 1u32 => 7.2, 2u32 => 7.0, 3u32 => 6.2, _ => 6.7 }
+    let raw = walk(mut t, STEP, false)
+    let n = min(fu(raw / STEP), MOST)
+    let ds = raw / n.to_f32()
+    walk(mut t, ds, true)
+    t.n = n
+    for i in 0u32..n { t.x[i] = t.a[i]; t.z[i] = t.b[i] }
+    // Real roads ease into a corner. Softening the points does the same.
+    soften(mut t.x, mut t.a, n, 4u32, 9u32)
+    soften(mut t.z, mut t.a, n, 4u32, 9u32)
+    let mut run = 0.0
+    let mut mx = 0.0
+    let mut mz = 0.0
+    for i in 0u32..n {
+        let j = (i + 1u32) % n
+        run += len2(t.x[j] - t.x[i], t.z[j] - t.z[i])
+        mx += t.x[i]
+        mz += t.z[i]
+    }
+    t.len = run
+    t.ds = run / n.to_f32()
+    t.mx = mx / n.to_f32()
+    t.mz = mz / n.to_f32()
+    t.x0 = t.mx - MAP.to_f32() * CELL * 0.5
+    t.z0 = t.mz - MAP.to_f32() * CELL * 0.5
+    for i in 0u32..n {
+        let a = (i + n - 1u32) % n
+        let b = (i + 1u32) % n
+        let dx = t.x[b] - t.x[a]
+        let dz = t.z[b] - t.z[a]
+        let l = len2(dx, dz)
+        t.tx[i] = dx / l
+        t.tz[i] = dz / l
+    }
+    for i in 0u32..n {
+        let a = (i + n - 2u32) % n
+        let b = (i + 2u32) % n
+        t.k[i] = atan2(t.tz[a] * t.tx[b] - t.tx[a] * t.tz[b], t.tx[a] * t.tx[b] + t.tz[a] * t.tz[b]) / (4.0 * t.ds)
+    }
+    soften(mut t.k, mut t.a, n, 2u32, 3u32)
+    heights(mut t)
+    corners(mut t)
+    edges(mut t)
+    nearest(mut t)
+    quick_line(mut t)
+}
+@no_alloc
+fn heights(mut t: Track) {
+    let m = t.hn / 2u32
+    let n = t.n
+    for i in 0u32..n {
+        let f = i.to_f32() / n.to_f32()
+        let mut j = m - 1u32
+        for q in 0u32..m { if t.h[q * 2u32] <= f { j = q } }
+        let a = t.h[j * 2u32]
+        let b = if j + 1u32 == m { 1.0 } else { t.h[j * 2u32 + 2u32] }
+        t.y[i] = crom(t.h[(j + m - 1u32) % m * 2u32 + 1u32], t.h[j * 2u32 + 1u32], t.h[(j + 1u32) % m * 2u32 + 1u32], t.h[(j + 2u32) % m * 2u32 + 1u32], (f - a) / (b - a))
+    }
+    soften(mut t.y, mut t.a, n, 8u32, 10u32)
+    for i in 0u32..n {
+        t.rise[i] = (t.y[(i + 2u32) % n] - t.y[(i + n - 2u32) % n]) / (4.0 * t.ds)
+        // Right-hand corners fall away to the right.
+        t.bank[i] = clamp(t.k[i] * 2.2, -0.055, 0.055)
+    }
+    soften(mut t.bank, mut t.a, n, 4u32, 6u32)
+}
+@no_alloc
+fn corners(mut t: Track) {
+    let n = t.n
+    t.turns = 0u32
+    let mut i = 0u32
+    while i < n {
+        let k = t.k[i]
+        if k.abs() < 0.0045 { i += 1u32; continue }
+        let side = signf(k)
+        let from = i
+        let mut top = 0.0
+        let mut apex = i
+        let mut sum = 0.0
+        while i < n && t.k[i] * side > 0.0045 {
+            if t.k[i].abs() > top { top = t.k[i].abs(); apex = i }
+            sum += t.k[i].abs() * t.ds
+            i += 1u32
+        }
+        if sum > 0.16 && t.turns < MAX_TURNS {
+            let mid = (from + i) / 2u32
+            t.turn[t.turns] = Turn { at: mid.to_f32() * t.ds, from: from.to_f32() * t.ds, to: i.to_f32() * t.ds, side: side, radius: 1.0 / top, angle: sum }
+            t.turns += 1u32
+        }
+    }
+}
+/// Walls close to the road, with room to run off outside the slow corners,
+/// and kerbs where cars cut in and run wide.
+@no_alloc
+fn edges(mut t: Track) {
+    let n = t.n
+    let base = t.half + (if t.city == MONACO { 1.5 } else { 2.4 })
+    for i in 0u32..n { t.wl[i] = base; t.wr[i] = base; t.kl[i] = 0.0; t.kr[i] = 0.0 }
+    for c in 0u32..t.turns {
+        let q = t.turn[c]
+        let heavy = sstep(0.5, 1.3, q.angle) * sstep(130.0, 60.0, q.radius)
+        let room = heavy * (if t.city == MONACO { 5.0 } else { 11.0 })
+        let i0 = idx(t, q.from)
+        let long = fu((q.to - q.from) / t.ds)
+        let lead = fu(18.0 / t.ds)
+        let tail = fu(26.0 / t.ds)
+        for j in 0u32..long + lead + tail {
+            let i = (i0 + n + j - lead) % n
+            let f = j.to_f32() - lead.to_f32()
+            let up = sat((f + 9.0) / 9.0) * sat((long.to_f32() * 0.75 + 13.0 - f) / 14.0)
+            if q.side > 0.0 { t.wl[i] = max(t.wl[i], base + room * up) } else { t.wr[i] = max(t.wr[i], base + room * up) }
+            // Inside kerb through the corner, outside kerb after it.
+            let inner = sat((f + 2.0) / 4.0) * sat((long.to_f32() + 3.0 - f) / 4.0)
+            let outer = sat((f - long.to_f32() * 0.62) / 5.0) * sat((long.to_f32() + 11.0 - f) / 6.0)
+            if q.side > 0.0 { t.kr[i] = max(t.kr[i], inner); t.kl[i] = max(t.kl[i], outer * 0.9) }
+            else { t.kl[i] = max(t.kl[i], inner); t.kr[i] = max(t.kr[i], outer * 0.9) }
+        }
+    }
+    soften(mut t.wl, mut t.a, n, 2u32, 6u32)
+    soften(mut t.wr, mut t.a, n, 2u32, 6u32)
+}
+@no_alloc
+fn nearest(mut t: Track) {
+    for cz in 0u32..MAP {
+        for cx in 0u32..MAP {
+            let px = t.x0 + (cx.to_f32() + 0.5) * CELL
+            let pz = t.z0 + (cz.to_f32() + 0.5) * CELL
+            let mut best = 1000000000.0
+            let mut at = 0u32
+            let mut i = 0u32
+            while i < t.n {
+                let d = sq(t.x[i] - px) + sq(t.z[i] - pz)
+                if d < best { best = d; at = i }
+                i += 5u32
+            }
+            t.near[cz * MAP + cx] = u16.try_from(at).unwrap_or(0u16)
+        }
+    }
+}
+
+/// The line of least bending between the kerbs, then the speed it allows.
+@no_alloc
+fn quick_line(mut t: Track) {
+    let n = t.n
+    let room = t.half - 1.25
+    for i in 0u32..n { t.line[i] = 0.0 }
+    // Coarse steps first, so that whole corners move, then finer ones.
+    let gaps = [16u32, 8u32, 4u32, 2u32]
+    for g in 0u32..4u32 {
+        let h = gaps[g]
+        let times = if g == 0u32 { 260u32 } else if g == 1u32 { 200u32 } else { 70u32 }
+        for q in 0u32..times {
+            for i in 0u32..n {
+                let a = (i + n - h) % n
+                let b = (i + h) % n
+                let ax = t.x[a] + t.tz[a] * t.line[a]
+                let az = t.z[a] - t.tx[a] * t.line[a]
+                let bx = t.x[b] + t.tz[b] * t.line[b]
+                let bz = t.z[b] - t.tx[b] * t.line[b]
+                // Slide this point sideways to the chord between them, not all the way.
+                let want = ((ax + bx) * 0.5 - t.x[i]) * t.tz[i] - ((az + bz) * 0.5 - t.z[i]) * t.tx[i]
+                t.line[i] = clamp(lerpf(t.line[i], want, 0.55), 0.0 - room, room)
+            }
+        }
+    }
+    soften(mut t.line, mut t.a, n, 2u32, 6u32)
+    for i in 0u32..n {
+        let a = (i + n - 4u32) % n
+        let b = (i + 4u32) % n
+        let px = t.x[i] + t.tz[i] * t.line[i]
+        let pz = t.z[i] - t.tx[i] * t.line[i]
+        let ax = px - t.x[a] - t.tz[a] * t.line[a]
+        let az = pz - t.z[a] + t.tx[a] * t.line[a]
+        let bx = t.x[b] + t.tz[b] * t.line[b] - px
+        let bz = t.z[b] - t.tx[b] * t.line[b] - pz
+        t.lk[i] = atan2(az * bx - ax * bz, ax * bx + az * bz) / ((len2(ax, az) + len2(bx, bz)) * 0.5)
+    }
+    soften(mut t.lk, mut t.a, n, 2u32, 4u32)
+    speeds(mut t, 1.0)
+}
+/// How fast the quick line can be driven with `grip` times the dry road's.
+/// The numbers follow the car: tyres near 1.9 g without wings, and wings
+/// that add as much again by 200 km/h.
+@no_alloc
+pub fn speeds(mut t: Track, grip: f32) {
+    let n = t.n
+    let mu = 1.62 * grip
+    for i in 0u32..n {
+        let k = t.lk[i].abs()
+        // k v^2 = mu (g + c v^2)
+        let c = 0.0031
+        let d = k - mu * c
+        let v2 = if d <= 0.00005 { 9000.0 } else { mu * 9.81 / d }
+        t.fast[i] = min(v2.sqrt(), 94.0)
+    }
+    for q in 0u32..2u32 {
+        for r in 0u32..n {
+            let i = n - 1u32 - r
+            let j = (i + 1u32) % n
+            let v = t.fast[j]
+            let hold = mu * (9.81 + 0.0031 * v * v)
+            let side = v * v * t.lk[j].abs()
+            let brake = max(hold * max(1.0 - sq(side / hold), 0.03).sqrt() * 0.90 + 0.0011 * v * v + t.rise[i] * 9.81, 2.0)
+            t.fast[i] = min(t.fast[i], (v * v + 2.0 * brake * t.ds).sqrt())
+        }
+        for i in 0u32..n {
+            let j = (i + 1u32) % n
+            let v = t.fast[i]
+            let hold = mu * (9.81 + 0.0031 * v * v)
+            let side = v * v * t.lk[i].abs()
+            let push = min(720000.0 / (max(v, 12.0) * 790.0), hold * 0.62 * max(1.0 - sq(side / hold), 0.02).sqrt()) - 0.00105 * v * v - t.rise[i] * 9.81
+            t.fast[j] = min(t.fast[j], max(v * v + 2.0 * push * t.ds, 25.0).sqrt())
+        }
+    }
+}
+/// Seconds for a lap on the quick line.
+@no_alloc
+pub fn ideal(t: Track) -> f32 {
+    let mut s = 0.0
+    for i in 0u32..t.n { s += t.ds / max(t.fast[i], 5.0) }
+    s
+}
+
+@no_alloc
+pub fn blank() -> Track {
+    Track { city: 0u32, n: 0u32, len: 1.0, ds: 1.0, half: 7.0,
+        x: [0.0; 3000], y: [0.0; 3000], z: [0.0; 3000], tx: [0.0; 3000], tz: [0.0; 3000],
+        k: [0.0; 3000], rise: [0.0; 3000], bank: [0.0; 3000], wl: [0.0; 3000], wr: [0.0; 3000],
+        kl: [0.0; 3000], kr: [0.0; 3000], line: [0.0; 3000], fast: [0.0; 3000], lk: [0.0; 3000],
+        a: [0.0; 3000], b: [0.0; 3000], g: [0.0; 72], gn: 0u32, h: [0.0; 32], hn: 0u32,
+        near: [0u16; 82944], x0: 0.0, z0: 0.0, turns: 0u32,
+        turn: [Turn { at: 0.0, from: 0.0, to: 0.0, side: 1.0, radius: 1.0, angle: 0.0 }; 24], mx: 0.0, mz: 0.0 }
+}
+
+test "every lap closes, keeps its distance and can be driven" {
+    let mut t = blank()
+    for c in 0u32..CITIES {
+        build(mut t, c)
+        let last = t.n - 1u32
+        let gap = len2(t.x[0] - t.x[last], t.z[0] - t.z[last])
+        assert gap > 0.5 && gap < 3.5
+        let mut turn = 0.0
+        let mut top = 0.0
+        let mut slow = 200.0
+        let mut steep = 0.0
+        let mut tight = 0.0
+        for i in 0u32..t.n {
+            turn += t.k[i] * t.ds
+            top = max(top, t.fast[i])
+            slow = min(slow, t.fast[i])
+            steep = max(steep, t.rise[i].abs())
+            tight = max(tight, t.k[i].abs())
+            assert t.line[i].abs() <= t.half
+        }
+        print("{city_name(c)}: {t.len} m, {t.n} samples, {t.turns} turns, ideal {ideal(t)} s, top {top * 3.6} km/h, slow {slow * 3.6}, steepest {steep}, tightest radius {1.0 / tight}")
+        // Once round, clockwise.
+        assert (turn - 6.2831853).abs() < 0.02
+        assert t.len > 3300.0 && t.len < 6000.0
+        assert steep < 0.13
+        assert top > 74.0 && slow > 11.0
+        // No piece of road runs through another.
+        let mut i = 0u32
+        while i < t.n {
+            let mut j = i + 40u32
+            while j < t.n {
+                let apart = min(j - i, t.n - (j - i)).to_f32() * t.ds
+                let d = len2(t.x[i] - t.x[j], t.z[i] - t.z[j])
+                assert apart < 80.0 || d > 40.0
+                j += 5u32
+            }
+            i += 5u32
+        }
+        let p = spot(t, 1234.5, 3.0)
+        let w = find(t, p.x, p.z)
+        assert (w.s - 1234.5).abs() < 0.6 && (w.o - 3.0).abs() < 0.2
+    }
+}

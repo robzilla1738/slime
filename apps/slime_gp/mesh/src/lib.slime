@@ -1,0 +1,623 @@
+//! Clay: the bench every shape in the game is sculpted on. There are no
+//! model files. Cars, cathedrals and palm trees are lofts, lathes, tubes and
+//! prisms written into the two arrays the graphics chip draws from.
+//!
+//! Corners go clockwise seen from outside; x right, y up, z forward.
+use gp_math.{Axes, axes_id, axes_yaw, axes_mul, out_of, norm3, cross3, len3, dot3, mix3, crom, crom3, lerpf, sat, spow, fu, PI, TAU, HALF_PI}
+
+/// Words per vertex: place (3), normal folded into two shorts, texture
+/// coordinates (2), tint and shade in bytes, material and three knobs in bytes.
+pub const VW: u32 = 8u32
+pub const MAX_V: u32 = 400000u32
+pub const MAX_I: u32 = 1200000u32
+/// Where the indices start, in words from the start of the clay.
+pub const IB_AT: u32 = 3200000u32
+pub const CLAY_WORDS: u32 = 4800128u32
+
+/// Where and how large the next pieces are placed.
+@copy
+pub struct Stand { pub at: vec3, pub ax: Axes, pub k: f32, pub flip: bool }
+
+pub struct Clay {
+    pub vb: [u32; 3200000],
+    pub ib: [u32; 1200000],
+    pub z: [f32; 400000],
+    pub v: u32,
+    pub i: u32,
+    /// Vertices already sent to the graphics chip.
+    pub base: u32,
+    pub s: Stand,
+    pub mat: f32,
+    pub tint: vec3,
+    pub ao: f32,
+    pub p: f32,
+    pub q: f32,
+    pub r: f32,
+    /// 1 is full detail, less makes coarser curves.
+    pub fine: f32,
+}
+
+@no_alloc
+fn byte(x: f32) -> u32 { fu(sat(x) * 255.0 + 0.5) }
+@no_alloc
+pub fn bytes4(a: f32, b: f32, c: f32, d: f32) -> u32 { byte(a) | (byte(b) << 8u32) | (byte(c) << 16u32) | (byte(d) << 24u32) }
+@no_alloc
+fn short(x: f32) -> u32 { ((x * 32767.0).round().trunc_i32() & 0xFFFF).to_u32() }
+/// A direction folded onto a square (octahedron), 16 bits a side.
+@no_alloc
+pub fn fold(n: vec3) -> u32 {
+    let k = 1.0 / max(n.x.abs() + n.y.abs() + n.z.abs(), 0.000001)
+    let mut a = n.x * k
+    let mut b = n.z * k
+    if n.y < 0.0 {
+        let c = (1.0 - b.abs()) * (if a < 0.0 { -1.0 } else { 1.0 })
+        b = (1.0 - a.abs()) * (if b < 0.0 { -1.0 } else { 1.0 })
+        a = c
+    }
+    short(a) | (short(b) << 16u32)
+}
+@no_alloc
+pub fn stand_id() -> Stand { Stand { at: vec3(0.0, 0.0, 0.0), ax: axes_id(), k: 1.0, flip: false } }
+/// A stand on a stand.
+@no_alloc
+pub fn onto(s: Stand, at: vec3, yaw: f32) -> Stand { onto_ax(s, at, axes_yaw(yaw), 1.0) }
+@no_alloc
+pub fn onto_ax(s: Stand, at: vec3, ax: Axes, k: f32) -> Stand {
+    let p = if s.flip { vec3(0.0 - at.x, at.y, at.z) } else { at }
+    let q = if s.flip { mirror(ax) } else { ax }
+    Stand { at: s.at + out_of(s.ax, p) * s.k, ax: axes_mul(s.ax, q), k: s.k * k, flip: s.flip }
+}
+@no_alloc
+fn mirror(a: Axes) -> Axes {
+    Axes { r: vec3(a.r.x, 0.0 - a.r.y, 0.0 - a.r.z), u: vec3(0.0 - a.u.x, a.u.y, a.u.z), f: vec3(0.0 - a.f.x, a.f.y, a.f.z) }
+}
+
+/// Loft sections: z, middle x, half width, top, bottom, height of the widest
+/// point, squareness above and below it (2 is an ellipse, more is boxier).
+pub const SEC: u32 = 8u32
+/// Wing stations: x, y, z of the leading edge, chord, angle, thickness, camber.
+pub const STA: u32 = 7u32
+
+@no_alloc
+fn key(k: [f32], n: u32, w: u32, t: f32, c: u32) -> f32 {
+    let i = min(fu(t), n - 2u32)
+    let a = if i == 0u32 { 0u32 } else { i - 1u32 }
+    let d = min(i + 2u32, n - 1u32)
+    crom(k[a * w + c], k[i * w + c], k[(i + 1u32) * w + c], k[d * w + c], t - i.to_f32())
+}
+@no_alloc
+fn point(k: [vec3], n: u32, t: f32) -> vec3 {
+    let i = min(fu(t), n - 2u32)
+    let a = if i == 0u32 { 0u32 } else { i - 1u32 }
+    let d = min(i + 2u32, n - 1u32)
+    crom3(k[a], k[i], k[i + 1u32], k[d], t - i.to_f32())
+}
+
+impl Clay {
+    @no_alloc
+    pub fn clear(mut self) {
+        self.v = 0u32
+        self.i = 0u32
+        self.base = 0u32
+        self.s = stand_id()
+        self.paint(0.0, vec3(1.0, 1.0, 1.0))
+        self.ao = 1.0
+        self.fine = 1.0
+    }
+    /// The material and colour of what follows; its knobs go back to 0.
+    @no_alloc
+    pub fn paint(mut self, mat: f32, tint: vec3) {
+        self.mat = mat
+        self.tint = tint
+        self.p = 0.0
+        self.q = 0.0
+        self.r = 0.0
+    }
+    @no_alloc
+    pub fn knobs(mut self, p: f32, q: f32, r: f32) {
+        self.p = p
+        self.q = q
+        self.r = r
+    }
+    @no_alloc
+    pub fn steps(self, n: u32, least: u32) -> u32 { max(fu(n.to_f32() * self.fine + 0.5), least) }
+
+    // ------------------------------------------------ single pieces
+
+    @no_alloc
+    pub fn vert(mut self, p: vec3, n: vec3, u: f32, w: f32) -> u32 {
+        let id = self.v
+        let at = id * VW
+        let s = self.s
+        let q = if s.flip { vec3(0.0 - p.x, p.y, p.z) } else { p }
+        let m = if s.flip { vec3(0.0 - n.x, n.y, n.z) } else { n }
+        let g = s.at + out_of(s.ax, q) * s.k
+        self.vb[at] = g.x.to_bits()
+        self.vb[at + 1u32] = g.y.to_bits()
+        self.vb[at + 2u32] = g.z.to_bits()
+        self.vb[at + 3u32] = fold(out_of(s.ax, m))
+        self.vb[at + 4u32] = u.to_bits()
+        self.vb[at + 5u32] = w.to_bits()
+        self.vb[at + 6u32] = bytes4(self.tint.x, self.tint.y, self.tint.z, self.ao)
+        self.vb[at + 7u32] = bytes4(self.mat / 255.0, self.p, self.q, self.r)
+        self.v = id + 1u32
+        id
+    }
+    @no_alloc
+    pub fn tri(mut self, a: u32, b: u32, c: u32) {
+        let i = self.i
+        self.ib[i] = self.base + a
+        self.ib[i + 1u32] = self.base + (if self.s.flip { c } else { b })
+        self.ib[i + 2u32] = self.base + (if self.s.flip { b } else { c })
+        self.i = i + 3u32
+    }
+    @no_alloc
+    pub fn quad4(mut self, a: u32, b: u32, c: u32, d: u32) {
+        self.tri(a, b, c)
+        self.tri(a, c, d)
+    }
+    @no_alloc
+    pub fn place(self, id: u32) -> vec3 {
+        let at = id * VW
+        vec3(f32.from_bits(self.vb[at]), f32.from_bits(self.vb[at + 1u32]), f32.from_bits(self.vb[at + 2u32]))
+    }
+    /// The same vertex once more.
+    @no_alloc
+    pub fn copy(mut self, id: u32) -> u32 {
+        let n = self.v
+        for k in 0u32..VW { self.vb[n * VW + k] = self.vb[id * VW + k] }
+        self.v = n + 1u32
+        n
+    }
+    /// Shade one vertex already made.
+    @no_alloc
+    pub fn shade(mut self, id: u32, ao: f32) {
+        let at = id * VW + 6u32
+        self.vb[at] = (self.vb[at] & 0xFFFFFFu32) | (byte(ao) << 24u32)
+    }
+    /// A flat face: lower left, upper left, upper right, lower right, with
+    /// texture coordinates in metres.
+    @no_alloc
+    pub fn quad(mut self, a: vec3, b: vec3, c: vec3, d: vec3) {
+        self.quad_uv(a, b, c, d, 0.0, 0.0, len3(d - a), len3(b - a))
+    }
+    @no_alloc
+    pub fn quad_uv(mut self, a: vec3, b: vec3, c: vec3, d: vec3, u0: f32, v0: f32, u1: f32, v1: f32) {
+        let mut n = cross3(b - a, d - a)
+        if dot3(n, n) < 0.0000001 { n = cross3(c - b, d - b) }
+        n = norm3(n)
+        let i = self.vert(a, n, u0, v0)
+        let j = self.vert(b, n, u0, v1)
+        let k = self.vert(c, n, u1, v1)
+        let l = self.vert(d, n, u1, v0)
+        self.quad4(i, j, k, l)
+    }
+    @no_alloc
+    pub fn face3(mut self, a: vec3, b: vec3, c: vec3) {
+        let n = norm3(cross3(b - a, c - a))
+        let i = self.vert(a, n, a.x + a.z, a.y)
+        let j = self.vert(b, n, b.x + b.z, b.y)
+        let k = self.vert(c, n, c.x + c.z, c.y)
+        self.tri(i, j, k)
+    }
+    /// An upright wall. Seen from outside, (x0, z0) is on the left.
+    @no_alloc
+    pub fn wall(mut self, x0: f32, z0: f32, x1: f32, z1: f32, y0: f32, y1: f32, u0: f32, v0: f32) {
+        let u = ((x1 - x0) * (x1 - x0) + (z1 - z0) * (z1 - z0)).sqrt()
+        self.quad_uv(vec3(x0, y0, z0), vec3(x0, y1, z0), vec3(x1, y1, z1), vec3(x1, y0, z1), u0, v0, u0 + u, v0 + y1 - y0)
+    }
+    /// A box between two corners. `bottom` adds the face nobody usually sees.
+    @no_alloc
+    pub fn slab(mut self, a: vec3, b: vec3, bottom: bool) {
+        self.wall(a.x, a.z, b.x, a.z, a.y, b.y, 0.0, 0.0)
+        self.wall(b.x, a.z, b.x, b.z, a.y, b.y, b.x - a.x, 0.0)
+        self.wall(b.x, b.z, a.x, b.z, a.y, b.y, 0.0, 0.0)
+        self.wall(a.x, b.z, a.x, a.z, a.y, b.y, b.x - a.x, 0.0)
+        self.quad(vec3(a.x, b.y, a.z), vec3(a.x, b.y, b.z), vec3(b.x, b.y, b.z), vec3(b.x, b.y, a.z))
+        if bottom { self.quad(vec3(a.x, a.y, b.z), vec3(a.x, a.y, a.z), vec3(b.x, a.y, a.z), vec3(b.x, a.y, b.z)) }
+    }
+    /// A box standing on y0, `w` wide and `d` deep around (x, z).
+    @no_alloc
+    pub fn block(mut self, x: f32, z: f32, w: f32, d: f32, y0: f32, y1: f32) {
+        self.slab(vec3(x - w * 0.5, y0, z - d * 0.5), vec3(x + w * 0.5, y1, z + d * 0.5), false)
+    }
+    /// A square bar between two points.
+    @no_alloc
+    pub fn bar(mut self, a: vec3, b: vec3, half: f32) {
+        let f = norm3(b - a)
+        let hint = if f.y.abs() > 0.9 { vec3(1.0, 0.0, 0.0) } else { vec3(0.0, 1.0, 0.0) }
+        let r = norm3(cross3(hint, f)) * half
+        let u = norm3(cross3(f, r)) * half
+        self.quad(b - r - u, b - r + u, a - r + u, a - r - u)
+        self.quad(a + r - u, a + r + u, b + r + u, b + r - u)
+        self.quad(a - r + u, b - r + u, b + r + u, a + r + u)
+        self.quad(a + r - u, b + r - u, b - r - u, a - r - u)
+        self.quad(b + r - u, b + r + u, b - r + u, b - r - u)
+        self.quad(a - r - u, a - r + u, a + r + u, a + r - u)
+    }
+
+    // ------------------------------------------------ grids of vertices
+
+    /// Join `rows` rows of `cols` vertices starting at `v0`, so that the
+    /// outside is on the left of the columns when walking along the rows.
+    /// `back` turns the faces around.
+    @no_alloc
+    pub fn weave(mut self, v0: u32, rows: u32, cols: u32, back: bool) {
+        for r in 0u32..rows - 1u32 {
+            for c in 0u32..cols - 1u32 {
+                let a = v0 + r * cols + c
+                if back { self.quad4(a, a + 1u32, a + cols + 1u32, a + cols) }
+                else { self.quad4(a, a + cols, a + cols + 1u32, a + 1u32) }
+            }
+        }
+    }
+    /// Give the vertices from `v0` on normals averaged over the faces from
+    /// index `i0` on.
+    @no_alloc
+    pub fn smooth(mut self, v0: u32, i0: u32) {
+        let n = self.v - v0
+        for k in 0u32..n * 3u32 { self.z[k] = 0.0 }
+        let mut i = i0
+        while i < self.i {
+            let a = self.ib[i] - self.base
+            let b = self.ib[i + 1u32] - self.base
+            let c = self.ib[i + 2u32] - self.base
+            let pa = self.place(a)
+            let g = cross3(self.place(b) - pa, self.place(c) - pa)
+            self.lean(a - v0, g)
+            self.lean(b - v0, g)
+            self.lean(c - v0, g)
+            i += 3u32
+        }
+        self.settle(v0)
+    }
+    @no_alloc
+    fn lean(mut self, k: u32, g: vec3) {
+        let at = k * 3u32
+        self.z[at] += g.x
+        self.z[at + 1u32] += g.y
+        self.z[at + 2u32] += g.z
+    }
+    @no_alloc
+    fn settle(mut self, v0: u32) {
+        for k in 0u32..self.v - v0 {
+            self.vb[(v0 + k) * VW + 3u32] = fold(norm3(vec3(self.z[k * 3u32], self.z[k * 3u32 + 1u32], self.z[k * 3u32 + 2u32])))
+        }
+    }
+    /// Two vertices in one place share a normal, so that a tube shows no seam.
+    /// Only valid right after `smooth`, whose sums it reads.
+    @no_alloc
+    pub fn seam(mut self, v0: u32, a: u32, b: u32) {
+        let i = (a - v0) * 3u32
+        let j = (b - v0) * 3u32
+        let n = fold(norm3(vec3(self.z[i] + self.z[j], self.z[i + 1u32] + self.z[j + 1u32], self.z[i + 2u32] + self.z[j + 2u32])))
+        self.vb[a * VW + 3u32] = n
+        self.vb[b * VW + 3u32] = n
+    }
+
+    // ------------------------------------------------ solids
+
+    /// Turn a profile of (radius, height) around the y axis. Corners sharper
+    /// than about 40 degrees stay sharp.
+    @no_alloc
+    pub fn lathe(mut self, k: [vec2], n: u32, sides: u32) { self.lathe_arc(k, n, sides, 0.0, TAU) }
+    @no_alloc
+    pub fn lathe_arc(mut self, k: [vec2], n: u32, sides: u32, a0: f32, a1: f32) {
+        let m = self.steps(sides, 5u32)
+        let mut along = 0.0
+        for s in 0u32..n - 1u32 {
+            let p = k[s]
+            let q = k[s + 1u32]
+            let d = q - p
+            let l = (d.x * d.x + d.y * d.y).sqrt()
+            if l < 0.00001 { continue }
+            let flat = vec2(d.y / l, 0.0 - d.x / l)
+            let mut np = flat
+            let mut nq = flat
+            if s > 0u32 { np = blend(k[s] - k[s - 1u32], flat) }
+            if s + 2u32 < n { nq = blend(k[s + 2u32] - k[s + 1u32], flat) }
+            let v0 = self.v
+            for j in 0u32..m + 1u32 {
+                let t = j.to_f32() / m.to_f32()
+                let a = lerpf(a0, a1, t)
+                let sn = a.sin()
+                let cs = a.cos()
+                let around = t * (a1 - a0) * max(p.x, q.x)
+                self.vert(vec3(p.x * sn, p.y, p.x * cs), vec3(np.x * sn, np.y, np.x * cs), around, along)
+                self.vert(vec3(q.x * sn, q.y, q.x * cs), vec3(nq.x * sn, nq.y, nq.x * cs), around, along + l)
+            }
+            for j in 0u32..m {
+                let a = v0 + j * 2u32
+                self.quad4(a + 2u32, a + 3u32, a + 1u32, a)
+            }
+            along += l
+        }
+    }
+    /// An upright cylinder or cone with a lid.
+    @no_alloc
+    pub fn cyl(mut self, x: f32, z: f32, r0: f32, r1: f32, y0: f32, y1: f32, sides: u32) {
+        let keep = self.s
+        self.s = onto(keep, vec3(x, 0.0, z), 0.0)
+        self.lathe([vec2(r0, y0), vec2(r1, y1), vec2(0.0, y1)], 3u32, sides)
+        self.s = keep
+    }
+    /// A half ball (or part of a stretched one) on y0.
+    @no_alloc
+    pub fn dome(mut self, x: f32, z: f32, r: f32, h: f32, y0: f32, sides: u32) {
+        let keep = self.s
+        self.s = onto(keep, vec3(x, 0.0, z), 0.0)
+        let mut k = [vec2(0.0, 0.0); 10]
+        for i in 0u32..10u32 {
+            let a = i.to_f32() / 9.0 * HALF_PI
+            k[i] = vec2(r * a.cos(), y0 + h * a.sin())
+        }
+        self.lathe(k, 10u32, sides)
+        self.s = keep
+    }
+    /// Walls around a footprint given clockwise seen from above, and a lid
+    /// for one without inward corners.
+    @no_alloc
+    pub fn prism(mut self, k: [vec2], n: u32, y0: f32, y1: f32, lid: bool) {
+        let mut u = 0.0
+        for i in 0u32..n {
+            let a = k[i]
+            let b = k[(i + 1u32) % n]
+            self.wall(b.x, b.y, a.x, a.y, y0, y1, u, 0.0)
+            u += ((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)).sqrt()
+        }
+        if lid { self.lid(k, n, y1) }
+    }
+    @no_alloc
+    pub fn lid(mut self, k: [vec2], n: u32, y: f32) {
+        let v0 = self.v
+        for i in 0u32..n { self.vert(vec3(k[i].x, y, k[i].y), vec3(0.0, 1.0, 0.0), k[i].x, k[i].y) }
+        for i in 1u32..n - 1u32 { self.tri(v0, v0 + i, v0 + i + 1u32) }
+    }
+    /// A tube through `n` points, `rx` wide and `ry` high.
+    @no_alloc
+    pub fn tube(mut self, k: [vec3], n: u32, sub: u32, rx: f32, ry: f32, sides: u32) {
+        let v0 = self.v
+        let i0 = self.i
+        let step = self.steps(sub, 1u32)
+        let rows = (n - 1u32) * step + 1u32
+        let cols = self.steps(sides, 5u32) + 1u32
+        let last = (n - 1u32).to_f32()
+        let mut run = 0.0
+        let mut was = k[0]
+        for r in 0u32..rows {
+            let t = r.to_f32() / step.to_f32()
+            let c = point(k, n, t)
+            run += len3(c - was)
+            was = c
+            let f = norm3(point(k, n, min(t + 0.05, last)) - point(k, n, max(t - 0.05, 0.0)))
+            let hint = if f.y.abs() > 0.8 { vec3(0.0, 0.0, 1.0) } else { vec3(0.0, 1.0, 0.0) }
+            let side = norm3(cross3(hint, f))
+            let up = cross3(f, side)
+            for j in 0u32..cols {
+                let w = j.to_f32() / (cols - 1u32).to_f32()
+                let a = w * TAU
+                self.vert(c + side * (a.cos() * rx) - up * (a.sin() * ry), vec3(0.0, 1.0, 0.0), w * rx * 6.2832, run)
+            }
+        }
+        self.weave(v0, rows, cols, false)
+        self.smooth(v0, i0)
+        for r in 0u32..rows { self.seam(v0, v0 + r * cols, v0 + r * cols + cols - 1u32) }
+    }
+    /// A round rod between two points.
+    @no_alloc
+    pub fn rod(mut self, a: vec3, b: vec3, r: f32, sides: u32) { self.tube([a, b], 2u32, 1u32, r, r, sides) }
+
+    // ------------------------------------------------ bodywork
+
+    /// Skin `n` loft sections. `hole` opens the top by that half width
+    /// between two values of z, for a cockpit.
+    @no_alloc
+    pub fn loft(mut self, k: [f32], n: u32, sub: u32, sides: u32, hole: vec4) {
+        let v0 = self.v
+        let i0 = self.i
+        let step = self.steps(sub, 1u32)
+        let rows = (n - 1u32) * step + 1u32
+        let cols = self.steps(sides, 10u32) / 2u32 * 2u32 + 1u32
+        for r in 0u32..rows {
+            let t = r.to_f32() / step.to_f32()
+            let z = key(k, n, SEC, t, 0u32)
+            let cx = key(k, n, SEC, t, 1u32)
+            let hw = max(key(k, n, SEC, t, 2u32), 0.001)
+            let top = key(k, n, SEC, t, 3u32)
+            let bot = key(k, n, SEC, t, 4u32)
+            let wy = key(k, n, SEC, t, 5u32)
+            let et = 2.0 / key(k, n, SEC, t, 6u32)
+            let eb = 2.0 / key(k, n, SEC, t, 7u32)
+            let mut t0 = 0.0
+            if hole.x > 0.0 {
+                let q = (z - hole.y) / hole.z
+                let w = 1.0 - (q * q) * (q * q)
+                if w > 0.0 {
+                    let s = sat(hole.x * w.sqrt() / hw).pow(1.0 / et)
+                    t0 = atan2(s, max(1.0 - s * s, 0.0).sqrt())
+                }
+            }
+            for c in 0u32..cols {
+                let u = c.to_f32() / (cols - 1u32).to_f32()
+                let a = t0 + (TAU - 2.0 * t0) * u
+                let ca = a.cos()
+                let e = if ca > 0.0 { et } else { eb }
+                let x = cx - hw * spow(a.sin(), e)
+                let y = if ca > 0.0 { wy + (top - wy) * spow(ca, e) } else { wy + (wy - bot) * spow(ca, e) }
+                self.vert(vec3(x, y, z), vec3(0.0, 1.0, 0.0), u, z)
+            }
+        }
+        self.weave(v0, rows, cols, false)
+        self.smooth(v0, i0)
+        for r in 0u32..rows {
+            let a = v0 + r * cols
+            let b = a + cols - 1u32
+            if len3(self.place(a) - self.place(b)) < 0.0005 { self.seam(v0, a, b) }
+        }
+    }
+    /// A wing that pushes down, through `n` stations. Texture u runs from
+    /// `u0` to `u1` along the span, v from 0 at the tail to 1 at the nose on
+    /// top, and on to 2 underneath.
+    @no_alloc
+    pub fn foil(mut self, k: [f32], n: u32, sub: u32, u0: f32, u1: f32) {
+        let v0 = self.v
+        let i0 = self.i
+        let step = self.steps(sub, 1u32)
+        let rows = (n - 1u32) * step + 1u32
+        let half = self.steps(12u32, 4u32)
+        let cols = half * 2u32 + 1u32
+        for r in 0u32..rows {
+            let t = r.to_f32() / step.to_f32()
+            let x = key(k, n, STA, t, 0u32)
+            let y = key(k, n, STA, t, 1u32)
+            let z = key(k, n, STA, t, 2u32)
+            let ch = key(k, n, STA, t, 3u32)
+            let an = key(k, n, STA, t, 4u32)
+            let th = key(k, n, STA, t, 5u32)
+            let cm = key(k, n, STA, t, 6u32)
+            for c in 0u32..cols {
+                let s = c.to_f32() / half.to_f32() - 1.0
+                let q = 1.0 - (s.abs() * HALF_PI).cos()
+                let body = 5.0 * th * (0.2969 * q.sqrt() - 0.1260 * q - 0.3516 * q * q + 0.2843 * q * q * q - 0.0986 * q * q * q * q) + 0.004
+                let yy = (if s < 0.0 { body } else { 0.0 - body }) - cm * 4.0 * q * (1.0 - q)
+                let zz = q * ch
+                let up = yy * ch
+                self.vert(vec3(x, y + zz * an.sin() + up * an.cos(), z - zz * an.cos() + up * an.sin()), vec3(0.0, 1.0, 0.0), lerpf(u0, u1, t / (n - 1u32).to_f32()), s + 1.0)
+            }
+        }
+        self.weave(v0, rows, cols, true)
+        self.smooth(v0, i0)
+        // Close both ends: copies of the outline, facing along the span.
+        for e in 0u32..2u32 {
+            let first = v0 + (if e == 0u32 { 0u32 } else { (rows - 1u32) * cols })
+            let base = self.v
+            let way = out_of(self.s.ax, vec3(if (e == 0u32) == self.s.flip { 1.0 } else { -1.0 }, 0.0, 0.0))
+            for c in 0u32..cols {
+                self.copy(first + c)
+                self.vb[(base + c) * VW + 3u32] = fold(way)
+            }
+            for c in 0u32..half {
+                if e == 0u32 { self.quad4(base + c, base + cols - 1u32 - c, base + cols - 2u32 - c, base + c + 1u32) }
+                else { self.quad4(base + c, base + c + 1u32, base + cols - 2u32 - c, base + cols - 1u32 - c) }
+            }
+        }
+    }
+    /// A curved sheet between four corners, given as a flat face is, with a
+    /// bulge in the middle and its upper right corner rounded off by `cut`.
+    /// `thick` gives it a back.
+    @no_alloc
+    pub fn sheet(mut self, a: vec3, b: vec3, c: vec3, d: vec3, bulge: vec3, cut: f32, thick: f32) {
+        let n = self.steps(10u32, 2u32)
+        let nf = n.to_f32()
+        let g = norm3(cross3(b - a, d - a))
+        for side in 0u32..(if thick > 0.0 { 2u32 } else { 1u32 }) {
+            let v0 = self.v
+            let i0 = self.i
+            for i in 0u32..n + 1u32 {
+                for j in 0u32..n + 1u32 {
+                    let u = i.to_f32() / nf
+                    let v = j.to_f32() / nf
+                    let k = 1.0 - cut * u * u * v * v * v
+                    let q = mix3(mix3(a, d, u * k), mix3(b, c, u * k), v * k) + bulge * (2.0 * u * (1.0 - u) + 2.0 * v * (1.0 - v)) - g * (thick * side.to_f32())
+                    self.vert(q, g, u, v)
+                }
+            }
+            self.weave(v0, n + 1u32, n + 1u32, side == 0u32)
+            self.smooth(v0, i0)
+        }
+    }
+    /// Part of a stretched ball: turns `a0`..`a1` (0 faces forward), heights
+    /// `b0`..`b1` in radians.
+    @no_alloc
+    pub fn egg(mut self, c: vec3, r: vec3, a0: f32, a1: f32, b0: f32, b1: f32, n: u32) {
+        let v0 = self.v
+        let rows = self.steps(n * 2u32, 8u32) + 1u32
+        let cols = self.steps(n, 5u32) + 1u32
+        for i in 0u32..rows {
+            let u = i.to_f32() / (rows - 1u32).to_f32()
+            let a = lerpf(a0, a1, u)
+            for j in 0u32..cols {
+                let b = lerpf(b0, b1, j.to_f32() / (cols - 1u32).to_f32())
+                let d = vec3(a.sin() * b.cos(), b.sin(), a.cos() * b.cos())
+                self.vert(c + vec3(d.x * r.x, d.y * r.y, d.z * r.z), norm3(vec3(d.x / r.x, d.y / r.y, d.z / r.z)), a / TAU + 0.5, b / PI + 0.5)
+            }
+        }
+        // Turning towards larger angles goes to the right seen from inside.
+        for i in 0u32..rows - 1u32 { for j in 0u32..cols - 1u32 {
+            let e = v0 + i * cols + j
+            self.quad4(e + cols, e + cols + 1u32, e + 1u32, e)
+        } }
+    }
+
+    // ------------------------------------------------ roofs and openings
+
+    /// A gable roof over a block, its ridge along the longer side given by
+    /// `along_x`, overhanging by `over`.
+    @no_alloc
+    pub fn gable(mut self, x: f32, z: f32, w: f32, d: f32, y: f32, h: f32, over: f32, along_x: bool) {
+        let keep = self.s
+        self.s = onto(keep, vec3(x, 0.0, z), if along_x { 0.0 } else { HALF_PI })
+        let hw = (if along_x { w } else { d }) * 0.5
+        let hd = (if along_x { d } else { w }) * 0.5
+        let e = y - over * h / hd
+        let a = hw + over
+        self.quad(vec3(0.0 - a, e, 0.0 - hd - over), vec3(0.0 - a, y + h, 0.0), vec3(a, y + h, 0.0), vec3(a, e, 0.0 - hd - over))
+        self.quad(vec3(a, e, hd + over), vec3(a, y + h, 0.0), vec3(0.0 - a, y + h, 0.0), vec3(0.0 - a, e, hd + over))
+        self.face3(vec3(0.0 - hw, y, hd), vec3(0.0 - hw, y + h, 0.0), vec3(0.0 - hw, y, 0.0 - hd))
+        self.face3(vec3(hw, y, 0.0 - hd), vec3(hw, y + h, 0.0), vec3(hw, y, hd))
+        self.s = keep
+    }
+    /// A roof sloping on all four sides to a smaller flat top (or a point).
+    @no_alloc
+    pub fn hip(mut self, x: f32, z: f32, w: f32, d: f32, y: f32, h: f32, tw: f32, td: f32) {
+        let a = [vec3(x - w * 0.5, y, z - d * 0.5), vec3(x + w * 0.5, y, z - d * 0.5), vec3(x + w * 0.5, y, z + d * 0.5), vec3(x - w * 0.5, y, z + d * 0.5)]
+        let b = [vec3(x - tw * 0.5, y + h, z - td * 0.5), vec3(x + tw * 0.5, y + h, z - td * 0.5), vec3(x + tw * 0.5, y + h, z + td * 0.5), vec3(x - tw * 0.5, y + h, z + td * 0.5)]
+        for i in 0u32..4u32 {
+            let j = (i + 1u32) % 4u32
+            self.quad(a[i], b[i], b[j], a[j])
+        }
+        if tw > 0.01 && td > 0.01 { self.quad(b[0], b[3], b[2], b[1]) }
+    }
+    /// A round or pointed arch filled with whatever is painted now, flat
+    /// against a wall that faces the reader (towards -z).
+    @no_alloc
+    pub fn arch(mut self, x: f32, y: f32, z: f32, w: f32, h: f32, point: f32) {
+        let n = self.steps(8u32, 3u32)
+        let r = w * 0.5
+        let c = self.vert(vec3(x, y + h * 0.5, z), vec3(0.0, 0.0, -1.0), x, y + h * 0.5)
+        let first = self.v
+        self.vert(vec3(x - r, y, z), vec3(0.0, 0.0, -1.0), x - r, y)
+        for i in 0u32..n + 1u32 {
+            let a = PI * (1.0 - i.to_f32() / n.to_f32())
+            let px = x + a.cos() * r
+            let py = y + h - r + a.sin() * r * (1.0 + point * (1.0 - a.cos().abs()))
+            self.vert(vec3(px, py, z), vec3(0.0, 0.0, -1.0), px, py)
+        }
+        self.vert(vec3(x + r, y, z), vec3(0.0, 0.0, -1.0), x + r, y)
+        let many = self.v - first
+        for i in 0u32..many { self.tri(c, first + i, first + (i + 1u32) % many) }
+    }
+    /// Darken the vertices from `v0` on towards the ground: a cheap stand-in
+    /// for light that does not reach there.
+    @no_alloc
+    pub fn ground_shade(mut self, v0: u32, y0: f32, h: f32, least: f32) {
+        for k in v0..self.v {
+            let y = self.place(k).y
+            self.shade(k, lerpf(least, 1.0, sat((y - y0) / h)))
+        }
+    }
+}
+@no_alloc
+fn blend(d: vec2, flat: vec2) -> vec2 {
+    let l = max((d.x * d.x + d.y * d.y).sqrt(), 0.00001)
+    let o = vec2(d.y / l, 0.0 - d.x / l)
+    if o.x * flat.x + o.y * flat.y < 0.76 { return flat }
+    let s = o + flat
+    s * (1.0 / max((s.x * s.x + s.y * s.y).sqrt(), 0.00001))
+}
+
+test "a folded normal keeps its sign bits" {
+    assert fold(vec3(0.0, 1.0, 0.0)) == 0u32
+    assert fold(vec3(1.0, 0.0, 0.0)) == 0x7FFFu32
+    assert bytes4(1.0, 0.0, 0.0, 1.0) == 0xFF0000FFu32
+}

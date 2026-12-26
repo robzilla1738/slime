@@ -1,0 +1,786 @@
+//! Everything solid. One vertex layout, five kinds of surface: the world's
+//! walls and roofs, the ground with its road, water, leaves and cars.
+use gp_optics.{Frame, Inst, Lamp, Left, Flat, Surf, surf, s01, sq, ramp, lum, stripe, past, hash, hash1, hash22, grain, oct, unoct, motion, env_brdf, lit, courses, look, spin2}
+
+@copy
+struct Vary {
+    @builtin(position) clip: vec4,
+    @location(0) w: vec3, @location(1) n: vec3, @location(2) uv: vec2,
+    @location(3) c: vec4, @location(4) m: vec4,
+    @location(5) now: vec3, @location(6) was: vec3,
+}
+@copy
+struct CarV {
+    @builtin(position) clip: vec4,
+    @location(0) w: vec3, @location(1) n: vec3, @location(2) uv: vec2,
+    @location(3) c: vec4, @location(4) m: vec4,
+    @location(5) now: vec3, @location(6) was: vec3,
+    @location(7) l: vec3, @location(8) ln: vec3,
+    @location(9) c0: vec4, @location(10) c1: vec4, @location(11) c2: vec4,
+}
+@copy
+struct Cut { @builtin(position) clip: vec4, @location(0) uv: vec2, @location(1) m: vec4 }
+
+fn place(i: Inst, p: vec3) -> vec3 { let q = vec4(p, 1.0); vec3(dot(i.a, q), dot(i.b, q), dot(i.c, q)) }
+fn placed(i: Inst, p: vec3) -> vec3 { let q = vec4(p, 1.0); vec3(dot(i.d, q), dot(i.e, q), dot(i.f, q)) }
+fn turned(i: Inst, n: vec3) -> vec3 { vec3(dot(i.a.xyz, n), dot(i.b.xyz, n), dot(i.c.xyz, n)) }
+
+@gpu(vertex)
+pub fn v_world(@location(0) p: vec3, @location(1) e: vec2, @location(2) uv: vec2, @location(3) c: vec4, @location(4) m: vec4,
+    @builtin(instance_index) k: u32, @binding(0, 0) @uniform frame: Frame, @binding(3, 0) @storage(read) insts: [Inst]) -> Vary {
+    let i = insts[k]
+    let w = place(i, p)
+    let a = frame.now * vec4(w, 1.0)
+    let b = frame.was * vec4(placed(i, p), 1.0)
+    Vary { clip: frame.vp * vec4(w, 1.0), w: w, n: turned(i, unoct(e)), uv: uv, c: vec4(c.xyz * i.c0.xyz, c.w), m: m, now: a.xyw, was: b.xyw }
+}
+@gpu(vertex)
+pub fn v_leaf(@location(0) p: vec3, @location(1) e: vec2, @location(2) uv: vec2, @location(3) c: vec4, @location(4) m: vec4,
+    @builtin(instance_index) k: u32, @binding(0, 0) @uniform frame: Frame, @binding(3, 0) @storage(read) insts: [Inst]) -> Vary {
+    let i = insts[k]
+    let w0 = place(i, p)
+    let t = frame.cam.w * 1.6 + w0.x * 0.11 + w0.z * 0.09
+    let k2 = frame.wet.w * max(p.y, 0.0) * m.w * 0.06
+    let w = w0 + vec3(sin(t) + 0.4 * sin(t * 3.1 + p.y * 2.0), 0.15 * sin(t * 2.3 + p.x), 0.6 * cos(t * 0.83 + p.y)) * k2
+    let a = frame.now * vec4(w, 1.0)
+    let b = frame.was * vec4(w, 1.0)
+    Vary { clip: frame.vp * vec4(w, 1.0), w: w, n: turned(i, unoct(e)), uv: uv, c: vec4(c.xyz * i.c0.xyz, c.w), m: m, now: a.xyw, was: b.xyw }
+}
+@gpu(vertex)
+pub fn v_car(@location(0) p: vec3, @location(1) e: vec2, @location(2) uv: vec2, @location(3) c: vec4, @location(4) m: vec4,
+    @builtin(instance_index) k: u32, @binding(0, 0) @uniform frame: Frame, @binding(3, 0) @storage(read) insts: [Inst]) -> CarV {
+    let i = insts[k]
+    let w = place(i, p)
+    let a = frame.now * vec4(w, 1.0)
+    let b = frame.was * vec4(placed(i, p), 1.0)
+    CarV { clip: frame.vp * vec4(w, 1.0), w: w, n: turned(i, unoct(e)), uv: uv, c: c, m: m, now: a.xyw, was: b.xyw, l: p, ln: unoct(e), c0: i.c0, c1: i.c1, c2: i.c2 }
+}
+@gpu(vertex)
+pub fn v_shadow(@location(0) p: vec3, @builtin(instance_index) k: u32, @binding(0, 0) @uniform frame: Frame, @binding(3, 0) @storage(read) insts: [Inst]) -> @builtin(position) vec4 {
+    let i = insts[k]
+    frame.vp * vec4(place(i, p), 1.0)
+}
+@gpu(vertex)
+pub fn v_leaf_shadow(@location(0) p: vec3, @location(2) uv: vec2, @location(4) m: vec4, @builtin(instance_index) k: u32,
+    @binding(0, 0) @uniform frame: Frame, @binding(3, 0) @storage(read) insts: [Inst]) -> Cut {
+    let i = insts[k]
+    Cut { clip: frame.vp * vec4(place(i, p), 1.0), uv: uv, m: m }
+}
+@gpu(fragment)
+pub fn f_leaf_shadow(i: Cut, @binding(1, 12) leaf_map: texture2d<f32>, @binding(2, 0) tile_samp: sampler) {
+    if i.m.x * 255.0 > 5.5 && i.m.x * 255.0 < 6.5 && leaf_map.sample_level(tile_samp, i.uv, 1.0).w < 0.4 { discard() }
+}
+
+/// Sunlight that reaches `w`: 1 lit, 0 in shade. Three maps lie side by side
+/// in one picture; the first one that holds the place is read, with eight
+/// soft taps turned by the pixel's own angle.
+fn sunlit(fr: Frame, w: vec3, n: vec3, turn: f32, map: depth_texture2d, cs: comparison_sampler) -> f32 {
+    // Slanted faces step further off the surface, as far as the taps reach.
+    let c = dot(n, fr.sun.xyz)
+    let slant = sqrt(max(1.0 - c * c, 0.0))
+    let p0 = (fr.s0 * vec4(w + n * (0.012 + 0.045 * slant), 1.0)).xyz
+    let p1 = (fr.s1 * vec4(w + n * (0.05 + 0.13 * slant), 1.0)).xyz
+    let p2 = (fr.s2 * vec4(w + n * (0.25 + 0.55 * slant), 1.0)).xyz
+    let e = 0.004
+    let i0 = p0.x > e && p0.x < 0.33333 - e && p0.y > e * 3.0 && p0.y < 1.0 - e * 3.0
+    let i1 = p1.x > 0.33333 + e && p1.x < 0.66667 - e && p1.y > e * 3.0 && p1.y < 1.0 - e * 3.0
+    let i2 = p2.x > 0.66667 + e && p2.x < 1.0 - e && p2.y > e * 3.0 && p2.y < 1.0 - e * 3.0
+    if !(i0 || i1 || i2) { return 1.0 }
+    let p = if i0 { p0 } else if i1 { p1 } else { p2 }
+    let rad = if i0 { 0.0014 } else if i1 { 0.0010 } else { 0.0007 }
+    let mut k = 0.0
+    for i in 0u32..8u32 {
+        let a = turn * 6.28318 + i.to_f32() * 2.39996
+        let r = sqrt((i.to_f32() + 0.5) * 0.125) * rad
+        k += map.compare(cs, p.xy + vec2(cos(a) * r * 0.33333, sin(a) * r), p.z)
+    }
+    k * 0.125
+}
+
+/// A normal pushed by a height that changes over the screen.
+fn bump(n: vec3, w: vec3, h: f32, k: f32) -> vec3 {
+    let dx = dpdx(w)
+    let dy = dpdy(w)
+    let a = cross(dy, n)
+    let b = cross(n, dx)
+    let det = dot(dx, a)
+    let g = (a * dpdx(h) + b * dpdy(h)) * (if det < 0.0 { -1.0 } else { 1.0 })
+    (n * abs(det) - g * k).normalize()
+}
+
+// ---------------------------------------------------------------- the end of every surface
+
+/// Put sunlight, lamps, sky and mirror together. `far` is the light from the
+/// sky on the surface, `back` what it reflects.
+fn finish(fr: Frame, s: Surf, w: vec3, shade: f32, lamp: vec3, far: vec3, back: vec3, now: vec3, was: vec3) -> Left {
+    let v = (fr.cam.xyz - w).normalize()
+    let nv = s01(dot(s.n, v))
+    let f0 = mix(vec3(s.f0), s.alb, s.metal)
+    let shut = s01(s.ao * 1.6)
+    let e = env_brdf(f0, s.rough, nv) * shut
+    let amb = far * s.alb * ((1.0 - s.metal) * s.ao * fr.par.w)
+    let c = lit(s, v, fr.sun.xyz, fr.sun.w) * fr.sunc.xyz * shade + amb + back * e + lamp + s.emit
+    Left { hdr: vec4(c, s01(lum(amb) / max(lum(c), 0.0001))), nrm: vec4(oct(s.n), s.rough, lum(e)), vel: motion(now, was) }
+}
+
+/// One lamp's light on a surface.
+fn lamp_on(s: Surf, v: vec3, w: vec3, a: Lamp) -> vec3 {
+    let d = a.p.xyz - w
+    let d2 = dot(d, d)
+    let l = d * (1.0 / sqrt(max(d2, 0.01)))
+    let edge = s01(1.0 - sq(d2 / (a.p.w * a.p.w)))
+    let cone = ramp(a.d.w, a.d.w + 0.35, -dot(l, a.d.xyz))
+    let k = edge * edge * cone / (d2 + 1.0)
+    if k <= 0.0 { return vec3(0.0) }
+    lit(s, v, l, 0.02) * a.c.xyz * k
+}
+
+// ---------------------------------------------------------------- walls
+
+@copy
+struct Style { cell: vec2, win: vec2, low: f32, arch: f32, trim: f32, rail: f32, shut: f32, bars: f32 }
+fn style_of(k: f32) -> Style {
+    if k < 0.5 { return Style { cell: vec2(3.0, 3.8), win: vec2(2.86, 2.5), low: 0.75, arch: 0.0, trim: 0.0, rail: 0.0, shut: 0.0, bars: 1.0 } }
+    if k < 1.5 { return Style { cell: vec2(3.2, 3.0), win: vec2(1.9, 1.6), low: 0.8, arch: 0.0, trim: 0.0, rail: 0.3, shut: 0.0, bars: 1.0 } }
+    if k < 2.5 { return Style { cell: vec2(2.7, 3.5), win: vec2(1.15, 2.0), low: 0.75, arch: 0.0, trim: 1.0, rail: 0.0, shut: 0.0, bars: 2.0 } }
+    if k < 3.5 { return Style { cell: vec2(2.9, 3.7), win: vec2(1.2, 2.15), low: 0.75, arch: 0.0, trim: 0.7, rail: 0.0, shut: 0.0, bars: 2.0 } }
+    if k < 4.5 { return Style { cell: vec2(3.1, 3.3), win: vec2(1.25, 2.3), low: 0.15, arch: 0.0, trim: 0.5, rail: 0.7, shut: 1.0, bars: 1.0 } }
+    if k < 5.5 { return Style { cell: vec2(2.8, 3.3), win: vec2(1.25, 2.1), low: 0.6, arch: 1.0, trim: 0.8, rail: 0.2, shut: 0.0, bars: 1.0 } }
+    if k < 6.5 { return Style { cell: vec2(1.5, 3.9), win: vec2(1.42, 3.2), low: 0.62, arch: 0.0, trim: 0.0, rail: 0.0, shut: 0.0, bars: 0.0 } }
+    if k < 7.5 { return Style { cell: vec2(4.4, 4.4), win: vec2(3.9, 3.0), low: 0.25, arch: 0.0, trim: 0.3, rail: 0.0, shut: 0.0, bars: 1.0 } }
+    Style { cell: vec2(4.2, 3.2), win: vec2(3.9, 2.3), low: 0.1, arch: 0.0, trim: 0.0, rail: 1.0, shut: 0.0, bars: 1.0 }
+}
+/// A wall with windows, and rooms behind them that stay put as you pass.
+/// uv is metres along the wall and up from its foot.
+fn facade(fr: Frame, s0: Surf, w: vec3, v: vec3, uv: vec2, m: vec4, nz: vec4, px: vec2) -> Surf {
+    let mut s = s0
+    let seed = floor(m.w * 255.0 + 0.5)
+    let shop = uv.y < 4.4 && hash1(seed + 3.7) < 0.75 && m.y * 255.0 < 5.5 && m.y * 255.0 > 0.5
+    let kind = if shop { 7.0 } else { floor(m.y * 255.0 + 0.5) }
+    let t = style_of(kind)
+    let q = uv / t.cell
+    let id = floor(q)
+    let p = (fract(q) - vec2(0.5, 0.0)) * t.cell - vec2(0.0, t.low)
+    let r = hash22(id + vec2(seed * 7.31, seed * 3.17))
+    let near = s01(1.6 - max(px.x / t.cell.x, px.y / t.cell.y) * 3.0)
+    // The opening: distance inside its edge.
+    let half = t.win * 0.5
+    let mut inside = min(half.x - abs(p.x), min(p.y, t.win.y - p.y))
+    if t.arch > 0.0 && p.y > t.win.y - half.x { inside = min(inside, half.x - (p - vec2(0.0, t.win.y - half.x)).len()) }
+    let e = max(px.x, px.y)
+    let open = past(inside, e)
+    let frame_w = if kind > 5.5 && kind < 6.5 { 0.03 } else { 0.07 }
+    let mut bar = 1.0 - past(inside - frame_w, e)
+    if t.bars > 0.5 { bar = max(bar, stripe(p.x, 0.03, px.x)) }
+    if t.bars > 1.5 { bar = max(bar, stripe(p.y - t.win.y * 0.5, 0.035, px.y)); bar = max(bar, stripe(abs(p.y - t.win.y * 0.5) - t.win.y * 0.25, 0.014, px.y) * 0.7) }
+    // The wall around it.
+    let surround = (past(inside + 0.16, e) - open) * t.trim
+    s.alb = mix(s.alb, mix(s.alb * 1.25, vec3(0.62, 0.60, 0.56), 0.5), surround)
+    let sill = stripe(p.y + 0.07, 0.07, px.y) * past(half.x + 0.18 - abs(p.x), px.x) * min(t.trim * 2.0, 1.0)
+    s.alb = mix(s.alb, s.alb * 1.35, sill)
+    s.alb = s.alb * (1.0 - 0.35 * ramp(-0.5, -0.12, p.y) * (1.0 - open) * past(half.x - abs(p.x), 0.2) * nz.x)
+    let floor_line = stripe(fract(q.y) * t.cell.y - 0.05, 0.05, px.y)
+    s.alb = s.alb * (1.0 - 0.25 * floor_line)
+    if t.shut > 0.5 && r.x > 0.25 {
+        let sh = past(half.x + 0.62 - abs(p.x), px.x) * past(abs(p.x) - half.x - 0.03, px.x) * past(min(p.y, t.win.y - p.y), px.y)
+        let col = mix(vec3(0.10, 0.22, 0.17), vec3(0.16, 0.27, 0.40), step(0.5, hash1(seed)))
+        s.alb = mix(s.alb, col * (0.7 + 0.3 * step(0.4, fract(p.y * 9.0))), sh * near)
+    }
+    // Look into the room.
+    let along = cross(s.n, vec3(0.0, 1.0, 0.0))
+    let d = -v
+    let rd = vec3(dot(d, along), d.y, max(dot(d, -s.n), 0.05))
+    let room = vec3(t.cell.x, t.cell.y, 4.5)
+    let ro = vec3(fract(q.x) * room.x, fract(q.y) * room.y, 0.0)
+    let tx = ((if rd.x > 0.0 { room.x } else { 0.0 }) - ro.x) / (if abs(rd.x) < 0.0001 { 0.0001 } else { rd.x })
+    let ty = ((if rd.y > 0.0 { room.y } else { 0.0 }) - ro.y) / (if abs(rd.y) < 0.0001 { 0.0001 } else { rd.y })
+    let tz = room.z / rd.z
+    let far = min(tx, min(ty, tz))
+    let hit = ro + rd * far
+    let mut rc = mix(vec3(0.62, 0.56, 0.48), vec3(0.42, 0.50, 0.56), r.y)
+    if far == ty { rc = if rd.y > 0.0 { vec3(0.75) } else { vec3(0.20, 0.15, 0.11) } }
+    else if far == tz { rc = rc * (0.55 + 0.45 * step(0.35, abs(fract(hit.x * 0.4 + r.x) - 0.5) + step(1.7, hit.y))) }
+    let glow = 1.0 / (0.7 + 0.35 * dot(hit - vec3(room.x * 0.5, room.y - 0.2, 2.0), hit - vec3(room.x * 0.5, room.y - 0.2, 2.0)))
+    let curtain = step(half.x * (0.55 + 0.45 * r.x), abs(p.x)) * step(0.3, r.y)
+    rc = mix(rc, vec3(0.55, 0.50, 0.42), curtain * 0.8)
+    let on = step(1.0 - m.z * (if shop { 2.5 } else { 1.0 }), r.x * 0.98)
+    let warm = mix(vec3(1.0, 0.62, 0.30), vec3(0.75, 0.86, 1.0), step(0.72, r.y))
+    let mean = mix(vec3(0.5, 0.4, 0.3), rc, near)
+    let inner = mean * (warm * (on * glow * (0.35 + 2.4 * fr.sunc.w)) + vec3(0.05 + 0.05 * (1.0 - fr.sunc.w)))
+    // The pane: mirror over room.
+    let pane = open * (1.0 - bar)
+    let glassy = if kind > 5.5 && kind < 6.5 { s.alb } else { vec3(0.8) }
+    s.emit = inner * glassy * pane
+    s.alb = mix(mix(s.alb, vec3(0.70, 0.70, 0.67) * (if t.trim > 0.0 { 1.0 } else { 0.25 }), bar * open), vec3(0.0), pane)
+    s.rough = mix(s.rough, 0.06, pane)
+    s.f0 = mix(s.f0, if kind > 5.5 && kind < 6.5 { 0.22 } else { 0.07 }, pane)
+    // Panes never sit quite flat.
+    let tilt = (hash22(id * 1.7 + vec2(seed)) - vec2(0.5)) * 0.022
+    s.n = (s.n + (along * tilt.x + vec3(0.0, tilt.y, 0.0)) * pane).normalize()
+    if t.rail > 0.0 && r.x + t.rail > 0.75 && !shop {
+        let zone = past(half.x + 0.35 - abs(p.x), px.x) * past(0.95 - p.y - t.low * 0.0, px.y) * past(p.y + 0.08, px.y)
+        let bars = max(stripe(abs(fract(p.x * 8.0) - 0.5), 0.10, px.x * 8.0) * near + 0.22 * (1.0 - near), stripe(p.y - 0.92, 0.035, px.y)) * zone
+        s.alb = mix(s.alb, vec3(0.03), bars)
+        s.emit = s.emit * (1.0 - bars)
+        s.f0 = mix(s.f0, 0.04, bars)
+        s.rough = mix(s.rough, 0.5, bars)
+    }
+    if shop {
+        let sign = stripe(uv.y - 3.75, 0.36, px.y)
+        let hue = cos(vec3(0.0, 2.1, 4.2) + vec3(hash(vec2(id.x, seed)) * 6.28)) * 0.5 + vec3(0.5)
+        s.alb = mix(s.alb, hue * 0.35 + vec3(0.04), sign)
+        s.emit = s.emit + hue * (sign * fr.sunc.w * 1.2 * step(0.35, r.x)) * (0.4 + 0.6 * step(0.5, fract(uv.x * 0.9 + r.x)))
+    }
+    s
+}
+
+@gpu(fragment)
+pub fn f_world(i: Vary, @binding(0, 0) @uniform frame: Frame,
+    @binding(1, 0) noise_map: texture2d<f32>, @binding(1, 1) norm_map: texture2d<f32>, @binding(1, 2) font_map: texture2d<f32>,
+    @binding(1, 3) env_map: texturecube<f32>, @binding(1, 4) live_map: texturecube<f32>, @binding(1, 5) shadow_map: depth_texture2d,
+    @binding(2, 0) tile_samp: sampler, @binding(2, 1) edge_samp: sampler, @binding(2, 2) near_samp: comparison_sampler,
+    @binding(3, 1) @storage(read) lamps: [Lamp], @binding(3, 2) @storage(read) cells: [u32], @binding(3, 3) @storage(read) words: [u32]) -> Left {
+    let v = (frame.cam.xyz - i.w).normalize()
+    let mut n = i.n.normalize()
+    let id = floor(i.m.x * 255.0 + 0.5)
+    let px = fwidth(i.uv)
+    // Noise laid on along whichever axis the face looks.
+    let an = abs(n)
+    let flat = if an.y > 0.6 { i.w.xz } else if an.x > an.z { i.w.zy } else { i.w.xy }
+    let nz = noise_map.sample(tile_samp, flat * 0.11)
+    let big = noise_map.sample(tile_samp, flat * 0.013)
+    let fine = noise_map.sample(tile_samp, flat * 0.7)
+    let shade = sunlit(frame, i.w, n, grain(i.clip.xy, frame.par.z), shadow_map, near_samp)
+    let mut s = surf(i.c.xyz, 0.75, n)
+    let mut tall = 0.0
+    let mut steps = 0.0
+    s.ao = i.c.w
+    if id < 0.5 {
+        s.rough = i.m.y
+        s.metal = i.m.z
+        s.emit = i.c.xyz * (i.m.w * 12.0)
+        s.alb = s.alb * (0.80 + 0.28 * nz.x + 0.12 * fine.w)
+        s.rough = s01(s.rough + (big.x - 0.5) * 0.15)
+    } else if id < 1.5 {
+        s.rough = max(i.m.y, 0.04)
+        s.metal = i.m.z
+        s.emit = i.c.xyz * (i.m.w * 12.0)
+    } else if id < 3.5 {
+        if id > 2.5 {
+            let b = courses(i.uv, vec2(0.62, 0.30), 0.5)
+            let e = max(px.x / 0.62, px.y / 0.30)
+            let gap = max(past(abs(b.x) - 0.478, e), past(abs(b.y) - 0.455, e)) * s01(1.4 - e * 3.0)
+            s.alb = s.alb * (0.86 + 0.26 * b.z * s01(1.5 - e)) * (1.0 - 0.45 * gap)
+        }
+        s.alb = s.alb * (0.74 + 0.30 * nz.x + 0.16 * big.x + 0.06 * fine.y) * mix(0.70, 1.0, ramp(0.0, 3.0, i.uv.y + big.w * 2.0))
+        s = facade(frame, s, i.w, v, i.uv, i.m, nz, px)
+    } else if id < 4.5 {
+        // Stone and brick. p: size of the blocks, q: dirt.
+        let size = if i.m.y < 0.2 { vec2(0.9, 0.42) } else if i.m.y < 0.6 { vec2(0.23, 0.077) } else { vec2(1.7, 0.8) }
+        let b = courses(i.uv, size, 0.5)
+        let e = max(px.x / size.x, px.y / size.y)
+        let sharp = s01(1.5 - e * 2.5)
+        let g = 0.012 / size.y
+        let gap = max(past(abs(b.x) - 0.5 + g * size.y / size.x, e), past(abs(b.y) - 0.5 + g, e)) * sharp
+        s.alb = s.alb * (0.70 + 0.34 * mix(0.5, b.z, sharp) + 0.22 * nz.x + 0.10 * fine.y) * (1.0 - 0.42 * gap)
+        s.alb = mix(s.alb, s.alb * vec3(0.42, 0.40, 0.38), s01(i.m.z * (big.x * 1.6 + nz.w * 0.6)))
+        s.rough = 0.86
+        tall = (nz.w * 0.5 + fine.y * 0.25) * 0.03 - gap * 0.012
+        steps = sharp
+    } else if id < 5.5 {
+        // Roofs. p < .5: slates; else round tiles.
+        let tile = i.m.y > 0.5
+        let size = if tile { vec2(0.24, 0.36) } else { vec2(0.34, 0.24) }
+        let b = courses(i.uv, size, if tile { 0.0 } else { 0.5 })
+        let e = max(px.x / size.x, px.y / size.y)
+        let sharp = s01(1.4 - e * 2.5)
+        s.alb = s.alb * (0.72 + 0.45 * mix(0.5, b.z, sharp)) * (0.8 + 0.4 * big.x) * mix(1.0, 0.55 + 0.45 * s01((b.y + 0.5) * 5.0), sharp)
+        if tile { s.alb = s.alb * mix(0.8, 0.62 + 0.38 * cos(b.x * 6.283), sharp) }
+        s.rough = if tile { 0.8 } else { 0.55 }
+        tall = if tile { cos(b.x * 6.283) * 0.03 } else { b.y * 0.012 }
+        steps = sharp
+    } else if id < 7.5 {
+        // A stand full of people: heads and shoulders in rows, arms up now and then.
+        let q = i.uv * vec2(1.9, 1.15)
+        let cell = floor(q)
+        let r = hash22(cell)
+        let e = max(px.x * 1.9, px.y * 1.15)
+        let wave = sin(frame.cam.w * (3.0 + r.x * 3.0) + r.y * 40.0)
+        let p = (fract(q) - vec2(0.5 + (r.x - 0.5) * 0.25, 0.0)) / vec2(1.0, 1.0 + 0.10 * wave * step(0.55, r.y))
+        let head = past(0.13 - (p * vec2(1.0, 0.9) - vec2(0.0, 0.64)).len(), e)
+        let body = past(0.33 - abs(p.x) - max(p.y - 0.36, 0.0) * 1.6, e) * past(0.52 - p.y, e)
+        let arm = past(0.05 - abs(abs(p.x) - 0.30 - 0.05 * wave), e) * past(0.95 - p.y, e) * past(p.y - 0.36, e) * step(0.82, r.y)
+        let here = step(0.12, hash(cell + vec2(9.0)))
+        let mut shirt = cos(vec3(0.0, 2.1, 4.2) + vec3(r.x * 6.283)) * 0.40 + vec3(0.5)
+        if r.y < 0.4 { shirt = i.c.xyz * 1.4 } else if r.y < 0.55 { shirt = vec3(0.75) }
+        let skin = mix(vec3(0.55, 0.35, 0.25), vec3(0.22, 0.13, 0.09), hash(cell + vec2(3.0)))
+        let fade = s01(1.8 - e * 3.5)
+        let solid = mix(shirt * 0.62 + skin * 0.1, mix(mix(vec3(0.03), shirt * (0.75 + 0.25 * p.y), body), skin, max(head, arm)), fade)
+        s.alb = mix(vec3(0.05), solid * 0.75, here)
+        s.rough = 0.9
+    } else if id < 8.5 {
+        // A board with a name on it. uv.x metres, uv.y 0..1; p the name, q how
+        // brightly it shines, r: height in half metres.
+        let high = max(i.m.w * 127.5, 0.2)
+        let k = floor(i.m.y * 255.0 + 0.5).to_u32() * 24u32
+        let head = words[k]
+        let wide = (head >> 8u32).to_f32() / 64.0
+        let size = high * 0.56
+        let span = max(wide * size + high * 0.8, high * 2.5)
+        let x = (fract(i.uv.x / span) - 0.5) * span / size + wide * 0.5
+        let y = (i.uv.y - 0.5) * high / size + 0.5
+        let mut sd = 0.0
+        if y > -0.1 && y < 1.1 && x > -0.1 && x < wide + 0.1 {
+            for j in 0u32..head & 255u32 {
+                let g = words[k + 1u32 + j]
+                let x0 = ((g >> 8u32) & 4095u32).to_f32() / 64.0
+                let x1 = x0 + (g >> 20u32).to_f32() / 64.0
+                if x >= x0 - 0.06 && x < x1 + 0.06 {
+                    let c = vec2((g & 7u32).to_f32(), ((g >> 3u32) & 31u32).to_f32())
+                    sd = max(sd, font_map.sample_level(edge_samp, (c + vec2(0.125 + (x - x0) * 0.75, 0.875 - y * 0.75)) * 0.125, 0.0).x)
+                }
+            }
+        }
+        let soft = max(max(px.y * high, px.x) / size * 1.7, 0.02)
+        let ink = s01((sd - 0.5) / soft + 0.5)
+        let fg = if lum(i.c.xyz) > 0.35 { vec3(0.02, 0.025, 0.04) } else { vec3(0.95) }
+        s.alb = mix(i.c.xyz * (0.9 + 0.1 * nz.x), fg, ink)
+        let led = 0.75 + 0.25 * s01(1.0 - px.y * high * 40.0) * step(0.35, fract(i.uv.y * high * 24.0))
+        s.emit = s.alb * (i.m.z * 6.0 * led)
+        s.rough = 0.42
+    } else if id < 9.5 {
+        // Fence: wires, thinned out into a haze far away.
+        let q = spin2(i.uv, 0.7854) * 14.0
+        let e = max(px.x, px.y) * 14.0
+        let wire = max(stripe(abs(fract(q.x) - 0.5), 0.045, e), stripe(abs(fract(q.y) - 0.5), 0.045, e))
+        let solid = mix(0.16, wire, s01(1.2 - e * 1.3))
+        if solid < 0.05 + 0.9 * grain(i.clip.xy, frame.par.z + 3.0) { discard() }
+        s.alb = i.c.xyz
+        s.rough = 0.4
+        s.metal = 0.6
+    } else if id < 10.5 {
+        // Screens and light strips; r picks the pattern.
+        let t = frame.cam.w
+        let g = floor(i.uv * 6.0)
+        let a = sin(g.x * 0.35 + t * 1.7) + sin(g.y * 0.5 - t * 1.1) + sin((g.x + g.y) * 0.22 + t * 0.7)
+        let c = if i.m.w > 0.5 { cos(vec3(0.0, 1.9, 4.1) + vec3(a + t * 0.2)) * 0.5 + vec3(0.5) } else { vec3(1.0) }
+        s.alb = i.c.xyz * 0.2
+        s.emit = i.c.xyz * c * (i.m.y * 14.0)
+        s.rough = 0.3
+    } else {
+        // Rock and far hills: p how green, q how pale the rock.
+        let steep = 1.0 - an.y
+        let grass = s01((0.55 - steep) * 4.0 + (nz.x - 0.5) * 2.0) * i.m.y
+        let rock = i.c.xyz * (0.55 + 0.6 * nz.x + 0.3 * big.w) * (0.7 + 0.5 * stripe(fract(i.w.y * 0.09 + big.x * 1.5) - 0.5, 0.3, 0.2))
+        s.alb = mix(rock, mix(vec3(0.075, 0.105, 0.035), vec3(0.14, 0.13, 0.055), big.x), grass)
+        s.rough = 0.95
+        tall = nz.x * 0.9 + fine.x * 0.08
+        steps = 0.8 * (1.0 - grass * 0.6)
+    }
+    // Derivatives must be taken where every pixel passes.
+    let pushed = bump(n, i.w, tall, steps)
+    if steps > 0.0 { s.n = pushed }
+    // Rain darkens and polishes what faces up.
+    let wet = frame.wet.x * s01(n.y * 2.0)
+    s.alb = s.alb * (1.0 - 0.45 * wet)
+    s.rough = mix(s.rough, min(s.rough, 0.18), wet)
+    let r = reflect(-v, s.n)
+    let far = env_map.sample_level(edge_samp, s.n, 5.0).xyz
+    let back = mix(live_map.sample_level(edge_samp, r, s.rough * 5.0).xyz, env_map.sample_level(edge_samp, r, s.rough * 5.0).xyz, s01(s.rough * 3.0 - 0.3))
+    let mut lamp = vec3(0.0)
+    let gx = floor((i.w.x - frame.grid.x) / frame.grid.z)
+    let gz = floor((i.w.z - frame.grid.y) / frame.grid.z)
+    if gx >= 0.0 && gz >= 0.0 && gx < frame.grid.w && gz < frame.grid.w {
+        let cell = cells[(gz * frame.grid.w + gx).to_u32()]
+        for j in 0u32..cell & 15u32 { lamp += lamp_on(s, v, i.w, lamps[cells[(cell >> 4u32) + j]]) }
+    }
+    finish(frame, s, i.w, shade, lamp * s.ao, far, back, i.now, i.was)
+}
+
+// ---------------------------------------------------------------- the ground
+
+/// Road, kerbs, paving, grass and gravel. On the road uv.x is metres right of
+/// the middle and uv.y metres along the lap; m.y is where the quick line is.
+@gpu(fragment)
+pub fn f_ground(i: Vary, @binding(0, 0) @uniform frame: Frame,
+    @binding(1, 0) noise_map: texture2d<f32>, @binding(1, 1) norm_map: texture2d<f32>,
+    @binding(1, 3) env_map: texturecube<f32>, @binding(1, 4) live_map: texturecube<f32>, @binding(1, 5) shadow_map: depth_texture2d,
+    @binding(2, 0) tile_samp: sampler, @binding(2, 1) edge_samp: sampler, @binding(2, 2) near_samp: comparison_sampler,
+    @binding(3, 1) @storage(read) lamps: [Lamp], @binding(3, 2) @storage(read) cells: [u32]) -> Left {
+    let v = (frame.cam.xyz - i.w).normalize()
+    let n = i.n.normalize()
+    let id = floor(i.m.x * 255.0 + 0.5)
+    let px = fwidth(i.uv)
+    let a = noise_map.sample(tile_samp, i.w.xz * 0.83)
+    let an = norm_map.sample(tile_samp, i.w.xz * 0.83)
+    let b = noise_map.sample(tile_samp, i.w.xz * 0.093)
+    let big = noise_map.sample(tile_samp, i.w.xz * 0.0117 + vec2(0.37, 0.11))
+    let shade = sunlit(frame, i.w, n, grain(i.clip.xy, frame.par.z), shadow_map, near_samp)
+    let mut s = surf(i.c.xyz, 0.85, n)
+    s.ao = i.c.w
+    let web = noise_map.sample(tile_samp, i.w.xz * 0.21)
+    // How low the ground lies here: water gathers in the hollows.
+    let low = big.x * 0.62 + b.x * 0.38
+    let mut soak = 1.0
+    if id < 13.5 {
+        let half = frame.road.x
+        let o = i.uv.x
+        let d = i.uv.y
+        let stones = a.y
+        let tone = 0.78 + 0.30 * b.x + 0.22 * big.w
+        s.alb = i.c.xyz * (tone * (0.55 + 0.80 * stones))
+        s.rough = 0.80 - 0.10 * stones
+        s.n = (n + vec3(an.x - 0.5, 0.0, an.y - 0.5) * 0.55).normalize()
+        // Seams where the paver stopped, and sealed cracks.
+        let seam = stripe(abs(o + 0.4 * (big.x - 0.5)) - half * 0.36, 0.018, px.x) + stripe((fract(d / 61.0) - 0.5) * 61.0, 0.02, px.y)
+        let crack = past(0.014 - web.z, 0.010) * ramp(0.60, 0.70, big.w)
+        s.alb = s.alb * (1.0 - 0.45 * s01(seam)) * (1.0 - 0.38 * crack)
+        // Rubber where everybody drives.
+        let line = (i.m.y * 2.0 - 1.0) * half
+        let groove = exp(-sq((o - line) / 1.9)) * (0.75 + 0.25 * b.w)
+        let tracks = (exp(-sq((abs(o - line) - 0.80) / 0.30))) * 0.5
+        s.alb = s.alb * (1.0 - 0.42 * groove - 0.18 * tracks)
+        s.rough = s.rough - 0.17 * groove
+        // White lines, worn.
+        let wear = s01(1.25 - 0.55 * b.w - 0.45 * stones)
+        let mut white = stripe(abs(o) - half + 0.16, 0.075, px.x)
+        let s0 = d
+        if s0 < 6.0 { white = max(white, stripe(s0, 0.45, px.y) * past(half - 0.2 - abs(o), px.x)) }
+        // The grid: twenty boxes behind the line.
+        let back = frame.road.y - s0
+        if back > 0.0 && back < 172.0 {
+            let g = back - 8.0
+            let box = floor(g / 8.0)
+            let side = if fract(box * 0.5) < 0.25 { -1.0 } else { 1.0 }
+            let q = vec2(o - side * half * 0.46, fract(g / 8.0) * 8.0 - 1.0)
+            if box >= 0.0 && box < 20.0 {
+                white = max(white, stripe(q.y, 0.09, px.y) * past(1.35 - abs(q.x), px.x))
+                white = max(white, stripe(abs(q.x) - 1.32, 0.05, px.x) * past(q.y, px.y) * past(1.3 - q.y, px.y))
+            }
+        }
+        s.alb = mix(s.alb, vec3(0.62) * (0.8 + 0.2 * stones), white * wear)
+        s.rough = mix(s.rough, 0.55, white * wear)
+        // Painted run-off outside the line, in the city's colour.
+        let out = past(abs(o) - half - 0.02, px.x)
+        let band = step(0.5, fract((d + abs(o) * 1.2) / 5.0))
+        s.alb = mix(s.alb, mix(s.alb * 1.05, mix(vec3(0.030, 0.075, 0.16), vec3(0.42), band * 0.85) * (0.7 + 0.5 * stones), 0.8 * i.m.z), out)
+    } else if id < 14.5 {
+        // Kerb: red and white, a metre and a half each, scuffed with rubber.
+        let k = step(0.5, fract(i.uv.y / 3.0))
+        let e = px.y / 3.0
+        let red = mix(k, 0.5, s01(e * 3.0 - 0.6))
+        s.alb = mix(vec3(0.60, 0.60, 0.57), i.c.xyz, red) * (0.66 + 0.40 * b.w) * (0.85 + 0.2 * a.y)
+        s.alb = s.alb * (1.0 - 0.35 * s01(b.x * 1.8 - 0.5))
+        s.rough = 0.5
+        s.n = (n + vec3(an.x - 0.5, 0.0, an.y - 0.5) * 0.15).normalize()
+    } else if id < 15.5 {
+        let size = if i.m.y > 0.5 { vec2(0.24, 0.24) } else { vec2(0.9, 0.6) }
+        let c = courses(i.uv, size, 0.5)
+        let e = max(px.x / size.x, px.y / size.y)
+        let sharp = s01(1.5 - e * 2.5)
+        let gap = max(past(abs(c.x) - 0.485, e), past(abs(c.y) - 0.48, e)) * sharp
+        s.alb = i.c.xyz * (0.66 + 0.26 * mix(0.5, c.z, sharp) + 0.25 * b.x + 0.12 * a.y) * (1.0 - 0.5 * gap)
+        s.rough = 0.72
+        s.n = (n + vec3(an.z - 0.5, 0.0, an.w - 0.5) * 0.10 + vec3(c.x, 0.0, c.y) * (0.03 * sharp)).normalize()
+        soak = 0.8
+    } else if id < 16.5 {
+        // Grass, mown in stripes close to the road.
+        let blades = a.w * 0.6 + a.y * 0.4
+        let mow = 0.92 + 0.16 * step(0.5, fract(i.uv.y / 9.0)) * i.m.y
+        s.alb = i.c.xyz * mix(vec3(0.75, 0.85, 0.6), vec3(1.25, 1.12, 0.9), big.x) * (0.45 + 0.95 * blades) * (0.75 + 0.5 * b.x) * mow
+        s.rough = 0.93
+        s.n = (n + vec3(an.z - 0.5, 0.0, an.w - 0.5) * 0.9).normalize()
+        s.thin = 0.25
+        soak = 0.25
+    } else {
+        // Sand and gravel.
+        s.alb = i.c.xyz * (0.5 + 0.75 * a.y) * (0.8 + 0.4 * b.x)
+        s.n = (n + vec3(an.x - 0.5, 0.0, an.y - 0.5) * 0.9).normalize()
+        s.rough = 0.95
+        soak = 0.5
+    }
+    // Water: damp everywhere, puddles in the hollows.
+    let damp = frame.wet.x * soak
+    let pool = ramp(1.0 - frame.wet.y, 1.0 - frame.wet.y + 0.10, low + 0.06 * (0.5 - a.y)) * soak * s01(n.y * 8.0 - 7.0)
+    if damp > 0.0 {
+        s.alb = s.alb * (1.0 - 0.46 * max(damp, pool))
+        s.rough = mix(mix(s.rough, 0.30 + 0.14 * b.w, damp), 0.035, pool)
+        let t = frame.cam.w
+        let rip = norm_map.sample_level(tile_samp, i.w.xz * 0.22 + vec2(t * 0.05, t * 0.03), 0.0).zw - vec2(0.5)
+        s.n = (mix(mix(s.n, n, damp * 0.65), n, pool) + vec3(rip.x, 0.0, rip.y) * (0.022 * pool * (1.0 + frame.wet.z * 4.0))).normalize()
+        s.f0 = 0.03
+    }
+    let r = reflect(-v, s.n)
+    let up = vec3(r.x, max(r.y, 0.01), r.z)
+    let far = env_map.sample_level(edge_samp, s.n, 5.0).xyz
+    let mirror = mix(live_map.sample_level(edge_samp, up, s.rough * 5.0).xyz, env_map.sample_level(edge_samp, up, s.rough * 5.0).xyz, s01(s.rough * 2.5 - 0.4))
+    let mut lamp = vec3(0.0)
+    let gx = floor((i.w.x - frame.grid.x) / frame.grid.z)
+    let gz = floor((i.w.z - frame.grid.y) / frame.grid.z)
+    if gx >= 0.0 && gz >= 0.0 && gx < frame.grid.w && gz < frame.grid.w {
+        let cell = cells[(gz * frame.grid.w + gx).to_u32()]
+        for j in 0u32..cell & 15u32 { lamp += lamp_on(s, v, i.w, lamps[cells[(cell >> 4u32) + j]]) }
+    }
+    finish(frame, s, i.w, shade, lamp * (0.45 + 0.55 * shade), far, mirror, i.now, i.was)
+}
+
+// ---------------------------------------------------------------- water
+
+@gpu(fragment)
+pub fn f_water(i: Vary, @binding(0, 0) @uniform frame: Frame, @binding(1, 1) norm_map: texture2d<f32>, @binding(1, 0) noise_map: texture2d<f32>,
+    @binding(1, 3) env_map: texturecube<f32>, @binding(1, 5) shadow_map: depth_texture2d,
+    @binding(2, 0) tile_samp: sampler, @binding(2, 1) edge_samp: sampler, @binding(2, 2) near_samp: comparison_sampler,
+    @binding(3, 1) @storage(read) lamps: [Lamp], @binding(3, 2) @storage(read) cells: [u32]) -> Left {
+    let v = (frame.cam.xyz - i.w).normalize()
+    let t = frame.cam.w
+    let p = i.w.xz
+    let far_off = (frame.cam.xyz - i.w).len()
+    let a = norm_map.sample(tile_samp, p * 0.031 + vec2(t * 0.012, t * 0.008)).zw
+    let b = norm_map.sample(tile_samp, p.yx * 0.083 + vec2(-t * 0.021, t * 0.017)).zw
+    let c = norm_map.sample(tile_samp, p * 0.27 + vec2(t * 0.05, -t * 0.041)).zw
+    let q = (a - vec2(0.5)) * 0.55 + (b - vec2(0.5)) * 0.40 + (c - vec2(0.5)) * 0.22
+    let calm = 1.0 / (1.0 + far_off * 0.004)
+    let n = (vec3(0.0, 1.0, 0.0) + vec3(q.x, 0.0, q.y) * (0.75 * calm * (0.4 + i.m.y))).normalize()
+    let shade = sunlit(frame, i.w, vec3(0.0, 1.0, 0.0), grain(i.clip.xy, frame.par.z), shadow_map, near_samp)
+    let mut s = surf(i.c.xyz, 0.05 + 0.10 * (1.0 - calm), n)
+    s.f0 = 0.02
+    let crest = s01((q.x + q.y) * 3.0)
+    s.alb = i.c.xyz * (0.8 + 0.8 * crest)
+    let r = reflect(-v, n)
+    let up = vec3(r.x, abs(r.y) + 0.01, r.z).normalize()
+    let far = env_map.sample_level(edge_samp, n, 5.0).xyz
+    let back = env_map.sample_level(edge_samp, up, s.rough * 5.0).xyz
+    let mut lamp = vec3(0.0)
+    let gx = floor((i.w.x - frame.grid.x) / frame.grid.z)
+    let gz = floor((i.w.z - frame.grid.y) / frame.grid.z)
+    if gx >= 0.0 && gz >= 0.0 && gx < frame.grid.w && gz < frame.grid.w {
+        let cell = cells[(gz * frame.grid.w + gx).to_u32()]
+        for j in 0u32..cell & 15u32 { lamp += lamp_on(s, v, i.w, lamps[cells[(cell >> 4u32) + j]]) }
+    }
+    finish(frame, s, i.w, shade, lamp, far, back, i.now, i.was)
+}
+
+// ---------------------------------------------------------------- leaves
+
+@gpu(fragment)
+pub fn f_leaf(i: Vary, @binding(0, 0) @uniform frame: Frame, @binding(1, 0) noise_map: texture2d<f32>, @binding(1, 12) leaf_map: texture2d<f32>,
+    @binding(1, 3) env_map: texturecube<f32>, @binding(1, 5) shadow_map: depth_texture2d,
+    @binding(2, 0) tile_samp: sampler, @binding(2, 1) edge_samp: sampler, @binding(2, 2) near_samp: comparison_sampler,
+    @binding(3, 1) @storage(read) lamps: [Lamp], @binding(3, 2) @storage(read) cells: [u32]) -> Left {
+    let v = (frame.cam.xyz - i.w).normalize()
+    let leaf = leaf_map.sample(tile_samp, i.uv)
+    let bark = noise_map.sample(tile_samp, i.uv * vec2(1.3, 0.35))
+    let id = i.m.x * 255.0
+    let leafy = id > 5.5 && id < 6.5
+    if leafy && leaf.w < 0.30 + 0.25 * grain(i.clip.xy, frame.par.z) { discard() }
+    let mut n = i.n.normalize()
+    let shade = sunlit(frame, i.w, n, grain(i.clip.xy, frame.par.z), shadow_map, near_samp)
+    let mut s = surf(i.c.xyz, 0.62, n)
+    s.ao = i.c.w
+    if leafy {
+        s.alb = i.c.xyz * (0.45 + 0.95 * leaf.x) * mix(vec3(1.0), vec3(1.25, 1.05, 0.6), leaf.y * 0.6)
+        s.n = (n + (vec3(leaf.y, leaf.z, leaf.x) - vec3(0.5)) * 0.7).normalize()
+        s.thin = 0.85
+    } else {
+        s.alb = i.c.xyz * (0.55 + 0.8 * bark.x) * (0.7 + 0.5 * bark.y)
+        s.rough = 0.92
+    }
+    s.f0 = 0.03
+    let far = env_map.sample_level(edge_samp, s.n, 5.0).xyz * (0.6 + 0.4 * s01(s.n.y + 0.4))
+    let mut lamp = vec3(0.0)
+    let gx = floor((i.w.x - frame.grid.x) / frame.grid.z)
+    let gz = floor((i.w.z - frame.grid.y) / frame.grid.z)
+    if gx >= 0.0 && gz >= 0.0 && gx < frame.grid.w && gz < frame.grid.w {
+        let cell = cells[(gz * frame.grid.w + gx).to_u32()]
+        for j in 0u32..cell & 15u32 { lamp += lamp_on(s, v, i.w, lamps[cells[(cell >> 4u32) + j]]) }
+    }
+    finish(frame, s, i.w, shade, lamp, far, far, i.now, i.was)
+}
+
+// ---------------------------------------------------------------- cars
+
+/// Two-over-two twill: which way the thread on top runs, and how it bulges.
+fn twill(uv: vec2) -> vec2 {
+    let c = floor(uv)
+    let over = step(0.5, fract((c.x + c.y) * 0.25 + 0.01))
+    let f = fract(uv) - vec2(0.5)
+    vec2(over, 1.0 - 1.6 * sq(if over > 0.5 { f.x } else { f.y }))
+}
+/// Which of the three team colours covers a place on the bodywork.
+fn livery(l: vec3, n: vec3, kind: f32, e: f32) -> vec2 {
+    let side = abs(l.x)
+    if kind < 0.5 {
+        // A blade sweeping back from the nose, a dark belly.
+        let a = l.z * 0.30 - (l.y - 0.45) * 1.35 + 0.05
+        vec2(past(a, e), past(0.27 - l.y + 0.05 * l.z, e))
+    } else if kind < 1.5 {
+        // Two tones split along the flank.
+        let a = l.y - 0.40 - 0.10 * sin(l.z * 1.7 + 0.6)
+        vec2(past(a, e), stripe(a, 0.018, e))
+    } else if kind < 2.5 {
+        // Slashes.
+        let q = l.z * 0.8 + l.y * 1.1
+        vec2(past(sin(q * 3.4) - 0.35, e * 3.0) * past(0.5 - l.z, e), past(l.z - 1.55, e))
+    } else if kind < 3.5 {
+        // A spine down the middle, edged.
+        vec2(past(0.115 + 0.02 * l.z - side, e), stripe(side - 0.145 - 0.02 * l.z, 0.014, e))
+    } else {
+        // Tail in the second colour, faded with hexagons.
+        let q = l.z + 0.55 + 0.35 * (l.y - 0.4)
+        let g = vec2(l.z * 9.0, l.y * 9.0 + 0.5 * step(0.5, fract(floor(l.z * 9.0) * 0.5)))
+        let h = 0.62 - (fract(g) - vec2(0.5)).len()
+        vec2(past(h - 0.12 - s01(q + 0.4) * 0.9, 0.05 + e * 9.0), past(0.235 - l.y, e))
+    }
+}
+
+@gpu(fragment)
+pub fn f_car(i: CarV, @builtin(front_facing) front: bool, @binding(0, 0) @uniform frame: Frame,
+    @binding(1, 0) noise_map: texture2d<f32>, @binding(1, 2) font_map: texture2d<f32>,
+    @binding(1, 3) env_map: texturecube<f32>, @binding(1, 4) live_map: texturecube<f32>, @binding(1, 5) shadow_map: depth_texture2d,
+    @binding(2, 0) tile_samp: sampler, @binding(2, 1) edge_samp: sampler, @binding(2, 2) near_samp: comparison_sampler,
+    @binding(3, 1) @storage(read) lamps: [Lamp], @binding(3, 2) @storage(read) cells: [u32], @binding(3, 3) @storage(read) words: [u32]) -> Left {
+    let v = (frame.cam.xyz - i.w).normalize()
+    let mut n = i.n.normalize()
+    if dot(n, v) < -0.05 { n = -n }
+    let id = floor(i.m.x * 255.0 + 0.5)
+    let px = fwidth(i.uv)
+    let e = max(fwidth(i.l.y), fwidth(i.l.z)) + fwidth(i.l.x) * 0.5
+    let nz = noise_map.sample(tile_samp, i.l.zy * 1.3 + vec2(i.l.x))
+    let flake = noise_map.sample(tile_samp, vec2(i.l.z + i.l.x * 0.7, i.l.y + i.l.x * 0.3) * 9.0)
+    let shade = sunlit(frame, i.w, n, grain(i.clip.xy, frame.par.z), shadow_map, near_samp)
+    let mut s = surf(i.c.xyz, 0.4, n)
+    s.ao = i.c.w
+    if id < 20.5 {
+        // Paint: base coat with flakes under lacquer. p: which part it is.
+        let team = floor(i.c0.w / 8.0)
+        let k = livery(i.l, i.ln, i.c0.w - team * 8.0, e)
+        let mut c = mix(i.c0.xyz, i.c1.xyz, k.x)
+        c = mix(c, i.c2.xyz, k.y)
+        let part = floor(i.m.y * 255.0 + 0.5)
+        if part > 0.5 && part < 1.5 { c = i.c1.xyz }
+        if part > 1.5 && part < 2.5 { c = i.c2.xyz }
+        // Names and numbers, thrown on from the side or from above.
+        let from_top = abs(i.ln.y) > 0.72
+        let sg = if i.l.x > 0.0 { 1.0 } else { -1.0 }
+        let mut word = 0u32
+        let mut box = vec4(0.0)
+        let mut p = vec2(0.0)
+        if from_top {
+            if i.l.z > 1.45 && i.l.z < 2.25 { word = 40u32 + i.c1.w.to_u32(); box = vec4(0.0, -1.86, 0.22, 0.0); p = vec2(-i.l.x, -i.l.z) }
+        } else if i.l.y > 0.30 && i.l.y < 0.62 && i.l.z < 0.62 && i.l.z > -1.05 && abs(i.l.x) > 0.3 {
+            word = 20u32 + team.to_u32()
+            box = vec4(-0.18 * sg, 0.435, 0.145, 0.0)
+            p = vec2(i.l.z * sg, i.l.y)
+        } else if i.l.z < -0.55 && i.l.z > -1.75 && i.l.y > 0.60 && abs(i.l.x) < 0.3 {
+            word = 40u32 + i.c1.w.to_u32()
+            box = vec4(-1.02 * sg, 0.735, 0.16, 0.0)
+            p = vec2(i.l.z * sg, i.l.y)
+        }
+        if box.z > 0.0 {
+            let kk = word * 24u32
+            let head = words[kk]
+            let wide = (head >> 8u32).to_f32() / 64.0
+            let x = (p.x - box.x) / box.z + wide * 0.5
+            let y = (p.y - box.y) / box.z + 0.5
+            let mut sd = 0.0
+            if y > -0.1 && y < 1.1 && x > -0.1 && x < wide + 0.1 {
+                for j in 0u32..head & 255u32 {
+                    let g = words[kk + 1u32 + j]
+                    let x0 = ((g >> 8u32) & 4095u32).to_f32() / 64.0
+                    let x1 = x0 + (g >> 20u32).to_f32() / 64.0
+                    if x >= x0 - 0.06 && x < x1 + 0.06 {
+                        let at = vec2((g & 7u32).to_f32(), ((g >> 3u32) & 31u32).to_f32())
+                        sd = max(sd, font_map.sample_level(edge_samp, (at + vec2(0.125 + (x - x0) * 0.75, 0.875 - y * 0.75)) * 0.125, 0.0).x)
+                    }
+                }
+            }
+            let ink = s01((sd - 0.5) / max(e / box.z * 1.7, 0.03) + 0.5)
+            c = mix(c, if lum(c) > 0.30 { vec3(0.015) } else { vec3(0.92) }, ink)
+        }
+        s.alb = c * (0.92 + 0.16 * flake.y)
+        s.metal = 0.35
+        s.rough = 0.36
+        s.coat = 1.0
+        s.n = (n + (vec3(flake.w, flake.x, flake.y) - vec3(0.5)) * 0.035).normalize()
+        // Dust and rubber picked up low down.
+        s.alb = mix(s.alb, vec3(0.06, 0.055, 0.05), 0.35 * ramp(0.30, 0.05, i.l.y) * nz.x)
+    } else if id < 21.5 {
+        let t = twill(i.uv * 160.0)
+        let near = s01(1.4 - max(px.x, px.y) * 160.0)
+        s.alb = i.c.xyz * mix(0.028, 0.012 + 0.030 * t.x, near)
+        s.rough = 0.42
+        s.coat = 0.65
+        s.f0 = 0.05
+        s.n = (n + vec3(t.x - 0.5, 0.0, 0.5 - t.x) * (0.10 * near)).normalize()
+    } else if id < 22.5 {
+        // Tyre. uv.x around, uv.y across: 0..1 tread, 1..2 sidewall outwards in.
+        s.alb = vec3(0.020) * (0.8 + 0.5 * nz.x)
+        s.rough = 0.82
+        s.f0 = 0.03
+        if i.uv.y > 1.0 {
+            let q = i.uv.y - 1.0
+            let ring = stripe(q - 0.44, 0.085, px.y) * (step(0.12, abs(fract(i.uv.x * 2.0) - 0.5)))
+            let small = stripe(q - 0.72, 0.015, px.y)
+            s.alb = mix(s.alb, i.c2.xyz, ring * 0.9)
+            s.alb = mix(s.alb, vec3(0.5), small * 0.4)
+            s.rough = mix(0.62, 0.5, ring)
+        } else {
+            // Worn in, picked up marbles.
+            s.alb = s.alb * (0.75 + 0.5 * noise_map.sample_level(tile_samp, vec2(i.uv.x * 3.0, i.uv.y * 0.5), 1.0).y)
+        }
+    } else if id < 23.5 {
+        s.alb = i.c.xyz
+        s.metal = 1.0
+        s.rough = max(i.m.y, 0.08)
+    } else if id < 24.5 {
+        s.rough = max(i.m.y, 0.05)
+        s.metal = i.m.z
+        s.emit = i.c.xyz * (i.m.w * 12.0)
+    } else if id < 25.5 {
+        // Lamps on the car, driven by c2.w.
+        s.alb = i.c.xyz * 0.15
+        s.emit = i.c.xyz * (i.c2.w * 26.0 + 0.10)
+        s.rough = 0.15
+        s.coat = 1.0
+    } else if id < 26.5 {
+        // Helmet: rings in the driver's colours.
+        let a = i.uv.y * 9.0
+        let h = step(0.5, fract(a + 0.25 * sin(i.uv.x * 12.566)))
+        s.alb = mix(i.c1.xyz, i.c2.xyz, h * step(i.uv.y, 0.78))
+        s.rough = 0.3
+        s.coat = 1.0
+    } else if id < 27.5 {
+        s.alb = vec3(0.02, 0.018, 0.015)
+        s.rough = 0.05
+        s.f0 = 0.16
+        s.coat = 1.0
+    } else {
+        // Brake disc, glowing when c1.w-driven heat is high.
+        s.alb = vec3(0.05)
+        s.rough = 0.5
+        s.emit = vec3(1.0, 0.16, 0.02) * (i.c0.w * i.c0.w * 9.0)
+    }
+    if !front { s.ao = s.ao * 0.7 }
+    // Rain beads on the lacquer.
+    let wet = frame.wet.z
+    s.rough = mix(s.rough, min(s.rough, 0.25), wet * 0.6)
+    let r = reflect(-v, s.n)
+    let far = env_map.sample_level(edge_samp, s.n, 5.0).xyz
+    let mut back = live_map.sample_level(edge_samp, r, s.rough * 5.0).xyz
+    let mut lamp = vec3(0.0)
+    let gx = floor((i.w.x - frame.grid.x) / frame.grid.z)
+    let gz = floor((i.w.z - frame.grid.y) / frame.grid.z)
+    if gx >= 0.0 && gz >= 0.0 && gx < frame.grid.w && gz < frame.grid.w {
+        let cell = cells[(gz * frame.grid.w + gx).to_u32()]
+        for j in 0u32..cell & 15u32 { lamp += lamp_on(s, v, i.w, lamps[cells[(cell >> 4u32) + j]]) }
+    }
+    if s.coat > 0.0 {
+        let rc = reflect(-v, n)
+        let nv = s01(dot(n, v))
+        let f = (0.04 + 0.96 * pow(1.0 - nv, 5.0)) * s.coat * s01(s.ao * 1.6)
+        let sky = live_map.sample_level(edge_samp, rc, 0.3).xyz
+        s.emit = s.emit * (1.0 - f) + sky * f
+        back = back * (1.0 - f)
+    }
+    finish(frame, s, i.w, shade, lamp * s.ao, far, back, i.now, i.was)
+}

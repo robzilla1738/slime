@@ -1,0 +1,263 @@
+//! The list of drawing commands a frame leaves behind, in the words the
+//! stage host plays on WebGPU. Word 0 counts the words that follow it.
+use gp_math.{M4, fu}
+
+/// Asset number that means nothing is there.
+pub const NONE: u32 = 0xFFFFu32
+
+// Texture formats, by their place in the host's table.
+pub const F_NONE: u32 = 0u32
+pub const F_RGBA8: u32 = 1u32
+pub const F_SRGB: u32 = 2u32
+pub const F_HDR: u32 = 3u32
+pub const F_RG16: u32 = 4u32
+pub const F_R8: u32 = 5u32
+pub const F_R16: u32 = 6u32
+pub const F_CANVAS: u32 = 8u32
+pub const F_DEPTH: u32 = 9u32
+pub const F_RG8: u32 = 10u32
+
+// Vertex formats.
+pub const V_F1: u32 = 1u32
+pub const V_F2: u32 = 2u32
+pub const V_F3: u32 = 3u32
+pub const V_F4: u32 = 4u32
+pub const V_SN8: u32 = 5u32
+pub const V_UN8: u32 = 6u32
+pub const V_SN16: u32 = 10u32
+
+// Blending.
+pub const B_NONE: u32 = 0u32
+pub const B_MIX: u32 = 1u32
+pub const B_ADD: u32 = 2u32
+pub const B_OVER: u32 = 3u32
+pub const B_MUL: u32 = 4u32
+pub const B_KEEP: u32 = 5u32
+
+// Buffer uses, as WebGPU numbers them; all can be copied into.
+pub const U_INDEX: u32 = 24u32
+pub const U_VERTEX: u32 = 40u32
+pub const U_UNIFORM: u32 = 72u32
+pub const U_STORAGE: u32 = 136u32
+/// Uniforms, instances and storage in one.
+pub const U_DYN: u32 = 232u32
+
+// The lent buffers uploads read from.
+pub const SRC_VERT: u32 = 0u32
+pub const SRC_INDEX: u32 = 1u32
+pub const SRC_DYN: u32 = 2u32
+pub const SRC_LAND: u32 = 3u32
+
+@no_alloc
+pub fn put(mut w: [u32], v: u32) {
+    let n = w[0] + 1u32
+    w[n] = v
+    w[0] = n
+}
+@no_alloc
+pub fn put2(mut w: [u32], a: u32, b: u32) { put(mut w, a); put(mut w, b) }
+@no_alloc
+pub fn put3(mut w: [u32], a: u32, b: u32, c: u32) { put2(mut w, a, b); put(mut w, c) }
+@no_alloc
+pub fn put4(mut w: [u32], a: u32, b: u32, c: u32, d: u32) { put2(mut w, a, b); put2(mut w, c, d) }
+@no_alloc
+pub fn put_text(mut w: [u32], s: str) {
+    let b = s.as_bytes()
+    let n = s.len().to_u32()
+    put(mut w, n)
+    let mut i = 0u32
+    while i < n {
+        let mut v = 0u32
+        for k in 0u32..4u32 { if i + k < n { v = v | (b[i + k].to_u32() << (k * 8u32)) } }
+        put(mut w, v)
+        i += 4u32
+    }
+}
+
+// ---------------------------------------------------------------- making things
+
+@no_alloc
+pub fn c_buf(mut w: [u32], id: u32, bytes: u32, uses_: u32) { put4(mut w, 1u32, id, bytes, uses_) }
+@no_alloc
+pub fn c_tex(mut w: [u32], id: u32, tw: u32, th: u32, mips: u32, fmt: u32) {
+    put4(mut w, 2u32, id, tw, th)
+    put3(mut w, 0u32, mips, fmt)
+}
+@no_alloc
+pub fn c_cube(mut w: [u32], id: u32, size: u32, mips: u32, fmt: u32) {
+    put4(mut w, 2u32, id, size, size)
+    put3(mut w, 1u32, mips, fmt)
+}
+/// `bits`: 1 linear, 2 and 4 repeat across and down, 8 compares depth.
+@no_alloc
+pub fn c_samp(mut w: [u32], id: u32, bits: u32, aniso: u32) { put4(mut w, 3u32, id, bits, aniso) }
+
+/// A pipeline is written in order: head, vertex streams, targets, tail.
+@no_alloc
+pub fn p_head(mut w: [u32], id: u32, vs: str, fs: str, streams: u32) {
+    put2(mut w, 4u32, id)
+    put_text(mut w, vs)
+    put_text(mut w, fs)
+    put(mut w, streams)
+}
+@no_alloc
+pub fn p_stream(mut w: [u32], stride: u32, instance: bool, attrs: u32) { put3(mut w, stride, if instance { 1u32 } else { 0u32 }, attrs) }
+@no_alloc
+pub fn p_attr(mut w: [u32], loc: u32, fmt: u32, at: u32) { put3(mut w, loc, fmt, at) }
+@copy
+pub struct Depth { pub on: bool, pub write: bool, pub cmp: u32, pub bias: i32, pub slope: f32, pub cull: u32 }
+@no_alloc
+pub fn no_depth() -> Depth { Depth { on: false, write: false, cmp: 0u32, bias: 0, slope: 0.0, cull: 0u32 } }
+/// Nearer or equal passes. Depth is 1 up close and 0 far away.
+@no_alloc
+pub fn depth_on(write: bool, cull: u32) -> Depth { Depth { on: true, write: write, cmp: 1u32, bias: 0, slope: 0.0, cull: cull } }
+@no_alloc
+pub fn p_tail(mut w: [u32], z: Depth) {
+    let yes = |b: bool| if b { 1u32 } else { 0u32 }
+    put3(mut w, yes(z.on), yes(z.write), z.cmp)
+    put3(mut w, if z.bias < 0 { 0u32.wrapping_sub((0 - z.bias).to_u32()) } else { z.bias.to_u32() }, z.slope.to_bits(), z.cull)
+}
+@no_alloc
+pub fn c_compute(mut w: [u32], id: u32, cs: str) {
+    put2(mut w, 5u32, id)
+    put_text(mut w, cs)
+}
+@no_alloc
+pub fn c_upload(mut w: [u32], buf: u32, at_byte: u32, src: u32, first_word: u32, words: u32) {
+    if words == 0u32 { return }
+    put3(mut w, 6u32, buf, at_byte)
+    put3(mut w, src, first_word, words)
+}
+@no_alloc
+pub fn c_pixels(mut w: [u32], tex: u32, mip: u32, tw: u32, th: u32, src: u32, first: u32, row: u32) {
+    put4(mut w, 7u32, tex, 0u32, mip)
+    put4(mut w, 0u32, 0u32, tw, th)
+    put3(mut w, src, first, row)
+}
+
+// ---------------------------------------------------------------- passes
+
+@no_alloc
+pub fn c_pass(mut w: [u32], colors: u32) { put2(mut w, 8u32, colors) }
+/// One colour target: `keep` loads what is there, otherwise it is cleared.
+@no_alloc
+pub fn c_color(mut w: [u32], tex: u32, layer: u32, mip: u32, keep: bool) {
+    put4(mut w, tex, layer, mip, if keep { 1u32 } else { 0u32 })
+    put4(mut w, 0u32, 0u32, 0u32, 0u32)
+}
+/// Ends the head of a pass. `how`: 0 clears depth, 1 keeps it, 2 only reads it.
+@no_alloc
+pub fn c_depth(mut w: [u32], tex: u32, how: u32) { put2(mut w, tex, how) }
+/// A pass with one colour target and no depth.
+@no_alloc
+pub fn c_onto(mut w: [u32], tex: u32, layer: u32, mip: u32, keep: bool) {
+    c_pass(mut w, 1u32)
+    c_color(mut w, tex, layer, mip, keep)
+    c_depth(mut w, NONE, 0u32)
+}
+@no_alloc
+pub fn c_view(mut w: [u32], x: u32, y: u32, vw: u32, vh: u32) { put(mut w, 9u32); put4(mut w, x, y, vw, vh) }
+@no_alloc
+pub fn c_pipe(mut w: [u32], id: u32) { put2(mut w, 10u32, id) }
+@no_alloc
+pub fn c_vtx(mut w: [u32], slot: u32, buf: u32, at_byte: u32) { put4(mut w, 11u32, slot, buf, at_byte) }
+@no_alloc
+pub fn c_idx(mut w: [u32], buf: u32) { put2(mut w, 12u32, buf) }
+@no_alloc
+pub fn c_mesh(mut w: [u32], count: u32, inst: u32, first: u32, first_inst: u32) {
+    if count == 0u32 || inst == 0u32 { return }
+    put3(mut w, 13u32, count, inst)
+    put3(mut w, first, 0u32, first_inst)
+}
+@no_alloc
+pub fn c_draw(mut w: [u32], count: u32, inst: u32, first: u32, first_inst: u32) {
+    if count == 0u32 || inst == 0u32 { return }
+    put3(mut w, 14u32, count, inst)
+    put2(mut w, first, first_inst)
+}
+@no_alloc
+pub fn c_end(mut w: [u32]) { put(mut w, 15u32) }
+@no_alloc
+pub fn c_compute_pass(mut w: [u32]) { put(mut w, 16u32) }
+@no_alloc
+pub fn c_dispatch(mut w: [u32], x: u32, y: u32, z: u32) { put4(mut w, 17u32, x, y, z) }
+
+// ---------------------------------------------------------------- binding
+
+@no_alloc
+pub fn b_buf(mut w: [u32], group: u32, slot: u32, buf: u32, at_byte: u32) {
+    put3(mut w, 18u32, group, slot)
+    put2(mut w, buf, at_byte)
+}
+/// A whole texture, all its levels.
+@no_alloc
+pub fn b_tex(mut w: [u32], group: u32, slot: u32, tex: u32) { b_view(mut w, group, slot, tex, 0u32) }
+/// One level only.
+@no_alloc
+pub fn b_mip(mut w: [u32], group: u32, slot: u32, tex: u32, mip: u32) { b_view(mut w, group, slot, tex, 1u32 + mip) }
+/// One level of one side of a cube, as a flat picture.
+@no_alloc
+pub fn b_side(mut w: [u32], group: u32, slot: u32, tex: u32, side: u32, mip: u32) { b_view(mut w, group, slot, tex, 64u32 + side * 16u32 + mip) }
+@no_alloc
+fn b_view(mut w: [u32], group: u32, slot: u32, tex: u32, view: u32) {
+    put3(mut w, 19u32, group, slot)
+    put2(mut w, tex, view)
+}
+@no_alloc
+pub fn b_samp(mut w: [u32], group: u32, slot: u32, samp: u32) { put4(mut w, 20u32, group, slot, samp) }
+
+// ---------------------------------------------------------------- the page
+
+@no_alloc
+pub fn c_size(mut w: [u32], cw: u32, ch: u32) { put3(mut w, 21u32, cw, ch) }
+@no_alloc
+pub fn c_rumble(mut w: [u32], strong: f32, weak: f32, ms: u32) { put4(mut w, 22u32, fu(strong * 100.0), fu(weak * 100.0), ms) }
+@no_alloc
+pub fn c_title(mut w: [u32], s: str) { put(mut w, 23u32); put_text(mut w, s) }
+@no_alloc
+pub fn c_copy(mut w: [u32], from: u32, to: u32, tw: u32, th: u32) { put3(mut w, 24u32, from, to); put2(mut w, tw, th) }
+
+// ---------------------------------------------------------------- numbers that change every frame
+// Word 0 of the dynamic buffer is its own fill mark. All words are bits.
+
+pub const DYN_START: u32 = 64u32
+@no_alloc
+pub fn dyn_reset(mut d: [u32]) { d[0] = DYN_START }
+@no_alloc
+pub fn dyn_at(d: [u32]) -> u32 { d[0] }
+/// Claim `n` words, starting on a multiple of `step`.
+@no_alloc
+pub fn dyn_take(mut d: [u32], n: u32, step: u32) -> u32 {
+    let at = (d[0] + step - 1u32) / step * step
+    d[0] = at + n
+    at
+}
+@no_alloc
+pub fn dyn1(mut d: [u32], at: u32, v: f32) { d[at] = v.to_bits() }
+@no_alloc
+pub fn dyn4(mut d: [u32], at: u32, v: vec4) {
+    d[at] = v.x.to_bits()
+    d[at + 1u32] = v.y.to_bits()
+    d[at + 2u32] = v.z.to_bits()
+    d[at + 3u32] = v.w.to_bits()
+}
+@no_alloc
+pub fn dyn_m4(mut d: [u32], at: u32, m: M4) {
+    dyn4(mut d, at, m.a)
+    dyn4(mut d, at + 4u32, m.b)
+    dyn4(mut d, at + 8u32, m.c)
+    dyn4(mut d, at + 12u32, m.d)
+}
+/// Append one vec4 at the fill mark.
+@no_alloc
+pub fn dyn_push(mut d: [u32], v: vec4) {
+    let at = d[0]
+    dyn4(mut d, at, v)
+    d[0] = at + 4u32
+}
+
+test "text is packed four bytes to a word" {
+    let mut w = [0u32; 16]
+    put_text(mut w, "abcde")
+    assert w[0] == 3u32 && w[1] == 5u32 && w[2] == 0x64636261u32 && w[3] == 0x65u32
+}

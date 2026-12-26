@@ -1,0 +1,201 @@
+//! Things without a body: smoke, spray, sparks, glows, rain, rubber on the
+//! road, and the flat shapes and letters of the display.
+use gp_optics.{Frame, Flat, s01, sq, ramp, lum, hash, hash1, hash22, look, spin2, air, stripe, past}
+
+// ---------------------------------------------------------------- particles
+
+/// p: place and size. c: colour and cover. k: kind, angle, seed, own light.
+/// d: a streak's direction times its length.
+@copy
+pub struct Puff { pub p: vec4, pub c: vec4, pub k: vec4, pub d: vec4 }
+pub const PUFF_WORDS: u32 = 16u32
+
+@copy
+struct PuffV { @builtin(position) clip: vec4, @location(0) uv: vec2, @location(1) c: vec4, @location(2) k: vec4, @location(3) w: vec3, @location(4) z: f32 }
+
+@gpu(vertex)
+pub fn v_puff(@builtin(vertex_index) i: u32, @builtin(instance_index) j: u32, @binding(0, 0) @uniform frame: Frame, @binding(3, 4) @storage(read) puffs: [Puff]) -> PuffV {
+    let a = puffs[j]
+    let c = if i == 0u32 || i == 3u32 { vec2(-1.0, -1.0) } else if i == 1u32 { vec2(-1.0, 1.0) } else if i == 2u32 || i == 4u32 { vec2(1.0, 1.0) } else { vec2(1.0, -1.0) }
+    let r = frame.r.xyz.normalize()
+    let u = frame.u.xyz.normalize()
+    let mut w = a.p.xyz
+    let long = a.d.xyz.len()
+    if long > 0.001 {
+        let f = a.d.xyz / long
+        let side = cross(f, (w - frame.cam.xyz)).normalize()
+        w += side * (c.x * a.p.w) + a.d.xyz * (c.y * 0.5)
+    } else {
+        let q = spin2(c, a.k.y) * a.p.w
+        w += r * q.x + u * q.y
+    }
+    let clip = frame.vp * vec4(w, 1.0)
+    PuffV { clip: clip, uv: c, c: a.c, k: a.k, w: w, z: clip.w }
+}
+@gpu(fragment)
+pub fn f_puff(i: PuffV, @binding(0, 0) @uniform frame: Frame, @binding(1, 0) noise_map: texture2d<f32>, @binding(1, 11) depth_map: depth_texture2d,
+    @binding(1, 3) env_map: texturecube<f32>, @binding(2, 0) tile_samp: sampler, @binding(2, 1) edge_samp: sampler) -> @location(0) vec4 {
+    let raw = depth_map.load(vec2i(i.clip.x.trunc_i32(), i.clip.y.trunc_i32()), 0)
+    let z = frame.f.w / max(raw, 0.0000001)
+    let gap = z - i.z
+    let d = i.uv.len()
+    if i.k.x < 0.5 {
+        // Smoke, spray and dust, lit by the sky and the sun behind it.
+        let n = noise_map.sample_level(tile_samp, i.uv * 0.17 + vec2(i.k.z, i.k.z * 1.7), 1.0)
+        let m = noise_map.sample_level(tile_samp, i.uv * 0.42 + vec2(i.k.z * 2.3, i.k.z), 1.0)
+        let body = s01((1.0 - d) * 1.6 - (1.0 - (n.x * 0.65 + m.x * 0.35)) * 0.95)
+        let a = body * i.c.w * s01(gap * 1.2) * s01(i.z * 0.6 - 0.3)
+        if a < 0.002 { discard() }
+        let v = (i.w - frame.cam.xyz).normalize()
+        let fwd = pow(s01(dot(v, frame.sun.xyz)), 6.0)
+        let sky = env_map.sample_level(edge_samp, vec3(0.0, 1.0, 0.0), 5.0).xyz
+        let light = sky * (0.75 + 0.25 * n.w) + frame.sunc.xyz * (0.22 + 0.9 * fwd) * (0.55 + 0.45 * m.x)
+        let h = air(frame, v, i.z, 1.0)
+        return vec4((i.c.xyz * light * h.w + h.xyz) * a, a)
+    }
+    if i.k.x < 1.5 {
+        let k = s01(1.0 - abs(i.uv.x)) * s01(1.0 - abs(i.uv.y)) * s01(gap * 4.0 + 1.0)
+        return vec4(i.c.xyz * (k * i.c.w), 0.0)
+    }
+    // A glow around a lamp: a core, a wide veil, and a thin star.
+    let veil = exp(-d * d * 7.0) * 0.16 + 0.012 / (d * d + 0.012) * s01(1.0 - d) * 0.55
+    let star = (0.0016 / (abs(i.uv.x) + 0.012) * s01(1.0 - abs(i.uv.y)) + 0.0016 / (abs(i.uv.y) + 0.012) * s01(1.0 - abs(i.uv.x))) * sq(s01(1.0 - d))
+    let k = (veil + star) * s01(1.0 - d) * s01(gap * 0.8 + 0.6)
+    vec4(i.c.xyz * (k * i.c.w), 0.0)
+}
+
+/// Falling rain: every drop's place follows from its number and the time.
+@gpu(vertex)
+pub fn v_rain(@builtin(vertex_index) i: u32, @builtin(instance_index) j: u32, @binding(0, 0) @uniform frame: Frame) -> PuffV {
+    let h = hash22(vec2(j.to_f32() * 0.731, 3.1))
+    let h2 = hash22(vec2(j.to_f32() * 0.217, 7.7))
+    let box = vec3(26.0, 13.0, 26.0)
+    let fall = vec3(1.2, -9.5 - h2.x * 2.0, 0.8)
+    let start = vec3(h.x, h2.y, h.y) * box + fall * frame.cam.w
+    let q = (start - frame.cam.xyz) / box
+    let w0 = frame.cam.xyz + (q - floor(q) - vec3(0.5)) * box
+    let v = (fall - frame.zen.xyz) * 0.018
+    let c = if i == 0u32 || i == 3u32 { vec2(-1.0, 0.0) } else if i == 1u32 { vec2(-1.0, 1.0) } else if i == 2u32 || i == 4u32 { vec2(1.0, 1.0) } else { vec2(1.0, 0.0) }
+    let side = cross(v, w0 - frame.cam.xyz).normalize()
+    let w = w0 + v * c.y + side * (c.x * 0.0035)
+    let clip = frame.vp * vec4(w, 1.0)
+    PuffV { clip: clip, uv: c, c: vec4(0.7, 0.8, 0.9, 0.22), k: vec4(1.0, 0.0, 0.0, 0.0), w: w, z: clip.w }
+}
+@gpu(fragment)
+pub fn f_rain(i: PuffV, @binding(0, 0) @uniform frame: Frame, @binding(1, 11) depth_map: depth_texture2d,
+    @binding(1, 3) env_map: texturecube<f32>, @binding(2, 1) edge_samp: sampler) -> @location(0) vec4 {
+    let raw = depth_map.load(vec2i(i.clip.x.trunc_i32(), i.clip.y.trunc_i32()), 0)
+    if frame.f.w / max(raw, 0.0000001) < i.z { discard() }
+    let sky = env_map.sample_level(edge_samp, vec3(0.0, 1.0, 0.0), 4.0).xyz + frame.sunc.xyz * 0.12
+    let a = i.c.w * s01(1.0 - abs(i.uv.x)) * s01(i.z * 0.8 - 0.5)
+    vec4(sky * a, a * 0.35)
+}
+
+// ---------------------------------------------------------------- marks on the ground
+
+/// From p to q (w: how dark at each), half as wide as s.xyz. s.w: 0 rubber,
+/// 1 the soft dark under a car.
+@copy
+pub struct Mark { pub p: vec4, pub q: vec4, pub s: vec4 }
+pub const MARK_WORDS: u32 = 12u32
+@copy
+struct MarkV { @builtin(position) clip: vec4, @location(0) uv: vec2, @location(1) k: vec2, @location(2) w: vec3 }
+
+@gpu(vertex)
+pub fn v_mark(@builtin(vertex_index) i: u32, @builtin(instance_index) j: u32, @binding(0, 0) @uniform frame: Frame, @binding(3, 5) @storage(read) marks: [Mark]) -> MarkV {
+    let a = marks[j]
+    let c = if i == 0u32 || i == 3u32 { vec2(-1.0, 0.0) } else if i == 1u32 { vec2(-1.0, 1.0) } else if i == 2u32 || i == 4u32 { vec2(1.0, 1.0) } else { vec2(1.0, 0.0) }
+    let w = mix(a.p.xyz, a.q.xyz, c.y) + a.s.xyz * c.x
+    // Pulled a little towards the eye, so that it lies on top.
+    let e = (frame.cam.xyz - w).normalize() * 0.02
+    MarkV { clip: frame.vp * vec4(w + e, 1.0), uv: c, k: vec2(mix(a.p.w, a.q.w, c.y), a.s.w), w: w }
+}
+@gpu(fragment)
+pub fn f_mark(i: MarkV, @binding(1, 0) noise_map: texture2d<f32>, @binding(2, 0) tile_samp: sampler) -> @location(0) vec4 {
+    let n = noise_map.sample_level(tile_samp, i.w.xz * 0.9, 1.0)
+    if i.k.y < 0.5 {
+        let a = i.k.x * s01((1.0 - abs(i.uv.x)) * 3.0) * (0.55 + 0.6 * n.y)
+        return vec4(vec3(0.0), s01(a))
+    }
+    let q = vec2(abs(i.uv.x), abs(i.uv.y * 2.0 - 1.0))
+    let d = (max(q - vec2(0.45, 0.62), vec2(0.0)) / vec2(0.55, 0.38)).len()
+    vec4(vec3(0.0), i.k.x * sq(s01(1.0 - d)))
+}
+
+// ---------------------------------------------------------------- the display
+
+/// r: x, y, width, height in pixels. a, b: colours, blended across.
+/// k: kind, then what that kind needs, then slant. m: softness, direction of
+/// the blend, spare.
+///   0 box: corner radius, border width (0 fills)
+///   1 letter: cell in the font, extra weight
+///   2 line from (r.x, r.y) to (r.z, r.w): half width
+///   3 ring around (r.x, r.y) from radius r.z to r.w: first and last angle
+@copy
+pub struct Shape { pub r: vec4, pub a: vec4, pub b: vec4, pub k: vec4, pub m: vec4 }
+pub const SHAPE_WORDS: u32 = 20u32
+@copy
+struct ShapeV { @builtin(position) clip: vec4, @location(0) p: vec2, @location(1) r: vec4, @location(2) a: vec4, @location(3) b: vec4, @location(4) k: vec4, @location(5) m: vec4 }
+
+@gpu(vertex)
+pub fn v_shape(@builtin(vertex_index) i: u32, @builtin(instance_index) j: u32, @binding(0, 0) @uniform frame: Frame, @binding(3, 6) @storage(read) shapes: [Shape]) -> ShapeV {
+    let s = shapes[j]
+    let c = if i == 0u32 || i == 3u32 { vec2(0.0, 1.0) } else if i == 1u32 { vec2(0.0, 0.0) } else if i == 2u32 || i == 4u32 { vec2(1.0, 0.0) } else { vec2(1.0, 1.0) }
+    let kind = s.k.x
+    let grow = 1.5 + s.m.x
+    let mut lo = s.r.xy - vec2(grow)
+    let mut hi = s.r.xy + s.r.zw + vec2(grow)
+    if kind > 1.5 && kind < 2.5 {
+        lo = min(s.r.xy, s.r.zw) - vec2(s.k.y + grow)
+        hi = max(s.r.xy, s.r.zw) + vec2(s.k.y + grow)
+    } else if kind > 2.5 {
+        lo = s.r.xy - vec2(s.r.w + grow)
+        hi = s.r.xy + vec2(s.r.w + grow)
+    }
+    let p = mix(lo, hi, c)
+    let mut q = p
+    if kind < 1.5 { q.x += (s.r.y + s.r.w - p.y) * s.k.w }
+    ShapeV { clip: vec4(q.x * frame.res.z * 2.0 - 1.0, 1.0 - q.y * frame.res.w * 2.0, 0.0, 1.0), p: p, r: s.r, a: s.a, b: s.b, k: s.k, m: s.m }
+}
+@gpu(fragment)
+pub fn f_shape(i: ShapeV, @binding(1, 2) font_map: texture2d<f32>, @binding(2, 1) edge_samp: sampler) -> @location(0) vec4 {
+    let kind = i.k.x
+    let soft = max(i.m.x, 0.5)
+    let mut a = 0.0
+    let mut t = 0.0
+    if kind < 0.5 {
+        let half = i.r.zw * 0.5
+        let q = i.p - i.r.xy - half
+        let r = min(i.k.y, min(half.x, half.y))
+        let e = abs(q) - half + vec2(r)
+        let d = max(e, vec2(0.0)).len() + min(max(e.x, e.y), 0.0) - r
+        a = s01(0.5 - d / (soft * 2.0))
+        if i.k.z > 0.0 { a = min(a, s01(0.5 + (d + i.k.z) / (soft * 2.0))) }
+        t = if i.m.y > 0.5 { (i.p.x - i.r.x) / i.r.z } else { (i.p.y - i.r.y) / i.r.w }
+    } else if kind < 1.5 {
+        // The rectangle is the letter's square; the cell has a margin of an eighth.
+        let q = (i.p - i.r.xy) / i.r.zw
+        let c = vec2(i.k.y - floor(i.k.y / 8.0) * 8.0, floor(i.k.y / 8.0))
+        let uv = clamp(vec2(0.125) + q * 0.75, vec2(0.004), vec2(0.996))
+        let sd = font_map.sample_level(edge_samp, (c + uv) * 0.125, 0.0).x - 0.5 + i.k.z
+        a = s01(sd * i.r.w * 0.333 / soft * 0.5 + 0.5)
+        t = q.y
+    } else if kind < 2.5 {
+        let d = i.r.zw - i.r.xy
+        let q = i.p - i.r.xy
+        t = s01(dot(q, d) / max(dot(d, d), 0.0001))
+        a = s01((i.k.y - (q - d * t).len()) / soft + 0.5)
+    } else {
+        let q = i.p - i.r.xy
+        let d = q.len()
+        let mut an = atan2(q.x, -q.y)
+        if an < i.k.y { an += 6.2831853 }
+        let mid = (i.k.y + i.k.z) * 0.5
+        let off = (abs(an - mid) - (i.k.z - i.k.y) * 0.5) * d
+        a = min(min(s01((i.r.w - d) / soft + 0.5), s01((d - i.r.z) / soft + 0.5)), s01(0.5 - off / soft))
+        t = s01((an - i.k.y) / max(i.k.z - i.k.y, 0.0001))
+    }
+    let c = mix(i.a, i.b, s01(t))
+    let k = a * c.w
+    vec4(c.xyz * k, k * (1.0 - i.m.z))
+}

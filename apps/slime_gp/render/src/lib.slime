@@ -1,0 +1,783 @@
+//! Turns a scene into a frame: which picture is drawn where, with what, in
+//! which order. Everything here only writes numbers into the command list.
+use gp_math.{M4, Axes, m4id, m4mul, m4v, m4view, m4persp, m4ortho, axes_look, axes_id, dot3, len3, norm3, cross3, v4, sat, lerpf, fu, fl_i, sq}
+use gp_wire.*
+use gp_mesh.{Clay, VW, MAX_V, MAX_I, IB_AT}
+use gp_optics.{FRAME_WORDS, INST_WORDS, LAMP_WORDS}
+use gp_surf.*
+use gp_air.*
+use gp_ink.*
+
+// ---------------------------------------------------------------- names of things on the graphics chip
+
+const T_NOISE: u32 = 1u32
+const T_NORM: u32 = 2u32
+const T_FONT: u32 = 3u32
+const T_LEAF: u32 = 4u32
+const T_SKY: u32 = 5u32
+const T_ENV: u32 = 6u32
+const T_LIVE: u32 = 7u32
+const T_SHADOW: u32 = 8u32
+const T_CUBE_Z: u32 = 9u32
+const T_CUBE_N: u32 = 10u32
+const T_CUBE_V: u32 = 11u32
+const T_HDR: u32 = 12u32
+const T_NRM: u32 = 13u32
+const T_VEL: u32 = 14u32
+const T_DEPTH: u32 = 15u32
+const T_LIT: u32 = 16u32
+const T_PAST: u32 = 17u32
+const T_GLOW: u32 = 20u32
+
+pub const B_FRAME: u32 = 1u32
+pub const B_INST: u32 = 2u32
+pub const B_LAMP: u32 = 3u32
+pub const B_CELL: u32 = 4u32
+pub const B_WORD: u32 = 5u32
+pub const B_PUFF: u32 = 6u32
+pub const B_MARK: u32 = 7u32
+pub const B_SHAPE: u32 = 8u32
+pub const B_VERT: u32 = 9u32
+pub const B_INDEX: u32 = 10u32
+
+pub const MAX_VERTS: u32 = 2200000u32
+pub const MAX_INDEX: u32 = 5600000u32
+/// Instances: 0 is the world itself, then things that stand still, then
+/// those that move.
+pub const STILL_INST: u32 = 1u32
+pub const MOVE_INST: u32 = 7000u32
+pub const ALL_INST: u32 = 7400u32
+pub const MAX_LAMPS: u32 = 900u32
+pub const LAMP_SIDE: u32 = 96u32
+pub const CELL_WORDS: u32 = 65536u32
+pub const MAX_PUFFS: u32 = 3072u32
+pub const MAX_MARKS: u32 = 3072u32
+pub const MAX_SHAPES: u32 = 6000u32
+pub const NAMES: u32 = 144u32
+const GLOWS: u32 = 6u32
+const CUBE: u32 = 128u32
+
+const P_WORLD: u32 = 1u32
+const P_GROUND: u32 = 2u32
+const P_WATER: u32 = 3u32
+const P_LEAF: u32 = 4u32
+const P_CAR: u32 = 5u32
+const P_SHADOW: u32 = 6u32
+const P_LEAF_SHADOW: u32 = 7u32
+const P_BACK: u32 = 8u32
+const P_NOISE: u32 = 9u32
+const P_NORM: u32 = 10u32
+const P_LEAVES: u32 = 11u32
+const P_SKY: u32 = 12u32
+const P_HALF: u32 = 13u32
+const P_HALF8: u32 = 14u32
+const P_BLUR: u32 = 15u32
+const P_RESOLVE: u32 = 16u32
+const P_TAA: u32 = 17u32
+const P_DOWN: u32 = 18u32
+const P_UP: u32 = 19u32
+const P_FINAL: u32 = 20u32
+const P_PUFF: u32 = 21u32
+const P_RAIN: u32 = 22u32
+const P_MARK: u32 = 23u32
+const P_SHAPE: u32 = 24u32
+
+// ---------------------------------------------------------------- the scene
+
+pub const K_WORLD: u32 = 0u32
+pub const K_GROUND: u32 = 1u32
+pub const K_WATER: u32 = 2u32
+pub const K_LEAF: u32 = 3u32
+pub const K_CAR: u32 = 4u32
+
+/// A piece of the city: a ball around it, its triangles, what it is made of
+/// and how far away it still matters.
+@copy
+pub struct Part { pub c: vec3, pub r: f32, pub first: u32, pub count: u32, pub kind: u32, pub far: f32, pub shade: bool }
+/// Many copies of one shape close together.
+@copy
+pub struct Grove { pub c: vec3, pub r: f32, pub shape: u32, pub first: u32, pub count: u32, pub far: f32 }
+/// A shape that is placed by instances: up to three levels of detail.
+@copy
+pub struct Form { pub kind: u32, pub first: [u32; 3], pub count: [u32; 3], pub step: f32, pub shade: bool }
+
+pub const MAX_PARTS: u32 = 4000u32
+pub const MAX_GROVES: u32 = 1500u32
+pub const MAX_FORMS: u32 = 64u32
+
+pub struct Scene {
+    pub parts: [Part; 4000], pub np: u32,
+    pub groves: [Grove; 1500], pub ng: u32,
+    pub forms: [Form; 64], pub nf: u32,
+    /// How much of the vertex and index buffers is filled.
+    pub v: u32, pub i: u32,
+    /// Where the open part began.
+    v0: u32, i0: u32,
+    /// Static instances and lamps already written.
+    pub still: u32, pub lamps: u32,
+}
+@no_alloc
+pub fn no_part() -> Part { Part { c: vec3(0.0, 0.0, 0.0), r: 0.0, first: 0u32, count: 0u32, kind: 0u32, far: 0.0, shade: false } }
+@no_alloc
+pub fn scene_clear(mut s: Scene) { s.np = 0u32; s.ng = 0u32; s.nf = 0u32; s.v = 0u32; s.i = 0u32; s.v0 = 0u32; s.i0 = 0u32; s.still = STILL_INST; s.lamps = 0u32 }
+
+/// Start and finish a piece in the clay. The clay itself is uploaded in
+/// batches; `flush` says so.
+@no_alloc
+pub fn part_open(mut s: Scene, c: Clay) { s.v0 = c.v; s.i0 = c.i }
+@no_alloc
+pub fn part_close(mut s: Scene, c: Clay, kind: u32, far: f32, shade: bool) {
+    if c.i == s.i0 || s.np >= MAX_PARTS { return }
+    let b = ball(c, s.v0, c.v)
+    s.parts[s.np] = Part { c: b.xyz, r: b.w, first: s.i + s.i0, count: c.i - s.i0, kind: kind, far: far, shade: shade }
+    s.np += 1u32
+    s.v0 = c.v
+    s.i0 = c.i
+}
+/// The open piece becomes one level of a shape.
+@no_alloc
+pub fn form_close(mut s: Scene, c: Clay, form: u32, level: u32, kind: u32, step: f32, shade: bool) {
+    let mut f = s.forms[form]
+    f.kind = kind
+    f.step = step
+    f.shade = shade
+    for l in level..3u32 { f.first[l] = s.i + s.i0; f.count[l] = c.i - s.i0 }
+    s.forms[form] = f
+    s.nf = max(s.nf, form + 1u32)
+    s.v0 = c.v
+    s.i0 = c.i
+}
+@no_alloc
+fn ball(c: Clay, a: u32, b: u32) -> vec4 {
+    let mut lo = vec3(1000000.0, 1000000.0, 1000000.0)
+    let mut hi = vec3(-1000000.0, -1000000.0, -1000000.0)
+    for k in a..b {
+        let p = c.place(k)
+        lo = vec3(min(lo.x, p.x), min(lo.y, p.y), min(lo.z, p.z))
+        hi = vec3(max(hi.x, p.x), max(hi.y, p.y), max(hi.z, p.z))
+    }
+    v4((lo + hi) * 0.5, len3(hi - lo) * 0.5)
+}
+/// Send what the clay holds and make it empty again. Once per frame at most,
+/// because the browser reads the clay after the frame's code has run.
+@no_alloc
+pub fn flush(mut w: [u32], mut s: Scene, c: Clay) -> bool {
+    if s.v + c.v > MAX_VERTS || s.i + c.i > MAX_INDEX { return false }
+    c_upload(mut w, B_VERT, s.v * 32u32, SRC_VERT, 0u32, c.v * VW)
+    c_upload(mut w, B_INDEX, s.i * 4u32, SRC_VERT, IB_AT, c.i)
+    s.v += c.v
+    s.i += c.i
+    s.v0 = 0u32
+    s.i0 = 0u32
+    true
+}
+/// Nearly full: time to flush.
+@no_alloc
+pub fn heavy(c: Clay) -> bool { c.v > 250000u32 || c.i > 800000u32 }
+
+// ---------------------------------------------------------------- light and weather
+
+@copy
+pub struct Mood {
+    pub sun: vec3, pub soft: f32, pub sunc: vec3, pub night: f32,
+    pub fog: vec3, pub dense: f32, pub fogs: vec3, pub low: f32,
+    pub wet: f32, pub pools: f32, pub rain: f32, pub wind: f32,
+    pub zen: vec3, pub hor: vec3, pub cover: f32, pub stars: f32,
+    pub sky: f32, pub expo: f32, pub cool: vec3, pub warm: vec3, pub glow: f32,
+}
+/// Where the picture is taken from.
+@copy
+pub struct Eye { pub p: vec3, pub ax: Axes, pub tan: f32, pub near: f32 }
+
+@copy
+pub struct Shot {
+    pub vp: M4, pub now: M4, pub was: M4, pub s0: M4, pub s1: M4, pub s2: M4,
+    pub cam: vec4, pub r: vec4, pub u: vec4, pub f: vec4, pub sun: vec4, pub sunc: vec4, pub fogc: vec4, pub fogs: vec4,
+    pub wet: vec4, pub res: vec4, pub par: vec4, pub road: vec4, pub grid: vec4, pub zen: vec4, pub hor: vec4,
+}
+@no_alloc
+pub fn blank_shot() -> Shot {
+    let z = vec4(0.0, 0.0, 0.0, 0.0)
+    Shot { vp: m4id(), now: m4id(), was: m4id(), s0: m4id(), s1: m4id(), s2: m4id(), cam: z, r: z, u: z, f: z, sun: z, sunc: z, fogc: z, fogs: z, wet: z, res: z, par: z, road: z, grid: z, zen: z, hor: z }
+}
+
+pub struct Render {
+    pub w: u32, pub h: u32, pub cw: u32, pub ch: u32,
+    /// 0 low, 1 medium, 2 high, 3 ultra.
+    pub level: u32,
+    pub shadow: u32, pub sky_size: u32,
+    pub frame: u32, pub fresh: bool,
+    was: M4, was_p: vec3,
+    pub mood: Mood,
+    pub shot: Shot,
+    /// Frames written so far, and where they start in the lent numbers.
+    pub at: u32, count: u32,
+    glow_w: [u32; 6], glow_h: [u32; 6],
+    pub time: f32,
+    pub drawn: u32,
+    pub fade: f32, pub blur: f32, pub vignette: f32,
+    pub lapse: f32, pub half: f32, pub lap: f32, pub gx: f32, pub gz: f32, pub cell: f32,
+}
+
+@no_alloc
+fn put_shot(mut d: [u32], at: u32, s: Shot) {
+    dyn_m4(mut d, at, s.vp)
+    dyn_m4(mut d, at + 16u32, s.now)
+    dyn_m4(mut d, at + 32u32, s.was)
+    dyn_m4(mut d, at + 48u32, s.s0)
+    dyn_m4(mut d, at + 64u32, s.s1)
+    dyn_m4(mut d, at + 80u32, s.s2)
+    let all = [s.cam, s.r, s.u, s.f, s.sun, s.sunc, s.fogc, s.fogs, s.wet, s.res, s.par, s.road, s.grid, s.zen, s.hor]
+    for i in 0u32..15u32 { dyn4(mut d, at + 96u32 + i * 4u32, all[i]) }
+}
+/// Write one pass's numbers and bind them.
+@no_alloc
+fn use_shot(mut r: Render, mut w: [u32], mut d: [u32], s: Shot) {
+    let k = r.count
+    r.count = k + 1u32
+    put_shot(mut d, r.at + k * FRAME_WORDS, s)
+    b_buf(mut w, 0u32, 0u32, B_FRAME, k * FRAME_WORDS * 4u32)
+}
+pub const MOST_SHOTS: u32 = 48u32
+
+/// Call before anything else in a frame: sets space aside and uploads it.
+@no_alloc
+pub fn begin(mut r: Render, mut w: [u32], mut d: [u32]) {
+    r.at = dyn_take(mut d, MOST_SHOTS * FRAME_WORDS, 64u32)
+    r.count = 0u32
+    r.drawn = 0u32
+    c_upload(mut w, B_FRAME, 0u32, SRC_DYN, r.at, MOST_SHOTS * FRAME_WORDS)
+}
+
+// ---------------------------------------------------------------- making everything
+
+@no_alloc
+fn solid(mut w: [u32], id: u32, vs: str, fs: str, cull: u32) {
+    p_head(mut w, id, vs, fs, 1u32)
+    mesh_stream(mut w)
+    put(mut w, 3u32)
+    put2(mut w, F_HDR, B_NONE)
+    put2(mut w, F_HDR, B_NONE)
+    put2(mut w, F_RG16, B_NONE)
+    p_tail(mut w, depth_on(true, cull))
+}
+@no_alloc
+fn mesh_stream(mut w: [u32]) {
+    p_stream(mut w, 32u32, false, 5u32)
+    p_attr(mut w, 0u32, V_F3, 0u32)
+    p_attr(mut w, 1u32, V_SN16, 12u32)
+    p_attr(mut w, 2u32, V_F2, 16u32)
+    p_attr(mut w, 3u32, V_UN8, 24u32)
+    p_attr(mut w, 4u32, V_UN8, 28u32)
+}
+@no_alloc
+fn screen(mut w: [u32], id: u32, fs: str, fmt: u32, blend: u32) {
+    p_head(mut w, id, "v_full", fs, 0u32)
+    put(mut w, 1u32)
+    put2(mut w, fmt, blend)
+    p_tail(mut w, no_depth())
+}
+@no_alloc
+fn sprites(mut w: [u32], id: u32, vs: str, fs: str, fmt: u32, z: Depth) {
+    p_head(mut w, id, vs, fs, 0u32)
+    put(mut w, 1u32)
+    put2(mut w, fmt, B_OVER)
+    p_tail(mut w, z)
+}
+/// Pipelines, samplers and buffers; asked for once.
+@no_alloc
+pub fn setup(mut r: Render, mut w: [u32]) {
+    solid(mut w, P_WORLD, "v_world", "f_world", 1u32)
+    solid(mut w, P_GROUND, "v_world", "f_ground", 1u32)
+    solid(mut w, P_WATER, "v_world", "f_water", 1u32)
+    solid(mut w, P_LEAF, "v_leaf", "f_leaf", 0u32)
+    solid(mut w, P_CAR, "v_car", "f_car", 0u32)
+    let push = Depth { on: true, write: true, cmp: 1u32, bias: -2, slope: -2.2, cull: 0u32 }
+    p_head(mut w, P_SHADOW, "v_shadow", "", 1u32)
+    mesh_stream(mut w)
+    put(mut w, 0u32)
+    p_tail(mut w, push)
+    p_head(mut w, P_LEAF_SHADOW, "v_leaf_shadow", "f_leaf_shadow", 1u32)
+    mesh_stream(mut w)
+    put(mut w, 0u32)
+    p_tail(mut w, push)
+    p_head(mut w, P_BACK, "v_full", "f_back", 0u32)
+    put(mut w, 3u32)
+    put2(mut w, F_HDR, B_NONE)
+    put2(mut w, F_HDR, B_NONE)
+    put2(mut w, F_RG16, B_NONE)
+    p_tail(mut w, depth_on(false, 0u32))
+    screen(mut w, P_NOISE, "f_noise", F_RGBA8, B_NONE)
+    screen(mut w, P_NORM, "f_norm", F_RGBA8, B_NONE)
+    screen(mut w, P_LEAVES, "f_leaves", F_RGBA8, B_NONE)
+    screen(mut w, P_SKY, "f_sky", F_HDR, B_NONE)
+    screen(mut w, P_HALF, "f_half", F_HDR, B_NONE)
+    screen(mut w, P_HALF8, "f_half", F_RGBA8, B_NONE)
+    screen(mut w, P_BLUR, "f_blur_sky", F_HDR, B_NONE)
+    screen(mut w, P_RESOLVE, "f_resolve", F_HDR, B_NONE)
+    screen(mut w, P_TAA, "f_taa", F_HDR, B_NONE)
+    screen(mut w, P_DOWN, "f_down", F_HDR, B_NONE)
+    screen(mut w, P_UP, "f_up", F_HDR, B_ADD)
+    screen(mut w, P_FINAL, "f_final", F_CANVAS, B_NONE)
+    sprites(mut w, P_PUFF, "v_puff", "f_puff", F_HDR, depth_on(false, 0u32))
+    sprites(mut w, P_RAIN, "v_rain", "f_rain", F_HDR, depth_on(false, 0u32))
+    sprites(mut w, P_MARK, "v_mark", "f_mark", F_HDR, depth_on(false, 0u32))
+    sprites(mut w, P_SHAPE, "v_shape", "f_shape", F_CANVAS, no_depth())
+    c_samp(mut w, 0u32, 7u32, 8u32)
+    c_samp(mut w, 1u32, 1u32, 1u32)
+    c_samp(mut w, 2u32, 9u32, 1u32)
+    c_buf(mut w, B_FRAME, MOST_SHOTS * FRAME_WORDS * 4u32, U_UNIFORM)
+    c_buf(mut w, B_INST, ALL_INST * INST_WORDS * 4u32, U_STORAGE)
+    c_buf(mut w, B_LAMP, MAX_LAMPS * LAMP_WORDS * 4u32, U_STORAGE)
+    c_buf(mut w, B_CELL, CELL_WORDS * 4u32, U_STORAGE)
+    c_buf(mut w, B_WORD, NAMES * 96u32, U_STORAGE)
+    c_buf(mut w, B_PUFF, MAX_PUFFS * PUFF_WORDS * 4u32, U_STORAGE)
+    c_buf(mut w, B_MARK, MAX_MARKS * MARK_WORDS * 4u32, U_STORAGE)
+    c_buf(mut w, B_SHAPE, MAX_SHAPES * SHAPE_WORDS * 4u32, U_STORAGE)
+    c_buf(mut w, B_VERT, MAX_VERTS * 32u32, U_VERTEX)
+    c_buf(mut w, B_INDEX, MAX_INDEX * 4u32, U_INDEX)
+    c_tex(mut w, T_NOISE, 512u32, 512u32, 10u32, F_RGBA8)
+    c_tex(mut w, T_NORM, 512u32, 512u32, 10u32, F_RGBA8)
+    c_tex(mut w, T_LEAF, 1024u32, 1024u32, 9u32, F_RGBA8)
+    c_tex(mut w, T_FONT, 512u32, 512u32, 1u32, F_R8)
+    c_cube(mut w, T_ENV, 128u32, 6u32, F_HDR)
+    c_cube(mut w, T_LIVE, CUBE, 6u32, F_HDR)
+    c_tex(mut w, T_CUBE_Z, CUBE, CUBE, 1u32, F_DEPTH)
+    c_tex(mut w, T_CUBE_N, CUBE, CUBE, 1u32, F_HDR)
+    c_tex(mut w, T_CUBE_V, CUBE, CUBE, 1u32, F_RG16)
+    r.w = 0u32
+}
+/// Shapes and shadows need only what exists from the start.
+@no_alloc
+pub fn quality(mut r: Render, mut w: [u32], level: u32) {
+    r.level = level
+    r.shadow = match level { 0u32 => 1024u32, 1u32 => 1536u32, 2u32 => 2048u32, _ => 2560u32 }
+    r.sky_size = match level { 0u32 => 256u32, 1u32 => 512u32, 2u32 => 768u32, _ => 1024u32 }
+    c_tex(mut w, T_SHADOW, r.shadow * 3u32, r.shadow, 1u32, F_DEPTH)
+    c_cube(mut w, T_SKY, r.sky_size, 7u32, F_HDR)
+    r.w = 0u32
+}
+/// Pictures the size of the window; `w`, `h` what is drawn inside.
+@no_alloc
+pub fn resize(mut r: Render, mut w: [u32], cw: u32, ch: u32, rw: u32, rh: u32) {
+    if r.w == rw && r.h == rh && r.cw == cw && r.ch == ch { return }
+    if r.cw != cw || r.ch != ch { c_size(mut w, cw, ch) }
+    r.w = rw
+    r.h = rh
+    r.cw = cw
+    r.ch = ch
+    r.fresh = true
+    c_tex(mut w, T_HDR, rw, rh, 1u32, F_HDR)
+    c_tex(mut w, T_NRM, rw, rh, 1u32, F_HDR)
+    c_tex(mut w, T_VEL, rw, rh, 1u32, F_RG16)
+    c_tex(mut w, T_DEPTH, rw, rh, 1u32, F_DEPTH)
+    c_tex(mut w, T_LIT, rw, rh, 1u32, F_HDR)
+    c_tex(mut w, T_PAST, rw, rh, 1u32, F_HDR)
+    c_tex(mut w, T_PAST + 1u32, rw, rh, 1u32, F_HDR)
+    let mut a = rw
+    let mut b = rh
+    for i in 0u32..GLOWS {
+        a = max(a / 2u32, 1u32)
+        b = max(b / 2u32, 1u32)
+        r.glow_w[i] = a
+        r.glow_h[i] = b
+        c_tex(mut w, T_GLOW + i, a, b, 1u32, F_HDR)
+    }
+}
+
+@no_alloc
+fn full(mut w: [u32], pipe: u32) {
+    c_pipe(mut w, pipe)
+    c_draw(mut w, 3u32, 1u32, 0u32, 0u32)
+}
+/// Noise, bumps, leaves and letters. `font` is already drawn at word `at` of
+/// the land buffer.
+@no_alloc
+pub fn bake_patterns(mut w: [u32], font_at: u32) {
+    c_pixels(mut w, T_FONT, 0u32, 512u32, 512u32, SRC_LAND, font_at, 128u32)
+    let kind = [vec3u(T_NOISE, P_NOISE, 10u32), vec3u(T_NORM, P_NORM, 10u32), vec3u(T_LEAF, P_LEAVES, 9u32)]
+    b_samp(mut w, 2u32, 1u32, 1u32)
+    for i in 0u32..3u32 {
+        c_onto(mut w, kind[i].x, 0u32, 0u32, false)
+        full(mut w, kind[i].y)
+        c_end(mut w)
+        for m in 1u32..kind[i].z {
+            c_onto(mut w, kind[i].x, 0u32, m, false)
+            b_mip(mut w, 1u32, 7u32, kind[i].x, m - 1u32)
+            full(mut w, P_HALF8)
+            c_end(mut w)
+        }
+    }
+}
+@no_alloc
+fn side_axes(k: u32) -> Axes {
+    match k {
+        0u32 => axes_look(vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0)), 1u32 => axes_look(vec3(-1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0)),
+        2u32 => axes_look(vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, -1.0)), 3u32 => axes_look(vec3(0.0, -1.0, 0.0), vec3(0.0, 0.0, 1.0)),
+        4u32 => axes_look(vec3(0.0, 0.0, 1.0), vec3(0.0, 1.0, 0.0)), _ => axes_look(vec3(0.0, 0.0, -1.0), vec3(0.0, 1.0, 0.0))
+    }
+}
+@no_alloc
+fn mood_shot(r: Render, e: Eye, wide: f32, vw: f32, vh: f32) -> Shot {
+    let m = r.mood
+    let mut s = blank_shot()
+    s.cam = v4(e.p, r.time)
+    s.r = v4(e.ax.r * wide, 0.0)
+    s.u = v4(e.ax.u * e.tan, 0.0)
+    s.f = v4(e.ax.f, e.near)
+    s.sun = v4(m.sun, m.soft)
+    s.sunc = v4(m.sunc, m.night)
+    s.fogc = v4(m.fog, m.dense)
+    s.fogs = v4(m.fogs, m.low)
+    s.wet = vec4(m.wet, m.pools, m.rain, m.wind)
+    s.res = vec4(vw, vh, 1.0 / vw, 1.0 / vh)
+    s.par = vec4(m.expo, 0.0, (r.frame % 64u32).to_f32(), m.sky)
+    s.road = vec4(r.half, r.lap, if r.level > 0u32 { r.shadow.to_f32() } else { 0.0 }, if r.level > 0u32 { 1.0 } else { 0.0 })
+    s.grid = vec4(r.gx, r.gz, r.cell, LAMP_SIDE.to_f32())
+    s.zen = v4(m.zen, m.cover)
+    s.hor = v4(m.hor, m.stars)
+    s
+}
+/// The sky needs eight steps, a frame each, so that no frame takes long: six
+/// sides, then their smaller copies, then what matt things see of it.
+pub const SKY_STEPS: u32 = 8u32
+@no_alloc
+pub fn bake_sky(mut r: Render, mut w: [u32], mut d: [u32], step: u32) {
+    let size = r.sky_size
+    b_tex(mut w, 1u32, 0u32, T_NOISE)
+    b_samp(mut w, 2u32, 0u32, 0u32)
+    b_samp(mut w, 2u32, 1u32, 1u32)
+    if step < 6u32 {
+        let e = Eye { p: vec3(0.0, 0.0, 0.0), ax: side_axes(step), tan: 1.0, near: 0.1 }
+        let s = mood_shot(r, e, 1.0, size.to_f32(), size.to_f32())
+        use_shot(mut r, mut w, mut d, s)
+        c_onto(mut w, T_SKY, step, 0u32, false)
+        full(mut w, P_SKY)
+        c_end(mut w)
+        return
+    }
+    if step == 6u32 {
+        for k in 0u32..6u32 { shrink(mut w, T_SKY, k, 7u32) }
+        return
+    }
+    for k in 0u32..6u32 {
+        for m in 0u32..6u32 {
+            let e = Eye { p: vec3(0.0, 0.0, 0.0), ax: side_axes(k), tan: 1.0, near: 0.1 }
+            let mut s = mood_shot(r, e, 1.0, 1.0, 1.0)
+            s.par.x = m.to_f32() / 5.0
+            use_shot(mut r, mut w, mut d, s)
+            b_tex(mut w, 1u32, 6u32, T_SKY)
+            c_onto(mut w, T_ENV, k, m, false)
+            full(mut w, P_BLUR)
+            c_end(mut w)
+        }
+    }
+}
+@no_alloc
+fn shrink(mut w: [u32], tex: u32, side: u32, mips: u32) {
+    for m in 1u32..mips {
+        c_onto(mut w, tex, side, m, false)
+        b_side(mut w, 1u32, 7u32, tex, side, m - 1u32)
+        full(mut w, P_HALF)
+        c_end(mut w)
+    }
+}
+
+// ---------------------------------------------------------------- what is in view
+
+@copy
+struct Cone { p: vec3, ax: Axes, tx: f32, ty: f32, nx: f32, ny: f32, far: f32, box: bool }
+@no_alloc
+fn sees(c: Cone, q: vec3, rad: f32) -> bool {
+    let d = q - c.p
+    let z = dot3(d, c.ax.f)
+    let x = dot3(d, c.ax.r).abs()
+    let y = dot3(d, c.ax.u).abs()
+    if c.box { return x < c.tx + rad && y < c.ty + rad && z.abs() < c.far + rad }
+    if z < 0.0 - rad || z > c.far + rad { return false }
+    x < z * c.tx + rad * c.nx && y < z * c.ty + rad * c.ny
+}
+@no_alloc
+fn cone_of(e: Eye, wide: f32, far: f32) -> Cone {
+    Cone { p: e.p, ax: e.ax, tx: wide, ty: e.tan, nx: (1.0 + wide * wide).sqrt(), ny: (1.0 + e.tan * e.tan).sqrt(), far: far, box: false }
+}
+
+/// Things that move, set by the game each frame: runs of instances of forms.
+@copy
+pub struct Run { pub form: u32, pub level: u32, pub first: u32, pub count: u32, pub c: vec3, pub r: f32 }
+pub struct Movers { pub run: [Run; 160], pub n: u32 }
+
+@no_alloc
+fn mesh_ready(mut w: [u32]) {
+    c_vtx(mut w, 0u32, B_VERT, 0u32)
+    c_idx(mut w, B_INDEX)
+}
+@no_alloc
+fn draw_kind(mut r: Render, mut w: [u32], s: Scene, m: Movers, c: Cone, eye: vec3, kind: u32, pipe: u32, shadow: bool, thin: f32, least: f32) {
+    let mut open = false
+    for i in 0u32..s.np {
+        let p = s.parts[i]
+        if p.kind != kind || (shadow && !p.shade) || p.r < least { continue }
+        if len3(p.c - eye) - p.r > p.far * thin { continue }
+        if !sees(c, p.c, p.r) { continue }
+        if !open { c_pipe(mut w, pipe); mesh_ready(mut w); open = true }
+        c_mesh(mut w, p.count, 1u32, p.first, 0u32)
+        r.drawn += p.count / 3u32
+    }
+    for i in 0u32..s.ng {
+        let g = s.groves[i]
+        let f = s.forms[g.shape]
+        if f.kind != kind || (shadow && !f.shade) { continue }
+        let far = len3(g.c - eye) - g.r
+        if far > g.far * thin || !sees(c, g.c, g.r) { continue }
+        let l = if far > f.step * 3.0 * thin { 2u32 } else if far > f.step * thin { 1u32 } else { 0u32 }
+        if !open { c_pipe(mut w, pipe); mesh_ready(mut w); open = true }
+        c_mesh(mut w, f.count[l], g.count, f.first[l], g.first)
+        r.drawn += f.count[l] / 3u32 * g.count
+    }
+    for i in 0u32..m.n {
+        let q = m.run[i]
+        let f = s.forms[q.form]
+        if f.kind != kind || !sees(c, q.c, q.r) { continue }
+        let l = if least > 0.0 { 2u32 } else { q.level }
+        if !open { c_pipe(mut w, pipe); mesh_ready(mut w); open = true }
+        c_mesh(mut w, f.count[l], q.count, f.first[l], q.first)
+        r.drawn += f.count[l] / 3u32 * q.count
+    }
+}
+@no_alloc
+fn draw_solid(mut r: Render, mut w: [u32], s: Scene, m: Movers, c: Cone, eye: vec3, thin: f32, least: f32) {
+    draw_kind(mut r, mut w, s, m, c, eye, K_CAR, P_CAR, false, thin, 0.0)
+    draw_kind(mut r, mut w, s, m, c, eye, K_WORLD, P_WORLD, false, thin, least)
+    draw_kind(mut r, mut w, s, m, c, eye, K_LEAF, P_LEAF, false, thin, least)
+    draw_kind(mut r, mut w, s, m, c, eye, K_GROUND, P_GROUND, false, thin, least)
+    draw_kind(mut r, mut w, s, m, c, eye, K_WATER, P_WATER, false, thin, least)
+}
+
+/// Bind what every surface reads.
+@no_alloc
+fn bind_all(mut w: [u32]) {
+    b_tex(mut w, 1u32, 0u32, T_NOISE)
+    b_tex(mut w, 1u32, 1u32, T_NORM)
+    b_tex(mut w, 1u32, 2u32, T_FONT)
+    b_tex(mut w, 1u32, 3u32, T_ENV)
+    b_tex(mut w, 1u32, 5u32, T_SHADOW)
+    b_tex(mut w, 1u32, 6u32, T_SKY)
+    b_tex(mut w, 1u32, 12u32, T_LEAF)
+    for i in 0u32..3u32 { b_samp(mut w, 2u32, i, i) }
+    b_buf(mut w, 3u32, 0u32, B_INST, 0u32)
+    b_buf(mut w, 3u32, 1u32, B_LAMP, 0u32)
+    b_buf(mut w, 3u32, 2u32, B_CELL, 0u32)
+    b_buf(mut w, 3u32, 3u32, B_WORD, 0u32)
+    b_buf(mut w, 3u32, 4u32, B_PUFF, 0u32)
+    b_buf(mut w, 3u32, 5u32, B_MARK, 0u32)
+    b_buf(mut w, 3u32, 6u32, B_SHAPE, 0u32)
+}
+
+/// One of three shadow boxes, each three times as wide as the one before.
+/// It moves in whole texels, so that still shadows do not crawl.
+@no_alloc
+fn shadow_box(r: Render, e: Eye, k: u32) -> vec4 {
+    let half = match k { 0u32 => 15.0, 1u32 => 62.0, _ => 290.0 }
+    let ahead = match k { 0u32 => 9.0, 1u32 => 42.0, _ => 190.0 }
+    let l = axes_look(r.mood.sun * -1.0, if r.mood.sun.y.abs() > 0.95 { vec3(0.0, 0.0, 1.0) } else { vec3(0.0, 1.0, 0.0) })
+    let c = e.p + e.ax.f * ahead
+    let t = half * 2.0 / r.shadow.to_f32()
+    let x = (dot3(c, l.r) / t).floor() * t
+    let y = (dot3(c, l.u) / t).floor() * t
+    v4(l.r * x + l.u * y + l.f * dot3(c, l.f), half)
+}
+
+@copy
+pub struct Counts { pub puffs: u32, pub marks: u32, pub shapes: u32, pub rain: u32 }
+
+/// Draw the world as seen by `e`.
+@no_alloc
+pub fn draw(mut r: Render, mut w: [u32], mut d: [u32], s: Scene, m: Movers, e: Eye, k: Counts, own: vec3) {
+    let vw = r.w.to_f32()
+    let vh = r.h.to_f32()
+    let wide = e.tan * vw / vh
+    // Eight sub-pixel nudges in turn; the moving average makes them one.
+    let q = r.frame % 8u32
+    let jx = [0.0, -0.25, 0.25, -0.375, 0.125, -0.125, 0.375, -0.4375]
+    let jy = [0.1667, -0.3889, -0.0556, 0.2778, -0.2778, 0.0556, 0.3889, -0.1667]
+    let view = m4view(e.p, e.ax)
+    let plain = m4mul(m4persp(e.tan, vw / vh, e.near, 0.0, 0.0), view)
+    let mut shot = mood_shot(r, e, wide, vw, vh)
+    shot.vp = m4mul(m4persp(e.tan, vw / vh, e.near, jx[q] * 2.0 / vw, jy[q] * 2.0 / vh), view)
+    shot.now = plain
+    shot.was = if r.fresh { plain } else { r.was }
+    let speed = if r.fresh || r.lapse < 0.0001 { vec3(0.0, 0.0, 0.0) } else { (e.p - r.was_p) * (1.0 / r.lapse) }
+    bind_all(mut w)
+
+    // Shadows.
+    let sun = axes_look(r.mood.sun * -1.0, if r.mood.sun.y.abs() > 0.95 { vec3(0.0, 0.0, 1.0) } else { vec3(0.0, 1.0, 0.0) })
+    let deep = 700.0
+    c_pass(mut w, 0u32)
+    c_depth(mut w, T_SHADOW, 0u32)
+    for i in 0u32..3u32 {
+        let b = shadow_box(r, e, i)
+        let half = b.w
+        let lit = m4mul(m4ortho(half, half, 0.0 - deep, deep), m4view(b.xyz, sun))
+        // From the box to its third of the picture.
+        let fold = M4 { a: vec4(0.16666667, 0.0, 0.0, 0.0), b: vec4(0.0, -0.5, 0.0, 0.0), c: vec4(0.0, 0.0, 1.0, 0.0), d: vec4((i.to_f32() * 2.0 + 1.0) / 6.0, 0.5, 0.0, 1.0) }
+        let map = m4mul(fold, lit)
+        if i == 0u32 { shot.s0 = map } else if i == 1u32 { shot.s1 = map } else { shot.s2 = map }
+        let mut one = blank_shot()
+        one.vp = lit
+        use_shot(mut r, mut w, mut d, one)
+        c_view(mut w, i * r.shadow, 0u32, r.shadow, r.shadow)
+        let box = Cone { p: b.xyz, ax: sun, tx: half, ty: half, nx: 1.0, ny: 1.0, far: deep, box: true }
+        let least = match i { 0u32 => 0.0, 1u32 => 0.4, _ => 5.0 }
+        let kinds = [K_WORLD, K_GROUND, K_CAR]
+        for j in 0u32..3u32 { draw_kind(mut r, mut w, s, m, box, e.p, kinds[j], P_SHADOW, true, 1.0, least) }
+        if i < 2u32 || r.level > 0u32 { draw_kind(mut r, mut w, s, m, box, e.p, K_LEAF, P_LEAF_SHADOW, true, 1.0, 0.0) }
+    }
+    c_end(mut w)
+
+    // One side of the cube that paintwork and puddles mirror.
+    let side = r.frame % 6u32
+    let sides = if r.fresh { 6u32 } else { 1u32 }
+    for j in 0u32..sides {
+        let sd = (side + j) % 6u32
+        let from = Eye { p: own, ax: side_axes(sd), tan: 1.0, near: 1.7 }
+        let mut one = mood_shot(r, from, 1.0, CUBE.to_f32(), CUBE.to_f32())
+        one.vp = m4mul(m4persp(1.0, 1.0, 1.7, 0.0, 0.0), m4view(own, from.ax))
+        one.now = one.vp
+        one.was = one.vp
+        one.s0 = shot.s0
+        one.s1 = shot.s1
+        one.s2 = shot.s2
+        use_shot(mut r, mut w, mut d, one)
+        // While this cube is being drawn, mirrors look at the blurred sky.
+        b_tex(mut w, 1u32, 4u32, T_ENV)
+        c_pass(mut w, 3u32)
+        c_color(mut w, T_LIVE, sd, 0u32, false)
+        c_color(mut w, T_CUBE_N, 0u32, 0u32, false)
+        c_color(mut w, T_CUBE_V, 0u32, 0u32, false)
+        c_depth(mut w, T_CUBE_Z, 0u32)
+        let none = Movers { run: [Run { form: 0u32, level: 0u32, first: 0u32, count: 0u32, c: vec3(0.0, 0.0, 0.0), r: 0.0 }; 160], n: 0u32 }
+        if sd != 2u32 { draw_solid(mut r, mut w, s, none, cone_of(from, 1.0, 420.0), own, 0.5, 3.0) }
+        full(mut w, P_BACK)
+        c_end(mut w)
+        shrink(mut w, T_LIVE, sd, 6u32)
+    }
+
+    // The world.
+    use_shot(mut r, mut w, mut d, shot)
+    b_tex(mut w, 1u32, 4u32, T_LIVE)
+    c_pass(mut w, 3u32)
+    c_color(mut w, T_HDR, 0u32, 0u32, false)
+    c_color(mut w, T_NRM, 0u32, 0u32, false)
+    c_color(mut w, T_VEL, 0u32, 0u32, false)
+    c_depth(mut w, T_DEPTH, 0u32)
+    let detail = match r.level { 0u32 => 0.6, 1u32 => 0.85, 2u32 => 1.0, _ => 1.4 }
+    draw_solid(mut r, mut w, s, m, cone_of(e, wide, 9000.0), e.p, detail, 0.0)
+    full(mut w, P_BACK)
+    c_end(mut w)
+
+    // Corners, mirrors, air.
+    b_tex(mut w, 1u32, 7u32, T_HDR)
+    b_tex(mut w, 1u32, 8u32, T_NRM)
+    b_tex(mut w, 1u32, 11u32, T_DEPTH)
+    c_onto(mut w, T_LIT, 0u32, 0u32, false)
+    full(mut w, P_RESOLVE)
+    c_end(mut w)
+
+    // What has no body.
+    let mut loose = shot
+    loose.zen = v4(speed, r.mood.cover)
+    use_shot(mut r, mut w, mut d, loose)
+    c_pass(mut w, 1u32)
+    c_color(mut w, T_LIT, 0u32, 0u32, true)
+    c_depth(mut w, T_DEPTH, 2u32)
+    if k.marks > 0u32 { c_pipe(mut w, P_MARK); c_draw(mut w, 6u32, k.marks, 0u32, 0u32) }
+    if k.puffs > 0u32 { c_pipe(mut w, P_PUFF); c_draw(mut w, 6u32, k.puffs, 0u32, 0u32) }
+    if k.rain > 0u32 { c_pipe(mut w, P_RAIN); c_draw(mut w, 6u32, k.rain, 0u32, 0u32) }
+    c_end(mut w)
+
+    // Blend with the past.
+    let mut taa = shot
+    taa.fogc.w = if r.fresh { 1.0 } else { 0.0 }
+    use_shot(mut r, mut w, mut d, taa)
+    let old = T_PAST + r.frame % 2u32
+    let new = T_PAST + (r.frame + 1u32) % 2u32
+    b_tex(mut w, 1u32, 7u32, T_LIT)
+    b_tex(mut w, 1u32, 8u32, old)
+    b_tex(mut w, 1u32, 9u32, T_VEL)
+    c_onto(mut w, new, 0u32, 0u32, false)
+    full(mut w, P_TAA)
+    c_end(mut w)
+
+    // Glow.
+    for i in 0u32..GLOWS {
+        let mut one = blank_shot()
+        let a = if i == 0u32 { r.w } else { r.glow_w[i - 1u32] }
+        let b = if i == 0u32 { r.h } else { r.glow_h[i - 1u32] }
+        one.res = vec4(a.to_f32(), b.to_f32(), 1.0 / a.to_f32(), 1.0 / b.to_f32())
+        one.par.x = if i == 0u32 { 1.0 } else { 0.0 }
+        use_shot(mut r, mut w, mut d, one)
+        b_tex(mut w, 1u32, 7u32, if i == 0u32 { new } else { T_GLOW + i - 1u32 })
+        c_onto(mut w, T_GLOW + i, 0u32, 0u32, false)
+        full(mut w, P_DOWN)
+        c_end(mut w)
+    }
+    for j in 0u32..GLOWS - 1u32 {
+        let i = GLOWS - 1u32 - j
+        let mut one = blank_shot()
+        one.res = vec4(r.glow_w[i].to_f32(), r.glow_h[i].to_f32(), 1.0 / r.glow_w[i].to_f32(), 1.0 / r.glow_h[i].to_f32())
+        one.par.x = 0.85
+        use_shot(mut r, mut w, mut d, one)
+        b_tex(mut w, 1u32, 7u32, T_GLOW + i)
+        c_onto(mut w, T_GLOW + i - 1u32, 0u32, 0u32, true)
+        full(mut w, P_UP)
+        c_end(mut w)
+    }
+
+    // Film.
+    let mut last = shot
+    last.zen = v4(r.mood.cool, 0.0)
+    last.hor = v4(r.mood.warm, 0.0)
+    last.sunc.w = r.mood.glow
+    last.fogs.w = r.vignette
+    last.wet.w = r.blur
+    last.par.x = 1.0
+    last.par.y = r.fade
+    use_shot(mut r, mut w, mut d, last)
+    b_tex(mut w, 1u32, 7u32, new)
+    b_tex(mut w, 1u32, 8u32, T_GLOW)
+    b_tex(mut w, 1u32, 9u32, T_VEL)
+    c_onto(mut w, 0u32, 0u32, 0u32, false)
+    full(mut w, P_FINAL)
+    c_end(mut w)
+    r.was = plain
+    r.was_p = e.p
+    r.fresh = false
+    r.frame += 1u32
+}
+/// The display on top (or alone, on black).
+@no_alloc
+pub fn draw_shapes(mut r: Render, mut w: [u32], mut d: [u32], n: u32, alone: bool) {
+    let mut one = blank_shot()
+    one.res = vec4(r.cw.to_f32(), r.ch.to_f32(), 1.0 / r.cw.to_f32(), 1.0 / r.ch.to_f32())
+    use_shot(mut r, mut w, mut d, one)
+    b_tex(mut w, 1u32, 2u32, T_FONT)
+    b_samp(mut w, 2u32, 1u32, 1u32)
+    b_buf(mut w, 3u32, 6u32, B_SHAPE, 0u32)
+    c_onto(mut w, 0u32, 0u32, 0u32, !alone)
+    if n > 0u32 { c_pipe(mut w, P_SHAPE); c_draw(mut w, 6u32, n, 0u32, 0u32) }
+    c_end(mut w)
+}
+/// What the graphics chip should be told about one placed thing.
+@no_alloc
+pub fn put_inst(mut d: [u32], at: u32, p: vec3, a: Axes, k: f32, p1: vec3, a1: Axes, c0: vec4, c1: vec4, c2: vec4) {
+    dyn4(mut d, at, vec4(a.r.x * k, a.u.x * k, a.f.x * k, p.x))
+    dyn4(mut d, at + 4u32, vec4(a.r.y * k, a.u.y * k, a.f.y * k, p.y))
+    dyn4(mut d, at + 8u32, vec4(a.r.z * k, a.u.z * k, a.f.z * k, p.z))
+    dyn4(mut d, at + 12u32, vec4(a1.r.x * k, a1.u.x * k, a1.f.x * k, p1.x))
+    dyn4(mut d, at + 16u32, vec4(a1.r.y * k, a1.u.y * k, a1.f.y * k, p1.y))
+    dyn4(mut d, at + 20u32, vec4(a1.r.z * k, a1.u.z * k, a1.f.z * k, p1.z))
+    dyn4(mut d, at + 24u32, c0)
+    dyn4(mut d, at + 28u32, c1)
+    dyn4(mut d, at + 32u32, c2)
+}

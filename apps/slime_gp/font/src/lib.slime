@@ -1,0 +1,194 @@
+//! A typeface made of strokes. Each letter is a width and some lines on a
+//! grid eight units high; corners are rounded unless marked with `!`. The
+//! atlas keeps the distance to the nearest edge, so letters stay sharp at any
+//! size, on the display as on a board beside the road.
+use gp_math.{sat, fu, len2}
+
+pub const CELL: u32 = 64u32
+pub const SIDE: u32 = 512u32
+/// Words of the packed atlas, one byte per pixel.
+pub const ATLAS_WORDS: u32 = 65536u32
+const HALF: f32 = 0.62
+const UNIT: f32 = 0.105
+const EDGE: f32 = 0.08
+
+@no_alloc
+fn strokes(g: u32) -> str {
+    match g {
+        0u32 => "604 08 68 60 00 04", 1u32 => "306! 28! 20", 2u32 => "606 08 68 64 04 00! 60", 3u32 => "607 08 68 64 14/14 64 60 00 01",
+        4u32 => "638! 02! 62/45 40", 5u32 => "668 08! 04! 64 60 00 01", 6u32 => "667 68 08 00 60 64 04", 7u32 => "608 68! 20",
+        8u32 => "614 04 08 68 64 14/14 04 00 60 64 14", 9u32 => "601 00 60 68 08 04 64",
+        10u32 => "600 08 68 60/03 63", 11u32 => "604! 54 58 08! 00! 60 64 44", 12u32 => "667 68 08 00 60 61", 13u32 => "600! 08! 68 60 00!",
+        14u32 => "668 08! 00! 60/04 54", 15u32 => "668 08! 00/04 54", 16u32 => "667 68 08 00 60 64! 34", 17u32 => "600 08/60 68/04 64",
+        18u32 => "000 08", 19u32 => "668 60 00 02", 20u32 => "600 08/68 14! 60", 21u32 => "608 00! 60", 22u32 => "800 08! 43! 88! 80",
+        23u32 => "600 08! 60! 68", 24u32 => "604 08 68 60 00 04", 25u32 => "600 08! 68 63 03", 26u32 => "604 08 68 60 00 04/42 60",
+        27u32 => "600 08! 68 64 04/34 60", 28u32 => "667 68 08 04 64 60 00 01", 29u32 => "608 68/38 30", 30u32 => "608 00 60 68",
+        31u32 => "608 30! 68", 32u32 => "808 20! 46! 60! 88", 33u32 => "600 68/08 60", 34u32 => "608 34! 68/34 30", 35u32 => "608 68! 00! 60",
+        36u32 => "000 00", 37u32 => "111 00", 38u32 => "001 01/05 05", 39u32 => "404 44", 40u32 => "404 44/26 22", 41u32 => "500 58",
+        42u32 => "008 03/00 00", 43u32 => "507 08 58 54 24! 23/20 20", 44u32 => "008 06", 45u32 => "600 68/07 07/61 61", 46u32 => "660 04! 08 48 44 00 40 63",
+        47u32 => "602 62/06 66/10 28/40 58", 48u32 => "864 62 42 46 66 62 82 88 08 00 70", 49u32 => "600 60", 50u32 => "228 06 02 20", 51u32 => "208 26 22 00",
+        52u32 => "408 44! 00", 53u32 => "448 04! 40", 54u32 => "403 43/05 45", 55u32 => "114 14", 56u32 => "404 48/00 44", 57u32 => "600! 34! 60 00!/04! 38! 64", 58u32 => "600! 38! 60 00!",
+        _ => ""
+    }
+}
+/// The letter for a character; 63 is a gap.
+@no_alloc
+pub fn letter_of(b: u32) -> u32 {
+    if b >= 48u32 && b <= 57u32 { return b - 48u32 }
+    if b >= 65u32 && b <= 90u32 { return b - 55u32 }
+    if b >= 97u32 && b <= 122u32 { return b - 87u32 }
+    match b {
+        46u32 => 36u32, 44u32 => 37u32, 58u32 => 38u32, 45u32 => 39u32, 43u32 => 40u32, 47u32 => 41u32, 33u32 => 42u32, 63u32 => 43u32,
+        39u32 => 44u32, 37u32 => 45u32, 38u32 => 46u32, 35u32 => 47u32, 64u32 => 48u32, 95u32 => 49u32, 40u32 => 50u32, 41u32 => 51u32,
+        62u32 => 52u32, 60u32 => 53u32, 61u32 => 54u32, 42u32 => 55u32, 94u32 => 57u32, 126u32 => 58u32, _ => 63u32
+    }
+}
+/// Width of a letter with its margins, in letter heights.
+@no_alloc
+pub fn wide(g: u32) -> f32 {
+    if g > 58u32 { return 0.36 }
+    let b = strokes(g).as_bytes()
+    (b[0].to_u32() - 48u32).to_f32() * UNIT + EDGE * 2.0
+}
+/// Letters stand this much closer than their margins.
+pub const TUCK: f32 = 0.045
+@no_alloc
+pub fn text_wide(s: str) -> f32 {
+    let b = s.as_bytes()
+    let mut w = 0.0
+    for i in 0u32..s.len().to_u32() { w += wide(letter_of(b[i].to_u32())) - TUCK }
+    w + TUCK
+}
+
+/// A name for the shaders: letters in the low byte of the head, width above
+/// it in 64ths; then per letter its cell, start and width.
+@no_alloc
+pub fn write_name(mut words: [u32], k: u32, s: str) {
+    let b = s.as_bytes()
+    let n = min(s.len().to_u32(), 23u32)
+    let mut x = 0.0
+    for i in 0u32..n {
+        let g = letter_of(b[i].to_u32())
+        let w = wide(g)
+        words[k * 24u32 + 1u32 + i] = g | (fu(x * 64.0) << 8u32) | (fu(w * 64.0) << 20u32)
+        x += w - TUCK
+    }
+    words[k * 24u32] = n | (fu((x + TUCK) * 64.0) << 8u32)
+}
+/// The same for a number.
+@no_alloc
+pub fn write_number(mut words: [u32], k: u32, v: u32) {
+    let mut x = 0.0
+    let n = if v > 9u32 { 2u32 } else { 1u32 }
+    for i in 0u32..n {
+        let g = if n == 2u32 && i == 0u32 { v / 10u32 % 10u32 } else { v % 10u32 }
+        let w = wide(g)
+        words[k * 24u32 + 1u32 + i] = g | (fu(x * 64.0) << 8u32) | (fu(w * 64.0) << 20u32)
+        x += w - TUCK
+    }
+    words[k * 24u32] = n | (fu((x + TUCK) * 64.0) << 8u32)
+}
+
+@no_alloc
+fn reach(px: f32, py: f32, a: vec2, b: vec2) -> f32 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let t = sat(((px - a.x) * dx + (py - a.y) * dy) / max(dx * dx + dy * dy, 0.000001))
+    len2(px - a.x - dx * t, py - a.y - dy * t)
+}
+/// Break a letter's strokes into short straight pieces.
+@no_alloc
+fn pieces(g: u32, mut seg: [vec4]) -> u32 {
+    let s = strokes(g)
+    let b = s.as_bytes()
+    let n = s.len().to_u32()
+    let mut count = 0u32
+    let mut i = 1u32
+    while i < n {
+        // One stroke up to `/`.
+        let mut pts = [vec3(0.0, 0.0, 0.0); 16]
+        let mut m = 0u32
+        while i < n && b[i].to_u32() != 47u32 {
+            if b[i].to_u32() == 32u32 { i += 1u32; continue }
+            let mut p = vec3((b[i].to_u32() - 48u32).to_f32(), (b[i + 1u32].to_u32() - 48u32).to_f32(), 0.0)
+            i += 2u32
+            if i < n && b[i].to_u32() == 33u32 { p.z = 1.0; i += 1u32 }
+            pts[m] = p
+            m += 1u32
+        }
+        i += 1u32
+        let mut from = pts[0].xy
+        for j in 1u32..m {
+            let q = pts[j].xy
+            if j + 1u32 < m && pts[j].z < 0.5 {
+                let a = pts[j - 1u32].xy - q
+                let c = pts[j + 1u32].xy - q
+                let la = len2(a.x, a.y)
+                let lc = len2(c.x, c.y)
+                let r = min(1.9, min(la, lc) * (if j == 1u32 || j + 2u32 == m { 0.99 } else { 0.5 }))
+                let s0 = q + a * (r / la)
+                let s1 = q + c * (r / lc)
+                seg[count] = vec4(from.x, from.y, s0.x, s0.y)
+                count += 1u32
+                let mut was = s0
+                for k in 1u32..6u32 {
+                    let t = k.to_f32() / 5.0
+                    // Between a circle and a square: a superellipse corner.
+                    let w = 0.74
+                    let d = (1.0 - t) * (1.0 - t) + 2.0 * w * t * (1.0 - t) + t * t
+                    let e = (s0 * ((1.0 - t) * (1.0 - t)) + q * (2.0 * w * t * (1.0 - t)) + s1 * (t * t)) * (1.0 / d)
+                    seg[count] = vec4(was.x, was.y, e.x, e.y)
+                    count += 1u32
+                    was = e
+                }
+                from = s1
+            } else {
+                seg[count] = vec4(from.x, from.y, q.x, q.y)
+                count += 1u32
+                from = q
+            }
+        }
+    }
+    count
+}
+/// Draw all letters into `out`, four pixels to a word. `row` picks one of the
+/// eight rows of cells, so that the work can be spread over frames.
+@no_alloc
+pub fn draw_row(mut out: [u32], row: u32) {
+    for c in 0u32..8u32 {
+        let g = row * 8u32 + c
+        let mut seg = [vec4(0.0, 0.0, 0.0, 0.0); 96]
+        let n = if g < 59u32 { pieces(g, mut seg) } else { 0u32 }
+        for y in 0u32..CELL {
+            let ey = 1.0 - ((y.to_f32() + 0.5) / 64.0 - 0.125) / 0.75
+            let py = (ey - EDGE) / UNIT
+            for x in 0u32..CELL {
+                let ex = ((x.to_f32() + 0.5) / 64.0 - 0.125) / 0.75
+                let px = (ex - EDGE) / UNIT
+                let mut d = 9.0
+                for k in 0u32..n { d = min(d, reach(px, py, seg[k].xy, seg[k].zw)) }
+                let v = sat(0.5 + (HALF - d) * UNIT * 3.0)
+                let at = (row * CELL + y) * SIDE + c * CELL + x
+                let sh = (at % 4u32) * 8u32
+                out[at / 4u32] = (out[at / 4u32] & (0xffffffffu32 ^ (255u32 << sh))) | (fu(v * 255.0) << sh)
+            }
+        }
+    }
+}
+
+test "names are laid out one letter after the other" {
+    let mut w = [0u32; 48]
+    write_name(mut w, 1u32, "S1")
+    assert w[24] & 255u32 == 2u32
+    assert w[25] & 255u32 == 28u32 && w[26] & 255u32 == 1u32
+    assert (w[26] >> 8u32) & 4095u32 > 40u32
+}
+test "every letter fits its cell" {
+    let mut a = [0u32; 65536]
+    for r in 0u32..8u32 { draw_row(mut a, r) }
+    // Cell borders stay empty.
+    for k in 0u32..512u32 {
+        let at = (k / 64u32 * 64u32) * 512u32 + k
+        assert (a[at / 4u32] >> ((at % 4u32) * 8u32)) & 255u32 < 40u32
+    }
+}
