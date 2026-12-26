@@ -106,6 +106,15 @@ runtime_api! {
     ShadowSetBlock => shadow_set_block(ptr, I32) -> I32,
     ShadowCheckAccess => shadow_check_access(ptr, ptr, I32, I32, I32, I32, I32, I32) -> I32,
     ShadowMarkSlot => shadow_mark_slot(ptr, ptr, I32, I32) -> I32,
+    MarkTainted => mark_tainted(ptr) -> I32,
+    SharedNew => shared_new(ptr, ptr, I32, I32, ptr) -> I32,
+    SharedClone => shared_clone(ptr, I64, ptr) -> I32,
+    SharedGet => shared_get(ptr, I64, ptr, I32) -> I32,
+    SharedRc => shared_rc(ptr, I64, ptr) -> I32,
+    SharedDropTake => shared_drop_take(ptr, I64, ptr, I32, ptr) -> I32,
+    FatAlloc => fat_alloc(ptr, ptr, I32, I32, ptr) -> I32,
+    FatResolve => fat_resolve(ptr, I64, I32, ptr) -> I32,
+    FatFree => fat_free(ptr, I64, I32) -> I32,
 }
 
 /// Imported runtime helper function IDs owned by a single JIT module.
@@ -129,7 +138,7 @@ impl RuntimeImports {
         Ok(imports)
     }
 
-    fn id(&self, jit: &mut JITModule, helper: Helper) -> Result<ClFuncId, String> {
+    pub(super) fn id(&self, jit: &mut JITModule, helper: Helper) -> Result<ClFuncId, String> {
         let cell = &self.ids[helper as usize];
         if let Some(id) = cell.get() {
             return Ok(*id);

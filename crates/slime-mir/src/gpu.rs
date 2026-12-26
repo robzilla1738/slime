@@ -56,6 +56,12 @@ fn is_gpu_legal_type(
             Ok(())
         }
         Type::Struct(sid) => {
+            if module.shared_structs.contains_key(sid) {
+                return Err(format!("Shared<T> struct {:?} is not legal inside @gpu code", sid));
+            }
+            if module.fat_ptr_structs.contains_key(sid) {
+                return Err(format!("dyn/closure fat-pointer struct {:?} is not legal inside @gpu code", sid));
+            }
             if !visiting.insert(*sid) {
                 return Err(format!("recursive struct {:?} is illegal in @gpu code", sid));
             }

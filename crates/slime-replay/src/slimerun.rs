@@ -62,6 +62,25 @@ impl ReplayFidelity {
     }
 }
 
+/// Compute `.slimerun` replay fidelity from executed MIR functions (`@fast_math` -> `LocalFastMath`)
+/// and foreign `MutPtr` taint (`BoundaryTainted` takes precedence).
+pub fn fidelity_for_functions(
+    module: &slime_mir::Module,
+    touched_funcs: &[slime_mir::FuncId],
+    boundary_tainted: bool,
+) -> ReplayFidelity {
+    if boundary_tainted {
+        return ReplayFidelity::BoundaryTainted;
+    }
+    if touched_funcs
+        .iter()
+        .any(|fid| module.functions.get(fid.index()).is_some_and(|f| f.is_fast_math))
+    {
+        return ReplayFidelity::LocalFastMath;
+    }
+    ReplayFidelity::Exact
+}
+
 /// Event kind stored inside `.slimerun` task ring streams.
 #[repr(u16)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -170,6 +189,19 @@ pub struct SlimerunHeader {
     pub ring_tasks: u32,
     pub ring_bytes_per_task: u32,
     pub portable: bool,
+}
+
+impl SlimerunHeader {
+    /// Update `fidelity` and `portable` based on touched MIR functions and foreign `MutPtr` taint.
+    pub fn apply_fidelity_from_module(
+        &mut self,
+        module: &slime_mir::Module,
+        touched_funcs: &[slime_mir::FuncId],
+        boundary_tainted: bool,
+    ) {
+        self.fidelity = fidelity_for_functions(module, touched_funcs, boundary_tainted);
+        self.portable = self.fidelity == ReplayFidelity::Exact;
+    }
 }
 
 impl Default for SlimerunHeader {

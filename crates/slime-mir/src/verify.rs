@@ -230,6 +230,67 @@ pub fn verify_module_reusing(
         }
     }
 
+    // 5b. Validate T10 Shared<T>, fat-pointer structs, vtables, and T13b extern "c" declarations.
+    for (&sid, inner_ty) in &module.shared_structs {
+        match module.structs.get(sid.index()) {
+            Some(s) if s.fields.len() == 1 && s.fields[0].ty == Type::U64 && !s.is_copy => {}
+            _ => diags.push(MirDiagnostic::error(
+                "E_BAD_SHARED",
+                format!("Shared<T> struct {:?} (inner {:?}) must be non-copy with single `u64` carrier field", sid, inner_ty),
+                crate::span::Span::synthetic(),
+            )),
+        }
+    }
+    for &sid in module.fat_ptr_structs.keys() {
+        match module.structs.get(sid.index()) {
+            Some(s)
+                if s.fields.len() == 2
+                    && s.fields[0].ty == Type::U64
+                    && s.fields[1].ty == Type::U64 => {}
+            _ => diags.push(MirDiagnostic::error(
+                "E_BAD_FAT_PTR",
+                format!("fat-pointer struct {:?} must have exactly two `u64` fields `(data, vtable)`", sid),
+                crate::span::Span::synthetic(),
+            )),
+        }
+    }
+    for (vidx, vt) in module.vtables.iter().enumerate() {
+        if vt.id.index() != vidx {
+            diags.push(MirDiagnostic::error(
+                "E_BAD_VTABLE",
+                format!("vtable {:?} at index {vidx} has mismatched id", vt.id),
+                crate::span::Span::synthetic(),
+            ));
+        }
+        if let Some(df) = vt.drop_fn {
+            if module.functions.get(df.index()).is_none() {
+                diags.push(MirDiagnostic::error(
+                    "E_BAD_VTABLE",
+                    format!("vtable {:?} drop_fn {:?} does not exist", vt.id, df),
+                    crate::span::Span::synthetic(),
+                ));
+            }
+        }
+        for &mf in &vt.methods {
+            if module.functions.get(mf.index()).is_none() {
+                diags.push(MirDiagnostic::error(
+                    "E_BAD_VTABLE",
+                    format!("vtable {:?} method {:?} does not exist", vt.id, mf),
+                    crate::span::Span::synthetic(),
+                ));
+            }
+        }
+    }
+    for (eidx, ext) in module.extern_fns.iter().enumerate() {
+        if ext.id.index() != eidx || ext.symbol.is_empty() || ext.param_is_mut_ptr.len() != ext.params.len() {
+            diags.push(MirDiagnostic::error(
+                "E_BAD_EXTERN_FN",
+                format!("invalid extern \"c\" declaration `{}` (id {:?}, index {eidx})", ext.symbol, ext.id),
+                crate::span::Span::synthetic(),
+            ));
+        }
+    }
+
     // 6. Verify every function.
     for (idx, func) in module.functions.iter().enumerate() {
         if func.id.index() != idx {
@@ -705,6 +766,58 @@ fn verify_function(module: &Module, func: &Function, diags: &mut Vec<MirDiagnost
                 format!("local `{}` has id {:?}, expected {}", l.name, l.id, i),
                 l.span,
             ));
+        }
+    }
+
+    if let Some(eid) = func.extern_c {
+        if module.extern_fns.get(eid.index()).is_none() {
+            diags.push(err(
+                "E_BAD_EXTERN_FN",
+                format!("function `{}` references missing extern \"c\" id {:?}", func.name, eid),
+                func.span,
+            ));
+        }
+        return;
+    }
+    if let Some(intr) = &func.intrinsic {
+        match intr {
+            crate::ir::MirIntrinsic::SharedNew { shared_struct, .. }
+            | crate::ir::MirIntrinsic::SharedClone { shared_struct }
+            | crate::ir::MirIntrinsic::SharedGet { shared_struct, .. }
+            | crate::ir::MirIntrinsic::SharedRefCount { shared_struct }
+            | crate::ir::MirIntrinsic::SharedDrop { shared_struct, .. } => {
+                if !module.shared_structs.contains_key(shared_struct) {
+                    diags.push(err(
+                        "E_BAD_SHARED",
+                        format!("intrinsic in `{}` references unregistered shared struct {:?}", func.name, shared_struct),
+                        func.span,
+                    ));
+                }
+            }
+            crate::ir::MirIntrinsic::FatPtrMake { fat_struct, vtable, .. } => {
+                if !module.fat_ptr_structs.contains_key(fat_struct)
+                    || module.vtables.get(vtable.index()).is_none()
+                {
+                    diags.push(err(
+                        "E_BAD_FAT_PTR",
+                        format!("intrinsic in `{}` references invalid fat struct {:?} or vtable {:?}", func.name, fat_struct, vtable),
+                        func.span,
+                    ));
+                }
+            }
+            crate::ir::MirIntrinsic::FatPtrCall { fat_struct, .. }
+            | crate::ir::MirIntrinsic::FatPtrDrop { fat_struct } => {
+                if !module.fat_ptr_structs.contains_key(fat_struct) {
+                    diags.push(err(
+                        "E_BAD_FAT_PTR",
+                        format!("intrinsic in `{}` references unregistered fat struct {:?}", func.name, fat_struct),
+                        func.span,
+                    ));
+                }
+            }
+        }
+        if func.blocks.is_empty() {
+            return;
         }
     }
 

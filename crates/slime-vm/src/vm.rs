@@ -1,12 +1,16 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use slime_mir::{
     format_trap_detail, format_trap_report, pack_pair_u32, AggregateKind, BinOp, BlockId,
-    CastKind, ConstValue, FuncId, GlobalId, Module, Operand, Place, Projection, Rvalue, Span,
-    Statement, Terminator, TrapCode, TrapFrame, TrapOperandKind, Type, UnOp,
+    CastKind, ConstValue, ExternFnId, FuncId, GlobalId, MirIntrinsic, Module, Operand, Place,
+    Projection, Rvalue, Span, Statement, Terminator, TrapCode, TrapFrame, TrapOperandKind, Type,
+    UnOp, VtableId,
 };
 
 use crate::caps::{CapabilityProvider, NullCapabilities};
+use crate::ffi::ExternCRegistry;
 use crate::trace::{BranchEdgeEvent, WriteEvent, WriteTraceHook};
 use crate::value::{ColumnsInstance, HandleValue, RefStep, RefTarget, TableInstance, Value};
 
@@ -90,6 +94,13 @@ pub struct Vm<'m> {
     next_temp_id: u64,
     heap_cells: HashMap<u64, Value>,
     next_heap_id: u64,
+    shared_cells: HashMap<u64, (Arc<AtomicU64>, Value)>,
+    next_shared_id: u64,
+    borrowed_fat_refs: HashMap<u64, RefTarget>,
+    next_fat_ref_id: u64,
+    fat_cell_vtables: HashMap<u64, VtableId>,
+    extern_c: ExternCRegistry,
+    extern_c_tainted: bool,
     edge_trace: Option<Vec<BranchEdgeEvent>>,
     last_trap: Option<VmTrapDetail>,
     stdout: String,
@@ -123,6 +134,13 @@ impl<'m> Vm<'m> {
             next_temp_id: 1,
             heap_cells: HashMap::new(),
             next_heap_id: 1,
+            shared_cells: HashMap::new(),
+            next_shared_id: 1,
+            borrowed_fat_refs: HashMap::new(),
+            next_fat_ref_id: 1,
+            fat_cell_vtables: HashMap::new(),
+            extern_c: ExternCRegistry::new(),
+            extern_c_tainted: false,
             edge_trace: None,
             last_trap: None,
             stdout: String::new(),
@@ -132,6 +150,425 @@ impl<'m> Vm<'m> {
     /// Structured metadata for the most recent trap recorded by this VM instance.
     pub fn last_trap(&self) -> Option<&VmTrapDetail> {
         self.last_trap.as_ref()
+    }
+
+    /// Borrow the safe-Rust `extern "c"` dispatch registry for this VM.
+    pub fn extern_c(&self) -> &ExternCRegistry {
+        &self.extern_c
+    }
+
+    /// Mutably borrow the safe-Rust `extern "c"` dispatch registry to register C symbols.
+    pub fn extern_c_mut(&mut self) -> &mut ExternCRegistry {
+        &mut self.extern_c
+    }
+
+    /// True if any executed `extern "c"` call crossed a `MutPtr<T>` (`boundary_tainted`) edge.
+    pub fn is_boundary_tainted(&self) -> bool {
+        self.extern_c_tainted || self.extern_c.is_boundary_tainted()
+    }
+
+    /// Inspect the live strong atomic reference count of a `Shared<T>` handle.
+    pub fn shared_refcount(&self, handle: u64) -> Option<u64> {
+        self.shared_cells
+            .get(&handle)
+            .map(|(rc, _)| rc.load(Ordering::Acquire))
+    }
+
+    fn run_nested_call(
+        &mut self,
+        fid: FuncId,
+        args: Vec<Value>,
+        span: Span,
+        caps: &mut dyn CapabilityProvider,
+        tracer: &mut Option<&mut dyn WriteTraceHook>,
+    ) -> Result<Value, VmError> {
+        let depth = self.frames.len();
+        self.push_frame(fid, args, None, BlockId(0), true, span)?;
+        self.run_until_depth(depth, caps, tracer)
+    }
+
+    fn exec_extern_c_call(
+        &mut self,
+        eid: ExternFnId,
+        args: Vec<Value>,
+    ) -> Result<Value, VmError> {
+        let ext = self
+            .module
+            .extern_fns
+            .get(eid.index())
+            .ok_or_else(|| VmError::Runtime(format!("invalid ExternFnId {:?}", eid)))?;
+        if ext.has_mut_ptr() {
+            self.extern_c_tainted = true;
+        }
+        let sym = ext.symbol.clone();
+        self.extern_c.call(&sym, &args).map_err(VmError::Runtime)
+    }
+
+    fn extract_carrier_u64(val: &Value, label: &str) -> Result<u64, VmError> {
+        match val {
+            Value::Struct { fields, .. } if !fields.is_empty() => match fields[0] {
+                Value::U64(h) => Ok(h),
+                _ => Err(VmError::Runtime(format!("{label} field 0 must be u64"))),
+            },
+            Value::U64(h) => Ok(*h),
+            _ => Err(VmError::Runtime(format!("{label} expected struct/u64 carrier"))),
+        }
+    }
+
+    fn extract_fat_pair(val: &Value) -> Result<(u64, u64), VmError> {
+        match val {
+            Value::Struct { fields, .. } if fields.len() == 2 => match (&fields[0], &fields[1]) {
+                (Value::U64(data), Value::U64(vt)) => Ok((*data, *vt)),
+                _ => Err(VmError::Runtime("fat pointer fields must be (u64, u64)".into())),
+            },
+            _ => Err(VmError::Runtime("expected fat-pointer struct (data, vtable)".into())),
+        }
+    }
+
+    fn drop_fat_object(
+        &mut self,
+        data_id: u64,
+        vt_id: u64,
+        owned: bool,
+        span: Span,
+        caps: &mut dyn CapabilityProvider,
+        tracer: &mut Option<&mut dyn WriteTraceHook>,
+    ) -> Result<(), VmError> {
+        if !owned {
+            self.borrowed_fat_refs.remove(&data_id);
+            return Ok(());
+        }
+        let Some(val) = self.heap_cells.remove(&data_id) else {
+            return Err(self.record_trap(
+                TrapCode::StaleHandle,
+                TrapOperandKind::None,
+                data_id,
+                vt_id,
+                "double-drop or invalid owned fat pointer",
+                span,
+            ));
+        };
+        let vt = self
+            .fat_cell_vtables
+            .remove(&data_id)
+            .unwrap_or(VtableId(vt_id as u32));
+        if let Some(drop_fn) = self.module.vtables.get(vt.index()).and_then(|v| v.drop_fn) {
+            if matches!(
+                self.module.functions[drop_fn.index()].locals.first().map(|l| &l.ty),
+                Some(Type::Ref { .. })
+            ) {
+                self.heap_cells.insert(data_id, val);
+                let _ = self.run_nested_call(
+                    drop_fn,
+                    vec![Value::Ref(RefTarget::Heap {
+                        alloc_id: data_id,
+                        steps: Vec::new(),
+                    })],
+                    span,
+                    caps,
+                    tracer,
+                )?;
+                let _ = self.heap_cells.remove(&data_id);
+            } else {
+                let _ = self.run_nested_call(drop_fn, vec![val], span, caps, tracer)?;
+            }
+        }
+        self.free_count += 1;
+        self.drop_count += 1;
+        Ok(())
+    }
+
+    fn exec_mir_intrinsic(
+        &mut self,
+        intr: MirIntrinsic,
+        mut args: Vec<Value>,
+        span: Span,
+        caps: &mut dyn CapabilityProvider,
+        tracer: &mut Option<&mut dyn WriteTraceHook>,
+    ) -> Result<Value, VmError> {
+        match intr {
+            MirIntrinsic::SharedNew { shared_struct, .. } => {
+                let val = args
+                    .pop()
+                    .ok_or_else(|| VmError::Runtime("SharedNew expects 1 argument".into()))?;
+                let id = self.next_shared_id;
+                self.next_shared_id += 1;
+                self.alloc_count += 1;
+                self.shared_cells
+                    .insert(id, (Arc::new(AtomicU64::new(1)), val));
+                Ok(Value::Struct {
+                    id: shared_struct,
+                    fields: vec![Value::U64(id)],
+                })
+            }
+            MirIntrinsic::SharedClone { shared_struct } => {
+                let h = Self::extract_carrier_u64(
+                    args.first()
+                        .ok_or_else(|| VmError::Runtime("SharedClone expects 1 argument".into()))?,
+                    "Shared",
+                )?;
+                let Some((rc, _)) = self.shared_cells.get(&h) else {
+                    return Err(self.record_trap(
+                        TrapCode::StaleHandle,
+                        TrapOperandKind::None,
+                        h,
+                        0,
+                        "Shared<T> clone on dropped handle",
+                        span,
+                    ));
+                };
+                rc.fetch_add(1, Ordering::Relaxed);
+                Ok(Value::Struct {
+                    id: shared_struct,
+                    fields: vec![Value::U64(h)],
+                })
+            }
+            MirIntrinsic::SharedGet { .. } => {
+                let h = Self::extract_carrier_u64(
+                    args.first()
+                        .ok_or_else(|| VmError::Runtime("SharedGet expects 1 argument".into()))?,
+                    "Shared",
+                )?;
+                let Some((_, val)) = self.shared_cells.get(&h) else {
+                    return Err(self.record_trap(
+                        TrapCode::StaleHandle,
+                        TrapOperandKind::None,
+                        h,
+                        0,
+                        "Shared<T> deref on dropped handle",
+                        span,
+                    ));
+                };
+                Ok(val.clone())
+            }
+            MirIntrinsic::SharedRefCount { .. } => {
+                let h = Self::extract_carrier_u64(
+                    args.first().ok_or_else(|| {
+                        VmError::Runtime("SharedRefCount expects 1 argument".into())
+                    })?,
+                    "Shared",
+                )?;
+                let rc = self
+                    .shared_cells
+                    .get(&h)
+                    .map_or(0, |(c, _)| c.load(Ordering::Acquire));
+                Ok(Value::U64(rc))
+            }
+            MirIntrinsic::SharedDrop { drop_fn, .. } => {
+                let h = Self::extract_carrier_u64(
+                    args.first()
+                        .ok_or_else(|| VmError::Runtime("SharedDrop expects 1 argument".into()))?,
+                    "Shared",
+                )?;
+                let Some((rc, _)) = self.shared_cells.get(&h) else {
+                    return Err(self.record_trap(
+                        TrapCode::StaleHandle,
+                        TrapOperandKind::None,
+                        h,
+                        0,
+                        "Shared<T> double-drop",
+                        span,
+                    ));
+                };
+                if rc.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    let (_, val) = self.shared_cells.remove(&h).ok_or_else(|| {
+                        VmError::Runtime("Shared<T> slot vanished during drop".into())
+                    })?;
+                    if let Some(df) = drop_fn {
+                        if matches!(
+                            self.module.functions[df.index()]
+                                .locals
+                                .first()
+                                .map(|l| &l.ty),
+                            Some(Type::Ref { .. })
+                        ) {
+                            let hid = self.next_heap_id;
+                            self.next_heap_id += 1;
+                            self.heap_cells.insert(hid, val);
+                            let res = self.run_nested_call(
+                                df,
+                                vec![Value::Ref(RefTarget::Heap {
+                                    alloc_id: hid,
+                                    steps: Vec::new(),
+                                })],
+                                span,
+                                caps,
+                                tracer,
+                            );
+                            let _ = self.heap_cells.remove(&hid);
+                            let _ = res?;
+                        } else {
+                            let _ = self.run_nested_call(df, vec![val], span, caps, tracer)?;
+                        }
+                    }
+                    self.free_count += 1;
+                    self.drop_count += 1;
+                }
+                Ok(Value::Unit)
+            }
+            MirIntrinsic::FatPtrMake {
+                fat_struct,
+                vtable,
+                owned,
+                ..
+            } => {
+                let val = args
+                    .pop()
+                    .ok_or_else(|| VmError::Runtime("FatPtrMake expects 1 argument".into()))?;
+                let data_id = if owned {
+                    let hid = self.next_heap_id;
+                    self.next_heap_id += 1;
+                    self.alloc_count += 1;
+                    self.heap_cells.insert(hid, val);
+                    self.fat_cell_vtables.insert(hid, vtable);
+                    hid
+                } else {
+                    let target = match val {
+                        Value::Ref(rt) => rt,
+                        _ => {
+                            return Err(VmError::Runtime(
+                                "borrowed dyn FatPtrMake expects a Ref operand".into(),
+                            ));
+                        }
+                    };
+                    let rid = self.next_fat_ref_id;
+                    self.next_fat_ref_id += 1;
+                    self.borrowed_fat_refs.insert(rid, target);
+                    rid
+                };
+                Ok(Value::Struct {
+                    id: fat_struct,
+                    fields: vec![Value::U64(data_id), Value::U64(vtable.0 as u64)],
+                })
+            }
+            MirIntrinsic::FatPtrCall {
+                fat_struct,
+                method_index,
+                consumes,
+            } => {
+                if args.is_empty() {
+                    return Err(VmError::Runtime("FatPtrCall expects fat pointer arg 0".into()));
+                }
+                let fat = args.remove(0);
+                let (data_id, vt_id) = Self::extract_fat_pair(&fat)?;
+                let owned = self
+                    .module
+                    .fat_ptr_structs
+                    .get(&fat_struct)
+                    .is_some_and(|d| d.owned);
+                let vt = self
+                    .module
+                    .vtables
+                    .get(vt_id as usize)
+                    .ok_or_else(|| VmError::Runtime(format!("invalid vtable id {vt_id}")))?;
+                let target_fid = *vt
+                    .methods
+                    .get(method_index as usize)
+                    .ok_or_else(|| {
+                        VmError::Runtime(format!(
+                            "vtable {vt_id} missing method index {method_index}"
+                        ))
+                    })?;
+                let wants_ref = matches!(
+                    self.module.functions[target_fid.index()]
+                        .locals
+                        .first()
+                        .map(|l| &l.ty),
+                    Some(Type::Ref { .. })
+                );
+                let recv = if owned {
+                    if let Some(&actual_vt) = self.fat_cell_vtables.get(&data_id) {
+                        if actual_vt.0 as u64 != vt_id {
+                            return Err(self.record_trap(
+                                TrapCode::InvalidEnumTag,
+                                TrapOperandKind::None,
+                                data_id,
+                                vt_id,
+                                "FatPtrCall vtable mismatch on owned object",
+                                span,
+                            ));
+                        }
+                    } else {
+                        return Err(self.record_trap(
+                            TrapCode::StaleHandle,
+                            TrapOperandKind::None,
+                            data_id,
+                            vt_id,
+                            "FatPtrCall on dropped owned object",
+                            span,
+                        ));
+                    }
+                    if wants_ref {
+                        if !self.heap_cells.contains_key(&data_id) {
+                            return Err(self.record_trap(
+                                TrapCode::StaleHandle,
+                                TrapOperandKind::None,
+                                data_id,
+                                vt_id,
+                                "FatPtrCall on dropped owned object",
+                                span,
+                            ));
+                        }
+                        Value::Ref(RefTarget::Heap {
+                            alloc_id: data_id,
+                            steps: Vec::new(),
+                        })
+                    } else {
+                        self.heap_cells.get(&data_id).cloned().ok_or_else(|| {
+                            self.record_trap(
+                                TrapCode::StaleHandle,
+                                TrapOperandKind::None,
+                                data_id,
+                                vt_id,
+                                "FatPtrCall on dropped owned object",
+                                span,
+                            )
+                        })?
+                    }
+                } else {
+                    let rt = self
+                        .borrowed_fat_refs
+                        .get(&data_id)
+                        .cloned()
+                        .ok_or_else(|| {
+                            self.record_trap(
+                                TrapCode::StaleHandle,
+                                TrapOperandKind::None,
+                                data_id,
+                                vt_id,
+                                "FatPtrCall on expired borrowed object",
+                                span,
+                            )
+                        })?;
+                    if wants_ref {
+                        Value::Ref(rt)
+                    } else {
+                        self.read_ref_target(&rt, span)?
+                    }
+                };
+                let mut call_args = Vec::with_capacity(args.len() + 1);
+                call_args.push(recv);
+                call_args.extend(args);
+                let ret = self.run_nested_call(target_fid, call_args, span, caps, tracer)?;
+                if consumes {
+                    self.drop_fat_object(data_id, vt_id, owned, span, caps, tracer)?;
+                }
+                Ok(ret)
+            }
+            MirIntrinsic::FatPtrDrop { fat_struct } => {
+                let fat = args
+                    .first()
+                    .ok_or_else(|| VmError::Runtime("FatPtrDrop expects 1 argument".into()))?;
+                let (data_id, vt_id) = Self::extract_fat_pair(fat)?;
+                let owned = self
+                    .module
+                    .fat_ptr_structs
+                    .get(&fat_struct)
+                    .is_some_and(|d| d.owned);
+                self.drop_fat_object(data_id, vt_id, owned, span, caps, tracer)?;
+                Ok(Value::Unit)
+            }
+        }
     }
 
     /// Format the most recent trap identically to `slime-cranelift`, native LLVM
@@ -1053,7 +1490,7 @@ impl<'m> Vm<'m> {
         &mut self,
         frame_idx: usize,
         term: &Terminator,
-        _caps: &mut dyn CapabilityProvider,
+        caps: &mut dyn CapabilityProvider,
         tracer: &mut Option<&mut dyn WriteTraceHook>,
     ) -> Result<Option<Value>, VmError> {
         match term {
@@ -1129,6 +1566,29 @@ impl<'m> Vm<'m> {
                 let mut eval_args = Vec::with_capacity(args.len());
                 for a in args {
                     eval_args.push(self.eval_operand(frame_idx, a, *span)?);
+                }
+                let callee_fn = self
+                    .module
+                    .functions
+                    .get(fid.index())
+                    .ok_or_else(|| VmError::Runtime(format!("invalid FuncId {:?}", fid)))?;
+                if let Some(eid) = callee_fn.extern_c {
+                    let ret = self.exec_extern_c_call(eid, eval_args)?;
+                    if let Some(ref d) = dst {
+                        self.write_place(frame_idx, d, ret, *span, tracer)?;
+                    }
+                    self.frames[frame_idx].block = *next;
+                    self.frames[frame_idx].stmt_idx = 0;
+                    return Ok(None);
+                }
+                if let Some(intr) = callee_fn.intrinsic.clone() {
+                    let ret = self.exec_mir_intrinsic(intr, eval_args, *span, caps, tracer)?;
+                    if let Some(ref d) = dst {
+                        self.write_place(frame_idx, d, ret, *span, tracer)?;
+                    }
+                    self.frames[frame_idx].block = *next;
+                    self.frames[frame_idx].stmt_idx = 0;
+                    return Ok(None);
                 }
                 self.push_frame(fid, eval_args, dst.clone(), *next, false, *span)?;
                 Ok(None)
