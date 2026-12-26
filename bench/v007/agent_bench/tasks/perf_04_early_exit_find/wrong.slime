@@ -1,0 +1,14 @@
+@copy
+pub struct FindOut { pub index: u32, pub found: bool, pub steps: u32 }
+
+@no_alloc
+pub fn find_first_steps(xs: [u32], target: u32) -> FindOut {
+    let mut steps = 0u32
+    for i in 0usize..xs.len() {
+        steps += 1u32
+        if xs[i] == target {
+            return FindOut { index: 0u32, found: true, steps }
+        }
+    }
+    FindOut { index: 0u32, found: false, steps }
+}

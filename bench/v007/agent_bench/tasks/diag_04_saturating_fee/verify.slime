@@ -1,0 +1,5 @@
+test "verify_diag_04" {
+    assert net_payout(1000u64, 250u64) == 750u64
+    assert net_payout(100u64, 250u64) == 0u64
+    assert net_payout(100u64, 100u64) == 0u64
+}

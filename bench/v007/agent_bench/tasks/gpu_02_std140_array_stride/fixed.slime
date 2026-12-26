@@ -1,0 +1,4 @@
+@no_alloc
+pub fn uniform_f32_array_byte_offset(base: u32, index: u32) -> u32 {
+    base + index * 16u32
+}

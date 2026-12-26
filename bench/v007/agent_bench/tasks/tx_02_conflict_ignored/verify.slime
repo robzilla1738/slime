@@ -1,0 +1,6 @@
+test "verify_tx_02" {
+    assert receipt_status(101u32, 3u32, 0u32, 0u32) == 201u32
+    assert receipt_status(101u32, 3u32, 101u32, 3u32) == 200u32
+    assert receipt_status(101u32, 4u32, 101u32, 3u32) == 409u32
+    assert receipt_status(999u32, 3u32, 101u32, 3u32) == 409u32
+}

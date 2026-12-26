@@ -1,0 +1,79 @@
+{
+  "schema_version": 1,
+  "experiment": "slime-v0.0.7-merge1-shop",
+  "starting_commit": "a62835343930b761e8952eb3226b168860e554e2",
+  "host": {
+    "os": "macOS",
+    "kernel": "Darwin 27.2.0 arm64",
+    "cpu": "Apple M5 Max",
+    "logical_cpus": 18,
+    "memory_bytes": 137438953472
+  },
+  "toolchain": {
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+    "slime": "slime 0.0.6",
+    "python": "3.15.3",
+    "sqlite_python": "3.55.0",
+    "node": "v26.15.1",
+    "sqlite_node": "3.55.0",
+    "cc": "Apple clang version 21.0.0 (clang-2100.5.3.3)",
+    "openssl": "OpenSSL 4.1.1 1 Dec 2026"
+  },
+  "seeds": {
+    "slime_shop_sim": 20261225,
+    "w5_public_dev_seeds": [55001, 55002]
+  },
+  "limits": {
+    "sku": 101,
+    "opening_stock": 10,
+    "price_cents": 1500,
+    "max_body_bytes": 4096,
+    "default_timeout_seconds": 3.0,
+    "storage": "sqlite_wal_synchronous_full",
+    "receipt_expiry": "none",
+    "kill_boundaries": [
+      "before_begin",
+      "after_begin",
+      "after_receipt",
+      "before_commit",
+      "after_commit"
+    ],
+    "recovery_stop_boundary": "recovery_before_commit",
+    "concurrent_submissions": 48,
+    "scorecard_min_cold_launches": 100,
+    "scorecard_min_warm_commits": 1000,
+    "scorecard_min_warm_retries": 1000,
+    "scorecard_rss_clients": 32
+  },
+  "byte_fixtures": {
+    "order_A_wire": "{\"id\":1,\"sku\":101,\"qty\":3}",
+    "order_B_wire": "{\"id\":2,\"sku\":101,\"qty\":2}",
+    "order_A_reordered": "{ \"qty\":3, \"id\":1, \"sku\":101 }",
+    "receipt_A_201": "{\"order\":{\"id\":1,\"sku\":101,\"qty\":3},\"amount\":4500,\"balance\":{\"stock\":7,\"reserved\":0,\"ledger\":4500}}",
+    "receipt_B_201": "{\"order\":{\"id\":2,\"sku\":101,\"qty\":2},\"amount\":3000,\"balance\":{\"stock\":5,\"reserved\":0,\"ledger\":7500}}",
+    "status_400": "{\"status\":400}",
+    "status_404": "{\"status\":404}",
+    "status_405": "{\"status\":405}",
+    "status_409": "{\"status\":409}",
+    "status_413": "{\"status\":413}",
+    "status_499": "{\"status\":499}",
+    "status_504": "{\"status\":504}"
+  },
+  "pinned_sha256": {
+    "apps/slime_shop/slime.toml": "6eb75371118f0ec5953bd6fa155212699679ad33deddbfece132a404b0c0d66f",
+    "apps/slime_shop/src/lib.slime": "6c1828d7ab3fabcc7dd62628c4cd0c17a0a42b4321a64b7ae7f97c2d5657627b",
+    "apps/slime_shop/catalog/src/lib.slime": "8345510ef6bac5bfede5f9bf06d932477862450f5955f45ae6d8f8649ae4dd6e",
+    "apps/slime_shop/payments/src/lib.slime": "2b6cc1f58663f8352b55a7009da5ca2653da245a48cf31b4b8b8ef98ed073b85",
+    "apps/slime_shop/host.py": "2097b5e07d9a20983afa7c874938d9d5f56cf946f8d2ba48f46877a924954455",
+    "apps/slime_shop/verify_recovery.py": "555b45ea9588e4c885d27714f5262ca21762b538346447b4c1fa7830f947e483",
+    "apps/slime_shop/verify_retry.py": "2bf4ed77a7c80ecd62bf946e4b9ac7a33e5ad0fac5ea613ddebf54935fc91976",
+    "apps/slime_shop/measure.py": "359ff441f73db9e81069b48daf31f10b12325da350680076c8533a0c88133733",
+    "apps/slime_shop/build.sh": "8ab4f6f201c283c1c9169133795d006dde8ccd36968a7b8c62e3b136e6ef03bd",
+    "apps/slime_shop/results/macos-arm64.json": "7536841192f0bfa4a3b1d52c1f4590701f040ad78e32b98be0dae8a77a4bce78",
+    "bench/v06/diff/shop.case": "91e905a03a65868795865c1807bee5ee04c28253e4bda2835c7768bbcfecec3e",
+    "bench/v06/diff/price.case": "a63040ffaf031c69280179a8cc77a3bb61316f2d17316e9ed5a034ad7b808388",
+    "target/release/slime": "b4e2c2f7bcf2b6f97dac52a52443b76d381d0645a43db0f827988d4a3138fa42",
+    "target/shop/shop.so": "e55ede1162cbe4bf2e9828b69fbc86ae45c4017ad80b9c6ad9aa48a1297f5909"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "id": "diag_03_bounds_last",
+  "category": "diagnostics",
+  "title": "Off-by-one slice bounds read",
+  "prompt": "Fix `sum_slice` so the loop iterates strictly below `xs.len()` without out-of-bounds panic."
+}

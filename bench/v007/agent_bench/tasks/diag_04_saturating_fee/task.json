@@ -1,0 +1,6 @@
+{
+  "id": "diag_04_saturating_fee",
+  "category": "diagnostics",
+  "title": "Unsigned underflow subtracting fee",
+  "prompt": "Return `0u64` from `net_payout(amount, fee)` when `fee >= amount`."
+}

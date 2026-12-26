@@ -1,0 +1,4 @@
+test "verify_perf_06" {
+    assert scale_pow2(3u32, 4u32) == 48u64
+    assert scale_pow2(1u32, 32u32) == 4294967296u64
+}

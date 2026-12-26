@@ -1,0 +1,7 @@
+test "verify_tx_03" {
+    assert check_order(101u32, 3u32, 10u32) == 201u32
+    assert check_order(102u32, 1u32, 10u32) == 409u32
+    assert check_order(999u32, 1u32, 10u32) == 409u32
+    assert check_order(101u32, 0u32, 10u32) == 400u32
+    assert check_order(101u32, 11u32, 10u32) == 409u32
+}

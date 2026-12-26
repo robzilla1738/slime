@@ -1,0 +1,4 @@
+test "verify_own_05" {
+    assert run_tx(4500u64, 0u32) == 4500u64
+    assert run_tx(4500u64, 1u32) == 0u64
+}

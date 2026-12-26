@@ -1,0 +1,5 @@
+test "verify_own_02" {
+    assert settle_permit(1500u64, true) == 1500u64
+    assert settle_permit(1500u64, false) == 0u64
+    assert settle_permit(99u64, true) == 99u64
+}

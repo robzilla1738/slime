@@ -1,0 +1,5 @@
+@no_alloc
+pub fn dispatch_groups(count: u32, workgroup_size: u32) -> u32 {
+    if count == 0u32 { return 0u32 }
+    count / workgroup_size + 1u32
+}

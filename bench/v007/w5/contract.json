@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "workload_id": "W5",
+  "frozen_from_commit": "a62835343930b761e8952eb3226b168860e554e2",
+  "source_contract": "bench/v03/contracts/w5_service.json",
+  "source_contract_revision": "v0.3-contract-3",
+  "limits": {
+    "max_connections": 128,
+    "admitted_jobs": 64,
+    "writers": 1,
+    "max_header_bytes": 4096,
+    "max_body_bytes": 16384,
+    "max_rows": 256,
+    "deadline_ms": 2000,
+    "busy_timeout_ms": 50,
+    "keep_alive_max_requests": 256,
+    "idle_timeout_ms": 2000,
+    "connection_lifetime_s": 30,
+    "storage": "sqlite_wal_synchronous_full",
+    "overload_queue_full_status": 429,
+    "overload_storage_status": 503,
+    "deadline_status": 504,
+    "p99_ms_max": 100,
+    "error_cap": 0
+  },
+  "model": {
+    "source": "apps/order_service/test/model.mjs",
+    "depth": 6,
+    "reachable_states": 16,
+    "edges": 370,
+    "paths": 63343,
+    "values": {
+      "A": 7,
+      "B": 11
+    },
+    "lost_reply_witness": {
+      "retry_A_receipt_cents": "7",
+      "ledger_total_after_B_cents": 18
+    },
+    "split_transaction_fixture": "apps/order_service/test/split-transaction.json"
+  },
+  "benchmark": {
+    "concurrency_ladder": [1, 4, 16, 32],
+    "warmup_seconds": 5,
+    "steady_state_seconds": 30,
+    "min_runs_per_cell": 5,
+    "pilot_warmup_seconds": 2,
+    "pilot_steady_state_seconds": 10,
+    "interleaved_order": "(index + trial) % 2",
+    "public_dev_seeds": [55001, 55002]
+  },
+  "pinned_sha256": {
+    "apps/order_service/test/model.mjs": "fcdd2eafe7603b8c117c259b7695e522649d6f943271b562957fdd4a04a4b091",
+    "apps/order_service/test/split-transaction.json": "034dc17f7294b2e9064c65b82413b1c8e3a5b624186f754db67ca6b370d01a69",
+    "apps/order_service/main.mjs": "2ac1d9bf527f3b4e96bc064a40dff39452d2a141b883c3cae779d406557085dc",
+    "apps/order_service/server.mjs": "ea250d1bce7e160884a501004505d00cf1dee8022c72c1409e8511b0d8f14ac9",
+    "apps/order_service/store.mjs": "b4132d2f49db5c3db2aebf6e9c419ba0302fe70db296b4973e076da1dcb27580",
+    "apps/order_service/test/faults.mjs": "5db0959b40db91b1232b8e5acd819280193cca1e16fff40b50ddca5a8c42fe49",
+    "bench/v03/contracts/w5_service.json": "bff9b425107b65989bc5fa949f59dd1759a23e3d6818ef6e7bf006d518e3dfaa",
+    "target/w5/importer/slime_importer.wasm": "70cd1b7a2a67148372e90e2971fa48dd6991611d5b776227d7f6583951489899",
+    "target/w5/importer/rust_importer.wasm": "2cf4e8711bbc498e1118efd086107ad21791b542a0709853aa51fa7fddc96a75"
+  }
+}

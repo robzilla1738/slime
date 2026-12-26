@@ -1,0 +1,7 @@
+{
+  "id": "own_01_linear_drop",
+  "category": "ownership",
+  "title": "Unconsumed linear checkout token",
+  "prompt": "Consume the `@linear` `Token` in `finish_token` by calling `consume_token(take tok)` and return the consumed id instead of dropping it.",
+  "expected_broken_code": "E_LINEAR_UNCONSUMED"
+}

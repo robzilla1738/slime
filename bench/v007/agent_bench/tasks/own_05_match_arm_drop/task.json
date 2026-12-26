@@ -1,0 +1,7 @@
+{
+  "id": "own_05_match_arm_drop",
+  "category": "ownership",
+  "title": "Linear handle dropped on error match arm",
+  "prompt": "Consume `tx` via `rollback` when `code != 0` inside the match arm instead of dropping it.",
+  "expected_broken_code": "E_LINEAR_UNCONSUMED"
+}

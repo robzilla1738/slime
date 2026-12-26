@@ -1,0 +1,7 @@
+test "verify_gpu_06" {
+    assert clamp_unit(-2.0) == 0.0
+    assert clamp_unit(0.5) == 0.5
+    assert clamp_unit(3.0) == 1.0
+    let nan = 0.0 / 0.0
+    assert clamp_unit(nan) == 0.0
+}

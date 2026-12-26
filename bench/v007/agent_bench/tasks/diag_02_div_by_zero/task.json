@@ -1,0 +1,6 @@
+{
+  "id": "diag_02_div_by_zero",
+  "category": "diagnostics",
+  "title": "Unguarded division by zero in average",
+  "prompt": "Return `0u64` from `safe_avg(total, count)` when `count == 0u64` instead of trapping."
+}

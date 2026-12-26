@@ -1,0 +1,7 @@
+{
+  "id": "own_03_early_return_reply",
+  "category": "ownership",
+  "title": "Early return leaks linear Reply handle",
+  "prompt": "Ensure `reply` is rejected with 400 when `qty == 0` instead of returning early without consuming the `@linear` `Reply`.",
+  "expected_broken_code": "E_LINEAR_UNCONSUMED"
+}

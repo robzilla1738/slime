@@ -1,0 +1,5 @@
+test "verify_tx_01" {
+    assert retry_ledger(101u32, 3u32, 101u32, 3u32, 7500u64, 1500u64) == 7500u64
+    assert retry_ledger(101u32, 3u32, 101u32, 3u32, 4500u64, 1500u64) == 4500u64
+    assert retry_ledger(101u32, 2u32, 0u32, 0u32, 4500u64, 1500u64) == 7500u64
+}

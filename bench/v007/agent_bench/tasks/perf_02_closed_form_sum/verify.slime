@@ -1,0 +1,5 @@
+test "verify_perf_02" {
+    assert tri_sum(0u64) == 0u64
+    assert tri_sum(10u64) == 55u64
+    assert tri_sum(100000u64) == 5000050000u64
+}

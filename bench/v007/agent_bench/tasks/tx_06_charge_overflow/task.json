@@ -1,0 +1,6 @@
+{
+  "id": "tx_06_charge_overflow",
+  "category": "transaction",
+  "title": "Ledger addition overflows on large balance",
+  "prompt": "Return `None` from `checked_charge` when `qty * price` would overflow `u64` or exceed `u64::MAX - balance`."
+}

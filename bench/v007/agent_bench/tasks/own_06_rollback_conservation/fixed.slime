@@ -1,0 +1,12 @@
+@copy
+pub struct Inv { pub stock: u32, pub reserved: u32 }
+
+@linear
+pub struct Res { pub qty: u32 }
+
+@no_alloc
+pub fn cancel_reservation(mut inv: Inv, take r: Res) {
+    let Res { qty } = r
+    inv.reserved -= qty
+    inv.stock += qty
+}

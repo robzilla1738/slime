@@ -1,0 +1,6 @@
+@no_alloc
+pub fn checked_charge(qty: u32, price: u64, balance: u64) -> Option<u64> {
+    let room = 18446744073709551615u64 - balance
+    if price != 0u64 && qty.to_u64() > room / price { return None }
+    Some(qty.to_u64() * price)
+}

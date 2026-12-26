@@ -1,0 +1,5 @@
+test "verify_own_06" {
+    let mut inv = Inv { stock: 7u32, reserved: 3u32 }
+    cancel_reservation(mut inv, take Res { qty: 3u32 })
+    assert inv.stock == 10u32 && inv.reserved == 0u32
+}

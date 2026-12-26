@@ -1,0 +1,7 @@
+@no_alloc
+pub fn sum_pair(a: u32, b: u32) -> u32 {
+    let mut tmp = Vec.new()
+    tmp.push(a)
+    tmp.push(b)
+    tmp[0usize] + tmp[1usize]
+}

@@ -1,0 +1,4 @@
+test "verify_perf_01" {
+    assert sum_pair(12u32, 30u32) == 42u32
+    assert sum_pair(0u32, 9u32) == 9u32
+}

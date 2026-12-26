@@ -1,0 +1,6 @@
+{
+  "id": "gpu_04_tail_guard",
+  "category": "gpu_layout",
+  "title": "Kernel step writes past active particle count in tail workgroup",
+  "prompt": "Add the `gid >= count` guard in `should_execute_lane(gid, count)` so trailing lanes do not touch out-of-range elements."
+}
