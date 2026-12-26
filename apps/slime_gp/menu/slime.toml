@@ -7,6 +7,7 @@ path = "src/lib.slime"
 [dependencies]
 gp_math = { path = "../math" }
 gp_pen = { path = "../pen" }
+gp_font = { path = "../font" }
 gp_track = { path = "../track" }
 gp_race = { path = "../race" }
 gp_teams = { path = "../teams" }

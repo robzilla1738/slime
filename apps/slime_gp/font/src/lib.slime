@@ -8,9 +8,9 @@ pub const CELL: u32 = 64u32
 pub const SIDE: u32 = 512u32
 /// Words of the packed atlas, one byte per pixel.
 pub const ATLAS_WORDS: u32 = 65536u32
-const HALF: f32 = 0.62
-const UNIT: f32 = 0.105
-const EDGE: f32 = 0.08
+pub const HALF: f32 = 0.62
+pub const UNIT: f32 = 0.105
+pub const EDGE: f32 = 0.08
 
 @no_alloc
 fn strokes(g: u32) -> str {
@@ -98,7 +98,7 @@ fn reach(px: f32, py: f32, a: vec2, b: vec2) -> f32 {
 }
 /// Break a letter's strokes into short straight pieces.
 @no_alloc
-fn pieces(g: u32, mut seg: [vec4]) -> u32 {
+pub fn pieces(g: u32, mut seg: [vec4]) -> u32 {
     let s = strokes(g)
     let b = s.as_bytes()
     let n = s.len().to_u32()

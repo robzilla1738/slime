@@ -51,6 +51,8 @@ pub struct Game {
     /// The city that stands, and what should happen once it does.
     city: u32, rain: bool, mode: u32, next_city: u32, next_rain: bool, next_mode: u32, next_screen: u32, going: bool,
     t: f32, on: f32, fade: f32,
+    /// Seconds since the program started.
+    since: f32,
     /// Pictures per second, and what is done about it.
     scale: f32, level: u32, load: f32, calm: f32, drops: u32,
     steer: f32, pads: [bool; 20], hold: u32, hold_x: f32, view: u32, line: bool,
@@ -75,6 +77,7 @@ pub fn stage_start(mut g: Game, seed: u32) {
     g.seed = seed
     g.screen = S_TITLE
     g.t = 0.0
+    g.since = 0.0
     g.scale = 1.0
     g.level = 9u32
     g.city = 9u32
@@ -100,6 +103,20 @@ pub fn stage_load(mut g: Game, saved: [u32]) {
     g.q.robot = k == 3u32 || k == 4u32
     g.next_mode = if k < 5u32 { (k - 1u32) % 2u32 } else { PARADE }
     g.next_screen = if k < 5u32 { S_GRID } else { min(k, 16u32) - 10u32 }
+}
+/// Work out one circuit and keep its outline.
+@no_alloc
+fn chart(mut g: Game, c: u32) {
+    build(mut g.w.t, c)
+    map_of(mut g.maps, g.w.t, c, 0.0)
+}
+/// Lines the page shows until the graphics chip is ready. Returns how many
+/// numbers were written.
+@export("stage_splash")
+@no_alloc
+pub fn stage_splash(mut g: Game, wide: f32, high: f32, mut out: [f32]) -> u32 {
+    for c in 0u32..5u32 { if !g.maps.ready[c] { chart(mut g, c) } }
+    splash(g.maps, wide, high, mut out)
 }
 @export("stage_save")
 @no_alloc
@@ -127,6 +144,7 @@ pub fn stage_frame(mut g: Game, input: [f32], mut clay: Clay, mut index: [u32], 
     let ch = max(fu(input[2] * dpr), 64u32)
     let edge = vec4(input[4], input[5], input[6], input[7])
     g.t += dt
+    g.since += dt
     if g.boot == B_SETUP {
         setup(mut g.r, mut w)
         g.level = if g.o.level < 4u32 { g.o.level } else if input[8] > 0.5 { 1u32 } else { 2u32 }
@@ -157,9 +175,7 @@ pub fn stage_frame(mut g: Game, input: [f32], mut clay: Clay, mut index: [u32], 
         return
     }
     if g.boot == B_MAPS {
-        build(mut g.w.t, g.k)
-        let lap = 0.0
-        map_of(mut g.maps, g.w.t, g.k, lap)
+        if !g.maps.ready[g.k] { chart(mut g, g.k) }
         g.k += 1u32
         if g.k == 5u32 { g.boot = B_PAINT; g.k = 0u32 }
         return
@@ -179,14 +195,14 @@ pub fn stage_frame(mut g: Game, input: [f32], mut clay: Clay, mut index: [u32], 
     if g.boot == B_CITY {
         world_step(mut g.w, mut g.s, mut clay, mut w, mut d, g.next_city)
         if g.w.ready { g.boot = B_SKY; g.k = 0u32; settle(mut g) }
-        loading(mut g.p, mut d, g.maps, g.next_city, g.w.share * 0.96, g.t, g.next_rain, input[8] > 0.5)
+        loading(mut g.p, mut d, g.maps, g.next_city, g.w.share * 0.96, if g.city > 4u32 { g.since } else { g.t }, g.next_rain, input[8] > 0.5, g.city > 4u32)
         present(mut g, mut w, mut d, true)
         return
     }
     if g.boot == B_SKY {
         bake_sky(mut g.r, mut w, mut d, g.k)
         g.k += 1u32
-        loading(mut g.p, mut d, g.maps, g.next_city, 0.96 + 0.04 * g.k.to_f32() / SKY_STEPS.to_f32(), g.t, g.next_rain, input[8] > 0.5)
+        loading(mut g.p, mut d, g.maps, g.next_city, 0.96 + 0.04 * g.k.to_f32() / SKY_STEPS.to_f32(), if g.city > 4u32 { g.since } else { g.t }, g.next_rain, input[8] > 0.5, g.city > 4u32)
         present(mut g, mut w, mut d, true)
         if g.k == SKY_STEPS { g.boot = B_RUN; arrive(mut g) }
         return
@@ -288,6 +304,7 @@ fn go(mut g: Game, city: u32, rain: bool, mode: u32, screen: u32) {
 /// The city stands: put the cars in it.
 @no_alloc
 fn arrive(mut g: Game) {
+    let first = g.city > 4u32
     g.city = g.next_city
     g.rain = g.next_rain
     g.mode = g.next_mode
@@ -307,6 +324,8 @@ fn arrive(mut g: Game) {
     g.fade = 0.0
     g.view = g.o.view
     enter(mut g, g.next_screen)
+    // The word already stands there: the title takes over from the loading screen.
+    if first { g.u.t = min(g.since, 2.9) }
     if g.q.me < CARS { aids(mut g) }
 }
 @no_alloc

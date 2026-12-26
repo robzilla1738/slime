@@ -2,6 +2,7 @@
 //! settings, results. Keys, mouse, fingers and gamepads all work.
 use gp_math.*
 use gp_pen.*
+use gp_font.{letter_of, pieces, wide, TUCK, UNIT, EDGE, HALF}
 use gp_track.{city_name, city_letter, circuit_name, sky_name}
 use gp_race.*
 use gp_teams.*
@@ -723,15 +724,87 @@ pub fn result(mut u: Ui, mut p: Pen, mut d: [u32], r: Race, city: u32, season_: 
     out
 }
 
-/// Shown while a city is being built: its letter is drawn as it grows.
+/// What `world_step` is busy with at this share of the work.
 @no_alloc
-pub fn loading(mut p: Pen, mut d: [u32], m: Maps, city: u32, share: f32, t: f32, rain: bool, touch: bool) {
+fn chore(share: f32) -> str {
+    if share < 0.19 { "SHAPING THE GROUND" } else if share < 0.31 { "LAYING THE ROAD" } else if share < 0.385 { "BUILDING PITS AND STANDS" }
+    else if share < 0.52 { "RAISING THE LANDMARKS" } else if share < 0.65 { "LINING THE STREETS" } else if share < 0.825 { "FILLING IN THE CITY" }
+    else if share < 0.91 { "FINISHING THE GROUND" } else if share < 0.955 { "PLANTING TREES, LIGHTING LAMPS" } else { "PAINTING THE SKY" }
+}
+/// A road at night that runs towards you, under whatever stands above it.
+@no_alloc
+fn night_road(mut p: Pen, mut d: [u32], y: f32, t: f32, a: f32) {
     let pw = p.w
     let ph = p.h
     let x = pw * 0.5
-    p.fill(mut d, -200.0, -200.0, pw + 400.0, ph + 400.0, 0.0, vec4(0.012, 0.026, 0.026, 1.0), vec4(0.004, 0.007, 0.010, 1.0))
-    let h = min(ph * 0.44, 400.0)
-    let y = ph * 0.34
+    let f = ph * 0.9
+    p.fill(mut d, -200.0, y, pw + 400.0, ph - y + 200.0, 0.0, vec4(0.020, 0.034, 0.036, a), vec4(0.005, 0.008, 0.010, a))
+    p.soft(mut d, x - pw * 0.42, y - 70.0, pw * 0.84, 140.0, 70.0, vec3(0.16, 0.42, 0.20), 0.20 * a, 1.0)
+    p.soft(mut d, x - pw * 0.13, y - 26.0, pw * 0.26, 52.0, 26.0, vec3(0.62, 0.98, 0.42), 0.20 * a, 1.0)
+    let far = 170.0
+    let run = t * 46.0
+    for i in 0u32..48u32 {
+        // Closer stripes stand further apart, so that the eye sees them pass.
+        let z = 3.2 + wrap(i.to_f32() / 48.0 - run / 96.0, 1.0) * 96.0
+        let w = z + 1.05
+        let on = a * sat((z - 3.2) * 0.5) * sat((99.0 - z) / 60.0)
+        let ink = if i % 2u32 == 0u32 { vec3(0.86, 0.10, 0.08) } else { vec3(0.82, 0.84, 0.86) }
+        for e in 0u32..2u32 {
+            let s = if e == 0u32 { -1.0 } else { 1.0 }
+            p.line(mut d, x + s * 6.6 * f / z, y + 1.1 * f / z, x + s * 6.6 * f / w, y + 1.1 * f / w, 0.10 * f / z, v4(ink, on * 0.75), v4(ink, on * 0.75), 0.0, 0.0)
+        }
+    }
+    for i in 0u32..14u32 {
+        let z = 5.0 + wrap(i.to_f32() / 14.0 - run / far, 1.0) * far
+        let w = z + 1.6 + z * 0.02
+        let on = a * sat((z - 5.0) * 0.25) * sat((far - z) / 60.0)
+        for e in 0u32..2u32 {
+            let s = if e == 0u32 { -1.0 } else { 1.0 }
+            let gx = x + s * 9.5 * f / z
+            let gy = y - 5.4 * f / z
+            let r = min(0.30 * f / z, 34.0)
+            p.line(mut d, gx, gy, x + s * 9.5 * f / w, y - 5.4 * f / w, r * 0.5, v4(vec3(1.0, 0.86, 0.62), on * 0.85), v4(vec3(1.0, 0.72, 0.40), 0.0), r * 0.6, 1.0)
+            p.soft(mut d, gx - r * 4.0, gy - r * 4.0, r * 8.0, r * 8.0, r * 4.0, vec3(1.0, 0.70, 0.36), on * 0.30, 1.0)
+            // Its light on the road.
+            p.soft(mut d, x + s * 4.4 * f / z - 2.6 * f / z, y + 1.1 * f / z - 0.30 * f / z, 5.2 * f / z, 0.60 * f / z, 0.30 * f / z, vec3(0.60, 0.48, 0.30), on * 0.16, 1.0)
+        }
+    }
+}
+/// How far the work has come: a line that fills, a figure, and what is being done.
+@no_alloc
+fn progress(mut p: Pen, mut d: [u32], x: f32, y: f32, share: f32, t: f32) {
+    let w = min(520.0, p.w - 80.0)
+    let u = sat(share)
+    p.text(mut d, chore(share), x - w * 0.5, y - 30.0, 15.0, WHITE, 0.92, LEFT)
+    p.num(mut d, fu(u * 100.0), 1u32, x + w * 0.5, y - 33.0, 19.0, LIME, 1.0, RIGHT, 0.04, 0.0)
+    p.fill(mut d, x - w * 0.5, y, w, 4.0, 2.0, vec4(0.30, 0.36, 0.36, 0.45), vec4(0.30, 0.36, 0.36, 0.45))
+    p.fill(mut d, x - w * 0.5, y, max(w * u, 4.0), 4.0, 2.0, v4(LIME, 1.0), v4(LIME, 1.0))
+    let q = x - w * 0.5 + w * u
+    p.soft(mut d, q - 22.0, y - 20.0, 44.0, 44.0, 22.0, LIME, 0.55 + 0.25 * (t * 8.0).sin(), 1.0)
+    p.dot(mut d, q, y + 2.0, 4.5, WHITE, 1.0)
+}
+/// Shown while a city is being built. The very first time the whole word
+/// stands there, where the title will be; later only the letter of the city,
+/// drawn as the city grows.
+@no_alloc
+pub fn loading(mut p: Pen, mut d: [u32], m: Maps, city: u32, share: f32, t: f32, rain: bool, touch: bool, first: bool) {
+    let pw = p.w
+    let ph = p.h
+    let x = pw * 0.5
+    p.fill(mut d, -200.0, -200.0, pw + 400.0, ph + 400.0, 0.0, vec4(0.010, 0.022, 0.024, 1.0), vec4(0.004, 0.007, 0.010, 1.0))
+    night_road(mut p, mut d, ph * 0.69, t, sstep(0.0, 1.2, t))
+    let fine = ph - (if touch { 60.0 } else { 46.0 })
+    if first {
+        let y = ph * 0.27
+        let size = min(46.0, pw * 0.05)
+        let h = letters(mut p, mut d, m, x, y, min(pw - 90.0, 1180.0), min(270.0, ph * 0.34), t, 9u32)
+        p.word(mut d, "GRAND PRIX", x + size * 0.35, y + h * 0.5 + 40.0, size, WHITE, sat((t - 1.7) * 1.4), MID, 0.05, 0.12, 0.72)
+        progress(mut p, mut d, x, ph - 118.0, share, t)
+        p.word(mut d, "NO PICTURES. NO MODELS. EVERYTHING IS BUILT FROM CODE, RIGHT NOW.", x, fine - 18.0, min(13.0, pw * 0.0118), DIM, sat(t - 0.6), MID, 0.0, 0.0, 0.14)
+        return
+    }
+    let h = min(ph * 0.36, 330.0)
+    let y = ph * 0.26
     draw_map(mut p, mut d, m, city, x, y, h, 7.0, vec3(0.09, 0.12, 0.12), 1.0, 0.0, 1.0)
     draw_map(mut p, mut d, m, city, x, y, h, 7.0, LIME, 1.0, 1.0, share)
     if m.ready[city] {
@@ -740,11 +813,82 @@ pub fn loading(mut p: Pen, mut d: [u32], m: Maps, city: u32, share: f32, t: f32,
         p.soft(mut d, x + q.x * h - 26.0, y + q.y * h - 26.0, 52.0, 52.0, 24.0, LIME, 0.6 + 0.3 * (t * 9.0).sin(), 1.0)
         p.dot(mut d, x + q.x * h, y + q.y * h, 8.0, WHITE, 1.0)
     }
-    let b = y + h * 0.5 + 54.0
+    let b = y + h * 0.5 + 34.0
     p.word(mut d, city_name(city), x, b, 54.0, WHITE, 1.0, MID, 0.08, 0.14, 0.12)
-    p.word(mut d, circuit_name(city), x, b + 72.0, 17.0, LIME, 1.0, MID, 0.02, 0.0, 0.16)
-    p.word(mut d, if rain { "HEAVY RAIN" } else { sky_name(city) }, x, b + 102.0, 14.0, DIM, 1.0, MID, 0.0, 0.0, 0.14)
-    if pw > 1240.0 && !touch && ph > 780.0 { p.word(mut d, tip(fu(t / 4.0)), x, ph - 52.0, 15.0, DIM, sat(sin(wrap(t / 4.0, 1.0) * PI) * 3.0), MID, 0.0, 0.0, 0.08) }
+    p.word(mut d, circuit_name(city), x, b + 70.0, 17.0, LIME, 1.0, MID, 0.02, 0.0, 0.16)
+    p.word(mut d, if rain { "HEAVY RAIN" } else { sky_name(city) }, x, b + 98.0, 14.0, DIM, 1.0, MID, 0.0, 0.0, 0.14)
+    progress(mut p, mut d, x, ph - 118.0, share, t)
+    if !touch && pw > 1000.0 { p.word(mut d, tip(fu(t / 4.0) + city * 2u32), x, fine - 18.0, 14.0, DIM, sat(sin(wrap(t / 4.0, 1.0) * PI) * 3.0), MID, 0.0, 0.0, 0.08) }
+}
+
+/// The very first picture, as plain lines. The page shows them while the
+/// graphics chip gets ready, exactly where `loading` and `title` draw the same
+/// later. A line is ten numbers and then its points: how many there are, red,
+/// green, blue, opacity, half width, glow, the second it starts at, how long it
+/// takes, and the seconds a light needs to run round it.
+@no_alloc
+pub fn splash(m: Maps, cw: f32, ch: f32, mut out: [f32]) -> u32 {
+    let k = max(min(ch / 900.0, cw / 1180.0), 0.56)
+    let pw = cw / k
+    let ph = ch / k
+    let y = ph * 0.27
+    let most = min(pw - 90.0, 1180.0)
+    let mut all = 0.8
+    for c in 0u32..5u32 { all += m.wide[c] }
+    let h = min(min(270.0, ph * 0.34), most / all)
+    let mut n = 0u32
+    let mut q = pw * 0.5 - all * h * 0.5
+    for c in 0u32..5u32 {
+        let mid = q + m.wide[c] * h * 0.5
+        n = stroke(mut out, n, LIME, 1.0, h * 0.022 * k, h * 0.11 * k, 0.25 + c.to_f32() * 0.28, 1.5, 18.0)
+        let from = n
+        for i in 0u32..DOTS + 1u32 {
+            let a = m.p[c][i % DOTS]
+            n = point(mut out, n, (mid + a.x * h) * k, (y + a.y * h) * k)
+        }
+        out[from - 10u32] = (DOTS + 1u32).to_f32()
+        q += m.wide[c] * h + 0.2 * h
+    }
+    let size = min(46.0, pw * 0.05)
+    n = line_word(mut out, n, "GRAND PRIX", pw * 0.5 + size * 0.35, y + h * 0.5 + 40.0, size, k, WHITE, 1.0, 0.12, 0.72, 1.7)
+    n = line_word(mut out, n, "NO PICTURES. NO MODELS. EVERYTHING IS BUILT FROM CODE, RIGHT NOW.", pw * 0.5, ph - 64.0, min(13.0, pw * 0.0118), k, DIM, 1.0, 0.0, 0.14, 0.6)
+    n
+}
+@no_alloc
+fn stroke(mut out: [f32], n: u32, c: vec3, a: f32, half: f32, glow: f32, start: f32, takes: f32, run: f32) -> u32 {
+    let v = [0.0, c.x, c.y, c.z, a, half, glow, start, takes, run]
+    for i in 0u32..10u32 { out[n + i] = v[i] }
+    n + 10u32
+}
+@no_alloc
+fn point(mut out: [f32], n: u32, x: f32, y: f32) -> u32 { out[n] = x; out[n + 1u32] = y; n + 2u32 }
+/// A centred word as lines, one for each stroke of its letters.
+@no_alloc
+fn line_word(mut out: [f32], n0: u32, s: str, x: f32, y: f32, size: f32, k: f32, c: vec3, a: f32, lean: f32, air: f32, start: f32) -> u32 {
+    let b = s.as_bytes()
+    let mut n = n0
+    let mut q = x - measure(s, size, air) * 0.5
+    let mut seg = [vec4(0.0, 0.0, 0.0, 0.0); 96]
+    for i in 0u32..s.len().to_u32() {
+        let g = letter_of(b[i].to_u32())
+        if g < 60u32 {
+            let many = pieces(g, mut seg[..])
+            let mut from = 0u32
+            for j in 0u32..many {
+                let e = seg[j]
+                if j == 0u32 || e.x != seg[j - 1u32].z || e.y != seg[j - 1u32].w {
+                    n = stroke(mut out, n, c, a, HALF * UNIT * size * k, 0.0, start + i.to_f32() * 0.012, 0.45, 0.0)
+                    from = n
+                    out[from - 10u32] = 1.0
+                    n = point(mut out, n, (q + (EDGE + e.x * UNIT + (EDGE + e.y * UNIT) * lean) * size) * k, (y + (1.0 - EDGE - e.y * UNIT) * size) * k)
+                }
+                n = point(mut out, n, (q + (EDGE + e.z * UNIT + (EDGE + e.w * UNIT) * lean) * size) * k, (y + (1.0 - EDGE - e.w * UNIT) * size) * k)
+                out[from - 10u32] += 1.0
+            }
+        }
+        q += (wide(g) - TUCK + air) * size
+    }
+    n
 }
 @no_alloc
 fn tip(k: u32) -> str {

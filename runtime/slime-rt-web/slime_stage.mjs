@@ -15,6 +15,8 @@
  *   stage_frame(state, input, vert, index, dyn, land, cmd, voice)
  *       vert is a plain pointer, for a struct the program lays over it
  *   stage_voice_start(synth, rate) and stage_voice(synth, voice, out, n)
+ *   stage_splash(state, width, height, out) -> u32   optional: lines to show
+ *       until the first frame is drawn, see `curtain`
  *
  * stage_frame leaves a list of drawing commands in `cmd` (word 0 counts the
  * words that follow) and the numbers its synthesiser needs in `voice`. The
@@ -35,7 +37,7 @@ const BLEND = [undefined,
 const KEYS = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "KeyA", "KeyD", "KeyW", "KeyS", "Space", "Enter", "Escape", "ShiftLeft", "ShiftRight",
   "ControlLeft", "Tab", "KeyC", "KeyE", "KeyQ", "KeyR", "KeyP", "KeyV", "KeyB", "KeyZ", "KeyX", "KeyM", "KeyH", "KeyL", "KeyF", "KeyT", "KeyG", "KeyN",
   "Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Backspace", "Numpad4", "Numpad6", "Numpad8", "Numpad2", "Comma", "Period"];
-const INPUT = 256, TOUCHES = 6;
+const INPUT = 256, TOUCHES = 6, SPLASH = 32768;
 
 /** Which bindings each shader entry uses, from the compiler's manifest. */
 function readManifest(manifest) {
@@ -256,21 +258,45 @@ function plainNode(audio, o) {
   return { connect: to => node.connect(to), port: { postMessage: v.hear } };
 }
 
-/** Run a Slime application in the page. `opts` holds wasm bytes, WGSL and the manifest. */
-export async function runStage({ wasm, wgsl, manifest, name, canvas, edge, tell }) {
-  if (!navigator.gpu) throw Error("this browser has no WebGPU. Use a current Chrome or Edge, Safari 26 or Firefox 141 and newer");
-  const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
-  if (!adapter) throw Error("WebGPU found no graphics chip it can use");
-  const dev = await adapter.requestDevice();
-  const ctx = canvas.getContext("webgpu"), format = navigator.gpu.getPreferredCanvasFormat();
-  ctx.configure({ device: dev, format, alphaMode: "opaque" });
-  let over = false, told = 0;
-  dev.addEventListener("uncapturederror", e => { if (told++ < 4) console.error(e.error.message); });
-  dev.lost.then(i => { over = true; tell("The graphics device was lost: " + (i.message || i.reason)); });
-  const module = dev.createShaderModule({ code: wgsl });
-  const bad = (await module.getCompilationInfo()).messages.filter(m => m.type === "error");
-  if (bad.length) throw Error(bad.map(m => `shader line ${m.lineNum}: ${m.message}`).join("\n"));
+/**
+ * A first picture made of lines the program worked out, shown while shaders
+ * compile. Each line is ten numbers and its points: how many, red, green, blue,
+ * opacity, half width, glow, start and length in seconds, and the seconds a
+ * light needs to run round it.
+ */
+function curtain(v, w, h) {
+  const make = (tag, set) => { const e = document.createElementNS("http://www.w3.org/2000/svg", tag); for (const k in set) e.setAttribute(k, set[k]); return e; };
+  const svg = make("svg", { viewBox: `0 0 ${w} ${h}`, role: "img", "aria-label": "Loading", fill: "none", "stroke-linecap": "round", "stroke-linejoin": "round" });
+  Object.assign(svg.style, { position: "absolute", inset: "0", width: "100%", height: "100%", pointerEvents: "none" });
+  const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  for (let i = 0; i + 10 <= v.length;) {
+    const [n, r, g, b, a, half, glow, start, takes, run] = v.subarray(i, i += 10), d = [];
+    for (let k = 0; k < n; k++, i += 2) d.push(v[i].toFixed(1) + " " + v[i + 1].toFixed(1));
+    const ink = `rgb(${[r, g, b].map(c => Math.round(c * 255))})`, line = "M" + d.join("L");
+    const path = (width, opacity, more) => svg.appendChild(make("path", { d: line, pathLength: 1, stroke: ink, "stroke-width": width, "stroke-opacity": opacity, ...more }));
+    const parts = glow > 0 ? [2, 1.6, 1.25, 0.95, 0.7, 0.48, 0.3, 0.16].map((q, k) => path(2 * half + glow * q, 0.018 + 0.011 * k)) : [];
+    parts.push(path(2 * half, a));
+    if (!calm) for (const p of parts) {
+      p.setAttribute("stroke-dasharray", "1 2");
+      p.animate([{ strokeDashoffset: 1.02 }, { strokeDashoffset: 0 }], { delay: start * 1000, duration: takes * 1000, easing: "cubic-bezier(.4,0,.6,1)", fill: "both" });
+      p.animate([{ opacity: 0 }, { opacity: 1 }], { delay: start * 1000, duration: 50, fill: "both" });
+    }
+    if (run > 0 && !calm) for (const [width, opacity] of [[half * 5, 0.35], [half * 1.7, 1]]) {
+      const p = path(width, opacity, { stroke: "#f4ffe4", "stroke-dasharray": "0.0005 0.33283" });
+      p.animate([{ strokeDashoffset: 0 }, { strokeDashoffset: -1 }], { duration: run * 1000, iterations: Infinity });
+      p.animate([{ opacity: 0 }, { opacity: 1 }], { delay: (start + takes) * 1000, duration: 300, fill: "both" });
+    }
+  }
+  return svg;
+}
 
+/** Run a Slime application in the page. `opts` holds wasm bytes, WGSL and the manifest. */
+export async function runStage(page) {
+  const first = {};
+  try { return await start(page, first); } catch (e) { first.veil?.remove(); throw e; }
+}
+async function start({ wasm, wgsl, manifest, name, canvas, edge, tell }, first) {
+  if (!navigator.gpu) throw Error("this browser has no WebGPU. Use a current Chrome or Edge, Safari 26 or Firefox 141 and newer");
   const { instance: { exports: x } } = await WebAssembly.instantiate(wasm, {});
   const take = n => x.__slime_bump_alloc(n, 16) >>> 0;
   const lend = n => { const at = take(n * 4), ref = take(8); new Uint32Array(x.memory.buffer, ref, 2).set([at, n]); return { at, ref, n }; };
@@ -279,6 +305,27 @@ export async function runStage({ wasm, wgsl, manifest, name, canvas, edge, tell 
   x.stage_start(state, (Date.now() ^ (Math.random() * 1e9)) >>> 0);
   try { new Uint8Array(x.memory.buffer, save.at, 4096).set(Uint8Array.from(atob(localStorage.getItem(SAVE) || ""), c => c.charCodeAt(0)).subarray(0, 4096)); } catch {}
   x.stage_load(state, save.at, save.n);
+  if (x.stage_splash) {
+    const lines = lend(SPLASH), n = x.stage_splash(state, innerWidth, innerHeight, lines.ref);
+    first.veil = curtain(new Float32Array(x.memory.buffer, lines.at, n), innerWidth, innerHeight);
+    canvas.after(first.veil);
+    tell("");
+    await new Promise(r => requestAnimationFrame(() => setTimeout(r)));
+  }
+  const say = t => { if (t) first.veil?.remove(); tell(t); };
+
+  const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
+  if (!adapter) throw Error("WebGPU found no graphics chip it can use");
+  const dev = await adapter.requestDevice();
+  const ctx = canvas.getContext("webgpu"), format = navigator.gpu.getPreferredCanvasFormat();
+  ctx.configure({ device: dev, format, alphaMode: "opaque" });
+  let over = false, told = 0;
+  dev.addEventListener("uncapturederror", e => { if (told++ < 4) console.error(e.error.message); });
+  dev.lost.then(i => { over = true; say("The graphics device was lost: " + (i.message || i.reason)); });
+  const module = dev.createShaderModule({ code: wgsl });
+  const bad = (await module.getCompilationInfo()).messages.filter(m => m.type === "error");
+  if (bad.length) throw Error(bad.map(m => `shader line ${m.lineNum}: ${m.message}`).join("\n"));
+
   const player = createPlayer(dev, module, manifest, format, () => ctx.getCurrentTexture());
 
   // ---- input
@@ -328,6 +375,8 @@ export async function runStage({ wasm, wgsl, manifest, name, canvas, edge, tell 
     title(t) { document.title = t; },
     rumble(strong, weak, duration) { pad()?.vibrationActuator?.playEffect?.("dual-rumble", { duration, strongMagnitude: strong / 100, weakMagnitude: weak / 100 }).catch(() => {}); },
   };
+  /** The program's own pictures have begun. */
+  const lift = () => { tell(""); const v = first.veil; if (!v) return; first.veil = null; v.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 260, fill: "forwards" }).finished.then(() => v.remove(), () => v.remove()); };
   let last = 0, cpu = 0, gpu = 0, flight = 0;
   function draw(now) {
     const t0 = performance.now(), ram = x.memory.buffer, input = new Float32Array(ram, inp.at, INPUT), list = new Uint32Array(ram, cmd.at, cmd.n), css = getComputedStyle(edge), g = pad();
@@ -344,7 +393,7 @@ export async function runStage({ wasm, wgsl, manifest, name, canvas, edge, tell 
     input.set(down, 96); input.set(hit, 160);
     hit.fill(0); last = now; away = wheel = moved = 0; list[0] = 0;
     x.stage_frame(state, inp.at, inp.n, vert.at, index.ref, dyn.ref, land.ref, cmd.ref, voice.ref);
-    if (player.play(list, ram, src, host)) { flight++; dev.queue.onSubmittedWorkDone().then(() => { flight--; gpu = performance.now() - t0; }); tell(""); }
+    if (player.play(list, ram, src, host)) { flight++; dev.queue.onSubmittedWorkDone().then(() => { flight--; gpu = performance.now() - t0; }); lift(); }
     node?.port.postMessage(new Float32Array(ram, voice.at, voice.n).slice());
     const m = x.stage_save(state, save.ref);
     if (m) try { localStorage.setItem(SAVE, btoa(String.fromCharCode(...new Uint8Array(ram, save.at, m * 4)))); } catch {}
@@ -353,7 +402,7 @@ export async function runStage({ wasm, wgsl, manifest, name, canvas, edge, tell 
   const stage = { x, state, inp, voice, dev, get over() { return over; } };
   const loop = now => {
     if (over) return;
-    try { draw(now); } catch (e) { over = true; const at = x.__slime_trap_code?.value, code = at && new Uint32Array(x.memory.buffer, at, 1)[0]; tell(`${name} stopped: ${e.message}${code ? ` (trap ${code})` : ""}`); console.error(e); return; }
+    try { draw(now); } catch (e) { over = true; const at = x.__slime_trap_code?.value, code = at && new Uint32Array(x.memory.buffer, at, 1)[0]; say(`${name} stopped: ${e.message}${code ? ` (trap ${code})` : ""}`); console.error(e); return; }
     requestAnimationFrame(loop);
   };
   requestAnimationFrame(t => { last = t; loop(t); });
