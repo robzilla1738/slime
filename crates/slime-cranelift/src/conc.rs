@@ -367,12 +367,23 @@ pub(super) extern "C" fn rt_atomic_bool_drop(ctx: *mut JitContext, handle: u64) 
 
 pub(super) extern "C" fn rt_chan_new(ctx: *mut JitContext, cap: u64, out: *mut u8) -> u32 {
     with_host_mut(ctx, |host| {
+        let pool = host.sync.pool();
         let notify = Arc::new(ChanWaitNotify::new());
         let wake_n = Arc::clone(&notify);
-        let wake: Arc<dyn Fn(TaskId) + Send + Sync> = Arc::new(move |_| wake_n.notify());
-        let Ok(ch) = Chan::with_runtime(cap.max(1) as usize, "mir_chan", wake, None, None) else {
-            return TrapCode::Panic as u32;
-        };
+        let pool_w = pool.wake_callback();
+        let wake: Arc<dyn Fn(TaskId) + Send + Sync> = Arc::new(move |tid| {
+            pool_w(tid);
+            wake_n.notify();
+        });
+        let timers = pool.timer_hooks();
+        let ch = Chan::with_runtime_and_timers(
+            cap.max(1) as usize,
+            "mir_chan",
+            wake,
+            None,
+            None,
+            timers,
+        );
         let id = host.sync.alloc_id();
         host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).insert(id, (ch, notify));
         host.alloc_count += 1;
@@ -383,10 +394,16 @@ pub(super) extern "C" fn rt_chan_new(ctx: *mut JitContext, cap: u64, out: *mut u
 
 pub(super) extern "C" fn rt_chan_new_rendezvous(ctx: *mut JitContext, out: *mut u8) -> u32 {
     with_host_mut(ctx, |host| {
+        let pool = host.sync.pool();
         let notify = Arc::new(ChanWaitNotify::new());
         let wake_n = Arc::clone(&notify);
-        let wake: Arc<dyn Fn(TaskId) + Send + Sync> = Arc::new(move |_| wake_n.notify());
-        let ch = Chan::rendezvous_with_runtime("mir_chan_rdv", wake, None, None, None);
+        let pool_w = pool.wake_callback();
+        let wake: Arc<dyn Fn(TaskId) + Send + Sync> = Arc::new(move |tid| {
+            pool_w(tid);
+            wake_n.notify();
+        });
+        let timers = pool.timer_hooks();
+        let ch = Chan::rendezvous_with_runtime("mir_chan_rdv", wake, None, None, Some(timers));
         let id = host.sync.alloc_id();
         host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).insert(id, (ch, notify));
         host.alloc_count += 1;
@@ -425,25 +442,36 @@ pub(super) extern "C" fn rt_chan_try_send_owned(
     handle: u64,
     src_ptr: *const u8,
     elem_sz: u32,
+    rej_ptr: *mut u8,
     out: *mut u8,
 ) -> u32 {
     with_host_mut(ctx, |host| {
+        let Some(item) = with_bytes(src_ptr, elem_sz as usize, |b| b.to_vec()) else {
+            return TrapCode::Panic as u32;
+        };
         if host.task_cancelled() {
+            let n = (elem_sz as usize).min(item.len());
+            if n > 0 && with_bytes_mut(rej_ptr, n, |dst| dst.copy_from_slice(&item[..n])).is_none() {
+                return TrapCode::Panic as u32;
+            }
             return write_raw_u32(out, (-1i32) as u32).then_some(0).unwrap_or(TrapCode::Panic as u32);
         }
         let entry = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
         let Some((ch, notify)) = entry else { return TrapCode::StaleHandle as u32 };
-        let Some(item) = with_bytes(src_ptr, elem_sz as usize, |b| b.to_vec()) else {
-            return TrapCode::Panic as u32;
-        };
-        let code = match ch.try_send_owned(item) {
+        let (code, rejected) = match ch.try_send_owned(item) {
             SendOwnedResult::Ok => {
                 notify.notify();
-                1i32
+                (1i32, None)
             }
-            SendOwnedResult::Full(_) => 0i32,
-            SendOwnedResult::Closed(_) => -1i32,
+            SendOwnedResult::Full(v) => (0i32, Some(v)),
+            SendOwnedResult::Closed(v) => (-1i32, Some(v)),
         };
+        if let Some(rej) = rejected {
+            let n = (elem_sz as usize).min(rej.len());
+            if n > 0 && with_bytes_mut(rej_ptr, n, |dst| dst.copy_from_slice(&rej[..n])).is_none() {
+                return TrapCode::Panic as u32;
+            }
+        }
         if write_raw_u32(out, code as u32) { 0 } else { TrapCode::Panic as u32 }
     })
     .unwrap_or(TrapCode::Panic as u32)
@@ -547,19 +575,26 @@ pub(super) extern "C" fn rt_chan_recv_wait(
     elem_sz: u32,
     out: *mut u8,
 ) -> u32 {
+    let fiber_tid = crate::trampoline::fiber::current_task_id();
     let Some((entry, tid, scope_failure)) = with_host_mut(ctx, |host| {
         let entry = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
-        (entry, host.sync.next_task_id(), host.scope_failure.clone())
+        let tid = fiber_tid.unwrap_or_else(|| host.sync.next_task_id());
+        (entry, tid, host.scope_failure.clone())
     }) else {
         return TrapCode::Panic as u32;
     };
     let Some((ch, notify)) = entry else { return TrapCode::StaleHandle as u32 };
-    let is_cancelled = || scope_failure.as_ref().is_some_and(|s| s.load(Ordering::Acquire) != 0);
+    let in_fiber = fiber_tid.is_some();
+    let is_cancelled = || {
+        scope_failure.as_ref().is_some_and(|s| s.load(Ordering::Acquire) != 0)
+            || crate::trampoline::fiber::current_is_cancelled()
+    };
     let code = loop {
-        let seen = notify.gen();
+        let seen = if in_fiber { 0 } else { notify.gen() };
         let now = monotonic_now_ns();
         let cancelled = is_cancelled();
-        match ch.poll_recv_wait(tid, Some(deadline_ns), now, cancelled) {
+        let dl = (deadline_ns != u64::MAX).then_some(deadline_ns);
+        match ch.poll_recv_wait(tid, dl, now, cancelled) {
             RecvWaitState::Item(bytes) => {
                 let n = (elem_sz as usize).min(bytes.len());
                 if n > 0 && with_bytes_mut(dst_ptr, n, |dst| dst.copy_from_slice(&bytes[..n])).is_none() {
@@ -572,9 +607,13 @@ pub(super) extern "C" fn rt_chan_recv_wait(
             RecvWaitState::TimedOut => break -2i32,
             RecvWaitState::Cancelled => break -3i32,
             RecvWaitState::Pending => {
-                let rem_ns = deadline_ns.saturating_sub(monotonic_now_ns());
-                let wait = Duration::from_nanos(rem_ns).min(Duration::from_millis(5));
-                notify.wait_since(seen, wait);
+                if in_fiber {
+                    crate::trampoline::fiber::yield_pending();
+                } else {
+                    let rem_ns = deadline_ns.saturating_sub(monotonic_now_ns());
+                    let wait = Duration::from_nanos(rem_ns).min(Duration::from_millis(5));
+                    notify.wait_since(seen, wait);
+                }
             }
         }
     };
@@ -587,49 +626,57 @@ pub(super) extern "C" fn rt_chan_send_wait(
     src_ptr: *const u8,
     elem_sz: u32,
     deadline_ns: u64,
+    rej_ptr: *mut u8,
     out: *mut u8,
 ) -> u32 {
+    let fiber_tid = crate::trampoline::fiber::current_task_id();
     let Some((entry, tid, scope_failure, item)) = with_host_mut(ctx, |host| {
         let entry = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
         let item = with_bytes(src_ptr, elem_sz as usize, |b| b.to_vec());
-        (entry, host.sync.next_task_id(), host.scope_failure.clone(), item)
+        let tid = fiber_tid.unwrap_or_else(|| host.sync.next_task_id());
+        (entry, tid, host.scope_failure.clone(), item)
     }) else {
         return TrapCode::Panic as u32;
     };
     let Some((ch, notify)) = entry else { return TrapCode::StaleHandle as u32 };
     let Some(item) = item else { return TrapCode::Panic as u32 };
-    let is_cancelled = || scope_failure.as_ref().is_some_and(|s| s.load(Ordering::Acquire) != 0);
-    let seen0 = notify.gen();
-    let code = match ch.poll_send_wait(tid, item, Some(deadline_ns), monotonic_now_ns(), is_cancelled()) {
+    let in_fiber = fiber_tid.is_some();
+    let is_cancelled = || {
+        scope_failure.as_ref().is_some_and(|s| s.load(Ordering::Acquire) != 0)
+            || crate::trampoline::fiber::current_is_cancelled()
+    };
+    let seen0 = if in_fiber { 0 } else { notify.gen() };
+    let dl = (deadline_ns != u64::MAX).then_some(deadline_ns);
+    let (code, rejected) = match ch.poll_send_wait(tid, item, dl, monotonic_now_ns(), is_cancelled()) {
         SendWaitState::Ok => {
             notify.notify();
-            1i32
+            (1i32, None)
         }
-        SendWaitState::Closed(_) => -1i32,
-        SendWaitState::TimedOut(_) => -2i32,
-        SendWaitState::Cancelled(_) => -3i32,
+        SendWaitState::Closed(v) => (-1i32, Some(v)),
+        SendWaitState::TimedOut(v) => (-2i32, Some(v)),
+        SendWaitState::Cancelled(v) => (-3i32, Some(v)),
         SendWaitState::Pending => {
             let mut last_seen = seen0;
             loop {
                 if is_cancelled() {
-                    if ch.cancel_send_waiter(tid).is_some() {
-                        break -3i32;
+                    if let Some(v) = ch.cancel_send_waiter(tid) {
+                        break (-3i32, Some(v));
                     }
                     if let Some(outcome) = ch.take_send_wait_outcome(tid) {
                         break match outcome {
-                            SendWaitOutcome::Ok => 1i32,
-                            SendWaitOutcome::Closed(_) => -1i32,
-                            SendWaitOutcome::TimedOut(_) => -2i32,
-                            SendWaitOutcome::Cancelled(_) => -3i32,
+                            SendWaitOutcome::Ok => (1i32, None),
+                            SendWaitOutcome::Closed(v) => (-1i32, Some(v)),
+                            SendWaitOutcome::TimedOut(v) => (-2i32, Some(v)),
+                            SendWaitOutcome::Cancelled(v) => (-3i32, Some(v)),
                         };
                     }
                 }
                 if let Some(outcome) = ch.take_send_wait_outcome(tid) {
                     break match outcome {
-                        SendWaitOutcome::Ok => 1i32,
-                        SendWaitOutcome::Closed(_) => -1i32,
-                        SendWaitOutcome::TimedOut(_) => -2i32,
-                        SendWaitOutcome::Cancelled(_) => -3i32,
+                        SendWaitOutcome::Ok => (1i32, None),
+                        SendWaitOutcome::Closed(v) => (-1i32, Some(v)),
+                        SendWaitOutcome::TimedOut(v) => (-2i32, Some(v)),
+                        SendWaitOutcome::Cancelled(v) => (-3i32, Some(v)),
                     };
                 }
                 let now = monotonic_now_ns();
@@ -637,21 +684,31 @@ pub(super) extern "C" fn rt_chan_send_wait(
                     ch.expire_waiters(now);
                     if let Some(outcome) = ch.take_send_wait_outcome(tid) {
                         break match outcome {
-                            SendWaitOutcome::Ok => 1i32,
-                            SendWaitOutcome::Closed(_) => -1i32,
-                            SendWaitOutcome::TimedOut(_) => -2i32,
-                            SendWaitOutcome::Cancelled(_) => -3i32,
+                            SendWaitOutcome::Ok => (1i32, None),
+                            SendWaitOutcome::Closed(v) => (-1i32, Some(v)),
+                            SendWaitOutcome::TimedOut(v) => (-2i32, Some(v)),
+                            SendWaitOutcome::Cancelled(v) => (-3i32, Some(v)),
                         };
                     }
                     continue;
                 }
-                let rem_ns = deadline_ns.saturating_sub(now);
-                let wait = Duration::from_nanos(rem_ns).min(Duration::from_millis(5));
-                notify.wait_since(last_seen, wait);
-                last_seen = notify.gen();
+                if in_fiber {
+                    crate::trampoline::fiber::yield_pending();
+                } else {
+                    let rem_ns = deadline_ns.saturating_sub(now);
+                    let wait = Duration::from_nanos(rem_ns).min(Duration::from_millis(5));
+                    notify.wait_since(last_seen, wait);
+                    last_seen = notify.gen();
+                }
             }
         }
     };
+    if let Some(rej) = rejected {
+        let n = (elem_sz as usize).min(rej.len());
+        if n > 0 && with_bytes_mut(rej_ptr, n, |dst| dst.copy_from_slice(&rej[..n])).is_none() {
+            return TrapCode::Panic as u32;
+        }
+    }
     if write_raw_u32(out, code as u32) { 0 } else { TrapCode::Panic as u32 }
 }
 
@@ -823,25 +880,57 @@ fn run_tasks_on_pool(
     }
     let pool = sync.pool();
     let mut scope = pool.scope();
+    let cancel_scope = scope.cancel_callback();
     let first_trap = Arc::new(std::sync::atomic::AtomicI32::new(0));
     for &(tf, _, ctx_arg) in items {
         let mod_c = Arc::clone(&module);
         let sync_c = Arc::clone(&sync);
         let trap_c = Arc::clone(&first_trap);
-        let _ = scope.spawn(0, move |_f| {}, Box::new(move |_frame| {
-            let mut ret = [0u8; 4];
-            let mut child = spawn_child_host(Arc::clone(&mod_c), Arc::clone(&sync_c));
-            child.scope_failure = Some(Arc::clone(&trap_c));
-            let st = call_dispatch_with_child(hdr, &mut child, tf.0, &[ctx_arg], &mut ret);
-            let rc = if st != 0 {
-                st as i32
-            } else {
-                i32::from_ne_bytes(ret)
+        let cancel_c = Arc::clone(&cancel_scope);
+        let mut fiber: Option<crate::trampoline::fiber::TaskFiber> = None;
+        let _ = scope.spawn(0, move |_f| {}, Box::new(move |frame| {
+            let fib = match fiber.as_mut() {
+                Some(f) => f,
+                None => {
+                    let mod_f = Arc::clone(&mod_c);
+                    let sync_f = Arc::clone(&sync_c);
+                    let trap_f = Arc::clone(&trap_c);
+                    let cancel_f = Arc::clone(&cancel_c);
+                    let created = crate::trampoline::fiber::TaskFiber::new(frame.id, Box::new(move || {
+                        let mut ret = [0u8; 4];
+                        let mut child = spawn_child_host(mod_f, sync_f);
+                        child.scope_failure = Some(Arc::clone(&trap_f));
+                        let st = call_dispatch_with_child(hdr, &mut child, tf.0, &[ctx_arg], &mut ret);
+                        let rc = if st != 0 {
+                            st as i32
+                        } else {
+                            i32::from_ne_bytes(ret)
+                        };
+                        if rc != 0 {
+                            let _ = trap_f.compare_exchange(0, rc, Ordering::AcqRel, Ordering::Acquire);
+                            cancel_f();
+                        }
+                    }));
+                    let Some(f) = created else {
+                        let _ = trap_c.compare_exchange(0, TrapCode::Panic as i32, Ordering::AcqRel, Ordering::Acquire);
+                        cancel_c();
+                        return TaskPoll::Completed;
+                    };
+                    fiber = Some(f);
+                    match fiber.as_mut() {
+                        Some(f) => f,
+                        None => return TaskPoll::Completed,
+                    }
+                }
             };
-            if rc != 0 {
-                let _ = trap_c.compare_exchange(0, rc, Ordering::AcqRel, Ordering::Acquire);
+            fib.set_cancelled(frame.cancelled);
+            frame.resumable = true;
+            if fib.resume() {
+                frame.resumable = false;
+                TaskPoll::Completed
+            } else {
+                TaskPoll::Pending
             }
-            TaskPoll::Completed
         }));
     }
     let fail = || {

@@ -73,6 +73,7 @@ declare void @slime_task_pool_destroy(ptr)
 declare ptr @slime_task_scope_create(ptr)
 declare void @slime_task_scope_destroy(ptr)
 declare i64 @slime_task_scope_spawn(ptr, i32, ptr, ptr, ptr)
+declare i64 @slime_task_scope_spawn_fiber(ptr, i32, ptr, ptr, ptr)
 declare void @slime_task_scope_cancel_all(ptr)
 declare i32 @slime_task_scope_join_all(ptr, ptr, ptr, ptr)
 declare i1 @slime_frame_register_on_cancel(ptr, i32, ptr, ptr, ptr)
@@ -462,8 +463,7 @@ pub(super) fn emit_conc_intrinsic(
                 let _ = writeln!(out, "  ret i64 %h");
             }
         }
-        MirIntrinsic::ChanSend { elem_ty } | MirIntrinsic::ChanTrySendOwned { elem_ty } => {
-            let is_owned = matches!(intr, MirIntrinsic::ChanTrySendOwned { .. });
+        MirIntrinsic::ChanSend { elem_ty } => {
             let (sz, al) = llvm_type_size_align(m, elem_ty, target);
             let lty = llvm_type(m, elem_ty);
             let _ = writeln!(out, "  %ch = inttoptr i64 %p0 to ptr");
@@ -489,14 +489,9 @@ pub(super) fn emit_conc_intrinsic(
                 let _ = writeln!(out, "  store i64 %t2, ptr %tail_p, align 8");
                 let _ = writeln!(out, "  %l1 = add i64 %len, 1");
                 let _ = writeln!(out, "  store i64 %l1, ptr %len_p, align 8");
-                let _ = writeln!(out, "  ret {}", if is_owned { "i32 1" } else { "i1 true" });
+                let _ = writeln!(out, "  ret i1 true");
                 let _ = writeln!(out, "fail:");
-                if is_owned {
-                    let _ = writeln!(out, "  %rv = select i1 %is_cl, i32 -1, i32 0");
-                    let _ = writeln!(out, "  ret i32 %rv");
-                } else {
-                    let _ = writeln!(out, "  ret i1 false");
-                }
+                let _ = writeln!(out, "  ret i1 false");
             } else {
                 let item_ptr = if abi::indirect(m, elem_ty, options).is_some() {
                     "%p1"
@@ -505,14 +500,52 @@ pub(super) fn emit_conc_intrinsic(
                     let _ = writeln!(out, "  store {lty} %p1, ptr %is, align {al}");
                     "%is"
                 };
-                if is_owned {
-                    let _ = writeln!(out, "  %rc = call i32 @slime_chan_try_send_owned(ptr %ch, ptr {item_ptr}, ptr null)");
-                    let _ = writeln!(out, "  ret i32 %rc");
+                let _ = writeln!(out, "  %rc = call i32 @slime_chan_try_send(ptr %ch, ptr {item_ptr})");
+                let _ = writeln!(out, "  %ok = icmp eq i32 %rc, 1");
+                let _ = writeln!(out, "  ret i1 %ok");
+            }
+        }
+        MirIntrinsic::ChanTrySendOwned { elem_ty } => {
+            let (sz, al) = llvm_type_size_align(m, elem_ty, target);
+            let lty = llvm_type(m, elem_ty);
+            let _ = writeln!(out, "  %ch = inttoptr i64 %p0 to ptr");
+            if is_wasm {
+                let _ = writeln!(out, "  %cap = load i64, ptr %ch, align 8");
+                let _ = writeln!(out, "  %tail_p = getelementptr i8, ptr %ch, i64 16");
+                let _ = writeln!(out, "  %len_p = getelementptr i8, ptr %ch, i64 24");
+                let _ = writeln!(out, "  %cl_p = getelementptr i8, ptr %ch, i64 32");
+                let _ = writeln!(out, "  %cl = load i64, ptr %cl_p, align 8");
+                let _ = writeln!(out, "  %len = load i64, ptr %len_p, align 8");
+                let _ = writeln!(out, "  %is_cl = icmp ne i64 %cl, 0");
+                let _ = writeln!(out, "  %full = icmp uge i64 %len, %cap");
+                let _ = writeln!(out, "  %bad = or i1 %is_cl, %full");
+                let _ = writeln!(out, "  br i1 %bad, label %fail, label %ok");
+                let _ = writeln!(out, "ok:");
+                let _ = writeln!(out, "  %tail = load i64, ptr %tail_p, align 8");
+                let _ = writeln!(out, "  %off = mul i64 %tail, {}", sz.max(1));
+                let _ = writeln!(out, "  %boff = add i64 48, %off");
+                let _ = writeln!(out, "  %slot = getelementptr i8, ptr %ch, i64 %boff");
+                let _ = writeln!(out, "  store {lty} %p1, ptr %slot, align {al}");
+                let _ = writeln!(out, "  %t1 = add i64 %tail, 1");
+                let _ = writeln!(out, "  %t2 = urem i64 %t1, %cap");
+                let _ = writeln!(out, "  store i64 %t2, ptr %tail_p, align 8");
+                let _ = writeln!(out, "  %l1 = add i64 %len, 1");
+                let _ = writeln!(out, "  store i64 %l1, ptr %len_p, align 8");
+                let _ = writeln!(out, "  ret i32 1");
+                let _ = writeln!(out, "fail:");
+                let _ = writeln!(out, "  store {lty} %p1, ptr %p2, align {al}");
+                let _ = writeln!(out, "  %rv = select i1 %is_cl, i32 -1, i32 0");
+                let _ = writeln!(out, "  ret i32 %rv");
+            } else {
+                let item_ptr = if abi::indirect(m, elem_ty, options).is_some() {
+                    "%p1"
                 } else {
-                    let _ = writeln!(out, "  %rc = call i32 @slime_chan_try_send(ptr %ch, ptr {item_ptr})");
-                    let _ = writeln!(out, "  %ok = icmp eq i32 %rc, 1");
-                    let _ = writeln!(out, "  ret i1 %ok");
-                }
+                    let _ = writeln!(out, "  %is = alloca {lty}, align {al}");
+                    let _ = writeln!(out, "  store {lty} %p1, ptr %is, align {al}");
+                    "%is"
+                };
+                let _ = writeln!(out, "  %rc = call i32 @slime_chan_try_send_owned(ptr %ch, ptr {item_ptr}, ptr %p2)");
+                let _ = writeln!(out, "  ret i32 %rc");
             }
         }
         MirIntrinsic::ChanRecv { elem_ty } | MirIntrinsic::ChanTryRecv { elem_ty } | MirIntrinsic::ChanRecvState { elem_ty } => {
@@ -585,7 +618,7 @@ pub(super) fn emit_conc_intrinsic(
                     let _ = writeln!(out, "  store {lty} %p1, ptr %is, align {al}");
                     "%is"
                 };
-                let _ = writeln!(out, "  %rc = call i32 @slime_chan_send_wait_blocking(ptr %ch, ptr {item_ptr}, i64 %p2, ptr null)");
+                let _ = writeln!(out, "  %rc = call i32 @slime_chan_send_wait_blocking(ptr %ch, ptr {item_ptr}, i64 %p2, ptr %p3)");
                 let _ = writeln!(out, "  ret i32 %rc");
             }
         }
@@ -758,7 +791,7 @@ pub(super) fn emit_conc_intrinsic(
                 let _ = writeln!(out, "  %cp = inttoptr i64 %p1 to ptr");
                 let _ = writeln!(
                     out,
-                    "  %tid = call i64 @slime_task_scope_spawn(ptr %s, i32 0, ptr @__slime_tlabel, ptr @__slime_task_wrap_{}, ptr %cp)",
+                    "  %tid = call i64 @slime_task_scope_spawn_fiber(ptr %s, i32 0, ptr @__slime_tlabel, ptr @__slime_task_wrap_{}, ptr %cp)",
                     f.id.0
                 );
                 let _ = writeln!(out, "  ret i64 %tid");
@@ -812,7 +845,7 @@ pub(super) fn emit_conc_intrinsic(
                 for i in 0..tasks.len() {
                     let _ = writeln!(
                         out,
-                        "  call i64 @slime_task_scope_spawn(ptr %s, i32 0, ptr @__slime_tlabel, ptr @__slime_srun_{}_{i}, ptr %sctx)",
+                        "  call i64 @slime_task_scope_spawn_fiber(ptr %s, i32 0, ptr @__slime_tlabel, ptr @__slime_srun_{}_{i}, ptr %sctx)",
                         f.id.0
                     );
                 }

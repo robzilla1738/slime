@@ -138,11 +138,12 @@ static slime_task_poll_t cons_step(slime_task_frame_t *frame, void *arg) {
     cons_ctx_t *c = (cons_ctx_t *)arg;
     c_msg_t m = {0};
     for (int iter = 0; iter < 64; iter++) {
-        int st = slime_chan_poll_recv_wait(c->ch, frame->id, false, 0, 0, false, &m);
+        uint64_t ds = 0;
+        int st = slime_chan_poll_recv_wait_seq(c->ch, frame->id, false, 0, 0, false, &m, &ds);
         if (st == 1) {
             uint8_t prev = atomic_exchange(&c->seen[m.id], 1);
             if (prev != 0) atomic_fetch_add(c->dups, 1);
-            uint64_t ds = atomic_fetch_add(c->dequeue_seq, 1);
+            assert(ds > 0);
             pthread_mutex_lock(&c->last_mu[m.producer]);
             if (c->entry_len[m.producer] == c->entry_cap[m.producer]) {
                 size_t nc = c->entry_cap[m.producer] == 0 ? 64 : c->entry_cap[m.producer] * 2;
@@ -210,14 +211,31 @@ static void test_c_stress_64x64_100k_cap1(void) {
     for (int i = 0; i < TOTAL_MSGS; i++) {
         assert(atomic_load(&seen[i]) == 1);
     }
-    /* Verify every producer's full contiguous sequence arrived (and sent/recv totals match). */
+    /* Verify every producer's full contiguous sequence arrived in strict FIFO dequeue order. */
     for (int p = 0; p < N_PROD; p++) {
         uint32_t expected_cnt = base + ((uint32_t)p < rem ? 1u : 0u);
         assert(cctx.entry_len[p] == expected_cnt);
+        /* Sort by dequeue sequence stamped under chan->mu (since consumers append under last_mu). */
+        for (size_t i = 1; i < cctx.entry_len[p]; i++) {
+            seq_pair_t key = cctx.entries[p][i];
+            size_t j = i;
+            while (j > 0 && cctx.entries[p][j - 1].dseq > key.dseq) {
+                cctx.entries[p][j] = cctx.entries[p][j - 1];
+                j--;
+            }
+            cctx.entries[p][j] = key;
+        }
+        for (uint32_t k = 0; k < expected_cnt; k++) {
+            assert(cctx.entries[p][k].seq == k);
+            if (k > 0) {
+                assert(cctx.entries[p][k].dseq > cctx.entries[p][k - 1].dseq);
+            }
+        }
         free(cctx.entries[p]);
     }
     slime_chan_stats_t st;
     slime_chan_get_stats(ch, &st);
+    assert(st.sent_total == TOTAL_MSGS && st.recv_total == TOTAL_MSGS);
     assert(st.peak_len <= 1);
     assert(st.peak_send_waiters <= N_PROD);
     assert(st.peak_recv_waiters <= N_CONS);

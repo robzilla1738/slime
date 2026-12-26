@@ -4068,12 +4068,7 @@ fn compile_intrinsic_stub(
             let st = call_helper(&mut fb, jit, Helper::ChanNewRendezvous, &[ctx_ptr, ret_ptr])?;
             emit_stub_check_status(&mut fb, st);
         }
-        MirIntrinsic::ChanSend { elem_ty } | MirIntrinsic::ChanTrySendOwned { elem_ty } => {
-            let helper = if matches!(intr, MirIntrinsic::ChanSend { .. }) {
-                Helper::ChanSend
-            } else {
-                Helper::ChanTrySendOwned
-            };
+        MirIntrinsic::ChanSend { elem_ty } => {
             let sz = type_size_abi(mir_module, elem_ty)?;
             let h = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);
             let src_ptr = if is_direct_arg_type(elem_ty) {
@@ -4086,7 +4081,24 @@ fn compile_intrinsic_stub(
                 fb.ins().load(ptr_ty, MemFlagsData::new(), args_ptr, 8)
             };
             let sz_v = fb.ins().iconst(types::I32, i64::from(sz));
-            let st = call_helper(&mut fb, jit, helper, &[ctx_ptr, h, src_ptr, sz_v, ret_ptr])?;
+            let st = call_helper(&mut fb, jit, Helper::ChanSend, &[ctx_ptr, h, src_ptr, sz_v, ret_ptr])?;
+            emit_stub_check_status(&mut fb, st);
+        }
+        MirIntrinsic::ChanTrySendOwned { elem_ty } => {
+            let sz = type_size_abi(mir_module, elem_ty)?;
+            let h = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);
+            let src_ptr = if is_direct_arg_type(elem_ty) {
+                let ss = fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+                let raw = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 8);
+                let sp = fb.ins().stack_addr(ptr_ty, ss, 0);
+                fb.ins().store(MemFlagsData::new(), raw, sp, 0);
+                sp
+            } else {
+                fb.ins().load(ptr_ty, MemFlagsData::new(), args_ptr, 8)
+            };
+            let rej_ptr = fb.ins().load(ptr_ty, MemFlagsData::new(), args_ptr, 16);
+            let sz_v = fb.ins().iconst(types::I32, i64::from(sz));
+            let st = call_helper(&mut fb, jit, Helper::ChanTrySendOwned, &[ctx_ptr, h, src_ptr, sz_v, rej_ptr, ret_ptr])?;
             emit_stub_check_status(&mut fb, st);
         }
         MirIntrinsic::ChanRecv { elem_ty } => {
@@ -4132,8 +4144,9 @@ fn compile_intrinsic_stub(
                 fb.ins().load(ptr_ty, MemFlagsData::new(), args_ptr, 8)
             };
             let dl = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 16);
+            let rej_ptr = fb.ins().load(ptr_ty, MemFlagsData::new(), args_ptr, 24);
             let sz_v = fb.ins().iconst(types::I32, i64::from(sz));
-            let st = call_helper(&mut fb, jit, Helper::ChanSendWait, &[ctx_ptr, h, src_ptr, sz_v, dl, ret_ptr])?;
+            let st = call_helper(&mut fb, jit, Helper::ChanSendWait, &[ctx_ptr, h, src_ptr, sz_v, dl, rej_ptr, ret_ptr])?;
             emit_stub_check_status(&mut fb, st);
         }
         MirIntrinsic::ChanClose => {

@@ -1060,13 +1060,18 @@ impl<'m> Vm<'m> {
             MirIntrinsic::ChanTrySendOwned { .. } => {
                 let h = arg_u64(&args, 0, "ChanTrySendOwned")?;
                 let item = args.get(1).cloned().ok_or_else(|| VmError::Runtime("ChanTrySendOwned expects item".into()))?;
+                let Some(Value::Ref(rej_rt)) = args.get(2).cloned() else {
+                    return Err(VmError::Runtime("ChanTrySendOwned expects &mut T out_rejected".into()));
+                };
                 let Some(ch) = self.chans.get_mut(&h) else {
                     return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "Chan dropped", span));
                 };
                 if ch.closed {
+                    self.write_ref_simple(&rej_rt, item, span)?;
                     return Ok(Value::I32(-1));
                 }
                 if ch.buf.len() >= ch.cap {
+                    self.write_ref_simple(&rej_rt, item, span)?;
                     return Ok(Value::I32(0));
                 }
                 ch.buf.push_back(item);
@@ -1104,41 +1109,10 @@ impl<'m> Vm<'m> {
                     Ok(Value::I32(0))
                 }
             }
-            MirIntrinsic::ChanRecvWait { .. } => {
-                let h = arg_u64(&args, 0, "ChanRecvWait")?;
-                let _deadline_ns = arg_u64(&args, 1, "ChanRecvWait")?;
-                let Some(Value::Ref(rt)) = args.get(2).cloned() else {
-                    return Err(VmError::Runtime("ChanRecvWait expects &mut T".into()));
-                };
-                let Some(ch) = self.chans.get_mut(&h) else {
-                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "Chan dropped", span));
-                };
-                if let Some(val) = ch.buf.pop_front() {
-                    self.write_ref_simple(&rt, val, span)?;
-                    Ok(Value::I32(1))
-                } else if ch.closed {
-                    Ok(Value::I32(-1))
-                } else {
-                    // Single-threaded VM cannot receive a concurrent wake; report TimedOut.
-                    Ok(Value::I32(-2))
-                }
-            }
-            MirIntrinsic::ChanSendWait { .. } => {
-                let h = arg_u64(&args, 0, "ChanSendWait")?;
-                let item = args.get(1).cloned().ok_or_else(|| VmError::Runtime("ChanSendWait expects item".into()))?;
-                let _deadline_ns = arg_u64(&args, 2, "ChanSendWait")?;
-                let Some(ch) = self.chans.get_mut(&h) else {
-                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "Chan dropped", span));
-                };
-                if ch.closed {
-                    Ok(Value::I32(-1))
-                } else if ch.buf.len() < ch.cap {
-                    ch.buf.push_back(item);
-                    Ok(Value::I32(1))
-                } else {
-                    // Single-threaded VM cannot observe a concurrent receiver; return TimedOut so caller keeps item.
-                    Ok(Value::I32(-2))
-                }
+            MirIntrinsic::ChanRecvWait { .. } | MirIntrinsic::ChanSendWait { .. } => {
+                Err(VmError::Runtime(
+                    "[E0426] Chan.recv_wait / Chan.send_wait require parked-task resumption, which is unavailable on the single-threaded VM (use Chan.recv_state / Chan.try_send_owned, or run on --backend jit|native)".into(),
+                ))
             }
             MirIntrinsic::ChanClose => {
                 let h = arg_u64(&args, 0, "ChanClose")?;
@@ -1582,6 +1556,16 @@ impl<'m> Vm<'m> {
         caps: &mut dyn CapabilityProvider,
         tracer: &mut Option<&mut dyn WriteTraceHook>,
     ) -> Result<Value, VmError> {
+        if self.module.functions.iter().any(|f| {
+            matches!(
+                f.intrinsic,
+                Some(MirIntrinsic::ChanRecvWait { .. } | MirIntrinsic::ChanSendWait { .. })
+            )
+        }) {
+            return Err(VmError::Runtime(
+                "[E0426] Chan.recv_wait / Chan.send_wait require parked-task resumption, which is unavailable on the single-threaded VM (use Chan.recv_state / Chan.try_send_owned, or run on --backend jit|native)".into(),
+            ));
+        }
         self.run_nested_call(func_id, args, Span::synthetic(), caps, tracer)
     }
 

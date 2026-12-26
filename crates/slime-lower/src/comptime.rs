@@ -485,7 +485,7 @@ impl MirLowerCtx<'_> {
         }
     }
 
-    fn build_default_operand(
+    pub(super) fn build_default_operand(
         &mut self,
         bc: &mut BodyCtx,
         ty: &Ty,

@@ -128,6 +128,13 @@ slime_task_id_t slime_task_scope_spawn(
     const char *call_site,
     slime_task_step_fn step,
     void *task_ctx);
+/* Spawn a stackful cooperative fiber task whose blocking channel waits release the worker thread. */
+slime_task_id_t slime_task_scope_spawn_fiber(
+    slime_task_scope_t *scope,
+    uint32_t frame_bytes,
+    const char *call_site,
+    slime_task_step_fn step,
+    void *task_ctx);
 void slime_task_scope_cancel_all(slime_task_scope_t *scope);
 slime_scope_status_t slime_task_scope_join_all(
     slime_task_scope_t *scope,
@@ -200,6 +207,15 @@ int slime_chan_poll_recv_wait(
     uint64_t now_ns,
     bool cancelled,
     void *out_item);
+int slime_chan_poll_recv_wait_seq(
+    slime_chan_t *chan,
+    slime_task_id_t task_id,
+    bool has_deadline,
+    uint64_t deadline_ns,
+    uint64_t now_ns,
+    bool cancelled,
+    void *out_item,
+    uint64_t *out_deq_seq);
 /* Blocking deadline-bounded channel ops for native stackful callers (no extra OS threads). */
 int slime_chan_recv_wait_blocking(slime_chan_t *chan, uint64_t deadline_ns, void *out_item);
 int slime_chan_send_wait_blocking(

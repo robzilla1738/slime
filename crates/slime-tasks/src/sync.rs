@@ -582,6 +582,8 @@ impl<T: Send + 'static> Chan<T> {
         let seq: u64;
         let mut sender_event = None;
         let mut cancel_tid = None;
+        let mut wake_recv = None;
+        let mut cancel_recv_tid = None;
         {
             let mut st = self.lock_state();
             if let Some(v) = st.buf.pop_front() {
@@ -598,6 +600,16 @@ impl<T: Send + 'static> Chan<T> {
                     st.sent_total = st.sent_total.saturating_add(1);
                     st.send_outcomes.insert(sw.task_id, SendWaitOutcome::Ok);
                     sender_event = Some((sw.task_id, sseq));
+                }
+                if !st.buf.is_empty() {
+                    if let Some(rw) = Self::pop_next_recv_waiter(&mut st) {
+                        cancel_recv_tid = rw.timer_id;
+                        st.recv_timed_out.remove(&rw.task_id);
+                        wake_recv = Some(rw.task_id);
+                        if let Some(wg) = &self.wait_graph {
+                            wg.clear_waiting(rw.task_id);
+                        }
+                    }
                 }
                 if let (Some(wg), Some((sid, _))) = (&self.wait_graph, sender_event) {
                     wg.clear_waiting(sid);
@@ -629,6 +641,7 @@ impl<T: Send + 'static> Chan<T> {
             }
         }
         self.cancel_timer(cancel_tid);
+        self.cancel_timer(cancel_recv_tid);
         if let Some(h) = &self.hook {
             if let Some((sid, sseq)) = sender_event {
                 h(RuntimeEvent::ChanSend {
@@ -645,6 +658,9 @@ impl<T: Send + 'static> Chan<T> {
         }
         if let (Some((sid, _)), Some(w)) = (sender_event, &self.wake) {
             w(sid);
+        }
+        if let (Some(rid), Some(w)) = (wake_recv, &self.wake) {
+            w(rid);
         }
         RecvState::Item(item)
     }
@@ -879,6 +895,8 @@ impl<T: Send + 'static> Chan<T> {
         let seq: u64;
         let mut sender_event = None;
         let mut cancel_tid = None;
+        let mut wake_recv = None;
+        let mut wake_recv_cancel = None;
         {
             let mut st = self.lock_state();
             if let Some(v) = st.recv_handoff.remove(&task_id) {
@@ -914,6 +932,16 @@ impl<T: Send + 'static> Chan<T> {
                     st.sent_total = st.sent_total.saturating_add(1);
                     st.send_outcomes.insert(sw.task_id, SendWaitOutcome::Ok);
                     sender_event = Some((sw.task_id, sseq));
+                }
+                if !st.buf.is_empty() {
+                    if let Some(rw) = Self::pop_next_recv_waiter(&mut st) {
+                        wake_recv_cancel = rw.timer_id;
+                        st.recv_timed_out.remove(&rw.task_id);
+                        wake_recv = Some(rw.task_id);
+                        if let Some(wg) = &self.wait_graph {
+                            wg.clear_waiting(rw.task_id);
+                        }
+                    }
                 }
                 if let Some(wg) = &self.wait_graph {
                     wg.clear_waiting(task_id);
@@ -980,6 +1008,7 @@ impl<T: Send + 'static> Chan<T> {
             }
         }
         self.cancel_timer(cancel_tid);
+        self.cancel_timer(wake_recv_cancel);
         if let Some(h) = &self.hook {
             if let Some((sid, sseq)) = sender_event {
                 h(RuntimeEvent::ChanSend {
@@ -996,6 +1025,9 @@ impl<T: Send + 'static> Chan<T> {
         }
         if let (Some((sid, _)), Some(w)) = (sender_event, &self.wake) {
             w(sid);
+        }
+        if let (Some(rid), Some(w)) = (wake_recv, &self.wake) {
+            w(rid);
         }
         (RecvWaitState::Item(item), seq)
     }

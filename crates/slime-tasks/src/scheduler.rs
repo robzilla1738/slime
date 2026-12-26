@@ -330,7 +330,7 @@ impl PoolShared {
             mut step,
         } = task;
 
-        let poll = if frame.cancelled || cancel_flag.load(Ordering::Acquire) {
+        let poll = if !frame.resumable && (frame.cancelled || cancel_flag.load(Ordering::Acquire)) {
             TaskPoll::Cancelled
         } else if let Some(ref mut f) = step {
             f(&mut frame)
@@ -574,6 +574,22 @@ impl TaskPool {
         }
     }
 
+    /// Return a waker callback that re-enqueues parked tasks on this pool.
+    pub fn wake_callback(&self) -> WakeFn {
+        let shared = Arc::clone(&self.shared);
+        Arc::new(move |id| shared.enqueue_wake(id))
+    }
+
+    /// Return timer hooks backed by this pool's deadline wheel.
+    pub fn timer_hooks(&self) -> TimerHooks {
+        let reg = Arc::clone(&self.shared);
+        let can = Arc::clone(&self.shared);
+        TimerHooks {
+            register: Arc::new(move |dl, cb| reg.register_timer(dl, cb)),
+            cancel: Arc::new(move |id| can.cancel_timer(id)),
+        }
+    }
+
     /// Allocate a fresh structured [`TaskScope`] bound to this pool.
     pub fn scope(&self) -> TaskScope {
         let id = self.shared.next_scope_id.fetch_add(1, Ordering::Relaxed);
@@ -737,6 +753,13 @@ impl TaskScope {
     /// Cooperatively cancel every unfinished task in this scope.
     pub fn cancel_all(&self) {
         self.shared.cancel_scope(self.id);
+    }
+
+    /// Return a callback that cancels all tasks in this scope from within a sibling task.
+    pub fn cancel_callback(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let shared = Arc::clone(&self.shared);
+        let id = self.id;
+        Arc::new(move || shared.cancel_scope(id))
     }
 
     /// Inspect a finished task's final frame bytes.

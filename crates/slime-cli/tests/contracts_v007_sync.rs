@@ -303,6 +303,18 @@ fn contract_examples_positive_negative_and_wasm_diagnostics() {
     for ex in runnable {
         for backend in ["vm", "jit", "native"] {
             let out = slime_cmd(&["run", ex, "--no-record", "--backend", backend]);
+            if ex == "contracts/examples/pos_chan_wait.slime" && backend == "vm" {
+                assert!(
+                    !out.status.success(),
+                    "VM unexpectedly executed parked wait op {ex}"
+                );
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(
+                    stderr.contains("E0426"),
+                    "expected E0426 on VM for {ex}, got:\n{stderr}"
+                );
+                continue;
+            }
             assert!(
                 out.status.success(),
                 "run failed for {ex} on {backend}\n{}\n{}",
@@ -363,4 +375,163 @@ fn contract_examples_positive_negative_and_wasm_diagnostics() {
     assert!(!wasm_fail.status.success(), "wasm unexpectedly accepted recv_wait");
     let werr = String::from_utf8_lossy(&wasm_fail.stderr);
     assert!(werr.contains("E0426"), "expected E0426 for wasm recv_wait, got:\n{werr}");
+}
+
+#[test]
+fn chan_v007_wait_progress_and_non_scalar_payloads() {
+    let dir = std::env::temp_dir().join(format!("slime-v007-wait-{}", std::process::id()));
+    let _ = fs::create_dir_all(&dir);
+
+    let write = |name: &str, src: &str| {
+        let p = dir.join(name);
+        fs::write(&p, src).expect("write test fixture");
+        p
+    };
+
+    let starve = write(
+        "starve.slime",
+        r#"pub fn main() {
+    let ch: Chan<u64> = Chan.bounded(1usize)
+    let started = AtomicU64.new(0u64)
+    let got = AtomicU64.new(0u64)
+    tasks {
+        spawn { let _ = started.fetch_add(1u64); match ch.recv_wait(18446744073709551615u64) { RecvWaitResult.Item(v) => { let _ = got.fetch_add(v) }, _ => { assert false } } }
+        spawn { let _ = started.fetch_add(1u64); match ch.recv_wait(18446744073709551615u64) { RecvWaitResult.Item(v) => { let _ = got.fetch_add(v) }, _ => { assert false } } }
+        spawn { let _ = started.fetch_add(1u64); match ch.recv_wait(18446744073709551615u64) { RecvWaitResult.Item(v) => { let _ = got.fetch_add(v) }, _ => { assert false } } }
+        spawn { let _ = started.fetch_add(1u64); match ch.recv_wait(18446744073709551615u64) { RecvWaitResult.Item(v) => { let _ = got.fetch_add(v) }, _ => { assert false } } }
+        spawn {
+            while started.load() < 4u64 {}
+            for i in 1u64..5u64 {
+                match ch.send_wait(i, 18446744073709551615u64) {
+                    SendWaitResult.Ok => (),
+                    _ => { assert false }
+                }
+            }
+        }
+    }
+    assert got.load() == 10u64
+}"#,
+    );
+
+    let many_body: String = (0..16)
+        .map(|_| "        spawn { match ch.recv_wait(18446744073709551615u64) { RecvWaitResult.Item(v) => { let _ = got.fetch_add(v) }, _ => { assert false } } }\n")
+        .collect();
+    let many = write(
+        "many.slime",
+        &format!(
+            "pub fn main() {{\n    let ch: Chan<u64> = Chan.bounded(1usize)\n    let got = AtomicU64.new(0u64)\n    tasks {{\n{many_body}        spawn {{ for i in 1u64..17u64 {{ match ch.send_wait(i, 18446744073709551615u64) {{ SendWaitResult.Ok => (), _ => {{ assert false }} }} }} }}\n    }}\n    assert got.load() == 136u64\n}}\n"
+        ),
+    );
+    let half_recv: String = (0..8)
+        .map(|_| "        spawn { match ch.recv_wait(18446744073709551615u64) { RecvWaitResult.Item(v) => { let _ = got.fetch_add(v) }, _ => { assert false } } }\n")
+        .collect();
+    let sandwiched = write(
+        "sandwiched.slime",
+        &format!(
+            "pub fn main() {{\n    let ch: Chan<u64> = Chan.rendezvous()\n    let got = AtomicU64.new(0u64)\n    tasks {{\n{half_recv}        spawn {{ for i in 1u64..17u64 {{ match ch.send_wait(i, 18446744073709551615u64) {{ SendWaitResult.Ok => (), _ => {{ assert false }} }} }} }}\n{half_recv}    }}\n    assert got.load() == 136u64\n}}\n"
+        ),
+    );
+    let nested = write(
+        "nested.slime",
+        r#"pub fn main() {
+    let ch: Chan<u64> = Chan.bounded(1usize)
+    let ok = AtomicU64.new(0u64)
+    tasks {
+        spawn {
+            let inner: Chan<u64> = Chan.rendezvous()
+            tasks {
+                spawn { match inner.recv_wait(18446744073709551615u64) { RecvWaitResult.Item(v) => { let _ = ok.fetch_add(v) }, _ => { assert false } } }
+                spawn { match inner.send_wait(42u64, 18446744073709551615u64) { SendWaitResult.Ok => (), _ => { assert false } } }
+            }
+        }
+        spawn { match ch.recv_wait(18446744073709551615u64) { RecvWaitResult.Item(_) => (), _ => { assert false } } }
+        spawn { match ch.send_wait(1u64, 18446744073709551615u64) { SendWaitResult.Ok => (), _ => { assert false } } }
+    }
+    assert ok.load() == 42u64
+}"#,
+    );
+    let types = write(
+        "types.slime",
+        r#"@copy
+struct Pair { a: i64, b: i64 }
+pub fn main() {
+    let cp: Chan<Pair> = Chan.bounded(1usize)
+    match cp.try_send_owned(Pair { a: 7i64, b: 9i64 }) { SendOwnedResult.Ok => (), _ => { assert false } }
+    match cp.try_send_owned(Pair { a: 1i64, b: 2i64 }) { SendOwnedResult.Full(p) => { assert p.a == 1i64 && p.b == 2i64 }, _ => { assert false } }
+    match cp.recv_state() { RecvState.Item(p) => { assert p.a == 7i64 && p.b == 9i64 }, _ => { assert false } }
+    match cp.recv_state() { RecvState.Empty => (), _ => { assert false } }
+    cp.close()
+    match cp.recv_state() { RecvState.Closed => (), _ => { assert false } }
+
+    let cs: Chan<String> = Chan.bounded(1usize)
+    match cs.try_send_owned(String.from("hello")) { SendOwnedResult.Ok => (), _ => { assert false } }
+    match cs.try_send_owned(String.from("overflow")) { SendOwnedResult.Full(s) => { assert s == "overflow" }, _ => { assert false } }
+    match cs.recv_state() { RecvState.Item(s) => { assert s == "hello" }, _ => { assert false } }
+    assert cs.send(String.from("v06"))
+    match cs.recv() { Some(s) => { assert s == "v06" }, None => { assert false } }
+    cs.close()
+    match cs.try_send_owned(String.from("closed")) { SendOwnedResult.Closed(s) => { assert s == "closed" }, _ => { assert false } }
+    match cs.recv_state() { RecvState.Closed => (), _ => { assert false } }
+}"#,
+    );
+    let str_wait = write(
+        "str_wait.slime",
+        r#"pub fn main() {
+    let cs: Chan<String> = Chan.bounded(1usize)
+    match cs.send_wait(String.from("alpha"), 18446744073709551615u64) { SendWaitResult.Ok => (), _ => { assert false } }
+    match cs.send_wait(String.from("beta"), 0u64) { SendWaitResult.TimedOut(s) => { assert s == "beta" }, _ => { assert false } }
+    match cs.recv_wait(18446744073709551615u64) { RecvWaitResult.Item(s) => { assert s == "alpha" }, _ => { assert false } }
+    match cs.recv_wait(0u64) { RecvWaitResult.TimedOut => (), _ => { assert false } }
+    cs.close()
+    match cs.send_wait(String.from("gamma"), 18446744073709551615u64) { SendWaitResult.Closed(s) => { assert s == "gamma" }, _ => { assert false } }
+    match cs.recv_wait(18446744073709551615u64) { RecvWaitResult.Closed => (), _ => { assert false } }
+}"#,
+    );
+    let cancel = write(
+        "cancel.slime",
+        r#"pub fn main() {
+    let ch: Chan<u64> = Chan.bounded(1usize)
+    let started = AtomicU64.new(0u64)
+    tasks {
+        spawn { let _ = started.fetch_add(1u64); match ch.recv_wait(18446744073709551615u64) { RecvWaitResult.Cancelled => (), _ => { assert false } } }
+        spawn { let _ = started.fetch_add(1u64); match ch.recv_wait(18446744073709551615u64) { RecvWaitResult.Cancelled => (), _ => { assert false } } }
+        spawn { let _ = started.fetch_add(1u64); match ch.recv_wait(18446744073709551615u64) { RecvWaitResult.Cancelled => (), _ => { assert false } } }
+        spawn { let _ = started.fetch_add(1u64); match ch.recv_wait(18446744073709551615u64) { RecvWaitResult.Cancelled => (), _ => { assert false } } }
+        spawn {
+            while started.load() < 4u64 {}
+            assert false
+        }
+    }
+}"#,
+    );
+
+    for (path, backends) in [
+        (&starve, &["jit", "native"][..]),
+        (&many, &["jit", "native"][..]),
+        (&sandwiched, &["jit", "native"][..]),
+        (&nested, &["jit", "native"][..]),
+        (&types, &["vm", "jit", "native"][..]),
+        (&str_wait, &["jit", "native"][..]),
+    ] {
+        let p = path.to_str().expect("utf8 path");
+        for backend in backends {
+            let out = slime_cmd(&["run", p, "--no-record", "--backend", backend]);
+            assert!(
+                out.status.success(),
+                "failed {p} on {backend}\n{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    let cp = cancel.to_str().expect("utf8 path");
+    for backend in ["jit", "native"] {
+        let out = slime_cmd(&["run", cp, "--no-record", "--backend", backend]);
+        assert!(!out.status.success(), "cancel test unexpectedly succeeded on {backend}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("Panic") || err.contains("code 5"), "unexpected cancel trap on {backend}: {err}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
 }

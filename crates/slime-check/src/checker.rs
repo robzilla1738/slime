@@ -7126,27 +7126,28 @@ impl<'a> Checker<'a> {
             (H::DbTx, "commit") if args.is_empty() => db_unit(),
             (H::DbTx, "rollback") if args.is_empty() => db_unit(),
             (H::DbRows, "col_count") if args.is_empty() => u32_ty,
-            (H::DbRows, "row_count") if args.is_empty() => u64_ty,
+            (H::DbRows, "row_count") if args.is_empty() => u32_ty,
             (H::DbRows, "col_name") if args.len() == 1 => {
                 check_arg(self, 0, &u32_ty);
                 Ty::Result(Box::new(Ty::String), Box::new(Ty::DbError))
             }
-            (H::DbRows, "col_type") if args.len() == 1 => {
+            (H::DbRows, "cell_type") if args.len() == 2 => {
                 check_arg(self, 0, &u32_ty);
+                check_arg(self, 1, &u32_ty);
                 Ty::Result(Box::new(u32_ty), Box::new(Ty::DbError))
             }
-            (H::DbRows, "get_i64") if args.len() == 2 => {
-                check_arg(self, 0, &u64_ty);
+            (H::DbRows, "cell_i64") if args.len() == 2 => {
+                check_arg(self, 0, &u32_ty);
                 check_arg(self, 1, &u32_ty);
                 Ty::Result(Box::new(i64_ty), Box::new(Ty::DbError))
             }
-            (H::DbRows, "get_f64") if args.len() == 2 => {
-                check_arg(self, 0, &u64_ty);
+            (H::DbRows, "cell_f64") if args.len() == 2 => {
+                check_arg(self, 0, &u32_ty);
                 check_arg(self, 1, &u32_ty);
                 Ty::Result(Box::new(f64_ty), Box::new(Ty::DbError))
             }
-            (H::DbRows, "get_bytes") if args.len() == 2 => {
-                check_arg(self, 0, &u64_ty);
+            (H::DbRows, "cell_bytes") if args.len() == 2 => {
+                check_arg(self, 0, &u32_ty);
                 check_arg(self, 1, &u32_ty);
                 Ty::Result(Box::new(Ty::VecList(Box::new(Ty::Int(IntTy::U8)))), Box::new(Ty::DbError))
             }

@@ -21,6 +21,7 @@
 //! | 12 | `call_dispatch` shadow call-boundary registration | Passes `args.as_ptr()` and `ret_buf.as_mut_ptr()` as `usize` into `ShadowVerifier` | Registered only for the duration of `func(ctx_ptr, args_ptr, ret_ptr)` and popped before returning; no `&mut JitHostState` held across JIT entry. | `trampoline.rs` | Popped unconditionally on return from `func`. | `jit_verify` |
 //! | 13 | `read_trap_capture` / `JitContext.frame_stack_ptr` | Reads `host.frame_stack[0..depth]` via `slice::from_raw_parts` | `frame_stack_ptr` points to `host.frame_stack` with `frame_stack_len` initialized slots for the entire `with_scoped_host` call; no `&mut` borrow overlaps `read_trap_capture`. | `trampoline.rs` | `host.frame_stack` owned by `JitHostState`. | `trap_diagnostics` |
 //! | 14 | `DynamicLib` (`dlopen`/`dlsym`/`dlclose`) | Loads OS shared libraries and resolves raw C function pointers for Cranelift JIT `extern "c"` calls | Valid null-terminated library/symbol paths; handle stays alive as long as any resolved pointer is invoked; caller supplies matching C ABI signature. | `trampoline.rs` | `Drop` calls `dlclose(handle)`. | `tests/t13_dlopen_ffi.rs` |
+//! | 15 | `fiber::TaskFiber` | `mmap`/`mprotect`/`munmap` 256 KiB stack with guard page + `global_asm!` callee-saved register swap (`aarch64`/`x86_64`) | Exclusively owned by one `TaskPool` entry at a time; never holds mutex guards across `yield_pending`; `CURRENT_FIBER` saved/restored around every `resume`. | `conc.rs` (`run_tasks_on_pool`) | `Drop` calls `munmap`. | `chan_v007_wait_progress_and_types` |
 #![allow(unsafe_code)]
 
 use std::ptr::{self, NonNull};
@@ -950,3 +951,335 @@ mod tests {
 // of the Slime heap counter. Thread-local storage has no allocator dependencies.
 #[cfg(test)]
 pub(crate) mod allocation_probe;
+
+/// Lightweight stackful cooperative fiber for JIT `Chan.{recv_wait,send_wait}` parking.
+/// Releases the fixed `TaskPool` worker thread immediately without spawning extra OS threads.
+pub(crate) mod fiber {
+    use std::cell::Cell;
+    use slime_tasks::TaskId;
+
+    #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+    mod imp {
+        use super::*;
+        use std::ffi::c_void;
+        use std::ptr;
+
+        const PROT_NONE: i32 = 0;
+        const PROT_READ: i32 = 1;
+        const PROT_WRITE: i32 = 2;
+        const MAP_PRIVATE: i32 = 0x0002;
+        #[cfg(target_os = "macos")]
+        const MAP_ANON: i32 = 0x1000;
+        #[cfg(target_os = "linux")]
+        const MAP_ANON: i32 = 0x0020;
+        #[cfg(target_os = "macos")]
+        const SC_PAGESIZE: i32 = 29;
+        #[cfg(target_os = "linux")]
+        const SC_PAGESIZE: i32 = 30;
+        const STACK_BYTES: usize = 256 * 1024;
+        const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
+
+        extern "C" {
+            fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
+            fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
+            fn munmap(addr: *mut c_void, len: usize) -> i32;
+            fn sysconf(name: i32) -> isize;
+            fn slime_cl_fiber_swap(from: *mut FiberCtx, to: *const FiberCtx);
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        #[repr(C, align(16))]
+        #[derive(Default)]
+        struct FiberCtx {
+            r: [u64; 22], // x19..x28, x29, x30, sp, d8..d15
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[repr(C, align(16))]
+        #[derive(Default)]
+        struct FiberCtx {
+            r: [u64; 8], // rbx, rbp, r12..r15, rsp, rip
+        }
+
+        #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+        core::arch::global_asm!(
+            ".text",
+            ".p2align 2",
+            ".globl _slime_cl_fiber_swap",
+            "_slime_cl_fiber_swap:",
+            "stp x19, x20, [x0, #0]",
+            "stp x21, x22, [x0, #16]",
+            "stp x23, x24, [x0, #32]",
+            "stp x25, x26, [x0, #48]",
+            "stp x27, x28, [x0, #64]",
+            "stp x29, x30, [x0, #80]",
+            "mov x2, sp",
+            "str x2, [x0, #96]",
+            "stp d8, d9, [x0, #104]",
+            "stp d10, d11, [x0, #120]",
+            "stp d12, d13, [x0, #136]",
+            "stp d14, d15, [x0, #152]",
+            "ldp x19, x20, [x1, #0]",
+            "ldp x21, x22, [x1, #16]",
+            "ldp x23, x24, [x1, #32]",
+            "ldp x25, x26, [x1, #48]",
+            "ldp x27, x28, [x1, #64]",
+            "ldp x29, x30, [x1, #80]",
+            "ldr x2, [x1, #96]",
+            "mov sp, x2",
+            "ldp d8, d9, [x1, #104]",
+            "ldp d10, d11, [x1, #120]",
+            "ldp d12, d13, [x1, #136]",
+            "ldp d14, d15, [x1, #152]",
+            "ret",
+        );
+
+        #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+        core::arch::global_asm!(
+            ".text",
+            ".p2align 2",
+            ".globl slime_cl_fiber_swap",
+            "slime_cl_fiber_swap:",
+            "stp x19, x20, [x0, #0]",
+            "stp x21, x22, [x0, #16]",
+            "stp x23, x24, [x0, #32]",
+            "stp x25, x26, [x0, #48]",
+            "stp x27, x28, [x0, #64]",
+            "stp x29, x30, [x0, #80]",
+            "mov x2, sp",
+            "str x2, [x0, #96]",
+            "stp d8, d9, [x0, #104]",
+            "stp d10, d11, [x0, #120]",
+            "stp d12, d13, [x0, #136]",
+            "stp d14, d15, [x0, #152]",
+            "ldp x19, x20, [x1, #0]",
+            "ldp x21, x22, [x1, #16]",
+            "ldp x23, x24, [x1, #32]",
+            "ldp x25, x26, [x1, #48]",
+            "ldp x27, x28, [x1, #64]",
+            "ldp x29, x30, [x1, #80]",
+            "ldr x2, [x1, #96]",
+            "mov sp, x2",
+            "ldp d8, d9, [x1, #104]",
+            "ldp d10, d11, [x1, #120]",
+            "ldp d12, d13, [x1, #136]",
+            "ldp d14, d15, [x1, #152]",
+            "ret",
+        );
+
+        #[cfg(all(target_arch = "x86_64", target_vendor = "apple"))]
+        core::arch::global_asm!(
+            ".text",
+            ".p2align 4",
+            ".globl _slime_cl_fiber_swap",
+            "_slime_cl_fiber_swap:",
+            "mov %rbx, 0(%rdi)",
+            "mov %rbp, 8(%rdi)",
+            "mov %r12, 16(%rdi)",
+            "mov %r13, 24(%rdi)",
+            "mov %r14, 32(%rdi)",
+            "mov %r15, 40(%rdi)",
+            "lea 8(%rsp), %rax",
+            "mov %rax, 48(%rdi)",
+            "mov (%rsp), %rax",
+            "mov %rax, 56(%rdi)",
+            "mov 0(%rsi), %rbx",
+            "mov 8(%rsi), %rbp",
+            "mov 16(%rsi), %r12",
+            "mov 24(%rsi), %r13",
+            "mov 32(%rsi), %r14",
+            "mov 40(%rsi), %r15",
+            "mov 48(%rsi), %rsp",
+            "jmp *56(%rsi)",
+        );
+
+        #[cfg(all(target_arch = "x86_64", not(target_vendor = "apple")))]
+        core::arch::global_asm!(
+            ".text",
+            ".p2align 4",
+            ".globl slime_cl_fiber_swap",
+            "slime_cl_fiber_swap:",
+            "mov %rbx, 0(%rdi)",
+            "mov %rbp, 8(%rdi)",
+            "mov %r12, 16(%rdi)",
+            "mov %r13, 24(%rdi)",
+            "mov %r14, 32(%rdi)",
+            "mov %r15, 40(%rdi)",
+            "lea 8(%rsp), %rax",
+            "mov %rax, 48(%rdi)",
+            "mov (%rsp), %rax",
+            "mov %rax, 56(%rdi)",
+            "mov 0(%rsi), %rbx",
+            "mov 8(%rsi), %rbp",
+            "mov 16(%rsi), %r12",
+            "mov 24(%rsi), %r13",
+            "mov 32(%rsi), %r14",
+            "mov 40(%rsi), %r15",
+            "mov 48(%rsi), %rsp",
+            "jmp *56(%rsi)",
+        );
+
+        thread_local! {
+            static CURRENT_FIBER: Cell<*mut TaskFiber> = const { Cell::new(ptr::null_mut()) };
+        }
+
+        pub(crate) struct TaskFiber {
+            ctx: FiberCtx,
+            worker_ctx: FiberCtx,
+            map_base: *mut c_void,
+            map_size: usize,
+            tid: TaskId,
+            cancelled: bool,
+            done: bool,
+            entry: Option<Box<dyn FnOnce() + Send>>,
+        }
+
+        // SAFETY: A TaskFiber is exclusively owned by a single TaskPool slot at any time
+        // and only executes on one worker thread between yields.
+        unsafe impl Send for TaskFiber {}
+
+        extern "C" fn fiber_trampoline() {
+            let f_ptr = CURRENT_FIBER.with(Cell::get);
+            // SAFETY: `fiber_trampoline` is only entered from `TaskFiber::resume`,
+            // which sets `CURRENT_FIBER` to a valid, exclusively owned `TaskFiber`.
+            let entry = unsafe { (*f_ptr).entry.take() };
+            if let Some(f) = entry {
+                f();
+            }
+            unsafe {
+                (*f_ptr).done = true;
+                slime_cl_fiber_swap(&mut (*f_ptr).ctx, &(*f_ptr).worker_ctx);
+            }
+        }
+
+        impl TaskFiber {
+            pub(crate) fn new(tid: TaskId, entry: Box<dyn FnOnce() + Send>) -> Option<Self> {
+                // SAFETY: Anonymous private mapping with a PROT_NONE guard page.
+                unsafe {
+                    let ps = sysconf(SC_PAGESIZE);
+                    let guard = if ps > 0 { ps as usize } else { 4096 };
+                    let total = guard + STACK_BYTES;
+                    let base = mmap(ptr::null_mut(), total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+                    if base == MAP_FAILED {
+                        return None;
+                    }
+                    if mprotect(base, guard, PROT_NONE) != 0 {
+                        munmap(base, total);
+                        return None;
+                    }
+                    let stack_top = (base as usize + total) & !15usize;
+                    let mut ctx = FiberCtx::default();
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        ctx.r[11] = fiber_trampoline as *const () as usize as u64;
+                        ctx.r[12] = stack_top as u64;
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        let sp = stack_top - 16;
+                        *(sp as *mut u64) = 0;
+                        ctx.r[6] = sp as u64;
+                        ctx.r[7] = fiber_trampoline as *const () as usize as u64;
+                    }
+                    Some(Self {
+                        ctx,
+                        worker_ctx: FiberCtx::default(),
+                        map_base: base,
+                        map_size: total,
+                        tid,
+                        cancelled: false,
+                        done: false,
+                        entry: Some(entry),
+                    })
+                }
+            }
+
+            pub(crate) fn set_cancelled(&mut self, cancelled: bool) {
+                self.cancelled = cancelled;
+            }
+
+            /// Resume execution until the fiber either parks (`false`) or completes (`true`).
+            pub(crate) fn resume(&mut self) -> bool {
+                if self.done {
+                    return true;
+                }
+                let prev = CURRENT_FIBER.with(|c| c.replace(self as *mut TaskFiber));
+                // SAFETY: `self` is pinned in place for the duration of this call via `&mut self`
+                // and exclusively owned by the current worker thread.
+                unsafe {
+                    slime_cl_fiber_swap(&mut self.worker_ctx, &self.ctx);
+                }
+                CURRENT_FIBER.with(|c| c.set(prev));
+                self.done
+            }
+        }
+
+        impl Drop for TaskFiber {
+            fn drop(&mut self) {
+                if !self.map_base.is_null() {
+                    // SAFETY: `map_base`/`map_size` come directly from `mmap` in `new`.
+                    unsafe {
+                        munmap(self.map_base, self.map_size);
+                    }
+                }
+            }
+        }
+
+        pub(crate) fn current_task_id() -> Option<TaskId> {
+            let p = CURRENT_FIBER.with(Cell::get);
+            if p.is_null() {
+                None
+            } else {
+                // SAFETY: non-null `CURRENT_FIBER` points to the live executing fiber.
+                Some(unsafe { (*p).tid })
+            }
+        }
+
+        pub(crate) fn current_is_cancelled() -> bool {
+            let p = CURRENT_FIBER.with(Cell::get);
+            if p.is_null() {
+                false
+            } else {
+                // SAFETY: non-null `CURRENT_FIBER` points to the live executing fiber.
+                unsafe { (*p).cancelled }
+            }
+        }
+
+        pub(crate) fn yield_pending() {
+            let p = CURRENT_FIBER.with(Cell::get);
+            if p.is_null() {
+                std::thread::yield_now();
+                return;
+            }
+            // SAFETY: swaps back to the worker context saved by `TaskFiber::resume`.
+            unsafe {
+                slime_cl_fiber_swap(&mut (*p).ctx, &(*p).worker_ctx);
+            }
+        }
+    }
+
+    #[cfg(not(all(unix, any(target_arch = "aarch64", target_arch = "x86_64"))))]
+    mod imp {
+        use super::*;
+        pub(crate) struct TaskFiber {
+            entry: Option<Box<dyn FnOnce() + Send>>,
+        }
+        impl TaskFiber {
+            pub(crate) fn new(_tid: TaskId, entry: Box<dyn FnOnce() + Send>) -> Option<Self> {
+                Some(Self { entry: Some(entry) })
+            }
+            pub(crate) fn set_cancelled(&mut self, _cancelled: bool) {}
+            pub(crate) fn resume(&mut self) -> bool {
+                if let Some(f) = self.entry.take() {
+                    f();
+                }
+                true
+            }
+        }
+        pub(crate) fn current_task_id() -> Option<TaskId> { None }
+        pub(crate) fn current_is_cancelled() -> bool { false }
+        pub(crate) fn yield_pending() { std::thread::yield_now(); }
+    }
+
+    pub(crate) use imp::{current_is_cancelled, current_task_id, yield_pending, TaskFiber};
+}
