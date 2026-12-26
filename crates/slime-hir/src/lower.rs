@@ -2375,6 +2375,26 @@ impl<'a> LowerCtx<'a> {
                     } else {
                         user_res
                     }
+                } else if segments.len() == 1
+                    && path.segments[0].generics.len() == 1
+                    && segments[0] == "dyn"
+                {
+                    let user_res = self.resolve_type_path(&segments, path.span);
+                    if user_res == Resolution::Error {
+                        Resolution::Builtin(BuiltinSym::DynTrait)
+                    } else {
+                        user_res
+                    }
+                } else if segments.len() == 1
+                    && path.segments[0].generics.len() == 1
+                    && matches!(segments[0].as_str(), "Fn" | "FnMut" | "FnOnce")
+                {
+                    let sym = match segments[0].as_str() {
+                        "Fn" => BuiltinSym::ClosureFn,
+                        "FnMut" => BuiltinSym::ClosureFnMut,
+                        _ => BuiltinSym::ClosureFnOnce,
+                    };
+                    Resolution::Builtin(sym)
                 } else {
                     self.resolve_type_path(&segments, path.span)
                 };

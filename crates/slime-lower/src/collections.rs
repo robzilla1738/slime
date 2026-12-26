@@ -1489,7 +1489,13 @@ impl MirLowerCtx<'_> {
                 unit
             }
             "push" => {
-                let value = self.collection_arg(b, &args[0].value, s);
+                let value = if matches!(rows.elem, Type::Struct(sid) if self.module.fat_ptr_structs.contains_key(&sid) || self.module.shared_structs.contains_key(&sid)) {
+                    let v = self.lower_expr_coerced(b, &args[0].value, &rows.elem, s);
+                    t10::mark_moved_expr(b, &args[0].value);
+                    v
+                } else {
+                    self.collection_arg(b, &args[0].value, s)
+                };
                 rows.push(b, value, s);
                 unit
             }

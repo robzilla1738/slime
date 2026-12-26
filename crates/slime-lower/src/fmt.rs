@@ -397,6 +397,21 @@ impl ByteSink {
         } else {
             emit_cast(bc, CastKind::F32ToF64, val, Type::F64, span)
         };
+        // Guard NaN/Inf and out-of-i64-range magnitudes before `F64ToI64Checked`.
+        let is_nan = bc.value(
+            Type::Bool,
+            Rvalue::BinaryOp { op: BinOp::Ne, lhs: f.clone(), rhs: f.clone() },
+            span,
+        );
+        let nan_bb = bc.func.add_block();
+        let not_nan_bb = bc.func.add_block();
+        let done_all_bb = bc.func.add_block();
+        bc.fork(is_nan, nan_bb, not_nan_bb, span);
+        bc.cur_block = nan_bb;
+        self.push_lit(bc, "NaN", span);
+        bc.jumps(done_all_bb);
+
+        bc.cur_block = not_nan_bb;
         let prec = spec.precision.unwrap_or(2);
         let neg = bc.value(
             Type::Bool,
@@ -418,10 +433,46 @@ impl ByteSink {
         bc.jumps(mid_bb);
         bc.cur_block = mid_bb;
 
+        let is_inf = bc.value(
+            Type::Bool,
+            Rvalue::BinaryOp { op: BinOp::Eq, lhs: Operand::copy_local(abs_f), rhs: Operand::Const(ConstValue::F64(f64::INFINITY)) },
+            span,
+        );
+        let inf_bb = bc.func.add_block();
+        let fin_bb = bc.func.add_block();
+        bc.fork(is_inf, inf_bb, fin_bb, span);
+        bc.cur_block = inf_bb;
+        self.push_lit(bc, "Inf", span);
+        bc.jumps(done_all_bb);
+
+        bc.cur_block = fin_bb;
         let mut scale_f = 1.0f64;
         for _ in 0..prec {
             scale_f *= 10.0;
         }
+        let max_safe = (i64::MAX as f64) * 0.5 / scale_f;
+        let too_big = bc.value(
+            Type::Bool,
+            Rvalue::BinaryOp { op: BinOp::Gt, lhs: Operand::copy_local(abs_f), rhs: Operand::Const(ConstValue::F64(max_safe)) },
+            span,
+        );
+        let big_bb = bc.func.add_block();
+        let small_bb = bc.func.add_block();
+        bc.fork(too_big, big_bb, small_bb, span);
+        bc.cur_block = big_bb;
+        if matches!(self, Self::Print) {
+            bc.emit(Statement::Print {
+                format: slime_mir::PrintFormat::F64,
+                value: Some(Operand::copy_local(abs_f)),
+                newline: false,
+                span,
+            });
+        } else {
+            self.push_lit(bc, "Inf", span);
+        }
+        bc.jumps(done_all_bb);
+
+        bc.cur_block = small_bb;
         let scaled = bc.value(
             Type::F64,
             Rvalue::BinaryOp { op: BinOp::FMul, lhs: Operand::copy_local(abs_f), rhs: Operand::Const(ConstValue::F64(scale_f)) },
@@ -467,6 +518,8 @@ impl ByteSink {
                 div = (div / 10).max(1);
             }
         }
+        bc.jumps(done_all_bb);
+        bc.cur_block = done_all_bb;
     }
 }
 

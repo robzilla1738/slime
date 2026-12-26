@@ -1,0 +1,488 @@
+//! T10 semantic helpers: acyclic `Shared<T>`, `dyn Trait`/`Box<dyn Trait>`, stored closures,
+//! operator traits, `From` conversion on `?`, and fused iterator chains.
+
+use std::collections::HashSet;
+
+use slime_hir::{DefId, HirModule, Resolution};
+use slime_syntax::ast::ParamMode;
+
+use crate::checker::{resolve_hir_type, Checker};
+use crate::ty::{subst_ty, ClosureKind, InferKind, IntTy, Ty};
+
+/// Checks whether `ty` contains any interior mutability forbidden inside acyclic `Shared<T>`.
+///
+/// Rejects `MutView`, raw `MutPtr`, and nominal types named `Lock`, `Atomic*`, or `MutPtr`
+/// recursively (making `Shared<T>` reference cycles unconstructible in safe Slime).
+pub(super) fn contains_interior_mutability(hir: &HirModule, ty: &Ty) -> Option<String> {
+    let mut visited = HashSet::new();
+    interior_mut_inner(hir, ty, &mut visited)
+}
+
+fn interior_mut_inner(hir: &HirModule, ty: &Ty, visited: &mut HashSet<DefId>) -> Option<String> {
+    match ty {
+        Ty::MutView(_) => Some("mutable view `mut ...`".to_owned()),
+        Ty::Named(did, args) => {
+            if let Some(s) = hir.structs.get(did) {
+                if is_mutable_interior_name(&s.name) {
+                    return Some(format!("`{}`", s.name));
+                }
+                if !visited.insert(*did) {
+                    return None;
+                }
+                for f in &s.fields {
+                    let fty = subst_ty(&resolve_hir_type(hir, &f.ty), args);
+                    if let Some(why) = interior_mut_inner(hir, &fty, visited) {
+                        visited.remove(did);
+                        return Some(why);
+                    }
+                }
+                visited.remove(did);
+            } else if let Some(e) = hir.enums.get(did) {
+                if is_mutable_interior_name(&e.name) {
+                    return Some(format!("`{}`", e.name));
+                }
+                if !visited.insert(*did) {
+                    return None;
+                }
+                for v in &e.variants {
+                    let payload_tys: Vec<Ty> = match &v.kind {
+                        slime_hir::HirVariantKind::Unit => Vec::new(),
+                        slime_hir::HirVariantKind::Tuple(ts) => {
+                            ts.iter().map(|t| subst_ty(&resolve_hir_type(hir, t), args)).collect()
+                        }
+                        slime_hir::HirVariantKind::Struct(fs) => {
+                            fs.iter().map(|f| subst_ty(&resolve_hir_type(hir, &f.ty), args)).collect()
+                        }
+                    };
+                    for pty in &payload_tys {
+                        if let Some(why) = interior_mut_inner(hir, pty, visited) {
+                            visited.remove(did);
+                            return Some(why);
+                        }
+                    }
+                }
+                visited.remove(did);
+            }
+            for a in args {
+                if let Some(why) = interior_mut_inner(hir, a, visited) {
+                    return Some(why);
+                }
+            }
+            None
+        }
+        Ty::Option(t) | Ty::VecList(t) | Ty::Table(t) | Ty::Columns(t) | Ty::Set(t)
+        | Ty::Array(t, _) | Ty::Slice(t) | Ty::View(t) | Ty::Owned(t) | Ty::Shared(t) => {
+            interior_mut_inner(hir, t, visited)
+        }
+        Ty::Result(a, b) | Ty::Map(a, b) | Ty::MapEntry(a, b) => {
+            interior_mut_inner(hir, a, visited).or_else(|| interior_mut_inner(hir, b, visited))
+        }
+        Ty::Tuple(ts) => ts.iter().find_map(|t| interior_mut_inner(hir, t, visited)),
+        Ty::Closure { kind: ClosureKind::FnMut, .. } => Some("mutable closure `FnMut`".to_owned()),
+        Ty::Closure { kind: ClosureKind::FnOnce, .. } => Some("consuming closure `FnOnce`".to_owned()),
+        Ty::DynTrait(_) => Some("borrowed trait object `dyn ...`".to_owned()),
+        Ty::BoxDyn(_) => Some("erased heap trait object `Box<dyn ...>`".to_owned()),
+        _ => None,
+    }
+}
+
+fn is_mutable_interior_name(name: &str) -> bool {
+    matches!(name, "Lock" | "MutPtr" | "Cell" | "RefCell" | "Mutex")
+        || name.starts_with("Atomic")
+}
+
+/// Returns `true` if `ty` directly or transitively stores a borrowed `dyn Trait` fat pointer.
+pub(super) fn contains_dyn_trait(hir: &HirModule, ty: &Ty) -> bool {
+    let mut visited = HashSet::new();
+    dyn_trait_inner(hir, ty, &mut visited)
+}
+
+fn dyn_trait_inner(hir: &HirModule, ty: &Ty, visited: &mut HashSet<DefId>) -> bool {
+    match ty {
+        Ty::DynTrait(_) => true,
+        Ty::Option(t) | Ty::Array(t, _) | Ty::VecList(t) | Ty::Table(t) | Ty::Columns(t)
+        | Ty::Set(t) | Ty::Slice(t) | Ty::View(t) | Ty::MutView(t) | Ty::Owned(t) | Ty::Shared(t) => {
+            dyn_trait_inner(hir, t, visited)
+        }
+        Ty::Result(a, b) | Ty::Map(a, b) | Ty::MapEntry(a, b) => {
+            dyn_trait_inner(hir, a, visited) || dyn_trait_inner(hir, b, visited)
+        }
+        Ty::Tuple(ts) => ts.iter().any(|t| dyn_trait_inner(hir, t, visited)),
+        Ty::Named(did, args) => {
+            if !visited.insert(*did) {
+                return false;
+            }
+            let found = hir.structs.get(did).is_some_and(|s| {
+                s.fields.iter().any(|f| {
+                    dyn_trait_inner(hir, &subst_ty(&resolve_hir_type(hir, &f.ty), args), visited)
+                })
+            }) || hir.enums.get(did).is_some_and(|e| {
+                e.variants.iter().any(|v| match &v.kind {
+                    slime_hir::HirVariantKind::Unit => false,
+                    slime_hir::HirVariantKind::Tuple(ts) => ts
+                        .iter()
+                        .any(|t| dyn_trait_inner(hir, &subst_ty(&resolve_hir_type(hir, t), args), visited)),
+                    slime_hir::HirVariantKind::Struct(fs) => fs
+                        .iter()
+                        .any(|f| dyn_trait_inner(hir, &subst_ty(&resolve_hir_type(hir, &f.ty), args), visited)),
+                })
+            });
+            visited.remove(did);
+            found || args.iter().any(|a| dyn_trait_inner(hir, a, visited))
+        }
+        _ => false,
+    }
+}
+
+/// Returns a short label if `ty` requires heap/runtime dispatch forbidden in `@no_alloc` / `@gpu`.
+pub(super) fn t10_heap_feature_name(hir: &HirModule, ty: &Ty) -> Option<&'static str> {
+    let mut visited = HashSet::new();
+    heap_feature_inner(hir, ty, &mut visited)
+}
+
+fn heap_feature_inner(
+    hir: &HirModule,
+    ty: &Ty,
+    visited: &mut HashSet<DefId>,
+) -> Option<&'static str> {
+    match ty {
+        Ty::Shared(_) => Some("Shared<T>"),
+        Ty::BoxDyn(_) => Some("Box<dyn Trait>"),
+        Ty::Closure { .. } => Some("stored closure (Fn/FnMut/FnOnce)"),
+        Ty::Option(t) | Ty::Array(t, _) | Ty::VecList(t) | Ty::Table(t) | Ty::Columns(t)
+        | Ty::Set(t) | Ty::Slice(t) | Ty::View(t) | Ty::MutView(t) | Ty::Owned(t) => {
+            heap_feature_inner(hir, t, visited)
+        }
+        Ty::Result(a, b) | Ty::Map(a, b) => {
+            heap_feature_inner(hir, a, visited).or_else(|| heap_feature_inner(hir, b, visited))
+        }
+        Ty::Tuple(ts) => ts.iter().find_map(|t| heap_feature_inner(hir, t, visited)),
+        Ty::Named(did, args) => {
+            if !visited.insert(*did) {
+                return None;
+            }
+            let found = if let Some(s) = hir.structs.get(did) {
+                s.fields.iter().find_map(|f| {
+                    let fty = subst_ty(&resolve_hir_type(hir, &f.ty), args);
+                    heap_feature_inner(hir, &fty, visited)
+                })
+            } else if let Some(e) = hir.enums.get(did) {
+                e.variants.iter().find_map(|v| match &v.kind {
+                    slime_hir::HirVariantKind::Unit => None,
+                    slime_hir::HirVariantKind::Tuple(ts) => ts.iter().find_map(|t| {
+                        let pty = subst_ty(&resolve_hir_type(hir, t), args);
+                        heap_feature_inner(hir, &pty, visited)
+                    }),
+                    slime_hir::HirVariantKind::Struct(fs) => fs.iter().find_map(|f| {
+                        let fty = subst_ty(&resolve_hir_type(hir, &f.ty), args);
+                        heap_feature_inner(hir, &fty, visited)
+                    }),
+                })
+            } else {
+                None
+            };
+            visited.remove(did);
+            found.or_else(|| args.iter().find_map(|a| heap_feature_inner(hir, a, visited)))
+        }
+        _ => None,
+    }
+}
+
+/// Returns `true` if nominal type `ty` implements trait `trait_id`.
+pub(super) fn implements_trait(hir: &HirModule, ty: &Ty, trait_id: DefId) -> bool {
+    let Ty::Named(did, _) = ty else { return false };
+    hir.impls.iter().any(|imp| {
+        imp.trait_id == Some(trait_id)
+            && matches!(&imp.target.kind, slime_hir::HirTypeKind::Named { res: Resolution::Def(t), .. } if t == did)
+    })
+}
+
+/// Finds an operator trait impl (`Add`, `Sub`, `Mul`, `Div`, `Neg`, `Index`) for `ty`.
+pub(super) fn find_op_trait_method(
+    hir: &HirModule,
+    ty: &Ty,
+    trait_name: &str,
+    method_name: &str,
+) -> Option<(DefId, DefId)> {
+    let Ty::Named(did, _) = ty else { return None };
+    let trait_id = hir
+        .traits
+        .values()
+        .find(|t| t.name == trait_name)
+        .map(|t| t.def_id)?;
+    let cand = hir
+        .all_trait_impl_methods
+        .get(&(*did, method_name.to_owned()))?
+        .iter()
+        .find(|c| c.trait_id == trait_id)?;
+    Some((trait_id, cand.fn_id))
+}
+
+/// Finds a `From` impl converting `src_ty` -> `dst_ty` (`impl From for Dst { fn from(e: Src) -> Dst }`).
+pub(super) fn find_from_impl(hir: &HirModule, dst_ty: &Ty, src_ty: &Ty) -> Option<DefId> {
+    let Ty::Named(dst_id, _) = dst_ty else { return None };
+    let from_trait_id = hir.traits.values().find(|t| t.name == "From")?.def_id;
+    let cands = hir.all_trait_impl_methods.get(&(*dst_id, "from".to_owned()))?;
+    for c in cands {
+        if c.trait_id != from_trait_id {
+            continue;
+        }
+        let Some(f) = hir.fns.get(&c.fn_id) else { continue };
+        let Some(p0) = f.params.first() else { continue };
+        let Some(pty) = p0.ty.as_ref() else { continue };
+        let resolved_param = resolve_hir_type(hir, pty);
+        if resolved_param == *src_ty {
+            return Some(c.fn_id);
+        }
+    }
+    None
+}
+
+impl Checker<'_> {
+    /// Checks a method call on `Ty::DynTrait` or `Ty::BoxDyn` against the trait's method table.
+    pub(super) fn check_dyn_trait_method(
+        &mut self,
+        base: &slime_hir::HirExpr,
+        trait_id: DefId,
+        is_box: bool,
+        method: &str,
+        args: &[slime_hir::HirCallArg],
+        call_span: slime_diagnostics::Span,
+    ) -> Ty {
+        let Some(tr) = self.hir.traits.get(&trait_id).cloned() else {
+            return Ty::Error;
+        };
+        for mid in &tr.methods {
+            let Some(mfn) = self.hir.fns.get(mid).cloned() else { continue };
+            if mfn.name != method {
+                continue;
+            }
+            if mfn
+                .params
+                .first()
+                .is_some_and(|p| p.name == "self" && p.mode == ParamMode::Mut)
+            {
+                let mutable_box = is_box
+                    && self
+                        .place_root_local(base)
+                        .and_then(|id| self.hir.local(id))
+                        .is_some_and(|l| l.is_mut);
+                if !mutable_box {
+                    self.diagnostics.push(
+                        slime_diagnostics::Diagnostic::error(format!(
+                            "cannot call `mut self` trait method `{}.{method}` on immutable `{}`",
+                            tr.name,
+                            if is_box { "Box<dyn ...>" } else { "dyn ..." }
+                        ))
+                        .with_code("E0405")
+                        .with_primary(base.span, "mutable receiver required"),
+                    );
+                }
+            }
+            let non_self: Vec<_> = mfn
+                .params
+                .iter()
+                .filter(|p| p.name != "self")
+                .collect();
+            if args.len() != non_self.len() {
+                self.diagnostics.push(
+                    slime_diagnostics::Diagnostic::error(format!(
+                        "`{}.{method}` expects {} argument(s), got {}",
+                        tr.name,
+                        non_self.len(),
+                        args.len()
+                    ))
+                    .with_code("E0309")
+                    .with_primary(call_span, "argument count mismatch"),
+                );
+            }
+            for (a, p) in args.iter().zip(non_self.iter()) {
+                let expected = p
+                    .ty
+                    .as_ref()
+                    .map(|t| self.lower_hir_type(t))
+                    .unwrap_or(Ty::Error);
+                let got = self.check_expr(&a.value, Some(&expected));
+                if !self.can_coerce_t10(&got, &expected) && !self.tctx.unify_coerce(&got, &expected) {
+                    self.type_mismatch(a.span, &expected, &got);
+                }
+            }
+            return mfn
+                .ret
+                .as_ref()
+                .map(|t| self.lower_hir_type(t))
+                .unwrap_or(Ty::Unit);
+        }
+        self.diagnostics.push(
+            slime_diagnostics::Diagnostic::error(format!(
+                "no method named `{method}` found on trait `{}`",
+                tr.name
+            ))
+            .with_code("E0310")
+            .with_primary(call_span, "unknown trait method"),
+        );
+        Ty::Error
+    }
+
+    /// Returns `true` if `actual` implicitly coerces to `expected` via `T10` (`dyn Trait` / `Box<dyn Trait>` / `Fn*`).
+    pub(super) fn can_coerce_t10(&mut self, actual: &Ty, expected: &Ty) -> bool {
+        let a = self.tctx.resolve(actual);
+        let e = self.tctx.resolve(expected);
+        match (&a, &e) {
+            (Ty::Named(_, _), Ty::DynTrait(tid)) => implements_trait(self.hir, &a, *tid),
+            (Ty::BoxDyn(aid), Ty::DynTrait(tid)) => aid == tid,
+            (Ty::BoxDyn(aid), Ty::BoxDyn(tid)) => aid == tid,
+            (Ty::DynTrait(aid), Ty::DynTrait(tid)) => aid == tid,
+            (
+                Ty::Fn { params: pa, ret: ra, .. },
+                Ty::Closure { params: pb, ret: rb, .. },
+            ) if pa.len() == pb.len() => {
+                pa.iter()
+                    .zip(pb.iter())
+                    .all(|((_, ta), (_, tb))| self.tctx.unify_coerce(ta, tb))
+                    && self.tctx.unify_coerce(ra, rb)
+            }
+            _ => false,
+        }
+    }
+
+    /// Rejects non-inline closure arguments on fused iterator adapters (`E0313`).
+    fn require_inline_iter_closure(&mut self, expr: &slime_hir::HirExpr, method: &str) {
+        if !matches!(expr.kind, slime_hir::HirExprKind::Closure { .. }) {
+            self.diagnostics.push(
+                slime_diagnostics::Diagnostic::error(format!(
+                    "`{method}` requires an inline closure literal for zero-allocation fusion"
+                ))
+                .with_code("E0313")
+                .with_primary(expr.span, "write the closure inline (`|x| ...`)"),
+            );
+        }
+    }
+
+    /// Checks zero-allocation fused iterator chain methods on `Ty::Iter<T>`.
+    pub(super) fn check_iter_method(
+        &mut self,
+        elem: &Ty,
+        method: &str,
+        args: &[slime_hir::HirCallArg],
+        call_span: slime_diagnostics::Span,
+    ) -> Option<Ty> {
+        match method {
+            "filter" => {
+                if args.len() != 1 {
+                    self.diagnostics.push(
+                        slime_diagnostics::Diagnostic::error("`filter` expects 1 predicate closure")
+                            .with_code("E0309")
+                            .with_primary(call_span, "expected 1 argument"),
+                    );
+                    return Some(Ty::Iter(Box::new(elem.clone())));
+                }
+                self.require_inline_iter_closure(&args[0].value, "filter");
+                let pred = Ty::Fn {
+                    params: vec![(ParamMode::Read, elem.clone())],
+                    ret: Box::new(Ty::Bool),
+                    needs: Vec::new(),
+                };
+                self.require_inline_iter_closure(&args[0].value, method);
+                let got = self.check_expr(&args[0].value, Some(&pred));
+                if !self.tctx.unify(&got, &pred) {
+                    self.type_mismatch(args[0].span, &pred, &got);
+                }
+                Some(Ty::Iter(Box::new(elem.clone())))
+            }
+            "map" => {
+                if args.len() != 1 {
+                    self.diagnostics.push(
+                        slime_diagnostics::Diagnostic::error("`map` expects 1 transform closure")
+                            .with_code("E0309")
+                            .with_primary(call_span, "expected 1 argument"),
+                    );
+                    return Some(Ty::Iter(Box::new(Ty::Error)));
+                }
+                let out_elem = self.tctx.fresh(InferKind::General);
+                self.require_inline_iter_closure(&args[0].value, "map");
+                let mapper = Ty::Fn {
+                    params: vec![(ParamMode::Read, elem.clone())],
+                    ret: Box::new(out_elem.clone()),
+                    needs: Vec::new(),
+                };
+                let got = self.check_expr(&args[0].value, Some(&mapper));
+                if !self.tctx.unify(&got, &mapper) {
+                    self.type_mismatch(args[0].span, &mapper, &got);
+                }
+                Some(Ty::Iter(Box::new(self.tctx.resolve(&out_elem))))
+            }
+            "fold" => {
+                if args.len() != 2 {
+                    self.diagnostics.push(
+                        slime_diagnostics::Diagnostic::error("`fold` expects `(init, |acc, item| ...)`")
+                            .with_code("E0309")
+                            .with_primary(call_span, "expected 2 arguments"),
+                    );
+                    return Some(Ty::Error);
+                }
+                let acc_ty = self.check_expr(&args[0].value, None);
+                self.require_inline_iter_closure(&args[1].value, "fold");
+                let acc_ty = self.tctx.zonk(&acc_ty, true);
+                let step = Ty::Fn {
+                    params: vec![(ParamMode::Read, acc_ty.clone()), (ParamMode::Read, elem.clone())],
+                    ret: Box::new(acc_ty.clone()),
+                    needs: Vec::new(),
+                };
+                let got = self.check_expr(&args[1].value, Some(&step));
+                if !self.tctx.unify(&got, &step) {
+                    self.type_mismatch(args[1].span, &step, &got);
+                }
+                Some(acc_ty)
+            }
+            "sum" => Some(elem.clone()),
+            "count" => Some(Ty::Int(IntTy::Usize)),
+            "any" | "all" => {
+                if args.len() != 1 {
+                    self.diagnostics.push(
+                        slime_diagnostics::Diagnostic::error(format!("`{method}` expects 1 predicate closure"))
+                            .with_code("E0309")
+                            .with_primary(call_span, "expected 1 argument"),
+                    );
+                    return Some(Ty::Bool);
+                }
+                let pred = Ty::Fn {
+                    params: vec![(ParamMode::Read, elem.clone())],
+                    ret: Box::new(Ty::Bool),
+                    needs: Vec::new(),
+                };
+                self.require_inline_iter_closure(&args[0].value, method);
+                let got = self.check_expr(&args[0].value, Some(&pred));
+                if !self.tctx.unify(&got, &pred) {
+                    self.type_mismatch(args[0].span, &pred, &got);
+                }
+                Some(Ty::Bool)
+            }
+            "collect" => Some(Ty::VecList(Box::new(elem.clone()))),
+            _ => None,
+        }
+    }
+
+    /// Emits `E0331` / `E0510` if `ty` uses heap-allocated `T10` types inside `@no_alloc` or `@gpu`.
+    pub(super) fn reject_t10_in_restricted_fn(&mut self, ty: &Ty, span: slime_diagnostics::Span) {
+        if !self.cur_is_no_alloc && self.current_gpu_stage.is_none() {
+            return;
+        }
+        let resolved = self.tctx.resolve(ty);
+        if let Some(what) = t10_heap_feature_name(self.hir, &resolved) {
+            let (ctx_name, code) = if self.current_gpu_stage.is_some() {
+                ("@gpu", "E0510")
+            } else {
+                ("@no_alloc", "E0331")
+            };
+            self.diagnostics.push(
+                slime_diagnostics::Diagnostic::error(format!(
+                    "`{what}` is not allowed inside `{ctx_name}` functions"
+                ))
+                .with_code(code)
+                .with_primary(span, format!("heap/dynamic dispatch disallowed in `{ctx_name}`"))
+                .with_help("use a static generic parameter `fn f<T: Trait>(x: T)` instead"),
+            );
+        }
+    }
+}

@@ -45,6 +45,10 @@ mod patterns;
 mod callbacks;
 #[path = "matrices.rs"]
 mod matrices;
+#[path = "t10.rs"]
+mod t10;
+#[path = "iter.rs"]
+mod iter;
 
 /// Lowers checked Slime HIR into a [`slime_mir::Module`] under [`BuildProfile::Dev`].
 pub fn lower_to_mir(
@@ -1026,6 +1030,7 @@ struct MirLowerCtx<'a> {
     profile: BuildProfile,
     comptime_bindings: HashMap<slime_hir::LocalId, comptime::ComptimeValue>,
     comptime_fuel_used: usize,
+    t10: t10::T10State,
 }
 
 impl<'a> MirLowerCtx<'a> {
@@ -1065,6 +1070,7 @@ impl<'a> MirLowerCtx<'a> {
             profile: BuildProfile::Dev,
             comptime_bindings: HashMap::new(),
             comptime_fuel_used: 0,
+            t10: t10::T10State::default(),
         }
     }
 
@@ -1378,6 +1384,16 @@ impl<'a> MirLowerCtx<'a> {
                     | BuiltinSym::Owned => {
                         self.lower_checked_ty(&slime_check::resolve_hir_type(self.hir, hty))
                     }
+                    BuiltinSym::Shared
+                    | BuiltinSym::Box
+                    | BuiltinSym::DynTrait
+                    | BuiltinSym::ClosureFn
+                    | BuiltinSym::ClosureFnMut
+                    | BuiltinSym::ClosureFnOnce => {
+                        let resolved = slime_check::resolve_hir_type(self.hir, hty);
+                        let concrete = slime_check::ty::subst_ty(&resolved, &self.type_args);
+                        self.lower_checked_ty(&concrete)
+                    }
                     BuiltinSym::Table => {
                         let inner = args
                             .first()
@@ -1627,6 +1643,24 @@ impl<'a> MirLowerCtx<'a> {
             }
             Ty::StrSpan | Ty::ByteSpan | Ty::StrSpan64 => Type::Struct(self.span_struct_id(ty)),
             Ty::Owned(inner) => Type::Struct(self.owned_struct_id(inner)),
+            Ty::Shared(inner) => {
+                let it = self.lower_checked_ty(inner);
+                Type::Struct(self.ensure_shared_struct(it))
+            }
+            Ty::DynTrait(tid) => Type::Struct(self.ensure_fat_struct(*tid, false)),
+            Ty::BoxDyn(tid) => Type::Struct(self.ensure_fat_struct(*tid, true)),
+            Ty::Closure { params, ret, .. } => {
+                let p_tys: Vec<Type> = params
+                    .iter()
+                    .map(|(m, t)| {
+                        let inner = self.lower_checked_ty(t);
+                        t10::abi_param_ty(&self.module, *m, inner)
+                    })
+                    .collect();
+                let r_ty = self.lower_checked_ty(ret);
+                Type::Struct(self.ensure_closure_struct(p_tys, r_ty))
+            }
+            Ty::Iter(_) => Type::Unit,
             Ty::Set(_) => {
                 let row = self.index_row(ty);
                 let Type::Tuple(mut fields) = row else {
@@ -2228,6 +2262,8 @@ impl<'a> MirLowerCtx<'a> {
                 loop_stack: Vec::new(),
                 terminated: false,
                 temp_counter: 0,
+                owned_scopes: vec![Vec::new()],
+                moved_owned: std::collections::HashSet::new(),
             };
             for (hl, ml) in param_locals {
                 bc.locals.insert(hl, ml);
@@ -2265,6 +2301,8 @@ impl<'a> MirLowerCtx<'a> {
             loop_stack: Vec::new(),
             terminated: false,
             temp_counter: 0,
+            owned_scopes: vec![Vec::new()],
+            moved_owned: std::collections::HashSet::new(),
         };
 
         for (i, p) in hfn.params.iter().enumerate() {
@@ -2282,6 +2320,12 @@ impl<'a> MirLowerCtx<'a> {
             (ret_ty != Type::Unit).then_some(&ret_ty),
         );
         if !bc.terminated {
+            if let Some(Operand::Move(p) | Operand::Copy(p)) = tail_op.as_ref() {
+                if p.is_plain_local() {
+                    t10::mark_moved_local(&mut bc, p.local);
+                }
+            }
+            self.emit_all_owned_drops(&mut bc, Self::mir_span(body.span));
             let val = if let Some(op) = tail_op {
                 if ret_ty == Type::Unit {
                     Operand::Const(ConstValue::Unit)
@@ -2310,7 +2354,9 @@ impl<'a> MirLowerCtx<'a> {
         block: &HirBlock,
         expected_ty: Option<&Type>,
     ) -> Option<Operand> {
-        bc.func.lexical_scopes.push(Self::mir_span(block.span));
+        let block_span = Self::mir_span(block.span);
+        bc.func.lexical_scopes.push(block_span);
+        bc.owned_scopes.push(Vec::new());
         for stmt in &block.stmts {
             if bc.terminated {
                 break;
@@ -2318,12 +2364,19 @@ impl<'a> MirLowerCtx<'a> {
             self.lower_stmt(bc, stmt);
         }
         if bc.terminated {
+            bc.owned_scopes.pop();
             return None;
         }
-        block.tail.as_ref().map(|t| match expected_ty {
-            Some(target) => self.lower_expr_coerced(bc, t, target, Self::mir_span(t.span)),
-            None => self.lower_expr(bc, t),
-        })
+        let tail = block.tail.as_ref().map(|t| {
+            let op = match expected_ty {
+                Some(target) => self.lower_expr_coerced(bc, t, target, Self::mir_span(t.span)),
+                None => self.lower_expr(bc, t),
+            };
+            t10::mark_moved_expr(bc, t);
+            op
+        });
+        self.emit_pop_owned_scope(bc, block_span);
+        tail
     }
 
     fn lower_expr_coerced(
@@ -2334,6 +2387,19 @@ impl<'a> MirLowerCtx<'a> {
         span: MirSpan,
     ) -> Operand {
         match &expr.kind {
+            HirExprKind::Closure { params, body, .. } => {
+                if let Some(Ty::Closure { kind, params: p_chk, ret: r_chk }) =
+                    self.check.expr_types.get(&expr.id).cloned()
+                {
+                    return self.lower_closure_value(
+                        bc,
+                        params,
+                        body,
+                        t10::ClosureSig { kind, params: &p_chk, ret: &r_chk },
+                        span,
+                    );
+                }
+            }
             HirExprKind::Block(b) => {
                 return self
                     .lower_block_coerced(bc, b, Some(target_ty))
@@ -2359,7 +2425,11 @@ impl<'a> MirLowerCtx<'a> {
                         let ops: Vec<Operand> = elems
                             .iter()
                             .zip(ts)
-                            .map(|(e, t)| self.lower_expr_coerced(bc, e, t, Self::mir_span(e.span)))
+                            .map(|(e, t)| {
+                                let op = self.lower_expr_coerced(bc, e, t, Self::mir_span(e.span));
+                                t10::mark_moved_expr(bc, e);
+                                op
+                            })
                             .collect();
                         let tmp = bc.new_temp(target_ty.clone(), span);
                         bc.emit(Statement::Assign {
@@ -2406,6 +2476,7 @@ impl<'a> MirLowerCtx<'a> {
                                 &payload_ty,
                                 Self::mir_span(arg.span),
                             );
+                            t10::mark_moved_expr(bc, &arg.value);
                             let tmp = bc.new_temp(Type::Enum(*eid), span);
                             bc.emit(Statement::Assign {
                                 place: Place::local(tmp),
@@ -2518,6 +2589,25 @@ impl<'a> MirLowerCtx<'a> {
         }
 
         let op = self.lower_expr(bc, expr);
+        if let Type::Struct(sid) = target_ty {
+            if let Some(def) = self.module.fat_ptr_structs.get(sid).cloned() {
+                if self.operand_ty(&bc.func, &op) != *target_ty {
+                    if let Some(Ty::DynTrait(tid) | Ty::BoxDyn(tid)) =
+                        self.check.expr_types.get(&expr.id).cloned()
+                    {
+                        return self.lower_dyn_coerce(bc, expr, tid, def.owned, span);
+                    }
+                    if let Some((&(tid, _), _)) = self
+                        .t10
+                        .fat_structs
+                        .iter()
+                        .find(|((_, owned), s)| *s == sid && *owned == def.owned)
+                    {
+                        return self.lower_dyn_coerce(bc, expr, tid, def.owned, span);
+                    }
+                }
+            }
+        }
         self.shared_slice_operand(bc, op, target_ty, span)
     }
 
@@ -2666,6 +2756,9 @@ impl<'a> MirLowerCtx<'a> {
                         bc.locals.insert(*local, ml);
                         if is_ref {
                             bc.is_ref_param.insert(ml, true);
+                        } else {
+                            t10::mark_moved_expr(bc, init);
+                            t10::track_owned_local(&self.module, bc, ml);
                         }
                         bc.emit(Statement::Assign {
                             place: Place::local(ml),
@@ -2774,6 +2867,19 @@ impl<'a> MirLowerCtx<'a> {
                             }
                         }
                     };
+                    if *op == AssignOp::Assign {
+                        let pty = self.place_ty(&bc.func, &place);
+                        if t10::t10_owned_contains(&self.module, &pty) {
+                            t10::mark_moved_expr(bc, value);
+                            let old_live = place.is_plain_local() && !bc.moved_owned.contains(&place.local);
+                            if old_live || !place.is_plain_local() {
+                                self.emit_t10_drop_place(bc, place.clone(), &pty, span);
+                                if place.is_plain_local() {
+                                    bc.moved_owned.remove(&place.local);
+                                }
+                            }
+                        }
+                    }
                     bc.emit(Statement::Assign {
                         place,
                         rvalue: Rvalue::Use(final_op),
@@ -3094,11 +3200,26 @@ impl<'a> MirLowerCtx<'a> {
         declared: &[slime_hir::HirField],
         fields: &[(String, HirExpr, SrcSpan)],
         record: Option<StructId>,
+        rest: Option<&HirExpr>,
     ) -> Vec<Operand> {
         let mut slots = vec![None; declared.len()];
         for (name, expr, _) in fields {
             let Some(index) = declared.iter().position(|f| f.name == *name) else { continue };
-            let mut value = self.lower_expr(bc, expr);
+            let field_fat_ty = record.and_then(|sid| {
+                let fty = self.module.structs[sid.index()].fields[index].ty.clone();
+                matches!(fty, Type::Struct(fs) if self.module.fat_ptr_structs.contains_key(&fs)).then_some(fty)
+            });
+            let mut value = if let Some(ref fty) = field_fat_ty {
+                let v = self.lower_expr_coerced(bc, expr, fty, Self::mir_span(expr.span));
+                t10::mark_moved_expr(bc, expr);
+                v
+            } else {
+                let v = self.lower_expr(bc, expr);
+                if record.is_some_and(|sid| t10::t10_owned_contains(&self.module, &self.module.structs[sid.index()].fields[index].ty)) {
+                    t10::mark_moved_expr(bc, expr);
+                }
+                v
+            };
             if bc.terminated { return Vec::new(); }
             // Place operands are lazy reads. Freeze the value before a later
             // initializer can mutate its source or move another field.
@@ -3114,10 +3235,35 @@ impl<'a> MirLowerCtx<'a> {
             }
             slots[index] = Some(value);
         }
+        let base_local = if let Some(rest_expr) = rest {
+            if slots.iter().any(Option::is_none) {
+                let bval = self.lower_expr(bc, rest_expr);
+                if bc.terminated { return Vec::new(); }
+                let bty = self.operand_ty(&bc.func, &bval);
+                let bspan = Self::mir_span(rest_expr.span);
+                let tmp = bc.new_temp(bty, bspan);
+                bc.emit(Statement::Assign {
+                    place: Place::local(tmp),
+                    rvalue: Rvalue::Use(bval),
+                    span: bspan,
+                });
+                Some(tmp)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let mut operands = Vec::with_capacity(slots.len());
         for (index, (field, slot)) in declared.iter().zip(slots).enumerate() {
             let value = if let Some(value) = slot {
                 value
+            } else if let Some(b_lid) = base_local {
+                let mut bp = Place::local(b_lid);
+                if matches!(self.place_ty(&bc.func, &bp), Type::Ref { .. }) {
+                    bp = bp.deref();
+                }
+                self.read_place_op(&bc.func, bp.field(index as u32))
             } else if let Some(expr) = &field.default {
                 self.lower_expr(bc, expr)
             } else if let Some(sid) = record {
@@ -3369,7 +3515,7 @@ impl<'a> MirLowerCtx<'a> {
                 });
                 self.read_place_op(&bc.func, Place::local(tmp))
             }
-            HirExprKind::StructLit { res, fields, .. } => match res {
+            HirExprKind::StructLit { res, fields, rest, .. } => match res {
                 Resolution::Def(did) => {
                     let sid = if let Some(&sid) = self.struct_map.get(did) {
                         sid
@@ -3382,7 +3528,7 @@ impl<'a> MirLowerCtx<'a> {
                         return self.unsupported_value(span, "missing concrete struct type");
                     };
                     let declared = self.hir.structs[did].fields.clone();
-                    let ops = self.named_operands(bc, &declared, fields, Some(sid));
+                    let ops = self.named_operands(bc, &declared, fields, Some(sid), rest.as_deref());
                     if bc.terminated { return Operand::Const(ConstValue::Unit); }
                     let tmp = bc.new_temp(Type::Struct(sid), span);
                     bc.emit(Statement::Assign {
@@ -3400,7 +3546,7 @@ impl<'a> MirLowerCtx<'a> {
                         return self.unsupported_value(span, "missing concrete enum type");
                     };
                     let ops = match &self.hir.enums[enum_did].variants[*vidx].kind {
-                        HirVariantKind::Struct(declared) => self.named_operands(bc, &declared.clone(), fields, None),
+                        HirVariantKind::Struct(declared) => self.named_operands(bc, &declared.clone(), fields, None, rest.as_deref()),
                         _ => Vec::new(),
                     };
                     if bc.terminated { return Operand::Const(ConstValue::Unit); }
@@ -3421,6 +3567,11 @@ impl<'a> MirLowerCtx<'a> {
                 _ => self.unsupported_value(span, "unsupported record constructor"),
             },
             HirExprKind::Unary { op, expr: inner } => {
+                if *op == UnaryOp::Neg {
+                    if let Some(v) = self.lower_op_trait_call(bc, expr.id, inner, &[], "neg", span) {
+                        return v;
+                    }
+                }
                 if let (UnaryOp::Neg, HirExprKind::Literal(lit @ Literal::Int { .. })) = (op, &inner.kind) {
                     return Operand::Const(self.lower_literal(lit, inner.id, expr.span, true));
                 }
@@ -3452,6 +3603,17 @@ impl<'a> MirLowerCtx<'a> {
             HirExprKind::Binary { op, lhs, rhs } => {
                 if *op == BinaryOp::And || *op == BinaryOp::Or {
                     return self.lower_short_circuit(bc, *op == BinaryOp::And, lhs, rhs, span);
+                }
+                if let Some(mname) = match op {
+                    BinaryOp::Add => Some("add"),
+                    BinaryOp::Sub => Some("sub"),
+                    BinaryOp::Mul => Some("mul"),
+                    BinaryOp::Div => Some("div"),
+                    _ => None,
+                } {
+                    if let Some(v) = self.lower_op_trait_call(bc, expr.id, lhs, &[rhs], mname, span) {
+                        return v;
+                    }
                 }
                 let l_chk = self.effective_expr_ty(lhs);
                 let r_chk = self.effective_expr_ty(rhs);
@@ -3598,10 +3760,36 @@ impl<'a> MirLowerCtx<'a> {
                 if let Type::Enum(ret_eid) = ret_ty {
                     let mut err_ops = Vec::new();
                     if is_result {
-                        err_ops.push(self.read_place_op(
+                        let raw_err = self.read_place_op(
                             &bc.func,
                             Place::local(tmp).downcast(err_tag).field(0),
-                        ));
+                        );
+                        let converted_err = if let Some(&from_did) = self
+                            .check
+                            .try_from_impls
+                            .as_deref()
+                            .and_then(|m| m.get(&expr.id))
+                        {
+                            if let Some(from_fid) = self.lookup_func(&from_did) {
+                                let dst_ty = self.module.functions[from_fid.index()].ret_ty.clone();
+                                let c_tmp = bc.new_temp(dst_ty, span);
+                                let c_next = bc.func.add_block();
+                                bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
+                                    callee: Operand::FuncRef(from_fid),
+                                    args: vec![raw_err],
+                                    dst: Some(Place::local(c_tmp)),
+                                    next: c_next,
+                                    span,
+                                });
+                                bc.cur_block = c_next;
+                                self.read_place_op(&bc.func, Place::local(c_tmp))
+                            } else {
+                                raw_err
+                            }
+                        } else {
+                            raw_err
+                        };
+                        err_ops.push(converted_err);
                     }
                     let ret_tmp = bc.new_temp(Type::Enum(ret_eid), span);
                     bc.emit(Statement::Assign {
@@ -3615,8 +3803,9 @@ impl<'a> MirLowerCtx<'a> {
                         },
                         span,
                     });
+                    self.emit_all_owned_drops(bc, span);
                     let ret_val = self.read_place_op(&bc.func, Place::local(ret_tmp));
-                    bc.func.block_mut(err_bb).set_term(Terminator::Return {
+                    bc.func.block_mut(bc.cur_block).set_term(Terminator::Return {
                         value: ret_val,
                         span,
                     });
@@ -3725,6 +3914,9 @@ impl<'a> MirLowerCtx<'a> {
                 Operand::Copy(vectors::lane(place, eff_ty, idx, bc, span))
             }
             HirExprKind::Index { base, index } => {
+                if let Some(v) = self.lower_op_trait_call(bc, expr.id, base, &[index], "index", span) {
+                    return v;
+                }
                 if matches!(index.kind, HirExprKind::Range { .. }) {
                     return self.lower_range_view(bc, base, index, span);
                 }
@@ -3881,12 +4073,14 @@ impl<'a> MirLowerCtx<'a> {
                 let v = val
                     .as_ref()
                     .map(|e| {
-                        if ret_ty == Type::Unit {
+                        let op = if ret_ty == Type::Unit {
                             let _ = self.lower_expr(bc, e);
                             Operand::Const(ConstValue::Unit)
                         } else {
                             self.lower_expr_coerced(bc, e, &ret_ty, span)
-                        }
+                        };
+                        t10::mark_moved_expr(bc, e);
+                        op
                     })
                     .unwrap_or(Operand::Const(ConstValue::Unit));
                 let wbs: Vec<LoopWriteback> = bc
@@ -3898,6 +4092,7 @@ impl<'a> MirLowerCtx<'a> {
                 for w in &wbs {
                     self.emit_loop_writeback(bc, w, span);
                 }
+                self.emit_all_owned_drops(bc, span);
                 bc.func.block_mut(bc.cur_block).set_term(Terminator::Return {
                     value: v,
                     span,
@@ -4028,6 +4223,7 @@ impl<'a> MirLowerCtx<'a> {
             span,
         });
 
+        let pre_moved = bc.moved_owned.clone();
         bc.cur_block = then_bb;
         bc.terminated = false;
         let tv = self.lower_block_coerced(bc, then_branch, (out_ty != Type::Unit).then_some(&out_ty));
@@ -4043,6 +4239,7 @@ impl<'a> MirLowerCtx<'a> {
             bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(join_bb));
         }
         let then_open = !bc.terminated;
+        let then_moved = std::mem::replace(&mut bc.moved_owned, pre_moved);
 
         bc.cur_block = else_bb;
         bc.terminated = false;
@@ -4065,6 +4262,8 @@ impl<'a> MirLowerCtx<'a> {
             bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(join_bb));
         }
         let else_open = !bc.terminated;
+        let else_moved = std::mem::take(&mut bc.moved_owned);
+        t10::merge_moved_branches(bc, then_moved, !then_open, else_moved, !else_open);
 
         bc.cur_block = join_bb;
         bc.terminated = !(then_open || else_open);
@@ -5103,6 +5302,17 @@ impl<'a> MirLowerCtx<'a> {
         call_hir_id: HirId,
         span: MirSpan,
     ) -> Operand {
+        if let Some(Ty::Closure { kind, params: p_chk, ret: r_chk }) =
+            self.check.expr_types.get(&callee.id).cloned()
+        {
+            return self.lower_closure_call(
+                bc,
+                callee,
+                t10::ClosureSig { kind, params: &p_chk, ret: &r_chk },
+                args,
+                span,
+            );
+        }
         if let HirExprKind::Path { res: Resolution::Local(id), .. } = &callee.kind {
             if let Some((fid, captures)) = bc.callbacks.get(id).cloned() {
                 return self.lower_callback_call(bc, fid, captures, args, span);
@@ -5613,6 +5823,9 @@ impl<'a> MirLowerCtx<'a> {
         }
         // Capture every by-value place now, including plain locals.
         // A later argument may mutate its source before the call.
+        if param_mode == ParamMode::Take && t10::t10_owned_contains(&self.module, &arg_ty) {
+            t10::mark_moved_expr(bc, expr);
+        }
         let arg_op = if is_window {
             arg_op
         } else {
@@ -5888,6 +6101,14 @@ impl<'a> MirLowerCtx<'a> {
         call_hir_id: HirId,
         span: MirSpan,
     ) -> Operand {
+        if let Some(value) = self.lower_t10_method(bc, base, method, args, call_hir_id, span) {
+            return value;
+        }
+        if matches!(self.check.expr_types.get(&base.id), Some(Ty::Iter(_))) {
+            if let Some(value) = self.lower_iter_terminal(bc, base, method, args, call_hir_id, span) {
+                return value;
+            }
+        }
         if let Some(value) = self.comptime_has_attr(base, method, args) {
             return value;
         }
@@ -5924,6 +6145,52 @@ impl<'a> MirLowerCtx<'a> {
                     return emit_cast(bc, CastKind::BitsToF64, val, Type::F64, span);
                 }
                 _ => {}
+            }
+        }
+        // Target-typed `table.new()` / `table.with_capacity(n)` / `columns.with_capacity(n)`.
+        if matches!(method, "new" | "with_capacity") {
+            if let HirExprKind::Path {
+                res: Resolution::Builtin(sym @ (BuiltinSym::Table | BuiltinSym::Columns)),
+                ..
+            } = &base.kind
+            {
+                let call_ty = self
+                    .check
+                    .expr_types
+                    .get(&call_hir_id)
+                    .map(|t| slime_check::ty::subst_ty(t, &self.type_args));
+                if let Some(Ty::Table(elem_chk)) = call_ty.as_ref().filter(|_| *sym == BuiltinSym::Table) {
+                    let elem = self.lower_checked_ty(elem_chk);
+                    let (etid, tid) = self.ensure_table_type(elem);
+                    let raw_cap = args
+                        .first()
+                        .map(|a| self.lower_expr(bc, &a.value))
+                        .unwrap_or(Operand::Const(ConstValue::U32(8)));
+                    let cap = self.coerce_u32_index(bc, raw_cap, span);
+                    let tmp = bc.new_temp(Type::Table(etid), span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(tmp),
+                        rvalue: Rvalue::TableNew { table_id: tid, capacity: cap },
+                        span,
+                    });
+                    return Operand::Move(Place::local(tmp));
+                }
+                if let Some(Ty::Columns(elem_chk)) = call_ty.as_ref().filter(|_| *sym == BuiltinSym::Columns) {
+                    let elem = self.lower_checked_ty(elem_chk);
+                    let (etid, _) = self.ensure_table_type(elem);
+                    let raw_cap = args
+                        .first()
+                        .map(|a| self.lower_expr(bc, &a.value))
+                        .unwrap_or(Operand::Const(ConstValue::U32(0)));
+                    let cap = self.coerce_u32_index(bc, raw_cap, span);
+                    let tmp = bc.new_temp(Type::Columns(etid), span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(tmp),
+                        rvalue: Rvalue::ColumnsNew { elem_type: etid, capacity: cap },
+                        span,
+                    });
+                    return Operand::Move(Place::local(tmp));
+                }
             }
         }
         // Static `table.<T>.new()` / `table.<T>.with_capacity(n)`.
@@ -7504,6 +7771,8 @@ impl<'a> MirLowerCtx<'a> {
             loop_stack: Vec::new(),
             terminated: false,
             temp_counter: 0,
+            owned_scopes: vec![Vec::new()],
+            moved_owned: std::collections::HashSet::new(),
         };
         for (i, p) in hfn.params.iter().enumerate() {
             if let Some(cb) = callbacks.iter().find(|c| c.index == i) {
@@ -7956,6 +8225,8 @@ struct BodyCtx {
     loop_stack: Vec<LoopFrame>,
     terminated: bool,
     temp_counter: u32,
+    owned_scopes: Vec<Vec<LocalId>>,
+    moved_owned: std::collections::HashSet<LocalId>,
 }
 
 impl BodyCtx {
@@ -7971,6 +8242,8 @@ impl BodyCtx {
             loop_stack: Vec::new(),
             terminated: false,
             temp_counter: 0,
+            owned_scopes: Vec::new(),
+            moved_owned: std::collections::HashSet::new(),
         }
     }
     fn new_temp(&mut self, ty: Type, span: MirSpan) -> LocalId {

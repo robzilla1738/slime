@@ -146,6 +146,18 @@ pub enum BuiltinSym {
     Owned,
     /// `FmtError` (`@copy` enum returned by `@no_alloc` `fmt_into`).
     FmtError,
+    /// `Shared<T>` (atomic refcounted acyclic handle).
+    Shared,
+    /// `Box<dyn Trait>` (owned heap trait object).
+    Box,
+    /// `dyn Trait` (borrowed fat-pointer trait object).
+    DynTrait,
+    /// `Fn(A) -> R` (stored immutable closure).
+    ClosureFn,
+    /// `FnMut(A) -> R` (stored mutable closure).
+    ClosureFnMut,
+    /// `FnOnce(A) -> R` (stored consuming closure).
+    ClosureFnOnce,
     /// `Tape<I>`
     Tape,
     /// `Run<W, I>`
@@ -333,6 +345,11 @@ impl BuiltinSym {
             "StrSpan64" => Self::StrSpan64,
             "Owned" => Self::Owned,
             "FmtError" => Self::FmtError,
+            "Shared" => Self::Shared,
+            "Box" => Self::Box,
+            "Fn" => Self::ClosureFn,
+            "FnMut" => Self::ClosureFnMut,
+            "FnOnce" => Self::ClosureFnOnce,
             "Tape" => Self::Tape,
             "Run" => Self::Run,
             "Branch" => Self::Branch,
