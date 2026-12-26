@@ -12,6 +12,7 @@
     { "include": "#chars" },
     { "include": "#numbers" },
     { "include": "#keywords" },
+    { "include": "#v05-keywords" },
     { "include": "#types" },
     { "include": "#enum-shorthand" },
     { "include": "#functions" },
@@ -78,6 +79,18 @@
             {
               "name": "constant.character.escape.slime",
               "match": "\\\\(?:[nrt\\\\\"'0]|x[0-9A-Fa-f]{2}|u\\{[0-9A-Fa-f]+\\})"
+            },
+            {
+              "name": "constant.character.escape.brace.slime",
+              "match": "\\{\\{|\\}\\}"
+            },
+            {
+              "name": "meta.interpolation.slime",
+              "match": "(?<!\\{)\\{([A-Za-z_][A-Za-z0-9_.]*)(?::([^\"{}]+))?\\}(?!\\})",
+              "captures": {
+                "1": { "name": "variable.other.interpolated.slime" },
+                "2": { "name": "constant.other.format-spec.slime" }
+              }
             }
           ]
         }
@@ -131,6 +144,14 @@
         }
       ]
     },
+    "v05-keywords": {
+      "patterns": [
+        {
+          "name": "keyword.other.contextual.slime",
+          "match": "\\b(?:view|from|comptime|dyn|tasks|spawn|par|stored)\\b"
+        }
+      ]
+    },
     "types": {
       "patterns": [
         {
@@ -143,7 +164,7 @@
         },
         {
           "name": "support.type.stdlib.slime",
-          "match": "\\b(?:table|Id|Option|Result|Vec|Map|Set|Tape|Run|Branch|Some|None|Ok|Err)\\b"
+          "match": "\\b(?:columns|table|gpu_buf|gpu_columns|Id|Option|Result|Vec|Map|Set|Tape|Run|Branch|StrSpan|ByteSpan|StrSpan64|Owned|Shared|Chan|Lock|Secret|Some|None|Ok|Err)\\b"
         },
         {
           "name": "entity.name.type.slime",
