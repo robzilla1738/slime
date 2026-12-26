@@ -1,0 +1,40 @@
+@copy
+struct ScalarTail {
+    gain: f32,
+}
+
+@copy
+struct Params {
+    values: [f32; 4],
+    axis: vec3,
+}
+
+@copy
+struct NestedUniform {
+    params: Params,
+    weights: [vec2; 2],
+    dirs: [vec3; 2],
+    xform: mat2,
+    basis: mat3,
+    tail: ScalarTail,
+}
+
+@cpu_gpu @workgroup_size(17)
+fn apply_params(p: vec4, @uniform params: Params) -> vec4 {
+    let sum = params.values[0] + params.values[1] + params.values[2] + params.values[3]
+    vec4(p.x + params.axis.x + sum, p.y + params.axis.y, p.z + params.axis.z, p.w + params.values[3])
+}
+
+@cpu_gpu @workgroup_size(17)
+fn apply_nested(p: vec4, @uniform cfg: NestedUniform) -> vec4 {
+    let w = cfg.weights[0] + cfg.weights[1]
+    let rw = cfg.xform * w
+    let d = cfg.basis * (cfg.dirs[0] + cfg.dirs[1])
+    let s = cfg.params.values[0] + cfg.params.values[1] + cfg.params.values[2] + cfg.params.values[3]
+    vec4(
+        (p.x + cfg.params.axis.x + s + rw.x) * cfg.tail.gain,
+        p.y + cfg.params.axis.y + rw.y + d.x,
+        p.z + cfg.params.axis.z + d.y,
+        p.w + d.z,
+    )
+}

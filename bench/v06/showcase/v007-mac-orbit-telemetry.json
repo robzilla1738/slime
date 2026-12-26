@@ -1,0 +1,67 @@
+{
+  "ok": true,
+  "adapter": {
+    "vendor": "apple",
+    "architecture": "metal-3",
+    "isFallbackAdapter": false
+  },
+  "residentStats": {
+    "activeParticles": 100003,
+    "workgroupSize": 64,
+    "lastWorkgroupLanes": 35,
+    "backend": "gpu",
+    "hasGpu": true,
+    "fallbackReason": null,
+    "paused": true,
+    "loggedSteps": 65,
+    "cpuDispatches": 0,
+    "dispatches": 65,
+    "allocations": 7,
+    "bytesUploaded": 1602128,
+    "bytesReadBack": 0,
+    "syncs": 65,
+    "extraCopies": 0,
+    "frameSamples": 65,
+    "frameMs": {
+      "p50": 1.9000000059604645,
+      "p95": 2.300000011920929,
+      "p99": 5.4000000059604645
+    }
+  },
+  "steadyAllocations": 7,
+  "staleCheck": {
+    "selfDiff": 0,
+    "stepDiff": 0.009937834460288286,
+    "tailDiff": 0.009595155715942383,
+    "len": 400012
+  },
+  "handoff": {
+    "beforeCompare": "Match · 100,003 stars · max Δ 5.96e-8",
+    "afterCompare": "Match · 100,003 stars · max Δ 5.96e-8",
+    "cpuMoved": 0.03973543271422386,
+    "gpuMovedAfterCpu": 0.039735982194542885
+  },
+  "finalStats": {
+    "activeParticles": 100003,
+    "workgroupSize": 64,
+    "lastWorkgroupLanes": 35,
+    "backend": "gpu",
+    "hasGpu": true,
+    "fallbackReason": null,
+    "paused": true,
+    "loggedSteps": 0,
+    "cpuDispatches": 4,
+    "dispatches": 86,
+    "allocations": 7,
+    "bytesUploaded": 8003056,
+    "bytesReadBack": 3200096,
+    "syncs": 92,
+    "extraCopies": 0,
+    "frameSamples": 90,
+    "frameMs": {
+      "p50": 1.9000000059604645,
+      "p95": 2.5999999940395355,
+      "p99": 5.4000000059604645
+    }
+  }
+}

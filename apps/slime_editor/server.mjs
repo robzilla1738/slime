@@ -310,8 +310,8 @@ function start(root) {
     const host = "127.0.0.1:" + server.address().port;
     const route = req.url;
     function send(status,bytes,type = "application/json") {
-      const zipped = gzipSync(bytes,{level:9});
       const gzip = /\bgzip\b/.test(req.headers["accept-encoding"] ?? "");
+      const zipped = measuring ? gzipSync(bytes,{level:9}) : gzip ? gzipSync(bytes,{level:1}) : null;
       res.writeHead(status,{
         "Content-Type":type, "Cache-Control":"no-store","X-Content-Type-Options":"nosniff",
         "Content-Security-Policy":"default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",

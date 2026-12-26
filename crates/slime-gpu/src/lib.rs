@@ -29,7 +29,8 @@ pub use ir::{
 };
 pub use layout::{
     align_up, build_binding_manifest, compute_struct_layout, compute_type_layout, BindingManifest,
-    FieldLayout, LayoutRule, MetalBindingEntry, ResourceBindingEntry, ShaderEntryName, StorageColumnEntry, StructLayout, TypeLayout, UniformBindingEntry,
+    FieldLayout, LayoutRule, MetalBindingEntry, ResourceBindingEntry, ShaderEntryName,
+    StorageColumnEntry, StructLayout, TypeLayout, UniformBindingEntry, UniformLayout,
     VertexColumnEntry,
 };
 pub use naga_emit::{lower_and_emit, CompileOptions, EmittedShaders};
