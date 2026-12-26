@@ -33,15 +33,18 @@ pub const STORE: f32 = 4000000.0
 /// What a driver asks for.
 @copy
 pub struct Drive {
-    pub steer: f32, pub gas: f32, pub brake: f32,
+    /// An angle for the computer's drivers; for people, who `feel` the wheel,
+    /// how hard they push it.
+    pub steer: f32, pub feel: bool, pub gas: f32, pub brake: f32,
     pub up: bool, pub down: bool,
     /// Open the wings; spend the battery faster.
     pub slim: bool, pub boost: bool,
-    /// A gentle hand that keeps to the road while the player's rest.
-    pub trim: f32,
+    /// The angle a guiding hand would turn the front wheels to, and how firmly
+    /// it holds the wheel: 0 not at all, 1 alone.
+    pub aim: f32, pub led: f32,
 }
 @no_alloc
-pub fn hands_off() -> Drive { Drive { steer: 0.0, gas: 0.0, brake: 0.0, up: false, down: false, slim: false, boost: false, trim: 0.0 } }
+pub fn hands_off() -> Drive { Drive { steer: 0.0, feel: false, gas: 0.0, brake: 0.0, up: false, down: false, slim: false, boost: false, aim: 0.0, led: 0.0 } }
 
 @copy
 pub struct Wheel {
@@ -104,7 +107,7 @@ pub fn set_down(mut c: Car, t: Track, s: f32, o: f32, v: f32) {
     c.yaw = atan2(at(t.tx[..], t, s), at(t.tz[..], t, s))
     let x = at(t.x[..], t, s) + at(t.tz[..], t, s) * o
     let z = at(t.z[..], t, s) - at(t.tx[..], t, s) * o
-    c.p = vec3(x, road(t, s, o, i).x, z)
+    c.p = vec3(x, road(t, s, o).x, z)
     c.vx = c.yaw.sin() * v
     c.vz = c.yaw.cos() * v
     c.vy = 0.0
@@ -124,9 +127,9 @@ pub fn set_down(mut c: Car, t: Track, s: f32, o: f32, v: f32) {
 }
 
 /// Height of the surface and what it is made of (as `Wheel.on`), `o` metres
-/// right of the middle, near sample `i`.
+/// right of the middle.
 @no_alloc
-fn road(t: Track, s: f32, o: f32, i: u32) -> vec2 {
+fn road(t: Track, s: f32, o: f32) -> vec2 {
     let q = clamp(o, 0.0 - t.half - 3.0, t.half + 3.0)
     let mut y = at(t.y[..], t, s) - at(t.bank[..], t, s) * q - q * q * 0.0009
     // Streets are never quite flat.
@@ -134,7 +137,7 @@ fn road(t: Track, s: f32, o: f32, i: u32) -> vec2 {
     let e = o.abs() - t.half
     let mut kind = 0.0
     if e > 0.0 {
-        let k = if o < 0.0 { t.kl[i] } else { t.kr[i] }
+        let k = if o < 0.0 { at(t.kl[..], t, s) } else { at(t.kr[..], t, s) }
         if e < 1.3 * k {
             let u = e / 1.3
             y += (0.055 * (u * PI).sin() + 0.010 * (s * 9.0).sin().abs()) * k
@@ -149,10 +152,12 @@ fn wheel_road(t: Track, c: Car, k: u32) -> vec2 {
     let cs = c.yaw.cos()
     let dx = sn * WZ[k] + cs * WX[k]
     let dz = cs * WZ[k] - sn * WX[k]
-    let i = c.at.i
-    let along = dx * t.tx[i] + dz * t.tz[i]
-    let side = dx * t.tz[i] - dz * t.tx[i] - 0.5 * t.k[i] * along * along
-    road(t, c.at.s + along, c.at.o + side, i)
+    let tx = at(t.tx[..], t, c.at.s)
+    let tz = at(t.tz[..], t, c.at.s)
+    let bend = at(t.k[..], t, c.at.s)
+    let along = dx * tx + dz * tz
+    let side = dx * tz - dz * tx - 0.5 * bend * along * along
+    road(t, c.at.s + along / max(1.0 - c.at.o * bend, 0.3), c.at.o + side)
 }
 
 /// Power of the engine at a speed, as a share of its best.
@@ -177,6 +182,15 @@ fn grip_of(c: Car, k: u32, wet: f32) -> f32 {
     base * worn * ground * damp * max(heavy, 0.70) * warm(c.rubber, w.temp) * c.spec.grip
 }
 
+/// The slip angle at which a front tyre gives this share of its best side
+/// force: the tyre curve below, turned round.
+@no_alloc
+pub fn bite_of(share: f32) -> f32 {
+    let f = min(share.abs(), 1.0)
+    let a = atan2(f, max(1.0 - f * f, 0.0).sqrt()) / 1.52
+    signf(share) * a.sin() / a.cos() / 1.70 * SIDE_PEAK
+}
+
 /// One step of `DT`. `wet` runs from 0 to 1.
 @no_alloc
 pub fn step(mut c: Car, t: Track, d: Drive, wet: f32) {
@@ -194,15 +208,15 @@ pub fn step(mut c: Car, t: Track, d: Drive, wet: f32) {
     let front = atan2(aside + c.spin * (WZ[0] - CZ), fast)
     let reach = 0.34
     let mut want = d.steer * reach
-    if c.help > 0.0 {
-        // Turn the wheels no further than the front tyres can use, measured
-        // from where the front axle is really heading.
-        let most = SIDE_PEAK * 1.12
-        let hi = clamp(front + most, 0.015, reach)
-        let lo = clamp(front - most, 0.0 - reach, -0.015)
-        let eased = if d.steer > 0.0 { d.steer * hi } else { 0.0 - d.steer * lo }
-        want = lerpf(want, eased, c.help)
-        if d.trim != 0.0 { want = clamp(want + d.trim * reach * (1.0 - 0.75 * d.steer.abs()), lo, hi) }
+    if d.feel {
+        // The hands ask for a share of the side force the front tyres have.
+        // At rest the wheels roll where the axle is heading, as a real rack
+        // lets them, so the car runs straight on and catches its own slides.
+        // Without help they can push past the best the tyres have.
+        let push = d.steer.abs()
+        let far = if c.help > 0.0 { bite_of(d.steer) } else { bite_of(d.steer * 1.15) + signf(d.steer) * max(push - 0.87, 0.0) * 1.5 * SIDE_PEAK }
+        let bite = lerpf(far, clamp(d.aim - front, 0.0 - SIDE_PEAK, SIDE_PEAK), d.led)
+        want = clamp(front + bite, 0.0 - reach, reach)
     }
     c.steer = toward(c.steer, want, DT * 3.4)
     c.gas = toward(c.gas, d.gas, DT * 14.0)
@@ -349,13 +363,20 @@ pub fn step(mut c: Car, t: Track, d: Drive, wet: f32) {
 
         // Spin the wheel. Its grip answers its speed so quickly that the
         // step has to look ahead (implicit in the wheel's own speed).
+        // How much of what slows this wheel its tyre can still take. People's
+        // cars also leave it what it needs to turn.
+        let ease = if sx < 0.0 { within(-1.55, -0.85, if d.feel { min(sx, s * -0.80) } else { sx }) } else { 1.0 }
         let mut drive = 0.0
         if k > 1u32 {
-            drive = torque * 0.5 + (if k == 2u32 { 0.0 - lock } else { lock }) - reap * 0.5
-            if c.tc > 0.0 && torque > 0.0 { drive = lerpf(drive, drive * within(1.65, 0.85, max(sx, 0.55 * s)), c.tc) }
+            // The engine's drag and the recovery let go before the wheel locks.
+            drive = (if torque < 0.0 { torque * ease } else { torque }) * 0.5 + (if k == 2u32 { 0.0 - lock } else { lock }) - reap * 0.5 * ease
+            if c.tc > 0.0 && torque > 0.0 {
+                // For people it also leaves the tyre what it needs to hold the tail.
+                drive = lerpf(drive, drive * within(1.65, 0.85, max(sx, s * (if d.feel { 1.05 } else { 0.55 }))), c.tc)
+            }
         }
         let mut stop = if k < 2u32 { stop_f } else { stop_r }
-        if c.abs > 0.0 && sx < 0.0 { stop = lerpf(stop, stop * within(-1.55, -0.85, sx), c.abs) }
+        stop = lerpf(stop, stop * ease, c.abs)
         let stiff = f / s / LONG_PEAK / den * WR[k] * WR[k]
         let inertia = if k < 2u32 { 1.05 } else { 1.35 }
         let give = inertia + DT * stiff
@@ -401,9 +422,10 @@ pub fn step(mut c: Car, t: Track, d: Drive, wet: f32) {
     // Balance: the wings weigh on each axle through the springs; yaw is damped by air.
     let mut balance = turn_m - c.spin * (260.0 + 9.0 * v)
     c.beta = atan2(aside, fast)
-    // Steering help also calms the swing between two bends: the car turns
-    // as fast as its path does, no faster.
-    if c.help > 0.0 && ahead > 6.0 { balance -= (c.spin - c.gx * 9.81 / ahead) * YAW_I * 3.2 * c.help * sat(ahead * 0.05) }
+    // The car turns as fast as its path does, no faster: help calms the swing
+    // between two bends. Without it a little remains, for what a driver feels
+    // in the seat and a player can not.
+    if d.feel && ahead > 6.0 { balance -= (c.spin - c.gx * 9.81 / ahead) * YAW_I * lerpf(2.2, 3.2, c.help) * sat(ahead * 0.05) }
     if c.lean > 0.0 && ahead > 8.0 {
         // The aid leans against a slide before it becomes a spin.
         let back = (aside - c.spin * (CZ - WZ[2])) / fast

@@ -185,7 +185,15 @@ pub fn locate(t: Track, px: f32, pz: f32, hint: u32) -> Where {
     let dz = pz - t.z[i]
     let along = dx * t.tx[i] + dz * t.tz[i]
     let side = dx * t.tz[i] - dz * t.tx[i]
-    Where { s: wrap(i.to_f32() * t.ds + along / max(1.0 - side * t.k[i], 0.3), t.len), o: side, i: i }
+    let s = i.to_f32() * t.ds + along / max(1.0 - side * t.k[i], 0.3)
+    // Once more from the curve itself: between two samples nothing may jump,
+    // or the wheels would feel a seam there.
+    let ex = px - at(t.x[..], t, s)
+    let ez = pz - at(t.z[..], t, s)
+    let tx = at(t.tx[..], t, s)
+    let tz = at(t.tz[..], t, s)
+    let o = ex * tz - ez * tx
+    Where { s: wrap(s + (ex * tx + ez * tz) / max(1.0 - o * at(t.k[..], t, s), 0.3), t.len), o: o, i: i }
 }
 /// The same without a hint, for places anywhere on the map.
 @no_alloc
