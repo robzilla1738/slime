@@ -21,6 +21,12 @@ mod layout_cycles;
 mod linear;
 #[path = "t10.rs"]
 mod t10;
+#[path = "t11.rs"]
+mod t11;
+#[path = "t12.rs"]
+mod t12;
+#[path = "t13_t14_t20_t21.rs"]
+mod t13_t14_t20_t21;
 #[path = "views.rs"]
 mod views;
 
@@ -173,6 +179,11 @@ fn subst_trait_self_ty(ty: &Ty, trait_id: DefId, replacement: &Ty) -> Ty {
         ),
         Ty::Owned(v) => Ty::Owned(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
         Ty::Shared(v) => Ty::Shared(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
+        Ty::Ptr(v) => Ty::Ptr(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
+        Ty::MutPtr(v) => Ty::MutPtr(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
+        Ty::Secret(v) => Ty::Secret(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
+        Ty::Chan(v) => Ty::Chan(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
+        Ty::Lock(v) => Ty::Lock(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
         Ty::Iter(v) => Ty::Iter(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
         Ty::Closure { kind, params, ret } => Ty::Closure {
             kind: *kind,
@@ -278,8 +289,21 @@ pub fn check_module_for_target_with_edition(
     pointer_width: PointerWidth,
     edition: Edition,
 ) -> CheckResult {
+    check_module_with_options(hir, pointer_width, edition, None, false)
+}
+
+/// Checks a module with explicit target width, [`Edition`], `embed` package root, and `trusted` flag.
+pub fn check_module_with_options(
+    hir: &HirModule,
+    pointer_width: PointerWidth,
+    edition: Edition,
+    embed_root: Option<std::path::PathBuf>,
+    is_trusted: bool,
+) -> CheckResult {
     let mut checker = Checker::new(hir, pointer_width);
     checker.edition = edition;
+    checker.embed_root = embed_root;
+    checker.is_trusted = hir.attrs.is_trusted || is_trusted;
     checker.collect_signatures();
     checker.validate_type_contracts();
     checker.check_all_items(&HashSet::new());
@@ -815,6 +839,13 @@ fn remap_nominal_ty(ty: &Ty, definitions: &HashMap<DefId, DefId>) -> Option<Ty> 
         Ty::MapEntry(key, value) => Ty::MapEntry(map(key)?, map(value)?),
         Ty::Owned(inner) => Ty::Owned(map(inner)?),
         Ty::Shared(inner) => Ty::Shared(map(inner)?),
+        Ty::Ptr(inner) => Ty::Ptr(map(inner)?),
+        Ty::MutPtr(inner) => Ty::MutPtr(map(inner)?),
+        Ty::Secret(inner) => Ty::Secret(map(inner)?),
+        Ty::Chan(inner) => Ty::Chan(map(inner)?),
+        Ty::Lock(inner) => Ty::Lock(map(inner)?),
+        Ty::AtomicU64 => Ty::AtomicU64,
+        Ty::AtomicBool => Ty::AtomicBool,
         Ty::Iter(inner) => Ty::Iter(map(inner)?),
         Ty::DynTrait(tid) => Ty::DynTrait(*tid),
         Ty::BoxDyn(tid) => Ty::BoxDyn(*tid),
@@ -1049,6 +1080,11 @@ struct Checker<'a> {
     current_gpu_stage: Option<slime_hir::GpuStage>,
     cur_is_no_alloc: bool,
     try_from_impls: HashMap<HirId, DefId>,
+    in_tasks_scope: bool,
+    cur_fn_has_on_cancel: bool,
+    is_trusted: bool,
+    embed_root: Option<std::path::PathBuf>,
+    inferred_caps: HashMap<DefId, std::collections::BTreeSet<String>>,
     /// Active mutable loop iterations (Law of Exclusivity §2.4).
     active_mut_iters: Vec<ActiveMutIter>,
     /// Straight-line moved non-Copy locals.
@@ -1118,6 +1154,11 @@ impl<'a> Checker<'a> {
             current_gpu_stage: None,
             cur_is_no_alloc: false,
             try_from_impls: HashMap::new(),
+            in_tasks_scope: false,
+            cur_fn_has_on_cancel: hir.fns.values().any(|f| f.attrs.is_on_cancel),
+            is_trusted: hir.attrs.is_trusted,
+            embed_root: None,
+            inferred_caps: t11::infer_private_uses(hir),
             active_mut_iters: Vec::new(),
             moved_locals: HashMap::new(),
             borrowed_views: HashMap::new(),
@@ -1511,7 +1552,7 @@ impl<'a> Checker<'a> {
         visiting: &mut HashSet<DefId>,
     ) -> Option<(String, String)> {
         match ty {
-            Ty::String | Ty::Str | Ty::VecList(_) | Ty::Table(_) | Ty::Columns(_) | Ty::Map(_, _) | Ty::MapEntry(_, _) | Ty::Set(_) | Ty::Owned(_) | Ty::Shared(_) | Ty::BoxDyn(_) | Ty::Closure { .. } | Ty::Iter(_) => {
+            Ty::String | Ty::Str | Ty::VecList(_) | Ty::Table(_) | Ty::Columns(_) | Ty::Map(_, _) | Ty::MapEntry(_, _) | Ty::Set(_) | Ty::Owned(_) | Ty::Shared(_) | Ty::Secret(_) | Ty::Chan(_) | Ty::Lock(_) | Ty::AtomicU64 | Ty::AtomicBool | Ty::BoxDyn(_) | Ty::Closure { .. } | Ty::Iter(_) => {
                 Some((
                     path.to_owned(),
                     format!("type `{}` owns heap/borrowed storage and is not `Copy`", ty.display(self.hir)),
@@ -1585,7 +1626,7 @@ impl<'a> Checker<'a> {
                 path.to_owned(),
                 format!("capability `{name}` is a live host handle and cannot enter `@world` state"),
             )),
-            Ty::Array(elem, _) | Ty::VecList(elem) | Ty::Table(elem) | Ty::Columns(elem) | Ty::Set(elem) | Ty::Option(elem) | Ty::Owned(elem) | Ty::Shared(elem) | Ty::Iter(elem) => {
+            Ty::Array(elem, _) | Ty::VecList(elem) | Ty::Table(elem) | Ty::Columns(elem) | Ty::Set(elem) | Ty::Option(elem) | Ty::Owned(elem) | Ty::Shared(elem) | Ty::Secret(elem) | Ty::Chan(elem) | Ty::Lock(elem) | Ty::Iter(elem) => {
                 self.find_non_world_path(elem, path, visiting)
             }
             Ty::Map(k, v) | Ty::MapEntry(k, v) | Ty::Result(k, v) => self
@@ -1716,6 +1757,10 @@ impl<'a> Checker<'a> {
                 continue;
             }
             if let Some(f) = hir.fns.get(&def_id) {
+                if self.hir.def(def_id).is_some_and(|d| d.kind == slime_hir::DefKind::ExternFn) {
+                    self.check_extern_def(def_id, f.span);
+                    continue;
+                }
                 self.check_fn(f);
             }
         }
@@ -1838,6 +1883,7 @@ impl<'a> Checker<'a> {
         self.current_fn_params.clear();
         self.active_type_param_bounds.clear();
         self.active_caps = t.needs.iter().cloned().collect();
+        self.active_caps.insert("Console".to_owned());
         self.check_entry_point_caps(&t.needs, t.span);
         self.active_mut_iters.clear();
         self.moved_locals.clear();
@@ -1962,13 +2008,21 @@ impl<'a> Checker<'a> {
             if let Some(pty) = p.ty.as_ref() {
                 let lowered = self.lower_hir_type(pty);
                 self.reject_t10_in_restricted_fn(&lowered, p.span);
+                self.check_ptr_ty_trusted(&lowered, p.span);
             }
         }
         if let Some(rty) = f.ret.as_ref() {
             let lowered = self.lower_hir_type(rty);
             self.reject_t10_in_restricted_fn(&lowered, rty.span);
+            self.check_ptr_ty_trusted(&lowered, rty.span);
         }
         self.active_caps = f.needs.iter().cloned().collect();
+        let is_boundary = f.vis.is_pub() || f.attrs.export.is_some() || self.in_entry_point || self.in_step || self.current_gpu_stage.is_some();
+        if !is_boundary {
+            if let Some(inf) = self.inferred_caps.get(&f.def_id) {
+                self.active_caps.extend(inf.iter().cloned());
+            }
+        }
         if self.in_entry_point {
             self.check_entry_point_caps(&f.needs, f.span);
         }
@@ -3013,9 +3067,14 @@ impl<'a> Checker<'a> {
             HirExprKind::Provide { providers, body } => {
                 let prev_caps = self.active_caps.clone();
                 for p in providers {
-                    let _ = self.check_expr(p, None);
-                    if let Some(cap_name) = extract_provider_cap(p) {
-                        self.active_caps.insert(cap_name);
+                    if let Some((cap_name, val_expr)) = t11::parse_cap_binding(p) {
+                        let _ = self.check_expr(val_expr, None);
+                        self.active_caps.insert(cap_name.to_owned());
+                    } else {
+                        let _ = self.check_expr(p, None);
+                        if let Some(cap_name) = extract_provider_cap(p) {
+                            self.active_caps.insert(cap_name);
+                        }
                     }
                 }
                 let ty = self.check_block(body, expected);
@@ -3028,6 +3087,7 @@ impl<'a> Checker<'a> {
                         self.borrowed_place_exprs.insert(inner.id);
                         let got = self.check_expr(inner, None);
                         let resolved = self.tctx.zonk(&got, true);
+                        self.reject_secret_output(&resolved, inner.span);
                         if matches!(resolved, Ty::Capability(_) | Ty::Fn { .. }) {
                             self.diagnostics.push(
                                 Diagnostic::error(format!(
@@ -3835,6 +3895,38 @@ impl<'a> Checker<'a> {
             if matches!(sym, BuiltinSym::Dpdx | BuiltinSym::Dpdy | BuiltinSym::Fwidth | BuiltinSym::Discard) {
                 return self.check_fragment_builtin(*sym, type_args, args, call_span);
             }
+            match sym {
+                BuiltinSym::FnEmbed => return self.check_embed_call(args, call_span),
+                BuiltinSym::FnSqlCheck => return self.check_sql_check_call(type_args, args, call_span),
+                BuiltinSym::FnTasks => {
+                    if let Some(a0) = args.first() {
+                        if let HirExprKind::Block(b) = &a0.value.kind {
+                            return self.check_tasks_scope(b, call_span);
+                        }
+                    }
+                    return Ty::Unit;
+                }
+                BuiltinSym::FnSpawn => {
+                    if !self.in_tasks_scope {
+                        self.diagnostics.push(
+                            Diagnostic::error("`spawn { ... }` is only allowed inside a `tasks { ... }` scope")
+                                .with_code("E0424")
+                                .with_primary(call_span, "wrap in `tasks { spawn { ... } }`"),
+                        );
+                    }
+                    if let Some(a0) = args.first() {
+                        let _ = self.check_expr(&a0.value, None);
+                    }
+                    return Ty::Unit;
+                }
+                BuiltinSym::FnParFor => {
+                    if let Some(a0) = args.first() {
+                        return self.check_par_for(&a0.value, call_span);
+                    }
+                    return Ty::Error;
+                }
+                _ => {}
+            }
             if let Some(ret) = self.check_builtin_call(*sym, args, expected, call_span) {
                 return ret;
             }
@@ -3846,9 +3938,10 @@ impl<'a> Checker<'a> {
             ..
         } = &callee.kind
         {
+            self.check_extern_def(*def_id, call_span);
             if let Some(sig) = self.fn_sigs.get(def_id).cloned() {
                 self.record_call_edge(*def_id);
-                self.require_capabilities(&sig.needs, call_span);
+                self.require_callee_caps(*def_id, &sig.needs, call_span);
                 let g_vars: Vec<Ty> = (0..sig.num_generics)
                     .map(|i| {
                         type_args
@@ -4422,6 +4515,7 @@ impl<'a> Checker<'a> {
                     self.borrowed_place_exprs.insert(a.value.id);
                     let got = self.check_expr(&a.value, None);
                     let resolved = self.tctx.zonk(&got, true);
+                    self.reject_secret_output(&resolved, a.span);
                     let printable = !matches!(resolved, Ty::Capability(_) | Ty::Fn { .. });
                     if !printable {
                         let ty_disp = resolved.display(self.hir);
@@ -4455,7 +4549,9 @@ impl<'a> Checker<'a> {
                     );
                     return Some(Ty::Error);
                 }
-                Some(self.check_expr(&args[0].value, expected))
+                let val = self.check_expr(&args[0].value, expected);
+                self.reject_secret_output(&val, args[0].span);
+                Some(val)
             }
             BuiltinSym::FnFmtInto => {
                 if self.current_gpu_stage.is_some() {
@@ -4485,6 +4581,7 @@ impl<'a> Checker<'a> {
                             self.borrowed_place_exprs.insert(inner.id);
                             let got = self.check_expr(inner, None);
                             let resolved = self.tctx.zonk(&got, true);
+                            self.reject_secret_output(&resolved, inner.span);
                             if matches!(resolved, Ty::Capability(_) | Ty::Fn { .. }) {
                                 self.diagnostics.push(
                                     Diagnostic::error(format!(
@@ -4540,6 +4637,14 @@ impl<'a> Checker<'a> {
         let base_ty = self.check_expr(base, None);
         let resolved = self.tctx.resolve(&base_ty);
 
+        if let Ty::Secret(ref inner) = resolved {
+            if method == "expose_secret" && args.is_empty() {
+                return inner.as_ref().clone();
+            }
+        }
+        if let Some(ret) = self.check_t12_instance_method(&resolved, method, args, call_span) {
+            return ret;
+        }
         if let Ty::Shared(ref inner) = resolved {
             match method {
                 "clone" if args.is_empty() => {
@@ -4667,6 +4772,15 @@ impl<'a> Checker<'a> {
 
         // Static associated calls on TypeRef (`Arena.new(...)`, `table.<Particle>.with_capacity(...)`, `Tape.generate(...)`, `mat4.identity()`).
         if let Ty::TypeRef(inner) = resolved {
+            if matches!(inner.as_ref(), Ty::Secret(_)) && method == "new" && args.len() == 1 {
+                let vt = self.check_expr(&args[0].value, None);
+                let rv = self.tctx.zonk(&vt, true);
+                self.mark_moved_if_non_copy(&args[0].value, &rv);
+                return Ty::Secret(Box::new(rv));
+            }
+            if let Some(ret) = self.check_t12_static_method(&inner, method, args, expected, call_span) {
+                return ret;
+            }
             match (*inner, method) {
                 (Ty::Table(elem), "new" | "with_capacity") => {
                     for a in args {
@@ -4814,7 +4928,7 @@ impl<'a> Checker<'a> {
                     {
                         if let Some(sig) = self.fn_sigs.get(&mid).cloned() {
                             self.record_call_edge(mid);
-                            self.require_capabilities(&sig.needs, call_span);
+                            self.require_callee_caps(mid, &sig.needs, call_span);
                             let tp_ty = Ty::TypeParam(tp_idx, tp_name);
                             let sig = subst_trait_self_sig(&sig, trait_id, &tp_ty);
                             let g_vars: Vec<Ty> = (0..sig.num_generics)
@@ -4832,8 +4946,8 @@ impl<'a> Checker<'a> {
                                 self.call_type_args.insert(call_id, g_vars.clone());
                             }
                             let ret = subst_ty(&sig.ret, &g_vars);
-                    self.reject_t10_in_restricted_fn(&ret, call_span);
-                    return ret;
+                            self.reject_t10_in_restricted_fn(&ret, call_span);
+                            return ret;
                         }
                     }
                     return Ty::Error;
@@ -4880,7 +4994,7 @@ impl<'a> Checker<'a> {
                     if let Some(mid) = resolved_mid {
                         if let Some(sig) = self.fn_sigs.get(&mid).cloned() {
                             self.record_call_edge(mid);
-                            self.require_capabilities(&sig.needs, call_span);
+                            self.require_callee_caps(mid, &sig.needs, call_span);
                             let g_vars: Vec<Ty> = (0..sig.num_generics)
                                 .map(|i| {
                                     type_args
@@ -4895,8 +5009,8 @@ impl<'a> Checker<'a> {
                                 self.call_type_args.insert(call_id, g_vars.clone());
                             }
                             let ret = subst_ty(&sig.ret, &g_vars);
-                    self.reject_t10_in_restricted_fn(&ret, call_span);
-                    return ret;
+                            self.reject_t10_in_restricted_fn(&ret, call_span);
+                            return ret;
                         }
                     }
                     if m.as_bytes().first().is_some_and(u8::is_ascii_uppercase) {
@@ -6295,9 +6409,33 @@ impl<'a> Checker<'a> {
         );
     }
 
+    fn require_callee_caps(&mut self, def_id: DefId, declared: &[String], span: Span) {
+        let mut caps: Vec<String> = declared.to_vec();
+        if self.hir.fns.get(&def_id).is_some_and(|f| !f.vis.is_pub()) {
+            if let Some(inf) = self.inferred_caps.get(&def_id) {
+                for c in inf {
+                    if !caps.iter().any(|d| d == c) {
+                        caps.push(c.clone());
+                    }
+                }
+            }
+        }
+        self.require_capabilities(&caps, span);
+    }
+
     fn require_capabilities(&mut self, required: &[String], span: Span) {
         for cap in required {
             if !self.active_caps.contains(cap) {
+                if !self.in_step {
+                    if let Some(fid) = self.current_fn_id {
+                        if let Some(f) = self.hir.fns.get(&fid) {
+                            if f.vis.is_pub() || f.attrs.export.is_some() {
+                                self.diagnostics.push(t11::missing_pub_cap_diagnostic(f, cap, span));
+                                continue;
+                            }
+                        }
+                    }
+                }
                 let msg = if self.in_step {
                     format!("`@step` function cannot call operation requiring capability `{cap}`")
                 } else {
@@ -8429,7 +8567,7 @@ fn contains_view(hir: &HirModule, ty: &Ty) -> bool {
 fn contains_view_inner(hir: &HirModule, ty: &Ty, visiting: &mut HashSet<DefId>) -> bool {
     match ty {
         Ty::Slice(_) | Ty::View(_) | Ty::MutView(_) | Ty::ColumnsView { .. } | Ty::MapEntry(..) | Ty::DynTrait(_) => true,
-        Ty::Owned(_) | Ty::Shared(_) | Ty::BoxDyn(_) | Ty::Closure { .. } | Ty::Iter(_) | Ty::StrSpan | Ty::ByteSpan | Ty::StrSpan64 => false,
+        Ty::Owned(_) | Ty::Shared(_) | Ty::BoxDyn(_) | Ty::Closure { .. } | Ty::Iter(_) | Ty::Ptr(_) | Ty::MutPtr(_) | Ty::Secret(_) | Ty::Chan(_) | Ty::Lock(_) | Ty::AtomicU64 | Ty::AtomicBool | Ty::StrSpan | Ty::ByteSpan | Ty::StrSpan64 => false,
         Ty::Tuple(fields) => fields.iter().any(|f| contains_view_inner(hir, f, visiting)),
         Ty::Named(id, fields) => {
             if let Some(s) = hir.structs.get(id) {

@@ -19,7 +19,7 @@ pub use mir_lower::{
     build_mir_fn_index, has_unique_fn_keys, lower_to_mir, lower_to_mir_in_place_same_bindings,
     lower_to_mir_reusing, lower_to_mir_reusing_owned, lower_to_mir_reusing_same_bindings,
     lower_to_mir_reusing_same_bindings_indexed,
-    lower_to_mir_with_profile, snapshot_fn_meta, InPlaceMirOutcome, MirFnIndex, MirReuse,
+    lower_to_mir_with_embed_root, lower_to_mir_with_profile, snapshot_fn_meta, InPlaceMirOutcome, MirFnIndex, MirReuse,
     MirReuseOwned, MirSameBindings, PrevFnMeta,
 };
 

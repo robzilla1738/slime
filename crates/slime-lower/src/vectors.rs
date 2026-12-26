@@ -94,7 +94,12 @@ impl MirLowerCtx<'_> {
                 .iter()
                 .map(|v| v[if v.len() == 1 { 0 } else { i }].clone())
                 .collect();
-            operands.push(scalar_math(bc, sym, elem.clone(), source, &args, span));
+            let val = if matches!(sym, BuiltinSym::FnAsin | BuiltinSym::FnAcos) && elem.is_float() {
+                self.emit_asin_acos(bc, sym, &elem, args[0].clone(), span)
+            } else {
+                scalar_math(bc, sym, elem.clone(), source, &args, span)
+            };
+            operands.push(val);
         }
         if n == 1 {
             return operands.pop().expect("scalar result");

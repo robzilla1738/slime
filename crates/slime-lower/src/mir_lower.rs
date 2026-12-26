@@ -47,6 +47,10 @@ mod callbacks;
 mod matrices;
 #[path = "t10.rs"]
 mod t10;
+#[path = "t12.rs"]
+mod t12;
+#[path = "t13_t20_t21.rs"]
+mod t13_t20_t21;
 #[path = "iter.rs"]
 mod iter;
 
@@ -71,6 +75,17 @@ pub fn lower_to_mir_with_profile(
     profile: BuildProfile,
 ) -> Result<Module, Vec<Diagnostic>> {
     lower_to_mir_reusing(name, hir, check, profile, None).map(|(module, _)| module)
+}
+
+/// Lowers checked Slime HIR into a [`slime_mir::Module`] with an explicit package root for `embed(...)`.
+pub fn lower_to_mir_with_embed_root(
+    name: &str,
+    hir: &HirModule,
+    check: &CheckResult,
+    profile: BuildProfile,
+    embed_root: Option<std::path::PathBuf>,
+) -> Result<Module, Vec<Diagnostic>> {
+    lower_to_mir_reusing_inner(name, hir, check, profile, None, embed_root).map(|(module, _)| module)
 }
 
 /// Previous verified revision and definitions whose HIR contracts were reused.
@@ -797,8 +812,20 @@ pub fn lower_to_mir_reusing(
     profile: BuildProfile,
     reuse: Option<&MirReuse<'_>>,
 ) -> Result<(Module, Vec<FuncId>), Vec<Diagnostic>> {
+    lower_to_mir_reusing_inner(name, hir, check, profile, reuse, None)
+}
+
+fn lower_to_mir_reusing_inner(
+    name: &str,
+    hir: &HirModule,
+    check: &CheckResult,
+    profile: BuildProfile,
+    reuse: Option<&MirReuse<'_>>,
+    embed_root: Option<std::path::PathBuf>,
+) -> Result<(Module, Vec<FuncId>), Vec<Diagnostic>> {
     let mut ctx = MirLowerCtx::new(name, hir, check);
     ctx.profile = profile;
+    ctx.embed_root = embed_root;
     if profile == BuildProfile::Release {
         let mut fn_ids: Vec<DefId> = hir.fns.keys().copied().collect();
         fn_ids.sort();
@@ -1031,6 +1058,9 @@ struct MirLowerCtx<'a> {
     comptime_bindings: HashMap<slime_hir::LocalId, comptime::ComptimeValue>,
     comptime_fuel_used: usize,
     t10: t10::T10State,
+    t12: t12::T12State,
+    math_stubs: HashMap<(BuiltinSym, bool, bool), FuncId>,
+    embed_root: Option<std::path::PathBuf>,
 }
 
 impl<'a> MirLowerCtx<'a> {
@@ -1071,6 +1101,9 @@ impl<'a> MirLowerCtx<'a> {
             comptime_bindings: HashMap::new(),
             comptime_fuel_used: 0,
             t10: t10::T10State::default(),
+            t12: t12::T12State::default(),
+            math_stubs: HashMap::new(),
+            embed_root: None,
         }
     }
 
@@ -1389,7 +1422,15 @@ impl<'a> MirLowerCtx<'a> {
                     | BuiltinSym::DynTrait
                     | BuiltinSym::ClosureFn
                     | BuiltinSym::ClosureFnMut
-                    | BuiltinSym::ClosureFnOnce => {
+                    | BuiltinSym::ClosureFnOnce
+                    | BuiltinSym::Ptr
+                    | BuiltinSym::MutPtr
+                    | BuiltinSym::Secret
+                    | BuiltinSym::Stored
+                    | BuiltinSym::Chan
+                    | BuiltinSym::Lock
+                    | BuiltinSym::AtomicU64
+                    | BuiltinSym::AtomicBool => {
                         let resolved = slime_check::resolve_hir_type(self.hir, hty);
                         let concrete = slime_check::ty::subst_ty(&resolved, &self.type_args);
                         self.lower_checked_ty(&concrete)
@@ -1661,6 +1702,8 @@ impl<'a> MirLowerCtx<'a> {
                 Type::Struct(self.ensure_closure_struct(p_tys, r_ty))
             }
             Ty::Iter(_) => Type::Unit,
+            Ty::Ptr(_) | Ty::MutPtr(_) | Ty::Chan(_) | Ty::Lock(_) | Ty::AtomicU64 | Ty::AtomicBool => Type::U64,
+            Ty::Secret(inner) => self.lower_checked_ty(inner),
             Ty::Set(_) => {
                 let row = self.index_row(ty);
                 let Type::Tuple(mut fields) = row else {
@@ -1800,6 +1843,7 @@ impl<'a> MirLowerCtx<'a> {
         mfn.id = id;
         mfn.is_pub = f.vis.is_pub() || f.attrs.export.is_some();
         mfn.is_no_alloc = f.attrs.is_no_alloc;
+        mfn.is_fast_math = f.attrs.is_fast_math;
         mfn.is_step = f.attrs.is_step;
         mfn.is_render = f.attrs.is_render;
         mfn.gpu_stage = f.attrs.gpu_stage.map(|s| match s {
@@ -1885,6 +1929,10 @@ impl<'a> MirLowerCtx<'a> {
         fn_ids.sort();
         for did in fn_ids {
             let f = &hir.fns[&did];
+            if hir.def(did).is_some_and(|d| d.kind == slime_hir::DefKind::ExternFn) {
+                let _ = self.register_extern_fn(did);
+                continue;
+            }
             // Skip generic templates, trait signatures, externs, and `@gpu` entry points.
             if callbacks::is_template(f) || f.body.is_none() || f.attrs.gpu_stage.is_some()
                 || self.check.shader_only.contains(&did) {
@@ -2264,6 +2312,7 @@ impl<'a> MirLowerCtx<'a> {
                 temp_counter: 0,
                 owned_scopes: vec![Vec::new()],
                 moved_owned: std::collections::HashSet::new(),
+                conc_locals: HashMap::new(),
             };
             for (hl, ml) in param_locals {
                 bc.locals.insert(hl, ml);
@@ -2303,6 +2352,7 @@ impl<'a> MirLowerCtx<'a> {
             temp_counter: 0,
             owned_scopes: vec![Vec::new()],
             moved_owned: std::collections::HashSet::new(),
+            conc_locals: HashMap::new(),
         };
 
         for (i, p) in hfn.params.iter().enumerate() {
@@ -2759,6 +2809,7 @@ impl<'a> MirLowerCtx<'a> {
                         } else {
                             t10::mark_moved_expr(bc, init);
                             t10::track_owned_local(&self.module, bc, ml);
+                            self.track_conc_local(bc, self.check.expr_types.get(&init.id), ml);
                         }
                         bc.emit(Statement::Assign {
                             place: Place::local(ml),
@@ -5356,6 +5407,29 @@ impl<'a> MirLowerCtx<'a> {
             ..
         } = &callee.kind
         {
+            if matches!(sym,
+                BuiltinSym::FnEmbed | BuiltinSym::FnSqlCheck | BuiltinSym::FnTasks | BuiltinSym::FnParFor | BuiltinSym::FnSpawn
+            ) {
+                return match sym {
+                    BuiltinSym::FnEmbed => self.lower_embed_call(bc, args, span),
+                    BuiltinSym::FnSqlCheck => self.lower_sql_check_call(bc, args, span),
+                    BuiltinSym::FnTasks => {
+                        if let Some(a0) = args.first() {
+                            if let HirExprKind::Block(b) = &a0.value.kind {
+                                return self.lower_tasks_scope(bc, b, span);
+                            }
+                        }
+                        Operand::Const(ConstValue::Unit)
+                    }
+                    BuiltinSym::FnParFor => {
+                        if let Some(a0) = args.first() {
+                            return self.lower_par_for(bc, &a0.value, call_hir_id, span);
+                        }
+                        Operand::Const(ConstValue::Unit)
+                    }
+                    _ => Operand::Const(ConstValue::Unit),
+                };
+            }
             if unary_float_op(*sym).is_some() || matches!(sym,
                 BuiltinSym::FnMin | BuiltinSym::FnMax | BuiltinSym::FnClamp | BuiltinSym::FnLerp
                 | BuiltinSym::FnFract | BuiltinSym::FnPow | BuiltinSym::FnExp2 | BuiltinSym::FnAtan2
@@ -6101,6 +6175,12 @@ impl<'a> MirLowerCtx<'a> {
         call_hir_id: HirId,
         span: MirSpan,
     ) -> Operand {
+        if let Some(value) = self.lower_secret_method(bc, base, method, args) {
+            return value;
+        }
+        if let Some(value) = self.lower_t12_method(bc, base, method, args, call_hir_id, span) {
+            return value;
+        }
         if let Some(value) = self.lower_t10_method(bc, base, method, args, call_hir_id, span) {
             return value;
         }
@@ -7773,6 +7853,7 @@ impl<'a> MirLowerCtx<'a> {
             temp_counter: 0,
             owned_scopes: vec![Vec::new()],
             moved_owned: std::collections::HashSet::new(),
+            conc_locals: HashMap::new(),
         };
         for (i, p) in hfn.params.iter().enumerate() {
             if let Some(cb) = callbacks.iter().find(|c| c.index == i) {
@@ -8227,6 +8308,7 @@ struct BodyCtx {
     temp_counter: u32,
     owned_scopes: Vec<Vec<LocalId>>,
     moved_owned: std::collections::HashSet<LocalId>,
+    conc_locals: HashMap<LocalId, t12::ConcKind>,
 }
 
 impl BodyCtx {
@@ -8244,6 +8326,7 @@ impl BodyCtx {
             temp_counter: 0,
             owned_scopes: Vec::new(),
             moved_owned: std::collections::HashSet::new(),
+            conc_locals: HashMap::new(),
         }
     }
     fn new_temp(&mut self, ty: Type, span: MirSpan) -> LocalId {

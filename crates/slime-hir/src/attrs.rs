@@ -57,6 +57,8 @@ pub struct ValidatedAttrs {
     pub is_fast_math: bool,
     /// `@on_cancel` cleanup method invoked when a task cancels holding a `@linear` value.
     pub is_on_cancel: bool,
+    /// `@!trusted` module attribute enabling `extern "c"` / `Ptr<T>` / `MutPtr<T>`.
+    pub is_trusted: bool,
     /// `@uniform` GPU uniform binding marker.
     pub is_uniform: bool,
     /// `@gpu(vertex | fragment | compute)` stage.
@@ -159,6 +161,10 @@ fn validate_for_site(
             "on_cancel" => {
                 require_no_args(attr, diagnostics);
                 out.is_on_cancel = true;
+            }
+            "trusted" => {
+                require_no_args(attr, diagnostics);
+                out.is_trusted = true;
             }
             "binding" => {
                 let address = match attr.args.as_slice() {

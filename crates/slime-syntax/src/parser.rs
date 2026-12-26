@@ -1718,6 +1718,9 @@ impl<'a> Parser<'a> {
             TokenKind::Ident(s) if s == "dyn" && self.starts_view_target() => {
                 self.parse_view_type("dyn")
             }
+            TokenKind::Ident(s) if s == "stored" && self.starts_view_target() => {
+                self.parse_view_type("stored")
+            }
             TokenKind::Ident(s)
                 if matches!(s.as_str(), "Fn" | "FnMut" | "FnOnce")
                     && self.peek_at(1).is_some_and(|t| t.kind == TokenKind::LParen) =>
@@ -2449,8 +2452,14 @@ impl<'a> Parser<'a> {
                 }
 
                 let _ = self.bump(); // `.`
-                let Some(field) = self.expect_ident(" after `.`") else {
-                    return PostfixStep::Applied(lhs);
+                let field = if matches!(self.cur_kind(), TokenKind::With) {
+                    let tok = self.bump();
+                    Ident::new("with", tok.span)
+                } else {
+                    let Some(f) = self.expect_ident(" after `.`") else {
+                        return PostfixStep::Applied(lhs);
+                    };
+                    f
                 };
 
                 // Method call with optional `.<T>(args)` turbofish.
@@ -2602,6 +2611,15 @@ impl<'a> Parser<'a> {
             TokenKind::Ident(name) => {
                 if name == "comptime" && self.peek_at(1).is_some_and(|t| t.kind == TokenKind::For) {
                     return self.parse_comptime_for_expr();
+                }
+                if name == "tasks" && self.peek_at(1).is_some_and(|t| t.kind == TokenKind::LBrace) {
+                    return self.parse_tasks_expr();
+                }
+                if name == "spawn" && self.peek_at(1).is_some_and(|t| t.kind == TokenKind::LBrace) {
+                    return self.parse_spawn_expr();
+                }
+                if name == "par" && self.peek_at(1).is_some_and(|t| t.kind == TokenKind::For) {
+                    return self.parse_par_for_expr();
                 }
                 let tok = self.bump();
                 let path = Path {
@@ -3402,6 +3420,14 @@ impl<'a> Parser<'a> {
         let mut providers = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.at_eof() {
             let before = self.pos;
+            if let Some(binding) = self.try_parse_cap_binding() {
+                providers.push(binding);
+                if !self.eat_field_sep() && !self.check(&TokenKind::RBrace) {
+                    self.error_expected("`,` or `}` in `with` block");
+                    break;
+                }
+                continue;
+            }
             providers.push(self.parse_expr(true));
             if self.pos == before && !self.at_eof() {
                 let _ = self.bump();
@@ -3420,6 +3446,81 @@ impl<'a> Parser<'a> {
             kind: ExprKind::Provide { providers, body },
             span,
         }
+    }
+
+    fn make_sentinel_call(name: &str, kw: Span, label: Option<Ident>, value: Expr, span: Span) -> Expr {
+        Expr {
+            kind: ExprKind::Call {
+                callee: Box::new(Expr {
+                    kind: ExprKind::Path(Path {
+                        segments: vec![PathSegment {
+                            ident: Ident::new(name, kw),
+                            generics: Vec::new(),
+                            span: kw,
+                        }],
+                        span: kw,
+                    }),
+                    span: kw,
+                }),
+                turbofish: Vec::new(),
+                args: vec![CallArg {
+                    label,
+                    mode: ArgMode::Normal,
+                    value,
+                    span,
+                }],
+            },
+            span,
+        }
+    }
+
+    fn parse_tasks_expr(&mut self) -> Expr {
+        let kw = self.bump().span;
+        let block = self.parse_block();
+        let span = kw.merge(block.span);
+        Self::make_sentinel_call("__slime_tasks", kw, None, Expr { kind: ExprKind::Block(block), span }, span)
+    }
+
+    fn parse_spawn_expr(&mut self) -> Expr {
+        let kw = self.bump().span;
+        let block = self.parse_block();
+        let span = kw.merge(block.span);
+        let closure = Expr {
+            kind: ExprKind::Closure {
+                params: Vec::new(),
+                ret: None,
+                body: Box::new(Expr { kind: ExprKind::Block(block), span }),
+            },
+            span,
+        };
+        Self::make_sentinel_call("__slime_spawn", kw, None, closure, span)
+    }
+
+    fn parse_par_for_expr(&mut self) -> Expr {
+        let kw = self.bump().span;
+        let loop_expr = self.parse_for_expr();
+        let span = kw.merge(loop_expr.span);
+        Self::make_sentinel_call("__slime_par_for", kw, None, loop_expr, span)
+    }
+
+    fn try_parse_cap_binding(&mut self) -> Option<Expr> {
+        let cap_name = match self.cur_kind() {
+            TokenKind::Ident(s) => s.clone(),
+            _ => return None,
+        };
+        if !self.peek_at(1).is_some_and(|t| t.kind == TokenKind::Colon) {
+            return None;
+        }
+        let cap_span = self.bump().span;
+        let _ = self.bump(); // `:`
+        let is_dyn = matches!(self.cur_kind(), TokenKind::Ident(s) if s == "dyn");
+        if is_dyn {
+            let _ = self.bump();
+        }
+        let val = self.parse_expr(true);
+        let span = cap_span.merge(val.span);
+        let label = Some(Ident::new(if is_dyn { "provide_dyn" } else { "provide" }, cap_span));
+        Some(Self::make_sentinel_call(&cap_name, cap_span, label, val, span))
     }
 
     fn parse_return_expr(&mut self) -> Expr {

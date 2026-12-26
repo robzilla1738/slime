@@ -391,7 +391,7 @@ fn t09_four_backend_parity_and_1m_wire_json_roundtrips() {
             let san_bin = san_dir.join("bin");
             std::fs::write(&ll, &ir.llvm_ir).expect("write ll");
             let san_harness = format!(
-                "#include <math.h>\n#include <stdlib.h>\nvoid __slime_trap(uint32_t code) {{ exit(100 + (int)code); }}\nfloat __slime_cr_atan2f(float y, float x) {{ return atan2f(y, x); }}\nfloat __slime_cr_powf(float a, float b) {{ return powf(a, b); }}\n{harness}"
+                "#include <math.h>\n#include <stdlib.h>\nvoid __slime_trap(uint32_t code) {{ exit(100 + (int)code); }}\nfloat __slime_cr_atan2f(float y, float x) {{ return atan2f(y, x); }}\nfloat __slime_cr_powf(float a, float b) {{ return powf(a, b); }}\nfloat __slime_cr_asinf(float x) {{ return asinf(x); }}\nfloat __slime_cr_acosf(float x) {{ return acosf(x); }}\n{harness}"
             );
             std::fs::write(&main_c, san_harness).expect("write main.c");
             let build = Command::new("clang")
