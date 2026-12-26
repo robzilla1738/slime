@@ -78,17 +78,17 @@ The interactive Rewind & Prove tab in `site/` (default landing preset `slimerun_
 
 ## Headline Benchmarks
 
-`< 1.0x` means Slime finished faster or smaller than `-O3` Rust. Full commit SHAs, CIs, disclosures, and raw tables live in [docs/v0.5-report.md](docs/v0.5-report.md) and [bench/v05/results/](bench/v05/results/).
+For latency, size, and token ratios, `< 1.0x` is better; for throughput (`req/s`, `ops/s`) ratios, `> 1.0x` is better. Full commit SHAs, CIs, disclosures, and raw tables live in [docs/v0.5-report.md](docs/v0.5-report.md) and [bench/v05/results/](bench/v05/results/).
 
 | Area | Measured Result |
 | :--- | :--- |
-| **Core compute vs `-O3` Rust** | `columns<T>` filter `0.32x` macOS / `0.47x` Linux `x86-64-v3`; `W6` Dijkstra `0.95x`; `T06` map bench `0.462x`; `T07` zero-copy JSON/HTTP `0.974x` (`1.060x` author run); `T10` fused iterators **`-3.7%`** insns vs manual loop |
-| **Pure-Slime service & tasks** | `apps/order_service` `GET /health` **`1.028x`** baseline Rust (`40/40` scenarios, 0 lines JS); `slime-tasks` TCP echo **`0.974x`** lock-free pinned Rust; **`50,000` C11 TSan fuzz trials** (`0` races) |
+| **Core compute vs `-O3` Rust** | `columns<T>` filter `0.32x` macOS / `0.47x` Linux `x86-64-v3` (latency); `W6` Dijkstra `0.95x` (latency); `T06` map bench `0.462x` (latency); `T07` zero-copy JSON/HTTP `0.974x` throughput / `1.026x` latency (`1.060x` throughput author run); `T10` fused iterators **`-3.7%`** insns vs manual loop |
+| **Pure-Slime service & tasks** | `apps/order_service` `GET /health` **`1.028x`** throughput vs baseline Rust (`40/40` scenarios, 0 lines JS); `slime-tasks` TCP echo **`0.974x`** throughput vs lock-free pinned Rust; **`50,000` C11 TSan fuzz trials** (`0` races) |
 | **Smallest WASM cartridge** | `packages/order_policy --lib --target web --release`: **`766 B` raw / `459 B` gzip** (`0 B` added by v0.5 runtime features) |
 | **Incremental recheck (`slime-db`)** | `0.18–0.28 ms` leaf edits at `100k` LOC (macOS); `T09` `1,000` `comptime`-reflected structs `p50=0.814 ms / p95=1.130 ms` |
 | **Replay, `prove` & storage** | `256 MiB` CoW seek **`p95 = 0.227 ms`** (`0.766 ms` Cranelift); `200/200` `last-write`; **`90/100` `Fixed` / `0/100` false `Fixed`**; `1M` WAL/CoW crash trials in `0.709 s` (`1 GiB` recovery `0.279 ms`) |
 | **`0 ULP` math & GPU** | CORE-MATH `f32`/`f64` + `FAsin`/`FAcos` SHA-256 parity across VM/Cranelift/LLVM/`wasm32`; **`40/40` `@gpu` shaders × 4 backends** + M5 Max Metal 3 readback |
-| **Blind AI eval (`gemini-helium-xhigh`)** | Held-out `T24` post-pilot **`10/10` first compile/test cycle** (`0` leaks); `T25` check+test **`13.4` vs `246.3 ms`** (`18.4×` faster, HL `0.0558x`, Holm `p=2e-6`); `.slimerun` output tokens **`0.8167x`** (completion parity `19/20` ceiling effect) |
+| **Blind AI eval (`gemini-helium-xhigh`)** | Held-out `T24` post-pilot **`10/10` first compile/test cycle** (`0` leaks); `T25` check+test **`13.4` vs `246.3 ms`** (`18.4×` faster, HL `0.0558x`, PATH-fixed `n=10`: `0.0579x`, Holm `p=2e-6`); `.slimerun` output tokens **`0.8167x`** (completion parity `19/20` ceiling effect) |
 
 ## What's Inside v0.5
 
