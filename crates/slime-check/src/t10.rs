@@ -79,6 +79,8 @@ fn interior_mut_inner(hir: &HirModule, ty: &Ty, visited: &mut HashSet<DefId>) ->
         }
         Ty::Tuple(ts) => ts.iter().find_map(|t| interior_mut_inner(hir, t, visited)),
         Ty::Closure { kind: ClosureKind::FnMut, .. } => Some("mutable closure `FnMut`".to_owned()),
+        Ty::Closure { kind: ClosureKind::FnOnce, .. } => Some("consuming closure `FnOnce`".to_owned()),
+        Ty::DynTrait(_) => Some("borrowed trait object `dyn ...`".to_owned()),
         Ty::BoxDyn(_) => Some("erased heap trait object `Box<dyn ...>`".to_owned()),
         _ => None,
     }
@@ -87,6 +89,49 @@ fn interior_mut_inner(hir: &HirModule, ty: &Ty, visited: &mut HashSet<DefId>) ->
 fn is_mutable_interior_name(name: &str) -> bool {
     matches!(name, "Lock" | "MutPtr" | "Cell" | "RefCell" | "Mutex")
         || name.starts_with("Atomic")
+}
+
+/// Returns `true` if `ty` directly or transitively stores a borrowed `dyn Trait` fat pointer.
+pub(super) fn contains_dyn_trait(hir: &HirModule, ty: &Ty) -> bool {
+    let mut visited = HashSet::new();
+    dyn_trait_inner(hir, ty, &mut visited)
+}
+
+fn dyn_trait_inner(hir: &HirModule, ty: &Ty, visited: &mut HashSet<DefId>) -> bool {
+    match ty {
+        Ty::DynTrait(_) => true,
+        Ty::Option(t) | Ty::Array(t, _) | Ty::VecList(t) | Ty::Table(t) | Ty::Columns(t)
+        | Ty::Set(t) | Ty::Slice(t) | Ty::View(t) | Ty::MutView(t) | Ty::Owned(t) | Ty::Shared(t) => {
+            dyn_trait_inner(hir, t, visited)
+        }
+        Ty::Result(a, b) | Ty::Map(a, b) | Ty::MapEntry(a, b) => {
+            dyn_trait_inner(hir, a, visited) || dyn_trait_inner(hir, b, visited)
+        }
+        Ty::Tuple(ts) => ts.iter().any(|t| dyn_trait_inner(hir, t, visited)),
+        Ty::Named(did, args) => {
+            if !visited.insert(*did) {
+                return false;
+            }
+            let found = hir.structs.get(did).is_some_and(|s| {
+                s.fields.iter().any(|f| {
+                    dyn_trait_inner(hir, &subst_ty(&resolve_hir_type(hir, &f.ty), args), visited)
+                })
+            }) || hir.enums.get(did).is_some_and(|e| {
+                e.variants.iter().any(|v| match &v.kind {
+                    slime_hir::HirVariantKind::Unit => false,
+                    slime_hir::HirVariantKind::Tuple(ts) => ts
+                        .iter()
+                        .any(|t| dyn_trait_inner(hir, &subst_ty(&resolve_hir_type(hir, t), args), visited)),
+                    slime_hir::HirVariantKind::Struct(fs) => fs
+                        .iter()
+                        .any(|f| dyn_trait_inner(hir, &subst_ty(&resolve_hir_type(hir, &f.ty), args), visited)),
+                })
+            });
+            visited.remove(did);
+            found || args.iter().any(|a| dyn_trait_inner(hir, a, visited))
+        }
+        _ => false,
+    }
 }
 
 /// Returns a short label if `ty` requires heap/runtime dispatch forbidden in `@no_alloc` / `@gpu`.
@@ -120,6 +165,18 @@ fn heap_feature_inner(
                 s.fields.iter().find_map(|f| {
                     let fty = subst_ty(&resolve_hir_type(hir, &f.ty), args);
                     heap_feature_inner(hir, &fty, visited)
+                })
+            } else if let Some(e) = hir.enums.get(did) {
+                e.variants.iter().find_map(|v| match &v.kind {
+                    slime_hir::HirVariantKind::Unit => None,
+                    slime_hir::HirVariantKind::Tuple(ts) => ts.iter().find_map(|t| {
+                        let pty = subst_ty(&resolve_hir_type(hir, t), args);
+                        heap_feature_inner(hir, &pty, visited)
+                    }),
+                    slime_hir::HirVariantKind::Struct(fs) => fs.iter().find_map(|f| {
+                        let fty = subst_ty(&resolve_hir_type(hir, &f.ty), args);
+                        heap_feature_inner(hir, &fty, visited)
+                    }),
                 })
             } else {
                 None
@@ -185,7 +242,9 @@ impl Checker<'_> {
     /// Checks a method call on `Ty::DynTrait` or `Ty::BoxDyn` against the trait's method table.
     pub(super) fn check_dyn_trait_method(
         &mut self,
+        base: &slime_hir::HirExpr,
         trait_id: DefId,
+        is_box: bool,
         method: &str,
         args: &[slime_hir::HirCallArg],
         call_span: slime_diagnostics::Span,
@@ -197,6 +256,28 @@ impl Checker<'_> {
             let Some(mfn) = self.hir.fns.get(mid).cloned() else { continue };
             if mfn.name != method {
                 continue;
+            }
+            if mfn
+                .params
+                .first()
+                .is_some_and(|p| p.name == "self" && p.mode == ParamMode::Mut)
+            {
+                let mutable_box = is_box
+                    && self
+                        .place_root_local(base)
+                        .and_then(|id| self.hir.local(id))
+                        .is_some_and(|l| l.is_mut);
+                if !mutable_box {
+                    self.diagnostics.push(
+                        slime_diagnostics::Diagnostic::error(format!(
+                            "cannot call `mut self` trait method `{}.{method}` on immutable `{}`",
+                            tr.name,
+                            if is_box { "Box<dyn ...>" } else { "dyn ..." }
+                        ))
+                        .with_code("E0405")
+                        .with_primary(base.span, "mutable receiver required"),
+                    );
+                }
             }
             let non_self: Vec<_> = mfn
                 .params
@@ -265,6 +346,19 @@ impl Checker<'_> {
         }
     }
 
+    /// Rejects non-inline closure arguments on fused iterator adapters (`E0313`).
+    fn require_inline_iter_closure(&mut self, expr: &slime_hir::HirExpr, method: &str) {
+        if !matches!(expr.kind, slime_hir::HirExprKind::Closure { .. }) {
+            self.diagnostics.push(
+                slime_diagnostics::Diagnostic::error(format!(
+                    "`{method}` requires an inline closure literal for zero-allocation fusion"
+                ))
+                .with_code("E0313")
+                .with_primary(expr.span, "write the closure inline (`|x| ...`)"),
+            );
+        }
+    }
+
     /// Checks zero-allocation fused iterator chain methods on `Ty::Iter<T>`.
     pub(super) fn check_iter_method(
         &mut self,
@@ -283,11 +377,13 @@ impl Checker<'_> {
                     );
                     return Some(Ty::Iter(Box::new(elem.clone())));
                 }
+                self.require_inline_iter_closure(&args[0].value, "filter");
                 let pred = Ty::Fn {
                     params: vec![(ParamMode::Read, elem.clone())],
                     ret: Box::new(Ty::Bool),
                     needs: Vec::new(),
                 };
+                self.require_inline_iter_closure(&args[0].value, method);
                 let got = self.check_expr(&args[0].value, Some(&pred));
                 if !self.tctx.unify(&got, &pred) {
                     self.type_mismatch(args[0].span, &pred, &got);
@@ -304,6 +400,7 @@ impl Checker<'_> {
                     return Some(Ty::Iter(Box::new(Ty::Error)));
                 }
                 let out_elem = self.tctx.fresh(InferKind::General);
+                self.require_inline_iter_closure(&args[0].value, "map");
                 let mapper = Ty::Fn {
                     params: vec![(ParamMode::Read, elem.clone())],
                     ret: Box::new(out_elem.clone()),
@@ -325,6 +422,7 @@ impl Checker<'_> {
                     return Some(Ty::Error);
                 }
                 let acc_ty = self.check_expr(&args[0].value, None);
+                self.require_inline_iter_closure(&args[1].value, "fold");
                 let acc_ty = self.tctx.zonk(&acc_ty, true);
                 let step = Ty::Fn {
                     params: vec![(ParamMode::Read, acc_ty.clone()), (ParamMode::Read, elem.clone())],
@@ -353,6 +451,7 @@ impl Checker<'_> {
                     ret: Box::new(Ty::Bool),
                     needs: Vec::new(),
                 };
+                self.require_inline_iter_closure(&args[0].value, method);
                 let got = self.check_expr(&args[0].value, Some(&pred));
                 if !self.tctx.unify(&got, &pred) {
                     self.type_mismatch(args[0].span, &pred, &got);

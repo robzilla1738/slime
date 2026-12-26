@@ -633,6 +633,81 @@ fn t10_negative_diagnostics_and_format_roundtrip() {
             "trait T { fn g(self) -> i32 }\nstruct S { v: i32 }\nimpl T for S { fn g(self) -> i32 { self.v } }\nfn f() { let _ = Box.new(S { v: 1i32 }) }",
             "E0301",
         ),
+        (
+            "return local dyn Trait UAF",
+            "trait T { fn g(self) -> i32 }\nstruct S { v: i32 }\nimpl T for S { fn g(self) -> i32 { self.v } }\nfn bad() -> dyn T { let s = S { v: 1i32 }; s }",
+            "E0409",
+        ),
+        (
+            "Vec<dyn Trait> non-Copy view",
+            "trait T { fn g(self) -> i32 }\nstruct S { v: i32 }\nimpl T for S { fn g(self) -> i32 { self.v } }\nfn bad() { let mut v: Vec<dyn T> = Vec.new(); let s = S { v: 1i32 }; let d: dyn T = s; v.push(d) }",
+            "E0401",
+        ),
+        (
+            "Map<i32, dyn Trait> borrowed view",
+            "trait T { fn g(self) -> i32 }\nfn bad() { let _m: Map<i32, dyn T> = Map.new() }",
+            "E0401",
+        ),
+        (
+            "Shared<dyn Trait>",
+            "trait T { fn g(self) -> i32 }\nstruct S { v: i32 }\nimpl T for S { fn g(self) -> i32 { self.v } }\nfn bad() { let s = S { v: 1i32 }; let d: dyn T = s; let _ = Shared.new(d) }",
+            "E0330",
+        ),
+        (
+            "Shared<FnOnce>",
+            "fn bad() { let cb: FnOnce(i32) -> i32 = |x| x + 1i32; let _ = Shared.new(cb) }",
+            "E0330",
+        ),
+        (
+            "return closure capturing local slice view UAF",
+            "fn bad() -> Fn() -> usize { let arr = [1i32, 2i32, 3i32]; let s: [i32] = arr[0usize..3usize]; || s.len() }",
+            "E0409",
+        ),
+        (
+            "Shared.new moves non-Copy",
+            "fn bad() { let s = String.from(\"hi\"); let _ = Shared.new(s); let _ = s.len() }",
+            "E0407",
+        ),
+        (
+            "Box.new moves non-Copy",
+            "trait T { fn g(self) -> i32 }\nstruct S { label: String }\nimpl T for S { fn g(self) -> i32 { 1i32 } }\nfn bad() { let s = S { label: String.from(\"x\") }; let _: Box<dyn T> = Box.new(s); let _ = s }",
+            "E0407",
+        ),
+        (
+            "@no_alloc enum wrapping Shared",
+            "enum Wrap { S(Shared<i32>) }\n@no_alloc\nfn bad(w: Wrap) {}",
+            "E0331",
+        ),
+        (
+            "@gpu enum wrapping Box<dyn>",
+            "trait T { fn g(self) -> i32 }\nenum Wrap { B(Box<dyn T>) }\n@gpu(compute)\npub fn bad(w: Wrap) {}",
+            "E0510",
+        ),
+        (
+            "@no_alloc unannotated helper call returning Shared",
+            "fn mk() -> Shared<i32> { Shared.new(1i32) }\n@no_alloc\nfn bad() { let _ = mk() }",
+            "E0331",
+        ),
+        (
+            "@no_alloc unannotated method returning Box<dyn>",
+            "trait T { fn g(self) -> i32 }\nstruct S { v: i32 }\nimpl T for S { fn g(self) -> i32 { self.v } }\nimpl S { fn mk(self) -> Box<dyn T> { Box.new(self) } }\n@no_alloc\nfn bad() { let s = S { v: 1i32 }; let _ = s.mk().g() }",
+            "E0331",
+        ),
+        (
+            "mut self trait method on immutable dyn Trait",
+            "trait T { fn bump(mut self) -> i32 }\nstruct S { v: i32 }\nimpl T for S { fn bump(mut self) -> i32 { self.v += 1i32; self.v } }\nfn bad(d: dyn T) -> i32 { d.bump() }",
+            "E0405",
+        ),
+        (
+            "mut self trait method on immutable Box<dyn Trait>",
+            "trait T { fn bump(mut self) -> i32 }\nstruct S { v: i32 }\nimpl T for S { fn bump(mut self) -> i32 { self.v += 1i32; self.v } }\nfn bad(b: Box<dyn T>) -> i32 { b.bump() }",
+            "E0405",
+        ),
+        (
+            "non-inline closure on fused iterator filter",
+            "fn bad(xs: [i32; 4]) -> i32 { let p = |x: i32| x > 0i32; xs.iter().filter(p).sum() }",
+            "E0313",
+        ),
     ];
     for (label, src, want) in cases {
         let codes = error_codes(src);

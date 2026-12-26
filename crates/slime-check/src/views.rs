@@ -88,8 +88,8 @@ fn contains_return_view_inner(
     visiting: &mut HashSet<DefId>,
 ) -> bool {
     match ty {
-        Ty::Str | Ty::Slice(_) | Ty::View(_) | Ty::MutView(_) | Ty::ColumnsView { .. } | Ty::MapEntry(..) => true,
-        Ty::Owned(_) | Ty::Shared(_) | Ty::DynTrait(_) | Ty::BoxDyn(_) | Ty::Closure { .. } | Ty::Iter(_) | Ty::StrSpan | Ty::ByteSpan | Ty::StrSpan64 => false,
+        Ty::Str | Ty::Slice(_) | Ty::View(_) | Ty::MutView(_) | Ty::ColumnsView { .. } | Ty::MapEntry(..) | Ty::DynTrait(_) => true,
+        Ty::Owned(_) | Ty::Shared(_) | Ty::BoxDyn(_) | Ty::Closure { .. } | Ty::Iter(_) | Ty::StrSpan | Ty::ByteSpan | Ty::StrSpan64 => false,
         Ty::Tuple(fields) => fields.iter().any(|f| contains_return_view_inner(hir, f, visiting)),
         Ty::Named(id, fields) => {
             if let Some(h) = hir {

@@ -2155,6 +2155,7 @@ impl<'a> Checker<'a> {
                     self.reject_t10_in_restricted_fn(ann, init.span);
                     ann.clone()
                 } else {
+                    self.reject_t10_in_restricted_fn(&init_ty, init.span);
                     init_ty
                 };
                 if matches!(
@@ -2204,6 +2205,22 @@ impl<'a> Checker<'a> {
                 // Track borrowed slice/view bindings back to their owner for refill/escape safety
                 // (empty owners list marks proven static UTF-8 literals so `let s = text(); s` can return).
                 let resolved_final = self.tctx.resolve(&final_ty);
+                let bad_dyn_collection = match &resolved_final {
+                    Ty::VecList(e) | Ty::Set(e) | Ty::Table(e) | Ty::Columns(e) => {
+                        t10::contains_dyn_trait(self.hir, e)
+                    }
+                    Ty::Map(k, v) => {
+                        t10::contains_dyn_trait(self.hir, k) || t10::contains_dyn_trait(self.hir, v)
+                    }
+                    _ => false,
+                };
+                if bad_dyn_collection {
+                    self.diagnostics.push(
+                        Diagnostic::error("borrowed `dyn Trait` cannot be stored in an owned collection")
+                            .with_code("E0401")
+                            .with_primary(pattern.span, "use `Box<dyn Trait>` for owned collections"),
+                    );
+                }
                 if resolved_final == Ty::Str || contains_view(self.hir, &self.tctx.zonk(&resolved_final, false)) {
                     let owners = self.view_owners(init);
                     if !owners.is_empty() || self.is_static_view_expr(init) {
@@ -3848,6 +3865,7 @@ impl<'a> Checker<'a> {
                 self.check_call_against_sig(&fn_name, &sig, &g_vars, args, false, call_span);
                 self.verify_trait_bounds(&fn_name, &sig.generic_bounds, &g_vars, call_span);
                 let ret = subst_ty(&sig.ret, &g_vars);
+                self.reject_t10_in_restricted_fn(&ret, call_span);
                 if !g_vars.is_empty() {
                     self.call_type_args.insert(call_id, g_vars);
                 }
@@ -4524,14 +4542,20 @@ impl<'a> Checker<'a> {
 
         if let Ty::Shared(ref inner) = resolved {
             match method {
-                "clone" if args.is_empty() => return resolved.clone(),
+                "clone" if args.is_empty() => {
+                    self.reject_t10_in_restricted_fn(&resolved, call_span);
+                    return resolved.clone();
+                }
                 "get" if args.is_empty() => return inner.as_ref().clone(),
                 "ref_count" if args.is_empty() => return Ty::Int(IntTy::U64),
                 _ => {}
             }
         }
         if let Ty::DynTrait(tid) | Ty::BoxDyn(tid) = resolved {
-            return self.check_dyn_trait_method(tid, method, args, call_span);
+            let is_box = matches!(resolved, Ty::BoxDyn(_));
+            let ret = self.check_dyn_trait_method(base, tid, is_box, method, args, call_span);
+            self.reject_t10_in_restricted_fn(&ret, call_span);
+            return ret;
         }
         if let Ty::Iter(ref elem) = resolved {
             if let Some(res) = self.check_iter_method(elem, method, args, call_span) {
@@ -4678,6 +4702,7 @@ impl<'a> Checker<'a> {
                             .with_primary(args[0].span, "cycles are prevented by forbidding interior mutability in Shared<T>"),
                         );
                     }
+                    self.mark_moved_if_non_copy(&args[0].value, &resolved_v);
                     let out = Ty::Shared(Box::new(resolved_v));
                     self.reject_t10_in_restricted_fn(&out, call_span);
                     return out;
@@ -4713,6 +4738,7 @@ impl<'a> Checker<'a> {
                             .with_primary(args[0].span, format!("expected an implementor of `{tname}`")),
                         );
                     }
+                    self.mark_moved_if_non_copy(&args[0].value, &resolved_v);
                     let out = Ty::BoxDyn(target_tid);
                     self.reject_t10_in_restricted_fn(&out, call_span);
                     return out;
@@ -4805,7 +4831,9 @@ impl<'a> Checker<'a> {
                             if !g_vars.is_empty() {
                                 self.call_type_args.insert(call_id, g_vars.clone());
                             }
-                            return subst_ty(&sig.ret, &g_vars);
+                            let ret = subst_ty(&sig.ret, &g_vars);
+                    self.reject_t10_in_restricted_fn(&ret, call_span);
+                    return ret;
                         }
                     }
                     return Ty::Error;
@@ -4866,7 +4894,9 @@ impl<'a> Checker<'a> {
                             if !g_vars.is_empty() {
                                 self.call_type_args.insert(call_id, g_vars.clone());
                             }
-                            return subst_ty(&sig.ret, &g_vars);
+                            let ret = subst_ty(&sig.ret, &g_vars);
+                    self.reject_t10_in_restricted_fn(&ret, call_span);
+                    return ret;
                         }
                     }
                     if m.as_bytes().first().is_some_and(u8::is_ascii_uppercase) {
@@ -4930,7 +4960,9 @@ impl<'a> Checker<'a> {
                     if !g_vars.is_empty() {
                         self.call_type_args.insert(call_id, g_vars.clone());
                     }
-                    return subst_ty(&sig.ret, &g_vars);
+                    let ret = subst_ty(&sig.ret, &g_vars);
+                    self.reject_t10_in_restricted_fn(&ret, call_span);
+                    return ret;
                 }
             }
             return Ty::Error;
@@ -5024,7 +5056,9 @@ impl<'a> Checker<'a> {
                     if !g_vars.is_empty() {
                         self.call_type_args.insert(call_id, g_vars.clone());
                     }
-                    return subst_ty(&sig.ret, &g_vars);
+                    let ret = subst_ty(&sig.ret, &g_vars);
+                    self.reject_t10_in_restricted_fn(&ret, call_span);
+                    return ret;
                 }
             }
         }
@@ -7359,11 +7393,17 @@ impl<'a> Checker<'a> {
             self.diagnostics.push(Diagnostic::error("a nested borrowed view cannot escape this function")
                 .with_code("E0409").with_primary(expr.span, "returning a value containing borrowed storage")
                 .with_help("return owned elements or write to a caller-provided buffer"));
-        } else if !matches!(self.tctx.zonk(ret_ty, false), Ty::Closure { .. })
-            && ty_may_contain_fn(&self.tctx.zonk(ret_ty, false))
-        {
+        } else if ty_may_contain_fn(&self.tctx.zonk(ret_ty, false)) {
             let mut caps = Vec::new();
             self.collect_escaping_closure_caps(expr, &mut caps);
+            if matches!(self.tctx.zonk(ret_ty, false), Ty::Closure { .. }) {
+                caps.retain(|(lid, _)| {
+                    self.local_types.get(lid).is_some_and(|t| {
+                        let z = self.tctx.zonk(t, true);
+                        views::contains_return_view_in(self.hir, &z)
+                    })
+                });
+            }
             if let Some(&(cap_lid, cap_span)) = caps.first() {
                 let cap_name = self.hir.local(cap_lid).map(|l| l.name.as_str()).unwrap_or("?");
                 self.diagnostics.push(
@@ -8388,8 +8428,8 @@ fn contains_view(hir: &HirModule, ty: &Ty) -> bool {
 
 fn contains_view_inner(hir: &HirModule, ty: &Ty, visiting: &mut HashSet<DefId>) -> bool {
     match ty {
-        Ty::Slice(_) | Ty::View(_) | Ty::MutView(_) | Ty::ColumnsView { .. } | Ty::MapEntry(..) => true,
-        Ty::Owned(_) | Ty::Shared(_) | Ty::DynTrait(_) | Ty::BoxDyn(_) | Ty::Closure { .. } | Ty::Iter(_) | Ty::StrSpan | Ty::ByteSpan | Ty::StrSpan64 => false,
+        Ty::Slice(_) | Ty::View(_) | Ty::MutView(_) | Ty::ColumnsView { .. } | Ty::MapEntry(..) | Ty::DynTrait(_) => true,
+        Ty::Owned(_) | Ty::Shared(_) | Ty::BoxDyn(_) | Ty::Closure { .. } | Ty::Iter(_) | Ty::StrSpan | Ty::ByteSpan | Ty::StrSpan64 => false,
         Ty::Tuple(fields) => fields.iter().any(|f| contains_view_inner(hir, f, visiting)),
         Ty::Named(id, fields) => {
             if let Some(s) = hir.structs.get(id) {

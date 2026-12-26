@@ -564,7 +564,6 @@ impl Ty {
             | Self::FmtError
             | Self::ComptimeField
             | Self::ComptimeVariant
-            | Self::DynTrait(_)
             | Self::Error => true,
             Self::Option(t) => t.is_copy_inner(hir, visiting),
             Self::Result(t, e) => {
@@ -611,6 +610,7 @@ impl Ty {
             | Self::TypeRef(_)
             | Self::Capability(_)
             | Self::ComptimeProj
+            | Self::DynTrait(_)
             | Self::Infer(_) => false,
         }
     }
