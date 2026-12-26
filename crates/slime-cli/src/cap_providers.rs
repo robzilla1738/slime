@@ -105,10 +105,10 @@ impl HostCapabilities {
     }
 
     /// Returns recorded capability calls emitted so far.
-    #[cfg(test)]
     pub(crate) fn recorded_calls(&self) -> &[RecordedCapCall] {
         match self {
             Self::RealOs { trace, .. } | Self::TestSandbox { trace, .. } => trace,
+            #[cfg(test)]
             Self::Memory(m) => &m.trace,
         }
     }

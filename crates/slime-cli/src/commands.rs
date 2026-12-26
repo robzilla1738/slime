@@ -25,6 +25,7 @@ use slime_interop::size_report::{
     format_ledger_json_with_checks, format_size_diff_json_with_checks, format_size_json_with_checks,
     format_size_table_with_checks,
 };
+use slime_llvm::driver::compile_native_with_record;
 use slime_llvm::{compile_native, emit_module, CodegenOptions, OptLevel, Target};
 use slime_lower::{
     compile_to_gpu, compile_to_interop, compile_to_mir_for_target, BuildProfile,
@@ -770,7 +771,33 @@ pub fn cmd_run(
             let mut vm = Vm::new(&mir);
             let mut host_caps = crate::cap_providers::HostCapabilities::real_os();
             match vm.call_by_name_with_caps(&target_name, vals, &mut host_caps, None) {
-                Ok(v) => ("vm", format_value(&v), value_to_json(&v), vm.take_stdout()),
+                Ok(v) => {
+                    let stdout = vm.take_stdout();
+                    if !no_record {
+                        if let Some(save_raw) = save_run {
+                            let save_override = Some(save_raw).filter(|s| !s.is_empty());
+                            if let Err(e) = crate::v05_cli::save_crash_slimerun(&crate::v05_cli::CrashRecord {
+                                save_path: save_override,
+                                file,
+                                func: &target_name,
+                                args: raw_args,
+                                is_trap: false,
+                                trap_kind: slime_debug::TrapKind::Assertion,
+                                trap_code: "OK",
+                                message: "ok",
+                                line: 1,
+                                col: 1,
+                                stdout: &stdout,
+                                cap_trace: host_caps.recorded_calls(),
+                            }) {
+                                if !json {
+                                    eprintln!("warning: failed to save .slimerun: {e}");
+                                }
+                            }
+                        }
+                    }
+                    ("vm", format_value(&v), value_to_json(&v), stdout)
+                }
                 Err(VmError::Trap { code, message, span }) => {
                     let stdout = vm.take_stdout();
                     if !json && !stdout.is_empty() {
@@ -802,12 +829,14 @@ pub fn cmd_run(
                             file,
                             func: &target_name,
                             args: raw_args,
+                            is_trap: true,
                             trap_kind,
                             trap_code: &code_s,
                             message: &message,
                             line,
                             col,
                             stdout: &stdout,
+                            cap_trace: host_caps.recorded_calls(),
                         }) {
                             Ok(p) => saved_note = format!(" (saved .slimerun: {})", p.display()),
                             Err(e) => {
@@ -1107,12 +1136,14 @@ pub fn cmd_test(
                     file,
                     func: fn_name,
                     args: &[],
+                    is_trap: true,
                     trap_kind: slime_debug::TrapKind::Assertion,
                     trap_code: "TEST_FAIL",
                     message: msg,
                     line: 1,
                     col: 1,
                     stdout: "",
+                    cap_trace: &[],
                 }) {
                     Ok(p) => {
                         if !json {
@@ -2223,7 +2254,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 } else {
                     (emitted.llvm_ir, "int main(void) { return 0; }\n".to_owned())
                 };
-                let compiled = compile_native(&ir_for_link, &bin_out, &opts, Some(&harness))
+                let compiled = compile_native_with_record(&ir_for_link, &bin_out, &opts, Some(&harness), req.record)
                     .map_err(|e| e.to_string())?;
                 if let Some(source) = compiled.debug_harness {
                     debug_bytes += source.metadata().map_err(|e| e.to_string())?.len();
@@ -2249,12 +2280,6 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
     };
     let checks = SizeChecks::new(&size_rep, &budget, &byte_budget);
     let all_passed = checks.passed();
-
-    if req.record {
-        eprintln!(
-            "note: --record opted in; native runtime flight-recorder linking is deferred to slime-llvm Phase B"
-        );
-    }
     if req.json {
         let size_json = format_size_json_with_checks(&size_rep, &checks);
         let specializations = costs.json(&mir, &size_rep);
