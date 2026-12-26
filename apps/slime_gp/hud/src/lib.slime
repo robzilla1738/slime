@@ -46,7 +46,7 @@ fn tower(mut h: Hud, mut p: Pen, mut d: [u32], t: Track, r: Race, dt: f32) {
     let high = 27.0
     // Small screens show the leader and the cars around the player.
     let mine = r.r[r.me].place
-    let fit = fu((p.h - 190.0) / high)
+    let fit = if p.w < p.h { 6u32 } else { fu((p.h - 190.0) / high) }
     let short = fit < r.n
     let most = if short { max(min(fit, 11u32), 6u32) } else { r.n }
     let from = if short { min(max(mine, most / 2u32) - most / 2u32, r.n - most) } else { 0u32 }
@@ -180,7 +180,7 @@ fn gauge(mut h: Hud, mut p: Pen, mut d: [u32], r: Race, me: Racer, dt: f32, touc
     // In the corner, out of the car's way; in the middle between two thumbs.
     let w = 392.0
     let x = if touch { p.w * 0.5 } else { p.w - 26.0 - w * 0.5 }
-    let y = p.h - (if touch { 128.0 } else { 148.0 })
+    let y = p.h - (if touch && p.w < 1100.0 { 330.0 } else if touch { 128.0 } else { 148.0 })
     h.rpm = damp(h.rpm, c.rpm, 30.0, dt)
     p.fill(mut d, x - w * 0.5, y, w, 122.0, 16.0, v4(GLASS, 0.70), v4(GLASS * 0.5, 0.86))
     // Shift lights: green, red, blue, then all at once.
@@ -267,7 +267,7 @@ fn lights(mut h: Hud, mut p: Pen, mut d: [u32], r: Race, dt: f32) {
     if !live && !(r.phase == GREEN && gone < 0.9) { return }
     let a = if live { 1.0 } else { 1.0 - gone / 0.9 }
     let x = p.w * 0.5
-    let y = 40.0
+    let y = if p.w < 900.0 { 290.0 } else { 40.0 }
     p.box(mut d, x - 190.0, y, 380.0, 84.0, 18.0, GLASS, 0.88 * a)
     for k in 0u32..5u32 {
         let q = x - 148.0 + k.to_f32() * 74.0
@@ -283,7 +283,7 @@ fn lights(mut h: Hud, mut p: Pen, mut d: [u32], r: Race, dt: f32) {
 fn news(mut h: Hud, mut p: Pen, mut d: [u32], r: Race, me: Racer, dt: f32) {
     let n = r.news[0]
     let x = p.w * 0.5
-    let mut y = 150.0
+    let mut y = if p.w < 900.0 { 400.0 } else { 150.0 }
     if n.kind != N_NONE && n.age < 3.2 {
         let a = sat(n.age * 7.0) * sat((3.2 - n.age) * 3.0)
         let push = (1.0 - sstep(0.0, 0.25, n.age)) * 40.0
@@ -320,12 +320,15 @@ fn banner(mut p: Pen, mut d: [u32], x: f32, y: f32, s: str, c: vec3, ink: vec3) 
 @no_alloc
 fn place(mut p: Pen, mut d: [u32], x: f32, y: f32, k: u32, up: bool) {
     let c = if up { GREEN_ } else { RED }
-    p.slant(mut d, x - 62.0, y, 116.0, 48.0, 0.22, v4(GLASS, 0.9), v4(GLASS, 0.9))
-    p.word(mut d, "P", x - 34.0, y + 11.0, 26.0, WHITE, 0.9, LEFT, 0.03, 0.12, 0.0)
-    p.num(mut d, k, 1u32, x - 12.0, y + 8.0, 32.0, WHITE, 1.0, LEFT, 0.07, 0.12)
+    let more = if k > 9u32 { 26.0 } else { 0.0 }
+    let x0 = x - 52.0 - more * 0.5
+    p.slant(mut d, x0, y, 104.0 + more, 48.0, 0.22, v4(GLASS, 0.9), v4(GLASS, 0.9))
+    p.word(mut d, "P", x0 + 16.0, y + 11.0, 26.0, WHITE, 0.9, LEFT, 0.03, 0.12, 0.0)
+    p.num(mut d, k, 1u32, x0 + 38.0, y + 8.0, 32.0, WHITE, 1.0, LEFT, 0.07, 0.12)
     let q = if up { 1.0 } else { -1.0 }
-    p.line(mut d, x + 32.0, y + 24.0 + 5.0 * q, x + 39.0, y + 24.0 - 5.0 * q, 2.4, v4(c, 1.0), v4(c, 1.0), 0.0, 0.0)
-    p.line(mut d, x + 39.0, y + 24.0 - 5.0 * q, x + 46.0, y + 24.0 + 5.0 * q, 2.4, v4(c, 1.0), v4(c, 1.0), 0.0, 0.0)
+    let a = x0 + 74.0 + more
+    p.line(mut d, a, y + 24.0 + 5.0 * q, a + 7.0, y + 24.0 - 5.0 * q, 2.4, v4(c, 1.0), v4(c, 1.0), 0.0, 0.0)
+    p.line(mut d, a + 7.0, y + 24.0 - 5.0 * q, a + 14.0, y + 24.0 + 5.0 * q, 2.4, v4(c, 1.0), v4(c, 1.0), 0.0, 0.0)
 }
 /// Fields to press on a touch screen. Same places as in `touch_drive`.
 @no_alloc

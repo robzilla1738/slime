@@ -568,7 +568,7 @@ test "every lap closes, keeps its distance and can be driven" {
             tight = max(tight, t.k[i].abs())
             assert t.line[i].abs() <= t.half
         }
-        print("{city_name(c)}: {t.len} m, {t.n} samples, {t.turns} turns, ideal {ideal(t)} s, top {top * 3.6} km/h, slow {slow * 3.6}, steepest {steep}, tightest radius {1.0 / tight}")
+        print(city_name(c)); print("  "); print(t.len); print(" m, "); print(t.turns); print(" turns, ideal lap "); print(ideal(t)); print(" s, top "); print(top * 3.6); print(" km/h, slowest "); print(slow * 3.6); print(", steepest "); print(steep); print(", tightest "); println(1.0 / tight)
         // Once round, clockwise.
         assert (turn - 6.2831853).abs() < 0.02
         assert t.len > 3300.0 && t.len < 6000.0
@@ -589,5 +589,45 @@ test "every lap closes, keeps its distance and can be driven" {
         let p = spot(t, 1234.5, 3.0)
         let w = find(t, p.x, p.z)
         assert (w.s - 1234.5).abs() < 0.6 && (w.o - 3.0).abs() < 0.2
+    }
+}
+
+/// Whether a place lies within the ring of road: count the crossings on the way out.
+@no_alloc
+fn within_ring(t: Track, x: f32, z: f32) -> bool {
+    let mut odd = false
+    let mut j = t.n - 1u32
+    for i in 0u32..t.n {
+        if (t.z[i] > z) != (t.z[j] > z) {
+            let cut = t.x[i] + (z - t.z[i]) / (t.z[j] - t.z[i]) * (t.x[j] - t.x[i])
+            if cut > x { odd = !odd }
+        }
+        j = i
+    }
+    odd
+}
+test "seen from above the five circuits spell SLIME" {
+    let read: [str; 5] = [
+        "##### #.... ##### ....# #####",
+        "#.... #.... #.... #.... #####",
+        "##### ..#.. ..#.. ..#.. #####",
+        "#...# ##.## ##.## #.#.# #.#.#",
+        "##### #.... ####. #.... #####"]
+    let mut t = blank()
+    for c in 0u32..CITIES {
+        build(mut t, c)
+        let mut x0 = 1000000.0
+        let mut x1 = -1000000.0
+        let mut z0 = 1000000.0
+        let mut z1 = -1000000.0
+        for i in 0u32..t.n { x0 = min(x0, t.x[i]); x1 = max(x1, t.x[i]); z0 = min(z0, t.z[i]); z1 = max(z1, t.z[i]) }
+        let want = read[c].as_bytes()
+        for r in 0u32..5u32 {
+            for q in 0u32..5u32 {
+                let x = lerpf(x0, x1, (q.to_f32() + 0.5) / 5.0)
+                let z = lerpf(z1, z0, (r.to_f32() + 0.5) / 5.0)
+                assert within_ring(t, x, z) == (want[r * 6u32 + q].to_u32() == 35u32)
+            }
+        }
     }
 }

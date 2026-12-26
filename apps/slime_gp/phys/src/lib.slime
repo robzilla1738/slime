@@ -5,7 +5,7 @@
 //! Signs: x right, y up, z forward. Yaw grows to the right, pitch with the
 //! nose up, roll with the right side down.
 use gp_math.*
-use gp_track.{Track, Where, locate, at}
+use gp_track.{Track, Where, locate, at, blank, build}
 
 pub const DT: f32 = 0.00208333333
 pub const MASS: f32 = 768.0
@@ -524,4 +524,50 @@ pub fn meet(mut a: Car, mut b: Car) -> f32 {
         most = max(most, h)
     } }
     most
+}
+
+test "a parked car stands still and carries its own weight" {
+    let mut t = blank()
+    build(mut t, 1u32)
+    let mut c = blank_car()
+    set_down(mut c, t, 200.0, 0.0, 0.0)
+    let d = Drive { brake: 1.0, ..hands_off() }
+    for k in 0u32..2500u32 { step(mut c, t, d, 0.0) }
+    let mut load = 0.0
+    for k in 0u32..4u32 { load += c.wh[k].load }
+    assert c.speed < 0.05
+    assert (c.at.s - 200.0).abs() < 1.0
+    assert load > 6500.0 && load < 9800.0
+    assert c.pitch.abs() < 0.03 && c.roll.abs() < 0.03
+}
+test "flat out it passes 300, and the brakes pull more than four g" {
+    let mut t = blank()
+    build(mut t, 1u32)
+    let mut c = blank_car()
+    set_down(mut c, t, 40.0, 0.0, 0.0)
+    c.auto = true
+    c.help = 0.0
+    let mut time = 0.0
+    let mut hundred = 0.0
+    while c.speed < 80.0 && time < 30.0 {
+        // Keep it in the middle by hand.
+        let aim = atan2(at(t.tx[..], t, c.at.s + 25.0), at(t.tz[..], t, c.at.s + 25.0)) - c.at.o * 0.02
+        let hand = clamp(wrap_angle(aim - c.yaw) * 1.5 - c.spin * 0.1, -1.0, 1.0)
+        step(mut c, t, Drive { gas: 1.0, slim: true, steer: hand, ..hands_off() }, 0.0)
+        time += DT
+        if hundred == 0.0 && c.speed > 27.8 { hundred = time }
+    }
+    print("0 to 100 km/h "); print(hundred); print(" s, to 288 km/h "); println(time)
+    assert hundred > 1.6 && hundred < 3.4
+    assert time < 14.0
+    let from = c.at.s
+    let mut hard = 0.0
+    while c.speed > 2.0 && time < 40.0 {
+        step(mut c, t, Drive { brake: 1.0, ..hands_off() }, 0.0)
+        hard = min(hard, c.gz)
+        time += DT
+    }
+    print("hardest braking "); print(hard); print(" g over "); print(c.at.s - from); println(" m")
+    assert hard < -4.0 && hard > -6.5
+    assert c.at.s - from > 60.0 && c.at.s - from < 150.0
 }

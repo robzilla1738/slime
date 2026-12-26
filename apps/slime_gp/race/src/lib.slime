@@ -2,7 +2,7 @@
 //! rules follow the current cars: wings that open on every straight, and
 //! extra electric power for whoever is within a second of the car ahead.
 use gp_math.*
-use gp_track.{Track, Where, at, ideal, spot}
+use gp_track.{Track, Where, at, ideal, spot, blank, build}
 use gp_phys.*
 use gp_pilot.*
 use gp_teams.*
@@ -539,4 +539,34 @@ pub fn ghost_at(r: Race, time: f32) -> vec4 {
     let b = r.ghost[i + 1u32]
     let u = sat(q - i.to_f32())
     vec4(lerpf(a.x, b.x, u), lerpf(a.y, b.y, u), lerpf(a.z, b.z, u), a.w + wrap_angle(b.w - a.w) * u)
+}
+
+fn blank_race() -> Race {
+    Race { r: [blank_racer(); 20], n: 0u32, me: 0u32, mode: 0u32, laps: 1u32, phase: GRID, time: 0.0, wait: 0.0, lamps: 0u32, hold: 0.0, green: 0.0,
+        order: [0u32; 20], wet: 0.0, fast: 0.0, fast_who: 0u32, s_fast: [0.0; 3], done: 0u32, rest: 0.0, ticks: 0u32,
+        news: [News { kind: 0u32, who: 0u32, value: 0.0, age: 9.0 }; 4], news_n: 0u32, pace: 1.0,
+        ghost: [vec4(0.0, 0.0, 0.0, 0.0); 1800], ghost_n: 0u32, trail: [vec4(0.0, 0.0, 0.0, 0.0); 1800], trail_n: 0u32,
+        launch: 0.0, seed: rng(1u32), robot: false, times: [[0.0; 128]; 20] }
+}
+test "twenty drivers race to the flag" {
+    let mut t = blank()
+    build(mut t, 1u32)
+    let mut r = blank_race()
+    open(mut r, t, Rules { mode: GRAND_PRIX, laps: 2u32, team: 0u32, grid: 9u32, level: 2u32, wet: 0.0, seed: 7u32 })
+    r.robot = true
+    begin_lights(mut r)
+    let mut time = 0.0
+    while r.done < CARS && time < 240.0 { tick(mut r, t, hands_off(), 0.05); time += 0.05 }
+    print("home after "); print(r.time); print(" s, fastest lap "); println(r.fast)
+    assert r.done == CARS
+    assert r.fast > 58.0 && r.fast < 75.0
+    // Every place is taken once, and the times agree with the places.
+    let mut seen = 0u32
+    for k in 0u32..CARS {
+        let i = r.order[k]
+        assert r.r[i].place == k
+        seen = seen | (1u32 << i)
+        if k > 0u32 { assert r.r[i].total >= r.r[r.order[k - 1u32]].total }
+    }
+    assert seen == 1048575u32
 }

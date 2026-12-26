@@ -758,3 +758,35 @@ fn tip(k: u32) -> str {
         _ => "THE FIVE CIRCUITS SPELL ONE WORD"
     }
 }
+
+fn blank_prefs() -> Prefs {
+    Prefs { team: 0u32, help: 0u32, abs: false, tc: false, stop: false, auto: false, wings: false, line: 0u32, kmh: false, level: 0u32, sound: 0u32, music: 0u32, view: 0u32,
+        rivals: 0u32, laps: 0u32, weather: 0u32, grid: 0u32, city: 0u32, best: [0.0; 5], season: false, round: 0u32, pts: [0u32; 20], wins: [0u32; 5], dirty: false, quick: 0u32 }
+}
+test "choices survive being saved" {
+    let mut p = blank_prefs()
+    fresh_prefs(mut p)
+    p.team = 4u32
+    p.help = 1u32
+    p.stop = false
+    p.city = 3u32
+    p.laps = 7u32
+    p.best[2] = 81.25
+    p.round = 2u32
+    p.pts[11] = 43u32
+    let mut w = [0u32; 1024]
+    let n = save_prefs(p, mut w[..])
+    assert n <= 1024u32
+    let mut q = blank_prefs()
+    fresh_prefs(mut q)
+    load_prefs(mut q, w[..])
+    assert q.team == 4u32 && q.help == 1u32 && !q.stop && q.abs == p.abs && q.city == 3u32 && q.laps == 7u32
+    assert q.best[2] == 81.25 && q.round == 2u32 && q.pts[11] == 43u32
+    // Anything else in the store is ignored.
+    w[0] = 5u32
+    let mut z = blank_prefs()
+    fresh_prefs(mut z)
+    let team = z.team
+    load_prefs(mut z, w[..])
+    assert z.team == team
+}

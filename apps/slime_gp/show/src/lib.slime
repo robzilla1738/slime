@@ -14,6 +14,8 @@ use gp_trackside.{LAMP_X}
 /// Things per car: body, flap, four wheels.
 const EACH: u32 = 6u32
 const MOST: u32 = 160u32
+/// Added to a car's number, it lets the light through.
+const GHOST: u32 = 1000000u32
 
 @copy
 pub struct Pose { pub p: vec3, pub ax: Axes }
@@ -49,11 +51,13 @@ pub fn show_car(mut s: Show, mut m: Movers, mut d: [u32], c: Car, rest: f32, dt:
     let old = s.was[first].ax
     let tm = team(paint)
     let c0 = v4(tm.a, (paint * 8u32 + tm.cut).to_f32())
-    let c1 = v4(tm.b, number.to_f32())
+    // The steering wheel's screen reads speed and gear from the high digits.
+    let c1 = v4(tm.b, (number + 100u32 * min(fu(c.speed * 3.6), 399u32) + 40000u32 * min(c.gear, 9u32)).to_f32())
+    let revs = floor(within(6800.0, 11850.0, c.rpm) * 15.0 + 0.5)
     // The red lamp flickers while the motor feeds the battery, as the rules ask.
     let blink = if (time * 9.0).sin() > 0.0 { 1.0 } else { 0.05 }
     let red = if c.brake > 0.05 { 0.85 } else if c.harvest > 100.0 { blink } else { 0.06 }
-    let c2 = v4(tm.c, red)
+    let c2 = v4(tm.c, revs + red * 0.9)
     thing(mut s, mut d, first, q.p, q.ax, old, c0, c1, c2)
     // The upper element lies down on the straights.
     let hinge = q.p + out_of(q.ax, vec3(0.0, FLAP_Y, FLAP_Z))
@@ -89,6 +93,16 @@ pub fn show_car(mut s: Show, mut m: Movers, mut d: [u32], c: Car, rest: f32, dt:
     m.n += 4u32
     if bare { m.n -= 4u32 }
 }
+/// The best lap so far, driven again by a car one can see through.
+@no_alloc
+pub fn show_ghost(mut s: Show, mut m: Movers, mut d: [u32], p: vec4, paint: u32, number: u32, eye: vec3, zoom: f32, time: f32, dt: f32) {
+    let mut c = blank_car()
+    c.p = vec3(p.x, p.y, p.z)
+    c.yaw = p.w
+    c.rubber = 2u32
+    for k in 0u32..4u32 { c.wh[k].road = p.y; c.wh[k].turn = wrap(time * 9.0, 1.0) * TAU }
+    show_car(mut s, mut m, mut d, c, 0.0, dt, paint, number + GHOST, eye, zoom, time, false)
+}
 /// The five lamps over the line: `lit` of them glow.
 @no_alloc
 pub fn show_lamps(mut s: Show, mut m: Movers, mut d: [u32], t: Track, lit: u32) {
@@ -100,7 +114,7 @@ pub fn show_lamps(mut s: Show, mut m: Movers, mut d: [u32], t: Track, lit: u32) 
     let mid = spot(t, 9.0, 0.0)
     for k in 0u32..5u32 {
         let p = mid + out_of(ax, vec3(LAMP_X[k], 5.925, -0.51))
-        let one = vec4(1.0, 1.0, 1.0, if k < lit { 1.0 } else { 0.0 })
+        let one = vec4(1.0, 1.0, 1.0, if k < lit { 0.9 } else { 0.0 })
         thing(mut s, mut d, first + k, p, ax, ax, one, one, one)
     }
     m.run[m.n] = Run { form: LIGHT, level: 0u32, first: MOVE_INST + first, count: 5u32, c: mid + vec3(0.0, 6.0, 0.0), r: 6.0 }

@@ -258,9 +258,9 @@ fn settle(mut g: Game) {
 fn rainy(m0: Mood) -> Mood {
     let mut m = m0
     let day = 1.0 - m.night
-    m.sunc = m.sunc * lerpf(1.0, 0.10, day)
+    m.sunc = m.sunc * lerpf(1.0, 0.16, day)
     m.soft = 0.06
-    m.cover = if day > 0.5 { 0.97 } else { 0.9 }
+    m.cover = if day > 0.5 { 1.25 } else { 0.9 }
     m.stars = 0.0
     m.fog = if day > 0.5 { vec3(0.40, 0.44, 0.48) } else { m.fog * 1.5 }
     m.fogs = m.fog * 1.1
@@ -269,6 +269,7 @@ fn rainy(m0: Mood) -> Mood {
     m.pools = 0.85
     m.rain = 1.0
     m.wind = 0.9
+    m.expo = m.expo * lerpf(1.0, 1.45, day)
     m.cool = vec3(0.97, 1.0, 1.04)
     m.warm = vec3(1.0, 1.0, 0.99)
     m
@@ -614,6 +615,10 @@ fn scene(mut g: Game, mut w: [u32], mut d: [u32], dt: f32, sim: f32) {
             let me = i == g.q.me
             show_car(mut g.v, mut g.m, mut d, g.q.r[i].car, g.q.rest, step, g.q.r[i].team, driver_number(g.q.r[i].who), eye, zoom, g.t, false)
             if me || g.q.me >= CARS && i == g.c.who { own = g.q.r[i].car.p + vec3(0.0, 0.7, 0.0) }
+        }
+        if g.q.mode == TIME_TRIAL && g.q.me < CARS && g.q.ghost_n > 4u32 && g.q.phase == GREEN && g.q.r[g.q.me].clock * 10.0 < g.q.ghost_n.to_f32() {
+            let p = ghost_at(g.q, g.q.r[g.q.me].clock + g.q.rest)
+            show_ghost(mut g.v, mut g.m, mut d, p, g.o.team, driver_number(g.o.team * 2u32), eye, zoom, g.t, step)
         }
         show_lamps(mut g.v, mut g.m, mut d, g.w.t, if g.q.phase == LIGHTS { g.q.lamps } else { 0u32 })
     }

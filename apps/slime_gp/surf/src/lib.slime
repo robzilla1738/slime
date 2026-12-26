@@ -650,6 +650,11 @@ pub fn f_car(i: CarV, @builtin(front_facing) front: bool, @binding(0, 0) @unifor
     let shade = sunlit(frame, i.w, n, grain(i.clip.xy, frame.par.z), shadow_map, near_samp)
     let mut s = surf(i.c.xyz, 0.4, n)
     s.ao = i.c.w
+    let mut told = floor(i.c1.w + 0.5)
+    // The ghost of the best lap is only half there.
+    let ghost = told > 999999.5
+    if ghost { told -= 1000000.0 }
+    let number = (told - 100.0 * floor(told * 0.01)).to_u32()
     if id < 20.5 {
         // Paint: base coat with flakes under lacquer. p: which part it is.
         let team = floor((i.c0.w + 0.5) / 8.0)
@@ -666,13 +671,13 @@ pub fn f_car(i: CarV, @builtin(front_facing) front: bool, @binding(0, 0) @unifor
         let mut box = vec4(0.0)
         let mut p = vec2(0.0)
         if from_top {
-            if i.l.z > 1.45 && i.l.z < 2.25 { word = 40u32 + (i.c1.w + 0.5).to_u32(); box = vec4(0.0, -1.86, 0.22, 0.0); p = vec2(-i.l.x, -i.l.z) }
+            if i.l.z > 1.45 && i.l.z < 2.25 { word = 40u32 + number; box = vec4(0.0, -1.86, 0.22, 0.0); p = vec2(-i.l.x, -i.l.z) }
         } else if i.l.y > 0.30 && i.l.y < 0.62 && i.l.z < 0.62 && i.l.z > -1.05 && abs(i.l.x) > 0.3 {
             word = 20u32 + team.to_u32()
             box = vec4(-0.18 * sg, 0.435, 0.145, 0.0)
             p = vec2(i.l.z * sg, i.l.y)
         } else if i.l.z < -0.55 && i.l.z > -1.75 && i.l.y > 0.60 && abs(i.l.x) < 0.3 {
-            word = 40u32 + (i.c1.w + 0.5).to_u32()
+            word = 40u32 + number
             box = vec4(-1.02 * sg, 0.735, 0.16, 0.0)
             p = vec2(i.l.z * sg, i.l.y)
         }
@@ -739,7 +744,7 @@ pub fn f_car(i: CarV, @builtin(front_facing) front: bool, @binding(0, 0) @unifor
     } else if id < 25.5 {
         // Lamps on the car, driven by c2.w.
         s.alb = i.c.xyz * 0.15
-        s.emit = i.c.xyz * (i.c2.w * 26.0 + 0.10)
+        s.emit = i.c.xyz * (fract(i.c2.w) * 28.0 + 0.10)
         s.rough = 0.15
         s.coat = 1.0
     } else if id < 26.5 {
@@ -754,11 +759,52 @@ pub fn f_car(i: CarV, @builtin(front_facing) front: bool, @binding(0, 0) @unifor
         s.rough = 0.05
         s.f0 = 0.16
         s.coat = 1.0
+    } else if id > 28.5 {
+        // The screen on the steering wheel: revs, speed, gear.
+        let q = i.uv
+        let revs = floor(i.c2.w + 0.02)
+        let gear = floor(told / 40000.0)
+        let kmh = floor((told - gear * 40000.0) * 0.01)
+        let mut on = vec3(0.004, 0.006, 0.009)
+        let k = floor(q.x / 0.12)
+        let bar = step(0.80, q.y) * step(q.y, 0.93) * step(0.12, fract(q.x / 0.12)) * step(k + 0.5, revs)
+        on += (if k < 5.0 { vec3(0.05, 1.0, 0.10) } else if k < 10.0 { vec3(1.0, 0.06, 0.03) } else { vec3(0.20, 0.25, 1.0) }) * bar
+        // One digit at a time: which one this spot belongs to.
+        let mut g = 10.0
+        let mut at = vec2(0.0)
+        let mut tint = vec3(1.0)
+        if q.x < 1.06 {
+            let j = floor((q.x - 0.08) / 0.32)
+            at = vec2((q.x - 0.08 - j * 0.32) / 0.40, (q.y - 0.26) / 0.40)
+            if j == 0.0 && kmh > 99.5 { g = floor(kmh * 0.01) }
+            if j == 1.0 && kmh > 9.5 { let t = floor(kmh * 0.1); g = t - 10.0 * floor(t * 0.1) }
+            if j == 2.0 { g = kmh - 10.0 * floor(kmh * 0.1) }
+        } else {
+            at = vec2((q.x - 1.16) / 0.62, (q.y - 0.12) / 0.62)
+            g = if gear > 0.5 { gear } else { 23.0 }
+            tint = vec3(1.0, 0.72, 0.05)
+        }
+        if (g < 9.5 || g == 23.0) && at.x > 0.0 && at.x < 0.82 && at.y > 0.0 && at.y < 1.0 {
+            let cell = vec2(g - 8.0 * floor(g * 0.125), floor(g * 0.125))
+            let sd = font_map.sample_level(edge_samp, (cell + vec2(0.125 + at.x * 0.75, 0.875 - at.y * 0.75)) * 0.125, 0.0).x
+            on += tint * s01((sd - 0.46) / max(max(px.x, px.y) * 2.0, 0.05) + 0.5)
+        }
+        s.alb = vec3(0.01)
+        s.rough = 0.12
+        s.coat = 0.5
+        s.emit = on * (0.9 / max(frame.par.x, 0.2))
     } else {
         // Brake disc, glowing when c1.w-driven heat is high.
         s.alb = vec3(0.05)
         s.rough = 0.5
         s.emit = vec3(1.0, 0.16, 0.02) * (i.c0.w * i.c0.w * 9.0)
+    }
+    if ghost {
+        let rim = pow(1.0 - s01(abs(dot(n, v))), 2.0)
+        if grain(i.clip.xy, frame.par.z) > 0.30 + 0.5 * rim { discard() }
+        s.alb = mix(s.alb, vec3(0.25, 0.75, 1.0), 0.6)
+        s.metal = 0.0
+        s.emit = s.emit + vec3(0.10, 0.45, 0.70) * (0.12 + 1.2 * rim)
     }
     if !front { s.ao = s.ao * 0.7 }
     // Rain beads on the lacquer.
