@@ -1,6 +1,6 @@
-# Slime Specification — 04 · Capabilities, Verification, and Worlds (v0.4)
+# Slime Specification — 04 · Capabilities, `.slimerun`, Verification, and Worlds (v0.5)
 
-Slime keeps side effects explicit through statically specialized capabilities (`uses` / `with`), bakes seeded property shrinking (`forall`) and bounded model checking (`std.verify`) into `slime test`, and retains opt-in programmable history (`@world`, `Tape<I>`, `Run<W, I>`) with **zero bytes** linked into `--release` builds that omit them.
+Slime keeps side effects explicit through statically specialized capabilities (`uses` / `with`), separates real OS execution (`slime run`) from zero-syscall test sandboxing (`slime test`), records 3-tier **`.slimerun` (`SLMRUN01`)** flight traces for CoW time-travel debugging and differential **`slime prove`**, and ships seeded `forall`, `std.verify`, `std.sim`, and opt-in `@world` with **zero bytes** linked into default `--release` builds.
 
 ---
 
@@ -8,16 +8,18 @@ Slime keeps side effects explicit through statically specialized capabilities (`
 
 Ordinary functions have no ambient access to hardware, clocks, files, sockets, or OS entropy. Side effects declare `uses { ... }` and bind concrete providers at composition boundaries via `with { ... } { ... }`:
 
-| Capability | Checked Built-in Operations | Provider Syntax | Runtime Status (`v0.5-dev`) |
+| Capability | Checked Built-in Operations | Provider Syntax | Runtime Status (`v0.5`) |
 | :--- | :--- | :--- | :--- |
-| `Gpu` | `draw_instanced`, `dispatch`, `workgroup_barrier`, `storage_barrier` | `Gpu.Null`, `Gpu.Headless` | Active today (`Gpu.Null` in `slime test`/`slime-vm`; barriers in `@gpu(compute)` and `--gpu-oracle`) |
-| `Clock` | `delta_secs() -> f32` | `Clock.Fixed(dt: ...)` | Type-checked in library `uses { Clock }` functions; rejected in `main`/`test` (`E0315`) until T11 host/deterministic providers land |
-| `Input` | `pressed(key)`, `held(key)`, `released(key) -> bool` | `Input.Scripted([(tick, ev), ...])` | Type-checked in library `uses { Input }` functions; rejected in `main`/`test` (`E0315`) until T11 host/deterministic providers land |
-| `Window` | *(none yet — T11)* | `Window.Virtual(w, h)` | Provider syntax reserved; operation calls fail with `E0310` until T11 |
-| `Audio` | *(none yet — T11)* | `Audio.Capture` | Provider syntax reserved; operation calls fail with `E0310` until T11 |
-| `Fs` | *(none yet — T11)* | `Fs.Memory` | Provider syntax reserved; operation calls fail with `E0310` until T11 |
-| `Net` | *(none yet — T11)* | `Net.Mock` | Provider syntax reserved; operation calls fail with `E0310` until T11 |
-| `Random` | *(none yet — T11)* | `Random.Seeded(seed: u64)` | Provider syntax reserved; operation calls fail with `E0310` until T11 |
+| `Gpu` | `draw_instanced`, `dispatch`, `workgroup_barrier`, `storage_barrier` | `Gpu.Null`, `Gpu.Headless` | Active (`Gpu.Null` in `slime test`/`slime-vm`; barriers in `@gpu(compute)` and `--gpu-oracle`) |
+| `Clock` | `delta_secs() -> f32` (plus `slime-io` monotonic/epoch bridge) | `Clock.Fixed(...)` | **Active** (`runtime_active: true`; real OS in `slime run`, sandboxed in `slime test`) |
+| `Fs` | `slime-io` file/dir operations | `Fs.Memory` | **Active** (`runtime_active: true`; real OS in `slime run`, sandboxed in `slime test`) |
+| `Net` | `slime-io` TCP/DNS operations | `Net.Loopback`, `Net.Mock` | **Active** (`runtime_active: true`; real OS in `slime run`, sandboxed in `slime test`) |
+| `Random` | `slime-io` CSPRNG / deterministic PRNG | `Random.Seeded(seed: u64)` | **Active** (`runtime_active: true`; real OS in `slime run`, sandboxed in `slime test`) |
+| `Env` / `Args` | `slime-io` env/CLI access | `MemEnv` / `MemArgs` | **Active** (`runtime_active: true`; real OS in `slime run`, sandboxed in `slime test`) |
+| `Input` | `pressed(key)`, `held(key)`, `released(key) -> bool` | `Input.Scripted([(tick, ev), ...])` | Type-checked in library `uses { Input }` functions; `E0315` in `main`/`test` until host input wiring |
+| `Window` / `Audio` | *(reserved for window/audio host capabilities)* | `Window.Virtual(w, h)`, `Audio.Capture` | Provider syntax reserved; calls fail with `E0310` |
+
+**OS vs zero-syscall test sandboxing:** `slime run` receives real OS providers (`slime-io::os`, recording capability invocations into `host_caps.trace` and persisting them on `--save-run` or crash). `slime test` exposes **only `Console`** by default at runtime, rejecting ungranted OS calls with `TrapCode::MissingCapability` unless overridden with deterministic in-memory providers (`Fs.Memory`, `Net.Loopback`, `Clock.Fixed`, `Random.Seeded`).
 
 Calling an unknown operation or provider name on any built-in or user-declared capability fails at compile time with **`E0310`**, listing valid operations/providers for that capability and suggesting the nearest match by edit distance. Under `edition = "0.4"` (including manifests without `edition` or with legacy `edition = "2026"`), string literals containing `{ident}` where `ident` resolves to an in-scope local, parameter, or `const` emit warning **`W0101`** ahead of `edition = "0.5"` interpolation.
 
@@ -93,7 +95,26 @@ Canonical snapshots exclude allocator addresses and struct padding; cross-schema
 
 ---
 
-## 4. Determinism Profiles & Multi-Rate Real-Time Audio
+## 4. `.slimerun` Flight Recording, Time-Travel, `slime prove` & `Sim`
+
+### 4.1 3-Tier `.slimerun` (`SLMRUN01`) Recording & `Secret<T>` Scrubbing
+- **Tier 1 (dev/test ON by default):** `slime run`, `slime test`, and `slime dev` capture `.slimerun` recordings on crash/failure (`--save-run [PATH]` / `--no-record`).
+- **Tier 2 (default `--release` OFF):** adds **`0 B`** of recorder/checkpoint symbols (`nm` clean).
+- **Tier 3 (opt-in `--release --record`):** `slime build --target native --release --record` links `slime_record.c` and `slime_checkpoint.c` (`compile_native_with_record(..., true)`).
+- Lock-free power-of-two per-task rings record 16-byte compact sync tokens and file metadata tokens (avoiding synchronous warm-cache body hashing). `Secret<T>` values are zeroed before encoding (`slime_record_scrub_secret` / leak verification). Every archive records `ReplayFidelity`: `Exact` < `LocalFastMath` (`@fast_math`) < `BoundaryTainted` (`MutPtr<T>` FFI).
+
+### 4.2 CoW Time-Travel, Provenance, `slime prove` & `slime keep`
+- **`slime open <file.slimerun>`** inspects the timeline; **`slime query <file.slimerun> <events|tasks|value|last-write> [--at STEP|crash] [--target SPEC]`** walks 4 KiB CoW checkpoints + narrowed write-barrier logs (`p95 < 1 ms` on `256 MiB` state); **`slime dap [<file.slimerun>]`** speaks Content-Length stdio DAP (reverse-continue, step-back, watchpoints).
+- **`slime prove <file.slimerun> [--source FILE] [--continue sim] [--sims N]`** replays recorded capability streams against edited code, returning **`fixed`** (exit 0), **`still_broken`** (exit 1), or **`diverged`** (exit 2 — e.g. unrecorded/skipped capability calls). Verified `90/100` genuine fixes and `0/100` false `fixed` verdicts.
+- **`slime keep <file.slimerun> --name NAME [--out FILE]`** delta-minimizes and secret-scrubs a recording into a standalone `.slime` regression test.
+
+### 4.3 Deterministic Simulation (`Sim` / `std.sim`) & SMT-LIB2 Export
+- **`std.sim`** provides `SimClock`, `SimSeed`, `TickQueue16`, `FaultSchedule16`, and `ReplayDigest` for pure-Slime deterministic fault/race replay tests.
+- **`slime-replay`** adds `Sim(seed)` cluster fault injection (10,000 runs, 20/20 planted bugs caught & shrunk) and opt-in SMT-LIB2 query export.
+
+---
+
+## 5. Determinism Profiles & Multi-Rate Real-Time Audio
 
 | Profile | Guarantee |
 | :--- | :--- |
