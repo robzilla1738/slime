@@ -1,0 +1,516 @@
+//! Everything that belongs to the circuit: road, kerbs, walls with their
+//! boards and fences, stands full of people, the pit building, the start
+//! gantry, footbridges, braking boards and soft barriers.
+use gp_math.*
+use gp_mesh.{Clay, Stand, stand_id, onto, onto_ax}
+use gp_track.{Track, SINGAPORE, LONDON, ISTANBUL, MONACO, EDINBURGH, spot, at, idx}
+use gp_land.{Land, ground, water, keep_out, paving_tint}
+use gp_render.{Scene, part_open, part_close, form_close, K_WORLD, K_GROUND, K_CAR}
+
+/// Samples in one stretch of road.
+pub const RUN: u32 = 80u32
+@no_alloc
+pub fn runs(t: Track) -> u32 { (t.n + RUN - 1u32) / RUN }
+
+/// The place `o` metres right of sample `i`, on the road's own surface.
+@no_alloc
+pub fn side(t: Track, i: u32, o: f32) -> vec3 {
+    let k = i % t.n
+    let q = clamp(o, 0.0 - t.half - 3.0, t.half + 3.0)
+    vec3(t.x[k] + t.tz[k] * o, t.y[k] - t.bank[k] * q - q * q * 0.0009, t.z[k] - t.tx[k] * o)
+}
+/// A stand on the ground beside the road at `s`, z along the lap, x to the right.
+@no_alloc
+pub fn beside(t: Track, s: f32, o: f32) -> Stand {
+    let a = spot(t, s, o)
+    onto(stand_id(), a, atan2(at(t.tx, t, s), at(t.tz, t, s)))
+}
+
+@no_alloc
+pub fn kerb_tint(c: u32) -> vec3 {
+    match c { 0u32 => vec3(0.52, 0.025, 0.020), 1u32 => vec3(0.03, 0.06, 0.34), 2u32 => vec3(0.50, 0.03, 0.025), 3u32 => vec3(0.55, 0.03, 0.025), _ => vec3(0.02, 0.10, 0.36) }
+}
+@no_alloc
+fn asphalt(c: u32) -> vec3 {
+    match c { 0u32 => vec3(0.050, 0.050, 0.053), 1u32 => vec3(0.062, 0.062, 0.064), 2u32 => vec3(0.074, 0.070, 0.066), 3u32 => vec3(0.082, 0.080, 0.077), _ => vec3(0.064, 0.064, 0.066) }
+}
+
+/// Stretch `k` of the road with kerbs, pavements and banks.
+@no_alloc
+pub fn road(t: Track, l: Land, mut s: Scene, mut c: Clay, k: u32) {
+    let a = k * RUN
+    let b = min(a + RUN, t.n)
+    let rows = b - a + 1u32
+    part_open(mut s, c)
+    c.paint(13.0, asphalt(t.city))
+    let h = t.half
+    let v0 = c.v
+    let i0 = c.i
+    let base = h + 2.6
+    for r in 0u32..rows {
+        let i = (a + r) % t.n
+        let o = [0.0 - t.wl[i], 0.0 - h - 1.3, 0.0 - h, h * -0.5, 0.0, h * 0.5, h, h + 1.3, t.wr[i]]
+        for j in 0u32..9u32 {
+            c.p = t.line[i] / h * 0.5 + 0.5
+            c.q = sat((max(t.wl[i], t.wr[i]) - base) / 3.0)
+            c.ao = if j == 0u32 || j == 8u32 { 0.62 } else { 1.0 }
+            c.vert(side(t, i, o[j]), vec3(0.0, 1.0, 0.0), o[j], (a + r).to_f32() * t.ds)
+        }
+    }
+    c.ao = 1.0
+    c.weave(v0, rows, 9u32, false)
+    c.smooth(v0, i0)
+    // Kerbs with a gentle sawtooth.
+    for e in 0u32..2u32 {
+        let sg = if e == 0u32 { -1.0 } else { 1.0 }
+        c.paint(14.0, kerb_tint(t.city))
+        let mut r = 0u32
+        while r + 1u32 < rows {
+            let w = if e == 0u32 { t.kl[(a + r) % t.n] } else { t.kr[(a + r) % t.n] }
+            let w1 = if e == 0u32 { t.kl[(a + r + 1u32) % t.n] } else { t.kr[(a + r + 1u32) % t.n] }
+            if w > 0.02 || w1 > 0.02 {
+                let u0 = c.v
+                for q in 0u32..2u32 {
+                    let i = (a + r + q) % t.n
+                    let wq = if q == 0u32 { w } else { w1 }
+                    let o = [h - 0.10, h + 0.35, h + 0.95, h + 1.30]
+                    let up = [0.004, 0.030, 0.062, 0.002]
+                    for j in 0u32..4u32 {
+                        let x = h - 0.10 + (o[j] - h + 0.10) * wq
+                        c.vert(side(t, i, sg * x) + vec3(0.0, up[j] * wq + 0.004, 0.0), vec3(0.0, 1.0, 0.0), x, (a + r + q).to_f32() * t.ds)
+                    }
+                }
+                c.weave(u0, 2u32, 4u32, e == 0u32)
+            }
+            r += 1u32
+        }
+    }
+    part_close(mut s, c, K_GROUND, 6000.0, true)
+    // Pavement behind the walls, then down (or up) to the land.
+    for e in 0u32..2u32 {
+        let sg = if e == 0u32 { -1.0 } else { 1.0 }
+        c.paint(15.0, paving_tint(t.city) * 0.94)
+        c.knobs(if t.city == ISTANBUL || t.city == EDINBURGH { 1.0 } else { 0.0 }, 0.0, 0.0)
+        let u0 = c.v
+        let j0 = c.i
+        let mut many = 0u32
+        let mut r = 0u32
+        while r < rows + 1u32 {
+            let q = min(r, rows - 1u32)
+            let i = (a + q) % t.n
+            let w = if e == 0u32 { t.wl[i] } else { t.wr[i] }
+            let edge = side(t, i, sg * w)
+            let o = [w + 0.02, w + 0.5, w + 7.5, w + 17.0]
+            for j in 0u32..4u32 {
+                let mut p = side(t, i, sg * o[j])
+                p.y = edge.y + 0.13
+                if j == 3u32 { p.y = ground(l, p.x, p.z) - 0.35 }
+                c.ao = if j == 0u32 { 0.6 } else { 1.0 }
+                c.vert(p, vec3(0.0, 1.0, 0.0), sg * o[j], (a + q).to_f32() * t.ds)
+            }
+            many += 1u32
+            if q == rows - 1u32 { break }
+            r += 2u32
+        }
+        c.ao = 1.0
+        c.weave(u0, many, 4u32, e == 0u32)
+        c.smooth(u0, j0)
+    }
+    part_close(mut s, c, K_GROUND, 4000.0, false)
+}
+
+// Boards: how many names there are to choose from, and their colours.
+pub const BOARDS: u32 = 18u32
+@no_alloc
+pub fn board_name(k: u32) -> str {
+    match k {
+        0u32 => "SLIME", 1u32 => "ZERO-GC", 2u32 => "@NO_ALLOC", 3u32 => "COLUMNS<T>", 4u32 => "NAGA SHADERS", 5u32 => "WASM32",
+        6u32 => "EXCLUSIVITY", 7u32 => "@GPU", 8u32 => "NO JS HERE", 9u32 => "VEC3 TYRES", 10u32 => "FORALL", 11u32 => "MELT FUEL",
+        12u32 => "SIMD128", 13u32 => "TRAP RACING OIL", 14u32 => "LINEAR AIR", 15u32 => "PURE SLIME", 16u32 => "BORROW BANK", _ => "SLIME GRAND PRIX"
+    }
+}
+@no_alloc
+fn board_tint(k: u32) -> vec3 {
+    match k % 9u32 {
+        0u32 => vec3(0.10, 0.52, 0.06), 1u32 => vec3(0.015, 0.02, 0.03), 2u32 => vec3(0.60, 0.03, 0.03), 3u32 => vec3(0.72, 0.72, 0.70), 4u32 => vec3(0.02, 0.09, 0.38),
+        5u32 => vec3(0.78, 0.46, 0.02), 6u32 => vec3(0.02, 0.28, 0.26), 7u32 => vec3(0.80, 0.80, 0.78), _ => vec3(0.26, 0.03, 0.30)
+    }
+}
+@no_alloc
+fn board(mut c: Clay, k: u32, high: f32, shine: f32) {
+    c.paint(8.0, board_tint(k * 5u32 + k / 3u32))
+    c.knobs((k % BOARDS).to_f32() / 255.0, shine, high / 127.5)
+}
+
+/// Walls, boards and fences along stretch `k`.
+@no_alloc
+pub fn walls(t: Track, mut s: Scene, mut c: Clay, k: u32) {
+    let a = k * RUN
+    let b = min(a + RUN, t.n)
+    let tall = if t.city == MONACO { 0.95 } else { 1.05 }
+    let shine = if t.city == SINGAPORE { 0.16 } else { 0.0 }
+    part_open(mut s, c)
+    for e in 0u32..2u32 {
+        let sg = if e == 0u32 { -1.0 } else { 1.0 }
+        let mut i = a
+        while i < b {
+            let j = min(i + 2u32, b)
+            let wi = if e == 0u32 { t.wl[i % t.n] } else { t.wr[i % t.n] }
+            let wj = if e == 0u32 { t.wl[j % t.n] } else { t.wr[j % t.n] }
+            let p = side(t, i, sg * wi)
+            let q = side(t, j, sg * wj)
+            let po = side(t, i, sg * (wi + 0.32))
+            let qo = side(t, j, sg * (wj + 0.32))
+            let u = i.to_f32() * t.ds
+            let v = j.to_f32() * t.ds
+            let up = vec3(0.0, tall, 0.0)
+            let dn = vec3(0.0, -0.1, 0.0)
+            // Boards change every 48 metres or so; some stretches stay bare.
+            let g = fu(u / 48.0) + e * 97u32 + t.city * 31u32
+            let pick = hash2(g.to_i32(), 5, 77)
+            if pick < 0.66 { board(mut c, fu(pick * 27.2), tall, shine) }
+            else { c.paint(0.0, vec3(0.44, 0.43, 0.41)); c.knobs(0.8, 0.0, 0.0) }
+            if e == 0u32 { wall_face(mut c, p, q, tall, u, v) } else { wall_face(mut c, q, p, tall, 0.0 - v, 0.0 - u) }
+            c.paint(0.0, vec3(0.42, 0.41, 0.39))
+            c.knobs(0.85, 0.0, 0.0)
+            if e == 0u32 { c.quad(po + up, qo + up, q + up, p + up); c.quad(qo + dn, qo + up, po + up, po + dn) }
+            else { c.quad(p + up, q + up, qo + up, po + up); c.quad(po + dn, po + up, qo + up, qo + dn) }
+            i = j
+        }
+    }
+    part_close(mut s, c, K_WORLD, 3000.0, true)
+    // Fences lean in at the top; posts every four metres.
+    for e in 0u32..2u32 {
+        let sg = if e == 0u32 { -1.0 } else { 1.0 }
+        let mut i = a
+        c.paint(9.0, vec3(0.30, 0.31, 0.33))
+        while i < b {
+            let j = min(i + 2u32, b)
+            let wi = (if e == 0u32 { t.wl[i % t.n] } else { t.wr[i % t.n] }) + 0.16
+            let wj = (if e == 0u32 { t.wl[j % t.n] } else { t.wr[j % t.n] }) + 0.16
+            let p0 = side(t, i, sg * wi) + vec3(0.0, tall, 0.0)
+            let q0 = side(t, j, sg * wj) + vec3(0.0, tall, 0.0)
+            let p1 = p0 + vec3(0.0, 2.35, 0.0)
+            let q1 = q0 + vec3(0.0, 2.35, 0.0)
+            let p2 = side(t, i, sg * (wi - 0.75)) + vec3(0.0, tall + 3.05, 0.0)
+            let q2 = side(t, j, sg * (wj - 0.75)) + vec3(0.0, tall + 3.05, 0.0)
+            let u = i.to_f32() * t.ds
+            let v = j.to_f32() * t.ds
+            c.quad_uv(p0, p1, q1, q0, u, 0.0, v, 2.35)
+            c.quad_uv(q0, q1, p1, p0, v, 0.0, u, 2.35)
+            c.quad_uv(p1, p2, q2, q1, u, 2.35, v, 3.4)
+            c.quad_uv(q1, q2, p2, p1, v, 2.35, u, 3.4)
+            i = j
+        }
+    }
+    part_close(mut s, c, K_WORLD, 260.0, false)
+    c.paint(1.0, vec3(0.16, 0.165, 0.17))
+    c.knobs(0.45, 0.8, 0.0)
+    for e in 0u32..2u32 {
+        let sg = if e == 0u32 { -1.0 } else { 1.0 }
+        let mut i = a
+        while i < b {
+            let w = (if e == 0u32 { t.wl[i % t.n] } else { t.wr[i % t.n] }) + 0.20
+            let p = side(t, i, sg * w) + vec3(0.0, tall - 0.05, 0.0)
+            let q = p + vec3(0.0, 2.42, 0.0)
+            c.bar(p, q, 0.035)
+            c.bar(q, side(t, i, sg * (w - 0.78)) + vec3(0.0, tall + 3.08, 0.0), 0.028)
+            i += 2u32
+        }
+        // Cables along the fence.
+        i = a
+        while i < b {
+            let j = min(i + 4u32, b)
+            let wi = (if e == 0u32 { t.wl[i % t.n] } else { t.wr[i % t.n] }) + 0.15
+            let wj = (if e == 0u32 { t.wl[j % t.n] } else { t.wr[j % t.n] }) + 0.15
+            for q in 0u32..2u32 {
+                let y = tall + 0.8 + q.to_f32() * 1.52
+                c.bar(side(t, i, sg * wi) + vec3(0.0, y, 0.0), side(t, j, sg * wj) + vec3(0.0, y, 0.0), 0.012)
+            }
+            i = j
+        }
+    }
+    part_close(mut s, c, K_WORLD, 330.0, false)
+}
+@no_alloc
+fn wall_face(mut c: Clay, p: vec3, q: vec3, tall: f32, u: f32, v: f32) {
+    // Dark where it meets the road.
+    let up = vec3(0.0, tall, 0.0)
+    let k = c.v
+    c.quad_uv(p, p + up, q + up, q, u, 0.0, v, 1.0)
+    c.shade(k, 0.5)
+    c.shade(k + 3u32, 0.5)
+}
+
+/// Blue and white blocks where cars tend to end up.
+@no_alloc
+pub fn soft_barriers(t: Track, mut s: Scene, mut c: Clay) {
+    let base = t.half + 2.4
+    for q in 0u32..t.turns {
+        part_open(mut s, c)
+        let n = t.turn[q]
+        let sg = 0.0 - n.side
+        let mut u = n.from - 30.0
+        let mut k = 0u32
+        while u < n.to + 40.0 {
+            let w = at(if sg < 0.0 { t.wl } else { t.wr }, t, u)
+            if w > base + 3.2 {
+                let keep = c.s
+                c.s = beside(t, u, sg * (w - 0.75))
+                let col = if k % 4u32 == 0u32 { vec3(0.55, 0.04, 0.03) } else if k % 2u32 == 1u32 { vec3(0.55, 0.55, 0.55) } else { vec3(0.03, 0.10, 0.42) }
+                c.paint(0.0, col)
+                c.knobs(0.55, 0.0, 0.0)
+                let v0 = c.v
+                c.block(0.0, 0.0, 1.0, 1.42, 0.0, 1.05)
+                let foot = c.s.at.y
+                c.ground_shade(v0, foot, 0.5, 0.45)
+                c.s = keep
+            }
+            u += 1.5
+            k += 1u32
+        }
+        part_close(mut s, c, K_WORLD, 700.0, true)
+    }
+}
+
+/// A stand for spectators: rows of people under a roof. x grows away from
+/// the road, `sg` picks the side.
+@no_alloc
+pub fn grandstand(t: Track, mut l: Land, mut s: Scene, mut c: Clay, at_s: f32, sg: f32, long: f32, rows: u32, roof: bool) {
+    let w = at(if sg < 0.0 { t.wl } else { t.wr }, t, at_s)
+    let from = w + 3.0
+    let deep = rows.to_f32() * 0.86 + 2.2
+    let mid = spot(t, at_s, sg * (from + deep * 0.5))
+    if water(t.city, mid.x, mid.z) > -6.0 { return }
+    keep_out(mut l, mid.x, mid.z, long * 0.42 + 6.0)
+    let a = spot(t, at_s - long * 0.4, sg * (from + deep * 0.5))
+    let b = spot(t, at_s + long * 0.4, sg * (from + deep * 0.5))
+    keep_out(mut l, a.x, a.z, deep * 0.5 + 9.0)
+    keep_out(mut l, b.x, b.z, deep * 0.5 + 9.0)
+    let keep = c.s
+    c.s = beside(t, at_s, sg * from)
+    c.s.flip = sg < 0.0
+    let hl = long * 0.5
+    part_open(mut s, c)
+    let seat = match t.city { 0u32 => vec3(0.42, 0.06, 0.06), 1u32 => vec3(0.05, 0.08, 0.30), 2u32 => vec3(0.45, 0.10, 0.05), 3u32 => vec3(0.55, 0.05, 0.05), _ => vec3(0.05, 0.12, 0.32) }
+    let y0 = 2.1
+    for r in 0u32..rows {
+        let x = 1.3 + r.to_f32() * 0.86
+        let y = y0 + r.to_f32() * 0.46
+        c.paint(7.0, seat)
+        c.ao = lerpf(0.95, 0.68, r.to_f32() / rows.to_f32())
+        let v = r.to_f32() / 1.15
+        // Each row stands on its own step, so that heads overlap properly.
+        c.quad_uv(vec3(x, y, hl), vec3(x + 0.12, y + 0.92, hl), vec3(x + 0.12, y + 0.92, 0.0 - hl), vec3(x, y, 0.0 - hl), 0.0, v, long, v + 0.99 / 1.15)
+        c.paint(0.0, vec3(0.30, 0.30, 0.30))
+        c.knobs(0.85, 0.0, 0.0)
+        c.ao = 0.5
+        c.quad(vec3(x, y, hl), vec3(x - 0.86, y, hl), vec3(x - 0.86, y, 0.0 - hl), vec3(x, y, 0.0 - hl))
+        c.quad(vec3(x, y - 0.0, hl), vec3(x, y + 0.46, hl), vec3(x, y + 0.46, 0.0 - hl), vec3(x, y, 0.0 - hl))
+    }
+    c.ao = 1.0
+    let top = y0 + rows.to_f32() * 0.46
+    let back = 1.3 + rows.to_f32() * 0.86
+    // Front with a board, sides, back.
+    board(mut c, fu(at_s / 37.0) % BOARDS, 1.7, if t.city == SINGAPORE { 0.12 } else { 0.0 })
+    c.quad_uv(vec3(0.4, 0.45, hl), vec3(0.4, 2.15, hl), vec3(0.4, 2.15, 0.0 - hl), vec3(0.4, 0.45, 0.0 - hl), if sg < 0.0 { long } else { 0.0 }, 0.0, if sg < 0.0 { 0.0 } else { long }, 1.0)
+    c.paint(0.0, vec3(0.34, 0.34, 0.35))
+    c.knobs(0.7, 0.0, 0.0)
+    for e in 0u32..2u32 {
+        let z = if e == 0u32 { hl } else { 0.0 - hl }
+        let p = [vec3(0.4, 0.0, z), vec3(0.4, 2.15, z), vec3(back, top + 0.4, z), vec3(back, 0.0, z)]
+        c.quad(p[0], p[1], p[2], p[3])
+        c.quad(p[3], p[2], p[1], p[0])
+    }
+    c.quad(vec3(back, 0.0, 0.0 - hl), vec3(back, top + 1.3, 0.0 - hl), vec3(back, top + 1.3, hl), vec3(back, 0.0, hl))
+    c.quad(vec3(back, 0.0, hl), vec3(back, top + 1.3, hl), vec3(back, top + 1.3, 0.0 - hl), vec3(back, 0.0, 0.0 - hl))
+    if roof {
+        c.paint(1.0, vec3(0.62, 0.63, 0.65))
+        c.knobs(0.4, 0.3, 0.0)
+        let y = top + 4.2
+        let n = max(fu(long / 7.0), 2u32)
+        for q in 0u32..n + 1u32 {
+            let z = 0.0 - hl + long * q.to_f32() / n.to_f32()
+            c.bar(vec3(back - 0.2, 0.0, z), vec3(back - 0.2, y + 0.7, z), 0.12)
+            c.bar(vec3(back - 0.2, y + 0.55, z), vec3(1.2, y - 0.1, z), 0.09)
+            c.bar(vec3(back - 0.2, y - 1.5, z), vec3(back * 0.52, y + 0.12, z), 0.06)
+        }
+        // A roof that curves up towards the road.
+        let v0 = c.v
+        let i0 = c.i
+        for a2 in 0u32..2u32 { for q in 0u32..7u32 {
+            let f = q.to_f32() / 6.0
+            c.vert(vec3(lerpf(back + 0.6, 0.2, f), y + 0.62 - 1.0 * f + 1.1 * f * f, if a2 == 0u32 { 0.0 - hl - 1.0 } else { hl + 1.0 }), vec3(0.0, 1.0, 0.0), f * back, a2.to_f32() * long)
+        } }
+        c.weave(v0, 2u32, 7u32, true)
+        c.smooth(v0, i0)
+        let v1 = c.v
+        let i1 = c.i
+        c.ao = 0.55
+        for a2 in 0u32..2u32 { for q in 0u32..7u32 {
+            let f = q.to_f32() / 6.0
+            c.vert(vec3(lerpf(back + 0.6, 0.2, f), y + 0.50 - 1.0 * f + 1.1 * f * f, if a2 == 0u32 { 0.0 - hl - 1.0 } else { hl + 1.0 }), vec3(0.0, 1.0, 0.0), f * back, a2.to_f32() * long)
+        } }
+        c.weave(v1, 2u32, 7u32, false)
+        c.smooth(v1, i1)
+        c.ao = 1.0
+    }
+    c.s = keep
+    part_close(mut s, c, K_WORLD, 2500.0, true)
+}
+
+/// Garages with a terrace of windows and a hospitality deck above, on the
+/// inside of the start straight.
+@no_alloc
+pub fn pits(t: Track, mut l: Land, mut s: Scene, mut c: Clay) {
+    let long = 168.0
+    let mid = 0.0 - 78.0
+    for q in 0u32..9u32 {
+        let p = spot(t, mid + (q.to_f32() - 4.0) * 21.0, t.wr[0] + 20.0)
+        keep_out(mut l, p.x, p.z, 21.0)
+    }
+    let keep = c.s
+    c.s = beside(t, mid, t.wr[0] + 9.5)
+    let hl = long * 0.5
+    part_open(mut s, c)
+    // Lane with its own surface.
+    c.paint(0.0, vec3(0.10, 0.10, 0.105))
+    c.knobs(0.8, 0.0, 0.0)
+    c.quad(vec3(-8.6, 0.15, 0.0 - hl - 20.0), vec3(-8.6, 0.15, hl + 20.0), vec3(0.4, 0.15, hl + 20.0), vec3(0.4, 0.15, 0.0 - hl - 20.0))
+    c.paint(1.0, vec3(0.80, 0.80, 0.78))
+    c.knobs(0.6, 0.0, 0.0)
+    c.quad(vec3(-3.4, 0.16, 0.0 - hl - 20.0), vec3(-3.4, 0.16, hl + 20.0), vec3(-3.25, 0.16, hl + 20.0), vec3(-3.25, 0.16, 0.0 - hl - 20.0))
+    // Ten garages.
+    let gap = long / 20.0
+    for q in 0u32..20u32 {
+        let z = 0.0 - hl + gap * q.to_f32()
+        c.paint(1.0, vec3(0.72, 0.73, 0.75))
+        c.knobs(0.45, 0.0, 0.0)
+        c.slab(vec3(0.0, 0.0, z - 0.35), vec3(8.0, 4.4, z + 0.35), false)
+        // Inside: lit floor and back wall in the team's colour.
+        let hue = q.to_f32() * 0.61
+        let tc = vec3(0.5 + 0.45 * (hue * TAU).cos(), 0.5 + 0.45 * (hue * TAU + 2.1).cos(), 0.5 + 0.45 * (hue * TAU + 4.2).cos())
+        c.paint(1.0, vec3(0.42, 0.42, 0.43))
+        c.knobs(0.2, 0.0, 0.03)
+        c.quad(vec3(0.0, 0.17, z), vec3(0.0, 0.17, z + gap), vec3(8.0, 0.17, z + gap), vec3(8.0, 0.17, z))
+        c.paint(1.0, tc)
+        c.knobs(0.4, 0.0, 0.05)
+        c.quad(vec3(7.5, 0.1, z + gap), vec3(7.5, 4.2, z + gap), vec3(7.5, 4.2, z), vec3(7.5, 0.1, z))
+        c.paint(1.0, vec3(1.0, 0.97, 0.90))
+        c.knobs(0.5, 0.0, 0.32)
+        c.quad(vec3(1.0, 4.1, z + gap * 0.3), vec3(1.0, 4.1, z + gap * 0.7), vec3(6.5, 4.1, z + gap * 0.7), vec3(6.5, 4.1, z + gap * 0.3))
+        c.quad(vec3(6.5, 4.1, z + gap * 0.3), vec3(6.5, 4.1, z + gap * 0.7), vec3(1.0, 4.1, z + gap * 0.7), vec3(1.0, 4.1, z + gap * 0.3))
+    }
+    board(mut c, 17u32, 1.2, if t.city == SINGAPORE { 0.35 } else { 0.05 })
+    c.quad_uv(vec3(-0.25, 4.3, hl), vec3(-0.25, 5.5, hl), vec3(-0.25, 5.5, 0.0 - hl), vec3(-0.25, 4.3, 0.0 - hl), 0.0, 0.0, long, 1.0)
+    c.paint(2.0, vec3(0.10, 0.13, 0.15))
+    c.knobs(6.0 / 255.0, 0.75, 0.3)
+    c.slab(vec3(0.8, 5.5, 0.0 - hl), vec3(13.0, 13.2, hl), false)
+    c.paint(1.0, vec3(0.78, 0.79, 0.80))
+    c.knobs(0.4, 0.2, 0.0)
+    for q in 0u32..3u32 {
+        let y = 5.4 + q.to_f32() * 3.9
+        c.slab(vec3(-1.9, y, 0.0 - hl - 0.8), vec3(13.4, y + 0.28, hl + 0.8), true)
+    }
+    // A wing of a roof.
+    c.slab(vec3(-4.5, 15.6, 0.0 - hl - 3.0), vec3(15.0, 15.95, hl + 3.0), true)
+    for q in 0u32..12u32 { let z = 0.0 - hl + long * q.to_f32() / 11.0; c.bar(vec3(1.2, 13.0, z), vec3(-1.0, 15.7, z), 0.14); c.bar(vec3(12.0, 13.0, z), vec3(12.0, 15.7, z), 0.14) }
+    // The pit wall with its stands.
+    c.paint(1.0, vec3(0.14, 0.15, 0.17))
+    c.knobs(0.5, 0.0, 0.0)
+    for q in 0u32..10u32 {
+        let z = 0.0 - hl + long * (q.to_f32() + 0.5) / 10.0
+        c.slab(vec3(-9.0, 1.2, z - 2.6), vec3(-7.6, 3.2, z + 2.6), true)
+        c.slab(vec3(-9.4, 3.3, z - 3.0), vec3(-7.0, 3.45, z + 3.0), true)
+    }
+    c.s = keep
+    part_close(mut s, c, K_WORLD, 3000.0, true)
+}
+
+/// Five red lamps hang over the start line; they are placed as instances.
+pub const LAMP_X: [f32; 5] = [-3.4, -1.7, 0.0, 1.7, 3.4]
+@no_alloc
+pub fn gantry(t: Track, mut s: Scene, mut c: Clay) {
+    let keep = c.s
+    c.s = beside(t, 9.0, 0.0)
+    part_open(mut s, c)
+    let w = max(t.wl[0], t.wr[0]) + 0.9
+    c.paint(1.0, vec3(0.10, 0.11, 0.12))
+    c.knobs(0.4, 0.6, 0.0)
+    for e in 0u32..2u32 {
+        let x = if e == 0u32 { 0.0 - w } else { w }
+        for q in 0u32..4u32 {
+            let a = vec3(x + (if q % 2u32 == 0u32 { -0.35 } else { 0.35 }), 0.0, if q < 2u32 { -0.35 } else { 0.35 })
+            c.bar(a, a + vec3(0.0, 8.8, 0.0), 0.06)
+        }
+        for q in 0u32..8u32 { let y = q.to_f32() * 1.1; c.bar(vec3(x - 0.35, y, -0.35), vec3(x + 0.35, y + 1.1, -0.35), 0.03); c.bar(vec3(x + 0.35, y, 0.35), vec3(x - 0.35, y + 1.1, 0.35), 0.03) }
+    }
+    c.slab(vec3(0.0 - w - 0.4, 6.6, -0.42), vec3(w + 0.4, 8.7, 0.42), true)
+    board(mut c, 17u32, 1.7, 0.18)
+    c.quad_uv(vec3(0.0 - w, 6.8, -0.44), vec3(0.0 - w, 8.5, -0.44), vec3(w, 8.5, -0.44), vec3(w, 6.8, -0.44), 0.0, 0.0, w * 2.0, 1.0)
+    c.quad_uv(vec3(w, 6.8, 0.44), vec3(w, 8.5, 0.44), vec3(0.0 - w, 8.5, 0.44), vec3(0.0 - w, 6.8, 0.44), 0.0, 0.0, w * 2.0, 1.0)
+    c.paint(1.0, vec3(0.02, 0.02, 0.022))
+    c.knobs(0.6, 0.0, 0.0)
+    for q in 0u32..5u32 { c.slab(vec3(LAMP_X[q] - 0.42, 5.2, -0.50), vec3(LAMP_X[q] + 0.42, 6.65, -0.12), true) }
+    c.s = keep
+    part_close(mut s, c, K_WORLD, 2000.0, true)
+}
+/// A footbridge with names on both sides, and stairs down.
+@no_alloc
+pub fn footbridge(t: Track, mut l: Land, mut s: Scene, mut c: Clay, at_s: f32, k: u32) {
+    let wl = at(t.wl, t, at_s) + 3.2
+    let wr = at(t.wr, t, at_s) + 3.2
+    let a = spot(t, at_s, 0.0 - wl - 3.0)
+    let b = spot(t, at_s, wr + 3.0)
+    if water(t.city, a.x, a.z) > -4.0 || water(t.city, b.x, b.z) > -4.0 { return }
+    keep_out(mut l, a.x, a.z, 9.0)
+    keep_out(mut l, b.x, b.z, 9.0)
+    let keep = c.s
+    c.s = beside(t, at_s, 0.0)
+    part_open(mut s, c)
+    let y = 6.3
+    let stone = t.city == EDINBURGH || t.city == LONDON
+    if stone { c.paint(4.0, vec3(0.42, 0.38, 0.32)); c.knobs(0.0, 0.5, 0.0) } else { c.paint(1.0, vec3(0.60, 0.61, 0.63)); c.knobs(0.45, 0.4, 0.0) }
+    c.slab(vec3(0.0 - wl - 4.5, 0.0, -2.4), vec3(0.0 - wl, y + 0.2, 2.4), false)
+    c.slab(vec3(wr, 0.0, -2.4), vec3(wr + 4.5, y + 0.2, 2.4), false)
+    c.slab(vec3(0.0 - wl - 4.5, y, -2.0), vec3(wr + 4.5, y + 0.5, 2.0), true)
+    let shine = if t.city == SINGAPORE { 0.22 } else { 0.0 }
+    board(mut c, k, 1.6, shine)
+    c.quad_uv(vec3(0.0 - wl, y + 0.1, -2.05), vec3(0.0 - wl, y + 1.7, -2.05), vec3(wr, y + 1.7, -2.05), vec3(wr, y + 0.1, -2.05), 0.0, 0.0, wl + wr, 1.0)
+    c.quad_uv(vec3(wr, y + 0.1, 2.05), vec3(wr, y + 1.7, 2.05), vec3(0.0 - wl, y + 1.7, 2.05), vec3(0.0 - wl, y + 0.1, 2.05), 0.0, 0.0, wl + wr, 1.0)
+    c.paint(1.0, vec3(0.70, 0.71, 0.73))
+    c.knobs(0.4, 0.4, 0.0)
+    c.slab(vec3(0.0 - wl - 3.0, y + 4.1, -2.5), vec3(wr + 3.0, y + 4.25, 2.5), true)
+    let n = 9u32
+    for q in 0u32..n { let x = lerpf(0.0 - wl, wr, q.to_f32() / (n - 1u32).to_f32()); c.bar(vec3(x, y + 0.4, -1.9), vec3(x, y + 4.1, -1.9), 0.06); c.bar(vec3(x, y + 0.4, 1.9), vec3(x, y + 4.1, 1.9), 0.06) }
+    c.s = keep
+    part_close(mut s, c, K_WORLD, 2000.0, true)
+}
+/// Boards that count down to a corner: 150, 100, 50 metres.
+@no_alloc
+pub fn countdown(t: Track, mut s: Scene, mut c: Clay) {
+    part_open(mut s, c)
+    for q in 0u32..t.turns {
+        let n = t.turn[q]
+        if n.radius > 75.0 || n.angle < 0.7 { continue }
+        let sg = 0.0 - n.side
+        for k in 1u32..4u32 {
+            let u = n.from - k.to_f32() * 50.0
+            let w = at(if sg < 0.0 { t.wl } else { t.wr }, t, u)
+            let keep = c.s
+            c.s = beside(t, u, sg * (w - 0.1))
+            c.paint(1.0, vec3(0.80, 0.80, 0.78))
+            c.knobs(0.5, 0.0, 0.0)
+            c.slab(vec3(-0.45, 1.1, -0.04), vec3(0.45, 2.1, 0.0), true)
+            c.paint(1.0, vec3(0.02, 0.02, 0.02))
+            c.knobs(0.5, 0.0, 0.0)
+            // One bar per fifty metres.
+            for j in 0u32..k {
+                let y = 1.24 + j.to_f32() * 0.28
+                c.quad(vec3(-0.36, y, -0.05), vec3(-0.36, y + 0.15, -0.05), vec3(0.36, y + 0.15, -0.05), vec3(0.36, y, -0.05))
+            }
+            c.s = keep
+        }
+    }
+    part_close(mut s, c, K_WORLD, 9000.0, false)
+}

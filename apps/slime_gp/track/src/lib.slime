@@ -306,7 +306,14 @@ pub fn build(mut t: Track, c: u32) {
     let ds = raw / n.to_f32()
     walk(mut t, ds, true)
     t.n = n
-    for i in 0u32..n { t.x[i] = t.a[i]; t.z[i] = t.b[i] }
+    // Count from the table's first point, where the start line is painted.
+    let mut first = 0u32
+    let mut near = 1000000000.0
+    for i in 0u32..n {
+        let d = sq(t.a[i] - t.g[0]) + sq(t.b[i] - t.g[1])
+        if d < near { near = d; first = i }
+    }
+    for i in 0u32..n { t.x[i] = t.a[(i + first) % n]; t.z[i] = t.b[(i + first) % n] }
     // Real roads ease into a corner. Softening the points does the same.
     soften(mut t.x, mut t.a, n, 4u32, 9u32)
     soften(mut t.z, mut t.a, n, 4u32, 9u32)

@@ -1,0 +1,12 @@
+[package]
+name = "gp_trackside"
+version = "1.0.0"
+edition = "2026"
+[lib]
+path = "src/lib.slime"
+[dependencies]
+gp_math = { path = "../math" }
+gp_mesh = { path = "../mesh" }
+gp_track = { path = "../track" }
+gp_land = { path = "../land" }
+gp_render = { path = "../render" }

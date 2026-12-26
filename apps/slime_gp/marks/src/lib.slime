@@ -1,0 +1,1289 @@
+//! The buildings a city is known by, sculpted one by one.
+use gp_math.*
+use gp_mesh.{Clay, Stand, stand_id, onto, onto_ax}
+use gp_track.{Track, SINGAPORE, LONDON, ISTANBUL, MONACO, EDINBURGH}
+use gp_land.{Land, ground, keep_out}
+use gp_render.{Scene, part_open, part_close, K_WORLD, K_WATER, K_GROUND}
+use gp_props.*
+use gp_yard.{Yard, put, light}
+
+@no_alloc
+fn stand(mut c: Clay, x: f32, y: f32, z: f32, yaw: f32, k: f32) { c.s = onto_ax(stand_id(), vec3(x, y, z), axes_yaw(yaw), k) }
+@no_alloc
+fn stone(mut c: Clay, tint: vec3, dirt: f32) { c.paint(4.0, tint); c.knobs(0.05, dirt, 0.0) }
+@no_alloc
+fn metal(mut c: Clay, tint: vec3, rough: f32) { c.paint(1.0, tint); c.knobs(rough, 0.85, 0.0) }
+@no_alloc
+fn plain(mut c: Clay, tint: vec3, rough: f32) { c.paint(1.0, tint); c.knobs(rough, 0.0, 0.0) }
+@no_alloc
+fn glow(mut c: Clay, tint: vec3, k: f32) { c.paint(1.0, tint); c.knobs(0.5, 0.0, k) }
+@no_alloc
+fn windows(mut c: Clay, tint: vec3, style: f32, lit: f32, seed: f32) { c.paint(2.0, tint); c.knobs(style / 255.0, lit, seed) }
+/// A pointed roof with four sides.
+@no_alloc
+fn spire(mut c: Clay, x: f32, z: f32, w: f32, y: f32, h: f32) { c.hip(x, z, w, w, y, h, 0.02, 0.02) }
+/// A ring standing upright in the x-y plane.
+@no_alloc
+fn ring(mut c: Clay, y: f32, z: f32, r: f32, thick: f32, n: u32) {
+    for i in 0u32..n {
+        let a = i.to_f32() / n.to_f32() * TAU
+        let b = (i.to_f32() + 1.02) / n.to_f32() * TAU
+        c.bar(vec3(a.cos() * r, y + a.sin() * r, z), vec3(b.cos() * r, y + b.sin() * r, z), thick)
+    }
+}
+/// Notches along the top of a wall from a to b.
+@no_alloc
+fn teeth(mut c: Clay, x0: f32, z0: f32, x1: f32, z1: f32, y: f32, size: f32) {
+    let l = len2(x1 - x0, z1 - z0)
+    let n = max(fu(l / (size * 2.0)), 1u32)
+    for i in 0u32..n + 1u32 {
+        let t = i.to_f32() / n.to_f32()
+        c.block(lerpf(x0, x1, t), lerpf(z0, z1, t), size, size, y, y + size * 1.1)
+    }
+}
+
+// ================================================================ how many, where
+
+pub const MOST: u32 = 12u32
+/// Where landmark `k` of a city stands: x, z, heading, and the room it needs.
+@no_alloc
+pub fn spot_of(city: u32, k: u32) -> vec4 {
+    match city * 16u32 + k {
+        // Singapore: Sands, wheel, supertrees, lotus, theatre, lion, domes
+        0u32 => vec4(561.0, 306.0, 0.0, 34.0), 1u32 => vec4(235.0, 80.0, 0.0, 48.0), 2u32 => vec4(470.0, 742.0, 0.0, 60.0), 3u32 => vec4(372.0, 352.0, 0.0, 30.0),
+        4u32 => vec4(262.0, 520.0, 0.0, 44.0), 5u32 => vec4(262.0, 212.0, 0.0, 16.0), 6u32 => vec4(300.0, 742.0, 0.0, 58.0),
+        // London: clock tower and parliament, wheel, bridge, Shard, Gherkin, St Paul's, column
+        16u32 => vec4(322.0, 98.0, 0.0, 24.0), 17u32 => vec4(300.0, -372.0, 0.0, 62.0), 18u32 => vec4(640.0, -196.0, 0.0, 30.0), 19u32 => vec4(505.0, -470.0, 0.0, 46.0),
+        20u32 => vec4(-190.0, 800.0, 0.0, 34.0), 21u32 => vec4(95.0, 610.0, 0.0, 44.0), 22u32 => vec4(290.0, 330.0, 0.0, 26.0),
+        // Istanbul: Blue Mosque, Hagia Sophia, Galata, bridge, Maiden's Tower
+        32u32 => vec4(92.0, 640.0, 0.0, 62.0), 33u32 => vec4(88.0, 380.0, 0.0, 58.0), 34u32 => vec4(320.0, 716.0, 0.0, 18.0), 35u32 => vec4(1080.0, 520.0, 0.0, 10.0), 36u32 => vec4(880.0, 210.0, 0.0, 16.0),
+        // Monaco: casino, palace, harbour, hotel
+        48u32 => vec4(420.0, 610.0, 0.0, 62.0), 49u32 => vec4(-270.0, 92.0, 0.0, 90.0), 50u32 => vec4(420.0, -160.0, 0.0, 10.0), 51u32 => vec4(300.0, 700.0, 0.0, 34.0),
+        // Edinburgh: castle, Scott Monument, clock tower, St Giles, Calton Hill
+        64u32 => vec4(-245.0, 520.0, 0.0, 120.0), 65u32 => vec4(300.0, 722.0, 0.0, 26.0), 66u32 => vec4(540.0, 724.0, 0.0, 40.0), 67u32 => vec4(345.0, 294.0, 0.0, 40.0), 68u32 => vec4(930.0, 860.0, 0.0, 62.0),
+        _ => vec4(0.0, 0.0, 0.0, 0.0)
+    }
+}
+/// Keep the ground around all of them free.
+@no_alloc
+pub fn reserve(mut l: Land) {
+    for k in 0u32..MOST {
+        let q = spot_of(l.city, k)
+        if q.w > 0.0 { keep_out(mut l, q.x, q.y, q.w) }
+    }
+    match l.city {
+        0u32 => { for i in 0u32..5u32 { keep_out(mut l, 561.0, 222.0 + i.to_f32() * 42.0, 34.0) } }
+        1u32 => { for i in 0u32..8u32 { keep_out(mut l, 340.0 + i.to_f32() * 30.0, 95.0, 36.0) }; for i in 0u32..5u32 { keep_out(mut l, 95.0, 540.0 + i.to_f32() * 34.0, 40.0) }; keep_out(mut l, 640.0, -40.0, 20.0); keep_out(mut l, 640.0, -350.0, 24.0) }
+        3u32 => { for i in 0u32..4u32 { keep_out(mut l, 420.0, 400.0 + i.to_f32() * 60.0, 34.0 + i.to_f32() * 8.0) } }
+        4u32 => { for i in 0u32..5u32 { keep_out(mut l, -180.0 + i.to_f32() * 26.0, 520.0, 60.0) } }
+        _ => {}
+    }
+}
+@no_alloc
+fn up(mut y: Yard, x: f32, h: f32, z: f32, reach: f32, c: vec3, aim: vec3) { light(mut y, vec3(x, h, z), reach, c, aim, 0.35) }
+
+/// Sculpt landmark `k`; false when there are no more.
+@no_alloc
+pub fn landmark(t: Track, l: Land, mut s: Scene, mut c: Clay, mut y: Yard, k: u32) -> bool {
+    let q = spot_of(t.city, k)
+    if q.w <= 0.0 { return false }
+    let g = max(ground(l, q.x, q.y), 0.6)
+    part_open(mut s, c)
+    match t.city * 16u32 + k {
+        0u32 => { sands(mut s, mut c, mut y, q.x, g, 306.0) }
+        1u32 => { stand(mut c, q.x, g, q.y, 0.0, 0.74); wheel(mut c, vec3(0.25, 0.45, 1.0), 28u32, true); light(mut y, vec3(q.x, g + 50.0, q.y - 16.0), 85.0, vec3(300.0, 420.0, 1000.0), vec3(0.0, 0.0, 1.0), -1.4) }
+        2u32 => { supertrees(mut s, mut c, mut y, q.x, g, q.y) }
+        3u32 => { stand(mut c, q.x, 1.2, q.y, 0.3, 0.9); lotus(mut c); for i in 0u32..4u32 { let a = i.to_f32() * 1.5708; up(mut y, q.x + a.cos() * 34.0, 2.0, q.y + a.sin() * 34.0, 60.0, vec3(700.0, 520.0, 900.0), vec3(0.0 - a.cos(), 0.7, 0.0 - a.sin())) } }
+        4u32 => { theatre(mut c, q.x - 30.0, g, q.y, 0.35); part_close(mut s, c, K_WORLD, 9000.0, true); theatre(mut c, q.x + 34.0, g, q.y + 4.0, -0.25); for i in 0u32..3u32 { light(mut y, vec3(q.x - 60.0 + i.to_f32() * 60.0, g + 3.0, q.y - 34.0), 62.0, vec3(900.0, 640.0, 300.0), vec3(0.0, 0.6, 1.0), 0.2) } }
+        5u32 => { lion(mut c, q.x, 1.5, q.y); up(mut y, q.x - 12.0, 3.0, q.y + 14.0, 40.0, vec3(700.0, 700.0, 640.0), vec3(0.6, 0.6, -0.8)) }
+        6u32 => { domes(mut c, q.x, g, q.y); light(mut y, vec3(q.x, g + 14.0, q.y), 70.0, vec3(420.0, 900.0, 520.0), vec3(0.0, 1.0, 0.0), -1.4) }
+        16u32 => { parliament(mut s, mut c, q.x, g, q.y) }
+        17u32 => { stand(mut c, q.x, g, q.y, 0.0, 0.92); wheel(mut c, vec3(0.8, 0.8, 0.82), 32u32, false) }
+        18u32 => { tower_bridge(mut c, q.x, 0.0, q.y) }
+        19u32 => { stand(mut c, q.x, g, q.y, 0.4, 0.92); shard(mut c) }
+        20u32 => { stand(mut c, q.x, g, q.y, 0.0, 1.0); gherkin(mut c) }
+        21u32 => { stand(mut c, q.x, g, q.y, 0.0, 0.80); cathedral(mut c) }
+        22u32 => { stand(mut c, q.x, g, q.y, 0.0, 1.0); column(mut c) }
+        32u32 => { stand(mut c, q.x, g, q.y, 0.0, 1.05); mosque(mut c, vec3(0.52, 0.50, 0.47), vec3(0.22, 0.25, 0.30), 6u32); for i in 0u32..4u32 { up(mut y, q.x + (if i % 2u32 == 0u32 { -44.0 } else { 44.0 }), g + 2.0, q.y + (if i < 2u32 { -40.0 } else { 40.0 }), 75.0, vec3(850.0, 520.0, 240.0), vec3(if i % 2u32 == 0u32 { 0.7 } else { -0.7 }, 0.8, if i < 2u32 { 0.7 } else { -0.7 })) } }
+        33u32 => { stand(mut c, q.x, g, q.y, 0.35, 1.05); mosque(mut c, vec3(0.56, 0.33, 0.24), vec3(0.30, 0.31, 0.33), 4u32); up(mut y, q.x + 44.0, g + 2.0, q.y, 80.0, vec3(900.0, 480.0, 220.0), vec3(-0.8, 0.8, 0.0)) }
+        34u32 => { stand(mut c, q.x, g, q.y, 0.0, 1.12); galata(mut c); for i in 0u32..3u32 { let a = i.to_f32() * 2.0944; up(mut y, q.x + a.cos() * 14.0, g + 1.0, q.y + a.sin() * 14.0, 60.0, vec3(520.0, 330.0, 150.0), vec3(a.cos() * -0.35, 1.0, a.sin() * -0.35)) } }
+        35u32 => { hanging_bridge(mut c, q.x, q.y) }
+        36u32 => { maiden(mut c, q.x, q.y) }
+        48u32 => { casino(mut c, q.x, g, q.y - 10.0) }
+        49u32 => { palace(mut c, l, q.x, q.y) }
+        50u32 => { harbour(mut c, l) }
+        51u32 => { stand(mut c, q.x, g, q.y, 0.0, 1.0); hotel(mut c) }
+        64u32 => { castle(mut s, mut c, l, q.x, q.y) }
+        65u32 => { stand(mut c, q.x, g, q.y, 0.0, 0.95); monument(mut c) }
+        66u32 => { stand(mut c, q.x, g, q.y, 0.0, 0.95); balmoral(mut c) }
+        67u32 => { stand(mut c, q.x, g, q.y, 0.0, 0.95); kirk(mut c) }
+        68u32 => { calton(mut c, l, q.x, q.y) }
+        _ => {}
+    }
+    c.s = stand_id()
+    part_close(mut s, c, K_WORLD, 9000.0, true)
+    true
+}
+
+// ================================================================ Singapore
+
+/// Three leaning towers under a ship in the sky.
+@no_alloc
+fn sands(mut s: Scene, mut c: Clay, mut y: Yard, x: f32, g: f32, z: f32) {
+    let h = 128.0
+    for k in 0u32..3u32 {
+        let cz = z + (k.to_f32() - 1.0) * 68.0
+        stand(mut c, x, g, cz, 0.0, 1.0)
+        // The west slab stands, the east slab leans against it.
+        let splay = 17.0 - k.to_f32() * 3.0
+        for e in 0u32..2u32 {
+            let n = 14u32
+            let v0 = c.v
+            let hw = 21.0
+            windows(mut c, vec3(0.07, 0.10, 0.12), 6.0, 0.62, 0.2 + k.to_f32() * 0.21 + e.to_f32() * 0.1)
+            for j in 0u32..n {
+                let t0 = j.to_f32() / n.to_f32()
+                let t1 = (j + 1u32).to_f32() / n.to_f32()
+                let o0 = if e == 0u32 { -6.0 } else { 6.0 + splay * (1.0 - t0) * (1.0 - t0) }
+                let o1 = if e == 0u32 { -6.0 } else { 6.0 + splay * (1.0 - t1) * (1.0 - t1) }
+                let w = 4.6
+                let y0 = t0 * h
+                let y1 = t1 * h
+                c.quad_uv(vec3(o0 - w, y0, hw), vec3(o1 - w, y1, hw), vec3(o1 - w, y1, 0.0 - hw), vec3(o0 - w, y0, 0.0 - hw), 0.0, y0, hw * 2.0, y1)
+                c.quad_uv(vec3(o0 + w, y0, 0.0 - hw), vec3(o1 + w, y1, 0.0 - hw), vec3(o1 + w, y1, hw), vec3(o0 + w, y0, hw), 0.0, y0, hw * 2.0, y1)
+                c.paint(1.0, vec3(0.62, 0.60, 0.56))
+                c.knobs(0.5, 0.0, 0.0)
+                for q in 0u32..2u32 {
+                    let zz = if q == 0u32 { 0.0 - hw } else { hw }
+                    let sgn = if q == 0u32 { 1.0 } else { -1.0 }
+                    c.quad(vec3(o0 - w * sgn, y0, zz), vec3(o1 - w * sgn, y1, zz), vec3(o1 + w * sgn, y1, zz), vec3(o0 + w * sgn, y0, zz))
+                }
+                windows(mut c, vec3(0.07, 0.10, 0.12), 6.0, 0.62, 0.2 + k.to_f32() * 0.21 + e.to_f32() * 0.1)
+            }
+            c.ground_shade(v0, g, 14.0, 0.7)
+        }
+        windows(mut c, vec3(0.30, 0.30, 0.30), 6.0, 0.9, 0.7)
+        c.block(6.0, 0.0, 22.0, 38.0, 0.0, 14.0)
+        for q in 0u32..2u32 { light(mut y, vec3(x - 26.0, g + 3.0, cz - 12.0 + q.to_f32() * 24.0), 120.0, vec3(1700.0, 1500.0, 1250.0), vec3(0.45, 1.0, 0.0), 0.35) }
+        part_close(mut s, c, K_WORLD, 9000.0, true)
+    }
+    // The ship: 340 metres in life, long bow to the north.
+    stand(mut c, x, g + h, z, 0.0, 1.0)
+    plain(mut c, vec3(0.62, 0.60, 0.56), 0.35)
+    let hull = [
+        142.0, 0.0, 0.6, 7.6, 6.2, 7.0, 2.0, 2.0,
+        122.0, 0.0, 11.0, 7.8, 3.0, 6.4, 3.0, 2.2,
+        70.0, 0.0, 18.0, 7.8, 0.6, 6.0, 4.0, 2.2,
+        0.0, 0.0, 19.5, 7.8, 0.0, 6.0, 4.0, 2.2,
+        -70.0, 0.0, 18.0, 7.8, 0.6, 6.0, 4.0, 2.2,
+        -96.0, 0.0, 11.0, 7.8, 3.0, 6.2, 3.0, 2.2,
+        -104.0, 0.0, 0.8, 7.6, 6.0, 7.0, 2.0, 2.0,
+    ]
+    c.loft(hull, 7u32, 5u32, 26u32, vec4(0.0, 0.0, 0.0, 0.0))
+    glow(mut c, vec3(1.0, 0.80, 0.50), 0.10)
+    for i in 0u32..2u32 { let e = if i == 0u32 { -1.0 } else { 1.0 }; c.bar(vec3(17.0 * e, 7.2, -78.0), vec3(18.4 * e, 7.2, 0.0), 0.5); c.bar(vec3(18.4 * e, 7.2, 0.0), vec3(16.4 * e, 7.2, 86.0), 0.5) }
+    c.paint(0.0, vec3(0.05, 0.10, 0.03))
+    for i in 0u32..26u32 { let a = i.to_f32(); c.dome((a * 2.4).sin() * 12.0, -84.0 + a * 7.4, 3.0, 4.6, 7.8, 8u32) }
+    windows(mut c, vec3(0.2, 0.2, 0.2), 6.0, 1.0, 0.3)
+    c.block(3.0, -40.0, 12.0, 40.0, 7.8, 13.0)
+    c.block(-2.0, 40.0, 12.0, 26.0, 7.8, 12.0)
+    part_close(mut s, c, K_WORLD, 9000.0, true)
+    // The podium along the bay.
+    stand(mut c, x - 34.0, g, z, 0.0, 1.0)
+    windows(mut c, vec3(0.45, 0.44, 0.42), 7.0, 0.95, 0.5)
+    c.block(0.0, 0.0, 14.0, 206.0, 0.0, 9.0)
+    plain(mut c, vec3(0.6, 0.6, 0.6), 0.3)
+    let v0 = c.v
+    let i0 = c.i
+    for a in 0u32..15u32 { for q in 0u32..7u32 {
+        let f = q.to_f32() / 6.0
+        let zz = -105.0 + a.to_f32() * 15.0
+        c.vert(vec3(10.0 - 22.0 * f, 9.0 + 7.0 * (f * PI).sin() * (0.8 + 0.2 * (zz * 0.06).cos()), zz), vec3(0.0, 1.0, 0.0), f * 20.0, zz)
+    } }
+    c.weave(v0, 15u32, 7u32, true)
+    c.smooth(v0, i0)
+}
+
+/// An observation wheel in the x-y plane, 60 m in radius.
+@no_alloc
+fn wheel(mut c: Clay, tint: vec3, cars: u32, night: bool) {
+    let r = 60.0
+    let mid = 68.0
+    if night { glow(mut c, tint, 0.10) } else { plain(mut c, tint, 0.35) }
+    ring(mut c, mid, -2.2, r, 0.42, 72u32)
+    ring(mut c, mid, 2.2, r, 0.42, 72u32)
+    ring(mut c, mid, 0.0, r - 3.2, 0.34, 72u32)
+    if night { glow(mut c, mix3(tint, vec3(1.0, 1.0, 1.0), 0.4), 0.035) }
+    for i in 0u32..36u32 {
+        let a = i.to_f32() / 36.0 * TAU
+        let e = if i % 2u32 == 0u32 { -2.0 } else { 2.0 }
+        let p = vec3(a.cos() * (r - 2.0), mid + a.sin() * (r - 2.0), e * 0.6)
+        c.bar(vec3(0.0, mid, e * 1.6), p, 0.09)
+        let b = a + TAU / 72.0
+        c.bar(vec3(a.cos() * r, mid + a.sin() * r, -2.2), vec3(b.cos() * (r - 3.2), mid + b.sin() * (r - 3.2), 0.0), 0.12)
+        c.bar(vec3(a.cos() * r, mid + a.sin() * r, 2.2), vec3(b.cos() * (r - 3.2), mid + b.sin() * (r - 3.2), 0.0), 0.12)
+    }
+    plain(mut c, vec3(0.75, 0.76, 0.78), 0.3)
+    c.rod(vec3(0.0, mid, -9.0), vec3(0.0, mid, 9.0), 1.5, 14u32)
+    c.bar(vec3(-22.0, 0.0, -13.0), vec3(0.0, mid, -8.0), 0.85)
+    c.bar(vec3(22.0, 0.0, -13.0), vec3(0.0, mid, -8.0), 0.85)
+    c.bar(vec3(-22.0, 0.0, 13.0), vec3(0.0, mid, 8.0), 0.85)
+    c.bar(vec3(22.0, 0.0, 13.0), vec3(0.0, mid, 8.0), 0.85)
+    let was = c.fine
+    c.fine = 0.6
+    for i in 0u32..cars {
+        let a = i.to_f32() / cars.to_f32() * TAU + 0.05
+        if night { glow(mut c, vec3(0.7, 0.85, 1.0), 0.12) } else { plain(mut c, vec3(0.10, 0.14, 0.17), 0.08) }
+        c.egg(vec3(a.cos() * (r + 2.6), mid + a.sin() * (r + 2.6), 0.0), vec3(1.7, 1.7, 3.2), 0.0, TAU, 0.0 - HALF_PI, HALF_PI, 8u32)
+    }
+    c.fine = was
+    windows(mut c, vec3(0.5, 0.5, 0.5), 7.0, 0.9, 0.4)
+    c.block(0.0, 0.0, 52.0, 26.0, -2.0, 6.0)
+    plain(mut c, vec3(0.55, 0.56, 0.58), 0.4)
+    c.block(0.0, 0.0, 56.0, 30.0, 6.0, 6.8)
+}
+
+/// Steel trees with a crown of rods, lit from within.
+@no_alloc
+fn supertrees(mut s: Scene, mut c: Clay, mut y: Yard, x: f32, g: f32, z: f32) {
+    for i in 0u32..11u32 {
+        let a = i.to_f32() * 2.39996
+        let r = 13.0 * i.to_f32().sqrt()
+        let h = if i == 0u32 { 46.0 } else { 24.0 + 16.0 * hash2(i.to_i32(), 3, 9) }
+        let px = x + a.cos() * r
+        let pz = z + a.sin() * r
+        stand(mut c, px, g, pz, a, 1.0)
+        c.paint(0.0, vec3(0.06, 0.13, 0.05))
+        c.lathe([vec2(2.9, 0.0), vec2(2.0, h * 0.3), vec2(1.7, h * 0.7), vec2(2.4, h * 0.86)], 4u32, 14u32)
+        let hue = match i % 3u32 { 0u32 => vec3(0.75, 0.15, 1.0), 1u32 => vec3(1.0, 0.25, 0.55), _ => vec3(0.25, 0.45, 1.0) }
+        glow(mut c, hue, 0.12)
+        let n = 26u32
+        let top = h * 0.30 + 4.0
+        for j in 0u32..n {
+            let b = j.to_f32() / n.to_f32() * TAU
+            let d = vec3(b.cos(), 0.0, b.sin())
+            c.tube([d * 1.9 + vec3(0.0, h * 0.62, 0.0), d * 2.6 + vec3(0.0, h * 0.84, 0.0), d * (top * 0.55) + vec3(0.0, h * 0.96, 0.0), d * top + vec3(0.0, h, 0.0)], 4u32, 2u32, 0.12, 0.12, 5u32)
+            let e = (j + 1u32).to_f32() / n.to_f32() * TAU
+            let f = vec3(e.cos(), 0.0, e.sin())
+            c.bar(d * (top * 0.72) + vec3(0.0, h * 0.983, 0.0), f * (top * 0.72) + vec3(0.0, h * 0.983, 0.0), 0.08)
+            if j % 2u32 == 0u32 { c.bar(d * 2.25 + vec3(0.0, 1.0, 0.0), d * 1.75 + vec3(0.0, h * 0.62, 0.0), 0.07) }
+        }
+        light(mut y, vec3(px, g + h * 0.72, pz), h * 1.1, hue * 1100.0, vec3(0.0, -1.0, 0.0), -1.4)
+        part_close(mut s, c, K_WORLD, 6000.0, true)
+    }
+    // The walkway between two of them.
+    c.s = stand_id()
+    metal(mut c, vec3(0.6, 0.45, 0.2), 0.4)
+    for i in 0u32..12u32 {
+        let a = i.to_f32() / 12.0 * 2.4 - 0.4
+        let b = (i + 1u32).to_f32() / 12.0 * 2.4 - 0.4
+        c.bar(vec3(x + a.cos() * 26.0, g + 21.0, z + a.sin() * 26.0), vec3(x + b.cos() * 26.0, g + 21.0, z + b.sin() * 26.0), 0.55)
+    }
+}
+/// A ten-petalled hall in the water.
+@no_alloc
+fn lotus(mut c: Clay) {
+    plain(mut c, vec3(0.30, 0.31, 0.32), 0.4)
+    c.cyl(0.0, 0.0, 30.0, 30.0, -4.0, 0.4, 40u32)
+    let keep = c.s
+    for i in 0u32..10u32 {
+        let a = i.to_f32() * 0.62832
+        let h = 24.0 + 17.0 * (0.5 + 0.5 * (a - 1.0).cos())
+        c.s = onto(keep, vec3(0.0, 0.0, 0.0), a)
+        plain(mut c, vec3(0.80, 0.80, 0.80), 0.35)
+        let k = [
+            31.0 * h / 41.0, 0.0, 5.6, h + 0.6, h - 0.6, h, 2.0, 2.0,
+            25.0 * h / 41.0, 0.0, 6.6, h - 1.0, h * 0.62, h * 0.86, 2.4, 2.0,
+            15.0 * h / 41.0, 0.0, 5.0, h * 0.62, h * 0.24, h * 0.45, 2.4, 2.0,
+            4.0, 0.0, 3.2, h * 0.32, 2.2, h * 0.18, 2.0, 2.0,
+            0.5, 0.0, 2.0, h * 0.22, 2.4, h * 0.12, 2.0, 2.0,
+        ]
+        c.loft(k, 5u32, 4u32, 16u32, vec4(0.0, 0.0, 0.0, 0.0))
+    }
+    c.s = keep
+}
+/// A theatre shell covered in spikes.
+@no_alloc
+fn theatre(mut c: Clay, x: f32, g: f32, z: f32, yaw: f32) {
+    stand(mut c, x, g, z, yaw, 1.0)
+    windows(mut c, vec3(0.45, 0.42, 0.36), 7.0, 0.95, 0.4)
+    c.cyl(0.0, 0.0, 27.0, 27.0, -1.0, 5.0, 36u32)
+    c.paint(1.0, vec3(0.95, 0.62, 0.25))
+    c.knobs(0.2, 0.0, 0.05)
+    let r = vec3(24.0, 19.0, 30.0)
+    let at = vec3(0.0, 3.0, 0.0)
+    c.egg(at, r, 0.0, TAU, 0.0, HALF_PI, 20u32)
+    metal(mut c, vec3(0.62, 0.60, 0.56), 0.35)
+    for j in 0u32..13u32 {
+        let b = j.to_f32() / 13.0 * 1.45
+        let n = max(fu(44.0 * b.cos()), 5u32)
+        for i in 0u32..n {
+            let a = (i.to_f32() + 0.5 * (j % 2u32).to_f32()) / n.to_f32() * TAU
+            let da = 0.92 * TAU / n.to_f32() * 0.5
+            let p = vec3(at.x + a.sin() * b.cos() * r.x * 1.02, at.y + b.sin() * r.y * 1.02, at.z + a.cos() * b.cos() * r.z * 1.02)
+            let l = vec3(at.x + (a - da).sin() * b.cos() * r.x * 1.01, p.y, at.z + (a - da).cos() * b.cos() * r.z * 1.01)
+            let q = vec3(at.x + (a + da).sin() * b.cos() * r.x * 1.01, p.y, at.z + (a + da).cos() * b.cos() * r.z * 1.01)
+            let e = b + 0.115
+            let up = vec3(at.x + a.sin() * e.cos() * r.x * 1.09, at.y + e.sin() * r.y * 1.12, at.z + a.cos() * e.cos() * r.z * 1.09)
+            c.face3(l, up, q)
+            c.face3(q, up, l)
+        }
+    }
+}
+/// Half lion, half fish, spouting water into the bay (north).
+@no_alloc
+fn lion(mut c: Clay, x: f32, g: f32, z: f32) {
+    stand(mut c, x, g, z, 0.0, 1.25)
+    stone(mut c, vec3(0.45, 0.44, 0.42), 0.2)
+    c.cyl(0.0, 0.0, 9.0, 9.0, -6.0, 0.6, 26u32)
+    plain(mut c, vec3(0.74, 0.74, 0.72), 0.55)
+    // Waves, a scaly body, a mane, a face.
+    for i in 0u32..9u32 { let a = i.to_f32() * 0.69813; c.egg(vec3(a.cos() * 2.0, 0.9, a.sin() * 2.0), vec3(1.0, 1.3, 1.0), 0.0, TAU, 0.0 - HALF_PI, HALF_PI, 8u32) }
+    c.tube([vec3(0.0, 0.6, -0.6), vec3(0.0, 3.0, -0.5), vec3(0.0, 5.4, 0.1), vec3(0.0, 7.0, 0.5)], 4u32, 4u32, 1.45, 1.25, 14u32)
+    c.tube([vec3(0.0, 1.4, -0.9), vec3(0.4, 2.4, -2.6), vec3(0.0, 4.2, -3.0), vec3(-0.3, 5.0, -2.2)], 4u32, 4u32, 0.5, 0.35, 8u32)
+    c.egg(vec3(0.0, 7.6, 0.2), vec3(1.95, 2.1, 1.6), 0.0, TAU, 0.0 - HALF_PI, HALF_PI, 14u32)
+    c.egg(vec3(0.0, 7.7, 1.2), vec3(1.15, 1.25, 1.2), 0.0, TAU, 0.0 - HALF_PI, HALF_PI, 12u32)
+    c.egg(vec3(0.0, 7.2, 2.2), vec3(0.62, 0.55, 0.62), 0.0, TAU, 0.0 - HALF_PI, HALF_PI, 10u32)
+    for e in 0u32..2u32 { let q = if e == 0u32 { -1.0 } else { 1.0 }; c.egg(vec3(1.1 * q, 9.3, 0.4), vec3(0.4, 0.55, 0.25), 0.0, TAU, 0.0 - HALF_PI, HALF_PI, 8u32) }
+    glow(mut c, vec3(0.70, 0.85, 1.0), 0.04)
+    c.tube([vec3(0.0, 6.9, 2.7), vec3(0.0, 7.6, 7.0), vec3(0.0, 6.2, 11.5), vec3(0.0, 2.6, 15.0), vec3(0.0, -2.0, 17.0)], 5u32, 5u32, 0.35, 0.35, 8u32)
+}
+/// Two glasshouses like shells.
+@no_alloc
+fn domes(mut c: Clay, x: f32, g: f32, z: f32) {
+    for k in 0u32..2u32 {
+        let w = if k == 0u32 { 46.0 } else { 32.0 }
+        let h = if k == 0u32 { 30.0 } else { 40.0 }
+        stand(mut c, x - 24.0 + k.to_f32() * 66.0, g, z + 6.0 - k.to_f32() * 10.0, 0.3 - k.to_f32() * 0.5, 1.0)
+        windows(mut c, vec3(0.07, 0.13, 0.11), 6.0, 0.7, 0.3)
+        c.egg(vec3(0.0, 0.0, 0.0), vec3(w * 0.62, h, w * 0.46), 0.0, TAU, 0.0, HALF_PI, 24u32)
+        plain(mut c, vec3(0.80, 0.80, 0.80), 0.3)
+        for i in 0u32..11u32 {
+            let q = (i.to_f32() - 5.0) / 5.6
+            let r = (1.0 - q * q).sqrt()
+            let zz = q * w * 0.46
+            let mut j = 0u32
+            while j < 14u32 {
+                let a = PI * j.to_f32() / 14.0
+                let b = PI * (j + 1u32).to_f32() / 14.0
+                c.bar(vec3(a.cos() * w * 0.65 * r, a.sin() * (h + 1.0) * r, zz), vec3(b.cos() * w * 0.65 * r, b.sin() * (h + 1.0) * r, zz), 0.28)
+                j += 1u32
+            }
+        }
+    }
+}
+
+// ================================================================ London
+
+/// The clock tower and the palace behind it, along the river.
+@no_alloc
+fn parliament(mut s: Scene, mut c: Clay, x: f32, g: f32, z: f32) {
+    let sand = vec3(0.50, 0.40, 0.25)
+    let dark = vec3(0.12, 0.125, 0.13)
+    let gold = vec3(0.85, 0.58, 0.18)
+    stand(mut c, x, g, z, 0.0, 1.0)
+    stone(mut c, sand, 0.35)
+    c.block(0.0, 0.0, 12.0, 12.0, -1.0, 52.0)
+    // Ribs, with narrow windows between them.
+    for e in 0u32..4u32 {
+        let keep = c.s
+        c.s = onto(keep, vec3(0.0, 0.0, 0.0), e.to_f32() * HALF_PI)
+        for i in 0u32..7u32 { let q = (i.to_f32() - 3.0) * 1.85; stone(mut c, sand * 1.08, 0.2); c.slab(vec3(q - 0.28, 0.0, -6.5), vec3(q + 0.28, 52.0, -6.0), false) }
+        for j in 0u32..6u32 { c.slab(vec3(-6.4, 7.0 + j.to_f32() * 8.4, -6.6), vec3(6.4, 7.7 + j.to_f32() * 8.4, -6.0), false) }
+        c.paint(1.0, vec3(0.03, 0.035, 0.04))
+        c.knobs(0.2, 0.0, 0.0)
+        for i in 0u32..6u32 { for j in 0u32..6u32 { let q = (i.to_f32() - 2.5) * 1.85; c.arch(q, 1.2 + j.to_f32() * 8.4, -6.04, 0.62, 5.2, 0.5) } }
+        // The clock: a pale face, minute marks, hands at three past ten.
+        stone(mut c, sand, 0.15)
+        c.slab(vec3(-7.0, 52.0, -7.0), vec3(7.0, 53.2, 7.0), true)
+        c.slab(vec3(-6.7, 53.2, -6.7), vec3(6.7, 63.6, 6.7), false)
+        metal(mut c, gold, 0.3)
+        for i in 0u32..48u32 {
+            let a = i.to_f32() / 48.0 * TAU
+            let b = (i + 1u32).to_f32() / 48.0 * TAU
+            c.bar(vec3(a.cos() * 4.3, 58.4 + a.sin() * 4.3, -6.85), vec3(b.cos() * 4.3, 58.4 + b.sin() * 4.3, -6.85), 0.22)
+        }
+        glow(mut c, vec3(1.0, 0.94, 0.78), 0.055)
+        let v0 = c.vert(vec3(0.0, 58.4, -6.80), vec3(0.0, 0.0, -1.0), 0.0, 0.0)
+        for i in 0u32..33u32 { let a = PI - i.to_f32() / 32.0 * TAU; c.vert(vec3(a.cos() * 4.15, 58.4 + a.sin() * 4.15, -6.80), vec3(0.0, 0.0, -1.0), 0.0, 0.0) }
+        for i in 0u32..32u32 { c.tri(v0, v0 + 1u32 + i, v0 + 2u32 + i) }
+        plain(mut c, vec3(0.012, 0.012, 0.016), 0.4)
+        for i in 0u32..12u32 { let a = i.to_f32() / 12.0 * TAU; c.bar(vec3(a.cos() * 3.2, 58.4 + a.sin() * 3.2, -6.88), vec3(a.cos() * 3.85, 58.4 + a.sin() * 3.85, -6.88), 0.10) }
+        c.bar(vec3(0.0, 58.4, -6.92), vec3(0.95, 61.7, -6.92), 0.12)
+        c.bar(vec3(0.0, 58.4, -6.94), vec3(-1.95, 59.5, -6.94), 0.17)
+        c.s = keep
+    }
+    stone(mut c, sand, 0.1)
+    c.slab(vec3(-7.3, 63.6, -7.3), vec3(7.3, 64.8, 7.3), true)
+    for i in 0u32..4u32 { let a = if i % 2u32 == 0u32 { -6.6 } else { 6.6 }; let b = if i < 2u32 { -6.6 } else { 6.6 }; stone(mut c, sand, 0.1); c.block(a, b, 1.2, 1.2, 64.8, 68.0); metal(mut c, gold, 0.3); spire(mut c, a, b, 1.3, 68.0, 3.4) }
+    c.paint(5.0, dark)
+    c.hip(0.0, 0.0, 12.6, 12.6, 64.8, 9.0, 7.4, 7.4)
+    metal(mut c, gold, 0.35)
+    c.block(0.0, 0.0, 7.8, 7.8, 73.8, 74.5)
+    glow(mut c, vec3(1.0, 0.85, 0.5), 0.03)
+    c.block(0.0, 0.0, 5.6, 5.6, 74.5, 79.0)
+    stone(mut c, sand, 0.1)
+    for i in 0u32..12u32 { let a = i.to_f32() / 12.0 * TAU; c.block(a.cos() * 3.7, a.sin() * 3.7, 0.5, 0.5, 74.5, 79.0) }
+    metal(mut c, gold, 0.35)
+    c.block(0.0, 0.0, 8.2, 8.2, 79.0, 79.8)
+    c.paint(5.0, dark)
+    spire(mut c, 0.0, 0.0, 7.6, 79.8, 15.0)
+    metal(mut c, gold, 0.2)
+    c.rod(vec3(0.0, 94.0, 0.0), vec3(0.0, 98.0, 0.0), 0.16, 6u32)
+    c.egg(vec3(0.0, 95.4, 0.0), vec3(0.6, 0.6, 0.6), 0.0, TAU, 0.0 - HALF_PI, HALF_PI, 8u32)
+    part_close(mut s, c, K_WORLD, 9000.0, true)
+    // The long front: bays between turrets.
+    stand(mut c, x + 22.0, g, z + 4.0, 0.0, 1.0)
+    let long = 196.0
+    c.paint(2.0, sand)
+    c.knobs(3.0 / 255.0, 0.35, 0.37)
+    c.slab(vec3(0.0, -1.0, -17.0), vec3(long, 21.0, 17.0), false)
+    c.paint(5.0, dark)
+    c.gable(long * 0.5, 0.0, long, 34.0, 21.0, 9.5, 0.0, true)
+    let n = 19u32
+    for i in 0u32..n + 1u32 {
+        let q = long * i.to_f32() / n.to_f32()
+        for e in 0u32..2u32 {
+            let zz = if e == 0u32 { -17.4 } else { 17.4 }
+            stone(mut c, sand * 1.08, 0.3)
+            let big = i % 6u32 == 0u32
+            let w = if big { 3.4 } else { 1.3 }
+            let top = if big { 31.0 } else { 23.5 }
+            c.block(q, zz, w, w, -1.0, top)
+            if big { c.paint(5.0, dark) }
+            spire(mut c, q, zz, w * 1.15, top, w * 2.7)
+        }
+    }
+    stone(mut c, sand, 0.2)
+    c.slab(vec3(-0.5, 20.4, -17.6), vec3(long + 0.5, 21.4, 17.6), true)
+    part_close(mut s, c, K_WORLD, 9000.0, true)
+    // The great square tower at the far end, and the middle lantern.
+    stone(mut c, sand, 0.3)
+    c.block(long + 2.0, 0.0, 21.0, 21.0, -1.0, 76.0)
+    for i in 0u32..4u32 {
+        let a = long + 2.0 + (if i % 2u32 == 0u32 { -10.0 } else { 10.0 })
+        let b = if i < 2u32 { -10.0 } else { 10.0 }
+        stone(mut c, sand * 1.06, 0.2)
+        c.cyl(a, b, 2.8, 2.8, -1.0, 82.0, 8u32)
+        c.paint(5.0, dark)
+        c.cyl(a, b, 3.1, 0.05, 82.0, 93.0, 8u32)
+    }
+    for e in 0u32..4u32 {
+        let keep = c.s
+        c.s = onto(keep, vec3(long + 2.0, 0.0, 0.0), e.to_f32() * HALF_PI)
+        plain(mut c, vec3(0.03, 0.035, 0.04), 0.2)
+        for i in 0u32..3u32 { for j in 0u32..4u32 { c.arch((i.to_f32() - 1.0) * 4.6, 12.0 + j.to_f32() * 15.5, -10.55, 2.7, 11.5, 0.6) } }
+        c.s = keep
+    }
+    c.rod(vec3(long + 2.0, 76.0, 0.0), vec3(long + 2.0, 104.0, 0.0), 0.2, 6u32)
+    stone(mut c, sand, 0.2)
+    c.cyl(long * 0.52, 0.0, 7.0, 6.4, 18.0, 46.0, 8u32)
+    c.paint(5.0, dark)
+    c.cyl(long * 0.52, 0.0, 6.6, 0.1, 46.0, 74.0, 8u32)
+}
+
+/// Two stone towers in the river, walkways above, blue chains.
+@no_alloc
+fn tower_bridge(mut c: Clay, x: f32, g: f32, z: f32) {
+    stand(mut c, x, g, z, 0.0, 1.0)
+    let sand = vec3(0.46, 0.42, 0.35)
+    let blue = vec3(0.10, 0.30, 0.44)
+    let deck = 9.5
+    for e in 0u32..2u32 {
+        let q = if e == 0u32 { -36.0 } else { 36.0 }
+        stone(mut c, sand * 0.8, 0.6)
+        c.prism([vec2(-14.0, q - 9.0), vec2(-14.0, q + 9.0), vec2(0.0, q + 13.0), vec2(14.0, q + 9.0), vec2(14.0, q - 9.0), vec2(0.0, q - 13.0)], 6u32, -6.0, 7.5, true)
+        stone(mut c, sand, 0.3)
+        // Legs either side of the road, joined above it.
+        c.block(-7.6, q, 5.6, 15.0, 7.5, 22.0)
+        c.block(7.6, q, 5.6, 15.0, 7.5, 22.0)
+        c.block(0.0, q, 20.8, 15.0, 20.0, 50.0)
+        plain(mut c, vec3(0.03, 0.035, 0.045), 0.15)
+        for f in 0u32..2u32 {
+            let keep = c.s
+            c.s = onto(keep, vec3(0.0, 0.0, q), f.to_f32() * PI)
+            for i in 0u32..3u32 { for j in 0u32..2u32 { c.arch((i.to_f32() - 1.0) * 5.2, 26.0 + j.to_f32() * 11.0, -7.55, 2.6, 7.6, 0.6) } }
+            c.s = onto(keep, vec3(0.0, 0.0, q), HALF_PI + f.to_f32() * PI)
+            for i in 0u32..2u32 { for j in 0u32..3u32 { c.arch((i.to_f32() - 0.5) * 6.0, 13.0 + j.to_f32() * 12.0, -10.45, 2.4, 7.6, 0.6) } }
+            c.s = keep
+        }
+        stone(mut c, sand * 1.1, 0.2)
+        c.slab(vec3(-11.0, 23.0, q - 8.1), vec3(11.0, 23.8, q + 8.1), true)
+        c.slab(vec3(-11.0, 49.0, q - 8.1), vec3(11.0, 50.6, q + 8.1), true)
+        for i in 0u32..4u32 {
+            let a = if i % 2u32 == 0u32 { -10.0 } else { 10.0 }
+            let b = q + (if i < 2u32 { -7.0 } else { 7.0 })
+            stone(mut c, sand * 1.05, 0.3)
+            c.cyl(a, b, 1.9, 1.9, 7.5, 54.0, 8u32)
+            c.paint(5.0, vec3(0.16, 0.17, 0.19))
+            c.cyl(a, b, 2.2, 0.05, 54.0, 63.0, 8u32)
+        }
+        c.paint(5.0, vec3(0.16, 0.17, 0.19))
+        c.hip(0.0, q, 17.0, 11.5, 50.6, 11.0, 5.0, 0.6)
+        // Shore towers and the chains down to them.
+        let far = q * 3.45
+        stone(mut c, sand, 0.4)
+        c.block(-9.0, far, 5.0, 9.0, -4.0, 24.0)
+        c.block(9.0, far, 5.0, 9.0, -4.0, 24.0)
+        c.block(0.0, far, 23.0, 7.0, 17.0, 25.0)
+        c.paint(5.0, vec3(0.16, 0.17, 0.19))
+        c.hip(0.0, far, 23.0, 8.0, 25.0, 6.0, 9.0, 0.6)
+        c.paint(1.0, blue)
+        c.knobs(0.4, 0.0, 0.0)
+        for f in 0u32..2u32 {
+            let xx = if f == 0u32 { -8.6 } else { 8.6 }
+            let a = q + (if e == 0u32 { -7.0 } else { 7.0 })
+            for i in 0u32..14u32 {
+                let t0 = i.to_f32() / 14.0
+                let t1 = (i + 1u32).to_f32() / 14.0
+                let y0 = 43.0 - 88.0 * t0 + 69.0 * t0 * t0
+                let y1 = 43.0 - 88.0 * t1 + 69.0 * t1 * t1
+                let z0 = lerpf(a, far, t0)
+                let z1 = lerpf(a, far, t1)
+                let lift = 5.0 * (t0 * PI).sin()
+                let lift1 = 5.0 * (t1 * PI).sin()
+                c.bar(vec3(xx, y0, z0), vec3(xx, y1, z1), 0.35)
+                c.bar(vec3(xx, y0 + lift, z0), vec3(xx, y1 + lift1, z1), 0.35)
+                c.bar(vec3(xx, y0, z0), vec3(xx, y1 + lift1, z1), 0.16)
+                if y1 > deck + 1.0 { c.bar(vec3(xx, deck, z1), vec3(xx, y1, z1), 0.14) }
+            }
+        }
+        plain(mut c, vec3(0.16, 0.17, 0.18), 0.7)
+        c.slab(vec3(-9.5, deck - 1.2, min(q, far) - 6.0), vec3(9.5, deck, max(q, far) + 6.0), true)
+        c.slab(vec3(-9.0, deck - 2.0, if e == 0u32 { -36.0 } else { 0.2 }), vec3(9.0, deck, if e == 0u32 { -0.2 } else { 36.0 }), true)
+        c.paint(1.0, blue)
+        c.knobs(0.4, 0.0, 0.0)
+        for f in 0u32..2u32 { let xx = if f == 0u32 { -9.3 } else { 9.3 }; c.slab(vec3(xx - 0.15, deck, min(q, far) - 6.0), vec3(xx + 0.15, deck + 1.5, max(q, far) + 6.0), false); c.slab(vec3(xx - 0.15, deck, if e == 0u32 { -36.0 } else { 0.2 }), vec3(xx + 0.15, deck + 1.5, if e == 0u32 { -0.2 } else { 36.0 }), false) }
+    }
+    // The walkways.
+    for f in 0u32..2u32 {
+        let xx = if f == 0u32 { -6.6 } else { 6.6 }
+        c.paint(1.0, vec3(0.62, 0.68, 0.70))
+        c.knobs(0.4, 0.0, 0.0)
+        c.slab(vec3(xx - 1.6, 42.0, -29.0), vec3(xx + 1.6, 42.7, 29.0), true)
+        c.slab(vec3(xx - 1.6, 46.0, -29.0), vec3(xx + 1.6, 46.6, 29.0), true)
+        c.paint(1.0, blue)
+        c.knobs(0.4, 0.0, 0.0)
+        for i in 0u32..14u32 { let a = -29.0 + i.to_f32() * 4.143; let b = a + 4.143; for h in 0u32..2u32 { let o = xx + (if h == 0u32 { -1.6 } else { 1.6 }); c.bar(vec3(o, 42.6, a), vec3(o, 46.0, b), 0.12); c.bar(vec3(o, 46.0, a), vec3(o, 42.6, b), 0.12) } }
+    }
+}
+/// A splinter of glass, 300 metres high.
+@no_alloc
+fn shard(mut c: Clay) {
+    let h = 300.0
+    windows(mut c, vec3(0.13, 0.17, 0.20), 6.0, 0.12, 0.61)
+    let n = 8u32
+    for i in 0u32..n {
+        let a = i.to_f32() / n.to_f32() * TAU + 0.2
+        let b = (i + 1u32).to_f32() / n.to_f32() * TAU + 0.2
+        let r0 = 33.0
+        let cut = 0.86 + 0.13 * hash2(i.to_i32(), 4, 2)
+        let m = 10u32
+        // Each face leans in on its own and ends at its own height.
+        for j in 0u32..m {
+            let t0 = j.to_f32() / m.to_f32() * cut
+            let t1 = (j + 1u32).to_f32() / m.to_f32() * cut
+            let q0 = r0 * (1.0 - t0 * 0.965)
+            let q1 = r0 * (1.0 - t1 * 0.965)
+            let wide = 1.02
+            let ma = (a + b) * 0.5
+            let ha = (b - a) * 0.5 * wide
+            c.quad_uv(vec3((ma + ha).sin() * q0, t0 * h, (ma + ha).cos() * q0), vec3((ma + ha).sin() * q1, t1 * h, (ma + ha).cos() * q1), vec3((ma - ha).sin() * q1, t1 * h, (ma - ha).cos() * q1), vec3((ma - ha).sin() * q0, t0 * h, (ma - ha).cos() * q0), 0.0, t0 * h, q0 * 0.78, t1 * h)
+        }
+    }
+    metal(mut c, vec3(0.5, 0.52, 0.55), 0.4)
+    c.cyl(0.0, 0.0, 7.0, 1.0, 230.0, 284.0, 8u32)
+}
+/// Forty floors shaped like a pickle.
+@no_alloc
+fn gherkin(mut c: Clay) {
+    let n = 22u32
+    let sides = 36u32
+    for j in 0u32..n {
+        let t0 = j.to_f32() / n.to_f32()
+        let t1 = (j + 1u32).to_f32() / n.to_f32()
+        let r0 = fat(t0)
+        let r1 = fat(t1)
+        for i in 0u32..sides {
+            let a = (i.to_f32() + j.to_f32() * 0.5) / sides.to_f32() * TAU
+            let b = a + TAU / sides.to_f32()
+            // Dark bands wind up between the clear ones.
+            let dark = (i + n - j / 2u32) % 6u32 < 2u32
+            windows(mut c, if dark { vec3(0.018, 0.022, 0.028) } else { vec3(0.12, 0.17, 0.18) }, 6.0, 0.14, 0.5)
+            let o = 0.5 * TAU / sides.to_f32()
+            c.quad_uv(vec3(b.sin() * r0, t0 * 180.0, b.cos() * r0), vec3((b + o).sin() * r1, t1 * 180.0, (b + o).cos() * r1), vec3((a + o).sin() * r1, t1 * 180.0, (a + o).cos() * r1), vec3(a.sin() * r0, t0 * 180.0, a.cos() * r0), i.to_f32() * 4.5, t0 * 180.0, i.to_f32() * 4.5 + 4.5, t1 * 180.0)
+        }
+    }
+}
+@no_alloc
+fn fat(t: f32) -> f32 { 28.5 * (0.86 + 0.14 * (t * 1.9 * HALF_PI).sin()) * (1.0 - (t - 0.42).abs().pow(3.0) * (if t > 0.42 { 5.0 } else { 0.3 })).sqrt() }
+
+/// St Paul's: nave and transepts, a drum of columns, a lead dome.
+@no_alloc
+fn cathedral(mut c: Clay) {
+    let pale = vec3(0.58, 0.56, 0.51)
+    let lead = vec3(0.27, 0.30, 0.33)
+    stone(mut c, pale, 0.45)
+    c.slab(vec3(-18.0, -2.0, -78.0), vec3(18.0, 26.0, 74.0), false)
+    c.slab(vec3(-38.0, -2.0, -17.0), vec3(38.0, 26.0, 17.0), false)
+    // Two storeys of pilasters with windows between.
+    for e in 0u32..2u32 {
+        let sg = if e == 0u32 { -1.0 } else { 1.0 }
+        for i in 0u32..20u32 {
+            let q = -76.0 + i.to_f32() * 7.9
+            if q.abs() < 19.0 { continue }
+            stone(mut c, pale * 1.08, 0.2)
+            c.block(18.4 * sg, q, 1.3, 1.5, -2.0, 26.0)
+            plain(mut c, vec3(0.03, 0.035, 0.04), 0.2)
+            let keep = c.s
+            c.s = onto(keep, vec3(18.1 * sg, 0.0, q + 3.95), if e == 0u32 { HALF_PI } else { 0.0 - HALF_PI })
+            c.arch(0.0, 3.0, 0.0, 2.7, 7.0, 0.0)
+            c.arch(0.0, 15.0, 0.0, 2.7, 7.0, 0.0)
+            c.s = keep
+        }
+    }
+    stone(mut c, pale * 1.05, 0.2)
+    c.slab(vec3(-19.0, 12.4, -78.8), vec3(19.0, 13.4, 74.8), true)
+    c.slab(vec3(-19.2, 25.4, -79.0), vec3(19.2, 27.2, 75.0), true)
+    c.slab(vec3(-39.0, 25.4, -18.0), vec3(39.0, 27.2, 18.0), true)
+    c.paint(5.0, lead)
+    c.gable(0.0, -2.0, 22.0, 150.0, 27.0, 5.0, 0.0, false)
+    c.gable(0.0, 0.0, 74.0, 22.0, 27.0, 5.0, 0.0, true)
+    // The west front: columns in pairs, a pediment, two towers.
+    for i in 0u32..6u32 { let q = -11.5 + i.to_f32() * 4.6; stone(mut c, pale * 1.1, 0.1); c.cyl(q, -82.0, 1.0, 0.9, 1.0, 13.0, 12u32); c.cyl(q, -82.0, 0.9, 0.8, 14.5, 25.0, 12u32) }
+    c.slab(vec3(-15.0, 13.0, -84.0), vec3(15.0, 14.5, -78.0), true)
+    c.slab(vec3(-15.0, 25.0, -84.0), vec3(15.0, 27.0, -78.0), true)
+    c.gable(0.0, -80.0, 30.0, 8.0, 27.0, 7.0, 0.3, false)
+    for e in 0u32..2u32 {
+        let q = if e == 0u32 { -21.0 } else { 21.0 }
+        stone(mut c, pale, 0.3)
+        c.block(q, -76.0, 13.0, 13.0, -2.0, 38.0)
+        c.cyl(q, -76.0, 5.0, 5.0, 38.0, 50.0, 12u32)
+        for i in 0u32..8u32 { let a = i.to_f32() * 0.7854; c.cyl(q + a.cos() * 5.8, -76.0 + a.sin() * 5.8, 0.6, 0.55, 38.0, 49.0, 8u32) }
+        c.cyl(q, -76.0, 6.4, 6.4, 49.0, 50.2, 16u32)
+        c.paint(1.0, lead)
+        c.knobs(0.5, 0.4, 0.0)
+        c.lathe_at(q, -76.0, 4.6, 50.2, 11.0)
+    }
+    // Drum, colonnade, dome, lantern, cross.
+    stone(mut c, pale, 0.2)
+    c.cyl(0.0, 0.0, 19.0, 18.0, 26.0, 38.0, 40u32)
+    c.cyl(0.0, 0.0, 14.8, 14.8, 38.0, 60.0, 40u32)
+    for i in 0u32..32u32 { let a = i.to_f32() / 32.0 * TAU; stone(mut c, pale * 1.1, 0.1); c.cyl(a.cos() * 17.0, a.sin() * 17.0, 0.75, 0.68, 38.0, 50.0, 10u32) }
+    c.cyl(0.0, 0.0, 18.4, 18.4, 50.0, 52.0, 40u32)
+    for i in 0u32..32u32 { let a = i.to_f32() / 32.0 * TAU; plain(mut c, vec3(0.03, 0.035, 0.04), 0.2); let keep = c.s; c.s = onto(keep, vec3(a.sin() * -14.9, 0.0, a.cos() * -14.9), a); c.arch(0.0, 53.5, 0.0, 1.4, 4.6, 0.0); c.s = keep }
+    c.paint(1.0, lead)
+    c.knobs(0.45, 0.35, 0.0)
+    c.dome(0.0, 0.0, 15.6, 22.0, 60.0, 48u32)
+    for i in 0u32..32u32 {
+        let a = i.to_f32() / 32.0 * TAU
+        for j in 0u32..7u32 {
+            let t0 = j.to_f32() / 7.6 * HALF_PI
+            let t1 = (j + 1u32).to_f32() / 7.6 * HALF_PI
+            c.bar(vec3(a.cos() * 15.7 * t0.cos(), 60.0 + 22.1 * t0.sin(), a.sin() * 15.7 * t0.cos()), vec3(a.cos() * 15.7 * t1.cos(), 60.0 + 22.1 * t1.sin(), a.sin() * 15.7 * t1.cos()), 0.16)
+        }
+    }
+    stone(mut c, pale * 1.1, 0.1)
+    c.cyl(0.0, 0.0, 4.0, 4.0, 81.0, 83.0, 16u32)
+    c.cyl(0.0, 0.0, 2.6, 2.6, 83.0, 94.0, 12u32)
+    c.paint(1.0, lead)
+    c.knobs(0.45, 0.35, 0.0)
+    c.dome(0.0, 0.0, 2.8, 4.0, 94.0, 14u32)
+    metal(mut c, vec3(0.9, 0.62, 0.2), 0.25)
+    c.egg(vec3(0.0, 99.2, 0.0), vec3(1.2, 1.2, 1.2), 0.0, TAU, 0.0 - HALF_PI, HALF_PI, 12u32)
+    c.bar(vec3(0.0, 100.0, 0.0), vec3(0.0, 107.0, 0.0), 0.22)
+    c.bar(vec3(-1.8, 104.4, 0.0), vec3(1.8, 104.4, 0.0), 0.22)
+}
+/// Nelson, four lions, two fountains.
+@no_alloc
+fn column(mut c: Clay) {
+    let pale = vec3(0.46, 0.45, 0.42)
+    stone(mut c, pale, 0.3)
+    c.block(0.0, 0.0, 14.0, 14.0, -1.0, 1.6)
+    c.block(0.0, 0.0, 6.0, 6.0, 1.6, 9.5)
+    c.cyl(0.0, 0.0, 1.8, 1.55, 9.5, 40.0, 24u32)
+    metal(mut c, vec3(0.22, 0.24, 0.20), 0.5)
+    c.block(0.0, 0.0, 4.2, 4.2, 40.0, 42.5)
+    stone(mut c, pale * 1.1, 0.2)
+    c.cyl(0.0, 0.0, 1.0, 0.9, 42.5, 44.0, 10u32)
+    c.egg(vec3(0.0, 46.2, 0.0), vec3(0.75, 2.2, 0.6), 0.0, TAU, 0.0 - HALF_PI, HALF_PI, 10u32)
+    c.egg(vec3(0.0, 48.9, 0.0), vec3(0.45, 0.55, 0.45), 0.0, TAU, 0.0 - HALF_PI, HALF_PI, 8u32)
+    metal(mut c, vec3(0.05, 0.055, 0.05), 0.45)
+    for i in 0u32..4u32 {
+        let a = i.to_f32() * HALF_PI + 0.7854
+        let keep = c.s
+        c.s = onto(keep, vec3(a.sin() * 10.6, 1.6, a.cos() * 10.6), a)
+        c.block(0.0, 0.0, 2.6, 6.0, -2.6, 0.9)
+        c.egg(vec3(0.0, 2.0, -0.4), vec3(1.0, 1.2, 2.6), 0.0, TAU, 0.0 - HALF_PI, HALF_PI, 10u32)
+        c.egg(vec3(0.0, 3.4, 1.8), vec3(1.05, 1.2, 1.0), 0.0, TAU, 0.0 - HALF_PI, HALF_PI, 10u32)
+        c.egg(vec3(0.6, 1.2, 2.6), vec3(0.35, 0.35, 1.2), 0.0, TAU, 0.0 - HALF_PI, HALF_PI, 8u32)
+        c.egg(vec3(-0.6, 1.2, 2.6), vec3(0.35, 0.35, 1.2), 0.0, TAU, 0.0 - HALF_PI, HALF_PI, 8u32)
+        c.s = keep
+    }
+}
+
+// ================================================================ Istanbul
+
+@no_alloc
+fn minaret(mut c: Clay, x: f32, z: f32, h: f32, tint: vec3, lead: vec3) {
+    stone(mut c, tint * 1.1, 0.15)
+    c.block(x, z, 4.6, 4.6, -1.0, h * 0.16)
+    c.cyl(x, z, 1.85, 1.7, h * 0.16, h * 0.80, 16u32)
+    for i in 0u32..3u32 {
+        let y = h * (0.40 + 0.155 * i.to_f32())
+        let keep = c.s
+        c.s = onto(keep, vec3(x, 0.0, z), 0.0)
+        c.lathe([vec2(1.75, y - 2.0), vec2(3.0, y - 0.2), vec2(3.0, y + 1.1), vec2(2.8, y + 1.1), vec2(2.8, y), vec2(1.7, y)], 6u32, 16u32)
+        c.s = keep
+    }
+    c.paint(1.0, lead)
+    c.knobs(0.45, 0.4, 0.0)
+    c.cyl(x, z, 2.0, 0.04, h * 0.80, h * 0.985, 16u32)
+    metal(mut c, vec3(0.9, 0.62, 0.2), 0.25)
+    c.rod(vec3(x, h * 0.97, z), vec3(x, h * 1.03, z), 0.13, 5u32)
+}
+/// Domes that lean on half domes that lean on smaller ones.
+@no_alloc
+fn mosque(mut c: Clay, tint: vec3, lead: vec3, towers: u32) {
+    let hall = 25.0
+    stone(mut c, tint, 0.35)
+    c.slab(vec3(0.0 - hall, -2.0, 0.0 - hall), vec3(hall, 19.0, hall), false)
+    c.slab(vec3(-20.5, 19.0, -20.5), vec3(20.5, 25.0, 20.5), false)
+    c.cyl(0.0, 0.0, 14.8, 14.8, 25.0, 31.0, 32u32)
+    // Rows of windows on each side.
+    for e in 0u32..4u32 {
+        let keep = c.s
+        c.s = onto(keep, vec3(0.0, 0.0, 0.0), e.to_f32() * HALF_PI)
+        for i in 0u32..9u32 {
+            let q = (i.to_f32() - 4.0) * 5.3
+            glow(mut c, vec3(0.9, 0.55, 0.22), 0.02)
+            c.arch(q, 3.0, 0.0 - hall - 0.06, 2.1, 5.2, 0.35)
+            c.arch(q, 11.0, 0.0 - hall - 0.06, 1.7, 4.2, 0.35)
+            stone(mut c, tint * 1.08, 0.2)
+            if i < 8u32 { c.block(q + 2.65, 0.0 - hall - 0.3, 0.9, 0.9, -1.0, 18.4) }
+        }
+        c.slab(vec3(0.0 - hall - 0.6, 18.2, 0.0 - hall - 0.6), vec3(hall + 0.6, 19.2, hall + 0.6), false)
+        // The big half dome with two small ones at its feet.
+        c.paint(1.0, lead)
+        c.knobs(0.5, 0.35, 0.0)
+        c.egg(vec3(0.0, 24.5, -13.0), vec3(12.6, 9.5, 11.2), HALF_PI, HALF_PI * 3.0, 0.0, HALF_PI, 18u32)
+        c.egg(vec3(-11.5, 19.0, -19.0), vec3(5.6, 5.0, 5.6), 0.0, TAU, 0.0, HALF_PI, 14u32)
+        c.egg(vec3(11.5, 19.0, -19.0), vec3(5.6, 5.0, 5.6), 0.0, TAU, 0.0, HALF_PI, 14u32)
+        stone(mut c, tint, 0.3)
+        c.lathe_half(0.0, -13.0, 12.7, 19.0, 24.6)
+        c.s = keep
+    }
+    for i in 0u32..4u32 {
+        let a = if i % 2u32 == 0u32 { -17.5 } else { 17.5 }
+        let b = if i < 2u32 { -17.5 } else { 17.5 }
+        stone(mut c, tint * 1.05, 0.25)
+        c.cyl(a, b, 2.7, 2.7, 19.0, 31.0, 10u32)
+        c.paint(1.0, lead)
+        c.knobs(0.5, 0.35, 0.0)
+        c.dome(a, b, 2.9, 3.6, 31.0, 12u32)
+        c.dome(a * 1.18, b * 1.18, 4.0, 3.6, 19.0, 12u32)
+    }
+    glow(mut c, vec3(1.0, 0.62, 0.26), 0.025)
+    for i in 0u32..28u32 { let a = i.to_f32() / 28.0 * TAU; let keep = c.s; c.s = onto(keep, vec3(a.sin() * -14.86, 0.0, a.cos() * -14.86), a); c.arch(0.0, 26.3, 0.0, 1.5, 3.6, 0.2); c.s = keep }
+    c.paint(1.0, lead)
+    c.knobs(0.42, 0.4, 0.0)
+    c.dome(0.0, 0.0, 15.2, 13.2, 31.0, 40u32)
+    metal(mut c, vec3(0.9, 0.62, 0.2), 0.25)
+    c.rod(vec3(0.0, 44.0, 0.0), vec3(0.0, 48.6, 0.0), 0.2, 6u32)
+    c.egg(vec3(0.0, 45.6, 0.0), vec3(0.6, 0.6, 0.6), 0.0, TAU, 0.0 - HALF_PI, HALF_PI, 8u32)
+    // The court with its ring of small domes.
+    let far = 0.0 - hall - 2.0
+    stone(mut c, tint, 0.35)
+    c.slab(vec3(-25.0, -2.0, far - 40.0), vec3(25.0, 8.5, far - 33.0), false)
+    c.slab(vec3(-25.0, -2.0, far - 33.0), vec3(-18.0, 8.5, far), false)
+    c.slab(vec3(18.0, -2.0, far - 33.0), vec3(25.0, 8.5, far), false)
+    c.block(0.0, far - 38.0, 9.0, 9.0, -1.0, 13.0)
+    c.paint(1.0, lead)
+    c.knobs(0.5, 0.35, 0.0)
+    c.dome(0.0, far - 38.0, 4.0, 4.0, 13.0, 14u32)
+    for i in 0u32..7u32 { let q = -21.5 + i.to_f32() * 7.17; if (q).abs() > 4.0 { c.dome(q, far - 36.5, 3.1, 2.7, 8.5, 12u32) } }
+    for i in 0u32..5u32 { let q = far - 29.0 + i.to_f32() * 6.6; c.dome(-21.5, q, 3.1, 2.7, 8.5, 12u32); c.dome(21.5, q, 3.1, 2.7, 8.5, 12u32) }
+    for i in 0u32..towers {
+        let a = if i % 2u32 == 0u32 { -28.0 } else { 28.0 }
+        let b = if i < 2u32 { hall + 2.0 } else if i < 4u32 { 0.0 - hall - 1.5 } else { far - 41.0 }
+        minaret(mut c, a, b, if i < 4u32 { 64.0 } else { 52.0 }, tint, lead)
+    }
+}
+@no_alloc
+fn galata(mut c: Clay) {
+    let tint = vec3(0.46, 0.38, 0.28)
+    stone(mut c, tint, 0.5)
+    c.p = 0.3
+    c.cyl(0.0, 0.0, 8.6, 8.2, -2.0, 38.0, 36u32)
+    for j in 0u32..4u32 { for i in 0u32..10u32 { let a = i.to_f32() / 10.0 * TAU + j.to_f32() * 0.3; glow(mut c, vec3(1.0, 0.6, 0.25), 0.02); let keep = c.s; c.s = onto(keep, vec3(a.sin() * -8.52, 0.0, a.cos() * -8.52), a); c.arch(0.0, 6.0 + j.to_f32() * 7.6, 0.0, 0.9, 2.2, 0.0); c.s = keep } }
+    stone(mut c, tint * 1.1, 0.3)
+    c.lathe([vec2(8.2, 37.0), vec2(9.7, 39.0), vec2(9.7, 40.2), vec2(9.4, 40.2), vec2(9.4, 39.3), vec2(7.0, 39.3)], 6u32, 36u32)
+    stone(mut c, tint, 0.4)
+    c.cyl(0.0, 0.0, 7.0, 7.0, 39.0, 50.0, 32u32)
+    for i in 0u32..14u32 { let a = i.to_f32() / 14.0 * TAU; glow(mut c, vec3(1.0, 0.62, 0.26), 0.05); let keep = c.s; c.s = onto(keep, vec3(a.sin() * -7.06, 0.0, a.cos() * -7.06), a); c.arch(0.0, 40.8, 0.0, 1.9, 6.4, 0.0); c.s = keep }
+    stone(mut c, tint * 1.1, 0.3)
+    c.cyl(0.0, 0.0, 7.7, 7.7, 49.0, 50.2, 32u32)
+    c.paint(1.0, vec3(0.20, 0.23, 0.27))
+    c.knobs(0.45, 0.4, 0.0)
+    c.cyl(0.0, 0.0, 7.6, 0.1, 50.2, 63.5, 32u32)
+    metal(mut c, vec3(0.9, 0.62, 0.2), 0.25)
+    c.rod(vec3(0.0, 63.0, 0.0), vec3(0.0, 67.5, 0.0), 0.18, 6u32)
+}
+/// Europe to Asia on two towers.
+@no_alloc
+fn hanging_bridge(mut c: Clay, x: f32, z: f32) {
+    stand(mut c, x, 0.0, z, 0.0, 1.0)
+    let half = 460.0
+    let deck = 52.0
+    let top = 142.0
+    let red = vec3(0.70, 0.12, 0.10)
+    for e in 0u32..2u32 {
+        let q = if e == 0u32 { 0.0 - half } else { half }
+        plain(mut c, vec3(0.58, 0.60, 0.62), 0.45)
+        for f in 0u32..2u32 {
+            let zz = if f == 0u32 { -15.0 } else { 15.0 }
+            c.slab(vec3(q - 3.2, -6.0, zz - 3.0), vec3(q + 3.2, top, zz + 3.0), false)
+        }
+        c.slab(vec3(q - 2.4, top - 7.0, -15.0), vec3(q + 2.4, top - 1.0, 15.0), true)
+        c.slab(vec3(q - 2.4, 94.0, -15.0), vec3(q + 2.4, 99.0, 15.0), true)
+        c.slab(vec3(q - 2.4, deck - 7.0, -15.0), vec3(q + 2.4, deck - 3.0, 15.0), true)
+        glow(mut c, vec3(1.0, 0.03, 0.02), 1.0)
+        c.block(q, 0.0, 1.4, 1.4, top, top + 1.6)
+        // Side spans on their own legs.
+        plain(mut c, vec3(0.50, 0.51, 0.52), 0.6)
+        for i in 1u32..5u32 { let xx = q + (if e == 0u32 { -1.0 } else { 1.0 }) * i.to_f32() * 52.0; c.slab(vec3(xx - 1.6, -8.0, -9.0), vec3(xx + 1.6, deck - 3.0, 9.0), false) }
+    }
+    plain(mut c, vec3(0.52, 0.54, 0.56), 0.45)
+    c.slab(vec3(-700.0, deck - 3.0, -14.0), vec3(700.0, deck, 14.0), true)
+    let n = 64u32
+    for f in 0u32..2u32 {
+        let zz = if f == 0u32 { -14.6 } else { 14.6 }
+        c.paint(1.0, red)
+        c.knobs(0.4, 0.2, 0.03)
+        for i in 0u32..n {
+            let a = -1.0 + 2.0 * i.to_f32() / n.to_f32()
+            let b = -1.0 + 2.0 * (i + 1u32).to_f32() / n.to_f32()
+            let y0 = deck + 4.0 + (top - deck - 4.0) * a * a
+            let y1 = deck + 4.0 + (top - deck - 4.0) * b * b
+            c.bar(vec3(a * half, y0, zz), vec3(b * half, y1, zz), 0.55)
+            c.bar(vec3(a * half, deck, zz), vec3(a * half, y0, zz), 0.12)
+        }
+        c.bar(vec3(0.0 - half, top, zz), vec3(-700.0, deck, zz), 0.55)
+        c.bar(vec3(half, top, zz), vec3(700.0, deck, zz), 0.55)
+        glow(mut c, vec3(1.0, 0.82, 0.55), 0.35)
+        for i in 0u32..56u32 { c.block(-690.0 + i.to_f32() * 25.0, zz * 0.86, 0.7, 0.7, deck + 8.0, deck + 8.5) }
+    }
+}
+@no_alloc
+fn maiden(mut c: Clay, x: f32, z: f32) {
+    stand(mut c, x, 0.0, z, 0.3, 1.3)
+    c.paint(17.0, vec3(0.30, 0.27, 0.23))
+    c.lathe([vec2(23.0, -4.0), vec2(19.0, 0.6), vec2(16.0, 1.6), vec2(0.0, 1.8)], 4u32, 22u32)
+    let white = vec3(0.70, 0.67, 0.60)
+    c.paint(2.0, white)
+    c.knobs(5.0 / 255.0, 0.7, 0.4)
+    c.block(-3.0, 0.0, 19.0, 14.0, 1.5, 8.0)
+    c.paint(5.0, vec3(0.45, 0.18, 0.09))
+    c.p = 1.0
+    c.hip(-3.0, 0.0, 20.0, 15.0, 8.0, 3.0, 8.0, 1.0)
+    c.paint(2.0, white)
+    c.knobs(5.0 / 255.0, 0.7, 0.8)
+    c.block(6.0, 0.0, 8.0, 8.0, 1.5, 16.0)
+    plain(mut c, white, 0.6)
+    c.block(6.0, 0.0, 9.6, 9.6, 16.0, 17.0)
+    c.block(6.0, 0.0, 6.0, 6.0, 17.0, 20.5)
+    c.paint(1.0, vec3(0.20, 0.23, 0.27))
+    c.knobs(0.45, 0.4, 0.0)
+    c.dome(6.0, 0.0, 3.4, 3.6, 20.5, 16u32)
+    c.rod(vec3(6.0, 23.6, 0.0), vec3(6.0, 30.0, 0.0), 0.12, 5u32)
+    glow(mut c, vec3(1.0, 0.75, 0.4), 0.3)
+    c.block(6.0, 0.0, 6.2, 6.2, 18.0, 19.4)
+}
+
+// ================================================================ Monaco
+
+/// Copper roofs, two towers, a clock; steps and a fountain in front (south).
+@no_alloc
+fn casino(mut c: Clay, x: f32, g: f32, z: f32) {
+    stand(mut c, x, g, z, 0.0, 1.0)
+    let cream = vec3(0.74, 0.62, 0.42)
+    let white = vec3(0.78, 0.74, 0.65)
+    let copper = vec3(0.24, 0.46, 0.38)
+    c.paint(2.0, cream)
+    c.knobs(5.0 / 255.0, 0.25, 0.2)
+    c.slab(vec3(-46.0, -3.0, 0.0), vec3(46.0, 15.0, 34.0), false)
+    c.slab(vec3(-15.0, -3.0, -6.0), vec3(15.0, 21.0, 30.0), false)
+    c.slab(vec3(-52.0, -3.0, -4.0), vec3(-32.0, 18.0, 24.0), false)
+    c.slab(vec3(32.0, -3.0, -4.0), vec3(52.0, 18.0, 24.0), false)
+    stone(mut c, white, 0.05)
+    c.slab(vec3(-47.0, 14.2, -0.8), vec3(47.0, 15.6, 34.8), true)
+    c.slab(vec3(-16.0, 20.2, -7.0), vec3(16.0, 21.8, 31.0), true)
+    c.slab(vec3(-53.0, 17.2, -5.0), vec3(-31.0, 18.6, 25.0), true)
+    c.slab(vec3(31.0, 17.2, -5.0), vec3(53.0, 18.6, 25.0), true)
+    for i in 0u32..8u32 { let q = -13.0 + i.to_f32() * 3.714; c.cyl(q, -7.0, 0.55, 0.5, 5.0, 20.0, 12u32) }
+    for i in 0u32..2u32 { for j in 0u32..5u32 { let q = (if i == 0u32 { -50.0 } else { 34.0 }) + j.to_f32() * 4.0; c.cyl(q, -4.8, 0.5, 0.45, 4.0, 17.0, 10u32) } }
+    // An awning of glass over the door.
+    metal(mut c, vec3(0.10, 0.16, 0.13), 0.4)
+    c.slab(vec3(-9.0, 5.2, -13.0), vec3(9.0, 5.5, -6.0), true)
+    for i in 0u32..4u32 { c.bar(vec3(-8.4 + i.to_f32() * 5.6, 0.0, -12.6), vec3(-8.4 + i.to_f32() * 5.6, 5.2, -12.6), 0.12) }
+    // The towers.
+    for e in 0u32..2u32 {
+        let q = if e == 0u32 { -12.0 } else { 12.0 }
+        stone(mut c, white, 0.05)
+        c.block(q, -1.0, 7.0, 7.0, 21.0, 30.0)
+        plain(mut c, vec3(0.05, 0.06, 0.07), 0.2)
+        for f in 0u32..4u32 { let keep = c.s; c.s = onto(keep, vec3(q, 0.0, -1.0), f.to_f32() * HALF_PI); c.arch(0.0, 22.5, -3.55, 2.8, 6.0, 0.0); c.s = keep }
+        stone(mut c, white, 0.05)
+        c.block(q, -1.0, 8.2, 8.2, 30.0, 31.2)
+        c.paint(1.0, copper)
+        c.knobs(0.5, 0.1, 0.0)
+        c.dome(q, -1.0, 3.6, 6.0, 31.2, 16u32)
+        metal(mut c, vec3(0.9, 0.62, 0.2), 0.25)
+        c.rod(vec3(q, 36.5, -1.0), vec3(q, 41.0, -1.0), 0.14, 6u32)
+    }
+    // Clock and roof.
+    stone(mut c, white, 0.05)
+    c.block(0.0, -4.0, 9.0, 4.0, 21.8, 27.0)
+    glow(mut c, vec3(0.95, 0.92, 0.82), 0.01)
+    c.arch(0.0, 22.6, -6.06, 3.4, 3.4, 0.0)
+    c.paint(1.0, copper)
+    c.knobs(0.5, 0.1, 0.0)
+    c.hip(0.0, 14.0, 26.0, 26.0, 21.8, 7.0, 12.0, 12.0)
+    c.hip(-42.0, 10.0, 20.0, 28.0, 18.6, 7.0, 7.0, 12.0)
+    c.hip(42.0, 10.0, 20.0, 28.0, 18.6, 7.0, 7.0, 12.0)
+    c.hip(-24.0, 17.0, 17.0, 32.0, 15.6, 5.0, 8.0, 20.0)
+    c.hip(24.0, 17.0, 17.0, 32.0, 15.6, 5.0, 8.0, 20.0)
+    // The square: lawns, a round basin, a mirror ball.
+    c.paint(0.0, vec3(0.075, 0.14, 0.03))
+    c.quad(vec3(-26.0, 0.4, -60.0), vec3(-26.0, 0.4, -22.0), vec3(-9.0, 0.4, -22.0), vec3(-9.0, 0.4, -60.0))
+    c.quad(vec3(9.0, 0.4, -60.0), vec3(9.0, 0.4, -22.0), vec3(26.0, 0.4, -22.0), vec3(26.0, 0.4, -60.0))
+    stone(mut c, white, 0.1)
+    c.lathe_ring(0.0, -40.0, 7.5, 6.8, 1.1)
+    c.paint(1.0, vec3(0.02, 0.10, 0.12))
+    c.knobs(0.03, 0.0, 0.0)
+    c.cyl(0.0, -40.0, 6.9, 6.9, 0.0, 0.8, 28u32)
+    metal(mut c, vec3(0.9, 0.9, 0.92), 0.02)
+    c.egg(vec3(0.0, 3.4, -40.0), vec3(2.5, 2.5, 2.5), 0.0, TAU, 0.0 - HALF_PI, HALF_PI, 24u32)
+}
+@no_alloc
+fn palace(mut c: Clay, l: Land, x: f32, z: f32) {
+    let g = ground(l, x, z)
+    stand(mut c, x, g, z, HALF_PI * 0.0, 1.0)
+    let sand = vec3(0.68, 0.58, 0.42)
+    c.paint(2.0, sand)
+    c.knobs(5.0 / 255.0, 0.1, 0.4)
+    c.slab(vec3(-45.0, -8.0, 0.0), vec3(45.0, 15.0, 16.0), false)
+    c.slab(vec3(-45.0, -8.0, 16.0), vec3(-30.0, 14.0, 60.0), false)
+    c.slab(vec3(30.0, -8.0, 16.0), vec3(45.0, 14.0, 60.0), false)
+    for i in 0u32..4u32 {
+        let q = [-45.0, -22.0, 22.0, 45.0][i]
+        let h = [27.0, 20.0, 20.0, 31.0][i]
+        stone(mut c, sand * 0.95, 0.3)
+        c.block(q, 4.0, 10.0, 10.0, -8.0, h)
+        c.block(q, 4.0, 11.4, 11.4, h, h + 2.2)
+        for e in 0u32..4u32 { let keep = c.s; c.s = onto(keep, vec3(q, 0.0, 4.0), e.to_f32() * HALF_PI); teeth(mut c, -5.2, -5.2, 4.2, -5.2, h + 2.2, 1.1); c.s = keep }
+    }
+    c.paint(5.0, vec3(0.50, 0.21, 0.10))
+    c.p = 1.0
+    c.hip(0.0, 8.0, 91.0, 17.0, 15.0, 3.0, 78.0, 1.0)
+    c.hip(-37.5, 38.0, 16.0, 45.0, 14.0, 3.0, 1.0, 32.0)
+    c.hip(37.5, 38.0, 16.0, 45.0, 14.0, 3.0, 1.0, 32.0)
+    c.rod(vec3(45.0, 33.0, 4.0), vec3(45.0, 49.0, 4.0), 0.14, 6u32)
+    plain(mut c, vec3(0.75, 0.04, 0.05), 0.7)
+    c.quad(vec3(45.0, 46.0, 4.0), vec3(45.0, 48.6, 4.0), vec3(52.0, 48.2, 4.6), vec3(52.0, 45.6, 4.6))
+    c.quad(vec3(52.0, 45.6, 4.6), vec3(52.0, 48.2, 4.6), vec3(45.0, 48.6, 4.0), vec3(45.0, 46.0, 4.0))
+    plain(mut c, vec3(0.80, 0.80, 0.78), 0.7)
+    c.quad(vec3(45.0, 43.4, 4.0), vec3(45.0, 46.0, 4.0), vec3(52.0, 45.6, 4.6), vec3(52.0, 43.0, 4.6))
+    c.quad(vec3(52.0, 43.0, 4.6), vec3(52.0, 45.6, 4.6), vec3(45.0, 46.0, 4.0), vec3(45.0, 43.4, 4.0))
+    // Ramparts along the edge of the rock.
+    stone(mut c, sand * 0.85, 0.5)
+    c.p = 0.8
+    let n = 40u32
+    for i in 0u32..n {
+        let a = i.to_f32() / n.to_f32() * TAU
+        let b = (i + 1u32).to_f32() / n.to_f32() * TAU
+        let p = vec3(a.cos() * 112.0, 0.0, a.sin() * 142.0)
+        let q = vec3(b.cos() * 112.0, 0.0, b.sin() * 142.0)
+        c.bar(p + vec3(0.0, 0.5, 0.0), q + vec3(0.0, 0.5, 0.0), 1.6)
+    }
+}
+/// Two long moles, a lighthouse, pontoons between the yachts.
+@no_alloc
+fn harbour(mut c: Clay, l: Land) {
+    c.s = stand_id()
+    stone(mut c, vec3(0.50, 0.47, 0.42), 0.4)
+    c.slab(vec3(60.0, -5.0, -262.0), vec3(372.0, 2.6, -246.0), false)
+    c.slab(vec3(470.0, -5.0, -262.0), vec3(790.0, 2.6, -246.0), false)
+    c.slab(vec3(776.0, -5.0, -262.0), vec3(790.0, 2.6, -60.0), false)
+    c.slab(vec3(60.0, -5.0, -262.0), vec3(74.0, 2.6, -60.0), false)
+    for e in 0u32..2u32 {
+        let q = if e == 0u32 { 372.0 } else { 470.0 }
+        stone(mut c, vec3(0.70, 0.68, 0.62), 0.2)
+        c.cyl(q, -254.0, 7.0, 7.0, -5.0, 4.0, 20u32)
+        c.cyl(q, -254.0, 2.6, 2.0, 4.0, 17.0, 16u32)
+        c.paint(1.0, if e == 0u32 { vec3(0.6, 0.03, 0.02) } else { vec3(0.02, 0.35, 0.10) })
+        c.knobs(0.4, 0.0, 0.0)
+        c.cyl(q, -254.0, 2.7, 2.7, 17.0, 17.8, 16u32)
+        c.cyl(q, -254.0, 1.5, 1.4, 17.8, 20.6, 12u32)
+        c.dome(q, -254.0, 1.7, 1.5, 20.6, 12u32)
+    }
+    plain(mut c, vec3(0.34, 0.27, 0.19), 0.8)
+    for i in 0u32..4u32 { let q = 200.0 + i.to_f32() * 145.0; c.slab(vec3(q - 1.6, 0.2, -205.0), vec3(q + 1.6, 1.0, -64.0), true) }
+}
+@no_alloc
+fn hotel(mut c: Clay) {
+    let cream = vec3(0.76, 0.70, 0.58)
+    windows(mut c, cream, 8.0, 0.05, 0.7)
+    c.slab(vec3(-30.0, -4.0, -11.0), vec3(30.0, 30.0, 11.0), false)
+    c.slab(vec3(-36.0, -4.0, -14.0), vec3(-22.0, 34.0, 14.0), false)
+    c.slab(vec3(22.0, -4.0, -14.0), vec3(36.0, 34.0, 14.0), false)
+    stone(mut c, vec3(0.78, 0.74, 0.65), 0.05)
+    c.slab(vec3(-31.0, 29.4, -12.0), vec3(31.0, 31.0, 12.0), true)
+    c.paint(5.0, vec3(0.16, 0.17, 0.19))
+    c.hip(0.0, 0.0, 60.0, 22.0, 31.0, 6.0, 52.0, 12.0)
+    c.hip(-29.0, 0.0, 15.0, 29.0, 34.0, 8.0, 5.0, 18.0)
+    c.hip(29.0, 0.0, 15.0, 29.0, 34.0, 8.0, 5.0, 18.0)
+}
+
+// ================================================================ Edinburgh
+
+/// The castle: batteries and barracks piled on the crag.
+@no_alloc
+fn castle(mut s: Scene, mut c: Clay, l: Land, x: f32, z: f32) {
+    let g = ground(l, x, z)
+    let grey = vec3(0.30, 0.255, 0.20)
+    let slate = vec3(0.10, 0.105, 0.115)
+    stand(mut c, x, g - 1.0, z, 0.0, 1.0)
+    stone(mut c, grey, 0.6)
+    // The outer wall follows the edge of the rock.
+    let n = 30u32
+    for i in 0u32..n {
+        let a = i.to_f32() / n.to_f32() * TAU
+        let b = (i + 1u32).to_f32() / n.to_f32() * TAU
+        let r = 0.72 + 0.05 * (a * 3.0).sin()
+        let q = 0.72 + 0.05 * (b * 3.0).sin()
+        let pa = vec2(a.cos() * 135.0 * r, a.sin() * 115.0 * r)
+        let pb = vec2(b.cos() * 135.0 * q, b.sin() * 115.0 * q)
+        c.wall(pb.x, pb.y, pa.x, pa.y, -34.0, 5.0, 0.0, 0.0)
+        c.wall(pa.x * 0.97, pa.y * 0.97, pb.x * 0.97, pb.y * 0.97, 0.0, 5.0, 0.0, 0.0)
+        c.quad(vec3(pa.x, 5.0, pa.y), vec3(pa.x * 0.97, 5.0, pa.y * 0.97), vec3(pb.x * 0.97, 5.0, pb.y * 0.97), vec3(pb.x, 5.0, pb.y))
+        teeth(mut c, pa.x * 0.985, pa.y * 0.985, pb.x * 0.985, pb.y * 0.985, 5.0, 1.5)
+    }
+    part_close(mut s, c, K_WORLD, 9000.0, true)
+    // Half Moon Battery facing the town (east), the palace, the great hall, barracks.
+    c.cyl(58.0, 6.0, 25.0, 24.0, -30.0, 14.0, 30u32)
+    for i in 0u32..26u32 { let a = i.to_f32() / 26.0 * TAU; c.block(58.0 + a.cos() * 23.6, 6.0 + a.sin() * 23.6, 1.8, 1.8, 14.0, 16.0) }
+    // x, z, wide, deep, high, roof
+    let k = [
+        24.0, -8.0, 22.0, 52.0, 27.0, 1.0,
+        -2.0, -30.0, 46.0, 15.0, 20.0, 1.0,
+        -6.0, 22.0, 44.0, 16.0, 19.0, 1.0,
+        -30.0, -2.0, 14.0, 46.0, 18.0, 1.0,
+        -66.0, 6.0, 16.0, 58.0, 24.0, 1.0,
+        -52.0, -44.0, 34.0, 13.0, 15.0, 1.0,
+        18.0, 26.0, 13.0, 13.0, 37.0, 0.0,
+        36.0, -30.0, 11.0, 11.0, 34.0, 0.0,
+        6.0, 48.0, 26.0, 11.0, 13.0, 1.0,
+    ]
+    for i in 0u32..9u32 {
+        let o = i * 6u32
+        let w = k[o + 2u32]
+        let d = k[o + 3u32]
+        let h = k[o + 4u32]
+        c.paint(3.0, grey * (0.9 + 0.03 * i.to_f32()))
+        c.knobs(2.0 / 255.0, 0.22, i.to_f32() * 0.11)
+        c.block(k[o], k[o + 1u32], w, d, -4.0, h)
+        if k[o + 5u32] > 0.5 {
+            c.paint(5.0, slate)
+            c.gable(k[o], k[o + 1u32], w, d, h, min(w, d) * 0.55, 0.3, w > d)
+            stone(mut c, grey * 0.9, 0.5)
+            let along = w > d
+            for e in 0u32..2u32 { let sg = if e == 0u32 { -0.5 } else { 0.5 }; c.block(k[o] + (if along { sg * (w - 2.0) } else { 0.0 }), k[o + 1u32] + (if along { 0.0 } else { sg * (d - 2.0) }), 2.4, 2.4, h, h + min(w, d) * 0.55 + 3.4) }
+        } else {
+            stone(mut c, grey, 0.4)
+            for e in 0u32..4u32 { let keep = c.s; c.s = onto(keep, vec3(k[o], 0.0, k[o + 1u32]), e.to_f32() * HALF_PI); teeth(mut c, w * -0.5 + 0.7, d * -0.5 + 0.7, w * 0.5 - 1.8, d * -0.5 + 0.7, h, 1.4); c.s = keep }
+        }
+    }
+    // The flag over the palace.
+    c.rod(vec3(18.0, 37.0, 26.0), vec3(18.0, 53.0, 26.0), 0.16, 6u32)
+    plain(mut c, vec3(0.02, 0.09, 0.36), 0.7)
+    c.quad(vec3(18.0, 47.5, 26.0), vec3(18.0, 52.8, 26.0), vec3(27.0, 52.0, 27.0), vec3(27.0, 46.8, 27.0))
+    c.quad(vec3(27.0, 46.8, 27.0), vec3(27.0, 52.0, 27.0), vec3(18.0, 52.8, 26.0), vec3(18.0, 47.5, 26.0))
+    plain(mut c, vec3(0.80, 0.80, 0.80), 0.7)
+    c.bar(vec3(18.1, 47.7, 26.0), vec3(26.9, 51.9, 27.0), 0.45)
+    c.bar(vec3(18.1, 52.5, 26.0), vec3(26.9, 47.0, 27.0), 0.45)
+}
+/// A Gothic rocket over a writer in marble.
+@no_alloc
+fn monument(mut c: Clay) {
+    let soot = vec3(0.155, 0.135, 0.11)
+    stone(mut c, soot, 0.5)
+    for i in 0u32..4u32 { c.block(0.0, 0.0, 24.0 - i.to_f32() * 1.6, 24.0 - i.to_f32() * 1.6, i.to_f32() * 0.5 - 1.0, i.to_f32() * 0.5) }
+    let mut y = 1.5
+    let mut w = 15.0
+    let mut h = 17.0
+    for k in 0u32..4u32 {
+        let r = w * 0.5
+        for i in 0u32..4u32 {
+            let a = if i % 2u32 == 0u32 { 0.0 - r } else { r }
+            let b = if i < 2u32 { 0.0 - r } else { r }
+            stone(mut c, soot, 0.5)
+            c.block(a, b, w * 0.20, w * 0.20, y, y + h)
+            spire(mut c, a, b, w * 0.22, y + h, w * 0.75)
+            // Outer buttresses with pinnacles of their own on the lower levels.
+            if k < 2u32 {
+                let q = 1.0 + 0.62 - k.to_f32() * 0.2
+                c.block(a * q, b * q, w * 0.17, w * 0.17, if k == 0u32 { 0.0 } else { y }, y + h * 0.78)
+                spire(mut c, a * q, b * q, w * 0.19, y + h * 0.78, w * 0.62)
+                c.bar(vec3(a * q, y + h * 0.62, b * q), vec3(a, y + h * 0.9, b), w * 0.045)
+            }
+        }
+        for e in 0u32..4u32 {
+            let keep = c.s
+            c.s = onto(keep, vec3(0.0, 0.0, 0.0), e.to_f32() * HALF_PI)
+            // Pointed arches from pier to pier.
+            stone(mut c, soot * 1.1, 0.3)
+            c.tube([vec3(0.0 - r, y + h * 0.45, 0.0 - r), vec3(-0.62 * r, y + h * 0.76, 0.0 - r), vec3(0.0, y + h * 0.96, 0.0 - r), vec3(0.62 * r, y + h * 0.76, 0.0 - r), vec3(r, y + h * 0.45, 0.0 - r)], 5u32, 3u32, w * 0.05, w * 0.05, 6u32)
+            c.slab(vec3(0.0 - r * 1.12, y + h * 0.93, 0.0 - r * 1.12), vec3(r * 1.12, y + h, 0.0 - r * 0.9), true)
+            for i in 0u32..5u32 { spire(mut c, (i.to_f32() - 2.0) * r * 0.42, 0.0 - r * 1.02, w * 0.06, y + h, w * 0.18) }
+            c.s = keep
+        }
+        c.slab(vec3(0.0 - r, y + h * 0.96, 0.0 - r), vec3(r, y + h, r), true)
+        if k > 0u32 { c.block(0.0, 0.0, w * 0.62, w * 0.62, y, y + h) }
+        y += h
+        w *= 0.66
+        h *= 0.80
+    }
+    spire(mut c, 0.0, 0.0, w * 1.2, y, 15.0)
+    plain(mut c, vec3(0.78, 0.77, 0.74), 0.4)
+    c.block(0.0, 0.0, 3.0, 3.0, 1.5, 3.0)
+    c.egg(vec3(0.0, 4.6, 0.0), vec3(1.0, 1.7, 1.1), 0.0, TAU, 0.0 - HALF_PI, HALF_PI, 12u32)
+    c.egg(vec3(0.0, 6.6, 0.0), vec3(0.5, 0.6, 0.5), 0.0, TAU, 0.0 - HALF_PI, HALF_PI, 10u32)
+}
+/// A grand hotel with a clock that runs three minutes fast.
+@no_alloc
+fn balmoral(mut c: Clay) {
+    let tan1 = vec3(0.40, 0.33, 0.24)
+    let slate = vec3(0.10, 0.105, 0.115)
+    c.paint(3.0, tan1)
+    c.knobs(2.0 / 255.0, 0.3, 0.33)
+    c.slab(vec3(-30.0, -3.0, -26.0), vec3(30.0, 27.0, 26.0), false)
+    c.paint(5.0, slate)
+    c.hip(0.0, 0.0, 60.0, 52.0, 27.0, 9.0, 44.0, 36.0)
+    for i in 0u32..4u32 {
+        let a = if i % 2u32 == 0u32 { -30.0 } else { 30.0 }
+        let b = if i < 2u32 { -26.0 } else { 26.0 }
+        c.paint(3.0, tan1)
+        c.knobs(2.0 / 255.0, 0.3, 0.63)
+        c.cyl(a, b, 4.6, 4.6, -3.0, 32.0, 16u32)
+        c.paint(5.0, slate)
+        c.dome(a, b, 4.9, 6.6, 32.0, 14u32)
+        c.cyl(a, b, 0.7, 0.05, 38.0, 43.0, 8u32)
+    }
+    for i in 0u32..2u32 { let q = if i == 0u32 { -12.0 } else { 12.0 }; c.paint(2.0, tan1); c.knobs(2.0 / 255.0, 0.3, 0.1); c.block(q, -26.0, 8.0, 3.0, 26.0, 33.0); c.paint(5.0, slate); c.gable(q, -26.0, 8.0, 5.0, 33.0, 5.0, 0.2, false) }
+    stone(mut c, tan1, 0.4)
+    c.block(0.0, -20.0, 11.0, 11.0, 20.0, 47.0)
+    c.block(0.0, -20.0, 12.4, 12.4, 47.0, 48.2)
+    for e in 0u32..4u32 {
+        let keep = c.s
+        c.s = onto(keep, vec3(0.0, 0.0, -20.0), e.to_f32() * HALF_PI)
+        glow(mut c, vec3(1.0, 0.93, 0.75), 0.05)
+        c.arch(0.0, 38.2, -5.56, 6.4, 6.4, 0.0)
+        plain(mut c, vec3(0.02, 0.02, 0.02), 0.4)
+        c.bar(vec3(0.0, 41.4, -5.66), vec3(0.4, 44.2, -5.66), 0.12)
+        c.bar(vec3(0.0, 41.4, -5.66), vec3(1.6, 41.0, -5.66), 0.16)
+        c.s = keep
+    }
+    for i in 0u32..4u32 { let a = if i % 2u32 == 0u32 { -5.2 } else { 5.2 }; let b = -20.0 + (if i < 2u32 { -5.2 } else { 5.2 }); stone(mut c, tan1, 0.4); c.cyl(a, b, 1.2, 1.2, 40.0, 51.0, 8u32); c.paint(5.0, slate); c.cyl(a, b, 1.4, 0.05, 51.0, 55.0, 8u32) }
+    stone(mut c, tan1, 0.3)
+    c.cyl(0.0, -20.0, 3.6, 3.4, 48.0, 55.0, 8u32)
+    c.paint(5.0, slate)
+    c.dome(0.0, -20.0, 4.0, 5.0, 55.0, 14u32)
+    c.cyl(0.0, -20.0, 0.6, 0.05, 59.5, 66.0, 8u32)
+}
+/// St Giles': a church under a crown of stone.
+@no_alloc
+fn kirk(mut c: Clay) {
+    let grey = vec3(0.32, 0.275, 0.215)
+    let slate = vec3(0.10, 0.105, 0.115)
+    stone(mut c, grey, 0.5)
+    c.slab(vec3(-34.0, -3.0, -11.0), vec3(34.0, 15.0, 11.0), false)
+    c.slab(vec3(-11.0, -3.0, -24.0), vec3(11.0, 14.0, 24.0), false)
+    c.slab(vec3(-30.0, -3.0, -18.0), vec3(30.0, 9.0, 18.0), false)
+    c.paint(5.0, slate)
+    c.gable(0.0, 0.0, 68.0, 22.0, 15.0, 8.0, 0.0, true)
+    c.gable(0.0, 0.0, 22.0, 48.0, 14.0, 8.0, 0.0, false)
+    for e in 0u32..2u32 {
+        let keep = c.s
+        c.s = onto(keep, vec3(0.0, 0.0, 0.0), e.to_f32() * PI)
+        for i in 0u32..8u32 { let q = -26.5 + i.to_f32() * 7.57; if q.abs() > 11.5 { glow(mut c, vec3(0.9, 0.55, 0.25), 0.012); c.arch(q, 1.6, -18.06, 3.0, 6.2, 0.6); stone(mut c, grey * 1.05, 0.4); c.block(q + 3.78, -18.6, 1.1, 1.8, -3.0, 10.5); spire(mut c, q + 3.78, -18.6, 1.1, 10.5, 2.6) } }
+        glow(mut c, vec3(0.75, 0.5, 0.35), 0.014)
+        c.arch(0.0, 2.0, -24.06, 8.0, 13.0, 0.7)
+        c.s = keep
+    }
+    stone(mut c, grey, 0.4)
+    c.block(0.0, 0.0, 11.5, 11.5, 10.0, 33.0)
+    plain(mut c, vec3(0.03, 0.03, 0.035), 0.4)
+    for e in 0u32..4u32 { let keep = c.s; c.s = onto(keep, vec3(0.0, 0.0, 0.0), e.to_f32() * HALF_PI); for i in 0u32..3u32 { c.arch((i.to_f32() - 1.0) * 3.2, 23.0, -5.8, 1.9, 7.5, 0.6) }; stone(mut c, grey, 0.3); teeth(mut c, -5.4, -5.4, 4.4, -5.4, 33.0, 0.9); plain(mut c, vec3(0.03, 0.03, 0.035), 0.4); c.s = keep }
+    // Eight flying ribs that meet in the air.
+    stone(mut c, grey * 1.05, 0.4)
+    for i in 0u32..8u32 {
+        let a = i.to_f32() * 0.7854
+        let r = if i % 2u32 == 0u32 { 5.6 } else { 7.4 }
+        let d = vec3(a.cos(), 0.0, a.sin())
+        c.tube([d * r + vec3(0.0, 33.0, 0.0), d * (r * 0.72) + vec3(0.0, 38.5, 0.0), d * (r * 0.25) + vec3(0.0, 42.0, 0.0), vec3(0.0, 43.0, 0.0)], 4u32, 3u32, 0.55, 0.55, 6u32)
+        spire(mut c, d.x * r, d.z * r, 1.5, 33.0, 6.0)
+        spire(mut c, d.x * r * 0.6, d.z * r * 0.6, 0.8, 40.0, 3.0)
+    }
+    c.block(0.0, 0.0, 2.2, 2.2, 42.0, 47.0)
+    spire(mut c, 0.0, 0.0, 2.6, 47.0, 7.5)
+}
+/// Twelve columns that never became a temple, and a telescope of stone.
+@no_alloc
+fn calton(mut c: Clay, l: Land, x: f32, z: f32) {
+    let pale = vec3(0.36, 0.325, 0.27)
+    stand(mut c, x + 16.0, ground(l, x + 16.0, z) - 0.6, z, -0.5, 1.0)
+    stone(mut c, pale, 0.5)
+    for i in 0u32..3u32 { c.slab(vec3(-24.0 + i.to_f32() * 0.8, -4.0, -7.0 + i.to_f32() * 0.8), vec3(24.0 - i.to_f32() * 0.8, 0.8 + i.to_f32() * 0.7, 9.0), false) }
+    for i in 0u32..8u32 { c.cyl(-19.6 + i.to_f32() * 5.6, -3.0, 1.15, 0.85, 2.2, 12.8, 14u32); c.block(-19.6 + i.to_f32() * 5.6, -3.0, 2.6, 2.6, 12.8, 13.5) }
+    for i in 0u32..4u32 { let q = if i % 2u32 == 0u32 { -19.6 } else { 19.6 }; let b = if i < 2u32 { 2.2 } else { 7.2 }; c.cyl(q, b, 1.15, 0.85, 2.2, 12.8, 14u32) }
+    c.slab(vec3(-21.4, 13.5, -4.6), vec3(21.4, 16.8, -1.4), true)
+    c.slab(vec3(-21.4, 13.5, -1.4), vec3(-17.8, 16.8, 8.6), true)
+    c.slab(vec3(17.8, 13.5, -1.4), vec3(21.4, 16.8, 8.6), true)
+    stand(mut c, x - 26.0, ground(l, x - 26.0, z - 12.0) - 1.0, z - 12.0, 0.0, 1.0)
+    stone(mut c, pale * 0.9, 0.5)
+    c.cyl(0.0, 0.0, 8.0, 8.0, -4.0, 5.0, 16u32)
+    c.cyl(0.0, 0.0, 3.8, 3.3, 5.0, 24.0, 18u32)
+    c.cyl(0.0, 0.0, 4.4, 4.4, 24.0, 25.4, 18u32)
+    c.cyl(0.0, 0.0, 2.8, 2.4, 25.4, 32.0, 16u32)
+    c.bar(vec3(0.0, 32.0, 0.0), vec3(0.0, 40.0, 0.0), 0.12)
+    plain(mut c, vec3(0.2, 0.2, 0.2), 0.5)
+    c.egg(vec3(0.0, 36.0, 0.0), vec3(0.9, 0.9, 0.9), 0.0, TAU, 0.0 - HALF_PI, HALF_PI, 8u32)
+}
+
+impl Clay {
+    /// A stretched onion of lead on a turret.
+    @no_alloc
+    fn lathe_at(mut self, x: f32, z: f32, r: f32, y: f32, h: f32) {
+        let keep = self.s
+        self.s = onto(keep, vec3(x, 0.0, z), 0.0)
+        self.lathe([vec2(r, y), vec2(r * 0.92, y + h * 0.18), vec2(r * 0.55, y + h * 0.42), vec2(r * 0.30, y + h * 0.60), vec2(r * 0.22, y + h * 0.85), vec2(0.02, y + h * 1.25)], 6u32, 16u32)
+        self.s = keep
+    }
+    /// The half of a drum that looks towards -z.
+    @no_alloc
+    fn lathe_half(mut self, x: f32, z: f32, r: f32, y0: f32, y1: f32) {
+        let keep = self.s
+        self.s = onto(keep, vec3(x, 0.0, z), 0.0)
+        self.lathe_arc([vec2(r, y0), vec2(r, y1), vec2(r - 1.0, y1)], 3u32, 20u32, HALF_PI, HALF_PI * 3.0)
+        self.s = keep
+    }
+    /// The rim of a basin.
+    @no_alloc
+    fn lathe_ring(mut self, x: f32, z: f32, r: f32, inner: f32, h: f32) {
+        let keep = self.s
+        self.s = onto(keep, vec3(x, 0.0, z), 0.0)
+        self.lathe([vec2(r, 0.0), vec2(r, h), vec2(inner, h), vec2(inner, 0.0)], 4u32, 28u32)
+        self.s = keep
+    }
+}

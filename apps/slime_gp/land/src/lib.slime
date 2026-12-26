@@ -1,0 +1,245 @@
+//! The ground a city stands on: hills that meet the road wherever it runs,
+//! water, parks, and the places where nothing else may be built.
+use gp_math.*
+use gp_mesh.{Clay}
+use gp_track.{Track, SINGAPORE, LONDON, ISTANBUL, MONACO, EDINBURGH, far_from, map_cell}
+use gp_render.{Scene, part_open, part_close, K_GROUND, K_WATER, K_WORLD}
+
+pub const SIDE: u32 = 145u32
+pub const CELL: f32 = 16.0
+pub const MAX_KEEP: u32 = 96u32
+pub struct Land {
+    pub city: u32,
+    pub x0: f32, pub z0: f32,
+    pub h: [f32; 21025],
+    /// Circles kept free: x, z, radius.
+    pub keep: [vec3; 96], pub nk: u32,
+}
+
+/// How far inside open water a place lies, in metres; negative on land.
+@no_alloc
+pub fn water(c: u32, x: f32, z: f32) -> f32 {
+    let bend = (z * 0.011).sin() * 9.0 + (x * 0.013).sin() * 9.0
+    match c {
+        // Marina Bay fills the lower hollow of the S and opens to the west.
+        0u32 => max(min(min(418.0 - x, z - 206.0), 396.0 - z), min(-78.0 - x + bend, 1500.0)),
+        // The Thames passes below the foot of the L.
+        1u32 => min(-62.0 - z + bend + 0.00018 * sq(x - 380.0) * (if x > 380.0 { 0.6 } else { 0.25 }), z + 330.0 - bend),
+        // The Bosphorus lies east of the stem.
+        2u32 => max(min(min(x - 470.0, z - 214.0), 806.0 - z), x - 712.0 - bend),
+        // The harbour: south of the legs and up between them.
+        3u32 => max(-52.0 - z + bend * 0.5, max(tri(x, z, 186.0, 330.0), tri(x, z, 510.0, 654.0))),
+        _ => -999.0
+    }
+}
+@no_alloc
+fn tri(x: f32, z: f32, a: f32, b: f32) -> f32 { min(min(x - a, b - x), 96.0 - z) }
+
+/// The shape of the country beyond the road, added to the height it has there.
+@no_alloc
+fn relief(c: u32, x: f32, z: f32, far: f32) -> f32 {
+    let n = fbm(x * 0.0021, z * 0.0021, 4u32, 11)
+    let k = sstep(60.0, 420.0, far)
+    match c {
+        0u32 => (n - 0.45) * 6.0 * k,
+        1u32 => (n - 0.45) * 14.0 * k,
+        2u32 => (sstep(150.0, -700.0, x) * 62.0 + sstep(1050.0, 1700.0, z) * 70.0) * (0.5 + n) * k + (n - 0.5) * 16.0 * k,
+        3u32 => sstep(760.0, 1500.0, z) * 330.0 * (0.45 + 1.1 * n) * k + sstep(900.0, 1500.0, x) * 160.0 * n * k * sstep(0.0, 300.0, z) + sstep(-60.0, -900.0, x) * 150.0 * n * k * sstep(200.0, 500.0, z) + rock(x, z),
+        _ => crag(x, z) + (n - 0.45) * 30.0 * k + sstep(1500.0, 700.0, len2(x - 1250.0, z + 260.0)) * 235.0 * (0.62 + 0.6 * ridge(x * 0.0017, z * 0.0017, 4u32, 5)) * sstep(120.0, 420.0, far) + 52.0 * sstep(210.0, 60.0, len2(x - 930.0, z - 860.0))
+    }
+}
+/// Le Rocher: a flat topped cliff west of the harbour.
+@no_alloc
+fn rock(x: f32, z: f32) -> f32 {
+    let d = max((x + 270.0).abs() / 150.0, (z - 90.0).abs() / 190.0) + (fbm(x * 0.012, z * 0.012, 3u32, 3) - 0.5) * 0.35
+    54.0 * sstep(1.02, 0.86, d)
+}
+/// Castle Rock: steep on three sides, falling to the east.
+@no_alloc
+fn crag(x: f32, z: f32) -> f32 {
+    let dx = x + 245.0
+    let d = len2(dx / 135.0, (z - 520.0) / 115.0) + (fbm(x * 0.014, z * 0.014, 3u32, 8) - 0.5) * 0.40
+    72.0 * sstep(1.05, 0.72, d)
+}
+
+@no_alloc
+pub fn keep_out(mut l: Land, x: f32, z: f32, r: f32) { if l.nk < MAX_KEEP { l.keep[l.nk] = vec3(x, z, r); l.nk += 1u32 } }
+@no_alloc
+pub fn is_kept(l: Land, x: f32, z: f32, r: f32) -> bool {
+    for i in 0u32..l.nk { if sq(l.keep[i].x - x) + sq(l.keep[i].y - z) < sq(l.keep[i].z + r) { return true } }
+    false
+}
+
+/// Height of the ground. Close to the road it lies a little lower, under the
+/// strips that belong to the road.
+@no_alloc
+pub fn ground(l: Land, x: f32, z: f32) -> f32 {
+    let u = clamp((x - l.x0) / CELL, 0.0, 143.99)
+    let v = clamp((z - l.z0) / CELL, 0.0, 143.99)
+    let i = fu(u)
+    let j = fu(v)
+    let k = j * SIDE + i
+    let a = u - i.to_f32()
+    let b = v - j.to_f32()
+    lerpf(lerpf(l.h[k], l.h[k + 1u32], a), lerpf(l.h[k + SIDE], l.h[k + SIDE + 1u32], a), b)
+}
+/// Heights for rows `a..b` of the grid.
+@no_alloc
+pub fn raise(mut l: Land, t: Track, a: u32, b: u32) {
+    l.city = t.city
+    l.x0 = t.mx - 72.0 * CELL
+    l.z0 = t.mz - 72.0 * CELL
+    for j in a..b {
+        for i in 0u32..SIDE {
+            let x = l.x0 + i.to_f32() * CELL
+            let z = l.z0 + j.to_f32() * CELL
+            let mut s = 0.0
+            let mut w = 0.0
+            let mut near = 1000000000.0
+            let mut at = 0u32
+            let mut q = 0u32
+            while q < t.n {
+                let d = sq(t.x[q] - x) + sq(t.z[q] - z)
+                let e = 1.0 / ((d + 60.0) * (d + 60.0))
+                s += t.y[q] * e
+                w += e
+                if d < near { near = d; at = q }
+                q += 9u32
+            }
+            let far = far_from(t, x, z)
+            let mut h = s / w + relief(t.city, x, z, far)
+            let sea = water(t.city, x, z)
+            h = lerpf(h, -5.0, sstep(-10.0, 9.0, sea))
+            // Under the road's own strips.
+            h = lerpf(h, min(h, t.y[at] - 1.3), sstep(34.0, 24.0, far))
+            l.h[j * SIDE + i] = h
+        }
+    }
+}
+
+/// What covers the ground: 0 paving, 1 grass, 2 rock, 3 sand.
+@no_alloc
+pub fn cover(l: Land, x: f32, z: f32) -> u32 {
+    let n = fbm(x * 0.0063, z * 0.0063, 3u32, 21)
+    match l.city {
+        0u32 => if (x > 690.0 && n > 0.36) || n > 0.62 { 1u32 } else { 0u32 },
+        1u32 => if n > 0.60 || (x > 215.0 && x < 330.0 && z > 215.0 && z < 470.0) { 1u32 } else { 0u32 },
+        2u32 => if n > 0.54 { 1u32 } else { 0u32 },
+        3u32 => if z > 880.0 && n > 0.40 { 2u32 } else if n > 0.60 { 1u32 } else { 0u32 },
+        _ => if n > 0.50 || (x > 180.0 && z > 610.0 && z < 840.0) || x > 760.0 || x < -60.0 { 1u32 } else { 0u32 }
+    }
+}
+@no_alloc
+pub fn grass_tint(c: u32) -> vec3 {
+    match c { 0u32 => vec3(0.075, 0.120, 0.035), 1u32 => vec3(0.085, 0.130, 0.040), 2u32 => vec3(0.115, 0.125, 0.050), 3u32 => vec3(0.110, 0.130, 0.050), _ => vec3(0.115, 0.120, 0.042) }
+}
+@no_alloc
+pub fn paving_tint(c: u32) -> vec3 {
+    match c { 0u32 => vec3(0.23, 0.22, 0.21), 1u32 => vec3(0.24, 0.235, 0.22), 2u32 => vec3(0.29, 0.26, 0.22), 3u32 => vec3(0.36, 0.33, 0.29), _ => vec3(0.20, 0.195, 0.185) }
+}
+@no_alloc
+fn slope(l: Land, x: f32, z: f32) -> vec3 {
+    let e = 8.0
+    norm3(vec3(ground(l, x - e, z) - ground(l, x + e, z), e * 2.0, ground(l, x, z - e) - ground(l, x, z + e)))
+}
+/// The land as tiles of 24 x 24 cells; `k` counts them, 36 in all.
+@no_alloc
+pub fn tile(l: Land, t: Track, mut s: Scene, mut c: Clay, k: u32) {
+    let i0 = (k % 6u32) * 24u32
+    let j0 = (k / 6u32) * 24u32
+    for kind in 0u32..3u32 {
+        match kind {
+            0u32 => { c.paint(15.0, paving_tint(l.city)); c.knobs(0.0, 0.0, 0.0) }
+            1u32 => { c.paint(16.0, grass_tint(l.city)); c.knobs(0.0, 0.0, 0.0) }
+            _ => { c.paint(17.0, vec3(0.42, 0.38, 0.32)); c.knobs(0.8, 0.0, 0.0) }
+        }
+        part_open(mut s, c)
+        for j in j0..j0 + 24u32 { for i in i0..i0 + 24u32 {
+            let x = l.x0 + i.to_f32() * CELL
+            let z = l.z0 + j.to_f32() * CELL
+            let mx = x + 8.0
+            let mz = z + 8.0
+            if water(l.city, mx, mz) > 24.0 { continue }
+            let m = slope(l, mx, mz)
+            let mut q = cover(l, mx, mz)
+            if m.y < 0.80 { q = 2u32 }
+            if q != kind { continue }
+            if far_from(t, mx, mz) < 5.0 { continue }
+            let a = land_vert(mut c, l, x, z)
+            let b = land_vert(mut c, l, x, z + CELL)
+            let d = land_vert(mut c, l, x + CELL, z + CELL)
+            let e = land_vert(mut c, l, x + CELL, z)
+            c.quad4(a, b, d, e)
+        } }
+        part_close(mut s, c, if kind == 2u32 { K_WORLD } else { K_GROUND }, 6000.0, kind == 2u32)
+    }
+}
+@no_alloc
+fn land_vert(mut c: Clay, l: Land, x: f32, z: f32) -> u32 { c.vert(vec3(x, ground(l, x, z), z), slope(l, x, z), x, z) }
+
+/// Water out to the horizon, finer close by, and a wide skirt of far country.
+@no_alloc
+pub fn sea(l: Land, mut s: Scene, mut c: Clay) {
+    let col = match l.city { 0u32 => vec3(0.006, 0.016, 0.018), 1u32 => vec3(0.050, 0.045, 0.028), 2u32 => vec3(0.008, 0.035, 0.045), 3u32 => vec3(0.004, 0.060, 0.085), _ => vec3(0.02, 0.03, 0.03) }
+    let mx = l.x0 + 72.0 * CELL
+    let mz = l.z0 + 72.0 * CELL
+    if l.city != EDINBURGH {
+        c.paint(12.0, col)
+        c.knobs(if l.city == MONACO { 0.55 } else { 0.35 }, 0.0, 0.0)
+        part_open(mut s, c)
+        let g = 300.0
+        for j in 0u32..24u32 { for i in 0u32..24u32 {
+            let x = mx + (i.to_f32() - 12.0) * g
+            let z = mz + (j.to_f32() - 12.0) * g
+            // Leave out what lies under land.
+            let mut any = false
+            for q in 0u32..25u32 { if water(l.city, x + (q % 5u32).to_f32() * g * 0.25, z + (q / 5u32).to_f32() * g * 0.25) > -30.0 { any = true } }
+            if any { c.quad(vec3(x, 0.0, z), vec3(x, 0.0, z + g), vec3(x + g, 0.0, z + g), vec3(x + g, 0.0, z)) }
+        } }
+        part_close(mut s, c, K_WATER, 9000.0, false)
+    }
+    // Far country: rings of ground from the edge of the map outwards.
+    let grass = if l.city == MONACO || l.city == ISTANBUL { vec3(0.30, 0.27, 0.21) } else { vec3(0.16, 0.16, 0.13) }
+    c.paint(17.0, grass)
+    c.knobs(0.9, 0.0, 0.0)
+    part_open(mut s, c)
+    let v0 = c.v
+    let i0 = c.i
+    let sides = 96u32
+    for r in 0u32..12u32 {
+        let f = r.to_f32() / 11.0
+        for a in 0u32..sides + 1u32 {
+            let an = a.to_f32() / sides.to_f32() * TAU
+            let dx = an.sin()
+            let dz = an.cos()
+            // From the square rim of the map out to nine kilometres.
+            let rim = 1140.0 / max(dx.abs(), dz.abs())
+            let d = rim + (9000.0 - rim) * f * f
+            let x = mx + dx * d
+            let z = mz + dz * d
+            let hill = far_hill(l.city, x, z) * sat(f * 3.5)
+            let mut y = if r == 0u32 { ground(l, x, z) - 0.2 } else { hill + 6.0 }
+            if water(l.city, x, z) > 0.0 && far_shore(l.city, x, z) < 0.5 { y = -12.0 }
+            c.vert(vec3(x, y, z), vec3(0.0, 1.0, 0.0), x, z)
+        }
+    }
+    c.weave(v0, 12u32, sides + 1u32, true)
+    c.smooth(v0, i0)
+    part_close(mut s, c, K_WORLD, 12000.0, false)
+}
+/// 1 where land shows again across the water.
+@no_alloc
+fn far_shore(c: u32, x: f32, z: f32) -> f32 {
+    match c { 0u32 => if x < -2600.0 { 1.0 } else { 0.0 }, 1u32 => 1.0, 2u32 => if x > 1900.0 { 1.0 } else { 0.0 }, _ => 0.0 }
+}
+@no_alloc
+fn far_hill(c: u32, x: f32, z: f32) -> f32 {
+    let n = ridge(x * 0.00042, z * 0.00042, 5u32, 17)
+    match c {
+        0u32 => 22.0 * n,
+        1u32 => 70.0 * n * sstep(1500.0, 5000.0, len2(x, z)),
+        2u32 => 175.0 * n,
+        3u32 => sstep(300.0, 2300.0, z) * (260.0 + 900.0 * n) + sstep(1200.0, 3200.0, x) * 420.0 * n * sstep(-300.0, 500.0, z) + sstep(-900.0, -2600.0, x) * 380.0 * n * sstep(-200.0, 400.0, z),
+        _ => 60.0 + 330.0 * n * sstep(900.0, 4200.0, len2(x - 300.0, z - 500.0)) * (if z > 1500.0 { 0.35 } else { 1.0 })
+    }
+}

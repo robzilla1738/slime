@@ -1,0 +1,10 @@
+[package]
+name = "gp_props"
+version = "1.0.0"
+edition = "2026"
+[lib]
+path = "src/lib.slime"
+[dependencies]
+gp_math = { path = "../math" }
+gp_mesh = { path = "../mesh" }
+gp_render = { path = "../render" }

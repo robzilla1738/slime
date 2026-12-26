@@ -1,0 +1,20 @@
+[package]
+name = "gp_world"
+version = "1.0.0"
+edition = "2026"
+[lib]
+path = "src/lib.slime"
+[dependencies]
+gp_math = { path = "../math" }
+gp_wire = { path = "../wire" }
+gp_mesh = { path = "../mesh" }
+gp_track = { path = "../track" }
+gp_land = { path = "../land" }
+gp_trackside = { path = "../trackside" }
+gp_render = { path = "../render" }
+gp_props = { path = "../props" }
+gp_yard = { path = "../yard" }
+gp_town = { path = "../town" }
+gp_marks = { path = "../marks" }
+gp_car = { path = "../car" }
+gp_font = { path = "../font" }

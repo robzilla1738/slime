@@ -1,0 +1,297 @@
+//! Builds a city, a little in every frame, so that the page never stands
+//! still: circuit, land, road, stands, landmarks, streets, trees, lamps.
+use gp_math.*
+use gp_wire.{c_upload, dyn_take, SRC_DYN}
+use gp_mesh.{Clay, stand_id, onto}
+use gp_track.{Track, SINGAPORE, LONDON, ISTANBUL, MONACO, EDINBURGH, build, spot, at, far_from}
+use gp_land.{Land, raise, tile, sea, SIDE, keep_out, is_kept, water, ground}
+use gp_trackside.*
+use gp_render.*
+use gp_props.*
+use gp_yard.{Yard, yard_clear, put, light, sort, send, send_lights}
+use gp_town.{Plan, plan_clear, frontage, quarter, plant_road, plant_parks}
+use gp_marks.{reserve, landmark}
+use gp_car.{sculpt, PARTS}
+use gp_font.{write_name, write_number}
+
+pub struct World {
+    pub t: Track, pub l: Land, pub p: Plan, pub y: Yard,
+    /// What is being built, how far that stage has come, and whether all is done.
+    pub stage: u32, pub sub: u32, pub ready: bool, pub share: f32,
+    /// Shapes that every city uses stay in the buffers.
+    v: u32, i: u32, pub formed: bool,
+    pub start: vec3, pub start_yaw: f32,
+}
+/// The side of the lamp grid's squares, in metres.
+pub const LAMP_CELL: f32 = 24.0
+
+@no_alloc
+pub fn blank_world(mut w: World) { w.stage = 0u32; w.sub = 0u32; w.ready = false; w.share = 0.0; w.formed = false; w.v = 0u32; w.i = 0u32 }
+
+/// Shapes placed by instances, sculpted once: car parts, then props.
+/// True when there is nothing left to sculpt.
+@no_alloc
+pub fn form_step(mut o: World, mut s: Scene, mut c: Clay, mut w: [u32], k: u32) -> bool {
+    if k == 0u32 { scene_clear(mut s) }
+    c.clear()
+    c.base = s.v
+    if k < PARTS {
+        for l in 0u32..3u32 {
+            sculpt(mut c, k, if l == 0u32 { 1.0 } else if l == 1u32 { 0.55 } else { 0.28 })
+            form_close(mut s, c, k, l, K_CAR, 20.0, true)
+        }
+    } else { let f = FIRST + k - PARTS; if f <= LAST { sculpt_form(mut s, mut c, f) } }
+    flush(mut w, mut s, c)
+    if k == PARTS + LAST - FIRST { o.v = s.v; o.i = s.i; o.formed = true; return true }
+    false
+}
+
+/// Names on boards, cars and shirts.
+@no_alloc
+pub fn send_names(mut w: [u32], mut d: [u32]) {
+    let at = dyn_take(mut d, NAMES * 24u32, 4u32)
+    for i in 0u32..NAMES * 24u32 { d[at + i] = 0u32 }
+    for i in 0u32..BOARDS { write_name(mut d[at.to_usize()..], i, board_name(i)) }
+    for i in 0u32..10u32 { write_name(mut d[at.to_usize()..], 20u32 + i, team_name(i)) }
+    for i in 0u32..100u32 { write_number(mut d[at.to_usize()..], 40u32 + i, i) }
+    c_upload(mut w, B_WORD, 0u32, SRC_DYN, at, NAMES * 24u32)
+}
+@no_alloc
+pub fn team_name(k: u32) -> str {
+    match k {
+        0u32 => "SLIME", 1u32 => "FERROUS", 2u32 => "LLAMA LLVM", 3u32 => "BORROW", 4u32 => "NAGA",
+        5u32 => "WASMITE", 6u32 => "COLUMNA", 7u32 => "ARENA", 8u32 => "SIMDIA", _ => "ZERO GC"
+    }
+}
+
+/// Start over with another city. Everything on the ground goes.
+@no_alloc
+pub fn world_open(mut o: World, mut s: Scene) {
+    o.stage = 1u32
+    o.sub = 0u32
+    o.ready = false
+    o.share = 0.0
+    s.np = 0u32
+    s.ng = 0u32
+    s.v = o.v
+    s.i = o.i
+    s.still = STILL_INST
+}
+
+@no_alloc
+fn stand_fits(t: Track, l: Land, s: f32, sg: f32, long: f32) -> bool {
+    for i in 0u32..5u32 {
+        let u = s + (i.to_f32() * 0.25 - 0.5) * long
+        let w = at(if sg < 0.0 { t.wl } else { t.wr }, t, u)
+        for j in 0u32..3u32 {
+            let q = spot(t, u, sg * (w + 3.0 + j.to_f32() * 6.5))
+            if water(t.city, q.x, q.z) > -6.0 || is_kept(l, q.x, q.z, 0.0) { return false }
+            if far_from(t, q.x, q.z) < w + 1.5 + j.to_f32() * 5.6 { return false }
+        }
+    }
+    true
+}
+@no_alloc
+fn stands(mut o: World, mut s: Scene, mut c: Clay, k: u32) -> bool {
+    let big = if o.t.city == MONACO { 11u32 } else { 14u32 }
+    if k < 3u32 {
+        let u = 30.0 - k.to_f32() * 78.0
+        if stand_fits(o.t, o.l, u, -1.0, 70.0) { grandstand(o.t, mut o.l, mut s, mut c, u, -1.0, 70.0, big, true) }
+        return true
+    }
+    let q = (k - 3u32) / 2u32
+    if q >= o.t.turns { return false }
+    let n = o.t.turn[q]
+    if n.angle < 0.8 { return true }
+    let sg = 0.0 - n.side
+    // Before the corner, and after it.
+    let u = if k % 2u32 == 1u32 { n.from - 62.0 } else { n.to + 55.0 }
+    if hash2(q.to_i32(), k.to_i32(), o.t.city.to_i32()) < 0.38 { return true }
+    if stand_fits(o.t, o.l, u, sg, 52.0) { grandstand(o.t, mut o.l, mut s, mut c, u, sg, 52.0, 10u32, k % 3u32 != 0u32) }
+    true
+}
+@no_alloc
+fn furniture(mut o: World) {
+    let c = o.t.city
+    let white = vec3(1.0, 1.0, 1.0)
+    // Light: masts for the night race, street lamps for the others.
+    let gap = if c == SINGAPORE { 31.0 } else { 44.0 }
+    let n = fu(o.t.len / gap)
+    for i in 0u32..n {
+        let u = (i.to_f32() + 0.5) * o.t.len / n.to_f32()
+        let sg = if i % 2u32 == 0u32 { -1.0 } else { 1.0 }
+        let w = at(if sg < 0.0 { o.t.wl } else { o.t.wr }, o.t, u)
+        let p = spot(o.t, u, sg * (w + 1.5))
+        let yaw = atan2(at(o.t.tx, o.t, u), at(o.t.tz, o.t, u))
+        if water(c, p.x, p.z) > 3.0 && c != SINGAPORE { continue }
+        if c == SINGAPORE {
+            put(mut o.y, FLOOD, p + vec3(0.0, 0.1, 0.0), 1.0, if sg < 0.0 { yaw } else { yaw + PI }, white)
+            let h = spot(o.t, u, sg * (w - 2.8))
+            light(mut o.y, h + vec3(0.0, 9.5, 0.0), 44.0, vec3(250.0, 262.0, 285.0), vec3(0.0, -1.0, 0.0), 0.12)
+        } else {
+            put(mut o.y, LAMP, p + vec3(0.0, 0.1, 0.0), 1.0, yaw, white)
+            if c == ISTANBUL { light(mut o.y, p + vec3(0.0, 7.3, 0.0), 26.0, vec3(62.0, 40.0, 19.0), vec3(0.0, -1.0, 0.0), 0.0) }
+        }
+    }
+    // The pit lane and the stands are lit as well.
+    if c == SINGAPORE || c == ISTANBUL {
+        for i in 0u32..8u32 { let p = spot(o.t, -8.0 - i.to_f32() * 20.0, o.t.wr[0] + 6.0); light(mut o.y, p + vec3(0.0, 5.0, 0.0), 20.0, vec3(48.0, 46.0, 42.0), vec3(0.6, -1.0, 0.0), -0.2) }
+    }
+    // Screens before the slow corners, flags along the start.
+    for q in 0u32..o.t.turns {
+        let m = o.t.turn[q]
+        if m.angle < 1.0 || q % 2u32 == 1u32 { continue }
+        let sg = 0.0 - m.side
+        let u = m.at
+        let w = at(if sg < 0.0 { o.t.wl } else { o.t.wr }, o.t, u)
+        let p = spot(o.t, u, sg * (w + 4.5))
+        if water(c, p.x, p.z) > -3.0 || is_kept(o.l, p.x, p.z, 4.0) || far_from(o.t, p.x, p.z) < w + 2.0 { continue }
+        let back = spot(o.t, m.from - 40.0, 0.0)
+        put(mut o.y, SCREEN, p, 1.0, atan2(p.x - back.x, p.z - back.z), white)
+        keep_out(mut o.l, p.x, p.z, 6.0)
+        if c == SINGAPORE { light(mut o.y, p + vec3(0.0, 6.0, 0.0) + norm3(back - p) * 3.0, 30.0, vec3(30.0, 60.0, 90.0), back - p, 0.0) }
+    }
+    for i in 0u32..22u32 {
+        let u = -150.0 + i.to_f32() * 9.0
+        let p = spot(o.t, u, 0.0 - at(o.t.wl, o.t, u) - 1.3)
+        let k = i % 5u32
+        let col = match k { 0u32 => vec3(0.10, 0.62, 0.06), 1u32 => vec3(0.80, 0.80, 0.78), 2u32 => vec3(0.05, 0.12, 0.50), 3u32 => vec3(0.80, 0.45, 0.02), _ => vec3(0.60, 0.03, 0.05) }
+        put(mut o.y, FLAG, p + vec3(0.0, 0.15, 0.0), 1.0, atan2(o.t.tx[0], o.t.tz[0]), col)
+    }
+    match c {
+        1u32 => {
+            let mut g = rng(9u32)
+            for i in 0u32..60u32 {
+                let u = g.next() * o.t.len
+                let sg = if g.chance(0.5) { -1.0 } else { 1.0 }
+                let w = at(if sg < 0.0 { o.t.wl } else { o.t.wr }, o.t, u)
+                let p = spot(o.t, u, sg * (w + 5.6))
+                if water(c, p.x, p.z) > -4.0 || is_kept(o.l, p.x, p.z, 2.0) || far_from(o.t, p.x, p.z) < w + 4.0 { continue }
+                let yaw = atan2(at(o.t.tx, o.t, u), at(o.t.tz, o.t, u))
+                if i % 2u32 == 0u32 { put(mut o.y, BUS, p + vec3(0.0, 0.14, 0.0), 1.0, yaw, white) } else { put(mut o.y, PHONE, spot(o.t, u, sg * (w + 2.2)) + vec3(0.0, 0.13, 0.0), 1.0, yaw, white) }
+            }
+        }
+        2u32 => {
+            for i in 0u32..9u32 { put(mut o.y, FERRY, vec3(800.0 + (i % 3u32).to_f32() * 170.0 + hash2(i.to_i32(), 1, 1) * 90.0, 0.0, 60.0 + (i / 3u32).to_f32() * 330.0 + hash2(i.to_i32(), 2, 1) * 120.0), 1.0, hash2(i.to_i32(), 3, 1) * TAU, white) }
+            for i in 0u32..3u32 { put(mut o.y, YACHT, vec3(520.0 + i.to_f32() * 32.0, 0.0, 290.0 + i.to_f32() * 160.0), 0.8, 0.4 + i.to_f32(), white) }
+        }
+        3u32 => {
+            let mut g = rng(33u32)
+            // Berths along the pontoons, big ones further out.
+            for i in 0u32..4u32 {
+                let q = 200.0 + i.to_f32() * 145.0
+                for j in 0u32..9u32 { for e in 0u32..2u32 {
+                    if g.chance(0.12) { continue }
+                    let sg = if e == 0u32 { -1.0 } else { 1.0 }
+                    let k = g.range(0.55, 1.05)
+                    put(mut o.y, YACHT, vec3(q + sg * (2.4 + 19.0 * k), 0.0, -78.0 - j.to_f32() * 14.0), k, sg * HALF_PI, white)
+                } }
+            }
+            for i in 0u32..6u32 { put(mut o.y, YACHT, vec3(208.0 + i.to_f32() * 16.0, 0.0, 20.0 + 12.0 * g.next()), 0.62, 0.0, white); put(mut o.y, YACHT, vec3(538.0 + i.to_f32() * 16.0, 0.0, 20.0 + 12.0 * g.next()), 0.62, 0.0, white) }
+            for i in 0u32..14u32 { put(mut o.y, YACHT, vec3(-500.0 + g.next() * 1900.0, 0.0, -330.0 - g.next() * 700.0), g.range(1.0, 1.9), g.next() * TAU, white) }
+        }
+        0u32 => { for i in 0u32..7u32 { put(mut o.y, YACHT, vec3(40.0 + i.to_f32() * 38.0, 0.0, 268.0 + (i * 37u32 % 80u32).to_f32()), 0.6, i.to_f32() * 1.3, white) } }
+        _ => {}
+    }
+    // Tents behind the pits.
+    for i in 0u32..14u32 {
+        let u = -150.0 + i.to_f32() * 11.0
+        let p = spot(o.t, u, o.t.wr[0] + 34.0)
+        if far_from(o.t, p.x, p.z) < 26.0 || water(c, p.x, p.z) > -5.0 { continue }
+        if c == SINGAPORE { continue }
+        put(mut o.y, TENT, p + vec3(0.0, 0.1, 0.0), 1.0, atan2(o.t.tx[0], o.t.tz[0]), white)
+        keep_out(mut o.l, p.x, p.z, 5.0)
+    }
+}
+
+/// Carry on building. Call once per frame until `ready`.
+@no_alloc
+pub fn world_step(mut o: World, mut s: Scene, mut c: Clay, mut w: [u32], mut d: [u32], city: u32) {
+    if o.ready || o.stage == 0u32 { return }
+    c.clear()
+    c.base = s.v
+    let k = o.sub
+    o.sub = k + 1u32
+    let mut next = false
+    match o.stage {
+        1u32 => {
+            build(mut o.t, city)
+            o.l.nk = 0u32
+            o.start = spot(o.t, 0.0, 0.0)
+            o.start_yaw = atan2(o.t.tx[0], o.t.tz[0])
+            plan_clear(mut o.p, o.t)
+            yard_clear(mut o.y, o.t.mx - 1152.0, o.t.mz - 1152.0)
+            next = true
+        }
+        2u32 => { raise(mut o.l, o.t, k * 13u32, min(k * 13u32 + 13u32, SIDE)); next = k * 13u32 + 13u32 >= SIDE }
+        3u32 => {
+            let mut j = k * 6u32
+            while j < k * 6u32 + 6u32 && j < runs(o.t) { road(o.t, o.l, mut s, mut c, j); walls(o.t, mut s, mut c, j); j += 1u32 }
+            next = j >= runs(o.t)
+        }
+        4u32 => {
+            if k == 0u32 {
+                reserve(mut o.l)
+                pits(o.t, mut o.l, mut s, mut c)
+                gantry(o.t, mut s, mut c)
+                countdown(o.t, mut s, mut c)
+                soft_barriers(o.t, mut s, mut c)
+                for i in 0u32..3u32 { footbridge(o.t, mut o.l, mut s, mut c, o.t.len * (0.17 + 0.29 * i.to_f32()), 3u32 + i * 5u32) }
+            } else {
+                let mut j = (k - 1u32) * 6u32
+                let mut more = true
+                while j < k * 6u32 && more { more = stands(mut o, mut s, mut c, j); j += 1u32 }
+                next = !more
+            }
+        }
+        5u32 => { next = !landmark(o.t, o.l, mut s, mut c, mut o.y, k) }
+        6u32 => { furniture(mut o); next = true }
+        7u32 => {
+            let u = k.to_f32() * 260.0
+            for e in 0u32..2u32 { frontage(mut o.p, o.t, o.l, mut s, mut c, if e == 0u32 { -1.0 } else { 1.0 }, u, min(u + 259.0, o.t.len)) }
+            next = u + 260.0 >= o.t.len
+        }
+        8u32 => {
+            let mut j = k * 8u32
+            while j < k * 8u32 + 8u32 && j < 256u32 { quarter(mut o.p, o.t, o.l, mut s, mut c, j); j += 1u32 }
+            next = j >= 256u32
+        }
+        9u32 => {
+            if k < 12u32 { for i in 0u32..3u32 { tile(o.l, o.t, mut s, mut c, k * 3u32 + i) } } else { sea(o.l, mut s, mut c); next = true }
+        }
+        10u32 => {
+            if k == 0u32 { plant_road(o.p, o.t, o.l, mut o.y); plant_parks(o.p, o.t, o.l, mut o.y, 5200u32); sort(mut o.y, mut s) }
+            else if k == 1u32 { send_lights(mut o.y, mut w, mut d, LAMP_CELL) }
+            else { let a = (k - 2u32) * 1800u32; send(o.y, mut w, mut d, a, 1800u32); next = a + 1800u32 >= o.y.n }
+        }
+        _ => { o.ready = true }
+    }
+    if c.v > 0u32 { flush(mut w, mut s, c) }
+    if next { o.stage += 1u32; o.sub = 0u32 }
+    let whole = match o.stage { 1u32 => 0.0, 2u32 => 0.04, 3u32 => 0.20, 4u32 => 0.32, 5u32 => 0.40, 6u32 => 0.52, 7u32 => 0.54, 8u32 => 0.68, 9u32 => 0.86, 10u32 => 0.95, _ => 1.0 }
+    o.share = min(whole + o.sub.to_f32() * 0.006, 1.0)
+}
+
+/// Light and weather of each city.
+@no_alloc
+pub fn mood_of(c: u32) -> Mood {
+    let one = vec3(1.0, 1.0, 1.0)
+    let none = vec3(0.0, 0.0, 0.0)
+    match c {
+        0u32 => Mood { sun: norm3(vec3(0.35, 0.80, -0.45)), soft: 0.02, sunc: vec3(0.10, 0.12, 0.17), night: 1.0,
+            fog: vec3(0.030, 0.026, 0.040), dense: 0.00045, fogs: vec3(0.02, 0.02, 0.03), low: 0.012, wet: 0.55, pools: 0.30, rain: 0.0, wind: 0.35,
+            zen: vec3(0.006, 0.008, 0.020), hor: vec3(0.085, 0.052, 0.060), cover: 0.45, stars: 1.0, sky: 1.0, expo: 1.0, cool: vec3(0.94, 0.98, 1.06), warm: vec3(1.05, 1.0, 0.95), glow: 0.42 },
+        1u32 => Mood { sun: norm3(vec3(-0.55, 0.50, -0.42)), soft: 0.012, sunc: vec3(3.9, 3.6, 3.1), night: 0.0,
+            fog: vec3(0.46, 0.52, 0.60), dense: 0.00075, fogs: vec3(0.55, 0.48, 0.38), low: 0.010, wet: 0.45, pools: 0.55, rain: 0.0, wind: 0.6,
+            zen: none, hor: none, cover: 0.66, stars: 0.0, sky: 1.0, expo: 0.60, cool: vec3(0.97, 1.0, 1.04), warm: vec3(1.03, 1.0, 0.96), glow: 0.30 },
+        2u32 => Mood { sun: norm3(vec3(0.62, 0.165, 0.50)), soft: 0.006, sunc: vec3(5.8, 3.1, 1.25), night: 0.0,
+            fog: vec3(0.60, 0.40, 0.33), dense: 0.00070, fogs: vec3(1.50, 0.72, 0.30), low: 0.010, wet: 0.0, pools: 0.0, rain: 0.0, wind: 0.35,
+            zen: none, hor: none, cover: 0.46, stars: 0.0, sky: 1.0, expo: 0.62, cool: vec3(0.96, 0.96, 1.07), warm: vec3(1.08, 1.0, 0.90), glow: 0.36 },
+        3u32 => Mood { sun: norm3(vec3(-0.38, 0.74, -0.55)), soft: 0.003, sunc: vec3(6.0, 5.6, 4.9), night: 0.0,
+            fog: vec3(0.42, 0.56, 0.74), dense: 0.00028, fogs: vec3(0.50, 0.46, 0.38), low: 0.006, wet: 0.0, pools: 0.0, rain: 0.0, wind: 0.45,
+            zen: none, hor: none, cover: 0.30, stars: 0.0, sky: 1.0, expo: 0.50, cool: one, warm: vec3(1.04, 1.0, 0.95), glow: 0.24 },
+        _ => Mood { sun: norm3(vec3(0.66, 0.26, -0.34)), soft: 0.02, sunc: vec3(4.4, 3.3, 2.1), night: 0.0,
+            fog: vec3(0.60, 0.58, 0.57), dense: 0.0016, fogs: vec3(1.05, 0.72, 0.42), low: 0.026, wet: 0.12, pools: 0.10, rain: 0.0, wind: 0.25,
+            zen: none, hor: none, cover: 0.52, stars: 0.0, sky: 1.0, expo: 0.62, cool: vec3(0.98, 0.99, 1.03), warm: vec3(1.06, 1.0, 0.92), glow: 0.34 }
+    }
+}

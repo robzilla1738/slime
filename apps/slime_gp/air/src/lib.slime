@@ -151,10 +151,14 @@ fn puff(p: vec3, cover: f32, noise_map: texture2d<f32>, s: sampler) -> f32 {
     let h = s01((p.y - 1.1) / 1.5)
     let a = noise_map.sample_level(s, p.xz * 0.021, 0.0)
     let b = noise_map.sample_level(s, p.xz * 0.093 + vec2(p.y * 0.05, p.y * 0.03), 0.0)
-    let c = noise_map.sample_level(s, vec2(p.x + p.y * 0.8, p.z - p.y * 0.6) * 0.31, 0.0)
+    // Three upright and level slices of the same picture stand in for a solid one.
+    let c1 = noise_map.sample_level(s, p.xz * 0.27, 0.0)
+    let c2 = noise_map.sample_level(s, vec2(p.x + p.z * 0.31, p.y * 1.25) * 0.36, 0.0)
+    let c3 = noise_map.sample_level(s, vec2(p.y * 1.25, p.z - p.x * 0.27) * 0.36 + vec2(0.37), 0.0)
+    let bite = (c1.x + c2.x + c3.x) * 0.333 * 0.62 + (c1.w + c2.w + c3.w) * 0.333 * 0.38
     let base = a.x * 0.62 + b.x * 0.38
     let body = base - (1.0 - cover) - 0.16 * h * h - 0.35 * sq(s01(1.0 - h * 7.0))
-    s01((body - (c.x * 0.5 + c.w * 0.5) * 0.13) * 5.0)
+    s01((body + 0.07 - bite * 0.30) * 5.0)
 }
 /// One side of the sky, seen from the middle of the track.
 @gpu(fragment)
@@ -171,7 +175,7 @@ pub fn f_sky(i: Flat, @binding(0, 0) @uniform frame: Frame, @binding(1, 0) noise
     if cover > 0.01 && d.y > 0.012 {
         let mut t = 1.1 / d.y
         let end = min(2.6 / d.y, t + 22.0)
-        let n = 44.0
+        let n = 88.0
         let dt = (end - t) / n
         t += dt * (0.25 + 0.5 * grain(i.clip.xy, 0.0))
         let mut thru = 1.0
@@ -179,7 +183,7 @@ pub fn f_sky(i: Flat, @binding(0, 0) @uniform frame: Frame, @binding(1, 0) noise
         let ca = dot(d, l)
         let hg = 0.30 + 0.70 * (0.51 / pow(1.49 - 1.4 * ca, 1.5)) * 0.8
         let sky_up = c * 0.6 + frame.zen.xyz + vec3(lum(c)) * 0.45
-        for j in 0u32..44u32 {
+        for j in 0u32..88u32 {
             let p = d * t + vec3(3.0, 0.0, 7.0)
             let k = puff(p, cover, noise_map, tile_samp)
             if k > 0.005 {

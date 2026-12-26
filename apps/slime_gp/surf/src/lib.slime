@@ -82,9 +82,9 @@ fn sunlit(fr: Frame, w: vec3, n: vec3, turn: f32, map: depth_texture2d, cs: comp
     let p1 = (fr.s1 * vec4(w + n * (0.05 + 0.13 * slant), 1.0)).xyz
     let p2 = (fr.s2 * vec4(w + n * (0.25 + 0.55 * slant), 1.0)).xyz
     let e = 0.004
-    let i0 = p0.x > e && p0.x < 0.33333 - e && p0.y > e * 3.0 && p0.y < 1.0 - e * 3.0
-    let i1 = p1.x > 0.33333 + e && p1.x < 0.66667 - e && p1.y > e * 3.0 && p1.y < 1.0 - e * 3.0
-    let i2 = p2.x > 0.66667 + e && p2.x < 1.0 - e && p2.y > e * 3.0 && p2.y < 1.0 - e * 3.0
+    let i0 = p0.x > e && p0.x < 0.33333 - e && p0.y > e * 3.0 && p0.y < 1.0 - e * 3.0 && p0.z > 0.0 && p0.z < 1.0
+    let i1 = p1.x > 0.33333 + e && p1.x < 0.66667 - e && p1.y > e * 3.0 && p1.y < 1.0 - e * 3.0 && p1.z > 0.0 && p1.z < 1.0
+    let i2 = p2.x > 0.66667 + e && p2.x < 1.0 - e && p2.y > e * 3.0 && p2.y < 1.0 - e * 3.0 && p2.z > 0.0 && p2.z < 1.0
     if !(i0 || i1 || i2) { return 1.0 }
     let p = if i0 { p0 } else if i1 { p1 } else { p2 }
     let rad = if i0 { 0.0014 } else if i1 { 0.0010 } else { 0.0007 }
@@ -652,7 +652,7 @@ pub fn f_car(i: CarV, @builtin(front_facing) front: bool, @binding(0, 0) @unifor
     s.ao = i.c.w
     if id < 20.5 {
         // Paint: base coat with flakes under lacquer. p: which part it is.
-        let team = floor(i.c0.w / 8.0)
+        let team = floor((i.c0.w + 0.5) / 8.0)
         let k = livery(i.l, i.ln, i.c0.w - team * 8.0, e)
         let mut c = mix(i.c0.xyz, i.c1.xyz, k.x)
         c = mix(c, i.c2.xyz, k.y)
@@ -666,13 +666,13 @@ pub fn f_car(i: CarV, @builtin(front_facing) front: bool, @binding(0, 0) @unifor
         let mut box = vec4(0.0)
         let mut p = vec2(0.0)
         if from_top {
-            if i.l.z > 1.45 && i.l.z < 2.25 { word = 40u32 + i.c1.w.to_u32(); box = vec4(0.0, -1.86, 0.22, 0.0); p = vec2(-i.l.x, -i.l.z) }
+            if i.l.z > 1.45 && i.l.z < 2.25 { word = 40u32 + (i.c1.w + 0.5).to_u32(); box = vec4(0.0, -1.86, 0.22, 0.0); p = vec2(-i.l.x, -i.l.z) }
         } else if i.l.y > 0.30 && i.l.y < 0.62 && i.l.z < 0.62 && i.l.z > -1.05 && abs(i.l.x) > 0.3 {
             word = 20u32 + team.to_u32()
             box = vec4(-0.18 * sg, 0.435, 0.145, 0.0)
             p = vec2(i.l.z * sg, i.l.y)
         } else if i.l.z < -0.55 && i.l.z > -1.75 && i.l.y > 0.60 && abs(i.l.x) < 0.3 {
-            word = 40u32 + i.c1.w.to_u32()
+            word = 40u32 + (i.c1.w + 0.5).to_u32()
             box = vec4(-1.02 * sg, 0.735, 0.16, 0.0)
             p = vec2(i.l.z * sg, i.l.y)
         }

@@ -1,0 +1,137 @@
+//! Lists of what a city places many times: instances of shapes, sorted into
+//! groves that can be skipped together, and lamps, sorted into a grid so that
+//! each pixel only asks those that can reach it.
+use gp_math.*
+use gp_wire.{c_upload, dyn_take, dyn4, SRC_DYN}
+use gp_optics.{INST_WORDS, LAMP_WORDS}
+use gp_render.{Scene, Grove, put_inst, MAX_GROVES, MAX_LAMPS, LAMP_SIDE, CELL_WORDS, B_INST, B_LAMP, B_CELL, STILL_INST}
+
+pub const MOST: u32 = 6900u32
+/// Groves are at most this wide, in metres, on a map of 16 x 16.
+const WIDE: f32 = 150.0
+
+pub struct Yard {
+    pub n: u32,
+    /// Place and size; heading and tint.
+    at: [vec4; 6900], how: [vec4; 6900],
+    key: [u16; 6900], order: [u16; 6900], many: [u16; 6145],
+    pub x0: f32, pub z0: f32,
+    // Lamps: where and how far, colour, aim and the cosine of the cone.
+    pub nl: u32,
+    lp: [vec4; 900], lc: [vec4; 900], ld: [vec4; 900],
+    count: [u8; 9216], list: [u16; 138240],
+}
+@no_alloc
+fn short(x: u32) -> u16 { u16.try_from(x).unwrap_or(0u16) }
+@no_alloc
+pub fn yard_clear(mut y: Yard, x0: f32, z0: f32) { y.n = 0u32; y.nl = 0u32; y.x0 = x0; y.z0 = z0 }
+@no_alloc
+pub fn put(mut y: Yard, form: u32, p: vec3, k: f32, yaw: f32, tint: vec3) {
+    if y.n >= MOST { return }
+    let a = fu(clamp((p.x - y.x0) / WIDE, 0.0, 15.0))
+    let b = fu(clamp((p.z - y.z0) / WIDE, 0.0, 15.0))
+    y.at[y.n] = v4(p, k)
+    y.how[y.n] = vec4(yaw, tint.x, tint.y, tint.z)
+    y.key[y.n] = short(form * 256u32 + b * 16u32 + a)
+    y.n += 1u32
+}
+/// `cone` is the cosine at the edge of the beam, -1 for light all around.
+@no_alloc
+pub fn light(mut y: Yard, p: vec3, reach: f32, c: vec3, aim: vec3, cone: f32) {
+    if y.nl >= MAX_LAMPS { return }
+    y.lp[y.nl] = v4(p, reach)
+    y.lc[y.nl] = v4(c, 0.0)
+    y.ld[y.nl] = v4(norm3(aim), cone)
+    y.nl += 1u32
+}
+/// Sort everything placed so far into groves.
+@no_alloc
+pub fn sort(mut y: Yard, mut s: Scene) {
+    for i in 0u32..6145u32 { y.many[i] = 0u16 }
+    for i in 0u32..y.n { let k = y.key[i].to_u32() + 1u32; y.many[k] = short(y.many[k].to_u32() + 1u32) }
+    for i in 0u32..6144u32 { y.many[i + 1u32] = short(y.many[i + 1u32].to_u32() + y.many[i].to_u32()) }
+    s.ng = 0u32
+    for k in 0u32..6144u32 {
+        let a = y.many[k].to_u32()
+        let b = y.many[k + 1u32].to_u32()
+        if b == a || s.ng >= MAX_GROVES { continue }
+        s.groves[s.ng] = Grove { c: vec3(0.0, 0.0, 0.0), r: 0.0, shape: k / 256u32, first: STILL_INST + a, count: b - a, far: 2600.0 }
+        s.ng += 1u32
+    }
+    for i in 0u32..y.n {
+        let k = y.key[i].to_u32()
+        let at = y.many[k].to_u32()
+        y.order[at] = short(i)
+        y.many[k] = short(at + 1u32)
+    }
+    for g in 0u32..s.ng {
+        let q = s.groves[g]
+        let mut lo = vec3(1000000.0, 1000000.0, 1000000.0)
+        let mut hi = lo * -1.0
+        for j in 0u32..q.count {
+            let p = y.at[y.order[q.first - STILL_INST + j].to_u32()]
+            lo = vec3(min(lo.x, p.x), min(lo.y, p.y), min(lo.z, p.z))
+            hi = vec3(max(hi.x, p.x), max(hi.y, p.y), max(hi.z, p.z))
+        }
+        let tall = if q.shape == 16u32 || q.shape == 15u32 { 30.0 } else { 13.0 }
+        s.groves[g].c = (lo + hi) * 0.5 + vec3(0.0, 4.0, 0.0)
+        s.groves[g].r = len3(hi - lo) * 0.5 + tall
+    }
+    s.still = STILL_INST + y.n
+}
+/// Upload instances from..from + n, in sorted order.
+@no_alloc
+pub fn send(y: Yard, mut w: [u32], mut d: [u32], from: u32, n: u32) {
+    if from >= y.n { return }
+    let m = min(n, y.n - from)
+    let at = dyn_take(mut d, m * INST_WORDS, 4u32)
+    for i in 0u32..m {
+        let k = y.order[from + i].to_u32()
+        let a = axes_yaw(y.how[k].x)
+        let p = y.at[k]
+        let c = vec4(y.how[k].y, y.how[k].z, y.how[k].w, 0.0)
+        put_inst(mut d, at + i * INST_WORDS, p.xyz, a, p.w, p.xyz, a, c, c, c)
+    }
+    c_upload(mut w, B_INST, (STILL_INST + from) * INST_WORDS * 4u32, SRC_DYN, at, m * INST_WORDS)
+}
+/// Upload the lamps and the grid that finds them.
+@no_alloc
+pub fn send_lights(mut y: Yard, mut w: [u32], mut d: [u32], cell: f32) {
+    let side = LAMP_SIDE
+    for i in 0u32..side * side { y.count[i] = 0u8 }
+    let m = side.to_f32() - 1.0
+    for i in 0u32..y.nl {
+        let p = y.lp[i]
+        let ax = fu(clamp((p.x - p.w - y.x0) / cell, 0.0, m))
+        let bx = fu(clamp((p.x + p.w - y.x0) / cell, 0.0, m))
+        let az = fu(clamp((p.z - p.w - y.z0) / cell, 0.0, m))
+        let bz = fu(clamp((p.z + p.w - y.z0) / cell, 0.0, m))
+        for z in az..bz + 1u32 { for x in ax..bx + 1u32 {
+            // Skip cells the ball does not touch.
+            let cx = y.x0 + x.to_f32() * cell
+            let cz = y.z0 + z.to_f32() * cell
+            let dx = p.x - clamp(p.x, cx, cx + cell)
+            let dz = p.z - clamp(p.z, cz, cz + cell)
+            if dx * dx + dz * dz > p.w * p.w { continue }
+            let k = z * side + x
+            let n = y.count[k].to_u32()
+            if n < 15u32 { y.list[k * 15u32 + n] = short(i); y.count[k] = u8.try_from(n + 1u32).unwrap_or(15u8) }
+        } }
+    }
+    let at = dyn_take(mut d, y.nl * LAMP_WORDS + 4u32, 4u32)
+    for i in 0u32..y.nl {
+        dyn4(mut d, at + i * LAMP_WORDS, y.lp[i])
+        dyn4(mut d, at + i * LAMP_WORDS + 4u32, y.lc[i])
+        dyn4(mut d, at + i * LAMP_WORDS + 8u32, y.ld[i])
+    }
+    if y.nl > 0u32 { c_upload(mut w, B_LAMP, 0u32, SRC_DYN, at, y.nl * LAMP_WORDS) }
+    let g = dyn_take(mut d, CELL_WORDS, 4u32)
+    let mut next = side * side
+    for k in 0u32..side * side {
+        let n = min(y.count[k].to_u32(), CELL_WORDS - next)
+        d[g + k] = (next << 4u32) | n
+        for j in 0u32..n { d[g + next + j] = y.list[k * 15u32 + j].to_u32() }
+        next += n
+    }
+    c_upload(mut w, B_CELL, 0u32, SRC_DYN, g, next)
+}

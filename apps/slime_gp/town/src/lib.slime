@@ -1,0 +1,448 @@
+//! Streets of houses, terraces, towers and trees, in the manner of each city.
+//! Houses are plain shapes: windows, shutters, balconies and lit rooms are
+//! painted by the wall shader.
+use gp_math.*
+use gp_mesh.{Clay, Stand, stand_id, onto}
+use gp_track.{Track, SINGAPORE, LONDON, ISTANBUL, MONACO, EDINBURGH, spot, at, far_from, map_cell}
+use gp_land.{Land, ground, water, cover, is_kept}
+use gp_render.{Scene, part_open, part_close, K_WORLD}
+use gp_props.*
+use gp_yard.{Yard, put, light}
+
+/// Which 4 m squares are already built on.
+pub const NET: u32 = 576u32
+pub struct Plan { used: [u8; 331776], x0: f32, z0: f32, pub houses: u32 }
+@no_alloc
+pub fn plan_clear(mut p: Plan, t: Track) { for i in 0u32..NET * NET { p.used[i] = 0u8 }; p.x0 = t.mx - 1152.0; p.z0 = t.mz - 1152.0; p.houses = 0u32 }
+@no_alloc
+fn net(p: Plan, x: f32, z: f32) -> u32 {
+    let a = fu(clamp((x - p.x0) * 0.25, 0.0, 575.0))
+    let b = fu(clamp((z - p.z0) * 0.25, 0.0, 575.0))
+    b * NET + a
+}
+/// Can a footprint stand here? Steps over it every four metres.
+@no_alloc
+fn free(p: Plan, t: Track, l: Land, s: Stand, w: f32, d: f32, pad: f32) -> bool {
+    let nx = fu(w * 0.25) + 2u32
+    let nz = fu(d * 0.25) + 2u32
+    for j in 0u32..nz { for i in 0u32..nx {
+        let q = s.at + s.ax.r * (w * (i.to_f32() / (nx - 1u32).to_f32() - 0.5)) + s.ax.f * (d * (j.to_f32() / (nz - 1u32).to_f32() - 0.5))
+        if q.x < p.x0 + 8.0 || q.z < p.z0 + 8.0 || q.x > p.x0 + 2296.0 || q.z > p.z0 + 2296.0 { return false }
+        if p.used[net(p, q.x, q.z)] > 0u8 { return false }
+        if water(t.city, q.x, q.z) > -7.0 { return false }
+        let k = t.near[map_cell(t, q.x, q.z)].to_u32()
+        if far_from(t, q.x, q.z) < max(t.wl[k], t.wr[k]) + pad { return false }
+        if is_kept(l, q.x, q.z, 0.0) { return false }
+    } }
+    true
+}
+@no_alloc
+fn claim(mut p: Plan, s: Stand, w: f32, d: f32) {
+    let nx = fu(w * 0.4) + 2u32
+    let nz = fu(d * 0.4) + 2u32
+    for j in 0u32..nz { for i in 0u32..nx {
+        let q = s.at + s.ax.r * (w * (i.to_f32() / (nx - 1u32).to_f32() - 0.5)) + s.ax.f * (d * (j.to_f32() / (nz - 1u32).to_f32() - 0.5))
+        let k = net(p, q.x, q.z)
+        p.used[k] = 1u8
+    } }
+}
+
+@no_alloc
+fn pick_tint(c: u32, mut g: Rng) -> vec3 {
+    let k = g.pick(6u32)
+    let v = g.range(0.88, 1.08)
+    let t = match c {
+        0u32 => match k { 0u32 => vec3(0.62, 0.55, 0.42), 1u32 => vec3(0.42, 0.52, 0.50), 2u32 => vec3(0.60, 0.42, 0.36), 3u32 => vec3(0.60, 0.60, 0.56), 4u32 => vec3(0.42, 0.44, 0.52), _ => vec3(0.62, 0.50, 0.30) },
+        1u32 => match k { 0u32 => vec3(0.36, 0.20, 0.13), 1u32 => vec3(0.42, 0.33, 0.22), 2u32 => vec3(0.60, 0.57, 0.49), 3u32 => vec3(0.30, 0.165, 0.11), 4u32 => vec3(0.66, 0.63, 0.55), _ => vec3(0.44, 0.38, 0.28) },
+        2u32 => match k { 0u32 => vec3(0.62, 0.50, 0.33), 1u32 => vec3(0.60, 0.36, 0.26), 2u32 => vec3(0.62, 0.57, 0.46), 3u32 => vec3(0.50, 0.42, 0.34), 4u32 => vec3(0.46, 0.50, 0.48), _ => vec3(0.64, 0.44, 0.30) },
+        3u32 => match k { 0u32 => vec3(0.72, 0.52, 0.34), 1u32 => vec3(0.74, 0.62, 0.42), 2u32 => vec3(0.70, 0.42, 0.30), 3u32 => vec3(0.76, 0.70, 0.58), 4u32 => vec3(0.74, 0.56, 0.45), _ => vec3(0.72, 0.66, 0.50) },
+        _ => match k { 0u32 => vec3(0.32, 0.27, 0.20), 1u32 => vec3(0.38, 0.32, 0.24), 2u32 => vec3(0.25, 0.22, 0.18), 3u32 => vec3(0.42, 0.36, 0.27), 4u32 => vec3(0.30, 0.26, 0.22), _ => vec3(0.36, 0.29, 0.21) }
+    }
+    t * v
+}
+@no_alloc
+fn roof_tint(c: u32) -> vec3 { match c { 0u32 => vec3(0.36, 0.15, 0.09), 1u32 => vec3(0.11, 0.115, 0.125), 2u32 => vec3(0.46, 0.17, 0.08), 3u32 => vec3(0.50, 0.21, 0.10), _ => vec3(0.095, 0.100, 0.110) } }
+/// Share of windows with a light on.
+@no_alloc
+fn lit_share(c: u32) -> f32 { match c { 0u32 => 0.62, 1u32 => 0.16, 2u32 => 0.42, 3u32 => 0.03, _ => 0.13 } }
+
+/// A house with its front towards -z, `w` wide, `d` deep, `h` high, standing
+/// on the clay's stand; the ground falls by up to `drop` beneath it.
+@no_alloc
+pub fn house(mut c: Clay, mut g: Rng, city: u32, w: f32, d: f32, h0: f32, drop: f32, shops: bool) {
+    let tint = pick_tint(city, mut g)
+    let seed = g.next()
+    let style = match city {
+        0u32 => if g.chance(0.5) { 4.0 } else { 1.0 },
+        1u32 => if g.chance(0.55) { 2.0 } else { 3.0 },
+        2u32 => if g.chance(0.55) { 5.0 } else { 1.0 },
+        3u32 => if g.chance(0.62) { 4.0 } else { 8.0 },
+        _ => if g.chance(0.5) { 3.0 } else { 2.0 }
+    }
+    let floor = match fu(style) { 1u32 => 3.0, 2u32 => 3.5, 3u32 => 3.7, 4u32 => 3.3, 5u32 => 3.3, _ => 3.2 }
+    let mat = if city == LONDON && tint.x < 0.45 { 3.0 } else if city == EDINBURGH { 3.0 } else { 2.0 }
+    let lit = lit_share(city) * g.range(0.6, 1.4)
+    let hw = w * 0.5
+    let hd = d * 0.5
+    let foot = if shops { 4.3 } else { 0.5 }
+    let h = foot + max(((h0 - foot) / floor).round(), 1.0) * floor
+    // What stands on the slope below the front door.
+    c.paint(4.0, tint * 0.7)
+    c.knobs(0.1, 0.5, 0.0)
+    c.block(0.0, 0.0, w + 0.1, d + 0.1, 0.0 - drop - 1.0, if shops { 0.35 } else { 0.5 })
+    if shops {
+        c.paint(2.0, tint * 0.9)
+        c.knobs(7.0 / 255.0, if city == SINGAPORE { 0.95 } else { 0.5 }, seed)
+        c.slab(vec3(0.0 - hw, 0.35, 0.0 - hd), vec3(hw, foot, hd), false)
+    }
+    let v0 = c.v
+    c.paint(mat, tint)
+    c.knobs(style / 255.0, lit, seed)
+    c.slab(vec3(0.0 - hw, foot, 0.0 - hd), vec3(hw, h, hd), false)
+    // Bands, corners, bays.
+    c.paint(4.0, mix3(tint, vec3(0.62, 0.59, 0.53), 0.55))
+    c.knobs(0.0, 0.15, 0.0)
+    let e = 0.28
+    c.slab(vec3(0.0 - hw - e, foot - 0.18, 0.0 - hd - e), vec3(hw + e, foot + 0.14, hd + e), true)
+    c.slab(vec3(0.0 - hw - 0.45, h - 0.1, 0.0 - hd - 0.45), vec3(hw + 0.45, h + 0.42, hd + 0.45), true)
+    if city == LONDON && g.chance(0.45) || city == EDINBURGH && g.chance(0.3) {
+        let n = max(fu(w / 7.0), 1u32)
+        for i in 0u32..n {
+            let x = 0.0 - hw + w * (i.to_f32() + 0.5) / n.to_f32()
+            c.paint(mat, tint)
+            c.knobs(style / 255.0, lit, seed)
+            let top = h - floor
+            c.prism([vec2(x - 1.7, 0.0 - hd), vec2(x - 1.1, 0.0 - hd - 1.0), vec2(x + 1.1, 0.0 - hd - 1.0), vec2(x + 1.7, 0.0 - hd)], 4u32, foot, top, true)
+        }
+    }
+    let rt = roof_tint(city) * g.range(0.85, 1.2)
+    let along = w >= d
+    match city {
+        1u32 => {
+            if g.chance(0.5) {
+                // A mansard with dormers.
+                c.paint(5.0, rt)
+                c.hip(0.0, 0.0, w, d, h + 0.4, 3.1, w - 2.6, d - 2.6)
+                c.paint(2.0, vec3(0.55, 0.53, 0.48))
+                c.knobs(2.0 / 255.0, lit, seed)
+                let n = max(fu(w / 4.5), 1u32)
+                for i in 0u32..n { let x = 0.0 - hw + w * (i.to_f32() + 0.5) / n.to_f32(); c.slab(vec3(x - 0.7, h + 0.7, 0.0 - hd + 0.35), vec3(x + 0.7, h + 2.7, 0.0 - hd + 2.0), false) }
+            } else { flat_top(mut c, mut g, tint, hw, hd, h) }
+            chimneys(mut c, mut g, vec3(0.34, 0.19, 0.12), w, d, h + 1.0)
+        }
+        4u32 => {
+            c.paint(5.0, rt)
+            let rise = min(if along { d } else { w }, 13.0) * 0.46
+            c.gable(0.0, 0.0, w, d, h + 0.4, rise, 0.35, along)
+            chimneys(mut c, mut g, tint * 0.9, w, d, h + rise * 0.55)
+            if g.chance(0.22) {
+                // A corner turret with a cone.
+                c.paint(3.0, tint)
+                c.knobs(3.0 / 255.0, lit, seed)
+                c.cyl(0.0 - hw, 0.0 - hd, 2.1, 2.1, foot, h + 2.0, 14u32)
+                c.paint(5.0, rt)
+                c.cyl(0.0 - hw, 0.0 - hd, 2.5, 0.05, h + 2.0, h + 7.0, 14u32)
+            }
+        }
+        2u32 => {
+            if g.chance(0.7) {
+                c.paint(5.0, rt)
+                c.p = 1.0
+                c.hip(0.0, 0.0, w + 1.0, d + 1.0, h + 0.35, 2.3, max(w - d, 0.5), 0.4)
+            } else { flat_top(mut c, mut g, tint, hw, hd, h) }
+        }
+        3u32 => {
+            if g.chance(0.62) {
+                c.paint(5.0, rt)
+                c.p = 1.0
+                c.hip(0.0, 0.0, w + 0.9, d + 0.9, h + 0.35, 2.0, max(w - d, 0.5), 0.4)
+            } else {
+                flat_top(mut c, mut g, tint, hw, hd, h)
+                // A roof garden.
+                c.paint(2.0, tint)
+                c.knobs(8.0 / 255.0, lit, seed)
+                c.block(w * 0.1, d * 0.1, w * 0.55, d * 0.5, h, h + 3.4)
+            }
+        }
+        _ => {
+            if h < 18.0 && g.chance(0.7) { c.paint(5.0, rt); c.p = 1.0; c.gable(0.0, 0.0, w, d, h + 0.35, 2.6, 0.4, along) }
+            else { flat_top(mut c, mut g, tint, hw, hd, h) }
+        }
+    }
+    let base = c.s.at.y
+    c.ground_shade(v0, base, 5.0, 0.72)
+}
+@no_alloc
+fn flat_top(mut c: Clay, mut g: Rng, tint: vec3, hw: f32, hd: f32, h: f32) {
+    c.paint(4.0, tint * 0.8)
+    c.knobs(0.1, 0.4, 0.0)
+    let t = 0.35
+    c.slab(vec3(0.0 - hw, h, 0.0 - hd), vec3(hw, h + 1.1, 0.0 - hd + t), false)
+    c.slab(vec3(0.0 - hw, h, hd - t), vec3(hw, h + 1.1, hd), false)
+    c.slab(vec3(0.0 - hw, h, 0.0 - hd), vec3(0.0 - hw + t, h + 1.1, hd), false)
+    c.slab(vec3(hw - t, h, 0.0 - hd), vec3(hw, h + 1.1, hd), false)
+    // Machines, a stair head, a tank.
+    c.paint(1.0, vec3(0.42, 0.43, 0.44))
+    c.knobs(0.6, 0.3, 0.0)
+    for i in 0u32..2u32 + g.pick(3u32) {
+        let x = g.sign() * (hw - 2.4)
+        let z = g.sign() * (hd - 2.4)
+        c.block(x, z, g.range(1.2, 3.2), g.range(1.2, 2.6), h, h + g.range(0.9, 2.4))
+    }
+}
+@no_alloc
+fn chimneys(mut c: Clay, mut g: Rng, tint: vec3, w: f32, d: f32, y: f32) {
+    let along = w >= d
+    for i in 0u32..2u32 {
+        let e = if i == 0u32 { -0.5 } else { 0.5 }
+        let x = if along { e * (w - 1.4) } else { g.sign() * w * 0.2 }
+        let z = if along { g.sign() * d * 0.15 } else { e * (d - 1.4) }
+        c.paint(4.0, tint)
+        c.knobs(0.4, 0.6, 0.0)
+        c.block(x, z, if along { 0.95 } else { 2.6 }, if along { 2.6 } else { 0.95 }, y - 1.6, y + 3.0)
+        c.paint(1.0, vec3(0.42, 0.20, 0.10))
+        c.knobs(0.9, 0.0, 0.0)
+        for j in 0u32..4u32 {
+            let o = j.to_f32() * 0.62 - 0.93
+            c.block(x + (if along { 0.0 } else { o }), z + (if along { o } else { 0.0 }), 0.3, 0.3, y + 3.0, y + 3.65)
+        }
+    }
+}
+
+/// An office tower. `h` up to a couple of hundred metres.
+@no_alloc
+pub fn tower(mut c: Clay, mut g: Rng, city: u32, w: f32, d: f32, h: f32, drop: f32) {
+    let night = city == SINGAPORE
+    let seed = g.next()
+    let hue = g.next()
+    let glass = mix3(vec3(0.05, 0.085, 0.11), vec3(0.11, 0.12, 0.10), hue)
+    let stone = mix3(vec3(0.55, 0.53, 0.49), vec3(0.32, 0.33, 0.35), g.next())
+    let kind = g.pick(6u32)
+    let lit = if night { g.range(0.35, 0.85) } else { 0.14 }
+    let hw = w * 0.5
+    let hd = d * 0.5
+    c.paint(2.0, stone)
+    c.knobs(7.0 / 255.0, if night { 0.95 } else { 0.5 }, seed)
+    c.block(0.0, 0.0, w + 5.0, d + 5.0, 0.0 - drop - 1.0, 6.5)
+    let sheer = g.chance(0.62)
+    if sheer { c.paint(2.0, glass); c.knobs(6.0 / 255.0, lit, seed) } else { c.paint(2.0, stone); c.knobs(0.0, lit, seed) }
+    match kind {
+        0u32 => {
+            // Three set-backs.
+            c.block(0.0, 0.0, w, d, 6.5, h * 0.55)
+            c.block(0.0, 0.0, w * 0.82, d * 0.82, h * 0.55, h * 0.82)
+            c.block(0.0, 0.0, w * 0.6, d * 0.6, h * 0.82, h)
+            c.paint(1.0, vec3(0.6, 0.62, 0.65))
+            c.knobs(0.3, 0.8, 0.0)
+            c.rod(vec3(0.0, h, 0.0), vec3(0.0, h + 22.0, 0.0), 0.35, 6u32)
+        }
+        1u32 => {
+            // Eight sides.
+            let a = hw * 0.42
+            let b = hd * 0.42
+            let k = [vec2(0.0 - hw, 0.0 - b), vec2(0.0 - hw, b), vec2(0.0 - a, hd), vec2(a, hd), vec2(hw, b), vec2(hw, 0.0 - b), vec2(a, 0.0 - hd), vec2(0.0 - a, 0.0 - hd)]
+            c.prism(k, 8u32, 6.5, h, true)
+            c.paint(1.0, stone)
+            c.knobs(0.4, 0.4, 0.0)
+            c.cyl(0.0, 0.0, hw * 0.6, hw * 0.55, h, h + 8.0, 18u32)
+        }
+        2u32 => {
+            // Two slabs, one taller, with a recess between them.
+            c.block(0.0 - w * 0.27, 0.0, w * 0.44, d, 6.5, h)
+            c.block(w * 0.27, 0.0, w * 0.44, d, 6.5, h * 0.88)
+            c.paint(1.0, vec3(0.05, 0.05, 0.055))
+            c.knobs(0.3, 0.5, 0.0)
+            c.block(0.0, 0.0, w * 0.12, d * 0.8, 6.5, h * 0.86)
+        }
+        3u32 => { c.cyl(0.0, 0.0, hw, hw, 6.5, h, 28u32); c.paint(1.0, stone); c.knobs(0.4, 0.3, 0.0); c.cyl(0.0, 0.0, hw * 0.8, hw * 0.8, h, h + 5.0, 20u32) }
+        4u32 => {
+            // A slanted crown.
+            c.block(0.0, 0.0, w, d, 6.5, h - 14.0)
+            c.quad_uv(vec3(0.0 - hw, h - 14.0, 0.0 - hd), vec3(0.0 - hw, h, 0.0 - hd), vec3(hw, h - 14.0, 0.0 - hd), vec3(hw, h - 14.0, 0.0 - hd), 0.0, h, w, h + 14.0)
+            c.quad(vec3(0.0 - hw, h, 0.0 - hd), vec3(0.0 - hw, h, hd), vec3(hw, h - 14.0, hd), vec3(hw, h - 14.0, 0.0 - hd))
+            c.quad(vec3(hw, h - 14.0, hd), vec3(hw, h - 14.0, hd), vec3(0.0 - hw, h, hd), vec3(0.0 - hw, h - 14.0, hd))
+            c.quad(vec3(0.0 - hw, h - 14.0, hd), vec3(0.0 - hw, h, hd), vec3(0.0 - hw, h, 0.0 - hd), vec3(0.0 - hw, h - 14.0, 0.0 - hd))
+        }
+        _ => {
+            c.block(0.0, 0.0, w, d, 6.5, h)
+            // Fins from top to bottom.
+            c.paint(1.0, stone * 1.1)
+            c.knobs(0.4, 0.4, 0.0)
+            let n = max(fu(w / 5.0), 2u32)
+            for i in 0u32..n + 1u32 {
+                let x = 0.0 - hw + w * i.to_f32() / n.to_f32()
+                c.slab(vec3(x - 0.25, 6.5, 0.0 - hd - 0.8), vec3(x + 0.25, h + 3.0, 0.0 - hd), false)
+                c.slab(vec3(x - 0.25, 6.5, hd), vec3(x + 0.25, h + 3.0, hd + 0.8), false)
+            }
+        }
+    }
+    if night {
+        // Lines of light along the edges and a crown, each in its own colour.
+        let q = g.pick(5u32)
+        let neon = match q { 0u32 => vec3(0.10, 0.55, 1.0), 1u32 => vec3(1.0, 0.18, 0.55), 2u32 => vec3(0.15, 1.0, 0.45), 3u32 => vec3(1.0, 0.72, 0.30), _ => vec3(0.55, 0.25, 1.0) }
+        c.paint(1.0, neon)
+        c.knobs(0.5, 0.0, 0.28)
+        let z = h * (if kind == 2u32 { 0.88 } else { 1.0 }) - (if kind == 4u32 { 15.0 } else { 0.0 })
+        if kind != 3u32 && kind != 0u32 && kind != 1u32 {
+            c.slab(vec3(0.0 - hw - 0.3, z - 1.4, 0.0 - hd - 0.95), vec3(hw + 0.3, z - 0.5, hd + 0.95), true)
+            if g.chance(0.5) { for e in 0u32..4u32 { let x = if e % 2u32 == 0u32 { 0.0 - hw } else { hw }; let zz = if e < 2u32 { 0.0 - hd } else { hd }; c.slab(vec3(x - 0.3, 8.0, zz - 0.3), vec3(x + 0.3, z, zz + 0.3), false) } }
+        } else if kind == 3u32 { c.cyl(0.0, 0.0, hw + 0.35, hw + 0.35, h - 1.6, h - 0.4, 28u32) }
+        else { c.block(0.0, 0.0, w * (if kind == 0u32 { 0.62 } else { 0.7 }), d * (if kind == 0u32 { 0.62 } else { 0.7 }), h - 1.4, h - 0.2) }
+        c.paint(1.0, vec3(1.0, 0.03, 0.02))
+        c.knobs(0.5, 0.0, 1.0)
+        c.block(0.0, 0.0, 0.8, 0.8, h + 6.0, h + 7.0)
+    }
+}
+
+/// How high the city is built at a place; more than 45 means towers.
+@no_alloc
+fn height_at(c: u32, x: f32, z: f32, mut g: Rng) -> f32 {
+    let r = g.next()
+    match c {
+        0u32 => if z > 1070.0 && x > -60.0 && x < 760.0 { 80.0 + 165.0 * r * sstep(1500.0, 1150.0, z) } else if z < -30.0 { 55.0 + 95.0 * r } else if x > 680.0 { 22.0 + 60.0 * r * r } else { 9.0 + 16.0 * r },
+        1u32 => if x < -90.0 && x > -420.0 && z > 620.0 && z < 1080.0 { 60.0 + 110.0 * r } else if r > 0.94 && z > 420.0 { 60.0 + 30.0 * r } else if z < -330.0 && r > 0.82 { 60.0 + 60.0 * r } else { 15.0 + 11.0 * r },
+        2u32 => if z > 1350.0 && r > 0.72 { 70.0 + 70.0 * r } else { 10.0 + 13.0 * r },
+        3u32 => if r > 0.86 && z > 700.0 { 48.0 + 40.0 * r } else { 15.0 + 24.0 * r },
+        _ => 13.0 + 11.0 * r
+    }
+}
+@no_alloc
+fn fall(l: Land, s: Stand, w: f32, d: f32) -> vec2 {
+    let mut lo = 100000.0
+    let mut hi = -100000.0
+    for i in 0u32..5u32 {
+        let a = if i == 4u32 { 0.0 } else if i % 2u32 == 0u32 { -0.5 } else { 0.5 }
+        let b = if i == 4u32 { 0.0 } else if i < 2u32 { -0.5 } else { 0.5 }
+        let q = s.at + s.ax.r * (w * a) + s.ax.f * (d * b)
+        let y = ground(l, q.x, q.z)
+        lo = min(lo, y)
+        hi = max(hi, y)
+    }
+    vec2(lo, hi)
+}
+
+/// Houses along the road, from sample `a` to `b` of the lap, side `sg`.
+@no_alloc
+pub fn frontage(mut p: Plan, t: Track, l: Land, mut s: Scene, mut c: Clay, sg: f32, from: f32, to: f32) {
+    let mut g = rng(fu(from * 7.0) * 2u32 + (if sg > 0.0 { 1u32 } else { 0u32 }) + t.city * 100003u32 + 17u32)
+    part_open(mut s, c)
+    let mut u = from
+    let mut k = 0u32
+    while u < to {
+        let w = match t.city { 0u32 => g.range(13.0, 22.0), 1u32 => g.range(11.0, 19.0), 2u32 => g.range(9.5, 16.0), 3u32 => g.range(13.0, 22.0), _ => g.range(10.0, 17.0) }
+        let d = g.range(11.0, 14.5)
+        let mid = u + w * 0.5
+        u += w + (if g.chance(0.14) { g.range(5.0, 13.0) } else { 0.12 })
+        let wall = at(if sg < 0.0 { t.wl } else { t.wr }, t, mid)
+        let q = spot(t, mid, sg * (wall + 8.4 + d * 0.5))
+        // The front looks at the road.
+        let yaw = atan2(at(t.tx, t, mid), at(t.tz, t, mid)) + (if sg < 0.0 { HALF_PI * -1.0 } else { HALF_PI })
+        let mut st = onto(stand_id(), q, yaw)
+        let road = q.y
+        if !free(p, t, l, st, w, d, 6.6) { continue }
+        let h = height_at(t.city, q.x, q.z, mut g)
+        let f = fall(l, st, w, d)
+        st.at.y = road + 0.05
+        // Climbing ground behind: the house stands at the road's height.
+        claim(mut p, st, w, d)
+        c.s = st
+        let drop = max(road - f.x, 0.0)
+        let shops = g.chance(0.72)
+        if h > 45.0 { tower(mut c, mut g, t.city, w, d + 3.0, h, drop) } else { house(mut c, mut g, t.city, w, d, h, drop, shops) }
+        p.houses += 1u32
+        k += 1u32
+        if k % 3u32 == 0u32 { part_close(mut s, c, K_WORLD, 4000.0, true) }
+    }
+    c.s = stand_id()
+    part_close(mut s, c, K_WORLD, 4000.0, true)
+}
+
+/// The rest of the city, one square of the map (of 16 x 16) at a time.
+@no_alloc
+pub fn quarter(mut p: Plan, t: Track, l: Land, mut s: Scene, mut c: Clay, k: u32) {
+    let mut g = rng(k + 5000u32 + t.city * 7919u32)
+    let ox = p.x0 + (k % 16u32).to_f32() * 144.0
+    let oz = p.z0 + (k / 16u32).to_f32() * 144.0
+    let yaw = (vnoise(ox * 0.0016, oz * 0.0016, 41 + t.city.to_i32()) - 0.5) * 1.3
+    part_open(mut s, c)
+    let step = 24.0
+    for j in 0u32..6u32 { for i in 0u32..6u32 {
+        let x = ox + (i.to_f32() + 0.5) * step + g.sign() * 2.0
+        let z = oz + (j.to_f32() + 0.5) * step + g.sign() * 2.0
+        let far = far_from(t, x, z)
+        // Thin out far from the lap: nobody goes there.
+        if far > 420.0 && g.chance(sstep(420.0, 900.0, far) * 0.75) { continue }
+        if cover(l, x, z) == 1u32 && g.chance(if t.city == EDINBURGH && x > 740.0 { 0.97 } else { 0.86 }) { continue }
+        // Streets.
+        if (i + k) % 5u32 == 4u32 && g.chance(0.55) { continue }
+        let h = height_at(t.city, x, z, mut g)
+        let big = h > 45.0
+        let w = if big { g.range(22.0, 34.0) } else { g.range(13.0, 21.0) }
+        let d = if big { g.range(20.0, 30.0) } else { g.range(12.0, 18.0) }
+        let mut st = onto(stand_id(), vec3(x, 0.0, z), yaw + (g.pick(4u32)).to_f32() * HALF_PI)
+        if !free(p, t, l, st, w, d, 9.0) { continue }
+        let f = fall(l, st, w, d)
+        if f.y - f.x > 13.0 { continue }
+        st.at.y = f.y - 0.2 * (f.y - f.x)
+        claim(mut p, st, w, d)
+        c.s = st
+        if big { tower(mut c, mut g, t.city, w, d, h, f.y - f.x) } else { house(mut c, mut g, t.city, w, d, h, f.y - f.x, false) }
+        p.houses += 1u32
+    } }
+    c.s = stand_id()
+    part_close(mut s, c, K_WORLD, 6000.0, true)
+}
+
+/// Trees and street furniture along the lap, then trees in the parks.
+@no_alloc
+pub fn plant_road(p: Plan, t: Track, l: Land, mut y: Yard) {
+    let mut g = rng(t.city + 311u32)
+    let gap = match t.city { 0u32 => 15.0, 1u32 => 15.0, 2u32 => 19.0, 3u32 => 14.0, _ => 17.0 }
+    for e in 0u32..2u32 {
+        let sg = if e == 0u32 { -1.0 } else { 1.0 }
+        let mut u = 6.0 + e.to_f32() * 5.0
+        while u < t.len {
+            let wall = at(if sg < 0.0 { t.wl } else { t.wr }, t, u)
+            let o = sg * (wall + 3.6)
+            let q = spot(t, u, o)
+            u += gap * g.range(0.8, 1.35)
+            if water(t.city, q.x, q.z) > -2.0 || is_kept(l, q.x, q.z, 1.0) { continue }
+            let k = t.near[map_cell(t, q.x, q.z)].to_u32()
+            if far_from(t, q.x, q.z) < max(min(t.wl[k], t.wr[k]), t.half + 2.0) + 2.2 { continue }
+            let r = g.next()
+            let form = match t.city { 0u32 => if r < 0.72 { PALM } else { BROAD }, 1u32 => if r < 0.75 { BROAD } else { MAPLE }, 2u32 => if r < 0.45 { CYPRESS } else if r < 0.75 { PINE } else { BROAD }, 3u32 => if r < 0.8 { PALM } else { PINE }, _ => MAPLE }
+            let k2 = g.range(0.78, 1.12) * (if form == BROAD || form == MAPLE { 0.92 } else { 1.0 })
+            put(mut y, form, q + vec3(0.0, 0.1, 0.0), k2, g.next() * TAU, leaf_tint(t.city, form, mut g))
+        }
+    }
+}
+@no_alloc
+pub fn leaf_tint(c: u32, form: u32, mut g: Rng) -> vec3 {
+    let v = g.range(0.8, 1.2)
+    if form == MAPLE {
+        let r = g.next()
+        if c == EDINBURGH { return (if r < 0.35 { vec3(1.0, 1.0, 1.0) } else if r < 0.65 { vec3(1.05, 1.75, 0.9) } else if r < 0.85 { vec3(0.95, 0.55, 0.8) } else { vec3(0.40, 1.05, 1.0) }) * v }
+        return vec3(0.42, 1.1, 1.1) * v
+    }
+    vec3(v * g.range(0.9, 1.15), v, v * 0.95)
+}
+@no_alloc
+pub fn plant_parks(p: Plan, t: Track, l: Land, mut y: Yard, most: u32) {
+    let mut g = rng(t.city * 13u32 + 97u32)
+    let mut tries = 0u32
+    while tries < 9000u32 && y.n < most {
+        tries += 1u32
+        let x = p.x0 + 20.0 + g.next() * 2260.0
+        let z = p.z0 + 20.0 + g.next() * 2260.0
+        let far = far_from(t, x, z)
+        if far < 30.0 || (far > 700.0 && g.chance(0.6)) { continue }
+        let q = cover(l, x, z)
+        // Some trees between houses, most in the green.
+        if q != 1u32 && g.chance(0.86) { continue }
+        if water(t.city, x, z) > -5.0 || is_kept(l, x, z, -2.0) { continue }
+        if p.used[net(p, x, z)] > 0u8 || p.used[net(p, x + 3.0, z)] > 0u8 || p.used[net(p, x - 3.0, z)] > 0u8 || p.used[net(p, x, z + 3.0)] > 0u8 || p.used[net(p, x, z - 3.0)] > 0u8 { continue }
+        let r = g.next()
+        let form = match t.city { 0u32 => if r < 0.4 { PALM } else { BROAD }, 1u32 => if r < 0.8 { BROAD } else { MAPLE }, 2u32 => if r < 0.45 { CYPRESS } else if r < 0.7 { PINE } else { BROAD }, 3u32 => if r < 0.3 { PALM } else if r < 0.7 { PINE } else { CYPRESS }, _ => if r < 0.75 { MAPLE } else { BROAD } }
+        put(mut y, form, vec3(x, ground(l, x, z) - 0.1, z), g.range(0.8, 1.45), g.next() * TAU, leaf_tint(t.city, form, mut g))
+    }
+}
