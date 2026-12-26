@@ -163,6 +163,51 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                         }
                     }
                 }
+                MirIntrinsic::ChanNew { elem_ty }
+                | MirIntrinsic::ChanSend { elem_ty }
+                | MirIntrinsic::ChanRecv { elem_ty }
+                | MirIntrinsic::ChanTryRecv { elem_ty }
+                | MirIntrinsic::LockNew { elem_ty } => {
+                    mark_type(module, elem_ty, &mut live_structs, &mut live_enums, &mut live_table_types, &mut live_tables, &mut live_sigs);
+                }
+                MirIntrinsic::LockWith { elem_ty, callback } => {
+                    mark_type(module, elem_ty, &mut live_structs, &mut live_enums, &mut live_table_types, &mut live_tables, &mut live_sigs);
+                    visit_op(&Operand::FuncRef(*callback));
+                }
+                MirIntrinsic::TaskScopeRun { tasks, on_cancel } => {
+                    for &fid in tasks.iter().chain(on_cancel.iter()) {
+                        visit_op(&Operand::FuncRef(fid));
+                    }
+                }
+                MirIntrinsic::TaskSpawn { task_fn, on_cancel } => {
+                    visit_op(&Operand::FuncRef(*task_fn));
+                    if let Some(c) = on_cancel {
+                        visit_op(&Operand::FuncRef(*c));
+                    }
+                }
+                MirIntrinsic::ParForReduce { elem_ty, map_leaf, merge } => {
+                    mark_type(module, elem_ty, &mut live_structs, &mut live_enums, &mut live_table_types, &mut live_tables, &mut live_sigs);
+                    visit_op(&Operand::FuncRef(*map_leaf));
+                    visit_op(&Operand::FuncRef(*merge));
+                }
+                MirIntrinsic::AtomicU64New
+                | MirIntrinsic::AtomicU64Load
+                | MirIntrinsic::AtomicU64Store
+                | MirIntrinsic::AtomicU64FetchAdd
+                | MirIntrinsic::AtomicU64CompareExchange
+                | MirIntrinsic::AtomicU64Drop
+                | MirIntrinsic::AtomicBoolNew
+                | MirIntrinsic::AtomicBoolLoad
+                | MirIntrinsic::AtomicBoolStore
+                | MirIntrinsic::AtomicBoolSwap
+                | MirIntrinsic::AtomicBoolDrop
+                | MirIntrinsic::ChanClose
+                | MirIntrinsic::ChanDrop
+                | MirIntrinsic::LockAcquire
+                | MirIntrinsic::LockRelease
+                | MirIntrinsic::LockDrop
+                | MirIntrinsic::TaskScopeNew
+                | MirIntrinsic::TaskScopeJoin => {}
             }
         }
 
@@ -703,6 +748,29 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                 MirIntrinsic::FatPtrDrop { fat_struct } => MirIntrinsic::FatPtrDrop {
                     fat_struct: struct_map[fat_struct],
                 },
+                MirIntrinsic::ChanNew { elem_ty } => MirIntrinsic::ChanNew { elem_ty: remap_ty(elem_ty) },
+                MirIntrinsic::ChanSend { elem_ty } => MirIntrinsic::ChanSend { elem_ty: remap_ty(elem_ty) },
+                MirIntrinsic::ChanRecv { elem_ty } => MirIntrinsic::ChanRecv { elem_ty: remap_ty(elem_ty) },
+                MirIntrinsic::ChanTryRecv { elem_ty } => MirIntrinsic::ChanTryRecv { elem_ty: remap_ty(elem_ty) },
+                MirIntrinsic::LockNew { elem_ty } => MirIntrinsic::LockNew { elem_ty: remap_ty(elem_ty) },
+                MirIntrinsic::LockWith { elem_ty, callback } => MirIntrinsic::LockWith {
+                    elem_ty: remap_ty(elem_ty),
+                    callback: func_map[callback],
+                },
+                MirIntrinsic::TaskScopeRun { tasks, on_cancel } => MirIntrinsic::TaskScopeRun {
+                    tasks: tasks.iter().map(|id| func_map[id]).collect(),
+                    on_cancel: on_cancel.iter().map(|id| func_map[id]).collect(),
+                },
+                MirIntrinsic::TaskSpawn { task_fn, on_cancel } => MirIntrinsic::TaskSpawn {
+                    task_fn: func_map[task_fn],
+                    on_cancel: on_cancel.map(|c| func_map[&c]),
+                },
+                MirIntrinsic::ParForReduce { elem_ty, map_leaf, merge } => MirIntrinsic::ParForReduce {
+                    elem_ty: remap_ty(elem_ty),
+                    map_leaf: func_map[map_leaf],
+                    merge: func_map[merge],
+                },
+                other => other.clone(),
             }
         });
         for l in &mut nf.locals {

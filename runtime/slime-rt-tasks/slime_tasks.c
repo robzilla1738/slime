@@ -568,21 +568,25 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
         if (wc) {
             chan_remove_waiter(wc, tid);
         }
+        if (trapped) {
+            st_mutex_lock(&pool->mu);
+            if (!scope->has_trap) {
+                scope->has_trap = true;
+                scope->trap_task = tid;
+                scope->trap_msg = e->frame.trap_msg ? e->frame.trap_msg : "trap";
+                scope->cancelled = true;
+            }
+            st_mutex_unlock(&pool->mu);
+            /* Cancel siblings before decrementing scope->remaining so join_all
+             * cannot return and destroy scope while we still read scope->tasks. */
+            cancel_scope_tasks(pool, scope);
+        }
         st_mutex_lock(&pool->mu);
         if (scope->remaining > 0) {
             scope->remaining--;
         }
-        if (trapped && !scope->has_trap) {
-            scope->has_trap = true;
-            scope->trap_task = tid;
-            scope->trap_msg = e->frame.trap_msg ? e->frame.trap_msg : "trap";
-            scope->cancelled = true;
-        }
         st_cond_broadcast(&pool->cv);
         st_mutex_unlock(&pool->mu);
-        if (trapped) {
-            cancel_scope_tasks(pool, scope);
-        }
     }
     return true;
 }

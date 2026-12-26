@@ -530,6 +530,70 @@ pub enum MirIntrinsic {
     },
     /// Drop an owned fat pointer (`Box<dyn Trait>` / stored closure); no-op when borrowed.
     FatPtrDrop { fat_struct: StructId },
+    /// T12b: Allocate an atomic `u64` cell (`(init: u64) -> u64`).
+    AtomicU64New,
+    /// T12b: Sequentially-consistent load (`(h: u64) -> u64`).
+    AtomicU64Load,
+    /// T12b: Sequentially-consistent store (`(h: u64, val: u64) -> ()`).
+    AtomicU64Store,
+    /// T12b: Atomic `fetch_add` returning previous value (`(h: u64, delta: u64) -> u64`).
+    AtomicU64FetchAdd,
+    /// T12b: Atomic CAS returning previous value (`(h: u64, expected: u64, new: u64) -> u64`).
+    AtomicU64CompareExchange,
+    /// T12b: Free an atomic `u64` cell (`(h: u64) -> ()`).
+    AtomicU64Drop,
+    /// T12b: Allocate an atomic `bool` cell (`(init: bool) -> u64`).
+    AtomicBoolNew,
+    /// T12b: Sequentially-consistent load (`(h: u64) -> bool`).
+    AtomicBoolLoad,
+    /// T12b: Sequentially-consistent store (`(h: u64, val: bool) -> ()`).
+    AtomicBoolStore,
+    /// T12b: Atomic swap returning previous value (`(h: u64, val: bool) -> bool`).
+    AtomicBoolSwap,
+    /// T12b: Free an atomic `bool` cell (`(h: u64) -> ()`).
+    AtomicBoolDrop,
+    /// T12b: Allocate a bounded MPMC channel (`(capacity: u64) -> u64`).
+    ChanNew { elem_ty: Type },
+    /// T12b: Send item into bounded channel (`(chan: u64, item: T) -> bool`).
+    ChanSend { elem_ty: Type },
+    /// T12b: Receive item from channel (`(chan: u64, out: &mut T) -> bool`).
+    ChanRecv { elem_ty: Type },
+    /// T12b: Non-blocking receive (`(chan: u64, out: &mut T) -> i32`: 1=ok, 0=empty, -1=closed).
+    ChanTryRecv { elem_ty: Type },
+    /// T12b: Close channel (`(chan: u64) -> ()`).
+    ChanClose,
+    /// T12b: Destroy channel (`(chan: u64) -> ()`).
+    ChanDrop,
+    /// T12b: Allocate a fair FIFO ticket lock protecting `T` (`(init: T) -> u64`).
+    LockNew { elem_ty: Type },
+    /// T12b: Acquire fair FIFO ticket lock (`(lock: u64) -> ()`).
+    LockAcquire,
+    /// T12b: Release fair FIFO ticket lock (`(lock: u64) -> ()`).
+    LockRelease,
+    /// T12b: Scoped lock execution calling `callback(data: &mut T, extra: u64) -> i64`.
+    LockWith { elem_ty: Type, callback: FuncId },
+    /// T12b: Destroy lock (`(lock: u64) -> ()`).
+    LockDrop,
+    /// T12b: Run structured child tasks concurrently, unwinding `on_cancel` LIFO on trap (`(ctx: u64) -> i32`).
+    TaskScopeRun {
+        tasks: Vec<FuncId>,
+        on_cancel: Vec<FuncId>,
+    },
+    /// T12b: Create a dynamic structured task scope (`() -> u64`).
+    TaskScopeNew,
+    /// T12b: Spawn a task closure into a dynamic scope (`(scope: u64, ctx: u64) -> u64`).
+    TaskSpawn {
+        task_fn: FuncId,
+        on_cancel: Option<FuncId>,
+    },
+    /// T12b: Join all tasks in a dynamic scope, running `on_cancel` LIFO on trap (`(scope: u64) -> i32`).
+    TaskScopeJoin,
+    /// T12b: Deterministic binary chunk-tree reduction (`(threads, len, leaf, identity, ctx) -> T`).
+    ParForReduce {
+        elem_ty: Type,
+        map_leaf: FuncId,
+        merge: FuncId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]

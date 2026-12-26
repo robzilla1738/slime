@@ -1,0 +1,738 @@
+//! LLVM IR emission for T12b concurrency intrinsics (`AtomicU64`, `AtomicBool`,
+//! bounded MPMC `Chan<T>`, fair ticket `Lock<T>`, structured `TaskScope`, and
+//! deterministic binary chunk-tree `ParForReduce`).
+//!
+//! Emits **0 bytes** when a module uses no T12b concurrency intrinsics. On native
+//! targets links against `runtime/slime-rt-tasks/slime_tasks.c` (`-pthread`); on
+//! freestanding `wasm32` emits self-contained single-threaded cooperative IR with
+//! identical binary chunk-tree reduction order.
+
+use std::fmt::Write as _;
+
+use slime_mir::{Function, MirIntrinsic, Module};
+
+use super::{abi, llvm_type, llvm_type_size_align, CodegenOptions, Target};
+
+pub(super) fn module_uses_tasks(m: &Module) -> bool {
+    m.functions.iter().any(|f| {
+        matches!(
+            f.intrinsic,
+            Some(
+                MirIntrinsic::ChanNew { .. }
+                    | MirIntrinsic::ChanSend { .. }
+                    | MirIntrinsic::ChanRecv { .. }
+                    | MirIntrinsic::ChanTryRecv { .. }
+                    | MirIntrinsic::ChanClose
+                    | MirIntrinsic::ChanDrop
+                    | MirIntrinsic::LockNew { .. }
+                    | MirIntrinsic::LockAcquire
+                    | MirIntrinsic::LockRelease
+                    | MirIntrinsic::LockWith { .. }
+                    | MirIntrinsic::LockDrop
+                    | MirIntrinsic::TaskScopeRun { .. }
+                    | MirIntrinsic::TaskScopeNew
+                    | MirIntrinsic::TaskSpawn { .. }
+                    | MirIntrinsic::TaskScopeJoin
+                    | MirIntrinsic::ParForReduce { .. }
+            )
+        )
+    })
+}
+
+pub(super) fn module_uses_conc_alloc(m: &Module) -> bool {
+    m.functions.iter().any(|f| {
+        matches!(
+            f.intrinsic,
+            Some(
+                MirIntrinsic::AtomicU64New
+                    | MirIntrinsic::AtomicBoolNew
+                    | MirIntrinsic::ChanNew { .. }
+                    | MirIntrinsic::LockNew { .. }
+                    | MirIntrinsic::TaskScopeNew
+                    | MirIntrinsic::TaskScopeRun { .. }
+                    | MirIntrinsic::ParForReduce { .. }
+            )
+        )
+    })
+}
+
+pub(super) fn emit_task_decls(out: &mut String, m: &Module, target: Target) {
+    if !module_uses_tasks(m) || target != Target::Native {
+        return;
+    }
+    out.push_str(
+        r#"
+declare ptr @slime_task_pool_create(i64, ptr, ptr)
+declare ptr @slime_task_scope_create(ptr)
+declare void @slime_task_scope_destroy(ptr)
+declare i64 @slime_task_scope_spawn(ptr, i32, ptr, ptr, ptr)
+declare void @slime_task_scope_cancel_all(ptr)
+declare i32 @slime_task_scope_join_all(ptr, ptr, ptr, ptr)
+declare i1 @slime_frame_register_on_cancel(ptr, i32, ptr, ptr, ptr)
+declare ptr @slime_chan_create(ptr, i64, i64, ptr)
+declare void @slime_chan_destroy(ptr)
+declare i32 @slime_chan_poll_send(ptr, i64, ptr)
+declare i32 @slime_chan_poll_recv(ptr, i64, ptr)
+declare void @slime_chan_close(ptr, i64)
+declare ptr @slime_lock_create(ptr, ptr)
+declare void @slime_lock_destroy(ptr)
+declare i1 @slime_lock_poll_acquire(ptr, i64)
+declare i1 @slime_lock_release(ptr, i64)
+declare i1 @slime_par_for_reduce(i64, i64, i64, i64, ptr, ptr, ptr, ptr, ptr)
+declare i32 @sched_yield()
+
+@__slime_tpool = internal global ptr null, align 8
+@__slime_tid_seq = internal global i64 1, align 8
+@__slime_tlabel = private unnamed_addr constant [5 x i8] c"slm\00\00", align 1
+
+define internal ptr @__slime_default_pool() nounwind #0 {
+entry:
+  %p = load atomic ptr, ptr @__slime_tpool acquire, align 8
+  %ok = icmp ne ptr %p, null
+  br i1 %ok, label %done, label %init
+init:
+  %np = call ptr @slime_task_pool_create(i64 4, ptr null, ptr null)
+  %res = cmpxchg ptr @__slime_tpool, ptr null, ptr %np acq_rel acquire, align 8
+  %won = extractvalue { ptr, i1 } %res, 1
+  %old = extractvalue { ptr, i1 } %res, 0
+  %retp = select i1 %won, ptr %np, ptr %old
+  ret ptr %retp
+done:
+  ret ptr %p
+}
+
+define internal i64 @__slime_next_tid() nounwind #0 {
+  %t = atomicrmw add ptr @__slime_tid_seq, i64 1 monotonic, align 8
+  ret i64 %t
+}
+"#,
+    );
+}
+
+pub(super) fn emit_conc_helpers(out: &mut String, m: &Module, options: &CodegenOptions) {
+    let target = options.target;
+    let is_wasm = target == Target::Wasm32;
+    for f in &m.functions {
+        let Some(intr) = &f.intrinsic else { continue };
+        match intr {
+            MirIntrinsic::TaskSpawn { task_fn, on_cancel } => {
+                if !is_wasm {
+                    let tf_name = &m.functions[task_fn.index()].name;
+                    let _ = writeln!(
+                        out,
+                        "define internal i32 @__slime_task_wrap_{}(ptr %frame, ptr %ctx_p) nounwind #0 {{",
+                        f.id.0
+                    );
+                    if let Some(cf) = on_cancel {
+                        let _ = writeln!(
+                            out,
+                            "  call i1 @slime_frame_register_on_cancel(ptr %frame, i32 0, ptr @__slime_tlabel, ptr @__slime_cancel_wrap_{}, ptr %ctx_p)",
+                            f.id.0
+                        );
+                        let _ = cf;
+                    }
+                    let _ = writeln!(out, "  %arg = ptrtoint ptr %ctx_p to i64");
+                    let _ = writeln!(out, "  %rc = call i32 @{tf_name}(i64 %arg)");
+                    let _ = writeln!(out, "  %bad = icmp ne i32 %rc, 0");
+                    let _ = writeln!(out, "  br i1 %bad, label %trapped, label %ok");
+                    let _ = writeln!(out, "trapped:");
+                    let _ = writeln!(out, "  ret i32 4");
+                    let _ = writeln!(out, "ok:");
+                    let _ = writeln!(out, "  ret i32 2");
+                    let _ = writeln!(out, "}}");
+                    if let Some(cf) = on_cancel {
+                        let cf_name = &m.functions[cf.index()].name;
+                        let _ = writeln!(
+                            out,
+                            "define internal void @__slime_cancel_wrap_{}(ptr %frame, i32 %slot, ptr %ctx_p) nounwind #0 {{",
+                            f.id.0
+                        );
+                        let _ = writeln!(out, "  %arg = ptrtoint ptr %ctx_p to i64");
+                        let _ = writeln!(out, "  call void @{cf_name}(i64 %arg)");
+                        let _ = writeln!(out, "  ret void");
+                        let _ = writeln!(out, "}}");
+                    }
+                }
+            }
+            MirIntrinsic::TaskScopeRun { tasks, on_cancel } if !is_wasm => {
+                for (i, &tf) in tasks.iter().enumerate() {
+                    let tf_name = &m.functions[tf.index()].name;
+                    let _ = writeln!(
+                        out,
+                        "define internal i32 @__slime_srun_{}_{i}(ptr %frame, ptr %ctx_p) nounwind #0 {{",
+                        f.id.0
+                    );
+                    let _ = writeln!(out, "  %slot = getelementptr i8, ptr %ctx_p, i64 0");
+                    let _ = writeln!(out, "  %uarg = load i64, ptr %slot, align 8");
+                    let _ = writeln!(out, "  %trap_p = getelementptr i8, ptr %ctx_p, i64 8");
+                    let _ = writeln!(out, "  %rc = call i32 @{tf_name}(i64 %uarg)");
+                    let _ = writeln!(out, "  %bad = icmp ne i32 %rc, 0");
+                    let _ = writeln!(out, "  br i1 %bad, label %trapped, label %ok");
+                    let _ = writeln!(out, "trapped:");
+                    let _ = writeln!(
+                        out,
+                        "  %old = cmpxchg ptr %trap_p, i32 0, i32 %rc acq_rel acquire, align 4"
+                    );
+                    let _ = writeln!(out, "  ret i32 4");
+                    let _ = writeln!(out, "ok:");
+                    let _ = writeln!(out, "  ret i32 2");
+                    let _ = writeln!(out, "}}");
+                    if let Some(&cf) = on_cancel.get(i) {
+                        let cf_name = &m.functions[cf.index()].name;
+                        let _ = writeln!(
+                            out,
+                            "define internal void @__slime_srun_cancel_{}_{i}(ptr %ctx_p) nounwind #0 {{",
+                            f.id.0
+                        );
+                        let _ = writeln!(out, "  %uarg = load i64, ptr %ctx_p, align 8");
+                        let _ = writeln!(out, "  call void @{cf_name}(i64 %uarg)");
+                        let _ = writeln!(out, "  ret void");
+                        let _ = writeln!(out, "}}");
+                    }
+                }
+            }
+            MirIntrinsic::ParForReduce { elem_ty, map_leaf, merge } => {
+                let lty = llvm_type(m, elem_ty);
+                let (sz, al) = llvm_type_size_align(m, elem_ty, target);
+                let map_name = &m.functions[map_leaf.index()].name;
+                let merge_name = &m.functions[merge.index()].name;
+                if is_wasm {
+                    let _ = writeln!(
+                        out,
+                        "define internal void @__slime_pf_rec_{}(i64 %lo, i64 %hi, i64 %leaf, ptr %id_p, i64 %uctx, ptr %out_p) nounwind #0 {{",
+                        f.id.0
+                    );
+                    let _ = writeln!(out, "  %n = sub i64 %hi, %lo");
+                    let _ = writeln!(out, "  %is_leaf = icmp ule i64 %n, %leaf");
+                    let _ = writeln!(out, "  br i1 %is_leaf, label %leaf_blk, label %split_blk");
+                    let _ = writeln!(out, "leaf_blk:");
+                    let _ = writeln!(out, "  %iv = load {lty}, ptr %id_p, align {al}");
+                    let _ = writeln!(out, "  store {lty} %iv, ptr %out_p, align {al}");
+                    let _ = writeln!(out, "  call void @{map_name}(i64 %lo, i64 %hi, ptr %out_p, i64 %uctx)");
+                    let _ = writeln!(out, "  ret void");
+                    let _ = writeln!(out, "split_blk:");
+                    let _ = writeln!(out, "  %half = udiv i64 %n, 2");
+                    let _ = writeln!(out, "  %mid = add i64 %lo, %half");
+                    let _ = writeln!(out, "  %lbuf = alloca {lty}, align {al}");
+                    let _ = writeln!(out, "  %rbuf = alloca {lty}, align {al}");
+                    let _ = writeln!(
+                        out,
+                        "  call void @__slime_pf_rec_{}(i64 %lo, i64 %mid, i64 %leaf, ptr %id_p, i64 %uctx, ptr %lbuf)",
+                        f.id.0
+                    );
+                    let _ = writeln!(
+                        out,
+                        "  call void @__slime_pf_rec_{}(i64 %mid, i64 %hi, i64 %leaf, ptr %id_p, i64 %uctx, ptr %rbuf)",
+                        f.id.0
+                    );
+                    let _ = writeln!(out, "  call void @{merge_name}(ptr %lbuf, ptr %rbuf, ptr %out_p, i64 %uctx)");
+                    let _ = writeln!(out, "  ret void");
+                    let _ = writeln!(out, "}}");
+                    let _ = sz;
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "define internal void @__slime_pf_leaf_{}(i64 %lo, i64 %hi, ptr %acc, ptr %uctx_p) nounwind #0 {{",
+                        f.id.0
+                    );
+                    let _ = writeln!(out, "  %uctx = ptrtoint ptr %uctx_p to i64");
+                    let _ = writeln!(out, "  call void @{map_name}(i64 %lo, i64 %hi, ptr %acc, i64 %uctx)");
+                    let _ = writeln!(out, "  ret void");
+                    let _ = writeln!(out, "}}");
+                    let _ = writeln!(
+                        out,
+                        "define internal void @__slime_pf_merge_{}(ptr %lp, ptr %rp, ptr %op, ptr %uctx_p) nounwind #0 {{",
+                        f.id.0
+                    );
+                    let _ = writeln!(out, "  %uctx = ptrtoint ptr %uctx_p to i64");
+                    let _ = writeln!(out, "  call void @{merge_name}(ptr %lp, ptr %rp, ptr %op, i64 %uctx)");
+                    let _ = writeln!(out, "  ret void");
+                    let _ = writeln!(out, "}}");
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(super) fn emit_conc_intrinsic(
+    out: &mut String,
+    m: &Module,
+    f: &Function,
+    options: &CodegenOptions,
+    intr: &MirIntrinsic,
+    ret_hdr: &str,
+) -> bool {
+    let target = options.target;
+    let is_wasm = target == Target::Wasm32;
+    match intr {
+        MirIntrinsic::AtomicU64New => {
+            let _ = writeln!(out, "  %p = call ptr @__slime_alloc(i64 8)");
+            let _ = writeln!(out, "  store i64 %p0, ptr %p, align 8");
+            let _ = writeln!(out, "  %h = ptrtoint ptr %p to i64");
+            let _ = writeln!(out, "  ret i64 %h");
+        }
+        MirIntrinsic::AtomicU64Load => {
+            let _ = writeln!(out, "  %p = inttoptr i64 %p0 to ptr");
+            if is_wasm {
+                let _ = writeln!(out, "  %v = load i64, ptr %p, align 8");
+            } else {
+                let _ = writeln!(out, "  %v = load atomic i64, ptr %p seq_cst, align 8");
+            }
+            let _ = writeln!(out, "  ret i64 %v");
+        }
+        MirIntrinsic::AtomicU64Store => {
+            let _ = writeln!(out, "  %p = inttoptr i64 %p0 to ptr");
+            if is_wasm {
+                let _ = writeln!(out, "  store i64 %p1, ptr %p, align 8");
+            } else {
+                let _ = writeln!(out, "  store atomic i64 %p1, ptr %p seq_cst, align 8");
+            }
+            let _ = writeln!(out, "  ret void");
+        }
+        MirIntrinsic::AtomicU64FetchAdd => {
+            let _ = writeln!(out, "  %p = inttoptr i64 %p0 to ptr");
+            if is_wasm {
+                let _ = writeln!(out, "  %old = load i64, ptr %p, align 8");
+                let _ = writeln!(out, "  %nxt = add i64 %old, %p1");
+                let _ = writeln!(out, "  store i64 %nxt, ptr %p, align 8");
+            } else {
+                let _ = writeln!(out, "  %old = atomicrmw add ptr %p, i64 %p1 acq_rel, align 8");
+            }
+            let _ = writeln!(out, "  ret i64 %old");
+        }
+        MirIntrinsic::AtomicU64CompareExchange => {
+            let _ = writeln!(out, "  %p = inttoptr i64 %p0 to ptr");
+            if is_wasm {
+                let _ = writeln!(out, "  %old = load i64, ptr %p, align 8");
+                let _ = writeln!(out, "  %eq = icmp eq i64 %old, %p1");
+                let _ = writeln!(out, "  %nv = select i1 %eq, i64 %p2, i64 %old");
+                let _ = writeln!(out, "  store i64 %nv, ptr %p, align 8");
+            } else {
+                let _ = writeln!(out, "  %r = cmpxchg ptr %p, i64 %p1, i64 %p2 acq_rel acquire, align 8");
+                let _ = writeln!(out, "  %old = extractvalue {{ i64, i1 }} %r, 0");
+            }
+            let _ = writeln!(out, "  ret i64 %old");
+        }
+        MirIntrinsic::AtomicU64Drop | MirIntrinsic::AtomicBoolDrop => {
+            let _ = writeln!(out, "  %p = inttoptr i64 %p0 to ptr");
+            let _ = writeln!(out, "  call void @__slime_free(ptr %p)");
+            let _ = writeln!(out, "  ret void");
+        }
+        MirIntrinsic::AtomicBoolNew => {
+            let _ = writeln!(out, "  %p = call ptr @__slime_alloc(i64 8)");
+            let _ = writeln!(out, "  %bv = zext i1 %p0 to i8");
+            let _ = writeln!(out, "  store i8 %bv, ptr %p, align 1");
+            let _ = writeln!(out, "  %h = ptrtoint ptr %p to i64");
+            let _ = writeln!(out, "  ret i64 %h");
+        }
+        MirIntrinsic::AtomicBoolLoad => {
+            let _ = writeln!(out, "  %p = inttoptr i64 %p0 to ptr");
+            if is_wasm {
+                let _ = writeln!(out, "  %bv = load i8, ptr %p, align 1");
+            } else {
+                let _ = writeln!(out, "  %bv = load atomic i8, ptr %p seq_cst, align 1");
+            }
+            let _ = writeln!(out, "  %b = icmp ne i8 %bv, 0");
+            let _ = writeln!(out, "  ret i1 %b");
+        }
+        MirIntrinsic::AtomicBoolStore => {
+            let _ = writeln!(out, "  %p = inttoptr i64 %p0 to ptr");
+            let _ = writeln!(out, "  %bv = zext i1 %p1 to i8");
+            if is_wasm {
+                let _ = writeln!(out, "  store i8 %bv, ptr %p, align 1");
+            } else {
+                let _ = writeln!(out, "  store atomic i8 %bv, ptr %p seq_cst, align 1");
+            }
+            let _ = writeln!(out, "  ret void");
+        }
+        MirIntrinsic::AtomicBoolSwap => {
+            let _ = writeln!(out, "  %p = inttoptr i64 %p0 to ptr");
+            let _ = writeln!(out, "  %bv = zext i1 %p1 to i8");
+            if is_wasm {
+                let _ = writeln!(out, "  %old = load i8, ptr %p, align 1");
+                let _ = writeln!(out, "  store i8 %bv, ptr %p, align 1");
+            } else {
+                let _ = writeln!(out, "  %old = atomicrmw xchg ptr %p, i8 %bv acq_rel, align 1");
+            }
+            let _ = writeln!(out, "  %b = icmp ne i8 %old, 0");
+            let _ = writeln!(out, "  ret i1 %b");
+        }
+        MirIntrinsic::ChanNew { elem_ty } => {
+            let (sz, _) = llvm_type_size_align(m, elem_ty, target);
+            let esz = sz.max(1);
+            if is_wasm {
+                // Header: { i64 cap, i64 head, i64 tail, i64 len, i64 closed, i64 elem_sz } = 48 B + cap * esz.
+                let _ = writeln!(out, "  %cap0 = icmp eq i64 %p0, 0");
+                let _ = writeln!(out, "  %cap = select i1 %cap0, i64 1, i64 %p0");
+                let _ = writeln!(out, "  %data_sz = mul i64 %cap, {esz}");
+                let _ = writeln!(out, "  %tot = add i64 48, %data_sz");
+                let _ = writeln!(out, "  %blk = call ptr @__slime_alloc(i64 %tot)");
+                let _ = writeln!(out, "  store i64 %cap, ptr %blk, align 8");
+                for (off, val) in [(8, 0), (16, 0), (24, 0), (32, 0), (40, esz as i64)] {
+                    let _ = writeln!(out, "  %f{off} = getelementptr i8, ptr %blk, i64 {off}");
+                    let _ = writeln!(out, "  store i64 {val}, ptr %f{off}, align 8");
+                }
+                let _ = writeln!(out, "  %h = ptrtoint ptr %blk to i64");
+                let _ = writeln!(out, "  ret i64 %h");
+            } else {
+                let _ = writeln!(out, "  %pool = call ptr @__slime_default_pool()");
+                let _ = writeln!(out, "  %cap0 = icmp eq i64 %p0, 0");
+                let _ = writeln!(out, "  %cap = select i1 %cap0, i64 1, i64 %p0");
+                let _ = writeln!(out, "  %ch = call ptr @slime_chan_create(ptr %pool, i64 %cap, i64 {esz}, ptr @__slime_tlabel)");
+                let _ = writeln!(out, "  %h = ptrtoint ptr %ch to i64");
+                let _ = writeln!(out, "  ret i64 %h");
+            }
+        }
+        MirIntrinsic::ChanSend { elem_ty } => {
+            let (sz, al) = llvm_type_size_align(m, elem_ty, target);
+            let lty = llvm_type(m, elem_ty);
+            let _ = writeln!(out, "  %ch = inttoptr i64 %p0 to ptr");
+            if is_wasm {
+                let _ = writeln!(out, "  %cap = load i64, ptr %ch, align 8");
+                let _ = writeln!(out, "  %tail_p = getelementptr i8, ptr %ch, i64 16");
+                let _ = writeln!(out, "  %len_p = getelementptr i8, ptr %ch, i64 24");
+                let _ = writeln!(out, "  %cl_p = getelementptr i8, ptr %ch, i64 32");
+                let _ = writeln!(out, "  %cl = load i64, ptr %cl_p, align 8");
+                let _ = writeln!(out, "  %len = load i64, ptr %len_p, align 8");
+                let _ = writeln!(out, "  %is_cl = icmp ne i64 %cl, 0");
+                let _ = writeln!(out, "  %full = icmp uge i64 %len, %cap");
+                let _ = writeln!(out, "  %bad = or i1 %is_cl, %full");
+                let _ = writeln!(out, "  br i1 %bad, label %fail, label %ok");
+                let _ = writeln!(out, "ok:");
+                let _ = writeln!(out, "  %tail = load i64, ptr %tail_p, align 8");
+                let _ = writeln!(out, "  %off = mul i64 %tail, {}", sz.max(1));
+                let _ = writeln!(out, "  %boff = add i64 48, %off");
+                let _ = writeln!(out, "  %slot = getelementptr i8, ptr %ch, i64 %boff");
+                let _ = writeln!(out, "  store {lty} %p1, ptr %slot, align {al}");
+                let _ = writeln!(out, "  %t1 = add i64 %tail, 1");
+                let _ = writeln!(out, "  %t2 = urem i64 %t1, %cap");
+                let _ = writeln!(out, "  store i64 %t2, ptr %tail_p, align 8");
+                let _ = writeln!(out, "  %l1 = add i64 %len, 1");
+                let _ = writeln!(out, "  store i64 %l1, ptr %len_p, align 8");
+                let _ = writeln!(out, "  ret i1 true");
+                let _ = writeln!(out, "fail:");
+                let _ = writeln!(out, "  ret i1 false");
+            } else {
+                let item_ptr = if abi::indirect(m, elem_ty, options).is_some() {
+                    "%p1"
+                } else {
+                    let _ = writeln!(out, "  %is = alloca {lty}, align {al}");
+                    let _ = writeln!(out, "  store {lty} %p1, ptr %is, align {al}");
+                    "%is"
+                };
+                let _ = writeln!(out, "  %tid = call i64 @__slime_next_tid()");
+                let _ = writeln!(out, "  %rc = call i32 @slime_chan_poll_send(ptr %ch, i64 %tid, ptr {item_ptr})");
+                let _ = writeln!(out, "  %ok = icmp eq i32 %rc, 1");
+                let _ = writeln!(out, "  ret i1 %ok");
+            }
+        }
+        MirIntrinsic::ChanRecv { elem_ty } | MirIntrinsic::ChanTryRecv { elem_ty } => {
+            let is_try = matches!(intr, MirIntrinsic::ChanTryRecv { .. });
+            let (sz, al) = llvm_type_size_align(m, elem_ty, target);
+            let lty = llvm_type(m, elem_ty);
+            let _ = writeln!(out, "  %ch = inttoptr i64 %p0 to ptr");
+            if is_wasm {
+                let _ = writeln!(out, "  %cap = load i64, ptr %ch, align 8");
+                let _ = writeln!(out, "  %head_p = getelementptr i8, ptr %ch, i64 8");
+                let _ = writeln!(out, "  %len_p = getelementptr i8, ptr %ch, i64 24");
+                let _ = writeln!(out, "  %cl_p = getelementptr i8, ptr %ch, i64 32");
+                let _ = writeln!(out, "  %len = load i64, ptr %len_p, align 8");
+                let _ = writeln!(out, "  %empty = icmp eq i64 %len, 0");
+                let _ = writeln!(out, "  br i1 %empty, label %miss, label %hit");
+                let _ = writeln!(out, "hit:");
+                let _ = writeln!(out, "  %head = load i64, ptr %head_p, align 8");
+                let _ = writeln!(out, "  %off = mul i64 %head, {}", sz.max(1));
+                let _ = writeln!(out, "  %boff = add i64 48, %off");
+                let _ = writeln!(out, "  %slot = getelementptr i8, ptr %ch, i64 %boff");
+                let _ = writeln!(out, "  %v = load {lty}, ptr %slot, align {al}");
+                let _ = writeln!(out, "  store {lty} %v, ptr %p1, align {al}");
+                let _ = writeln!(out, "  %h1 = add i64 %head, 1");
+                let _ = writeln!(out, "  %h2 = urem i64 %h1, %cap");
+                let _ = writeln!(out, "  store i64 %h2, ptr %head_p, align 8");
+                let _ = writeln!(out, "  %l1 = sub i64 %len, 1");
+                let _ = writeln!(out, "  store i64 %l1, ptr %len_p, align 8");
+                let _ = writeln!(out, "  ret {}", if is_try { "i32 1" } else { "i1 true" });
+                let _ = writeln!(out, "miss:");
+                if is_try {
+                    let _ = writeln!(out, "  %cl = load i64, ptr %cl_p, align 8");
+                    let _ = writeln!(out, "  %is_cl = icmp ne i64 %cl, 0");
+                    let _ = writeln!(out, "  %rv = select i1 %is_cl, i32 -1, i32 0");
+                    let _ = writeln!(out, "  ret i32 %rv");
+                } else {
+                    let _ = writeln!(out, "  ret i1 false");
+                }
+            } else {
+                let _ = writeln!(out, "  %tid = call i64 @__slime_next_tid()");
+                let _ = writeln!(out, "  %rc = call i32 @slime_chan_poll_recv(ptr %ch, i64 %tid, ptr %p1)");
+                if is_try {
+                    let _ = writeln!(out, "  ret i32 %rc");
+                } else {
+                    let _ = writeln!(out, "  %ok = icmp eq i32 %rc, 1");
+                    let _ = writeln!(out, "  ret i1 %ok");
+                }
+            }
+        }
+        MirIntrinsic::ChanClose => {
+            let _ = writeln!(out, "  %ch = inttoptr i64 %p0 to ptr");
+            if is_wasm {
+                let _ = writeln!(out, "  %cl_p = getelementptr i8, ptr %ch, i64 32");
+                let _ = writeln!(out, "  store i64 1, ptr %cl_p, align 8");
+            } else {
+                let _ = writeln!(out, "  call void @slime_chan_close(ptr %ch, i64 0)");
+            }
+            let _ = writeln!(out, "  ret void");
+        }
+        MirIntrinsic::ChanDrop => {
+            let _ = writeln!(out, "  %ch = inttoptr i64 %p0 to ptr");
+            if is_wasm {
+                let _ = writeln!(out, "  call void @__slime_free(ptr %ch)");
+            } else {
+                let _ = writeln!(out, "  call void @slime_chan_destroy(ptr %ch)");
+            }
+            let _ = writeln!(out, "  ret void");
+        }
+        MirIntrinsic::LockNew { elem_ty } => {
+            // Wrapper: { ptr raw_lock (offset 0), i64 holder_tid (offset 8), <payload at pay_off> }.
+            let (sz, al) = llvm_type_size_align(m, elem_ty, target);
+            let pay_off = slime_mir::align_up(16, al.max(1));
+            let total = pay_off.saturating_add(sz);
+            let lty = llvm_type(m, elem_ty);
+            let _ = writeln!(out, "  %blk = call ptr @__slime_alloc(i64 {total})");
+            if is_wasm {
+                let _ = writeln!(out, "  store ptr null, ptr %blk, align 8");
+            } else {
+                let _ = writeln!(out, "  %pool = call ptr @__slime_default_pool()");
+                let _ = writeln!(out, "  %lk = call ptr @slime_lock_create(ptr %pool, ptr @__slime_tlabel)");
+                let _ = writeln!(out, "  store ptr %lk, ptr %blk, align 8");
+            }
+            let _ = writeln!(out, "  %tp = getelementptr i8, ptr %blk, i64 8");
+            let _ = writeln!(out, "  store i64 0, ptr %tp, align 8");
+            if sz > 0 {
+                let _ = writeln!(out, "  %pay = getelementptr i8, ptr %blk, i64 {pay_off}");
+                if abi::indirect(m, elem_ty, options).is_some() {
+                    let _ = writeln!(out, "  %val = load {lty}, ptr %p0, align {al}");
+                    let _ = writeln!(out, "  store {lty} %val, ptr %pay, align {al}");
+                } else {
+                    let _ = writeln!(out, "  store {lty} %p0, ptr %pay, align {al}");
+                }
+            }
+            let _ = writeln!(out, "  %h = ptrtoint ptr %blk to i64");
+            let _ = writeln!(out, "  ret i64 %h");
+        }
+        MirIntrinsic::LockAcquire => {
+            let _ = writeln!(out, "  %blk = inttoptr i64 %p0 to ptr");
+            if is_wasm {
+                let _ = writeln!(out, "  %tp = getelementptr i8, ptr %blk, i64 8");
+                let _ = writeln!(out, "  store i64 1, ptr %tp, align 8");
+            } else {
+                let _ = writeln!(out, "  %lk = load ptr, ptr %blk, align 8");
+                let _ = writeln!(out, "  %tid = call i64 @__slime_next_tid()");
+                let _ = writeln!(out, "  br label %spin");
+                let _ = writeln!(out, "spin:");
+                let _ = writeln!(out, "  %got = call i1 @slime_lock_poll_acquire(ptr %lk, i64 %tid)");
+                let _ = writeln!(out, "  br i1 %got, label %held, label %wait");
+                let _ = writeln!(out, "wait:");
+                let _ = writeln!(out, "  call i32 @sched_yield()");
+                let _ = writeln!(out, "  br label %spin");
+                let _ = writeln!(out, "held:");
+                let _ = writeln!(out, "  %tp = getelementptr i8, ptr %blk, i64 8");
+                let _ = writeln!(out, "  store i64 %tid, ptr %tp, align 8");
+            }
+            let _ = writeln!(out, "  ret void");
+        }
+        MirIntrinsic::LockRelease => {
+            let _ = writeln!(out, "  %blk = inttoptr i64 %p0 to ptr");
+            let _ = writeln!(out, "  %tp = getelementptr i8, ptr %blk, i64 8");
+            if is_wasm {
+                let _ = writeln!(out, "  store i64 0, ptr %tp, align 8");
+            } else {
+                let _ = writeln!(out, "  %lk = load ptr, ptr %blk, align 8");
+                let _ = writeln!(out, "  %tid = load i64, ptr %tp, align 8");
+                let _ = writeln!(out, "  call i1 @slime_lock_release(ptr %lk, i64 %tid)");
+            }
+            let _ = writeln!(out, "  ret void");
+        }
+        MirIntrinsic::LockWith { elem_ty, callback } => {
+            let (_, al) = llvm_type_size_align(m, elem_ty, target);
+            let pay_off = slime_mir::align_up(16, al.max(1));
+            let cb_name = &m.functions[callback.index()].name;
+            let _ = writeln!(out, "  %blk = inttoptr i64 %p0 to ptr");
+            if !is_wasm {
+                let _ = writeln!(out, "  %lk = load ptr, ptr %blk, align 8");
+                let _ = writeln!(out, "  %tid = call i64 @__slime_next_tid()");
+                let _ = writeln!(out, "  br label %spin");
+                let _ = writeln!(out, "spin:");
+                let _ = writeln!(out, "  %got = call i1 @slime_lock_poll_acquire(ptr %lk, i64 %tid)");
+                let _ = writeln!(out, "  br i1 %got, label %held, label %wait");
+                let _ = writeln!(out, "wait:");
+                let _ = writeln!(out, "  call i32 @sched_yield()");
+                let _ = writeln!(out, "  br label %spin");
+                let _ = writeln!(out, "held:");
+            }
+            let _ = writeln!(out, "  %pay = getelementptr i8, ptr %blk, i64 {pay_off}");
+            let _ = writeln!(out, "  %rv = call {ret_hdr} @{cb_name}(ptr %pay, i64 %p1)");
+            if !is_wasm {
+                let _ = writeln!(out, "  call i1 @slime_lock_release(ptr %lk, i64 %tid)");
+            }
+            let _ = writeln!(out, "  ret {ret_hdr} %rv");
+        }
+        MirIntrinsic::LockDrop => {
+            let _ = writeln!(out, "  %blk = inttoptr i64 %p0 to ptr");
+            if !is_wasm {
+                let _ = writeln!(out, "  %lk = load ptr, ptr %blk, align 8");
+                let _ = writeln!(out, "  call void @slime_lock_destroy(ptr %lk)");
+            }
+            let _ = writeln!(out, "  call void @__slime_free(ptr %blk)");
+            let _ = writeln!(out, "  ret void");
+        }
+        MirIntrinsic::TaskScopeNew => {
+            if is_wasm {
+                let _ = writeln!(out, "  %s = call ptr @__slime_alloc(i64 8)");
+                let _ = writeln!(out, "  store i32 0, ptr %s, align 4");
+                let _ = writeln!(out, "  %h = ptrtoint ptr %s to i64");
+                let _ = writeln!(out, "  ret i64 %h");
+            } else {
+                let _ = writeln!(out, "  %pool = call ptr @__slime_default_pool()");
+                let _ = writeln!(out, "  %s = call ptr @slime_task_scope_create(ptr %pool)");
+                let _ = writeln!(out, "  %h = ptrtoint ptr %s to i64");
+                let _ = writeln!(out, "  ret i64 %h");
+            }
+        }
+        MirIntrinsic::TaskSpawn { task_fn, on_cancel } => {
+            if is_wasm {
+                let tf_name = &m.functions[task_fn.index()].name;
+                let _ = writeln!(out, "  %s = inttoptr i64 %p0 to ptr");
+                let _ = writeln!(out, "  %prev = load i32, ptr %s, align 4");
+                let _ = writeln!(out, "  %skip = icmp ne i32 %prev, 0");
+                let _ = writeln!(out, "  br i1 %skip, label %done, label %run");
+                let _ = writeln!(out, "run:");
+                let _ = writeln!(out, "  %rc = call i32 @{tf_name}(i64 %p1)");
+                let _ = writeln!(out, "  %bad = icmp ne i32 %rc, 0");
+                let _ = writeln!(out, "  br i1 %bad, label %fail, label %done");
+                let _ = writeln!(out, "fail:");
+                let _ = writeln!(out, "  store i32 %rc, ptr %s, align 4");
+                if let Some(cf) = on_cancel {
+                    let cf_name = &m.functions[cf.index()].name;
+                    let _ = writeln!(out, "  call void @{cf_name}(i64 %p1)");
+                }
+                let _ = writeln!(out, "  br label %done");
+                let _ = writeln!(out, "done:");
+                let _ = writeln!(out, "  ret i64 1");
+            } else {
+                let _ = writeln!(out, "  %s = inttoptr i64 %p0 to ptr");
+                let _ = writeln!(out, "  %cp = inttoptr i64 %p1 to ptr");
+                let _ = writeln!(
+                    out,
+                    "  %tid = call i64 @slime_task_scope_spawn(ptr %s, i32 0, ptr @__slime_tlabel, ptr @__slime_task_wrap_{}, ptr %cp)",
+                    f.id.0
+                );
+                let _ = writeln!(out, "  ret i64 %tid");
+            }
+        }
+        MirIntrinsic::TaskScopeJoin => {
+            let _ = writeln!(out, "  %s = inttoptr i64 %p0 to ptr");
+            if is_wasm {
+                let _ = writeln!(out, "  %rc = load i32, ptr %s, align 4");
+                let _ = writeln!(out, "  call void @__slime_free(ptr %s)");
+                let _ = writeln!(out, "  ret i32 %rc");
+            } else {
+                let _ = writeln!(out, "  %tt = alloca i64, align 8");
+                let _ = writeln!(out, "  %tm = alloca ptr, align 8");
+                let _ = writeln!(out, "  %st = call i32 @slime_task_scope_join_all(ptr %s, ptr %tt, ptr %tm, ptr null)");
+                let _ = writeln!(out, "  call void @slime_task_scope_destroy(ptr %s)");
+                let _ = writeln!(out, "  ret i32 %st");
+            }
+        }
+        MirIntrinsic::TaskScopeRun { tasks, on_cancel } => {
+            if is_wasm {
+                let _ = writeln!(out, "  %tr = alloca i32, align 4");
+                let _ = writeln!(out, "  store i32 0, ptr %tr, align 4");
+                for (i, &tf) in tasks.iter().enumerate() {
+                    let tf_name = &m.functions[tf.index()].name;
+                    let _ = writeln!(out, "  %rc_{i} = call i32 @{tf_name}(i64 %p0)");
+                    let _ = writeln!(out, "  %bad_{i} = icmp ne i32 %rc_{i}, 0");
+                    let _ = writeln!(out, "  br i1 %bad_{i}, label %fail_{i}, label %ok_{i}");
+                    let _ = writeln!(out, "fail_{i}:");
+                    let _ = writeln!(out, "  store i32 %rc_{i}, ptr %tr, align 4");
+                    for j in (0..=i).rev() {
+                        if let Some(&cf) = on_cancel.get(j) {
+                            let cf_name = &m.functions[cf.index()].name;
+                            let _ = writeln!(out, "  call void @{cf_name}(i64 %p0)");
+                        }
+                    }
+                    let _ = writeln!(out, "  br label %done");
+                    let _ = writeln!(out, "ok_{i}:");
+                }
+                let _ = writeln!(out, "  br label %done");
+                let _ = writeln!(out, "done:");
+                let _ = writeln!(out, "  %res = load i32, ptr %tr, align 4");
+                let _ = writeln!(out, "  ret i32 %res");
+            } else {
+                let _ = writeln!(out, "  %sctx = alloca {{ i64, i32 }}, align 8");
+                let _ = writeln!(out, "  store i64 %p0, ptr %sctx, align 8");
+                let _ = writeln!(out, "  %tp = getelementptr i8, ptr %sctx, i64 8");
+                let _ = writeln!(out, "  store i32 0, ptr %tp, align 4");
+                let _ = writeln!(out, "  %pool = call ptr @__slime_default_pool()");
+                let _ = writeln!(out, "  %s = call ptr @slime_task_scope_create(ptr %pool)");
+                for i in 0..tasks.len() {
+                    let _ = writeln!(
+                        out,
+                        "  call i64 @slime_task_scope_spawn(ptr %s, i32 0, ptr @__slime_tlabel, ptr @__slime_srun_{}_{i}, ptr %sctx)",
+                        f.id.0
+                    );
+                }
+                let _ = writeln!(out, "  %tt = alloca i64, align 8");
+                let _ = writeln!(out, "  %tm = alloca ptr, align 8");
+                let _ = writeln!(out, "  call i32 @slime_task_scope_join_all(ptr %s, ptr %tt, ptr %tm, ptr null)");
+                let _ = writeln!(out, "  call void @slime_task_scope_destroy(ptr %s)");
+                let _ = writeln!(out, "  %rc = load i32, ptr %tp, align 4");
+                let _ = writeln!(out, "  %bad = icmp ne i32 %rc, 0");
+                let _ = writeln!(out, "  br i1 %bad, label %unwind, label %done");
+                let _ = writeln!(out, "unwind:");
+                for i in (0..tasks.len()).rev() {
+                    if on_cancel.get(i).is_some() {
+                        let _ = writeln!(out, "  call void @__slime_srun_cancel_{}_{i}(ptr %sctx)", f.id.0);
+                    }
+                }
+                let _ = writeln!(out, "  br label %done");
+                let _ = writeln!(out, "done:");
+                let _ = writeln!(out, "  ret i32 %rc");
+            }
+        }
+        MirIntrinsic::ParForReduce { elem_ty, .. } => {
+            let (sz, al) = llvm_type_size_align(m, elem_ty, target);
+            let lty = llvm_type(m, elem_ty);
+            let _ = writeln!(out, "  %idp = alloca {lty}, align {al}");
+            let _ = writeln!(out, "  %outp = alloca {lty}, align {al}");
+            let _ = writeln!(out, "  store {lty} %p3, ptr %idp, align {al}");
+            if is_wasm {
+                let _ = writeln!(out, "  %isz = icmp eq i64 %p1, 0");
+                let _ = writeln!(out, "  br i1 %isz, label %empty, label %go");
+                let _ = writeln!(out, "empty:");
+                let _ = writeln!(out, "  ret {ret_hdr} %p3");
+                let _ = writeln!(out, "go:");
+                let _ = writeln!(out, "  %lf0 = icmp eq i64 %p2, 0");
+                let _ = writeln!(out, "  %lf = select i1 %lf0, i64 1, i64 %p2");
+                let _ = writeln!(
+                    out,
+                    "  call void @__slime_pf_rec_{}(i64 0, i64 %p1, i64 %lf, ptr %idp, i64 %p4, ptr %outp)",
+                    f.id.0
+                );
+            } else {
+                let _ = writeln!(out, "  %ucp = inttoptr i64 %p4 to ptr");
+                let _ = writeln!(
+                    out,
+                    "  call i1 @slime_par_for_reduce(i64 %p0, i64 %p1, i64 %p2, i64 {}, ptr %outp, ptr %idp, ptr @__slime_pf_leaf_{}, ptr @__slime_pf_merge_{}, ptr %ucp)",
+                    sz.max(1),
+                    f.id.0,
+                    f.id.0
+                );
+            }
+            let _ = writeln!(out, "  %res = load {lty}, ptr %outp, align {al}");
+            let _ = writeln!(out, "  ret {ret_hdr} %res");
+        }
+        _ => return false,
+    }
+    true
+}

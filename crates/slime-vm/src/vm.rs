@@ -1,5 +1,5 @@
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use slime_mir::{
@@ -78,6 +78,24 @@ struct Frame {
     is_boundary: bool,
 }
 
+struct VmChan {
+    cap: usize,
+    closed: bool,
+    buf: VecDeque<Value>,
+}
+
+struct VmLock {
+    locked: bool,
+    value: Value,
+}
+
+fn arg_u64(args: &[Value], idx: usize, op: &str) -> Result<u64, VmError> {
+    match args.get(idx) {
+        Some(Value::U64(v)) => Ok(*v),
+        _ => Err(VmError::Runtime(format!("{op} expects u64 at arg {idx}"))),
+    }
+}
+
 /// Deterministic MIR Reference Oracle interpreter.
 pub struct Vm<'m> {
     pub module: &'m Module,
@@ -101,6 +119,12 @@ pub struct Vm<'m> {
     fat_cell_vtables: HashMap<u64, VtableId>,
     extern_c: ExternCRegistry,
     extern_c_tainted: bool,
+    atomic_u64s: HashMap<u64, Arc<AtomicU64>>,
+    atomic_bools: HashMap<u64, Arc<AtomicBool>>,
+    chans: HashMap<u64, VmChan>,
+    locks: HashMap<u64, VmLock>,
+    task_scopes: HashMap<u64, Vec<(FuncId, Option<FuncId>, u64)>>,
+    next_sync_id: u64,
     edge_trace: Option<Vec<BranchEdgeEvent>>,
     last_trap: Option<VmTrapDetail>,
     stdout: String,
@@ -141,6 +165,12 @@ impl<'m> Vm<'m> {
             fat_cell_vtables: HashMap::new(),
             extern_c: ExternCRegistry::new(),
             extern_c_tainted: false,
+            atomic_u64s: HashMap::new(),
+            atomic_bools: HashMap::new(),
+            chans: HashMap::new(),
+            locks: HashMap::new(),
+            task_scopes: HashMap::new(),
+            next_sync_id: 1,
             edge_trace: None,
             last_trap: None,
             stdout: String::new(),
@@ -276,6 +306,118 @@ impl<'m> Vm<'m> {
         self.free_count += 1;
         self.drop_count += 1;
         Ok(())
+    }
+
+    fn write_ref_simple(&mut self, rt: &RefTarget, val: Value, span: Span) -> Result<(), VmError> {
+        self.mutate_target(rt, span, |slot, steps| {
+            if steps.is_empty() {
+                *slot = val;
+                Ok(())
+            } else {
+                Err(VmError::Runtime("nested projection ref write unsupported in intrinsic".into()))
+            }
+        })
+    }
+
+    fn run_vm_task_items(
+        &mut self,
+        items: &[(FuncId, Option<FuncId>, u64)],
+        span: Span,
+        caps: &mut dyn CapabilityProvider,
+        tracer: &mut Option<&mut dyn WriteTraceHook>,
+    ) -> Result<Value, VmError> {
+        let mut armed: Vec<(FuncId, u64)> = Vec::new();
+        let mut trap_rc = 0i32;
+        for &(tf, cancel_fn, ctx_arg) in items {
+            if let Some(cf) = cancel_fn {
+                armed.push((cf, ctx_arg));
+            }
+            match self.run_nested_call(tf, vec![Value::U64(ctx_arg)], span, caps, tracer) {
+                Ok(Value::I32(0)) | Ok(Value::Unit) => {}
+                Ok(Value::I32(code)) => {
+                    trap_rc = code;
+                    break;
+                }
+                Err(VmError::Trap { code, .. }) => {
+                    trap_rc = code as i32;
+                    break;
+                }
+                Err(e) => return Err(e),
+                _ => {}
+            }
+        }
+        if trap_rc != 0 {
+            for (cf, ctx_arg) in armed.into_iter().rev() {
+                let _ = self.run_nested_call(cf, vec![Value::U64(ctx_arg)], span, caps, tracer);
+            }
+        }
+        Ok(Value::I32(trap_rc))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn vm_par_reduce(
+        &mut self,
+        start: usize,
+        end: usize,
+        leaf: usize,
+        identity: &Value,
+        map_leaf: FuncId,
+        merge: FuncId,
+        user_ctx: u64,
+        span: Span,
+        caps: &mut dyn CapabilityProvider,
+        tracer: &mut Option<&mut dyn WriteTraceHook>,
+    ) -> Result<Value, VmError> {
+        let n = end - start;
+        if n <= leaf {
+            let hid = self.next_heap_id;
+            self.next_heap_id += 1;
+            self.heap_cells.insert(hid, identity.clone());
+            let res = self.run_nested_call(
+                map_leaf,
+                vec![
+                    Value::U64(start as u64),
+                    Value::U64(end as u64),
+                    Value::Ref(RefTarget::Heap { alloc_id: hid, steps: Vec::new() }),
+                    Value::U64(user_ctx),
+                ],
+                span,
+                caps,
+                tracer,
+            );
+            let acc = self.heap_cells.remove(&hid).ok_or_else(|| VmError::Runtime("par leaf cell missing".into()))?;
+            let _ = res?;
+            return Ok(acc);
+        }
+        let mid = start + n / 2;
+        let left = self.vm_par_reduce(start, mid, leaf, identity, map_leaf, merge, user_ctx, span, caps, tracer)?;
+        let right = self.vm_par_reduce(mid, end, leaf, identity, map_leaf, merge, user_ctx, span, caps, tracer)?;
+        let hl = self.next_heap_id;
+        self.next_heap_id += 1;
+        let hr = self.next_heap_id;
+        self.next_heap_id += 1;
+        let ho = self.next_heap_id;
+        self.next_heap_id += 1;
+        self.heap_cells.insert(hl, left);
+        self.heap_cells.insert(hr, right);
+        self.heap_cells.insert(ho, identity.clone());
+        let res = self.run_nested_call(
+            merge,
+            vec![
+                Value::Ref(RefTarget::Heap { alloc_id: hl, steps: Vec::new() }),
+                Value::Ref(RefTarget::Heap { alloc_id: hr, steps: Vec::new() }),
+                Value::Ref(RefTarget::Heap { alloc_id: ho, steps: Vec::new() }),
+                Value::U64(user_ctx),
+            ],
+            span,
+            caps,
+            tracer,
+        );
+        let _ = self.heap_cells.remove(&hl);
+        let _ = self.heap_cells.remove(&hr);
+        let out = self.heap_cells.remove(&ho).ok_or_else(|| VmError::Runtime("par merge cell missing".into()))?;
+        let _ = res?;
+        Ok(out)
     }
 
     fn exec_mir_intrinsic(
@@ -567,6 +709,291 @@ impl<'m> Vm<'m> {
                     .is_some_and(|d| d.owned);
                 self.drop_fat_object(data_id, vt_id, owned, span, caps, tracer)?;
                 Ok(Value::Unit)
+            }
+            MirIntrinsic::AtomicU64New => {
+                let init = arg_u64(&args, 0, "AtomicU64New")?;
+                let id = self.next_sync_id;
+                self.next_sync_id += 1;
+                self.alloc_count += 1;
+                self.atomic_u64s.insert(id, Arc::new(AtomicU64::new(init)));
+                Ok(Value::U64(id))
+            }
+            MirIntrinsic::AtomicU64Load => {
+                let h = arg_u64(&args, 0, "AtomicU64Load")?;
+                let Some(a) = self.atomic_u64s.get(&h) else {
+                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "AtomicU64 dropped", span));
+                };
+                Ok(Value::U64(a.load(Ordering::SeqCst)))
+            }
+            MirIntrinsic::AtomicU64Store => {
+                let h = arg_u64(&args, 0, "AtomicU64Store")?;
+                let v = arg_u64(&args, 1, "AtomicU64Store")?;
+                let Some(a) = self.atomic_u64s.get(&h) else {
+                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "AtomicU64 dropped", span));
+                };
+                a.store(v, Ordering::SeqCst);
+                Ok(Value::Unit)
+            }
+            MirIntrinsic::AtomicU64FetchAdd => {
+                let h = arg_u64(&args, 0, "AtomicU64FetchAdd")?;
+                let d = arg_u64(&args, 1, "AtomicU64FetchAdd")?;
+                let Some(a) = self.atomic_u64s.get(&h) else {
+                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "AtomicU64 dropped", span));
+                };
+                Ok(Value::U64(a.fetch_add(d, Ordering::AcqRel)))
+            }
+            MirIntrinsic::AtomicU64CompareExchange => {
+                let h = arg_u64(&args, 0, "AtomicU64CompareExchange")?;
+                let exp = arg_u64(&args, 1, "AtomicU64CompareExchange")?;
+                let new_v = arg_u64(&args, 2, "AtomicU64CompareExchange")?;
+                let Some(a) = self.atomic_u64s.get(&h) else {
+                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "AtomicU64 dropped", span));
+                };
+                let prev = match a.compare_exchange(exp, new_v, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(p) | Err(p) => p,
+                };
+                Ok(Value::U64(prev))
+            }
+            MirIntrinsic::AtomicU64Drop => {
+                let h = arg_u64(&args, 0, "AtomicU64Drop")?;
+                if self.atomic_u64s.remove(&h).is_none() {
+                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "AtomicU64 double-drop", span));
+                }
+                self.free_count += 1;
+                self.drop_count += 1;
+                Ok(Value::Unit)
+            }
+            MirIntrinsic::AtomicBoolNew => {
+                let Some(Value::Bool(init)) = args.first() else {
+                    return Err(VmError::Runtime("AtomicBoolNew expects bool".into()));
+                };
+                let id = self.next_sync_id;
+                self.next_sync_id += 1;
+                self.alloc_count += 1;
+                self.atomic_bools.insert(id, Arc::new(AtomicBool::new(*init)));
+                Ok(Value::U64(id))
+            }
+            MirIntrinsic::AtomicBoolLoad => {
+                let h = arg_u64(&args, 0, "AtomicBoolLoad")?;
+                let Some(a) = self.atomic_bools.get(&h) else {
+                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "AtomicBool dropped", span));
+                };
+                Ok(Value::Bool(a.load(Ordering::SeqCst)))
+            }
+            MirIntrinsic::AtomicBoolStore => {
+                let h = arg_u64(&args, 0, "AtomicBoolStore")?;
+                let Some(Value::Bool(v)) = args.get(1) else {
+                    return Err(VmError::Runtime("AtomicBoolStore expects bool".into()));
+                };
+                let Some(a) = self.atomic_bools.get(&h) else {
+                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "AtomicBool dropped", span));
+                };
+                a.store(*v, Ordering::SeqCst);
+                Ok(Value::Unit)
+            }
+            MirIntrinsic::AtomicBoolSwap => {
+                let h = arg_u64(&args, 0, "AtomicBoolSwap")?;
+                let Some(Value::Bool(v)) = args.get(1) else {
+                    return Err(VmError::Runtime("AtomicBoolSwap expects bool".into()));
+                };
+                let Some(a) = self.atomic_bools.get(&h) else {
+                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "AtomicBool dropped", span));
+                };
+                Ok(Value::Bool(a.swap(*v, Ordering::AcqRel)))
+            }
+            MirIntrinsic::AtomicBoolDrop => {
+                let h = arg_u64(&args, 0, "AtomicBoolDrop")?;
+                if self.atomic_bools.remove(&h).is_none() {
+                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "AtomicBool double-drop", span));
+                }
+                self.free_count += 1;
+                self.drop_count += 1;
+                Ok(Value::Unit)
+            }
+            MirIntrinsic::ChanNew { .. } => {
+                let cap = arg_u64(&args, 0, "ChanNew")?.max(1) as usize;
+                let id = self.next_sync_id;
+                self.next_sync_id += 1;
+                self.alloc_count += 1;
+                self.chans.insert(id, VmChan { cap, closed: false, buf: VecDeque::with_capacity(cap.min(64)) });
+                Ok(Value::U64(id))
+            }
+            MirIntrinsic::ChanSend { .. } => {
+                let h = arg_u64(&args, 0, "ChanSend")?;
+                let item = args.get(1).cloned().ok_or_else(|| VmError::Runtime("ChanSend expects item".into()))?;
+                let Some(ch) = self.chans.get_mut(&h) else {
+                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "Chan dropped", span));
+                };
+                if ch.closed {
+                    return Ok(Value::Bool(false));
+                }
+                if ch.buf.len() >= ch.cap {
+                    return Ok(Value::Bool(false));
+                }
+                ch.buf.push_back(item);
+                Ok(Value::Bool(true))
+            }
+            MirIntrinsic::ChanRecv { .. } => {
+                let h = arg_u64(&args, 0, "ChanRecv")?;
+                let Some(Value::Ref(rt)) = args.get(1).cloned() else {
+                    return Err(VmError::Runtime("ChanRecv expects &mut T".into()));
+                };
+                let Some(ch) = self.chans.get_mut(&h) else {
+                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "Chan dropped", span));
+                };
+                if let Some(val) = ch.buf.pop_front() {
+                    self.write_ref_simple(&rt, val, span)?;
+                    Ok(Value::Bool(true))
+                } else {
+                    Ok(Value::Bool(false))
+                }
+            }
+            MirIntrinsic::ChanTryRecv { .. } => {
+                let h = arg_u64(&args, 0, "ChanTryRecv")?;
+                let Some(Value::Ref(rt)) = args.get(1).cloned() else {
+                    return Err(VmError::Runtime("ChanTryRecv expects &mut T".into()));
+                };
+                let Some(ch) = self.chans.get_mut(&h) else {
+                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "Chan dropped", span));
+                };
+                if let Some(val) = ch.buf.pop_front() {
+                    self.write_ref_simple(&rt, val, span)?;
+                    Ok(Value::I32(1))
+                } else if ch.closed {
+                    Ok(Value::I32(-1))
+                } else {
+                    Ok(Value::I32(0))
+                }
+            }
+            MirIntrinsic::ChanClose => {
+                let h = arg_u64(&args, 0, "ChanClose")?;
+                let Some(ch) = self.chans.get_mut(&h) else {
+                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "Chan dropped", span));
+                };
+                ch.closed = true;
+                Ok(Value::Unit)
+            }
+            MirIntrinsic::ChanDrop => {
+                let h = arg_u64(&args, 0, "ChanDrop")?;
+                if self.chans.remove(&h).is_none() {
+                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "Chan double-drop", span));
+                }
+                self.free_count += 1;
+                self.drop_count += 1;
+                Ok(Value::Unit)
+            }
+            MirIntrinsic::LockNew { .. } => {
+                let init = args.into_iter().next().ok_or_else(|| VmError::Runtime("LockNew expects init".into()))?;
+                let id = self.next_sync_id;
+                self.next_sync_id += 1;
+                self.alloc_count += 1;
+                self.locks.insert(id, VmLock { locked: false, value: init });
+                Ok(Value::U64(id))
+            }
+            MirIntrinsic::LockAcquire => {
+                let h = arg_u64(&args, 0, "LockAcquire")?;
+                let Some(lk) = self.locks.get_mut(&h) else {
+                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "Lock dropped", span));
+                };
+                if lk.locked {
+                    return Err(self.record_trap(TrapCode::Panic, TrapOperandKind::None, h, 0, "re-entrant lock deadlock in VM", span));
+                }
+                lk.locked = true;
+                Ok(Value::Unit)
+            }
+            MirIntrinsic::LockRelease => {
+                let h = arg_u64(&args, 0, "LockRelease")?;
+                let Some(lk) = self.locks.get_mut(&h) else {
+                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "Lock dropped", span));
+                };
+                lk.locked = false;
+                Ok(Value::Unit)
+            }
+            MirIntrinsic::LockWith { callback, .. } => {
+                let h = arg_u64(&args, 0, "LockWith")?;
+                let extra = arg_u64(&args, 1, "LockWith")?;
+                let val = {
+                    let Some(lk) = self.locks.get_mut(&h) else {
+                        return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "Lock dropped", span));
+                    };
+                    if lk.locked {
+                        return Err(self.record_trap(TrapCode::Panic, TrapOperandKind::None, h, 0, "re-entrant lock deadlock in VM", span));
+                    }
+                    lk.locked = true;
+                    lk.value.clone()
+                };
+                let hid = self.next_heap_id;
+                self.next_heap_id += 1;
+                self.heap_cells.insert(hid, val);
+                let res = self.run_nested_call(
+                    callback,
+                    vec![Value::Ref(RefTarget::Heap { alloc_id: hid, steps: Vec::new() }), Value::U64(extra)],
+                    span,
+                    caps,
+                    tracer,
+                );
+                let updated = self.heap_cells.remove(&hid);
+                if let Some(lk) = self.locks.get_mut(&h) {
+                    if let Some(u) = updated {
+                        lk.value = u;
+                    }
+                    lk.locked = false;
+                }
+                res
+            }
+            MirIntrinsic::LockDrop => {
+                let h = arg_u64(&args, 0, "LockDrop")?;
+                if self.locks.remove(&h).is_none() {
+                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "Lock double-drop", span));
+                }
+                self.free_count += 1;
+                self.drop_count += 1;
+                Ok(Value::Unit)
+            }
+            MirIntrinsic::TaskScopeRun { tasks, on_cancel } => {
+                let ctx_arg = arg_u64(&args, 0, "TaskScopeRun")?;
+                let items: Vec<(FuncId, Option<FuncId>, u64)> = tasks
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, tf)| (tf, on_cancel.get(i).copied(), ctx_arg))
+                    .collect();
+                self.run_vm_task_items(&items, span, caps, tracer)
+            }
+            MirIntrinsic::TaskScopeNew => {
+                let id = self.next_sync_id;
+                self.next_sync_id += 1;
+                self.alloc_count += 1;
+                self.task_scopes.insert(id, Vec::new());
+                Ok(Value::U64(id))
+            }
+            MirIntrinsic::TaskSpawn { task_fn, on_cancel } => {
+                let sid = arg_u64(&args, 0, "TaskSpawn")?;
+                let ctx_arg = arg_u64(&args, 1, "TaskSpawn")?;
+                let Some(list) = self.task_scopes.get_mut(&sid) else {
+                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, sid, 0, "TaskScope closed", span));
+                };
+                let tid = list.len() as u64 + 1;
+                list.push((task_fn, on_cancel, ctx_arg));
+                Ok(Value::U64(tid))
+            }
+            MirIntrinsic::TaskScopeJoin => {
+                let sid = arg_u64(&args, 0, "TaskScopeJoin")?;
+                let Some(items) = self.task_scopes.remove(&sid) else {
+                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, sid, 0, "TaskScope double-join", span));
+                };
+                self.free_count += 1;
+                self.run_vm_task_items(&items, span, caps, tracer)
+            }
+            MirIntrinsic::ParForReduce { map_leaf, merge, .. } => {
+                let _threads = arg_u64(&args, 0, "ParForReduce")?;
+                let len = arg_u64(&args, 1, "ParForReduce")? as usize;
+                let leaf = arg_u64(&args, 2, "ParForReduce")?.max(1) as usize;
+                let identity = args.get(3).cloned().ok_or_else(|| VmError::Runtime("ParForReduce expects identity".into()))?;
+                let user_ctx = arg_u64(&args, 4, "ParForReduce")?;
+                if len == 0 {
+                    return Ok(identity);
+                }
+                self.vm_par_reduce(0, len, leaf, &identity, map_leaf, merge, user_ctx, span, caps, tracer)
             }
         }
     }

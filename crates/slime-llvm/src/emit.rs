@@ -4,6 +4,8 @@ use std::fmt::Write as _;
 mod view;
 #[path = "abi.rs"]
 pub(crate) mod abi;
+#[path = "conc.rs"]
+mod conc;
 use crate::debug::DebugInfo;
 
 use crate::app_adapter::{emit_app_adapter, AppAdapterSpec};
@@ -659,6 +661,8 @@ pub fn emit_module_with_sources(
     let mut specializations = std::collections::BTreeMap::new();
     let mut slice_checks = std::collections::BTreeSet::new();
     let mut pending_retain_fns = Vec::new();
+    conc::emit_task_decls(&mut out, m, options.target);
+    conc::emit_conc_helpers(&mut out, m, options);
     for (fi, func) in m.functions.iter().enumerate() {
         if func.is_pub || func.name == "main" || m.entry_points.contains(&func.id) {
             exported.push(func.name.clone());
@@ -967,7 +971,7 @@ fn module_mentions_slice_types(m: &Module) -> bool {
 }
 
 fn module_uses_alloc(m: &Module) -> bool {
-    if m.has_runtime_objects() {
+    if m.has_runtime_objects() || conc::module_uses_conc_alloc(m) {
         return true;
     }
     for f in &m.functions {
@@ -8825,6 +8829,10 @@ fn emit_intrinsic_function(
     );
     let target = options.target;
     let is_wasm = target == Target::Wasm32;
+    if conc::emit_conc_intrinsic(out, m, f, options, intr, ret_hdr) {
+        let _ = writeln!(out, "}}\n");
+        return;
+    }
     match intr {
         MirIntrinsic::SharedNew { inner_ty, .. } => {
             let (sz, al) = llvm_type_size_align(m, inner_ty, target);
@@ -9052,6 +9060,7 @@ fn emit_intrinsic_function(
                 let _ = writeln!(out, "  ret void");
             }
         }
+        _ => {}
     }
     let _ = writeln!(out, "}}\n");
 }
