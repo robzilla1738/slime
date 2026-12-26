@@ -1156,7 +1156,7 @@ struct LoanAnalyzer<'a> {
 impl<'a> LoanAnalyzer<'a> {
     fn expr_loans(&self, expr: &HirExpr) -> Vec<Loan> {
         let mut out = Vec::new();
-        self.collect_expr_loans(expr, &mut out);
+        self.collect_expr_loans(expr, &mut out, true);
         out
     }
 
@@ -1194,7 +1194,7 @@ impl<'a> LoanAnalyzer<'a> {
             }
         } else {
             let mut inner = Vec::new();
-            self.collect_expr_loans(expr, &mut inner);
+            self.collect_expr_loans(expr, &mut inner, true);
             for mut l in inner {
                 l.mutable |= mutable;
                 l.origin = origin;
@@ -1203,7 +1203,7 @@ impl<'a> LoanAnalyzer<'a> {
         }
     }
 
-    fn collect_expr_loans(&self, expr: &HirExpr, out: &mut Vec<Loan>) {
+    fn collect_expr_loans(&self, expr: &HirExpr, out: &mut Vec<Loan>, include_self_view: bool) {
         match &expr.kind {
             HirExprKind::Path {
                 segments,
@@ -1213,10 +1213,11 @@ impl<'a> LoanAnalyzer<'a> {
                     for l in existing {
                         Self::push_loan(out, l.clone());
                     }
-                } else if self
-                    .local_types
-                    .get(lid)
-                    .is_some_and(|t| contains_return_view_in(self.hir, t))
+                } else if include_self_view
+                    && self
+                        .local_types
+                        .get(lid)
+                        .is_some_and(|t| contains_return_view_in(self.hir, t))
                 {
                     Self::push_loan(
                         out,
@@ -1231,7 +1232,7 @@ impl<'a> LoanAnalyzer<'a> {
             }
             HirExprKind::StructLit { fields, .. } => {
                 for (_, fexpr, _) in fields {
-                    self.collect_expr_loans(fexpr, out);
+                    self.collect_expr_loans(fexpr, out, include_self_view);
                 }
             }
             HirExprKind::Index { base, index } => {
@@ -1240,17 +1241,28 @@ impl<'a> LoanAnalyzer<'a> {
                 {
                     self.add_place_loan(base, false, expr.span, out);
                 } else {
-                    self.collect_expr_loans(base, out);
+                    let keep_self = include_self_view
+                        && self
+                            .expr_types
+                            .get(&expr.id)
+                            .is_some_and(|t| contains_return_view_in(self.hir, t));
+                    self.collect_expr_loans(base, out, keep_self);
                 }
             }
-            HirExprKind::Field { base, .. }
-            | HirExprKind::Try(base)
-            | HirExprKind::TypeApply { expr: base, .. } => {
-                self.collect_expr_loans(base, out);
+            HirExprKind::Field { base, .. } => {
+                let keep_self = include_self_view
+                    && self
+                        .expr_types
+                        .get(&expr.id)
+                        .is_some_and(|t| contains_return_view_in(self.hir, t));
+                self.collect_expr_loans(base, out, keep_self);
+            }
+            HirExprKind::Try(base) | HirExprKind::TypeApply { expr: base, .. } => {
+                self.collect_expr_loans(base, out, include_self_view);
             }
             HirExprKind::Block(b) => {
                 if let Some(t) = &b.tail {
-                    self.collect_expr_loans(t, out);
+                    self.collect_expr_loans(t, out, include_self_view);
                 }
             }
             HirExprKind::If {
@@ -1259,20 +1271,20 @@ impl<'a> LoanAnalyzer<'a> {
                 ..
             } => {
                 if let Some(t) = &then_branch.tail {
-                    self.collect_expr_loans(t, out);
+                    self.collect_expr_loans(t, out, include_self_view);
                 }
                 if let Some(e) = else_branch {
-                    self.collect_expr_loans(e, out);
+                    self.collect_expr_loans(e, out, include_self_view);
                 }
             }
             HirExprKind::Match { arms, .. } => {
                 for arm in arms {
-                    self.collect_expr_loans(&arm.body, out);
+                    self.collect_expr_loans(&arm.body, out, include_self_view);
                 }
             }
             HirExprKind::Tuple(elems) => {
                 for e in elems {
-                    self.collect_expr_loans(e, out);
+                    self.collect_expr_loans(e, out, include_self_view);
                 }
             }
             HirExprKind::Call { callee, args, .. } => {
@@ -1282,7 +1294,7 @@ impl<'a> LoanAnalyzer<'a> {
                 } = &callee.kind
                 {
                     if let Some(arg) = args.first() {
-                        self.collect_expr_loans(&arg.value, out);
+                        self.collect_expr_loans(&arg.value, out, include_self_view);
                     }
                     return;
                 }
@@ -1351,7 +1363,7 @@ impl<'a> LoanAnalyzer<'a> {
                     self.expr_types.get(&expr.id),
                 ) {
                     if matches!(self.expr_types.get(&base.id), Some(Ty::MapEntry(..))) {
-                        self.collect_expr_loans(base, out);
+                        self.collect_expr_loans(base, out, include_self_view);
                     } else {
                         self.add_place_loan(base, is_mut, expr.span, out);
                     }
@@ -1359,7 +1371,7 @@ impl<'a> LoanAnalyzer<'a> {
             }
             HirExprKind::Provide { body, .. } => {
                 if let Some(t) = &body.tail {
-                    self.collect_expr_loans(t, out);
+                    self.collect_expr_loans(t, out, include_self_view);
                 }
             }
             _ => {}
