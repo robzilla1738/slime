@@ -1447,7 +1447,7 @@ fn parse_bind(args: &[String]) -> Result<Command, String> {
         match args[i].as_str() {
             "--out" | "-o" => out_dir = Some(next_arg(args, &mut i, "--out")?),
             "--name" => name = Some(next_arg(args, &mut i, "--name")?),
-            "--lib" => lib = Some(next_arg(args, &mut i, "--lib")?),
+            "--lib" | "--link" => lib = Some(next_arg(args, &mut i, "--link")?),
             "--json" => json = true,
             f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime bind`")),
             p => {

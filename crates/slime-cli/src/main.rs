@@ -9,6 +9,7 @@ mod context;
 mod debugging;
 mod dev_host;
 mod explain;
+mod ffi_links;
 mod fix;
 mod guide;
 mod handles;
