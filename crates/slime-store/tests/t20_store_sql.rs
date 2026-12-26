@@ -9,11 +9,14 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
+#[cfg(feature = "pg")]
 use std::net::TcpListener;
 use std::path::PathBuf;
+#[cfg(feature = "pg")]
 use std::thread;
 use std::time::Instant;
 
+#[cfg(feature = "pg")]
 use slime_store::pg_wire::{
     read_frontend_raw, read_startup, BackendMsg, PgClient, PgFieldDesc, ScramServer,
 };
@@ -389,6 +392,7 @@ fn comptime_sql_checker_validates_schemas_params_joins_and_typos() {
     assert_eq!(qual.params, vec![FieldType::I64]);
 }
 
+#[cfg(feature = "pg")]
 #[test]
 fn pg_wire_v3_scram_sha256_and_extended_query_over_loopback_tcp() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock pg");

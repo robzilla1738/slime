@@ -4,7 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Crash-safe CRC32C WAL/CoW store, schema migration, comptime SQL typechecker, and PostgreSQL wire v3 client for Slime"
+description = "Crash-safe CRC32C WAL/CoW store, schema migration, comptime SQL typechecker, and optional PostgreSQL wire v3 client for Slime"
+
+[features]
+default = []
+pg = []
 
 [dependencies]
 

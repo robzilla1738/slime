@@ -27,6 +27,12 @@ pub enum StoreError {
     Corrupt(String),
     /// Transaction conflict or invalid lifecycle operation.
     InvalidState(String),
+    /// Attempted unique insert of a key that already exists.
+    DuplicateKey(String),
+    /// Durability of the commit is unknown after a failed sync/rollback; reopen and reconcile.
+    CommitUncertain(String),
+    /// Stored schema version did not match expected version.
+    SchemaMismatch(String),
 }
 
 impl fmt::Display for StoreError {
@@ -36,6 +42,9 @@ impl fmt::Display for StoreError {
             Self::NoSpace(m) => write!(f, "store out of space (ENOSPC): {m}"),
             Self::Corrupt(m) => write!(f, "store corruption: {m}"),
             Self::InvalidState(m) => write!(f, "store invalid state: {m}"),
+            Self::DuplicateKey(m) => write!(f, "store duplicate key: {m}"),
+            Self::CommitUncertain(m) => write!(f, "store commit outcome uncertain: {m}"),
+            Self::SchemaMismatch(m) => write!(f, "store schema mismatch: {m}"),
         }
     }
 }
@@ -123,6 +132,9 @@ pub fn decode_wal_frame(bytes: &[u8]) -> Option<(u64, Vec<WalOp>, usize)> {
     }
     let seq = u64::from_le_bytes(bytes[4..12].try_into().ok()?);
     let op_count = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
+    if op_count == 0 {
+        return None;
+    }
     let payload_len = u32::from_le_bytes(bytes[16..20].try_into().ok()?) as usize;
     let body_end = WAL_HEADER_LEN.checked_add(payload_len)?;
     let frame_end = body_end.checked_add(4)?;
@@ -198,12 +210,26 @@ pub struct OsStoreFs {
 }
 
 impl OsStoreFs {
-    /// Creates (if missing) and wraps a real filesystem directory at `root`.
+    /// Creates (if missing), cleans orphan checkpoint temps, and wraps a real directory at `root`.
     pub fn open(root: &Path) -> Result<Self, StoreError> {
         fs::create_dir_all(root).map_err(|e| StoreError::Io(e.to_string()))?;
-        Ok(Self {
+        let this = Self {
             root: root.to_path_buf(),
-        })
+        };
+        if let Ok(rd) = fs::read_dir(root) {
+            let mut removed = false;
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') && name.ends_with(".tmp") {
+                    let _ = fs::remove_file(entry.path());
+                    removed = true;
+                }
+            }
+            if removed {
+                this.sync_dir()?;
+            }
+        }
+        Ok(this)
     }
 
     /// Returns the root directory path.
@@ -263,17 +289,25 @@ impl StoreFs for OsStoreFs {
     }
 
     fn append(&mut self, name: &str, data: &[u8]) -> Result<(), StoreError> {
+        let path = self.path(name);
+        let existed = path.exists();
         let mut f = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(self.path(name))
+            .open(&path)
             .map_err(map_io_err)?;
         f.write_all(data).map_err(map_io_err)?;
+        if !existed {
+            self.sync_dir()?;
+        }
         Ok(())
     }
 
     fn write_atomic(&mut self, name: &str, data: &[u8]) -> Result<(), StoreError> {
-        let tmp_name = format!(".{name}.{}.tmp", std::process::id());
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".{name}.{}.{seq}.tmp", std::process::id());
         let tmp_path = self.path(&tmp_name);
         let dst_path = self.path(name);
         let res = (|| {
@@ -336,6 +370,8 @@ pub struct MemStoreFs {
     pub enospc_partial_bytes: Option<usize>,
     /// If true, next `sync` fails with [`StoreError::Io`].
     pub fail_next_sync: bool,
+    /// If true, next `truncate` fails with [`StoreError::Io`] (models ambiguous commit outcome).
+    pub fail_next_truncate: bool,
     /// If true, next `write_atomic` fails with [`StoreError::NoSpace`].
     pub fail_next_atomic: bool,
 }
@@ -365,6 +401,7 @@ impl MemStoreFs {
         }
         self.enospc_partial_bytes = None;
         self.fail_next_sync = false;
+        self.fail_next_truncate = false;
         self.fail_next_atomic = false;
     }
 
@@ -440,6 +477,10 @@ impl StoreFs for MemStoreFs {
     }
 
     fn truncate(&mut self, name: &str, len: u64) -> Result<(), StoreError> {
+        if self.fail_next_truncate {
+            self.fail_next_truncate = false;
+            return Err(StoreError::Io("simulated I/O error on truncate".into()));
+        }
         let target = usize::try_from(len).map_err(|_| StoreError::Io("len overflow".into()))?;
         self.pending
             .entry(name.to_owned())

@@ -7,6 +7,82 @@ pub enum TxState {
 }
 
 @copy
+pub enum CommitOutcome {
+    Committed,
+    RolledBack,
+    Uncertain,
+}
+
+@copy
+pub enum IdempotencyOutcome {
+    Inserted,
+    Replay(u32, u64),
+    Conflict,
+    Full,
+}
+
+@copy
+pub struct CheckedIdempotencyEntry {
+    pub key_hash: u64,
+    pub payload_hash: u64,
+    pub status_code: u32,
+    pub wal_seq: u64,
+    pub used: bool,
+}
+
+/// Fixed-capacity idempotency ledger that distinguishes replay from payload conflict (409).
+@copy
+pub struct CheckedIdempotencyLedger16 {
+    pub entries: [CheckedIdempotencyEntry; 16],
+    pub count: u32,
+}
+
+impl CheckedIdempotencyLedger16 {
+    @no_alloc
+    pub fn new() -> CheckedIdempotencyLedger16 {
+        let empty = CheckedIdempotencyEntry {
+            key_hash: 0u64,
+            payload_hash: 0u64,
+            status_code: 0u32,
+            wal_seq: 0u64,
+            used: false,
+        }
+        CheckedIdempotencyLedger16 { entries: [empty; 16], count: 0u32 }
+    }
+
+    @no_alloc
+    pub fn record_checked(
+        mut self,
+        key_hash: u64,
+        payload_hash: u64,
+        status_code: u32,
+        wal_seq: u64,
+    ) -> IdempotencyOutcome {
+        for i in 0u32..16u32 {
+            let e = self.entries[i]
+            if e.used && e.key_hash == key_hash {
+                if e.payload_hash == payload_hash {
+                    return IdempotencyOutcome.Replay(e.status_code, e.wal_seq)
+                }
+                return IdempotencyOutcome.Conflict
+            }
+        }
+        if self.count >= 16u32 {
+            return IdempotencyOutcome.Full
+        }
+        self.entries[self.count] = CheckedIdempotencyEntry {
+            key_hash,
+            payload_hash,
+            status_code,
+            wal_seq,
+            used: true,
+        }
+        self.count = self.count.saturating_add(1u32)
+        IdempotencyOutcome.Inserted
+    }
+}
+
+@copy
 pub struct TxReceipt {
     pub tx_id: u64,
     pub wal_seq: u64,
@@ -156,4 +232,34 @@ test "wal tracker and idempotency ledger reject duplicates and gaps" {
     assert !ledger.record(0xabcdu64, 500u32, 2u64)
     let Some((code, seq)) = ledger.lookup(0xabcdu64) else { assert false; return }
     assert code == 201u32 && seq == 1u64
+}
+
+test "checked idempotency ledger separates replay from payload conflict and saturation" {
+    let mut checked = CheckedIdempotencyLedger16.new()
+    match checked.record_checked(1u64, 100u64, 201u32, 10u64) {
+        .Inserted => { assert true },
+        _ => { assert false },
+    }
+    match checked.record_checked(2u64, 200u64, 201u32, 11u64) {
+        .Inserted => { assert true },
+        _ => { assert false },
+    }
+    match checked.record_checked(1u64, 100u64, 201u32, 12u64) {
+        .Replay(code, seq) => { assert code == 201u32 && seq == 10u64 },
+        _ => { assert false },
+    }
+    match checked.record_checked(1u64, 999u64, 201u32, 13u64) {
+        .Conflict => { assert true },
+        _ => { assert false },
+    }
+    for i in 3u64..17u64 {
+        match checked.record_checked(i, i * 10u64, 201u32, i + 20u64) {
+            .Inserted => { assert true },
+            _ => { assert false },
+        }
+    }
+    match checked.record_checked(99u64, 990u64, 201u32, 99u64) {
+        .Full => { assert true },
+        _ => { assert false },
+    }
 }
