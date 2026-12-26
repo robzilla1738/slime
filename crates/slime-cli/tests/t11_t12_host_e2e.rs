@@ -190,7 +190,9 @@ fn slime_run_grants_os_clock_while_slime_test_sandboxes_it() {
         String::from_utf8_lossy(&test_out.stderr)
     );
     assert!(
-        combined.contains("MissingCapability") || combined.contains("missing capability") || combined.contains("FAILED"),
+        combined.contains("MissingCapability")
+            || combined.contains("missing capability")
+            || combined.contains("E0315"),
         "{combined}"
     );
 
