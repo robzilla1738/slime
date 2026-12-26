@@ -10,10 +10,10 @@ use gp_track.{Track}
 pub struct Ear {
     who: [u32; 5], gain: [f32; 5], was: vec3, v: vec3, fresh: bool,
     pub ticks: f32, pub picks: f32, pub lamps: f32, pub go: f32, pub wins: f32, pub knocks: f32, pub hard: f32,
-    lit: u32, phase: u32, music: f32,
+    lit: u32, phase: u32, music: f32, home: bool,
 }
 @no_alloc
-pub fn ear_reset(mut e: Ear) { for i in 0u32..5u32 { e.who[i] = 99u32; e.gain[i] = 0.0 }; e.fresh = true; e.lit = 0u32; e.phase = 9u32; e.hard = 0.0 }
+pub fn ear_reset(mut e: Ear) { for i in 0u32..5u32 { e.who[i] = 99u32; e.gain[i] = 0.0 }; e.fresh = true; e.lit = 0u32; e.phase = 9u32; e.hard = 0.0; e.home = false }
 
 /// `world`: how loud the race is; `music`: how loud the tune.
 @no_alloc
@@ -86,6 +86,17 @@ pub fn ear_send(mut e: Ear, mut o: [f32], r: Race, t: Track, c: Eye, inside: boo
         o[b + 7u32] = r.r[i].car.speed
     }
     o[V_RAIN] = wet
+    // Walls answer; bridges do so from above.
+    o[V_WALL_L] = 0.040
+    o[V_WALL_R] = 0.052
+    if me < r.n {
+        let a = r.r[me].car.at
+        o[V_WALL_L] = 2.0 * (max(a.o + t.wl[a.i], 1.0) + 3.0) / 340.0
+        o[V_WALL_R] = 2.0 * (max(t.wr[a.i] - a.o, 1.0) + 3.0) / 340.0
+        for i in 0u32..3u32 { o[V_ROOF] = max(o[V_ROOF], within(26.0, 4.0, wrap_mid(a.s - t.len * (0.17 + 0.29 * i.to_f32()), t.len).abs())) }
+        if r.r[me].done && !e.home && r.phase == GREEN { e.wins += 1.0 }
+        e.home = r.r[me].done
+    }
     // Stands stand mostly around the start.
     if me < r.n {
         let s = wrap_mid(r.r[me].car.at.s, t.len)

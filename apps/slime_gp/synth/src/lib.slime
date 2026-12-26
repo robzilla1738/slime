@@ -23,6 +23,11 @@ pub const V_SCRAPE: u32 = 14u32
 pub const V_RAIN: u32 = 15u32
 pub const V_CROWD: u32 = 16u32
 pub const V_SPEED: u32 = 17u32
+/// Seconds until the walls to the left and right answer, and how much of the
+/// sky is covered: 0 in the open, 1 under a bridge.
+pub const V_WALL_L: u32 = 18u32
+pub const V_WALL_R: u32 = 19u32
+pub const V_ROOF: u32 = 20u32
 /// Engines from here, eight numbers each: revs, gas, loudness, side (-1 to
 /// 1), Doppler, brightness, cut, road speed.
 pub const V_CARS: u32 = 24u32
@@ -32,9 +37,15 @@ pub const VOICE_WORDS: u32 = 64u32
 @copy
 struct Svf { a: f32, b: f32 }
 @copy
-struct Engine { ph: f32, rpm: f32, gas: f32, gain: f32, pan: f32, dop: f32, bright: f32, cut: f32, v: f32, w1: f32, w2: f32, lo: Svf, f1: Svf, f2: Svf, pop: f32, pop_f: f32 }
+struct Engine { ph: f32, rpm: f32, gas: f32, gain: f32, pan: f32, dop: f32, bright: f32, cut: f32, v: f32, w1: f32, w2: f32, lo: Svf, f1: Svf, f2: Svf, f3: Svf, pop: f32,
+    /// The cylinder that fired last and how strongly; the turbo's speed, the
+    /// gas it lets off; one sample back; what comes back up the pipe.
+    cyl: u32, hit: f32, spool: f32, vent: f32, last: f32, back: f32, sway: f32 }
 /// Echo lines, long enough for 192000 samples a second.
 const LINE: u32 = 65536u32
+/// Room for the echoes of the street, and for the exhaust pipes.
+const HALL: u32 = 16384u32
+const PIPE: u32 = 1024u32
 pub struct Synth {
     rate: f32, noise: u32, clock: f32, n: u32,
     e: [Engine; 5],
@@ -50,6 +61,9 @@ pub struct Synth {
     lead: f32, lead_e: f32, lead_hz: f32, lead_f: Svf,
     line_l: [f32; 65536], line_r: [f32; 65536], at: u32,
     soft_l: f32, soft_r: f32,
+    pipe: [f32; 5120], pipe_at: u32,
+    near: [f32; 16384], hall: [f32; 65536], hall_at: u32, wall_l: f32, wall_r: f32, near_l: f32, near_r: f32, damp: [f32; 4], deep: f32,
+    held: f32, cheer: f32, cheer_ph: [f32; 4],
 }
 
 /// A sine; `p` counts turns.
@@ -105,6 +119,8 @@ pub fn synth_start(mut s: Synth, rate: f32) {
     s.left = 0.0
     s.at = 0u32
     s.arp_side = 0.35
+    s.wall_l = 0.04 * rate
+    s.wall_r = 0.05 * rate
     for i in 0u32..ENGINES { s.e[i].dop = 1.0; s.e[i].rpm = 4000.0 }
 }
 
@@ -126,7 +142,7 @@ pub fn synth_fill(mut s: Synth, p: [f32], mut out: [f32], n: u32) {
                 1u32 => { s.pick = 1.0 }
                 2u32 => { s.lamp = 1.0 }
                 3u32 => { s.go = 1.0 }
-                4u32 => { s.win = 1.0; s.win_n = 0.0 }
+                4u32 => { s.win = 1.0; s.win_n = 0.0; s.cheer = 1.0 }
                 _ => { s.knock = min(s.knock + p[V_HARD], 1.4); s.knock_ph = 0.0 }
             }
         }
@@ -143,6 +159,10 @@ pub fn synth_fill(mut s: Synth, p: [f32], mut out: [f32], n: u32) {
         let b = V_CARS + k * 8u32
         let g0 = s.e[k].gain
         let mut e = s.e[k]
+        let rpm0 = e.rpm
+        let dop0 = e.dop
+        let gas0 = e.gas
+        let cut0 = e.cut
         e.rpm += (p[b] - e.rpm) * quick
         e.gas += (p[b + 1u32] - e.gas) * quick
         e.gain += (p[b + 2u32] - e.gain) * glide
@@ -152,54 +172,87 @@ pub fn synth_fill(mut s: Synth, p: [f32], mut out: [f32], n: u32) {
         e.cut += (p[b + 6u32] - e.cut) * min(quick * 2.5, 1.0)
         e.v += (p[b + 7u32] - e.v) * quick
         if (e.gain + g0) * world < 0.0004 { s.e[k] = e; continue }
-        let f = clamp(e.rpm, 2000.0, 13500.0) * e.dop / 120.0 * dt
+        let to = clamp(e.rpm, 2000.0, 13500.0) * e.dop / 120.0 * dt
+        let mut f = clamp(rpm0, 2000.0, 13500.0) * dop0 / 120.0 * dt
+        let df = (to - f) / n.to_f32()
         let rev = e.rpm / 12000.0
         let on = e.gas * (1.0 - 0.8 * e.cut)
-        let g_lo = tune((350.0 + 1100.0 * rev + 4200.0 * on * rev) * (0.25 + 0.75 * e.bright), rate)
+        // The gears change with a crack; a closed throttle lets the turbo sigh.
+        if e.cut > 0.45 && cut0 <= 0.45 { e.pop = 0.55 + 0.5 * e.gas }
+        if gas0 - e.gas > 0.12 && e.spool > 0.35 && e.vent < 0.1 { e.vent = e.spool }
+        e.spool += (e.gas * sat(rev * 1.15) - e.spool) * (1.0 - (-dt * n.to_f32() * 3.2).exp())
+        e.vent *= (-dt * n.to_f32() * 6.5).exp()
+        let g_lo = tune((380.0 + 1200.0 * rev + 4600.0 * on * rev) * (0.25 + 0.75 * e.bright), rate)
         let g_1 = tune(620.0 + 520.0 * rev, rate)
         let g_2 = tune(2300.0 + 900.0 * rev, rate)
+        let g_3 = tune(1500.0 + 2600.0 * e.vent, rate)
         let amp = [1.0, 0.82, 0.95, 0.76, 0.98, 0.86]
+        // No two cars have quite the same pipes.
+        let build = [1.0, 0.94, 1.07, 0.90, 1.12]
+        let reach = min(fu(rate * 0.00218 * build[k]), PIPE - 1u32)
         let push = 0.55 + 1.5 * on
         let loud = (0.34 + 0.66 * on) * (0.45 + 0.55 * rev) * world
         let left = sat(0.72 - 0.60 * e.pan)
         let right = sat(0.72 + 0.60 * e.pan)
-        let whine = 0.020 * sat(e.v / 60.0) * e.bright
+        let whine = 0.016 * sat(e.v / 60.0) * e.bright
+        let blow = 0.019 * e.spool * e.bright
         let w1 = (e.v * 34.0 + 90.0) * e.dop * dt
-        let w2 = (5200.0 + 5200.0 * rev) * e.dop * dt
-        let gain0 = g0
+        let w2 = (2600.0 + 4700.0 * e.spool) * e.dop * dt
         let slope = (e.gain - g0) / n.to_f32()
+        let fade = 1.0 - dt * 95.0
         for i in 0u32..n {
-            e.ph += f
-            if e.ph >= 1.0 {
-                e.ph -= 1.0
-                // Unburnt fuel cracks in the pipe when the gas is lifted.
-                let r = hiss(mut s)
-                if on < 0.12 && rev > 0.55 && r > 0.86 { e.pop = 0.8 * r; e.pop_f = 0.0 }
+            f += df
+            // Twice per sample, so that the bent wave makes no false tones.
+            let mut y0 = 0.0
+            let mut y1 = 0.0
+            for half in 0u32..2u32 {
+                e.ph += f * (0.5 + 0.011 * e.sway)
+                if e.ph >= 1.0 { e.ph -= 1.0 }
+                let u = e.ph * 6.0
+                let c = min(fu(u), 5u32)
+                if c != e.cyl {
+                    // No two bangs are alike.
+                    e.cyl = c
+                    let r = hiss(mut s)
+                    e.hit = amp[c] * (1.0 + 0.25 * r)
+                    e.sway += (r - e.sway) * 0.09
+                    // Unburnt fuel cracks in the pipe when the gas is lifted.
+                    if on < 0.12 && rev > 0.52 && r > 0.955 { e.pop = 0.45 + 12.0 * (r - 0.955) }
+                }
+                let q = u - c.to_f32()
+                let h = e.ph * 3.0
+                let q3 = h - h.floor()
+                let z = hiss(mut s)
+                let puff = 1.0 - q
+                let x = saw(q, f * 3.0) * e.hit * 0.62 + saw(q3, f * 1.5) * 0.26 + si(e.ph) * 0.16 + z * (puff * puff * (0.20 + 0.80 * on) + e.pop * 1.5)
+                let y = clip(x * push * 1.5)
+                if half == 0u32 { y0 = y } else { y1 = y }
             }
-            let u = e.ph * 6.0
-            let c = min(fu(u), 5u32)
-            let q = u - c.to_f32()
-            let h = e.ph * 3.0
-            let q3 = h - h.floor()
+            e.pop *= fade
+            let x = 0.25 * e.last + 0.5 * y0 + 0.25 * y1
+            e.last = y1
+            // The pipe sends part of every bang back, upside down.
+            let w = (s.pipe_at + i) % PIPE
+            e.back += (s.pipe[k * PIPE + (w + PIPE - reach) % PIPE] - e.back) * 0.5
+            let p = x - 0.52 * e.back
+            s.pipe[k * PIPE + w] = p
+            let lo = run(mut e.lo, p, g_lo, 0.9)
+            let f1 = run(mut e.f1, p, g_1, 0.42)
+            let f2 = run(mut e.f2, p, g_2, 0.6)
             let z = hiss(mut s)
-            let puff = 1.0 - q
-            let mut x = saw(q, f * 6.0) * amp[c] * 0.62 + saw(q3, f * 3.0) * 0.30 + si(e.ph) * 0.16 + z * puff * puff * (0.10 + 0.34 * on)
-            x = clip(x * push * 1.5)
-            if e.pop > 0.001 { x += z * e.pop; e.pop *= 0.9975 }
-            let lo = run(mut e.lo, x, g_lo, 0.9)
-            let f1 = run(mut e.f1, x, g_1, 0.35)
-            let f2 = run(mut e.f2, x, g_2, 0.5)
             e.w1 += w1
             if e.w1 >= 1.0 { e.w1 -= 1.0 }
-            e.w2 += w2
+            e.w2 += w2 * (1.0 + 0.02 * z)
             if e.w2 >= 1.0 { e.w2 -= 1.0 }
-            let y = (lo.x * 0.95 + f1.y * 0.30 + f2.y * (0.06 + 0.12 * on) * e.bright) * loud + (si(e.w1) + 0.5 * si(e.w2) * on) * whine * world
-            let a = y * (gain0 + slope * i.to_f32())
+            let sigh = if e.vent > 0.01 { run(mut e.f3, z, g_3, 0.4).y * e.vent * 0.10 * e.bright } else { 0.0 }
+            let y = (lo.x * 0.92 + f1.y * 0.30 + f2.y * (0.07 + 0.15 * on) * e.bright) * loud + (si(e.w1) * whine + (si(e.w2) + 0.35 * z) * blow + sigh) * world
+            let a = y * (g0 + slope * i.to_f32())
             out[i] += a * left
             out[n + i] += a * right
         }
         s.e[k] = e
     }
+    s.pipe_at = (s.pipe_at + n) % PIPE
 
     // ---- the road and the air
     let v = s.now[V_SPEED]
@@ -208,7 +261,7 @@ pub fn synth_fill(mut s: Synth, p: [f32], mut out: [f32], n: u32) {
     let g_w2 = tune(2600.0, rate)
     let sl = s.now[V_SKID_L] * world
     let sr = s.now[V_SKID_R] * world
-    let g_s = tune(1150.0, rate)
+    let g_s = tune(820.0, rate)
     let kerb = s.now[V_KERB] * world
     let kerb_step = clamp(v * 2.2, 8.0, 160.0) * dt
     let g_k = tune(210.0, rate)
@@ -232,13 +285,14 @@ pub fn synth_fill(mut s: Synth, p: [f32], mut out: [f32], n: u32) {
             r += a - b
         }
         if sl > 0.002 || sr > 0.002 {
-            // Rubber sings near one note and hisses around it.
-            s.squeal[0] = wrap(s.squeal[0] + 1010.0 * dt * (1.0 + 0.03 * z), 1.0)
-            s.squeal[1] = wrap(s.squeal[1] + 1330.0 * dt * (1.0 + 0.03 * z2), 1.0)
-            let a = run(mut s.skid[0], z + saw(s.squeal[0], 1010.0 * dt) * 0.8, g_s, 0.35).y
-            let b = run(mut s.skid[1], z2 + saw(s.squeal[1], 1330.0 * dt) * 0.8, g_s * 1.15, 0.35).y
-            l += a * sl * 0.20
-            r += b * sr * 0.20
+            // Rubber scrubs, and sings a little near a note that wanders.
+            s.squeal[2] += (z - s.squeal[2]) * 0.004
+            s.squeal[0] = wrap(s.squeal[0] + 690.0 * dt * (1.0 + 1.6 * s.squeal[2]), 1.0)
+            s.squeal[1] = wrap(s.squeal[1] + 910.0 * dt * (1.0 - 1.3 * s.squeal[2]), 1.0)
+            let a = run(mut s.skid[0], z * 1.15 + saw(s.squeal[0], 690.0 * dt) * 0.42 * sl, g_s, 0.55).y
+            let b = run(mut s.skid[1], z2 * 1.15 + saw(s.squeal[1], 910.0 * dt) * 0.42 * sr, g_s * 1.15, 0.55).y
+            l += a * sl * 0.26
+            r += b * sr * 0.26
         }
         if kerb > 0.004 {
             s.kerb += kerb_step
@@ -268,6 +322,29 @@ pub fn synth_fill(mut s: Synth, p: [f32], mut out: [f32], n: u32) {
         out[n + i] += r
     }
 
+    // ---- over the line
+    if s.cheer > 0.001 {
+        let tune_ = [440.0, 554.37, 659.26, 880.0]
+        for i in 0u32..n {
+            s.win_n += dt
+            if s.win_n > 1.2 { s.cheer *= 1.0 - dt * 1.9 }
+            let mut y = 0.0
+            for k in 0u32..4u32 {
+                let t = s.win_n - k.to_f32() * 0.135
+                if t < 0.0 { continue }
+                s.cheer_ph[k] = wrap(s.cheer_ph[k] + tune_[k] * (1.0 + 0.0035 * si(s.win_n * 5.4)) * dt, 1.0)
+                let p = s.cheer_ph[k]
+                // Brass: the brighter the harder it is blown.
+                let blow = sat(t * 26.0) * (0.55 + 0.45 * (-t * 3.0).exp())
+                y += (si(p) + 0.55 * si(p * 2.0) + (0.42 * si(p * 3.0) + 0.30 * si(p * 4.0) + 0.18 * si(p * 5.0)) * blow) * blow
+            }
+            y *= s.cheer * 0.095
+            out[i] += y
+            out[n + i] += y
+        }
+    }
+    if world > 0.001 || s.cheer > 0.001 { street(mut s, mut out, n) }
+
     // ---- signals
     if s.tick + s.pick + s.lamp + s.go > 0.001 { for i in 0u32..n {
         s.tick *= 1.0 - dt * 60.0
@@ -288,14 +365,83 @@ pub fn synth_fill(mut s: Synth, p: [f32], mut out: [f32], n: u32) {
     // ---- music, and the hall it plays in
     if s.now[V_MUSIC] > 0.002 { music(mut s, mut out, n) }
 
+    master(mut s, mut out, n)
+}
+/// The volume knob, and a hand on it: loud moments are turned down for as long
+/// as they last, instead of being bent out of shape.
+@no_alloc
+fn master(mut s: Synth, mut out: [f32], n: u32) {
+    let dt = 1.0 / s.rate
+    let quick = 1.0 - (-dt * 900.0).exp()
+    let slow = 1.0 - (-dt * 7.0).exp()
     let master = s.now[V_MASTER]
     for i in 0u32..n {
         let l = out[i] * master
         let r = out[n + i] * master
-        // Loud things lean on each other instead of clipping.
-        out[i] = clip(l * 1.25) * 1.05
-        out[n + i] = clip(r * 1.25) * 1.05
+        let top = max(l.abs(), r.abs())
+        s.held += (top - s.held) * (if top > s.held { quick } else { slow })
+        let turn = if s.held > 0.62 { 0.62 / s.held } else { 1.0 }
+        out[i] = brim(l * turn * 1.22)
+        out[n + i] = brim(r * turn * 1.22)
     }
+}
+/// Straight up to 0.75, then rounded off below 1.
+@no_alloc
+fn brim(x: f32) -> f32 {
+    let a = x.abs()
+    if a < 0.75 { return x }
+    signf(x) * (0.75 + 0.25 * clip((a - 0.75) * 4.0))
+}
+
+/// What the city sends back: the walls beside the road, then the streets
+/// behind them. Under a bridge everything stays a little longer.
+@no_alloc
+fn street(mut s: Synth, mut out: [f32], n: u32) {
+    let rate = s.rate
+    let dt = 1.0 / rate
+    let to_l = clamp(s.now[V_WALL_L], 0.010, 0.080) * rate
+    let to_r = clamp(s.now[V_WALL_R], 0.010, 0.080) * rate
+    let roof = s.now[V_ROOF]
+    let far = 0.17 + 0.34 * roof
+    let keep = 0.36 + 0.10 * roof
+    let first = 0.34 + 0.22 * roof
+    let soft = 1.0 - (-dt * TAU * 3600.0).exp()
+    let dull = 1.0 - (-dt * TAU * 2300.0).exp()
+    let low = 1.0 - (-dt * TAU * 140.0).exp()
+    let ease = 1.0 - (-dt * 6.0).exp()
+    let long = [min(fu(0.0483 * rate), HALL - 1u32), min(fu(0.0611 * rate), HALL - 1u32), min(fu(0.0727 * rate), HALL - 1u32), min(fu(0.0839 * rate), HALL - 1u32)]
+    for i in 0u32..n {
+        let w = s.hall_at
+        let l = out[i]
+        let r = out[n + i]
+        s.near[w] = (l + r) * 0.5
+        s.wall_l += (to_l - s.wall_l) * ease
+        s.wall_r += (to_r - s.wall_r) * ease
+        s.near_l += (late(s.near[..], w, s.wall_l) - s.near_l) * soft
+        s.near_r += (late(s.near[..], w, s.wall_r) - s.near_r) * soft
+        // Four long ways through the streets, each feeding the others.
+        let mut d = [0.0; 4]
+        let mut all = 0.0
+        for k in 0u32..4u32 {
+            s.damp[k] += (s.hall[k * HALL + (w + HALL - long[k]) % HALL] - s.damp[k]) * dull
+            d[k] = s.damp[k]
+            all += d[k]
+        }
+        // Without the lowest notes: the open sky swallows them.
+        let x = (s.near_l + s.near_r) * 0.5
+        s.deep += (x - s.deep) * low
+        for k in 0u32..4u32 { s.hall[k * HALL + w] = (x - s.deep) * 0.7 + (all * 0.5 - d[k]) * keep * 2.0 + 0.0000000001 }
+        s.hall_at = (w + 1u32) % HALL
+        out[i] = l + s.near_l * first + (d[0] + d[2]) * far
+        out[n + i] = r + s.near_r * first + (d[1] + d[3]) * far
+    }
+}
+/// `d` samples ago, between two of them.
+@no_alloc
+fn late(b: [f32], w: u32, d: f32) -> f32 {
+    let i = fu(d)
+    let u = d - i.to_f32()
+    b[(w + HALL - i) % HALL] * (1.0 - u) + b[(w + HALL - i - 1u32) % HALL] * u
 }
 
 /// Chords of the piece: A minor, F, C, G; then D minor, F, A minor, E minor.
@@ -413,11 +559,12 @@ fn music(mut s: Synth, mut out: [f32], n: u32) {
 @no_alloc
 fn blank_synth() -> Synth {
     let z = Svf { a: 0.0, b: 0.0 }
-    let e = Engine { ph: 0.0, rpm: 0.0, gas: 0.0, gain: 0.0, pan: 0.0, dop: 1.0, bright: 0.0, cut: 0.0, v: 0.0, w1: 0.0, w2: 0.0, lo: z, f1: z, f2: z, pop: 0.0, pop_f: 0.0 }
+    let e = Engine { f3: z, cyl: 9u32, hit: 0.9, spool: 0.0, vent: 0.0, last: 0.0, back: 0.0, sway: 0.0, ph: 0.0, rpm: 0.0, gas: 0.0, gain: 0.0, pan: 0.0, dop: 1.0, bright: 0.0, cut: 0.0, v: 0.0, w1: 0.0, w2: 0.0, lo: z, f1: z, f2: z, pop: 0.0 }
     Synth { rate: 0.0, noise: 1u32, clock: 0.0, n: 0u32, e: [e; 5], now: [0.0; 64], seen: [0.0; 8], wind: z, wind2: z, skid: [z; 2], squeal: [0.0; 4], kerb: 0.0, kerb_f: z, grind: z,
         rain_: 0.0, crowd: [z; 2], roar: 0.0, knock: 0.0, knock_ph: 0.0, knock_f: z, tick: 0.0, tick_ph: 0.0, pick: 0.0, pick_ph: 0.0, lamp: 0.0, lamp_ph: 0.0, go: 0.0, go_ph: 0.0, win: 0.0, win_n: 0.0,
         step: 0u32, left: 0.0, bar: 0u32, bass: 0.0, bass_e: 0.0, bass_f: z, bass_hz: 0.0, pad: [0.0; 8], pad_hz: [0.0; 4], pad_f: [z; 2], arp: 0.0, arp_e: 0.0, arp_hz: 0.0, arp_f: z, arp_side: 0.35,
-        kick: 0.0, kick_ph: 0.0, hat: 0.0, clap: 0.0, clap_f: z, hat_was: 0.0, lead: 0.0, lead_e: 0.0, lead_hz: 0.0, lead_f: z, line_l: [0.0; 65536], line_r: [0.0; 65536], at: 0u32, soft_l: 0.0, soft_r: 0.0 }
+        kick: 0.0, kick_ph: 0.0, hat: 0.0, clap: 0.0, clap_f: z, hat_was: 0.0, lead: 0.0, lead_e: 0.0, lead_hz: 0.0, lead_f: z, line_l: [0.0; 65536], line_r: [0.0; 65536], at: 0u32, soft_l: 0.0, soft_r: 0.0,
+        pipe: [0.0; 5120], pipe_at: 0u32, near: [0.0; 16384], hall: [0.0; 65536], hall_at: 0u32, wall_l: 900.0, wall_r: 900.0, near_l: 0.0, near_r: 0.0, damp: [0.0; 4], deep: 0.0, held: 0.0, cheer: 0.0, cheer_ph: [0.0; 4] }
 }
 test "every sound stays within the speaker" {
     let mut s = blank_synth()

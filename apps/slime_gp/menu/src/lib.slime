@@ -506,11 +506,30 @@ pub fn settings(mut u: Ui, mut p: Pen, mut d: [u32], mut f: Prefs, first: bool) 
             }
         }
     }
+    p.word(mut d, explain(min(u.at, 11u32), f), pw * 0.5, if two { 487.0 } else { ph - 88.0 }, min(15.0, pw * 0.0165), WHITE, 0.85, MID, 0.0, 0.0, 0.08)
     if two { keys(mut p, mut d, x0, 520.0, pw - x0 * 2.0, 1.0) }
     if u.back { u.pick = true; out = DO_BACK }
     corner(mut u, mut p, mut d, mut out)
     hint(mut p, mut d, "UP AND DOWN MOVE     LEFT AND RIGHT CHANGE     ESC BACK", u.touch)
     out
+}
+/// One line about the chosen setting, as it stands.
+@no_alloc
+fn explain(i: u32, f: Prefs) -> str {
+    match i {
+        0u32 => match f.help { 0u32 => "THE WHEEL IS YOURS ALONE. SO IS THE SPIN.", 1u32 => "YOU STEER. THE CAR CATCHES SLIDES AND KEEPS OFF THE WALLS.", _ => "THE CAR FOLLOWS THE ROAD. YOU CHOOSE WHERE ON IT." },
+        1u32 => "THE WHEELS KEEP TURNING UNDER BRAKING, SO THE CAR STILL STEERS.",
+        2u32 => "NO MORE POWER THAN THE REAR TYRES CAN HOLD.",
+        3u32 => "SLOWS DOWN IN TIME FOR EVERY CORNER.",
+        4u32 => "BY HAND: E FOR UP, Q FOR DOWN.",
+        5u32 => "LESS DRAG ON THE STRAIGHTS. BY HAND: HOLD SHIFT.",
+        6u32 => "GREEN IS FLAT OUT, RED IS BRAKING.",
+        7u32 => "C CHANGES IT WHILE DRIVING.",
+        8u32 => "FOR EVERY SPEED ON THE SCREEN.",
+        9u32 => "BY ITSELF: AS BEAUTIFUL AS THIS COMPUTER CAN KEEP SMOOTH.",
+        10u32 => "ENGINES, TYRES, WIND, CROWD.",
+        _ => "PLAYED LIVE, NOTE BY NOTE. NOTHING IS RECORDED."
+    }
 }
 /// What the keys do.
 @no_alloc

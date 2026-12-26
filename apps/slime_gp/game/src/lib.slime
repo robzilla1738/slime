@@ -67,7 +67,7 @@ pub struct Game {
 
 @export("stage_need")
 @no_alloc
-pub fn stage_need(k: u32) -> u32 { match k { 0u32 => CLAY_WORDS, 1u32 => 16u32, 2u32 => 400000u32, 3u32 => 70000u32, 4u32 => 200000u32, 5u32 => VOICE_WORDS + 16u32, 6u32 => 140000u32, _ => 1400000u32 } }
+pub fn stage_need(k: u32) -> u32 { match k { 0u32 => CLAY_WORDS, 1u32 => 16u32, 2u32 => 400000u32, 3u32 => 70000u32, 4u32 => 200000u32, 5u32 => VOICE_WORDS + 16u32, 6u32 => 220000u32, _ => 1400000u32 } }
 
 @export("stage_start")
 @no_alloc
