@@ -96,18 +96,26 @@ function main() {
     }
   }
 
-  // Verify 100% coverage of the exact 34 spec keywords (and zero banned keywords).
+  // Verify 100% coverage of the exact 34 spec keywords (and zero banned keywords across keyword rules).
   const specKeywords = extractSpecKeywords();
   const kwPatterns = tm.repository.keywords.patterns.map((p) => new RegExp(p.match));
+  const v05KwPatterns = tm.repository["v05-keywords"].patterns.map((p) => new RegExp(p.match));
+  const allKwPatterns = [...kwPatterns, ...v05KwPatterns];
   for (const kw of specKeywords) {
     assert.ok(
       kwPatterns.some((re) => re.test(kw)),
       `keyword "${kw}" is not matched by slime.tmLanguage.json`
     );
   }
+  for (const kw of ["view", "from", "comptime", "dyn", "tasks", "spawn", "par", "stored"]) {
+    assert.ok(
+      v05KwPatterns.some((re) => re.test(kw)),
+      `v0.5 contextual keyword "${kw}" is not matched by slime.tmLanguage.json`
+    );
+  }
   for (const banned of ["null", "nil", "unsafe", "try", "catch", "throw", "class", "extends", "as", "needs", "provide"]) {
     assert.ok(
-      !kwPatterns.some((re) => re.test(banned)),
+      !allKwPatterns.some((re) => re.test(banned)),
       `banned keyword "${banned}" must not match keyword rules`
     );
   }
@@ -117,6 +125,9 @@ function main() {
     tm.repository[repoKey].patterns.some((p) => p.match && new RegExp(p.match).test(sample));
   assert.ok(allMatch("attributes", "@!budget"));
   assert.ok(allMatch("attributes", "@gpu"));
+  for (const attr of ["@on_cancel", "@cpu_gpu", "@fast_math", "@interpolate"]) {
+    assert.ok(allMatch("attributes", attr), `attribute "${attr}" must match`);
+  }
   assert.ok(allMatch("numbers", "10u32"));
   assert.ok(allMatch("numbers", "0xDEAD_BEEFu64"));
   assert.ok(allMatch("numbers", "1.5f32"));
@@ -124,6 +135,17 @@ function main() {
   assert.ok(allMatch("types", "mat4"));
   assert.ok(allMatch("types", "table"));
   assert.ok(allMatch("types", "Tape"));
+  for (const ty of ["columns", "gpu_buf", "gpu_columns", "StrSpan", "ByteSpan", "StrSpan64", "Owned", "Shared", "Chan", "Lock", "Secret"]) {
+    assert.ok(allMatch("types", ty), `v0.5 type "${ty}" must match`);
+  }
+  const strPats = tm.repository.strings.patterns[2].patterns;
+  const interpRule = strPats.find((p) => p.name === "meta.interpolation.slime");
+  assert.ok(interpRule, "missing meta.interpolation.slime rule");
+  const interpRe = new RegExp(interpRule.match);
+  assert.equal(interpRe.exec('"{x:.1}"')?.[1], "x");
+  assert.equal(interpRe.exec('"{x:.1}"')?.[2], ".1");
+  assert.equal(interpRe.exec('"{order.total}"')?.[1], "order.total");
+  assert.ok(!interpRe.test("{{literal}}"), "escaped braces must not match interpolation");
   assert.ok(new RegExp(tm.repository["enum-shorthand"].match).test(".Space"));
   assert.ok(!new RegExp(tm.repository["enum-shorthand"].match).test("foo.Space"));
   assert.ok(new RegExp(tm.repository.strings.patterns[0].begin).test('r#"hello"#'));
