@@ -130,8 +130,16 @@ writeFileSync(file("reference.c"), oracle);
 execFileSync(bin, ["build", file("irregular.slime"), "--lib", "--target", "c", "--release",
   "--target-cpu", cpu, "--emit-llvm", "--out", scratch], {timeout:60000});
 const ir = readFileSync(file("irregular.ll"), "utf8");
-for (const op of ["@llvm.aarch64.neon.addp", "@llvm.cttz.i64", "@llvm.memmove", "shufflevector <4 x i16>"]) {
+for (const op of ["@llvm.aarch64.neon.addp", "@llvm.cttz.i64", "@llvm.memmove"]) {
   assert(ir.includes(op), "missing " + op);
+}
+for (const bits of [8, 16, 32, 64]) {
+  for (const phase of [0, 1]) {
+    const lanes = [0, 2, 4, 6].map(i => "i32 " + (i + phase)).join(", ");
+    const shuffle = new RegExp(`shufflevector <8 x i${bits}> [^,]+, <8 x i${bits}> poison, <4 x i32> <${lanes}>`);
+    assert.match(ir, shuffle,
+      `missing alternating i${bits} shuffle for phase ${phase}`);
+  }
 }
 const archive = file("libirregular.a");
 execFileSync(process.env.CC ?? "clang", ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",

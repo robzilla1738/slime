@@ -28,11 +28,11 @@ const ir = readFileSync(file("mixed_retain.ll"), "utf8");
 assert.match(ir, /target triple = "(arm64|aarch64)-/);
 assert.match(ir, /call i64 @llvm\.cttz\.i64\(/, "column mask enumeration");
 assert(ir.includes("call <16 x i8> @llvm.aarch64.neon.addp.v16i8"), "NEON predicate packing");
-const shuffles = ir.split("\n").filter(line => line.includes("shufflevector"));
 for (const bits of [32, 64]) {
   for (const phase of [0, 1]) {
-    const lanes = [0, 2].map(i => "i32 " + (i + phase)).join(", ");
-    assert(shuffles.some(line => line.includes(`<4 x i${bits}>`) && line.includes(lanes)),
+    const lanes = [0, 2, 4, 6].map(i => "i32 " + (i + phase)).join(", ");
+    const shuffle = new RegExp(`shufflevector <8 x i${bits}> [^,]+, <8 x i${bits}> poison, <4 x i32> <${lanes}>`);
+    assert.match(ir, shuffle,
       `missing alternating i${bits} shuffle for phase ${phase}`);
   }
 }
