@@ -11,7 +11,7 @@ use slime_tasks::{par_for_reduce, Chan, Lock, ScheduleMode, TaskId, TaskPool, Ta
 
 use crate::trampoline::{
     call_dispatch_with_child, snapshot_dispatch_header, with_bytes, with_bytes_mut, with_host_mut,
-    write_raw_u32, write_raw_u64, write_raw_u8, JitContext,
+    write_raw_u32, write_raw_u64, write_raw_u8, AlignedBuf, JitContext,
 };
 
 use super::JitHostState;
@@ -29,6 +29,8 @@ pub(crate) struct JitSyncState {
     locks: Mutex<HashMap<u64, Arc<Lock<Vec<u8>>>>>,
     lock_holders: Mutex<HashMap<u64, (TaskId, std::thread::ThreadId)>>,
     scopes: Mutex<HashMap<u64, Vec<ScopeItem>>>,
+    pub(crate) next_shared_id: AtomicU64,
+    pub(crate) shared_cells: Mutex<HashMap<u64, (Arc<AtomicU64>, AlignedBuf)>>,
 }
 
 impl JitSyncState {
@@ -43,6 +45,8 @@ impl JitSyncState {
             locks: Mutex::new(HashMap::new()),
             lock_holders: Mutex::new(HashMap::new()),
             scopes: Mutex::new(HashMap::new()),
+            next_shared_id: AtomicU64::new(1),
+            shared_cells: Mutex::new(HashMap::new()),
         }
     }
 

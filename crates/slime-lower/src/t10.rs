@@ -420,7 +420,7 @@ impl<'a> MirLowerCtx<'a> {
     /// Materializes a non-consuming copy of a `Shared<T>` (1 x `u64`) or fat pointer (2 x `u64`)
     /// carrier struct from its `Copy` scalar fields so `verify_module` sees neither `E_COPY_NON_COPY`
     /// nor `E_USE_AFTER_MOVE`.
-    fn copy_carrier(
+    pub(super) fn copy_carrier(
         &self,
         bc: &mut BodyCtx,
         place: &Place,

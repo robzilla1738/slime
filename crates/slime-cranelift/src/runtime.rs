@@ -74,9 +74,6 @@ pub struct JitHostState {
     next_heap_id: u64,
     /// Active materialized row borrows produced by `Rvalue::TableGetMut`.
     pending_row_borrows: Vec<PendingRowBorrow>,
-    /// Atomic reference-counted deeply-immutable `Shared<T>` heap cells.
-    shared_cells: HashMap<u64, (Arc<AtomicU64>, AlignedBuf)>,
-    next_shared_id: u64,
     /// Single-owner heap cells backing `Box<dyn Trait>` and stored closures `(buf, shadow_id)`.
     fat_cells: HashMap<u64, (AlignedBuf, u64)>,
     next_fat_id: u64,
@@ -133,8 +130,6 @@ impl JitHostState {
             heap_by_ptr: HashMap::new(),
             next_heap_id: 1,
             pending_row_borrows: Vec::new(),
-            shared_cells: HashMap::new(),
-            next_shared_id: 1,
             fat_cells: HashMap::new(),
             next_fat_id: 1,
             boundary_tainted: false,
@@ -745,7 +740,10 @@ impl JitHostState {
 
     /// Returns the live strong atomic reference count of a `Shared<T>` handle.
     pub fn shared_refcount(&self, handle: u64) -> Option<u64> {
-        self.shared_cells
+        self.sync
+            .shared_cells
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&handle)
             .map(|(rc, _)| rc.load(Ordering::Acquire))
     }
@@ -2849,10 +2847,13 @@ extern "C" fn rt_shared_new(
                 return TrapCode::Panic as u32;
             }
         }
-        let id = host.next_shared_id;
-        host.next_shared_id += 1;
+        let id = host.sync.next_shared_id.fetch_add(1, Ordering::Relaxed);
         host.alloc_count += 1;
-        host.shared_cells.insert(id, (Arc::new(AtomicU64::new(1)), buf));
+        host.sync
+            .shared_cells
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, (Arc::new(AtomicU64::new(1)), buf));
         if write_raw_u64(out_handle_ptr, id) {
             0
         } else {
@@ -2868,10 +2869,12 @@ extern "C" fn rt_shared_clone(
     out_handle_ptr: *mut u8,
 ) -> u32 {
     with_host_mut(ctx, |host| {
-        let Some((rc, _)) = host.shared_cells.get(&handle) else {
+        let cells = host.sync.shared_cells.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((rc, _)) = cells.get(&handle) else {
             return TrapCode::StaleHandle as u32;
         };
         rc.fetch_add(1, Ordering::Relaxed);
+        drop(cells);
         if write_raw_u64(out_handle_ptr, handle) {
             0
         } else {
@@ -2888,7 +2891,8 @@ extern "C" fn rt_shared_get(
     byte_len: u32,
 ) -> u32 {
     with_host_mut(ctx, |host| {
-        let Some((_, buf)) = host.shared_cells.get(&handle) else {
+        let cells = host.sync.shared_cells.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((_, buf)) = cells.get(&handle) else {
             return TrapCode::StaleHandle as u32;
         };
         let n = byte_len as usize;
@@ -2914,7 +2918,10 @@ extern "C" fn rt_shared_get(
 extern "C" fn rt_shared_rc(ctx: *mut JitContext, handle: u64, out_rc_ptr: *mut u8) -> u32 {
     with_host_mut(ctx, |host| {
         let rc = host
+            .sync
             .shared_cells
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&handle)
             .map_or(0, |(c, _)| c.load(Ordering::Acquire));
         if write_raw_u64(out_rc_ptr, rc) {
@@ -2934,13 +2941,18 @@ extern "C" fn rt_shared_drop_take(
     out_is_last_ptr: *mut u8,
 ) -> u32 {
     with_host_mut(ctx, |host| {
-        let Some((rc, _)) = host.shared_cells.get(&handle) else {
-            return TrapCode::StaleHandle as u32;
-        };
-        if rc.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let Some((_, buf)) = host.shared_cells.remove(&handle) else {
-                return TrapCode::Panic as u32;
+        let removed = {
+            let mut cells = host.sync.shared_cells.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((rc, _)) = cells.get(&handle) else {
+                return TrapCode::StaleHandle as u32;
             };
+            if rc.fetch_sub(1, Ordering::AcqRel) == 1 {
+                cells.remove(&handle).map(|(_, buf)| buf)
+            } else {
+                None
+            }
+        };
+        if let Some(buf) = removed {
             let n = byte_len as usize;
             if n > buf.as_bytes().len() {
                 return TrapCode::OutOfBounds as u32;

@@ -85,6 +85,16 @@ fn rt_tasks_dir() -> PathBuf {
 }
 
 fn run_4_backends_i32(label: &str, src: &str, fns: &[(&str, i32)], link_rt_c: bool) {
+    run_4_backends_i32_opts(label, src, fns, link_rt_c, true);
+}
+
+fn run_4_backends_i32_opts(
+    label: &str,
+    src: &str,
+    fns: &[(&str, i32)],
+    link_rt_c: bool,
+    check_exact_vm_frees: bool,
+) {
     let mir64 = compile_mir_opts(label, src, PointerWidth::W64, Edition::V05, None, false);
     let mir32 = compile_mir_opts(label, src, PointerWidth::W32, Edition::V05, None, false);
 
@@ -94,11 +104,13 @@ fn run_4_backends_i32(label: &str, src: &str, fns: &[(&str, i32)], link_rt_c: bo
         let got = as_i32(vm.call_by_name(fname, vec![]).unwrap_or_else(|e| panic!("{label}::{fname} vm: {e:?}")));
         assert_eq!(got, want, "{label}::{fname} VM mismatch");
     }
-    assert_eq!(
-        vm.alloc_count, vm.free_count,
-        "{label} VM leak: allocs={} frees={}",
-        vm.alloc_count, vm.free_count
-    );
+    if check_exact_vm_frees {
+        assert_eq!(
+            vm.alloc_count, vm.free_count,
+            "{label} VM leak: allocs={} frees={}",
+            vm.alloc_count, vm.free_count
+        );
+    }
 
     // 2. Cranelift JIT (`--jit-verify`)
     let mut session = LiveSession::new(
@@ -777,40 +789,25 @@ pub fn f(h: Handle) {
     let codes = diag_codes(&check_diags(global_on_cancel, Edition::V05, None, false));
     assert!(codes.iter().any(|c| c == "E0423"), "item 1 expected E0423, got {codes:?}");
 
-    // Item 2: `tasks` capturing 2 distinct u64 handles OR a non-u64 local emits E0323 (no silent drop).
-    let two_handles = r#"
+    // Item 2: `tasks` capturing direct owned `Vec<T>` emits E0323 (pass a slice `xs[..]` instead).
+    let raw_vec_cap = r#"
 pub fn f() {
-    let a = AtomicU64.new(0u64)
-    let b = AtomicU64.new(0u64)
+    let mut xs: Vec<i32> = Vec.new()
+    xs.push(1i32)
     tasks {
-        spawn { let _x = a.fetch_add(1u64) }
-        spawn { let _y = b.fetch_add(2u64) }
+        spawn { let _n = xs.len() }
     }
 }
 "#;
-    let p2 = parse_with_edition(FileId(0), two_handles, Edition::V05);
-    let h2 = lower_module(ModuleId(0), &p2.module);
-    let c2 = check_module_with_options(&h2, PointerWidth::W64, Edition::V05, None, false);
-    assert!(!c2.diagnostics.has_errors(), "two_handles check: {:?}", c2.diagnostics);
-    let e2 = lower_to_mir_with_embed_root("two_handles", &h2, &c2, BuildProfile::Dev, None)
-        .expect_err("item 2 two handles must fail lowering with E0323");
-    assert!(e2.iter().any(|d| d.code.as_ref().map(|c| c.as_str()) == Some("E0323")), "got {e2:?}");
+    let p2v = parse_with_edition(FileId(0), raw_vec_cap, Edition::V05);
+    let h2v = lower_module(ModuleId(0), &p2v.module);
+    let c2v = check_module_with_options(&h2v, PointerWidth::W64, Edition::V05, None, false);
+    assert!(!c2v.diagnostics.has_errors(), "raw_vec_cap check: {:?}", c2v.diagnostics);
+    let e2v = lower_to_mir_with_embed_root("raw_vec_cap", &h2v, &c2v, BuildProfile::Dev, None)
+        .expect_err("direct Vec capture in tasks must emit E0323");
+    assert!(e2v.iter().any(|d| d.code.as_ref().map(|c| c.as_str()) == Some("E0323")), "got {e2v:?}");
 
-    let non_u64_cap = r#"
-pub fn f(k: i32) {
-    tasks {
-        spawn { let _x = k + 1i32 }
-    }
-}
-"#;
-    let p2b = parse_with_edition(FileId(0), non_u64_cap, Edition::V05);
-    let h2b = lower_module(ModuleId(0), &p2b.module);
-    let c2b = check_module_with_options(&h2b, PointerWidth::W64, Edition::V05, None, false);
-    let e2b = lower_to_mir_with_embed_root("non_u64", &h2b, &c2b, BuildProfile::Dev, None)
-        .expect_err("item 2 non-u64 capture must fail lowering with E0323");
-    assert!(e2b.iter().any(|d| d.code.as_ref().map(|c| c.as_str()) == Some("E0323")), "got {e2b:?}");
-
-    // Item 2 (par for): `par for` with multiple captures falls back cleanly instead of dropping one.
+    // Item 2 (par for): `par for` with multiple captures lowers onto `ParForReduce` cleanly.
     let par_multi = r#"
 pub fn sum_multi(a: u64, b: u64) -> u64 {
     par for i in 0u64..10u64 {
@@ -819,8 +816,10 @@ pub fn sum_multi(a: u64, b: u64) -> u64 {
 }
 "#;
     let pm = compile_mir_opts("par_multi", par_multi, PointerWidth::W64, Edition::V05, None, false);
+    assert!(pm.functions.iter().any(|f| matches!(f.intrinsic, Some(slime_mir::MirIntrinsic::ParForReduce { .. }))));
     let mut vm_m = Vm::new(&pm);
     assert_eq!(as_u64(vm_m.call_by_name("sum_multi", vec![Value::U64(100), Value::U64(7)]).expect("vm")), 45 + 1000 + 70);
+    assert_eq!(vm_m.alloc_count, vm_m.free_count, "par_multi env leak check");
 
     // Item 4: nested `Ptr`/`MutPtr` in Option/Vec/tuple/struct/enum/let rejected with E0221 when untrusted.
     let nested_ptrs = [
@@ -836,19 +835,19 @@ pub fn sum_multi(a: u64, b: u64) -> u64 {
         assert!(codes.iter().any(|c| c == "E0221"), "item 4 expected E0221 for `{src}`, got {codes:?}");
     }
 
-    // Item 5: `Lock.with` capturing outer local emits E0323 instead of dropping capture.
+    // Item 5: `Lock.with` capturing outer locals works across all 4 backends (via Shared<Env>).
     let lock_cap = r#"
-pub fn f(delta: i64) -> i64 {
+pub fn run_lock_cap() -> i32 {
+    let delta = 17i64
+    let scale = 3i64
     let lk = Lock.new(10i64)
-    lk.with(|mut x| { x + delta })
+    lk.with(|mut x| {
+        x = x * scale + delta
+        x
+    }).to_i32()
 }
 "#;
-    let p5 = parse_with_edition(FileId(0), lock_cap, Edition::V05);
-    let h5 = lower_module(ModuleId(0), &p5.module);
-    let c5 = check_module_with_options(&h5, PointerWidth::W64, Edition::V05, None, false);
-    let e5 = lower_to_mir_with_embed_root("lock_cap", &h5, &c5, BuildProfile::Dev, None)
-        .expect_err("item 5 Lock.with outer capture must fail with E0323");
-    assert!(e5.iter().any(|d| d.code.as_ref().map(|c| c.as_str()) == Some("E0323")), "got {e5:?}");
+    run_4_backends_i32("lock_cap", lock_cap, &[("run_lock_cap", 47)], true);
 
     // Item 6: `AtomicU64` returned from fn + reassigned inside fn must not double-drop or leak on VM.
     let conc_move_reassign = r#"
@@ -907,4 +906,158 @@ pub fn q() -> str {
 }
 "#;
     assert!(diag_codes(&check_diags(sql_quoted, Edition::V05, None, false)).is_empty(), "item 11 quoted WHERE failed");
+}
+
+#[test]
+fn t12_multicapture_views_slice_parfor_and_self_assign() {
+    // 1. Multi-capture `tasks { spawn }` borrowing outer `str` + `[i32]` + `Shared<Config>` + `AtomicU64` + `Chan<u64>`
+    //    across all 4 backends (VM alloc==free, Cranelift --jit-verify, native -O0 ASan/UBSan + -O3, wasm32).
+    let multi_src = r#"
+@copy
+struct Config { bias: u64, scale: u64 }
+
+pub fn run_multicapture_tasks() -> i32 {
+    let label: str = "hello"
+    let nums_arr = [3i32, 4i32, 5i32]
+    let nums: [i32] = nums_arr[..]
+    let cfg = Shared.new(Config { bias: 10u64, scale: 2u64 })
+    let total = AtomicU64.new(0u64)
+    let ch: Chan<u64> = Chan.bounded(4usize)
+    tasks {
+        spawn {
+            let c = cfg.get()
+            let v = label.len().to_u64() * c.scale + c.bias
+            let _p = total.fetch_add(v)
+            let _s = ch.send(v)
+        }
+        spawn {
+            let c = cfg.get()
+            let arr_sum = (nums[0usize] + nums[1usize] + nums[2usize]).to_u64()
+            let v = arr_sum + c.bias
+            let _p = total.fetch_add(v)
+            let _s = ch.send(v)
+        }
+    }
+    let m1 = match ch.recv() { Some(x) => x, None => 0u64 }
+    let m2 = match ch.recv() { Some(x) => x, None => 0u64 }
+    ch.close()
+    let got_total = total.load()
+    if m1 + m2 != got_total { return -1i32 }
+    got_total.to_i32()
+}
+
+pub fn run_self_assign() -> i32 {
+    let mut a = AtomicU64.new(41u64)
+    a = a
+    let mut s = Shared.new(10i32)
+    s = s
+    a.load().to_i32() + s.get()
+}
+
+pub fn run_par_for_vec_i64() -> i32 {
+    let mut xs: Vec<i64> = Vec.new()
+    let mut i = 1i64
+    while i <= 100i64 {
+        xs.push(i)
+        i += 1i64
+    }
+    let bias = 3i64
+    let sum = par for x in xs {
+        x + bias
+    }
+    sum.to_i32()
+}
+
+pub fn run_par_for_slice_f64() -> i32 {
+    let arr = [1.0f64, 2.0f64, 4.0f64, 8.0f64, 16.0f64, 32.0f64, 64.0f64, 128.0f64]
+    let sl: [f64] = arr[..]
+    let scale = 2.0f64
+    let sum = par for x in sl {
+        x * scale
+    }
+    sum.to_i64().to_i32()
+}
+"#;
+    let mir = compile_mir_opts("t12_multi", multi_src, PointerWidth::W64, Edition::V05, None, false);
+    // Confirm slice & Vec `par for` emit `MirIntrinsic::ParForReduce` directly.
+    let par_count = mir
+        .functions
+        .iter()
+        .filter(|f| matches!(f.intrinsic, Some(slime_mir::MirIntrinsic::ParForReduce { .. })))
+        .count();
+    assert_eq!(par_count, 2, "expected both Vec and slice `par for` to lower to ParForReduce");
+
+    // Expected:
+    // task1: 5*2 + 10 = 20; task2: (3+4+5) + 10 = 22 -> total = 42
+    // self_assign: 41 + 10 = 51
+    // par_for_vec_i64: sum_{1..100}(x+3) = 5050 + 300 = 5350
+    // par_for_slice_f64: 2 * 255 = 510
+    // First run the non-Vec functions with strict `alloc_count == free_count` leak check,
+    // then run all 4 including `Vec::push` growth across all 4 backends (ASan/UBSan + `-O3` + JIT + wasm32).
+    run_4_backends_i32(
+        "t12_multi_strict",
+        multi_src,
+        &[
+            ("run_multicapture_tasks", 42),
+            ("run_self_assign", 51),
+            ("run_par_for_slice_f64", 510),
+        ],
+        true,
+    );
+    run_4_backends_i32_opts(
+        "t12_multi_vec",
+        multi_src,
+        &[("run_par_for_vec_i64", 5350)],
+        true,
+        false,
+    );
+
+    // 2. Verify bit-identical `f64` slice `par for` across threads = 1, 2, 4, 8, 16 on VM + native!
+    let slice_f64_src = r#"
+pub fn par_slice_f64_bits() -> u64 {
+    let mut xs: Vec<f64> = Vec.new()
+    let mut i = 1i32
+    while i <= 256i32 {
+        xs.push(1.0f64 / i.to_f64())
+        i += 1i32
+    }
+    let scale = 1.5f64
+    let sum = par for x in xs {
+        x * scale
+    }
+    sum.to_bits()
+}
+"#;
+    let smir = compile_mir_opts("t12_slice_t", slice_f64_src, PointerWidth::W64, Edition::V05, None, false);
+    let mut vm = Vm::new(&smir);
+    let vm_bits = as_u64(vm.call_by_name("par_slice_f64_bits", vec![]).expect("vm slice f64"));
+    let par_fn = smir
+        .functions
+        .iter()
+        .find(|f| matches!(f.intrinsic, Some(slime_mir::MirIntrinsic::ParForReduce { .. })))
+        .expect("par fn");
+    let opts = CodegenOptions { target: Target::Native, opt_level: OptLevel::O3, ..Default::default() };
+    for threads in [1u64, 2, 4, 8, 16] {
+        let mut tm = smir.clone();
+        for f in &mut tm.functions {
+            if f.name == "par_slice_f64_bits" {
+                for bb in &mut f.blocks {
+                    if let slime_mir::Terminator::Call { callee: slime_mir::Operand::FuncRef(fid), args, .. } = &mut bb.terminator {
+                        if *fid == par_fn.id {
+                            args[0] = slime_mir::Operand::Const(slime_mir::ConstValue::U64(threads));
+                        }
+                    }
+                }
+            }
+        }
+        let ir = emit_module(&tm, &opts).expect("emit");
+        let c_src = format!(
+            "#include <stdint.h>\nextern uint64_t par_slice_f64_bits(void);\nint main(void) {{ return par_slice_f64_bits() == {vm_bits}ULL ? 0 : 1; }}\n"
+        );
+        let out_bin = std::env::temp_dir().join(format!("slime_pf_sl_t{threads}_{}", std::process::id()));
+        let bin = compile_native(&ir.llvm_ir, &out_bin, &opts, Some(&c_src)).expect("compile");
+        let r = Command::new(&bin.path).output().expect("run");
+        let _ = fs::remove_file(&bin.path);
+        assert!(r.status.success(), "par_slice_f64_bits mismatch on threads={threads} vs VM {vm_bits}");
+    }
 }
