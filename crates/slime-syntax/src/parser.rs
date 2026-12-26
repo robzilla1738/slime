@@ -490,24 +490,30 @@ impl<'a> Parser<'a> {
     // Items
     // -------------------------------------------------------------------------
 
+    fn is_view_struct_start(&self) -> bool {
+        matches!(self.cur_kind(), TokenKind::Ident(s) if s == "view")
+            && matches!(self.peek_at(1).map(|t| &t.kind), Some(TokenKind::Struct))
+    }
+
     fn is_item_start(&self) -> bool {
-        matches!(
-            self.cur_kind(),
-            TokenKind::At
-                | TokenKind::Pub
-                | TokenKind::Mod
-                | TokenKind::Use
-                | TokenKind::Fn
-                | TokenKind::Struct
-                | TokenKind::Enum
-                | TokenKind::Trait
-                | TokenKind::Impl
-                | TokenKind::Capability
-                | TokenKind::Type
-                | TokenKind::Const
-                | TokenKind::Extern
-                | TokenKind::Test
-        )
+        self.is_view_struct_start()
+            || matches!(
+                self.cur_kind(),
+                TokenKind::At
+                    | TokenKind::Pub
+                    | TokenKind::Mod
+                    | TokenKind::Use
+                    | TokenKind::Fn
+                    | TokenKind::Struct
+                    | TokenKind::Enum
+                    | TokenKind::Trait
+                    | TokenKind::Impl
+                    | TokenKind::Capability
+                    | TokenKind::Type
+                    | TokenKind::Const
+                    | TokenKind::Extern
+                    | TokenKind::Test
+            )
     }
 
     fn parse_item(&mut self) -> Item {
@@ -524,7 +530,11 @@ impl<'a> Parser<'a> {
             TokenKind::Mod => ItemKind::Mod(self.parse_mod_item()),
             TokenKind::Use => ItemKind::Use(self.parse_use_item()),
             TokenKind::Fn => ItemKind::Fn(self.parse_fn_item(true)),
-            TokenKind::Struct => ItemKind::Struct(self.parse_struct_item()),
+            TokenKind::Struct => ItemKind::Struct(self.parse_struct_item(false)),
+            TokenKind::Ident(_) if self.is_view_struct_start() => {
+                let _ = self.bump(); // contextual `view`
+                ItemKind::Struct(self.parse_struct_item(true))
+            }
             TokenKind::Enum => ItemKind::Enum(self.parse_enum_item()),
             TokenKind::Trait => ItemKind::Trait(self.parse_trait_item()),
             TokenKind::Impl => ItemKind::Impl(self.parse_impl_item()),
@@ -732,7 +742,7 @@ impl<'a> Parser<'a> {
         let from_clause = if ret.is_some()
             && matches!(self.cur_kind(), TokenKind::Ident(s) if s == "from")
         {
-            Some(self.parse_from_clause())
+            Some(self.parse_from_clause(false))
         } else {
             None
         };
@@ -760,7 +770,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_from_clause(&mut self) -> FromClause {
+    fn parse_from_clause(&mut self, in_param: bool) -> FromClause {
         let start = self.bump().span; // contextual `from`
         let mut sources = Vec::new();
         loop {
@@ -780,12 +790,28 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
-            if self.eat(&TokenKind::Comma).is_none() {
+            if !self.check(&TokenKind::Comma) {
                 break;
             }
+            if in_param {
+                let next_is_param = matches!(
+                    self.peek_at(1).map(|t| &t.kind),
+                    Some(TokenKind::Mut | TokenKind::Take | TokenKind::At | TokenKind::RParen)
+                ) || matches!(self.peek_at(2).map(|t| &t.kind), Some(TokenKind::Colon));
+                if next_is_param {
+                    break;
+                }
+            }
+            let _ = self.bump(); // `,`
             if matches!(
                 self.cur_kind(),
-                TokenKind::LBrace | TokenKind::Uses | TokenKind::Where | TokenKind::Semi | TokenKind::Eof
+                TokenKind::LBrace
+                    | TokenKind::Uses
+                    | TokenKind::Where
+                    | TokenKind::Semi
+                    | TokenKind::Eq
+                    | TokenKind::RParen
+                    | TokenKind::Eof
             ) {
                 break;
             }
@@ -955,6 +981,7 @@ impl<'a> Parser<'a> {
                     is_self: true,
                     name: Ident::new("self", self_tok.span),
                     ty,
+                    from_clause: None,
                     refinement: None,
                     default: None,
                     span: start.merge(self.prev_span()),
@@ -967,6 +994,11 @@ impl<'a> Parser<'a> {
                         kind: TypeKind::Error,
                         span: self.cur_span(),
                     })
+                };
+                let from_clause = if matches!(self.cur_kind(), TokenKind::Ident(s) if s == "from") {
+                    Some(self.parse_from_clause(true))
+                } else {
+                    None
                 };
                 let refinement = if self.eat(&TokenKind::Where).is_some() {
                     Some(self.parse_expr(false))
@@ -984,6 +1016,7 @@ impl<'a> Parser<'a> {
                     is_self: false,
                     name,
                     ty,
+                    from_clause,
                     refinement,
                     default,
                     span: start.merge(self.prev_span()),
@@ -1004,7 +1037,7 @@ impl<'a> Parser<'a> {
         params
     }
 
-    fn parse_struct_item(&mut self) -> StructItem {
+    fn parse_struct_item(&mut self, is_view: bool) -> StructItem {
         let _ = self.bump(); // `struct`
         let name = self
             .expect_ident(" after `struct`")
@@ -1031,6 +1064,7 @@ impl<'a> Parser<'a> {
         };
 
         StructItem {
+            is_view,
             name,
             generics,
             where_clause,
@@ -1948,6 +1982,13 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        let from_clause = if ty.is_some()
+            && matches!(self.cur_kind(), TokenKind::Ident(s) if s == "from")
+        {
+            Some(self.parse_from_clause(false))
+        } else {
+            None
+        };
         let init = if self.expect(&TokenKind::Eq, " in `let` statement").is_some() {
             self.parse_expr(true)
         } else {
@@ -1964,6 +2005,7 @@ impl<'a> Parser<'a> {
                 is_mut,
                 pattern,
                 ty,
+                from_clause,
                 init,
                 else_branch,
             },

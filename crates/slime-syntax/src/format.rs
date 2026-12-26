@@ -308,6 +308,10 @@ impl Formatter {
             self.out.push_str(": ");
             self.fmt_type(ty);
         }
+        if let Some(from) = &p.from_clause {
+            self.out.push(' ');
+            self.fmt_from_clause(from);
+        }
         if let Some(r) = &p.refinement {
             self.out.push_str(" where ");
             self.fmt_expr(r, ExprCtx::NoStruct);
@@ -359,6 +363,9 @@ impl Formatter {
     }
 
     fn fmt_struct(&mut self, s: &StructItem) {
+        if s.is_view {
+            self.out.push_str("view ");
+        }
         let _ = write!(self.out, "struct {}", s.name.name);
         self.fmt_generic_params(&s.generics);
         if let Some(wc) = &s.where_clause {
@@ -768,6 +775,7 @@ impl Formatter {
                 is_mut,
                 pattern,
                 ty,
+                from_clause,
                 init,
                 else_branch,
             } => {
@@ -777,6 +785,10 @@ impl Formatter {
                 if let Some(t) = ty {
                     self.out.push_str(": ");
                     self.fmt_type(t);
+                }
+                if let Some(from) = from_clause {
+                    self.out.push(' ');
+                    self.fmt_from_clause(from);
                 }
                 self.out.push_str(" = ");
                 self.fmt_expr(init, ExprCtx::Normal);

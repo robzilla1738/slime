@@ -353,7 +353,13 @@ fn stmt_uses_and_def(stmt: &Statement) -> (BTreeSet<LocalId>, Option<LocalId>) {
                 }
                 Rvalue::ReadGlobal(_) | Rvalue::StaticBytes(_) => {}
                 Rvalue::TableNew { capacity, .. } => add_op_locals(capacity, &mut uses),
-                Rvalue::BufferView { table, .. } | Rvalue::TableLen { table } => place_read_locals(table, &mut uses),
+                Rvalue::SliceOffset { base, sub } => {
+                    place_read_locals(base, &mut uses);
+                    place_read_locals(sub, &mut uses);
+                }
+                Rvalue::BufferView { table, .. }
+                | Rvalue::FreezeBuffer { table }
+                | Rvalue::TableLen { table } => place_read_locals(table, &mut uses),
                 Rvalue::TableContains { table, handle }
                 | Rvalue::TableGet { table, handle }
                 | Rvalue::TableGetMut { table, handle } => {
@@ -1301,6 +1307,13 @@ fn check_stmt(
                     for op in operands {
                         check_operand(module, func, op, state, *span, diags);
                     }
+                }
+                Rvalue::SliceOffset { base, sub } => {
+                    check_place_initialized(func, base, state, *span, diags);
+                    check_place_initialized(func, sub, state, *span, diags);
+                }
+                Rvalue::FreezeBuffer { table } => {
+                    check_place_initialized(func, table, state, *span, diags);
                 }
                 Rvalue::BufferView { mutable, table: target }
                 | Rvalue::Borrow { mutable, place: target } => {

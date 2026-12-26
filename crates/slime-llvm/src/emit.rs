@@ -792,6 +792,7 @@ fn module_uses_tables(m: &Module) -> bool {
                         rvalue:
                             Rvalue::TableNew { .. }
                             | Rvalue::BufferView { .. }
+                            | Rvalue::FreezeBuffer { .. }
                             | Rvalue::TableLen { .. }
                             | Rvalue::TableContains { .. }
                             | Rvalue::TableInsert { .. }
@@ -985,6 +986,7 @@ fn collect_used_table_elem_types(
                 }
             }
             Rvalue::BufferView { table, .. }
+            | Rvalue::FreezeBuffer { table }
             | Rvalue::TableLen { table }
             | Rvalue::TableContains { table, .. }
             | Rvalue::TableInsert { table, .. }
@@ -2797,9 +2799,11 @@ fn collect_funcrefs_in_rvalue(rv: &Rvalue, out: &mut std::collections::HashSet<s
         | Rvalue::EnumTag(_)
         | Rvalue::StaticBytes(_)
         | Rvalue::Len(_)
+        | Rvalue::SliceOffset { .. }
         | Rvalue::ReadGlobal(_)
         | Rvalue::TableLen { .. }
         | Rvalue::BufferView { .. }
+        | Rvalue::FreezeBuffer { .. }
         | Rvalue::ColumnsLen { .. }
         | Rvalue::ColumnsCap { .. }
         | Rvalue::ColumnsProject { .. }
@@ -2952,6 +2956,7 @@ fn view_widths(f: &Function, target: Target) -> Vec<Option<u32>> {
                 Rvalue::Use(Operand::Copy(p) | Operand::Move(p))
                 | Rvalue::Borrow { place: p, .. }
                 | Rvalue::BufferView { table: p, .. }
+                | Rvalue::FreezeBuffer { table: p }
                 | Rvalue::Subslice { place: p, .. } => p.local.index(),
                 _ => continue,
             };
@@ -5832,7 +5837,83 @@ impl<'a> FnEmitter<'a> {
                 );
                 Ok(t)
             }
-            Rvalue::BufferView { table, .. } => {
+            Rvalue::SliceOffset { base, sub } => {
+                let (b_ptr, b_ty) = self.emit_place_ptr(base)?;
+                let (s_ptr, s_ty) = self.emit_place_ptr(sub)?;
+                let resolve = |this: &mut Self, p: &Place, ptr: &str, ty: Type| -> Result<(String, String, Type, Option<String>), CodegenError> {
+                    match ty {
+                        Type::Array(elem, n) => Ok((ptr.to_owned(), n.to_string(), *elem, None)),
+                        Type::Slice { elem, .. } => {
+                            let cache_key = (p.projections.is_empty()
+                                || matches!(p.projections.as_slice(), [Projection::Deref]))
+                            .then_some(p.local);
+                            let (data, len, _) = this.emit_validate_slice(ptr, &elem, this.view_widths[p.local.index()], cache_key);
+                            Ok((data, len, *elem, Some(ptr.to_owned())))
+                        }
+                        _ => Err(CodegenError::new("SliceOffset requires slice or array")),
+                    }
+                };
+                let (b_data, b_len, b_elem, b_desc) = resolve(self, base, &b_ptr, b_ty)?;
+                let (s_data, s_len, _, _) = resolve(self, sub, &s_ptr, s_ty)?;
+                let word = if self.opts.target == Target::Wasm32 { "i32" } else { "i64" };
+                let bi_raw = self.next_tmp();
+                let si_raw = self.next_tmp();
+                let _ = writeln!(self.out, "  {bi_raw} = ptrtoint ptr {b_data} to {word}");
+                let _ = writeln!(self.out, "  {si_raw} = ptrtoint ptr {s_data} to {word}");
+                let (bi, si) = if self.opts.target == Target::Wasm32 {
+                    let bz = self.next_tmp();
+                    let sz = self.next_tmp();
+                    let _ = writeln!(self.out, "  {bz} = zext i32 {bi_raw} to i64");
+                    let _ = writeln!(self.out, "  {sz} = zext i32 {si_raw} to i64");
+                    (bz, sz)
+                } else {
+                    (bi_raw, si_raw)
+                };
+                let before = self.next_tmp();
+                let chk_div = self.next_lbl("soff_div");
+                let bad = self.next_lbl("soff_bad");
+                let _ = writeln!(self.out, "  {before} = icmp ult i64 {si}, {bi}");
+                let _ = writeln!(self.out, "  br i1 {before}, label %{bad}, label %{chk_div}{}", self.tbaa.cold_trap_true());
+                let _ = writeln!(self.out, "{chk_div}:");
+                let diff = self.next_tmp();
+                let _ = writeln!(self.out, "  {diff} = sub i64 {si}, {bi}");
+                let stride_val = if self.m.adapted_slice_elements.contains(&b_elem) {
+                    b_desc.as_deref().map(|desc| self.view_field(desc, 2, "i64"))
+                } else {
+                    None
+                };
+                let static_step = u64::from(storage_layout(self.m, &b_elem, self.opts.target, self.place_width(base)).0.max(1));
+                let off = if stride_val.is_none() && static_step == 1 {
+                    diff
+                } else {
+                    let step_op = stride_val.unwrap_or_else(|| static_step.to_string());
+                    let rem = self.next_tmp();
+                    let unaligned = self.next_tmp();
+                    let chk_rng = self.next_lbl("soff_rng");
+                    let _ = writeln!(self.out, "  {rem} = urem i64 {diff}, {step_op}");
+                    let _ = writeln!(self.out, "  {unaligned} = icmp ne i64 {rem}, 0");
+                    let _ = writeln!(self.out, "  br i1 {unaligned}, label %{bad}, label %{chk_rng}{}", self.tbaa.cold_trap_true());
+                    let _ = writeln!(self.out, "{chk_rng}:");
+                    let q = self.next_tmp();
+                    let _ = writeln!(self.out, "  {q} = udiv i64 {diff}, {step_op}");
+                    q
+                };
+                let too_long = self.next_tmp();
+                let max_off = self.next_tmp();
+                let past = self.next_tmp();
+                let oob = self.next_tmp();
+                let ok = self.next_lbl("soff_ok");
+                let _ = writeln!(self.out, "  {too_long} = icmp ugt i64 {s_len}, {b_len}");
+                let _ = writeln!(self.out, "  {max_off} = sub i64 {b_len}, {s_len}");
+                let _ = writeln!(self.out, "  {past} = icmp ugt i64 {off}, {max_off}");
+                let _ = writeln!(self.out, "  {oob} = or i1 {too_long}, {past}");
+                let _ = writeln!(self.out, "  br i1 {oob}, label %{bad}, label %{ok}{}\n{bad}:", self.tbaa.cold_trap_true());
+                self.emit_trap(TrapCode::OutOfBounds);
+                let _ = writeln!(self.out, "{ok}:");
+                Ok(off)
+            }
+            Rvalue::FreezeBuffer { table }
+            | Rvalue::BufferView { table, .. } => {
                 let (tptr, _) = self.emit_place_ptr(table)?;
                 let data = self.next_tmp();
                 let lp = self.next_tmp();
@@ -8174,11 +8255,16 @@ fn analyze_slow_loop_outline(
                                 collect_locals_in_operand(op, &mut read_outside);
                             }
                         }
+                        Rvalue::SliceOffset { base, sub } => {
+                            collect_locals_in_place(base, &mut read_outside);
+                            collect_locals_in_place(sub, &mut read_outside);
+                        }
                         Rvalue::Borrow { place: p, .. }
                         | Rvalue::EnumTag(p)
                         | Rvalue::Len(p)
                         | Rvalue::TableLen { table: p }
                         | Rvalue::BufferView { table: p, .. }
+                        | Rvalue::FreezeBuffer { table: p }
                         | Rvalue::ColumnsLen { columns: p }
                         | Rvalue::ColumnsCap { columns: p }
                         | Rvalue::ColumnsProject { columns: p, .. }

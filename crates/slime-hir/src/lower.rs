@@ -1585,6 +1585,7 @@ impl<'a> LowerCtx<'a> {
                         self.structs.insert(
                             def_id,
                             HirStruct {
+                                is_view: s.is_view,
                                 def_id,
                                 name: s.name.name.clone(),
                                 attrs,
@@ -2055,6 +2056,11 @@ impl<'a> LowerCtx<'a> {
                 expr
             });
             let default = p.default.as_ref().map(|d| self.lower_expr(d));
+            let from_sources = p
+                .from_clause
+                .as_ref()
+                .map(|fc| fc.sources.iter().map(|id| id.name.clone()).collect())
+                .unwrap_or_default();
             params.push(HirParam {
                 local,
                 name: p.name.name.clone(),
@@ -2062,6 +2068,7 @@ impl<'a> LowerCtx<'a> {
                 mode: p.mode,
                 is_self: p.is_self,
                 ty,
+                from_sources,
                 refinement,
                 default,
                 span: p.span,
@@ -2622,18 +2629,24 @@ impl<'a> LowerCtx<'a> {
                 is_mut,
                 pattern,
                 ty,
+                from_clause,
                 init,
                 else_branch,
             } => {
                 // Lower initializer BEFORE binding the new local so `let x = x + 1` works cleanly!
                 let init = self.lower_expr(init);
                 let ty = ty.as_ref().map(|t| self.lower_type(t));
+                let from_sources = from_clause
+                    .as_ref()
+                    .map(|fc| fc.sources.iter().map(|id| id.name.clone()).collect())
+                    .unwrap_or_default();
                 let else_branch = else_branch.as_ref().map(|b| Box::new(self.lower_block(b)));
                 let pattern = self.lower_pattern_inner(pattern, *is_mut, else_branch.is_some());
                 HirStmtKind::Let {
                     is_mut: *is_mut,
                     pattern,
                     ty,
+                    from_sources,
                     init,
                     else_branch,
                 }

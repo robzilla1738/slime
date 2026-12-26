@@ -225,6 +225,14 @@ pub enum Ty {
     MapEntry(Box<Ty>, Box<Ty>),
     /// Insertion-ordered `Set<T>`
     Set(Box<Ty>),
+    /// 8-byte `@copy` UTF-8 span `(start: u32, len: u32)`
+    StrSpan,
+    /// 8-byte `@copy` byte span `(start: u32, len: u32)`
+    ByteSpan,
+    /// 16-byte `@copy` UTF-8 span `(start: u64, len: u64)`
+    StrSpan64,
+    /// Self-owning immutable buffer paired with a `view struct` `V`
+    Owned(Box<Ty>),
     /// `Tape<I>`
     Tape(Box<Ty>),
     /// `Run<W, I>`
@@ -329,6 +337,10 @@ impl Ty {
             BuiltinSym::Id => Self::Id(Box::new(arg0(Self::Error))),
             BuiltinSym::Map => Self::Map(Box::new(arg0(Self::Error)), Box::new(arg1(Self::Error))),
             BuiltinSym::Set => Self::Set(Box::new(arg0(Self::Error))),
+            BuiltinSym::StrSpan => Self::StrSpan,
+            BuiltinSym::ByteSpan => Self::ByteSpan,
+            BuiltinSym::StrSpan64 => Self::StrSpan64,
+            BuiltinSym::Owned => Self::Owned(Box::new(arg0(Self::Error))),
             BuiltinSym::Tape => Self::Tape(Box::new(arg0(Self::Error))),
             BuiltinSym::Run => Self::Run(Box::new(arg0(Self::Error)), Box::new(arg1(Self::Error))),
             BuiltinSym::Branch => Self::Branch(
@@ -380,6 +392,10 @@ impl Ty {
             Self::Map(k, v) => format!("Map<{}, {}>", k.display(hir), v.display(hir)),
             Self::MapEntry(k, v) => format!("MapEntry<{}, {}>", k.display(hir), v.display(hir)),
             Self::Set(t) => format!("Set<{}>", t.display(hir)),
+            Self::StrSpan => "StrSpan".to_owned(),
+            Self::ByteSpan => "ByteSpan".to_owned(),
+            Self::StrSpan64 => "StrSpan64".to_owned(),
+            Self::Owned(v) => format!("Owned<{}>", v.display(hir)),
             Self::Tape(i) => format!("Tape<{}>", i.display(hir)),
             Self::Run(w, i) => format!("Run<{}, {}>", w.display(hir), i.display(hir)),
             Self::Branch(w, i, p) => {
@@ -452,6 +468,9 @@ impl Ty {
             | Self::CheckError
             | Self::ConstVal(_)
             | Self::Never
+            | Self::StrSpan
+            | Self::ByteSpan
+            | Self::StrSpan64
             | Self::Error => true,
             Self::Option(t) => t.is_copy_inner(hir, visiting),
             Self::Result(t, e) => {
@@ -481,6 +500,7 @@ impl Ty {
             | Self::Map(_, _)
             | Self::MapEntry(_, _)
             | Self::Set(_)
+            | Self::Owned(_)
             | Self::Tape(_)
             | Self::Run(_, _)
             | Self::Branch(_, _, _)
@@ -630,6 +650,7 @@ impl TypeCtx {
                 Box::new(self.zonk(&v, default_literals)),
             ),
             Ty::Set(t) => Ty::Set(Box::new(self.zonk(&t, default_literals))),
+            Ty::Owned(v) => Ty::Owned(Box::new(self.zonk(&v, default_literals))),
             Ty::Tape(i) => Ty::Tape(Box::new(self.zonk(&i, default_literals))),
             Ty::Run(w, i) => Ty::Run(
                 Box::new(self.zonk(&w, default_literals)),
@@ -761,6 +782,7 @@ impl TypeCtx {
                 self.unify(&k1, &k2) && self.unify(&v1, &v2)
             }
             (Ty::Set(a), Ty::Set(b)) => self.unify(&a, &b),
+            (Ty::Owned(a), Ty::Owned(b)) => self.unify(&a, &b),
             (Ty::Tape(a), Ty::Tape(b)) => self.unify(&a, &b),
             (Ty::Run(w1, i1), Ty::Run(w2, i2)) => self.unify(&w1, &w2) && self.unify(&i1, &i2),
             (Ty::Branch(w1, i1, p1), Ty::Branch(w2, i2, p2)) => {
@@ -872,6 +894,7 @@ impl TypeCtx {
             | Ty::Set(t)
             | Ty::Tape(t)
             | Ty::DiffWitness(t)
+            | Ty::Owned(t)
             | Ty::Slice(t)
             | Ty::View(t)
             | Ty::MutView(t)
@@ -911,6 +934,7 @@ pub fn subst_ty(ty: &Ty, args: &[Ty]) -> Ty {
         Ty::Map(k, v) => Ty::Map(Box::new(subst_ty(k, args)), Box::new(subst_ty(v, args))),
         Ty::MapEntry(k, v) => Ty::MapEntry(Box::new(subst_ty(k, args)), Box::new(subst_ty(v, args))),
         Ty::Set(t) => Ty::Set(Box::new(subst_ty(t, args))),
+        Ty::Owned(v) => Ty::Owned(Box::new(subst_ty(v, args))),
         Ty::Tape(i) => Ty::Tape(Box::new(subst_ty(i, args))),
         Ty::Run(w, i) => Ty::Run(Box::new(subst_ty(w, args)), Box::new(subst_ty(i, args))),
         Ty::Branch(w, i, p) => Ty::Branch(

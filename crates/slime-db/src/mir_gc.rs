@@ -293,9 +293,11 @@ fn visit_func_ids(func: &slime_mir::Function, mut f: impl FnMut(FuncId)) {
             | Rvalue::EnumTag(_)
             | Rvalue::StaticBytes(_)
             | Rvalue::Len(_)
+            | Rvalue::SliceOffset { .. }
             | Rvalue::ReadGlobal(_)
             | Rvalue::TableLen { .. }
             | Rvalue::BufferView { .. }
+            | Rvalue::FreezeBuffer { .. }
             | Rvalue::ColumnsLen { .. }
             | Rvalue::ColumnsCap { .. }
             | Rvalue::ColumnsProject { .. }

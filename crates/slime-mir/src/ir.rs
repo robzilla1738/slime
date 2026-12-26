@@ -70,6 +70,11 @@ pub struct Module {
     pub structs: Vec<StructDef>,
     /// Structs explicitly annotated `@linear` (must be consumed on every CFG path).
     pub linear_structs: std::collections::BTreeSet<StructId>,
+    /// Structs declared with `view struct` (allowed to carry shared borrowed views).
+    pub view_structs: std::collections::BTreeSet<StructId>,
+    /// Compiler-generated self-owning `Owned<V>` structs (`[value: V, buf: Buffer<u8>]`)
+    /// whose internal buffer loans are absorbed inside the struct value.
+    pub owned_structs: std::collections::BTreeSet<StructId>,
     /// Enums explicitly annotated `@linear` (must be consumed on every CFG path).
     pub linear_enums: std::collections::BTreeSet<EnumId>,
     /// Compiler-generated single-use destructuring temps verified by `ownership.rs`
@@ -107,6 +112,8 @@ impl Module {
             name: name.into(),
             structs: Vec::new(),
             linear_structs: Default::default(),
+            view_structs: Default::default(),
+            owned_structs: Default::default(),
             linear_enums: Default::default(),
             unpacked_linear_temps: Default::default(),
             narrow_fields: Default::default(),
@@ -702,8 +709,8 @@ impl Function {
                 | Rvalue::TableGetAt { dense_index: capacity, .. }
                 | Rvalue::TableHandleAt { dense_index: capacity, .. } => operand(capacity, map)?,
                 Rvalue::Borrow { .. } | Rvalue::EnumTag(_) | Rvalue::StaticBytes(_)
-                | Rvalue::Len(_) | Rvalue::ReadGlobal(_) | Rvalue::TableLen { .. }
-                | Rvalue::BufferView { .. }
+                | Rvalue::Len(_) | Rvalue::SliceOffset { .. } | Rvalue::ReadGlobal(_)
+                | Rvalue::TableLen { .. } | Rvalue::BufferView { .. } | Rvalue::FreezeBuffer { .. }
                 | Rvalue::ColumnsLen { .. } | Rvalue::ColumnsCap { .. }
                 | Rvalue::ColumnsProject { .. } | Rvalue::ColumnsViewLen { .. }
                 | Rvalue::ColumnsViewField { .. } | Rvalue::TableIntoColumns { .. }
@@ -1144,6 +1151,9 @@ pub enum Rvalue {
     StaticBytes(Vec<u8>),
     /// Checked, non-owning half-open view. Both bounds are u64 on every backend.
     Subslice { place: Place, start: Operand, end: Operand, mutable: bool },
+    /// O(1) provenance-checked byte/element offset of `sub` within `base` (`u64`).
+    /// Traps `OutOfBounds` if `sub` does not derive from `base`'s backing buffer.
+    SliceOffset { base: Place, sub: Place },
     Len(Place),
     ReadGlobal(GlobalId),
     /// Allocates a new SoA table (counts as an allocation site for `@no_alloc`).
@@ -1151,6 +1161,8 @@ pub enum Rvalue {
     TableLen { table: Place },
     /// A scoped, zero-copy view of a contiguous collection.
     BufferView { table: Place, mutable: bool },
+    /// Immutable backing view of an `Owned<V>` buffer (stable provenance across moves).
+    FreezeBuffer { table: Place },
     TableContains { table: Place, handle: Operand },
     /// Inserts value into table, returning a generational `Handle(table_id)`.
     /// Counts as an allocation site for `@no_alloc` (may grow backing columns).

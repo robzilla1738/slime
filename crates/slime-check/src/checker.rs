@@ -167,6 +167,7 @@ fn subst_trait_self_ty(ty: &Ty, trait_id: DefId, replacement: &Ty) -> Ty {
             Box::new(subst_trait_self_ty(k, trait_id, replacement)),
             Box::new(subst_trait_self_ty(v, trait_id, replacement)),
         ),
+        Ty::Owned(v) => Ty::Owned(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
         Ty::Set(inner) => Ty::Set(Box::new(subst_trait_self_ty(inner, trait_id, replacement))),
         Ty::Fn { params, ret, needs } => Ty::Fn {
             params: params
@@ -785,6 +786,7 @@ fn remap_nominal_ty(ty: &Ty, definitions: &HashMap<DefId, DefId>) -> Option<Ty> 
         Ty::Id(inner) => Ty::Id(map(inner)?),
         Ty::Map(key, value) => Ty::Map(map(key)?, map(value)?),
         Ty::MapEntry(key, value) => Ty::MapEntry(map(key)?, map(value)?),
+        Ty::Owned(inner) => Ty::Owned(map(inner)?),
         Ty::Set(inner) => Ty::Set(map(inner)?),
         Ty::Tape(inner) => Ty::Tape(map(inner)?),
         Ty::Run(world, input) => Ty::Run(map(world)?, map(input)?),
@@ -806,7 +808,8 @@ fn remap_nominal_ty(ty: &Ty, definitions: &HashMap<DefId, DefId>) -> Option<Ty> 
         scalar @ (Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::Float(_) | Ty::Char
             | Ty::Str | Ty::String | Ty::GpuResource(_) | Ty::Vec(..) | Ty::Mat(_)
             | Ty::TableStats | Ty::CapacityError | Ty::HistoryError | Ty::TapeError
-            | Ty::CheckError | Ty::TypeParam(..) | Ty::ConstVal(_) | Ty::Capability(_) | Ty::Never) => scalar.clone(),
+            | Ty::CheckError | Ty::StrSpan | Ty::ByteSpan | Ty::StrSpan64
+            | Ty::TypeParam(..) | Ty::ConstVal(_) | Ty::Capability(_) | Ty::Never) => scalar.clone(),
     })
 }
 
@@ -1311,6 +1314,27 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
+            if !s.is_view && !s.attrs.is_world {
+                for field in &s.fields {
+                    let fty = self.lower_hir_type(&field.ty);
+                    if views::contains_return_view_in(self.hir, &fty) {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "struct `{}` holds borrowed view field `{}` of type `{}` and must be declared `view struct`",
+                                s.name,
+                                field.name,
+                                fty.display(self.hir)
+                            ))
+                            .with_code("E0401")
+                            .with_primary(field.span, "borrowed view inside plain struct")
+                            .with_help(format!(
+                                "declare `view struct {}` or store `StrSpan`/`ByteSpan` or `Owned<V>` instead",
+                                s.name
+                            )),
+                        );
+                    }
+                }
+            }
             if s.attrs.is_world {
                 for field in &s.fields {
                     let fty = self.lower_hir_type(&field.ty);
@@ -1416,7 +1440,7 @@ impl<'a> Checker<'a> {
         visiting: &mut HashSet<DefId>,
     ) -> Option<(String, String)> {
         match ty {
-            Ty::String | Ty::Str | Ty::VecList(_) | Ty::Table(_) | Ty::Columns(_) | Ty::Map(_, _) | Ty::MapEntry(_, _) | Ty::Set(_) => {
+            Ty::String | Ty::Str | Ty::VecList(_) | Ty::Table(_) | Ty::Columns(_) | Ty::Map(_, _) | Ty::MapEntry(_, _) | Ty::Set(_) | Ty::Owned(_) => {
                 Some((
                     path.to_owned(),
                     format!("type `{}` owns heap/borrowed storage and is not `Copy`", ty.display(self.hir)),
@@ -1490,7 +1514,7 @@ impl<'a> Checker<'a> {
                 path.to_owned(),
                 format!("capability `{name}` is a live host handle and cannot enter `@world` state"),
             )),
-            Ty::Array(elem, _) | Ty::VecList(elem) | Ty::Table(elem) | Ty::Columns(elem) | Ty::Set(elem) | Ty::Option(elem) => {
+            Ty::Array(elem, _) | Ty::VecList(elem) | Ty::Table(elem) | Ty::Columns(elem) | Ty::Set(elem) | Ty::Option(elem) | Ty::Owned(elem) => {
                 self.find_non_world_path(elem, path, visiting)
             }
             Ty::Map(k, v) | Ty::MapEntry(k, v) | Ty::Result(k, v) => self
@@ -1768,6 +1792,7 @@ impl<'a> Checker<'a> {
             let mut loan_diags = Vec::new();
             views::check_caller_loans(
                 self.hir,
+                &[],
                 &self.local_types,
                 &self.expr_types,
                 &self.fn_sigs,
@@ -1953,6 +1978,7 @@ impl<'a> Checker<'a> {
             let mut loan_diags = Vec::new();
             views::check_caller_loans(
                 self.hir,
+                &f.params,
                 &self.local_types,
                 &self.expr_types,
                 &self.fn_sigs,
@@ -2069,7 +2095,7 @@ impl<'a> Checker<'a> {
                 // Track borrowed slice/view bindings back to their owner for refill/escape safety
                 // (empty owners list marks proven static UTF-8 literals so `let s = text(); s` can return).
                 let resolved_final = self.tctx.resolve(&final_ty);
-                if resolved_final == Ty::Str || contains_view(&self.tctx.zonk(&resolved_final, false)) {
+                if resolved_final == Ty::Str || contains_view(self.hir, &self.tctx.zonk(&resolved_final, false)) {
                     let owners = self.view_owners(init);
                     if !owners.is_empty() || self.is_static_view_expr(init) {
                         let col_fields = self.expr_projected_fields(init);
@@ -2222,8 +2248,10 @@ impl<'a> Checker<'a> {
             && !matches!(expected, Some(Ty::View(_) | Ty::MutView(_)))
         {
             let resolved = self.tctx.zonk(&ty, true);
-            if !matches!(resolved, Ty::Infer(_) | Ty::TypeParam(..) | Ty::Error)
-                && !resolved.is_copy(self.hir)
+            if !matches!(
+                resolved,
+                Ty::Infer(_) | Ty::TypeParam(..) | Ty::Error | Ty::Str | Ty::Slice(_) | Ty::View(_)
+            ) && !resolved.is_copy(self.hir)
             {
                 self.diagnostics.push(
                     Diagnostic::error("cannot copy non-Copy element out of collection")
@@ -2502,7 +2530,7 @@ impl<'a> Checker<'a> {
             HirExprKind::TypeApply { expr: inner, type_args } => {
                 let lowered: Vec<Ty> = type_args.iter().map(|t| self.lower_hir_type(t)).collect();
                 if let HirExprKind::Path {
-                    res: Resolution::Builtin(sym @ (BuiltinSym::Table | BuiltinSym::Columns | BuiltinSym::Vec | BuiltinSym::Map | BuiltinSym::Set)),
+                    res: Resolution::Builtin(sym @ (BuiltinSym::Table | BuiltinSym::Columns | BuiltinSym::Vec | BuiltinSym::Map | BuiltinSym::Set | BuiltinSym::Owned)),
                     ..
                 } = &inner.kind
                 {
@@ -2592,7 +2620,7 @@ impl<'a> Checker<'a> {
                         .with_primary(index.span, "invalid index type"),
                     );
                 }
-                match self.tctx.resolve(&bty) {
+                match bty_unwrapped {
                     Ty::Vec(elem, _) => elem.scalar_ty(),
                     Ty::Str => Ty::Int(IntTy::U8),
                     Ty::VecList(elem) => {
@@ -3292,6 +3320,14 @@ impl<'a> Checker<'a> {
             Ty::DiffWitness(inner) => match field {
                 "tick" => Ty::Int(IntTy::U32),
                 "left" | "right" => *inner,
+                _ => Ty::Error,
+            },
+            Ty::StrSpan | Ty::ByteSpan => match field {
+                "start" | "len" => Ty::Int(IntTy::U32),
+                _ => Ty::Error,
+            },
+            Ty::StrSpan64 => match field {
+                "start" | "len" => Ty::Int(IntTy::U64),
                 _ => Ty::Error,
             },
             Ty::TableStats => match field {
@@ -4909,7 +4945,7 @@ impl<'a> Checker<'a> {
                         self.borrowed_views.insert(local, BorrowedViewInfo { owners: vec![owner], col_fields: None, invalidated_at: None });
                     }
                 }
-            } else if contains_view(&self.tctx.zonk(&sc_resolved, false)) {
+            } else if contains_view(self.hir, &self.tctx.zonk(&sc_resolved, false)) {
                 let owners = self.view_owners(scrutinee);
                 if !owners.is_empty() {
                     self.record_borrowed_view_pattern(&arm.pattern, &owners, None);
@@ -6610,7 +6646,7 @@ impl<'a> Checker<'a> {
             .clone()
             .map(|t| self.tctx.zonk(&t, true))
             .unwrap_or_else(|| self.tctx.zonk(ret_ty, true));
-        if (views::uses_t05_view_rules(&fn_ret_ty)
+        if (views::uses_t05_view_rules_in(self.hir, &fn_ret_ty)
             || matches!(fn_ret_ty, Ty::Str | Ty::Slice(_)))
             && !matches!(fn_ret_ty, Ty::ColumnsView { .. })
         {
@@ -6680,7 +6716,7 @@ impl<'a> Checker<'a> {
                     self.diagnostics.push(diag);
                 }
             }
-        } else if contains_view(&self.tctx.zonk(ret_ty, true)) {
+        } else if contains_view(self.hir, &self.tctx.zonk(ret_ty, true)) {
             self.diagnostics.push(Diagnostic::error("a nested borrowed view cannot escape this function")
                 .with_code("E0409").with_primary(expr.span, "returning a value containing borrowed storage")
                 .with_help("return owned elements or write to a caller-provided buffer"));
@@ -7691,12 +7727,40 @@ fn col_name_sets_overlap(a: Option<&[String]>, b: Option<&[String]>) -> bool {
     }
 }
 
-fn contains_view(ty: &Ty) -> bool {
+fn contains_view(hir: &HirModule, ty: &Ty) -> bool {
+    let mut visiting = HashSet::new();
+    contains_view_inner(hir, ty, &mut visiting)
+}
+
+fn contains_view_inner(hir: &HirModule, ty: &Ty, visiting: &mut HashSet<DefId>) -> bool {
     match ty {
         Ty::Slice(_) | Ty::View(_) | Ty::MutView(_) | Ty::ColumnsView { .. } | Ty::MapEntry(..) => true,
-        Ty::Tuple(fields) | Ty::Named(_, fields) => fields.iter().any(contains_view),
-        Ty::Array(t, _) | Ty::Option(t) | Ty::VecList(t) | Ty::Table(t) | Ty::Columns(t) | Ty::Set(t) => contains_view(t),
-        Ty::Result(a, b) | Ty::Map(a, b) => contains_view(a) || contains_view(b),
+        Ty::Owned(_) | Ty::StrSpan | Ty::ByteSpan | Ty::StrSpan64 => false,
+        Ty::Tuple(fields) => fields.iter().any(|f| contains_view_inner(hir, f, visiting)),
+        Ty::Named(id, fields) => {
+            if let Some(s) = hir.structs.get(id) {
+                if s.is_view {
+                    return true;
+                }
+                if visiting.insert(*id) {
+                    let any = s.fields.iter().any(|f| {
+                        let fty = resolve_hir_type(hir, &f.ty);
+                        contains_view_inner(hir, &fty, visiting)
+                    });
+                    visiting.remove(id);
+                    if any {
+                        return true;
+                    }
+                }
+            }
+            fields.iter().any(|f| contains_view_inner(hir, f, visiting))
+        }
+        Ty::Array(t, _) | Ty::Option(t) | Ty::VecList(t) | Ty::Table(t) | Ty::Columns(t) | Ty::Set(t) => {
+            contains_view_inner(hir, t, visiting)
+        }
+        Ty::Result(a, b) | Ty::Map(a, b) => {
+            contains_view_inner(hir, a, visiting) || contains_view_inner(hir, b, visiting)
+        }
         _ => false,
     }
 }
@@ -7712,6 +7776,7 @@ fn ty_may_contain_fn(ty: &Ty) -> bool {
         | Ty::Table(t)
         | Ty::Columns(t)
         | Ty::Set(t)
+        | Ty::Owned(t)
         | Ty::TypeRef(t) => ty_may_contain_fn(t),
         Ty::Result(a, b) | Ty::Map(a, b) | Ty::MapEntry(a, b) => ty_may_contain_fn(a) || ty_may_contain_fn(b),
         _ => false,
