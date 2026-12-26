@@ -282,3 +282,178 @@ fn t12b_jit_verify_concurrency_and_bit_exact_par_for_reduce() {
         assert_eq!(got.to_bits(), vm_pf.to_bits(), "ParForReduce f64 mismatch on {threads} threads");
     }
 }
+
+#[test]
+fn t12b_chan_no_ghost_send_and_lock_with_unit_and_wide_return() {
+    use slime_mir::{AggregateKind, FieldDef, StructDef};
+    use slime_tasks::Chan;
+
+    // Direct slime-tasks waiter-count check under repeated full/empty polls.
+    let q = Chan::<u64>::new(2, "ghost_check").expect("chan");
+    assert!(q.try_send(10).expect("send 10"));
+    assert!(q.try_send(20).expect("send 20"));
+    for v in 30..130u64 {
+        assert!(!q.try_send(v).expect("full send"));
+    }
+    assert_eq!(q.waiter_counts(), (0, 0), "rejected try_send must never enqueue waiters");
+    assert_eq!(q.try_recv().expect("recv 10"), Some(10));
+    assert_eq!(q.try_recv().expect("recv 20"), Some(20));
+    for _ in 0..100 {
+        assert_eq!(q.try_recv().expect("empty recv"), None);
+    }
+    assert_eq!(q.waiter_counts(), (0, 0), "empty try_recv must never enqueue waiters");
+    q.close(None);
+    assert!(q.try_recv().is_err());
+
+    // MIR module: ghost-send check + LockWith returning () + LockWith returning 24 B struct.
+    let mut m = Module::new("t12b_regressions");
+    let triple_sid = m.add_struct(StructDef {
+        id: slime_mir::StructId(0),
+        name: "Triple".into(),
+        fields: ["a", "b", "c"]
+            .into_iter()
+            .map(|n| FieldDef { name: n.into(), ty: Type::U64, span: sp(), default_value: None })
+            .collect(),
+        is_copy: true,
+        is_world: false,
+        span: sp(),
+    });
+    let ch_new = add_intr(&mut m, "ch_new", vec![("cap", Type::U64)], Type::U64, MirIntrinsic::ChanNew { elem_ty: Type::U64 });
+    let ch_send = add_intr(&mut m, "ch_send", vec![("h", Type::U64), ("v", Type::U64)], Type::Bool, MirIntrinsic::ChanSend { elem_ty: Type::U64 });
+    let ch_recv = add_intr(&mut m, "ch_recv", vec![("h", Type::U64), ("o", Type::Ref { mutable: true, inner: Box::new(Type::U64) })], Type::Bool, MirIntrinsic::ChanRecv { elem_ty: Type::U64 });
+    let ch_try = add_intr(&mut m, "ch_try", vec![("h", Type::U64), ("o", Type::Ref { mutable: true, inner: Box::new(Type::U64) })], Type::I32, MirIntrinsic::ChanTryRecv { elem_ty: Type::U64 });
+    let ch_close = add_intr(&mut m, "ch_close", vec![("h", Type::U64)], Type::Unit, MirIntrinsic::ChanClose);
+    let ch_drop = add_intr(&mut m, "ch_drop", vec![("h", Type::U64)], Type::Unit, MirIntrinsic::ChanDrop);
+    let lk_new = add_intr(&mut m, "lk_new", vec![("init", Type::U64)], Type::U64, MirIntrinsic::LockNew { elem_ty: Type::U64 });
+    let lk_drop = add_intr(&mut m, "lk_drop", vec![("h", Type::U64)], Type::Unit, MirIntrinsic::LockDrop);
+
+    let cb_unit = {
+        let mut f = Function::new("cb_unit", Type::Unit, sp());
+        let p = f.add_param("p", Type::Ref { mutable: true, inner: Box::new(Type::U64) }, true, sp());
+        let d = f.add_param("d", Type::U64, false, sp());
+        let cur = f.add_local("cur", Type::U64, false, sp());
+        let nxt = f.add_local("nxt", Type::U64, false, sp());
+        let bb = f.add_block();
+        f.block_mut(bb).push(Statement::Assign { place: Place::local(cur), rvalue: Rvalue::Use(Operand::Copy(Place::local(p).deref())), span: sp() });
+        f.block_mut(bb).push(Statement::Assign { place: Place::local(nxt), rvalue: Rvalue::BinaryOp { op: BinOp::WrapAdd, lhs: Operand::copy_local(cur), rhs: Operand::copy_local(d) }, span: sp() });
+        f.block_mut(bb).push(Statement::Assign { place: Place::local(p).deref(), rvalue: Rvalue::Use(Operand::copy_local(nxt)), span: sp() });
+        f.block_mut(bb).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span: sp() });
+        m.add_function(f)
+    };
+    let cb_triple = {
+        let mut f = Function::new("cb_triple", Type::Struct(triple_sid), sp());
+        let p = f.add_param("p", Type::Ref { mutable: true, inner: Box::new(Type::U64) }, true, sp());
+        let d = f.add_param("d", Type::U64, false, sp());
+        let cur = f.add_local("cur", Type::U64, false, sp());
+        let nxt = f.add_local("nxt", Type::U64, false, sp());
+        let sum = f.add_local("sum", Type::U64, false, sp());
+        let out = f.add_local("out", Type::Struct(triple_sid), false, sp());
+        let bb = f.add_block();
+        f.block_mut(bb).push(Statement::Assign { place: Place::local(cur), rvalue: Rvalue::Use(Operand::Copy(Place::local(p).deref())), span: sp() });
+        f.block_mut(bb).push(Statement::Assign { place: Place::local(nxt), rvalue: Rvalue::BinaryOp { op: BinOp::WrapAdd, lhs: Operand::copy_local(cur), rhs: Operand::copy_local(d) }, span: sp() });
+        f.block_mut(bb).push(Statement::Assign { place: Place::local(p).deref(), rvalue: Rvalue::Use(Operand::copy_local(nxt)), span: sp() });
+        f.block_mut(bb).push(Statement::Assign { place: Place::local(sum), rvalue: Rvalue::BinaryOp { op: BinOp::WrapAdd, lhs: Operand::copy_local(cur), rhs: Operand::copy_local(nxt) }, span: sp() });
+        f.block_mut(bb).push(Statement::Assign {
+            place: Place::local(out),
+            rvalue: Rvalue::Aggregate {
+                kind: AggregateKind::Struct(triple_sid),
+                operands: vec![Operand::copy_local(cur), Operand::copy_local(nxt), Operand::copy_local(sum)],
+            },
+            span: sp(),
+        });
+        f.block_mut(bb).set_term(Terminator::Return { value: Operand::move_local(out), span: sp() });
+        m.add_function(f)
+    };
+    let lk_unit = add_intr(&mut m, "lk_unit", vec![("h", Type::U64), ("d", Type::U64)], Type::Unit, MirIntrinsic::LockWith { elem_ty: Type::U64, callback: cb_unit });
+    let lk_triple = add_intr(&mut m, "lk_triple", vec![("h", Type::U64), ("d", Type::U64)], Type::Struct(triple_sid), MirIntrinsic::LockWith { elem_ty: Type::U64, callback: cb_triple });
+
+    let run = {
+        let mut f = Function::new("run_reg", Type::U64, sp());
+        f.is_pub = true;
+        let ch = f.add_local("ch", Type::U64, false, sp());
+        let ok = f.add_local("ok", Type::Bool, false, sp());
+        let rx = f.add_local("rx", Type::U64, true, sp());
+        let rrx = f.add_local("rrx", Type::Ref { mutable: true, inner: Box::new(Type::U64) }, false, sp());
+        let tr = f.add_local("tr", Type::I32, false, sp());
+        let lk = f.add_local("lk", Type::U64, false, sp());
+        let tri = f.add_local("tri", Type::Struct(triple_sid), false, sp());
+        let chk = f.add_local("chk", Type::Bool, false, sp());
+        let out = f.add_local("out", Type::U64, false, sp());
+        let blks: Vec<_> = (0..18).map(|_| f.add_block()).collect();
+        let mut bi = 0usize;
+        let next = |f: &mut Function, bi: &mut usize, callee: slime_mir::FuncId, args: Vec<Operand>, dst: Option<Place>| {
+            let cur = blks[*bi];
+            *bi += 1;
+            let nxt = blks[*bi];
+            f.block_mut(cur).set_term(Terminator::Call { callee: Operand::FuncRef(callee), args, dst, next: nxt, span: sp() });
+        };
+        let assert_eq_u64 = |blk: &mut slime_mir::BasicBlock, p: Place, v: u64| {
+            blk.push(Statement::Assign { place: Place::local(chk), rvalue: Rvalue::BinaryOp { op: BinOp::Eq, lhs: Operand::Copy(p), rhs: Operand::Const(ConstValue::U64(v)) }, span: sp() });
+            blk.push(Statement::Assert { cond: Operand::copy_local(chk), code: TrapCode::AssertFailed, span: sp() });
+        };
+        let assert_eq_i32 = |blk: &mut slime_mir::BasicBlock, a: slime_mir::LocalId, v: i32| {
+            blk.push(Statement::Assign { place: Place::local(chk), rvalue: Rvalue::BinaryOp { op: BinOp::Eq, lhs: Operand::copy_local(a), rhs: Operand::Const(ConstValue::I32(v)) }, span: sp() });
+            blk.push(Statement::Assert { cond: Operand::copy_local(chk), code: TrapCode::AssertFailed, span: sp() });
+        };
+
+        next(&mut f, &mut bi, ch_new, vec![Operand::Const(ConstValue::U64(2))], Some(Place::local(ch)));
+        next(&mut f, &mut bi, ch_send, vec![Operand::copy_local(ch), Operand::Const(ConstValue::U64(10))], Some(Place::local(ok)));
+        f.block_mut(blks[bi]).push(Statement::Assert { cond: Operand::copy_local(ok), code: TrapCode::AssertFailed, span: sp() });
+        next(&mut f, &mut bi, ch_send, vec![Operand::copy_local(ch), Operand::Const(ConstValue::U64(20))], Some(Place::local(ok)));
+        f.block_mut(blks[bi]).push(Statement::Assert { cond: Operand::copy_local(ok), code: TrapCode::AssertFailed, span: sp() });
+        // Rejected sends on full channel must never be ghost-delivered after draining.
+        next(&mut f, &mut bi, ch_send, vec![Operand::copy_local(ch), Operand::Const(ConstValue::U64(30))], Some(Place::local(ok)));
+        f.block_mut(blks[bi]).push(Statement::Assign { place: Place::local(chk), rvalue: Rvalue::UnaryOp { op: UnOp::Not, operand: Operand::copy_local(ok) }, span: sp() });
+        f.block_mut(blks[bi]).push(Statement::Assert { cond: Operand::copy_local(chk), code: TrapCode::AssertFailed, span: sp() });
+        next(&mut f, &mut bi, ch_send, vec![Operand::copy_local(ch), Operand::Const(ConstValue::U64(40))], Some(Place::local(ok)));
+        f.block_mut(blks[bi]).push(Statement::Assign { place: Place::local(chk), rvalue: Rvalue::UnaryOp { op: UnOp::Not, operand: Operand::copy_local(ok) }, span: sp() });
+        f.block_mut(blks[bi]).push(Statement::Assert { cond: Operand::copy_local(chk), code: TrapCode::AssertFailed, span: sp() });
+        f.block_mut(blks[bi]).push(Statement::Assign { place: Place::local(rx), rvalue: Rvalue::Use(Operand::Const(ConstValue::U64(0))), span: sp() });
+        f.block_mut(blks[bi]).push(Statement::Assign { place: Place::local(rrx), rvalue: Rvalue::Borrow { mutable: true, place: Place::local(rx) }, span: sp() });
+        next(&mut f, &mut bi, ch_recv, vec![Operand::copy_local(ch), Operand::copy_local(rrx)], Some(Place::local(ok)));
+        f.block_mut(blks[bi]).push(Statement::Assert { cond: Operand::copy_local(ok), code: TrapCode::AssertFailed, span: sp() });
+        assert_eq_u64(f.block_mut(blks[bi]), Place::local(rx), 10);
+        next(&mut f, &mut bi, ch_recv, vec![Operand::copy_local(ch), Operand::copy_local(rrx)], Some(Place::local(ok)));
+        f.block_mut(blks[bi]).push(Statement::Assert { cond: Operand::copy_local(ok), code: TrapCode::AssertFailed, span: sp() });
+        assert_eq_u64(f.block_mut(blks[bi]), Place::local(rx), 20);
+        next(&mut f, &mut bi, ch_try, vec![Operand::copy_local(ch), Operand::copy_local(rrx)], Some(Place::local(tr)));
+        assert_eq_i32(f.block_mut(blks[bi]), tr, 0);
+        next(&mut f, &mut bi, ch_close, vec![Operand::copy_local(ch)], None);
+        next(&mut f, &mut bi, ch_try, vec![Operand::copy_local(ch), Operand::copy_local(rrx)], Some(Place::local(tr)));
+        assert_eq_i32(f.block_mut(blks[bi]), tr, -1);
+        next(&mut f, &mut bi, ch_drop, vec![Operand::copy_local(ch)], None);
+
+        // LockWith returning () then LockWith returning 24-byte Triple.
+        next(&mut f, &mut bi, lk_new, vec![Operand::Const(ConstValue::U64(100))], Some(Place::local(lk)));
+        next(&mut f, &mut bi, lk_unit, vec![Operand::copy_local(lk), Operand::Const(ConstValue::U64(5))], None);
+        next(&mut f, &mut bi, lk_triple, vec![Operand::copy_local(lk), Operand::Const(ConstValue::U64(7))], Some(Place::local(tri)));
+        assert_eq_u64(f.block_mut(blks[bi]), Place::local(tri).field(0), 105);
+        assert_eq_u64(f.block_mut(blks[bi]), Place::local(tri).field(1), 112);
+        assert_eq_u64(f.block_mut(blks[bi]), Place::local(tri).field(2), 217);
+        next(&mut f, &mut bi, lk_drop, vec![Operand::copy_local(lk)], None);
+        f.block_mut(blks[bi]).push(Statement::Assign { place: Place::local(out), rvalue: Rvalue::Use(Operand::Copy(Place::local(tri).field(2))), span: sp() });
+        f.block_mut(blks[bi]).set_term(Terminator::Return { value: Operand::copy_local(out), span: sp() });
+        for spare in &blks[bi + 1..] {
+            f.block_mut(*spare).set_term(Terminator::Unreachable { span: sp() });
+        }
+        m.add_function(f)
+    };
+    m.entry_points = vec![run];
+    verify_module(&m).expect("verify regressions");
+
+    let mut vm = Vm::new(&m);
+    assert_eq!(vm.call_by_name("run_reg", vec![]).expect("vm run_reg"), Value::U64(217));
+    assert_eq!(vm.alloc_count, vm.free_count);
+
+    let mut jit = LiveSession::new(
+        m,
+        JitOptions {
+            verify_mode: VerifyMode::Structural,
+            verify_memory: true,
+            ..JitOptions::default()
+        },
+    )
+    .expect("compile jit reg");
+    assert_eq!(jit.call_by_name("run_reg", vec![]).expect("jit run_reg"), Value::U64(217));
+    assert_eq!(jit.alloc_count(), jit.free_count());
+}

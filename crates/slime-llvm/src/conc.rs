@@ -63,6 +63,7 @@ pub(super) fn emit_task_decls(out: &mut String, m: &Module, target: Target) {
     out.push_str(
         r#"
 declare ptr @slime_task_pool_create(i64, ptr, ptr)
+declare void @slime_task_pool_destroy(ptr)
 declare ptr @slime_task_scope_create(ptr)
 declare void @slime_task_scope_destroy(ptr)
 declare i64 @slime_task_scope_spawn(ptr, i32, ptr, ptr, ptr)
@@ -71,8 +72,8 @@ declare i32 @slime_task_scope_join_all(ptr, ptr, ptr, ptr)
 declare i1 @slime_frame_register_on_cancel(ptr, i32, ptr, ptr, ptr)
 declare ptr @slime_chan_create(ptr, i64, i64, ptr)
 declare void @slime_chan_destroy(ptr)
-declare i32 @slime_chan_poll_send(ptr, i64, ptr)
-declare i32 @slime_chan_poll_recv(ptr, i64, ptr)
+declare i32 @slime_chan_try_send(ptr, ptr)
+declare i32 @slime_chan_try_recv(ptr, ptr)
 declare void @slime_chan_close(ptr, i64)
 declare ptr @slime_lock_create(ptr, ptr)
 declare void @slime_lock_destroy(ptr)
@@ -94,9 +95,13 @@ init:
   %np = call ptr @slime_task_pool_create(i64 4, ptr null, ptr null)
   %res = cmpxchg ptr @__slime_tpool, ptr null, ptr %np acq_rel acquire, align 8
   %won = extractvalue { ptr, i1 } %res, 1
+  br i1 %won, label %won_blk, label %lost_blk
+won_blk:
+  ret ptr %np
+lost_blk:
   %old = extractvalue { ptr, i1 } %res, 0
-  %retp = select i1 %won, ptr %np, ptr %old
-  ret ptr %retp
+  call void @slime_task_pool_destroy(ptr %np)
+  ret ptr %old
 done:
   ret ptr %p
 }
@@ -421,8 +426,7 @@ pub(super) fn emit_conc_intrinsic(
                     let _ = writeln!(out, "  store {lty} %p1, ptr %is, align {al}");
                     "%is"
                 };
-                let _ = writeln!(out, "  %tid = call i64 @__slime_next_tid()");
-                let _ = writeln!(out, "  %rc = call i32 @slime_chan_poll_send(ptr %ch, i64 %tid, ptr {item_ptr})");
+                let _ = writeln!(out, "  %rc = call i32 @slime_chan_try_send(ptr %ch, ptr {item_ptr})");
                 let _ = writeln!(out, "  %ok = icmp eq i32 %rc, 1");
                 let _ = writeln!(out, "  ret i1 %ok");
             }
@@ -463,8 +467,7 @@ pub(super) fn emit_conc_intrinsic(
                     let _ = writeln!(out, "  ret i1 false");
                 }
             } else {
-                let _ = writeln!(out, "  %tid = call i64 @__slime_next_tid()");
-                let _ = writeln!(out, "  %rc = call i32 @slime_chan_poll_recv(ptr %ch, i64 %tid, ptr %p1)");
+                let _ = writeln!(out, "  %rc = call i32 @slime_chan_try_recv(ptr %ch, ptr %p1)");
                 if is_try {
                     let _ = writeln!(out, "  ret i32 %rc");
                 } else {
@@ -571,11 +574,19 @@ pub(super) fn emit_conc_intrinsic(
                 let _ = writeln!(out, "held:");
             }
             let _ = writeln!(out, "  %pay = getelementptr i8, ptr %blk, i64 {pay_off}");
-            let _ = writeln!(out, "  %rv = call {ret_hdr} @{cb_name}(ptr %pay, i64 %p1)");
-            if !is_wasm {
-                let _ = writeln!(out, "  call i1 @slime_lock_release(ptr %lk, i64 %tid)");
+            if ret_hdr == "void" {
+                let _ = writeln!(out, "  call void @{cb_name}(ptr %pay, i64 %p1)");
+                if !is_wasm {
+                    let _ = writeln!(out, "  call i1 @slime_lock_release(ptr %lk, i64 %tid)");
+                }
+                let _ = writeln!(out, "  ret void");
+            } else {
+                let _ = writeln!(out, "  %rv = call {ret_hdr} @{cb_name}(ptr %pay, i64 %p1)");
+                if !is_wasm {
+                    let _ = writeln!(out, "  call i1 @slime_lock_release(ptr %lk, i64 %tid)");
+                }
+                let _ = writeln!(out, "  ret {ret_hdr} %rv");
             }
-            let _ = writeln!(out, "  ret {ret_hdr} %rv");
         }
         MirIntrinsic::LockDrop => {
             let _ = writeln!(out, "  %blk = inttoptr i64 %p0 to ptr");

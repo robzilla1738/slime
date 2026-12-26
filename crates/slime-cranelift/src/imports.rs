@@ -135,7 +135,7 @@ runtime_api! {
     LockNew => lock_new(ptr, ptr, I32, ptr) -> I32,
     LockAcquire => lock_acquire(ptr, I64) -> I32,
     LockRelease => lock_release(ptr, I64) -> I32,
-    LockWith => lock_with(ptr, I64, I32, I64, ptr) -> I32,
+    LockWith => lock_with(ptr, I64, I32, I64, I32, ptr) -> I32,
     LockDrop => lock_drop(ptr, I64) -> I32,
     TaskScopeNew => task_scope_new(ptr, ptr) -> I32,
     TaskSpawn => task_spawn(ptr, I64, I32, I32, I64, ptr) -> I32,

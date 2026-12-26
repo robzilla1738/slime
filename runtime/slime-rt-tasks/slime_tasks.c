@@ -1376,6 +1376,128 @@ int slime_chan_poll_recv(slime_chan_t *chan, slime_task_id_t task_id, void *out_
     return 1;
 }
 
+int slime_chan_try_send(slime_chan_t *chan, const void *item) {
+    if (!chan || !item) {
+        return -1;
+    }
+    slime_task_id_t wake_recv = 0;
+    uint64_t seq = 0;
+    st_mutex_lock(&chan->mu);
+    if (chan->closed) {
+        st_mutex_unlock(&chan->mu);
+        return -1;
+    }
+    if (chan->len >= chan->cap) {
+        st_mutex_unlock(&chan->mu);
+        return 0;
+    }
+    size_t tail = (chan->head + chan->len) % chan->cap;
+    memcpy(chan->buf + tail * chan->elem_size, item, chan->elem_size);
+    chan->len++;
+    seq = ++chan->seq;
+    st_mutex_lock(&chan->pool->mu);
+    while (chan->rw_len > 0) {
+        slime_task_id_t cand = chan->recv_waiters[0];
+        memmove(chan->recv_waiters, chan->recv_waiters + 1, (chan->rw_len - 1) * sizeof(slime_task_id_t));
+        chan->rw_len--;
+        st_task_entry_t *re = slot_get_locked(chan->pool, cand);
+        if (re && re->waiting_chan == chan) {
+            re->waiting_chan = NULL;
+        }
+        wg_clear_wait_locked(chan->pool, cand);
+        if (!task_is_cancelled_or_done_locked(chan->pool, cand)) {
+            wake_recv = cand;
+            break;
+        }
+    }
+    st_mutex_unlock(&chan->pool->mu);
+    st_mutex_unlock(&chan->mu);
+
+    slime_runtime_event_t ev;
+    ev.kind = SLIME_EV_CHAN_SEND;
+    ev.task_id = 0;
+    ev.sync_id = chan->id;
+    ev.resource_slot = 0;
+    ev.seq = seq;
+    ev.label = chan->label;
+    emit_event(chan->pool, ev);
+    if (wake_recv != 0) {
+        wake_task(chan->pool, wake_recv);
+    }
+    return 1;
+}
+
+int slime_chan_try_recv(slime_chan_t *chan, void *out_item) {
+    if (!chan || !out_item) {
+        return -1;
+    }
+    slime_task_id_t wake_sender = 0;
+    uint64_t rseq = 0;
+    uint64_t sseq = 0;
+    st_mutex_lock(&chan->mu);
+    if (chan->len == 0) {
+        int rc = chan->closed ? -1 : 0;
+        st_mutex_unlock(&chan->mu);
+        return rc;
+    }
+    memcpy(out_item, chan->buf + chan->head * chan->elem_size, chan->elem_size);
+    chan->head = (chan->head + 1) % chan->cap;
+    chan->len--;
+    rseq = ++chan->seq;
+    st_mutex_lock(&chan->pool->mu);
+    while (chan->sw_len > 0) {
+        st_chan_sender_t s = chan->send_waiters[0];
+        memmove(chan->send_waiters, chan->send_waiters + 1, (chan->sw_len - 1) * sizeof(st_chan_sender_t));
+        chan->sw_len--;
+        st_task_entry_t *se = slot_get_locked(chan->pool, s.task_id);
+        if (se && se->waiting_chan == chan) {
+            se->waiting_chan = NULL;
+        }
+        wg_clear_wait_locked(chan->pool, s.task_id);
+        if (task_is_cancelled_or_done_locked(chan->pool, s.task_id)) {
+            free(s.item);
+            continue;
+        }
+        size_t tail = (chan->head + chan->len) % chan->cap;
+        memcpy(chan->buf + tail * chan->elem_size, s.item, chan->elem_size);
+        free(s.item);
+        chan->len++;
+        sseq = ++chan->seq;
+        wake_sender = s.task_id;
+        record_send_res_locked(chan, wake_sender, 1);
+        break;
+    }
+    st_mutex_unlock(&chan->pool->mu);
+    st_mutex_unlock(&chan->mu);
+
+    slime_runtime_event_t ev;
+    ev.kind = SLIME_EV_CHAN_RECV;
+    ev.task_id = 0;
+    ev.sync_id = chan->id;
+    ev.resource_slot = 0;
+    ev.seq = rseq;
+    ev.label = chan->label;
+    emit_event(chan->pool, ev);
+    if (wake_sender != 0) {
+        ev.kind = SLIME_EV_CHAN_SEND;
+        ev.task_id = wake_sender;
+        ev.seq = sseq;
+        emit_event(chan->pool, ev);
+        wake_task(chan->pool, wake_sender);
+    }
+    return 1;
+}
+
+size_t slime_chan_waiter_count(slime_chan_t *chan) {
+    if (!chan) {
+        return 0;
+    }
+    st_mutex_lock(&chan->mu);
+    size_t n = chan->sw_len + chan->rw_len + chan->sr_len;
+    st_mutex_unlock(&chan->mu);
+    return n;
+}
+
 void slime_chan_close(slime_chan_t *chan, slime_task_id_t by_task) {
     if (!chan) {
         return;

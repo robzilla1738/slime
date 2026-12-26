@@ -4115,10 +4115,12 @@ fn compile_intrinsic_stub(
             emit_stub_check_status(&mut fb, st);
         }
         MirIntrinsic::LockWith { callback, .. } => {
+            let ret_sz = type_size_abi(mir_module, &mir_func.ret_ty)?;
             let h = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);
             let extra = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 8);
             let cb_v = fb.ins().iconst(types::I32, i64::from(callback.0));
-            let st = call_helper(&mut fb, jit, Helper::LockWith, &[ctx_ptr, h, cb_v, extra, ret_ptr])?;
+            let rsz_v = fb.ins().iconst(types::I32, i64::from(ret_sz));
+            let st = call_helper(&mut fb, jit, Helper::LockWith, &[ctx_ptr, h, cb_v, extra, rsz_v, ret_ptr])?;
             emit_stub_check_status(&mut fb, st);
         }
         MirIntrinsic::LockDrop => {

@@ -550,3 +550,216 @@ fn t12b_rejects_concurrency_intrinsics_in_no_alloc_and_gpu() {
     gm.add_function(gf);
     assert!(check_gpu(&gm).is_err(), "@gpu must reject host concurrency intrinsics");
 }
+
+#[test]
+fn t12b_chan_no_ghost_send_waiters_zero_pool_destroy_and_lock_with_unit() {
+    let mut m = Module::new("t12b_reg_llvm");
+    let ch_new = add_intr(&mut m, "ch_new", vec![("cap", Type::U64)], Type::U64, MirIntrinsic::ChanNew { elem_ty: Type::U64 });
+    let ch_send = add_intr(&mut m, "ch_send", vec![("h", Type::U64), ("v", Type::U64)], Type::Bool, MirIntrinsic::ChanSend { elem_ty: Type::U64 });
+    let ch_recv = add_intr(&mut m, "ch_recv", vec![("h", Type::U64), ("o", Type::Ref { mutable: true, inner: Box::new(Type::U64) })], Type::Bool, MirIntrinsic::ChanRecv { elem_ty: Type::U64 });
+    let ch_try = add_intr(&mut m, "ch_try", vec![("h", Type::U64), ("o", Type::Ref { mutable: true, inner: Box::new(Type::U64) })], Type::I32, MirIntrinsic::ChanTryRecv { elem_ty: Type::U64 });
+    let ch_close = add_intr(&mut m, "ch_close", vec![("h", Type::U64)], Type::Unit, MirIntrinsic::ChanClose);
+    let ch_drop = add_intr(&mut m, "ch_drop", vec![("h", Type::U64)], Type::Unit, MirIntrinsic::ChanDrop);
+    let lk_new = add_intr(&mut m, "lk_new", vec![("init", Type::U64)], Type::U64, MirIntrinsic::LockNew { elem_ty: Type::U64 });
+    let lk_drop = add_intr(&mut m, "lk_drop", vec![("h", Type::U64)], Type::Unit, MirIntrinsic::LockDrop);
+
+    let cb_unit = {
+        let mut f = Function::new("cb_unit", Type::Unit, sp());
+        let p = f.add_param("p", Type::Ref { mutable: true, inner: Box::new(Type::U64) }, true, sp());
+        let d = f.add_param("d", Type::U64, false, sp());
+        let cur = f.add_local("cur", Type::U64, false, sp());
+        let nxt = f.add_local("nxt", Type::U64, false, sp());
+        let bb = f.add_block();
+        f.block_mut(bb).push(Statement::Assign { place: Place::local(cur), rvalue: Rvalue::Use(Operand::Copy(Place::local(p).deref())), span: sp() });
+        f.block_mut(bb).push(Statement::Assign { place: Place::local(nxt), rvalue: Rvalue::BinaryOp { op: BinOp::WrapAdd, lhs: Operand::copy_local(cur), rhs: Operand::copy_local(d) }, span: sp() });
+        f.block_mut(bb).push(Statement::Assign { place: Place::local(p).deref(), rvalue: Rvalue::Use(Operand::copy_local(nxt)), span: sp() });
+        f.block_mut(bb).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span: sp() });
+        m.add_function(f)
+    };
+    let cb_get = {
+        let mut f = Function::new("cb_get", Type::U64, sp());
+        let p = f.add_param("p", Type::Ref { mutable: true, inner: Box::new(Type::U64) }, true, sp());
+        f.add_param("d", Type::U64, false, sp());
+        let cur = f.add_local("cur", Type::U64, false, sp());
+        let bb = f.add_block();
+        f.block_mut(bb).push(Statement::Assign { place: Place::local(cur), rvalue: Rvalue::Use(Operand::Copy(Place::local(p).deref())), span: sp() });
+        f.block_mut(bb).set_term(Terminator::Return { value: Operand::copy_local(cur), span: sp() });
+        m.add_function(f)
+    };
+    let lk_unit = add_intr(&mut m, "lk_unit", vec![("h", Type::U64), ("d", Type::U64)], Type::Unit, MirIntrinsic::LockWith { elem_ty: Type::U64, callback: cb_unit });
+    let lk_get = add_intr(&mut m, "lk_get", vec![("h", Type::U64), ("d", Type::U64)], Type::U64, MirIntrinsic::LockWith { elem_ty: Type::U64, callback: cb_get });
+
+    let run = {
+        let mut f = Function::new("run_reg", Type::U64, sp());
+        f.is_pub = true;
+        let ch = f.add_local("ch", Type::U64, false, sp());
+        let ok = f.add_local("ok", Type::Bool, false, sp());
+        let rx = f.add_local("rx", Type::U64, true, sp());
+        let rrx = f.add_local("rrx", Type::Ref { mutable: true, inner: Box::new(Type::U64) }, false, sp());
+        let tr = f.add_local("tr", Type::I32, false, sp());
+        let lk = f.add_local("lk", Type::U64, false, sp());
+        let lv = f.add_local("lv", Type::U64, false, sp());
+        let chk = f.add_local("chk", Type::Bool, false, sp());
+        let blks: Vec<_> = (0..18).map(|_| f.add_block()).collect();
+        let mut bi = 0usize;
+        let next = |f: &mut Function, bi: &mut usize, callee: slime_mir::FuncId, args: Vec<Operand>, dst: Option<Place>| {
+            let cur = blks[*bi];
+            *bi += 1;
+            let nxt = blks[*bi];
+            f.block_mut(cur).set_term(Terminator::Call { callee: Operand::FuncRef(callee), args, dst, next: nxt, span: sp() });
+        };
+        let assert_eq_u64 = |blk: &mut slime_mir::BasicBlock, a: slime_mir::LocalId, v: u64| {
+            blk.push(Statement::Assign { place: Place::local(chk), rvalue: Rvalue::BinaryOp { op: BinOp::Eq, lhs: Operand::copy_local(a), rhs: Operand::Const(ConstValue::U64(v)) }, span: sp() });
+            blk.push(Statement::Assert { cond: Operand::copy_local(chk), code: TrapCode::AssertFailed, span: sp() });
+        };
+        let assert_eq_i32 = |blk: &mut slime_mir::BasicBlock, a: slime_mir::LocalId, v: i32| {
+            blk.push(Statement::Assign { place: Place::local(chk), rvalue: Rvalue::BinaryOp { op: BinOp::Eq, lhs: Operand::copy_local(a), rhs: Operand::Const(ConstValue::I32(v)) }, span: sp() });
+            blk.push(Statement::Assert { cond: Operand::copy_local(chk), code: TrapCode::AssertFailed, span: sp() });
+        };
+
+        next(&mut f, &mut bi, ch_new, vec![Operand::Const(ConstValue::U64(2))], Some(Place::local(ch)));
+        next(&mut f, &mut bi, ch_send, vec![Operand::copy_local(ch), Operand::Const(ConstValue::U64(10))], Some(Place::local(ok)));
+        f.block_mut(blks[bi]).push(Statement::Assert { cond: Operand::copy_local(ok), code: TrapCode::AssertFailed, span: sp() });
+        next(&mut f, &mut bi, ch_send, vec![Operand::copy_local(ch), Operand::Const(ConstValue::U64(20))], Some(Place::local(ok)));
+        f.block_mut(blks[bi]).push(Statement::Assert { cond: Operand::copy_local(ok), code: TrapCode::AssertFailed, span: sp() });
+        next(&mut f, &mut bi, ch_send, vec![Operand::copy_local(ch), Operand::Const(ConstValue::U64(30))], Some(Place::local(ok)));
+        f.block_mut(blks[bi]).push(Statement::Assign { place: Place::local(chk), rvalue: Rvalue::UnaryOp { op: slime_mir::UnOp::Not, operand: Operand::copy_local(ok) }, span: sp() });
+        f.block_mut(blks[bi]).push(Statement::Assert { cond: Operand::copy_local(chk), code: TrapCode::AssertFailed, span: sp() });
+        f.block_mut(blks[bi]).push(Statement::Assign { place: Place::local(rx), rvalue: Rvalue::Use(Operand::Const(ConstValue::U64(0))), span: sp() });
+        f.block_mut(blks[bi]).push(Statement::Assign { place: Place::local(rrx), rvalue: Rvalue::Borrow { mutable: true, place: Place::local(rx) }, span: sp() });
+        next(&mut f, &mut bi, ch_recv, vec![Operand::copy_local(ch), Operand::copy_local(rrx)], Some(Place::local(ok)));
+        f.block_mut(blks[bi]).push(Statement::Assert { cond: Operand::copy_local(ok), code: TrapCode::AssertFailed, span: sp() });
+        assert_eq_u64(f.block_mut(blks[bi]), rx, 10);
+        next(&mut f, &mut bi, ch_recv, vec![Operand::copy_local(ch), Operand::copy_local(rrx)], Some(Place::local(ok)));
+        f.block_mut(blks[bi]).push(Statement::Assert { cond: Operand::copy_local(ok), code: TrapCode::AssertFailed, span: sp() });
+        assert_eq_u64(f.block_mut(blks[bi]), rx, 20);
+        next(&mut f, &mut bi, ch_try, vec![Operand::copy_local(ch), Operand::copy_local(rrx)], Some(Place::local(tr)));
+        assert_eq_i32(f.block_mut(blks[bi]), tr, 0);
+        next(&mut f, &mut bi, ch_close, vec![Operand::copy_local(ch)], None);
+        next(&mut f, &mut bi, ch_try, vec![Operand::copy_local(ch), Operand::copy_local(rrx)], Some(Place::local(tr)));
+        assert_eq_i32(f.block_mut(blks[bi]), tr, -1);
+        next(&mut f, &mut bi, ch_drop, vec![Operand::copy_local(ch)], None);
+
+        next(&mut f, &mut bi, lk_new, vec![Operand::Const(ConstValue::U64(100))], Some(Place::local(lk)));
+        next(&mut f, &mut bi, lk_unit, vec![Operand::copy_local(lk), Operand::Const(ConstValue::U64(5))], None);
+        next(&mut f, &mut bi, lk_get, vec![Operand::copy_local(lk), Operand::Const(ConstValue::U64(0))], Some(Place::local(lv)));
+        assert_eq_u64(f.block_mut(blks[bi]), lv, 105);
+        next(&mut f, &mut bi, lk_drop, vec![Operand::copy_local(lk)], None);
+        f.block_mut(blks[bi]).set_term(Terminator::Return { value: Operand::copy_local(lv), span: sp() });
+        for spare in &blks[bi + 1..] {
+            f.block_mut(*spare).set_term(Terminator::Unreachable { span: sp() });
+        }
+        m.add_function(f)
+    };
+    m.entry_points = vec![run];
+    verify_module(&m).expect("verify regression module");
+
+    let mut vm = Vm::new(&m);
+    assert_eq!(vm.call_by_name("run_reg", vec![]).expect("vm"), Value::U64(105));
+    assert_eq!(vm.alloc_count, vm.free_count);
+
+    // Native LLVM -O0 ASan/UBSan + emitted IR pool-destroy race guard + C waiter-count check.
+    let dir = temp_dir("reg");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let rt_tasks = root.join("runtime/slime-rt-tasks");
+    let rt_c = root.join("runtime/slime-rt-c");
+    let opts = CodegenOptions {
+        target: Target::Native,
+        opt_level: OptLevel::O0,
+        trap_mode: TrapMode::TrapSite,
+        ..CodegenOptions::default()
+    };
+    let emitted = emit_module(&m, &opts).expect("emit native reg IR");
+    assert!(
+        emitted.llvm_ir.contains("call void @slime_task_pool_destroy(ptr %np)"),
+        "__slime_default_pool must destroy losing pool on cmpxchg race"
+    );
+    assert!(emitted.llvm_ir.contains("@slime_chan_try_send("));
+    assert!(emitted.llvm_ir.contains("@slime_chan_try_recv("));
+    assert!(!emitted.llvm_ir.contains("@slime_chan_poll_send("));
+    assert!(!emitted.llvm_ir.contains("@slime_chan_poll_recv("));
+
+    let ll = dir.0.join("reg.ll");
+    let hc = dir.0.join("reg.c");
+    let bin = dir.0.join("reg_asan");
+    fs::write(&ll, &emitted.llvm_ir).expect("write reg ll");
+    let harness = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include "slime_rt.h"
+#include "slime_tasks.h"
+void __slime_trap_site(int32_t code, uint32_t site_id, uint64_t v0, uint64_t v1) { slime_trap_site(code, site_id, v0, v1); }
+void __slime_trap(int32_t code) { slime_trap_site(code, 0xffffffffu, 0, 0); }
+void __slime_set_trap_site_id(uint32_t site_id) { slime_set_trap_site_id(site_id); }
+uint32_t __slime_frame_push(uint32_t func_id) { return slime_frame_push(func_id); }
+void __slime_frame_set_site(uint32_t depth, uint32_t site_id) { slime_frame_set_site(depth, site_id); }
+void __slime_frame_restore(uint32_t depth) { slime_frame_restore(depth); }
+extern uint64_t run_reg(void);
+int main(void) {
+    if (run_reg() != 105ULL) return 1;
+    slime_task_pool_t *pool = slime_task_pool_create(0, NULL, NULL);
+    slime_chan_t *ch = slime_chan_create(pool, 2, sizeof(uint64_t), "c");
+    uint64_t a = 10, b = 20, x = 999, out = 0;
+    if (slime_chan_try_send(ch, &a) != 1 || slime_chan_try_send(ch, &b) != 1) return 2;
+    for (int i = 0; i < 1000; i++) {
+        x = (uint64_t)(30 + i);
+        if (slime_chan_try_send(ch, &x) != 0) return 3;
+    }
+    if (slime_chan_waiter_count(ch) != 0) return 4;
+    if (slime_chan_try_recv(ch, &out) != 1 || out != 10) return 5;
+    if (slime_chan_try_recv(ch, &out) != 1 || out != 20) return 6;
+    for (int i = 0; i < 1000; i++) {
+        if (slime_chan_try_recv(ch, &out) != 0) return 7;
+    }
+    if (slime_chan_waiter_count(ch) != 0) return 8;
+    slime_chan_close(ch, 0);
+    if (slime_chan_try_recv(ch, &out) != -1) return 9;
+    slime_chan_destroy(ch);
+    slime_task_pool_destroy(pool);
+    return 0;
+}
+"#;
+    fs::write(&hc, harness).expect("write reg c");
+    let cc = Command::new("clang")
+        .args(["-O0", "-g", "-fsanitize=address,undefined", "-ffp-contract=off", "-x", "ir"])
+        .arg(&ll)
+        .args(["-x", "c", "-std=c11", "-I"])
+        .arg(&rt_c)
+        .arg("-I")
+        .arg(&rt_tasks)
+        .arg(rt_c.join("slime_rt.c"))
+        .arg(rt_tasks.join("slime_tasks.c"))
+        .arg(&hc)
+        .arg("-o")
+        .arg(&bin)
+        .args(["-lm", "-pthread"])
+        .output()
+        .expect("clang reg asan");
+    assert!(cc.status.success(), "clang reg asan failed:\n{}", String::from_utf8_lossy(&cc.stderr));
+    let out = Command::new(&bin).output().expect("run reg asan");
+    assert!(out.status.success(), "reg asan failed (code {:?}):\n{}", out.status.code(), String::from_utf8_lossy(&out.stderr));
+
+    // Freestanding wasm32 cooperative parity for LockWith(()).
+    let w_opts = CodegenOptions {
+        target: Target::Wasm32,
+        opt_level: OptLevel::O2,
+        trap_mode: TrapMode::TrapCode,
+        wasm_exports: vec!["run_reg".into()],
+        ..CodegenOptions::default()
+    };
+    let w_em = emit_module(&m, &w_opts).expect("emit wasm reg IR");
+    let w_ll = dir.0.join("reg.ll");
+    let w_obj = dir.0.join("reg.o");
+    let w_wasm = dir.0.join("reg.wasm");
+    fs::write(&w_ll, &w_em.llvm_ir).expect("write wasm reg ll");
+    let llc = Command::new("llc").args(["-mtriple=wasm32-unknown-unknown", "-filetype=obj", "-O2"]).arg(&w_ll).arg("-o").arg(&w_obj).output().expect("llc");
+    assert!(llc.status.success(), "llc reg failed:\n{}", String::from_utf8_lossy(&llc.stderr));
+    let lld = Command::new("wasm-ld").args(["--no-entry", "--export=run_reg", "--strip-all"]).arg(&w_obj).arg("-o").arg(&w_wasm).output().expect("wasm-ld");
+    assert!(lld.status.success(), "wasm-ld reg failed:\n{}", String::from_utf8_lossy(&lld.stderr));
+    let js = format!(
+        "const fs=require('fs');WebAssembly.instantiate(fs.readFileSync({:?}),{{}}).then(({{instance}})=>{{if(instance.exports.run_reg()!==105n)process.exit(1);}});",
+        w_wasm.display().to_string()
+    );
+    let node = Command::new("node").args(["-e", &js]).output().expect("node reg");
+    assert!(node.status.success(), "node reg failed:\n{}", String::from_utf8_lossy(&node.stderr));
+}

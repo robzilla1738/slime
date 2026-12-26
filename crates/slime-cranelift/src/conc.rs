@@ -290,8 +290,7 @@ pub(super) extern "C" fn rt_chan_send(
         let Some(item) = with_bytes(src_ptr, elem_sz as usize, |b| b.to_vec()) else {
             return TrapCode::Panic as u32;
         };
-        let tid = host.sync.next_task_id();
-        let ok = matches!(ch.poll_send(tid, item), Ok(true));
+        let ok = matches!(ch.try_send(item), Ok(true));
         if write_raw_u8(out, u8::from(ok)) { 0 } else { TrapCode::Panic as u32 }
     })
     .unwrap_or(TrapCode::Panic as u32)
@@ -307,8 +306,7 @@ pub(super) extern "C" fn rt_chan_recv(
     with_host_mut(ctx, |host| {
         let ch = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
         let Some(ch) = ch else { return TrapCode::StaleHandle as u32 };
-        let tid = host.sync.next_task_id();
-        match ch.poll_recv(tid) {
+        match ch.try_recv() {
             Ok(Some(bytes)) => {
                 let n = (elem_sz as usize).min(bytes.len());
                 if n > 0 && with_bytes_mut(dst_ptr, n, |dst| dst.copy_from_slice(&bytes[..n])).is_none() {
@@ -334,8 +332,7 @@ pub(super) extern "C" fn rt_chan_try_recv(
     with_host_mut(ctx, |host| {
         let ch = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
         let Some(ch) = ch else { return TrapCode::StaleHandle as u32 };
-        let tid = host.sync.next_task_id();
-        let code = match ch.poll_recv(tid) {
+        let code = match ch.try_recv() {
             Ok(Some(bytes)) => {
                 let n = (elem_sz as usize).min(bytes.len());
                 if n > 0 && with_bytes_mut(dst_ptr, n, |dst| dst.copy_from_slice(&bytes[..n])).is_none() {
@@ -424,6 +421,7 @@ pub(super) extern "C" fn rt_lock_with(
     handle: u64,
     callback_fid: u32,
     extra: u64,
+    ret_sz: u32,
     out: *mut u8,
 ) -> u32 {
     let Some(hdr) = snapshot_dispatch_header(ctx) else {
@@ -441,7 +439,8 @@ pub(super) extern "C" fn rt_lock_with(
     while !lk.poll_acquire(tid) {
         std::thread::yield_now();
     }
-    let mut ret_bytes = [0u8; 8];
+    let n = ret_sz as usize;
+    let mut ret_bytes = vec![0u8; n];
     let st = lk.with_owner(tid, |data| {
         let data_ptr = data.as_mut_ptr() as usize as u64;
         let mut child = spawn_child_host(module, sync);
@@ -450,8 +449,11 @@ pub(super) extern "C" fn rt_lock_with(
     let _ = lk.release(tid);
     match st {
         Ok(0) => {
-            let rv = u64::from_ne_bytes(ret_bytes);
-            if write_raw_u64(out, rv) { 0 } else { TrapCode::Panic as u32 }
+            if n > 0 && with_bytes_mut(out, n, |dst| dst.copy_from_slice(&ret_bytes)).is_none() {
+                TrapCode::Panic as u32
+            } else {
+                0
+            }
         }
         Ok(code) => code,
         Err(_) => TrapCode::Panic as u32,
