@@ -165,9 +165,13 @@ impl JsonDecimal {
     }
 }
 
+const MAX_JSON_DEPTH: usize = 64usize
+const MAX_JSON_BYTES: usize = 1048576usize
+
 pub enum JsonEncodeError {
     NonFinite,
     UnsupportedField,
+    DepthLimit,
 }
 
 // Produce a 17-significant-digit binary64 or 9-digit binary32 decimal.
@@ -233,12 +237,63 @@ fn push_json_float(mut out: String, x: f64, precision: i32) -> Result<(), JsonEn
     Ok(())
 }
 
-// Unit variants use their declared name rather than an unstable ordinal.
-fn encode_variant<T>(mut out: String, value: T) -> Result<(), JsonEncodeError> {
+// Unit variants use their declared name; tuple variants use {"Name":[...]}
+// and struct variants use {"Name":{"field":...}}.
+fn encode_variant<T>(mut out: String, value: T, depth: usize) -> Result<(), JsonEncodeError> {
+    if depth > MAX_JSON_DEPTH { return Err(.DepthLimit) }
     comptime for v in T.variants {
         if v.matches(value) {
-            if v.field_count != 0usize { return Err(.UnsupportedField) }
+            if v.field_count == 0usize {
+                push_json_escaped(mut out, v.name)
+                return Ok(())
+            }
+            out.push_str("{")
             push_json_escaped(mut out, v.name)
+            out.push_str(":")
+            if v.is_struct {
+                out.push_str("{")
+                let mut first = true
+                comptime for p in v.fields {
+                    if !first { out.push_str(",") }
+                    first = false
+                    push_json_escaped(mut out, p.name)
+                    out.push_str(":")
+                    if p.ty == "String" {
+                        push_json_escaped(mut out, value.(p).as_str())
+                    } else if p.is_vector || p.is_array {
+                        if p.element_ty == "String" { encode_strings(mut out, value.(p)) }
+                        else { encode_list(mut out, value.(p), depth + 1usize)? }
+                    } else if p.is_option {
+                        if p.element_ty == "String" { encode_optional_text(mut out, value.(p).as_view()) }
+                        else if p.is_copy { encode_optional(mut out, value.(p), depth + 1usize)? }
+                        else { encode_optional_view(mut out, value.(p).as_view(), depth + 1usize)? }
+                    } else {
+                        encode_element(mut out, value.(p), depth + 1usize)?
+                    }
+                }
+                out.push_str("}")
+            } else {
+                out.push_str("[")
+                let mut first = true
+                comptime for p in v.fields {
+                    if !first { out.push_str(",") }
+                    first = false
+                    if p.ty == "String" {
+                        push_json_escaped(mut out, value.(p).as_str())
+                    } else if p.is_vector || p.is_array {
+                        if p.element_ty == "String" { encode_strings(mut out, value.(p)) }
+                        else { encode_list(mut out, value.(p), depth + 1usize)? }
+                    } else if p.is_option {
+                        if p.element_ty == "String" { encode_optional_text(mut out, value.(p).as_view()) }
+                        else if p.is_copy { encode_optional(mut out, value.(p), depth + 1usize)? }
+                        else { encode_optional_view(mut out, value.(p).as_view(), depth + 1usize)? }
+                    } else {
+                        encode_element(mut out, value.(p), depth + 1usize)?
+                    }
+                }
+                out.push_str("]")
+            }
+            out.push_str("}")
             return Ok(())
         }
     }
@@ -252,26 +307,27 @@ view struct JsonBorrow<T> { value: view T }
 
 fn borrow_element<T>(value: T) -> view T from value { value }
 
-fn encode_vector<T>(mut out: String, values: view Vec<T>) -> Result<(), JsonEncodeError> {
-    encode_list(mut out, values.as_slice())
+fn encode_vector<T>(mut out: String, values: view Vec<T>, depth: usize) -> Result<(), JsonEncodeError> {
+    encode_list(mut out, values.as_slice(), depth)
 }
 
 fn encode_text(mut out: String, value: view String) {
     push_json_escaped(mut out, value.as_str())
 }
 
-fn encode_element<T>(mut out: String, value: T) -> Result<(), JsonEncodeError> {
+fn encode_element<T>(mut out: String, value: T, depth: usize) -> Result<(), JsonEncodeError> {
+    if depth > MAX_JSON_DEPTH { return Err(.DepthLimit) }
     comptime for f in JsonCell<T>.fields {
         if f.is_vector || f.ty == "String" {
             let cell: JsonBorrow<T> = JsonBorrow { value: borrow_element(value) }
             comptime for ref_field in JsonBorrow<T>.fields {
-                if f.is_vector { encode_vector(mut out, cell.(ref_field))? }
+                if f.is_vector { encode_vector(mut out, cell.(ref_field), depth + 1usize)? }
                 else { encode_text(mut out, cell.(ref_field)) }
             }
         } else if f.is_struct {
-            encode_object(mut out, value)?
+            encode_object(mut out, value, depth + 1usize)?
         } else if f.is_enum {
-            encode_variant(mut out, value)?
+            encode_variant(mut out, value, depth + 1usize)?
         } else if f.is_copy {
             let cell = JsonCell { value: value }
             if f.ty == "bool" {
@@ -290,11 +346,12 @@ fn encode_element<T>(mut out: String, value: T) -> Result<(), JsonEncodeError> {
     Ok(())
 }
 
-fn encode_list<T>(mut out: String, values: [T]) -> Result<(), JsonEncodeError> {
+fn encode_list<T>(mut out: String, values: [T], depth: usize) -> Result<(), JsonEncodeError> {
+    if depth > MAX_JSON_DEPTH { return Err(.DepthLimit) }
     out.push_str("[")
     for i in 0usize..values.len() {
         if i != 0usize { out.push_str(",") }
-        encode_element(mut out, values[i])?
+        encode_element(mut out, values[i], depth)?
     }
     out.push_str("]")
     Ok(())
@@ -314,13 +371,32 @@ fn encode_optional_text(mut out: String, value: Option<view String>) {
     else { out.push_str("null") }
 }
 
-fn encode_optional<T>(mut out: String, value: Option<T>) -> Result<(), JsonEncodeError> {
-    if let Some(item) = value { encode_element(mut out, item)? }
+fn encode_optional<T>(mut out: String, value: Option<T>, depth: usize) -> Result<(), JsonEncodeError> {
+    if let Some(item) = value { encode_element(mut out, item, depth)? }
     else { out.push_str("null") }
     Ok(())
 }
 
-fn encode_object<T>(mut out: String, val: T) -> Result<(), JsonEncodeError> {
+fn encode_optional_view<T>(mut out: String, value: Option<view T>, depth: usize) -> Result<(), JsonEncodeError> {
+    if depth > MAX_JSON_DEPTH { return Err(.DepthLimit) }
+    if let Some(item) = value {
+        comptime for f in JsonCell<T>.fields {
+            if f.is_vector || f.ty == "String" || f.is_struct || f.is_enum {
+                let cell: JsonBorrow<T> = JsonBorrow { value: item }
+                comptime for ref_field in JsonBorrow<T>.fields {
+                    if f.is_vector { encode_vector(mut out, cell.(ref_field), depth + 1usize)? }
+                    else if f.ty == "String" { encode_text(mut out, cell.(ref_field)) }
+                    else if f.is_struct { encode_object(mut out, cell.(ref_field), depth + 1usize)? }
+                    else { encode_variant(mut out, cell.(ref_field), depth + 1usize)? }
+                }
+            } else { return Err(.UnsupportedField) }
+        }
+    } else { out.push_str("null") }
+    Ok(())
+}
+
+fn encode_object<T>(mut out: String, val: T, depth: usize) -> Result<(), JsonEncodeError> {
+    if depth > MAX_JSON_DEPTH { return Err(.DepthLimit) }
     out.push_str("{")
     let mut first = true
     comptime for f in T.fields {
@@ -332,25 +408,25 @@ fn encode_object<T>(mut out: String, val: T) -> Result<(), JsonEncodeError> {
             push_json_escaped(mut out, val.(f).as_str())
         } else if f.is_vector || f.is_array {
             if f.element_ty == "String" { encode_strings(mut out, val.(f)) }
-            else { encode_list(mut out, val.(f))? }
+            else { encode_list(mut out, val.(f), depth + 1usize)? }
         } else if f.is_option {
             if f.element_ty == "String" { encode_optional_text(mut out, val.(f).as_view()) }
-            else if f.is_copy { encode_optional(mut out, val.(f))? }
-            else { return Err(.UnsupportedField) }
+            else if f.is_copy { encode_optional(mut out, val.(f), depth + 1usize)? }
+            else { encode_optional_view(mut out, val.(f).as_view(), depth + 1usize)? }
         } else {
-            encode_element(mut out, val.(f))?
+            encode_element(mut out, val.(f), depth + 1usize)?
         }
     }
     out.push_str("}")
     Ok(())
 }
 
-/// Encode nested records, unit variants by name, arrays, vectors and options.
+/// Encode nested records, unit/tuple/struct variants, arrays, vectors and options.
 /// Primitives include booleans, integers, finite floats and owned strings.
 /// A failure discards the partial output, including any preceding valid members.
 pub fn try_json_encode_struct<T>(val: T) -> Result<String, JsonEncodeError> {
     let mut out = String.new()
-    encode_object(mut out, val)?
+    encode_object(mut out, val, 1usize)?
     Ok(out)
 }
 
@@ -628,6 +704,7 @@ pub enum JsonDecodeKind {
     UnknownVariant,
     ArrayLength,
     DepthLimit,
+    SizeLimit,
     UnsupportedField,
 }
 
@@ -650,15 +727,208 @@ fn field_path(mut error: JsonDecodeError, parent: str, key: str) {
     error.path.push_str(key)
 }
 
-fn decode_variant<T>(src: str, mut out: T, apply: bool) -> Result<(), FmtError> {
-    let name = unescape_json_str(src)?
+fn decode_variant<T>(src: str, mut out: T, apply: bool, mut error: JsonDecodeError, depth: usize) -> Result<(), FmtError> {
+    if depth > MAX_JSON_DEPTH {
+        error.kind = .DepthLimit
+        return Err(FmtError.BufferTooSmall)
+    }
+    if src.len() > 0usize && src[0usize] == 34u8 {
+        let name = unescape_json_str(src)?
+        comptime for v in T.variants {
+            if name == v.name {
+                let Some(unit) = v.make_unit() else {
+                    error.kind = .UnknownVariant
+                    return Err(FmtError.BufferTooSmall)
+                }
+                if apply { out = unit }
+                return Ok(())
+            }
+        }
+        error.kind = .UnknownVariant
+        return Err(FmtError.BufferTooSmall)
+    }
+    let n = src.len()
+    if n < 2usize || src[0usize] != 123u8 || src[n - 1usize] != 125u8 {
+        error.kind = .UnknownVariant
+        return Err(FmtError.BufferTooSmall)
+    }
+    let inner = trim_json(src[1usize..(n - 1usize)])
+    let Some((raw_vkey, raw_vval)) = split_member(inner, 58u8) else {
+        error.kind = .Syntax
+        return Err(FmtError.BufferTooSmall)
+    }
+    if let Some(_) = split_member(inner, 44u8) {
+        error.kind = .Syntax
+        return Err(FmtError.BufferTooSmall)
+    }
+    let vname = unescape_json_str(trim_json(raw_vkey))?
+    let payload = trim_json(raw_vval)
     comptime for v in T.variants {
-        if name == v.name {
-            let Some(unit) = v.make_unit() else { return Err(FmtError.BufferTooSmall) }
-            if apply { out = unit }
+        if vname == v.name {
+            if v.field_count == 0usize {
+                error.kind = .UnknownVariant
+                return Err(FmtError.BufferTooSmall)
+            }
+            let Some(mut tmp) = v.make_default() else {
+                error.kind = .UnsupportedField
+                return Err(FmtError.BufferTooSmall)
+            }
+            if v.is_struct {
+                let pn = payload.len()
+                error.kind = .ExpectedObject
+                if pn < 2usize || payload[0usize] != 123u8 || payload[pn - 1usize] != 125u8 {
+                    return Err(FmtError.BufferTooSmall)
+                }
+                let mut rest = trim_json(payload[1usize..(pn - 1usize)])
+                let mut seen: Vec<bool> = Vec.new()
+                comptime for _p in v.fields { seen.push(false) }
+                while rest.len() > 0usize {
+                    error.kind = .Syntax
+                    let mut entry = rest
+                    let mut advance = rest.len()
+                    if let Some((head, tail)) = split_member(rest, 44u8) {
+                        entry = head
+                        advance = head.len() + 1usize
+                        if trim_json(tail).len() == 0usize {
+                            error.kind = .Syntax
+                            return Err(FmtError.BufferTooSmall)
+                        }
+                    }
+                    let Some((rk, rv)) = split_member(entry, 58u8) else { return Err(FmtError.BufferTooSmall) }
+                    let key = unescape_json_str(trim_json(rk))?
+                    let val = trim_json(rv)
+                    let mut found = false
+                    comptime for p in v.fields {
+                        if key == p.name {
+                            if seen[p.index] {
+                                error.kind = .DuplicateField
+                                return Err(FmtError.BufferTooSmall)
+                            }
+                            error.kind = .InvalidValue
+                            seen[p.index] = true
+                            found = true
+                            if p.ty == "bool" {
+                                if val != "false" && val != "true" { return Err(FmtError.BufferTooSmall) }
+                                tmp.(p) = val == "true"
+                            } else if p.ty == "f64" {
+                                tmp.(p) = parse_json_float(val, false)?
+                            } else if p.ty == "f32" {
+                                let x = parse_json_float(val, true)?
+                                tmp.(p) = x.to_f32()
+                            } else if p.ty == "String" {
+                                error.kind = .InvalidString
+                                tmp.(p) = unescape_json_str(val)?
+                            } else if p.is_vector {
+                                decode_list(val, mut tmp.(p), true, mut error, depth + 1usize)?
+                            } else if p.is_array {
+                                decode_array(val, mut tmp.(p), true, mut error, depth + 1usize)?
+                            } else if p.is_option {
+                                decode_optional(val, mut tmp.(p), true, mut error, depth + 1usize)?
+                            } else if p.is_enum {
+                                error.kind = .UnknownVariant
+                                decode_variant(val, mut tmp.(p), true, mut error, depth + 1usize)?
+                            } else if p.is_struct {
+                                decode_object(val, mut tmp.(p), true, mut error, "", depth + 1usize)?
+                            } else if p.ty == "i8" || p.ty == "u8" || p.ty == "i16" || p.ty == "u16" ||
+                                      p.ty == "i32" || p.ty == "u32" || p.ty == "i64" || p.ty == "u64" ||
+                                      p.ty == "isize" || p.ty == "usize" {
+                                if !json_integer(val) { return Err(FmtError.BufferTooSmall) }
+                                error.kind = .NumericRange
+                                decode_integer(val, mut tmp.(p), true)?
+                            } else {
+                                error.kind = .UnsupportedField
+                                return Err(FmtError.BufferTooSmall)
+                            }
+                        }
+                    }
+                    if !found {
+                        error.kind = .UnknownField
+                        return Err(FmtError.BufferTooSmall)
+                    }
+                    rest = trim_json(rest[advance..rest.len()])
+                }
+                comptime for p in v.fields {
+                    if !seen[p.index] {
+                        error.kind = .MissingField
+                        return Err(FmtError.BufferTooSmall)
+                    }
+                }
+            } else {
+                let pn = payload.len()
+                error.kind = .ExpectedArray
+                if pn < 2usize || payload[0usize] != 91u8 || payload[pn - 1usize] != 93u8 {
+                    return Err(FmtError.BufferTooSmall)
+                }
+                let mut rest = trim_json(payload[1usize..(pn - 1usize)])
+                let mut idx = 0usize
+                while rest.len() > 0usize {
+                    let mut entry = rest
+                    let mut advance = rest.len()
+                    if let Some((head, tail)) = split_member(rest, 44u8) {
+                        entry = head
+                        advance = head.len() + 1usize
+                        if trim_json(tail).len() == 0usize {
+                            error.kind = .Syntax
+                            return Err(FmtError.BufferTooSmall)
+                        }
+                    }
+                    let val = trim_json(entry)
+                    let mut matched = false
+                    comptime for p in v.fields {
+                        if idx == p.index {
+                            matched = true
+                            error.kind = .InvalidValue
+                            if p.ty == "bool" {
+                                if val != "false" && val != "true" { return Err(FmtError.BufferTooSmall) }
+                                tmp.(p) = val == "true"
+                            } else if p.ty == "f64" {
+                                tmp.(p) = parse_json_float(val, false)?
+                            } else if p.ty == "f32" {
+                                let x = parse_json_float(val, true)?
+                                tmp.(p) = x.to_f32()
+                            } else if p.ty == "String" {
+                                error.kind = .InvalidString
+                                tmp.(p) = unescape_json_str(val)?
+                            } else if p.is_vector {
+                                decode_list(val, mut tmp.(p), true, mut error, depth + 1usize)?
+                            } else if p.is_array {
+                                decode_array(val, mut tmp.(p), true, mut error, depth + 1usize)?
+                            } else if p.is_option {
+                                decode_optional(val, mut tmp.(p), true, mut error, depth + 1usize)?
+                            } else if p.is_enum {
+                                error.kind = .UnknownVariant
+                                decode_variant(val, mut tmp.(p), true, mut error, depth + 1usize)?
+                            } else if p.is_struct {
+                                decode_object(val, mut tmp.(p), true, mut error, "", depth + 1usize)?
+                            } else if p.ty == "i8" || p.ty == "u8" || p.ty == "i16" || p.ty == "u16" ||
+                                      p.ty == "i32" || p.ty == "u32" || p.ty == "i64" || p.ty == "u64" ||
+                                      p.ty == "isize" || p.ty == "usize" {
+                                if !json_integer(val) { return Err(FmtError.BufferTooSmall) }
+                                error.kind = .NumericRange
+                                decode_integer(val, mut tmp.(p), true)?
+                            } else {
+                                error.kind = .UnsupportedField
+                                return Err(FmtError.BufferTooSmall)
+                            }
+                        }
+                    }
+                    if !matched {
+                        error.kind = .ArrayLength
+                        return Err(FmtError.BufferTooSmall)
+                    }
+                    idx += 1usize
+                    rest = trim_json(rest[advance..rest.len()])
+                }
+                if idx != v.field_count {
+                    error.kind = .ArrayLength
+                    return Err(FmtError.BufferTooSmall)
+                }
+            }
+            if apply { out = tmp }
             return Ok(())
         }
     }
+    error.kind = .UnknownVariant
     Err(FmtError.BufferTooSmall)
 }
 
@@ -700,11 +970,10 @@ fn decode_element<T>(src: str, mut slot: JsonSlot<T>, mut error: JsonDecodeError
             }
             return Ok(())
         } else if item.is_enum {
-            let name = unescape_json_str(src)?
             comptime for variant in T.variants {
-                if name == variant.name {
-                    let Some(unit) = variant.make_unit() else { return Err(FmtError.BufferTooSmall) }
-                    slot.value = Some(unit)
+                if let Some(mut seed) = variant.make_default() {
+                    decode_variant(src, mut seed, true, mut error, depth + 1usize)?
+                    slot.value = Some(seed)
                     return Ok(())
                 }
             }
@@ -882,10 +1151,10 @@ fn decode_object<T>(src: str, mut out: T, apply: bool, mut error: JsonDecodeErro
                 } else if f.is_array {
                     decode_array(val, mut out.(f), apply, mut error, depth + 1usize)?
                 } else if f.is_option {
-                    decode_optional(val, mut out.(f), apply, mut error, depth)?
+                    decode_optional(val, mut out.(f), apply, mut error, depth + 1usize)?
                 } else if f.is_enum {
                     error.kind = .UnknownVariant
-                    decode_variant(val, mut out.(f), apply)?
+                    decode_variant(val, mut out.(f), apply, mut error, depth + 1usize)?
                 } else if f.is_struct {
                     let path = error.path.as_str().to_string()
                     decode_object(val, mut out.(f), apply, mut error, path.as_str(), depth + 1usize)?
@@ -920,7 +1189,38 @@ fn decode_object<T>(src: str, mut out: T, apply: bool, mut error: JsonDecodeErro
     Ok(())
 }
 
+fn check_json_limits(src: str, mut error: JsonDecodeError) -> Result<(), FmtError> {
+    if src.len() > MAX_JSON_BYTES {
+        error.kind = .SizeLimit
+        return Err(FmtError.BufferTooSmall)
+    }
+    let mut depth = 0usize
+    let mut in_str = false
+    let mut escaped = false
+    for i in 0usize..src.len() {
+        let b = src[i]
+        if in_str {
+            if escaped { escaped = false }
+            else if b == 92u8 { escaped = true }
+            else if b == 34u8 { in_str = false }
+        } else if b == 34u8 {
+            in_str = true
+        } else if b == 123u8 || b == 91u8 {
+            depth += 1usize
+            if depth > MAX_JSON_DEPTH {
+                error.kind = .DepthLimit
+                error.byte_offset = i
+                return Err(FmtError.BufferTooSmall)
+            }
+        } else if b == 125u8 || b == 93u8 {
+            if depth > 0usize { depth -= 1usize }
+        }
+    }
+    Ok(())
+}
+
 fn decode_passes<T>(src: str, mut out: T, mut error: JsonDecodeError, root: str) -> Result<(), FmtError> {
+    check_json_limits(src, mut error)?
     let obj = trim_json(src)
     error.byte_offset = skip_ws(src)
     decode_object(obj, mut out, false, mut error, root, 1usize)?
@@ -931,8 +1231,9 @@ fn decode_passes<T>(src: str, mut out: T, mut error: JsonDecodeError, root: str)
 /// Construct a fresh record in one pass. The caller receives it only after
 /// the entire input has been checked. No partially decoded value escapes.
 pub fn try_json_decode<T: JsonRecord>(src: str) -> Result<T, JsonDecodeError> {
-    let mut value = T.new_record()
     let mut error = JsonDecodeError { kind: .Syntax, path: String.from("$"), byte_offset: skip_ws(src) }
+    if let Err(_) = check_json_limits(src, mut error) { return Err(error) }
+    let mut value = T.new_record()
     if let Err(_) = decode_object(trim_json(src), mut value, true, mut error, "$", 1usize) {
         return Err(error)
     }

@@ -1,0 +1,3 @@
+pub fn bad_fs(path: str) -> Result<FsMeta, IoError> {
+    Fs.stat(path)
+}

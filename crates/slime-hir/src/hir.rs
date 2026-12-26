@@ -168,6 +168,36 @@ pub enum BuiltinSym {
     Stored,
     /// `Chan<T>` bounded MPMC channel handle.
     Chan,
+    /// `RecvState<T>` (`Item(T) | Empty | Closed`).
+    RecvState,
+    /// `SendOwnedResult<T>` (`Ok | Full(T) | Closed(T)`).
+    SendOwnedResult,
+    /// `RecvWaitResult<T>` (`Item(T) | Closed | TimedOut | Cancelled`).
+    RecvWaitResult,
+    /// `SendWaitResult<T>` (`Ok | Closed(T) | TimedOut(T) | Cancelled(T)`).
+    SendWaitResult,
+    /// `IoError` (`@copy` filesystem/network error enum).
+    IoError,
+    /// `DbError` (`@copy` database error enum).
+    DbError,
+    /// `FsMeta` (`@copy` filesystem metadata token struct).
+    FsMeta,
+    /// `SockAddr` (`@copy` IPv4 socket address struct).
+    SockAddr,
+    /// `@linear` owned file handle.
+    File,
+    /// `@linear` owned TCP listener handle.
+    TcpListener,
+    /// `@linear` owned TCP stream handle.
+    TcpStream,
+    /// `@linear` owned database connection handle (`!Send`).
+    DbConn,
+    /// `@linear` owned prepared statement handle (`!Send`).
+    DbStmt,
+    /// `@linear` owned database transaction handle (`!Send`).
+    DbTx,
+    /// `@linear` owned query result rows handle (`!Send`).
+    DbRows,
     /// `Lock<T>` fair FIFO ticket lock handle.
     Lock,
     /// `AtomicU64` sequentially-consistent atomic counter.
@@ -238,6 +268,8 @@ pub enum BuiltinSym {
     CapEnv,
     /// `Args`
     CapArgs,
+    /// `Db`
+    CapDb,
 
     // Built-in math & simulation prelude functions
     /// `min(a, b)`
@@ -382,6 +414,21 @@ impl BuiltinSym {
             "MutPtr" => Self::MutPtr,
             "Secret" => Self::Secret,
             "Chan" => Self::Chan,
+            "RecvState" => Self::RecvState,
+            "SendOwnedResult" => Self::SendOwnedResult,
+            "RecvWaitResult" => Self::RecvWaitResult,
+            "SendWaitResult" => Self::SendWaitResult,
+            "IoError" => Self::IoError,
+            "DbError" => Self::DbError,
+            "FsMeta" => Self::FsMeta,
+            "SockAddr" => Self::SockAddr,
+            "File" => Self::File,
+            "TcpListener" => Self::TcpListener,
+            "TcpStream" => Self::TcpStream,
+            "DbConn" => Self::DbConn,
+            "DbStmt" => Self::DbStmt,
+            "DbTx" => Self::DbTx,
+            "DbRows" => Self::DbRows,
             "Lock" => Self::Lock,
             "AtomicU64" => Self::AtomicU64,
             "AtomicBool" => Self::AtomicBool,
@@ -416,6 +463,7 @@ impl BuiltinSym {
             "Random" => Self::CapRandom,
             "Env" => Self::CapEnv,
             "Args" => Self::CapArgs,
+            "Db" => Self::CapDb,
             "min" => Self::FnMin,
             "max" => Self::FnMax,
             "clamp" => Self::FnClamp,
@@ -470,6 +518,7 @@ impl BuiltinSym {
             Self::CapRandom => Some("Random"),
             Self::CapEnv => Some("Env"),
             Self::CapArgs => Some("Args"),
+            Self::CapDb => Some("Db"),
             _ => None,
         }
     }

@@ -2572,6 +2572,19 @@ impl<'a> LowerCtx<'a> {
         if segments.len() == 2 && segments[0] == "FmtError" && segments[1] == "BufferTooSmall" {
             return Resolution::Builtin(BuiltinSym::FmtError);
         }
+        if segments.len() == 2 {
+            if let Some(b) = match segments[0].as_str() {
+                "RecvState" => Some(BuiltinSym::RecvState),
+                "SendOwnedResult" => Some(BuiltinSym::SendOwnedResult),
+                "RecvWaitResult" => Some(BuiltinSym::RecvWaitResult),
+                "SendWaitResult" => Some(BuiltinSym::SendWaitResult),
+                "IoError" => Some(BuiltinSym::IoError),
+                "DbError" => Some(BuiltinSym::DbError),
+                _ => None,
+            } {
+                return Resolution::Builtin(b);
+            }
+        }
         if segments.len() == 1 {
             if first == "Self" {
                 return Resolution::SelfType(self.self_type_stack.last().copied().flatten());
@@ -2609,6 +2622,19 @@ impl<'a> LowerCtx<'a> {
         }
         if segments.len() == 2 && segments[0] == "FmtError" && segments[1] == "BufferTooSmall" {
             return Resolution::Builtin(BuiltinSym::FmtError);
+        }
+        if segments.len() == 2 {
+            if let Some(b) = match segments[0].as_str() {
+                "RecvState" => Some(BuiltinSym::RecvState),
+                "SendOwnedResult" => Some(BuiltinSym::SendOwnedResult),
+                "RecvWaitResult" => Some(BuiltinSym::RecvWaitResult),
+                "SendWaitResult" => Some(BuiltinSym::SendWaitResult),
+                "IoError" => Some(BuiltinSym::IoError),
+                "DbError" => Some(BuiltinSym::DbError),
+                _ => None,
+            } {
+                return Resolution::Builtin(b);
+            }
         }
         if segments.len() == 1 {
             if let Some((depth, res)) = self.lexical(first) {
@@ -3226,7 +3252,33 @@ impl<'a> LowerCtx<'a> {
                 kind,
                 body,
             } => {
-                let target_hir = self.lower_type(target);
+                let target_hir = if *kind == slime_syntax::ast::ReflectKind::Fields {
+                    if let TypeKind::Path(path) = &target.kind {
+                        if path.segments.len() == 1 && path.segments[0].generics.is_empty() {
+                            let name = &path.segments[0].ident.name;
+                            if let Some((_, Resolution::Local(lid))) = self.lexical(name) {
+                                HirType {
+                                    id: self.alloc_hir_id(),
+                                    kind: HirTypeKind::Named {
+                                        name: name.clone(),
+                                        res: Resolution::Local(lid),
+                                        args: Vec::new(),
+                                    },
+                                    attrs: ValidatedAttrs::default(),
+                                    span: target.span,
+                                }
+                            } else {
+                                self.lower_type(target)
+                            }
+                        } else {
+                            self.lower_type(target)
+                        }
+                    } else {
+                        self.lower_type(target)
+                    }
+                } else {
+                    self.lower_type(target)
+                };
                 self.push_scope();
                 let binder_lid = self.alloc_local(
                     binder.name.clone(),

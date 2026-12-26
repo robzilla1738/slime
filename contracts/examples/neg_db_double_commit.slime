@@ -1,0 +1,8 @@
+pub fn double_commit(path: str, dl: u64) -> Result<(), DbError> uses { Db } {
+    let mut conn = Db.open(path, dl)?
+    let tx = conn.begin_tx(dl)?
+    let _ = tx.commit()
+    let _ = tx.commit()
+    conn.close()?
+    Ok(())
+}

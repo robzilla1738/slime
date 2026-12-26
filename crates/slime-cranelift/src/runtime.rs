@@ -87,6 +87,8 @@ pub struct JitHostState {
     pub(crate) sync: Arc<JitSyncState>,
     /// First failed sibling of this particular synchronous task scope.
     pub(crate) scope_failure: Option<Arc<std::sync::atomic::AtomicI32>>,
+    /// Explicit fiber handle for this task (avoids TLS reads across migrating fibers).
+    pub(crate) fiber: Option<crate::trampoline::fiber::FiberHandle>,
     /// Scoped active capability provider installed during host calls.
     pub caps_slot: ScopedCapsSlot,
     /// Optional shadow memory and active-epoch verifier (`--jit-verify`).
@@ -142,6 +144,7 @@ impl JitHostState {
             boundary_tainted: false,
             sync: Arc::new(JitSyncState::new()),
             scope_failure: None,
+            fiber: None,
             caps_slot: ScopedCapsSlot::default(),
             shadow: ShadowVerifier::new(verify_memory),
             alloc_count: 0,
@@ -784,9 +787,14 @@ impl JitHostState {
             ("slime_rt_atomic_bool_swap", conc::rt_atomic_bool_swap as *const u8),
             ("slime_rt_atomic_bool_drop", conc::rt_atomic_bool_drop as *const u8),
             ("slime_rt_chan_new", conc::rt_chan_new as *const u8),
+            ("slime_rt_chan_new_rendezvous", conc::rt_chan_new_rendezvous as *const u8),
             ("slime_rt_chan_send", conc::rt_chan_send as *const u8),
+            ("slime_rt_chan_try_send_owned", conc::rt_chan_try_send_owned as *const u8),
             ("slime_rt_chan_recv", conc::rt_chan_recv as *const u8),
             ("slime_rt_chan_try_recv", conc::rt_chan_try_recv as *const u8),
+            ("slime_rt_chan_recv_state", conc::rt_chan_recv_state as *const u8),
+            ("slime_rt_chan_recv_wait", conc::rt_chan_recv_wait as *const u8),
+            ("slime_rt_chan_send_wait", conc::rt_chan_send_wait as *const u8),
             ("slime_rt_chan_close", conc::rt_chan_close as *const u8),
             ("slime_rt_chan_drop", conc::rt_chan_drop as *const u8),
             ("slime_rt_lock_new", conc::rt_lock_new as *const u8),

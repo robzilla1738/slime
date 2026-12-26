@@ -581,12 +581,22 @@ pub enum MirIntrinsic {
     AtomicBoolDrop,
     /// T12b: Allocate a bounded MPMC channel (`(capacity: u64) -> u64`).
     ChanNew { elem_ty: Type },
+    /// v0.0.7: Allocate a zero-capacity rendezvous channel (`() -> u64`).
+    ChanNewRendezvous { elem_ty: Type },
     /// T12b: Send item into bounded channel (`(chan: u64, item: T) -> bool`).
     ChanSend { elem_ty: Type },
+    /// v0.0.7: Non-blocking owned send (`(chan: u64, item: T) -> i32`: 1=ok, 0=full, -1=closed).
+    ChanTrySendOwned { elem_ty: Type },
     /// T12b: Receive item from channel (`(chan: u64, out: &mut T) -> bool`).
     ChanRecv { elem_ty: Type },
     /// T12b: Non-blocking receive (`(chan: u64, out: &mut T) -> i32`: 1=ok, 0=empty, -1=closed).
     ChanTryRecv { elem_ty: Type },
+    /// v0.0.7: Atomic receive state (`(chan: u64, out: &mut T) -> i32`: 1=item, 0=empty, -1=closed).
+    ChanRecvState { elem_ty: Type },
+    /// v0.0.7: Deadline receive (`(chan: u64, deadline_ns: u64, out: &mut T) -> i32`: 1=item, -1=closed, -2=timeout, -3=cancelled).
+    ChanRecvWait { elem_ty: Type },
+    /// v0.0.7: Deadline owned send (`(chan: u64, item: T, deadline_ns: u64) -> i32`: 1=ok, -1=closed, -2=timeout, -3=cancelled).
+    ChanSendWait { elem_ty: Type },
     /// T12b: Close channel (`(chan: u64) -> ()`).
     ChanClose,
     /// T12b: Destroy channel (`(chan: u64) -> ()`).

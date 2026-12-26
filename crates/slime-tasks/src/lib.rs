@@ -18,4 +18,7 @@ pub use frame::{
 };
 pub use par_for::{par_for, par_for_reduce};
 pub use scheduler::{ScheduleMode, TaskCtx, TaskPool, TaskScope};
-pub use sync::{Chan, DeadlockEdge, DeadlockReport, Lock, SyncId, WaitGraph};
+pub use sync::{
+    monotonic_now_ns, Chan, ChanStats, DeadlockEdge, DeadlockReport, Lock, RecvState,
+    RecvWaitState, SendOwnedResult, SendWaitOutcome, SendWaitState, SyncId, TimerHooks, WaitGraph,
+};

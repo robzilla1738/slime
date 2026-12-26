@@ -1,0 +1,9 @@
+pub fn fixed_step() -> f32 {
+    with { Clock.Fixed(0.25f32) } {
+        Clock.delta_secs()
+    }
+}
+
+pub fn main() {
+    assert fixed_step() == 0.25f32
+}

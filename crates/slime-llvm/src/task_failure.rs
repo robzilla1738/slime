@@ -79,18 +79,29 @@ impl Workers {
                             }
                         }
                     }
+                    if let Some(MirIntrinsic::LockWith { callback, .. }) = f.intrinsic {
+                        visit(Node::Function(callback));
+                    }
+                    if let Some(MirIntrinsic::ParForReduce { map_leaf, merge, .. }) = f.intrinsic {
+                        visit(Node::Function(map_leaf));
+                        visit(Node::Function(merge));
+                    }
+                    let mut func_may_trap = false;
                     for block in &f.blocks {
                         if let Some(child) = callee(module, f, &block.terminator) {
                             visit(child);
                         } else if matches!(
                             block.terminator,
-                            Terminator::Trap {
-                                code: TrapCode::Panic,
-                                ..
-                            }
+                            Terminator::Trap { .. } | Terminator::Unreachable { .. }
                         ) {
-                            traps.push(node);
+                            func_may_trap = true;
                         }
+                        if !func_may_trap && block.stmts.iter().any(stmt_may_trap) {
+                            func_may_trap = true;
+                        }
+                    }
+                    if func_may_trap {
+                        traps.push(node);
                     }
                 }
                 Node::Indirect(sig) => {
@@ -186,18 +197,18 @@ impl Workers {
 
     pub(super) fn invoke(&self, out: &mut String, f: &Function, arg: &str) {
         if self.contains(f.id) {
-            let _ = writeln!(out, "  %failed = alloca i1");
-            let _ = writeln!(out, "  store i1 false, ptr %failed");
+            let _ = writeln!(out, "  %failed = alloca i32");
+            let _ = writeln!(out, "  store i32 0, ptr %failed");
             let _ = writeln!(
                 out,
                 "  %value = call i32 @__slime.worker.{}(i64 {arg}, ptr %failed)",
                 f.id.0
             );
-            let _ = writeln!(out, "  %error = load i1, ptr %failed");
+            let _ = writeln!(out, "  %err_code = load i32, ptr %failed");
+            let _ = writeln!(out, "  %error = icmp ne i32 %err_code, 0");
             let _ = writeln!(
                 out,
-                "  %rc = select i1 %error, i32 {}, i32 %value",
-                TrapCode::Panic as u32
+                "  %rc = select i1 %error, i32 %err_code, i32 %value"
             );
         } else {
             let _ = writeln!(out, "  %rc = call i32 @{}(i64 {arg})", f.name);
@@ -220,8 +231,17 @@ impl Workers {
 pub(super) struct Cleanup(BTreeMap<BlockId, Vec<LocalId>>);
 
 impl FnEmitter<'_> {
-    pub(super) fn worker_failure(&mut self) {
-        let _ = writeln!(self.out, "  store i1 true, ptr %worker_failed");
+    pub(super) fn worker_failure(&mut self, code: TrapCode) {
+        let _ = writeln!(self.out, "  store i32 {}, ptr %worker_failed", code as u32);
+        self.worker_return_zero();
+    }
+
+    pub(super) fn worker_failure_value(&mut self, code_i32: &str) {
+        let _ = writeln!(self.out, "  store i32 {code_i32}, ptr %worker_failed");
+        self.worker_return_zero();
+    }
+
+    fn worker_return_zero(&mut self) {
         if let Some(depth) = &self.saved_depth {
             let _ = writeln!(self.out, "  call void @__slime_frame_restore(i32 {depth})");
         }
@@ -238,10 +258,12 @@ impl FnEmitter<'_> {
 
     pub(super) fn worker_check(&mut self, locals: &[LocalId]) -> Result<(), CodegenError> {
         let block = BlockId(self.cur_block.expect("worker call in a MIR block"));
+        let err_code = self.next_tmp();
         let failed = self.next_tmp();
         let cleanup = self.next_lbl("worker_cleanup");
         let ok = self.next_lbl("worker_continue");
-        let _ = writeln!(self.out, "  {failed} = load i1, ptr %worker_failed");
+        let _ = writeln!(self.out, "  {err_code} = load i32, ptr %worker_failed");
+        let _ = writeln!(self.out, "  {failed} = icmp ne i32 {err_code}, 0");
         let _ = writeln!(self.out, "  br i1 {failed}, label %{cleanup}, label %{ok}");
         let _ = writeln!(self.out, "{cleanup}:");
         if let Some(glue) = self.f.call_cleanup.get(&block) {
@@ -268,9 +290,32 @@ impl FnEmitter<'_> {
                 self.emit_table_drops(&ptr, ty);
             }
         }
-        self.worker_failure();
+        // Preserve the original trap code already stored in %worker_failed by the callee.
+        self.worker_return_zero();
         let _ = writeln!(self.out, "{ok}:");
         Ok(())
+    }
+}
+
+fn stmt_may_trap(stmt: &Statement) -> bool {
+    match stmt {
+        Statement::Nop { .. } => false,
+        Statement::Assign { place, rvalue, .. } => {
+            place
+                .projections
+                .iter()
+                .any(|p| matches!(p, Projection::Index(_) | Projection::Deref))
+                || !matches!(
+                    rvalue,
+                    Rvalue::Use(Operand::Const(_))
+                        | Rvalue::Borrow { .. }
+                        | Rvalue::Aggregate { .. }
+                        | Rvalue::Len(_)
+                        | Rvalue::TableLen { .. }
+                        | Rvalue::ColumnsViewLen { .. }
+                )
+        }
+        _ => true,
     }
 }
 

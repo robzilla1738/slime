@@ -1,13 +1,23 @@
-//! Bounded MPMC `Chan<T>`, fair ticket `Lock<T>`, and wait-for-graph deadlock detector.
+//! Bounded and rendezvous (zero-capacity) MPMC `Chan<T>`, fair ticket `Lock<T>`,
+//! and wait-for-graph deadlock detector.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use crate::frame::{EventHook, RuntimeEvent, TaskError, TaskId};
 
 static NEXT_SYNC_ID: AtomicU64 = AtomicU64::new(1);
+static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+/// Process-local monotonic clock in nanoseconds (`monotonic_abs_ns`), distinct from wall time.
+pub fn monotonic_now_ns() -> u64 {
+    let epoch = MONO_EPOCH.get_or_init(Instant::now);
+    let nanos = epoch.elapsed().as_nanos();
+    u64::try_from(nanos).unwrap_or(u64::MAX)
+}
 
 /// Unique identifier for a synchronization primitive (`Chan` or `Lock`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -20,29 +30,121 @@ impl SyncId {
     }
 }
 
+/// Result of nonblocking atomic `Chan<T>.recv_state()`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecvState<T> {
+    /// Oldest buffered (or rendezvous) item consumed by the caller.
+    Item(T),
+    /// Channel is open and currently empty.
+    Empty,
+    /// Channel is closed and all buffered items have been drained.
+    Closed,
+}
+
+/// Result of nonblocking `Chan<T>.try_send_owned(value)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SendOwnedResult<T> {
+    /// Value was accepted into the buffer or handed directly to a waiting receiver.
+    Ok,
+    /// Channel was full (or zero-capacity with no waiting receiver); ownership returned.
+    Full(T),
+    /// Channel was closed; ownership returned.
+    Closed(T),
+}
+
+/// Final outcome of a parked `Chan<T>.send_wait(value, deadline_ns)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SendWaitOutcome<T> {
+    /// Value was accepted exactly once.
+    Ok,
+    /// Channel closed before acceptance; original ownership returned.
+    Closed(T),
+    /// Monotonic deadline expired before acceptance; original ownership returned.
+    TimedOut(T),
+    /// Sender was cancelled before acceptance; original ownership returned.
+    Cancelled(T),
+}
+
+/// Cooperative poll result of `Chan<T>.poll_send_wait(...)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SendWaitState<T> {
+    /// Value was accepted immediately (queued or rendezvous handoff).
+    Ok,
+    /// Task parked without holding a worker thread; wake will deliver `SendWaitOutcome<T>`.
+    Pending,
+    /// Channel was closed; ownership returned immediately.
+    Closed(T),
+    /// Deadline had already expired; ownership returned immediately.
+    TimedOut(T),
+    /// Task was already cancelled; ownership returned immediately.
+    Cancelled(T),
+}
+
+/// Cooperative poll result of `Chan<T>.poll_recv_wait(...)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecvWaitState<T> {
+    /// Value delivered to the caller.
+    Item(T),
+    /// Task parked without holding a worker thread.
+    Pending,
+    /// Channel is closed and completely drained.
+    Closed,
+    /// Monotonic deadline expired while open and empty.
+    TimedOut,
+    /// Task was cancelled before receiving a value.
+    Cancelled,
+}
+
+/// Observability counters for contention, memory, and waiter-bound verification.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub struct ChanStats {
+    pub len: usize,
+    pub cap: usize,
+    pub closed: bool,
+    pub send_waiters: usize,
+    pub recv_waiters: usize,
+    pub send_outcomes: usize,
+    pub recv_handoffs: usize,
+    pub peak_len: usize,
+    pub peak_send_waiters: usize,
+    pub peak_recv_waiters: usize,
+    pub sent_total: u64,
+    pub recv_total: u64,
+    pub rejected_full_total: u64,
+    pub rejected_closed_total: u64,
+}
+
+/// Timer registration callback invoked by `Chan` when parking with a monotonic deadline.
+pub type TimerRegisterFn = Arc<dyn Fn(u64, Arc<dyn Fn(u64) + Send + Sync>) -> u64 + Send + Sync>;
+/// Timer cancellation callback invoked when a parked waiter resolves before its deadline.
+pub type TimerCancelFn = Arc<dyn Fn(u64) + Send + Sync>;
+
+/// Optional deadline timer hooks bound to a [`crate::TaskPool`].
+#[derive(Clone)]
+#[allow(missing_docs)]
+pub struct TimerHooks {
+    pub register: TimerRegisterFn,
+    pub cancel: TimerCancelFn,
+}
+
 /// One edge in a detected wait-for deadlock cycle.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(missing_docs)]
 pub struct DeadlockEdge {
-    /// Task blocked waiting for `resource`.
     pub task_id: TaskId,
-    /// Resource identifier (`Chan` or `Lock`).
     pub resource_id: SyncId,
-    /// Human-readable resource label.
     pub resource_label: String,
-    /// Task currently holding/blocking `resource`.
     pub holder_id: TaskId,
-    /// Call-site chain recorded for `task_id`.
     pub task_call_sites: Vec<String>,
-    /// Call-site chain recorded for `holder_id`.
     pub holder_call_sites: Vec<String>,
 }
 
 /// Structured report describing a wait-for cycle discovered by [`WaitGraph`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(missing_docs)]
 pub struct DeadlockReport {
-    /// Ordered edges forming the closed cycle (`edge[i].holder_id == edge[(i+1)%n].task_id`).
     pub cycle: Vec<DeadlockEdge>,
-    /// Human-readable summary containing the cycle and call-site chains.
     pub summary: String,
 }
 
@@ -51,13 +153,9 @@ pub type WaiterCleanupFn = Arc<dyn Fn(TaskId) + Send + Sync>;
 
 #[derive(Default)]
 struct WaitGraphState {
-    /// `waiter -> (resource_id, resource_label)`
     waiting: BTreeMap<TaskId, (SyncId, String)>,
-    /// `resource_id -> set of holding/blocking task ids`
     holders: BTreeMap<SyncId, BTreeSet<TaskId>>,
-    /// `task_id -> call-site chain`
     sites: BTreeMap<TaskId, Vec<String>>,
-    /// `task_id -> cleanup hooks` removing cancelled/finished tasks from sync wait queues.
     cleanups: BTreeMap<TaskId, Vec<(SyncId, WaiterCleanupFn)>>,
 }
 
@@ -67,27 +165,24 @@ pub struct WaitGraph {
     inner: Arc<Mutex<WaitGraphState>>,
 }
 
+#[allow(missing_docs)]
 impl WaitGraph {
-    /// Create an empty wait-for graph.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Record call-site labels for `task_id` (used when formatting deadlock reports).
     pub fn set_call_sites(&self, task_id: TaskId, sites: Vec<String>) {
         if let Ok(mut g) = self.inner.lock() {
             g.sites.insert(task_id, sites);
         }
     }
 
-    /// Record that `task_id` holds (or is the designated peer blocking) `resource_id`.
     pub fn add_holder(&self, resource_id: SyncId, task_id: TaskId) {
         if let Ok(mut g) = self.inner.lock() {
             g.holders.entry(resource_id).or_default().insert(task_id);
         }
     }
 
-    /// Clear `task_id` as a holder of `resource_id`.
     pub fn remove_holder(&self, resource_id: SyncId, task_id: TaskId) {
         if let Ok(mut g) = self.inner.lock() {
             if let Some(set) = g.holders.get_mut(&resource_id) {
@@ -99,14 +194,12 @@ impl WaitGraph {
         }
     }
 
-    /// Record that `task_id` is parked waiting on `resource_id`, with optional cleanup hook.
     pub fn set_waiting(&self, task_id: TaskId, resource_id: SyncId, label: &str) {
         if let Ok(mut g) = self.inner.lock() {
             g.waiting.insert(task_id, (resource_id, label.to_string()));
         }
     }
 
-    /// Record a wait edge and register a cleanup callback fired if `task_id` exits while waiting.
     pub fn set_waiting_with_cleanup(
         &self,
         task_id: TaskId,
@@ -123,7 +216,6 @@ impl WaitGraph {
         }
     }
 
-    /// Clear any pending wait edge for `task_id`.
     pub fn clear_waiting(&self, task_id: TaskId) {
         if let Ok(mut g) = self.inner.lock() {
             g.waiting.remove(&task_id);
@@ -131,8 +223,6 @@ impl WaitGraph {
         }
     }
 
-    /// Remove all wait and holder edges referencing a completed or cancelled `task_id`,
-    /// invoking registered waiter cleanup hooks outside the wait-graph lock.
     pub fn remove_task(&self, task_id: TaskId) {
         let cleanups = if let Ok(mut g) = self.inner.lock() {
             g.waiting.remove(&task_id);
@@ -157,10 +247,9 @@ impl WaitGraph {
         }
     }
 
-    /// Run deterministic DFS over the wait-for graph and return the first cycle found.
     pub fn detect_cycle(&self) -> Option<DeadlockReport> {
         let g = self.inner.lock().ok()?;
-        let mut color: BTreeMap<TaskId, u8> = BTreeMap::new(); // 0=unvisited, 1=stack, 2=done
+        let mut color: BTreeMap<TaskId, u8> = BTreeMap::new();
         let mut stack: Vec<(TaskId, SyncId, String, TaskId)> = Vec::new();
         let starts: Vec<TaskId> = g.waiting.keys().copied().collect();
 
@@ -242,17 +331,62 @@ fn dfs_wait_cycle(
 /// Callback invoked by `Chan` / `Lock` to re-enqueue a parked `TaskId` onto its scheduler.
 pub type WakeFn = Arc<dyn Fn(TaskId) + Send + Sync>;
 
+struct SendWaiter<T> {
+    task_id: TaskId,
+    value: T,
+    deadline_ns: Option<u64>,
+    timer_id: Option<u64>,
+}
+
+struct RecvWaiter {
+    task_id: TaskId,
+    deadline_ns: Option<u64>,
+    timer_id: Option<u64>,
+}
+
 struct ChanState<T> {
     buf: VecDeque<T>,
     cap: usize,
     closed: bool,
     seq: u64,
-    send_waiters: VecDeque<(TaskId, T)>,
-    send_results: BTreeMap<TaskId, Result<(), TaskError>>,
-    recv_waiters: VecDeque<TaskId>,
+    send_waiters: VecDeque<SendWaiter<T>>,
+    send_outcomes: BTreeMap<TaskId, SendWaitOutcome<T>>,
+    recv_waiters: VecDeque<RecvWaiter>,
+    /// Values committed directly to a waiting receiver on a rendezvous (`cap == 0`) channel.
+    /// Once placed here, the sender has already been granted `SendWaitOutcome::Ok`.
+    recv_handoff: BTreeMap<TaskId, T>,
+    recv_timed_out: BTreeSet<TaskId>,
+    peak_len: usize,
+    peak_send_waiters: usize,
+    peak_recv_waiters: usize,
+    sent_total: u64,
+    recv_total: u64,
+    rejected_full_total: u64,
+    rejected_closed_total: u64,
 }
 
-/// Bounded MPMC channel supporting cooperative pin-free parking and optional event hooks.
+impl<T> ChanState<T> {
+    fn note_len(&mut self) {
+        if self.buf.len() > self.peak_len {
+            self.peak_len = self.buf.len();
+        }
+    }
+
+    fn note_send_waiters(&mut self) {
+        if self.send_waiters.len() > self.peak_send_waiters {
+            self.peak_send_waiters = self.send_waiters.len();
+        }
+    }
+
+    fn note_recv_waiters(&mut self) {
+        if self.recv_waiters.len() > self.peak_recv_waiters {
+            self.peak_recv_waiters = self.recv_waiters.len();
+        }
+    }
+}
+
+/// Bounded or zero-capacity rendezvous MPMC channel supporting cooperative pin-free parking,
+/// monotonic deadlines, ownership preservation on every unaccepted send, and optional event hooks.
 pub struct Chan<T> {
     id: SyncId,
     label: String,
@@ -260,6 +394,7 @@ pub struct Chan<T> {
     wake: Option<WakeFn>,
     wait_graph: Option<WaitGraph>,
     hook: Option<EventHook>,
+    timers: Option<TimerHooks>,
 }
 
 impl<T: Send + 'static> Chan<T> {
@@ -269,11 +404,9 @@ impl<T: Send + 'static> Chan<T> {
         wake: Option<WakeFn>,
         wait_graph: Option<WaitGraph>,
         hook: Option<EventHook>,
-    ) -> Result<Arc<Self>, TaskError> {
-        if capacity == 0 {
-            return Err(TaskError::InvalidConfig("channel capacity must be >= 1"));
-        }
-        Ok(Arc::new(Self {
+        timers: Option<TimerHooks>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
             id: SyncId::next(),
             label: label.into(),
             state: Mutex::new(ChanState {
@@ -282,18 +415,38 @@ impl<T: Send + 'static> Chan<T> {
                 closed: false,
                 seq: 0,
                 send_waiters: VecDeque::new(),
-                send_results: BTreeMap::new(),
+                send_outcomes: BTreeMap::new(),
                 recv_waiters: VecDeque::new(),
+                recv_handoff: BTreeMap::new(),
+                recv_timed_out: BTreeSet::new(),
+                peak_len: 0,
+                peak_send_waiters: 0,
+                peak_recv_waiters: 0,
+                sent_total: 0,
+                recv_total: 0,
+                rejected_full_total: 0,
+                rejected_closed_total: 0,
             }),
             wake,
             wait_graph,
             hook,
-        }))
+            timers,
+        })
     }
 
     /// Create a bounded channel with `capacity >= 1`.
     pub fn new(capacity: usize, label: impl Into<String>) -> Result<Arc<Self>, TaskError> {
-        Self::build(capacity, label, None, None, None)
+        if capacity == 0 {
+            return Err(TaskError::InvalidConfig(
+                "channel capacity must be >= 1; use Chan::rendezvous for zero-capacity channels",
+            ));
+        }
+        Ok(Self::build(capacity, label, None, None, None, None))
+    }
+
+    /// Create a zero-capacity rendezvous channel (direct sender-to-receiver handoff).
+    pub fn rendezvous(label: impl Into<String>) -> Arc<Self> {
+        Self::build(0, label, None, None, None, None)
     }
 
     /// Create a bounded channel attached to a scheduler waker, wait graph, and optional event hook.
@@ -304,71 +457,389 @@ impl<T: Send + 'static> Chan<T> {
         wait_graph: Option<WaitGraph>,
         hook: Option<EventHook>,
     ) -> Result<Arc<Self>, TaskError> {
-        Self::build(capacity, label, Some(wake), wait_graph, hook)
+        if capacity == 0 {
+            return Err(TaskError::InvalidConfig(
+                "channel capacity must be >= 1; use Chan::rendezvous_with_runtime for zero-capacity channels",
+            ));
+        }
+        Ok(Self::build(capacity, label, Some(wake), wait_graph, hook, None))
     }
 
-    /// Return this channel's unique resource ID.
+    /// Create a bounded or zero-capacity channel wired to full scheduler timer hooks.
+    pub fn with_runtime_and_timers(
+        capacity: usize,
+        label: impl Into<String>,
+        wake: WakeFn,
+        wait_graph: Option<WaitGraph>,
+        hook: Option<EventHook>,
+        timers: TimerHooks,
+    ) -> Arc<Self> {
+        Self::build(capacity, label, Some(wake), wait_graph, hook, Some(timers))
+    }
+
+    /// Create a zero-capacity rendezvous channel wired to a scheduler.
+    pub fn rendezvous_with_runtime(
+        label: impl Into<String>,
+        wake: WakeFn,
+        wait_graph: Option<WaitGraph>,
+        hook: Option<EventHook>,
+        timers: Option<TimerHooks>,
+    ) -> Arc<Self> {
+        Self::build(0, label, Some(wake), wait_graph, hook, timers)
+    }
+
+    /// Unique resource ID for this channel.
     pub fn id(&self) -> SyncId {
         self.id
     }
 
-    /// Register a task as a logical holder/peer blocking this channel (for deadlock detection).
+    /// Configured queue capacity (`0` for rendezvous channels).
+    pub fn capacity(&self) -> usize {
+        self.lock_state().cap
+    }
+
+    /// Snapshot of queue length, waiter counts, peaks, and transfer counters.
+    pub fn stats(&self) -> ChanStats {
+        let st = self.lock_state();
+        ChanStats {
+            len: st.buf.len(),
+            cap: st.cap,
+            closed: st.closed,
+            send_waiters: st.send_waiters.len(),
+            recv_waiters: st.recv_waiters.len(),
+            send_outcomes: st.send_outcomes.len(),
+            recv_handoffs: st.recv_handoff.len(),
+            peak_len: st.peak_len,
+            peak_send_waiters: st.peak_send_waiters,
+            peak_recv_waiters: st.peak_recv_waiters,
+            sent_total: st.sent_total,
+            recv_total: st.recv_total,
+            rejected_full_total: st.rejected_full_total,
+            rejected_closed_total: st.rejected_closed_total,
+        }
+    }
+
+    /// Register a logical peer holding/blocking this channel for deadlock detection.
     pub fn register_holder(&self, task_id: TaskId) {
         if let Some(wg) = &self.wait_graph {
             wg.add_holder(self.id, task_id);
         }
     }
 
-    /// Remove a previously registered holder/peer from this channel.
+    /// Remove a previously registered peer from this channel.
     pub fn unregister_holder(&self, task_id: TaskId) {
         if let Some(wg) = &self.wait_graph {
             wg.remove_holder(self.id, task_id);
         }
     }
 
-    /// Attempt a cooperative send. If full, parks `(task_id, value)` and returns `Ok(false)`.
-    ///
-    /// Lock order is strictly `chan.state -> wait_graph.inner` so wait-graph edges never race
-    /// ahead of concurrent wake/clear calls.
-    pub fn poll_send(self: &Arc<Self>, task_id: TaskId, value: T) -> Result<bool, TaskError> {
-        let wake_recv;
-        let seq;
+    fn cancel_timer(&self, timer_id: Option<u64>) {
+        if let (Some(id), Some(timers)) = (timer_id, &self.timers) {
+            (timers.cancel)(id);
+        }
+    }
+
+    fn register_timer(self: &Arc<Self>, deadline_ns: Option<u64>) -> Option<u64> {
+        let (Some(dl), Some(timers)) = (deadline_ns, &self.timers) else {
+            return None;
+        };
+        let weak = Arc::downgrade(self);
+        let id = (timers.register)(
+            dl,
+            Arc::new(move |now_ns| {
+                if let Some(ch) = weak.upgrade() {
+                    ch.expire_waiters(now_ns);
+                }
+            }),
+        );
+        Some(id)
+    }
+
+    fn pop_next_recv_waiter(st: &mut ChanState<T>) -> Option<RecvWaiter> {
+        st.recv_waiters.pop_front()
+    }
+
+    fn register_wait_cleanup(self: &Arc<Self>, task_id: TaskId) {
+        if let Some(wg) = &self.wait_graph {
+            let weak = Arc::downgrade(self);
+            wg.set_waiting_with_cleanup(
+                task_id,
+                self.id,
+                &self.label,
+                Arc::new(move |tid| {
+                    if let Some(ch) = weak.upgrade() {
+                        ch.remove_waiter(tid);
+                    }
+                }),
+            );
+        }
+    }
+
+    /// Atomic nonblocking receive returning `Item(T)`, `Empty`, or `Closed`.
+    /// Delivers all buffered values (and parked rendezvous senders) before reporting `Closed`.
+    pub fn recv_state(self: &Arc<Self>) -> RecvState<T> {
+        let item: T;
+        let seq: u64;
+        let mut sender_event = None;
+        let mut cancel_tid = None;
+        let mut wake_recv = None;
+        let mut cancel_recv_tid = None;
+        {
+            let mut st = self.lock_state();
+            if let Some(v) = st.buf.pop_front() {
+                item = v;
+                st.seq = st.seq.saturating_add(1);
+                seq = st.seq;
+                st.recv_total = st.recv_total.saturating_add(1);
+                if let Some(sw) = st.send_waiters.pop_front() {
+                    cancel_tid = sw.timer_id;
+                    st.buf.push_back(sw.value);
+                    st.note_len();
+                    st.seq = st.seq.saturating_add(1);
+                    let sseq = st.seq;
+                    st.sent_total = st.sent_total.saturating_add(1);
+                    st.send_outcomes.insert(sw.task_id, SendWaitOutcome::Ok);
+                    sender_event = Some((sw.task_id, sseq));
+                }
+                if !st.buf.is_empty() {
+                    if let Some(rw) = Self::pop_next_recv_waiter(&mut st) {
+                        cancel_recv_tid = rw.timer_id;
+                        st.recv_timed_out.remove(&rw.task_id);
+                        wake_recv = Some(rw.task_id);
+                        if let Some(wg) = &self.wait_graph {
+                            wg.clear_waiting(rw.task_id);
+                        }
+                    }
+                }
+                if let (Some(wg), Some((sid, _))) = (&self.wait_graph, sender_event) {
+                    wg.clear_waiting(sid);
+                }
+            } else if st.cap == 0 {
+                if let Some(sw) = st.send_waiters.pop_front() {
+                    cancel_tid = sw.timer_id;
+                    item = sw.value;
+                    st.seq = st.seq.saturating_add(1);
+                    let sseq = st.seq;
+                    st.seq = st.seq.saturating_add(1);
+                    seq = st.seq;
+                    st.sent_total = st.sent_total.saturating_add(1);
+                    st.recv_total = st.recv_total.saturating_add(1);
+                    st.send_outcomes.insert(sw.task_id, SendWaitOutcome::Ok);
+                    if let Some(wg) = &self.wait_graph {
+                        wg.clear_waiting(sw.task_id);
+                    }
+                    sender_event = Some((sw.task_id, sseq));
+                } else if st.closed {
+                    return RecvState::Closed;
+                } else {
+                    return RecvState::Empty;
+                }
+            } else if st.closed {
+                return RecvState::Closed;
+            } else {
+                return RecvState::Empty;
+            }
+        }
+        self.cancel_timer(cancel_tid);
+        self.cancel_timer(cancel_recv_tid);
+        if let Some(h) = &self.hook {
+            if let Some((sid, sseq)) = sender_event {
+                h(RuntimeEvent::ChanSend {
+                    sync_id: self.id.0,
+                    task_id: sid,
+                    seq: sseq,
+                });
+            }
+            h(RuntimeEvent::ChanRecv {
+                sync_id: self.id.0,
+                task_id: TaskId(0),
+                seq,
+            });
+        }
+        if let (Some((sid, _)), Some(w)) = (sender_event, &self.wake) {
+            w(sid);
+        }
+        if let (Some(rid), Some(w)) = (wake_recv, &self.wake) {
+            w(rid);
+        }
+        RecvState::Item(item)
+    }
+
+    /// Atomic nonblocking send that returns ownership of `value` on `Full` or `Closed`.
+    /// On a zero-capacity channel, succeeds only when a parked receiver is waiting for handoff.
+    pub fn try_send_owned(self: &Arc<Self>, value: T) -> SendOwnedResult<T> {
+        let wake_recv: Option<TaskId>;
+        let cancel_tid: Option<u64>;
+        let seq: u64;
         {
             let mut st = self.lock_state();
             if st.closed {
-                return Err(TaskError::ChannelClosed);
+                st.rejected_closed_total = st.rejected_closed_total.saturating_add(1);
+                return SendOwnedResult::Closed(value);
             }
-            if st.buf.len() < st.cap {
+            if st.cap == 0 {
+                if let Some(rw) = Self::pop_next_recv_waiter(&mut st) {
+                    cancel_tid = rw.timer_id;
+                    st.recv_handoff.insert(rw.task_id, value);
+                    st.recv_timed_out.remove(&rw.task_id);
+                    st.seq = st.seq.saturating_add(1);
+                    seq = st.seq;
+                    st.sent_total = st.sent_total.saturating_add(1);
+                    wake_recv = Some(rw.task_id);
+                    if let Some(wg) = &self.wait_graph {
+                        wg.clear_waiting(rw.task_id);
+                    }
+                } else {
+                    st.rejected_full_total = st.rejected_full_total.saturating_add(1);
+                    return SendOwnedResult::Full(value);
+                }
+            } else if st.buf.len() >= st.cap {
+                st.rejected_full_total = st.rejected_full_total.saturating_add(1);
+                return SendOwnedResult::Full(value);
+            } else {
                 st.buf.push_back(value);
+                st.note_len();
                 st.seq = st.seq.saturating_add(1);
                 seq = st.seq;
-                wake_recv = st.recv_waiters.pop_front();
-                if let Some(wg) = &self.wait_graph {
-                    wg.clear_waiting(task_id);
-                    if let Some(target) = wake_recv {
-                        wg.clear_waiting(target);
+                st.sent_total = st.sent_total.saturating_add(1);
+                if let Some(rw) = Self::pop_next_recv_waiter(&mut st) {
+                    cancel_tid = rw.timer_id;
+                    st.recv_timed_out.remove(&rw.task_id);
+                    wake_recv = Some(rw.task_id);
+                    if let Some(wg) = &self.wait_graph {
+                        wg.clear_waiting(rw.task_id);
                     }
+                } else {
+                    cancel_tid = None;
+                    wake_recv = None;
                 }
-            } else {
-                if !st.send_waiters.iter().any(|(id, _)| *id == task_id) {
-                    st.send_waiters.push_back((task_id, value));
-                }
-                if let Some(wg) = &self.wait_graph {
-                    let weak = Arc::downgrade(self);
-                    wg.set_waiting_with_cleanup(
-                        task_id,
-                        self.id,
-                        &self.label,
-                        Arc::new(move |tid| {
-                            if let Some(ch) = weak.upgrade() {
-                                ch.remove_waiter(tid);
-                            }
-                        }),
-                    );
-                }
-                return Ok(false);
             }
         }
+        self.cancel_timer(cancel_tid);
+        if let Some(h) = &self.hook {
+            h(RuntimeEvent::ChanSend {
+                sync_id: self.id.0,
+                task_id: TaskId(0),
+                seq,
+            });
+        }
+        if let (Some(target), Some(w)) = (wake_recv, &self.wake) {
+            w(target);
+        }
+        SendOwnedResult::Ok
+    }
+
+    /// Cooperative cancellable send with optional monotonic absolute deadline (`monotonic_abs_ns`).
+    /// Never blocks the calling OS thread; returns `Pending` after parking `(task_id, value)`.
+    /// Every unaccepted outcome returns ownership of `value`.
+    pub fn poll_send_wait(
+        self: &Arc<Self>,
+        task_id: TaskId,
+        value: T,
+        deadline_ns: Option<u64>,
+        now_ns: u64,
+        cancelled: bool,
+    ) -> SendWaitState<T> {
+        let wake_recv: Option<TaskId>;
+        let cancel_tid: Option<u64>;
+        let seq: u64;
+        {
+            let mut st = self.lock_state();
+            if cancelled {
+                if let Some(wg) = &self.wait_graph {
+                    wg.clear_waiting(task_id);
+                }
+                return SendWaitState::Cancelled(value);
+            }
+            if st.closed {
+                st.rejected_closed_total = st.rejected_closed_total.saturating_add(1);
+                if let Some(wg) = &self.wait_graph {
+                    wg.clear_waiting(task_id);
+                }
+                return SendWaitState::Closed(value);
+            }
+            if st.cap == 0 {
+                if let Some(rw) = Self::pop_next_recv_waiter(&mut st) {
+                    cancel_tid = rw.timer_id;
+                    st.recv_handoff.insert(rw.task_id, value);
+                    st.recv_timed_out.remove(&rw.task_id);
+                    st.seq = st.seq.saturating_add(1);
+                    seq = st.seq;
+                    st.sent_total = st.sent_total.saturating_add(1);
+                    wake_recv = Some(rw.task_id);
+                    if let Some(wg) = &self.wait_graph {
+                        wg.clear_waiting(task_id);
+                        wg.clear_waiting(rw.task_id);
+                    }
+                } else if deadline_ns.is_some_and(|dl| now_ns >= dl) {
+                    if let Some(wg) = &self.wait_graph {
+                        wg.clear_waiting(task_id);
+                    }
+                    return SendWaitState::TimedOut(value);
+                } else {
+                    st.send_waiters.push_back(SendWaiter {
+                        task_id,
+                        value,
+                        deadline_ns,
+                        timer_id: None,
+                    });
+                    st.note_send_waiters();
+                    let need_timer = deadline_ns.is_some();
+                    self.register_wait_cleanup(task_id);
+                    drop(st);
+                    if need_timer {
+                        if let Some(tid) = self.register_timer(deadline_ns) {
+                            self.attach_send_timer(task_id, tid);
+                        }
+                    }
+                    return SendWaitState::Pending;
+                }
+            } else if st.buf.len() < st.cap {
+                st.buf.push_back(value);
+                st.note_len();
+                st.seq = st.seq.saturating_add(1);
+                seq = st.seq;
+                st.sent_total = st.sent_total.saturating_add(1);
+                if let Some(rw) = Self::pop_next_recv_waiter(&mut st) {
+                    cancel_tid = rw.timer_id;
+                    st.recv_timed_out.remove(&rw.task_id);
+                    wake_recv = Some(rw.task_id);
+                    if let Some(wg) = &self.wait_graph {
+                        wg.clear_waiting(task_id);
+                        wg.clear_waiting(rw.task_id);
+                    }
+                } else {
+                    cancel_tid = None;
+                    wake_recv = None;
+                    if let Some(wg) = &self.wait_graph {
+                        wg.clear_waiting(task_id);
+                    }
+                }
+            } else if deadline_ns.is_some_and(|dl| now_ns >= dl) {
+                if let Some(wg) = &self.wait_graph {
+                    wg.clear_waiting(task_id);
+                }
+                return SendWaitState::TimedOut(value);
+            } else {
+                st.send_waiters.push_back(SendWaiter {
+                    task_id,
+                    value,
+                    deadline_ns,
+                    timer_id: None,
+                });
+                st.note_send_waiters();
+                let need_timer = deadline_ns.is_some();
+                self.register_wait_cleanup(task_id);
+                drop(st);
+                if need_timer {
+                    if let Some(tid) = self.register_timer(deadline_ns) {
+                        self.attach_send_timer(task_id, tid);
+                    }
+                }
+                return SendWaitState::Pending;
+            }
+        }
+        self.cancel_timer(cancel_tid);
         if let Some(h) = &self.hook {
             h(RuntimeEvent::ChanSend {
                 sync_id: self.id.0,
@@ -379,26 +850,98 @@ impl<T: Send + 'static> Chan<T> {
         if let (Some(target), Some(w)) = (wake_recv, &self.wake) {
             w(target);
         }
-        Ok(true)
+        SendWaitState::Ok
     }
 
-    /// Attempt a cooperative recv. If empty and open, parks `task_id` and returns `Ok(None)`.
-    pub fn poll_recv(self: &Arc<Self>, task_id: TaskId) -> Result<Option<T>, TaskError> {
+    fn attach_send_timer(&self, task_id: TaskId, timer_id: u64) {
+        let mut stale = false;
+        {
+            let mut st = self.lock_state();
+            if let Some(w) = st.send_waiters.iter_mut().find(|w| w.task_id == task_id) {
+                w.timer_id = Some(timer_id);
+            } else {
+                stale = true;
+            }
+        }
+        if stale {
+            self.cancel_timer(Some(timer_id));
+        }
+    }
+
+    fn attach_recv_timer(&self, task_id: TaskId, timer_id: u64) {
+        let mut stale = false;
+        {
+            let mut st = self.lock_state();
+            if let Some(w) = st.recv_waiters.iter_mut().find(|w| w.task_id == task_id) {
+                w.timer_id = Some(timer_id);
+            } else {
+                stale = true;
+            }
+        }
+        if stale {
+            self.cancel_timer(Some(timer_id));
+        }
+    }
+
+    /// Cooperative cancellable receive returning the linearized dequeue sequence alongside state.
+    pub fn poll_recv_wait_sequenced(
+        self: &Arc<Self>,
+        task_id: TaskId,
+        deadline_ns: Option<u64>,
+        now_ns: u64,
+        cancelled: bool,
+    ) -> (RecvWaitState<T>, u64) {
         let item: T;
         let seq: u64;
         let mut sender_event = None;
+        let mut cancel_tid = None;
+        let mut wake_recv = None;
+        let mut wake_recv_cancel = None;
         {
             let mut st = self.lock_state();
-            if let Some(v) = st.buf.pop_front() {
-                item = v;
+            if let Some(v) = st.recv_handoff.remove(&task_id) {
+                st.recv_timed_out.remove(&task_id);
                 st.seq = st.seq.saturating_add(1);
                 seq = st.seq;
-                if let Some((sid, sval)) = st.send_waiters.pop_front() {
-                    st.buf.push_back(sval);
+                st.recv_total = st.recv_total.saturating_add(1);
+                if let Some(wg) = &self.wait_graph {
+                    wg.clear_waiting(task_id);
+                }
+                drop(st);
+                if let Some(h) = &self.hook {
+                    h(RuntimeEvent::ChanRecv {
+                        sync_id: self.id.0,
+                        task_id,
+                        seq,
+                    });
+                }
+                return (RecvWaitState::Item(v), seq);
+            }
+            if let Some(v) = st.buf.pop_front() {
+                item = v;
+                st.recv_timed_out.remove(&task_id);
+                st.seq = st.seq.saturating_add(1);
+                seq = st.seq;
+                st.recv_total = st.recv_total.saturating_add(1);
+                if let Some(sw) = st.send_waiters.pop_front() {
+                    cancel_tid = sw.timer_id;
+                    st.buf.push_back(sw.value);
+                    st.note_len();
                     st.seq = st.seq.saturating_add(1);
                     let sseq = st.seq;
-                    st.send_results.insert(sid, Ok(()));
-                    sender_event = Some((sid, sseq));
+                    st.sent_total = st.sent_total.saturating_add(1);
+                    st.send_outcomes.insert(sw.task_id, SendWaitOutcome::Ok);
+                    sender_event = Some((sw.task_id, sseq));
+                }
+                if !st.buf.is_empty() {
+                    if let Some(rw) = Self::pop_next_recv_waiter(&mut st) {
+                        wake_recv_cancel = rw.timer_id;
+                        st.recv_timed_out.remove(&rw.task_id);
+                        wake_recv = Some(rw.task_id);
+                        if let Some(wg) = &self.wait_graph {
+                            wg.clear_waiting(rw.task_id);
+                        }
+                    }
                 }
                 if let Some(wg) = &self.wait_graph {
                     wg.clear_waiting(task_id);
@@ -406,157 +949,305 @@ impl<T: Send + 'static> Chan<T> {
                         wg.clear_waiting(sid);
                     }
                 }
-            } else if st.closed {
-                return Err(TaskError::ChannelClosed);
-            } else {
-                if !st.recv_waiters.contains(&task_id) {
-                    st.recv_waiters.push_back(task_id);
-                }
+            } else if st.cap == 0 && !st.send_waiters.is_empty() {
+                let sw = st.send_waiters.pop_front().expect("checked non-empty");
+                cancel_tid = sw.timer_id;
+                item = sw.value;
+                st.recv_timed_out.remove(&task_id);
+                st.seq = st.seq.saturating_add(1);
+                let sseq = st.seq;
+                st.seq = st.seq.saturating_add(1);
+                seq = st.seq;
+                st.sent_total = st.sent_total.saturating_add(1);
+                st.recv_total = st.recv_total.saturating_add(1);
+                st.send_outcomes.insert(sw.task_id, SendWaitOutcome::Ok);
                 if let Some(wg) = &self.wait_graph {
-                    let weak = Arc::downgrade(self);
-                    wg.set_waiting_with_cleanup(
-                        task_id,
-                        self.id,
-                        &self.label,
-                        Arc::new(move |tid| {
-                            if let Some(ch) = weak.upgrade() {
-                                ch.remove_waiter(tid);
-                            }
-                        }),
-                    );
+                    wg.clear_waiting(task_id);
+                    wg.clear_waiting(sw.task_id);
                 }
-                return Ok(None);
+                sender_event = Some((sw.task_id, sseq));
+            } else if st.closed {
+                st.recv_timed_out.remove(&task_id);
+                if let Some(wg) = &self.wait_graph {
+                    wg.clear_waiting(task_id);
+                }
+                return (RecvWaitState::Closed, 0);
+            } else if cancelled {
+                st.recv_timed_out.remove(&task_id);
+                st.recv_waiters.retain(|w| w.task_id != task_id);
+                if let Some(wg) = &self.wait_graph {
+                    wg.clear_waiting(task_id);
+                }
+                return (RecvWaitState::Cancelled, 0);
+            } else if st.recv_timed_out.remove(&task_id)
+                || deadline_ns.is_some_and(|dl| now_ns >= dl)
+            {
+                st.recv_waiters.retain(|w| w.task_id != task_id);
+                if let Some(wg) = &self.wait_graph {
+                    wg.clear_waiting(task_id);
+                }
+                return (RecvWaitState::TimedOut, 0);
+            } else {
+                if !st.recv_waiters.iter().any(|w| w.task_id == task_id) {
+                    st.recv_waiters.push_back(RecvWaiter {
+                        task_id,
+                        deadline_ns,
+                        timer_id: None,
+                    });
+                    st.note_recv_waiters();
+                }
+                let need_timer = deadline_ns.is_some();
+                self.register_wait_cleanup(task_id);
+                drop(st);
+                if need_timer {
+                    if let Some(tid) = self.register_timer(deadline_ns) {
+                        self.attach_recv_timer(task_id, tid);
+                    }
+                }
+                return (RecvWaitState::Pending, 0);
             }
         }
+        self.cancel_timer(cancel_tid);
+        self.cancel_timer(wake_recv_cancel);
         if let Some(h) = &self.hook {
+            if let Some((sid, sseq)) = sender_event {
+                h(RuntimeEvent::ChanSend {
+                    sync_id: self.id.0,
+                    task_id: sid,
+                    seq: sseq,
+                });
+            }
             h(RuntimeEvent::ChanRecv {
                 sync_id: self.id.0,
                 task_id,
                 seq,
             });
-            if let Some((sid, sseq)) = sender_event {
-                h(RuntimeEvent::ChanSend {
-                    sync_id: self.id.0,
-                    task_id: sid,
-                    seq: sseq,
-                });
-            }
         }
         if let (Some((sid, _)), Some(w)) = (sender_event, &self.wake) {
             w(sid);
         }
-        Ok(Some(item))
+        if let (Some(rid), Some(w)) = (wake_recv, &self.wake) {
+            w(rid);
+        }
+        (RecvWaitState::Item(item), seq)
     }
 
-    /// Attempt a non-blocking, non-enqueueing send.
-    ///
-    /// Unlike [`Self::poll_send`], returns `Ok(false)` immediately when full without
-    /// inserting into `send_waiters` or the deadlock wait-graph (preventing ghost sends
-    /// and waiter growth when polled without a registered cooperative task).
-    pub fn try_send(self: &Arc<Self>, value: T) -> Result<bool, TaskError> {
-        let wake_recv;
-        let seq;
-        {
-            let mut st = self.lock_state();
-            if st.closed {
-                return Err(TaskError::ChannelClosed);
-            }
-            if st.buf.len() >= st.cap {
-                return Ok(false);
-            }
-            st.buf.push_back(value);
-            st.seq = st.seq.saturating_add(1);
-            seq = st.seq;
-            wake_recv = st.recv_waiters.pop_front();
-            if let (Some(wg), Some(target)) = (&self.wait_graph, wake_recv) {
-                wg.clear_waiting(target);
-            }
-        }
-        if let Some(h) = &self.hook {
-            h(RuntimeEvent::ChanSend {
-                sync_id: self.id.0,
-                task_id: TaskId(0),
-                seq,
-            });
-        }
-        if let (Some(target), Some(w)) = (wake_recv, &self.wake) {
-            w(target);
-        }
-        Ok(true)
+    /// Cooperative cancellable receive with optional monotonic absolute deadline (`monotonic_abs_ns`).
+    /// Never blocks the calling OS thread. Delivers buffered/handed-off items before `Closed`/`Cancelled`.
+    pub fn poll_recv_wait(
+        self: &Arc<Self>,
+        task_id: TaskId,
+        deadline_ns: Option<u64>,
+        now_ns: u64,
+        cancelled: bool,
+    ) -> RecvWaitState<T> {
+        self.poll_recv_wait_sequenced(task_id, deadline_ns, now_ns, cancelled).0
     }
 
-    /// Attempt a non-blocking, non-enqueueing receive.
-    ///
-    /// Unlike [`Self::poll_recv`], returns `Ok(None)` immediately when empty and open
-    /// without inserting into `recv_waiters` or the deadlock wait-graph.
-    pub fn try_recv(self: &Arc<Self>) -> Result<Option<T>, TaskError> {
-        let item: T;
-        let seq: u64;
-        let mut sender_event = None;
-        {
+    /// Collect the outcome of a previously parked `poll_send_wait` (preserving ownership on failure).
+    pub fn take_send_wait_outcome(&self, task_id: TaskId) -> Option<SendWaitOutcome<T>> {
+        self.lock_state().send_outcomes.remove(&task_id)
+    }
+
+    /// Retrieve a rendezvous item that was already committed to `task_id` before cancellation.
+    pub fn take_recv_handoff(&self, task_id: TaskId) -> Option<T> {
+        self.lock_state().recv_handoff.remove(&task_id)
+    }
+
+    /// Cancel a parked sender or receiver without losing an already-accepted value.
+    /// Returns `Some(val)` for a cancelled sender if the value was NOT yet accepted;
+    /// returns `None` if the sender was already accepted (`take_send_wait_outcome` holds `Ok`) or not parked.
+    pub fn cancel_send_waiter(&self, task_id: TaskId) -> Option<T> {
+        let mut timer_id = None;
+        let removed_val = {
             let mut st = self.lock_state();
-            if let Some(v) = st.buf.pop_front() {
-                item = v;
-                st.seq = st.seq.saturating_add(1);
-                seq = st.seq;
-                if let Some((sid, sval)) = st.send_waiters.pop_front() {
-                    st.buf.push_back(sval);
-                    st.seq = st.seq.saturating_add(1);
-                    let sseq = st.seq;
-                    st.send_results.insert(sid, Ok(()));
-                    sender_event = Some((sid, sseq));
+            let pos = st.send_waiters.iter().position(|w| w.task_id == task_id);
+            if let Some(i) = pos {
+                let sw = st.send_waiters.remove(i).expect("valid index");
+                timer_id = sw.timer_id;
+                if let Some(wg) = &self.wait_graph {
+                    wg.clear_waiting(task_id);
                 }
-                if let (Some(wg), Some((sid, _))) = (&self.wait_graph, sender_event) {
-                    wg.clear_waiting(sid);
-                }
-            } else if st.closed {
-                return Err(TaskError::ChannelClosed);
+                Some(sw.value)
             } else {
-                return Ok(None);
+                None
             }
-        }
-        if let Some(h) = &self.hook {
-            h(RuntimeEvent::ChanRecv {
-                sync_id: self.id.0,
-                task_id: TaskId(0),
-                seq,
-            });
-            if let Some((sid, sseq)) = sender_event {
-                h(RuntimeEvent::ChanSend {
-                    sync_id: self.id.0,
-                    task_id: sid,
-                    seq: sseq,
-                });
-            }
-        }
-        if let (Some((sid, _)), Some(w)) = (sender_event, &self.wake) {
-            w(sid);
-        }
-        Ok(Some(item))
+        };
+        self.cancel_timer(timer_id);
+        removed_val
     }
 
-    /// Return `(send_waiters, recv_waiters)` counts currently parked on this channel.
+    /// Cancel a parked receiver. Returns `Some(item)` if a sender ALREADY committed a handoff
+    /// before cancellation won the queue lock (so the value is never dropped silently).
+    pub fn cancel_recv_waiter(&self, task_id: TaskId) -> Option<T> {
+        let mut timer_id = None;
+        let handoff = {
+            let mut st = self.lock_state();
+            if let Some(pos) = st.recv_waiters.iter().position(|w| w.task_id == task_id) {
+                let rw = st.recv_waiters.remove(pos).expect("valid index");
+                timer_id = rw.timer_id;
+            }
+            st.recv_timed_out.remove(&task_id);
+            if let Some(wg) = &self.wait_graph {
+                wg.clear_waiting(task_id);
+            }
+            st.recv_handoff.remove(&task_id)
+        };
+        self.cancel_timer(timer_id);
+        handoff
+    }
+
+    /// Atomically expire all parked senders/receivers whose monotonic deadline `<= now_ns`.
+    /// Returns the woken task IDs. Unaccepted sender payloads move into `send_outcomes` as `TimedOut(T)`.
+    pub fn expire_waiters(&self, now_ns: u64) -> Vec<TaskId> {
+        let mut woken = Vec::new();
+        let mut cancel_timers = Vec::new();
+        {
+            let mut st = self.lock_state();
+            let mut remaining_s = VecDeque::with_capacity(st.send_waiters.len());
+            while let Some(sw) = st.send_waiters.pop_front() {
+                if sw.deadline_ns.is_some_and(|dl| now_ns >= dl) {
+                    if let Some(tid) = sw.timer_id {
+                        cancel_timers.push(tid);
+                    }
+                    let id = sw.task_id;
+                    st.send_outcomes.insert(id, SendWaitOutcome::TimedOut(sw.value));
+                    if let Some(wg) = &self.wait_graph {
+                        wg.clear_waiting(id);
+                    }
+                    woken.push(id);
+                } else {
+                    remaining_s.push_back(sw);
+                }
+            }
+            st.send_waiters = remaining_s;
+
+            let mut remaining_r = VecDeque::with_capacity(st.recv_waiters.len());
+            while let Some(rw) = st.recv_waiters.pop_front() {
+                if rw.deadline_ns.is_some_and(|dl| now_ns >= dl) {
+                    if let Some(tid) = rw.timer_id {
+                        cancel_timers.push(tid);
+                    }
+                    let id = rw.task_id;
+                    st.recv_timed_out.insert(id);
+                    if let Some(wg) = &self.wait_graph {
+                        wg.clear_waiting(id);
+                    }
+                    woken.push(id);
+                } else {
+                    remaining_r.push_back(rw);
+                }
+            }
+            st.recv_waiters = remaining_r;
+        }
+        for tid in cancel_timers {
+            self.cancel_timer(Some(tid));
+        }
+        if let Some(w) = &self.wake {
+            for &id in &woken {
+                w(id);
+            }
+        }
+        woken
+    }
+
+    /// Legacy v0.0.6 cooperative send. Preserves exact return contract.
+    pub fn poll_send(self: &Arc<Self>, task_id: TaskId, value: T) -> Result<bool, TaskError> {
+        match self.poll_send_wait(task_id, value, None, 0, false) {
+            SendWaitState::Ok => Ok(true),
+            SendWaitState::Pending => Ok(false),
+            SendWaitState::Closed(_) => Err(TaskError::ChannelClosed),
+            SendWaitState::Cancelled(_) => Err(TaskError::Cancelled),
+            SendWaitState::TimedOut(_) => Err(TaskError::Cancelled),
+        }
+    }
+
+    /// Legacy v0.0.6 cooperative recv. Preserves exact return contract.
+    pub fn poll_recv(self: &Arc<Self>, task_id: TaskId) -> Result<Option<T>, TaskError> {
+        match self.poll_recv_wait(task_id, None, 0, false) {
+            RecvWaitState::Item(v) => Ok(Some(v)),
+            RecvWaitState::Pending => Ok(None),
+            RecvWaitState::Closed => Err(TaskError::ChannelClosed),
+            RecvWaitState::Cancelled | RecvWaitState::TimedOut => Err(TaskError::Cancelled),
+        }
+    }
+
+    /// Legacy v0.0.6 nonblocking send.
+    pub fn try_send(self: &Arc<Self>, value: T) -> Result<bool, TaskError> {
+        match self.try_send_owned(value) {
+            SendOwnedResult::Ok => Ok(true),
+            SendOwnedResult::Full(_) => Ok(false),
+            SendOwnedResult::Closed(_) => Err(TaskError::ChannelClosed),
+        }
+    }
+
+    /// Legacy v0.0.6 nonblocking receive.
+    pub fn try_recv(self: &Arc<Self>) -> Result<Option<T>, TaskError> {
+        match self.recv_state() {
+            RecvState::Item(v) => Ok(Some(v)),
+            RecvState::Empty => Ok(None),
+            RecvState::Closed => Err(TaskError::ChannelClosed),
+        }
+    }
+
+    /// Return `(send_waiters, recv_waiters)` counts currently parked.
     pub fn waiter_counts(&self) -> (usize, usize) {
         let st = self.lock_state();
         (st.send_waiters.len(), st.recv_waiters.len())
     }
 
-    /// Remove a cancelled or finished task from channel wait queues.
     fn remove_waiter(&self, task_id: TaskId) {
-        let mut st = self.lock_state();
-        st.send_waiters.retain(|(id, _)| *id != task_id);
-        st.recv_waiters.retain(|id| *id != task_id);
-        st.send_results.remove(&task_id);
+        let mut cancel_timers = Vec::new();
+        {
+            let mut st = self.lock_state();
+            let mut keep_s = VecDeque::with_capacity(st.send_waiters.len());
+            while let Some(sw) = st.send_waiters.pop_front() {
+                if sw.task_id == task_id {
+                    if let Some(tid) = sw.timer_id {
+                        cancel_timers.push(tid);
+                    }
+                    st.send_outcomes
+                        .insert(task_id, SendWaitOutcome::Cancelled(sw.value));
+                } else {
+                    keep_s.push_back(sw);
+                }
+            }
+            st.send_waiters = keep_s;
+            let mut keep_r = VecDeque::with_capacity(st.recv_waiters.len());
+            while let Some(rw) = st.recv_waiters.pop_front() {
+                if rw.task_id == task_id {
+                    if let Some(tid) = rw.timer_id {
+                        cancel_timers.push(tid);
+                    }
+                } else {
+                    keep_r.push_back(rw);
+                }
+            }
+            st.recv_waiters = keep_r;
+            st.recv_timed_out.remove(&task_id);
+        }
+        for tid in cancel_timers {
+            self.cancel_timer(Some(tid));
+        }
     }
 
-    /// Collect the outcome of a previously parked `poll_send(task_id, value)`.
+    /// Legacy v0.0.6 send result check (translates `SendWaitOutcome<T>`).
     pub fn take_send_result(&self, task_id: TaskId) -> Option<Result<(), TaskError>> {
-        self.lock_state().send_results.remove(&task_id)
+        self.take_send_wait_outcome(task_id).map(|out| match out {
+            SendWaitOutcome::Ok => Ok(()),
+            SendWaitOutcome::Closed(_) => Err(TaskError::ChannelClosed),
+            SendWaitOutcome::TimedOut(_) | SendWaitOutcome::Cancelled(_) => {
+                Err(TaskError::Cancelled)
+            }
+        })
     }
 
     /// Close the channel and wake every parked sender and receiver.
+    /// Preserves ownership of every unaccepted sender value inside `send_outcomes`.
+    /// Buffered items remain available until drained.
     pub fn close(&self, by_task: Option<TaskId>) {
         let (senders, receivers, seq);
+        let mut cancel_timers = Vec::new();
         {
             let mut st = self.lock_state();
             if st.closed {
@@ -565,16 +1256,32 @@ impl<T: Send + 'static> Chan<T> {
             st.closed = true;
             st.seq = st.seq.saturating_add(1);
             seq = st.seq;
-            senders = st.send_waiters.drain(..).map(|(id, _)| id).collect::<Vec<_>>();
-            for &sid in &senders {
-                st.send_results.insert(sid, Err(TaskError::ChannelClosed));
+            let mut s_ids = Vec::with_capacity(st.send_waiters.len());
+            while let Some(sw) = st.send_waiters.pop_front() {
+                if let Some(tid) = sw.timer_id {
+                    cancel_timers.push(tid);
+                }
+                s_ids.push(sw.task_id);
+                st.send_outcomes
+                    .insert(sw.task_id, SendWaitOutcome::Closed(sw.value));
             }
-            receivers = st.recv_waiters.drain(..).collect::<Vec<_>>();
+            senders = s_ids;
+            let mut r_ids = Vec::with_capacity(st.recv_waiters.len());
+            while let Some(rw) = st.recv_waiters.pop_front() {
+                if let Some(tid) = rw.timer_id {
+                    cancel_timers.push(tid);
+                }
+                r_ids.push(rw.task_id);
+            }
+            receivers = r_ids;
             if let Some(wg) = &self.wait_graph {
                 for &id in senders.iter().chain(receivers.iter()) {
                     wg.clear_waiting(id);
                 }
             }
+        }
+        for tid in cancel_timers {
+            self.cancel_timer(Some(tid));
         }
         if let Some(h) = &self.hook {
             h(RuntimeEvent::ChanClose {
@@ -600,7 +1307,7 @@ impl<T: Send + 'static> Chan<T> {
         self.len() == 0
     }
 
-    /// Number of tasks currently parked waiting to send or receive.
+    /// Total parked sender and receiver waiters.
     pub fn waiter_count(&self) -> usize {
         let st = self.lock_state();
         st.send_waiters.len() + st.recv_waiters.len()
@@ -629,8 +1336,8 @@ pub struct Lock<T> {
     hook: Option<EventHook>,
 }
 
+#[allow(missing_docs)]
 impl<T: Send + 'static> Lock<T> {
-    /// Create a fair ticket lock protecting `data`.
     pub fn new(
         data: T,
         label: impl Into<String>,
@@ -654,15 +1361,10 @@ impl<T: Send + 'static> Lock<T> {
         })
     }
 
-    /// Return this lock's unique resource ID.
     pub fn id(&self) -> SyncId {
         self.id
     }
 
-    /// Attempt to acquire the lock in FIFO ticket order. Returns `true` if acquired,
-    /// or `false` if parked waiting for the current holder.
-    ///
-    /// Lock order is strictly `lock.state -> wait_graph.inner` to prevent phantom wait edges.
     pub fn poll_acquire(self: &Arc<Self>, task_id: TaskId) -> bool {
         let ticket;
         {
@@ -719,8 +1421,6 @@ impl<T: Send + 'static> Lock<T> {
         true
     }
 
-    /// Remove a cancelled or finished task from the FIFO queue and wake the next waiter
-    /// if the lock is currently unowned.
     fn remove_waiter(&self, task_id: TaskId) {
         let next_waiter = {
             let mut st = self.lock_state();
@@ -737,7 +1437,6 @@ impl<T: Send + 'static> Lock<T> {
         }
     }
 
-    /// Run `f` with exclusive mutable access if `task_id` currently owns the lock.
     pub fn with_owner<R>(&self, task_id: TaskId, f: impl FnOnce(&mut T) -> R) -> Result<R, TaskError> {
         let mut st = self.lock_state();
         match st.owner {
@@ -749,7 +1448,6 @@ impl<T: Send + 'static> Lock<T> {
         }
     }
 
-    /// Release the lock held by `task_id` and wake the next FIFO waiter.
     pub fn release(&self, task_id: TaskId) -> Result<(), TaskError> {
         let released_ticket;
         let next_waiter;
@@ -785,7 +1483,6 @@ impl<T: Send + 'static> Lock<T> {
         Ok(())
     }
 
-    /// Inspect protected data (intended for post-join verification).
     pub fn inspect<R>(&self, f: impl FnOnce(&T) -> R) -> R {
         let st = self.lock_state();
         f(&st.data)

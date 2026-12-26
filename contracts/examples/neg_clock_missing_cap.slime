@@ -1,0 +1,3 @@
+pub fn missing_clock() -> u64 {
+    Clock.now_ns()
+}

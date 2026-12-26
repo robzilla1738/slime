@@ -1,0 +1,1773 @@
+# Slime v0.0.7 canonical machine-readable operation, effect, handle, and trace catalog.
+#
+# RULES:
+# - Never reuse a deleted `id` (trace_op_id), `cap_kind`, `event_kind`, or error discriminant.
+# - All handles exposed across language/runtime/trace boundaries use logical 64-bit generation IDs,
+#   never raw pointers or OS file descriptors.
+# - `Clock` trace op IDs 1..=5 preserve existing schema 3 clock-replay IDs in `slime-replay/src/clock.rs`.
+# - `CapKind` 1..=8 preserve existing `slime-io/src/lib.rs` and `runtime/slime-rt-io/slime_io.h`.
+# - `RunEventKind` 1..=3 and 16..=21 preserve existing `slime-replay/src/slimerun.rs`.
+# - `IoErrorKind` 1..=11 and 255 preserve existing `slime-io/src/lib.rs` and `slime_io.h`.
+# - `TrapCode` 1..=17 preserve existing `slime-mir/src/types.rs`.
+
+[contract]
+version = "0.0.7-v1"
+release = "0.0.7"
+deadline_unit = "monotonic_abs_ns"
+handle_encoding = "u64((generation_u32 << 32) | slot_u32)"
+handle_slot_min = 1
+handle_generation_min = 1
+handle_exhausted_trap = 12
+no_raw_pointers_in_trace = true
+no_os_fds_in_trace = true
+default_recording = "off"
+default_test_ambient_io = "denied"
+reserved_deleted_trace_ids = []
+
+[cap_kinds]
+Console = 1
+Fs = 2
+Net = 3
+Clock = 4
+Random = 5
+Env = 6
+Args = 7
+Process = 8
+Db = 9
+Chan = 10
+Task = 11
+Http = 12
+Tls = 13
+
+[run_event_kinds]
+# Existing v0.0.6 event kinds (immutable).
+CapCall = 1
+FsMetaRef = 2
+Cancel = 3
+# v0.0.7 request/durable/handle boundary event kinds (reserved 4..=15).
+RequestStart = 4
+TxPrestate = 5
+TxCommitIntent = 6
+TxOutcome = 7
+ResponseSent = 8
+ClientDisconnect = 9
+RecordGap = 10
+HandleOpen = 11
+HandleClose = 12
+# Existing v0.0.6 compact sync event kinds (immutable, 2-word batched).
+ChanSend = 16
+ChanRecv = 17
+LockAcquire = 18
+LockRelease = 19
+AtomicLoad = 20
+AtomicStore = 21
+# v0.0.7 channel/task scheduling event kinds (reserved 22..).
+ChanClose = 22
+ChanTrySend = 23
+ChanWait = 24
+ChanWake = 25
+ChanTimeout = 26
+ChanCancel = 27
+TaskPark = 28
+TaskResume = 29
+
+[io_errors]
+# Existing v0.0.6 IoErrorKind values (immutable).
+NotFound = 1
+AlreadyExists = 2
+PermissionDenied = 3
+WouldBlock = 4
+ConnectionRefused = 5
+ConnectionReset = 6
+NoSpace = 7
+Io = 8
+InvalidInput = 9
+NotSupported = 10
+TimedOut = 11
+# v0.0.7 additions.
+Cancelled = 12
+Eof = 13
+LimitExceeded = 14
+Closed = 15
+StaleHandle = 16
+PathEscape = 17
+Other = 255
+
+[db_errors]
+Busy = 1
+Locked = 2
+Constraint = 3
+UniqueConflict = 4
+NullViolation = 5
+RangeError = 6
+NoSpace = 7
+Io = 8
+CommitUncertain = 9
+SchemaMismatch = 10
+InvalidSql = 11
+ActiveStatements = 12
+FinalizedHandle = 13
+StaleHandle = 14
+TxAlreadyClosed = 15
+Cancelled = 16
+TimedOut = 17
+PermissionDenied = 18
+Other = 255
+
+[trap_codes]
+IntegerOverflow = 1
+DivideByZero = 2
+OutOfBounds = 3
+StaleHandle = 4
+Panic = 5
+AssertFailed = 6
+OutOfMemory = 7
+Unreachable = 8
+AliasedPairMut = 9
+Alignment = 10
+WrongTable = 11
+GenerationExhausted = 12
+InvalidEnumTag = 13
+MissingCapability = 14
+InvalidRefinement = 15
+AllocationInNoAlloc = 16
+WorldConstraint = 17
+
+[types.RecvState]
+kind = "enum"
+generic = ["T"]
+variants = ["Item(T)", "Empty", "Closed"]
+since = "0.0.7"
+note = "Only Item(T) consumes a queued value; drained queue reports Closed only after all buffered items are delivered."
+
+[types.SendOwnedResult]
+kind = "enum"
+generic = ["T"]
+variants = ["Ok", "Full(T)", "Closed(T)"]
+since = "0.0.7"
+note = "Returns original ownership of T on every unaccepted send; never both delivers and returns T."
+
+[types.RecvWaitResult]
+kind = "enum"
+generic = ["T"]
+variants = ["Item(T)", "Closed", "TimedOut", "Cancelled"]
+since = "0.0.7"
+note = "Temporarily empty open channel never reports Closed."
+
+[types.SendWaitResult]
+kind = "enum"
+generic = ["T"]
+variants = ["Ok", "Closed(T)", "TimedOut(T)", "Cancelled(T)"]
+since = "0.0.7"
+note = "Returns original ownership of T on Closed/TimedOut/Cancelled; Ok consumes T exactly once."
+
+[types.FsMeta]
+kind = "struct"
+copy = true
+fields = ["path_hash: u64", "dev_inode: u64", "size: u64", "mtime_ns: u64"]
+since = "0.0.7"
+
+[types.SockAddr]
+kind = "struct"
+copy = true
+fields = ["ip: u32", "port: u16"]
+since = "0.0.7"
+
+[types.ReadyFlags]
+kind = "bitflags"
+fields = ["READ = 1", "WRITE = 2", "ERROR = 4", "HUP = 8", "TIMER = 16"]
+since = "0.0.7"
+
+[types.IoError]
+kind = "enum"
+copy = true
+variants = [
+    "NotFound", "AlreadyExists", "PermissionDenied", "WouldBlock",
+    "ConnectionRefused", "ConnectionReset", "NoSpace", "Io",
+    "InvalidInput", "NotSupported", "TimedOut", "Cancelled",
+    "Eof", "LimitExceeded", "Closed", "StaleHandle", "PathEscape", "Other",
+]
+since = "0.0.7"
+
+[types.DbError]
+kind = "enum"
+copy = true
+variants = [
+    "Busy", "Locked", "Constraint", "UniqueConflict", "NullViolation",
+    "RangeError", "NoSpace", "Io", "CommitUncertain", "SchemaMismatch",
+    "InvalidSql", "ActiveStatements", "FinalizedHandle", "StaleHandle",
+    "TxAlreadyClosed", "Cancelled", "TimedOut", "PermissionDenied", "Other",
+]
+since = "0.0.7"
+
+[types.DbParam]
+kind = "enum"
+variants = ["Null", "I64(i64)", "F64(f64)", "Text(String)", "Blob(Vec<u8>)"]
+since = "0.0.7"
+
+[types.DbValue]
+kind = "enum"
+variants = ["Null", "I64(i64)", "F64(f64)", "Text(String)", "Blob(Vec<u8>)"]
+since = "0.0.7"
+
+[types.DbRows]
+kind = "struct"
+copy = false
+fields = ["columns: Vec<String>", "rows: Vec<Vec<DbValue>>"]
+since = "0.0.7"
+
+[handles.File]
+cap = "Fs"
+linear = true
+copy = false
+send = true
+drop_policy = "close_on_exit_trap_cancel_surface_close_error_via_explicit_close"
+c_abi_handle = "uint64_t (logical gen|slot)"
+
+[handles.TcpListener]
+cap = "Net"
+linear = true
+copy = false
+send = true
+drop_policy = "close_on_exit_trap_cancel"
+c_abi_handle = "uint64_t (logical gen|slot)"
+
+[handles.TcpStream]
+cap = "Net"
+linear = true
+copy = false
+send = true
+drop_policy = "close_on_exit_trap_cancel"
+c_abi_handle = "uint64_t (logical gen|slot)"
+
+[handles.DbConn]
+cap = "Db"
+linear = true
+copy = false
+send = false
+drop_policy = "reject_if_active_stmts_or_rollback_and_close_on_exit_trap_cancel"
+c_abi_handle = "uint64_t (logical gen|slot)"
+
+[handles.DbStmt]
+cap = "Db"
+linear = true
+copy = false
+send = false
+drop_policy = "finalize_on_exit_trap_cancel_before_conn_close"
+c_abi_handle = "uint64_t (logical gen|slot)"
+
+[handles.DbTx]
+cap = "Db"
+linear = true
+copy = false
+send = false
+drop_policy = "rollback_on_early_return_trap_cancel_no_double_commit"
+c_abi_handle = "uint64_t (logical gen|slot)"
+
+[handles.DbRows]
+cap = "Db"
+linear = true
+copy = false
+send = false
+drop_policy = "free_on_exit_trap_cancel_before_conn_close"
+c_abi_handle = "uint64_t (logical gen|slot)"
+
+# ============================================================================
+# CLOCK OPERATIONS (IDs 1..=99; 1..=5 MUST match slime-replay/src/clock.rs)
+# ============================================================================
+
+[[ops]]
+id = 1
+cap = "Clock"
+cap_id = 4
+op_code = 1
+receiver = "cap"
+method = "delta_secs"
+c_abi_symbol = "slime_clock_delta_secs"
+signature = "Clock.delta_secs() -> f32"
+args = []
+returns = "f32"
+borrow_mode = "none"
+partial_io = "n/a"
+deadline_unit = "none"
+clock_domain = "monotonic"
+cancellation = "nonblocking"
+close_rollback_linearity = "n/a"
+replay_rule = "record_clock"
+since = "0.0.6"
+status = "active"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "supported" }
+positive_example = "contracts/examples/pos_clock_fixed.slime"
+negative_example = "contracts/examples/neg_clock_missing_cap.slime"
+
+[[ops]]
+id = 2
+cap = "Clock"
+cap_id = 4
+op_code = 2
+receiver = "cap"
+method = "now_ns"
+c_abi_symbol = "clock_now_ns"
+signature = "Clock.now_ns() -> u64"
+args = []
+returns = "u64"
+borrow_mode = "none"
+partial_io = "n/a"
+deadline_unit = "monotonic_abs_ns"
+clock_domain = "monotonic"
+cancellation = "nonblocking"
+close_rollback_linearity = "n/a"
+replay_rule = "record_clock"
+since = "0.0.6"
+status = "active"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "supported" }
+positive_example = "contracts/examples/pos_clock_time.slime"
+negative_example = "contracts/examples/neg_clock_fixed_now_ns.slime"
+
+[[ops]]
+id = 3
+cap = "Clock"
+cap_id = 4
+op_code = 3
+receiver = "cap"
+method = "unix_ms"
+c_abi_symbol = "clock_unix_ms"
+signature = "Clock.unix_ms() -> u64"
+args = []
+returns = "u64"
+borrow_mode = "none"
+partial_io = "n/a"
+deadline_unit = "none"
+clock_domain = "wall"
+cancellation = "nonblocking"
+close_rollback_linearity = "n/a"
+replay_rule = "record_clock"
+since = "0.0.6"
+status = "active"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "supported" }
+positive_example = "contracts/examples/pos_clock_time.slime"
+negative_example = "contracts/examples/neg_clock_missing_cap.slime"
+
+[[ops]]
+id = 4
+cap = "Clock"
+cap_id = 4
+op_code = 4
+receiver = "cap"
+method = "sleep_until_ns"
+c_abi_symbol = "clock_timer_add"
+signature = "Clock.sleep_until_ns(deadline_ns: u64) -> u64"
+args = ["deadline_ns: u64"]
+returns = "u64"
+borrow_mode = "none"
+partial_io = "n/a"
+deadline_unit = "monotonic_abs_ns"
+clock_domain = "monotonic"
+cancellation = "nonblocking"
+close_rollback_linearity = "n/a"
+replay_rule = "record_clock"
+since = "0.0.6"
+status = "active"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "supported" }
+positive_example = "contracts/examples/pos_clock_time.slime"
+negative_example = "contracts/examples/neg_clock_missing_cap.slime"
+
+[[ops]]
+id = 5
+cap = "Clock"
+cap_id = 4
+op_code = 5
+receiver = "cap"
+method = "poll_ready_timers"
+c_abi_symbol = "clock_timer_poll"
+signature = "Clock.poll_ready_timers() -> u64"
+args = []
+returns = "u64"
+borrow_mode = "none"
+partial_io = "n/a"
+deadline_unit = "none"
+clock_domain = "monotonic"
+cancellation = "nonblocking"
+close_rollback_linearity = "n/a"
+replay_rule = "record_clock"
+since = "0.0.6"
+status = "active"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "supported" }
+positive_example = "contracts/examples/pos_clock_time.slime"
+negative_example = "contracts/examples/neg_clock_missing_cap.slime"
+
+[[ops]]
+id = 6
+cap = "Clock"
+cap_id = 4
+op_code = 6
+receiver = "cap"
+method = "deadline_after_ns"
+c_abi_symbol = "slime_io_v1_clock_deadline_after_ns"
+c_abi_sig = "uint64_t slime_io_v1_clock_deadline_after_ns(uint64_t now_ns, uint64_t duration_ns)"
+signature = "Clock.deadline_after_ns(duration_ns: u64) -> u64"
+args = ["duration_ns: u64"]
+returns = "u64"
+borrow_mode = "none"
+partial_io = "n/a"
+deadline_unit = "monotonic_abs_ns"
+clock_domain = "monotonic"
+cancellation = "nonblocking"
+close_rollback_linearity = "n/a"
+replay_rule = "record_clock"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "supported" }
+
+[[ops]]
+id = 7
+cap = "Clock"
+cap_id = 4
+op_code = 7
+receiver = "cap"
+method = "is_expired"
+c_abi_symbol = "slime_io_v1_clock_is_expired"
+c_abi_sig = "int slime_io_v1_clock_is_expired(uint64_t now_ns, uint64_t deadline_ns)"
+signature = "Clock.is_expired(deadline_ns: u64) -> bool"
+args = ["deadline_ns: u64"]
+returns = "bool"
+borrow_mode = "none"
+partial_io = "n/a"
+deadline_unit = "monotonic_abs_ns"
+clock_domain = "monotonic"
+cancellation = "nonblocking"
+close_rollback_linearity = "n/a"
+replay_rule = "record_clock"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "supported" }
+
+# ============================================================================
+# FILESYSTEM OPERATIONS (IDs 101..=199; rooted grants, no .. or symlink escape)
+# ============================================================================
+
+[[ops]]
+id = 101
+cap = "Fs"
+cap_id = 2
+op_code = 101
+receiver = "cap"
+method = "open"
+c_abi_symbol = "slime_io_v1_fs_open"
+signature = "Fs.open(path: str, mode: u32) -> Result<File, IoError>"
+args = ["path: str", "mode: u32"]
+returns = "Result<File, IoError>"
+borrow_mode = "borrow_buf"
+partial_io = "atomic_single_op"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "nonblocking"
+close_rollback_linearity = "linear_consume"
+replay_rule = "record_input"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "memory_only" }
+positive_example = "contracts/examples/pos_fs_handle.slime"
+negative_example = "contracts/examples/neg_fs_missing_cap.slime"
+
+[[ops]]
+id = 102
+cap = "Fs"
+cap_id = 2
+op_code = 102
+receiver = "handle"
+method = "read"
+c_abi_symbol = "slime_io_v1_fs_file_read"
+signature = "File.read(self, mut buf: [u8]) -> Result<usize, IoError>"
+args = ["mut buf: [u8]"]
+returns = "Result<usize, IoError>"
+borrow_mode = "borrow_mut_buf"
+partial_io = "short_read_allowed"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "cancellable_before_commit"
+close_rollback_linearity = "borrow_must_not_escape"
+replay_rule = "record_input"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "memory_only" }
+
+[[ops]]
+id = 103
+cap = "Fs"
+cap_id = 2
+op_code = 103
+receiver = "handle"
+method = "write"
+c_abi_symbol = "slime_io_v1_fs_file_write"
+signature = "File.write(mut self, buf: [u8]) -> Result<usize, IoError>"
+args = ["buf: [u8]"]
+returns = "Result<usize, IoError>"
+borrow_mode = "borrow_buf"
+partial_io = "short_write_allowed"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "cancellable_before_commit"
+close_rollback_linearity = "borrow_must_not_escape"
+replay_rule = "record_input"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "memory_only" }
+
+[[ops]]
+id = 104
+cap = "Fs"
+cap_id = 2
+op_code = 104
+receiver = "cap"
+method = "stat"
+c_abi_symbol = "slime_io_v1_fs_stat"
+signature = "Fs.stat(path: str) -> Result<FsMeta, IoError>"
+args = ["path: str"]
+returns = "Result<FsMeta, IoError>"
+borrow_mode = "borrow_buf"
+partial_io = "atomic_single_op"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "nonblocking"
+close_rollback_linearity = "n/a"
+replay_rule = "record_input"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "memory_only" }
+
+[[ops]]
+id = 105
+cap = "Fs"
+cap_id = 2
+op_code = 105
+receiver = "handle"
+method = "sync"
+c_abi_symbol = "slime_io_v1_fs_file_sync"
+signature = "File.sync(mut self) -> Result<(), IoError>"
+args = []
+returns = "Result<(), IoError>"
+borrow_mode = "borrow_mut_self"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "uninterruptible_finalize"
+close_rollback_linearity = "borrow_must_not_escape"
+replay_rule = "record_input"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "memory_only" }
+
+[[ops]]
+id = 106
+cap = "Fs"
+cap_id = 2
+op_code = 106
+receiver = "cap"
+method = "rename"
+c_abi_symbol = "slime_io_v1_fs_rename"
+signature = "Fs.rename(from: str, to: str) -> Result<(), IoError>"
+args = ["from: str", "to: str"]
+returns = "Result<(), IoError>"
+borrow_mode = "borrow_buf"
+partial_io = "atomic_single_op"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "cancellable_before_commit"
+close_rollback_linearity = "n/a"
+replay_rule = "record_input"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "memory_only" }
+
+[[ops]]
+id = 107
+cap = "Fs"
+cap_id = 2
+op_code = 107
+receiver = "handle"
+method = "close"
+c_abi_symbol = "slime_io_v1_fs_file_close"
+signature = "File.close(take self) -> Result<(), IoError>"
+args = []
+returns = "Result<(), IoError>"
+borrow_mode = "take_self"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "uninterruptible_finalize"
+close_rollback_linearity = "linear_consume"
+replay_rule = "record_input"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "memory_only" }
+negative_example = "contracts/examples/neg_fs_use_after_close.slime"
+
+[[ops]]
+id = 108
+cap = "Fs"
+cap_id = 2
+op_code = 108
+receiver = "cap"
+method = "sync_dir"
+c_abi_symbol = "slime_io_v1_fs_sync_dir"
+signature = "Fs.sync_dir(path: str) -> Result<(), IoError>"
+args = ["path: str"]
+returns = "Result<(), IoError>"
+borrow_mode = "borrow_buf"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "uninterruptible_finalize"
+close_rollback_linearity = "n/a"
+replay_rule = "record_input"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 109
+cap = "Fs"
+cap_id = 2
+op_code = 109
+receiver = "cap"
+method = "remove"
+c_abi_symbol = "slime_io_v1_fs_remove"
+signature = "Fs.remove(path: str) -> Result<(), IoError>"
+args = ["path: str"]
+returns = "Result<(), IoError>"
+borrow_mode = "borrow_buf"
+partial_io = "atomic_single_op"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "cancellable_before_commit"
+close_rollback_linearity = "n/a"
+replay_rule = "record_input"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "memory_only" }
+
+[[ops]]
+id = 110
+cap = "Fs"
+cap_id = 2
+op_code = 110
+receiver = "cap"
+method = "mkdir_all"
+c_abi_symbol = "slime_io_v1_fs_mkdir_all"
+signature = "Fs.mkdir_all(path: str) -> Result<(), IoError>"
+args = ["path: str"]
+returns = "Result<(), IoError>"
+borrow_mode = "borrow_buf"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "cancellable_before_commit"
+close_rollback_linearity = "n/a"
+replay_rule = "record_input"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "memory_only" }
+
+[[ops]]
+id = 111
+cap = "Fs"
+cap_id = 2
+op_code = 111
+receiver = "cap"
+method = "read_dir"
+c_abi_symbol = "slime_io_v1_fs_read_dir"
+signature = "Fs.read_dir(path: str) -> Result<Vec<String>, IoError>"
+args = ["path: str"]
+returns = "Result<Vec<String>, IoError>"
+borrow_mode = "borrow_buf"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "nonblocking"
+close_rollback_linearity = "n/a"
+replay_rule = "record_input"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "memory_only" }
+
+# ============================================================================
+# NETWORK OPERATIONS (IDs 201..=299; narrow bind/connect grants)
+# ============================================================================
+
+[[ops]]
+id = 201
+cap = "Net"
+cap_id = 3
+op_code = 201
+receiver = "cap"
+method = "tcp_listen"
+c_abi_symbol = "slime_net_v1_tcp_listen"
+signature = "Net.tcp_listen(addr: SockAddr) -> Result<TcpListener, IoError>"
+args = ["addr: SockAddr"]
+returns = "Result<TcpListener, IoError>"
+borrow_mode = "none"
+partial_io = "atomic_single_op"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "nonblocking"
+close_rollback_linearity = "linear_consume"
+replay_rule = "record_input"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+positive_example = "contracts/examples/pos_net_handle.slime"
+negative_example = "contracts/examples/neg_net_missing_cap.slime"
+
+[[ops]]
+id = 202
+cap = "Net"
+cap_id = 3
+op_code = 202
+receiver = "listener_handle"
+method = "local_addr"
+c_abi_symbol = "slime_net_v1_tcp_local_addr"
+signature = "TcpListener.local_addr(self) -> Result<SockAddr, IoError>"
+args = []
+returns = "Result<SockAddr, IoError>"
+borrow_mode = "borrow_self"
+partial_io = "atomic_single_op"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "nonblocking"
+close_rollback_linearity = "borrow_must_not_escape"
+replay_rule = "record_input"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 203
+cap = "Net"
+cap_id = 3
+op_code = 203
+receiver = "listener_handle"
+method = "accept"
+c_abi_symbol = "slime_net_v1_tcp_accept"
+signature = "TcpListener.accept(self, deadline_ns: u64) -> Result<(TcpStream, SockAddr), IoError>"
+args = ["deadline_ns: u64"]
+returns = "Result<(TcpStream, SockAddr), IoError>"
+borrow_mode = "borrow_self"
+partial_io = "atomic_single_op"
+deadline_unit = "monotonic_abs_ns"
+clock_domain = "monotonic"
+cancellation = "cancellable_park"
+close_rollback_linearity = "linear_consume"
+replay_rule = "record_input"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 204
+cap = "Net"
+cap_id = 3
+op_code = 204
+receiver = "cap"
+method = "tcp_connect"
+c_abi_symbol = "slime_net_v1_tcp_connect"
+signature = "Net.tcp_connect(addr: SockAddr, deadline_ns: u64) -> Result<TcpStream, IoError>"
+args = ["addr: SockAddr", "deadline_ns: u64"]
+returns = "Result<TcpStream, IoError>"
+borrow_mode = "none"
+partial_io = "atomic_single_op"
+deadline_unit = "monotonic_abs_ns"
+clock_domain = "monotonic"
+cancellation = "cancellable_park"
+close_rollback_linearity = "linear_consume"
+replay_rule = "record_input"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 205
+cap = "Net"
+cap_id = 3
+op_code = 205
+receiver = "stream_handle"
+method = "read"
+c_abi_symbol = "slime_net_v1_tcp_read"
+signature = "TcpStream.read(mut self, mut buf: [u8], deadline_ns: u64) -> Result<usize, IoError>"
+args = ["mut buf: [u8]", "deadline_ns: u64"]
+returns = "Result<usize, IoError>"
+borrow_mode = "borrow_mut_buf"
+partial_io = "short_read_allowed"
+deadline_unit = "monotonic_abs_ns"
+clock_domain = "monotonic"
+cancellation = "cancellable_park"
+close_rollback_linearity = "borrow_must_not_escape"
+replay_rule = "record_input"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 206
+cap = "Net"
+cap_id = 3
+op_code = 206
+receiver = "stream_handle"
+method = "write"
+c_abi_symbol = "slime_net_v1_tcp_write"
+signature = "TcpStream.write(mut self, buf: [u8], deadline_ns: u64) -> Result<usize, IoError>"
+args = ["buf: [u8]", "deadline_ns: u64"]
+returns = "Result<usize, IoError>"
+borrow_mode = "borrow_buf"
+partial_io = "short_write_allowed"
+deadline_unit = "monotonic_abs_ns"
+clock_domain = "monotonic"
+cancellation = "cancellable_park"
+close_rollback_linearity = "borrow_must_not_escape"
+replay_rule = "record_input"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 207
+cap = "Net"
+cap_id = 3
+op_code = 207
+receiver = "stream_handle"
+method = "poll_ready"
+c_abi_symbol = "slime_net_v1_tcp_poll_ready"
+signature = "TcpStream.poll_ready(self, interest: u32, deadline_ns: u64) -> Result<u32, IoError>"
+args = ["interest: u32", "deadline_ns: u64"]
+returns = "Result<u32, IoError>"
+borrow_mode = "borrow_self"
+partial_io = "atomic_single_op"
+deadline_unit = "monotonic_abs_ns"
+clock_domain = "monotonic"
+cancellation = "cancellable_park"
+close_rollback_linearity = "borrow_must_not_escape"
+replay_rule = "record_input"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 208
+cap = "Net"
+cap_id = 3
+op_code = 208
+receiver = "stream_handle"
+method = "shutdown_write"
+c_abi_symbol = "slime_net_v1_tcp_shutdown_write"
+signature = "TcpStream.shutdown_write(mut self) -> Result<(), IoError>"
+args = []
+returns = "Result<(), IoError>"
+borrow_mode = "borrow_mut_self"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "uninterruptible_finalize"
+close_rollback_linearity = "borrow_must_not_escape"
+replay_rule = "record_input"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 209
+cap = "Net"
+cap_id = 3
+op_code = 209
+receiver = "stream_handle"
+method = "close"
+c_abi_symbol = "slime_net_v1_tcp_close"
+signature = "TcpStream.close(take self) -> Result<(), IoError>"
+args = []
+returns = "Result<(), IoError>"
+borrow_mode = "take_self"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "uninterruptible_finalize"
+close_rollback_linearity = "linear_consume"
+replay_rule = "record_input"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 210
+cap = "Net"
+cap_id = 3
+op_code = 210
+receiver = "listener_handle"
+method = "close"
+c_abi_symbol = "slime_net_v1_listener_close"
+signature = "TcpListener.close(take self) -> Result<(), IoError>"
+args = []
+returns = "Result<(), IoError>"
+borrow_mode = "take_self"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "uninterruptible_finalize"
+close_rollback_linearity = "linear_consume"
+replay_rule = "record_input"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+# ============================================================================
+# DATABASE OPERATIONS (IDs 301..=399; SQLite WAL+FULL default, owned handles)
+# ============================================================================
+
+[[ops]]
+id = 301
+cap = "Db"
+cap_id = 9
+op_code = 301
+receiver = "cap"
+method = "open"
+c_abi_symbol = "slime_store_v1_open"
+signature = "Db.open(path: str, busy_deadline_ns: u64) -> Result<DbConn, DbError>"
+args = ["path: str", "busy_deadline_ns: u64"]
+returns = "Result<DbConn, DbError>"
+borrow_mode = "borrow_buf"
+partial_io = "atomic_single_op"
+deadline_unit = "monotonic_abs_ns"
+clock_domain = "monotonic"
+cancellation = "cancellable_before_commit"
+close_rollback_linearity = "linear_consume"
+replay_rule = "record_prestate_and_outcome"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+positive_example = "contracts/examples/pos_db_tx.slime"
+negative_example = "contracts/examples/neg_db_double_commit.slime"
+
+[[ops]]
+id = 302
+cap = "Db"
+cap_id = 9
+op_code = 302
+receiver = "handle"
+method = "close"
+c_abi_symbol = "slime_store_v1_close"
+signature = "DbConn.close(take self) -> Result<(), DbError>"
+args = []
+returns = "Result<(), DbError>"
+borrow_mode = "take_self"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "uninterruptible_finalize"
+close_rollback_linearity = "linear_consume"
+replay_rule = "record_prestate_and_outcome"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 303
+cap = "Db"
+cap_id = 9
+op_code = 303
+receiver = "handle"
+method = "prepare"
+c_abi_symbol = "slime_store_v1_prepare"
+signature = "DbConn.prepare(self, sql: str) -> Result<DbStmt, DbError>"
+args = ["sql: str"]
+returns = "Result<DbStmt, DbError>"
+borrow_mode = "borrow_self"
+partial_io = "atomic_single_op"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "nonblocking"
+close_rollback_linearity = "linear_consume"
+replay_rule = "record_prestate_and_outcome"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 304
+cap = "Db"
+cap_id = 9
+op_code = 304
+receiver = "stmt_handle"
+method = "bind_i64"
+c_abi_symbol = "slime_store_v1_bind_i64"
+signature = "DbStmt.bind_i64(mut self, idx: i32, val: i64) -> Result<(), DbError>"
+args = ["idx: i32", "val: i64"]
+returns = "Result<(), DbError>"
+borrow_mode = "borrow_mut_self"
+partial_io = "atomic_single_op"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "nonblocking"
+close_rollback_linearity = "borrow_must_not_escape"
+replay_rule = "record_prestate_and_outcome"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 305
+cap = "Db"
+cap_id = 9
+op_code = 305
+receiver = "stmt_handle"
+method = "bind_f64"
+c_abi_symbol = "slime_store_v1_bind_f64"
+signature = "DbStmt.bind_f64(mut self, idx: i32, val: f64) -> Result<(), DbError>"
+args = ["idx: i32", "val: f64"]
+returns = "Result<(), DbError>"
+borrow_mode = "borrow_mut_self"
+partial_io = "atomic_single_op"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "nonblocking"
+close_rollback_linearity = "borrow_must_not_escape"
+replay_rule = "record_prestate_and_outcome"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 306
+cap = "Db"
+cap_id = 9
+op_code = 306
+receiver = "stmt_handle"
+method = "bind_text"
+c_abi_symbol = "slime_store_v1_bind_text"
+signature = "DbStmt.bind_text(mut self, idx: i32, text: str) -> Result<(), DbError>"
+args = ["idx: i32", "text: str"]
+returns = "Result<(), DbError>"
+borrow_mode = "borrow_buf"
+partial_io = "atomic_single_op"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "nonblocking"
+close_rollback_linearity = "borrow_must_not_escape"
+replay_rule = "record_prestate_and_outcome"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 307
+cap = "Db"
+cap_id = 9
+op_code = 307
+receiver = "stmt_handle"
+method = "bind_blob"
+c_abi_symbol = "slime_store_v1_bind_blob"
+signature = "DbStmt.bind_blob(mut self, idx: i32, data: [u8]) -> Result<(), DbError>"
+args = ["idx: i32", "data: [u8]"]
+returns = "Result<(), DbError>"
+borrow_mode = "borrow_buf"
+partial_io = "atomic_single_op"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "nonblocking"
+close_rollback_linearity = "borrow_must_not_escape"
+replay_rule = "record_prestate_and_outcome"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 308
+cap = "Db"
+cap_id = 9
+op_code = 308
+receiver = "stmt_handle"
+method = "bind_null"
+c_abi_symbol = "slime_store_v1_bind_null"
+signature = "DbStmt.bind_null(mut self, idx: i32) -> Result<(), DbError>"
+args = ["idx: i32"]
+returns = "Result<(), DbError>"
+borrow_mode = "borrow_mut_self"
+partial_io = "atomic_single_op"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "nonblocking"
+close_rollback_linearity = "borrow_must_not_escape"
+replay_rule = "record_prestate_and_outcome"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 309
+cap = "Db"
+cap_id = 9
+op_code = 309
+receiver = "stmt_handle"
+method = "query"
+c_abi_symbol = "slime_store_v1_query_owned"
+signature = "DbStmt.query(mut self, deadline_ns: u64) -> Result<DbRows, DbError>"
+args = ["deadline_ns: u64"]
+returns = "Result<DbRows, DbError>"
+borrow_mode = "borrow_mut_self"
+partial_io = "all_or_error"
+deadline_unit = "monotonic_abs_ns"
+clock_domain = "monotonic"
+cancellation = "cancellable_before_commit"
+close_rollback_linearity = "borrow_must_not_escape"
+replay_rule = "record_prestate_and_outcome"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 310
+cap = "Db"
+cap_id = 9
+op_code = 310
+receiver = "stmt_handle"
+method = "exec"
+c_abi_symbol = "slime_store_v1_stmt_exec"
+signature = "DbStmt.exec(mut self, deadline_ns: u64) -> Result<u64, DbError>"
+args = ["deadline_ns: u64"]
+returns = "Result<u64, DbError>"
+borrow_mode = "borrow_mut_self"
+partial_io = "all_or_error"
+deadline_unit = "monotonic_abs_ns"
+clock_domain = "monotonic"
+cancellation = "cancellable_before_commit"
+close_rollback_linearity = "borrow_must_not_escape"
+replay_rule = "record_prestate_and_outcome"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 311
+cap = "Db"
+cap_id = 9
+op_code = 311
+receiver = "stmt_handle"
+method = "finalize"
+c_abi_symbol = "slime_store_v1_finalize"
+signature = "DbStmt.finalize(take self) -> Result<(), DbError>"
+args = []
+returns = "Result<(), DbError>"
+borrow_mode = "take_self"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "uninterruptible_finalize"
+close_rollback_linearity = "linear_consume"
+replay_rule = "record_prestate_and_outcome"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 317
+cap = "Db"
+cap_id = 9
+op_code = 317
+receiver = "handle"
+method = "begin_tx"
+c_abi_symbol = "slime_store_v1_begin_immediate"
+signature = "DbConn.begin_tx(mut self, deadline_ns: u64) -> Result<DbTx, DbError>"
+args = ["deadline_ns: u64"]
+returns = "Result<DbTx, DbError>"
+borrow_mode = "borrow_mut_self"
+partial_io = "atomic_single_op"
+deadline_unit = "monotonic_abs_ns"
+clock_domain = "monotonic"
+cancellation = "cancellable_before_commit"
+close_rollback_linearity = "rollback_on_early_exit_trap_cancel"
+replay_rule = "record_prestate_and_outcome"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 318
+cap = "Db"
+cap_id = 9
+op_code = 318
+receiver = "tx_handle"
+method = "commit"
+c_abi_symbol = "slime_store_v1_commit"
+signature = "DbTx.commit(take self) -> Result<(), DbError>"
+args = []
+returns = "Result<(), DbError>"
+borrow_mode = "take_self"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "uninterruptible_finalize"
+close_rollback_linearity = "linear_consume"
+replay_rule = "record_prestate_and_outcome"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+negative_example = "contracts/examples/neg_db_double_commit.slime"
+
+[[ops]]
+id = 319
+cap = "Db"
+cap_id = 9
+op_code = 319
+receiver = "tx_handle"
+method = "rollback"
+c_abi_symbol = "slime_store_v1_rollback"
+signature = "DbTx.rollback(take self) -> Result<(), DbError>"
+args = []
+returns = "Result<(), DbError>"
+borrow_mode = "take_self"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "uninterruptible_finalize"
+close_rollback_linearity = "linear_consume"
+replay_rule = "record_prestate_and_outcome"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 322
+cap = "Db"
+cap_id = 9
+op_code = 322
+receiver = "handle"
+method = "set_busy_deadline"
+c_abi_symbol = "slime_store_v1_set_busy_deadline"
+signature = "DbConn.set_busy_deadline(mut self, deadline_ns: u64) -> Result<(), DbError>"
+args = ["deadline_ns: u64"]
+returns = "Result<(), DbError>"
+borrow_mode = "borrow_mut_self"
+partial_io = "atomic_single_op"
+deadline_unit = "monotonic_abs_ns"
+clock_domain = "monotonic"
+cancellation = "nonblocking"
+close_rollback_linearity = "borrow_must_not_escape"
+replay_rule = "record_prestate_and_outcome"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 323
+cap = "Db"
+cap_id = 9
+op_code = 323
+receiver = "handle"
+method = "schema_version"
+c_abi_symbol = "slime_store_v1_schema_version"
+signature = "DbConn.schema_version(self) -> Result<u64, DbError>"
+args = []
+returns = "Result<u64, DbError>"
+borrow_mode = "borrow_self"
+partial_io = "atomic_single_op"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "nonblocking"
+close_rollback_linearity = "borrow_must_not_escape"
+replay_rule = "record_prestate_and_outcome"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 324
+cap = "Db"
+cap_id = 9
+op_code = 324
+receiver = "rows_handle"
+method = "col_count"
+c_abi_symbol = "slime_store_v1_rows_col_count"
+c_abi_sig = "int slime_store_v1_rows_col_count(slime_store_handle_t rows, uint32_t *out_cols)"
+signature = "DbRows.col_count(self) -> u32"
+args = []
+returns = "u32"
+borrow_mode = "borrow_self"
+partial_io = "atomic_single_op"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "nonblocking"
+close_rollback_linearity = "borrow_must_not_escape"
+replay_rule = "record_prestate_and_outcome"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 325
+cap = "Db"
+cap_id = 9
+op_code = 325
+receiver = "rows_handle"
+method = "row_count"
+c_abi_symbol = "slime_store_v1_rows_row_count"
+c_abi_sig = "int slime_store_v1_rows_row_count(slime_store_handle_t rows, uint32_t *out_rows)"
+signature = "DbRows.row_count(self) -> u32"
+args = []
+returns = "u32"
+borrow_mode = "borrow_self"
+partial_io = "atomic_single_op"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "nonblocking"
+close_rollback_linearity = "borrow_must_not_escape"
+replay_rule = "record_prestate_and_outcome"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 326
+cap = "Db"
+cap_id = 9
+op_code = 326
+receiver = "rows_handle"
+method = "col_name"
+c_abi_symbol = "slime_store_v1_rows_col_name"
+c_abi_sig = "int slime_store_v1_rows_col_name(slime_store_handle_t rows, uint32_t col, const char **out_name, size_t *out_len)"
+signature = "DbRows.col_name(self, col: u32) -> Result<String, DbError>"
+args = ["col: u32"]
+returns = "Result<String, DbError>"
+borrow_mode = "borrow_self"
+partial_io = "atomic_single_op"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "nonblocking"
+close_rollback_linearity = "borrow_must_not_escape"
+replay_rule = "record_prestate_and_outcome"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 327
+cap = "Db"
+cap_id = 9
+op_code = 327
+receiver = "rows_handle"
+method = "cell_type"
+c_abi_symbol = "slime_store_v1_rows_cell_type"
+c_abi_sig = "int slime_store_v1_rows_cell_type(slime_store_handle_t rows, uint32_t row, uint32_t col, uint8_t *out_type)"
+signature = "DbRows.cell_type(self, row: u32, col: u32) -> Result<u32, DbError>"
+args = ["row: u32", "col: u32"]
+returns = "Result<u32, DbError>"
+borrow_mode = "borrow_self"
+partial_io = "atomic_single_op"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "nonblocking"
+close_rollback_linearity = "borrow_must_not_escape"
+replay_rule = "record_prestate_and_outcome"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 328
+cap = "Db"
+cap_id = 9
+op_code = 328
+receiver = "rows_handle"
+method = "cell_i64"
+c_abi_symbol = "slime_store_v1_rows_cell_i64"
+c_abi_sig = "int slime_store_v1_rows_cell_i64(slime_store_handle_t rows, uint32_t row, uint32_t col, int64_t *out_val)"
+signature = "DbRows.cell_i64(self, row: u32, col: u32) -> Result<i64, DbError>"
+args = ["row: u32", "col: u32"]
+returns = "Result<i64, DbError>"
+borrow_mode = "borrow_self"
+partial_io = "atomic_single_op"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "nonblocking"
+close_rollback_linearity = "borrow_must_not_escape"
+replay_rule = "record_prestate_and_outcome"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 329
+cap = "Db"
+cap_id = 9
+op_code = 329
+receiver = "rows_handle"
+method = "cell_f64"
+c_abi_symbol = "slime_store_v1_rows_cell_f64"
+c_abi_sig = "int slime_store_v1_rows_cell_f64(slime_store_handle_t rows, uint32_t row, uint32_t col, double *out_val)"
+signature = "DbRows.cell_f64(self, row: u32, col: u32) -> Result<f64, DbError>"
+args = ["row: u32", "col: u32"]
+returns = "Result<f64, DbError>"
+borrow_mode = "borrow_self"
+partial_io = "atomic_single_op"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "nonblocking"
+close_rollback_linearity = "borrow_must_not_escape"
+replay_rule = "record_prestate_and_outcome"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 330
+cap = "Db"
+cap_id = 9
+op_code = 330
+receiver = "rows_handle"
+method = "cell_bytes"
+c_abi_symbol = "slime_store_v1_rows_cell_bytes"
+c_abi_sig = "int slime_store_v1_rows_cell_bytes(slime_store_handle_t rows, uint32_t row, uint32_t col, const uint8_t **out_ptr, size_t *out_len)"
+signature = "DbRows.cell_bytes(self, row: u32, col: u32) -> Result<Vec<u8>, DbError>"
+args = ["row: u32", "col: u32"]
+returns = "Result<Vec<u8>, DbError>"
+borrow_mode = "borrow_self"
+partial_io = "atomic_single_op"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "nonblocking"
+close_rollback_linearity = "borrow_must_not_escape"
+replay_rule = "record_prestate_and_outcome"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 331
+cap = "Db"
+cap_id = 9
+op_code = 331
+receiver = "rows_handle"
+method = "free"
+c_abi_symbol = "slime_store_v1_rows_free"
+c_abi_sig = "int slime_store_v1_rows_free(slime_store_handle_t rows)"
+signature = "DbRows.free(take self) -> Result<(), DbError>"
+args = []
+returns = "Result<(), DbError>"
+borrow_mode = "take_self"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "uninterruptible_finalize"
+close_rollback_linearity = "linear_consume"
+replay_rule = "record_prestate_and_outcome"
+since = "0.0.7"
+status = "planned_v007"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+# ============================================================================
+# CHANNEL OPERATIONS (IDs 401..=499; v0.0.6 preserved + v0.0.7 owned/wait ops)
+# ============================================================================
+
+[[ops]]
+id = 401
+cap = "Chan"
+cap_id = 10
+op_code = 401
+receiver = "static"
+method = "bounded"
+c_abi_symbol = "slime_chan_create"
+signature = "Chan.bounded<T: Send>(capacity: usize) -> Chan<T>"
+args = ["capacity: usize"]
+returns = "Chan<T>"
+borrow_mode = "none"
+partial_io = "atomic_single_op"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "nonblocking"
+close_rollback_linearity = "n/a"
+replay_rule = "deterministic_in_memory"
+since = "0.0.6"
+status = "active"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "supported" }
+positive_example = "contracts/examples/pos_chan_v006.slime"
+negative_example = "contracts/examples/neg_chan_send_borrow.slime"
+
+[[ops]]
+id = 402
+cap = "Chan"
+cap_id = 10
+op_code = 402
+receiver = "chan"
+method = "send"
+c_abi_symbol = "slime_chan_try_send"
+signature = "Chan<T>.send(self, take value: T) -> bool"
+args = ["take value: T"]
+returns = "bool"
+borrow_mode = "take_payload"
+partial_io = "atomic_single_op"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "nonblocking"
+close_rollback_linearity = "n/a"
+unchecked_result_diagnostic = "W0401"
+replay_rule = "record_order"
+since = "0.0.6"
+status = "active"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "supported" }
+positive_example = "contracts/examples/pos_chan_v006.slime"
+negative_example = "contracts/examples/neg_chan_send_borrow.slime"
+
+[[ops]]
+id = 403
+cap = "Chan"
+cap_id = 10
+op_code = 403
+receiver = "chan"
+method = "recv"
+c_abi_symbol = "slime_chan_try_recv"
+signature = "Chan<T>.recv(self) -> Option<T>"
+args = []
+returns = "Option<T>"
+borrow_mode = "borrow_self"
+partial_io = "atomic_single_op"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "nonblocking"
+close_rollback_linearity = "n/a"
+replay_rule = "record_order"
+since = "0.0.6"
+status = "active"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "supported" }
+positive_example = "contracts/examples/pos_chan_v006.slime"
+
+[[ops]]
+id = 404
+cap = "Chan"
+cap_id = 10
+op_code = 404
+receiver = "chan"
+method = "try_recv"
+c_abi_symbol = "slime_chan_try_recv"
+signature = "Chan<T>.try_recv(self) -> i32"
+args = []
+returns = "i32"
+borrow_mode = "borrow_self"
+partial_io = "atomic_single_op"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "nonblocking"
+close_rollback_linearity = "n/a"
+replay_rule = "record_order"
+since = "0.0.6"
+status = "active"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "supported" }
+positive_example = "contracts/examples/pos_chan_v006.slime"
+
+[[ops]]
+id = 405
+cap = "Chan"
+cap_id = 10
+op_code = 405
+receiver = "chan"
+method = "close"
+c_abi_symbol = "slime_chan_close"
+signature = "Chan<T>.close(self)"
+args = []
+returns = "()"
+borrow_mode = "borrow_self"
+partial_io = "atomic_single_op"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "nonblocking"
+close_rollback_linearity = "n/a"
+replay_rule = "record_order"
+since = "0.0.6"
+status = "active"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "supported" }
+positive_example = "contracts/examples/pos_chan_v006.slime"
+
+[[ops]]
+id = 406
+cap = "Chan"
+cap_id = 10
+op_code = 406
+receiver = "chan"
+method = "recv_state"
+c_abi_symbol = "slime_chan_recv_state"
+signature = "Chan<T>.recv_state(self) -> RecvState<T>"
+args = []
+returns = "RecvState<T>"
+borrow_mode = "borrow_self"
+partial_io = "atomic_single_op"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "nonblocking"
+close_rollback_linearity = "n/a"
+replay_rule = "record_order"
+since = "0.0.7"
+status = "active"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "supported" }
+positive_example = "contracts/examples/pos_chan_recv_state.slime"
+negative_example = "contracts/examples/neg_chan_send_borrow.slime"
+
+[[ops]]
+id = 407
+cap = "Chan"
+cap_id = 10
+op_code = 407
+receiver = "chan"
+method = "try_send_owned"
+c_abi_symbol = "slime_chan_try_send_owned"
+signature = "Chan<T>.try_send_owned(self, take value: T) -> SendOwnedResult<T>"
+args = ["take value: T"]
+returns = "SendOwnedResult<T>"
+borrow_mode = "take_payload"
+partial_io = "atomic_single_op"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "nonblocking"
+close_rollback_linearity = "n/a"
+unchecked_result_diagnostic = "W0401"
+replay_rule = "record_order"
+since = "0.0.7"
+status = "active"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "supported" }
+positive_example = "contracts/examples/pos_chan_try_send_owned.slime"
+negative_example = "contracts/examples/neg_chan_unchecked_send.slime"
+
+[[ops]]
+id = 408
+cap = "Chan"
+cap_id = 10
+op_code = 408
+receiver = "chan"
+method = "recv_wait"
+c_abi_symbol = "slime_chan_recv_wait"
+signature = "Chan<T>.recv_wait(self, deadline_ns: u64) -> RecvWaitResult<T>"
+args = ["deadline_ns: u64"]
+returns = "RecvWaitResult<T>"
+borrow_mode = "borrow_self"
+partial_io = "atomic_single_op"
+deadline_unit = "monotonic_abs_ns"
+clock_domain = "monotonic"
+cancellation = "cancellable_park"
+close_rollback_linearity = "n/a"
+replay_rule = "record_order"
+since = "0.0.7"
+status = "active"
+backends = { vm = "diagnostic_unsupported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+positive_example = "contracts/examples/pos_chan_wait.slime"
+
+[[ops]]
+id = 409
+cap = "Chan"
+cap_id = 10
+op_code = 409
+receiver = "chan"
+method = "send_wait"
+c_abi_symbol = "slime_chan_send_wait"
+signature = "Chan<T>.send_wait(self, take value: T, deadline_ns: u64) -> SendWaitResult<T>"
+args = ["take value: T", "deadline_ns: u64"]
+returns = "SendWaitResult<T>"
+borrow_mode = "take_payload"
+partial_io = "atomic_single_op"
+deadline_unit = "monotonic_abs_ns"
+clock_domain = "monotonic"
+cancellation = "cancellable_park"
+close_rollback_linearity = "n/a"
+unchecked_result_diagnostic = "W0401"
+replay_rule = "record_order"
+since = "0.0.7"
+status = "active"
+backends = { vm = "diagnostic_unsupported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+positive_example = "contracts/examples/pos_chan_wait.slime"
+negative_example = "contracts/examples/neg_chan_unchecked_send.slime"
+
+[[ops]]
+id = 410
+cap = "Chan"
+cap_id = 10
+op_code = 410
+receiver = "static"
+method = "rendezvous"
+c_abi_symbol = "slime_chan_create"
+signature = "Chan.rendezvous<T: Send>() -> Chan<T>"
+args = []
+returns = "Chan<T>"
+borrow_mode = "none"
+partial_io = "atomic_single_op"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "nonblocking"
+close_rollback_linearity = "n/a"
+replay_rule = "deterministic_in_memory"
+since = "0.0.7"
+status = "active"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "supported" }
+positive_example = "contracts/examples/pos_chan_rendezvous.slime"
+
+# ============================================================================
+# TASK OPERATIONS (IDs 501..=599)
+# ============================================================================
+
+[[ops]]
+id = 501
+cap = "Task"
+cap_id = 11
+op_code = 501
+receiver = "scope"
+method = "spawn"
+c_abi_symbol = "slime_task_scope_spawn"
+signature = "tasks { spawn { ... } }"
+args = ["body: () -> ()"]
+returns = "()"
+borrow_mode = "none"
+partial_io = "atomic_single_op"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "cancellable_park"
+close_rollback_linearity = "n/a"
+replay_rule = "record_order"
+since = "0.0.6"
+status = "active"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "supported" }
+
+[[ops]]
+id = 502
+cap = "Task"
+cap_id = 11
+op_code = 502
+receiver = "scope"
+method = "join_all"
+c_abi_symbol = "slime_task_scope_join_all"
+signature = "tasks { ... }"
+args = []
+returns = "()"
+borrow_mode = "none"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "cancellable_park"
+close_rollback_linearity = "n/a"
+replay_rule = "record_order"
+since = "0.0.6"
+status = "active"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "supported" }
+
+[[ops]]
+id = 503
+cap = "Task"
+cap_id = 11
+op_code = 503
+receiver = "scope"
+method = "cancel_all"
+c_abi_symbol = "slime_task_scope_cancel_all"
+signature = "internal cancel_all"
+args = []
+returns = "()"
+borrow_mode = "none"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "uninterruptible_finalize"
+close_rollback_linearity = "n/a"
+replay_rule = "record_order"
+since = "0.0.6"
+status = "active"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "supported" }

@@ -1035,6 +1035,13 @@ impl<'m> Vm<'m> {
                 self.chans.insert(id, VmChan { cap, closed: false, buf: VecDeque::with_capacity(cap.min(64)) });
                 Ok(Value::U64(id))
             }
+            MirIntrinsic::ChanNewRendezvous { .. } => {
+                let id = self.next_sync_id;
+                self.next_sync_id += 1;
+                self.alloc_count += 1;
+                self.chans.insert(id, VmChan { cap: 0, closed: false, buf: VecDeque::new() });
+                Ok(Value::U64(id))
+            }
             MirIntrinsic::ChanSend { .. } => {
                 let h = arg_u64(&args, 0, "ChanSend")?;
                 let item = args.get(1).cloned().ok_or_else(|| VmError::Runtime("ChanSend expects item".into()))?;
@@ -1049,6 +1056,26 @@ impl<'m> Vm<'m> {
                 }
                 ch.buf.push_back(item);
                 Ok(Value::Bool(true))
+            }
+            MirIntrinsic::ChanTrySendOwned { .. } => {
+                let h = arg_u64(&args, 0, "ChanTrySendOwned")?;
+                let item = args.get(1).cloned().ok_or_else(|| VmError::Runtime("ChanTrySendOwned expects item".into()))?;
+                let Some(Value::Ref(rej_rt)) = args.get(2).cloned() else {
+                    return Err(VmError::Runtime("ChanTrySendOwned expects &mut T out_rejected".into()));
+                };
+                let Some(ch) = self.chans.get_mut(&h) else {
+                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "Chan dropped", span));
+                };
+                if ch.closed {
+                    self.write_ref_simple(&rej_rt, item, span)?;
+                    return Ok(Value::I32(-1));
+                }
+                if ch.buf.len() >= ch.cap {
+                    self.write_ref_simple(&rej_rt, item, span)?;
+                    return Ok(Value::I32(0));
+                }
+                ch.buf.push_back(item);
+                Ok(Value::I32(1))
             }
             MirIntrinsic::ChanRecv { .. } => {
                 let h = arg_u64(&args, 0, "ChanRecv")?;
@@ -1065,7 +1092,7 @@ impl<'m> Vm<'m> {
                     Ok(Value::Bool(false))
                 }
             }
-            MirIntrinsic::ChanTryRecv { .. } => {
+            MirIntrinsic::ChanTryRecv { .. } | MirIntrinsic::ChanRecvState { .. } => {
                 let h = arg_u64(&args, 0, "ChanTryRecv")?;
                 let Some(Value::Ref(rt)) = args.get(1).cloned() else {
                     return Err(VmError::Runtime("ChanTryRecv expects &mut T".into()));
@@ -1081,6 +1108,11 @@ impl<'m> Vm<'m> {
                 } else {
                     Ok(Value::I32(0))
                 }
+            }
+            MirIntrinsic::ChanRecvWait { .. } | MirIntrinsic::ChanSendWait { .. } => {
+                Err(VmError::Runtime(
+                    "[E0426] Chan.recv_wait / Chan.send_wait require parked-task resumption, which is unavailable on the single-threaded VM (use Chan.recv_state / Chan.try_send_owned, or run on --backend jit|native)".into(),
+                ))
             }
             MirIntrinsic::ChanClose => {
                 let h = arg_u64(&args, 0, "ChanClose")?;
@@ -1524,6 +1556,16 @@ impl<'m> Vm<'m> {
         caps: &mut dyn CapabilityProvider,
         tracer: &mut Option<&mut dyn WriteTraceHook>,
     ) -> Result<Value, VmError> {
+        if self.module.functions.iter().any(|f| {
+            matches!(
+                f.intrinsic,
+                Some(MirIntrinsic::ChanRecvWait { .. } | MirIntrinsic::ChanSendWait { .. })
+            )
+        }) {
+            return Err(VmError::Runtime(
+                "[E0426] Chan.recv_wait / Chan.send_wait require parked-task resumption, which is unavailable on the single-threaded VM (use Chan.recv_state / Chan.try_send_owned, or run on --backend jit|native)".into(),
+            ));
+        }
         self.run_nested_call(func_id, args, Span::synthetic(), caps, tracer)
     }
 

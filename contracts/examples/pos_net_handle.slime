@@ -1,0 +1,7 @@
+pub fn open_listener(addr: SockAddr) -> Result<(), IoError> uses { Net } {
+    let listener = Net.tcp_listen(addr)?
+    let local = listener.local_addr()
+    let closed = listener.close()
+    let _ = local?
+    closed
+}

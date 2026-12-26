@@ -24,6 +24,10 @@ fn interior_mut_inner(hir: &HirModule, ty: &Ty, visited: &mut HashSet<DefId>) ->
         Ty::MutPtr(_) => Some("raw mutable pointer `MutPtr<T>`".to_owned()),
         Ty::Lock(_) => Some("interior lock `Lock<T>`".to_owned()),
         Ty::Chan(_) => Some("mutable channel `Chan<T>`".to_owned()),
+        Ty::BuiltinHandle(h) => Some(format!("`@linear` handle `{}`", h.name())),
+        Ty::RecvState(t) | Ty::SendOwnedResult(t) | Ty::RecvWaitResult(t) | Ty::SendWaitResult(t) => {
+            interior_mut_inner(hir, t, visited)
+        }
         Ty::AtomicU64 | Ty::AtomicBool => Some("atomic cell".to_owned()),
         Ty::Named(did, args) => {
             if let Some(s) = hir.structs.get(did) {

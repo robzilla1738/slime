@@ -407,3 +407,93 @@ int main(int argc, char **argv) {
         assert_eq!(status.code(), Some(100 + TrapCode::Panic as i32), "{flag}");
     }
 }
+
+#[test]
+fn native_instruction_trap_and_lock_callback_preserve_exact_trap_code() {
+    let source = r#"
+fn div_trap(fail: bool) -> i32 {
+    let z = if fail { 0i32 } else { 2i32 }
+    14i32 / z
+}
+fn lock_trap(lk: Lock<i32>, fail: bool) -> i32 {
+    let r = lk.with(|mut v| {
+        let z = if fail { 0i32 } else { 1i32 }
+        let out = 42i32 / z
+        v = out
+        out.to_i64()
+    })
+    r.to_i32()
+}
+pub fn observe_div(fail: bool) -> i32 {
+    let lk = Lock.new(0i32)
+    let _ = lk.with(|mut v| { v = 7i32; 7i64 })
+    tasks {
+        spawn { let _ = div_trap(fail) }
+        spawn { let _ = div_trap(false) }
+    }
+    7i32
+}
+pub fn observe_lock(fail: bool) -> i32 {
+    let lk = Lock.new(0i32)
+    tasks {
+        spawn { let _ = lock_trap(lk, fail) }
+    }
+    7i32
+}
+"#;
+    let mut module = slime_lower::compile_to_mir("task_inst_trap", source).expect("compile");
+    slime_lower::verify_mir(&mut module).expect("verify");
+    let harness = r#"
+#include <stdint.h>
+#include <stdlib.h>
+extern int32_t observe_div(_Bool fail);
+extern int32_t observe_lock(_Bool fail);
+void __slime_trap(int32_t code) { _Exit(100 + code); }
+void __slime_trap_site(int32_t code, int32_t site, int64_t v0, int64_t v1) {
+    (void)code; (void)site; (void)v1;
+    _Exit(100 + (int)v0);
+}
+void __slime_set_trap_site_id(int32_t site) { (void)site; }
+void __slime_frame_set_site(int32_t depth, int32_t site) { (void)depth; (void)site; }
+int32_t __slime_frame_push(int32_t fid) { (void)fid; return 0; }
+void __slime_frame_restore(int32_t depth) { (void)depth; }
+int main(int argc, char **argv) {
+    if (observe_div(0) != 7) return 2;
+    if (observe_lock(0) != 7) return 3;
+    if (argc > 1) observe_lock(1);
+    else observe_div(1);
+    return 4;
+}
+"#;
+    let dir = std::env::temp_dir().join(format!("slime-inst-trap-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    let main_c = dir.join("main.c");
+    let ll = dir.join("mod.ll");
+    let exe = dir.join("mod").with_extension(std::env::consts::EXE_EXTENSION);
+    std::fs::write(&main_c, harness).expect("write harness");
+    for (opt_level, flag) in [(slime_llvm::OptLevel::O0, "-O0"), (slime_llvm::OptLevel::O3, "-O3")] {
+        let opts = slime_llvm::CodegenOptions {
+            target: slime_llvm::Target::Native,
+            trap_mode: slime_llvm::TrapMode::TrapSite,
+            opt_level,
+            ..Default::default()
+        };
+        let emitted = slime_llvm::emit_module(&module, &opts).expect("emit");
+        std::fs::write(&ll, emitted.llvm_ir).expect("write ll");
+        let built = std::process::Command::new("clang")
+            .args([flag, "-std=c11", "-pthread", "-Wno-override-module"])
+            .arg(&ll)
+            .arg(&main_c)
+            .arg("../../runtime/slime-rt-tasks/slime_tasks.c")
+            .arg("-o")
+            .arg(&exe)
+            .status()
+            .expect("clang");
+        assert!(built.success(), "{flag}");
+        let div_st = std::process::Command::new(&exe).status().expect("run div");
+        assert_eq!(div_st.code(), Some(100 + TrapCode::DivideByZero as i32), "div {flag}");
+        let lock_st = std::process::Command::new(&exe).arg("lock").status().expect("run lock");
+        assert_eq!(lock_st.code(), Some(100 + TrapCode::DivideByZero as i32), "lock {flag}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

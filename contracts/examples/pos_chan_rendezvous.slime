@@ -1,0 +1,16 @@
+pub fn main() {
+    let ch: Chan<i32> = Chan.rendezvous()
+    match ch.try_send_owned(5i32) {
+        SendOwnedResult.Full(v) => { assert v == 5i32 },
+        _ => { assert false },
+    }
+    match ch.recv_state() {
+        RecvState.Empty => (),
+        _ => { assert false },
+    }
+    ch.close()
+    match ch.recv_state() {
+        RecvState.Closed => (),
+        _ => { assert false },
+    }
+}

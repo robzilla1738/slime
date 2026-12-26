@@ -922,9 +922,14 @@ fn verify_function(module: &Module, func: &Function, diags: &mut Vec<MirDiagnost
             | crate::ir::MirIntrinsic::AtomicBoolSwap
             | crate::ir::MirIntrinsic::AtomicBoolDrop
             | crate::ir::MirIntrinsic::ChanNew { .. }
+            | crate::ir::MirIntrinsic::ChanNewRendezvous { .. }
             | crate::ir::MirIntrinsic::ChanSend { .. }
+            | crate::ir::MirIntrinsic::ChanTrySendOwned { .. }
             | crate::ir::MirIntrinsic::ChanRecv { .. }
             | crate::ir::MirIntrinsic::ChanTryRecv { .. }
+            | crate::ir::MirIntrinsic::ChanRecvState { .. }
+            | crate::ir::MirIntrinsic::ChanRecvWait { .. }
+            | crate::ir::MirIntrinsic::ChanSendWait { .. }
             | crate::ir::MirIntrinsic::ChanClose
             | crate::ir::MirIntrinsic::ChanDrop
             | crate::ir::MirIntrinsic::LockNew { .. }

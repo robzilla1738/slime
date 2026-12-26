@@ -99,7 +99,19 @@ impl<'a> Case<'a> {
 
     fn matches_constructor(&self, pattern: &Pat) -> bool {
         match pattern {
-            Pat::Path(res, _) | Pat::TupleStruct { res, .. } | Pat::Struct { res, .. } => {
+            Pat::Path(res, segs) | Pat::TupleStruct { res, segments: segs, .. } | Pat::Struct { res, segments: segs, .. } => {
+                if let Resolution::Builtin(
+                    b @ (BuiltinSym::RecvState
+                    | BuiltinSym::SendOwnedResult
+                    | BuiltinSym::RecvWaitResult
+                    | BuiltinSym::SendWaitResult
+                    | BuiltinSym::IoError
+                    | BuiltinSym::DbError),
+                ) = res
+                {
+                    return self.tag == Tag::Builtin(*b)
+                        && segs.get(1).is_some_and(|v| v == self.label);
+                }
                 self.resolves(res)
             }
             Pat::EnumShorthand { name, .. } => {
@@ -241,6 +253,46 @@ impl<'a> Matrix<'a, '_> {
                 Case::positional(Tag::Builtin(B::Err), "Err", [*e.clone()]),
             ],
             Ty::FmtError => vec![Case::unit(Tag::Builtin(B::FmtError), "BufferTooSmall")],
+            Ty::RecvState(t) => vec![
+                Case::positional(Tag::Builtin(B::RecvState), "Item", [*t.clone()]),
+                Case::unit(Tag::Builtin(B::RecvState), "Empty"),
+                Case::unit(Tag::Builtin(B::RecvState), "Closed"),
+            ],
+            Ty::SendOwnedResult(t) => vec![
+                Case::unit(Tag::Builtin(B::SendOwnedResult), "Ok"),
+                Case::positional(Tag::Builtin(B::SendOwnedResult), "Full", [*t.clone()]),
+                Case::positional(Tag::Builtin(B::SendOwnedResult), "Closed", [*t.clone()]),
+            ],
+            Ty::RecvWaitResult(t) => vec![
+                Case::positional(Tag::Builtin(B::RecvWaitResult), "Item", [*t.clone()]),
+                Case::unit(Tag::Builtin(B::RecvWaitResult), "Closed"),
+                Case::unit(Tag::Builtin(B::RecvWaitResult), "TimedOut"),
+                Case::unit(Tag::Builtin(B::RecvWaitResult), "Cancelled"),
+            ],
+            Ty::SendWaitResult(t) => vec![
+                Case::unit(Tag::Builtin(B::SendWaitResult), "Ok"),
+                Case::positional(Tag::Builtin(B::SendWaitResult), "Closed", [*t.clone()]),
+                Case::positional(Tag::Builtin(B::SendWaitResult), "TimedOut", [*t.clone()]),
+                Case::positional(Tag::Builtin(B::SendWaitResult), "Cancelled", [*t.clone()]),
+            ],
+            Ty::IoError => [
+                "NotFound", "AlreadyExists", "PermissionDenied", "WouldBlock",
+                "ConnectionRefused", "ConnectionReset", "NoSpace", "Io",
+                "InvalidInput", "NotSupported", "TimedOut", "Cancelled",
+                "Eof", "LimitExceeded", "Closed", "StaleHandle", "PathEscape", "Other",
+            ]
+            .into_iter()
+            .map(|n| Case::unit(Tag::Builtin(B::IoError), n))
+            .collect(),
+            Ty::DbError => [
+                "Busy", "Locked", "Constraint", "UniqueConflict", "NullViolation",
+                "RangeError", "NoSpace", "Io", "CommitUncertain", "SchemaMismatch",
+                "InvalidSql", "ActiveStatements", "FinalizedHandle", "StaleHandle",
+                "TxAlreadyClosed", "Cancelled", "TimedOut", "PermissionDenied", "Other",
+            ]
+            .into_iter()
+            .map(|n| Case::unit(Tag::Builtin(B::DbError), n))
+            .collect(),
             Ty::Named(id, args) => {
                 let lower = |t: &HirType| subst_ty(&(self.lower)(t), args);
                 if let Some(e) = self.hir.enums.get(id) {
