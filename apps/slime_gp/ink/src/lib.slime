@@ -94,7 +94,7 @@ pub fn f_rain(i: PuffV, @binding(0, 0) @uniform frame: Frame, @binding(1, 11) de
 // ---------------------------------------------------------------- marks on the ground
 
 /// From p to q (w: how dark at each), half as wide as s.xyz. s.w: 0 rubber,
-/// 1 the soft dark under a car.
+/// 1 the soft dark under a car, 2 a hint where to drive, green to red by w.
 @copy
 pub struct Mark { pub p: vec4, pub q: vec4, pub s: vec4 }
 pub const MARK_WORDS: u32 = 12u32
@@ -116,6 +116,13 @@ pub fn f_mark(i: MarkV, @binding(1, 0) noise_map: texture2d<f32>, @binding(2, 0)
     if i.k.y < 0.5 {
         let a = i.k.x * s01((1.0 - abs(i.uv.x)) * 3.0) * (0.55 + 0.6 * n.y)
         return vec4(vec3(0.0), s01(a))
+    }
+    if i.k.y > 1.5 {
+        // An arrow head, brighter where it matters.
+        let y = i.uv.y + abs(i.uv.x) * 0.42
+        let a = s01((1.0 - abs(i.uv.x)) * 6.0) * s01((y - 0.42) * 9.0) * s01((1.0 - y) * 9.0) * 0.62
+        let c = mix(vec3(0.02, 0.62, 0.16), vec3(0.95, 0.03, 0.02), s01(i.k.x * 2.0 - 0.3)) + vec3(0.55, 0.30, 0.0) * (1.0 - abs(i.k.x * 2.0 - 1.0))
+        return vec4(c * (a * 1.1), a * 0.8)
     }
     let q = vec2(abs(i.uv.x), abs(i.uv.y * 2.0 - 1.0))
     let d = (max(q - vec2(0.45, 0.62), vec2(0.0)) / vec2(0.55, 0.38)).len()

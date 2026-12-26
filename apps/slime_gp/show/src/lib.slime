@@ -1,0 +1,113 @@
+//! Hands the cars, their wheels and the start lamps to the renderer.
+use gp_math.*
+use gp_wire.{c_upload, dyn_take, SRC_DYN}
+use gp_optics.{INST_WORDS}
+use gp_render.{Movers, Run, put_inst, MOVE_INST, B_INST}
+use gp_track.{Track, spot, at}
+use gp_phys.*
+use gp_race.*
+use gp_teams.*
+use gp_car.{BODY, FLAP, TYRE_F, TYRE_R, FLAP_Y, FLAP_Z}
+use gp_props.{LIGHT}
+use gp_trackside.{LAMP_X}
+
+/// Things per car: body, flap, four wheels.
+const EACH: u32 = 6u32
+const MOST: u32 = 160u32
+
+@copy
+pub struct Pose { pub p: vec3, pub ax: Axes }
+/// Last frame's poses, for motion blur.
+pub struct Show { was: [Pose; 160], fresh: bool, n: u32, at: u32 }
+@no_alloc
+pub fn show_reset(mut s: Show) { s.fresh = true }
+
+/// Where a car is between two steps of the physics.
+@no_alloc
+pub fn pose_of(c: Car, rest: f32) -> Pose {
+    let ax = axes_euler(0.0 - c.pitch, c.yaw + c.spin * rest, 0.0 - c.roll)
+    Pose { p: vec3(c.p.x + c.vx * rest, c.p.y - CZ * c.pitch, c.p.z + c.vz * rest), ax: ax }
+}
+
+@no_alloc
+fn thing(mut s: Show, mut d: [u32], k: u32, p: vec3, a: Axes, back: Axes, c0: vec4, c1: vec4, c2: vec4) {
+    let old = if s.fresh { Pose { p: p, ax: a } } else { s.was[k] }
+    put_inst(mut d, s.at + k * INST_WORDS, p, a, 1.0, old.p, if s.fresh { a } else { back }, c0, c1, c2)
+    s.was[k] = Pose { p: p, ax: a }
+}
+
+@no_alloc
+pub fn show_open(mut s: Show, mut d: [u32]) { s.n = 0u32; s.at = dyn_take(mut d, MOST * INST_WORDS, 4u32) }
+
+/// One car. `paint` chooses the team, `number` the number on it.
+@no_alloc
+pub fn show_car(mut s: Show, mut m: Movers, mut d: [u32], c: Car, rest: f32, dt: f32, paint: u32, number: u32, eye: vec3, zoom: f32, time: f32, bare: bool) {
+    if s.n + EACH > MOST || m.n + 4u32 > 160u32 { return }
+    let q = pose_of(c, rest)
+    let first = s.n
+    s.n += EACH
+    let old = s.was[first].ax
+    let tm = team(paint)
+    let c0 = v4(tm.a, (paint * 8u32 + tm.cut).to_f32())
+    let c1 = v4(tm.b, number.to_f32())
+    // The red lamp flickers while the motor feeds the battery, as the rules ask.
+    let blink = if (time * 9.0).sin() > 0.0 { 1.0 } else { 0.05 }
+    let red = if c.brake > 0.05 { 0.85 } else if c.harvest > 100.0 { blink } else { 0.06 }
+    let c2 = v4(tm.c, red)
+    thing(mut s, mut d, first, q.p, q.ax, old, c0, c1, c2)
+    // The upper element lies down on the straights.
+    let hinge = q.p + out_of(q.ax, vec3(0.0, FLAP_Y, FLAP_Z))
+    let fold = axes_mul(q.ax, axes_euler(0.0 - c.open * 0.62, 0.0, 0.0))
+    let fold_was = axes_mul(old, axes_euler(0.0 - c.open * 0.62, 0.0, 0.0))
+    thing(mut s, mut d, first + 1u32, hinge, fold, fold_was, c0, c1, c2)
+    let ring = match c.rubber { 0u32 => vec3(0.90, 0.03, 0.03), 1u32 => vec3(0.92, 0.66, 0.02), 2u32 => vec3(0.85, 0.85, 0.85), _ => vec3(0.04, 0.24, 0.85) }
+    let flat = axes_yaw(c.yaw + c.spin * rest)
+    for k in 0u32..4u32 {
+        let w = c.wh[k]
+        let g = q.p + out_of(flat, vec3(WX[k], 0.0, WZ[k]))
+        // The tyre stands on the road wherever the body is, squashed a little.
+        let y = clamp(w.road, q.p.y - 0.12, q.p.y + 0.14) + WR[k] - 0.004 - w.load * 0.0000013
+        let steer = if k < 2u32 { c.steer } else { 0.0 }
+        let turn = w.turn + w.w * rest
+        let left = k % 2u32 == 0u32
+        let camber = if k < 2u32 { 0.05 } else { 0.025 }
+        let hub = axes_mul(flat, axes_euler(0.0, steer, if left { 0.0 - camber } else { camber }))
+        // Blurred by at most a third of a turn, or spokes would run backwards.
+        let gone = clamp(w.w * dt, -0.5, 0.5)
+        let now = if left { axes_mul(hub, axes_mul(axes_yaw(PI), axes_euler(0.0 - turn, 0.0, 0.0))) } else { axes_mul(hub, axes_euler(turn, 0.0, 0.0)) }
+        let ago = if left { axes_mul(hub, axes_mul(axes_yaw(PI), axes_euler(gone - turn, 0.0, 0.0))) } else { axes_mul(hub, axes_euler(turn - gone, 0.0, 0.0)) }
+        thing(mut s, mut d, first + 2u32 + k, vec3(g.x, y, g.z), now, ago, vec4(0.0, 0.0, 0.0, w.disc), c1, v4(ring, 0.0))
+    }
+    let far = len3(q.p - eye) * zoom
+    let level = if far < 13.0 { 0u32 } else if far < 42.0 { 1u32 } else { 2u32 }
+    let mid = q.p + vec3(0.0, 0.5, 0.0)
+    let i0 = MOVE_INST + first
+    m.run[m.n] = Run { form: BODY, level: level, first: i0, count: 1u32, c: mid, r: 3.2 }
+    m.run[m.n + 1u32] = Run { form: FLAP, level: level, first: i0 + 1u32, count: 1u32, c: hinge, r: 0.8 }
+    m.run[m.n + 2u32] = Run { form: TYRE_F, level: level, first: i0 + 2u32, count: 2u32, c: q.p + q.ax.f * WZ[0], r: 1.4 }
+    m.run[m.n + 3u32] = Run { form: TYRE_R, level: level, first: i0 + 4u32, count: 2u32, c: q.p + q.ax.f * WZ[2], r: 1.4 }
+    m.n += 4u32
+    if bare { m.n -= 4u32 }
+}
+/// The five lamps over the line: `lit` of them glow.
+@no_alloc
+pub fn show_lamps(mut s: Show, mut m: Movers, mut d: [u32], t: Track, lit: u32) {
+    if s.n + 5u32 > MOST || m.n >= 160u32 { return }
+    let first = s.n
+    s.n += 5u32
+    let yaw = atan2(at(t.tx[..], t, 9.0), at(t.tz[..], t, 9.0))
+    let ax = axes_yaw(yaw)
+    let mid = spot(t, 9.0, 0.0)
+    for k in 0u32..5u32 {
+        let p = mid + out_of(ax, vec3(LAMP_X[k], 5.925, -0.51))
+        let one = vec4(1.0, 1.0, 1.0, if k < lit { 1.0 } else { 0.0 })
+        thing(mut s, mut d, first + k, p, ax, ax, one, one, one)
+    }
+    m.run[m.n] = Run { form: LIGHT, level: 0u32, first: MOVE_INST + first, count: 5u32, c: mid + vec3(0.0, 6.0, 0.0), r: 6.0 }
+    m.n += 1u32
+}
+@no_alloc
+pub fn show_close(mut s: Show, mut w: [u32]) {
+    if s.n > 0u32 { c_upload(mut w, B_INST, MOVE_INST * INST_WORDS * 4u32, SRC_DYN, s.at, s.n * INST_WORDS) }
+    s.fresh = false
+}

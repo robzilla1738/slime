@@ -1,0 +1,240 @@
+//! Draws the flat display: boxes, lines, rings and words. Lengths are in
+//! points; about nine hundred of them fit from top to bottom.
+use gp_math.*
+use gp_wire.{c_upload, dyn4, dyn_take, SRC_DYN}
+use gp_font.{letter_of, wide, TUCK}
+use gp_ink.{SHAPE_WORDS}
+use gp_render.{B_SHAPE, MAX_SHAPES}
+use gp_track.{Track, at}
+
+pub struct Pen {
+    pub n: u32, at: u32,
+    /// Pixels per point, and the page in points without the notches.
+    pub k: f32, pub w: f32, pub h: f32, x0: f32, y0: f32,
+    /// Everything drawn is this visible, and moved by this much.
+    pub show: f32, pub dx: f32, pub dy: f32,
+}
+pub const WHITE: vec3 = vec3(0.96, 0.97, 0.98)
+pub const DARK: vec3 = vec3(0.035, 0.045, 0.055)
+pub const LIME: vec3 = vec3(0.62, 0.98, 0.22)
+pub const DIM: vec3 = vec3(0.62, 0.67, 0.72)
+pub const RED: vec3 = vec3(1.0, 0.22, 0.18)
+pub const GOLD: vec3 = vec3(1.0, 0.80, 0.22)
+pub const PURPLE: vec3 = vec3(0.76, 0.40, 1.0)
+pub const GREEN_: vec3 = vec3(0.24, 0.90, 0.38)
+pub const BLUE: vec3 = vec3(0.30, 0.66, 1.0)
+
+pub const LEFT: f32 = 0.0
+pub const MID: f32 = 0.5
+pub const RIGHT: f32 = 1.0
+
+/// `edge` is what the screen's notches take: left, top, right, bottom.
+@no_alloc
+pub fn pen_open(mut p: Pen, mut d: [u32], cw: f32, ch: f32, dpr: f32, edge: vec4) {
+    p.n = 0u32
+    p.at = dyn_take(mut d, MAX_SHAPES / 2u32 * SHAPE_WORDS, 4u32)
+    p.k = max(min(ch / 900.0, cw / 1180.0), 0.56 * dpr)
+    p.w = (cw - (edge.x + edge.z) * dpr) / p.k
+    p.h = (ch - (edge.y + edge.w) * dpr) / p.k
+    p.x0 = edge.x * dpr
+    p.y0 = edge.y * dpr
+    p.show = 1.0
+    p.dx = 0.0
+    p.dy = 0.0
+}
+@no_alloc
+pub fn pen_close(p: Pen, mut w: [u32]) { if p.n > 0u32 { c_upload(mut w, B_SHAPE, 0u32, SRC_DYN, p.at, p.n * SHAPE_WORDS) } }
+@no_alloc
+fn shape(mut p: Pen, mut d: [u32], r: vec4, a: vec4, b: vec4, k: vec4, m: vec4) {
+    if p.n >= MAX_SHAPES / 2u32 { return }
+    let q = p.at + p.n * SHAPE_WORDS
+    p.n += 1u32
+    dyn4(mut d, q, r)
+    dyn4(mut d, q + 4u32, vec4(a.x, a.y, a.z, a.w * p.show))
+    dyn4(mut d, q + 8u32, vec4(b.x, b.y, b.z, b.w * p.show))
+    dyn4(mut d, q + 12u32, k)
+    dyn4(mut d, q + 16u32, m)
+}
+@no_alloc
+fn px(p: Pen, x: f32) -> f32 { p.x0 + (x + p.dx) * p.k }
+@no_alloc
+fn py(p: Pen, y: f32) -> f32 { p.y0 + (y + p.dy) * p.k }
+
+impl Pen {
+    /// A box with round corners, one colour above and one below.
+    @no_alloc
+    pub fn fill(mut self, mut d: [u32], x: f32, y: f32, w: f32, h: f32, round: f32, a: vec4, b: vec4) {
+        let r = vec4(px(self, x), py(self, y), w * self.k, h * self.k)
+        let k = vec4(0.0, round * self.k, 0.0, 0.0)
+        shape(mut self, mut d, r, a, b, k, vec4(0.0, 0.0, 0.0, 0.0))
+    }
+    /// The same in one colour.
+    @no_alloc
+    pub fn box(mut self, mut d: [u32], x: f32, y: f32, w: f32, h: f32, round: f32, c: vec3, a: f32) { self.fill(mut d, x, y, w, h, round, v4(c, a), v4(c, a)) }
+    /// Blended from left to right.
+    @no_alloc
+    pub fn wide(mut self, mut d: [u32], x: f32, y: f32, w: f32, h: f32, round: f32, a: vec4, b: vec4) {
+        let r = vec4(px(self, x), py(self, y), w * self.k, h * self.k)
+        let k = vec4(0.0, round * self.k, 0.0, 0.0)
+        shape(mut self, mut d, r, a, b, k, vec4(0.0, 1.0, 0.0, 0.0))
+    }
+    /// Leaning to the right by `lean` times its height.
+    @no_alloc
+    pub fn slant(mut self, mut d: [u32], x: f32, y: f32, w: f32, h: f32, lean: f32, a: vec4, b: vec4) {
+        let r = vec4(px(self, x), py(self, y), w * self.k, h * self.k)
+        shape(mut self, mut d, r, a, b, vec4(0.0, 0.0, 0.0, lean), vec4(0.0, 1.0, 0.0, 0.0))
+    }
+    @no_alloc
+    pub fn frame(mut self, mut d: [u32], x: f32, y: f32, w: f32, h: f32, round: f32, thick: f32, c: vec3, a: f32) {
+        let r = vec4(px(self, x), py(self, y), w * self.k, h * self.k)
+        let k = vec4(0.0, round * self.k, thick * self.k, 0.0)
+        shape(mut self, mut d, r, v4(c, a), v4(c, a), k, vec4(0.0, 0.0, 0.0, 0.0))
+    }
+    /// A soft glow or shadow.
+    @no_alloc
+    pub fn soft(mut self, mut d: [u32], x: f32, y: f32, w: f32, h: f32, blur: f32, c: vec3, a: f32, add: f32) {
+        let r = vec4(px(self, x), py(self, y), w * self.k, h * self.k)
+        let k = vec4(0.0, min(w, h) * 0.5 * self.k, 0.0, 0.0)
+        let m = vec4(blur * self.k, 0.0, add, 0.0)
+        shape(mut self, mut d, r, v4(c, a), v4(c, a), k, m)
+    }
+    @no_alloc
+    pub fn dot(mut self, mut d: [u32], x: f32, y: f32, r: f32, c: vec3, a: f32) { self.fill(mut d, x - r, y - r, r * 2.0, r * 2.0, r, v4(c, a), v4(c, a)) }
+    @no_alloc
+    pub fn line(mut self, mut d: [u32], x0: f32, y0: f32, x1: f32, y1: f32, half: f32, a: vec4, b: vec4, soft: f32, add: f32) {
+        let r = vec4(px(self, x0), py(self, y0), px(self, x1), py(self, y1))
+        let k = vec4(2.0, half * self.k, 0.0, 0.0)
+        let m = vec4(soft * self.k, 0.0, add, 0.0)
+        shape(mut self, mut d, r, a, b, k, m)
+    }
+    /// Part of a ring; angles run clockwise from the top.
+    @no_alloc
+    pub fn ring(mut self, mut d: [u32], x: f32, y: f32, r0: f32, r1: f32, from: f32, to: f32, a: vec4, b: vec4) {
+        let r = vec4(px(self, x), py(self, y), r0 * self.k, r1 * self.k)
+        shape(mut self, mut d, r, a, b, vec4(3.0, from, to, 0.0), vec4(0.0, 0.0, 0.0, 0.0))
+    }
+    /// One letter; returns how far the next one stands.
+    @no_alloc
+    pub fn glyph(mut self, mut d: [u32], g: u32, x: f32, y: f32, size: f32, c: vec3, a: f32, bold: f32, lean: f32) -> f32 {
+        if g < 60u32 {
+            let r = vec4(px(self, x), py(self, y), size * self.k, size * self.k)
+            shape(mut self, mut d, r, v4(c, a), v4(c, a), vec4(1.0, g.to_f32(), bold, lean), vec4(0.0, 0.0, 0.0, 0.0))
+        }
+        (wide(g) - TUCK) * size
+    }
+    /// Words. `side` 0 starts at x, 0.5 centres on it, 1 ends there.
+    @no_alloc
+    pub fn text(mut self, mut d: [u32], s: str, x: f32, y: f32, size: f32, c: vec3, a: f32, side: f32) { self.word(mut d, s, x, y, size, c, a, side, 0.0, 0.0, 0.0) }
+    /// With extra weight, slant, and air between the letters.
+    @no_alloc
+    pub fn word(mut self, mut d: [u32], s: str, x: f32, y: f32, size: f32, c: vec3, a: f32, side: f32, bold: f32, lean: f32, air: f32) {
+        let b = s.as_bytes()
+        let n = s.len().to_u32()
+        let mut q = x - measure(s, size, air) * side
+        for i in 0u32..n {
+            let g = letter_of(b[i].to_u32())
+            q += self.glyph(mut d, g, q, y, size, c, a, bold, lean) + air * size
+        }
+    }
+    /// A whole number, at least `least` digits. Returns its width.
+    @no_alloc
+    pub fn num(mut self, mut d: [u32], v: u32, least: u32, x: f32, y: f32, size: f32, c: vec3, a: f32, side: f32, bold: f32, lean: f32) -> f32 {
+        let mut digits = least
+        let mut top = 1u32
+        for i in 1u32..least { top *= 10u32 }
+        while v / top >= 10u32 { top *= 10u32; digits += 1u32 }
+        // Every digit as wide as the widest, so that nothing dances.
+        let step = 0.655 * size
+        let all = step * digits.to_f32()
+        let mut q = x - all * side
+        let mut t = top
+        for i in 0u32..digits {
+            let g = v / t % 10u32
+            self.glyph(mut d, g, q + (step - (wide(g) - TUCK) * size) * 0.5, y, size, c, a, bold, lean)
+            q += step
+            t = max(t / 10u32, 1u32)
+        }
+        all
+    }
+    /// 1:23.456, right aligned at x when `side` is 1.
+    @no_alloc
+    pub fn time(mut self, mut d: [u32], t: f32, x: f32, y: f32, size: f32, c: vec3, a: f32, side: f32) {
+        let ms = fu(max(t, 0.0) * 1000.0 + 0.5)
+        let m = ms / 60000u32
+        let s = ms / 1000u32 % 60u32
+        let step = 0.655 * size
+        let dot = 0.24 * size
+        let all = step * (if m > 0u32 { 6.0 } else if s > 9u32 { 5.0 } else { 4.0 }) + dot * (if m > 0u32 { 2.0 } else { 1.0 })
+        let mut q = x - all * side
+        if m > 0u32 { q += self.num(mut d, m, 1u32, q, y, size, c, a, 0.0, 0.0, 0.0); self.glyph(mut d, 38u32, q - 0.07 * size, y, size, c, a, 0.0, 0.0); q += dot }
+        q += self.num(mut d, s, if m > 0u32 { 2u32 } else { 1u32 }, q, y, size, c, a, 0.0, 0.0, 0.0)
+        self.glyph(mut d, 36u32, q - 0.07 * size, y, size, c, a, 0.0, 0.0)
+        q += dot
+        self.num(mut d, ms % 1000u32, 3u32, q, y, size, c, a, 0.0, 0.0, 0.0)
+    }
+    /// +1.234 or -0.250.
+    @no_alloc
+    pub fn delta(mut self, mut d: [u32], t: f32, places: u32, x: f32, y: f32, size: f32, c: vec3, a: f32, side: f32) {
+        let ms = fu(t.abs() * 1000.0 + 0.5)
+        let s = ms / 1000u32
+        let step = 0.655 * size
+        let n = if s > 99u32 { 3.0 } else if s > 9u32 { 2.0 } else { 1.0 }
+        let all = step * (1.0 + n + places.to_f32()) + 0.24 * size
+        let mut q = x - all * side
+        self.glyph(mut d, if t < 0.0 { 39u32 } else { 40u32 }, q, y, size, c, a, 0.0, 0.0)
+        q += step
+        q += self.num(mut d, s, 1u32, q, y, size, c, a, 0.0, 0.0, 0.0)
+        self.glyph(mut d, 36u32, q - 0.07 * size, y, size, c, a, 0.0, 0.0)
+        q += 0.24 * size
+        let rest = ms % 1000u32
+        self.num(mut d, if places == 1u32 { rest / 100u32 } else if places == 2u32 { rest / 10u32 } else { rest }, places, q, y, size, c, a, 0.0, 0.0, 0.0)
+    }
+}
+@no_alloc
+pub fn measure(s: str, size: f32, air: f32) -> f32 {
+    let b = s.as_bytes()
+    let mut w = 0.0
+    for i in 0u32..s.len().to_u32() { w += (wide(letter_of(b[i].to_u32())) - TUCK + air) * size }
+    w
+}
+
+// ---------------------------------------------------------------- the letters as maps
+
+pub const DOTS: u32 = 160u32
+/// The five laps as closed lines, in a box one unit high, middle at 0.
+pub struct Maps { pub p: [[vec2; 160]; 5], pub wide: [f32; 5], pub ready: [bool; 5], pub len: [f32; 5], pub turns: [u32; 5], pub mid: [vec3; 5], pub lap: [f32; 5] }
+@no_alloc
+pub fn map_of(mut m: Maps, t: Track, c: u32, lap: f32) {
+    let mut lo = vec2(1000000.0, 1000000.0)
+    let mut hi = vec2(-1000000.0, -1000000.0)
+    for i in 0u32..t.n { lo = vec2(min(lo.x, t.x[i]), min(lo.y, t.z[i])); hi = vec2(max(hi.x, t.x[i]), max(hi.y, t.z[i])) }
+    let k = 1.0 / (hi.y - lo.y)
+    let mx = (lo.x + hi.x) * 0.5
+    let mz = (lo.y + hi.y) * 0.5
+    for i in 0u32..DOTS {
+        let s = t.len * i.to_f32() / DOTS.to_f32()
+        m.p[c][i] = vec2((at(t.x[..], t, s) - mx) * k, (mz - at(t.z[..], t, s)) * k)
+    }
+    m.wide[c] = (hi.x - lo.x) * k
+    m.len[c] = t.len
+    m.turns[c] = t.turns
+    m.mid[c] = vec3(mx, mz, k)
+    m.lap[c] = lap
+    m.ready[c] = true
+}
+/// Draw a letter `h` high around (x, y). `share` of the lap is drawn.
+@no_alloc
+pub fn draw_map(mut p: Pen, mut d: [u32], m: Maps, c: u32, x: f32, y: f32, h: f32, half: f32, ink: vec3, a: f32, glow: f32, share: f32) {
+    if !m.ready[c] { return }
+    let most = fu(DOTS.to_f32() * sat(share) + 0.001)
+    if glow > 0.0 { for i in 0u32..most / 2u32 {
+        let q = m.p[c][i * 2u32]
+        let r = m.p[c][(i * 2u32 + 2u32) % DOTS]
+        p.line(mut d, x + q.x * h, y + q.y * h, x + r.x * h, y + r.y * h, half * 1.5, v4(ink, glow * 0.16), v4(ink, glow * 0.16), half * 5.0, 1.0)
+    } }
+    for i in 0u32..most {
+        let q = m.p[c][i]
+        let r = m.p[c][(i + 1u32) % DOTS]
+        p.line(mut d, x + q.x * h, y + q.y * h, x + r.x * h, y + r.y * h, half, v4(ink, a), v4(ink, a), 0.0, 0.0)
+    }
+}

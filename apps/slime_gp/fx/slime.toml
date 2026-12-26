@@ -1,0 +1,15 @@
+[package]
+name = "gp_fx"
+version = "1.0.0"
+edition = "2026"
+[lib]
+path = "src/lib.slime"
+[dependencies]
+gp_math = { path = "../math" }
+gp_wire = { path = "../wire" }
+gp_optics = { path = "../optics" }
+gp_ink = { path = "../ink" }
+gp_render = { path = "../render" }
+gp_track = { path = "../track" }
+gp_phys = { path = "../phys" }
+gp_race = { path = "../race" }

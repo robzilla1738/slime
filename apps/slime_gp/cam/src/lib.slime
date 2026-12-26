@@ -1,0 +1,208 @@
+//! Where the picture is taken from: behind the car, on it, in it, beside the
+//! road, above the grid.
+use gp_math.*
+use gp_render.{Eye}
+use gp_track.{Track, spot, at, locate}
+use gp_phys.*
+use gp_race.*
+use gp_show.{pose_of}
+
+pub const CHASE: u32 = 0u32
+pub const FAR: u32 = 1u32
+pub const POD: u32 = 2u32
+pub const HELMET: u32 = 3u32
+pub const NOSE: u32 = 4u32
+pub const VIEWS: u32 = 5u32
+@no_alloc
+pub fn view_name(k: u32) -> str { match k { 0u32 => "CHASE", 1u32 => "FAR CHASE", 2u32 => "ROLL HOOP", 3u32 => "COCKPIT", _ => "NOSE" } }
+
+pub struct Cam {
+    pub eye: Eye, yaw: f32, tan: f32, up: f32, side: f32, shake: vec3, time: f32,
+    fresh: bool, view: u32,
+    /// The television director: what is shown, since when, and of whom.
+    pub shot: u32, pub shot_t: f32, pub who: u32, stand: vec3, lens: f32, seed: Rng, spin: f32,
+    look: vec3,
+}
+@no_alloc
+pub fn cam_reset(mut c: Cam) { c.fresh = true; c.shot = 99u32; c.shot_t = 0.0; c.seed = rng(5u32); c.spin = 0.0; c.time = 0.0; c.shake = vec3(0.0, 0.0, 0.0); c.eye = Eye { p: vec3(0.0, 2.0, 0.0), ax: axes_id(), tan: 0.5, near: 0.15 } }
+@no_alloc
+pub fn cam_cut(mut c: Cam) { c.fresh = true }
+
+/// Follow a car. `back` looks behind, `turn` lets the player look around.
+@no_alloc
+pub fn cam_drive(mut c: Cam, t: Track, a: Car, rest: f32, view: u32, turn: f32, back: bool, dt: f32) {
+    let q = pose_of(a, rest)
+    let v = a.speed
+    c.time += dt
+    if c.view != view { c.fresh = true; c.view = view }
+    let buzz = (0.0012 + 0.0035 * a.rumble + 0.003 * a.scrape) * sat(v / 60.0)
+    let n = vec3(vnoise(c.time * 23.0, 1.0, 3) - 0.5, vnoise(c.time * 27.0, 5.0, 4) - 0.5, vnoise(c.time * 19.0, 9.0, 5) - 0.5)
+    c.shake = c.shake * (1.0 - min(dt * 5.0, 1.0))
+    if view >= POD {
+        let seat = match view { 2u32 => vec3(0.0, 1.13, -0.62), 3u32 => vec3(0.0, 0.795, 0.20), _ => vec3(0.0, 0.62, 1.52) }
+        let mut dir = if view == POD { vec3(0.0, -0.105, 1.0) } else if view == HELMET { vec3(0.0, -0.055, 1.0) } else { vec3(0.0, -0.05, 1.0) }
+        // Eyes go where the wheels point.
+        let ang = turn * 1.3 + a.steer * 0.45 + (if back { PI } else { 0.0 })
+        dir = vec3(dir.z * ang.sin(), dir.y, dir.z * ang.cos())
+        let lazy = axes_euler(0.0 - a.pitch * 0.8 - a.gz * 0.0035, a.yaw + a.spin * rest, 0.0 - a.roll * 0.7)
+        let p = q.p + out_of(q.ax, seat) + n * (buzz * 2.0) + vec3(0.0, 0.0, 0.0)
+        c.up = if c.fresh { p.y } else { damp(c.up, p.y, 38.0, dt) }
+        let f = norm3(out_of(lazy, dir) + n * (buzz * 1.4))
+        let base = if view == HELMET { 0.62 } else { 0.56 }
+        c.tan = if c.fresh { base } else { damp(c.tan, base + 0.13 * sat(v / 95.0), 3.0, dt) }
+        c.eye = Eye { p: vec3(p.x, c.up, p.z), ax: axes_look(f, lazy.u), tan: c.tan, near: if view == HELMET { 0.10 } else { 0.12 } }
+        c.fresh = false
+        return
+    }
+    // Behind: between where it points and where it goes.
+    let go = if v > 6.0 { atan2(a.vx, a.vz) } else { a.yaw }
+    let want = a.yaw + wrap_angle(go - a.yaw) * 0.55 * sat(v / 14.0 - 0.3)
+    if c.fresh { c.yaw = want; c.up = q.p.y; c.side = 0.0; c.tan = 0.50 }
+    c.yaw = wrap_angle(c.yaw + wrap_angle(want - c.yaw) * (1.0 - (-11.0 * dt).exp()))
+    c.up = damp(c.up, q.p.y, 14.0, dt)
+    c.side = damp(c.side, clamp(a.gx, -4.0, 4.0) * -0.085, 4.0, dt)
+    let far = if view == CHASE { 5.35 } else { 7.6 }
+    let high = if view == CHASE { 1.62 } else { 2.45 }
+    let pull = far + sat(v / 90.0) * 0.55 - clamp(a.gz, -4.0, 2.0) * -0.07
+    let yaw = c.yaw + turn * 2.4 + (if back { PI } else { 0.0 })
+    let f = vec3(yaw.sin(), 0.0, yaw.cos())
+    let r = vec3(f.z, 0.0, 0.0 - f.x)
+    let mut p = vec3(q.p.x, c.up, q.p.z) - f * pull + vec3(0.0, high, 0.0) + r * c.side
+    // The road may rise behind the car, and walls are solid.
+    let w = locate(t, p.x, p.z, a.at.i)
+    let lo = 0.45 - t.wl[w.i]
+    let hi = t.wr[w.i] - 0.45
+    let o = clamp(w.o, lo, hi)
+    p = p + vec3(t.tz[w.i], 0.0, 0.0 - t.tx[w.i]) * (o - w.o)
+    p.y = max(p.y, t.y[w.i] + 0.75)
+    let slope = at(t.rise[..], t, a.at.s) * (if back { -1.0 } else { 1.0 })
+    let aim = vec3(q.p.x, c.up, q.p.z) + f * 7.0 + vec3(0.0, 0.62 + slope * 4.5, 0.0)
+    c.tan = damp(c.tan, 0.47 + 0.17 * sat(v / 95.0) + 0.03 * sat(a.gz * 0.6), 3.0, dt)
+    c.eye = Eye { p: p + n * (buzz * 3.0), ax: axes_look(norm3(aim - p) + n * buzz, vec3(a.gx * -0.006, 1.0, a.gx * 0.0)), tan: c.tan, near: 0.15 }
+    c.fresh = false
+}
+
+/// The director: a new angle every few seconds, cars chosen by how close the
+/// racing is.
+@no_alloc
+pub fn cam_show(mut c: Cam, t: Track, r: Race, dt: f32) {
+    c.time += dt
+    c.shot_t += dt
+    let mut a = r.r[c.who % max(r.n, 1u32)].car
+    let long = match c.shot { 0u32 => 7.5, 1u32 => 6.5, 2u32 => 6.0, 3u32 => 7.0, 4u32 => 5.5, _ => 0.0 }
+    let gone = c.shot < 1u32 && c.shot_t > 1.5 && wrap_mid(a.at.s - locate(t, c.stand.x, c.stand.z, a.at.i).s, t.len) > 75.0
+    if c.shot_t > long || gone {
+        c.shot_t = 0.0
+        c.fresh = true
+        // Somebody with company.
+        let mut best = 0u32
+        let mut score = -1.0
+        for i in 0u32..r.n {
+            let me = r.r[i].car
+            let mut s = c.seed.next() * 1.4
+            for j in 0u32..r.n { if j != i { let ds = wrap_mid(me.at.s - r.r[j].car.at.s, t.len); if ds > 0.0 && ds < 60.0 { s += 0.5 } } }
+            if me.speed < 20.0 { s -= 2.0 }
+            if s > score { score = s; best = i }
+        }
+        c.who = best
+        a = r.r[best].car
+        let was = c.shot
+        c.shot = c.seed.pick(5u32)
+        if c.shot == was { c.shot = (was + 1u32) % 5u32 }
+        // Beside the road, some way ahead.
+        let s = a.at.s + 40.0 + a.speed * 1.5
+        let i = min(fu(wrap(s, t.len) / t.ds), t.n - 1u32)
+        let left = t.k[i] > 0.0
+        let o = if left { 0.0 - t.wl[i] - 0.6 } else { t.wr[i] + 0.6 }
+        c.stand = spot(t, s, o) + vec3(0.0, c.seed.range(3.6, 5.2), 0.0)
+        c.lens = 0.3
+        c.side = c.seed.sign()
+    }
+    let q = pose_of(a, r.rest)
+    let mid = q.p + vec3(0.0, 0.55, 0.0)
+    let ahead = vec3(a.yaw.sin(), 0.0, a.yaw.cos())
+    let right = vec3(ahead.z, 0.0, 0.0 - ahead.x)
+    let u = c.shot_t
+    let mut p = c.stand
+    let mut look = mid
+    let mut tan = 0.4
+    match c.shot {
+        0u32 => {
+            let d = len3(mid - p)
+            tan = clamp(3.4 / max(d, 3.0), 0.045, 0.42)
+        }
+        1u32 => {
+            // From the air, over the shoulder.
+            p = mid - ahead * (15.0 - u * 0.7) + right * (c.side * 7.0) + vec3(0.0, 7.5 - u * 0.4, 0.0)
+            look = mid + ahead * 6.0
+            tan = 0.42
+        }
+        2u32 => {
+            // Low beside the front wheel.
+            p = mid + ahead * 2.4 + right * (1.75 * signf(c.side)) + vec3(0.0, -0.10, 0.0)
+            look = mid - ahead * (3.0 - u * 0.4) + right * (0.35 * signf(c.side))
+            tan = 0.50
+        }
+        3u32 => {
+            // A drone waits high up and lets them come.
+            p = c.stand + vec3(0.0, 13.0, 0.0) + right * (c.side * 5.0)
+            tan = clamp(9.0 / max(len3(mid - p), 6.0), 0.10, 0.5)
+        }
+        _ => {
+            p = q.p + out_of(q.ax, vec3(0.0, 1.13, -0.62))
+            look = p + out_of(q.ax, vec3(0.0, -0.105, 1.0)) * 10.0
+            tan = 0.56
+        }
+    }
+    if c.shot == 1u32 || c.shot == 2u32 {
+        let w = locate(t, p.x, p.z, a.at.i)
+        let o = clamp(w.o, 0.5 - t.wl[w.i], t.wr[w.i] - 0.5)
+        if c.shot == 2u32 { p = p + vec3(t.tz[w.i], 0.0, 0.0 - t.tx[w.i]) * (o - w.o) }
+        p.y = max(p.y, t.y[w.i] + 0.35)
+        if c.fresh { c.look = p - q.p } else { c.look = mix3(c.look, p - q.p, 1.0 - (-3.5 * dt).exp()); if c.shot == 1u32 { p = q.p + c.look } }
+    }
+    c.lens = if c.fresh { tan } else { damp(c.lens, tan, 5.0, dt) }
+    let hand = vec3(vnoise(c.time * 1.3, 1.0, 3) - 0.5, vnoise(c.time * 1.1, 5.0, 4) - 0.5, vnoise(c.time * 1.2, 9.0, 5) - 0.5) * (0.020 * c.lens)
+    c.eye = Eye { p: p, ax: axes_look(norm3(look - p) + hand, vec3(0.0, 1.0, 0.0)), tan: c.lens, near: 0.15 }
+    c.fresh = false
+}
+
+/// Before the start: along the grid, over the pits, up to the player's car.
+/// True while there is more to see.
+@no_alloc
+pub fn cam_grid(mut c: Cam, t: Track, r: Race, time: f32) -> bool {
+    let me = r.r[r.me].car
+    let q = pose_of(me, 0.0)
+    let f = vec3(me.yaw.sin(), 0.0, me.yaw.cos())
+    let g = vec3(f.z, 0.0, 0.0 - f.x)
+    if time < 3.6 {
+        // Down the grid at wheel height.
+        let u = time / 3.6
+        let a = spot(t, 6.0 - u * 74.0, 0.2)
+        let b = spot(t, -26.0 - u * 74.0, 0.0)
+        c.eye = Eye { p: a + vec3(0.0, 1.25 + u * 1.6, 0.0), ax: axes_look(b + vec3(0.0, 0.6, 0.0) - a - vec3(0.0, 1.25 + u * 1.6, 0.0), vec3(0.0, 1.0, 0.0)), tan: 0.46, near: 0.15 }
+        return true
+    }
+    if time < 7.0 {
+        // The city behind the grid.
+        let u = (time - 3.6) / 3.4
+        let p = spot(t, 60.0 - u * 16.0, -4.0 + u * 5.0) + vec3(0.0, 11.0 + u * 9.0, 0.0)
+        let to = spot(t, -60.0, 0.0) + vec3(0.0, 6.0 + u * 5.0, 0.0)
+        c.eye = Eye { p: p, ax: axes_look(to - p, vec3(0.0, 1.0, 0.0)), tan: 0.52, near: 0.2 }
+        return true
+    }
+    let u = sstep(0.0, 1.0, (time - 7.0) / 3.6)
+    let a = 2.55 - u * 2.1
+    let far = 5.4 - u * 0.6
+    let p = q.p + f * (a.cos() * -1.0 * far * -1.0) + g * (a.sin() * far) + vec3(0.0, 0.75 + u * 0.6, 0.0)
+    c.eye = Eye { p: p, ax: axes_look(q.p + vec3(0.0, 0.5, 0.0) - p, vec3(0.0, 1.0, 0.0)), tan: 0.40, near: 0.15 }
+    time < 10.6
+}
+/// Around a parked car, slowly; the player may turn it.
+@no_alloc
+pub fn cam_room(mut c: Cam, p0: vec3, push: f32, close: f32, dt: f32) {
+    c.spin += dt * 0.16 + push
+    let far = 6.4 - close * 2.6
+    let p = p0 + vec3(c.spin.sin() * far, 1.15 + 0.35 * (c.spin * 0.7).sin(), c.spin.cos() * far)
+    c.eye = Eye { p: p, ax: axes_look(p0 + vec3(0.0, 0.42, 0.0) - p, vec3(0.0, 1.0, 0.0)), tan: 0.36, near: 0.15 }
+}

@@ -1,0 +1,18 @@
+[package]
+name = "gp_show"
+version = "1.0.0"
+edition = "2026"
+[lib]
+path = "src/lib.slime"
+[dependencies]
+gp_math = { path = "../math" }
+gp_wire = { path = "../wire" }
+gp_render = { path = "../render" }
+gp_track = { path = "../track" }
+gp_phys = { path = "../phys" }
+gp_race = { path = "../race" }
+gp_teams = { path = "../teams" }
+gp_car = { path = "../car" }
+gp_props = { path = "../props" }
+gp_optics = { path = "../optics" }
+gp_trackside = { path = "../trackside" }

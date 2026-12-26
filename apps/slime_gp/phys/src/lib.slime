@@ -10,11 +10,11 @@ use gp_track.{Track, Where, locate, at}
 pub const DT: f32 = 0.00208333333
 pub const MASS: f32 = 768.0
 /// Wheels: front left, front right, rear left, rear right.
-const WX: [f32; 4] = [-0.80, 0.80, -0.755, 0.755]
-const WZ: [f32; 4] = [1.72, 1.72, -1.68, -1.68]
-const WR: [f32; 4] = [0.355, 0.355, 0.358, 0.358]
+pub const WX: [f32; 4] = [-0.80, 0.80, -0.755, 0.755]
+pub const WZ: [f32; 4] = [1.72, 1.72, -1.68, -1.68]
+pub const WR: [f32; 4] = [0.355, 0.355, 0.358, 0.358]
 /// Middle of gravity, forward of the model's origin and above the road.
-const CZ: f32 = -0.15
+pub const CZ: f32 = -0.15
 const CH: f32 = 0.29
 const YAW_I: f32 = 1080.0
 const PITCH_I: f32 = 980.0
@@ -48,7 +48,7 @@ pub struct Wheel {
     /// Slip angle as the carcass feels it, and how far beyond its best the
     /// tyre is (1 is the peak).
     lag: f32, pub slip: f32,
-    pub load: f32, pub press: f32, road: f32,
+    pub load: f32, pub press: f32, pub road: f32,
     pub fx: f32, pub fy: f32,
     /// Degrees; share of tread left; brake disc, 0 cold to 1 white hot.
     pub temp: f32, pub tread: f32, pub disc: f32,

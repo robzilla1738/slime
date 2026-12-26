@@ -1,0 +1,343 @@
+//! What the player sees while driving: places, laps, sectors, the car's
+//! state, and news from the race.
+use gp_math.*
+use gp_pen.*
+use gp_track.{Track, city_letter, city_name}
+use gp_phys.*
+use gp_race.*
+use gp_teams.*
+
+pub struct Hud {
+    row: [f32; 20], fresh: bool, rpm: f32, blink: f32, t: f32,
+    /// Sector colours of the lap that has just ended are kept for a while.
+    kept: f32, speed: f32,
+    delta: f32, news: f32, seen: u32,
+}
+@no_alloc
+pub fn hud_reset(mut h: Hud) { h.fresh = true; h.kept = 0.0; h.delta = 0.0; h.t = 0.0; h.rpm = 0.0; h.speed = 0.0; h.news = 9.0; h.seen = 0u32 }
+
+const GLASS: vec3 = vec3(0.030, 0.038, 0.046)
+
+@no_alloc
+fn panel(mut p: Pen, mut d: [u32], x: f32, y: f32, w: f32, h: f32) {
+    p.fill(mut d, x, y, w, h, 7.0, v4(GLASS, 0.74), v4(GLASS * 0.6, 0.84))
+}
+
+/// Everything. `touch` shows where to press on a screen without keys.
+@no_alloc
+pub fn hud_draw(mut h: Hud, mut p: Pen, mut d: [u32], t: Track, m: Maps, r: Race, touch: bool, dt: f32, kmh: bool) {
+    h.t += dt
+    let me = r.r[r.me]
+    let c = me.car
+    if r.mode == GRAND_PRIX { tower(mut h, mut p, mut d, t, r, dt) } else { trial(mut p, mut d, t, r) }
+    map(mut p, mut d, m, t, r)
+    clocks(mut h, mut p, mut d, r, me, dt)
+    gauge(mut h, mut p, mut d, r, me, dt, touch, kmh)
+    if !touch { tyres(mut p, mut d, c, r.wet) }
+    lights(mut h, mut p, mut d, r, dt)
+    news(mut h, mut p, mut d, r, me, dt)
+}
+
+@no_alloc
+fn tower(mut h: Hud, mut p: Pen, mut d: [u32], t: Track, r: Race, dt: f32) {
+    let x = 26.0
+    let y = 24.0
+    let w = 214.0
+    let high = 27.0
+    // Small screens show the leader and the cars around the player.
+    let mine = r.r[r.me].place
+    let fit = fu((p.h - 190.0) / high)
+    let short = fit < r.n
+    let most = if short { max(min(fit, 11u32), 6u32) } else { r.n }
+    let from = if short { min(max(mine, most / 2u32) - most / 2u32, r.n - most) } else { 0u32 }
+    p.fill(mut d, x, y, w, 46.0, 7.0, v4(LIME, 1.0), v4(vec3(0.46, 0.86, 0.12), 1.0))
+    p.word(mut d, "LAP", x + 14.0, y + 14.0, 19.0, DARK, 1.0, LEFT, 0.05, 0.12, 0.04)
+    let lap = clamp(r.r[r.me].lap, 1u32, r.laps)
+    let a = p.num(mut d, lap, 1u32, x + w - 60.0, y + 9.0, 29.0, DARK, 1.0, RIGHT, 0.07, 0.12)
+    p.word(mut d, "/", x + w - 55.0, y + 12.0, 22.0, DARK, 0.8, LEFT, 0.0, 0.0, 0.0)
+    p.num(mut d, r.laps, 1u32, x + w - 14.0, y + 14.0, 20.0, DARK, 0.9, RIGHT, 0.03, 0.12)
+    let top = y + 52.0
+    p.fill(mut d, x, top, w, most.to_f32() * high + 8.0, 7.0, v4(GLASS, 0.72), v4(GLASS * 0.6, 0.80))
+    for k in 0u32..r.n {
+        let i = r.order[k]
+        let want = k.to_f32()
+        h.row[i] = if h.fresh { want } else { damp(h.row[i], want, 9.0, dt) }
+        let q = h.row[i] - from.to_f32()
+        if q < -0.4 || q > most.to_f32() - 0.6 { continue }
+        let yy = top + 4.0 + q * high
+        let a = r.r[i]
+        let tm = team(a.team)
+        let own = i == r.me
+        if own { p.box(mut d, x + 4.0, yy + 1.0, w - 8.0, high - 2.0, 4.0, WHITE, 0.96) }
+        let ink = if own { DARK } else { WHITE }
+        p.num(mut d, k + 1u32, 1u32, x + 31.0, yy + 6.0, 15.0, ink, 0.95, RIGHT, 0.02, 0.0)
+        p.box(mut d, x + 39.0, yy + 5.0, 4.0, high - 10.0, 1.5, tm.sign, 1.0)
+        p.word(mut d, driver_code(a.who), x + 52.0, yy + 5.5, 16.0, ink, 1.0, LEFT, 0.05, 0.0, 0.03)
+        if a.pilot.push && r.phase >= GREEN || own && may_boost(r, i) { p.dot(mut d, x + 113.0, yy + high * 0.5, 2.6, LIME, 1.0) }
+        if a.done { p.word(mut d, "FIN", x + w - 12.0, yy + 6.5, 14.0, if own { DARK } else { DIM }, 0.95, RIGHT, 0.0, 0.0, 0.03) }
+        else if k == 0u32 { p.word(mut d, "LEADER", x + w - 12.0, yy + 7.5, 12.0, if own { DARK } else { DIM }, 0.95, RIGHT, 0.0, 0.0, 0.03) }
+        else { p.delta(mut d, min(a.near, 999.0), 1u32, x + w - 12.0, yy + 6.5, 14.0, if own { DARK } else if a.near < 1.0 && r.time > 15.0 { LIME } else { DIM }, 0.95, RIGHT) }
+    }
+    h.fresh = false
+}
+@no_alloc
+fn trial(mut p: Pen, mut d: [u32], t: Track, r: Race) {
+    let x = 26.0
+    p.fill(mut d, x, 24.0, 250.0, 46.0, 7.0, v4(LIME, 1.0), v4(vec3(0.46, 0.86, 0.12), 1.0))
+    p.word(mut d, "TIME TRIAL", x + 14.0, 37.0, 20.0, DARK, 1.0, LEFT, 0.06, 0.12, 0.03)
+    p.word(mut d, city_name(t.city), x + 2.0, 82.0, 17.0, WHITE, 0.9, LEFT, 0.02, 0.0, 0.06)
+}
+
+/// The letter from above, with everyone on it.
+@no_alloc
+fn map(mut p: Pen, mut d: [u32], m: Maps, t: Track, r: Race) {
+    let c = t.city
+    if !m.ready[c] { return }
+    let high = min(214.0, p.h * 0.32)
+    let x = p.w - 34.0 - max(m.wide[c] * high, 90.0) * 0.5
+    let y = 32.0 + high * 0.5
+    draw_map(mut p, mut d, m, c, x, y, high, 5.2, vec3(0.02, 0.03, 0.035), 0.62, 0.0, 1.0)
+    draw_map(mut p, mut d, m, c, x, y, high, 2.4, WHITE, 0.95, 0.0, 1.0)
+    let q = m.mid[c]
+    let s = m.p[c][0]
+    p.box(mut d, x + s.x * high - 5.0, y + s.y * high - 1.5, 10.0, 3.0, 0.0, RED, 1.0)
+    for k in 0u32..r.n {
+        let i = r.order[r.n - 1u32 - k]
+        if i == r.me { continue }
+        let a = r.r[i]
+        let u = x + (a.car.p.x - q.x) * q.z * high
+        let v = y - (a.car.p.z - q.y) * q.z * high
+        p.dot(mut d, u, v, 4.8, DARK, 0.9)
+        p.dot(mut d, u, v, 3.6, team(a.team).sign, 1.0)
+    }
+    if r.me < r.n {
+        let a = r.r[r.me]
+        let u = x + (a.car.p.x - q.x) * q.z * high
+        let v = y - (a.car.p.z - q.y) * q.z * high
+        p.dot(mut d, u, v, 8.0, DARK, 0.95)
+        p.dot(mut d, u, v, 6.0, LIME, 1.0)
+    }
+}
+
+@no_alloc
+fn clocks(mut h: Hud, mut p: Pen, mut d: [u32], r: Race, me: Racer, dt: f32) {
+    let high = min(214.0, p.h * 0.32)
+    let x = p.w - 26.0
+    let y = 62.0 + high
+    let w = 210.0
+    if me.lap == 0u32 && r.mode == GRAND_PRIX { return }
+    panel(mut p, mut d, x - w, y, w, 116.0)
+    // Right after the line the finished lap stays on show.
+    if me.clock < 3.5 && me.last > 0.0 { p.time(mut d, me.last, x - 14.0, y + 12.0, 31.0, if me.last <= me.best { GREEN_ } else { WHITE }, 1.0, RIGHT) }
+    else { p.time(mut d, me.clock, x - 14.0, y + 12.0, 31.0, WHITE, 1.0, RIGHT) }
+    // Three bars, coloured like the timing screens.
+    for k in 0u32..3u32 {
+        let q = x - w + 12.0 + k.to_f32() * 63.0
+        let old = me.clock < 3.5 && me.last > 0.0
+        let s = if old { me.s_last[k] } else if k < me.sector { me.sec[k] } else { 0.0 }
+        let col = if s == 0.0 { vec3(0.28, 0.31, 0.34) } else if s <= r.s_fast[k] + 0.0005 { PURPLE } else if s <= me.s_best[k] + 0.0005 { GREEN_ } else { GOLD }
+        p.box(mut d, q, y + 52.0, 59.0, 5.0, 2.0, col, 1.0)
+    }
+    p.word(mut d, "LAST", x - w + 14.0, y + 68.0, 12.0, DIM, 0.95, LEFT, 0.0, 0.0, 0.05)
+    p.word(mut d, "BEST", x - w + 14.0, y + 90.0, 12.0, DIM, 0.95, LEFT, 0.0, 0.0, 0.05)
+    if me.last > 0.0 { p.time(mut d, me.last, x - 14.0, y + 67.0, 15.0, WHITE, 0.95, RIGHT) } else { p.word(mut d, "-", x - 14.0, y + 67.0, 15.0, DIM, 0.8, RIGHT, 0.0, 0.0, 0.0) }
+    if me.best > 0.0 { p.time(mut d, me.best, x - 14.0, y + 89.0, 15.0, if r.fast_who == r.me { PURPLE } else { WHITE }, 0.95, RIGHT) } else { p.word(mut d, "-", x - 14.0, y + 89.0, 15.0, DIM, 0.8, RIGHT, 0.0, 0.0, 0.0) }
+    // Against the ghost, all the time.
+    if r.mode == TIME_TRIAL && r.ghost_n > 20u32 && me.lap > 0u32 {
+        let g = lead(r, me)
+        h.delta = damp(h.delta, g, 6.0, dt)
+        let col = if h.delta < 0.0 { GREEN_ } else { RED }
+        panel(mut p, mut d, x - w, y + 124.0, w, 40.0)
+        p.delta(mut d, h.delta, 2u32, x - 14.0, y + 133.0, 22.0, col, 1.0, RIGHT)
+        p.word(mut d, "GAP", x - w + 14.0, y + 138.0, 12.0, DIM, 0.95, LEFT, 0.0, 0.0, 0.05)
+    }
+}
+/// Seconds behind the best lap: the ghost's time at the place nearest to the car.
+@no_alloc
+fn lead(r: Race, me: Racer) -> f32 {
+    let i0 = fu(me.clock * 10.0)
+    let mut best = 1000000000.0
+    let mut at = 0u32
+    for k in 0u32..61u32 {
+        let i = i0 + k
+        if i < 30u32 || i - 30u32 + 1u32 >= r.ghost_n { continue }
+        let q = r.ghost[i - 30u32]
+        let e = sq(q.x - me.car.p.x) + sq(q.z - me.car.p.z)
+        if e < best { best = e; at = i - 30u32 }
+    }
+    let a = r.ghost[at]
+    let b = r.ghost[min(at + 1u32, r.ghost_n - 1u32)]
+    let dx = b.x - a.x
+    let dz = b.z - a.z
+    let u = clamp(((me.car.p.x - a.x) * dx + (me.car.p.z - a.z) * dz) / max(dx * dx + dz * dz, 0.01), -1.0, 1.0)
+    me.clock - (at.to_f32() + u) * 0.1
+}
+
+/// Gear, speed, revs, pedals, battery and wings.
+@no_alloc
+fn gauge(mut h: Hud, mut p: Pen, mut d: [u32], r: Race, me: Racer, dt: f32, touch: bool, kmh: bool) {
+    let c = me.car
+    let x = p.w * 0.5
+    let y = p.h - (if touch { 128.0 } else { 150.0 })
+    let w = 392.0
+    h.rpm = damp(h.rpm, c.rpm, 30.0, dt)
+    p.fill(mut d, x - w * 0.5, y, w, 122.0, 16.0, v4(GLASS, 0.70), v4(GLASS * 0.5, 0.86))
+    // Shift lights: green, red, blue, then all at once.
+    let up = within(6800.0, 11850.0, h.rpm)
+    let flash = up > 0.985 && (h.t * 14.0).sin() > 0.0
+    for k in 0u32..15u32 {
+        let q = k.to_f32()
+        let on = up * 15.0 > q + 0.35
+        let col = if q < 5.0 { GREEN_ } else if q < 10.0 { RED } else { vec3(0.36, 0.50, 1.0) }
+        let xx = x - 168.0 + q * 24.0
+        p.dot(mut d, xx, y + 17.0, 6.2, if flash { vec3(0.75, 0.80, 1.0) } else if on { col } else { vec3(0.16, 0.18, 0.20) }, 1.0)
+        if on || flash { p.soft(mut d, xx - 10.0, y + 7.0, 20.0, 20.0, 9.0, col, 0.30, 1.0) }
+    }
+    // Gear.
+    let still = r.phase < GREEN
+    if still { p.word(mut d, "N", x, y + 33.0, 72.0, WHITE, 1.0, MID, 0.06, 0.0, 0.0) }
+    else { p.num(mut d, c.gear, 1u32, x, y + 33.0, 72.0, if c.cut > 0.0 { DIM } else { WHITE }, 1.0, MID, 0.06, 0.0); }
+    // Speed.
+    h.speed = damp(h.speed, c.speed, 25.0, dt)
+    let s = fu(h.speed * (if kmh { 3.6 } else { 2.23694 }) + 0.5)
+    p.num(mut d, s, 1u32, x - 52.0, y + 40.0, 44.0, WHITE, 1.0, RIGHT, 0.03, 0.0)
+    p.word(mut d, if kmh { "KM/H" } else { "MPH" }, x - 54.0, y + 90.0, 13.0, DIM, 1.0, RIGHT, 0.0, 0.0, 0.08)
+    // Battery.
+    let full = c.store / STORE
+    let bx = x + 52.0
+    let hot = c.flow > 20000.0
+    let gain = c.flow < -20000.0
+    p.word(mut d, "BATTERY", bx, y + 38.0, 11.5, DIM, 1.0, LEFT, 0.0, 0.0, 0.07)
+    p.num(mut d, fu(full * 100.0 + 0.5), 1u32, bx + 122.0, y + 37.0, 13.0, WHITE, 1.0, RIGHT, 0.0, 0.0)
+    p.box(mut d, bx, y + 55.0, 122.0, 9.0, 3.0, vec3(0.16, 0.18, 0.20), 1.0)
+    let col = if gain { GREEN_ } else if c.boost { PURPLE } else { GOLD }
+    p.wide(mut d, bx, y + 55.0, max(122.0 * full, 3.0), 9.0, 3.0, v4(col * 0.72, 1.0), v4(col, 1.0))
+    if hot || gain { p.soft(mut d, bx + 122.0 * full - 8.0, y + 51.0, 16.0, 16.0, 8.0, col, 0.45, 1.0) }
+    // Tags for the wings and the extra power.
+    let open = c.open > 0.5
+    tag(mut p, mut d, bx, y + 74.0, 58.0, "WINGS", open, BLUE)
+    let can = may_boost(r, r.me)
+    tag(mut p, mut d, bx + 64.0, y + 74.0, 58.0, "BOOST", c.boost, PURPLE)
+    if can && !c.boost && (h.t * 5.0).sin() > -0.2 { p.frame(mut d, bx + 64.0, y + 74.0, 58.0, 21.0, 5.0, 1.6, PURPLE, 1.0) }
+    // Pedals down the sides.
+    p.box(mut d, x - w * 0.5 + 12.0, y + 38.0, 7.0, 68.0, 3.0, vec3(0.16, 0.18, 0.20), 1.0)
+    p.box(mut d, x - w * 0.5 + 12.0, y + 38.0 + 68.0 * (1.0 - c.brake), 7.0, 68.0 * c.brake, 3.0, RED, if c.brake > 0.02 { 1.0 } else { 0.0 })
+    p.box(mut d, x + w * 0.5 - 19.0, y + 38.0, 7.0, 68.0, 3.0, vec3(0.16, 0.18, 0.20), 1.0)
+    p.box(mut d, x + w * 0.5 - 19.0, y + 38.0 + 68.0 * (1.0 - c.gas), 7.0, 68.0 * c.gas, 3.0, GREEN_, if c.gas > 0.02 { 1.0 } else { 0.0 })
+}
+@no_alloc
+fn tag(mut p: Pen, mut d: [u32], x: f32, y: f32, w: f32, s: str, on: bool, c: vec3) {
+    p.box(mut d, x, y, w, 21.0, 5.0, if on { c } else { vec3(0.14, 0.16, 0.18) }, 1.0)
+    p.word(mut d, s, x + w * 0.5, y + 5.5, 11.0, if on { DARK } else { vec3(0.45, 0.50, 0.54) }, 1.0, MID, if on { 0.05 } else { 0.0 }, 0.0, 0.03)
+}
+/// The car from above: heat and wear of each tyre, and the front wing.
+@no_alloc
+fn tyres(mut p: Pen, mut d: [u32], c: Car, wet: f32) {
+    let x = 26.0
+    let y = p.h - 156.0
+    panel(mut p, mut d, x, y, 128.0, 128.0)
+    let mid = x + 64.0
+    p.box(mut d, mid - 5.0, y + 22.0, 10.0, 82.0, 5.0, vec3(0.30, 0.34, 0.38), 1.0)
+    let wing = if c.wing > 0.85 { vec3(0.45, 0.50, 0.55) } else if c.wing > 0.5 { GOLD } else { RED }
+    p.box(mut d, mid - 26.0 * (0.3 + 0.7 * c.wing), y + 13.0, 52.0 * (0.3 + 0.7 * c.wing), 6.0, 2.0, wing, 1.0)
+    p.box(mut d, mid - 18.0, y + 108.0, 36.0, 7.0, 2.0, if c.open > 0.5 { BLUE } else { vec3(0.45, 0.50, 0.55) }, 1.0)
+    let best = match c.rubber { 0u32 => 94.0, 1u32 => 100.0, 2u32 => 106.0, _ => 68.0 }
+    for k in 0u32..4u32 {
+        let w = c.wh[k]
+        let q = w.temp - best
+        let col = if q < -10.0 { mix3(BLUE, GREEN_, within(-45.0, -10.0, q)) } else if q < 12.0 { GREEN_ } else { mix3(GOLD, RED, within(12.0, 40.0, q)) }
+        let u = mid + (if k % 2u32 == 0u32 { -38.0 } else { 20.0 })
+        let v = y + (if k < 2u32 { 26.0 } else { 72.0 })
+        p.box(mut d, u, v, 18.0, 32.0, 5.0, col * 0.28, 1.0)
+        let worn = sat(w.tread)
+        p.box(mut d, u, v + 32.0 * (1.0 - worn), 18.0, 32.0 * worn, 5.0, col, 0.95)
+        if w.slip > 1.2 && c.speed > 4.0 { p.frame(mut d, u - 3.0, v - 3.0, 24.0, 38.0, 7.0, 2.0, WHITE, sat((w.slip - 1.2) * 2.0)) }
+    }
+    let ring = match c.rubber { 0u32 => RED, 1u32 => GOLD, 2u32 => WHITE, _ => BLUE }
+    p.ring(mut d, x + 112.0, y + 16.0, 6.5, 9.5, 0.0, TAU, v4(ring, 1.0), v4(ring, 1.0))
+}
+
+/// The five red lights.
+@no_alloc
+fn lights(mut h: Hud, mut p: Pen, mut d: [u32], r: Race, dt: f32) {
+    if r.mode != GRAND_PRIX { return }
+    let live = r.phase == LIGHTS
+    let gone = if r.phase == GREEN { r.green } else { 0.0 }
+    if !live && !(r.phase == GREEN && gone < 0.9) { return }
+    let a = if live { 1.0 } else { 1.0 - gone / 0.9 }
+    let x = p.w * 0.5
+    let y = 40.0
+    p.box(mut d, x - 190.0, y, 380.0, 84.0, 18.0, GLASS, 0.88 * a)
+    for k in 0u32..5u32 {
+        let q = x - 148.0 + k.to_f32() * 74.0
+        let on = live && k < r.lamps
+        p.dot(mut d, q, y + 42.0, 27.0, vec3(0.10, 0.11, 0.12), a)
+        p.dot(mut d, q, y + 42.0, 23.0, if on { vec3(1.0, 0.08, 0.05) } else { vec3(0.17, 0.05, 0.05) }, a)
+        if on { p.soft(mut d, q - 34.0, y + 8.0, 68.0, 68.0, 24.0, RED, 0.55, 1.0) }
+    }
+}
+
+/// Banners in the middle.
+@no_alloc
+fn news(mut h: Hud, mut p: Pen, mut d: [u32], r: Race, me: Racer, dt: f32) {
+    let n = r.news[0]
+    let x = p.w * 0.5
+    let mut y = 150.0
+    if n.kind != N_NONE && n.age < 3.2 {
+        let a = sat(n.age * 7.0) * sat((3.2 - n.age) * 3.0)
+        let push = (1.0 - sstep(0.0, 0.25, n.age)) * 40.0
+        let who = if n.who < r.n { r.r[n.who].who } else { 0u32 }
+        p.show = a
+        match n.kind {
+            1u32 => { banner(mut p, mut d, x - push, y, "LIGHTS OUT", LIME, DARK) }
+            2u32 => { banner(mut p, mut d, x - push, y, "LAP TIME", WHITE, DARK); p.time(mut d, n.value, x - push, y + 52.0, 26.0, WHITE, 1.0, MID) }
+            3u32 => { banner(mut p, mut d, x - push, y, "PERSONAL BEST", GREEN_, DARK); p.time(mut d, n.value, x - push, y + 52.0, 26.0, GREEN_, 1.0, MID) }
+            4u32 => {
+                banner(mut p, mut d, x - push, y, "FASTEST LAP", PURPLE, WHITE)
+                p.word(mut d, driver_name(who), x - push - 10.0, y + 54.0, 22.0, WHITE, 1.0, RIGHT, 0.03, 0.0, 0.03)
+                p.time(mut d, n.value, x - push + 10.0, y + 54.0, 22.0, PURPLE, 1.0, LEFT)
+            }
+            5u32 => { banner(mut p, mut d, x - push, y, "FINAL LAP", WHITE, DARK) }
+            6u32 => { banner(mut p, mut d, x - push, y, "CHEQUERED FLAG", WHITE, DARK) }
+            7u32 => { place(mut p, mut d, x - push, y, fu(n.value + 0.5) + 1u32, true) }
+            8u32 => { place(mut p, mut d, x - push, y, fu(n.value + 0.5) + 1u32, false) }
+            _ => { }
+        }
+        p.show = 1.0
+    }
+    let y1 = p.h * 0.36
+    if me.wrong > 0.8 { banner(mut p, mut d, x, y1, "WRONG WAY", RED, WHITE) }
+    else if me.lost > 1.2 && r.phase == GREEN && r.time > 7.0 { banner(mut p, mut d, x, y1, "R - BACK TO TRACK", GOLD, DARK) }
+    else if me.car.wing < 0.6 && (h.t * 2.0).sin() > 0.0 && r.phase == GREEN { banner(mut p, mut d, x, y1 + 40.0, "FRONT WING DAMAGED", GOLD, DARK) }
+}
+@no_alloc
+fn banner(mut p: Pen, mut d: [u32], x: f32, y: f32, s: str, c: vec3, ink: vec3) {
+    let w = measure(s, 27.0, 0.05) + 56.0
+    p.slant(mut d, x - w * 0.5 - 6.0, y, w, 42.0, 0.22, v4(c, 0.97), v4(c * 0.82, 0.97))
+    p.word(mut d, s, x, y + 7.5, 27.0, ink, 1.0, MID, 0.07, 0.16, 0.05)
+}
+@no_alloc
+fn place(mut p: Pen, mut d: [u32], x: f32, y: f32, k: u32, up: bool) {
+    let c = if up { GREEN_ } else { RED }
+    p.slant(mut d, x - 62.0, y, 116.0, 48.0, 0.22, v4(GLASS, 0.9), v4(GLASS, 0.9))
+    p.word(mut d, "P", x - 34.0, y + 11.0, 26.0, WHITE, 0.9, LEFT, 0.03, 0.12, 0.0)
+    p.num(mut d, k, 1u32, x - 12.0, y + 8.0, 32.0, WHITE, 1.0, LEFT, 0.07, 0.12)
+    let q = if up { 1.0 } else { -1.0 }
+    p.line(mut d, x + 32.0, y + 24.0 + 5.0 * q, x + 39.0, y + 24.0 - 5.0 * q, 2.4, v4(c, 1.0), v4(c, 1.0), 0.0, 0.0)
+    p.line(mut d, x + 39.0, y + 24.0 - 5.0 * q, x + 46.0, y + 24.0 + 5.0 * q, 2.4, v4(c, 1.0), v4(c, 1.0), 0.0, 0.0)
+}
+/// Fields to press on a touch screen. Same places as in `touch_drive`.
+@no_alloc
+pub fn hud_touch(mut p: Pen, mut d: [u32], steer: f32, gas: f32, brake: f32, boost: bool, auto_gas: bool) {
+    let y = p.h - 96.0
+    let x0 = 150.0
+    p.box(mut d, x0 - 116.0, y - 34.0, 232.0, 68.0, 34.0, GLASS, 0.45)
+    p.dot(mut d, x0 + steer * 82.0, y, 30.0, WHITE, 0.85)
+    let x1 = p.w - 92.0
+    p.box(mut d, x1 - 46.0, y - 78.0, 92.0, 150.0, 22.0, mix3(GLASS, GREEN_, gas * 0.8), 0.55)
+    p.word(mut d, "GO", x1, y - 14.0, 26.0, WHITE, 0.9, MID, 0.04, 0.0, 0.03)
+    p.box(mut d, x1 - 152.0, y - 38.0, 92.0, 110.0, 22.0, mix3(GLASS, RED, brake * 0.8), 0.55)
+    p.word(mut d, "STOP", x1 - 106.0, y + 6.0, 22.0, WHITE, 0.9, MID, 0.04, 0.0, 0.03)
+    p.dot(mut d, x1 - 106.0, y - 84.0, 34.0, if boost { PURPLE } else { GLASS }, 0.6)
+    p.word(mut d, "BOOST", x1 - 106.0, y - 91.0, 14.0, WHITE, 0.95, MID, 0.03, 0.0, 0.0)
+}

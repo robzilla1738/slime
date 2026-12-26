@@ -1,0 +1,13 @@
+[package]
+name = "gp_cam"
+version = "1.0.0"
+edition = "2026"
+[lib]
+path = "src/lib.slime"
+[dependencies]
+gp_math = { path = "../math" }
+gp_render = { path = "../render" }
+gp_track = { path = "../track" }
+gp_phys = { path = "../phys" }
+gp_race = { path = "../race" }
+gp_show = { path = "../show" }
