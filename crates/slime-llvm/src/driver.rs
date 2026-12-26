@@ -70,11 +70,26 @@ pub fn compile_cr_math_objects(
 
 /// Compiles emitted LLVM IR to a native executable linked against a minimal trap shim
 /// and an optional C driver `harness_c` (which can define `main` and call exported Slime functions).
+///
+/// Leaves flight-recorder and checkpoint runtimes unlinked (`0 B` overhead).
 pub fn compile_native(
     llvm_ir: &str,
     out_path: &Path,
     options: &CodegenOptions,
     harness_c: Option<&str>,
+) -> Result<CompileArtifact, CodegenError> {
+    compile_native_with_record(llvm_ir, out_path, options, harness_c, false)
+}
+
+/// Like [`compile_native`], optionally compiling and linking the C11 `.slimerun` flight recorder
+/// (`slime_record.c`) and CoW dirty-page checkpoint runtime (`slime_checkpoint.c`) when
+/// `record_enabled` is `true`. When `false`, zero recorder/checkpoint bytes are staged or linked.
+pub fn compile_native_with_record(
+    llvm_ir: &str,
+    out_path: &Path,
+    options: &CodegenOptions,
+    harness_c: Option<&str>,
+    record_enabled: bool,
 ) -> Result<CompileArtifact, CodegenError> {
     if options.target != Target::Native {
         return Err(CodegenError::new("compile_native requires Target::Native"));
@@ -137,6 +152,31 @@ pub fn compile_native(
         })?;
     }
 
+    let rec_c_path = tmp.join("slime_record.c");
+    let ckpt_c_path = tmp.join("slime_checkpoint.c");
+    if record_enabled {
+        fs::write(
+            tmp.join("slime_record.h"),
+            include_str!("../../../runtime/slime-rt-record/slime_record.h"),
+        )
+        .map_err(|e| CodegenError::new(format!("failed to stage slime_record.h: {e}")))?;
+        fs::write(
+            &rec_c_path,
+            include_str!("../../../runtime/slime-rt-record/slime_record.c"),
+        )
+        .map_err(|e| CodegenError::new(format!("failed to stage slime_record.c: {e}")))?;
+        fs::write(
+            tmp.join("slime_checkpoint.h"),
+            include_str!("../../../runtime/slime-rt-checkpoint/slime_checkpoint.h"),
+        )
+        .map_err(|e| CodegenError::new(format!("failed to stage slime_checkpoint.h: {e}")))?;
+        fs::write(
+            &ckpt_c_path,
+            include_str!("../../../runtime/slime-rt-checkpoint/slime_checkpoint.c"),
+        )
+        .map_err(|e| CodegenError::new(format!("failed to stage slime_checkpoint.c: {e}")))?;
+    }
+
     let cr_objs = match compile_cr_math_objects(&tmp, llvm_ir, None, &[]) {
         Ok(objs) => objs,
         Err(e) => {
@@ -161,12 +201,17 @@ pub fn compile_native(
             cmd.arg(obj);
         }
     }
-    if has_shim {
-        cmd.arg("-x").arg("c");
-        if uses_trap_site {
-            cmd.arg("-I").arg(&tmp).arg(&rt_c_path);
+    if has_shim || record_enabled {
+        cmd.arg("-x").arg("c").arg("-I").arg(&tmp);
+        if has_shim && uses_trap_site {
+            cmd.arg(&rt_c_path);
         }
-        cmd.arg(&shim_path);
+        if record_enabled {
+            cmd.arg("-std=c11").arg(&rec_c_path).arg(&ckpt_c_path);
+        }
+        if has_shim {
+            cmd.arg(&shim_path);
+        }
     }
     cmd.arg("-o").arg(out_path).arg("-lm");
 

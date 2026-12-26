@@ -14,6 +14,7 @@ pub mod runtime;
 pub mod session;
 pub mod shadow;
 pub mod trampoline;
+pub mod watchpoint;
 
 pub use layout::{
     NATIVE_SLICE_ALIGN, NATIVE_SLICE_LEN_OFF, NATIVE_SLICE_PTR_OFF, NATIVE_SLICE_SIZE,
@@ -23,3 +24,6 @@ pub use session::{
     PreparedCallback, SwapReport, VerifyMode,
 };
 pub use shadow::{JitVerifyError, JitVerifyErrorKind, JIT_VERIFY_TRAP_CODE};
+pub use watchpoint::{
+    CowCheckpoint, CowMemory, WatchHit, WatchTarget, WriteBarrierLog, WriteRecord, COW_PAGE_SIZE,
+};
