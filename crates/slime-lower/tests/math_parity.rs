@@ -106,6 +106,9 @@ fn push_unop(m: &mut Module, name: &str, op: UnOp, fty: Type, bty: Type, to_bits
         lexical_scopes: vec![],
         return_loan_shared_mask: 0,
         return_loan_mut_mask: 0,
+        is_fast_math: false,
+        extern_c: None,
+        intrinsic: None,
     });
 }
 
@@ -188,6 +191,9 @@ fn push_binop(m: &mut Module, name: &str, op: BinOp, fty: Type, bty: Type, to_bi
         lexical_scopes: vec![],
         return_loan_shared_mask: 0,
         return_loan_mut_mask: 0,
+        is_fast_math: false,
+        extern_c: None,
+        intrinsic: None,
     });
 }
 

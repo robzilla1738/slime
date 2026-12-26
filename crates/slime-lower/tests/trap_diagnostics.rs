@@ -456,6 +456,9 @@ fn direct_mir_traps_and_multifile_spans_match_across_four_backends() {
             lexical_scopes: vec![],
             return_loan_shared_mask: 0,
             return_loan_mut_mask: 0,
+            is_fast_math: false,
+            extern_c: None,
+            intrinsic: None,
         }
     };
 
