@@ -87,6 +87,34 @@ int main(void) {
     assert(!slime_task_ring_decode(&bad, &bad_evs, &bad_cnt));
     slime_task_ring_destroy(&bad);
 
+    /* v0.0.7 event kinds (4..12, 22..29), logical handles, and loss counter */
+    assert(slime_handle_pack(0u, 1u) == 0ULL);
+    assert(slime_handle_pack(1u, 0u) == 0ULL);
+    uint64_t h = slime_handle_pack(3u, 7u);
+    uint32_t hg = 0, hs = 0;
+    assert(slime_handle_unpack(h, &hg, &hs) == 1 && hg == 3u && hs == 7u);
+    assert(slime_handle_unpack(0ULL, &hg, &hs) == 0);
+
+    slime_task_ring_t v7;
+    assert(slime_task_ring_init(&v7, 5u, 12u)); /* capacity = 12 words */
+    slime_record_cap(&v7, SLIME_EV_REQUEST_START, 1u, 10ULL, 1ULL, h);
+    slime_record_cap(&v7, SLIME_EV_TX_COMMIT_INTENT, 2u, 11ULL, 2ULL, h);
+    slime_record_sync_batched(&v7, SLIME_EV_CHAN_WAIT, 9u, 12ULL);
+    slime_record_sync_batched(&v7, SLIME_EV_TASK_RESUME, 9u, 13ULL);
+    /* Ring is now full (4+4+2+2=12 words): next record must increment dropped counter. */
+    slime_record_cap(&v7, SLIME_EV_RECORD_GAP, 3u, 14ULL, 0ULL, 0ULL);
+    assert(v7.wrapped == 1 && v7.dropped == 1);
+    slime_record_flush(&v7);
+    slime_run_event_t *v7_evs = NULL;
+    size_t v7_cnt = 0;
+    assert(slime_task_ring_decode(&v7, &v7_evs, &v7_cnt) == 1 && v7_cnt == 4);
+    assert(v7_evs[0].kind == SLIME_EV_REQUEST_START && v7_evs[0].value == h);
+    assert(v7_evs[1].kind == SLIME_EV_TX_COMMIT_INTENT);
+    assert(v7_evs[2].kind == SLIME_EV_CHAN_WAIT);
+    assert(v7_evs[3].kind == SLIME_EV_TASK_RESUME);
+    free(v7_evs);
+    slime_task_ring_destroy(&v7);
+
     printf("ALL runtime/slime-rt-record tests passed.\n");
     return 0;
 }

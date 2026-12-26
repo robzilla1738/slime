@@ -6,9 +6,13 @@
 pub mod clock;
 pub mod codec;
 pub mod error;
+pub mod mini_json;
+pub mod policy;
 pub mod prop;
 pub mod provider;
 pub mod releases;
+pub mod request_proof;
+pub mod request_run;
 pub mod run;
 pub mod schema;
 pub mod secret;
@@ -38,11 +42,21 @@ pub use sim::{
     decode_sim_schedule_from_slimerun, generate_sim_schedule, run_sim_schedule,
     shrink_sim_to_slimerun, PlantedBug, SimEvent, SimViolation,
 };
+pub use policy::{RecordMode, RecordPolicy, REDACTED_MARKER};
+pub use request_proof::{
+    emit_offline_regression_test, judge_request_proof, minimize_request_archive, rewind_archive,
+    CandidateRun, DiagnosisReport, MemDb, OfflineReplayCaps, ProofContract, RecordedRead,
+    RequestExecution, EXIT_DIFF_FOR_REVIEW, EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_PASS,
+};
+pub use request_run::{
+    DbCell, PrestateRow, ReconcileReport, RequestArchive, RequestEvent, RequestHeader,
+    RequestRecorder, SpanRef, StagedWrite, TablePrestate, SLMRUN02_MAGIC, SLMRUN02_VERSION,
+};
 pub use slimerun::{
     decode_slimerun_bin, encode_slimerun_bin, encode_slimerun_json, slimerun_from_tape,
-    tape_from_slimerun, FsReadRef, ReplayFidelity, RunEvent, RunEventKind, SlimerunArchive,
-    SlimerunHeader, SnapshotChunk, TaskRing, SLMRUN_MAGIC, SLMRUN_VERSION, SYNC_BATCH_EVENTS,
-    SYNC_WORD_TAG,
+    tape_from_slimerun, FsReadRef, LogicalHandle, ReplayFidelity, RunEvent, RunEventKind,
+    SlimerunArchive, SlimerunHeader, SnapshotChunk, TaskRing, SLMRUN_MAGIC, SLMRUN_VERSION,
+    SYNC_BATCH_EVENTS, SYNC_WORD_TAG,
 };
 pub use smt::{export_quorum_intersection_bmc, SmtExpr, SmtProblem, SmtSort};
 pub use schema::{apply_schema_plan, struct_schema_hash, validate_schema_transition, FieldAction, SchemaPlan};

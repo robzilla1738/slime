@@ -83,7 +83,7 @@ pub enum Command {
         /// Client package directory.
         client: String,
     },
-    /// `slime new <name> [--template app|game|lib]`
+    /// `slime new <name> [--template app|game|lib|service]`
     New {
         /// Project directory and package name.
         name: String,
@@ -114,10 +114,13 @@ pub enum Command {
         /// Emit RFC 8259 JSON report.
         json: bool,
     },
-    /// `slime run <file> [--fn <name>] [--arg <spec>]... [--backend vm|jit|native] [--jit-verify] [--save-run [PATH]] [--no-record] [--json]`
+    /// `slime run <file|pkg> [--record off|failed|all] [--record-policy TOML] [--record-out PATH] [--fn <name>] [--arg <spec>]... [--backend vm|jit|native] [--jit-verify] [--save-run [PATH]] [--no-record] [--json]`
     Run {
         record_clock: bool,
-        /// Source file path.
+        record_mode: Option<String>,
+        record_policy: Option<String>,
+        record_out: Option<String>,
+        /// Source file or package path.
         file: String,
         /// Optional entrypoint function name.
         func: Option<String>,
@@ -409,12 +412,21 @@ pub enum Command {
     },
     /// `slime dap [<file.slimerun>]`
     Dap { path: Option<String> },
-    /// `slime prove <file.slimerun> [--source FILE] [--original FILE] [--expect T:V] [--continue sim] [--sims N] [--json]`
+    /// `slime rewind <file.slimerun> [--request ID] [--at EVENT|commit] [--step-back N] [--json]`
+    Rewind {
+        path: String,
+        request: Option<String>,
+        at: Option<String>,
+        step_back: usize,
+        json: bool,
+    },
+    /// `slime prove <file.slimerun> [--candidate PKG | --source FILE] [--original FILE] [--expect CONTRACT|T:V] [--emit-test PATH] [--continue sim] [--sims N] [--json]`
     Prove {
         path: String,
         source: Option<String>,
         original: Option<String>,
         expect: Option<String>,
+        emit_test: Option<String>,
         continue_sim: bool,
         sims: usize,
         json: bool,
@@ -518,6 +530,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         "open" => parse_open(rest),
         "dap" => parse_dap(rest),
         "diff" => crate::behavior_diff::DiffArgs::parse(rest).map(Command::BehaviorDiff),
+        "rewind" => parse_rewind(rest),
         "prove" => parse_prove(rest),
         other => Err(format!("unknown subcommand `{other}` (run `slime --help`)")),
     }
@@ -532,7 +545,7 @@ fn parse_new(args: &[String]) -> Result<Command, String> {
             "--template" | "-t" => {
                 let raw = next_arg(args, &mut i, "--template")?;
                 template = ProjectTemplate::parse(&raw)
-                    .ok_or_else(|| format!("unknown template `{raw}` (expected app|game|lib)"))?;
+                    .ok_or_else(|| format!("unknown template `{raw}` (expected app|game|lib|service)"))?;
             }
             a if a.starts_with('-') => return Err(format!("unknown option `{a}` for `slime new`")),
             pos => {
@@ -621,6 +634,9 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
     let mut backend = RunBackend::Vm;
     let mut jit_verify = false;
     let mut save_run = None;
+    let mut record_mode: Option<String> = None;
+    let mut record_policy: Option<String> = None;
+    let mut record_out: Option<String> = None;
     let mut record_clock = false;
     let mut no_record = false;
     let mut json = false;
@@ -650,6 +666,15 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
                     save_run = Some(String::new());
                 }
             }
+            "--record" => {
+                let mode = next_arg(args, &mut i, "--record")?;
+                if !matches!(mode.as_str(), "off" | "failed" | "all") {
+                    return Err(format!("invalid `--record` mode `{mode}` (expected off|failed|all)"));
+                }
+                record_mode = Some(mode);
+            }
+            "--record-policy" => record_policy = Some(next_arg(args, &mut i, "--record-policy")?),
+            "--record-out" => record_out = Some(next_arg(args, &mut i, "--record-out")?),
             "--record-clock" => record_clock = true,
             "--no-record" => no_record = true,
             "--json" => json = true,
@@ -669,8 +694,14 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
     if record_clock && (backend != RunBackend::Vm || no_record) {
         return Err("--record-clock requires VM recording".into());
     }
+    if record_mode.as_deref() == Some("off") && (save_run.is_some() || record_clock) {
+        return Err("--record off cannot be combined with --save-run or --record-clock".into());
+    }
     Ok(Command::Run {
         record_clock,
+        record_mode,
+        record_policy,
+        record_out,
         file: file.ok_or_else(|| "missing <file> for `slime run`".to_owned())?,
         func,
         args: fn_args,
@@ -1459,7 +1490,7 @@ Usage: slime <command> [options]
 
 Commands:
   vendor <package> --into <client>               Install a pinned source package offline
-  new <name> [--template app|game|lib]           Scaffold a new Slime project
+  new <name> [--template app|game|lib|service]   Scaffold a new Slime project
   map [--sig] [--path DIR] [glob] [--json]       List packages, files, AST items, and signatures
   explain <E0xxx|E_*|topic> [--json]             Explain a compiler error code or language topic
   explain --list [--json]                        List all error codes and documentation topics
@@ -1482,8 +1513,8 @@ Commands:
   upgrade-diff OLD NEW [--consumer DIR]... [--repin] [--json]
                                                  Check package changes and consumers (exit 3 on breakage)
   fmt <file|dir|slime.toml> [--check] [--json]   Format file or package canonically (or verify)
-  run <file> [--record-clock] [--fn F] [--arg T:V] [--backend vm|jit|native] [--jit-verify] [--json]
-                                                 Compile and execute a Slime function
+  run <file|pkg> [--record off|failed|all] [--record-policy TOML] [--record-out PATH] [--record-clock] [--fn F] [--arg T:V] [--backend vm|jit|native] [--jit-verify] [--json]
+                                                 Compile and execute a Slime function (recording defaults to off)
   test <file|pkg> [--sims N] [--watch] [--plan|--reuse|--all [--fresh]] [--filter PAT] [--backend vm|jit] [--jit-verify] [--gpu-oracle]
                   [--fuzz-cases N] [--seed S] [--locked] [--offline] [--json]
                                                  Run tests in VM/JIT, GPU oracle, and `forall` properties
@@ -1529,8 +1560,10 @@ Commands:
   dap [<file.slimerun>]                          Run Content-Length stdio DAP server
   diff BASE CANDIDATE --case FILE [--prefix FILE | --reduce FILE | --keep-baseline FILE] [--json]
                                                  Compare ordered VM observations
-  prove <file.slimerun> [--source FILE] [--original FILE] [--expect T:V] [--continue sim] [--sims N] [--json]
-                                                 Replay a scalar trap. Only a checked expectation can verify a fix.
+  rewind <file.slimerun> [--request ID] [--at EVENT|commit] [--step-back N] [--json]
+                                                 Step backward and inspect recorded request state offline
+  prove <file.slimerun> [--candidate PKG | --source FILE] [--original FILE] [--expect CONTRACT|T:V] [--emit-test PATH] [--continue sim] [--sims N] [--json]
+                                                 Verify a candidate offline against recorded inputs and contract.
                                                  --sims N checks N alternative whole-task orders in the VM.
   gpu cost <file|pkg> [--json]                   Estimate GPU pass costs, bottlenecks & savings
   bind <header.h> --out DIR [--name N] [--lib L] [--json]
@@ -1724,11 +1757,49 @@ fn parse_dap(args: &[String]) -> Result<Command, String> {
     Ok(Command::Dap { path })
 }
 
+fn parse_rewind(args: &[String]) -> Result<Command, String> {
+    let mut path = None;
+    let mut request = None;
+    let mut at = None;
+    let mut step_back = 0usize;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--request" => request = Some(next_arg(args, &mut i, "--request")?),
+            "--at" => at = Some(next_arg(args, &mut i, "--at")?),
+            "--step-back" => {
+                let raw = next_arg(args, &mut i, "--step-back")?;
+                step_back = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid `--step-back` `{raw}`"))?;
+            }
+            "--json" => json = true,
+            f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime rewind`")),
+            p => {
+                if path.is_some() {
+                    return Err(format!("unexpected extra argument `{p}`"));
+                }
+                path = Some(p.to_owned());
+            }
+        }
+        i += 1;
+    }
+    Ok(Command::Rewind {
+        path: path.ok_or_else(|| "missing <file.slimerun> for `slime rewind`".to_owned())?,
+        request,
+        at,
+        step_back,
+        json,
+    })
+}
+
 fn parse_prove(args: &[String]) -> Result<Command, String> {
     let mut path = None;
     let mut source = None;
     let mut original = None;
     let mut expect = None;
+    let mut emit_test = None;
     let mut continue_sim = false;
     let mut sims = 0usize;
     let mut json = false;
@@ -1737,7 +1808,8 @@ fn parse_prove(args: &[String]) -> Result<Command, String> {
         match args[i].as_str() {
             "--original" => original = Some(next_arg(args, &mut i, "--original")?),
             "--expect" => expect = Some(next_arg(args, &mut i, "--expect")?),
-            "--source" => source = Some(next_arg(args, &mut i, "--source")?),
+            "--source" | "--candidate" => source = Some(next_arg(args, &mut i, "--candidate")?),
+            "--emit-test" => emit_test = Some(next_arg(args, &mut i, "--emit-test")?),
             "--continue" => {
                 let mode = next_arg(args, &mut i, "--continue")?;
                 if mode != "sim" {
@@ -1762,6 +1834,7 @@ fn parse_prove(args: &[String]) -> Result<Command, String> {
         source,
         original,
         expect,
+        emit_test,
         continue_sim,
         sims,
         json,

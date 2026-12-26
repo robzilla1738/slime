@@ -14,16 +14,42 @@
 #define SLIME_SYNC_BATCH_EVENTS 64u
 
 typedef enum {
+    /* v0.0.6 preserved event kinds (immutable). */
     SLIME_EV_CAP_CALL = 1,
     SLIME_EV_FS_META_REF = 2,
     SLIME_EV_CANCEL = 3,
+    /* v0.0.7 request/durable/handle boundary event kinds (4..=12). */
+    SLIME_EV_REQUEST_START = 4,
+    SLIME_EV_TX_PRESTATE = 5,
+    SLIME_EV_TX_COMMIT_INTENT = 6,
+    SLIME_EV_TX_OUTCOME = 7,
+    SLIME_EV_RESPONSE_SENT = 8,
+    SLIME_EV_CLIENT_DISCONNECT = 9,
+    SLIME_EV_RECORD_GAP = 10,
+    SLIME_EV_HANDLE_OPEN = 11,
+    SLIME_EV_HANDLE_CLOSE = 12,
+    /* v0.0.6 compact 2-word sync event kinds (immutable). */
     SLIME_EV_CHAN_SEND = 16,
     SLIME_EV_CHAN_RECV = 17,
     SLIME_EV_LOCK_ACQUIRE = 18,
     SLIME_EV_LOCK_RELEASE = 19,
     SLIME_EV_ATOMIC_LOAD = 20,
-    SLIME_EV_ATOMIC_STORE = 21
+    SLIME_EV_ATOMIC_STORE = 21,
+    /* v0.0.7 compact channel/task scheduling event kinds (22..=29). */
+    SLIME_EV_CHAN_CLOSE = 22,
+    SLIME_EV_CHAN_TRY_SEND = 23,
+    SLIME_EV_CHAN_WAIT = 24,
+    SLIME_EV_CHAN_WAKE = 25,
+    SLIME_EV_CHAN_TIMEOUT = 26,
+    SLIME_EV_CHAN_CANCEL = 27,
+    SLIME_EV_TASK_PARK = 28,
+    SLIME_EV_TASK_RESUME = 29
 } slime_run_event_kind_t;
+
+/* Pack/unpack logical generation handles: u64((gen << 32) | slot), gen>=1, slot>=1.
+ * Never store raw pointers or OS file descriptors in trace events. */
+uint64_t slime_handle_pack(uint32_t generation, uint32_t slot);
+int slime_handle_unpack(uint64_t raw, uint32_t *out_generation, uint32_t *out_slot);
 
 typedef struct {
     uint32_t task_id;
