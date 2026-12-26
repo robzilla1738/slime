@@ -20,13 +20,9 @@ Every `slime` code block below is compiled, executed, or checked for its exact d
 - **Checked arithmetic everywhere** (debug and release trap on `OVERFLOW=1` / `DIV_ZERO=2`). Use `.wrapping_add`, `.saturating_sub`, `.checked_mul` explicitly.
 - **Generic calls** use `.<T>`: `columns.<Particle>.with_capacity(16u32)`.
 - **Parameter modes:** `x: T` (read view), `mut x: T` (caller writes `f(mut x)` or `E0406`), `take x: T` (move).
-- **Returned views (v0.5 target syntax):** `view T` / `mut T` (plus `str`, `[T]`, `Option<view T>`, `Result<str, E>`, tuples) auto-tie to `self` or a single borrowable parameter; multi-source functions declare `from a, b`:
-  ```text
-  fn pick(a: User, b: User, first: bool) -> view User from a, b { if first { a } else { b } }
-  ```
-- **Edition 0.5 migration:** bare `{ident}` in v0.4 strings emits `W0101`; migrate literal braces cleanly with `slime fix <path> --edition 0.5` (`{` -> `{{`, `}` -> `}}`).
-- **Effects (`uses`/`with`):** declare host effects after return type (`uses { Gpu, Clock }`) and bind providers statically (`with { Gpu.Null } { ... }`). `Gpu.Null` is active in `slime test`/`slime-vm`; other host providers remain reserved until runtime wiring.
-- **Built-in output:** `print(x)`, `println(x)`, `println()` support `str`, `String` (borrowed), `bool`, ints, `f32`/`f64` (rejected in `@no_alloc` and `@gpu`).
+- **Returned views & zero-copy (`T05`/`T07`):** `view T`/`mut T` (auto-tied or `from a, b`), `view struct Name { ... }` (`mut` views rejected `E0405`), `Vec<Token> from src`, `StrSpan`/`ByteSpan` (8 B), `StrSpan64` (16 B), `span_of`/`slice`, and `Owned.parse(take raw, |src| ...)` (no view-bearing `Err` or unverified captures, `E0409`).
+- **Edition 0.5 text & interpolation (`T08`):** under `edition = "0.5"`, `"{x:.1}"`/`:x`/`:X`/`:b` (`{{`/`}}` escapes) evaluates to owned `String` (`E0301` if assigned to `str`); v0.4 bare `{ident}` warns `W0101` (`slime fix <path> --edition 0.5`). `@no_alloc` `fmt_into(mut buf: [u8], fmt) -> Result<str, FmtError>` ties `Ok(str)` loan to `buf`. `print`/`println` format any value universally; `dbg(expr)` is dev-only (`E_RELEASE_DEV_CAP` in `--release`). UTF-8 `str`/`String` methods: `starts_with`, `ends_with`, `contains`, `find`, `split`, `split_once`, `lines`, `trim*`, `replace`, `chars`, `bytes`, `to_string`, `parse.<T>()`, `str == String`.
+- **Effects (`uses`/`with`):** `Clock`/`Fs`/`Net`/`Random`/`Env`/`Args`/`Gpu` are active (`slime run` = real OS, `slime test` = `Console`-only sandbox unless `with { ... }`); `Input`/`Window`/`Audio` remain reserved.
 - **Single error channel:** `Result<T, E>`, `Option<T>`, postfix `?` (`E0313` on mismatch). `match` must be exhaustive (`E0312`).
 - **Refinements:** put `where` before `= default` (`gain: f32 where self >= 0.0 = 1.0`). Non-bool predicate is `E0501`.
 
@@ -136,14 +132,11 @@ test "table handles and pair_mut" {
 }
 ```
 
-## 4. Generics, Traits, Containers & Closures
+## 4. Generics, `comptime`, `dyn Trait`, `Shared<T>`, Containers & Closures
 
-- **Const generics:** `const N: usize` for inline `[T; N]` buffers (no type-level arithmetic).
-- **Generic traits:** `fn f<T: A + B>(x: T)` with `x.method(...)` and `T.assoc(...)` (`E0318` missing impl, `E0317` ambiguous, `E0310` missing method).
-- **Recursive heap containers:** `Vec<Node<T>>`, `table<Node<T>>`, `columns<Node<T>>`, `Map<K, Node<T>>` work with full RAII drops; direct value cycles fail with `E0408`.
-- **Non-`Copy` `Vec<T>` place indexing:** `v[i].field`, `v[i].field = ...`, `println(v[i].name)`, borrowed calls, `v[i].children.push(...)` work in place. Whole-element/non-`Copy` moves fail with `E0401`; escaping views fail with `E0409`.
-- **Text `Map`/`Set`:** `Map<String, V>`, `Map<str, V>`, `Set<String>`, `Set<str>` support zero-alloc `str` lookups (`m.get("alice")`).
-- **Closures:** `let f = |x| ...` supports non-capturing and zero-alloc capturing closures (`Copy`, read borrow, exclusive `mut` borrow with NLL exclusivity). Escaping captures fail with `E0409`.
+- **Const generics & `comptime` (`T09`):** `[T; N + 1]` / `[T; N * 2]` (`E0320` overflow/div0); `comptime for f in T.fields` (`f.name`, `f.ty`, `f.attrs`, `f.has_attr("...")`, `val.(f)`, `mut val.(f)`) and `T.variants` (`1024`/loop fuel).
+- **Dynamic dispatch & `Shared<T>` (`T10`):** borrowed `dyn Trait` (non-`Copy` view, no `Vec<dyn Trait>`), owned `Box<dyn Trait>`, acyclic `Shared<T>` (`Shared.new(take v)`, `.clone()`, `.get()`, rejects interior mutability/`FnOnce`/`dyn Trait` `E0330`), stored `Fn`/`FnMut`/`FnOnce` closures, operator traits (`Add`/`Sub`/`Mul`/`Div`/`Neg`/`Index`), `From` on `?`, fused `iter().filter().map().fold()` loops, struct update `User { age: 32, ..prev }`. `@no_alloc` (`E0331`) / `@gpu` (`E0510`) reject `Shared`/`Box<dyn>`/stored closures.
+- **Containers:** `Vec<Node<T>>` / `table<Node<T>>` / `columns<Node<T>>` / `Map<K, Node<T>>` (`E0408` value cycle); `v[i].field` in-place indexing; `Map<K, V>`/`.entry()`/`map[k]`/`Option<view V>`/zero-alloc `str` lookup; `let f = |x| ...` capturing closures (`E0409` on escape).
 
 ```slime,run
 @copy
@@ -294,10 +287,10 @@ fn copy_buf(@builtin(global_invocation_id) gid: vec3u, @storage(read) src: gpu_b
 fn bad_dispatch(buf: gpu_buf<f32>) uses { Gpu } { Gpu.dispatch(copy_buf, [1u32, 1u32, 1u32], buf, buf) }
 ```
 
-## 9. Standard Library (`std/`)
+## 9. Standard Library (`std/`, 22 Modules)
 
-Import with `use std.<module>.*` or `use std.<module>.{...}` (run `slime explain std.<module>`):
-`std.math` (GPU-safe math), `std.io` (freestanding cursors/parse/format), `std.collections` (`RingQueue16`, `MinHeap16`, `Deque<T>`), `std.audio` (`Oscillator`, `Adsr`, `OnePoleLowpass`), `std.color` (`Rgba`, `Hsva`), `std.csv`/`std.json`/`std.utf8` (bounded `@no_alloc` codecs), `std.physics2d`, `std.ui` (`table<UiQuad>`), `std.verify` (VM model checker).
+Import with `use std.<module>.*` or `use std.<module>.{...}`:
+`math`, `color`, `ui`, `audio`, `physics2d`, `utf8`, `io`, `json`, `csv`, `collections`, `verify` (model checker), `sim` (`SimClock`/`FaultSchedule16`/`ReplayDigest`), `http` (`@linear Reply`), `ws`, `rpc`, `store` (`@linear Tx`), `sql`, `render`, `assets`, `wire` (`LEB128`/zigzag), `cli`, `serde` (JSON + `struct_eq`/`struct_hash`).
 
 ## 10. Agent Kit & CLI Workflow
 
