@@ -298,7 +298,7 @@ try {
   await waitFor(cdp, `document.getElementById("ledger-detail")?.textContent?.includes("766 B raw")`, 10000, "order_policy 766 B ledger");
   await saveShot(cdp, "05-desktop-dark-ledger.png");
 
-  // Check Live Demos tab (physics, asteroids, synth, order_policy, lens, apex_vela, studio)
+  // Check Live Demos tab (physics, asteroids, synth, order_policy, lens, slime_gp, apex_vela, studio)
   await evalJs(cdp, `document.querySelector('[data-tab="demos"]').click()`);
   for (const label of ["Physics Lab", "Asteroids", "Synth Clipper", "Order Policy"]) {
     await evalJs(cdp, `[...document.querySelectorAll("#panel-demos .chip")].find(b => b.textContent === "${label}").click()`);
@@ -313,6 +313,9 @@ try {
   await waitFor(cdp, `document.querySelector("#panel-demos iframe")?.contentDocument?.body?.textContent?.includes("Explore a log file")`, 10000, "Lens iframe");
 
   // Check embedded Apex Vela iframe loads HTTP 200
+  await evalJs(cdp, `[...document.querySelectorAll("#panel-demos .chip")].find(b => b.textContent === "Slime Grand Prix").click()`);
+  await waitFor(cdp, `/^slime.?(gp|grand prix)/i.test(document.querySelector("#panel-demos iframe")?.contentDocument?.title ?? "")`, 10000, "Slime Grand Prix iframe");
+
   await evalJs(cdp, `[...document.querySelectorAll("#panel-demos .chip")].find(b => b.textContent === "Apex Vela").click()`);
   await waitFor(cdp, `document.querySelector("#panel-demos iframe")?.contentDocument?.title === "Apex Vela"`, 10000, "Apex Vela iframe");
 

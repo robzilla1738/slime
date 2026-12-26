@@ -69,6 +69,10 @@ const page = read("apps/apex_vela/web/page.html")
 fs.writeFileSync(path.join(out, "apex_vela.html"), page);
 ' "$TMP/apex_vela" "$DEMOS_DIR"
 
+echo "==> Building Slime Grand Prix (five cities, one page, no script of its own)"
+"$COMPILER" build apps/slime_gp/game --lib --target web --release --bundle-html --out "$TMP/slime_gp"
+cp "$TMP/slime_gp/slime_gp.html" "$DEMOS_DIR/slime_gp.html"
+
 echo "==> Building Slime Studio (WebGPU + AudioWorklet flagship cartridge)"
 SLIME="$COMPILER" OUT_DIR="$TMP/studio_dist" STAGE_DIR="$TMP/studio_stage" bash apps/slime_studio/web/build_web.sh
 cp "$TMP/studio_dist/slime_studio.html" "$DEMOS_DIR/studio.html"
@@ -135,6 +139,15 @@ manifest.push({
   path: "demos/apex_vela.html",
   raw_bytes: apexBytes.byteLength,
   gzip_bytes: zlib.gzipSync(apexBytes, { level: 9 }).byteLength,
+  is_html: true,
+});
+const gpBytes = fs.readFileSync(path.join(siteDir, "demos/slime_gp.html"));
+manifest.push({
+  id: "slime_gp",
+  label: "Slime Grand Prix (single-file HTML)",
+  path: "demos/slime_gp.html",
+  raw_bytes: gpBytes.byteLength,
+  gzip_bytes: zlib.gzipSync(gpBytes, { level: 9 }).byteLength,
   is_html: true,
 });
 const studioBytes = fs.readFileSync(path.join(siteDir, "demos/studio.html"));

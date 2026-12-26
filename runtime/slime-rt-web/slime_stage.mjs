@@ -228,27 +228,32 @@ export function createPlayer(dev, module, manifest, format, present) {
   return { play, get waiting() { return waiting; } };
 }
 
-/** The synthesiser, in its own thread, fed one block of numbers per frame. */
-function worklet() {
+/** A second copy of the module that only sounds, a block of up to 128 at a time. */
+function makeVoice(o, rate) {
+  const x = new WebAssembly.Instance(new WebAssembly.Module(o.wasm), {}).exports, take = n => x.__slime_bump_alloc(n, 16) >>> 0;
+  const lend = n => { const at = take(n * 4), ref = take(8); new Uint32Array(x.memory.buffer, ref, 2).set([at, n]); return { at, ref, n }; };
+  const state = take(x.stage_need(6) * 4), voice = lend(o.voice), sound = lend(256);
+  x.stage_voice_start(state, rate);
+  return {
+    hear(data) { new Float32Array(x.memory.buffer, voice.at, o.voice).set(data); },
+    fill(out, from, n) {
+      x.stage_voice(state, voice.at, voice.n, sound.ref, n);
+      for (let c = 0; c < out.length; c++) out[c].set(new Float32Array(x.memory.buffer, sound.at + Math.min(c, 1) * n * 4, n), from);
+    },
+  };
+}
+/** The synthesiser in its own thread, fed one block of numbers per frame. */
+function worklet(makeVoice) {
   registerProcessor("slime-voice", class extends AudioWorkletProcessor {
-    constructor({ processorOptions: o }) {
-      super();
-      this.x = new WebAssembly.Instance(new WebAssembly.Module(o.wasm), {}).exports;
-      const x = this.x, take = n => x.__slime_bump_alloc(n, 16) >>> 0;
-      const lend = n => { const at = take(n * 4), ref = take(8); new Uint32Array(x.memory.buffer, ref, 2).set([at, n]); return { at, ref, n }; };
-      this.state = take(x.stage_need(6) * 4);
-      this.voice = lend(o.voice);
-      this.out = lend(256);
-      x.stage_voice_start(this.state, sampleRate);
-      this.port.onmessage = e => new Float32Array(x.memory.buffer, this.voice.at, o.voice).set(e.data);
-    }
-    process(_, [out]) {
-      const n = out[0].length, x = this.x;
-      x.stage_voice(this.state, this.voice.at, this.voice.n, this.out.ref, n);
-      for (let c = 0; c < out.length; c++) out[c].set(new Float32Array(x.memory.buffer, this.out.at + Math.min(c, 1) * n * 4, n));
-      return true;
-    }
+    constructor({ processorOptions: o }) { super(); this.v = makeVoice(o, sampleRate); this.port.onmessage = e => this.v.hear(e.data); }
+    process(_, [out]) { this.v.fill(out, 0, out[0].length); return true; }
   });
+}
+/** The same on the page's own thread, where a policy forbids modules made on the spot. */
+function plainNode(audio, o) {
+  const v = makeVoice(o, audio.sampleRate), node = audio.createScriptProcessor(2048, 0, 2);
+  node.onaudioprocess = ({ outputBuffer: b }) => { const out = [b.getChannelData(0), b.getChannelData(1)]; for (let k = 0; k < b.length; k += 128) v.fill(out, k, 128); };
+  return { connect: to => node.connect(to), port: { postMessage: v.hear } };
 }
 
 /** Run a Slime application in the page. `opts` holds wasm bytes, WGSL and the manifest. */
@@ -297,7 +302,8 @@ export async function runStage({ wasm, wgsl, manifest, name, canvas, edge, tell 
   const leave = () => { down.fill(0); pointers.clear(); away = 1; };
   addEventListener("blur", leave);
   document.addEventListener("visibilitychange", () => { if (document.hidden) { leave(); audio?.suspend(); } else audio?.resume(); });
-  const pad = () => { for (const g of navigator.getGamepads?.() ?? []) if (g?.connected && g.mapping === "standard") return g; };
+  // A frame's policy may forbid gamepads, which throws.
+  const pad = () => { try { for (const g of navigator.getGamepads?.() ?? []) if (g?.connected && g.mapping === "standard") return g; } catch {} };
 
   // ---- sound
   let audio, node;
@@ -307,9 +313,11 @@ export async function runStage({ wasm, wgsl, manifest, name, canvas, edge, tell 
       if (!Audio) return;
       if (audio) { if (audio.state !== "running") audio.resume(); return; }
       audio = new Audio({ latencyHint: "interactive" });
-      const url = URL.createObjectURL(new Blob([`(${worklet})()`], { type: "text/javascript" }));
-      await audio.audioWorklet.addModule(url);
-      node = new AudioWorkletNode(audio, "slime-voice", { numberOfInputs: 0, outputChannelCount: [2], processorOptions: { wasm, voice: voice.n } });
+      const o = { wasm, voice: voice.n };
+      try {
+        await audio.audioWorklet.addModule(URL.createObjectURL(new Blob([`(${worklet})(${makeVoice})`], { type: "text/javascript" })));
+        node = new AudioWorkletNode(audio, "slime-voice", { numberOfInputs: 0, outputChannelCount: [2], processorOptions: o });
+      } catch { node = plainNode(audio, o); }
       node.connect(audio.destination);
     } catch (e) { console.warn("no sound: " + e.message); }
   }

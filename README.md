@@ -192,7 +192,7 @@ Slime builds openly on ideas proved across modern systems languages while combin
 | `crates/` | 17 root compiler crates + standalone `crates/slime-wasm` browser engine |
 | `site/` & `.github/workflows/` | Browser WASM Playground (11 examples + 7 live demos), `ci.yml` (Linux, macOS, Windows MSVC), `pages.yml` |
 | `apps/slime_studio/` | Flagship 3-face Engine Cartridge (WebGPU+AudioWorklet HTML / Swift+Metal 3 / CLAP 1.2) |
-| `apps/`, `packages/`, `examples/` | `apex_vela`, `lens`, `order_service`, `slime_asteroids`, `slime_importer`, `slime_synth`, `order_policy`, `priority_queue`, `owned_index`, `stream_parser`, `dsp_cartridge`, `cartridge_demo` |
+| `apps/`, `packages/`, `examples/` | `slime_gp`, `apex_vela`, `lens`, `order_service`, `slime_asteroids`, `slime_importer`, `slime_synth`, `order_policy`, `priority_queue`, `owned_index`, `stream_parser`, `dsp_cartridge`, `cartridge_demo` |
 | `tools/` & `bench/` | `ci.sh`, `perf_gate.sh`, `build_playground.sh`, `check_docs_codeblocks.sh`, `validate_editor.mjs`, and benchmark suites |
 
 ## License

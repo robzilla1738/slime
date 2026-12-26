@@ -54,7 +54,11 @@ fn base64(input: &[u8]) -> String {
     const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
         let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
         for i in 0..4 {
             if i > chunk.len() {
@@ -68,7 +72,13 @@ fn base64(input: &[u8]) -> String {
 }
 
 /// Writes the page. Text placed in the script is checked for early endings.
-pub(crate) fn bundle(title: &str, wasm: &Path, wgsl: Option<&Path>, manifest: Option<&Path>, out: &Path) -> Result<(), String> {
+pub(crate) fn bundle(
+    title: &str,
+    wasm: &Path,
+    wgsl: Option<&Path>,
+    manifest: Option<&Path>,
+    out: &Path,
+) -> Result<(), String> {
     let read = |p: &Path| fs::read(p).map_err(|e| format!("failed to read {}: {e}", p.display()));
     let text = |p: Option<&Path>, what: &str| -> Result<String, String> {
         let p = p.ok_or_else(|| format!("a stage application needs {what}"))?;
@@ -84,7 +94,9 @@ pub(crate) fn bundle(title: &str, wasm: &Path, wgsl: Option<&Path>, manifest: Op
     }
     // The large parts go in last, so that their text is never searched.
     let mut page = String::new();
-    let host = HOST.replace("export async function", "async function").replace("export function", "function");
+    let host = HOST
+        .replace("export async function", "async function")
+        .replace("export function", "function");
     let shell = PAGE.replace("@TITLE@", title);
     for (i, piece) in shell.split("@WGSL@").enumerate() {
         if i > 0 {

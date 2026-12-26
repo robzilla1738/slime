@@ -1253,6 +1253,7 @@ const DEMO_DEFS = [
   { id: "synth", label: "Synth Clipper", path: "demos/synth.wasm", desc: "Interactive soft-clip transfer curve computed directly by synth.wasm." },
   { id: "order_policy", label: "Order Policy", path: "demos/order_policy.wasm", desc: "766 B raw / 459 B gzip order-import policy compiled to standalone WASM." },
   { id: "lens", label: "Lens", path: "demos/lens/index.html", isFrame: true, desc: "Offline JSONL log inspector running Slime WASM in a Web Worker." },
+  { id: "slime_gp", label: "Slime Grand Prix", path: "demos/slime_gp.html", isFrame: true, desc: "Five city circuits that spell SLIME from above. Track, cars, physics, rivals, WebGPU renderer, menus, music and sound are all Slime." },
   { id: "apex_vela", label: "Apex Vela", path: "demos/apex_vela.html", isFrame: true, desc: "3D single-seater WebGPU racing game compiled from Slime (< 0.5 MB WASM)." },
   { id: "studio", label: "Studio Cartridge", path: "demos/studio.html", isFrame: true, desc: "Multi-target v0.4 flagship cartridge: 8-voice @no_alloc synth, SDF scene, undo/scrub tape, and WebGPU shader in one locked offline HTML bundle." },
 ];
