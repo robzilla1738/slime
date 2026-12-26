@@ -7,7 +7,7 @@
 //! 4. `slime-llvm` native executable (O3, POSIX `write(1, ...)`)
 //! 5. `slime-llvm` freestanding WebAssembly (O3, `env.__slime_print_str`) via `slime_host.mjs` in Node
 //!
-//! Also checks static rejection in `@no_alloc` and `@gpu`, non-printable rejection,
+//! Also checks static rejection in `@no_alloc` and `@gpu`, universal struct printing (T08),
 //! and zero IR/import overhead when `print`/`println` are unused.
 
 use std::fs;
@@ -278,13 +278,13 @@ fn print_is_rejected_in_no_alloc_and_gpu_and_for_structs() {
         assert!(codes.contains(&code), "expected {code}, got {codes:?} for: {src}");
     }
 
-    let bad_ty = "struct Point { x: i32 }\npub fn main() { println(Point { x: 1 }) }\n";
-    let err = compile_to_mir_for_target("bad_ty", bad_ty, BuildProfile::Dev, PointerWidth::W64)
-        .expect_err("struct print should fail");
-    assert!(
-        err.iter().any(|d| d.code.as_ref().map(|c| c.0) == Some("E0302")),
-        "expected E0302, got {err:?}"
-    );
+    let struct_src = "struct Point { x: i32 }\npub fn main() { println(Point { x: 1 }) }\n";
+    let mut struct_mir = compile_to_mir_for_target("struct_print", struct_src, BuildProfile::Dev, PointerWidth::W64)
+        .expect("T08 universal struct println should compile");
+    verify_mir(&mut struct_mir).expect("verify struct_print");
+    let mut vm = Vm::new(&struct_mir);
+    vm.call_by_name("main", vec![]).expect("vm struct_print");
+    assert_eq!(vm.stdout(), "Point { x: 1 }\n");
 }
 
 #[test]
