@@ -182,6 +182,24 @@ pub fn verify_package_permissions(graph: &PackageGraph, hir: Option<&HirModule>)
     let mut diagnostics = Vec::new();
     for pkg_name in &graph.topo_order {
         if let Some(pkg) = graph.packages.get(pkg_name) {
+            let declared_trusted = pkg
+                .manifest
+                .package
+                .as_ref()
+                .is_some_and(|m| m.trusted);
+            if pkg.extern_c_symbols > 0 && !declared_trusted {
+                diagnostics.push(
+                    Diagnostic::error(format!(
+                        "undeclared foreign code in package `{pkg_name}`: declares {} `extern \"c\"` symbol(s) without `trusted = true`",
+                        pkg.extern_c_symbols
+                    ))
+                    .with_code("E0221")
+                    .with_help(format!(
+                        "audit the foreign declarations, then set `trusted = true` under `[package]` in `{}/slime.toml`",
+                        pkg.root.display()
+                    )),
+                );
+            }
             if let Some(meta) = &pkg.manifest.package {
                 if !meta.links.is_empty() && !meta.trusted {
                     diagnostics.push(

@@ -116,7 +116,20 @@ pub(crate) fn compile_graph(
     if !perm_diags.is_empty() {
         return Err(perm_diags);
     }
-    let check = slime_check::check_module_for_target(&hir,width);
+    // Per-package `trusted` and `allow_trusted` edges are already enforced by
+    // `verify_package_permissions` above (including root `extern "c"` and `links`).
+    let any_trusted = graph
+        .packages
+        .values()
+        .any(|p| p.manifest.package.as_ref().is_some_and(|m| m.trusted));
+    let embed_root = graph.packages[&graph.root_name].root.clone();
+    let check = slime_check::check_module_with_options(
+        &hir,
+        width,
+        slime_syntax::Edition::V04,
+        Some(embed_root),
+        any_trusted,
+    );
     if check.diagnostics.has_errors() {
         return Err(check.diagnostics.into_vec());
     }
