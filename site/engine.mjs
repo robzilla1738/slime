@@ -49,6 +49,7 @@ export async function loadSlimeEngine(wasmSource) {
     if (opts.fuzzCases != null) req.fuzz_cases = opts.fuzzCases;
     if (opts.seed != null) req.seed = opts.seed;
     if (opts.pointerWidth != null) req.pointer_width = opts.pointerWidth;
+    if (opts.edition) req.edition = opts.edition;
     return req;
   }
 

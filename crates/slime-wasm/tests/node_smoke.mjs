@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { loadSlimeEngine } from "../../../site/engine.mjs";
+import { EXAMPLES } from "../../../site/examples.mjs";
 
 const wasmPath = resolve(
   process.argv[2] ?? "crates/slime-wasm/target/wasm32-unknown-unknown/release/slime_wasm.wasm"
@@ -331,6 +332,38 @@ assert.equal(pFixed.value, "6");
 const pDiv = engine.proveEdit(divergedCheckout, "main", trace.caps, 200_000, { target: ".stock" });
 assert.equal(pDiv.verdict, "diverged", JSON.stringify(pDiv));
 
+// 15. T26b: Edition::V05 default (interpolation, fmt_into, view structs, Owned.parse, Map views, comptime) + Edition::V04 opt-out + all site presets
+const edCheck = `
+pub fn main() -> i32 {
+    let x = 3.14159f64
+    println("pi={x:.2}")
+    if "pi={x:.2}" == "pi=3.14" { 1 } else { 0 }
+}
+`;
+const ed05 = engine.run(edCheck, "main", 200_000);
+assert.equal(ed05.ok, true, JSON.stringify(ed05));
+assert.equal(ed05.value, "1");
+assert.equal(ed05.stdout, "pi=3.14\n");
+
+const ed04 = engine.run(edCheck, "main", 200_000, { edition: "0.4" });
+assert.equal(ed04.ok, true, JSON.stringify(ed04));
+assert.equal(ed04.value, "0");
+assert.equal(ed04.stdout, "pi={x:.2}\n");
+
+assert.equal(EXAMPLES[0].id, "slimerun_rewind", "Rewind & Prove must remain default landing example");
+const v05Ids = ["interp_fmt_v05", "views_owned_v05", "map_views_v05", "comptime_codec_v05"];
+for (const id of v05Ids) {
+  const ex = EXAMPLES.find((e) => e.id === id);
+  assert.ok(ex, `Missing v0.5 preset: ${id}`);
+  const exChk = engine.check(ex.source, { edition: ex.edition ?? "0.5" });
+  assert.equal(exChk.ok, true, `Preset ${id} failed check: ${JSON.stringify(exChk)}`);
+  const exRun = engine.run(ex.source, ex.entry, 500_000, { edition: ex.edition ?? "0.5" });
+  assert.equal(exRun.ok, true, `Preset ${id} failed run: ${JSON.stringify(exRun)}`);
+  const exTests = engine.runTests(ex.source, 500_000, { edition: ex.edition ?? "0.5" });
+  assert.equal(exTests.ok, true, `Preset ${id} failed tests: ${JSON.stringify(exTests)}`);
+  assert.ok(exTests.passed >= 1, `Preset ${id} should have >= 1 passing test`);
+}
+
 console.log(
-  `PASS slime_wasm.wasm (${sizeInfo.raw_bytes} B raw / ${sizeInfo.gzip_bytes} B gz-9): all 14 engine checks passed.`
+  `PASS slime_wasm.wasm (${sizeInfo.raw_bytes} B raw / ${sizeInfo.gzip_bytes} B gz-9): all 15 engine checks passed.`
 );

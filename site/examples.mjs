@@ -60,6 +60,201 @@ pub fn main() -> i32 {
 `,
   },
   {
+    id: "interp_fmt_v05",
+    label: "v0.5 Interpolation & fmt_into",
+    edition: "0.5",
+    entry: "main",
+    defaultTab: "output",
+    summary: "Edition 0.5 string interpolation ({x:.1}, {mask:x}, {mask:b}), @no_alloc fmt_into into stack bytes, and universal println.",
+    source: `//! Slime v0.5 Edition 0.5: single-buffer string interpolation, @no_alloc fmt_into,
+//! and universal println(value) for structs, enums, slices, and maps.
+
+@copy
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+@no_alloc
+fn format_tag(id: i32, temp: f64) -> i32 {
+    let mut buf = [0u8; 32]
+    match fmt_into(mut buf, "id={id},t={temp:.1}") {
+        Ok(out) => out.len().to_i32(),
+        Err(FmtError.BufferTooSmall) => -1,
+    }
+}
+
+pub fn main() -> i32 {
+    let score = 42i32
+    let pct = 87.64f64
+    let mask = 26u32
+    let line = "score={score}, pct={pct:.1}, hex={mask:x}, bin={mask:b}"
+    println(line)
+    let pt = Point { x: 3, y: 7 }
+    println(pt)
+    let tag_len = format_tag(7, 21.5f64)
+    println("fmt_into bytes={tag_len}")
+    tag_len
+}
+
+test "interpolation and @no_alloc fmt_into agree" {
+    let pct = 87.64f64
+    assert "pct={pct:.1}" == "pct=87.6"
+    assert format_tag(7, 21.5f64) == 11
+}
+`,
+  },
+  {
+    id: "views_owned_v05",
+    label: "v0.5 view Structs & Owned.parse",
+    edition: "0.5",
+    entry: "main",
+    defaultTab: "output",
+    summary: "Zero-copy view struct slices, StrSpan offsets, and self-owning Owned.parse(raw, |src| ...) without 'a lifetimes.",
+    source: `//! Slime v0.5 zero-copy parsing: \`view struct\` holds borrowed \`str\` slices
+//! backed by \`Owned<Pair>\`, validated with zero 'a lifetime annotations.
+
+view struct Pair {
+    key: str,
+    val: str,
+}
+
+fn split_pair(src: str) -> Pair {
+    let n = src.len()
+    let mut sep = 0usize
+    while sep < n {
+        if src[sep] == 58u8 {
+            return Pair { key: src[0usize..sep], val: src[(sep + 1usize)..n] }
+        }
+        sep += 1usize
+    }
+    Pair { key: src, val: "" }
+}
+
+fn parse_pair(take raw: String) -> Owned<Pair> {
+    Owned.parse(raw, |src| split_pair(src))
+}
+
+fn summarize(doc: view Owned<Pair>) -> i32 {
+    let v = doc.view()
+    let raw = doc.raw_str()
+    let sp = raw.span_of(v.key)
+    let re = raw.slice(sp)
+    println("key={re}, val={v.val}")
+    (v.key.len() * 10usize + v.val.len()).to_i32()
+}
+
+pub fn main() -> i32 {
+    let doc = parse_pair(String.from("host:localhost"))
+    summarize(doc)
+}
+
+test "Owned.parse preserves zero-copy slices" {
+    assert main() == 49
+}
+`,
+  },
+  {
+    id: "map_views_v05",
+    label: "v0.5 Map views & map[k]",
+    edition: "0.5",
+    entry: "main",
+    defaultTab: "output",
+    summary: "Borrow non-Copy Map entries directly via Option<view V>, map.entry(k).or_insert_with(...), and map[k].",
+    source: `//! Slime v0.5 collections: \`map.get(k)\` returns \`Option<view V>\` with zero clones,
+//! \`map.entry(k)\` mutates in place, and \`map[k]\` indexes directly.
+
+struct Item {
+    label: String,
+    qty: i32,
+    price: i32,
+}
+
+fn lookup_total(inv: Map<String, Item>, key: str) -> i32 {
+    match inv.get(key) {
+        Some(item) => item.qty * item.price,
+        None => 0,
+    }
+}
+
+pub fn main() -> i32 {
+    let mut inv: Map<String, Item> = Map.new()
+    let sword = inv.entry("sword").or_insert_with(|| Item {
+        label: String.from("Iron Sword"),
+        qty: 2,
+        price: 15,
+    })
+    sword.qty += 1
+    let _ = inv.entry("helm").or_insert(Item {
+        label: String.from("Helm"),
+        qty: 1,
+        price: 12,
+    })
+    let sword_total = lookup_total(inv, "sword")
+    let helm_price = inv["helm"].price
+    let total = sword_total + helm_price
+    println("sword={sword_total}, helm={helm_price}, total={total}")
+    total
+}
+
+test "map entry and Option<view V> stay zero-copy" {
+    assert main() == 57
+}
+`,
+  },
+  {
+    id: "comptime_codec_v05",
+    label: "v0.5 comptime T.fields & [T; N + 1]",
+    edition: "0.5",
+    entry: "main",
+    defaultTab: "output",
+    summary: "Compile-time struct reflection with comptime for f in T.fields, rec.(f) access, and const-generic [T; N + 1] arithmetic.",
+    source: `//! Slime v0.5 metaprogramming: unroll field-level codecs at compile time using
+//! \`comptime for f in T.fields\` and \`rec.(f)\` — plus const-generic \`[T; N + 1]\`.
+
+struct Packet {
+    @copy
+    id: i32,
+    @copy
+    seq: i32,
+    tag: String,
+}
+
+fn append_checksum<const N: usize>(xs: [i32; N]) -> [i32; N + 1] {
+    let mut out = [0i32; N + 1]
+    let mut sum = 0i32
+    let mut i = 0usize
+    while i < N {
+        out[i] = xs[i]
+        sum += xs[i]
+        i += 1usize
+    }
+    out[N] = sum
+    out
+}
+
+pub fn main() -> i32 {
+    let mut pkt = Packet { id: 10, seq: 3, tag: String.from("ok") }
+    let mut meta = 0i32
+    comptime for f in Packet.fields {
+        if f.has_attr("copy") {
+            let cur: i32 = pkt.(f)
+            pkt.(f) = cur + 1
+            meta += 100
+        }
+        println("field[{f.index}]={f.name}")
+    }
+    let framed = append_checksum([pkt.id, pkt.seq])
+    println("checksum={framed[2usize]}")
+    meta + framed[2usize]
+}
+
+test "comptime reflection updates @copy fields and computes checksum" {
+    assert main() == 215
+}
+`,
+  },
+  {
     id: "hello_slime",
     label: "Hello Slime (v0.4)",
     entry: "main",
