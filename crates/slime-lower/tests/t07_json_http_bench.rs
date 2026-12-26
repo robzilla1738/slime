@@ -32,7 +32,7 @@ view struct HttpRequest {
 
 // RFC 8259 JSON DOM stored flat in `nodes` with zero string copies.
 // kind: 0 = null, 1 = bool (num=0/1), 2 = number (num=int val), 3 = string (span),
-//       4 = array (count=len, aux=first child), 5 = object (count=pairs)
+//       4 = array (count=len), 5 = object (count=pairs)
 @copy
 struct JsonNode {
     kind: u8,

@@ -30,6 +30,18 @@ view struct TokenDoc {
     hdr_span: StrSpan,
 }
 
+view struct ByteWrap {
+    data: [u8],
+}
+
+fn parse_from_view_str(s: view String) -> Owned<Pair> {
+    Owned.parse(s, |src| split_pair(src))
+}
+
+fn parse_from_view_bytes(bs: view Vec<u8>) -> Owned<ByteWrap> {
+    Owned.parse(bs, |src| ByteWrap { data: src })
+}
+
 @copy
 struct Item {
     stock: u32,
@@ -180,6 +192,30 @@ pub fn check_owned_moves_and_maps() -> i32 {
         None => -20,
     }
 
+    // Owned.parse on `view String` and `view Vec<u8>` copies cleanly into Owned<V>.
+    let mut sm: Map<String, String> = Map.new()
+    sm.insert(String.from("k"), String.from("ab:cdef"))
+    let view_s_score = match sm.get("k") {
+        Some(vs) => {
+            let ov = parse_from_view_str(vs)
+            ov.view().first.len().to_i32() * 10 + ov.view().second.len().to_i32()
+        }
+        None => -30,
+    }
+    let mut bm: Map<i32, Vec<u8>> = Map.new()
+    let mut bv: Vec<u8> = Vec.new()
+    bv.push(1u8)
+    bv.push(2u8)
+    bv.push(3u8)
+    bm.insert(1, bv)
+    let view_b_score = match bm.get(1) {
+        Some(vb) => {
+            let ob = parse_from_view_bytes(vb)
+            ob.view().data.len().to_i32() + ob.raw().span_of(ob.view().data).len.to_i32()
+        }
+        None => -40,
+    }
+
     // #113: direct mutation through a call returning `mut @copy T`.
     let mut shop = Shop { item: Item { stock: 5u32 } }
     shop.item_mut().stock += 2u32
@@ -188,8 +224,8 @@ pub fn check_owned_moves_and_maps() -> i32 {
     // p_score = 4*10 + 11 = 51, p_raw_check = 5 + 11 = 16
     // map_score ("req:one two three"): hdr=3+3+3+0=9, toks=(13)+(13)+(25)=51 => 60
     // vec_score ("hdr:x yy"): hdr=3+3+3+0=9, toks=(11)+(22)=33 => 42
-    // stock_val = 7
-    p_score + p_raw_check + map_score + vec_score + stock_val
+    // view_s_score = 2*10 + 4 = 24, view_b_score = 3 + 3 = 6, stock_val = 7
+    p_score + p_raw_check + map_score + vec_score + view_s_score + view_b_score + stock_val
 }
 
 pub fn run_all() -> i32 {
@@ -285,8 +321,8 @@ fn t07_four_backend_parity_and_asan_ubsan() {
         panic!("expected i32");
     };
     assert_eq!(expected_spans, 162, "view structs & spans checksum");
-    assert_eq!(expected_owned, 176, "owned moves/maps/#113 checksum");
-    assert_eq!(expected_all, 338);
+    assert_eq!(expected_owned, 206, "owned moves/maps/views/#113 checksum");
+    assert_eq!(expected_all, 368);
 
     let traps = [
         "trap_span_provenance_diff_alloc",
@@ -505,6 +541,60 @@ fn f(take raw: String) -> Owned<BadMut> {
 }
 "#,
             "E0405",
+        ),
+        (
+            "view struct with mut field rejected in slime check",
+            "view struct BadMut { r: mut i32 }",
+            "E0405",
+        ),
+        (
+            "Owned.parse Result error containing borrowed view",
+            r#"
+fn f(take raw: String) -> Result<Owned<str>, str> {
+    Owned.parse(raw, |src| Err(src))
+}
+"#,
+            "E0409",
+        ),
+        (
+            "Owned.parse non-inline closure block",
+            r#"
+view struct Pair { a: str, b: str }
+fn f(take raw: String, ext: str) -> Owned<Pair> {
+    Owned.parse(raw, { |src| Pair { a: src, b: ext } })
+}
+"#,
+            "E0409",
+        ),
+        (
+            "Owned.parse local closure variable",
+            r#"
+view struct Pair { a: str, b: str }
+fn f(take raw: String, ext: str) -> Owned<Pair> {
+    let cb = |src: str| Pair { a: src, b: ext }
+    Owned.parse(raw, cb)
+}
+"#,
+            "E0409",
+        ),
+        (
+            "unknown param from source",
+            r#"
+view struct Tok { kind: i32, text: str }
+fn f(a: str, mut out: Vec<Tok> from nope) {}
+"#,
+            "E0409",
+        ),
+        (
+            "unknown let from source",
+            r#"
+view struct Tok { kind: i32, text: str }
+fn f() {
+    let mut out: Vec<Tok> from nope = Vec.new()
+    let _ = out.len()
+}
+"#,
+            "E0409",
         ),
     ];
     for (name, src, expected) in cases {

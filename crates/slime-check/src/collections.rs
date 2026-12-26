@@ -353,31 +353,46 @@ impl Checker<'_> {
         if !self.tctx.unify_coerce(&cb_ty, &exp_fn) {
             self.type_mismatch(args[1].span, &exp_fn, &cb_ty);
         }
-        if let HirExprKind::Closure { params, body, .. } = &args[1].value.kind {
-            let mut bound = HashSet::new();
-            for (_, pat, _) in params {
-                collect_pat_locals(pat, &mut bound);
-            }
-            let mut free = Vec::new();
-            collect_expr_free_locals(body, &bound, &mut free);
-            for (lid, fspan) in free {
-                let lty = self
-                    .local_types
-                    .get(&lid)
-                    .map(|t| self.tctx.zonk(t, true))
-                    .unwrap_or(Ty::Error);
-                if !matches!(lty, Ty::Error)
-                    && (views::contains_return_view_in(self.hir, &lty) || !lty.is_copy(self.hir))
-                {
-                    let name = self.hir.local(lid).map_or("?", |l| l.name.as_str());
-                    self.diagnostics.push(
-                        Diagnostic::error(format!(
-                            "Owned.parse closure cannot capture borrowed or non-Copy local `{name}`"
-                        ))
-                        .with_code("E0409")
-                        .with_primary(fspan, "external capture cannot live inside Owned<V>"),
-                    );
+        match &args[1].value.kind {
+            HirExprKind::Closure { params, body, .. } => {
+                let mut bound = HashSet::new();
+                for (_, pat, _) in params {
+                    collect_pat_locals(pat, &mut bound);
                 }
+                let mut free = Vec::new();
+                collect_expr_free_locals(body, &bound, &mut free);
+                for (lid, fspan) in free {
+                    let lty = self
+                        .local_types
+                        .get(&lid)
+                        .map(|t| self.tctx.zonk(t, true))
+                        .unwrap_or(Ty::Error);
+                    if !matches!(lty, Ty::Error)
+                        && (views::contains_return_view_in(self.hir, &lty) || !lty.is_copy(self.hir))
+                    {
+                        let name = self.hir.local(lid).map_or("?", |l| l.name.as_str());
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "Owned.parse closure cannot capture borrowed or non-Copy local `{name}`"
+                            ))
+                            .with_code("E0409")
+                            .with_primary(fspan, "external capture cannot live inside Owned<V>"),
+                        );
+                    }
+                }
+            }
+            HirExprKind::Path {
+                res: Resolution::Def(_),
+                ..
+            } => {}
+            _ => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "Owned.parse requires an inline closure or top-level function with no borrowed captures",
+                    )
+                    .with_code("E0409")
+                    .with_primary(args[1].span, "cannot verify captures of this callable"),
+                );
             }
         }
         let resolved_ret = self.tctx.zonk(&ret_v, true);
@@ -390,7 +405,19 @@ impl Checker<'_> {
             );
         }
         match resolved_ret {
-            Ty::Result(ok, err) => Ty::Result(Box::new(Ty::Owned(ok)), err),
+            Ty::Result(ok, err) => {
+                if views::contains_return_view_in(self.hir, &err) {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "Owned.parse error type `{}` cannot contain a borrowed view",
+                            err.display(self.hir)
+                        ))
+                        .with_code("E0409")
+                        .with_primary(args[1].span, "error value would outlive the dropped buffer"),
+                    );
+                }
+                Ty::Result(Box::new(Ty::Owned(ok)), err)
+            }
             _ => Ty::Owned(Box::new(ret_v)),
         }
     }

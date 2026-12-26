@@ -1090,19 +1090,28 @@ pub(crate) fn check_caller_loans(
         if !p.from_sources.is_empty() {
             let mut allowed = Vec::new();
             for src_name in &p.from_sources {
-                if let Some(&src_lid) = name_to_local.get(src_name) {
-                    allowed.push(src_lid);
-                    let entry = loans_by_local.entry(p.local).or_default();
-                    LoanAnalyzer::push_loan(
-                        entry,
-                        Loan {
-                            owner: src_lid,
-                            fields: Vec::new(),
-                            mutable: false,
-                            origin: p.span,
-                        },
+                let Some(&src_lid) = name_to_local.get(src_name) else {
+                    diags.push(
+                        Diagnostic::error(format!(
+                            "unknown binding `{src_name}` in `from` clause of parameter `{}`",
+                            p.name
+                        ))
+                        .with_code("E0409")
+                        .with_primary(p.span, "no parameter with this name"),
                     );
-                }
+                    continue;
+                };
+                allowed.push(src_lid);
+                let entry = loans_by_local.entry(p.local).or_default();
+                LoanAnalyzer::push_loan(
+                    entry,
+                    Loan {
+                        owner: src_lid,
+                        fields: Vec::new(),
+                        mutable: false,
+                        origin: p.span,
+                    },
+                );
             }
             from_constraints.insert(p.local, allowed);
         }
@@ -1357,6 +1366,55 @@ impl<'a> LoanAnalyzer<'a> {
         }
     }
 
+    fn register_pat_names(&mut self, pat: &HirPattern) {
+        match &pat.kind {
+            HirPatternKind::Binding { local, name, subpattern, .. } => {
+                self.name_to_local.insert(name.clone(), *local);
+                if let Some(sub) = subpattern {
+                    self.register_pat_names(sub);
+                }
+            }
+            HirPatternKind::Tuple(elems) | HirPatternKind::TupleStruct { fields: elems, .. } => {
+                for e in elems {
+                    self.register_pat_names(e);
+                }
+            }
+            HirPatternKind::EnumShorthand { payload, .. } => match payload {
+                slime_hir::HirEnumPatPayload::Unit => {}
+                slime_hir::HirEnumPatPayload::Tuple(ps) => {
+                    for p in ps {
+                        self.register_pat_names(p);
+                    }
+                }
+                slime_hir::HirEnumPatPayload::Struct { fields, .. } => {
+                    for f in fields {
+                        if let Some(lid) = f.shorthand_local {
+                            if let Some(loc) = self.hir.local(lid) {
+                                self.name_to_local.insert(loc.name.clone(), lid);
+                            }
+                        }
+                        if let Some(p) = &f.pattern {
+                            self.register_pat_names(p);
+                        }
+                    }
+                }
+            },
+            HirPatternKind::Struct { fields, .. } => {
+                for f in fields {
+                    if let Some(lid) = f.shorthand_local {
+                        if let Some(loc) = self.hir.local(lid) {
+                            self.name_to_local.insert(loc.name.clone(), lid);
+                        }
+                    }
+                    if let Some(p) = &f.pattern {
+                        self.register_pat_names(p);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn bind_pat_loans(&mut self, pat: &HirPattern, loans: Vec<Loan>) {
         if loans.is_empty() {
             return;
@@ -1492,19 +1550,27 @@ impl<'a> LoanAnalyzer<'a> {
                         if !from_sources.is_empty() {
                             let mut allowed = Vec::new();
                             for src_name in from_sources {
-                                if let Some(&src_lid) = self.name_to_local.get(src_name) {
-                                    allowed.push(src_lid);
-                                    let entry = self.loans_by_local.entry(*local).or_default();
-                                    Self::push_loan(
-                                        entry,
-                                        Loan {
-                                            owner: src_lid,
-                                            fields: Vec::new(),
-                                            mutable: false,
-                                            origin: stmt.span,
-                                        },
+                                let Some(&src_lid) = self.name_to_local.get(src_name) else {
+                                    self.diags.push(
+                                        Diagnostic::error(format!(
+                                            "unknown binding `{src_name}` in `from` clause of `{name}`"
+                                        ))
+                                        .with_code("E0409")
+                                        .with_primary(stmt.span, "no binding in scope with this name"),
                                     );
-                                }
+                                    continue;
+                                };
+                                allowed.push(src_lid);
+                                let entry = self.loans_by_local.entry(*local).or_default();
+                                Self::push_loan(
+                                    entry,
+                                    Loan {
+                                        owner: src_lid,
+                                        fields: Vec::new(),
+                                        mutable: false,
+                                        origin: stmt.span,
+                                    },
+                                );
                             }
                             self.from_constraints.insert(*local, allowed);
                         }
@@ -1564,19 +1630,27 @@ impl<'a> LoanAnalyzer<'a> {
                 self.collect_expr(cond);
                 self.collect_block(body);
             }
-            HirExprKind::For { iter, body, .. } => {
+            HirExprKind::For { binders, iter, body, .. } => {
                 self.collect_expr(iter);
+                let saved = self.name_to_local.clone();
+                for (_, pat) in binders {
+                    self.register_pat_names(pat);
+                }
                 self.collect_block(body);
+                self.name_to_local = saved;
             }
             HirExprKind::Match { scrutinee, arms } => {
                 self.collect_expr(scrutinee);
                 let sc_loans = self.expr_loans(scrutinee);
                 for arm in arms {
+                    let saved = self.name_to_local.clone();
+                    self.register_pat_names(&arm.pattern);
                     self.bind_pat_loans(&arm.pattern, sc_loans.clone());
                     if let Some(g) = &arm.guard {
                         self.collect_expr(g);
                     }
                     self.collect_expr(&arm.body);
+                    self.name_to_local = saved;
                 }
             }
             HirExprKind::Call { callee, args, .. } => {
@@ -1653,11 +1727,18 @@ impl<'a> LoanAnalyzer<'a> {
                 self.collect_expr(lhs);
                 self.collect_expr(rhs);
             }
+            HirExprKind::Closure { params, body: e, .. } => {
+                let saved = self.name_to_local.clone();
+                for (_, pat, _) in params {
+                    self.register_pat_names(pat);
+                }
+                self.collect_expr(e);
+                self.name_to_local = saved;
+            }
             HirExprKind::Unary { expr: e, .. }
             | HirExprKind::Try(e)
             | HirExprKind::Field { base: e, .. }
             | HirExprKind::TypeApply { expr: e, .. }
-            | HirExprKind::Closure { body: e, .. }
             | HirExprKind::Return(Some(e))
             | HirExprKind::Break(Some(e)) => self.collect_expr(e),
             HirExprKind::Index { base, index } => {

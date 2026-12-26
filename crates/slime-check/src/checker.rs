@@ -1314,7 +1314,24 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            if !s.is_view && !s.attrs.is_world {
+            if s.is_view {
+                for field in &s.fields {
+                    let fty = self.lower_hir_type(&field.ty);
+                    if views::contains_mut_view_in(self.hir, &fty) {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "view struct `{}` field `{}` cannot contain mutable view `{}`",
+                                s.name,
+                                field.name,
+                                fty.display(self.hir)
+                            ))
+                            .with_code("E0405")
+                            .with_primary(field.span, "mutable view inside `view struct`")
+                            .with_help("use shared `view T`, `str`, or `[T]` fields inside `view struct`"),
+                        );
+                    }
+                }
+            } else if !s.attrs.is_world {
                 for field in &s.fields {
                     let fty = self.lower_hir_type(&field.ty);
                     if views::contains_return_view_in(self.hir, &fty) {

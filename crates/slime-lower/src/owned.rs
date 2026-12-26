@@ -333,12 +333,11 @@ impl MirLowerCtx<'_> {
         s: MirSpan,
     ) -> Operand {
         let bytes_etid = self.buffer_type(&Ty::String).0;
-        let raw_ty = match self.check.expr_types.get(&args[0].value.id).cloned() {
-            Some(Ty::View(inner) | Ty::MutView(inner)) => *inner,
-            Some(other) => other,
-            None => Ty::String,
-        };
-        let buf_op = if matches!(raw_ty, Ty::String | Ty::VecList(_)) {
+        let is_owned_buf = matches!(
+            self.check.expr_types.get(&args[0].value.id),
+            Some(Ty::String | Ty::VecList(_))
+        );
+        let buf_op = if is_owned_buf {
             self.collection_arg(b, &args[0].value, s)
         } else {
             let view = self.as_view(b, &args[0].value, false, s);

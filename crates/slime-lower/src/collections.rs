@@ -753,11 +753,15 @@ impl MirLowerCtx<'_> {
         mutable: bool,
         s: MirSpan,
     ) -> Place {
-        let place = self.slice_source(b, expr, s);
-        if matches!(
-            self.check.expr_types.get(&expr.id),
-            Some(Ty::VecList(_) | Ty::String)
-        ) {
+        let mut place = self.slice_source(b, expr, s);
+        let inner_ty = match self.check.expr_types.get(&expr.id) {
+            Some(Ty::View(inner) | Ty::MutView(inner)) => Some(inner.as_ref()),
+            other => other,
+        };
+        if matches!(inner_ty, Some(Ty::VecList(_) | Ty::String)) {
+            if matches!(self.place_ty(&b.func, &place), Type::Ref { .. }) {
+                place = place.deref();
+            }
             Place::local(self.buffer_view(b, place, mutable, s))
         } else {
             place
