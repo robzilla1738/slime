@@ -136,6 +136,14 @@ pub enum BuiltinSym {
     Map,
     /// `Set<T>`
     Set,
+    /// `StrSpan` (8-byte `@copy` UTF-8 span `(start: u32, len: u32)`)
+    StrSpan,
+    /// `ByteSpan` (8-byte `@copy` byte span `(start: u32, len: u32)`)
+    ByteSpan,
+    /// `StrSpan64` (16-byte `@copy` UTF-8 span `(start: u64, len: u64)`)
+    StrSpan64,
+    /// `Owned<V>` (self-owning immutable buffer paired with `view struct V`)
+    Owned,
     /// `Tape<I>`
     Tape,
     /// `Run<W, I>`
@@ -300,6 +308,10 @@ impl BuiltinSym {
             "Id" => Self::Id,
             "Map" => Self::Map,
             "Set" => Self::Set,
+            "StrSpan" => Self::StrSpan,
+            "ByteSpan" => Self::ByteSpan,
+            "StrSpan64" => Self::StrSpan64,
+            "Owned" => Self::Owned,
             "Tape" => Self::Tape,
             "Run" => Self::Run,
             "Branch" => Self::Branch,
@@ -658,6 +670,8 @@ pub enum HirTypeKind {
 /// Resolved struct definition.
 #[derive(Clone, Debug)]
 pub struct HirStruct {
+    /// Whether declared with contextual `view struct`.
+    pub is_view: bool,
     /// Struct definition ID.
     pub def_id: DefId,
     /// Name.
@@ -786,6 +800,8 @@ pub struct HirParam {
     pub is_self: bool,
     /// Declared type (`None` only for untyped `self`).
     pub ty: Option<HirType>,
+    /// Optional contextual loan-source names (`from src`).
+    pub from_sources: Vec<String>,
     /// Optional inline refinement expression (`where self >= 0.0`).
     pub refinement: Option<HirExpr>,
     /// Optional default expression.
@@ -940,6 +956,8 @@ pub enum HirStmtKind {
         pattern: HirPattern,
         /// Optional type annotation.
         ty: Option<HirType>,
+        /// Optional contextual loan-source names (`from src`).
+        from_sources: Vec<String>,
         /// Initializer expression.
         init: HirExpr,
         /// Diverging fallback on pattern mismatch.

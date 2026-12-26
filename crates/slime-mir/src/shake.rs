@@ -275,7 +275,8 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                         | Rvalue::Borrow { .. }
                         | Rvalue::EnumTag(_)
                         | Rvalue::Len(_)
-                        | Rvalue::BufferView { .. } | Rvalue::TableLen { .. }
+                        | Rvalue::SliceOffset { .. }
+                        | Rvalue::BufferView { .. } | Rvalue::FreezeBuffer { .. } | Rvalue::TableLen { .. }
                         | Rvalue::ColumnsLen { .. } | Rvalue::ColumnsCap { .. }
                         | Rvalue::ColumnsProject { .. } | Rvalue::ColumnsViewLen { .. }
                         | Rvalue::ColumnsViewField { .. } | Rvalue::TableIntoColumns { .. } => {}
@@ -453,6 +454,16 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
             out.linear_structs.insert(new);
         }
     }
+    for &sid in &module.view_structs {
+        if let Some(&new) = struct_map.get(&sid) {
+            out.view_structs.insert(new);
+        }
+    }
+    for &sid in &module.owned_structs {
+        if let Some(&new) = struct_map.get(&sid) {
+            out.owned_structs.insert(new);
+        }
+    }
     for &eid in &module.linear_enums {
         if let Some(&new) = enum_map.get(&eid) {
             out.linear_enums.insert(new);
@@ -618,6 +629,10 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                                     end: remap_op(end),
                                     mutable: *mutable,
                                 },
+                                Rvalue::SliceOffset { base, sub } => Rvalue::SliceOffset {
+                                    base: base.clone(),
+                                    sub: sub.clone(),
+                                },
                                 Rvalue::Len(p) => Rvalue::Len(p.clone()),
                                 Rvalue::StaticBytes(bytes) => Rvalue::StaticBytes(bytes.clone()),
                                 Rvalue::ReadGlobal(gid) => Rvalue::ReadGlobal(global_map[gid]),
@@ -627,6 +642,9 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                                 },
                                 Rvalue::BufferView { table, mutable } => Rvalue::BufferView {
                                     table: table.clone(), mutable: *mutable,
+                                },
+                                Rvalue::FreezeBuffer { table } => Rvalue::FreezeBuffer {
+                                    table: table.clone(),
                                 },
                                 Rvalue::TableLen { table } => Rvalue::TableLen {
                                     table: table.clone(),

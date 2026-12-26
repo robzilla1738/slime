@@ -29,6 +29,8 @@ mod numeric;
 mod slices;
 #[path = "collections.rs"]
 mod collections;
+#[path = "owned.rs"]
+mod owned;
 #[path = "vectors.rs"]
 mod vectors;
 #[path = "patterns.rs"]
@@ -829,6 +831,8 @@ fn registered_contracts_match(registered: &Module, previous: &Module) -> bool {
         && previous.adapted_slice_elements == registered.adapted_slice_elements
         && previous.narrow_fields == registered.narrow_fields
         && previous.linear_structs == registered.linear_structs
+        && previous.view_structs == registered.view_structs
+        && previous.owned_structs == registered.owned_structs
         && previous.linear_enums == registered.linear_enums
         && previous.world_type == registered.world_type
         && previous.budget_binary_kb == registered.budget_binary_kb
@@ -1000,6 +1004,8 @@ struct MirLowerCtx<'a> {
     result_enums: HashMap<(Type, Type), EnumId>,
     table_types: HashMap<Type, (ElemTypeId, slime_mir::TableId)>,
     buffer_types: collections::BufferTypes,
+    span_structs: HashMap<String, StructId>,
+    owned_structs: HashMap<Type, StructId>,
     func_map: HashMap<DefId, FuncId>,
     external_func_map: Option<&'a HashMap<DefId, FuncId>>,
     specializations: HashMap<callbacks::Specialization, FuncId>,
@@ -1034,6 +1040,8 @@ impl<'a> MirLowerCtx<'a> {
             result_enums: HashMap::new(),
             table_types: HashMap::new(),
             buffer_types: HashMap::new(),
+            span_structs: HashMap::new(),
+            owned_structs: HashMap::new(),
             func_map: HashMap::new(),
             external_func_map: None,
             specializations: HashMap::new(),
@@ -1066,6 +1074,9 @@ impl<'a> MirLowerCtx<'a> {
             self.struct_map.insert(*did, sid);
             if s.attrs.is_linear {
                 self.module.linear_structs.insert(sid);
+            }
+            if s.is_view {
+                self.module.view_structs.insert(sid);
             }
             if s.attrs.is_world && self.module.world_type.is_none() {
                 self.module.world_type = Some(sid);
@@ -1342,7 +1353,14 @@ impl<'a> MirLowerCtx<'a> {
                             .unwrap_or(Type::I32);
                         Type::Enum(self.ensure_result_enum(ok, err))
                     }
-                    BuiltinSym::Map | BuiltinSym::Set | BuiltinSym::String | BuiltinSym::Vec => {
+                    BuiltinSym::Map
+                    | BuiltinSym::Set
+                    | BuiltinSym::String
+                    | BuiltinSym::Vec
+                    | BuiltinSym::StrSpan
+                    | BuiltinSym::ByteSpan
+                    | BuiltinSym::StrSpan64
+                    | BuiltinSym::Owned => {
                         self.lower_checked_ty(&slime_check::resolve_hir_type(self.hir, hty))
                     }
                     BuiltinSym::Table => {
@@ -1564,6 +1582,8 @@ impl<'a> MirLowerCtx<'a> {
                     key_ty,
                 ])
             }
+            Ty::StrSpan | Ty::ByteSpan | Ty::StrSpan64 => Type::Struct(self.span_struct_id(ty)),
+            Ty::Owned(inner) => Type::Struct(self.owned_struct_id(inner)),
             Ty::Set(_) => {
                 let row = self.index_row(ty);
                 let Type::Tuple(mut fields) = row else {
@@ -2449,6 +2469,7 @@ impl<'a> MirLowerCtx<'a> {
                 ty,
                 init,
                 else_branch,
+                ..
             } => {
                 // Save closures into local variables with zero heap allocation:
                 // capturing closures stay in `bc.callbacks` (env passed as extra args),
@@ -2737,6 +2758,17 @@ impl<'a> MirLowerCtx<'a> {
                     steps.push((Step::Index(base, index), cur));
                     cur = base;
                 }
+                _ if matches!(self.check.expr_types.get(&cur.id), Some(Ty::MutView(_) | Ty::View(_))) => {
+                    let op = self.lower_expr(bc, cur);
+                    let ty = self.operand_ty(&bc.func, &op);
+                    let tmp = bc.new_temp(ty, Self::mir_span(cur.span));
+                    bc.emit(Statement::Assign {
+                        place: Place::local(tmp),
+                        rvalue: Rvalue::Use(op),
+                        span: Self::mir_span(cur.span),
+                    });
+                    break (tmp, true);
+                }
                 _ => return None,
             }
         };
@@ -2828,6 +2860,11 @@ impl<'a> MirLowerCtx<'a> {
                 "y" | "g" => Some(1),
                 "z" | "b" => Some(2),
                 "w" | "a" => Some(3),
+                _ => None,
+            },
+            Ty::StrSpan | Ty::ByteSpan | Ty::StrSpan64 => match field {
+                "start" => Some(0),
+                "len" => Some(1),
                 _ => None,
             },
             Ty::DiffWitness(_) => match field {
@@ -5745,6 +5782,9 @@ impl<'a> MirLowerCtx<'a> {
         call_hir_id: HirId,
         span: MirSpan,
     ) -> Operand {
+        if let Some(value) = self.owned_or_span_method(bc, base, method, args, call_hir_id, span) {
+            return value;
+        }
         if let Some(value) = self.collection_method(bc, base, method, args, call_hir_id, span) {
             return value;
         }

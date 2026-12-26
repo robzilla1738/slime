@@ -1416,6 +1416,61 @@ impl<'m> Vm<'m> {
                 }
                 Ok(Value::Table(cols.into_table(table_id.0)))
             }
+            Rvalue::FreezeBuffer { table } => {
+                let bytes = self.with_table_mut(frame_idx, table, span, |t| {
+                    if let Some(ref arc) = t.frozen {
+                        return Ok(std::sync::Arc::clone(arc));
+                    }
+                    let mut raw = Vec::with_capacity(t.len() as usize);
+                    for i in 0..t.len() {
+                        match t.get_at(i)? {
+                            Value::U32(b) => raw.push(b as u8),
+                            Value::U64(b) => raw.push(b as u8),
+                            Value::I32(b) => raw.push(b as u8),
+                            _ => return Err(TrapCode::Panic),
+                        }
+                    }
+                    let arc: std::sync::Arc<[u8]> = std::sync::Arc::from(raw);
+                    t.frozen = Some(std::sync::Arc::clone(&arc));
+                    Ok(arc)
+                })?;
+                let len = bytes.len();
+                Ok(Value::Slice {
+                    target: RefTarget::StaticBytes { bytes, steps: Vec::new() },
+                    start: 0,
+                    len,
+                })
+            }
+            Rvalue::SliceOffset { base, sub } => {
+                let bt = self.make_ref_target(frame_idx, base, span)?;
+                let st = self.make_ref_target(frame_idx, sub, span)?;
+                let (b_back, b_start, b_len) = self.slice_window(&bt, span)?;
+                let (s_back, s_start, s_len) = self.slice_window(&st, span)?;
+                let b_root = b_back.unwrap_or(bt);
+                let s_root = s_back.unwrap_or(st);
+                let same_provenance = match (&b_root, &s_root) {
+                    (
+                        RefTarget::StaticBytes { bytes: a, steps: sa },
+                        RefTarget::StaticBytes { bytes: b, steps: sb },
+                    ) => std::sync::Arc::ptr_eq(a, b) && sa == sb,
+                    _ => b_root == s_root,
+                };
+                if !same_provenance
+                    || s_start < b_start
+                    || s_len > b_len
+                    || (s_start - b_start) > b_len - s_len
+                {
+                    return Err(self.record_trap(
+                        TrapCode::OutOfBounds,
+                        TrapOperandKind::Bounds,
+                        s_start as u64,
+                        b_len as u64,
+                        "",
+                        span,
+                    ));
+                }
+                Ok(Value::U64((s_start - b_start) as u64))
+            }
             Rvalue::BufferView { table, .. } => {
                 let len = self.with_table(frame_idx, table, span, |t| Ok(t.len()))?;
                 let target = self.make_ref_target(frame_idx, table, span)?;

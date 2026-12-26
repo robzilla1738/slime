@@ -2053,7 +2053,52 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 self.emit_check_status(status, span)?;
                 Ok(())
             }
-            Rvalue::BufferView { table, .. } => {
+            Rvalue::SliceOffset { base, sub } => {
+                let (b_addr, b_ty) = self.compute_place_addr(base, span)?;
+                let (s_addr, s_ty) = self.compute_place_addr(sub, span)?;
+                let (b_ptr, b_len, stride) = match b_ty {
+                    Type::Slice { elem, .. } => self.validate_slice(b_addr, &elem, span)?,
+                    Type::Array(elem, n) => (
+                        b_addr,
+                        self.builder.ins().iconst(types::I64, i64::from(n)),
+                        array_elem_stride(self.module, &elem).ok_or("array stride")?,
+                    ),
+                    _ => return Err("SliceOffset base requires contiguous storage".into()),
+                };
+                let (s_ptr, s_len, _) = match s_ty {
+                    Type::Slice { elem, .. } => self.validate_slice(s_addr, &elem, span)?,
+                    Type::Array(elem, n) => (
+                        s_addr,
+                        self.builder.ins().iconst(types::I64, i64::from(n)),
+                        array_elem_stride(self.module, &elem).ok_or("array stride")?,
+                    ),
+                    _ => return Err("SliceOffset sub requires contiguous storage".into()),
+                };
+                let b_int = if self.ptr_ty == types::I64 { b_ptr } else { self.builder.ins().uextend(types::I64, b_ptr) };
+                let s_int = if self.ptr_ty == types::I64 { s_ptr } else { self.builder.ins().uextend(types::I64, s_ptr) };
+                let before = self.builder.ins().icmp(IntCC::UnsignedLessThan, s_int, b_int);
+                self.emit_trap_if(before, TrapCode::OutOfBounds, span)?;
+                let diff_bytes = self.builder.ins().isub(s_int, b_int);
+                let step = i64::from(stride.max(1));
+                let off = if step == 1 {
+                    diff_bytes
+                } else {
+                    let rem = self.builder.ins().urem_imm_u(diff_bytes, step);
+                    let unaligned = self.builder.ins().icmp_imm_s(IntCC::NotEqual, rem, 0);
+                    self.emit_trap_if(unaligned, TrapCode::OutOfBounds, span)?;
+                    self.builder.ins().udiv_imm_u(diff_bytes, step)
+                };
+                let len_too_big = self.builder.ins().icmp(IntCC::UnsignedGreaterThan, s_len, b_len);
+                self.emit_trap_if(len_too_big, TrapCode::OutOfBounds, span)?;
+                let max_off = self.builder.ins().isub(b_len, s_len);
+                let past = self.builder.ins().icmp(IntCC::UnsignedGreaterThan, off, max_off);
+                self.emit_trap_if_ops(past, TrapCode::OutOfBounds, TrapOperandKind::Bounds, off, max_off, span)?;
+                self.emit_shadow_check(dst_addr, 8, 8, AccessMode::Write)?;
+                self.builder.ins().store(MemFlagsData::new(), off, dst_addr, 0);
+                Ok(())
+            }
+            Rvalue::FreezeBuffer { table }
+            | Rvalue::BufferView { table, .. } => {
                 let th = self.load_table_handle(table, span)?;
                 let call = self.runtime_call(Helper::BufferView, &[self.ctx_ptr, th, dst_addr])?;
                 let status = self.builder.inst_results(call)[0];

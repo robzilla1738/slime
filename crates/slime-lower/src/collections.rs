@@ -141,12 +141,12 @@ impl BodyCtx {
     fn word_op(&mut self, op: BinOp, lhs: Operand, rhs: Operand, s: MirSpan) -> Operand {
         self.value(Type::U32, Rvalue::BinaryOp { op, lhs, rhs }, s)
     }
-    fn jumps(&mut self, to: BlockId) {
+    pub(super) fn jumps(&mut self, to: BlockId) {
         self.func
             .block_mut(self.cur_block)
             .set_term(Terminator::Goto(to));
     }
-    fn fork(&mut self, cond: Operand, then_block: BlockId, else_block: BlockId, span: MirSpan) {
+    pub(super) fn fork(&mut self, cond: Operand, then_block: BlockId, else_block: BlockId, span: MirSpan) {
         self.func
             .block_mut(self.cur_block)
             .set_term(Terminator::Branch {
@@ -753,11 +753,15 @@ impl MirLowerCtx<'_> {
         mutable: bool,
         s: MirSpan,
     ) -> Place {
-        let place = self.slice_source(b, expr, s);
-        if matches!(
-            self.check.expr_types.get(&expr.id),
-            Some(Ty::VecList(_) | Ty::String)
-        ) {
+        let mut place = self.slice_source(b, expr, s);
+        let inner_ty = match self.check.expr_types.get(&expr.id) {
+            Some(Ty::View(inner) | Ty::MutView(inner)) => Some(inner.as_ref()),
+            other => other,
+        };
+        if matches!(inner_ty, Some(Ty::VecList(_) | Ty::String)) {
+            if matches!(self.place_ty(&b.func, &place), Type::Ref { .. }) {
+                place = place.deref();
+            }
             Place::local(self.buffer_view(b, place, mutable, s))
         } else {
             place
@@ -904,7 +908,7 @@ impl MirLowerCtx<'_> {
         b.dense_loop(n, s, |b, i| rows.push(b, Operand::Copy(text.index(i)), s));
     }
 
-    fn copy_str_to_string(&mut self, b: &mut BodyCtx, view: &Place, s: MirSpan) -> Operand {
+    pub(super) fn copy_str_to_string(&mut self, b: &mut BodyCtx, view: &Place, s: MirSpan) -> Operand {
         let ids = self.buffer_type(&Ty::String);
         let storage = Self::dense_storage(b, ids, word(4), s);
         let Operand::Move(at) = &storage else {
@@ -925,7 +929,7 @@ impl MirLowerCtx<'_> {
         storage
     }
 
-    fn collection_arg(&mut self, b: &mut BodyCtx, arg: &HirExpr, s: MirSpan) -> Operand {
+    pub(super) fn collection_arg(&mut self, b: &mut BodyCtx, arg: &HirExpr, s: MirSpan) -> Operand {
         let data = self.lower_expr(b, arg);
         let ty = self.operand_ty(&b.func, &data);
         let tmp = b.new_temp(ty, s);

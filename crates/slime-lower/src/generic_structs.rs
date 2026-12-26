@@ -42,6 +42,9 @@ impl MirLowerCtx<'_> {
         if record.attrs.is_linear {
             self.module.linear_structs.insert(sid);
         }
+        if record.is_view {
+            self.module.view_structs.insert(sid);
+        }
         let mut fields = Vec::with_capacity(record.fields.len());
         let mut indices = HashMap::new();
         for (idx, field) in record.fields.iter().enumerate() {

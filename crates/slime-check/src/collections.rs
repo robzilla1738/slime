@@ -24,7 +24,71 @@ impl Checker<'_> {
             Ty::MutView(inner) => (inner.as_ref(), false),
             other => (other, false),
         };
+        if matches!(inner_receiver, Ty::TypeRef(t) if matches!(t.as_ref(), Ty::Owned(_)))
+            && method == "parse"
+        {
+            return Some(self.check_owned_parse(args, span));
+        }
+        let u8_ty = Ty::Int(IntTy::U8);
+        let u32_ty = Ty::Int(IntTy::U32);
+        let u64_ty = Ty::Int(IntTy::U64);
+        let is_u8_seq = matches!(
+            inner_receiver,
+            Ty::VecList(e) | Ty::Slice(e) if self.tctx.resolve(e) == u8_ty
+        );
         let (params, result, write) = match inner_receiver {
+            Ty::TypeRef(ty) if matches!(ty.as_ref(), Ty::StrSpan | Ty::ByteSpan) && method == "new" => {
+                (vec![u32_ty.clone(), u32_ty], ty.as_ref().clone(), false)
+            }
+            Ty::TypeRef(ty) if matches!(ty.as_ref(), Ty::StrSpan64) && method == "new" => {
+                (vec![u64_ty.clone(), u64_ty], Ty::StrSpan64, false)
+            }
+            Ty::Owned(v) => match method {
+                "view" => (vec![], Ty::View(v.clone()), false),
+                "raw" => (vec![], Ty::Slice(Box::new(u8_ty)), false),
+                "raw_str" => (vec![], Ty::Str, false),
+                _ => return None,
+            },
+            Ty::Str if method == "as_bytes" => (vec![], Ty::Slice(Box::new(u8_ty)), false),
+            Ty::String | Ty::Str if method == "span_of" => (vec![Ty::Str], Ty::StrSpan, false),
+            Ty::String | Ty::Str if method == "span64_of" => (vec![Ty::Str], Ty::StrSpan64, false),
+            Ty::String | Ty::Str if method == "slice" => {
+                let want = if let Some(first) = args.first() {
+                    let arg_ty = self.check_expr(&first.value, None);
+                    match self.tctx.resolve(&arg_ty) {
+                        Ty::StrSpan64 => Ty::StrSpan64,
+                        Ty::StrSpan => Ty::StrSpan,
+                        other => {
+                            if !matches!(other, Ty::Error | Ty::Never) {
+                                self.type_mismatch(first.span, &Ty::StrSpan, &other);
+                            }
+                            Ty::StrSpan
+                        }
+                    }
+                } else {
+                    self.diagnostics.push(
+                        Diagnostic::error("slice expects 1 argument(s)")
+                            .with_code("E0309")
+                            .with_primary(span, "incorrect argument count"),
+                    );
+                    Ty::StrSpan
+                };
+                if args.len() > 1 {
+                    self.diagnostics.push(
+                        Diagnostic::error("slice expects 1 argument(s)")
+                            .with_code("E0309")
+                            .with_primary(span, "incorrect argument count"),
+                    );
+                }
+                let _ = want;
+                return Some(Ty::Str);
+            }
+            _ if is_u8_seq && method == "span_of" => {
+                (vec![Ty::Slice(Box::new(u8_ty))], Ty::ByteSpan, false)
+            }
+            _ if is_u8_seq && method == "slice" => {
+                (vec![Ty::ByteSpan], Ty::Slice(Box::new(u8_ty)), false)
+            }
             Ty::TypeRef(ty)
                 if matches!(
                     ty.as_ref(),
@@ -226,11 +290,17 @@ impl Checker<'_> {
             }
         }
         let elem = match inner_receiver {
-            Ty::VecList(t) | Ty::Map(_, t) => Some(self.tctx.zonk(t, true)),
+            Ty::VecList(t) => Some((false, self.tctx.zonk(t, true))),
+            Ty::Map(_, t) => Some((true, self.tctx.zonk(t, true))),
             _ => None,
         };
-        if let Some(ty) = elem {
-            if !matches!(ty, Ty::Infer(_) | Ty::TypeParam(..)) && contains_view(&ty) {
+        if let Some((is_map, ty)) = elem {
+            let forbidden = if is_map {
+                contains_view(self.hir, &ty)
+            } else {
+                views::contains_mut_view_in(self.hir, &ty)
+            };
+            if !matches!(ty, Ty::Infer(_) | Ty::TypeParam(..)) && forbidden {
                 self.diagnostics.push(
                     Diagnostic::error("collection rows cannot contain borrowed views")
                         .with_code("E0409")
@@ -239,5 +309,116 @@ impl Checker<'_> {
             }
         }
         Some(result)
+    }
+
+    fn check_owned_parse(&mut self, args: &[HirCallArg], span: Span) -> Ty {
+        if args.len() != 2 {
+            self.diagnostics.push(
+                Diagnostic::error("Owned.parse expects 2 arguments (raw buffer and parser closure)")
+                    .with_code("E0309")
+                    .with_primary(span, "incorrect argument count"),
+            );
+            return Ty::Error;
+        }
+        let raw_ty = self.check_expr(&args[0].value, None);
+        let raw_inner = match self.tctx.resolve(&raw_ty) {
+            Ty::View(inner) | Ty::MutView(inner) => *inner,
+            other => other,
+        };
+        let src_ty = match &raw_inner {
+            Ty::String | Ty::Str => Ty::Str,
+            Ty::VecList(e) | Ty::Slice(e) if self.tctx.resolve(e) == Ty::Int(IntTy::U8) => {
+                Ty::Slice(Box::new(Ty::Int(IntTy::U8)))
+            }
+            Ty::Error | Ty::Never => Ty::Error,
+            other => {
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "Owned.parse expects `String`, `str`, `Vec<u8>`, or `[u8]`, found `{}`",
+                        other.display(self.hir)
+                    ))
+                    .with_code("E0301")
+                    .with_primary(args[0].span, "unsupported backing buffer for Owned<V>"),
+                );
+                Ty::Error
+            }
+        };
+        let ret_v = self.tctx.fresh(InferKind::General);
+        let exp_fn = Ty::Fn {
+            params: vec![(ParamMode::Read, src_ty)],
+            ret: Box::new(ret_v.clone()),
+            needs: Vec::new(),
+        };
+        let cb_ty = self.check_expr(&args[1].value, Some(&exp_fn));
+        if !self.tctx.unify_coerce(&cb_ty, &exp_fn) {
+            self.type_mismatch(args[1].span, &exp_fn, &cb_ty);
+        }
+        match &args[1].value.kind {
+            HirExprKind::Closure { params, body, .. } => {
+                let mut bound = HashSet::new();
+                for (_, pat, _) in params {
+                    collect_pat_locals(pat, &mut bound);
+                }
+                let mut free = Vec::new();
+                collect_expr_free_locals(body, &bound, &mut free);
+                for (lid, fspan) in free {
+                    let lty = self
+                        .local_types
+                        .get(&lid)
+                        .map(|t| self.tctx.zonk(t, true))
+                        .unwrap_or(Ty::Error);
+                    if !matches!(lty, Ty::Error)
+                        && (views::contains_return_view_in(self.hir, &lty) || !lty.is_copy(self.hir))
+                    {
+                        let name = self.hir.local(lid).map_or("?", |l| l.name.as_str());
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "Owned.parse closure cannot capture borrowed or non-Copy local `{name}`"
+                            ))
+                            .with_code("E0409")
+                            .with_primary(fspan, "external capture cannot live inside Owned<V>"),
+                        );
+                    }
+                }
+            }
+            HirExprKind::Path {
+                res: Resolution::Def(_),
+                ..
+            } => {}
+            _ => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "Owned.parse requires an inline closure or top-level function with no borrowed captures",
+                    )
+                    .with_code("E0409")
+                    .with_primary(args[1].span, "cannot verify captures of this callable"),
+                );
+            }
+        }
+        let resolved_ret = self.tctx.zonk(&ret_v, true);
+        if views::contains_mut_view_in(self.hir, &resolved_ret) {
+            self.diagnostics.push(
+                Diagnostic::error("Owned<V> cannot wrap a mutable view (`mut T`)")
+                    .with_code("E0405")
+                    .with_primary(args[1].span, "Owned<V> backing storage is immutable")
+                    .with_help("return a `view struct` holding immutable `str`, `[T]`, or `view U` fields"),
+            );
+        }
+        match resolved_ret {
+            Ty::Result(ok, err) => {
+                if views::contains_return_view_in(self.hir, &err) {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "Owned.parse error type `{}` cannot contain a borrowed view",
+                            err.display(self.hir)
+                        ))
+                        .with_code("E0409")
+                        .with_primary(args[1].span, "error value would outlive the dropped buffer"),
+                    );
+                }
+                Ty::Result(Box::new(Ty::Owned(ok)), err)
+            }
+            _ => Ty::Owned(Box::new(ret_v)),
+        }
     }
 }

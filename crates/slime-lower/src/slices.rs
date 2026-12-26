@@ -4,18 +4,18 @@ use super::*;
 /// Evaluate endpoints once, before borrowing a vector's allocation. For
 /// example, the upper bound may itself read the vector's length.
 pub(super) struct Window {
-    source: Place,
-    destination: Place,
-    start: Operand,
-    end: Option<Operand>,
-    inclusive: bool,
-    mutable: bool,
-    is_utf8: bool,
-    span: MirSpan,
+    pub(super) source: Place,
+    pub(super) destination: Place,
+    pub(super) start: Operand,
+    pub(super) end: Option<Operand>,
+    pub(super) inclusive: bool,
+    pub(super) mutable: bool,
+    pub(super) is_utf8: bool,
+    pub(super) span: MirSpan,
 }
 
 impl Window {
-    fn emit(self, bc: &mut BodyCtx, place: Place) {
+    pub(super) fn emit(self, bc: &mut BodyCtx, place: Place) {
         let Self {
             destination,
             start,

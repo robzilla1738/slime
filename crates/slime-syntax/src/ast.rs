@@ -282,6 +282,8 @@ pub struct Param {
     pub name: Ident,
     /// Explicit type annotation (optional only for `self`).
     pub ty: Option<TypeExpr>,
+    /// Optional contextual loan-source clause (`from src`) for view-bearing parameters.
+    pub from_clause: Option<FromClause>,
     /// Optional inline refinement predicate (`where self >= 0.0`).
     pub refinement: Option<Expr>,
     /// Optional default value expression.
@@ -341,6 +343,8 @@ pub enum WherePredicate {
 /// Struct declaration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StructItem {
+    /// Whether declared with contextual `view struct`.
+    pub is_view: bool,
     /// Struct name.
     pub name: Ident,
     /// Generic parameters.
@@ -666,6 +670,8 @@ pub enum StmtKind {
         pattern: Pattern,
         /// Optional explicit type annotation.
         ty: Option<TypeExpr>,
+        /// Optional contextual loan-source clause (`from src`).
+        from_clause: Option<FromClause>,
         /// Initializer expression.
         init: Expr,
         /// Diverging fallback on pattern mismatch.

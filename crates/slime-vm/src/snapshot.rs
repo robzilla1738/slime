@@ -486,6 +486,7 @@ fn decode_value(cur: &mut Cursor<'_>) -> Result<Value, String> {
                 free_list,
                 capacity,
                 alloc_events: 0,
+                frozen: None,
             })
         }
         18 => {

@@ -70,27 +70,98 @@ pub fn infer_fn_return_loans(hir: &slime_hir::HirModule, f: &HirFn) -> ReturnLoa
     resolve_return_loans(hir, f, &ret_ty, &mut diags, false)
 }
 
-/// True when `ty` is or contains any borrowed view (`str`, `[T]`, `view T`, `mut T`, `columns` view).
+/// True when `ty` is or contains any borrowed view (`str`, `[T]`, `view T`, `mut T`, `columns` view,
+/// or a `view struct`). `Owned<V>` owns its backing storage and returns `false`.
+pub(crate) fn contains_return_view_in(hir: &slime_hir::HirModule, ty: &Ty) -> bool {
+    let mut visiting = HashSet::new();
+    contains_return_view_inner(Some(hir), ty, &mut visiting)
+}
+
 pub(crate) fn contains_return_view(ty: &Ty) -> bool {
+    let mut visiting = HashSet::new();
+    contains_return_view_inner(None, ty, &mut visiting)
+}
+
+fn contains_return_view_inner(
+    hir: Option<&slime_hir::HirModule>,
+    ty: &Ty,
+    visiting: &mut HashSet<DefId>,
+) -> bool {
     match ty {
         Ty::Str | Ty::Slice(_) | Ty::View(_) | Ty::MutView(_) | Ty::ColumnsView { .. } | Ty::MapEntry(..) => true,
-        Ty::Tuple(fields) | Ty::Named(_, fields) => fields.iter().any(contains_return_view),
+        Ty::Owned(_) | Ty::StrSpan | Ty::ByteSpan | Ty::StrSpan64 => false,
+        Ty::Tuple(fields) => fields.iter().any(|f| contains_return_view_inner(hir, f, visiting)),
+        Ty::Named(id, fields) => {
+            if let Some(h) = hir {
+                if let Some(s) = h.structs.get(id) {
+                    if s.is_view {
+                        return true;
+                    }
+                    if visiting.insert(*id) {
+                        let any = s.fields.iter().any(|f| {
+                            let fty = resolve_hir_type(h, &f.ty);
+                            contains_return_view_inner(Some(h), &fty, visiting)
+                        });
+                        visiting.remove(id);
+                        if any {
+                            return true;
+                        }
+                    }
+                }
+            }
+            fields.iter().any(|f| contains_return_view_inner(hir, f, visiting))
+        }
         Ty::Array(t, _)
         | Ty::Option(t)
         | Ty::VecList(t)
         | Ty::Table(t)
         | Ty::Columns(t)
-        | Ty::Set(t) => contains_return_view(t),
-        Ty::Result(a, b) | Ty::Map(a, b) => contains_return_view(a) || contains_return_view(b),
+        | Ty::Set(t) => contains_return_view_inner(hir, t, visiting),
+        Ty::Result(a, b) | Ty::Map(a, b) => {
+            contains_return_view_inner(hir, a, visiting)
+                || contains_return_view_inner(hir, b, visiting)
+        }
         _ => false,
     }
 }
 
 /// True when `ty` is or contains an exclusive mutable view (`mut T`).
+pub(crate) fn contains_mut_view_in(hir: &slime_hir::HirModule, ty: &Ty) -> bool {
+    let mut visiting = HashSet::new();
+    contains_mut_view_inner(Some(hir), ty, &mut visiting)
+}
+
 pub(crate) fn contains_mut_view(ty: &Ty) -> bool {
+    let mut visiting = HashSet::new();
+    contains_mut_view_inner(None, ty, &mut visiting)
+}
+
+fn contains_mut_view_inner(
+    hir: Option<&slime_hir::HirModule>,
+    ty: &Ty,
+    visiting: &mut HashSet<DefId>,
+) -> bool {
     match ty {
         Ty::MutView(_) | Ty::MapEntry(..) => true,
-        Ty::Tuple(fields) | Ty::Named(_, fields) => fields.iter().any(contains_mut_view),
+        Ty::Owned(_) | Ty::StrSpan | Ty::ByteSpan | Ty::StrSpan64 => false,
+        Ty::Tuple(fields) => fields.iter().any(|f| contains_mut_view_inner(hir, f, visiting)),
+        Ty::Named(id, fields) => {
+            if let Some(h) = hir {
+                if let Some(s) = h.structs.get(id) {
+                    if visiting.insert(*id) {
+                        let any = s.fields.iter().any(|f| {
+                            let fty = resolve_hir_type(h, &f.ty);
+                            contains_mut_view_inner(Some(h), &fty, visiting)
+                        });
+                        visiting.remove(id);
+                        if any {
+                            return true;
+                        }
+                    }
+                }
+            }
+            fields.iter().any(|f| contains_mut_view_inner(hir, f, visiting))
+        }
         Ty::Array(t, _)
         | Ty::Option(t)
         | Ty::VecList(t)
@@ -98,8 +169,11 @@ pub(crate) fn contains_mut_view(ty: &Ty) -> bool {
         | Ty::Columns(t)
         | Ty::Set(t)
         | Ty::Slice(t)
-        | Ty::View(t) => contains_mut_view(t),
-        Ty::Result(a, b) | Ty::Map(a, b) => contains_mut_view(a) || contains_mut_view(b),
+        | Ty::View(t) => contains_mut_view_inner(hir, t, visiting),
+        Ty::Result(a, b) | Ty::Map(a, b) => {
+            contains_mut_view_inner(hir, a, visiting)
+                || contains_mut_view_inner(hir, b, visiting)
+        }
         _ => false,
     }
 }
@@ -126,10 +200,10 @@ fn all_views_are_mut(ty: &Ty) -> bool {
     }
 }
 
-/// True when `ty` contains a non-`str` view (`view T`, `mut T`, or nested view inside
+/// True when `ty` contains a non-`str` view (`view T`, `mut T`, `view struct`, or nested view inside
 /// `Option`/`Result`/tuples/etc.) handled by the T05 return-loan & escape engine.
-pub(crate) fn uses_t05_view_rules(ty: &Ty) -> bool {
-    contains_return_view(ty) && !matches!(ty, Ty::Str | Ty::Slice(_))
+pub(crate) fn uses_t05_view_rules_in(hir: &slime_hir::HirModule, ty: &Ty) -> bool {
+    contains_return_view_in(hir, ty) && !matches!(ty, Ty::Str | Ty::Slice(_))
 }
 
 fn param_ty(hir: &slime_hir::HirModule, f: &HirFn, p: &HirParam) -> Ty {
@@ -162,7 +236,7 @@ fn is_param_borrowable(hir: &slime_hir::HirModule, ty: &Ty, mode: ParamMode) -> 
     if mode == ParamMode::Take {
         return false;
     }
-    if mode == ParamMode::Mut || contains_return_view(ty) {
+    if mode == ParamMode::Mut || contains_return_view_in(hir, ty) {
         return true;
     }
     !matches!(ty, Ty::Error | Ty::Never) && !ty.is_copy(hir)
@@ -195,7 +269,7 @@ pub(crate) fn resolve_return_loans(
     diags: &mut Vec<Diagnostic>,
     emit_errors: bool,
 ) -> ReturnLoanInfo {
-    let has_view = contains_return_view(ret_ty);
+    let has_view = contains_return_view_in(hir, ret_ty);
     let has_mut = contains_mut_view(ret_ty);
     let only_mut = has_mut && all_views_are_mut(ret_ty);
     let mut info = ReturnLoanInfo::default();
@@ -731,14 +805,14 @@ fn collect_expr_view_origins(
     out: &mut Vec<(LocalId, Span)>,
     temps: &mut Vec<Span>,
 ) {
-    if expected_ty.is_some_and(|t| !contains_return_view(t)) {
+    if expected_ty.is_some_and(|t| !contains_return_view_in(hir, t)) {
         return;
     }
     match &expr.kind {
         // String literals are static storage with no local owner.
         HirExprKind::Literal(Literal::String(_) | Literal::RawString { .. }) => {}
         HirExprKind::Array(_) | HirExprKind::ArrayRepeat { .. } => {
-            if expected_ty.is_some_and(contains_return_view)
+            if expected_ty.is_some_and(|t| contains_return_view_in(hir, t))
                 || expr_types.get(&expr.id).is_some_and(|t| matches!(t, Ty::Slice(_)))
             {
                 temps.push(expr.span);
@@ -859,7 +933,7 @@ fn collect_expr_view_origins(
                     return;
                 }
             }
-            if collection_return_loan(expr_types, base, method, expr_types.get(&expr.id)).is_some() {
+            if collection_return_loan(hir, expr_types, base, method, expr_types.get(&expr.id)).is_some() {
                 collect_expr_view_origins(hir, base, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
                 return;
             }
@@ -891,6 +965,7 @@ fn collect_expr_view_origins(
 }
 
 pub(super) fn collection_return_loan(
+    hir: &slime_hir::HirModule,
     expr_types: &crate::checker::HirIdMap<Ty>,
     base: &HirExpr,
     method: &str,
@@ -900,11 +975,14 @@ pub(super) fn collection_return_loan(
         Ty::View(inner) | Ty::MutView(inner) => inner.as_ref(),
         other => other,
     };
-    let ret_has_view = ret_ty.is_some_and(contains_return_view);
+    let ret_has_view = ret_ty.is_some_and(|t| contains_return_view_in(hir, t));
     match (base_ty, method) {
         (Ty::VecList(_), "get_mut" | "first_mut" | "last_mut")
         | (Ty::Map(..), "get_mut" | "entry")
         | (Ty::MapEntry(..), "or_insert" | "or_insert_with") => Some(true),
+        (Ty::Owned(_), "view" | "raw" | "raw_str")
+        | (Ty::String | Ty::Str | Ty::VecList(_) | Ty::Slice(_), "slice")
+        | (Ty::Str, "as_bytes") => Some(false),
         (Ty::VecList(_), "get" | "first" | "last" | "find")
         | (Ty::Map(..), "get")
             if ret_has_view =>
@@ -993,6 +1071,7 @@ struct Loan {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_caller_loans(
     hir: &slime_hir::HirModule,
+    params: &[HirParam],
     local_types: &HashMap<LocalId, Ty>,
     expr_types: &crate::checker::HirIdMap<Ty>,
     fn_sigs: &HashMap<DefId, FnSigInfo>,
@@ -1001,6 +1080,42 @@ pub(crate) fn check_caller_loans(
     body: &HirBlock,
     diags: &mut Vec<Diagnostic>,
 ) {
+    let mut name_to_local = HashMap::new();
+    for p in params {
+        name_to_local.insert(p.name.clone(), p.local);
+    }
+    let mut from_constraints = HashMap::new();
+    let mut loans_by_local: HashMap<LocalId, Vec<Loan>> = HashMap::new();
+    for p in params {
+        if !p.from_sources.is_empty() {
+            let mut allowed = Vec::new();
+            for src_name in &p.from_sources {
+                let Some(&src_lid) = name_to_local.get(src_name) else {
+                    diags.push(
+                        Diagnostic::error(format!(
+                            "unknown binding `{src_name}` in `from` clause of parameter `{}`",
+                            p.name
+                        ))
+                        .with_code("E0409")
+                        .with_primary(p.span, "no parameter with this name"),
+                    );
+                    continue;
+                };
+                allowed.push(src_lid);
+                let entry = loans_by_local.entry(p.local).or_default();
+                LoanAnalyzer::push_loan(
+                    entry,
+                    Loan {
+                        owner: src_lid,
+                        fields: Vec::new(),
+                        mutable: false,
+                        origin: p.span,
+                    },
+                );
+            }
+            from_constraints.insert(p.local, allowed);
+        }
+    }
     let mut analyzer = LoanAnalyzer {
         hir,
         local_types,
@@ -1008,7 +1123,9 @@ pub(crate) fn check_caller_loans(
         fn_sigs,
         call_trait_ids,
         mut_access_exprs,
-        loans_by_local: HashMap::new(),
+        name_to_local,
+        from_constraints,
+        loans_by_local,
         tuple_loans_by_local: HashMap::new(),
         emitted: HashSet::new(),
         diags,
@@ -1028,6 +1145,8 @@ struct LoanAnalyzer<'a> {
     fn_sigs: &'a HashMap<DefId, FnSigInfo>,
     call_trait_ids: &'a crate::checker::HirIdMap<DefId>,
     mut_access_exprs: &'a HashSet<slime_hir::HirId>,
+    name_to_local: HashMap<String, LocalId>,
+    from_constraints: HashMap<LocalId, Vec<LocalId>>,
     loans_by_local: HashMap<LocalId, Vec<Loan>>,
     tuple_loans_by_local: HashMap<LocalId, Vec<Vec<Loan>>>,
     emitted: HashSet<(u32, u32, u32)>,
@@ -1094,6 +1213,25 @@ impl<'a> LoanAnalyzer<'a> {
                     for l in existing {
                         Self::push_loan(out, l.clone());
                     }
+                } else if self
+                    .local_types
+                    .get(lid)
+                    .is_some_and(|t| contains_return_view_in(self.hir, t))
+                {
+                    Self::push_loan(
+                        out,
+                        Loan {
+                            owner: *lid,
+                            fields: Vec::new(),
+                            mutable: false,
+                            origin: expr.span,
+                        },
+                    );
+                }
+            }
+            HirExprKind::StructLit { fields, .. } => {
+                for (_, fexpr, _) in fields {
+                    self.collect_expr_loans(fexpr, out);
                 }
             }
             HirExprKind::Index { base, index } => {
@@ -1206,6 +1344,7 @@ impl<'a> LoanAnalyzer<'a> {
                         }
                     }
                 } else if let Some(is_mut) = collection_return_loan(
+                    self.hir,
                     self.expr_types,
                     base,
                     method,
@@ -1227,6 +1366,55 @@ impl<'a> LoanAnalyzer<'a> {
         }
     }
 
+    fn register_pat_names(&mut self, pat: &HirPattern) {
+        match &pat.kind {
+            HirPatternKind::Binding { local, name, subpattern, .. } => {
+                self.name_to_local.insert(name.clone(), *local);
+                if let Some(sub) = subpattern {
+                    self.register_pat_names(sub);
+                }
+            }
+            HirPatternKind::Tuple(elems) | HirPatternKind::TupleStruct { fields: elems, .. } => {
+                for e in elems {
+                    self.register_pat_names(e);
+                }
+            }
+            HirPatternKind::EnumShorthand { payload, .. } => match payload {
+                slime_hir::HirEnumPatPayload::Unit => {}
+                slime_hir::HirEnumPatPayload::Tuple(ps) => {
+                    for p in ps {
+                        self.register_pat_names(p);
+                    }
+                }
+                slime_hir::HirEnumPatPayload::Struct { fields, .. } => {
+                    for f in fields {
+                        if let Some(lid) = f.shorthand_local {
+                            if let Some(loc) = self.hir.local(lid) {
+                                self.name_to_local.insert(loc.name.clone(), lid);
+                            }
+                        }
+                        if let Some(p) = &f.pattern {
+                            self.register_pat_names(p);
+                        }
+                    }
+                }
+            },
+            HirPatternKind::Struct { fields, .. } => {
+                for f in fields {
+                    if let Some(lid) = f.shorthand_local {
+                        if let Some(loc) = self.hir.local(lid) {
+                            self.name_to_local.insert(loc.name.clone(), lid);
+                        }
+                    }
+                    if let Some(p) = &f.pattern {
+                        self.register_pat_names(p);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn bind_pat_loans(&mut self, pat: &HirPattern, loans: Vec<Loan>) {
         if loans.is_empty() {
             return;
@@ -1236,7 +1424,7 @@ impl<'a> LoanAnalyzer<'a> {
                 let ty_holds_view = self
                     .local_types
                     .get(local)
-                    .is_some_and(contains_return_view);
+                    .is_some_and(|t| contains_return_view_in(self.hir, t));
                 if ty_holds_view {
                     self.loans_by_local.insert(*local, loans.clone());
                 }
@@ -1259,7 +1447,7 @@ impl<'a> LoanAnalyzer<'a> {
                 slime_hir::HirEnumPatPayload::Struct { fields, .. } => {
                     for f in fields {
                         if let Some(lid) = f.shorthand_local {
-                            if self.local_types.get(&lid).is_some_and(contains_return_view) {
+                            if self.local_types.get(&lid).is_some_and(|t| contains_return_view_in(self.hir, t)) {
                                 self.loans_by_local.insert(lid, loans.clone());
                             }
                         }
@@ -1272,7 +1460,7 @@ impl<'a> LoanAnalyzer<'a> {
             HirPatternKind::Struct { fields, .. } => {
                 for f in fields {
                     if let Some(lid) = f.shorthand_local {
-                        if self.local_types.get(&lid).is_some_and(contains_return_view) {
+                        if self.local_types.get(&lid).is_some_and(|t| contains_return_view_in(self.hir, t)) {
                             self.loans_by_local.insert(lid, loans.clone());
                         }
                     }
@@ -1338,7 +1526,7 @@ impl<'a> LoanAnalyzer<'a> {
                         init.span,
                         &mut loans,
                     );
-                } else if contains_return_view(init_ty) && !matches!(init.kind, HirExprKind::Literal(_)) {
+                } else if contains_return_view_in(self.hir, init_ty) && !matches!(init.kind, HirExprKind::Literal(_)) {
                     self.add_place_loan(init, contains_mut_view(init_ty), init.span, &mut loans);
                 }
             }
@@ -1351,12 +1539,43 @@ impl<'a> LoanAnalyzer<'a> {
             match &stmt.kind {
                 HirStmtKind::Let {
                     pattern,
+                    from_sources,
                     init,
                     else_branch,
                     ..
                 } => {
                     self.collect_expr(init);
                     self.collect_let_loans(pattern, init);
+                    if let HirPatternKind::Binding { local, name, .. } = &pattern.kind {
+                        if !from_sources.is_empty() {
+                            let mut allowed = Vec::new();
+                            for src_name in from_sources {
+                                let Some(&src_lid) = self.name_to_local.get(src_name) else {
+                                    self.diags.push(
+                                        Diagnostic::error(format!(
+                                            "unknown binding `{src_name}` in `from` clause of `{name}`"
+                                        ))
+                                        .with_code("E0409")
+                                        .with_primary(stmt.span, "no binding in scope with this name"),
+                                    );
+                                    continue;
+                                };
+                                allowed.push(src_lid);
+                                let entry = self.loans_by_local.entry(*local).or_default();
+                                Self::push_loan(
+                                    entry,
+                                    Loan {
+                                        owner: src_lid,
+                                        fields: Vec::new(),
+                                        mutable: false,
+                                        origin: stmt.span,
+                                    },
+                                );
+                            }
+                            self.from_constraints.insert(*local, allowed);
+                        }
+                        self.name_to_local.insert(name.clone(), *local);
+                    }
                     if let Some(eb) = else_branch {
                         self.collect_block(eb);
                     }
@@ -1411,19 +1630,27 @@ impl<'a> LoanAnalyzer<'a> {
                 self.collect_expr(cond);
                 self.collect_block(body);
             }
-            HirExprKind::For { iter, body, .. } => {
+            HirExprKind::For { binders, iter, body, .. } => {
                 self.collect_expr(iter);
+                let saved = self.name_to_local.clone();
+                for (_, pat) in binders {
+                    self.register_pat_names(pat);
+                }
                 self.collect_block(body);
+                self.name_to_local = saved;
             }
             HirExprKind::Match { scrutinee, arms } => {
                 self.collect_expr(scrutinee);
                 let sc_loans = self.expr_loans(scrutinee);
                 for arm in arms {
+                    let saved = self.name_to_local.clone();
+                    self.register_pat_names(&arm.pattern);
                     self.bind_pat_loans(&arm.pattern, sc_loans.clone());
                     if let Some(g) = &arm.guard {
                         self.collect_expr(g);
                     }
                     self.collect_expr(&arm.body);
+                    self.name_to_local = saved;
                 }
             }
             HirExprKind::Call { callee, args, .. } => {
@@ -1459,16 +1686,59 @@ impl<'a> LoanAnalyzer<'a> {
                             .is_some_and(|p| matches!(p.1, ParamMode::Mut | ParamMode::Take))
                     });
                 self.check_call_participants_conflicts(Some((base, base_is_mut)), args, expr.span);
+                if method == "push" && args.len() == 1 {
+                    let elem_has_view = match self.expr_types.get(&base.id) {
+                        Some(Ty::VecList(e)) => contains_return_view_in(self.hir, e),
+                        Some(Ty::MutView(inner)) => matches!(
+                            inner.as_ref(),
+                            Ty::VecList(e) if contains_return_view_in(self.hir, e)
+                        ),
+                        _ => false,
+                    };
+                    if elem_has_view {
+                        if let Some((out_lid, _)) = extract_place_path(base) {
+                            let item_loans = self.expr_loans(&args[0].value);
+                            if let Some(allowed) = self.from_constraints.get(&out_lid).cloned() {
+                                for l in &item_loans {
+                                    if !allowed.contains(&l.owner) {
+                                        let src_name = self.hir.local(l.owner).map_or("?", |loc| loc.name.as_str());
+                                        let out_name = self.hir.local(out_lid).map_or("?", |loc| loc.name.as_str());
+                                        self.diags.push(
+                                            Diagnostic::error(format!(
+                                                "value pushed into `{out_name}` borrows from `{src_name}`, which is not listed in its `from` clause"
+                                            ))
+                                            .with_code("E0409")
+                                            .with_primary(args[0].span, "loan source not permitted by `from`"),
+                                        );
+                                    }
+                                }
+                            }
+                            if !item_loans.is_empty() {
+                                let entry = self.loans_by_local.entry(out_lid).or_default();
+                                for l in item_loans {
+                                    Self::push_loan(entry, l);
+                                }
+                            }
+                        }
+                    }
+                }
             }
             HirExprKind::Binary { lhs, rhs, .. } => {
                 self.collect_expr(lhs);
                 self.collect_expr(rhs);
             }
+            HirExprKind::Closure { params, body: e, .. } => {
+                let saved = self.name_to_local.clone();
+                for (_, pat, _) in params {
+                    self.register_pat_names(pat);
+                }
+                self.collect_expr(e);
+                self.name_to_local = saved;
+            }
             HirExprKind::Unary { expr: e, .. }
             | HirExprKind::Try(e)
             | HirExprKind::Field { base: e, .. }
             | HirExprKind::TypeApply { expr: e, .. }
-            | HirExprKind::Closure { body: e, .. }
             | HirExprKind::Return(Some(e))
             | HirExprKind::Break(Some(e)) => self.collect_expr(e),
             HirExprKind::Index { base, index } => {

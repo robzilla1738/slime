@@ -63,10 +63,10 @@ fields! {
     CapabilityItem { name, items }
     FnItem { name, generics, params, ret, from_clause, needs, where_clause, body }
     FromClause { sources, span }
-    Param { attrs, name, ty, refinement, default, span; mode, is_self }
+    Param { attrs, name, ty, from_clause, refinement, default, span; mode, is_self }
     NeedsClause { capabilities, span }
     WhereClause { predicates, span }
-    StructItem { name, generics, where_clause, body }
+    StructItem { name, generics, where_clause, body; is_view }
     StructField { attrs, vis, name, ty, refinement, default, span; docs }
     TupleField { attrs, vis, ty, span }
     EnumItem { name, generics, where_clause, variants }
@@ -164,7 +164,7 @@ variants! {
         Self::Infer | Self::Error => [],
     }
     StmtKind {
-        Self::Let { is_mut: _, pattern, ty, init, else_branch } => [pattern, ty, init, else_branch],
+        Self::Let { is_mut: _, pattern, ty, from_clause, init, else_branch } => [pattern, ty, from_clause, init, else_branch],
         Self::Assign { target, op: _, value } => [target, value],
         Self::Expr { expr, has_semi: _ } => [expr],
         Self::WorkgroupVar { name, ty } => [name, ty],

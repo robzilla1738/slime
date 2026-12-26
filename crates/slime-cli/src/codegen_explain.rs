@@ -775,11 +775,13 @@ fn format_stmt(mir: &MirModule, stmt: &Statement) -> String {
             Rvalue::Subslice { mutable, .. } => {
                 if *mutable { "Assign(SubsliceMut)" } else { "Assign(Subslice)" }.to_owned()
             }
+            Rvalue::SliceOffset { .. } => "Assign(SliceOffset)".to_owned(),
             Rvalue::Len(_) => "Assign(Len)".to_owned(),
             Rvalue::ReadGlobal(gid) => format!("Assign(ReadGlobal({}))", gid.0),
             Rvalue::TableNew { .. } => "Assign(TableNew)".to_owned(),
             Rvalue::TableLen { .. } => "Assign(TableLen)".to_owned(),
             Rvalue::BufferView { .. } => "Assign(BufferView)".to_owned(),
+            Rvalue::FreezeBuffer { .. } => "Assign(FreezeBuffer)".to_owned(),
             Rvalue::TableContains { .. } => "Assign(TableContains)".to_owned(),
             Rvalue::TableInsert { .. } => "Assign(TableInsert)".to_owned(),
             Rvalue::TableTryInsert { .. } => "Assign(TableTryInsert)".to_owned(),

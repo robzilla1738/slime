@@ -1687,6 +1687,7 @@ fn hash_stmt(h: &mut Hasher, hir: &HirModule, s: &HirStmt) {
             is_mut,
             pattern,
             ty,
+            from_sources,
             init,
             else_branch,
         } => {
@@ -1698,6 +1699,12 @@ fn hash_stmt(h: &mut Hasher, hir: &HirModule, s: &HirStmt) {
                 hash_type(h, hir, t);
             } else {
                 h.write_bool(false);
+            }
+            if !from_sources.is_empty() {
+                h.write_u64(from_sources.len() as u64);
+                for src in from_sources {
+                    h.write_str(src);
+                }
             }
             hash_expr(h, hir, init);
             h.write_bool(else_branch.is_some());

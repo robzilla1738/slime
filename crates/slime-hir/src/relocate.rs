@@ -123,6 +123,7 @@ impl Relocator<'_> {
                 mode: _,
                 is_self: _,
                 ty,
+                from_sources: _,
                 refinement,
                 default,
                 span,
@@ -246,6 +247,7 @@ impl Relocator<'_> {
                 is_mut: _,
                 pattern,
                 ty,
+                from_sources: _,
                 init,
                 else_branch,
             } => {

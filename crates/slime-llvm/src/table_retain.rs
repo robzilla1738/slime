@@ -905,8 +905,15 @@ pub(super) fn dirty_columns(m: &Module, cb: &Function, elem_ty: &Type, col_count
                         Rvalue::Borrow { place: p, .. }
                         | Rvalue::Subslice { place: p, .. }
                         | Rvalue::TableLen { table: p }
-                        | Rvalue::BufferView { table: p, .. } => p.local != row_local
+                        | Rvalue::BufferView { table: p, .. }
+                        | Rvalue::FreezeBuffer { table: p } => p.local != row_local
                             && !p.projections.iter().any(|pr| matches!(pr, Projection::Index(l) if *l == row_local)),
+                        Rvalue::SliceOffset { base, sub } => {
+                            base.local != row_local
+                                && sub.local != row_local
+                                && !base.projections.iter().any(|pr| matches!(pr, Projection::Index(l) if *l == row_local))
+                                && !sub.projections.iter().any(|pr| matches!(pr, Projection::Index(l) if *l == row_local))
+                        }
                         Rvalue::TableContains { table, handle }
                         | Rvalue::TableInsert { table, value: handle }
                         | Rvalue::TableTryInsert { table, value: handle, .. }

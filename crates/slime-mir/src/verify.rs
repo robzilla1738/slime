@@ -55,8 +55,32 @@ pub fn verify_module_reusing(
         if s.is_world {
             verify_world_type(module, &Type::Struct(s.id), &s.name, s.span, &mut diags, &mut HashSet::new());
         }
+        let is_view_struct = module.view_structs.contains(&s.id);
+        let is_owned_struct = module.owned_structs.contains(&s.id);
         for f in &s.fields {
-            if contains_borrow(module, &f.ty) {
+            if is_owned_struct {
+                if contains_mut_borrow(module, &f.ty) {
+                    diags.push(MirDiagnostic::error(
+                        "E_BORROW_ESCAPE",
+                        format!(
+                            "Owned struct `{}` field `{}` cannot contain mutable borrow {:?}",
+                            s.name, f.name, f.ty
+                        ),
+                        f.span,
+                    ));
+                }
+            } else if is_view_struct {
+                if contains_mut_borrow(module, &f.ty) {
+                    diags.push(MirDiagnostic::error(
+                        "E_BORROW_ESCAPE",
+                        format!(
+                            "view struct `{}` field `{}` cannot contain mutable borrow {:?}",
+                            s.name, f.name, f.ty
+                        ),
+                        f.span,
+                    ));
+                }
+            } else if contains_borrow(module, &f.ty) {
                 diags.push(MirDiagnostic::error(
                     "E_BORROW_ESCAPE",
                     format!(
@@ -148,7 +172,9 @@ pub fn verify_module_reusing(
                     crate::span::Span::synthetic()));
             }
         }
-        if contains_borrow(module, &tt.elem_ty) {
+        if contains_borrow(module, &tt.elem_ty)
+            && !(tt.buffer.is_some() && !contains_mut_borrow(module, &tt.elem_ty))
+        {
             diags.push(MirDiagnostic::error(
                 "E_BORROW_ESCAPE",
                 format!(
@@ -306,13 +332,25 @@ fn verify_world_type(
 // A split can be held locally in Option<(Slice, Slice)>. Check its full
 // payload whenever it crosses a storage or return boundary.
 fn contains_borrow(module: &Module, ty: &Type) -> bool {
-    let mut seen = HashSet::new();
+    let mut seen_enums = HashSet::new();
+    let mut seen_structs = HashSet::new();
+    let mut seen_tables = HashSet::new();
     let mut pending = vec![ty];
     while let Some(next) = pending.pop() {
         match next {
-            Type::Enum(id) if seen.insert(*id) => {
+            Type::Enum(id) if seen_enums.insert(*id) => {
                 if let Some(def) = module.enums.get(id.index()) {
                     pending.extend(def.variants.iter().flat_map(|v| &v.payload));
+                }
+            }
+            Type::Struct(id) if !module.owned_structs.contains(id) && seen_structs.insert(*id) => {
+                if let Some(def) = module.structs.get(id.index()) {
+                    pending.extend(def.fields.iter().map(|f| &f.ty));
+                }
+            }
+            Type::Table(id) if seen_tables.insert(*id) => {
+                if let Some(def) = module.table_types.get(id.index()) {
+                    pending.push(&def.elem_ty);
                 }
             }
             Type::Tuple(fields) => pending.extend(fields),
@@ -325,13 +363,25 @@ fn contains_borrow(module: &Module, ty: &Type) -> bool {
 }
 
 fn contains_mut_borrow(module: &Module, ty: &Type) -> bool {
-    let mut seen = HashSet::new();
+    let mut seen_enums = HashSet::new();
+    let mut seen_structs = HashSet::new();
+    let mut seen_tables = HashSet::new();
     let mut pending = vec![ty];
     while let Some(next) = pending.pop() {
         match next {
-            Type::Enum(id) if seen.insert(*id) => {
+            Type::Enum(id) if seen_enums.insert(*id) => {
                 if let Some(def) = module.enums.get(id.index()) {
                     pending.extend(def.variants.iter().flat_map(|v| &v.payload));
+                }
+            }
+            Type::Struct(id) if !module.owned_structs.contains(id) && seen_structs.insert(*id) => {
+                if let Some(def) = module.structs.get(id.index()) {
+                    pending.extend(def.fields.iter().map(|f| &f.ty));
+                }
+            }
+            Type::Table(id) if seen_tables.insert(*id) => {
+                if let Some(def) = module.table_types.get(id.index()) {
+                    pending.push(&def.elem_ty);
                 }
             }
             Type::Tuple(fields) => pending.extend(fields),
@@ -426,6 +476,7 @@ fn returns_only_declared_loans(module: &Module, func: &Function) -> bool {
                             Rvalue::StaticBytes(_)
                             | Rvalue::EnumTag(_)
                             | Rvalue::Len(_)
+                            | Rvalue::SliceOffset { .. }
                             | Rvalue::BinaryOp { .. }
                             | Rvalue::UnaryOp { .. }
                             | Rvalue::ReadGlobal(_)
@@ -449,12 +500,16 @@ fn returns_only_declared_loans(module: &Module, func: &Function) -> bool {
                             Rvalue::Use(op) | Rvalue::Cast { operand: op, .. } => {
                                 op_origin(&origins, op)
                             }
-                            Rvalue::Aggregate { operands, .. } => {
-                                let mut acc = LoanOrigin::default();
-                                for op in operands {
-                                    acc.join(op_origin(&origins, op));
+                            Rvalue::Aggregate { kind, operands } => {
+                                if matches!(kind, AggregateKind::Struct(sid) if module.owned_structs.contains(sid)) {
+                                    LoanOrigin::default()
+                                } else {
+                                    let mut acc = LoanOrigin::default();
+                                    for op in operands {
+                                        acc.join(op_origin(&origins, op));
+                                    }
+                                    acc
                                 }
-                                acc
                             }
                             Rvalue::Borrow { place: src, mutable } => {
                                 let mut o = borrow_origin(&origins, src, true);
@@ -463,6 +518,11 @@ fn returns_only_declared_loans(module: &Module, func: &Function) -> bool {
                                 } else {
                                     o.mut_param_mask = 0;
                                 }
+                                o
+                            }
+                            Rvalue::FreezeBuffer { table: src } => {
+                                let mut o = borrow_origin(&origins, src, false);
+                                o.mut_param_mask = 0;
                                 o
                             }
                             Rvalue::BufferView { table: src, mutable } => {
@@ -1741,6 +1801,29 @@ fn rvalue_type(module: &Module, func: &Function, rv: &Rvalue) -> Result<Type, St
                 return Err(format!("TableNew capacity expects U32, got {:?}", ct));
             }
             Ok(Type::Table(tdef.elem_type))
+        }
+        Rvalue::SliceOffset { base, sub } => {
+            let bty = place_type(module, func, base)?;
+            let sty = place_type(module, func, sub)?;
+            fn elem_of(t: &Type) -> Result<&Type, String> {
+                match t {
+                    Type::Slice { elem, .. } | Type::Array(elem, _) => Ok(elem.as_ref()),
+                    other => Err(format!("SliceOffset expects slice or array, got {:?}", other)),
+                }
+            }
+            let be = elem_of(&bty.0)?;
+            let se = elem_of(&sty.0)?;
+            if be != se {
+                return Err(format!("SliceOffset element mismatch: {:?} vs {:?}", be, se));
+            }
+            Ok(Type::U64)
+        }
+        Rvalue::FreezeBuffer { table } => {
+            let (id, elem) = check_table_place(module, func, table, false)?;
+            if module.table_types[id.index()].buffer.is_none() {
+                return Err("FreezeBuffer requires contiguous buffer elements".into());
+            }
+            Ok(Type::Slice { mutable: false, elem: Box::new(elem) })
         }
         Rvalue::BufferView { table, mutable } => {
             let (id, elem) = check_table_place(module, func, table, *mutable)?;

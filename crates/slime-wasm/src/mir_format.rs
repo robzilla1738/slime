@@ -303,9 +303,15 @@ fn fmt_rvalue(module: &Module, rv: &Rvalue) -> String {
             format!("table_new(id={}, cap={})", table_id.0, fmt_op(module, capacity))
         }
         Rvalue::TableLen { table } => format!("table_len({})", fmt_place(table)),
+        Rvalue::SliceOffset { base, sub } => {
+            format!("slice_offset({}, {})", fmt_place(base), fmt_place(sub))
+        }
         Rvalue::BufferView { table, mutable } => {
             let kind = if *mutable { "mut" } else { "shared" };
             format!("buffer_view.{kind}({})", fmt_place(table))
+        }
+        Rvalue::FreezeBuffer { table } => {
+            format!("freeze_buffer({})", fmt_place(table))
         }
         Rvalue::TableContains { table, handle } => {
             format!("table_contains({}, {})", fmt_place(table), fmt_op(module, handle))

@@ -297,6 +297,9 @@ pub struct TableInstance {
     pub free_list: VecDeque<u32>,
     pub capacity: u32,
     pub alloc_events: u64,
+    /// Cached immutable byte snapshot created by `Rvalue::FreezeBuffer` for `Owned<V>`.
+    /// Cloning preserves `Arc::as_ptr` provenance across moves in the VM.
+    pub frozen: Option<std::sync::Arc<[u8]>>,
 }
 
 impl TableInstance {
@@ -332,6 +335,7 @@ impl TableInstance {
             free_list: VecDeque::new(),
             capacity,
             alloc_events: if capacity > 0 { 1 } else { 0 },
+            frozen: None,
         }
     }
 
@@ -916,6 +920,7 @@ impl ColumnsInstance {
             free_list: VecDeque::new(),
             capacity: cap,
             alloc_events: if cap > 0 { 1 } else { 0 },
+            frozen: None,
         }
     }
 }
