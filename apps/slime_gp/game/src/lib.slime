@@ -1,4 +1,4 @@
-//! Slime Grand Prix. Everything the player sees, hears and drives starts in
+//! Formula Slime. Everything the player sees, hears and drives starts in
 //! `stage_frame`, which the page calls once per picture.
 use gp_math.*
 use gp_wire.*
@@ -243,7 +243,7 @@ pub fn stage_frame(mut g: Game, input: [f32], mut clay: Clay, mut index: [u32], 
     let tune = g.o.music.to_f32() * 0.1 * (if busy { 0.0 } else if still { 0.45 } else { 0.85 })
     ear_send(mut g.a, mut voice, g.q, g.w.t, g.c.eye, g.view >= POD && g.screen == S_DRIVE, if g.rain { 1.0 } else { 0.0 }, world, tune, g.o.sound.to_f32() * 0.125, dt)
     watch(g, mut voice)
-    if g.named != g.city { g.named = g.city; c_title(mut w, match g.city { 0u32 => "Slime Grand Prix - Singapore", 1u32 => "Slime Grand Prix - London", 2u32 => "Slime Grand Prix - Istanbul", 3u32 => "Slime Grand Prix - Monaco", _ => "Slime Grand Prix - Edinburgh" }) }
+    if g.named != g.city { g.named = g.city; c_title(mut w, match g.city { 0u32 => "Formula Slime - Singapore", 1u32 => "Formula Slime - London", 2u32 => "Formula Slime - Istanbul", 3u32 => "Formula Slime - Monaco", _ => "Formula Slime - Edinburgh" }) }
 }
 /// Numbers for whoever watches from outside, such as a robot that plays:
 /// where the player is, where the road goes, how fast it can be driven.

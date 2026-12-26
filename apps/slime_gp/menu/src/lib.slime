@@ -301,6 +301,19 @@ pub const DO_LEAVE: u32 = 13u32
 pub const DO_QUALITY: u32 = 14u32
 pub const DO_NEXT: u32 = 15u32
 
+/// Where the name of the game stands: FORMULA above the five circuits. The
+/// middle of the circuits, how high they are, the top of the word and its size.
+@no_alloc
+fn logo(m: Maps, pw: f32, ph: f32) -> vec4 {
+    let mut all = 0.8
+    for c in 0u32..5u32 { all += m.wide[c] }
+    let h = min(min(270.0, ph * 0.34), min(pw - 90.0, 1180.0) / all)
+    let size = clamp(pw * 0.055, 34.0, 52.0)
+    let top = ph * 0.27 - h * 0.5 - 6.0
+    vec4(top + size + clamp(ph * 0.05, 30.0, 50.0) + h * 0.5, h, top, size)
+}
+const LOGO: str = "FORMULA"
+const LOGO_AIR: f32 = 1.10
 /// The five circuits standing in a row: S L I M E.
 @no_alloc
 pub fn letters(mut p: Pen, mut d: [u32], m: Maps, x: f32, y: f32, most: f32, high: f32, t: f32, chosen: u32) -> f32 {
@@ -342,11 +355,10 @@ pub fn title(mut u: Ui, mut p: Pen, mut d: [u32], m: Maps, wait: bool) -> u32 {
     let x = pw * 0.5
     p.fill(mut d, -200.0, -200.0, pw + 400.0, ph * 0.62 + 200.0, 0.0, vec4(0.008, 0.014, 0.020, 0.80), vec4(0.008, 0.014, 0.020, 0.0))
     p.fill(mut d, -200.0, ph * 0.62, pw + 400.0, ph * 0.38 + 200.0, 0.0, vec4(0.008, 0.014, 0.020, 0.0), vec4(0.008, 0.014, 0.020, 0.92))
-    let y = ph * 0.27
-    let h = letters(mut p, mut d, m, x, y, min(pw - 90.0, 1180.0), min(270.0, ph * 0.34), u.t, 9u32)
+    let l = logo(m, pw, ph)
+    letters(mut p, mut d, m, x, l.x, pw - 90.0, l.y, u.t, 9u32)
     let a = sat((u.t - 1.7) * 1.4)
-    let size = min(46.0, pw * 0.05)
-    p.word(mut d, "GRAND PRIX", x + size * 0.35, y + h * 0.5 + 40.0 + (1.0 - a) * 16.0, size, WHITE, a, MID, 0.05, 0.12, 0.72)
+    p.word(mut d, LOGO, x + l.w * LOGO_AIR * 0.5, l.z - (1.0 - a) * 16.0, l.w, WHITE, a, MID, 0.05, 0.12, LOGO_AIR)
     if wait {
         let b = sat((u.t - 2.3) * 2.0) * (0.60 + 0.40 * (u.t * 3.2).sin())
         p.word(mut d, if touch { "TAP TO START" } else { "PRESS ENTER" }, x, ph - 150.0, 26.0, WHITE, b, MID, 0.04, 0.10, 0.22)
@@ -916,10 +928,9 @@ pub fn loading(mut p: Pen, mut d: [u32], m: Maps, city: u32, share: f32, t: f32,
     night_road(mut p, mut d, ph * 0.69, t, sstep(0.0, 1.2, t))
     let fine = ph - (if touch { 60.0 } else { 46.0 })
     if first {
-        let y = ph * 0.27
-        let size = min(46.0, pw * 0.05)
-        let h = letters(mut p, mut d, m, x, y, min(pw - 90.0, 1180.0), min(270.0, ph * 0.34), t, 9u32)
-        p.word(mut d, "GRAND PRIX", x + size * 0.35, y + h * 0.5 + 40.0, size, WHITE, sat((t - 1.7) * 1.4), MID, 0.05, 0.12, 0.72)
+        let l = logo(m, pw, ph)
+        letters(mut p, mut d, m, x, l.x, pw - 90.0, l.y, t, 9u32)
+        p.word(mut d, LOGO, x + l.w * LOGO_AIR * 0.5, l.z, l.w, WHITE, sat((t - 1.7) * 1.4), MID, 0.05, 0.12, LOGO_AIR)
         progress(mut p, mut d, x, ph - 118.0, share, t)
         p.word(mut d, "NO PICTURES. NO MODELS. EVERYTHING IS BUILT FROM CODE, RIGHT NOW.", x, fine - 18.0, min(13.0, pw * 0.0118), DIM, sat(t - 0.6), MID, 0.0, 0.0, 0.14)
         return
@@ -952,11 +963,11 @@ pub fn splash(m: Maps, cw: f32, ch: f32, mut out: [f32]) -> u32 {
     let k = max(min(ch / 900.0, cw / 1180.0), 0.56)
     let pw = cw / k
     let ph = ch / k
-    let y = ph * 0.27
-    let most = min(pw - 90.0, 1180.0)
+    let l = logo(m, pw, ph)
+    let y = l.x
+    let h = l.y
     let mut all = 0.8
     for c in 0u32..5u32 { all += m.wide[c] }
-    let h = min(min(270.0, ph * 0.34), most / all)
     let mut n = 0u32
     let mut q = pw * 0.5 - all * h * 0.5
     for c in 0u32..5u32 {
@@ -970,8 +981,7 @@ pub fn splash(m: Maps, cw: f32, ch: f32, mut out: [f32]) -> u32 {
         out[from - 10u32] = (DOTS + 1u32).to_f32()
         q += m.wide[c] * h + 0.2 * h
     }
-    let size = min(46.0, pw * 0.05)
-    n = line_word(mut out, n, "GRAND PRIX", pw * 0.5 + size * 0.35, y + h * 0.5 + 40.0, size, k, WHITE, 1.0, 0.12, 0.72, 1.7)
+    n = line_word(mut out, n, LOGO, pw * 0.5 + l.w * LOGO_AIR * 0.5, l.z, l.w, k, WHITE, 1.0, 0.12, LOGO_AIR, 1.7)
     n = line_word(mut out, n, "NO PICTURES. NO MODELS. EVERYTHING IS BUILT FROM CODE, RIGHT NOW.", pw * 0.5, ph - 64.0, min(13.0, pw * 0.0118), k, DIM, 1.0, 0.0, 0.14, 0.6)
     n
 }

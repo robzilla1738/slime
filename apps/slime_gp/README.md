@@ -1,4 +1,4 @@
-# Slime Grand Prix
+# Formula Slime
 
 A single-seater racing game in five cities. Seen from above, the circuits
 spell **S L I M E**: Singapore at night, London, Istanbul at sunset, Monaco at

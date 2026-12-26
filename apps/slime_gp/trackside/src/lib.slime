@@ -127,7 +127,7 @@ pub fn board_name(k: u32) -> str {
     match k {
         0u32 => "SLIME", 1u32 => "ZERO-GC", 2u32 => "@NO_ALLOC", 3u32 => "COLUMNS<T>", 4u32 => "NAGA SHADERS", 5u32 => "WASM32",
         6u32 => "EXCLUSIVITY", 7u32 => "@GPU", 8u32 => "NO JS HERE", 9u32 => "VEC3 TYRES", 10u32 => "FORALL", 11u32 => "MELT FUEL",
-        12u32 => "SIMD128", 13u32 => "TRAP RACING OIL", 14u32 => "LINEAR AIR", 15u32 => "PURE SLIME", 16u32 => "BORROW BANK", _ => "SLIME GRAND PRIX"
+        12u32 => "SIMD128", 13u32 => "TRAP RACING OIL", 14u32 => "LINEAR AIR", 15u32 => "PURE SLIME", 16u32 => "BORROW BANK", _ => "FORMULA SLIME"
     }
 }
 @no_alloc
