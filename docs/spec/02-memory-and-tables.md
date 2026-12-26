@@ -1,6 +1,6 @@
-# Slime Specification — 02 · Memory, Exclusivity, SoA Containers, and `@linear` (v0.4)
+# Slime Specification — 02 · Memory, Views, Exclusivity, SoA Containers, and `@linear` (v0.5)
 
-Slime achieves compile-time memory safety with **zero garbage collection**, **zero reference-counting cycles**, and **zero `'a` lifetime annotations**. Data lives in flat owned values, handle-free dense SoA `columns<T>` containers, and generational `table<T>` collections (`Id<T>`).
+Slime achieves compile-time memory safety with **zero garbage collection**, **zero reference-counting cycles**, and **zero `'a` lifetime annotations**. Data lives in flat owned values, lifetime-free returned/aggregate views (`view T`, `view struct`, `StrSpan`, `Owned<V>`), handle-free dense SoA `columns<T>`, and generational `table<T>` collections (`Id<T>`).
 
 ---
 
@@ -18,7 +18,31 @@ Slime achieves compile-time memory safety with **zero garbage collection**, **ze
 | `mut x: T` | `f(mut x)` | Scoped, exclusive mutable inout view (`mut` required at call site, `E0406`) |
 | `take x: T` | `f(take x)` or rvalue | Transfers ownership into callee (copies if `T: Copy`) |
 
-Method receivers follow `self`, `mut self` (no `mut` before the dot), and `take self`. Built-in `print`/`println` borrow `String` without consuming it. Borrowed views and borrowing closures cannot escape their call frame via return values or struct fields (`E_BORROW_ESCAPE` / `E0409`).
+Method receivers follow `self`, `mut self` (no `mut` before the dot), and `take self`. Built-in `print`/`println` borrow `String` without consuming it.
+
+### 1.2.1 Lifetime-Free Returned Views (`view` / `mut` / `from`)
+- Functions may return **`view T`**, **`mut T`**, `str`, `[T]`, `Option<view T>`, `Result<str, E>`, or tuples tied automatically to `self` or a single borrowable parameter via bitmask return-loan tracking (`slime-check/src/views.rs`).
+- Multi-source functions, `let` bindings, and view-carrying parameters declare contextual **`from a, b`** (`E0409` on undeclared/unknown sources, `E0404` on conflicting mutation of a source while the view is live).
+- Direct place mutation works through returned mutable views (`shop.item_mut().stock += 2u32`).
+
+### 1.2.2 Zero-Copy `view struct`, Spans & `Owned<V>`
+- Plain `struct` rejects borrowed views (`E0401`). Annotate call-scoped aggregates **`view struct Name { ... }`** (rejects `mut` views with `E0405`); `Vec<Token> from src` tracks union loans across pushed views.
+- **`StrSpan`** (8 B `@copy`), **`ByteSpan`** (8 B `@copy`), and **`StrSpan64`** (16 B `@copy`) store checked offsets into a backing buffer via **`buf.span_of(sub)`**, **`buf.span64_of(sub)`**, and **`buf.slice(span)`** (O(1) provenance check trapping `OutOfBounds` on foreign buffers).
+- **`Owned<V>`** (`Owned.parse(take raw, |src| ...)`) freezes an immutable backing buffer alongside `V` (`[value: V, buf: Buffer<u8>]`, dropping `value` before `buf`) so zero-copy ASTs/DOMs move across functions and live in `Vec`/`Map` with zero `'a` bounds and zero field-read bounds checks. `Owned.parse` accepts `V` or `Result<V, E>` (rejecting borrowed views in `E` and unverified/non-inline closures with `E0409`).
+
+```slime,run
+view struct Token { text: str, span: StrSpan }
+
+fn make_tok(src: str) -> Token from src {
+    Token { text: src, span: src.span_of(src) }
+}
+
+test "view struct, StrSpan, and Owned.parse" {
+    let raw = String.from("hello")
+    let owned = Owned.parse(take raw, |src| make_tok(src))
+    assert owned.view().text == "hello" && owned.view().span.len == 5u32
+}
+```
 
 ### 1.3 Non-`Copy` `Vec<T>` Place Indexing
 - Non-`Copy` `Vec<T>` elements may be indexed in place to read `Copy` fields (`v[i].age`, `v[i].meta.score`), borrow fields or elements (`v[i].name.len()`, `v[i].name.as_str()`, `v[i].name == "alice"`, `println(v[i].name)`, `greet(v[i])`), and mutate in place (`v[i].age = 31`, `v[i].name = String.from("bob")`, `v[i].children.push(...)`), with deterministic `BOUNDS` traps on out-of-range indices.
@@ -205,7 +229,8 @@ pub fn bad(early: bool) -> Result<i64, i32> {
 
 ## 6. Deterministic `Map`/`Set`, `@no_alloc` & Trap Codes
 
-- **`Map<K, V>` and `Set<T>`** preserve insertion order with a fixed platform-independent hash (identical iteration and snapshots across native and `wasm32`). Text keys (`Map<String, V>` for both `Copy` and non-`Copy` `V`, `Map<str, V>`, `Set<String>`, `Set<str>`) hash and compare UTF-8 bytes deterministically and accept zero-alloc `str` lookups (`m.get("alice")`, `m.contains_key("alice")`, `m.remove("alice")`), with RAII drops on overwrite, `remove`, `clear`, rehash, and scope exit. `Map<String, NonCopy>.get(...)` rejects moving out owned values (`E0401`). `remove` preserves order; `swap_remove` is O(1) unordered.
+- **`Map<K, V>` and `Set<T>`** preserve insertion order with a fixed platform-independent hash (power-of-2 deterministic maps; identical iteration and snapshots across native and `wasm32`). Full-record collection views add `Option<view V>`, `get_mut`, `.entry(...)` (`or_insert`/`or_insert_with`, single-use `E0407`), `map[k]` indexing (`BOUNDS` trap if missing), and UTF-8 slicing (`E0404`/boundary traps). Text keys (`Map<String, V>` for both `Copy` and non-`Copy` `V`, `Map<str, V>`, `Set<String>`, `Set<str>`) accept zero-alloc `str` lookups (`m.get("alice")`), with RAII drops on overwrite, `remove`, `clear`, rehash, and scope exit.
+- **MIR runtime primitives (`T10` / `T12b`, active in `slime-{mir,vm,cranelift,llvm}`):** atomic refcounted acyclic `Shared<T>`, fat-pointer `dyn Trait` / `Box<dyn Trait>` / stored `Fn`/`FnMut`/`FnOnce`, `AtomicU64`/`AtomicBool`, non-enqueueing MPMC `Chan.try_send`/`try_recv`, fair ticket `Lock`, structured `TaskScope` with LIFO `@on_cancel` cleanup, and deterministic binary chunk-tree `ParForReduce` (`0 B` when unused; `T10` frontend surface syntax in flight).
 - **Transitive `@no_alloc`:** verifies the full call graph for zero heap allocation (`E_ALLOC_IN_NO_ALLOC`, including `print`/`println`) and no unverified indirect calls (`E_INDIRECT_IN_NO_ALLOC`). Mandatory on all `@gpu` functions and `web-worklet`/`clap` real-time entry points. Trace failures with `slime query <file> explain-allocation --fn <NAME>`.
 
 ```slime,compile_fail(E_ALLOC_IN_NO_ALLOC)

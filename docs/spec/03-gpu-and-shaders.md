@@ -1,4 +1,4 @@
-# Slime Specification — 03 · CPU and GPU Shaders (v0.4)
+# Slime Specification — 03 · CPU and GPU Shaders (v0.5)
 
 Slime keeps GPU compute explicit and hardware-sympathetic while making CPU/GPU data hazards impossible in safe code. Pure, `@no_alloc` functions compile through **Naga 24** to **WGSL** (WebGPU), **SPIR-V 1.3** (Vulkan), **MSL 2.1** (Metal), and **HLSL SM 6.0** (Direct3D 12), sharing `@copy` structs, math helpers, and `table<T>`/`columns<T>` layouts with CPU code.
 
@@ -11,6 +11,9 @@ Slime keeps GPU compute explicit and hardware-sympathetic while making CPU/GPU d
 | `@gpu(vertex)` | Vertex | Per-instance structs or `@location(n)`, `@builtin(vertex_index \| instance_index)`, `@uniform`, `@storage(read)` | Struct with `@builtin(position)` + `@location(n)` varyings |
 | `@gpu(fragment)` | Fragment | Matching varying struct, `@builtin(position \| front_facing)`, `@uniform`, `@storage(read)` | `@location(0) vec4` or color-target struct |
 | `@gpu(compute)` | Compute | `@workgroup_size(x, y, z)` (shorthand `(x)`), `@builtin(global_invocation_id \| local_invocation_id \| workgroup_id)`, `@uniform`, `@storage(read \| read_write)` (`[T]`, `gpu_buf<T>`, `gpu_columns<T>`) | `()` |
+| `@cpu_gpu` | Dual kernel | Same body lowered as `[64, 1, 1]` compute shader and CPU slice/`columns<T>` kernel | `()` |
+
+Additional v0.5 shader features: **`@interpolate(flat)`** on `@location(n)` varyings (rejecting unknown modes with `E0203`), `@storage` buffers forwarded directly into specialized `@gpu` helper functions, math intrinsics **`refract`, `sign`, `asin`, `acos`, `exp2`**, and explicit **`@binding(group, slot)` collision diagnostics (`E0331`)**.
 
 ```slime
 @copy
@@ -92,7 +95,8 @@ Before Naga lowering, `slime-mir` and `slime-gpu` enforce:
 ## 3. Workgroup Memory, Barrier Uniformity & Buffer Exclusivity
 
 - **`@workgroup_var var tile: [T; N]`** allocates workgroup-shared memory lowered to `var<workgroup>` (WGSL), `threadgroup` (MSL), `groupshared` (HLSL), and SPIR-V Workgroup storage.
-- **`Gpu.workgroup_barrier()`** synchronizes all invocations in the workgroup. Static uniformity analysis rejects barriers inside divergent branches, loops, or after non-uniform early `return`/`break`/`continue` with **`E_GPU_DIVERGENT_BARRIER`**.
+- **`Gpu.workgroup_barrier()`** synchronizes all invocations in the workgroup. Pre-Naga uniformity analysis rejects divergent barriers (**`E_GPU_DIVERGENT_BARRIER`**) and divergent fragment derivatives (`dpdx`/`dpdy`/`fwidth`/implicit `sample`, **`E_GPU_DIVERGENT_DERIVATIVE`**) with exact `.slime` line spans and fix hints.
+- **`slime gpu cost <file|pkg> [--json]`** estimates per-pass GPU memory bandwidth, ALU/texture cost, bottlenecks, and savings offline.
 - **GPU buffer exclusivity (`gpu_buf<T>`, `gpu_columns<T>`):** Dispatch encoders track `@storage(read)` vs `@storage(read_write)` access across arguments under the Law of Exclusivity. Passing the same buffer or overlapping `cols.project(...)` columns where any binding is `@storage(read_write)` fails with **`E_GPU_BINDING_ALIAS`**. Disjoint projections compile cleanly and drive automatic pipeline barriers (RAW/WAR/WAW) and dirty-column upload masks.
 
 ```slime,compile_fail(E_GPU_DIVERGENT_BARRIER)

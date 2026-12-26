@@ -1,4 +1,4 @@
-# Slime Specification — 01 · Grammar and Type System (v0.4)
+# Slime Specification — 01 · Grammar and Type System (v0.5)
 
 ---
 
@@ -25,12 +25,12 @@ take        test        trait       true        type        use
 uses        where       while       with
 ```
 
-There is no `null`, `nil`, `unsafe`, `try`, `catch`, `throw`, `class`, `extends`, or `as` keyword. Built-in type constructors (`table`, `columns`, `gpu_buf`, `gpu_columns`), console output functions (`print`, `println`), and `@`-attributes (`@world`, `@copy`, `@linear`, `@gpu`, `@no_alloc`, `@workgroup_var`, `@workgroup_size`, `@export`, `@budget`, `@step`, `@render`, `@params`) are not keywords.
+There is no `null`, `nil`, `unsafe`, `try`, `catch`, `throw`, `class`, `extends`, or `as` keyword. Built-in constructors (`table`, `columns`, `gpu_buf`, `gpu_columns`, `StrSpan`, `ByteSpan`, `StrSpan64`, `Owned`, `Shared`, `Chan`, `Lock`, `Secret`), console/formatting helpers (`print`, `println`, `fmt_into`, `dbg`), contextual v0.5 modifiers/clauses (`view`, `from`, `comptime`, `dyn`, `tasks`, `spawn`, `par`, `stored`), and `@`-attributes (`@world`, `@copy`, `@linear`, `@gpu`, `@cpu_gpu`, `@no_alloc`, `@fast_math`, `@on_cancel`, `@interpolate`, `@workgroup_var`, `@workgroup_size`, `@export`, `@budget`, `@step`, `@render`, `@params`) are not reserved keywords.
 
 ### 1.3 Literals
 - **Integer (`INT_LIT`):** decimal, `0x` hex, `0o` octal, `0b` binary, with `_` separators and optional suffix (`i8 i16 i32 i64 isize u8 u16 u32 u64 usize`). Unsuffixed literals infer from context and default to `i32`. Out-of-range literals (including directly negated forms such as `-128i8` vs `128i8`) fail with `E0319`. `isize`/`usize` bounds match pointer width (32-bit on `wasm32`, 64-bit on native). Fixed array lengths must fit in `u32` (`E0320`). Digits before `..` or `.IDENT` do not lex as floats.
 - **Float (`FLOAT_LIT`):** `[0-9_]+ '.' [0-9_]+ ([eE][+-]?[0-9_]+)? ('f32'|'f64')?` or scientific notation without dot. Trailing-dot floats (`1.`) are illegal. Unsuffixed floats default to `f32`.
-- **String / Raw / Char / Bool:** `"..."` (escapes `\n \r \t \\ \" \' \0 \xHH \u{H+}`), `r"..."` / `r#"..."#`, `'c'` (Unicode scalar `char`), `true`, `false`.
+- **String / Raw / Char / Bool / Interpolation:** `"..."` (escapes `\n \r \t \\ \" \' \0 \xHH \u{H+}`), `r"..."` / `r#"..."#`, `'c'` (Unicode scalar `char`), `true`, `false`. Under `edition = "0.5"`, double-quoted strings interpolate `{expr}` and format specs (`:x`, `:X`, `:b`, `:.N`), with `{{`/`}}` for literal braces; interpolation always evaluates to owned `String` (pre-sized buffer, `E0301` if assigned to `str`). Under `edition = "0.4"`, bare `{ident}` emits `W0101` (`slime fix --edition 0.5`).
 
 ### 1.4 Punctuation & Precedence
 ```text
@@ -39,7 +39,7 @@ Arrows/Range: ->   =>   ..   ..=
 Operators:    + - * / %   ~ & | ^ << >>   ! && ||   == != < <= > >=
 Assign:       =  +=  -=  *=  /=  %=  &=  |=  ^=  <<=  >>=
 ```
-- **No `::` separator** (`E0008`). Use `.` for module paths, associated functions, and enum variants (`Option.None`, `columns.<Particle>.new()`).
+- **No `::` separator** (`E0008`). Use `.` for module paths, associated functions, and user-defined enum variants (`ParseErr.Negative`, `columns.<Particle>.new()`). Built-in `Option`/`Result` constructors use bare `Some(v)`, `None`, `Ok(v)`, `Err(e)` (or `.Some(v)`/`.None` in `match` arms), **not** `Option.None` (`E0323`/`E0320`).
 - In type argument lists, `>>` splits into two `>` tokens (`Vec<Option<i32>>`). In expressions, `expr.<T, U>(args)` specifies explicit generic arguments.
 - `!` is logical NOT; `~` is bitwise NOT.
 
@@ -188,7 +188,7 @@ Disambiguation rules:
 - `assert cond, "msg"` and `assert(cond, "msg")` are equivalent.
 - `[T]` is a non-escaping contiguous slice view (accepting `[T; N]`, `Vec<T>`, and conditional `if` arms of differing array lengths whose owners stay live).
 - Top-level item recovery fences (`fn`, `struct`, `enum`, `capability`, `test`) isolate parse errors to the active item during incremental editing.
-- Embedded standard-library modules resolve via standalone `use std.<mod>.*` or `use std.<mod>.{...}` across CLI, package, and `slime-wasm` builds (embedded `test` blocks are stripped). Unresolved `use` declarations fail with `E0211`.
+- Embedded standard-library modules (`22` modules: `math`, `color`, `ui`, `audio`, `physics2d`, `utf8`, `io`, `json`, `csv`, `collections`, `verify`, `sim`, `http`, `ws`, `rpc`, `store`, `sql`, `render`, `assets`, `wire`, `cli`, `serde`) resolve via standalone `use std.<mod>.*` or `use std.<mod>.{...}` across CLI, package, and `slime-wasm` builds (embedded `test` blocks are stripped). Unresolved `use` declarations fail with `E0211`.
 
 ---
 
@@ -204,7 +204,7 @@ Disambiguation rules:
 | `vec2/3/4[i\|u]` | `@copy` CPU/GPU math vectors; `vec2` align 8, `vec3`/`vec4` align 16 (`vec3` padded to 16 in arrays/`std140`) |
 | `mat2`, `mat3`, `mat4` | Column-major `@copy` matrices (`mat2`: `std430` 16 B / `std140` 32 B; `mat3`: 48 B; `mat4`: 64 B) |
 
-Vector/matrix math supports component-wise `+ - * /` with scalar broadcast, matrix multiply, swizzles (`.xy`, `.rgb`; duplicate swizzles like `p.xx` are read-only, `E0306`), and built-ins `dot cross len len_sq normalize lerp clamp min max abs floor ceil round sqrt sin cos tan atan2 pow exp log log2 mix smoothstep step`. Scalar float functions require matching precision; signed integer `abs` traps on minimum value.
+Vector/matrix math supports component-wise `+ - * /` with scalar broadcast, matrix multiply, swizzles (`.xy`, `.rgb`; duplicate swizzles like `p.xx` are read-only, `E0306`), and built-ins `dot cross len len_sq normalize lerp clamp min max abs floor ceil round sqrt sin cos tan asin acos atan atan2 pow exp exp2 log log2 sign reflect refract mix smoothstep step`. Scalar `f32`/`f64` elementary functions use **CORE-MATH `0 ULP`** round-to-nearest-even software implementations (`crates/slime-math`, zero implicit FMA contraction, canonical quiet NaNs `0x7fc0_0000` / `0x7ff8_0000_0000_0000`) for bit-exact parity across VM, Cranelift, native LLVM, and `wasm32`. Opt-in `@fast_math` enables LLVM `fast` FP flags and tags `.slimerun` replay fidelity `LocalFastMath`. Signed integer `abs` traps on minimum value.
 
 ### 3.2 Built-In Compound & Verification Types
 | Type | Semantics |
@@ -229,13 +229,15 @@ Vector/matrix math supports component-wise `+ - * /` with scalar broadcast, matr
 ### 3.4 Generics, Const Generics & Trait Methods
 - Functions, structs, enums, traits, and `impl` blocks monomorphize statically (no `dyn Trait` in v0.4). Unused generic specializations are reclaimed by reference-counted MIR GC during incremental edits.
 - **Generic trait method calls:** Inside bounded generic functions, structs, and `impl` blocks (`fn f<T: Trait>(x: T)`, multi-bounds `T: A + B`, `where T: A + B`, and supertraits `trait Sub: Base`), instance calls `x.method(...)` (`self`, `mut self`, `take self`) and associated calls `T.assoc(...)` type-check with `Self -> T` substitution and propagate across chained generic calls. Unsatisfied bounds fail with `E0318` (naming the concrete type and missing trait), ambiguous methods across active bounds fail with `E0317`, and methods absent from active bounds fail with `E0310`.
-- **Const integer generic parameters (`const N: usize`):** parameterize fixed array lengths `[T; N]` across structs and functions. Only integer literals and forwarded `const N` parameters are permitted in v0.4 (no arbitrary type-level arithmetic expressions). Concrete `@export` signatures must use concrete non-generic types (`E0611`).
+- **Const integer generic parameters (`const N: usize`):** parameterize fixed array lengths `[T; N]` across structs and functions, including bounded const-generic integer arithmetic (`[T; N + 1]`, `[T; N * 2]`) with compile-time overflow/underflow/div-zero checks (`E0320`, including in type positions). Concrete `@export` signatures must use concrete non-generic types (`E0611`).
+- **`comptime` schema reflection (`T09`):** Pure, fuel-bounded (`1024`/fn) `comptime for f in T.fields` exposes `f.name`, `f.ty`, `f.index`, `f.attrs`, `f.has_attr`, `f.is_copy`, `f.is_struct`, `f.is_enum`, `f.is_option`, and projected `val.(f)` read / `mut val.(f)` write; `T.variants` exposes enum `name`, `index`, and `field_count`. Descriptors cannot escape (`E0313`). Powers zero-macro `std.serde` (JSON + structural `Eq`/`Hash` + SQL row scan), `std.wire` (compact LEB128/zigzag codec), and `std.cli`. `slime-db` tracks `struct_shape`/`enum_variants` projection hashes for `< 5 ms` p95 incremental rechecks.
 - Built-in marker traits: `Copy`, `Eq`, `Ord`, `Hash`, `Default`, `Display`, `Debug`.
 
-### 3.5 Built-In Console Output (`print` / `println`)
-- Built-in functions `print(val)`, `println(val)`, and zero-arg `println()` write UTF-8 text to stdout (native POSIX `write(1, ...)` with stack formatting; `env.__slime_print_str(ptr, len)` on `wasm32`; captured in `Vm::stdout()` / `slime run --json` `"stdout"`).
-- Supported argument types: `str`, `String` (borrowed, non-consuming), `bool` (`true`/`false`), all signed/unsigned integers (`i8..i64`, `isize`, `u8..u64`, `usize`), `f32`, and `f64`. Unsupported types fail with `E0302`; invalid arity or named labels fail with `E0309`.
-- Rejected statically inside `@no_alloc` (`E_ALLOC_IN_NO_ALLOC`) and `@gpu` (direct or transitive, including via method calls, `E_GPU_EFFECT`). Unused `print`/`println` emits zero runtime helpers or imports.
+### 3.5 Built-In Output (`print`/`println`/`dbg`), `@no_alloc` `fmt_into` & UTF-8 Text
+- `print(val)`, `println(val)`, and zero-arg `println()` format **any** value universally (primitives, `str`, borrowed `String`, UTF-8 1–4 B `char`, structs, enums, arrays, slices, `Vec`, `Map`, `Set`, `table`, `columns`, tuples, `Option`, `Result`, `vec3`, `StrSpan`). Dev-only `dbg(expr)` prints `file:line expr = value` and returns `expr` (rejected in `--release` with `E_RELEASE_DEV_CAP`).
+- **`@no_alloc` `fmt_into(mut buf: [u8], fmt) -> Result<str, FmtError>`:** formats directly into caller-owned `[u8]` with zero heap allocation, tying the returned `Ok(str)` shared loan to `buf` (`E0404` on aliasing mutation) and returning `Err(FmtError.BufferTooSmall)` on overflow.
+- **UTF-8 `str`/`String` methods:** `starts_with`, `ends_with`, `contains`, `find`, `split`, `split_once`, `lines`, `trim`, `trim_start`, `trim_end`, `replace`, `chars`, `bytes`, `to_string`, `parse.<T>()`, direct `str == String`, and visible literal coercion where `String` is expected.
+- `print`/`println` remain rejected inside `@no_alloc` (`E_ALLOC_IN_NO_ALLOC`) and `@gpu` (direct or transitive, `E_GPU_EFFECT`). Unused formatting emits zero runtime helpers or imports.
 
 ### 3.6 Exhaustive `match`, Single Error Channel & Refinements
 - `match` is exhaustive (`E0312`); guards (`if cond`) do not count toward coverage. Contextual `.Variant` shorthand works whenever the enum type is expected.
@@ -296,5 +298,26 @@ test "print, generic trait, Vec place index, Map<String, i32>, closure var, and 
     assert total == 42 && people[0usize].age == 31
     assert f32.from_bits(0x3fc0_0000u32) == 1.5f32
     assert f64.from_bits(1.5f64.to_bits()) == 1.5f64
+}
+```
+
+```slime,run
+@copy
+struct Pair { a: i32, b: i32 }
+
+fn sum_fields(p: Pair) -> i32 {
+    let mut s = 0
+    comptime for f in Pair.fields {
+        s += p.(f)
+    }
+    s
+}
+
+test "comptime schema reflection and text split_once" {
+    assert sum_fields(Pair { a: 19, b: 23 }) == 42
+    match "k=v".split_once("=") {
+        Some((k, v)) => { assert k == "k" && v == "v" },
+        None => { assert false },
+    }
 }
 ```

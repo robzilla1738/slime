@@ -1,4 +1,4 @@
-# Slime Specification — 05 · Interop, Engine Cartridges, Budgets, and CLI (v0.4)
+# Slime Specification — 05 · Interop, Packages, Cartridges, Budgets, and CLI (v0.5)
 
 Slime compiles one locked `.slime` package into sub-megabyte standalone apps and zero-glue multi-host **Engine Cartridges** with deterministic byte attribution.
 
@@ -66,8 +66,14 @@ ABI notes:
 - In C headers, payload enums expose `Enum_Variant` integer constants and `int32_t tag`. Slices lower to `(const T* ptr, size_t len)` / `(T* ptr, size_t len)`.
 - Multi-target `slime.lock` files (`targets = ["native", "web"]`) lock one source package revision across all web and native cartridge targets.
 
-### Foreign Imports (`extern "c"`)
-Slime source has no `unsafe` blocks. Audited host adapters declare `@no_alloc extern "c" fn name(...)`: disallowed inside `@gpu`, requires `@no_alloc` attestation when called from `@no_alloc`, and must sit behind a `capability` provider when used from `@step`.
+### Foreign Imports (`extern "c"`), `slime bind` & `links = [...]`
+- Slime source has no `unsafe` blocks. Audited host adapters live in packages with `trusted = true` and optional `[package] links = ["z", "sqlite3"]` (`E0221` rejects `links` or trusted deps unless `trusted = true` / `--allow-trusted`).
+- **`slime bind <header.h> --out DIR [--name N] [--link L | --lib L]`** emits safe Slime wrappers from C11 headers (`@linear` handles with `as_ptr(self)`, `replace_raw(mut self, ...)`, `close(take self)`), `trusted = true`, and `links = ["<L>"]`. Any `MutPtr<T>` FFI call taints `.slimerun` replay fidelity to `BoundaryTainted`.
+- `slime build --target native` forwards `-l<lib>` for trusted `links`; `slime run`/`test` preload dynamic libraries (`lib<name>.dylib`/`.so`/`.dll`) for VM & Cranelift `dlopen`/`dlsym` execution alongside LLVM `extern "c"` codegen.
+
+### Ed25519 Package Trust Cards & Runtime Libraries
+- **`slime add <source> [--path DIR] [--rev REV | --registry DIR] [--pubkey HEX] [--cap C]... [--allow-trusted]`** verifies Ed25519 signatures and prints a **Trust Card** summarizing declared capabilities, `trusted`, and transitive `links`. **`slime publish [<pkg>] --dry-run [--baseline OLD]`** runs pre-publish checks and semver diffs; **`slime audit [<file|pkg>]`** reports trusted FFI boundaries and declared `links`. `24` capability-sandboxed packages ship under `packages/`.
+- Joined workspace runtime crates (`slime-io`, `slime-tasks`, `slime-net` w/ OpenSSL 4.1.1 TLS 1.3 + HTTP/1.1 + HTTP/2 + WS + `SRPC`, `slime-store` CRC32C WAL/CoW + PGv3 SCRAM + SQLite3, and `slime-app` shell/render/hot-reload) power the pure-Slime `apps/order_service/`, `apps/slime_shop/`, and `< 15 MiB` offline installers (`tools/dist/`).
 
 ---
 
@@ -81,35 +87,46 @@ Slime source has no `unsafe` blocks. Audited host adapters declare `@no_alloc ex
 
 ---
 
-## 5. Frozen v0.4 CLI Surface
+## 5. v0.5 CLI Surface
 
 ```text
 slime vendor <pkg> --into <client>                 Install pinned package offline
+slime add <source> [--path D] [--rev R|--registry D] [--pubkey H] [--cap C]... [--allow-trusted] [--json]
+slime publish [<pkg>] --dry-run [--baseline OLD] [--json]
+slime audit [<file|pkg>] [--json]                  Audit trusted FFI, links & replay fidelity
+slime bind <header.h> --out DIR [--name N] [--link L|--lib L] [--json]
 slime new <name> [--template app|game|lib]         Scaffold project
 slime map [--sig] [--path DIR] [glob] [--json]     List packages, items, and signatures
+slime context <sym|file:line> [--tokens N] [--path DIR|FILE] [--json]
+slime guide [--section TOPIC] [--list] [--json]    Embedded Slime Agent Guide (SKILL.md)
 slime explain <E0xxx|E_*|topic|--list> [--json]    Offline error & topic guide
-slime explain codegen <file|pkg> --fn NAME         MIR, traps, allocs, SIMD, bytes, GPU
-              [--target native|web|gpu] [--opt speed|size|none]
-              [--target-cpu ...] [--simd128|--no-simd128] [--json]
+slime explain codegen <file|pkg> --fn NAME [--target native|web|gpu] [--opt ...] [--json]
+slime fix <file|pkg> [--plan] [--edition 0.4|0.5] [--json]
 slime check <file|pkg> [--locked] [--offline] [--json]
-slime upgrade-diff <path> [--baseline OLD.wasm] [--json]
-slime upgrade-diff OLD NEW [--consumer DIR]... [--repin] [--json]
-slime fmt <file> [--check]
-slime run <file> [--fn F] [--arg T:V] [--backend vm|jit|native] [--jit-verify] [--json]  # --json splits "stdout" and "result"
-slime test <file|pkg> [--filter PAT] [--backend vm|jit] [--jit-verify]
-           [--gpu-oracle] [--fuzz-cases N] [--seed S] [--locked] [--offline] [--json]
+slime upgrade-diff <path|OLD NEW> [--baseline OLD.wasm|--consumer DIR --repin] [--json]
+slime fmt <file|dir|slime.toml> [--check] [--json]
+slime run <file|pkg> [--fn F] [--arg T:V] [--backend vm|jit|native] [--jit-verify]
+          [--save-run [PATH]] [--no-record] [--json]
+slime test <file|pkg> [--filter PAT] [--backend vm|jit] [--jit-verify] [--gpu-oracle]
+           [--fuzz-cases N] [--seed S] [--locked] [--offline] [--save-run [PATH]] [--no-record] [--json]
 slime build <file|pkg> [--target native|web|web-worklet|clap|c|swift|rust|windows-x86_64-msvc]
-            [--lib] [--window] [--release|--dev] [--debug] [--opt size|speed]
-            [--target-cpu generic|x86-64-v3|apple-m1|native]
-            [--simd128|--no-simd128] [--host-allocator] [--locked] [--offline]
+            [--lib] [--window] [--release|--dev] [--record] [--debug] [--opt size|speed]
+            [--target-cpu ...] [--simd128|--no-simd128] [--host-allocator] [--locked] [--offline]
             [--emit-iface] [--out DIR] [--emit-llvm] [--emit-shaders] [--bundle-html]
             [--budget-bytes N] [--gzip-budget-bytes N] [--json]
 slime size <bin> [--ledger] [--diff OLD] [--why --source FILE --target native|web] [--json]
 slime inspect layout <file|pkg> --type NAME [--target native|web] [--json]
 slime inspect draw <file> [--json]
+slime gpu cost <file|pkg> [--json]                 Estimate GPU pass costs & bottlenecks
 slime query <file|pkg> <kind|explain-allocation> [--fn NAME] [--offset N] [--json]
 slime dev <file> [--fn F] [--once|--watch] [--max-reloads N] [--json]
+slime open <file.slimerun> [--json]                Inspect .slimerun timeline summary
+slime query <file.slimerun> <events|tasks|value|last-write> [--at STEP|crash] [--target SPEC] [--json]
+slime dap [<file.slimerun>]                        Content-Length stdio DAP server
+slime prove <file.slimerun> [--source FILE] [--continue sim] [--sims N] [--json]
+slime keep <file.slimerun> --name NAME [--out FILE] [--json]
 slime replay|branch|compare|keep ...               .tape replay/diff & regression export
 slime keep --replay <token> [--file PATH] [--name NAME] [--out OUT.slime | --stdout]
+slime mcp                                          11-tool stdio JSON-RPC 2.0 MCP server
 slime lsp                                          LSP 3.17 server with code lenses
 ```
