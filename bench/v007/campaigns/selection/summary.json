@@ -1,0 +1,14 @@
+{
+  "compiler": "b4e2c2f7bcf2b6f97dac52a52443b76d381d0645a43db0f827988d4a3138fa42",
+  "outcomeDigest": "1c44d26b0961ecc647d324248156440fcafb7a40c42f32e0e192077270917438",
+  "baselines": 4,
+  "distinctInputs": 8001,
+  "transitions": 10000,
+  "valid": 8804,
+  "compileErrors": 1200,
+  "failingRevisions": 5600,
+  "failedTests": 6800,
+  "executed": 15762,
+  "reused": 52270,
+  "incremental": 400
+}
