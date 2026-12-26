@@ -6,7 +6,7 @@ use gp_mesh.{Clay, Stand, stand_id, onto, onto_ax}
 use gp_track.{Track, SINGAPORE, LONDON, ISTANBUL, MONACO, EDINBURGH, spot, at, idx}
 use gp_land.{Land, ground, water, keep_out, paving_tint}
 use gp_teams.team
-use gp_render.{Scene, part_open, part_close, form_close, K_WORLD, K_GROUND, K_CAR}
+use gp_render.{Scene, part_open, part_close, form_close, K_WORLD, K_GROUND, K_CAR, K_FENCE}
 
 /// Samples in one stretch of road.
 pub const RUN: u32 = 80u32
@@ -204,7 +204,7 @@ pub fn walls(t: Track, mut s: Scene, mut c: Clay, k: u32) {
             i = j
         }
     }
-    part_close(mut s, c, K_WORLD, 260.0, false)
+    part_close(mut s, c, K_FENCE, 260.0, false)
     c.paint(1.0, vec3(0.16, 0.165, 0.17))
     c.knobs(0.45, 0.8, 0.0)
     for e in 0u32..2u32 {

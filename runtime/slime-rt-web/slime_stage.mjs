@@ -362,7 +362,8 @@ async function start({ wasm, wgsl, manifest, name, canvas, edge, tell }, first) 
       audio = new Audio({ latencyHint: "interactive" });
       const o = { wasm, voice: voice.n };
       try {
-        await audio.audioWorklet.addModule(URL.createObjectURL(new Blob([`(${worklet})(${makeVoice})`], { type: "text/javascript" })));
+        const url = URL.createObjectURL(new Blob([`(${worklet})(${makeVoice})`], { type: "text/javascript" }));
+        try { await audio.audioWorklet.addModule(url); } finally { URL.revokeObjectURL(url); }
         node = new AudioWorkletNode(audio, "slime-voice", { numberOfInputs: 0, outputChannelCount: [2], processorOptions: o });
       } catch { node = plainNode(audio, o); }
       node.connect(audio.destination);

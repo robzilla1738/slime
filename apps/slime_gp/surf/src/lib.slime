@@ -1,6 +1,6 @@
 //! Everything solid. One vertex layout, five kinds of surface: the world's
 //! walls and roofs, the ground with its road, water, leaves and cars.
-use gp_optics.{Frame, Inst, Lamp, Left, Flat, Surf, surf, s01, sq, ramp, lum, stripe, past, hash, hash1, hash22, grain, oct, unoct, motion, env_brdf, lit, courses, look, spin2}
+use gp_optics.{Frame, Inst, Lamp, Left, Flat, Surf, surf, s01, sq, ramp, lum, stripe, past, hash, hash1, hash22, grain, oct, unoct, motion, env_brdf, lit, courses, look, spin2, air}
 
 @copy
 struct Vary {
@@ -135,8 +135,10 @@ fn finish(fr: Frame, s: Surf, w: vec3, shade: f32, lamp: vec3, far: vec3, back: 
 
 /// The part after the point, also below zero.
 fn wrap01(x: f32) -> f32 { x - floor(x) }
-/// One lamp's light on a surface.
-fn lamp_on(s: Surf, v: vec3, w: vec3, a: Lamp) -> vec3 {
+/// One lamp's light on a surface. A lamp's mirror image rolls off, and in the
+/// rain, where ripples smear it wide, a good deal sooner: light spread over
+/// more water is dimmer light, not a white hole in the road.
+fn lamp_on(fr: Frame, s: Surf, v: vec3, w: vec3, a: Lamp) -> vec3 {
     let d = a.p.xyz - w
     let d2 = dot(d, d)
     let l = d * (1.0 / sqrt(max(d2, 0.01)))
@@ -144,7 +146,8 @@ fn lamp_on(s: Surf, v: vec3, w: vec3, a: Lamp) -> vec3 {
     let cone = ramp(a.d.w, a.d.w + 0.35, -dot(l, a.d.xyz))
     let k = edge * edge * cone / (d2 + 1.0)
     if k <= 0.0 { return vec3(0.0) }
-    lit(s, v, l, 0.02) * a.c.xyz * k
+    let c = lit(s, v, l, 0.02) * a.c.xyz * k
+    c / (1.0 + max(lum(c) - 1.2, 0.0) * mix(0.10, 0.60, fr.wet.z))
 }
 
 // ---------------------------------------------------------------- walls
@@ -418,16 +421,6 @@ pub fn f_world(i: Vary, @binding(0, 0) @uniform frame: Frame,
         let led = 0.75 + 0.25 * s01(1.0 - px.y * high * 40.0) * step(0.35, fract(i.uv.y * high * 24.0))
         s.emit = s.alb * (i.m.z * 6.0 * led)
         s.rough = 0.42
-    } else if id < 9.5 {
-        // Fence: wires, thinned out into a haze far away.
-        let q = spin2(i.uv, 0.7854) * 14.0
-        let e = max(px.x, px.y) * 14.0
-        let wire = max(stripe(abs(fract(q.x) - 0.5), 0.022, e), stripe(abs(fract(q.y) - 0.5), 0.022, e))
-        let solid = mix(0.07, wire, s01(1.2 - e * 1.3))
-        if solid < 0.05 + 0.9 * grain(i.clip.xy, frame.par.z + 3.0) { discard() }
-        s.alb = i.c.xyz * 0.5
-        s.rough = 0.5
-        s.metal = 0.5
     } else if id < 10.5 {
         // Screens and light strips; r picks the pattern.
         let t = frame.cam.w
@@ -485,9 +478,42 @@ pub fn f_world(i: Vary, @binding(0, 0) @uniform frame: Frame,
     let gz = floor((i.w.z - frame.grid.y) / frame.grid.z)
     if gx >= 0.0 && gz >= 0.0 && gx < frame.grid.w && gz < frame.grid.w {
         let cell = cells[(gz * frame.grid.w + gx).to_u32()]
-        for j in 0u32..cell & 15u32 { lamp += lamp_on(s, v, i.w, lamps[cells[(cell >> 4u32) + j]]) }
+        for j in 0u32..cell & 15u32 { lamp += lamp_on(frame, s, v, i.w, lamps[cells[(cell >> 4u32) + j]]) }
     }
     finish(frame, s, i.w, shade, lamp * s.ao, far, back, i.now, i.was)
+}
+
+// ---------------------------------------------------------------- the fence
+
+/// Wire mesh, laid over the finished picture. Far away, or rushing past, its
+/// wires melt into an even haze instead of a swarm of dots.
+@gpu(fragment)
+pub fn f_fence(i: Vary, @binding(0, 0) @uniform frame: Frame, @binding(1, 3) env_map: texturecube<f32>, @binding(2, 1) edge_samp: sampler,
+    @binding(3, 1) @storage(read) lamps: [Lamp], @binding(3, 2) @storage(read) cells: [u32]) -> @location(0) vec4 {
+    let to = frame.cam.xyz - i.w
+    let far = to.len()
+    let v = to / far
+    let n = i.n.normalize()
+    let q = spin2(i.uv, 0.7854) * 14.0
+    let ex = fwidth(q.x)
+    let ey = fwidth(q.y)
+    let e = max(ex, ey)
+    let wire = max(stripe(abs(fract(q.x) - 0.5), 0.022, ex), stripe(abs(fract(q.y) - 0.5), 0.022, ey))
+    // How many meshes pass a point of the picture while the shutter is open.
+    let run = (motion(i.now, i.was).xy * frame.res.xy).len() * e
+    let haze = min(0.055 / (abs(dot(n, v)) + 0.30), 0.13)
+    let a = mix(haze, wire, s01(1.25 - e * 2.6) * s01(1.4 - run * 2.5)) * s01((255.0 - far) * 0.02)
+    if a < 0.004 { discard() }
+    let mut s = surf(i.c.xyz * 0.5, 0.6, n)
+    let mut c = env_map.sample_level(edge_samp, n, 5.0).xyz * s.alb * frame.par.w + frame.sunc.xyz * s.alb * (0.3183 * (0.25 + 0.5 * abs(dot(n, frame.sun.xyz))))
+    let gx = floor((i.w.x - frame.grid.x) / frame.grid.z)
+    let gz = floor((i.w.z - frame.grid.y) / frame.grid.z)
+    if gx >= 0.0 && gz >= 0.0 && gx < frame.grid.w && gz < frame.grid.w {
+        let cell = cells[(gz * frame.grid.w + gx).to_u32()]
+        for j in 0u32..cell & 15u32 { c += lamp_on(frame, s, v, i.w, lamps[cells[(cell >> 4u32) + j]]) }
+    }
+    let h = air(frame, -v, far, 1.0)
+    vec4((c * h.w + h.xyz) * a, a)
 }
 
 // ---------------------------------------------------------------- the ground
@@ -612,7 +638,7 @@ pub fn f_ground(i: Vary, @binding(0, 0) @uniform frame: Frame,
     let gz = floor((i.w.z - frame.grid.y) / frame.grid.z)
     if gx >= 0.0 && gz >= 0.0 && gx < frame.grid.w && gz < frame.grid.w {
         let cell = cells[(gz * frame.grid.w + gx).to_u32()]
-        for j in 0u32..cell & 15u32 { lamp += lamp_on(s, v, i.w, lamps[cells[(cell >> 4u32) + j]]) }
+        for j in 0u32..cell & 15u32 { lamp += lamp_on(frame, s, v, i.w, lamps[cells[(cell >> 4u32) + j]]) }
     }
     finish(frame, s, i.w, shade, lamp * (0.45 + 0.55 * shade), far, mirror, i.now, i.was)
 }
@@ -648,7 +674,7 @@ pub fn f_water(i: Vary, @binding(0, 0) @uniform frame: Frame, @binding(1, 1) nor
     let gz = floor((i.w.z - frame.grid.y) / frame.grid.z)
     if gx >= 0.0 && gz >= 0.0 && gx < frame.grid.w && gz < frame.grid.w {
         let cell = cells[(gz * frame.grid.w + gx).to_u32()]
-        for j in 0u32..cell & 15u32 { lamp += lamp_on(s, v, i.w, lamps[cells[(cell >> 4u32) + j]]) }
+        for j in 0u32..cell & 15u32 { lamp += lamp_on(frame, s, v, i.w, lamps[cells[(cell >> 4u32) + j]]) }
     }
     finish(frame, s, i.w, shade, lamp, far, back, i.now, i.was)
 }
@@ -687,7 +713,7 @@ pub fn f_leaf(i: Vary, @binding(0, 0) @uniform frame: Frame, @binding(1, 0) nois
     let gz = floor((i.w.z - frame.grid.y) / frame.grid.z)
     if gx >= 0.0 && gz >= 0.0 && gx < frame.grid.w && gz < frame.grid.w {
         let cell = cells[(gz * frame.grid.w + gx).to_u32()]
-        for j in 0u32..cell & 15u32 { lamp += lamp_on(s, v, i.w, lamps[cells[(cell >> 4u32) + j]]) }
+        for j in 0u32..cell & 15u32 { lamp += lamp_on(frame, s, v, i.w, lamps[cells[(cell >> 4u32) + j]]) }
     }
     finish(frame, s, i.w, shade, lamp, far, far, i.now, i.was)
 }
@@ -950,7 +976,7 @@ pub fn f_car(i: CarV, @builtin(front_facing) front: bool, @binding(0, 0) @unifor
     let gz = floor((i.w.z - frame.grid.y) / frame.grid.z)
     if gx >= 0.0 && gz >= 0.0 && gx < frame.grid.w && gz < frame.grid.w {
         let cell = cells[(gz * frame.grid.w + gx).to_u32()]
-        for j in 0u32..cell & 15u32 { lamp += lamp_on(s, v, i.w, lamps[cells[(cell >> 4u32) + j]]) }
+        for j in 0u32..cell & 15u32 { lamp += lamp_on(frame, s, v, i.w, lamps[cells[(cell >> 4u32) + j]]) }
     }
     if s.coat > 0.0 {
         let rc = reflect(-v, n)

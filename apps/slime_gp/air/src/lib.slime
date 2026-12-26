@@ -313,7 +313,7 @@ pub fn f_resolve(i: Flat, @binding(0, 0) @uniform frame: Frame,
             let zq = far_at(depth_map.load(q, 0), near)
             let dv = look(frame, uv) * zq - rel
             let d2 = dot(dv, dv)
-            o += max(dot(dv, n) - 0.012 * z * 0.12 - 0.01, 0.0) / (d2 + 0.03) * s01(2.0 - d2)
+            o += max(dot(dv, n) - 0.012 * z * 0.12 - 0.01, 0.0) / (d2 + 0.03) * sq(s01(1.0 - d2 * 1.1)) * 1.5
         }
         let ao = pow(s01(1.0 - o * 0.16), 1.3)
         c = c * (1.0 - hdr.w * (1.0 - ao)) * (0.75 + 0.25 * ao)
@@ -345,15 +345,19 @@ pub fn f_resolve(i: Flat, @binding(0, 0) @uniform frame: Frame,
                     let zm = far_at(depth_map.load(clamp(vec2i((um.x * size.x).trunc_i32(), (um.y * size.y).trunc_i32()), lo, hi), 0), near)
                     if pm.w > zm { b = m; hit = vec4(um, zm, 1.0) } else { a = m }
                 }
+                // Met for real, or did it pass behind something thin?
                 if hit.w < 0.5 { hit = vec4(uv, zs, 1.0) }
-                break
+                let pb = (frame.vp * vec4(start + r * b, 1.0)).w
+                if pb - hit.z < 0.06 + pb * 0.012 + (t - last) * 0.10 { break }
+                hit = vec4(0.0)
             }
             last = t
             t = t * 1.27 + 0.05
         }
         if hit.w > 0.5 {
-            let edge = s01((0.5 - abs(hit.x - 0.5)) * 9.0) * s01((0.5 - abs(hit.y - 0.5)) * 9.0) * ramp(0.42, 0.26, g.z)
-            let seen = min(src_a.sample_level(edge_samp, hit.xy, 0.0).xyz, vec3(30.0))
+            // Nothing is known of the backs of things, where mirrors look at us.
+            let edge = s01((0.5 - abs(hit.x - 0.5)) * 9.0) * s01((0.5 - abs(hit.y - 0.5)) * 9.0) * ramp(0.42, 0.26, g.z) * s01(dot(r, d) * 3.0 + 0.6)
+            let seen = min(src_a.sample_level(edge_samp, hit.xy, 0.0).xyz, vec3(mix(30.0, 6.0, frame.wet.z)))
             let guess = live_map.sample_level(edge_samp, r, g.z * 5.0).xyz
             c += (seen - guess) * (g.w * edge)
         }
@@ -442,7 +446,7 @@ pub fn f_taa(i: Flat, @binding(0, 0) @uniform frame: Frame, @binding(1, 7) src_a
     vec4(max(rgb(mix(kept, mid, k)), vec3(0.0)), 1.0)
 }
 
-/// Halve with a wide soft filter. par.x > 0 keeps only what is bright.
+/// Halve with a wide soft filter. par.x > 0 keeps only what is brighter.
 @gpu(fragment)
 pub fn f_down(i: Flat, @binding(0, 0) @uniform frame: Frame, @binding(1, 7) src_a: texture2d<f32>, @binding(2, 1) edge_samp: sampler) -> @location(0) vec4 {
     let e = frame.res.zw
@@ -453,7 +457,7 @@ pub fn f_down(i: Flat, @binding(0, 0) @uniform frame: Frame, @binding(1, 7) src_
         c += src_a.sample_level(edge_samp, i.uv + s * e * vec2(2.0, 0.0), 0.0).xyz * 0.03125
         c += src_a.sample_level(edge_samp, i.uv + s * e * vec2(0.0, 2.0), 0.0).xyz * 0.03125
     }
-    if frame.par.x > 0.0 { c = wild(min(c, vec3(0.985))); let l = max(c.x, max(c.y, c.z)); c = c * (sq(max(l - 0.7, 0.0)) / (l * l + 0.5)) }
+    if frame.par.x > 0.0 { c = wild(min(c, vec3(0.985))); let l = max(c.x, max(c.y, c.z)); c = c * (sq(max(l - frame.par.x, 0.0)) / (l * l + 0.5)) }
     vec4(c, 1.0)
 }
 @gpu(fragment)
@@ -482,56 +486,12 @@ fn develop(c0: vec3) -> vec3 {
     let o = vec3(dot(q, vec3(1.1968, -0.0980, -0.0990)), dot(q, vec3(-0.0529, 1.1519, -0.0989)), dot(q, vec3(-0.0529, -0.0980, 1.1510)))
     clamp(o, vec3(0.0), vec3(1.0))
 }
-/// Where a drop on the lens bends the view to, how it shades it, and how much
-/// of the drop is here.
-fn lens_drops(uv: vec2, t: f32, aspect: f32) -> vec4 {
-    let mut o = vec4(0.0, 0.0, 1.0, 0.0)
-    for j in 0u32..2u32 {
-        let f = j.to_f32()
-        let size = 6.0 + f * 8.0
-        let q = vec2(uv.x * aspect, uv.y) * size + vec2(f * 0.37, f * 0.61)
-        let id = floor(q)
-        let r = hash22(id + vec2(f * 17.3, 2.0))
-        let life = t * (0.22 + 0.22 * r.x) + r.y * 9.0
-        let age = fract(life)
-        let h = hash22(id * 1.31 + vec2(floor(life) * 3.7, f * 5.1))
-        if h.x > 0.80 {
-            // It hangs, then the wind takes it outwards.
-            let run = sq(s01(age * 1.6 - 0.6))
-            let away = (uv - vec2(0.5)) * (run * 0.45)
-            let p = fract(q) - vec2(0.30 + 0.40 * h.y, 0.30 + 0.40 * r.x) - away
-            // Never quite round, and out of focus: it sits on the glass.
-            let ang = atan2(p.y, p.x)
-            let odd = 1.0 + 0.10 * sin(ang * 2.0 + h.y * 6.0) + 0.06 * sin(ang * 3.0 + r.x * 9.0)
-            let rad = (0.06 + 0.13 * r.y * r.y) * s01(age * 26.0) * (1.0 - 0.8 * run) * odd
-            let d = vec2(p.x, p.y * (1.0 - 0.22 * h.y)).len() / max(rad, 0.001)
-            if d < 1.0 {
-                let bend = p * (-7.0 * (0.5 + 0.5 * d * d) / size) / vec2(aspect, 1.0)
-                o = vec4(bend.x, bend.y, 1.05 - 0.14 * pow(d, 3.0) + 0.10 * s01(-p.y / rad), ramp(1.0, 0.45, d) * 0.85)
-            }
-        }
-    }
-    o
-}
 /// The last pass: streaks of speed, glow, film and grain. wet.w: how strong
 /// the streaks are; zen.xyz and hor.xyz tint shadows and lights; par.y: fade.
 @gpu(fragment)
 pub fn f_final(i: Flat, @binding(0, 0) @uniform frame: Frame, @binding(1, 7) src_a: texture2d<f32>, @binding(1, 8) src_b: texture2d<f32>,
     @binding(1, 9) src_c: texture2d<f32>, @binding(2, 1) edge_samp: sampler) -> @location(0) vec4 {
     let e = frame.res.zw
-    // Rain on the front of the lens: every drop shows the world upside down.
-    let mut drop = vec4(0.0)
-    if frame.wet.z > 0.5 {
-        let k = lens_drops(i.uv, frame.cam.w, frame.res.x * e.y)
-        if k.w > 0.0 {
-            // Blurred, for the drop sits far in front of what the lens looks at.
-            let at = clamp(i.uv + k.xy, vec2(0.004), vec2(0.996))
-            let w = e * 2.5
-            let a = src_a.sample_level(edge_samp, at + vec2(w.x, w.y), 0.0).xyz + src_a.sample_level(edge_samp, at + vec2(-w.x, w.y), 0.0).xyz
-            let b = src_a.sample_level(edge_samp, at + vec2(w.x, -w.y), 0.0).xyz + src_a.sample_level(edge_samp, at - vec2(w.x, w.y), 0.0).xyz
-            drop = vec4((a + b) * (0.25 * k.z), k.w)
-        }
-    }
     let mut c = src_a.sample_level(edge_samp, i.uv, 0.0).xyz
     let mut near = vec3(0.0)
     for j in 0u32..4u32 {
@@ -546,8 +506,8 @@ pub fn f_final(i: Flat, @binding(0, 0) @uniform frame: Frame, @binding(1, 7) src
         let r = grain(i.clip.xy, frame.par.z) - 0.5
         let mut s = c
         let mut w = 1.0
-        for j in 0u32..10u32 {
-            let uv = i.uv + v * ((j.to_f32() + 0.5 + r) / 10.0 - 0.5)
+        for j in 0u32..14u32 {
+            let uv = i.uv + v * ((j.to_f32() + 0.5 + r) / 14.0 - 0.5)
             let o = src_c.sample_level(edge_samp, uv, 0.0).xy * frame.wet.w
             let k = s01((o * frame.res.xy).len() / long * 1.3 - 0.2)
             s += src_a.sample_level(edge_samp, uv, 0.0).xyz * k
@@ -555,7 +515,6 @@ pub fn f_final(i: Flat, @binding(0, 0) @uniform frame: Frame, @binding(1, 7) src
         }
         c = mix(sharp, s / w, s01(long * 0.4 - 0.6))
     } else { c = sharp }
-    c = mix(c, drop.xyz, drop.w)
     c = wild(min(max(c, vec3(0.0)), vec3(0.997)))
     c += src_b.sample_level(edge_samp, i.uv, 0.0).xyz * frame.sunc.w
     let q = (i.uv - vec2(0.5)) * vec2(1.0, 0.82)

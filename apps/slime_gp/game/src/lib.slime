@@ -304,6 +304,8 @@ fn go(mut g: Game, city: u32, rain: bool, mode: u32, screen: u32) {
 /// The city stands: put the cars in it.
 @no_alloc
 fn arrive(mut g: Game) {
+    // Nobody sees the clock go back while the screen is dark.
+    if g.t > 900.0 { g.t = 0.0 }
     let first = g.city > 4u32
     g.city = g.next_city
     g.rain = g.next_rain
@@ -519,8 +521,8 @@ fn drive_input(mut g: Game, i: [f32], dt: f32, edge: vec4, dpr: f32) -> Drive {
     let mut h = hands_off()
     let me = g.q.me
     let v = g.q.r[me].car.speed
-    let left = i[96] > 0.5 || i[100] > 0.5
-    let right = i[97] > 0.5 || i[101] > 0.5
+    let left = i[96] > 0.5 || i[100] > 0.5 || i[160] > 0.5 || i[164] > 0.5
+    let right = i[97] > 0.5 || i[101] > 0.5 || i[161] > 0.5 || i[165] > 0.5
     let mut want = (if right { 1.0 } else { 0.0 }) - (if left { 1.0 } else { 0.0 })
     // Sticks and thumbs turn as fast as they are moved, keys at a pace of their own.
     let mut rate = 0.0

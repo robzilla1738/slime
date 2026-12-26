@@ -125,9 +125,12 @@ pub fn ui_open(mut u: Ui, p: Pen, i: [f32], edge: vec4) {
     // Held directions repeat.
     let way = [i[98] > 0.5 || i[102] > 0.5 || i[36] > 0.5 || i[21] < -0.6, i[99] > 0.5 || i[103] > 0.5 || i[37] > 0.5 || i[21] > 0.6,
         i[96] > 0.5 || i[100] > 0.5 || i[38] > 0.5 || i[20] < -0.6, i[97] > 0.5 || i[101] > 0.5 || i[39] > 0.5 || i[20] > 0.6]
+    // A tap so quick that it began and ended between two frames counts too.
+    let tapped = [i[162] > 0.5 || i[166] > 0.5, i[163] > 0.5 || i[167] > 0.5, i[160] > 0.5 || i[164] > 0.5, i[161] > 0.5 || i[165] > 0.5]
     let mut now = [false; 4]
     for k in 0u32..4u32 {
-        if way[k] {
+        if tapped[k] { now[k] = true; u.held[k] = 0.38 }
+        else if way[k] {
             if !u.stick[k] { now[k] = true; u.held[k] = 0.38 }
             else { u.held[k] -= dt; if u.held[k] <= 0.0 { now[k] = true; u.held[k] = 0.085 } }
         }

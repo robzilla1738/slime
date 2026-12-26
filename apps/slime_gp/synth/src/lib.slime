@@ -464,7 +464,9 @@ fn music(mut s: Synth, mut out: [f32], n: u32) {
     let swell = 0.5 + 0.5 * si(s.clock * 0.03125)
     let g_pad = tune(420.0 + 1500.0 * swell, rate)
     for i in 0u32..n {
+        // Kept small: a long evening must not wear out its last digits.
         s.clock += dt
+        if s.clock >= 32.0 { s.clock -= 32.0 }
         s.left -= dt
         if s.left <= 0.0 {
             // The next sixteenth.
@@ -533,7 +535,7 @@ fn music(mut s: Synth, mut out: [f32], n: u32) {
         if s.arp >= 1.0 { s.arp -= 1.0 }
         let arp = run(mut s.arp_f, saw(s.arp, ad), 0.02 + 0.22 * s.arp_e * s.arp_e, 0.45).x * s.arp_e * 0.13
         s.lead_e *= 1.0 - dt * 1.9
-        let ld = s.lead_hz * dt * (1.0 + 0.004 * si(s.clock * 5.2))
+        let ld = s.lead_hz * dt * (1.0 + 0.004 * si(s.clock * 5.1875))
         s.lead += ld
         if s.lead >= 1.0 { s.lead -= 1.0 }
         let lead = run(mut s.lead_f, saw(s.lead, ld) + si(s.lead * 2.0) * 0.3, 0.09, 0.6).x * s.lead_e * 0.11
