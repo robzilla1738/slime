@@ -154,6 +154,12 @@ fn run_4_backends_i32_opts(
                 let rt = rt_tasks_dir();
                 cmd.arg("-std=c11").arg("-I").arg(&rt).arg(rt.join("slime_tasks.c")).arg("-lpthread");
             }
+            if ir.llvm_ir.contains("@slime_cap_clock_") {
+                if !link_rt_c {
+                    cmd.arg("-std=c11");
+                }
+                cmd.arg(rt_tasks_dir().join("../slime-rt-io/slime_cap_clock.c"));
+            }
             cmd.args(["-lm", "-o"]).arg(&bin);
             let b = cmd.output().expect("clang asan");
             assert!(b.status.success(), "{label} ASan build failed:\n{}", String::from_utf8_lossy(&b.stderr));

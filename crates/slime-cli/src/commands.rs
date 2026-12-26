@@ -795,6 +795,7 @@ pub fn cmd_run(
     record_mode_opt: Option<&str>,
     record_policy_opt: Option<&str>,
     record_out_opt: Option<&str>,
+    io_cfg: &crate::cap_providers::RunIoConfig,
     file: &str,
     func_opt: Option<&str>,
     raw_args: &[String],
@@ -881,13 +882,14 @@ pub fn cmd_run(
     let (backend_name, val_str, val_json, printed) = match backend {
         RunBackend::Vm => {
             let mut vm = Vm::new(&mir);
-            let mut host_caps = crate::cap_providers::HostCapabilities::real_os();
+            let mut host_caps = crate::cap_providers::HostCapabilities::from_config(io_cfg)?;
             let mut observed = crate::v05_cli::VmRecording::new(&mir, &sources, 0);
             observed.lockfile = lockfile.as_ref();
             observed.record_clock = record_clock;
             let hook = observed.trace.hook(legacy_trace_enabled);
             match vm.call_by_name_with_caps(&target_name, vals, &mut host_caps, hook) {
                 Ok(v) => {
+                    host_caps.flush_io_log(io_cfg)?;
                     let stdout = vm.take_stdout();
                     if legacy_trace_enabled {
                         if let Some(save_raw) = save_run {
@@ -989,9 +991,13 @@ pub fn cmd_run(
             if jit_verify {
                 jit_opts = jit_opts.with_verify(true);
             }
+            let mut host_caps = crate::cap_providers::HostCapabilities::from_config(io_cfg)?;
             let mut session = LiveSession::new(mir.clone(), jit_opts).map_err(|e| e.to_string())?;
-            match session.call_by_name(&target_name, vals) {
-                Ok(v) => ("jit", format_value(&v), value_to_json(&v), session.take_stdout()),
+            match session.call_by_name_with_caps(&target_name, vals, &mut host_caps) {
+                Ok(v) => {
+                    host_caps.flush_io_log(io_cfg)?;
+                    ("jit", format_value(&v), value_to_json(&v), session.take_stdout())
+                }
                 Err(e) => {
                     let stdout = session.take_stdout();
                     if !json && !stdout.is_empty() {
@@ -1034,6 +1040,7 @@ pub fn cmd_run(
             let _ = compile_native(&ir_owned, &bin, &opts, Some(&harness))
                 .map_err(|e| e.to_string())?;
             let mut proc = ProcessCommand::new(&bin);
+            io_cfg.apply_native_env(&mut proc);
             if split_result {
                 proc.arg(&res_file);
             }

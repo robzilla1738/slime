@@ -14,6 +14,8 @@ pub mod compute;
 mod conc;
 #[path = "task_failure.rs"]
 mod task_failure;
+#[path = "cap_emit.rs"]
+mod cap_emit;
 use crate::debug::DebugInfo;
 
 use crate::app_adapter::{emit_app_adapter, AppAdapterSpec};
@@ -538,6 +540,7 @@ pub fn emit_module_with_compute(
     if column_loops {
         let _ = writeln!(out, "declare <16 x i8> @llvm.aarch64.neon.addp.v16i8(<16 x i8>, <16 x i8>)");
     }
+    cap_emit::emit_declarations(&mut out, m, options.target);
     let _ = writeln!(out);
 
     // Emit allocator ONLY if actually used (pure compute kernels stay tiny with zero allocator!).
@@ -5351,7 +5354,12 @@ impl<'a> FnEmitter<'a> {
 
                 let _ = writeln!(self.out, "{}:", l_done);
             }
-            Statement::CapabilityCall { cap, method, .. } => {
+            Statement::CapabilityCall { cap, method, args, dst, .. } => {
+                if self.opts.target == Target::Native
+                    && self.emit_native_cap_call(cap, method, args, dst.as_ref())?
+                {
+                    return Ok(());
+                }
                 // Unresolved capability call traps cleanly with MissingCapability.
                 if self.opts.trap_mode == TrapMode::TrapSite {
                     let detail = format!("capability call `{cap}.{method}` failed");

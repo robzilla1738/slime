@@ -18,6 +18,16 @@ use std::sync::Arc;
 pub use grant::{resolve_os_rooted_path, validate_rooted_relative, FsGrant, NetGrant};
 pub use handle::{HandleId, HandleTable};
 
+/// Process-wide monotonic clock in nanoseconds (`monotonic_abs_ns`), shared across
+/// `slime-io::OsClock` and `slime-tasks::monotonic_now_ns` so deadlines compose cleanly.
+pub fn monotonic_now_ns() -> u64 {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
+    let epoch = MONO_EPOCH.get_or_init(Instant::now);
+    u64::try_from(epoch.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
 /// Portable FNV-1a 64-bit hash shared byte-for-byte with `runtime/slime-rt-io`.
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;

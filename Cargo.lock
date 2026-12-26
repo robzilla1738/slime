@@ -961,6 +961,9 @@ dependencies = [
 [[package]]
 name = "slime-tasks"
 version = "0.0.6"
+dependencies = [
+ "slime-io",
+]
 
 [[package]]
 name = "slime-vm"

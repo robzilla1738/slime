@@ -17,6 +17,37 @@ pub struct CompileArtifact {
 
 static NEXT_TEMP_DIR: AtomicU64 = AtomicU64::new(0);
 
+fn find_openssl_prefix() -> Option<String> {
+    for candidate in ["/opt/homebrew/opt/openssl@3", "/usr/local/opt/openssl@3", "/usr"] {
+        let hdr = Path::new(candidate).join("include/openssl/ssl.h");
+        if hdr.exists() {
+            return Some(candidate.to_owned());
+        }
+    }
+    None
+}
+
+fn ensure_net_ffi_staticlib() -> Result<PathBuf, CodegenError> {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../slime-net/ffi/Cargo.toml");
+    let lib = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../slime-net/ffi/target/release/libslime_net_ffi.a");
+    if lib.exists() {
+        return Ok(lib);
+    }
+    let out = Command::new("cargo")
+        .args(["build", "--locked", "--release", "--manifest-path"])
+        .arg(&manifest)
+        .output()
+        .map_err(|e| CodegenError::new(format!("failed to invoke cargo for slime-net-ffi: {e}")))?;
+    if !out.status.success() {
+        return Err(CodegenError::new(format!(
+            "slime-net-ffi build failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        )));
+    }
+    Ok(lib)
+}
+
 fn unique_temp_dir(prefix: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -188,6 +219,75 @@ pub fn compile_native_staged(
         || llvm_ir.contains("@slime_chan_")
         || llvm_ir.contains("@slime_lock_")
         || llvm_ir.contains("@slime_par_for_reduce(");
+    let uses_cap_clock = llvm_ir.contains("@slime_cap_clock_");
+    let uses_cap_fs = llvm_ir.contains("@slime_cap_fs_");
+    let uses_cap_net = llvm_ir.contains("@slime_cap_net_");
+    let uses_cap_db = llvm_ir.contains("@slime_cap_db_");
+    let uses_tls = llvm_ir.contains("@slime_tls_");
+    let uses_http_ffi = llvm_ir.contains("@slime_http_v1_") || llvm_ir.contains("@slime_ws_v1_");
+    let mut cap_c_srcs: Vec<PathBuf> = Vec::new();
+    let mut cap_cflags: Vec<String> = Vec::new();
+    let mut cap_link_args: Vec<String> = Vec::new();
+    let mut stage_c = |name: &str, content: &str| -> Result<PathBuf, CodegenError> {
+        let p = tmp.join(name);
+        fs::write(&p, content)
+            .map_err(|e| CodegenError::new(format!("failed to stage {name}: {e}")))?;
+        if name.ends_with(".c") {
+            cap_c_srcs.push(p.clone());
+        }
+        Ok(p)
+    };
+    if uses_cap_clock {
+        stage_c(
+            "slime_cap_clock.c",
+            include_str!("../../../runtime/slime-rt-io/slime_cap_clock.c"),
+        )?;
+    }
+    if uses_cap_fs {
+        stage_c("slime_io.h", include_str!("../../../runtime/slime-rt-io/slime_io.h"))?;
+        stage_c("slime_io.c", include_str!("../../../runtime/slime-rt-io/slime_io.c"))?;
+        stage_c("slime_io_v1.h", include_str!("../../../runtime/slime-rt-io/slime_io_v1.h"))?;
+        stage_c("slime_io_v1.c", include_str!("../../../runtime/slime-rt-io/slime_io_v1.c"))?;
+        stage_c("slime_cap_fs.c", include_str!("../../../runtime/slime-rt-io/slime_cap_fs.c"))?;
+        if !record_enabled {
+            cap_cflags.push("-DSLIME_IO_NO_RECORD".to_owned());
+        }
+    }
+    if uses_cap_net {
+        if !uses_cap_fs {
+            stage_c("slime_io.h", include_str!("../../../runtime/slime-rt-io/slime_io.h"))?;
+            stage_c("slime_io_v1.h", include_str!("../../../runtime/slime-rt-io/slime_io_v1.h"))?;
+            if !record_enabled {
+                cap_cflags.push("-DSLIME_IO_NO_RECORD".to_owned());
+            }
+        }
+        stage_c("slime_net_v1.c", include_str!("../../../runtime/slime-rt-io/slime_net_v1.c"))?;
+        stage_c("slime_cap_net.c", include_str!("../../../runtime/slime-rt-io/slime_cap_net.c"))?;
+    }
+    if uses_cap_db {
+        stage_c("slime_store.h", include_str!("../../../runtime/slime-rt-store/slime_store.h"))?;
+        stage_c("slime_store.c", include_str!("../../../runtime/slime-rt-store/slime_store.c"))?;
+        stage_c("slime_cap_db.c", include_str!("../../../runtime/slime-rt-store/slime_cap_db.c"))?;
+        if record_enabled {
+            cap_cflags.push("-DSLIME_STORE_RECORDING".to_owned());
+        }
+        cap_link_args.push("-lsqlite3".to_owned());
+    }
+    if uses_tls {
+        stage_c("slime_tls.h", include_str!("../../../runtime/slime-rt-tls/slime_tls.h"))?;
+        stage_c("slime_tls.c", include_str!("../../../runtime/slime-rt-tls/slime_tls.c"))?;
+        if let Some(prefix) = find_openssl_prefix() {
+            cap_cflags.push("-DSLIME_USE_OPENSSL".to_owned());
+            cap_cflags.push(format!("-I{prefix}/include"));
+            cap_link_args.push(format!("-L{prefix}/lib"));
+            cap_link_args.push("-lssl".to_owned());
+            cap_link_args.push("-lcrypto".to_owned());
+        }
+    }
+    if uses_http_ffi {
+        let lib_path = ensure_net_ffi_staticlib()?;
+        cap_link_args.push(lib_path.display().to_string());
+    }
     if record_enabled {
         fs::write(
             tmp.join("slime_record.h"),
@@ -256,27 +356,37 @@ pub fn compile_native_staged(
             cmd.arg(obj);
         }
     }
-    if has_shim || record_enabled || uses_tasks {
+    let has_cap_c = !cap_c_srcs.is_empty();
+    if has_shim || record_enabled || uses_tasks || has_cap_c {
         cmd.arg("-x").arg("c").arg("-I").arg(&tmp);
         if has_shim && uses_trap_site {
             cmd.arg(&rt_c_path);
         }
+        if record_enabled || uses_tasks || has_cap_c {
+            cmd.arg("-std=c11");
+        }
+        for flag in &cap_cflags {
+            cmd.arg(flag);
+        }
         if record_enabled {
-            cmd.arg("-std=c11").arg(&rec_c_path).arg(&ckpt_c_path);
+            cmd.arg(&rec_c_path).arg(&ckpt_c_path);
         }
         if uses_tasks {
-            if !record_enabled {
-                cmd.arg("-std=c11");
-            }
             cmd.arg(&tasks_c_path);
+        }
+        for src in &cap_c_srcs {
+            cmd.arg(src);
         }
         if has_shim {
             cmd.arg(&shim_path);
         }
     }
     cmd.arg("-o").arg(out_path).arg("-lm");
-    if uses_tasks {
+    if uses_tasks || uses_cap_db || uses_tls {
         cmd.arg("-pthread");
+    }
+    for arg in &cap_link_args {
+        cmd.arg(arg);
     }
     for lib in extra_link_libs {
         cmd.arg(format!("-l{lib}"));

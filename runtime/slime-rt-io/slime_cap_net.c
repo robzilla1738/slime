@@ -1,0 +1,126 @@
+/*
+ * Generic C11 grant-enforced TCP Net capability bridge matching `contracts/v007_ops.toml`.
+ * Ambient networking is DENIED by default unless `SLIME_GRANT_NET` is set to
+ * `"loopback"` or `"127.0.0.1:<port>"`.
+ * Zero Fs, Store, TLS, or Recorder dependencies.
+ */
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE 1
+#elif defined(__linux__)
+#define _GNU_SOURCE 1
+#else
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "slime_io_v1.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+static slime_net_v1_t *s_net = NULL;
+static int s_net_port_restricted = 0;
+static uint16_t s_net_allowed_port = 0;
+
+static slime_net_v1_t *cap_net(void) {
+    if (s_net) return s_net;
+    const char *grant = getenv("SLIME_GRANT_NET");
+    if (grant && strcmp(grant, "loopback") == 0) {
+        if (slime_net_v1_create_loopback(256u, &s_net) == SLIME_IO_OK) return s_net;
+    } else if (grant && strncmp(grant, "127.0.0.1:", 10) == 0) {
+        char *end = NULL;
+        long p = strtol(grant + 10, &end, 10);
+        if (end && *end == '\0' && p >= 0 && p <= 65535) {
+            s_net_port_restricted = 1;
+            s_net_allowed_port = (uint16_t)p;
+            if (slime_net_v1_create_loopback(256u, &s_net) == SLIME_IO_OK) return s_net;
+        }
+    }
+    (void)slime_net_v1_create_denied(&s_net);
+    return s_net;
+}
+
+static slime_sockaddr_t unpack_addr(uint32_t ip_be, uint32_t port) {
+    slime_sockaddr_t a;
+    a.ip[0] = (uint8_t)((ip_be >> 24) & 0xffu);
+    a.ip[1] = (uint8_t)((ip_be >> 16) & 0xffu);
+    a.ip[2] = (uint8_t)((ip_be >> 8) & 0xffu);
+    a.ip[3] = (uint8_t)(ip_be & 0xffu);
+    a.port = (uint16_t)(port & 0xffffu);
+    return a;
+}
+
+static void pack_addr(slime_sockaddr_t a, uint32_t out[2]) {
+    if (!out) return;
+    out[0] = ((uint32_t)a.ip[0] << 24) | ((uint32_t)a.ip[1] << 16)
+           | ((uint32_t)a.ip[2] << 8) | (uint32_t)a.ip[3];
+    out[1] = (uint32_t)a.port;
+}
+
+static int addr_allowed(uint32_t port) {
+    if (port > 65535u) return 0;
+    (void)cap_net();
+    if (s_net_port_restricted && (uint16_t)port != s_net_allowed_port) return 0;
+    return 1;
+}
+
+uint32_t slime_cap_net_tcp_listen(uint32_t ip_be, uint32_t port, uint64_t *out_h) {
+    if (!addr_allowed(port)) return (uint32_t)SLIME_IO_ERR_PERMISSION_DENIED;
+    slime_sockaddr_t bound;
+    memset(&bound, 0, sizeof(bound));
+    return (uint32_t)slime_net_v1_tcp_listen(cap_net(), unpack_addr(ip_be, port), out_h, &bound);
+}
+
+uint32_t slime_cap_net_tcp_connect(uint32_t ip_be, uint32_t port, uint64_t dl, uint64_t *out_h) {
+    if (!addr_allowed(port)) return (uint32_t)SLIME_IO_ERR_PERMISSION_DENIED;
+    return (uint32_t)slime_net_v1_tcp_connect(cap_net(), unpack_addr(ip_be, port), dl, out_h);
+}
+
+uint32_t slime_cap_net_tcplistener_local_addr(uint64_t h, uint32_t out_addr[2]) {
+    slime_sockaddr_t addr;
+    memset(&addr, 0, sizeof(addr));
+    slime_io_err_t rc = slime_net_v1_tcp_local_addr(cap_net(), h, &addr);
+    if (rc == SLIME_IO_OK) pack_addr(addr, out_addr);
+    return (uint32_t)rc;
+}
+
+uint32_t slime_cap_net_tcplistener_accept(
+    uint64_t h, uint64_t dl, uint64_t *out_stream, uint32_t out_addr[2]) {
+    slime_sockaddr_t peer;
+    memset(&peer, 0, sizeof(peer));
+    slime_io_err_t rc = slime_net_v1_tcp_accept(cap_net(), h, dl, out_stream, &peer);
+    if (rc == SLIME_IO_OK) pack_addr(peer, out_addr);
+    return (uint32_t)rc;
+}
+
+uint32_t slime_cap_net_tcplistener_close(uint64_t h) {
+    return (uint32_t)slime_net_v1_listener_close(cap_net(), h);
+}
+
+uint32_t slime_cap_net_tcpstream_read(
+    uint64_t h, uint8_t *buf, uint64_t cap, uint64_t dl, uint64_t *out_n) {
+    size_t n = 0;
+    slime_io_err_t rc = slime_net_v1_tcp_read(cap_net(), h, buf, (size_t)cap, dl, &n);
+    if (out_n) *out_n = (uint64_t)n;
+    return (uint32_t)rc;
+}
+
+uint32_t slime_cap_net_tcpstream_write(
+    uint64_t h, const uint8_t *buf, uint64_t len, uint64_t dl, uint64_t *out_n) {
+    size_t n = 0;
+    slime_io_err_t rc = slime_net_v1_tcp_write(cap_net(), h, buf, (size_t)len, dl, &n);
+    if (out_n) *out_n = (uint64_t)n;
+    return (uint32_t)rc;
+}
+
+uint32_t slime_cap_net_tcpstream_poll_ready(
+    uint64_t h, uint32_t interest, uint64_t dl, uint32_t *out_events) {
+    return (uint32_t)slime_net_v1_tcp_poll_ready(cap_net(), h, interest, dl, out_events);
+}
+
+uint32_t slime_cap_net_tcpstream_shutdown_write(uint64_t h) {
+    return (uint32_t)slime_net_v1_tcp_shutdown_write(cap_net(), h);
+}
+
+uint32_t slime_cap_net_tcpstream_close(uint64_t h) {
+    return (uint32_t)slime_net_v1_tcp_close(cap_net(), h);
+}

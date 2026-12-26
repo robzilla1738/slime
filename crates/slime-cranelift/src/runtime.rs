@@ -2533,10 +2533,12 @@ extern "C" fn rt_capability_call(
 
     with_host_mut(ctx, |host| {
         let mut vals = Vec::with_capacity(arg_count as usize);
+        let mut slice_ptrs: Vec<Option<(*mut u8, usize, usize)>> = Vec::with_capacity(arg_count as usize);
         for (&tid, &raw) in arg_type_ids.iter().zip(arg_raws.iter()) {
             let Some(ty) = host.type_pool.get(tid as usize).cloned() else {
                 return err_code(TrapCode::Panic);
             };
+            let mut sptr = None;
             let v = match ty {
                 Type::Unit => Value::Unit,
                 Type::Bool => Value::Bool(raw != 0),
@@ -2547,6 +2549,42 @@ extern "C" fn rt_capability_call(
                 Type::F32 => Value::F32(f32::from_bits(raw as u32)),
                 Type::F64 => Value::F64(f64::from_bits(raw)),
                 Type::Func(_) => Value::Func(slime_mir::FuncId(raw as u32)),
+                Type::Slice { ref elem, .. } => {
+                    let stride = array_elem_stride(&host.module, elem).unwrap_or(1) as usize;
+                    if let Err(st) = host.shadow_check_read(raw as *const u8, 16) {
+                        return st;
+                    }
+                    let hdr = read_arg_bytes(raw as *const u8, 16, |b| {
+                        let ptr = u64::from_ne_bytes(b[0..8].try_into().unwrap_or([0; 8])) as usize;
+                        let len = u64::from_ne_bytes(b[8..16].try_into().unwrap_or([0; 8])) as usize;
+                        (ptr, len)
+                    });
+                    let Some((data_ptr, len)) = hdr else {
+                        return err_code(TrapCode::Panic);
+                    };
+                    let byte_len = len.saturating_mul(stride);
+                    if byte_len > 0 {
+                        if let Err(st) = host.shadow_check_read(data_ptr as *const u8, byte_len) {
+                            return st;
+                        }
+                    }
+                    let Some(raw_bytes) = read_arg_bytes(data_ptr as *const u8, byte_len, |b| b.to_vec()) else {
+                        return err_code(TrapCode::Panic);
+                    };
+                    sptr = Some((data_ptr as *mut u8, len, stride));
+                    let elems = (0..len)
+                        .map(|i| {
+                            let off = i * stride;
+                            let v = if stride >= 4 {
+                                u32::from_ne_bytes(raw_bytes[off..off + 4].try_into().unwrap_or([0; 4]))
+                            } else {
+                                u32::from(raw_bytes[off])
+                            };
+                            Value::U32(v)
+                        })
+                        .collect();
+                    Value::Array(elems)
+                }
                 Type::Columns(_) => {
                     let Some(cols) = host.fetch_columns(raw) else {
                         return err_code(TrapCode::StaleHandle);
@@ -2576,13 +2614,33 @@ extern "C" fn rt_capability_call(
                     }
                 }
             };
+            slice_ptrs.push(sptr);
             vals.push(v);
         }
 
+        let read_wb = if (cap == "Fs" && method == "file_read")
+            || (cap == "Net" && method == "tcpstream_read")
+        {
+            slice_ptrs.get(1).copied().flatten()
+        } else {
+            None
+        };
+        let (call_method, call_vals): (&str, Vec<Value>) = if let Some((_, cap_len, _)) = read_wb {
+            let mut cv = vec![vals[0].clone(), Value::U64(cap_len as u64)];
+            if cap == "Net" {
+                if let Some(dl) = vals.get(2) {
+                    cv.push(dl.clone());
+                }
+            }
+            (if cap == "Fs" { "file_read_into" } else { "tcpstream_read_into" }, cv)
+        } else {
+            (method.as_str(), vals)
+        };
+
         let call_res = host
             .caps_slot
-            .call_provider(|caps| caps.call(&cap, &method, &vals));
-        let val = match call_res {
+            .call_provider(|caps| caps.call(&cap, call_method, &call_vals));
+        let mut val = match call_res {
             Some(Ok(v)) => v,
             Some(Err(code)) => {
                 host.record_rt_trap_ops(
@@ -2604,6 +2662,40 @@ extern "C" fn rt_capability_call(
             }
         };
 
+        if let Some((buf_ptr, cap_len, stride)) = read_wb {
+            if let Value::Enum { id, variant: 0, ref payload } = val {
+                let bytes: Vec<u8> = match payload.first() {
+                    Some(Value::Array(items)) => items
+                        .iter()
+                        .filter_map(|v| match v {
+                            Value::U32(b) => Some(*b as u8),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let n = bytes.len().min(cap_len);
+                let byte_n = n.saturating_mul(stride);
+                if byte_n > 0 {
+                    if let Err(st) = host.shadow_check_write(buf_ptr, byte_n) {
+                        return st;
+                    }
+                    if with_bytes_mut(buf_ptr, byte_n, |dst| {
+                        if stride >= 4 {
+                            for (i, &b) in bytes[..n].iter().enumerate() {
+                                dst[i * stride..i * stride + 4].copy_from_slice(&u32::from(b).to_ne_bytes());
+                            }
+                        } else {
+                            dst[..n].copy_from_slice(&bytes[..n]);
+                        }
+                    }).is_none() {
+                        return err_code(TrapCode::Panic);
+                    }
+                }
+                val = Value::Enum { id, variant: 0, payload: vec![Value::U64(n as u64)] };
+            }
+        }
+
         if ret_type_idx != u32::MAX {
             if let Err(st) = host.shadow_check_write(out_ptr, out_len as usize) {
                 return st;
@@ -2611,6 +2703,7 @@ extern "C" fn rt_capability_call(
             let Some(ret_ty) = host.type_pool.get(ret_type_idx as usize).cloned() else {
                 return err_code(TrapCode::Panic);
             };
+            slime_vm::normalize_cap_value(&host.module, &ret_ty, &mut val);
             let module = Arc::clone(&host.module);
             let mut new_tables = Vec::new();
             let mut new_cols = Vec::new();

@@ -11,7 +11,7 @@ pub mod trace;
 pub mod value;
 pub mod vm;
 
-pub use caps::{CapabilityProvider, NullCapabilities, ScriptedCapabilities};
+pub use caps::{normalize_cap_value, CapabilityProvider, NullCapabilities, ScriptedCapabilities};
 pub use snapshot::{restore_world, snapshot_world, WorldSnapshot};
 pub use trace::{BranchEdgeEvent, VecWriteTracer, WriteEvent, WriteTraceHook};
 pub use value::{ColumnData, ColumnsInstance, HandleValue, RefStep, RefTarget, SlotEntry, TableInstance, Value};

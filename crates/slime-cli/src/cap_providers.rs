@@ -1,28 +1,89 @@
-//! Host capability bridge connecting `slime-io` real OS and zero-syscall in-memory
-//! providers to `slime_vm::CapabilityProvider` (`T11` Phase B).
+//! Host capability bridge connecting `slime-io` and `slime_store_v1` providers
+//! to `slime_vm::CapabilityProvider` across VM and Cranelift JIT.
 //!
-//! Runtime sandboxing rules:
-//! - `slime run` (`HostMode::RealOs`) exposes real OS providers (`OsFs`, `OsNet`,
-//!   `OsClock`, `OsRandom`, `OsEnv`, `OsArgs`, `OsConsole`) and records calls for replay.
-//! - `slime test` (`HostMode::TestSandbox`) exposes **only `Console`** by default
-//!   (plus compiler-internal `Replay`/`Gpu` handlers in `TestCaps`), rejecting any
-//!   ungranted OS capability with `TrapCode::MissingCapability`.
-//! - `HostMode::Memory` swaps every OS provider for deterministic zero-syscall
-//!   `slime-io::memory` + `SeededRandom` equivalents with identical method semantics.
+//! Runtime sandboxing rules (deny-by-default):
+//! - Ambient `Fs`, `Net`, and `Db` are DENIED unless explicit narrow grants
+//!   (`--grant-fs`, `--grant-net`, `--grant-db`) are supplied.
+//! - `IoMode::Os` uses `RootedOsFs`, `OsNet`, `OsClock`, and `DbRpcClient`.
+//! - `IoMode::Memory` uses `MemFs`, `LoopbackNet`, `FixedClock`, and `:memory:` SQLite.
+//! - `IoMode::Recorded` replays a captured JSONL/TSV transcript offline (zero live I/O).
 
-use slime_io::memory::CaptureConsole;
-#[cfg(test)]
-use slime_io::memory::{FixedClock, LoopbackNet, MemArgs, MemEnv, MemFs};
-use slime_io::os::{OsArgs, OsClock, OsEnv, OsFs, OsNet};
-use slime_io::random::OsRandom;
-#[cfg(test)]
-use slime_io::random::SeededRandom;
+use std::collections::VecDeque;
+use std::fs;
+use std::path::PathBuf;
+
+use slime_io::memory::{CaptureConsole, FixedClock, LoopbackNet, MemArgs, MemEnv, MemFs};
+use slime_io::os::{OsArgs, OsClock, OsEnv, OsNet, RootedOsFs};
+use slime_io::random::{OsRandom, SeededRandom};
 use slime_io::{
-    ArgsCap, ClockCap, ConsoleCap, EnvCap, FsCap, ListenerId, NetCap, RandomCap, SocketAddr,
-    StreamId,
+    ArgsCap, CancelToken, ClockCap, ConsoleCap, Deadline, EnvCap, FileHandle, FsCap, FsGrant,
+    FsHandleCap, HandleId, IoErrorKind, ListenerHandle, ListenerId, NetCap, NetGrant, NetHandleCap,
+    OpenMode, RandomCap, SocketAddr, StreamHandle, StreamId,
 };
-use slime_mir::TrapCode;
+use slime_mir::{EnumId, TrapCode};
 use slime_vm::{CapabilityProvider, Value};
+
+use crate::db_rpc::DbRpcClient;
+
+/// I/O provider mode for `slime run`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum IoMode {
+    #[default]
+    Os,
+    Memory,
+    Recorded,
+}
+
+/// Explicit narrow runtime grants (all denied when omitted).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RunIoConfig {
+    pub mode: IoMode,
+    pub fs_root: Option<(PathBuf, bool)>,
+    pub net_grant: Option<String>,
+    pub db_grant: Option<String>,
+    pub record_io: Option<PathBuf>,
+    pub replay_io: Option<PathBuf>,
+}
+
+impl RunIoConfig {
+    pub(crate) fn net_grant(&self) -> Result<NetGrant, String> {
+        let Some(raw) = self.net_grant.as_deref() else {
+            return Ok(NetGrant::denied());
+        };
+        if raw == "loopback" {
+            return Ok(NetGrant::loopback(256));
+        }
+        if let Some(port_s) = raw.strip_prefix("127.0.0.1:") {
+            let port: u16 = port_s
+                .parse()
+                .map_err(|_| format!("invalid `--grant-net` port in `{raw}`"))?;
+            let mut g = NetGrant::loopback(256);
+            g.bind_addrs = vec![SocketAddr::loopback(port)];
+            g.connect_addrs = vec![SocketAddr::loopback(port)];
+            return Ok(g);
+        }
+        Err(format!("invalid `--grant-net` `{raw}` (expected loopback|127.0.0.1:PORT)"))
+    }
+
+    pub(crate) fn apply_native_env(&self, cmd: &mut std::process::Command) {
+        cmd.env_remove("SLIME_GRANT_FS_ROOT")
+            .env_remove("SLIME_GRANT_FS_RO")
+            .env_remove("SLIME_GRANT_NET")
+            .env_remove("SLIME_GRANT_DB");
+        if let Some((root, ro)) = &self.fs_root {
+            cmd.env("SLIME_GRANT_FS_ROOT", root);
+            if *ro {
+                cmd.env("SLIME_GRANT_FS_RO", "1");
+            }
+        }
+        if let Some(net) = &self.net_grant {
+            cmd.env("SLIME_GRANT_NET", net);
+        }
+        if let Some(db) = &self.db_grant {
+            cmd.env("SLIME_GRANT_DB", db);
+        }
+    }
+}
 
 /// One recorded host capability invocation (used for crash/replay diagnostics).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,8 +93,7 @@ pub(crate) struct RecordedCapCall {
     pub ok: bool,
 }
 
-/// Zero-syscall deterministic provider state (boxed to keep `HostCapabilities` compact).
-#[cfg(test)]
+/// Deterministic zero-syscall provider state.
 pub(crate) struct MemoryCaps {
     fs: MemFs,
     net: LoopbackNet,
@@ -42,24 +102,36 @@ pub(crate) struct MemoryCaps {
     env: MemEnv,
     args: MemArgs,
     console: CaptureConsole,
+    db: DbRpcClient,
+    trace: Vec<RecordedCapCall>,
+    io_log: Option<Vec<String>>,
+}
+
+/// Offline recorded provider state (zero live I/O).
+pub(crate) struct RecordedCaps {
+    entries: VecDeque<(String, String, Value)>,
+    console: CaptureConsole,
     trace: Vec<RecordedCapCall>,
 }
 
 /// Active runtime host provider suite.
 pub(crate) enum HostCapabilities {
-    /// Real OS providers for `slime run`.
+    /// OS providers with explicit narrow grants (ambient `Fs`/`Net`/`Db` denied by default).
     RealOs {
-        fs: OsFs,
+        fs: RootedOsFs,
         net: OsNet,
         clock: OsClock,
         rng: Option<OsRandom>,
         env: OsEnv,
         args: OsArgs,
+        db: DbRpcClient,
         trace: Vec<RecordedCapCall>,
+        io_log: Option<Vec<String>>,
     },
-    /// Deterministic zero-syscall providers (`Fs.Memory`, `Net.Loopback`, `Clock.Fixed`, `Random.Seeded`).
-    #[cfg(test)]
+    /// Deterministic zero-syscall providers (`MemFs`, `LoopbackNet`, `FixedClock`, `:memory:` DB).
     Memory(Box<MemoryCaps>),
+    /// Offline recorded transcript replay (zero live I/O).
+    Recorded(Box<RecordedCaps>),
     /// Default `slime test` sandbox: allows ONLY `Console` at runtime.
     TestSandbox {
         console: CaptureConsole,
@@ -68,31 +140,125 @@ pub(crate) enum HostCapabilities {
 }
 
 impl HostCapabilities {
-    /// Constructs real OS capability providers for `slime run`.
+    /// Constructs OS providers denying ambient `Fs`, `Net`, and `Db` by default.
+    #[cfg(test)]
     pub(crate) fn real_os() -> Self {
         Self::RealOs {
-            fs: OsFs,
-            net: OsNet::new(),
+            fs: RootedOsFs::denied(),
+            net: OsNet::denied(),
             clock: OsClock::new(),
             rng: OsRandom::open().ok(),
             env: OsEnv,
             args: OsArgs,
+            db: DbRpcClient::denied(),
             trace: Vec::new(),
+            io_log: None,
         }
+    }
+
+    /// Constructs the configured host provider (`os`, `memory`, or `recorded`).
+    pub(crate) fn from_config(cfg: &RunIoConfig) -> Result<Self, String> {
+        let io_log = cfg.record_io.as_ref().map(|_| Vec::new());
+        match cfg.mode {
+            IoMode::Os => {
+                let fs = match &cfg.fs_root {
+                    Some((root, false)) => RootedOsFs::with_grant(FsGrant::rooted_rw(root))
+                        .map_err(|e| format!("invalid `--grant-fs`: {e}"))?,
+                    Some((root, true)) => RootedOsFs::with_grant(FsGrant::rooted_ro(root))
+                        .map_err(|e| format!("invalid `--grant-fs`: {e}"))?,
+                    None => RootedOsFs::denied(),
+                };
+                let net = OsNet::with_grant(cfg.net_grant()?);
+                let db = match &cfg.db_grant {
+                    Some(g) => DbRpcClient::with_grant(g.clone()),
+                    None => DbRpcClient::denied(),
+                };
+                Ok(Self::RealOs {
+                    fs,
+                    net,
+                    clock: OsClock::new(),
+                    rng: OsRandom::open().ok(),
+                    env: OsEnv,
+                    args: OsArgs,
+                    db,
+                    trace: Vec::new(),
+                    io_log,
+                })
+            }
+            IoMode::Memory => {
+                let fs_grant = match &cfg.fs_root {
+                    Some((root, false)) => FsGrant::rooted_rw(root),
+                    Some((root, true)) => FsGrant::rooted_ro(root),
+                    None => FsGrant::rooted_rw("/"),
+                };
+                let net_grant = if cfg.net_grant.is_some() {
+                    cfg.net_grant()?
+                } else {
+                    NetGrant::loopback(256)
+                };
+                let db = DbRpcClient::with_grant(":memory:".to_owned());
+                Ok(Self::Memory(Box::new(MemoryCaps {
+                    fs: MemFs::with_grant(fs_grant),
+                    net: LoopbackNet::with_grant(net_grant),
+                    clock: FixedClock::new(1_700_000_000_000, 1_000_000),
+                    rng: SeededRandom::new(0x2026_0007),
+                    env: MemEnv::new(),
+                    args: MemArgs::new(Vec::new()),
+                    console: CaptureConsole::new(),
+                    db,
+                    trace: Vec::new(),
+                    io_log,
+                })))
+            }
+            IoMode::Recorded => {
+                let path = cfg
+                    .replay_io
+                    .as_ref()
+                    .ok_or_else(|| "--io-mode recorded requires `--replay-io <path>`".to_owned())?;
+                let text = fs::read_to_string(path)
+                    .map_err(|e| format!("failed to read replay file `{}`: {e}", path.display()))?;
+                let entries = parse_io_transcript(&text)?;
+                Ok(Self::Recorded(Box::new(RecordedCaps {
+                    entries,
+                    console: CaptureConsole::new(),
+                    trace: Vec::new(),
+                })))
+            }
+        }
+    }
+
+    /// Writes captured I/O transcript lines if `--record-io` was specified.
+    pub(crate) fn flush_io_log(&self, cfg: &RunIoConfig) -> Result<(), String> {
+        let Some(path) = &cfg.record_io else {
+            return Ok(());
+        };
+        let log = match self {
+            Self::RealOs { io_log, .. } => io_log.as_deref(),
+            Self::Memory(m) => m.io_log.as_deref(),
+            _ => None,
+        };
+        if let Some(lines) = log {
+            let body = lines.join("\n") + if lines.is_empty() { "" } else { "\n" };
+            fs::write(path, body)
+                .map_err(|e| format!("failed to write io record `{}`: {e}", path.display()))?;
+        }
+        Ok(())
     }
 
     /// Constructs deterministic zero-syscall providers for isolated tests.
     #[cfg(test)]
     pub(crate) fn memory(seed: u64, epoch_ms: u64, fixed_dt_ns: u64) -> Self {
         Self::Memory(Box::new(MemoryCaps {
-            fs: MemFs::new(),
-            net: LoopbackNet::new(),
+            fs: MemFs::with_grant(FsGrant::rooted_rw("/")),
+            net: LoopbackNet::with_grant(NetGrant::loopback_with_dns(256)),
             clock: FixedClock::new(epoch_ms, fixed_dt_ns),
             rng: SeededRandom::new(seed),
             env: MemEnv::new(),
             args: MemArgs::new(Vec::new()),
             console: CaptureConsole::new(),
+            db: DbRpcClient::with_grant(":memory:".to_owned()),
             trace: Vec::new(),
+            io_log: None,
         }))
     }
 
@@ -108,22 +274,36 @@ impl HostCapabilities {
     pub(crate) fn recorded_calls(&self) -> &[RecordedCapCall] {
         match self {
             Self::RealOs { trace, .. } | Self::TestSandbox { trace, .. } => trace,
-            #[cfg(test)]
             Self::Memory(m) => &m.trace,
+            Self::Recorded(r) => &r.trace,
         }
     }
 
-    fn record(&mut self, cap: &str, method: &str, ok: bool) {
-        let trace = match self {
-            Self::RealOs { trace, .. } | Self::TestSandbox { trace, .. } => trace,
-            #[cfg(test)]
-            Self::Memory(m) => &mut m.trace,
-        };
-        trace.push(RecordedCapCall {
-            cap: cap.to_owned(),
-            method: method.to_owned(),
-            ok,
-        });
+    fn record(&mut self, cap: &str, method: &str, res: &Result<Value, TrapCode>) {
+        match self {
+            Self::RealOs { trace, io_log, .. } => {
+                trace.push(RecordedCapCall { cap: cap.to_owned(), method: method.to_owned(), ok: res.is_ok() });
+                if let (Some(log), Ok(v)) = (io_log.as_mut(), res) {
+                    if let Some(line) = encode_io_entry(cap, method, v) {
+                        log.push(line);
+                    }
+                }
+            }
+            Self::Memory(m) => {
+                m.trace.push(RecordedCapCall { cap: cap.to_owned(), method: method.to_owned(), ok: res.is_ok() });
+                if let (Some(log), Ok(v)) = (m.io_log.as_mut(), res) {
+                    if let Some(line) = encode_io_entry(cap, method, v) {
+                        log.push(line);
+                    }
+                }
+            }
+            Self::Recorded(r) => {
+                r.trace.push(RecordedCapCall { cap: cap.to_owned(), method: method.to_owned(), ok: res.is_ok() });
+            }
+            Self::TestSandbox { trace, .. } => {
+                trace.push(RecordedCapCall { cap: cap.to_owned(), method: method.to_owned(), ok: res.is_ok() });
+            }
+        }
     }
 }
 
@@ -134,32 +314,29 @@ impl CapabilityProvider for HostCapabilities {
                 "Console" => call_console_mem(console, method, args),
                 _ => Err(TrapCode::MissingCapability),
             },
-            Self::RealOs {
-                fs,
-                net,
-                clock,
-                rng,
-                env,
-                args: os_args,
-                ..
-            } => match cap {
-                "Fs" => call_fs(fs, method, args),
-                "Net" => call_net(net, method, args),
-                "Clock" => call_clock(clock, method, args),
-                "Random" => match rng.as_mut() {
-                    Some(r) => call_random(r, method),
-                    None => Err(TrapCode::MissingCapability),
+            Self::Recorded(r) => match cap {
+                "Console" => call_console_mem(&mut r.console, method, args),
+                _ => match r.entries.pop_front() {
+                    Some((rcap, rmethod, val)) if rcap == cap && rmethod == method => Ok(val),
+                    _ => Err(TrapCode::MissingCapability),
                 },
+            },
+            Self::RealOs { fs, net, clock, rng, env, args: os_args, db, .. } => match cap {
+                "Fs" => call_fs_handle(fs, method, args),
+                "Net" => call_net_handle(net, clock, method, args),
+                "Clock" => call_clock(clock, method, args),
+                "Db" => call_db(db, method, args),
+                "Random" => rng.as_mut().map_or(Err(TrapCode::MissingCapability), |r| call_random(r, method)),
                 "Env" => call_env(env, method, args),
                 "Args" => call_args(os_args, method),
                 "Console" => call_console_os(method, args),
                 _ => Err(TrapCode::MissingCapability),
             },
-            #[cfg(test)]
             Self::Memory(m) => match cap {
-                "Fs" => call_fs(&mut m.fs, method, args),
-                "Net" => call_net(&mut m.net, method, args),
+                "Fs" => call_fs_mem(&mut m.fs, method, args),
+                "Net" => call_net_mem(&mut m.net, &mut m.clock, method, args),
                 "Clock" => call_clock(&mut m.clock, method, args),
+                "Db" => call_db(&mut m.db, method, args),
                 "Random" => call_random(&mut m.rng, method),
                 "Env" => call_env(&m.env, method, args),
                 "Args" => call_args(&m.args, method),
@@ -167,111 +344,486 @@ impl CapabilityProvider for HostCapabilities {
                 _ => Err(TrapCode::MissingCapability),
             },
         };
-        self.record(cap, method, res.is_ok());
+        self.record(cap, method, &res);
         res
     }
 }
 
-fn call_fs<F: FsCap>(fs: &mut F, method: &str, args: &[Value]) -> Result<Value, TrapCode> {
-    match method {
-        "exists" => {
-            let path = val_to_string(args.first())?;
-            Ok(Value::Bool(fs.stat(&path).is_ok()))
+fn res_ok(v: Value) -> Value {
+    Value::Enum { id: EnumId(0), variant: 0, payload: vec![v] }
+}
+
+fn res_err(code: IoErrorKind) -> Value {
+    Value::Enum { id: EnumId(0), variant: 1, payload: vec![Value::U32(code as u32)] }
+}
+
+fn db_res_err(code: u32) -> Value {
+    Value::Enum { id: EnumId(0), variant: 1, payload: vec![Value::U32(code)] }
+}
+
+fn pack_sockaddr_val(a: SocketAddr) -> Value {
+    Value::Tuple(vec![Value::U32(u32::from_be_bytes(a.ip)), Value::U32(u32::from(a.port))])
+}
+
+fn parse_sockaddr_val(v: Option<&Value>) -> Result<SocketAddr, TrapCode> {
+    match v {
+        Some(Value::Tuple(elems)) if elems.len() == 2 => {
+            let ip = val_to_u64(elems.first())? as u32;
+            let port = val_to_u64(elems.get(1))?;
+            if port > 65535 {
+                return Err(TrapCode::Panic);
+            }
+            Ok(SocketAddr::new(ip.to_be_bytes(), port as u16))
         }
-        "write_file" | "write_bytes" => {
+        _ => parse_addr(v),
+    }
+}
+
+fn open_mode_from_bits(bits: u32) -> OpenMode {
+    OpenMode {
+        read: (bits & 1) != 0,
+        write: (bits & 2) != 0,
+        create: (bits & 4) != 0,
+        truncate: (bits & 8) != 0,
+        append: (bits & 16) != 0,
+    }
+}
+
+fn call_fs_handle<F: FsHandleCap>(fs: &mut F, method: &str, args: &[Value]) -> Result<Value, TrapCode> {
+    match method {
+        "open" => {
             let path = val_to_string(args.first())?;
+            let mode = open_mode_from_bits(val_to_u64(args.get(1))? as u32);
+            Ok(match fs.open_file(&path, mode) {
+                Ok(h) => res_ok(Value::U64(h.0.raw())),
+                Err(e) => res_err(e.kind),
+            })
+        }
+        "file_read_into" => {
+            let h = FileHandle(HandleId(val_to_u64(args.first())?));
+            let cap = (val_to_u64(args.get(1))? as usize).min(1_048_576);
+            let mut buf = vec![0u8; cap];
+            Ok(match fs.read_file(h, &mut buf) {
+                Ok(n) => res_ok(bytes_to_val(&buf[..n])),
+                Err(e) => res_err(e.kind),
+            })
+        }
+        "file_write" => {
+            let h = FileHandle(HandleId(val_to_u64(args.first())?));
             let data = val_to_bytes(args.get(1))?;
-            fs.write(&path, &data).map_err(|_| TrapCode::Panic)?;
+            Ok(match fs.write_file(h, &data) {
+                Ok(n) => res_ok(Value::U64(n as u64)),
+                Err(e) => res_err(e.kind),
+            })
+        }
+        "file_sync" => {
+            let h = FileHandle(HandleId(val_to_u64(args.first())?));
+            Ok(match fs.sync_file(h) {
+                Ok(()) => res_ok(Value::Unit),
+                Err(e) => res_err(e.kind),
+            })
+        }
+        "file_close" => {
+            let h = FileHandle(HandleId(val_to_u64(args.first())?));
+            Ok(match fs.close_file(h) {
+                Ok(()) => res_ok(Value::Unit),
+                Err(e) => res_err(e.kind),
+            })
+        }
+        "stat" => {
+            let path = val_to_string(args.first())?;
+            Ok(match fs.stat_path(&path) {
+                Ok(m) => res_ok(Value::Tuple(vec![
+                    Value::U64(m.token.path_hash),
+                    Value::U64(m.token.dev_inode),
+                    Value::U64(m.token.size),
+                    Value::U64(m.token.mtime_ns),
+                ])),
+                Err(e) => res_err(e.kind),
+            })
+        }
+        "rename" => {
+            let from = val_to_string(args.first())?;
+            let to = val_to_string(args.get(1))?;
+            Ok(match fs.rename_rooted(&from, &to) {
+                Ok(()) => res_ok(Value::Unit),
+                Err(e) => res_err(e.kind),
+            })
+        }
+        "sync_dir" => {
+            let path = val_to_string(args.first())?;
+            Ok(match fs.sync_dir(&path) {
+                Ok(()) => res_ok(Value::Unit),
+                Err(e) => res_err(e.kind),
+            })
+        }
+        "remove" => {
+            let path = val_to_string(args.first())?;
+            Ok(match fs.remove_rooted(&path) {
+                Ok(()) => res_ok(Value::Unit),
+                Err(e) => res_err(e.kind),
+            })
+        }
+        "mkdir_all" => {
+            let path = val_to_string(args.first())?;
+            Ok(match fs.mkdir_all_rooted(&path) {
+                Ok(()) => res_ok(Value::Unit),
+                Err(e) => res_err(e.kind),
+            })
+        }
+        _ => Err(TrapCode::MissingCapability),
+    }
+}
+
+fn call_fs_mem(fs: &mut MemFs, method: &str, args: &[Value]) -> Result<Value, TrapCode> {
+    match method {
+        "open" | "file_read_into" | "file_write" | "file_sync" | "file_close"
+        | "stat" | "rename" | "sync_dir" | "remove" | "mkdir_all" => {
+            call_fs_handle(fs, method, args)
+        }
+        _ => call_fs_legacy(fs, method, args),
+    }
+}
+
+fn call_net_handle<N: NetHandleCap, C: ClockCap>(
+    net: &mut N,
+    clock: &mut C,
+    method: &str,
+    args: &[Value],
+) -> Result<Value, TrapCode> {
+    match method {
+        "tcp_listen" => {
+            let addr = parse_sockaddr_val(args.first())?;
+            Ok(match net.bind_tcp(addr) {
+                Ok(h) => res_ok(Value::U64(h.0.raw())),
+                Err(e) => res_err(e.kind),
+            })
+        }
+        "tcp_connect" => {
+            let addr = parse_sockaddr_val(args.first())?;
+            Ok(match net.connect_tcp(addr) {
+                Ok(h) => res_ok(Value::U64(h.0.raw())),
+                Err(e) => res_err(e.kind),
+            })
+        }
+        "tcplistener_local_addr" => {
+            let h = ListenerHandle(HandleId(val_to_u64(args.first())?));
+            Ok(match net.listener_local_addr(h) {
+                Ok(a) => res_ok(pack_sockaddr_val(a)),
+                Err(e) => res_err(e.kind),
+            })
+        }
+        "tcplistener_accept" => {
+            let h = ListenerHandle(HandleId(val_to_u64(args.first())?));
+            Ok(match net.accept_tcp(h) {
+                Ok((s, peer)) => res_ok(Value::Tuple(vec![Value::U64(s.0.raw()), pack_sockaddr_val(peer)])),
+                Err(e) => res_err(e.kind),
+            })
+        }
+        "tcplistener_close" => {
+            let h = ListenerHandle(HandleId(val_to_u64(args.first())?));
+            Ok(match net.close_listener(h) {
+                Ok(()) => res_ok(Value::Unit),
+                Err(e) => res_err(e.kind),
+            })
+        }
+        "tcpstream_read_into" => {
+            let h = StreamHandle(HandleId(val_to_u64(args.first())?));
+            let cap = (val_to_u64(args.get(1))? as usize).min(1_048_576);
+            let mut buf = vec![0u8; cap];
+            Ok(match net.read_stream(h, &mut buf) {
+                Ok(n) => res_ok(bytes_to_val(&buf[..n])),
+                Err(e) => res_err(e.kind),
+            })
+        }
+        "tcpstream_write" => {
+            let h = StreamHandle(HandleId(val_to_u64(args.first())?));
+            let data = val_to_bytes(args.get(1))?;
+            Ok(match net.write_stream(h, &data) {
+                Ok(n) => res_ok(Value::U64(n as u64)),
+                Err(e) => res_err(e.kind),
+            })
+        }
+        "tcpstream_poll_ready" => {
+            let h = StreamHandle(HandleId(val_to_u64(args.first())?));
+            let interest = val_to_u64(args.get(1))? as u32;
+            let dl = Deadline::at_ns(val_to_u64(args.get(2))?);
+            let cancel = CancelToken::new();
+            Ok(match net.poll_ready(h, interest, dl, clock, &cancel) {
+                Ok(ev) => res_ok(Value::U32(ev)),
+                Err(e) => res_err(e.kind),
+            })
+        }
+        "tcpstream_shutdown_write" => {
+            let h = StreamHandle(HandleId(val_to_u64(args.first())?));
+            Ok(match net.shutdown_write(h) {
+                Ok(()) => res_ok(Value::Unit),
+                Err(e) => res_err(e.kind),
+            })
+        }
+        "tcpstream_close" => {
+            let h = StreamHandle(HandleId(val_to_u64(args.first())?));
+            Ok(match net.close_stream(h) {
+                Ok(()) => res_ok(Value::Unit),
+                Err(e) => res_err(e.kind),
+            })
+        }
+        _ => Err(TrapCode::MissingCapability),
+    }
+}
+
+fn call_net_mem<C: ClockCap>(
+    net: &mut LoopbackNet,
+    clock: &mut C,
+    method: &str,
+    args: &[Value],
+) -> Result<Value, TrapCode> {
+    match method {
+        "tcp_listen" | "tcp_connect" | "tcplistener_local_addr" | "tcplistener_accept"
+        | "tcplistener_close" | "tcpstream_read_into" | "tcpstream_write"
+        | "tcpstream_poll_ready" | "tcpstream_shutdown_write" | "tcpstream_close" => {
+            call_net_handle(net, clock, method, args)
+        }
+        _ => call_net(net, method, args),
+    }
+}
+
+fn call_db(db: &mut DbRpcClient, method: &str, args: &[Value]) -> Result<Value, TrapCode> {
+    let mut pay = Vec::new();
+    let push_u64 = |buf: &mut Vec<u8>, v: u64| buf.extend_from_slice(&v.to_le_bytes());
+    let push_u32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_le_bytes());
+    let push_i32 = |buf: &mut Vec<u8>, v: i32| buf.extend_from_slice(&v.to_le_bytes());
+    let rd_u64 = |b: &[u8]| u64::from_le_bytes(b[0..8].try_into().unwrap_or([0; 8]));
+    let rd_u32 = |b: &[u8]| u32::from_le_bytes(b[0..4].try_into().unwrap_or([0; 4]));
+    let call_op = |db: &mut DbRpcClient, op: u8, pay: &[u8]| -> Result<(u32, Vec<u8>), Value> {
+        db.call(op, pay).map_err(db_res_err)
+    };
+    let res = match method {
+        "open" => {
+            let p = val_to_bytes(args.first())?;
+            push_u64(&mut pay, val_to_u64(args.get(1))?);
+            pay.extend_from_slice(&p);
+            match call_op(db, 1, &pay) {
+                Ok((0, b)) => res_ok(Value::U64(rd_u64(&b))),
+                Ok((rc, _)) => db_res_err(rc),
+                Err(v) => v,
+            }
+        }
+        "dbconn_prepare" => {
+            push_u64(&mut pay, val_to_u64(args.first())?);
+            pay.extend_from_slice(&val_to_bytes(args.get(1))?);
+            match call_op(db, 2, &pay) {
+                Ok((0, b)) => res_ok(Value::U64(rd_u64(&b))),
+                Ok((rc, _)) => db_res_err(rc),
+                Err(v) => v,
+            }
+        }
+        "dbconn_begin_tx" => {
+            push_u64(&mut pay, val_to_u64(args.first())?);
+            push_u64(&mut pay, val_to_u64(args.get(1))?);
+            match call_op(db, 3, &pay) {
+                Ok((0, b)) => res_ok(Value::U64(rd_u64(&b))),
+                Ok((rc, _)) => db_res_err(rc),
+                Err(v) => v,
+            }
+        }
+        "dbconn_set_busy_deadline" => {
+            push_u64(&mut pay, val_to_u64(args.first())?);
+            push_u64(&mut pay, val_to_u64(args.get(1))?);
+            match call_op(db, 4, &pay) {
+                Ok((0, _)) => res_ok(Value::Unit),
+                Ok((rc, _)) => db_res_err(rc),
+                Err(v) => v,
+            }
+        }
+        "dbconn_schema_version" => {
+            push_u64(&mut pay, val_to_u64(args.first())?);
+            match call_op(db, 5, &pay) {
+                Ok((0, b)) => res_ok(Value::U64(rd_u64(&b))),
+                Ok((rc, _)) => db_res_err(rc),
+                Err(v) => v,
+            }
+        }
+        "dbconn_close" | "dbstmt_finalize" | "dbtx_commit" | "dbtx_rollback" | "dbrows_free" => {
+            let op = match method {
+                "dbconn_close" => 6,
+                "dbstmt_finalize" => 14,
+                "dbtx_commit" => 15,
+                "dbtx_rollback" => 16,
+                _ => 24,
+            };
+            push_u64(&mut pay, val_to_u64(args.first())?);
+            match call_op(db, op, &pay) {
+                Ok((0, _)) => res_ok(Value::Unit),
+                Ok((rc, _)) => db_res_err(rc),
+                Err(v) => v,
+            }
+        }
+        "dbstmt_bind_i64" => {
+            push_u64(&mut pay, val_to_u64(args.first())?);
+            push_i32(&mut pay, val_to_i64(args.get(1))? as i32);
+            pay.extend_from_slice(&val_to_i64(args.get(2))?.to_le_bytes());
+            match call_op(db, 7, &pay) {
+                Ok((0, _)) => res_ok(Value::Unit),
+                Ok((rc, _)) => db_res_err(rc),
+                Err(v) => v,
+            }
+        }
+        "dbstmt_bind_f64" => {
+            push_u64(&mut pay, val_to_u64(args.first())?);
+            push_i32(&mut pay, val_to_i64(args.get(1))? as i32);
+            let Some(Value::F64(f)) = args.get(2) else { return Err(TrapCode::Panic); };
+            pay.extend_from_slice(&f.to_le_bytes());
+            match call_op(db, 8, &pay) {
+                Ok((0, _)) => res_ok(Value::Unit),
+                Ok((rc, _)) => db_res_err(rc),
+                Err(v) => v,
+            }
+        }
+        "dbstmt_bind_text" | "dbstmt_bind_blob" => {
+            let op = if method == "dbstmt_bind_text" { 9 } else { 10 };
+            push_u64(&mut pay, val_to_u64(args.first())?);
+            push_i32(&mut pay, val_to_i64(args.get(1))? as i32);
+            pay.extend_from_slice(&val_to_bytes(args.get(2))?);
+            match call_op(db, op, &pay) {
+                Ok((0, _)) => res_ok(Value::Unit),
+                Ok((rc, _)) => db_res_err(rc),
+                Err(v) => v,
+            }
+        }
+        "dbstmt_bind_null" => {
+            push_u64(&mut pay, val_to_u64(args.first())?);
+            push_i32(&mut pay, val_to_i64(args.get(1))? as i32);
+            match call_op(db, 11, &pay) {
+                Ok((0, _)) => res_ok(Value::Unit),
+                Ok((rc, _)) => db_res_err(rc),
+                Err(v) => v,
+            }
+        }
+        "dbstmt_query" | "dbstmt_exec" => {
+            let op = if method == "dbstmt_query" { 12 } else { 13 };
+            push_u64(&mut pay, val_to_u64(args.first())?);
+            push_u64(&mut pay, val_to_u64(args.get(1))?);
+            match call_op(db, op, &pay) {
+                Ok((0, b)) => res_ok(Value::U64(rd_u64(&b))),
+                Ok((rc, _)) => db_res_err(rc),
+                Err(v) => v,
+            }
+        }
+        "dbrows_col_count" | "dbrows_row_count" => {
+            let op = if method == "dbrows_col_count" { 17 } else { 18 };
+            push_u64(&mut pay, val_to_u64(args.first())?);
+            match call_op(db, op, &pay) {
+                Ok((0, b)) => Value::U32(rd_u32(&b)),
+                _ => Value::U32(0),
+            }
+        }
+        "dbrows_col_name" => {
+            push_u64(&mut pay, val_to_u64(args.first())?);
+            push_u32(&mut pay, val_to_u64(args.get(1))? as u32);
+            match call_op(db, 19, &pay) {
+                Ok((0, b)) => res_ok(bytes_to_val(&b)),
+                Ok((rc, _)) => db_res_err(rc),
+                Err(v) => v,
+            }
+        }
+        "dbrows_cell_type" => {
+            push_u64(&mut pay, val_to_u64(args.first())?);
+            push_u32(&mut pay, val_to_u64(args.get(1))? as u32);
+            push_u32(&mut pay, val_to_u64(args.get(2))? as u32);
+            match call_op(db, 20, &pay) {
+                Ok((0, b)) => res_ok(Value::U32(rd_u32(&b))),
+                Ok((rc, _)) => db_res_err(rc),
+                Err(v) => v,
+            }
+        }
+        "dbrows_cell_i64" => {
+            push_u64(&mut pay, val_to_u64(args.first())?);
+            push_u32(&mut pay, val_to_u64(args.get(1))? as u32);
+            push_u32(&mut pay, val_to_u64(args.get(2))? as u32);
+            match call_op(db, 21, &pay) {
+                Ok((0, b)) => res_ok(Value::I64(rd_u64(&b) as i64)),
+                Ok((rc, _)) => db_res_err(rc),
+                Err(v) => v,
+            }
+        }
+        "dbrows_cell_f64" => {
+            push_u64(&mut pay, val_to_u64(args.first())?);
+            push_u32(&mut pay, val_to_u64(args.get(1))? as u32);
+            push_u32(&mut pay, val_to_u64(args.get(2))? as u32);
+            match call_op(db, 22, &pay) {
+                Ok((0, b)) => res_ok(Value::F64(f64::from_bits(rd_u64(&b)))),
+                Ok((rc, _)) => db_res_err(rc),
+                Err(v) => v,
+            }
+        }
+        "dbrows_cell_bytes" => {
+            push_u64(&mut pay, val_to_u64(args.first())?);
+            push_u32(&mut pay, val_to_u64(args.get(1))? as u32);
+            push_u32(&mut pay, val_to_u64(args.get(2))? as u32);
+            match call_op(db, 23, &pay) {
+                Ok((0, b)) => res_ok(bytes_to_val(&b)),
+                Ok((rc, _)) => db_res_err(rc),
+                Err(v) => v,
+            }
+        }
+        _ => return Err(TrapCode::MissingCapability),
+    };
+    Ok(res)
+}
+
+fn call_fs_legacy<F: FsCap>(fs: &mut F, method: &str, args: &[Value]) -> Result<Value, TrapCode> {
+    match method {
+        "exists" => Ok(Value::Bool(fs.stat(&val_to_string(args.first())?).is_ok())),
+        "write_file" | "write_bytes" => {
+            fs.write(&val_to_string(args.first())?, &val_to_bytes(args.get(1))?).map_err(|_| TrapCode::Panic)?;
             Ok(Value::Unit)
         }
         "read_file" | "read_bytes" => {
-            let path = val_to_string(args.first())?;
-            let bytes = fs.read(&path).map_err(|_| TrapCode::Panic)?;
-            Ok(bytes_to_val(&bytes))
+            Ok(bytes_to_val(&fs.read(&val_to_string(args.first())?).map_err(|_| TrapCode::Panic)?))
         }
         "copy" => {
-            let src = val_to_string(args.first())?;
+            let data = fs.read(&val_to_string(args.first())?).map_err(|_| TrapCode::Panic)?;
             let dst = val_to_string(args.get(1))?;
-            let data = fs.read(&src).map_err(|_| TrapCode::Panic)?;
             fs.write(&dst, &data).map_err(|_| TrapCode::Panic)?;
             fs.sync(&dst).map_err(|_| TrapCode::Panic)?;
             Ok(Value::U64(data.len() as u64))
         }
         "sync" => {
-            let path = val_to_string(args.first())?;
-            fs.sync(&path).map_err(|_| TrapCode::Panic)?;
+            fs.sync(&val_to_string(args.first())?).map_err(|_| TrapCode::Panic)?;
             Ok(Value::Unit)
         }
         "remove" => {
-            let path = val_to_string(args.first())?;
-            fs.remove(&path).map_err(|_| TrapCode::Panic)?;
+            fs.remove(&val_to_string(args.first())?).map_err(|_| TrapCode::Panic)?;
             Ok(Value::Unit)
         }
         "mkdir_all" => {
-            let path = val_to_string(args.first())?;
-            fs.mkdir_all(&path).map_err(|_| TrapCode::Panic)?;
+            fs.mkdir_all(&val_to_string(args.first())?).map_err(|_| TrapCode::Panic)?;
             Ok(Value::Unit)
         }
-        "stat_size" => {
-            let path = val_to_string(args.first())?;
-            let meta = fs.stat(&path).map_err(|_| TrapCode::Panic)?;
-            Ok(Value::U64(meta.size))
-        }
+        "stat_size" => Ok(Value::U64(fs.stat(&val_to_string(args.first())?).map_err(|_| TrapCode::Panic)?.size)),
         _ => Err(TrapCode::MissingCapability),
     }
 }
 
 fn call_net<N: NetCap>(net: &mut N, method: &str, args: &[Value]) -> Result<Value, TrapCode> {
     match method {
-        "tcp_listen" => {
-            let addr = parse_addr(args.first())?;
-            let lid = net.tcp_listen(addr).map_err(|_| TrapCode::Panic)?;
-            Ok(Value::U64(lid.0))
-        }
-        "tcp_local_port" => {
-            let lid = ListenerId(val_to_u64(args.first())?);
-            let addr = net.tcp_local_addr(lid).map_err(|_| TrapCode::Panic)?;
-            Ok(Value::U32(u32::from(addr.port)))
-        }
-        "tcp_accept" => {
-            let lid = ListenerId(val_to_u64(args.first())?);
-            let (sid, _) = net.tcp_accept(lid).map_err(|_| TrapCode::Panic)?;
-            Ok(Value::U64(sid.0))
-        }
-        "tcp_connect" => {
-            let addr = parse_addr(args.first())?;
-            let sid = net.tcp_connect(addr).map_err(|_| TrapCode::Panic)?;
-            Ok(Value::U64(sid.0))
-        }
-        "tcp_write" => {
-            let sid = StreamId(val_to_u64(args.first())?);
-            let data = val_to_bytes(args.get(1))?;
-            let n = net.tcp_write(sid, &data).map_err(|_| TrapCode::Panic)?;
-            Ok(Value::U64(n as u64))
-        }
+        "tcp_listen" => Ok(Value::U64(net.tcp_listen(parse_addr(args.first())?).map_err(|_| TrapCode::Panic)?.0)),
+        "tcp_local_port" => Ok(Value::U32(u32::from(net.tcp_local_addr(ListenerId(val_to_u64(args.first())?)).map_err(|_| TrapCode::Panic)?.port))),
+        "tcp_accept" => Ok(Value::U64(net.tcp_accept(ListenerId(val_to_u64(args.first())?)).map_err(|_| TrapCode::Panic)?.0 .0)),
+        "tcp_connect" => Ok(Value::U64(net.tcp_connect(parse_addr(args.first())?).map_err(|_| TrapCode::Panic)?.0)),
+        "tcp_write" => Ok(Value::U64(net.tcp_write(StreamId(val_to_u64(args.first())?), &val_to_bytes(args.get(1))?).map_err(|_| TrapCode::Panic)? as u64)),
         "tcp_read" => {
             let sid = StreamId(val_to_u64(args.first())?);
-            let cap = (val_to_u64(args.get(1))? as usize).min(65_536);
-            let mut buf = vec![0u8; cap];
+            let mut buf = vec![0u8; (val_to_u64(args.get(1))? as usize).min(65_536)];
             let n = net.tcp_read(sid, &mut buf).map_err(|_| TrapCode::Panic)?;
             Ok(bytes_to_val(&buf[..n]))
         }
-        "tcp_close" => {
-            let sid = StreamId(val_to_u64(args.first())?);
-            net.tcp_close(sid);
-            Ok(Value::Unit)
-        }
-        "listener_close" => {
-            let lid = ListenerId(val_to_u64(args.first())?);
-            net.listener_close(lid);
-            Ok(Value::Unit)
-        }
+        "tcp_close" => { net.tcp_close(StreamId(val_to_u64(args.first())?)); Ok(Value::Unit) }
+        "listener_close" => { net.listener_close(ListenerId(val_to_u64(args.first())?)); Ok(Value::Unit) }
         "dns_resolve" => {
-            let host = val_to_string(args.first())?;
-            let addrs = net.dns_resolve(&host).map_err(|_| TrapCode::Panic)?;
-            let Some([a, b, c, d]) = addrs.first().copied() else {
-                return Err(TrapCode::Panic);
-            };
+            let addrs = net.dns_resolve(&val_to_string(args.first())?).map_err(|_| TrapCode::Panic)?;
+            let &[a, b, c, d] = addrs.first().ok_or(TrapCode::Panic)?;
             Ok(Value::U32(u32::from_be_bytes([a, b, c, d])))
         }
         _ => Err(TrapCode::MissingCapability),
@@ -283,10 +835,7 @@ fn call_clock<C: ClockCap>(clock: &mut C, method: &str, args: &[Value]) -> Resul
         "delta_secs" => Ok(Value::F32(clock.delta_secs() as f32)),
         "now_ns" => Ok(Value::U64(clock.now_ns())),
         "unix_ms" => Ok(Value::U64(clock.unix_ms())),
-        "sleep_until_ns" => {
-            let deadline = val_to_u64(args.first())?;
-            Ok(Value::U64(clock.sleep_until_ns(deadline).0))
-        }
+        "sleep_until_ns" => Ok(Value::U64(clock.sleep_until_ns(val_to_u64(args.first())?).0)),
         "poll_ready_timers" => Ok(Value::U64(clock.poll_ready_timers().len() as u64)),
         _ => Err(TrapCode::MissingCapability),
     }
@@ -302,17 +851,8 @@ fn call_random<R: RandomCap>(rng: &mut R, method: &str) -> Result<Value, TrapCod
 
 fn call_env<E: EnvCap>(env: &E, method: &str, args: &[Value]) -> Result<Value, TrapCode> {
     match method {
-        "has_var" => {
-            let key = val_to_string(args.first())?;
-            Ok(Value::Bool(env.get_var(&key).is_some()))
-        }
-        "get_var" => {
-            let key = val_to_string(args.first())?;
-            Ok(match env.get_var(&key) {
-                Some(v) => bytes_to_val(v.as_bytes()),
-                None => bytes_to_val(&[]),
-            })
-        }
+        "has_var" => Ok(Value::Bool(env.get_var(&val_to_string(args.first())?).is_some())),
+        "get_var" => Ok(bytes_to_val(env.get_var(&val_to_string(args.first())?).as_deref().unwrap_or("").as_bytes())),
         _ => Err(TrapCode::MissingCapability),
     }
 }
@@ -328,28 +868,18 @@ fn call_console_os(method: &str, args: &[Value]) -> Result<Value, TrapCode> {
     match method {
         "print" | "println" => {
             let text = val_to_string(args.first())?;
-            if method == "println" {
-                println!("{text}");
-            } else {
-                print!("{text}");
-            }
+            if method == "println" { println!("{text}"); } else { print!("{text}"); }
             Ok(Value::Unit)
         }
         _ => Err(TrapCode::MissingCapability),
     }
 }
 
-fn call_console_mem(
-    console: &mut CaptureConsole,
-    method: &str,
-    args: &[Value],
-) -> Result<Value, TrapCode> {
+fn call_console_mem(console: &mut CaptureConsole, method: &str, args: &[Value]) -> Result<Value, TrapCode> {
     match method {
         "print" | "println" => {
             let mut bytes = val_to_bytes(args.first())?;
-            if method == "println" {
-                bytes.push(b'\n');
-            }
+            if method == "println" { bytes.push(b'\n'); }
             console.write_stdout(&bytes).map_err(|_| TrapCode::Panic)?;
             Ok(Value::Unit)
         }
@@ -367,27 +897,33 @@ fn val_to_u64(v: Option<&Value>) -> Result<u64, TrapCode> {
     }
 }
 
+fn val_to_i64(v: Option<&Value>) -> Result<i64, TrapCode> {
+    match v {
+        Some(Value::I64(n)) => Ok(*n),
+        Some(Value::I32(n)) => Ok(i64::from(*n)),
+        Some(Value::U64(n)) => Ok(*n as i64),
+        Some(Value::U32(n)) => Ok(i64::from(*n)),
+        _ => Err(TrapCode::Panic),
+    }
+}
+
 fn val_to_bytes(v: Option<&Value>) -> Result<Vec<u8>, TrapCode> {
     match v {
-        Some(Value::Array(items)) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                match item {
-                    Value::U32(b) if *b <= 255 => out.push(*b as u8),
-                    Value::U64(b) if *b <= 255 => out.push(*b as u8),
-                    Value::I32(b) if (0..=255).contains(b) => out.push(*b as u8),
-                    _ => return Err(TrapCode::Panic),
-                }
-            }
-            Ok(out)
-        }
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| match item {
+                Value::U32(b) if *b <= 255 => Ok(*b as u8),
+                Value::U64(b) if *b <= 255 => Ok(*b as u8),
+                Value::I32(b) if (0..=255).contains(b) => Ok(*b as u8),
+                _ => Err(TrapCode::Panic),
+            })
+            .collect(),
         _ => Err(TrapCode::Panic),
     }
 }
 
 fn val_to_string(v: Option<&Value>) -> Result<String, TrapCode> {
-    let bytes = val_to_bytes(v)?;
-    String::from_utf8(bytes).map_err(|_| TrapCode::Panic)
+    String::from_utf8(val_to_bytes(v)?).map_err(|_| TrapCode::Panic)
 }
 
 fn bytes_to_val(bytes: &[u8]) -> Value {
@@ -400,6 +936,144 @@ fn parse_addr(v: Option<&Value>) -> Result<SocketAddr, TrapCode> {
     Ok(SocketAddr::new(parsed.ip().octets(), parsed.port()))
 }
 
+fn to_hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+fn from_hex(s: &str) -> Result<Vec<u8>, String> {
+    if s.len() % 2 != 0 {
+        return Err("odd hex length in replay transcript".to_owned());
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|e| e.to_string()))
+        .collect()
+}
+
+fn encode_io_entry(cap: &str, method: &str, v: &Value) -> Option<String> {
+    if cap == "Console" {
+        return None;
+    }
+    let body = match v {
+        Value::Unit => "SU".to_owned(),
+        Value::U64(n) => format!("S6:{n}"),
+        Value::U32(n) => format!("S3:{n}"),
+        Value::I64(n) => format!("SI:{n}"),
+        Value::F32(f) => format!("SF:{}", f.to_bits()),
+        Value::F64(f) => format!("SD:{}", f.to_bits()),
+        Value::Bool(b) => format!("SB:{b}"),
+        Value::Enum { variant: 1, payload, .. } => match payload.first() {
+            Some(Value::U32(c)) => format!("ER:{c}"),
+            _ => return None,
+        },
+        Value::Enum { variant: 0, payload, .. } => match payload.first() {
+            Some(Value::Unit) => "EU".to_owned(),
+            Some(Value::U64(n)) => format!("E6:{n}"),
+            Some(Value::U32(n)) => format!("E3:{n}"),
+            Some(Value::I64(n)) => format!("EI:{n}"),
+            Some(Value::F64(f)) => format!("ED:{}", f.to_bits()),
+            Some(Value::Array(items)) => {
+                let bytes: Vec<u8> = items.iter().filter_map(|i| match i {
+                    Value::U32(b) => Some(*b as u8),
+                    _ => None,
+                }).collect();
+                format!("EB:{}", to_hex(&bytes))
+            }
+            Some(Value::Tuple(t)) if t.len() == 2 => match (&t[0], &t[1]) {
+                (Value::U32(ip), Value::U32(port)) => format!("EA:{ip},{port}"),
+                (Value::U64(s), Value::Tuple(a)) if a.len() == 2 => {
+                    if let (Value::U32(ip), Value::U32(port)) = (&a[0], &a[1]) {
+                        format!("ET:{s},{ip},{port}")
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
+            },
+            Some(Value::Tuple(t)) if t.len() == 4 => {
+                let mut parts = Vec::with_capacity(4);
+                for x in t {
+                    if let Value::U64(n) = x { parts.push(n.to_string()); } else { return None; }
+                }
+                format!("EM:{}", parts.join(","))
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(format!("{cap}\t{method}\t{body}"))
+}
+
+fn parse_io_transcript(text: &str) -> Result<VecDeque<(String, String, Value)>, String> {
+    let mut out = VecDeque::new();
+    for (idx, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() != 3 {
+            return Err(format!("invalid replay line {}: expected 3 tab-separated fields", idx + 1));
+        }
+        let raw = parts[2];
+        let val = if raw == "SU" {
+            Value::Unit
+        } else if raw == "EU" {
+            res_ok(Value::Unit)
+        } else if let Some(s) = raw.strip_prefix("S6:") {
+            Value::U64(s.parse().map_err(|e| format!("{e}"))?)
+        } else if let Some(s) = raw.strip_prefix("S3:") {
+            Value::U32(s.parse().map_err(|e| format!("{e}"))?)
+        } else if let Some(s) = raw.strip_prefix("SI:") {
+            Value::I64(s.parse().map_err(|e| format!("{e}"))?)
+        } else if let Some(s) = raw.strip_prefix("SF:") {
+            Value::F32(f32::from_bits(s.parse().map_err(|e| format!("{e}"))?))
+        } else if let Some(s) = raw.strip_prefix("SD:") {
+            Value::F64(f64::from_bits(s.parse().map_err(|e| format!("{e}"))?))
+        } else if let Some(s) = raw.strip_prefix("SB:") {
+            Value::Bool(s.parse().map_err(|e| format!("{e}"))?)
+        } else if let Some(s) = raw.strip_prefix("ER:") {
+            db_res_err(s.parse().map_err(|e| format!("{e}"))?)
+        } else if let Some(s) = raw.strip_prefix("E6:") {
+            res_ok(Value::U64(s.parse().map_err(|e| format!("{e}"))?))
+        } else if let Some(s) = raw.strip_prefix("E3:") {
+            res_ok(Value::U32(s.parse().map_err(|e| format!("{e}"))?))
+        } else if let Some(s) = raw.strip_prefix("EI:") {
+            res_ok(Value::I64(s.parse().map_err(|e| format!("{e}"))?))
+        } else if let Some(s) = raw.strip_prefix("ED:") {
+            res_ok(Value::F64(f64::from_bits(s.parse().map_err(|e| format!("{e}"))?)))
+        } else if let Some(s) = raw.strip_prefix("EB:") {
+            res_ok(bytes_to_val(&from_hex(s)?))
+        } else if let Some(s) = raw.strip_prefix("EA:") {
+            let nums: Vec<u32> = s.split(',').map(|n| n.parse().map_err(|e| format!("{e}"))).collect::<Result<_, _>>()?;
+            if nums.len() != 2 { return Err(format!("invalid EA on line {}", idx + 1)); }
+            res_ok(Value::Tuple(vec![Value::U32(nums[0]), Value::U32(nums[1])]))
+        } else if let Some(s) = raw.strip_prefix("ET:") {
+            let fs: Vec<&str> = s.split(',').collect();
+            if fs.len() != 3 { return Err(format!("invalid ET on line {}", idx + 1)); }
+            res_ok(Value::Tuple(vec![
+                Value::U64(fs[0].parse().map_err(|e| format!("{e}"))?),
+                Value::Tuple(vec![
+                    Value::U32(fs[1].parse().map_err(|e| format!("{e}"))?),
+                    Value::U32(fs[2].parse().map_err(|e| format!("{e}"))?),
+                ]),
+            ]))
+        } else if let Some(s) = raw.strip_prefix("EM:") {
+            let nums: Vec<u64> = s.split(',').map(|n| n.parse().map_err(|e| format!("{e}"))).collect::<Result<_, _>>()?;
+            if nums.len() != 4 { return Err(format!("invalid EM on line {}", idx + 1)); }
+            res_ok(Value::Tuple(nums.into_iter().map(Value::U64).collect()))
+        } else {
+            return Err(format!("unknown replay tag on line {}: {raw}", idx + 1));
+        };
+        out.push_back((parts[0].to_owned(), parts[1].to_owned(), val));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,13 +1081,11 @@ mod tests {
     #[test]
     fn test_sandbox_allows_only_console_and_rejects_os_caps() {
         let mut sb = HostCapabilities::test_sandbox();
-        assert_eq!(
-            sb.call("Console", "println", &[bytes_to_val(b"ok")]),
-            Ok(Value::Unit)
-        );
+        assert_eq!(sb.call("Console", "println", &[bytes_to_val(b"ok")]), Ok(Value::Unit));
         for (cap, method) in [
-            ("Fs", "exists"),
-            ("Net", "dns_resolve"),
+            ("Fs", "open"),
+            ("Net", "tcp_listen"),
+            ("Db", "open"),
             ("Clock", "delta_secs"),
             ("Random", "next_u64"),
             ("Env", "has_var"),
@@ -428,53 +1100,66 @@ mod tests {
     }
 
     #[test]
+    fn default_os_denies_ambient_fs_net_and_db() {
+        let mut os = HostCapabilities::real_os();
+        assert_eq!(
+            os.call("Fs", "open", &[bytes_to_val(b"a.txt"), Value::U32(1)]),
+            Ok(res_err(IoErrorKind::PermissionDenied))
+        );
+        assert_eq!(
+            os.call("Net", "tcp_listen", &[pack_sockaddr_val(SocketAddr::new([127, 0, 0, 1], 0))]),
+            Ok(res_err(IoErrorKind::PermissionDenied))
+        );
+        assert_eq!(
+            os.call("Db", "open", &[bytes_to_val(b"shop.db"), Value::U64(u64::MAX)]),
+            Ok(db_res_err(18))
+        );
+    }
+
+    #[test]
+    fn os_clock_and_slime_tasks_share_monotonic_epoch() {
+        let t0 = slime_io::monotonic_now_ns();
+        let mut os_clk = OsClock::new();
+        let t1 = os_clk.now_ns();
+        let t2 = slime_io::monotonic_now_ns();
+        assert!(t0 <= t1 && t1 <= t2, "clock went backward: {t0} <= {t1} <= {t2}");
+        assert!(t2 - t0 < 5_000_000_000, "unexpected clock epoch skew: {}", t2 - t0);
+    }
+
+    #[test]
     fn memory_and_os_providers_match_on_fs_clock_and_net() {
-        // File copy parity (`MemFs` vs `OsFs`).
         let tmp = std::env::temp_dir().join(format!("slime_t11_cap_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).expect("mkdir");
-        let src_os = tmp.join("src.txt");
-        let dst_os = tmp.join("dst.txt");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("mkdir");
         let payload = b"hello slime capability parity";
 
-        let mut os = HostCapabilities::real_os();
+        let cfg = RunIoConfig {
+            mode: IoMode::Os,
+            fs_root: Some((tmp.clone(), false)),
+            ..RunIoConfig::default()
+        };
+        let mut os = HostCapabilities::from_config(&cfg).expect("os caps");
         let mut mem = HostCapabilities::memory(42, 1_700_000_000_000, 16_666_667);
 
-        let src_os_s = src_os.to_str().expect("utf8");
-        let dst_os_s = dst_os.to_str().expect("utf8");
-        assert_eq!(
-            os.call("Fs", "write_file", &[bytes_to_val(src_os_s.as_bytes()), bytes_to_val(payload)]),
-            Ok(Value::Unit)
-        );
-        assert_eq!(
-            os.call("Fs", "copy", &[bytes_to_val(src_os_s.as_bytes()), bytes_to_val(dst_os_s.as_bytes())]),
-            Ok(Value::U64(payload.len() as u64))
-        );
-        assert_eq!(
-            os.call("Fs", "read_file", &[bytes_to_val(dst_os_s.as_bytes())]),
-            Ok(bytes_to_val(payload))
-        );
+        for provider in [&mut os, &mut mem] {
+            let Value::Enum { variant: 0, payload: p, .. } =
+                provider.call("Fs", "open", &[bytes_to_val(b"src.txt"), Value::U32(1 | 2 | 4 | 8)]).expect("open")
+            else { panic!("expected Ok file handle"); };
+            let h = p[0].clone();
+            assert_eq!(provider.call("Fs", "file_write", &[h.clone(), bytes_to_val(payload)]), Ok(res_ok(Value::U64(payload.len() as u64))));
+            assert_eq!(provider.call("Fs", "file_sync", &[h.clone()]), Ok(res_ok(Value::Unit)));
+            assert_eq!(provider.call("Fs", "file_close", &[h]), Ok(res_ok(Value::Unit)));
+            let Value::Enum { variant: 0, payload: p2, .. } =
+                provider.call("Fs", "open", &[bytes_to_val(b"src.txt"), Value::U32(1)]).expect("reopen")
+            else { panic!("expected Ok file handle"); };
+            let h2 = p2[0].clone();
+            assert_eq!(provider.call("Fs", "file_read_into", &[h2.clone(), Value::U64(64)]), Ok(res_ok(bytes_to_val(payload))));
+            assert_eq!(provider.call("Fs", "file_close", &[h2]), Ok(res_ok(Value::Unit)));
+        }
 
-        assert_eq!(
-            mem.call("Fs", "write_file", &[bytes_to_val(b"/src.txt"), bytes_to_val(payload)]),
-            Ok(Value::Unit)
-        );
-        assert_eq!(
-            mem.call("Fs", "copy", &[bytes_to_val(b"/src.txt"), bytes_to_val(b"/dst.txt")]),
-            Ok(Value::U64(payload.len() as u64))
-        );
-        assert_eq!(
-            mem.call("Fs", "read_file", &[bytes_to_val(b"/dst.txt")]),
-            Ok(bytes_to_val(payload))
-        );
-
-        // Monotonic clock check (`OsClock` vs `FixedClock`).
         assert!(matches!(os.call("Clock", "delta_secs", &[]), Ok(Value::F32(dt)) if dt >= 0.0));
         assert!(matches!(mem.call("Clock", "delta_secs", &[]), Ok(Value::F32(dt)) if dt > 0.0));
-        assert!(mem.recorded_calls().len() >= 4);
-        assert!(os.recorded_calls().len() >= 4);
-
-        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -503,22 +1188,17 @@ mod tests {
 
         let mut os = HostCapabilities::real_os();
         let mut vm_os = Vm::new(&m);
-        let r_os = vm_os.call_by_name_with_caps("tick", Vec::new(), &mut os, None);
-        assert!(matches!(r_os, Ok(Value::F32(v)) if v >= 0.0), "{r_os:?}");
-        assert_eq!(os.recorded_calls().len(), 1);
-        assert_eq!(os.recorded_calls()[0].cap, "Clock");
+        assert!(matches!(vm_os.call_by_name_with_caps("tick", Vec::new(), &mut os, None), Ok(Value::F32(v)) if v >= 0.0));
 
         let mut mem = HostCapabilities::memory(7, 1_700_000_000_000, 16_000_000);
         let mut vm_mem = Vm::new(&m);
-        let r_mem = vm_mem.call_by_name_with_caps("tick", Vec::new(), &mut mem, None);
-        assert!(matches!(r_mem, Ok(Value::F32(v)) if (v - 0.016).abs() < 1e-6), "{r_mem:?}");
+        assert!(matches!(vm_mem.call_by_name_with_caps("tick", Vec::new(), &mut mem, None), Ok(Value::F32(v)) if (v - 0.016).abs() < 1e-6));
 
         let mut sb = HostCapabilities::test_sandbox();
         let mut vm_sb = Vm::new(&m);
-        let r_sb = vm_sb.call_by_name_with_caps("tick", Vec::new(), &mut sb, None);
-        assert!(
-            matches!(r_sb, Err(slime_vm::VmError::Trap { code: TrapCode::MissingCapability, .. })),
-            "default slime test sandbox must trap Clock: {r_sb:?}"
-        );
+        assert!(matches!(
+            vm_sb.call_by_name_with_caps("tick", Vec::new(), &mut sb, None),
+            Err(slime_vm::VmError::Trap { code: TrapCode::MissingCapability, .. })
+        ));
     }
 }

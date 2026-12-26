@@ -5134,6 +5134,15 @@ impl<'a> Checker<'a> {
         if let Ty::BuiltinHandle(hk) = resolved {
             return self.check_builtin_handle_method(base, hk, method, args, call_span);
         }
+        if resolved == Ty::SockAddr && args.is_empty() && matches!(method, "ip" | "port") {
+            return Ty::Int(IntTy::U32);
+        }
+        if resolved == Ty::FsMeta
+            && args.is_empty()
+            && matches!(method, "path_hash" | "dev_inode" | "size" | "mtime_ns")
+        {
+            return Ty::Int(IntTy::U64);
+        }
         if let Ty::Shared(ref inner) = resolved {
             match method {
                 "clone" if args.is_empty() => {
@@ -5298,6 +5307,22 @@ impl<'a> Checker<'a> {
                 return ret;
             }
             match (*inner, method) {
+                (Ty::SockAddr, "loopback") if args.len() == 1 => {
+                    let got = self.check_expr(&args[0].value, Some(&Ty::Int(IntTy::U32)));
+                    if !self.tctx.unify_coerce(&got, &Ty::Int(IntTy::U32)) {
+                        self.type_mismatch(args[0].span, &Ty::Int(IntTy::U32), &got);
+                    }
+                    return Ty::SockAddr;
+                }
+                (Ty::SockAddr, "new") if args.len() == 2 => {
+                    for a in args {
+                        let got = self.check_expr(&a.value, Some(&Ty::Int(IntTy::U32)));
+                        if !self.tctx.unify_coerce(&got, &Ty::Int(IntTy::U32)) {
+                            self.type_mismatch(a.span, &Ty::Int(IntTy::U32), &got);
+                        }
+                    }
+                    return Ty::SockAddr;
+                }
                 (Ty::Table(elem), "new" | "with_capacity") => {
                     for a in args {
                         let _ = self.check_expr(&a.value, Some(&Ty::Int(IntTy::Usize)));

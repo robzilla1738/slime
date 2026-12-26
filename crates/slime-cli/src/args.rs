@@ -120,6 +120,7 @@ pub enum Command {
         record_mode: Option<String>,
         record_policy: Option<String>,
         record_out: Option<String>,
+        io_cfg: crate::cap_providers::RunIoConfig,
         /// Source file or package path.
         file: String,
         /// Optional entrypoint function name.
@@ -639,6 +640,7 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
     let mut record_out: Option<String> = None;
     let mut record_clock = false;
     let mut no_record = false;
+    let mut io_cfg = crate::cap_providers::RunIoConfig::default();
     let mut json = false;
     let mut i = 0;
     while i < args.len() {
@@ -677,6 +679,31 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
             "--record-out" => record_out = Some(next_arg(args, &mut i, "--record-out")?),
             "--record-clock" => record_clock = true,
             "--no-record" => no_record = true,
+            "--io-mode" => {
+                let m = next_arg(args, &mut i, "--io-mode")?;
+                io_cfg.mode = match m.as_str() {
+                    "os" => crate::cap_providers::IoMode::Os,
+                    "memory" => crate::cap_providers::IoMode::Memory,
+                    "recorded" => crate::cap_providers::IoMode::Recorded,
+                    _ => return Err(format!("invalid `--io-mode` `{m}` (expected os|memory|recorded)")),
+                };
+            }
+            "--grant-fs" => {
+                let root = next_arg(args, &mut i, "--grant-fs")?;
+                let ro = io_cfg.fs_root.as_ref().is_some_and(|(_, r)| *r);
+                io_cfg.fs_root = Some((std::path::PathBuf::from(root), ro));
+            }
+            "--grant-fs-ro" => {
+                if let Some((_, ro)) = io_cfg.fs_root.as_mut() {
+                    *ro = true;
+                } else {
+                    return Err("--grant-fs-ro requires --grant-fs <dir>".to_owned());
+                }
+            }
+            "--grant-net" => io_cfg.net_grant = Some(next_arg(args, &mut i, "--grant-net")?),
+            "--grant-db" => io_cfg.db_grant = Some(next_arg(args, &mut i, "--grant-db")?),
+            "--record-io" => io_cfg.record_io = Some(std::path::PathBuf::from(next_arg(args, &mut i, "--record-io")?)),
+            "--replay-io" => io_cfg.replay_io = Some(std::path::PathBuf::from(next_arg(args, &mut i, "--replay-io")?)),
             "--json" => json = true,
             f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime run`")),
             pos => {
@@ -702,6 +729,7 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
         record_mode,
         record_policy,
         record_out,
+        io_cfg,
         file: file.ok_or_else(|| "missing <file> for `slime run`".to_owned())?,
         func,
         args: fn_args,

@@ -10,7 +10,7 @@ use std::net::{
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::{
     fnv1a64, ready, resolve_os_rooted_path, ArgsCap, CancelToken, ClockCap, ConsoleCap, Deadline,
@@ -707,7 +707,6 @@ impl NetCap for OsNet {
 
 /// Real OS monotonic & wall clock with deadline timer registration.
 pub struct OsClock {
-    origin: Instant,
     last_ns: u64,
     timers: BTreeMap<u64, Vec<TimerId>>,
     next_timer: u64,
@@ -720,11 +719,10 @@ impl Default for OsClock {
 }
 
 impl OsClock {
-    /// Creates a monotonic OS clock anchored at `Instant::now()`.
+    /// Creates a monotonic OS clock sharing the process-wide `slime_io::monotonic_now_ns` epoch.
     pub fn new() -> Self {
         Self {
-            origin: Instant::now(),
-            last_ns: 0,
+            last_ns: crate::monotonic_now_ns(),
             timers: BTreeMap::new(),
             next_timer: 1,
         }
@@ -733,7 +731,7 @@ impl OsClock {
 
 impl ClockCap for OsClock {
     fn now_ns(&mut self) -> u64 {
-        self.origin.elapsed().as_nanos() as u64
+        crate::monotonic_now_ns()
     }
 
     fn unix_ms(&mut self) -> u64 {

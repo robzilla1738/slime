@@ -1,8 +1,50 @@
 use std::collections::VecDeque;
 
-use slime_mir::TrapCode;
+use slime_mir::{Module, TrapCode, Type};
 
-use crate::value::Value;
+use crate::value::{TableInstance, Value};
+
+/// Normalizes module-specific `EnumId` / `TableId` tags on capability return values
+/// (e.g., generic `Result<T, E>` or byte-buffer `String`/`Vec<u8>` results) against `dst_ty`.
+pub fn normalize_cap_value(module: &Module, dst_ty: &Type, val: &mut Value) {
+    match dst_ty {
+        Type::Enum(eid) => {
+            if let Value::Enum { id, variant, payload } = val {
+                *id = *eid;
+                if let Some(vdef) = module
+                    .enums
+                    .get(eid.index())
+                    .and_then(|e| e.variants.get(*variant as usize))
+                {
+                    for (pty, pv) in vdef.payload.iter().zip(payload.iter_mut()) {
+                        normalize_cap_value(module, pty, pv);
+                    }
+                }
+            }
+        }
+        Type::Table(tid) => match val {
+            Value::Table(tbl) => {
+                tbl.table_id = tid.0;
+            }
+            Value::Array(items) => {
+                if let Some(tdef) = module.table_types.get(tid.0 as usize) {
+                    let mut tbl = TableInstance::new(
+                        tid.0,
+                        None,
+                        vec![("value".to_owned(), tdef.elem_ty.clone())],
+                        items.len() as u32,
+                    );
+                    for item in items.iter() {
+                        let _ = tbl.insert(item.clone());
+                    }
+                    *val = Value::Table(tbl);
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+}
 
 /// Pluggable capability provider trait for `CapabilityCall` instructions.
 /// Tests swap real host providers (`Clock`, `Input`, `Gpu`, etc.) for deterministic mocks.

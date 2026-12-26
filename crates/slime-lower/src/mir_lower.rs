@@ -7360,6 +7360,65 @@ impl<'a> MirLowerCtx<'a> {
             }
         }
 
+        // SockAddr / FsMeta value helpers (`SockAddr.loopback(port)`, `SockAddr.new(ip, port)`, `.ip()`, `.port()`, `.size()`, ...).
+        if let Some(base_ty) = self
+            .check
+            .expr_types
+            .get(&base.id)
+            .map(|t| slime_check::ty::subst_ty(t, &self.type_args))
+        {
+            match (&base_ty, method) {
+                (Ty::TypeRef(inner), "loopback") if matches!(inner.as_ref(), Ty::SockAddr) && args.len() == 1 => {
+                    let port = self.lower_expr(bc, &args[0].value);
+                    let tmp = bc.new_temp(Type::Tuple(vec![Type::U32, Type::U32]), span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(tmp),
+                        rvalue: Rvalue::Aggregate {
+                            kind: AggregateKind::Tuple,
+                            operands: vec![Operand::Const(ConstValue::U32(0x7f00_0001)), port],
+                        },
+                        span,
+                    });
+                    return Operand::Copy(Place::local(tmp));
+                }
+                (Ty::TypeRef(inner), "new") if matches!(inner.as_ref(), Ty::SockAddr) && args.len() == 2 => {
+                    let ip = self.lower_expr(bc, &args[0].value);
+                    let port = self.lower_expr(bc, &args[1].value);
+                    let tmp = bc.new_temp(Type::Tuple(vec![Type::U32, Type::U32]), span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(tmp),
+                        rvalue: Rvalue::Aggregate {
+                            kind: AggregateKind::Tuple,
+                            operands: vec![ip, port],
+                        },
+                        span,
+                    });
+                    return Operand::Copy(Place::local(tmp));
+                }
+                (Ty::SockAddr, "ip" | "port") if args.is_empty() => {
+                    let idx = if method == "ip" { 0 } else { 1 };
+                    let place = self.lower_place(bc, base).unwrap_or_else(|| {
+                        let v = self.lower_expr(bc, base);
+                        let t = bc.new_temp(Type::Tuple(vec![Type::U32, Type::U32]), span);
+                        bc.emit(Statement::Assign { place: Place::local(t), rvalue: Rvalue::Use(v), span });
+                        Place::local(t)
+                    });
+                    return Operand::Copy(place.field(idx));
+                }
+                (Ty::FsMeta, "path_hash" | "dev_inode" | "size" | "mtime_ns") if args.is_empty() => {
+                    let idx = match method { "path_hash" => 0, "dev_inode" => 1, "size" => 2, _ => 3 };
+                    let place = self.lower_place(bc, base).unwrap_or_else(|| {
+                        let v = self.lower_expr(bc, base);
+                        let t = bc.new_temp(Type::Tuple(vec![Type::U64, Type::U64, Type::U64, Type::U64]), span);
+                        bc.emit(Statement::Assign { place: Place::local(t), rvalue: Rvalue::Use(v), span });
+                        Place::local(t)
+                    });
+                    return Operand::Copy(place.field(idx));
+                }
+                _ => {}
+            }
+        }
+
         // Owned linear effect handle calls (`File.read`, `TcpStream.write`, `DbTx.commit`, `DbRows.get_i64`, ...).
         if let Some(Ty::BuiltinHandle(hk)) = self
             .check

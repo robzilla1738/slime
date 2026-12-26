@@ -9,6 +9,7 @@ mod codegen_explain;
 mod commands;
 mod compute;
 mod context;
+mod db_rpc;
 mod debugging;
 mod dev_host;
 mod source_watch;
@@ -118,6 +119,7 @@ fn main() {
             record_mode,
             record_policy,
             record_out,
+            io_cfg,
             file,
             func,
             args,
@@ -131,6 +133,7 @@ fn main() {
             record_mode.as_deref(),
             record_policy.as_deref(),
             record_out.as_deref(),
+            &io_cfg,
             &file,
             func.as_deref(),
             &args,

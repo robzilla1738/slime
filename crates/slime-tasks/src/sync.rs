@@ -4,19 +4,15 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
 
 use crate::frame::{EventHook, RuntimeEvent, TaskError, TaskId};
 
 static NEXT_SYNC_ID: AtomicU64 = AtomicU64::new(1);
-static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
 
-/// Process-local monotonic clock in nanoseconds (`monotonic_abs_ns`), distinct from wall time.
+/// Process-wide monotonic clock in nanoseconds (`monotonic_abs_ns`), shared with `slime-io::OsClock`.
 pub fn monotonic_now_ns() -> u64 {
-    let epoch = MONO_EPOCH.get_or_init(Instant::now);
-    let nanos = epoch.elapsed().as_nanos();
-    u64::try_from(nanos).unwrap_or(u64::MAX)
+    slime_io::monotonic_now_ns()
 }
 
 /// Unique identifier for a synchronization primitive (`Chan` or `Lock`).
