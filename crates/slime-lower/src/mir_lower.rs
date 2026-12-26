@@ -1419,7 +1419,7 @@ impl<'a> MirLowerCtx<'a> {
                         Type::Handle(tid)
                     }
                     BuiltinSym::Tape | BuiltinSym::Run | BuiltinSym::Branch => Type::U64,
-                    BuiltinSym::TapeError => Type::U32,
+                    BuiltinSym::TapeError | BuiltinSym::FmtError => Type::U32,
                     BuiltinSym::DiffWitness => {
                         let inner = args
                             .first()
@@ -1484,13 +1484,23 @@ impl<'a> MirLowerCtx<'a> {
                             };
                         }
                         let cexpr = self.hir.array_const_exprs.get(&hty.id)?;
-                        cexpr
-                            .eval(&|idx| match self.type_args.get(idx as usize) {
-                                Some(Ty::ConstVal(k)) => Some(*k),
-                                _ => None,
-                            })
-                            .ok()
-                            .flatten()
+                        match cexpr.eval(&|idx| match self.type_args.get(idx as usize) {
+                            Some(Ty::ConstVal(k)) => Some(*k),
+                            _ => None,
+                        }) {
+                            Ok(opt) => opt,
+                            Err(reason) => {
+                                self.diagnostics.push(
+                                    Diagnostic::error(format!(
+                                        "invalid array length `{}`: {reason}",
+                                        cexpr.display()
+                                    ))
+                                    .with_code("E0320")
+                                    .with_primary(hty.span, reason),
+                                );
+                                None
+                            }
+                        }
                     })
                     .unwrap_or(0);
                 Type::Array(Box::new(et), n as u32)

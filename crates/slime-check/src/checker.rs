@@ -2092,7 +2092,18 @@ impl<'a> Checker<'a> {
                 let ann_ty = ty.as_ref().map(|t| self.lower_hir_type(t));
                 let init_ty = self.check_expr(init, ann_ty.as_ref());
                 let final_ty = if let Some(ref ann) = ann_ty {
-                    if !self.tctx.unify_coerce(&init_ty, ann) {
+                    if matches!(init.kind, HirExprKind::FormatString { .. })
+                        && self.tctx.resolve(ann) == Ty::Str
+                    {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "format string produces an owned `String`, not borrowed `str`",
+                            )
+                            .with_code("E0301")
+                            .with_primary(init.span, "expected `str`, found `String`")
+                            .with_help("use `String` or `@no_alloc` `fmt_into(mut buf, \"...\")`"),
+                        );
+                    } else if !self.tctx.unify_coerce(&init_ty, ann) {
                         self.type_mismatch(init.span, ann, &init_ty);
                     }
                     ann.clone()
@@ -2917,11 +2928,7 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
-                if expected.is_some_and(|e| self.tctx.resolve(e) == Ty::Str) {
-                    Ty::Str
-                } else {
-                    Ty::String
-                }
+                Ty::String
             }
             HirExprKind::ComptimeFor {
                 binder,

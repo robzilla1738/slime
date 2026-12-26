@@ -96,6 +96,18 @@ pub fn check_dbg_returns_value(x: i32) -> i32 {
     dbg(x + 1i32) * 2i32
 }
 
+pub fn check_unicode_chars_fmt() -> i32 {
+    let e = 'é'
+    let smile = '😀'
+    let s = "{e}-{smile}"
+    let mut buf = [0u8; 16]
+    let Ok(f) = fmt_into(mut buf, "{e}-{smile}") else { return -1i32 }
+    println(e)
+    println(smile)
+    println("aé😀".chars())
+    if s == "é-😀" && f == "é-😀" && f.len() == 7usize { 1i32 } else { 0i32 }
+}
+
 pub fn check_text_methods() -> i32 {
     let raw = "  alpha,beta,gamma  "
     let t = raw.trim()
@@ -274,6 +286,17 @@ fn t08_four_backend_parity_alloc_counts_and_stdout() {
         Value::I32(4095),
         "all 12 UTF-8 str/String method checks must pass"
     );
+    let _ = vm.take_stdout();
+    assert_eq!(
+        vm.call_by_name("check_unicode_chars_fmt", vec![]).expect("vm unicode char fmt"),
+        Value::I32(1),
+        "non-ASCII Ty::Char must UTF-8 encode cleanly in interpolation, fmt_into, and println"
+    );
+    let uni_out = vm.take_stdout();
+    assert!(
+        uni_out.contains('é') && uni_out.contains('😀'),
+        "println(char) must emit valid UTF-8, got: {uni_out:?}"
+    );
 
     // 2. Cranelift JIT (`--jit-verify`).
     let mut session = LiveSession::new(
@@ -435,4 +458,39 @@ fn t08_release_rejects_dbg_and_examples_under_30_lines() {
     let mir = compile_v05(&combined, PointerWidth::W64, BuildProfile::Release);
     let mut vm = Vm::new(&mir);
     assert_eq!(vm.call_by_name("run_examples", vec![]).expect("vm examples"), Value::I32(23));
+
+    // Verifier #184 #1: FormatString always has type `String` (never `str`).
+    let bad_fmt_src = "fn bad(x: i32) { let s: str = \"x={x}\"; let _ = s.len() }";
+    let p1 = parse_with_edition(FileId(0), bad_fmt_src, Edition::V05);
+    let h1 = lower_module(ModuleId(0), &p1.module);
+    let c1 = check_module_for_target(&h1, PointerWidth::W64);
+    assert!(
+        c1.diagnostics
+            .as_slice()
+            .iter()
+            .any(|d| d.code.as_ref().map(|c| c.as_str()) == Some("E0301")),
+        "expected E0301 for `let s: str = \"x={{x}}\"`, got {:?}",
+        c1.diagnostics
+    );
+
+    // Verifier #184 #5: fmt_into ties returned `Ok(str)` loan to `args[0]`.
+    let bad_loan_src = r#"
+fn bad() {
+    let mut buf = [0u8; 8]
+    let Ok(s) = fmt_into(mut buf, "hi") else { return }
+    buf[0usize] = 65u8
+    let _ = s.len()
+}
+"#;
+    let p2 = parse_with_edition(FileId(0), bad_loan_src, Edition::V05);
+    let h2 = lower_module(ModuleId(0), &p2.module);
+    let c2 = check_module_for_target(&h2, PointerWidth::W64);
+    assert!(
+        c2.diagnostics
+            .as_slice()
+            .iter()
+            .any(|d| d.code.as_ref().map(|c| c.as_str()) == Some("E0404")),
+        "expected E0404 aliasing error on buf mutated while fmt_into view is live, got {:?}",
+        c2.diagnostics
+    );
 }

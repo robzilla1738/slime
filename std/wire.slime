@@ -62,7 +62,7 @@ pub fn wire_read_varint_u64(buf: [u8], pos: usize) -> Result<(u64, usize), WireE
     loop {
         let (b, next) = wire_read_u8(buf, p)?
         p = next
-        if shift >= 64u32 {
+        if shift >= 64u32 || (shift == 63u32 && (b & 127u8) > 1u8) {
             return Err(.Overflow)
         }
         let low = (b & 127u8).to_u64()
@@ -186,4 +186,9 @@ test "wire struct roundtrip" {
     let Ok(dec) = wire_decode_struct(buf[0..n], mut zero) else { assert false; return }
     assert dec.ok == sample.ok && dec.id == sample.id && dec.delta == sample.delta
     assert dec.seq == sample.seq && dec.offset == sample.offset
+    let bad = [255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 2u8]
+    match wire_read_varint_u64(bad, 0usize) {
+        Err(WireError.Overflow) => {}
+        _ => { assert false }
+    }
 }

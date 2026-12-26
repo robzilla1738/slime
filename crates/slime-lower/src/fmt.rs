@@ -317,8 +317,8 @@ impl ByteSink {
                 text_type(),
                 Rvalue::Subslice {
                     place: Place::local(one),
-                    start: Operand::Const(ConstValue::U32(0)),
-                    end: Operand::Const(ConstValue::U32(1)),
+                    start: Operand::Const(ConstValue::U64(0)),
+                    end: Operand::Const(ConstValue::U64(1)),
                     mutable: false,
                 },
                 span,
@@ -903,7 +903,101 @@ impl MirLowerCtx<'_> {
                 bc.cur_block = d_bb;
             }
             Ty::Char => {
-                sink.push_byte(bc, Operand::Copy(place.clone()));
+                // UTF-8 encode scalar codepoint (1-4 bytes) into `sink` (and stdout for Print).
+                let cp = Operand::Copy(place.clone());
+                let buf = bc.new_temp(Type::Array(Box::new(Type::U32), 4), span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(buf),
+                    rvalue: Rvalue::Aggregate {
+                        kind: AggregateKind::Array(Type::U32),
+                        operands: vec![Operand::Const(ConstValue::U32(0)); 4],
+                    },
+                    span,
+                });
+                let len = bc.new_temp(Type::U32, span);
+                let is_1 = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Le, lhs: cp.clone(), rhs: Operand::Const(ConstValue::U32(0x7F)) }, span);
+                let b1 = bc.func.add_block();
+                let not1 = bc.func.add_block();
+                let b2 = bc.func.add_block();
+                let not2 = bc.func.add_block();
+                let b3 = bc.func.add_block();
+                let b4 = bc.func.add_block();
+                let done = bc.func.add_block();
+                let emit_put = |bc: &mut BodyCtx, idx: u32, v: Operand| {
+                    let i_l = bc.value_local(Operand::Const(ConstValue::U32(idx)), Type::U32, span);
+                    bc.emit(Statement::Assign { place: Place::local(buf).index(i_l), rvalue: Rvalue::Use(v), span });
+                };
+                bc.fork(is_1, b1, not1, span);
+
+                bc.cur_block = b1;
+                emit_put(bc, 0, cp.clone());
+                bc.emit(Statement::Assign { place: Place::local(len), rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(1))), span });
+                bc.jumps(done);
+
+                bc.cur_block = not1;
+                let is_2 = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Le, lhs: cp.clone(), rhs: Operand::Const(ConstValue::U32(0x7FF)) }, span);
+                bc.fork(is_2, b2, not2, span);
+
+                bc.cur_block = b2;
+                let s0 = bc.value(Type::U32, Rvalue::BinaryOp { op: BinOp::Shr, lhs: cp.clone(), rhs: Operand::Const(ConstValue::U32(6)) }, span);
+                let c0 = bc.value(Type::U32, Rvalue::BinaryOp { op: BinOp::BitOr, lhs: s0, rhs: Operand::Const(ConstValue::U32(0xC0)) }, span);
+                let m1 = bc.value(Type::U32, Rvalue::BinaryOp { op: BinOp::BitAnd, lhs: cp.clone(), rhs: Operand::Const(ConstValue::U32(0x3F)) }, span);
+                let c1 = bc.value(Type::U32, Rvalue::BinaryOp { op: BinOp::BitOr, lhs: m1, rhs: Operand::Const(ConstValue::U32(0x80)) }, span);
+                emit_put(bc, 0, c0);
+                emit_put(bc, 1, c1);
+                bc.emit(Statement::Assign { place: Place::local(len), rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(2))), span });
+                bc.jumps(done);
+
+                bc.cur_block = not2;
+                let is_3 = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Le, lhs: cp.clone(), rhs: Operand::Const(ConstValue::U32(0xFFFF)) }, span);
+                bc.fork(is_3, b3, b4, span);
+
+                bc.cur_block = b3;
+                let s0 = bc.value(Type::U32, Rvalue::BinaryOp { op: BinOp::Shr, lhs: cp.clone(), rhs: Operand::Const(ConstValue::U32(12)) }, span);
+                let c0 = bc.value(Type::U32, Rvalue::BinaryOp { op: BinOp::BitOr, lhs: s0, rhs: Operand::Const(ConstValue::U32(0xE0)) }, span);
+                let s1 = bc.value(Type::U32, Rvalue::BinaryOp { op: BinOp::Shr, lhs: cp.clone(), rhs: Operand::Const(ConstValue::U32(6)) }, span);
+                let m1 = bc.value(Type::U32, Rvalue::BinaryOp { op: BinOp::BitAnd, lhs: s1, rhs: Operand::Const(ConstValue::U32(0x3F)) }, span);
+                let c1 = bc.value(Type::U32, Rvalue::BinaryOp { op: BinOp::BitOr, lhs: m1, rhs: Operand::Const(ConstValue::U32(0x80)) }, span);
+                let m2 = bc.value(Type::U32, Rvalue::BinaryOp { op: BinOp::BitAnd, lhs: cp.clone(), rhs: Operand::Const(ConstValue::U32(0x3F)) }, span);
+                let c2 = bc.value(Type::U32, Rvalue::BinaryOp { op: BinOp::BitOr, lhs: m2, rhs: Operand::Const(ConstValue::U32(0x80)) }, span);
+                emit_put(bc, 0, c0);
+                emit_put(bc, 1, c1);
+                emit_put(bc, 2, c2);
+                bc.emit(Statement::Assign { place: Place::local(len), rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(3))), span });
+                bc.jumps(done);
+
+                bc.cur_block = b4;
+                let s0 = bc.value(Type::U32, Rvalue::BinaryOp { op: BinOp::Shr, lhs: cp.clone(), rhs: Operand::Const(ConstValue::U32(18)) }, span);
+                let c0 = bc.value(Type::U32, Rvalue::BinaryOp { op: BinOp::BitOr, lhs: s0, rhs: Operand::Const(ConstValue::U32(0xF0)) }, span);
+                let s1 = bc.value(Type::U32, Rvalue::BinaryOp { op: BinOp::Shr, lhs: cp.clone(), rhs: Operand::Const(ConstValue::U32(12)) }, span);
+                let m1 = bc.value(Type::U32, Rvalue::BinaryOp { op: BinOp::BitAnd, lhs: s1, rhs: Operand::Const(ConstValue::U32(0x3F)) }, span);
+                let c1 = bc.value(Type::U32, Rvalue::BinaryOp { op: BinOp::BitOr, lhs: m1, rhs: Operand::Const(ConstValue::U32(0x80)) }, span);
+                let s2 = bc.value(Type::U32, Rvalue::BinaryOp { op: BinOp::Shr, lhs: cp.clone(), rhs: Operand::Const(ConstValue::U32(6)) }, span);
+                let m2 = bc.value(Type::U32, Rvalue::BinaryOp { op: BinOp::BitAnd, lhs: s2, rhs: Operand::Const(ConstValue::U32(0x3F)) }, span);
+                let c2 = bc.value(Type::U32, Rvalue::BinaryOp { op: BinOp::BitOr, lhs: m2, rhs: Operand::Const(ConstValue::U32(0x80)) }, span);
+                let m3 = bc.value(Type::U32, Rvalue::BinaryOp { op: BinOp::BitAnd, lhs: cp, rhs: Operand::Const(ConstValue::U32(0x3F)) }, span);
+                let c3 = bc.value(Type::U32, Rvalue::BinaryOp { op: BinOp::BitOr, lhs: m3, rhs: Operand::Const(ConstValue::U32(0x80)) }, span);
+                emit_put(bc, 0, c0);
+                emit_put(bc, 1, c1);
+                emit_put(bc, 2, c2);
+                emit_put(bc, 3, c3);
+                bc.emit(Statement::Assign { place: Place::local(len), rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(4))), span });
+                bc.jumps(done);
+
+                bc.cur_block = done;
+                let end_u64 = emit_cast(bc, CastKind::U32ToU64, Operand::copy_local(len), Type::U64, span);
+                let sl = bc.new_temp(text_type(), span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(sl),
+                    rvalue: Rvalue::Subslice {
+                        place: Place::local(buf),
+                        start: Operand::Const(ConstValue::U64(0)),
+                        end: end_u64,
+                        mutable: false,
+                    },
+                    span,
+                });
+                sink.push_slice(bc, &Place::local(sl), span);
             }
             Ty::Str => {
                 sink.push_slice(bc, place, span);

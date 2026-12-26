@@ -503,6 +503,11 @@ fn t09_negative_reflection_and_const_generic_diagnostics() {
             "fn bad<const N: usize>() -> [i32; N / 0] { [0i32; N / 0] }\nfn main() { let _ = bad::<4usize>() }",
             "E0320",
         ),
+        (
+            "const generic overflow in param type position",
+            "fn take<const N: usize>(xs: [i32; N + 1]) -> i32 { xs[0usize] }\nfn main() { let _ = take::<18446744073709551615usize>([0i32; 0]) }",
+            "E0320",
+        ),
     ];
     for (label, src, want) in cases {
         if want.is_empty() {

@@ -221,8 +221,8 @@ impl MirLowerCtx<'_> {
                     slice_ty,
                     Rvalue::Subslice {
                         place: Place::local(arr),
-                        start: Operand::Const(ConstValue::U32(0)),
-                        end: Operand::Const(ConstValue::U32(n)),
+                        start: Operand::Const(ConstValue::U64(0)),
+                        end: Operand::Const(ConstValue::U64(u64::from(n))),
                         mutable: false,
                     },
                     span,

@@ -1299,6 +1299,18 @@ impl<'a> LoanAnalyzer<'a> {
                     }
                     return;
                 }
+                if matches!(
+                    &callee.kind,
+                    HirExprKind::Path {
+                        res: Resolution::Builtin(BuiltinSym::FnFmtInto),
+                        ..
+                    }
+                ) {
+                    if let Some(arg) = args.first() {
+                        self.add_place_loan(&arg.value, false, expr.span, out);
+                    }
+                    return;
+                }
                 if let HirExprKind::Path {
                     res: Resolution::Def(did),
                     ..
