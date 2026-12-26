@@ -543,8 +543,21 @@ pub fn cmd_new(name: &str, template: ProjectTemplate) -> Result<i32, String> {
     fs::write(dir.join(".gitignore"), ProjectTemplate::gitignore())
         .map_err(|e| format!("failed to write .gitignore: {e}"))?;
     let entry = template.entry_file();
-    fs::write(dir.join(entry), template.source(name))
+    let entry_path = dir.join(entry);
+    if let Some(parent) = entry_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create `{}`: {e}", parent.display()))?;
+    }
+    fs::write(&entry_path, template.source(name))
         .map_err(|e| format!("failed to write {entry}: {e}"))?;
+    for (rel, content) in template.extra_files(name) {
+        let p = dir.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create `{}`: {e}", parent.display()))?;
+        }
+        fs::write(&p, content).map_err(|e| format!("failed to write {rel}: {e}"))?;
+    }
     println!("Created Slime project `{name}` ({entry}).");
     Ok(0)
 }
@@ -775,10 +788,13 @@ pub fn cmd_fmt(path: &str, check: bool, json: bool) -> Result<i32, String> {
     Ok(if rep.errors > 0 { 1 } else { 0 })
 }
 
-/// `slime run <file> [--fn F] [--arg T:V] [--backend vm|jit|native] [--jit-verify] [--json]`
+/// `slime run <file|pkg> [--record off|failed|all] [--record-policy TOML] [--record-out PATH] [--fn F] [--arg T:V] [--backend vm|jit|native] [--jit-verify] [--json]`
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_run(
     record_clock: bool,
+    record_mode_opt: Option<&str>,
+    record_policy_opt: Option<&str>,
+    record_out_opt: Option<&str>,
     file: &str,
     func_opt: Option<&str>,
     raw_args: &[String],
@@ -789,7 +805,7 @@ pub fn cmd_run(
     json: bool,
 ) -> Result<i32, String> {
     let mut sources = SourceMap::new();
-    let (lockfile, mir, _loaded_libs) = if let Some(pkg_dir) = resolve_package_dir(file) {
+    let (lockfile, mir, _loaded_libs, source_bytes) = if let Some(pkg_dir) = resolve_package_dir(file) {
         let pkg = compile_package_with_sources(
             &pkg_dir,
             &CompilePkgOptions {
@@ -802,13 +818,24 @@ pub fn cmd_run(
         )
         .map_err(|diags| render_mapped_diags(&sources, &diags, json))?;
         let libs = crate::ffi_links::preload_trusted_links(&pkg.graph)?;
-        (Some(pkg.lockfile), pkg.mir, libs)
+        let bytes = pkg.lockfile.to_toml().into_bytes();
+        (Some(pkg.lockfile), pkg.mir, libs, bytes)
     } else {
         let source = read_source(file)?;
         let mir = compile_verified_mir(file, &source)?;
+        let bytes = source.as_bytes().to_vec();
         sources.add_file(file, source);
-        (None, mir, Vec::new())
+        (None, mir, Vec::new(), bytes)
     };
+    let explicit_record_mode = match record_mode_opt {
+        Some(raw) => Some(slime_replay::policy::RecordMode::parse(raw)?),
+        None => None,
+    };
+    // Default recording is strictly OFF unless explicitly requested via `--record failed|all`,
+    // `--save-run`, or `--record-clock`.
+    let legacy_trace_enabled = !no_record
+        && explicit_record_mode != Some(slime_replay::policy::RecordMode::Off)
+        && (save_run.is_some() || record_clock);
     let target_name = match func_opt {
         Some(n) => n.to_owned(),
         None => {
@@ -858,11 +885,11 @@ pub fn cmd_run(
             let mut observed = crate::v05_cli::VmRecording::new(&mir, &sources, 0);
             observed.lockfile = lockfile.as_ref();
             observed.record_clock = record_clock;
-            let hook = observed.trace.hook(!no_record);
+            let hook = observed.trace.hook(legacy_trace_enabled);
             match vm.call_by_name_with_caps(&target_name, vals, &mut host_caps, hook) {
                 Ok(v) => {
                     let stdout = vm.take_stdout();
-                    if !no_record {
+                    if legacy_trace_enabled {
                         if let Some(save_raw) = save_run {
                             let save_override = Some(save_raw).filter(|s| !s.is_empty());
                             if let Err(e) = crate::v05_cli::save_crash_slimerun(&crate::v05_cli::CrashRecord {
@@ -894,7 +921,7 @@ pub fn cmd_run(
                         print!("{stdout}");
                     }
                     let mut saved_note = String::new();
-                    if !no_record {
+                    if legacy_trace_enabled {
                         observed.trap(&vm, span, &target_name);
                         let save_override = save_run.filter(|s| !s.is_empty());
                         let trap_kind = recorded_trap_kind(code);
@@ -922,6 +949,26 @@ pub fn cmd_run(
                                 }
                             }
                         }
+                    } else if let Some(mode) = explicit_record_mode {
+                        let handler_fn = if mir.func_by_name("handle_request").is_some() {
+                            "handle_request"
+                        } else {
+                            &target_name
+                        };
+                        match crate::v05_cli::request::record_service_run_if_enabled(
+                            mode,
+                            record_policy_opt,
+                            record_out_opt,
+                            file,
+                            handler_fn,
+                            &mir,
+                            &source_bytes,
+                            true,
+                        ) {
+                            Ok(Some(p)) => saved_note = format!(" (saved .slimerun: {p})"),
+                            Ok(None) => {}
+                            Err(e) => saved_note = format!(" (failed to save .slimerun: {e})"),
+                        }
                     }
                     return Err(format!("vm trap {code:?} ({}): {message}{saved_note}", code as u32));
                 }
@@ -942,7 +989,7 @@ pub fn cmd_run(
             if jit_verify {
                 jit_opts = jit_opts.with_verify(true);
             }
-            let mut session = LiveSession::new(mir, jit_opts).map_err(|e| e.to_string())?;
+            let mut session = LiveSession::new(mir.clone(), jit_opts).map_err(|e| e.to_string())?;
             match session.call_by_name(&target_name, vals) {
                 Ok(v) => ("jit", format_value(&v), value_to_json(&v), session.take_stdout()),
                 Err(e) => {
@@ -1039,9 +1086,38 @@ pub fn cmd_run(
         }
     };
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let recorded_path = if let Some(mode) = explicit_record_mode {
+        let handler_fn = if mir.func_by_name("handle_request").is_some() {
+            "handle_request"
+        } else {
+            &target_name
+        };
+        let is_failed = val_str != "0" && target_name == "main" && ret_ty == MirType::I32;
+        crate::v05_cli::request::record_service_run_if_enabled(
+            mode,
+            record_policy_opt,
+            record_out_opt,
+            file,
+            handler_fn,
+            &mir,
+            &source_bytes,
+            is_failed,
+        )?
+    } else {
+        None
+    };
     if json {
+        let extra = if let Some(mode) = explicit_record_mode {
+            let rec_j = recorded_path
+                .as_deref()
+                .map(|p| format!("\"{}\"", json_escape(p)))
+                .unwrap_or_else(|| "null".to_owned());
+            format!(",\"schema_version\":1,\"command\":\"run\",\"record_mode\":\"{}\",\"recording\":{rec_j},\"error_code\":\"OK\"", mode.as_str())
+        } else {
+            String::new()
+        };
         println!(
-            "{{\"backend\":\"{backend_name}\",\"fn\":\"{}\",\"result\":{val_json},\"stdout\":\"{}\",\"elapsed_ms\":{elapsed_ms:.3}}}",
+            "{{\"backend\":\"{backend_name}\",\"fn\":\"{}\",\"result\":{val_json},\"stdout\":\"{}\",\"elapsed_ms\":{elapsed_ms:.3}{extra}}}",
             json_escape(&target_name),
             json_escape(&printed)
         );
@@ -1066,6 +1142,35 @@ fn recorded_trap_kind(code: TrapCode) -> slime_debug::TrapKind {
         }
         _ => slime_debug::TrapKind::Assertion,
     }
+}
+
+/// Shared in-process `slime test --plan --json` entry point for CLI and MCP.
+pub(crate) fn test_plan_render(file: &str, offline: bool) -> Result<(i32, String), String> {
+    let start = Instant::now();
+    let mut program = match compile_tests(file, false, offline, true, false, false) {
+        Ok(program) => program,
+        Err(TestCompileError::Diagnostics(diagnostics)) => return Ok((1, diagnostics)),
+        Err(error) => return Err(error.into_message()),
+    };
+    let mut summary = String::new();
+    let code = run_tests(
+        0,
+        &mut program,
+        file,
+        None,
+        TestBackend::Vm,
+        false,
+        false,
+        64,
+        0,
+        None,
+        true,
+        crate::test_plan::Mode::Observe,
+        true,
+        start,
+        &mut summary,
+    )?;
+    Ok((code, summary))
 }
 
 /// `slime test <file|pkg> [--filter PAT] [--backend vm|jit] [--jit-verify] [--gpu-oracle] [--fuzz-cases N] [--seed S] [--locked] [--offline] [--json]`
@@ -1534,8 +1639,15 @@ fn run_tests(
     let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
 
     if json {
+        let plan_extra = if plan != Mode::Full {
+            let mode_s = if plan == Mode::Observe { "observe" } else { "reuse" };
+            let (err_code, exit_code) = if failed == 0 { ("OK", 0) } else { ("E_TEST_FAILED", 1) };
+            format!(",\"schema_version\":1,\"command\":\"test_plan\",\"mode\":\"{mode_s}\",\"error_code\":\"{err_code}\",\"exit_code\":{exit_code}")
+        } else {
+            String::new()
+        };
         *summary = format!(
-            "{{\"file\":\"{}\",\"backend\":\"{backend_name}\",\"jit_verify\":{effective_verify},\"gpu_oracle\":{gpu_oracle},\"passed\":{passed},\"failed\":{failed},\"executed\":{executed},\"reused\":{reused},\"elapsed_ms\":{total_ms:.3},\"tests\":{results_json}}}",
+            "{{\"file\":\"{}\",\"backend\":\"{backend_name}\",\"jit_verify\":{effective_verify},\"gpu_oracle\":{gpu_oracle},\"passed\":{passed},\"failed\":{failed},\"executed\":{executed},\"reused\":{reused},\"elapsed_ms\":{total_ms:.3}{plan_extra},\"tests\":{results_json}}}",
             json_escape(file)
         );
     } else {

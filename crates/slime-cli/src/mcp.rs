@@ -76,10 +76,22 @@ const TOOLS: &[ToolSpec] = &[
         handler: tool_query_slimerun,
     },
     ToolSpec {
+        name: "slime_rewind",
+        description: "Rewind a recorded .slimerun session offline using checkpoint restore and step-back.",
+        schema_json: r#"{"type":"object","properties":{"path":{"type":"string"},"request":{"type":"string"},"at":{"type":"string"},"step_back":{"type":"integer","minimum":0}},"required":["path"]}"#,
+        handler: tool_rewind,
+    },
+    ToolSpec {
         name: "slime_prove",
-        description: "Check a scalar VM repair against an independent typed expectation. sims requests alternative sibling task orders.",
-        schema_json: r#"{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"original":{"type":"string"},"expect":{"type":"string"},"sims":{"type":"integer","minimum":0},"continue_sim":{"type":"boolean"}},"required":["path"]}"#,
+        description: "Check a candidate offline against a .slimerun recording and optional contract/expectation. Refuses live I/O self-grants and contract edits.",
+        schema_json: r#"{"type":"object","properties":{"path":{"type":"string"},"candidate":{"type":"string"},"source":{"type":"string"},"original":{"type":"string"},"expect":{"type":"string"},"emit_test":{"type":"string"},"sims":{"type":"integer","minimum":0},"continue_sim":{"type":"boolean"}},"required":["path"]}"#,
         handler: tool_prove,
+    },
+    ToolSpec {
+        name: "slime_test_plan",
+        description: "Run tests with dependency/reuse planning (`slime test --plan --json`).",
+        schema_json: r#"{"type":"object","properties":{"path":{"type":"string"},"offline":{"type":"boolean"}},"required":["path"]}"#,
+        handler: tool_test_plan,
     },
     ToolSpec {
         name: "slime_keep",
@@ -404,8 +416,88 @@ fn simulation_count(args: &JsonValue) -> Result<usize, String> {
     Ok(sim)
 }
 
+fn check_mcp_refusals(args: &JsonValue) -> Option<(String, bool)> {
+    let is_forbidden_flag_set = |key: &str| {
+        matches!(
+            args.get(key),
+            Some(v) if !matches!(v, JsonValue::Bool(false) | JsonValue::Null)
+        )
+    };
+    for key in ["grant_live", "allow_live_io", "live_access", "enable_network", "enable_fs"] {
+        if is_forbidden_flag_set(key) {
+            return Some((
+                format!(
+                    r#"{{"schema_version":3,"verdict":"fail","error_code":"E_REFUSED_LIVE_GRANT","exit_code":1,"refused":true,"detail":"MCP refused self-granting live capability flag `{key}`"}}"#
+                ),
+                true,
+            ));
+        }
+    }
+    for key in ["modify_contract", "update_expected", "approve_expected", "overwrite_contract"] {
+        if is_forbidden_flag_set(key) {
+            return Some((
+                format!(
+                    r#"{{"schema_version":3,"verdict":"fail","error_code":"E_REFUSED_CONTRACT_MUTATION","exit_code":1,"refused":true,"detail":"MCP refused expected-contract mutation flag `{key}`"}}"#
+                ),
+                true,
+            ));
+        }
+    }
+    None
+}
+
+fn tool_rewind(args: &JsonValue) -> Result<(String, bool), String> {
+    if let Some(refused) = check_mcp_refusals(args) {
+        return Ok(refused);
+    }
+    let path = req_str(args, "path")?;
+    let request = args.get("request").and_then(JsonValue::as_str);
+    let at = args.get("at").and_then(JsonValue::as_str);
+    let step_back = args.get("step_back").and_then(JsonValue::as_usize).unwrap_or(0);
+    let (code, text) = crate::v05_cli::request::rewind_render(path, request, at, step_back, true)?;
+    Ok((text, code != 0))
+}
+
 fn tool_prove(args: &JsonValue) -> Result<(String, bool), String> {
-    let (code, text) = crate::v05_cli::prove_render(replay_input(args)?, simulation_count(args)?, true)?;
+    if let Some(refused) = check_mcp_refusals(args) {
+        return Ok(refused);
+    }
+    let path = req_str(args, "path")?;
+    if crate::v05_cli::request::is_slimerun02_file(path) {
+        let candidate = args
+            .get("candidate")
+            .or_else(|| args.get("source"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or(path);
+        let expect = args.get("expect").and_then(JsonValue::as_str);
+        let emit_test = args.get("emit_test").and_then(JsonValue::as_str);
+        let (code, text) =
+            crate::v05_cli::request::prove_v007_render(path, candidate, expect, emit_test, true)?;
+        return Ok((text, code != 0));
+    }
+    let input = crate::v05_cli::ReplayInput {
+        path,
+        source: args
+            .get("candidate")
+            .or_else(|| args.get("source"))
+            .and_then(JsonValue::as_str),
+        original: args.get("original").and_then(JsonValue::as_str),
+        expect: args.get("expect").and_then(JsonValue::as_str),
+    };
+    let (code, text) = crate::v05_cli::prove_render(input, simulation_count(args)?, true)?;
+    Ok((text, code != 0))
+}
+
+fn tool_test_plan(args: &JsonValue) -> Result<(String, bool), String> {
+    if let Some(refused) = check_mcp_refusals(args) {
+        return Ok(refused);
+    }
+    let path = req_str(args, "path")?;
+    let offline = match args.get("offline") {
+        Some(JsonValue::Bool(b)) => *b,
+        _ => true,
+    };
+    let (code, text) = crate::commands::test_plan_render(path, offline)?;
     Ok((text, code != 0))
 }
 

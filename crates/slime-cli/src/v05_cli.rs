@@ -3,6 +3,7 @@
 
 mod assertion;
 mod assertion_operands;
+pub(crate) mod request;
 mod schedules;
 pub(crate) use schedules::Exploration;
 mod trace;

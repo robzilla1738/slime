@@ -17,11 +17,25 @@ static uint64_t fnv1a64(const uint8_t *data, size_t len) {
 }
 
 static int valid_event_kind(uint16_t k) {
-    return (k >= 1 && k <= 3) || (k >= 16 && k <= 21);
+    return (k >= 1 && k <= 12) || (k >= 16 && k <= 29);
 }
 
 static int is_compact_sync_kind(uint16_t k) {
     return k >= 16u;
+}
+
+uint64_t slime_handle_pack(uint32_t generation, uint32_t slot) {
+    if (generation == 0u || slot == 0u) return 0ULL;
+    return (((uint64_t)generation) << 32) | (uint64_t)slot;
+}
+
+int slime_handle_unpack(uint64_t raw, uint32_t *out_generation, uint32_t *out_slot) {
+    uint32_t gen = (uint32_t)(raw >> 32);
+    uint32_t slot = (uint32_t)(raw & 0xffffffffULL);
+    if (gen == 0u || slot == 0u) return 0;
+    if (out_generation) *out_generation = gen;
+    if (out_slot) *out_slot = slot;
+    return 1;
 }
 
 int slime_task_ring_init(slime_task_ring_t *r, uint32_t task_id, size_t word_cap) {

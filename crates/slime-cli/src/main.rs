@@ -115,6 +115,9 @@ fn main() {
         Command::Fmt { file, check, json } => commands::cmd_fmt(&file, check, json),
         Command::Run {
             record_clock,
+            record_mode,
+            record_policy,
+            record_out,
             file,
             func,
             args,
@@ -125,6 +128,9 @@ fn main() {
             json,
         } => commands::cmd_run(
             record_clock,
+            record_mode.as_deref(),
+            record_policy.as_deref(),
+            record_out.as_deref(),
             &file,
             func.as_deref(),
             &args,
@@ -404,19 +410,56 @@ fn main() {
             json,
         ),
         Command::Dap { path } => v05_cli::cmd_dap(path.as_deref()),
+        Command::Rewind {
+            path,
+            request,
+            at,
+            step_back,
+            json,
+        } => v05_cli::request::rewind_render(&path, request.as_deref(), at.as_deref(), step_back, json).map(|(code, text)| {
+            println!("{text}");
+            code
+        }),
         Command::Prove {
-            path, source, original, expect, continue_sim, sims, json,
+            path, source, original, expect, emit_test, continue_sim, sims, json,
         } => {
-            let input = v05_cli::ReplayInput {
-                path: &path,
-                source: source.as_deref(),
-                original: original.as_deref(),
-                expect: expect.as_deref(),
-            };
-            v05_cli::prove_render(input, sims.max(usize::from(continue_sim)), json).map(|(code, text)| {
-                println!("{text}");
-                code
-            })
+            if v05_cli::request::is_slimerun02_file(&path) {
+                match source.as_deref() {
+                    None => {
+                        let msg = "missing `--candidate <pkg>` for SLMRUN02 proof";
+                        if json {
+                            println!(
+                                r#"{{"schema_version":3,"command":"prove","verdict":"inconclusive","error_code":"E_INCONCLUSIVE_MISSING_INPUT","exit_code":4,"detail":"{msg}","sim_runs_passed":0}}"#
+                            );
+                        } else {
+                            eprintln!("error: {msg}");
+                        }
+                        Ok(4)
+                    }
+                    Some(candidate) => v05_cli::request::prove_v007_render(
+                        &path,
+                        candidate,
+                        expect.as_deref(),
+                        emit_test.as_deref(),
+                        json,
+                    )
+                    .map(|(code, text)| {
+                        println!("{text}");
+                        code
+                    }),
+                }
+            } else {
+                let input = v05_cli::ReplayInput {
+                    path: &path,
+                    source: source.as_deref(),
+                    original: original.as_deref(),
+                    expect: expect.as_deref(),
+                };
+                v05_cli::prove_render(input, sims.max(usize::from(continue_sim)), json).map(|(code, text)| {
+                    println!("{text}");
+                    code
+                })
+            }
         }
         Command::KeepSlimerun {
             sims,
