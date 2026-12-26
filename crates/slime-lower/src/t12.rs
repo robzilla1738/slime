@@ -275,9 +275,29 @@ impl<'a> MirLowerCtx<'a> {
                 cb.entry_block = entry;
                 let mut cbc = BodyCtx::empty(cb, entry);
                 cbc.is_ref_param.insert(p_ml, true);
+                let mut bound = Vec::new();
                 if let Some((_, pat, _)) = params.first() {
                     if let HirPatternKind::Binding { local, .. } = &pat.kind {
+                        bound.push(*local);
                         cbc.locals.insert(*local, p_ml);
+                    }
+                }
+                let mut free = Vec::new();
+                collect_free_locals_expr(body, &bound, &mut free);
+                for hl in free {
+                    if bc.locals.contains_key(&hl) {
+                        let name = self.hir.local(hl).map_or("?", |l| l.name.as_str());
+                        self.diagnostics.push(
+                            slime_diagnostics::Diagnostic::error(format!(
+                                "`Lock.with` closure cannot capture outer local `{name}`"
+                            ))
+                            .with_code("E0323")
+                            .with_primary(
+                                slime_diagnostics::Span::new(slime_diagnostics::FileId(span.file), span.start, span.end),
+                                "pass values through the locked state or compute outside `with`",
+                            ),
+                        );
+                        return Some(Operand::Const(ConstValue::I64(0)));
                     }
                 }
                 let ret_v = self.lower_expr_coerced(&mut cbc, body, &Type::I64, span);
@@ -338,24 +358,41 @@ impl<'a> MirLowerCtx<'a> {
             return Operand::Const(ConstValue::Unit);
         }
 
-        // Collect at most 1 shared handle (`u64`) captured across tasks so VM, Cranelift, native,
-        // and wasm32 all receive the exact same portable `ctx: u64` handle without raw ptr casts.
-        let mut shared_hl: Option<HirLocal> = None;
+        // Collect every distinct outer local captured across tasks. `TaskScopeRun` carries a single
+        // portable `ctx: u64` handle across VM, Cranelift, native, and wasm32; reject extra or
+        // non-`u64` captures explicitly with `E0323` instead of dropping them.
+        let mut captured: Vec<HirLocal> = Vec::new();
         for b in &spawn_bodies {
             let mut free = Vec::new();
             collect_free_locals_expr(b, &[], &mut free);
             for hl in free {
-                if let Some(&ml) = bc.locals.get(&hl) {
-                    if bc.func.locals[ml.index()].ty == Type::U64 {
-                        shared_hl = Some(hl);
-                        break;
-                    }
+                if bc.locals.contains_key(&hl) && !captured.contains(&hl) {
+                    captured.push(hl);
                 }
             }
-            if shared_hl.is_some() {
-                break;
-            }
         }
+        let shared_hl: Option<HirLocal> = match captured.as_slice() {
+            [] => None,
+            [only] if bc.func.locals[bc.locals[only].index()].ty == Type::U64 => Some(*only),
+            _ => {
+                let names: Vec<&str> = captured
+                    .iter()
+                    .map(|hl| self.hir.local(*hl).map_or("?", |l| l.name.as_str()))
+                    .collect();
+                self.diagnostics.push(
+                    slime_diagnostics::Diagnostic::error(format!(
+                        "`tasks` scope captures unsupported locals ({}); at most one shared `u64` handle is supported",
+                        names.join(", ")
+                    ))
+                    .with_code("E0323")
+                    .with_primary(
+                        slime_diagnostics::Span::new(slime_diagnostics::FileId(span.file), span.start, span.end),
+                        "combine shared state into one `AtomicU64`/`AtomicBool`/`Chan`/`Lock`",
+                    ),
+                );
+                return Operand::Const(ConstValue::Unit);
+            }
+        };
         let ctx_op = shared_hl
             .and_then(|hl| bc.locals.get(&hl).copied())
             .map(Operand::copy_local)
@@ -464,7 +501,7 @@ impl<'a> MirLowerCtx<'a> {
             }
             _ => return Operand::Const(zero),
         };
-        let acc = bc.value_local(Operand::Const(zero), elem_ty.clone(), span);
+        let acc = bc.value_local(Operand::Const(zero.clone()), elem_ty.clone(), span);
         let i_ml = bc.value_local(Operand::Const(ConstValue::U32(0)), Type::U32, span);
         let head = bc.func.add_block();
         let loop_bb = bc.func.add_block();
@@ -484,7 +521,7 @@ impl<'a> MirLowerCtx<'a> {
                 saved.push((*local, bc.locals.insert(*local, target)));
             }
         }
-        let val = self.lower_block_coerced(bc, body, Some(&elem_ty)).unwrap_or(Operand::Const(ConstValue::I32(0)));
+        let val = self.lower_block_coerced(bc, body, Some(&elem_ty)).unwrap_or(Operand::Const(zero));
         let op = if is_float { BinOp::FAdd } else { BinOp::WrapAdd };
         let next_acc = bc.value(elem_ty, Rvalue::BinaryOp { op, lhs: Operand::copy_local(acc), rhs: val }, span);
         bc.emit(Statement::Assign { place: Place::local(acc), rvalue: Rvalue::Use(next_acc), span });
@@ -533,20 +570,24 @@ impl<'a> MirLowerCtx<'a> {
             HirPatternKind::Binding { local, .. } => Some(*local),
             _ => None,
         });
-        let cap_hl = free_hls.into_iter().find(|hl| {
-            Some(*hl) != binder_hl
-                && bc.locals.get(hl).is_some_and(|&ml| bc.func.locals[ml.index()].ty == Type::U64)
-        });
-        // Use `user_ctx` for a captured `u64` when `lo` is constant, or for runtime `lo` itself
-        // so `i = lo + k` stays exact inside every `ParForReduce` worker leaf.
-        let (ctx_op, lo_from_ctx) = if lo_const.is_some() {
-            let op = cap_hl
-                .and_then(|hl| bc.locals.get(&hl).copied())
-                .map(Operand::copy_local)
-                .unwrap_or(Operand::Const(ConstValue::U64(0)));
-            (op, false)
-        } else if cap_hl.is_none() {
-            (Operand::copy_local(bc.value_local(lo_u64.clone(), Type::U64, span)), true)
+        let mut captured: Vec<HirLocal> = Vec::new();
+        for hl in free_hls {
+            if Some(hl) != binder_hl && bc.locals.contains_key(&hl) && !captured.contains(&hl) {
+                captured.push(hl);
+            }
+        }
+        // Use `user_ctx` for a single captured `u64` when `lo` is constant, or for runtime `lo`
+        // itself when there are no captures; otherwise run the exact deterministic range loop so
+        // no outer capture is ever silently dropped.
+        let (cap_hl, ctx_op, lo_from_ctx) = if lo_const.is_some() && captured.is_empty() {
+            (None, Operand::Const(ConstValue::U64(0)), false)
+        } else if lo_const.is_some()
+            && captured.len() == 1
+            && bc.func.locals[bc.locals[&captured[0]].index()].ty == Type::U64
+        {
+            (Some(captured[0]), Operand::copy_local(bc.locals[&captured[0]]), false)
+        } else if lo_const.is_none() && captured.is_empty() {
+            (None, Operand::copy_local(bc.value_local(lo_u64.clone(), Type::U64, span)), true)
         } else {
             return self.lower_par_for_range_seq(bc, SeqRange { binder_hl, lo_u64, hi_u64, body, elem_ty, is_float, zero }, span);
         };

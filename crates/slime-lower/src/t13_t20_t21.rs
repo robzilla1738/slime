@@ -114,7 +114,20 @@ impl<'a> MirLowerCtx<'a> {
             .clone()
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_default();
-        let bytes = std::fs::read(base.join(raw)).unwrap_or_default();
+        let bytes = match std::fs::read(base.join(raw)) {
+            Ok(b) => b,
+            Err(e) => {
+                self.diagnostics.push(
+                    slime_diagnostics::Diagnostic::error(format!("cannot read embedded asset `{raw}`: {e}"))
+                        .with_code("E0333")
+                        .with_primary(
+                            slime_diagnostics::Span::new(slime_diagnostics::FileId(span.file), span.start, span.end),
+                            "embedded asset unreadable at lowering time",
+                        ),
+                );
+                return bc.value(text_type(), Rvalue::StaticBytes(Vec::new()), span);
+            }
+        };
         bc.value(text_type(), Rvalue::StaticBytes(bytes), span)
     }
 

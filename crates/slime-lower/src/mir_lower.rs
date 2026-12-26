@@ -2929,6 +2929,12 @@ impl<'a> MirLowerCtx<'a> {
                                     bc.moved_owned.remove(&place.local);
                                 }
                             }
+                        } else if place.is_plain_local() && bc.conc_locals.contains_key(&place.local) {
+                            t10::mark_moved_expr(bc, value);
+                            if !bc.moved_owned.contains(&place.local) {
+                                let _ = self.emit_conc_drop_local(bc, place.local, span);
+                            }
+                            bc.moved_owned.remove(&place.local);
                         }
                     }
                     bc.emit(Statement::Assign {
@@ -5897,7 +5903,11 @@ impl<'a> MirLowerCtx<'a> {
         }
         // Capture every by-value place now, including plain locals.
         // A later argument may mutate its source before the call.
-        if param_mode == ParamMode::Take && t10::t10_owned_contains(&self.module, &arg_ty) {
+        let is_conc_arg = matches!(
+            self.check.expr_types.get(&expr.id),
+            Some(Ty::AtomicU64 | Ty::AtomicBool | Ty::Chan(_) | Ty::Lock(_))
+        );
+        if param_mode == ParamMode::Take && (t10::t10_owned_contains(&self.module, &arg_ty) || is_conc_arg) {
             t10::mark_moved_expr(bc, expr);
         }
         let arg_op = if is_window {

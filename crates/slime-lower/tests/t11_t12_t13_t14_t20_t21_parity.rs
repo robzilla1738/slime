@@ -760,3 +760,151 @@ fn format_source_idempotent_for_new_contextual_syntax() {
         assert_eq!(once, twice, "formatter not idempotent:\nonce:\n{once}\ntwice:\n{twice}");
     }
 }
+
+#[test]
+fn verifier_225_regression_tests() {
+    // Item 1: unrelated `@on_cancel` fn in module must NOT suppress E0423 on another fn.
+    let global_on_cancel = r#"
+@on_cancel
+fn unused_cleanup() {}
+@linear struct Handle { id: i32 }
+pub fn f(h: Handle) {
+    tasks {
+        spawn { let _k = h }
+    }
+}
+"#;
+    let codes = diag_codes(&check_diags(global_on_cancel, Edition::V05, None, false));
+    assert!(codes.iter().any(|c| c == "E0423"), "item 1 expected E0423, got {codes:?}");
+
+    // Item 2: `tasks` capturing 2 distinct u64 handles OR a non-u64 local emits E0323 (no silent drop).
+    let two_handles = r#"
+pub fn f() {
+    let a = AtomicU64.new(0u64)
+    let b = AtomicU64.new(0u64)
+    tasks {
+        spawn { let _x = a.fetch_add(1u64) }
+        spawn { let _y = b.fetch_add(2u64) }
+    }
+}
+"#;
+    let p2 = parse_with_edition(FileId(0), two_handles, Edition::V05);
+    let h2 = lower_module(ModuleId(0), &p2.module);
+    let c2 = check_module_with_options(&h2, PointerWidth::W64, Edition::V05, None, false);
+    assert!(!c2.diagnostics.has_errors(), "two_handles check: {:?}", c2.diagnostics);
+    let e2 = lower_to_mir_with_embed_root("two_handles", &h2, &c2, BuildProfile::Dev, None)
+        .expect_err("item 2 two handles must fail lowering with E0323");
+    assert!(e2.iter().any(|d| d.code.as_ref().map(|c| c.as_str()) == Some("E0323")), "got {e2:?}");
+
+    let non_u64_cap = r#"
+pub fn f(k: i32) {
+    tasks {
+        spawn { let _x = k + 1i32 }
+    }
+}
+"#;
+    let p2b = parse_with_edition(FileId(0), non_u64_cap, Edition::V05);
+    let h2b = lower_module(ModuleId(0), &p2b.module);
+    let c2b = check_module_with_options(&h2b, PointerWidth::W64, Edition::V05, None, false);
+    let e2b = lower_to_mir_with_embed_root("non_u64", &h2b, &c2b, BuildProfile::Dev, None)
+        .expect_err("item 2 non-u64 capture must fail lowering with E0323");
+    assert!(e2b.iter().any(|d| d.code.as_ref().map(|c| c.as_str()) == Some("E0323")), "got {e2b:?}");
+
+    // Item 2 (par for): `par for` with multiple captures falls back cleanly instead of dropping one.
+    let par_multi = r#"
+pub fn sum_multi(a: u64, b: u64) -> u64 {
+    par for i in 0u64..10u64 {
+        i + a + b
+    }
+}
+"#;
+    let pm = compile_mir_opts("par_multi", par_multi, PointerWidth::W64, Edition::V05, None, false);
+    let mut vm_m = Vm::new(&pm);
+    assert_eq!(as_u64(vm_m.call_by_name("sum_multi", vec![Value::U64(100), Value::U64(7)]).expect("vm")), 45 + 1000 + 70);
+
+    // Item 4: nested `Ptr`/`MutPtr` in Option/Vec/tuple/struct/enum/let rejected with E0221 when untrusted.
+    let nested_ptrs = [
+        "pub fn f(x: Option<MutPtr<u8>>) {}",
+        "pub fn f(x: Vec<Ptr<u8>>) {}",
+        "pub fn f(x: (i32, MutPtr<u8>)) {}",
+        "struct Bad { p: Ptr<u8> }",
+        "enum BadE { P(MutPtr<u8>), None }",
+        "pub fn f() { let _x: Option<Ptr<u8>> = None }",
+    ];
+    for src in nested_ptrs {
+        let codes = diag_codes(&check_diags(src, Edition::V05, None, false));
+        assert!(codes.iter().any(|c| c == "E0221"), "item 4 expected E0221 for `{src}`, got {codes:?}");
+    }
+
+    // Item 5: `Lock.with` capturing outer local emits E0323 instead of dropping capture.
+    let lock_cap = r#"
+pub fn f(delta: i64) -> i64 {
+    let lk = Lock.new(10i64)
+    lk.with(|mut x| { x + delta })
+}
+"#;
+    let p5 = parse_with_edition(FileId(0), lock_cap, Edition::V05);
+    let h5 = lower_module(ModuleId(0), &p5.module);
+    let c5 = check_module_with_options(&h5, PointerWidth::W64, Edition::V05, None, false);
+    let e5 = lower_to_mir_with_embed_root("lock_cap", &h5, &c5, BuildProfile::Dev, None)
+        .expect_err("item 5 Lock.with outer capture must fail with E0323");
+    assert!(e5.iter().any(|d| d.code.as_ref().map(|c| c.as_str()) == Some("E0323")), "got {e5:?}");
+
+    // Item 6: `AtomicU64` returned from fn + reassigned inside fn must not double-drop or leak on VM.
+    let conc_move_reassign = r#"
+fn make_atomic(v: u64) -> AtomicU64 {
+    let mut a = AtomicU64.new(0u64)
+    a = AtomicU64.new(v)
+    return a
+}
+pub fn check_conc_lifecycle() -> u64 {
+    let a = make_atomic(77u64)
+    a.load()
+}
+"#;
+    let cm = compile_mir_opts("conc_life", conc_move_reassign, PointerWidth::W64, Edition::V05, None, false);
+    let mut vm_c = Vm::new(&cm);
+    assert_eq!(as_u64(vm_c.call_by_name("check_conc_lifecycle", vec![]).expect("vm")), 77);
+    assert_eq!(vm_c.alloc_count, vm_c.free_count, "item 6 leak/double-free check");
+
+    // Item 7: nested `spawn` inside `if` or inside another `spawn` is rejected with E0424.
+    let nested_spawn_if = "pub fn f(cond: bool) { tasks { if cond { spawn { let _x = 1i32 } } } }";
+    let codes7 = diag_codes(&check_diags(nested_spawn_if, Edition::V05, None, false));
+    assert!(codes7.iter().any(|c| c == "E0424"), "item 7 if-spawn expected E0424, got {codes7:?}");
+    let nested_spawn_in_spawn = "pub fn f() { tasks { spawn { spawn { let _x = 1i32 } } } }";
+    let codes7b = diag_codes(&check_diags(nested_spawn_in_spawn, Edition::V05, None, false));
+    assert!(codes7b.iter().any(|c| c == "E0424"), "item 7 spawn-in-spawn expected E0424, got {codes7b:?}");
+
+    // Item 8: capability call inside FormatString is inferred on private helper and required on pub boundary.
+    let fmt_cap = r#"
+fn helper() -> String { "{Clock.delta_secs()}" }
+pub fn exposed() -> String { helper() }
+"#;
+    let codes8 = diag_codes(&check_diags(fmt_cap, Edition::V05, None, false));
+    assert!(codes8.iter().any(|c| c == "E0315"), "item 8 expected E0315, got {codes8:?}");
+
+    // Item 9: unreadable asset at lowering time emits E0333 (never silently embeds empty `[]`).
+    let root9 = std::env::temp_dir().join(format!("slime_t21_i9_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root9);
+    fs::create_dir_all(&root9).expect("mkdir");
+    fs::write(root9.join("a.bin"), b"ok").expect("write");
+    let src9 = r#"pub fn f() -> [u8] { embed("a.bin") }"#;
+    let p9 = parse_with_edition(FileId(0), src9, Edition::V05);
+    let h9 = lower_module(ModuleId(0), &p9.module);
+    let c9 = check_module_with_options(&h9, PointerWidth::W64, Edition::V05, Some(root9.clone()), false);
+    assert!(!c9.diagnostics.has_errors(), "item 9 check should pass before removal");
+    fs::remove_file(root9.join("a.bin")).expect("remove asset");
+    let e9 = lower_to_mir_with_embed_root("i9", &h9, &c9, BuildProfile::Dev, Some(root9.clone()))
+        .expect_err("item 9 unreadable asset must fail lowering with E0333");
+    let _ = fs::remove_dir_all(&root9);
+    assert!(e9.iter().any(|d| d.code.as_ref().map(|c| c.as_str()) == Some("E0333")), "got {e9:?}");
+
+    // Item 11: quoted string literal in SQL WHERE must NOT flag words inside quotes as unknown columns.
+    let sql_quoted = r#"
+struct User { id: i64, name: string }
+pub fn q() -> str {
+    sql_check.<User>("SELECT id FROM users WHERE name = 'hello bar world' AND id = :id")
+}
+"#;
+    assert!(diag_codes(&check_diags(sql_quoted, Edition::V05, None, false)).is_empty(), "item 11 quoted WHERE failed");
+}

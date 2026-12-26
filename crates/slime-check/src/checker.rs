@@ -1155,7 +1155,7 @@ impl<'a> Checker<'a> {
             cur_is_no_alloc: false,
             try_from_impls: HashMap::new(),
             in_tasks_scope: false,
-            cur_fn_has_on_cancel: hir.fns.values().any(|f| f.attrs.is_on_cancel),
+            cur_fn_has_on_cancel: false,
             is_trusted: hir.attrs.is_trusted,
             embed_root: None,
             inferred_caps: t11::infer_private_uses(hir),
@@ -1377,8 +1377,32 @@ impl<'a> Checker<'a> {
         }
 
         layout_cycles::check(self.hir, &mut self.diagnostics);
+        let enums: Vec<_> = self.hir.enums.values().cloned().collect();
+        for e in &enums {
+            for v in &e.variants {
+                match &v.kind {
+                    HirVariantKind::Unit => {}
+                    HirVariantKind::Tuple(ts) => {
+                        for t in ts {
+                            let ty = resolve_hir_type(self.hir, t);
+                            self.check_ptr_ty_trusted(&ty, t.span);
+                        }
+                    }
+                    HirVariantKind::Struct(fs) => {
+                        for f in fs {
+                            let ty = resolve_hir_type(self.hir, &f.ty);
+                            self.check_ptr_ty_trusted(&ty, f.span);
+                        }
+                    }
+                }
+            }
+        }
         let structs: Vec<_> = self.hir.structs.values().cloned().collect();
         for s in &structs {
+            for field in &s.fields {
+                let fty = resolve_hir_type(self.hir, &field.ty);
+                self.check_ptr_ty_trusted(&fty, field.span);
+            }
             if s.attrs.is_linear && (s.attrs.is_copy || s.attrs.is_params) {
                 self.diagnostics.push(
                     Diagnostic::error(format!(
@@ -2004,6 +2028,7 @@ impl<'a> Checker<'a> {
         self.in_step = f.attrs.is_step;
         self.current_gpu_stage = f.attrs.gpu_stage;
         self.cur_is_no_alloc = f.attrs.is_no_alloc;
+        self.cur_fn_has_on_cancel = f.attrs.is_on_cancel;
         for p in &f.params {
             if let Some(pty) = p.ty.as_ref() {
                 let lowered = self.lower_hir_type(pty);
@@ -2207,6 +2232,7 @@ impl<'a> Checker<'a> {
                         self.type_mismatch(init.span, ann, &init_ty);
                     }
                     self.reject_t10_in_restricted_fn(ann, init.span);
+                    self.check_ptr_ty_trusted(ann, init.span);
                     ann.clone()
                 } else {
                     self.reject_t10_in_restricted_fn(&init_ty, init.span);
@@ -3915,7 +3941,10 @@ impl<'a> Checker<'a> {
                         );
                     }
                     if let Some(a0) = args.first() {
+                        let prev = self.in_tasks_scope;
+                        self.in_tasks_scope = false;
                         let _ = self.check_expr(&a0.value, None);
+                        self.in_tasks_scope = prev;
                     }
                     return Ty::Unit;
                 }

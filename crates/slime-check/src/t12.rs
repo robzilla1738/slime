@@ -2,7 +2,7 @@
 //! structured `tasks { spawn { ... } }` scopes (data-race, `Send`/`Sync`, `MutPtr`, `@linear`),
 //! and pure deterministic `par for` chunk-tree reductions.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use slime_diagnostics::{Diagnostic, Span};
 use slime_hir::{HirBlock, HirCallArg, HirExpr, HirExprKind, HirModule, HirStmtKind, LocalId};
@@ -264,14 +264,25 @@ impl Checker<'_> {
             }
         }
 
-        // Check every non-spawn statement and every spawn body while forbidding races & unsafe captures.
+        // Check top-level `spawn` statements with `in_tasks_scope = true`; non-`spawn` statements
+        // keep `in_tasks_scope = false` so nested `if cond { spawn { ... } }` hits `E0424`.
         let prev_in_tasks = self.in_tasks_scope;
-        self.in_tasks_scope = true;
-        let _ = self.check_block(block, None);
+        let saved_scope_len = self.in_scope_names.len();
+        for stmt in &block.stmts {
+            let is_top_spawn = match &stmt.kind {
+                HirStmtKind::Expr { expr: e, .. } => unwrap_spawn(e).is_some(),
+                HirStmtKind::Let { init, .. } => unwrap_spawn(init).is_some(),
+                _ => false,
+            };
+            self.in_tasks_scope = is_top_spawn;
+            self.check_stmt(stmt);
+        }
+        if let Some(tail) = &block.tail {
+            self.in_tasks_scope = unwrap_spawn(tail).is_some();
+            let _ = self.check_expr(tail, None);
+        }
+        self.in_scope_names.truncate(saved_scope_len);
         self.in_tasks_scope = prev_in_tasks;
-
-        let mut local_readers: HashMap<LocalId, usize> = HashMap::new();
-        let mut local_writers: HashMap<LocalId, usize> = HashMap::new();
 
         for (idx, body) in spawn_bodies.iter().enumerate() {
             let mut free = Vec::new();
@@ -321,7 +332,6 @@ impl Checker<'_> {
                         .with_code("E0421")
                         .with_primary(*cap_sp, "use `AtomicU64`, `AtomicBool`, `Lock<T>`, or `Chan<T>`"),
                     );
-                    *local_writers.entry(*lid).or_insert(0) += 1;
                 } else {
                     if parent_muts.contains(lid) {
                         self.diagnostics.push(
@@ -332,22 +342,6 @@ impl Checker<'_> {
                             .with_primary(*cap_sp, "conflicting borrow inside `tasks` scope"),
                         );
                     }
-                    *local_readers.entry(*lid).or_insert(0) += 1;
-                }
-            }
-            for (lid, cap_sp) in &muts {
-                if !mut_set.contains(lid)
-                    && (local_readers.get(lid).copied().unwrap_or(0) > 0
-                        || local_writers.get(lid).copied().unwrap_or(0) > 1)
-                {
-                    let lname = self.hir.local(*lid).map_or("?", |l| l.name.as_str());
-                    self.diagnostics.push(
-                        Diagnostic::error(format!(
-                            "mutable aliasing on `{lname}` across concurrent tasks"
-                        ))
-                        .with_code("E0421")
-                        .with_primary(*cap_sp, "data race prevented at compile time"),
-                    );
                 }
             }
         }

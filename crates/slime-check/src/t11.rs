@@ -169,6 +169,23 @@ fn scan_expr_caps(
                 scan_expr_caps(r, direct, callees, provided);
             }
         }
+        HirExprKind::FormatString { parts } => {
+            for p in parts {
+                if let slime_hir::HirFormatPart::Expr { expr: inner, .. } = p {
+                    scan_expr_caps(inner, direct, callees, provided);
+                }
+            }
+        }
+        HirExprKind::ComptimeFor { body, .. } => scan_block_caps(body, direct, callees, provided),
+        HirExprKind::FieldProject { base, .. } => scan_expr_caps(base, direct, callees, provided),
+        HirExprKind::Range { start, end, .. } => {
+            if let Some(s) = start {
+                scan_expr_caps(s, direct, callees, provided);
+            }
+            if let Some(e) = end {
+                scan_expr_caps(e, direct, callees, provided);
+            }
+        }
         _ => {}
     }
 }
@@ -209,25 +226,11 @@ pub(super) fn missing_pub_cap_diagnostic(f: &HirFn, cap: &str, call_span: Span) 
     .with_primary(call_span, format!("requires capability `{cap}`"))
     .with_help(format!("add `uses {{ {cap} }}` to `pub fn {}`", f.name));
     if let Some(body) = &f.body {
-        let insert_at = Span::new(body.span.file, body.span.start, body.span.start);
-        let replacement = if f.needs.is_empty() {
-            format!("uses {{ {cap} }} ")
-        } else {
-            let mut list: Vec<String> = f.needs.clone();
-            if !list.iter().any(|c| c == cap) {
-                list.push(cap.to_owned());
-            }
-            format!("uses {{ {} }} ", list.join(", "))
-        };
-        let target = if f.needs.is_empty() {
-            insert_at
-        } else {
-            f.span
-        };
         if f.needs.is_empty() {
+            let insert_at = Span::new(body.span.file, body.span.start, body.span.start);
             diag = diag.with_suggestion(Suggestion {
-                span: target,
-                replacement,
+                span: insert_at,
+                replacement: format!("uses {{ {cap} }} "),
                 message: format!("insert `uses {{ {cap} }}`"),
                 applicability: Applicability::MachineApplicable,
             });

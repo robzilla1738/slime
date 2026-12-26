@@ -131,9 +131,9 @@ pub(super) fn check_sql_columns(sql: &str, valid_cols: &[String]) -> Vec<String>
             i += 1;
         }
     }
-    // WHERE <ident> <op> ... (simple single-word left-hand columns).
+    // WHERE <ident> <op> ... (strip single-quoted SQL literals before tokenizing).
     if let Some(w_idx) = upper.find(" WHERE ") {
-        let rest = &sql[w_idx + 7..];
+        let rest = strip_sql_single_quoted(&sql[w_idx + 7..]);
         let tokens: Vec<&str> = rest
             .split(|c: char| c.is_whitespace() || matches!(c, '=' | '<' | '>' | '!' | ',' | ';'))
             .filter(|t| !t.is_empty())
@@ -143,7 +143,7 @@ pub(super) fn check_sql_columns(sql: &str, valid_cols: &[String]) -> Vec<String>
             if matches!(up.as_str(), "AND" | "OR" | "NOT" | "NULL" | "IS" | "IN" | "ORDER" | "BY" | "LIMIT" | "ASC" | "DESC" | "TRUE" | "FALSE") {
                 continue;
             }
-            if tok.starts_with(':') || tok.starts_with('\'') || tok.chars().all(|c| c.is_ascii_digit()) {
+            if tok.starts_with(':') || tok.chars().all(|c| c.is_ascii_digit()) {
                 continue;
             }
             if tok == "?" {
@@ -159,6 +159,27 @@ pub(super) fn check_sql_columns(sql: &str, valid_cols: &[String]) -> Vec<String>
         .into_iter()
         .filter(|c| !valid_cols.iter().any(|v| v == c))
         .collect()
+}
+
+fn strip_sql_single_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    let mut in_quote = false;
+    while let Some(c) = chars.next() {
+        if c == '\'' {
+            if in_quote && chars.peek() == Some(&'\'') {
+                let _ = chars.next();
+            } else {
+                in_quote = !in_quote;
+                out.push(' ');
+            }
+        } else if in_quote {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn nearest_col<'a>(target: &str, candidates: &'a [String]) -> Option<&'a str> {
@@ -315,11 +336,40 @@ impl Checker<'_> {
         }
     }
 
-    /// Rejects `Ptr<T>` / `MutPtr<T>` in untrusted packages (`E0221`).
+    /// Recursively rejects `Ptr<T>` / `MutPtr<T>` anywhere inside `ty` in untrusted packages (`E0221`).
     pub(super) fn check_ptr_ty_trusted(&mut self, ty: &Ty, span: Span) {
         match ty {
             Ty::Ptr(_) => self.require_trusted_ffi("Ptr<T>", span),
             Ty::MutPtr(_) => self.require_trusted_ffi("MutPtr<T>", span),
+            Ty::Option(t)
+            | Ty::Array(t, _)
+            | Ty::Slice(t)
+            | Ty::VecList(t)
+            | Ty::Table(t)
+            | Ty::Columns(t)
+            | Ty::Set(t)
+            | Ty::View(t)
+            | Ty::MutView(t)
+            | Ty::Owned(t)
+            | Ty::Shared(t)
+            | Ty::Secret(t)
+            | Ty::Chan(t)
+            | Ty::Lock(t) => self.check_ptr_ty_trusted(t, span),
+            Ty::Result(a, b) | Ty::Map(a, b) | Ty::MapEntry(a, b) => {
+                self.check_ptr_ty_trusted(a, span);
+                self.check_ptr_ty_trusted(b, span);
+            }
+            Ty::Tuple(ts) | Ty::Named(_, ts) => {
+                for t in ts {
+                    self.check_ptr_ty_trusted(t, span);
+                }
+            }
+            Ty::Fn { params, ret, .. } | Ty::Closure { params, ret, .. } => {
+                for (_, p) in params {
+                    self.check_ptr_ty_trusted(p, span);
+                }
+                self.check_ptr_ty_trusted(ret, span);
+            }
             _ => {}
         }
     }
