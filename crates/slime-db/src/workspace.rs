@@ -168,7 +168,7 @@ impl SlimeDb {
                     .and_then(|file| self.source(file))
                     .map(str::to_owned);
                 let text = source.as_deref().unwrap_or(&rp.entry_source);
-                let report = self.set_file_for_target(entry.clone(), text, target);
+                let report = self.set_file_with_edition(entry.clone(), text, target, rp.edition());
                 if let Some(text) = source {
                     overlays.push((rp.entry_file.clone(), text));
                 }
@@ -269,14 +269,15 @@ impl SlimeDb {
         let key = canonical_path_string(path);
         let text = text.into();
         let target = self.workspace.as_ref().map(|ws| ws.target).unwrap_or_default();
-        let file_report = self.set_file_for_target(key.clone(), &text, target);
+        let package = self.workspace.as_ref().and_then(|ws| {
+            let name = ws.path_to_pkg.get(&key)?;
+            Some((name.clone(), ws.packages[name].snapshot.edition()))
+        });
+        let edition = package.as_ref().map(|(_, edition)| *edition).unwrap_or_default();
+        let file_report = self.set_file_with_edition(key.clone(), &text, target, edition);
         let fid = file_report.file;
 
-        let Some(pkg_name) = self
-            .workspace
-            .as_ref()
-            .and_then(|ws| ws.path_to_pkg.get(&key).cloned())
-        else {
+        let Some((pkg_name, _)) = package else {
             return PackageUpdateReport {
                 package: None,
                 file: fid,
@@ -869,7 +870,8 @@ impl SlimeDb {
             if let Some(module) = self.syntax_ast(file) {
                 harvest(module, &mut by_item);
             } else if let Some(src) = self.source(file) {
-                let parsed = slime_syntax::parse(file, src);
+                let edition = self.hir(file).map(|hir| hir.edition).unwrap_or_default();
+                let parsed = slime_syntax::parse_with_edition(file, src, edition);
                 harvest(&parsed.module, &mut by_item);
             }
         }
@@ -1585,7 +1587,7 @@ fn collect_single_item_dep_projections(
             match &s.kind {
                 StmtKind::Let { pattern, ty, init, else_branch, .. } => {
                     walk_expr(init, ctx, used, locals);
-                    let ty_name = ty.as_ref().and_then(base_type_name).or_else(|| match &init.kind {
+                    let ty_name = ty.as_deref().and_then(base_type_name).or_else(|| match &init.kind {
                         ExprKind::StructLit { path, .. } => {
                             path.segments.last().map(|s| s.ident.name.as_str())
                         }

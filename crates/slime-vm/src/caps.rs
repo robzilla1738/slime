@@ -8,6 +8,18 @@ use crate::value::Value;
 /// Tests swap real host providers (`Clock`, `Input`, `Gpu`, etc.) for deterministic mocks.
 pub trait CapabilityProvider {
     fn call(&mut self, cap: &str, method: &str, args: &[Value]) -> Result<Value, TrapCode>;
+
+    /// Root calls use task 0. Each joined scope reserves IDs in spawn order,
+    /// independent of which sibling the scheduler selects first.
+    fn call_in_task(
+        &mut self,
+        _task_id: u32,
+        cap: &str,
+        method: &str,
+        args: &[Value],
+    ) -> Result<Value, TrapCode> {
+        self.call(cap, method, args)
+    }
 }
 
 /// Default provider that rejects any capability invocation with `MissingCapability`.

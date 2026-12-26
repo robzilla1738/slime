@@ -1,0 +1,1048 @@
+//! The hills, towns and rooms inside the globe. Distances are in metres.
+//! In the long views the rear terraces compress the distance to the horizon.
+
+use sculpt.{Mesh, new_mesh, ball, oval, rod, taper, tube, block, tri, quad, smooth, rgb}
+
+const PI: f32 = 3.14159265
+
+const GOLDEN: f32 = 2.39996323
+
+fn noise(seed: i32) -> f32 {
+    let i = seed.wrapping_mul(374761393).wrapping_add(1337)
+    let n = (i ^ i >> 13).wrapping_mul(1274126177)
+    (n & 0xffff).to_f32() / 65536.0
+}
+
+fn ramp(a: f32, b: f32, v: f32) -> f32 {
+    let t = clamp((v - a) / (b - a), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn up(y: f32) -> vec3 {
+    vec3(0.0, y, 0.0)
+}
+
+fn around(a: f32) -> vec3 {
+    vec3(a.cos(), 0.0, a.sin())
+}
+
+fn hill(x: f32, z: f32, chapter: i32) -> f32 {
+    let folds = 0.12 * (x * 3.7 + z * 2.2).sin() + 0.09 * (x * 5.0 - z * 3.5).cos()
+    let back = ramp(0.0, 2.35, -z)
+    if chapter == 1 {
+        let ridge = (1.69 + 0.53 * (x * 2.2 - 1.28).cos() + folds) * ramp(2.69, 2.16, (x * x + z * z).sqrt())
+        return back * ridge + 0.46 * ramp(1.5, 2.5, x.abs()) * ramp(0.74, -0.45, z)
+    }
+    if chapter == 4 {
+        return 0.49 * ramp(1.28, 2.5, (x - 0.28 * (z * 2.0).sin()).abs()) + back * (0.28 + folds)
+    }
+    if chapter == 5 {
+        return -0.09 * ramp(0.0, 0.36, -z)
+    }
+    if chapter == 7 {
+        return back * (1.05 + folds)
+    }
+    if chapter == 11 {
+        let bank = ramp(1.6, 0.55, (x + 1.08).abs())
+        return back * (0.86 + 1.45 * bank + folds)
+    }
+    if chapter == 6 || chapter == 10 || chapter == 12 {
+        return back * (0.43 + folds) + 0.2 * ramp(1.7, 2.6, x.abs())
+    }
+    0.0
+}
+
+fn road(x: f32, z: f32) -> f32 {
+    (z - 0.78 - 0.23 * (2.1 * x).sin() - 0.19 * x).abs()
+}
+
+fn water(x: f32, z: f32, chapter: i32) -> f32 {
+    if chapter == 4 {
+        return ramp(0.137, 0.023, hill(x, z, chapter))
+    }
+    if chapter == 5 {
+        return ramp(-0.028, -0.21, z)
+    }
+    0.0
+}
+
+fn ripple(x: f32, z: f32) -> f32 {
+    0.48 * (23.0 * z - 7.0 * x).sin() + 0.32 * (z * 46.0 + x * 5.0).cos() + 0.20 * (z * 60.0 - 13.0 * x).sin()
+}
+
+@export("ground_height")
+pub fn surface(x: f32, z: f32, chapter: i32) -> f32 {
+    let relief = 0.023 * (9.0 * x + 3.0 * z).cos() + 0.012 * (z * 15.0 - 7.0 * x).sin() + 0.006 * (19.0 * x + 17.0 * z).sin()
+    let verge = ramp(1.53, 2.45, (x * x + z * z).sqrt())
+    let bank = if chapter == 1 || chapter == 2 {
+        0.14
+    } else {
+        0.07
+    }
+    if chapter == 9 && x.abs() < 2.17 && z.abs() < 1.98 {
+        return -0.04
+    }
+    let y = hill(x, z, chapter) + bank * verge + relief * (verge + ramp(0.0, -1.0, z))
+    let wet = water(x, z, chapter)
+    if wet == 0.0 {
+        return y
+    }
+    (0.016 * ripple(x, z) + 0.012) * wet + y * (1.0 - wet)
+}
+
+@copy
+struct Point {
+    pos: vec3,
+    normal: vec3,
+}
+
+fn sample(i: i32, j: i32, chapter: i32) -> Point {
+    let a = i.to_f32() * (2.0 * PI / 112.0)
+    let r = j.to_f32() * (2.69 / 36.0)
+    let x = r * a.cos()
+    let z = r * a.sin()
+    let y = surface(x, z, chapter)
+    let dx = surface(x - 0.05, z, chapter) - surface(x + 0.05, z, chapter)
+    let dz = surface(x, z - 0.05, chapter) - surface(x, z + 0.05, chapter)
+    let normal = vec3(dx, 0.1, dz) / (dx * dx + 0.01 + dz * dz).sqrt()
+    Point { pos: vec3(x, y, z), normal }
+}
+
+fn earth(p: vec3, chapter: i32) -> vec3 {
+    let wet = water(p.x, p.z, chapter)
+    if wet > 0.0 {
+        let foam = ripple(p.x, p.z)
+        let blue = if chapter == 4 {
+            rgb(0x379da4)
+        } else {
+            rgb(0x318fc5)
+        }
+        let glint = rgb(0xc8e8ea) * (0.48 * ramp(0.31, 0.83, foam))
+        return (blue * (0.93 + foam * 0.19) + glint) * wet + rgb(0xafa575) * (1.0 - wet)
+    }
+    let path = ramp(0.23, 0.58, road(p.x, p.z))
+    if chapter == 1 {
+        return rgb(0xb9a087) * (1.0 - path) + rgb(0xf5f3f8) * path
+    }
+    if chapter == 2 {
+        return rgb(0xa68054) + vec3(0.28, 0.35, 0.49) * ramp(1.6, 2.16, p.z + p.x.abs() * 0.4)
+    }
+    if chapter == 6 || chapter == 11 || chapter == 12 || chapter == 4 {
+        let grass = 0.63 + 0.36 * (2.17 * p.x - 3.0 * p.z).cos() * (4.0 * p.x + p.z).sin()
+        return rgb(0xb7a461) * (1.0 - grass) + rgb(0x6a8b44) * grass
+    }
+    if chapter == 10 {
+        return rgb(0x816760)
+    }
+    rgb(0xd9b784) - vec3(0.10, 0.14, 0.17) * path
+}
+
+fn bank_point(radial: vec3, t: f32) -> Point {
+    let phase = radial.x * 12.1 + radial.z * 4.0
+    let crest = (10.0 * t + phase).sin() * 0.057 + (21.0 * t - 1.3 * phase).sin() * 0.023
+    let rough = (PI * t).sin()
+    let r = 2.69 - 0.45 * t - 0.29 * t * t + crest * rough
+    let y = 0.058 - 0.98 * t + crest * rough
+    let nz = 0.54 + 0.36 * (t * 13.0 + phase).cos()
+    Point { pos: radial * r + up(y), normal: radial * nz + up(0.97 + crest * 4.2) }
+}
+
+fn land(mut mesh: Mesh, chapter: i32) {
+    for i in 0i32..112 {
+        let mut a = sample(i, 0, chapter)
+        let mut b = a
+        for j in 1i32..37 {
+            let c = sample(i + 1, j, chapter)
+            let d = sample(i, j, chapter)
+            let tint = earth((a.pos + c.pos) * 0.5, chapter) * (0.949 + noise(i * 37 + j) * 0.051)
+            if j > 1 {
+                smooth(mut mesh, a.pos, b.pos, c.pos, a.normal, b.normal, c.normal, tint)
+            }
+            smooth(mut mesh, a.pos, c.pos, d.pos, a.normal, c.normal, d.normal, tint)
+            a = d
+            b = c
+        }
+        let ua = around(i.to_f32() * (2.0 * PI / 112.0))
+        let ub = around((i + 1).to_f32() * (2.0 * PI / 112.0))
+        for row in 1i32..11 {
+            let t = row.to_f32() * 0.10
+            let c = bank_point(ub, t)
+            let d = bank_point(ua, t)
+            let p = (c.pos + d.pos) * 0.5
+            let shade = if chapter == 4 && water(p.x, p.z, chapter) > 0.80 {
+                rgb(0x448a94) * (1.0 - t * 0.57)
+            } else {
+                earth(p, chapter)
+            }
+            let color = shade * (0.956 + 0.044 * noise(row * 47 + i))
+            smooth(mut mesh, a.pos, b.pos, c.pos, a.normal, b.normal, c.normal, color)
+            smooth(mut mesh, a.pos, c.pos, d.pos, a.normal, c.normal, d.normal, color)
+            a = d
+            b = c
+        }
+    }
+}
+
+fn rock(mut mesh: Mesh, center: vec3, size: vec3, base: vec3, cap: vec3, seed: i32) {
+    let spin = GOLDEN * seed.to_f32()
+    let mut prev = vec3(0.0, 0.0, 0.0)
+    let mut shoulder = prev
+    for j in 0i32..8 {
+        let radial = around(spin + 0.897598 * j.to_f32()) * size
+        let r = noise(seed * 11 + j % 7)
+        let foot = center + radial * (0.87 + 0.23 * r) - up(size.y * 0.56)
+        let side = center + radial * (0.53 + 0.34 * r) + up(size.y * (0.48 + 0.38 * r))
+        if j > 0 {
+            quad(mut mesh, prev, shoulder, side, foot, base * (0.78 + 0.22 * r))
+            tri(mut mesh, shoulder, center + up(size.y), side, cap)
+        }
+        prev = foot
+        shoulder = side
+    }
+}
+
+fn grass(mut mesh: Mesh, p: vec3, h: f32, color: vec3, seed: i32) {
+    for i in 0i32..13 {
+        let span = around(i.to_f32() * GOLDEN)
+        let width = vec3(-span.z, 0.0, span.x) * (0.057 * h)
+        let n = noise(i + seed * 13)
+        let root = p + span * (h * 0.19)
+        let tip = root + up(h * (0.38 + n * 0.71)) + span * (h * (0.81 - 0.60 * n))
+        tri(mut mesh, root + width, tip, root - width, color * (0.69 + n * 0.31))
+    }
+}
+
+fn verge(mut mesh: Mesh, chapter: i32) {
+    let snow = chapter == 1 || chapter == 2
+    let dark = if chapter == 10 {
+        rgb(0x5c4947)
+    } else {
+        rgb(0x9e7957)
+    }
+    let cap = if snow {
+        rgb(0xfdfbff)
+    } else {
+        dark * 1.19
+    }
+    let green = chapter == 6 || chapter == 11 || chapter == 12
+    let straw = if green {
+        rgb(0xbaca5a)
+    } else {
+        rgb(0xd8a853)
+    }
+    for i in 0i32..144 {
+        let t = 0.14 + 0.70 * noise(i + 911)
+        let radial = around(i.to_f32() * 0.024 - 0.12)
+        let p = bank_point(radial, t).pos
+        let r = 0.021 + noise(i * 19) * noise(i + 19) * 0.155
+        if snow && i % 3 == 0 {
+            let size = 0.075 + r
+            oval(mut mesh, p - radial * (0.57 * size), vec3(1.68, 0.69, 1.02) * size, cap)
+        } else if i % 4 == 0 && chapter != 10 {
+            grass(mut mesh, p, 0.043 + r, straw, i)
+        } else {
+            let stone = if snow {
+                rgb(0xb8b3b4)
+            } else {
+                dark
+            }
+            rock(mut mesh, p - radial * (0.33 * r), vec3(1.32, 0.67, 0.94) * r, stone, cap, 370 + i)
+        }
+    }
+    for i in 0i32..260 {
+        let a = GOLDEN * i.to_f32()
+        let r = 1.78 + noise(i + 19) * 0.78
+        let x = r * a.cos()
+        let z = r * a.sin()
+        if z < -0.44 || chapter == 1 && road(x, z) < 0.27 {
+            continue
+        }
+        let p = vec3(x, surface(x, z, chapter), z)
+        let s = 0.026 + noise(i * 2) * noise(i * 7) * 0.16
+        if i % 3 == 0 && chapter != 10 {
+            grass(mut mesh, p - up(0.025), s * 1.8 + 0.074, straw, i)
+        } else {
+            rock(mut mesh, p - up(0.012), vec3(1.3, 0.87, 1.05) * s, dark, cap, i)
+        }
+    }
+}
+
+fn palm(mut mesh: Mesh, foot: vec3, height: f32, lean: f32) {
+    let trunk = rgb(0x825038)
+    let mut p = foot
+    for i in 0i32..22 {
+        let t = (i + 1).to_f32() / 22.0
+        let q = foot + vec3(lean * t * (1.55 - t), height * t, 0.0)
+        let r = height * (0.038 - 0.017 * t)
+        tube(mut mesh, p, q, r, r * 1.13, trunk * (0.83 + noise(i) * 0.17), 7)
+        p = q
+    }
+    for i in 0i32..19 {
+        let spread = around(i.to_f32() * GOLDEN)
+        let side = vec3(-spread.z, 0.0, spread.x)
+        let rise = 0.8 - i.to_f32() * 0.044
+        let length = height * (0.326 + 0.064 * noise(i))
+        let leaf = rgb(0x7b9747) * (0.49 + 0.41 * noise(i * 3))
+        let mut prev = p
+        for j in 1i32..18 {
+            let t = j.to_f32() / 17.0
+            let q = p + (spread * (t * (1.0 - rise * 0.45)) + up((rise - t * 0.46) * t)) * length
+            let width = side * (0.026 * length)
+            quad(mut mesh, prev - width, prev + width, q + width, q - width, leaf)
+            for k in 0i32..2 {
+                let sign = if k == 0 {
+                    -1.0
+                } else {
+                    1.0
+                }
+                let tip = q + (spread * 0.12 + side * (sign * 0.15) - up(0.094 + t * 0.20)) * (length * (t * PI).sin() * (0.86 + 0.21 * noise(i * 17 + j + k)))
+                tri(mut mesh, prev, q, tip, leaf * (0.82 + 0.37 * noise(j + k)))
+            }
+            prev = q
+        }
+    }
+}
+
+fn cypress(mut mesh: Mesh, p: vec3, h: f32) {
+    tube(mut mesh, p, p + up(0.36 * h), 0.045 * h, 0.025 * h, rgb(0x654430), 6)
+    let foliage = rgb(0x435a38)
+    for i in 0i32..5 {
+        let t = i.to_f32() * 0.122
+        let q = p + up((0.14 + t) * h) + around(i.to_f32() * GOLDEN) * (h * 0.014)
+        tube(mut mesh, q, q + up(h * 0.38), h * (0.107 - t * 0.08), 0.0, foliage * (0.7 + 0.56 * t), 7)
+    }
+    for i in 0i32..76 {
+        let t = i.to_f32() / 76.0
+        let axis = around(i.to_f32() * GOLDEN)
+        let tip = p + axis * (h * (0.088 - 0.040 * t + noise(i) * 0.023)) + up((0.18 + t * 0.77) * h)
+        let edge = vec3(-axis.z, 0.0, axis.x) * (0.027 * h)
+        tri(mut mesh, tip - edge, tip + up(h * 0.088), tip + edge, foliage * (0.69 + noise(i + 9) * 0.38))
+    }
+}
+
+fn arch(mut mesh: Mesh, sill: vec3, span: vec3, h: f32, color: vec3) {
+    let p = sill + up(h)
+    quad(mut mesh, sill - span, sill + span, p + span, p - span, color)
+    let mut last = span
+    let radius = span.len()
+    for j in 1i32..9 {
+        let a = PI * j.to_f32() / 8.0
+        let v = span * a.cos() + up(radius * a.sin())
+        tri(mut mesh, p, p + last, p + v, color)
+        last = v
+    }
+}
+
+fn house(mut mesh: Mesh, roof: vec3, width: f32, seed: i32, night: bool) {
+    let color = rgb(0xe2b57e) * (0.72 + 0.27 * noise(seed))
+    let depth = width * (0.71 + 0.29 * noise(seed + 13))
+    let cornice = if night {
+        rgb(0xf2eef1)
+    } else {
+        rgb(0xf0d5ab)
+    }
+    let height = width * 1.81
+    block(mut mesh, roof - up(height * 0.5), vec3(width, height, depth), color)
+    block(mut mesh, roof, vec3(width + 0.028, 0.037, depth + 0.022), cornice)
+    if seed % 5 == 0 {
+        let r = min(width, depth) * 0.46
+        oval(mut mesh, roof + up(0.011), vec3(r, 0.89 * r, r), cornice)
+    } else {
+        for k in 0i32..4 {
+            let x = (k.to_f32() - 1.5) * width * 0.246
+            block(mut mesh, roof + vec3(x, -0.044, depth * 0.5), vec3(0.019, 0.021, 0.051), rgb(0x74432c))
+        }
+    }
+    let shadow = rgb(0x513528)
+    for j in 0i32..3 {
+        let window = if night && noise(seed * 37 + j) > 0.22 {
+            vec3(1.62 + 0.45 * noise(seed + j), 0.68 + 0.24 * noise(seed * 5 + j), 0.36)
+        } else {
+            shadow
+        }
+        let h = 0.20 * width
+        let along = if j == 2 {
+            vec3(0.0, 0.0, 1.0)
+        } else {
+            vec3(1.0, 0.0, 0.0)
+        }
+        let side = if roof.x < 0.0 {
+            1.0
+        } else {
+            -1.0
+        }
+        let offset = if j == 2 {
+            vec3((0.5 * width + 0.004) * side, 0.0, 0.0)
+        } else {
+            vec3((j.to_f32() - 0.5) * 0.45 * width, 0.0, depth * 0.5 + 0.004)
+        }
+        let sill = roof + offset - up(0.38 * width + 0.054)
+        arch(mut mesh, sill, along * (width * 0.096), h, window)
+        if j < 2 {
+            let lintel = vec3(width * 0.255, 0.019, 0.026)
+            block(mut mesh, sill - up(0.009), lintel, cornice * 0.89)
+            if width > 0.39 {
+                block(mut mesh, sill + vec3(0.0, h * 0.73, 0.003), vec3(0.008, h * 1.46, 0.006), shadow)
+                block(mut mesh, sill + vec3(0.0, h, 0.004), vec3(width * 0.2, 0.007, 0.007), shadow)
+            }
+        }
+    }
+    let doorway = roof + vec3(0.0, -1.17 * width, depth * 0.5 + 0.004)
+    let inside = if night && seed % 3 != 0 {
+        vec3(1.8, 0.63, 0.19)
+    } else {
+        shadow
+    }
+    arch(mut mesh, doorway, vec3(0.136 * width, 0.0, 0.0), 0.41 * width, inside)
+    for k in 0i32..9 {
+        let side = if k % 2 == 0 {
+            -1.0
+        } else {
+            1.0
+        }
+        let p = roof + vec3(side * width * 0.434, -0.126 - 0.042 * k.to_f32(), depth * 0.5)
+        let size = vec3(0.11 * width, 0.036, 0.017)
+        block(mut mesh, p, size, color * (0.82 + noise(seed + k) * 0.28))
+    }
+}
+
+fn town(mut mesh: Mesh, chapter: i32) {
+    let night = chapter == 1
+    for row in 0i32..6 {
+        let z = -2.24 + 0.32 * row.to_f32()
+        let edge = (5.96 - z * z).sqrt()
+        let mut x = -edge + 0.03
+        for j in 0i32..18 {
+            let seed = row * 23 + j + 55
+            let w = 0.29 + 0.17 * noise(seed + 4) + 0.029 * row.to_f32()
+            if x + w > edge {
+                break
+            }
+            let u = x + w * 0.5
+            let v = z + (noise(seed + 16) - 0.5) * 0.13
+            let y = surface(u, v, chapter)
+            if j > 0 && noise(seed * 97) < 0.17 {
+                cypress(mut mesh, vec3(u, y - 0.14, v), w * 2.21)
+            } else {
+                let h = w * (0.52 + 0.51 * noise(seed + 6))
+                house(mut mesh, vec3(u, y + h, v), w, seed, night)
+            }
+            x += w + 0.069 * noise(seed + 9)
+        }
+    }
+    for i in 0i32..13 {
+        let x = i.to_f32() * 0.37 - 2.17
+        let z = -0.26 - 0.16 * noise(i * 2)
+        let y = surface(x, z, chapter)
+        let rock_color = if night {
+            rgb(0xefecf4)
+        } else {
+            rgb(0xd9b188)
+        }
+        rock(mut mesh, vec3(x, y - 0.04, z), vec3(0.29, 0.18, 0.18), rgb(0xa37752), rock_color, i)
+        if i % 4 == 0 {
+            cypress(mut mesh, vec3(x, y - 0.08, z), 0.66 + 0.37 * noise(i))
+        }
+    }
+    palm(mut mesh, vec3(-2.22, 0.08, 0.25), 2.53, 0.32)
+    palm(mut mesh, vec3(2.15, 0.24, 0.04), 1.71, -0.14)
+}
+
+fn vessel(mut mesh: Mesh, foot: vec3, h: f32) {
+    let clay = rgb(0xb46139)
+    let rings = [0.20, 0.37, 0.40, 0.36, 0.15, 0.14, 0.19, 0.18]
+    let levels = [0.0, 0.26, 0.48, 0.64, 0.81, 0.92, 0.96, 1.0]
+    for i in 1i32..8 {
+        let paint = if i == 3 || i == 7 {
+            rgb(0xefbd7b)
+        } else {
+            clay
+        }
+        tube(mut mesh, foot + up(levels[i - 1] * h), foot + up(levels[i] * h), rings[i - 1] * h, rings[i] * h, paint, 16)
+    }
+    taper(mut mesh, foot + up(h * 0.94), foot + up(h * 0.96), h * 0.16, h * 0.16, rgb(0x391d11), 16)
+    for j in 0i32..2 {
+        let x = if j == 0 {
+            -h
+        } else {
+            h
+        }
+        let a = foot + vec3(x * 0.14, 0.90 * h, 0.0)
+        let b = foot + vec3(x * 0.41, 0.89 * h, 0.0)
+        let c = foot + vec3(x * 0.36, 0.59 * h, 0.0)
+        rod(mut mesh, a, b, h * 0.047, clay)
+        rod(mut mesh, b, c, h * 0.047, clay)
+    }
+}
+
+fn oil_lamp(mut mesh: Mesh, foot: vec3, scale: f32) {
+    let copper = rgb(0xc78836)
+    taper(mut mesh, foot, foot + up(0.09 * scale), 0.068 * scale, 0.114 * scale, copper, 12)
+    tube(mut mesh, foot + up(0.08 * scale), foot + up(0.235 * scale), 0.054 * scale, 0.0, vec3(1.89, 0.85, 0.45), 12)
+}
+
+fn lamb(mut mesh: Mesh, foot: vec3) {
+    let wool = rgb(0xffeed8)
+    let face = rgb(0xac8869)
+    let hooves = rgb(0x43372b)
+    let shoulder = foot + vec3(0.177, 0.403, 0.0)
+    oval(mut mesh, foot + up(0.37), vec3(0.316, 0.187, 0.152), wool)
+    for j in 0i32..19 {
+        let a = j.to_f32() * 0.331
+        let puff = vec3(0.252 * a.cos(), 0.37 + 0.133 * a.sin(), noise(j) * 0.114 - 0.046)
+        ball(mut mesh, foot + puff, 0.072, wool * (0.94 + noise(j) * 0.06))
+    }
+    let head = shoulder + vec3(0.116, 0.15, 0.0)
+    taper(mut mesh, shoulder, head, 0.128, 0.083, wool, 10)
+    oval(mut mesh, head, vec3(0.111, 0.095, 0.081), face)
+    oval(mut mesh, head + up(0.061), vec3(0.109, 0.068, 0.097), wool)
+    oval(mut mesh, head + vec3(0.096, -0.054, 0.0), vec3(0.087, 0.06, 0.067), face)
+    oval(mut mesh, head + vec3(0.166, -0.059, 0.0), vec3(0.024, 0.026, 0.038), hooves)
+    for i in 0i32..2 {
+        let s = if i == 0 {
+            -1.0
+        } else {
+            1.0
+        }
+        let ear = head + vec3(-0.082, 0.018, 0.10 * s)
+        oval(mut mesh, ear, vec3(0.095, 0.038, 0.042), face)
+        ball(mut mesh, head + vec3(0.048, 0.012, s * 0.079), 0.017, hooves)
+        for j in 0i32..2 {
+            let x = (j.to_f32() - 0.5) * 0.33
+            let hoof = foot + vec3(x + s * 0.04, 0.021, s * 0.07)
+            rod(mut mesh, hoof, hoof + up(0.21), 0.029, face)
+            taper(mut mesh, hoof + up(0.18), foot + vec3(x, 0.35, s * 0.07), 0.048, 0.083, wool, 8)
+            oval(mut mesh, hoof, vec3(0.05, 0.034, 0.035), hooves)
+        }
+    }
+}
+
+fn stable(mut mesh: Mesh) {
+    let wood = rgb(0x754629)
+    let hay = rgb(0xe4aa54)
+    for side in 0i32..2 {
+        let s = if side == 0 {
+            -1.0
+        } else {
+            1.0
+        }
+        for row in 0i32..2 {
+            let p = vec3(s * 1.86, -0.04, row.to_f32() * 1.36 - 0.97)
+            let q = p + vec3(s * 0.033, 1.97, 0.0)
+            taper(mut mesh, p, q, 0.105, 0.087, wood, 8)
+            tube(mut mesh, q - up(0.49), q + vec3(-s * 0.55, 0.02, 0.0), 0.051, 0.049, wood, 7)
+            tube(mut mesh, q, q + vec3(-s * 1.89, 0.78, 0.0), 0.094, 0.07, wood, 8)
+            for k in 0i32..4 {
+                let a = q - up(0.18 + 0.028 * k.to_f32())
+                tube(mut mesh, a, a + up(0.021), 0.096, 0.096, hay, 9)
+            }
+        }
+        for i in 0i32..11 {
+            let x = s * (0.47 + i.to_f32() * 0.131)
+            let h = 1.44 + noise(i) * 0.57
+            block(mut mesh, vec3(x, h * 0.5, -1.01), vec3(0.128, h, 0.077), wood * (0.7 + noise(i + 7) * 0.28))
+        }
+        let snow = rgb(0xe9e7ea)
+        let ridge = vec3(0.0, 2.984, -1.31)
+        let edge = vec3(s * 2.18, 2.07, -1.31)
+        let depth = vec3(0.0, 0.0, 2.13)
+        quad(mut mesh, ridge, ridge + depth, edge + depth, edge, snow)
+        rod(mut mesh, ridge + depth, edge + depth, 0.054, snow)
+        rod(mut mesh, edge, edge + depth, 0.066, snow)
+        for j in 0i32..38 {
+            let z = j.to_f32() * 0.052 - 1.22
+            let a = vec3(0.0, 2.80, z)
+            let b = vec3(s * (2.08 + 0.17 * noise(j)), 1.90, z)
+            taper(mut mesh, a, b, 0.088, 0.10, hay * (0.54 + 0.21 * noise(j * 7)), 6)
+        }
+        for i in 0i32..250 {
+            let x = noise(i) * 2.32
+            let z = noise(i * 17) * 0.91 + 0.58
+            let p = vec3(s * x, surface(s * x, z, 2) + 0.016, z)
+            let blade = around(i.to_f32()) * 0.16
+            tri(mut mesh, p, p + blade + up(0.008), p + up(0.019), hay * (0.68 + noise(i + 12) * 0.32))
+        }
+        let shelf = vec3(s * 1.42, 1.28, -0.89)
+        block(mut mesh, shelf, vec3(0.37, 0.064, 0.23), wood)
+        oil_lamp(mut mesh, shelf + up(0.032), 1.14)
+    }
+    taper(mut mesh, vec3(-2.04, 1.91, 0.40), vec3(2.04, 1.91, 0.40), 0.084, 0.075, wood, 8)
+    rod(mut mesh, vec3(0.0, 1.91, 0.40), vec3(0.0, 2.66, 0.40), 0.054, wood)
+    lamb(mut mesh, vec3(-1.53, 0.063, 1.06))
+    vessel(mut mesh, vec3(1.76, 0.081, 0.78), 0.56)
+    vessel(mut mesh, vec3(1.59, 0.061, 1.08), 0.31)
+    palm(mut mesh, vec3(2.28, 0.0, -0.39), 2.35, -0.24)
+}
+
+fn portal(mut mesh: Mesh, spring: vec3, inner: f32, outer: f32, depth: f32, stone: vec3) {
+    let recess = vec3(0.0, 0.0, depth)
+    let mut last = vec3(1.0, 0.0, 0.0)
+    let mut radius = outer
+    for i in 1i32..22 {
+        let angle = PI * i.to_f32() / 21.0
+        let next = vec3(angle.cos(), angle.sin(), 0.0)
+        let r = if i == 11 {
+            outer * 1.065
+        } else {
+            outer
+        }
+        let a = spring + last * inner
+        let b = spring + last * radius
+        let c = spring + next * r
+        let d = spring + next * inner
+        let pigment = stone * (0.84 + noise(i) * 0.16)
+        quad(mut mesh, a, b, c, d, pigment)
+        quad(mut mesh, a, d, d - recess, a - recess, pigment * 0.76)
+        quad(mut mesh, b, b - recess, c - recess, c, pigment)
+        quad(mut mesh, a - recess, d - recess, c - recess, b - recess, pigment)
+        last = next
+        radius = r
+    }
+}
+
+fn column(mut mesh: Mesh, foot: vec3, h: f32) {
+    let stone = rgb(0xffebc1)
+    let gilt = rgb(0xd79236)
+    let levels = [0.035, 0.097, 0.143, 0.186, 0.242, h - 0.30, h - 0.27, h - 0.14, h - 0.112, h - 0.06]
+    let radii = [0.225, 0.217, 0.181, 0.198, 0.164, 0.137, 0.161, 0.204, 0.185, 0.227]
+    for i in 1i32..10 {
+        let color = if i == 3 || i == 6 || i == 9 {
+            gilt
+        } else {
+            stone
+        }
+        tube(mut mesh, foot + up(levels[i - 1]), foot + up(levels[i]), radii[i - 1], radii[i], color, 20)
+    }
+    for j in 0i32..16 {
+        let edge = around(PI * j.to_f32() / 8.0)
+        let a = foot + edge * 0.160 + up(0.23)
+        let b = foot + edge * 0.132 + up(h - 0.28)
+        tube(mut mesh, a, b, 0.021, 0.018, stone * 0.92, 5)
+        tube(mut mesh, b, foot + edge * 0.182 + up(h - 0.14), 0.019, 0.048, stone, 5)
+    }
+    let slab = vec3(0.45, 0.087, 0.45)
+    block(mut mesh, foot + up(0.029), slab, stone)
+    block(mut mesh, foot + up(h - 0.038), slab, stone)
+}
+
+fn temple(mut mesh: Mesh) {
+    let stone = rgb(0xecd3a8)
+    let gold = rgb(0xd49535)
+    for i in 0i32..4 {
+        let x = (i.to_f32() - 1.5) * 1.29
+        column(mut mesh, vec3(x, 0.01, -0.83), 2.38)
+        if i < 3 {
+            portal(mut mesh, vec3(x + 0.645, 2.39, -0.62), 0.48, 0.67, 0.39, stone)
+        }
+    }
+    block(mut mesh, vec3(0.0, 2.39, -0.83), vec3(4.4, 0.076, 0.46), gold)
+    block(mut mesh, vec3(0.0, 3.08, -0.83), vec3(4.32, 0.17, 0.46), stone)
+    block(mut mesh, vec3(0.0, 3.19, -0.83), vec3(4.37, 0.071, 0.49), gold)
+    for i in 0i32..45 {
+        let x = (i.to_f32() - 22.0) * 0.095
+        block(mut mesh, vec3(x, 3.03, -0.562), vec3(0.047, 0.091, 0.067), stone)
+    }
+    for side in 0i32..2 {
+        let s = if side == 0 {
+            -1.0
+        } else {
+            1.0
+        }
+        let x = 1.31 * s
+        let red = rgb(0x912739)
+        for j in 0i32..33 {
+            let a = j.to_f32() * 0.36
+            let p = vec3(x + (j.to_f32() - 16.0) * 0.032, 0.15 + 0.08 * a.sin(), -1.18 + 0.07 * a.cos())
+            let q = vec3(p.x, 2.56, p.z)
+            tube(mut mesh, p, q, 0.033, 0.027, red * (0.84 + 0.13 * a.cos()), 5)
+            tube(mut mesh, p + up(0.11), p + up(0.145), 0.035, 0.035, gold, 5)
+        }
+        let p = vec3(1.78 * s, 0.0, -0.20)
+        taper(mut mesh, p, p + up(1.2), 0.078, 0.042, gold, 12)
+        taper(mut mesh, p, p + up(0.11), 0.21, 0.072, gold, 12)
+        oil_lamp(mut mesh, p + up(1.2), 1.34)
+    }
+    for i in 0i32..12 {
+        for j in 0i32..10 {
+            let x = (i.to_f32() - 5.5) * 0.36
+            let z = (j.to_f32() - 4.5) * 0.36
+            if x * x + z * z < 5.43 {
+                let tile = if (i + j) % 2 == 0 {
+                    stone
+                } else {
+                    rgb(0xc39767)
+                }
+                block(mut mesh, vec3(x, 0.002, z), vec3(0.354, 0.025, 0.354), tile)
+            }
+        }
+    }
+}
+
+fn jerusalem(mut mesh: Mesh) {
+    let stone = rgb(0xebc294)
+    let pale = rgb(0xffe4b8)
+    portal(mut mesh, vec3(0.0, 1.43, -0.42), 0.97, 1.244, 0.37, pale)
+    for side in 0i32..2 {
+        let s = if side == 0 {
+            -1.0
+        } else {
+            1.0
+        }
+        for row in 0i32..14 {
+            let y = row.to_f32() * 0.203 + 0.101
+            let line = (row % 2).to_f32() * 0.12
+            let width = 0.34 + line
+            let b = 0.83 - width
+            let wall = stone * (0.84 + 0.15 * noise(row * 3))
+            block(mut mesh, vec3((0.95 + width * 0.5) * s, y, -0.63), vec3(width - 0.006, 0.199, 0.81), wall)
+            block(mut mesh, vec3((1.78 - b * 0.5) * s, y, -0.63), vec3(b - 0.007, 0.199, 0.81), wall * 0.93)
+            if row < 10 {
+                block(mut mesh, vec3(2.105 * s, y, -0.87), vec3(0.71, 0.199, 0.43), wall)
+            }
+        }
+        let crown = vec3(1.36 * s, 2.84, -0.63)
+        block(mut mesh, crown, vec3(0.93, 0.12, 0.92), pale)
+        for i in 0i32..3 {
+            let p = crown + vec3((i.to_f32() - 1.0) * 0.339, 0.176, 0.0)
+            block(mut mesh, p, vec3(0.17, 0.25, 0.83), stone)
+        }
+        for j in 0i32..2 {
+            let point = crown + vec3((j.to_f32() - 0.5) * 0.27, -0.69, 0.41)
+            arch(mut mesh, point, vec3(0.079, 0.0, 0.0), 0.32, rgb(0x3d2821))
+        }
+        palm(mut mesh, vec3(s * 2.28, 0.0, 0.27), 1.86, -s * 0.22)
+        cypress(mut mesh, vec3(s * 0.44, 0.0, -1.9), 1.06)
+    }
+    house(mut mesh, vec3(0.0, 0.72, -1.94), 0.81, 5, false)
+}
+
+fn upper_room(mut mesh: Mesh) {
+    let amber = rgb(0xb18056)
+    let wood = rgb(0x57291a)
+    for j in 0i32..4 {
+        let x = (j.to_f32() - 1.5) * 1.23
+        let p = vec3(x, 0.0, -1.07)
+        block(mut mesh, p + up(1.09), vec3(0.32, 2.18, 0.37), amber)
+        block(mut mesh, p + up(2.13), vec3(0.40, 0.089, 0.42), rgb(0xd2a171))
+        if j < 3 {
+            portal(mut mesh, vec3(x + 0.615, 2.17, -0.89), 0.448, 0.616, 0.38, amber)
+            block(mut mesh, p + vec3(0.615, 0.54, 0.0), vec3(0.91, 1.10, 0.37), amber)
+            block(mut mesh, p + vec3(0.615, 1.10, 0.0), vec3(0.94, 0.08, 0.43), wood)
+            for k in 0i32..5 {
+                let roof = p + vec3(0.34 + k.to_f32() * 0.18, 0.94 + noise(k + j) * 0.32, -0.62)
+                house(mut mesh, roof, 0.204, k * 8 + j, true)
+            }
+        }
+        let bracket = p + vec3(0.0, 1.76, 0.25)
+        block(mut mesh, bracket, vec3(0.25, 0.056, 0.22), wood)
+        oil_lamp(mut mesh, bracket + up(0.029), 1.14)
+    }
+    block(mut mesh, vec3(0.0, 2.82, -1.05), vec3(4.16, 0.17, 0.45), wood)
+    for k in 0i32..22 {
+        let x = (k.to_f32() - 10.5) * 0.196
+        let end = (5.81 - x * x).sqrt()
+        block(mut mesh, vec3(x, -0.017, 0.5 * (end - 1.23)), vec3(0.19, 0.053, end + 1.23), amber * (0.72 + 0.17 * noise(k)))
+    }
+}
+
+fn boat(mut mesh: Mesh) {
+    let wood = rgb(0x804b29)
+    let timber = rgb(0xb7783f)
+    for side in 0i32..2 {
+        let s = if side == 0 {
+            -1.0
+        } else {
+            1.0
+        }
+        for row in 0i32..6 {
+            let y = row.to_f32() * 0.088
+            let mut a = up(0.0)
+            let mut b = up(0.0)
+            for i in 0i32..24 {
+                let t = i.to_f32() / 11.5 - 1.0
+                let hull = 1.0 - t * t
+                let x = 1.62 * t + 0.08
+                let z = -0.95 + t * 0.32
+                let rise = 0.18 * t * t * t * t
+                let c = vec3(x, y + rise - 0.04, z + s * hull * (0.291 + 0.43 * y))
+                let d = c + vec3(0.0, 0.088, s * hull * 0.044)
+                if i > 0 {
+                    let color = if row % 2 == 0 {
+                        wood
+                    } else {
+                        timber
+                    }
+                    quad(mut mesh, a, b, d, c, color)
+                    if row == 5 {
+                        tube(mut mesh, b, d, 0.034, 0.034, wood, 6)
+                    }
+                }
+                a = c
+                b = d
+            }
+        }
+    }
+    for j in 0i32..4 {
+        let x = (j.to_f32() - 1.5) * 0.56
+        block(mut mesh, vec3(x, 0.36, -0.95 + x * 0.20), vec3(0.17, 0.053, 0.82 - x * x * 0.27), timber)
+    }
+    let mast = vec3(0.44, 0.0, -0.87)
+    taper(mut mesh, mast, mast + up(2.49), 0.055, 0.035, wood, 10)
+    let arm = mast + up(2.03)
+    let span = vec3(0.97, 0.19, 0.2)
+    rod(mut mesh, arm - span, arm + span, 0.032, timber)
+    let rope = rgb(0xce994e)
+    rod(mut mesh, mast + up(2.46), vec3(-1.53, 0.63, -1.27), 0.013, rope)
+    rod(mut mesh, mast + up(2.46), vec3(1.70, 0.63, -0.63), 0.013, rope)
+    for i in 0i32..20 {
+        let mut a = up(0.0)
+        let mut b = up(0.0)
+        for j in 0i32..15 {
+            let t = j.to_f32() / 14.0
+            let x = i.to_f32() / 10.0 - 1.0
+            let left = x * (1.0 - 0.17 * t)
+            let point = arm + span * left + vec3(-0.23 * t, -1.28 * t - 0.04, 0.06 + 0.23 * (t * PI).sin())
+            let c = point + vec3(0.0, 0.11 * t * x * x, 0.024 * (x * 15.0).sin())
+            let d = point + span * (0.10 - t * 0.017) + vec3(0.0, 0.11 * t * (x + 0.1) * (x + 0.1), 0.024 * ((x + 0.1) * 15.0).sin())
+            if j > 0 {
+                let paint = if j == 2 || j == 13 {
+                    rgb(0x97452d)
+                } else {
+                    rgb(0xf3ce94)
+                }
+                quad(mut mesh, a, b, d, c, paint)
+            }
+            a = c
+            b = d
+        }
+    }
+}
+
+fn waterside(mut mesh: Mesh, chapter: i32) {
+    for i in 0i32..380 {
+        let x = noise(i) * 4.92 - 2.46
+        let z = noise(i * 23) * 4.92 - 2.46
+        if x * x + z * z > 6.17 || water(x, z, chapter) < 0.97 {
+            continue
+        }
+        let p = vec3(x, surface(x, z, chapter) + 0.023, z)
+        let span = vec3(0.063 + 0.12 * noise(i + 16), 0.0, 0.02 * (noise(i + 1) - 0.5))
+        let width = vec3(0.0, 0.0, 0.013)
+        tri(mut mesh, p - span, p + span, p + width, rgb(0xd7fcff))
+    }
+    if chapter == 5 {
+        boat(mut mesh)
+        palm(mut mesh, vec3(-2.24, 0.02, 0.43), 2.04, 0.43)
+        return
+    }
+    for i in 0i32..103 {
+        let side = if i % 2 == 0 {
+            -1.0
+        } else {
+            1.0
+        }
+        let z = (noise(i * 8) - 0.5) * 3.09
+        let x = (1.49 + noise(i * 21) * 0.56) * side + 0.28 * (2.0 * z).sin()
+        if x * x + z * z > 6.12 {
+            continue
+        }
+        let foot = vec3(x, surface(x, z, chapter), z) - up(0.03)
+        if i % 3 == 0 {
+            rock(mut mesh, foot, vec3(0.24, 0.18, 0.14), rgb(0x736353), rgb(0xb69a73), i)
+        } else {
+            let tip = foot + vec3(0.08 * (noise(i) - 0.5), 0.27 + 0.38 * noise(i + 21), 0.0)
+            grass(mut mesh, foot, 0.27 + noise(i) * 0.26, rgb(0x9bb551), i)
+            tube(mut mesh, foot, tip, 0.013, 0.008, rgb(0x8e974d), 5)
+            tube(mut mesh, tip, tip + up(0.121), 0.021, 0.015, rgb(0x93552a), 5)
+        }
+    }
+    palm(mut mesh, vec3(-1.92, 0.12, -0.94), 2.22, 0.38)
+    palm(mut mesh, vec3(1.94, 0.18, -0.99), 1.87, -0.29)
+}
+
+fn olive(mut mesh: Mesh, p: vec3, h: f32, seed: i32) {
+    let bark = rgb(0x674430)
+    let fork = p + vec3(-0.038, 0.30, 0.0) * h
+    tube(mut mesh, p, fork, h * 0.081, h * 0.049, bark, 9)
+    for i in 0i32..7 {
+        let k = i + seed * 7
+        let radial = around(GOLDEN * k.to_f32())
+        tube(mut mesh, p + radial * (0.15 * h), fork, h * 0.027, h * 0.009, bark * 0.79, 6)
+        let elbow = fork + (radial * (0.11 + 0.12 * noise(k)) + up(0.096 + 0.19 * noise(k * 5))) * h
+        let head = elbow + (radial * 0.047 + up(0.18)) * h
+        tube(mut mesh, fork - up(h * 0.05), elbow, h * 0.045, h * 0.032, bark, 7)
+        tube(mut mesh, elbow, head, h * 0.032, h * 0.021, bark, 6)
+        for j in 0i32..7 {
+            let index = k * 7 + j
+            let twig = around(GOLDEN * index.to_f32())
+            let tip = head + (twig * (0.074 + 0.081 * noise(index)) + up(0.195 * noise(index + 17))) * h
+            tube(mut mesh, head, tip, h * 0.021, h * 0.005, bark, 5)
+            let green = rgb(0x5f7632) * (0.60 + 0.39 * noise(index))
+            for l in 0i32..37 {
+                let n = index * 37 + l
+                let direction = around(GOLDEN * n.to_f32())
+                let rib = (direction + up(1.3 * noise(n) - 0.45)) * (h * 0.112)
+                let width = vec3(-direction.z, 0.0, direction.x) * (h * 0.022)
+                let root = tip + up((noise(n * 5) - 0.50) * h * 0.165)
+                let edge = root + rib * 0.58 + up(0.028 * h)
+                let leaf = if l % 4 == 0 {
+                    rgb(0xa6af69)
+                } else {
+                    green
+                }
+                quad(mut mesh, root, edge - width, root + rib, edge + width, leaf)
+            }
+        }
+    }
+}
+
+fn flowers(mut mesh: Mesh, chapter: i32) {
+    for i in 0i32..172 {
+        let radial = around(i.to_f32() * GOLDEN)
+        let location = radial * (1.67 + noise(i * 5) * 0.82)
+        let p = vec3(location.x, surface(location.x, location.z, chapter), location.z)
+        if p.z < -0.7 {
+            continue
+        }
+        let h = 0.084 + 0.15 * noise(i)
+        grass(mut mesh, p - up(0.015), h * 0.79, rgb(0x799a36), i + 8)
+        let center = p + up(h)
+        tube(mut mesh, p, center, 0.009, 0.005, rgb(0x598237), 4)
+        let color = if i % 3 == 0 {
+            rgb(0xffcd5e)
+        } else if i % 3 == 1 {
+            rgb(0xc53728)
+        } else {
+            rgb(0xf5e4e8)
+        }
+        for j in 0i32..5 {
+            let d = around(j.to_f32() * 1.25664 + i.to_f32())
+            let w = vec3(-d.z, 0.0, d.x) * 0.013
+            let edge = center + d * 0.026 + up(0.012)
+            quad(mut mesh, center, edge + w, center + d * 0.042 + up(0.019), edge - w, color)
+        }
+    }
+}
+
+fn mounts(mut mesh: Mesh, chapter: i32) {
+    if chapter == 6 {
+        let base = rgb(0xa17b58)
+        let cap = rgb(0xd6bc97)
+        rock(mut mesh, vec3(0.0, 0.11, 0.0), vec3(0.58, 0.39, 0.44), base, cap, 8)
+        rock(mut mesh, vec3(0.37, 0.04, -0.19), vec3(0.34, 0.24, 0.38), base, cap, 9)
+        olive(mut mesh, vec3(-1.60, 0.0, -0.77), 2.25, 1)
+        olive(mut mesh, vec3(1.84, 0.0, -0.47), 1.66, 2)
+    } else {
+        olive(mut mesh, vec3(-1.79, 0.0, -0.63), 1.53, 1)
+        olive(mut mesh, vec3(1.57, 0.0, -0.91), 2.03, 3)
+    }
+    for i in 0i32..13 {
+        let x = (i.to_f32() - 6.0) * 0.28
+        if x.abs() < 0.55 {
+            continue
+        }
+        let z = -2.14 + 0.27 * x * x
+        let y = surface(x, z, chapter)
+        if i % 3 == 0 {
+            cypress(mut mesh, vec3(x, y - 0.09, z), 0.64 + noise(i + 7) * 0.34)
+        } else {
+            house(mut mesh, vec3(x, y + 0.17 + noise(i) * 0.22, z), 0.32, 15 + i, false)
+        }
+    }
+    flowers(mut mesh, chapter)
+}
+
+fn calvary(mut mesh: Mesh) {
+    let oak = rgb(0x593320)
+    for i in 0i32..2 {
+        let s = if i == 0 {
+            -1.0
+        } else {
+            1.0
+        }
+        let foot = vec3(1.62 * s, 0.03, -0.97)
+        let axis = vec3(s * 0.049, 1.0, 0.0)
+        let arm = vec3(0.54, -s * 0.025, s * 0.091)
+        let joint = foot + axis * 1.64
+        taper(mut mesh, foot, foot + axis * 2.03, 0.105, 0.084, oak, 4)
+        taper(mut mesh, joint - arm, joint + arm, 0.087, 0.083, oak, 4)
+        for j in 0i32..7 {
+            let p = foot + around(j.to_f32() * 0.898) * 0.21 + up(0.09)
+            rock(mut mesh, p, vec3(0.19, 0.21, 0.18), rgb(0x543d3d), rgb(0x795949), j + i)
+        }
+    }
+    for i in 0i32..65 {
+        let x = noise(i * 13) * 4.47 - 2.23
+        let z = noise(i * 7) * 1.28 - 1.53
+        let y = surface(x, z, 10)
+        rock(mut mesh, vec3(x, y - 0.012, z), vec3(0.28, 0.29, 0.21) * (0.41 + noise(i)), rgb(0x533c3a), rgb(0x956e57), i)
+    }
+}
+
+fn tomb(mut mesh: Mesh) {
+    let rock_face = rgb(0xb2997a)
+    let chalk = rgb(0xe7ccaa)
+    for i in 0i32..102 {
+        let x = noise(i) * 2.61 - 2.33
+        let z = -0.94 - 1.14 * noise(i * 19)
+        if x * x + z * z > 5.60 || (x + 1.06).abs() < 0.96 && z > -1.37 {
+            continue
+        }
+        let p = vec3(x, surface(x, z, 11) - 0.08, z)
+        rock(mut mesh, p, vec3(0.44, 0.35, 0.32) * (0.52 + noise(i * 11)), rock_face, chalk, i)
+    }
+    let sill = vec3(-1.06, 0.10, -0.56)
+    let opening = sill + up(1.19)
+    portal(mut mesh, opening, 0.46, 0.71, 0.45, chalk)
+    for j in 0i32..2 {
+        let s = if j == 0 {
+            -1.0
+        } else {
+            1.0
+        }
+        block(mut mesh, sill + vec3(0.585 * s, 0.57, -0.23), vec3(0.25, 1.24, 0.46), chalk)
+    }
+    arch(mut mesh, sill - vec3(0.0, 0.0, 0.021), vec3(0.462, 0.0, 0.0), 1.19, rgb(0x241e20))
+    block(mut mesh, sill + vec3(0.0, 0.015, 0.056), vec3(1.5, 0.17, 0.45), chalk)
+    for k in 0i32..4 {
+        let p = sill + vec3(-0.11, 0.108 + k.to_f32() * 0.032, 0.091)
+        oval(mut mesh, p, vec3(0.223 + noise(k) * 0.066, 0.045, 0.12), rgb(0xfffbf0))
+    }
+    let disk = vec3(-1.98, 0.83, 0.054)
+    taper(mut mesh, disk - vec3(0.045, 0.0, 0.34), disk, 0.766, 0.78, rock_face, 23)
+    taper(mut mesh, disk, disk + vec3(0.005, 0.0, 0.085), 0.78, 0.70, chalk, 23)
+    olive(mut mesh, vec3(1.78, 0.03, -0.73), 1.94, 4)
+    flowers(mut mesh, 11)
+}
+
+pub fn setting(mut mesh: Mesh, chapter: i32) {
+    land(mut mesh, chapter)
+    if chapter != 3 && chapter != 4 && chapter != 9 {
+        verge(mut mesh, chapter)
+    }
+    match chapter {
+        1 => town(mut mesh, chapter),
+        2 => stable(mut mesh),
+        3 => temple(mut mesh),
+        4 => waterside(mut mesh, chapter),
+        5 => waterside(mut mesh, chapter),
+        6 => mounts(mut mesh, chapter),
+        7 => town(mut mesh, chapter),
+        8 => jerusalem(mut mesh),
+        9 => upper_room(mut mesh),
+        10 => calvary(mut mesh),
+        11 => tomb(mut mesh),
+        12 => mounts(mut mesh, chapter),
+        _ => {
+            assert false
+        },
+    }
+}
+
+test "each landscape fits the scene triangle budget" {
+    for chapter in 1i32..13 {
+        let mut mesh = new_mesh()
+        setting(mut mesh, chapter)
+        assert mesh.faces.len() > 0usize && mesh.faces.len() < 90000usize
+    }
+}

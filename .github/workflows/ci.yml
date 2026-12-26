@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+# Manual qualification includes the complete mixed-source campaign on both hosts.
+env:
+  SLIME_SOURCE_CAMPAIGN: ${{ github.event_name == 'workflow_dispatch' && 'full' || 'smoke' }}
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -16,33 +20,52 @@ concurrency:
 jobs:
   linux:
     name: Linux x86-64 (22-gate CI + clippy + wasm32)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
           targets: wasm32-unknown-unknown
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: Verify the packaged compute runtime against its source
+        working-directory: tools/compute-runtime
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm test
       - name: Install LLVM 23, GTK3, X11, Xvfb, SQLite, and SPIR-V tools
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            curl gnupg lsb-release \
+            binutils build-essential curl gnupg lsb-release \
             libgtk-3-dev libx11-dev xvfb \
             libsqlite3-dev pkg-config spirv-tools
           CODENAME="$(lsb_release -cs)"
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /etc/apt/trusted.gpg.d/apt.llvm.org.gpg
-          echo "deb https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-23 main" | sudo tee /etc/apt/sources.list.d/llvm-23.list
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/llvm-23.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-23.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-23 main" | sudo tee /etc/apt/sources.list.d/llvm-23.list
           sudo apt-get update
-          sudo apt-get install -y llvm-23 clang-23 lld-23
+          sudo apt-get install -y llvm-23 clang-23 lld-23 libclang-rt-23-dev libdeflate-dev
           echo "/usr/lib/llvm-23/bin" >> "$GITHUB_PATH"
-          /usr/lib/llvm-23/bin/llc --version | head -n 2
-          /usr/lib/llvm-23/bin/llc --version | grep -q "LLVM version 23\."
-          /usr/lib/llvm-23/bin/wasm-ld --version
-          /usr/lib/llvm-23/bin/wasm-ld --version | grep -q "LLD 23\."
+          llvm_version="$(/usr/lib/llvm-23/bin/llc --version)"
+          lld_version="$(/usr/lib/llvm-23/bin/wasm-ld --version)"
+          head -n 2 <<< "$llvm_version"
+          echo "$lld_version"
+          grep -q 'LLVM version 23\.' <<< "$llvm_version"
+          grep -q 'LLD 23\.' <<< "$lld_version"
+      - name: Qualify the complete offline development kit
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          mkdir -p target/wasm-determinism
+          log=target/wasm-determinism/offline-kit.log
+          bash tools/dist/package-kit.sh | tee "$log"
+          python3 -B bench/v06/w8/check-kit.py "$(tail -1 "$log")" > target/wasm-determinism/offline-kit.json
       - name: Strict workspace clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Check wasm32-unknown-unknown crates
@@ -51,6 +74,107 @@ jobs:
           cargo check --manifest-path crates/slime-wasm/Cargo.toml --target wasm32-unknown-unknown
       - name: Run full CI suite
         run: bash tools/ci.sh
+      - name: Build the Linux showcase and enforce client budgets
+        env:
+          SLIME_DIST_OUT: ${{ github.event_name == 'workflow_dispatch' && 'dist/toolchain' || '' }}
+        run: |
+          cargo build --release --locked -p slime-cli
+          mkdir -p target/wasm-determinism
+          log=target/wasm-determinism/preview.log
+          python3 -B tools/dist/check-version.py target/release/slime
+          bash tools/dist/package_toolchain.sh --verify-preview > "$log" || { cat "$log"; exit 1; }
+          node bench/v06/conformance/verify-preview.mjs "$log"
+          node bench/v06/conformance/edition-warnings.mjs target/release/slime
+          node tools/build_showcase.mjs
+          node --test apps/slime_editor/save.test.mjs apps/slime_editor/diagnostics.test.mjs
+          node bench/v06/editor-save.mjs target/release/slime 40 2
+          node bench/v06/editor-buffer.mjs target/release/slime 40 2
+          node bench/v06/editor-buffer.mjs target/release/slime 40 2 --combined
+          node bench/v06/selection/asset-watch.mjs target/release/slime
+          python3 -B bench/v06/selection/interrupted.py target/release/slime
+          python3 -B bench/v06/selection/native-publication.py target/release/slime
+          mkdir -p target/wasm-determinism
+          python3 -B bench/v06/selection/native-executable.py target/release/slime > target/wasm-determinism/native-executable.json
+          python3 -B bench/v06/selection/binary-publication.py target/release/slime > target/wasm-determinism/binary-publication.json
+          python3 -B bench/v06/selection/web-reuse.py target/release/slime > target/wasm-determinism/web-reuse.json
+          node bench/v06/selection/studio-reuse.mjs target/release/slime > target/wasm-determinism/studio-reuse.json
+          python3 -B bench/v06/selection/target-switch.py target/release/slime > target/wasm-determinism/target-switch.json
+          python3 -B bench/v06/selection/parallel-targets.py target/release/slime > target/wasm-determinism/parallel-targets.json
+          python3 -B bench/v06/selection/studio-writers.py target/release/slime > target/wasm-determinism/studio-writers.json
+          python3 -B bench/v06/selection/native-reuse.py target/release/slime
+          python3 -B bench/v06/w7/host-check.py target/release/slime
+          python3 -B bench/v06/w7/host-check.py target/release/slime --reuse-link
+          python3 -B bench/v06/w7/link-check.py target/release/slime
+          node bench/v06/watch-width.mjs target/release/slime 40 1
+          node bench/v06/watch-signature.mjs target/release/slime 40 3
+          node bench/v06/watch-repairs.mjs target/release/slime 40 1
+          node bench/v06/watch-repairs.mjs target/release/slime 40 1 --stdin
+          node --test bench/v06/f100/watch-repairs-mismatch.test.mjs
+          node bench/v06/conformance/buffer-lines.mjs target/release/slime
+          node bench/v06/watch-named.mjs target/release/slime
+          node bench/v06/conformance/watch-replacements.mjs target/release/slime
+          node bench/v06/conformance/watch-expressions.mjs target/release/slime
+          npm ci --prefix apps/lens/web --ignore-scripts --no-audit --no-fund
+          node bench/v06/w8/verify.mjs
+          bash tools/dist/check-lens.sh
+          node bench/v06/watch-sequence.mjs target/release/slime 40 6719 1 --timings
+          node bench/v06/selection/layout-edits.mjs target/release/slime 25 > target/wasm-determinism/layout-smoke.jsonl
+          node bench/v06/selection/layout-report.mjs --smoke target/wasm-determinism/layout-smoke.jsonl
+          node bench/v06/selection/check-layout-report.mjs target/wasm-determinism/layout-smoke.jsonl
+          python3 -B bench/v06/selection/rust-publication.py target/release/slime > target/wasm-determinism/rust-publication.json
+          node bench/v06/selection/run.mjs target/release/slime 25
+          node bench/v06/selection/run.mjs target/release/slime 25 0 --plan
+          node bench/v06/selection/run.mjs target/release/slime 25 0 --all
+          python3 -B bench/v06/replay/test_qualification.py
+          python3 -B bench/v06/replay/qualify.py target/release/slime
+          node bench/v06/replay/watch-release.mjs target/release/slime
+          node bench/v06/conformance/field-loans.mjs target/release/slime
+          node bench/v06/conformance/task-loans.mjs target/release/slime
+          node bench/v06/conformance/package-transfers.mjs target/release/slime
+          node bench/v06/conformance/alias-calls.mjs target/release/slime
+          node bench/v06/conformance/runtime-generics.mjs target/release/slime
+          node bench/v06/conformance/context-sites.mjs target/release/slime
+          python3 -B bench/v06/conformance/packages.py target/release/slime
+          node bench/v06/conformance/inference.mjs target/release/slime
+          python3 -B bench/v06/replay/clock.py target/release/slime
+      - name: Qualify watched execution across 10,000 edits
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          out=target/wasm-determinism/selection
+          mkdir -p "$out"
+          node bench/v06/selection/linked.mjs target/release/slime > "$out/linked.jsonl"
+          node bench/v06/w7/run.mjs target/release/slime > "$out/direct.jsonl"
+          node bench/v06/w7/run.mjs target/release/slime --persistent-host > "$out/persistent.jsonl"
+          node bench/v06/w7/compare-host.mjs "$out/direct.jsonl" "$out/persistent.jsonl"
+          node bench/v06/w7/noop.mjs target/release/slime > "$out/noop.jsonl"
+          node bench/v06/w7/application.mjs target/release/slime > "$out/application.jsonl"
+          node bench/v06/w7/application.mjs target/release/slime --interrupt > "$out/recovery.jsonl"
+          node bench/v06/w7/recovery-report.mjs "$out/application.jsonl" "$out/recovery.jsonl" > "$out/recovery.json"
+          pids=()
+          for seed in 0 100 200 300; do
+            node bench/v06/selection/native-edits.mjs target/release/slime 2500 "$seed" > "$out/native-$seed.jsonl" &
+            pids+=("$!")
+          done
+          failed=0
+          for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+          test "$failed" = 0
+          node bench/v06/selection/native-report.mjs "$out"/native-{0,100,200,300}.jsonl > "$out/native.json"
+          pids=()
+          for seed in 0 100 200 300; do
+            node bench/v06/selection/layout-edits.mjs target/release/slime 2500 "$seed" > "$out/layout-$seed.jsonl" &
+            pids+=("$!")
+          done
+          failed=0
+          for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+          test "$failed" = 0
+          node bench/v06/selection/layout-report.mjs "$out"/layout-{0,100,200,300}.jsonl > "$out/layout.json"
+          cat "$out/layout.json"
+          for seed in 0 100 200 300; do
+            node bench/v06/selection/run.mjs target/release/slime 2500 "$seed" > "$out/$seed.jsonl"
+          done
+          node bench/v06/selection/report.mjs "$out"/{0,100,200,300}.jsonl > "$out/report.json"
+          cat "$out/report.json"
       - name: Verify deterministic order_policy.wasm build (Linux)
         run: |
           set -euo pipefail
@@ -65,12 +189,21 @@ jobs:
           sha_b="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$tmp/out_b/order_policy.wasm")"
           echo "Linux order_policy.wasm sha256: $sha_a ($(wc -c < "$tmp/out_a/order_policy.wasm") bytes)"
           test "$sha_a" = "$sha_b"
+          cp target/showcase/sizes.json target/wasm-determinism/
           cp "$tmp/out_a/order_policy.wasm" target/wasm-determinism/order_policy.wasm
           echo "$sha_a" > target/wasm-determinism/order_policy.wasm.sha256
       - uses: actions/upload-artifact@v4
         with:
           name: wasm-linux
           path: target/wasm-determinism/
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: distributions-linux-x86-64
+          path: |
+            dist/slime-*.tar.gz*
+            dist/toolchain/slime-*.tar.gz*
+          if-no-files-found: error
 
   macos:
     name: macOS ARM64 (tests + wasm + docs + perf gate)
@@ -81,6 +214,9 @@ jobs:
         with:
           components: clippy
           targets: wasm32-unknown-unknown
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -89,12 +225,116 @@ jobs:
           brew install llvm@23 lld
           echo "/opt/homebrew/opt/llvm@23/bin" >> "$GITHUB_PATH"
           echo "/opt/homebrew/opt/lld/bin" >> "$GITHUB_PATH"
-          /opt/homebrew/opt/llvm@23/bin/llc --version | head -n 2
-          /opt/homebrew/opt/llvm@23/bin/llc --version | grep -q "LLVM version 23\."
-          /opt/homebrew/opt/lld/bin/wasm-ld --version
-          /opt/homebrew/opt/lld/bin/wasm-ld --version | grep -q "LLD 23\."
+          llvm_version="$(/opt/homebrew/opt/llvm@23/bin/llc --version)"
+          lld_version="$(/opt/homebrew/opt/lld/bin/wasm-ld --version)"
+          head -n 2 <<< "$llvm_version"
+          echo "$lld_version"
+          grep -q 'LLVM version 23\.' <<< "$llvm_version"
+          grep -q 'LLD 23\.' <<< "$lld_version"
+      - name: Qualify the complete offline development kit
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          mkdir -p target/wasm-determinism
+          log=target/wasm-determinism/offline-kit.log
+          bash tools/dist/package-kit.sh | tee "$log"
+          python3 -B bench/v06/w8/check-kit.py "$(tail -1 "$log")" > target/wasm-determinism/offline-kit.json
       - name: Strict workspace clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Build and check the candidate used by integration tests
+        run: |
+          cargo build --locked --release -p slime-cli
+          echo "SLIME_BIN=$PWD/target/release/slime" >> "$GITHUB_ENV"
+          node bench/v06/test-plan.mjs target/release/slime
+          node bench/v06/check-watch.mjs target/release/slime 40 6
+          node bench/v06/w7/reuse.mjs target/release/slime
+          node bench/v06/dev-watch.mjs target/release/slime
+          node bench/v06/watch.mjs target/release/slime 40 6 --trace
+          node bench/v06/task-progress.mjs target/release/slime
+          python3 -B bench/v06/diff/run.py target/release/slime
+          target/release/slime build bench/v06/retire/inventory.slime --lib --release --target c --out target/retire
+          cc -std=c11 -Wall -Werror -Itarget/retire bench/v06/retire/check.c target/retire/libinventory.a -o target/retire/check
+          target/retire/check
+          target/release/slime build bench/v03/slime/w2_stable_filter.slime --lib --release --target c --target-cpu apple-m1 --out target/retire/w2
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffp-contract=off -Itarget/retire/w2 bench/v06/retire/prefix.c target/retire/w2/libw2_stable_filter.o -o target/retire/w2/check
+          target/retire/w2/check
+          target/release/slime build bench/v03/slime/w2_columns_filter.slime --lib --release --target c --target-cpu apple-m1 --out target/retire/columns
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffp-contract=off -Itarget/retire/columns bench/v06/retire/column-masks.c target/retire/columns/libw2_columns_filter.o -o target/retire/columns/check
+          target/retire/columns/check
+          node bench/v06/retire/mixed-retain.mjs target/release/slime
+          node bench/v06/retire/irregular-retain.mjs target/release/slime
+          node bench/v06/retire/projected-retain.mjs target/release/slime
+          node bench/v06/layout/run.mjs target/release/slime apple-m1
+          SLIME_BIN="$PWD/target/release/slime" node apps/fluid/build.mjs
+          SLIME_BIN="$PWD/target/release/slime" node apps/orbit/build.mjs
+      - name: Compare wrapping arithmetic against Python integers
+        run: python3 bench/v06/conformance/wrapping-fold.py target/release/slime
+      - name: Build all seven applications and enforce client size budgets
+        env:
+          SLIME_DIST_OUT: ${{ github.event_name == 'workflow_dispatch' && 'dist/toolchain' || '' }}
+        run: |
+          node tools/build_showcase.mjs
+          node --test apps/slime_editor/save.test.mjs apps/slime_editor/diagnostics.test.mjs
+          node bench/v06/editor-save.mjs target/release/slime 40 2
+          node bench/v06/editor-buffer.mjs target/release/slime 40 2
+          node bench/v06/editor-buffer.mjs target/release/slime 40 2 --combined
+          node bench/v06/selection/asset-watch.mjs target/release/slime
+          python3 -B bench/v06/selection/interrupted.py target/release/slime
+          python3 -B bench/v06/selection/native-publication.py target/release/slime
+          mkdir -p target/wasm-determinism
+          python3 -B bench/v06/selection/native-executable.py target/release/slime > target/wasm-determinism/native-executable.json
+          python3 -B bench/v06/selection/binary-publication.py target/release/slime > target/wasm-determinism/binary-publication.json
+          python3 -B bench/v06/selection/web-reuse.py target/release/slime > target/wasm-determinism/web-reuse.json
+          node bench/v06/selection/studio-reuse.mjs target/release/slime > target/wasm-determinism/studio-reuse.json
+          python3 -B bench/v06/selection/target-switch.py target/release/slime > target/wasm-determinism/target-switch.json
+          python3 -B bench/v06/selection/parallel-targets.py target/release/slime > target/wasm-determinism/parallel-targets.json
+          python3 -B bench/v06/selection/studio-writers.py target/release/slime > target/wasm-determinism/studio-writers.json
+          python3 -B bench/v06/selection/native-reuse.py target/release/slime
+          python3 -B bench/v06/w7/host-check.py target/release/slime
+          python3 -B bench/v06/w7/host-check.py target/release/slime --reuse-link
+          python3 -B bench/v06/w7/link-check.py target/release/slime
+          node bench/v06/watch-width.mjs target/release/slime 40 1
+          node bench/v06/watch-signature.mjs target/release/slime 40 3
+          node bench/v06/watch-repairs.mjs target/release/slime 40 1
+          node bench/v06/watch-repairs.mjs target/release/slime 40 1 --stdin
+          node --test bench/v06/f100/watch-repairs-mismatch.test.mjs
+          node bench/v06/conformance/buffer-lines.mjs target/release/slime
+          node bench/v06/watch-named.mjs target/release/slime
+          python3 -B bench/v06/conformance/watch-low-nofile.py target/release/slime
+          node bench/v06/conformance/watch-replacements.mjs target/release/slime
+          node bench/v06/conformance/watch-expressions.mjs target/release/slime
+          npm ci --prefix apps/lens/web --ignore-scripts --no-audit --no-fund
+          bash tools/dist/check-lens.sh
+          node bench/v06/watch-sequence.mjs target/release/slime 40 6719 1 --timings
+          node bench/v06/selection/layout-edits.mjs target/release/slime 25 > target/wasm-determinism/layout-smoke.jsonl
+          node bench/v06/selection/layout-report.mjs --smoke target/wasm-determinism/layout-smoke.jsonl
+          node bench/v06/selection/check-layout-report.mjs target/wasm-determinism/layout-smoke.jsonl
+          python3 -B bench/v06/selection/rust-publication.py target/release/slime > target/wasm-determinism/rust-publication.json
+          node bench/v06/selection/run.mjs target/release/slime 25
+          node bench/v06/selection/run.mjs target/release/slime 25 0 --plan
+          node bench/v06/selection/run.mjs target/release/slime 25 0 --all
+          python3 -B bench/v06/replay/test_qualification.py
+          python3 -B bench/v06/replay/qualify.py target/release/slime
+          node bench/v06/replay/watch-release.mjs target/release/slime
+          node bench/v06/conformance/field-loans.mjs target/release/slime
+          node bench/v06/conformance/task-loans.mjs target/release/slime
+          node bench/v06/conformance/package-transfers.mjs target/release/slime
+          node bench/v06/conformance/alias-calls.mjs target/release/slime
+          node bench/v06/conformance/runtime-generics.mjs target/release/slime
+          node bench/v06/conformance/context-sites.mjs target/release/slime
+          python3 -B bench/v06/conformance/packages.py target/release/slime
+          node bench/v06/conformance/inference.mjs target/release/slime
+          python3 -B bench/v06/replay/clock.py target/release/slime
+          mkdir -p target/wasm-determinism
+          log=target/wasm-determinism/preview.log
+          python3 -B tools/dist/check-version.py target/release/slime
+          bash tools/dist/package_toolchain.sh --verify-preview > "$log" || { cat "$log"; exit 1; }
+          node bench/v06/conformance/verify-preview.mjs "$log"
+          node bench/v06/conformance/edition-warnings.mjs target/release/slime
+          node --test bench/v06/showcase/race-contract.test.mjs
+          target/release/slime test apps/relay/relay.slime
+          target/release/slime test apps/slime_editor/highlight.slime
       - name: Workspace tests (excluding Linux-only X11 test)
         env:
           SLIME_ENFORCE_TIMING: "0"
@@ -109,6 +349,44 @@ jobs:
         run: bash tools/check_docs_codeblocks.sh
       - name: Run release perf gate
         run: bash tools/perf_gate.sh
+      - name: Qualify watched execution across 10,000 edits
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          out=target/wasm-determinism/selection
+          mkdir -p "$out"
+          node bench/v06/selection/linked.mjs target/release/slime > "$out/linked.jsonl"
+          node bench/v06/w7/run.mjs target/release/slime > "$out/direct.jsonl"
+          node bench/v06/w7/run.mjs target/release/slime --persistent-host > "$out/persistent.jsonl"
+          node bench/v06/w7/compare-host.mjs "$out/direct.jsonl" "$out/persistent.jsonl"
+          node bench/v06/w7/noop.mjs target/release/slime > "$out/noop.jsonl"
+          node bench/v06/w7/application.mjs target/release/slime > "$out/application.jsonl"
+          node bench/v06/w7/application.mjs target/release/slime --interrupt > "$out/recovery.jsonl"
+          node bench/v06/w7/recovery-report.mjs "$out/application.jsonl" "$out/recovery.jsonl" > "$out/recovery.json"
+          pids=()
+          for seed in 0 100 200 300; do
+            node bench/v06/selection/native-edits.mjs target/release/slime 2500 "$seed" > "$out/native-$seed.jsonl" &
+            pids+=("$!")
+          done
+          failed=0
+          for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+          test "$failed" = 0
+          node bench/v06/selection/native-report.mjs "$out"/native-{0,100,200,300}.jsonl > "$out/native.json"
+          pids=()
+          for seed in 0 100 200 300; do
+            node bench/v06/selection/layout-edits.mjs target/release/slime 2500 "$seed" > "$out/layout-$seed.jsonl" &
+            pids+=("$!")
+          done
+          failed=0
+          for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+          test "$failed" = 0
+          node bench/v06/selection/layout-report.mjs "$out"/layout-{0,100,200,300}.jsonl > "$out/layout.json"
+          cat "$out/layout.json"
+          for seed in 0 100 200 300; do
+            node bench/v06/selection/run.mjs target/release/slime 2500 "$seed" > "$out/$seed.jsonl"
+          done
+          node bench/v06/selection/report.mjs "$out"/{0,100,200,300}.jsonl > "$out/report.json"
+          cat "$out/report.json"
       - name: Verify deterministic order_policy.wasm build (macOS)
         run: |
           set -euo pipefail
@@ -123,18 +401,28 @@ jobs:
           sha_b="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$tmp/out_b/order_policy.wasm")"
           echo "macOS order_policy.wasm sha256: $sha_a ($(wc -c < "$tmp/out_a/order_policy.wasm") bytes)"
           test "$sha_a" = "$sha_b"
+          cp target/showcase/sizes.json target/wasm-determinism/
           cp "$tmp/out_a/order_policy.wasm" target/wasm-determinism/order_policy.wasm
           echo "$sha_a" > target/wasm-determinism/order_policy.wasm.sha256
       - uses: actions/upload-artifact@v4
         with:
           name: wasm-macos
           path: target/wasm-determinism/
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: distributions-macos-arm64
+          path: |
+            dist/slime-*.tar.gz*
+            dist/toolchain/slime-*.tar.gz*
+          if-no-files-found: error
 
   wasm-determinism:
     name: Cross-OS deterministic .wasm SHA-256 check
     runs-on: ubuntu-latest
     needs: [linux, macos]
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: wasm-linux
@@ -143,6 +431,115 @@ jobs:
         with:
           name: wasm-macos
           path: wasm-macos
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Compare installed preview outcomes across hosts
+        run: node bench/v06/conformance/verify-preview.mjs wasm-linux/preview.log wasm-macos/preview.log
+      - name: Verify interrupted native builds and compare target switches
+        run: |
+          python3 - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+          def switches(host):
+              root = Path(f"wasm-{host}")
+              compiler = json.loads((root / "sizes.json").read_text())["compiler"]
+              preview = next(json.loads(line) for line in (root / "preview.log").read_text().splitlines()
+                             if line.startswith("{") and '"installed_sha256"' in line)
+              if preview["build_sha256"] != compiler:
+                  raise SystemExit(f"{host} preview and showcase used different compilers")
+              def read(name, extension="py"):
+                  data = json.loads((root / f"{name}.json").read_text())
+                  source = Path(f"bench/v06/selection/{name}.{extension}")
+                  if data.pop("compiler") != compiler or data["harness"] != hashlib.sha256(source.read_bytes()).hexdigest():
+                      raise SystemExit(f"{host} {name} uses different inputs")
+                  return data
+              results = read("native-executable")["results"]
+              checks = ("failed_link_preserved", "interrupted_link_preserved", "late_writer_isolated")
+              if ([r["debug"] for r in results] != [False, True]
+                      or not all(r["final_value"] == 41 and all(r[key] for key in checks) for r in results)):
+                  raise SystemExit(f"{host} executable publication checks incomplete")
+              data = read("target-switch")
+              if len(data["events"]) != 14 or len(set(data["wasm"])) != 2:
+                  raise SystemExit(f"{host} target switches incomplete")
+              race = read("parallel-targets")
+              if len(race["events"]) != 7 or not race["lock_contention"] or not race["late_writer_isolated"]:
+                  raise SystemExit(f"{host} concurrent builds incomplete")
+              publication = read("binary-publication")
+              if publication["host"] != hashlib.sha256(Path("tools/native_host.py").read_bytes()).hexdigest():
+                  raise SystemExit(f"{host} publication checks use a different native driver")
+              for kind, minimum in (("native", 4), ("web", 8)):
+                  result = publication[kind]
+                  if (result["files"] < minimum or result["recovered"] != result["files"] + 2
+                          or len(set(result["rejected"])) != 7 or result["value"] != 29):
+                      raise SystemExit(f"{host} incomplete {kind} publication checks")
+              web = read("web-reuse")
+              if len(web["checks"]) != 22 or not web["invalid_source_rejected"]:
+                  raise SystemExit(f"{host} incomplete Wasm backend checks")
+              studio = read("studio-reuse", "mjs")
+              if (studio["parity"] != hashlib.sha256(Path("bench/v06/studio-parity.mjs").read_bytes()).hexdigest()
+                      or studio["samples"] != 229376 or len(studio["pcm"]) != 64
+                      or len(studio["web"]) < 8 or len(studio["web-worklet"]) < 12):
+                  raise SystemExit(f"{host} incomplete Studio output checks")
+              writers = read("studio-writers")
+              if (writers["studio"] != hashlib.sha256(Path("apps/slime_studio/core/src/main.slime").read_bytes()).hexdigest()
+                      or writers["parity"] != studio["parity"] or writers["samples"] != [229376, 229376]
+                      or len(set(writers["shaders"].values())) != 7 or len(writers["events"]) != 13):
+                  raise SystemExit(f"{host} incomplete Studio publication checks")
+              return data, race, publication["web"], publication["native"]["rejected"], web, studio, writers
+          if switches("linux") != switches("macos"):
+              raise SystemExit("Target switches changed outcomes or Wasm bytes between hosts")
+          PY
+      - name: Compare ordered test verdicts and diagnostics across hosts
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          def outcomes(host):
+              data = json.loads(Path(f"wasm-{host}/selection/report.json").read_text())
+              path = Path(f"wasm-{host}/selection/linked.jsonl")
+              meta, *rows = map(json.loads, path.read_text().splitlines())
+              compiler = json.loads(Path(f"wasm-{host}/sizes.json").read_text())["compiler"]
+              if meta["compiler"] != compiler or len(rows) != 43 or rows[-1]["repairs"] != 20:
+                  raise SystemExit(f"{host} linked checks were incomplete or from a different build")
+              builds = path.with_name("persistent.jsonl")
+              env, *stages, summary = map(json.loads, builds.read_text().splitlines())
+              if env["sha256"]["compiler"] != compiler or len(stages) != 60 or summary["sequences"] != 6:
+                  raise SystemExit(f"{host} persistent builds were incomplete or from a different compiler")
+              keys = ("kind", "project", "size", "stage", "sourceSha256", "tests", "error", "verdict", "vmTests")
+              outcomes = [[stage.get(k) for k in keys] for stage in stages]
+              build, *cases, end = map(json.loads, path.with_name("noop.jsonl").read_text().splitlines())
+              if build["inputs"]["compiler"] != compiler or end != {"complete": True, "cases": 6, "pairs": 36}:
+                  raise SystemExit(f"{host} no-op builds were incomplete or from a different compiler")
+              baseline = {(s["project"], s["size"]): s["exeSha256"] for s in stages
+                          if s["kind"] == "development" and s["stage"] == "baseline"}
+              binaries = {(c["project"], c["size"]): c["exe"] for c in cases}
+              if len(cases) != 6 or len(binaries) != 6 or binaries != baseline:
+                  raise SystemExit(f"{host} reused libraries changed a linked executable")
+              app, *edits, done = map(json.loads, path.with_name("application.jsonl").read_text().splitlines())
+              inputs = app["inputs"]
+              expected = [s for s in stages if s["kind"] == "development"]
+              if (inputs["compiler"] != compiler or inputs["host"] != env["sha256"]["native_host.py"]
+                      or inputs["pin"] != env["sha256"]["publicPin"] or inputs["build"] != env["sha256"]["build.mjs"]
+                      or done != {"complete": True, "cases": 6, "verifiedRepeats": 24}
+                      or len(edits) != 30 or len(expected) != 30):
+                  raise SystemExit(f"{host} application checks incomplete or mismatched")
+              for edit, stage in zip(edits, expected):
+                  if (any(edit.get(k) != stage.get(k) for k in ("project", "size", "stage", "error", "verdict"))
+                          or edit.get("exe") != stage.get("exeSha256")):
+                      raise SystemExit(f"{host} application result changed at {stage['project']} {stage['size']} {stage['stage']}")
+              native = json.loads(path.with_name("native.json").read_text())
+              recovered = json.loads(path.with_name("recovery.json").read_text())
+              if (native["compiler"] != compiler or recovered["compiler"] != compiler
+                      or native["edits"] != 10000 or native["recoveredHits"] != 2000
+                      or native["relocatedHits"] != 400 or recovered["executableMatches"] != 24
+                      or recovered["retried"] != 6 or recovered["committed"] != 6):
+                  raise SystemExit(f"{host} native recovery gates incomplete or from a different build")
+              return native["driver"], native["client"], native["outcomes"], inputs["link"], inputs["harness"], data["outcomeDigest"], meta["driver"], meta["reference"], rows, env["sha256"]["native_host.py"], outcomes
+          if outcomes("linux") != outcomes("macos"):
+              raise SystemExit("Linux and macOS produced different test outcomes")
+          PY
       - name: Compare Linux and macOS order_policy.wasm SHA-256
         run: |
           set -euo pipefail
@@ -151,6 +548,11 @@ jobs:
           echo "Linux: $linux_sha"
           echo "macOS: $macos_sha"
           test "$linux_sha" = "$macos_sha"
+          cmp wasm-linux/order_policy.wasm wasm-macos/order_policy.wasm
+      - name: Compare application digests and portable gzip sizes
+        run: |
+          python3 -B bench/v06/showcase/test_compare.py
+          python3 -B bench/v06/showcase/compare.py wasm-linux/sizes.json wasm-macos/sizes.json
 
   windows-msvc:
     name: Windows x86-64 MSVC (COFF cartridge check)

@@ -289,7 +289,7 @@ export function mountDemoCanvas(demoId, container, wasmBytes, onStatus) {
           ctx.font = "500 22px ui-monospace, monospace";
           ctx.fillStyle = p.ink;
           ctx.fillText(`Policy delta: ${delta} cents`, 0, 38);
-          metrics.textContent = `Order #71 · decision code ${code} · 766 B raw WASM`;
+          metrics.textContent = `Order #71 · decision code ${code} · ${wasmBytes.byteLength.toLocaleString()} B raw WASM`;
         };
       }
 

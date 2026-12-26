@@ -5,197 +5,326 @@
 use std::collections::{BTreeSet, HashMap};
 
 use slime_diagnostics::{Applicability, Diagnostic, Span, Suggestion};
-use slime_hir::{DefId, HirBlock, HirExpr, HirExprKind, HirFn, HirModule, HirStmtKind, Resolution};
+use slime_hir::{
+    DefId, HirBlock, HirExpr, HirExprKind, HirFn, HirModule, HirPatternKind, HirStmtKind, HirType,
+    HirTypeKind, LocalId, Resolution,
+};
 
 /// Computes the transitive capability set inferred for every function in `hir`.
 pub(super) fn infer_private_uses(hir: &HirModule) -> HashMap<DefId, BTreeSet<String>> {
-    let mut caps: HashMap<DefId, BTreeSet<String>> = HashMap::new();
-    let mut edges: HashMap<DefId, Vec<DefId>> = HashMap::new();
+    let mut caps = HashMap::new();
+    let mut callers: HashMap<DefId, Vec<_>> = HashMap::new();
+    let mut pending = Vec::new();
     for (&did, f) in &hir.fns {
-        let mut direct: BTreeSet<String> = f.needs.iter().cloned().collect();
-        let mut callees = Vec::new();
-        if let Some(body) = &f.body {
-            scan_block_caps(body, &mut direct, &mut callees, &BTreeSet::new());
+        let scan = Scan::function(hir, f);
+        for (callee, provided) in scan.callees {
+            callers.entry(callee).or_default().push((did, provided));
         }
-        caps.insert(did, direct);
-        edges.insert(did, callees);
+        pending.extend(scan.direct.iter().map(|cap| (did, cap.clone())));
+        caps.insert(did, scan.direct);
     }
-    // Fixed-point propagation across the intra-module call graph.
-    loop {
-        let mut changed = false;
-        let ids: Vec<DefId> = edges.keys().copied().collect();
-        for did in ids {
-            let mut add = BTreeSet::new();
-            for callee in &edges[&did] {
-                if let Some(cc) = caps.get(callee) {
-                    add.extend(cc.iter().cloned());
+    // Each new requirement travels once per incoming call, including cycles.
+    while let Some((callee, cap)) = pending.pop() {
+        if let Some(sites) = callers.get(&callee) {
+            for (caller, provided) in sites {
+                if !provided.contains(&cap)
+                    && caps
+                        .get_mut(caller)
+                        .expect("caller in module")
+                        .insert(cap.clone())
+                {
+                    pending.push((*caller, cap.clone()));
                 }
             }
-            if let Some(cur) = caps.get_mut(&did) {
-                for c in add {
-                    if cur.insert(c) {
-                        changed = true;
-                    }
-                }
-            }
-        }
-        if !changed {
-            break;
         }
     }
     caps
 }
 
-fn scan_block_caps(
-    block: &HirBlock,
-    direct: &mut BTreeSet<String>,
-    callees: &mut Vec<DefId>,
-    provided: &BTreeSet<String>,
-) {
-    for stmt in &block.stmts {
-        match &stmt.kind {
-            HirStmtKind::Let { init, else_branch, .. } => {
-                scan_expr_caps(init, direct, callees, provided);
-                if let Some(eb) = else_branch {
-                    scan_block_caps(eb, direct, callees, provided);
+impl super::CheckResult {
+    /// Identify inferred contracts that changed before reusing caller type tables.
+    /// Stable bindings without old or new effects need only inspect the edited bodies.
+    pub fn changed_capability_contracts(
+        &self,
+        hir: &HirModule,
+        changed: impl IntoIterator<Item = DefId>,
+        remap: Option<&HashMap<DefId, DefId>>,
+    ) -> Vec<DefId> {
+        if remap.is_none()
+            && !changed.into_iter().any(|id| {
+                let Some(f) = hir.fns.get(&id) else {
+                    return false;
+                };
+                let had_effects = |id: &DefId| {
+                    self.inferred_caps
+                        .get(id)
+                        .is_some_and(|caps| !caps.is_empty())
+                };
+                if had_effects(&id) {
+                    return true;
+                }
+                let scan = Scan::function(hir, f);
+                !scan.direct.is_empty()
+                    || scan.callees.iter().any(|(callee, _)| had_effects(callee))
+            })
+        {
+            return Vec::new();
+        }
+        let current = infer_private_uses(hir);
+        self.inferred_caps
+            .iter()
+            .filter_map(|(&old, caps)| {
+                let id = match remap {
+                    Some(map) => *map.get(&old)?,
+                    None => old,
+                };
+                current.get(&id).filter(|next| *next != caps).map(|_| id)
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Target<'a> {
+    Named(DefId),
+    Signature {
+        needs: &'a [String],
+        ret: &'a HirType,
+    },
+}
+
+fn signature(ty: &HirType) -> Option<Target<'_>> {
+    match &ty.kind {
+        HirTypeKind::Fn { needs, ret, .. } => Some(Target::Signature { needs, ret }),
+        _ => None,
+    }
+}
+
+struct Scan<'a> {
+    hir: &'a HirModule,
+    direct: BTreeSet<String>,
+    callees: Vec<(DefId, BTreeSet<String>)>,
+    aliases: HashMap<LocalId, Target<'a>>,
+}
+
+impl<'a> Scan<'a> {
+    fn function(hir: &'a HirModule, f: &'a HirFn) -> Self {
+        let mut scan = Scan {
+            hir,
+            direct: f.needs.iter().cloned().collect(),
+            callees: Vec::new(),
+            aliases: HashMap::new(),
+        };
+        for p in &f.params {
+            if let Some(target) = p.ty.as_ref().and_then(signature) {
+                scan.aliases.insert(p.local, target);
+            }
+        }
+        if let Some(body) = &f.body {
+            scan.block(body, &BTreeSet::new());
+        }
+        scan
+    }
+
+    // A binding carries its signature. Only invoking it consumes capabilities.
+    fn target(&self, expr: &'a HirExpr) -> Option<Target<'a>> {
+        match &expr.kind {
+            HirExprKind::Path {
+                res: Resolution::Def(id),
+                ..
+            } => Some(Target::Named(*id)),
+            HirExprKind::Path {
+                res: Resolution::Local(id),
+                ..
+            } => self.aliases.get(id).copied(),
+            HirExprKind::Block(block) | HirExprKind::Provide { body: block, .. } => {
+                self.target(block.tail.as_deref()?)
+            }
+            // Successful joins have a single function type. Skip diverging arms.
+            HirExprKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => then_branch
+                .tail
+                .as_deref()
+                .and_then(|e| self.target(e))
+                .or_else(|| self.target(else_branch.as_deref()?)),
+            HirExprKind::Match { arms, .. } => arms.iter().find_map(|a| self.target(&a.body)),
+            HirExprKind::Call { callee, .. } => match self.target(callee)? {
+                Target::Named(id) => signature(self.hir.fns.get(&id)?.ret.as_ref()?),
+                Target::Signature { ret, .. } => signature(ret),
+            },
+            _ => None,
+        }
+    }
+
+    fn block(&mut self, block: &'a HirBlock, provided: &BTreeSet<String>) {
+        for stmt in &block.stmts {
+            match &stmt.kind {
+                HirStmtKind::Let {
+                    pattern,
+                    ty,
+                    init,
+                    else_branch,
+                    ..
+                } => {
+                    self.expr(init, provided);
+                    if let HirPatternKind::Binding { local, .. } = &pattern.kind {
+                        if let Some(target) = ty
+                            .as_deref()
+                            .and_then(signature)
+                            .or_else(|| self.target(init))
+                        {
+                            self.aliases.insert(*local, target);
+                        }
+                    }
+                    if let Some(eb) = else_branch {
+                        self.block(eb, provided);
+                    }
+                }
+                HirStmtKind::Assign { target, value, .. } => {
+                    self.expr(target, provided);
+                    self.expr(value, provided);
+                }
+                HirStmtKind::Expr { expr: e, .. } => self.expr(e, provided),
+                _ => {}
+            }
+        }
+        if let Some(tail) = &block.tail {
+            self.expr(tail, provided);
+        }
+    }
+
+    fn expr(&mut self, expr: &'a HirExpr, provided: &BTreeSet<String>) {
+        match &expr.kind {
+            HirExprKind::Call { callee, args, .. } => {
+                self.expr(callee, provided);
+                match self.target(callee) {
+                    Some(Target::Named(id)) => self.callees.push((id, provided.clone())),
+                    Some(Target::Signature { needs, .. }) => {
+                        self.direct
+                            .extend(needs.iter().filter(|cap| !provided.contains(*cap)).cloned());
+                    }
+                    None => {}
+                }
+                for a in args {
+                    self.expr(&a.value, provided);
                 }
             }
-            HirStmtKind::Assign { target, value, .. } => {
-                scan_expr_caps(target, direct, callees, provided);
-                scan_expr_caps(value, direct, callees, provided);
+            HirExprKind::MethodCall {
+                base, method, args, ..
+            } => {
+                if let HirExprKind::Path {
+                    res: Resolution::Builtin(symbol),
+                    ..
+                } = &base.kind
+                {
+                    if let Some(name) = symbol.capability_name() {
+                        let constructor = super::builtin_cap_spec(name)
+                            .is_some_and(|spec| spec.provider_ctors.contains(&method.as_str()));
+                        if !constructor && !provided.contains(name) {
+                            self.direct.insert(name.to_owned());
+                        }
+                    }
+                } else {
+                    self.expr(base, provided);
+                }
+                for a in args {
+                    self.expr(&a.value, provided);
+                }
             }
-            HirStmtKind::Expr { expr: e, .. } => scan_expr_caps(e, direct, callees, provided),
+            HirExprKind::Provide { providers, body } => {
+                let mut inner_prov = provided.clone();
+                for p in providers {
+                    if let Some((cap, val)) = parse_cap_binding(p) {
+                        self.expr(val, &inner_prov);
+                        inner_prov.insert(cap.to_owned());
+                    } else {
+                        self.expr(p, &inner_prov);
+                        if let Some(cap) = super::extract_provider_cap(p) {
+                            inner_prov.insert(cap);
+                        }
+                    }
+                }
+                self.block(body, &inner_prov);
+            }
+            HirExprKind::Block(b) | HirExprKind::Loop(b) => self.block(b, provided),
+            HirExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                self.expr(cond, provided);
+                self.block(then_branch, provided);
+                if let Some(eb) = else_branch {
+                    self.expr(eb, provided);
+                }
+            }
+            HirExprKind::While { cond, body, .. } => {
+                self.expr(cond, provided);
+                self.block(body, provided);
+            }
+            HirExprKind::For { iter, body, .. } => {
+                self.expr(iter, provided);
+                self.block(body, provided);
+            }
+            HirExprKind::Match { scrutinee, arms } => {
+                self.expr(scrutinee, provided);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        self.expr(g, provided);
+                    }
+                    self.expr(&arm.body, provided);
+                }
+            }
+            HirExprKind::Binary { lhs, rhs, .. }
+            | HirExprKind::Index {
+                base: lhs,
+                index: rhs,
+            } => {
+                self.expr(lhs, provided);
+                self.expr(rhs, provided);
+            }
+            HirExprKind::Unary { expr: e, .. }
+            | HirExprKind::Try(e)
+            | HirExprKind::Field { base: e, .. }
+            | HirExprKind::Closure { body: e, .. }
+            | HirExprKind::Return(Some(e))
+            | HirExprKind::Break(Some(e)) => self.expr(e, provided),
+            HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
+                for e in es {
+                    self.expr(e, provided);
+                }
+            }
+            HirExprKind::StructLit { fields, rest, .. } => {
+                for (_, e, _) in fields {
+                    self.expr(e, provided);
+                }
+                if let Some(r) = rest {
+                    self.expr(r, provided);
+                }
+            }
+            HirExprKind::FormatString { parts } => {
+                for p in parts {
+                    if let slime_hir::HirFormatPart::Expr { expr: inner, .. } = p {
+                        self.expr(inner, provided);
+                    }
+                }
+            }
+            HirExprKind::ComptimeFor { body, .. } => self.block(body, provided),
+            HirExprKind::FieldProject { base, .. } => self.expr(base, provided),
+            HirExprKind::Range { start, end, .. } => {
+                if let Some(s) = start {
+                    self.expr(s, provided);
+                }
+                if let Some(e) = end {
+                    self.expr(e, provided);
+                }
+            }
             _ => {}
         }
     }
-    if let Some(tail) = &block.tail {
-        scan_expr_caps(tail, direct, callees, provided);
-    }
-}
-
-fn scan_expr_caps(
-    expr: &HirExpr,
-    direct: &mut BTreeSet<String>,
-    callees: &mut Vec<DefId>,
-    provided: &BTreeSet<String>,
-) {
-    match &expr.kind {
-        HirExprKind::Call { callee, args, .. } => {
-            if let HirExprKind::Path { res: Resolution::Def(did), .. } = &callee.kind {
-                callees.push(*did);
-            } else {
-                scan_expr_caps(callee, direct, callees, provided);
-            }
-            for a in args {
-                scan_expr_caps(&a.value, direct, callees, provided);
-            }
-        }
-        HirExprKind::MethodCall { base, args, .. } => {
-            if let HirExprKind::Path { segments, res: Resolution::Builtin(_), .. } = &base.kind {
-                if let Some(name) = segments.first() {
-                    if is_builtin_cap(name) && !provided.contains(name) {
-                        direct.insert(name.clone());
-                    }
-                }
-            } else {
-                scan_expr_caps(base, direct, callees, provided);
-            }
-            for a in args {
-                scan_expr_caps(&a.value, direct, callees, provided);
-            }
-        }
-        HirExprKind::Provide { providers, body } => {
-            let mut inner_prov = provided.clone();
-            for p in providers {
-                if let Some((cap, val)) = parse_cap_binding(p) {
-                    inner_prov.insert(cap.to_owned());
-                    scan_expr_caps(val, direct, callees, provided);
-                } else {
-                    if let HirExprKind::Path { segments, .. } = &p.kind {
-                        if let Some(name) = segments.first() {
-                            inner_prov.insert(name.clone());
-                        }
-                    }
-                    scan_expr_caps(p, direct, callees, provided);
-                }
-            }
-            scan_block_caps(body, direct, callees, &inner_prov);
-        }
-        HirExprKind::Block(b) | HirExprKind::Loop(b) => scan_block_caps(b, direct, callees, provided),
-        HirExprKind::If { cond, then_branch, else_branch } => {
-            scan_expr_caps(cond, direct, callees, provided);
-            scan_block_caps(then_branch, direct, callees, provided);
-            if let Some(eb) = else_branch {
-                scan_expr_caps(eb, direct, callees, provided);
-            }
-        }
-        HirExprKind::While { cond, body, .. } => {
-            scan_expr_caps(cond, direct, callees, provided);
-            scan_block_caps(body, direct, callees, provided);
-        }
-        HirExprKind::For { iter, body, .. } => {
-            scan_expr_caps(iter, direct, callees, provided);
-            scan_block_caps(body, direct, callees, provided);
-        }
-        HirExprKind::Match { scrutinee, arms } => {
-            scan_expr_caps(scrutinee, direct, callees, provided);
-            for arm in arms {
-                if let Some(g) = &arm.guard {
-                    scan_expr_caps(g, direct, callees, provided);
-                }
-                scan_expr_caps(&arm.body, direct, callees, provided);
-            }
-        }
-        HirExprKind::Binary { lhs, rhs, .. } | HirExprKind::Index { base: lhs, index: rhs } => {
-            scan_expr_caps(lhs, direct, callees, provided);
-            scan_expr_caps(rhs, direct, callees, provided);
-        }
-        HirExprKind::Unary { expr: e, .. }
-        | HirExprKind::Try(e)
-        | HirExprKind::Field { base: e, .. }
-        | HirExprKind::Closure { body: e, .. }
-        | HirExprKind::Return(Some(e))
-        | HirExprKind::Break(Some(e)) => scan_expr_caps(e, direct, callees, provided),
-        HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
-            for e in es {
-                scan_expr_caps(e, direct, callees, provided);
-            }
-        }
-        HirExprKind::StructLit { fields, rest, .. } => {
-            for (_, e, _) in fields {
-                scan_expr_caps(e, direct, callees, provided);
-            }
-            if let Some(r) = rest {
-                scan_expr_caps(r, direct, callees, provided);
-            }
-        }
-        HirExprKind::FormatString { parts } => {
-            for p in parts {
-                if let slime_hir::HirFormatPart::Expr { expr: inner, .. } = p {
-                    scan_expr_caps(inner, direct, callees, provided);
-                }
-            }
-        }
-        HirExprKind::ComptimeFor { body, .. } => scan_block_caps(body, direct, callees, provided),
-        HirExprKind::FieldProject { base, .. } => scan_expr_caps(base, direct, callees, provided),
-        HirExprKind::Range { start, end, .. } => {
-            if let Some(s) = start {
-                scan_expr_caps(s, direct, callees, provided);
-            }
-            if let Some(e) = end {
-                scan_expr_caps(e, direct, callees, provided);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn is_builtin_cap(name: &str) -> bool {
-    matches!(
-        name,
-        "Clock" | "Input" | "Window" | "Audio" | "Gpu" | "Fs" | "Net" | "Random" | "Env" | "Args"
-            | "Console" | "Replay" | "Physics" | "Nav" | "Alloc"
-    )
 }
 
 /// Extracts `(cap_name, provider_expr)` from a contextual `with { Cap: expr }` / `Cap: dyn expr` entry.

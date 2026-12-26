@@ -43,6 +43,8 @@ mod vectors;
 mod patterns;
 #[path = "callbacks.rs"]
 mod callbacks;
+#[path = "fixed_clock.rs"]
+mod fixed_clock;
 #[path = "matrices.rs"]
 mod matrices;
 #[path = "t10.rs"]
@@ -325,7 +327,9 @@ pub fn lower_to_mir_in_place_same_bindings(
         let Some(&fid) = fn_index.def_to_func.get(&did) else {
             return InPlaceMirOutcome::Fallback(previous);
         };
-        if fid.index() >= previous.functions.len() {
+        if fid.index() >= previous.functions.len()
+            || fixed_clock::has_clock_variant(&previous, fn_index.def_to_func.len(), fid)
+        {
             return InPlaceMirOutcome::Fallback(previous);
         }
         fids.push((did, fid));
@@ -334,6 +338,7 @@ pub fn lower_to_mir_in_place_same_bindings(
     let orig_len = previous.functions.len();
     let mut ctx = MirLowerCtx::new(name, hir, check);
     ctx.module = previous;
+    ctx.module.contains_secrets = hir.has_secrets;
     ctx.external_func_map = Some(&fn_index.def_to_func);
     // Reuse cached generic specializations when neither the template nor its callbacks changed.
     if !fn_index.specializations.is_empty() {
@@ -407,7 +412,7 @@ pub fn lower_to_mir_in_place_same_bindings(
         if let Some(body) = &hfn.body {
             ctx.lower_fn_body(hfn, fid, body);
         }
-        let broken = !ctx.diagnostics.is_empty()
+        let broken = ctx.dynamic_clock || !ctx.diagnostics.is_empty()
             || ctx.module.functions.len() != orig_len
             || ctx.module.structs.len() != orig_structs
             || ctx.module.enums.len() != orig_enums
@@ -562,6 +567,7 @@ pub fn lower_to_mir_reusing_same_bindings_indexed(
     if profile == BuildProfile::Dev {
         ctx.lower_tests();
     }
+    ctx.finish_clock_callbacks();
     if !ctx.diagnostics.is_empty() {
         return Err(ctx.diagnostics);
     }
@@ -632,6 +638,7 @@ pub fn lower_to_mir_reusing_owned(
     if profile == BuildProfile::Dev {
         ctx.lower_tests();
     }
+    ctx.finish_clock_callbacks();
     if !ctx.diagnostics.is_empty() {
         return Err(ctx.diagnostics);
     }
@@ -855,6 +862,7 @@ fn lower_to_mir_reusing_inner(
     if profile == BuildProfile::Dev {
         ctx.lower_tests();
     }
+    ctx.finish_clock_callbacks();
     if !ctx.diagnostics.is_empty() {
         return Err(ctx.diagnostics);
     }
@@ -1050,6 +1058,7 @@ struct MirLowerCtx<'a> {
     external_func_map: Option<&'a HashMap<DefId, FuncId>>,
     specializations: HashMap<callbacks::Specialization, FuncId>,
     specialization_time: std::time::Duration,
+    dynamic_clock: bool,
     type_args: Vec<Ty>,
     active_defaults: Vec<(DefId, usize)>,
     diagnostics: Vec<Diagnostic>,
@@ -1066,6 +1075,7 @@ struct MirLowerCtx<'a> {
 impl<'a> MirLowerCtx<'a> {
     fn new(name: &str, hir: &'a HirModule, check: &'a CheckResult) -> Self {
         let mut module = Module::new(name);
+        module.contains_secrets = hir.has_secrets;
         for b in &hir.attrs.budgets {
             match b.metric.as_str() {
                 "binary_kb" => module.budget_binary_kb = Some(b.limit.round() as u32),
@@ -1093,6 +1103,7 @@ impl<'a> MirLowerCtx<'a> {
             external_func_map: None,
             specializations: HashMap::new(),
             specialization_time: std::time::Duration::ZERO,
+            dynamic_clock: false,
             type_args: Vec::new(),
             active_defaults: Vec::new(),
             diagnostics: Vec::new(),
@@ -1574,16 +1585,7 @@ impl<'a> MirLowerCtx<'a> {
                     .iter()
                     .map(|(mode, t)| {
                         let inner = self.lower_hir_type(t);
-                        if *mode == ParamMode::Mut
-                            || (*mode == ParamMode::Read && !self.module.is_type_copy(&inner))
-                        {
-                            Type::Ref {
-                                mutable: *mode == ParamMode::Mut,
-                                inner: Box::new(inner),
-                            }
-                        } else {
-                            inner
-                        }
+                        t10::abi_param_ty(&self.module, *mode, inner)
                     })
                     .collect();
                 let sig = slime_mir::FuncSig {
@@ -1703,7 +1705,10 @@ impl<'a> MirLowerCtx<'a> {
             }
             Ty::Iter(_) => Type::Unit,
             Ty::Ptr(_) | Ty::MutPtr(_) | Ty::Chan(_) | Ty::Lock(_) | Ty::AtomicU64 | Ty::AtomicBool => Type::U64,
-            Ty::Secret(inner) => self.lower_checked_ty(inner),
+            Ty::Secret(inner) => {
+                self.module.contains_secrets = true;
+                self.lower_checked_ty(inner)
+            }
             Ty::Set(_) => {
                 let row = self.index_row(ty);
                 let Type::Tuple(mut fields) = row else {
@@ -1799,16 +1804,7 @@ impl<'a> MirLowerCtx<'a> {
                     .iter()
                     .map(|(mode, t)| {
                         let inner = self.lower_checked_ty(t);
-                        if *mode == ParamMode::Mut
-                            || (*mode == ParamMode::Read && !self.module.is_type_copy(&inner))
-                        {
-                            Type::Ref {
-                                mutable: *mode == ParamMode::Mut,
-                                inner: Box::new(inner),
-                            }
-                        } else {
-                            inner
-                        }
+                        t10::abi_param_ty(&self.module, *mode, inner)
                     })
                     .collect();
                 let sig = slime_mir::FuncSig {
@@ -1851,10 +1847,7 @@ impl<'a> MirLowerCtx<'a> {
             HirGpuStage::Fragment => GpuStage::Fragment,
             HirGpuStage::Compute => GpuStage::Compute,
         });
-        mfn.needs = CapabilitySet::from_names(f.needs.iter().cloned());
-        if f.body.as_ref().is_some_and(block_uses_host_replay) {
-            mfn.needs.insert("Replay");
-        }
+        mfn.needs = self.function_needs(f);
         let loans = slime_check::infer_fn_return_loans(hir, f);
         mfn.return_loan_shared_mask = loans.shared_mask;
         mfn.return_loan_mut_mask = loans.mut_mask;
@@ -2305,10 +2298,13 @@ impl<'a> MirLowerCtx<'a> {
                 locals: HashMap::new(),
                 selectors: HashMap::new(),
                 callbacks: HashMap::new(),
+                template_aliases: HashMap::new(),
                 row_overrides: HashMap::new(),
                 is_ref_param: HashMap::new(),
                 loop_stack: Vec::new(),
                 terminated: false,
+                task_worker: false,
+                fixed_clock: None,
                 temp_counter: 0,
                 owned_scopes: vec![Vec::new()],
                 moved_owned: std::collections::HashSet::new(),
@@ -2325,7 +2321,12 @@ impl<'a> MirLowerCtx<'a> {
                     span,
                 });
             }
-            if !forall_params.is_empty() {
+            if let Some(expected) = &t.releases {
+                self.module.release_tests.insert(name.clone(), expected.clone());
+            }
+            if let Some(fixture) = &t.replay {
+                self.module.provider_tests.insert(name, fixture.clone());
+            } else if !forall_params.is_empty() {
                 self.module.forall_tests.insert(name, forall_params);
             }
             let fid = self.module.add_function(bc.func);
@@ -2336,6 +2337,7 @@ impl<'a> MirLowerCtx<'a> {
     fn lower_fn_body(&mut self, hfn: &HirFn, fid: FuncId, body: &HirBlock) {
         self.comptime_fuel_used = 0;
         let mut func = self.module.functions[fid.index()].clone();
+        fixed_clock::reserve_callback_slot(&self.module, &mut func);
         let entry = func.add_block();
         func.entry_block = entry;
 
@@ -2345,10 +2347,13 @@ impl<'a> MirLowerCtx<'a> {
             locals: HashMap::new(),
             selectors: HashMap::new(),
             callbacks: HashMap::new(),
+            template_aliases: HashMap::new(),
             row_overrides: HashMap::new(),
             is_ref_param: HashMap::new(),
             loop_stack: Vec::new(),
             terminated: false,
+            task_worker: false,
+            fixed_clock: None,
             temp_counter: 0,
             owned_scopes: vec![Vec::new()],
             moved_owned: std::collections::HashSet::new(),
@@ -2438,6 +2443,17 @@ impl<'a> MirLowerCtx<'a> {
     ) -> Operand {
         match &expr.kind {
             HirExprKind::Closure { params, body, .. } => {
+                if let Type::Func(id) = target_ty {
+                    let sig = self.module.func_sigs[id.index()].clone();
+                    let by_ref: Vec<_> = sig.params.iter().map(|ty| matches!(ty, Type::Ref { .. })).collect();
+                    let (fid, captures) = self.synthesize_closure_callback(
+                        bc, "fn_arg", sig.params, params, sig.ret, body, span, &by_ref, true,
+                    );
+                    if !captures.is_empty() {
+                        return self.unsupported_value(span, "a callback with a captured environment cannot become a function pointer");
+                    }
+                    return bc.value(target_ty.clone(), Rvalue::Use(Operand::FuncRef(fid)), span);
+                }
                 if let Some(Ty::Closure { kind, params: p_chk, ret: r_chk }) =
                     self.check.expr_types.get(&expr.id).cloned()
                 {
@@ -2676,6 +2692,14 @@ impl<'a> MirLowerCtx<'a> {
                 // capturing closures stay in `bc.callbacks` (env passed as extra args),
                 // non-capturing closures also bind a first-class `FuncRef` local.
                 if let HirPatternKind::Binding { local, name, subpattern: None, .. } = &pattern.kind {
+                    if !*is_mut {
+                        if let Some(alias) = self.template_alias(bc, init) {
+                            // The call chooses the concrete callback. Binding the alias
+                            // itself needs no executable pointer or closure storage.
+                            bc.template_aliases.insert(*local, alias);
+                            return;
+                        }
+                    }
                     if let HirExprKind::Closure { params, body, .. } = &init.kind {
                         if let Some(Ty::Fn { params: fn_params, ret, .. }) =
                             self.check.expr_types.get(&init.id).cloned()
@@ -2684,17 +2708,7 @@ impl<'a> MirLowerCtx<'a> {
                                 .iter()
                                 .map(|(mode, t)| {
                                     let inner = self.lower_checked_ty(t);
-                                    if *mode == ParamMode::Mut
-                                        || (*mode == ParamMode::Read
-                                            && !self.module.is_type_copy(&inner))
-                                    {
-                                        Type::Ref {
-                                            mutable: *mode == ParamMode::Mut,
-                                            inner: Box::new(inner),
-                                        }
-                                    } else {
-                                        inner
-                                    }
+                                    t10::abi_param_ty(&self.module, *mode, inner)
                                 })
                                 .collect();
                             let by_refs: Vec<bool> = param_tys
@@ -2714,18 +2728,12 @@ impl<'a> MirLowerCtx<'a> {
                                 true,
                             );
                             let is_non_capturing = extra_args.is_empty();
-                            bc.callbacks.insert(*local, (fid, extra_args));
+                            if !*is_mut || !is_non_capturing {
+                                bc.callbacks.insert(*local, (fid, extra_args));
+                            }
                             if is_non_capturing {
-                                let sig = slime_mir::FuncSig {
-                                    params: self.module.functions[fid.index()]
-                                        .locals[..self.module.functions[fid.index()].param_count]
-                                        .iter()
-                                        .map(|l| l.ty.clone())
-                                        .collect(),
-                                    ret: self.module.functions[fid.index()].ret_ty.clone(),
-                                };
-                                let sig_id = self.module.intern_sig(sig);
-                                let ml = bc.func.add_local(name.clone(), Type::Func(sig_id), *is_mut, span);
+                                let ty = self.function_value_type(fid);
+                                let ml = bc.func.add_local(name.clone(), ty, *is_mut, span);
                                 bc.locals.insert(*local, ml);
                                 bc.emit(Statement::Assign {
                                     place: Place::local(ml),
@@ -2743,11 +2751,28 @@ impl<'a> MirLowerCtx<'a> {
                         if segments.len() == 1 {
                             if let Some(entry) = bc.callbacks.get(src).cloned() {
                                 let is_non_capturing = entry.1.is_empty();
-                                bc.callbacks.insert(*local, entry);
+                                if !*is_mut || !is_non_capturing {
+                                    bc.callbacks.insert(*local, entry);
+                                }
                                 if !is_non_capturing {
                                     return;
                                 }
                             }
+                        }
+                    } else if let (false, HirExprKind::Path { res: Resolution::Def(did), .. }) =
+                        (*is_mut, &init.kind)
+                    {
+                        if let Some(fid) = self.named_function_value(init, *did) {
+                            let ty = self.function_value_type(fid);
+                            let ml = bc.func.add_local(name.clone(), ty, false, span);
+                            bc.locals.insert(*local, ml);
+                            bc.callbacks.insert(*local, (fid, Vec::new()));
+                            bc.emit(Statement::Assign {
+                                place: Place::local(ml),
+                                rvalue: Rvalue::Use(Operand::FuncRef(fid)),
+                                span,
+                            });
+                            return;
                         }
                     }
                 }
@@ -2842,7 +2867,31 @@ impl<'a> MirLowerCtx<'a> {
                 }
             }
             HirStmtKind::Assign { target, op, value } => {
-                let rhs = self.lower_expr(bc, value);
+                if let HirExprKind::Path { res: Resolution::Local(id), .. } = &target.kind {
+                    if bc.callbacks.contains_key(id) && !bc.locals.contains_key(id) {
+                        self.unsupported_value(span, "cannot reassign a specialized callback");
+                        return;
+                    }
+                }
+                // Coerce inside each RHS branch, while the chosen array is still
+                // available. Distinct array lengths share the same slice header.
+                let slice = match (op, self.check.expr_types.get(&target.id)) {
+                    (AssignOp::Assign, Some(ty @ Ty::Slice(_))) => match &target.kind {
+                        HirExprKind::Path { res: Resolution::Local(id), .. } => bc
+                            .locals
+                            .get(id)
+                            .map(|&local| self.place_ty(&bc.func, &Place::local(local))),
+                        HirExprKind::Field { .. } | HirExprKind::FieldProject { .. } => {
+                            Some(self.lower_checked_ty(ty))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let rhs = match slice {
+                    Some(ty @ Type::Slice { mutable: false, .. }) => self.lower_expr_coerced(bc, value, &ty, span),
+                    _ => self.lower_expr(bc, value),
+                };
                 // Freeze a projected source before taking a mutable view of
                 // the destination, e.g. rows[i].x = rows[j].y.
                 let rhs = if matches!(&rhs, Operand::Copy(p) if !p.is_plain_local()) {
@@ -3066,9 +3115,11 @@ impl<'a> MirLowerCtx<'a> {
                 }
             }
             // A nested shared descriptor owns its stride independently of
-            // the enclosing aggregate. Give it a typed header local before
-            // any further projection, preserving the original backing data.
-            if matches!(self.check.expr_types.get(&projected.id), Some(Ty::Slice(_) | Ty::Str)) {
+            // the enclosing aggregate. Keep a write to the descriptor itself
+            // on the original aggregate so it replaces the stored header.
+            if (!mutable || projected.id != expr.id)
+                && matches!(self.check.expr_types.get(&projected.id), Some(Ty::Slice(_) | Ty::Str))
+            {
                 let ty = self.place_ty(&bc.func, &place);
                 if matches!(ty, Type::Slice { mutable: false, .. }) {
                     let span = Self::mir_span(projected.span);
@@ -3128,6 +3179,9 @@ impl<'a> MirLowerCtx<'a> {
                 // Parse the unsigned magnitude and apply the sign before
                 // conversion, so -2^63 never needs a positive i64 temporary.
                 let magnitude = u64::from_str_radix(&text.replace('_', ""), base.radix()).ok();
+                if magnitude == Some(0) && matches!(ty, Ty::Float(FloatTy::F32)) {
+                    return ConstValue::F32(if negated { -0.0 } else { 0.0 });
+                }
                 let value = magnitude.and_then(|m| {
                     let n = if negated { -i128::from(m) } else { i128::from(m) };
                     Some(match kind {
@@ -3238,7 +3292,9 @@ impl<'a> MirLowerCtx<'a> {
 
     fn record_view_width(&self, bc: &mut BodyCtx, local: LocalId, expr: &HirExpr) {
         let width = match self.check.expr_types.get(&expr.id) {
-            Some(Ty::Array(elem, _) | Ty::Slice(elem)) => narrow_width(Some(elem)),
+            Some(Ty::Array(elem, _) | Ty::Slice(elem)) => {
+                narrow_width(Some(&slime_check::ty::subst_ty(elem, &self.type_args)))
+            }
             Some(Ty::Str) => Some(8),
             _ => None,
         };
@@ -3384,11 +3440,31 @@ impl<'a> MirLowerCtx<'a> {
                             p = p.deref();
                         }
                         self.read_place_op(&bc.func, p)
+                    } else if let Some(alias) = bc.template_aliases.get(hl) {
+                        let Some(fid) = self.named_function_instance(alias.reference, alias.definition, false) else {
+                            return self.unsupported_value(span, "cannot specialize this function value");
+                        };
+                        let ty = self.function_value_type(fid);
+                        bc.value(ty, Rvalue::Use(Operand::FuncRef(fid)), span)
+                    } else if let Some((fid, captures)) = bc.callbacks.get(hl) {
+                        if !captures.is_empty() {
+                            return self.unsupported_value(span, "a callback with a captured environment cannot become a function pointer");
+                        }
+                        let fid = *fid;
+                        let ty = self.function_value_type(fid);
+                        bc.value(ty, Rvalue::Use(Operand::FuncRef(fid)), span)
                     } else {
                         Operand::Const(ConstValue::Unit)
                     }
                 }
                 Resolution::Def(did) if self.hir.consts.contains_key(did) => self.lower_constant(bc, *did),
+                Resolution::Def(did) if matches!(self.check.expr_types.get(&expr.id), Some(Ty::Fn { .. })) => {
+                    let Some(fid) = self.named_function_value(expr, *did) else {
+                        return self.unsupported_value(span, "cannot specialize this function value");
+                    };
+                    let ty = self.function_value_type(fid);
+                    bc.value(ty, Rvalue::Use(Operand::FuncRef(fid)), span)
+                }
                 Resolution::Def(_) => Operand::Const(ConstValue::Unit),
                 Resolution::Variant(_, vidx) => {
                     if let Some(eid) = self.enum_for_expr(expr.id) {
@@ -3651,15 +3727,10 @@ impl<'a> MirLowerCtx<'a> {
                     UnaryOp::BitNot => UnOp::BitNot,
                 };
                 let source = self.check.expr_types.get(&inner.id);
-                if uop == UnOp::CheckedNeg && ty.is_unsigned_int() {
-                    // MIR CheckedNeg is signed only. Checked subtraction from
-                    // zero gives the unsigned rule, including the zero case.
-                    let lhs = default_const_for_type(&ty);
-                    return bc.value(ty, Rvalue::BinaryOp {
-                        op: BinOp::CheckedSub, lhs, rhs: operand,
-                    }, span);
+                if let (Some(Ty::Vec(..)), Type::Array(elem, n)) = (source, &ty) {
+                    return vectors::unary(bc, *elem.clone(), *n, uop, operand, span);
                 }
-                let result = bc.value(ty, Rvalue::UnaryOp { op: uop, operand }, span);
+                let result = scalar_unary(bc, ty, uop, operand, span);
                 match uop {
                     UnOp::CheckedNeg => check_source_width(bc, source, result, span),
                     UnOp::BitNot => wrap_to_source_width(bc, source, result, span),
@@ -3876,7 +3947,8 @@ impl<'a> MirLowerCtx<'a> {
                         span,
                     });
                 } else {
-                    bc.func.block_mut(err_bb).set_term(Terminator::Trap {
+                    self.emit_all_owned_drops(bc, span);
+                    bc.func.block_mut(bc.cur_block).set_term(Terminator::Trap {
                         code: TrapCode::Panic,
                         span,
                     });
@@ -4148,7 +4220,11 @@ impl<'a> MirLowerCtx<'a> {
                         t10::mark_moved_expr(bc, e);
                         op
                     })
-                    .unwrap_or(Operand::Const(ConstValue::Unit));
+                    .unwrap_or(Operand::Const(if bc.task_worker {
+                        ConstValue::I32(0)
+                    } else {
+                        ConstValue::Unit
+                    }));
                 let wbs: Vec<LoopWriteback> = bc
                     .loop_stack
                     .iter()
@@ -4202,9 +4278,7 @@ impl<'a> MirLowerCtx<'a> {
                 body,
                 ..
             } => self.lower_comptime_for(bc, *binder, target, *kind, body, span),
-            HirExprKind::Provide { body, .. } => self
-                .lower_block(bc, body)
-                .unwrap_or(Operand::Const(ConstValue::Unit)),
+            HirExprKind::Provide { providers, body } => self.lower_provide(bc, providers, body),
             _ => self.unsupported_value(span, "unsupported expression"),
         }
     }
@@ -4351,19 +4425,23 @@ impl<'a> MirLowerCtx<'a> {
     ) -> Operand {
         let sc_op = self.lower_expr(bc, scrutinee);
         let sc_ty = self.operand_ty(&bc.func, &sc_op);
-        let sc_tmp = bc.new_temp(sc_ty.clone(), span);
-        if self.module.is_type_linear(&sc_ty) {
-            self.module
-                .unpacked_linear_temps
-                .entry(bc.func.id)
-                .or_default()
-                .insert(sc_tmp);
-        }
-        bc.emit(Statement::Assign {
-            place: Place::local(sc_tmp),
-            rvalue: Rvalue::Use(sc_op),
-            span,
-        });
+        // Matching a read-mode parameter inspects its discriminant in place.
+        // Only an owned scrutinee can transfer ownership into an arm.
+        let (scrutinee_place, borrowed) = match sc_op {
+            Operand::Move(place) if place.projections.contains(&Projection::Deref) => (place, true),
+            op => {
+                let tmp = bc.new_temp(sc_ty.clone(), span);
+                if self.module.is_type_linear(&sc_ty) {
+                    self.module.unpacked_linear_temps.entry(bc.func.id).or_default().insert(tmp);
+                }
+                bc.emit(Statement::Assign {
+                    place: Place::local(tmp),
+                    rvalue: Rvalue::Use(op),
+                    span,
+                });
+                (Place::local(tmp), false)
+            }
+        };
         let out_ty = expected_ty.cloned().unwrap_or_else(|| {
             self.check
                 .expr_types
@@ -4384,44 +4462,34 @@ impl<'a> MirLowerCtx<'a> {
                 break;
             }
             let next_bb = bc.func.add_block();
-            self.require_pattern(bc, Place::local(sc_tmp), &sc_ty, &arm.pattern, next_bb);
-            if let Some(guard) = &arm.guard {
-                if self.module.is_type_linear(&sc_ty) {
-                    // Bind read-only refs while evaluating the guard so a failing
-                    // guard never moves linear payloads away from subsequent arms.
-                    let saved_locals = bc.locals.clone();
-                    let saved_refs = bc.is_ref_param.clone();
-                    self.bind_guard_refs_mir(bc, Place::local(sc_tmp), &sc_ty, &arm.pattern, span);
-                    let cond = self.lower_expr(bc, guard);
-                    bc.locals = saved_locals;
-                    bc.is_ref_param = saved_refs;
-                    if bc.terminated {
-                        bc.cur_block = next_bb;
-                        bc.terminated = false;
-                        continue;
-                    }
-                    let body_bb = bc.func.add_block();
-                    bc.func.block_mut(bc.cur_block).set_term(Terminator::Branch {
-                        cond, then_block: body_bb, else_block: next_bb, span: Self::mir_span(guard.span),
-                    });
-                    bc.cur_block = body_bb;
-                    self.bind_pattern_mir(bc, Place::local(sc_tmp), &sc_ty, &arm.pattern, span);
-                } else {
-                    self.bind_pattern_mir(bc, Place::local(sc_tmp), &sc_ty, &arm.pattern, span);
-                    let cond = self.lower_expr(bc, guard);
-                    if bc.terminated {
-                        bc.cur_block = next_bb;
-                        bc.terminated = false;
-                        continue;
-                    }
-                    let body_bb = bc.func.add_block();
-                    bc.func.block_mut(bc.cur_block).set_term(Terminator::Branch {
-                        cond, then_block: body_bb, else_block: next_bb, span: Self::mir_span(guard.span),
-                    });
-                    bc.cur_block = body_bb;
-                }
+            self.require_pattern(bc, scrutinee_place.clone(), &sc_ty, &arm.pattern, next_bb);
+            // A failing guard must leave a linear payload for subsequent arms.
+            let defer_move = !borrowed && arm.guard.is_some() && self.module.is_type_linear(&sc_ty);
+            let saved = defer_move.then(|| (bc.locals.clone(), bc.is_ref_param.clone()));
+            if borrowed || defer_move {
+                self.bind_pattern_by_ref(bc, scrutinee_place.clone(), &sc_ty, &arm.pattern, span);
             } else {
-                self.bind_pattern_mir(bc, Place::local(sc_tmp), &sc_ty, &arm.pattern, span);
+                self.bind_pattern_mir(bc, scrutinee_place.clone(), &sc_ty, &arm.pattern, span);
+            }
+            if let Some(guard) = &arm.guard {
+                let cond = self.lower_expr(bc, guard);
+                if let Some((locals, refs)) = saved {
+                    bc.locals = locals;
+                    bc.is_ref_param = refs;
+                }
+                if bc.terminated {
+                    bc.cur_block = next_bb;
+                    bc.terminated = false;
+                    continue;
+                }
+                let body_bb = bc.func.add_block();
+                bc.func.block_mut(bc.cur_block).set_term(Terminator::Branch {
+                    cond, then_block: body_bb, else_block: next_bb, span: Self::mir_span(guard.span),
+                });
+                bc.cur_block = body_bb;
+                if defer_move {
+                    self.bind_pattern_mir(bc, scrutinee_place.clone(), &sc_ty, &arm.pattern, span);
+                }
             }
             let val = if out_ty != Type::Unit {
                 self.lower_expr_coerced(bc, &arm.body, &out_ty, Self::mir_span(arm.body.span))
@@ -4457,7 +4525,7 @@ impl<'a> MirLowerCtx<'a> {
         }
     }
 
-    fn bind_guard_refs_mir(
+    fn bind_pattern_by_ref(
         &mut self,
         bc: &mut BodyCtx,
         place: Place,
@@ -4493,13 +4561,13 @@ impl<'a> MirLowerCtx<'a> {
                     });
                 }
                 if let Some(inner) = subpattern {
-                    self.bind_guard_refs_mir(bc, place, ty, inner, span);
+                    self.bind_pattern_by_ref(bc, place, ty, inner, span);
                 }
             }
             HirPatternKind::Tuple(patterns) => {
                 if let Type::Tuple(types) = ty {
                     for (i, (field, pattern)) in types.iter().zip(patterns).enumerate() {
-                        self.bind_guard_refs_mir(bc, place.clone().field(i as u32), field, pattern, span);
+                        self.bind_pattern_by_ref(bc, place.clone().field(i as u32), field, pattern, span);
                     }
                 }
             }
@@ -4507,7 +4575,7 @@ impl<'a> MirLowerCtx<'a> {
                 if let Type::Array(elem, _) | Type::Slice { elem, .. } = ty {
                     for (i, item) in items.iter().enumerate() {
                         let index = bc.literal_index(i, span);
-                        self.bind_guard_refs_mir(bc, place.clone().index(index), elem, item, span);
+                        self.bind_pattern_by_ref(bc, place.clone().index(index), elem, item, span);
                     }
                 }
             }
@@ -4544,7 +4612,7 @@ impl<'a> MirLowerCtx<'a> {
                                 });
                             }
                         } else if let Some(inner) = &f.pattern {
-                            self.bind_guard_refs_mir(bc, source, &field_ty, inner, span);
+                            self.bind_pattern_by_ref(bc, source, &field_ty, inner, span);
                         }
                     }
                 }
@@ -4589,7 +4657,7 @@ impl<'a> MirLowerCtx<'a> {
                                     });
                                 }
                             } else if let Some(inner) = &f.pattern {
-                                self.bind_guard_refs_mir(bc, source, &types[j], inner, span);
+                                self.bind_pattern_by_ref(bc, source, &types[j], inner, span);
                             }
                         }
                     }
@@ -4607,7 +4675,7 @@ impl<'a> MirLowerCtx<'a> {
                 if let Type::Enum(eid) = ty {
                     let payload = self.module.enums[eid.index()].variants[vidx as usize].payload.clone();
                     for (j, (pt, f)) in payload.iter().zip(fields).enumerate() {
-                        self.bind_guard_refs_mir(
+                        self.bind_pattern_by_ref(
                             bc,
                             place.clone().downcast(vidx).field(j as u32),
                             pt,
@@ -4631,7 +4699,7 @@ impl<'a> MirLowerCtx<'a> {
                     HirEnumPatPayload::Unit => {}
                     HirEnumPatPayload::Tuple(fields) => {
                         for (j, (pt, f)) in types.iter().zip(fields).enumerate() {
-                            self.bind_guard_refs_mir(
+                            self.bind_pattern_by_ref(
                                 bc,
                                 place.clone().downcast(vidx as u32).field(j as u32),
                                 pt,
@@ -4678,7 +4746,7 @@ impl<'a> MirLowerCtx<'a> {
                                     });
                                 }
                             } else if let Some(inner) = &f.pattern {
-                                self.bind_guard_refs_mir(bc, source, &types[j], inner, span);
+                                self.bind_pattern_by_ref(bc, source, &types[j], inner, span);
                             }
                         }
                     }
@@ -5380,41 +5448,20 @@ impl<'a> MirLowerCtx<'a> {
             );
         }
         if let HirExprKind::Path { res: Resolution::Local(id), .. } = &callee.kind {
+            if let Some(alias) = bc.template_aliases.get(id).copied() {
+                let function = &self.hir.fns[&alias.definition];
+                let type_args = self.specialization_args(function, alias.reference, None);
+                return self.lower_known_call_instance(bc, function, args, call_hir_id, type_args, span);
+            }
             if let Some((fid, captures)) = bc.callbacks.get(id).cloned() {
                 return self.lower_callback_call(bc, fid, captures, args, span);
             }
-            if let Some(&ml) = bc.locals.get(id) {
-                let fn_ty = self.place_ty(&bc.func, &Place::local(ml));
-                if let Type::Func(sig_id) = fn_ty {
-                    let sig = self.module.func_sigs[sig_id.index()].clone();
-                    let mut call_args = Vec::with_capacity(args.len());
-                    for (i, a) in args.iter().enumerate() {
-                        let expected_pty = sig.params.get(i);
-                        let mode = if matches!(expected_pty, Some(Type::Ref { mutable: true, .. })) || a.mode == ArgMode::Mut {
-                            ParamMode::Mut
-                        } else {
-                            ParamMode::Read
-                        };
-                        let mut wv = HashMap::new();
-                        let (_, op, _) = self.lower_call_operand(
-                            bc, &a.value, mode, expected_pty, None, &mut wv, None, span,
-                        );
-                        call_args.push(op);
-                    }
-                    let dst = (sig.ret != Type::Unit).then(|| bc.new_temp(sig.ret.clone(), span));
-                    let next_bb = bc.func.add_block();
-                    bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
-                        callee: Operand::Copy(Place::local(ml)),
-                        args: call_args,
-                        dst: dst.map(Place::local),
-                        next: next_bb,
-                        span,
-                    });
-                    bc.cur_block = next_bb;
-                    return dst
-                        .map(|d| self.read_place_op(&bc.func, Place::local(d)))
-                        .unwrap_or(Operand::Const(ConstValue::Unit));
-                }
+        }
+        if !matches!(callee.kind, HirExprKind::Path { res: Resolution::Def(_) | Resolution::Builtin(_), .. }) {
+            if let Some(Ty::Fn { needs, .. }) = self.check.expr_types.get(&callee.id) {
+                let clock = bc.fixed_clock.filter(|_| needs.iter().any(|cap| cap == "Clock"));
+                let target = self.lower_expr(bc, callee);
+                return self.lower_indirect_call(bc, target, clock, args, span);
             }
         }
         if let HirExprKind::Path {
@@ -5447,7 +5494,7 @@ impl<'a> MirLowerCtx<'a> {
             }
             if unary_float_op(*sym).is_some() || matches!(sym,
                 BuiltinSym::FnMin | BuiltinSym::FnMax | BuiltinSym::FnClamp | BuiltinSym::FnLerp
-                | BuiltinSym::FnFract | BuiltinSym::FnPow | BuiltinSym::FnExp2 | BuiltinSym::FnAtan2
+                | BuiltinSym::FnFract | BuiltinSym::FnDivRn | BuiltinSym::FnPow | BuiltinSym::FnExp2 | BuiltinSym::FnAtan2
                 | BuiltinSym::FnAsin | BuiltinSym::FnAcos | BuiltinSym::FnSign
                 | BuiltinSym::FnSmoothstep | BuiltinSym::FnStep)
             {
@@ -5635,63 +5682,106 @@ impl<'a> MirLowerCtx<'a> {
         self.unsupported_value(span, "unsupported function call")
     }
 
-    fn lower_callback_call(
+    fn lower_indirect_call(
         &mut self,
         bc: &mut BodyCtx,
-        fid: FuncId,
-        captures: Vec<Operand>,
+        target: Operand,
+        clock: Option<LocalId>,
         args: &[HirCallArg],
         span: MirSpan,
     ) -> Operand {
+        let ty = self.operand_ty(&bc.func, &target);
+        let Type::Func(sig_id) = ty else {
+            return self.unsupported_value(span, "expected a function pointer");
+        };
+        // Select the callee before an argument can reassign it.
+        let callee = if clock.is_some() {
+            self.dynamic_clock = true;
+            Operand::copy_local(fixed_clock::call_target(bc, target, ty, span))
+        } else if matches!(&target, Operand::Copy(p) if p.is_plain_local() && !bc.func.locals[p.local.index()].mutable) {
+            target
+        } else {
+            self.freeze_call_operand(bc, target, span)
+        };
+        let sig = self.module.func_sigs[sig_id.index()].clone();
+        let mut values = self.lower_function_arguments(bc, &sig.params, args, span);
+        values.extend(clock.map(Operand::copy_local));
+        let dst = (sig.ret != Type::Unit).then(|| bc.new_temp(sig.ret, span));
+        self.record_call_cleanup(bc, span);
+        let next = bc.func.add_block();
+        bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
+            callee,
+            args: values,
+            dst: dst.map(Place::local),
+            next,
+            span,
+        });
+        bc.cur_block = next;
+        dst.map(|id| self.read_place_op(&bc.func, Place::local(id)))
+            .unwrap_or(Operand::Const(ConstValue::Unit))
+    }
+
+    fn lower_function_arguments(
+        &mut self,
+        bc: &mut BodyCtx,
+        params: &[Type],
+        args: &[HirCallArg],
+        span: MirSpan,
+    ) -> Vec<Operand> {
         let mut window_views = HashMap::new();
         self.collect_window_mutability(
             bc,
             args,
-            |idx, a| {
-                a.mode == ArgMode::Mut
-                    || self.module.functions[fid.index()]
-                        .locals
-                        .get(idx)
-                        .is_some_and(|l| matches!(l.ty, Type::Ref { mutable: true, .. }))
-            },
+            |i, a| callbacks::argument_mode(a.mode, params.get(i)) == ParamMode::Mut,
             &mut window_views,
         );
-        let mut values = Vec::with_capacity(args.len() + captures.len());
+        let mut values = Vec::with_capacity(args.len());
         let mut pending_borrows = Vec::new();
         for (i, a) in args.iter().enumerate() {
-            if a.label.is_some() {
-                return self.unsupported_value(
-                    Self::mir_span(a.span),
-                    "function-value calls do not accept named argument labels",
-                );
-            }
-            let expected_pty = self.module.functions[fid.index()]
-                .locals
-                .get(i)
-                .map(|l| l.ty.clone());
-            let is_mut = a.mode == ArgMode::Mut
-                || matches!(&expected_pty, Some(Type::Ref { mutable: true, .. }));
-            let mode = if is_mut { ParamMode::Mut } else { ParamMode::Read };
+            let expected = params.get(i);
+            let mode = callbacks::argument_mode(a.mode, expected);
             if !self.is_pure_deferred_call_arg(a, mode) {
                 for stmt in pending_borrows.drain(..) {
                     bc.emit(stmt);
                 }
             }
             let (_, op, _) = self.lower_call_operand(
-                bc,
-                &a.value,
-                mode,
-                expected_pty.as_ref(),
-                None,
-                &mut window_views,
-                Some(&mut pending_borrows),
-                span,
+                bc, &a.value, mode, expected, None, &mut window_views, Some(&mut pending_borrows), span,
             );
             values.push(op);
         }
         for stmt in pending_borrows {
             bc.emit(stmt);
         }
+        values
+    }
+
+    fn lower_callback_call(
+        &mut self,
+        bc: &mut BodyCtx,
+        mut fid: FuncId,
+        mut captures: Vec<Operand>,
+        args: &[HirCallArg],
+        span: MirSpan,
+    ) -> Operand {
+        if let Some(clock) = bc.fixed_clock {
+            let callback = &self.module.functions[fid.index()];
+            if fixed_clock::has_clock_param(callback) {
+                let Some(delta) = captures.last_mut() else {
+                    return self.unsupported_value(span, "missing fixed Clock argument on callback");
+                };
+                *delta = Operand::copy_local(clock);
+            } else if callback.needs.contains("Clock") {
+                let Some(specialized) = self.rebind_clock_callback(fid) else {
+                    return self.unsupported_value(span, "Clock.Fixed requires a statically known Clock callback");
+                };
+                fid = specialized;
+                captures.push(Operand::copy_local(clock));
+            }
+        }
+        let params: Vec<_> = self.module.functions[fid.index()].param_locals()
+            .iter().take(args.len()).map(|p| p.ty.clone()).collect();
+        let mut values = self.lower_function_arguments(bc, &params, args, span);
         // Keep callback capture slots distinct from explicit argument slots.
         for cap in captures {
             let cap_ty = self.operand_ty(&bc.func, &cap);
@@ -5802,9 +5892,9 @@ impl<'a> MirLowerCtx<'a> {
             // and reborrow slice parameters backed by arrays.
             None if param_mode == ParamMode::Read
                 && (slice_param
-                    || self.check.expr_types.get(&expr.id).is_some_and(|ty| {
-                        let concrete = slime_check::ty::subst_ty(ty, &self.type_args);
-                        self.read_by_reference(&concrete)
+                    || self.effective_expr_ty(expr).is_some_and(|ty| {
+                        self.read_by_reference(&ty)
+                            || (matches!(ty, Ty::Named(..) | Ty::Option(_) | Ty::Array(..)) && !ty.is_copy(self.hir))
                     })) =>
             {
                 Some(false)
@@ -5814,10 +5904,7 @@ impl<'a> MirLowerCtx<'a> {
         let window = self.range_argument(bc, expr, param_mode == ParamMode::Mut, window_views);
         if let Some(mutable) = borrow {
             if let Some(Type::Ref { inner: exp_inner, .. }) = expected_pty {
-                if matches!(
-                    self.check.expr_types.get(&expr.id),
-                    Some(Ty::View(_) | Ty::MutView(_))
-                ) {
+                if matches!(self.effective_expr_ty(expr), Some(Ty::View(_) | Ty::MutView(_))) {
                     let op = self.lower_expr(bc, expr);
                     if let Type::Ref { mutable: src_mut, inner: src_inner } =
                         self.operand_ty(&bc.func, &op)
@@ -5854,27 +5941,49 @@ impl<'a> MirLowerCtx<'a> {
             let is_window = window.is_some();
             let place = window.unwrap_or_else(|| self.materialize_place(bc, expr, mutable, span));
             let inner = self.place_ty(&bc.func, &place);
-            let needs_slice_spec =
-                matches!(expected_pty, Some(Type::Ref { inner, .. }) if inner.is_slice())
-                    && matches!(inner, Type::Array(_, _));
+            // Defer non-window mutable loans across pure scalar projections
+            // (put(mut data, data[1])). A slice and its header borrow must
+            // become active together, after those projections are evaluated.
+            let mut pending = pending_borrows.filter(|_| mutable && !is_window);
+            let mut activate = |bc: &mut BodyCtx, stmt| match &mut pending {
+                Some(stmts) => stmts.push(stmt),
+                None => bc.emit(stmt),
+            };
+            let mut needs_slice_spec = false;
+            let (place, inner) = match (&inner, expected_pty) {
+                (Type::Array(_, n), Some(Type::Ref { inner: slice, .. })) if slice.is_slice() => {
+                    // A callback has a fixed signature. Only named functions
+                    // can specialize on the original array length.
+                    if hir_ty.is_some() {
+                        needs_slice_spec = true;
+                        (place, inner)
+                    } else {
+                        let view = bc.new_temp((**slice).clone(), span);
+                        activate(bc, Statement::Assign {
+                            place: Place::local(view),
+                            rvalue: Rvalue::Subslice {
+                                place,
+                                start: Operand::Const(ConstValue::U64(0)),
+                                end: Operand::Const(ConstValue::U64((*n).into())),
+                                mutable,
+                            },
+                            span,
+                        });
+                        (Place::local(view), (**slice).clone())
+                    }
+                }
+                _ => (place, inner),
+            };
             let ref_ty = Type::Ref {
                 mutable,
                 inner: Box::new(inner),
             };
             let ref_tmp = bc.new_temp(ref_ty.clone(), span);
-            let stmt = Statement::Assign {
+            activate(bc, Statement::Assign {
                 place: Place::local(ref_tmp),
                 rvalue: Rvalue::Borrow { mutable, place },
                 span,
-            };
-            // Defer non-window `&mut` loan activation across pure scalar
-            // projections (`push(mut p, p.x)`, `put(mut l, l[1])`) while
-            // keeping window loans and mutating arguments strictly immediate.
-            if let (true, false, Some(pending)) = (mutable, is_window, pending_borrows) {
-                pending.push(stmt);
-            } else {
-                bc.emit(stmt);
-            }
+            });
             return (ref_ty, Operand::Move(Place::local(ref_tmp)), needs_slice_spec);
         }
         let is_window = window.is_some();
@@ -5947,6 +6056,19 @@ impl<'a> MirLowerCtx<'a> {
         recv_type_args: Option<&[Ty]>,
         span: MirSpan,
     ) -> Operand {
+        let type_args = self.specialization_args(hfn, call_hir_id, recv_type_args);
+        self.lower_known_call_instance(bc, hfn, args, call_hir_id, type_args, span)
+    }
+
+    fn lower_known_call_instance(
+        &mut self,
+        bc: &mut BodyCtx,
+        hfn: &HirFn,
+        args: &[HirCallArg],
+        call_hir_id: HirId,
+        mut callee_type_args: Vec<Ty>,
+        span: MirSpan,
+    ) -> Operand {
         let fid = self.lookup_func(&hfn.def_id);
         let mut call_args = Vec::new();
         let mut window_views = HashMap::new();
@@ -5987,6 +6109,47 @@ impl<'a> MirLowerCtx<'a> {
         // determines where the already evaluated values are passed.
         for (a, i) in args.iter().zip(slots) {
             let p = &hfn.params[i];
+            // Reflection is expanded after type checking. Resolve a direct generic
+            // parameter against this iteration's field before keying its callee.
+            if let (Some(declared), HirExprKind::FieldProject { base, field_local, .. }) =
+                (&p.ty, &a.value.kind)
+            {
+                if let Some((_, actual)) = self.resolve_comptime_proj(base, *field_local) {
+                    let declared = slime_check::resolve_hir_type(self.hir, declared);
+                    let (mut param, mut field) = (&declared, &actual);
+                    while let (Ty::VecList(p), Ty::VecList(a))
+                        | (Ty::Option(p), Ty::Option(a))
+                        | (Ty::View(p), Ty::View(a))
+                        | (Ty::MutView(p), Ty::MutView(a))
+                        | (Ty::Slice(p), Ty::Array(a, _) | Ty::VecList(a) | Ty::Slice(a)) = (param, field)
+                    {
+                        (param, field) = (p.as_ref(), a.as_ref());
+                    }
+                    if let Ty::TypeParam(index, _) = param {
+                        let index = *index as usize;
+                        if let Some(generic) = hfn.generics.get(index) {
+                            if !self.reflected_bounds_ok(generic, field, a.value.span) {
+                                return Operand::Const(ConstValue::Unit);
+                            }
+                        }
+                        if let Some(slot) = callee_type_args.get_mut(index) {
+                            if matches!(slot, Ty::Infer(_) | Ty::ComptimeProj) {
+                                *slot = field.clone();
+                            } else if slot != field && *slot != Ty::Error {
+                                self.diagnostics.push(
+                                    Diagnostic::error(format!(
+                                        "reflected field has type `{}`, expected `{}`",
+                                        field.display(self.hir), slot.display(self.hir)
+                                    ))
+                                    .with_code("E0301")
+                                    .with_primary(a.value.span, "conflicting type argument"),
+                                );
+                                return Operand::Const(ConstValue::Unit);
+                            }
+                        }
+                    }
+                }
+            }
             let expected_pty = fid
                 .and_then(|id| self.module.functions[id.index()].locals.get(i))
                 .map(|l| l.ty.clone());
@@ -5994,15 +6157,24 @@ impl<'a> MirLowerCtx<'a> {
                 for stmt in pending_borrows.drain(..) {
                     bc.emit(stmt);
                 }
-                let Some((function, values)) = self.resolve_callback(bc, &a.value) else {
-                    return self.unsupported_value(Self::mir_span(a.span), "expected a non-escaping function argument");
-                };
-                let captures = values.iter().map(|v| self.operand_ty(&bc.func, v)).collect();
-                callbacks.push(callbacks::Callback { index: i, function, captures });
-                let values = values.into_iter()
-                    .map(|value| self.freeze_call_operand(bc, value, span))
-                    .collect();
-                evaluated[i] = Some((Type::Unit, values));
+                if let Some((function, values)) = self.resolve_callback(bc, &a.value) {
+                    let captures = values.iter().map(|v| self.operand_ty(&bc.func, v)).collect();
+                    callbacks.push(callbacks::Callback { index: i, function, captures });
+                    let values = values.into_iter()
+                        .map(|value| self.freeze_call_operand(bc, value, span))
+                        .collect();
+                    evaluated[i] = Some((Type::Unit, values));
+                } else {
+                    // A runtime selection has a concrete signature but no single target.
+                    // Pass the function pointer as a normal parameter, snapshotting it
+                    // before later arguments can change the selection.
+                    let value = self.lower_expr(bc, &a.value);
+                    let ty = self.operand_ty(&bc.func, &value);
+                    if !matches!(ty, Type::Func(_)) {
+                        return self.unsupported_value(Self::mir_span(a.span), "expected a non-escaping function argument");
+                    }
+                    evaluated[i] = Some((ty, vec![self.freeze_call_operand(bc, value, span)]));
+                }
                 continue;
             }
             if !self.is_pure_deferred_call_arg(a, p.mode) {
@@ -6029,22 +6201,9 @@ impl<'a> MirLowerCtx<'a> {
         }
         // Defaults run after explicit source arguments in declaration order, with
         // earlier evaluated parameters bound in a scoped environment.
-        let has_defaults = hfn.params.iter().any(|p| p.default.is_some());
         let mut saved_locals: Vec<(HirLocalId, Option<LocalId>)> = Vec::new();
         let mut saved_refs: Vec<(LocalId, Option<bool>)> = Vec::new();
         let mut saved_callbacks = Vec::new();
-        let callee_type_args = has_defaults
-            .then(|| {
-                self.check
-                    .call_type_args
-                    .get(&call_hir_id)
-                    .map(|args| {
-                        args.iter()
-                            .map(|t| slime_check::ty::subst_ty(t, &self.type_args))
-                            .collect::<Vec<_>>()
-                    })
-            })
-            .flatten();
         for (i, p) in hfn.params.iter().enumerate() {
             let need_binding = hfn.params[i + 1..].iter().any(|later| later.default.is_some());
             let (slot_ty, slot_values) = if let Some((ty, values)) = evaluated[i].take() {
@@ -6067,9 +6226,7 @@ impl<'a> MirLowerCtx<'a> {
                     );
                     return Operand::Const(ConstValue::Unit);
                 }
-                let outer_type_args = callee_type_args
-                    .as_ref()
-                    .map(|args| std::mem::replace(&mut self.type_args, args.clone()));
+                let outer_type_args = std::mem::replace(&mut self.type_args, callee_type_args.clone());
                 let mut def_windows = HashMap::new();
                 self.active_defaults.push(key);
                 let (def_ty, def_op, slice_spec) = self.lower_call_operand(
@@ -6083,9 +6240,7 @@ impl<'a> MirLowerCtx<'a> {
                     span,
                 );
                 self.active_defaults.pop();
-                if let Some(outer) = outer_type_args {
-                    self.type_args = outer;
-                }
+                self.type_args = outer_type_args;
                 needs_slice_spec |= slice_spec;
                 (Some(def_ty), vec![def_op])
             } else {
@@ -6145,8 +6300,13 @@ impl<'a> MirLowerCtx<'a> {
             }
         }
         callbacks.sort_by_key(|cb| cb.index);
+        let clock = self.clock_for(bc, hfn);
+        if clock.is_some() && hfn.body.is_none() {
+            return self.unsupported_value(span, "cannot provide Clock.Fixed to a foreign function");
+        }
+        call_args.extend(clock.map(Operand::copy_local));
         let target_fid = match fid {
-            Some(id) if !needs_slice_spec || hfn.body.is_none() => id,
+            Some(id) if (clock.is_none() && !needs_slice_spec) || hfn.body.is_none() => id,
             Some(id) => {
                 let ret_ty = if !hfn.generics.is_empty() {
                     self.check
@@ -6157,15 +6317,19 @@ impl<'a> MirLowerCtx<'a> {
                 } else {
                     self.module.functions[id.index()].ret_ty.clone()
                 };
-                self.monomorphize_fn(hfn, &spec_param_tys, ret_ty, &callbacks, call_hir_id, recv_type_args)
+                self.monomorphize_fn(hfn, &spec_param_tys, ret_ty, &callbacks, callee_type_args, clock.is_some())
             }
             None => {
                 let ret_ty = self.check.expr_types.get(&call_hir_id)
                     .map(|ty| self.lower_checked_ty(ty))
                     .unwrap_or(Type::Unit);
-                self.monomorphize_fn(hfn, &spec_param_tys, ret_ty, &callbacks, call_hir_id, recv_type_args)
+                self.monomorphize_fn(hfn, &spec_param_tys, ret_ty, &callbacks, callee_type_args, clock.is_some())
             }
         };
+        // An in-place rebuild cannot change other callers of a cached specialization.
+        if self.external_func_map.is_some() && fixed_clock::has_callback_params(&self.module.functions[target_fid.index()]) {
+            self.dynamic_clock = true;
+        }
         self.emit_direct_call(bc, target_fid, call_args, span)
     }
 
@@ -6207,6 +6371,9 @@ impl<'a> MirLowerCtx<'a> {
             if let Some(value) = self.lower_iter_terminal(bc, base, method, args, call_hir_id, span) {
                 return value;
             }
+        }
+        if let Some(value) = self.comptime_variant_method(bc, base, method, args, span) {
+            return value;
         }
         if let Some(value) = self.comptime_has_attr(base, method, args) {
             return value;
@@ -6844,8 +7011,24 @@ impl<'a> MirLowerCtx<'a> {
         } = &base.kind
         {
             if let Some(cap) = b.capability_name() {
+                if let ("Clock", Some(delta)) = (cap, bc.fixed_clock) {
+                    return match method {
+                        "delta_secs" => Operand::copy_local(delta),
+                        _ => self.unsupported_value(span, &format!("Clock.Fixed does not support Clock.{method}")),
+                    };
+                }
                 let mut cargs = Vec::new();
-                for a in args {
+                for (index, a) in args.iter().enumerate() {
+                    // Shader entry points belong to the GPU module. Keep
+                    // their host ABI slots without constructing CPU FuncRefs.
+                    if cap == "Gpu"
+                        && matches!((method, index), ("dispatch", 0) | ("draw_instanced", 0 | 1))
+                        && matches!(&a.value.kind, HirExprKind::Path { res: Resolution::Def(id), .. }
+                            if self.hir.fns.get(id).is_some_and(|f| f.attrs.gpu_stage.is_some()))
+                    {
+                        cargs.push(Operand::Const(ConstValue::Unit));
+                        continue;
+                    }
                     if let Some(place) = self.lower_place(bc, &a.value) {
                         let pty = self.place_ty(&bc.func, &place);
                         if !self.module.is_type_copy(&pty) {
@@ -7008,6 +7191,9 @@ impl<'a> MirLowerCtx<'a> {
         if let Some(place) = receiver {
             let bty = self.place_ty(&bc.func, &place);
             if let Type::Array(elem, _) | Type::Slice { elem, .. } = &bty {
+                if matches!(method, "as_slice" | "as_mut_slice") {
+                    return self.full_slice(bc, place, &bty, method == "as_mut_slice", span);
+                }
                 if matches!(method, "swap" | "fill" | "copy_from") {
                     self.lower_slice_write(bc, place, *elem.clone(), method, args, span);
                     return Operand::Const(ConstValue::Unit);
@@ -7748,7 +7934,8 @@ impl<'a> MirLowerCtx<'a> {
                     span,
                 });
                 bc.cur_block = trap_bb;
-                bc.func.block_mut(trap_bb).set_term(Terminator::Trap {
+                self.emit_all_owned_drops(bc, span);
+                bc.func.block_mut(bc.cur_block).set_term(Terminator::Trap {
                     code: TrapCode::Panic,
                     span,
                 });
@@ -7785,15 +7972,12 @@ impl<'a> MirLowerCtx<'a> {
             })
     }
 
-    fn monomorphize_fn(
-        &mut self,
+    fn specialization_args(
+        &self,
         hfn: &HirFn,
-        param_tys: &[Type],
-        ret_ty: Type,
-        callbacks: &[callbacks::Callback],
         call_id: HirId,
         recv_type_args: Option<&[Ty]>,
-    ) -> FuncId {
+    ) -> Vec<Ty> {
         let mut type_args: Vec<Ty> = if let Some(recv) = recv_type_args {
             if hfn.impl_generics_count > 0 && recv.len() >= hfn.impl_generics_count {
                 let mut combined = recv[..hfn.impl_generics_count].to_vec();
@@ -7829,10 +8013,23 @@ impl<'a> MirLowerCtx<'a> {
         if type_args.len() < hfn.generics.len() {
             type_args.resize(hfn.generics.len(), Ty::Error);
         }
+        type_args
+    }
+
+    fn monomorphize_fn(
+        &mut self,
+        hfn: &HirFn,
+        param_tys: &[Type],
+        ret_ty: Type,
+        callbacks: &[callbacks::Callback],
+        type_args: Vec<Ty>,
+        fixed_clock: bool,
+    ) -> FuncId {
         let key = callbacks::Specialization {
             type_args: type_args.clone(),
             definition: hfn.def_id, parameters: param_tys.to_vec(),
             result: ret_ty.clone(), callbacks: callbacks.to_vec(),
+            fixed_clock,
         };
         if let Some(&id) = self.specializations.get(&key) {
             return id;
@@ -7853,6 +8050,7 @@ impl<'a> MirLowerCtx<'a> {
             _ => ret_ty,
         };
         let mut func = Function::new(name, ret_ty.clone(), span);
+        func.needs = self.function_needs(hfn);
         func.is_no_alloc = hfn.attrs.is_no_alloc;
         let loans = slime_check::infer_fn_return_loans(self.hir, hfn);
         func.return_loan_shared_mask = loans.shared_mask;
@@ -7865,10 +8063,13 @@ impl<'a> MirLowerCtx<'a> {
             locals: HashMap::new(),
             selectors: HashMap::new(),
             callbacks: HashMap::new(),
+            template_aliases: HashMap::new(),
             row_overrides: HashMap::new(),
             is_ref_param: HashMap::new(),
             loop_stack: Vec::new(),
             terminated: false,
+            task_worker: false,
+            fixed_clock: None,
             temp_counter: 0,
             owned_scopes: vec![Vec::new()],
             moved_owned: std::collections::HashSet::new(),
@@ -7886,7 +8087,16 @@ impl<'a> MirLowerCtx<'a> {
             let pty = param_tys.get(i).cloned().unwrap_or(Type::Unit);
             let is_ref = matches!(pty, Type::Ref { .. });
             let ml = bc.func.add_param(p.name.clone(), pty, p.mode == ParamMode::Mut, span);
-            if let Some(bits) = p.ty.as_ref().and_then(|ty| self.view_bits(ty)) {
+            // A generic slice's stride comes from this specialization, even
+            // when MIR widens its element to u32 or i32 for arithmetic.
+            let width = p.ty.as_ref().and_then(|ty| self.view_bits(ty).or_else(|| {
+                match slime_check::resolve_hir_type(self.hir, ty) {
+                    Ty::Array(elem, _) | Ty::Slice(elem) =>
+                        narrow_width(Some(&slime_check::ty::subst_ty(&elem, &type_args))),
+                    _ => None,
+                }
+            }));
+            if let Some(bits) = width {
                 bc.func.narrow_views.insert(ml, bits);
             }
             bc.locals.insert(p.local, ml);
@@ -7894,6 +8104,10 @@ impl<'a> MirLowerCtx<'a> {
                 bc.is_ref_param.insert(ml, true);
             }
         }
+        if fixed_clock {
+            fixed_clock::add_clock_param(&mut bc, span);
+        }
+        fixed_clock::reserve_callback_slot(&self.module, &mut bc.func);
         // Reserve the concrete signature before lowering recursive calls.
         let id = self.module.add_function(bc.func.clone());
         bc.func.id = id;
@@ -8031,6 +8245,7 @@ impl<'a> MirLowerCtx<'a> {
         self.synth_counter += 1;
         let mut func = Function::new(name, ret_ty.clone(), span);
         func.is_no_alloc = outer_bc.func.is_no_alloc;
+        func.needs = outer_bc.func.needs.clone();
         let entry = func.add_block();
         func.entry_block = entry;
         let mut bc = BodyCtx::empty(func, entry);
@@ -8059,6 +8274,10 @@ impl<'a> MirLowerCtx<'a> {
         // - Unmutated Copy locals are captured by value (snapshotted for `let` closures).
         let mut extra_args = Vec::new();
         for hl in free_hls {
+            if let Some(alias) = outer_bc.template_aliases.get(&hl).copied() {
+                bc.template_aliases.insert(hl, alias);
+                continue;
+            }
             if let Some((fid, caps)) = outer_bc.callbacks.get(&hl).cloned() {
                 if !caps.is_empty() {
                     let mut forwarded = Vec::with_capacity(caps.len());
@@ -8154,6 +8373,10 @@ impl<'a> MirLowerCtx<'a> {
                 }
             }
         }
+        if let Some(clock) = outer_bc.fixed_clock {
+            fixed_clock::add_clock_param(&mut bc, span);
+            extra_args.push(Operand::copy_local(clock));
+        }
         let val = self.lower_expr(&mut bc, body);
         if !bc.terminated {
             bc.func.block_mut(bc.cur_block).set_term(Terminator::Return {
@@ -8173,6 +8396,7 @@ impl<'a> MirLowerCtx<'a> {
             ret: bc.func.ret_ty.clone(),
         };
         let _ = self.module.intern_sig(sig);
+        bc.func.needs = self.helper_needs(&bc.func);
         (self.module.add_function(bc.func), extra_args)
     }
 
@@ -8320,10 +8544,13 @@ struct BodyCtx {
     locals: HashMap<HirLocalId, LocalId>,
     selectors: HashMap<HirId, LocalId>,
     callbacks: HashMap<HirLocalId, (FuncId, Vec<Operand>)>,
+    template_aliases: HashMap<HirLocalId, callbacks::TemplateAlias>,
     row_overrides: HashMap<HirId, LocalId>,
     is_ref_param: HashMap<LocalId, bool>,
     loop_stack: Vec<LoopFrame>,
     terminated: bool,
+    task_worker: bool,
+    fixed_clock: Option<LocalId>,
     temp_counter: u32,
     owned_scopes: Vec<Vec<LocalId>>,
     moved_owned: std::collections::HashSet<LocalId>,
@@ -8338,10 +8565,13 @@ impl BodyCtx {
             locals: HashMap::new(),
             selectors: HashMap::new(),
             callbacks: HashMap::new(),
+            template_aliases: HashMap::new(),
             row_overrides: HashMap::new(),
             is_ref_param: HashMap::new(),
             loop_stack: Vec::new(),
             terminated: false,
+            task_worker: false,
+            fixed_clock: None,
             temp_counter: 0,
             owned_scopes: Vec::new(),
             moved_owned: std::collections::HashSet::new(),
@@ -8609,6 +8839,23 @@ fn emit_fallible_integer(
             |_| zero, |bc| binary(bc, ty, op, dividend, divisor));
         (result, unsafe_division)
     }
+}
+
+fn scalar_unary(bc: &mut BodyCtx, ty: Type, op: UnOp, operand: Operand, span: MirSpan) -> Operand {
+    if op == UnOp::CheckedNeg && ty.is_unsigned_int() {
+        // CheckedNeg is signed only. Unsigned negation is checked 0 - x.
+        let lhs = default_const_for_type(&ty);
+        return bc.value(
+            ty,
+            Rvalue::BinaryOp {
+                op: BinOp::CheckedSub,
+                lhs,
+                rhs: operand,
+            },
+            span,
+        );
+    }
+    bc.value(ty, Rvalue::UnaryOp { op, operand }, span)
 }
 
 fn emit_int_abs(bc: &mut BodyCtx, ty: Type, source: Option<&Ty>, x: Operand, span: MirSpan) -> Operand {
@@ -9182,6 +9429,7 @@ fn collect_mut_free_locals_expr(
                 method.as_str(),
                 "push"
                     | "push_str"
+                    | "push_scalar"
                     | "pop"
                     | "clear"
                     | "reserve"
@@ -9595,6 +9843,46 @@ mod same_bindings_tests {
     use slime_diagnostics::FileId;
     use slime_hir::{lower_module, ModuleId};
     use slime_syntax::parse;
+
+    #[test]
+    fn editing_a_private_factory_or_its_callback_rebuilds_clock_variants() {
+        let source = r#"
+fn full(x: i32) -> f32 uses { Clock } { Clock.delta_secs() * 1.0f32 }
+fn half(x: i32) -> f32 uses { Clock } { Clock.delta_secs() * 0.5f32 }
+fn pick() -> fn(i32) -> f32 uses { Clock } { full }
+pub fn main() -> f32 {
+    let f = pick()
+    with { Clock.Fixed(0.5f32) } { f(1i32) }
+}
+"#;
+        let lower = |text: &str| {
+            let parsed = slime_syntax::parse_with_edition(FileId(0), text, slime_syntax::Edition::V05);
+            assert!(!parsed.diagnostics.has_errors());
+            let hir = lower_module(ModuleId(0), &parsed.module);
+            let check = check_module_for_target(&hir, PointerWidth::W64);
+            assert!(!check.diagnostics.has_errors(), "{:?}", check.diagnostics);
+            (hir, check)
+        };
+        let (hir, check) = lower(source);
+        let (previous, _) = lower_to_mir_reusing_owned("clock", &hir, &check, BuildProfile::Dev, None)
+            .expect("lower private factory");
+        let index = build_mir_fn_index(&hir, &check.shader_only, true).expect("function index");
+        for (name, edit) in [("pick", source.replace("{ full }", "{ half }")), ("full", source.replace("1.0f32", "2.0f32"))] {
+            let original = hir.fns.values().find(|f| f.name == name).expect("function");
+            let (edited, checked) = lower(&edit);
+            let same = MirSameBindings {
+                previous: previous.clone(),
+                definitions: &BTreeSet::new(),
+                edit_old_range: original.span.start..original.span.end,
+                byte_delta: 0,
+                unique_names: true,
+            };
+            let outcome = lower_to_mir_in_place_same_bindings(
+                "clock", &edited, &checked, same, &index, &[original.def_id],
+            );
+            assert!(matches!(outcome, InPlaceMirOutcome::Fallback(_)), "{name}");
+        }
+    }
 
     #[test]
     fn in_place_fallback_does_not_shift_earlier_suffix_functions() {

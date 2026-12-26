@@ -25,6 +25,24 @@ impl ModuleScopes {
         self.files.contains_key(&file)
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    /// Keep the lexical boundaries even when a nested module has no matching
+    /// bindings. Otherwise lookup would expose an enclosing module's names.
+    pub(crate) fn unqualified(&self, keep: impl Fn(&str) -> bool) -> Self {
+        let mut result = Self::default();
+        for (span, names) in self.files.values().flatten() {
+            let bindings = names.iter()
+                .filter(|(name, symbol)| !name.contains('.') && keep(symbol))
+                .map(|(name, symbol)| (name.clone(), symbol.clone()))
+                .collect();
+            result.insert(*span, bindings);
+        }
+        result
+    }
+
     pub(crate) fn symbol<'a>(&'a self, span: Span, name: &'a str) -> Option<&'a str> {
         let Some(scopes) = self.files.get(&span.file) else {
             return Some(name);

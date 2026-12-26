@@ -1,0 +1,122 @@
+use std.serde.{JsonRecord, try_json_decode, json_decode_struct, json_encode_struct, try_json_decode_struct, try_json_encode_struct, JsonDecodeKind, sql_scan_row}
+
+struct Item { qty: u32, price: f64 }
+struct Receipt { id: String, item: Item, tax: f32 }
+enum Status { Open, Closed }
+enum Payload { Count(u32) }
+struct Unsupported { payload: Payload }
+struct Cart { status: Status, units: Vec<u8>, flags: [bool; 2], discount: Option<i32>, tags: Vec<String>, note: Option<String>, history: Vec<Status> }
+@copy
+struct SqlId { id: u32 }
+struct Widths { byte: u8, offset: i16 }
+
+struct Line { sku: String, qty: u32, price: f64 }
+struct Batch {
+    lines: Vec<Line>,
+    bins: Vec<Vec<u8>>,
+    names: Vec<Vec<String>>,
+    groups: Vec<Vec<Vec<u32>>>,
+}
+
+impl JsonRecord for Line {
+    fn new_record() -> Self { Line { sku: String.new(), qty: 0u32, price: 0.0f64 } }
+}
+
+impl JsonRecord for Batch {
+    fn new_record() -> Self {
+        Batch { lines: Vec.new(), bins: Vec.new(), names: Vec.new(), groups: Vec.new() }
+    }
+}
+
+fn verify_batch() -> i32 {
+    let wire = "{\"lines\":[{\"sku\":\"mug\",\"qty\":2,\"price\":1.25}],\"bins\":[[1,2],[],[3,4]],\"names\":[[\"a,b\",\"c\"]],\"groups\":[[[9],[2]],[[3,4]]]}"
+    let Ok(mut batch) = try_json_decode.<Batch>(wire) else { return 26 }
+    if json_encode_struct(batch) != wire { return 27 }
+    let Err(bad) = try_json_decode_struct("{\"bins\":[[1],[2,3,256]]}", mut batch) else { return 28 }
+    if bad.path != "$.bins[1][2]" || bad.byte_offset != 18usize { return 29 }
+    let Err(missing) = try_json_decode_struct("{\"lines\":[{\"sku\":\"mug\",\"qty\":2}]}", mut batch) else { return 30 }
+    if missing.path != "$.lines[0].price" { return 31 }
+    if json_encode_struct(batch) != wire { return 32 }
+    let Ok(_) = try_json_decode_struct(wire, mut batch) else { return 33 }
+    if json_encode_struct(batch) != wire { return 34 }
+    0
+}
+
+fn rejects(s: str, mut item: Item) -> bool {
+    match json_decode_struct(s, mut item) {
+        Err(_) => true,
+        Ok(_) => false,
+    }
+}
+
+@export("verify_json")
+pub fn verify_json() -> i32 {
+    let mut receipt = Receipt { id: String.new(), item: Item { qty: 0u32, price: 0.0f64 }, tax: 0.0f32 }
+    let input = "{\"item\":{\"price\":125e-2,\"qty\":2},\"tax\":0.5,\"id\":\"\\u03bb\\uD83D\\uDE00\\/\\b\\f\"}"
+    let Ok(_) = json_decode_struct(input, mut receipt) else { return 1 }
+    if receipt.id != "λ😀/\x08\x0c" || receipt.tax != 0.5f32 { return 2 }
+    if json_encode_struct(receipt.item) != "{\"qty\":2,\"price\":1.25}" { return 3 }
+    let wire = json_encode_struct(receipt)
+    let Ok(_) = json_decode_struct(wire.as_str(), mut receipt) else { return 4 }
+    let mut item = Item { qty: 7u32, price: 3.5f64 }
+    let invalid = [
+        "{\"qty\":2,\"price\":}",
+        "{\"qty\":2,\"price\":1.}",
+        "{\"qty\":2,\"price\":01}",
+        "{\"qty\":2,\"price\":1e309}",
+        "{\"qty\":2,\"price\":1,\"extra\":0}",
+        "{\"qty\":2,\"qty\":9,\"price\":1}",
+        "{\"qty\":2,\"price\":1,}",
+        "{\"qty\":2}",
+    ]
+    for i in 0usize..invalid.len() {
+        if !rejects(invalid[i], mut item) { return 5 }
+        if item.qty != 7u32 || item.price != 3.5f64 { return 6 }
+    }
+    let unsupported = Unsupported { payload: Payload.Count(2u32) }
+    if let Ok(_) = try_json_encode_struct(unsupported) { return 7 }
+    let mut text = String.from("ok")
+    if text.push_scalar(55296u32) || text.push_scalar(1114112u32) || text != "ok" { return 8 }
+    let mut widths = Widths { byte: 0u8, offset: 0i16 }
+    let limits = "{\"byte\":255,\"offset\":-32768}"
+    let Ok(_) = json_decode_struct(limits, mut widths) else { return 9 }
+    if json_encode_struct(widths) != limits { return 10 }
+    if let Ok(_) = json_decode_struct("{\"byte\":256,\"offset\":0}", mut widths) { return 11 }
+    let mut cart = Cart { status: Status.Open, units: Vec.new(), flags: [true,true], discount: None, tags: Vec.new(), note: None, history: Vec.new() }
+    let wire_cart = "{\"status\":\"Closed\",\"units\":[1,255],\"flags\":[true,false],\"discount\":-3,\"tags\":[\"A,B\",\"C\"],\"note\":\"paid\",\"history\":[\"Open\",\"Closed\"]}"
+    let Ok(_) = try_json_decode_struct(wire_cart, mut cart) else { return 12 }
+    if json_encode_struct(cart) != wire_cart { return 13 }
+    let Err(bad) = try_json_decode_struct("{\"units\":[0, 256]}", mut cart) else { return 14 }
+    if bad.path != "$.units[1]" || bad.byte_offset != 13usize { return 15 }
+    if let Ok(_) = try_json_decode_struct("{\"flags\":[false]}", mut cart) { return 16 }
+    if let Ok(_) = try_json_decode_struct("{\"status\":\"Deleted\"}", mut cart) { return 17 }
+    if json_encode_struct(cart) != wire_cart { return 18 }
+    let empty_cart = "{\"status\":\"Open\",\"units\":[],\"flags\":[false,false],\"discount\":null,\"tags\":[],\"note\":null,\"history\":[]}"
+    let Ok(_) = try_json_decode_struct(empty_cart, mut cart) else { return 19 }
+    if json_encode_struct(cart) != empty_cart { return 20 }
+    let Err(missing) = try_json_decode_struct("{\"item\":{\"qty\":1}}", mut receipt) else { return 21 }
+    if missing.path != "$.item.price" || missing.byte_offset != 16usize { return 22 }
+    match missing.kind { JsonDecodeKind.MissingField => (), _ => { return 23 } }
+    let mut id = SqlId { id: 0u32 }
+    let Ok(row) = sql_scan_row(["42"], mut id) else { return 24 }
+    if row.id != 42u32 || id.id != 42u32 { return 25 }
+    verify_batch()
+}
+
+pub fn main() {
+    assert verify_json() == 0
+    let values = [
+        -0.0f64, 1.25f64, -1.125f64, 0.1f64, 1.0e-7f64, 1.0e20f64,
+        4.9406564584124654e-324f64, 2.2250738585072014e-308f64, 1.7976931348623157e308f64,
+    ]
+    for i in 0usize..values.len() {
+        let item = Item { qty: 2u32, price: values[i] }
+        let encoded = json_encode_struct(item)
+        let mut decoded = Item { qty: 0u32, price: 0.0f64 }
+        let Ok(_) = json_decode_struct(encoded.as_str(), mut decoded) else { assert false; return }
+        assert decoded.qty == 2u32 && decoded.price == values[i]
+        println(encoded)
+    }
+    let infinity = Item { qty: 1u32, price: 1.0f64 / 0.0f64 }
+    if let Ok(_) = try_json_encode_struct(infinity) { assert false }
+}

@@ -1,4 +1,4 @@
-# Slime Specification — 01 · Grammar and Type System (v0.5)
+# Slime Specification — 01 · Grammar and Type System (compiler 0.0.6)
 
 ---
 
@@ -206,6 +206,14 @@ Disambiguation rules:
 
 Vector/matrix math supports component-wise `+ - * /` with scalar broadcast, matrix multiply, swizzles (`.xy`, `.rgb`; duplicate swizzles like `p.xx` are read-only, `E0306`), and built-ins `dot cross len len_sq normalize lerp clamp min max abs floor ceil round sqrt sin cos tan asin acos atan atan2 pow exp exp2 log log2 sign reflect refract mix smoothstep step`. Scalar `f32`/`f64` elementary functions use **CORE-MATH `0 ULP`** round-to-nearest-even software implementations (`crates/slime-math`, zero implicit FMA contraction, canonical quiet NaNs `0x7fc0_0000` / `0x7ff8_0000_0000_0000`) for bit-exact parity across VM, Cranelift, native LLVM, and `wasm32`. Opt-in `@fast_math` enables LLVM `fast` FP flags and tags `.slimerun` replay fidelity `LocalFastMath`. Signed integer `abs` traps on minimum value.
 
+Use `div_rn(x, y)` for division rounded to the nearest representable result, with exact halfway cases going to the even significand. Both arguments have the same floating-point type. CPU code accepts scalar `f32`, scalar `f64` or matching `vec2`, `vec3` and `vec4` values. Shader code accepts the binary32 forms. The operation is component-wise. Use an explicit splat such as `div_rn(vec4(1.0), v)` for a scalar numerator. The rule applies to the operands as received. Earlier arithmetic may already have rounded them differently.
+
+For finite inputs, the explicit `round` operation returns the nearest integral value in the same floating-point type. Exact ties go away from zero, so `round(2.5)` is `3.0` and `round(-0.5)` is `-1.0`. A zero result retains the input sign. Vector rounding applies the same rule to each component. This operation is separate from rounding an arithmetic result to the nearest representable floating-point number.
+
+For finite inputs, `fract(x)` computes `x - floor(x)`, so `fract(-0.25)` gives `0.75`. Mixed scalar and vector arithmetic preserves operand order in each lane. For example, `s - v` subtracts each component from `s`.
+
+On the CPU, integer vector negation and bitwise complement evaluate the operand once and apply the scalar operation to every lane. Checked negation traps on the minimum signed value or any nonzero unsigned value, even when the caller uses only a different lane. GPU code that needs identical results must keep every lane within range.
+
 ### 3.2 Built-In Compound & Verification Types
 | Type | Semantics |
 | :--- | :--- |
@@ -225,6 +233,29 @@ Vector/matrix math supports component-wise `+ - * /` with scalar broadcast, matr
 - `+ - * / %`, unary `-`, and compound assignments **trap on overflow/div-zero in debug and release**. Shifts `<<`/`>>` trap if shift `>= bit_width`.
 - Explicit alternatives: `.wrapping_add/sub/mul/neg/shl/shr`, `.saturating_add/sub/mul`, `.checked_add/sub/mul/div/rem -> Option<T>`.
 - Indexing `a[i]` traps with `BOUNDS` if out of range unless LLVM `ScalarEvolution` proves safety; `.get(i)` returns `Option<T>`.
+
+An unsuffixed numeric literal can take its type from a later use, including a function return reached through generic calls. Unconstrained integers default to `i32` and floats to `f32`. A suffix fixes the type immediately. Range checks use the inferred type and the target pointer width.
+
+```slime,run
+fn identity<T>(value: T) -> T { value }
+fn wide() -> u64 {
+    let start = identity(4294967296)
+    identity(start + 3)
+}
+test "late integer constraint" {
+    assert wide() == 4294967299u64
+}
+```
+
+When the type is too narrow the error points to the original literal.
+
+```slime,compile_fail(E0319)
+fn identity<T>(value: T) -> T { value }
+fn narrow() -> u8 {
+    let start = identity(256)
+    identity(start + 0)
+}
+```
 
 ### 3.4 Generics, Const Generics & Trait Methods
 - Functions, structs, enums, traits, and `impl` blocks monomorphize statically, alongside lifetime-free borrowed **`dyn Trait`** (non-`Copy` view), owned **`Box<dyn Trait>`**, stored **`Fn`/`FnMut`/`FnOnce`** closures, acyclic **`Shared<T>`** (`T10`, `6f4a1ca`), operator traits (`Add`, `Sub`, `Mul`, `Div`, `Neg`, `Index`), fused iterator chains (`iter().filter().map().fold()`), target-typed `columns`/`table.with_capacity(n)`, and struct update `..prev`. Unused generic specializations are reclaimed by reference-counted MIR GC during incremental edits.

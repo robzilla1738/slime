@@ -17,7 +17,10 @@ use slime_diagnostics::{
     SourceMap, Span,
 };
 use slime_hir::{lower_module_for_target, relower_module, DefHash, DefId, HirModule, ModuleId};
-use slime_syntax::{ast, format_source, parse, reparse_module_range, reparse_module_recovering};
+use slime_syntax::{
+    ast, format_source_with_edition, parse_with_edition, reparse_module_range,
+    reparse_module_recovering, Edition,
+};
 
 use crate::hash::{
     compute_def_fingerprints, compute_def_fingerprints_reusing, fn_key,
@@ -153,9 +156,9 @@ impl FileEntry {
 }
 
 impl RecoverySnapshot {
-    fn ensure_materialized(&mut self, fid: FileId) {
+    fn ensure_materialized(&mut self, fid: FileId, edition: Edition) {
         if self.hir.is_none() || self.check.is_none() {
-            let parsed = parse(fid, &self.text);
+            let parsed = parse_with_edition(fid, &self.text, edition);
             let hir = lower_module_for_target(
                 ModuleId(fid.0),
                 &parsed.module,
@@ -210,6 +213,54 @@ struct FileEntry {
     // At most one prior clean revision survives an invalid edit sequence.
     // It omits syntax and navigation tables to bound retained memory.
     last_good: Option<Box<RecoverySnapshot>>,
+}
+
+impl FileEntry {
+    // A buffer has a second input channel through embed(). Verify the
+    // resolution even for a generic body that produced no code. A changing
+    // source can add, remove or relocate sites, so rebuild that unit's map.
+    fn asset_inputs_changed(&self, next: &str) -> bool {
+        let requests = &self.check.embed_requests;
+        if requests.is_empty() {
+            return false;
+        }
+        let Some(mir) = &self.verified else {
+            // Retrying the same source must discover a newly created file.
+            return true;
+        };
+        if self.text != next {
+            return true;
+        }
+        let mut resolved = BTreeMap::new();
+        for request in requests {
+            let (Some(path), Ok(target)) = (request.logical_path(), request.resolve()) else {
+                return true;
+            };
+            resolved.insert(path, target);
+        }
+        let mut verified = BTreeMap::new();
+        for (_, path, consumed) in mir.asset_inputs() {
+            let Some(target) = resolved.get(path) else {
+                return true;
+            };
+            // A single physical asset may feed many sites. Keep the first
+            // verified MIR slice so subsequent uses compare without another read.
+            match verified.entry(target) {
+                std::collections::btree_map::Entry::Occupied(entry) => {
+                    if *entry.get() != consumed {
+                        return true;
+                    }
+                }
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    if std::fs::read(target).ok().as_deref() != Some(consumed) {
+                        return true;
+                    }
+                    entry.insert(consumed);
+                }
+            }
+        }
+        false
+    }
 }
 
 /// Multi-file definition-addressed incremental query database for Slime.
@@ -304,6 +355,17 @@ impl SlimeDb {
         text: impl Into<String>,
         target: TargetKind,
     ) -> UpdateReport {
+        self.set_file_with_edition(path, text, target, Edition::default())
+    }
+
+    /// Update a buffer in the syntax and target context of its declaring package.
+    pub fn set_file_with_edition(
+        &mut self,
+        path: impl Into<String>,
+        text: impl Into<String>,
+        target: TargetKind,
+        edition: Edition,
+    ) -> UpdateReport {
         let start = Instant::now();
         let path = path.into();
         let mut text = text.into();
@@ -311,10 +373,13 @@ impl SlimeDb {
 
         let existing_id = self.path_to_id.get(&path).copied();
 
-        // Fast path 1: byte-identical content — zero parse, zero lower, zero check.
+        let assets_changed = existing_id.and_then(|id| self.files.get(&id))
+            .is_some_and(|entry| entry.asset_inputs_changed(&text));
+
+        // Fast path 1: byte-identical source and dependencies.
         if let Some(fid) = existing_id {
             if let Some(entry) = self.files.get_mut(&fid) {
-                if entry.target == target && entry.text == text {
+                if !assets_changed && entry.target == target && entry.hir.edition == edition && entry.text == text {
                     entry.revision += 1;
                     entry.last_reparse_items = None;
                     self.total_cache_hits += 1;
@@ -352,6 +417,14 @@ impl SlimeDb {
         self.source_map.take();
 
         let mut prior = self.files.remove(&fid);
+        // Even identical bytes can represent different programs after an
+        // edition or asset change. Invalidate recovery snapshots and partial parses too.
+        let input_change = prior.as_ref()
+            .filter(|old| assets_changed || old.hir.edition != edition)
+            .map(|old| (old.revision, old.target));
+        if input_change.is_some() {
+            prior = None;
+        }
         let mut recovered_parse: Option<(ast::Module, Vec<Diagnostic>)> = None;
         let mut reparsed = prior.as_mut().and_then(|old| {
             let mut module = old.syntax.take()?;
@@ -700,7 +773,7 @@ impl SlimeDb {
                 reparsed = Some((old_mod, old_edit));
                 prior = Some(old);
             } else {
-                snap.ensure_materialized(fid);
+                snap.ensure_materialized(fid, edition);
                 old.last_good = Some(snap);
                 reparsed = Some((old_mod, old_edit));
                 prior = Some(old);
@@ -871,7 +944,7 @@ impl SlimeDb {
         }
         if light_recovery.is_none() {
             if let Some(snap) = prior.as_mut().and_then(|o| o.last_good.as_deref_mut()) {
-                snap.ensure_materialized(fid);
+                snap.ensure_materialized(fid, edition);
             }
         }
 
@@ -1035,7 +1108,7 @@ impl SlimeDb {
                     };
                     let config_changed = fp_diff.is_none();
                     let intervals_disjoint = old_intervals_disjoint && summary.hir_delta == 0;
-                    let (mut reuse, changed_key_set) = if fp_diff.is_some() {
+                    let (mut reuse, mut changed_key_set) = if fp_diff.is_some() {
                         let all_ranges: Vec<_> = summary
                             .unchanged_ranges
                             .iter()
@@ -1057,6 +1130,9 @@ impl SlimeDb {
                     } else {
                         (reuse::Reuse::default(), BTreeSet::new())
                     };
+                    changed_key_set.extend(reuse.invalidate_caps(
+                        &hir, &old_check, summary.changed_defs.iter().copied(), &old_index.rev_deps,
+                    ));
                     let mut mir_changed_ids: Option<Vec<DefId>> = None;
                     let (mut check, saved_check) = if reuse.skip_module {
                         let mut c = old_check;
@@ -1088,6 +1164,7 @@ impl SlimeDb {
                                     .fns
                                     .keys()
                                     .copied()
+                                    .chain(hir.tests.iter().map(|t| t.def_id))
                                     .filter(|id| !reuse.ids.contains(id))
                                     .collect();
                                 ids.sort_unstable();
@@ -1579,7 +1656,7 @@ impl SlimeDb {
                             snap.gpu_functions = old_gpu;
                             snap.dirty_items = Some(lr.dirty_items);
                             if !sigs_empty {
-                                snap.ensure_materialized(fid);
+                                snap.ensure_materialized(fid, edition);
                             }
                             Some(snap)
                         } else {
@@ -1620,7 +1697,7 @@ impl SlimeDb {
                         drop(prev_fn_meta);
                         drop(prev_index_snap);
                         // Rebuild the prior clean snapshot only once on the rare clean -> invalid edge.
-                        let rebuilt_parsed = parse(fid, &old_text);
+                        let rebuilt_parsed = parse_with_edition(fid, &old_text, edition);
                         let rebuilt_hir = lower_module_for_target(
                             ModuleId(fid.0),
                             &rebuilt_parsed.module,
@@ -1798,12 +1875,12 @@ impl SlimeDb {
                             lr.snap.mir_fn_index = old_mir_fn_index;
                             lr.snap.mir_spec_gc = old_mir_spec_gc;
                             lr.snap.gpu_functions = old_gpu.clone();
-                            lr.snap.ensure_materialized(fid);
+                            lr.snap.ensure_materialized(fid, edition);
                             (c, Some(lr.snap))
                         }
                         None => (old_check, None),
                     };
-                    let prev_parsed = parse(fid, &old_text);
+                    let prev_parsed = parse_with_edition(fid, &old_text, edition);
                     let rebuilt_hir = lower_module_for_target(
                         ModuleId(fid.0),
                         &prev_parsed.module,
@@ -1846,7 +1923,7 @@ impl SlimeDb {
                 lr.snap.mir_fn_index = old.mir_fn_index.take();
                 lr.snap.mir_spec_gc = old.mir_spec_gc.take();
                 lr.snap.gpu_functions = std::mem::take(&mut old.gpu_functions);
-                lr.snap.ensure_materialized(fid);
+                lr.snap.ensure_materialized(fid, edition);
                 old.last_good = Some(lr.snap);
             }
         }
@@ -1858,7 +1935,7 @@ impl SlimeDb {
                 None => match prior.as_mut().and_then(|old| old.syntax.take()) {
                     Some(module) => (module, Vec::new()),
                     None => {
-                        let parsed = parse(fid, &text);
+                        let parsed = parse_with_edition(fid, &text, edition);
                         (parsed.module, parsed.diagnostics.as_slice().to_vec())
                     }
                 },
@@ -1867,7 +1944,8 @@ impl SlimeDb {
         let hir = lower_module_for_target(ModuleId(fid.0), &module, target.pointer_width());
         let syntax = parse_diags.is_empty().then_some(module);
         let recovering_from_invalid = prior.as_ref().is_some_and(|old| old.last_good.is_some());
-        let target_changed = prior.as_ref().is_some_and(|old| old.target != target);
+        let target_changed = prior.as_ref().is_some_and(|old| old.target != target)
+            || input_change.is_some_and(|(_, old)| old != target);
         let same_bind = {
             let reusable = prior.as_ref().map(|old| {
                 old.last_good
@@ -1918,8 +1996,8 @@ impl SlimeDb {
                 .as_deref()
                 .map_or_else(|| old.as_reuse_view(), RecoverySnapshot::as_reuse_view)
         });
-        let config_changed = fp_diff.is_none()
-            && prev.is_some_and(|old| old.fingerprints.config != fingerprints.config);
+        let config_changed = input_change.is_some() || (fp_diff.is_none()
+            && prev.is_some_and(|old| old.fingerprints.config != fingerprints.config));
         let (signatures, bodies) = match &fp_diff {
             Some(diff) => (diff.changed_sigs.clone(), diff.changed_bodies.clone()),
             None => match prev {
@@ -1952,6 +2030,10 @@ impl SlimeDb {
                 )
             })
             .unwrap_or_default();
+        if let Some(old) = reusable.filter(|_| !reuse.skip_module && !reuse.ranges.is_empty()) {
+            let changed: Vec<_> = hir.fns.keys().copied().filter(|id| !reuse.ids.contains(id)).collect();
+            reuse.invalidate_caps(&hir, old.check, changed, old.rev_deps);
+        }
         let use_owned_recovery = recovering_from_invalid
             && !target_changed
             && parse_diags.is_empty()
@@ -1995,6 +2077,7 @@ impl SlimeDb {
                     }
                 };
                 snap.check = Some(restored_chk.unwrap_or(CheckResult {
+                    embed_requests: Default::default(),
                     pointer_width: c.pointer_width,
                     shader_only: std::collections::HashSet::new(),
                     expr_types: slime_check::HirIdMap::default(),
@@ -2003,6 +2086,8 @@ impl SlimeDb {
                     diagnostics: slime_diagnostics::DiagnosticBag::new(),
                     gpu_dispatches: Vec::new(),
                     coerced_string_literals: None,
+                    inferred_caps: Default::default(),
+                    transfers: Default::default(),
                     try_from_impls: None,
                 }));
                 let (saved_v, rec_hir) = if c.diagnostics.has_errors() || reuse.ids.is_empty() {
@@ -2029,6 +2114,7 @@ impl SlimeDb {
             } else if use_owned_general {
             let old = prior.as_mut().expect("checked is_some");
             let dummy_check = CheckResult {
+                embed_requests: Default::default(),
                 pointer_width: old.check.pointer_width,
                 shader_only: std::collections::HashSet::new(),
                 expr_types: slime_check::HirIdMap::default(),
@@ -2037,6 +2123,8 @@ impl SlimeDb {
                 diagnostics: slime_diagnostics::DiagnosticBag::new(),
                 gpu_dispatches: Vec::new(),
                 coerced_string_literals: None,
+                inferred_caps: Default::default(),
+                transfers: Default::default(),
                 try_from_impls: None,
             };
             let old_check = std::mem::replace(&mut old.check, dummy_check);
@@ -2356,7 +2444,9 @@ impl SlimeDb {
         if target_changed || config_changed {
             affected.extend(index.tests.values().cloned());
         }
-        let revision = prev.map_or(1, |old| old.revision + 1);
+        let revision = prev.map(|old| old.revision)
+            .or_else(|| input_change.map(|(rev, _)| rev))
+            .unwrap_or(0) + 1;
         let (changed_generics, changed_effects) = match fp_diff.as_ref() {
             Some(diff) => (diff.changed_generics.clone(), diff.changed_effects.clone()),
             None => (
@@ -2396,7 +2486,7 @@ impl SlimeDb {
             };
             let (rev_deps, rev_proj_deps) = saved_rev_deps.unwrap_or_default();
             let snap_syntax = if old.parse_diags.is_empty() {
-                Some(parse(fid, &old.text).module)
+                Some(parse_with_edition(fid, &old.text, edition).module)
             } else {
                 None
             };
@@ -2624,7 +2714,7 @@ impl SlimeDb {
     /// Formats `file` using `slime-syntax::format_source`, returning `None` if parsing failed.
     pub fn format_file(&self, file: FileId) -> Option<String> {
         let entry = self.files.get(&file)?;
-        format_source(&entry.text).ok()
+        format_source_with_edition(&entry.text, entry.hir.edition).ok()
     }
 
     /// Returns the total number of semantic checks executed vs total updates and cache hits.

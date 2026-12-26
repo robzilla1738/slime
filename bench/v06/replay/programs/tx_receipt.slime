@@ -1,0 +1,14 @@
+// A retry after another sale must replay the original post-sale stock.
+pub fn tx_receipt(request: u32) -> u32 {
+    let mut stock = 10u32
+    let mut receipts: Map<u32, u32> = Map.new()
+    stock -= 4u32
+    receipts.insert(31u32, stock)
+    stock -= 3u32
+    receipts.insert(32u32, stock)
+
+    let units = if request == 31u32 { 4u32 } else if request == 32u32 { 3u32 } else { 2u32 }
+    stock -= units
+    receipts.insert(request, stock)
+    stock
+}

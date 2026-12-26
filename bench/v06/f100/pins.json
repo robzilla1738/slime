@@ -1,0 +1,62 @@
+{
+  "sources": {
+    "fixture.mjs": "b604083ff61eed8be434a792547987b1992d6c85ae100754bf596a55cac8011e",
+    "trace.mjs": "8144741cc53a57cc7d5c15848a96a2dae818f1d0e8fc6bbb869ff477f8793512"
+  },
+  "dev": {
+    "packages": 20,
+    "tests": 40,
+    "generatedLoc": 4092,
+    "handwrittenLoc": 0,
+    "routeLoc": 4000,
+    "reachableFunctions": 368,
+    "reachableTypesAndTraits": 3,
+    "revisions": {
+      "baseline": "9e8ed62ec093702a632dd219602706f40d420ddaf34f3626ae6133f1c9f526a3",
+      "unchanged": "9e8ed62ec093702a632dd219602706f40d420ddaf34f3626ae6133f1c9f526a3",
+      "comment": "38216bbcd4b2b159930b851273236aa84012185cab9b033da2159346a2da874f",
+      "private-fault": "e2dc102f25e9b6c39c30f6d8f688698e587f5dfae9c0e5de2f6ce069997af218",
+      "private-repair": "38216bbcd4b2b159930b851273236aa84012185cab9b033da2159346a2da874f",
+      "signature-break": "0b71bb2725cba8c879eac6ed0742f84abf39bba6cc9f14192db461b4453e4aee",
+      "signature-repair": "81961c6498e93019210616fcc740a887031ec12ad777c242f59faee11eefb3ff",
+      "group-fault": "4aa42294e20c379bf80fa23ef70a01671095e5ad711bade391c46cfbe10c93a5",
+      "group-repair": "81961c6498e93019210616fcc740a887031ec12ad777c242f59faee11eefb3ff",
+      "reflected-schema": "c5372733810c3b4e7e580b0bf5ddd22fa455f6c2214732a9e25262ac9291ce99",
+      "schema-repair": "81961c6498e93019210616fcc740a887031ec12ad777c242f59faee11eefb3ff",
+      "trait-body": "720bf597aa0397208d69176f219b8cda825fab68725312de29d21821f3d8e72f",
+      "trait-repair": "81961c6498e93019210616fcc740a887031ec12ad777c242f59faee11eefb3ff",
+      "same-length-asset": "8410a8f578e52500dfab3daeddd35f0a69270d0f3eb356efc5954da3859f78a6",
+      "asset-repair": "81961c6498e93019210616fcc740a887031ec12ad777c242f59faee11eefb3ff",
+      "shared-private-fault": "e3ca05f4f30653e400aa3cdf198f148c7ce5bd6f42961d874681d150ac9f06b2",
+      "shared-repair": "81961c6498e93019210616fcc740a887031ec12ad777c242f59faee11eefb3ff"
+    }
+  },
+  "full": {
+    "packages": 20,
+    "tests": 1000,
+    "generatedLoc": 101090,
+    "handwrittenLoc": 0,
+    "routeLoc": 100000,
+    "reachableFunctions": 9046,
+    "reachableTypesAndTraits": 3,
+    "revisions": {
+      "baseline": "bca94b783f099f6604b8ee314e1aa711f02032a2c406628f60b5296c7f3cf6fb",
+      "unchanged": "bca94b783f099f6604b8ee314e1aa711f02032a2c406628f60b5296c7f3cf6fb",
+      "comment": "3f5e2eebc750de863475eedcfdf5beccb70434c6996c603398a552b1e5dd6950",
+      "private-fault": "829fc9fbe2fc8a2876ab9a83f72e536668c09496e69ea523e580280b514b94dc",
+      "private-repair": "3f5e2eebc750de863475eedcfdf5beccb70434c6996c603398a552b1e5dd6950",
+      "signature-break": "fb8804837564e28cb15dd8e33f0db8b5be8b238325b1870a3c81e41f97b37614",
+      "signature-repair": "27955e2d7330739eaa216fbb22491d2efec7d07faf59eeca0d01502b97c46d51",
+      "group-fault": "eea5c4818d8985dc7c24942d6dd60e2826f374e5cf186163f42d4f304813ac86",
+      "group-repair": "27955e2d7330739eaa216fbb22491d2efec7d07faf59eeca0d01502b97c46d51",
+      "reflected-schema": "2d0f1419501b01019f5c0737e8889010933ba44aae75a4f0a14f7b312d9df377",
+      "schema-repair": "27955e2d7330739eaa216fbb22491d2efec7d07faf59eeca0d01502b97c46d51",
+      "trait-body": "b3399cc1f89ca9655cf0d70b887a88f4ae926ef3b15817408d09211abccd3e1a",
+      "trait-repair": "27955e2d7330739eaa216fbb22491d2efec7d07faf59eeca0d01502b97c46d51",
+      "same-length-asset": "50f99be4b4347a70506ac33f92865bcf4312e3e0e702d59bbba3b485e3dde517",
+      "asset-repair": "27955e2d7330739eaa216fbb22491d2efec7d07faf59eeca0d01502b97c46d51",
+      "shared-private-fault": "3d4482b0e95c994b86ecb4bf5d4e812ef265a35f4a841a16112449e732ba96b0",
+      "shared-repair": "27955e2d7330739eaa216fbb22491d2efec7d07faf59eeca0d01502b97c46d51"
+    }
+  }
+}

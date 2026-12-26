@@ -1,0 +1,236 @@
+Recorded notices for 95 third-party packages
+Note: skipping W8 Lens SDK member embedding on macos-arm64 (bench/v03/w8/archive.mjs pins linux-x64).
+Built /tmp/slime-kit.5dd0VB/slime-0.0.6-6b640af01dcd-macos-arm64.tar.gz (9562126 bytes, sha256=976af9f7cc1bf6b7d9d9bfc0dad85b3d0cd01cca19128e658af53f61d1145d55)
+slime 0.0.6
+Homebrew clang version 23.1.8
+Homebrew LLD 23.1.8
+Homebrew LLD 23.1.8 (compatible with GNU linkers)
+v26.15.1
+Verified /tmp/slime-kit-check.dGXUtC/slime-0.0.6-6b640af01dcd-macos-arm64 (wasm linker: /opt/homebrew/bin/wasm-ld)
+Testing in /tmp/tmp.Q5jFXkfKA3
+Created Slime project `demo_app` (main.slime).
+ok: package `demo_app` (1 package(s) checked, 0 errors)
+Created Slime project `demo_game` (main.slime).
+ok: package `demo_game` (1 package(s) checked, 0 errors)
+Created Slime project `demo_lib` (lib.slime).
+ok: package `demo_lib` (1 package(s) checked, 0 errors)
+test add_scaled computes deterministically ... ok (0.26 ms)
+test result: 1 passed; 0 failed (1.25 ms)
+test particles advance and expire ... ok (0.12 ms)
+test result: 1 passed; 0 failed (1.75 ms)
+test library math is exact ... ok (0.04 ms)
+test result: 1 passed; 0 failed (1.03 ms)
+Built 1 artifact(s) (release):
+  native/main
+
+Artifact: native/main (macho)
+  Raw size:      33672 B (32.88 KiB)
+  Code size:       152 B (0.15 KiB)
+
+Sections:
+  __TEXT,__text               128 B    0.4%  |                    |
+  __TEXT,__stubs               24 B    0.1%  |                    |
+  __TEXT,__cstring              4 B    0.0%  |                    |
+  __TEXT,__unwind_info        104 B    0.3%  |                    |
+  __DATA_CONST,__got           24 B    0.1%  |                    |
+  __macho_align_pad         31400 B   93.3%  |################### |
+  __macho_header             1088 B    3.2%  |#                   |
+  __macho_linkedit            668 B    2.0%  |                    |
+  __macho_strtab              104 B    0.3%  |                    |
+  __macho_symtab              128 B    0.4%  |                    |
+
+Budgets:
+  [PASS] binary_kb: 32.88 KiB <= 512.00 KiB
+Built 4 artifact(s) (release):
+  library/lib.h
+  library/liblib.o
+  library/liblib.a
+  library/lib.slime-native.json
+
+Artifact: library/liblib.o (macho)
+  Raw size:        824 B (0.80 KiB)
+  Code size:       140 B (0.14 KiB)
+
+Sections:
+  __TEXT,__text               140 B   17.0%  |###                 |
+  __LD,__compact_unwind        32 B    3.9%  |#                   |
+  __macho_align_pad             4 B    0.5%  |                    |
+  __macho_header              392 B   47.6%  |##########          |
+  __macho_relocs               40 B    4.9%  |#                   |
+  __macho_strtab               88 B   10.7%  |##                  |
+  __macho_symtab              128 B   15.5%  |###                 |
+Built 6 artifact(s) (release):
+  browser/main.manifest.json
+  browser/main.wgsl
+  browser/main.descriptor.json
+  browser/main.wasm
+  browser/main.wasm.sym
+  browser/main.html
+
+Artifact: browser/main.wasm (wasm)
+  Raw size:      16232 B (15.85 KiB)
+  Gzip size:      8214 B (8.02 KiB)
+  Code size:     14577 B (14.24 KiB)
+
+Sections:
+  type                        161 B    1.0%  |                    |
+  function                     41 B    0.3%  |                    |
+  memory                        5 B    0.0%  |                    |
+  global                       17 B    0.1%  |                    |
+  export                      180 B    1.1%  |                    |
+  code                      14580 B   89.8%  |##################  |
+  data                       1240 B    7.6%  |##                  |
+
+Top functions:
+  app_init                           2378 B
+  tick                               1945 B
+  slime_bf_reduce_pio2               1168 B
+  slime_bf_add                       1155 B
+  dispose                            1022 B
+  slime_bf_sincos                     693 B
+  trigf_slow                          574 B
+  slime_bf_mul                        496 B
+  __slime_tbl0_try_insert             493 B
+  slime_bf_to_f32_exact               476 B
+  render_pack                         445 B
+  normalize_slice                     411 B
+
+Budgets:
+  [PASS] binary_kb: 15.85 KiB <= 1024.00 KiB
+Built 2 artifact(s) (release):
+  demo_app/slime.lock
+  linked/demo_app
+
+Artifact: linked/demo_app (macho)
+  Raw size:      33672 B (32.88 KiB)
+  Code size:       152 B (0.15 KiB)
+
+Sections:
+  __TEXT,__text               128 B    0.4%  |                    |
+  __TEXT,__stubs               24 B    0.1%  |                    |
+  __TEXT,__cstring              4 B    0.0%  |                    |
+  __TEXT,__unwind_info        104 B    0.3%  |                    |
+  __DATA_CONST,__got           24 B    0.1%  |                    |
+  __macho_align_pad         31400 B   93.3%  |################### |
+  __macho_header             1088 B    3.2%  |#                   |
+  __macho_linkedit            668 B    2.0%  |                    |
+  __macho_strtab              104 B    0.3%  |                    |
+  __macho_symtab              128 B    0.4%  |                    |
+
+Budgets:
+  [PASS] binary_kb: 32.88 KiB <= 512.00 KiB
+test add_scaled computes deterministically ... ok (0.03 ms)
+test offline dependency ... ok (0.01 ms)
+test result: 2 passed; 0 failed (2.65 ms)
+ok: package `demo_app` (2 package(s) checked, 0 errors)
+ --> broken.slime:1:22
+test silent when idle and clean sine when gated ... ok (3.12 ms)
+test result: 1 passed; 0 failed (10.07 ms)
+Built 8 artifact(s) (release):
+  dsp_cartridge/slime.lock
+  worklet/dsp_cartridge.wasm
+  worklet/dsp_cartridge.wasm.sym
+  worklet/dsp_cartridge.worklet.mjs
+  worklet/dsp_cartridge.worklet.d.ts
+  worklet/dsp_cartridge.worklet.d.mts
+  worklet/slime_worklet.mjs
+  worklet/dsp_cartridge.worklet.manifest.json
+
+Artifact: worklet/dsp_cartridge.wasm (wasm)
+  Raw size:      47734 B (46.62 KiB)
+  Gzip size:     20439 B (19.96 KiB)
+  Code size:     41491 B (40.52 KiB)
+
+Sections:
+  type                        123 B    0.3%  |                    |
+  function                     34 B    0.1%  |                    |
+  memory                        5 B    0.0%  |                    |
+  global                       17 B    0.0%  |                    |
+  export                      124 B    0.3%  |                    |
+  code                      41495 B   86.9%  |#################   |
+  data                       5928 B   12.4%  |##                  |
+
+Top functions:
+  slime_bf_sincos                    5793 B
+  slime_bf_log                       4877 B
+  slime_bf_pow_ziv_f32               4550 B
+  slime_bf_exp                       3735 B
+  slime_bf_reduce_pio2               3440 B
+  slime_bf_sqrt                      3402 B
+  slime_bf_recip                     2876 B
+  slime_bf_add                       2765 B
+  handle_event                       1510 B
+  normalize_slice                    1076 B
+  slime_bf_mul                       1018 B
+  __slime_cr_powf                     893 B
+Built 7 artifact(s) (release):
+  dsp_cartridge/slime.lock
+  clap/dsp_cartridge.h
+  clap/dsp_cartridge_clap_desc.h
+  clap/dsp_cartridge.clap.def
+  clap/dsp_cartridge.clap
+  clap/dsp_cartridge.win64.obj
+  clap/dsp_cartridge.clap.manifest.json
+
+Artifact: clap/dsp_cartridge.clap/Contents/MacOS/dsp_cartridge (macho)
+  Raw size:      86784 B (84.75 KiB)
+  Code size:     42540 B (41.54 KiB)
+
+Sections:
+  __TEXT,__text             42444 B   48.9%  |##########          |
+  __TEXT,__stubs               96 B    0.1%  |                    |
+  __TEXT,__const             6060 B    7.0%  |#                   |
+  __TEXT,__cstring            209 B    0.2%  |                    |
+  __TEXT,__unwind_info        320 B    0.4%  |                    |
+  __DATA_CONST,__const        568 B    0.7%  |                    |
+  __DATA_CONST,__got           72 B    0.1%  |                    |
+  __macho_align_pad         30891 B   35.6%  |#######             |
+  __macho_header             1272 B    1.5%  |                    |
+  __macho_linkedit           1228 B    1.4%  |                    |
+  __macho_strtab             1896 B    2.2%  |                    |
+  __macho_symtab             1728 B    2.0%  |                    |
+test sparse_random ... ok (1.62 ms)
+test dense_grid ... ok (1.35 ms)
+test disconnected ... ok (0.23 ms)
+test equal_cost_ties ... ok (0.36 ms)
+test overflow_edge ... ok (0.08 ms)
+test sparse_random_66001 ... ok (5.62 ms)
+test dense_grid_66001 ... ok (4.93 ms)
+test disconnected_66001 ... ok (0.78 ms)
+test equal_cost_ties_66001 ... ok (1.06 ms)
+test overflow_edge_66001 ... ok (0.80 ms)
+test sparse_random_66002 ... ok (5.41 ms)
+test dense_grid_66002 ... ok (5.56 ms)
+test disconnected_66002 ... ok (0.67 ms)
+test equal_cost_ties_66002 ... ok (0.99 ms)
+test overflow_edge_66002 ... ok (0.79 ms)
+test result: 15 passed; 0 failed (54.77 ms)
+W6 VM and WebAssembly parity passed, including invalid input checks
+test replacement preserves the row and releases the read view before growth ... ok (2.62 ms)
+test result: 1 passed; 0 failed (6.70 ms)
+36 owned index comparisons and 100 drop cycles passed at 196608 bytes
+Streaming/whole-input JSON event counts and parser-only reachability passed (debug + release + unused-dep control)
+Streaming/whole-input JSON event counts and parser-only reachability passed (debug + release + unused-dep control)
+All runtime/slime-rt-native/slime_streams tests passed (peak_rss=1949696 B).
+slime 0.0.6
+Homebrew clang version 23.1.8
+Homebrew LLD 23.1.8
+Homebrew LLD 23.1.8 (compatible with GNU linkers)
+v26.15.1
+Verified /tmp/slime-kit-check.dGXUtC/slime-0.0.6-6b640af01dcd-macos-arm64 (wasm linker: /opt/homebrew/bin/wasm-ld)
+Offline upgrade fixture in /tmp/tmp.CFI1NV6byW
+client/.slime/vendor/arithmetic/1.0.0
+client/.slime/vendor/arithmetic/1.1.0
+client/.slime/vendor/arithmetic/2.0.0
+arithmetic 1.0.0 → 1.1.0
+No public contract changes.
+  [native] consumer client builds
+  [web] consumer client builds
+error[E0221]: package `arithmetic` source mismatch: lock expects `path:1.0.0`, resolved `path:1.1.0`
+error[E0221]: package `arithmetic` version mismatch: lock expects `1.0.0`, resolved `1.1.0`
+error[E0221]: package `arithmetic` content hash mismatch (corrupt or modified source/cache): lock expects `e431c5537a47d25154ce04e5f275dfd2e0e06b26bd9e317ddeb7872ab06077f9`, got `1ea94b02d84178a6f5cad7a9ed65195a2fae3d1ff8b3ef7a1bf7a85f0e80dda2`
+error[E0221]: package `client` content hash mismatch (corrupt or modified source/cache): lock expects `ed6f634ea4f3cc45376358312fe9679f43caf82fc47559610d2fa917c98b71f8`, got `d2b3d011e72591132470a11d6dd54fd9363670c55fb0429f4e50a4d3027fccde`
+error[E0221]: package `arithmetic` content hash mismatch (corrupt or modified source/cache): lock expects `1ea94b02d84178a6f5cad7a9ed65195a2fae3d1ff8b3ef7a1bf7a85f0e80dda2`, got `3e1bfb36124b851bd330e58b822a7aabd074cbe7ce9711d6bab0038885b17c6e`
+Offline install, upgrade, downgrade, relocation and tamper controls passed
+Installed toolchain smoke test passed
+<fixture>/dist/slime-0.0.6-6b640af01dcd-macos-arm64.tar.gz

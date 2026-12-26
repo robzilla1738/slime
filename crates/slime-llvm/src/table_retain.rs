@@ -15,6 +15,60 @@
 
 use super::*;
 
+#[path = "retain_prefix.rs"]
+mod retain_prefix;
+#[path = "retain_compact.rs"]
+mod retain_compact;
+
+pub(super) fn arm64_table_optimizations(options: &CodegenOptions) -> bool {
+    is_aarch64_native(options) && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3)
+}
+
+/// The caller proves a full 64-row chunk of non-dropping struct elements,
+/// with one column per field. %sparse_base is a zero-extended row index.
+pub(super) fn column_predicate(
+    cb: &Function,
+    col_meta: &[(String, Type, u64)],
+    extra_params: &[(String, String)],
+    tbaa: &crate::tbaa::Tbaa,
+    pending: &mut Vec<String>,
+) -> Option<String> {
+    let row = cb.param_locals().first()?;
+    if !matches!(&row.ty, Type::Ref { mutable: true, inner } if matches!(inner.as_ref(), Type::Struct(_)))
+        || !callback_is_table_pure(cb)
+    {
+        return None;
+    }
+    let mut predicate = retain_prefix::Predicate::project(
+        cb,
+        col_meta.iter().map(|(ty, _, _)| ty.as_str()),
+        extra_params.iter().map(|(_, arg)| arg.as_str()),
+    )?;
+    let mut out = String::new();
+    predicate.specialize_column_order(&mut out, pending);
+    let mut next = 0;
+    for group in 0..4 {
+        let index = if group == 0 {
+            "i64 %sparse_base".to_owned()
+        } else {
+            let _ = writeln!(out, "  %sparse_pred_idx{group} = add nuw i64 %sparse_base, {}", group * 16);
+            format!("i64 %sparse_pred_idx{group}")
+        };
+        let result = predicate.vector::<16>(
+            &index,
+            |i| (format!("%c{i}"), tbaa.col_suffix(i, &col_meta[i].1)),
+            |rhs| {
+                let name = format!("%sparse_pred{next}");
+                next += 1;
+                let _ = writeln!(out, "  {name} = {rhs}");
+                name
+            },
+        );
+        let _ = writeln!(out, "  %sparse_raw{group} = sext <16 x i1> {result} to <16 x i8>");
+    }
+    Some(out)
+}
+
 struct RowLayout<'a> {
     col_ptrs: &'a [String],
     col_tys: &'a [String],
@@ -127,9 +181,6 @@ pub(crate) fn emit_table_retain_mut(
     let l_fd = em.next_lbl("ret_first_dead");
     let l_fd_done = em.next_lbl("ret_fd_done");
     let l_cmp_hdr = em.next_lbl("ret_cmp_hdr");
-    let l_cmp_keep = em.next_lbl("ret_cmp_keep");
-    let l_cmp_drop = em.next_lbl("ret_cmp_drop");
-    let l_cmp_drop_join = em.next_lbl("ret_cmp_djoin");
     let l_cmp_latch = em.next_lbl("ret_cmp_latch");
     let l_commit = em.next_lbl("ret_commit");
     let l_done = em.next_lbl("ret_done");
@@ -191,6 +242,15 @@ pub(crate) fn emit_table_retain_mut(
     let _ = writeln!(em.out, "  {more_p} = icmp ult i32 {r_next_p}, {orig_len}");
     let _ = writeln!(em.out, "  br i1 {more_p}, label %{l_pre_hdr}, label %{l_done}");
 
+    let predicate = if all_dead_pure && row.is_struct && arm64_table_optimizations(em.opts) {
+        retain_prefix::Predicate::project(
+            cb,
+            row.col_tys.iter().map(String::as_str),
+            extra_vals.iter().map(String::as_str),
+        )
+    } else {
+        None
+    };
     let mut ad_entry: Option<AllDeadEntry> = None;
     if all_dead_pure {
         let l_ad_start = em.next_lbl("ret_ad_start");
@@ -219,6 +279,9 @@ pub(crate) fn emit_table_retain_mut(
 
         // Phase 1b: pure all-dead prefix scan (zero dirty writes, zero handle traffic).
         let _ = writeln!(em.out, "{l_ad_start}:");
+        let (first, incoming) = predicate.as_ref()
+            .map(|p| retain_prefix::scan(em, &row, p, &orig_len, &l_ad_start))
+            .unwrap_or_else(|| ("1".to_owned(), l_ad_start.clone()));
         let has_more_ad = em.next_tmp();
         let _ = writeln!(em.out, "  {has_more_ad} = icmp ugt i32 {orig_len}, 1");
         let _ = writeln!(em.out, "  br i1 {has_more_ad}, label %{l_ad_hdr}, label %{l_all_dead}");
@@ -228,7 +291,7 @@ pub(crate) fn emit_table_retain_mut(
         let r_a_next = em.next_tmp();
         let _ = writeln!(
             em.out,
-            "  {r_a} = phi i32 [ 1, %{l_ad_start} ], [ {r_a_next}, %{l_ad_next} ]"
+            "  {r_a} = phi i32 [ {first}, %{incoming} ], [ {r_a_next}, %{l_ad_next} ]"
         );
         let ad_loaded = emit_load_row_to_buf(em, &row, &r_a);
         let keep_a = emit_callback_call(em, &cb_name, &row_buf, &extra_vals);
@@ -270,6 +333,7 @@ pub(crate) fn emit_table_retain_mut(
             &l_ad_retire_join,
             &format!("%_ret_t_{cur_lbl}"),
             &format!("%_ret_f_{cur_lbl}"),
+            TailUpdate::Ring,
         );
         let more_rk = em.next_tmp();
         let _ = writeln!(em.out, "  {rk_next} = add nuw i32 {rk}, 1");
@@ -313,15 +377,49 @@ pub(crate) fn emit_table_retain_mut(
         let z_no_free = em.next_tmp();
         let z_full_slots = em.next_tmp();
         let z_fast = em.next_tmp();
+        let cap_ptr = em.next_tmp();
+        let capacity = em.next_tmp();
+        let matching_caps = em.next_tmp();
+        let full = em.next_tmp();
         let _ = writeln!(em.out, "  {z_slen_p} = getelementptr inbounds %slime.Table, ptr {tptr}, i32 0, i32 4");
         let _ = writeln!(em.out, "  {z_slen} = load i32, ptr {z_slen_p}{hdr_tbaa}");
         let _ = writeln!(em.out, "  {z_head_p} = getelementptr inbounds %slime.Table, ptr {tptr}, i32 0, i32 9");
         let _ = writeln!(em.out, "  {z_no_free} = icmp eq i32 {}, 0", zm.flen0);
         let _ = writeln!(em.out, "  {z_full_slots} = icmp eq i32 {z_slen}, {orig_len}");
-        let _ = writeln!(em.out, "  {z_fast} = and i1 {z_no_free}, {z_full_slots}");
-        let _ = writeln!(em.out, "  br i1 {z_fast}, label %{l_ad_bulk_hdr}, label %{l_ad_fb_hdr}");
+        // When the buffers are interchangeable the old dense map is already
+        // the exact FIFO of retired slots. Physical slot order is wrong after
+        // an earlier removal and reinsertion, even when every slot is live.
+        let _ = writeln!(em.out, "  {cap_ptr} = getelementptr inbounds %slime.Table, ptr {tptr}, i32 0, i32 2");
+        let _ = writeln!(em.out, "  {capacity} = load i32, ptr {cap_ptr}{hdr_tbaa}");
+        let _ = writeln!(em.out, "  {matching_caps} = icmp eq i32 {capacity}, {}", zm.scap);
+        let _ = writeln!(em.out, "  {full} = and i1 {z_no_free}, {z_full_slots}");
+        let _ = writeln!(em.out, "  {z_fast} = and i1 {full}, {matching_caps}");
+        // This path has at least one dead row. Leave 1..=4 slots for the
+        // shared scalar loop so it also finishes the exhaustion reduction.
+        let (incoming, slots, count, exhausted) = if arm64_table_optimizations(em.opts) {
+            let batches = em.next_lbl("retire_batches");
+            let last = em.next_tmp();
+            let end = em.next_tmp();
+            let tail = em.next_tmp();
+            let remainder = em.next_tmp();
+            let count = em.next_tmp();
+            let hit = em.next_tmp();
+            let _ = writeln!(em.out, "  br i1 {z_fast}, label %{batches}, label %{l_ad_fb_hdr}");
+            let _ = writeln!(em.out, "{batches}:");
+            let _ = writeln!(em.out, "  {last} = sub nuw i32 {z_slen}, 1");
+            let _ = writeln!(em.out, "  {end} = and i32 {last}, -4");
+            let index = row_index(em, &end);
+            let _ = writeln!(em.out, "  {tail} = getelementptr inbounds %slime.Slot, ptr {}, {index}", zm.slots);
+            let _ = writeln!(em.out, "  {remainder} = and i32 {last}, 3");
+            let _ = writeln!(em.out, "  {count} = add nuw i32 {remainder}, 1");
+            let _ = writeln!(em.out, "  {hit} = call i1 @__slime_retire_slots4(ptr {}, i32 {end})", zm.slots);
+            let _ = writeln!(em.out, "  br label %{l_ad_bulk_hdr}");
+            (batches, tail, count, hit)
+        } else {
+            let _ = writeln!(em.out, "  br i1 {z_fast}, label %{l_ad_bulk_hdr}, label %{l_ad_fb_hdr}");
+            (l_all_dead.clone(), zm.slots.clone(), z_slen.clone(), "false".into())
+        };
 
-        // Sequential branchless slot reset (`0..slen`, zero `d2s` indirection).
         let _ = writeln!(em.out, "{l_ad_bulk_hdr}:");
         let bs = em.next_tmp();
         let b_exh = em.next_tmp();
@@ -333,13 +431,12 @@ pub(crate) fn emit_table_retain_mut(
         let b_ngen = em.next_tmp();
         let b_gen_w = em.next_tmp();
         let b_flg_w = em.next_tmp();
-        let b_fl_p = em.next_tmp();
         let b_exh_n = em.next_tmp();
         let bs_n = em.next_tmp();
         let b_more = em.next_tmp();
-        let _ = writeln!(em.out, "  {bs} = phi i32 [ 0, %{l_all_dead} ], [ {bs_n}, %{l_ad_bulk_hdr} ]");
-        let _ = writeln!(em.out, "  {b_exh} = phi i1 [ false, %{l_all_dead} ], [ {b_exh_n}, %{l_ad_bulk_hdr} ]");
-        let _ = writeln!(em.out, "  {b_ep} = getelementptr inbounds %slime.Slot, ptr {}, i32 {bs}", zm.slots);
+        let _ = writeln!(em.out, "  {bs} = phi i32 [ 0, %{incoming} ], [ {bs_n}, %{l_ad_bulk_hdr} ]");
+        let _ = writeln!(em.out, "  {b_exh} = phi i1 [ {exhausted}, %{incoming} ], [ {b_exh_n}, %{l_ad_bulk_hdr} ]");
+        let _ = writeln!(em.out, "  {b_ep} = getelementptr inbounds %slime.Slot, ptr {slots}, i32 {bs}");
         let _ = writeln!(em.out, "  {b_gen_p} = getelementptr inbounds %slime.Slot, ptr {b_ep}, i32 0, i32 0");
         let _ = writeln!(em.out, "  {b_flg_p} = getelementptr inbounds %slime.Slot, ptr {b_ep}, i32 0, i32 2");
         let _ = writeln!(em.out, "  {b_gen} = load i32, ptr {b_gen_p}");
@@ -349,11 +446,9 @@ pub(crate) fn emit_table_retain_mut(
         let _ = writeln!(em.out, "  {b_flg_w} = select i1 {b_is_max}, i32 2, i32 0");
         let _ = writeln!(em.out, "  store i32 {b_gen_w}, ptr {b_gen_p}");
         let _ = writeln!(em.out, "  store i32 {b_flg_w}, ptr {b_flg_p}");
-        let _ = writeln!(em.out, "  {b_fl_p} = getelementptr inbounds i32, ptr {}, i32 {bs}", zm.fl);
-        let _ = writeln!(em.out, "  store i32 {bs}, ptr {b_fl_p}");
         let _ = writeln!(em.out, "  {b_exh_n} = or i1 {b_exh}, {b_is_max}");
         let _ = writeln!(em.out, "  {bs_n} = add nuw i32 {bs}, 1");
-        let _ = writeln!(em.out, "  {b_more} = icmp ult i32 {bs_n}, {z_slen}");
+        let _ = writeln!(em.out, "  {b_more} = icmp ult i32 {bs_n}, {count}");
         let _ = writeln!(em.out, "  br i1 {b_more}, label %{l_ad_bulk_hdr}, label %{l_ad_bulk_done}");
 
         let _ = writeln!(em.out, "{l_ad_bulk_done}:");
@@ -373,7 +468,11 @@ pub(crate) fn emit_table_retain_mut(
         let e_free = em.next_tmp();
         let _ = writeln!(em.out, "  {es} = phi i32 [ 0, %{l_ad_exh_fix} ], [ %_es_n_{cur_lbl}, %{l_ad_exh_latch} ]");
         let _ = writeln!(em.out, "  {et} = phi i32 [ 0, %{l_ad_exh_fix} ], [ %_et_n_{cur_lbl}, %{l_ad_exh_latch} ]");
-        let _ = writeln!(em.out, "  {e_ep} = getelementptr inbounds %slime.Slot, ptr {}, i32 {es}", zm.slots);
+        let slot_ptr = em.next_tmp();
+        let slot_id = em.next_tmp();
+        let _ = writeln!(em.out, "  {slot_ptr} = getelementptr inbounds i32, ptr {}, i32 {es}", zm.d2s);
+        let _ = writeln!(em.out, "  {slot_id} = load i32, ptr {slot_ptr}");
+        let _ = writeln!(em.out, "  {e_ep} = getelementptr inbounds %slime.Slot, ptr {}, i32 {slot_id}", zm.slots);
         let _ = writeln!(em.out, "  {e_flg_p} = getelementptr inbounds %slime.Slot, ptr {e_ep}, i32 0, i32 2");
         let _ = writeln!(em.out, "  {e_flg} = load i32, ptr {e_flg_p}");
         let _ = writeln!(em.out, "  {e_free} = icmp eq i32 {e_flg}, 0");
@@ -381,8 +480,8 @@ pub(crate) fn emit_table_retain_mut(
         let _ = writeln!(em.out, "{l_ad_exh_push}:");
         let e_fl_p = em.next_tmp();
         let et_inc = em.next_tmp();
-        let _ = writeln!(em.out, "  {e_fl_p} = getelementptr inbounds i32, ptr {}, i32 {et}", zm.fl);
-        let _ = writeln!(em.out, "  store i32 {es}, ptr {e_fl_p}");
+        let _ = writeln!(em.out, "  {e_fl_p} = getelementptr inbounds i32, ptr {}, i32 {et}", zm.d2s);
+        let _ = writeln!(em.out, "  store i32 {slot_id}, ptr {e_fl_p}");
         let _ = writeln!(em.out, "  {et_inc} = add nuw i32 {et}, 1");
         let _ = writeln!(em.out, "  br label %{l_ad_exh_latch}");
         let _ = writeln!(em.out, "{l_ad_exh_latch}:");
@@ -396,6 +495,12 @@ pub(crate) fn emit_table_retain_mut(
         let z_wrap = em.next_tmp();
         let z_tail_w = em.next_tmp();
         let _ = writeln!(em.out, "  {z_cnt} = phi i32 [ {z_slen}, %{l_ad_bulk_done} ], [ %_et_n_{cur_lbl}, %{l_ad_exh_latch} ]");
+        let dense_addr = em.next_tmp();
+        let free_addr = em.next_tmp();
+        let _ = writeln!(em.out, "  {dense_addr} = getelementptr inbounds %slime.Table, ptr {tptr}, i32 0, i32 7");
+        let _ = writeln!(em.out, "  {free_addr} = getelementptr inbounds %slime.Table, ptr {tptr}, i32 0, i32 8");
+        let _ = writeln!(em.out, "  store ptr {}, ptr {dense_addr}{hdr_tbaa}", zm.fl);
+        let _ = writeln!(em.out, "  store ptr {}, ptr {free_addr}{hdr_tbaa}", zm.d2s);
         let _ = writeln!(em.out, "  {z_wrap} = icmp eq i32 {z_cnt}, {}", zm.scap);
         let _ = writeln!(em.out, "  {z_tail_w} = select i1 {z_wrap}, i32 0, i32 {z_cnt}");
         let _ = writeln!(em.out, "  store i32 0, ptr {len_p}{hdr_tbaa}");
@@ -430,6 +535,7 @@ pub(crate) fn emit_table_retain_mut(
             &l_ad_fb_join,
             &format!("%_zret_t_{z_lbl}"),
             &format!("%_zret_f_{z_lbl}"),
+            TailUpdate::Ring,
         );
         let z_more = em.next_tmp();
         let _ = writeln!(em.out, "  {zr_n} = add nuw i32 {zr}, 1");
@@ -458,133 +564,69 @@ pub(crate) fn emit_table_retain_mut(
 
     // Phase 2: compaction loop (write < read strictly; register tail/flen).
     let _ = writeln!(em.out, "{l_cmp_hdr}:");
-    let r_c = em.next_tmp();
-    let w_c = em.next_tmp();
-    let tail_c = em.next_tmp();
-    let flen_c = em.next_tmp();
-    let r_next_c = em.next_tmp();
-    let w_next_c = em.next_tmp();
-    let tail_next_c = em.next_tmp();
-    let flen_next_c = em.next_tmp();
-    if let Some(ref ad) = ad_entry {
-        let _ = writeln!(em.out, "  {r_c} = phi i32 [ {r_c0}, %{l_fd_done} ], [ {}, %{} ], [ {r_next_c}, %{l_cmp_latch} ]", ad.r_after, ad.lbl);
-        let _ = writeln!(em.out, "  {w_c} = phi i32 [ {r_p}, %{l_fd_done} ], [ 1, %{} ], [ {w_next_c}, %{l_cmp_latch} ]", ad.lbl);
-        let _ = writeln!(em.out, "  {tail_c} = phi i32 [ {tail_fd}, %{l_fd_done} ], [ {}, %{} ], [ {tail_next_c}, %{l_cmp_latch} ]", ad.tail, ad.lbl);
-        let _ = writeln!(em.out, "  {flen_c} = phi i32 [ {flen_fd}, %{l_fd_done} ], [ {}, %{} ], [ {flen_next_c}, %{l_cmp_latch} ]", ad.flen, ad.lbl);
-        let c_d2s = em.next_tmp();
-        let c_slots = em.next_tmp();
-        let c_fl = em.next_tmp();
-        let c_scap = em.next_tmp();
-        let _ = writeln!(em.out, "  {c_d2s} = phi ptr [ {}, %{l_fd_done} ], [ {}, %{} ], [ {c_d2s}, %{l_cmp_latch} ]", m.d2s, ad.d2s, ad.lbl);
-        let _ = writeln!(em.out, "  {c_slots} = phi ptr [ {}, %{l_fd_done} ], [ {}, %{} ], [ {c_slots}, %{l_cmp_latch} ]", m.slots, ad.slots, ad.lbl);
-        let _ = writeln!(em.out, "  {c_fl} = phi ptr [ {}, %{l_fd_done} ], [ {}, %{} ], [ {c_fl}, %{l_cmp_latch} ]", m.fl, ad.fl, ad.lbl);
-        let _ = writeln!(em.out, "  {c_scap} = phi i32 [ {}, %{l_fd_done} ], [ {}, %{} ], [ {c_scap}, %{l_cmp_latch} ]", m.scap, ad.scap, ad.lbl);
-        let c_meta = TableMeta { d2s: &c_d2s, slots: &c_slots, fl: &c_fl, scap: &c_scap, hdr_tbaa: &hdr_tbaa };
-        let loaded = emit_load_row_to_buf(em, &row, &r_c);
-        let keep_c = emit_callback_call(em, &cb_name, &row_buf, &extra_vals);
-        let _ = writeln!(em.out, "  br i1 {keep_c}, label %{l_cmp_keep}, label %{l_cmp_drop}");
-
-        let _ = writeln!(em.out, "{l_cmp_keep}:");
-        emit_store_compacted_row(em, &row, &w_c, &loaded);
-        let rs_p = em.next_tmp();
-        let slot_k = em.next_tmp();
-        let ws_p = em.next_tmp();
-        let sep = em.next_tmp();
-        let sd_p = em.next_tmp();
-        let w_inc = em.next_tmp();
-        let _ = writeln!(em.out, "  {rs_p} = getelementptr inbounds i32, ptr {c_d2s}, i32 {r_c}");
-        let _ = writeln!(em.out, "  {slot_k} = load i32, ptr {rs_p}");
-        let _ = writeln!(em.out, "  {ws_p} = getelementptr inbounds i32, ptr {c_d2s}, i32 {w_c}");
-        let _ = writeln!(em.out, "  store i32 {slot_k}, ptr {ws_p}");
-        let _ = writeln!(em.out, "  {sep} = getelementptr inbounds %slime.Slot, ptr {c_slots}, i32 {slot_k}");
-        let _ = writeln!(em.out, "  {sd_p} = getelementptr inbounds %slime.Slot, ptr {sep}, i32 0, i32 1");
-        let _ = writeln!(em.out, "  store i32 {w_c}, ptr {sd_p}");
-        let _ = writeln!(em.out, "  {w_inc} = add nuw i32 {w_c}, 1");
-        let _ = writeln!(em.out, "  br label %{l_cmp_latch}");
-
-        let _ = writeln!(em.out, "{l_cmp_drop}:");
-        let (tail_d, flen_d) = emit_inline_retire(em, &c_meta, &r_c, &tail_c, &flen_c, &l_cmp_drop_join);
-        let _ = writeln!(em.out, "  br label %{l_cmp_latch}");
-
-        let _ = writeln!(em.out, "{l_cmp_latch}:");
-        let more_c = em.next_tmp();
-        let _ = writeln!(em.out, "  {w_next_c} = phi i32 [ {w_inc}, %{l_cmp_keep} ], [ {w_c}, %{l_cmp_drop_join} ]");
-        let _ = writeln!(em.out, "  {tail_next_c} = phi i32 [ {tail_c}, %{l_cmp_keep} ], [ {tail_d}, %{l_cmp_drop_join} ]");
-        let _ = writeln!(em.out, "  {flen_next_c} = phi i32 [ {flen_c}, %{l_cmp_keep} ], [ {flen_d}, %{l_cmp_drop_join} ]");
-        let _ = writeln!(em.out, "  {r_next_c} = add nuw i32 {r_c}, 1");
-        let _ = writeln!(em.out, "  {more_c} = icmp ult i32 {r_next_c}, {orig_len}");
-        let _ = writeln!(em.out, "  br i1 {more_c}, label %{l_cmp_hdr}, label %{l_commit}");
-
-        let _ = writeln!(em.out, "{l_commit}:");
-        let final_w = em.next_tmp();
-        let final_tail = em.next_tmp();
-        let final_flen = em.next_tmp();
-        let c_tail_p = em.next_tmp();
-        let c_flen_p = em.next_tmp();
-        let _ = writeln!(em.out, "  {final_w} = phi i32 [ {r_p}, %{l_fd_done} ], [ 1, %{} ], [ {w_next_c}, %{l_cmp_latch} ]", ad.lbl);
-        let _ = writeln!(em.out, "  {final_tail} = phi i32 [ {tail_fd}, %{l_fd_done} ], [ {}, %{} ], [ {tail_next_c}, %{l_cmp_latch} ]", ad.tail, ad.lbl);
-        let _ = writeln!(em.out, "  {final_flen} = phi i32 [ {flen_fd}, %{l_fd_done} ], [ {}, %{} ], [ {flen_next_c}, %{l_cmp_latch} ]", ad.flen, ad.lbl);
-        let _ = writeln!(em.out, "  {c_tail_p} = getelementptr inbounds %slime.Table, ptr {tptr}, i32 0, i32 10");
-        let _ = writeln!(em.out, "  {c_flen_p} = getelementptr inbounds %slime.Table, ptr {tptr}, i32 0, i32 11");
-        let _ = writeln!(em.out, "  store i32 {final_w}, ptr {len_p}{hdr_tbaa}");
-        let _ = writeln!(em.out, "  store i32 {final_tail}, ptr {c_tail_p}{hdr_tbaa}");
-        let _ = writeln!(em.out, "  store i32 {final_flen}, ptr {c_flen_p}{hdr_tbaa}");
-        let _ = writeln!(em.out, "  br label %{l_done}");
-    } else {
-        let _ = writeln!(em.out, "  {r_c} = phi i32 [ {r_c0}, %{l_fd_done} ], [ {r_next_c}, %{l_cmp_latch} ]");
-        let _ = writeln!(em.out, "  {w_c} = phi i32 [ {r_p}, %{l_fd_done} ], [ {w_next_c}, %{l_cmp_latch} ]");
-        let _ = writeln!(em.out, "  {tail_c} = phi i32 [ {tail_fd}, %{l_fd_done} ], [ {tail_next_c}, %{l_cmp_latch} ]");
-        let _ = writeln!(em.out, "  {flen_c} = phi i32 [ {flen_fd}, %{l_fd_done} ], [ {flen_next_c}, %{l_cmp_latch} ]");
-        let loaded = emit_load_row_to_buf(em, &row, &r_c);
-        let keep_c = emit_callback_call(em, &cb_name, &row_buf, &extra_vals);
-        let _ = writeln!(em.out, "  br i1 {keep_c}, label %{l_cmp_keep}, label %{l_cmp_drop}");
-
-        let _ = writeln!(em.out, "{l_cmp_keep}:");
-        emit_store_compacted_row(em, &row, &w_c, &loaded);
-        let rs_p = em.next_tmp();
-        let slot_k = em.next_tmp();
-        let ws_p = em.next_tmp();
-        let sep = em.next_tmp();
-        let sd_p = em.next_tmp();
-        let w_inc = em.next_tmp();
-        let _ = writeln!(em.out, "  {rs_p} = getelementptr inbounds i32, ptr {}, i32 {r_c}", m.d2s);
-        let _ = writeln!(em.out, "  {slot_k} = load i32, ptr {rs_p}");
-        let _ = writeln!(em.out, "  {ws_p} = getelementptr inbounds i32, ptr {}, i32 {w_c}", m.d2s);
-        let _ = writeln!(em.out, "  store i32 {slot_k}, ptr {ws_p}");
-        let _ = writeln!(em.out, "  {sep} = getelementptr inbounds %slime.Slot, ptr {}, i32 {slot_k}", m.slots);
-        let _ = writeln!(em.out, "  {sd_p} = getelementptr inbounds %slime.Slot, ptr {sep}, i32 0, i32 1");
-        let _ = writeln!(em.out, "  store i32 {w_c}, ptr {sd_p}");
-        let _ = writeln!(em.out, "  {w_inc} = add nuw i32 {w_c}, 1");
-        let _ = writeln!(em.out, "  br label %{l_cmp_latch}");
-
-        let _ = writeln!(em.out, "{l_cmp_drop}:");
-        if needs_drop {
-            em.emit_table_drops(&row_buf, &elem_ty);
-        }
-        let (tail_d, flen_d) = emit_inline_retire(em, &meta, &r_c, &tail_c, &flen_c, &l_cmp_drop_join);
-        let _ = writeln!(em.out, "  br label %{l_cmp_latch}");
-
-        let _ = writeln!(em.out, "{l_cmp_latch}:");
-        let more_c = em.next_tmp();
-        let _ = writeln!(em.out, "  {w_next_c} = phi i32 [ {w_inc}, %{l_cmp_keep} ], [ {w_c}, %{l_cmp_drop_join} ]");
-        let _ = writeln!(em.out, "  {tail_next_c} = phi i32 [ {tail_c}, %{l_cmp_keep} ], [ {tail_d}, %{l_cmp_drop_join} ]");
-        let _ = writeln!(em.out, "  {flen_next_c} = phi i32 [ {flen_c}, %{l_cmp_keep} ], [ {flen_d}, %{l_cmp_drop_join} ]");
-        let _ = writeln!(em.out, "  {r_next_c} = add nuw i32 {r_c}, 1");
-        let _ = writeln!(em.out, "  {more_c} = icmp ult i32 {r_next_c}, {orig_len}");
-        let _ = writeln!(em.out, "  br i1 {more_c}, label %{l_cmp_hdr}, label %{l_commit}");
-
-        let _ = writeln!(em.out, "{l_commit}:");
-        let final_w = em.next_tmp();
-        let final_tail = em.next_tmp();
-        let final_flen = em.next_tmp();
-        let _ = writeln!(em.out, "  {final_w} = phi i32 [ {r_p}, %{l_fd_done} ], [ {w_next_c}, %{l_cmp_latch} ]");
-        let _ = writeln!(em.out, "  {final_tail} = phi i32 [ {tail_fd}, %{l_fd_done} ], [ {tail_next_c}, %{l_cmp_latch} ]");
-        let _ = writeln!(em.out, "  {final_flen} = phi i32 [ {flen_fd}, %{l_fd_done} ], [ {flen_next_c}, %{l_cmp_latch} ]");
-        let _ = writeln!(em.out, "  store i32 {final_w}, ptr {len_p}{hdr_tbaa}");
-        let _ = writeln!(em.out, "  store i32 {final_tail}, ptr {}{hdr_tbaa}", m.tail_p);
-        let _ = writeln!(em.out, "  store i32 {final_flen}, ptr {}{hdr_tbaa}", m.flen_p);
-        let _ = writeln!(em.out, "  br label %{l_done}");
+    let initial = [&r_c0, &r_p, &tail_fd, &flen_fd];
+    let current: [String; 4] = std::array::from_fn(|_| em.next_tmp());
+    let next: [String; 4] = std::array::from_fn(|_| em.next_tmp());
+    let alternate = ad_entry.as_ref().map(|ad| [
+        ad.r_after.as_str(), "1", ad.tail.as_str(), ad.flen.as_str(),
+    ]);
+    let incoming = |i: usize| match (&ad_entry, alternate) {
+        (Some(ad), Some(values)) => format!("[ {}, %{} ], ", values[i], ad.lbl),
+        _ => String::new(),
+    };
+    for i in 0..4 {
+        let _ = writeln!(em.out, "  {} = phi i32 [ {}, %{l_fd_done} ], {}[ {}, %{l_cmp_latch} ]",
+            current[i], initial[i], incoming(i), next[i]);
     }
+    let merged;
+    let c_meta = if let Some(ad) = &ad_entry {
+        let mut phi = |ty: &str, first: &str, other: &str| {
+            let value = em.next_tmp();
+            let _ = writeln!(em.out, "  {value} = phi {ty} [ {first}, %{l_fd_done} ], [ {other}, %{} ], [ {value}, %{l_cmp_latch} ]", ad.lbl);
+            value
+        };
+        merged = [
+            phi("ptr", &m.d2s, &ad.d2s), phi("ptr", &m.slots, &ad.slots),
+            phi("ptr", &m.fl, &ad.fl), phi("i32", &m.scap, &ad.scap),
+        ];
+        TableMeta { d2s: &merged[0], slots: &merged[1], fl: &merged[2], scap: &merged[3], hdr_tbaa: &hdr_tbaa }
+    } else {
+        meta
+    };
+    let compact = retain_compact::Compaction {
+        row: &row, meta: &c_meta, callback: &cb_name, args: &extra_vals,
+        drop_ty: needs_drop.then_some(&elem_ty),
+    };
+    // Bound speculative store traffic. Wide rows keep the scalar compactor.
+    if let Some(predicate) = predicate.as_ref().filter(|_| {
+        llvm_type_size_align(em.m, &elem_ty, em.opts.target).0 <= 32
+    }) {
+        compact.adaptive(em, &current, &next, &l_cmp_latch, &orig_len, predicate);
+    } else {
+        compact.scalar(em, &current, &next, &l_cmp_latch, TailUpdate::Ring);
+    }
+    let more = em.next_tmp();
+    let _ = writeln!(em.out, "  {more} = icmp ult i32 {}, {orig_len}", next[0]);
+    let _ = writeln!(em.out, "  br i1 {more}, label %{l_cmp_hdr}, label %{l_commit}");
+
+    let _ = writeln!(em.out, "{l_commit}:");
+    let mut finish = |i: usize| {
+        let value = em.next_tmp();
+        let _ = writeln!(em.out, "  {value} = phi i32 [ {}, %{l_fd_done} ], {}[ {}, %{l_cmp_latch} ]",
+            initial[i], incoming(i), next[i]);
+        value
+    };
+    let final_w = finish(1);
+    let final_tail = finish(2);
+    let final_flen = finish(3);
+    let tail_ptr = em.next_tmp();
+    let flen_ptr = em.next_tmp();
+    let _ = writeln!(em.out, "  {tail_ptr} = getelementptr inbounds %slime.Table, ptr {tptr}, i32 0, i32 10");
+    let _ = writeln!(em.out, "  {flen_ptr} = getelementptr inbounds %slime.Table, ptr {tptr}, i32 0, i32 11");
+    let _ = writeln!(em.out, "  store i32 {final_w}, ptr {len_p}{hdr_tbaa}");
+    let _ = writeln!(em.out, "  store i32 {final_tail}, ptr {tail_ptr}{hdr_tbaa}");
+    let _ = writeln!(em.out, "  store i32 {final_flen}, ptr {flen_ptr}{hdr_tbaa}");
+    let _ = writeln!(em.out, "  br label %{l_done}");
 
     let _ = writeln!(em.out, "{l_done}:");
     Ok(())
@@ -622,8 +664,20 @@ fn emit_load_table_meta(
     LoadedTableMeta { d2s, slots, fl, scap, tail_p, tail0, flen_p, flen0 }
 }
 
+// GEP sign-extends narrow operands. Row positions are unsigned, and
+// AArch64 can use a zero-extended register directly in an address.
+fn row_index(em: &mut FnEmitter<'_>, idx: &str) -> String {
+    if !arm64_table_optimizations(em.opts) {
+        return format!("i32 {idx}");
+    }
+    let wide = em.next_tmp();
+    let _ = writeln!(em.out, "  {wide} = zext i32 {idx} to i64");
+    format!("i64 {wide}")
+}
+
 fn emit_load_row_to_buf(em: &mut FnEmitter<'_>, row: &RowLayout<'_>, idx: &str) -> Vec<String> {
     let mut loaded = Vec::with_capacity(row.col_ptrs.len());
+    let index = row_index(em, idx);
     for (ci, ((cptr, cty), tbaa)) in row
         .col_ptrs
         .iter()
@@ -633,7 +687,7 @@ fn emit_load_row_to_buf(em: &mut FnEmitter<'_>, row: &RowLayout<'_>, idx: &str) 
     {
         let ep = em.next_tmp();
         let val = em.next_tmp();
-        let _ = writeln!(em.out, "  {ep} = getelementptr inbounds {cty}, ptr {cptr}, i32 {idx}");
+        let _ = writeln!(em.out, "  {ep} = getelementptr inbounds {cty}, ptr {cptr}, {index}");
         let _ = writeln!(em.out, "  {val} = load {cty}, ptr {ep}{tbaa}");
         if row.is_struct {
             let fp = em.next_tmp();
@@ -652,6 +706,7 @@ fn emit_load_row_to_buf(em: &mut FnEmitter<'_>, row: &RowLayout<'_>, idx: &str) 
 }
 
 fn emit_store_dirty_from_buf(em: &mut FnEmitter<'_>, row: &RowLayout<'_>, idx: &str) {
+    let index = row_index(em, idx);
     for (ci, (((cptr, cty), tbaa), &is_dirty)) in row
         .col_ptrs
         .iter()
@@ -676,7 +731,7 @@ fn emit_store_dirty_from_buf(em: &mut FnEmitter<'_>, row: &RowLayout<'_>, idx: &
             let _ = writeln!(em.out, "  {val} = load {cty}, ptr {}", row.row_buf);
         }
         let ep = em.next_tmp();
-        let _ = writeln!(em.out, "  {ep} = getelementptr inbounds {cty}, ptr {cptr}, i32 {idx}");
+        let _ = writeln!(em.out, "  {ep} = getelementptr inbounds {cty}, ptr {cptr}, {index}");
         let _ = writeln!(em.out, "  store {cty} {val}, ptr {ep}{tbaa}");
     }
 }
@@ -687,6 +742,7 @@ fn emit_store_compacted_row(
     w_idx: &str,
     loaded: &[String],
 ) {
+    let index = row_index(em, w_idx);
     for (ci, (((cptr, cty), tbaa), (&is_dirty, old_val))) in row
         .col_ptrs
         .iter()
@@ -713,7 +769,7 @@ fn emit_store_compacted_row(
             old_val.clone()
         };
         let ep = em.next_tmp();
-        let _ = writeln!(em.out, "  {ep} = getelementptr inbounds {cty}, ptr {cptr}, i32 {w_idx}");
+        let _ = writeln!(em.out, "  {ep} = getelementptr inbounds {cty}, ptr {cptr}, {index}");
         let _ = writeln!(em.out, "  store {cty} {val}, ptr {ep}{tbaa}");
     }
 }
@@ -732,6 +788,13 @@ fn emit_callback_call(
     keep
 }
 
+enum TailUpdate {
+    Ring,
+    // The caller bounds the iteration count by capacity minus tail and
+    // normalizes the one-past-end cursor before re-entry or publication.
+    Contiguous,
+}
+
 /// Inline slot retirement keeping `fl_tail` and `fl_len` in SSA registers.
 /// Emits `{join_lbl}:` and returns `(tail_after, flen_after)` defined via phi.
 fn emit_inline_retire(
@@ -744,7 +807,7 @@ fn emit_inline_retire(
 ) -> (String, String) {
     let tail_out = em.next_tmp();
     let flen_out = em.next_tmp();
-    emit_inline_retire_named(em, meta, r_idx, tail, flen, join_lbl, &tail_out, &flen_out)
+    emit_inline_retire_named(em, meta, r_idx, tail, flen, join_lbl, &tail_out, &flen_out, TailUpdate::Ring)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -757,6 +820,7 @@ fn emit_inline_retire_named(
     join_lbl: &str,
     tail_out: &str,
     flen_out: &str,
+    tail_update: TailUpdate,
 ) -> (String, String) {
     let _ = meta.hdr_tbaa;
     let rs_p = em.next_tmp();
@@ -768,7 +832,8 @@ fn emit_inline_retire_named(
     let is_max = em.next_tmp();
     let l_exhaust = em.next_lbl("ret_exhaust");
     let l_push = em.next_lbl("ret_push");
-    let _ = writeln!(em.out, "  {rs_p} = getelementptr inbounds i32, ptr {}, i32 {r_idx}", meta.d2s);
+    let index = row_index(em, r_idx);
+    let _ = writeln!(em.out, "  {rs_p} = getelementptr inbounds i32, ptr {}, {index}", meta.d2s);
     let _ = writeln!(em.out, "  {slot} = load i32, ptr {rs_p}");
     let _ = writeln!(em.out, "  {ep} = getelementptr inbounds %slime.Slot, ptr {}, i32 {slot}", meta.slots);
     let _ = writeln!(em.out, "  {gen_p} = getelementptr inbounds %slime.Slot, ptr {ep}, i32 0, i32 0");
@@ -789,8 +854,6 @@ fn emit_inline_retire_named(
     let ngen = em.next_tmp();
     let dst = em.next_tmp();
     let t1 = em.next_tmp();
-    let wrap = em.next_tmp();
-    let ntail = em.next_tmp();
     let nflen = em.next_tmp();
     let _ = writeln!(em.out, "  {ngen} = add nuw i32 {gen}, 1");
     let _ = writeln!(em.out, "  store i32 {ngen}, ptr {gen_p}");
@@ -798,8 +861,16 @@ fn emit_inline_retire_named(
     let _ = writeln!(em.out, "  {dst} = getelementptr inbounds i32, ptr {}, i32 {tail}", meta.fl);
     let _ = writeln!(em.out, "  store i32 {slot}, ptr {dst}");
     let _ = writeln!(em.out, "  {t1} = add nuw i32 {tail}, 1");
-    let _ = writeln!(em.out, "  {wrap} = icmp eq i32 {t1}, {}", meta.scap);
-    let _ = writeln!(em.out, "  {ntail} = select i1 {wrap}, i32 0, i32 {t1}");
+    let ntail = match tail_update {
+        TailUpdate::Contiguous => t1,
+        TailUpdate::Ring => {
+            let wrap = em.next_tmp();
+            let ntail = em.next_tmp();
+            let _ = writeln!(em.out, "  {wrap} = icmp eq i32 {t1}, {}", meta.scap);
+            let _ = writeln!(em.out, "  {ntail} = select i1 {wrap}, i32 0, i32 {t1}");
+            ntail
+        }
+    };
     let _ = writeln!(em.out, "  {nflen} = add nuw i32 {flen}, 1");
     let _ = writeln!(em.out, "  br label %{join_lbl}");
 
@@ -1230,6 +1301,7 @@ mod tests {
             param_count: 1,
             lexical_scopes: vec![],
             narrow_views: Default::default(),
+            call_cleanup: Default::default(),
             locals: vec![LocalDecl { id: row, name: "p".into(), ty: row_ref, is_temporary: false, mutable: true, span: Span::synthetic() }],
             ret_ty: Type::Bool,
             blocks: vec![BasicBlock { id: BlockId(0), stmts, terminator: term }],
@@ -1279,6 +1351,82 @@ mod tests {
             Terminator::Return { value: Operand::Const(ConstValue::Bool(true)), span },
         );
         assert_eq!(dirty_columns(&m, &esc_cb, &Type::Struct(sid), 3), vec![true, true, true]);
+    }
+
+    #[test]
+    fn projected_columns_use_the_updated_field_and_reject_observable_callbacks() {
+        let (_, sid) = make_particle_module();
+        let span = Span::synthetic();
+        let mut cb = make_cb(sid, vec![], Terminator::Unreachable { span });
+        let dt = cb.add_param("dt", Type::F32, false, span);
+        let keep = cb.add_local("keep", Type::Bool, false, span);
+        let life = Place::local(LocalId(0)).deref().field(2);
+        cb.blocks[0].stmts = vec![
+            Statement::Assign {
+                place: life.clone(),
+                rvalue: Rvalue::BinaryOp {
+                    op: BinOp::FSub,
+                    lhs: Operand::Copy(life.clone()),
+                    rhs: Operand::copy_local(dt),
+                },
+                span,
+            },
+            Statement::Assign {
+                place: Place::local(keep),
+                rvalue: Rvalue::BinaryOp {
+                    op: BinOp::Gt,
+                    lhs: Operand::Copy(life),
+                    rhs: Operand::Const(ConstValue::F32(0.0)),
+                },
+                span,
+            },
+        ];
+        cb.blocks[0].terminator = Terminator::Return { value: Operand::copy_local(keep), span };
+        let columns = [
+            ("[2 x float]".to_owned(), Type::Vec2, 8),
+            ("[2 x float]".to_owned(), Type::Vec2, 8),
+            ("float".to_owned(), Type::F32, 4),
+        ];
+        let params = [("float %ex0".to_owned(), "float %ex0".to_owned())];
+        let tags = crate::tbaa::Tbaa::new(3, true, true, None);
+        let project = |f: &Function| column_predicate(f, &columns, &params, &tags, &mut Vec::new());
+        let ir = project(&cb).expect("project a pure f32 comparison");
+        assert_eq!(ir.matches("load <16 x float>").count(), 4);
+        assert_eq!(ir.matches("ptr %c2, i64").count(), 4);
+        assert_eq!(ir.matches("poison, float %ex0").count(), 4);
+        assert_eq!(ir.matches("select i1 %order_direct").count(), 4);
+        for group in 0..4 {
+            assert!(ir.contains(&format!("%sparse_raw{group} = sext <16 x i1>")));
+            if group != 0 {
+                assert!(ir.contains(&format!("add nuw i64 %sparse_base, {}", group * 16)));
+            }
+        }
+        for sub in ir.lines().filter(|s| s.contains(" = fsub ")) {
+            let result = sub.split_whitespace().next().expect("subtraction result");
+            assert!(ir.contains(&format!("fcmp ogt <16 x float> {result},")));
+        }
+        assert_eq!(ir.matches(" = fsub ").count(), 4);
+        assert!(column_predicate(&cb, &columns, &[], &tags, &mut Vec::new()).is_none());
+        cb.is_fast_math = true;
+        assert!(project(&cb).is_none());
+        cb.is_fast_math = false;
+        let scratch = cb.add_local("scratch", Type::I32, false, span);
+        cb.blocks[0].stmts.push(Statement::Assign {
+            place: Place::local(scratch),
+            rvalue: Rvalue::BinaryOp {
+                op: BinOp::CheckedAdd,
+                lhs: Operand::Const(ConstValue::I32(i32::MAX)),
+                rhs: Operand::Const(ConstValue::I32(1)),
+            },
+            span,
+        });
+        assert!(project(&cb).is_none());
+        cb.blocks[0].stmts[2] = Statement::WriteGlobal {
+            global: slime_mir::GlobalId(0),
+            value: Operand::copy_local(keep),
+            span,
+        };
+        assert!(project(&cb).is_none());
     }
 
     #[test]

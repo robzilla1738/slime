@@ -87,6 +87,8 @@ impl EmittedShaders {
 struct NagaLowerer<'a> {
     src: &'a GpuModule,
     naga: Module,
+    div_rn: Option<Handle<Function>>,
+    normalize: HashMap<GpuVecSize, Handle<Function>>,
     struct_types: HashMap<(GpuStructId, Option<LayoutRule>), Handle<Type>>,
     scalar_types: HashMap<GpuScalar, Handle<Type>>,
     vec_types: HashMap<(GpuVecSize, GpuScalar), Handle<Type>>,
@@ -103,6 +105,8 @@ impl<'a> NagaLowerer<'a> {
         Self {
             src,
             naga: Module::default(),
+            div_rn: None,
+            normalize: HashMap::new(),
             struct_types: HashMap::new(),
             scalar_types: HashMap::new(),
             vec_types: HashMap::new(),
@@ -113,6 +117,50 @@ impl<'a> NagaLowerer<'a> {
             specialized_handles: HashMap::new(),
             span_table: Vec::new(),
         }
+    }
+
+    // Each leaf uses one type for its arguments and return value. Those
+    // are its only references to module types. All expressions are local.
+    fn math_leaf(
+        &mut self,
+        name: &str,
+        source: &str,
+        ty: &GpuType,
+    ) -> Result<Handle<Function>, GpuError> {
+        let library = naga::front::wgsl::parse_str(source).map_err(|e| {
+            GpuError::with_context(GpuErrorKind::Lowering, name, e.emit_to_string(source))
+        })?;
+        let mut helper = library.functions.into_inner().pop().expect("math helper");
+        let ty = self.intern_type(ty, None)?;
+        for arg in &mut helper.arguments {
+            arg.ty = ty;
+        }
+        helper.result.as_mut().expect("math result").ty = ty;
+        Ok(self.naga.functions.append(helper, Span::UNDEFINED))
+    }
+
+    fn div_rn_helper(&mut self) -> Result<Handle<Function>, GpuError> {
+        if let Some(handle) = self.div_rn {
+            return Ok(handle);
+        }
+        let handle = self.math_leaf("div_rn", include_str!("div_rn.wgsl"), &GpuType::f32())?;
+        self.div_rn = Some(handle);
+        Ok(handle)
+    }
+
+    fn normalize_helper(&mut self, ty: GpuType) -> Result<Handle<Function>, GpuError> {
+        let GpuType::Vector { size, scalar: GpuScalar::F32 } = ty else {
+            return Err(GpuError::with_context(
+                GpuErrorKind::Lowering, "normalize", "expected a floating-point vector",
+            ));
+        };
+        if let Some(&handle) = self.normalize.get(&size) {
+            return Ok(handle);
+        }
+        let source = include_str!("normalize.wgsl").replace("WIDTH", &size.count().to_string());
+        let handle = self.math_leaf("normalize", &source, &ty)?;
+        self.normalize.insert(size, handle);
+        Ok(handle)
     }
 
     fn has_storage_params(&self, fid: GpuFuncId) -> bool {
@@ -1212,18 +1260,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 );
                 return Ok(None);
             }
-            let rty = self.lowerer.intern_type(&ret_ty, None)?;
-            let res_h = self.append_no_emit(Expression::CallResult(fh));
-            let _ = rty;
-            block.push(
-                Statement::Call {
-                    function: fh,
-                    arguments: arg_hs,
-                    result: Some(res_h),
-                },
-                Span::UNDEFINED,
-            );
-            return Ok(Some(res_h));
+            self.lowerer.intern_type(&ret_ty, None)?;
+            return Ok(Some(self.emit_value_call(block, fh, arg_hs)));
         }
         Ok(Some(self.lower_expr_val(expr, block)?))
     }
@@ -1328,6 +1366,101 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             _ => Err(GpuError::with_context(GpuErrorKind::Lowering, self.func_name,
                 "resource handle must be a shader binding or a forwarded parameter")),
         }
+    }
+
+    fn emit_value_call(
+        &mut self,
+        block: &mut Block,
+        function: Handle<Function>,
+        arguments: Vec<Handle<Expression>>,
+    ) -> Handle<Expression> {
+        let result = self.append_no_emit(Expression::CallResult(function));
+        block.push(
+            Statement::Call { function, arguments, result: Some(result) },
+            Span::UNDEFINED,
+        );
+        result
+    }
+
+    fn div_rn(
+        &mut self,
+        block: &mut Block,
+        ty: GpuType,
+        a: Handle<Expression>,
+        b: Handle<Expression>,
+    ) -> Result<Handle<Expression>, GpuError> {
+        let function = self.lowerer.div_rn_helper()?;
+        let GpuType::Vector { size, .. } = ty else {
+            return Ok(self.emit_value_call(block, function, vec![a, b]));
+        };
+        let mut components = Vec::with_capacity(size.count() as usize);
+        for index in 0..size.count() {
+            let x = self.emit_expr(block, Expression::AccessIndex { base: a, index });
+            let y = self.emit_expr(block, Expression::AccessIndex { base: b, index });
+            components.push(self.emit_value_call(block, function, vec![x, y]));
+        }
+        let ty = self.lowerer.intern_type(&ty, None)?;
+        Ok(self.emit_expr(block, Expression::Compose { ty, components }))
+    }
+
+    // Slime rounds halfway cases away from zero. Shader round can choose
+    // the even neighbor. Test the residual instead of adding 0.5 to the
+    // input, which double-rounds the f32 below 0.5 and large odd integers.
+    fn round_away(
+        &mut self,
+        block: &mut Block,
+        arg: Handle<Expression>,
+        ty: GpuType,
+    ) -> Handle<Expression> {
+        let splat = |ctx: &mut Self, block: &mut Block, literal| {
+            let value = ctx.append_no_emit(Expression::Literal(literal));
+            match ty {
+                GpuType::Vector { size, .. } => ctx.emit_expr(
+                    block,
+                    Expression::Splat {
+                        size: NagaLowerer::lower_vec_size(size),
+                        value,
+                    },
+                ),
+                _ => value,
+            }
+        };
+        let unary = |fun, arg| Expression::Math {
+            fun,
+            arg,
+            arg1: None,
+            arg2: None,
+            arg3: None,
+        };
+        let binary = |op, left, right| Expression::Binary { op, left, right };
+        let bitcast = |expr, kind| Expression::As {
+            expr,
+            kind,
+            convert: None,
+        };
+        let half = splat(self, block, Literal::F32(0.5));
+        let one = splat(self, block, Literal::F32(1.0));
+        let sign_mask = splat(self, block, Literal::U32(1 << 31));
+        let x = self.emit_expr(block, unary(MathFunction::Abs, arg));
+        let whole = self.emit_expr(block, unary(MathFunction::Floor, x));
+        let fraction = self.emit_expr(block, binary(BinaryOperator::Subtract, x, whole));
+        let condition = self.emit_expr(block, binary(BinaryOperator::GreaterEqual, fraction, half));
+        let away = self.emit_expr(block, binary(BinaryOperator::Add, whole, one));
+        let magnitude = self.emit_expr(
+            block,
+            Expression::Select {
+                condition,
+                accept: away,
+                reject: whole,
+            },
+        );
+
+        // Preserve negative zero, including when a small negative rounds to zero.
+        let bits = self.emit_expr(block, bitcast(arg, ScalarKind::Uint));
+        let sign = self.emit_expr(block, binary(BinaryOperator::And, bits, sign_mask));
+        let unsigned = self.emit_expr(block, bitcast(magnitude, ScalarKind::Uint));
+        let signed = self.emit_expr(block, binary(BinaryOperator::InclusiveOr, unsigned, sign));
+        self.emit_expr(block, bitcast(signed, ScalarKind::Float))
     }
 
     fn lower_expr_val(&mut self, expr: &GpuExpr, block: &mut Block) -> Result<Handle<Expression>, GpuError> {
@@ -1644,7 +1777,11 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         let v = pick(0)?;
                         (MathFunction::Dot, v, Some(v), None, None)
                     }
-                    GpuMathFn::Normalize => (MathFunction::Normalize, pick(0)?, None, None, None),
+                    GpuMathFn::Normalize => {
+                        let arg = pick(0)?;
+                        let function = self.lowerer.normalize_helper(self.infer_expr_type(&args[0])?)?;
+                        return Ok(self.emit_value_call(block, function, vec![arg]));
+                    }
                     GpuMathFn::Mix => (
                         MathFunction::Mix,
                         pick(0)?,
@@ -1675,7 +1812,14 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     GpuMathFn::Abs => (MathFunction::Abs, pick(0)?, None, None, None),
                     GpuMathFn::Floor => (MathFunction::Floor, pick(0)?, None, None, None),
                     GpuMathFn::Ceil => (MathFunction::Ceil, pick(0)?, None, None, None),
-                    GpuMathFn::Round => (MathFunction::Round, pick(0)?, None, None, None),
+                    GpuMathFn::DivRn => {
+                        let ty = self.infer_expr_type(&args[0])?;
+                        return self.div_rn(block, ty, pick(0)?, pick(1)?);
+                    }
+                    GpuMathFn::Round => {
+                        let arg = pick(0)?;
+                        return Ok(self.round_away(block, arg, self.infer_expr_type(&args[0])?));
+                    }
                     GpuMathFn::Fract => (MathFunction::Fract, pick(0)?, None, None, None),
                     GpuMathFn::Sign => (MathFunction::Sign, pick(0)?, None, None, None),
                     GpuMathFn::Reflect => {

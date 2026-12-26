@@ -1,9 +1,12 @@
-//! Full-stack v0.5 Slime Shop showcase (`apps/slime_shop`):
+//! Full-stack v0.6 Slime Shop showcase (`apps/slime_shop`):
 //! Exercises `T05` returned views (`view` / `mut` / `from`), `@linear` checkout
 //! reservation / `Tx` / `Reply` tokens, idempotent retry deduplication,
 //! deterministic `std.sim` fault/race replay, `slime prove` regression check,
 //! and `forall` inventory conservation proofs.
 
+use shop_catalog.{catalog_sku, opening_stock, price_cents}
+use shop_payments.{charge_units, checkout_status}
+use std.serde.{json_decode_struct, json_encode_struct}
 use std.sim.{SimClock, SimSeed, TickQueue16, FaultSchedule16, FaultKind, ReplayDigest}
 
 @copy
@@ -104,6 +107,7 @@ impl Shop {
     }
 }
 
+@export("run_checkout_demo")
 pub fn run_checkout_demo() -> u64 {
     let mut shop = Shop.new(101u32, 10u32, 1500u64)
     match shop.reserve(1u64, 101u32, 3u32) {
@@ -115,6 +119,7 @@ pub fn run_checkout_demo() -> u64 {
 /// Guarded stock debit paired with `apps/slime_shop/verify_prove.sh`
 /// (reproduces unguarded `stock - qty` trap -> `still_broken` -> 1-line fix -> `fixed`).
 @no_alloc
+@export("remaining_after_debit")
 pub fn remaining_after_debit(stock: u32, qty: u32) -> u32 {
     if qty > stock { return stock }
     stock - qty
@@ -180,6 +185,7 @@ impl Reply {
 
 /// Executes a checkout transaction consuming both `Tx` and `Reply` on every path.
 @no_alloc
+@export("handle_checkout")
 pub fn handle_checkout(
     mut shop: Shop,
     req_id: u64,
@@ -307,4 +313,198 @@ test "deterministic sim fault and race replay stays invariant" {
     let h1 = simulate_shop_run(20261225u64)
     let h2 = simulate_shop_run(20261225u64)
     assert h1 == h2 && h1 != 0u64
+}
+/// The allocation-free Shop retains its original ABI. Add history only for
+/// callers without an external receipt store. Commit and cancellation still
+/// use the same linear Tx and Reply paths as the native service.
+@copy
+struct Purchase {
+    sku: u32,
+    qty: u32,
+    paid: u64,
+}
+
+pub struct ReceiptBook {
+    pub shop: Shop,
+    receipts: Map<u64, Purchase>,
+}
+
+impl ReceiptBook {
+    pub fn new(sku: u32, stock: u32, price: u64) -> ReceiptBook {
+        ReceiptBook { shop: Shop.new(sku, stock, price), receipts: Map.new() }
+    }
+
+    pub fn checkout(mut self, req_id: u64, sku: u32, qty: u32, cancel: bool) -> HttpOutcome {
+        let reply = Reply { req_id }
+        match self.receipts.get(req_id) {
+            Some(previous) => {
+                if previous.sku == sku && previous.qty == qty {
+                    reply.respond(200u16, previous.paid)
+                } else {
+                    reply.reject(409u16)
+                }
+            },
+            None => {
+                let result = checked_checkout(mut self.shop, req_id, sku, qty, cancel, take reply)
+                if result.status == 200u16 {
+                    self.receipts.insert(req_id, Purchase { sku, qty, paid: result.amount_cents })
+                }
+                result
+            },
+        }
+    }
+}
+
+@no_alloc
+fn checked_checkout(mut shop: Shop, id: u64, sku: u32, qty: u32, cancel: bool, take reply: Reply) -> HttpOutcome {
+    match charge_units(qty, shop.item.price_cents, shop.ledger_cents) {
+        Some(_) => handle_checkout(mut shop, id, sku, qty, cancel, take reply),
+        None => reply.reject(409u16),
+    }
+}
+
+// HTTP transport passes validated UTF-8 slices. Slime owns routing, the strict
+// request schema and all persisted response bytes.
+@copy
+pub struct Checkout {
+    pub id: u32,
+    pub sku: u32,
+    pub qty: u32,
+}
+
+@copy
+pub struct Balance {
+    pub stock: u32,
+    pub reserved: u32,
+    pub ledger: u64,
+}
+
+struct Receipt {
+    order: Checkout,
+    amount: u64,
+    balance: Balance,
+}
+
+struct Failure { status: u32 }
+
+@export("shop_open")
+pub fn shop_open(mut state: Balance) {
+    state.stock = opening_stock()
+    state.reserved = 0u32
+    state.ledger = 0u64
+}
+
+@export("shop_decode")
+pub fn shop_decode(method: str, path: str, body: str, mut order: Checkout) -> u32 {
+    if path != "/checkout" { return 404u32 }
+    if method != "POST" { return 405u32 }
+    let Ok(_) = json_decode_struct(body, mut order) else { return 400u32 }
+    if order.id == 0u32 || order.qty == 0u32 { return 400u32 }
+    200u32
+}
+
+// The host reads the receipt by order.id under the same write lock as stock.
+// 200 means return its exact stored bytes. 201 means atomically store this result.
+@export("shop_apply")
+pub fn shop_apply(id: u32, sku: u32, qty: u32, prior_sku: u32, prior_qty: u32, mut state: Balance) -> u32 {
+    let status = checkout_status(sku, qty, prior_sku, prior_qty)
+    if status != 201u32 { return status }
+    let mut shop = Shop.new(catalog_sku(), state.stock, price_cents())
+    shop.ledger_cents = state.ledger
+    let request = id.to_u64()
+    let result = checked_checkout(mut shop, request, sku, qty, false, take Reply { req_id: request })
+    if result.status != 200u16 { return result.status.to_u32() }
+    state.stock = shop.item.stock
+    state.reserved = shop.item.reserved
+    state.ledger = shop.ledger_cents
+    201u32
+}
+
+@export("shop_gate")
+pub fn shop_gate(disconnected: u32, expired: u32) -> u32 {
+    if disconnected != 0u32 { return 499u32 }
+    if expired != 0u32 { return 504u32 }
+    200u32
+}
+
+@export("shop_response")
+pub fn shop_response(status: u32, id: u32, sku: u32, qty: u32, stock: u32, reserved: u32, ledger: u64, previous: u64, mut out: [u8]) -> u32 {
+    if status == 201u32 {
+        let order = Checkout { id, sku, qty }
+        let balance = Balance { stock, reserved, ledger }
+        let receipt = Receipt { order, amount: ledger - previous, balance }
+        let text = json_encode_struct(receipt)
+        copy_json(text.as_str(), mut out)
+    } else {
+        let error = Failure { status }
+        let text = json_encode_struct(error)
+        copy_json(text.as_str(), mut out)
+    }
+}
+
+fn copy_json(text: str, mut out: [u8]) -> u32 {
+    let bytes = text.as_bytes()
+    if bytes.len() > out.len() { return 0u32 }
+    for i in 0usize..bytes.len() { out[i] = bytes[i] }
+    bytes.len().to_u32()
+}
+
+test "A B A retries replay the stored price and preserve stock" {
+    let mut book = ReceiptBook.new(catalog_sku(), opening_stock(), price_cents())
+    let a = book.checkout(1u64, 101u32, 3u32, false)
+    let b = book.checkout(2u64, 101u32, 2u32, false)
+    let again = book.checkout(1u64, 101u32, 3u32, false)
+    assert a.status == 200u16 && b.status == 200u16 && again.status == 200u16
+    assert a.amount_cents == 4500u64 && again.amount_cents == a.amount_cents
+    assert book.shop.item.stock == 5u32 && book.shop.item.reserved == 0u32 && book.shop.ledger_cents == 7500u64
+}
+
+
+test "retry_after_timeout" {
+    assert checkout_status(101u32, 3u32, 101u32, 3u32) == 200u32
+}
+
+test "a new receipt is created once and a different SKU cannot reuse it" {
+    let mut balance = Balance { stock: 10u32, reserved: 0u32, ledger: 0u64 }
+    assert shop_apply(1u32, 101u32, 3u32, 0u32, 0u32, mut balance) == 201u32
+    assert balance.stock == 7u32 && balance.ledger == 4500u64
+    assert shop_apply(1u32, 102u32, 3u32, 101u32, 3u32, mut balance) == 409u32
+    assert balance.stock == 7u32 && balance.reserved == 0u32 && balance.ledger == 4500u64
+}
+
+test "durable receipt replay leaves balance unchanged" {
+    let mut balance = Balance { stock: 5u32, reserved: 0u32, ledger: 7500u64 }
+    assert shop_apply(1u32, 101u32, 3u32, 101u32, 3u32, mut balance) == 200u32
+    assert balance.stock == 5u32 && balance.ledger == 7500u64
+    assert shop_apply(1u32, 101u32, 2u32, 101u32, 3u32, mut balance) == 409u32
+}
+
+test "cancel releases request and overflow cannot mutate the ledger" {
+    let mut book = ReceiptBook.new(101u32, 3u32, 18446744073709551615u64)
+    let cancelled = book.checkout(1u64, 101u32, 1u32, true)
+    assert cancelled.cancelled && book.shop.item.stock == 3u32
+    let paid = book.checkout(1u64, 101u32, 1u32, false)
+    assert paid.status == 200u16 && book.shop.item.stock == 2u32
+    let denied = book.checkout(2u64, 101u32, 1u32, false)
+    assert denied.status == 409u16 && book.shop.item.stock == 2u32
+    assert book.shop.item.reserved == 0u32 && book.shop.ledger_cents == 18446744073709551615u64
+}
+
+
+@no_alloc
+fn historical_checkout() -> u64 {
+    let mut shop = Shop {
+        item: Item { sku: 101u32, stock: 10u32, reserved: 0u32, price_cents: 1500u64 },
+        last_req_id: 0u64,
+        ledger_cents: 0u64,
+    }
+    let first = handle_checkout(mut shop, 1u64, 101u32, 3u32, false, take Reply { req_id: 1u64 })
+    let duplicate = handle_checkout(mut shop, 1u64, 101u32, 3u32, false, take Reply { req_id: 1u64 })
+    assert first.status == 200u16 && duplicate.status == 409u16
+    assert shop.last_req_id == 1u64 && shop.item.stock == 7u32
+    shop.ledger_cents
+}
+
+test "v0.5 callers keep the public fields and allocation-free checkout" {
+    assert historical_checkout() == 4500u64
 }

@@ -1,0 +1,20 @@
+// A spool holds newest messages on top. Dispatch transfers them to a
+// consumer in arrival order. The receipt records the lengths in order.
+fn consume(take messages: Vec<String>) -> u32 {
+    let mut receipt = 0u32
+    for msg in messages { receipt = receipt * 10u32 + msg.len().to_u32() }
+    receipt
+}
+
+pub fn own_spool(burst: bool) -> u32 {
+    let mut spool: Vec<String> = Vec.new()
+    spool.push(String.from("one"))
+    if burst {
+        spool.push(String.from("next"))
+        spool.push(String.from("final"))
+    }
+    let mut queue: Vec<String> = Vec.new()
+    while !spool.is_empty() { queue.push(spool.pop().unwrap()) }
+    assert queue[0usize].as_str() == "one"
+    consume(take queue)
+}

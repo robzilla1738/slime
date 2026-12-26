@@ -94,6 +94,7 @@ pub(crate) fn load_project(
     Ok(VirtualProject {
         sources: resolver.sources,
         module: Module {
+            edition,
             inner_docs: parsed_entry.module.inner_docs,
             attrs: parsed_entry.module.attrs,
             items,

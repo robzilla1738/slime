@@ -340,3 +340,913 @@ fn bad() -> Shape { Shape.Cirlce(1.0) }
         e2.helps
     );
 }
+
+#[test]
+fn field_loans_follow_every_possible_source_until_last_use() {
+    use slime_check::{check_module_for_target, PointerWidth};
+
+    let name = "stock.product.name";
+    let other = "stock.other";
+    for (borrow, sources) in [
+        ("stock.product.name.as_str()", vec![name]),
+        ("stock.product.name.as_str().trim()", vec![name]),
+        ("read(stock.product.name)", vec![name]),
+        ("if flag { stock.product.name.as_str() } else { stock.other.as_str() }", vec![name, other]),
+        ("choose(stock.product.name, stock.other, flag)", vec![name, other]),
+    ] {
+        for (target, write) in [
+            (name, r#"stock.product.name = String.from("hot")"#),
+            (other, r#"stock.other = String.from("cold")"#),
+            ("stock.product", r#"stock.product = Product { name: String.from("iced"), qty: 3 }"#),
+            ("stock.product.qty", "stock.product.qty += 1"),
+            ("stock", "stock = replacement"),
+        ] {
+            let overlaps = sources.iter().any(|field| field.starts_with(target));
+            for early in [true, false] {
+                let observe = "let same = loan == \"tea\"";
+                let (first, second) = if early { (write, observe) } else { (observe, write) };
+                let src = format!(r#"// café 🍵
+struct Product {{ name: String, qty: i32 }}
+struct Stock {{ product: Product, other: String }}
+fn read(s: String) -> str from s {{ s.as_str() }}
+fn choose(a: String, b: String, flag: bool) -> str from a, b {{
+    if flag {{ a.as_str() }} else {{ b.as_str() }}
+}}
+fn inspect(mut stock: Stock, take replacement: Stock, flag: bool) -> bool {{
+    let loan = {borrow}
+    {first}
+    {second}
+    same
+}}"#);
+                let hir = lower(&src);
+                for width in [PointerWidth::W32, PointerWidth::W64] {
+                    let checked = check_module_for_target(&hir, width);
+                    let diags = checked.diagnostics.as_slice();
+                    if !early || !overlaps {
+                        assert!(!checked.diagnostics.has_errors(), "{src}: {diags:?}");
+                        continue;
+                    }
+                    let write_at = src.find(write).expect("mutation");
+                    let use_at = src.rfind("loan").expect("use");
+                    for (code, at, len) in [("E0404", write_at, target.len()), ("E0409", use_at, 4)] {
+                        let d = diags.iter().find(|d| d.code.is_some_and(|c| c.as_str() == code))
+                            .unwrap_or_else(|| panic!("missing {code}: {src}: {diags:?}"));
+                        let span = d.primary_span().expect("primary");
+                        assert_eq!(span.start as usize..span.end as usize, at..at + len, "{src}");
+                        let origin = d.labels[1].span;
+                        if code == "E0404" {
+                            let start = src.find(borrow).expect("borrow");
+                            assert!((start..start + borrow.len()).contains(&(origin.start as usize)), "{src}: {d:?}");
+                            assert!(origin.end as usize <= start + borrow.len());
+                        } else {
+                            assert_eq!(origin.start as usize, write_at);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn nested_uses_keep_field_loans_live() {
+    for observe in [
+        r#"assert label == "tea""#,
+        "for i in 0usize..label.len() { let _ = i }",
+        "let cell = cells[label.len()].value",
+        "let present: Option<bool> = .Some(label.len() > 0usize)",
+        r#"assert { let copy = label; copy == "tea" }"#,
+    ] {
+        let src = format!(
+            r#"struct Cell {{ value: i32 }}
+fn inspect(mut name: String, cells: Vec<Cell>) {{
+    let label = name.as_str()
+    name = String.from("coffee")
+    {observe}
+}}"#
+        );
+        let repaired = src.replace("    name = String.from(\"coffee\")\n", "")
+            .replace(observe, &format!("{observe}\n    name = String.from(\"coffee\")"));
+        assert_ok(&repaired);
+        assert_err(&src, "E0404", observe);
+        assert_err(&src, "E0409", observe);
+    }
+}
+
+#[test]
+fn string_conflict_fixes_preserve_the_write_and_view_type() {
+    use slime_diagnostics::{synthesize_suggestions, FixContext};
+
+    for attribute in ["", "@no_alloc"] {
+        for write in ["replace(mut item.name)", "item.name.clear()", "item.name = replacement"] {
+            let src = format!(
+                r#"struct Item {{ name: String }}
+fn replace(mut text: String) {{ text.clear() }}
+{attribute}
+fn inspect(mut item: Item, take replacement: String) -> bool {{
+    // café 🍵
+    let name = item.name.as_str()
+    {write}
+    name == "tea"
+}}"#
+            );
+            let mut errors = check_errors(&src);
+            let mut map = SourceMap::new();
+            map.add_file("views.slime", &src);
+            synthesize_suggestions(&mut errors, &map, &FixContext::default());
+            let conflicts: Vec<_> = errors.iter().filter(|d| d.code.is_some_and(|c| c.as_str() == "E0404")).collect();
+            assert_eq!(conflicts.len(), 1, "{src}: {errors:?}");
+            assert!(conflicts[0].suggestions.is_empty());
+            let invalid = errors.iter().find(|d| d.code.is_some_and(|c| c.as_str() == "E0409")).expect("invalidation");
+            if !attribute.is_empty() {
+                assert!(invalid.suggestions.is_empty(), "{invalid:?}");
+                continue;
+            }
+            let [fix] = invalid.suggestions.as_slice() else { panic!("expected one repair: {invalid:?}") };
+            assert!(!fix.applicability.is_safe());
+            let mut repaired = src;
+            repaired.replace_range(fix.span.start as usize..fix.span.end as usize, &fix.replacement);
+            assert!(repaired.contains(write));
+            assert_ok(&repaired);
+        }
+    }
+}
+
+#[test]
+fn reassigned_strings_follow_the_reaching_definitions() {
+    use slime_check::{check_module_for_target, PointerWidth};
+
+    for (body, protected) in [
+        ("v = b.as_str()", "b"),
+        ("if flag { v = b.as_str() }", "ab"),
+        ("if flag { v = b.as_str() } else { v = c.as_str() }", "bc"),
+        ("if flag { v = b.as_str() } else { b.clear() }", "ab"),
+        ("if flag { v = b.as_str() } else { return true }", "b"),
+        ("if flag { return true } else { v = b.as_str() }", "b"),
+        ("match flag { true => { v = b.as_str() }, false => { v = c.as_str() } }", "bc"),
+        ("if flag { v = b.as_str() }\nv = c.as_str()", "c"),
+        ("if flag { a.clear()\nv = b.as_str() }", "ab"),
+        ("if flag { v = b.as_str() }\nv = \"fixed\"", ""),
+        ("v = b.as_str()\nlet saved = v\nv = c.as_str()\nv = saved", "b"),
+        ("if flag { v = b.as_str() }\nif other { v = c.as_str() }", "abc"),
+        ("for i in 0usize..2usize { if flag { v = b.as_str()\nbreak } }", "ab"),
+    ] {
+        for owner in ['a', 'b', 'c'] {
+            let src = format!(r#"// prêt 🍵
+fn inspect(mut a: String, mut b: String, mut c: String, flag: bool, other: bool) -> bool {{
+    let mut v = a.as_str()
+    {body}
+    {owner}.clear()
+    v == "tea"
+}}"#);
+            let hir = lower(&src);
+            for width in [PointerWidth::W32, PointerWidth::W64] {
+                let result = check_module_for_target(&hir, width);
+                let diagnostics = result.diagnostics.as_slice();
+                if !protected.contains(owner) {
+                    assert!(!result.diagnostics.has_errors(), "{src}: {diagnostics:?}");
+                    continue;
+                }
+                for (code, anchor) in [("E0404", format!("{owner}.clear()")), ("E0409", "v == ".into())] {
+                    let diagnostic = diagnostics.iter().find(|d| d.code.is_some_and(|c| c.as_str() == code))
+                        .unwrap_or_else(|| panic!("missing {code}: {src}: {diagnostics:?}"));
+                    let span = diagnostic.primary_span().expect("primary");
+                    let start = src.rfind(&anchor).expect("source");
+                    assert_eq!(span.start as usize..span.end as usize, start..start+1, "{src}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn reassignment_cannot_extend_a_lifetime_or_hide_a_stale_read() {
+    for body in [
+        "if flag { let local = String.from(\"tea\")\nv = local.as_str() }",
+        "v = { let local = String.from(\"tea\")\nlocal.as_str() }",
+        "let saved = v\nv = b.as_str()\na.clear()\nlet _ = saved.len()",
+        "a.clear()\nv = v.trim()",
+        "v = b.as_str()\na.clear()\nv = a.as_str()\na.clear()",
+        "for i in 0usize..2usize { if flag { a.clear()\nbreak } }",
+    ] {
+        let src = format!("fn f(mut a: String, b: String, flag: bool) -> bool {{\nlet mut v = a.as_str()\n{body}\nv == \"tea\"\n}}");
+        assert_err(&src, "E0409", body);
+    }
+    for owner in ["b", "local"] {
+        let src = format!(r#"fn f(a: String, b: String, flag: bool) -> str from a {{
+    let local = String.from("coffee")
+    let mut v = a.as_str()
+    if flag {{ v = {owner}.as_str() }}
+    v
+}}"#);
+        assert_err(&src, "E0409", owner);
+    }
+    assert_ok(r#"fn f(a: String, b: String, flag: bool) -> bool {
+    let mut v = a.as_str()
+    if flag {
+        let local = String.from("tea")
+        v = local.as_str()
+        assert v == "tea"
+    }
+    v = b.as_str()
+    v == "coffee"
+}"#);
+}
+
+#[test]
+fn shared_slice_reassignment_tracks_reaching_buffers() {
+    use slime_check::{check_module_for_target, PointerWidth};
+
+    for (ty, slice, write) in [
+        ("[i32; 3]", "[0..2]", "[0] = 9"),
+        ("Vec<i32>", ".as_slice()", ".clear()"),
+    ] {
+        for (body, protected) in [
+            ("v = b@", "b"),
+            ("if flag { v = b@ }", "ab"),
+            ("if flag { v = b@ } else { v = c@ }", "bc"),
+            (
+                "match flag { true => { v = b@ }, false => { v = c@ } }",
+                "bc",
+            ),
+            ("if flag { v = b@ } else { return 3 }", "b"),
+            ("if flag { v = b@ }\nv = c@", "c"),
+            ("let saved = v\nv = b@\nv = saved", "a"),
+            ("v = b@\nv = v[0..1]", "b"),
+            (
+                "for i in 0usize..2usize { if flag { v = b@\nbreak } }",
+                "ab",
+            ),
+        ] {
+            let body = body.replace('@', slice);
+            for owner in ['a', 'b', 'c'] {
+                let src = format!(
+                    "fn read(mut a: {ty}, mut b: {ty}, mut c: {ty}, flag: bool) -> i32 {{
+                    let mut v = a{slice}
+                    {body}
+                    {owner}{write}
+                    v[0]
+                }}"
+                );
+                let hir = lower(&src);
+                for width in [PointerWidth::W32, PointerWidth::W64] {
+                    let result = check_module_for_target(&hir, width);
+                    let diagnostics = result.diagnostics.as_slice();
+                    if protected.contains(owner) {
+                        let stale = diagnostics
+                            .iter()
+                            .find(|d| d.code.is_some_and(|c| c.as_str() == "E0409"))
+                            .unwrap_or_else(|| {
+                                panic!("missing stale read: {src}: {diagnostics:?}")
+                            });
+                        assert_eq!(
+                            stale.primary_span().expect("expired view location").start as usize,
+                            src.rfind("v[0]").expect("final read")
+                        );
+                    } else {
+                        assert!(!result.diagnostics.has_errors(), "{src}: {diagnostics:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn replacing_a_shared_slice_does_not_grant_write_access() {
+    for body in ["v[0] = 1", "v.fill(1)", "v.swap(0, 1)"] {
+        assert_err(
+            &format!(
+                "fn f(a: Vec<i32>, b: Vec<i32>) {{
+            let mut v = a.as_slice()
+            v = b.as_slice()
+            {body}
+        }}"
+            ),
+            "E0405",
+            body,
+        );
+    }
+    assert_err(
+        "fn f(a: Vec<i32>, b: Vec<i32>) { let v = a.as_slice()\nv = b.as_slice() }",
+        "E0405",
+        "immutable",
+    );
+    for body in [
+        "let saved = v\nv = b.as_slice()\na.clear()\nsaved[0]",
+        "a.clear()\nv = v[0..1]\nv[0]",
+        "if flag { let inner = [1, 2]\nv = inner[0..1] }\nv[0]",
+    ] {
+        assert_err(
+            &format!(
+                "fn f(mut a: Vec<i32>, b: Vec<i32>, flag: bool) -> i32 {{
+            let mut v = a.as_slice()
+            {body}
+        }}"
+            ),
+            "E0409",
+            body,
+        );
+    }
+}
+
+#[test]
+fn full_slice_borrows_obey_exclusivity_and_arity() {
+    for (body, code) in [
+        ("let v = a.as_slice()\nlet w = v.as_mut_slice()", "E0405"),
+        (
+            "let mut v = a.as_slice()\nlet w = v.as_mut_slice()",
+            "E0405",
+        ),
+        ("let b = [1, 2]\nlet w = b.as_mut_slice()", "E0405"),
+        ("let w = a.as_mut_slice(1)", "E0304"),
+        ("let w = a.as_slice(1)", "E0304"),
+        (
+            "let mut w = a.as_mut_slice()\nlet x = a[0]\nw[0] = x",
+            "E0404",
+        ),
+        (
+            "let mut w = a.as_mut_slice()\nlet s = a.as_slice()\nw[0] = s[0]",
+            "E0404",
+        ),
+        (
+            "let mut w = a.as_mut_slice()\nlet s = w.as_slice()\nw[0] = 2\nlet x = s[0]",
+            "E0404",
+        ),
+        (
+            "let mut w = a.as_mut_slice()\nlet mut s = w.as_mut_slice()\nw[0] = 2\ns[0] = 3",
+            "E0404",
+        ),
+    ] {
+        assert_err(&format!("fn f(mut a: [i32; 2]) {{ {body} }}"), code, body);
+    }
+    assert_ok(
+        "fn f(mut a: [i32; 2]) -> i32 {
+        let mut w = a.as_mut_slice()
+        w[0] = 42
+        a[0]
+    }",
+    );
+}
+
+#[test]
+fn reassigned_slice_storage_cannot_escape() {
+    assert_ok(
+        "fn choose(a: [i32], b: [i32]) -> [i32] from b {
+        let mut v = a[0..1]
+        v = b[0..1]
+        v
+    }",
+    );
+    for body in [
+        "v = [7, 8]",
+        "if flag { v = [7, 8] }",
+        "v = if flag { [7, 8] } else { a }",
+        "let b = [7, 8]\nv = b.as_slice()",
+        "let b = [7, 8]\nv = b",
+    ] {
+        assert_err(
+            &format!(
+                "fn f(a: [i32], flag: bool) -> [i32] from a {{
+            let mut v = a[0..1]
+            {body}
+            v
+        }}"
+            ),
+            "E0409",
+            body,
+        );
+    }
+    assert_err(
+        "fn f(mut a: Vec<i32>) -> i32 {
+        let mut v: [i32] = [7, 8]
+        v = a.as_slice()
+        a.clear()
+        v[0]
+    }",
+        "E0409",
+        "first owner was a temporary",
+    );
+}
+
+#[test]
+fn task_captures_follow_reaching_owners_until_the_matching_join() {
+    use slime_check::{check_module_for_target_with_edition, Edition, PointerWidth};
+
+    for (setup, protected) in [
+        ("", "a"),
+        ("v = b.as_slice()", "b"),
+        ("if flag { v = b.as_slice() }", "ab"),
+        (
+            "if flag { v = b.as_slice() } else { v = c.as_slice() }",
+            "bc",
+        ),
+        ("let saved = v\nv = b.as_slice()\nv = saved", "a"),
+        ("v = b[0..1]\nv = v[0..1]", "b"),
+    ] {
+        for owner in ['a', 'b', 'c'] {
+            for binding in ["", "let _ = ", "let unit = "] {
+                let src = format!("// café 🍵\r\nfn work(mut a: [i32; 2], mut b: [i32; 2], mut c: [i32; 2], flag: bool) {{
+                    let mut v = a.as_slice()
+                    {setup}
+                    tasks {{
+                        {binding}spawn {{ let x = v[0] + v[1] }}
+                        {owner}[0] = 8
+                    }}
+                    a[0] = 1
+                    b[0] = 2
+                    c[0] = 3
+                }}");
+                let hir = lower(&src);
+                for width in [PointerWidth::W32, PointerWidth::W64] {
+                    let result = check_module_for_target_with_edition(&hir, width, Edition::V05);
+                    let diags = result.diagnostics.as_slice();
+                    if !protected.contains(owner) {
+                        assert!(!result.diagnostics.has_errors(), "{src}: {diags:?}");
+                        continue;
+                    }
+                    let conflicts: Vec<_> = diags
+                        .iter()
+                        .filter(|d| d.code.is_some_and(|c| c.as_str() == "E0421"))
+                        .collect();
+                    assert_eq!(conflicts.len(), 1, "{src}: {diags:?}");
+                    let diag = conflicts[0];
+                    let write = src.find(&format!("{owner}[0] = 8")).expect("write");
+                    assert_eq!(
+                        diag.primary_span().expect("write span").start as usize,
+                        write
+                    );
+                    let read = src.find("v[0] +").expect("capture");
+                    assert!(diag
+                        .labels
+                        .iter()
+                        .any(|label| label.span.start as usize == read));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn task_failure_preserves_shared_loans_until_join() {
+    let program = |body: &str| format!(
+        "struct Pair {{ live: String, other: String }}
+        enum Message {{ Text(String) }}
+        fn consume(take value: String) {{}}
+        @on_cancel
+        fn f(fail: bool) {{
+            let mut p = Pair {{ live: String.from(\"a\"), other: String.from(\"b\") }}
+            let label = p.live.as_str()
+            tasks {{
+                spawn {{ if fail {{ return 1i32 }} }}
+                {body}
+            }}
+        }}"
+    );
+    for body in [
+        "spawn { consume(take p.live) }",
+        "spawn { let lost = p.live }",
+        "spawn { let lost: Message = .Text(p.live) }",
+        "spawn { let lost = (p.live, 1i32) }",
+        "spawn { let lost = [p.live] }",
+        "spawn { let lost = if fail { p.live } else { String.from(\"\") } }",
+        "spawn { let n = label.len() }\nconsume(take p.live)",
+        "spawn { let n = label.len() }\nlet lost = Some(p.live)",
+        "spawn { let n = label.len() }\np.other = p.live",
+    ] {
+        let src = program(body);
+        let errors = check_errors(&src);
+        let conflict = errors.iter().find(|d| d.code.is_some_and(|c| c.as_str() == "E0421"))
+            .unwrap_or_else(|| panic!("missing task conflict for {body}: {errors:?}"));
+        let span = conflict.primary_span().expect("move span");
+        assert_eq!(&src[span.start as usize..span.end as usize], "p.live");
+        let capture = src.find("label.len()").unwrap_or(span.start as usize);
+        assert!(conflict.labels.iter().any(|l| {
+            l.span.start as usize == capture && l.span != span
+        }), "{conflict:?}");
+    }
+    assert_ok(&program("spawn { let n = label.len() }\nconsume(take p.other)"));
+    assert_ok(&program("spawn { let n = p.live.len() }"));
+    assert_ok(&program("spawn { let text = p.live.as_str()\nlet n = text.len() }"));
+    assert_ok("fn consume(take value: String) {}
+        fn f(fail: bool) {
+            let owner = String.from(\"ok\")
+            let label = owner.as_str()
+            tasks {
+                spawn { let n = label.len() }
+                spawn { if fail { return 1i32 } }
+            }
+            consume(take owner)
+        }");
+}
+
+#[test]
+fn task_conflicts_include_mutating_methods_aliases_and_outer_scopes() {
+    for body in [
+        "spawn { data.fill(2) }",
+        "spawn { data.swap(0, 1) }",
+        "spawn { let mut child = data.as_mut_slice()\nchild[0] = 1 }",
+        "spawn { let n = v[0] }\nif flag { data.fill(3) }",
+        "spawn { let n = v[0] }\ntasks { spawn { let k = 1 } }\ndata[0] = 8",
+        "spawn { let n = v[0] }\nv = other.as_slice()",
+        "let alias = v\nspawn { let n = alias[0] }\ndata[0] = 1",
+        "spawn { let n = v[0] }\nreset(mut data)",
+    ] {
+        let src = format!(
+            "fn reset(mut a: [i32; 2]) {{ a[0] = 0 }}
+        fn f(flag: bool) {{
+            let mut data = [1i32, 2i32]
+            let other = [3i32, 4i32]
+            let mut v = data.as_slice()
+            tasks {{ {body} }}
+        }}"
+        );
+        assert_err(&src, "E0421", body);
+    }
+    assert_err(
+        "fn f(mut data: [i32; 2]) {
+        let mut writer = data.as_mut_slice()
+        let view = writer.as_slice()
+        tasks { spawn { let n = view[1] }\nwriter[0] = 42 }
+    }",
+        "E0421",
+        "write through exclusive alias",
+    );
+    assert_err(
+        "fn f(mut data: [i32; 2]) {
+        let view = data.as_slice()
+        tasks { spawn { let n = view[1] }\nlet mut writer = data.as_mut_slice() }
+    }",
+        "E0421",
+        "new exclusive access",
+    );
+    assert_err(
+        "fn f(mut s: String) {
+        let label = Some(s.as_str())
+        tasks { spawn { let present = label.is_some() }\ns.clear() }
+    }",
+        "E0421",
+        "option of a borrowed string",
+    );
+    assert_err(
+        "fn f(mut s: String) {
+        let label = s.as_str()
+        tasks { spawn { let n = label.len() }\ns.clear() }
+    }",
+        "E0421",
+        "string owner",
+    );
+    assert_ok(
+        "fn f(mut a: [i32; 2]) {
+        tasks {
+            a.fill(1)
+            let view = a.as_slice()
+            tasks { spawn { let n = view[0] } }
+            a.fill(2)
+            spawn { let mut own = [1, 2]\nown.fill(4) }
+        }
+    }",
+    );
+}
+
+#[test]
+fn transferring_a_nested_view_is_distinct_from_a_scoped_read() {
+    for ty in [
+        "Option<str>",
+        "Result<i32, [i32]>",
+        "(i32, str)",
+        "[str; 3]",
+        "Envelope",
+        "Choice",
+        "Record",
+        "Wrap<str>",
+        "Option<Wrap<[i32]>>",
+        "Chan<Option<str>>",
+        "Lock<Option<str>>",
+    ] {
+        let src = format!(
+            "struct Envelope {{ body: str }}
+            enum Choice {{ Empty, Body(str) }}
+            enum Record {{ Empty, Body {{ data: [i32] }} }}
+            struct Wrap<T> {{ value: T }}
+            fn f() {{ let ch: Chan<{ty}> = Chan.bounded(1usize) }}"
+        );
+        assert_err(&src, "E0425", ty);
+    }
+    for src in [
+        "fn f(ch: Chan<Option<str>>, s: str) { let _ = ch.send(Some(s)) }",
+        "fn f(ch: Chan<Option<str>>) { let _ = ch.recv() }",
+        "fn f(s: str) { let l = Lock.new(Some(s)) }",
+        "fn f(l: Lock<Option<str>>) { let _ = l.with(|mut data| 0i64) }",
+    ] {
+        assert_err(src, "E0425", "nested payload");
+    }
+    assert_ok(
+        "fn f(label: str, a: [i32]) {
+        let ch: Chan<Option<i32>> = Chan.bounded(1usize)
+        let arg = Some(label)
+        tasks { spawn { let present = arg.is_some()\nlet _ = ch.send(Some(a[0])) } }
+    }",
+    );
+}
+
+#[test]
+fn a_worker_cannot_borrow_its_parents_return_contract() {
+    for result in ["label", "label.trim()", "Some(label)", "data[0..1]"] {
+        let src = format!(
+            "fn forward(label: str, data: [i32]) -> str from label {{
+            tasks {{ spawn {{ return {result} }} }}
+            label
+        }}"
+        );
+        let errors = check_errors(&src);
+        let escape = errors
+            .iter()
+            .find(|d| d.code.is_some_and(|c| c.as_str() == "E0409"))
+            .unwrap_or_else(|| panic!("missing task escape: {src}: {errors:?}"));
+        assert!(escape.message.contains("spawned task"), "{errors:?}");
+        assert!(
+            escape.suggestions.is_empty(),
+            "copying a view cannot return data through a task status"
+        );
+    }
+    assert_ok(
+        "fn forward(label: str) -> str from label {
+        tasks { spawn { if label == \"done\" { return } } }
+        label
+    }",
+    );
+}
+
+#[test]
+fn projected_reassignment_follows_live_fields_and_reaching_branches() {
+    use slime_check::{check_module_for_target, PointerWidth};
+
+    for (body, first, second) in [
+        ("p.first = c.as_str()", "c", "b"),
+        ("p.first = \"fixed\"", "", "b"),
+        ("p.first = p.second", "b", "b"),
+        ("p.first = p.second.trim()", "b", "b"),
+        ("for i in 0usize..2usize { p.first = p.second\np.second = c.as_str() }", "abc", "bc"),
+        ("p.first = c.as_str()\np.second = p.first", "c", "c"),
+        ("p = Pair { first: c.as_str(), second: a.as_str() }", "c", "a"),
+        ("if flag { p.first = c.as_str() }", "ac", "b"),
+        ("if flag { p.first = c.as_str() } else { p.first = b.as_str() }", "bc", "b"),
+        ("if flag { p.first = c.as_str() } else { return true }", "c", "b"),
+        ("if flag { p.first = c.as_str() } else { p.second = a.as_str() }", "ac", "ab"),
+        ("match flag { true => { p.first = c.as_str() }, false => { p.first = b.as_str() } }", "bc", "b"),
+        ("for i in 0usize..2usize { if flag { p.first = c.as_str()\nbreak } }", "ac", "b"),
+        ("if flag { for i in 0usize..2usize { p.first = c.as_str() } } else { p.first = b.as_str() }", "abc", "b"),
+        ("for i in 0usize..2usize { let t = p.second\np.first = t\np.second = c.as_str() }", "abc", "bc"),
+        ("let saved = p.first\np.first = c.as_str()\np.second = saved", "c", "a"),
+    ] {
+        for (read, protected) in [("p.first", first), ("p.second", second)] {
+            for owner in ['a', 'b', 'c'] {
+                let src = format!(r#"// café 🍵
+view struct Pair {{ first: str, second: str }}
+fn inspect(mut a: String, mut b: String, mut c: String, flag: bool) -> bool {{
+    let mut p = Pair {{ first: a.as_str(), second: b.as_str() }}
+    {body}
+    {owner}.clear()
+    {read} == "tea"
+}}"#);
+                let hir = lower(&src);
+                for width in [PointerWidth::W32, PointerWidth::W64] {
+                    let result = check_module_for_target(&hir, width);
+                    let diagnostics = result.diagnostics.as_slice();
+                    if !protected.contains(owner) {
+                        assert!(!result.diagnostics.has_errors(), "{src}: {diagnostics:?}");
+                        continue;
+                    }
+                    for (code, anchor) in [("E0404", format!("{owner}.clear()")), ("E0409", read.to_owned())] {
+                        let diagnostic = diagnostics.iter().find(|d| d.code.is_some_and(|c| c.as_str() == code))
+                            .unwrap_or_else(|| panic!("missing {code}: {src}: {diagnostics:?}"));
+                        let span = diagnostic.primary_span().expect("primary");
+                        assert_eq!(span.start as usize, src.rfind(&anchor).expect("anchor"), "{src}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn projected_reassignment_retires_only_overwritten_slots() {
+    let check = |body: &str, tail: &str| format!(r#"
+view struct Pair {{ first: str, second: str }}
+view struct Packet {{ labels: Pair, count: i32 }}
+fn inspect(mut a: String, mut b: String, mut c: String, flag: bool) -> bool {{
+    let mut p = Packet {{ labels: Pair {{ first: a.as_str(), second: b.as_str() }}, count: 2 }}
+    {body}
+    {tail} == "tea"
+}}"#);
+    for (body, tail) in [
+        ("if flag { for i in 0usize..2usize { p.labels.first = c.as_str() } } else { c.clear() }", "p.labels.first"),
+        ("a.clear()\np.labels.first = c.as_str()", "p.labels.first"),
+        ("a.clear()\np.labels.first = c.as_str()", "p.labels.second"),
+        ("a.clear()\nb.clear()\np.labels = Pair { first: c.as_str(), second: \"ok\" }", "p.labels.first"),
+        ("p.labels.first = c.as_str()\nlet saved = p.labels.first\nb.clear()", "saved"),
+        ("let saved = p.labels.first.trim()\np.labels.first = c.as_str()\nb.clear()", "saved"),
+        ("let mut saved = p.labels.first\np.labels.first = \"ok\"\nsaved = p.labels.first\na.clear()", "saved"),
+        ("p.labels.first = c.as_str()\nlet saved = p.labels.first\np.labels.first = a.as_str()", "saved"),
+        ("p.labels.first = c.as_str()\nb.clear()\np.count = 3", "p.labels.first"),
+    ] {
+        assert_ok(&check(body, tail));
+    }
+    for (body, tail) in [
+        ("b.clear()\np.labels.first = c.as_str()", "p.labels.second"),
+        ("a.clear()\np.labels.first = p.labels.first.trim()", "p.labels.first"),
+        ("p.labels.first = c.as_str()\nlet saved = p.labels.first\np.labels.first = a.as_str()\nc.clear()", "saved"),
+        ("if flag { let temp = String.from(\"tea\")\np.labels.first = temp.as_str() }", "p.labels.first"),
+        ("p.labels.first = c.as_str()\nc.clear()\nlet q = p", "q.labels.second"),
+    ] {
+        assert_err(&check(body, tail), "E0409", body);
+    }
+}
+
+#[test]
+fn projected_return_contract_uses_the_selected_field() {
+    for (field, allowed) in [("first", true), ("second", false)] {
+        let src = format!(r#"
+view struct Pair {{ first: str, second: str }}
+fn get(a: String, b: String) -> str from a {{
+    let mut p = Pair {{ first: b.as_str(), second: b.as_str() }}
+    p.first = a.as_str()
+    p.{field}
+}}"#);
+        if allowed {
+            assert_ok(&src);
+        } else {
+            assert_err(&src, "E0409", field);
+        }
+    }
+}
+
+#[test]
+fn projected_slice_reassignment_preserves_shared_access_and_lifetimes() {
+    let check = |body: &str| format!(r#"
+view struct Packet {{ xs: [i32], ys: [i32] }}
+fn inspect(mut a: [i32; 4], mut b: [i32; 4], mut c: [i32; 4], flag: bool) -> i32 {{
+    let mut p = Packet {{ xs: a.as_slice(), ys: b.as_slice() }}
+    {body}
+    p.xs[1]
+}}"#);
+    for body in [
+        "p.xs = c.as_slice()\na[1] = 3",
+        "p.xs = c.as_slice()\nb[1] = 3",
+        "p.xs = p.ys\na[1] = 3",
+    ] {
+        assert_ok(&check(body));
+    }
+    for body in [
+        "p.xs = c.as_slice()\nc[1] = 3",
+        "p.xs = p.ys\nb[1] = 3",
+        "if flag { p.xs = c.as_slice() }\na[1] = 3",
+        "if flag { p.xs = c.as_slice() }\nc[1] = 3",
+        "if flag { let tmp = [1, 2, 3, 4]\np.xs = tmp.as_slice() }",
+    ] {
+        assert_err(&check(body), "E0409", body);
+    }
+    for write in ["p.xs[1] = 3", "overwrite(mut p.xs)", "overwrite(mut p.xs[0..2])"] {
+        let src = format!("fn overwrite(mut x: [i32]) {{ x[0] = 3 }}\n{}", check(&format!("p.xs = c.as_slice()\n{write}")));
+        assert_err(&src, "E0405", write);
+    }
+}
+
+#[test]
+fn matched_string_views_follow_the_backing_owner_after_the_arm() {
+    let split = "fn split(s: str, sep: u8) -> Option<(str, str)> {
+        if s.len() == 0usize { return None }
+        Some((s[0usize..1usize], s[1usize..s.len()]))
+    }";
+    for selection in [
+        "if let Some((head, tail)) = split(rest, 44u8) { entry = head }",
+        "match split(rest, 44u8) { Some((head, tail)) => { entry = tail }, None => {} }",
+    ] {
+        let src = format!("{split}
+fn inspect(mut text: String, mut other: String) -> bool {{
+    let mut rest = text.as_str()
+    while rest.len() != 0usize {{
+        let mut entry = rest
+        {selection}
+        other.clear()
+        if entry.len() > 0usize {{ return true }}
+        rest = \"\"
+    }}
+    false
+}}");
+        assert_ok(&src);
+        let rebound = format!(r#"{split}
+fn inspect(mut text: String, mut other: String) -> bool {{
+    let rest = text.as_str()
+    let mut entry = ""
+    {selection}
+    other.clear()
+    entry.len() > 0usize
+}}"#);
+        assert_ok(&rebound);
+        assert_err(&rebound.replace("other.clear()", "text.clear()"), "E0409", selection);
+    }
+}
+
+#[test]
+fn matched_string_views_do_not_extend_local_or_owned_payload_lifetimes() {
+    for body in [
+        "let inner = String.from(\"tea\")\nif let Some((head, _)) = Some((inner.as_str(), src)) { entry = head }",
+        "if let Some((_, owned)) = Some((src, String.from(\"tea\"))) { entry = owned.as_str() }",
+    ] {
+        let src = format!("fn inspect(src: str) -> bool {{
+            let mut entry = src
+            if src.len() > 0usize {{ {body} }}
+            entry.len() == 3usize
+        }}");
+        assert_err(&src, "E0409", body);
+    }
+}
+
+#[test]
+fn indexed_field_writes_keep_possible_owners_and_disjoint_siblings() {
+    for (write, read, protected) in [
+        ("rows[i].first = c.as_str()", "rows[0].first", "ac"),
+        ("rows[i].first = c.as_str()", "rows[1].first", "bc"),
+        ("rows[i].first = c.as_str()", "rows[i].first", "abc"),
+        ("rows[i].first = c.as_str()", "rows[0].second", "b"),
+        ("rows[0].first = c.as_str()", "rows[0].first", "c"),
+        ("rows[0].first = c.as_str()", "rows[1].first", "b"),
+        ("rows[0].first = c.as_str()", "rows[i].first", "bc"),
+        ("rows[0].first = rows[i].second.trim()", "rows[0].first", "ab"),
+        ("if flag { rows[i].first = c.as_str() }", "rows[0].first", "ac"),
+        ("let saved = rows[i].first\nrows[0].first = c.as_str()", "saved", "ab"),
+        ("rows[i].first = c.as_str()\nrows[0].first = b.as_str()", "rows[0].first", "b"),
+        ("for j in 0usize..2usize { rows[0].first = rows[i].second\nrows[1].second = c.as_str() }", "rows[0].first", "abc"),
+    ] {
+        for owner in ['a', 'b', 'c'] {
+            let src = format!(r#"
+view struct Pair {{ first: str, second: str }}
+fn inspect(mut a: String, mut b: String, mut c: String, i: usize, flag: bool) -> bool {{
+    let mut rows = [Pair {{ first: a.as_str(), second: b.as_str() }},
+                    Pair {{ first: b.as_str(), second: a.as_str() }}]
+    {write}
+    {owner}.clear()
+    {read} == "tea"
+}}"#);
+            if protected.contains(owner) {
+                assert_err(&src, "E0404", write);
+                assert_err(&src, "E0409", write);
+            } else {
+                assert_ok(&src);
+            }
+        }
+    }
+}
+
+#[test]
+fn indexed_return_contract_includes_dynamic_stores() {
+    let source = |write: &str, read: &str| format!(r#"
+fn inspect(a: String, i: usize) -> str from a {{
+    let c = String.new()
+    let mut rows = [a.as_str(), a.as_str()]
+    {write}
+    {read}
+}}"#);
+    assert_err(&source("rows[i] = c.as_str()", "rows[0]"), "E0409", "possible local escape");
+    assert_err(&source("rows[0] = c.as_str()", "rows[i]"), "E0409", "unknown source");
+    assert_ok(&source("rows[0] = c.as_str()", "rows[1]"));
+}
+
+#[test]
+fn indexed_loans_start_at_the_store_and_cover_subscript_reads() {
+    let source = |body: &str| format!(r#"
+fn idx(text: str) -> usize {{ text.len() }}
+fn inspect(mut a: String, mut b: String, i: usize) -> bool {{
+    let mut rows = [a.as_str(), "tea"]
+    {body}
+    rows[1] == "tea"
+}}"#);
+    assert_ok(&source("b.clear()\nrows[i] = b.as_str()"));
+    assert_ok(&source("a.clear()\nrows[i] = b.as_str()"));
+    for access in ["rows[idx(rows[0])] = b.as_str()", "let s = rows[idx(rows[0])]"] {
+        let src = source(&format!("a.clear()\n{access}"));
+        assert_err(&src, "E0404", access);
+        assert_err(&src, "E0409", access);
+    }
+}
+
+#[test]
+fn indexed_array_fields_and_branch_initializers_keep_weak_updates() {
+    let source = |init: &str, body: &str| format!(r#"
+view struct Packet {{ names: [str; 2], label: str }}
+fn inspect(mut a: String, mut b: String, mut c: String, i: usize) -> bool {{
+    let mut p = Packet {{ names: {init}, label: b.as_str() }}
+    p.names[i] = c.as_str()
+    {body}
+    p.names[0] == "tea"
+}}"#);
+    for init in ["[a.as_str(), a.as_str()]", "if i == 0usize { [a.as_str(), a.as_str()] } else { [a.as_str(), a.as_str()] }"] {
+        assert_ok(&source(init, "b.clear()"));
+        for body in ["a.clear()", "c.clear()"] {
+            assert_err(&source(init, body), "E0404", body);
+            assert_err(&source(init, body), "E0409", body);
+        }
+    }
+}

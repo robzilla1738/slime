@@ -11,8 +11,8 @@ use slime_mir::{
 
 use crate::caps::{CapabilityProvider, NullCapabilities};
 use crate::ffi::ExternCRegistry;
-use crate::trace::{BranchEdgeEvent, WriteEvent, WriteTraceHook};
-use crate::value::{ColumnsInstance, HandleValue, RefStep, RefTarget, TableInstance, Value};
+use crate::trace::{resolved_path, BranchEdgeEvent, WriteEvent, WriteTarget, WriteTraceHook};
+use crate::value::{CollectionId, ColumnData, ColumnsInstance, HandleValue, RefStep, RefTarget, TableInstance, Value};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VmError {
@@ -69,6 +69,7 @@ pub struct VmTrapDetail {
 
 struct Frame {
     func_id: FuncId,
+    invocation: u64,
     call_span: Span,
     locals: Vec<Option<Value>>,
     block: BlockId,
@@ -96,6 +97,142 @@ fn arg_u64(args: &[Value], idx: usize, op: &str) -> Result<u64, VmError> {
     }
 }
 
+// Bound replay memory even for a long-running program. Incomplete history
+// always fails verification. Ordinary execution has no trace allocation.
+pub const MAX_COLLECTIONS: usize = 65_536;
+
+#[derive(Default)]
+struct CollectionTrace {
+    created: u32,
+    released: Vec<CollectionId>,
+    incomplete: bool,
+}
+
+impl CollectionTrace {
+    fn create(&mut self, kind: fn(u32) -> CollectionId) -> Option<CollectionId> {
+        if self.created as usize == MAX_COLLECTIONS {
+            self.incomplete = true;
+            return None;
+        }
+        self.created += 1;
+        Some(kind(self.created))
+    }
+
+    fn record(&mut self, releases: &Releases) {
+        if releases.ids.len() as u64 != releases.collections
+            || self.released.len() + releases.ids.len() > MAX_COLLECTIONS
+        {
+            self.incomplete = true;
+        } else {
+            self.released.extend_from_slice(&releases.ids);
+        }
+    }
+}
+
+// A table borrow precludes mutating VM counters during compaction. Walk
+// live owners before their slots are overwritten and defer only the counters
+// and ownership IDs. Never allocate a second vector of rejected rows.
+#[derive(Default)]
+struct Releases {
+    collections: u64,
+    ids: Vec<CollectionId>,
+    heap_ids: Vec<u64>,
+}
+
+impl Releases {
+    fn discarded(columns: &[ColumnData], keep: &[bool]) -> Self {
+        let mut releases = Self::default();
+        releases.visit_columns(columns, keep);
+        releases
+    }
+
+    fn visit_columns(&mut self, columns: &[ColumnData], keep: &[bool]) {
+        // Physical columns are separate, but ownership follows logical rows.
+        // Skip primitive-only tables without scanning any rows.
+        let mut fields = columns.iter().filter_map(|column| match column {
+            ColumnData::Generic(values) => Some(values),
+            _ => None,
+        });
+        let Some(first) = fields.next() else { return };
+        for (index, value) in first.iter().enumerate() {
+            if keep.get(index).copied().unwrap_or(false) {
+                continue;
+            }
+            self.visit(value);
+            for field in fields.clone() {
+                self.visit(&field[index]);
+            }
+        }
+    }
+
+    fn visit(&mut self, value: &Value) {
+        match value {
+            Value::Table(TableInstance { columns, collection_id, .. })
+            | Value::Columns(ColumnsInstance { columns, collection_id, .. }) => {
+                self.visit_columns(columns, &[]);
+                self.collections += 1;
+                if let Some(id) = collection_id {
+                    if self.ids.len() < MAX_COLLECTIONS {
+                        self.ids.push(*id);
+                    }
+                }
+            }
+            Value::Ref(RefTarget::Heap { alloc_id, .. }) => self.heap_ids.push(*alloc_id),
+            Value::Struct { fields, .. }
+            | Value::Enum { payload: fields, .. }
+            | Value::Tuple(fields)
+            | Value::Array(fields) => {
+                for field in fields {
+                    self.visit(field);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+type LiteralPool<'m> = Option<Arc<HashMap<&'m [u8], Arc<[u8]>>>>;
+
+/// Read-only data compiled once for a group of isolated VM invocations.
+/// The borrowed module pins the exact revision used for the literal pool.
+pub struct VmImage<'m> {
+    module: &'m Module,
+    literals: LiteralPool<'m>,
+    step: Option<FuncId>,
+}
+
+impl<'m> VmImage<'m> {
+    pub fn new(module: &'m Module) -> Self {
+        let mut pool = HashMap::new();
+        let mut step = None;
+        for function in &module.functions {
+            if step.is_none() && function.is_step {
+                step = Some(function.id);
+            }
+            for stmt in function.blocks.iter().flat_map(|b| &b.stmts) {
+                if let Statement::Assign { rvalue: Rvalue::StaticBytes(bytes), .. } = stmt {
+                    pool.entry(bytes.as_slice()).or_insert_with(|| Arc::from(bytes.as_slice()));
+                }
+            }
+        }
+        let literals = (!pool.is_empty()).then(|| Arc::new(pool));
+        Self { module, literals, step }
+    }
+
+    pub fn module(&self) -> &'m Module {
+        self.module
+    }
+
+    pub fn default_step(&self) -> Option<FuncId> {
+        self.step
+    }
+
+    /// No globals, handles, counters, capabilities or output cross this boundary.
+    pub fn instantiate(&self) -> Vm<'m> {
+        Vm::from_image(self, VmConfig::default())
+    }
+}
+
 /// Deterministic MIR Reference Oracle interpreter.
 pub struct Vm<'m> {
     pub module: &'m Module,
@@ -106,8 +243,9 @@ pub struct Vm<'m> {
     pub alloc_count: u64,
     pub free_count: u64,
     pub drop_count: u64,
+    collection_trace: Option<Box<CollectionTrace>>,
     frames: Vec<Frame>,
-    literals: HashMap<&'m [u8], std::sync::Arc<[u8]>>,
+    literals: LiteralPool<'m>,
     temp_cells: HashMap<u64, Value>,
     next_temp_id: u64,
     heap_cells: HashMap<u64, Value>,
@@ -123,6 +261,9 @@ pub struct Vm<'m> {
     atomic_bools: HashMap<u64, Arc<AtomicBool>>,
     chans: HashMap<u64, VmChan>,
     locks: HashMap<u64, VmLock>,
+    task_schedule: Option<crate::TaskSchedule>,
+    task_id: u32,
+    last_task_id: u32,
     task_scopes: HashMap<u64, Vec<(FuncId, Option<FuncId>, u64)>>,
     next_sync_id: u64,
     edge_trace: Option<Vec<BranchEdgeEvent>>,
@@ -136,15 +277,14 @@ impl<'m> Vm<'m> {
     }
 
     pub fn with_config(module: &'m Module, config: VmConfig) -> Self {
+        Self::from_image(&VmImage::new(module), config)
+    }
+
+    fn from_image(image: &VmImage<'m>, config: VmConfig) -> Self {
+        let module = image.module;
         let globals = module.globals.iter().map(|g| const_to_value(&g.init)).collect();
-        let mut literals = HashMap::new();
-        for stmt in module.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.stmts) {
-            if let Statement::Assign { rvalue: Rvalue::StaticBytes(bytes), .. } = stmt {
-                literals.entry(bytes.as_slice()).or_insert_with(|| std::sync::Arc::from(bytes.as_slice()));
-            }
-        }
         Self {
-            literals,
+            literals: image.literals.clone(),
             module,
             config,
             globals,
@@ -153,6 +293,7 @@ impl<'m> Vm<'m> {
             alloc_count: 0,
             free_count: 0,
             drop_count: 0,
+            collection_trace: None,
             frames: Vec::new(),
             temp_cells: HashMap::new(),
             next_temp_id: 1,
@@ -169,12 +310,31 @@ impl<'m> Vm<'m> {
             atomic_bools: HashMap::new(),
             chans: HashMap::new(),
             locks: HashMap::new(),
+            task_schedule: None,
+            task_id: 0,
+            last_task_id: 0,
             task_scopes: HashMap::new(),
             next_sync_id: 1,
             edge_trace: None,
             last_trap: None,
             stdout: String::new(),
         }
+    }
+
+    /// Start tracking collection identity before replay. Enabling twice
+    /// must never erase evidence already gathered by the caller.
+    pub fn trace_collections(&mut self) {
+        self.collection_trace.get_or_insert_with(Box::default);
+    }
+
+    /// Return the creation count and ordered automatic collection releases.
+    /// Host values and imported snapshots have no local creation identity.
+    pub fn collection_releases(&self) -> Result<(u32, &[CollectionId]), &'static str> {
+        let trace = self.collection_trace.as_ref().ok_or("collection tracing disabled")?;
+        if trace.incomplete {
+            return Err("collection trace exceeded its limit or has an unknown owner");
+        }
+        Ok((trace.created, &trace.released))
     }
 
     /// Structured metadata for the most recent trap recorded by this VM instance.
@@ -212,9 +372,21 @@ impl<'m> Vm<'m> {
         caps: &mut dyn CapabilityProvider,
         tracer: &mut Option<&mut dyn WriteTraceHook>,
     ) -> Result<Value, VmError> {
-        let depth = self.frames.len();
+        let base_depth = self.frames.len();
+        if base_depth == 0 {
+            self.last_trap = None;
+        }
+        let first_temp = self.next_temp_id;
         self.push_frame(fid, args, None, BlockId(0), true, span)?;
-        self.run_until_depth(depth, caps, tracer)
+        let result = self.run_until_depth(base_depth, caps, tracer);
+        if result.is_err() {
+            // A trap bypasses Return and callback writeback. Discard this
+            // invocation's frames and scratch cells, preserving the caller's
+            // references, cumulative step budget and observable writes.
+            self.frames.truncate(base_depth);
+            self.temp_cells.retain(|&id, _| id < first_temp);
+        }
+        result
     }
 
     fn exec_extern_c_call(
@@ -326,13 +498,40 @@ impl<'m> Vm<'m> {
         caps: &mut dyn CapabilityProvider,
         tracer: &mut Option<&mut dyn WriteTraceHook>,
     ) -> Result<Value, VmError> {
-        let mut armed: Vec<(FuncId, u64)> = Vec::new();
+        let parent = self.task_id;
+        let base = self.last_task_id;
+        self.last_task_id = u32::try_from(items.len())
+            .ok()
+            .and_then(|count| base.checked_add(count))
+            .ok_or_else(|| VmError::Runtime("VM task identity exhausted".into()))?;
+        let mut invoke = |vm: &mut Self, index: usize, function: FuncId| {
+            vm.task_id = base + index as u32 + 1;
+            let result = vm.run_nested_call(function, vec![Value::U64(items[index].2)], span, caps, tracer);
+            vm.task_id = parent;
+            result
+        };
+        let mut armed = Vec::new();
         let mut trap_rc = 0i32;
-        for &(tf, cancel_fn, ctx_arg) in items {
+        // Preserve the ordinary VM's allocation-free traversal. Only a
+        // controlled run needs a permutation of the original spawn indices.
+        let mut pending = self.task_schedule.as_ref().filter(|_| items.len() > 1)
+            .map(|_| (0..items.len()).collect::<Vec<_>>());
+        for i in 0..items.len() {
+            let index = match (&mut self.task_schedule, &mut pending) {
+                (Some(schedule), Some(tasks)) => {
+                    if i + 1 < tasks.len() {
+                        let offset = schedule.select(tasks.len() - i)?;
+                        tasks.swap(i, i + offset);
+                    }
+                    tasks[i]
+                }
+                _ => i,
+            };
+            let (tf, cancel_fn, _) = items[index];
             if let Some(cf) = cancel_fn {
-                armed.push((cf, ctx_arg));
+                armed.push((index, cf));
             }
-            match self.run_nested_call(tf, vec![Value::U64(ctx_arg)], span, caps, tracer) {
+            match invoke(self, index, tf) {
                 Ok(Value::I32(0)) | Ok(Value::Unit) => {}
                 Ok(Value::I32(code)) => {
                     trap_rc = code;
@@ -347,8 +546,8 @@ impl<'m> Vm<'m> {
             }
         }
         if trap_rc != 0 {
-            for (cf, ctx_arg) in armed.into_iter().rev() {
-                let _ = self.run_nested_call(cf, vec![Value::U64(ctx_arg)], span, caps, tracer);
+            for (index, cf) in armed.into_iter().rev() {
+                let _ = invoke(self, index, cf);
             }
         }
         Ok(Value::I32(trap_rc))
@@ -1239,6 +1438,37 @@ impl<'m> Vm<'m> {
         Ok(())
     }
 
+    /// Run whole tasks in controlled order with no external capability provider.
+    /// A default schedule follows the ordinary VM order. Advance it only after
+    /// a completed run and use a fresh VM for each independent exploration.
+    pub fn call_scheduled(
+        &mut self,
+        name: &str,
+        args: Vec<Value>,
+        schedule: &mut crate::TaskSchedule,
+    ) -> Result<Value, VmError> {
+        self.call_scheduled_with_caps(name, args, schedule, &mut NullCapabilities, None)
+    }
+
+    /// Capture the reference dispatch history while tracing the same execution.
+    pub fn call_scheduled_with_caps(
+        &mut self,
+        name: &str,
+        args: Vec<Value>,
+        schedule: &mut crate::TaskSchedule,
+        caps: &mut dyn CapabilityProvider,
+        tracer: Option<&mut dyn WriteTraceHook>,
+    ) -> Result<Value, VmError> {
+        schedule.rewind();
+        self.task_schedule = Some(std::mem::take(schedule));
+        let result = self.call_by_name_with_caps(name, args, caps, tracer);
+        *schedule = self.task_schedule.take().expect("installed VM task schedule");
+        if result.is_ok() && !schedule.complete() {
+            return Err(VmError::Runtime("task replay stopped before its requested dispatch".into()));
+        }
+        result
+    }
+
     pub fn call_by_name(&mut self, name: &str, args: Vec<Value>) -> Result<Value, VmError> {
         let mut caps = NullCapabilities;
         self.call_by_name_with_caps(name, args, &mut caps, None)
@@ -1276,21 +1506,7 @@ impl<'m> Vm<'m> {
         caps: &mut dyn CapabilityProvider,
         tracer: &mut Option<&mut dyn WriteTraceHook>,
     ) -> Result<Value, VmError> {
-        let base_depth = self.frames.len();
-        if base_depth == 0 {
-            self.last_trap = None;
-        }
-        let first_temp = self.next_temp_id;
-        self.push_frame(func_id, args, None, BlockId(0), true, Span::synthetic())?;
-        let result = self.run_until_depth(base_depth, caps, tracer);
-        if result.is_err() {
-            // A trap bypasses Return and callback writeback. Discard this
-            // invocation's frames and scratch cells, preserving the caller's
-            // references, cumulative step budget and observable writes.
-            self.frames.truncate(base_depth);
-            self.temp_cells.retain(|&id, _| id < first_temp);
-        }
-        result
+        self.run_nested_call(func_id, args, Span::synthetic(), caps, tracer)
     }
 
     /// Calls `func_id` passing `first` via a temporary mutable reference (`mut` param),
@@ -1353,6 +1569,7 @@ impl<'m> Vm<'m> {
         }
         self.frames.push(Frame {
             func_id,
+            invocation: self.steps + 1,
             call_span,
             locals,
             block: func.entry_block,
@@ -1439,23 +1656,32 @@ impl<'m> Vm<'m> {
                 span,
             } => {
                 let val = self.eval_operand(frame_idx, value, *span)?;
-                let old = self.globals.get(global.index()).cloned();
                 let g = self
                     .globals
                     .get_mut(global.index())
                     .ok_or_else(|| VmError::Runtime(format!("invalid global {:?}", global)))?;
-                *g = val.clone();
-                if let Some(hook) = tracer.as_deref_mut() {
+                let trace = tracer.as_deref_mut().is_some_and(|h| h.wants_write(false, &val));
+                if let Some(hook) = tracer.as_deref_mut().filter(|_| trace) {
+                    let old = std::mem::replace(g, val.clone());
                     let fid = self.frames[frame_idx].func_id;
                     hook.on_write(WriteEvent {
+                        task_id: self.task_id,
                         tick: self.tick,
+                        frame: self.frames[frame_idx].invocation,
+                        target: Some(WriteTarget {
+                            frame: 0,
+                            slot: global.0,
+                            name: self.module.globals[global.index()].name.clone(),
+                        }),
                         span: *span,
                         func: fid,
                         local_name: format!("global#{}", global.0),
                         field_path: self.module.globals[global.index()].name.clone(),
-                        old_value: old,
+                        old_value: Some(old),
                         new_value: val,
                     });
+                } else {
+                    *g = val;
                 }
             }
             Statement::TableReserve {
@@ -1544,10 +1770,12 @@ impl<'m> Vm<'m> {
                     })?;
                     keep.push(as_bool(&res, *span)?);
                 }
-                self.with_table_mut(frame_idx, table, *span, |t| {
+                let removed = self.with_table_mut(frame_idx, table, *span, |t| {
+                    let removed = Releases::discarded(&t.columns, &keep);
                     t.compact_by_mask(&keep);
-                    Ok(())
+                    Ok(removed)
                 })?;
+                self.account_releases(removed);
             }
             Statement::ColumnsReserve { columns, additional, span } => {
                 let n = as_u32(&self.eval_operand(frame_idx, additional, *span)?, *span)?;
@@ -1557,10 +1785,12 @@ impl<'m> Vm<'m> {
                 }
             }
             Statement::ColumnsClear { columns, span } => {
-                self.with_columns_mut(frame_idx, columns, *span, |c| {
+                let removed = self.with_columns_mut(frame_idx, columns, *span, |c| {
+                    let removed = Releases::discarded(&c.columns, &[]);
                     c.clear();
-                    Ok(())
+                    Ok(removed)
                 })?;
+                self.account_releases(removed);
             }
             Statement::ColumnsPush { columns, value, span } => {
                 let val = self.eval_operand(frame_idx, value, *span)?;
@@ -1618,10 +1848,12 @@ impl<'m> Vm<'m> {
                     self.with_columns_mut(frame_idx, columns, *span, |c| c.write_row(idx as usize, updated))?;
                     keep.push(as_bool(&res, *span)?);
                 }
-                self.with_columns_mut(frame_idx, columns, *span, |c| {
+                let removed = self.with_columns_mut(frame_idx, columns, *span, |c| {
+                    let removed = Releases::discarded(&c.columns, &keep);
                     c.compact_by_mask(&keep);
-                    Ok(())
+                    Ok(removed)
                 })?;
+                self.account_releases(removed);
             }
             Statement::ColumnsWithAt {
                 columns,
@@ -1752,7 +1984,11 @@ impl<'m> Vm<'m> {
                 for a in args {
                     eval_args.push(self.eval_operand(frame_idx, a, *span)?);
                 }
-                let res = caps.call(cap, method, &eval_args).map_err(|code| {
+                let res = caps.call_in_task(self.task_id, cap, method, &eval_args);
+                if let Some(hook) = tracer.as_deref_mut() {
+                    hook.on_capability_in_task(self.task_id, cap, method, &eval_args, res.as_ref().map_err(|code| *code));
+                }
+                let res = res.map_err(|code| {
                     let msg = format!("capability call `{}.{}` failed", cap, method);
                     self.record_trap(code, TrapOperandKind::None, 0, 0, &msg, *span)
                 })?;
@@ -1767,6 +2003,7 @@ impl<'m> Vm<'m> {
                 span,
             } => {
                 use slime_mir::PrintFormat;
+                let start = self.stdout.len();
                 match format {
                     PrintFormat::Empty => {}
                     PrintFormat::Str => {
@@ -1836,6 +2073,9 @@ impl<'m> Vm<'m> {
                 if *newline {
                     self.stdout.push('\n');
                 }
+                if let Some(hook) = tracer.as_deref_mut() {
+                    hook.on_print_in_task(self.task_id, &self.stdout[start..]);
+                }
             }
             Statement::Drop { place, span } => {
                 if place.is_plain_local() {
@@ -1865,6 +2105,17 @@ impl<'m> Vm<'m> {
                         .get(span)
                         .cloned()
                         .unwrap_or_default();
+                    if *code == TrapCode::Panic {
+                        let frame = &self.frames[frame_idx];
+                        let func = &self.module.functions[frame.func_id.index()];
+                        let block = &func.blocks[frame.block.index()];
+                        let index = frame.stmt_idx.saturating_sub(1);
+                        if let Some(op) = slime_mir::trap::task_status_for_assert(self.module, func, block, index) {
+                            if let Ok(Value::I32(status)) = self.eval_operand(frame_idx, &op, *span) {
+                                return Err(self.record_trap(*code, TrapOperandKind::TaskFailure, status as u32 as u64, 0, "", *span));
+                            }
+                        }
+                    }
                     if *code == TrapCode::InvalidRefinement {
                         let func_id = self.frames[frame_idx].func_id;
                         let block_id = self.frames[frame_idx].block;
@@ -1898,35 +2149,22 @@ impl<'m> Vm<'m> {
         Ok(())
     }
 
-    fn drop_value(&mut self, val: Value) {
-        match val {
-            Value::Table(_) | Value::Columns(_) => {
-                self.drop_count += 1;
-                self.free_count += 1;
-            }
-            Value::Ref(RefTarget::Heap { alloc_id, .. }) => {
-                if self.heap_cells.remove(&alloc_id).is_some() {
-                    self.drop_count += 1;
-                    self.free_count += 1;
-                }
-            }
-            Value::Struct { fields, .. } => {
-                for f in fields {
-                    self.drop_value(f);
-                }
-            }
-            Value::Enum { payload, .. } => {
-                for p in payload {
-                    self.drop_value(p);
-                }
-            }
-            Value::Tuple(elems) | Value::Array(elems) => {
-                for e in elems {
-                    self.drop_value(e);
-                }
-            }
-            _ => {}
+    fn account_releases(&mut self, releases: Releases) {
+        if let Some(trace) = &mut self.collection_trace {
+            trace.record(&releases);
         }
+        let mut count = releases.collections;
+        for id in releases.heap_ids {
+            count += u64::from(self.heap_cells.remove(&id).is_some());
+        }
+        self.free_count += count;
+        self.drop_count += count;
+    }
+
+    fn drop_value(&mut self, val: Value) {
+        let mut releases = Releases::default();
+        releases.visit(&val);
+        self.account_releases(releases);
     }
 
     fn exec_term(
@@ -2054,6 +2292,14 @@ impl<'m> Vm<'m> {
                 Ok(Some(ret))
             }
             Terminator::Trap { code, span } => {
+                if *code == TrapCode::Panic {
+                    let func = &self.module.functions[self.frames[frame_idx].func_id.index()];
+                    if let Some(op) = slime_mir::trap::task_status_for_trap(self.module, func, *span) {
+                        if let Ok(Value::I32(status)) = self.eval_operand(frame_idx, &op, *span) {
+                            return Err(self.record_trap(*code, TrapOperandKind::TaskFailure, status as u32 as u64, 0, "", *span));
+                        }
+                    }
+                }
                 let msg = self
                     .module
                     .assertion_messages
@@ -2148,7 +2394,7 @@ impl<'m> Vm<'m> {
             }
             Rvalue::StaticBytes(bytes) => Ok(Value::Slice {
                 target: RefTarget::StaticBytes {
-                    bytes: self.literals[bytes.as_slice()].clone(),
+                    bytes: self.literals.as_ref().expect("module literal pool")[bytes.as_slice()].clone(),
                     steps: Vec::new(),
                 },
                 start: 0,
@@ -2225,7 +2471,11 @@ impl<'m> Vm<'m> {
                 if cap > 0 {
                     self.alloc_count += 1;
                 }
-                Ok(Value::Table(TableInstance::new(table_id.0, sid, cols, cap)))
+                let mut owner = TableInstance::new(table_id.0, sid, cols, cap);
+                if let Some(trace) = &mut self.collection_trace {
+                    owner.collection_id = trace.create(CollectionId::Table);
+                }
+                Ok(Value::Table(owner))
             }
             Rvalue::ColumnsNew { elem_type, capacity } => {
                 let cap = as_u32(&self.eval_operand(frame_idx, capacity, span)?, span)?;
@@ -2242,7 +2492,11 @@ impl<'m> Vm<'m> {
                 if cap > 0 {
                     self.alloc_count += 1;
                 }
-                Ok(Value::Columns(ColumnsInstance::new(sid, cols, cap)))
+                let mut owner = ColumnsInstance::new(sid, cols, cap);
+                if let Some(trace) = &mut self.collection_trace {
+                    owner.collection_id = trace.create(CollectionId::Columns);
+                }
+                Ok(Value::Columns(owner))
             }
             Rvalue::ColumnsLen { columns } => {
                 let len = self.with_columns(frame_idx, columns, span, |c| Ok(c.len()))?;
@@ -2864,10 +3118,16 @@ impl<'m> Vm<'m> {
     ) -> Result<(), VmError> {
         let rt = self.make_ref_target(frame_idx, place, span)?;
         let fid = self.frames[frame_idx].func_id;
-        let local_name = self.module.functions[fid.index()].locals[place.local.index()]
-            .name
-            .clone();
-        let old = if tracer.is_some() {
+        let trace = tracer.as_deref_mut().is_some_and(|hook| {
+            let temporary = match &rt {
+                RefTarget::Local { frame, local, .. } => {
+                    self.module.functions[self.frames[*frame].func_id.index()].locals[*local as usize].is_temporary
+                }
+                _ => true,
+            };
+            hook.wants_write(temporary, &val)
+        });
+        let old = if trace {
             self.read_ref_target(&rt, span).ok()
         } else {
             None
@@ -2888,19 +3148,41 @@ impl<'m> Vm<'m> {
                 })?;
             }
         }
-        if let Some(hook) = tracer.as_deref_mut() {
+        if let Some(hook) = tracer.as_deref_mut().filter(|_| trace) {
+            let target = match &rt {
+                RefTarget::Local { frame, local, steps } => {
+                    let owner = &self.frames[*frame];
+                    let decl = &self.module.functions[owner.func_id.index()].locals[*local as usize];
+                    Some(WriteTarget {
+                        frame: owner.invocation,
+                        slot: *local,
+                        name: resolved_path(self.module, decl.name.clone(), &decl.ty, steps),
+                    })
+                }
+                _ => None,
+            };
+            let local_name = self.module.functions[fid.index()].locals[place.local.index()].name.clone();
             let field_path = place
                 .projections
                 .iter()
                 .map(|p| match p {
                     Projection::Field(i) => format!(".{}", i),
-                    Projection::Index(l) => format!("[{}]", l.0),
+                    Projection::Index(l) => match &self.frames[frame_idx].locals[l.index()] {
+                        Some(Value::U32(i)) => format!("[{i}]"),
+                        Some(Value::U64(i)) => format!("[{i}]"),
+                        Some(Value::I32(i)) => format!("[{i}]"),
+                        Some(Value::I64(i)) => format!("[{i}]"),
+                        _ => "[?]".to_owned(),
+                    },
                     Projection::Deref => ".*".into(),
                     Projection::Downcast(v) => format!("@{}", v),
                 })
                 .collect::<String>();
             hook.on_write(WriteEvent {
+                task_id: self.task_id,
                 tick: self.tick,
+                frame: self.frames[frame_idx].invocation,
+                target,
                 span,
                 func: fid,
                 local_name,
@@ -4033,6 +4315,45 @@ fn eval_cast(kind: CastKind, v: Value, span: Span) -> Result<Value, StepErr> {
 mod tests {
     use super::*;
     use slime_mir::{verify_all, Function};
+
+    #[test]
+    fn collection_trace_requires_known_owners_and_complete_history() {
+        let module = Module::new("release_limits");
+        let mut vm = Vm::new(&module);
+        assert!(vm.collection_releases().is_err());
+        vm.trace_collections();
+        let trace = vm.collection_trace.as_mut().expect("enabled");
+        let mut owner = TableInstance::new(0, None, vec![("v".into(), Type::I32)], 1);
+        owner.collection_id = trace.create(CollectionId::Table);
+        let converted = owner.into_columns().into_table(1);
+        vm.drop_value(Value::Table(converted));
+        vm.trace_collections();
+        assert_eq!(vm.collection_releases(), Ok((1, &[CollectionId::Table(1)][..])));
+        let trace = vm.collection_trace.as_mut().expect("enabled");
+        for i in 2..=MAX_COLLECTIONS as u32 {
+            assert_eq!(trace.create(CollectionId::Columns), Some(CollectionId::Columns(i)));
+        }
+        assert_eq!(trace.create(CollectionId::Table), None);
+        assert!(vm.collection_releases().is_err());
+
+        let mut external = Vm::new(&module);
+        external.trace_collections();
+        external.drop_value(Value::Columns(ColumnsInstance::new(None, Vec::new(), 0)));
+        assert!(external.collection_releases().is_err());
+    }
+
+    #[test]
+    fn release_visits_discarded_rows_in_field_order() {
+        let owner = |alloc_id| Value::Ref(RefTarget::Heap { alloc_id, steps: Vec::new() });
+        let columns = [
+            ColumnData::Generic(vec![owner(1), owner(3), owner(5)]),
+            ColumnData::I32(vec![100, 200, 300]),
+            ColumnData::Generic(vec![owner(2), owner(4), owner(6)]),
+        ];
+        let discarded = Releases::discarded(&columns, &[false, true, false]);
+        assert_eq!(discarded.heap_ids, [1, 2, 5, 6]);
+        assert_eq!(Releases::discarded(&columns, &[]).heap_ids, [1, 2, 3, 4, 5, 6]);
+    }
 
     #[test]
     fn callback_trap_reclaims_row_and_mutable_argument_scratch() {

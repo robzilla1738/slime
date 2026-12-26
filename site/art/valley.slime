@@ -1,0 +1,448 @@
+//! The art for the Slime website. A native program paints the landscape one
+//! pixel at a time. Far and near layers are separate for depth during scroll.
+const WIDTH: i32 = 800
+const HEIGHT: i32 = 1000
+const CLEAR: i32 = 0xff00ff
+const INK: i32 = 0x092d2b
+
+fn rand(x: i32, y: i32) -> f32 {
+    let n = x.wrapping_mul(374761393).wrapping_add(y.wrapping_mul(668265263))
+    let h = (n ^ n >> 13).wrapping_mul(1274126177)
+    ((h ^ h >> 16) & 0xffffff).to_f32() / 16777216.0
+}
+
+fn int(v: f32) -> i32 {
+    v.floor().trunc_i32()
+}
+
+fn roll(x: i32, y: i32, n: i32) -> i32 {
+    int(rand(x, y) * n.to_f32())
+}
+
+fn terrain(x: i32, seed: i32, step: i32, height: i32) -> i32 {
+    let s = x.to_f32() / step.to_f32()
+    let i = int(s)
+    let u = s - i.to_f32()
+    int((rand(i, seed) * (1.0 - u) + rand(i + 1, seed) * u - 0.5) * height.to_f32())
+}
+
+fn rgb(r: f32, g: f32, b: f32) -> i32 {
+    clamp(int(r), 0, 255) * 65536 + clamp(int(g), 0, 255) * 256 + clamp(int(b), 0, 255)
+}
+
+fn tone(c: i32) -> vec3 {
+    vec3((c / 65536).to_f32(), (c / 256 % 256).to_f32(), (c % 256).to_f32())
+}
+
+fn mix(a: i32, b: i32, weight: f32) -> i32 {
+    let c = tone(a) + (tone(b) - tone(a)) * clamp(weight, 0.0, 1.0)
+    rgb(c.x, c.y, c.z)
+}
+
+fn dot(mut pixels: [i32], x: i32, y: i32, color: i32) {
+    if x >= 0 && x < WIDTH && y >= 0 && y < HEIGHT {
+        pixels[y * WIDTH + x] = color
+    }
+}
+
+fn rect(mut pixels: [i32], x: i32, y: i32, w: i32, h: i32, color: i32) {
+    for j in max(0, y)..min(HEIGHT, y + h) {
+        for i in max(0, x)..min(WIDTH, x + w) {
+            pixels[j * WIDTH + i] = color
+        }
+    }
+}
+
+fn branch(mut pixels: [i32], x: i32, y: i32, tx: i32, ty: i32, w: i32, c: i32) {
+    let steps = max(1, max(abs(tx - x), abs(ty - y)))
+    for i in 0..steps + 1 {
+        rect(mut pixels, x + (tx - x) * i / steps, y + (ty - y) * i / steps, w, w, c)
+    }
+}
+
+fn pine(mut pixels: [i32], x: i32, base: i32, h: i32, dark: i32, lit: i32) {
+    let top = base - h
+    let seed = x * 13 + h
+    let w = 15 + roll(seed, 8, 13)
+    rect(mut pixels, x - h / 80, top, 1 + h / 47, h, dark)
+    for j in 2..h * 9 / 10 {
+        let t = j.to_f32() / h.to_f32()
+        let b = ((t * 39.0 + rand(seed, 20) * 5.0).sin() + 1.0) * 0.14
+        let span = 1 + int((b + 0.32 + rand(seed, j) * 0.45) * (j * w).to_f32() * 0.01)
+        for i in -span..span + 1 {
+            let tip = abs(i) * (3 + roll(seed, j / 6, 4)) / 10
+            let dy = j + tip + roll(i, seed + j, 2)
+            if dy < h && (abs(i) * 5 < span * 4 || rand(i, j + x) > 0.24) {
+                let sun = i < -span / 5 && rand(i / 2, j / 2 + seed) + b > 0.71 + t * 0.26
+                dot(mut pixels, x + i, top + dy, if sun { lit } else { dark })
+            }
+        }
+    }
+}
+
+/// Cumulus towers build up from groups of smaller, sunlit lobes.
+fn cloud(mut pixels: [i32], x: i32, bottom: i32, size: i32) {
+    for j in 0..64 {
+        let dx = roll(x, j, size * 2) - size
+        let k = size - abs(dx)
+        let r = 3 + roll(x + 22, j, 1 + k / 3)
+        let mid = bottom - roll(x, j + 65, k / 2 + 1) - r / 5
+        for i in -r..r + 1 {
+            let dy = int((r * r - i * i).to_f32().sqrt() * 0.93)
+            let cx = x + dx + i
+            let top = mid - dy
+            let h = min(bottom - top + roll(cx / 6, x, 2), dy * 2)
+            for a in 0..h {
+                let v = (a + i / 3).to_f32() / r.to_f32()
+                let color = if v < 0.30 { 0xfffef0 } else if v < 0.95 { 0xfff9e5 } else { 0xf2f5e5 }
+                let at = (top + a) * WIDTH + cx
+                if cx >= 0 && cx < WIDTH && top + a >= 0 && (pixels[at] == CLEAR || pixels[at] < color) {
+                    pixels[at] = color
+                }
+            }
+        }
+    }
+    for i in 0..20 {
+        let px = x - size + roll(i, x + 80, size * 2) - size / 4
+        rect(mut pixels, px, bottom - roll(i, x + 4, 10) + 3, 7 + roll(px, i, size / 2), 1 + roll(px, 8, 3), 0xfff9e5)
+    }
+}
+
+fn clouds(mut pixels: [i32]) {
+    cloud(mut pixels, 11, 150, 90)
+    cloud(mut pixels, 378, 179, 48)
+    cloud(mut pixels, 514, 140, 92)
+    cloud(mut pixels, 740, 180, 166)
+    cloud(mut pixels, 683, 61, 43)
+    cloud(mut pixels, 291, 87, 26)
+    cloud(mut pixels, 105, 222, 130)
+    cloud(mut pixels, 459, 234, 145)
+    cloud(mut pixels, 733, 236, 153)
+}
+
+/// The distant hills and lake occupy rows 250–499.
+fn valley(mut pixels: [i32]) {
+    for layer in 0..5 {
+        let shades = [0xc6dfce, 0x9fcdc2, 0x79b9ad, 0x4e9d94, 0x397f76]
+        let seed = layer * 21 + 14
+        let step = 79 - layer * 8
+        let base = 328 + layer * 25
+        for x in 0..WIDTH {
+            let z = terrain(x, seed, step, 53) + terrain(x, seed + 2, 22, 15) + terrain(x, seed + 8, 6, 5)
+            let slope = max(0, abs(x - 437) - 213)
+            let y = base + z - slope * (layer + 2) / 13
+            let shore = y + (if layer == 4 { max(0, 65 - abs(x - 410) / 2) } else { 0 })
+            let last = if layer == 4 { 500 } else { 396 }
+            if layer >= 2 && x % 2 == 0 && shore < last {
+                let height = roll(x, seed, layer * 2) + 2
+                pine(mut pixels, x, shore + 2, height, shades[layer], shades[layer])
+            }
+            for j in shore..last {
+                let depth = (j - base + 20 + roll(x, j, 4)).to_f32() / 68.0
+                let color = mix(shades[layer], 0xe0efcb, min(0.61, depth * 0.62))
+                dot(mut pixels, x, j, color)
+            }
+        }
+        if layer == 2 {
+            for y in 396i32..500 {
+                let color = mix(0xc9f0d0, 0x40b6a8, (y - 396).to_f32() / 85.0)
+                rect(mut pixels, 0, y, WIDTH, 1, color)
+                for j in 0..34 {
+                    let px = roll(j, y, WIDTH)
+                    let length = 2 + roll(j, y + 301, 21)
+                    rect(mut pixels, px, y, length, 1, mix(color, if j % 3 == 1 { 0x319590 } else { 0xfffdd2 }, rand(j, y + 800) * 0.5))
+                }
+            }
+        }
+    }
+}
+
+@copy
+struct Leaves {
+    shade: i32,
+    body: i32,
+    light: i32,
+    rim: i32,
+}
+
+const FERN: Leaves = Leaves { shade: 0x124842, body: 0x187052, light: 0x50a346, rim: 0xa0d750 }
+const MOSS: Leaves = Leaves { shade: 0x36703a, body: 0x74b33c, light: 0xb3d342, rim: 0xe2ed75 }
+const WOOD: Leaves = Leaves { shade: 0x0e3937, body: 0x155548, light: 0x207253, rim: 0x5ea649 }
+
+/// Irregular clusters of light make the leaf masses read at different scales.
+fn leaves(mut p: [i32], x: i32, y: i32, w: i32, h: i32, colors: Leaves) {
+    let seed = y * 7 + x
+    for j in -h..h + 1 {
+        let v = j.to_f32() / h.to_f32()
+        for i in -w..w + 1 {
+            let u = i.to_f32() / w.to_f32()
+            let r = u * u + v * v
+            let n = rand(i / 3, j / 2 + seed) * 0.38 + rand(i, seed + j) * 0.22
+            if r + n < 1.25 {
+                let z = -0.24 * u - v * 0.68 + n - 0.24 - r * 0.21
+                let color = if z < -0.11 { colors.shade } else if z < 0.22 { colors.body } else if z < 0.53 { colors.light } else { colors.rim }
+                dot(mut p, x + i, y + j, color)
+            }
+        }
+    }
+}
+
+fn grove(mut p: [i32]) {
+    for layer in 0..3 {
+        for x in 0..WIDTH {
+            let side = abs(379 - x)
+            let slope = max(0, side - 88) * (3 - layer) / 14
+            let ground = 625 + layer * 11 - slope + terrain(x, 12 + layer, 70, 30) + terrain(x, 50 + layer, 13, 8)
+            let color = if layer == 0 { 0x286f61 } else if layer == 1 { 0x16584e } else { 0x0c403a }
+            if x % 3 == 0 {
+                let h = 6 + roll(x, layer + 17, 9 + side / 21)
+                pine(mut p, x, ground + 3, h, color, mix(color, 0xb0de6c, 0.15))
+            }
+            rect(mut p, x, ground, 1, 660 - ground, color)
+        }
+    }
+    for i in 0..72 {
+        let x = roll(i, 235, WIDTH)
+        let h = 14 + roll(i, 807, 18) + max(0, abs(x - 399) - 190) / 3
+        pine(mut p, x, 649, h, 0x0a3834, 0x125445)
+    }
+    pine(mut p, 17, 635, 116, INK, 0x16624a)
+    pine(mut p, 64, 654, 85, INK, 0x15543f)
+    pine(mut p, 782, 645, 138, INK, 0x13533e)
+    pine(mut p, 727, 641, 91, INK, 0x15614a)
+    for x in 0..WIDTH {
+        let base = 652 - abs(x - 390) / 13 + terrain(x, 27, 45, 12) + terrain(x, 21, 9, 4)
+        let grass = roll(x, 750, 5)
+        rect(mut p, x, base - grass, 1, grass + 5, 0x19704d)
+        rect(mut p, x, base, 1, 660 - base, INK)
+        if x % 6 == 2 {
+            leaves(mut p, x, base - 1, 6 + roll(x, base, 9), 2 + roll(800, x, 8), WOOD)
+        }
+        if roll(x, base, 6) == 0 {
+            let h = 3 + roll(x, 55, 10)
+            rect(mut p, x, base - h, 1, h, 0x588638)
+            let flower = if x % 2 == 0 { 0xffae4e } else { 0xffec91 }
+            rect(mut p, x - 1, base - h, 2, 2, flower)
+            dot(mut p, x + 1, base - h - 1, flower)
+        }
+    }
+    for y in 620..660 {
+        for x in 0..WIDTH {
+            let i = y * WIDTH + x
+            if p[i] != CLEAR {
+                p[i] = mix(p[i], INK, clamp((y - 640 + abs(x - 400) / 22).to_f32() / 19.0, 0.0, 1.0))
+            }
+        }
+    }
+}
+
+fn oak(mut p: [i32], x: i32, y: i32) {
+    let bark = 0x352e29
+    let sun = 0xa0562b
+    branch(mut p, x - 16, y, x + 4, y - 23, 9, bark)
+    branch(mut p, x + 10, y, x - 2, y - 58, 11, bark)
+    branch(mut p, x, y - 36, x + 14, y - 76, 9, bark)
+    branch(mut p, x, y - 45, x - 35, y - 73, 6, bark)
+    branch(mut p, x + 8, y - 29, x + 39, y - 53, 5, bark)
+    branch(mut p, x + 36, y - 50, x + 47, y - 80, 4, bark)
+    branch(mut p, x + 34, y - 48, x + 66, y - 62, 3, bark)
+    branch(mut p, x, y - 45, x - 33, y - 72, 2, sun)
+    branch(mut p, x - 13, y, x + 3, y - 26, 3, sun)
+    branch(mut p, x + 3, y - 26, x - 3, y - 43, 2, sun)
+    for i in 0..60 {
+        let dx = roll(i, 63, 143) - 71
+        let dy = dx * dx / 103 + roll(i, 706, 34) - 110
+        let r = 14 + roll(i, 529, 16)
+        branch(mut p, x + dx * 2 / 3, y - 64, x + dx, y + dy, 2, bark)
+        leaves(mut p, x + dx, y + dy, r, r * 2 / 3, WOOD)
+    }
+    for i in 0..69 {
+        let dx = roll(i, 257, 151) - 79
+        let dy = dx * dx / 114 + roll(i, 789, 46) - 121
+        let r = 7 + roll(i, 320, 18)
+        let light = dy + dx / 5 < -82
+        leaves(mut p, x + dx, y + dy, r, r * 2 / 3, if light { MOSS } else { FERN })
+    }
+}
+
+fn cottage(mut p: [i32], x: i32, y: i32) {
+    let wall = 0xffdb95
+    let trim = 0x5a3c30
+    rect(mut p, x - 24, y - 31, 66, 32, 0xb47c4d)
+    rect(mut p, x - 24, y - 32, 39, 33, wall)
+    rect(mut p, x - 27, y - 62, 9, 32, 0x764539)
+    rect(mut p, x - 27, y - 61, 3, 20, 0xd48650)
+    rect(mut p, x - 29, y - 64, 13, 4, trim)
+    rect(mut p, x - 29, y - 65, 13, 1, 0xffbd71)
+    for j in 0..39 {
+        let slope = j * 7 / 10
+        let y0 = y - 64 + j
+        rect(mut p, x - 6 - slope, y0, slope * 2 + 2, 1, wall)
+        let c = if j < 3 { 0xffae49 } else if j % 5 == 4 { 0x913826 } else { 0xd65020 }
+        rect(mut p, x - 7 + slope, y0, 31, 1, c)
+        for i in 0..5 {
+            let tile = roll(i, j, 27)
+            rect(mut p, x - 4 + slope + tile, y0, 2, 1, if j % 3 == 0 { 0xf88227 } else { 0xb73e1d })
+        }
+        rect(mut p, x - 8 + slope, y0, 4, 1, trim)
+        rect(mut p, x - 10 - slope, y0, 6, 1, trim)
+        rect(mut p, x - 11 - slope, y0 - 1, 3, 1, 0xff822f)
+    }
+    rect(mut p, x + 17, y - 25, 34, 4, trim)
+    rect(mut p, x - 25, y - 25, 41, 3, trim)
+    for i in 0..3 { rect(mut p, x - 24 + i * 19, y - 25, 3, 26, trim) }
+    rect(mut p, x - 19, y - 20, 10, 21, trim)
+    rect(mut p, x - 17, y - 18, 6, 18, 0x27706a)
+    dot(mut p, x - 13, y - 9, 0xffd231)
+    for i in 0..3 {
+        let wx = x + 1 + i * 13 + min(i, 1) * 6
+        rect(mut p, wx, y - 16, 9, 11, trim)
+        rect(mut p, wx + 2, y - 14, 5, 7, 0xffbe46)
+        rect(mut p, wx + 4, y - 14, 1, 7, trim)
+        rect(mut p, wx, y - 11, 9, 1, trim)
+    }
+    rect(mut p, x - 10, y - 42, 10, 12, trim)
+    rect(mut p, x - 8, y - 40, 6, 8, 0xffbe46)
+    rect(mut p, x - 6, y - 40, 2, 8, trim)
+    rect(mut p, x - 8, y - 37, 6, 1, trim)
+}
+
+fn boulder(mut p: [i32], x: i32, y: i32, r: i32, scale: i32) {
+    let colors = [0x9d9563, 0x656657, 0x45484a, 0x303642, 0x202c39]
+    for i in -r..r + 1 {
+        let h = int((r * r - i * i).to_f32().sqrt() * 0.58)
+        let v = clamp(2 + i * 2 / r + roll(i / 3, x, 2), 0, 4)
+        let n = scale + terrain(i, x, 8, scale / 5)
+        rect(mut p, x + i, y - h, 1, h * 2 + n, colors[v])
+        rect(mut p, x + i, y - h, 1, h / 2 + 1, colors[max(0, v - 2)])
+    }
+}
+
+fn island(mut p: [i32]) {
+    let center = 199
+    let y = 815
+    let tones = [0xc49a62, 0x93764f, 0x68614e, 0x524949, 0x393845, 0x292e3e, 0x1b2935, 0x132332]
+    for i in -145..146 {
+        let x = i + center
+        let depth = 128 - abs(i) * 4 / 5 + terrain(i, 999, 23, 40) + terrain(i, 65, 6, 12)
+        let step = terrain(i, 39, 10, 15)
+        let t = y - 8 + abs(i) / 27 + step
+        for j in 0..depth {
+            let a = (x - j / 9) / 5
+            let b = (x + j / 7) / 14
+            let d = 3 + i / 50 + j / 28 + roll(a, 35, 3) + roll(b, 18, 4) - roll(a, j / 8, 2)
+            let shade = clamp(d - 2, 0, 7)
+            dot(mut p, x, t + j, tones[shade])
+        }
+    }
+    for k in 0..26 {
+        let x = 76 + roll(k, 589, 240)
+        let width = 3 + roll(k, 29, 9)
+        let base = 89 - abs(x - center) * 3 / 5
+        boulder(mut p, x, y + base, width, roll(x, k, 10))
+    }
+    for i in 0..18 {
+        let x = 79 + roll(133, i, 241)
+        let h = 22 + roll(i, 92, 44)
+        pine(mut p, x, y, h, 0x185146, 0x4b943d)
+    }
+    oak(mut p, 254, y - 7)
+    cottage(mut p, 154, y + 1)
+    for i in -144..145 {
+        let x = i + center
+        let j = y + 2 + terrain(x, 85, 25, 7)
+        let h = 6 + (144 - abs(i)) / 10 + roll(x, 246, 7)
+        rect(mut p, x, j - 3, 1, h + 11, 0x225438)
+        rect(mut p, x, j - 4, 1, h + 3, 0x67a92d)
+        rect(mut p, x, j - 4, 1, h * 3 / 5, if roll(x, y, 3) == 0 { 0xc0d949 } else { 0xdcea5d })
+        if x % 3 == 1 {
+            let v = roll(x, 79, 3)
+            rect(mut p, x, j - 7 - v, 1, 4 + v, 0x7baf36)
+            if x % 2 == 1 { rect(mut p, x - 1, j - 8 - v, 3, 2, if x % 5 == 1 { 0xff7141 } else { 0xffffcc }) }
+        }
+    }
+    for i in 0..45 {
+        let x = 53 + roll(i, 19, 296)
+        let t = y + 13 - abs(x - center) / 21 + roll(i, 57, 6)
+        let h = 14 + roll(i, 63, 42)
+        let w = 2 + roll(x, i, 4)
+        for j in 0..h {
+            let u = x + terrain(j, x, 5, 4)
+            rect(mut p, u, t + j, max(1, w - j / 9), 1, 0x183f37)
+            if j % 3 == 0 {
+                rect(mut p, u - 1, t + j, 2 + roll(x, j, 4), 2, if j > h / 2 { 0x236244 } else { 0x67ad36 })
+            }
+        }
+    }
+    for i in 0..59 {
+        let x = 51 + roll(i, 5, 292)
+        let j = y + 9 + roll(125, i, 12) - abs(x - center) / 11
+        let w = 6 + roll(i, 867, 17)
+        let side = abs(x - center) > 95
+        leaves(mut p, x, j, w, if side { w } else { w / 2 }, if x > 224 { FERN } else { MOSS })
+    }
+    for k in 0..9 {
+        let x = 96 + roll(75, k, 28)
+        rect(mut p, x, y + 6 + k, 16, 6, 0x8eead0)
+    }
+    for x in 104..136 {
+        let shade = roll(x, 77, 4)
+        let top = y + 12 + roll(x, 7, 4)
+        let h = 150 - roll(x, 820, 32) - abs(x - 120)
+        let water = [0x57c6c8, 0x9deddd, 0xd2fbdf, 0xfffee3]
+        rect(mut p, x, top, 1, h, water[shade])
+        rect(mut p, x, top, 1, 1 + roll(x, top, 9), 0xfffee3)
+    }
+    for j in 0..12 {
+        let left = j % 2 == 1
+        let x = if left { 18 + roll(j, 731, 54) } else { 321 + roll(819, j, 50) }
+        let ty = if left { 848 + roll(j, 219, 88) } else { 800 + roll(j, 979, 109) }
+        let r = 2 + roll(j, 20, 6)
+        boulder(mut p, x, ty, r, r)
+        if r >= 5 { leaves(mut p, x, ty - r / 2, r + 2, 4, FERN) }
+    }
+}
+
+
+/// Starlight shifts the shadows blue. The warm window light stays on.
+fn dusk(c: i32, y: i32) -> i32 {
+    if c == CLEAR { return CLEAR }
+    if c == 0xffbe46 || c == 0xffec91 { return 0xffe795 }
+    if y < 250 { return mix(0x253758, 0x596599, (tone(c).x - 241.0) / 14.0) }
+    if y >= 500 && y < 660 && c == INK { return 0x071527 }
+    let v = tone(c)
+    let l = (v.x + v.y * 2.0 + v.z) / 1020.0
+    if y < 500 { return mix(0x0d243d, 0x638ed4, l * l) }
+    if v.z > 158.0 && v.y > 191.0 {
+        return mix(0x2d70ad, 0x99f0fe, l * l)
+    }
+    if v.x > 184.0 && v.y < 168.0 { return mix(0x4a2847, 0xac5548, l) }
+    rgb(3.0 + 48.0 * l, 8.0 + 111.0 * l * l, 25.0 + 133.0 * l)
+}
+
+fn sheet(image: [i32], night: bool) {
+    for i in 0..WIDTH * HEIGHT {
+        let c = if night { dusk(image[i], i / WIDTH) } else { image[i] }
+        print(c / 65536)
+        print(" ")
+        print(c / 256 % 256)
+        print(" ")
+        println(c % 256)
+    }
+}
+
+pub fn main() {
+    let mut image: Vec<i32> = Vec.with_capacity((WIDTH * HEIGHT).to_usize())
+    for i in 0..WIDTH * HEIGHT { image.push(CLEAR) }
+    clouds(mut image[0usize..image.len()])
+    valley(mut image[0usize..image.len()])
+    grove(mut image[0usize..image.len()])
+    rect(mut image[0usize..image.len()], 0, 660, WIDTH, 340, CLEAR)
+    island(mut image[0usize..image.len()])
+    println("P3")
+    println(WIDTH)
+    println(HEIGHT * 2)
+    println(255)
+    sheet(image[0usize..image.len()], false)
+    sheet(image[0usize..image.len()], true)
+}

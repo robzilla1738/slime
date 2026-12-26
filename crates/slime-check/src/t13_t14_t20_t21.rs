@@ -54,7 +54,7 @@ fn contains_secret_inner(hir: &HirModule, ty: &Ty, visited: &mut HashSet<DefId>)
 }
 
 /// Validates an `embed("relative/path")` string, returning the canonicalized path inside `root`.
-pub(super) fn validate_embed_path(raw: &str, root: Option<&Path>) -> Result<std::path::PathBuf, String> {
+pub fn validate_embed_path(raw: &str, root: Option<&Path>) -> Result<std::path::PathBuf, String> {
     if raw.is_empty() {
         return Err("embed path cannot be empty".to_owned());
     }
@@ -251,7 +251,11 @@ impl Checker<'_> {
         }
         match &args[0].value.kind {
             HirExprKind::Literal(Literal::String(path) | Literal::RawString { value: path, .. }) => {
-                if let Err(reason) = validate_embed_path(path, self.embed_root.as_deref()) {
+                let root = self.hir.source_roots.get(&args[0].span.file).or(self.embed_root.as_ref());
+                let request = crate::EmbedRequest { root: root.cloned(), raw: path.clone() };
+                let resolved = request.resolve();
+                self.embed_requests.insert(request);
+                if let Err(reason) = resolved {
                     self.diagnostics.push(
                         Diagnostic::error(reason)
                             .with_code("E0333")
@@ -333,6 +337,38 @@ impl Checker<'_> {
         if self.hir.def(did).is_some_and(|d| d.kind == slime_hir::DefKind::ExternFn) {
             let name = self.hir.def(did).map_or("extern fn", |d| d.name.as_str()).to_owned();
             self.require_trusted_ffi(&format!("extern fn {name}"), span);
+        }
+    }
+
+    // Check before lowering, which erases the distinction between u8,
+    // u16 and u32 carriers and between read and mut extern slice arguments.
+    pub(super) fn check_native_memory_signature(&mut self, f: &slime_hir::HirFn) {
+        use slime_syntax::ast::ParamMode::{Mut, Read};
+        let byte = Ty::Int(IntTy::U8);
+        let address = Ty::Int(IntTy::Usize);
+        let bytes = || Ty::Slice(Box::new(byte.clone()));
+        let (parameters, result) = match f.name.as_str() {
+            "slime_slice_address" => (vec![(Read, bytes())], address),
+            "slime_mut_address" => (vec![(Mut, bytes())], address),
+            "slime_load64" => (vec![(Read, bytes()), (Read, address)], Ty::Int(IntTy::U64)),
+            "slime_eq_mask32" | "slime_lt_mask32" => (
+                vec![(Read, bytes()), (Read, address), (Read, byte)],
+                Ty::Int(IntTy::U32),
+            ),
+            "slime_peek8" => (vec![(Read, address)], byte),
+            "slime_peek64" => (vec![(Read, address)], Ty::Int(IntTy::U64)),
+            _ => return,
+        };
+        let Some(sig) = self.fn_sigs.get(&f.def_id) else { return };
+        if sig.ret != result || sig.num_generics != 0
+            || !sig.params.iter().map(|(_, mode, ty, _, _)| (mode, ty))
+                .eq(parameters.iter().map(|(mode, ty)| (mode, ty)))
+        {
+            self.diagnostics.push(
+                Diagnostic::error(format!("invalid native memory signature for `{}`", f.name))
+                    .with_code("E0301")
+                    .with_primary(f.span, "mismatched trusted byte-buffer declaration"),
+            );
         }
     }
 

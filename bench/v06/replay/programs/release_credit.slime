@@ -1,0 +1,21 @@
+// A cancelled transfer returns the principal and the fee once.
+@linear
+struct Hold { amount: u32, fee: u32 }
+
+fn release(take hold: Hold, cancelled: bool, mut balance: u32) {
+    let Hold { amount, fee } = hold
+    if cancelled {
+        balance += amount + fee
+        balance += fee
+    }
+}
+
+pub fn release_credit(cancelled: bool, amount: u32) -> u32 {
+    let balance = 100u32
+    let fee = 3u32
+    let mut available = balance - amount - fee
+    let hold = Hold { amount, fee }
+    release(take hold, cancelled, mut available)
+    assert available <= balance
+    available
+}

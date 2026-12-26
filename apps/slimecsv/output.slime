@@ -1,0 +1,44 @@
+@copy
+struct Writer {
+    used: usize,
+}
+
+fn flush(mut writer: Writer, out: [u8]) {
+    send(1, out[0usize..writer.used])
+    writer.used = 0usize
+}
+
+fn put(mut w: Writer, mut out: [u8], c: u8) {
+    if w.used == out.len() { flush(mut w, out) }
+    out[w.used] = c
+    w.used += 1usize
+}
+
+fn append(mut w: Writer, mut out: [u8], src: [u8]) {
+    if src.len() > out.len() - w.used {
+        flush(mut w, out)
+        if src.len() > out.len() { send(1, src); return }
+    }
+    let _copied = memmove(slime_mut_address(mut out) + w.used, slime_slice_address(src), src.len())
+    w.used += src.len()
+}
+
+fn number(mut w: Writer, mut out: [u8], value: i64) {
+    let mut digits = [0u8; 20]
+    let mut i = 20usize
+    // Keep the magnitude negative to handle the minimum signed integer.
+    let mut n = if value > 0i64 { 0i64 - value } else { value }
+    loop {
+        i -= 1usize
+        digits[i] = (48i64 - n % 10i64).to_u8()
+        n /= 10i64
+        if n == 0i64 { break }
+    }
+    if value < 0i64 { i -= 1usize; digits[i] = 45u8 }
+    append(mut w, mut out, digits[i..20usize])
+}
+
+fn emit_row(mut w: Writer, mut out: [u8], row: [u8]) {
+    append(mut w, mut out, row)
+    put(mut w, mut out, 10u8)
+}

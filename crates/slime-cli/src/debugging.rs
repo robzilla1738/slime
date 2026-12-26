@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::commands::json_escape;
+use crate::native_output::BuildOutput;
 use gimli::{
     AttributeValue, ColumnType, DebugLine, DebugLineOffset, EndianSlice, LittleEndian, Reader,
 };
@@ -27,7 +28,59 @@ fn run(cmd: &mut Command) -> Result<(), String> {
     ))
 }
 
-pub fn split_symbols(path: &Path, artifacts: &mut Vec<String>) -> Result<u64, String> {
+// dsymutil records the link destination independently of Clang's DWARF
+// prefix map. Remove only the generated directory component so quoted
+// filenames, escaped user paths and all relocation entries stay intact.
+fn relocate_bundle(symbols: &Path, output: &BuildOutput) -> std::io::Result<()> {
+    let dirs = symbols.join("Contents/Resources/Relocations");
+    let arches = match fs::read_dir(dirs) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let stage = output
+        .path()
+        .strip_prefix(output.root())
+        .map_err(std::io::Error::other)?;
+    let component = format!("{}/", stage.display());
+    for arch in arches {
+        for file in fs::read_dir(arch?.path())? {
+            let path = file?.path();
+            if path.extension().is_some_and(|ext| ext == "yml") {
+                let text = fs::read_to_string(&path)?;
+                if text.contains(&component) {
+                    fs::write(path, text.replace(&component, ""))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A Mach-O object has no final addresses or executable UUID. Keep a
+/// linkable copy with DWARF so the client's linker can produce a debug map.
+/// Stripping happens before archiving, just as for the ELF object path.
+pub fn split_object_symbols(
+    output: &BuildOutput,
+    path: &Path,
+    artifacts: &mut Vec<String>,
+) -> Result<u64, String> {
+    if !cfg!(target_os = "macos") {
+        return split_symbols(output, path, artifacts);
+    }
+    let symbols = path.with_extension("o.debug");
+    let bytes = fs::copy(path, &symbols)
+        .map_err(|e| format!("cannot preserve {}: {e}", symbols.display()))?;
+    run(Command::new("/usr/bin/strip").arg("-S").arg(path))?;
+    artifacts.push(symbols.display().to_string());
+    Ok(bytes)
+}
+
+pub fn split_symbols(
+    output: &BuildOutput,
+    path: &Path,
+    artifacts: &mut Vec<String>,
+) -> Result<u64, String> {
     let sidecar = if cfg!(target_os = "macos") {
         // Clang invokes dsymutil while its temporary object files still exist.
         let symbols = PathBuf::from(format!("{}.dSYM", path.display()));
@@ -37,6 +90,8 @@ pub fn split_symbols(path: &Path, artifacts: &mut Vec<String>) -> Result<u64, St
                 symbols.display()
             ));
         }
+        relocate_bundle(&symbols, output)
+            .map_err(|e| format!("cannot relocate {}: {e}", symbols.display()))?;
         run(Command::new("/usr/bin/strip").arg("-S").arg(path))?;
         symbols
     } else {

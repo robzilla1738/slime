@@ -1,4 +1,5 @@
 /target/
+/crates/*/target/
 *.o
 *.a
 *.so
@@ -15,3 +16,6 @@
 /dist/
 .DS_Store
 node_modules/
+
+# Local CLI replay recordings can include project paths and program inputs.
+/.slime/runs/

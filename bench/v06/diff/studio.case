@@ -1,0 +1,5 @@
+case v1 studio_selection
+init studio_init
+watch state.nodes.0.kind state.history_cursor
+step cycle studio_cycle_node_kind u32:0
+step undo studio_undo

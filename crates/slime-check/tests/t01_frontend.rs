@@ -312,3 +312,30 @@ fn edition_v04_warns_w0101_only_for_in_scope_bindings_and_not_in_v05() {
         );
     }
 }
+
+#[test]
+fn fixed_clock_requires_one_f32_delta_and_accepts_legacy_zero() {
+    for argument in ["dt: 0.5", "1.0 / 60.0", "dt: delta", "0", "dt: 0", "0f32"] {
+        let src = format!(
+            "fn tick(delta: f32) -> f32 {{ with {{ Clock.Fixed({argument}) }} {{ Clock.delta_secs() }} }}"
+        );
+        let errors = check_errors(&src);
+        assert!(errors.is_empty(), "{src}: {errors:?}");
+    }
+
+    for (argument, code) in [
+        ("", "E0309"),
+        ("dt: 0.5, dt: 0.6", "E0309"),
+        ("step: 0.5", "E0309"),
+        ("mut delta", "E0309"),
+        ("true", "E0301"),
+        ("dt: 0.125f64", "E0301"),
+        ("0i32", "E0301"),
+        ("1", "E0301"),
+    ] {
+        let src = format!("fn tick(mut delta: f32) {{ with {{ Clock.Fixed({argument}) }} {{}} }}");
+        let errors = check_errors(&src);
+        assert_eq!(errors.len(), 1, "{src}: {errors:?}");
+        assert_eq!(errors[0].code.map(|c| c.as_str()), Some(code), "{src}: {errors:?}");
+    }
+}

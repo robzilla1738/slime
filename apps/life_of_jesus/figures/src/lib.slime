@@ -1,0 +1,1291 @@
+//! Carved figures for the twelve scenes. Local +Z faces forward. Distances
+//! are in metres at full scale, before placing a figure in its tableau.
+
+use sculpt.{Mesh, new_mesh, ball, oval, rod, tube, taper, block, tri, quad, smooth, rgb, unit, normal}
+
+const TAU: f32 = 6.2831853
+
+const LINEN: i32 = 0xFFF3D7
+
+const OCHRE: i32 = 0xC68336
+
+const GOLD: i32 = 0xF5C26B
+
+const MADDER: i32 = 0xA33227
+
+const INDIGO: i32 = 0x265697
+
+const IVORY: i32 = 0xFFFFF7
+
+const LEATHER: i32 = 0x593120
+
+const WALNUT: i32 = 0x35221E
+
+const SKIN: i32 = 0xD49A71
+
+@copy
+struct Frame {
+    origin: vec3,
+    right: vec3,
+    up: vec3,
+    front: vec3,
+    size: f32,
+}
+
+fn frame(origin: vec3, yaw: f32, size: f32) -> Frame {
+    Frame { origin, right: vec3(yaw.cos(), 0.0, -yaw.sin()) * size, up: vec3(0.0, size, 0.0), front: vec3(yaw.sin(), 0.0, yaw.cos()) * size, size }
+}
+
+impl Frame {
+    fn at(self, x: f32, y: f32, z: f32) -> vec3 {
+        self.origin + self.right * x + self.up * y + self.front * z
+    }
+
+    fn bowed(self, y: f32, z: f32, angle: f32) -> Frame {
+        Frame { origin: self.at(0.0, y, z), right: self.right, up: self.up * angle.cos() + self.front * angle.sin(), front: self.front * angle.cos() - self.up * angle.sin(), size: self.size }
+    }
+}
+
+fn section(f: Frame, row: vec4, angle: f32, folds: f32) -> vec3 {
+    let shift = row.x * 1.4 + (angle * 3.0 - row.x).sin()
+    let wave = (9.0 * angle + shift).cos() * 0.72 + (14.0 * angle + 1.54 * shift + row.x).cos() * 0.28
+    let radius = 1.0 + folds * wave
+    let lift = folds * 0.19 * (2.0 * angle + row.x).sin()
+    f.at(angle.sin() * row.z * radius, row.x + lift, row.y + angle.cos() * row.w * radius)
+}
+
+fn loft(mut mesh: Mesh, f: Frame, profile: [vec4], color: vec3, folds: f32, gap: f32, sides: i32) {
+    let count = profile.len().to_i32()
+    let mut last = [vec3(0.0, 0.0, 0.0); 49]
+    let mut normals = [vec3(0.0, 0.0, 0.0); 49]
+    for i in 0..count {
+        let row = profile[i]
+        let before = profile[if i > 0 {
+            i - 1
+        } else {
+            i
+        }]
+        let after = profile[if i + 1 < count {
+            i + 1
+        } else {
+            i
+        }]
+        let mut left = f.origin
+        let mut normal_left = f.up
+        let mut lower = f.origin
+        let mut normal_lower = f.up
+        for j in 0..sides + 1 {
+            let a = gap + (TAU - 2.0 * gap) * j.to_f32() / sides.to_f32()
+            let point = section(f, row, a, folds)
+            let tangent = section(f, row, a + 0.025, folds) - section(f, row, a - 0.025, folds)
+            let rise = section(f, after, a, folds) - section(f, before, a, folds)
+            let normal = normal(tangent, rise)
+            if i > 0 && j > 0 {
+                let stripe = if gap > 0.0 && (j == 1 || j == sides) {
+                    rgb(GOLD) * 0.86
+                } else {
+                    color
+                }
+                smooth(mut mesh, lower, last[j], point, normal_lower, normals[j], normal, stripe)
+                smooth(mut mesh, lower, point, left, normal_lower, normal, normal_left, stripe)
+            }
+            lower = last[j]
+            normal_lower = normals[j]
+            last[j] = point
+            normals[j] = normal
+            left = point
+            normal_left = normal
+        }
+    }
+}
+
+fn line(mut mesh: Mesh, points: [vec3], radius: f32, color: vec3) {
+    for j in 1..points.len().to_i32() {
+        taper(mut mesh, points[j - 1], points[j], radius, radius, color, 5)
+    }
+}
+
+fn rope(mut mesh: Mesh, a: vec3, b: vec3, sag: f32, width: f32, color: vec3) {
+    let mut last = a
+    for i in 1i32..13 {
+        let t = i.to_f32() / 12.0
+        let p = a + (b - a) * t - vec3(0.0, 4.0 * t * (1.0 - t) * sag, 0.0)
+        taper(mut mesh, last, p, width, width, color, 5)
+        last = p
+    }
+}
+
+const CHRIST: i32 = 1
+
+const MARY: i32 = 2
+
+const JOSEPH: i32 = 3
+
+const ELDER: i32 = 4
+
+const BOY: i32 = 5
+
+const DISCIPLE: i32 = 6
+
+const WOMAN: i32 = 7
+
+@copy
+struct Figure {
+    base: Frame,
+    role: i32,
+    skin: vec3,
+    tunic: vec3,
+    mantle: vec3,
+    hair: vec3,
+}
+
+fn person(at: vec3, yaw: f32, size: f32, role: i32, tunic: i32, mantle: i32) -> Figure {
+    let tone = if role == MARY || role == BOY {
+        0xF1BA94
+    } else if role == DISCIPLE {
+        0xBF875E
+    } else {
+        SKIN
+    }
+    let hair = if role == ELDER {
+        0xBBAE97
+    } else if role == CHRIST {
+        0x3B251F
+    } else {
+        WALNUT
+    }
+    Figure { base: frame(at, yaw, size), role, skin: rgb(tone), tunic: rgb(tunic), mantle: rgb(mantle), hair: rgb(hair) }
+}
+
+fn eye(mut mesh: Mesh, p: Figure, f: Frame, side: f32) {
+    let s = f.size
+    let inner = f.at(side * 0.016, -0.003, 0.094)
+    let outer = f.at(side * 0.051, -0.001, 0.079)
+    let lid = f.at(side * 0.033, -0.005, 0.091)
+    let brow = f.at(side * 0.036, 0.023, 0.094)
+    let arch = f.at(side * 0.012, 0.016, 0.102)
+    let taper_at = f.at(side * 0.064, 0.014, 0.068)
+    let dark = rgb(0x37221D)
+    taper(mut mesh, arch, brow, 0.0038 * s, 0.0046 * s, p.hair, 6)
+    taper(mut mesh, brow, taper_at, 0.0046 * s, 0.0012 * s, p.hair, 6)
+    if f.front.y < -0.336 * s {
+        line(mut mesh, [inner, lid, outer], 0.0028 * s, dark)
+        return
+    }
+    let upper = f.at(side * 0.033, 0.004, 0.091)
+    let iris = f.at(side * 0.033, -0.001, 0.093)
+    let white = rgb(0xE4CBAC)
+    tri(mut mesh, inner, upper, lid, white)
+    tri(mut mesh, upper, outer, lid, white)
+    taper(mut mesh, iris, iris + f.front * 0.0017, 0.0055 * s, 0.0055 * s, rgb(0x2D1C17), 8)
+    line(mut mesh, [inner, upper, outer], 0.0025 * s, dark)
+    line(mut mesh, [inner, lid, outer], 0.0016 * s, p.skin * 0.78)
+    let catchlight = iris + f.front * 0.002 - f.right * 0.002 + f.up * 0.001
+    taper(mut mesh, catchlight, catchlight + f.front * 0.001, 0.0014 * s, 0.0011 * s, rgb(IVORY), 5)
+}
+
+fn face(mut mesh: Mesh, p: Figure, f: Frame) {
+    let skin = p.skin
+    let scale = f.size
+    let beard = p.role != MARY && p.role != WOMAN && p.role != BOY
+    let jaw = if beard {
+        0.069
+    } else {
+        0.059
+    }
+    loft(mut mesh, f, [vec4(-0.119, 0.055, 0.018, 0.025), vec4(-0.108, 0.045, 0.041, 0.049), vec4(-0.094, 0.023, 0.054, 0.076), vec4(-0.079, 0.024, jaw, 0.074), vec4(-0.06, 0.019, jaw + 0.009, 0.084), vec4(-0.031, 0.01, 0.08, 0.09), vec4(-0.017, 0.009, 0.085, 0.089), vec4(0.0, 0.002, 0.084, 0.093), vec4(0.022, -0.003, 0.086, 0.105), vec4(0.046, -0.006, 0.086, 0.105), vec4(0.077, -0.012, 0.081, 0.101), vec4(0.116, -0.022, 0.058, 0.073), vec4(0.131, -0.022, 0.002, 0.003)], skin, 0.0, 0.0, 24)
+    let nose = if beard {
+        0.017
+    } else {
+        0.012
+    }
+    loft(mut mesh, f, [vec4(-0.047, 0.097, 0.005, 0.009), vec4(-0.041, 0.102, nose, 0.018), vec4(-0.033, 0.106, nose * 0.91, nose + 0.004), vec4(-0.006, 0.094, 0.01, 0.018), vec4(0.014, 0.092, 0.014, 0.012), vec4(0.023, 0.089, 0.017, 0.011)], skin, 0.0, 0.0, 12)
+    let lip = if beard {
+        rgb(0xA65943)
+    } else {
+        rgb(0xBB6250)
+    }
+    let center = f.at(0.0, -0.067, 0.104)
+    for i in 0i32..2 {
+        let s = i.to_f32() * 2.0 - 1.0
+        eye(mut mesh, p, f, s)
+        let corner = f.at(0.024 * s, -0.063, 0.097)
+        taper(mut mesh, center - f.up * 0.002, corner, 0.004 * scale, 0.001 * scale, lip, 6)
+        line(mut mesh, [center + f.up * 0.002, f.at(s * 0.008, -0.063, 0.105), corner], 0.0026 * scale, lip * 0.83)
+        let wing = f.at(0.012 * s, -0.041, 0.108)
+        taper(mut mesh, wing, wing + f.right * (0.006 * s), 0.006 * scale, 0.004 * scale, skin * 0.945, 7)
+        if beard {
+            let mid = f.at(0.026 * s, -0.058, 0.104)
+            taper(mut mesh, f.at(0.003 * s, -0.053, 0.107), mid, 0.006 * scale, 0.009 * scale, p.hair, 7)
+            taper(mut mesh, mid, f.at(0.042 * s, -0.087, 0.089), 0.009 * scale, 0.013 * scale, p.hair, 7)
+            taper(mut mesh, f.at(0.078 * s, -0.007, 0.032), f.at(0.059 * s, -0.087, 0.051), 0.01 * scale, 0.028 * scale, p.hair, 8)
+        }
+    }
+    if beard {
+        let length = if p.role == ELDER {
+            0.24
+        } else {
+            0.154
+        }
+        loft(mut mesh, f, [vec4(-length, 0.059, 0.013, 0.012), vec4(-0.132, 0.068, 0.046, 0.043), vec4(-0.114, 0.052, 0.059, 0.061), vec4(-0.092, 0.039, 0.071, 0.066), vec4(-0.075, 0.034, 0.078, 0.063), vec4(-0.060, 0.026, 0.079, 0.046)], p.hair, 0.081, 0.0, 32)
+        for i in 0i32..11 {
+            let t = i.to_f32() * 0.2 - 1.0
+            let tone = p.hair * (0.98 + 0.16 * (21.0 * t).sin())
+            let tip = f.at(0.045 * t, -length + t * t * 0.029, 0.074 - t * t * 0.013)
+            let jaw_at = f.at(0.052 * t, -0.114, 0.11 - t * t * 0.037)
+            let top = f.at(0.068 * t, -0.089 + 0.029 * t * t, 0.103 - t * t * 0.048)
+            tube(mut mesh, top, jaw_at, 0.004 * scale, 0.008 * scale, tone, 5)
+            tube(mut mesh, jaw_at, tip, 0.008 * scale, 0.001 * scale, tone, 5)
+        }
+    }
+}
+
+fn veil(mut mesh: Mesh, body: Frame, head: Frame, cloth: vec3) {
+    let brow = vec4(-0.062, 0.0, 0.125, 0.154)
+    let neck = vec4(1.549, 0.006, 0.26, 0.205)
+    loft(mut mesh, head, [brow, vec4(0.013, -0.001, 0.121, 0.149), vec4(0.08, -0.008, 0.116, 0.148), vec4(0.135, -0.009, 0.092, 0.109), vec4(0.166, -0.016, 0.004, 0.006)], cloth, 0.047, 0.91, 36)
+    for i in 0i32..36 {
+        let a = 0.91 + (TAU - 1.82) * i.to_f32() / 36.0
+        let b = a + (TAU - 1.82) / 36.0
+        let dye = if i == 0 || i == 35 {
+            rgb(GOLD)
+        } else {
+            cloth
+        }
+        quad(mut mesh, section(body, neck, a, 0.073), section(body, neck, b, 0.073), section(head, brow, b, 0.047), section(head, brow, a, 0.047), dye)
+    }
+    let mut last = body.origin
+    let mut hem = body.origin
+    let mut shoulder = body.origin
+    for i in 0i32..37 {
+        let angle = 0.91 + (TAU - 1.82) * i.to_f32() / 36.0
+        let drape = 1.368 - 0.227 * angle.cos() * angle.cos()
+        let curve = section(body, vec4(1.468, 0.004, 0.361, 0.248), angle, 0.073)
+        let edge = section(body, vec4(drape, -0.012, 0.377, 0.278), angle, 0.073)
+        let high = section(body, neck, angle, 0.073)
+        if i > 0 {
+            let dye = if i == 1 || i == 36 {
+                rgb(GOLD)
+            } else {
+                cloth
+            }
+            quad(mut mesh, last, high, curve, shoulder, dye)
+            quad(mut mesh, shoulder, curve, edge, hem, dye)
+        }
+        last = high
+        shoulder = curve
+        hem = edge
+    }
+}
+
+fn tresses(mut mesh: Mesh, p: Figure, f: Frame) {
+    let length = if p.role == CHRIST {
+        0.255
+    } else if p.role == BOY {
+        0.102
+    } else {
+        0.149
+    }
+    loft(mut mesh, f, [vec4(-length, -0.059, 0.103, 0.087), vec4(-length * 0.80, -0.043, 0.126, 0.104), vec4(-length * 0.53, -0.064, 0.112, 0.092), vec4(-0.026, -0.031, 0.105, 0.104), vec4(0.051, -0.018, 0.106, 0.117), vec4(0.09, -0.021, 0.094, 0.117), vec4(0.13, -0.018, 0.061, 0.079)], p.hair, 0.077, 1.13, 32)
+    for j in 0i32..2 {
+        let side = 2.0 * j.to_f32() - 1.0
+        let locks: i32 = if p.role == CHRIST {
+            10
+        } else {
+            5
+        }
+        for i in 0..locks {
+            let t = i.to_f32() / locks.to_f32()
+            let angle = t * 1.471
+            let d = (7.1 * t + side).sin()
+            let x = angle.cos() * side
+            let z = angle.sin()
+            let color = p.hair * (1.02 + 0.24 * (i.to_f32() * 2.43 + side).sin())
+            let r = (0.018 + d * 0.003) * f.size
+            let roots = [f.at(side * 0.006, 0.074 + 0.083 * z, 0.095 - 0.12 * z), f.at(0.046 * side, 0.089 + 0.044 * z, 0.081 - 0.124 * z), f.at((0.087 - 0.042 * z * z) * side, 0.066 + 0.028 * z, 0.059 - 0.158 * z), f.at(0.099 * x, 0.019, 0.041 - 0.171 * z), f.at(0.108 * x + 0.006 * d, -length * 0.35, 0.024 - 0.163 * z + 0.021 * d), f.at(0.118 * x - 0.011 * d, -length * 0.66, 0.043 - 0.196 * z), f.at(0.124 * x + 0.012 * d, -length * 0.847, 0.028 - 0.18 * z + 0.022 * d), f.at(0.108 * x + 0.006 * d, -length + 0.019 * d, 0.057 - 0.188 * z)]
+            for k in 0i32..7 {
+                let ra = if k == 0 {
+                    r * 0.44
+                } else {
+                    r
+                }
+                let rb = if k == 6 {
+                    r * 0.13
+                } else {
+                    r
+                }
+                tube(mut mesh, roots[k], roots[k + 1], ra, rb, color, 6)
+            }
+        }
+    }
+}
+
+fn portrait(mut mesh: Mesh, p: Figure, bow: f32) {
+    let b = p.base
+    let mut f = b.bowed(1.72, 0.035, bow)
+    if p.role == MARY {
+        let head = b.bowed(1.707, 0.081, bow)
+        let right = head.right * 0.975 - head.front * 0.222
+        f.right = right * 0.99 + head.up * 0.14
+        f.up = head.up * 0.99 - right * 0.14
+        f.front = head.front * 0.975 + head.right * 0.222
+    }
+    taper(mut mesh, b.at(0.0, 1.49, -0.01), f.at(0.0, -0.063, 0.0), b.size * 0.076, b.size * 0.063, p.skin, 12)
+    face(mut mesh, p, f)
+    let covered = p.role == MARY || p.role == WOMAN || p.role == JOSEPH || p.role == ELDER
+    let crown = if covered && p.role != MARY {
+        rgb(LINEN)
+    } else {
+        p.hair
+    }
+    loft(mut mesh, f, [vec4(0.066, -0.015, 0.099, 0.112), vec4(0.087, -0.012, 0.096, 0.114), vec4(0.112, -0.016, 0.084, 0.102), vec4(0.135, -0.014, 0.059, 0.083), vec4(0.147, -0.016, 0.037, 0.051), vec4(0.152, -0.018, 0.003, 0.004)], crown, 0.05, 0.0, 32)
+    if covered {
+        let hood = if p.role == MARY {
+            rgb(IVORY)
+        } else if p.role == WOMAN {
+            p.mantle
+        } else {
+            p.tunic
+        }
+        veil(mut mesh, b, f, hood)
+        if p.role == MARY || p.role == WOMAN {
+            for j in 0i32..2 {
+                let s = 2.0 * j.to_f32() - 1.0
+                let a = f.at(0.0, 0.082, 0.088)
+                let b = f.at(s * 0.062, 0.061, 0.077)
+                let c = f.at(s * 0.088, 0.014, 0.041)
+                let d = f.at(s * 0.094, -0.103, 0.059)
+                tube(mut mesh, a, b, 0.014 * f.size, 0.021 * f.size, p.hair, 9)
+                tube(mut mesh, b, c, 0.021 * f.size, 0.018 * f.size, p.hair, 9)
+                tube(mut mesh, c, d, 0.018 * f.size, 0.004 * f.size, p.hair, 9)
+            }
+            loft(mut mesh, f, [vec4(0.098, -0.009, 0.12, 0.144), vec4(0.131, -0.009, 0.107, 0.129), vec4(0.159, -0.011, 0.074, 0.093), vec4(0.175, -0.016, 0.04, 0.048), vec4(0.178, -0.016, 0.004, 0.005)], hood, 0.022, 0.0, 32)
+        }
+        if p.role == JOSEPH || p.role == ELDER {
+            for i in 0i32..2 {
+                let y = 0.06 + i.to_f32() * 0.019
+                loft(mut mesh, f, [vec4(y, -0.006, 0.123, 0.146), vec4(y + 0.017, -0.006, 0.123, 0.145)], rgb(LEATHER), 0.02, 0.0, 20)
+            }
+        }
+        return
+    }
+    tresses(mut mesh, p, f)
+}
+
+const STAND: i32 = 0
+
+const WALK: i32 = 1
+
+const KNEEL: i32 = 2
+
+const SIT: i32 = 3
+
+const RIDE: i32 = 4
+
+const RISING: i32 = 5
+
+fn sandal(mut mesh: Mesh, p: Figure, x: f32, y: f32, z: f32) {
+    let f = p.base
+    let base = f.at(x, y, z)
+    let sole = rgb(LEATHER)
+    let foot = Frame { origin: base, right: f.right, up: f.up, front: f.front, size: f.size }
+    loft(mut mesh, foot, [vec4(-0.049, 0.086, 0.047, 0.137), vec4(-0.043, 0.085, 0.061, 0.155), vec4(-0.021, 0.085, 0.063, 0.156), vec4(-0.017, 0.085, 0.011, 0.021)], sole, 0.0, 0.0, 18)
+    loft(mut mesh, foot, [vec4(-0.022, 0.084, 0.051, 0.138), vec4(0.003, 0.084, 0.057, 0.135), vec4(0.031, 0.046, 0.055, 0.103), vec4(0.067, 0.006, 0.046, 0.061), vec4(0.084, 0.0, 0.031, 0.037)], p.skin, 0.0, 0.0, 16)
+    for i in 0i32..2 {
+        let strap = base + f.front * (0.06 + i.to_f32() * 0.097)
+        let rise = f.up * (0.063 - i.to_f32() * 0.037)
+        line(mut mesh, [strap - f.right * 0.056, strap + rise - f.right * 0.037, strap + rise + f.right * 0.037, strap + f.right * 0.056], 0.011 * f.size, sole)
+    }
+}
+
+fn bare_foot(mut mesh: Mesh, f: Frame, heel: vec3, side: f32, skin: vec3) {
+    let foot = Frame { origin: heel, right: f.right, up: f.up, front: f.front, size: f.size }
+    loft(mut mesh, foot, [vec4(-0.123, 0.096, 0.046, 0.018), vec4(-0.101, 0.084, 0.054, 0.033), vec4(-0.069, 0.064, 0.049, 0.041), vec4(-0.031, 0.034, 0.042, 0.049), vec4(-0.006, 0.009, 0.037, 0.049), vec4(0.029, 0.0, 0.037, 0.046), vec4(0.052, 0.0, 0.032, 0.035)], skin, 0.0, 0.0, 16)
+    for k in 0i32..5 {
+        let t = k.to_f32()
+        let root = foot.at((t - 2.0) * side * 0.02, -0.11, 0.09)
+        let end = root + f.front * 0.038 - f.up * (0.047 - t * 0.005)
+        taper(mut mesh, root, end, (0.014 - t * 0.001) * f.size, (0.012 - t * 0.001) * f.size, skin, 7)
+    }
+}
+
+fn skirt(mut mesh: Mesh, p: Figure, pose: i32) {
+    let f = p.base
+    if pose == KNEEL {
+        loft(mut mesh, f, [vec4(0.494, -0.1, 0.332, 0.493), vec4(0.555, -0.09, 0.287, 0.415), vec4(0.675, 0.04, 0.241, 0.331), vec4(0.754, 0.09, 0.225, 0.288), vec4(0.863, 0.02, 0.201, 0.206), vec4(0.998, 0.0, 0.201, 0.158), vec4(1.106, 0.0, 0.181, 0.15)], p.tunic, 0.124, 0.0, 44)
+        return
+    }
+    let seated = pose == SIT || pose == RIDE
+    let floor = if seated {
+        max(0.0, -f.origin.y / f.size)
+    } else {
+        0.0
+    }
+    let stride = if pose == WALK {
+        0.19
+    } else {
+        0.025
+    }
+    for i in 0i32..2 {
+        let s = i.to_f32() * 2.0 - 1.0
+        let spread = if pose == RIDE {
+            0.293
+        } else {
+            0.122
+        }
+        let z = if seated {
+            0.335
+        } else {
+            s * stride
+        }
+        let x = s * spread
+        if pose == RISING {
+            let heel = f.at(x * 0.58, 0.126 + 0.027 * s, z * 1.904)
+            taper(mut mesh, f.at(x, 0.278, z), heel, 0.054 * f.size, 0.034 * f.size, p.skin, 12)
+            bare_foot(mut mesh, f, heel, s, p.skin)
+            continue
+        }
+        sandal(mut mesh, p, x, floor + 0.051, z)
+        taper(mut mesh, f.at(x, floor + 0.073, z), f.at(x, floor + 0.321, z), f.size * 0.044, f.size * 0.063, p.skin, 9)
+    }
+    if seated {
+        let width = if pose == RIDE {
+            0.424
+        } else {
+            0.251
+        }
+        loft(mut mesh, f, [vec4(floor + 0.123, 0.337, width * 1.02, 0.206), vec4(floor + 0.195, 0.328, width * 0.986, 0.197), vec4(0.614, 0.344, width * 0.939, 0.169), vec4(0.772, 0.284, width * 0.953, 0.249), vec4(0.877, 0.177, width * 0.903, 0.366), vec4(0.95, 0.15, width * 0.79, 0.327), vec4(1.026, 0.0, 0.209, 0.196), vec4(1.093, 0.0, 0.177, 0.144)], p.tunic, 0.079, 0.0, 36)
+    } else {
+        loft(mut mesh, f, [vec4(0.136, -0.037, 0.278, 0.273 + stride * 0.79), vec4(0.214, -0.019, 0.256, 0.242 + stride * 0.79), vec4(0.422, 0.002, 0.234, 0.198 + stride * 0.63), vec4(0.565, 0.03, 0.224, 0.182 + stride * 0.49), vec4(0.741, 0.0, 0.215, 0.173 + stride * 0.22), vec4(0.918, -0.01, 0.201, 0.179), vec4(1.043, 0.0, 0.185, 0.153), vec4(1.105, 0.0, 0.168, 0.134)], p.tunic, 0.129, 0.0, 40)
+    }
+}
+
+fn dress(mut mesh: Mesh, p: Figure, pose: i32, bow: f32) {
+    let f = p.base
+    skirt(mut mesh, p, pose)
+    let belly = if p.role == MARY && pose == SIT {
+        0.103
+    } else {
+        0.0
+    }
+    loft(mut mesh, f, [vec4(1.024, 0.0, 0.194, 0.17), vec4(1.096, belly * 0.5, 0.192, 0.166 + belly * 0.5), vec4(1.167, belly * 0.5, 0.183, 0.162 + belly * 0.5), vec4(1.278, 0.0, 0.189, 0.157), vec4(1.423, 0.009, 0.227, 0.144), vec4(1.49, 0.0, 0.224, 0.124), vec4(1.537, 0.0, 0.147, 0.114), vec4(1.569, 0.0, 0.075, 0.082)], p.tunic, 0.064, 0.0, 36)
+    let hem = if pose == KNEEL {
+        0.50
+    } else if pose == SIT || pose == RIDE {
+        0.61
+    } else {
+        0.16
+    }
+    let trail = if pose == WALK {
+        0.33
+    } else {
+        0.18
+    }
+    let shoulder = if p.role == MARY || p.role == WOMAN || p.role == ELDER || p.role == JOSEPH {
+        0.247
+    } else {
+        0.292
+    }
+    loft(mut mesh, f, [vec4(hem, -trail, 0.358, 0.283), vec4(hem + 0.126, -trail * 0.82, 0.337, 0.286), vec4(0.81, -0.087, 0.293, 0.26), vec4(0.96, -0.042, 0.281, 0.242), vec4(1.16, -0.033, 0.279, 0.212), vec4(1.35, -0.017, 0.286, 0.203), vec4(1.478, -0.006, shoulder, 0.177), vec4(1.528, 0.0, shoulder * 0.866, 0.157), vec4(1.588, 0.007, 0.106, 0.108)], p.mantle, 0.099, 0.93, 42)
+    let belt = if p.role == CHRIST {
+        rgb(GOLD) * 0.89
+    } else {
+        rgb(LEATHER)
+    }
+    if belly == 0.0 {
+        loft(mut mesh, f, [vec4(1.051, 0.0, 0.204, 0.181), vec4(1.076, 0.0, 0.211, 0.186), vec4(1.091, 0.0, 0.205, 0.184), vec4(1.114, 0.0, 0.202, 0.178)], belt, 0.025, 0.0, 36)
+        let knot = f.at(-0.034, 1.084, 0.183)
+        ball(mut mesh, knot, 0.029 * f.size, belt)
+        line(mut mesh, [knot, f.at(-0.062, 1.017, 0.185), f.at(-0.071, 0.956, 0.181), f.at(-0.057, 0.887, 0.187), f.at(-0.051, 0.779, 0.201)], 0.015 * f.size, belt)
+        line(mut mesh, [knot, f.at(-0.014, 1.022, 0.194), f.at(0.011, 0.961, 0.196), f.at(0.017, 0.884, 0.194)], 0.013 * f.size, belt)
+    }
+    for i in 0i32..2 {
+        let side = i.to_f32() * 2.0 - 1.0
+        line(mut mesh, [f.at(side * 0.106, 1.551, 0.085), f.at(side * 0.089, 1.53, 0.114), f.at(side * 0.057, 1.496, 0.128), f.at(0.0, 1.466, 0.148)], 0.009 * f.size, rgb(GOLD))
+    }
+    portrait(mut mesh, p, bow)
+}
+
+const RESTING: i32 = 0
+
+const OPEN: i32 = 1
+
+const GRIP: i32 = 2
+
+fn hand(mut mesh: Mesh, p: Figure, elbow: vec3, palm: vec3, side: f32, gesture: i32) {
+    let s = p.base.size
+    let dir = unit(palm - elbow) * s
+    let mut across = normal(dir, p.base.front)
+    if across.dot(across) < 0.9 {
+        across = p.base.right / s
+    }
+    across = across * s * side
+    let inward = normal(dir, across) * s * side
+    let wrist = Frame { origin: palm, right: across, up: dir, front: inward, size: s }
+    loft(mut mesh, wrist, [vec4(-0.091, 0.0, 0.029, 0.025), vec4(-0.059, 0.0, 0.037, 0.021), vec4(-0.026, 0.0, 0.044, 0.019), vec4(0.003, 0.0, 0.042, 0.014), vec4(0.009, 0.0, 0.036, 0.006)], p.skin, 0.0, 0.0, 12)
+    for j in 0i32..4 {
+        let t = j.to_f32() - 1.5
+        let length = 0.081 - t * t * 0.007 - t * 0.005
+        let curl = if gesture == GRIP {
+            1.01
+        } else if gesture == OPEN {
+            0.041 + t * 0.056
+        } else {
+            0.211 + t * 0.083
+        }
+        let spread = if gesture == OPEN {
+            0.15 * t
+        } else {
+            0.014 * t
+        }
+        let root = wrist.at(t * 0.019, 0.0, 0.0)
+        let joint = root + (dir * curl.cos() + inward * curl.sin() + across * spread) * (length * 0.54)
+        let tip = joint + (dir * (curl * 2.41).cos() + inward * (curl * 2.41).sin() + across * spread) * (length * 0.46)
+        taper(mut mesh, root, joint, 0.0104 * s, 0.0094 * s, p.skin, 6)
+        taper(mut mesh, joint, tip, 0.0094 * s, 0.007 * s, p.skin, 6)
+    }
+    let joint = wrist.at(-0.048, -0.027, 0.017)
+    let thumb = if gesture == GRIP {
+        wrist.at(-0.012, 0.009, 0.031)
+    } else {
+        wrist.at(-0.067, 0.015, 0.03)
+    }
+    taper(mut mesh, palm - dir * 0.055, joint, 0.021 * s, 0.016 * s, p.skin, 8)
+    taper(mut mesh, joint, thumb, 0.016 * s, 0.009 * s, p.skin, 7)
+}
+
+fn arm(mut mesh: Mesh, p: Figure, side: f32, elbow: vec3, palm: vec3) {
+    reach(mut mesh, p, side, elbow, palm, RESTING)
+}
+
+fn reach(mut mesh: Mesh, p: Figure, side: f32, elbow: vec3, palm: vec3, gesture: i32) {
+    let f = p.base
+    let shoulder = f.at(0.192 * side, 1.453, 0.006)
+    let s = f.size
+    let upper = unit(elbow - shoulder)
+    let outside = if upper.y.abs() > 0.92 {
+        normal(upper, f.front)
+    } else {
+        normal(upper, f.up)
+    }
+    let sleeve = Frame { origin: shoulder, right: outside * s, up: upper * s, front: normal(outside, upper) * s, size: s }
+    let span = (elbow - shoulder).len() / s
+    loft(mut mesh, sleeve, [vec4(-0.047, 0.0, 0.065, 0.071), vec4(0.01, 0.0, 0.106, 0.102), vec4(span * 0.25, 0.0, 0.11, 0.115), vec4(span * 0.58, -0.009, 0.094, 0.097), vec4(span * 0.83, 0.0, 0.103, 0.112), vec4(span, 0.0, 0.091, 0.089)], p.mantle, 0.086, 0.0, 20)
+    ball(mut mesh, elbow, 0.096 * s, p.mantle)
+    let axis = palm - elbow
+    let length = axis.dot(axis).sqrt()
+    let u = unit(axis)
+    let right = if u.y.abs() > 0.92 {
+        normal(u, f.front)
+    } else {
+        normal(u, f.up)
+    }
+    let cuff = Frame { origin: elbow, right: right * s, up: u * s, front: normal(right, u) * s, size: s }
+    let h = max(0.108, length / s - 0.119)
+    loft(mut mesh, cuff, [vec4(-0.03, 0.0, 0.09, 0.09), vec4(h * 0.22, 0.0, 0.112, 0.112), vec4(h * 0.53, 0.0, 0.104, 0.103), vec4(h * 0.824, 0.0, 0.092, 0.098), vec4(h, 0.0, 0.087, 0.092)], p.tunic, 0.091, 0.0, 20)
+    tube(mut mesh, cuff.at(0.0, h - 0.009, 0.0), cuff.at(0.0, h + 0.009, 0.0), 0.094 * s, 0.091 * s, rgb(GOLD), 16)
+    taper(mut mesh, cuff.at(0.0, h - 0.049, 0.0), cuff.at(0.0, h - 0.047, 0.0), 0.09 * s, 0.089 * s, p.tunic * 0.58, 12)
+    taper(mut mesh, elbow, palm - u * (0.052 * s), 0.065 * s, 0.035 * s, p.skin, 10)
+    hand(mut mesh, p, elbow, palm, side, gesture)
+}
+
+fn folded(mut mesh: Mesh, p: Figure, height: f32) {
+    let f = p.base
+    for j in 0i32..2 {
+        let side = j.to_f32() * 2.0 - 1.0
+        arm(mut mesh, p, side, f.at(0.273 * side, 1.154, 0.115), f.at(0.035 * side, height, 0.301))
+    }
+}
+
+fn blessings(mut mesh: Mesh, p: Figure, lift: f32) {
+    let f = p.base
+    for j in 0i32..2 {
+        let side = j.to_f32() * 2.0 - 1.0
+        reach(mut mesh, p, side, f.at(0.49 * side, 1.40 + lift * 0.4, 0.09), f.at(0.768 * side, 1.445 + lift, 0.215), OPEN)
+    }
+}
+
+fn lamp(mut mesh: Mesh, c: vec3, size: f32) {
+    let up = vec3(0.0, size, 0.0)
+    let brass = rgb(0xB47B34)
+    let iron = rgb(WALNUT)
+    let floor = c - up * 0.108
+    let top = c + up * 0.109
+    taper(mut mesh, floor - up * 0.022, floor, size * 0.091, size * 0.081, brass, 8)
+    taper(mut mesh, floor, top, size * 0.061, size * 0.071, vec3(1.87, 0.87, 0.42), 8)
+    taper(mut mesh, top, top + up * 0.061, size * 0.098, size * 0.024, brass, 8)
+    for i in 0i32..4 {
+        let a = i.to_f32() * 1.5708 + 0.45
+        let edge = vec3(a.sin(), 0.0, a.cos()) * size
+        rod(mut mesh, floor + edge * 0.065, top + edge * 0.076, size * 0.008, iron)
+    }
+    let rim = vec3(0.057, 0.0, 0.0) * size
+    line(mut mesh, [top - rim, top - rim + up * 0.104, top + up * 0.144, top + rim + up * 0.104, top + rim], size * 0.009, iron)
+}
+
+fn donkey_leg(mut mesh: Mesh, f: Frame, s: f32, fore: bool) {
+    let coat = rgb(0x786C62)
+    let sock = rgb(0xCFBFA1)
+    let shoe = rgb(0x3F3631)
+    let hip = if fore {
+        0.335
+    } else {
+        -0.393
+    }
+    let hock = if fore {
+        0.358 + s * 0.077
+    } else {
+        -0.47 - s * 0.035
+    }
+    let step = if fore {
+        s * 0.16
+    } else {
+        -s * 0.135
+    }
+    let lift = if fore && s < 0.0 {
+        0.088
+    } else {
+        0.0
+    }
+    let offset = step + if fore {
+        0.348
+    } else {
+        -0.42
+    }
+    let leg = Frame { origin: f.at(s * 0.143, 0.0, 0.0), right: f.right, up: f.up, front: f.front, size: 1.0 }
+    let heel = leg.at(0.0, 0.145 + lift, offset)
+    let ankle = heel + f.front * 0.04 - f.up * 0.061
+    let sole = ankle + f.front * 0.024 - f.up * 0.081
+    let knee = (hip + hock) * 0.5 + if fore {
+        -0.042
+    } else {
+        0.111
+    }
+    let width = if fore {
+        0.113
+    } else {
+        0.163
+    }
+    loft(mut mesh, leg, [vec4(0.415, 0.8 * hock + 0.2 * offset, 0.041, 0.045), vec4(0.46, hock, 0.052, 0.061), vec4(0.502, hock, 0.054, 0.064), vec4(0.595, (hock + knee) * 0.48, 0.057, 0.086), vec4(0.672, knee - 0.021, 0.078, width * 0.807), vec4(0.743, knee + 0.006, 0.095, width * 0.916), vec4(0.86, hip, 0.109, width * 1.138), vec4(0.98, hip, 0.072, width * 0.821)], coat, 0.0, 0.0, 16)
+    loft(mut mesh, leg, [vec4(0.083 + lift, offset + 0.04, 0.046, 0.049), vec4(0.132 + lift, offset + 0.009, 0.043, 0.052), vec4(0.16 + lift, offset, 0.041, 0.043), vec4(0.221 + lift, 0.802 * offset + 0.198 * hock, 0.032, 0.035), vec4(0.344 + lift * 0.37, 0.415 * offset + 0.585 * hock, 0.034, 0.039), vec4(0.439, 0.84 * hock + 0.16 * offset, 0.042, 0.047)], sock, 0.0, 0.0, 12)
+    taper(mut mesh, ankle, sole, 0.051, 0.072, shoe, 12)
+    taper(mut mesh, sole, sole + f.up * 0.015, 0.072, 0.071, rgb(0x27201F), 12)
+}
+
+fn donkey(mut mesh: Mesh, center: vec3) -> vec3 {
+    let f = frame(center, 1.345, 1.0)
+    let coat = rgb(0x8C8075)
+    let mane = rgb(0x3F3833)
+    let bridle = rgb(LEATHER)
+    let cream = rgb(0xDDCCB0)
+    let barrel = f.bowed(0.0, 0.0, 1.5707963)
+    loft(mut mesh, barrel, [vec4(-0.62, -0.887, 0.048, 0.073), vec4(-0.574, -0.887, 0.151, 0.168), vec4(-0.474, -0.878, 0.227, 0.24), vec4(-0.365, -0.858, 0.249, 0.275), vec4(-0.188, -0.832, 0.246, 0.269), vec4(0.008, -0.83, 0.253, 0.289), vec4(0.205, -0.854, 0.251, 0.286), vec4(0.355, -0.859, 0.23, 0.303), vec4(0.448, -0.892, 0.186, 0.254), vec4(0.543, -0.924, 0.112, 0.172), vec4(0.562, -0.938, 0.003, 0.008)], coat, 0.0, 0.0, 28)
+    line(mut mesh, [f.at(0.0, 1.011, -0.552), f.at(0.0, 0.911, -0.656), f.at(0.01, 0.614, -0.698), f.at(0.03, 0.412, -0.774)], 0.021, mane)
+    for i in 0i32..12 {
+        let a = i.to_f32() * TAU / 12.0
+        let root = f.at(0.03 + 0.012 * a.cos(), 0.504, -0.753 + 0.01 * a.sin())
+        let bend = f.at(0.05 + 0.034 * a.cos(), 0.349, -0.813 + 0.04 * a.sin())
+        let tip = f.at(0.06 + 0.025 * a.cos(), 0.212 + 0.04 * (3.0 * a).cos(), -0.862 + 0.042 * a.sin())
+        tube(mut mesh, root, bend, 0.007, 0.017, mane, 5)
+        tube(mut mesh, bend, tip, 0.017, 0.002, mane, 5)
+    }
+    loft(mut mesh, f, [vec4(0.82, 0.391, 0.188, 0.145), vec4(0.965, 0.392, 0.189, 0.194), vec4(1.116, 0.43, 0.14, 0.209), vec4(1.264, 0.525, 0.119, 0.159), vec4(1.367, 0.609, 0.102, 0.137), vec4(1.422, 0.681, 0.079, 0.09)], coat, 0.0, 0.0, 22)
+    for i in 0i32..17 {
+        let t = i.to_f32() / 16.0
+        let root = f.at(0.0, 1.072 + 0.327 * t, 0.183 + 0.34 * t)
+        taper(mut mesh, root, root + f.up * (0.089 + 0.015 * (32.0 * t).cos()) - f.front * 0.035, 0.037, 0.012, mane, 6)
+    }
+    let head = f.bowed(1.406, 0.651, 2.33)
+    loft(mut mesh, head, [vec4(-0.071, 0.0, 0.041, 0.071), vec4(0.004, 0.0, 0.104, 0.118), vec4(0.127, 0.03, 0.117, 0.16), vec4(0.225, 0.003, 0.091, 0.114), vec4(0.322, -0.017, 0.072, 0.091), vec4(0.393, -0.02, 0.073, 0.079)], coat, 0.0, 0.0, 20)
+    loft(mut mesh, head, [vec4(0.309, -0.017, 0.074, 0.095), vec4(0.373, -0.025, 0.089, 0.087), vec4(0.42, -0.026, 0.076, 0.075), vec4(0.454, -0.029, 0.041, 0.043), vec4(0.461, -0.028, 0.002, 0.001)], cream, 0.0, 0.0, 20)
+    for i in 0i32..2 {
+        let s = i.to_f32() * 2.0 - 1.0
+        donkey_leg(mut mesh, f, s, true)
+        donkey_leg(mut mesh, f, s, false)
+        let ear = f.at(0.057 * s, 1.443, 0.652)
+        let middle = f.at(0.103 * s, 1.642, 0.609 + s * 0.066)
+        let tip = f.at(0.145 * s, 1.766, 0.588 + s * 0.092)
+        taper(mut mesh, ear, middle, 0.031, 0.046, coat, 9)
+        taper(mut mesh, middle, tip, 0.046, 0.006, mane, 9)
+        taper(mut mesh, ear + f.up * 0.042 + f.front * 0.036, middle + f.front * 0.031, 0.006, 0.025, rgb(0xAD7663), 8)
+        let eye = head.at(0.105 * s, 0.128, -0.032)
+        oval(mut mesh, eye, vec3(0.044, 0.031, 0.012), rgb(0xBFAE94))
+        oval(mut mesh, eye + f.right * (0.011 * s), vec3(0.028, 0.020, 0.017), rgb(0x221A17))
+        ball(mut mesh, eye + f.right * (0.025 * s) + f.up * 0.008, 0.006, rgb(IVORY))
+        oval(mut mesh, head.at(s * 0.066, 0.39, -0.076), vec3(0.012, 0.019, 0.013), mane)
+        line(mut mesh, [head.at(s * 0.075, 0.413, -0.019), head.at(s * 0.059, 0.429, 0.014), head.at(0.0, 0.453, 0.008)], 0.005, mane)
+        let ring = head.at(0.094 * s, 0.306, 0.016)
+        line(mut mesh, [f.at(0.074 * s, 1.503, 0.635), head.at(0.125 * s, 0.096, 0.067), ring, head.at(0.065 * s, 0.302, -0.086), head.at(0.0, 0.298, -0.117)], 0.013, bridle)
+        ball(mut mesh, ring, 0.019, rgb(GOLD))
+        let corner = f.at(0.276 * s, 0.733, -0.311)
+        quad(mut mesh, corner, corner + f.front * 0.558, f.at(0.228 * s, 1.107, 0.24), f.at(0.228 * s, 1.107, -0.303), rgb(MADDER))
+        for j in 0i32..2 {
+            let edge = corner + f.up * (0.023 + j.to_f32() * 0.044)
+            rod(mut mesh, edge, edge + f.front * 0.553, 0.012, rgb(GOLD))
+        }
+        for j in 0i32..14 {
+            let root = corner + f.front * (0.022 + j.to_f32() * 0.039)
+            let end = root - f.up * (0.059 + 0.008 * j.to_f32().cos())
+            taper(mut mesh, root, end, 0.006, 0.012, if j % 2 == 0 {
+                rgb(GOLD)
+            } else {
+                rgb(MADDER)
+            }, 5)
+        }
+    }
+    oval(mut mesh, f.at(0.0, 1.078, -0.034), vec3(0.362, 0.124, 0.256), rgb(LEATHER))
+    head.at(-0.094, 0.306, 0.016)
+}
+
+fn journey(mut mesh: Mesh) {
+    let ring = donkey(mut mesh, vec3(-0.68, 0.0, 0.5))
+    let mary = person(vec3(-0.724, 0.37, 0.656), 0.413, 0.965, MARY, 0x62B1E6, 0x194DB1)
+    dress(mut mesh, mary, SIT, 0.394)
+    let m = mary.base
+    arm(mut mesh, mary, -1.0, m.at(-0.256, 1.178, 0.088), m.at(0.016, 1.075, 0.326))
+    arm(mut mesh, mary, 1.0, m.at(0.249, 1.177, 0.132), m.at(0.051, 1.296, 0.231))
+    let joseph = person(vec3(0.94, 0.0, 0.66), 1.12, 1.015, JOSEPH, 0xE0B272, 0x8B3923)
+    dress(mut mesh, joseph, WALK, 0.096)
+    let light = vec3(1.38, 1.06, 1.02)
+    lamp(mut mesh, light, 1.0)
+    reach(mut mesh, joseph, -1.0, vec3(1.023, 1.213, 0.959), light + vec3(0.0, 0.25, 0.0), GRIP)
+    let grip = vec3(1.323, 1.257, 0.414)
+    reach(mut mesh, joseph, 1.0, vec3(1.039, 1.168, 0.389), grip, GRIP)
+    line(mut mesh, [vec3(1.56, 0.0, 0.395), grip, vec3(1.281, 1.895, 0.411), vec3(1.322, 2.018, 0.413)], 0.024, rgb(0x754127))
+    rope(mut mesh, ring, grip, 0.367, 0.014, rgb(0xA6733D))
+}
+
+fn cradle(mut mesh: Mesh) {
+    let timber = rgb(0x864C2C)
+    let straw = rgb(0xF2C176)
+    for i in 0i32..2 {
+        let s = i.to_f32() * 2.0 - 1.0
+        for j in 0i32..2 {
+            let x = j.to_f32() * 0.596 - 0.298
+            rod(mut mesh, vec3(x, 0.0, 1.05 - 0.222 * s), vec3(x, 0.477, 1.05 + 0.22 * s), 0.038, timber)
+        }
+        for j in 0i32..3 {
+            let d = j.to_f32() * 0.06
+            block(mut mesh, vec3(0.0, 0.327 + d, 1.05 + (0.094 + d) * s), vec3(0.824, 0.059, 0.048), timber * (1.1 - d))
+        }
+        block(mut mesh, vec3(0.38 * s, 0.395, 1.05), vec3(0.047, 0.14, 0.295), timber)
+    }
+    oval(mut mesh, vec3(0.0, 0.432, 1.05), vec3(0.394, 0.119, 0.191), straw)
+    for i in 0i32..37 {
+        let a = i.to_f32() * 2.39
+        let stalk = vec3(a.sin() * 0.36, 0.458, 1.05 + a.cos() * 0.18)
+        taper(mut mesh, stalk, stalk + vec3(0.10 * a.cos(), -0.09 - 0.047 * (a * 3.0).sin(), -0.106), 0.009, 0.001, straw * (0.82 + 0.164 * a.sin()), 4)
+    }
+    let linen = rgb(IVORY)
+    let infant = vec3(-0.126, 0.614, 1.05)
+    let right = unit(vec3(0.97, -0.197, -0.094))
+    let front = unit(vec3(0.165, 0.411, 0.897))
+    let up = normal(front, right)
+    let center = vec3(0.071, 0.574, 1.05)
+    oval(mut mesh, center, vec3(0.192, 0.082, 0.104), linen)
+    for i in 0i32..3 {
+        let x = i.to_f32() * 0.052
+        let axis = unit(vec3(1.0, if i == 1 {
+            -0.39
+        } else {
+            0.39
+        }, 0.0))
+        let middle = center + vec3(x - 0.077, 0.014 - x * 0.163, 0.0)
+        let shade = if i == 1 {
+            rgb(LINEN)
+        } else {
+            linen * 0.947
+        }
+        taper(mut mesh, middle - axis * 0.039, middle + axis * 0.039, 0.105 - x * 0.07, 0.102 - x * 0.07, shade, 24)
+    }
+    oval(mut mesh, infant, vec3(0.111, 0.109, 0.094), linen)
+    let face_at = infant + front * 0.049
+    let skin = rgb(0xEBA481)
+    ball(mut mesh, face_at, 0.078, skin)
+    ball(mut mesh, face_at + front * 0.076, 0.009, skin)
+    for i in 0i32..2 {
+        let side = i.to_f32() * 2.0 - 1.0
+        let eye = face_at + right * (0.027 * side) + up * 0.009 + front * 0.073
+        let along = right * (0.012 * side)
+        line(mut mesh, [eye - along + up * 0.001 + front * 0.003, eye - up * 0.002, eye + along + up * 0.002 - front * 0.006], 0.0032, rgb(0x754332))
+        ball(mut mesh, face_at + right * (0.035 * side) - up * 0.014 + front * 0.056, 0.021, rgb(0xE49576))
+    }
+    let mouth = face_at + front * 0.074 - up * 0.024
+    rod(mut mesh, mouth - right * 0.012, mouth + right * 0.012, 0.0038, rgb(0xAE5545))
+}
+
+fn nativity(mut mesh: Mesh) {
+    cradle(mut mesh)
+    let mother = person(vec3(-0.6, -0.465, 0.643), 0.867, 0.933, MARY, LINEN, INDIGO)
+    dress(mut mesh, mother, KNEEL, 0.602)
+    let f = mother.base
+    arm(mut mesh, mother, -1.0, f.at(-0.241, 1.137, 0.21), vec3(-0.33, 0.532, 1.164))
+    arm(mut mesh, mother, 1.0, f.at(0.218, 1.181, 0.181), vec3(-0.115, 0.552, 0.919))
+    let father = person(vec3(0.68, -0.494, 0.542), -0.93, 1.0, JOSEPH, 0xDAAF77, MADDER)
+    dress(mut mesh, father, KNEEL, 0.516)
+    folded(mut mesh, father, 1.275)
+}
+
+fn seated_teacher(mut mesh: Mesh, x: f32, z: f32, color: i32) {
+    let s = if x > 0.0 {
+        1.0
+    } else {
+        -1.0
+    }
+    let sage = person(vec3(x, -0.302, z), -1.25 * s, 1.0, ELDER, LINEN, color)
+    block(mut mesh, vec3(x, 0.258, z), vec3(0.361, 0.516, 0.369), rgb(0xBC9372))
+    dress(mut mesh, sage, SIT, 0.137)
+    let f = sage.base
+    for i in 0i32..2 {
+        let side = i.to_f32() * 2.0 - 1.0
+        let grip = f.at(side * 0.112, 1.135, 0.342)
+        reach(mut mesh, sage, side, f.at(side * 0.237, 1.137, 0.071), grip, GRIP)
+        rod(mut mesh, grip - f.up * 0.126, grip + f.up * 0.126, 0.033, rgb(0xE9B669))
+        rod(mut mesh, grip - f.up * 0.108, grip + f.up * 0.108, 0.04, rgb(LINEN))
+    }
+    quad(mut mesh, f.at(-0.112, 1.035, 0.343), f.at(0.112, 1.035, 0.343), f.at(0.112, 1.232, 0.343), f.at(-0.112, 1.232, 0.343), rgb(LINEN))
+}
+
+fn temple(mut mesh: Mesh) {
+    let child = person(vec3(0.0, 0.0, 0.725), -0.485, 0.792, BOY, LINEN, 0x7AABBF)
+    dress(mut mesh, child, STAND, -0.101)
+    let f = child.base
+    arm(mut mesh, child, -1.0, f.at(-0.266, 1.158, 0.108), f.at(-0.471, 1.349, 0.31))
+    arm(mut mesh, child, 1.0, f.at(0.302, 1.205, 0.116), f.at(0.482, 1.471, 0.289))
+    seated_teacher(mut mesh, -1.12, 0.517, 0x633B56)
+    seated_teacher(mut mesh, 1.12, 0.517, 0x34726D)
+}
+
+fn dove(mut mesh: Mesh, c: vec3) {
+    let white = rgb(IVORY)
+    oval(mut mesh, c, vec3(0.064, 0.123, 0.074), white)
+    ball(mut mesh, c + vec3(0.0, -0.068, 0.07), 0.057, white)
+    taper(mut mesh, c + vec3(0.0, -0.091, 0.109), c + vec3(0.0, -0.139, 0.149), 0.024, 0.001, rgb(GOLD), 6)
+    for j in 0i32..2 {
+        let side = j.to_f32() * 2.0 - 1.0
+        let bend = c + vec3(0.193 * side, 0.19, 0.051)
+        taper(mut mesh, c, bend, 0.044, 0.031, white, 10)
+        for i in 0i32..9 {
+            let t = i.to_f32() / 8.0
+            let plume = bend + vec3((0.346 - 0.452 * t * t) * side, 0.161 - 0.396 * t + 0.11 * t * t, 0.07 - 0.242 * t)
+            let root = bend + (c - bend) * t
+            taper(mut mesh, root, plume, 0.038, 0.006, white * (1.0 - 0.118 * t), 8)
+        }
+        for i in 0i32..3 {
+            taper(mut mesh, c, c + vec3(0.049 * i.to_f32() * side, 0.228, -0.128), 0.018, 0.033, white, 7)
+        }
+    }
+}
+
+fn baptism(mut mesh: Mesh) {
+    let jesus = person(vec3(-0.45, -0.467, 0.60), 0.339, 1.016, CHRIST, LINEN, IVORY)
+    dress(mut mesh, jesus, STAND, 0.486)
+    folded(mut mesh, jesus, 1.341)
+    let john = person(vec3(0.409, -0.387, 0.403), -0.945, 1.012, DISCIPLE, 0xAB7B48, 0x725032)
+    dress(mut mesh, john, STAND, 0.142)
+    let f = john.base
+    arm(mut mesh, john, 1.0, vec3(-0.017, 1.273, 0.749), vec3(-0.343, 1.509, 0.699))
+    for i in 0i32..5 {
+        let drop = vec3(-0.366 - 0.03 * i.to_f32().sin(), 1.476 - 0.026 * i.to_f32(), 0.706)
+        ball(mut mesh, drop, 0.01, rgb(0xDDF7FF))
+    }
+    let grip = f.at(-0.34, 1.14, 0.281)
+    reach(mut mesh, john, -1.0, f.at(-0.284, 1.103, 0.023), grip, GRIP)
+    rod(mut mesh, grip - vec3(0.096, 0.979, 0.0), grip + vec3(0.059, 0.761, 0.0), 0.023, rgb(LEATHER))
+    dove(mut mesh, vec3(-0.42, 2.202, 0.513))
+}
+
+fn fisher(mut mesh: Mesh, center: vec3, yaw: f32, dye: i32) -> vec3 {
+    let older = dye == OCHRE
+    let p = person(center, yaw, if older {
+        0.911
+    } else {
+        0.987
+    }, if older {
+        ELDER
+    } else {
+        DISCIPLE
+    }, 0xDFC293, dye)
+    dress(mut mesh, p, STAND, if older {
+        0.182
+    } else {
+        -0.026
+    })
+    let f = p.base
+    let other = if older {
+        f.at(-0.238, 1.026, 0.351)
+    } else {
+        f.at(-0.26, 1.357, 0.402)
+    }
+    arm(mut mesh, p, -1.0, f.at(-0.263, 1.196, 0.115), other)
+    let grip = f.at(0.23, 1.015, 0.389)
+    reach(mut mesh, p, 1.0, f.at(0.292, 1.135, 0.061), grip, GRIP)
+    grip
+}
+
+fn calling(mut mesh: Mesh) {
+    let jesus = person(vec3(-1.016, 0.0, 0.575), 0.965, 1.019, CHRIST, LINEN, MADDER)
+    dress(mut mesh, jesus, STAND, 0.0)
+    let f = jesus.base
+    arm(mut mesh, jesus, -1.0, f.at(-0.246, 1.229, 0.206), f.at(-0.28, 1.406, 0.529))
+    arm(mut mesh, jesus, 1.0, f.at(0.246, 1.121, 0.07), f.at(0.217, 0.896, 0.287))
+    let a = fisher(mut mesh, vec3(0.427, 0.0, 0.48), -0.92, 0x28677F)
+    let b = fisher(mut mesh, vec3(1.352, 0.0, 0.641), -0.73, OCHRE)
+    let twine = rgb(0xCEAF7E)
+    for i in 0i32..10 {
+        let t = i.to_f32() / 9.0
+        let point = a + (b - a) * t
+        let down = vec3(0.0, t * 0.691, 0.097 * t)
+        rope(mut mesh, a - down, b - down, 0.163, 0.007, twine)
+        rope(mut mesh, point - vec3(0.0, t * (1.0 - t) * 0.652, 0.0), point - vec3(0.0, t * (1.0 - t) * 0.652 + 0.691, -0.097), 0.0, 0.006, twine)
+        ball(mut mesh, point - vec3(0.0, t * (1.0 - t) * 0.652, 0.0), 0.026, rgb(LEATHER))
+    }
+}
+
+fn witnesses(mut mesh: Mesh, ascending: bool) {
+    let colors = [0x825049, 0x274267, 0xD69542, 0x7C504A, 0x447368, 0xB6693E]
+    for i in 0i32..6 {
+        let s = if i < 3 {
+            -1.0
+        } else {
+            1.0
+        }
+        let row = (i % 3).to_f32()
+        let size = if i == 1 {
+            0.695
+        } else {
+            0.863 + 0.04 * row
+        }
+        let x = (0.471 + row * 0.521) * s
+        let z = 1.628 - 0.585 * row
+        let role = if i == 1 {
+            BOY
+        } else if i == 3 || i == 5 {
+            WOMAN
+        } else {
+            DISCIPLE
+        }
+        let lifted = ascending && (i == 2 || i == 5)
+        let y = if lifted {
+            0.0
+        } else {
+            -0.495 * size
+        }
+        let p = person(vec3(x, y, z), -s * (2.82 - 0.523 * row), size, role, LINEN, colors[i])
+        dress(mut mesh, p, if lifted {
+            STAND
+        } else {
+            KNEEL
+        }, if ascending {
+            -0.55
+        } else {
+            -0.135
+        })
+        if lifted {
+            arm(mut mesh, p, s, p.base.at(0.32 * s, 1.632, 0.197), p.base.at(0.38 * s, 1.903, 0.334))
+            arm(mut mesh, p, -s, p.base.at(-0.24 * s, 1.176, 0.123), p.base.at(-0.13 * s, 1.313, 0.329))
+        } else {
+            folded(mut mesh, p, 1.282)
+        }
+    }
+}
+
+fn sermon(mut mesh: Mesh) {
+    let jesus = person(vec3(0.0, -0.254, 0.0), -0.102, 1.045, CHRIST, IVORY, MADDER)
+    dress(mut mesh, jesus, SIT, 0.03)
+    let f = jesus.base
+    arm(mut mesh, jesus, -1.0, f.at(-0.435, 1.266, 0.104), f.at(-0.551, 1.55, 0.222))
+    arm(mut mesh, jesus, 1.0, f.at(0.277, 1.183, 0.124), f.at(0.189, 0.981, 0.366))
+    witnesses(mut mesh, false)
+}
+
+fn healing(mut mesh: Mesh) {
+    let p = person(vec3(0.396, -0.477, 0.686), -1.089, 0.963, DISCIPLE, 0xB99A6F, 0x3B695E)
+    dress(mut mesh, p, KNEEL, -0.325)
+    folded(mut mesh, p, 1.298)
+    let jesus = person(vec3(-0.359, 0.0, 0.558), 1.04, 1.0, CHRIST, IVORY, MADDER)
+    dress(mut mesh, jesus, STAND, 0.556)
+    let f = jesus.base
+    arm(mut mesh, jesus, -1.0, f.at(-0.256, 1.229, 0.271), p.base.at(0.069, 1.733, 0.192))
+    arm(mut mesh, jesus, 1.0, f.at(0.203, 1.26, 0.293), p.base.at(-0.071, 1.694, 0.154))
+}
+
+fn palm(mut mesh: Mesh, grip: vec3, s: f32) {
+    let branch = vec3(0.329 * s, 1.218, 0.084)
+    let stalk = rgb(0x9DAD49)
+    taper(mut mesh, grip - branch * 0.224, grip + branch, 0.022, 0.004, stalk, 7)
+    for i in 0i32..14 {
+        let t = 0.115 + 0.058 * i.to_f32()
+        let length = 0.389 - t * t * 0.305
+        for j in 0i32..2 {
+            let sign = j.to_f32() * 2.0 - 1.0
+            let start = grip + branch * t
+            let end = start + (vec3(sign, -0.41 * sign * s, 0.114) + branch * 0.726) * length
+            let middle = (start + end) * 0.5 + vec3(0.0, 0.054, 0.042)
+            let edge = branch * 0.021
+            let color = if (i + j) % 2 == 0 {
+                rgb(0x5B803B)
+            } else {
+                rgb(0x749747)
+            }
+            quad(mut mesh, start, middle + edge, end, middle - edge, color)
+            tri(mut mesh, start, middle + edge, middle + vec3(0.0, 0.0, 0.027), color * 1.23)
+        }
+    }
+}
+
+fn entry(mut mesh: Mesh) {
+    let ring = donkey(mut mesh, vec3(-0.256, 0.0, 0.674))
+    let jesus = person(vec3(-0.284, 0.35, 0.719), 1.238, 1.0, CHRIST, IVORY, MADDER)
+    dress(mut mesh, jesus, RIDE, 0.126)
+    let f = jesus.base
+    let hand_at = f.at(-0.349, 1.056, 0.374)
+    reach(mut mesh, jesus, -1.0, f.at(-0.263, 1.149, 0.081), hand_at, GRIP)
+    arm(mut mesh, jesus, 1.0, f.at(0.334, 1.323, 0.287), f.at(0.311, 1.642, 0.427))
+    let turn = f.at(-0.33, 0.912, 0.658)
+    rope(mut mesh, ring, turn, 0.121, 0.012, rgb(LEATHER))
+    rope(mut mesh, turn, hand_at, 0.047, 0.012, rgb(LEATHER))
+    for i in 0i32..2 {
+        let s = i.to_f32() * 2.0 - 1.0
+        let guest = person(vec3(1.466 * s, 0.0, -0.073), -1.121 * s, 0.934, if i == 1 {
+            WOMAN
+        } else {
+            DISCIPLE
+        }, LINEN, if i == 1 {
+            INDIGO
+        } else {
+            OCHRE
+        })
+        dress(mut mesh, guest, STAND, -0.312)
+        let g = guest.base
+        let grip = g.at(0.515 * s, 1.387, -0.103)
+        reach(mut mesh, guest, s, g.at(0.343 * s, 1.188, 0.074), grip, GRIP)
+        arm(mut mesh, guest, -s, g.at(-0.267 * s, 1.199, 0.134), g.at(-0.194 * s, 1.42, 0.354))
+        palm(mut mesh, grip, s)
+    }
+}
+
+fn chalice(mut mesh: Mesh, foot: vec3, scale: f32) {
+    let brass = rgb(0xD6A158)
+    let up = vec3(0.0, scale, 0.0)
+    taper(mut mesh, foot, foot + up * 0.027, scale * 0.078, scale * 0.023, brass, 14)
+    rod(mut mesh, foot + up * 0.017, foot + up * 0.123, scale * 0.018, brass)
+    taper(mut mesh, foot + up * 0.09, foot + up * 0.179, scale * 0.029, scale * 0.079, brass, 14)
+    tube(mut mesh, foot + up * 0.179, foot + up * 0.208, scale * 0.079, scale * 0.08, brass, 14)
+    taper(mut mesh, foot + up * 0.18, foot + up * 0.188, scale * 0.077, scale * 0.078, rgb(0x6B192E), 14)
+}
+
+fn supper(mut mesh: Mesh) {
+    let oak = rgb(0x784527)
+    let cloth = rgb(LINEN)
+    let colors = [0x8C4330, 0x395861, 0x90602B, 0x59633E, 0x945555, 0x3D6B8C]
+    let hair = [0x4B2E24, 0xA8957C, 0x221E19, 0x533622, 0x83614D, 0xD4C6AF, 0x211916, 0x594943, 0x80523B, 0x262018, 0xD1B896, 0x382017]
+    let turns = [0.67, -0.47, 1.02, 0.41, 0.84, 0.93, 0.79, 0.18, 1.32, 0.61, -0.31, 0.36]
+    block(mut mesh, vec3(0.0, 0.814, 0.834), vec3(4.302, 0.135, 0.966), oak)
+    block(mut mesh, vec3(0.0, 0.879, 0.834), vec3(4.382, 0.037, 1.009), cloth)
+    for i in 0i32..67 {
+        let x = i.to_f32() * 0.065 - 2.178
+        let a = vec3(x, 0.891, 1.337)
+        let b = a + vec3(0.065, 0.0, 0.0)
+        let low = vec3(x, 0.541, 1.36 + 0.034 * (x * 18.4).sin())
+        let next = vec3(x + 0.065, 0.541, 1.36 + 0.034 * ((x + 0.065) * 18.4).sin())
+        quad(mut mesh, a, b, next, low, cloth)
+        quad(mut mesh, low, next, next - vec3(0.0, 0.033, 0.0), low - vec3(0.0, 0.033, 0.0), rgb(GOLD))
+    }
+    for i in 0i32..2 {
+        let s = i.to_f32() * 2.0 - 1.0
+        for j in 0i32..2 {
+            block(mut mesh, vec3(s * 1.807, 0.39, 0.493 + 0.62 * j.to_f32()), vec3(0.162, 0.78, 0.168), oak)
+        }
+        lamp(mut mesh, vec3(s * 1.08, 1.02, 0.85), 0.91)
+        for j in 0i32..6 {
+            let x = (0.576 + (j % 3).to_f32() * 0.601) * s
+            let seated = j < 3
+            let dye = colors[if i == 0 {
+                j
+            } else {
+                5 - j
+            }]
+            let index = i * 6 + j
+            let role = if index == 1 || index == 5 || index == 10 {
+                ELDER
+            } else if index == 6 {
+                BOY
+            } else {
+                DISCIPLE
+            }
+            let base = if seated {
+                vec3(x, -0.207, 0.083)
+            } else {
+                vec3(x - s * 0.21, 0.0, -0.435)
+            }
+            let size = if seated {
+                0.932
+            } else {
+                0.993
+            } + 0.047 * (j.to_f32() * 2.0 + s).sin()
+            let mut guest = person(base, -s * turns[index], size, role, if j == 4 {
+                0xBA8B57
+            } else {
+                0xE4C29E
+            }, dye)
+            guest.hair = rgb(hair[index])
+            guest.skin = rgb(SKIN) * (0.932 + 0.157 * (index.to_f32() * 2.48).cos())
+            dress(mut mesh, guest, if seated {
+                SIT
+            } else {
+                STAND
+            }, if (i + j) % 2 == 0 {
+                0.294
+            } else {
+                0.027
+            })
+            if j == 0 || j == 2 {
+                let g = guest.base
+                arm(mut mesh, guest, s, g.at(0.26 * s, 1.201, 0.12), g.at(0.302 * s, 1.238, 0.421))
+                let y = if index == 0 || index == 8 {
+                    1.473
+                } else {
+                    1.23
+                }
+                arm(mut mesh, guest, -s, g.at(-0.23 * s, 1.198, 0.128), g.at(-0.143 * s, y, 0.31))
+            } else {
+                folded(mut mesh, guest, if j % 2 == 0 {
+                    1.199
+                } else {
+                    1.337
+                })
+            }
+            if seated {
+                let plate = vec3(x, 0.917, 0.707 + 0.294 * (j % 2).to_f32())
+                taper(mut mesh, plate - vec3(0.0, 0.019, 0.0), plate, 0.124, 0.178, rgb(0xC19861), 18)
+                oval(mut mesh, plate + vec3(0.0, 0.043, 0.0), vec3(0.133, 0.048, 0.111), rgb(0xD58E43))
+                chalice(mut mesh, vec3(x + s * 0.147, 0.898, 1.12), 0.72)
+            }
+        }
+    }
+    block(mut mesh, vec3(0.0, 0.49, 0.014), vec3(4.124, 0.099, 0.411), oak)
+    let jesus = person(vec3(0.0, -0.267, 0.124), 0.0, 1.064, CHRIST, IVORY, MADDER)
+    dress(mut mesh, jesus, SIT, 0.294)
+    let f = jesus.base
+    for i in 0i32..2 {
+        let s = i.to_f32() * 2.0 - 1.0
+        arm(mut mesh, jesus, s, f.at(s * 0.265, 1.172, 0.142), f.at(s * 0.076, 1.363, 0.336))
+    }
+    oval(mut mesh, f.at(0.0, 1.369, 0.371), vec3(0.147, 0.061, 0.112), rgb(0xE6A452))
+    chalice(mut mesh, vec3(0.0, 0.898, 0.892), 1.095)
+}
+
+fn calvary(mut mesh: Mesh) {
+    let wood = rgb(0x784326)
+    block(mut mesh, vec3(0.0, 1.526, 0.183), vec3(0.172, 3.052, 0.179), wood)
+    block(mut mesh, vec3(0.0, 2.49, 0.254), vec3(2.272, 0.164, 0.18), wood)
+    block(mut mesh, vec3(0.0, 2.873, 0.294), vec3(0.417, 0.137, 0.05), rgb(0xD1A56B))
+    let jesus = person(vec3(0.0, 0.838, 0.478), 0.0, 1.0, CHRIST, LINEN, LINEN)
+    let f = jesus.base
+    let skin = jesus.skin
+    portrait(mut mesh, jesus, 0.672)
+    let head = f.bowed(1.72, 0.035, 0.672)
+    for j in 0i32..19 {
+        let a = TAU * j.to_f32() / 19.0
+        let b = a + TAU / 19.0
+        let root = head.at(a.sin() * 0.114, 0.045 + 0.015 * (a * 4.0).cos(), a.cos() * 0.134 - 0.014)
+        let end = head.at(b.sin() * 0.114, 0.045 + 0.015 * (b * 4.0).cos(), b.cos() * 0.134 - 0.014)
+        rod(mut mesh, root, end, 0.009, rgb(0x63412E))
+        taper(mut mesh, root, root + head.up * 0.038 + head.right * (0.034 * a.sin()), 0.008, 0.0, rgb(0x96603A), 5)
+    }
+    loft(mut mesh, f, [vec4(0.95, 0.04, 0.145, 0.113), vec4(1.076, 0.047, 0.137, 0.112), vec4(1.213, 0.016, 0.141, 0.102), vec4(1.337, 0.0, 0.177, 0.116), vec4(1.435, 0.0, 0.192, 0.114), vec4(1.484, 0.0, 0.185, 0.082), vec4(1.532, 0.0, 0.087, 0.067)], skin, 0.0, 0.0, 24)
+    for i in 0i32..2 {
+        let s = i.to_f32() * 2.0 - 1.0
+        let wrist = f.at(0.826 * s, 1.657, -0.092)
+        let elbow = f.at(0.51 * s, 1.541, -0.042)
+        let shoulder = f.at(0.177 * s, 1.446, 0.0)
+        ball(mut mesh, shoulder, 0.076, skin)
+        taper(mut mesh, shoulder, elbow, 0.073, 0.049, skin, 14)
+        ball(mut mesh, elbow, 0.05, skin)
+        taper(mut mesh, elbow, wrist, 0.057, 0.034, skin, 12)
+        hand(mut mesh, jesus, elbow, wrist, s, OPEN)
+        let hip = f.at(0.079 * s, 0.903, 0.031)
+        let knee = f.at(0.083 * s, 0.555, 0.212 + 0.038 * s)
+        let heel = f.at(0.029 * s, 0.134, 0.088 * s)
+        taper(mut mesh, hip, knee, 0.099, 0.072, skin, 14)
+        ball(mut mesh, knee, 0.072, skin)
+        let calf = (knee + heel) * 0.5 + f.up * 0.092
+        taper(mut mesh, knee, calf, 0.063, 0.076, skin, 12)
+        taper(mut mesh, calf, heel, 0.076, 0.038, skin, 12)
+        bare_foot(mut mesh, f, heel, s, skin)
+    }
+    loft(mut mesh, f, [vec4(0.634, 0.163, 0.212, 0.183), vec4(0.703, 0.143, 0.205, 0.169), vec4(0.834, 0.073, 0.194, 0.173), vec4(0.97, 0.029, 0.183, 0.152), vec4(1.062, 0.037, 0.152, 0.136)], rgb(LINEN), 0.106, 0.0, 40)
+    let knot = f.at(0.134, 0.997, 0.132)
+    line(mut mesh, [f.at(-0.148, 0.947, 0.136), f.at(0.0, 0.938, 0.209), knot], 0.03, rgb(LINEN))
+    ball(mut mesh, knot, 0.054, rgb(LINEN))
+    line(mut mesh, [knot, f.at(0.189, 0.881, 0.171), f.at(0.214, 0.666, 0.137)], 0.036, rgb(LINEN))
+    let mother = person(vec3(-0.792, 0.0, 0.687), 1.674, 0.923, MARY, 0x778DAD, INDIGO)
+    dress(mut mesh, mother, STAND, -0.475)
+    folded(mut mesh, mother, 1.34)
+    let mourner = person(vec3(0.617, -0.468, 0.979), -2.121, 0.946, WOMAN, 0xB1876B, 0x6C3146)
+    dress(mut mesh, mourner, KNEEL, 0.477)
+    folded(mut mesh, mourner, 1.458)
+}
+
+fn resurrection(mut mesh: Mesh) {
+    let jesus = person(vec3(0.38, 0.0, 0.4), -0.481, 1.037, CHRIST, IVORY, LINEN)
+    dress(mut mesh, jesus, STAND, 0.283)
+    let f = jesus.base
+    arm(mut mesh, jesus, -1.0, f.at(-0.434, 1.267, 0.138), f.at(-0.684, 1.112, 0.312))
+    arm(mut mesh, jesus, 1.0, f.at(0.417, 1.283, 0.074), f.at(0.521, 1.592, 0.222))
+    let mary = person(vec3(-0.614, -0.463, 1.043), 2.041, 0.934, WOMAN, 0xE8B28F, 0xAB4334)
+    dress(mut mesh, mary, KNEEL, -0.51)
+    folded(mut mesh, mary, 1.314)
+}
+
+pub fn ascending(mut mesh: Mesh) {
+    let jesus = person(vec3(0.0, 1.2, 0.0), -0.047, 1.059, CHRIST, IVORY, LINEN)
+    dress(mut mesh, jesus, RISING, -0.216)
+    blessings(mut mesh, jesus, 0.284)
+}
+
+pub fn onlookers(mut mesh: Mesh) {
+    witnesses(mut mesh, true)
+}
+
+@export
+pub fn chapter_count() -> i32 {
+    12
+}
+
+pub fn cast(mut mesh: Mesh, chapter: i32) {
+    match chapter {
+        1 => journey(mut mesh),
+        2 => nativity(mut mesh),
+        3 => temple(mut mesh),
+        4 => baptism(mut mesh),
+        5 => calling(mut mesh),
+        6 => sermon(mut mesh),
+        7 => healing(mut mesh),
+        8 => entry(mut mesh),
+        9 => supper(mut mesh),
+        10 => calvary(mut mesh),
+        11 => resurrection(mut mesh),
+        12 => {
+            ascending(mut mesh)
+            onlookers(mut mesh)
+        },
+        _ => {
+            assert false
+        },
+    }
+}
+
+test "a folded tube closes at the seam with unit normals" {
+    let mut mesh = new_mesh()
+    let f = frame(vec3(0.0, 0.0, 0.0), 0.52, 0.96)
+    loft(mut mesh, f, [vec4(0.0, 0.0, 0.23, 0.217), vec4(0.106, 0.013, 0.19, 0.158)], rgb(LINEN), 0.084, 0.0, 44)
+    assert mesh.faces.len() == 88usize
+    let first = mesh.faces[0usize].a
+    let last = mesh.faces[86usize].b
+    assert (first - last).len() < 0.00001
+    for i in 0usize..mesh.faces.len() {
+        assert abs(mesh.faces[i].nc.len_sq() - 1.0) < 0.0001
+    }
+}

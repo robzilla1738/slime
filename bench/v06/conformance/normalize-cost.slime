@@ -1,0 +1,2 @@
+@cpu_gpu
+fn unit_vec4(x: vec4) -> vec4 { normalize(x) }

@@ -374,6 +374,8 @@ pub struct ShaderEntryName {
     pub msl_name: String,
     /// Exact entry point symbol used by generated HLSL.
     pub hlsl_name: String,
+    /// Input order and output/count bindings of an automatically generated map.
+    pub pointwise: Option<crate::ir::PointwiseDispatch>,
     /// Shader stage.
     pub stage: &'static str,
 }
@@ -572,6 +574,18 @@ impl BindingManifest {
             push_json_str(&mut out, &entry.hlsl_name);
             out.push_str(",\"stage\":");
             push_json_str(&mut out, entry.stage);
+            if let Some(map) = &entry.pointwise {
+                let _ = write!(out, ",\"pointwise\":{{\"width\":{},\"inputs\":[", map.width);
+                for (i, name) in map.inputs.iter().enumerate() {
+                    if i > 0 { out.push(','); }
+                    push_json_str(&mut out, name);
+                }
+                out.push_str("],\"output\":");
+                push_json_str(&mut out, &map.output);
+                out.push_str(",\"count\":");
+                push_json_str(&mut out, &map.count);
+                out.push('}');
+            }
             out.push('}');
         }
         out.push(']');
@@ -1047,8 +1061,9 @@ pub fn build_binding_manifest(module: &GpuModule) -> Result<BindingManifest, Gpu
         uniforms,
         storage_columns,
         resources,
-        entry_points: module.functions.iter().filter_map(|f| f.stage.map(|stage| ShaderEntryName {
+        entry_points: module.functions.iter().enumerate().filter_map(|(i, f)| f.stage.map(|stage| ShaderEntryName {
             source_name: f.name.clone(), shader_name: f.name.clone(),
+            pointwise: module.pointwise.get(&(i as u32)).cloned(),
             msl_name: f.name.clone(), hlsl_name: f.name.clone(),
             stage: match stage { GpuStage::Vertex => "vertex", GpuStage::Fragment => "fragment",
                 GpuStage::Compute => "compute" },

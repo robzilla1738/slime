@@ -101,8 +101,20 @@ fn integer_words(m: &Module, ty: &Type) -> u32 {
         Type::Enum(_) => llvm_type_size_align(m, ty, Target::Native).0.div_ceil(8),
         Type::Table(_) => 6,
         Type::Columns(_) => 2,
-        Type::ColumnsView { fields, .. } => u32::try_from(fields.len()).unwrap_or(0).saturating_add(1),
+        Type::ColumnsView { fields, .. } => {
+            u32::try_from(fields.len()).unwrap_or(0).saturating_add(1)
+        }
         _ => 1,
+    }
+}
+
+fn argument_type(m: &Module, ty: &Type, opts: &CodegenOptions, stack_slice: bool) -> String {
+    if stack_slice {
+        "ptr byval(%slime.Slice) align 8".to_owned()
+    } else if native_slice_ref(ty, opts.target) {
+        view::header(m, ty).to_owned()
+    } else {
+        indirect(m, ty, opts).unwrap_or_else(|| llvm_type(m, ty))
     }
 }
 
@@ -112,16 +124,42 @@ pub(super) fn signature(m: &Module, f: &Function, opts: &CodegenOptions) -> Vec<
         .iter()
         .enumerate()
         .map(|(i, l)| {
-            let lty = llvm_type(m, &l.ty);
-            if params.stack_slice(m, &l.ty) {
-                format!("ptr byval(%slime.Slice) align 8 %p{i}")
-            } else if native_slice_ref(&l.ty, opts.target) {
-                format!("{} %p{i}", view::header(m, &l.ty))
-            } else if let Some(prefix) = indirect(m, &l.ty, opts) {
-                format!("{prefix} %p{i}")
-            } else {
-                format!("{lty} %p{i}")
-            }
+            let abi = argument_type(m, &l.ty, opts, params.stack_slice(m, &l.ty));
+            format!("{abi} %p{i}")
         })
         .collect()
+}
+
+/// Forward the arguments after the receiver. Replacing a two-word fat pointer
+/// with its data pointer can move a SysV slice between registers and the stack.
+pub(super) fn method_arguments(
+    out: &mut String,
+    m: &Module,
+    opts: &CodegenOptions,
+    stub: &Function,
+    method: &Function,
+    table: u32,
+    args: &mut Vec<String>,
+) {
+    let mut incoming = Parameters::new(m, opts, &stub.ret_ty);
+    let mut outgoing = Parameters::new(m, opts, &method.ret_ty);
+    incoming.stack_slice(m, &stub.locals[0].ty);
+    outgoing.stack_slice(m, &method.locals[0].ty);
+    for (i, param) in stub.param_locals().iter().enumerate().skip(1) {
+        let from_stack = incoming.stack_slice(m, &param.ty);
+        let to_stack = outgoing.stack_slice(m, &param.ty);
+        let abi = argument_type(m, &param.ty, opts, to_stack);
+        if from_stack == to_stack {
+            args.push(format!("{abi} %p{i}"));
+            continue;
+        }
+        let value = format!("%slice_{table}_{i}");
+        if to_stack {
+            let _ = writeln!(out, "  {value} = alloca %slime.Slice, align 8");
+            let _ = writeln!(out, "  store %slime.Slice %p{i}, ptr {value}, align 8");
+        } else {
+            let _ = writeln!(out, "  {value} = load %slime.Slice, ptr %p{i}, align 8");
+        }
+        args.push(format!("{abi} {value}"));
+    }
 }

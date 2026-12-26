@@ -1,0 +1,64 @@
+# Shadow policy. These are logical gates, some grouped in the same Actions job.
+version = 1
+full = ["tools/", "crates/slime-cli/src/ci.rs", "crates/slime-cli/src/args.rs", "crates/slime-cli/src/main.rs", "crates/slime-cli/tests/ci_plan.rs", "std/", "runtime/"]
+
+[jobs.compiler]
+cargo = ["slime-cli"]
+
+[jobs.workspace]
+cargo = ["*"]
+paths = ["apps/", "packages/", "examples/", "demos/", "bench/", "skills/"]
+
+[jobs.wasm]
+paths = ["crates/slime-wasm/", "site/", "examples/"]
+needs = ["compiler"]
+
+[jobs.site]
+paths = ["site/", "README.md"]
+needs = ["wasm"]
+
+[jobs.docs]
+paths = ["docs/", "README.md", "skills/"]
+needs = ["compiler"]
+
+[jobs.editor]
+paths = ["editors/"]
+cargo = ["slime-lsp", "slime-syntax"]
+
+[jobs.linux-integration]
+paths = ["apps/", "packages/", "bench/", "examples/", "demos/"]
+needs = ["compiler"]
+
+[jobs.shop]
+packages = ["apps/slime_shop"]
+needs = ["compiler"]
+
+[jobs.shop-recovery]
+needs = ["shop"]
+
+[jobs.importer]
+packages = ["apps/slime_importer"]
+needs = ["compiler"]
+
+[jobs.order-service]
+paths = ["apps/order_service/"]
+needs = ["importer"]
+
+[jobs.perf]
+paths = ["bench/", "apps/", "packages/", "examples/"]
+needs = ["compiler"]
+
+[jobs.windows-msvc]
+paths = ["examples/cartridge_demo/"]
+needs = ["compiler"]
+
+[jobs.wasm-linux]
+packages = ["packages/order_policy"]
+needs = ["compiler"]
+
+[jobs.wasm-macos]
+packages = ["packages/order_policy"]
+needs = ["compiler"]
+
+[jobs.wasm-determinism]
+needs = ["wasm-linux", "wasm-macos"]

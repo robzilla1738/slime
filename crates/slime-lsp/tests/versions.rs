@@ -162,3 +162,103 @@ fn overlapping_versions_keep_lsp_results_equal_to_clean_server() {
         }
     }
 }
+
+#[test]
+fn full_text_saves_preserve_large_unicode_buffers_and_latest_diagnostics() {
+    let mut server = LspServer::new();
+    server.handle_raw(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#);
+    let prefix = "// café 🍵 \"rate\" \\zone\r\n".repeat(100_000);
+    let before = format!("{prefix}fn fare() -> i32 {{ 7 }}");
+    let save = |server: &mut LspServer, source: &str| {
+        let encoded = JsonValue::String(source.to_owned()).to_json_string();
+        notify(
+            server,
+            "didSave",
+            &format!(r#"{{"textDocument":{{"uri":"buffer"}},"text":{encoded}}}"#),
+        )
+    };
+
+    let clean = save(&mut server, &before);
+    let fid = server.db().file_id("buffer").expect("saved document");
+    assert_eq!(server.db().source(fid), Some(before.as_str()));
+    assert_eq!(
+        clean[0].get("params").and_then(|p| p.get("diagnostics")),
+        Some(&JsonValue::Array(vec![]))
+    );
+
+    open(&mut server, 1, &before);
+    let edit = r#"{"textDocument":{"uri":"buffer","version":2},"contentChanges":[
+        {"range":{"start":{"line":100000,"character":19},"end":{"line":100000,"character":20}},"text":"true"}
+    ]}"#;
+    let changed = notify(&mut server, "didChange", edit);
+    let params = changed[0].get("params").expect("published diagnostics");
+    assert_eq!(params.get("version"), Some(&JsonValue::Number(2.0)));
+    let diagnostics = params
+        .get("diagnostics")
+        .and_then(JsonValue::as_array)
+        .expect("diagnostics");
+    assert_eq!(diagnostics.len(), 1);
+    let start = diagnostics[0]
+        .get("range")
+        .and_then(|r| r.get("start"))
+        .expect("error location");
+    assert_eq!(
+        start.get("line").and_then(JsonValue::as_usize),
+        Some(100_000)
+    );
+    assert_eq!(
+        start.get("character").and_then(JsonValue::as_usize),
+        Some(19)
+    );
+
+    // Delayed save notifications have no version and cannot replace an open overlay.
+    let after = format!("{prefix}fn fare() -> i32 {{ true }}");
+    assert_eq!(save(&mut server, &before), changed);
+    assert_eq!(save(&mut server, &after), changed);
+    assert_eq!(server.db().source(fid), Some(after.as_str()));
+}
+
+#[test]
+fn raw_utf8_runs_stop_at_escapes_and_report_invalid_byte_offsets() {
+    use slime_lsp::json::{parse_json, JsonError};
+    let valid = r#""é\n茶\uD83D\uDE00ñ\\𐐀\"終""#;
+    assert_eq!(
+        parse_json(valid).expect("mixed string").as_str(),
+        Some("é\n茶😀ñ\\𐐀\"終")
+    );
+    let prefix = "\"é\\n茶😀";
+    let invalid = format!("{prefix}\x01tail\"");
+    assert!(
+        matches!(parse_json(&invalid), Err(JsonError::UnexpectedToken {pos,..}) if pos == prefix.len())
+    );
+    for invalid in [
+        r#""é\uD800茶""#,
+        r#""é\uDC00""#,
+        r#""é\u00🍵""#,
+        r#""é\q""#,
+        r#""é🍵"#,
+    ] {
+        assert!(parse_json(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn staged_ranges_shift_later_lines_and_roll_back_together() {
+    let mut server = LspServer::new();
+    server.handle_raw(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#);
+    let original = "//🌿\r\nfn answer() -> i32 { true }\n";
+    open(&mut server, 1, original);
+    let id = server.db().file_id("buffer").expect("opened");
+    let changes = r#"{"textDocument":{"uri":"buffer","version":2},"contentChanges":[
+        {"range":{"start":{"line":0,"character":4},"end":{"line":0,"character":4}},"text":"\r\n//more"},
+        {"range":{"start":{"line":2,"character":21},"end":{"line":2,"character":25}},"text":"42"}
+    ]}"#;
+    let malformed = changes.replace(r#""line":2"#, r#""line":9"#);
+    assert!(notify(&mut server, "didChange", &malformed).is_empty());
+    assert_eq!(server.db().source(id), Some(original));
+    let out = notify(&mut server, "didChange", changes);
+    let params = out[0].get("params").expect("diagnostics");
+    assert_eq!(params.get("version"), Some(&JsonValue::Number(2.0)));
+    assert_eq!(params.get("diagnostics"), Some(&JsonValue::Array(vec![])));
+    assert_eq!(server.db().source(id), Some("//🌿\r\n//more\r\nfn answer() -> i32 { 42 }\n"));
+}

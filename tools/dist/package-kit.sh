@@ -37,13 +37,21 @@ target="${CARGO_TARGET_DIR:-$work/target}"
 [[ "$target" = /* ]] || target="$PWD/$target"
 cd "$work"
 find crates -type f -exec touch {} +
+encoder=
+if [[ "$platform" == "linux-x86_64" ]]; then
+  # The compiler dominates the kit. Optimize across crates only for this
+  # distribution build, keeping unwind support and all backends enabled.
+  export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+  encoder="$work/kit-gzip"
+  cc -std=c11 -Wall -Wextra -Werror -O2 tools/dist/kit-gzip.c -ldeflate -o "$encoder"
+fi
 cargo build --target-dir "$target" --release --locked --offline -p slime-cli
 compiler="$target/release/slime"
 version="$("$compiler" --version | awk '{print $2}')"
 name="slime-$version-${rev:0:12}-$platform"
 root="$work/$name"
 data="$root/share/slime"
-mkdir -p "$root/bin" "$data/tools" "$data/runtime"/{slime-rt-native,slime-rt-web,slime-rt-c}
+mkdir -p "$root/bin" "$data/tools" "$data/runtime/slime-rt-web"
 install -m755 "$compiler" "$root/bin/slime"
 if [[ "$platform" == "macos-arm64" ]]; then
   /usr/bin/strip -x "$root/bin/slime"
@@ -67,9 +75,8 @@ else
   otool -L "$root/bin/slime" > "$root/dependencies.txt"
 fi
 cp tools/bundle_web.mjs "$data/tools/"
-cp runtime/slime-rt-web/slime_*.mjs "$data/runtime/slime-rt-web/"
-cp runtime/slime-rt-c/slime_rt.{c,h} "$data/runtime/slime-rt-c/"
-cp runtime/slime-rt-native/slime_*.{h,c,hpp} runtime/slime-rt-native/test_streams.c "$data/runtime/slime-rt-native/"
+bash tools/dist/stage-runtime.sh "$data"
+cp runtime/slime-rt-web/slime_*.mjs runtime/slime-rt-web/slime_compute.d.mts "$data/runtime/slime-rt-web/"
 cp -R std examples "$data/"
 mkdir -p "$data/packages" "$data/bench/v03"/{contracts,fixtures,oracles}
 cp -R packages/{priority_queue,owned_index,stream_parser} "$data/packages/"
@@ -100,8 +107,8 @@ else
   echo "Note: skipping W8 Lens SDK member embedding on $platform (bench/v03/w8/archive.mjs pins linux-x64)."
 fi
 
-python3 - "$root" "$epoch" "$out/$name.tar.gz" <<'PY'
-import gzip, hashlib, os, pathlib, sys, tarfile
+python3 - "$root" "$epoch" "$work/$name.tar.gz" "$encoder" <<'PY'
+import gzip, hashlib, os, pathlib, shutil, subprocess, sys, tarfile
 
 root = pathlib.Path(sys.argv[1])
 epoch = int(sys.argv[2])
@@ -120,35 +127,49 @@ with manifest.open("w", newline="\n") as fh:
         fh.write(f"{digest}  {rel}\n")
 
 all_entries = sorted(p for p in root.rglob("*"))
-with archive_path.open("wb") as raw:
-    with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=9) as gz:
-        with tarfile.open(fileobj=gz, mode="w", format=tarfile.GNU_FORMAT) as tf:
-            def add_path(p, arcname):
-                st = p.lstat()
-                info = tarfile.TarInfo(arcname)
-                info.uid = 0
-                info.gid = 0
-                info.uname = ""
-                info.gname = ""
-                info.mtime = epoch
-                if p.is_dir():
-                    info.type = tarfile.DIRTYPE
-                    info.mode = 0o755
-                    tf.addfile(info)
-                elif p.is_symlink():
-                    info.type = tarfile.SYMTYPE
-                    info.linkname = os.readlink(p)
-                    info.mode = 0o777
-                    tf.addfile(info)
-                else:
-                    info.type = tarfile.REGTYPE
-                    info.mode = 0o755 if (st.st_mode & 0o111) else 0o644
-                    info.size = st.st_size
-                    with p.open("rb") as fh:
-                        tf.addfile(info, fh)
-            add_path(root, prefix)
-            for p in all_entries:
-                add_path(p, f"{prefix}/{p.relative_to(root).as_posix()}")
+tar_path = archive_path.with_suffix("")
+with tarfile.open(tar_path, mode="w", format=tarfile.GNU_FORMAT) as tf:
+    def add_path(p, arcname):
+        st = p.lstat()
+        info = tarfile.TarInfo(arcname)
+        info.uid = 0
+        info.gid = 0
+        info.uname = ""
+        info.gname = ""
+        info.mtime = epoch
+        if p.is_dir():
+            info.type = tarfile.DIRTYPE
+            info.mode = 0o755
+            tf.addfile(info)
+        elif p.is_symlink():
+            info.type = tarfile.SYMTYPE
+            info.linkname = os.readlink(p)
+            info.mode = 0o777
+            tf.addfile(info)
+        else:
+            info.type = tarfile.REGTYPE
+            info.mode = 0o755 if (st.st_mode & 0o111) else 0o644
+            info.size = st.st_size
+            with p.open("rb") as fh:
+                tf.addfile(info, fh)
+    add_path(root, prefix)
+    for p in all_entries:
+        add_path(p, f"{prefix}/{p.relative_to(root).as_posix()}")
+encoder = sys.argv[4]
+if encoder:
+    subprocess.run([encoder, tar_path, archive_path], check=True)
+else:
+    with tar_path.open("rb") as src, archive_path.open("wb") as raw:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=9) as gz:
+            shutil.copyfileobj(src, gz)
+
+with tar_path.open("rb") as src, gzip.open(archive_path, "rb") as gz:
+    while True:
+        block = src.read(1 << 20)
+        if gz.read(1 << 20) != block:
+            raise SystemExit("offline kit failed gzip round trip")
+        if not block:
+            break
 
 digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
 (archive_path.parent / f"{archive_path.name}.sha256").write_text(f"{digest}  {archive_path.name}\n")
@@ -160,6 +181,7 @@ PY
 
 check="$(mktemp -d "${TMPDIR:-/tmp}/slime-kit-check.XXXXXX")"
 trap 'rm -rf "$work" "$check"' EXIT
-tar xzf "$out/$name.tar.gz" -C "$check"
+tar xzf "$work/$name.tar.gz" -C "$check"
 "$check/$name/bin/slime-smoke"
+cp "$work/$name.tar.gz" "$work/$name.tar.gz.sha256" "$out/"
 echo "$out/$name.tar.gz"

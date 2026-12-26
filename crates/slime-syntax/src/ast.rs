@@ -26,6 +26,8 @@ impl Ident {
 /// Complete parsed Slime source module.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Module {
+    /// Edition used for this source, including subsequent incremental parses.
+    pub edition: crate::Edition,
     /// Module-level inner doc comments (`//! ...`).
     pub inner_docs: Vec<String>,
     /// Module-level attributes if present.
@@ -530,6 +532,10 @@ pub struct TestItem {
     pub params: Vec<TestParam>,
     /// Optional capability clause (`needs { ... }`).
     pub needs: Option<NeedsClause>,
+    /// Recorded provider inputs for this test, decoded by the replay runtime.
+    pub replay: Option<String>,
+    /// Expected automatic collection releases for this test.
+    pub releases: Option<String>,
     /// Test body block.
     pub body: Block,
 }
@@ -669,7 +675,7 @@ pub enum StmtKind {
         /// Binding pattern.
         pattern: Pattern,
         /// Optional explicit type annotation.
-        ty: Option<TypeExpr>,
+        ty: Option<Box<TypeExpr>>,
         /// Optional contextual loan-source clause (`from src`).
         from_clause: Option<FromClause>,
         /// Initializer expression.
@@ -1082,7 +1088,7 @@ pub enum ExprKind {
         /// Closure parameters.
         params: Vec<ClosureParam>,
         /// Optional return type annotation.
-        ret: Option<TypeExpr>,
+        ret: Option<Box<TypeExpr>>,
         /// Closure body (block or single expression).
         body: Box<Expr>,
     },
@@ -1103,7 +1109,7 @@ pub enum ExprKind {
         /// Loop variable bound to each field or variant descriptor.
         binder: Ident,
         /// Reflected schema type (`T`).
-        target: TypeExpr,
+        target: Box<TypeExpr>,
         /// Whether iterating `T.fields` or `T.variants`.
         kind: ReflectKind,
         /// Loop body unrolled once per field or variant.

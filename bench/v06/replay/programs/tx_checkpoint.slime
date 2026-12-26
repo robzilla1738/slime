@@ -1,0 +1,15 @@
+// Delivery acknowledges offsets through the first gap, even when later jobs finished.
+pub fn tx_checkpoint(missing: bool) -> u32 {
+    let mut offset = 20u32
+    let mut completed: Map<u32, u32> = Map.new()
+    completed.insert(21u32, 1u32)
+    completed.insert(22u32, 1u32)
+    if !missing { completed.insert(23u32, 1u32) }
+    completed.insert(24u32, 1u32)
+    let mut next = offset + 1u32
+    while next <= 24u32 {
+        offset += completed[next]
+        next += 1u32
+    }
+    offset
+}

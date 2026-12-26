@@ -1,0 +1,441 @@
+macOS ARM64 • debug tests, release smoke checks and workspace lint
+Release CLI SHA-256 53aacc3d8d4264b8b8cc001940d4703cc53c2ed843418a75265c133686e002f6
+OK: verified 65 slime code blocks (check=8, run=30, compile_fail=27, ignore=0, legacy_spec_fragments=0)
+
+
+Running unittests src/main.rs
+test codegen_explain::tests::trap_label_and_x86_zeroing_idioms_are_accurate ... ok
+test cap_providers::tests::test_sandbox_allows_only_console_and_rejects_os_caps ... ok
+test guide::tests::skill_md_stays_strictly_under_6000_tokens_and_sections_lookup ... ok
+test test_plan::reject_mismatched_verdict_headers ... ok
+test codegen_explain::tests::elf_sections_stay_isolated_and_section_relocs_resolve_trap_helpers ... ok
+test cap_providers::tests::vm_executes_capability_calls_under_real_os_memory_and_sandbox ... ok
+test dev_host::tests::hot_reload_preserves_24mib_state_under_100ms_and_rolls_back_breaking_edits ... ok
+test explain::tests::verifier_rejects_lost_private_capability_inference ... ok
+test fix::tests::fix_never_modifies_compiling_programs_and_edition_05_is_idempotent ... ok
+test cap_providers::tests::memory_and_os_providers_match_on_fs_clock_and_net ... ok
+test v05_cli::tests::save_crash_slimerun_persists_cap_trace_for_ok_and_trap_runs ... ok
+test source_watch::resident_lock_digest_requires_exact_sources_and_membership ... ok
+test fix::tests::fix_corpus_300_programs_meets_suggestion_and_repair_thresholds ... ok
+test source_watch::parallel_snapshot_matches_disk_across_replacements_and_membership_changes ... ok
+test explain::tests::catalog_covers_all_compiler_error_codes_and_examples_compile ... ok
+test ci::tests::shadow_projection_requires_explicit_endpoints_and_local_paths ... ok
+test ci::tests::compiler_repository_policy_follows_consumers_and_producers ... ok
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.72s
+
+Running tests/agent_kit_e2e.rs
+test agent_kit_context_guide_fmt_pkg_fix_and_mcp ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.85s
+
+Running tests/cartridges_e2e.rs
+test rust_and_swift_cartridges_own_handles_tagged_enums_and_result_error_boxes ... ok
+test unified_cartridge_demo_builds_and_runs_all_host_targets ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 14.46s
+
+Running tests/native_handles.rs
+test c_and_cpp_own_and_transfer_native_records ... ok
+test nested_slice_descriptors_expand_through_tuples_arrays_and_tags ... ok
+test c_fixed_arrays_preserve_width_and_value_semantics ... ok
+test c_nested_booleans_reject_invalid_values ... ok
+test c_record_result_keeps_six_slice_descriptors_and_mutable_slice ... ok
+test c_tagged_values_translate_payloads_and_validate_tags ... ok
+test c_aggregate_registers_stack_and_indirect_returns ... ok
+test optimized_library_dwarf_survives_the_client_link ... ok
+test native_views_preserve_foreign_storage_across_calls_and_splits ... ok
+test c_header_digest_tracks_layout_on_native_builds_and_reuse ... ok
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.89s
+
+Running tests/rust_reuse.rs
+test cargo_relinks_behavior_changes_and_recompiles_changed_layouts ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.00s
+
+Running tests/t11_t12_host_e2e.rs
+test file_copy_tcp_dns_and_timer_match_across_os_and_memory_providers ... ok
+test slime_run_grants_os_clock_while_slime_test_sandboxes_it ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+Running tests/v05_cli_unify_e2e.rs
+test v05_unified_cli_and_mcp_work_end_to_end ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.80s
+
+Running unittests src/lib.rs
+test checker::same_bindings_tests::rekeyed_trait_objects_follow_the_trait_definition ... ok
+test checker::same_bindings_tests::retained_generic_call_with_foreign_array_length_requires_a_fresh_check ... ok
+test checker::same_bindings_tests::empty_rechecked_ranges_still_clears_stale_entries_at_zero_hir_delta ... ok
+test checker::same_bindings_tests::same_bindings_retained_generic_call_uses_its_original_arguments_after_a_shift ... ok
+test checker::same_bindings_tests::same_bindings_owned_emits_diagnostics_in_def_id_order ... ok
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+Running tests/columns.rs
+test rejects_escaping_columns_view ... ok
+test checks_allowed_no_alloc_columns_ops ... ok
+test allows_disjoint_mut_and_overlapping_shared_projections ... ok
+test accepts_owned_columns_and_enforces_move_after_conversion ... ok
+test rejects_invalid_duplicate_empty_and_unprojected_fields ... ok
+test rejects_overlapping_mutable_projections_with_e0404 ... ok
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+Running tests/examples_check.rs
+test def_hash_is_stable_across_formatting_and_changes_on_edit ... ok
+test type_checks_all_golden_examples_with_zero_errors ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+Running tests/exhaustiveness.rs
+test nested_products_preserve_row_correlations ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+Running tests/generic_transfer.rs
+test scoped_generic_callback_accepts_shared_views_but_rejects_raw_pointers ... ok
+test reused_calls_follow_a_rekeyed_view_type_and_a_changed_sender ... ok
+test callback_in_a_generic_relay_preserves_parameter_order_and_operation_span ... ok
+test requirements_propagate_through_recursive_calls_and_nested_types ... ok
+test higher_order_aliases_record_both_specializations_and_check_both_bounds ... ok
+test aliased_helper_cannot_erase_a_callbacks_capability_requirement ... ok
+test aliased_capabilities_stay_local_to_their_provider_and_call_sites ... ok
+test explicit_specialization_method_and_test_calls_use_their_own_locations ... ok
+test scoped_capture_is_distinct_from_send ... ok
+test unrelated_generic_calls_do_not_inherit_transfer_constraints ... ok
+test diagnostics_retain_the_transfer_origin_across_multiple_helpers ... ok
+test repeated_specializations_preserve_each_site_and_caller ... ok
+test bounded_function_values_are_checked_after_alias_and_callback_inference ... ok
+test private_aliases_infer_capabilities_at_invocation_and_propagate_to_boundaries ... ok
+test higher_order_aliases_enforce_call_arity_and_access_modes ... ok
+test generic_function_values_retain_their_own_transfer_requirements ... ok
+test transfer_checks_the_concrete_payload_and_only_the_relevant_parameter ... ok
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+Running tests/gpu_resources.rs
+test shader_operations_do_not_rewrite_user_functions ... ok
+test rebinding_changes_definition_identity_and_reaching_stage_rechecks_helpers ... ok
+test no_cpu_or_storage_representation ... ok
+test rejects_stage_overcommit_and_conflicting_access ... ok
+test resource_parameters_survive_helper_calls_and_shared_bindings ... ok
+test explicit_gradients_match_the_coordinate_dimensions_and_stage ... ok
+test fragment_effects_reach_every_caller ... ok
+test validates_sampling_signatures ... ok
+test checks_binding_scope_and_identity ... ok
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+Running tests/inference.rs
+test array_length_cannot_refer_to_an_alias_of_the_array_itself ... ok
+test recursive_types_are_rejected_through_aliases_and_static_receivers ... ok
+test nested_solutions_do_not_mutate_the_inference_table_during_defaulting ... ok
+test balanced_merges_keep_branch_local_bindings_and_const_lengths ... ok
+test long_chains_preserve_constraints_in_both_directions ... ok
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+Running tests/inference_programs.rs
+test late_range_checks_point_to_the_original_literal_and_use_target_width ... ok
+test late_return_type_matches_explicit_literal_at_every_generic_call ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+Running tests/invalid_source_corpus.rs
+test shift_operands_match_mir ... ok
+test invalid_source_corpus ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+
+Running tests/linear.rs
+test verifier_regression_cases ... ok
+test positive_linear_workflows ... ok
+test linear_negative_corpus_400_mutations ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.27s
+
+Running tests/negative_tests.rs
+test abs_rejects_non_numbers_and_extra_integer_method_arguments ... ok
+test rejects_invalid_try_propagation_outside_result_or_option ... ok
+test rejects_invalid_attributes_swizzles_and_duplicate_assign ... ok
+test range_bounds_match_the_element_type ... ok
+test rejects_labeled_arguments_on_callback_calls ... ok
+test exclusivity_compares_index_values_across_radices ... ok
+test generic_layout_accepts_finite_wrappers_and_stable_recursive_specializations ... ok
+test pow_rejects_missing_extra_and_incompatible_operands ... ok
+test generic_layout_follows_arguments_and_detects_growth_through_indirection ... ok
+test rejects_invalid_default_parameter_references ... ok
+test integer_methods_require_the_declared_count_and_type ... ok
+test rejects_missing_capabilities_and_io_in_step ... ok
+test rejects_mut_iter_remove_with_teaching_diagnostic ... ok
+test generic_enum_payloads_are_checked_before_lowering ... ok
+test rejects_duplicate_named_and_positional_call_slots ... ok
+test rejects_exclusivity_overlap_missing_call_site_mut_and_use_after_move ... ok
+test rejects_indexing_non_copy_vec_with_e0401_without_mir_leak ... ok
+test generic_ord_requires_a_total_order_at_the_call_site ... ok
+test rejects_non_copy_and_non_world_fields_with_full_path ... ok
+test rejects_non_exhaustive_match_and_ignores_guarded_arms ... ok
+test rejects_refinement_violations_and_non_bool_predicates ... ok
+test rejects_type_mismatch_and_invalid_numeric_mixing ... ok
+test nested_patterns_must_match_constructor_identity_and_payload ... ok
+test whole_value_bindings_require_one_owner_and_a_match ... ok
+test rejects_refutable_payloads_and_recursive_value_types ... ok
+test scalar_math_checks_arity_and_operand_types ... ok
+test rejects_out_of_range_integer_literals_after_inference ... ok
+test rejects_closure_capturing_alias_of_exclusive_range ... ok
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+Running tests/t01_frontend.rs
+test integer_and_unsigned_vector_lanes_and_swizzles_keep_scalar_type ... ok
+test fixed_clock_requires_one_f32_delta_and_accepts_legacy_zero ... ok
+test rejects_unimplemented_capability_providers_in_main_and_tests ... ok
+test edition_v04_warns_w0101_only_for_in_scope_bindings_and_not_in_v05 ... ok
+test capability_typos_providers_arity_and_user_caps ... ok
+test rejects_500_generated_invalid_capability_calls_with_e0310_and_suggestions ... ok
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+Running tests/t05_views.rs
+test a_worker_cannot_borrow_its_parents_return_contract ... ok
+test matched_string_views_do_not_extend_local_or_owned_payload_lifetimes ... ok
+test reassigned_slice_storage_cannot_escape ... ok
+test reassignment_cannot_extend_a_lifetime_or_hide_a_stale_read ... ok
+test projected_return_contract_uses_the_selected_field ... ok
+test replacing_a_shared_slice_does_not_grant_write_access ... ok
+test return_loan_bitmasks_and_positive_view_workflows ... ok
+test full_slice_borrows_obey_exclusivity_and_arity ... ok
+test projected_slice_reassignment_preserves_shared_access_and_lifetimes ... ok
+test matched_string_views_follow_the_backing_owner_after_the_arm ... ok
+test nested_uses_keep_field_loans_live ... ok
+test string_conflict_fixes_preserve_the_write_and_view_type ... ok
+test projected_reassignment_retires_only_overwritten_slots ... ok
+test unknown_enum_variant_access_emits_e0305_with_suggestion ... ok
+test task_conflicts_include_mutating_methods_aliases_and_outer_scopes ... ok
+test transferring_a_nested_view_is_distinct_from_a_scoped_read ... ok
+test reassigned_strings_follow_the_reaching_definitions ... ok
+test shared_slice_reassignment_tracks_reaching_buffers ... ok
+test task_captures_follow_reaching_owners_until_the_matching_join ... ok
+test field_loans_follow_every_possible_source_until_last_use ... ok
+test projected_reassignment_follows_live_fields_and_reaching_branches ... ok
+test rejects_65_plus_dangling_ambiguous_escalation_and_aliasing_cases ... ok
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+Running unittests src/lib.rs
+test hash::tests::body_resolution_hash_distinguishes_same_name_across_definition_kinds ... ok
+test hash::tests::same_name_test_hash_covers_each_provider_and_release_fixture ... ok
+test codelens::tests::counts_checked_ops_casts_and_index_projections ... ok
+test mir_gc::tests::retains_columns_retain_mut_callback_specialization ... ok
+test mir_gc::tests::evicts_unreachable_specialization_and_mutual_cycle ... ok
+test db::snapshot_tests::invalid_edit_sequence_retains_at_most_one_clean_revision ... ok
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+Running tests/apps_check.rs
+test all_three_flagship_apps_parse_roundtrip_and_typecheck_cleanly ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+Running tests/db_suite.rs
+test invalid_revision_does_not_reuse_clean_snapshot_across_target ... ok
+test distinct_expression_shapes_do_not_alias_in_the_cache ... ok
+test clock_fixture_edits_invalidate_only_the_affected_test ... ok
+test imported_context_and_module_contracts_invalidate_cached_results ... ok
+test a_new_local_before_a_reused_function_relocates_local_and_external_references ... ok
+test incremental_hashing_distinguishes_cache_hit_body_edit_and_sig_edit ... ok
+test consecutive_invalid_edits_cannot_relocate_hovers_from_an_unproven_revision ... ok
+test ambiguous_definition_keys_rebuild_navigation_without_stale_entries ... ok
+test changed_signature_and_removed_reference_rebuild_navigation ... ok
+test fine_grained_enum_variant_projection_reuses_open_matches ... ok
+test incremental_mir_lowering_with_enums_matches_cold_build ... ok
+test editing_a_transitive_gpu_helper_invalidates_cached_shader_checks ... ok
+test fine_grained_struct_field_projection_reuses_unrelated_readers ... ok
+test mir_specialization_gc_collects_mutual_recursion_cycle ... ok
+test moved_callee_with_implicit_replay_need_rechecks_retained_caller ... ok
+test moved_parameterized_callee_retains_verified_body ... ok
+test moved_public_functions_rekey_mir_calls_and_entry_points ... ok
+test mir_specialization_gc_evicts_dead_monomorphizations_in_db ... ok
+test moved_declaration_relowers_generated_table_callback ... ok
+test release_fixtures_with_shared_labels_survive_relocation ... ok
+test remove_file_preserves_remaining_file_ids_in_source_map ... ok
+test checked_types_rekey_nested_nominals_after_declaration_removal ... ok
+test release_order_edits_invalidate_the_test_and_preserve_clock_inputs ... ok
+test renamed_test_removes_stale_rev_deps_and_affected_tests ... ok
+test malformed_edits_and_repairs_match_clean_source_locations ... ok
+test reports_interleaved_insertions_removals_and_contract_changes_once ... ok
+test replay_fixtures_with_shared_labels_retain_independent_inputs ... ok
+test target_switch_reuses_index_only_when_indexed_semantics_agree ... ok
+test recovers_from_intervening_invalid_edits_using_last_clean_revision ... ok
+test capability_edits_refresh_callback_types_and_tests_without_rechecking_stable_bodies ... ok
+test private_alias_capabilities_recheck_affected_callers_after_body_edits ... ok
+test return_loan_contract_change_invalidates_callers ... ok
+test generic_transfer_requirements_follow_body_edits_and_rekeyed_calls ... ok
+test task_edits_match_clean_capture_diagnostics_and_lowering ... ok
+test generic_callback_constraints_track_the_selected_body_after_edits ... ok
+test view_reassignment_edits_match_fresh_diagnostics_and_verified_code ... ok
+test projected_view_edits_match_fresh_diagnostics_and_verified_mir ... ok
+test long_inference_matches_fresh_checks_after_edits_rekeying_and_target_switches ... ok
+test semantic_queries_on_golden_particle_arena_and_landing_flight ... ok
+test result: ok. 39 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s
+
+Running tests/embedded_inputs.rs
+test asset_only_change_rechecks_the_same_buffer_and_recovers ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+Running tests/incremental_trials.rs
+test differential_trial ... ignored, 1,000 seeded release-mode edit comparisons across 1k/10k/50k/100k LOC
+test editor_cache_memory ... ignored, isolated editor cache memory observation
+test large_edit_smoke ... ignored, focused large-file index and diagnostic comparison
+test multi_pkg_differential_trial_100k ... ignored, 1,000-edit cold-oracle differential trial on 4-package 100k LOC workspace
+test multi_pkg_warm_loop_100k ... ignored, 100,000-LOC 4-package incremental latency and RSS plateau benchmark
+test single_file_100k_targets ... ignored, single-file 100k sig/field_add/variant_add latency benchmark
+test stage_profile ... ignored, release-mode stage profile
+test warm_loop_targets ... ignored, focused warm-loop latency breakdown
+test patch_preserves_hir_and_check_error_parity ... ok
+test differential_smoke ... ok
+test result: ok. 2 passed; 0 failed; 8 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+Running tests/pkg_incremental.rs
+test edition_is_preserved_through_edit_recovery_and_invalidates_unchanged_overlays ... ok
+test private_body_vs_public_sig_and_effect_invalidation_plus_overlay_isolation ... ok
+test reload_preserves_unsaved_sources_and_switches_pointer_layout ... ok
+test fine_grained_cross_pkg_symbol_field_and_variant_invalidation ... ok
+test cross_pkg_ast_projection_edge_cases_never_under_invalidate ... ok
+test overlay_imports_share_module_visibility_aliases_and_diagnostics_with_clean_builds ... ok
+test randomized_25_edit_sequence_warm_equals_clean_cold_build_every_step ... ok
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.87s
+
+Running tests/shader_fingerprint.rs
+test shader_signature_tracks_type_group_and_binding ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+Running tests/t09_comptime_db_bench.rs
+test t09_1000_reflected_structs_incremental_recheck_under_5ms_p95 ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.33s
+
+Running unittests src/lib.rs
+test ids::tests::integer_fingerprints_match_the_little_endian_byte_stream ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+Running tests/incremental.rs
+test common_nodes_stay_compact ... ok
+test replay_fixture_edits_and_relocation_match_clean_lowering ... ok
+test relower_falls_back_on_referenced_delete_shadowing_insert_and_type_edit ... ok
+test type_annotations_relocate_after_a_growing_edit ... ok
+test relower_matches_cold_across_body_sig_trivia_move_and_delete_edits ... ok
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+Running unittests src/lib.rs
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+Running tests/constant_imports.rs
+test constant_aliases_survive_linking ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+Running tests/cpu_gpu.rs
+test package_with_only_dual_functions_has_cpu_and_compute_exports ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+Running tests/modules.rs
+test imports_do_not_capture_fields_locals_or_methods ... ok
+test imported_exports_do_not_replace_the_root_abi ... ok
+test errors_point_at_original_dependency_file_and_module_declaration ... ok
+test module_files_and_inline_modules_have_separate_scopes ... ok
+test mixed_editions_follow_the_declaring_package_including_nested_modules ... ok
+test a_module_prefix_must_resolve_and_be_visible_to_importers ... ok
+test repeated_std_imports_preserve_the_original_source_for_diagnostics ... ok
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+
+Running tests/pkg_suite.rs
+test sha256_matches_fips_180_4_vector ... ok
+test manifest_parses_editions_and_defaults_to_v04 ... ok
+test package_interface_records_return_loan_bitmasks_and_from_sources ... ok
+test package_digest_keeps_the_original_sorted_lockfile_stream ... ok
+test imported_names_end_ranges_and_fields_keep_their_names ... ok
+test package_entry_must_be_in_the_locked_source_set ... ok
+test diamond_dependency_symlink_alias_disambiguation_and_vm_exec ... ok
+test vendored_versions_are_checked_on_every_edge_even_after_diamond_unification ... ok
+test workspace_two_clients_share_order_policy_and_emit_iface_json ... ok
+test preserves_utf8_comments_raw_strings_and_rejects_truncated_lock_version ... ok
+test aliases_round_trip_and_diagnostics_use_original_offsets ... ok
+test multi_target_lockfile_allows_both_targets_when_independent_and_rejects_mismatch ... ok
+test rejects_private_export_ambiguous_import_and_shortest_cycle ... ok
+test offline_vendor_upgrade_downgrade_and_cache_integrity ... ok
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+
+Running tests/t23_pkg_trust.rs
+test supply_chain_net_and_trusted_escalations_are_blocked_and_flagged ... ok
+test sha512_and_rfc8032_ed25519_vectors_and_tamper_rejection ... ok
+test add_package_from_pinned_git_repo_and_signed_static_registry ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.71s
+
+Running tests/upgrade.rs
+test nested_package_interfaces_match_standalone_builds ... ok
+test vendor_pin_blocks_an_otherwise_compatible_upgrade ... ok
+test rejects_invalid_targets_and_rechecks_version_constraints ... ok
+test checks_layout_failures_effects_targets_and_consumer_compilation ... ok
+test private_edit_recompiles_without_public_breakage ... ok
+test adding_a_function_and_relaxing_effects_preserves_existing_callers ... ok
+test vendor_comparison_changes_only_the_hypothetical_pin ... ok
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+
+Doc-tests slime_check
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+Doc-tests slime_db
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+Doc-tests slime_hir
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+Doc-tests slime_pkg
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+Running tests/columns_gpu.rs
+test columns_gpu_matches_table_gpu_lowering_and_pruning ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+Running tests/expressive_v04.rs
+test matching_a_borrowed_generic_enum_cannot_consume_its_payload ... ok
+test ticket02_negative_diagnostics ... ok
+test dsp_ring_const_generics_five_backends_and_specialization_accounting ... ok
+test scoped_mutable_local_captures_five_backends ... ok
+test const_generic_enum_and_owned_array_drops_zero_leaks ... ok
+test recursive_vec_node_and_enum_ast_five_backends_and_asan_zero_leaks ... ok
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.83s
+
+Running tests/gpu_lanes.rs
+test pointwise_probe_rejects_missing_writes_and_broken_guards ... ok
+test integer_lanes_preserve_all_32_bits ... ok
+test scalar_minus_vector ... ok
+test scalar_over_vector ... ok
+test negative_fraction ... ok
+test nearest_division ... ok
+test vector_bounds_and_blend ... ok
+test vector_step_and_smoothstep ... ok
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+Running tests/t10_dyn_closures_shared_parity.rs
+test t10_fused_iterator_matches_manual_loop_within_2_percent ... ok
+test t10_negative_diagnostics_and_format_roundtrip ... ok
+test t10_flagship_programs_4_backend_parity ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 17.81s
+
+Running tests/t11_t12_t13_t14_t20_t21_parity.rs
+test format_source_idempotent_for_new_contextual_syntax ... ok
+test t11_private_inference_pub_boundary_fix_test_sandbox_and_with_bindings ... ok
+test t13_extern_c_gating_and_mir_lowering ... ok
+test t12_fifty_data_race_and_concurrency_negative_tests ... ok
+test t20_stored_and_sql_check_and_t21_embed ... ok
+test t18_scalar_asin_acos_parity_and_fast_math ... ok
+test t14_secret_redaction_and_explicit_expose ... ok
+test higher_order_aliases_preserve_mutation_and_transfer ... ok
+test higher_order_function_aliases_specialize_at_the_call ... ok
+test t12_generic_channel_forwarding_keeps_the_concrete_payload ... ok
+test verifier_225_regression_tests ... ok
+test projected_reassignment_keeps_live_siblings_across_backends ... ok
+test generic_channel_sender_values_keep_the_concrete_task_payload ... ok
+test higher_order_aliases_thread_lexical_fixed_clock_values ... ok
+test t12_bound_spawns_join_before_buffer_reuse ... ok
+test late_inference_preserves_wide_numbers_across_backends ... ok
+test t12_conc_and_par_for_4_backend_parity ... ok
+test t12_multicapture_views_slice_parfor_and_self_assign ... ok
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 40.57s
+
+Running tests/t22_gpu_40_shaders.rs
+test t22_pre_naga_derivative_uniformity_and_binding_collision ... ok
+test t22_cpu_gpu_dual_kernel_and_flat_interpolate ... ok
+test t22_40_shaders_validate_across_wgsl_spirv_msl_hlsl ... ok
+test t22_metal3_physical_gpu_readback_parity ... ok
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.78s
+
+Running tests/t05_views_parity.rs
+test mir_verifier_rejects_local_borrow_and_undeclared_loan_return ... ok
+test four_backend_parity_all_returned_view_forms ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.71s
+
+Total 281 passed 8 ignored
+cargo clippy --locked --workspace --all-targets -- -D warnings
+Finished `dev` profile [unoptimized + debuginfo] target(s) in 5.96s

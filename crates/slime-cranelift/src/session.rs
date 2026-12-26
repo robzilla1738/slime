@@ -712,6 +712,18 @@ impl LiveSession {
         self.epoch.modules.get(owner).map(Arc::downgrade)
     }
 
+    /// Begin tracking automatic collection releases across calls and scoped
+    /// workers. Repeated calls preserve existing observations.
+    pub fn trace_collections(&mut self) {
+        self.host.trace_collections();
+    }
+
+    /// Read the number of creations and the actual release sequence. Tracing
+    /// must be enabled before creating owners to obtain a complete history.
+    pub fn collection_releases(&self) -> Result<(u32, Vec<slime_vm::value::CollectionId>), &'static str> {
+        self.host.collection_releases()
+    }
+
     /// Returns total allocation events observed by the host runtime.
     pub fn alloc_count(&self) -> u64 {
         self.host.alloc_count
@@ -833,113 +845,161 @@ impl LiveSession {
         verify_module_with_mode(&mut candidate_mod, self.options.verify_mode)?;
         let verify_time = verify_start.elapsed();
 
+        let func_name = candidate_mod.functions[fid.index()].name.clone();
         let compile_start = Instant::now();
-        let next_gen = self.epoch.generation + 1;
-        let edit = Arc::new(crate::edit::Edit::new(&candidate_mod.functions[fid.index()]));
-        let reused_code = self.epoch.dispatch.edit(fid).is_some_and(|old| edit.matches(old));
-        let (code_ptr, bundle) = if reused_code {
-            // The full candidate passed verification. Code and trap locations
-            // are identical. Only this generation's immutable inputs change.
-            let owner = self.epoch.slot_owners[fid.index()];
-            (self.epoch.dispatch.load(fid) as *const u8, Arc::clone(&self.epoch.modules[owner]))
-        } else {
+        let (epoch, compiled) = self.stage_epoch(candidate_mod, &[fid])?;
+        let compile_time = compile_start.elapsed();
+        let swap_start = Instant::now();
+        self.publish_epoch(epoch);
+        Ok(SwapReport {
+            func_id: fid,
+            func_name,
+            generation: self.generation(),
+            verify_time,
+            reused_code: compiled == 0,
+            compile_time,
+            swap_time: swap_start.elapsed(),
+            total_time: total_start.elapsed(),
+        })
+    }
+
+    /// Check whether a new module can keep live globals, dispatch slots and
+    /// prepared callback layouts. A structural edit needs a fresh session.
+    pub fn can_swap_module(&self, next: &Module) -> bool {
+        let old = self.module();
+        old.structs == next.structs
+            && old.enums == next.enums
+            && old.globals == next.globals
+            && old.table_types == next.table_types
+            && old.tables == next.tables
+            && old.world_type == next.world_type
+            && old.func_sigs == next.func_sigs
+            && old.vtables == next.vtables
+            && old.fat_ptr_structs == next.fat_ptr_structs
+            && old.shared_structs == next.shared_structs
+            && old.owned_structs == next.owned_structs
+            && old.view_structs == next.view_structs
+            && old.linear_structs == next.linear_structs
+            && old.linear_enums == next.linear_enums
+            && old.narrow_fields == next.narrow_fields
+            && old.adapted_slice_elements == next.adapted_slice_elements
+            && old.extern_fns.is_empty()
+            && next.extern_fns.is_empty()
+            && old.functions.len() == next.functions.len()
+            && old.functions.iter().zip(&next.functions).all(|(a, b)| {
+                a.id == b.id && a.name == b.name && a.intrinsic == b.intrinsic
+                    && a.ret_ty == b.ret_ty && a.param_count == b.param_count
+                    && a.locals.len() >= a.param_count && b.locals.len() >= b.param_count
+                    && a.locals.iter().zip(&b.locals).take(a.param_count)
+                        .all(|(x,y)| x.ty == y.ty && x.mutable == y.mutable)
+                    && a.needs == b.needs && a.extern_c == b.extern_c
+                    && a.return_loan_shared_mask == b.return_loan_shared_mask
+                    && a.return_loan_mut_mask == b.return_loan_mut_mask
+            })
+    }
+
+    /// Verify the complete edit once. Publish a single generation only if the
+    /// host accepts its matching state and shaders after compilation succeeds.
+    /// Returns the number of changed functions, or None on host rollback.
+    pub fn hot_swap_module(
+        &mut self,
+        mut next: Module,
+        commit_host: impl FnOnce() -> bool,
+    ) -> Result<Option<usize>, CraneliftError> {
+        if !self.can_swap_module(&next) {
+            return Err(CraneliftError::Compile("incompatible live module layout".into()));
+        }
+        verify_module_with_mode(&mut next, self.options.verify_mode)?;
+        let changed: Vec<_> = self.module().functions.iter().zip(&next.functions)
+            .filter_map(|(old, new)| (old != new).then_some(new.id))
+            .collect();
+        let (epoch, _) = self.stage_epoch(next, &changed)?;
+        if !commit_host() {
+            return Ok(None);
+        }
+        self.publish_epoch(epoch);
+        Ok(Some(changed.len()))
+    }
+
+    fn stage_epoch(&mut self, next: Module, changed: &[FuncId]) -> Result<(CodeEpoch, usize), CraneliftError> {
+        let generation = self.generation() + 1;
+        let count = next.functions.len();
+        let mut dispatch = DispatchTable::new(count);
+        let mut owners = Vec::with_capacity(count);
+        let mut modules = Vec::new();
+        let mut retained = vec![None; self.epoch.modules.len()];
+        let mut pending = Vec::new();
+        let mut edits = changed.iter().copied().peekable();
+
+        for func in &next.functions {
+            let id = func.id;
+            let previous = self.epoch.dispatch.edit(id);
+            if edits.next_if_eq(&id).is_some() {
+                let edit = Arc::new(crate::edit::Edit::new(func));
+                if !previous.is_some_and(|old| edit.matches(old)) {
+                    pending.push((id, Arc::clone(&edit)));
+                    owners.push(usize::MAX);
+                    dispatch.bind(id, edit);
+                    continue;
+                }
+                dispatch.bind(id, edit);
+            } else if let Some(edit) = previous {
+                dispatch.bind(id, Arc::clone(edit));
+            }
+            let owner = self.epoch.slot_owners[id.index()];
+            let mapped = retained[owner].get_or_insert_with(|| {
+                modules.push(Arc::clone(&self.epoch.modules[owner]));
+                modules.len() - 1
+            });
+            owners.push(*mapped);
+            dispatch.store(id, self.epoch.dispatch.load(id) as *const u8);
+        }
+
+        let compiled = pending.len();
+        if !pending.is_empty() {
             let mut owner = new_jit_module(self.isa.clone());
             let jit = owner.building();
             let mut literals = Vec::new();
             let imports = RuntimeImports::lazy();
-            let cl_fid = crate::lower::compile_body(
-                jit,
-                &imports,
-                &mut self.fb_ctx,
-                &candidate_mod,
-                &edit.body,
-                &mut |ty| self.host.intern_type(ty),
-                &mut literals,
-                edit.words.len(),
-                self.options.verify_memory,
-            )
-            .map_err(CraneliftError::Compile)?;
-            jit.finalize_definitions()
-                .map_err(|e| CraneliftError::Compile(format!("finalize_definitions failed: {}", e)))?;
-            let ptr = jit.get_finalized_function(cl_fid);
-            (ptr, Arc::new(PinnedCodeGen::new(owner, next_gen, literals)))
-        };
-        let compile_time = compile_start.elapsed();
-
-        // Build a brand-new immutable epoch retaining only still-referenced code bundles.
-        let swap_start = Instant::now();
-        let func_name = candidate_mod.functions[fid.index()].name.clone();
-        let module_arc = Arc::new(candidate_mod);
-
-        let func_count = module_arc.functions.len();
-        let mut new_dispatch = DispatchTable::new(func_count);
-        new_dispatch.bind(fid, edit);
-        let mut new_modules: Vec<Arc<PinnedCodeGen>> = Vec::new();
-        let mut old_to_new: Vec<Option<usize>> = vec![None; self.epoch.modules.len()];
-        let mut new_slot_owners = Vec::with_capacity(func_count);
-
-        for i in 0..func_count {
-            if i == fid.index() {
-                new_dispatch.store(FuncId(i as u32), code_ptr);
-                new_slot_owners.push(usize::MAX); // Patched right below.
-            } else {
-                let id = FuncId(i as u32);
-                if let Some(previous) = self.epoch.dispatch.edit(id) {
-                    new_dispatch.bind(id, Arc::clone(previous));
-                }
-                let prev_ptr = self.epoch.dispatch.load(FuncId(i as u32)) as *const u8;
-                new_dispatch.store(FuncId(i as u32), prev_ptr);
-                let old_owner = self.epoch.slot_owners[i];
-                let mapped = match old_to_new[old_owner] {
-                    Some(idx) => idx,
-                    None => {
-                        let idx = new_modules.len();
-                        new_modules.push(Arc::clone(&self.epoch.modules[old_owner]));
-                        old_to_new[old_owner] = Some(idx);
-                        idx
-                    }
-                };
-                new_slot_owners.push(mapped);
+            let mut slots = Vec::with_capacity(compiled);
+            for (id, edit) in pending {
+                let body = crate::lower::compile_body(
+                    jit, &imports, &mut self.fb_ctx, &next, &edit.body,
+                    &mut |ty| self.host.intern_type(ty), &mut literals,
+                    edit.words.len(), self.options.verify_memory,
+                ).map_err(CraneliftError::Compile)?;
+                slots.push((id, body));
             }
+            jit.finalize_definitions()
+                .map_err(|e| CraneliftError::Compile(format!("finalize_definitions failed: {e}")))?;
+            for (id, body) in slots {
+                owners[id.index()] = modules.len();
+                dispatch.store(id, jit.get_finalized_function(body));
+            }
+            modules.push(Arc::new(PinnedCodeGen::new(owner, generation, literals)));
         }
-        let fresh_idx = new_modules.len();
-        new_modules.push(bundle);
-        new_slot_owners[fid.index()] = fresh_idx;
-
-        let new_epoch = Arc::new(CodeEpoch {
+        Ok((CodeEpoch {
             session_id: self.session_id,
-            generation: next_gen,
+            generation,
             verify_memory: self.options.verify_memory,
-            module: Arc::clone(&module_arc),
-            dispatch: new_dispatch,
-            modules: new_modules,
-            slot_owners: new_slot_owners,
-        });
-        self.epoch = new_epoch;
+            module: Arc::new(next),
+            dispatch,
+            modules,
+            slot_owners: owners,
+        }, compiled))
+    }
+
+    fn publish_epoch(&mut self, epoch: CodeEpoch) {
+        self.epoch = Arc::new(epoch);
         if self.options.verify_memory {
             self.host.shadow.bump_epoch();
         }
-        // Body swaps preserve every parameter and return type, and cannot
-        // change aggregate layouts. A frame owns its buffers and has no code
-        // pointers. Each call refreshes values, addresses and lengths. Keep
-        // that storage warm unless the edited function is no longer eligible.
-        if !module_arc.functions[fid.index()].is_no_alloc {
-            self.callbacks[fid.index()] = None;
+        for (frame, func) in self.callbacks.iter_mut().zip(&self.epoch.module.functions) {
+            if !func.is_no_alloc {
+                *frame = None;
+            }
         }
-        self.host.module = module_arc;
-        let swap_time = swap_start.elapsed();
-        let total_time = total_start.elapsed();
-
-        Ok(SwapReport {
-            func_id: fid,
-            func_name,
-            generation: next_gen,
-            verify_time,
-            reused_code,
-            compile_time,
-            swap_time,
-            total_time,
-        })
+        self.host.module = Arc::clone(&self.epoch.module);
     }
 
     /// Calls a compiled function by name using `NullCapabilities`.
@@ -1772,6 +1832,49 @@ fn new_jit_module(isa: OwnedTargetIsa) -> OwnedJitModule {
 mod tests {
     use super::*;
     use slime_mir::{ConstValue, Operand, Place, Rvalue, Statement, Terminator};
+
+    #[test]
+    fn module_swap_publishes_all_bodies_or_none() {
+        let span = Span::synthetic();
+        let revision = |values: [i32; 3]| {
+            let mut module = Module::new("transaction");
+            for (name, n) in ["first", "second", "stable"].into_iter().zip(values) {
+                let mut f = Function::new(name, Type::I32, span);
+                let entry = f.add_block();
+                f.block_mut(entry).set_term(Terminator::Return {
+                    value: Operand::Const(ConstValue::I32(n)),
+                    span,
+                });
+                module.add_function(f);
+            }
+            module
+        };
+        let mut session = LiveSession::new(revision([1, 2, 3]), JitOptions {
+            verify_mode: VerifyMode::Full,
+            ..Default::default()
+        }).expect("create session");
+        let original = session.pin_epoch();
+        let generation = session.generation();
+        let mut invalid = revision([10, 20, 3]);
+        invalid.functions[1].blocks.clear();
+        assert!(session.hot_swap_module(invalid, || panic!("invalid revision reached host")).is_err());
+        assert_eq!(session.hot_swap_module(revision([10, 20, 3]), || false).expect("reject staged revision"), None);
+        assert_eq!(session.generation(), generation);
+        assert_eq!(session.call_by_name("first", vec![]).expect("invoke original"), Value::I32(1));
+        assert_eq!(session.hot_swap_module(revision([10, 20, 3]), || true).expect("commit batch"), Some(2));
+        assert_eq!(session.generation(), generation + 1);
+        let updated = session.pin_epoch();
+        let owners = session.epoch.modules.len();
+        assert_eq!(session.hot_swap_module(revision([11, 21, 3]), || true).expect("update literals"), Some(2));
+        assert_eq!(session.epoch.modules.len(), owners);
+        for (pin, values) in [(original, [1, 2, 3]), (updated, [10, 20, 3]),
+                              (session.pin_epoch(), [11, 21, 3])] {
+            for (index, n) in values.into_iter().enumerate() {
+                let value = session.call_in_epoch(&pin, FuncId(index as u32), vec![], &mut NullCapabilities);
+                assert_eq!(value.expect("invoke pinned generation"), Value::I32(n));
+            }
+        }
+    }
 
     #[test]
     fn prepared_callback_runs_concurrent_epochs_with_zero_allocs() {

@@ -1,9 +1,9 @@
 #!/bin/sh
 # 1-command POSIX installer for Slime (macOS arm64/x86_64, Linux arm64/x86_64).
-# Usage: curl -fsSL https://github.com/robzilla1738/slime/releases/latest/download/install.sh | sh
+# Usage: curl -fsSL https://github.com/robzilla1738/slime/releases/download/v0.0.6/install.sh | sh
 set -eu
 
-VERSION="${SLIME_VERSION:-0.5.0}"
+VERSION="${SLIME_VERSION:-0.0.6}"
 INSTALL_DIR="${SLIME_INSTALL_DIR:-$HOME/.slime}"
 BIN_DIR="${SLIME_BIN_DIR:-$HOME/.local/bin}"
 BASE_URL="${SLIME_DOWNLOAD_BASE:-https://github.com/robzilla1738/slime/releases/download/v${VERSION}}"

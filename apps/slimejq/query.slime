@@ -1,0 +1,164 @@
+// All spans borrow their bytes from the original query. Match identifiers
+// once during planning so the evaluator can reuse each requested input key.
+@copy
+struct Span {
+    start: usize,
+    end: usize,
+}
+
+struct Plan {
+    iterate: bool,
+    op: u8,          // 0 none, 1 ==, 2 !=, 3 <, 4 <=, 5 >, 6 >=
+    rhs: Span,
+    keys: [Span; 17],
+    count: usize,
+    predicate: usize,
+    output: usize,   // 0 identity, 1 field, 2 object
+    fields: [usize; 16],
+    names: [Span; 16],
+    width: usize,
+}
+
+fn empty_plan() -> Plan {
+    let blank = Span { start: 0usize, end: 0usize }
+    Plan {
+        iterate: false, op: 0u8, rhs: blank, keys: [blank; 17], count: 0usize,
+        predicate: 0usize, output: 0usize, fields: [0usize; 16], names: [blank; 16], width: 0usize,
+    }
+}
+
+fn q_skip(q: [u8], start: usize) -> usize {
+    let mut i = start
+    while i < q.len() {
+        let c = q[i]
+        if c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8 { break }
+        i += 1usize
+    }
+    i
+}
+
+fn q_take(q: [u8], mut pos: usize, token: str) -> bool {
+    let start = q_skip(q, pos)
+    let bytes = token.as_bytes()
+    if q.len() - start < bytes.len() { return false }
+    for i in 0usize..bytes.len() {
+        if q[start + i] != bytes[i] { return false }
+    }
+    pos = start + bytes.len()
+    true
+}
+
+fn q_identifier(q: [u8], mut pos: usize) -> Span {
+    let start = pos
+    while pos < q.len() {
+        let c = q[pos]
+        let lower = c | 32u8
+        if c != 95u8 && !(lower >= 97u8 && lower <= 122u8) &&
+            !(pos > start && c >= 48u8 && c <= 57u8) { break }
+        pos += 1usize
+    }
+    Span { start: start, end: pos }
+}
+
+fn q_same(q: [u8], a: Span, b: Span) -> bool {
+    let size = a.end - a.start
+    if size != b.end - b.start { return false }
+    for i in 0usize..size {
+        if q[a.start + i] != q[b.start + i] { return false }
+    }
+    true
+}
+
+fn q_key(q: [u8], key: Span, mut plan: Plan) -> usize {
+    for i in 0usize..plan.count {
+        if q_same(q, key, plan.keys[i]) { return i }
+    }
+    let index = plan.count
+    plan.keys[index] = key
+    plan.count += 1usize
+    index
+}
+
+fn q_operator(q: [u8], mut pos: usize) -> u8 {
+    if q_take(q, mut pos, "==") { return 1u8 }
+    if q_take(q, mut pos, "!=") { return 2u8 }
+    if q_take(q, mut pos, "<=") { return 4u8 }
+    if q_take(q, mut pos, ">=") { return 6u8 }
+    if q_take(q, mut pos, "<") { return 3u8 }
+    if q_take(q, mut pos, ">") { return 5u8 }
+    0u8
+}
+
+fn q_select(q: [u8], mut pos: usize, mut plan: Plan) -> bool {
+    if !q_take(q, mut pos, "(") || !q_take(q, mut pos, ".") { return false }
+    let key = q_identifier(q, mut pos)
+    if key.start == key.end { return false }
+    let predicate = q_key(q, key, mut plan)
+    plan.predicate = predicate
+    plan.op = q_operator(q, mut pos)
+    if plan.op == 0u8 { return false }
+    let start = q_skip(q, pos)
+    if start == q.len() || q[start] == 91u8 || q[start] == 123u8 { return false }
+    pos = value_end(q, start, 0usize)
+    if pos <= start { return false }
+    plan.rhs = Span { start: start, end: pos }
+    q_take(q, mut pos, ")")
+}
+
+// Each output label must be unique. Several aliases can read one input key.
+fn q_project(q: [u8], mut pos: usize, mut plan: Plan) -> bool {
+    plan.output = 2usize
+    loop {
+        if q_take(q, mut pos, "}") { return true }
+        if plan.width == 16usize { return false }
+        pos = q_skip(q, pos)
+        let name = q_identifier(q, mut pos)
+        if name.start == name.end { return false }
+        for i in 0usize..plan.width {
+            if q_same(q, name, plan.names[i]) { return false }
+        }
+        let mut key = name
+        if q_take(q, mut pos, ":") {
+            if !q_take(q, mut pos, ".") { return false }
+            key = q_identifier(q, mut pos)
+            if key.start == key.end { return false }
+        }
+        let index = q_key(q, key, mut plan)
+        plan.fields[plan.width] = index
+        plan.names[plan.width] = name
+        plan.width += 1usize
+        if !q_take(q, mut pos, ",") { return q_take(q, mut pos, "}") }
+    }
+}
+
+fn compile_query(query: [u8], mut plan: Plan) -> bool {
+    let mut pos = 0usize
+    if q_take(query, mut pos, ".") && q_take(query, mut pos, "[") {
+        if !q_take(query, mut pos, "]") { return false }
+        plan.iterate = true
+        if q_skip(query, pos) == query.len() { return true }
+        if !q_take(query, mut pos, "|") { return false }
+    } else {
+        pos = 0usize
+    }
+    if q_take(query, mut pos, "select") {
+        if !q_select(query, mut pos, mut plan) { return false }
+        if q_skip(query, pos) == query.len() { return true }
+        if !q_take(query, mut pos, "|") { return false }
+    }
+    if q_take(query, mut pos, ".") {
+        let key = q_identifier(query, mut pos)
+        if key.end != key.start {
+            let index = q_key(query, key, mut plan)
+            plan.fields[0usize] = index
+            plan.names[0usize] = key
+            plan.width = 1usize
+            plan.output = 1usize
+        }
+    } else if q_take(query, mut pos, "{") {
+        if !q_project(query, mut pos, mut plan) { return false }
+    } else {
+        return false
+    }
+    q_skip(query, pos) == query.len()
+}

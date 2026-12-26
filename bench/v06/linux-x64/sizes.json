@@ -1,0 +1,254 @@
+{
+  "compiler": "82ced1e85a5a0351e44dc6a985a6d61ad93e316cb5741e099e11c061c30a5368",
+  "node": "v24.22.1",
+  "apps": {
+    "Orbit": {
+      "limit": 50000,
+      "client": {
+        "raw": 31652,
+        "gzip": 11245,
+        "referenceGzip": 11140,
+        "brotli": 9738,
+        "files": [
+          {
+            "file": "Orbit.html",
+            "sha256": "6c753f7232b0e841b20279a0481d355f9767f0475113b174481c6bb2e03c3769",
+            "raw": 31652,
+            "referenceGzip": 11140,
+            "gzip": 11245,
+            "brotli": 9738
+          }
+        ]
+      }
+    },
+    "Undertow": {
+      "limit": 30000,
+      "client": {
+        "raw": 44178,
+        "gzip": 15538,
+        "referenceGzip": 15365,
+        "brotli": 13343,
+        "files": [
+          {
+            "file": "Undertow.html",
+            "sha256": "e6df80f7a2b900fabe5427dbafeb797755cc6a054868b812d579f7d12842fb95",
+            "raw": 44178,
+            "referenceGzip": 15365,
+            "gzip": 15538,
+            "brotli": 13343
+          }
+        ]
+      }
+    },
+    "Atlas": {
+      "limit": 500000,
+      "client": {
+        "raw": 58532,
+        "gzip": 24968,
+        "referenceGzip": 24721,
+        "brotli": 21674,
+        "files": [
+          {
+            "file": "Atlas.html",
+            "sha256": "bb88d403add858777a9982538ecf15d8bb76f2d4f9dbbb2ca318ee7fb90a9239",
+            "raw": 58532,
+            "referenceGzip": 24721,
+            "gzip": 24968,
+            "brotli": 21674
+          }
+        ]
+      }
+    },
+    "Apex-Vela": {
+      "limit": 250000,
+      "client": {
+        "raw": 704930,
+        "gzip": 233513,
+        "referenceGzip": 235910,
+        "brotli": 186607,
+        "files": [
+          {
+            "file": "Apex-Vela.html",
+            "sha256": "b4674dd70402ab4bd945df828ebf68a374f1ddc1e152059ba1c0edb4d861886d",
+            "raw": 704930,
+            "referenceGzip": 235910,
+            "gzip": 233513,
+            "brotli": 186607
+          }
+        ]
+      }
+    },
+    "Studio": {
+      "limit": 100000,
+      "client": {
+        "raw": 176518,
+        "gzip": 57646,
+        "referenceGzip": 58203,
+        "brotli": 48365,
+        "files": [
+          {
+            "file": "Studio.html",
+            "sha256": "67f030e2fae59030c8878cd7d9b616215463b187f38029d470d0cc7d9b83e1a4",
+            "raw": 176518,
+            "referenceGzip": 58203,
+            "gzip": 57646,
+            "brotli": 48365
+          }
+        ]
+      }
+    },
+    "Relay": {
+      "limit": 200000,
+      "client": {
+        "raw": 12885,
+        "gzip": 5508,
+        "referenceGzip": 5483,
+        "brotli": 4758,
+        "files": [
+          {
+            "file": "index.html",
+            "sha256": "5ecbab66c32879efff2864880bce3f25e7d7a35563d7290cb459902b71788980",
+            "raw": 3953,
+            "referenceGzip": 1495,
+            "gzip": 1501,
+            "brotli": 1214
+          },
+          {
+            "file": "client.mjs",
+            "sha256": "044bf1282d4877d5c690e2431007a6d5bab2ce8aecd28ff32ebac099e130066c",
+            "raw": 7227,
+            "referenceGzip": 3036,
+            "gzip": 3053,
+            "brotli": 2699
+          },
+          {
+            "file": "engine.mjs",
+            "sha256": "bb830e3d62d4c1d9e96ca3012c40b92f4a16b6a9583f78fc017aa09dd4d6d6f9",
+            "raw": 418,
+            "referenceGzip": 281,
+            "gzip": 279,
+            "brotli": 234
+          },
+          {
+            "file": "relay.wasm",
+            "sha256": "a14beb50574ec3d2d6d6129492b88d5aad6fc6733c231bea52fa7347c229211a",
+            "raw": 1287,
+            "referenceGzip": 671,
+            "gzip": 675,
+            "brotli": 611
+          }
+        ]
+      },
+      "server": {
+        "raw": 7011,
+        "gzip": 3018,
+        "referenceGzip": 3015,
+        "brotli": 2665,
+        "files": [
+          {
+            "file": "server.mjs",
+            "sha256": "ae3390bb451d901762479cd662bc4a61491396b829be865f6bff418ab63548ba",
+            "raw": 5306,
+            "referenceGzip": 2063,
+            "gzip": 2064,
+            "brotli": 1820
+          },
+          {
+            "file": "engine.mjs",
+            "sha256": "bb830e3d62d4c1d9e96ca3012c40b92f4a16b6a9583f78fc017aa09dd4d6d6f9",
+            "raw": 418,
+            "referenceGzip": 281,
+            "gzip": 279,
+            "brotli": 234
+          },
+          {
+            "file": "relay.wasm",
+            "sha256": "a14beb50574ec3d2d6d6129492b88d5aad6fc6733c231bea52fa7347c229211a",
+            "raw": 1287,
+            "referenceGzip": 671,
+            "gzip": 675,
+            "brotli": 611
+          }
+        ]
+      }
+    },
+    "Editor": {
+      "limit": 300000,
+      "client": {
+        "raw": 77010,
+        "gzip": 23948,
+        "referenceGzip": 23856,
+        "brotli": 20580,
+        "files": [
+          {
+            "file": "index.html",
+            "sha256": "be4f2d47305881fd9c407ed77093a2d0e85b8420084e2ce1a3707f38242a8804",
+            "raw": 4350,
+            "referenceGzip": 1632,
+            "gzip": 1636,
+            "brotli": 1299
+          },
+          {
+            "file": "app.mjs",
+            "sha256": "d421711cb2689cc176374b707bb6a282caeb8fbb39b18b983142fabf738ef736",
+            "raw": 12202,
+            "referenceGzip": 4112,
+            "gzip": 4110,
+            "brotli": 3569
+          },
+          {
+            "file": "editor.css",
+            "sha256": "e8f14d17e174a60262b70971826a4633985cbfc96cd442f55e1051a0188abbd1",
+            "raw": 7009,
+            "referenceGzip": 2497,
+            "gzip": 2502,
+            "brotli": 2134
+          },
+          {
+            "file": "highlight.wasm",
+            "sha256": "3273a36ab31671bab038f89a7c9b2c68fa59ec0a9b041840d9b1ae0506d4d1dd",
+            "raw": 8925,
+            "referenceGzip": 3555,
+            "gzip": 3619,
+            "brotli": 2934
+          },
+          {
+            "file": "highlight.mjs",
+            "sha256": "b428aa71e7fffe873fb2ab315d02e37a7e9a66b45454f5d5f3c3bbd44c8dcb60",
+            "raw": 3804,
+            "referenceGzip": 1246,
+            "gzip": 1244,
+            "brotli": 1090
+          },
+          {
+            "file": "slime_host.383ad35402b0d3e9787d035cb10090cb752e2b49f5c7cd61fa03c8be37680cc0.mjs",
+            "sha256": "383ad35402b0d3e9787d035cb10090cb752e2b49f5c7cd61fa03c8be37680cc0",
+            "raw": 40720,
+            "referenceGzip": 10814,
+            "gzip": 10837,
+            "brotli": 9554
+          }
+        ]
+      },
+      "server": {
+        "raw": 10851,
+        "gzip": 4275,
+        "referenceGzip": 4287,
+        "brotli": 3737,
+        "files": [
+          {
+            "file": "server.mjs",
+            "sha256": "c742c896d39ca9848e4042010a6605310598de04a5831cc708e002541e9555e3",
+            "raw": 10851,
+            "referenceGzip": 4287,
+            "gzip": 4275,
+            "brotli": 3737
+          }
+        ]
+      }
+    }
+  },
+  "editorCompilerRaw": 33376960,
+  "zlib": "1.3.2.1-motley-285e94b",
+  "scope": "Per-file compressed assets. gzip uses host zlib level 9. referenceGzip uses Slime miniz_oxide level 9. Relay and Editor require Node. Editor requires Slime. Project documents, dynamic service traffic and protocol headers are separate."
+}

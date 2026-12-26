@@ -1,4 +1,4 @@
-# Slime Specification — 05 · Interop, Packages, Cartridges, Budgets, and CLI (v0.5)
+# Slime Specification — 05 · Interop, Packages, Cartridges, Budgets, and CLI (compiler 0.0.6)
 
 Slime compiles one locked `.slime` package into sub-megabyte standalone apps and zero-glue multi-host **Engine Cartridges** with deterministic byte attribution.
 
@@ -37,6 +37,8 @@ pub fn step_body(pos: vec2, vel: vec2, dt: f32) -> vec2 {
 ---
 
 ## 3. Universal Engine Cartridges (`--lib --target <T>`)
+
+A record that owns a `columns<T>` field crosses the C boundary as an opaque owner, just like a record owning a `table<T>`. Initialize its generated C storage to zero, pass its address to exported functions and call the generated destructor exactly once. Never copy the owner or depend on the physical arrangement of its private arrays. A borrowed projection such as `columns<T, position>` cannot be exported as an owner.
 
 Export ABI-safe functions with `@export` or `@export("symbol_name")` (`E0611` rejects non-ABI types):
 
@@ -87,7 +89,7 @@ ABI notes:
 
 ---
 
-## 5. v0.5 CLI Surface
+## 5. CLI Surface
 
 ```text
 slime vendor <pkg> --into <client>                 Install pinned package offline
@@ -102,7 +104,8 @@ slime guide [--section TOPIC] [--list] [--json]    Embedded Slime Agent Guide (S
 slime explain <E0xxx|E_*|topic|--list> [--json]    Offline error & topic guide
 slime explain codegen <file|pkg> --fn NAME [--target native|web|gpu] [--opt ...] [--json]
 slime fix <file|pkg> [--plan] [--edition 0.4|0.5] [--json]
-slime check <file|pkg> [--locked] [--offline] [--json]
+slime check <file|pkg> [--locked] [--offline] [--watch] [--json]
+slime check <file|pkg> --watch --json --stdin      One initial check, then one per check line
 slime upgrade-diff <path|OLD NEW> [--baseline OLD.wasm|--consumer DIR --repin] [--json]
 slime fmt <file|dir|slime.toml> [--check] [--json]
 slime run <file|pkg> [--fn F] [--arg T:V] [--backend vm|jit|native] [--jit-verify]
@@ -123,8 +126,8 @@ slime dev <file> [--fn F] [--once|--watch] [--max-reloads N] [--json]
 slime open <file.slimerun> [--json]                Inspect .slimerun timeline summary
 slime query <file.slimerun> <events|tasks|value|last-write> [--at STEP|crash] [--target SPEC] [--json]
 slime dap [<file.slimerun>]                        Content-Length stdio DAP server
-slime prove <file.slimerun> [--source FILE] [--continue sim] [--sims N] [--json]
-slime keep <file.slimerun> --name NAME [--out FILE] [--json]
+slime prove <file.slimerun> [--source FILE] [--original FILE] [--expect T:V] [--continue sim] [--sims N] [--json]
+slime keep <file.slimerun> --name NAME --source FILE --expect T:V [--original FILE] [--out FILE] [--json]
 slime replay|branch|compare|keep ...               .tape replay/diff & regression export
 slime keep --replay <token> [--file PATH] [--name NAME] [--out OUT.slime | --stdout]
 slime mcp                                          11-tool stdio JSON-RPC 2.0 MCP server

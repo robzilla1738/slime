@@ -8,17 +8,42 @@ use slime_diagnostics::{Diagnostic, Span};
 use slime_hir::{HirBlock, HirCallArg, HirExpr, HirExprKind, HirModule, HirStmtKind, LocalId};
 use slime_syntax::ast::ParamMode;
 
-use crate::checker::{collect_expr_free_locals, collect_expr_mut_free_locals, collect_pat_locals, resolve_hir_type, Checker};
+use crate::checker::{collect_expr_free_locals, collect_expr_mut_free_locals, collect_pat_locals, resolve_hir_type, Checker, PlacePath};
 use crate::ty::{subst_ty, ClosureKind, InferKind, IntTy, Ty};
 
-/// Returns a short label if `ty` cannot be shared across threads by immutable borrow in `tasks`.
-pub(super) fn non_sync_reason(hir: &HirModule, ty: &Ty) -> Option<&'static str> {
-    let mut visited = HashSet::new();
-    non_sync_inner(hir, ty, &mut visited)
+/// A spawn borrows its environment until the matching tasks scope joins.
+/// Keep the sources from capture time, even if the parent later rebinds.
+pub(super) struct TaskCapture {
+    local: LocalId,
+    sources: Vec<PlacePath>,
+    span: Span,
+    reported: bool,
 }
 
-fn non_sync_inner(hir: &HirModule, ty: &Ty, visited: &mut HashSet<slime_hir::DefId>) -> Option<&'static str> {
+/// A scoped task can borrow shared storage. Channel and lock payloads
+/// may survive the join, including values nested inside aggregates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Boundary {
+    Scoped,
+    Transfer,
+}
+
+pub(super) fn transfer_error(
+    hir: &HirModule,
+    ty: &Ty,
+    boundary: Boundary,
+    visited: &mut HashSet<(slime_hir::DefId, Boundary)>,
+    require: &mut dyn FnMut(u32, Boundary),
+) -> Option<&'static str> {
     match ty {
+        Ty::TypeParam(index, _) => {
+            require(*index, boundary);
+            None
+        }
+        Ty::Str | Ty::Slice(_) | Ty::View(_) | Ty::DynTrait(_) if boundary == Boundary::Transfer => {
+            Some("borrowed view cannot cross a channel/lock boundary")
+        }
+        Ty::Chan(payload) | Ty::Lock(payload) => transfer_error(hir, payload, Boundary::Transfer, visited, require),
         Ty::MutPtr(_) => Some("raw mutable pointer `MutPtr<T>`"),
         Ty::Ptr(_) => Some("raw pointer `Ptr<T>`"),
         Ty::MutView(_) => Some("exclusive mutable view `mut ...`"),
@@ -30,22 +55,25 @@ fn non_sync_inner(hir: &HirModule, ty: &Ty, visited: &mut HashSet<slime_hir::Def
         Ty::Fn { .. } => Some("unboxed closure"),
         Ty::Option(t) | Ty::Array(t, _) | Ty::Slice(t) | Ty::VecList(t) | Ty::Table(t)
         | Ty::Columns(t) | Ty::Set(t) | Ty::View(t) | Ty::Owned(t) | Ty::Shared(t) | Ty::Secret(t) => {
-            non_sync_inner(hir, t, visited)
+            transfer_error(hir, t, boundary, visited, require)
         }
         Ty::Result(a, b) | Ty::Map(a, b) => {
-            non_sync_inner(hir, a, visited).or_else(|| non_sync_inner(hir, b, visited))
+            transfer_error(hir, a, boundary, visited, require).or_else(|| transfer_error(hir, b, boundary, visited, require))
         }
-        Ty::Tuple(ts) => ts.iter().find_map(|t| non_sync_inner(hir, t, visited)),
+        Ty::Tuple(ts) => ts.iter().find_map(|t| transfer_error(hir, t, boundary, visited, require)),
         Ty::Named(did, args) => {
             if hir.def(*did).is_some_and(|d| d.attrs.is_linear) {
                 return Some("`@linear` handle");
             }
-            if !visited.insert(*did) {
+            if boundary == Boundary::Transfer && hir.structs.get(did).is_some_and(|s| s.is_view) {
+                return Some("view struct cannot cross a channel/lock boundary");
+            }
+            if !visited.insert((*did, boundary)) {
                 return None;
             }
             let found = hir.structs.get(did).and_then(|s| {
                 s.fields.iter().find_map(|f| {
-                    non_sync_inner(hir, &subst_ty(&resolve_hir_type(hir, &f.ty), args), visited)
+                    transfer_error(hir, &subst_ty(&resolve_hir_type(hir, &f.ty), args), boundary, visited, require)
                 })
             }).or_else(|| {
                 hir.enums.get(did).and_then(|e| {
@@ -53,27 +81,17 @@ fn non_sync_inner(hir: &HirModule, ty: &Ty, visited: &mut HashSet<slime_hir::Def
                         slime_hir::HirVariantKind::Unit => None,
                         slime_hir::HirVariantKind::Tuple(ts) => ts
                             .iter()
-                            .find_map(|t| non_sync_inner(hir, &subst_ty(&resolve_hir_type(hir, t), args), visited)),
+                            .find_map(|t| transfer_error(hir, &subst_ty(&resolve_hir_type(hir, t), args), boundary, visited, require)),
                         slime_hir::HirVariantKind::Struct(fs) => fs
                             .iter()
-                            .find_map(|f| non_sync_inner(hir, &subst_ty(&resolve_hir_type(hir, &f.ty), args), visited)),
+                            .find_map(|f| transfer_error(hir, &subst_ty(&resolve_hir_type(hir, &f.ty), args), boundary, visited, require)),
                     })
                 })
             });
-            visited.remove(did);
-            found.or_else(|| args.iter().find_map(|a| non_sync_inner(hir, a, visited)))
+            visited.remove(&(*did, boundary));
+            found.or_else(|| args.iter().find_map(|a| transfer_error(hir, a, boundary, visited, require)))
         }
         _ => None,
-    }
-}
-
-/// Checks whether a channel/lock payload is `Send` (safe to transfer between threads).
-fn non_send_reason(hir: &HirModule, ty: &Ty) -> Option<&'static str> {
-    match ty {
-        Ty::DynTrait(_) | Ty::View(_) | Ty::MutView(_) | Ty::Slice(_) | Ty::Str | Ty::MapEntry(..) => {
-            Some("borrowed view cannot cross a channel/lock boundary")
-        }
-        _ => non_sync_reason(hir, ty),
     }
 }
 
@@ -113,7 +131,7 @@ impl Checker<'_> {
                     (**elem).clone()
                 };
                 let resolved_el = self.tctx.zonk(&el, true);
-                if let Some(why) = non_send_reason(self.hir, &resolved_el) {
+                if let Some(why) = self.check_boundary(&resolved_el, Boundary::Transfer, call_span) {
                     self.diagnostics.push(
                         Diagnostic::error(format!("`Chan<T>` element is not Send ({why})"))
                             .with_code("E0425")
@@ -125,7 +143,7 @@ impl Checker<'_> {
             (Ty::Lock(_), "new") if args.len() == 1 => {
                 let val_ty = self.check_expr(&args[0].value, None);
                 let resolved_v = self.tctx.zonk(&val_ty, true);
-                if let Some(why) = non_send_reason(self.hir, &resolved_v) {
+                if let Some(why) = self.check_boundary(&resolved_v, Boundary::Transfer, call_span) {
                     self.diagnostics.push(
                         Diagnostic::error(format!("`Lock<T>` payload is not Send ({why})"))
                             .with_code("E0425")
@@ -147,6 +165,16 @@ impl Checker<'_> {
         args: &[HirCallArg],
         call_span: Span,
     ) -> Option<Ty> {
+        // Parameters may have been constructed outside this function.
+        if let (Ty::Chan(payload), "send" | "recv" | "try_recv") | (Ty::Lock(payload), "with") = (recv, method) {
+            if let Some(why) = self.check_boundary(&self.tctx.zonk(payload, true), Boundary::Transfer, call_span) {
+                self.diagnostics.push(
+                    Diagnostic::error(format!("payload is not Send ({why})"))
+                        .with_code("E0425")
+                        .with_primary(call_span, "payload can outlive the borrowed storage"),
+                );
+            }
+        }
         match (recv, method) {
             (Ty::AtomicU64, "load") if args.is_empty() => Some(Ty::Int(IntTy::U64)),
             (Ty::AtomicU64, "store") if args.len() == 1 => {
@@ -225,128 +253,145 @@ impl Checker<'_> {
         }
     }
 
-    /// Checks a contextual `tasks { spawn { ... }; ... }` scope for data races, `Send`/`Sync`,
-    /// `MutPtr` captures, and `@linear` cleanup safety across cancellation.
-    pub(super) fn check_tasks_scope(&mut self, block: &HirBlock, span: Span) -> Ty {
-        let mut spawn_bodies: Vec<&HirExpr> = Vec::new();
-        let mut parent_muts: HashSet<LocalId> = HashSet::new();
-        let mut parent_reads: HashSet<LocalId> = HashSet::new();
-        for stmt in &block.stmts {
-            match &stmt.kind {
-                HirStmtKind::Expr { expr: e, .. } => {
-                    if let Some(body) = unwrap_spawn(e) {
-                        spawn_bodies.push(body);
-                    } else {
-                        collect_block_rw_expr(e, &mut parent_reads, &mut parent_muts);
-                    }
-                }
-                HirStmtKind::Assign { target, value, .. } => {
-                    if let HirExprKind::Path { res: slime_hir::Resolution::Local(lid), .. } = &target.kind {
-                        parent_muts.insert(*lid);
-                    }
-                    collect_block_rw_expr(value, &mut parent_reads, &mut parent_muts);
-                }
-                HirStmtKind::Let { init, .. } => {
-                    if let Some(body) = unwrap_spawn(init) {
-                        spawn_bodies.push(body);
-                    } else {
-                        collect_block_rw_expr(init, &mut parent_reads, &mut parent_muts);
-                    }
-                }
-                _ => {}
-            }
-        }
-        if let Some(tail) = &block.tail {
-            if let Some(body) = unwrap_spawn(tail) {
-                spawn_bodies.push(body);
-            } else {
-                collect_block_rw_expr(tail, &mut parent_reads, &mut parent_muts);
-            }
-        }
-
-        // Check top-level `spawn` statements with `in_tasks_scope = true`; non-`spawn` statements
-        // keep `in_tasks_scope = false` so nested `if cond { spawn { ... } }` hits `E0424`.
+    pub(super) fn check_tasks_scope(&mut self, block: &HirBlock) -> Ty {
         let prev_in_tasks = self.in_tasks_scope;
-        let saved_scope_len = self.in_scope_names.len();
+        let saved_scope = self.in_scope_locals.len();
+        let saved_captures = self.task_captures.len();
         for stmt in &block.stmts {
-            let is_top_spawn = match &stmt.kind {
-                HirStmtKind::Expr { expr: e, .. } => unwrap_spawn(e).is_some(),
-                HirStmtKind::Let { init, .. } => unwrap_spawn(init).is_some(),
-                _ => false,
+            let expr = match &stmt.kind {
+                HirStmtKind::Expr { expr, .. } | HirStmtKind::Let { init: expr, .. } => Some(expr),
+                _ => None,
             };
-            self.in_tasks_scope = is_top_spawn;
+            self.in_tasks_scope = expr.and_then(unwrap_spawn).is_some();
             self.check_stmt(stmt);
         }
         if let Some(tail) = &block.tail {
             self.in_tasks_scope = unwrap_spawn(tail).is_some();
             let _ = self.check_expr(tail, None);
         }
-        self.in_scope_names.truncate(saved_scope_len);
+        self.task_captures.truncate(saved_captures);
+        self.in_scope_locals.truncate(saved_scope);
         self.in_tasks_scope = prev_in_tasks;
+        Ty::Unit
+    }
 
-        for (idx, body) in spawn_bodies.iter().enumerate() {
-            let mut free = Vec::new();
-            collect_expr_free_locals(body, &HashSet::new(), &mut free);
-            let mut muts = Vec::new();
-            collect_expr_mut_free_locals(body, &HashSet::new(), &mut muts);
-            let mut_set: HashSet<LocalId> = muts.iter().map(|(l, _)| *l).collect();
-
-            for (lid, cap_sp) in &free {
-                let lty = self.local_types.get(lid).map(|t| self.tctx.zonk(t, true));
-                let lname = self.hir.local(*lid).map_or("?", |l| l.name.as_str());
-                if let Some(ref ty) = lty {
-                    if matches!(ty, Ty::MutPtr(_)) {
-                        self.diagnostics.push(
-                            Diagnostic::error(format!("spawned task cannot capture `MutPtr` `{lname}`"))
-                                .with_code("E0420")
-                                .with_primary(*cap_sp, "raw mutable pointers are forbidden inside `tasks`"),
-                        );
-                        continue;
-                    }
-                    if self.hir.def_is_linear(ty) && !self.cur_fn_has_on_cancel {
-                        self.diagnostics.push(
-                            Diagnostic::error(format!(
-                                "`@linear` handle `{lname}` captured by `spawn` requires `@on_cancel` cleanup"
-                            ))
-                            .with_code("E0423")
-                            .with_primary(*cap_sp, "mark a cleanup handler `@on_cancel` or consume before `tasks`"),
-                        );
-                        continue;
-                    }
-                    if let Some(why) = non_sync_reason(self.hir, ty) {
-                        self.diagnostics.push(
-                            Diagnostic::error(format!(
-                                "spawned task cannot capture `{lname}` ({why})"
-                            ))
-                            .with_code("E0422")
-                            .with_primary(*cap_sp, "not safe to share across threads"),
-                        );
-                        continue;
-                    }
+    pub(super) fn capture_task_inputs(&mut self, body: &HirExpr) {
+        let mut free = Vec::new();
+        collect_expr_free_locals(body, &HashSet::new(), &mut free);
+        let mut seen = HashSet::new();
+        for (lid, cap_sp) in &free {
+            if !seen.insert(*lid) {
+                continue;
+            }
+            let lty = self.local_types.get(lid).map(|t| self.tctx.zonk(t, true));
+            let lname = self.hir.local(*lid).map_or("?", |l| l.name.as_str());
+            if let Some(ref ty) = lty {
+                if matches!(ty, Ty::MutPtr(_)) {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!("spawned task cannot capture `MutPtr` `{lname}`"))
+                            .with_code("E0420")
+                            .with_primary(*cap_sp, "raw mutable pointers are forbidden inside `tasks`"),
+                    );
+                    continue;
                 }
-                if mut_set.contains(lid) {
+                if self.hir.def_is_linear(ty) && !self.cur_fn_has_on_cancel {
                     self.diagnostics.push(
                         Diagnostic::error(format!(
-                            "spawned task cannot mutably capture `{lname}` (data race)"
+                            "`@linear` handle `{lname}` captured by `spawn` requires `@on_cancel` cleanup"
                         ))
-                        .with_code("E0421")
-                        .with_primary(*cap_sp, "use `AtomicU64`, `AtomicBool`, `Lock<T>`, or `Chan<T>`"),
+                        .with_code("E0423")
+                        .with_primary(*cap_sp, "mark a cleanup handler `@on_cancel` or consume before `tasks`"),
                     );
-                } else {
-                    if parent_muts.contains(lid) {
-                        self.diagnostics.push(
-                            Diagnostic::error(format!(
-                                "local `{lname}` is mutated in parent scope while borrowed by task #{idx}"
-                            ))
-                            .with_code("E0421")
-                            .with_primary(*cap_sp, "conflicting borrow inside `tasks` scope"),
-                        );
+                    continue;
+                }
+                if let Some(why) = self.check_boundary(ty, Boundary::Scoped, *cap_sp) {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "spawned task cannot capture `{lname}` ({why})"
+                        ))
+                        .with_code("E0422")
+                        .with_primary(*cap_sp, "not safe to share across threads"),
+                    );
+                    continue;
+                }
+            }
+            let sources = self.borrowed_views.get(lid)
+                .map(|info| info.sources.clone()).unwrap_or_default();
+            self.task_captures.push(TaskCapture {
+                local: *lid,
+                sources,
+                span: *cap_sp,
+                reported: false,
+            });
+        }
+    }
+
+    // Moving an owner requires exclusive access even if its containing local
+    // stays initialized. Follow only result paths, never conditions or reads.
+    pub(super) fn check_task_move(&mut self, expr: &HirExpr, ty: &Ty) {
+        if self.task_captures.is_empty() {
+            return;
+        }
+        match &expr.kind {
+            HirExprKind::If { then_branch, else_branch, .. } => {
+                if let Some(tail) = &then_branch.tail {
+                    self.check_task_move(tail, ty);
+                }
+                if let Some(other) = else_branch {
+                    self.check_task_move(other, ty);
+                }
+            }
+            HirExprKind::Block(block) | HirExprKind::Provide { body: block, .. } => {
+                if let Some(tail) = &block.tail {
+                    self.check_task_move(tail, ty);
+                }
+            }
+            HirExprKind::Match { arms, .. } => {
+                for arm in arms {
+                    self.check_task_move(&arm.body, ty);
+                }
+            }
+            _ => {
+                if let Some(place) = self.extract_place_path(expr) {
+                    let ty = self.tctx.zonk(ty, true);
+                    if !matches!(ty, Ty::Str | Ty::Slice(_) | Ty::View(_) | Ty::Fn { .. })
+                        && !self.copy_proven(&ty)
+                    {
+                        self.check_task_write(&place, expr.span);
                     }
                 }
             }
         }
-        let _ = span;
-        Ty::Unit
+    }
+
+    pub(super) fn check_task_write(&mut self, place: &PlacePath, span: Span) {
+        if self.task_captures.is_empty() {
+            return;
+        }
+        // A write through an exclusive alias also affects its backing
+        // storage. Replacing a shared header leaves that storage untouched.
+        let backing = self.borrowed_views.get(&place.root)
+            .filter(|_| !self.is_shared_binding(place.root));
+        for capture in &mut self.task_captures {
+            let conflicts = |write: &PlacePath| {
+                capture.local == write.root
+                    || capture.sources.iter().any(|source| source.overlaps(write))
+            };
+            if capture.reported || !(conflicts(place)
+                || backing.is_some_and(|info| info.sources.iter().any(conflicts)))
+            {
+                continue;
+            }
+            capture.reported = true;
+            let name = self.hir.local(capture.local).map_or("?", |local| local.name.as_str());
+            self.diagnostics.push(
+                Diagnostic::error(format!("cannot modify `{}` while a task captures `{name}`", place.display(self.hir)))
+                    .with_code("E0421")
+                    .with_primary(span, "this access requires exclusive storage")
+                    .with_secondary(capture.span, "borrowed by this task until the scope joins")
+                    .with_help("move the write after the tasks scope or use a synchronized value"),
+            );
+        }
     }
 
     /// Checks a contextual `par for x in iter { body }` deterministic binary-tree reduction.
@@ -418,7 +463,7 @@ impl Checker<'_> {
         collect_expr_free_locals(&body_expr, &bound, &mut free);
         for (lid, sp) in free {
             if let Some(ty) = self.local_types.get(&lid).map(|t| self.tctx.zonk(t, true)) {
-                if let Some(why) = non_sync_reason(self.hir, &ty) {
+                if let Some(why) = self.check_boundary(&ty, Boundary::Scoped, sp) {
                     let lname = self.hir.local(lid).map_or("?", |l| l.name.as_str());
                     self.diagnostics.push(
                         Diagnostic::error(format!("`par for` cannot capture `{lname}` ({why})"))
@@ -453,19 +498,6 @@ fn unwrap_spawn(e: &HirExpr) -> Option<&HirExpr> {
         }
     }
     None
-}
-
-fn collect_block_rw_expr(e: &HirExpr, reads: &mut HashSet<LocalId>, muts: &mut HashSet<LocalId>) {
-    let mut r = Vec::new();
-    collect_expr_free_locals(e, &HashSet::new(), &mut r);
-    for (l, _) in r {
-        reads.insert(l);
-    }
-    let mut m = Vec::new();
-    collect_expr_mut_free_locals(e, &HashSet::new(), &mut m);
-    for (l, _) in m {
-        muts.insert(l);
-    }
 }
 
 trait HirLinearHelper {

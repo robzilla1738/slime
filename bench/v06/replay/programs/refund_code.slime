@@ -1,0 +1,20 @@
+// A reversal before settlement has no receipt. Return -1 for manual review.
+// A matched reversal returns the negative amount in cents.
+@copy
+enum Payment { Paid(i32), Reversed(Option<i32>), Pending }
+
+fn classify(reversed: bool, settled: bool) -> Payment {
+    if reversed {
+        let receipt = if settled { Some(1200) } else { None }
+        return .Reversed(receipt)
+    }
+    if settled { .Paid(1200) } else { .Pending }
+}
+
+pub fn refund_code(reversed: bool, settled: bool) -> i32 {
+    match classify(reversed, settled) {
+        .Paid(cents) => cents,
+        .Pending => 0,
+        .Reversed(receipt) => -receipt.unwrap(),
+    }
+}

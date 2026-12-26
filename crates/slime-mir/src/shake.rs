@@ -111,6 +111,9 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
             }
         };
 
+        for &(_, drop_fn) in f.call_cleanup.values().flatten() {
+            visit_op(&Operand::FuncRef(drop_fn));
+        }
         if let Some(eid) = f.extern_c {
             live_externs.insert(eid);
         }
@@ -710,11 +713,20 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
         if let Some(cost) = module.specializations.get(&f.name) {
             out.specializations.insert(f.name.clone(), cost.clone());
         }
+        if let Some(fixture) = module.provider_tests.get(&f.name) {
+            out.provider_tests.insert(f.name.clone(), fixture.clone());
+        }
+        if let Some(expected) = module.release_tests.get(&f.name) {
+            out.release_tests.insert(f.name.clone(), expected.clone());
+        }
         if let Some(params) = module.forall_tests.get(&f.name) {
             out.forall_tests.insert(f.name.clone(), params.clone());
         }
         let mut nf = f.clone();
         nf.id = func_map[&old];
+        for (_, drop_fn) in nf.call_cleanup.values_mut().flatten() {
+            *drop_fn = func_map[drop_fn];
+        }
         nf.extern_c = f.extern_c.map(|eid| extern_map[&eid]);
         nf.intrinsic = f.intrinsic.as_ref().map(|intr| {
             use crate::ir::MirIntrinsic;

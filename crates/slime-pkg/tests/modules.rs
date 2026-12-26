@@ -23,6 +23,31 @@ fn app(case: &str, client: &str, library: &str) -> PathBuf {
 }
 
 #[test]
+fn repeated_std_imports_preserve_the_original_source_for_diagnostics() {
+    let root = app(
+        "std_spans",
+        "use std.serde.{json_decode_struct}\n",
+        "use std.serde.{json_encode_struct}\n",
+    );
+    let package = compile_package(&root, &CompilePkgOptions::default()).expect("link serde");
+    let name = slime_pkg::mangle_sym("std.serde", "json_decode_struct");
+    let decoder = package.hir.fns.values().find(|f| f.name == name).expect("decoder");
+    let span = decoder.params[0].span;
+    let (file, start, end) = package.sources.locate(span).expect("parameter source");
+    assert_eq!(file.name(), "std/serde.slime");
+    assert_eq!(package.sources.files().filter(|f| f.name() == file.name()).count(), 1);
+    assert_eq!(file.slice(span), "src: str");
+
+    let prefix = "pub fn json_decode_struct<T>(";
+    let line = include_str!("../../../std/serde.slime")
+        .lines()
+        .position(|s| s.starts_with(prefix))
+        .expect("decoder declaration") + 1;
+    assert_eq!((start.line, start.column), (line, prefix.len() + 1));
+    assert_eq!((end.line, end.column), (line, prefix.len() + "src: str".len() + 1));
+}
+
+#[test]
 fn imports_do_not_capture_fields_locals_or_methods() {
     let root = app(
         "shadow",
@@ -199,4 +224,110 @@ fn imported_exports_do_not_replace_the_root_abi() {
         Vm::new(&pkg.mir).call_by_name("main", vec![]).expect("run root main"),
         Value::U32(42)
     );
+}
+
+#[test]
+fn legacy_brace_warnings_follow_constant_bindings_in_each_module() {
+    let root = app(
+        "constant_braces",
+        r#"use dep.math.{LIMIT as MAX}
+const ROOT: i32 = 3
+mod isolated { pub fn hidden() -> bool { "{ROOT}" == "{MAX}" } }
+pub fn root() -> bool { "{MAX}" == "{ROOT}" && "{LIMIT}" == "" }"#,
+        "pub mod math\n",
+    );
+    fs::write(
+        root.join("slime.toml"),
+        "[package]\nname = \"client\"\nedition = \"0.4\"\n[dependencies]\ndep = \"../dep\"\n",
+    )
+    .expect("legacy root");
+    fs::write(
+        root.join("../dep/slime.toml"),
+        "[package]\nname = \"dep\"\nedition = \"0.4\"\n",
+    )
+    .expect("legacy dependency");
+    fs::write(
+        root.join("../dep/src/math.slime"),
+        r#"pub const LIMIT: i32 = 5
+pub fn nested() -> bool { "{LIMIT}" == "{ROOT}" && "{MAX}" == "" }"#,
+    )
+    .expect("nested constant");
+    let pkg = compile_package(&root, &CompilePkgOptions::default()).expect("linked constants");
+    let mut warnings = Vec::new();
+    for d in pkg.check.diagnostics.as_slice() {
+        if d.code.is_some_and(|code| code.as_str() == "W0101") {
+            let span = d.primary_span().expect("span");
+            let (file, _, _) = pkg.sources.locate(span).expect("source");
+            warnings.push((file.name(), file.slice(span)));
+        }
+    }
+    warnings.sort_unstable();
+    assert_eq!(
+        warnings,
+        [
+            ("client/src/lib.slime", "\"{MAX}\""),
+            ("client/src/lib.slime", "\"{ROOT}\""),
+            ("dep/src/math.slime", "\"{LIMIT}\""),
+        ]
+    );
+}
+
+#[test]
+fn mixed_editions_follow_the_declaring_package_including_nested_modules() {
+    for (root_edition, dep_edition, expected, warning_source) in [
+        ("0.4", "0.5", 1, "client/src/lib.slime"),
+        ("0.5", "0.4", 10, "dep/src/math.slime"),
+    ] {
+        let root = app(
+            &format!("mixed_{root_edition}"),
+            r#"use dep.math.{value}
+pub fn calculate() -> i32 {
+    let x = 7i32
+    if "{x}" == "7" { 10i32 + value() } else { value() }
+}"#,
+            "pub mod math\n",
+        );
+        fs::write(root.join("slime.toml"), format!(
+            "[package]\nname = \"client\"\nedition = \"{root_edition}\"\n[dependencies]\ndep = \"../dep\"\n"
+        )).expect("write root manifest");
+        fs::write(
+            root.join("../dep/slime.toml"),
+            format!("[package]\nname = \"dep\"\nedition = \"{dep_edition}\"\n"),
+        )
+        .expect("write dependency manifest");
+        fs::write(
+            root.join("../dep/src/math.slime"),
+            r#"pub fn value() -> i32 {
+    let x = 3i32
+    if "{x}" == "3" { 1i32 } else { 0i32 }
+}"#,
+        )
+        .expect("write nested module");
+        for target in [slime_pkg::TargetKind::Native, slime_pkg::TargetKind::Web] {
+            let opts = CompilePkgOptions {
+                target,
+                ..Default::default()
+            };
+            let pkg = compile_package(&root, &opts).expect("mixed editions link");
+            assert_eq!(
+                Vm::new(&pkg.mir).call_by_name("calculate", vec![]),
+                Ok(Value::I32(expected))
+            );
+            let warnings = pkg
+                .check
+                .diagnostics
+                .as_slice()
+                .iter()
+                .filter(|d| d.code.is_some_and(|code| code.as_str() == "W0101"))
+                .map(|d| {
+                    pkg.sources
+                        .locate(d.primary_span().expect("warning span"))
+                        .expect("warning source")
+                        .0
+                        .name()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(warnings, [warning_source]);
+        }
+    }
 }

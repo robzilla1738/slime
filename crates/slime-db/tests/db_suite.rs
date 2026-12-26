@@ -917,3 +917,514 @@ fn run() -> i32 {
         cold.verified_mir(cf).unwrap().functions
     );
 }
+
+#[test]
+fn clock_fixture_edits_invalidate_only_the_affected_test() {
+    let source = r#"test "sample" uses { Clock } replay "one" { assert Clock.delta_secs() >= 0.0 }
+test "other" { assert true }
+"#;
+    let mut db = SlimeDb::new();
+    let path = "fixture.slime";
+    let file = db.set_file(path, source).file;
+    assert!(db.diagnostics(file).is_empty());
+    for next in [Some("two"), None, Some("restored")] {
+        let clause = next.map(|s| format!(" replay \"{s}\"")).unwrap_or_default();
+        let revision = source.replace(" replay \"one\"", &clause);
+        let update = db.set_file(path, &revision);
+        assert!(!update.cache_hit);
+        assert_eq!(update.changed_bodies, ["test:sample"]);
+        assert!(update.changed_sigs.is_empty());
+        assert_eq!(update.affected_tests, ["sample"]);
+        let fixtures = &db.verified_mir(file).expect("verified test module").provider_tests;
+        assert_eq!(fixtures.get("__test_0_sample").map(String::as_str), next);
+        assert!(db.set_file(path, &revision).cache_hit);
+    }
+}
+
+#[test]
+fn replay_fixtures_with_shared_labels_retain_independent_inputs() {
+    let source = r#"test "time" uses { Clock } replay "a" { assert true }
+test "time" uses { Clock } replay "b" { assert true }
+"#;
+    let mut db = SlimeDb::new();
+    let path = "same-label.slime";
+    let file = db.set_file(path, source).file;
+    assert!(db.diagnostics(file).is_empty());
+    let update = db.set_file(path, source.replace("\"a\"", "\"b\""));
+    assert_eq!(update.affected_tests, ["time"]);
+    let fixtures = &db.verified_mir(file).expect("verified tests").provider_tests;
+    assert_eq!(fixtures["__test_0_time"], "b");
+    assert_eq!(fixtures["__test_1_time"], "b");
+}
+
+#[test]
+fn release_order_edits_invalidate_the_test_and_preserve_clock_inputs() {
+    let source = r#"test "clock" uses { Clock } replay "one" releases "v1:3:t2,t3,t1" { assert true }
+test "other" releases "v1:1:c1" { assert true }
+"#;
+    let mut db = SlimeDb::new();
+    let path = "releases.slime";
+    let file = db.set_file(path, source).file;
+    assert!(db.diagnostics(file).is_empty());
+    for next in [Some("v1:3:t3,t2,t1"), None, Some("v1:1:t1")] {
+        let clause = next.map(|s| format!(" releases \"{s}\"")).unwrap_or_default();
+        let revision = source.replace(" releases \"v1:3:t2,t3,t1\"", &clause);
+        let update = db.set_file(path, &revision);
+        assert!(!update.cache_hit);
+        assert_eq!(update.changed_bodies, ["test:clock"]);
+        assert!(update.changed_sigs.is_empty());
+        assert_eq!(update.affected_tests, ["clock"]);
+        let mir = db.verified_mir(file).expect("verified tests");
+        assert_eq!(mir.release_tests.get("__test_0_clock").map(String::as_str), next);
+        assert_eq!(mir.provider_tests["__test_0_clock"], "one");
+        assert_eq!(mir.release_tests["__test_1_other"], "v1:1:c1");
+        assert!(db.set_file(path, &revision).cache_hit);
+    }
+}
+
+#[test]
+fn release_fixtures_with_shared_labels_survive_relocation() {
+    let mut db = SlimeDb::new();
+    let path = "release-duplicates.slime";
+    let original = r#"test "owners" releases "v1:1:t1" { assert true }
+test "owners" releases "v1:1:c1" { assert true }
+"#;
+    let file = db.set_file(path, original).file;
+    assert!(db.diagnostics(file).is_empty());
+    for (left, right) in [("v1:3:t2,t3,t1", "v1:1:c1"), ("v1:3:t2,t3,t1", "v1:1:t1")] {
+        let changed = original.replace("v1:1:t1", left).replace("v1:1:c1", right);
+        assert_eq!(db.set_file(path, changed).affected_tests, ["owners"]);
+        let mir = db.verified_mir(file).expect("verified tests");
+        assert_eq!(mir.release_tests["__test_0_owners"], left);
+        assert_eq!(mir.release_tests["__test_1_owners"], right);
+    }
+}
+
+#[test]
+fn view_reassignment_edits_match_fresh_diagnostics_and_verified_code() {
+    let strings = [
+        ("", "v = b.as_str()", "a.clear()", true),
+        ("", "v = a.as_str()", "a.clear()", false),
+        ("// café 🍵\r\n", "v = a.as_str()", "a.clear()", false),
+        ("// café 🍵\r\n", "v = a.as_str()", "b.clear()", true),
+        ("", "if flag { v = b.as_str() }", "b.clear()", false),
+        (
+            "",
+            "if flag { v = b.as_str() } else { b.clear() }",
+            "",
+            true,
+        ),
+        (
+            "",
+            "if flag { let tmp = String.from(\"x\")\nv = tmp.as_str() }",
+            "",
+            false,
+        ),
+        ("", "v = b.as_str()", "a.clear()", true),
+    ]
+    .into_iter()
+    .map(|(prefix, rebind, write, valid)| {
+        let source = format!(
+            r#"{prefix}fn unchanged() -> i32 {{ 7 }}
+fn inspect(mut a: String, mut b: String, flag: bool) -> bool {{
+    let mut v = a.as_str()
+    {rebind}
+    {write}
+    v == "tea"
+}}"#
+        );
+        (source, valid)
+    });
+    let slices = [
+        ("", "v = b.as_slice()", "a.clear()", true),
+        ("", "v = b.as_slice()", "b.clear()", false),
+        ("// café 🍵\r\n", "v = b.as_slice()", "b.clear()", false),
+        ("", "if flag { v = b.as_slice() }", "a.clear()", false),
+        (
+            "",
+            "if flag { v = b.as_slice() } else { v = b[0..1] }",
+            "a.clear()",
+            true,
+        ),
+        (
+            "",
+            "if flag { let inner = [4, 5]\nv = inner.as_slice() }",
+            "",
+            false,
+        ),
+        ("", "v = b.as_slice()", "a.clear()", true),
+    ]
+    .into_iter()
+    .map(|(prefix, rebind, write, valid)| {
+        let source = format!(
+            r#"{prefix}fn unchanged() -> i32 {{ 7 }}
+fn inspect(mut a: Vec<i32>, mut b: Vec<i32>, flag: bool) -> i32 {{
+    let mut v = a.as_slice()
+    {rebind}
+    {write}
+    v[0]
+}}"#
+        );
+        (source, valid)
+    });
+    let mut warm = SlimeDb::new();
+    let mut reused = 0;
+    for (source, valid) in strings.chain(slices) {
+        let change = warm.set_file("loans.slime", &source);
+        let mut cold = SlimeDb::new();
+        let fresh = cold.set_file("loans.slime", &source);
+        reused += usize::from(change.reused_defs.iter().any(|k| k == "fn:unchanged"));
+        assert_eq!(
+            warm.diagnostics_json(change.file),
+            cold.diagnostics_json(fresh.file),
+            "{source}"
+        );
+        assert_eq!(warm.verified_mir(change.file).is_some(), valid, "{source}");
+        if valid {
+            assert_eq!(
+                warm.verified_mir(change.file).unwrap().functions,
+                cold.verified_mir(fresh.file).unwrap().functions
+            );
+        } else {
+            assert!(cold.verified_mir(fresh.file).is_none());
+            assert!(warm.diagnostics_json(change.file).contains("E0409"));
+        }
+    }
+    assert!(reused > 0, "the incremental path must run");
+}
+
+#[test]
+fn task_edits_match_clean_capture_diagnostics_and_lowering() {
+    let mut warm = SlimeDb::new();
+    let mut reused = false;
+    for (prefix, binding, source, write, payload, error) in [
+        ("", "", "a", "b", "i32", None),
+        ("", "let _ = ", "a", "b", "i32", None),
+        ("", "let _ = ", "a", "a", "i32", Some("E0421")),
+        (
+            "// tâche 🍵\r\n",
+            "let _ = ",
+            "a",
+            "a",
+            "i32",
+            Some("E0421"),
+        ),
+        ("", "let _ = ", "b", "a", "i32", None),
+        ("", "let unit = ", "b", "a", "Option<str>", Some("E0425")),
+        ("", "let unit = ", "b", "a", "i32", None),
+        ("", "", "a", "b", "i32", None),
+    ] {
+        let text = format!(
+            "{prefix}fn unchanged() -> i32 {{ 7 }}
+fn observe() -> u64 {{
+    let ch: Chan<{payload}> = Chan.bounded(2usize)
+    let mut a = [1i32, 2i32]
+    let mut b = [3i32, 4i32]
+    let label = {source}.as_slice()
+    let trace = AtomicU64.new(0u64)
+    tasks {{
+        {binding}spawn {{ trace.store(label[1].to_u64()) }}
+        {write}[1] = 0
+    }}
+    trace.load()
+}}"
+        );
+        let edit = warm.set_file("tasks.slime", &text);
+        let mut clean = SlimeDb::new();
+        let fresh = clean.set_file("tasks.slime", &text);
+        reused |= edit.reused_defs.iter().any(|k| k == "fn:unchanged");
+        let diagnostics = warm.diagnostics_json(edit.file);
+        assert_eq!(diagnostics, clean.diagnostics_json(fresh.file), "{text}");
+        let actual = warm.verified_mir(edit.file);
+        let expected = clean.verified_mir(fresh.file);
+        if let Some(code) = error {
+            assert!(diagnostics.contains(code), "{text}: {diagnostics}");
+            assert!(actual.is_none() && expected.is_none());
+        } else {
+            assert_eq!(
+                actual.expect("incremental MIR").functions,
+                expected.expect("fresh MIR").functions,
+                "{text}"
+            );
+        }
+    }
+    assert!(reused, "the incremental path must run");
+}
+
+#[test]
+fn generic_transfer_requirements_follow_body_edits_and_rekeyed_calls() {
+    let mut db = SlimeDb::new();
+    let mut reused = false;
+    for (prefix, action, ty, invalid) in [
+        ("", "", "str", false),
+        ("", "let _ = ch.send(x)", "str", true),
+        ("", "let _ = ch.send(x)", "i32", false),
+        ("// déplacé 🍵\r\n", "let _ = ch.send(x)", "str", true),
+        ("", "", "str", false),
+        ("fn extra() -> i32 { 42 }\n", "", "str", false),
+        ("fn extra() -> i32 { 42 }\n", "let _ = ch.recv()", "str", true),
+        ("fn extra() -> i32 { 42 }\n", "", "str", false),
+        ("", "let _ = ch.recv()", "str", true),
+        ("", "", "str", false),
+    ] {
+        let src = format!("{prefix}fn stable() -> bool {{ true }}
+fn publish<T>(ch: Chan<T>, x: T) {{ {action} }}
+fn relay<U>(ch: Chan<U>, x: U) {{ publish(ch, x) }}
+fn run(ch: Chan<{ty}>, value: {ty}) {{ relay(ch, value) }}");
+        let edit = db.set_file("transfer.slime", &src);
+        let mut fresh = SlimeDb::new();
+        let cold = fresh.set_file("transfer.slime", &src);
+        reused |= edit.reused_defs.iter().any(|name| name == "fn:relay");
+        let diagnostics = db.diagnostics_json(edit.file);
+        assert_eq!(diagnostics, fresh.diagnostics_json(cold.file), "{src}");
+        assert_eq!(diagnostics.contains("E0425"), invalid, "{src}: {diagnostics}");
+        let actual = db.verified_mir(edit.file);
+        let expected = fresh.verified_mir(cold.file);
+        if invalid {
+            assert!(actual.is_none() && expected.is_none());
+        } else {
+            assert_eq!(actual.expect("warm").functions, expected.expect("cold").functions, "{src}");
+        }
+    }
+    assert!(reused, "must exercise unchanged forwarding bodies");
+}
+
+#[test]
+fn generic_callback_constraints_track_the_selected_body_after_edits() {
+    use TargetKind::{Native, Web};
+
+    let mut db = SlimeDb::new();
+    let mut retained = false;
+    let shifted = "// rappel 🍵\r\nfn added() -> i32 { 8 }\n";
+    let send = "ch.send(x)";
+    for (prefix, body, callback, ty, target, invalid) in [
+        ("", "true", "publish", "str", Native, false),
+        ("", send, "publish", "str", Native, true),
+        ("", send, "ignore", "str", Native, false),
+        ("", send, "publish", "i32", Native, false),
+        (shifted, send, "publish", "i32", Native, false),
+        (shifted, send, "publish", "str", Native, true),
+        (shifted, "true", "publish", "str", Native, false),
+        (shifted, send, "publish", "u64", Web, false),
+        (shifted, send, "publish", "u64", Native, false),
+        ("", send, "publish", "str", Web, true),
+        ("", "true", "publish", "str", Native, false),
+    ] {
+        let src = format!("{prefix}fn publish<T>(ch: Chan<T>, x: T) -> bool {{ {body} }}
+fn ignore<T>(ch: Chan<T>, x: T) -> bool {{ true }}
+fn apply<U>(f: fn(Chan<U>, U) -> bool, ch: Chan<U>, x: U) -> bool {{ f(ch, x) }}
+fn run(ch: Chan<{ty}>, x: {ty}) -> bool {{ apply({callback}, ch, x) }}");
+        let edit = db.set_file_for_target("callback.slime", &src, target);
+        let mut cold = SlimeDb::new();
+        let fresh = cold.set_file_for_target("callback.slime", &src, target);
+        retained |= edit.reused_defs.iter().any(|name| name == "fn:run");
+        let diagnostics = db.diagnostics_json(edit.file);
+        assert_eq!(diagnostics, cold.diagnostics_json(fresh.file), "{src}");
+        let warm = db.check_result(edit.file).unwrap();
+        let expected = cold.check_result(fresh.file).unwrap();
+        assert_eq!(warm.call_type_args, expected.call_type_args, "{src}");
+        assert_eq!(warm.expr_types, expected.expr_types, "{src}");
+        let actual = db.verified_mir(edit.file);
+        let reference = cold.verified_mir(fresh.file);
+        if invalid {
+            let errors = db.diagnostics(edit.file);
+            assert_eq!(errors.len(), 1, "{diagnostics}");
+            assert_eq!(errors[0].code.map(|c| c.as_str()), Some("E0425"));
+            let span = errors[0].primary_span().unwrap();
+            assert_eq!(&src[span.start as usize..span.end as usize], "publish");
+            assert!(actual.is_none() && reference.is_none());
+        } else {
+            assert!(db.diagnostics(edit.file).is_empty(), "{diagnostics}");
+            let actual = actual.expect("warm callback");
+            let reference = reference.expect("fresh callback");
+            assert_eq!(actual.functions, reference.functions, "{src}");
+            assert_eq!(actual.entry_points, reference.entry_points);
+        }
+    }
+    assert!(retained, "exercise a retained function-value expression");
+}
+
+#[test]
+fn long_inference_matches_fresh_checks_after_edits_rekeying_and_target_switches() {
+    use std::fmt::Write;
+    use TargetKind::{Native, Web};
+
+    let mut chain = String::new();
+    for i in 0..257 {
+        writeln!(chain, "let x{} = identity(x{i} + 0)", i + 1).unwrap();
+    }
+    let mut warm = SlimeDb::new();
+    let mut revise = |prefix: &str, first: &str, target, valid| {
+        let src = format!(
+            "{prefix}fn identity<T>(x: T) -> T {{ x }}
+pub fn total() -> usize {{
+let x0 = identity({first})
+{chain}x257
+}}"
+        );
+        let edit = warm.set_file_for_target("chain.slime", &src, target);
+        let mut cold = SlimeDb::new();
+        let fresh = cold.set_file_for_target("chain.slime", &src, target);
+        let diagnostics = warm.diagnostics_json(edit.file);
+        assert_eq!(diagnostics, cold.diagnostics_json(fresh.file), "{edit:?}");
+        let actual = warm.check_result(edit.file).unwrap();
+        let expected = cold.check_result(fresh.file).unwrap();
+        assert_eq!(actual.expr_types, expected.expr_types);
+        assert_eq!(actual.call_type_args, expected.call_type_args);
+        assert_eq!(actual.call_type_args.len(), 258);
+        let incremental = warm.verified_mir(edit.file);
+        let reference = cold.verified_mir(fresh.file);
+        if valid {
+            assert!(warm.diagnostics(edit.file).is_empty(), "{diagnostics}");
+            let incremental = incremental.expect("incremental MIR");
+            let reference = reference.expect("fresh MIR");
+            assert_eq!(incremental.functions, reference.functions);
+            assert_eq!(incremental.entry_points, reference.entry_points);
+        } else {
+            let errors = warm.diagnostics(edit.file);
+            assert_eq!(errors.len(), 1, "{diagnostics}");
+            assert_eq!(errors[0].code.map(|c| c.as_str()), Some("E0319"));
+            let span = errors[0].primary_span().unwrap();
+            assert_eq!(&src[span.start as usize..span.end as usize], first);
+            assert!(incremental.is_none() && reference.is_none());
+        }
+        let total = warm.hir(edit.file).unwrap().defs.iter().find(|d| d.name == "total").unwrap().id;
+        (edit, total)
+    };
+
+    let prefix = "// déplacé 🍵\r\nfn extra() -> bool { true }\n";
+    let wide = "4294967296";
+    revise("", "7", Native, true);
+    let (body, original) = revise("", wide, Native, true);
+    assert!(body.rechecked_defs.iter().any(|k| k == "fn:total"), "{body:?}");
+    assert!(body.reused_defs.iter().any(|k| k == "fn:identity"), "{body:?}");
+    let (moved, shifted) = revise(prefix, wide, Native, true);
+    assert_ne!(original, shifted);
+    assert!(moved.reused_defs.iter().any(|k| k == "fn:total"), "{moved:?}");
+    let (web, _) = revise(prefix, wide, Web, false);
+    assert!(web.target_changed);
+    revise(prefix, "255", Web, true);
+    revise(prefix, wide, Web, false);
+    let (native, _) = revise(prefix, wide, Native, true);
+    assert!(native.target_changed);
+    let (restored, id) = revise("", wide, Native, true);
+    assert_eq!(id, original);
+    assert!(restored.reused_defs.iter().any(|k| k == "fn:total"), "{restored:?}");
+}
+
+#[test]
+fn projected_view_edits_match_fresh_diagnostics_and_verified_mir() {
+    let mut db = SlimeDb::new();
+    let mut reused = false;
+    let moved = "// mis à jour 🍵\r\nfn extra() -> i32 { 9 }\n";
+    let swap = "p.labels.first = c.as_str()";
+    let branch = "if flag { p.labels.first = c.as_str() }";
+    let derived = "p.labels.first = p.labels.second.trim()";
+    let repeated = "for i in 0usize..2usize { p.labels.first = p.labels.second\np.labels.second = c.as_str() }";
+    let both = "if flag { p.labels.first = c.as_str() } else { p.labels.first = p.labels.second }";
+    for (prefix, change, cleared, read, conflict) in [
+        ("", "", "c", "first", false),
+        ("", swap, "c", "first", true),
+        ("", swap, "a", "first", false),
+        ("", swap, "b", "first", false),
+        ("", swap, "b", "second", true),
+        ("", branch, "a", "first", true),
+        ("", derived, "a", "first", false),
+        ("", derived, "b", "first", true),
+        ("", repeated, "c", "first", true),
+        ("", repeated, "a", "second", false),
+        ("", both, "a", "first", false),
+        (moved, both, "a", "first", false),
+        (moved, both, "b", "first", true),
+        (moved, branch, "a", "second", false),
+        (moved, "", "a", "first", true),
+        ("", swap, "a", "first", false),
+    ] {
+        let src = format!(r#"{prefix}view struct Pair {{ first: str, second: str }}
+view struct Packet {{ labels: Pair, count: i32 }}
+fn stable() -> bool {{ true }}
+pub fn inspect(flag: bool) -> bool {{
+    let mut a = String.from("old")
+    let mut b = String.from("peer")
+    let mut c = String.from("tea")
+    let mut p = Packet {{ labels: Pair {{ first: a.as_str(), second: b.as_str() }}, count: 7 }}
+    {change}
+    {cleared}.clear()
+    p.labels.{read} == "tea"
+}}"#);
+        let edit = db.set_file("projected.slime", &src);
+        let mut fresh = SlimeDb::new();
+        let cold = fresh.set_file("projected.slime", &src);
+        reused |= edit.reused_defs.iter().any(|k| k == "fn:stable");
+        let diagnostics = db.diagnostics_json(edit.file);
+        assert_eq!(diagnostics, fresh.diagnostics_json(cold.file), "{src}");
+        let warm = db.verified_mir(edit.file);
+        let reference = fresh.verified_mir(cold.file);
+        if conflict {
+            for code in ["E0404", "E0409"] {
+                assert!(diagnostics.contains(code), "{src}: {diagnostics}");
+            }
+            assert!(warm.is_none() && reference.is_none(), "{src}");
+        } else {
+            assert!(db.diagnostics(edit.file).is_empty(), "{src}: {diagnostics}");
+            assert!(warm.is_some() && reference.is_some(), "{src}: {diagnostics}");
+            assert_eq!(warm.expect("warm").functions, reference.expect("cold").functions, "{src}");
+        }
+    }
+    assert!(reused, "the incremental path must reuse unchanged functions");
+}
+
+#[test]
+fn private_alias_capabilities_recheck_affected_callers_after_body_edits() {
+    let mut db = SlimeDb::new();
+    for (prefix, body, required) in [
+        ("", "0.5", false),
+        ("", "Clock.delta_secs()", true),
+        ("", "1.5", false),
+        ("fn extra() -> i32 { 1 }\n", "Clock.delta_secs()", true),
+        ("fn extra() -> i32 { 1 }\n", "0.25", false),
+    ] {
+        let src = format!("{prefix}fn untouched() -> i32 {{ 12 }}
+fn stable() -> i32 {{ untouched() }}
+fn sample() -> f32 {{ {body} }}
+fn relay() -> f32 {{ let read = sample\nread() }}
+pub fn result() -> f32 {{ relay() }}");
+        let edit = db.set_file("caps.slime", &src);
+        let mut fresh = SlimeDb::new();
+        let cold = fresh.set_file("caps.slime", &src);
+        let diagnostics = db.diagnostics_json(edit.file);
+        assert_eq!(diagnostics, fresh.diagnostics_json(cold.file), "{src}: {edit:?}");
+        assert_eq!(diagnostics.contains("E0315"), required, "{src}: {diagnostics}");
+        if required {
+            assert!(edit.reused_defs.iter().any(|key| key == "fn:stable"), "{edit:?}");
+            assert!(edit.rechecked_defs.iter().any(|key| key == "fn:result"), "{edit:?}");
+        }
+    }
+}
+
+#[test]
+fn capability_edits_refresh_callback_types_and_tests_without_rechecking_stable_bodies() {
+    for caller in [
+        "fn apply(f: fn() -> f32) -> f32 { f() }\nfn use_it() -> f32 { apply(sample) }",
+        "test \"alias\" { let read = sample\nlet _ = read() }",
+        "pub fn granted() -> f32 uses { Clock } { let read = sample\nread() }",
+    ] {
+        let mut db = SlimeDb::new();
+        for body in ["0.5", "Clock.delta_secs()", "0.75"] {
+            let src = format!("fn keep() -> i32 {{ 42 }}\nfn sample() -> f32 {{ {body} }}\n{caller}");
+            let edit = db.set_file("edits.slime", &src);
+            let mut fresh = SlimeDb::new();
+            let cold = fresh.set_file("edits.slime", &src);
+            assert_eq!(db.diagnostics_json(edit.file), fresh.diagnostics_json(cold.file), "{src}: {edit:?}");
+            let actual = db.check_result(edit.file).unwrap();
+            let expected = fresh.check_result(cold.file).unwrap();
+            assert_eq!(actual.inferred_caps, expected.inferred_caps, "{src}: {edit:?}");
+            assert_eq!(actual.expr_types, expected.expr_types, "{src}: {edit:?}");
+            assert_eq!(
+                db.verified_mir(edit.file).map(|m| &m.functions),
+                fresh.verified_mir(cold.file).map(|m| &m.functions),
+                "{src}: {edit:?}"
+            );
+        }
+    }
+}

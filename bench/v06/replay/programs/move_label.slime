@@ -1,0 +1,10 @@
+// Relabel the primary record without losing its text on a self-move.
+pub fn move_label(destination: u32) -> u32 {
+    let mut labels: Map<u32, String> = Map.new()
+    labels.insert(1u32, String.from("alpha"))
+    labels.insert(2u32, String.from("previous"))
+    let _ = labels.remove(destination)
+    let value = labels.remove(1u32).unwrap()
+    labels.insert(destination, take value)
+    labels[destination].len().to_u32()
+}

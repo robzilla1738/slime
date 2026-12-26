@@ -1,0 +1,24 @@
+// A borrowed decoder shares one pinned page with a reader. Evict only
+// on the final release, preserving unrelated pages in the cache.
+@linear
+struct Pin { bytes: u32 }
+
+fn release(take pin: Pin, mut readers: u32, mut resident: u32) {
+    let Pin { bytes } = pin
+    readers -= 1u32
+    resident -= bytes
+}
+
+pub fn own_pin(shared: bool) -> u32 {
+    let mut resident = 11u32
+    let mut readers = if shared { 2u32 } else { 1u32 }
+    let decoder = Pin { bytes: 8u32 }
+    let mut while_pinned = 0u32
+    if shared {
+        let reader = Pin { bytes: decoder.bytes }
+        release(take reader, mut readers, mut resident)
+        while_pinned = resident
+    }
+    release(take decoder, mut readers, mut resident)
+    while_pinned * 100u32 + resident
+}

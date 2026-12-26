@@ -77,14 +77,14 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "slime_prove",
-        description: "Differentially prove a candidate fix against a recorded .slimerun crash (fixed | still_broken | diverged).",
-        schema_json: r#"{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"continue_sim":{"type":"boolean"},"sims":{"type":"integer"}},"required":["path"]}"#,
+        description: "Check a scalar VM repair against an independent typed expectation. sims requests alternative sibling task orders.",
+        schema_json: r#"{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"original":{"type":"string"},"expect":{"type":"string"},"sims":{"type":"integer","minimum":0},"continue_sim":{"type":"boolean"}},"required":["path"]}"#,
         handler: tool_prove,
     },
     ToolSpec {
         name: "slime_keep",
-        description: "Delta-minimize a .slimerun recording, scrub secrets, and emit a deterministic Slime test block.",
-        schema_json: r#"{"type":"object","properties":{"path":{"type":"string"},"name":{"type":"string"},"out":{"type":"string"}},"required":["path","name"]}"#,
+        description: "Emit a scalar regression that fails on the original and passes on the candidate.",
+        schema_json: r#"{"type":"object","properties":{"path":{"type":"string"},"name":{"type":"string"},"source":{"type":"string"},"original":{"type":"string"},"expect":{"type":"string"},"out":{"type":"string"},"sims":{"type":"integer","minimum":0},"continue_sim":{"type":"boolean"}},"required":["path","name","source","expect"]}"#,
         handler: tool_keep,
     },
     ToolSpec {
@@ -92,6 +92,18 @@ const TOOLS: &[ToolSpec] = &[
         description: "Analyze static @gpu pass costs, bottleneck rankings, and occupancy estimates.",
         schema_json: r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#,
         handler: tool_gpu_cost,
+    },
+    ToolSpec {
+        name: "slime_diff",
+        description: "Compare ordered VM observations across two Slime files or packages. Reports the first difference, unapproved changes and missing coverage.",
+        schema_json: r#"{"type":"object","properties":{"base":{"type":"string"},"candidate":{"type":"string"},"case":{"type":"string"}},"required":["base","candidate","case"],"additionalProperties":false}"#,
+        handler: tool_diff,
+    },
+    ToolSpec {
+        name: "slime_ci_plan",
+        description: "Preview CI checks for local changes since a Git revision. Always reports a shadow plan. Does not skip or run jobs.",
+        schema_json: r#"{"type":"object","properties":{"base":{"type":"string"}},"required":["base"],"additionalProperties":false}"#,
+        handler: tool_ci_plan,
     },
     ToolSpec {
         name: "slime_audit",
@@ -293,11 +305,7 @@ fn tool_check(args: &JsonValue) -> Result<(String, bool), String> {
         };
         return match slime_pkg::compile_package_with_sources(&pkg_dir, &opts, &mut sources) {
             Ok(pkg) => Ok((
-                format!(
-                    r#"{{"ok":true,"package":"{}","packages":{}}}"#,
-                    json_escape(&pkg.graph.root_name),
-                    pkg.graph.packages.len()
-                ),
+                crate::commands::PackageCheck::new(&pkg).render(&sources, true),
                 false,
             )),
             Err(diags) => Ok((
@@ -374,20 +382,37 @@ fn tool_query_slimerun(args: &JsonValue) -> Result<(String, bool), String> {
     ))
 }
 
+fn replay_input(args: &JsonValue) -> Result<crate::v05_cli::ReplayInput<'_>, String> {
+    Ok(crate::v05_cli::ReplayInput {
+        path: req_str(args, "path")?,
+        source: args.get("source").and_then(JsonValue::as_str),
+        original: args.get("original").and_then(JsonValue::as_str),
+        expect: args.get("expect").and_then(JsonValue::as_str),
+    })
+}
+
+fn simulation_count(args: &JsonValue) -> Result<usize, String> {
+    let sims = match args.get("sims") {
+        None => 0,
+        Some(value) => value.as_usize().ok_or("sims must be a non-negative integer")?,
+    };
+    let sim = match args.get("continue_sim") {
+        None | Some(JsonValue::Bool(false)) => sims,
+        Some(JsonValue::Bool(true)) => sims.max(1),
+        _ => return Err("continue_sim must be a boolean".into()),
+    };
+    Ok(sim)
+}
+
 fn tool_prove(args: &JsonValue) -> Result<(String, bool), String> {
-    let path = req_str(args, "path")?;
-    let source = args.get("source").and_then(JsonValue::as_str);
-    let continue_sim = opt_bool(args, "continue_sim");
-    let sims = args.get("sims").and_then(JsonValue::as_usize).unwrap_or(0);
-    let (code, text) = crate::v05_cli::prove_render(path, source, continue_sim, sims, true)?;
-    Ok((text, code == 1))
+    let (code, text) = crate::v05_cli::prove_render(replay_input(args)?, simulation_count(args)?, true)?;
+    Ok((text, code != 0))
 }
 
 fn tool_keep(args: &JsonValue) -> Result<(String, bool), String> {
-    let path = req_str(args, "path")?;
     let name = req_str(args, "name")?;
     let out = args.get("out").and_then(JsonValue::as_str);
-    Ok((crate::v05_cli::keep_slimerun_render(path, name, out, true)?, false))
+    Ok((crate::v05_cli::keep_slimerun_render(replay_input(args)?, simulation_count(args)?, name, out, true)?, false))
 }
 
 fn tool_gpu_cost(args: &JsonValue) -> Result<(String, bool), String> {
@@ -399,4 +424,23 @@ fn tool_audit(args: &JsonValue) -> Result<(String, bool), String> {
     let path = args.get("path").and_then(JsonValue::as_str).unwrap_or(".");
     let report = crate::v05_cli::audit_target(path)?;
     Ok((slime_interop::audit::format_audit_json(&report), false))
+}
+
+fn tool_diff(args: &JsonValue) -> Result<(String, bool), String> {
+    let request = crate::behavior_diff::DiffArgs::parse(&[
+        req_str(args, "base")?.into(),
+        req_str(args, "candidate")?.into(),
+        "--case".into(),
+        req_str(args, "case")?.into(),
+        "--json".into(),
+    ])?;
+    let (code, report) = request.render()?;
+    Ok((report, code != 0))
+}
+
+fn tool_ci_plan(args: &JsonValue) -> Result<(String, bool), String> {
+    let request = crate::ci::CiArgs::parse(&[
+        "--plan".into(), "--base".into(), req_str(args, "base")?.into(), "--json".into(),
+    ])?;
+    Ok((request.render_json()?, false))
 }

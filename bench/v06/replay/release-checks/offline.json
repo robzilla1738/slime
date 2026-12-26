@@ -1,0 +1,78 @@
+[
+  {
+    "file": "target/guard06/fixed.slime",
+    "backend": "vm",
+    "jit_verify": false,
+    "gpu_oracle": false,
+    "passed": 1,
+    "failed": 0,
+    "executed": 1,
+    "reused": 0,
+    "elapsed_ms": 0.676,
+    "tests": [
+      {
+        "name": "order",
+        "passed": true,
+        "elapsed_ms": 0.046,
+        "error": null
+      }
+    ]
+  },
+  {
+    "file": "target/guard06/fixed.slime",
+    "backend": "jit",
+    "jit_verify": false,
+    "gpu_oracle": false,
+    "passed": 1,
+    "failed": 0,
+    "executed": 1,
+    "reused": 0,
+    "elapsed_ms": 2.185,
+    "tests": [
+      {
+        "name": "order",
+        "passed": true,
+        "elapsed_ms": 1.729,
+        "error": null
+      }
+    ]
+  },
+  {
+    "file": "target/guard06/reordered.slime",
+    "backend": "vm",
+    "jit_verify": false,
+    "gpu_oracle": false,
+    "passed": 0,
+    "failed": 1,
+    "executed": 1,
+    "reused": 0,
+    "elapsed_ms": 0.678,
+    "tests": [
+      {
+        "name": "order",
+        "passed": false,
+        "elapsed_ms": 0.049,
+        "error": "collection release 1 changed from table #2 to table #3"
+      }
+    ]
+  },
+  {
+    "file": "target/guard06/reordered.slime",
+    "backend": "jit",
+    "jit_verify": false,
+    "gpu_oracle": false,
+    "passed": 0,
+    "failed": 1,
+    "executed": 1,
+    "reused": 0,
+    "elapsed_ms": 2.497,
+    "tests": [
+      {
+        "name": "order",
+        "passed": false,
+        "elapsed_ms": 2.065,
+        "error": "collection release 1 changed from table #2 to table #3"
+      }
+    ]
+  }
+]

@@ -1,0 +1,164 @@
+"""Run all replay checks and compare the observations to both reviewed captures."""
+from collections import Counter
+from copy import deepcopy
+import hashlib
+import re
+import tomllib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+from programs import HERE, digest, run
+
+SUITES = ("scalars", "programs", "schedules", "limits")
+
+
+def read_capture(directory):
+    observations = {}
+    compiler = None
+    tests = set()
+    cases = set()
+    domains = Counter()
+    for suite in SUITES:
+        path = directory / f"{suite}.jsonl"
+        header, *rows = map(json.loads, path.read_text().splitlines())
+        current = header.pop("compiler")
+        if compiler is None:
+            compiler = current
+        assert current == compiler, f"mixed compiler identities in {directory}"
+        observations[suite] = [header, *rows]
+        for row in rows:
+            if suite == "limits" or (suite == "schedules" and "dispatch" not in row):
+                continue
+            name = row["case"]
+            assert name not in cases and row["test_sha256"] not in tests, name
+            cases.add(name)
+            tests.add(row["test_sha256"])
+            if suite == "scalars":
+                assert row["verified"] is True and row["rejected"] == 2, name
+                domains["arithmetic"] += 1
+                continue
+            domains[row["domain"]] += 1
+            assert row["verified"] == ["vm", "jit"], name
+            if suite == "programs":
+                assert len(set(row["rejected"])) == 2 and row["repair"], name
+                assert len(set(row["source_sha256"].values())) == 4, name
+            else:
+                results = row["dispatch"]
+                fix = results["fix"]
+                assert fix["verdict"] == "fixed_for_case", name
+                assert fix["sim_runs_passed"] == fix["sim_requested"] > 0, name
+                assert len({v["candidate_sha256"] for v in results.values()}) == 3, name
+                for key in ("wrong1", "wrong2"):
+                    bad = results[key]
+                    assert bad["verdict"] == "still_broken" and bad["sim_last_choices"], name
+                    assert bad["sim_attempted"] == bad["sim_runs_passed"] + 1, name
+    # Median and midpoint share the same overflowing sum. Keep both
+    # regressions but require 50 even after excluding that overlap.
+    assert {"midpoint", "data_median"} <= cases
+    assert len(cases - {"data_median"}) >= 50, domains
+    assert {"arithmetic", "data", "cleanup", "ownership", "transaction", "scheduling"} <= domains.keys()
+    return compiler, observations, domains
+
+
+def compare(reference, candidate):
+    for suite, expected in reference.items():
+        actual = candidate[suite]
+        assert len(expected) == len(actual), f"{suite}: row count changed"
+        for index, (before, after) in enumerate(zip(expected, actual, strict=True)):
+            if before != after:
+                fields = sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
+                raise AssertionError(f"{suite} row {index} ({before.get('case', 'manifest')}): changed {fields}")
+
+
+def release_reference(reference):
+    """Pin full new test bytes and independently verify the previous scalar guards."""
+    expected = deepcopy(reference)
+    programs = {row["case"]: row for row in expected["programs"][1:]}
+    guards = {}
+    fixture = (HERE / "qualification/releases.slime").read_text()
+    for source in fixture.split("\n\n"):
+        guard = source.rstrip("\n") + "\n"
+        match = re.match(r'^test "([a-z_]+)"( releases "v1:[0-9]+:[tc0-9,]+") \{', guard)
+        assert match, guard
+        name, clause = match.groups()
+        assert name not in guards, name
+        prior = guard.replace(clause, "", 1)
+        row = programs[name]
+        assert hashlib.sha256(prior.encode()).hexdigest() == row["test_sha256"], name
+        row["test_sha256"] = hashlib.sha256(guard.encode()).hexdigest()
+        guards[name] = (prior, guard)
+    assert len(guards) == 18
+    return expected, guards
+
+
+def verify_release_controls(cli, folder, reference, guards):
+    """The old test must still pass. Corrupt only the new lifetime assertion."""
+    folder.mkdir()
+    contracts = {}
+    for file in reference["programs"][0]["contracts"]:
+        contracts.update(tomllib.loads((HERE / file).read_text()))
+    for row in reference["programs"][1:]:
+        name = row["case"]
+        if name not in guards:
+            continue
+        spec = contracts[name]
+        template = (HERE / "programs" / (name + ".slime")).read_text()
+        fixed = template.replace(spec["old"], spec["fix"])
+        assert hashlib.sha256(fixed.encode()).hexdigest() == row["source_sha256"]["fix"]
+        prior, guard = guards[name]
+        # Change only one observable. A singleton has no ordering pair.
+        first = re.search(r':([tc]\d+),([tc]\d+)', guard)
+        if first:
+            wrong = guard.replace(first[0], f":{first[2]},{first[1]}", 1)
+        else:
+            wrong = guard.replace(":t", ":c", 1)
+        assert wrong != guard
+        for version, test, status in [("original", prior, 0), ("mutated", wrong, 1)]:
+            filename = f"{name}-{version}.slime"
+            (folder / filename).write_text(fixed + test)
+            for backend in ("vm", "jit"):
+                result = run(cli, folder, "test", filename, "--backend", backend, "--offline",
+                             "--no-record", "--json", status=status)
+                report = json.loads(result.stdout)
+                assert report["executed"] == 1 and report["failed"] == status, report
+                if status:
+                    assert "collection release 1 changed" in report["tests"][0]["error"], report
+
+
+def main():
+    if not __debug__:
+        raise RuntimeError("validation requires Python assertions")
+    captures = HERE / "qualification"
+    apple, reference, domains = read_capture(captures / "apple")
+    linux, other, _ = read_capture(captures / "linux")
+    assert apple != linux
+    compare(reference, other)
+    expected, guards = release_reference(reference)
+    extended = HERE / "release-checks"
+    mac_build, mac_rows, _ = read_capture(extended)
+    linux_build, linux_rows, _ = read_capture(extended / "linux-x64")
+    assert mac_build != linux_build
+    compare(expected, mac_rows)
+    compare(expected, linux_rows)
+    if sys.argv[1:] != ["--check-captures"]:
+        cli = Path(sys.argv[1]).resolve(strict=True)
+        identity = digest(cli)
+        output = Path(tempfile.mkdtemp(prefix="replay-qualification-", dir=cli.parent))
+        print(f"Capture directory {output}", flush=True)
+        for suite in SUITES:
+            with (output / f"{suite}.jsonl").open("x") as out:
+                subprocess.run([sys.executable, "-B", HERE / f"{suite}.py", cli], stdout=out, check=True)
+        compiler, current, _ = read_capture(output)
+        assert identity == compiler == digest(cli)
+        compare(expected, current)
+        verify_release_controls(cli, output / "release-controls", reference, guards)
+        assert identity == digest(cli)
+        print(f"{len(guards)} historical guards passed and altered release expectations failed on VM and JIT")
+    print(f"{domains.total()} verified repairs, {2 * domains.total()} rejected patches, {dict(domains)}")
+
+
+if __name__ == "__main__":
+    main()

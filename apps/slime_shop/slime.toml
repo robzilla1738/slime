@@ -1,7 +1,11 @@
 [package]
 name = "slime_shop"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2026"
 
 [lib]
 path = "src/lib.slime"
+
+[dependencies]
+shop_catalog = { path = "catalog", capabilities = [] }
+shop_payments = { path = "payments", capabilities = [] }

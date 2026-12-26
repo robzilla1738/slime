@@ -27,6 +27,22 @@ fn write_file(path: &Path, contents: &str) {
 }
 
 #[test]
+fn package_digest_keeps_the_original_sorted_lockfile_stream() {
+    let root = temp_ws("lock_stream");
+    write_file(&root.join("z.slime"), &"x".repeat(257));
+    write_file(&root.join("src/sub/b.slime"), "");
+    write_file(&root.join("src/a.slime"), "// β\r\n");
+    write_file(&root.join("slime.toml"), "[package]\nname = \"demo\"\n");
+    write_file(&root.join("target/ignored.slime"), "ignored");
+    // Independent SHA-256 of the manifest first, then sorted relative
+    // filenames, each framed with NUL, big-endian u64 byte length, data, NUL.
+    assert_eq!(
+        slime_pkg::hash_package_dir(&root).expect("hash fixture"),
+        "71013fec40f942dec4227ce7e0f189fccaef00a07792378fcee6d84b731587b5"
+    );
+}
+
+#[test]
 fn sha256_matches_fips_180_4_vector() {
     assert_eq!(
         sha256_hex(b"abc"),

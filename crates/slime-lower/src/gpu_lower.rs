@@ -6,6 +6,8 @@
 mod gpu_range;
 #[path = "gpu_values.rs"]
 mod gpu_values;
+#[path = "gpu_pointwise.rs"]
+mod gpu_pointwise;
 
 use std::collections::{HashMap, HashSet};
 
@@ -100,13 +102,21 @@ pub fn lower_to_gpu(
         soa_seen: HashSet::new(),
     };
 
-    let mut fn_ids: Vec<DefId> = hir.fns.keys().copied().collect();
-    fn_ids.sort();
-    for fid in fn_ids {
-        if let Some(f) = hir.fns.get(&fid).cloned() {
-            if f.attrs.gpu_stage.is_some() || f.attrs.is_cpu_gpu {
-                lower.lower_gpu_entry(&f);
-            }
+    // Resolve explicit resources first so synthesized map buffers cannot change their slots.
+    let mut entries = hir.fns.values()
+        .filter(|f| f.attrs.gpu_stage.is_some() || f.attrs.is_cpu_gpu)
+        .map(|f| {
+            let pointwise = f.attrs.gpu_stage.is_none() && f.ret.as_ref().is_some_and(|ret|
+                !matches!(&ret.kind, HirTypeKind::Tuple(fields) if fields.is_empty()));
+            (pointwise, f)
+        })
+        .collect::<Vec<_>>();
+    entries.sort_unstable_by_key(|(pointwise, f)| (*pointwise, f.def_id));
+    for (pointwise, f) in entries {
+        if pointwise {
+            lower.lower_pointwise_entry(f);
+        } else {
+            lower.lower_gpu_entry(f);
         }
     }
 
@@ -351,6 +361,15 @@ impl<'a> GpuLowerer<'a> {
         Some(fid)
     }
 
+    fn auto_binding(&mut self) -> (u32, u32) {
+        while self.reserved_bindings.contains(&(0, self.next_binding)) {
+            self.next_binding += 1;
+        }
+        let slot = self.next_binding;
+        self.next_binding += 1;
+        (0, slot)
+    }
+
     fn lower_gpu_entry(&mut self, f: &HirFn) {
         let stage = match f.attrs.gpu_stage {
             Some(HirGpuStage::Vertex) => GpuStage::Vertex,
@@ -420,13 +439,7 @@ impl<'a> GpuLowerer<'a> {
                     }
                     explicit
                 } else {
-                    while self.reserved_bindings.contains(&(0, self.next_binding))
-                        || self.module.globals.iter().any(|g| g.group == 0 && g.binding == self.next_binding) {
-                        self.next_binding += 1;
-                    }
-                    let slot = self.next_binding;
-                    self.next_binding += 1;
-                    (0, slot)
+                    self.auto_binding()
                 };
                 let gid = self.module.add_global(GpuGlobalVar {
                     name: p.name.clone(),
@@ -1414,6 +1427,7 @@ fn map_math_fn(name: &str) -> Option<GpuMathFn> {
         "sign" => GpuMathFn::Sign,
         "floor" => GpuMathFn::Floor,
         "ceil" => GpuMathFn::Ceil,
+        "div_rn" => GpuMathFn::DivRn,
         "round" => GpuMathFn::Round,
         "fract" => GpuMathFn::Fract,
         "reflect" => GpuMathFn::Reflect,

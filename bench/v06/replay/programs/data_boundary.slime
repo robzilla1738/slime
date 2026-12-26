@@ -1,0 +1,9 @@
+// Three-tap horizontal blur with reflection at the outer sample.
+// Do not duplicate the edge pixel. Sum first to avoid rounding.
+pub fn data_boundary(x: u32) -> u32 {
+    let pixels = [10u32, 30u32, 50u32, 90u32]
+    let i = x.to_usize()
+    let left = if i == 0usize { 1usize } else { i - 1usize }
+    let right = i + 1usize
+    pixels[left] + pixels[i] + pixels[right]
+}

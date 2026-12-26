@@ -1,0 +1,6 @@
+pub fn rate(divisor: u32) -> u32 {
+    tasks {
+        spawn { let sample = 10u32 / divisor }
+    }
+    0u32
+}

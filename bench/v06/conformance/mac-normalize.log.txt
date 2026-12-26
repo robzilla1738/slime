@@ -1,0 +1,46 @@
+Apple M5 Max, macOS arm64. Selected output from the normalization checks.
+Reproduction commands are in docs/v0.6-report.md.
+
+Before the shader change, direct Metal returned quiet NaNs for a zero vector:
+assertion `left == right` failed: Metal xy row 0
+  left: [0, 0, 192, 127, 0, 0, 192, 127, 0, 0, 0, 0, 0, 0, 0, 0]
+ right: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+Before the simulator change, negative zeros were retained:
+assertion `left == right` failed: simulator xy row 1
+  left: Vec { scalar: F32, lanes: [-0.0, -0.0, 0.0, 0.0], bits: [2147483648, 2147483648, 0, 0] }
+ right: Vec { scalar: F32, lanes: [0.0, 0.0, 0.0, 0.0], bits: [0, 0, 0, 0] }
+
+Intermediate Chrome WebGPU failures:
+Error: gpu normalize(-5.293955920339377e-23,0) lane 0 expected -1 got 0
+Error: gpu normalize(-8.131516293641283e-20,1.0842021724855044e-19) lane 0 expected -0.6000000238418579 got -0.75
+
+Final verification
+web_compute
+test reject_non_web_compute ... ok
+{"backend":"cpu","normalizedVectors":4704,"widths":[2,3,4]}
+{"vendor":"apple","n":100003,"steps":129,"uploads":3200616,"downloads":3200096,"maps":1,"submits":3,"dispatches":129,"rounding":{"backend":"gpu","roundingValues":8228,"widths":[1,2,3,4]},"lanes":{"backend":"gpu","kernels":["repeat_cell","mirror","ratio","blend","bands"],"count":67,"adjacent":14,"adjacentLanes":[32,35,40,43,60,63,140,143,164,167,236,239,244,247]},"integers":{"backend":"gpu","integerLanes":536},"division":{"backend":"gpu","exactRatio":268,"divisionPairs":65181,"widths":[1,2,3,4]},"normalization":{"backend":"gpu","normalizedVectors":4704,"widths":[2,3,4]}}
+test compute_loader_is_opt_in_and_preserves_library_exports ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.30s
+
+shader_suite
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+cpu_gpu_map
+test normalize_obeys_the_mir_zero_length_rule ... ok
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.88s
+
+gpu_lanes
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+t22_gpu_40_shaders
+T22_40_SHADERS: 40/40 (35 .slime + 5 GpuIR) x 4 backends (160 emissions) PASS
+METAL3_READBACK_PARITY(metal_parity): device=Apple M5 Max N=64 max_err=4.76837e-07 PASS
+METAL3_READBACK_PARITY(metal_t22_math): device=Apple M5 Max N=64 max_err=2.38419e-07 PASS
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.01s
+
+vector_math
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.04s
+
+gpu_oracle
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

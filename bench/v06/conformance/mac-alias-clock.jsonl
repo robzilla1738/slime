@@ -1,0 +1,5 @@
+{"compiler": "53aacc3d8d4264b8b8cc001940d4703cc53c2ed843418a75265c133686e002f6", "suite": "3b234de99d99c07d7f97ef252607a67b41f5f61122f04061ec78f165d117571d"}
+{"case": "timers", "calls": [0, 0, 0, 0, 0], "verdicts": {"fixed": "fixed_for_case", "wrong": "still_broken", "changed": "diverged", "extra": "diverged", "skipped": "diverged"}, "offline": ["vm", "jit"], "guard_sha256": "43abb170349b43f27a38696f7b8d10fbc5657953f572cf468769a68cda6d407a", "source_sha256": "547a601dbd23321b3c0230bbf6b1b93bc4637567c0957e80146fa1cb49a0d546"}
+{"case": "children", "calls": [1, 2], "verdicts": {"fixed": "fixed_for_case", "wrong": "still_broken", "changed": "diverged", "extra": "diverged", "skipped": "diverged"}, "offline": ["vm"], "guard_sha256": "0c08ecc25a1dce6a45cea95ca9289c95f322704f52c433dc284804ee5314eeb4", "source_sha256": "e2e2729c295ef694da18e16c72ac257435bfe3d0c207d3651b2d8fbaf5d4ff6a"}
+{"case": "redacted", "verdict": "inconclusive"}
+{"case": "truncated", "verdict": "inconclusive"}

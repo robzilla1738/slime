@@ -1,0 +1,31 @@
+@!trusted
+
+extern "c" fn slime_slice_address(data: [u8]) -> usize
+extern "c" fn slime_mut_address(mut data: [u8]) -> usize
+extern "c" fn slime_peek64(address: usize) -> u64
+extern "c" fn slime_peek8(address: usize) -> u8
+extern "c" fn slime_eq_mask32(data: [u8], pos: usize, byte: u8) -> u32
+extern "c" fn open(path: usize, flags: i32) -> i32
+extern "c" fn close(fd: i32) -> i32
+extern "c" fn read(fd: i32, address: usize, size: usize) -> i64
+extern "c" fn write(fd: i32, address: usize, size: usize) -> i64
+extern "c" fn memmove(dst: usize, src: usize, size: usize) -> usize
+extern "c" fn _exit(code: i32)
+
+fn argument(argv: usize, index: i32) -> usize {
+    slime_peek64(argv + index.to_usize() * 8usize).to_usize()
+}
+
+fn send(fd: i32, data: [u8]) {
+    let mut pos = 0usize
+    while pos < data.len() {
+        let n = write(fd, slime_slice_address(data) + pos, data.len() - pos)
+        if n <= 0i64 { _exit(2) }
+        pos += n.to_usize()
+    }
+}
+
+fn error(message: str, code: i32) -> i32 {
+    send(2, message.as_bytes())
+    code
+}

@@ -74,6 +74,8 @@ pub enum TrapOperandKind {
     RefinementF64 = 45,
     Oom = 46,
     CallDepth = 47,
+    /// The parent panicked after joining its scope. val0 is the child status.
+    TaskFailure = 48,
 }
 
 impl TrapOperandKind {
@@ -127,6 +129,7 @@ impl TrapOperandKind {
             Self::RefinementF64 => "refine_f64",
             Self::Oom => "oom",
             Self::CallDepth => "call_depth",
+            Self::TaskFailure => "task_failure",
         }
     }
 
@@ -180,6 +183,7 @@ impl TrapOperandKind {
             "refine_f64" => Self::RefinementF64,
             "oom" => Self::Oom,
             "call_depth" => Self::CallDepth,
+            "task_failure" => Self::TaskFailure,
             _ => return Option::None,
         })
     }
@@ -234,6 +238,7 @@ impl TrapOperandKind {
             45 => Self::RefinementF64,
             46 => Self::Oom,
             47 => Self::CallDepth,
+            48 => Self::TaskFailure,
             _ => return Option::None,
         })
     }
@@ -397,6 +402,10 @@ pub fn format_trap_detail(
             format!("refinement failed for value {}", format_trap_float(f64::from_bits(val0)))
         }
         TrapOperandKind::Oom => format!("out of memory requesting {val0} bytes"),
+        TrapOperandKind::TaskFailure => match u32::try_from(val0).ok().and_then(TrapCode::from_u32) {
+            Some(child) => format!("panic after child task trapped with {child:?} ({val0})"),
+            None => format!("panic after child task returned status {val0}"),
+        },
         TrapOperandKind::CallDepth => format!("call depth {val0} exceeded limit {val1}"),
     }
 }
@@ -752,6 +761,65 @@ pub fn is_internal_temp_name(name: &str) -> bool {
         return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
     }
     name.starts_with("_tmp") || name.starts_with("__tmp")
+}
+
+/// A source `tasks` block tests its scope result against zero after releasing
+/// captures. Recover the live status local from that exact call, never from an
+/// earlier trap, an unrelated equality or a raw scope status handled by user code.
+pub fn task_status_for_assert(
+    module: &crate::Module,
+    func: &crate::Function,
+    block: &crate::BasicBlock,
+    stmt_idx: usize,
+) -> Option<crate::Operand> {
+    let crate::Statement::Assert { cond, code: TrapCode::Panic, span } =
+        block.stmts.get(stmt_idx)? else { return None };
+    task_status_test(module, func, block.stmts.get(stmt_idx.checked_sub(1)?)?, cond, *span)
+}
+
+/// A failed join branches through cleanup before the terminal panic. The
+/// originating comparison and scope call share the tasks expression's span.
+pub fn task_status_for_trap(
+    module: &crate::Module,
+    func: &crate::Function,
+    span: crate::Span,
+) -> Option<crate::Operand> {
+    let mut matches = func.blocks.iter().filter_map(|block| {
+        let crate::Terminator::Branch { cond, span: site, .. } = &block.terminator else { return None };
+        if *site != span { return None; }
+        task_status_test(module, func, block.stmts.last()?, cond, span)
+    });
+    let status = matches.next()?;
+    matches.next().is_none().then_some(status)
+}
+
+fn task_status_test(
+    module: &crate::Module,
+    func: &crate::Function,
+    comparison: &crate::Statement,
+    cond: &crate::Operand,
+    span: crate::Span,
+) -> Option<crate::Operand> {
+    use crate::{BinOp, ConstValue, MirIntrinsic, Operand, Rvalue, Statement, Terminator};
+    let (Operand::Copy(test) | Operand::Move(test)) = cond else { return None };
+    let Statement::Assign {
+        place,
+        rvalue: Rvalue::BinaryOp {
+            op: BinOp::Eq,
+            lhs: Operand::Copy(status),
+            rhs: Operand::Const(ConstValue::I32(0)),
+        },
+        ..
+    } = comparison else { return None };
+    if place != test || !status.is_plain_local() {
+        return None;
+    }
+    func.blocks.iter().any(|b| matches!(
+        &b.terminator,
+        Terminator::Call { callee: Operand::FuncRef(id), dst: Some(dst), span: site, .. }
+        if *site == span && dst == status &&
+            matches!(module.functions[id.index()].intrinsic, Some(MirIntrinsic::TaskScopeRun { .. }))
+    )).then(|| Operand::Copy(status.clone()))
 }
 
 /// Recover the scalar operand tested by a refinement `Assert` emitted immediately

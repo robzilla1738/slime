@@ -185,6 +185,36 @@ static slime_task_poll_t trap_step(slime_task_frame_t *f, void *ctx) {
     return SLIME_POLL_TRAPPED;
 }
 
+static void read_live_field(slime_task_frame_t *frame, uint32_t slot, void *ctx) {
+    assert(frame->cancelled);
+    uint32_t value = 0;
+    assert(slime_frame_read_bytes(frame, 4, &value, sizeof(value)));
+    assert(value == 41);
+    uint32_t *order = ctx;
+    *order = *order * 10 + slot;
+}
+
+static slime_task_poll_t cancel_with_borrow(slime_task_frame_t *frame, void *ctx) {
+    uint32_t value = 41;
+    assert(slime_frame_write_bytes(frame, 4, &value, sizeof(value)));
+    for (uint32_t slot = 1; slot <= 3; slot++) {
+        assert(slime_frame_register_on_cancel(frame, slot, "view", read_live_field, ctx));
+    }
+    assert(slime_frame_disarm_on_cancel(frame, 2));
+    return SLIME_POLL_CANCELLED;
+}
+
+static void test_cancel_with_borrow(void) {
+    uint32_t order = 0;
+    slime_task_pool_t *pool = slime_task_pool_create(0, NULL, NULL);
+    slime_task_scope_t *scope = slime_task_scope_create(pool);
+    (void)slime_task_scope_spawn(scope, 8, "reader", cancel_with_borrow, &order);
+    assert(slime_task_scope_join_all(scope, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+    assert(order == 31);
+    slime_task_scope_destroy(scope);
+    slime_task_pool_destroy(pool);
+}
+
 static void test_cancel_unwind(void) {
     cancel_log_t log;
     memset(&log, 0, sizeof(log));
@@ -456,6 +486,7 @@ static void test_cancelled_lock_waiter(void) {
 }
 
 int main(void) {
+    test_cancel_with_borrow();
     test_100k_parked();
     test_par_for_bit_exact();
     test_cancel_unwind();

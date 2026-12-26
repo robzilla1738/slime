@@ -1,0 +1,78 @@
+--- native_host.py
++++ serial_host.py
+@@ -3 +2,0 @@
+-from concurrent.futures import ThreadPoolExecutor
+@@ -47 +46 @@
+-def compiler_identity(driver, args, source, root):
++def compile_key(driver, args, source, text, root):
+@@ -62,3 +61,6 @@
+-    files = [(str(p), file_digest(p)) for p in sorted(tools)]
+-    return json.dumps([str(driver), str(source), args, digest(plan), file_digest(__file__),
+-                       files, sorted(os.environ.items())]).encode()
++    h = hashlib.sha256()
++    h.update(json.dumps([str(driver), str(source), args, digest(plan), file_digest(__file__),
++                         [(str(p), file_digest(p)) for p in sorted(tools)],
++                         sorted(os.environ.items())]).encode())
++    h.update(text)
++    return h.digest()
+@@ -93,0 +96,2 @@
++    start = time.monotonic()
++    text = subprocess.check_output([driver, *flags, *includes, "-I.", "-E", source], cwd=work)
+@@ -95,22 +99 @@
+-    libraries = ["-lsqlite3"] if importer else []
+-    obj = work / "consumer.o"
+-    exe = work / options.client
+-    output = options.out / options.client
+-    library = work / f"lib{stem}.a"
+-    command = [driver, *flags, obj, library, *libraries, "-o", exe]
+-    link = None
+-    if options.reuse_link:
+-        from native_link import Link
+-        obj.touch()  # Clang checks for the input even during a driver dry run.
+-        link = Link(command, output, obj, library)
+-    start = time.monotonic()
+-    # The compiler plan uses stdin and never reads the translation unit.
+-    # Finish both checks before consulting the slot, even on a warm build.
+-    with ThreadPoolExecutor(max_workers=2) as worker:
+-        previous = worker.submit(link.prepare) if link else None
+-        identity = worker.submit(compiler_identity, driver, args, source, root)
+-        text = subprocess.check_output([driver, *flags, *includes, "-I.", "-E", source], cwd=work)
+-        h = hashlib.sha256(identity.result())
+-        prior_key = previous.result() if previous else None
+-    h.update(text)
+-    key = h.digest()
++    key = compile_key(driver, args, source, text, root)
+@@ -118,0 +102 @@
++    obj = work / "consumer.o"
+@@ -125,8 +108,0 @@
+-    decision = dict(phase="link", reused=cached is not None, key=key.hex(), object=digest(data),
+-                    archive=archive, prepMs=prep_ms)
+-    # Preserve all original optimization flags at link time too.
+-    if link:
+-        link_key = [key.hex(), decision["object"], archive]
+-        if cached is not None and prior_key == link_key:
+-            return dict(decision, link_reuse="hit")
+-    if cached is not None:
+@@ -134,4 +110,6 @@
+-    if link:
+-        decision["link_reuse"] = link.run(link_key)
+-    else:
+-        subprocess.run(command, cwd=work, check=True)
++    libraries = ["-lsqlite3"] if importer else []
++    exe = work / options.client
++    # Preserve the original optimization flags during linking as well. Apple
++    # Clang forwards them to the linker, which changes code layout.
++    subprocess.run([driver, *flags, obj, work / f"lib{stem}.a", *libraries, "-o", exe],
++                   cwd=work, check=True)
+@@ -144,2 +122,3 @@
+-    os.replace(exe, output)
+-    return decision
++    os.replace(exe, options.out / options.client)
++    return dict(phase="link", reused=cached is not None, key=key.hex(), object=digest(data),
++                archive=archive, prepMs=prep_ms)
+@@ -154,2 +132,0 @@
+-    parser.add_argument("--reuse-link", action="store_true",
+-                        help="verify local linker inputs and the previous executable before relinking")
+@@ -162,2 +138,0 @@
+-        if any(os.path.lexists(private / name) for name in ("pending", "binary-pending")):
+-            raise ValueError("unfinished publication, run slime build to recover before linking")

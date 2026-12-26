@@ -5,6 +5,7 @@
 pub mod cost;
 pub mod error;
 pub mod exclusivity;
+mod compute;
 pub mod ir;
 pub mod layout;
 pub mod naga_emit;
@@ -24,7 +25,7 @@ pub use ir::{
     GpuFunction, GpuGlobalId, GpuGlobalVar, GpuIoBinding, GpuLiteral, GpuMathFn, GpuModule,
     GpuParam, GpuPlace, GpuPlaceProj, GpuPlaceRoot, GpuReturn, GpuScalar, GpuSoaVertexColumn,
     GpuSampleMode, GpuSpan, GpuStage, GpuStmt, GpuStructDef, GpuStructField, GpuStructId,
-    GpuTextureKind, GpuType, GpuUnaryOp, GpuVecSize,
+    GpuTextureKind, GpuType, GpuUnaryOp, GpuVecSize, PointwiseDispatch,
 };
 pub use layout::{
     align_up, build_binding_manifest, compute_struct_layout, compute_type_layout, BindingManifest,

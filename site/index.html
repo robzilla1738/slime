@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="In-browser Slime v0.5.0 compiler, .slimerun rewind debugger, slime prove verifier, ownership checker, deterministic VM, Naga shader emitter, and live WebAssembly demos.">
+  <meta name="description" content="Try the Slime v0.0.6 development release in your browser. The playground includes the compiler, .slimerun debugger, replay verification, and live WebAssembly demos.">
   <title>Slime Playground — In-Browser WASM Compiler &amp; Showcase</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 39 34'%3E%3Cpath fill='%23b8f35d' d='M1 24Q2 21 6 18C9 -2 32 -5 34 17Q44 30 33 31H7Q-1 31 1 24'/%3E%3Cpath stroke='%23101707' stroke-width='4' stroke-linecap='round' fill='none' d='M16 14v4m9-4v4'/%3E%3C/svg%3E">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='12' stroke='black' fill='none' stroke-width='5' stroke-dasharray='0 6.28' stroke-linecap='round'/%3E%3C/svg%3E">
   <script>
     (function () {
       var saved = null;
@@ -21,13 +21,12 @@
     <header class="topbar">
       <div class="brand-wrap">
         <a class="brand" href="./" aria-label="Slime Playground">
-          <svg viewBox="0 0 39 34" aria-hidden="true">
-            <path class="brand-mark" d="M1 24Q2 21 6 18C9 -2 32 -5 34 17Q44 30 33 31H7Q-1 31 1 24"/>
-            <path class="brand-eye" stroke-width="4" stroke-linecap="round" fill="none" d="M16 14v4m9-4v4"/>
+          <svg viewBox="0 0 32 32" aria-hidden="true">
+            <circle cx="16" cy="16" r="12" stroke="currentColor" fill="none" stroke-width="5" stroke-dasharray="0 6.2832" stroke-linecap="round"/>
           </svg>
           <span>Slime Playground</span>
         </a>
-        <span class="version-badge" title="Slime v0.5.0">v0.5.0</span>
+        <span class="version-badge" title="Slime v0.0.6 development release">v0.0.6 dev</span>
       </div>
 
       <div class="select-wrap" title="Load example">

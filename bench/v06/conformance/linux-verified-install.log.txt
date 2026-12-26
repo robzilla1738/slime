@@ -1,0 +1,33 @@
+PACKAGED: slime-0.5.0-linux-x86_64.tar.gz (10328993 bytes, 9.85 MiB)
+slime 0.5.0
+test iso add ... ok (0.06 ms)
+test result: 1 passed; 0 failed (1.13 ms)
+test particle step ... ok (0.06 ms)
+test result: 1 passed; 0 failed (0.89 ms)
+Built 6 artifact(s) (release):
+  dist/particles.manifest.json
+  dist/particles.wgsl
+  dist/particles.wasm
+  dist/particles.compute.mjs
+  dist/particles.compute.d.mts
+  dist/particles.wasm.sym
+
+Artifact: dist/particles.wasm (wasm)
+  Raw size:        338 B (0.33 KiB)
+  Gzip size:       264 B (0.26 KiB)
+  Code size:       228 B (0.22 KiB)
+
+Sections:
+  type                         19 B    5.6%  |#                   |
+  function                      5 B    1.5%  |                    |
+  memory                        5 B    1.5%  |                    |
+  global                       10 B    3.0%  |#                   |
+  export                       60 B   17.8%  |####                |
+  code                        231 B   68.3%  |##############      |
+
+Top functions:
+  __slime_batch_0                     162 B
+  advance                              65 B
+{"schema_version":1,"kind":"asset","raw_bytes":338,"gzip_bytes":264,"compressor":"miniz_oxide-9","passed":true}
+ISOLATED_COMPUTE: PASS
+ISOLATED_VERIFY: PASS

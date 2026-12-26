@@ -31,6 +31,13 @@ slime-io = { path = "../slime-io" }
 slime-app = { path = "../slime-app" }
 slime-db = { path = "../slime-db" }
 slime-lsp = { path = "../slime-lsp" }
+blake3 = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nix = { version = "0.32", default-features = false, features = ["event", "resource"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+notify = { version = "8", default-features = false }
 
 [lints]
 workspace = true

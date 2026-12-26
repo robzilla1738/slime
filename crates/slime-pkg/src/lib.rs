@@ -4,6 +4,7 @@
 
 mod add;
 mod compile;
+mod buffer_leaf;
 mod ed25519;
 mod graph;
 mod hash;
@@ -27,12 +28,13 @@ pub use trust::{
 };
 pub use vendor::vendor_package;
 
-pub use compile::{compile_package_with_sources, compile_package, compile_workspace, mangle_sym, CompilePkgOptions, CompiledPackage};
+pub use compile::buffer::{check_buffer, BufferSession, BufferReport, BufferOutline};
+pub use compile::{compile_package_tracking_calls, compile_package_with_sources, compile_package, compile_workspace, mangle_sym, CompilePkgOptions, CompiledPackage};
 pub use graph::{
     find_shortest_cycle, parse_use_lines, resolve_package_graph, scan_top_level_visibility,
     ImportDecl, PackageGraph, ResolvedPackage,
 };
-pub use hash::{hash_package_dir, sha256, sha256_hex};
+pub use hash::{hash_package_dir, hash_package_sources, sha256, sha256_hex, sha256_reader};
 pub use iface::{
     IfaceFn, PackageInterface, ProjectionField, ProjectionVariant, TypeProjection,
     PACKAGE_IFACE_VERSION, TYPE_PROJECTION_VERSION,

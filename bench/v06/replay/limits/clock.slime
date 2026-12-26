@@ -1,0 +1,5 @@
+pub fn rate(divisor: u32) -> u32 uses { Clock } {
+    let elapsed = Clock.delta_secs()
+    let count = if elapsed < 0.0 { 0u32 } else { 10u32 }
+    count / divisor
+}

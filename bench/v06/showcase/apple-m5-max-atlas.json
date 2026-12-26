@@ -1,0 +1,136 @@
+{
+  "sizes": {
+    "raw": 58532,
+    "gzip": 24656,
+    "brotli": 21674,
+    "wasm": 17396
+  },
+  "verification": {
+    "material": "3999eb0354f99680467858075dc6fe3c6d36d2ef819d6cd6673d3899050cc652",
+    "geometry": "962937a8e61271a4a6be8020c3146383e2efaa1fc39f2d0f46458761feff0db0",
+    "channels": [
+      199,
+      144,
+      231,
+      203
+    ],
+    "triangles": {
+      "pine": 94,
+      "lighthouse": 576,
+      "patch": 3200
+    },
+    "route": {
+      "seed": 1824,
+      "centerX": 0,
+      "centerZ": 1,
+      "generated": 2321,
+      "resident": 81,
+      "uploadBytes": 96446808,
+      "trees": 3527,
+      "lights": 1,
+      "triangles": 591314,
+      "wasmPages": 9
+    }
+  },
+  "requests": [
+    "index.html"
+  ],
+  "browser": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36",
+  "device": "ANGLE (Apple, ANGLE Metal Renderer: Apple M5 Max, Unspecified Version)",
+  "home": {
+    "seed": 1824,
+    "centerX": 0,
+    "centerZ": 1,
+    "generated": 81,
+    "resident": 81,
+    "uploadBytes": 3380728,
+    "trees": 3527,
+    "lights": 1,
+    "triangles": 591314,
+    "wasmPages": 9,
+    "camera": {
+      "x": 31,
+      "y": 23,
+      "z": 88,
+      "yaw": -0.14,
+      "pitch": -0.07
+    },
+    "distance": 0,
+    "frames": 9,
+    "readyMs": 71.09999999403954,
+    "generationMs": 8.400000005960464,
+    "maxStreamMs": 0,
+    "maxUploadMs": 0,
+    "firstReadbackMs": 9.099999994039536,
+    "frameMs": {
+      "p50": 16.700000000000003,
+      "p95": 50,
+      "p99": 50
+    },
+    "submitMs": {
+      "p50": 0.09999999403953552,
+      "p95": 3.199999988079071,
+      "p99": 3.199999988079071
+    },
+    "bufferBytes": 3613704,
+    "textureBytes": 7673172,
+    "hostHeap": {
+      "usedSize": 1804220,
+      "totalSize": 4456448,
+      "embedderHeapUsedSize": 1744816,
+      "backingStorageSize": 112853
+    }
+  },
+  "unknown": [
+    "peakRSS",
+    "allocationRate",
+    "liveWasmPages",
+    "gpuExecutionMs",
+    "compositorBytes"
+  ],
+  "travel": {
+    "seed": 1824,
+    "centerX": -1,
+    "centerZ": -3,
+    "generated": 126,
+    "resident": 81,
+    "uploadBytes": 5248464,
+    "trees": 3062,
+    "lights": 2,
+    "triangles": 548180,
+    "wasmPages": 9,
+    "camera": {
+      "x": -13.805480051773984,
+      "y": 52.84242248535156,
+      "z": -229.9454835759271,
+      "yaw": -0.14,
+      "pitch": -0.07
+    },
+    "distance": 321.08699999999936,
+    "frames": 269,
+    "readyMs": 71.09999999403954,
+    "generationMs": 8.400000005960464,
+    "maxStreamMs": 3.399999976158142,
+    "maxUploadMs": 0.09999999403953552,
+    "firstReadbackMs": 9.099999994039536,
+    "frameMs": {
+      "p50": 16.699999999999818,
+      "p95": 16.799999999999727,
+      "p99": 16.800000000000182
+    },
+    "submitMs": {
+      "p50": 0.09999999403953552,
+      "p95": 0.19999998807907104,
+      "p99": 0.20000001788139343
+    },
+    "bufferBytes": 3613704,
+    "textureBytes": 7673172,
+    "hostHeap": {
+      "usedSize": 1684192,
+      "totalSize": 4980736,
+      "embedderHeapUsedSize": 11117120,
+      "backingStorageSize": 199071
+    },
+    "averageTerrainUploadBytesPerFrame": 7183.6
+  }
+}

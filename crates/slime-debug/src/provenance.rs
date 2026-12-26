@@ -51,6 +51,8 @@ impl WatchRange {
 /// Complete provenance record for the last write to a watched location.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WriteProvenance {
+    /// Typed pre/post values if a scalar store was observed.
+    pub scalar: Option<crate::checkpoint::ScalarStore>,
     /// Monotonic step of the mutating write.
     pub step: u64,
     /// Mutating task identifier.
@@ -97,14 +99,16 @@ pub fn find_last_write(
             }
             if let TraceOp::Write(w) = op {
                 let hit = watch.matches(w.addr, w.new_bytes.len(), w.field_path.as_deref());
-                let prev_bytes = if hit {
-                    mem.read_bytes(w.addr, w.new_bytes.len())
-                } else {
-                    Vec::new()
+                let scalar = session.scalars.get(&w.step);
+                let prev_bytes = match (hit, scalar) {
+                    (false, _) => Vec::new(),
+                    (true, Some(s)) => s.before.map_or_else(Vec::new, |v| v.bytes()),
+                    (true, None) => mem.read_bytes(w.addr, w.new_bytes.len()),
                 };
                 let _ = mem.write_bytes(w.addr, &w.new_bytes);
                 if hit {
                     last_hit = Some(WriteProvenance {
+                        scalar: scalar.cloned(),
                         step: w.step,
                         task_id: w.task_id,
                         func_name: w.loc.func.clone(),

@@ -42,10 +42,6 @@ pub fn parse_with_edition(file: FileId, source: &str, edition: crate::Edition) -
     parse_from_with_edition(file, source, 0, edition)
 }
 
-pub(crate) fn parse_from(file: FileId, source: &str, start: usize) -> ParseResult {
-    parse_from_with_edition(file, source, start, crate::Edition::V04)
-}
-
 pub(crate) fn parse_from_with_edition(
     file: FileId,
     source: &str,
@@ -405,6 +401,7 @@ impl<'a> Parser<'a> {
 
         let span = start.merge(self.prev_span());
         crate::ast::Module {
+            edition: self.edition,
             inner_docs,
             attrs,
             items,
@@ -971,7 +968,8 @@ impl<'a> Parser<'a> {
             return Vec::new();
         }
         self.delim_depth += 1;
-        let mut params = Vec::new();
+        // A nonempty list often has one element. Avoid reserving four large nodes.
+        let mut params = Vec::with_capacity(usize::from(!self.check(&TokenKind::RParen)));
         while !self.check(&TokenKind::RParen) && !self.at_eof() {
             let before = self.pos;
             let start = self.cur_span();
@@ -1511,7 +1509,8 @@ impl<'a> Parser<'a> {
                 (String::new(), self.cur_span())
             }
         };
-        let params = if self.check(&TokenKind::LParen) {
+        let forall = self.check(&TokenKind::LParen);
+        let params = if forall {
             self.parse_test_forall_params()
         } else {
             Vec::new()
@@ -1521,13 +1520,47 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        let replay = if matches!(self.cur_kind(), TokenKind::Ident(id) if id == "replay") {
+            let keyword = self.bump().span;
+            let caps = needs.as_ref().map(|n| n.capabilities.as_slice());
+            if forall || !matches!(caps, Some([cap]) if cap.as_ident().is_some_and(|id| id.name == "Clock")) {
+                self.error_msg("E0101", "`replay` requires a plain test with exactly `uses { Clock }`", keyword);
+            }
+            self.parse_test_fixture("replay")
+        } else {
+            None
+        };
+        let releases = if matches!(self.cur_kind(), TokenKind::Ident(id) if id == "releases") {
+            let keyword = self.bump().span;
+            if forall {
+                self.error_msg("E0101", "`releases` requires a plain test without `forall`", keyword);
+            }
+            self.parse_test_fixture("releases")
+        } else {
+            None
+        };
         let body = self.parse_block();
         TestItem {
             name,
             name_span,
             params,
             needs,
+            replay,
+            releases,
             body,
+        }
+    }
+
+    fn parse_test_fixture(&mut self, clause: &str) -> Option<String> {
+        match self.cur_kind().clone() {
+            TokenKind::String(value) | TokenKind::RawString { value, .. } => {
+                self.bump();
+                Some(value)
+            }
+            _ => {
+                self.error_expected(&format!("string literal after `{clause}`"));
+                None
+            }
         }
     }
 
@@ -1573,7 +1606,7 @@ impl<'a> Parser<'a> {
                 return None;
             }
         };
-        let mut segments = Vec::new();
+        let mut segments = Vec::with_capacity(1);
         let first_generics = if allow_type_args && self.check(&TokenKind::Lt) {
             self.parse_type_args()
         } else {
@@ -2079,7 +2112,7 @@ impl<'a> Parser<'a> {
             kind: StmtKind::Let {
                 is_mut,
                 pattern,
-                ty,
+                ty: ty.map(Box::new),
                 from_clause,
                 init,
                 else_branch,
@@ -2867,7 +2900,7 @@ impl<'a> Parser<'a> {
     fn parse_call_args(&mut self) -> Vec<CallArg> {
         let _ = self.bump(); // `(`
         self.delim_depth += 1;
-        let mut args = Vec::new();
+        let mut args = Vec::with_capacity(usize::from(!self.check(&TokenKind::RParen)));
         while !self.check(&TokenKind::RParen) && !self.at_eof() {
             let before = self.pos;
             let start = self.cur_span();
@@ -2979,7 +3012,7 @@ impl<'a> Parser<'a> {
         Expr {
             kind: ExprKind::Closure {
                 params,
-                ret,
+                ret: ret.map(Box::new),
                 body: Box::new(body),
             },
             span,
@@ -3209,7 +3242,7 @@ impl<'a> Parser<'a> {
         Expr {
             kind: ExprKind::ComptimeFor {
                 binder,
-                target,
+                target: Box::new(target),
                 kind,
                 body,
             },

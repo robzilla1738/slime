@@ -1,0 +1,17 @@
+// Return the last rolling total, dropping every observation at least
+// ten seconds old, including after a long pause in the stream.
+pub fn data_window(now: u32) -> u32 {
+    let times = [0u32, 4u32, 7u32, now]
+    let values = [7u32, 5u32, 3u32, 2u32]
+    let mut total = 0u32
+    let mut first = 0usize
+    for i in 0usize..4usize {
+        total += values[i]
+        if times[i] - times[first] >= 10u32 {
+            total -= values[first]
+            first += 1usize
+        }
+        assert times[i] - times[first] < 10u32
+    }
+    total
+}

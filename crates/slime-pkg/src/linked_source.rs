@@ -1,14 +1,14 @@
 //! Resolve each parsed source module in its own namespace. Only declarations
 //! receive canonical names. References are looked up by HIR after local scope
 //! resolution, and every syntax node keeps its original file and byte range.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use slime_diagnostics::{Diagnostic, FileId, SourceMap, Span};
 use slime_hir::ModuleScopes;
 use slime_syntax::{
     ast::{Ident, Item, ItemKind, Module},
-    parse,
+    parse_with_edition, Edition,
 };
 
 use crate::{graph::collect_imports, mangle_sym, ImportDecl, PackageGraph, ResolvedPackage};
@@ -17,6 +17,8 @@ type Names = BTreeMap<String, String>;
 
 pub(crate) struct LinkedSource {
     pub module: Module,
+    pub source_roots: HashMap<FileId, std::path::PathBuf>,
+    pub source_editions: HashMap<FileId, Edition>,
     pub dependency_files: BTreeSet<FileId>,
     pub scopes: ModuleScopes,
     pub text: String,
@@ -24,6 +26,8 @@ pub(crate) struct LinkedSource {
 
 #[derive(Default)]
 struct Resolver {
+    source_roots: HashMap<FileId, std::path::PathBuf>,
+    source_editions: HashMap<FileId, Edition>,
     scopes: ModuleScopes,
     items: Vec<Item>,
     diagnostics: Vec<Diagnostic>,
@@ -41,6 +45,7 @@ impl LinkedSource {
     ) -> Result<Self, Vec<Diagnostic>> {
         let mut linker = Resolver::default();
         let mut module = Module {
+            edition: graph.packages[&graph.root_name].edition(),
             span: Span::DUMMY,
             inner_docs: vec![],
             attrs: vec![],
@@ -87,6 +92,8 @@ impl LinkedSource {
         }
         Ok(Self {
             module,
+            source_roots: linker.source_roots,
+            source_editions: linker.source_editions,
             scopes: linker.scopes,
             dependency_files,
             text,
@@ -130,7 +137,10 @@ impl Resolver {
         let path = path.strip_prefix(&pkg.root).unwrap_or(path);
         let id = sources.add_file(format!("{}/{}", pkg.name, path.display()), source);
         self.declarations.entry(id).or_default();
-        let parsed = parse(id, source);
+        let edition = pkg.edition();
+        self.source_editions.insert(id, edition);
+        self.source_roots.insert(id, pkg.root.clone());
+        let parsed = parse_with_edition(id, source, edition);
         self.diagnostics.extend(parsed.diagnostics);
         parsed.module
     }
@@ -314,21 +324,21 @@ impl Unit<'_> {
         } else if first == "std" && rest.len() == 1 {
             let std_name = &rest[0];
             if !self.linker.std_exports.contains_key(std_name) {
-                let std_id = self
-                    .sources
-                    .add_file(format!("std/{std_name}.slime"), "");
-                self.linker.std_files.insert(std_id);
-                let Some(parsed) = slime_hir::resolve_std_module(std_name, std_id) else {
+                let Some(parsed) = slime_hir::resolve_std_module_with_sources(std_name, self.sources)
+                else {
                     return self.error(
                         span,
                         "E0211",
                         format!("cannot find standard library module `std.{std_name}`"),
                     );
                 };
+                let std_id = parsed.module.span.file;
+                self.linker.std_files.insert(std_id);
                 if parsed.diagnostics.has_errors() {
                     self.linker.diagnostics.extend(parsed.diagnostics.into_vec());
                     return;
                 }
+                self.linker.source_editions.insert(std_id, parsed.module.edition);
                 let std_span = parsed.module.span;
                 let mut all_names = Names::new();
                 let mut exports = Names::new();

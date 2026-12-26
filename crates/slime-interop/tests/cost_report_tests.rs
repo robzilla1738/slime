@@ -186,13 +186,20 @@ fn type_layout_report_matches_c11_and_wasm32_offsets_and_rejects_wrong_offset() 
         ),
     )
     .unwrap();
-    assert!(!Command::new("clang")
+    let rejected = Command::new("clang")
         .args(["-std=c11", "-fsyntax-only"])
         .arg(format!("-I{}", tmp.0.display()))
         .arg(&bad_c)
-        .status()
-        .unwrap()
-        .success());
+        .output()
+        .unwrap();
+    let diagnostic = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        !rejected.status.success()
+            && diagnostic.lines().any(|line| {
+                line.contains("error:") && line.contains("static assertion") && line.contains("deliberately wrong")
+            }),
+        "expected the incorrect field offset to fail the C11 static assertion, got {diagnostic}"
+    );
 
     // Verify WASM32 offsets via clang --target=wasm32-unknown-unknown!
     let mut checks32 = String::from("#include \"r32.h\"\n");

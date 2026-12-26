@@ -109,12 +109,11 @@ impl<'a> MirLowerCtx<'a> {
         else {
             return Operand::Const(ConstValue::Unit);
         };
-        let base = self
-            .embed_root
-            .clone()
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_default();
-        let bytes = match std::fs::read(base.join(raw)) {
+        // Resolve against the declaring package, including imported modules.
+        // Validate again here since assets may change after type checking.
+        let base = self.hir.source_roots.get(&args[0].span.file).or(self.embed_root.as_ref());
+        let bytes = match slime_check::validate_embed_path(raw, base.map(|p| p.as_path()))
+            .and_then(|path| std::fs::read(path).map_err(|err| err.to_string())) {
             Ok(b) => b,
             Err(e) => {
                 self.diagnostics.push(
@@ -128,6 +127,8 @@ impl<'a> MirLowerCtx<'a> {
                 return bc.value(text_type(), Rvalue::StaticBytes(Vec::new()), span);
             }
         };
+        let logical = base.map(|dir| dir.join(raw)).unwrap_or_else(|| raw.into());
+        self.module.embedded_assets.insert(span, logical);
         bc.value(text_type(), Rvalue::StaticBytes(bytes), span)
     }
 
@@ -161,9 +162,13 @@ impl<'a> MirLowerCtx<'a> {
             .map(|t| slime_check::ty::subst_ty(t, &self.type_args))?;
         match (&base_chk, method) {
             (Ty::TypeRef(inner), "new") if matches!(inner.as_ref(), Ty::Secret(_)) && args.len() == 1 => {
+                self.module.contains_secrets = true;
                 Some(self.lower_expr(bc, &args[0].value))
             }
-            (Ty::Secret(_), "expose_secret") if args.is_empty() => Some(self.lower_expr(bc, base)),
+            (Ty::Secret(_), "expose_secret") if args.is_empty() => {
+                self.module.contains_secrets = true;
+                Some(self.lower_expr(bc, base))
+            }
             _ => None,
         }
     }

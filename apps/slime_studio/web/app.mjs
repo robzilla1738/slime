@@ -1,4 +1,4 @@
-/* global ASSETS */
+/* global ASSETS, openStudioLiveDsp */
 // Slime Studio Web Host — drives ONE shared `slime_studio_core.wasm` binary across:
 //   - Main-thread 120 Hz studio state + WebGPU (exact Naga WGSL, Canvas2D fallback)
 //   - AudioWorklet thread via lock-free SharedArrayBuffer SPSC ring (offline fallback)
@@ -34,6 +34,8 @@ const CTRL_STRIDE = 3;
 const CTRL_HEAD = 4;
 const CTRL_TAIL = 8;
 const CTRL_DROPPED = 12;
+const CTRL_BLOCKS = 13;
+const CTRL_FAULT = 15;
 
 const NOTES = [
   { key: 60, name: "C4", kbd: "A", sharp: false },
@@ -250,74 +252,225 @@ function fillSoaColumns(count) {
 let gpu = null;
 let ctx2d = null;
 let backendName = "Canvas2D";
+let gpuRecovery = null;
+let gpuEpoch = 0;
+let gpuFrameEpoch = 0;
+let gpuLossReason = null;
+let gpuStatus = "unavailable";
+let activeShader = ASSETS.wgsl;
+let shaderGeneration = 0;
+let pendingShader = null;
+let liveEditInProgress = false;
+let studioGeneration = 0;
+let previousStudio = null;
+
+function studioPipeline(layout, module, format) {
+  return {
+    layout,
+    vertex: {
+      module,
+      entryPoint: "studio_vert",
+      buffers: [
+        { arrayStride: 8, stepMode: "instance", attributes: [{ shaderLocation: 0, offset: 0, format: "float32x2" }] },
+        { arrayStride: 8, stepMode: "instance", attributes: [{ shaderLocation: 1, offset: 0, format: "float32x2" }] },
+        { arrayStride: 4, stepMode: "instance", attributes: [{ shaderLocation: 2, offset: 0, format: "float32" }] },
+        { arrayStride: 4, stepMode: "instance", attributes: [{ shaderLocation: 3, offset: 0, format: "float32" }] },
+        { arrayStride: 4, stepMode: "instance", attributes: [{ shaderLocation: 4, offset: 0, format: "float32" }] },
+        { arrayStride: 16, stepMode: "instance", attributes: [{ shaderLocation: 5, offset: 0, format: "float32x4" }] },
+      ],
+    },
+    fragment: {
+      module,
+      entryPoint: "studio_frag",
+      targets: [{
+        format,
+        blend: {
+          color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
+          alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+        },
+      }],
+    },
+    primitive: { topology: "triangle-strip" },
+  };
+}
+
+async function compileStudioPipeline({ device, pipelineLayout, format }, code) {
+  device.pushErrorScope("validation");
+  const module = device.createShaderModule({ code });
+  const validation = device.popErrorScope();
+  const info = await module.getCompilationInfo();
+  const invalid = await validation;
+  const errors = info.messages.filter(message => message.type === "error").map(message => message.message);
+  if (invalid || errors.length) throw new Error(errors.join("\n") || invalid.message);
+  return device.createRenderPipelineAsync(studioPipeline(pipelineLayout, module, format));
+}
+
+async function createStudioRenderer() {
+  const adapter = await navigator.gpu.requestAdapter({ powerPreference:"high-performance" });
+  if (!adapter) throw Error("No WebGPU adapter available");
+  const device = await adapter.requestDevice();
+  try {
+    const format = navigator.gpu.getPreferredCanvasFormat();
+    const bindGroupLayout = device.createBindGroupLayout({
+      entries:[{ binding:3, visibility:GPUShaderStage.VERTEX, buffer:{ type:"uniform" } }],
+    });
+    const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts:[bindGroupLayout] });
+    const pipeline = await compileStudioPipeline({device, pipelineLayout, format}, activeShader);
+    const uBuf = device.createBuffer({ size:32, usage:GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const bindGroup = device.createBindGroup({
+      layout:bindGroupLayout, entries:[{ binding:3, resource:{ buffer:uBuf } }],
+    });
+    const bufs = [colPos, colSize, colKind, colEnergy, colPhase, colColor].map(column =>
+      device.createBuffer({ size:column.byteLength, usage:GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST }));
+    const context = canvas.getContext("webgpu");
+    context.configure({device, format, alphaMode:"opaque"});
+    return {device, context, format, pipeline, pipelineLayout, bindGroup, uBuf, bufs};
+  } catch (error) {
+    device.destroy();
+    throw error;
+  }
+}
+
+function activateStudioRenderer(renderer) {
+  gpu = renderer;
+  gpuEpoch++;
+  gpuStatus = "ready";
+  backendName = "WebGPU";
+  ui.backendLbl.textContent = "WebGPU";
+  renderer.device.lost.then(info => {
+    if (gpu !== renderer) return;
+    gpu = null;
+    gpuLossReason = info.reason;
+    if (pendingShader) {
+      pendingShader.pipeline = null;
+      pendingShader.renderer = null;
+    }
+    recoverWebGpu();
+  });
+}
+
+function recoverWebGpu() {
+  if (gpuRecovery) return gpuRecovery;
+  gpuStatus = "recovering";
+  ui.backendLbl.textContent = "WebGPU recovering";
+  gpuRecovery = (async () => {
+    let renderer;
+    try {
+      renderer = await createStudioRenderer();
+      const staged = pendingShader;
+      if (staged) {
+        try {
+          const pipeline = await compileStudioPipeline(renderer, staged.code);
+          if (pendingShader === staged) {
+            staged.pipeline = pipeline;
+            staged.renderer = renderer;
+          }
+        } catch (error) {
+          if (pendingShader === staged) throw error;
+        }
+      }
+      activateStudioRenderer(renderer);
+      return true;
+    } catch {
+      renderer?.device.destroy();
+      gpuStatus = "failed";
+      ui.backendLbl.textContent = "WebGPU unavailable";
+      return false;
+    } finally {
+      gpuRecovery = null;
+    }
+  })();
+  return gpuRecovery;
+}
 
 async function initRenderer() {
   if (navigator.gpu) {
     try {
-      const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
-      if (adapter) {
-        const device = await adapter.requestDevice();
-        const context = canvas.getContext("webgpu");
-        const format = navigator.gpu.getPreferredCanvasFormat();
-        context.configure({ device, format, alphaMode: "opaque" });
-        const module = device.createShaderModule({ code: ASSETS.wgsl });
-        const bindGroupLayout = device.createBindGroupLayout({
-          entries: [{ binding: 3, visibility: GPUShaderStage.VERTEX, buffer: { type: "uniform" } }],
-        });
-        const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [bindGroupLayout] });
-        const pipeline = device.createRenderPipeline({
-          layout: pipelineLayout,
-          vertex: {
-            module,
-            entryPoint: "studio_vert",
-            buffers: [
-              { arrayStride: 8, stepMode: "instance", attributes: [{ shaderLocation: 0, offset: 0, format: "float32x2" }] },
-              { arrayStride: 8, stepMode: "instance", attributes: [{ shaderLocation: 1, offset: 0, format: "float32x2" }] },
-              { arrayStride: 4, stepMode: "instance", attributes: [{ shaderLocation: 2, offset: 0, format: "float32" }] },
-              { arrayStride: 4, stepMode: "instance", attributes: [{ shaderLocation: 3, offset: 0, format: "float32" }] },
-              { arrayStride: 4, stepMode: "instance", attributes: [{ shaderLocation: 4, offset: 0, format: "float32" }] },
-              { arrayStride: 16, stepMode: "instance", attributes: [{ shaderLocation: 5, offset: 0, format: "float32x4" }] },
-            ],
-          },
-          fragment: {
-            module,
-            entryPoint: "studio_frag",
-            targets: [{
-              format,
-              blend: {
-                color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
-                alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
-              },
-            }],
-          },
-          primitive: { topology: "triangle-strip" },
-        });
-        const makeBuf = (size, usage) => device.createBuffer({ size, usage });
-        const uBuf = makeBuf(32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
-        const bindGroup = device.createBindGroup({
-          layout: bindGroupLayout,
-          entries: [{ binding: 3, resource: { buffer: uBuf } }],
-        });
-        const bufs = [
-          makeBuf(colPos.byteLength, GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST),
-          makeBuf(colSize.byteLength, GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST),
-          makeBuf(colKind.byteLength, GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST),
-          makeBuf(colEnergy.byteLength, GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST),
-          makeBuf(colPhase.byteLength, GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST),
-          makeBuf(colColor.byteLength, GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST),
-        ];
-        gpu = { device, context, format, pipeline, bindGroup, uBuf, bufs };
-        backendName = "WebGPU";
-        ui.backendLbl.textContent = "WebGPU";
-        return;
-      }
-    } catch (_err) {
-      gpu = null;
+      activateStudioRenderer(await createStudioRenderer());
+      return;
+    } catch {
+      // The startup fallback is available before the canvas has a WebGPU context.
     }
   }
   ctx2d = canvas.getContext("2d");
-  backendName = "Canvas2D";
-  ui.backendLbl.textContent = "Canvas2D";
+  backendName = ctx2d ? "Canvas2D" : "Unavailable";
+  ui.backendLbl.textContent = backendName;
+}
+
+async function prepareShader(code) {
+  const renderer = gpu;
+  if (!renderer) throw Error("Live shader edits require a ready WebGPU device");
+  if (typeof code !== "string") throw new TypeError("Expected WGSL shader source");
+  const start = performance.now();
+  const pipeline = await compileStudioPipeline(renderer, code);
+  if (gpu !== renderer) throw Error("WebGPU device changed during shader preparation");
+  return { code, renderer, pipeline, start, preparedMs:performance.now() - start };
+}
+
+function queueShader(shader, audio = null) {
+  if (gpu !== shader.renderer) throw Error("WebGPU device changed before the shader was queued");
+  return new Promise(resolve => {
+    pendingShader = { ...shader, audio, resolve };
+  });
+}
+
+async function applyShader(code) {
+  return queueShader(await prepareShader(code));
+}
+
+async function exclusiveLiveEdit(run) {
+  if (liveEditInProgress || audioToggling) throw Error("A Studio edit is already in progress");
+  liveEditInProgress = true;
+  try {
+    return await run();
+  } finally {
+    liveEditInProgress = false;
+  }
+}
+
+function requireLiveDsp() {
+  if (!liveDspSession) throw Error("Start Live DSP audio first");
+  return liveDspSession;
+}
+
+function captureDsp(wasmBytes, manifest) {
+  const bytes = ArrayBuffer.isView(wasmBytes)
+    ? new Uint8Array(wasmBytes.buffer, wasmBytes.byteOffset, wasmBytes.byteLength)
+    : new Uint8Array(wasmBytes);
+  return { bytes:bytes.slice(), manifest:structuredClone(manifest) };
+}
+
+async function commitStudio(session, shader, artifact) {
+  const previous = { session, code:activeShader, artifact:session.currentArtifact() };
+  const audio = { session, generation:session.playedGeneration() + 1 };
+  const submitted = queueShader(shader, audio);
+  try {
+    const dsp = await session.edit(artifact);
+    if (!dsp.accepted) return { accepted:false, generation:studioGeneration, shader:null, dsp };
+    const frame = await submitted;
+    previousStudio = previous;
+    return { accepted:true, generation:frame.studioGeneration, shader:frame, dsp };
+  } finally {
+    if (pendingShader?.audio === audio) {
+      pendingShader.resolve(null);
+      pendingShader = null;
+    }
+  }
+}
+
+async function applyStudio(candidate) {
+  const session = requireLiveDsp();
+  // Snapshot caller-owned artifacts before asynchronous GPU preparation.
+  const artifact = candidate ? captureDsp(candidate.wasmBytes, candidate.manifest) : null;
+  const shader = await prepareShader(candidate ? candidate.wgsl : ASSETS.wgsl);
+  return commitStudio(session, shader, artifact);
+}
+
+async function rollbackStudio() {
+  const session = requireLiveDsp();
+  if (previousStudio?.session !== session) throw Error("No previous Studio pair in this audio session");
+  const shader = await prepareShader(previousStudio.code);
+  return commitStudio(session, shader, previousStudio.artifact);
 }
 
 function resizeCanvas() {
@@ -331,8 +484,8 @@ function resizeCanvas() {
   }
 }
 
-function drawFrameWebGpu(count) {
-  const { device, context, pipeline, bindGroup, uBuf, bufs } = gpu;
+function drawFrameWebGpu(count, pipeline) {
+  const { device, context, bindGroup, uBuf, bufs } = gpu;
   frameUniform[0] = canvas.width;
   frameUniform[1] = canvas.height;
   frameUniform[2] = f32[(scenePtr + 3720) >>> 2];
@@ -425,6 +578,15 @@ function drawFrameCanvas2d(count) {
 
 // ── AudioWorklet (SAB SPSC ring or MessagePort fallback for non-isolated hosts) ─
 const PORT_WORKLET_PROCESSOR = "slime-studio-port-processor";
+// A local file has an opaque origin. Load its bundled module directly
+// because the worklet cannot resolve a blob:null URL in this context.
+function workletURL(source) {
+  if (location.protocol === "file:") {
+    return "data:text/javascript;charset=utf-8," + encodeURIComponent(source);
+  }
+  return URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
+}
+
 const PORT_WORKLET_SOURCE = `${ASSETS.worklet}
 class SlimeStudioPortProcessor extends SlimeSlimeStudioCoreProcessor {
   constructor(options) {
@@ -507,6 +669,7 @@ let audioCtx = null;
 let audioRing = null;
 let workletNode = null;
 let fallbackNode = null;
+let liveDspSession = null;
 let audioMode = "off";
 let audioToggling = false;
 
@@ -549,9 +712,14 @@ function attachScriptProcessorFallback(ctx) {
 
 async function toggleAudio() {
   if (audioToggling) return;
+  if (liveEditInProgress) throw Error("Wait for the current Studio edit to finish");
   audioToggling = true;
   try {
     if (audioCtx) {
+      if (liveDspSession) {
+        liveDspSession.close();
+        previousStudio = null;
+      }
       if (workletNode) {
         workletNode.port.onmessage = null;
         workletNode.disconnect();
@@ -562,6 +730,7 @@ async function toggleAudio() {
       audioRing = null;
       workletNode = null;
       fallbackNode = null;
+      liveDspSession = null;
       audioMode = "off";
       ui.audioBtn.textContent = "Audio Off";
       ui.audioBtn.setAttribute("aria-pressed", "false");
@@ -575,10 +744,24 @@ async function toggleAudio() {
     }
     audioCtx = new Ctx({ sampleRate: SAMPLE_RATE, latencyHint: "interactive" });
     await audioCtx.resume();
-    if (window.crossOriginIsolated && typeof SharedArrayBuffer === "function" && audioCtx.audioWorklet) {
-      const url = URL.createObjectURL(new Blob([ASSETS.worklet], { type: "text/javascript" }));
+    if (window.crossOriginIsolated && typeof SharedArrayBuffer === "function" && audioCtx.audioWorklet &&
+        typeof openStudioLiveDsp === "function" && new URLSearchParams(location.search).get("dev") === "1") {
+      audioRing = new StudioRing(256, CMD_BYTES);
+      for (let id = 0; id < 8; id++) audioRing.push(2, 0, id, currentParamValue(id));
       try {
-        await audioCtx.audioWorklet.addModule(url);
+        liveDspSession = await openStudioLiveDsp(audioCtx, wasmModule, audioRing.buffer);
+      } catch (error) {
+        await audioCtx.close();
+        audioCtx = null;
+        audioRing = null;
+        throw error;
+      }
+      audioMode = "worklet-live-dsp";
+      ui.audioLbl.textContent = "48 kHz · Live DSP";
+    } else if (window.crossOriginIsolated && typeof SharedArrayBuffer === "function" && audioCtx.audioWorklet) {
+      const url = workletURL(ASSETS.worklet);
+      try {
+        await audioCtx.audioWorklet.addModule(url, { credentials: "omit" });
         audioRing = new StudioRing(256, CMD_BYTES);
         workletNode = new AudioWorkletNode(audioCtx, "slime-studio-core-processor", {
           numberOfInputs: 0,
@@ -598,12 +781,12 @@ async function toggleAudio() {
         audioMode = "worklet-spsc";
         ui.audioLbl.textContent = "48 kHz · SAB";
       } finally {
-        URL.revokeObjectURL(url);
+        if (url.startsWith("blob:")) URL.revokeObjectURL(url);
       }
     } else if (audioCtx.audioWorklet) {
-      const url = URL.createObjectURL(new Blob([PORT_WORKLET_SOURCE], { type: "text/javascript" }));
+      const url = workletURL(PORT_WORKLET_SOURCE);
       try {
-        await audioCtx.audioWorklet.addModule(url);
+        await audioCtx.audioWorklet.addModule(url, { credentials: "omit" });
         workletNode = new AudioWorkletNode(audioCtx, PORT_WORKLET_PROCESSOR, {
           numberOfInputs: 0,
           numberOfOutputs: 1,
@@ -634,7 +817,7 @@ async function toggleAudio() {
         }
         attachScriptProcessorFallback(audioCtx);
       } finally {
-        URL.revokeObjectURL(url);
+        if (url.startsWith("blob:")) URL.revokeObjectURL(url);
       }
     } else {
       attachScriptProcessorFallback(audioCtx);
@@ -925,8 +1108,27 @@ function tick(now) {
 
   const count = ex.studio_build_instances(scenePtr, dspPtr, quadsDescPtr);
   fillSoaColumns(count);
-  if (gpu) drawFrameWebGpu(count);
-  else drawFrameCanvas2d(count);
+  if (gpu) {
+    const staged = pendingShader;
+    const ready = staged?.renderer === gpu &&
+      (!staged.audio || staged.audio.session.playedGeneration() === staged.audio.generation);
+    const candidate = ready ? staged : null;
+    drawFrameWebGpu(count, candidate?.pipeline ?? gpu.pipeline);
+    gpuFrameEpoch = gpuEpoch;
+    if (candidate) {
+      gpu.pipeline = candidate.pipeline;
+      activeShader = candidate.code;
+      pendingShader = null;
+      if (candidate.audio) studioGeneration++;
+      candidate.resolve({
+        generation:++shaderGeneration, frame:frameCount + 1,
+        ...(candidate.audio && { audioGeneration:candidate.audio.generation, studioGeneration }),
+        preparedMs:candidate.preparedMs, submittedMs:performance.now() - candidate.start,
+      });
+    }
+  } else if (ctx2d) {
+    drawFrameCanvas2d(count);
+  }
 
   const elapsed = performance.now() - t0;
   smoothMs = frameCount === 0 ? elapsed : smoothMs * 0.9 + elapsed * 0.1;
@@ -941,12 +1143,42 @@ function tick(now) {
 
 requestAnimationFrame(tick);
 
+if (new URLSearchParams(location.search).get("dev") === "1") {
+  window.slimeStudioDev = Object.freeze({
+    applyShader: wgsl => exclusiveLiveEdit(() => applyShader(wgsl)),
+    restoreShader: () => exclusiveLiveEdit(() => applyShader(ASSETS.wgsl)),
+    retryWebGpu: () => {
+      if (gpuStatus !== "failed" && gpuStatus !== "recovering") throw Error("WebGPU is not awaiting recovery");
+      return recoverWebGpu();
+    },
+    ...(typeof openStudioLiveDsp === "function" && {
+      applyDsp: (bytes, manifest) => exclusiveLiveEdit(() => requireLiveDsp().edit(captureDsp(bytes, manifest))),
+      restoreDsp: () => exclusiveLiveEdit(() => requireLiveDsp().edit(null)),
+      applyStudio: candidate => exclusiveLiveEdit(() => {
+        if (!candidate) throw TypeError("Expected Studio shader, Wasm and manifest artifacts");
+        return applyStudio(candidate);
+      }),
+      rollbackStudio: () => exclusiveLiveEdit(rollbackStudio),
+      restoreStudio: () => exclusiveLiveEdit(() => applyStudio(null)),
+      dspStats: () => liveDspSession?.stats(),
+    }),
+  });
+}
+
 // Verification handle for automated headless Chrome checks (zero impact on UI).
 window.__slimeStudio = {
   backend: () => backendName,
   crossOriginIsolated: () => Boolean(window.crossOriginIsolated),
   wasmBytes: () => wasmBytes.byteLength,
   frameCount: () => frameCount,
+  destroyWebGpuDevice: async () => {
+    if (!gpu) throw Error("Expected a ready WebGPU device");
+    const {device} = gpu;
+    device.destroy();
+    const {reason} = await device.lost;
+    return {reason, status:gpuStatus, label:ui.backendLbl.textContent,
+      fits:document.documentElement.scrollWidth <= window.innerWidth};
+  },
   stats: () => ({
     backend: backendName,
     crossOriginIsolated: Boolean(window.crossOriginIsolated),
@@ -957,6 +1189,21 @@ window.__slimeStudio = {
     lastEnergy: f32[(scenePtr + OFF_LAST_ENERGY) >>> 2],
     frameCount,
     audioMode,
+    gpuEpoch,
+    gpuFrameEpoch,
+    gpuStatus,
+    gpuLossReason,
+    graphicsBuffers:gpu ? gpu.bufs.length + 1 : 0,
+    graphicsBufferBytes:gpu ? gpu.bufs.reduce((bytes, buffer) => bytes + buffer.size, gpu.uBuf.size) : 0,
+    sceneWasmBytes:mem.buffer.byteLength,
+    activeDspArtifactBytes:liveDspSession?.currentArtifact()?.bytes.byteLength ?? 0,
+    rollbackDspArtifactBytes:previousStudio?.artifact?.bytes.byteLength ?? 0,
+    shaderGeneration,
+    studioGeneration,
+    audioTime: audioCtx?.currentTime ?? 0,
+    audioBlocks: audioRing ? Atomics.load(audioRing.ctrl, CTRL_BLOCKS) >>> 0 : null,
+    audioFault: audioRing ? Atomics.load(audioRing.ctrl, CTRL_FAULT) : null,
+    droppedCommands: audioRing ? Atomics.load(audioRing.ctrl, CTRL_DROPPED) >>> 0 : null,
   }),
   verifyCoreInBrowser: () => {
     const before = f32[(scenePtr + 0) >>> 2];
@@ -982,9 +1229,9 @@ window.__slimeStudio = {
       return { ok: false, reason: "not-cross-origin-isolated" };
     }
     const offCtx = new OfflineAudioContext(2, 2048, SAMPLE_RATE);
-    const url = URL.createObjectURL(new Blob([ASSETS.worklet], { type: "text/javascript" }));
+    const url = workletURL(ASSETS.worklet);
     try {
-      await offCtx.audioWorklet.addModule(url);
+      await offCtx.audioWorklet.addModule(url, { credentials: "omit" });
       const ring = new StudioRing(64, CMD_BYTES);
       ring.push(2, 0, 0, 0.56);
       ring.push(2, 0, 1, 0.30);
@@ -1026,7 +1273,7 @@ window.__slimeStudio = {
         fault: Atomics.load(ring.ctrl, 15),
       };
     } finally {
-      URL.revokeObjectURL(url);
+      if (url.startsWith("blob:")) URL.revokeObjectURL(url);
     }
   },
   testAudioWorkletPortInit: async () => {
@@ -1034,9 +1281,9 @@ window.__slimeStudio = {
     if (!offCtx.audioWorklet) {
       return { ok: false, reason: "audioworklet-unavailable" };
     }
-    const url = URL.createObjectURL(new Blob([PORT_WORKLET_SOURCE], { type: "text/javascript" }));
+    const url = workletURL(PORT_WORKLET_SOURCE);
     try {
-      await offCtx.audioWorklet.addModule(url);
+      await offCtx.audioWorklet.addModule(url, { credentials: "omit" });
       const node = new AudioWorkletNode(offCtx, PORT_WORKLET_PROCESSOR, {
         numberOfInputs: 0,
         numberOfOutputs: 1,
@@ -1101,7 +1348,7 @@ window.__slimeStudio = {
         fault: stats.fault,
       };
     } finally {
-      URL.revokeObjectURL(url);
+      if (url.startsWith("blob:")) URL.revokeObjectURL(url);
     }
   },
   readWebGpuPixelSample: () => {

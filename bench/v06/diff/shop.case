@@ -1,0 +1,6 @@
+case v1 shop_retry
+init diff_start
+watch state.shop.ledger_cents state.shop.item.stock state.shop.item.reserved result.status result.amount_cents
+step buy_A diff_buy u64:1 u32:3
+step buy_B diff_buy u64:2 u32:2
+step retry_A diff_buy u64:1 u32:3

@@ -343,6 +343,24 @@ attributes #1 = { "wasm-import-module"="slime" "wasm-import-name"="log_i32" }
 }
 
 async function testTrapSiteFormatting() {
+  const bits = new DataView(new ArrayBuffer(8));
+  for (const [value, expected] of [
+    [1e30, "1000000000000000019884624838656"],
+    [-Number.MAX_VALUE, String(-((2n ** 53n - 1n) << 971n))],
+    [1 / 128, "0.007812"],
+    [-3 / 128, "-0.023438"],
+    [-5 / 128, "-0.039062"],
+    [-0, "0"],
+    [NaN, "NaN"],
+    [-Infinity, "-inf"],
+  ]) {
+    bits.setFloat64(0, value);
+    const raw = bits.getBigUint64(0);
+    assert.equal(formatTrapDetail("cast_f64", raw, 0n, SLIME_TRAP.OVERFLOW),
+      `cast operand ${expected} out of range`);
+    assert.equal(formatTrapDetail("refine_f64", raw, 0n, SLIME_TRAP.INVALID_REFINEMENT),
+      `refinement failed for value ${expected}`);
+  }
   assert.equal(formatTrapDetail("bounds", 5n, 3n, SLIME_TRAP.BOUNDS), "index 5 >= len 3");
   assert.equal(formatTrapDetail("slice_range", 3n, 1n, SLIME_TRAP.BOUNDS), "range start 3 > end 1");
   assert.equal(

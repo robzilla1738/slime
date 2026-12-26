@@ -1,0 +1,12 @@
+// Restore the previous name by moving it out of history. At the root keep
+// the active name. The caller needs its encoded byte length.
+fn undo(mut history: Vec<String>, take current: String) -> String {
+    history.pop().unwrap()
+}
+
+pub fn restore_name(root: bool) -> u32 {
+    let mut history: Vec<String> = Vec.new()
+    if !root { history.push(String.from("draft")) }
+    let name = undo(mut history, String.from("review"))
+    name.len().to_u32()
+}

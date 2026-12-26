@@ -193,8 +193,19 @@ pub fn main() -> i32 uses { Clock } {
         let (ok_still, p_still) = prove_edit_json(&req(broken));
         assert!(!ok_still && p_still.contains("\"verdict\":\"still_broken\""), "got {p_still}");
 
-        let (ok_fix, p_fix) = prove_edit_json(&req(&fixed));
-        assert!(ok_fix && p_fix.contains("\"verdict\":\"fixed\""), "got {p_fix}");
+        let (ok_unchecked, unchecked) = prove_edit_json(&req(&fixed));
+        assert!(!ok_unchecked && unchecked.contains("\"verdict\":\"no_longer_traps\""), "got {unchecked}");
+        let mut original = String::new();
+        crate::json::write_json_str(&mut original, broken);
+        let checked = |source: &str| req(source).replacen(
+            '{',
+            &format!("{{\"original_source\":{original},\"expect_value\":\"i32:6\","),
+            1,
+        );
+        let (ok_fix, p_fix) = prove_edit_json(&checked(&fixed));
+        assert!(ok_fix && p_fix.contains("\"verdict\":\"fixed_for_case\""), "got {p_fix}");
+        let (ok_guess, guess) = prove_edit_json(&checked("pub fn main() -> i32 { 999 }"));
+        assert!(!ok_guess && guess.contains("\"verdict\":\"still_broken\""), "got {guess}");
 
         let (ok_div, p_div) = prove_edit_json(&req(diverged));
         assert!(!ok_div && p_div.contains("\"verdict\":\"diverged\""), "got {p_div}");

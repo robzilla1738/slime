@@ -108,6 +108,24 @@ impl fmt::Display for WasmSizeError {
 
 impl std::error::Error for WasmSizeError {}
 
+/// Measure a stream without retaining its contents or compressed output.
+/// The tuple holds uncompressed bytes and portable level-9 gzip bytes.
+pub fn measure_asset(mut input: impl std::io::Read) -> std::io::Result<(u64, u64)> {
+    struct Count(u64);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len() as u64;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut encoder = GzEncoder::new(Count(0), Compression::best());
+    let raw = std::io::copy(&mut input, &mut encoder)?;
+    Ok((raw, encoder.finish()?.0))
+}
+
 /// Computes the exact level-9 gzip byte length of `bytes` using pure Rust (`miniz_oxide`).
 pub fn gzip_len(bytes: &[u8]) -> Result<usize, WasmSizeError> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::best());

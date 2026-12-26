@@ -1,0 +1,14 @@
+[
+  {
+    "stage": "undo-all",
+    "actual": "error",
+    "expected": "check",
+    "code": "ERR_ASSERTION"
+  },
+  {
+    "stage": "repair-all",
+    "actual": "error",
+    "expected": "check",
+    "code": "ERR_ASSERTION"
+  }
+]

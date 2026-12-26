@@ -1,0 +1,165 @@
+//! Project long glass columns toward a common vanishing point. Each column
+//! moves along its own depth axis with a different period and starting phase.
+
+@copy
+struct Glass {
+    front: u32,
+    back: u32,
+}
+
+const BLUE: Glass = Glass { front: 0x328ee6u32, back: 0x9dc9ffu32 }
+
+const JADE: Glass = Glass { front: 0x16c49bu32, back: 0xa7f1c7u32 }
+
+const ROSE: Glass = Glass { front: 0xff599eu32, back: 0xffbebbu32 }
+
+const LILAC: Glass = Glass { front: 0x887af8u32, back: 0xdca8ffu32 }
+
+const ICE: Glass = Glass { front: 0x15bfdau32, back: 0x9bebedu32 }
+
+const PEACH: Glass = Glass { front: 0xff946du32, back: 0xffe9b8u32 }
+
+/// The two visible faces meet at (x,y). Extending every corner on a ray
+/// from the origin preserves the projection at any camera distance.
+fn column(x: i32, y: i32, width: i32, height: i32, glass: Glass) {
+    let u = if x >= 0 {
+        x + width
+    } else {
+        x - width
+    }
+    let v = if y >= 0 {
+        y + height
+    } else {
+        y - height
+    }
+    let z = 1.0 / max(abs(x).to_f32() / 1080.0, abs(y).to_f32() / 680.0)
+    let a = (x.to_f32() * z).trunc_i32()
+    let b = (y.to_f32() * z).trunc_i32()
+    let c = (u.to_f32() * z).trunc_i32()
+    let d = (v.to_f32() * z).trunc_i32()
+    let seed = abs(13 * x + 517 * y)
+    let duration = 6 + seed % 8
+    let delay = (seed % (duration * 20)).to_f32() * -0.1
+    let tip = glass.front
+    let end = glass.back
+    println("<g class='beam' style='animation-duration:{duration}s;animation-delay:{delay:.1}s'>")
+    println("<defs><linearGradient id='c{seed}' gradientUnits='userSpaceOnUse' x1='{x}' y1='{y}' x2='{a}' y2='{b}'>")
+    println("<stop stop-color='#{tip:x}'/><stop offset='.76' stop-color='#{end:x}'/><stop offset='1' stop-color='#{end:x}'/></linearGradient></defs>")
+    println("<path d='M{u} {y}L{x} {y} {x} {v} {a} {d} {a} {b} {c} {b}Z' fill='url(#c{seed})'/>")
+    println("<path d='M{x} {y}L{x} {v} {a} {d} {a} {b}Z' fill='#{tip:x}' opacity='.28'/></g>")
+}
+
+pub fn tunnel() {
+    println(r#"<div class="light" aria-hidden="true"><div class="camera"><svg viewBox="-800 -500 1600 1000" preserveAspectRatio="none">"#)
+    column(-84, -142, 84, 82, PEACH)
+    column(-200, -129, 100, 61, ROSE)
+    column(-253, -49, 84, 72, LILAC)
+    column(-327, 25, 63, 86, ICE)
+    column(-140, 160, 93, 54, JADE)
+    column(40, 185, 45, 63, BLUE)
+    column(181, 145, 108, 93, LILAC)
+    column(271, 46, 98, 62, PEACH)
+    column(268, -96, 63, 64, JADE)
+    column(166, -177, 82, 92, ICE)
+    column(43, -157, 51, 45, ROSE)
+    column(-350, -17, 93, 92, ICE)
+    column(-368, -105, 97, 100, BLUE)
+    column(-304, -164, 77, 64, JADE)
+    column(-259, -222, 62, 97, ROSE)
+    column(-154, -186, 80, 100, LILAC)
+    column(-119, -282, 67, 43, ICE)
+    column(-5, -229, 79, 63, JADE)
+    column(73, -196, 34, 84, BLUE)
+    column(119, -249, 66, 83, PEACH)
+    column(173, -204, 115, 98, ROSE)
+    column(306, -194, 117, 98, LILAC)
+    column(378, -166, 76, 76, BLUE)
+    column(332, -64, 126, 84, ICE)
+    column(420, -6, 107, 73, JADE)
+    column(-399, 4, 72, 79, PEACH)
+    column(-345, 73, 91, 111, ROSE)
+    column(-281, 129, 86, 115, LILAC)
+    column(-245, 201, 83, 80, BLUE)
+    column(-172, 184, 104, 91, JADE)
+    column(-60, 207, 77, 64, ICE)
+    column(-4, 254, 64, 83, LILAC)
+    column(119, 201, 73, 75, ROSE)
+    column(236, 220, 87, 95, PEACH)
+    column(248, 116, 78, 91, BLUE)
+    column(350, 118, 110, 98, JADE)
+    column(387, 30, 81, 74, ROSE)
+    println("</svg></div></div>")
+}
+
+/// Ink travels under a stationary ring of twelve dots, catching the edge
+/// of each dot as it passes. Only the ink layers rotate.
+pub fn halo() {
+    println(r#"<span class="halo" aria-hidden="true"><i></i><i></i><svg viewBox="0 0 100 100">"#)
+    for i in 0i32..12 {
+        let angle = i.to_f32() * 0.5235988
+        let x = 50.0 + 42.0 * angle.sin()
+        let y = 50.0 - 42.0 * angle.cos()
+        println("<circle cx='{x:.2}' cy='{y:.2}' r='7.35'/>")
+    }
+    println("</svg></span>")
+}
+
+/// One set of particles traces a loop, a memory grid and a sine wave.
+/// Store coordinates in dot diameters so that all three stay in register.
+fn positions() {
+    for i in 0i32..12 {
+        let side = i / 3
+        let along = i % 3 - 1
+        let x = if side == 0 {
+            along
+        } else if side == 1 {
+            2
+        } else if side == 2 {
+            -along
+        } else {
+            -2
+        }
+        let y = if side == 0 {
+            -2
+        } else if side == 1 {
+            along
+        } else if side == 2 {
+            2
+        } else {
+            -along
+        }
+        let cx = 450 + 142 * x
+        let cy = 450 + 142 * y
+        let mx = 180 + 180 * (i % 4)
+        let my = 270 + 180 * (i / 4)
+        let wx = 10 + 80 * i
+        let wy = 450.0 - (i.to_f32() * 0.5711987).sin() * 210.0
+        let phase = (i - 12).to_f32() * 0.42
+        let dx = x * 7
+        let dy = y * 7
+        let end_x = x * 27
+        let end_y = y * 27
+        let lag = i * 17
+        println("<i style='--loop:translate({cx}%,{cy}%);--grid:translate({mx}%,{my}%);--wave:translate({wx}%,{wy:.2}%) scale(.66);--phase:{phase:.2}s;--drift:{dx}%,{dy}%;--fade:{end_x}%,{end_y}%;transition-delay:{lag}ms'></i>")
+    }
+}
+
+/// Map the combined density of the moving drops to a single pool of ink.
+/// Its contour runs from pale blue through cyan to saturated green.
+pub fn particles() {
+    println(r#"<div class="particles" aria-hidden="true">
+    <svg width="0" height="0" style="position:absolute"><defs>
+      <filter id="density" color-interpolation-filters="sRGB" x="-30%" y="-30%" width="160%" height="160%">
+        <feColorMatrix values="0 0 0 1 0  0 0 0 1 0  0 0 0 1 0  0 0 0 1 0"/>
+        <feComponentTransfer>
+          <feFuncR type="table" tableValues=".1 .13 .02 0 0 0 0 0 0"/>
+          <feFuncG type="table" tableValues=".5 .59 .85 .92 .88 .79 .74 .63 .34"/>
+          <feFuncB type="table" tableValues="1 1 .92 .65 .32 .12 .05 .02 .01"/>
+          <feFuncA type="table" tableValues="0 .55 .86 .97 1 1 1 1 1"/>
+        </feComponentTransfer>
+      </filter></defs></svg><div class="dye">"#)
+    positions()
+    println(r#"</div><div class="dots">"#)
+    positions()
+    println("</div></div>")
+}

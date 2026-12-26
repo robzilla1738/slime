@@ -185,22 +185,39 @@ impl MirLowerCtx<'_> {
             Operand::Move(p) | Operand::Copy(p) => p.clone(),
             _ => return value,
         };
-        let end = match source {
-            Type::Array(_, n) => Operand::Const(ConstValue::U64(n.into())),
-            Type::Slice { mutable: true, .. } => slice_len(bc, &place, span),
-            Type::Table(_) => return Operand::copy_local(self.buffer_view(bc, place, false, span)),
-            _ => return value,
+        match source {
+            Type::Array(..) | Type::Slice { mutable: true, .. } => self.full_slice(bc, place, &source, false, span),
+            Type::Table(_) => Operand::copy_local(self.buffer_view(bc, place, false, span)),
+            _ => value,
+        }
+    }
+
+    pub(super) fn full_slice(
+        &self,
+        bc: &mut BodyCtx,
+        place: Place,
+        source: &Type,
+        mutable: bool,
+        span: MirSpan,
+    ) -> Operand {
+        let (elem, end) = match source {
+            Type::Array(elem, n) => (elem, Operand::Const(ConstValue::U64((*n).into()))),
+            Type::Slice { mutable: false, .. } if !mutable => return Operand::Copy(place),
+            Type::Slice { elem, .. } => (elem, slice_len(bc, &place, span)),
+            _ => unreachable!("expected array or slice"),
         };
-        bc.value(
-            expected.clone(),
-            Rvalue::Subslice {
+        let view = bc.new_temp(Type::Slice { elem: elem.clone(), mutable }, span);
+        bc.emit(Statement::Assign {
+            place: Place::local(view),
+            rvalue: Rvalue::Subslice {
                 place,
                 start: Operand::Const(ConstValue::U64(0)),
                 end,
-                mutable: false,
+                mutable,
             },
             span,
-        )
+        });
+        self.read_place_op(&bc.func, Place::local(view))
     }
 
     pub(super) fn materialize_place(

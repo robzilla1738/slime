@@ -1,0 +1,8 @@
+// glibc dirent on 64-bit Linux
+const NAME_OFFSET: usize = 19usize
+const TYPE_OFFSET: usize = 18usize
+const CWD: i32 = -100
+const DIRECTORY: i32 = 65536
+const NOFOLLOW: i32 = 131072
+extern "c" fn __errno_location() -> usize
+fn error_address() -> usize { __errno_location() }

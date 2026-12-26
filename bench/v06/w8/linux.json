@@ -1,0 +1,49 @@
+{
+  "schema": "w8-scripted-1",
+  "human_result": null,
+  "submission_sha256": "10abf09fa305a6f64c98e910255bc4135ead86010b80629616226907d99d070f",
+  "archive_sha256": "8515340cb868cee2d482a8cda9ad92308eeb2fbcc8049fce33e0edf8e61be927",
+  "archive_bytes": 55080,
+  "public_pin_sha256": "daea50d412db57ee6e139c6a5c095f6dc24a017339166cde5942d5a390bc7362",
+  "origin": {
+    "mode": "development",
+    "revision": "6387d9afe988047c637a6884e9281985c9017f17",
+    "compiler_sha256": "3dd616885555efb469d9c9444f5eaef64099fa0eed8478c7643689cf81683d42"
+  },
+  "delivered": {
+    "lens_core.h": 16036,
+    "liblens_core.a": 43016,
+    "lib.mjs": 28314,
+    "lib.d.mts": 7225,
+    "lib.wasm": 28296,
+    "CONTRACT.md": 14446,
+    "LICENSE": 1075,
+    "slime_host.383ad35402b0d3e9787d035cb10090cb752e2b49f5c7cd61fa03c8be37680cc0.mjs": 40720
+  },
+  "passed": [
+    {
+      "client": "C11",
+      "source_sha256": "eb4323c75b538001bfedbb1551ad04429076da4f74597f530053b6547a7eae77",
+      "compiler": "Ubuntu clang version 23.1.8 (++20261215074230+8bd1f7f0e771-1~exp1~20261215074251.108)",
+      "sanitizers": [
+        "address",
+        "undefined"
+      ]
+    },
+    {
+      "client": "C++17",
+      "source_sha256": "599a6dbbda88a8f356c8a27a1e611324c12afadac83a4e4534a88edbf8da6730",
+      "compiler": "Ubuntu clang version 23.1.8 (++20261215074230+8bd1f7f0e771-1~exp1~20261215074251.108)",
+      "sanitizers": [
+        "address",
+        "undefined"
+      ]
+    },
+    {
+      "client": "TypeScript/WASM",
+      "source_sha256": "7a8f25343f700d662d7b7ae7fba706b9cf62aa3ed37beefec7953d9c92a0092d",
+      "compiler": "Version 5.9.3",
+      "node": "v24.22.1"
+    }
+  ]
+}

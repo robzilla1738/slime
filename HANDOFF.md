@@ -1,6 +1,27 @@
-# Slime `v0.5.0` Handoff
+# Slime `v0.0.6` preview handoff
 
-**Current `main`:** `v0.5.0` (`b531639` + docs sync · `24` workspace crates + standalone `crates/slime-wasm` · `22` embedded `std/` modules · `24` capability-sandboxed `packages/`).
+The CLI reports `slime 0.0.6`. The compiler numbering reset preserves existing language editions and application versions. Older releases can sort higher, so verify the installed binary with `slime --version`. See the [installation notes](README.md#install) for projects that pin the compiler in `slime.lock`.
+
+## Current preview
+
+- The editor checks unsaved buffers against their owning package. The [editor results](docs/v0.6-report.md#checking-the-active-editor-buffer) distinguish the active file from downstream workspace checks.
+- [Native library reuse](docs/v0.6-report.md#native-libraries-for-c-and-rust) and [publication recovery](docs/v0.6-report.md#binary-publication-recovery) have separate coverage. Review the [worker failure boundaries](docs/v0.6-report.md#failed-joins-inside-native-task-callees) before relying on cleanup across foreign calls.
+- The [ARM64 column filter](docs/v0.6-report.md#wider-alternating-copies-on-arm64) has focused correctness checks and a preliminary timing comparison on one Mac. The [roadmap](docs/v0.6-roadmap.md) tracks independent hardware, comparative performance and release qualification.
+
+Build and check the current source with the following commands.
+
+```sh
+cargo build --locked --release -p slime-cli
+target/release/slime --version
+cargo test --locked --workspace --no-fail-fast
+cargo test --locked --manifest-path crates/slime-wasm/Cargo.toml
+```
+
+The sections below preserve the historical v0.5.0 baseline. The [preview report](docs/v0.6-report.md) identifies which measurements belong to each build.
+
+## v0.5.0 baseline
+
+**Baseline commit** `v0.5.0` (`b531639` + docs sync · `24` workspace crates + standalone `crates/slime-wasm` · `22` embedded `std/` modules · `24` capability-sandboxed `packages/`).
 **Previous release reference:** [`v0.4.0`](https://github.com/robzilla1738/slime/releases/tag/v0.4.0) (`c5c4381`, full report [docs/v0.4-report.md](docs/v0.4-report.md), external gates [docs/v0.4-remaining.md](docs/v0.4-remaining.md)).
 
 - **[README.md](README.md)** — 60-second v0.5 front door, install, Checkout+`Sim` example, verbatim `slime prove` walkthrough, headline numbers, prior art.

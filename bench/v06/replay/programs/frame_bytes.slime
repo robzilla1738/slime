@@ -1,0 +1,7 @@
+// Frames have one length byte. Truncated frames must consume no bytes.
+pub fn frame_bytes(declared: u32) -> u32 {
+    let payload = [65u8, 66u8, 67u8]
+    let n = declared.to_usize()
+    let body = payload[0usize..n]
+    1u32 + body.len().to_u32()
+}

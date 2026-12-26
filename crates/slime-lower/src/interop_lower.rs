@@ -279,19 +279,19 @@ impl<'a> InteropLowerer<'a> {
             return AbiType::Struct(id);
         }
         let sdef = self.hir.structs[&def_id].clone();
-        // Structs marked `@world` or owning SoA `table<T>` columns cross the ABI boundary as
+        // Structs marked `@world` or owning tables or columns cross the ABI boundary as
         // opaque owned handles with an explicit destructor symbol (spec §05).
-        let has_table = sdef.attrs.is_world
+        let opaque_owner = sdef.attrs.is_world
             || sdef.fields.iter().any(|f| {
                 matches!(
                     &f.ty.kind,
                     HirTypeKind::Named {
-                        res: Resolution::Builtin(BuiltinSym::Table),
-                        ..
-                    }
+                        res: Resolution::Builtin(BuiltinSym::Table | BuiltinSym::Columns),
+                        args, ..
+                    } if args.len() == 1
                 )
             });
-        if has_table {
+        if opaque_owner {
             let name = sdef.name.clone();
             if let Some(pos) = self.module.handles.iter().position(|h| h.name == name) {
                 return AbiType::Handle(slime_interop::HandleId(pos));

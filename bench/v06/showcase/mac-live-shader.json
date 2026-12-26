@@ -1,0 +1,114 @@
+{
+  "compiler": "ec53469598b85469b0d31a94ea037c0773fc8a0c480073f95b6173b374b5260a",
+  "source": "b8512634b721f77daf2911b9ee75f8482ea0fb005c5a5a78613d40a05d1cf182",
+  "candidate": "7fc4ca3f140c044a14149409ae7af15268aeac3b1b5636446083bc83adb1822d",
+  "wasm": "c75e72b01586e84233a675fc9df082d3b203008d8d1c47585b4cf842f3da9f78",
+  "shader": "802521a1c918e1c0f306bbf491f1d736a524ff83a65cacf35a7489942d9ef257",
+  "session": {
+    "browser": "Chrome/159.0.8154.113",
+    "before": {
+      "backend": "WebGPU",
+      "crossOriginIsolated": true,
+      "wasmBytes": 66917,
+      "historyLen": 1,
+      "historyCursor": 1,
+      "activeVoices": 4,
+      "lastEnergy": 0.16902729868888855,
+      "frameCount": 20,
+      "audioMode": "worklet-spsc",
+      "shaderGeneration": 0,
+      "audioTime": 0.02666666666666667,
+      "audioBlocks": 10,
+      "audioFault": 0,
+      "droppedCommands": 0,
+      "pixel": [
+        14,
+        16,
+        19,
+        255
+      ]
+    },
+    "edited": {
+      "backend": "WebGPU",
+      "crossOriginIsolated": true,
+      "wasmBytes": 66917,
+      "historyLen": 1,
+      "historyCursor": 1,
+      "activeVoices": 4,
+      "lastEnergy": 0.18040886521339417,
+      "frameCount": 22,
+      "audioMode": "worklet-spsc",
+      "shaderGeneration": 1,
+      "audioTime": 0.058666666666666666,
+      "audioBlocks": 22,
+      "audioFault": 0,
+      "droppedCommands": 0,
+      "pixel": [
+        68,
+        16,
+        19,
+        255
+      ]
+    },
+    "retained": {
+      "backend": "WebGPU",
+      "crossOriginIsolated": true,
+      "wasmBytes": 66917,
+      "historyLen": 1,
+      "historyCursor": 1,
+      "activeVoices": 4,
+      "lastEnergy": 0.192869633436203,
+      "frameCount": 23,
+      "audioMode": "worklet-spsc",
+      "shaderGeneration": 1,
+      "audioTime": 0.07466666666666667,
+      "audioBlocks": 28,
+      "audioFault": 0,
+      "droppedCommands": 0,
+      "pixel": [
+        68,
+        16,
+        19,
+        255
+      ]
+    },
+    "reverted": {
+      "backend": "WebGPU",
+      "crossOriginIsolated": true,
+      "wasmBytes": 66917,
+      "historyLen": 1,
+      "historyCursor": 1,
+      "activeVoices": 4,
+      "lastEnergy": 0.20298752188682556,
+      "frameCount": 25,
+      "audioMode": "worklet-spsc",
+      "shaderGeneration": 2,
+      "audioTime": 0.112,
+      "audioBlocks": 42,
+      "audioFault": 0,
+      "droppedCommands": 0,
+      "pixel": [
+        14,
+        16,
+        19,
+        255
+      ]
+    },
+    "applied": {
+      "generation": 1,
+      "frame": 21,
+      "preparedMs": 3.094999998807907,
+      "submittedMs": 14.53999999165535
+    },
+    "rejected": {
+      "name": "GPUPipelineError",
+      "reason": "validation"
+    },
+    "restored": {
+      "generation": 2,
+      "frame": 24,
+      "preparedMs": 0.28999999165534973,
+      "submittedMs": 10.784999996423721
+    }
+  }
+}

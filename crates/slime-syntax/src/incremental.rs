@@ -5,7 +5,7 @@ mod relocate;
 use slime_diagnostics::Diagnostic;
 
 use crate::ast::{Item, ItemKind, Module, StructBody};
-use crate::parser::parse_from;
+use crate::parser::parse_from_with_edition;
 use relocate::Relocate;
 
 /// Return whether this item has an unambiguous lexical and grammatical
@@ -327,7 +327,7 @@ fn reparse_module_inner(
         return None;
     }
 
-    let parsed = parse_from(module.span.file, &source[..end], start);
+    let parsed = parse_from_with_edition(module.span.file, &source[..end], start, module.edition);
     let mut fragment = parsed.module;
     let diags = parsed.diagnostics.into_vec();
     if !diags.is_empty() && !allow_recovery {

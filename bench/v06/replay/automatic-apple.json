@@ -1,0 +1,99 @@
+{
+  "platform": "macOS arm64",
+  "cli": "1c34ca4d98af8171495e295245eab783dd1d0186040721e2a3ce150bcbfa036b",
+  "wasm": "ac3345fdb8d733fac4c2c6b97a0f6ba8c1170b8d3850596ac3af7738e9769140",
+  "proofs": [
+    {
+      "fixture": "automatic.slime",
+      "edit": "fixed",
+      "sims": 0,
+      "expect": "u32:0",
+      "result": {
+        "schema_version": 2,
+        "verdict": "fixed_for_case",
+        "detail": "main returned the expected U32(0)",
+        "sim_runs_passed": 0,
+        "original_sha256": "91db417e7660d9f0fe0c398e71c08fafb438c7a51d390edf63fe3e603c33530d",
+        "candidate_sha256": "dcf12e0559d192b6c6cd5594c000d2b66a50261b4804d54da80e4c810a399a3d"
+      }
+    },
+    {
+      "fixture": "automatic.slime",
+      "edit": "reordered",
+      "sims": 0,
+      "expect": "u32:0",
+      "result": {
+        "schema_version": 2,
+        "verdict": "inconclusive",
+        "detail": "collection release 1 changed from table #2 to table #3",
+        "sim_runs_passed": 0,
+        "original_sha256": "91db417e7660d9f0fe0c398e71c08fafb438c7a51d390edf63fe3e603c33530d",
+        "candidate_sha256": "859827b28e30efeaace42238bf077f7bc147c429b2c4261b6014d5a099f0e309"
+      }
+    },
+    {
+      "fixture": "automatic-tasks.slime",
+      "edit": "tasks-bad",
+      "sims": 0,
+      "expect": "u64:3",
+      "result": {
+        "schema_version": 2,
+        "verdict": "fixed_for_case",
+        "detail": "settle returned the expected U64(3)",
+        "sim_runs_passed": 0,
+        "original_sha256": "531cb4f3b52781fa7261d7310b1698e6a25a3b38a354aae6556ec40603011dd6",
+        "candidate_sha256": "63d60a904e66d6078e8cd6288f2f05935562e957eafb0c39354ccc93dad95ef0"
+      }
+    },
+    {
+      "fixture": "automatic-tasks.slime",
+      "edit": "tasks-bad",
+      "sims": 1,
+      "expect": "u64:3",
+      "result": {
+        "schema_version": 2,
+        "verdict": "inconclusive",
+        "detail": "task order 1: collection release 1 changed from table #2 to table #3 (0 of 1 alternative VM sibling orders passed)",
+        "sim_runs_passed": 0,
+        "original_sha256": "531cb4f3b52781fa7261d7310b1698e6a25a3b38a354aae6556ec40603011dd6",
+        "candidate_sha256": "63d60a904e66d6078e8cd6288f2f05935562e957eafb0c39354ccc93dad95ef0",
+        "sim_model": "vm_sibling_order",
+        "sim_requested": 1,
+        "sim_attempted": 1,
+        "sim_history_blake3": "240ac685260a56530ce446d3cd69e3fede3b49c380f587d285f75e7cc0e88bfc",
+        "sim_last_choices": [
+          [
+            2,
+            1
+          ]
+        ]
+      }
+    },
+    {
+      "fixture": "automatic-tasks.slime",
+      "edit": "tasks-good",
+      "sims": 1,
+      "expect": "u64:3",
+      "result": {
+        "schema_version": 2,
+        "verdict": "fixed_for_case",
+        "detail": "settle returned the expected U64(3) (1 of 1 alternative VM sibling orders passed)",
+        "sim_runs_passed": 1,
+        "original_sha256": "531cb4f3b52781fa7261d7310b1698e6a25a3b38a354aae6556ec40603011dd6",
+        "candidate_sha256": "154b1fd36406b34048dbc2416adc440ff51013b2681f3590c4a29400575540cb",
+        "sim_model": "vm_sibling_order",
+        "sim_requested": 1,
+        "sim_attempted": 1,
+        "sim_history_blake3": "240ac685260a56530ce446d3cd69e3fede3b49c380f587d285f75e7cc0e88bfc",
+        "sim_last_choices": [
+          [
+            2,
+            1
+          ]
+        ]
+      }
+    }
+  ],
+  "wasm_engine": "PASS slime_wasm.wasm (5067615 B raw / 1459930 B gz-9): engine checks and automatic release order passed.",
+  "existing_replay_suite": "55 verified repairs, 110 rejected patches, {'arithmetic': 10, 'data': 14, 'control': 3, 'ownership': 8, 'cleanup': 7, 'transaction': 10, 'scheduling': 3}"
+}

@@ -1,0 +1,21 @@
+{
+  "driver": "9148b5751f673d5c7cc36c84d1460d409ec82ef701820c6f0c76d6503aeaa1b9",
+  "compiler": "6ea6f3017dcb65764a24425d4f7a66e2e883d27862adf95a39ef58921451ddb2",
+  "flags": [
+    "--target",
+    "c",
+    "--release",
+    "--lib",
+    "--emit-llvm",
+    "--target-cpu",
+    "apple-m1"
+  ],
+  "source": "8f881876db33e391d490fb48338365bd9631e8f590af775afd066ab688d387c0",
+  "object": "e9ee139896e5da0678f29fb4f7ef271d61536629073b079dd9127e9a99aa2805",
+  "bytes": 17720,
+  "ir": "c3503fabc5bc06356ed665a23b1ee07c226331b3c9ca16fe0e22a563436effb8",
+  "functions": 126,
+  "results": 30870,
+  "digest": "62d8767fc1602916d8e6316a8b78a4cc10a5a56bf9b2a193d94ee06f4ab0467c",
+  "machine": "arm64"
+}

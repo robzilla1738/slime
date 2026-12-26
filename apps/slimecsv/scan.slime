@@ -1,0 +1,252 @@
+@copy
+struct Query {
+    key: usize,
+    value: usize,
+    predicate: usize,
+}
+
+@copy
+struct Span {
+    start: usize,
+    end: usize,
+}
+
+struct State {
+    query: Query,
+    width: usize,
+    key: usize,
+    value: usize,
+    count: i64,
+    total: i64,
+    table: Table,
+    writer: Writer,
+    status: i32,
+}
+
+// The argument is NUL-terminated. CSV fields have already lost their
+// surrounding quotes, but internal quotes are escaped as a pair.
+fn matches(data: [u8], arg: usize) -> bool {
+    let mut i = 0usize
+    let mut p = arg
+    while i < data.len() {
+        let b = data[i]
+        if b == 0u8 || b != slime_peek8(p) { return false }
+        if b == 34u8 { i += 1usize }
+        i += 1usize
+        p += 1usize
+    }
+    slime_peek8(p) == 0u8
+}
+
+fn bind(mut s: State, name: [u8], column: usize) {
+    if s.query.key != 0usize && matches(name, s.query.key) {
+        if s.key != 0usize { s.status = 3 }
+        s.key = column
+    }
+    if s.query.value != 0usize && matches(name, s.query.value) {
+        if s.value != 0usize { s.status = 3 }
+        s.value = column
+    }
+}
+
+fn accept(mut s: State, data: [u8], start: usize, end: usize, key: Span, value: Span, mut out: [u8]) {
+    if s.query.predicate != 0usize {
+        if matches(data[key.start..key.end], s.query.predicate) {
+            emit_row(mut s.writer, mut out, data[start..end])
+        }
+        return
+    }
+    let mut amount = 0i64
+    if s.value != 0usize {
+        match integer(data[value.start..value.end]) {
+            Some(n) => { amount = n },
+            None => { s.status = 5; return },
+        }
+    }
+    if s.key == 0usize {
+        let sum = s.total.wrapping_add(amount)
+        if overflows(s.total, amount, sum) { s.status = 6; return }
+        s.total = sum
+        return
+    }
+    let index = find_group(mut s.table, data[key.start..key.end])
+    let mut g = s.table.groups[index]
+    let sum = g.total.wrapping_add(amount)
+    if overflows(g.total, amount, sum) { s.status = 6; return }
+    g.total = sum
+    g.count += 1i64
+    s.table.groups[index] = g
+}
+
+fn mask64(data: [u8], base: usize, c: u8) -> u64 {
+    if base + 64usize <= data.len() {
+        return slime_eq_mask32(data, base, c).to_u64() |
+            (slime_eq_mask32(data, base + 32usize, c).to_u64() << 32u32)
+    }
+    let mut mask = 0u64
+    for i in base..data.len() {
+        if data[i] == c { mask |= 1u64 << (i - base).to_u32() }
+    }
+    mask
+}
+
+// Prefix parity marks bytes inside quotes. An escaped pair briefly
+// closes and reopens the field, with no delimiter in between.
+fn quote_mask(quotes: u64) -> u64 {
+    let mut bits = quotes
+    bits ^= bits << 1u32
+    bits ^= bits << 2u32
+    bits ^= bits << 4u32
+    bits ^= bits << 8u32
+    bits ^= bits << 16u32
+    bits ^ (bits << 32u32)
+}
+
+fn valid_quotes(data: [u8], base: usize, quotes: u64, inside: u64, ends: u64, cr: u64) -> bool {
+    let opening = quotes & inside
+    let closing = quotes & ~inside
+    if (opening & ~((ends | closing) << 1u32) & ~1u64) != 0u64 { return false }
+    if (opening & 1u64) != 0u64 && base > 0usize {
+        let b = data[base - 1usize]
+        if b != 44u8 && b != 10u8 && b != 34u8 { return false }
+    }
+    let high = 1u64 << 63u32
+    if (closing & ~((ends | cr | opening) >> 1u32) & ~high) != 0u64 { return false }
+    if (closing & high) != 0u64 && base + 64usize < data.len() {
+        let b = data[base + 64usize]
+        if b != 44u8 && b != 10u8 && b != 13u8 && b != 34u8 { return false }
+    }
+    true
+}
+
+// Keep only structural commas and line endings. Quotes may cross blocks.
+fn delimiters(data: [u8], base: usize, eof: bool, mut quoted: bool, mut lines: u64, mut bits: u64) -> bool {
+    let commas = mask64(data, base, 44u8)
+    lines = mask64(data, base, 10u8)
+    let quotes = mask64(data, base, 34u8)
+    let mut cr = mask64(data, base, 13u8)
+    // A virtual terminator lets the same code validate a final record
+    // with no newline. At a partial read it only permits a closing quote.
+    let mut boundary = 0u64
+    if base + 64usize > data.len() {
+        boundary = 1u64 << (data.len() - base).to_u32()
+    }
+    let mut inside = 0u64
+    if quotes != 0u64 || quoted {
+        inside = quote_mask(quotes)
+        if quoted { inside = ~inside }
+        if !valid_quotes(data, base, quotes, inside, commas | lines | boundary, cr) {
+            return false
+        }
+        quoted = (inside >> 63u32) != 0u64
+        lines &= ~inside
+        cr &= ~inside
+    }
+    if cr != 0u64 {
+        let mut paired = lines >> 1u32
+        if base + 64usize < data.len() {
+            if data[base + 64usize] == 10u8 { paired |= 1u64 << 63u32 }
+        } else if !eof {
+            paired |= 1u64 << (data.len() - base - 1usize).to_u32()
+        }
+        if (cr & ~paired) != 0u64 { return false }
+    }
+    if eof && boundary != 0u64 {
+        if quoted { return false }
+        if data[data.len() - 1usize] != 10u8 { lines |= boundary }
+    }
+    bits = (commas & ~inside) | lines
+    true
+}
+
+fn cell(data: [u8], start: usize, end: usize) -> Span {
+    let mut stop = end
+    if stop > start && data[stop - 1usize] == 13u8 { stop -= 1usize }
+    if stop > start && data[start] == 34u8 {
+        return Span { start: start + 1usize, end: stop - 1usize }
+    }
+    Span { start, end: stop }
+}
+
+// Select a one-based field from the delimiters of a row fragment.
+// The first field can start in an earlier block.
+fn project(data: [u8], base: usize, field: usize, ends: u64, index: usize) -> Span {
+    let mut bits = ends
+    let mut start = field
+    if index > 1usize {
+        for i in 2usize..index { bits &= bits - 1u64 }
+        start = base + bits.trailing_zeros().to_usize() + 1usize
+        bits &= bits - 1u64
+    }
+    cell(data, start, base + bits.trailing_zeros().to_usize())
+}
+
+// Consume all complete records. A partial row stays in the buffer until
+// its terminator arrives, including when a quoted field spans many lines.
+fn consume(data: [u8], eof: bool, mut s: State, mut out: [u8]) -> usize {
+    let mut row = 0usize
+    let mut field = 0usize
+    let mut complete = 0usize
+    let mut key = Span { start: 0usize, end: 0usize }
+    let mut value = key
+    let mut base = 0usize
+    let mut quoted = false
+    if s.width == 0usize { s.key = 0usize; s.value = 0usize }
+    while base < data.len() || (eof && base == data.len() && row < base) {
+        let mut lines = 0u64
+        let mut bits = 0u64
+        if !delimiters(data, base, eof, mut quoted, mut lines, mut bits) { s.status = 4; return row }
+        while bits != 0u64 {
+            // Split the block at its first record boundary. If it has none,
+            // take all the remaining commas and carry the partial row.
+            let line = lines & 0u64.wrapping_sub(lines)
+            let ends = bits & (line | line.wrapping_sub(1u64))
+            let width = complete + ends.count_ones().to_usize()
+            if s.width == 0usize {
+                let mut names = ends
+                while names != 0u64 {
+                    let end = base + names.trailing_zeros().to_usize()
+                    let name = cell(data, field, end)
+                    complete += 1usize
+                    bind(mut s, data[name.start..name.end], complete)
+                    names &= names - 1u64
+                    field = end + 1usize
+                }
+            } else {
+                if s.key > complete && s.key <= width {
+                    key = project(data, base, field, ends, s.key - complete)
+                }
+                if s.value > complete && s.value <= width {
+                    value = project(data, base, field, ends, s.value - complete)
+                }
+                field = base + 64usize - ends.leading_zeros().to_usize()
+            }
+            if line == 0u64 { complete = width; break }
+            bits &= ~ends
+            lines &= lines - 1u64
+            let mut end = field - 1usize
+            if s.query.predicate != 0usize && end > row && data[end - 1usize] == 13u8 { end -= 1usize }
+            if s.width == 0usize {
+                if (s.query.key != 0usize && s.key == 0usize) || (s.query.value != 0usize && s.value == 0usize) {
+                    s.status = 3
+                }
+                if s.status != 0 { return row }
+                s.width = width
+                if s.query.predicate != 0usize { emit_row(mut s.writer, mut out, data[row..end]) }
+            } else {
+                if width != s.width { s.status = 4; return row }
+                if s.key == 0usize && s.value == 0usize { s.count += 1i64 }
+                else {
+                    accept(mut s, data, row, end, key, value, mut out)
+                    if s.status != 0 { return row }
+                }
+            }
+            row = field
+            complete = 0usize
+        }
+        base += 64usize
+    }
+    if eof && quoted { s.status = 4 }
+    if row > data.len() { return data.len() }
+    row
+}

@@ -1,0 +1,8 @@
+// Darwin's 64-bit inode ABI (Apple silicon)
+const NAME_OFFSET: usize = 21usize
+const TYPE_OFFSET: usize = 20usize
+const CWD: i32 = -2
+const DIRECTORY: i32 = 1048576
+const NOFOLLOW: i32 = 256
+extern "c" fn __error() -> usize
+fn error_address() -> usize { __error() }

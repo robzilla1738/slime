@@ -43,6 +43,9 @@ impl Checker<'_> {
             Ty::TypeRef(ty) if matches!(ty.as_ref(), Ty::StrSpan64) && method == "new" => {
                 (vec![u64_ty.clone(), u64_ty], Ty::StrSpan64, false)
             }
+            Ty::Option(v) if method == "as_view" => {
+                (vec![], Ty::Option(Box::new(Ty::View(v.clone()))), false)
+            }
             Ty::Owned(v) => match method {
                 "view" => (vec![], Ty::View(v.clone()), false),
                 "raw" => (vec![], Ty::Slice(Box::new(u8_ty)), false),
@@ -196,6 +199,7 @@ impl Checker<'_> {
             Ty::String if method == "as_bytes" => {
                 (vec![], Ty::Slice(Box::new(Ty::Int(IntTy::U8))), false)
             }
+            Ty::String if method == "push_scalar" => (vec![u32_ty], Ty::Bool, true),
             Ty::String if method == "push_str" => (vec![Ty::Str], Ty::Unit, true),
             Ty::MapEntry(_, v) => match method {
                 "or_insert" => (vec![*v.clone()], Ty::MutView(v.clone()), false),
@@ -296,7 +300,7 @@ impl Checker<'_> {
             if let Some(owner) = root_ok {
                 self.mut_access_exprs.insert(base.id);
                 self.check_receiver_mut_exclusivity(base, args, span);
-                self.invalidate_borrowed_views(owner, span);
+                self.invalidate_place_views(owner, base, None, span);
             } else {
                 self.diagnostics.push(
                     Diagnostic::error(format!("{method} requires a mutable collection"))

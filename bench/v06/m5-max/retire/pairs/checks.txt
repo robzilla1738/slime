@@ -1,0 +1,51 @@
+AddressSanitizer on generated IR and C, UB sanitizer on C. Original and paired objects, instrumented IR, then stale row, overwritten survivor and rounded-up batch controls.
+35 generated functions annotated
+20196 W2 prefix cases passed
+2048 W2 mixed cases passed
+60 W2 queue edge cases passed
+1792 W2 paired row cases passed
+20196 W2 prefix cases passed
+2048 W2 mixed cases passed
+60 W2 queue edge cases passed
+1792 W2 paired row cases passed
+                 U ___asan_report_load4
+                 U ___asan_report_load8
+                 U ___asan_report_load_n
+                 U ___asan_report_store4
+                 U ___asan_report_store8
+                 U ___asan_report_store_n
+20196 W2 prefix cases passed
+2048 W2 mixed cases passed
+60 W2 queue edge cases passed
+1792 W2 paired row cases passed
+target/compact07/stale-check Assertion failed: (!memcmp(want, after, live * 5 * sizeof(float))), function check, file prefix.c, line 97.
+target/compact07/overwrite-check Assertion failed: (!memcmp(want, after, live * 5 * sizeof(float))), function check, file prefix.c, line 97.
+target/compact07/round-check Assertion failed: (out.length == live && out.free_count == free_count), function check, file prefix.c, line 93.
+Selected Cargo test results
+Running unittests src/lib.rs (target/debug/build/slime-llvm/5e7f62fe68d971b2/out/slime_llvm-5e7f62fe68d971b2)
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+Running tests/differential.rs (target/debug/build/slime-llvm/a183085dc2d63493/out/differential-a183085dc2d63493)
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.65s
+Running unittests src/lib.rs (target/debug/build/slime-lower/14981ebe8deb0762/out/slime_lower-14981ebe8deb0762)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/aggregate_drop.rs (target/debug/build/slime-lower/c99bfb02110a265a/out/aggregate_drop-c99bfb02110a265a)
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.84s
+Running tests/columns.rs (target/debug/build/slime-lower/b876dc3aab4932f1/out/columns-b876dc3aab4932f1)
+test result: ok. 8 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 5.28s
+Running tests/ticket04_differential_fuzz.rs (target/debug/build/slime-lower/9d92067bace65f09/out/ticket04_differential_fuzz-9d92067bace65f09)
+test mixed_compaction_crosses_block_boundaries ... ok
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.74s
+SHA-256
+d6bf26ed231c6ce3442f5d40da6f143fb6d64a83b2bdbdf4af7c8c0d37636caa  target/release/slime
+584010c5980e2cb11e159809461b206fcfe52e7002bf29bf1a5d554fa01b0f86  target/compact07/base/libw2_stable_filter.o
+1ec03923c5cec910e13683126392a82599c884f046143bfc2b5162aa1c70652e  target/compact07/final/libw2_stable_filter.o
+6491c2ea4a2a73b1a86915f851c04e9d99c982fd81783f39982cac219390f2db  target/compact07/final-harness
+06caed9b3c41e0241bae556fbe6c141b756c85a5648154eae69a05d59ac815cc  target/compact07/base-harness
+3192d697a4c84bda19772100aef14190cfb0b9c9c0b010cf6916916cae4e2543  target/compact07/run
+1d84cc0ea6159f544b45b89e8d9ecab54d8580afb84713dfdca56c1e8c84da42  bench/v06/retire/prefix.c
+99886946ea8fd6a9af9c6ae4eecf6635c2c0e85507af8a7af2f15191b0e88dea  crates/slime-llvm/src/emit.rs
+5d43cbf2edc4c77ca3c73734ef2f330b5bb49b05d7903fb52bb0ceee44dd10c8  crates/slime-llvm/src/tbaa.rs
+4bd4e3419d08672ccc3c6fec61cb9485e34840c924c5e38fd51066f6ef39c387  crates/slime-lower/tests/ticket04_differential_fuzz.rs
+5b3a99b4f5ec24f97644cdf1eb53a8206e700a63cd62c83fd7a64f9abc7360b2  crates/slime-llvm/src/table_retain.rs
+7ef5f7d5e6953c4db4b35da39d24bb9b75bef78fd1a4a8f8456a30bbb4cc8450  crates/slime-llvm/src/retain_compact.rs
+0bbeebf876f74f46a9011d6a7809abacdf64ebc9e2cd00627b22c128a6e1f37f  w2_stable_filter.wasm

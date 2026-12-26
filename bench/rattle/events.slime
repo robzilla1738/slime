@@ -1,0 +1,75 @@
+// Store concatenated SSE payloads and their exclusive end offsets.
+// Callers reserve up to input.len() bytes and one offset per event.
+@export
+@no_alloc
+pub fn events(input: [u8], mut output: [u8], mut ends: [u32]) -> u32 {
+    let mut start = 0usize
+    let mut after_cr = false
+    let mut pending = false
+    let mut count = 0usize
+    let mut written = 0usize
+
+    for i in 0usize..input.len() {
+        let b = input[i]
+        let skip_lf = after_cr && b == 10u8
+        after_cr = b == 13u8
+        if b != 13u8 && b != 10u8 { continue }
+        let line = start
+        start = i + 1usize
+        if skip_lf { continue }
+
+        if line == i {
+            if pending {
+                ends[count] = written.to_u32()
+                count = count + 1usize
+                pending = false
+            }
+            continue
+        }
+        if i - line < 4usize { continue }
+        if input[line] != 100u8 || input[line + 1usize] != 97u8 { continue }
+        if input[line + 2usize] != 116u8 || input[line + 3usize] != 97u8 { continue }
+        let colon = line + 4usize
+        if colon < i && input[colon] != 58u8 { continue }
+        if pending {
+            output[written] = 10u8
+            written = written + 1usize
+        }
+        pending = true
+        if colon == i { continue }
+        let value = if colon + 1usize < i && input[colon + 1usize] == 32u8 {
+            colon + 2usize
+        } else {
+            colon + 1usize
+        }
+        for j in value..i {
+            output[written] = input[j]
+            written = written + 1usize
+        }
+    }
+    count.to_u32()
+}
+
+test "SSE strips one optional space" {
+    let mut output = [0u8; 16]
+    let mut ends = [0u32; 3]
+    let input = "data: hi\n\ndata:  hi\n\ndata:ok\n\n"
+    assert events(input.as_bytes(), mut output, mut ends) == 3u32
+    assert ends[0] == 2u32 && ends[1] == 5u32 && ends[2] == 7u32
+    for i in 0usize..7usize { assert output[i] == "hi hiok".as_bytes()[i] }
+}
+
+test "SSE joins data lines across CRLF" {
+    let mut output = [0u8; 4]
+    let mut ends = [0u32; 2]
+    assert events("data:a\r\ndata:b\r\n\r\n".as_bytes(), mut output, mut ends) == 1u32
+    assert ends[0] == 3u32
+    assert output[0] == 97u8 && output[1] == 10u8 && output[2] == 98u8
+}
+
+test "SSE dispatches empty data but ignores comments and incomplete events" {
+    let mut output = [0u8; 4]
+    let mut ends = [0u32; 2]
+    assert events(":ping\r\rdata\r\rdata:x\r".as_bytes(), mut output, mut ends) == 1u32
+    assert ends[0] == 0u32
+}

@@ -254,6 +254,13 @@ pub fn compute_def_fingerprints(hir: &HirModule) -> FileFingerprints {
 
 fn compute_config_hash(hir: &HirModule) -> (Hasher, DefHash) {
     let mut ch = Hasher::new();
+    ch.write_str(hir.edition.as_str());
+    let mut editions: Vec<_> = hir.source_editions.iter().collect();
+    editions.sort_unstable_by_key(|(file, _)| file.0);
+    for (file, edition) in editions {
+        ch.write_u64(u64::from(file.0));
+        ch.write_str(edition.as_str());
+    }
     hash_attrs(&mut ch, &hir.attrs);
     for import in &hir.imports {
         ch.write_u64(import.path.len() as u64);
@@ -866,13 +873,21 @@ pub(crate) fn compute_def_fingerprints_reusing(
         );
     }
 
+    // Test selection groups equal display names. Fold every member into the
+    // group's fingerprint so the last test cannot mask a prior fixture edit.
     for t in &hir.tests {
-        effects.insert(format!("test:{}", t.name), effect_hash(&t.needs, false));
+        let key = format!("test:{}", t.name);
+        let effect = effect_hash(&t.needs, false);
+        effects.entry(key.clone())
+            .and_modify(|prev| *prev = combine_test_hashes(*prev, effect))
+            .or_insert(effect);
         let (sig_hash, body_hash) = hash_test(hir, t);
-        defs.insert(
-            format!("test:{}", t.name),
-            DefFingerprint { sig_hash, body_hash },
-        );
+        defs.entry(key)
+            .and_modify(|prev| {
+                prev.sig_hash = combine_test_hashes(prev.sig_hash, sig_hash);
+                prev.body_hash = combine_test_hashes(prev.body_hash, body_hash);
+            })
+            .or_insert(DefFingerprint { sig_hash, body_hash });
     }
 
     let mut def_acc_sum = 0u64;
@@ -1460,6 +1475,14 @@ fn hash_const(hir: &HirModule, c: &HirConst) -> (DefHash, DefHash) {
     (sh.finish(), bh.finish())
 }
 
+fn combine_test_hashes(previous: DefHash, next: DefHash) -> DefHash {
+    let mut h = Hasher::new();
+    h.write_str("test_group");
+    h.write_u64(previous.0);
+    h.write_u64(next.0);
+    h.finish()
+}
+
 fn hash_test(hir: &HirModule, t: &HirTest) -> (DefHash, DefHash) {
     let mut sh = Hasher::new();
     sh.write_str("test_sig");
@@ -1475,6 +1498,14 @@ fn hash_test(hir: &HirModule, t: &HirTest) -> (DefHash, DefHash) {
     }
     let mut bh = Hasher::new();
     bh.write_str("test_body");
+    if let Some(fixture) = &t.replay {
+        bh.write_str("replay");
+        bh.write_str(fixture);
+    }
+    if let Some(fixture) = &t.releases {
+        bh.write_str("releases");
+        bh.write_str(fixture);
+    }
     hash_block(&mut bh, hir, &t.body);
     (sh.finish(), bh.finish())
 }
@@ -2232,6 +2263,21 @@ mod tests {
     use super::compute_def_fingerprints;
     use slime_diagnostics::FileId;
     use slime_hir::{lower_module, ModuleId};
+
+    #[test]
+    fn same_name_test_hash_covers_each_provider_and_release_fixture() {
+        let source = r#"test "time" uses { Clock } replay "a" releases "v1:1:t1" { assert true }
+test "time" uses { Clock } replay "b" releases "v1:1:c1" { assert true }
+"#;
+        let fingerprint = |text: &str| {
+            let parsed = slime_syntax::parse(FileId(0), text);
+            let hir = lower_module(ModuleId(0), &parsed.module);
+            compute_def_fingerprints(&hir).combined_hash
+        };
+        for old in ["\"a\"", "\"b\"", "\"v1:1:t1\"", "\"v1:1:c1\""] {
+            assert_ne!(fingerprint(source), fingerprint(&source.replace(old, "\"updated\"")));
+        }
+    }
 
     #[test]
     fn body_resolution_hash_distinguishes_same_name_across_definition_kinds() {

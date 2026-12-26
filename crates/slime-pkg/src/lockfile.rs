@@ -224,7 +224,34 @@ impl Lockfile {
 
     /// Writes `slime.lock` deterministically to disk.
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        fs::write(path, self.to_toml())
+        // Keep the old lock readable until every byte of its replacement exists.
+        fn replace(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+            use std::io::{Error, ErrorKind, Write};
+            use std::time::{SystemTime, UNIX_EPOCH};
+            let permissions = match path.symlink_metadata() {
+                Ok(m) if m.is_file() && !m.permissions().readonly() => Some(m.permissions()),
+                Ok(_) => return Err(Error::other("expected writable regular lockfile")),
+                Err(e) if e.kind() == ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
+            let nonce = SystemTime::now().duration_since(UNIX_EPOCH)
+                .map_err(Error::other)?.as_nanos();
+            let tmp = path.with_file_name(format!(".slime-lock-{}-{nonce}", std::process::id()));
+            let mut file = fs::File::create_new(&tmp)?;
+            let result = (|| {
+                if let Some(mode) = permissions {
+                    file.set_permissions(mode)?;
+                }
+                file.write_all(contents)?;
+                drop(file);
+                fs::rename(&tmp, path)
+            })();
+            if result.is_err() {
+                let _ = fs::remove_file(tmp);
+            }
+            result
+        }
+        replace(path, self.to_toml().as_bytes())
             .map_err(|e| format!("failed to write lockfile {}: {e}", path.display()))
     }
 }

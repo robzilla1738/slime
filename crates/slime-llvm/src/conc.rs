@@ -114,7 +114,7 @@ define internal i64 @__slime_next_tid() nounwind #0 {
     );
 }
 
-pub(super) fn emit_conc_helpers(out: &mut String, m: &Module, options: &CodegenOptions) {
+pub(super) fn emit_conc_helpers(out: &mut String, m: &Module, options: &CodegenOptions, workers: &super::task_failure::Workers) {
     let target = options.target;
     let is_wasm = target == Target::Wasm32;
     for f in &m.functions {
@@ -122,7 +122,6 @@ pub(super) fn emit_conc_helpers(out: &mut String, m: &Module, options: &CodegenO
         match intr {
             MirIntrinsic::TaskSpawn { task_fn, on_cancel } => {
                 if !is_wasm {
-                    let tf_name = &m.functions[task_fn.index()].name;
                     let _ = writeln!(
                         out,
                         "define internal i32 @__slime_task_wrap_{}(ptr %frame, ptr %ctx_p) nounwind #0 {{",
@@ -137,7 +136,7 @@ pub(super) fn emit_conc_helpers(out: &mut String, m: &Module, options: &CodegenO
                         let _ = cf;
                     }
                     let _ = writeln!(out, "  %arg = ptrtoint ptr %ctx_p to i64");
-                    let _ = writeln!(out, "  %rc = call i32 @{tf_name}(i64 %arg)");
+                    workers.invoke(out, &m.functions[task_fn.index()], "%arg");
                     let _ = writeln!(out, "  %bad = icmp ne i32 %rc, 0");
                     let _ = writeln!(out, "  br i1 %bad, label %trapped, label %ok");
                     let _ = writeln!(out, "trapped:");
@@ -161,7 +160,6 @@ pub(super) fn emit_conc_helpers(out: &mut String, m: &Module, options: &CodegenO
             }
             MirIntrinsic::TaskScopeRun { tasks, on_cancel } if !is_wasm => {
                 for (i, &tf) in tasks.iter().enumerate() {
-                    let tf_name = &m.functions[tf.index()].name;
                     let _ = writeln!(
                         out,
                         "define internal i32 @__slime_srun_{}_{i}(ptr %frame, ptr %ctx_p) nounwind #0 {{",
@@ -170,7 +168,7 @@ pub(super) fn emit_conc_helpers(out: &mut String, m: &Module, options: &CodegenO
                     let _ = writeln!(out, "  %slot = getelementptr i8, ptr %ctx_p, i64 0");
                     let _ = writeln!(out, "  %uarg = load i64, ptr %slot, align 8");
                     let _ = writeln!(out, "  %trap_p = getelementptr i8, ptr %ctx_p, i64 8");
-                    let _ = writeln!(out, "  %rc = call i32 @{tf_name}(i64 %uarg)");
+                    workers.invoke(out, &m.functions[tf.index()], "%uarg");
                     let _ = writeln!(out, "  %bad = icmp ne i32 %rc, 0");
                     let _ = writeln!(out, "  br i1 %bad, label %trapped, label %ok");
                     let _ = writeln!(out, "trapped:");

@@ -1,0 +1,93 @@
+fn find_byte(text: [u8], start: usize, needle: u8) -> usize {
+    let mut i = start
+    while i + 32usize <= text.len() {
+        let hits = slime_eq_mask32(text, i, needle)
+        if hits != 0u32 { return i + hits.trailing_zeros().to_usize() }
+        i += 32usize
+    }
+    while i < text.len() && text[i] != needle { i += 1usize }
+    i
+}
+
+fn line_start(text: [u8], start: usize, end: usize) -> usize {
+    let mut i = end
+    while i >= start + 32usize {
+        let mask = slime_eq_mask32(text, i - 32usize, 10u8)
+        if mask != 0u32 { return i - mask.leading_zeros().to_usize() }
+        i -= 32usize
+    }
+    while i > start && text[i - 1usize] != 10u8 { i -= 1usize }
+    i
+}
+
+fn newlines(text: [u8], start: usize, end: usize) -> usize {
+    let mut i = start
+    let mut count = 0usize
+    while i + 32usize <= end {
+        count += slime_eq_mask32(text, i, 10u8).count_ones().to_usize()
+        i += 32usize
+    }
+    while i < end {
+        if text[i] == 10u8 { count += 1usize }
+        i += 1usize
+    }
+    count
+}
+
+fn equal_at(text: [u8], pos: usize, pattern: [u8]) -> bool {
+    for j in 0usize..pattern.len() {
+        if text[pos + j] != pattern[j] { return false }
+    }
+    true
+}
+
+// Intersect two independent byte comparisons for 32 possible starts.
+fn literal(text: [u8], start: usize, pattern: [u8], numbered: bool, mut lines: usize) -> usize {
+    if pattern.len() == 0usize { return start }
+    if pattern.len() == 1usize {
+        let hit = find_byte(text, start, pattern[0])
+        if numbered { lines += newlines(text, start, hit) }
+        return hit
+    }
+    let last = pattern.len() - 1usize
+    if last >= text.len() - start {
+        if numbered { lines += newlines(text, start, text.len()) }
+        return text.len()
+    }
+    let limit = text.len() - last
+    let mut skipped = 0usize
+    let mut i = start
+    while i + 32usize <= limit {
+        let mut hits = slime_eq_mask32(text, i, pattern[0]) &
+            slime_eq_mask32(text, i + last, pattern[last])
+        while hits != 0u32 {
+            let pos = i + hits.trailing_zeros().to_usize()
+            if equal_at(text, pos, pattern) {
+                if numbered { lines += skipped + newlines(text, i, pos) }
+                return pos
+            }
+            hits &= hits - 1u32
+        }
+        if numbered { skipped += slime_eq_mask32(text, i, 10u8).count_ones().to_usize() }
+        i += 32usize
+    }
+    lines += skipped
+    let tail = i
+    while i < limit {
+        if text[i] == pattern[0] && equal_at(text, i, pattern) {
+            if numbered { lines += newlines(text, tail, i) }
+            return i
+        }
+        i += 1usize
+    }
+    if numbered { lines += newlines(text, tail, text.len()) }
+    text.len()
+}
+
+fn is_regex(pattern: [u8]) -> bool {
+    let special = ".^$*+?()[]{}|\\".as_bytes()
+    for i in 0usize..pattern.len() {
+        if find_byte(special, 0usize, pattern[i]) != special.len() { return true }
+    }
+    false
+}

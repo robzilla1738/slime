@@ -2,10 +2,18 @@ use std::fmt::Write as _;
 
 #[path = "view.rs"]
 mod view;
+#[path = "native_memory.rs"]
+mod native_memory;
+#[path = "wrapping_fold.rs"]
+mod wrapping_fold;
 #[path = "abi.rs"]
 pub(crate) mod abi;
+#[path = "compute.rs"]
+pub mod compute;
 #[path = "conc.rs"]
 mod conc;
+#[path = "task_failure.rs"]
+mod task_failure;
 use crate::debug::DebugInfo;
 
 use crate::app_adapter::{emit_app_adapter, AppAdapterSpec};
@@ -131,6 +139,8 @@ pub struct EmissionCost {
 
 #[derive(Clone, Debug)]
 pub struct EmittedModule {
+    /// The target attributes used in this module, including the active Clang defaults.
+    pub resolved_cpu: crate::target::ResolvedCpu,
     pub specializations: std::collections::BTreeMap<String, EmissionCost>,
     pub llvm_ir: String,
     pub target: Target,
@@ -140,14 +150,18 @@ pub struct EmittedModule {
     pub trap_table: TrapTable,
 }
 
-/// Emits self-contained, well-typed LLVM 18 IR (opaque pointers `ptr`) for `module`.
-/// Runs whole-program reachability tree-shaking first when `options.tree_shake` is set.
 fn is_aarch64_native(options: &CodegenOptions) -> bool {
     options.target == Target::Native
         && (options.native_triple.starts_with("arm64")
             || options.native_triple.starts_with("aarch64"))
 }
 
+fn is_x86_64_native(options: &CodegenOptions) -> bool {
+    options.target == Target::Native && options.native_triple.starts_with("x86_64-")
+}
+
+/// Emits self-contained, well-typed LLVM 18 IR (opaque pointers `ptr`) for `module`.
+/// Runs whole-program reachability tree-shaking first when `options.tree_shake` is set.
 pub fn emit_module(module: &Module, options: &CodegenOptions) -> Result<EmittedModule, CodegenError> {
     emit_module_with_sources(module, options, None)
 }
@@ -158,11 +172,28 @@ pub fn emit_module_with_sources(
     options: &CodegenOptions,
     sources: Option<&slime_diagnostics::SourceMap>,
 ) -> Result<EmittedModule, CodegenError> {
+    emit_module_with_compute(module, options, sources, &[])
+}
+
+/// Include opt-in pointwise loops as roots and emit against the remapped MIR types.
+pub fn emit_module_with_compute(
+    module: &Module,
+    options: &CodegenOptions,
+    sources: Option<&slime_diagnostics::SourceMap>,
+    batches: &[compute::Batch],
+) -> Result<EmittedModule, CodegenError> {
     let mut explicit_roots: Vec<_> = options
         .wasm_exports
         .iter()
         .filter_map(|name| module.func_by_name(name).map(|f| f.id))
         .collect();
+    for batch in batches {
+        let f = module.func_by_name(&batch.function)
+            .ok_or_else(|| CodegenError::new(format!("missing compute function {}", batch.function)))?;
+        if !explicit_roots.contains(&f.id) {
+            explicit_roots.push(f.id);
+        }
+    }
     for (mir_name, _) in &options.export_aliases {
         if let Some(f) = module.func_by_name(mir_name) {
             if !explicit_roots.contains(&f.id) {
@@ -209,6 +240,10 @@ pub fn emit_module_with_sources(
 
     let uses_tables = module_uses_tables(m);
     let uses_columns = module_uses_columns(m);
+    let column_loops = uses_columns
+        && options.opt_level == OptLevel::O3
+        && is_aarch64_native(options)
+        && !options.native_triple.starts_with("aarch64_be");
     let uses_alloc = uses_tables
         || uses_columns
         || module_uses_alloc(m)
@@ -297,6 +332,9 @@ pub fn emit_module_with_sources(
 
     // T13b extern "c" declarations (zero bytes when module has no extern_fns).
     for ext in &m.extern_fns {
+        if native_memory::emit(&mut out, m, ext, options.target)? {
+            continue;
+        }
         let ext_ret = llvm_type(m, &ext.ret);
         let ext_ret = if ext_ret == "{}" { "void" } else { &ext_ret };
         let ext_params: Vec<String> = ext
@@ -452,9 +490,16 @@ pub fn emit_module_with_sources(
     let _ = writeln!(out, "declare i64 @llvm.ssub.sat.i64(i64, i64)");
     let _ = writeln!(out, "declare i32 @llvm.usub.sat.i32(i32, i32)");
     let _ = writeln!(out, "declare i64 @llvm.usub.sat.i64(i64, i64)");
+    if uses_tables && table_retain::arm64_table_optimizations(options) {
+        out.push_str(include_str!("retire_slots.ir"));
+        out.push_str(include_str!("retain_pattern.ir"));
+    }
     if is_aarch64_native(options) {
         let _ = writeln!(out, "declare i32 @llvm.fptosi.sat.i32.f32(float)");
         let _ = writeln!(out, "declare i64 @llvm.fptosi.sat.i64.f64(double)");
+    } else if is_x86_64_native(options) {
+        let _ = writeln!(out, "declare i32 @llvm.x86.sse.cvttss2si(<4 x float>)");
+        let _ = writeln!(out, "declare i64 @llvm.x86.sse2.cvttsd2si64(<2 x double>)");
     }
     for op in ["sqrt", "fabs", "floor", "ceil"] {
         let _ = writeln!(out, "declare float @llvm.{op}.f32(float)");
@@ -474,6 +519,9 @@ pub fn emit_module_with_sources(
         out,
         "declare void @llvm.memset.p0.p0.i64(ptr writeonly, i8, i64, i1 immarg)"
     );
+    if column_loops {
+        let _ = writeln!(out, "declare <16 x i8> @llvm.aarch64.neon.addp.v16i8(<16 x i8>, <16 x i8>)");
+    }
     let _ = writeln!(out);
 
     // Emit allocator ONLY if actually used (pure compute kernels stay tiny with zero allocator!).
@@ -500,7 +548,7 @@ pub fn emit_module_with_sources(
 
     // Emit SoA table runtime helpers ONLY if used.
     let mut table_conv_types = Vec::new();
-    let mut no_flat_tables = std::collections::HashSet::new();
+    let mut layouts = SoaLayouts::default();
     for f in &m.functions {
         for b in &f.blocks {
             for s in &b.stmts {
@@ -511,7 +559,8 @@ pub fn emit_module_with_sources(
                     } => {
                         if let Ok((Type::Table(etid), _)) = slime_mir::place_type(m, f, table) {
                             table_conv_types.push(etid.0);
-                            no_flat_tables.insert(etid.0);
+                            layouts.packed_columns.insert(etid.0);
+                            layouts.packed_tables.insert(etid.0);
                         }
                     }
                     Statement::Assign {
@@ -520,14 +569,21 @@ pub fn emit_module_with_sources(
                     } => {
                         if let Ok((Type::Columns(etid), _)) = slime_mir::place_type(m, f, columns) {
                             table_conv_types.push(etid.0);
-                            no_flat_tables.insert(etid.0);
+                            layouts.packed_columns.insert(etid.0);
+                            layouts.packed_tables.insert(etid.0);
+                        }
+                    }
+                    Statement::Assign { rvalue: Rvalue::ColumnsProject { columns, .. }, .. }
+                    | Statement::ColumnsRetainMut { columns, .. } => {
+                        if let Ok((Type::Columns(etid), _)) = slime_mir::place_type(m, f, columns) {
+                            layouts.packed_columns.insert(etid.0);
                         }
                     }
                     Statement::TableRetainMut { table, .. }
                     | Statement::TablePairMut { table, .. }
                     | Statement::TableForEachPairMut { table, .. } => {
                         if let Ok((Type::Table(etid), _)) = slime_mir::place_type(m, f, table) {
-                            no_flat_tables.insert(etid.0);
+                            layouts.packed_tables.insert(etid.0);
                         }
                     }
                     _ => {}
@@ -544,10 +600,12 @@ pub fn emit_module_with_sources(
         .table_types
         .iter()
         .enumerate()
-        .map(|(i, tt)| table_storage_cols(m, i as u32, &tt.elem_ty, options.target, &no_flat_tables).len())
+        .map(|(i, tt)| table_storage_cols(m, i as u32, &tt.elem_ty, options.target, &layouts).len().max(layouts.columns(m, i as u32, options.target).len()))
         .max()
         .unwrap_or(0);
-    let tbaa = crate::tbaa::Tbaa::new(max_cols, uses_tables || uses_columns, debug.as_mut());
+    let tbaa = crate::tbaa::Tbaa::new(
+        max_cols, uses_tables || uses_columns, column_loops, debug.as_mut(),
+    );
 
     let mut drop_tbl_ids = Vec::new();
     let mut drop_col_ids = Vec::new();
@@ -564,7 +622,7 @@ pub fn emit_module_with_sources(
         used_elem_types.sort();
         used_elem_types.dedup();
         for etid in &used_elem_types {
-            emit_table_helpers_for_type(&mut out, m, *etid, options.target, &tbaa, &no_flat_tables, options.trap_mode)?;
+            emit_table_helpers_for_type(&mut out, m, *etid, options.target, &tbaa, &layouts, options.trap_mode)?;
         }
         drop_tbl_ids = used_elem_types;
     }
@@ -583,12 +641,12 @@ pub fn emit_module_with_sources(
         used_col_types.dedup();
         for etid in &used_col_types {
             let emit_conv = table_conv_types.binary_search(etid).is_ok();
-            columns::emit_helpers_for_type(&mut out, m, *etid, options.target, &tbaa, emit_conv, options.trap_mode)?;
+            columns::emit_helpers_for_type(&mut out, m, *etid, options.target, &tbaa, emit_conv, options.trap_mode, &layouts.columns(m, *etid, options.target))?;
         }
         drop_col_ids = used_col_types;
     }
 
-    emit_drop_helpers(&mut out, m, options.target, &drop_tbl_ids, &drop_col_ids, &no_flat_tables)?;
+    emit_drop_helpers(&mut out, m, options.target, &drop_tbl_ids, &drop_col_ids, &layouts)?;
 
     // Collect `columns.retain_mut` callbacks so LLVM always inlines them into the
     // `noalias` bitmask compactor loop and auto-vectorizes the eval pass.
@@ -662,7 +720,8 @@ pub fn emit_module_with_sources(
     let mut slice_checks = std::collections::BTreeSet::new();
     let mut pending_retain_fns = Vec::new();
     conc::emit_task_decls(&mut out, m, options.target);
-    conc::emit_conc_helpers(&mut out, m, options);
+    let workers = task_failure::Workers::emit(&mut out, m, options, &addr_taken_fns);
+    conc::emit_conc_helpers(&mut out, m, options, &workers);
     for (fi, func) in m.functions.iter().enumerate() {
         if func.is_pub || func.name == "main" || m.entry_points.contains(&func.id) {
             exported.push(func.name.clone());
@@ -670,22 +729,26 @@ pub fn emit_module_with_sources(
         let start = module.specializations.contains_key(&func.name).then(std::time::Instant::now);
         let offset = out.len();
         let force_inline = retain_callbacks.contains(&func.id);
-        emit_function(
-            &mut out,
-            m,
-            func,
-            options,
-            &tbaa,
-            &mut slice_checks,
-            &mut pending_retain_fns,
-            &sroa_enum_rets,
-            &no_flat_tables,
-            force_inline,
-            debug.as_mut(),
-            func_table_ids[fi],
-            &mut trap_table,
-            sources,
-        )?;
+        let specialized = workers.contains(func.id).then_some(&workers);
+        for worker in std::iter::once(None).chain(specialized.map(Some)) {
+            emit_function(
+                &mut out,
+                m,
+                func,
+                options,
+                &tbaa,
+                &mut slice_checks,
+                &mut pending_retain_fns,
+                &sroa_enum_rets,
+                &layouts,
+                force_inline,
+                if worker.is_none() { debug.as_mut() } else { None },
+                func_table_ids[fi],
+                &mut trap_table,
+                sources,
+                worker,
+            )?;
+        }
         if let Some(start) = start {
             specializations.insert(func.name.clone(), EmissionCost {
                 elapsed: start.elapsed(),
@@ -745,6 +808,14 @@ pub fn emit_module_with_sources(
         }
     }
 
+    for batch in batches {
+        let func = m.func_by_name(&batch.function)
+            .ok_or_else(|| CodegenError::new(format!("compute function {} unavailable in this profile", batch.function)))?;
+        compute::append_batch(&mut out, m, options, func, &batch.symbol, &batch.buffers)
+            .map_err(CodegenError::new)?;
+        exported.push(batch.symbol.clone());
+    }
+
     if let Some(ref adapter) = options.app_adapter {
         let syms = emit_app_adapter(&mut out, m, adapter, options)?;
         for sym in syms {
@@ -792,6 +863,7 @@ pub fn emit_module_with_sources(
         );
     }
     Ok(EmittedModule {
+        resolved_cpu,
         specializations,
         llvm_ir: out,
         target: options.target,
@@ -1662,12 +1734,12 @@ fn emit_drop_helpers(
     target: Target,
     tbl_ids: &[u32],
     col_ids: &[u32],
-    no_flat_tables: &std::collections::HashSet<u32>,
+    layouts: &SoaLayouts,
 ) -> Result<(), CodegenError> {
     struct DropEmitter<'a> {
         m: &'a Module,
         target: Target,
-        no_flat_tables: &'a std::collections::HashSet<u32>,
+        layouts: &'a SoaLayouts,
         out: String,
         tmp: usize,
         lbl: usize,
@@ -1700,7 +1772,7 @@ fn emit_drop_helpers(
                         let _ = writeln!(self.out, "  call void @__slime_drop_tbl_{}(ptr {ptr})", id.0);
                         return;
                     }
-                    let cols = table_storage_cols(self.m, id.0, &def.elem_ty, self.target, self.no_flat_tables).len();
+                    let cols = table_storage_cols(self.m, id.0, &def.elem_ty, self.target, self.layouts).len();
                     let _ = writeln!(self.out, "  call void @__slime_tbl_drop(ptr {ptr}, i32 {cols})");
                     return;
                 }
@@ -1711,7 +1783,7 @@ fn emit_drop_helpers(
                         let _ = writeln!(self.out, "  call void @__slime_drop_col_{}(ptr {ptr})", id.0);
                         return;
                     }
-                    let cols = self.m.soa_columns_for(elem_ty).len();
+                    let cols = self.layouts.columns(self.m, id.0, self.target).len();
                     let _ = writeln!(self.out, "  call void @__slime_col_drop(ptr {ptr}, i32 {cols})");
                     return;
                 }
@@ -1819,7 +1891,7 @@ fn emit_drop_helpers(
         let mut de = DropEmitter {
             m,
             target,
-            no_flat_tables,
+            layouts,
             out: String::new(),
             tmp: 0,
             lbl: 0,
@@ -1832,9 +1904,9 @@ fn emit_drop_helpers(
 
         let hdr_ty = if is_col { "%slime.Columns" } else { "%slime.Table" };
         let cols = if is_col {
-            m.soa_columns_for(&elem_ty).len()
+            layouts.columns(m, id, target).len()
         } else {
-            table_storage_cols(m, id, &elem_ty, target, no_flat_tables).len()
+            table_storage_cols(m, id, &elem_ty, target, layouts).len()
         };
         let _ = writeln!(de.out, "define internal void @__slime_drop_{prefix}_{id}(ptr %t) nounwind #0 {{");
         let _ = writeln!(de.out, "entry:");
@@ -1892,6 +1964,24 @@ fn vec_scalar_len(ty: &Type) -> Option<usize> {
     }
 }
 
+/// Choose one physical layout per element type across every function,
+/// including allocation, access, growth, conversions and destruction.
+#[derive(Default)]
+struct SoaLayouts {
+    packed_tables: std::collections::HashSet<u32>,
+    packed_columns: std::collections::HashSet<u32>,
+}
+
+impl SoaLayouts {
+    fn columns(&self, m: &Module, id: u32, target: Target) -> Vec<TableCol> {
+        let elem = &m.table_types[id as usize].elem_ty;
+        let split = target == Target::Native && !self.packed_columns.contains(&id)
+            && matches!(elem, Type::Struct(s) if m.structs[s.index()].is_copy)
+            && !m.type_needs_drop(elem);
+        physical_columns(m, elem, target, split)
+    }
+}
+
 /// Expands `vec2`/`vec3`/`vec4` fields into separate unit-stride `f32` columns
 /// for private `table<T>` storage that is never converted to `columns<T>` or
 /// passed to `TableRetainMut`/`TablePairMut`/`TableForEachPairMut`.
@@ -1900,13 +1990,17 @@ fn table_storage_cols(
     etid: u32,
     elem_ty: &Type,
     target: Target,
-    no_flat_tables: &std::collections::HashSet<u32>,
+    layouts: &SoaLayouts,
 ) -> Vec<TableCol> {
     let flatten = m
         .table_types
         .get(etid as usize)
         .is_some_and(|tt| tt.buffer.is_none())
-        && !no_flat_tables.contains(&etid);
+        && !layouts.packed_tables.contains(&etid);
+    physical_columns(m, elem_ty, target, flatten)
+}
+
+fn physical_columns(m: &Module, elem_ty: &Type, target: Target, flatten: bool) -> Vec<TableCol> {
     let specs = m.soa_columns_for(elem_ty);
     let mut cols = Vec::with_capacity(specs.len());
     for (fi, (_, ty)) in specs.into_iter().enumerate() {
@@ -1943,7 +2037,7 @@ fn emit_table_helpers_for_type(
     etid: u32,
     target: Target,
     tbaa: &crate::tbaa::Tbaa,
-    no_flat_tables: &std::collections::HashSet<u32>,
+    layouts: &SoaLayouts,
     trap_mode: TrapMode,
 ) -> Result<(), CodegenError> {
     let tt = &m.table_types[etid as usize];
@@ -1953,7 +2047,7 @@ fn emit_table_helpers_for_type(
     }
     let hdr_tbaa = tbaa.hdr_suffix();
     let cols_tbaa = tbaa.cols_suffix();
-    let col_specs = table_storage_cols(m, etid, &tt.elem_ty, target, no_flat_tables);
+    let col_specs = table_storage_cols(m, etid, &tt.elem_ty, target, layouts);
     let col_count = col_specs.len();
     let row_ty = llvm_type(m, &tt.elem_ty);
     let is_struct = matches!(tt.elem_ty, Type::Struct(_));
@@ -3150,6 +3244,7 @@ fn resolve_site_loc(
 }
 
 struct FnEmitter<'a> {
+    worker: Option<&'a task_failure::Cleanup>,
     m: &'a Module,
     f: &'a Function,
     opts: &'a CodegenOptions,
@@ -3157,7 +3252,7 @@ struct FnEmitter<'a> {
     slice_checks: &'a mut std::collections::BTreeSet<(u32, u32)>,
     pending_retain_fns: &'a mut Vec<String>,
     sroa_enum_rets: &'a std::collections::HashMap<slime_mir::FuncId, (slime_mir::EnumId, u32)>,
-    no_flat_tables: &'a std::collections::HashSet<u32>,
+    layouts: &'a SoaLayouts,
     trap_table: &'a mut TrapTable,
     sources: Option<&'a slime_diagnostics::SourceMap>,
     cur_span: Span,
@@ -3213,11 +3308,12 @@ impl<'a> FnEmitter<'a> {
         slice_checks: &'a mut std::collections::BTreeSet<(u32, u32)>,
         pending_retain_fns: &'a mut Vec<String>,
         sroa_enum_rets: &'a std::collections::HashMap<slime_mir::FuncId, (slime_mir::EnumId, u32)>,
-        no_flat_tables: &'a std::collections::HashSet<u32>,
+        layouts: &'a SoaLayouts,
         trap_table: &'a mut TrapTable,
         sources: Option<&'a slime_diagnostics::SourceMap>,
     ) -> Self {
         Self {
+            worker: None,
             m,
             f,
             opts,
@@ -3225,7 +3321,7 @@ impl<'a> FnEmitter<'a> {
             slice_checks,
             pending_retain_fns,
             sroa_enum_rets,
-            no_flat_tables,
+            layouts,
             trap_table,
             sources,
             cur_span: f.span,
@@ -3450,8 +3546,8 @@ impl<'a> FnEmitter<'a> {
         }
     }
 
-    fn emit_type_size_i64(&mut self, ty: &Type) -> String {
-        let lty = llvm_type(self.m, ty);
+    fn emit_type_size_i64(&mut self, ty: &Type, width: Option<u32>) -> String {
+        let lty = storage_type(self.m, ty, width);
         let sz_p = self.next_tmp();
         let sz = self.next_tmp();
         let _ = writeln!(self.out, "  {sz_p} = getelementptr {lty}, ptr null, i32 1");
@@ -3459,8 +3555,8 @@ impl<'a> FnEmitter<'a> {
         sz
     }
 
-    fn emit_copy_type(&mut self, dst: &str, src: &str, ty: &Type, overlapping: bool) {
-        let sz = self.emit_type_size_i64(ty);
+    fn emit_copy_type(&mut self, dst: &str, src: &str, ty: &Type, width: Option<u32>, overlapping: bool) {
+        let sz = self.emit_type_size_i64(ty, width);
         let intrinsic = if overlapping { "memmove" } else { "memcpy" };
         let _ = writeln!(
             self.out,
@@ -3468,8 +3564,8 @@ impl<'a> FnEmitter<'a> {
         );
     }
 
-    fn emit_zero_type(&mut self, ptr: &str, ty: &Type) {
-        let sz = self.emit_type_size_i64(ty);
+    fn emit_zero_type(&mut self, ptr: &str, ty: &Type, width: Option<u32>) {
+        let sz = self.emit_type_size_i64(ty, width);
         let _ = writeln!(
             self.out,
             "  call void @llvm.memset.p0.p0.i64(ptr {ptr}, i8 0, i64 {sz}, i1 false)"
@@ -4533,7 +4629,7 @@ impl<'a> FnEmitter<'a> {
                     let _ = writeln!(self.out, "  call void @__slime_drop_tbl_{}(ptr {ptr})", id.0);
                     return;
                 }
-                let columns = table_storage_cols(self.m, id.0, &def.elem_ty, self.opts.target, self.no_flat_tables).len();
+                let columns = table_storage_cols(self.m, id.0, &def.elem_ty, self.opts.target, self.layouts).len();
                 let _ = writeln!(self.out, "  call void @__slime_tbl_drop(ptr {ptr}, i32 {columns})");
                 return;
             }
@@ -4543,7 +4639,7 @@ impl<'a> FnEmitter<'a> {
                     let _ = writeln!(self.out, "  call void @__slime_drop_col_{}(ptr {ptr})", id.0);
                     return;
                 }
-                let columns = self.m.soa_columns_for(elem_ty).len();
+                let columns = self.layouts.columns(self.m, id.0, self.opts.target).len();
                 let _ = writeln!(self.out, "  call void @__slime_col_drop(ptr {ptr}, i32 {columns})");
                 return;
             }
@@ -4638,10 +4734,24 @@ impl<'a> FnEmitter<'a> {
                 // evaluate `rvalue` BEFORE resolving `place` so traps on the RHS precede LHS traps.
                 let (lhs_ty, _) = place_type(self.m, self.f, place)
                     .map_err(CodegenError::new)?;
+                // Initialize large zeroed buffers directly in their storage
+                // width. Building one SSA insert per byte is quadratic in LLVM.
+                if let Rvalue::Aggregate { kind: AggregateKind::Array(_), operands } = rvalue {
+                    if self.opts.target == Target::Native
+                        && is_large_copy_type(self.m, &lhs_ty, self.opts.target)
+                        && operands.iter().all(|op| matches!(op, Operand::Const(
+                            ConstValue::U32(0) | ConstValue::I32(0) | ConstValue::U64(0) | ConstValue::I64(0)
+                        )))
+                    {
+                        let (ptr, ty) = self.place_address(place, view::Access::Write)?;
+                        self.emit_zero_type(&ptr, &ty, self.place_width(place));
+                        self.finish_writes(false);
+                        return Ok(());
+                    }
+                }
                 if let Rvalue::Use(op @ (Operand::Copy(src) | Operand::Move(src))) = rvalue {
                     if is_large_copy_type(self.m, &lhs_ty, self.opts.target)
-                        && self.place_width(src).is_none()
-                        && self.place_width(place).is_none()
+                        && self.place_width(src) == self.place_width(place)
                         && place_type(self.m, self.f, src).ok().is_some_and(|(st, _)| st == lhs_ty)
                     {
                         let (src_ptr, actual_ty) = self.emit_place_ptr(src)?;
@@ -4649,7 +4759,7 @@ impl<'a> FnEmitter<'a> {
                         let disjoint = place.is_plain_local()
                             && src.is_plain_local()
                             && place.local != src.local;
-                        self.emit_copy_type(&lhs_ptr, &src_ptr, &actual_ty, !disjoint);
+                        self.emit_copy_type(&lhs_ptr, &src_ptr, &actual_ty, self.place_width(place), !disjoint);
                         if matches!(op, Operand::Move(_))
                             && self.m.type_needs_drop(&actual_ty)
                             && place != src
@@ -4660,7 +4770,7 @@ impl<'a> FnEmitter<'a> {
                             let _ = writeln!(self.out, "  {ne} = icmp ne ptr {lhs_ptr}, {src_ptr}");
                             let _ = writeln!(self.out, "  br i1 {ne}, label %{do_zero}, label %{done}");
                             let _ = writeln!(self.out, "{do_zero}:");
-                            self.emit_zero_type(&src_ptr, &actual_ty);
+                            self.emit_zero_type(&src_ptr, &actual_ty, self.place_width(src));
                             let _ = writeln!(self.out, "  br label %{done}");
                             let _ = writeln!(self.out, "{done}:");
                         }
@@ -5394,7 +5504,18 @@ impl<'a> FnEmitter<'a> {
                 let ok = self.next_lbl("assert_ok");
                 let _ = writeln!(self.out, "  br i1 {}, label %{}, label %{}", c, ok, bad);
                 let _ = writeln!(self.out, "{}:", bad);
-                if self.opts.trap_mode == TrapMode::TrapSite && *code == TrapCode::InvalidRefinement {
+                if self.opts.trap_mode == TrapMode::TrapSite && *code == TrapCode::Panic {
+                    let status = self.cur_block
+                        .and_then(|bb| self.f.blocks.get(bb as usize))
+                        .and_then(|blk| slime_mir::trap::task_status_for_assert(self.m, self.f, blk, self.cur_stmt));
+                    if let Some(op) = status {
+                        let (value, _) = self.eval_operand(&op)?;
+                        let child = self.as_i64_operand(&value, "i32", false);
+                        self.emit_trap_ops(*code, TrapOperandKind::TaskFailure, &child, "0", "", "");
+                    } else {
+                        self.emit_trap(*code);
+                    }
+                } else if self.opts.trap_mode == TrapMode::TrapSite && *code == TrapCode::InvalidRefinement {
                     let refined = self
                         .cur_block
                         .and_then(|bb| self.f.blocks.iter().find(|b| b.id.0 == bb))
@@ -5747,7 +5868,8 @@ impl<'a> FnEmitter<'a> {
                 let next = self.literals.len();
                 let id = self.literals.entry(bytes.clone()).or_insert(next);
                 let word = if self.opts.target == Target::Wasm32 { "i32" } else { "i64" };
-                Ok(format!("{{ ptr @.slime.str.{}.{id}, {word} {} }}", self.f.id.0, bytes.len()))
+                let suffix = if self.worker.is_some() { ".worker" } else { "" };
+                Ok(format!("{{ ptr @.slime.str.{}.{id}{suffix}, {word} {} }}", self.f.id.0, bytes.len()))
             }
             Rvalue::Subslice { place, start, end, .. } => {
                 let mut projection = None;
@@ -7332,18 +7454,35 @@ impl<'a> FnEmitter<'a> {
                 } else {
                     ("double", "i64", fmt_f64(-9223372036854775808.0), fmt_f64(9223372036854775808.0))
                 };
-                let ge_lo = self.next_tmp();
-                let lt_hi = self.next_tmp();
                 let valid = self.next_tmp();
                 let bl = self.next_lbl("f2i_bad");
                 let ok = self.next_lbl("f2i_ok");
-                // Ordered comparisons reject NaN. On ARM64, `fptosi.sat` computed
-                // before the branch lets LLVM emit `fcvtzs` (and fold pow2 scales)
-                // while still trapping on `!valid`. Other targets keep plain
-                // `fptosi` after the branch to avoid extra saturating select code.
-                let _ = writeln!(self.out, "  {ge_lo} = fcmp oge {fty} {v}, {lo}");
-                let _ = writeln!(self.out, "  {lt_hi} = fcmp olt {fty} {v}, {hi}");
-                let _ = writeln!(self.out, "  {valid} = and i1 {ge_lo}, {lt_hi}");
+                let x86 = is_x86_64_native(self.opts);
+                if x86 {
+                    // CVTT returns MIN for invalid inputs. Only the exact lower
+                    // bound can legitimately truncate to MIN at these widths.
+                    // Ordered equality on that cold path also rejects NaNs.
+                    let (vector, intrinsic, min) = if kind == CastKind::F32ToI32Checked {
+                        ("<4 x float>", "sse.cvttss2si", i64::from(i32::MIN))
+                    } else {
+                        ("<2 x double>", "sse2.cvttsd2si64", i64::MIN)
+                    };
+                    let packed = self.next_tmp();
+                    let ordinary = self.next_tmp();
+                    let check = self.next_lbl("f2i_min");
+                    let _ = writeln!(self.out, "  {packed} = insertelement {vector} poison, {fty} {v}, i32 0");
+                    let _ = writeln!(self.out, "  {out} = call {ity} @llvm.x86.{intrinsic}({vector} {packed})");
+                    let _ = writeln!(self.out, "  {ordinary} = icmp ne {ity} {out}, {min}");
+                    let _ = writeln!(self.out, "  br i1 {ordinary}, label %{ok}, label %{check}{}", self.tbaa.cold_trap_false());
+                    let _ = writeln!(self.out, "{check}:");
+                    let _ = writeln!(self.out, "  {valid} = fcmp oeq {fty} {v}, {lo}");
+                } else {
+                    let ge_lo = self.next_tmp();
+                    let lt_hi = self.next_tmp();
+                    let _ = writeln!(self.out, "  {ge_lo} = fcmp oge {fty} {v}, {lo}");
+                    let _ = writeln!(self.out, "  {lt_hi} = fcmp olt {fty} {v}, {hi}");
+                    let _ = writeln!(self.out, "  {valid} = and i1 {ge_lo}, {lt_hi}");
+                }
                 let use_sat = is_aarch64_native(self.opts);
                 if use_sat {
                     let _ = writeln!(self.out, "  {out} = call {ity} @llvm.fptosi.sat.{ity}.{fty}({fty} {v})");
@@ -7366,7 +7505,7 @@ impl<'a> FnEmitter<'a> {
                     self.emit_trap(TrapCode::IntegerOverflow);
                 }
                 let _ = writeln!(self.out, "{ok}:");
-                if !use_sat {
+                if !use_sat && !x86 {
                     let _ = writeln!(self.out, "  {out} = fptosi {fty} {v} to {ity}");
                 }
                 out
@@ -7448,7 +7587,9 @@ impl<'a> FnEmitter<'a> {
                     Operand::FuncRef(fid) => Some(*fid),
                     _ => None,
                 };
-                let (callee_str, ret_ty, param_tys): (_, _, Vec<&Type>) = match callee {
+                let cleanup = self.worker.and_then(|worker| worker.drops(self.cur_block));
+                let mut dispatch = None;
+                let (mut callee_str, ret_ty, param_tys): (_, _, Vec<&Type>) = match callee {
                     Operand::FuncRef(fid) => {
                         let target = &self.m.functions[fid.index()];
                         let params = target.param_locals().iter().map(|l| &l.ty).collect();
@@ -7459,6 +7600,7 @@ impl<'a> FnEmitter<'a> {
                             return Err(CodegenError::new("indirect call expects Func type"));
                         };
                         let sig = &self.m.func_sigs[sid.index()];
+                        dispatch = Some(sid);
                         (v, &sig.ret, sig.params.iter().collect())
                     }
                 };
@@ -7491,9 +7633,9 @@ impl<'a> FnEmitter<'a> {
                             let (_, al) = llvm_type_size_align(self.m, &src_ty, self.opts.target);
                             let slot = self.next_tmp();
                             let _ = writeln!(self.scratch, "  {} = alloca {}, align {}", slot, lty, al);
-                            self.emit_copy_type(&slot, &src_ptr, &src_ty, false);
+                            self.emit_copy_type(&slot, &src_ptr, &src_ty, None, false);
                             if matches!(a, Operand::Move(_)) && self.m.type_needs_drop(&src_ty) {
-                                self.emit_zero_type(&src_ptr, &src_ty);
+                                self.emit_zero_type(&src_ptr, &src_ty, None);
                             }
                             arg_strs.push(format!("{prefix} {slot}"));
                             continue;
@@ -7532,11 +7674,24 @@ impl<'a> FnEmitter<'a> {
                         let _ = writeln!(self.out, "  call void @__slime_frame_set_site(i32 {depth}, i32 {site_id})");
                     }
                 }
+                if cleanup.is_some() {
+                    if let Some(sig) = dispatch {
+                        arg_strs.push(format!("ptr {callee_str}"));
+                        callee_str = format!("@__slime.dispatch.{sig}");
+                    } else {
+                        let id = direct_fid.expect("specialized worker call");
+                        callee_str = format!("@__slime.worker.{id}");
+                    }
+                    arg_strs.push("ptr %worker_failed".to_owned());
+                }
                 let _ = writeln!(self.out, "  {assign}call {result_ty} {callee_str}({})", arg_strs.join(", "));
                 for borrow in writebacks {
                     self.transfer_borrow(&borrow, true);
                 }
                 self.finish_writes(true);
+                if let Some(locals) = cleanup {
+                    self.worker_check(locals)?;
+                }
                 if let (Some(d), Some(res)) = (dst, result) {
                     let store_val = if let Some((eid, words)) = sroa_ret {
                         self.unpack_sroa_enum(eid.0, words, &res)
@@ -7595,7 +7750,18 @@ impl<'a> FnEmitter<'a> {
                     }
                 }
             }
-            Terminator::Trap { code, .. } => {
+            Terminator::Trap { code: TrapCode::Panic, .. } if self.worker.is_some() => {
+                self.worker_failure();
+            }
+            Terminator::Trap { code, span } => {
+                if self.opts.trap_mode == TrapMode::TrapSite && *code == TrapCode::Panic {
+                    if let Some(op) = slime_mir::trap::task_status_for_trap(self.m, self.f, *span) {
+                        let (value, _) = self.eval_operand(&op)?;
+                        let child = self.as_i64_operand(&value, "i32", false);
+                        self.emit_trap_ops(*code, TrapOperandKind::TaskFailure, &child, "0", "", "");
+                        return Ok(());
+                    }
+                }
                 self.emit_trap(*code);
             }
             Terminator::Unreachable { .. } => {
@@ -8009,7 +8175,7 @@ impl<'a> FnEmitter<'a> {
             self.slice_checks,
             self.pending_retain_fns,
             self.sroa_enum_rets,
-            self.no_flat_tables,
+            self.layouts,
             self.trap_table,
             self.sources,
         );
@@ -8541,12 +8707,13 @@ fn emit_function(
     slice_checks: &mut std::collections::BTreeSet<(u32, u32)>,
     pending_retain_fns: &mut Vec<String>,
     sroa_enum_rets: &std::collections::HashMap<slime_mir::FuncId, (slime_mir::EnumId, u32)>,
-    no_flat_tables: &std::collections::HashSet<u32>,
+    layouts: &SoaLayouts,
     force_inline: bool,
     mut debug: Option<&mut DebugInfo<'_>>,
     func_table_id: u32,
     trap_table: &mut TrapTable,
     sources: Option<&slime_diagnostics::SourceMap>,
+    worker: Option<&task_failure::Workers>,
 ) -> Result<(), CodegenError> {
     let ret_lty = llvm_type(m, &f.ret_ty);
     let ret_hdr = match sroa_enum_rets.get(&f.id) {
@@ -8554,7 +8721,7 @@ fn emit_function(
         None if ret_lty == "{}" => "void",
         None => &ret_lty,
     };
-    let params = abi::signature(m, f, options);
+    let mut params = abi::signature(m, f, options);
 
     if let Some(eid) = f.extern_c {
         let ext = &m.extern_fns[eid.index()];
@@ -8591,8 +8758,17 @@ fn emit_function(
         let _ = writeln!(out, "}}\n");
         return Ok(());
     }
+    let worker_name;
+    let name = if worker.is_some() {
+        params.push("ptr %worker_failed".to_owned());
+        worker_name = format!("__slime.worker.{}", f.id.0);
+        &worker_name
+    } else {
+        &f.name
+    };
     if let Some(intr) = &f.intrinsic {
-        emit_intrinsic_function(out, m, f, options, intr, ret_hdr, &params);
+        let _ = writeln!(out, "define internal {ret_hdr} @{name}({}) nounwind #0 {{", params.join(", "));
+        emit_intrinsic_function(out, m, f, options, intr, ret_hdr, worker);
         return Ok(());
     }
 
@@ -8600,7 +8776,7 @@ fn emit_function(
         || f.name == "main"
         || m.entry_points.contains(&f.id)
         || options.wasm_exports.contains(&f.name);
-    let linkage = if !is_exported {
+    let linkage = if !is_exported || worker.is_some() {
         "internal "
     } else {
         ""
@@ -8625,10 +8801,21 @@ fn emit_function(
         "define {}{} @{}({}) nounwind{inline_attr} #0{annotation} {{",
         linkage,
         ret_hdr,
-        f.name,
+        name,
         params.join(", ")
     );
     let _ = writeln!(out, "entry_allocas:");
+    let folded = if debug.is_none()
+        && options.trap_mode != TrapMode::TrapSite
+        && options.opt_level == OptLevel::O3
+        && is_aarch64_native(options)
+    {
+        wrapping_fold::rewrite(f)
+    } else {
+        None
+    };
+    let f = folded.as_ref().unwrap_or(f);
+    let cleanup = worker.map(|w| w.cleanup(m, f));
     let mut em = FnEmitter::new(
         m,
         f,
@@ -8637,11 +8824,12 @@ fn emit_function(
         slice_checks,
         pending_retain_fns,
         sroa_enum_rets,
-        no_flat_tables,
+        layouts,
         trap_table,
         sources,
     );
-    let loop_plans = if debug.is_none() && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3) {
+    em.worker = cleanup.as_ref();
+    let loop_plans = if worker.is_none() && debug.is_none() && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3) {
         em.slice_dom.loop_plans.clone()
     } else {
         Vec::new()
@@ -8676,7 +8864,7 @@ fn emit_function(
                 if is_large_copy_type(m, &local.ty, options.target)
                     && em.place_width(&Place::local(local.id)).is_none()
                 {
-                    em.emit_copy_type(&format!("%l{i}"), &format!("%p{i}"), &local.ty, false);
+                    em.emit_copy_type(&format!("%l{i}"), &format!("%p{i}"), &local.ty, None, false);
                 } else {
                     let loaded = em.next_tmp();
                     let _ = writeln!(em.out, "  {} = load {}, ptr %p{}", loaded, lty, i);
@@ -8806,7 +8994,8 @@ fn emit_function(
     for (bytes, id) in em.literals {
         let n = bytes.len().max(1);
         let (ty, align) = if options.target == Target::Native { ("i8", 1) } else { ("i32", 4) };
-        let _ = write!(out, "@.slime.str.{}.{id} = private unnamed_addr constant [{n} x {ty}] [", f.id.0);
+        let suffix = if worker.is_some() { ".worker" } else { "" };
+        let _ = write!(out, "@.slime.str.{}.{id}{suffix} = private unnamed_addr constant [{n} x {ty}] [", f.id.0);
         if bytes.is_empty() { let _ = write!(out, "{ty} 0"); }
         for (i, byte) in bytes.iter().enumerate() {
             if i > 0 { out.push_str(", "); }
@@ -8825,15 +9014,9 @@ fn emit_intrinsic_function(
     options: &CodegenOptions,
     intr: &slime_mir::MirIntrinsic,
     ret_hdr: &str,
-    params: &[String],
+    worker: Option<&task_failure::Workers>,
 ) {
     use slime_mir::MirIntrinsic;
-    let _ = writeln!(
-        out,
-        "define internal {ret_hdr} @{}({}) nounwind #0 {{",
-        f.name,
-        params.join(", ")
-    );
     let target = options.target;
     let is_wasm = target == Target::Wasm32;
     if conc::emit_conc_intrinsic(out, m, f, options, intr, ret_hdr) {
@@ -8999,21 +9182,22 @@ fn emit_intrinsic_function(
                     let _ = writeln!(out, "  %dv_{} = load {c_lty}, ptr %dptr, align {c_al}", vt.id.0);
                     call_args.push(format!("{c_lty} %dv_{}", vt.id.0));
                 }
-                for (i, l) in f.param_locals().iter().enumerate().skip(1) {
-                    if matches!(l.ty, Type::Unit) {
-                        continue;
-                    }
-                    let plty = llvm_type(m, &l.ty);
-                    call_args.push(format!("{plty} %p{i}"));
-                }
+                abi::method_arguments(out, m, options, f, mf_fn, vt.id.0, &mut call_args);
+                // A consumed closure must release its environment on both paths.
+                // Its caller checks the flag after this dispatch stub returns.
+                let method = if worker.is_some_and(|w| w.contains(*mf)) {
+                    call_args.push("ptr %worker_failed".to_owned());
+                    format!("__slime.worker.{mf}")
+                } else {
+                    mf_fn.name.clone()
+                };
                 if ret_hdr == "void" {
-                    let _ = writeln!(out, "  call void @{}({})", mf_fn.name, call_args.join(", "));
+                    let _ = writeln!(out, "  call void @{method}({})", call_args.join(", "));
                 } else {
                     let _ = writeln!(
                         out,
-                        "  %rv_{} = call {ret_hdr} @{}({})",
+                        "  %rv_{} = call {ret_hdr} @{method}({})",
                         vt.id.0,
-                        mf_fn.name,
                         call_args.join(", ")
                     );
                     phi_arms.push(format!("[ %rv_{}, %vt_{} ]", vt.id.0, vt.id.0));

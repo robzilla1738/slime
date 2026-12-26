@@ -1,0 +1,108 @@
+// SigV4 for a fixed, offline API Gateway request. All buffers fit this fixture.
+fn upper_hex(n: u8) -> u8 {
+    if n < 10u8 { n + 48u8 } else { n + 55u8 }
+}
+
+fn query_value(input: [u8], mut out: [u8], start: usize) -> usize {
+    let mut pos = start
+    for i in 0usize..input.len() {
+        let b = input[i]
+        let letter = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let digit = b >= 48u8 && b <= 57u8
+        if letter || digit || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8 {
+            out[pos] = b
+            pos += 1usize
+        } else {
+            out[pos] = 37u8
+            out[pos + 1usize] = upper_hex(b >> 4u32)
+            out[pos + 2usize] = upper_hex(b & 15u8)
+            pos += 3usize
+        }
+    }
+    pos
+}
+
+fn header_value(input: [u8], mut out: [u8], start: usize) -> usize {
+    let mut written = 0usize
+    let mut gap = false
+    for i in 0usize..input.len() {
+        let b = input[i]
+        if b == 32u8 || b == 9u8 {
+            gap = written > 0usize
+        } else {
+            if gap {
+                out[start + written] = 32u8
+                written += 1usize
+                gap = false
+            }
+            out[start + written] = b
+            written += 1usize
+        }
+    }
+    start + written
+}
+
+fn append_text(mut out: [u8], start: usize, text: str) -> usize {
+    let bytes = text.as_bytes()
+    for i in 0usize..bytes.len() { out[start + i] = bytes[i] }
+    start + bytes.len()
+}
+
+fn append_digest(mut out: [u8], start: usize, digest: [u8]) -> usize {
+    let hex = "0123456789abcdef".as_bytes()
+    for i in 0usize..digest.len() {
+        let b = digest[i]
+        out[start + 2usize * i] = hex[(b >> 4u32).to_usize()]
+        out[start + 2usize * i + 1usize] = hex[(b & 15u8).to_usize()]
+    }
+    start + 2usize * digest.len()
+}
+
+// All signing keys are shorter than one SHA-256 block.
+fn hmac(key: [u8], message: [u8], mut result: [u8]) {
+    let mut inner = [54u8; 224]
+    let mut outer = [92u8; 96]
+    for i in 0usize..key.len() {
+        inner[i] = key[i] ^ 54u8
+        outer[i] = key[i] ^ 92u8
+    }
+    for i in 0usize..message.len() { inner[64usize + i] = message[i] }
+    let mut digest = [0u8; 32]
+    sha256(inner[0usize..(64usize + message.len())], mut digest)
+    for i in 0usize..32usize { outer[64usize + i] = digest[i] }
+    sha256(outer, mut result)
+}
+
+@export
+pub fn sign(mut signature: [u8]) {
+    let mut request = [0u8; 256]
+    let mut pos = append_text(mut request, 0usize, "GET\n/\nq=")
+    pos = query_value("a+b".as_bytes(), mut request, pos)
+    pos = append_text(mut request, pos, "\nhost:example.execute-api.us-east-1.amazonaws.com\nx-amz-date:20150830T123600Z\nx-note:")
+    pos = header_value("  hello   world  ".as_bytes(), mut request, pos)
+    pos = append_text(mut request, pos, "\n\nhost;x-amz-date;x-note\n")
+    let mut digest = [0u8; 32]
+    sha256("".as_bytes(), mut digest)
+    pos = append_digest(mut request, pos, digest)
+    sha256(request[0usize..pos], mut digest)
+
+    let mut text = [0u8; 160]
+    pos = append_text(mut text, 0usize, "AWS4-HMAC-SHA256\n20150830T123600Z\n20150830/us-east-1/execute-api/aws4_request\n")
+    pos = append_digest(mut text, pos, digest)
+    let mut key = [0u8; 32]
+    hmac("AWS4EXAMPLE".as_bytes(), "20150830".as_bytes(), mut key)
+    hmac(key, "us-east-1".as_bytes(), mut digest)
+    hmac(digest, "execute-api".as_bytes(), mut key)
+    hmac(key, "aws4_request".as_bytes(), mut digest)
+    hmac(digest, text[0usize..pos], mut signature)
+}
+
+test "SigV4 signs the canonical request" {
+    let mut signature = [0u8; 32]
+    sign(mut signature)
+    let mut encoded = [0u8; 64]
+    let n = append_digest(mut encoded, 0usize, signature)
+    let expected = "5d7b9fbab3aecc957d058ba4fb1acd8101e5712add954ca7c8868e20311abd07".as_bytes()
+    assert n == expected.len()
+    for i in 0usize..n { assert encoded[i] == expected[i] }
+}

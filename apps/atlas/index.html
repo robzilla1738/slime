@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Atlas · The Norð Isles</title>
+<style>
+:root{color-scheme:dark;--fg:#f9faf6;--soft:#ced8d9;--bg:#0e2028ec;--edge:#829194;--accent:#ffdb8c;--ink:#14222b;--pad:clamp(14px,2.2vw,32px)}
+@media(prefers-color-scheme:light){:root{color-scheme:light;--fg:#112a32;--soft:#374f58;--bg:#faf9f1f2;--edge:#718183;--accent:#185652;--ink:white}}
+*{box-sizing:border-box}
+body{margin:0;background:#315769;color:var(--fg);font:14px/1.4 system-ui,sans-serif;font-variant-numeric:tabular-nums;overflow:hidden}
+#scene{display:block;width:100vw;height:100svh;touch-action:none;cursor:grab}
+#scene:active{cursor:grabbing}
+#scene:focus-visible{outline:3px solid var(--accent);outline-offset:-4px}
+header,footer{position:fixed;left:var(--pad);right:var(--pad);display:flex;justify-content:space-between;align-items:center;pointer-events:none;gap:10px;flex-wrap:wrap}
+header{top:var(--pad)}footer{bottom:var(--pad);align-items:end}
+.panel,dialog,.dial{background:var(--bg);box-shadow:0 3px 18px #02141d23;border-radius:14px;pointer-events:auto}
+.panel,form,nav,.line{display:flex;align-items:center;gap:6px}
+.panel{padding:6px}
+.brand{display:flex;align-items:center;gap:8px;padding:0 14px 0 8px;color:var(--fg)}
+h1,p,h2,dl,dd{margin:0}
+h1{font-size:24px;letter-spacing:-.055em;line-height:1.1;font-weight:620}
+svg{display:block;width:20px;height:20px;stroke:currentColor;fill:none;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.brand svg{color:var(--accent);width:32px;height:32px}
+button,input{font:inherit;color:inherit;background:none;border:0;border-radius:9px;height:44px}
+button{cursor:pointer;display:inline-flex;gap:8px;align-items:center;justify-content:center;font-weight:600;min-width:44px;padding:0 12px;touch-action:manipulation}
+button:hover{background:color-mix(in srgb,var(--fg) 13%,transparent)}
+button:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+button:disabled{color:var(--soft);cursor:wait}
+.primary{background:var(--accent);color:var(--ink)}
+.primary:hover{background:var(--accent);filter:brightness(1.1)}
+form{border-radius:9px;border:1px solid var(--edge);height:44px;padding:0 2px 0 12px}
+form label{color:var(--soft);font-size:13px}
+input{width:8ch;min-width:0;font-weight:600;padding:0 2px;border-radius:3px}
+form button{min-width:40px;padding:0;height:40px}
+.icon{padding:0}
+#tour{min-width:109px}
+#hint,#loading{position:fixed;left:50%;transform:translateX(-50%);padding:12px 18px;line-height:1.5;text-align:center;pointer-events:none}
+#hint{bottom:var(--pad);white-space:nowrap}
+#loading{top:46%;max-width:90vw;width:max-content}
+[hidden]{display:none!important}
+#instruments{padding:12px 16px;gap:22px}
+#instruments div{display:grid;gap:2px}
+dt,small{font-size:12px;color:var(--soft)}
+dd{font-size:16px;font-weight:550}
+#map{display:block;width:142px;height:142px;border-radius:50%;border:4px solid var(--bg)}
+.dial{position:relative;border-radius:50%;overflow:hidden}
+.touch{display:none}
+dialog{position:fixed;margin:auto;max-width:min(440px,92vw);max-height:90svh;overflow:auto;color:var(--fg);background:var(--bg);border:0;padding:22px;line-height:1.55}
+dialog::backdrop{background:#0417226b}
+dialog h2{font-size:22px;letter-spacing:-.035em}
+dialog p{margin:14px 0}
+dialog dl{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+dialog dd{font-size:14px}
+.line{justify-content:space-between}
+#stats{font-size:13px;color:var(--soft)}
+@media(max-width:960px){#hint{display:none}}
+@media(pointer:coarse),(max-width:720px){
+  #hint{display:none}
+  .touch{display:flex;pointer-events:auto;align-items:center;gap:12px}
+  #pad{display:grid;place-items:center;width:100px;height:100px;position:relative;touch-action:none;border-radius:50%;background:var(--bg);border:1px solid var(--edge)}
+  #pad svg{height:80px;width:80px;stroke:var(--soft);stroke-width:1.1}
+  #knob{position:absolute;width:30px;height:30px;border-radius:50%;background:var(--accent)}
+  #map{width:105px;height:105px}
+  .lift{flex-direction:column;gap:0;touch-action:none}
+  #instruments{position:absolute;bottom:116px;gap:16px;padding:8px 12px}
+  dd{font-size:14px}
+}
+@media(max-width:680px){
+  header{gap:8px}
+  .title{width:100%;justify-content:space-between;gap:2px}
+  .brand{padding:0 3px;gap:4px}
+  .brand svg{width:26px}
+  h1{font-size:21px}
+  form{margin-left:auto;gap:3px;padding-left:7px}
+  form button{min-width:34px}
+  input{width:7.6ch}
+  nav.panel{margin-left:auto}
+  #tour{min-width:99px}
+}
+@media(max-width:365px){.brand svg{display:none}#pad,#map{width:92px;height:92px}.touch{gap:6px}#instruments{bottom:108px}}
+@media(max-height:530px){#instruments{display:none}#map{width:92px;height:92px}}
+</style>
+<canvas id="scene" aria-label="3D island chart. Drag to look. WASD or arrows to move, E and Q for altitude." tabindex="0"></canvas>
+<header>
+<div class="panel title">
+<div class="brand">
+<svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="14"/><path d="M6 22L13 9L17 16L21 11L27 22H6ZM10 16H17M19 17H24"/></svg>
+<h1>Atlas</h1>
+</div>
+<form id="seedForm">
+<label for="seed">Seed</label>
+<input id="seed" value="1824" inputmode="numeric" pattern="[0-9]{1,7}" maxlength="7" required autocomplete="off" title="A seed from 0 to 9999999">
+<button title="Load seed" aria-label="Load seed"><svg viewBox="0 0 24 24"><path d="M5 12H19M12 5L19 12L12 19"/></svg></button>
+</form>
+<button id="shuffle" class="icon" aria-label="Random seed" title="Random seed"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="5"/><path stroke-width="3" d="M8 8h.1M16 16h.1M12 12h.1M8 16h.1M16 8h.1"/></svg></button>
+</div>
+<nav class="panel" aria-label="Navigation">
+<button class="primary" id="tour" aria-pressed="false"><svg viewBox="0 0 24 24"><path id="symbol" d="M21 3L14 21L10 14L3 10Z M10 14L21 3"/></svg><span>Cruise</span></button>
+<button class="icon" id="home" aria-label="Return to lighthouse" title="Return to lighthouse"><svg viewBox="0 0 24 24"><path d="M3 10L12 3L21 10V21H15V14H9V21H3Z"/></svg></button>
+<button class="icon" id="help" aria-label="Controls and statistics" title="Controls and statistics"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9 9A3 3 0 1 1 14 11L12 13V14M12 17H12.01"/></svg></button>
+</nav>
+</header>
+<footer>
+<div class="touch">
+<div id="pad" role="group" aria-label="Drag to fly">
+<svg viewBox="0 0 80 80" aria-hidden="true"><path d="M34 10L40 4L46 10M34 70L40 76L46 70M10 34L4 40L10 46M70 34L76 40L70 46"/></svg>
+<div id="knob"></div>
+</div>
+<div class="panel lift">
+<button id="rise" class="icon" aria-label="Climb"><svg viewBox="0 0 24 24"><path d="M6 14L12 8L18 14"/></svg></button>
+<button id="sink" class="icon" aria-label="Descend"><svg viewBox="0 0 24 24"><path d="M6 10L12 16L18 10"/></svg></button>
+</div>
+</div>
+<dl id="instruments" class="panel">
+<div><dt>Heading</dt><dd id="heading">000°</dd></div>
+<div><dt>Altitude</dt><dd id="altitude">23 m</dd></div>
+<div><dt>Travelled</dt><dd id="range">0 m</dd></div>
+</dl>
+<div class="dial"><canvas width="284" height="284" id="map" aria-label="North-up map of the surrounding islands"></canvas></div>
+</footer>
+<div class="panel" id="hint">WASD to fly · Drag to look · E / Q to climb or descend</div>
+<div class="panel" id="loading" role="status">Surveying islands…</div>
+<dialog id="guide">
+<div class="line"><h2>Explore Atlas</h2><button class="icon" id="close" aria-label="Close"><svg viewBox="0 0 24 24"><path d="M6 6L18 18M6 18L18 6"/></svg></button></div>
+<p>Every seed shapes a new archipelago. The gold marks on the chart are lighthouses. Cruise follows the terrain ahead. Start steering to take control.</p>
+<dl>
+<div><dt>Move</dt><dd>WASD or arrows</dd></div>
+<div><dt>Look</dt><dd>Drag or IJKL</dd></div>
+<div><dt>Altitude</dt><dd>E / Q or scroll</dd></div>
+<div><dt>Boost</dt><dd>Hold Shift</dd></div>
+<div><dt>Cruise</dt><dd>Space</dd></div>
+<div><dt>Return home</dt><dd>H</dd></div>
+</dl>
+<p>On touchscreens, move with the left stick, drag the view to turn and use the up and down controls for height.</p>
+<div id="stats"></div>
+</dialog>
+<script type="module">
+/* bundle */
+</script>
+</html>

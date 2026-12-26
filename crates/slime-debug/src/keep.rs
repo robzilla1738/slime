@@ -1,8 +1,10 @@
-//! `ddmin` delta-minimizer, `Secret<T>` scrubber, and deterministic Slime `test` block emitter
-//! for `slime keep`.
+//! Trace minimization, secret scrubbing, and diagnostic notes for replay.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+
+use slime_replay::releases::ReleaseGuard;
+use slime_replay::{PropValue, ReplayToken, REPLAY_TOKEN_VERSION};
 
 use crate::checkpoint::{hex_bytes, SessionTrace, TraceOp};
 
@@ -186,32 +188,97 @@ pub fn verify_no_secret_leaks(session: &SessionTrace) -> Result<(), String> {
     Ok(())
 }
 
-/// Emit a deterministic self-contained Slime `test "<name>" { with { ... } { ... } }` block
-/// from a minimized, scrubbed trace.
-pub fn emit_slime_test(name: &str, session: &SessionTrace) -> String {
-    let mut caps = BTreeSet::new();
-    let mut cap_calls = Vec::new();
-    let mut trap_note = None;
-    for op in &session.ops {
-        match op {
-            TraceOp::Cap(c) => {
-                caps.insert(c.capability.as_str());
-                cap_calls.push(c);
-            }
-            TraceOp::Trap(t) if trap_note.is_none() => {
-                trap_note = Some(format!(
-                    "{} @ {}:{}:{}",
-                    t.message, t.loc.file, t.loc.line, t.loc.col
-                ));
-            }
-            _ => {}
+/// Emit an executable test for a scalar function. The expectation must come
+/// from the caller. Validate the generated source in the target module before
+/// saving it, as the trace library cannot check that module's signature.
+pub fn emit_scalar_test(
+    name: &str,
+    function: &str,
+    args: Vec<PropValue>,
+    expected: PropValue,
+) -> Result<String, String> {
+    emit_scalar_test_with_clock(name, function, args, expected, None)
+}
+
+/// Include a complete clock fixture for a standalone provider-backed regression.
+pub fn emit_scalar_test_with_clock(
+    name: &str,
+    function: &str,
+    args: Vec<PropValue>,
+    expected: PropValue,
+    clock: Option<&slime_replay::clock::ClockTape>,
+) -> Result<String, String> {
+    emit_scalar_test_with_guards(name, function, args, expected, clock, None)
+}
+
+/// Preserve observed collection lifetimes alongside the result and provider inputs.
+pub fn emit_scalar_test_with_guards(
+    name: &str,
+    function: &str,
+    mut args: Vec<PropValue>,
+    expected: PropValue,
+    clock: Option<&slime_replay::clock::ClockTape>,
+    releases: Option<&ReleaseGuard>,
+) -> Result<String, String> {
+    let mut chars = function.chars();
+    if !chars.next().is_some_and(|c| c == '_' || c.is_alphabetic())
+        || !chars.all(|c| c == '_' || c.is_alphanumeric())
+    {
+        return Err("expected a scalar function identifier".into());
+    }
+    let count = args.len();
+    args.push(expected);
+    for arg in &args {
+        match arg {
+            PropValue::Bool(_)
+            | PropValue::I32(_)
+            | PropValue::U32(_)
+            | PropValue::I64(_)
+            | PropValue::U64(_) => {}
+            PropValue::F32(v) if v.is_finite() => {}
+            PropValue::F64(v) if v.is_finite() => {}
+            _ => return Err("regression requires finite scalar values".into()),
         }
     }
+    let params = (0..count)
+        .map(|i| format!("arg{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let assertion = format!("assert {function}({params}) == arg{count}");
+    Ok(render_test(name, args, &assertion, clock, releases))
+}
 
-    let safe_name = escape_slime_str(name);
-    let mut out = String::new();
-    let _ = writeln!(out, "test \"{safe_name}\" {{");
-    let _ = write!(out, "  with {{ ");
+fn render_test(
+    name: &str,
+    args: Vec<PropValue>,
+    body: &str,
+    clock: Option<&slime_replay::clock::ClockTape>,
+    releases: Option<&ReleaseGuard>,
+) -> String {
+    let token = ReplayToken {
+        version: REPLAY_TOKEN_VERSION,
+        seed: 0,
+        case_index: 0,
+        module_path: String::new(),
+        test_name: name.into(),
+        args,
+    };
+    slime_replay::prop::render_test_with_guards(&token, &[], &[], Some(name), body, clock, releases)
+}
+
+/// Legacy trace-only scaffold. Preserve the deterministic capabilities but
+/// fail visibly until the author supplies an assertion about a real call.
+#[deprecated(note = "use emit_scalar_test for a runnable regression with an expectation")]
+pub fn emit_slime_test(name: &str, session: &SessionTrace) -> String {
+    let mut caps = BTreeSet::new();
+    for op in &session.ops {
+        if let TraceOp::Cap(c) = op {
+            if !c.is_secret {
+                caps.insert(c.capability.as_str());
+            }
+        }
+    }
+    let mut out = String::from("with { ");
     if caps.is_empty() {
         out.push_str("Random: Random.Seeded(");
         let _ = write!(out, "{})", session.metadata.seed);
@@ -235,54 +302,22 @@ pub fn emit_slime_test(name: &str, session: &SessionTrace) -> String {
         }
     }
     out.push_str(" } {\n");
-    if let Some(note) = trap_note {
-        let _ = writeln!(
-            out,
-            "    // Regression guard for original trap: {}",
-            sanitize_comment(&note)
-        );
+    if let Ok(notes) = render_trace_notes(session) {
+        out.push_str(&notes);
     }
-    let _ = writeln!(out, "    let mut replayed = 0;");
-    for c in cap_calls {
-        let _ = writeln!(
-            out,
-            "    // step #{}: t{} {}.{}({}) -> {}",
-            c.step,
-            c.task_id,
-            sanitize_comment(&c.capability),
-            sanitize_comment(&c.method),
-            sanitize_comment(&c.canonical_args),
-            sanitize_comment(&c.outcome)
-        );
-        out.push_str("    replayed = replayed + 1;\n");
+    out.push_str(
+        "// Replace this assertion with an expectation for the recorded call.\nassert false\n}",
+    );
+    let test = render_test(name, Vec::new(), &out, None, None);
+    if session
+        .metadata
+        .secrets
+        .iter()
+        .any(|s| !s.is_empty() && test.contains(s))
+    {
+        return String::new();
     }
-    let _ = writeln!(out, "    assert(replayed >= 0);");
-    out.push_str("  }\n}\n");
-    out
-}
-
-fn sanitize_comment(s: &str) -> String {
-    s.chars()
-        .map(|ch| if matches!(ch, '\r' | '\n') { ' ' } else { ch })
-        .collect()
-}
-
-fn escape_slime_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\r' => out.push_str("\\r"),
-            '\n' => out.push_str("\\n"),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-fn redact_len(len: usize) -> String {
-    "*".repeat(len)
+    test
 }
 
 fn sanitize_ident(s: &str) -> String {
@@ -295,6 +330,60 @@ fn sanitize_ident(s: &str) -> String {
     } else {
         clean
     }
+}
+
+/// Render comments for a scrubbed trace. An executable regression additionally
+/// needs a callable entry point, typed inputs and an independent expectation.
+pub fn render_trace_notes(session: &SessionTrace) -> Result<String, String> {
+    verify_no_secret_leaks(session)?;
+    let mut out = String::new();
+    for op in &session.ops {
+        match op {
+            TraceOp::Cap(c) if c.is_secret => {
+                let _ = writeln!(out, "// step #{}: [redacted capability]", c.step);
+            }
+            TraceOp::Cap(c) => {
+                let _ = writeln!(
+                    out,
+                    "// step #{}: t{} {}.{}({}) -> {}",
+                    c.step,
+                    c.task_id,
+                    sanitize_comment(&c.capability),
+                    sanitize_comment(&c.method),
+                    sanitize_comment(&c.canonical_args),
+                    sanitize_comment(&c.outcome)
+                );
+            }
+            TraceOp::Trap(t) => {
+                let _ = writeln!(
+                    out,
+                    "// step #{}: {} @ {}:{}:{}",
+                    t.step,
+                    sanitize_comment(&t.message),
+                    sanitize_comment(&t.loc.file),
+                    t.loc.line,
+                    t.loc.col
+                );
+            }
+            TraceOp::Write(_) | TraceOp::TaskSwitch { .. } => {}
+        }
+    }
+    for secret in &session.metadata.secrets {
+        if !secret.is_empty() && out.contains(secret) {
+            return Err("secret leaked in trace notes".into());
+        }
+    }
+    Ok(out)
+}
+
+fn sanitize_comment(s: &str) -> String {
+    s.chars()
+        .map(|ch| if matches!(ch, '\r' | '\n') { ' ' } else { ch })
+        .collect()
+}
+
+fn redact_len(len: usize) -> String {
+    "*".repeat(len)
 }
 
 fn scrub_hex_str(target: &mut String, secrets: &[String]) {

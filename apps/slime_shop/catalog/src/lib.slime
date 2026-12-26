@@ -1,0 +1,9 @@
+//! Single-item catalog for the recovery workload.
+@no_alloc
+pub fn catalog_sku() -> u32 { 101u32 }
+
+@no_alloc
+pub fn opening_stock() -> u32 { 10u32 }
+
+@no_alloc
+pub fn price_cents() -> u64 { 1500u64 }

@@ -496,7 +496,7 @@ fn prove_matrix_100_bugs_0_false_fixed_and_90_genuine_fixed() {
 }
 
 #[test]
-fn keep_ddmin_minimizes_scrubs_secrets_and_emits_slime_test() {
+fn keep_ddmin_minimizes_scrubs_secrets_and_renders_notes() {
     let secret = "sk_live_SUPER_SECRET_999";
     let mut s = SessionTrace::new(
         SessionMeta {
@@ -557,13 +557,30 @@ fn keep_ddmin_minimizes_scrubs_secrets_and_emits_slime_test() {
         has_net && has_trap
     });
     assert_eq!(minimized.ops.len(), 2, "ddmin must shrink 80 ops -> 2 essential ops");
+    assert!(render_trace_notes(&minimized).is_err());
     scrub_secrets(&mut minimized);
     verify_no_secret_leaks(&minimized).expect("zero secret leaks after scrub");
 
-    let slime_code = emit_slime_test("auth_regression", &minimized);
-    assert!(slime_code.contains("test \"auth_regression\""));
-    assert!(slime_code.contains("Net: Net.Loopback()"));
-    assert!(!slime_code.contains(secret));
+    let notes = render_trace_notes(&minimized).expect("scrubbed trace");
+    assert!(notes.lines().all(|line| line.starts_with("// ")));
+    assert!(notes.contains("Net.post"));
+    assert!(!notes.contains(secret));
+    #[allow(deprecated)]
+    let scaffold = emit_slime_test("auth_regression", &minimized);
+    assert!(scaffold.contains("test \"auth_regression\""));
+    assert!(scaffold.contains("Net: Net.Loopback()"));
+    assert!(scaffold.contains("assert false"));
+    assert!(!scaffold.contains(secret));
+}
+
+#[test]
+fn scalar_test_renders_explicit_expectation_and_rejects_invalid_inputs() {
+    use slime_replay::PropValue::{F32, I32, U64};
+    let test = emit_scalar_test("case", "compute", vec![I32(-2)], U64(7)).expect("scalar");
+    assert!(test.contains("assert compute(arg0) == arg1"));
+    assert!(test.contains("7u64"));
+    assert!(emit_scalar_test("case", "call()\n", vec![], I32(1)).is_err());
+    assert!(emit_scalar_test("case", "call", vec![], F32(f32::NAN)).is_err());
 }
 
 #[test]
@@ -627,9 +644,11 @@ fn regressions_swallowed_contract_secret_pages_comment_escape_and_frame_cap() {
     scrub_secrets(&mut s);
     verify_no_secret_leaks(&s).expect("zero leaks across initial_mem/ckpts/locals/field_path");
 
-    // 3. Comment/string escaping in emit_slime_test prevents code injection.
-    let code = emit_slime_test("bad\"\nname", &s);
-    assert!(code.contains("test \"bad\\\"\\nname\""));
+    // 3. Embedded newlines cannot turn diagnostic notes into code.
+    let code = render_trace_notes(&s).expect("scrubbed trace");
+    assert!(code.lines().all(|line| line.starts_with("// ")));
+    assert!(code.contains("assert(false)"));
+    assert!(code.contains("panic()"));
     assert!(!code.contains("\nassert(false);"));
     assert!(!code.contains("\npanic()"));
 

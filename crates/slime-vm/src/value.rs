@@ -1,4 +1,13 @@
 use std::collections::VecDeque;
+use std::sync::Arc;
+
+/// VM-local creation ordinal. Moves and storage conversions preserve it.
+/// Replay never compares host addresses or exposes the collection payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CollectionId {
+    Table(u32),
+    Columns(u32),
+}
 
 use slime_mir::{EnumId, FuncId, StructId, TrapCode, Type};
 
@@ -290,7 +299,8 @@ impl ColumnData {
 pub struct TableInstance {
     pub table_id: u32,
     pub struct_id: Option<StructId>,
-    pub col_names: Vec<String>,
+    pub col_names: Arc<[String]>,
+    pub(crate) collection_id: Option<CollectionId>,
     pub columns: Vec<ColumnData>,
     pub slots: Vec<SlotEntry>,
     pub dense_to_slot: Vec<u32>,
@@ -328,7 +338,8 @@ impl TableInstance {
         Self {
             table_id,
             struct_id,
-            col_names,
+            col_names: col_names.into(),
+            collection_id: None,
             columns,
             slots,
             dense_to_slot,
@@ -682,6 +693,7 @@ impl TableInstance {
         ColumnsInstance {
             struct_id: self.struct_id,
             col_names: self.col_names,
+            collection_id: self.collection_id,
             columns: self.columns,
             len,
             capacity: self.capacity,
@@ -694,7 +706,8 @@ impl TableInstance {
 #[derive(Clone, Debug)]
 pub struct ColumnsInstance {
     pub struct_id: Option<StructId>,
-    pub col_names: Vec<String>,
+    pub col_names: Arc<[String]>,
+    pub(crate) collection_id: Option<CollectionId>,
     pub columns: Vec<ColumnData>,
     pub len: u32,
     pub capacity: u32,
@@ -718,7 +731,8 @@ impl ColumnsInstance {
         }
         Self {
             struct_id,
-            col_names,
+            col_names: col_names.into(),
+            collection_id: None,
             columns,
             len: 0,
             capacity,
@@ -914,6 +928,7 @@ impl ColumnsInstance {
             table_id,
             struct_id: self.struct_id,
             col_names: self.col_names,
+            collection_id: self.collection_id,
             columns: self.columns,
             slots,
             dense_to_slot,

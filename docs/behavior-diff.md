@@ -1,0 +1,80 @@
+# Compare observed behavior with `slime diff`
+
+Run the same ordered inputs against two Slime files or packages. The CLI compiles each revision separately, starts a fresh VM for each and compares the named fields after every step. A final match cannot erase an earlier difference.
+
+The MCP tool `slime_diff` takes `base`, `candidate` and `case` paths relative to the server’s working directory or as absolute paths. It returns the CLI JSON report and sets `isError` for a nonzero verdict. Read the report for the first difference and any missing coverage.
+
+## Reproduce the application cases
+
+From the repository root, run the following with Python 3 and a local Rust toolchain.
+
+```fish
+cargo build --locked -p slime-cli --release
+python3 -B bench/v06/diff/run.py target/release/slime
+```
+
+[The runner](../bench/v06/diff/run.py) stages revisions in a fresh directory next to the executable. It retains the source, reduced case and JSON reports there. It checks the exit status and contents of each report. No checkout edits or network services are needed.
+
+| Case | First observation | Verdict |
+| --- | --- | --- |
+| Same Shop twice | All watched fields agree for all three purchases | `equivalent_observations` |
+| Shop receipt lookup misses prior IDs | On A's retry after B, the ledger changes from 7,500 to 12,000 cents | `needs_review` |
+| Shop catalog raises a unit price from 1,500 to 1,600 cents | A's ledger changes from 4,500 to 4,800. All six changed observations have exact approvals | `intended_change` |
+| Same price edit without approvals | A's ledger changes from 4,500 to 4,800 | `needs_review` |
+| Studio cycles by two kinds and then undoes | Node zero changes from kind 1 to 2 after the cycle. Both watched fields agree after undo | `needs_review` |
+| Both revisions request the host clock | No recorded Clock provider is available | `missing_coverage` |
+
+The [Shop adapter](../bench/v06/diff/shop_adapter.slime) calls the application's actual in-memory receipt book and catalog. The duplicate-charge mutation deliberately breaks its receipt lookup. The [process recovery test](../apps/slime_shop/README.md) separately exercises HTTP, SQLite and process stops. Studio runs its own scene constructor, node edit and undo functions. Equality after undo applies to the declared projections only. A hidden redo history may still differ.
+
+## Write a case
+
+A [case file](../bench/v06/diff/studio.case) is UTF-8 with whitespace-separated tokens. Blank lines and lines beginning with `#` are ignored.
+
+```text
+case v1 studio_selection
+init studio_init
+watch state.nodes.0.kind state.history_cursor
+step cycle studio_cycle_node_kind u32:0
+step undo studio_undo
+```
+
+```fish
+target/release/slime diff apps/slime_studio/core/src/main.slime apps/slime_studio/core/src/main.slime --case bench/v06/diff/studio.case --json
+```
+
+1. `case v1 NAME` identifies the scenario. Names and step IDs use ASCII letters, digits and underscores. IDs are unique within a case.
+2. Optional `init FUNCTION` calls a zero-argument function once on each side. It returns a record or scalar. Every step then takes that state as its first `mut` parameter. Omit `init` to call ordinary functions directly.
+3. `watch` lists observations in tie-breaking order. Use `state` or `result` followed by dot-separated field names or zero-based array and tuple indices. Each projection must resolve to a finite scalar after every step. A bare `result` watches a scalar return. `stdout` watches the exact bytes emitted by one step, represented as `hex:` followed by lowercase hexadecimal, up to 512 bytes.
+4. Each `step ID FUNCTION [T:V ...]` supplies typed scalar arguments after the optional state. Supported types are `bool`, `i32`, `u32`, `i64`, `u64`, `f32` and `f64`. Large integers remain decimal strings in reports. Finite floats use round-trippable representations, including signed zero.
+5. Optional `accept STEP PATH BEFORE AFTER` lines follow all steps. Both values must match the report exactly. For example, `accept buy_A state.shop.ledger_cents u64:4500 u64:4800` approves just that field on that purchase. [The full price case](../bench/v06/diff/price.case) demonstrates separate approvals. Any extra change or stale approval still requires review.
+
+Cases are bounded to 64 KiB, 256 steps, 16 projections and 16 explicit arguments per call. The CLI compares every step in order using a single state per revision. It does not use binary search on possibly reconverging states.
+
+## Review and automation
+
+| Exit | JSON verdict | Meaning |
+| --- | --- | --- |
+| 0 | `equivalent_observations` | All declared observations matched and no approval was stale |
+| 0 | `intended_change` | Every difference matched an exact before-and-after approval |
+| 1 | `needs_review` | An observation changed without matching approval, or an expected transition did not occur |
+| 4 | `missing_coverage` | Execution or projection was incomplete, even if the earlier steps agreed |
+
+Require successful JSON parsing and schema version 1 before using a verdict. Invalid command lines, malformed cases, compilation errors and filesystem failures report diagnostics on stderr and exit nonzero without a verdict.
+
+The JSON report lists `inputs`, a `compared` flag for each, `steps_compared`, `watch`, `differences`, `first_difference`, `first_review`, `last_compared_step_equal` and `missing`. Observation indices start at zero. `first_review` can follow an approved first difference. A stale approval can require review even if the two observed values agree. `repro` is an argument vector for the same working directory, with `slime` on PATH. BLAKE3 digests identify the input case and each source file or resolved package lock graph.
+
+Use `--prefix PATH` to save the ordered steps through the first review item, or through the first difference for a fully approved change. The CLI keeps applicable approvals and refuses to overwrite existing files. Re-run the same command with the new `--case PATH` and omit `--prefix` to verify the shorter example. This preserves the original setup and preceding steps. It does not search arbitrary subsets.
+
+Coverage is limited to the chosen VM projections. Missing functions, incompatible inputs, non-finite values, traps and unrecorded capabilities stop the comparison. Modules with foreign calls, secrets or fast math are excluded. The CLI does not infer expected behavior, instrument a deployed program, select recordings automatically, or replay arbitrary provider histories, world tapes or `.slimerun` files.
+
+## From a session to a regression
+
+Use `--reduce PATH` for a shorter case. It requires a complete comparison with a review item. It saves nothing for missing coverage, a fully approved change or equivalent observations. Each trial creates two new VMs. The search keeps the review step, all preceding steps with approvals, and the exact values of **every** watched field on both sides at the review step. A trap or a different first review disqualifies a trial. The original report still covers the entire input.
+
+The search tries contiguous blocks and then individual steps, in order, with a limit of 128 trials. The JSON `reduction` object gives the path, prefix length, retained count, trial count and whether the search finished. Multiple equivalent histories can exist. The result makes no claim of global minimality.
+
+When the original behavior is the contract you want to keep, pass the reduced case to `--keep-baseline PATH`. This explicit choice generates a Slime test containing calls and assertions for every watched value after each retained step. It appends the proposed source in memory to the root package entry or standalone file, checks both versions and requires a pass on the baseline and a failure at a generated assertion on the candidate. It writes a new test snippet only after both checks succeed. Append the snippet to the module that declares the step functions. The test needs neither the case file nor the CLI recording at run time.
+
+Both commands return **1** for a reproduced unapproved difference. Check the JSON verdict and `reduction` or `verified_test` before using the output. Existing files are never overwritten. Generated assertions currently support integer and boolean inputs and observations, record fields and array indices. Mixed approvals, stdout, floating-point values and expressions the type checker cannot represent are excluded. For an intentional change, use exact approvals instead of freezing prior behavior.
+
+The [application test](../bench/v06/diff/run.py) inserts 192 rejected requests and one subsequent purchase around Shop's A, B, retry-A sequence. The reducer keeps all three purchases in 40 trials. Dropping B would still trigger a double charge but produce different balances. The test checks ledger, stock, reservations, status and amount at all three steps. The identical Shop regression also fails when a replacement returns status 200 and the correct amount without updating inventory or the ledger. Studio checks node kind and undo history after both the edit and undo. Each generated test runs independently on copies of both versions with `slime test --offline --no-record` on the VM and JIT.

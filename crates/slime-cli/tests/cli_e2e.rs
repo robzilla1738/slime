@@ -703,6 +703,56 @@ fn build_help_and_test_failures_are_actionable() {
 }
 
 #[test]
+fn test_json_compile_errors_use_stdout_and_preserve_locations() {
+    use slime_lsp::json::{parse_json, JsonValue};
+
+    let dir = unique_tmp("test_compile_json");
+    let source = "// café\npub fn invalid() -> i32 { false }\n";
+    fs::write(dir.join("bad.slime"), source).expect("standalone source");
+    let pkg = dir.join("pkg");
+    fs::create_dir(&pkg).expect("package directory");
+    fs::write(
+        pkg.join("slime.toml"),
+        "[package]\nname = \"pkg\"\n[lib]\npath = \"lib.slime\"\n",
+    ).expect("package manifest");
+    fs::write(pkg.join("lib.slime"), source).expect("package source");
+    let offset = source.find("false").expect("bad expression") as f64;
+    for (input, file) in [("bad.slime", "bad.slime"), ("pkg", "lib.slime")] {
+        let result = run_slime(&["test", input, "--json"], Some(&dir));
+        assert_eq!(result.status.code(), Some(1), "{input}: {result:?}");
+        assert!(result.stderr.is_empty(), "{input}: {result:?}");
+        let output = std::str::from_utf8(&result.stdout).expect("UTF-8 diagnostics");
+        let diagnostics = parse_json(output).expect("JSON diagnostics on stdout");
+        let [diagnostic] = diagnostics.as_array().expect("diagnostic array") else {
+            panic!("{input}: {output}");
+        };
+        assert_eq!(
+            diagnostic.get("code").and_then(JsonValue::as_str),
+            Some("E0301")
+        );
+        let span = diagnostic.get("primary_span").expect("primary span");
+        let path = span.get("file").and_then(JsonValue::as_str).expect("source filename");
+        assert_eq!(
+            Path::new(path).file_name().and_then(|name| name.to_str()),
+            Some(file)
+        );
+        assert_eq!(span.get("start_line"), Some(&JsonValue::Number(2.0)));
+        assert_eq!(span.get("start_byte"), Some(&JsonValue::Number(offset)));
+        assert_eq!(span.get("end_byte"), Some(&JsonValue::Number(offset + 5.0)));
+    }
+
+    let human = run_slime(&["test", "bad.slime"], Some(&dir));
+    assert_eq!(human.status.code(), Some(1));
+    assert!(human.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&human.stderr).contains("bad.slime:2:"));
+
+    let missing = run_slime(&["test", "missing.slime", "--json"], Some(&dir));
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(missing.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("failed to read"));
+}
+
+#[test]
 fn cost_queries_agree_with_the_open_editor_buffer() {
     use slime_lsp::{json::parse_json, JsonValue, LspServer};
     let tmp = unique_tmp("cost");

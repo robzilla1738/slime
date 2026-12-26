@@ -1,0 +1,30 @@
+// A stockroom refill leaves dense row order different from slot order.
+@copy
+struct Bin { quantity: u32 }
+
+struct Inventory { bins: table<Bin> }
+
+@export
+pub fn stock(mut state: Inventory, n: u32) {
+    let mut bins = table.<Bin>.with_capacity(n)
+    for i in 0u32..n {
+        let _ = bins.try_insert(Bin { quantity: i })
+    }
+    bins.retain_mut(|mut bin| { bin.quantity != 1u32 })
+    let _ = bins.try_insert(Bin { quantity: 100u32 })
+    state.bins = bins
+}
+
+@export
+@no_alloc
+pub fn clear_all(mut state: Inventory) {
+    state.bins.retain_mut(|mut bin| { bin.quantity < 0u32 })
+}
+
+@export
+@no_alloc
+pub fn refill(mut state: Inventory, n: u32) {
+    for i in 0u32..n {
+        let _ = state.bins.try_insert(Bin { quantity: i })
+    }
+}

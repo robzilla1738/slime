@@ -1,0 +1,42 @@
+Before change
+AssertionError [ERR_ASSERTION]: Error: gpu nearest round(0.5) expected 1 got 0 at lane 0
+First attempt (lane 5 was negative zero)
+AssertionError [ERR_ASSERTION]: Error: gpu nearest round(0) expected 0 got 0 at lane 5
+Final build
+running 2 tests
+test reject_non_web_compute ... ok
+{"backend":"cpu","roundingValues":8228,"widths":[1,2,3,4]}
+{"vendor":"apple","n":100003,"steps":129,"uploads":3200616,"downloads":3200096,"maps":1,"submits":3,"dispatches":129,"rounding":{"backend":"gpu","roundingValues":8228,"widths":[1,2,3,4]}}
+test compute_loader_is_opt_in_and_preserves_library_exports ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.17s
+running 4 tests
+test reject_invalid_map_signatures ... ok
+test multiple_pointwise_entries_share_helpers_and_avoid_explicit_bindings ... ok
+test particle_kernel_and_layout ... ok
+test rounding_keeps_ties_and_signed_zero ... ok
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.82s
+running 4 tests
+test t22_pre_naga_derivative_uniformity_and_binding_collision ... ok
+test t22_cpu_gpu_dual_kernel_and_flat_interpolate ... ok
+test t22_40_shaders_validate_across_wgsl_spirv_msl_hlsl ... ok
+test t22_metal3_physical_gpu_readback_parity ... ok
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.17s
+running 10 tests
+test reducer_isolates_saturating_multiply_from_wrapping_fault ... ok
+test invalidated_row_loan_spans_follow_the_use_and_the_write ... ok
+test all_eight_row_survival_masks ... ok
+test differential_with_saturating_multiply ... ok
+test differential_pipelines ... ok
+test rounding_quarter_steps_across_backends ... ok
+test source_campaign::mixed_source_programs ... ok
+test exact_powers_across_backends ... ok
+test scalar_math_across_backends ... ok
+test owned_row_loans_across_backends ... ok
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.14s
+fbdc8a9759130f9700ab05c56acfc0d1c8327847932957bef84ba9649aa23218  target/release/slime
+a052014be49fe1508ccec45802b4812a51b34ccc32599394a600ee4a503c753b  bench/v06/conformance/round.slime
+25e31979743c95bbff78f5e27a2ffdc4987c72167658ab0c78945a3d6a309c67  target/round16/before/round.wgsl
+b3351a2c1e3c727bd6d0c5224e9de33cf5548f4c7e31cf9120f334182e99d451  target/round16/before/round.wasm
+d80aa77b0d77b79ec1d7c8ebb07369e87117a52aff5e4858223ca241404895d4  target/round16/after/round.wgsl
+b3351a2c1e3c727bd6d0c5224e9de33cf5548f4c7e31cf9120f334182e99d451  target/round16/after/round.wasm
+2a4962dd3e796b91b5bae8fe052d5d44dcf5a37d0eb85c3548fa4799a87e610c  target/round16/orbit/index.html

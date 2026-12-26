@@ -1278,6 +1278,15 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 self.current_span = *span;
                 let (c, _) = self.eval_operand_scalar(cond, *span)?;
                 let is_false = self.builder.ins().icmp_imm_s(IntCC::Equal, c, 0);
+                if *code == TrapCode::Panic {
+                    if let Some(op) = slime_mir::trap::task_status_for_assert(self.module, self.func, block, stmt_idx) {
+                        let (status, _) = self.eval_operand_scalar(&op, *span)?;
+                        let child = self.value_as_u64(status, false);
+                        let zero = self.builder.ins().iconst(types::I64, 0);
+                        self.emit_trap_if_ops(is_false, *code, TrapOperandKind::TaskFailure, child, zero, *span)?;
+                        return Ok(false);
+                    }
+                }
                 if *code == TrapCode::InvalidRefinement {
                     if let Some((op, ty)) =
                         slime_mir::refinement_operand_for_assert(self.func, block, stmt_idx, cond)
@@ -1896,6 +1905,14 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             }
             Terminator::Trap { code, span } => {
                 self.current_span = *span;
+                if *code == TrapCode::Panic {
+                    if let Some(op) = slime_mir::trap::task_status_for_trap(self.module, self.func, *span) {
+                        let (status, _) = self.eval_operand_scalar(&op, *span)?;
+                        let child = self.value_as_u64(status, false);
+                        let zero = self.builder.ins().iconst(types::I64, 0);
+                        return self.emit_trap_now_ops(*code, TrapOperandKind::TaskFailure, child, zero, *span);
+                    }
+                }
                 self.emit_trap_now(*code, *span)?;
                 Ok(())
             }

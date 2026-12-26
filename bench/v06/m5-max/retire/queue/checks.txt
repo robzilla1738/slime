@@ -1,0 +1,43 @@
+AddressSanitizer on generated IR and C, UB sanitizer on C. Then plain IR followed by an intentionally broken queue wrap.
+35 generated functions annotated
+                 U ___asan_report_load4
+                 U ___asan_report_load8
+                 U ___asan_report_load_n
+                 U ___asan_report_store4
+                 U ___asan_report_store8
+                 U ___asan_report_store_n
+20196 W2 prefix cases passed
+2048 W2 mixed cases passed
+60 W2 queue edge cases passed
+20196 W2 prefix cases passed
+2048 W2 mixed cases passed
+60 W2 queue edge cases passed
+Assertion failed: (out.tail == (out.head + free_count) % out.slot_capacity), function check, file prefix.c, line 92.
+20196 W2 prefix cases passed
+2048 W2 mixed cases passed
+mutant rejected: 134
+Selected Cargo test results
+Running unittests src/lib.rs (target/debug/build/slime-llvm/5e7f62fe68d971b2/out/slime_llvm-5e7f62fe68d971b2)
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+Running tests/differential.rs (target/debug/build/slime-llvm/a183085dc2d63493/out/differential-a183085dc2d63493)
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.60s
+Running unittests src/lib.rs (target/debug/build/slime-lower/14981ebe8deb0762/out/slime_lower-14981ebe8deb0762)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/aggregate_drop.rs (target/debug/build/slime-lower/c99bfb02110a265a/out/aggregate_drop-c99bfb02110a265a)
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.68s
+Running tests/columns.rs (target/debug/build/slime-lower/b876dc3aab4932f1/out/columns-b876dc3aab4932f1)
+test result: ok. 8 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 5.15s
+Running tests/ticket04_differential_fuzz.rs (target/debug/build/slime-lower/9d92067bace65f09/out/ticket04_differential_fuzz-9d92067bace65f09)
+test mixed_compaction_crosses_block_boundaries ... ok
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.65s
+SHA-256
+a0d35f8124a60f186dcf98509b5411f10072dde768f0205ee7f70c3db2663cb0  target/release/slime
+70c31500ea562cfb50dabae31f87b27812ff1b7ac6a1d4c33c53ec8e1a06b891  target/queue06/base/libw2_stable_filter.o
+584010c5980e2cb11e159809461b206fcfe52e7002bf29bf1a5d554fa01b0f86  target/queue06/edge/libw2_stable_filter.o
+670c98ec2554ef514af5f4ac7ed4ba86363cd50719cc83406a9563bb7a1a6222  target/queue06/edge-harness
+c124b6791ce1554b57afe68cc5847f85b882c7248373c3d114cd87f74badb450  target/queue06/base-harness
+3192d697a4c84bda19772100aef14190cfb0b9c9c0b010cf6916916cae4e2543  target/queue06/run
+34ab3c16684eb4250ea57ce3188d5165f5d4ca03eb55e96a8d5935151cdf650c  bench/v06/retire/prefix.c
+5b3a99b4f5ec24f97644cdf1eb53a8206e700a63cd62c83fd7a64f9abc7360b2  crates/slime-llvm/src/table_retain.rs
+fb12cf905951ae9644373fde700b3f89a16005128c64d17cf16b85e859b11181  crates/slime-llvm/src/retain_compact.rs
+0bbeebf876f74f46a9011d6a7809abacdf64ebc9e2cd00627b22c128a6e1f37f  w2_stable_filter.wasm

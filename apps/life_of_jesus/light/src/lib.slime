@@ -1,0 +1,521 @@
+//! Orthographic camera, directional shadow map and deferred miniature shading.
+
+use sculpt.{Triangle, unit, normal}
+
+pub const FOCUS: f32 = 1.55
+
+pub const RADIUS: f32 = 3.1
+
+pub const MAP_SIZE: i32 = 1024
+
+@copy
+pub struct Camera {
+    pub right: vec3,
+    pub down: vec3,
+    pub front: vec3,
+    pub width: f32,
+    pub center: f32,
+}
+
+pub fn camera(direction: vec3) -> Camera {
+    let front = unit(direction)
+    let right = normal(vec3(0.0, 1.0, 0.0), front)
+    Camera { right, down: normal(right, front), front, width: RADIUS, center: FOCUS }
+}
+
+pub fn is_night(ch: i32) -> bool {
+    ch == 1 || ch == 2 || ch == 9
+}
+
+pub fn sun(ch: i32) -> Camera {
+    if ch == 10 {
+        return camera(vec3(0.62, 0.8, -0.75))
+    }
+    if ch == 11 || ch == 12 {
+        return camera(vec3(0.28, 0.82, -0.5))
+    }
+    if is_night(ch) {
+        return camera(vec3(-0.63, 1.0, -0.56))
+    }
+    camera(vec3(-0.85, 1.0, 0.60))
+}
+
+pub fn view(angle: f32, pitch: f32, ch: i32, close: bool) -> Camera {
+    let mut cam = camera(vec3(-angle.sin() * pitch.cos(), pitch.sin(), angle.cos() * pitch.cos()))
+    if close {
+        cam.width = match ch {
+            1 => 2.04,
+            2 => 1.31,
+            3 => 1.75,
+            4 => 1.685,
+            5 => 1.83,
+            7 => 1.54,
+            9 => 2.14,
+            10 => 1.92,
+            11 => 1.61,
+            12 => 2.02,
+            _ => 1.80,
+        }
+        cam.center = match ch {
+            2 => 0.795,
+            4 => 1.17,
+            10 => 1.60,
+            12 => 1.69,
+            _ => 1.06,
+        }
+    }
+    cam
+}
+
+fn project(p: vec3, cam: Camera, scale: f32) -> vec3 {
+    let v = p - vec3(0.0, cam.center, 0.0)
+    vec3((cam.width + v.dot(cam.right)) * scale, (cam.width + v.dot(cam.down)) * scale, v.dot(cam.front))
+}
+
+@copy
+pub struct Surface {
+    pub depth: f32,
+    pub nx: f32,
+    pub ny: f32,
+    pub nz: f32,
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+}
+
+pub fn raster(faces: [Triangle], cam: Camera, size: i32, mut pixels: [Surface], mut shadow: [f32], shadow_pass: bool, first: usize, offset: f32, sample: vec2) {
+    let scale = size.to_f32() * (0.5 / cam.width)
+    if shadow_pass {
+        shadow.fill(-100.0)
+    } else {
+        for i in 0..size * size {
+            pixels[i].depth = -100.0
+        }
+    }
+    for index in 0usize..faces.len() {
+        let f = faces[index]
+        let rise = vec3(0.0, if index >= first {
+            offset
+        } else {
+            0.0
+        }, 0.0)
+        let a = project(f.a + rise, cam, scale)
+        let b = project(f.b + rise, cam, scale)
+        let c = project(f.c + rise, cam, scale)
+        let l = max(0, min(a.x, min(b.x, c.x)).trunc_i32())
+        let r = min(size, max(a.x, max(b.x, c.x)).trunc_i32() + 1)
+        let t = max(0, min(a.y, min(b.y, c.y)).trunc_i32())
+        let bot = min(size, max(a.y, max(b.y, c.y)).trunc_i32() + 1)
+        let ab = b - a
+        let ac = c - a
+        let det = ab.x * ac.y - ab.y * ac.x
+        if abs(det) < 0.0001 || r <= l || bot <= t {
+            continue
+        }
+        let ux = ac.y / det
+        let uy = -ac.x / det
+        let vx = -ab.y / det
+        let vy = ab.x / det
+        for y in t..bot {
+            let dy = y.to_f32() + sample.y - a.y
+            let dx = l.to_f32() + sample.x - a.x
+            let mut u = ux * dx + uy * dy
+            let mut v = vx * dx + vy * dy
+            for x in l..r {
+                if u >= -0.00001 && v >= -0.00001 && u + v <= 1.00001 {
+                    let z = a.z + u * ab.z + v * ac.z
+                    let i = y * size + x
+                    if shadow_pass {
+                        if z > shadow[i] {
+                            shadow[i] = z
+                        }
+                    } else if z > pixels[i].depth {
+                        let n = f.na * (1.0 - u - v) + f.nb * u + f.nc * v
+                        pixels[i] = Surface { depth: z, nx: n.x, ny: n.y, nz: n.z, r: f.pigment.x, g: f.pigment.y, b: f.pigment.z }
+                    }
+                }
+                u += ux
+                v += vx
+            }
+        }
+    }
+}
+
+pub fn sat(v: f32) -> f32 {
+    clamp(v, 0.0, 1.0)
+}
+
+pub fn ramp(a: f32, b: f32, v: f32) -> f32 {
+    let t = sat((v - a) / (b - a))
+    t * t * (3.0 - 2.0 * t)
+}
+
+pub fn hash(x: i32, y: i32) -> f32 {
+    let i = x.wrapping_mul(374761393).wrapping_add(y.wrapping_mul(668265263))
+    let n = (i ^ i >> 13).wrapping_mul(1274126177)
+    ((n ^ n >> 16) & 0xffffff).to_f32() / 16777216.0
+}
+
+fn visibility(map: [f32], source: Camera, pos: vec3, n: vec3) -> f32 {
+    let p = project(pos + n * 0.009, source, MAP_SIZE.to_f32() * (0.5 / RADIUS))
+    let i = p.x.trunc_i32()
+    let j = p.y.trunc_i32()
+    if i < 2 || i >= MAP_SIZE - 2 || j < 2 || j >= MAP_SIZE - 2 {
+        return 1.0
+    }
+    let mut lit = 0.0
+    for dy in -1..2 {
+        for dx in -1..2 {
+            if p.z + 0.009 >= map[(j + dy) * MAP_SIZE + i + dx] {
+                lit += 1.0
+            }
+        }
+    }
+    lit / 9.0
+}
+
+fn occlusion(pixels: [Surface], size: i32, x: i32, y: i32, depth: f32, n: vec3, diameter: f32) -> f32 {
+    let mut sum = 0.0
+    let step = max(size / 220, 1)
+    if min(x, y) < 4 * step || max(x, y) >= size - 4 * step {
+        return 1.0
+    }
+    let unit_size = diameter / size.to_f32()
+    let offsets = [1, 0, -1, 0, 1, -3, -1, 3, 4, 2, -4, -2]
+    for i in 0i32..12 {
+        let dx = offsets[i] * step
+        let dy = offsets[(i + 3) % 12] * step
+        let dz = pixels[(y + dy) * size + x + dx].depth - depth
+        if abs(dz) < 0.64 {
+            let d = vec3(dx.to_f32() * unit_size, dy.to_f32() * unit_size, dz)
+            sum += max(0.0, n.dot(d) / max(d.len(), 0.001) - 0.055) * (1.0 - 1.45 * abs(dz))
+        }
+    }
+    max(0.32, 1.0 - 0.107 * sum)
+}
+
+pub fn lamp(ch: i32) -> vec3 {
+    if ch == 1 {
+        return vec3(1.38, 1.06, 1.02)
+    }
+    if ch == 9 {
+        return vec3(1.08, 1.02, 0.85)
+    }
+    vec3(-0.112, 0.641, 0.97)
+}
+
+fn fire(p: vec3, n: vec3) -> f32 {
+    let d = max(0.002, p.len_sq())
+    (0.19 + 0.81 * sat(n.dot(p) / d.sqrt())) / (0.09 + d)
+}
+
+pub fn shade(pixels: [Surface], shadow: [f32], cam: Camera, source: Camera, ch: i32, x: i32, y: i32, size: i32, q: vec2) -> vec3 {
+    let s = pixels[y * size + x]
+    if s.r > 1.0 {
+        return vec3(1.17, max(0.71, s.g), max(0.38, s.b))
+    }
+    let p = vec3(0.0, cam.center, 0.0) + (cam.right * q.x - cam.down * q.y) * cam.width + cam.front * s.depth
+    let mut n = unit(vec3(s.nx, s.ny, s.nz))
+    if n.dot(cam.front) < 0.0 {
+        n = n * -1.0
+    }
+    let ao = occlusion(pixels, size, x, y, s.depth, vec3(n.dot(cam.right), n.dot(cam.down), n.dot(cam.front)), 2.0 * cam.width)
+    let light = visibility(shadow, source, p, n)
+    let diffuse = sat(n.dot(source.front)) * light
+    let sky = 0.55 + 0.45 * n.y
+    let rim = 1.0 - sat(n.dot(cam.front))
+    let grain = hash(x, y) - 0.5
+    let mut albedo = vec3(s.r, s.g, s.b) * (1.0 + 0.076 * grain)
+    if size > 500 {
+        let stone = noise(vec2(p.x * 22.0 + p.z * 19.0, p.y * 27.0 + p.z * 8.0))
+        let fibre = noise(vec2(p.x * 124.0 + p.z * 77.0, p.y * 10.0 + p.z * 15.0))
+        albedo *= 0.926 + 0.086 * stone + 0.062 * fibre
+    }
+    let mut bounce = vec3(0.45, 0.34, 0.26) + vec3(0.16, 0.34, 0.60) * sky
+    let mut key = vec3(0.59, 0.50, 0.34)
+    let mut reflection = vec3(1.0, 0.78, 0.45) * (rim * rim * (0.055 + 0.24 * diffuse))
+    if is_night(ch) {
+        bounce = vec3(0.15, 0.15, 0.22) + vec3(0.22, 0.32, 0.55) * sky
+        key = vec3(0.49, 0.55, 0.59)
+        let mut heat = fire(lamp(ch) - p, n)
+        if ch == 9 {
+            heat += fire(vec3(-1.08, 1.02, 0.85) - p, n)
+        }
+        if ch == 1 {
+            let town = ramp(0.0, -1.2, p.z)
+            heat += town * (0.08 + 0.06 * (5.0 * p.x + p.y * 4.0).sin()) * (1.0 - 0.87 * sky)
+        }
+        bounce += vec3(1.0, 0.50, 0.16) * (heat / (0.95 + heat * 0.62))
+        if ch == 1 {
+            let fill = vec3(-0.63, 1.85, 0.61) - p
+            bounce += vec3(0.54, 0.56, 0.62) * (0.38 + 0.62 * sat(n.dot(vec3(0.44, 0.41, 0.76)))) / (1.0 + 2.3 * fill.len_sq())
+        }
+        reflection = vec3(0.58, 0.77, 1.0) * (rim * rim * (0.055 + 0.27 * diffuse))
+    } else if ch == 10 {
+        bounce *= 0.78
+        key = vec3(0.95, 0.55, 0.36)
+    }
+    if ch == 11 || ch == 12 {
+        bounce += vec3(0.24, 0.19, 0.125) * (0.45 + sky)
+        reflection *= 2.0
+    }
+    let silk = sq(sq(sq(sat(n.dot(unit(cam.front + source.front))))))
+    if ch == 2 || ch == 9 {
+        let wick = if ch == 2 {
+            vec3(1.42, 1.53, -0.89)
+        } else {
+            vec3(0.64, 2.07, -1.19)
+        }
+        let side = vec3(abs(p.x), p.y, p.z)
+        let warmth = 1.0 / (1.0 + (wick - side).len_sq() * 6.0)
+        bounce += vec3(0.79, 0.39, 0.13) * warmth
+    }
+    if ch == 1 || ch == 2 {
+        let scatter = ramp(0.04, -0.44, p.y)
+        bounce += vec3(0.14, 0.18, 0.23) * scatter
+    }
+    if ch == 10 {
+        bounce += vec3(0.41, 0.21, 0.085) * (sat(n.x) * 0.56 + rim * rim)
+    }
+    reflection += key * (light * silk * 0.075)
+    let color = albedo * (bounce * ao + key * (diffuse * (ao * 0.45 + 0.55))) + reflection
+    let haze = ramp(-0.15, -2.95, s.depth) * 0.235
+    let mist = if is_night(ch) {
+        vec3(0.35, 0.48, 0.73)
+    } else {
+        vec3(1.0, 0.87, 0.67)
+    }
+    color * (1.0 - haze) + mist * haze
+}
+
+fn noise(q: vec2) -> f32 {
+    let i = q.x.floor().trunc_i32()
+    let j = q.y.floor().trunc_i32()
+    let a = ramp(0.0, 1.0, q.x - i.to_f32())
+    let b = ramp(0.0, 1.0, q.y - j.to_f32())
+    let u = hash(i, j) * (1.0 - a) + hash(i + 1, j) * a
+    let v = hash(i, j + 1) * (1.0 - a) + hash(i + 1, j + 1) * a
+    u + (v - u) * b
+}
+
+pub fn cloud(p: vec2) -> f32 {
+    let mut q = p
+    let mut value = 0.0
+    let mut weight = 0.52
+    for i in 0..5 {
+        value += weight * noise(q)
+        q = vec2(q.x * 1.71 - q.y * 1.27, q.y * 1.71 + q.x * 1.27)
+        weight *= 0.5
+    }
+    value
+}
+
+pub fn sq(x: f32) -> f32 {
+    x * x
+}
+
+pub fn flare(x: f32, width: f32) -> f32 {
+    1.0 / (1.0 + sq(x / width))
+}
+
+pub fn stars(p: vec2, radius: f32) -> f32 {
+    let i = p.x.floor().trunc_i32()
+    let j = p.y.floor().trunc_i32()
+    let seed = hash(i, j)
+    if seed < 0.48 {
+        return 0.0
+    }
+    let dx = p.x - i.to_f32() - (hash(i - 682, j + 731) * 0.74 + 0.13)
+    let dy = p.y - j.to_f32() - (hash(i + 641, j - 289) * 0.74 + 0.13)
+    let d = (dx * dx + dy * dy) / sq(radius * seed)
+    let w = seed * seed
+    w * w * (1.1 * ramp(1.5, 0.05, d) + 0.19 / (1.0 + d * 0.08))
+}
+
+fn bethlehem(p: vec2) -> vec3 {
+    let d = p.len()
+    let x = abs(p.x)
+    let y = abs(p.y)
+    let stem = if p.y < 0.0 {
+        0.33
+    } else {
+        0.19
+    }
+    let rays = flare(x, 0.002) * ramp(stem, 0.0, y) + flare(y, 0.0018) * ramp(0.16, 0.0, x)
+    let fine = flare(x - y, 0.00145) * ramp(0.128, 0.0, d)
+    let core = 0.014 / (0.001 + x + y * 0.25) + 0.009 / (0.001 + y + x * 0.24)
+    let glow = vec3(1.0, 0.55, 0.15) * (flare(d, 0.044) * 0.65 + flare(d, 0.18) * 0.17)
+    glow + vec3(1.0, 0.87, 0.56) * (rays * 1.3 + fine * 0.89 + sq(core) * 0.85)
+}
+
+pub fn sky(q: vec2, ch: i32, angle: f32) -> vec3 {
+    let night = is_night(ch)
+    let storm = ch == 10
+    let light = ch == 11 || ch == 12
+    let p = q - vec2(angle * 0.42 + (ch - 1).to_f32() * 1.728, 0.0)
+    let altitude = ramp(-0.11, 1.0, q.y)
+    let wash = cloud(vec2(p.x * 2.8 + 63.0, p.y * 6.0))
+    let mut zenith = vec3(0.08, 0.35, 0.61)
+    let mut horizon = vec3(1.12, 0.82, 0.53)
+    let mut vapor = vec3(0.95, 0.88, 0.81)
+    if night {
+        zenith = vec3(0.009, 0.037, 0.122)
+        horizon = vec3(0.24, 0.40, 0.63)
+        vapor = vec3(0.39, 0.51, 0.68)
+    } else if storm {
+        zenith = vec3(0.085, 0.052, 0.11)
+        horizon = vec3(0.98, 0.44, 0.18)
+        vapor = vec3(0.11, 0.13, 0.21)
+    } else if light {
+        zenith = vec3(0.14, 0.40, 0.67)
+        horizon = vec3(1.04, 0.85, 0.55)
+        vapor = vec3(1.0, 0.99, 0.95)
+    }
+    let mut color = horizon + (zenith - horizon) * altitude.sqrt()
+    let coverage = ramp(0.4, 0.83, wash) * if night {
+        0.32
+    } else {
+        0.85
+    }
+    color += (vapor - color) * coverage
+    if night {
+        color += vec3(0.76, 0.85, 1.0) * (stars(p * 27.0, 0.049) + 0.43 * stars(p * 65.0, 0.075))
+    } else if !storm {
+        let ray = q - if light {
+            vec2(0.0, 0.55)
+        } else if ch == 5 {
+            vec2(-0.33, 0.41)
+        } else if ch == 6 {
+            vec2(-0.52, 0.49)
+        } else {
+            vec2(0.44, 0.43)
+        }
+        let d = ray.len()
+        let direction = ray / max(0.001, d)
+        let beam = noise(direction * 6.0) * 0.72 + noise(direction * 16.0) * 0.28
+        let shafts = (0.19 + sq(beam) * 0.74) * flare(d, 0.29)
+        let sun = ramp(0.062, 0.046, d) * 0.62 + 0.48 * flare(d, 0.084)
+        color += vec3(1.0, 0.76, 0.36) * (shafts + sun)
+        if light {
+            let bank = cloud(vec2(q.x * 5.7, q.y * 10.1))
+            let silver = ramp(0.20, 0.53, q.y) * ramp(0.48, 0.83, bank) * ramp(0.06, 0.34, d)
+            color += (vec3(1.0, 0.95, 0.82) - color) * silver
+        }
+    }
+    for i in 0i32..3 {
+        let layer = i.to_f32()
+        let line = 0.018 - layer * 0.105 + 0.24 * cloud(vec2(p.x * 4.5, layer * 3.3)) + 0.083 * q.x.abs()
+        if q.y < line {
+            let hue = if night {
+                vec3(0.065, 0.13, 0.25)
+            } else if storm {
+                vec3(0.17, 0.09, 0.13)
+            } else {
+                vec3(0.29, 0.38, 0.47)
+            }
+            let slope = cloud(vec2(p.x * 11.7 - q.y * 3.4, layer * 3.3 + q.y * 6.4))
+            let low = ramp(line, line - 0.22, q.y)
+            let haze = 0.51 - 0.19 * layer + 0.32 * low + 0.14 * (slope - 0.5)
+            let face = hue + (horizon - hue) * haze
+            color += (face - color) * ramp(line, line - 0.013, q.y)
+        }
+    }
+    if ch == 1 || ch == 2 {
+        color += bethlehem(q - vec2(0.067 - 0.22 * angle.sin(), 0.625))
+    }
+    color
+}
+
+pub fn glass(p: vec2, scene: vec3) -> vec3 {
+    let r = p.len()
+    let z = max(0.0, 1.0 - r * r).sqrt()
+    let f = sq(sq(1.0 - z))
+    let normal = vec3(p.x, p.y, z)
+    let reflected = normal * (2.0 * z) - vec3(0.0, 0.0, 1.0)
+    let x = reflected.x
+    let y = reflected.y
+    let k = reflected.z
+    let left = ramp(-0.34, -0.81, p.x)
+    let right = ramp(0.38, 0.93, p.x)
+    let key = ramp(0.17, 0.02, abs(k + 0.27)) * ramp(0.14, 0.52, y) * left
+    let glint = flare(k + 0.33, 0.043) * ramp(0.12, 0.43, y) * left
+    let strip = ramp(0.077, 0.016, abs(k + 0.55)) * ramp(0.59, 0.08, abs(y - 0.15)) * right
+    let side = (flare(k + 0.64, 0.13) + 0.29 * flare(k + 0.28, 0.08)) * (left + right) * ramp(0.75, 0.25, abs(y))
+    let top = ramp(0.61, 1.0, p.y) * (flare(k + 0.71, 0.22) + flare(k + 0.29, 0.037) * ramp(0.5, -0.45, x))
+    let rim = flare(r - 0.994, 0.004) + 0.42 * flare(r - 0.967, 0.006)
+    let frost = 0.2 + 0.63 * sq(p.y) + 0.41 * abs(p.x * p.y)
+    let specular = vec3(0.74, 0.88, 1.0) * (key * 0.37 + glint * 0.71 + side * 0.38 + top * 0.29 + rim * frost + f * 0.50)
+    let gold = vec3(1.0, 0.77, 0.50) * (strip * 0.51 + right * flare(r - 0.983, 0.011) * 0.54 + ramp(-0.58, -0.82, p.y) * 0.098)
+    let reflection = vec3(0.76, 0.86, 1.0) * (0.41 * ramp(0.049, 0.01, abs(k + 0.14)) * ramp(0.24, 0.06, abs(y - 0.71)) * left + 0.9 * flare(k + 0.69, 0.012) * ramp(0.35, 0.06, abs(y - 0.22)) * left + 0.78 * flare(r - 0.986, 0.003) * ramp(0.22, 0.045, abs(p.x + 0.53)) * sat(p.y))
+    let transmission = 1.0 - 0.65 * ramp(0.86, 1.0, r) - 0.21 * flare(r - 0.98, 0.009)
+    scene * transmission + specular + gold + reflection
+}
+
+fn byte(v: f32) -> u32 {
+    (255.0 * sat(v) + 0.5).trunc_i32().to_u32()
+}
+
+pub fn pack(c: vec3, alpha: f32) -> u32 {
+    byte(c.x) | byte(c.y) << 8u32 | byte(c.z) << 16u32 | byte(alpha) << 24u32
+}
+
+pub const BLOOM: i32 = 128
+
+const AREA: i32 = 16384
+
+pub fn scatter(pixels: [Surface], size: i32, mut field: [f32]) {
+    for y in 0..BLOOM {
+        for x in 0..BLOOM {
+            let a = x * size / BLOOM
+            let b = y * size / BLOOM
+            let step = size / (BLOOM * 2)
+            let mut sum = 0.0
+            for i in 0..2 {
+                for j in 0..2 {
+                    let s = pixels[(b + i * step) * size + a + j * step]
+                    if s.depth > -8.0 && s.r > 1.0 {
+                        sum += s.r * 0.25
+                    }
+                }
+            }
+            field[y * BLOOM + x] = sum
+        }
+    }
+    let offsets = [0, AREA, AREA * 2, AREA * 3]
+    for pass in 0i32..4 {
+        let origin = offsets[pass]
+        let dest = offsets[(pass + 1) % 4]
+        let span = if pass < 2 {
+            3
+        } else {
+            10
+        }
+        let step = if pass % 2 == 0 {
+            1
+        } else {
+            BLOOM
+        }
+        for i in 0..AREA {
+            let mut sum = 0.0
+            for j in -span..span + 1 {
+                sum += field[origin + clamp(i + j * step, 0, AREA - 1)] * (span + 1 - abs(j)).to_f32()
+            }
+            field[dest + i] = sum / sq((span + 1).to_f32())
+        }
+    }
+}
+
+fn sample_glow(field: [f32], at: i32) -> f32 {
+    field[at] * 1.78 + field[at + 2 * AREA] * 0.48
+}
+
+pub fn bloom(q: vec2, field: [f32]) -> vec3 {
+    let x = clamp((q.x + 1.0) * 64.0 - 0.5, 0.0, 126.999)
+    let y = clamp((1.0 - q.y) * 64.0 - 0.5, 0.0, 126.999)
+    let i = y.trunc_i32() * BLOOM + x.trunc_i32()
+    let u = x - x.floor()
+    let v = y - y.floor()
+    let a = sample_glow(field, i) * (1.0 - u) + sample_glow(field, i + 1) * u
+    let b = sample_glow(field, i + BLOOM) * (1.0 - u) + sample_glow(field, i + BLOOM + 1) * u
+    vec3(1.0, 0.50, 0.10) * (a + (b - a) * v)
+}

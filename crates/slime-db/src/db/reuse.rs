@@ -18,6 +18,43 @@ pub(super) struct Reuse {
 }
 
 impl Reuse {
+    /// An inferred capability can change on a body-only edit. Its direct
+    /// consumers also own function-value types containing that requirement.
+    pub(super) fn invalidate_caps(
+        &mut self,
+        hir: &HirModule,
+        previous: &slime_check::CheckResult,
+        changed: impl IntoIterator<Item = DefId>,
+        rev_deps: &BTreeMap<String, BTreeSet<String>>,
+    ) -> BTreeSet<String> {
+        let mut invalid = BTreeSet::new();
+        if self.skip_module || self.ranges.is_empty() {
+            return invalid;
+        }
+        for id in previous.changed_capability_contracts(hir, changed, self.def_remap.as_ref()) {
+            let key = fn_key(hir, &hir.fns[&id]);
+            if let Some(users) = rev_deps.get(&key) {
+                invalid.extend(users.iter().cloned());
+            }
+            invalid.insert(key);
+        }
+        if !invalid.is_empty() {
+            for (id, f) in &hir.fns {
+                if invalid.contains(&fn_key(hir, f)) {
+                    self.ids.remove(id);
+                }
+            }
+            for test in &hir.tests {
+                if invalid.contains(&format!("test:{}", test.name)) {
+                    self.ids.remove(&test.def_id);
+                }
+            }
+            self.keys.retain(|key| !invalid.contains(key));
+            self.ranges.retain(|(id, _, _)| self.ids.contains(id));
+        }
+        invalid
+    }
+
     fn add(&mut self, key: String, id: DefId, old: &Range<u32>, new: &Range<u32>) {
         if old.len() == new.len() {
             self.keys.insert(key);

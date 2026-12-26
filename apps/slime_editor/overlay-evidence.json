@@ -1,0 +1,430 @@
+{
+  "host": [
+    "darwin",
+    "arm64"
+  ],
+  "project": "packages/rate_limiter",
+  "sourceSHA256": "330fabf6bf15f941f2b4a6eb8a5385f3bf0a6f4513fc70d76f1816bca6cd04e6",
+  "filesSHA256": {
+    "server.mjs": "21a5fe9ed07c48dd96043dd204c70516f102da2060679b25a5479d439ce57a1f",
+    "highlight.slime": "0707120e2f6a86bde081fd4506c5dc7974f96f71a6539613d614e12b8cf6cabf",
+    "index.html": "be4f2d47305881fd9c407ed77093a2d0e85b8420084e2ce1a3707f38242a8804",
+    "editor.css": "e8f14d17e174a60262b70971826a4633985cbfc96cd442f55e1051a0188abbd1",
+    "app.mjs": "b89f7849724c04b4547382f1963d16c15ccf705e228a03745312ce12cb756441",
+    "verify.mjs": "456997f33e2b08a612e48ec95bdde4722175b8cb36c10794632584270f395d0d"
+  },
+  "wasmSHA256": "3273a36ab31671bab038f89a7c9b2c68fa59ec0a9b041840d9b1ae0506d4d1dd",
+  "service": {
+    "node": "v26.15.1",
+    "nodeBinaryBytes": 33640,
+    "serverBytes": 14808,
+    "slimeBinaryBytes": 26770176,
+    "slimeSHA256": "a489b749d940a80df29b29731810da1b9076e7d54dc2045ae1702cfa55291ce9",
+    "peakResidentBytes": 65699840,
+    "sampledPeakHeapBytes": 10188384,
+    "checks": [
+      {
+        "elapsedMs": 6.907459000000017,
+        "stdinBytes": 2802,
+        "stdoutBytes": 3169,
+        "version": 1,
+        "reused": false,
+        "sampledResidentBytes": 7176192
+      },
+      {
+        "elapsedMs": 1.040166999999201,
+        "stdinBytes": 2469,
+        "stdoutBytes": 2916,
+        "version": 2,
+        "reused": false,
+        "sampledResidentBytes": 8470528
+      },
+      {
+        "elapsedMs": 0.48666600000069593,
+        "stdinBytes": 2477,
+        "stdoutBytes": 2735,
+        "version": 3,
+        "reused": true,
+        "sampledResidentBytes": 8568832
+      },
+      {
+        "elapsedMs": 0.833042000000205,
+        "stdinBytes": 2469,
+        "stdoutBytes": 2916,
+        "version": 4,
+        "reused": false,
+        "sampledResidentBytes": 8650752
+      },
+      {
+        "elapsedMs": 0.3605829999996786,
+        "stdinBytes": 2477,
+        "stdoutBytes": 2735,
+        "version": 5,
+        "reused": true,
+        "sampledResidentBytes": 8683520
+      },
+      {
+        "elapsedMs": 0.4767499999998108,
+        "stdinBytes": 2523,
+        "stdoutBytes": 2735,
+        "version": 6,
+        "reused": true,
+        "sampledResidentBytes": 8699904
+      },
+      {
+        "elapsedMs": 0.5741250000010041,
+        "stdinBytes": 2523,
+        "stdoutBytes": 2735,
+        "version": 7,
+        "reused": true,
+        "sampledResidentBytes": 8699904
+      },
+      {
+        "elapsedMs": 0.37137500000062573,
+        "stdinBytes": 2523,
+        "stdoutBytes": 2735,
+        "version": 8,
+        "reused": true,
+        "sampledResidentBytes": 8716288
+      },
+      {
+        "elapsedMs": 0.46225000000049477,
+        "stdinBytes": 2532,
+        "stdoutBytes": 2737,
+        "version": 9,
+        "reused": true,
+        "sampledResidentBytes": 8732672
+      },
+      {
+        "elapsedMs": 0.3462920000001759,
+        "stdinBytes": 2504,
+        "stdoutBytes": 2737,
+        "version": 10,
+        "reused": true,
+        "sampledResidentBytes": 8732672
+      }
+    ],
+    "readyMs": 603.6770420000001,
+    "nodeFiles": {
+      "measurableObjects": 67,
+      "missingObjects": 390,
+      "bytes": 116813640
+    },
+    "languageServers": 1
+  },
+  "requests": [
+    {
+      "phase": "cold",
+      "route": "/",
+      "status": 200,
+      "method": "GET",
+      "uploadBytes": 0,
+      "raw": 4350,
+      "gzip": 1631,
+      "brotli": 1299
+    },
+    {
+      "phase": "cold",
+      "route": "/editor.css",
+      "status": 200,
+      "method": "GET",
+      "uploadBytes": 0,
+      "raw": 7009,
+      "gzip": 2496,
+      "brotli": 2134
+    },
+    {
+      "phase": "cold",
+      "route": "/app.mjs",
+      "status": 200,
+      "method": "GET",
+      "uploadBytes": 0,
+      "raw": 12239,
+      "gzip": 4113,
+      "brotli": 3577
+    },
+    {
+      "phase": "cold",
+      "route": "/highlight.mjs",
+      "status": 200,
+      "method": "GET",
+      "uploadBytes": 0,
+      "raw": 3804,
+      "gzip": 1247,
+      "brotli": 1090
+    },
+    {
+      "phase": "cold",
+      "route": "/slime_host.383ad35402b0d3e9787d035cb10090cb752e2b49f5c7cd61fa03c8be37680cc0.mjs",
+      "status": 200,
+      "method": "GET",
+      "uploadBytes": 0,
+      "raw": 40720,
+      "gzip": 10807,
+      "brotli": 9554
+    },
+    {
+      "phase": "cold",
+      "route": "/project",
+      "status": 200,
+      "method": "POST",
+      "uploadBytes": 2,
+      "raw": 74,
+      "gzip": 90,
+      "brotli": 78
+    },
+    {
+      "phase": "cold",
+      "route": "/highlight.wasm",
+      "status": 200,
+      "method": "GET",
+      "uploadBytes": 0,
+      "raw": 8925,
+      "gzip": 3543,
+      "brotli": 2934
+    },
+    {
+      "phase": "cold",
+      "route": "/open",
+      "status": 200,
+      "method": "POST",
+      "uploadBytes": 8,
+      "raw": 2339,
+      "gzip": 772,
+      "brotli": 716
+    },
+    {
+      "phase": "cold",
+      "route": "/check",
+      "status": 200,
+      "method": "POST",
+      "uploadBytes": 2256,
+      "raw": 363,
+      "gzip": 249,
+      "brotli": 217
+    },
+    {
+      "phase": "edit",
+      "route": "/check",
+      "status": 200,
+      "method": "POST",
+      "uploadBytes": 2248,
+      "raw": 526,
+      "gzip": 336,
+      "brotli": 287
+    },
+    {
+      "phase": "edit",
+      "route": "/check",
+      "status": 200,
+      "method": "POST",
+      "uploadBytes": 2256,
+      "raw": 362,
+      "gzip": 249,
+      "brotli": 217
+    },
+    {
+      "phase": "edit",
+      "route": "/check",
+      "status": 200,
+      "method": "POST",
+      "uploadBytes": 2248,
+      "raw": 526,
+      "gzip": 336,
+      "brotli": 287
+    },
+    {
+      "phase": "edit",
+      "route": "/check",
+      "status": 200,
+      "method": "POST",
+      "uploadBytes": 2256,
+      "raw": 362,
+      "gzip": 249,
+      "brotli": 217
+    },
+    {
+      "phase": "edit",
+      "route": "/check",
+      "status": 200,
+      "method": "POST",
+      "uploadBytes": 2302,
+      "raw": 362,
+      "gzip": 247,
+      "brotli": 218
+    },
+    {
+      "phase": "edit",
+      "route": "/save",
+      "status": 200,
+      "method": "POST",
+      "uploadBytes": 2379,
+      "raw": 78,
+      "gzip": 90,
+      "brotli": 68
+    },
+    {
+      "phase": "edit",
+      "route": "/check",
+      "status": 200,
+      "method": "POST",
+      "uploadBytes": 2302,
+      "raw": 362,
+      "gzip": 248,
+      "brotli": 217
+    },
+    {
+      "phase": "edit",
+      "route": "/open",
+      "status": 200,
+      "method": "POST",
+      "uploadBytes": 8,
+      "raw": 2385,
+      "gzip": 799,
+      "brotli": 735
+    },
+    {
+      "phase": "edit",
+      "route": "/check",
+      "status": 200,
+      "method": "POST",
+      "uploadBytes": 2302,
+      "raw": 362,
+      "gzip": 247,
+      "brotli": 218
+    },
+    {
+      "phase": "controls",
+      "route": "/check",
+      "status": 200,
+      "method": "POST",
+      "uploadBytes": 2311,
+      "raw": 362,
+      "gzip": 248,
+      "brotli": 216
+    },
+    {
+      "phase": "controls",
+      "route": "/save",
+      "status": 409,
+      "method": "POST",
+      "uploadBytes": 2388,
+      "raw": 72,
+      "gzip": 87,
+      "brotli": 68
+    },
+    {
+      "phase": "controls",
+      "route": "/open",
+      "status": 200,
+      "method": "POST",
+      "uploadBytes": 8,
+      "raw": 2364,
+      "gzip": 788,
+      "brotli": 727
+    },
+    {
+      "phase": "controls",
+      "route": "/check",
+      "status": 200,
+      "method": "POST",
+      "uploadBytes": 2281,
+      "raw": 362,
+      "gzip": 248,
+      "brotli": 215
+    }
+  ],
+  "browser": {
+    "pageRequests": [
+      "/",
+      "/editor.css",
+      "/app.mjs",
+      "/highlight.mjs",
+      "/slime_host.383ad35402b0d3e9787d035cb10090cb752e2b49f5c7cd61fa03c8be37680cc0.mjs",
+      "/project",
+      "/highlight.wasm",
+      "/open",
+      "/check",
+      "/check",
+      "/check",
+      "/check",
+      "/check",
+      "/check",
+      "/save",
+      "/check",
+      "/open",
+      "/check",
+      "/check",
+      "/save",
+      "/open",
+      "/check"
+    ],
+    "sampledPeakHeapBytes": 1101736,
+    "sampledPeakProcessRSSSum": 1253261312,
+    "peakResidentBytes": null,
+    "allocationRate": null,
+    "wasmVirtualReservation": null,
+    "gpuBufferBytes": 0,
+    "gpuTextures": 0,
+    "compositorMemory": null,
+    "version": "Chrome/159.0.8154.113",
+    "startupMs": 108.80000001192093,
+    "checkRoundtripMs": {
+      "samples": 8,
+      "p50": 2.300000011920929,
+      "p95": 9.600000023841858,
+      "p99": 9.600000023841858
+    },
+    "editToResultMs": {
+      "samples": 2,
+      "p50": 51.19999998807907,
+      "p95": 52.60000002384186,
+      "p99": 52.60000002384186
+    },
+    "highlightMs": {
+      "samples": 7,
+      "p50": 1,
+      "p95": 18.900000005960464,
+      "p99": 18.900000005960464
+    },
+    "wasmPages": 3,
+    "wasmPeakPayloadBytes": 17632,
+    "wasmRetainedDocumentBytes": 0
+  },
+  "cold": {
+    "raw": 79823,
+    "gzip": 24948,
+    "brotli": 21599,
+    "uploadBytes": 2266
+  },
+  "complete": {
+    "raw": 85148,
+    "gzip": 27749,
+    "brotli": 24063,
+    "uploadBytes": 20567
+  },
+  "client": {
+    "raw": 77047,
+    "gzip": 23837,
+    "brotli": 20588,
+    "uploadBytes": 0
+  },
+  "acceptance": {
+    "diagnosed": "E0301",
+    "range": {
+      "start": 492,
+      "end": 505
+    },
+    "undo": true,
+    "redo": true,
+    "save": true,
+    "reopen": true,
+    "conflictPreserved": true
+  },
+  "allRequests": {
+    "raw": 88308,
+    "gzip": 29120,
+    "brotli": 25289,
+    "uploadBytes": 27555
+  }
+}

@@ -1,0 +1,147 @@
+# All cases require a complete sibling-order search. Broken alternatives
+# return the expected scalar on ordinary dispatch, then fail under reordering.
+# Control is an independent, nonfailing input for the original and the repair.
+
+[publish_rate]
+sample = ["u64:3", "u64:14"]
+control = ["u64:1", "u64:42"]
+trap = "Panic"
+orders = 1
+source = """
+// Publish the new sampling period before either sensor computes its rate.
+// The default one-second clock is already initialized.
+pub fn publish_rate(period: u64) -> u64 {
+    let clock = AtomicU64.new(if period == 1u64 { period } else { 0u64 })
+    let total = AtomicU64.new(0u64)
+    tasks {
+        spawn { let _a = total.fetch_add(12u64 / clock.load()) }
+        spawn { let _b = total.fetch_add(30u64 / clock.load()) }
+    }
+    clock.store(period)
+    total.load()
+}
+"""
+old = """tasks {
+        spawn { let _a = total.fetch_add(12u64 / clock.load()) }
+        spawn { let _b = total.fetch_add(30u64 / clock.load()) }
+    }
+    clock.store(period)"""
+fix = """clock.store(period)
+    tasks {
+        spawn { let _a = total.fetch_add(12u64 / clock.load()) }
+        spawn { let _b = total.fetch_add(30u64 / clock.load()) }
+    }"""
+wrong = [
+  """tasks {
+        spawn { clock.store(period)
+            let _a = total.fetch_add(12u64 / clock.load()) }
+        spawn { let _b = total.fetch_add(30u64 / clock.load()) }
+    }""",
+  """tasks {
+        spawn { clock.store(period)
+            let _a = total.fetch_add(12u64 / clock.load()) }
+        spawn { let _b = total.fetch_add(30u64 / max(1u64, clock.load())) }
+    }""",
+]
+
+[ticket_pair]
+sample = ["u64:40", "u64:81"]
+control = ["u64:0", "u64:1"]
+trap = "AssertFailed"
+orders = 1
+source = """
+// At restart both writers cached the same ticket. Fresh runs use
+// consecutive reservations. Either worker can claim the next ticket.
+pub fn ticket_pair(base: u64) -> u64 {
+    let next = AtomicU64.new(base)
+    let left = AtomicU64.new(0u64)
+    let right = AtomicU64.new(0u64)
+    let cached = next.load()
+    tasks {
+        spawn { left.store(if base == 0u64 { next.fetch_add(1u64) } else { cached }) }
+        spawn { right.store(if base == 0u64 { next.fetch_add(1u64) } else { cached }) }
+    }
+    assert left.load() != right.load()
+    left.load() + right.load()
+}
+"""
+old = """spawn { left.store(if base == 0u64 { next.fetch_add(1u64) } else { cached }) }
+        spawn { right.store(if base == 0u64 { next.fetch_add(1u64) } else { cached }) }"""
+fix = """spawn { left.store(next.fetch_add(1u64)) }
+        spawn { right.store(next.fetch_add(1u64)) }"""
+wrong = [
+  """spawn { left.store(cached)
+            let _advance = next.fetch_add(1u64) }
+        spawn { right.store(next.fetch_add(1u64)) }""",
+  """spawn { left.store(next.fetch_add(1u64)) }
+        spawn { right.store(max(cached + 1u64, next.fetch_add(1u64))) }""",
+]
+
+[flush_tree]
+sample = ["u64:7", "u64:12"]
+control = ["u64:0", "u64:5"]
+trap = "AssertFailed"
+orders = 3
+source = """
+// Publish one total for a compressed block once both nested stripes
+// and the outer trailer have joined. Empty blocks contain only a header.
+pub fn flush_tree(bytes: u64) -> u64 {
+    if bytes == 0u64 { return 5u64 }
+    let count = AtomicU64.new(0u64)
+    let published = AtomicU64.new(0u64)
+    published.store(count.load())
+    tasks {
+        spawn {
+            tasks {
+                spawn { let _body = count.fetch_add(bytes) }
+                spawn { let _head = count.fetch_add(3u64) }
+            }
+        }
+        spawn { let _tail = count.fetch_add(2u64) }
+    }
+    assert published.load() > 0u64
+    published.load()
+}
+"""
+old = """published.store(count.load())
+    tasks {
+        spawn {
+            tasks {
+                spawn { let _body = count.fetch_add(bytes) }
+                spawn { let _head = count.fetch_add(3u64) }
+            }
+        }
+        spawn { let _tail = count.fetch_add(2u64) }
+    }"""
+fix = """tasks {
+        spawn {
+            tasks {
+                spawn { let _body = count.fetch_add(bytes) }
+                spawn { let _head = count.fetch_add(3u64) }
+            }
+        }
+        spawn { let _tail = count.fetch_add(2u64) }
+    }
+    published.store(count.load())"""
+wrong = [
+  """tasks {
+        spawn {
+            tasks {
+                spawn { let _body = count.fetch_add(bytes) }
+                spawn { let _head = count.fetch_add(3u64) }
+            }
+        }
+        spawn { let _tail = count.fetch_add(2u64)
+            published.store(count.load()) }
+    }""",
+  """tasks {
+        spawn {
+            tasks {
+                spawn { let _body = count.fetch_add(bytes) }
+                spawn { let _head = count.fetch_add(3u64)
+                    published.store(count.load()) }
+            }
+        }
+        spawn { let _tail = published.fetch_add(2u64) }
+    }""",
+]

@@ -2425,6 +2425,29 @@ pub fn render_regression_test_typed(
     test_label_override: Option<&str>,
     body: &str,
 ) -> String {
+    render_test_with_clock(token, param_names, param_types, test_label_override, body, None)
+}
+
+pub fn render_test_with_clock(
+    token: &ReplayToken,
+    param_names: &[&str],
+    param_types: &[&str],
+    test_label_override: Option<&str>,
+    body: &str,
+    clock: Option<&crate::clock::ClockTape>,
+) -> String {
+    render_test_with_guards(token, param_names, param_types, test_label_override, body, clock, None)
+}
+
+pub fn render_test_with_guards(
+    token: &ReplayToken,
+    param_names: &[&str],
+    param_types: &[&str],
+    test_label_override: Option<&str>,
+    body: &str,
+    clock: Option<&crate::clock::ClockTape>,
+    releases: Option<&crate::releases::ReleaseGuard>,
+) -> String {
     let mut out = String::new();
     let label = match test_label_override {
         Some(custom) => custom.to_owned(),
@@ -2435,6 +2458,14 @@ pub fn render_regression_test_typed(
     };
     out.push_str("test ");
     write_escaped_slime_string(&mut out, &label);
+    if let Some(tape) = clock {
+        out.push_str(" uses { Clock } replay ");
+        write_escaped_slime_string(&mut out, &tape.encode());
+    }
+    if let Some(guard) = releases {
+        out.push_str(" releases ");
+        write_escaped_slime_string(&mut out, &guard.encode());
+    }
     out.push_str(" {\n");
 
     for (i, arg) in token.args.iter().enumerate() {

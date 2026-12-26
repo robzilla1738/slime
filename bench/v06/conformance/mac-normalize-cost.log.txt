@@ -1,0 +1,196 @@
+Normalization cost on Apple M5 Max, macOS 27.2.1 arm64, AC power
+Apple clang version 21.0.0 (clang-2100.5.3.3)
+
+The same Slime fixture was emitted from two preserved compilers. The manifest
+in both cases mapped unit_vec4_ to input, output and count slots 0, 1 and 2 and
+a 64-lane workgroup. Previous MSL calls metal::normalize. Release MSL calls
+the length/quotient helper with a small-length branch. The timed corpus
+consists of ordinary finite lanes with magnitudes from 0.125 to below 2.
+All input vectors took the ordinary path. The separate untimed four-vector
+probe includes eight signed-zero lanes while all four lengths are nonzero.
+
+The runner generates a fresh copy of the same rows in each process with
+xorshift32 and fixed seed 0x2606. Each variant reads the same resident
+16 MiB input and writes a separate resident 16 MiB output. It alternates
+which kernel dispatches first and waits for each command to complete.
+The recorded GPU command-buffer times exclude compilation, allocation,
+input generation and validation. The independent host reference uses
+binary32 scalar squares, sequential addition, sqrtf and per-lane division
+with contraction disabled. Differences between the hardware and host include
+all arithmetic steps. The observed ULP counts apply to this input distribution.
+
+Reproduce from the repository root in fish with the preserved binaries below.
+
+mkdir -p target/normalize06/cost
+target/inference06/previous build bench/v06/conformance/normalize-cost.slime --lib --emit-shaders --out target/normalize06/cost/previous
+target/inference06/release build bench/v06/conformance/normalize-cost.slime --lib --emit-shaders --out target/normalize06/cost/release
+xcrun clang -fobjc-arc -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -Werror -framework Metal -framework Foundation bench/v06/conformance/normalize-cost.m -o target/normalize06/cost/measure
+for run in 1 2 3
+    target/normalize06/cost/measure target/normalize06/cost/previous/normalize_cost.msl target/normalize06/cost/release/normalize_cost.msl
+end
+
+SHA-256
+fc816f858274f34ae31920bcc89b6e9c66a067c0b621f952fa2b8d14d6cce653  target/inference06/previous
+e805c57b772c35d0dd70bb05ec933d3fef5decdfe45af8555e44d2636439ae08  target/inference06/release
+c185a679696c5785261652f293837daa37871ea39a1346f966bf0a15caa02548  target/normalize06/cost/previous/normalize_cost.msl
+ec07e9de4e1a0e27765c38bf73c826f267ecab11084cadb52d3e6d63799089dc  target/normalize06/cost/release/normalize_cost.msl
+143418c271c8a5e8e52d39ede9a35158ee18c9f06f26f864a6eb45f8525d214b  bench/v06/conformance/normalize-cost.slime
+c6a933a730389a3c2da9f654f7fb263240bf78464d52888ab25da370c180db10  bench/v06/conformance/normalize-cost.m
+
+run previous_median_us release_median_us previous_p95_us release_p95_us median_paired_release_over_previous
+1 98.375 98.438 99.167 99.500 1.000421
+2 98.375 98.375 100.000 101.250 1.001272
+3 98.292 98.396 101.125 99.708 1.000636
+
+Median of all 120 paired ratios: 1.001054. Sessions 2 and 3
+included faster pairs near 71 us and individual spikes above 100 us.
+Timing variation exceeds the observed median gap. The raw checks show
+bit-identical results between the two shaders on this sample, including
+signs of zero. These timings cover the ordinary-length path.
+
+Run 1
+device=Apple M5 Max rows=1048576 fields=4 workgroup=64 warmups=8 trials=40 seed=0x2606
+trial=1 first=previous previous_us=98.125 release_us=97.625
+trial=2 first=release previous_us=98.375 release_us=98.125
+trial=3 first=previous previous_us=98.250 release_us=98.625
+trial=4 first=release previous_us=98.625 release_us=98.750
+trial=5 first=previous previous_us=97.750 release_us=98.542
+trial=6 first=release previous_us=97.833 release_us=99.500
+trial=7 first=previous previous_us=98.458 release_us=98.792
+trial=8 first=release previous_us=98.583 release_us=97.708
+trial=9 first=previous previous_us=98.625 release_us=98.000
+trial=10 first=release previous_us=99.167 release_us=98.542
+trial=11 first=previous previous_us=100.167 release_us=98.375
+trial=12 first=release previous_us=98.250 release_us=101.250
+trial=13 first=previous previous_us=98.500 release_us=98.375
+trial=14 first=release previous_us=98.000 release_us=99.250
+trial=15 first=previous previous_us=98.125 release_us=98.417
+trial=16 first=release previous_us=99.000 release_us=98.333
+trial=17 first=previous previous_us=98.375 release_us=97.875
+trial=18 first=release previous_us=98.375 release_us=98.500
+trial=19 first=previous previous_us=98.833 release_us=98.375
+trial=20 first=release previous_us=98.417 release_us=98.875
+trial=21 first=previous previous_us=98.250 release_us=99.750
+trial=22 first=release previous_us=99.333 release_us=98.583
+trial=23 first=previous previous_us=97.708 release_us=98.375
+trial=24 first=release previous_us=98.875 release_us=97.833
+trial=25 first=previous previous_us=98.250 release_us=98.250
+trial=26 first=release previous_us=98.250 release_us=98.500
+trial=27 first=previous previous_us=98.500 release_us=98.375
+trial=28 first=release previous_us=98.000 release_us=98.125
+trial=29 first=previous previous_us=98.250 release_us=97.875
+trial=30 first=release previous_us=98.458 release_us=97.750
+trial=31 first=previous previous_us=98.667 release_us=98.750
+trial=32 first=release previous_us=98.250 release_us=97.542
+trial=33 first=previous previous_us=98.500 release_us=98.958
+trial=34 first=release previous_us=98.333 release_us=98.833
+trial=35 first=previous previous_us=98.333 release_us=99.250
+trial=36 first=release previous_us=98.917 release_us=98.458
+trial=37 first=previous previous_us=98.708 release_us=98.500
+trial=38 first=release previous_us=98.792 release_us=98.083
+trial=39 first=previous previous_us=97.750 release_us=99.167
+trial=40 first=release previous_us=97.917 release_us=98.167
+ordinary previous_vs_host lanes=4194304 numerical=1697070 signed_zero=0 nonfinite=0 beyond_one_ulp=50342 max_ulp=3
+ordinary release_vs_host lanes=4194304 numerical=1697070 signed_zero=0 nonfinite=0 beyond_one_ulp=50342 max_ulp=3
+ordinary release_vs_previous lanes=4194304 numerical=0 signed_zero=0 nonfinite=0 beyond_one_ulp=0 max_ulp=0
+zero_lanes previous_vs_host lanes=16 numerical=0 signed_zero=0 nonfinite=0 beyond_one_ulp=0 max_ulp=0
+zero_lanes release_vs_host lanes=16 numerical=0 signed_zero=0 nonfinite=0 beyond_one_ulp=0 max_ulp=0
+zero_lanes release_vs_previous lanes=16 numerical=0 signed_zero=0 nonfinite=0 beyond_one_ulp=0 max_ulp=0
+
+Run 2
+device=Apple M5 Max rows=1048576 fields=4 workgroup=64 warmups=8 trials=40 seed=0x2606
+trial=1 first=previous previous_us=70.875 release_us=101.125
+trial=2 first=release previous_us=97.958 release_us=101.250
+trial=3 first=previous previous_us=100.000 release_us=97.875
+trial=4 first=release previous_us=99.083 release_us=98.125
+trial=5 first=previous previous_us=97.917 release_us=98.542
+trial=6 first=release previous_us=70.958 release_us=114.792
+trial=7 first=previous previous_us=70.750 release_us=101.000
+trial=8 first=release previous_us=98.375 release_us=97.875
+trial=9 first=previous previous_us=98.875 release_us=98.417
+trial=10 first=release previous_us=98.417 release_us=98.125
+trial=11 first=previous previous_us=98.333 release_us=98.750
+trial=12 first=release previous_us=98.917 release_us=99.750
+trial=13 first=previous previous_us=99.500 release_us=71.333
+trial=14 first=release previous_us=98.333 release_us=94.042
+trial=15 first=previous previous_us=98.833 release_us=98.000
+trial=16 first=release previous_us=98.500 release_us=99.375
+trial=17 first=previous previous_us=99.708 release_us=98.625
+trial=18 first=release previous_us=98.250 release_us=98.042
+trial=19 first=previous previous_us=98.375 release_us=98.500
+trial=20 first=release previous_us=99.042 release_us=98.208
+trial=21 first=previous previous_us=98.292 release_us=98.250
+trial=22 first=release previous_us=99.250 release_us=98.583
+trial=23 first=previous previous_us=130.875 release_us=98.042
+trial=24 first=release previous_us=71.667 release_us=71.000
+trial=25 first=previous previous_us=98.833 release_us=98.167
+trial=26 first=release previous_us=98.375 release_us=98.542
+trial=27 first=previous previous_us=98.917 release_us=98.125
+trial=28 first=release previous_us=98.708 release_us=98.958
+trial=29 first=previous previous_us=99.375 release_us=114.250
+trial=30 first=release previous_us=71.042 release_us=80.458
+trial=31 first=previous previous_us=98.333 release_us=98.583
+trial=32 first=release previous_us=98.208 release_us=98.333
+trial=33 first=previous previous_us=98.500 release_us=99.625
+trial=34 first=release previous_us=98.333 release_us=98.333
+trial=35 first=previous previous_us=98.333 release_us=98.542
+trial=36 first=release previous_us=97.875 release_us=98.833
+trial=37 first=previous previous_us=103.583 release_us=99.208
+trial=38 first=release previous_us=71.083 release_us=96.833
+trial=39 first=previous previous_us=70.500 release_us=71.500
+trial=40 first=release previous_us=70.875 release_us=71.042
+ordinary previous_vs_host lanes=4194304 numerical=1697070 signed_zero=0 nonfinite=0 beyond_one_ulp=50342 max_ulp=3
+ordinary release_vs_host lanes=4194304 numerical=1697070 signed_zero=0 nonfinite=0 beyond_one_ulp=50342 max_ulp=3
+ordinary release_vs_previous lanes=4194304 numerical=0 signed_zero=0 nonfinite=0 beyond_one_ulp=0 max_ulp=0
+zero_lanes previous_vs_host lanes=16 numerical=0 signed_zero=0 nonfinite=0 beyond_one_ulp=0 max_ulp=0
+zero_lanes release_vs_host lanes=16 numerical=0 signed_zero=0 nonfinite=0 beyond_one_ulp=0 max_ulp=0
+zero_lanes release_vs_previous lanes=16 numerical=0 signed_zero=0 nonfinite=0 beyond_one_ulp=0 max_ulp=0
+
+Run 3
+device=Apple M5 Max rows=1048576 fields=4 workgroup=64 warmups=8 trials=40 seed=0x2606
+trial=1 first=previous previous_us=98.625 release_us=98.625
+trial=2 first=release previous_us=101.167 release_us=97.958
+trial=3 first=previous previous_us=101.125 release_us=99.542
+trial=4 first=release previous_us=100.625 release_us=80.375
+trial=5 first=previous previous_us=98.292 release_us=98.542
+trial=6 first=release previous_us=98.000 release_us=99.542
+trial=7 first=previous previous_us=98.792 release_us=98.250
+trial=8 first=release previous_us=98.125 release_us=99.000
+trial=9 first=previous previous_us=98.375 release_us=98.000
+trial=10 first=release previous_us=97.625 release_us=98.292
+trial=11 first=previous previous_us=215.000 release_us=98.750
+trial=12 first=release previous_us=98.000 release_us=98.292
+trial=13 first=previous previous_us=98.375 release_us=98.250
+trial=14 first=release previous_us=99.000 release_us=98.250
+trial=15 first=previous previous_us=98.750 release_us=98.417
+trial=16 first=release previous_us=98.250 release_us=98.375
+trial=17 first=previous previous_us=99.833 release_us=98.583
+trial=18 first=release previous_us=97.958 release_us=71.500
+trial=19 first=previous previous_us=70.792 release_us=98.125
+trial=20 first=release previous_us=98.500 release_us=98.250
+trial=21 first=previous previous_us=98.917 release_us=98.625
+trial=22 first=release previous_us=98.292 release_us=97.792
+trial=23 first=previous previous_us=97.667 release_us=98.625
+trial=24 first=release previous_us=97.625 release_us=98.875
+trial=25 first=previous previous_us=98.083 release_us=98.875
+trial=26 first=release previous_us=98.625 release_us=122.625
+trial=27 first=previous previous_us=98.125 release_us=99.083
+trial=28 first=release previous_us=98.625 release_us=99.125
+trial=29 first=previous previous_us=98.250 release_us=98.708
+trial=30 first=release previous_us=97.875 release_us=98.500
+trial=31 first=previous previous_us=97.750 release_us=98.417
+trial=32 first=release previous_us=97.833 release_us=98.375
+trial=33 first=previous previous_us=99.500 release_us=119.458
+trial=34 first=release previous_us=71.042 release_us=87.958
+trial=35 first=previous previous_us=70.875 release_us=70.875
+trial=36 first=release previous_us=98.750 release_us=70.875
+trial=37 first=previous previous_us=98.083 release_us=99.708
+trial=38 first=release previous_us=98.083 release_us=97.750
+trial=39 first=previous previous_us=98.625 release_us=98.250
+trial=40 first=release previous_us=98.292 release_us=98.000
+ordinary previous_vs_host lanes=4194304 numerical=1697070 signed_zero=0 nonfinite=0 beyond_one_ulp=50342 max_ulp=3
+ordinary release_vs_host lanes=4194304 numerical=1697070 signed_zero=0 nonfinite=0 beyond_one_ulp=50342 max_ulp=3
+ordinary release_vs_previous lanes=4194304 numerical=0 signed_zero=0 nonfinite=0 beyond_one_ulp=0 max_ulp=0
+zero_lanes previous_vs_host lanes=16 numerical=0 signed_zero=0 nonfinite=0 beyond_one_ulp=0 max_ulp=0
+zero_lanes release_vs_host lanes=16 numerical=0 signed_zero=0 nonfinite=0 beyond_one_ulp=0 max_ulp=0
+zero_lanes release_vs_previous lanes=16 numerical=0 signed_zero=0 nonfinite=0 beyond_one_ulp=0 max_ulp=0

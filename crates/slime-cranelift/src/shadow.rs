@@ -323,6 +323,15 @@ impl ShadowVerifier {
         id
     }
 
+    #[cfg(test)]
+    pub(crate) fn freed_bases(&self) -> Vec<usize> {
+        self.retired
+            .iter()
+            .filter(|r| r.reason == RetireReason::Freed)
+            .map(|r| r.base)
+            .collect()
+    }
+
     fn push_retired(&mut self, entry: RetiredRegion) {
         if self.retired.len() == RETIRED_CAP {
             self.retired.pop_front();

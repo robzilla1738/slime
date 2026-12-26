@@ -401,6 +401,8 @@ impl Checkpoint {
 /// Recorded execution trace backed by a CoW checkpoint ring.
 #[derive(Clone)]
 pub struct SessionTrace {
+    /// VM scalar observations by event step. Native byte traces leave this empty.
+    pub scalars: BTreeMap<u64, ScalarStore>,
     /// Session metadata.
     pub metadata: SessionMeta,
     /// Initial CoW memory image before step 0.
@@ -411,11 +413,28 @@ pub struct SessionTrace {
     pub ops: Vec<TraceOp>,
 }
 
+/// Exact runtime values. Register and frame IDs are independent of addresses
+/// assigned to the debugger's virtual memory image.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScalarStore {
+    /// Invocation that performed the write.
+    pub frame: u64,
+    /// Invocation that owns the storage, or zero for a global.
+    pub owner: u64,
+    /// Storage slot within the owning frame.
+    pub slot: u32,
+    /// Value immediately before the store, if initialized.
+    pub before: Option<slime_replay::vm_trace::Scalar>,
+    /// Value committed by the store.
+    pub after: slime_replay::vm_trace::Scalar,
+}
+
 impl SessionTrace {
     /// Create a new trace with `mem_len` bytes of zero-initialized CoW memory.
     pub fn new(metadata: SessionMeta, mem_len: usize) -> Self {
         let initial_mem = PagedMemory::new(mem_len);
         Self {
+            scalars: BTreeMap::new(),
             metadata,
             initial_mem,
             checkpoints: Vec::new(),

@@ -5,6 +5,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::diagnostic::{Diagnostic, Suggestion};
 use crate::source::{FileId, SourceFile, SourceMap, Span};
 
+// Keep the edit anchor on a real label. Workspace linking and incremental
+// edits already remap these spans, including edits before a UTF-8 binding.
+const STRING_ORIGIN: &str = "borrowed string initialized here";
+
+impl Diagnostic {
+    /// Mark a simple inferred string view whose initializer may be copied.
+    pub fn with_string_snapshot(self, initializer: Span) -> Self {
+        self.with_secondary(initializer, STRING_ORIGIN)
+    }
+}
+
 /// Optional semantic context harvested from HIR/check/index tables to enrich fix synthesis.
 #[derive(Clone, Debug, Default)]
 pub struct FixContext {
@@ -344,6 +355,9 @@ fn synthesize_one(
             span,
             "retain_mut",
         )],
+        // Cloning a write target would redirect the write to a temporary.
+        // The paired use diagnostic can instead snapshot a string at its origin.
+        "E0404" if msg.contains("holds an active") => Vec::new(),
         "E0404" | "E_ALIAS_CONFLICT" => vec![Suggestion::needs_review(
             "copy or clone the overlapping argument, or separate the accesses sequentially",
             span,
@@ -361,6 +375,26 @@ fn synthesize_one(
             span,
             "Id<Self>",
         )],
+        // Copying at the use would still read an expired owner.
+        "E0409" if msg.starts_with("borrowed view outlives local")
+            || msg == "a spawned task cannot return a borrowed value" => Vec::new(),
+        "E0409" if msg.contains("was invalidated by mutation/refill") => {
+            let Some(origin) = diag.labels.iter().find(|l| l.message == STRING_ORIGIN) else {
+                return Vec::new();
+            };
+            if origin.span.file != span.file || origin.span.end > span.start {
+                return Vec::new();
+            }
+            let value = file.slice(origin.span);
+            if snippet.is_empty() || value.is_empty() {
+                return Vec::new();
+            }
+            vec![Suggestion::needs_review(
+                "allocate a string copy before mutation and borrow the copy",
+                origin.span,
+                format!("String.from({value}); let {snippet} = {snippet}.as_str()"),
+            )]
+        }
         "E0409" | "E_BORROW_ESCAPE" => vec![Suggestion::needs_review(
             "return an owned value instead of a borrowed view",
             span.shrink_to_end(),

@@ -1,0 +1,120 @@
+// FIPS 180-4 SHA-256, using the same constants as slime-net.
+@no_alloc
+fn compress(mut state: [u32; 8], input: [u8], start: usize) {
+    let k = [
+        0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
+        0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+        0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+        0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+        0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+        0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+        0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+        0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+        0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+        0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+        0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+        0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+        0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+        0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+        0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+        0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+    ]
+    let mut w = [0u32; 64]
+    for i in 0usize..16usize {
+        let j = start + 4usize * i
+        w[i] = (input[j].to_u32() << 24u32) |
+            (input[j + 1usize].to_u32() << 16u32) |
+            (input[j + 2usize].to_u32() << 8u32) |
+            input[j + 3usize].to_u32()
+    }
+    for i in 16usize..64usize {
+        let x = w[i - 15usize]
+        let y = w[i - 2usize]
+        let s0 = x.rotate_right(7u32) ^ x.rotate_right(18u32) ^ (x >> 3u32)
+        let s1 = y.rotate_right(17u32) ^ y.rotate_right(19u32) ^ (y >> 10u32)
+        w[i] = w[i - 16usize].wrapping_add(s0).wrapping_add(w[i - 7usize]).wrapping_add(s1)
+    }
+    let mut a = state[0]
+    let mut b = state[1]
+    let mut c = state[2]
+    let mut d = state[3]
+    let mut e = state[4]
+    let mut f = state[5]
+    let mut g = state[6]
+    let mut h = state[7]
+    for i in 0usize..64usize {
+        let choose = g ^ (e & (f ^ g))
+        let sum1 = e.rotate_right(6u32) ^ e.rotate_right(11u32) ^ e.rotate_right(25u32)
+        let t1 = h.wrapping_add(sum1).wrapping_add(choose).wrapping_add(k[i]).wrapping_add(w[i])
+        let majority = (a & b) ^ ((a ^ b) & c)
+        let sum0 = a.rotate_right(2u32) ^ a.rotate_right(13u32) ^ a.rotate_right(22u32)
+        let t2 = sum0.wrapping_add(majority)
+        h = g
+        g = f
+        f = e
+        e = d.wrapping_add(t1)
+        d = c
+        c = b
+        b = a
+        a = t1.wrapping_add(t2)
+    }
+    state[0] = state[0].wrapping_add(a)
+    state[1] = state[1].wrapping_add(b)
+    state[2] = state[2].wrapping_add(c)
+    state[3] = state[3].wrapping_add(d)
+    state[4] = state[4].wrapping_add(e)
+    state[5] = state[5].wrapping_add(f)
+    state[6] = state[6].wrapping_add(g)
+    state[7] = state[7].wrapping_add(h)
+}
+
+@export
+@no_alloc
+pub fn sha256(input: [u8], mut digest: [u8]) {
+    let mut state = [
+        0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32,
+        0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32,
+    ]
+    let len = input.len()
+    let blocks = len / 64usize
+    for i in 0usize..blocks {
+        compress(mut state, input, i * 64usize)
+    }
+
+    // The final marker and bit count may need a second block.
+    let mut tail = [0u8; 128]
+    let remainder = len % 64usize
+    for i in 0usize..remainder {
+        tail[i] = input[blocks * 64usize + i]
+    }
+    tail[remainder] = 128u8
+    let zeros = (119usize - len % 64usize) % 64usize
+    let count_start = remainder + 1usize + zeros
+    let bits = len.to_u64() * 8u64
+    for i in 0usize..8usize {
+        tail[count_start + i] = ((bits >> (56u32 - 8u32 * i.to_u32())) & 255u64).to_u8()
+    }
+    compress(mut state, tail, 0usize)
+    if count_start + 8usize > 64usize {
+        compress(mut state, tail, 64usize)
+    }
+    for i in 0usize..32usize {
+        let shift = 24u32 - 8u32 * (i % 4usize).to_u32()
+        digest[i] = ((state[i / 4usize] >> shift) & 255u32).to_u8()
+    }
+}
+
+test "SHA-256 abc" {
+    let input = [97u8, 98u8, 99u8]
+    let mut digest = [0u8; 32]
+    sha256(input, mut digest)
+    let expected = [
+        0xbau8, 0x78u8, 0x16u8, 0xbfu8, 0x8fu8, 0x01u8, 0xcfu8, 0xeau8,
+        0x41u8, 0x41u8, 0x40u8, 0xdeu8, 0x5du8, 0xaeu8, 0x22u8, 0x23u8,
+        0xb0u8, 0x03u8, 0x61u8, 0xa3u8, 0x96u8, 0x17u8, 0x7au8, 0x9cu8,
+        0xb4u8, 0x10u8, 0xffu8, 0x61u8, 0xf2u8, 0x00u8, 0x15u8, 0xadu8,
+    ]
+    for i in 0usize..32usize {
+        assert digest[i] == expected[i]
+    }
+}

@@ -1,0 +1,26 @@
+// A new primary image invalidates all of its old mip levels. Keep
+// secondary images and their cached levels until they are replaced.
+struct Image { pixels: String, mips: Vec<String> }
+
+fn image(data: str) -> Image {
+    let mut mips: Vec<String> = Vec.new()
+    mips.push(String.from("tiny"))
+    mips.push(String.from("x"))
+    Image { pixels: String.from(data), mips }
+}
+
+pub fn own_replace(reload: bool) -> u32 {
+    let mut images: Vec<Image> = Vec.new()
+    images.push(image("old"))
+    images.push(image("spare"))
+    if reload {
+        images[0usize].pixels = String.from("replacement")
+        assert images[0usize].mips.is_empty()
+    }
+    let mut bytes = 0u32
+    for item in images {
+        bytes += item.pixels.len().to_u32()
+        for mip in item.mips { bytes += mip.len().to_u32() }
+    }
+    bytes
+}

@@ -464,9 +464,26 @@ pub fn parse_line_ffi(bytes: [u8], record_num: u64, line_byte_offset: u64, mut o
 @no_alloc
 @export("order_service_tx_commit_status")
 pub fn tx_commit_status_ffi(seq: u64, pending_cents: i64, now_ms: u64, deadline_ms: u64, ledger_total: i64) -> u32 {
+    let mut total = ledger_total
+    commit_pending(seq, pending_cents, now_ms, deadline_ms, mut total)
+}
+
+/// Apply a batch of inserts once to the committed balance. Until this call,
+/// summary.total_cents represents only newly inserted rows in this transaction.
+@no_alloc
+@export("order_service_finalize_import")
+pub fn finalize_import_ffi(mut summary: ApplySummary, now_ms: u64, deadline_ms: u64, ledger_total: i64) -> u32 {
+    if summary.total_overflowed != 0u32 { return 422u32 }
+    let mut total = ledger_total
+    let status = commit_pending(0u64, summary.total_cents, now_ms, deadline_ms, mut total)
+    if status == 200u32 { summary.total_cents = total }
+    status
+}
+
+@no_alloc
+fn commit_pending(seq: u64, pending_cents: i64, now_ms: u64, deadline_ms: u64, mut total: i64) -> u32 {
     let mut tx = Tx.begin(seq)
     let _ = tx.stage_insert(pending_cents)
-    let mut total = ledger_total
     match tx.commit(now_ms, deadline_ms, mut total) {
         .Ok(_) => 200u32,
         .Err(code) => code,

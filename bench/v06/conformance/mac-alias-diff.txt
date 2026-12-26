@@ -1,0 +1,12 @@
+identity equivalent_observations
+retry needs_review {'accepted': False, 'after': 'u64:12000', 'before': 'u64:7500', 'expected': None, 'function': 'diff_buy', 'index': 2, 'projection': 'state.shop.ledger_cents', 'step': 'retry_A'}
+history needs_review {'accepted': False, 'after': 'u64:12000', 'before': 'u64:7500', 'expected': None, 'function': 'diff_buy', 'index': 194, 'projection': 'state.shop.ledger_cents', 'step': 'retry_A'}
+reduced needs_review {'accepted': False, 'after': 'u64:12000', 'before': 'u64:7500', 'expected': None, 'function': 'diff_buy', 'index': 2, 'projection': 'state.shop.ledger_cents', 'step': 'retry_A'}
+shop_test needs_review {'accepted': False, 'after': 'u64:12000', 'before': 'u64:7500', 'expected': None, 'function': 'diff_buy', 'index': 2, 'projection': 'state.shop.ledger_cents', 'step': 'retry_A'}
+fake_success needs_review {'accepted': False, 'after': 'u64:0', 'before': 'u64:4500', 'expected': None, 'function': 'diff_buy', 'index': 0, 'projection': 'state.shop.ledger_cents', 'step': 'buy_A'}
+price intended_change {'accepted': True, 'after': 'u64:4800', 'before': 'u64:4500', 'expected': ['u64:4500', 'u64:4800'], 'function': 'diff_buy', 'index': 0, 'projection': 'state.shop.ledger_cents', 'step': 'buy_A'}
+unapproved_price needs_review {'accepted': False, 'after': 'u64:4800', 'before': 'u64:4500', 'expected': None, 'function': 'diff_buy', 'index': 0, 'projection': 'state.shop.ledger_cents', 'step': 'buy_A'}
+studio needs_review {'accepted': False, 'after': 'u32:2', 'before': 'u32:1', 'expected': None, 'function': 'studio_cycle_node_kind', 'index': 0, 'projection': 'state.nodes.0.kind', 'step': 'cycle'}
+prefix needs_review {'accepted': False, 'after': 'u32:2', 'before': 'u32:1', 'expected': None, 'function': 'studio_cycle_node_kind', 'index': 0, 'projection': 'state.nodes.0.kind', 'step': 'cycle'}
+studio_test needs_review {'accepted': False, 'after': 'u32:2', 'before': 'u32:1', 'expected': None, 'function': 'studio_cycle_node_kind', 'index': 0, 'projection': 'state.nodes.0.kind', 'step': 'cycle'}
+clock missing_coverage baseline clock: unrecorded provider {"Clock"}

@@ -1,0 +1,237 @@
+{
+  "sizes": {
+    "raw": 44178,
+    "gzip": 15351,
+    "brotli": 13343
+  },
+  "reference": {
+    "width": 256,
+    "height": 160,
+    "ticks": 4,
+    "frames": 240,
+    "peakDriftPPM": 0.00567400970652443,
+    "checkpoints": {
+      "4": {
+        "population": 2.2481618050518293e-7,
+        "dye": 1.6785327106028092e-7,
+        "driftPPM": -0.00038638936494805876
+      },
+      "240": {
+        "population": 3.8073377178760026e-7,
+        "dye": 0.000002117654856803597,
+        "driftPPM": -0.002572769219888471
+      },
+      "480": {
+        "population": 4.226038138321897e-7,
+        "dye": 0.0000024406175639923866,
+        "driftPPM": -0.0019284376318040586
+      },
+      "960": {
+        "population": 4.343247417271101e-7,
+        "dye": 0.0000044729993702308235,
+        "driftPPM": -0.003921186042532554
+      }
+    }
+  },
+  "requests": [
+    "file://target/fluid/index.html",
+    "file://target/fluid/index.html"
+  ],
+  "browsers": {
+    "cpu": {
+      "backend": "cpu",
+      "frame": 240,
+      "state": "live",
+      "running": false,
+      "drift": -0.0038919096834177935,
+      "peak": 0.0056447333474096695,
+      "hash": "a73548fc",
+      "readyMs": 35,
+      "wasmPages": 52,
+      "gpuBuffers": 0,
+      "recordBytes": 3840,
+      "hostToGPU": 0,
+      "gpuToHost": 0,
+      "fieldDownloadBytes": 0,
+      "recoveryBytes": 0,
+      "samples": 240,
+      "workMs": {
+        "p50": 2.0999999940395355,
+        "p95": 2.2000000178813934,
+        "p99": 2.300000011920929
+      },
+      "intervalMs": {
+        "p50": 16.69999998807907,
+        "p95": 17.19999998807907,
+        "p99": 17.599999994039536
+      },
+      "gpuHostMs": null,
+      "final": {
+        "population": 4.343247417271101e-7,
+        "dye": 0.0000044729993702308235,
+        "driftPPM": -0.003921186042532554
+      },
+      "heapBytes": 2562396
+    },
+    "gpu": {
+      "backend": "gpu",
+      "frame": 240,
+      "state": "live",
+      "running": false,
+      "drift": -0.007160383619364552,
+      "peak": 0.011011161427099125,
+      "hash": "17fab8fc",
+      "readyMs": 35,
+      "wasmPages": 52,
+      "gpuBuffers": 3448876,
+      "recordBytes": 3840,
+      "hostToGPU": 16,
+      "gpuToHost": 12,
+      "fieldDownloadBytes": 0,
+      "recoveryBytes": 57600,
+      "samples": 240,
+      "workMs": {
+        "p50": 1.0999999940395355,
+        "p95": 1.5999999940395355,
+        "p99": 1.699999988079071
+      },
+      "intervalMs": {
+        "p50": 16.69999998807907,
+        "p95": 17.099999994039536,
+        "p99": 17.200000017881393
+      },
+      "gpuHostMs": {
+        "write": {
+          "p50": 0,
+          "p95": 0.09999999403953552,
+          "p99": 0.10000002384185791
+        },
+        "encodeAndSubmit": {
+          "p50": 0,
+          "p95": 0.10000002384185791,
+          "p99": 0.20000001788139343
+        },
+        "waitAndMap": {
+          "p50": 1,
+          "p95": 1.4000000059604645,
+          "p99": 1.5
+        },
+        "readAndUnmap": {
+          "p50": 0,
+          "p95": 0.09999999403953552,
+          "p99": 0.10000002384185791
+        }
+      },
+      "final": {
+        "population": 0.000002291358552619638,
+        "dye": 0.000051624442173325846,
+        "driftPPM": -0.00718965986745701
+      },
+      "heapBytes": 8440064
+    }
+  },
+  "unavailable": {
+    "peakResidentBytes": null,
+    "allocationRate": null,
+    "deviceTime": null,
+    "compositorMemory": null
+  },
+  "adapter": {
+    "vendor": "apple",
+    "architecture": "metal-3",
+    "isFallbackAdapter": false
+  },
+  "pixels": {
+    "ink": {
+      "max": 1,
+      "mean": 0.00000762939453125
+    },
+    "spin": {
+      "max": 1,
+      "mean": 0.00002593994140625
+    },
+    "speed": {
+      "max": 1,
+      "mean": 0.00000762939453125
+    }
+  },
+  "interaction": {
+    "backend": "gpu",
+    "frame": 49,
+    "state": "live",
+    "running": false,
+    "drift": -0.00215550244320184,
+    "peak": 0.002791875841623437,
+    "hash": "3a61626a",
+    "readyMs": 35,
+    "wasmPages": 52,
+    "gpuBuffers": 3448876,
+    "recordBytes": 3280640,
+    "hostToGPU": 16,
+    "gpuToHost": 12,
+    "fieldDownloadBytes": 4915200,
+    "recoveryBytes": 57600,
+    "samples": 49,
+    "workMs": {
+      "p50": 1,
+      "p95": 1.0999999940395355,
+      "p99": 1.100000023841858
+    },
+    "intervalMs": {
+      "p50": 16.69999998807907,
+      "p95": 16.80000001192093,
+      "p99": 16.80000001192093
+    },
+    "gpuHostMs": {
+      "write": {
+        "p50": 0,
+        "p95": 0,
+        "p99": 0.09999999403953552
+      },
+      "encodeAndSubmit": {
+        "p50": 0.09999999403953552,
+        "p95": 0.10000002384185791,
+        "p99": 0.20000001788139343
+      },
+      "waitAndMap": {
+        "p50": 0.9000000059604645,
+        "p95": 1,
+        "p99": 1
+      },
+      "readAndUnmap": {
+        "p50": 0,
+        "p95": 0.09999999403953552,
+        "p99": 0.09999999403953552
+      }
+    }
+  },
+  "withoutWebGPU": {
+    "backend": "cpu",
+    "frame": 4,
+    "state": "live",
+    "running": false,
+    "drift": -0.0007827111181413215,
+    "peak": 0.0007827111181413215,
+    "hash": "4975fcc4",
+    "readyMs": 17.80000001192093,
+    "wasmPages": 52,
+    "gpuBuffers": 0,
+    "recordBytes": 3840,
+    "hostToGPU": 0,
+    "gpuToHost": 0,
+    "fieldDownloadBytes": 0,
+    "recoveryBytes": 0,
+    "samples": 4,
+    "workMs": {
+      "p50": 2.0999999940395355,
+      "p95": 2.300000011920929,
+      "p99": 2.300000011920929
+    },
+    "intervalMs": {
+      "p50": 16.599999994039536,
+      "p95": 16.69999998807907,
+      "p99": 16.69999998807907
+    },
+    "gpuHostMs": null
+  }
+}

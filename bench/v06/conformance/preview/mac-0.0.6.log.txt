@@ -1,0 +1,80 @@
+==> Building release slime CLI
+    Finished `release` profile [optimized] target(s) in 0.15s
+PACKAGED: slime-0.0.6-macos-arm64.tar.gz (9311611 bytes, 8.88 MiB)
+{"platform":"darwin","arch":"arm64","version":"slime 0.0.6","node":"v26.15.1","rustc":"rustc 1.100.1 (20ddd0171 2026-11-25)","clang":"Homebrew clang version 23.1.8","llvm":"Homebrew LLVM version 23.1.8","build_sha256":"8aca6efffce17c92bf4fb0f403aadf747bfb2103194f5e79449c2630bffe8c5f","installed_sha256":"c032cb5983ff0776ee25bc0df33a4d589731d60e3916ba81e3a5957d74d57240","files_sha256":"3fa87f5c595d330acea7bbcf0d73522867e11e18ad973474d4bc5259384d1cd8","archive_sha256":"fbd336a54fd74bdf07df7b4fc1d5fccca7a5c5f1dadeb93f69da687fbc9a2e09","archive_bytes":9311611}
+slime 0.0.6
+test iso add ... ok (0.27 ms)
+test result: 1 passed; 0 failed (3.83 ms)
+test particle step ... ok (0.10 ms)
+test result: 1 passed; 0 failed (7.12 ms)
+Built 6 artifact(s) (release):
+  dist/particles.manifest.json
+  dist/particles.wgsl
+  dist/particles.wasm
+  dist/particles.compute.mjs
+  dist/particles.compute.d.mts
+  dist/particles.wasm.sym
+
+Artifact: dist/particles.wasm (wasm)
+  Raw size:        338 B (0.33 KiB)
+  Gzip size:       264 B (0.26 KiB)
+  Code size:       228 B (0.22 KiB)
+
+Sections:
+  type                         19 B    5.6%  |#                   |
+  function                      5 B    1.5%  |                    |
+  memory                        5 B    1.5%  |                    |
+  global                       10 B    3.0%  |#                   |
+  export                       60 B   17.8%  |####                |
+  code                        231 B   68.3%  |##############      |
+
+Top functions:
+  __slime_batch_0                     162 B
+  advance                              65 B
+{"schema_version":1,"kind":"asset","raw_bytes":338,"gzip_bytes":264,"compressor":"miniz_oxide-9","passed":true}
+ISOLATED_COMPUTE: PASS
+{"mode":"--plan","name":"cold","wall":27.806500000000003,"full":5.828375000000001,"hits":0,"failed":0}
+{"mode":"--plan","name":"comment","wall":24.104292,"full":5.739667000000011,"hits":2,"failed":0}
+{"mode":"--plan","name":"mutation","wall":24.860667000000007,"full":4.265583000000007,"hits":1,"failed":1}
+{"mode":"--plan","name":"moved failure","wall":27.040166999999997,"full":5.3925000000000125,"hits":1,"failed":1}
+{"mode":"--plan","name":"restore","wall":25.10737499999999,"full":5.914541000000014,"hits":1,"failed":0}
+{"mode":"--plan","name":"seed","wall":25.543667,"full":4.596790999999996,"hits":0,"failed":0}
+{"mode":"--plan","name":"filter","wall":5.908374999999978,"full":5.4712080000000185,"hits":0,"failed":0}
+{"mode":"--plan","name":"lost cache","wall":30.774167000000006,"full":5.7813750000000255,"hits":0,"failed":0}
+{"mode":"--plan","name":"table cold","wall":24.822249999999997,"full":4.259624999999971,"hits":0,"failed":0}
+{"mode":"--plan","name":"table warm","wall":26.067334000000017,"full":4.415500000000009,"hits":2,"failed":0}
+{"mode":"--plan","name":"table callback","wall":24.43633299999999,"full":6.273666999999989,"hits":1,"failed":1}
+{"mode":"--plan","name":"table restored","wall":24.18158299999999,"full":6.375541999999996,"hits":1,"failed":0}
+{"mode":"--plan","name":"table callee","wall":25.209834,"full":4.535500000000013,"hits":1,"failed":1}
+{"mode":"--plan","name":"empty","wall":25.442958000000033,"full":5.323707999999954,"hits":0,"failed":0}
+{"mode":"--plan","name":"restore removed suite","wall":24.29645899999997,"full":5.020667000000003,"hits":0,"failed":0}
+{"mode":"--reuse","name":"cold","wall":24.092458000000022,"full":4.777708999999959,"hits":0,"failed":0}
+{"mode":"--reuse","name":"comment","wall":24.972667000000058,"full":5.1541670000000295,"hits":2,"failed":0}
+{"mode":"--reuse","name":"mutation","wall":24.25725,"full":4.767583000000059,"hits":1,"failed":1}
+{"mode":"--reuse","name":"moved failure","wall":24.898415999999997,"full":5.30662499999994,"hits":1,"failed":1}
+{"mode":"--reuse","name":"restore","wall":25.889749999999935,"full":5.679457999999954,"hits":1,"failed":0}
+{"mode":"--reuse","name":"seed","wall":25.08416699999998,"full":6.285207999999898,"hits":0,"failed":0}
+{"mode":"--reuse","name":"filter","wall":6.875958000000082,"full":5.045958999999925,"hits":0,"failed":0}
+{"mode":"--reuse","name":"lost cache","wall":24.636792000000014,"full":4.981042000000002,"hits":0,"failed":0}
+{"mode":"--reuse","name":"table cold","wall":26.199959000000035,"full":5.67045799999994,"hits":0,"failed":0}
+{"mode":"--reuse","name":"table warm","wall":26.09333300000003,"full":4.7461660000000165,"hits":2,"failed":0}
+{"mode":"--reuse","name":"table callback","wall":23.518832999999972,"full":5.062249999999949,"hits":1,"failed":1}
+{"mode":"--reuse","name":"table restored","wall":25.58808399999998,"full":4.359749999999963,"hits":1,"failed":0}
+{"mode":"--reuse","name":"table callee","wall":25.13158300000009,"full":5.156500000000051,"hits":1,"failed":1}
+{"mode":"--reuse","name":"empty","wall":24.443209000000024,"full":5.640999999999963,"hits":0,"failed":0}
+{"mode":"--reuse","name":"restore removed suite","wall":25.8125,"full":4.768208000000072,"hits":0,"failed":0}
+{"projects":65,"slots":41,"evicted":24}
+{"checks":10,"mappedWarnings":12,"warmControls":12,"staleAssertions":5,"jit":2,"mcp":4,"watch":2}
+{"original":"still_broken","unchecked999":"no_longer_traps","checked999":"still_broken","guarded":"fixed_for_case","frozenAssertion":true,"changedExpectationRejected":true,"offlineTests":5,"serde":["vm","jit","native"]}
+{"check":"w7_private_fault","project":"lens_cli_with_lens_core","added_lines":1000,"compiler_sha256":"c032cb5983ff0776ee25bc0df33a4d589731d60e3916ba81e3a5957d74d57240","public_pin_sha256":"6f3c5658f568aedb3f9c194affb155e857901fba359e6b875c542e5dbdc65589","linked_consumers":3,"vm_tests":12,"expected_failures":1,"stale_consumer_rejected":true,"repaired_digest":"12706675174777654052","fault_digest":"3975378887846660707","revert_matches":true}
+
+running 2 tests
+test dsp_cartridge_builds_and_verifies_web_worklet_and_clap ... CHROME_AUDIO_OK:blocks=38:cmds=5:err=3.77e-6
+CLAP_VALIDATOR_SUMMARY: 44 tests run, 35 passed, 0 failed, 0 warnings, 9 skipped
+ok
+test rejects_non_no_alloc_audio_entrypoints ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.60s
+
+ISOLATED_PREVIEW: PASS
+ISOLATED_VERIFY: PASS

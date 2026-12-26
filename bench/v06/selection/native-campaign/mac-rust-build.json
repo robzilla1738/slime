@@ -1,0 +1,619 @@
+{
+  "compiler": "dbb41f6c929c060c594be25630ac290036d41aa676e8e4a170f88d23b4bbff3f",
+  "driver": "7c91ee9ba1968547c12038752db5de4c7614ef0622d3a063259da22deaba183e",
+  "host": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+  "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+  "rounds": 6,
+  "median_ms": {
+    "repeat": {
+      "fresh": {
+        "slime": 199.766333,
+        "cargo": 105.193,
+        "total": 303.257354
+      },
+      "reuse": {
+        "slime": 26.3110415,
+        "cargo": 116.0584795,
+        "total": 142.9140835
+      }
+    },
+    "body": {
+      "fresh": {
+        "slime": 217.618208,
+        "cargo": 337.089146,
+        "total": 552.716021
+      },
+      "reuse": {
+        "slime": 228.850021,
+        "cargo": 341.4911875,
+        "total": 570.175375
+      }
+    },
+    "repeat_body": {
+      "fresh": {
+        "slime": 205.271708,
+        "cargo": 124.3413125,
+        "total": 330.917146
+      },
+      "reuse": {
+        "slime": 27.3102715,
+        "cargo": 101.966812,
+        "total": 138.4640625
+      }
+    },
+    "restore": {
+      "fresh": {
+        "slime": 214.386646,
+        "cargo": 353.960688,
+        "total": 568.2007505
+      },
+      "reuse": {
+        "slime": 234.6045205,
+        "cargo": 342.684479,
+        "total": 578.8307495
+      }
+    }
+  },
+  "pairs": [
+    {
+      "round": 0,
+      "stage": "restore",
+      "source": "90d55e8ed7d80150a62ef411830e1ee3c5a6f0c8e11fefaf09213d9266767828",
+      "expected": "2 1.5 5",
+      "fresh": {
+        "slime_ns": 208404375,
+        "cargo_ns": 762492875,
+        "total_ns": 970897250,
+        "basis": null,
+        "receipt": "83c786aa6019359d51bb8e115b808cfc7b5df3ca3a7de74e7f23934119523336"
+      },
+      "reuse": {
+        "slime_ns": 220658125,
+        "cargo_ns": 708527833,
+        "total_ns": 929185958,
+        "basis": null,
+        "receipt": "83c786aa6019359d51bb8e115b808cfc7b5df3ca3a7de74e7f23934119523336"
+      }
+    },
+    {
+      "round": 0,
+      "stage": "repeat",
+      "source": "90d55e8ed7d80150a62ef411830e1ee3c5a6f0c8e11fefaf09213d9266767828",
+      "expected": "2 1.5 5",
+      "reuse": {
+        "slime_ns": 28547917,
+        "cargo_ns": 93164458,
+        "total_ns": 121712375,
+        "basis": "mir",
+        "receipt": "83c786aa6019359d51bb8e115b808cfc7b5df3ca3a7de74e7f23934119523336"
+      },
+      "fresh": {
+        "slime_ns": 204367208,
+        "cargo_ns": 130965291,
+        "total_ns": 335332499,
+        "basis": null,
+        "receipt": "83c786aa6019359d51bb8e115b808cfc7b5df3ca3a7de74e7f23934119523336"
+      }
+    },
+    {
+      "round": 0,
+      "stage": "body",
+      "source": "59ec2c0c91d6f494ae11d5d6f7efe36c8b8c82165dcff187c2645610f16848d5",
+      "expected": "1 0.75 5",
+      "fresh": {
+        "slime_ns": 225275584,
+        "cargo_ns": 352987375,
+        "total_ns": 578262959,
+        "basis": null,
+        "receipt": "fea027a7a09626eef1c18f53c4a38f41ffd33cb4ecc34604b2d13b9367686870"
+      },
+      "reuse": {
+        "slime_ns": 224991792,
+        "cargo_ns": 355033292,
+        "total_ns": 580025084,
+        "basis": null,
+        "receipt": "fea027a7a09626eef1c18f53c4a38f41ffd33cb4ecc34604b2d13b9367686870"
+      }
+    },
+    {
+      "round": 0,
+      "stage": "repeat_body",
+      "source": "59ec2c0c91d6f494ae11d5d6f7efe36c8b8c82165dcff187c2645610f16848d5",
+      "expected": "1 0.75 5",
+      "reuse": {
+        "slime_ns": 29346167,
+        "cargo_ns": 125160000,
+        "total_ns": 154506167,
+        "basis": "mir",
+        "receipt": "fea027a7a09626eef1c18f53c4a38f41ffd33cb4ecc34604b2d13b9367686870"
+      },
+      "fresh": {
+        "slime_ns": 218345167,
+        "cargo_ns": 107710667,
+        "total_ns": 326055834,
+        "basis": null,
+        "receipt": "fea027a7a09626eef1c18f53c4a38f41ffd33cb4ecc34604b2d13b9367686870"
+      }
+    },
+    {
+      "round": 1,
+      "stage": "restore",
+      "source": "90d55e8ed7d80150a62ef411830e1ee3c5a6f0c8e11fefaf09213d9266767828",
+      "expected": "2 1.5 5",
+      "reuse": {
+        "slime_ns": 267843833,
+        "cargo_ns": 344676500,
+        "total_ns": 612520333,
+        "basis": null,
+        "receipt": "83c786aa6019359d51bb8e115b808cfc7b5df3ca3a7de74e7f23934119523336"
+      },
+      "fresh": {
+        "slime_ns": 215485375,
+        "cargo_ns": 354516584,
+        "total_ns": 570001959,
+        "basis": null,
+        "receipt": "83c786aa6019359d51bb8e115b808cfc7b5df3ca3a7de74e7f23934119523336"
+      }
+    },
+    {
+      "round": 1,
+      "stage": "repeat",
+      "source": "90d55e8ed7d80150a62ef411830e1ee3c5a6f0c8e11fefaf09213d9266767828",
+      "expected": "2 1.5 5",
+      "fresh": {
+        "slime_ns": 235585917,
+        "cargo_ns": 110414166,
+        "total_ns": 346000083,
+        "basis": null,
+        "receipt": "83c786aa6019359d51bb8e115b808cfc7b5df3ca3a7de74e7f23934119523336"
+      },
+      "reuse": {
+        "slime_ns": 28628458,
+        "cargo_ns": 97880500,
+        "total_ns": 126508958,
+        "basis": "mir",
+        "receipt": "83c786aa6019359d51bb8e115b808cfc7b5df3ca3a7de74e7f23934119523336"
+      }
+    },
+    {
+      "round": 1,
+      "stage": "body",
+      "source": "59ec2c0c91d6f494ae11d5d6f7efe36c8b8c82165dcff187c2645610f16848d5",
+      "expected": "1 0.75 5",
+      "reuse": {
+        "slime_ns": 227710667,
+        "cargo_ns": 373325791,
+        "total_ns": 601036458,
+        "basis": null,
+        "receipt": "fea027a7a09626eef1c18f53c4a38f41ffd33cb4ecc34604b2d13b9367686870"
+      },
+      "fresh": {
+        "slime_ns": 203997125,
+        "cargo_ns": 348461208,
+        "total_ns": 552458333,
+        "basis": null,
+        "receipt": "fea027a7a09626eef1c18f53c4a38f41ffd33cb4ecc34604b2d13b9367686870"
+      }
+    },
+    {
+      "round": 1,
+      "stage": "repeat_body",
+      "source": "59ec2c0c91d6f494ae11d5d6f7efe36c8b8c82165dcff187c2645610f16848d5",
+      "expected": "1 0.75 5",
+      "fresh": {
+        "slime_ns": 208611167,
+        "cargo_ns": 125311541,
+        "total_ns": 333922708,
+        "basis": null,
+        "receipt": "fea027a7a09626eef1c18f53c4a38f41ffd33cb4ecc34604b2d13b9367686870"
+      },
+      "reuse": {
+        "slime_ns": 32035958,
+        "cargo_ns": 109924500,
+        "total_ns": 141960458,
+        "basis": "mir",
+        "receipt": "fea027a7a09626eef1c18f53c4a38f41ffd33cb4ecc34604b2d13b9367686870"
+      }
+    },
+    {
+      "round": 2,
+      "stage": "restore",
+      "source": "90d55e8ed7d80150a62ef411830e1ee3c5a6f0c8e11fefaf09213d9266767828",
+      "expected": "2 1.5 5",
+      "fresh": {
+        "slime_ns": 213287917,
+        "cargo_ns": 338136208,
+        "total_ns": 551424125,
+        "basis": null,
+        "receipt": "83c786aa6019359d51bb8e115b808cfc7b5df3ca3a7de74e7f23934119523336"
+      },
+      "reuse": {
+        "slime_ns": 241384000,
+        "cargo_ns": 327675458,
+        "total_ns": 569059458,
+        "basis": null,
+        "receipt": "83c786aa6019359d51bb8e115b808cfc7b5df3ca3a7de74e7f23934119523336"
+      }
+    },
+    {
+      "round": 2,
+      "stage": "repeat",
+      "source": "90d55e8ed7d80150a62ef411830e1ee3c5a6f0c8e11fefaf09213d9266767828",
+      "expected": "2 1.5 5",
+      "reuse": {
+        "slime_ns": 24822875,
+        "cargo_ns": 120675875,
+        "total_ns": 145498750,
+        "basis": "mir",
+        "receipt": "83c786aa6019359d51bb8e115b808cfc7b5df3ca3a7de74e7f23934119523336"
+      },
+      "fresh": {
+        "slime_ns": 196295917,
+        "cargo_ns": 104375167,
+        "total_ns": 300671084,
+        "basis": null,
+        "receipt": "83c786aa6019359d51bb8e115b808cfc7b5df3ca3a7de74e7f23934119523336"
+      }
+    },
+    {
+      "round": 2,
+      "stage": "body",
+      "source": "59ec2c0c91d6f494ae11d5d6f7efe36c8b8c82165dcff187c2645610f16848d5",
+      "expected": "1 0.75 5",
+      "fresh": {
+        "slime_ns": 216666833,
+        "cargo_ns": 341480458,
+        "total_ns": 558147291,
+        "basis": null,
+        "receipt": "fea027a7a09626eef1c18f53c4a38f41ffd33cb4ecc34604b2d13b9367686870"
+      },
+      "reuse": {
+        "slime_ns": 251357083,
+        "cargo_ns": 299730667,
+        "total_ns": 551087750,
+        "basis": null,
+        "receipt": "fea027a7a09626eef1c18f53c4a38f41ffd33cb4ecc34604b2d13b9367686870"
+      }
+    },
+    {
+      "round": 2,
+      "stage": "repeat_body",
+      "source": "59ec2c0c91d6f494ae11d5d6f7efe36c8b8c82165dcff187c2645610f16848d5",
+      "expected": "1 0.75 5",
+      "reuse": {
+        "slime_ns": 26965334,
+        "cargo_ns": 108002333,
+        "total_ns": 134967667,
+        "basis": "mir",
+        "receipt": "fea027a7a09626eef1c18f53c4a38f41ffd33cb4ecc34604b2d13b9367686870"
+      },
+      "fresh": {
+        "slime_ns": 206002916,
+        "cargo_ns": 103251083,
+        "total_ns": 309253999,
+        "basis": null,
+        "receipt": "fea027a7a09626eef1c18f53c4a38f41ffd33cb4ecc34604b2d13b9367686870"
+      }
+    },
+    {
+      "round": 3,
+      "stage": "restore",
+      "source": "90d55e8ed7d80150a62ef411830e1ee3c5a6f0c8e11fefaf09213d9266767828",
+      "expected": "2 1.5 5",
+      "reuse": {
+        "slime_ns": 221601708,
+        "cargo_ns": 367000333,
+        "total_ns": 588602041,
+        "basis": null,
+        "receipt": "83c786aa6019359d51bb8e115b808cfc7b5df3ca3a7de74e7f23934119523336"
+      },
+      "fresh": {
+        "slime_ns": 204903000,
+        "cargo_ns": 412005375,
+        "total_ns": 616908375,
+        "basis": null,
+        "receipt": "83c786aa6019359d51bb8e115b808cfc7b5df3ca3a7de74e7f23934119523336"
+      }
+    },
+    {
+      "round": 3,
+      "stage": "repeat",
+      "source": "90d55e8ed7d80150a62ef411830e1ee3c5a6f0c8e11fefaf09213d9266767828",
+      "expected": "2 1.5 5",
+      "fresh": {
+        "slime_ns": 197285916,
+        "cargo_ns": 132787875,
+        "total_ns": 330073791,
+        "basis": null,
+        "receipt": "83c786aa6019359d51bb8e115b808cfc7b5df3ca3a7de74e7f23934119523336"
+      },
+      "reuse": {
+        "slime_ns": 26148958,
+        "cargo_ns": 170027625,
+        "total_ns": 196176583,
+        "basis": "mir",
+        "receipt": "83c786aa6019359d51bb8e115b808cfc7b5df3ca3a7de74e7f23934119523336"
+      }
+    },
+    {
+      "round": 3,
+      "stage": "body",
+      "source": "59ec2c0c91d6f494ae11d5d6f7efe36c8b8c82165dcff187c2645610f16848d5",
+      "expected": "1 0.75 5",
+      "reuse": {
+        "slime_ns": 250805667,
+        "cargo_ns": 361735958,
+        "total_ns": 612541625,
+        "basis": null,
+        "receipt": "fea027a7a09626eef1c18f53c4a38f41ffd33cb4ecc34604b2d13b9367686870"
+      },
+      "fresh": {
+        "slime_ns": 216890583,
+        "cargo_ns": 320592334,
+        "total_ns": 537482917,
+        "basis": null,
+        "receipt": "fea027a7a09626eef1c18f53c4a38f41ffd33cb4ecc34604b2d13b9367686870"
+      }
+    },
+    {
+      "round": 3,
+      "stage": "repeat_body",
+      "source": "59ec2c0c91d6f494ae11d5d6f7efe36c8b8c82165dcff187c2645610f16848d5",
+      "expected": "1 0.75 5",
+      "fresh": {
+        "slime_ns": 203788083,
+        "cargo_ns": 130323041,
+        "total_ns": 334111124,
+        "basis": null,
+        "receipt": "fea027a7a09626eef1c18f53c4a38f41ffd33cb4ecc34604b2d13b9367686870"
+      },
+      "reuse": {
+        "slime_ns": 50482000,
+        "cargo_ns": 92808458,
+        "total_ns": 143290458,
+        "basis": "mir",
+        "receipt": "fea027a7a09626eef1c18f53c4a38f41ffd33cb4ecc34604b2d13b9367686870"
+      }
+    },
+    {
+      "round": 4,
+      "stage": "restore",
+      "source": "90d55e8ed7d80150a62ef411830e1ee3c5a6f0c8e11fefaf09213d9266767828",
+      "expected": "2 1.5 5",
+      "fresh": {
+        "slime_ns": 215584625,
+        "cargo_ns": 353877167,
+        "total_ns": 569461792,
+        "basis": null,
+        "receipt": "83c786aa6019359d51bb8e115b808cfc7b5df3ca3a7de74e7f23934119523336"
+      },
+      "reuse": {
+        "slime_ns": 224581250,
+        "cargo_ns": 343778166,
+        "total_ns": 568359416,
+        "basis": null,
+        "receipt": "83c786aa6019359d51bb8e115b808cfc7b5df3ca3a7de74e7f23934119523336"
+      }
+    },
+    {
+      "round": 4,
+      "stage": "repeat",
+      "source": "90d55e8ed7d80150a62ef411830e1ee3c5a6f0c8e11fefaf09213d9266767828",
+      "expected": "2 1.5 5",
+      "reuse": {
+        "slime_ns": 26473125,
+        "cargo_ns": 113856292,
+        "total_ns": 140329417,
+        "basis": "mir",
+        "receipt": "83c786aa6019359d51bb8e115b808cfc7b5df3ca3a7de74e7f23934119523336"
+      },
+      "fresh": {
+        "slime_ns": 206549084,
+        "cargo_ns": 95830125,
+        "total_ns": 302379209,
+        "basis": null,
+        "receipt": "83c786aa6019359d51bb8e115b808cfc7b5df3ca3a7de74e7f23934119523336"
+      }
+    },
+    {
+      "round": 4,
+      "stage": "body",
+      "source": "59ec2c0c91d6f494ae11d5d6f7efe36c8b8c82165dcff187c2645610f16848d5",
+      "expected": "1 0.75 5",
+      "fresh": {
+        "slime_ns": 220275875,
+        "cargo_ns": 332697834,
+        "total_ns": 552973709,
+        "basis": null,
+        "receipt": "fea027a7a09626eef1c18f53c4a38f41ffd33cb4ecc34604b2d13b9367686870"
+      },
+      "reuse": {
+        "slime_ns": 223668209,
+        "cargo_ns": 323708750,
+        "total_ns": 547376959,
+        "basis": null,
+        "receipt": "fea027a7a09626eef1c18f53c4a38f41ffd33cb4ecc34604b2d13b9367686870"
+      }
+    },
+    {
+      "round": 4,
+      "stage": "repeat_body",
+      "source": "59ec2c0c91d6f494ae11d5d6f7efe36c8b8c82165dcff187c2645610f16848d5",
+      "expected": "1 0.75 5",
+      "reuse": {
+        "slime_ns": 27655209,
+        "cargo_ns": 119616375,
+        "total_ns": 147271584,
+        "basis": "mir",
+        "receipt": "fea027a7a09626eef1c18f53c4a38f41ffd33cb4ecc34604b2d13b9367686870"
+      },
+      "fresh": {
+        "slime_ns": 204540500,
+        "cargo_ns": 123371084,
+        "total_ns": 327911584,
+        "basis": null,
+        "receipt": "fea027a7a09626eef1c18f53c4a38f41ffd33cb4ecc34604b2d13b9367686870"
+      }
+    },
+    {
+      "round": 5,
+      "stage": "restore",
+      "source": "90d55e8ed7d80150a62ef411830e1ee3c5a6f0c8e11fefaf09213d9266767828",
+      "expected": "2 1.5 5",
+      "reuse": {
+        "slime_ns": 227825041,
+        "cargo_ns": 318490042,
+        "total_ns": 546315083,
+        "basis": null,
+        "receipt": "83c786aa6019359d51bb8e115b808cfc7b5df3ca3a7de74e7f23934119523336"
+      },
+      "fresh": {
+        "slime_ns": 216917375,
+        "cargo_ns": 315546084,
+        "total_ns": 532463459,
+        "basis": null,
+        "receipt": "83c786aa6019359d51bb8e115b808cfc7b5df3ca3a7de74e7f23934119523336"
+      }
+    },
+    {
+      "round": 5,
+      "stage": "repeat",
+      "source": "90d55e8ed7d80150a62ef411830e1ee3c5a6f0c8e11fefaf09213d9266767828",
+      "expected": "2 1.5 5",
+      "fresh": {
+        "slime_ns": 198015750,
+        "cargo_ns": 106010833,
+        "total_ns": 304026583,
+        "basis": null,
+        "receipt": "83c786aa6019359d51bb8e115b808cfc7b5df3ca3a7de74e7f23934119523336"
+      },
+      "reuse": {
+        "slime_ns": 24452959,
+        "cargo_ns": 113447084,
+        "total_ns": 137900043,
+        "basis": "mir",
+        "receipt": "83c786aa6019359d51bb8e115b808cfc7b5df3ca3a7de74e7f23934119523336"
+      }
+    },
+    {
+      "round": 5,
+      "stage": "body",
+      "source": "59ec2c0c91d6f494ae11d5d6f7efe36c8b8c82165dcff187c2645610f16848d5",
+      "expected": "1 0.75 5",
+      "reuse": {
+        "slime_ns": 229989375,
+        "cargo_ns": 359273625,
+        "total_ns": 589263000,
+        "basis": null,
+        "receipt": "fea027a7a09626eef1c18f53c4a38f41ffd33cb4ecc34604b2d13b9367686870"
+      },
+      "fresh": {
+        "slime_ns": 218345833,
+        "cargo_ns": 327592000,
+        "total_ns": 545937833,
+        "basis": null,
+        "receipt": "fea027a7a09626eef1c18f53c4a38f41ffd33cb4ecc34604b2d13b9367686870"
+      }
+    },
+    {
+      "round": 5,
+      "stage": "repeat_body",
+      "source": "59ec2c0c91d6f494ae11d5d6f7efe36c8b8c82165dcff187c2645610f16848d5",
+      "expected": "1 0.75 5",
+      "fresh": {
+        "slime_ns": 206858458,
+        "cargo_ns": 171465208,
+        "total_ns": 378323666,
+        "basis": null,
+        "receipt": "fea027a7a09626eef1c18f53c4a38f41ffd33cb4ecc34604b2d13b9367686870"
+      },
+      "reuse": {
+        "slime_ns": 25420875,
+        "cargo_ns": 95931291,
+        "total_ns": 121352166,
+        "basis": "mir",
+        "receipt": "fea027a7a09626eef1c18f53c4a38f41ffd33cb4ecc34604b2d13b9367686870"
+      }
+    },
+    {
+      "round": 6,
+      "stage": "restore",
+      "source": "90d55e8ed7d80150a62ef411830e1ee3c5a6f0c8e11fefaf09213d9266767828",
+      "expected": "2 1.5 5",
+      "fresh": {
+        "slime_ns": 212895500,
+        "cargo_ns": 354044209,
+        "total_ns": 566939709,
+        "basis": null,
+        "receipt": "83c786aa6019359d51bb8e115b808cfc7b5df3ca3a7de74e7f23934119523336"
+      },
+      "reuse": {
+        "slime_ns": 269576458,
+        "cargo_ns": 341590792,
+        "total_ns": 611167250,
+        "basis": null,
+        "receipt": "83c786aa6019359d51bb8e115b808cfc7b5df3ca3a7de74e7f23934119523336"
+      }
+    },
+    {
+      "round": 6,
+      "stage": "repeat",
+      "source": "90d55e8ed7d80150a62ef411830e1ee3c5a6f0c8e11fefaf09213d9266767828",
+      "expected": "2 1.5 5",
+      "reuse": {
+        "slime_ns": 27330375,
+        "cargo_ns": 118260667,
+        "total_ns": 145591042,
+        "basis": "mir",
+        "receipt": "83c786aa6019359d51bb8e115b808cfc7b5df3ca3a7de74e7f23934119523336"
+      },
+      "fresh": {
+        "slime_ns": 201516916,
+        "cargo_ns": 100971209,
+        "total_ns": 302488125,
+        "basis": null,
+        "receipt": "83c786aa6019359d51bb8e115b808cfc7b5df3ca3a7de74e7f23934119523336"
+      }
+    },
+    {
+      "round": 6,
+      "stage": "body",
+      "source": "59ec2c0c91d6f494ae11d5d6f7efe36c8b8c82165dcff187c2645610f16848d5",
+      "expected": "1 0.75 5",
+      "fresh": {
+        "slime_ns": 226619209,
+        "cargo_ns": 424544834,
+        "total_ns": 651164043,
+        "basis": null,
+        "receipt": "fea027a7a09626eef1c18f53c4a38f41ffd33cb4ecc34604b2d13b9367686870"
+      },
+      "reuse": {
+        "slime_ns": 224986333,
+        "cargo_ns": 318123958,
+        "total_ns": 543110291,
+        "basis": null,
+        "receipt": "fea027a7a09626eef1c18f53c4a38f41ffd33cb4ecc34604b2d13b9367686870"
+      }
+    },
+    {
+      "round": 6,
+      "stage": "repeat_body",
+      "source": "59ec2c0c91d6f494ae11d5d6f7efe36c8b8c82165dcff187c2645610f16848d5",
+      "expected": "1 0.75 5",
+      "reuse": {
+        "slime_ns": 25529083,
+        "cargo_ns": 87299375,
+        "total_ns": 112828458,
+        "basis": "mir",
+        "receipt": "fea027a7a09626eef1c18f53c4a38f41ffd33cb4ecc34604b2d13b9367686870"
+      },
+      "fresh": {
+        "slime_ns": 198780209,
+        "cargo_ns": 91787708,
+        "total_ns": 290567917,
+        "basis": null,
+        "receipt": "fea027a7a09626eef1c18f53c4a38f41ffd33cb4ecc34604b2d13b9367686870"
+      }
+    }
+  ]
+}

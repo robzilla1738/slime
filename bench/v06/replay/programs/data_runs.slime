@@ -1,0 +1,12 @@
+// A run-length stream stores unsigned byte counts. A zero byte encodes
+// a full run of 256 pixels, including when followed by a shorter run.
+pub fn data_runs(full_run: bool) -> u32 {
+    let middle = if full_run { 0u8 } else { 5u8 }
+    let counts = [3u8, middle, 7u8]
+    let mut pixels = 0u32
+    for count in counts {
+        assert count != 0u8
+        pixels += count.to_u32()
+    }
+    pixels
+}

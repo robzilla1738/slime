@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 
 use crate::ir::{
     BasicBlock, ConstValue, Function, Module, Operand, Place, Projection, Rvalue, Statement, Terminator,
@@ -6,6 +6,12 @@ use crate::ir::{
 use crate::span::{MirDiagnostic, Span};
 use crate::types::{BlockId, LocalId, Type};
 use crate::verify::place_type;
+
+#[path = "control_flow.rs"]
+mod control_flow;
+#[path = "move_states.rs"]
+mod move_states;
+use move_states::MoveStates;
 
 #[derive(Clone, Debug, Default)]
 pub struct OwnershipReport {
@@ -17,6 +23,8 @@ pub struct OwnershipReport {
 enum StaticProj {
     Field(u32),
     Downcast(u32),
+    Element(u32),
+    Index(LocalId),
 }
 
 fn static_proj_path(projs: &[Projection]) -> Option<Vec<StaticProj>> {
@@ -43,6 +51,37 @@ fn static_proj_prefix(projs: &[Projection]) -> Vec<StaticProj> {
 
 fn static_paths_conflict(a: &[StaticProj], b: &[StaticProj]) -> bool {
     a.iter().zip(b).all(|(x, y)| x == y)
+}
+
+// An index consumes one level of an array even when its value is unknown.
+// Moves still require fully static paths. Loans may overlap several elements.
+fn loan_path(place: &Place, indices: &[IndexFact]) -> Vec<StaticProj> {
+    place.projections.iter().map_while(|p| match p {
+        Projection::Field(i) => Some(StaticProj::Field(*i)),
+        Projection::Downcast(v) => Some(StaticProj::Downcast(*v)),
+        Projection::Index(local) => Some(resolve_index(*local, indices)),
+        Projection::Deref => None,
+    }).collect()
+}
+
+fn resolve_index(local: LocalId, indices: &[IndexFact]) -> StaticProj {
+    if let Some(IndexFact::Constant(n)) = indices.get(local.index()) {
+        if let Ok(index) = u32::try_from(*n) {
+            return StaticProj::Element(index);
+        }
+    }
+    StaticProj::Index(local)
+}
+
+fn loan_paths_overlap(a: &[StaticProj], b: &[StaticProj], indices: &[IndexFact]) -> bool {
+    let resolve = |p| match p {
+        StaticProj::Index(local) => resolve_index(local, indices),
+        _ => p,
+    };
+    a.iter().zip(b).all(|(&x, &y)| match (resolve(x), resolve(y)) {
+        (StaticProj::Index(_), _) | (_, StaticProj::Index(_)) => true,
+        (x, y) => x == y,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,6 +189,20 @@ struct ActiveBorrow {
     span: Span,
 }
 
+impl ActiveBorrow {
+    // Distinct sites can impose the same obligation. Retain the first site's
+    // span for diagnostics without multiplying the flow facts around a loop.
+    fn same_obligation(&self, other: &Self) -> bool {
+        self.borrower == other.borrower
+            && self.borrower_path == other.borrower_path
+            && self.target == other.target
+            && self.mutable == other.mutable
+            && self.is_view == other.is_view
+            && self.range == other.range
+            && self.col_fields == other.col_fields
+    }
+}
+
 // A borrow captures its index at creation. A fact at the point of use is
 // insufficient if an assignment or mutable alias could have changed that
 // index in between. Collect only whole-function, single-definition facts.
@@ -198,12 +251,16 @@ fn operand_bound(op: &Operand, indices: &[IndexFact], single_def: &[bool]) -> Op
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 struct FlowState<'a> {
     indices: &'a [IndexFact],
     single_def: &'a [bool],
-    moves: Vec<MoveState>,
+    moves: MoveStates,
     borrows: BTreeMap<LocalId, Vec<ActiveBorrow>>,
+    // Monotone filters. Expired loans may cause an extra scan but a live
+    // loan always has its target and dynamic bounds recorded.
+    targets: BTreeSet<LocalId>,
+    bounds: BTreeSet<LocalId>,
     heap_allocs: BTreeSet<LocalId>,
 }
 
@@ -216,52 +273,95 @@ impl<'a> FlowState<'a> {
         self.borrows.get(&local).map_or(&[], Vec::as_slice)
     }
 
-    fn all_borrows(&self) -> impl Iterator<Item = &ActiveBorrow> {
-        self.borrows.values().flatten()
+    fn projected_loans<'b>(&'b self, source: &Place) -> impl Iterator<Item = (&'b ActiveBorrow, &'b [StaticProj])> {
+        let path = loan_path(source, self.indices);
+        self.borrows_for(source.local).iter().filter_map(move |loan| {
+            if !loan_paths_overlap(&loan.borrower_path, &path, self.indices) {
+                return None;
+            }
+            let suffix = loan.borrower_path.get(path.len()..).unwrap_or_default();
+            Some((loan, suffix))
+        })
+    }
+
+    fn write_loans(&mut self, local: LocalId, path: &[StaticProj], incoming: Vec<ActiveBorrow>) {
+        // An unknown index may leave every old element intact on some path.
+        if !path.iter().any(|p| matches!(p, StaticProj::Index(_))) {
+            if let Entry::Occupied(mut entry) = self.borrows.entry(local) {
+                entry.get_mut().retain(|loan| !loan.borrower_path.starts_with(path));
+                if entry.get().is_empty() {
+                    entry.remove();
+                }
+            }
+        }
+        if !incoming.is_empty() {
+            let loans = self.borrows.entry(local).or_default();
+            for mut loan in incoming {
+                loan.borrower = local;
+                loan.borrower_path.splice(..0, path.iter().copied());
+                if !loans.iter().any(|existing| existing.same_obligation(&loan)) {
+                    loans.push(loan);
+                }
+            }
+        }
+    }
+
+    fn loans_on(&self, target: LocalId) -> impl Iterator<Item = &ActiveBorrow> {
+        self.targets.get(&target).into_iter()
+            .flat_map(|_| self.borrows.values().flatten())
+            .filter(move |loan| loan.target.local == target)
+    }
+
+    fn record_sources(&mut self, loans: &[ActiveBorrow]) {
+        for loan in loans {
+            self.targets.insert(loan.target.local);
+            if let Some(range) = loan.range {
+                for bound in [range.start, range.end] {
+                    if let Some(BoundVal::Local(local)) = bound {
+                        self.bounds.insert(local);
+                    }
+                }
+            }
+        }
     }
 
     fn entry_for(func: &Function, indices: &'a [IndexFact], single_def: &'a [bool]) -> Self {
-        let mut moves = vec![MoveState::Uninit; func.locals.len()];
-        for m in moves.iter_mut().take(func.param_count) {
-            *m = MoveState::Init;
-        }
+        let moves = MoveStates::entry(func.locals.len(), func.param_count);
         Self {
             indices,
             single_def,
             moves,
             borrows: BTreeMap::new(),
+            targets: BTreeSet::new(),
+            bounds: BTreeSet::new(),
             heap_allocs: BTreeSet::new(),
         }
     }
 
-    fn join(&self, other: &Self) -> Self {
-        let moves = self
-            .moves
-            .iter()
-            .zip(&other.moves)
-            .map(|(a, b)| a.join(b))
-            .collect();
-        let mut borrows = self.borrows.clone();
-        for (k, vs) in &other.borrows {
-            let entry = borrows.entry(*k).or_default();
-            for v in vs {
-                if !entry.contains(v) {
-                    entry.push(v.clone());
+    // Only dataflow facts can change. The index and definition tables
+    // belong to the function and are shared by every incoming edge.
+    fn join_from(&mut self, other: &Self) -> bool {
+        debug_assert!(std::ptr::eq(self.indices, other.indices));
+        debug_assert!(std::ptr::eq(self.single_def, other.single_def));
+        let mut changed = self.moves.join_from(&other.moves);
+        self.targets.extend(&other.targets);
+        self.bounds.extend(&other.bounds);
+        for (&local, incoming) in &other.borrows {
+            let loans = self.borrows.entry(local).or_insert_with(|| {
+                changed = true;
+                Vec::new()
+            });
+            for loan in incoming {
+                if !loans.iter().any(|existing| existing.same_obligation(loan)) {
+                    loans.push(loan.clone());
+                    changed = true;
                 }
             }
         }
-        let heap_allocs = self
-            .heap_allocs
-            .union(&other.heap_allocs)
-            .copied()
-            .collect();
-        Self {
-            indices: self.indices,
-            single_def: self.single_def,
-            moves,
-            borrows,
-            heap_allocs,
+        for &local in &other.heap_allocs {
+            changed |= self.heap_allocs.insert(local);
         }
+        changed
     }
 }
 
@@ -305,29 +405,91 @@ fn operand_places(op: &Operand, out: &mut Vec<Place>) {
     }
 }
 
-fn place_read_locals(p: &Place, out: &mut BTreeSet<LocalId>) {
-    out.insert(p.local);
+// A projected write needs storage for the local, but does not read the
+// previous value of the field. An empty path set denotes storage alone.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct LivePlaces {
+    whole: BTreeSet<LocalId>,
+    fields: BTreeMap<LocalId, BTreeSet<Vec<StaticProj>>>,
+}
+
+impl LivePlaces {
+    fn contains(&self, local: &LocalId) -> bool {
+        self.whole.contains(local) || self.fields.contains_key(local)
+    }
+
+    fn remove(&mut self, local: &LocalId) {
+        self.whole.remove(local);
+        self.fields.remove(local);
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.whole.extend(&other.whole);
+        for (&local, paths) in &other.fields {
+            self.fields.entry(local).or_default().extend(paths.iter().cloned());
+        }
+    }
+
+    fn before_stmt(&mut self, stmt: &Statement, record: Option<(usize, &mut Vec<LoanEnd>)>) -> Option<LocalId> {
+        let (uses, def) = stmt_uses_and_def(stmt);
+        if let Some((statement, ends)) = record {
+            // Only reads and destinations can lose loans across this statement.
+            // Capture their live fields before walking backwards over the write.
+            let written = match stmt {
+                Statement::Assign { place, .. } => Some(place.local),
+                _ => def,
+            };
+            let first = ends.len();
+            for &local in uses.whole.iter().chain(uses.fields.keys()).chain(written.iter()) {
+                if !self.whole.contains(&local) && !ends[first..].iter().any(|end| end.local == local) {
+                    ends.push(LoanEnd {
+                        statement,
+                        local,
+                        remaining: self.fields.get(&local).cloned().unwrap_or_default(),
+                    });
+                }
+            }
+        }
+        if let Some(local) = def {
+            self.remove(&local);
+        } else if let Statement::Assign { place, .. } = stmt {
+            if let Some(path) = static_proj_path(&place.projections) {
+                self.fields.entry(place.local).or_default().retain(|p| !p.starts_with(&path));
+            }
+        }
+        self.merge(&uses);
+        def
+    }
+}
+
+fn place_read_locals(p: &Place, out: &mut LivePlaces) {
+    let path = loan_path(p, &[]);
+    if path.is_empty() {
+        out.whole.insert(p.local);
+    } else {
+        out.fields.entry(p.local).or_default().insert(path);
+    }
     for proj in &p.projections {
         if let Projection::Index(idx) = proj {
-            out.insert(*idx);
+            out.whole.insert(*idx);
         }
     }
 }
 
-fn add_op_locals(op: &Operand, uses: &mut BTreeSet<LocalId>) {
+fn add_op_locals(op: &Operand, uses: &mut LivePlaces) {
     if let Operand::Copy(p) | Operand::Move(p) = op {
         place_read_locals(p, uses);
     }
 }
 
-fn stmt_uses_and_def(stmt: &Statement) -> (BTreeSet<LocalId>, Option<LocalId>) {
-    let mut uses = BTreeSet::new();
+fn stmt_uses_and_def(stmt: &Statement) -> (LivePlaces, Option<LocalId>) {
+    let mut uses = LivePlaces::default();
     let mut def = None;
     match stmt {
         Statement::Assign { place, rvalue, .. } => {
             if place.is_plain_local() {
                 def = Some(place.local);
-            } else {
+            } else if static_proj_path(&place.projections).is_none() {
                 place_read_locals(place, &mut uses);
             }
             match rvalue {
@@ -546,8 +708,8 @@ fn stmt_uses_and_def(stmt: &Statement) -> (BTreeSet<LocalId>, Option<LocalId>) {
     (uses, def)
 }
 
-fn term_uses_and_def(term: &Terminator) -> (BTreeSet<LocalId>, Option<LocalId>) {
-    let mut uses = BTreeSet::new();
+fn term_uses_and_def(term: &Terminator) -> (LivePlaces, Option<LocalId>) {
+    let mut uses = LivePlaces::default();
     let mut def = None;
     let mut add_op = |op: &Operand| {
         if let Operand::Copy(p) | Operand::Move(p) = op {
@@ -578,40 +740,41 @@ fn term_uses_and_def(term: &Terminator) -> (BTreeSet<LocalId>, Option<LocalId>) 
     (uses, def)
 }
 
+struct LoanEnd {
+    statement: usize,
+    local: LocalId,
+    remaining: BTreeSet<Vec<StaticProj>>,
+}
+
 struct Liveness {
     indices: Vec<IndexFact>,
     single_def: Vec<bool>,
-    live_in: Vec<BTreeSet<LocalId>>,
-    live_after_stmt: Vec<Vec<BTreeSet<LocalId>>>,
-    live_before_term: Vec<BTreeSet<LocalId>>,
+    live_in: Vec<LivePlaces>,
+    loan_ends: Vec<Vec<LoanEnd>>,
 }
 
-fn compute_liveness(func: &Function) -> Liveness {
+fn compute_liveness(func: &Function, in_cycle: &[bool]) -> Liveness {
     let n = func.blocks.len();
-    let mut live_in = vec![BTreeSet::new(); n];
-    let mut live_out = vec![BTreeSet::new(); n];
+    let mut live_in = vec![LivePlaces::default(); n];
+    let mut live_out = vec![LivePlaces::default(); n];
 
     let mut changed = true;
     while changed {
         changed = false;
         for b in (0..n).rev() {
-            let mut out = BTreeSet::new();
+            let mut out = LivePlaces::default();
             for succ in func.blocks[b].terminator.successors() {
-                out.extend(&live_in[succ.index()]);
+                out.merge(&live_in[succ.index()]);
             }
             let mut cur = out.clone();
             let (t_uses, t_def) = term_uses_and_def(&func.blocks[b].terminator);
             if let Some(d) = t_def {
                 cur.remove(&d);
             }
-            cur.extend(t_uses);
+            cur.merge(&t_uses);
 
             for stmt in func.blocks[b].stmts.iter().rev() {
-                let (s_uses, s_def) = stmt_uses_and_def(stmt);
-                if let Some(d) = s_def {
-                    cur.remove(&d);
-                }
-                cur.extend(s_uses);
+                cur.before_stmt(stmt, None);
             }
 
             if out != live_out[b] || cur != live_in[b] {
@@ -624,67 +787,47 @@ fn compute_liveness(func: &Function) -> Liveness {
 
     let mut indices = vec![IndexFact::Unseen; func.locals.len()];
     let mut def_counts = vec![0usize; func.locals.len()];
-    let mut mut_borrowed = vec![false; func.locals.len()];
+    let mut aliased_or_swapped = vec![false; func.locals.len()];
     indices[..func.param_count].fill(IndexFact::Dynamic);
     def_counts[..func.param_count].fill(1);
-    let mut live_after_stmt = Vec::with_capacity(n);
-    let mut live_before_term = Vec::with_capacity(n);
+    let mut loan_ends = Vec::with_capacity(n);
     for b in 0..n {
-        let mut cur = live_out[b].clone();
+        let mut cur = std::mem::take(&mut live_out[b]);
         let (t_uses, t_def) = term_uses_and_def(&func.blocks[b].terminator);
         if let Some(d) = t_def {
             def_counts[d.index()] += 1;
             indices[d.index()] = IndexFact::Dynamic;
             cur.remove(&d);
         }
-        cur.extend(t_uses);
-        live_before_term.push(cur.clone());
+        cur.merge(&t_uses);
 
         let stmts = &func.blocks[b].stmts;
-        let mut after = vec![BTreeSet::new(); stmts.len()];
+        let mut ends = Vec::with_capacity(stmts.len());
         for i in (0..stmts.len()).rev() {
-            after[i] = cur.clone();
-            let (s_uses, s_def) = stmt_uses_and_def(&stmts[i]);
-            if let Some(d) = s_def {
+            if let Some(d) = cur.before_stmt(&stmts[i], Some((i, &mut ends))) {
                 def_counts[d.index()] += 1;
                 indices[d.index()].define(&stmts[i]);
-                cur.remove(&d);
             }
-            if let Statement::Assign { rvalue: Rvalue::Borrow { mutable: true, place }, .. } = &stmts[i] {
-                mut_borrowed[place.local.index()] = true;
+            let mut invalidate = |place: &Place| {
+                aliased_or_swapped[place.local.index()] = true;
                 indices[place.local.index()] = IndexFact::Dynamic;
+            };
+            match &stmts[i] {
+                Statement::Assign { rvalue: Rvalue::Borrow { mutable: true, place }, .. } => invalidate(place),
+                Statement::Swap { a, b, .. } => {
+                    invalidate(a);
+                    invalidate(b);
+                }
+                _ => {}
             }
-            cur.extend(s_uses);
         }
-        live_after_stmt.push(after);
+        ends.reverse();
+        loan_ends.push(ends);
     }
 
-    let in_cycle: Vec<bool> = (0..n)
-        .map(|start| {
-            let mut seen = vec![false; n];
-            let mut stack: Vec<usize> = func.blocks[start]
-                .terminator
-                .successors()
-                .into_iter()
-                .map(|s| s.index())
-                .collect();
-            while let Some(cur) = stack.pop() {
-                if cur == start {
-                    return true;
-                }
-                if cur < n && !seen[cur] {
-                    seen[cur] = true;
-                    for next in func.blocks[cur].terminator.successors() {
-                        stack.push(next.index());
-                    }
-                }
-            }
-            false
-        })
-        .collect();
     let single_def: Vec<bool> = def_counts
         .iter()
-        .zip(&mut_borrowed)
+        .zip(&aliased_or_swapped)
         .map(|(&defs, &borrowed)| defs == 1 && !borrowed)
         .collect();
     // Propagate constant values across plain copies, widening casts, and checked adds
@@ -740,15 +883,13 @@ fn compute_liveness(func: &Function) -> Liveness {
         indices,
         single_def,
         live_in,
-        live_after_stmt,
-        live_before_term,
+        loan_ends,
     }
 }
 
 // A call writes its destination only after the callee has consumed the
-// arguments. Make the write explicit when the destination owns resources and
-// either aliases an argument or is a projection. The normal assignment pass
-// then handles reinitialization, overwrite drops and borrow checking.
+// arguments. Stage projected results and owning locals that alias an argument
+// so ordinary assignment handles loan transfer and overwrite drops.
 fn stage_call_results(module: &mut Module, fi: usize) {
     for b in 0..module.functions[fi].blocks.len() {
         let f = &module.functions[fi];
@@ -757,8 +898,8 @@ fn stage_call_results(module: &mut Module, fi: usize) {
             continue;
         };
         let Ok((ty, _)) = place_type(module, f, dst) else { continue };
-        if !module.type_needs_drop(&ty)
-            || (dst.is_plain_local() && !term_uses_and_def(term).0.contains(&dst.local))
+        if dst.is_plain_local()
+            && (!module.type_needs_drop(&ty) || !term_uses_and_def(term).0.contains(&dst.local))
         {
             continue;
         }
@@ -837,40 +978,55 @@ struct DropPlan {
     on_edge: Vec<(usize, usize, LocalId, Span)>,
 }
 
-fn compute_rpo(func: &Function) -> Vec<usize> {
-    let n = func.blocks.len();
-    let mut visited = vec![false; n];
-    let mut postorder = Vec::with_capacity(n);
-    let entry = func.entry_block.index();
-    visited[entry] = true;
-    let mut stack = vec![(entry, 0usize)];
-    while let Some((b, next_i)) = stack.last_mut() {
-        let succs = func.blocks[*b].terminator.successors();
-        if *next_i < succs.len() {
-            let s = succs[*next_i].index();
-            *next_i += 1;
-            if s < n && !visited[s] {
-                visited[s] = true;
-                stack.push((s, 0));
-            }
-        } else {
-            postorder.push(*b);
-            stack.pop();
-        }
+/// Cleanup after a call consumed its arguments but failed to produce a result.
+/// Query verified MIR so moves and drops on incoming edges are already explicit.
+pub fn call_failure_drops(
+    module: &Module,
+    func: &Function,
+    calls: &BTreeSet<BlockId>,
+) -> BTreeMap<BlockId, Vec<LocalId>> {
+    if calls.is_empty() {
+        return BTreeMap::new();
     }
-    postorder.reverse();
-    postorder
+    let (rpo, in_cycle) = control_flow::order_and_cycles(func);
+    let liveness = compute_liveness(func, &in_cycle);
+    let mut entries = entry_states(module, func, &rpo, &liveness);
+    let mut drops = BTreeMap::new();
+    for &id in calls {
+        let b = id.index();
+        let Some(mut state) = entries[b].take() else { continue };
+        let Terminator::Call { dst, .. } = &func.blocks[b].terminator else { continue };
+        prune_dead_borrows(&mut state, &liveness.live_in[b]);
+        transfer_block(module, func, b, &mut state, &liveness, &mut Vec::new(), None);
+        // Verification stages projected destinations and drops overwritten values
+        // before calling. The result slot is initialized only on the normal edge.
+        let result = dst.as_ref().map(|p| p.local);
+        let locals = exit_drops(module, func, &state).filter(|l| Some(*l) != result);
+        drops.insert(id, locals.collect());
+    }
+    drops
 }
 
-fn analyze_function(module: &Module, func: &Function) -> (Vec<MirDiagnostic>, Option<DropPlan>) {
-    let mut diags = Vec::new();
-    if func.blocks.is_empty() || func.entry_block.index() >= func.blocks.len() {
-        return (diags, None);
-    }
+fn exit_drops<'a>(
+    module: &'a Module,
+    func: &'a Function,
+    state: &'a FlowState<'_>,
+) -> impl Iterator<Item = LocalId> + 'a {
+    func.locals.iter().rev().filter_map(move |local| {
+        let id = local.id;
+        (state.moves[id.index()].owns_storage()
+            && (module.type_needs_drop(&local.ty) || state.heap_allocs.contains(&id)))
+            .then_some(id)
+    })
+}
 
-    let liveness = compute_liveness(func);
+fn entry_states<'a>(
+    module: &Module,
+    func: &Function,
+    rpo: &[usize],
+    liveness: &'a Liveness,
+) -> Vec<Option<FlowState<'a>>> {
     let n = func.blocks.len();
-    let rpo = compute_rpo(func);
     let mut in_states: Vec<Option<FlowState>> = vec![None; n];
     in_states[func.entry_block.index()] = Some(FlowState::entry_for(
         func,
@@ -882,12 +1038,11 @@ fn analyze_function(module: &Module, func: &Function) -> (Vec<MirDiagnostic>, Op
     // few passes without dropping late-block states.
     let mut dirty = vec![false; n];
     dirty[func.entry_block.index()] = true;
-    let mut rounds = 0usize;
-    let max_rounds = n.saturating_mul(2).max(64);
-    while rounds < max_rounds {
-        rounds += 1;
+    // A loop can propagate one owner through many fields, one per iteration.
+    // Only a stable join proves all possible owners have reached every use.
+    loop {
         let mut changed = false;
-        for &b in &rpo {
+        for &b in rpo {
             if !dirty[b] {
                 continue;
             }
@@ -897,23 +1052,18 @@ fn analyze_function(module: &Module, func: &Function) -> (Vec<MirDiagnostic>, Op
             };
             prune_dead_borrows(&mut state, &liveness.live_in[b]);
             let mut dummy = Vec::new();
-            transfer_block(module, func, b, &mut state, &liveness, &mut dummy, None);
+            transfer_block(module, func, b, &mut state, liveness, &mut dummy, None);
 
             for succ in func.blocks[b].terminator.successors() {
                 let s = succ.index();
-                let next = match &in_states[s] {
-                    None => Some(state.clone()),
-                    Some(existing) => {
-                        let joined = existing.join(&state);
-                        if joined != *existing {
-                            Some(joined)
-                        } else {
-                            None
-                        }
+                let updated = match &mut in_states[s] {
+                    Some(existing) => existing.join_from(&state),
+                    slot @ None => {
+                        *slot = Some(state.clone());
+                        true
                     }
                 };
-                if let Some(updated) = next {
-                    in_states[s] = Some(updated);
+                if updated {
                     dirty[s] = true;
                     changed = true;
                 }
@@ -923,6 +1073,20 @@ fn analyze_function(module: &Module, func: &Function) -> (Vec<MirDiagnostic>, Op
             break;
         }
     }
+
+    in_states
+}
+
+fn analyze_function(module: &Module, func: &Function) -> (Vec<MirDiagnostic>, Option<DropPlan>) {
+    let mut diags = Vec::new();
+    if func.blocks.is_empty() || func.entry_block.index() >= func.blocks.len() {
+        return (diags, None);
+    }
+
+    let (rpo, in_cycle) = control_flow::order_and_cycles(func);
+    let liveness = compute_liveness(func, &in_cycle);
+    let in_states = entry_states(module, func, &rpo, &liveness);
+    let n = func.blocks.len();
 
     // Final pass: collect exact diagnostics and drop insertion plan.
     let mut plan = DropPlan {
@@ -951,16 +1115,12 @@ fn analyze_function(module: &Module, func: &Function) -> (Vec<MirDiagnostic>, Op
             let s = succ.index();
             if let Some(ref succ_in) = in_states[s] {
                 // Only needed when `succ_in` is MaybeMoved/Moved while `b`'s exit is Init.
-                for l_idx in (0..func.locals.len()).rev() {
+                for l_idx in state.moves.edge_candidates(&succ_in.moves) {
                     let lid = LocalId(l_idx as u32);
-                    let needs_drop =
-                        module.type_needs_drop(&func.locals[l_idx].ty) || state.heap_allocs.contains(&lid);
-                    if !needs_drop {
-                        continue;
-                    }
                     if state.moves[l_idx].owns_storage()
                         && matches!(succ_in.moves[l_idx], MoveState::Moved | MoveState::MaybeMoved)
                         && !liveness.live_in[s].contains(&lid)
+                        && (module.type_needs_drop(&func.locals[l_idx].ty) || state.heap_allocs.contains(&lid))
                     {
                         plan.on_edge.push((b, s, lid, func.blocks[b].terminator.span()));
                     }
@@ -976,8 +1136,15 @@ fn analyze_function(module: &Module, func: &Function) -> (Vec<MirDiagnostic>, Op
     }
 }
 
-fn prune_dead_borrows(state: &mut FlowState, live: &BTreeSet<LocalId>) {
-    state.borrows.retain(|borrower, _| live.contains(borrower));
+fn prune_dead_borrows(state: &mut FlowState, live: &LivePlaces) {
+    state.borrows.retain(|local, loans| {
+        if live.whole.contains(local) {
+            return true;
+        }
+        let Some(paths) = live.fields.get(local) else { return false };
+        loans.retain(|loan| paths.iter().any(|path| loan_paths_overlap(&loan.borrower_path, path, state.indices)));
+        !loans.is_empty()
+    });
 }
 
 fn transfer_block(
@@ -990,6 +1157,7 @@ fn transfer_block(
     mut plan: Option<&mut DropPlan>,
 ) {
     let block = &func.blocks[b];
+    let mut ends = liveness.loan_ends[b].iter().peekable();
     for (si, stmt) in block.stmts.iter().enumerate() {
         check_stmt(
             module,
@@ -1001,7 +1169,16 @@ fn transfer_block(
             diags,
             plan.as_deref_mut(),
         );
-        prune_dead_borrows(state, &liveness.live_after_stmt[b][si]);
+        while let Some(end) = ends.next_if(|end| end.statement == si) {
+            if let Entry::Occupied(mut entry) = state.borrows.entry(end.local) {
+                entry.get_mut().retain(|loan| end.remaining.iter().any(|path| {
+                    loan_paths_overlap(&loan.borrower_path, path, state.indices)
+                }));
+                if entry.get().is_empty() {
+                    entry.remove();
+                }
+            }
+        }
     }
 
     // Terminator checks + Return RAII drops.
@@ -1014,7 +1191,6 @@ fn transfer_block(
         diags,
         plan,
     );
-    prune_dead_borrows(state, &liveness.live_before_term[b]);
 }
 
 fn can_hold_borrow(module: &Module, ty: &Type, seen: &mut BTreeSet<(bool, usize)>) -> bool {
@@ -1046,6 +1222,9 @@ fn can_hold_borrow(module: &Module, ty: &Type, seen: &mut BTreeSet<(bool, usize)
 }
 
 fn invalidate_bound_local(state: &mut FlowState, local: LocalId) {
+    if !state.bounds.contains(&local) {
+        return;
+    }
     let target = BoundVal::Local(local);
     for loans in state.borrows.values_mut() {
         for loan in loans {
@@ -1291,6 +1470,8 @@ fn check_stmt(
             rvalue,
             span,
         } => {
+            let destination = (!place.projections.contains(&Projection::Deref))
+                .then(|| loan_path(place, state.indices));
             // Check RHS reads/moves/borrows first.
             let mut new_borrows: Vec<ActiveBorrow> = Vec::new();
             let mut is_alloc = false;
@@ -1319,7 +1500,7 @@ fn check_stmt(
                 | Rvalue::Borrow { mutable, place: target } => {
                     check_place_initialized(func, target, state, *span, diags);
                     check_borrow_exclusivity(func, target, *mutable, None, None, state, *span, diags);
-                    if place.is_plain_local() {
+                    if destination.is_some() {
                         new_borrows.push(ActiveBorrow {
                             borrower: place.local,
                             borrower_path: Vec::new(),
@@ -1331,26 +1512,17 @@ fn check_stmt(
                             span: *span,
                         });
                         if matches!(rvalue, Rvalue::Borrow { .. }) {
-                            if target.is_plain_local() {
-                                for loan in state.borrows_for(target.local) {
-                                    if loan.borrower_path.is_empty() {
-                                        new_borrows.push(ActiveBorrow {
-                                            borrower: place.local,
-                                            ..loan.clone()
-                                        });
-                                    }
+                            for (loan, _) in state.projected_loans(target) {
+                                let mut inherited = ActiveBorrow {
+                                    borrower: place.local,
+                                    borrower_path: Vec::new(),
+                                    ..loan.clone()
+                                };
+                                if loan.is_view && target.projections.len() > loan.borrower_path.len() {
+                                    inherited.mutable = *mutable;
+                                    inherited.is_view = false;
                                 }
-                            } else if func.locals[target.local.index()].ty.is_slice() {
-                                for loan in state.borrows_for(target.local) {
-                                    if loan.borrower_path.is_empty() && loan.is_view {
-                                        new_borrows.push(ActiveBorrow {
-                                            borrower: place.local,
-                                            mutable: *mutable,
-                                            is_view: false,
-                                            ..loan.clone()
-                                        });
-                                    }
-                                }
+                                new_borrows.push(inherited);
                             }
                         }
                     }
@@ -1364,13 +1536,8 @@ fn check_stmt(
                         end: operand_bound(end, state.indices, state.single_def),
                     };
                     check_borrow_exclusivity(func, source, *mutable, Some(range), None, state, *span, diags);
-                    if place.is_plain_local() && func.locals[place.local.index()].ty.is_slice() {
-                        let source_prefix = static_proj_prefix(&source.projections);
-                        let inherited: Vec<&ActiveBorrow> = state
-                            .borrows_for(source.local)
-                            .iter()
-                            .filter(|loan| static_paths_conflict(&loan.borrower_path, &source_prefix))
-                            .collect();
+                    if destination.is_some() {
+                        let inherited: Vec<_> = state.projected_loans(source).map(|(loan, _)| loan).collect();
                         if inherited.is_empty() {
                             new_borrows.push(ActiveBorrow {
                                 borrower: place.local,
@@ -1429,7 +1596,7 @@ fn check_stmt(
                     check_place_initialized(func, table, state, *span, diags);
                     check_operand(module, func, handle, state, *span, diags);
                     check_borrow_exclusivity(func, table, true, None, None, state, *span, diags);
-                    if place.is_plain_local() {
+                    if destination.is_some() {
                         new_borrows.push(ActiveBorrow {
                             borrower: place.local,
                             borrower_path: Vec::new(),
@@ -1475,7 +1642,7 @@ fn check_stmt(
                         *span,
                         diags,
                     );
-                    if place.is_plain_local() {
+                    if destination.is_some() {
                         new_borrows.push(ActiveBorrow {
                             borrower: place.local,
                             borrower_path: Vec::new(),
@@ -1490,7 +1657,7 @@ fn check_stmt(
                 }
                 Rvalue::ColumnsViewField { view, field_pos } => {
                     check_place_initialized(func, view, state, *span, diags);
-                    if place.is_plain_local() {
+                    if destination.is_some() {
                         if let Ok((Type::ColumnsView { mutable, fields, .. }, _)) = place_type(module, func, view) {
                             if let Some(&fi) = fields.get(*field_pos as usize) {
                                 let loans = state.borrows_for(view.local).to_vec();
@@ -1523,31 +1690,22 @@ fn check_stmt(
             // Keep the owner live through copies, aggregates, and narrower windows of a
             // borrowed buffer, preserving per-field paths so disjoint tuple/enum halves stay distinct.
             // Values whose types contain no reference or slice carry no borrow.
-            if place.is_plain_local()
-                && can_hold_borrow(
-                    module,
-                    &func.locals[place.local.index()].ty,
-                    &mut BTreeSet::new(),
-                )
+            if destination.is_some()
+                && !state.borrows.is_empty()
+                && matches!(rvalue, Rvalue::Use(_) | Rvalue::Aggregate { .. })
+                && place_type(module, func, place)
+                    .is_ok_and(|(ty, _)| can_hold_borrow(module, &ty, &mut BTreeSet::new()))
             {
                 match rvalue {
                     Rvalue::Use(Operand::Copy(src) | Operand::Move(src)) => {
-                        let src_prefix = static_proj_prefix(&src.projections);
-                        for loan in state.borrows_for(src.local) {
-                            if static_paths_conflict(&loan.borrower_path, &src_prefix) {
-                                let remaining = if loan.borrower_path.len() > src_prefix.len() {
-                                    loan.borrower_path[src_prefix.len()..].to_vec()
-                                } else {
-                                    Vec::new()
-                                };
-                                let next = ActiveBorrow {
-                                    borrower: place.local,
-                                    borrower_path: remaining,
-                                    ..loan.clone()
-                                };
-                                if !new_borrows.contains(&next) {
-                                    new_borrows.push(next);
-                                }
+                        for (loan, suffix) in state.projected_loans(src) {
+                            let next = ActiveBorrow {
+                                borrower: place.local,
+                                borrower_path: suffix.to_vec(),
+                                ..loan.clone()
+                            };
+                            if !new_borrows.contains(&next) {
+                                new_borrows.push(next);
                             }
                         }
                     }
@@ -1560,19 +1718,16 @@ fn check_stmt(
                             let (Operand::Copy(src) | Operand::Move(src)) = op else {
                                 continue;
                             };
-                            let src_prefix = static_proj_prefix(&src.projections);
-                            for loan in state.borrows_for(src.local) {
-                                if !static_paths_conflict(&loan.borrower_path, &src_prefix) {
-                                    continue;
-                                }
+                            for (loan, suffix) in state.projected_loans(src) {
                                 let mut path = Vec::new();
                                 if let Some(v) = variant {
                                     path.push(StaticProj::Downcast(v));
                                 }
-                                path.push(StaticProj::Field(field_idx as u32));
-                                if loan.borrower_path.len() > src_prefix.len() {
-                                    path.extend_from_slice(&loan.borrower_path[src_prefix.len()..]);
-                                }
+                                path.push(match kind {
+                                    crate::ir::AggregateKind::Array(_) => StaticProj::Element(field_idx as u32),
+                                    _ => StaticProj::Field(field_idx as u32),
+                                });
+                                path.extend_from_slice(suffix);
                                 let next = ActiveBorrow {
                                     borrower: place.local,
                                     borrower_path: path,
@@ -1588,6 +1743,7 @@ fn check_stmt(
                 }
             }
 
+            state.record_sources(&new_borrows);
             // Now update LHS.
             if place.is_plain_local() {
                 let l_idx = place.local.index();
@@ -1676,13 +1832,14 @@ fn check_stmt(
                         }
                     }
                 }
+                if let Some(written) = destination {
+                    state.write_loans(place.local, &written, new_borrows);
+                }
                 if let Some(written) = static_proj_path(&place.projections) {
-                    if !written.is_empty() {
-                        if let MoveState::PartialMoved(ref mut set) = state.moves[place.local.index()] {
-                            set.retain(|moved| !(moved.len() >= written.len() && moved[..written.len()] == written[..]));
-                            if set.is_empty() {
-                                state.moves[place.local.index()] = MoveState::Init;
-                            }
+                    if let MoveState::PartialMoved(ref mut set) = state.moves[place.local.index()] {
+                        set.retain(|moved| !moved.starts_with(&written));
+                        if set.is_empty() {
+                            state.moves[place.local.index()] = MoveState::Init;
                         }
                     }
                 }
@@ -1891,6 +2048,22 @@ fn check_stmt(
             check_place_initialized(func, b, state, *span, diags);
             check_write_exclusivity(func, a, state, *span, diags);
             check_write_exclusivity(func, b, state, *span, diags);
+            if !a.projections.contains(&Projection::Deref) && !b.projections.contains(&Projection::Deref) {
+                // Both sides must snapshot the original loans before either side changes.
+                let contents = |place: &Place| {
+                    state.projected_loans(place)
+                        .filter(|(loan, _)| loan.borrower_path.len() >= place.projections.len())
+                        .map(|(loan, suffix)| ActiveBorrow {
+                            borrower_path: suffix.to_vec(),
+                            ..loan.clone()
+                        })
+                        .collect()
+                };
+                let left = contents(a);
+                let right = contents(b);
+                state.write_loans(a.local, &loan_path(a, state.indices), right);
+                state.write_loans(b.local, &loan_path(b, state.indices), left);
+            }
         }
         Statement::TablePairMut {
             table,
@@ -2055,12 +2228,7 @@ fn check_terminator(
                                     let (Operand::Copy(src) | Operand::Move(src)) = arg else {
                                         continue;
                                     };
-                                    let src_prefix = static_proj_prefix(&src.projections);
-                                    for loan in state.borrows_for(src.local) {
-                                        if !static_paths_conflict(&loan.borrower_path, &src_prefix)
-                                        {
-                                            continue;
-                                        }
+                                    for (loan, _) in state.projected_loans(src) {
                                         let next = ActiveBorrow {
                                             borrower: d.local,
                                             borrower_path: Vec::new(),
@@ -2101,9 +2269,11 @@ fn check_terminator(
                 }
             }
         }
-        Terminator::Return { value, span } => {
-            check_operand(module, func, value, state, *span, diags);
-            if module.has_linear_types() {
+        Terminator::Return { span, .. } | Terminator::Trap { span, .. } => {
+            if let Terminator::Return { value, .. } = term {
+                check_operand(module, func, value, state, *span, diags);
+            }
+            if matches!(term, Terminator::Return { .. }) && module.has_linear_types() {
                 for (l_idx, move_state) in state.moves.iter().enumerate().take(func.locals.len()) {
                     if move_state.owns_storage() {
                         check_linear_unconsumed(
@@ -2120,17 +2290,10 @@ fn check_terminator(
             }
             // Deterministic LIFO RAII drop of all remaining initialized owning locals.
             if let Some(p) = plan {
-                for l_idx in (0..func.locals.len()).rev() {
-                    let lid = LocalId(l_idx as u32);
-                    let needs_drop = module.type_needs_drop(&func.locals[l_idx].ty)
-                        || state.heap_allocs.contains(&lid);
-                    if needs_drop && state.moves[l_idx].owns_storage() {
-                        p.before_term.push((b, lid, *span));
-                    }
-                }
+                p.before_term.extend(exit_drops(module, func, state).map(|lid| (b, lid, *span)));
             }
         }
-        Terminator::Goto(_) | Terminator::Trap { .. } | Terminator::Unreachable { .. } => {}
+        Terminator::Goto(_) | Terminator::Unreachable { .. } => {}
     }
 }
 
@@ -2268,7 +2431,7 @@ fn check_borrow_exclusivity(
     span: Span,
     diags: &mut Vec<MirDiagnostic>,
 ) {
-    for brw in state.all_borrows() {
+    for brw in state.loans_on(target.local) {
         if state.conflicts(&brw.target, target)
             && ranges_overlap(brw.range, range)
             && col_fields_overlap(brw.col_fields.as_deref(), col_fields)
@@ -2305,7 +2468,7 @@ fn check_read_exclusivity(
     if place.projections.first() == Some(&Projection::Deref) && state.borrows.contains_key(&place.local) {
         return;
     }
-    for brw in state.all_borrows() {
+    for brw in state.loans_on(place.local) {
         if brw.borrower == place.local && place.is_plain_local() {
             continue;
         }
@@ -2340,7 +2503,7 @@ fn check_write_exclusivity(
     if place.projections.first() == Some(&Projection::Deref) && state.borrows.contains_key(&place.local) {
         return;
     }
-    for brw in state.all_borrows() {
+    for brw in state.loans_on(place.local) {
         if state.conflicts(&brw.target, place) {
             let kind = if brw.mutable { "mutable" } else { "shared" };
             let place_name = display_local_label(func, place.local);
@@ -2459,7 +2622,7 @@ fn apply_drop_plan(func: &mut Function, plan: DropPlan, report: &mut OwnershipRe
         }
     }
 
-    // 2. Insert before-term drops (for Return and Call dst overwrites).
+    // 2. Insert before-term drops (for exits and Call dst overwrites).
     for (b, lid, span) in plan.before_term {
         func.blocks[b].stmts.push(Statement::Drop {
             place: Place::local(lid),
@@ -2535,4 +2698,222 @@ fn redirect_successor(term: &mut Terminator, from: BlockId, to: BlockId) {
         Terminator::Call { next, .. } if *next == from => *next = to,
         _ => {}
     }
+}
+
+#[test]
+fn joins_propagate_new_loans_and_allocations_even_when_moves_are_stable() {
+    let mut state = FlowState {
+        indices: &[IndexFact::Dynamic; 4],
+        single_def: &[false; 4],
+        moves: MoveStates::entry(4, 4),
+        borrows: BTreeMap::new(),
+        targets: BTreeSet::new(),
+        bounds: BTreeSet::new(),
+        heap_allocs: BTreeSet::new(),
+    };
+    let mut incoming = state.clone();
+    assert!(!state.join_from(&incoming));
+    let borrower = LocalId(2);
+    for owner in [LocalId(0), LocalId(1)] {
+        incoming.targets.insert(owner);
+        incoming.borrows.insert(borrower, vec![ActiveBorrow {
+            borrower,
+            borrower_path: Vec::new(),
+            target: Place::local(owner),
+            mutable: false,
+            is_view: true,
+            range: None,
+            col_fields: None,
+            span: Span::synthetic(),
+        }]);
+        assert!(state.join_from(&incoming));
+        assert!(!state.join_from(&incoming));
+    }
+    assert_eq!(state.borrows_for(borrower).len(), 2);
+    incoming.heap_allocs.insert(LocalId(3));
+    assert!(state.join_from(&incoming));
+    assert!(state.heap_allocs.contains(&LocalId(3)));
+    assert!(!state.join_from(&incoming));
+}
+
+#[test]
+fn loop_propagates_a_late_owner_through_a_long_chain() {
+    let span = Span::synthetic();
+    let mut f = Function::new("shift", Type::U32, span);
+    let first = f.add_param("first", Type::U32, true, span);
+    let late = f.add_param("late", Type::U32, true, span);
+    let repeat = f.add_param("repeat", Type::Bool, false, span);
+    let entry = f.add_block();
+    let body = f.add_block();
+    let exit = f.add_block();
+    let borrow = |local| Rvalue::Borrow { place: Place::local(local), mutable: false };
+    let chain: [LocalId; 80] = std::array::from_fn(|i| {
+        let ty = Type::Ref { mutable: false, inner: Box::new(Type::U32) };
+        let local = f.add_local(format!("r{i}"), ty, true, span);
+        f.block_mut(entry).push(Statement::Assign {
+            place: Place::local(local), rvalue: borrow(first), span,
+        });
+        local
+    });
+    for pair in chain.windows(2) {
+        f.block_mut(body).push(Statement::Assign {
+            place: Place::local(pair[0]), rvalue: Rvalue::Use(Operand::copy_local(pair[1])), span,
+        });
+    }
+    f.block_mut(entry).set_term(Terminator::Goto(body));
+    f.block_mut(body).push(Statement::Assign {
+        place: Place::local(chain[chain.len() - 1]), rvalue: borrow(late), span,
+    });
+    f.block_mut(body).set_term(Terminator::Branch {
+        cond: Operand::copy_local(repeat), then_block: body, else_block: exit, span,
+    });
+    f.block_mut(exit).push(Statement::Assign {
+        place: Place::local(late), rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(1))), span,
+    });
+    f.block_mut(exit).set_term(Terminator::Return {
+        value: Operand::Copy(Place::local(chain[0]).deref()), span,
+    });
+    let (errors, _) = analyze_function(&Module::new("chain"), &f);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].code, "E_ALIAS_CONFLICT");
+}
+
+#[test]
+fn array_rebuilds_consume_an_index_and_reborrows_follow_the_selected_owner() {
+    use crate::ir::AggregateKind;
+    let span = Span::synthetic();
+    let shared = |inner| Type::Ref { mutable: false, inner: Box::new(inner) };
+    let mut f = Function::new("array", Type::U32, span);
+    let owners = ["x", "y"].map(|name| f.add_param(name, Type::U32, true, span));
+    let dynamic = f.add_param("i", Type::U32, false, span);
+    let repeat = f.add_param("repeat", Type::Bool, false, span);
+    let zero = f.add_local("zero", Type::U32, false, span);
+    let one = f.add_local("one", Type::U32, false, span);
+    let array = f.add_local("array", Type::Array(Box::new(shared(Type::U32)), 2), true, span);
+    let selected = f.add_local("selected", shared(shared(Type::U32)), false, span);
+    let entry = f.add_block();
+    let body = f.add_block();
+    let exit = f.add_block();
+    for (local, n) in [(zero, 0), (one, 1)] {
+        f.block_mut(entry).push(Statement::Assign {
+            place: Place::local(local), rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(n))), span,
+        });
+    }
+    let refs = owners.map(|owner| {
+        let local = f.add_local(format!("r{}", owner.index()), shared(Type::U32), false, span);
+        f.block_mut(entry).push(Statement::Assign {
+            place: Place::local(local), rvalue: Rvalue::Borrow { mutable: false, place: Place::local(owner) }, span,
+        });
+        Operand::copy_local(local)
+    });
+    let rebuild = |operands| Statement::Assign {
+        place: Place::local(array),
+        rvalue: Rvalue::Aggregate { kind: AggregateKind::Array(shared(Type::U32)), operands },
+        span,
+    };
+    let element = |index| Place::local(array).index(index);
+    f.block_mut(entry).push(rebuild(refs.to_vec()));
+    f.block_mut(entry).set_term(Terminator::Goto(body));
+    f.block_mut(body).push(rebuild(vec![Operand::Copy(element(zero)), Operand::Copy(element(one))]));
+    f.block_mut(body).set_term(Terminator::Branch {
+        cond: Operand::copy_local(repeat), then_block: body, else_block: exit, span,
+    });
+
+    // Check a finite transfer first so an ever-growing path fails before the fixpoint pass.
+    let module = Module::new("array");
+    let (_, cycles) = control_flow::order_and_cycles(&f);
+    let live = compute_liveness(&f, &cycles);
+    let mut state = FlowState::entry_for(&f, &live.indices, &live.single_def);
+    for block in [entry, body, body] {
+        transfer_block(&module, &f, block.index(), &mut state, &live, &mut Vec::new(), None);
+        let loans = state.borrows_for(array);
+        assert_eq!(loans.len(), 2);
+        assert!(loans.iter().all(|loan| loan.borrower_path.len() == 1));
+    }
+
+    let verify = |mut f: Function, index, owner| {
+        f.block_mut(exit).push(Statement::Assign {
+            place: Place::local(selected), rvalue: Rvalue::Borrow { mutable: false, place: element(index) }, span,
+        });
+        f.block_mut(exit).push(Statement::Assign {
+            place: Place::local(owner), rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(9))), span,
+        });
+        f.block_mut(exit).set_term(Terminator::Return {
+            value: Operand::Copy(Place::local(selected).deref().deref()), span,
+        });
+        let mut m = Module::new("array");
+        m.add_function(f);
+        crate::verify_all(&mut m)
+    };
+    let rejects = |f, index, owner| {
+        let errors = verify(f, index, owner).expect_err("the selected owner is still borrowed");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].code, "E_ALIAS_CONFLICT");
+    };
+    verify(f.clone(), zero, owners[1]).expect("distinct constant element");
+    rejects(f.clone(), zero, owners[0]);
+    for owner in owners {
+        rejects(f.clone(), dynamic, owner);
+    }
+    f.block_mut(exit).push(Statement::Swap { a: element(zero), b: element(one), span });
+    verify(f.clone(), zero, owners[0]).expect("old owner moved to the other element");
+    rejects(f.clone(), zero, owners[1]);
+    rejects(f, one, owners[0]);
+}
+
+#[test]
+fn reborrow_of_a_swapped_slice_field_keeps_its_backing_array_live() {
+    let span = Span::synthetic();
+    let slice = Type::Slice { mutable: false, elem: Box::new(Type::U32) };
+    let mut f = Function::new("swap_views", Type::U32, span);
+    let owners = ["x", "y"].map(|name| {
+        f.add_param(name, Type::Array(Box::new(Type::U32), 2), true, span)
+    });
+    let index = f.add_param("index", Type::U32, false, span);
+    let pair = f.add_local("pair", Type::Tuple(vec![slice.clone(), slice.clone()]), true, span);
+    let item = f.add_local("item", Type::Ref { mutable: false, inner: Box::new(Type::U32) }, false, span);
+    let entry = f.add_block();
+    let views = owners.map(|owner| {
+        let local = f.add_local(format!("v{}", owner.index()), slice.clone(), false, span);
+        f.block_mut(entry).push(Statement::Assign {
+            place: Place::local(local),
+            rvalue: Rvalue::Subslice {
+                place: Place::local(owner),
+                start: Operand::Const(ConstValue::U64(0)),
+                end: Operand::Const(ConstValue::U64(2)),
+                mutable: false,
+            },
+            span,
+        });
+        Operand::copy_local(local)
+    });
+    f.block_mut(entry).push(Statement::Assign {
+        place: Place::local(pair),
+        rvalue: Rvalue::Aggregate { kind: crate::ir::AggregateKind::Tuple, operands: views.to_vec() },
+        span,
+    });
+    let field = |i| Place::local(pair).field(i);
+    f.block_mut(entry).push(Statement::Swap { a: field(0), b: field(1), span });
+    f.block_mut(entry).push(Statement::Assign {
+        place: Place::local(item),
+        rvalue: Rvalue::Borrow { place: field(0).index(index), mutable: false },
+        span,
+    });
+    f.block_mut(entry).set_term(Terminator::Return {
+        value: Operand::Copy(Place::local(item).deref()), span,
+    });
+    let verify = |mut f: Function, owner| {
+        f.block_mut(entry).push(Statement::Assign {
+            place: Place::local(owner).index(index),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(7))),
+            span,
+        });
+        let mut module = Module::new("swap");
+        module.add_function(f);
+        crate::verify_all(&mut module)
+    };
+    verify(f.clone(), owners[0]).expect("the old owner is now under the unused field");
+    let errors = verify(f, owners[1]).expect_err("the reborrow retains the new owner");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].code, "E_ALIAS_CONFLICT");
 }

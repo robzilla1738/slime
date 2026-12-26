@@ -1,0 +1,6 @@
+PASS full Orbit replay { mapMs: 0.8999999761581421, replayMs: 157.7000000178814 }
+CPU replay over 4096 steps { elapsedMs: 2134.5, delta: 0.00014476478099822998 }
+PASS all 400,012 CPU replay lanes against independent binary32 model
+Match · 100,003 stars · max Δ 5.96e-8
+Match · 100,003 stars · max Δ 5.96e-8
+PASS Orbit offline, backend controls, comparison availability, fallback and mobile layouts

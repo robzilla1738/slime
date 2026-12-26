@@ -1,7 +1,7 @@
 //! T10 4-backend test: atomic `Shared<T>`, borrowed `dyn Trait`, owned `Box<dyn Trait>`,
 //! stored/returned `Fn` / `FnMut` / `FnOnce` closures, `@no_alloc` / `@gpu` rejection,
 //! `tree_shake` preservation, native `-O0` ASan/UBSan + `-O3`, freestanding `wasm32`,
-//! and `packages/order_policy` `766 B` release invariant.
+//! and `packages/order_policy` `734 B` release invariant.
 
 use std::env;
 use std::fs;
@@ -613,9 +613,10 @@ int main(void) {
     assert!(!shaken.fat_ptr_structs.is_empty());
     assert_eq!(shaken.vtables.len(), 4);
 
-    // 5. packages/order_policy --target web --lib --release remains exactly 766 B raw.
+    // 5. packages/order_policy --target web --lib --release remains exactly 734 B raw.
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let slime_bin = root.join("target/release/slime");
+    let slime_bin = std::env::var_os("SLIME_BIN").map(PathBuf::from)
+        .unwrap_or_else(|| root.join("target/release/slime"));
     if slime_bin.exists() {
         let pkg = dir.0.join("order_policy");
         fs::create_dir_all(pkg.join("src")).expect("mkdir pkg");
@@ -631,7 +632,7 @@ int main(void) {
             .expect("build order_policy");
         assert!(b.status.success(), "order_policy failed:\n{}", String::from_utf8_lossy(&b.stderr));
         let wb = fs::read(out_dir.join("order_policy.wasm")).expect("read wasm");
-        assert_eq!(wb.len(), 766, "order_policy.wasm grew from 766 B");
+        assert_eq!(wb.len(), 734, "order_policy.wasm grew from 734 B");
     }
 }
 

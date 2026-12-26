@@ -1,0 +1,113 @@
+Apple M5 Max, macOS arm64
+Full campaign after MIR verification, before diagnostic repair synthesis
+   Compiling slime-check v0.5.0 (./crates/slime-check)
+   Compiling slime-lower v0.5.0 (./crates/slime-lower)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.51s
+     Running tests/ticket04_differential_fuzz.rs (target/debug/build/slime-lower/9d92067bace65f09/out/ticket04_differential_fuzz-9d92067bace65f09)
+
+running 16 tests
+test reducer_isolates_saturating_multiply_from_wrapping_fault ... ok
+test invalidated_row_loan_spans_follow_the_use_and_the_write ... ok
+test nearest_division_across_backends ... ok
+test rounding_quarter_steps_across_backends ... ok
+test all_eight_row_survival_masks ... ok
+test vector_values_across_backends ... ok
+test differential_pipelines ... ok
+test differential_with_saturating_multiply ... ok
+test source_campaign::sibling_writes_preserve_borrowed_fields ... ok
+test mixed_compaction_crosses_block_boundaries ... ok
+test exact_powers_across_backends ... ok
+test rejected_prefix_boundaries ... ok
+test scalar_math_across_backends ... ok
+test two_owned_fields_across_backends ... ok
+test owned_row_loans_across_backends ... ok
+test source_campaign::mixed_source_programs has been running for over 60 seconds
+seed=637934167 shards=80 bodies=10000 cases=60000 shapes=[9867, 10106, 10033, 9990] ops=[6576, 6747, 6568, 6782, 6689, 6634]
+test source_campaign::mixed_source_programs ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 158.67s
+
+After diagnostic edits
+c1933080f71af23bf3ee1515818255d13452d424282aba740f60f2b7ead76db9  crates/slime-check/src/checker.rs
+67b3358bc1076f92c593b142b82fdc5cf7421a3f0d483a9d5b2dc55e41a1b592  crates/slime-check/src/collections.rs
+f16d9f0b1cd0f4cb23a457e91065bf4a9349091cfd3caa4fd3b83d10179be31a  crates/slime-check/src/views.rs
+369495175b71cab26f02803872a4dea8231e3a720da49ccf8d40064558c34a63  crates/slime-diagnostics/src/fix.rs
+17f8e88363c564aa1d800cf31b126bf5429d8f32595c348f9a6e9fedee2a502c  crates/slime-check/tests/t05_views.rs
+d0e0d2d42cabab4c02dcef904a658694f056b5c77ffef72aaea7b68a6499a318  crates/slime-lower/tests/ticket04_differential_fuzz/source_campaign.rs
+138d1087ebe447ebbfdfd1e0097958f721beb26889aa9e918080d1193492a316  bench/v06/conformance/field-loans.mjs
+{"sha256":"e501622300846a766e08b42ffbfaff5493052433acee221ee0156e97a7ec4cc4","repairs":9,"executions":18}
+OK: verified 41 slime code blocks (check=8, run=20, compile_fail=13, ignore=0, legacy_spec_fragments=0)
+     Running tests/t05_views.rs (target/debug/build/slime-check/1cd9c6509768086f/out/t05_views-1cd9c6509768086f)
+
+running 6 tests
+test unknown_enum_variant_access_emits_e0305_with_suggestion ... ok
+test return_loan_bitmasks_and_positive_view_workflows ... ok
+test string_conflict_fixes_preserve_the_write_and_view_type ... ok
+test nested_uses_keep_field_loans_live ... ok
+test field_loans_follow_every_possible_source_until_last_use ... ok
+test rejects_65_plus_dangling_ambiguous_escalation_and_aliasing_cases ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+   Compiling slime-llvm v0.5.0 (./crates/slime-llvm)
+   Compiling slime-interop v0.5.0 (./crates/slime-interop)
+   Compiling slime-check v0.5.0 (./crates/slime-check)
+   Compiling slime-lower v0.5.0 (./crates/slime-lower)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.90s
+     Running tests/borrow_cleanup.rs (target/debug/build/slime-lower/310bd1e13145b18d/out/borrow_cleanup-310bd1e13145b18d)
+
+running 6 tests
+test loop_carried_dynamic_bound_cannot_prove_disjoint_slices ... ok
+test cannot_substitute_an_alias_after_checking ... ok
+test reject_unproved_pairs_and_borrowed_captures ... ok
+test cleanup_on_early_return_partial_initialization_propagation_and_cancellation ... ok
+test disjoint_fields_literals_and_checked_splits ... ok
+test optimized_native_and_wasm_release_each_live_buffer_once ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.45s
+
+     Running tests/t05_views_parity.rs (target/debug/build/slime-lower/9df8cad66d4bf2bb/out/t05_views_parity-9df8cad66d4bf2bb)
+
+running 2 tests
+test mir_verifier_rejects_local_borrow_and_undeclared_loan_return ... ok
+test four_backend_parity_all_returned_view_forms ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.51s
+
+     Running tests/ticket04_differential_fuzz.rs (target/debug/build/slime-lower/9d92067bace65f09/out/ticket04_differential_fuzz-9d92067bace65f09)
+
+running 16 tests
+test reducer_isolates_saturating_multiply_from_wrapping_fault ... ok
+test invalidated_row_loan_spans_follow_the_use_and_the_write ... ok
+test nearest_division_across_backends ... ok
+test vector_values_across_backends ... ok
+test rounding_quarter_steps_across_backends ... ok
+test all_eight_row_survival_masks ... ok
+test differential_pipelines ... ok
+test differential_with_saturating_multiply ... ok
+test source_campaign::sibling_writes_preserve_borrowed_fields ... ok
+test mixed_compaction_crosses_block_boundaries ... ok
+test source_campaign::mixed_source_programs ... ok
+test rejected_prefix_boundaries ... ok
+test exact_powers_across_backends ... ok
+test scalar_math_across_backends ... ok
+test two_owned_fields_across_backends ... ok
+test owned_row_loans_across_backends ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.07s
+
+     Running tests/fix_cli.rs (target/debug/build/slime-cli/0ed63eb283260ff7/out/fix_cli-0ed63eb283260ff7)
+
+running 2 tests
+test slime_fix_plan_apply_edition_and_json_work_end_to_end ... ok
+test package_entry_tools_preserve_literal_and_interpolated_braces ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.11s
+
+     Running tests/v06_json.rs (target/debug/build/slime-cli/22cd193ef1a55597/out/v06_json-22cd193ef1a55597)
+
+running 3 tests
+test reflection_checks_enum_identity_and_optional_loan_lifetime ... ok
+test nested_json_in_freestanding_wasm ... ok
+test nested_json_roundtrips_with_independent_number_validation ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.85s

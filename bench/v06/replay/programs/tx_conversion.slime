@@ -1,0 +1,6 @@
+// Convert a payout at the booked rate of 1.0750, rounding down once at settlement.
+pub fn tx_conversion(cents: u32) -> u32 {
+    let rate = 10750u32
+    let scale = 10000u32
+    cents * rate / scale
+}

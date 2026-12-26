@@ -84,7 +84,14 @@ pub fn relower_module(
 ) -> Result<(crate::hir::HirModule, RelowerSummary), RelowerFallback> {
     use std::collections::HashSet;
 
-    if !hir.diagnostics.is_empty() || hir.has_shader_operations {
+    // Single-file reparsing cannot reconstruct package imports or module spans.
+    if !hir.constant_scopes.is_empty() {
+        return Err(RelowerFallback);
+    }
+
+    // An edit can remove the final Secret use. Recompute that module-wide
+    // property from the complete source when the previous revision had one.
+    if hir.edition != module.edition || !hir.diagnostics.is_empty() || hir.has_shader_operations || hir.has_secrets {
         return Err(RelowerFallback);
     }
     let first = edit.old_items.start;
@@ -473,6 +480,7 @@ pub fn relower_module(
         module_id: hir.id,
         mod_attrs: hir.attrs.clone(),
         has_shader_operations: false,
+        has_secrets: false,
         defs: new_defs_vec.unwrap_or_else(|| std::mem::take(&mut hir.defs)),
         symbols: new_symbols.unwrap_or_else(|| std::mem::take(&mut hir.symbols)),
         imports: Vec::new(),
@@ -585,6 +593,8 @@ pub fn relower_module(
                     name: t.name.clone(),
                     params,
                     needs,
+                    replay: t.replay.clone(),
+                    releases: t.releases.clone(),
                     body,
                     span: item.span,
                 });
@@ -596,6 +606,7 @@ pub fn relower_module(
     if ctx.has_shader_operations || !ctx.diagnostics.is_empty() {
         return Err(RelowerFallback);
     }
+    hir.has_secrets = ctx.has_secrets;
 
     if !ctx.array_const_params.is_empty()
         || !ctx.array_const_exprs.is_empty()
@@ -955,7 +966,7 @@ pub fn lower_scoped_module(
     ctx.register_top_level(module);
     ctx.resolve_pending_std_uses(width);
     ctx.lower_all(module);
-    ctx.finish()
+    ctx.finish(module.edition)
 }
 
 struct LowerCtx<'a> {
@@ -964,6 +975,7 @@ struct LowerCtx<'a> {
     module_id: ModuleId,
     mod_attrs: ValidatedAttrs,
     has_shader_operations: bool,
+    has_secrets: bool,
     defs: Vec<DefInfo>,
     symbols: HashMap<String, DefId>,
     imports: Vec<HirImport>,
@@ -1015,6 +1027,7 @@ impl<'a> LowerCtx<'a> {
             }),
             mod_attrs,
             has_shader_operations: false,
+            has_secrets: false,
             defs: Vec::with_capacity(module.items.len()),
             symbols: HashMap::with_capacity(module.items.len()),
             imports: Vec::new(),
@@ -1400,6 +1413,19 @@ impl<'a> LowerCtx<'a> {
                 std_ctx.lower_all(&parsed.module);
                 // Prefix free stdlib function names to prevent VM/LLVM collisions with user helpers.
                 for (&did, hfn) in &mut std_ctx.fns {
+                    // Trait bounds are consumed after this module's private
+                    // symbol table goes away. Keep their defining scope even
+                    // when the user imports only one free function.
+                    if did.0 as usize >= def_start {
+                        for bound in hfn.generics.iter_mut().flat_map(|gp| &mut gp.bounds) {
+                            if let Some(&id) = std_ctx.symbols.get(bound) {
+                                if std_ctx.traits.contains_key(&id) {
+                                    *bound = format!("std.{mod_name}.{bound}");
+                                    self.symbols.insert(bound.clone(), id);
+                                }
+                            }
+                        }
+                    }
                     if did.0 as usize >= def_start
                         && hfn.owner.is_none()
                         && hfn.trait_id.is_none()
@@ -1435,6 +1461,7 @@ impl<'a> LowerCtx<'a> {
                 self.const_generic_args = std_ctx.const_generic_args;
                 self.next_hir_id = std_ctx.next_hir_id;
                 self.has_shader_operations |= std_ctx.has_shader_operations;
+                self.has_secrets |= std_ctx.has_secrets;
                 self.diagnostics.extend(std_ctx.diagnostics.into_vec());
                 Some(exports)
             });
@@ -1914,6 +1941,8 @@ impl<'a> LowerCtx<'a> {
                         name: t.name.clone(),
                         params,
                         needs,
+                        replay: t.replay.clone(),
+                        releases: t.releases.clone(),
                         body,
                         span: item.span,
                     });
@@ -1947,7 +1976,11 @@ impl<'a> LowerCtx<'a> {
                     let bound_names = bounds
                         .iter()
                         .filter_map(|b| match &b.kind {
-                            TypeKind::Path(p) => p.segments.last().map(|s| s.ident.name.clone()),
+                            TypeKind::Path(p) => p.segments.last().map(|s| {
+                                self.names.symbol(s.span, &s.ident.name)
+                                    .unwrap_or(&s.ident.name)
+                                    .to_owned()
+                            }),
                             _ => None,
                         })
                         .collect();
@@ -2428,6 +2461,7 @@ impl<'a> LowerCtx<'a> {
                         }
                     }
                 }
+                self.has_secrets |= res == Resolution::Builtin(BuiltinSym::Secret);
                 if let Resolution::Builtin(BuiltinSym::GpuResource(resource)) = &res {
                     use crate::GpuResource::{Texture2d, TextureCube};
                     self.has_shader_operations = true;
@@ -2759,7 +2793,7 @@ impl<'a> LowerCtx<'a> {
             } => {
                 // Lower initializer BEFORE binding the new local so `let x = x + 1` works cleanly!
                 let init = self.lower_expr(init);
-                let ty = ty.as_ref().map(|t| self.lower_type(t));
+                let ty = ty.as_deref().map(|t| Box::new(self.lower_type(t)));
                 let from_sources = from_clause
                     .as_ref()
                     .map(|fc| fc.sources.iter().map(|id| id.name.clone()).collect())
@@ -2791,7 +2825,7 @@ impl<'a> LowerCtx<'a> {
                 HirStmtKind::WorkgroupVar {
                     local,
                     name: name.name.clone(),
-                    ty: hty,
+                    ty: Box::new(hty),
                 }
             }
             StmtKind::Item(_) => unreachable!("items lowered separately"),
@@ -2811,6 +2845,7 @@ impl<'a> LowerCtx<'a> {
             ExprKind::Path(p) => {
                 let segments: Vec<String> = p.segments.iter().map(|s| s.ident.name.clone()).collect();
                 let res = self.resolve_value_path(&segments, p.span);
+                self.has_secrets |= res == Resolution::Builtin(BuiltinSym::Secret);
                 self.has_shader_operations |= matches!(res, Resolution::Builtin(
                     BuiltinSym::Dpdx | BuiltinSym::Dpdy | BuiltinSym::Fwidth | BuiltinSym::Discard
                 ));
@@ -2924,7 +2959,7 @@ impl<'a> LowerCtx<'a> {
                             if let Some(&did) = self.symbols.get(&name) {
                                 return HirExpr {
                                     id,
-                                    kind: HirExprKind::Path { segments: vec![name], res: Resolution::Def(did) },
+                                    kind: HirExprKind::Path { segments: segs, res: Resolution::Def(did) },
                                     span: expr.span,
                                 };
                             }
@@ -2966,7 +3001,7 @@ impl<'a> LowerCtx<'a> {
                             if let Some(&did) = self.symbols.get(&name) {
                                 let callee = HirExpr {
                                     id: self.alloc_hir_id(),
-                                    kind: HirExprKind::Path { segments: vec![name], res: Resolution::Def(did) },
+                                    kind: HirExprKind::Path { segments: segs, res: Resolution::Def(did) },
                                     span: base.span.merge(method.span),
                                 };
                                 return HirExpr {
@@ -3162,7 +3197,7 @@ impl<'a> LowerCtx<'a> {
                 self.pop_scope();
                 HirExprKind::Closure {
                     params: h_params,
-                    ret: h_ret,
+                    ret: h_ret.map(Box::new),
                     body: h_body,
                 }
             }
@@ -3204,7 +3239,7 @@ impl<'a> LowerCtx<'a> {
                 HirExprKind::ComptimeFor {
                     binder: binder_lid,
                     binder_name: binder.name.clone(),
-                    target: target_hir,
+                    target: Box::new(target_hir),
                     kind: *kind,
                     body: hbody,
                 }
@@ -3421,11 +3456,22 @@ impl<'a> LowerCtx<'a> {
             .collect()
     }
 
-    fn finish(self) -> crate::hir::HirModule {
+    fn finish(self, edition: slime_syntax::Edition) -> crate::hir::HirModule {
+        let constant_scopes = if self.consts.is_empty() {
+            crate::ModuleScopes::default()
+        } else {
+            self.names.unqualified(|symbol| {
+                self.symbols.get(symbol).is_some_and(|id| self.consts.contains_key(id))
+            })
+        };
         crate::hir::HirModule {
+            edition,
+            source_roots: HashMap::new(),
+            source_editions: HashMap::new(),
             id: self.module_id,
             attrs: self.mod_attrs,
             has_shader_operations: self.has_shader_operations,
+            has_secrets: self.has_secrets,
             items: self.items,
             defs: self.defs,
             symbols: self.symbols,
@@ -3438,6 +3484,7 @@ impl<'a> LowerCtx<'a> {
             capabilities: self.capabilities,
             type_aliases: self.type_aliases,
             consts: self.consts,
+            constant_scopes,
             tests: self.tests,
             inherent_methods: self.inherent_methods,
             trait_impl_methods: self.trait_impl_methods,
@@ -3542,6 +3589,14 @@ fn hash_item(item: &Item) -> DefHash {
         ItemKind::Test(t) => {
             h.write_str("test");
             h.write_str(&t.name);
+            if let Some(fixture) = &t.replay {
+                h.write_str("replay");
+                h.write_str(fixture);
+            }
+            if let Some(fixture) = &t.releases {
+                h.write_str("releases");
+                h.write_str(fixture);
+            }
             hash_block(&mut h, &t.body);
         }
         _ => h.write_str("other"),

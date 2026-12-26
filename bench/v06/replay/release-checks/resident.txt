@@ -1,0 +1,41 @@
+Shared source
+0f615361a2dfac73cffe76c8401124b0d6c16693617175d48e99af5e870864f0  crates/slime-cli/src/test_watch.rs
+07798ba83b61ef08db85801bd825ef880afec94e6c51f029eae75b0eda47a5b9  crates/slime-mir/src/ir.rs
+
+macOS arm64
+dbfbd3b8644dcdcec189d680d09fbc5a057326362e318d31a8462dd072d32ca4  target/release/slime
+18 historical guards passed and altered release expectations failed on VM and JIT
+55 verified repairs, 110 rejected patches, {'arithmetic': 10, 'data': 14, 'control': 3, 'ownership': 8, 'cleanup': 7, 'transaction': 10, 'scheduling': 3}
+Running tests/release_plan.rs (target/debug/build/slime-cli/e10bb83e5d824e23/out/release_plan-e10bb83e5d824e23)
+test guard_edits_invalidate_only_the_matching_test ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.51s
+Running tests/replay_helpers.rs (target/debug/build/slime-cli/1fc0ab69c97885e0/out/replay_helpers-1fc0ab69c97885e0)
+test a_different_call_to_the_same_helper_is_not_proof ... ok
+test assertion_proof_preserves_automatic_release_order ... ok
+test earlier_loop_visit_cannot_stand_in_for_the_failing_one ... ok
+test alternative_task_order_changes_only_automatic_cleanup ... ok
+test release_prefix_survives_a_trap_with_a_live_outer_owner ... ok
+test a_saved_release_failure_can_be_proved_without_rewriting_the_oracle ... ok
+test scalar_cleanup_before_helper_trap_survives_prove_and_keep ... ok
+test helper_assertion_is_frozen_reached_and_cleanup_checked ... ok
+test saved_clock_and_release_expectations_are_both_enforced_offline ... ok
+test automatic_cleanup_distinguishes_identical_totals_and_results ... ok
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+Running unittests src/lib.rs (target/debug/build/slime-mir/6ac465394b6e1cf9/out/slime_mir-6ac465394b6e1cf9)
+test ir::relocation_tests::failed_relocation_leaves_function_spans_unmodified ... ok
+test ir::relocation_tests::moves_every_function_location_and_rejects_foreign_spans ... ok
+test ir::relocation_tests::rekeys_direct_calls_and_table_callback_slots_or_rejects_missing_targets ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+Linux x86_64
+c9fb85031e03162e84c6fc5f99b866528f947afd20fc674ded430e5195f9b144  target/release/slime
+18 historical guards passed and altered release expectations failed on VM and JIT
+55 verified repairs, 110 rejected patches, {'arithmetic': 10, 'data': 14, 'control': 3, 'ownership': 8, 'cleanup': 7, 'transaction': 10, 'scheduling': 3}
+Running tests/release_plan.rs (target/release/build/slime-cli/189e921e453e56bc/out/release_plan-189e921e453e56bc)
+test guard_edits_invalidate_only_the_matching_test ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+Running unittests src/lib.rs (target/release/build/slime-mir/4273b821f572de93/out/slime_mir-4273b821f572de93)
+test ir::relocation_tests::failed_relocation_leaves_function_spans_unmodified ... ok
+test ir::relocation_tests::moves_every_function_location_and_rejects_foreign_spans ... ok
+test ir::relocation_tests::rekeys_direct_calls_and_table_callback_slots_or_rejects_missing_targets ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

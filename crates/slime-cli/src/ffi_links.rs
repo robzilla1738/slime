@@ -1,11 +1,9 @@
 //! Native `links = [...]` library resolution for `trusted = true` Slime packages (`T13b`).
 
 use std::collections::BTreeSet;
-use std::path::Path;
 
 #[cfg(unix)]
 use slime_cranelift::trampoline::DynamicLib;
-use slime_llvm::CodegenOptions;
 use slime_pkg::{verify_package_permissions, PackageGraph};
 
 /// Collects deduplicated sorted native link libraries declared across `graph`
@@ -91,26 +89,4 @@ fn platform_lib_candidates(name: &str) -> Vec<String> {
     } else {
         vec![format!("lib{name}.so"), name.to_owned()]
     }
-}
-
-/// Delegates to `slime_llvm::driver::compile_native_with_links` so standalone packaged
-/// `slime` binaries reuse the embedded `include_str!`-staged C runtime shims.
-pub(crate) fn compile_native_with_links(
-    llvm_ir: &str,
-    out_path: &Path,
-    options: &CodegenOptions,
-    harness_c: Option<&str>,
-    record_enabled: bool,
-    link_libs: &[String],
-) -> Result<(), String> {
-    slime_llvm::driver::compile_native_with_links(
-        llvm_ir,
-        out_path,
-        options,
-        harness_c,
-        record_enabled,
-        link_libs,
-    )
-    .map(|_| ())
-    .map_err(|e| format!("native link failed:\n{e}"))
 }

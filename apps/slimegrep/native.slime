@@ -1,0 +1,48 @@
+@!trusted
+// Raw addresses stay inside the lifetimes of argv, directory entries and
+// borrowed buffers. All matching and formatting use checked Slime slices.
+extern "c" fn slime_slice_address(data: [u8]) -> usize
+extern "c" fn slime_mut_address(mut data: [u8]) -> usize
+extern "c" fn slime_peek64(address: usize) -> u64
+extern "c" fn slime_peek8(address: usize) -> u8
+extern "c" fn slime_eq_mask32(data: [u8], pos: usize, byte: u8) -> u32
+extern "c" fn openat(dir: i32, path: usize, flags: i32) -> i32
+extern "c" fn fdopendir(fd: i32) -> usize
+extern "c" fn readdir(dir: usize) -> usize
+extern "c" fn closedir(dir: usize) -> i32
+extern "c" fn close(fd: i32) -> i32
+extern "c" fn read(fd: i32, address: usize, size: usize) -> i64
+extern "c" fn write(fd: i32, address: usize, size: usize) -> i64
+extern "c" fn memmove(dst: usize, src: usize, size: usize) -> usize
+extern "c" fn memset(dst: usize, byte: i32, size: usize) -> usize
+extern "c" fn fork() -> i32
+extern "c" fn waitpid(pid: i32, status: usize, options: i32) -> i32
+extern "c" fn _exit(status: i32)
+
+fn copy_name(addr: usize, mut dst: [u8], start: usize) -> usize {
+    let mut pos = start
+    while pos < dst.len() {
+        let b = slime_peek8(addr + (pos - start))
+        dst[pos] = b
+        if b == 0u8 { return pos }
+        pos += 1usize
+    }
+    dst.len()
+}
+
+fn send(fd: i32, data: [u8]) -> bool {
+    let mut pos = 0usize
+    while pos < data.len() {
+        let n = write(fd, slime_slice_address(data) + pos, data.len() - pos)
+        if n <= 0i64 { return false }
+        pos += n.to_usize()
+    }
+    true
+}
+
+fn fail(message: str, path: [u8]) -> i32 {
+    let _a = send(2, message.as_bytes())
+    let _b = send(2, path)
+    let _c = send(2, [10u8])
+    2
+}

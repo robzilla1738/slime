@@ -1,0 +1,31 @@
+Apple ARM64 W2 columns portability check (SHA-256, bytes on disk)
+bench/v03/slime/w2_columns_filter.slime 3582 B d1f489878db1a56720cc8975150aaea31f05f31869d97dc80b287e21248b990b
+target/layout06/fixed 26183920 B 53aacc3d8d4264b8b8cc001940d4703cc53c2ed843418a75265c133686e002f6
+target/w2-next/packed 26194096 B 71861f403b39248aecc8ad0b1b6932e5e19a20e1abce42d3258325c62665f961
+
+node bench/v06/retire/mixed-retain.mjs target/w2-next/packed > target/w2-next/mixed.json
+for compiler in target/layout06/fixed target/w2-next/packed
+    set out target/w2-next/portability/(basename $compiler)
+    $compiler build bench/v03/slime/w2_columns_filter.slime --target c --target-cpu apple-m1 --lib --release --opt size --out $out/native-size
+    for mode in speed size
+        $compiler build bench/v03/slime/w2_columns_filter.slime --target web --lib --release --opt $mode --out $out/wasm-$mode
+    end
+    otool -l $out/native-size/libw2_columns_filter.o
+    nm -nm $out/native-size/libw2_columns_filter.o
+end
+
+wasm-size (identical, both compilers) 4152 B 397e2b59ac9004c46c03bb5f484e3cc8ade46d46d7ba08f45d9dfc32d2b5ae83
+wasm-speed (identical, both compilers) 4919 B 46023553f3552d8a7d1d5bf5d9374547a8540c2979289199ceb38ba3d068ce2a
+All six files in each Web output match byte for byte.
+
+fixed native-size .o 2792 B 57eca7dd44b510abd672fb9f563109917895dc076bbf8f2f6e6f40c9201df0c3
+fixed native-size .a 3160 B 97b0d2fcbf0c4db29a143100afd74fa355d61e649eb69576d82208b5da9b3ed0
+fixed __TEXT,__text (offset 312) 1800 B cc726dd67f5712a3e5c4bb6ed97a61439534e50fec4607cf332c384ffb9012cb
+
+packed native-size .o 2736 B 76ac16578f3a74e63f55d2426c26a1a2978bd503790f6798eabcb31b7d970ae5
+packed native-size .a 3104 B 95545a054e5bf6cc8bd6ad316c9ce53e8f5e7d365d3b0025ce41127c08037836
+packed __TEXT,__text (offset 312) 1740 B ee39e5c73c31e2f8f509b7178656f32db6db8ca8de47e8fb85f0ea1d572dfead
+
+Common __text payload (fixed[0x40:] == packed[:0x6c8]) 1736 B e067a0fe8af2146b128c8d55039903e0833c158e4c38502e8b9b4e33f99956cb
+The same 4-byte weak ___slime_trap moved from 0 to 0x6c8. This removes 15 alignment NOPs (60 bytes).
+The C header is byte-identical.

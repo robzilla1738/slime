@@ -1,0 +1,10 @@
+// Divide an invoice into three installments, giving extra cents to earlier ones.
+pub fn tx_split(cents: u32) -> u32 {
+    let base = cents / 3u32
+    let extra = cents % 3u32
+    let mut first = base
+    let mut second = base
+    let mut last = base
+    assert first + second + last == cents
+    first
+}

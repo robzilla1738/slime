@@ -97,25 +97,41 @@ pub(crate) fn cmd_why(
 /// Replaces the external `__slime_trap(i32)` declaration with a weak `_exit` shim
 /// suitable for standalone C/Rust/Swift/MSVC library archives.
 pub(crate) fn rewrite_weak_trap_ir(llvm_ir: &str) -> String {
-    let mut out_ir = String::with_capacity(llvm_ir.len() + 128);
+    let mut out = String::with_capacity(llvm_ir.len() + 128);
     let mut replaced = false;
-    for line in llvm_ir.lines() {
+    for line in llvm_ir.split_inclusive('\n') {
         if !replaced && line.starts_with("declare void @__slime_trap(i32)") {
-            out_ir.push_str(
-                "declare void @_exit(i32) noreturn nounwind\n\
-                 define weak void @__slime_trap(i32 %code) noreturn nounwind {\n\
-                 entry:\n\
-                   call void @_exit(i32 %code)\n\
-                   unreachable\n\
-                 }\n",
-            );
+            out.push_str("declare void @_exit(i32) noreturn nounwind\n");
             replaced = true;
         } else {
-            out_ir.push_str(line);
-            out_ir.push('\n');
+            out.push_str(line);
         }
     }
-    out_ir
+    if replaced {
+        // LLVM permits forward calls. Keep the small fallback after the code
+        // it serves so the first aligned function needs no padding after it.
+        out.push_str(
+            "\ndefine weak void @__slime_trap(i32 %code) noreturn nounwind {\n\
+             entry:\n\
+               call void @_exit(i32 %code)\n\
+               unreachable\n\
+             }\n",
+        );
+    }
+    out
+}
+
+#[test]
+fn weak_trap_follows_native_functions_and_preserves_forward_calls() {
+    let body = "define void @run() align 64 {\n  call void @__slime_trap(i32 7)\n  unreachable\n}\n";
+    let ir = format!("declare void @__slime_trap(i32) noreturn nounwind\n{body}attributes #0 = {{ nounwind }}");
+    let rewritten = rewrite_weak_trap_ir(&ir);
+    assert!(rewritten.starts_with(&format!("declare void @_exit(i32) noreturn nounwind\n{body}")));
+    assert!(!rewritten.contains("declare void @__slime_trap"));
+    assert_eq!(rewritten.matches("define weak void @__slime_trap").count(), 1);
+    assert!(rewritten.ends_with("call void @_exit(i32 %code)\nunreachable\n}\n"));
+    assert_eq!(rewrite_weak_trap_ir(&rewritten), rewritten);
+    assert_eq!(rewrite_weak_trap_ir("define void @run() { ret void }"), "define void @run() { ret void }");
 }
 
 /// Links C ABI entry wrappers (`exports.c`) against emitted Slime LLVM IR for an
@@ -428,13 +444,7 @@ pub(crate) fn build_swift_cartridge(
             )
             .map_err(|e| e.to_string())?;
             let lib_path = sdir.join(format!("lib{stem}.a"));
-            let mut ar_cmd = ProcessCommand::new("ar");
-            ar_cmd.args(["rcs"]).arg(&lib_path).arg(&obj);
-            for cr in &cr_objs {
-                ar_cmd.arg(cr);
-            }
-            let ar = ar_cmd
-                .output()
+            let ar = crate::native_output::archive(&lib_path, &obj, &cr_objs)
                 .map_err(|e| format!("failed to invoke ar for {}: {e}", slice.name))?;
             if !ar.status.success() {
                 return Err(format!(
@@ -529,137 +539,46 @@ pub(crate) fn build_swift_cartridge(
     Ok(obj_path)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_rust_cartridge(
+/// Stage the safe Rust API before native reuse lookup. A changed wrapper is
+/// a distinct build input even when the machine code would be identical.
+pub(crate) fn stage_rust_wrapper(
     stem: &str,
     out_dir: &Path,
     mir: &MirModule,
-    interop: Option<&ExportModule>,
+    exports: &ExportModule,
     passing: impl Fn(&str, usize) -> Passing,
-    c_entries: &str,
-    opt: OptLevel,
-    target_cpu: slime_llvm::TargetCpu,
-    mir_profile: slime_mir::BuildProfile,
-    export_aliases: Vec<(String, String)>,
-    emit_llvm: bool,
-    emit_module_ir: &mut dyn FnMut(&CodegenOptions) -> Result<slime_llvm::EmittedModule, String>,
     artifacts: &mut Vec<String>,
-) -> Result<PathBuf, String> {
-    let opts = CodegenOptions {
-        target: Target::Native,
-        target_cpu,
-        opt_level: opt,
-        profile: mir_profile,
-        export_aliases,
-        ..CodegenOptions::default()
-    };
-    let emitted = emit_module_ir(&opts)?;
-    let mut lib_ir = rewrite_weak_trap_ir(&emitted.llvm_ir);
-    if let Some(em) = interop {
-        let hdr = emit_slime_c_header(em, &CEmitOptions::default(), &passing, |name| {
+) -> Result<(), String> {
+    let files = emit_rust_cartridge(
+        exports,
+        &RustEmitOptions {
+            link_lib_name: stem.to_owned(),
+            target: TargetAbi::NATIVE64,
+            emit_layout_asserts: true,
+        },
+        passing,
+        |name| {
             mir.structs.iter().find(|s| s.name == name).map(|s| {
                 slime_llvm::emit::llvm_type_size_align(mir, &MirType::Struct(s.id), Target::Native)
             })
-        })
-        .map_err(|e| e.to_string())?;
-        if !c_entries.is_empty() {
-            let source = format!("{hdr}\n{c_entries}");
-            lib_ir = link_c_entries_for_target(&lib_ir, &source, None, None, true, target_cpu)?;
-        }
-        let hdr_path = out_dir.join(format!("{stem}.h"));
-        fs::write(&hdr_path, &hdr)
-            .map_err(|e| format!("failed to write {}: {e}", hdr_path.display()))?;
-        artifacts.push(hdr_path.display().to_string());
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let src_dir = out_dir.join("src");
+    fs::create_dir(&src_dir)
+        .map_err(|e| format!("failed to create {}: {e}", src_dir.display()))?;
+    for (name, contents) in [
+        ("Cargo.toml", files.cargo_toml),
+        ("build.rs", files.build_rs),
+        ("src/lib.rs", files.lib_rs),
+    ] {
+        let path = out_dir.join(name);
+        let marker = crate::native_output::rust_wrapper_marker(stem, name);
+        fs::write(&path, marker + &contents)
+            .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+        artifacts.push(path.display().to_string());
     }
-
-    let ll = out_dir.join(format!("{stem}.ll"));
-    fs::write(&ll, &lib_ir).map_err(|e| format!("failed to write {}: {e}", ll.display()))?;
-    let obj_out = out_dir.join(format!("lib{stem}.o"));
-    let mut clang_cmd = ProcessCommand::new("clang");
-    if let Some(flag) = target_cpu.clang_flag(&opts.native_triple) {
-        clang_cmd.arg(flag);
-    }
-    let output = clang_cmd
-        .args([opts.opt_level.as_flag(), "-fPIC", "-c", "-x", "ir"])
-        .arg(&ll)
-        .arg("-o")
-        .arg(&obj_out)
-        .output()
-        .map_err(|e| format!("failed to invoke clang: {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "clang object build failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    if !emit_llvm {
-        let _ = fs::remove_file(&ll);
-    } else {
-        artifacts.push(ll.display().to_string());
-    }
-    let cr_dir = out_dir.join(".slime_cr_tmp");
-    let _ = fs::create_dir_all(&cr_dir);
-    let cr_objs = slime_llvm::compile_cr_math_objects(&cr_dir, &lib_ir, None, &["-fPIC"])
-        .map_err(|e| {
-            let _ = fs::remove_dir_all(&cr_dir);
-            e.to_string()
-        })?;
-    let archive_out = out_dir.join(format!("lib{stem}.a"));
-    let mut ar_cmd = ProcessCommand::new("ar");
-    ar_cmd.arg("rcs").arg(&archive_out).arg(&obj_out);
-    for cr in &cr_objs {
-        ar_cmd.arg(cr);
-    }
-    let ar_out = ar_cmd
-        .output()
-        .map_err(|e| format!("failed to invoke `ar`: {e}"))?;
-    let _ = fs::remove_dir_all(&cr_dir);
-    if !ar_out.status.success() {
-        return Err(format!(
-            "`ar rcs` failed:\n{}",
-            String::from_utf8_lossy(&ar_out.stderr)
-        ));
-    }
-    artifacts.push(obj_out.display().to_string());
-    artifacts.push(archive_out.display().to_string());
-
-    if let Some(em) = interop {
-        let files = emit_rust_cartridge(
-            em,
-            &RustEmitOptions {
-                link_lib_name: stem.to_owned(),
-                target: TargetAbi::NATIVE64,
-                emit_layout_asserts: true,
-            },
-            passing,
-            |name| {
-                mir.structs.iter().find(|s| s.name == name).map(|s| {
-                    slime_llvm::emit::llvm_type_size_align(
-                        mir,
-                        &MirType::Struct(s.id),
-                        Target::Native,
-                    )
-                })
-            },
-        )
-        .map_err(|e| e.to_string())?;
-        let src_dir = out_dir.join("src");
-        fs::create_dir_all(&src_dir)
-            .map_err(|e| format!("failed to create {}: {e}", src_dir.display()))?;
-        let cargo_path = out_dir.join("Cargo.toml");
-        let build_path = out_dir.join("build.rs");
-        let lib_path = src_dir.join("lib.rs");
-        fs::write(&cargo_path, files.cargo_toml)
-            .map_err(|e| format!("failed to write {}: {e}", cargo_path.display()))?;
-        fs::write(&build_path, files.build_rs)
-            .map_err(|e| format!("failed to write {}: {e}", build_path.display()))?;
-        fs::write(&lib_path, files.lib_rs)
-            .map_err(|e| format!("failed to write {}: {e}", lib_path.display()))?;
-        artifacts.push(cargo_path.display().to_string());
-        artifacts.push(build_path.display().to_string());
-        artifacts.push(lib_path.display().to_string());
-    }
-    Ok(obj_out)
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -795,6 +714,7 @@ pub(crate) fn build_web_worklet_cartridge(
     simd128: bool,
     debug: bool,
     emit_llvm: bool,
+    wasm_backend: &mut crate::native_reuse::WasmBackend,
     emit_module_ir: &mut dyn FnMut(&CodegenOptions) -> Result<slime_llvm::EmittedModule, String>,
     artifacts: &mut Vec<String>,
 ) -> Result<PathBuf, String> {
@@ -825,15 +745,7 @@ pub(crate) fn build_web_worklet_cartridge(
         artifacts.push(ll.display().to_string());
     }
     let wasm_out = out_dir.join(format!("{stem}.wasm"));
-    let mut symbols = Vec::new();
-    slime_llvm::driver::compile_wasm_with_symbols(
-        &emitted.llvm_ir,
-        &wasm_out,
-        &opts,
-        simd128,
-        Some(&mut symbols),
-    )
-    .map_err(|e| e.to_string())?;
+    let symbols = wasm_backend.compile(&emitted.llvm_ir, &wasm_out, &opts)?;
     artifacts.push(wasm_out.display().to_string());
     let sidecar = slime_db::costs::write_wasm_symbols(
         &wasm_out,

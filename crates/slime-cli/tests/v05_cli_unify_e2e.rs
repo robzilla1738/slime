@@ -167,7 +167,7 @@ fn v05_unified_cli_and_mcp_work_end_to_end() {
     let q_stdout = String::from_utf8_lossy(&q_out.stdout);
     assert!(q_out.status.success(), "{q_stdout} {}", String::from_utf8_lossy(&q_out.stderr));
     assert!(q_stdout.contains("\"kind\":\"last_write\""), "{q_stdout}");
-    assert!(q_stdout.contains("\"func\":\"main\""), "{q_stdout}");
+    assert!(q_stdout.contains("\"hit\":null"), "{q_stdout}");
 
     let prove_bad = Command::new(slime_bin())
         .args(["prove", p(&run_path), "--source", p(&buggy), "--json"])
@@ -177,15 +177,15 @@ fn v05_unified_cli_and_mcp_work_end_to_end() {
     assert!(String::from_utf8_lossy(&prove_bad.stdout).contains("\"verdict\":\"still_broken\""));
 
     let prove_ok = Command::new(slime_bin())
-        .args(["prove", p(&run_path), "--source", p(&fixed), "--json"])
+        .args(["prove", p(&run_path), "--source", p(&fixed), "--expect", "i32:42", "--json"])
         .output()
         .expect("prove ok");
     let prove_ok_out = String::from_utf8_lossy(&prove_ok.stdout);
     assert!(prove_ok.status.success(), "{prove_ok_out} {}", String::from_utf8_lossy(&prove_ok.stderr));
-    assert!(prove_ok_out.contains("\"verdict\":\"fixed\""), "{prove_ok_out}");
+    assert!(prove_ok_out.contains("\"verdict\":\"fixed_for_case\""), "{prove_ok_out}");
 
     let keep_out = Command::new(slime_bin())
-        .args(["keep", p(&run_path), "--name", "repro_crash", "--json"])
+        .args(["keep", p(&run_path), "--name", "repro_crash", "--source", p(&fixed), "--expect", "i32:42", "--json"])
         .output()
         .expect("keep slimerun");
     let keep_stdout = String::from_utf8_lossy(&keep_out.stdout);
@@ -235,13 +235,13 @@ fn v05_unified_cli_and_mcp_work_end_to_end() {
             esc(&run_path)
         ),
         format!(
-            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"slime_prove","arguments":{{"path":"{}","source":"{}"}}}}}}"#,
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"slime_prove","arguments":{{"path":"{}","source":"{}","expect":"i32:42"}}}}}}"#,
             esc(&run_path),
             esc(&fixed)
         ),
         format!(
-            r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"slime_keep","arguments":{{"path":"{}","name":"mcp_repro"}}}}}}"#,
-            esc(&run_path)
+            r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"slime_keep","arguments":{{"path":"{}","name":"mcp_repro","source":"{}","expect":"i32:42"}}}}}}"#,
+            esc(&run_path), esc(&fixed)
         ),
         format!(
             r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"slime_gpu_cost","arguments":{{"path":"{}"}}}}}}"#,
@@ -363,9 +363,9 @@ fn v05_unified_cli_and_mcp_work_end_to_end() {
     fs::create_dir_all(&pkg_bad).expect("mkdir pkg_bad");
     fs::create_dir_all(&pkg_fixed).expect("mkdir pkg_fixed");
     fs::write(pkg_bad.join("slime.toml"), "[package]\nname = \"pkg_demo\"\nversion = \"0.1.0\"\n").expect("pkg_bad toml");
-    fs::write(pkg_bad.join("lib.slime"), "test \"boom\" { assert 1 == 2 }\n").expect("pkg_bad lib");
+    fs::write(pkg_bad.join("lib.slime"), "fn answer() -> i32 { 2 }\ntest \"boom\" { assert 1 == answer() }\n").expect("pkg_bad lib");
     fs::write(pkg_fixed.join("slime.toml"), "[package]\nname = \"pkg_demo\"\nversion = \"0.1.0\"\n").expect("pkg_fixed toml");
-    fs::write(pkg_fixed.join("lib.slime"), "test \"boom\" { assert 1 == 1 }\n").expect("pkg_fixed lib");
+    fs::write(pkg_fixed.join("lib.slime"), "fn answer() -> i32 { 1 }\ntest \"boom\" { assert 1 == answer() }\n").expect("pkg_fixed lib");
     let pkg_run = dir.join("pkg_fail.slimerun");
     let pkg_test_out = Command::new(slime_bin())
         .args(["test", p(&pkg_bad), "--save-run", p(&pkg_run)])
@@ -383,7 +383,7 @@ fn v05_unified_cli_and_mcp_work_end_to_end() {
         "{pkg_prove_stdout} {}",
         String::from_utf8_lossy(&pkg_prove_out.stderr)
     );
-    assert!(pkg_prove_stdout.contains("\"verdict\":\"fixed\""), "{pkg_prove_stdout}");
+    assert!(pkg_prove_stdout.contains("\"verdict\":\"fixed_for_case\""), "{pkg_prove_stdout}");
 
     // Writing `--save-run` to a directory path must surface an error on `run` and `test`.
     let bad_save = dir.join("unwritable.slimerun");

@@ -1,0 +1,12 @@
+fn count() -> u32 {
+    let mut rows: Vec<Vec<u32>> = Vec.with_capacity(2usize)
+    let mut a: Vec<u32> = Vec.with_capacity(1usize)
+    let mut b: Vec<u32> = Vec.with_capacity(1usize)
+    a.push(11u32)
+    b.push(12u32)
+    rows.push(a)
+    rows.push(b)
+    rows.len().to_u32()
+}
+fn debit(n:u32) -> u32 { n - 3u32 }
+pub fn main() -> u32 { debit(count()) }

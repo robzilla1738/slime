@@ -1,0 +1,4 @@
+@cpu_gpu
+fn nearest(x: f32) -> f32 { round(x) }
+@cpu_gpu
+fn nearest4(x: vec4) -> vec4 { round(x) }

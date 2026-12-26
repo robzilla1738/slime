@@ -75,6 +75,7 @@ pub(crate) fn can_attempt_patch(hir: &HirModule, verified: &MirModule) -> bool {
         && hir.imports.is_empty()
         && hir.tests.is_empty()
         && !hir.has_shader_operations
+        && !hir.has_secrets
         && hir.structs.values().all(|s| s.generics.is_empty() && !s.attrs.is_linear)
         && hir.enums.values().all(|e| e.generics.is_empty() && !e.attrs.is_linear)
         && hir.fns.values().all(|f| {
@@ -285,6 +286,7 @@ pub(crate) fn try_patch_single_file(mut input: Box<PatchInput>) -> Result<PatchO
         mini_items.push(input.new_ast.items[si].clone());
     }
     let mini_ast = ast::Module {
+        edition: input.new_ast.edition,
         inner_docs: Vec::new(),
         attrs: Vec::new(),
         items: mini_items,
@@ -293,6 +295,9 @@ pub(crate) fn try_patch_single_file(mut input: Box<PatchInput>) -> Result<PatchO
 
     let width = input.target.pointer_width();
     let mini_hir = lower_module_for_target(ModuleId(input.fid.0), &mini_ast, width);
+    if mini_hir.has_secrets {
+        return Err(input);
+    }
     if !mini_hir.diagnostics.is_empty() {
         // Pure clean -> syntax/HIR error path: keep clean `old` snapshot without cloning.
         let bad_hir = mini_hir;
@@ -731,6 +736,15 @@ pub(crate) fn try_patch_single_file(mut input: Box<PatchInput>) -> Result<PatchO
 
     // --- 3. O(|patched|) splice of `input.check` (untouched entries never move or rehash) ---
     let mut check = input.check;
+    for id in &old_slice_defs {
+        check.inferred_caps.remove(id);
+    }
+    for (mini_id, caps) in mini_check.inferred_caps {
+        let full_id = def_map_mini_to_full[&mini_id];
+        if reindex_fn_ids.contains(&full_id) {
+            check.inferred_caps.insert(full_id, caps);
+        }
+    }
     for r in &old_hir_ranges {
         for h in r.start..r.end {
             let hid = HirId(h);
@@ -880,6 +894,7 @@ fn make_error_outcome(
     let mut bad_check_diags = DiagnosticBag::new();
     bad_check_diags.extend(bad_check.diagnostics.as_slice().iter().cloned());
     let empty_check = CheckResult {
+        embed_requests: Default::default(),
         pointer_width: bad_check.pointer_width,
         shader_only: HashSet::new(),
         expr_types: HirIdMap::default(),
@@ -888,12 +903,19 @@ fn make_error_outcome(
         diagnostics: bad_check_diags,
         gpu_dispatches: Vec::new(),
         coerced_string_literals: None,
+        inferred_caps: Default::default(),
+        transfers: Default::default(),
         try_from_impls: None,
     };
     let mut bad_hir_diags = DiagnosticBag::new();
     bad_hir_diags.extend(bad_hir.diagnostics.as_slice().iter().cloned());
     let empty_hir = HirModule {
+        edition: input.new_ast.edition,
+        source_roots: HashMap::new(),
+        source_editions: HashMap::new(),
+        constant_scopes: Default::default(),
         has_shader_operations: false,
+        has_secrets: false,
         id: ModuleId(input.fid.0),
         attrs: slime_hir::ValidatedAttrs::default(),
         items: Vec::new(),

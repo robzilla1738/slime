@@ -1,0 +1,19 @@
+// Final capture closes a preauthorization. Unused credit becomes spendable again.
+@linear
+struct Authorization { held: u32 }
+
+fn capture(take auth: Authorization, settled: u32, mut available: u32) {
+    let Authorization { held } = auth
+    assert held == settled
+}
+
+pub fn tx_capture(cents: u32) -> u32 {
+    let limit = 2500u32
+    let hold = 800u32
+    let mut available = limit - hold
+    if cents <= hold {
+        let auth = Authorization { held: hold }
+        capture(take auth, cents, mut available)
+    }
+    available
+}

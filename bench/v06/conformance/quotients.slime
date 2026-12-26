@@ -1,0 +1,5 @@
+@cpu_gpu
+fn ordinary(a: vec4, b: vec4) -> vec4 { a / b }
+
+@cpu_gpu
+fn nearest(a: vec4, b: vec4) -> vec4 { div_rn(a, b) }

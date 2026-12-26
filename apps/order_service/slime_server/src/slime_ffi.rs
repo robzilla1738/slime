@@ -70,6 +70,12 @@ mod raw {
             line_byte_offset: u64,
             out: *mut ParsedLineOut,
         ) -> u32;
+        pub fn order_service_finalize_import(
+            summary: *mut ApplySummary,
+            now_ms: u64,
+            deadline_ms: u64,
+            ledger_total: i64,
+        ) -> u32;
         pub fn order_service_tx_commit_status(
             seq: u64,
             pending_cents: i64,
@@ -184,6 +190,17 @@ pub fn parse_order_line(
             kind: out.err_kind,
         })
     }
+}
+
+/// Replace the pending insert subtotal with the committed balance on success.
+#[allow(unsafe_code)]
+pub fn finalize_import(
+    summary: &mut ApplySummary,
+    now_ms: u64,
+    deadline_ms: u64,
+    ledger_total: i64,
+) -> u32 {
+    unsafe { raw::order_service_finalize_import(summary, now_ms, deadline_ms, ledger_total) }
 }
 
 /// Calls Slime `order_service_tx_commit_status` exercising `@linear Tx` semantics.

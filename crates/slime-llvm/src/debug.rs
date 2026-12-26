@@ -80,6 +80,10 @@ impl<'a> DebugInfo<'a> {
         self.node(text)
     }
 
+    pub(crate) fn add_raw_node_with_id(&mut self, text: impl FnOnce(usize) -> String) -> usize {
+        self.node(text(self.nodes.len()))
+    }
+
     fn node(&mut self, text: String) -> usize {
         self.nodes.push(text);
         self.nodes.len() - 1

@@ -1,0 +1,739 @@
+{
+  "utc": "2026-12-26T18:31:21.806704+00:00",
+  "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.39",
+  "cpu": "AMD Ryzen 9 9950X 16-Core Processor",
+  "allowed_cpus": [
+    0,
+    1,
+    2,
+    3
+  ],
+  "compiler_input_commit": "f3fc22cb0beab5bef698feaf274a7d472deb61af",
+  "compiler_sha256": "22c7ec159d04e440dd871e091a9b0ef076f816e86b6a9334e06c78b7601e60be",
+  "log_sha256": "5cd8bb327d8124c941add4ff761722957628528ea7ac02b142b62b2ff62663a4",
+  "tree_names_sha256": "5457079e17fd4337223bab4da202b6309663d9680e91a705afcc7aac8115fbe3",
+  "binaries": {
+    "slimegrep": {
+      "sha256": "c9f7353059261db9adc759914f2247a635fa415136a2d9494da3c580b3c93713",
+      "bytes": 37824
+    },
+    "bgrep": {
+      "sha256": "6451182c4b79d1becadabb6481774ef4925cf571d8442b31d104abfd8a55deaa",
+      "bytes": 4155736
+    },
+    "rg": {
+      "sha256": "be2fbcdd985161603bfa268c7647eec670b9e94374f0e972da708d7de670a8fb",
+      "bytes": 5257872
+    },
+    "rg16": {
+      "sha256": "0165a04d1ff1e2490c347a85058da729e014739ee9f971929731338e48f8ae1f",
+      "bytes": 32352232
+    },
+    "bgrep_native": {
+      "sha256": "a1928ccb3aa04b3288e83c414f1e0fd66f0348a3c6d5ecad6351b5ce33e45680",
+      "bytes": 4147544
+    }
+  },
+  "cases": {
+    "corpus_log_regex_1t_pipe": {
+      "args": [
+        "-j1",
+        "svc-(0[0-9]|1[0-5]).*ms=[89][0-9]{2}",
+        "corpus/log50m.txt"
+      ],
+      "core": 2,
+      "stdout": "pipe",
+      "steal_pct": 0.20964360587002095,
+      "load_1m_start": 0.7177734375,
+      "load_1m_end": 0.74072265625,
+      "parity_sha256": "ddf22ccd0ed11ebbf06c36470c816a7ebd2d9a10dd953b90d7ec583e90e2e0d5",
+      "warmup": 3,
+      "median_ms": {
+        "slimegrep": 11.7840425,
+        "bgrep": 18.8557415,
+        "rg": 43.2853035,
+        "rg16": 43.378404,
+        "bgrep_native": 19.9660175
+      },
+      "rounds_ns": [
+        {
+          "slimegrep": 12926765,
+          "bgrep": 18059315,
+          "rg": 46576414,
+          "rg16": 44327147,
+          "bgrep_native": 19936282
+        },
+        {
+          "bgrep_native": 19979132,
+          "rg16": 42473664,
+          "rg": 45158594,
+          "bgrep": 18299378,
+          "slimegrep": 11140180
+        },
+        {
+          "bgrep": 19448522,
+          "rg": 43207206,
+          "rg16": 43247904,
+          "bgrep_native": 19782412,
+          "slimegrep": 11912885
+        },
+        {
+          "slimegrep": 12209634,
+          "bgrep_native": 20392491,
+          "rg16": 41714504,
+          "rg": 41982398,
+          "bgrep": 17394001
+        },
+        {
+          "rg": 46302217,
+          "rg16": 43442930,
+          "bgrep_native": 19820704,
+          "slimegrep": 12122050,
+          "bgrep": 19214562
+        },
+        {
+          "bgrep": 17733431,
+          "slimegrep": 12092464,
+          "bgrep_native": 22199667,
+          "rg16": 45461323,
+          "rg": 42882305
+        },
+        {
+          "rg16": 44066176,
+          "bgrep_native": 20411998,
+          "slimegrep": 13636563,
+          "bgrep": 20636010,
+          "rg": 45001618
+        },
+        {
+          "rg": 44056216,
+          "bgrep": 18544891,
+          "slimegrep": 10875491,
+          "bgrep_native": 18491440,
+          "rg16": 42927940
+        },
+        {
+          "bgrep_native": 24280237,
+          "slimegrep": 16019883,
+          "bgrep": 21298629,
+          "rg": 43989260,
+          "rg16": 43428253
+        },
+        {
+          "rg16": 41763386,
+          "rg": 43306564,
+          "bgrep": 18411579,
+          "slimegrep": 12078267,
+          "bgrep_native": 19495101
+        },
+        {
+          "slimegrep": 11608703,
+          "bgrep": 19560243,
+          "rg": 43765067,
+          "rg16": 43014504,
+          "bgrep_native": 19436150
+        },
+        {
+          "bgrep_native": 19952903,
+          "rg16": 43452278,
+          "rg": 45435144,
+          "bgrep": 18307683,
+          "slimegrep": 11759215
+        },
+        {
+          "bgrep": 20510634,
+          "rg": 42659365,
+          "rg16": 43259695,
+          "bgrep_native": 22076924,
+          "slimegrep": 11808870
+        },
+        {
+          "slimegrep": 12265099,
+          "bgrep_native": 21437931,
+          "rg16": 41620637,
+          "rg": 41724232,
+          "bgrep": 20155193
+        },
+        {
+          "rg": 42935454,
+          "rg16": 44825905,
+          "bgrep_native": 22191240,
+          "slimegrep": 12620880,
+          "bgrep": 19225272
+        },
+        {
+          "bgrep": 17486826,
+          "slimegrep": 11261388,
+          "bgrep_native": 18875622,
+          "rg16": 43008633,
+          "rg": 45115512
+        },
+        {
+          "rg16": 40788709,
+          "bgrep_native": 18950625,
+          "slimegrep": 11465131,
+          "bgrep": 17845812,
+          "rg": 41412745
+        },
+        {
+          "rg": 42033133,
+          "bgrep": 18041371,
+          "slimegrep": 11253622,
+          "bgrep_native": 21647576,
+          "rg16": 43774205
+        },
+        {
+          "bgrep_native": 19687563,
+          "slimegrep": 11270505,
+          "bgrep": 20682317,
+          "rg": 41706249,
+          "rg16": 44188585
+        },
+        {
+          "rg16": 43403717,
+          "rg": 41859666,
+          "bgrep": 20991420,
+          "slimegrep": 11651261,
+          "bgrep_native": 26400962
+        },
+        {
+          "slimegrep": 13150838,
+          "bgrep": 19035335,
+          "rg": 48999258,
+          "rg16": 43353091,
+          "bgrep_native": 20272535
+        },
+        {
+          "bgrep_native": 20902552,
+          "rg16": 44063671,
+          "rg": 43308987,
+          "bgrep": 19334177,
+          "slimegrep": 11593864
+        },
+        {
+          "bgrep": 20709419,
+          "rg": 41970515,
+          "rg16": 42449558,
+          "bgrep_native": 19030305,
+          "slimegrep": 10854471
+        },
+        {
+          "slimegrep": 10662730,
+          "bgrep_native": 18918724,
+          "rg16": 41532891,
+          "rg": 42549016,
+          "bgrep": 18564307
+        },
+        {
+          "rg": 46709637,
+          "rg16": 44369567,
+          "bgrep_native": 19590280,
+          "slimegrep": 11848073,
+          "bgrep": 18451956
+        },
+        {
+          "bgrep": 18267569,
+          "slimegrep": 11585558,
+          "bgrep_native": 21292497,
+          "rg16": 43606948,
+          "rg": 44614047
+        },
+        {
+          "rg16": 45112997,
+          "bgrep_native": 23431427,
+          "slimegrep": 11683513,
+          "bgrep": 20641371,
+          "rg": 42229243
+        },
+        {
+          "rg": 43264043,
+          "bgrep": 19321303,
+          "slimegrep": 11929196,
+          "bgrep_native": 19224399,
+          "rg16": 44256092
+        },
+        {
+          "bgrep_native": 18696676,
+          "slimegrep": 12137117,
+          "bgrep": 18412140,
+          "rg": 44609768,
+          "rg16": 43075477
+        },
+        {
+          "rg16": 41888863,
+          "rg": 42352456,
+          "bgrep": 18676148,
+          "slimegrep": 10555587,
+          "bgrep_native": 21474280
+        }
+      ]
+    },
+    "compiler_pub_fn_1t_pipe": {
+      "args": [
+        "-j1",
+        "-n",
+        "pub fn",
+        "compiler"
+      ],
+      "core": 2,
+      "stdout": "pipe",
+      "steal_pct": 0.18315018315018314,
+      "load_1m_start": 0.74072265625,
+      "load_1m_end": 0.76171875,
+      "parity_sha256": "5250eff9365898aed81a64d28a14ef7d9a5f024d04160d7ac3068bfb8350fee1",
+      "warmup": 3,
+      "median_ms": {
+        "slimegrep": 23.6581445,
+        "bgrep": 26.422332,
+        "rg": 36.220523,
+        "rg16": 32.204632,
+        "bgrep_native": 26.511836
+      },
+      "rounds_ns": [
+        {
+          "slimegrep": 19318660,
+          "bgrep": 21212075,
+          "rg": 28498223,
+          "rg16": 24823419,
+          "bgrep_native": 22980316
+        },
+        {
+          "bgrep_native": 20043563,
+          "rg16": 32235575,
+          "rg": 30780693,
+          "bgrep": 20270291,
+          "slimegrep": 16678635
+        },
+        {
+          "bgrep": 20630190,
+          "rg": 31330169,
+          "rg16": 27188255,
+          "bgrep_native": 27250954,
+          "slimegrep": 26473748
+        },
+        {
+          "slimegrep": 19507844,
+          "bgrep_native": 23535171,
+          "rg16": 28719070,
+          "rg": 29055733,
+          "bgrep": 28311612
+        },
+        {
+          "rg": 33402624,
+          "rg16": 38677351,
+          "bgrep_native": 21494067,
+          "slimegrep": 18874592,
+          "bgrep": 21548659
+        },
+        {
+          "bgrep": 21559580,
+          "slimegrep": 19305242,
+          "bgrep_native": 21808289,
+          "rg16": 27411666,
+          "rg": 31134712
+        },
+        {
+          "rg16": 26641144,
+          "bgrep_native": 22151706,
+          "slimegrep": 19971679,
+          "bgrep": 23444902,
+          "rg": 29514828
+        },
+        {
+          "rg": 36143308,
+          "bgrep": 29147065,
+          "slimegrep": 24696621,
+          "bgrep_native": 30388594,
+          "rg16": 34544935
+        },
+        {
+          "bgrep_native": 24426432,
+          "slimegrep": 17335211,
+          "bgrep": 24217808,
+          "rg": 34775120,
+          "rg16": 32116199
+        },
+        {
+          "rg16": 27546320,
+          "rg": 35128846,
+          "bgrep": 21416461,
+          "slimegrep": 23710423,
+          "bgrep_native": 26744820
+        },
+        {
+          "slimegrep": 19556735,
+          "bgrep": 25850916,
+          "rg": 33318235,
+          "rg16": 31587303,
+          "bgrep_native": 21595177
+        },
+        {
+          "bgrep_native": 22815096,
+          "rg16": 28501770,
+          "rg": 30693890,
+          "bgrep": 25818964,
+          "slimegrep": 20648905
+        },
+        {
+          "bgrep": 25324925,
+          "rg": 32296069,
+          "rg16": 28000636,
+          "bgrep_native": 26174085,
+          "slimegrep": 27837658
+        },
+        {
+          "slimegrep": 29100017,
+          "bgrep_native": 31160107,
+          "rg16": 35318632,
+          "rg": 40257388,
+          "bgrep": 27590463
+        },
+        {
+          "rg": 39679429,
+          "rg16": 36504427,
+          "bgrep_native": 25327220,
+          "slimegrep": 29389824,
+          "bgrep": 26009283
+        },
+        {
+          "bgrep": 27591155,
+          "slimegrep": 22752358,
+          "bgrep_native": 23824447,
+          "rg16": 29753629,
+          "rg": 32227670
+        },
+        {
+          "rg16": 34207661,
+          "bgrep_native": 22878905,
+          "slimegrep": 26445476,
+          "bgrep": 27578129,
+          "rg": 39057228
+        },
+        {
+          "rg": 39326054,
+          "bgrep": 32962865,
+          "slimegrep": 23505567,
+          "bgrep_native": 29768917,
+          "rg16": 35986412
+        },
+        {
+          "bgrep_native": 34534827,
+          "slimegrep": 28254854,
+          "bgrep": 22642530,
+          "rg": 39093165,
+          "rg16": 32173689
+        },
+        {
+          "rg16": 29215636,
+          "rg": 36297738,
+          "bgrep": 26510639,
+          "slimegrep": 25082918,
+          "bgrep_native": 28336449
+        },
+        {
+          "slimegrep": 28875063,
+          "bgrep": 28291312,
+          "rg": 40544970,
+          "rg16": 38284061,
+          "bgrep_native": 35336516
+        },
+        {
+          "bgrep_native": 27749652,
+          "rg16": 35860174,
+          "rg": 34774718,
+          "bgrep": 27931776,
+          "slimegrep": 18733335
+        },
+        {
+          "bgrep": 27025760,
+          "rg": 37929663,
+          "rg16": 35104890,
+          "bgrep_native": 28518972,
+          "slimegrep": 24371327
+        },
+        {
+          "slimegrep": 22578760,
+          "bgrep_native": 26450977,
+          "rg16": 30454810,
+          "rg": 40133915,
+          "bgrep": 29321675
+        },
+        {
+          "rg": 38948142,
+          "rg16": 30282765,
+          "bgrep_native": 37769992,
+          "slimegrep": 25003568,
+          "bgrep": 34886059
+        },
+        {
+          "bgrep": 32736307,
+          "slimegrep": 35270052,
+          "bgrep_native": 28029080,
+          "rg16": 33714682,
+          "rg": 41262983
+        },
+        {
+          "rg16": 36847524,
+          "bgrep_native": 27252827,
+          "slimegrep": 20871334,
+          "bgrep": 29897480,
+          "rg": 41869945
+        },
+        {
+          "rg": 44683999,
+          "bgrep": 31011499,
+          "slimegrep": 26783342,
+          "bgrep_native": 29100979,
+          "rg16": 32318239
+        },
+        {
+          "bgrep_native": 24881540,
+          "slimegrep": 23605866,
+          "bgrep": 25476311,
+          "rg": 37593569,
+          "rg16": 39916697
+        },
+        {
+          "rg16": 38600999,
+          "rg": 42088398,
+          "bgrep": 26334025,
+          "slimegrep": 28409245,
+          "bgrep_native": 26572695
+        }
+      ]
+    },
+    "corpus_tree_count_mt_nosort": {
+      "args": [
+        "-c",
+        "NEEDLE_A",
+        "corpus/tree"
+      ],
+      "core": null,
+      "stdout": "null",
+      "steal_pct": 0.3588516746411483,
+      "load_1m_start": 0.76171875,
+      "load_1m_end": 1.021484375,
+      "parity_sha256": "1d24c1f5dd70a47fa147b49148cc9ed2c37d1c2d7cdf3d4f510be3daf59259c0",
+      "warmup": 3,
+      "median_ms": {
+        "slimegrep": 8.736295,
+        "bgrep": 10.943127,
+        "rg": 15.152248,
+        "rg16": 15.9552765,
+        "bgrep_native": 11.6762695
+      },
+      "rounds_ns": [
+        {
+          "slimegrep": 10441513,
+          "bgrep": 15479867,
+          "rg": 16865235,
+          "rg16": 19724804,
+          "bgrep_native": 14190115
+        },
+        {
+          "bgrep_native": 11673434,
+          "rg16": 18685967,
+          "rg": 17679300,
+          "bgrep": 11349694,
+          "slimegrep": 8786865
+        },
+        {
+          "bgrep": 13491339,
+          "rg": 14384522,
+          "rg16": 14968423,
+          "bgrep_native": 11927683,
+          "slimegrep": 8359410
+        },
+        {
+          "slimegrep": 8429313,
+          "bgrep_native": 12405984,
+          "rg16": 14977138,
+          "rg": 14685949,
+          "bgrep": 10698217
+        },
+        {
+          "rg": 14766692,
+          "rg16": 14857113,
+          "bgrep_native": 11903067,
+          "slimegrep": 8691626,
+          "bgrep": 11660148
+        },
+        {
+          "bgrep": 11166318,
+          "slimegrep": 8512198,
+          "bgrep_native": 11603232,
+          "rg16": 17415983,
+          "rg": 12901759
+        },
+        {
+          "rg16": 14396054,
+          "bgrep_native": 11635934,
+          "slimegrep": 9443633,
+          "bgrep": 11654517,
+          "rg": 13396669
+        },
+        {
+          "rg": 12959939,
+          "bgrep": 9382477,
+          "slimegrep": 8298134,
+          "bgrep_native": 12082154,
+          "rg16": 15449597
+        },
+        {
+          "bgrep_native": 11679105,
+          "slimegrep": 7731848,
+          "bgrep": 9542418,
+          "rg": 13542034,
+          "rg16": 14744158
+        },
+        {
+          "rg16": 13793469,
+          "rg": 14121886,
+          "bgrep": 10862174,
+          "slimegrep": 10776474,
+          "bgrep_native": 9123580
+        },
+        {
+          "slimegrep": 6824758,
+          "bgrep": 8373716,
+          "rg": 13987185,
+          "rg16": 14139571,
+          "bgrep_native": 10676595
+        },
+        {
+          "bgrep_native": 11022187,
+          "rg16": 16442859,
+          "rg": 14802310,
+          "bgrep": 8675014,
+          "slimegrep": 7243366
+        },
+        {
+          "bgrep": 9601260,
+          "rg": 13372405,
+          "rg16": 15167406,
+          "bgrep_native": 15363677,
+          "slimegrep": 9822477
+        },
+        {
+          "slimegrep": 8808897,
+          "bgrep_native": 13112935,
+          "rg16": 18399357,
+          "rg": 16542618,
+          "bgrep": 12565575
+        },
+        {
+          "rg": 18577833,
+          "rg16": 19694666,
+          "bgrep_native": 12224493,
+          "slimegrep": 9024052,
+          "bgrep": 12483970
+        },
+        {
+          "bgrep": 13166837,
+          "slimegrep": 8206041,
+          "bgrep_native": 10078288,
+          "rg16": 14804794,
+          "rg": 15006353
+        },
+        {
+          "rg16": 16038689,
+          "bgrep_native": 10385468,
+          "slimegrep": 8381562,
+          "bgrep": 10440171,
+          "rg": 14870447
+        },
+        {
+          "rg": 13685885,
+          "bgrep": 9170007,
+          "slimegrep": 9890416,
+          "bgrep_native": 13387563,
+          "rg16": 15385638
+        },
+        {
+          "bgrep_native": 10730889,
+          "slimegrep": 8109468,
+          "bgrep": 10395707,
+          "rg": 15783627,
+          "rg16": 16044238
+        },
+        {
+          "rg16": 15572571,
+          "rg": 15341505,
+          "bgrep": 13153222,
+          "slimegrep": 10131879,
+          "bgrep_native": 11214560
+        },
+        {
+          "slimegrep": 8575326,
+          "bgrep": 11662043,
+          "rg": 15955511,
+          "rg16": 16948133,
+          "bgrep_native": 11992565
+        },
+        {
+          "bgrep_native": 12330893,
+          "rg16": 17399051,
+          "rg": 17129754,
+          "bgrep": 12677786,
+          "slimegrep": 8151287
+        },
+        {
+          "bgrep": 10145145,
+          "rg": 15298143,
+          "rg16": 16034148,
+          "bgrep_native": 11220671,
+          "slimegrep": 8780964
+        },
+        {
+          "slimegrep": 9818299,
+          "bgrep_native": 11059838,
+          "rg16": 15869249,
+          "rg": 15321888,
+          "bgrep": 10800229
+        },
+        {
+          "rg": 16680768,
+          "rg16": 21931140,
+          "bgrep_native": 12746566,
+          "slimegrep": 7972101,
+          "bgrep": 9831002
+        },
+        {
+          "bgrep": 10219293,
+          "slimegrep": 9878742,
+          "bgrep_native": 12177474,
+          "rg16": 15916698,
+          "rg": 18174934
+        },
+        {
+          "rg16": 14584418,
+          "bgrep_native": 10375979,
+          "slimegrep": 9066534,
+          "bgrep": 10118312,
+          "rg": 13929324
+        },
+        {
+          "rg": 15546592,
+          "bgrep": 11024080,
+          "slimegrep": 8786554,
+          "bgrep_native": 14260077,
+          "rg16": 15993855
+        },
+        {
+          "bgrep_native": 11593092,
+          "slimegrep": 9962471,
+          "bgrep": 11156500,
+          "rg": 18337159,
+          "rg16": 18457205
+        },
+        {
+          "rg16": 16774494,
+          "rg": 15672618,
+          "bgrep": 11482173,
+          "slimegrep": 7222408,
+          "bgrep_native": 9972518
+        }
+      ]
+    }
+  }
+}

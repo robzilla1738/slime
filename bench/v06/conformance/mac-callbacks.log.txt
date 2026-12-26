@@ -1,0 +1,140 @@
+macOS ARM64 • local release comparison
+fn publish<T>(ch: Chan<T>, x: T) -> bool { ch.send(x) }
+fn apply<U>(f: fn(Chan<U>, U) -> bool, ch: Chan<U>, value: U) -> bool { f(ch, value) }
+fn run(ch: Chan<str>, x: str) -> bool { apply(publish, ch, x) }
+
+rust-v3 dbb41f6c929c060c594be25630ac290036d41aa676e8e4a170f88d23b4bbff3f
+i32 exit=1 [{"schema_version":1,"severity":"error","code":"E0323","message":"expected a non-escaping function argument","primary_span":{"file_id":0,"file":"target/layout06/cb-i32.slime","start_byte":189,"end_byte":196,"start_line":3,"start_col":47,"end_line":3,"end_col":54},"labels":[{"style":"primary","span":{"file_id":0,"file":"target/layout06/cb-i32.slime","start_byte":189,"end_byte":196,"start_line":3,"start_col":47,"end_line":3,"end_col":54},"message":"cannot lower this expression"}],"notes":[],"helps":[],"suggestions":[]}]
+str exit=1 [{"schema_version":1,"severity":"error","code":"E0323","message":"expected a non-escaping function argument","primary_span":{"file_id":0,"file":"target/layout06/cb-str.slime","start_byte":189,"end_byte":196,"start_line":3,"start_col":47,"end_line":3,"end_col":54},"labels":[{"style":"primary","span":{"file_id":0,"file":"target/layout06/cb-str.slime","start_byte":189,"end_byte":196,"start_line":3,"start_col":47,"end_line":3,"end_col":54},"message":"cannot lower this expression"}],"notes":[],"helps":[],"suggestions":[]}]
+host d84a1e4843ed9447252635d1123b427c520cea74219ef14ee76c8fb8b74a390e
+i32 exit=0 []
+str exit=1 [{"schema_version":1,"severity":"error","code":"E0425","message":"type argument `str` of `publish` must be Send (borrowed view cannot cross a channel/lock boundary)","primary_span":{"file_id":0,"file":"target/layout06/cb-str.slime","start_byte":189,"end_byte":196,"start_line":3,"start_col":47,"end_line":3,"end_col":54},"labels":[{"style":"primary","span":{"file_id":0,"file":"target/layout06/cb-str.slime","start_byte":189,"end_byte":196,"start_line":3,"start_col":47,"end_line":3,"end_col":54},"message":"type parameter 1 requires Send"},{"style":"secondary","span":{"file_id":0,"file":"target/layout06/cb-str.slime","start_byte":43,"end_byte":53,"start_line":1,"start_col":44,"end_line":1,"end_col":54},"message":"this operation requires thread-safe access"}],"notes":[],"helps":[],"suggestions":[]}]
+Integrated host release checks
+package-transfers {"compiler":"d84a1e4843ed9447252635d1123b427c520cea74219ef14ee76c8fb8b74a390e","driver":"70821c3689ac196103f614becd578a899dc4ecbae27513bae3890b49d86e6991","edits":20,"rejected":10,"diagnostics":11,"restored":4,"reused":7,"incremental":2}
+task-loans {"sha256":"d84a1e4843ed9447252635d1123b427c520cea74219ef14ee76c8fb8b74a390e","cases":9,"executions":18}
+inference {"sha256":"d84a1e4843ed9447252635d1123b427c520cea74219ef14ee76c8fb8b74a390e","rejected":3,"executions":18}
+field-loans {"sha256":"d84a1e4843ed9447252635d1123b427c520cea74219ef14ee76c8fb8b74a390e","repairs":9,"protectedReads":5,"releasedReads":13,"executions":44}
+OK: verified 61 slime code blocks (check=8, run=28, compile_fail=25, ignore=0, legacy_spec_fragments=0)
+Debug tests on the same source • selected names and complete suite counts
+Running unittests src/lib.rs
+test checker::same_bindings_tests::retained_generic_call_with_foreign_array_length_requires_a_fresh_check ... ok
+test checker::same_bindings_tests::same_bindings_retained_generic_call_uses_its_original_arguments_after_a_shift ... ok
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/columns.rs
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/examples_check.rs
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+Running tests/exhaustiveness.rs
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/generic_transfer.rs
+test unrelated_generic_calls_do_not_inherit_transfer_constraints ... ok
+test scoped_generic_callback_accepts_shared_views_but_rejects_raw_pointers ... ok
+test callback_in_a_generic_relay_preserves_parameter_order_and_operation_span ... ok
+test bounded_function_values_are_checked_after_alias_and_callback_inference ... ok
+test generic_function_values_retain_their_own_transfer_requirements ... ok
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+Running tests/gpu_resources.rs
+test shader_operations_do_not_rewrite_user_functions ... ok
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/inference.rs
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/inference_programs.rs
+test late_return_type_matches_explicit_literal_at_every_generic_call ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+Running tests/invalid_source_corpus.rs
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.24s
+Running tests/linear.rs
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.28s
+Running tests/negative_tests.rs
+test generic_enum_payloads_are_checked_before_lowering ... ok
+test generic_layout_accepts_finite_wrappers_and_stable_recursive_specializations ... ok
+test generic_ord_requires_a_total_order_at_the_call_site ... ok
+test generic_layout_follows_arguments_and_detects_growth_through_indirection ... ok
+test rejects_labeled_arguments_on_callback_calls ... ok
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+Running tests/t01_frontend.rs
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+Running tests/t05_views.rs
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+Running unittests src/lib.rs
+test mir_gc::tests::retains_columns_retain_mut_callback_specialization ... ok
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+Running tests/apps_check.rs
+test all_three_flagship_apps_parse_roundtrip_and_typecheck_cleanly ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+Running tests/db_suite.rs
+test editing_a_transitive_gpu_helper_invalidates_cached_shader_checks ... ok
+test moved_declaration_relowers_generated_table_callback ... ok
+test generic_transfer_requirements_follow_body_edits_and_rekeyed_calls ... ok
+test generic_callback_constraints_track_the_selected_body_after_edits ... ok
+test result: ok. 37 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+Running tests/embedded_inputs.rs
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+Running tests/incremental_trials.rs
+test differential_trial ... ignored, 1,000 seeded release-mode edit comparisons across 1k/10k/50k/100k LOC
+test editor_cache_memory ... ignored, isolated editor cache memory observation
+test large_edit_smoke ... ignored, focused large-file index and diagnostic comparison
+test multi_pkg_differential_trial_100k ... ignored, 1,000-edit cold-oracle differential trial on 4-package 100k LOC workspace
+test multi_pkg_warm_loop_100k ... ignored, 100,000-LOC 4-package incremental latency and RSS plateau benchmark
+test single_file_100k_targets ... ignored, single-file 100k sig/field_add/variant_add latency benchmark
+test stage_profile ... ignored, release-mode stage profile
+test warm_loop_targets ... ignored, focused warm-loop latency breakdown
+test result: ok. 2 passed; 0 failed; 8 ignored; 0 measured; 0 filtered out; finished in 0.07s
+Running tests/pkg_incremental.rs
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.49s
+Running tests/shader_fingerprint.rs
+test shader_signature_tracks_type_group_and_binding ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/t09_comptime_db_bench.rs
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.31s
+Running unittests src/lib.rs
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/incremental.rs
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running unittests src/lib.rs
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/constant_imports.rs
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+Running tests/cpu_gpu.rs
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+Running tests/modules.rs
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+Running tests/pkg_suite.rs
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+Running tests/t23_pkg_trust.rs
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.55s
+Running tests/upgrade.rs
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/columns_gpu.rs
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+Running tests/expressive_v04.rs
+test matching_a_borrowed_generic_enum_cannot_consume_its_payload ... ok
+test dsp_ring_const_generics_five_backends_and_specialization_accounting ... ok
+test const_generic_enum_and_owned_array_drops_zero_leaks ... ok
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.71s
+Running tests/gpu_lanes.rs
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+Running tests/t10_dyn_closures_shared_parity.rs
+test t10_flagship_programs_4_backend_parity ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 22.37s
+Running tests/t11_t12_t13_t14_t20_t21_parity.rs
+test t12_generic_channel_forwarding_keeps_the_concrete_payload ... ok
+test generic_channel_sender_values_keep_the_concrete_task_payload ... ok
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 48.00s
+Running tests/t22_gpu_40_shaders.rs
+test t22_40_shaders_validate_across_wgsl_spirv_msl_hlsl ... ok
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.41s
+Running tests/cartridges_e2e.rs
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.92s
+Running tests/native_handles.rs
+test native_views_preserve_foreign_storage_across_calls_and_splits ... ok
+test c_header_digest_tracks_layout_on_native_builds_and_reuse ... ok
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.20s
+Running tests/rust_reuse.rs
+test cargo_relinks_behavior_changes_and_recompiles_changed_layouts ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.85s
+Finished `dev` profile [unoptimized + debuginfo] target(s) in 5.47s

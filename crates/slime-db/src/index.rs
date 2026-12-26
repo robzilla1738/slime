@@ -185,6 +185,26 @@ pub struct FileIndex {
 pub(crate) use relocate::PrevIndexSnapshot;
 
 impl FileIndex {
+    /// Recover a single file's outline without indexing bodies or constructing
+    /// a second, file-local semantic database for a package-checked buffer.
+    pub fn buffer_symbols(outline: &slime_pkg::BufferOutline<'_>) -> Vec<DocumentSymbol> {
+        fn relocate(symbol: &mut DocumentSymbol, outline: &slime_pkg::BufferOutline<'_>) {
+            symbol.span = outline.relocate(symbol.span);
+            symbol.selection_span = outline.relocate(symbol.selection_span);
+            for child in &mut symbol.children {
+                relocate(child, outline);
+            }
+        }
+        let mut index = Self::default();
+        index.collect_document_symbols(outline.declarations, &HashSet::new());
+        index.symbols.retain(|symbol| symbol.span.file == outline.file);
+        for symbol in &mut index.symbols {
+            relocate(symbol, outline);
+        }
+        index.symbols.sort_by(cmp_symbol);
+        index.symbols
+    }
+
     /// Builds a [`FileIndex`] from a lowered [`HirModule`] and its [`CheckResult`].
     pub fn build(hir: &HirModule, check: &CheckResult) -> Self {
         Self::refresh(hir, check, "", None, &BTreeSet::new(), None, None, false).0

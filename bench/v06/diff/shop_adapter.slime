@@ -1,0 +1,7 @@
+pub fn diff_start() -> ReceiptBook {
+    ReceiptBook.new(catalog_sku(), opening_stock(), price_cents())
+}
+
+pub fn diff_buy(mut book: ReceiptBook, id: u64, qty: u32) -> HttpOutcome {
+    book.checkout(id, catalog_sku(), qty, false)
+}

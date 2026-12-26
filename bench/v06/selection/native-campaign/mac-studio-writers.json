@@ -1,0 +1,98 @@
+{
+  "compiler": "298831007183ee72a15754383bbe3b66bc1f672260a6b1f95ae7557cf2cd8fb9",
+  "harness": "e3c2fed66f5b2f0ccb5ff8cdd0eb63bb7e7313d2b24e488081fcd6838de1c9c6",
+  "studio": "b8512634b721f77daf2911b9ee75f8482ea0fb005c5a5a78613d40a05d1cf182",
+  "events": [
+    [
+      "native",
+      11,
+      "miss"
+    ],
+    [
+      "published",
+      37,
+      "web",
+      23
+    ],
+    [
+      "web",
+      23,
+      "hit"
+    ],
+    [
+      "native",
+      37,
+      "miss"
+    ],
+    [
+      "native",
+      37,
+      "hit"
+    ],
+    [
+      "published",
+      53,
+      "web-worklet",
+      41
+    ],
+    [
+      "web-worklet",
+      41,
+      "hit"
+    ],
+    [
+      "native",
+      53,
+      "miss"
+    ],
+    [
+      "native",
+      53,
+      "hit"
+    ],
+    [
+      "killed",
+      79,
+      "web",
+      67
+    ],
+    [
+      "web",
+      67,
+      "hit"
+    ],
+    [
+      "native",
+      79,
+      "miss"
+    ],
+    [
+      "native",
+      79,
+      "hit"
+    ]
+  ],
+  "samples": [
+    229376,
+    229376
+  ],
+  "parity": "f6409a420fc8fbf7376abef3920370314eeb27496b6fe6c2fe0cc805b80e0681",
+  "products": {
+    "11": 10,
+    "23": 12,
+    "37": 10,
+    "41": 13,
+    "53": 10,
+    "67": 12,
+    "79": 10
+  },
+  "shaders": {
+    "11": "f32995c2a59dbb820e2708a38b26336142918ba930a71db2de08f06b177b7bc1",
+    "23": "9aa7753897b6021c0e8e31d3f6f64bc5605a2b19752ed3662f3cc31e14e66b50",
+    "37": "e9022c6945ffa724c00ef707ab696bb2e877e4860bbd70cc4c5492bf9fb4d3ba",
+    "41": "c46cc14b00894e814b19ad37a4f3fccf5d3eaaf4efd92fb3e4f44593e07af4c3",
+    "53": "dc571c130bb074f667ee99281c2fd1643e13cd6d1a740b01bdbfa274eeae9cf6",
+    "67": "057389fcb41c28117bed1638149a8c12ce7c92273654f42fbfde3223f70dd596",
+    "79": "f4f89c35cb014f50c49e2b01c96702a3efe3ddae42bd47999e0a5209ae24f2cc"
+  }
+}

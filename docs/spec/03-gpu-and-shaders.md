@@ -1,4 +1,4 @@
-# Slime Specification — 03 · CPU and GPU Shaders (v0.5)
+# Slime Specification — 03 · CPU and GPU Shaders (compiler 0.0.6)
 
 Slime keeps GPU compute explicit and hardware-sympathetic while making CPU/GPU data hazards impossible in safe code. Pure, `@no_alloc` functions compile through **Naga 24** to **WGSL** (WebGPU), **SPIR-V 1.3** (Vulkan), **MSL 2.1** (Metal), and **HLSL SM 6.0** (Direct3D 12), sharing `@copy` structs, math helpers, and `table<T>`/`columns<T>` layouts with CPU code.
 
@@ -11,7 +11,8 @@ Slime keeps GPU compute explicit and hardware-sympathetic while making CPU/GPU d
 | `@gpu(vertex)` | Vertex | Per-instance structs or `@location(n)`, `@builtin(vertex_index \| instance_index)`, `@uniform`, `@storage(read)` | Struct with `@builtin(position)` + `@location(n)` varyings |
 | `@gpu(fragment)` | Fragment | Matching varying struct, `@builtin(position \| front_facing)`, `@uniform`, `@storage(read)` | `@location(0) vec4` or color-target struct |
 | `@gpu(compute)` | Compute | `@workgroup_size(x, y, z)` (shorthand `(x)`), `@builtin(global_invocation_id \| local_invocation_id \| workgroup_id)`, `@uniform`, `@storage(read \| read_write)` (`[T]`, `gpu_buf<T>`, `gpu_columns<T>`) | `()` |
-| `@cpu_gpu` | Dual kernel | Same body lowered as `[64, 1, 1]` compute shader and CPU slice/`columns<T>` kernel | `()` |
+| `@cpu_gpu` | Explicit compute kernel | Builtins and storage bindings, default workgroup of 64 lanes in X | `()` |
+| `@cpu_gpu` (v0.0.6 preview) | Pointwise map | One value per input buffer element, optional broadcast `@uniform` values | One host-shareable value |
 
 Additional v0.5 shader features: **`@interpolate(flat)`** on `@location(n)` varyings (rejecting unknown modes with `E0203`), `@storage` buffers forwarded directly into specialized `@gpu` helper functions, math intrinsics **`refract`, `sign`, `asin`, `acos`, `exp2`**, and explicit **`@binding(group, slot)` collision diagnostics (`E0331`)**.
 
@@ -80,6 +81,127 @@ fn tiled_scale(
 ```
 
 ---
+
+### Pointwise CPU/GPU functions (v0.0.6 preview)
+
+Write the calculation once. On the CPU, each call computes one result. On the GPU, the compiler emits that function as a helper plus a compute entry point which maps it across the input buffers. Other shaders can call the helper directly.
+
+```slime,run
+@cpu_gpu
+fn integrate(x: f32, velocity: f32, @uniform dt: f32) -> f32 {
+    x + velocity * dt
+}
+
+test "scalar integration" {
+    assert integrate(1.0, 2.0, 0.25) == 1.5
+}
+```
+
+Inputs are bound in parameter order. Each plain input uses a read-only storage array. Uniform arguments are shared across all invocations. The last two bindings are the output storage array and a `u32` count uniform. In the generated manifest, the `pointwise` field on the entry gives the workgroup width and names of the inputs, output and count. Match those names with the storage and uniform records to obtain binding numbers and element strides. Use the per-entry Metal slots for MSL. Explicit slots reserved by other entry points are skipped.
+
+The host supplies non-overlapping output and input buffers of at least `count` elements and dispatches `ceil(count / width)` workgroups in X, one each in Y and Z. The generated guard skips tail lanes before loading or writing. Count is supplied by the host, so an oversized count is invalid. The default width is 64. Use `@workgroup_size(width)` for another width.
+
+Use concrete free functions with read parameters, GPU-compatible host-shareable types and no capabilities. The host chooses the CPU or GPU path and handles dispatch. Use explicit `@gpu(compute)` for multidimensional indexing and synchronization. Floating-point contraction and transcendental functions can differ by backend.
+
+For reproducible quotients use [`div_rn`](01-grammar-and-types.md#31-scalars--math-types). The compiler emits one shared scalar shader helper when a module uses this operation. It normalizes the operands and uses an integer remainder to resolve rounding, including ties at the subnormal boundary. This costs extra instructions compared with `/`. Preservation of subnormal inputs and outputs, signed zero and nonfinite values depends on the device and execution environment. NaN payloads are unspecified. See the [device results](../v0.6-report.md#explicit-nearest-division).
+
+For finite `f32`, `vec2`, `vec3` and `vec4`, `round` follows the [language rule](01-grammar-and-types.md#31-scalars--math-types) component by component. Earlier GPU builds could return the even neighbor on exact ties. For example, a shader quantizing `0.5` now returns `1.0`. The generated code tests the distance from the integer below the magnitude and restores the original sign bit, including on zero. This contract concerns the value passed to `round`. A preceding computation can itself produce a different input on another backend.
+
+For `vec2`, `vec3` and `vec4`, the CPU and shader simulator compute the length as the square root of the sum of binary32 squares. If the computed length is zero, `normalize` returns positive zero in every lane, including for negative-zero inputs and for nonzero inputs whose squares round to zero. Otherwise it divides each lane by the length.
+
+GPU shaders use one shared helper for each width normalized in a module. It divides by the hardware length for lengths at least 2⁻⁵⁰. Below that threshold it scales the squares into normal arithmetic and rounds each square to the required precision before summing. This preserves the zero-length rule and recovers contributions from small squares on devices that flush subnormal intermediates. Accumulation, square root and division still use shader arithmetic, so nonzero results can differ across backends. Device behavior applies to nonfinite inputs and to subnormal inputs or results. See the [normalization results](../v0.6-report.md#vector-normalization-across-cpu-and-gpu).
+
+Run `slime test examples/07_cpu_gpu.slime --gpu-oracle --json` to exercise the generated map in the shader simulator. For workgroup width *w*, two workgroups receive *w + 1* zero-filled input records and zero-valued uniforms. The simulator checks that every active output has the declared type and every remaining output stays untouched. It allocates exactly the active input length, so an unguarded tail read also fails. Successful map results include `verified_records` and `untouched_tail` (65 and 63 at the default width). These counts measure dispatch coverage. Use representative input data and independent expected results to check the arithmetic.
+
+GPU division can differ from the CPU even for ordinary finite inputs. The [vector tests](../v0.6-report.md#vector-arithmetic-and-pointwise-coverage) record the observed differences for a specific family of reciprocals.
+
+Try [the particle example](../../examples/07_cpu_gpu.slime) with `slime test examples/07_cpu_gpu.slime` and `slime build examples/07_cpu_gpu.slime --lib --target web --release --emit-shaders`. Run `cargo test -p slime-lower --test cpu_gpu_map` to check the CPU result and four shader formats. On macOS the test compares actual Metal output for 67 particles with the VM and checks that all 61 spare lanes leave the trailing bytes unchanged.
+
+### Running a map in the browser
+
+```sh
+slime build examples/07_cpu_gpu.slime --target web --lib --release --emit-compute --out dist
+```
+
+`--emit-compute` adds a batched Wasm loop, a standalone ES module and TypeScript declarations. Existing library exports stay available. Serve the generated `.compute.mjs`, `.wgsl` and `.wasm` together over HTTPS or localhost. The loader fetches only the selected backend's code. A release build embeds a compact loader with the same exports, binding table and checks. Debug builds retain the readable source. Slime carries both versions, so building offline requires no JavaScript toolchain.
+
+```js
+import { loadCompute } from "./dist/07_cpu_gpu.compute.mjs"
+
+const step = await loadCompute("advance", { backend: "auto" })
+console.log(step.backend, step.fallbackReason)
+const particles = new Float32Array([0, 1, 2, 0]) // x, y, vx, vy
+const next = new Float32Array(particles.length)
+const dt = new Float32Array([0.25])
+try {
+  await step.runInto(next, 1, particles, dt)
+  console.log(next) // [0.5, 0.5, 2, -2]
+  // Restart from the original particle. Only the final state comes back.
+  await step.runStepsInto(next, 1, 2, particles, new Float32Array([0.25, 0.125]))
+  console.log(next) // [0.75, 0.125, 2, -3]
+} finally {
+  step.destroy()
+}
+```
+
+- `auto` selects WebGPU when an adapter and device with sufficient limits are available. Otherwise it selects Wasm and reports the reason. This checks capability, not workload speed. Use `cpu` to skip device discovery or `gpu` to require WebGPU. Download, shader compilation and execution failures propagate to the caller.
+- Supply one typed array or DataView per argument in declaration order, using the shader layout on both backends. The generated Wasm loop handles internal padding. Each storage input needs at least `count × elem_stride` bytes. Each uniform needs one value per step. Only the first `count` records are processed. The loader checks lengths, not numeric element types.
+- `run(count, ...inputs)` returns a new `Uint8Array`. `runInto(output, count, ...inputs)` returns the original output view. Its backing ArrayBuffer must be unshared. The first `count × kernel.outputStride` bytes must fit and cannot overlap any active input or uniform bytes. Disjoint views of the same buffer work. Swap two buffers between calls when the host needs each intermediate state.
+- `runSteps(count, steps, ...inputs)` and `runStepsInto(output, count, steps, ...inputs)` have the same return and overlap rules. The step count must be a positive u32. One step works for any kernel. More than one requires `kernel.canStep`. The first parameter must be a storage input of the exact result type with the same stride and field offsets. The compiler rejects feedback between distinct record types even if they occupy the same number of bytes.
+- Each record evolves independently. The previous result replaces the first argument for the next step. All other storage inputs stay fixed. Supply each uniform as its own consecutive series of `steps` values in shader layout, including any padding. The entire active series must be disjoint from the output. Inputs remain unchanged.
+- The runner completes all steps for one chunk before starting the next. Wasm alternates two scratch regions. WebGPU submits up to 64 steps at a time and maps the final result once per nonempty chunk. Each step still executes the original kernel. For responsive main-thread work, split long CPU runs into smaller calls and yield between them.
+- Await each call before reusing the kernel or changing its arrays. The runner reuses scratch space, divides large jobs into chunks and returns GPU results through readback. A failed job can leave partial results in caller-owned output. Use `bindGPU` or `runStepsGPU` below to keep results on the device.
+- For Node or another asset loader, pass Wasm bytes or a compiled module as `wasm`, imports as `imports`, and WGSL text as `wgsl` when needed. Call `destroy()` when finished.
+
+### Keeping simulation state on the GPU
+
+To draw the results directly, give the loader your renderer's device and bind GPU buffers once. In this example `a` and `b` each hold `count` particles, with 16 bytes per particle. Initialize `a` before the first frame. Use `STORAGE | VERTEX | COPY_DST` for both buffers and `UNIFORM | COPY_DST` for the four-byte time step.
+
+```js
+const step = await loadCompute("advance", { backend: "gpu", device })
+const forward = step.bindGPU(count, b, a, timeStep)
+const backward = step.bindGPU(count, a, b, timeStep)
+const dt = new Float32Array(1)
+
+function frame(index, seconds) {
+  dt[0] = seconds
+  device.queue.writeBuffer(timeStep, 0, dt)
+  const encoder = device.createCommandEncoder()
+  const pass = encoder.beginComputePass()
+  const reverse = index % 2 === 1
+  const binding = reverse ? backward : forward
+  binding.dispatch(pass)
+  pass.end()
+  drawParticles(encoder, reverse ? a : b, count)
+  device.queue.submit([encoder.finish()])
+}
+```
+
+`drawParticles` is the application's render pass. It can use the output as its vertex buffer. Each `dispatch` records commands in the supplied compute pass. It makes no host transfer, readback or queue submission. Multiple steps can share one encoder. Queue writes occur before the next submission, so use distinct uniform buffers for different time steps within a single submission.
+
+All buffers must belong to `step.device`. Pass the output first, followed by one buffer per argument in source order. The writable output must be distinct from all inputs. Each binding starts at offset zero. The positive count must fit the buffers, device binding limits and a single dispatch. A binding owns a fixed count uniform. Create another binding for a different count or different buffers.
+
+After submitting the final commands, call `forward.destroy()`, `backward.destroy()` and `step.destroy()`. Destroying a kernel also invalidates its remaining bindings. The caller owns any supplied device and all supplied buffers. A loader-created device lives until the kernel is destroyed. On CPU, `step.device` is null and `bindGPU` throws.
+
+### Replaying a sequence on the GPU
+
+If you already have the controls, `runStepsGPU` submits the sequence and returns the GPU buffer holding the final state. It never downloads particles. The example uses the same particle kernel, buffers and device as above. Start with the latest particles in `a`.
+
+```js
+const times = new Float32Array([0.25, 0.125, 0.0625])
+const final = await step.runStepsGPU(count, times.length, a, b, times)
+const encoder = device.createCommandEncoder()
+drawParticles(encoder, final, count)
+device.queue.submit([encoder.finish()])
+```
+
+- The signature is `runStepsGPU(count, steps, state, alternate, ...remainingInputs)`. A live GPU kernel with `canStep` is required. Both counts are positive integers, the step count must fit u32 and the full record count must fit a single dispatch.
+- Both state buffers must have `STORAGE` usage and may be overwritten. The result is `alternate` for odd steps and `state` for even steps. As with `bindGPU`, only live fields have defined results. Additional storage inputs are read-only GPU buffers. Neither state buffer may alias the other or any fixed input.
+- Supply each uniform as a host view containing consecutive values, one per step. Arguments after the two buffers follow declaration order, excluding the first parameter. All GPU buffers must belong to the runner's device. The application retains ownership.
+- Each batch executes at most 64 dispatches in one pass. The runner allocates a four-byte count buffer and at most 64 slots per uniform. Each slot has its own buffer so later queue writes cannot change earlier controls. These resources are released after the call. Driver allocation overhead can exceed the requested byte counts.
+- Wait for completion before mutating controls or reusing the runner and buffers. A failure can leave intermediate state in either buffer. To tolerate device loss, retain a separate checkpoint and input log as in [Orbit](../../apps/orbit/README.md#device-loss-and-recovery).
+
+Run `cargo test -p slime-cli --test web_compute` for bounds, fallback and Wasm ABI coverage. Set `SLIME_TEST_CHROME` to a Chrome executable to additionally require WebGPU execution. The browser test alternates two resident buffers for three steps, submits once, then reads back the result to check live records and untouched tail bytes. It also checks a 130-step resident sequence with two changing uniforms, a fixed storage input, odd and even destinations, and rejected aliasing.
 
 ## 2. Static `@gpu` Subset Validation
 

@@ -1,0 +1,92 @@
+// 960 × 540 sea lane. One fixed step is 1/60 second.
+// A positive cooldown holds the serve. A fifth point freezes the match.
+@copy
+pub struct Sea {
+    pub west: i32,
+    pub east: i32,
+    pub x: i32,
+    pub y: i32,
+    pub dx: i32,
+    pub dy: i32,
+    pub coral: i32,
+    pub lime: i32,
+    pub hold: i32,
+    pub streak: i32,
+}
+
+@export("launch")
+pub fn launch() -> Sea {
+    Sea { west: 270, east: 270, x: 480, y: 270, dx: 7, dy: 3,
+        coral: 0, lime: 0, hold: 90, streak: 0 }
+}
+
+fn limit(x: i32, cap: i32) -> i32 {
+    if x > cap { cap } else if x < -cap { -cap } else { x }
+}
+
+fn steer(y: i32, target: i32) -> i32 {
+    let goal = 270 + limit(target - 270, 154)
+    y + limit(goal - y, 10)
+}
+
+fn serve(mut sea: Sea, direction: i32) {
+    sea.hold = 72
+    sea.x = 480
+    sea.y = 270
+    sea.dx = direction * 7
+    sea.dy = if (sea.coral + sea.lime) % 2 == 0 { 3 } else { -3 }
+    sea.streak = 0
+}
+
+@no_alloc
+@export("sail")
+pub fn sail(mut sea: Sea, west: i32, east: i32) {
+    if sea.coral >= 5 || sea.lime >= 5 { return }
+    let left = steer(sea.west, west)
+    let right = steer(sea.east, east)
+    let drift = if sea.dx < 0 { left - sea.west } else { right - sea.east }
+    sea.west = left
+    sea.east = right
+    if sea.hold > 0 {
+        sea.hold -= 1
+        return
+    }
+    let old = sea.x
+    sea.x += sea.dx
+    sea.y += sea.dy
+    if sea.y < 68 || sea.y > 472 {
+        sea.y = if sea.y < 68 { 136 - sea.y } else { 944 - sea.y }
+        sea.dy = -sea.dy
+    }
+    let going_left = sea.dx < 0
+    let hit = if going_left { old > 112 && sea.x <= 112 } else { old < 848 && sea.x >= 848 }
+    let offset = sea.y - (if going_left { left } else { right })
+    if hit && offset >= -66 && offset <= 66 {
+        sea.streak += 1
+        let speed = 7 + limit(sea.streak / 2, 7)
+        sea.dx = if going_left { speed } else { -speed }
+        sea.dy = limit(offset / 7 + drift / 3, 10)
+    }
+    if sea.x < 12 {
+        sea.lime += 1
+        serve(mut sea, -1)
+    } else if sea.x > 948 {
+        sea.coral += 1
+        serve(mut sea, 1)
+    }
+}
+
+test "edge shot curves, miss costs a point and five ends the match" {
+    let mut sea = launch()
+    sea.hold = 0
+    sea.x = 844
+    sea.y = 320
+    sail(mut sea, 270, 270)
+    assert sea.dx < 0 && sea.dy > 0 && sea.streak == 1
+    sea.x = 14
+    sea.lime = 4
+    sail(mut sea, 270, 270)
+    assert sea.lime == 5 && sea.streak == 0
+    sail(mut sea, 110, 110)
+    assert sea.west == 270 && sea.x == 480
+}

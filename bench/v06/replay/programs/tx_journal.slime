@@ -1,0 +1,17 @@
+// Undo a sequence of overwrites using one before-image for each write.
+pub fn tx_journal(abort: bool) -> u32 {
+    let mut before: Vec<u32> = Vec.new()
+    let mut price = 310u32
+    for quote in [350u32, 390u32, 420u32] {
+        before.push(price)
+        price = quote
+    }
+    if abort {
+        let mut cursor = before.len()
+        while cursor > 0usize {
+            price = before[cursor]
+            cursor -= 1usize
+        }
+    }
+    price
+}

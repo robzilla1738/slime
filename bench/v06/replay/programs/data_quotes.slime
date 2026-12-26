@@ -1,0 +1,13 @@
+// Count columns in a three-column row. Inside a quoted field a doubled
+// quote is a literal quote and commas are part of the field.
+pub fn data_quotes(quoted: bool) -> u32 {
+    let text = if quoted { "a,\"b\"\"c,d\",e" } else { "a,b,e" }
+    let mut columns = 1u32
+    let mut inside = false
+    for byte in text.bytes() {
+        if byte == 34u8 { inside = !inside }
+        if byte == 44u8 { columns += 1u32 }
+    }
+    assert columns <= 3u32
+    columns
+}

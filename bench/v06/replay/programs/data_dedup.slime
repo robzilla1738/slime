@@ -1,0 +1,14 @@
+// Imported events can repeat out of order. Count each event ID once
+// and continue processing the remaining rows after a duplicate.
+pub fn data_dedup(retry: bool) -> u32 {
+    let third = if retry { 31u32 } else { 17u32 }
+    let ids = [31u32, 9u32, third, 42u32]
+    let mut seen: Map<u32, bool> = Map.new()
+    let mut count = 0u32
+    for id in ids {
+        assert seen.get(id).is_none()
+        seen.insert(id, true)
+        count += 1u32
+    }
+    count
+}

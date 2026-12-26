@@ -2,7 +2,7 @@
 //! access to Slime field definitions or compiler-private helper functions.
 use std::{fs, process::Command};
 
-fn run(command: &mut Command) {
+fn run(command: &mut Command) -> Vec<u8> {
     let result = command.output().expect("launch native tool");
     assert!(
         result.status.success(),
@@ -11,6 +11,77 @@ fn run(command: &mut Command) {
         String::from_utf8_lossy(&result.stdout),
         String::from_utf8_lossy(&result.stderr)
     );
+    result.stdout
+}
+
+#[test]
+fn c_header_digest_tracks_layout_on_native_builds_and_reuse() {
+    use slime_lsp::json::parse_json;
+
+    let dir = std::env::temp_dir().join(format!("slime-header-digest-{}", std::process::id()));
+    fs::create_dir(&dir).expect("create header digest fixture");
+    let build = |target: &str, out: &str, reuse: Option<&str>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_slime"));
+        cmd.current_dir(&dir)
+            .args(["build", "records.slime", "--target", target, "--lib", "--json", "--out", out]);
+        if reuse.is_some() {
+            cmd.arg("--reuse");
+        }
+        let json = String::from_utf8(run(&mut cmd)).expect("UTF-8 build report");
+        let report = parse_json(&json).expect("build report JSON");
+        assert_eq!(report.get("native_reuse").and_then(|v| v.as_str()), reuse);
+        let header = fs::read(dir.join(out).join("records.h")).expect("published header");
+        let digest = slime_pkg::sha256_hex(&header);
+        assert_eq!(
+            report.get("c_header_sha256").and_then(|v| v.as_str()),
+            Some(digest.as_str()),
+            "{target} {reuse:?}"
+        );
+        let body = fs::read_to_string(dir.join(out).join("records.slime-native.json"))
+            .expect("publication receipt");
+        let receipt = parse_json(&body).expect("publication receipt JSON");
+        let entry = receipt.get("artifacts").and_then(|v| v.as_array()).expect("artifacts")
+            .iter()
+            .find(|entry| entry.get("name").and_then(|v| v.as_str()) == Some("records.h"))
+            .expect("header receipt entry");
+        assert_eq!(entry.get("sha256").and_then(|v| v.as_str()), Some(digest.as_str()));
+        digest
+    };
+
+    for target in ["c", "native"] {
+        let warm = format!("{target}-warm");
+        let fresh = format!("{target}-fresh");
+        let mut digests = Vec::new();
+        for (fields, bytes, offset) in [
+            ("a: u32, b: u32", 8, 0),
+            ("b: u32, a: u32", 8, 4),
+            ("b: u32, a: u32, c: u32", 12, 4),
+        ] {
+            fs::write(
+                dir.join("records.slime"),
+                format!(
+                    "@copy\npub struct Pair {{ {fields} }}\n@export\npub fn first(p: Pair) -> u32 {{ p.a }}\n"
+                ),
+            )
+            .expect("write ABI revision");
+            let digest = build(target, &fresh, None);
+            assert!(!digests.contains(&digest), "changed C layout kept an old digest");
+            assert_eq!(build(target, &warm, Some("miss")), digest);
+            assert_eq!(build(target, &warm, Some("hit")), digest);
+            digests.push(digest);
+            fs::write(
+                dir.join("layout.c"),
+                format!(
+                    "#include \"records.h\"\n#include <stddef.h>\n_Static_assert(sizeof(Pair) == {bytes}, \"size\");\n_Static_assert(offsetof(Pair, a) == {offset}, \"offset\");\n"
+                ),
+            )
+            .expect("write C layout assertions");
+            run(Command::new("cc").current_dir(&dir).args([
+                "-std=c11", "-fsyntax-only", "-I", &warm, "layout.c",
+            ]));
+        }
+    }
+    fs::remove_dir_all(dir).expect("clean header digest fixture");
 }
 
 #[test]
@@ -672,4 +743,49 @@ fn nested_slice_descriptors_expand_through_tuples_arrays_and_tags() {
             assert_eq!(status.code(), Some(code), "{compiler} {case}");
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn optimized_library_dwarf_survives_the_client_link() {
+    let dir = std::env::temp_dir().join(format!("slime-macho-dwarf-{}", std::process::id()));
+    fs::create_dir(&dir).expect("create DWARF fixture");
+    fs::write(
+        dir.join("calc.slime"),
+        "@export\npub fn twice(x: i32) -> i32 { x.wrapping_add(x) }\n",
+    )
+    .expect("write Slime library");
+    fs::write(
+        dir.join("client.c"),
+        "#include \"calc.h\"\nint main(void) { return twice(21) != 42; }\n",
+    )
+    .expect("write C client");
+    run(Command::new(env!("CARGO_BIN_EXE_slime"))
+        .current_dir(&dir)
+        .args([
+            "build", "calc.slime", "--target", "c", "--lib", "--release", "--debug", "--out", ".",
+        ]));
+    let sections = Command::new("otool")
+        .current_dir(&dir)
+        .args(["-l", "libcalc.o", "libcalc.a"])
+        .output()
+        .expect("inspect object and archive");
+    assert!(sections.status.success());
+    assert!(!String::from_utf8_lossy(&sections.stdout).contains("__DWARF"));
+    for exe in ["shipping", "symbols"] {
+        let mut cc = Command::new("cc");
+        cc.current_dir(&dir).args(["-g", "client.c"]);
+        if exe == "symbols" {
+            cc.arg("libcalc.o.debug");
+        }
+        run(cc.args(["libcalc.a", "-o", exe]));
+        run(&mut Command::new(dir.join(exe)));
+    }
+    let lines = Command::new("dwarfdump")
+        .current_dir(&dir)
+        .args(["--debug-line", "symbols.dSYM"])
+        .output()
+        .expect("read linked DWARF line table");
+    assert!(lines.status.success());
+    assert!(String::from_utf8_lossy(&lines.stdout).contains("calc.slime"));
 }

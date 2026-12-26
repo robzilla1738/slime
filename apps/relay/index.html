@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Relay · Twin Tides</title>
+  <link rel="icon" href="data:," />
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      background: #09272e;
+      color: #fffadf;
+      font:
+        600 16px system-ui,
+        sans-serif;
+      display: grid;
+      min-height: 100svh;
+      place-items: center;
+    }
+    main {
+      width: min(95vw, 1060px, calc((100svh - 145px) * 1.78));
+      min-width: min(94vw, 550px);
+      padding: 18px 0;
+    }
+    header,
+    footer,
+    .team,
+    .scores {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+    header,
+    footer {
+      justify-content: space-between;
+    }
+    header {
+      margin-bottom: 14px;
+    }
+    h1 {
+      font-size: clamp(25px, 4vw, 42px);
+      letter-spacing: -0.06em;
+      line-height: 1;
+      margin: 0;
+      font-weight: 1000;
+      font-style: italic;
+    }
+    .scores {
+      gap: 24px;
+    }
+    .team {
+      color: #ff9980;
+      gap: 9px;
+    }
+    .team:last-child {
+      color: #daf574;
+    }
+    b {
+      font: 900 30px system-ui;
+      font-variant-numeric: tabular-nums;
+      color: #fffadf;
+    }
+    #turn {
+      color: #afcaca;
+      font-size: 14px;
+    }
+    section {
+      position: relative;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      aspect-ratio: 16/9;
+      touch-action: none;
+      cursor: crosshair;
+      border-radius: 18px;
+    }
+    footer {
+      margin-top: 15px;
+      font-size: 14px;
+      color: #b9d7d5;
+      flex-wrap: wrap;
+    }
+    #role {
+      color: #fffadf;
+    }
+    aside {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      background: #08262eee;
+      text-align: center;
+      border: 1px solid #74a7a8;
+      border-radius: 16px;
+      padding: 22px;
+      min-width: 270px;
+      max-width: 90%;
+    }
+    h2 {
+      margin: 0;
+      font-size: 22px;
+    }
+    p {
+      font-size: 14px;
+      color: #c7dede;
+      margin: 6px 0 0;
+    }
+    a,
+    button {
+      display: inline-block;
+      margin-top: 16px;
+      font: 700 15px system-ui;
+      color: #07272b;
+      background: #dbf77e;
+      border: 0;
+      border-radius: 8px;
+      padding: 12px 18px;
+      text-decoration: none;
+      cursor: pointer;
+    }
+    [hidden] {
+      display: none;
+    }
+    @media (max-width: 640px) {
+      main {
+        width: 96vw;
+      }
+      header,
+      .scores {
+        gap: 8px;
+      }
+      .team,
+      #turn,
+      footer {
+        font-size: 12px;
+      }
+      .team {
+        gap: 4px;
+      }
+      b {
+        font-size: 22px;
+      }
+      aside {
+        padding: 12px;
+        min-width: 225px;
+      }
+      h2 {
+        font-size: 18px;
+      }
+      a,
+      button {
+        margin-top: 9px;
+        padding: 9px;
+      }
+      footer {
+        justify-content: center;
+        gap: 6px;
+      }
+      canvas {
+        border-radius: 10px;
+      }
+    }
+  </style>
+  <main>
+    <header>
+      <h1>RELAY</h1>
+      <div class="scores">
+        <span class="team">Coral <b id="west">0</b></span
+        ><span class="team"><b id="east">0</b> Lime</span>
+      </div>
+      <span id="turn">First to 5</span>
+    </header>
+    <section>
+      <canvas
+        width="1440"
+        height="810"
+        aria-label="Twin Tides court. Steer up and down with arrow keys or drag."
+      ></canvas>
+      <aside aria-live="polite">
+        <h2>Launching…</h2>
+        <p></p>
+        <a href="/" target="_blank" rel="noopener" hidden>Open second player</a
+        ><button hidden>Rematch</button>
+      </aside>
+    </section>
+    <footer>
+      <span id="role">Connecting</span
+      ><span>Drag or use ↑ ↓ to steer · Hit off-center to curve</span>
+    </footer>
+  </main>
+  <script type="module" src="/client.mjs"></script>
+</html>

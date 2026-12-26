@@ -1,0 +1,162 @@
+fn num_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+fn num_digits(data: [u8], start: usize) -> usize {
+    let mut i = start
+    while i < data.len() && num_digit(data[i]) { i += 1usize }
+    i
+}
+
+fn num_suffix(data: [u8], start: usize) -> usize {
+    let mut i = start
+    if data[i] == 46u8 {
+        i += 1usize
+        let end = num_digits(data, i)
+        if end == i { return 0usize }
+        i = end
+    }
+    if i < data.len() && (data[i] | 32u8) == 101u8 {
+        i += 1usize
+        if i < data.len() && (data[i] == 43u8 || data[i] == 45u8) { i += 1usize }
+        let end = num_digits(data, i)
+        if end == i { return 0usize }
+        i = end
+    }
+    i
+}
+
+// The enclosing value parser checks the delimiter after this token.
+fn number_end(data: [u8], pos: usize) -> usize {
+    if pos >= data.len() { return 0usize }
+    let mut i = pos
+    let mut first = data[i]
+    if first == 45u8 {
+        i += 1usize
+        if i == data.len() { return 0usize }
+        first = data[i]
+    }
+    if !num_digit(first) { return 0usize }
+    i += 1usize
+    if first == 48u8 && i < data.len() && num_digit(data[i]) { return 0usize }
+    while i < data.len() {
+        let c = data[i]
+        if !num_digit(c) {
+            if c == 46u8 || (c | 32u8) == 101u8 { return num_suffix(data, i) }
+            return i
+        }
+        i += 1usize
+    }
+    i
+}
+
+// One word covers most integers. For ASCII digits both per-byte
+// operations stay below 128 and carry nothing into later bytes. Only the
+// first failing byte matters, so carries beyond that position are harmless.
+fn unsigned_end(data: [u8], pos: usize) -> usize {
+    if pos + 8usize <= data.len() && data[pos] != 48u8 {
+        let word = slime_load64(data, pos)
+        let non_digits = (word.wrapping_add(0x4646464646464646u64) |
+            word.wrapping_sub(0x3030303030303030u64)) & 0x8080808080808080u64
+        if non_digits != 0u64 {
+            let end = pos + (non_digits.trailing_zeros() / 8u32).to_usize()
+            let c = data[end]
+            if c != 46u8 && (c | 32u8) != 101u8 { return end }
+        }
+    }
+    number_end(data, pos)
+}
+
+// Normalize nonzero values to 0.<significant digits> × 10^(shift + exponent).
+struct NumDecimal {
+    first: usize,
+    end: usize,
+    shift: i64,
+    exponent: usize,
+    exp_sign: i64,
+    sign: i32,
+}
+
+fn num_decimal(data: [u8]) -> NumDecimal {
+    let mut sign = if data[0] == 45u8 { -1 } else { 1 }
+    let mut first = if sign < 0 { 1usize } else { 0usize }
+    let mut point = num_digits(data, first)
+    let mut end = point
+    if point < data.len() && data[point] == 46u8 { end = num_digits(data, point + 1usize) }
+    while first < end && (data[first] == 48u8 || data[first] == 46u8) { first += 1usize }
+    if first == end { sign = 0 }
+    if first > point { point += 1usize }
+    let mut exponent = end
+    let mut exp_sign = 1i64
+    if end < data.len() {
+        exponent += 1usize
+        if data[exponent] == 45u8 { exp_sign = -1i64 }
+        if !num_digit(data[exponent]) { exponent += 1usize }
+    }
+    NumDecimal {
+        first: first, end: end, shift: point.to_i64() - first.to_i64(),
+        exponent: exponent, exp_sign: exp_sign, sign: sign,
+    }
+}
+
+// Fold the shift difference into a right-to-left decimal subtraction.
+// The highest nonzero signed digit dominates all lower digits combined.
+// This uses constant memory even for exponents too large for an integer.
+fn num_power_order(a: [u8], x: NumDecimal, b: [u8], y: NumDecimal) -> i32 {
+    let mut i = a.len()
+    let mut j = b.len()
+    let mut carry = x.shift - y.shift
+    let mut order = 0
+    while i > x.exponent || j > y.exponent {
+        if i > x.exponent {
+            i -= 1usize
+            carry += x.exp_sign * (a[i].to_i64() - 48i64)
+        }
+        if j > y.exponent {
+            j -= 1usize
+            carry -= y.exp_sign * (b[j].to_i64() - 48i64)
+        }
+        let digit = carry % 10i64
+        if digit != 0i64 { order = if digit < 0i64 { -1 } else { 1 } }
+        carry /= 10i64
+    }
+    if carry < 0i64 { return -1 }
+    if carry > 0i64 { return 1 }
+    order
+}
+
+fn num_decimal_order(a: [u8], b: [u8]) -> i32 {
+    let x = num_decimal(a)
+    let y = num_decimal(b)
+    if x.sign < y.sign { return -1 }
+    if x.sign > y.sign { return 1 }
+    if x.sign == 0 { return 0 }
+    let power = num_power_order(a, x, b, y)
+    if power != 0 { return power * x.sign }
+    let mut i = x.first
+    let mut j = y.first
+    while i < x.end || j < y.end {
+        if i < x.end && a[i] == 46u8 { i += 1usize }
+        if j < y.end && b[j] == 46u8 { j += 1usize }
+        let left = if i < x.end { a[i] } else { 48u8 }
+        let right = if j < y.end { b[j] } else { 48u8 }
+        if left < right { return -x.sign }
+        if left > right { return x.sign }
+        i += 1usize
+        j += 1usize
+    }
+    0
+}
+
+// Both tokens have already passed number_end. Unsigned JSON integers have
+// no leading zeroes, so their length and byte order suffice.
+fn compare_numbers(a: [u8], b: [u8]) -> i32 {
+    if num_digits(a, 0usize) != a.len() || num_digits(b, 0usize) != b.len() {
+        return num_decimal_order(a, b)
+    }
+    if a.len() < b.len() { return -1 }
+    if a.len() > b.len() { return 1 }
+    for i in 0usize..a.len() {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+    }
+    0
+}

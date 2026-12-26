@@ -1,0 +1,350 @@
+// A position automaton. Each consuming byte class gets one bit. The next
+// positions are computed at compile time, so repetition never backtracks.
+@copy
+struct RxExpr {
+    first: u64,
+    last: u64,
+    nullable: bool,
+}
+
+struct Regex {
+    accepted: [u64; 256],
+    follow: [u64; 64],
+    count: usize,
+    pos: usize,
+    expr: RxExpr,
+    anchor_start: bool,
+    anchor_end: bool,
+    linear: u64,
+    gap: u64,
+    before_probe: usize,
+    probe: u8,
+    second: u8,
+    alternative: u8,
+    paired: bool,
+    initial: u8,
+    singleton: bool,
+}
+
+fn rx_empty() -> RxExpr {
+    RxExpr { first: 0u64, last: 0u64, nullable: true }
+}
+
+fn empty_regex() -> Regex {
+    Regex {
+        accepted: [0u64; 256], follow: [0u64; 64], count: 0usize, pos: 0usize,
+        expr: rx_empty(), anchor_start: false, anchor_end: false,
+        linear: 0u64, gap: 0u64, before_probe: 0usize, probe: 0u8, second: 0u8, alternative: 0u8, paired: false,
+        initial: 0u8, singleton: false,
+    }
+}
+
+fn rx_connect(mut re: Regex, left: u64, right: u64) {
+    let mut bits = left
+    while bits != 0u64 {
+        re.follow[bits.trailing_zeros().to_usize()] |= right
+        bits &= bits - 1u64
+    }
+}
+
+fn rx_append(mut re: Regex, left: RxExpr, right: RxExpr) -> RxExpr {
+    rx_connect(mut re, left.last, right.first)
+    let mut first = left.first
+    let mut last = right.last
+    if left.nullable { first |= right.first }
+    if right.nullable { last |= left.last }
+    RxExpr { first: first, last: last, nullable: left.nullable && right.nullable }
+}
+
+fn rx_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+fn rx_alpha(b: u8) -> bool { (b | 32u8) >= 97u8 && (b | 32u8) <= 122u8 }
+
+fn rx_escaped(b: u8) -> Option<u8> {
+    if b == 116u8 { return Some(9u8) }
+    if b == 114u8 { return Some(13u8) }
+    if rx_alpha(b) || rx_digit(b) { return None }
+    Some(b)
+}
+
+fn rx_class_byte(p: [u8], mut re: Regex) -> Option<u8> {
+    if re.pos >= p.len() { return None }
+    let b = p[re.pos]
+    re.pos += 1usize
+    if b != 92u8 { return Some(b) }
+    if re.pos == p.len() { return None }
+    re.pos += 1usize
+    rx_escaped(p[re.pos - 1usize])
+}
+
+fn rx_class(p: [u8], mut re: Regex, bit: u64) -> bool {
+    let negative = re.pos < p.len() && p[re.pos] == 94u8
+    if negative { re.pos += 1usize }
+    let start = re.pos
+    while re.pos < p.len() && p[re.pos] != 93u8 {
+        if p[re.pos] == 91u8 { return false }
+        let lo = match rx_class_byte(p, mut re) { .Some(x) => x, .None => { return false }, }
+        let mut hi = lo
+        if re.pos + 1usize < p.len() && p[re.pos] == 45u8 && p[re.pos+1usize] != 93u8 {
+            re.pos += 1usize
+            hi = match rx_class_byte(p, mut re) { .Some(x) => x, .None => { return false }, }
+            if hi < lo { return false }
+        }
+        for b in lo.to_usize()..(hi.to_usize() + 1usize) { re.accepted[b] |= bit }
+    }
+    if re.pos == p.len() || re.pos == start { return false }
+    re.pos += 1usize
+    if negative {
+        for b in 0usize..256usize { re.accepted[b] ^= bit }
+    }
+    true
+}
+
+fn rx_atom(p: [u8], mut re: Regex, depth: usize) -> Option<RxExpr> {
+    let c = p[re.pos]
+    re.pos += 1usize
+    if c == 40u8 {
+        if depth >= 32usize { return None }
+        let inner = rx_expression(p, mut re, depth + 1usize)
+        if re.pos == p.len() || p[re.pos] != 41u8 { return None }
+        re.pos += 1usize
+        return inner
+    }
+    if re.count == 64usize || c == 94u8 || c == 36u8 || c == 42u8 || c == 43u8 ||
+        c == 63u8 || c == 123u8 || c == 125u8 { return None }
+    let bit = 1u64 << re.count.to_u32()
+    re.count += 1usize
+    if c == 91u8 {
+        if !rx_class(p, mut re, bit) { return None }
+    } else if c == 46u8 {
+        for b in 0usize..256usize { re.accepted[b] |= bit }
+    } else if c == 92u8 {
+        if re.pos == p.len() { return None }
+        let code = p[re.pos]
+        re.pos += 1usize
+        if code == 100u8 || code == 119u8 || code == 115u8 {
+            for b in 0usize..256usize {
+                let byte = b.to_u8()
+                let allow = if code == 100u8 { rx_digit(byte) }
+                    else if code == 119u8 { rx_digit(byte) || rx_alpha(byte) || byte == 95u8 }
+                    else { byte == 32u8 || byte >= 9u8 && byte <= 13u8 }
+                if allow { re.accepted[b] |= bit }
+            }
+        } else {
+            match rx_escaped(code) {
+                .Some(b) => { re.accepted[b.to_usize()] |= bit },
+                .None => { return None },
+            }
+        }
+    } else {
+        re.accepted[c.to_usize()] |= bit
+    }
+    Some(RxExpr { first: bit, last: bit, nullable: false })
+}
+
+fn rx_repeat(p: [u8], mut re: Regex, atom: RxExpr) -> Option<RxExpr> {
+    if re.pos == p.len() { return Some(atom) }
+    let q = p[re.pos]
+    if q == 123u8 {
+        // Exact repetition of a single consuming atom.
+        if atom.nullable || atom.first != atom.last || atom.first.count_ones() != 1u32 { return None }
+        re.pos += 1usize
+        let mut n = 0usize
+        while re.pos < p.len() && rx_digit(p[re.pos]) {
+            n = n * 10usize + (p[re.pos] - 48u8).to_usize()
+            if n > 64usize { return None }
+            re.pos += 1usize
+        }
+        if n == 0usize || re.count + n > 65usize || re.pos == p.len() || p[re.pos] != 125u8 { return None }
+        re.pos += 1usize
+        let mut seq = atom
+        for i in 1usize..n {
+            let bit = 1u64 << re.count.to_u32()
+            re.count += 1usize
+            for b in 0usize..256usize {
+                if (re.accepted[b] & atom.first) != 0u64 { re.accepted[b] |= bit }
+            }
+            seq = rx_append(mut re, seq, RxExpr { first: bit, last: bit, nullable: false })
+        }
+        return Some(seq)
+    }
+    if q != 42u8 && q != 43u8 && q != 63u8 { return Some(atom) }
+    re.pos += 1usize
+    if q != 63u8 { rx_connect(mut re, atom.last, atom.first) }
+    Some(RxExpr { first: atom.first, last: atom.last, nullable: atom.nullable || q != 43u8 })
+}
+
+fn rx_expression(p: [u8], mut re: Regex, depth: usize) -> Option<RxExpr> {
+    let mut alt = RxExpr { first: 0u64, last: 0u64, nullable: false }
+    let mut seq = rx_empty()
+    while re.pos < p.len() && p[re.pos] != 41u8 {
+        if p[re.pos] == 36u8 && re.pos + 1usize == p.len() && depth == 0usize {
+            if alt.first != 0u64 || alt.nullable { return None }
+            re.anchor_end = true
+            re.pos += 1usize
+            break
+        }
+        if p[re.pos] == 124u8 {
+            if depth == 0usize && re.anchor_start { return None }
+            alt.first |= seq.first
+            alt.last |= seq.last
+            alt.nullable = alt.nullable || seq.nullable
+            seq = rx_empty()
+            re.pos += 1usize
+            continue
+        }
+        let atom = match rx_atom(p, mut re, depth) { .Some(x) => x, .None => { return None }, }
+        match rx_repeat(p, mut re, atom) {
+            .Some(item) => { seq = rx_append(mut re, seq, item) },
+            .None => { return None },
+        }
+    }
+    Some(RxExpr {
+        first: alt.first | seq.first, last: alt.last | seq.last, nullable: alt.nullable || seq.nullable,
+    })
+}
+
+// Walk backwards over mandatory suffix positions. Prefer a literal followed
+// by a narrow class, which discriminates values even in repetitive text.
+fn rx_select_probe(mut re: Regex) {
+    let mut state = re.expr.last
+    let mut right_count = 0usize
+    let mut right_first = 0u8
+    let mut right_last = 0u8
+    let mut visited = 0u64
+    let mut suffix = 0u64
+    while state.count_ones() == 1u32 && (visited & state) == 0u64 {
+        if re.paired { re.before_probe += 1usize }
+        visited |= state
+        let mut count = 0usize
+        let mut first = 0u8
+        let mut last = 0u8
+        for b in 0usize..256usize {
+            if (re.accepted[b] & state) != 0u64 {
+                if count == 0usize { first = b.to_u8() }
+                last = b.to_u8()
+                count += 1usize
+            }
+        }
+        if count == 1usize && right_count >= 1usize && right_count <= 2usize &&
+            (!re.paired || re.second == re.alternative) {
+            re.paired = true
+            re.probe = first
+            re.second = right_first
+            re.alternative = right_last
+            re.before_probe = 0usize
+        }
+        suffix = state
+        if (re.expr.first & state) != 0u64 { break }
+        right_count = count
+        right_first = first
+        right_last = last
+        let mut parents = 0u64
+        for i in 0usize..re.count {
+            if (re.follow[i] & state) != 0u64 { parents |= 1u64 << i.to_u32() }
+        }
+        state = parents
+    }
+    if !re.paired { return }
+    // If an active .* can reach the mandatory suffix, it can consume all
+    // bytes up to the suffix's earliest possible start on this line.
+    let mut any = ~0u64
+    for b in 0usize..256usize {
+        if b != 10usize { any &= re.accepted[b] }
+    }
+    for i in 0usize..re.count {
+        let bit = 1u64 << i.to_u32()
+        if (any & bit & re.follow[i]) != 0u64 && (re.follow[i] & suffix) != 0u64 {
+            re.gap |= bit
+        }
+    }
+}
+
+fn compile_regex(pattern: [u8], mut re: Regex) -> bool {
+    if pattern.len() > 0usize && pattern[0] == 94u8 {
+        re.anchor_start = true
+        re.pos = 1usize
+    }
+    let expr = match rx_expression(pattern, mut re, 0usize) {
+        .Some(x) => x, .None => { return false },
+    }
+    if re.pos != pattern.len() { return false }
+    re.expr = expr
+    re.accepted[10usize] = 0u64
+    for i in 0usize..re.count {
+        let bit = 1u64 << i.to_u32()
+        if re.follow[i] == bit << 1u32 { re.linear |= bit }
+    }
+    if !expr.nullable {
+        let mut count = 0usize
+        for b in 0usize..256usize {
+            if (re.accepted[b] & expr.first) != 0u64 {
+                count += 1usize
+                re.initial = b.to_u8()
+            }
+        }
+        re.singleton = count == 1usize
+        rx_select_probe(mut re)
+    }
+    true
+}
+
+fn rx_candidate(text: [u8], start: usize, re: Regex) -> usize {
+    let mut i = start
+    while i + 32usize < text.len() {
+        let first = slime_eq_mask32(text, i, re.probe)
+        let second = slime_eq_mask32(text, i+1usize, re.second)
+        let alt = slime_eq_mask32(text, i+1usize, re.alternative)
+        let hits = first & (second | alt)
+        if hits != 0u32 { return i + hits.trailing_zeros().to_usize() }
+        i += 32usize
+    }
+    while i + 1usize < text.len() {
+        if text[i] == re.probe && (text[i+1usize] == re.second || text[i+1usize] == re.alternative) { return i }
+        i += 1usize
+    }
+    text.len()
+}
+
+// Each candidate line is verified at most once, even if the pair repeats.
+fn next_match(text: [u8], start: usize, mut re: Regex) -> usize {
+    let mut pos = start
+    while pos < text.len() {
+        if re.expr.nullable && (!re.anchor_start || !re.anchor_end || text[pos] == 10u8) { return pos }
+        let mut skip_to = 0usize
+        if re.paired {
+            let hit = rx_candidate(text, pos, re)
+            if hit == text.len() { return hit }
+            pos = line_start(text, pos, hit)
+            skip_to = hit.saturating_sub(re.before_probe)
+        }
+        if re.singleton && !re.anchor_start {
+            pos = find_byte(text, pos, re.initial)
+        }
+        let mut states = re.expr.first
+        while pos < text.len() && text[pos] != 10u8 {
+            if pos < skip_to && (states & re.gap) != 0u64 {
+                pos = skip_to
+                states = re.follow[(states & re.gap).trailing_zeros().to_usize()]
+            }
+            let matched = states & re.accepted[text[pos].to_usize()]
+            if (matched & re.expr.last) != 0u64 && (!re.anchor_end || pos + 1usize == text.len() || text[pos+1usize] == 10u8) {
+                return pos
+            }
+            states = (matched & re.linear) << 1u32
+            let mut jumps = matched & ~re.linear
+            while jumps != 0u64 {
+                states |= re.follow[jumps.trailing_zeros().to_usize()]
+                jumps &= jumps - 1u64
+            }
+            pos += 1usize
+            if !re.anchor_start { states |= re.expr.first }
+            else if states == 0u64 {
+                pos = find_byte(text, pos, 10u8)
+                break
+            }
+        }
+        pos += 1usize
+    }
+    text.len()
+}

@@ -1,0 +1,23 @@
+// Parsing stages rows. A late validation error must rewind only this batch.
+fn validate(valid: bool) -> Result<u32, u32> {
+    if valid { Ok(2u32) } else { Err(422u32) }
+}
+
+fn stage(mut rows: Vec<u32>, valid: bool) -> Result<u32, u32> {
+    rows.push(13u32)
+    rows.push(21u32)
+    let count = validate(valid)?
+    Ok(count)
+}
+
+pub fn rollback_parse(valid: bool) -> u32 {
+    let mut rows: Vec<u32> = Vec.new()
+    rows.push(8u32)
+    let before = rows.len()
+    if let Err(code) = stage(mut rows, valid) {
+        assert rows.len() == before
+    }
+    let mut total = 0u32
+    for row in rows { total += row }
+    total
+}

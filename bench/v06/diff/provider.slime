@@ -1,0 +1,1 @@
+pub fn read_dt() -> f32 uses { Clock } { Clock.delta_secs() }

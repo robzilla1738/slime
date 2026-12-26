@@ -1,0 +1,69 @@
+Wasm size identical
+Wasm speed identical
+Native size identical
+25 instrumented functions
+143617 W2 column masks passed
+143617 W2 column masks passed
+143617 W2 column masks passed
+warning: overriding the module target triple with arm64-apple-macosx27.2.0 [-Woverride-module]
+1 warning generated.
+                 U ___asan_report_load4
+                 U ___asan_report_load8
+                 U ___asan_report_load_n
+                 U ___asan_report_store4
+                 U ___asan_report_store8
+                 U ___asan_report_store_n
+143617 W2 column masks passed
+warning: overriding the module target triple with arm64-apple-macosx27.2.0 [-Woverride-module]
+1 warning generated.
+target/compact07/columns/shift-check Assertion failed: (after.fields == layout.fields && after.capacity == layout.capacity && after.len == count), function check, file column-masks.c, line 50.
+warning: overriding the module target triple with arm64-apple-macosx27.2.0 [-Woverride-module]
+1 warning generated.
+target/compact07/columns/stale-check Assertion failed: (!memcmp(expected[i], pos + 2*i, 2*sizeof(float))), function check, file column-masks.c, line 52.
+Running unittests src/lib.rs (target/debug/build/slime-llvm/5e7f62fe68d971b2/out/slime_llvm-5e7f62fe68d971b2)
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+Running tests/differential.rs (target/debug/build/slime-llvm/a183085dc2d63493/out/differential-a183085dc2d63493)
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.59s
+Running unittests src/lib.rs (target/debug/build/slime-lower/14981ebe8deb0762/out/slime_lower-14981ebe8deb0762)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/aggregate_drop.rs (target/debug/build/slime-lower/c99bfb02110a265a/out/aggregate_drop-c99bfb02110a265a)
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.63s
+Running tests/columns.rs (target/debug/build/slime-lower/b876dc3aab4932f1/out/columns-b876dc3aab4932f1)
+test result: ok. 8 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 5.25s
+Running tests/ticket04_differential_fuzz.rs (target/debug/build/slime-lower/9d92067bace65f09/out/ticket04_differential_fuzz-9d92067bace65f09)
+test mixed_compaction_crosses_block_boundaries ... ok
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.65s
+stratum,slime_filter_ns_row,rust_filter_ns_row,filter_ratio,slime_comb_ns_row,rust_comb_ns_row,comb_ratio,checksum
+0%_all_dead,0.2400,0.6200,0.3871,7.2200,7.6800,0.9401,0
+1%_alternating,0.2600,0.6200,0.4194,7.3200,7.6800,0.9531,1912829818
+1%_clustered,0.2600,0.6000,0.4333,7.2600,7.7200,0.9404,1983579720
+1%_random,0.2400,0.6600,0.3636,7.4000,7.8800,0.9391,-1376684124
+10%_alternating,0.2800,0.7800,0.3590,7.5400,8.0800,0.9332,-1170785716
+10%_clustered,0.3000,0.8000,0.3750,7.5600,8.1400,0.9287,-941689717
+10%_random,0.3200,0.8600,0.3721,8.1400,8.7600,0.9292,1250679223
+50%_alternating,0.5800,1.3800,0.4203,8.9000,9.7200,0.9156,1382306879
+50%_clustered,0.4200,1.3800,0.3043,8.7800,9.7600,0.8996,-1038315971
+50%_random,0.6600,3.8800,0.1701,11.3400,14.8800,0.7621,-1469215189
+90%_alternating,0.8200,1.9800,0.4141,10.1800,11.4200,0.8914,-192587827
+90%_clustered,0.5200,2.0000,0.2600,9.9400,11.4400,0.8689,1122722049
+90%_random,0.8600,2.1800,0.3945,10.8200,12.4800,0.8670,1806650741
+99%_alternating,0.5200,2.0800,0.2500,10.1400,11.7200,0.8652,1762648503
+99%_clustered,0.5400,2.0800,0.2596,10.1600,11.7800,0.8625,-7517445
+99%_random,0.5800,2.1600,0.2685,10.3000,12.0000,0.8583,627240112
+100%_all_alive,0.2400,1.7400,0.1379,9.9200,11.4800,0.8641,1207572331
+GEOMEAN_2STAGE,filter_ratio=0.2964,combined_ratio=0.8953,target<=0.9000
+
+test w2_columns_bench_emit_and_run ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 1.29s
+397e2b59ac9004c46c03bb5f484e3cc8ade46d46d7ba08f45d9dfc32d2b5ae83  candidate-web-size/w2_columns_filter.wasm
+46023553f3552d8a7d1d5bf5d9374547a8540c2979289199ceb38ba3d068ce2a  candidate-web-speed/w2_columns_filter.wasm
+57eca7dd44b510abd672fb9f563109917895dc076bbf8f2f6e6f40c9201df0c3  candidate-c-size/libw2_columns_filter.o
+5c16b113a9d4910b8918c16fc04dd643be3d650459e36c878d56e73dc1d53dc8  live/libw2_columns_filter.o
+42c29f9628f46a5b94be40ad8238c4fc2ad8bb2f0c5b53771816f4ad9b261bb6  base/libw2_columns_filter.o
+91676f2d4f1a2b808f7ddab74c541ada0ed071b904e567ce3c4c963a315ac272  base.dylib
+27157a4258b82cf439941264732d8811c520c820157e476ddde21f97f98cb6cc  live.dylib
+af9ba83deff38b999805740b88b952df6e0c21ec2853b756f5cd6f3888cafc8b  compare
+615438455b592f8ce8d7ed34f7d8305147b64db3beb662de0102b21977915d6e  bench/v06/retire/column-masks.c
+e7f7899d949c839a73bbb34cda43bb56648cae723025f333774f272c16191f5d  bench/v06/retire/interleave.c
+6e47506f225e57405eea7f0d29b99d89797fade9fc6dc1b273981afeb74ed4a8  crates/slime-llvm/src/columns.rs

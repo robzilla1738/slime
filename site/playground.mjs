@@ -42,7 +42,6 @@ let lastDiags = [];
 let lastRun = null;
 let lastTrace = null;
 let lastProve = null;
-let recordedBaselineCaps = [];
 let rewindStep = 0;
 let lastMir = null;
 let lastShaders = null;
@@ -424,6 +423,10 @@ codeInput.addEventListener("click", updateCursorPos);
 codeInput.addEventListener("keyup", updateCursorPos);
 codeInput.addEventListener("input", () => {
   syncEditorView();
+  if (activeTab === "rewind" && lastProve?.verdict) {
+    lastProve = { summary: "Source changed. Re-run Prove to check the edit." };
+    renderRewindPanel();
+  }
   clearTimeout(checkTimer);
   checkTimer = setTimeout(() => runCheck(), 160);
 });
@@ -439,9 +442,7 @@ codeInput.addEventListener("keydown", (ev) => {
     const s = codeInput.selectionStart;
     const e = codeInput.selectionEnd;
     codeInput.setRangeText("    ", s, e, "end");
-    syncEditorView();
-    clearTimeout(checkTimer);
-    checkTimer = setTimeout(() => runCheck(), 160);
+    codeInput.dispatchEvent(new Event("input"));
   }
 });
 
@@ -525,7 +526,6 @@ function loadExample(id, preserveTab = false) {
   if (engine) {
     lastTrace = null;
     lastProve = null;
-    recordedBaselineCaps = [];
     runCheck(found.entry);
     if (!preserveTab && found.defaultTab) selectTab(found.defaultTab);
     if (found.id === "slimerun_rewind" && !lastTrace) {
@@ -599,24 +599,18 @@ function refreshRewind(explicitEntry) {
   if (!engine) return;
   const entry = explicitEntry || entrySelect.value || "main";
   const target = currentExample?.rewindTarget || "";
-  if (!lastTrace) {
-    lastTrace = engine.recordTrace(codeInput.value, entry, 200_000, { target, edition: activeEdition });
-    recordedBaselineCaps = lastTrace.caps || [];
-    lastProve = engine.proveEdit(codeInput.value, entry, recordedBaselineCaps, 200_000, { target, edition: activeEdition });
-    rewindStep = Math.max(1, lastTrace.events?.length || 1);
-  } else {
-    lastProve = engine.proveEdit(codeInput.value, entry, recordedBaselineCaps, 200_000, { target, edition: activeEdition });
-    if (lastProve.events?.length) {
-      lastTrace = {
-        ...lastTrace,
-        events: lastProve.events,
-        step_count: lastProve.step_count,
-        crash_step: lastProve.crash_step,
-        last_write: lastProve.last_write,
-      };
-      rewindStep = Math.max(1, lastProve.events.length);
-    }
+  if (!lastTrace || lastTrace.entry !== entry) {
+    const source = codeInput.value;
+    const trace = engine.recordTrace(source, entry, 200_000, { target, edition: activeEdition });
+    lastTrace = { source, entry, caps: trace.caps || [] };
   }
+  lastProve = engine.proveEdit(codeInput.value, entry, lastTrace.caps, 200_000, {
+    target,
+    edition: activeEdition,
+    originalSource: lastTrace.source,
+    expectValue: entry === currentExample?.entry ? currentExample.rewindExpected : undefined,
+  });
+  rewindStep = Math.max(1, lastProve.events?.length || 1);
   renderRewindPanel();
 }
 
@@ -624,9 +618,9 @@ function renderRewindPanel() {
   const panel = panels.rewind;
   if (!panel) return;
   panel.replaceChildren();
-  const events = lastTrace?.events || [];
-  const verdict = lastProve?.verdict || (lastTrace?.ok ? "fixed" : "still_broken");
-  const verdictCls = verdict === "fixed" ? "status-ok" : verdict === "diverged" ? "status-warn" : "status-err";
+  const events = lastProve?.events || [];
+  const verdict = lastProve?.verdict || "inconclusive";
+  const verdictCls = verdict === "fixed_for_case" ? "status-ok" : verdict === "still_broken" ? "status-err" : "status-warn";
 
   const top = el("div", "card");
   const head = el("div", "card-head");
@@ -635,7 +629,7 @@ function renderRewindPanel() {
     el("span", `status-pill ${verdictCls}`, verdict.toUpperCase())
   );
   top.append(head);
-  top.append(el("p", "empty-state", lastProve?.summary || currentExample?.summary || "Record and scrub through VM write events."));
+  top.append(el("p", "empty-state", lastProve?.summary || lastProve?.error || currentExample?.summary || "Record and scrub through VM write events."));
 
   const actions = el("div", "rewind-actions");
   if (currentExample?.fixedSource) {
@@ -735,7 +729,8 @@ function renderRewindPanel() {
   timeline.append(tblWrap);
   panel.append(timeline);
 
-  const lw = lastTrace?.last_write || cur;
+  const lw = lastProve?.last_write;
+  if (!lw) return;
   const prov = el("div", "card");
   prov.append(el("h3", "card-title", "last-write Provenance"));
   const provDetail = el(
@@ -774,6 +769,7 @@ function runAll() {
   const chk = runCheck();
   if (chk?.ok) {
     runProgram(entrySelect.value);
+    if (activeTab === "rewind") refreshRewind();
     if (activeTab === "mir") refreshMir();
     if (activeTab === "shaders") refreshShaders();
     if (activeTab === "tests") refreshTests();
@@ -791,6 +787,7 @@ function runFormat() {
     codeInput.value = res.formatted;
     syncEditorView();
     runCheck();
+    if (activeTab === "rewind") refreshRewind();
     showToast("Formatted");
   } else {
     lastDiags = res.diagnostics || [];
@@ -1438,7 +1435,7 @@ const DEMO_DEFS = [
   { id: "physics", label: "Physics Lab", path: "demos/physics.wasm", desc: "36-body SoA gravity widget. Drag any particle to bend its orbit." },
   { id: "asteroids", label: "Asteroids", path: "demos/asteroids.wasm", desc: "Dual-target arcade game. Use Arrow keys + Space, or the buttons below." },
   { id: "synth", label: "Synth Clipper", path: "demos/synth.wasm", desc: "Interactive soft-clip transfer curve computed directly by synth.wasm." },
-  { id: "order_policy", label: "Order Policy", path: "demos/order_policy.wasm", desc: "766 B raw / 459 B gzip order-import policy compiled to standalone WASM." },
+  { id: "order_policy", label: "Order Policy", path: "demos/order_policy.wasm", desc: "Compare incoming orders with saved amounts in a standalone WASM module." },
   { id: "lens", label: "Lens", path: "demos/lens/index.html", isFrame: true, desc: "Offline JSONL log inspector running Slime WASM in a Web Worker." },
   { id: "apex_vela", label: "Apex Vela", path: "demos/apex_vela.html", isFrame: true, desc: "3D single-seater WebGPU racing game compiled from Slime (< 0.5 MB WASM)." },
   { id: "studio", label: "Studio Cartridge", path: "demos/studio.html", isFrame: true, desc: "Multi-target v0.4 flagship cartridge: 8-voice @no_alloc synth, SDF scene, undo/scrub tape, and WebGPU shader in one locked offline HTML bundle." },
@@ -1538,8 +1535,8 @@ async function init() {
       codeInput.value = initialCode;
       syncExclToggle();
       syncEditorView();
-      runCheck();
-      runProgram();
+      selectTab("output");
+      runAll();
     } else {
       selectTab(EXAMPLES[0].defaultTab || "rewind");
       loadExample(EXAMPLES[0].id, true);

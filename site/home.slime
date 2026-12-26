@@ -1,0 +1,369 @@
+//! Run with `slime run site`. The page and motion are generated at build time.
+
+mod examples
+
+mod light
+
+use examples.samples
+
+use light.{tunnel, halo, particles}
+
+fn icon(d: str) {
+    print("<svg aria-hidden='true' class='icon' viewBox='0 0 20 20'><path d='{d}'/></svg>")
+}
+
+fn external() {
+    icon("M4 16 16 4M4 4h12v12")
+}
+
+fn logo() {
+    print(r#"<span class="wordmark"><img src="art/slime.jpg" width="1280" height="1280" alt="Slime" fetchpriority="high"></span>"#)
+}
+
+fn header() {
+    print(r##"<header><a class="mark" href="#top" aria-label="Slime home">"##)
+    halo()
+    print(r##"</a><nav aria-label="Main"><a href="#language">Language</a><a href="#showcase">Showcase</a>
+    <a href="https://github.com/robzilla1738/slime/tree/main/docs/spec">Docs"##)
+    external()
+    print(r#"</a><a href="https://github.com/robzilla1738/slime">GitHub"#)
+    external()
+    println("</a></nav></header>")
+}
+
+fn hero() {
+    print(r#"<section class="hero" id="top">
+    <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+      <filter id="ink" color-interpolation-filters="sRGB">
+        <feColorMatrix values="0 0 0 0 .05  0 0 0 0 .05  0 0 0 0 .05  1.16 0 0 0 -.08"/>
+      </filter></defs></svg>"#)
+    tunnel()
+    header()
+    print(r#"<div class="identity"><h1>"#)
+    logo()
+    print(r#"</h1><p>A systems language for small, fast software.</p>
+    <div class="actions"><a class="button filled" href="playground.html">Playground"#)
+    external()
+    print(r##"</a><a class="button" href="#install">Install"##)
+    icon("M10 2v15M3 10l7 7 7-7")
+    print(r##"</a></div></div>
+    <div class="rail"><a class="explore" href="#language">"##)
+    icon("M10 1v18M3 12l7 7 7-7")
+    print(r#"Explore</a><label class="motion"><input type="checkbox" aria-label="Pause motion"><span>Pause</span><span>Play</span>"#)
+    icon("M7 3v14M13 3v14")
+    icon("M5 3v14l11-7Z")
+    println("</label></div></section>")
+}
+
+fn language() {
+    println(r#"<section id="language" aria-label="Language examples"><div class="layout">"#)
+    print(r#"<div class="study reveal">"#)
+    particles()
+    println("</div>")
+    samples()
+    println("</div></section>")
+}
+
+fn demo(file: str, image: str, name: str, kind: str) {
+    print("<a class='project reveal' href='demos/{file}.html'><div class='preview'><img src='art/{image}.webp' loading='lazy' alt=''></div>")
+    print("<div class='caption'><h3>{name}</h3><span>{kind}</span>")
+    external()
+    println("</div></a>")
+}
+
+fn showcase() {
+    println(r#"<section id="showcase" aria-labelledby="built"><div class="gallery">
+    <h2 class="reveal" id="built">Built with Slime</h2><div class="projects">"#)
+    demo("apex_vela", "apex", "Apex Vela", "3D racing")
+    demo("undertow", "undertow", "Undertow", "Fluid simulation")
+    demo("studio", "studio", "Studio", "Audio synthesis")
+    println("</div></div></section>")
+}
+
+fn install() {
+    print(r#"<section id="install" aria-labelledby="build"><div class="layout"><div class="signature reveal">"#)
+    logo()
+    print(r#"</div><div class="setup reveal"><h2 id="build">Install Slime</h2>
+    <p>Build the v0.0.6 development release from source with Rust and LLVM.</p>
+    <pre tabindex="0" aria-label="Build commands"><code>git clone https://github.com/robzilla1738/slime
+cd slime
+cargo install --locked --path crates/slime-cli</code></pre>
+    <a class="line" href="https://github.com/robzilla1738/slime#install">Installation guide"#)
+    external()
+    println("</a></div></div></section>")
+}
+
+fn footer() {
+    print(r#"<footer><div><a class="line" href="home.slime.txt">Page source"#)
+    external()
+    print(r#"</a><a class="line" href="light.slime.txt">Motion source"#)
+    external()
+    print(r##"</a></div><a class="line" href="#top">Back to top"##)
+    icon("M10 19V1M3 8l7-7 7 7")
+    println("</a></footer>")
+}
+
+fn sections() {
+    println(r##"
+    h2{font:400 clamp(46px,5.05vw,86px)/1.02 var(--serif);letter-spacing:-.055em}
+    .line{position:relative;width:fit-content;min-height:44px;gap:.58em}
+    .line .icon{width:.9em;height:.9em}
+    .layout,.gallery{width:calc(100% - 2 * var(--gutter));max-width:1620px;margin:auto}
+    .layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);align-items:center;gap:6vw}
+    #language{overflow:clip;background:#efefed}
+    #language .layout{padding:clamp(76px,10svh,166px) 2vw;min-height:100svh}
+    .choices{display:flex;gap:clamp(20px,3vw,48px);margin-bottom:clamp(22px,3vw,52px)}
+    .choice,.choice span{display:flex;align-items:center;height:44px;position:relative;cursor:pointer}
+    .choice span{gap:.5em;color:#555;font-weight:500;pointer-events:none;transition:color .25s}
+    .choice span:before{content:"";width:.6em;height:.6em;border-radius:50%;border:1px solid #666;box-sizing:border-box;transition:background .3s}
+    .choice:hover span,.choice :checked+span{color:#050505}
+    .choice :checked+span:before{background:currentColor;border-color:currentColor}
+    .examples{display:grid}
+    article{grid-area:1 / 1;min-width:0;visibility:hidden;opacity:0;transform:translateY(12px);transition:opacity .25s,visibility .25s}
+    .samples:has([value=replay]:checked) #replay,.samples:has([value=memory]:checked) #memory,
+    .samples:has([value=shaders]:checked) #shaders{
+      visibility:visible;opacity:1;transform:none;transition:transform .6s cubic-bezier(.2,.72,.2,1) .15s,opacity .4s .15s}
+    article p,.setup p{font:400 clamp(17px,1.33vw,22px)/1.45 'Helvetica Neue',Helvetica,Arial,sans-serif;
+      letter-spacing:-.02em;max-width:24em;margin-top:20px;text-wrap:pretty}
+    pre{font:400 clamp(14px,1.1vw,18px)/1.54 var(--mono);letter-spacing:-.02em;white-space:pre-wrap;overflow-wrap:anywhere;
+      margin:clamp(24px,2.5vw,48px) 0 22px}
+    code{font:inherit}
+    code b,code em,code strong{color:#324997;font:inherit}
+    code em,code strong{color:#006445}
+    .gallery{padding:clamp(84px,10vw,182px) 0}
+    .projects{margin-top:clamp(44px,5.6vw,96px);display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:2vw}
+    .project{display:block}
+    .preview{width:100%;aspect-ratio:1280/774;overflow:hidden;background:#101417}
+    .preview img{width:100%;height:100%;display:block;object-fit:cover;transition:transform .85s cubic-bezier(.18,.74,.25,1)}
+    .project:is(:hover,:focus-visible) img{transform:scale(1.06)}
+    .caption{display:grid;grid-template-columns:1fr auto;align-items:center;margin-top:18px;gap:2px}
+    .caption h3{font:500 clamp(23px,2.05vw,36px)/1.2 'Helvetica Neue',Helvetica,Arial,sans-serif;letter-spacing:-.045em}
+    .caption span{color:#565550;font-weight:400;grid-row:2}
+    .caption .icon{font-size:22px}
+    .project:is(:hover,:focus-visible) .icon{transform:translate(2px,-3px)}
+    #install,footer{background:black;color:#f5f2ea}
+    #install .layout{min-height:calc(100svh - 44px - 2 * var(--pad));padding-block:clamp(88px,10vw,175px)}
+    .signature{width:92%}
+    .setup pre{color:#e1e1dc;user-select:all;-webkit-user-select:all;cursor:text}
+    #install ::selection{background:#fff;color:black}
+    footer{font-size:15px}
+    footer div{display:flex;gap:clamp(24px,3.2vw,60px)}
+    footer a[href="#top"]:hover .icon{transform:translateY(-3px)}
+    "##)
+}
+
+fn study() {
+    println(r##"
+    .study{width:100%;aspect-ratio:1;display:grid;place-items:center}
+    .particles{width:84%;aspect-ratio:1;position:relative;isolation:isolate}
+    .dye,.dots{position:absolute;inset:0}
+    .dye{filter:url(#density)}
+    .particles i{position:absolute;top:0;left:0;display:block;width:10%;aspect-ratio:1;
+      transform:var(--loop);transition:transform .85s cubic-bezier(.65,0,.18,1)}
+    #language:has([value=memory]:checked) i{transform:var(--grid)}
+    #language:has([value=shaders]:checked) i{transform:var(--wave)}
+    .particles i:before{position:absolute;content:"";border-radius:50%;inset:0}
+    .dots i:before{background:#000}
+    .dye i:before{inset:-166%;background:radial-gradient(closest-side,black 5%,#0009 41%,#0004 65%,transparent 87%);opacity:0}
+    .dye i:first-child:before,.dye i:nth-child(2):before{opacity:1}
+    @keyframes seep{
+      0%{opacity:0;transform:scale(.24)}
+      11%{opacity:1;transform:scale(.81,1)}
+      17%{opacity:1;transform:scale(1,.86)}
+      28%{opacity:.68;transform:translate(var(--drift)) scale(.78)}
+      40%{opacity:0;transform:translate(var(--fade)) scale(.56)}
+      100%{opacity:0;transform:scale(.24)}
+    }
+    @keyframes diffuse{
+      0%,5%,30%,100%{filter:blur(0)}
+      16%{filter:blur(4px)}
+    }
+    @media(prefers-reduced-motion:no-preference){
+      .dye i:before{animation:seep 5.04s var(--phase) linear infinite}
+      .dots i:before{animation:diffuse 5.04s var(--phase) ease-in-out infinite}
+      body:has(.motion :checked) .particles i:before{animation-play-state:paused}
+    }
+    "##)
+}
+
+fn typography() {
+    println(r##"
+    :root {--ink:#111111;--pad:clamp(24px,4.5svh,60px);--paper:#f5f4ef;--gutter:clamp(24px,3.7vw,80px);
+      --serif:Georgia,'Times New Roman',serif;--mono:'SFMono-Regular',Consolas,'Liberation Mono',monospace}
+    *{box-sizing:border-box}
+    body,h1,h2,h3,p,figure,pre{margin:0}
+    body{color:var(--ink);background:var(--paper);font:500 16px/1.4 'Helvetica Neue',Helvetica,Arial,sans-serif;
+      letter-spacing:-.018em;-webkit-font-smoothing:antialiased}
+    a{display:inline-flex;align-items:center;gap:.37em;text-decoration:none;color:inherit}
+    :focus-visible,label:has(:focus-visible){outline:2px solid currentColor;outline-offset:6px}
+    ::selection{color:white;background:#222}
+    .icon{display:block;fill:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;
+      stroke-width:1.65;width:1em;height:1em;flex-shrink:0;transition:transform .4s cubic-bezier(.2,.7,.15,1)}
+    .wordmark{display:block;overflow:hidden;position:relative;aspect-ratio:860/280;width:100%}
+    .wordmark img{position:absolute;width:148.8372%;height:auto;top:50%;left:50%;transform:translate(-50%,-50%);display:block}
+    .hero{position:relative;min-height:max(100svh,590px);display:flex;flex-direction:column;
+      justify-content:space-between;isolation:isolate;overflow:clip;background:#efefed}
+    header,.rail,footer{padding:var(--pad) var(--gutter);display:flex;justify-content:space-between;align-items:center}
+    .mark{width:46px;height:46px;justify-content:center}
+    nav{display:flex;gap:clamp(24px,3.1vw,58px)}
+    nav a{font-size:16px;height:44px;position:relative}
+    nav a:after,.line:after{content:"";position:absolute;left:0;right:0;bottom:7px;height:1px;background:currentColor;
+      transform:scaleX(0);transform-origin:0 0;transition:transform .42s cubic-bezier(.22,1,.36,1)}
+    nav a:hover:after,.line:hover:after{transform:scaleX(1)}
+    nav .icon{width:.85em;height:.85em}
+    .identity{display:flex;flex-direction:column;align-items:center;text-align:center;padding:36px 0 28px}
+    h1{width:min(40%,67svh,780px)}
+    h1 img{filter:url(#ink)}
+    .identity p{margin:clamp(24px,4svh,50px) 24px 0;font:400 clamp(23px,2.04vw,38px)/1.22 var(--serif);
+      letter-spacing:-.032em;text-wrap:balance}
+    .actions{display:flex;align-items:center;gap:12px;margin-top:clamp(28px,4.6svh,58px)}
+    .button{height:52px;padding:0 24px;border:1px solid #13131380;border-radius:60px;justify-content:center;
+      gap:18px;font-size:16px;transition:background-color .3s,color .3s,border-color .3s}
+    .filled,.button:hover{background:var(--ink);color:white;border-color:var(--ink)}
+    .filled:hover{background:#30302f}
+    .button:hover .icon{transform:translateY(3px)}
+    .filled:hover .icon,nav a:hover .icon,.line:hover .icon{transform:translate(2px,-2px)}
+    .rail{font-size:14px;letter-spacing:-.01em}
+    .explore,.motion{height:44px;gap:10px}
+    .explore .icon{width:17px;height:17px}
+    .motion{cursor:pointer;display:flex;position:relative;align-items:center;justify-content:flex-end;min-width:72px}
+    .motion input,.choice input{position:absolute;margin:0;inset:0;width:100%;height:100%;opacity:0;cursor:pointer}
+    .motion .icon{width:17px;height:17px;stroke-width:2.5}
+    .motion input:not(:checked)~span:nth-child(3),.motion input:not(:checked)~svg:last-child,
+    .motion :checked+span,.motion :checked~svg:first-of-type{display:none}
+    "##)
+}
+
+fn atmosphere() {
+    println(r##"
+    .light,.camera,.light:after,.hero:before{position:absolute;inset:0;pointer-events:none}
+    .light{z-index:-2;background:
+      radial-gradient(ellipse at 7% 12%,#a1f2e5,transparent 49%),
+      radial-gradient(ellipse at 20% 88%,#f6b6ec,transparent 51%),
+      radial-gradient(ellipse at 88% 12%,#ffe0ac,transparent 47%),
+      radial-gradient(ellipse at 94% 85%,#a9d3ff,transparent 49%),#fcf4e2}
+    .camera svg{width:100%;height:100%;overflow:visible;display:block;filter:blur(2px)}
+    .light:after{content:"";background:
+      radial-gradient(ellipse 43% 42% at center,#fcf7ed 16%,#fff7eebd 49%,#fff8f100 95%),
+      linear-gradient(#f7f4e866,#fcf6ec0a 27%,#fcf6ec0a 76%,#fdf7ee66)}
+    .hero:before{z-index:-1;content:"";opacity:.095;mix-blend-mode:overlay;
+      background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='165' height='165'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.83' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='5 0 0 0 -2  0 5 0 0 -2  0 0 5 0 -2  0 0 0 0 1'/%3E%3C/filter%3E%3Cpath fill='white' filter='url(%23n)' d='M0 0h165v165H0z'/%3E%3C/svg%3E")}
+    .beam{opacity:.72;transform-origin:center;transform-box:view-box}
+    .halo{position:relative;width:100%;aspect-ratio:1;display:block;isolation:isolate;flex-shrink:0}
+    .halo svg{display:block;position:relative;width:100%;height:100%;fill:#0b0b0a}
+    .halo i{position:absolute;inset:-27%;background:
+      radial-gradient(ellipse 29% 25% at 33% 26%,#038337 3%,#00df80 39%,#30cfdaaa 70%,transparent 94%)}
+    .halo i+i{rotate:170deg}
+    @keyframes orbit{to{transform:rotate(1turn)}}
+    @keyframes travel{0%{transform:scale(.77);opacity:.57}100%{transform:scale(1.39);opacity:.87}}
+    @keyframes push{to{transform:scale(1.85)}}
+    @keyframes dissolve{to{opacity:0}}
+    @keyframes recede{to{transform:translateY(-8%) scale(.9);opacity:0}}
+    @keyframes appear{from{opacity:0;transform:translateY(44px)}to{opacity:1;transform:none}}
+    @media (prefers-reduced-motion:no-preference){
+      html:not(:has(.motion :checked)){scroll-behavior:smooth}
+      .beam{animation-name:travel;animation-iteration-count:infinite;animation-direction:alternate;animation-timing-function:cubic-bezier(.45,0,.55,1)}
+      .halo i{animation:orbit 5.5s linear infinite}
+      .halo i+i{animation-duration:8.2s;animation-delay:-2s}
+      @supports(animation-timeline:view()){
+        .hero{view-timeline:--hero}
+        .light{animation:dissolve linear both;animation-timeline:--hero;animation-range:exit 15% exit 70%}
+        .camera{animation:push linear both;animation-timeline:--hero;animation-range:exit 0% exit 92%}
+        .identity{animation:recede linear both;animation-timeline:--hero;animation-range:exit 15% exit 72%}
+        .reveal{animation:appear linear both;animation-timeline:view();animation-range:entry 0% entry 36%}
+      }
+      body:has(.motion :checked) *{transition:none!important}
+      body:has(.motion :checked) :is(.beam,.halo i){animation-play-state:paused}
+      body:has(.motion :checked) :is(.reveal,.light,.camera,.identity){animation:none}
+    }
+    @media(prefers-reduced-motion:reduce){
+      .motion{display:none}
+      *{transition:none!important}
+    }
+    "##)
+}
+
+fn narrow() {
+    println(r##"
+    @media(max-width:960px){
+      .layout{gap:3vw}
+      #language .layout{padding-inline:0;grid-template-columns:40% minmax(0,1fr)}
+      .choices{gap:22px}
+      .setup pre{font-size:13px}
+      .caption span{font-size:14px}
+      h1{width:52%}
+      .identity p{font-size:25px}
+      .light:after{background:radial-gradient(ellipse 49% 43% at center,#fff9f0 15%,#fff7eec9 55%,transparent 92%),linear-gradient(#fffbf385,transparent 24%,transparent 74%,#fff9f385)}
+    }
+    @media(max-width:700px){
+      :root{--gutter:21px}
+      #language .layout,#install .layout{display:flex;flex-direction:column;gap:30px;padding-block:60px;min-height:0}
+      .study{width:min(78vw,290px)}
+      .samples,.setup,.signature{width:min(100%,480px)}
+      .choices{gap:0;justify-content:space-between;margin-bottom:24px}
+      article p{margin-top:15px}
+      pre{font-size:clamp(12px,3.6vw,15px)}
+      .projects{grid-template-columns:1fr;gap:42px;margin-top:34px}
+      .caption{margin-top:14px}
+      .gallery{max-width:480px;padding-block:70px}
+      #install .layout{gap:67px;padding-block:91px 58px;justify-content:center;min-height:calc(100svh - 88px - 2 * var(--pad))}
+      .setup pre{font-size:clamp(12px,3.16vw,14px)}
+      .signature{width:95%}
+      footer{font-size:14px;align-items:flex-start}
+      footer div{flex-direction:column;gap:0}
+      footer .line{gap:6px}
+      header,.rail{padding-block:21px}
+      .mark{width:35px}
+      nav{gap:19px}
+      nav a{font-size:14px}
+      h1{width:min(73%,65svh)}
+      .identity p{max-width:14em;font-size:24px;line-height:1.15;margin-top:22px}
+      .actions{margin-top:29px;gap:10px}
+      .button{height:48px;gap:14px;font-size:15px;padding-inline:21px}
+      .rail{font-size:13px}
+      .camera{inset:0 -20%}
+      .light:after{background:radial-gradient(ellipse 68% 32% at center,#fff9f0 16%,#fff7eeb8 60%,transparent 98%),linear-gradient(#fffbf385,transparent 24%,transparent 74%,#fffbf385)}
+    }
+    @media(max-height:525px) and (min-width:540px) {
+      header,.rail{padding-block:10px}
+      .hero{min-height:max(100svh,400px)}
+      .identity{padding:20px 0}
+      h1{width:min(42%,62svh)}
+      .identity p{font-size:21px;margin-top:18px;max-width:none}
+      .actions{margin-top:20px}
+    }
+    @media(max-width:385px){
+      :root{--gutter:16px}
+      nav{gap:clamp(12px,4.4vw,17px)}
+      nav a{font-size:13px}
+      nav a .icon{display:none}
+      .mark{width:30px}
+      .button{padding-inline:17px}
+      .hero{min-height:max(100svh,540px)}
+      h2{font-size:39px}
+      .choices{font-size:15px}
+    }
+    "##)
+}
+
+pub fn main() {
+    println(r##"<!doctype html><html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Slime — A systems programming language</title>
+<meta name="description" content="Slime is a systems language for small, fast software. Try Slime in your browser, rewind a crash, and write a GPU shader.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='12' stroke='black' fill='none' stroke-width='5' stroke-dasharray='0 6.28' stroke-linecap='round'/%3E%3C/svg%3E">
+<style>"##)
+    typography()
+    sections()
+    study()
+    atmosphere()
+    narrow()
+    println("</style></head><body><main>")
+    hero()
+    language()
+    showcase()
+    install()
+    println("</main>")
+    footer()
+    println("</body></html>")
+}

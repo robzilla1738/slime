@@ -79,9 +79,15 @@ function defaultOperandKind(code) {
 function formatTrapFloat(v) {
   if (Number.isNaN(v)) return "NaN";
   if (!Number.isFinite(v)) return v < 0 ? "-inf" : "inf";
-  if (v === 0) return "0";
-  if (Math.abs(v) < 1e15 && Math.trunc(v) === v) return String(Math.trunc(v));
-  return v.toFixed(6).replace(/0+$/, "").replace(/\.$/, "");
+  // BigInt preserves all integer digits even where toFixed uses an exponent.
+  if (Number.isInteger(v)) return BigInt(v).toString();
+  let text = v.toFixed(6);
+  // A binary float halfway between millionths is an odd multiple of 1/128.
+  // toFixed rounds ties away from zero. Match native ties-to-even instead.
+  if (Math.abs((v * 128) % 2) === 1 && Number(text.at(-1)) % 2 === 1) {
+    text = text.slice(0, -1) + (Number(text.at(-1)) - 1);
+  }
+  return text.replace(/0+$/, "").replace(/\.$/, "");
 }
 
 function f32FromU64(bits) {
@@ -178,6 +184,16 @@ export function formatTrapDetail(kind, val0, val1, code, siteDetail = "") {
     case "refine_f32": return `refinement failed for value ${formatTrapFloat(f32FromU64(v0))}`;
     case "refine_f64": return `refinement failed for value ${formatTrapFloat(f64FromU64(v0))}`;
     case "oom": return `out of memory requesting ${v0} bytes`;
+    case "task_failure": {
+      // Long names follow TrapCode::as_str in slime-mir.
+      const child = [null, "IntegerOverflow", "DivideByZero", "OutOfBounds",
+        "StaleHandle", "Panic", "AssertFailed", "OutOfMemory", "Unreachable",
+        "AliasedPairMut", "Alignment", "WrongTable", "GenerationExhausted",
+        "InvalidEnumTag", "MissingCapability", "InvalidRefinement",
+        "AllocationInNoAlloc", "WorldConstraint"][Number(v0)];
+      return child ? `panic after child task trapped with ${child} (${v0})`
+                   : `panic after child task returned status ${v0}`;
+    }
     case "call_depth": return `call depth ${v0} exceeded limit ${v1}`;
     default: return defaultTrapMessage(code);
   }

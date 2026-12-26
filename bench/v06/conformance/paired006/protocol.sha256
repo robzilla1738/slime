@@ -1,0 +1,7 @@
+4e9b5cbb90a0f48b38e6cea74b8c44690f67eb355d26ec449646189c4437e921  crates/slime-cli/src/args.rs
+befd255f9582b9fabcc2f648cb852b3f8c8e7885e8ae6a8298bdb379649077c3  crates/slime-cli/src/main.rs
+882a1162cff787035d4c7f8eae27a81fcaff750662c7a0e8533693f4a927b315  crates/slime-cli/src/commands.rs
+5058cc8a511fdb9b88cc5aa8818f9aac6d30a4c89989d523a10206a020ce1e4e  crates/slime-cli/src/test_watch.rs
+717fbce75bb93a401d9a949ae50da62d59f8f3de93e6a07e9b3c22cf3a3fcafd  crates/slime-cli/tests/watch_stdin.rs
+38a63beb83179ba045434ecba4443c0dcc1c2826d35ba5c16bc9992f217aa22d  bench/v06/watch-repairs.mjs
+29823c54cc078f8094fa6f78e9a020f9e24cada20c74a7a347f2aa82e991ad68  bench/v06/f100/verify-repairs.mjs

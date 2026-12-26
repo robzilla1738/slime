@@ -149,17 +149,9 @@ button, input, select, textarea {
 }
 
 .brand svg {
-  width: 22px;
+  width: 20px;
   height: 20px;
   flex-shrink: 0;
-}
-
-.brand-mark {
-  fill: var(--accent);
-}
-
-.brand-eye {
-  stroke: var(--accent-ink);
 }
 
 .topbar-spacer {

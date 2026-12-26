@@ -1,0 +1,732 @@
+Cargo log SHA-256 6d9ed44d56b04414f5368ddcea9d3955f128affc71397e6054c142381a38983d
+passed 492
+ignored 10
+filtered 0
+
+slime-check / unittests src/lib.rs
+  checker::same_bindings_tests::empty_rechecked_ranges_still_clears_stale_entries_at_zero_hir_delta ok
+  checker::same_bindings_tests::same_bindings_owned_emits_diagnostics_in_def_id_order ok
+
+slime-check / tests/columns.rs
+  accepts_owned_columns_and_enforces_move_after_conversion ok
+  allows_disjoint_mut_and_overlapping_shared_projections ok
+  checks_allowed_no_alloc_columns_ops ok
+  rejects_escaping_columns_view ok
+  rejects_invalid_duplicate_empty_and_unprojected_fields ok
+  rejects_overlapping_mutable_projections_with_e0404 ok
+
+slime-check / tests/examples_check.rs
+  def_hash_is_stable_across_formatting_and_changes_on_edit ok
+  type_checks_all_golden_examples_with_zero_errors ok
+
+slime-check / tests/exhaustiveness.rs
+  nested_products_preserve_row_correlations ok
+
+slime-check / tests/gpu_resources.rs
+  checks_binding_scope_and_identity ok
+  explicit_gradients_match_the_coordinate_dimensions_and_stage ok
+  fragment_effects_reach_every_caller ok
+  no_cpu_or_storage_representation ok
+  rebinding_changes_definition_identity_and_reaching_stage_rechecks_helpers ok
+  rejects_stage_overcommit_and_conflicting_access ok
+  resource_parameters_survive_helper_calls_and_shared_bindings ok
+  shader_operations_do_not_rewrite_user_functions ok
+  validates_sampling_signatures ok
+
+slime-check / tests/invalid_source_corpus.rs
+  invalid_source_corpus ok
+  shift_operands_match_mir ok
+
+slime-check / tests/linear.rs
+  linear_negative_corpus_400_mutations ok
+  positive_linear_workflows ok
+  verifier_regression_cases ok
+
+slime-check / tests/negative_tests.rs
+  abs_rejects_non_numbers_and_extra_integer_method_arguments ok
+  exclusivity_compares_index_values_across_radices ok
+  generic_enum_payloads_are_checked_before_lowering ok
+  generic_layout_accepts_finite_wrappers_and_stable_recursive_specializations ok
+  generic_layout_follows_arguments_and_detects_growth_through_indirection ok
+  generic_ord_requires_a_total_order_at_the_call_site ok
+  integer_methods_require_the_declared_count_and_type ok
+  nested_patterns_must_match_constructor_identity_and_payload ok
+  pow_rejects_missing_extra_and_incompatible_operands ok
+  range_bounds_match_the_element_type ok
+  rejects_closure_capturing_alias_of_exclusive_range ok
+  rejects_duplicate_named_and_positional_call_slots ok
+  rejects_exclusivity_overlap_missing_call_site_mut_and_use_after_move ok
+  rejects_indexing_non_copy_vec_with_e0401_without_mir_leak ok
+  rejects_invalid_attributes_swizzles_and_duplicate_assign ok
+  rejects_invalid_default_parameter_references ok
+  rejects_invalid_try_propagation_outside_result_or_option ok
+  rejects_labeled_arguments_on_callback_calls ok
+  rejects_missing_capabilities_and_io_in_step ok
+  rejects_mut_iter_remove_with_teaching_diagnostic ok
+  rejects_non_copy_and_non_world_fields_with_full_path ok
+  rejects_non_exhaustive_match_and_ignores_guarded_arms ok
+  rejects_out_of_range_integer_literals_after_inference ok
+  rejects_refinement_violations_and_non_bool_predicates ok
+  rejects_refutable_payloads_and_recursive_value_types ok
+  rejects_type_mismatch_and_invalid_numeric_mixing ok
+  scalar_math_checks_arity_and_operand_types ok
+  whole_value_bindings_require_one_owner_and_a_match ok
+
+slime-check / tests/t01_frontend.rs
+  capability_typos_providers_arity_and_user_caps ok
+  edition_v04_warns_w0101_only_for_in_scope_bindings_and_not_in_v05 ok
+  integer_and_unsigned_vector_lanes_and_swizzles_keep_scalar_type ok
+  rejects_500_generated_invalid_capability_calls_with_e0310_and_suggestions ok
+  rejects_unimplemented_capability_providers_in_main_and_tests ok
+
+slime-check / tests/t05_views.rs
+  rejects_65_plus_dangling_ambiguous_escalation_and_aliasing_cases ok
+  return_loan_bitmasks_and_positive_view_workflows ok
+  unknown_enum_variant_access_emits_e0305_with_suggestion ok
+
+slime-cli / unittests src/main.rs
+  cap_providers::tests::memory_and_os_providers_match_on_fs_clock_and_net ok
+  cap_providers::tests::test_sandbox_allows_only_console_and_rejects_os_caps ok
+  cap_providers::tests::vm_executes_capability_calls_under_real_os_memory_and_sandbox ok
+  ci::tests::compiler_repository_policy_follows_consumers_and_producers ok
+  ci::tests::shadow_projection_requires_explicit_endpoints_and_local_paths ok
+  codegen_explain::tests::elf_sections_stay_isolated_and_section_relocs_resolve_trap_helpers ok
+  codegen_explain::tests::trap_label_and_x86_zeroing_idioms_are_accurate ok
+  dev_host::tests::hot_reload_preserves_24mib_state_under_100ms_and_rolls_back_breaking_edits ok
+  explain::tests::catalog_covers_all_compiler_error_codes_and_examples_compile ok
+  fix::tests::fix_corpus_300_programs_meets_suggestion_and_repair_thresholds ok
+  fix::tests::fix_never_modifies_compiling_programs_and_edition_05_is_idempotent ok
+  guide::tests::skill_md_stays_strictly_under_6000_tokens_and_sections_lookup ok
+  source_watch::resident_lock_digest_requires_exact_sources_and_membership ok
+  test_plan::reject_mismatched_verdict_headers ok
+  v05_cli::tests::save_crash_slimerun_persists_cap_trace_for_ok_and_trap_runs ok
+
+slime-cli / tests/agent_kit_e2e.rs
+  agent_kit_context_guide_fmt_pkg_fix_and_mcp ok
+
+slime-cli / tests/asset_size.rs
+  whole_asset_measurement_matches_file_stdin_and_binary_size_encoder ok
+
+slime-cli / tests/audio_cartridges_e2e.rs
+  dsp_cartridge_builds_and_verifies_web_worklet_and_clap ok
+  rejects_non_no_alloc_audio_entrypoints ok
+
+slime-cli / tests/behavior_diff.rs
+  empty_or_ambiguous_cases_fail_before_comparison ok
+  expectations_are_exact_and_cannot_hide_later_changes ok
+  first_difference_survives_reconvergence_and_large_integers ok
+  identical_source_and_changed_embedded_bytes_have_distinct_identities ok
+  keeping_a_baseline_requires_an_observed_unapproved_failure ok
+  mcp_shares_cli_observations_without_leaking_extra_stdout ok
+  reduction_retains_approved_transitions_and_the_first_unapproved_observation ok
+  stdout_is_an_explicit_exact_byte_projection ok
+  unsupported_and_missing_observations_are_never_equivalent ok
+
+slime-cli / tests/cartridges_e2e.rs
+  rust_and_swift_cartridges_own_handles_tagged_enums_and_result_error_boxes ok
+  unified_cartridge_demo_builds_and_runs_all_host_targets ok
+
+slime-cli / tests/ci_plan.rs
+  cargo_metadata_expands_transitive_consumers ok
+  exact_candidate_and_untracked_inputs_are_both_considered ok
+  private_price_fault_runs_the_downstream_host ok
+  shadow_projection_compares_named_commits_and_excludes_worktree ok
+  tracks_old_and_new_paths_even_when_content_is_identical ok
+  unknown_inputs_and_incomplete_graphs_require_full_ci ok
+
+slime-cli / tests/cli_e2e.rs
+  binary_budgets_apply_to_build_size_diff_and_ledger ok
+  build_help_and_test_failures_are_actionable ok
+  c_header_name_error_is_located_before_artifacts ok
+  c_slice_headers_and_narrow_storage_match_the_linked_library ok
+  cli_build_native_web_bundle_libs_and_size ok
+  cli_inspect_draw_query_dev_and_lsp ok
+  cli_new_check_fmt_run_and_test ok
+  cli_real_examples_apps_test_and_native_float_regressions ok
+  cli_replay_branch_compare_keep_and_asteroids_3_of_3 ok
+  cost_queries_agree_with_the_open_editor_buffer ok
+  release_profiles_preserve_entrypoints_and_checks ok
+  run_json_separates_stdout_and_result_across_all_backends ok
+  target_cpu_simd128_defaults_and_wasm_path_determinism ok
+  vec_retain_mut_owned_fields_matches_across_all_5_backends ok
+  vendor_installs_only_declared_source_and_rejects_changed_releases ok
+  wasm_debug_preserves_source_map_and_release_strips_deterministically ok
+
+slime-cli / tests/cost_parity.rs
+  allocation_chain_and_live_document_revision_agree ok
+  cli_editor_and_compiled_record_agree ok
+  size_why_excludes_unused_dependency_and_names_used_first_path ok
+
+slime-cli / tests/explain_codegen_e2e.rs
+  explain_codegen_errors_and_dispatch_do_not_collide ok
+  explain_codegen_gpu_reports_bindings_workgroup_and_pruned_columns ok
+  explain_codegen_native_matches_real_ir_traps_allocs_and_objdump ok
+  explain_codegen_web_matches_size_why_and_wasm_objdump_1_to_1 ok
+  slime_test_and_run_jit_verify_on_real_packages_and_faults ok
+
+slime-cli / tests/fix_cli.rs
+  package_entry_tools_preserve_literal_and_interpolated_braces ok
+  slime_fix_plan_apply_edition_and_json_work_end_to_end ok
+
+slime-cli / tests/forall_prop_e2e.rs
+  exit_gate_shrink_and_keep_replay_for_stream_parser_priority_queue_and_order_policy ok
+  forall_rejects_unsupported_param_type_with_e0332 ok
+  forall_supports_all_value_types_and_coverage_edges ok
+  keep_replay_handles_i32_min_and_i64_min_cleanly ok
+  release_wasm_bytes_identical_with_forall_and_verify_tests ok
+
+slime-cli / tests/gpu_lang_oracle_e2e.rs
+  divergent_workgroup_barrier_rejected_at_compile_time ok
+  gpu_storage_exclusivity_rejects_alias_allows_disjoint_and_plans_barriers ok
+  slime_source_tiled_reduce_prefix_sum_matmul_and_particles_match_metal3_formulas ok
+  workgroup_var_and_barrier_lower_to_all_four_shader_backends ok
+
+slime-cli / tests/host_allocator.rs
+  explicit_web_exports_share_an_opt_in_allocator ok
+
+slime-cli / tests/map_explain_e2e.rs
+  slime_explain_covers_all_compiler_codes_and_topics ok
+  slime_map_lists_packages_items_ranges_sigs_and_globs ok
+  slime_upgrade_diff_single_path_audits_candidates_legacy_and_wasm_delta ok
+
+slime-cli / tests/native_handles.rs
+  c_aggregate_registers_stack_and_indirect_returns ok
+  c_and_cpp_own_and_transfer_native_records ok
+  c_fixed_arrays_preserve_width_and_value_semantics ok
+  c_nested_booleans_reject_invalid_values ok
+  c_record_result_keeps_six_slice_descriptors_and_mutable_slice ok
+  c_tagged_values_translate_payloads_and_validate_tags ok
+  native_views_preserve_foreign_storage_across_calls_and_splits ok
+  nested_slice_descriptors_expand_through_tuples_arrays_and_tags ok
+
+slime-cli / tests/package_assets.rs
+  dependency_asset_and_root_asset_use_independent_bases ok
+
+slime-cli / tests/replay_helpers.rs
+  a_different_call_to_the_same_helper_is_not_proof ok
+  earlier_loop_visit_cannot_stand_in_for_the_failing_one ok
+  helper_assertion_is_frozen_reached_and_cleanup_checked ok
+  scalar_cleanup_before_helper_trap_survives_prove_and_keep ok
+
+slime-cli / tests/specializations.rs
+  specialization_costs_follow_reuse_reachability_and_linked_bodies ok
+
+slime-cli / tests/t09_1m_json_roundtrip.rs
+  native_release_serde_comptime_json_1m_roundtrips ok
+
+slime-cli / tests/t11_t12_host_e2e.rs
+  file_copy_tcp_dns_and_timer_match_across_os_and_memory_providers ok
+  slime_run_grants_os_clock_while_slime_test_sandboxes_it ok
+
+slime-cli / tests/t13_bind_audit.rs
+  standalone_slime_binary_builds_and_runs_trusted_links_outside_repo ok
+
+slime-cli / tests/t13b_cli_links_e2e.rs
+  bind_link_and_lib_alias_emit_package_links ok
+  invalid_link_library_names_fail_manifest_validation ok
+  trust_card_and_audit_surface_transitive_links ok
+  trusted_links_preload_and_native_link_and_missing_lib_fails_loudly ok
+  untrusted_links_rejected_with_e0221_and_visible_in_audit ok
+
+slime-cli / tests/t14b_cli_record_e2e.rs
+  build_release_links_recorder_only_with_record_flag ok
+  clock_proof_requires_matching_typed_trace_and_binary_events ok
+  cmd_run_save_run_persists_cap_trace_and_stdout_to_slimerun ok
+  frozen_assertion_must_be_unchanged_and_reached ok
+  package_recording_yields_a_checked_test_without_editing_the_package ok
+  prove_and_keep_require_an_independent_check ok
+  secret_markers_survive_erasure_and_uninstantiated_generics ok
+  separate_failed_tests_keep_distinct_writes ok
+  truncated_vm_trace_cannot_claim_a_final_writer_or_a_fix ok
+  vm_trace_redacts_secret_arguments_writes_and_output ok
+  vm_trace_resolves_the_actual_slice_index_and_source_writer ok
+
+slime-cli / tests/task_trap_replay.rs
+  captured_child_division_trap_is_recordable_and_replayable ok
+
+slime-cli / tests/upgrade.rs
+  upgrade_diff_distinguishes_breakage_invalid_input_and_compatible_updates ok
+
+slime-cli / tests/v02_e2e.rs
+  v02_asteroids_dual_target_release_and_rule_change ok
+  v02_multipackage_order_policy_four_clients_and_locked_offline ok
+
+slime-cli / tests/v05_cli_unify_e2e.rs
+  v05_unified_cli_and_mcp_work_end_to_end ok
+
+slime-cli / tests/v06_json.rs
+  nested_json_in_freestanding_wasm ok
+  nested_json_roundtrips_with_independent_number_validation ok
+  reflection_checks_enum_identity_and_optional_loan_lifetime ok
+
+slime-cli / tests/wasm_symbols.rs
+  cli_explains_a_stripped_helper_only_with_its_build_sidecar ok
+  stripped_helpers_use_exact_body_offsets_and_matching_digests ok
+
+slime-cli / tests/web_compute.rs
+  compute_loader_is_opt_in_and_preserves_library_exports ok
+  reject_non_web_compute ok
+
+slime-cli / tests/web_semantics.rs
+  free_pow_observes_both_operands ok
+  generated_physics_wrapper_round_trips ok
+  generated_records_and_tagged_values_preserve_layout ok
+  math_builtins_use_their_operands_in_freestanding_wasm ok
+  wasm_pow_special_cases_and_widths ok
+  web_host_and_table_storage_share_a_checked_allocator ok
+  web_inline_arrays_and_mvp_memory_operations ok
+  web_strings_preserve_utf8_bytes_and_empty_results ok
+
+slime-db / unittests src/lib.rs
+  codelens::tests::counts_checked_ops_casts_and_index_projections ok
+  db::snapshot_tests::invalid_edit_sequence_retains_at_most_one_clean_revision ok
+  hash::tests::body_resolution_hash_distinguishes_same_name_across_definition_kinds ok
+  hash::tests::same_name_test_hash_covers_each_provider_fixture ok
+  mir_gc::tests::evicts_unreachable_specialization_and_mutual_cycle ok
+  mir_gc::tests::retains_columns_retain_mut_callback_specialization ok
+
+slime-db / tests/apps_check.rs
+  all_three_flagship_apps_parse_roundtrip_and_typecheck_cleanly ok
+
+slime-db / tests/db_suite.rs
+  a_new_local_before_a_reused_function_relocates_local_and_external_references ok
+  ambiguous_definition_keys_rebuild_navigation_without_stale_entries ok
+  changed_signature_and_removed_reference_rebuild_navigation ok
+  checked_types_rekey_nested_nominals_after_declaration_removal ok
+  clock_fixture_edits_invalidate_only_the_affected_test ok
+  consecutive_invalid_edits_cannot_relocate_hovers_from_an_unproven_revision ok
+  distinct_expression_shapes_do_not_alias_in_the_cache ok
+  editing_a_transitive_gpu_helper_invalidates_cached_shader_checks ok
+  fine_grained_enum_variant_projection_reuses_open_matches ok
+  fine_grained_struct_field_projection_reuses_unrelated_readers ok
+  imported_context_and_module_contracts_invalidate_cached_results ok
+  incremental_hashing_distinguishes_cache_hit_body_edit_and_sig_edit ok
+  incremental_mir_lowering_with_enums_matches_cold_build ok
+  invalid_revision_does_not_reuse_clean_snapshot_across_target ok
+  malformed_edits_and_repairs_match_clean_source_locations ok
+  mir_specialization_gc_collects_mutual_recursion_cycle ok
+  mir_specialization_gc_evicts_dead_monomorphizations_in_db ok
+  moved_callee_with_implicit_replay_need_rechecks_retained_caller ok
+  moved_declaration_relowers_generated_table_callback ok
+  moved_parameterized_callee_retains_verified_body ok
+  moved_public_functions_rekey_mir_calls_and_entry_points ok
+  recovers_from_intervening_invalid_edits_using_last_clean_revision ok
+  remove_file_preserves_remaining_file_ids_in_source_map ok
+  renamed_test_removes_stale_rev_deps_and_affected_tests ok
+  replay_fixtures_with_shared_labels_retain_independent_inputs ok
+  reports_interleaved_insertions_removals_and_contract_changes_once ok
+  return_loan_contract_change_invalidates_callers ok
+  semantic_queries_on_golden_particle_arena_and_landing_flight ok
+  target_switch_reuses_index_only_when_indexed_semantics_agree ok
+
+slime-db / tests/embedded_inputs.rs
+  asset_only_change_rechecks_the_same_buffer_and_recovers ok
+
+slime-db / tests/incremental_trials.rs
+  cache_peak ignored, run separately for an isolated Linux process memory high-water mark
+  differential_smoke ok
+  differential_trial ignored, 1,000 seeded release-mode edit comparisons across 1k/10k/50k/100k LOC
+  editor_cache_memory ignored, isolated editor cache memory observation
+  large_edit_smoke ignored, focused large-file index and diagnostic comparison
+  multi_pkg_differential_trial_100k ignored, 1,000-edit cold-oracle differential trial on 4-package 100k LOC workspace
+  multi_pkg_warm_loop_100k ignored, 100,000-LOC 4-package incremental latency and RSS plateau benchmark
+  patch_preserves_hir_and_check_error_parity ok
+  single_file_100k_targets ignored, single-file 100k sig/field_add/variant_add latency benchmark
+  stage_profile ignored, release-mode stage profile
+  warm_loop_targets ignored, focused warm-loop latency breakdown
+
+slime-db / tests/pkg_incremental.rs
+  cross_pkg_ast_projection_edge_cases_never_under_invalidate ok
+  edition_is_preserved_through_edit_recovery_and_invalidates_unchanged_overlays ok
+  fine_grained_cross_pkg_symbol_field_and_variant_invalidation ok
+  overlay_imports_share_module_visibility_aliases_and_diagnostics_with_clean_builds ok
+  private_body_vs_public_sig_and_effect_invalidation_plus_overlay_isolation ok
+  randomized_25_edit_sequence_warm_equals_clean_cold_build_every_step ok
+  reload_preserves_unsaved_sources_and_switches_pointer_layout ok
+
+slime-db / tests/shader_fingerprint.rs
+  shader_signature_tracks_type_group_and_binding ok
+
+slime-db / tests/t09_comptime_db_bench.rs
+  t09_1000_reflected_structs_incremental_recheck_under_5ms_p95 ok
+
+slime-hir / unittests src/lib.rs
+  ids::tests::integer_fingerprints_match_the_little_endian_byte_stream ok
+
+slime-hir / tests/incremental.rs
+  common_nodes_stay_compact ok
+  relower_falls_back_on_referenced_delete_shadowing_insert_and_type_edit ok
+  relower_matches_cold_across_body_sig_trivia_move_and_delete_edits ok
+  replay_fixture_edits_and_relocation_match_clean_lowering ok
+  type_annotations_relocate_after_a_growing_edit ok
+
+slime-lower / unittests src/lib.rs
+  mir_lower::same_bindings_tests::in_place_fallback_does_not_shift_earlier_suffix_functions ok
+
+slime-lower / tests/aggregate_drop.rs
+  array_of_alternating_enum_payloads_drops_exactly_twice ok
+  call_result_replaces_a_live_sibling_after_argument_evaluation ok
+  conditional_call_cleans_up_its_result_only_after_return ok
+  moving_an_active_enum_payload_clears_only_that_slot ok
+  moving_one_element_keeps_the_other_owned_until_exit ok
+  moving_one_field_keeps_the_other_owned_until_exit ok
+  rebuilding_from_the_same_aggregate_reads_fields_before_cleanup ok
+  reinitializing_a_field_retains_its_new_owner ok
+  replacing_a_live_field_drops_its_old_value_first ok
+  return_through_buffer_view_precedes_owner_cleanup ok
+  returning_a_field_releases_the_sibling_before_the_callers_result ok
+  storage_dead_releases_only_remaining_fields ok
+
+slime-lower / tests/apex_borrow.rs
+  mutating_argument_between_mut_loan_and_scalar_read_still_fails ok
+  scalar_field_is_read_before_mutable_receiver_loan ok
+  scalar_slice_element_is_read_before_mutable_slice_loan ok
+
+slime-lower / tests/apex_branch_gpu.rs
+  constants_are_not_zero ok
+  entry_points_share_a_uniform_of_the_same_name ok
+  for_over_a_range_runs ok
+  if_and_match_yield_values ok
+  if_as_the_function_tail_returns_both_sides ok
+  loop_break_and_continue_survive ok
+  resource_names_with_incompatible_types_are_rejected ok
+  trailing_control_flow_in_a_block_survives ok
+  vector_component_assignment_hits_the_right_component ok
+  what_cannot_lower_is_an_error ok
+
+slime-lower / tests/apex_numeric.rs
+  llvm_native_and_freestanding_wasm ok
+  preserve_float_bits ok
+  shader_log2_and_broadcast ok
+  vm_and_jit_preserve_lane_order_and_trap_on_invalid_input ok
+
+slime-lower / tests/app_descriptor.rs
+  app_descriptor_generates_json_and_validates_wasm_exports ok
+  app_descriptor_rejects_missing_and_ambiguous_roots ok
+  release_profile_strips_tests_and_rejects_dev_replay_api ok
+
+slime-lower / tests/apps_and_examples_lower.rs
+  lowers_and_verifies_all_examples_and_flagship_apps ok
+
+slime-lower / tests/block_items.rs
+  local_constants_and_helpers_are_scoped_and_forward_resolved ok
+  local_items_neither_capture_runtime_values_nor_escape ok
+
+slime-lower / tests/borrow_cleanup.rs
+  cannot_substitute_an_alias_after_checking ok
+  cleanup_on_early_return_partial_initialization_propagation_and_cancellation ok
+  disjoint_fields_literals_and_checked_splits ok
+  loop_carried_dynamic_bound_cannot_prove_disjoint_slices ok
+  optimized_native_and_wasm_release_each_live_buffer_once ok
+  reject_unproved_pairs_and_borrowed_captures ok
+
+slime-lower / tests/collections.rs
+  collection_mutators_require_matching_types_and_exclusive_storage ok
+  copy_bounded_containers_reject_owned_storage ok
+  grow_update_iterate_and_release ok
+  native_and_wasm_lend_contiguous_rows_and_utf8_bytes ok
+  no_alloc_follows_collection_growth_through_calls ok
+  ordered_sets_deduplicate_colliding_keys_and_preserve_iteration_order ok
+  shared_and_exclusive_views_preserve_row_layout ok
+
+slime-lower / tests/columns.rs
+  differential_fuzz_columns_ops_four_backends ok
+  enforces_no_alloc_at_mir_for_columns_ops ok
+  five_backend_parity_copy_ops_projections_retain_and_conversions ok
+  five_backend_parity_oob_traps_and_option_bounds ok
+  five_backend_parity_retain_edge_lengths_and_patterns ok
+  five_backend_vector_lanes_survive_growth_removal_and_reuse ok
+  llvm_ir_purity_no_table_overhead_and_vectorizable_retain_mut ok
+  owned_columns_raii_drop_asan_ubsan_zero_leaks ok
+  w2_columns_bench_emit_and_run ignored, benchmark runner; invoke explicitly with -- --ignored --nocapture
+
+slime-lower / tests/columns_gpu.rs
+  columns_gpu_matches_table_gpu_lowering_and_pruning ok
+
+slime-lower / tests/constants.rs
+  constants_are_values_and_patterns_compare_them ok
+  invalid_constants_fail_before_codegen ok
+
+slime-lower / tests/control_patterns.rs
+  irrefutable_patterns_bind_projections_without_consuming_whole_values ok
+  patterns_bind_once_and_loop_exits_produce_values ok
+  plain_let_rejects_partial_coverage_and_duplicate_ownership_before_lowering ok
+  reject_mismatched_exits_and_fallthrough_bindings ok
+
+slime-lower / tests/cpu_gpu_map.rs
+  multiple_pointwise_entries_share_helpers_and_avoid_explicit_bindings ok
+  particle_kernel_and_layout ok
+  reject_invalid_map_signatures ok
+
+slime-lower / tests/e2e.rs
+  alternatives_conditional_bindings_and_vector_splats ok
+  call_arguments_evaluate_once_in_source_order_before_formal_reordering ok
+  checked_byte_and_unsigned_widening ok
+  checked_integer_boundaries ok
+  conditional_binding_keeps_whole_value_and_nested_payload ok
+  e2e_differential_math_result_loops_and_traps_vm_native_wasm ok
+  e2e_interop_and_budget_from_example_05_web_physics_lib ok
+  e2e_no_alloc_dsp_and_for_each_pair_mut_vm_vs_wasm ok
+  e2e_soa_particle_table_and_closures_vm_vs_wasm ok
+  e2e_table_mut_loop_writeback_on_break_and_return ok
+  e2e_unified_cpu_and_gpu_from_example_02_particle_arena ok
+  generic_enum_payloads_keep_their_concrete_types ok
+  inferred_shift_count_lowers_to_u32 ok
+  mutable_range_loans_update_only_the_selected_elements ok
+  observer_borrows_nested_table_and_owner_drops_once ok
+  open_call_order_defects_and_controls ok
+  radix_and_forwarded_mutation ok
+
+slime-lower / tests/expressive_v04.rs
+  const_generic_enum_and_owned_array_drops_zero_leaks ok
+  dsp_ring_const_generics_five_backends_and_specialization_accounting ok
+  matching_a_borrowed_generic_enum_cannot_consume_its_payload ok
+  recursive_vec_node_and_enum_ast_five_backends_and_asan_zero_leaks ok
+  scoped_mutable_local_captures_five_backends ok
+  ticket02_negative_diagnostics ok
+
+slime-lower / tests/float_contract.rs
+  extrema_preserve_signed_zero_and_select_the_number ok
+
+slime-lower / tests/generic_slices.rs
+  borrowed_generic_storage_survives_calls_and_uses_one_body_per_signature ok
+
+slime-lower / tests/generic_structs.rs
+  generic_enums_require_concrete_public_representations_even_for_phantom_arguments ok
+  generic_record_never_leaks_an_unsubstituted_abi ok
+  recursive_handle_specializations_have_finite_layouts ok
+  typed_and_inferred_instances_share_concrete_layouts ok
+
+slime-lower / tests/incremental_mir.rs
+  reuses_shifted_verified_bodies_with_exact_source_locations ok
+
+slime-lower / tests/integer_contract.rs
+  inferred_wrapping_shift_counts_use_u32_and_the_source_width ok
+  repeated_traps_do_not_consume_call_depth ok
+  standalone_checked_and_saturating_mul64 ok
+
+slime-lower / tests/linear_tx.rs
+  atomic_order_tx_and_stream_commit_verify_cleanly ok
+  mir_verifier_independently_rejects_unconsumed_and_conflicting_linear ok
+  split_transaction_mutation_caught_at_compile_time ok
+
+slime-lower / tests/lists_maps_closures.rs
+  fix3a_non_copy_vec_field_index_borrow_mutate_and_asan ok
+  fix3b_text_keyed_maps_and_sets_five_backends_and_asan ok
+  fix4_first_class_closure_variables_five_backends_and_diagnostics ok
+
+slime-lower / tests/math_parity.rs
+  t18_math_is_bit_exact_across_all_four_backends ok
+
+slime-lower / tests/native_slice_abi.rs
+  sysv_keeps_slice_descriptors_whole ok
+
+slime-lower / tests/numeric.rs
+  invalid_integer_sources_fail_during_checking ok
+  numeric_carriers_and_checked_conversions ok
+
+slime-lower / tests/pointer_width.rs
+  checked_words_in_vm_and_jit ok
+  fixed_length_boundaries_never_truncate ok
+  literal_inference_obeys_selected_width ok
+  native_and_wasm_export_word_abi ok
+
+slime-lower / tests/print_parity.rs
+  print_and_println_match_across_all_five_backends ok
+  print_is_rejected_in_no_alloc_and_gpu_and_for_structs ok
+  unused_print_emits_zero_helpers_or_imports ok
+
+slime-lower / tests/provider_tests.rs
+  fixture_requires_a_literal_and_a_plain_builtin_clock_test ok
+  fixtures_survive_formatting_and_follow_live_test_symbols ok
+
+slime-lower / tests/ranges.rs
+  invalid_range_types_and_adapters_fail_at_check_time ok
+  ranges_across_widths_and_adapter_orders ok
+
+slime-lower / tests/shader_control.rs
+  divergent_barrier_diagnostic_points_to_barrier_call_site ok
+  equality_branches_emit_named_predicates_for_strict_hlsl ok
+  range_shader_keeps_loops_and_real_buffer_bindings ok
+  unsupported_shader_operations_are_located ok
+
+slime-lower / tests/slice_views.rs
+  collection_view_before_later_growth_keeps_its_shared_loan ok
+  conditional_views_require_a_shared_slice_context_and_live_storage ok
+  disjoint_writes_and_checked_views ok
+  grow_before_vec_window_and_disjoint_vec_windows_remain_valid ok
+  mutable_range_loans_require_exclusive_writable_storage ok
+  range_window_rejects_intervening_mutation_of_backing_storage ok
+  reject_aliases_and_illegal_writes ok
+  slice_context_coerces_each_selected_array_before_joining ok
+  split_result_cannot_outlive_local_storage ok
+
+slime-lower / tests/static_bytes.rs
+  never_return_storage_borrowed_from_a_caller ok
+  returned_literals_survive_calls_and_code_replacement ok
+
+slime-lower / tests/t05_views_parity.rs
+  four_backend_parity_all_returned_view_forms ok
+  mir_verifier_rejects_local_borrow_and_undeclared_loan_return ok
+
+slime-lower / tests/t06_collections_parity.rs
+  t06_four_backend_parity_and_asan_ubsan ok
+  t06_negative_nll_and_mutability_diagnostics ok
+
+slime-lower / tests/t06_repo_bench.rs
+  t06_repo_400loc_parity_and_native_lookup_benchmark ok
+
+slime-lower / tests/t07_json_http_bench.rs
+  t07_json_http_four_backend_parity_and_bench ok
+
+slime-lower / tests/t07_zero_copy_parity.rs
+  t07_four_backend_parity_and_asan_ubsan ok
+  t07_negative_view_struct_and_owned_diagnostics ok
+
+slime-lower / tests/t08_text_fmt_parity.rs
+  t08_four_backend_parity_alloc_counts_and_stdout ok
+  t08_release_rejects_dbg_and_examples_under_30_lines ok
+
+slime-lower / tests/t09_comptime_parity.rs
+  t09_four_backend_parity_and_1m_wire_json_roundtrips ok
+  t09_frontend_hooks_caps_attrs_and_wgsl_math ok
+  t09_negative_reflection_and_const_generic_diagnostics ok
+
+slime-lower / tests/t10_dyn_closures_shared_parity.rs
+  t10_flagship_programs_4_backend_parity ok
+  t10_fused_iterator_matches_manual_loop_within_2_percent ok
+  t10_negative_diagnostics_and_format_roundtrip ok
+
+slime-lower / tests/t11_t12_t13_t14_t20_t21_parity.rs
+  format_source_idempotent_for_new_contextual_syntax ok
+  t11_private_inference_pub_boundary_fix_test_sandbox_and_with_bindings ok
+  t12_conc_and_par_for_4_backend_parity ok
+  t12_fifty_data_race_and_concurrency_negative_tests ok
+  t12_multicapture_views_slice_parfor_and_self_assign ok
+  t13_extern_c_gating_and_mir_lowering ok
+  t14_secret_redaction_and_explicit_expose ok
+  t18_scalar_asin_acos_parity_and_fast_math ok
+  t20_stored_and_sql_check_and_t21_embed ok
+  verifier_225_regression_tests ok
+
+slime-lower / tests/t22_gpu_40_shaders.rs
+  t22_40_shaders_validate_across_wgsl_spirv_msl_hlsl ok
+  t22_cpu_gpu_dual_kernel_and_flat_interpolate ok
+  t22_pre_naga_derivative_uniformity_and_binding_collision ok
+
+slime-lower / tests/task_orders.rs
+  nested_choices_depend_on_the_first_dispatch ok
+  three_siblings_have_six_distinct_orders ok
+
+slime-lower / tests/ticket04_differential_fuzz.rs
+  all_eight_row_survival_masks ok
+  differential_pipelines ok
+  differential_with_saturating_multiply ok
+  exact_powers_across_backends ok
+  invalidated_row_loan_spans_follow_the_use_and_the_write ok
+  owned_row_loans_across_backends ok
+  reducer_isolates_saturating_multiply_from_wrapping_fault ok
+  scalar_math_across_backends ok
+  source_campaign::mixed_source_programs ok
+
+slime-lower / tests/trait_generics.rs
+  generic_trait_methods_match_across_all_backends ok
+  generic_trait_negative_diagnostics ok
+
+slime-lower / tests/trap_diagnostics.rs
+  direct_mir_traps_and_multifile_spans_match_across_four_backends ok
+  four_backend_differential_traps_match_byte_for_byte ok
+  gpu_multifile_spans_and_naga_errors_preserve_file_id ok
+  order_policy_release_wasm_keeps_zero_byte_overhead_and_writes_sidecar ok
+
+slime-lower / tests/typed_resources.rs
+  apex_vela_shaders_compile_with_typed_resources ok
+  logical_rhs_with_discard_is_short_circuited ok
+  typed_resource_helper_reaches_every_backend_and_manifest ok
+  typed_sampling_modes_and_fragment_derivatives_compile ok
+  value_if_can_read_a_branch_local ok
+  value_if_inside_vector_constructor_keeps_branching ok
+  vector_scalar_division_preserves_shader_type ok
+
+slime-lower / tests/vector_math.rs
+  cpu_math_evaluates_all_lanes ok
+  reject_invalid_constructors_and_mixed_math ok
+  shader_only_helpers_stay_out_of_cpu_mir ok
+
+slime-lower / tests/word_fuzz.rs
+  checked_words_and_traps_on_all_backends ok
+  fallible_methods_return_none_instead_of_trapping ok
+  integer_literal_extrema_across_backends ok
+  narrow_operators_respect_declared_width ok
+  range_iteration_stops_at_the_maximum ok
+  range_patterns_and_guards_choose_the_first_matching_arm ok
+  signed_float_range_patterns ok
+
+slime-pkg / tests/constant_imports.rs
+  constant_aliases_survive_linking ok
+
+slime-pkg / tests/cpu_gpu.rs
+  package_with_only_dual_functions_has_cpu_and_compute_exports ok
+
+slime-pkg / tests/modules.rs
+  a_module_prefix_must_resolve_and_be_visible_to_importers ok
+  errors_point_at_original_dependency_file_and_module_declaration ok
+  imported_exports_do_not_replace_the_root_abi ok
+  imports_do_not_capture_fields_locals_or_methods ok
+  mixed_editions_follow_the_declaring_package_including_nested_modules ok
+  module_files_and_inline_modules_have_separate_scopes ok
+
+slime-pkg / tests/pkg_suite.rs
+  aliases_round_trip_and_diagnostics_use_original_offsets ok
+  diamond_dependency_symlink_alias_disambiguation_and_vm_exec ok
+  imported_names_end_ranges_and_fields_keep_their_names ok
+  manifest_parses_editions_and_defaults_to_v04 ok
+  multi_target_lockfile_allows_both_targets_when_independent_and_rejects_mismatch ok
+  offline_vendor_upgrade_downgrade_and_cache_integrity ok
+  package_digest_keeps_the_original_sorted_lockfile_stream ok
+  package_entry_must_be_in_the_locked_source_set ok
+  package_interface_records_return_loan_bitmasks_and_from_sources ok
+  preserves_utf8_comments_raw_strings_and_rejects_truncated_lock_version ok
+  rejects_private_export_ambiguous_import_and_shortest_cycle ok
+  sha256_matches_fips_180_4_vector ok
+  vendored_versions_are_checked_on_every_edge_even_after_diamond_unification ok
+  workspace_two_clients_share_order_policy_and_emit_iface_json ok
+
+slime-pkg / tests/t23_pkg_trust.rs
+  add_package_from_pinned_git_repo_and_signed_static_registry ok
+  sha512_and_rfc8032_ed25519_vectors_and_tamper_rejection ok
+  supply_chain_net_and_trusted_escalations_are_blocked_and_flagged ok
+
+slime-pkg / tests/upgrade.rs
+  adding_a_function_and_relaxing_effects_preserves_existing_callers ok
+  checks_layout_failures_effects_targets_and_consumer_compilation ok
+  nested_package_interfaces_match_standalone_builds ok
+  private_edit_recompiles_without_public_breakage ok
+  rejects_invalid_targets_and_rechecks_version_constraints ok
+  vendor_comparison_changes_only_the_hypothetical_pin ok
+  vendor_pin_blocks_an_otherwise_compatible_upgrade ok
+
+slime-syntax / unittests src/lib.rs
+  lexer::tests::lexes_nested_block_and_doc_comments ok
+  lexer::tests::lexes_numbers_ranges_and_suffixes_accurately ok
+  lexer::tests::lexes_strings_escapes_and_reports_errors_without_panicking ok
+
+slime-syntax / tests/examples_roundtrip.rs
+  parses_and_round_trips_all_golden_examples ok
+
+slime-syntax / tests/incremental.rs
+  checks_all_character_boundaries_around_braces_comments_and_strings ok
+  lexical_boundary_damage_falls_back_to_full_diagnostics ok
+  preserves_shifted_spans_and_docs_in_real_modules ok
+  top_level_recovery_fence_and_incremental_recovering_match_full_parse ok
+
+slime-syntax / tests/parser_suite.rs
+  disambiguates_newline_enum_shorthand_from_postfix_chaining ok
+  fuzz_corpus_never_panics_or_loops ok
+  parses_all_top_level_items_and_attributes ok
+  parses_and_roundtrips_view_types_and_contextual_from_clauses ok
+  parses_nested_generics_and_fn_type_modes ok
+  recovers_and_reports_multiple_syntax_errors ok
+  reserved_words_are_located_at_the_binding ok
+  respects_spec_operator_precedence_and_newline_rules ok
+  token_soup_fuzz_2500_inputs_terminates_without_panicking ok

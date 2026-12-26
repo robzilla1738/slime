@@ -3,6 +3,8 @@
 //! canonically so duplicate public names (`dep_a.parse` vs `dep_b.parse`) coexist cleanly,
 //! and lowers the linked graph into verified MIR, GPU IR, Interop ABI, and Package Interfaces.
 
+pub(crate) mod buffer;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -79,11 +81,59 @@ pub fn compile_package_with_sources(
     compile_graph(graph, linked, options, sources)
 }
 
+/// Compile a resident diagnostic snapshot with resolved direct-call bindings.
+pub fn compile_package_tracking_calls(
+    pkg_dir: &Path,
+    options: &CompilePkgOptions,
+    sources: &mut SourceMap,
+    calls: &mut slime_check::DirectCalls,
+) -> Result<CompiledPackage, Vec<Diagnostic>> {
+    let (graph, linked) = resolve_with_replacement(pkg_dir, options.target, None, sources)?;
+    compile_graph_inner(graph, linked, options, sources, Some(calls))
+}
+
+impl PackageGraph {
+    /// Check a generated test against an in-memory snapshot without writing a
+    /// package, publishing an interface or issuing a lockfile for the overlay.
+    pub fn compile_test_overlay(mut self, test: &str) -> Result<MirModule, Vec<Diagnostic>> {
+        let entry = self.packages.get_mut(&self.root_name).expect("resolved root");
+        entry.entry_source.push('\n');
+        entry.entry_source.push_str(test);
+        for pkg in self.packages.values_mut() {
+            pkg.public_items.clear();
+            pkg.private_items.clear();
+            pkg.direct_capabilities.clear();
+            pkg.extern_c_symbols = 0;
+            pkg.forall_test_count = 0;
+            pkg.imports.clear();
+        }
+        let mut sources = SourceMap::new();
+        let linked = LinkedSource::resolve(&mut self, &mut sources)?;
+        let options = CompilePkgOptions {
+            target: self.target,
+            profile: BuildProfile::Dev,
+            locked: false,
+            offline: true,
+        };
+        compile_graph(self, linked, &options, &sources).map(|pkg| pkg.mir)
+    }
+}
+
 pub(crate) fn compile_graph(
     graph: PackageGraph,
     linked: LinkedSource,
     options: &CompilePkgOptions,
     sources: &SourceMap,
+) -> Result<CompiledPackage, Vec<Diagnostic>> {
+    compile_graph_inner(graph, linked, options, sources, None)
+}
+
+fn compile_graph_inner(
+    graph: PackageGraph,
+    linked: LinkedSource,
+    options: &CompilePkgOptions,
+    sources: &SourceMap,
+    calls: Option<&mut slime_check::DirectCalls>,
 ) -> Result<CompiledPackage, Vec<Diagnostic>> {
     let lockfile = graph.to_lockfile();
 
@@ -106,46 +156,20 @@ pub(crate) fn compile_graph(
         }
     }
 
-    let width = options.target.pointer_width();
-    let mut hir = slime_hir::lower_scoped_module(slime_hir::ModuleId(0), &linked.module, width, &linked.scopes);
-    if hir.diagnostics.has_errors() {
-        return Err(hir.diagnostics.into_vec());
-    }
-    // Enforce capability/`trusted` sandboxing before target-provider or body checks.
-    let perm_diags = verify_package_permissions(&graph, Some(&hir));
-    if !perm_diags.is_empty() {
-        return Err(perm_diags);
-    }
-    // Per-package `trusted` and `allow_trusted` edges are already enforced by
-    // `verify_package_permissions` above (including root `extern "c"` and `links`).
-    let any_trusted = graph
-        .packages
-        .values()
-        .any(|p| p.manifest.package.as_ref().is_some_and(|m| m.trusted));
-    let embed_root = graph.packages[&graph.root_name].root.clone();
-    let check = slime_check::check_module_with_options(
-        &hir,
-        width,
-        slime_syntax::Edition::V04,
-        Some(embed_root),
-        any_trusted,
-    );
-    if check.diagnostics.has_errors() {
-        return Err(check.diagnostics.into_vec());
-    }
+    let CheckedGraph { mut hir, check, dependency_files, text } = check_graph(&graph, linked, calls)?;
     let interfaces = PackageInterface::from_graph(&graph, &hir);
 
     // Public names in dependencies participate in source imports and their
     // package interfaces. Only the root defines this artifact's ABI.
     for f in hir.fns.values_mut() {
-        if linked.dependency_files.contains(&f.span.file) {
+        if dependency_files.contains(&f.span.file) {
             f.vis = slime_syntax::ast::Visibility::Private;
             f.attrs.export = None;
         }
     }
     let mut mir = lower_to_mir_with_profile(&graph.root_name, &hir, &check, options.profile)?;
     slime_lower::verify_mir(&mut mir)?;
-    let has_gpu = hir.fns.values().any(|f| f.attrs.gpu_stage.is_some());
+    let has_gpu = hir.fns.values().any(|f| f.attrs.gpu_stage.is_some() || f.attrs.is_cpu_gpu);
     let gpu = if has_gpu {
         Some(lower_to_gpu(&graph.root_name, &hir, &check)?)
     } else {
@@ -155,7 +179,7 @@ pub(crate) fn compile_graph(
 
     Ok(CompiledPackage {
         graph,
-        linked_source: linked.text,
+        linked_source: text,
         sources: sources.clone(),
         lockfile,
         hir,
@@ -197,4 +221,55 @@ pub fn mangle_sym(pkg_name: &str, item_name: &str) -> String {
         name.push_str(&format!("_{}_{part}", part.len()));
     }
     name
+}
+
+struct CheckedGraph {
+    hir: HirModule,
+    check: CheckResult,
+    dependency_files: std::collections::BTreeSet<slime_diagnostics::FileId>,
+    text: String,
+}
+
+fn check_graph(
+    graph: &PackageGraph,
+    linked: LinkedSource,
+    calls: Option<&mut slime_check::DirectCalls>,
+) -> Result<CheckedGraph, Vec<Diagnostic>> {
+    let width = graph.target.pointer_width();
+    let mut hir = slime_hir::lower_scoped_module(slime_hir::ModuleId(0), &linked.module, width, &linked.scopes);
+    // HIR owns the resolved names and original spans. Release syntax before
+    // allocating inference tables and MIR for the same package graph.
+    drop(linked.module);
+    drop(linked.scopes);
+    hir.source_editions = linked.source_editions;
+    hir.source_roots = linked.source_roots;
+    if hir.diagnostics.has_errors() {
+        return Err(hir.diagnostics.into_vec());
+    }
+    // Enforce capability/`trusted` sandboxing before target-provider or body checks.
+    let perm_diags = verify_package_permissions(graph, Some(&hir));
+    if !perm_diags.is_empty() {
+        return Err(perm_diags);
+    }
+    // Per-package `trusted` and `allow_trusted` edges are already enforced by
+    // `verify_package_permissions` above (including root `extern "c"` and `links`).
+    let any_trusted = graph
+        .packages
+        .values()
+        .any(|p| p.manifest.package.as_ref().is_some_and(|m| m.trusted));
+    let embed_root = graph.packages[&graph.root_name].root.clone();
+    let check = slime_check::check_module_tracking_calls(
+        &hir,
+        width,
+        hir.edition,
+        Some(embed_root),
+        any_trusted,
+        calls,
+    );
+    if check.diagnostics.has_errors() {
+        let mut diagnostics = hir.diagnostics.into_vec();
+        diagnostics.extend(check.diagnostics.into_vec());
+        return Err(diagnostics);
+    }
+    Ok(CheckedGraph { hir, check, dependency_files: linked.dependency_files, text: linked.text })
 }

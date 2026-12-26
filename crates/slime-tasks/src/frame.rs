@@ -201,7 +201,7 @@ pub enum TaskPoll {
     Yielded,
     /// Task completed normally.
     Completed,
-    /// Task observed cancellation and finished unwinding.
+    /// Task observed cancellation. The scheduler unwinds any still-armed handlers.
     Cancelled,
     /// Task trapped; sibling tasks in the same scope cancel cooperatively.
     Trapped(String),

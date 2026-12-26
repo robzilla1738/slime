@@ -16,7 +16,7 @@ pub struct SpecializationCost {
 }
 
 /// Variant descriptor for [`ForallType::Enum`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ForallVariantDef {
     pub name: String,
     pub payload: Vec<ForallType>,
@@ -25,7 +25,7 @@ pub struct ForallVariantDef {
 /// Exact source-level schema for a quantified `forall` property test parameter.
 /// Stored in [`Module::forall_tests`] outside `Function`/`Statement`/`Rvalue` so
 /// codegen backends remain untouched and `--release` drops 100% of test metadata.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ForallType {
     Unit,
     Bool,
@@ -56,7 +56,7 @@ pub enum ForallType {
 }
 
 /// One quantified parameter declared on a `test "name" (forall x: T, ...)` item.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ForallParam {
     pub name: String,
     pub source_type: String,
@@ -67,6 +67,11 @@ pub struct ForallParam {
 #[derive(Clone, Debug)]
 pub struct Module {
     pub name: String,
+    /// Secret<T> erases to its payload. Value recorders must therefore redact
+    /// the whole module until per-value provenance survives lowering.
+    pub contains_secrets: bool,
+    /// Logical asset paths for StaticBytes assignments produced by embed.
+    pub embedded_assets: std::collections::BTreeMap<Span, std::path::PathBuf>,
     pub structs: Vec<StructDef>,
     /// Structs explicitly annotated `@linear` (must be consumed on every CFG path).
     pub linear_structs: std::collections::BTreeSet<StructId>,
@@ -100,6 +105,10 @@ pub struct Module {
     /// Parameter schemas for `test "name" (forall ...)` functions, keyed by generated
     /// `__test_*` symbol name so `FuncId` renumbering and `--release` shaking stay exact.
     pub forall_tests: std::collections::BTreeMap<String, Vec<ForallParam>>,
+    /// Recorded provider fixtures keyed by generated test symbol.
+    pub provider_tests: std::collections::BTreeMap<String, String>,
+    /// Expected collection release histories keyed by generated test symbol.
+    pub release_tests: std::collections::BTreeMap<String, String>,
     pub entry_points: Vec<FuncId>,
     pub world_type: Option<StructId>,
     pub budget_binary_kb: Option<u32>,
@@ -115,9 +124,25 @@ pub struct Module {
 }
 
 impl Module {
+    /// Logical paths paired with the actual bytes consumed by each embed site.
+    pub fn asset_inputs(&self) -> impl Iterator<Item = (Span, &std::path::Path, &[u8])> {
+        self.functions.iter()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|block| &block.stmts)
+            .filter_map(|stmt| {
+                let Statement::Assign { span, rvalue: Rvalue::StaticBytes(bytes), .. } = stmt else {
+                    return None;
+                };
+                let path = self.embedded_assets.get(span)?;
+                Some((*span, path.as_path(), bytes.as_slice()))
+            })
+    }
+
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
+            contains_secrets: false,
+            embedded_assets: Default::default(),
             structs: Vec::new(),
             linear_structs: Default::default(),
             view_structs: Default::default(),
@@ -135,6 +160,8 @@ impl Module {
             functions: Vec::new(),
             specializations: Default::default(),
             forall_tests: Default::default(),
+            provider_tests: Default::default(),
+            release_tests: Default::default(),
             entry_points: Vec::new(),
             world_type: None,
             budget_binary_kb: None,
@@ -449,7 +476,7 @@ impl Module {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct GlobalDef {
     pub id: GlobalId,
     pub name: String,
@@ -461,7 +488,7 @@ pub struct GlobalDef {
 }
 
 /// Foreign C function declaration for `extern "c"` execution across VM, Cranelift JIT, and LLVM.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ExternFnDef {
     pub id: ExternFnId,
     pub symbol: String,
@@ -480,14 +507,14 @@ impl ExternFnDef {
 }
 
 /// Fat-pointer trait-object or stored-closure descriptor (`{ data: u64, vtable: u64 }`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FatPtrDef {
     /// True for single-owner heap objects (`Box<dyn Trait>` / stored closures freed on drop).
     pub owned: bool,
 }
 
 /// Dynamic dispatch vtable entry mapping a concrete implementation's methods and drop glue.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct VtableDef {
     pub id: VtableId,
     pub concrete_ty: Type,
@@ -498,7 +525,7 @@ pub struct VtableDef {
 }
 
 /// Backend runtime intrinsic attached to a `Function` stub (preserves existing MIR enums).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MirIntrinsic {
     /// Allocate & freeze `take val: T` into an atomic refcounted `Shared<T>` handle.
     SharedNew { inner_ty: Type, shared_struct: StructId },
@@ -604,7 +631,7 @@ pub enum MirIntrinsic {
     FAcosF64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Function {
     pub id: FuncId,
     pub name: String,
@@ -618,6 +645,9 @@ pub struct Function {
     pub param_count: usize,
     /// Original lexical block ranges, retained across CFG lowering for debuggers.
     pub lexical_scopes: Vec<Span>,
+    /// Lexical cleanup glue for resources represented as ordinary scalar handles
+    /// or carriers. A failed call runs these in order before the MIR exit drops.
+    pub call_cleanup: std::collections::BTreeMap<BlockId, Vec<(LocalId, FuncId)>>,
     pub narrow_views: std::collections::BTreeMap<LocalId, u32>,
     pub locals: Vec<LocalDecl>,
     pub ret_ty: Type,
@@ -638,6 +668,25 @@ pub struct Function {
 }
 
 impl Function {
+    /// Remove source positions from a copy for comparing behavior only.
+    /// Keep the original function for execution and diagnostics.
+    pub fn erase_source_locations(&mut self) {
+        let blank = Span::synthetic();
+        self.span = blank;
+        self.lexical_scopes.clear();
+        for local in &mut self.locals {
+            local.span = blank;
+        }
+        for block in &mut self.blocks {
+            for stmt in &mut block.stmts {
+                *stmt.span_mut() = blank;
+            }
+            if let Some(span) = block.terminator.span_mut() {
+                *span = blank;
+            }
+        }
+    }
+
     /// Copy a verified function after its byte-identical source moved in the
     /// file. Every retained source location must belong to that function;
     /// generated locations stay synthetic. A caller can fall back to lowering
@@ -697,6 +746,20 @@ impl Function {
     /// Relocate every source location in place after a byte-identical move.
     /// Shifts in a single pass and rolls back if any non-synthetic span falls outside `old`.
     pub fn relocate_source_spans_in_place(&mut self, old: Span, new: Span) -> bool {
+        self.relocate_spans(old, new, None)
+    }
+
+    /// A test header changed length. Only the enclosing test (including
+    /// implicit returns) may extend outside the byte-identical body.
+    pub fn relocate_test_body(&mut self, old: Span, new: Span) -> bool {
+        let root = self.span;
+        if root.file != old.file || root.end != old.end || root.start >= old.start.min(new.start) {
+            return false;
+        }
+        self.relocate_spans(old, new, Some((root, Span::new(root.file, root.start, new.end))))
+    }
+
+    fn relocate_spans(&mut self, old: Span, new: Span, root: Option<(Span, Span)>) -> bool {
         if old.is_synthetic() || new.is_synthetic() || old.file != new.file {
             return false;
         }
@@ -725,6 +788,12 @@ impl Function {
             if span.is_synthetic() {
                 return true;
             }
+            if let Some((before, after)) = root {
+                if *span == before {
+                    *span = after;
+                    return true;
+                }
+            }
             if span.file != old_file || span.start < old_start || span.end > old_end {
                 return false;
             }
@@ -745,6 +814,12 @@ impl Function {
             }
         };
         let undo_one = |span: &mut Span| {
+            if let Some((before, after)) = root {
+                if *span == after {
+                    *span = before;
+                    return;
+                }
+            }
             if !span.is_synthetic() {
                 let s = old_start + (span.start - new_start);
                 let e = old_start + (span.end - new_start);
@@ -911,6 +986,9 @@ impl Function {
             }
             Some(())
         }
+        for (_, drop_fn) in self.call_cleanup.values_mut().flatten() {
+            *drop_fn = map(drop_fn)?;
+        }
         for block in &mut self.blocks {
             for statement in &mut block.stmts {
                 match statement {
@@ -995,6 +1073,7 @@ impl Function {
             param_count: 0,
             lexical_scopes: Vec::new(),
             narrow_views: Default::default(),
+            call_cleanup: Default::default(),
             locals: Vec::new(),
             ret_ty,
             blocks: Vec::new(),
@@ -1062,7 +1141,7 @@ impl Function {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct LocalDecl {
     pub id: LocalId,
     /// Compiler storage with no user-visible binding.
@@ -1120,7 +1199,7 @@ pub enum Projection {
     Downcast(u32),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub enum Operand {
     Copy(Place),
     Move(Place),
@@ -1178,6 +1257,28 @@ impl PartialEq for ConstValue {
                 a.iter().zip(b.iter()).all(|(x, y)| x.to_bits() == y.to_bits())
             }
             _ => false,
+        }
+    }
+}
+
+// Preserve the same bit identity as PartialEq, including signed zeros and
+// distinct NaN payloads. This matters for incremental behavior fingerprints.
+impl std::hash::Hash for ConstValue {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::Unit => (),
+            Self::Bool(x) => x.hash(state),
+            Self::I32(x) => x.hash(state),
+            Self::I64(x) => x.hash(state),
+            Self::U32(x) => x.hash(state),
+            Self::U64(x) => x.hash(state),
+            Self::F32(x) => x.to_bits().hash(state),
+            Self::F64(x) => x.to_bits().hash(state),
+            Self::Vec2(x) => x.map(f32::to_bits).hash(state),
+            Self::Vec3(x) => x.map(f32::to_bits).hash(state),
+            Self::Vec4(x) => x.map(f32::to_bits).hash(state),
+            Self::Mat4(x) => x.map(f32::to_bits).hash(state),
         }
     }
 }
@@ -1331,7 +1432,7 @@ pub enum AggregateKind {
     Mat4,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub enum Rvalue {
     Use(Operand),
     Borrow { mutable: bool, place: Place },
@@ -1412,7 +1513,7 @@ pub enum PrintFormat {
     F64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub enum Statement {
     Assign { place: Place, rvalue: Rvalue, span: Span },
     WriteGlobal { global: GlobalId, value: Operand, span: Span },
@@ -1554,7 +1655,7 @@ impl Statement {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub enum Terminator {
     Goto(BlockId),
     Branch {
@@ -1629,7 +1730,7 @@ impl Terminator {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct BasicBlock {
     pub id: BlockId,
     pub stmts: Vec<Statement>,

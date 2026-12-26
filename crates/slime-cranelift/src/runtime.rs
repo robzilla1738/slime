@@ -6,6 +6,9 @@
 #[path = "buffer.rs"]
 mod buffer;
 use buffer::{Buffer, fetch_table_with_cols, insert_buffer_tree, is_buffer, rt_buffer_view};
+#[path = "collection_trace.rs"]
+mod collection_trace;
+use collection_trace::CollectionTrace;
 #[path = "columns.rs"]
 mod columns;
 use columns::HostColumns;
@@ -21,7 +24,7 @@ use slime_vm::{TableInstance, Value};
 
 use crate::layout::{
     array_elem_stride, marshal_value, marshal_value_with_cols, type_size_abi,
-    unmarshal_value_with_cols, write_default_bytes,
+    unmarshal_value_with_cols, write_default_bytes, CollectionHandle,
 };
 use crate::shadow::{
     AccessMode, RegionKind, RetireReason, ShadowVerifier, SlotAction, JIT_VERIFY_TRAP_CODE,
@@ -68,6 +71,7 @@ pub struct JitHostState {
     /// Live handle-free `columns<T>` instances keyed by non-zero handle IDs.
     columns: HashMap<u64, HostColumns>,
     next_columns_handle: u64,
+    collection_trace: Option<Box<CollectionTrace>>,
     /// Live explicit heap allocations (`Rvalue::Alloc`), 8-byte aligned.
     heap_cells: HashMap<u64, (AlignedBuf, u64, u64)>,
     heap_by_ptr: HashMap<usize, u64>,
@@ -81,6 +85,8 @@ pub struct JitHostState {
     pub boundary_tainted: bool,
     /// Shared T12b concurrency primitives across scoped worker threads.
     pub(crate) sync: Arc<JitSyncState>,
+    /// First failed sibling of this particular synchronous task scope.
+    pub(crate) scope_failure: Option<Arc<std::sync::atomic::AtomicI32>>,
     /// Scoped active capability provider installed during host calls.
     pub caps_slot: ScopedCapsSlot,
     /// Optional shadow memory and active-epoch verifier (`--jit-verify`).
@@ -126,6 +132,7 @@ impl JitHostState {
             next_table_handle: 1,
             columns: HashMap::new(),
             next_columns_handle: 1,
+            collection_trace: None,
             heap_cells: HashMap::new(),
             heap_by_ptr: HashMap::new(),
             next_heap_id: 1,
@@ -134,6 +141,7 @@ impl JitHostState {
             next_fat_id: 1,
             boundary_tainted: false,
             sync: Arc::new(JitSyncState::new()),
+            scope_failure: None,
             caps_slot: ScopedCapsSlot::default(),
             shadow: ShadowVerifier::new(verify_memory),
             alloc_count: 0,
@@ -370,14 +378,73 @@ impl JitHostState {
 
     /// Releases temporary host-registered tables created solely for one invocation.
     pub fn release_tables(&mut self, ids: &[u64]) {
-        for &id in ids {
-            self.tables.remove(&id);
-            if let Some(buf) = self.buffers.remove(&id) {
-                let _ = buf.verify_canary(&mut self.shadow, &self.module);
+        self.release_collections(ids.iter().copied().map(CollectionHandle::Table), false);
+    }
+
+    /// Mirror insert_buffer_tree without cloning values out of the ABI storage.
+    /// Remove each owner before following its children. Zeroed move sentinels and
+    /// already retired handles cannot trigger a second free. Only program drops
+    /// contribute to the observable counters, unlike temporary call arguments.
+    fn release_collections(&mut self, roots: impl IntoIterator<Item = CollectionHandle>, count: bool) -> u32 {
+        // Keep one deferred buffer per nesting level. The pending stack
+        // contains only handles, even for very wide rows. Leaf releases
+        // allocate neither stack.
+        let mut parents: Vec<(usize, u64, Buffer)> = Vec::new();
+        let mut pending = Vec::new();
+        let mut roots = roots.into_iter();
+        let mut first_error = ok();
+        loop {
+            let released = if parents.last().is_some_and(|p| p.0 == pending.len()) {
+                let (_, id, buf) = parents.pop().expect("parent ready");
                 self.shadow.retire_heap(buf.shadow_id, RetireReason::Freed);
+                self.drop_pending_for(id, None);
+                CollectionHandle::Table(id)
+            } else if let Some(handle) = pending.pop().or_else(|| roots.next()) {
+                match handle {
+                    CollectionHandle::Table(id) => {
+                        if let Some(buf) = self.buffers.remove(&id) {
+                            let start = pending.len();
+                            let mut status = buf.verify_canary(&mut self.shadow, &self.module);
+                            if status == 0 {
+                                if let Err(code) = buf.owned_handles(&self.module, 0..buf.len, &mut pending) {
+                                    status = err_code(code);
+                                }
+                            }
+                            if first_error == 0 {
+                                first_error = status;
+                            }
+                            if pending.len() > start {
+                                pending[start..].reverse();
+                                parents.push((start, id, buf));
+                                continue;
+                            }
+                            self.shadow.retire_heap(buf.shadow_id, RetireReason::Freed);
+                        } else if self.tables.remove(&id).is_none() {
+                            continue;
+                        }
+                        self.drop_pending_for(id, None);
+                    }
+                    CollectionHandle::Columns(id) => {
+                        let Some(mut cols) = self.columns.remove(&id) else { continue };
+                        let status = cols.invalidate_bufs(&mut self.shadow, &self.module, RetireReason::Freed);
+                        if first_error == 0 {
+                            first_error = status;
+                        }
+                    }
+                }
+                handle
+            } else {
+                break;
+            };
+            if count {
+                if let Some(trace) = &mut self.collection_trace {
+                    trace.release(released);
+                }
+                self.drop_count += 1;
+                self.free_count += 1;
             }
-            self.drop_pending_for(id, None);
         }
+        first_error
     }
 
     /// Clones a `TableInstance` out by opaque handle (for marshalling return values).
@@ -400,11 +467,7 @@ impl JitHostState {
 
     /// Releases temporary host-registered columns created solely for one invocation.
     pub fn release_columns(&mut self, ids: &[u64]) {
-        for &id in ids {
-            if let Some(mut cols) = self.columns.remove(&id) {
-                let _ = cols.invalidate_bufs(&mut self.shadow, &self.module, RetireReason::Freed);
-            }
-        }
+        self.release_collections(ids.iter().copied().map(CollectionHandle::Columns), false);
     }
 
     /// Clones a `ColumnsInstance` out by opaque handle (for marshalling return values).
@@ -1040,24 +1103,8 @@ extern "C" fn rt_drop_table(ctx: *mut JitContext, tbl_handle: u64) -> u32 {
     if tbl_handle == 0 {
         return ok();
     }
-    with_host_mut(ctx, |host| {
-        let mut can_st = 0;
-        let removed_tbl = host.tables.remove(&tbl_handle).is_some();
-        let removed_buf = if let Some(buf) = host.buffers.remove(&tbl_handle) {
-            can_st = buf.verify_canary(&mut host.shadow, &host.module);
-            host.shadow.retire_heap(buf.shadow_id, RetireReason::Freed);
-            true
-        } else {
-            false
-        };
-        if removed_tbl || removed_buf {
-            host.drop_pending_for(tbl_handle, None);
-            host.drop_count += 1;
-            host.free_count += 1;
-        }
-        if can_st != 0 { can_st } else { ok() }
-    })
-    .unwrap_or_else(|| err_code(TrapCode::Panic))
+    with_host_mut(ctx, |host| host.release_collections([CollectionHandle::Table(tbl_handle)], true))
+        .unwrap_or_else(|| err_code(TrapCode::Panic))
 }
 
 extern "C" fn rt_drop_heap_ptr(ctx: *mut JitContext, ptr: u64) -> u32 {
@@ -1116,6 +1163,9 @@ extern "C" fn rt_table_new(
         }
         if !write_raw_u64(out_handle, id) {
             return err_code(TrapCode::Panic);
+        }
+        if let Some(trace) = &mut host.collection_trace {
+            trace.create(CollectionHandle::Table(id));
         }
         ok()
     })
@@ -1932,21 +1982,11 @@ extern "C" fn rt_table_retain_mut(
             let Some(buf) = host.buffers.get_mut(&tbl_handle) else {
                 return err_code(TrapCode::StaleHandle);
             };
-            let mut write = 0u32;
-            for (read, &alive) in keep.iter().enumerate() {
-                if alive {
-                    if write as usize != read
-                        && (buf.read(read as u32, row_buf.as_mut_ptr(), elem_size as u32).is_err()
-                            || buf.write(write, row_buf.as_bytes().as_ptr(), elem_size as u32).is_err())
-                    {
-                        return err_code(TrapCode::Panic);
-                    }
-                    write += 1;
-                }
-            }
-            buf.len = write;
-            buf.sync_shadow_len(&mut host.shadow);
-            ok()
+            let discarded = match buf.retain(&host.module, &keep, &mut host.shadow) {
+                Ok(discarded) => discarded,
+                Err(code) => return err_code(code),
+            };
+            host.release_collections(discarded, true)
         })
         .unwrap_or_else(|| err_code(TrapCode::Panic));
     }

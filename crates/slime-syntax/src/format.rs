@@ -15,19 +15,24 @@ use crate::ast::{
     TypeAliasItem, TypeExpr, TypeKind, UnaryOp, UseItem, UseSuffix, UseTree, Visibility,
     WhereClause, WherePredicate,
 };
-use crate::parser::parse;
+use crate::{parse_with_edition, Edition};
 use slime_diagnostics::{Diagnostic, FileId};
 
 /// Formats a parsed [`Module`] into canonical Slime source text.
 pub fn format_module(module: &Module) -> String {
-    let mut f = Formatter::new();
+    let mut f = Formatter::new(module.edition);
     f.fmt_module(module);
     f.out
 }
 
 /// Parses and formats Slime source text, returning errors if parsing failed.
 pub fn format_source(source: &str) -> Result<String, Vec<Diagnostic>> {
-    let parsed = parse(FileId(0), source);
+    format_source_with_edition(source, Edition::default())
+}
+
+/// Format with the same grammar as the source package.
+pub fn format_source_with_edition(source: &str, edition: Edition) -> Result<String, Vec<Diagnostic>> {
+    let parsed = parse_with_edition(FileId(0), source, edition);
     if parsed.diagnostics.has_errors() {
         return Err(parsed.diagnostics.into_vec());
     }
@@ -35,13 +40,15 @@ pub fn format_source(source: &str) -> Result<String, Vec<Diagnostic>> {
 }
 
 struct Formatter {
+    edition: Edition,
     out: String,
     indent: usize,
 }
 
 impl Formatter {
-    fn new() -> Self {
+    fn new(edition: Edition) -> Self {
         Self {
+            edition,
             out: String::new(),
             indent: 0,
         }
@@ -637,6 +644,14 @@ impl Formatter {
             self.out.push(' ');
             self.fmt_needs(needs);
         }
+        if let Some(fixture) = &t.replay {
+            self.out.push_str(" replay ");
+            write_escaped_string(&mut self.out, fixture);
+        }
+        if let Some(expected) = &t.releases {
+            self.out.push_str(" releases ");
+            write_escaped_string(&mut self.out, expected);
+        }
         self.out.push(' ');
         self.fmt_block(&t.body);
         self.out.push('\n');
@@ -861,6 +876,11 @@ impl Formatter {
             self.out.push('(');
         }
         match &expr.kind {
+            ExprKind::Literal(Literal::String(s)) if self.edition == Edition::V05 => {
+                self.out.push('"');
+                write_string_content(&mut self.out, s, true);
+                self.out.push('"');
+            }
             ExprKind::Literal(lit) => self.fmt_literal(lit),
             ExprKind::Path(path) => self.fmt_path(path),
             ExprKind::EnumShorthand { name, args } => {
@@ -1199,24 +1219,7 @@ impl Formatter {
                 self.out.push('"');
                 for part in parts {
                     match part {
-                        FormatPart::Literal(s) => {
-                            for ch in s.chars() {
-                                match ch {
-                                    '{' => self.out.push_str("{{"),
-                                    '}' => self.out.push_str("}}"),
-                                    '"' => self.out.push_str("\\\""),
-                                    '\\' => self.out.push_str("\\\\"),
-                                    '\n' => self.out.push_str("\\n"),
-                                    '\r' => self.out.push_str("\\r"),
-                                    '\t' => self.out.push_str("\\t"),
-                                    '\0' => self.out.push_str("\\0"),
-                                    c if c.is_control() => {
-                                        let _ = write!(self.out, "\\u{{{:x}}}", c as u32);
-                                    }
-                                    c => self.out.push(c),
-                                }
-                            }
-                        }
+                        FormatPart::Literal(s) => write_string_content(&mut self.out, s, true),
                         FormatPart::Expr { expr, spec, .. } => {
                             self.out.push('{');
                             self.fmt_expr(expr, ExprCtx::Normal);
@@ -1529,8 +1532,15 @@ fn expr_prec(expr: &Expr) -> u8 {
 
 fn write_escaped_string(out: &mut String, s: &str) {
     out.push('"');
+    write_string_content(out, s, false);
+    out.push('"');
+}
+
+fn write_string_content(out: &mut String, s: &str, interpolate: bool) {
     for ch in s.chars() {
         match ch {
+            '{' if interpolate => out.push_str("{{"),
+            '}' if interpolate => out.push_str("}}"),
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
@@ -1543,7 +1553,6 @@ fn write_escaped_string(out: &mut String, s: &str) {
             c => out.push(c),
         }
     }
-    out.push('"');
 }
 
 fn write_escaped_char(out: &mut String, ch: char) {

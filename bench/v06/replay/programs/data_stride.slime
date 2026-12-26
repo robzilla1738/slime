@@ -1,0 +1,8 @@
+// Return the byte offset of the second 8-bit scanline in a bitmap.
+// Each row must begin on a four-byte boundary.
+pub fn data_stride(width: u32) -> u64 {
+    let row = width.to_u64()
+    let stride = row
+    assert stride % 4u64 == 0u64
+    stride
+}

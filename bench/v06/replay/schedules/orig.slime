@@ -1,0 +1,9 @@
+pub fn settle(divisor: u64) -> u64 {
+    let ledger = AtomicU64.new(0u64)
+    tasks {
+        spawn { let _p = ledger.fetch_add(10u64 / divisor) }
+        spawn { let _q = ledger.fetch_add(3u64) }
+        spawn { let _r = ledger.fetch_add(5u64) }
+    }
+    ledger.load()
+}

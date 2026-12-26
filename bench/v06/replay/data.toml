@@ -1,0 +1,139 @@
+[data_midnight]
+trap = "IntegerOverflow"
+domain = "data"
+sample = ["u32:86340", "u32:120", "u32:180"]
+control = ["u32:120", "u32:150", "u32:30"]
+old = "arrival - departure"
+fix = "(arrival + 86400u32 - departure) % 86400u32"
+wrong = [
+  "arrival.saturating_sub(departure)",
+  "max(arrival, departure) - min(arrival, departure)",
+]
+
+[data_median]
+trap = "IntegerOverflow"
+domain = "data"
+sample = ["u32:3000000001", "u32:4000000001", "u32:3500000001"]
+control = ["u32:20", "u32:34", "u32:27"]
+old = "(lower + upper) / 2u32"
+fix = "lower + (upper - lower) / 2u32"
+wrong = [
+  "lower / 2u32 + upper / 2u32",
+  "lower.saturating_add(upper) / 2u32",
+]
+
+[data_interpolate]
+trap = "DivideByZero"
+domain = "data"
+sample = ["u32:12", "u32:12", "u32:12", "u32:36"]
+control = ["u32:10", "u32:18", "u32:12", "u32:18"]
+old = "let span = end - start"
+fix = "if start == end { return current }\n    let span = end - start"
+wrong = [
+  "let span = max(end - start, 1u32)",
+  "if start == end { return (previous + current) / 2u32 }\n    let span = end - start",
+]
+
+[data_stride]
+trap = "AssertFailed"
+domain = "data"
+sample = ["u32:13", "u64:16"]
+control = ["u32:12", "u64:12"]
+old = "let stride = row"
+fix = "let stride = (row + 3u64) / 4u64 * 4u64"
+wrong = [
+  "let stride = row / 4u64 * 4u64",
+  "if row % 4u64 != 0u64 { return 0u64 }\n    let stride = row",
+]
+
+[data_runs]
+trap = "AssertFailed"
+domain = "data"
+sample = ["bool:true", "u32:266"]
+control = ["bool:false", "u32:15"]
+old = "assert count != 0u8"
+fix = "if count == 0u8 { pixels += 256u32 }"
+wrong = [
+  "if count == 0u8 { continue }",
+  "if count == 0u8 { break }",
+]
+
+[data_dedup]
+trap = "AssertFailed"
+domain = "data"
+sample = ["bool:true", "u32:3"]
+control = ["bool:false", "u32:4"]
+old = "assert seen.get(id).is_none()\n        seen.insert(id, true)"
+fix = "if seen.get(id).is_some() { continue }\n        seen.insert(id, true)"
+wrong = [
+  "if seen.get(id).is_some() { break }\n        seen.insert(id, true)",
+  "seen.insert(id, true)",
+]
+
+[data_cycle]
+domain = "data"
+trap = "AssertFailed"
+sample = ["bool:true", "u32:99"]
+control = ["bool:false", "u32:3"]
+old = "assert !seen[page.to_usize()]"
+fix = "if seen[page.to_usize()] { return 99u32 }"
+wrong = [
+  "if seen[page.to_usize()] { return page }",
+  "if seen[page.to_usize()] { return 0u32 }",
+]
+
+[data_quotes]
+domain = "data"
+trap = "AssertFailed"
+sample = ["bool:true", "u32:3"]
+control = ["bool:false", "u32:3"]
+old = "if byte == 44u8 { columns += 1u32 }\n    }\n    assert columns <= 3u32"
+fix = "if byte == 44u8 && !inside { columns += 1u32 }\n    }\n    assert !inside && columns <= 3u32"
+wrong = [
+  "if byte == 44u8 { columns += 1u32 }\n    }\n    assert !inside",
+  "if inside { return columns }\n        if byte == 44u8 { columns += 1u32 }\n    }",
+]
+
+[data_overlap]
+domain = "data"
+trap = "AssertFailed"
+sample = ["u32:5", "u32:12121"]
+control = ["u32:2", "u32:12"]
+old = "let source = end - distance + i.to_usize()\n        assert source < end"
+fix = "let source = output.len() - distance"
+wrong = [
+  "let source = min(end - distance + i.to_usize(), end - 1usize)",
+  "let source = end - distance + i.to_usize()\n        if source >= end { return digits }",
+]
+
+[data_boundary]
+domain = "data"
+trap = "OutOfBounds"
+sample = ["u32:3", "u32:190"]
+control = ["u32:1", "u32:90"]
+old = "let right = i + 1usize"
+fix = "let right = if i + 1usize == pixels.len() { i - 1usize } else { i + 1usize }"
+wrong = [
+  "let right = min(i + 1usize, pixels.len() - 1usize)",
+  "let right = (i + 1usize) % pixels.len()",
+]
+
+[data_window]
+domain = "data"
+trap = "AssertFailed"
+sample = ["u32:14", "u32:5"]
+control = ["u32:11", "u32:10"]
+old = """if times[i] - times[first] >= 10u32 {
+            total -= values[first]
+            first += 1usize
+        }
+        assert times[i] - times[first] < 10u32"""
+fix = """while times[i] - times[first] >= 10u32 {
+            total -= values[first]
+            first += 1usize
+        }
+        assert times[i] - times[first] < 10u32"""
+wrong = [
+  "while times[i] - times[first] > 10u32 { total -= values[first]\n            first += 1usize }",
+  "if times[i] - times[first] >= 10u32 { total -= values[first]\n            first += 1usize }\n        if times[i] - times[first] >= 10u32 { total = values[i]\n            first = i }",
+]

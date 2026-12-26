@@ -1,0 +1,79 @@
+# Build Slime distributions
+
+Run these commands from the repository root on the target host. Both scripts
+package a stripped native `slime` binary and the sources it needs for native
+and browser builds. The target toolchain and system libraries stay on the
+host. Neither script publishes a release.
+
+| Script | Source and contents | Hosts | Compressed archive limit |
+|---|---|---|---:|
+| `package_toolchain.sh` | Uses the current checkout and normally reuses an existing `target/release/slime`. Stages the CLI, runtime sources, Slime skill, license and `SHA256SUMS` for extraction checks. Set `SLIME_DIST_OUT` to retain the verified archive and checksum. | Linux x86-64 and ARM64, macOS x86-64 and ARM64 | Fewer than 15,728,640 bytes (15 MiB) |
+| `package-kit.sh` | Builds from a clean committed `HEAD` with `git archive` and Cargo `--locked --offline`. The filename includes the compiler version and abbreviated commit, and the kit records the full commit. Adds the standard library, examples, sample packages, docs, tools, notices and `files.sha256`. Linux also gets the Lens embedding SDK. Writes the archive and its `.sha256` sidecar to `dist/` after the extracted smoke test. | Linux x86-64 with glibc, macOS ARM64 | Fewer than 10,000,000 bytes (10 MB decimal) |
+
+## Prerequisites
+
+- Use Rust and Cargo suitable for the checkout (`slime-cli` declares Rust
+  1.98 or newer) and LLVM/Clang 23 with LLD 23. Put `clang`, `clang++` and
+  `wasm-ld` on `PATH`. Have Bash, Git, tar/gzip, a SHA-256 utility, `ar`
+  and `strip`. Use Node 24 for the checks and Python 3 for kit packaging
+  and smoke tests.
+- On Debian or Ubuntu Linux, provide `build-essential` and `binutils` for
+  the native tools and libc/C++ headers. The LLVM packages used by CI are
+  `llvm-23`, `clang-23`, `lld-23` and `libclang-rt-23-dev`. Put
+  `/usr/lib/llvm-23/bin` first on `PATH` so the unversioned tools resolve
+  to that installation.
+- For the Linux kit, install `libdeflate-dev`. The script builds the
+  gzip encoder with `cc -std=c11` and `-ldeflate`, and verifies the gzip
+  round trip before extraction. It also enables fat LTO and one codegen
+  unit for the Rust release compiler while retaining unwinding and the
+  compiler backends. This configuration applies to the Linux kit build.
+- On macOS, install the Xcode Command Line Tools for the SDK, system
+  linker, `strip` and `codesign`. Put LLVM 23 and LLD 23 before the
+  Xcode tools on `PATH`. CI installs Homebrew `llvm@23` and `lld`
+  and checks both major versions. The Mac kit uses the usual Cargo
+  release profile, Python gzip and ad hoc signing.
+
+## Build and check
+
+For the toolchain verification archive, first rebuild the checkout's CLI.
+
+```fish
+cargo build --locked --release -p slime-cli
+bash tools/dist/package_toolchain.sh --verify
+```
+
+`--verify` extracts the archive, checks its hashes, then runs the guide
+and package smoke test in a temporary directory with an isolated home.
+`--verify-compute` adds a WebAssembly compute build and exercises its CPU
+binding in Node. `--verify-preview` rebuilds the CLI and adds compiler
+identity, test-plan, edition, replay, native reuse and audio cartridge
+checks. Preview needs Chrome or Chromium at one of the paths detected by
+the audio test and a C/C++ toolchain. These checks use the host tools and
+local fixtures.
+
+To retain the archive for `tools/dist/install.sh`, set `SLIME_DIST_OUT` to
+an output directory. The script writes `slime-<version>-<target>.tar.gz`
+and its `.sha256` sidecar after the checks pass. Setting the directory
+without a verification flag selects `--verify`. Relative paths resolve
+from the directory where you invoke the script.
+
+```fish
+env SLIME_DIST_OUT=dist/toolchain bash tools/dist/package_toolchain.sh --verify
+```
+
+For a distributable kit, check out the intended commit with no tracked
+modifications. Populate the Cargo dependency cache before going offline,
+then run the wrapper for your host.
+
+```fish
+cargo fetch --locked
+bash tools/dist/package-linux.sh
+```
+
+On macOS ARM64 use `bash tools/dist/package-macos.sh` in place of the
+Linux wrapper. The kit build uses the archived commit and cached Cargo
+dependencies. It checks the extracted kit outside the checkout, including
+its manifest, generated C client, bundled browser output, offline
+dependencies and upgrades. After delivery, verify the archive digest
+from a trusted channel before extraction, then run the installed
+`bin/slime-verify` and `bin/slime-smoke`.

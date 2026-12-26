@@ -35,3 +35,31 @@ assert(!fs.existsSync(path.join(directory, "reference")));
 fs.appendFileSync(path.join(directory, "task/TASK.md"), "modified");
 assert.throws(() => verify("development"), /TASK.md/);
 console.log("Isolated Lens development payload passed", result);
+
+// Exercise the actual GNU tar SDK branch as well as the development refusal.
+// The outer archive here is a minimal fixture, never a published toolchain.
+if (process.platform === "linux" && process.arch === "x64") {
+  const holder = scratch();
+  const kit = path.join(holder, name);
+  fs.mkdirSync(path.join(kit, "bin"), { recursive: true });
+  fs.copyFileSync(path.join(prefix, "bin/slime"), path.join(kit, "bin/slime"));
+  fs.writeFileSync(path.join(kit, "revision"), revision + "\n");
+  const epoch = run("git", ["show", "-s", "--format=%ct", revision], root).toString().trim();
+  const installed = installLens(kit, epoch);
+  const command = path.join(kit, "bin/slime-lens");
+  const summary = JSON.parse(run(command, ["verify"]));
+  assert.equal(summary.origin.mode, "sdk-member");
+  assert.equal(summary.origin.revision, revision);
+  assert.equal(summary.origin.compiler_sha256, digest(path.join(kit, "bin/slime")));
+  assert.deepEqual(JSON.parse(run(command, ["smoke"])).clients, result.clients);
+  const outer = path.join(holder, "kit.tar.gz");
+  run("tar", ["-czf", outer, name], holder);
+  const inner = build(scratch(), outer, digest(outer));
+  assert.equal(digest(inner), summary.archive_sha256);
+  assert.equal(digest(inner), digest(path.join(installed, "lens-embed.tar.gz")));
+  fs.appendFileSync(path.join(kit, "bin/slime"), "modified");
+  assert.throws(() => run(command, ["verify"]), error => error.stderr.toString().includes("AssertionError"));
+  run("tar", ["-czf", outer, name], holder);
+  assert.throws(() => build(scratch(), outer, digest(outer)), /SDK compiler or revision changed/);
+  console.log("Linux Lens SDK member verified", summary);
+}

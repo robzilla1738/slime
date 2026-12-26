@@ -1,0 +1,71 @@
+W2 packed columns filter sanitizer verification
+macOS 27.2.1 arm64, Homebrew clang 23.1.8, -mcpu=apple-m1.
+All four published artifact digests and sizes match the schema-1 receipt.
+
+Frozen object + sanitized C harness: 143,617 cases passed (exit 0).
+Instrumented generated IR + sanitized C harness: 143,617 cases passed (exit 0).
+Both positive runs had empty stderr. The harness checks all five survivor
+words, stable order, final length, and unchanged buffer addresses and capacity.
+
+Generated IR coverage: marked all 25 definitions sanitize_address and ran
+clang's ASan pass at -O2. In the resulting alternating_copy.i block, each of
+the three vector loads and stores has first/last-byte shadow checks. The
+failure edges call __asan_report_load_n (four 32-byte and two 16-byte checks)
+and __asan_report_store_n (four 16-byte and two 8-byte checks). The linked IR
+object references load_n and store_n. UBSan instrumentation is in the C
+harness, whose object references its out_of_bounds, pointer_overflow and
+type_mismatch handlers. The frozen object is unchanged and is exercised
+through the same instrumented C harness. Leak detection was disabled.
+
+Tail negative control (SIGABRT): removed the full-chunk gate.
+AddressSanitizer: heap-buffer-overflow
+READ of size 32
+
+Phase negative control (SIGABRT): inverted the alternating parity selector.
+Assertion failed: (!memcmp(expected[i], pos + 2*i, 2*sizeof(float))), function check, file column-masks.c, line 52.
+
+Commands from the repository root (fish)
+
+set input target/w2-next/packed-cols
+set scratch (mktemp -d target/w2-next/masks.XXXXXX)
+set clang /opt/homebrew/opt/llvm/bin/clang
+ulimit -c 0
+python3 -c '
+import re, sys
+from pathlib import Path
+source, scratch = map(Path, sys.argv[1:])
+ir, defs = re.subn(r"^(define .*?) \{$", r"\1 sanitize_address {", source.read_text(), flags=re.M)
+assert defs == 25
+(scratch / "original.ll").write_text(ir)
+for name, old, new in [
+    ("tail", "  %alt_full = and i1 %alt_mask, %is_full", "  %alt_full = or i1 %alt_mask, false"),
+    ("phase", "  %alt_even = trunc i64 %mask_next to i1", "  %alt_even_original = trunc i64 %mask_next to i1\n  %alt_even = xor i1 %alt_even_original, true"),
+]:
+    assert ir.count(old) == 1
+    (scratch / (name + ".ll")).write_text(ir.replace(old, new))
+' "$input/w2_columns_filter.ll" "$scratch"
+$clang -std=c11 -O2 -Wall -Wextra -Werror -ffp-contract=off -fsanitize=address,undefined -fno-sanitize-recover=all -I"$input" -c bench/v06/retire/column-masks.c -o "$scratch/harness.o"
+$clang -fsanitize=address,undefined "$scratch/harness.o" "$input/libw2_columns_filter.o" -o "$scratch/frozen-object"
+for case in original tail phase
+    $clang -O2 -mcpu=apple-m1 -fsanitize=address,undefined -fno-sanitize-recover=all -S -emit-llvm "$scratch/$case.ll" -o "$scratch/$case-checked.ll"
+    $clang -O0 -mcpu=apple-m1 -c "$scratch/$case-checked.ll" -o "$scratch/$case-checked.o"
+    $clang -fsanitize=address,undefined "$scratch/harness.o" "$scratch/$case-checked.o" -o "$scratch/$case"
+end
+/opt/homebrew/opt/llvm/bin/llvm-nm -u "$scratch/original-checked.o" | rg 'asan_report_(load|store)'
+/opt/homebrew/opt/llvm/bin/llvm-nm -u "$scratch/harness.o" | rg ubsan
+for case in frozen-object original tail phase
+    env ASAN_OPTIONS=symbolize=0:detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 "$scratch/$case"
+end
+
+SHA-256
+04f3a4ad9c6c7c72e0dbb6342002fb0f7c062a1cdbe9558172d5c35b6bbeb88d  target/w2-next/packed-cols/w2_columns_filter.h
+85630dcee9b363915b042c884ffdbbc6df62ab13a5cbb64c02d71ff69d1a2232  target/w2-next/packed-cols/w2_columns_filter.ll
+473deb382cfa791eab52a4ef216ff7d46b82f7be6be107f548a9d4597a26fed0  target/w2-next/packed-cols/libw2_columns_filter.o
+b8a98b9157e7b11b2959b912ea449cfd01319cd089d9483435a7f6e3f9c4cfe3  target/w2-next/packed-cols/w2_columns_filter.slime-native.json
+615438455b592f8ce8d7ed34f7d8305147b64db3beb662de0102b21977915d6e  bench/v06/retire/column-masks.c
+a482b54109533f60301491725166161a18353ca15758da907bd5cc0abec11348  target/w2-next/masks.jpwsvY/original.ll
+328217d60649c446f87dda2aed2a447b071d2bbc5cc939fa5a88acfd47b442a7  target/w2-next/masks.jpwsvY/original-checked.ll
+1ef6f3563c2b0f1fb534b888cba7fe7c1246e73fb88f878bac9eeae5944af7ad  target/w2-next/masks.jpwsvY/original-checked.o
+7824e389effecd6b2e499575135b4e2ef8396dda645377541d1433007f9d8e5a  target/w2-next/masks.jpwsvY/tail.ll
+9d5345d1be8264a16376c4cc30985379573c27ea25cb6892ee62e553ae90c48a  target/w2-next/masks.jpwsvY/phase.ll
+a17b0f4347f64cd891b4066984d0ae208b30c0a7b82ff4e685de259e473bdd22  target/w2-next/masks.jpwsvY/harness.o

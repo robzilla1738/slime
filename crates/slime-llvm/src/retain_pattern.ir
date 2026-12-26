@@ -1,0 +1,27 @@
+; Estimate branch predictability from 32 decisions. Runs with few changes
+; and short repeating patterns favor skipping unnecessary stores. The result
+; selects a loop only. Both loops still evaluate the actual predicate.
+define internal i1 @__slime_retain_irregular(i32 %bits) alwaysinline nounwind #0 {
+entry:
+  %adjacent = lshr i32 %bits, 1
+  %different = xor i32 %bits, %adjacent
+  %bounded = and i32 %different, 2147483647
+  %changes = call i32 @llvm.ctpop.i32(i32 %bounded)
+  %varied = icmp uge i32 %changes, 9
+  br i1 %varied, label %period, label %regular
+period:
+  %lag = phi i32 [ 2, %entry ], [ %next, %advance ]
+  %shifted = lshr i32 %bits, %lag
+  %diff = xor i32 %shifted, %bits
+  %window = and i32 %diff, 65535
+  %repeat = icmp eq i32 %window, 0
+  br i1 %repeat, label %regular, label %advance
+advance:
+  %next = add nuw i32 %lag, 1
+  %more = icmp ule i32 %next, 16
+  br i1 %more, label %period, label %irregular
+regular:
+  ret i1 false
+irregular:
+  ret i1 true
+}

@@ -138,6 +138,28 @@ pub struct Manifest {
 }
 
 impl Manifest {
+    /// Find the manifest that owns a source path. A virtual workspace boundary
+    /// stops discovery, so an enclosing package never supplies its edition.
+    pub fn for_source(path: &Path) -> Result<Option<(PathBuf, Self)>, String> {
+        let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+        for dir in path.ancestors().skip(1) {
+            let manifest = dir.join("slime.toml");
+            if manifest.is_file() {
+                let package = Self::load(&manifest)?;
+                return Ok(package.package.is_some().then(|| (dir.to_owned(), package)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Loose files retain the original 0.4 grammar.
+    pub fn source_edition(path: &Path) -> Result<Edition, String> {
+        Ok(Self::for_source(path)?
+            .and_then(|(_, manifest)| manifest.package)
+            .map(|pkg| pkg.edition)
+            .unwrap_or_default())
+    }
+
     /// Loads and validates `slime.toml` from `manifest_path`.
     pub fn load(manifest_path: &Path) -> Result<Self, String> {
         let text = fs::read_to_string(manifest_path)

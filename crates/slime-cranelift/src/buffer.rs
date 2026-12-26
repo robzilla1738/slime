@@ -104,6 +104,57 @@ impl Buffer {
         shadow.resize_heap(self.shadow_id, self.len as usize * self.stride, true);
     }
 
+    /// Ignore spare capacity. A moved or compacted row can leave stale bytes
+    /// beyond the live prefix, including handles now owned by another value.
+    pub(super) fn owned_handles(
+        &self,
+        module: &Module,
+        rows: impl Iterator<Item = u32>,
+        out: &mut Vec<CollectionHandle>,
+    ) -> Result<(), TrapCode> {
+        if self.len == 0 || !crate::layout::type_contains_table(module, &self.elem) {
+            return Ok(());
+        }
+        let mut slots = Vec::new();
+        crate::layout::collection_slots(module, &self.elem, 0, &mut slots);
+        for i in rows {
+            let row = &self.data.as_bytes()[self.range(i, self.stride as u32)?];
+            for slot in &slots {
+                slot.collect(row, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Extract discarded owners before compaction overwrites them. Survivors
+    /// move into the live prefix, so their original bytes must never be dropped.
+    pub(super) fn retain(
+        &mut self,
+        module: &Module,
+        keep: &[bool],
+        shadow: &mut ShadowVerifier,
+    ) -> Result<Vec<CollectionHandle>, TrapCode> {
+        if keep.len() != self.len as usize {
+            return Err(TrapCode::Panic);
+        }
+        let mut discarded = Vec::new();
+        let dead = (0..self.len).filter(|&i| !keep[i as usize]);
+        self.owned_handles(module, dead, &mut discarded)?;
+        let mut write = 0;
+        for (read, &alive) in keep.iter().enumerate() {
+            if alive {
+                if write != read {
+                    let range = read * self.stride..(read + 1) * self.stride;
+                    self.data.as_bytes_mut().copy_within(range, write * self.stride);
+                }
+                write += 1;
+            }
+        }
+        self.len = write as u32;
+        self.sync_shadow_len(shadow);
+        Ok(discarded)
+    }
+
     fn range(&self, i: u32, len: u32) -> Result<std::ops::Range<usize>, TrapCode> {
         if i >= self.len {
             return Err(TrapCode::OutOfBounds);
@@ -386,6 +437,126 @@ mod tests {
             elem_type: tt,
         });
         m
+    }
+
+    #[test]
+    fn release_visits_rows_in_order_and_children_before_parents() {
+        let mut module = buffer_module();
+        for level in 1..=2 {
+            module.table_types.push(TableTypeDef {
+                buffer: Some(BufferLayout { narrow_bits: None }),
+                id: ElemTypeId(level),
+                name: format!("level{level}"),
+                elem_ty: Type::Table(ElemTypeId(level - 1)),
+            });
+            module.tables.push(TableDef {
+                id: TableId(level),
+                name: format!("level{level}"),
+                elem_type: ElemTypeId(level),
+            });
+        }
+        let make = |level: u32| {
+            let ty = &module.table_types[level as usize].elem_ty;
+            TableInstance::new(level, None, vec![("value".into(), ty.clone())], 2)
+        };
+        let mut root = make(2);
+        for i in 0..2 {
+            let mut row = make(1);
+            for j in 0..2 {
+                let mut leaf = make(0);
+                leaf.insert(Value::U32(2 * i + j)).expect("leaf");
+                row.insert(Value::Table(leaf)).expect("nested owner");
+            }
+            root.insert(Value::Table(row)).expect("row");
+        }
+        let mut host = JitHostState::new_with_verify(Arc::new(module), true).expect("host");
+        let id = host.register_table(&root).expect("tree");
+        // Read the ABI rows independently of the release traversal. Allocation
+        // order differs from row order because registration uses a stack.
+        let children = |id| {
+            let buf = &host.buffers[&id];
+            [0, 1].map(|i| {
+                let bytes = &buf.data.as_bytes()[buf.range(i, 8).expect("handle")];
+                u64::from_ne_bytes(bytes.try_into().expect("handle bytes"))
+            })
+        };
+        let base = |id| host.buffers[&id].data.as_bytes().as_ptr() as usize;
+        let mut expected = Vec::new();
+        for row in children(id) {
+            for leaf in children(row) {
+                expected.push(base(leaf));
+            }
+            expected.push(base(row));
+        }
+        expected.push(base(id));
+        let unique: std::collections::HashSet<_> = expected.iter().collect();
+        assert_eq!(unique.len(), 7);
+        host.release_tables(&[id, id]);
+        assert_eq!(host.shadow.freed_bases(), expected);
+        assert!(host.buffers.is_empty());
+        assert_eq!((host.drop_count, host.free_count), (0, 0));
+    }
+
+    #[test]
+    fn release_follows_only_live_owners_after_retain_and_move() {
+        use slime_mir::{EnumDef, EnumId, VariantDef};
+
+        let mut m = buffer_module();
+        let span = Span::new(0, 0, 1);
+        let id = EnumId(0);
+        m.enums.push(EnumDef {
+            id,
+            name: "Row".into(),
+            variants: vec![
+                VariantDef { name: "Owned".into(), payload: vec![Type::Table(ElemTypeId(0))], span },
+                VariantDef { name: "Number".into(), payload: vec![Type::U64], span },
+            ],
+            is_copy: false,
+            span,
+        });
+        m.table_types.push(TableTypeDef {
+            buffer: Some(BufferLayout { narrow_bits: None }),
+            id: ElemTypeId(1),
+            name: "rows".into(),
+            elem_ty: Type::Enum(id),
+        });
+        m.tables.push(TableDef { id: TableId(1), name: "rows".into(), elem_type: ElemTypeId(1) });
+        let mut child = TableInstance::new(0, None, m.soa_columns_for(&Type::U32), 1);
+        child.insert(Value::U32(17)).expect("child");
+        let mut rows = TableInstance::new(1, None, m.soa_columns_for(&Type::Enum(id)), 3);
+        let mut host = JitHostState::new_with_verify(Arc::new(m), true).expect("verified host");
+        let external = host.register_table(&child).expect("independent owner");
+        // Number has exactly the bits of a live handle at the same ABI offset.
+        for (variant, payload) in [
+            (0, Value::Table(child.clone())),
+            (1, Value::U64(external)),
+            (0, Value::Table(child)),
+        ] {
+            rows.insert(Value::Enum { id, variant, payload: vec![payload] }).expect("row");
+        }
+        let parent = host.register_table(&rows).expect("parent");
+        assert_eq!(host.buffers.len(), 4);
+        let buf = host.buffers.get_mut(&parent).expect("parent buffer");
+        let dead = buf.retain(&host.module, &[false, true, true], &mut host.shadow).expect("retain");
+        assert_eq!(host.release_collections(dead, true), ok());
+        assert_eq!(host.buffers.len(), 3);
+        let buf = host.buffers.get_mut(&parent).expect("parent buffer");
+        let mut moved = Vec::new();
+        buf.owned_handles(&host.module, 1..2, &mut moved).expect("survivor");
+        buf.pop(HandleValue { table_id: 1, slot: 1, gen: 1 }, std::ptr::null_mut(), &mut host.shadow)
+            .expect("move survivor out");
+        assert_eq!(host.release_collections([CollectionHandle::Table(parent)], true), ok());
+        assert_eq!(host.buffers.len(), 2);
+        assert_eq!(host.release_collections(moved, true), ok());
+        assert!(host.fetch_table(external).is_some());
+        assert_eq!((host.drop_count, host.free_count), (3, 3));
+
+        // A temporary host argument must relinquish all of its nested handles
+        // without creating any program-visible drops, even after a second release.
+        let temp = host.register_table(&rows).expect("temporary tree");
+        host.release_tables(&[temp, temp, external]);
+        assert!(host.buffers.is_empty());
+        assert_eq!((host.drop_count, host.free_count), (3, 3));
     }
 
     #[test]

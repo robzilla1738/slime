@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 semver = "1"
+sha2 = { version = "0.10.9", default-features = false }
 slime-check = { path = "../slime-check" }
 slime-diagnostics = { path = "../slime-diagnostics" }
 slime-gpu = { path = "../slime-gpu" }
@@ -16,6 +17,10 @@ slime-interop = { path = "../slime-interop" }
 slime-lower = { path = "../slime-lower" }
 slime-mir = { path = "../slime-mir" }
 slime-syntax = { path = "../slime-syntax" }
+
+# Enable SHA-2 hardware dispatch on ARM hosts with supported assemblers.
+[target.'cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))'.dependencies]
+sha2 = { version = "0.10.9", default-features = false, features = ["asm"] }
 
 [dev-dependencies]
 slime-vm = { path = "../slime-vm" }

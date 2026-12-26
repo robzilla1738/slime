@@ -1,0 +1,21 @@
+// A full batch publishes its owned records. If it ends early, publish
+// the remaining owned rows too, and return the number of bytes delivered.
+fn flush(take queue: Vec<String>) -> u32 {
+    let mut bytes = 0u32
+    for row in queue { bytes += row.len().to_u32() }
+    bytes
+}
+
+pub fn pending_flush(rows: u32) -> u32 {
+    let mut queue: Vec<String> = Vec.new()
+    let mut delivered = 0u32
+    for _ in 0u32..rows {
+        queue.push(String.from("abc"))
+        if queue.len() == 3usize {
+            delivered += flush(take queue)
+            queue = Vec.new()
+        }
+    }
+    assert queue.is_empty()
+    delivered
+}

@@ -272,26 +272,17 @@ pub(super) extern "C" fn rt_columns_new(
             return err_code(TrapCode::Panic);
         }
         host.columns.insert(id, entry);
+        if let Some(trace) = &mut host.collection_trace {
+            trace.create(CollectionHandle::Columns(id));
+        }
         ok()
     })
     .unwrap_or_else(|| err_code(TrapCode::Panic))
 }
 
 pub(super) extern "C" fn rt_drop_columns(ctx: *mut JitContext, handle: u64) -> u32 {
-    with_host_mut(ctx, |host| {
-        if handle != 0 {
-            if let Some(mut cols) = host.columns.remove(&handle) {
-                let st = cols.invalidate_bufs(&mut host.shadow, &host.module, RetireReason::Freed);
-                host.drop_count += 1;
-                host.free_count += 1;
-                if st != 0 {
-                    return st;
-                }
-            }
-        }
-        ok()
-    })
-    .unwrap_or_else(|| err_code(TrapCode::Panic))
+    with_host_mut(ctx, |host| host.release_collections([CollectionHandle::Columns(handle)], true))
+        .unwrap_or_else(|| err_code(TrapCode::Panic))
 }
 
 pub(super) extern "C" fn rt_columns_len(
@@ -1185,6 +1176,9 @@ pub(super) extern "C" fn rt_table_into_columns(
             return err_code(TrapCode::Panic);
         }
         host.columns.insert(id, entry);
+        if let Some(trace) = &mut host.collection_trace {
+            trace.convert(CollectionHandle::Table(tbl_handle), CollectionHandle::Columns(id));
+        }
         ok()
     })
     .unwrap_or_else(|| err_code(TrapCode::Panic))
@@ -1222,6 +1216,9 @@ pub(super) extern "C" fn rt_columns_into_table(
             return err_code(TrapCode::Panic);
         }
         host.tables.insert(id, HostTable { instance: tbl, elem_ty: cols.elem_ty });
+        if let Some(trace) = &mut host.collection_trace {
+            trace.convert(CollectionHandle::Columns(cols_handle), CollectionHandle::Table(id));
+        }
         ok()
     })
     .unwrap_or_else(|| err_code(TrapCode::Panic))

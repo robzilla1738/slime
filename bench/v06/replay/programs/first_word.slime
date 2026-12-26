@@ -1,0 +1,9 @@
+// Whitespace or the end of the line terminates a word.
+pub fn first_word(final_word: bool) -> u32 {
+    let line = if final_word { "winter" } else { "snow day" }
+    let mut i = 0usize
+    while line[i] != 32u8 {
+        i += 1usize
+    }
+    i.to_u32()
+}

@@ -1,0 +1,20 @@
+// An interrupted commit must roll back all of the current transaction.
+// A separately committed line from an earlier batch must survive.
+@linear
+struct Batch { baseline: u64, delta: u64 }
+
+fn settle(take batch: Batch, interrupted: bool, mut total: u64) {
+    let Batch { baseline, delta } = batch
+    if interrupted {
+        total -= delta
+    } else {
+        total += delta
+    }
+}
+
+pub fn batch_retry(interrupted: bool, cents: u64) -> u64 {
+    let mut total = 450u64
+    let batch = Batch { baseline: total, delta: cents }
+    settle(take batch, interrupted, mut total)
+    total
+}

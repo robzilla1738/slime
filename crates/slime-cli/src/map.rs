@@ -11,7 +11,7 @@ use slime_syntax::ast::{
     Attribute, CapabilityItem, EnumItem, ExternItem, FnItem, ImplItem, Item, ItemKind, ModItem,
     StructBody, StructItem, TraitItem, Visibility,
 };
-use slime_syntax::parse;
+use slime_syntax::{parse_with_edition, Edition};
 
 use crate::commands::json_escape;
 
@@ -28,6 +28,7 @@ pub(crate) struct MapArgs {
 
 #[derive(Clone, Debug)]
 struct PackageInfo {
+    edition: Edition,
     name: String,
     version: String,
     root: PathBuf,
@@ -163,8 +164,12 @@ impl MapArgs {
             }
             let source = fs::read_to_string(&abs_path)
                 .map_err(|e| format!("failed to read `{}`: {e}", abs_path.display()))?;
-            let pkg_name = owning_package(&packages, &abs_path);
-            files.push(map_single_file(rel, pkg_name, &source));
+            let pkg = owning_package(&packages, &abs_path);
+            let edition = match pkg {
+                Some(owner) => owner.edition,
+                None => Manifest::source_edition(&abs_path)?,
+            };
+            files.push(map_single_file(rel, pkg.map(|p| p.name.clone()), &source, edition));
         }
 
         if self.json {
@@ -274,6 +279,7 @@ fn discover_packages(root: &Path) -> Vec<PackageInfo> {
             .primary_entry(pkg_root)
             .map(|p| display_rel_path(root, &p));
         packages.push(PackageInfo {
+            edition: pkg.edition,
             name: pkg.name,
             version: pkg.version.to_string(),
             root: pkg_root.to_path_buf(),
@@ -310,12 +316,11 @@ fn collect_manifests(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn owning_package(packages: &[PackageInfo], file_path: &Path) -> Option<String> {
+fn owning_package<'a>(packages: &'a [PackageInfo], file_path: &Path) -> Option<&'a PackageInfo> {
     packages
         .iter()
         .filter(|pkg| file_path.starts_with(&pkg.root))
         .max_by_key(|pkg| pkg.root.as_os_str().len())
-        .map(|pkg| pkg.name.clone())
 }
 
 fn display_rel_path(base: &Path, path: &Path) -> String {
@@ -328,9 +333,9 @@ fn display_rel_path(base: &Path, path: &Path) -> String {
     }
 }
 
-fn map_single_file(path: String, package: Option<String>, source: &str) -> MappedFile {
+fn map_single_file(path: String, package: Option<String>, source: &str, edition: Edition) -> MappedFile {
     let sf = SourceFile::new(FileId(0), &path, source);
-    let parsed = parse(FileId(0), source);
+    let parsed = parse_with_edition(FileId(0), source, edition);
     let parse_errors = parsed.diagnostics.error_count();
     let items = parsed
         .module

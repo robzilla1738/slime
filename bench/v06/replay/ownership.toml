@@ -1,0 +1,97 @@
+[own_scratch]
+trap = "AssertFailed"
+domain = "cleanup"
+sample = ["u32:11", "u32:11"]
+control = ["u32:16", "u32:16"]
+old = "cursor -= bytes\n    assert cursor == before"
+fix = "assert cursor >= before + bytes\n    cursor = before"
+wrong = [
+  "cursor -= bytes",
+  "cursor = before / 8u32 * 8u32",
+]
+
+[own_pin]
+trap = "IntegerOverflow"
+domain = "cleanup"
+sample = ["bool:true", "u32:1103"]
+control = ["bool:false", "u32:3"]
+old = "resident -= bytes"
+fix = "if readers == 0u32 { resident -= bytes }"
+wrong = [
+  "resident = resident.saturating_sub(bytes)",
+  "if resident >= bytes { resident -= bytes }",
+]
+
+[own_route]
+trap = "OutOfBounds"
+domain = "ownership"
+sample = ["bool:true", "u32:5"]
+control = ["bool:false", "u32:5"]
+old = "rest[0usize..end]"
+fix = "rest[0usize..(end - start)]"
+wrong = [
+  "rest[0usize..min(end, rest.len())]",
+  "rest[start..min(end, rest.len())]",
+]
+
+[own_compact]
+trap = "Panic"
+domain = "cleanup"
+sample = ["bool:true", "u32:19"]
+control = ["bool:false", "u32:19"]
+old = "let _ = index.remove(dead.owner)"
+fix = "let _ = index.remove(dead.owner)\n        index.insert(rows.get(0u32).unwrap().owner, 0u32)"
+wrong = [
+  "let _ = index.remove(dead.owner)\n        index.insert(3u32, rows.len().to_u32() - 1u32)",
+  "let _ = index.remove(dead.owner)\n        if index[3u32] >= rows.len().to_u32() { return 0u32 }",
+]
+
+[own_backpressure]
+trap = "Panic"
+domain = "ownership"
+sample = ["bool:true", "u32:9"]
+control = ["bool:false", "u32:3"]
+old = "let _ = result.unwrap()"
+fix = "if let Err(unsent) = result { pending += unsent.len().to_u32() }"
+wrong = [
+  "if let Err(unsent) = result { pending = unsent.len().to_u32() }",
+  "if let Err(unsent) = result { pending += 1u32 }",
+]
+
+[own_replace]
+trap = "AssertFailed"
+domain = "cleanup"
+sample = ["bool:true", "u32:21"]
+control = ["bool:false", "u32:18"]
+old = "assert images[0usize].mips.is_empty()"
+fix = "images[0usize].mips.clear()\n        assert images[0usize].mips.is_empty()"
+wrong = [
+  "let _ = images[0usize].mips.pop()",
+  "images[0usize].mips.clear()\n        images[1usize].mips.clear()",
+]
+
+[own_checkout]
+trap = "Panic"
+domain = "ownership"
+sample = ["bool:true", "u32:10"]
+control = ["bool:false", "u32:17"]
+old = "returned += devices.remove(id).unwrap()"
+fix = "if let Some(capacity) = devices.remove(id) { returned += capacity }"
+wrong = [
+  "returned += devices[id]",
+  "let Some(capacity) = devices.remove(id) else { return 0u32 }\n        returned += capacity",
+]
+
+[own_spool]
+trap = "AssertFailed"
+domain = "ownership"
+sample = ["bool:true", "u32:345"]
+control = ["bool:false", "u32:3"]
+old = """let mut queue: Vec<String> = Vec.new()
+    while !spool.is_empty() { queue.push(spool.pop().unwrap()) }
+    assert queue[0usize].as_str() == "one""""
+fix = "let queue = spool\n    assert queue[0usize].as_str() == \"one\""
+wrong = [
+  "let mut queue: Vec<String> = Vec.new()\n    while !spool.is_empty() { queue.push(spool.pop().unwrap()) }",
+  "let mut queue: Vec<String> = Vec.new()\n    queue.push(spool.pop().unwrap())",
+]

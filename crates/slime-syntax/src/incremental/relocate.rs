@@ -77,7 +77,7 @@ fields! {
     ConstItem { name, ty, value }
     ExternItem { items; abi, is_block }
     TestParam { name, ty, span }
-    TestItem { name_span, params, needs, body; name }
+    TestItem { name_span, params, needs, body; name, replay, releases }
     Path { segments, span }
     PathSegment { ident, generics, span }
     TypeExpr { kind, span }

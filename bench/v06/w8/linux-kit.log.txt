@@ -1,0 +1,312 @@
+Recorded notices for 94 third-party packages
+Built /tmp/slime-kit.E2u18t/slime-0.0.6-91b7e292f984-linux-x86_64.tar.gz (9957790 bytes, sha256=8bc2345caa3a17cd6eabfc33278d1fd5207ece1851c2931b5048b88f43455f28)
+slime 0.0.6
+{
+  "archive": "/tmp/slime-kit-check.LcKetC/slime-0.0.6-91b7e292f984-linux-x86_64/share/slime/lens/lens-embed.tar.gz",
+  "archive_sha256": "77327b34c84a7d38a33ca27552e47c05a234de1e55799cd4f3493e43cf2822f2",
+  "origin": {
+    "mode": "sdk-member",
+    "revision": "91b7e292f9843f01efd65b061093c54d78c50a30",
+    "compiler_sha256": "3f75a8b58a01e23d5158f0a449f9a57d2f53e12ff6720aac6bbccea5bcf644fb"
+  }
+}
+Ubuntu clang version 23.1.8 (++20261215074230+8bd1f7f0e771-1~exp1~20261215074251.108)
+Ubuntu LLD 23.1.8
+Ubuntu LLD 23.1.8 (compatible with GNU linkers)
+v24.22.1
+Verified /tmp/slime-kit-check.LcKetC/slime-0.0.6-91b7e292f984-linux-x86_64 (wasm linker: <home>/llvm23/usr/lib/llvm-23/bin/wasm-ld)
+{
+  "directory": "/tmp/slime-w8-P1AjYw",
+  "clients": [
+    "C11",
+    "C++17",
+    "JavaScript/Wasm"
+  ]
+}
+Testing in /tmp/tmp.0zJFjWpR7u
+Created Slime project `demo_app` (main.slime).
+ok: package `demo_app` (1 package(s) checked, 0 errors)
+Created Slime project `demo_game` (main.slime).
+ok: package `demo_game` (1 package(s) checked, 0 errors)
+Created Slime project `demo_lib` (lib.slime).
+ok: package `demo_lib` (1 package(s) checked, 0 errors)
+test add_scaled computes deterministically ... ok (0.03 ms)
+test result: 1 passed; 0 failed (0.61 ms)
+test particles advance and expire ... ok (0.07 ms)
+test result: 1 passed; 0 failed (1.31 ms)
+test library math is exact ... ok (0.02 ms)
+test result: 1 passed; 0 failed (0.44 ms)
+Built 1 artifact(s) (release):
+  native/main
+
+Artifact: native/main (elf)
+  Raw size:      16288 B (15.91 KiB)
+  Code size:       423 B (0.41 KiB)
+
+Sections:
+  .symtab                    1008 B    6.2%  |#                   |
+  .strtab                     551 B    3.4%  |#                   |
+  .dynamic                    496 B    3.0%  |#                   |
+  .text                       327 B    2.0%  |                    |
+  .shstrtab                   282 B    1.7%  |                    |
+  .dynsym                     216 B    1.3%  |                    |
+  .rela.dyn                   216 B    1.3%  |                    |
+  .dynstr                     167 B    1.0%  |                    |
+  .eh_frame                   164 B    1.0%  |                    |
+  .comment                    131 B    0.8%  |                    |
+  .eh_frame_hdr                52 B    0.3%  |                    |
+  .gnu.version_r               48 B    0.3%  |                    |
+  .got                         48 B    0.3%  |                    |
+  .plt                         48 B    0.3%  |                    |
+  .rela.plt                    48 B    0.3%  |                    |
+  .got.plt                     40 B    0.2%  |                    |
+
+Top functions:
+  main                                 39 B
+  _start                               38 B
+  add_scaled                           24 B
+  __slime_trap                          9 B
+  __slime_user_main                     6 B
+
+Budgets:
+  [PASS] binary_kb: 15.91 KiB <= 512.00 KiB
+Built 4 artifact(s) (release):
+  library/lib.h
+  library/liblib.o
+  library/liblib.a
+  library/lib.slime-native.json
+
+Artifact: library/liblib.o (elf)
+  Raw size:       1432 B (1.40 KiB)
+  Code size:       121 B (0.12 KiB)
+
+Sections:
+  .symtab                     216 B   15.1%  |###                 |
+  .strtab                     155 B   10.8%  |##                  |
+  .text                       121 B    8.4%  |##                  |
+  .comment                     87 B    6.1%  |#                   |
+  .rela.text                   72 B    5.0%  |#                   |
+  .eh_frame                    48 B    3.4%  |#                   |
+  .rela.eh_frame               24 B    1.7%  |                    |
+
+Top functions:
+  energy_x2                            25 B
+  slime_energy_x2                      25 B
+  __slime_record_0                     23 B
+  slime_dot2                           15 B
+  __slime_trap                          6 B
+Built 6 artifact(s) (release):
+  browser/main.manifest.json
+  browser/main.wgsl
+  browser/main.descriptor.json
+  browser/main.wasm
+  browser/main.wasm.sym
+  browser/main.html
+
+Artifact: browser/main.wasm (wasm)
+  Raw size:      16232 B (15.85 KiB)
+  Gzip size:      8214 B (8.02 KiB)
+  Code size:     14577 B (14.24 KiB)
+
+Sections:
+  type                        161 B    1.0%  |                    |
+  function                     41 B    0.3%  |                    |
+  memory                        5 B    0.0%  |                    |
+  global                       17 B    0.1%  |                    |
+  export                      180 B    1.1%  |                    |
+  code                      14580 B   89.8%  |##################  |
+  data                       1240 B    7.6%  |##                  |
+
+Top functions:
+  app_init                           2378 B
+  tick                               1945 B
+  slime_bf_reduce_pio2               1168 B
+  slime_bf_add                       1155 B
+  dispose                            1022 B
+  slime_bf_sincos                     693 B
+  trigf_slow                          574 B
+  slime_bf_mul                        496 B
+  __slime_tbl0_try_insert             493 B
+  slime_bf_to_f32_exact               476 B
+  render_pack                         445 B
+  normalize_slice                     411 B
+
+Budgets:
+  [PASS] binary_kb: 15.85 KiB <= 1024.00 KiB
+Built 2 artifact(s) (release):
+  demo_app/slime.lock
+  linked/demo_app
+
+Artifact: linked/demo_app (elf)
+  Raw size:      16296 B (15.91 KiB)
+  Code size:       423 B (0.41 KiB)
+
+Sections:
+  .symtab                    1008 B    6.2%  |#                   |
+  .strtab                     560 B    3.4%  |#                   |
+  .dynamic                    496 B    3.0%  |#                   |
+  .text                       327 B    2.0%  |                    |
+  .shstrtab                   282 B    1.7%  |                    |
+  .dynsym                     216 B    1.3%  |                    |
+  .rela.dyn                   216 B    1.3%  |                    |
+  .dynstr                     167 B    1.0%  |                    |
+  .eh_frame                   164 B    1.0%  |                    |
+  .comment                    131 B    0.8%  |                    |
+  .eh_frame_hdr                52 B    0.3%  |                    |
+  .gnu.version_r               48 B    0.3%  |                    |
+  .got                         48 B    0.3%  |                    |
+  .plt                         48 B    0.3%  |                    |
+  .rela.plt                    48 B    0.3%  |                    |
+  .got.plt                     40 B    0.2%  |                    |
+
+Top functions:
+  main                                 39 B
+  _start                               38 B
+  add_scaled                           24 B
+  __slime_trap                          9 B
+  __slime_user_main                     6 B
+
+Budgets:
+  [PASS] binary_kb: 15.91 KiB <= 512.00 KiB
+test add_scaled computes deterministically ... ok (0.04 ms)
+test offline dependency ... ok (0.01 ms)
+test result: 2 passed; 0 failed (0.92 ms)
+ok: package `demo_app` (2 package(s) checked, 0 errors)
+ --> broken.slime:1:22
+test silent when idle and clean sine when gated ... ok (3.32 ms)
+test result: 1 passed; 0 failed (5.81 ms)
+Built 8 artifact(s) (release):
+  dsp_cartridge/slime.lock
+  worklet/dsp_cartridge.wasm
+  worklet/dsp_cartridge.wasm.sym
+  worklet/dsp_cartridge.worklet.mjs
+  worklet/dsp_cartridge.worklet.d.ts
+  worklet/dsp_cartridge.worklet.d.mts
+  worklet/slime_worklet.mjs
+  worklet/dsp_cartridge.worklet.manifest.json
+
+Artifact: worklet/dsp_cartridge.wasm (wasm)
+  Raw size:      47734 B (46.62 KiB)
+  Gzip size:     20439 B (19.96 KiB)
+  Code size:     41491 B (40.52 KiB)
+
+Sections:
+  type                        123 B    0.3%  |                    |
+  function                     34 B    0.1%  |                    |
+  memory                        5 B    0.0%  |                    |
+  global                       17 B    0.0%  |                    |
+  export                      124 B    0.3%  |                    |
+  code                      41495 B   86.9%  |#################   |
+  data                       5928 B   12.4%  |##                  |
+
+Top functions:
+  slime_bf_sincos                    5793 B
+  slime_bf_log                       4877 B
+  slime_bf_pow_ziv_f32               4550 B
+  slime_bf_exp                       3735 B
+  slime_bf_reduce_pio2               3440 B
+  slime_bf_sqrt                      3402 B
+  slime_bf_recip                     2876 B
+  slime_bf_add                       2765 B
+  handle_event                       1510 B
+  normalize_slice                    1076 B
+  slime_bf_mul                       1018 B
+  __slime_cr_powf                     893 B
+Built 7 artifact(s) (release):
+  dsp_cartridge/slime.lock
+  clap/dsp_cartridge.h
+  clap/dsp_cartridge_clap_desc.h
+  clap/dsp_cartridge.clap.def
+  clap/dsp_cartridge.clap
+  clap/dsp_cartridge.win64.obj
+  clap/dsp_cartridge.clap.manifest.json
+
+Artifact: clap/dsp_cartridge.clap (elf)
+  Raw size:     107240 B (104.73 KiB)
+  Code size:     75293 B (73.53 KiB)
+
+Sections:
+  .text                     75069 B   70.0%  |##############      |
+  .rodata                   10060 B    9.4%  |##                  |
+  .symtab                    3888 B    3.6%  |#                   |
+  .strtab                    2711 B    2.5%  |#                   |
+  .eh_frame                  1548 B    1.4%  |                    |
+  .rela.dyn                  1104 B    1.0%  |                    |
+  .data.rel.ro                568 B    0.5%  |                    |
+  .dynamic                    464 B    0.4%  |                    |
+  .eh_frame_hdr               388 B    0.4%  |                    |
+  .dynsym                     384 B    0.4%  |                    |
+  .shstrtab                   254 B    0.2%  |                    |
+  .rela.plt                   240 B    0.2%  |                    |
+  .dynstr                     203 B    0.2%  |                    |
+  .plt                        176 B    0.2%  |                    |
+  .comment                    131 B    0.1%  |                    |
+  .got.plt                    104 B    0.1%  |                    |
+
+Top functions:
+  slime_bf_sincos                    5826 B
+  slime_bf_log                       4732 B
+  slime_bf_pow_ziv_f32               4457 B
+  slime_bf_atan                      4304 B
+  slime_bf_exp                       3682 B
+  slime_bf_sqrt                      3412 B
+  slime_bf_reduce_pio2               3401 B
+  slime_bf_pow_ziv_f64               3143 B
+  __slime_cr_acosf                   2973 B
+  slime_bf_recip                     2932 B
+  __slime_cr_asinf                   2737 B
+  slime_bf_add                       2225 B
+test sparse_random ... ok (2.15 ms)
+test dense_grid ... ok (1.36 ms)
+test disconnected ... ok (0.24 ms)
+test equal_cost_ties ... ok (0.41 ms)
+test overflow_edge ... ok (0.12 ms)
+test sparse_random_66001 ... ok (6.53 ms)
+test dense_grid_66001 ... ok (5.85 ms)
+test disconnected_66001 ... ok (0.77 ms)
+test equal_cost_ties_66001 ... ok (1.11 ms)
+test overflow_edge_66001 ... ok (0.88 ms)
+test sparse_random_66002 ... ok (6.10 ms)
+test dense_grid_66002 ... ok (5.81 ms)
+test disconnected_66002 ... ok (0.76 ms)
+test equal_cost_ties_66002 ... ok (1.09 ms)
+test overflow_edge_66002 ... ok (0.86 ms)
+test result: 15 passed; 0 failed (52.97 ms)
+W6 VM and WebAssembly parity passed, including invalid input checks
+test replacement preserves the row and releases the read view before growth ... ok (3.83 ms)
+test result: 1 passed; 0 failed (5.86 ms)
+36 owned index comparisons and 100 drop cycles passed at 196608 bytes
+Streaming/whole-input JSON event counts and parser-only reachability passed (debug + release + unused-dep control)
+Streaming/whole-input JSON event counts and parser-only reachability passed (debug + release + unused-dep control)
+All runtime/slime-rt-native/slime_streams tests passed (peak_rss=1835008 B).
+slime 0.0.6
+{
+  "archive": "/tmp/slime-kit-check.LcKetC/slime-0.0.6-91b7e292f984-linux-x86_64/share/slime/lens/lens-embed.tar.gz",
+  "archive_sha256": "77327b34c84a7d38a33ca27552e47c05a234de1e55799cd4f3493e43cf2822f2",
+  "origin": {
+    "mode": "sdk-member",
+    "revision": "91b7e292f9843f01efd65b061093c54d78c50a30",
+    "compiler_sha256": "3f75a8b58a01e23d5158f0a449f9a57d2f53e12ff6720aac6bbccea5bcf644fb"
+  }
+}
+Ubuntu clang version 23.1.8 (++20261215074230+8bd1f7f0e771-1~exp1~20261215074251.108)
+Ubuntu LLD 23.1.8
+Ubuntu LLD 23.1.8 (compatible with GNU linkers)
+v24.22.1
+Verified /tmp/slime-kit-check.LcKetC/slime-0.0.6-91b7e292f984-linux-x86_64 (wasm linker: <home>/llvm23/usr/lib/llvm-23/bin/wasm-ld)
+Offline upgrade fixture in /tmp/tmp.pLOyXZnTSy
+client/.slime/vendor/arithmetic/1.0.0
+client/.slime/vendor/arithmetic/1.1.0
+client/.slime/vendor/arithmetic/2.0.0
+arithmetic 1.0.0 → 1.1.0
+No public contract changes.
+  [native] consumer client builds
+  [web] consumer client builds
+error[E0221]: package `arithmetic` source mismatch: lock expects `path:1.0.0`, resolved `path:1.1.0`
+error[E0221]: package `arithmetic` version mismatch: lock expects `1.0.0`, resolved `1.1.0`
+error[E0221]: package `arithmetic` content hash mismatch (corrupt or modified source/cache): lock expects `e431c5537a47d25154ce04e5f275dfd2e0e06b26bd9e317ddeb7872ab06077f9`, got `1ea94b02d84178a6f5cad7a9ed65195a2fae3d1ff8b3ef7a1bf7a85f0e80dda2`
+error[E0221]: package `client` content hash mismatch (corrupt or modified source/cache): lock expects `ed6f634ea4f3cc45376358312fe9679f43caf82fc47559610d2fa917c98b71f8`, got `d2b3d011e72591132470a11d6dd54fd9363670c55fb0429f4e50a4d3027fccde`
+error[E0221]: package `arithmetic` content hash mismatch (corrupt or modified source/cache): lock expects `1ea94b02d84178a6f5cad7a9ed65195a2fae3d1ff8b3ef7a1bf7a85f0e80dda2`, got `3e1bfb36124b851bd330e58b822a7aabd074cbe7ce9711d6bab0038885b17c6e`
+Offline install, upgrade, downgrade, relocation and tamper controls passed
+Installed toolchain smoke test passed
+<fixture>/dist/slime-0.0.6-91b7e292f984-linux-x86_64.tar.gz

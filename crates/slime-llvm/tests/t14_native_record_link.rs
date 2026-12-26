@@ -1,5 +1,5 @@
 //! T14 Phase B: verify default native `--release` links zero flight-recorder/checkpoint symbols,
-//! `packages/order_policy` `--target web --lib --release` remains `766 B`, and
+//! `packages/order_policy` `--target web --lib --release` remains `734 B`, and
 //! `compile_native_with_record(..., true)` compiles, links, writes a valid `SLMRUN01` file,
 //! scrubs `Secret<T>` bytes, and executes CoW checkpoint provenance.
 
@@ -71,9 +71,10 @@ int main(void) { return slime_add(20, 22) == 42 ? 0 : 1; }
         );
     }
 
-    // Verify order_policy.wasm stays 766 B raw using an isolated staged copy.
+    // Verify order_policy.wasm stays 734 B raw using an isolated staged copy.
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let slime_bin = root.join("target/release/slime");
+    let slime_bin = std::env::var_os("SLIME_BIN").map(PathBuf::from)
+        .unwrap_or_else(|| root.join("target/release/slime"));
     if slime_bin.exists() {
         let pkg = dir.0.join("order_policy");
         fs::create_dir_all(pkg.join("src")).expect("mkdir pkg");
@@ -100,7 +101,7 @@ int main(void) { return slime_add(20, 22) == 42 ? 0 : 1; }
         let wasm_bytes = fs::read(out_dir.join("order_policy.wasm"))
             .or_else(|_| fs::read(out_dir.join("module.wasm")))
             .expect("read wasm");
-        assert_eq!(wasm_bytes.len(), 766, "order_policy.wasm grew from 766 B");
+        assert_eq!(wasm_bytes.len(), 734, "order_policy.wasm grew from 734 B");
     }
 }
 

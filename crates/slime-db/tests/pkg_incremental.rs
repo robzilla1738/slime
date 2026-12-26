@@ -670,3 +670,44 @@ pub fn make_other() -> Other { Other { x: 3, y: 4 } }
     assert!(!r_norm.invalidated_dependents.contains(&"field_chain".to_owned()), "{r_norm:?}");
     assert!(!r_norm.invalidated_dependents.contains(&"unrelated".to_owned()), "{r_norm:?}");
 }
+
+#[test]
+fn edition_is_preserved_through_edit_recovery_and_invalidates_unchanged_overlays() {
+    use slime_vm::{Value, Vm};
+    let tmp = TempDir::new("edition");
+    let manifest = tmp.path().join("slime.toml");
+    let entry = tmp.path().join("src/lib.slime");
+    write_file(&manifest, "[package]\nname = \"app\"\nedition = \"0.5\"\n");
+    let code = r#"pub fn read() -> i32 {
+    let x = 1i32
+    if "{x}" == "2" { 1i32 } else { 0i32 }
+}
+fn other() -> i32 { 42i32 }
+"#;
+    write_file(&entry, code);
+    let mut db = SlimeDb::new();
+    db.load_package(tmp.path(), TargetKind::Native)
+        .expect("load 0.5 package");
+    let edited = code.replace("x = 1", "x = 2");
+    let fid = db.update_overlay(&entry, &edited).file;
+    let value = |db: &SlimeDb| {
+        Vm::new(db.verified_mir(fid).expect("verified overlay")).call_by_name("read", vec![])
+    };
+    assert_eq!(value(&db), Ok(Value::I32(1)));
+    db.update_overlay(&entry, edited.replace("{x}", "{undefined}"));
+    assert!(db.verified_mir(fid).is_none());
+    db.update_overlay(&entry, &edited);
+    assert_eq!(value(&db), Ok(Value::I32(1)));
+    assert!(db.diagnostics(fid).is_empty());
+
+    write_file(&manifest, "[package]\nname = \"app\"\nedition = \"0.4\"\n");
+    db.load_package(tmp.path(), TargetKind::Native)
+        .expect("reload 0.4 package");
+    assert_eq!(db.source(fid), Some(edited.as_str()));
+    assert_eq!(value(&db), Ok(Value::I32(0)));
+    assert!(db
+        .diagnostics(fid)
+        .iter()
+        .any(|d| d.code.is_some_and(|code| code.as_str() == "W0101")));
+    assert_eq!(fs::read_to_string(entry).expect("read disk source"), code);
+}

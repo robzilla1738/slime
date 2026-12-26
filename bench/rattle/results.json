@@ -1,0 +1,172 @@
+{
+  "date": "2026-12-26T01:55:55.140Z",
+  "commit": "a489b6fcf3a84e96cdb0854de514caf4aad3bf58",
+  "cpu": "Apple M5 Max",
+  "system": "Darwin 27.2.0 arm64",
+  "node": "v26.15.1",
+  "clang": "Homebrew clang version 23.1.8",
+  "optimization": "-O3",
+  "target": "apple-m1",
+  "source_sha256": "00ab4d280c5570c1b59648430737caa7156b6ee0939f9d3722fea52639f6815e",
+  "baseline_passed": 5,
+  "results": [
+    {
+      "name": "hex",
+      "from": "n + 55u8",
+      "to": "n + 87u8",
+      "test": "SigV4 signs the canonical request",
+      "diagnostics": [],
+      "rejected": false,
+      "detected": true,
+      "broken": "still_broken",
+      "restored": "fixed"
+    },
+    {
+      "name": "header",
+      "from": "gap = written > 0usize",
+      "to": "gap = true",
+      "test": "SigV4 signs the canonical request",
+      "diagnostics": [],
+      "rejected": false,
+      "detected": true,
+      "broken": "still_broken",
+      "restored": "fixed"
+    },
+    {
+      "name": "padding",
+      "from": "119usize",
+      "to": "118usize",
+      "test": "SHA-256 abc",
+      "diagnostics": [],
+      "rejected": false,
+      "detected": true,
+      "broken": "still_broken",
+      "restored": "fixed"
+    },
+    {
+      "name": "rotation",
+      "from": "a.rotate_right(13u32)",
+      "to": "a.rotate_right(14u32)",
+      "test": "SHA-256 abc",
+      "diagnostics": [],
+      "rejected": false,
+      "detected": true,
+      "broken": "still_broken",
+      "restored": "fixed"
+    },
+    {
+      "name": "space",
+      "from": "colon + 2usize",
+      "to": "colon + 1usize",
+      "test": "SSE strips one optional space",
+      "diagnostics": [],
+      "rejected": false,
+      "detected": true,
+      "broken": "still_broken",
+      "restored": "fixed"
+    },
+    {
+      "name": "crlf",
+      "from": "after_cr = b == 13u8",
+      "to": "after_cr = false",
+      "test": "SSE joins data lines across CRLF",
+      "diagnostics": [],
+      "rejected": false,
+      "detected": true,
+      "broken": "still_broken",
+      "restored": "fixed"
+    }
+  ],
+  "timings": {
+    "sha256_64": {
+      "repeats": 20000,
+      "batch_ns": [
+        6111000,
+        7715000,
+        7099000,
+        6790000,
+        6816000,
+        7339000,
+        6478000,
+        6411000,
+        6026000,
+        6082000,
+        6046000
+      ],
+      "best_ns": 301.3,
+      "median_ns": 323.9
+    },
+    "sha256_1MiB": {
+      "repeats": 3,
+      "batch_ns": [
+        8664000,
+        8715000,
+        8691000,
+        8493000,
+        7266000,
+        7658000,
+        8128000,
+        7525000,
+        7383000,
+        7551000,
+        7802000
+      ],
+      "best_ns": 2422000,
+      "median_ns": 2600666.6666666665
+    },
+    "sigv4": {
+      "repeats": 1000,
+      "batch_ns": [
+        4257000,
+        4223000,
+        4286000,
+        4318000,
+        4240000,
+        4199000,
+        4307000,
+        4215000,
+        4410000,
+        4180000,
+        4324000
+      ],
+      "best_ns": 4180,
+      "median_ns": 4257
+    },
+    "sse_short": {
+      "repeats": 50,
+      "batch_ns": [
+        4729000,
+        4641000,
+        4642000,
+        4492000,
+        4675000,
+        4584000,
+        4712000,
+        4558000,
+        4621000,
+        4588000,
+        4484000
+      ],
+      "best_ns": 89680,
+      "median_ns": 92420
+    },
+    "sse_long": {
+      "repeats": 4,
+      "batch_ns": [
+        3013000,
+        3032000,
+        3005000,
+        2988000,
+        3051000,
+        2999000,
+        3025000,
+        3026000,
+        2988000,
+        3001000,
+        3020000
+      ],
+      "best_ns": 747000,
+      "median_ns": 753250
+    }
+  }
+}

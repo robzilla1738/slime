@@ -363,7 +363,7 @@ fn run_all_4_backends_ed(label: &str, src: &str, ed: slime_syntax::Edition, fns:
     }
     let harness = format!("#include <stdint.h>\n{c_decls}int main(void) {{\n{c_checks}    return 0;\n}}\n");
     let san_harness = format!(
-        "#include <stdlib.h>\nvoid __slime_trap(uint32_t code) {{ exit(100 + (int)code); }}\n{harness}"
+        "{}\n{harness}", include_str!("sanitizer_trap.h")
     );
     for opt in [OptLevel::O0, OptLevel::O3] {
         let opts = CodegenOptions { target: Target::Native, opt_level: opt, ..Default::default() };
@@ -735,9 +735,10 @@ fn t10_negative_diagnostics_and_format_roundtrip() {
     let out2 = format_source(&out).expect("format idempotent");
     assert_eq!(out, out2);
 
-    // Verify order_policy.wasm stays 766 B raw if release binary exists.
+    // Verify order_policy.wasm stays 734 B raw if release binary exists.
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let slime_bin = root.join("target/release/slime");
+    let slime_bin = std::env::var_os("SLIME_BIN").map(PathBuf::from)
+        .unwrap_or_else(|| root.join("target/release/slime"));
     if slime_bin.exists() {
         let dir = std::env::temp_dir().join(format!("slime_t10_op_{}", std::process::id()));
         let pkg = dir.join("order_policy");
@@ -752,6 +753,6 @@ fn t10_negative_diagnostics_and_format_roundtrip() {
         assert!(b.status.success(), "order_policy failed: {}", String::from_utf8_lossy(&b.stderr));
         let wb = fs::read(out_dir.join("order_policy.wasm")).expect("read wasm");
         let _ = fs::remove_dir_all(&dir);
-        assert_eq!(wb.len(), 766, "order_policy.wasm grew from 766 B");
+        assert_eq!(wb.len(), 734, "order_policy.wasm grew from 734 B");
     }
 }

@@ -13,8 +13,8 @@ use slime_replay::{
     REPLAY_TOKEN_VERSION,
 };
 use slime_syntax::ast::ItemKind;
-use slime_syntax::parse;
-use slime_vm::{ColumnsInstance, TableInstance, Value, Vm, VmError};
+use slime_syntax::parse_with_edition;
+use slime_vm::{ColumnsInstance, TableInstance, Value, VmImage, VmError};
 
 use crate::commands::{format_located_trap, json_escape, read_source, TestCaps};
 
@@ -215,13 +215,14 @@ fn prop_to_vm_value(
 }
 
 fn eval_case(
-    mir: &MirModule,
+    image: &VmImage,
     sources: &SourceMap,
-    fn_name: &str,
+    fid: slime_mir::FuncId,
     param_mir_tys: &[MirType],
     args: &[PropValue],
     trace_edges: bool,
 ) -> (Option<String>, Vec<BranchEdge>) {
+    let mir = image.module();
     let mut vm_args = Vec::with_capacity(args.len());
     for (val, mir_ty) in args.iter().zip(param_mir_tys) {
         match prop_to_vm_value(val, mir_ty, mir) {
@@ -229,15 +230,15 @@ fn eval_case(
             Err(e) => return (Some(e), Vec::new()),
         }
     }
-    let mut vm = Vm::new(mir);
+    let mut vm = image.instantiate();
     if trace_edges {
         vm.set_edge_tracing(true);
     }
     let mut caps = TestCaps {
-        replay: slime_replay::ReplayCapabilityProvider::new(mir),
+        replay: slime_replay::ReplayCapabilityProvider::from_image(image),
         host: crate::cap_providers::HostCapabilities::test_sandbox(),
     };
-    let err = match vm.call_by_name_with_caps(fn_name, vm_args, &mut caps, None) {
+    let err = match vm.call(fid, vm_args, &mut caps, None) {
         Ok(_) => None,
         Err(VmError::Trap {
             code,
@@ -270,7 +271,7 @@ fn format_prop_args(params: &[ForallParam], args: &[PropValue]) -> String {
 /// generation and automatic shrinking on failure.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_forall_test(
-    mir: &MirModule,
+    image: &VmImage,
     sources: &SourceMap,
     file_path: &str,
     test_name: &str,
@@ -279,7 +280,7 @@ pub(crate) fn run_forall_test(
     fuzz_cases: usize,
     seed: u64,
 ) -> ForallTestOutcome {
-    let Some(func) = mir.func_by_name(fn_name) else {
+    let Some(func) = image.module().func_by_name(fn_name) else {
         return ForallTestOutcome {
             cases_run: 0,
             edges_covered: 0,
@@ -302,13 +303,13 @@ pub(crate) fn run_forall_test(
 
     for case_idx in 0..fuzz_cases {
         let (case_seed, args) = scheduler.next_input(&prop_types, max_len);
-        let (err_opt, edges) = eval_case(mir, sources, fn_name, &param_mir_tys, &args, true);
+        let (err_opt, edges) = eval_case(image, sources, func.id, &param_mir_tys, &args, true);
         scheduler.record_execution(case_seed, args.clone(), &edges);
 
         if let Some(first_err) = err_opt {
             let mut last_err = first_err;
             let shrunk = shrink_args(&args, ShrinkConfig::default(), |cand| {
-                let (e, _) = eval_case(mir, sources, fn_name, &param_mir_tys, cand, false);
+                let (e, _) = eval_case(image, sources, func.id, &param_mir_tys, cand, false);
                 if let Some(msg) = e {
                     last_err = msg;
                     true
@@ -462,7 +463,8 @@ fn load_test_template(
 
     for file in candidate_files {
         let src = read_source(&file)?;
-        let parsed = parse(FileId(0), &src);
+        let edition = slime_pkg::Manifest::source_edition(Path::new(&file))?;
+        let parsed = parse_with_edition(FileId(0), &src, edition);
         for item in &parsed.module.items {
             if let ItemKind::Test(t) = &item.kind {
                 if t.name == test_name {

@@ -1,0 +1,126 @@
+// One class per source byte. Keeping ranges in UTF-8 lets the host decode
+// whole runs, including comments, without converting token offsets to UTF-16.
+const PLAIN: u8 = 0u8
+const COMMENT: u8 = 1u8
+const KEYWORD: u8 = 2u8
+const TYPE: u8 = 3u8
+const LITERAL: u8 = 4u8
+const ATTRIBUTE: u8 = 5u8
+
+@no_alloc
+fn digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+@no_alloc
+fn name(c: u8) -> bool {
+    c == 95u8 || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+@no_alloc
+fn classify(s: str) -> u8 {
+    if s == "true" || s == "false" { return LITERAL }
+    if s == "fn" || s == "let" || s == "mut" || s == "take" || s == "pub" ||
+       s == "struct" || s == "enum" || s == "impl" || s == "trait" || s == "type" ||
+       s == "if" || s == "else" || s == "for" || s == "in" || s == "while" ||
+       s == "match" || s == "return" || s == "loop" || s == "break" || s == "continue" ||
+       s == "assert" || s == "test" || s == "uses" || s == "use" || s == "with" ||
+       s == "mod" || s == "const" || s == "extern" || s == "where" || s == "self" ||
+       s == "capability" || s == "comptime" || s == "view" || s == "from" ||
+       s == "par" || s == "spawn" || s == "tasks" || s == "dyn" || s == "stored" {
+        return KEYWORD
+    }
+    if (s[0usize] >= 65u8 && s[0usize] <= 90u8) ||
+       s == "u8" || s == "u16" || s == "u32" || s == "u64" || s == "usize" ||
+       s == "i8" || s == "i16" || s == "i32" || s == "i64" || s == "isize" ||
+       s == "f32" || s == "f64" || s == "str" || s == "bool" || s == "char" {
+        return TYPE
+    }
+    PLAIN
+}
+
+@no_alloc
+fn block_end(src: str, start: usize) -> usize {
+    let mut depth = 1usize
+    let mut i = start + 2usize
+    while i + 1usize < src.len() {
+        if src[i] == 47u8 && src[i + 1usize] == 42u8 {
+            depth += 1usize
+            i += 2usize
+        } else if src[i] == 42u8 && src[i + 1usize] == 47u8 {
+            depth -= 1usize
+            i += 2usize
+            if depth == 0usize { return i }
+        } else {
+            i += 1usize
+        }
+    }
+    src.len()
+}
+
+@no_alloc
+fn quoted_end(src: str, start: usize, raw: bool, hashes: usize) -> usize {
+    let mut i = start + 1usize
+    while i < src.len() {
+        let c = src[i]
+        i += 1usize
+        if c == 92u8 && !raw && i < src.len() {
+            i += 1usize
+        } else if c == src[start] {
+            let mut n = 0usize
+            while n < hashes && i < src.len() && src[i] == 35u8 {
+                n += 1usize
+                i += 1usize
+            }
+            if n == hashes { return i }
+        }
+    }
+    i
+}
+
+@export("highlight")
+@no_alloc
+pub fn highlight(src: str, mut tags: [u8]) -> usize {
+    let len = src.len()
+    if tags.len() < len { return 0usize }
+    let mut i = 0usize
+    while i < len {
+        let start = i
+        let c = src[i]
+        i += 1usize
+        let mut kind = PLAIN
+        if c == 47u8 && i < len && src[i] == 47u8 {
+            while i < len && src[i] != 10u8 { i += 1usize }
+            kind = COMMENT
+        } else if c == 47u8 && i < len && src[i] == 42u8 {
+            i = block_end(src, start)
+            kind = COMMENT
+        } else if c == 34u8 || c == 39u8 {
+            i = quoted_end(src, start, false, 0usize)
+            kind = LITERAL
+        } else if c == 114u8 && i < len && (src[i] == 35u8 || src[i] == 34u8) {
+            let h = i
+            while i < len && src[i] == 35u8 { i += 1usize }
+            if i < len && src[i] == 34u8 {
+                i = quoted_end(src, i, true, i - h)
+                kind = LITERAL
+            }
+        } else if name(c) || digit(c) || c == 64u8 {
+            while i < len && (name(src[i]) || digit(src[i])) { i += 1usize }
+            if digit(c) { kind = LITERAL }
+            else if c == 64u8 { kind = ATTRIBUTE }
+            else { kind = classify(src[start..i]) }
+        }
+        for j in start..i { tags[j] = kind }
+    }
+    len
+}
+
+test "nested comments, UTF-8, raw strings and unfinished edits" {
+    let mut tags = [0u8; 64]
+    assert highlight("fn /* /* */ */ let", mut tags) == 18usize
+    assert tags[0] == KEYWORD && tags[12] == COMMENT && tags[16] == KEYWORD
+    assert highlight("r#\"a\"b\"# // café", mut tags) == 17usize
+    assert tags[5] == LITERAL && tags[16] == COMMENT
+    assert highlight("/* x", mut tags) == 4usize && tags[3] == COMMENT
+}

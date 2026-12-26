@@ -1,0 +1,5 @@
+// Seconds since midnight on a 24-hour clock. Trips last less than a day.
+pub fn data_midnight(departure: u32, arrival: u32) -> u32 {
+    assert departure < 86400u32 && arrival < 86400u32
+    arrival - departure
+}

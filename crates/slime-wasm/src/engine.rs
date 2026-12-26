@@ -43,10 +43,19 @@ pub(crate) struct Request {
 }
 
 pub(crate) fn parse_request(req_json: &str) -> Result<Request, String> {
-    let val = parse_json(req_json)?;
-    let obj = val
-        .as_object()
-        .ok_or_else(|| "request must be a JSON object".to_owned())?;
+    request_from_fields(&request_fields(req_json)?)
+}
+
+pub(crate) type RequestFields = BTreeMap<String, JsonValue>;
+
+pub(crate) fn request_fields(json: &str) -> Result<RequestFields, String> {
+    match parse_json(json)? {
+        JsonValue::Object(obj) => Ok(obj),
+        _ => Err("request must be a JSON object".to_owned()),
+    }
+}
+
+pub(crate) fn request_from_fields(obj: &RequestFields) -> Result<Request, String> {
     let source = obj
         .get("source")
         .and_then(JsonValue::as_str)
@@ -885,7 +894,26 @@ pub fn run_tests_json(req_json: &str) -> (bool, String) {
                         max_call_depth: 256,
                     },
                 );
-                match vm.call_by_name(&f.name, Vec::new()) {
+                let releases = mir.release_tests.get(&f.name)
+                    .map(|text| slime_replay::releases::ReleaseGuard::decode(text)).transpose();
+                let result = releases.map_err(VmError::Runtime).and_then(|guard| {
+                    if guard.is_some() {
+                        vm.trace_collections();
+                    }
+                    let value = match mir.provider_tests.get(&f.name) {
+                        Some(_) if mir.contains_secrets || !mir.extern_fns.is_empty() || mir.functions.iter().any(|f| f.is_fast_math) =>
+                            Err(VmError::Runtime("clock fixture requires deterministic code without secrets or foreign calls".into())),
+                        Some(text) => slime_replay::clock::ClockTape::decode(text)
+                            .and_then(|tape| tape.execute(&mut vm, &f.name, Vec::new(), None))
+                            .unwrap_or_else(|msg| Err(VmError::Runtime(msg))),
+                        None => vm.call_by_name(&f.name, Vec::new()),
+                    }?;
+                    if let Some(guard) = guard {
+                        guard.check(vm.collection_releases()).map_err(VmError::Runtime)?;
+                    }
+                    Ok(value)
+                });
+                match result {
                     Ok(_) => (true, vm.steps, vm.alloc_count, None, String::new()),
                     Err(err) => (
                         false,

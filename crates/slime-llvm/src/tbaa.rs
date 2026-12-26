@@ -39,11 +39,17 @@ pub(crate) struct Tbaa {
     pub(crate) cold_false: usize,
     pub(crate) hdr: Option<usize>,
     pub(crate) cols: Option<usize>,
+    pub(crate) column_loops: Option<(usize, usize)>,
     col_tags: Vec<usize>,
 }
 
 impl Tbaa {
-    pub(crate) fn new(max_cols: usize, uses_tables: bool, mut debug: Option<&mut DebugInfo<'_>>) -> Self {
+    pub(crate) fn new(
+        max_cols: usize,
+        uses_tables: bool,
+        emit_column_loops: bool,
+        mut debug: Option<&mut DebugInfo<'_>>,
+    ) -> Self {
         let mut nodes = Vec::new();
         let mut alloc = |text: String| -> usize {
             if let Some(info) = debug.as_deref_mut() {
@@ -57,7 +63,10 @@ impl Tbaa {
         let cold_true = alloc("!{!\"branch_weights\", i32 1, i32 2000}".to_owned());
         let cold_false = alloc("!{!\"branch_weights\", i32 2000, i32 1}".to_owned());
         if !uses_tables {
-            return Self { nodes, cold_true, cold_false, hdr: None, cols: None, col_tags: Vec::new() };
+            return Self {
+                nodes, cold_true, cold_false, hdr: None, cols: None,
+                column_loops: None, col_tags: Vec::new(),
+            };
         }
         let root = alloc("!{!\"Slime TBAA\"}".to_owned());
         let hdr_ty = alloc(format!("!{{!\"slime_tbl_hdr\", !{root}, i64 0}}"));
@@ -69,7 +78,29 @@ impl Tbaa {
             let ty = alloc(format!("!{{!\"slime_tbl_col_{ci}\", !{root}, i64 0}}"));
             col_tags.push(alloc(format!("!{{!{ty}, !{ty}, i64 0}}")));
         }
-        Self { nodes, cold_true, cold_false, hdr: Some(hdr), cols: Some(cols), col_tags }
+        let loop_options = emit_column_loops.then(|| {
+            let interleave = alloc("!{!\"llvm.loop.interleave.count\", i32 1}".to_owned());
+            let width = alloc("!{!\"llvm.loop.vectorize.width\", i32 16}".to_owned());
+            let no_unroll = alloc("!{!\"llvm.loop.unroll.disable\"}".to_owned());
+            (interleave, width, no_unroll)
+        });
+        let column_loops = loop_options.map(|(interleave, width, no_unroll)| {
+            let mut alloc_loop = |options: &str| {
+                let node = |id| format!("distinct !{{!{id}, {options}}}");
+                if let Some(info) = debug.as_deref_mut() {
+                    info.add_raw_node_with_id(node)
+                } else {
+                    let id = nodes.len();
+                    nodes.push(node(id));
+                    id
+                }
+            };
+            (
+                alloc_loop(&format!("!{interleave}, !{width}")),
+                alloc_loop(&format!("!{no_unroll}")),
+            )
+        });
+        Self { nodes, cold_true, cold_false, hdr: Some(hdr), cols: Some(cols), column_loops, col_tags }
     }
 
     pub(crate) fn hdr_suffix(&self) -> String {

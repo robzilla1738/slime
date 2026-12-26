@@ -1,0 +1,49 @@
+{
+  "schema": "w8-scripted-1",
+  "human_result": null,
+  "submission_sha256": "10abf09fa305a6f64c98e910255bc4135ead86010b80629616226907d99d070f",
+  "archive_sha256": "c61e390e28db73d85d1ac851a67ccd0eec3614574789941d6ed00c9b99bacf15",
+  "archive_bytes": 54036,
+  "public_pin_sha256": "daea50d412db57ee6e139c6a5c095f6dc24a017339166cde5942d5a390bc7362",
+  "origin": {
+    "mode": "development",
+    "revision": "97d9aeb78ffc47c645c399db48c790488e6fe694",
+    "compiler_sha256": "26554cd2e4f3affa68a95821e64554aef67496ec3d20a1e4c48d845887b45d90"
+  },
+  "delivered": {
+    "lens_core.h": 16036,
+    "liblens_core.a": 31936,
+    "lib.mjs": 28314,
+    "lib.d.mts": 7225,
+    "lib.wasm": 28296,
+    "CONTRACT.md": 14446,
+    "LICENSE": 1075,
+    "slime_host.383ad35402b0d3e9787d035cb10090cb752e2b49f5c7cd61fa03c8be37680cc0.mjs": 40720
+  },
+  "passed": [
+    {
+      "client": "C11",
+      "source_sha256": "eb4323c75b538001bfedbb1551ad04429076da4f74597f530053b6547a7eae77",
+      "compiler": "Homebrew clang version 23.1.8",
+      "sanitizers": [
+        "address",
+        "undefined"
+      ]
+    },
+    {
+      "client": "C++17",
+      "source_sha256": "599a6dbbda88a8f356c8a27a1e611324c12afadac83a4e4534a88edbf8da6730",
+      "compiler": "Homebrew clang version 23.1.8",
+      "sanitizers": [
+        "address",
+        "undefined"
+      ]
+    },
+    {
+      "client": "TypeScript/WASM",
+      "source_sha256": "7a8f25343f700d662d7b7ae7fba706b9cf62aa3ed37beefec7953d9c92a0092d",
+      "compiler": "Version 5.9.3",
+      "node": "v26.15.1"
+    }
+  ]
+}

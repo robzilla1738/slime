@@ -75,6 +75,6 @@ pub use swift_emit::{
 };
 pub use ts_emit::{emit_mjs_wrapper, emit_slime_mjs_wrapper, emit_ts_declarations, TsEmitOptions};
 pub use wasm_size::{
-    gzip_len, parse_wasm_size, WasmFunctionSize, WasmSection, WasmSizeError, WasmSizeReport,
+    gzip_len, measure_asset, parse_wasm_size, WasmFunctionSize, WasmSection, WasmSizeError, WasmSizeReport,
 };
 pub use worklet_emit::{emit_worklet_cartridge, WorkletFiles, SPSC_HEADER_BYTES};

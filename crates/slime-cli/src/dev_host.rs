@@ -101,14 +101,13 @@ pub(crate) struct DevHost {
 
 impl DevHost {
     /// Initializes a `DevHost` from the starting Slime source.
-    pub(crate) fn new(file: &str, source: &str) -> Result<Self, String> {
+    pub(crate) fn new(file: &str, source: &str, hash: u64) -> Result<Self, String> {
         let schema = extract_state_schema(source, 0).map_err(|e| e.to_string())?;
         let values = schema.fields.iter().map(|f| f.default.clone()).collect();
         let snap = AppSnapshot {
             generation: 0,
             values,
         };
-        let hash = source_hash(source.as_bytes());
         Ok(Self {
             coordinator: HotReloadCoordinator::new(schema, snap, hash, 1),
             session_log: SessionLog::default(),
@@ -130,6 +129,7 @@ impl DevHost {
     pub(crate) fn apply_source_reload(
         &mut self,
         new_source: &str,
+        hash: u64,
         pipeline_count: u32,
     ) -> ReloadOutcome {
         let to_gen = self.next_gen;
@@ -146,7 +146,6 @@ impl DevHost {
                 };
             }
         };
-        let hash = source_hash(new_source.as_bytes());
         let outcome = self.coordinator.apply_reload(
             new_schema,
             hash,
@@ -201,7 +200,7 @@ mod tests {
     #[test]
     fn hot_reload_preserves_24mib_state_under_100ms_and_rolls_back_breaking_edits() {
         let src_v0 = "struct AppState { tick: i64, world: Vec<u8> }\n";
-        let mut host = DevHost::new("game.slime", src_v0).expect("init dev host");
+        let mut host = DevHost::new("game.slime", src_v0, source_hash(src_v0.as_bytes())).expect("init dev host");
         // Populate a 24 MiB immutable world buffer inside the active generation snapshot.
         let world = Arc::new(vec![0xABu8; 24 * 1024 * 1024]);
         host.coordinator.state.values[0] = StateValue::I64(42);
@@ -214,7 +213,7 @@ mod tests {
             } else {
                 format!("struct AppState {{ tick: i64, world: Vec<u8>, flag_{i}: bool }}\n")
             };
-            match host.apply_source_reload(&src_next, 1) {
+            match host.apply_source_reload(&src_next, source_hash(src_next.as_bytes()), 1) {
                 ReloadOutcome::Committed { state_bytes, .. } => {
                     assert!(state_bytes >= 24 * 1024 * 1024);
                 }
@@ -248,14 +247,14 @@ mod tests {
         // Incompatible type change (`tick: i64 -> f64`) must roll back atomically.
         let gen_before = host.coordinator.schema.generation;
         let bad = "struct AppState { tick: f64, world: Vec<u8> }\n";
-        match host.apply_source_reload(bad, 1) {
+        match host.apply_source_reload(bad, source_hash(bad.as_bytes()), 1) {
             ReloadOutcome::RolledBack { kept_gen, .. } => assert_eq!(kept_gen, gen_before),
             other => panic!("expected rollback, got {other:?}"),
         }
         assert_eq!(host.coordinator.schema.generation, gen_before);
         // Changing Vec element type (`Vec<u8> -> Vec<f32>`) must also roll back.
         let bad_vec = "struct AppState { tick: i64, world: Vec<f32> }\n";
-        match host.apply_source_reload(bad_vec, 1) {
+        match host.apply_source_reload(bad_vec, source_hash(bad_vec.as_bytes()), 1) {
             ReloadOutcome::RolledBack { kept_gen, .. } => assert_eq!(kept_gen, gen_before),
             other => panic!("expected Vec element rollback, got {other:?}"),
         }

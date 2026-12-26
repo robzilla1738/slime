@@ -110,3 +110,46 @@ fn slime_fix_plan_apply_edition_and_json_work_end_to_end() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn package_entry_tools_preserve_literal_and_interpolated_braces() {
+    let root = std::env::temp_dir().join(format!("slime_active_ed_{}", std::process::id()));
+    fs::create_dir_all(root.join("src")).expect("create package");
+    fs::write(
+        root.join("slime.toml"),
+        "[package]\nname = \"client\"\nedition = \"0.5\"\n",
+    )
+    .expect("write manifest");
+    let entry = root.join("src/lib.slime");
+    let source = r#"pub fn main() -> i32 {
+    let x = 5i32
+    if "{x}" == "5" && "{{x}}" == r"{x}" { 42i32 } else { 0i32 }
+}
+test "check edition" { assert main() == 42i32 }
+"#;
+    fs::write(&entry, source).expect("write package entry");
+    let run = |args: &[&str]| {
+        let out = Command::new(slime_bin())
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .expect("run slime");
+        assert!(
+            out.status.success(),
+            "{args:?}: {} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).expect("CLI output")
+    };
+    run(&["test", "."]);
+    run(&["fix", ".", "--edition", "0.5"]);
+    assert_eq!(
+        fs::read_to_string(&entry).expect("read fixed source"),
+        source
+    );
+    run(&["fmt", "."]);
+    run(&["fmt", "src/lib.slime", "--check"]);
+    run(&["test", "src/lib.slime"]);
+    assert_eq!(run(&["run", "src/lib.slime"]).trim(), "42");
+}

@@ -1,0 +1,75 @@
+AddressSanitizer on generated IR and C, UB sanitizer on C. Then plain IR followed by an intentionally broken survivor flag.
+35 generated functions annotated
+                 U ___asan_report_load4
+                 U ___asan_report_load8
+                 U ___asan_report_load_n
+                 U ___asan_report_store4
+                 U ___asan_report_store8
+                 U ___asan_report_store_n
+20196 W2 prefix cases passed
+2048 W2 mixed cases passed
+20196 W2 prefix cases passed
+2048 W2 mixed cases passed
+Assertion failed: (out.slots[i].flags == flags[i]), function check, file prefix.c, line 101.
+20196 W2 prefix cases passed
+mutant rejected: 134
+Selected Cargo test results
+Running unittests src/lib.rs (target/debug/build/slime-llvm/5e7f62fe68d971b2/out/slime_llvm-5e7f62fe68d971b2)
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+Running tests/differential.rs (target/debug/build/slime-llvm/a183085dc2d63493/out/differential-a183085dc2d63493)
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.61s
+Running unittests src/lib.rs (target/debug/build/slime-lower/14981ebe8deb0762/out/slime_lower-14981ebe8deb0762)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/aggregate_drop.rs (target/debug/build/slime-lower/c99bfb02110a265a/out/aggregate_drop-c99bfb02110a265a)
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.70s
+Running tests/columns.rs (target/debug/build/slime-lower/b876dc3aab4932f1/out/columns-b876dc3aab4932f1)
+test result: ok. 8 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 5.29s
+Running tests/ticket04_differential_fuzz.rs (target/debug/build/slime-lower/9d92067bace65f09/out/ticket04_differential_fuzz-9d92067bace65f09)
+test mixed_compaction_crosses_block_boundaries ... ok
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.54s
+SHA-256
+0bf4c52bb99289a88e81f77434c350eb9696610168a113bb260861ee0a27754a  target/filter19/validated/libw2_stable_filter.o
+70c31500ea562cfb50dabae31f87b27812ff1b7ac6a1d4c33c53ec8e1a06b891  target/filter21/final/libw2_stable_filter.o
+9d35216aa26f43fc7579b2967bc59f4415fecc6f42aa7db591355b8c96f3599b  target/release/slime
+ab71301543af29b91fedf0c7b0a99c21602f5378f4a625db9317874bd7a303a1  BUILD_ROOT/build/libblood_w2_stable_filter.a
+03d8ede6a64f5898db8856a4493c3e29947477ab4c54968574c2cad929ea584e  BUILD_ROOT/build/libv03_rust.a
+3e1c1704e626c29d5de69f42d55e9384ff87a603ca5021494e8a99e782058e62  bench/v06/retire/prefix.c
+ab0285518254be80c368da3c26642fbf0027aabe7f2f8547c84ded08b6ff6888  bench/v06/retire/patterns.c
+8c48a44637e76215553e614c9bc8b1ec22a0945f81d55af3143fb246e0c70c85  crates/slime-llvm/src/retain_prefix.rs
+93c118f6a6b88780087594b85ff816afc597fa0671e7396d63b570574c5a7d8b  crates/slime-llvm/src/retain_pattern.ir
+7e805dea9b9b4519e39d405ae7408822f9c2c39a5f1f897783beab2117dbd61b  crates/slime-llvm/src/retain_compact.rs
+1b9d3ef6a30cb5e49e3b1bc4063c15e5ef5622234ed0364851a8684e9ccf9cf3  crates/slime-llvm/src/table_retain.rs
+c4ed5d4362cc26eaea8a1a2caf1ccf879d81977ece9860d9f9ab1830d6a30287  bench/v03/slime/w2_stable_filter.slime
+Explicit benchmark test and lint
+test w2_columns_bench_emit_and_run ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 1.38s
+
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.39s
+3581cf7a0a5226e9d77cbabcb1d36dbaeb0bfa4be9c2c400cf9d6aacb0d8a24d  crates/slime-llvm/src/emit.rs
+05adb692b48c4f8e9fb40091d41614a0bd4a4d64ee96a847e449c7ebba362fce  crates/slime-llvm/src/tbaa.rs
+f39a2fd4db6cb8d09be6a0a45b13750b5d8de791ff47422f0abdeb0b1953eb48  bench/v06/retire/interleave.c
+0097093747aada335bec52e9bf0a40cd5f72a42677028caeb2b944b98ec4026f  bench/v06/retire/interleave.mjs
+42fe514873f4c2edfb11aba8e5593d4da70adc1751c571026ff7e551a36ee7d5  bench/v06/retire/paired.mjs
+95c1f3848dfbfa52e553b5b9bbd176fa48ca2e517d6718ac08b7c07f6daf7e4c  bench/v06/retire/summarize.mjs
+Post-benchmark macOS library debug fix. Ordinary release object matches the recorded candidate.
+b8671af5f90b307bcba49a757cb0076af55daa92ea00d965b60b37313df2078c  target/release/slime
+70c31500ea562cfb50dabae31f87b27812ff1b7ac6a1d4c33c53ec8e1a06b891  target/filter21/post/libw2_stable_filter.o
+3d2dbc35dc6c305957d8731c733a93e7ab046bc2965f56f66bc04799f8eee70e  target/filter21/debug/libw2_stable_filter.o
+1cd2b5f6f8e7033af1714380b55279c2c08febe802d7deaf07514f51837458b1  target/filter21/size/libw2_stable_filter.o
+3f9a0b8405cb093596f68273f0f5b3741010af56119d8d57cfafb0640d2e97ac  target/filter21/debug/libw2_stable_filter.o.debug
+Size build
+20196 W2 prefix cases passed
+2048 W2 mixed cases passed
+Optimized debug build, stripped archive
+20196 W2 prefix cases passed
+2048 W2 mixed cases passed
+Optimized debug build, linkable symbol object
+20196 W2 prefix cases passed
+2048 W2 mixed cases passed
+No errors.
+No errors.
+           name: "w2_stable_filter.slime"
+test optimized_library_dwarf_survives_the_client_link ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.82s

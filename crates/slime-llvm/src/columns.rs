@@ -63,7 +63,15 @@ fn col_meta_for(m: &Module, etid: u32, target: Target) -> (String, bool, Vec<(St
     (row_ty, is_struct, cols)
 }
 
-pub(crate) fn emit_helpers_for_type(
+fn field_path(col: &TableCol) -> String {
+    match col.vec_lane {
+        Some((lane, _)) => format!("{}, {lane}", col.field_idx),
+        None => col.field_idx.to_string(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_helpers_for_type(
     out: &mut String,
     m: &Module,
     etid: u32,
@@ -71,6 +79,7 @@ pub(crate) fn emit_helpers_for_type(
     tbaa: &crate::tbaa::Tbaa,
     emit_table_conv: bool,
     trap_mode: TrapMode,
+    layout: &[TableCol],
 ) -> Result<(), CodegenError> {
     let tt = &m.table_types[etid as usize];
     if tt.buffer.is_some() {
@@ -78,7 +87,12 @@ pub(crate) fn emit_helpers_for_type(
     }
     let hdr_tbaa = tbaa.hdr_suffix();
     let cols_tbaa = tbaa.cols_suffix();
-    let (row_ty, is_struct, col_meta) = col_meta_for(m, etid, target);
+    let row_ty = llvm_type(m, &tt.elem_ty);
+    let is_struct = matches!(tt.elem_ty, Type::Struct(_));
+    let col_meta: Vec<_> = layout.iter().map(|col| {
+        let (sz, _) = storage_layout(m, &col.ty, target, col.width);
+        (storage_type(m, &col.ty, col.width), col.ty.clone(), sz.max(1) as u64)
+    }).collect();
     let col_count = col_meta.len();
     let ptr_bytes = if target == Target::Wasm32 { 4 } else { 8 };
 
@@ -195,7 +209,7 @@ pub(crate) fn emit_helpers_for_type(
         let _ = writeln!(out, "  %c{ci} = load ptr, ptr %cp{ci}{cols_tbaa}");
         let _ = writeln!(out, "  %ep{ci} = getelementptr inbounds {cty}, ptr %c{ci}, i64 %idx64");
         let fv = if is_struct {
-            let _ = writeln!(out, "  %f{ci} = extractvalue {row_ty} %val, {ci}");
+            let _ = writeln!(out, "  %f{ci} = extractvalue {row_ty} %val, {}", field_path(&layout[ci]));
             format!("%f{ci}")
         } else {
             "%val".to_owned()
@@ -226,7 +240,7 @@ pub(crate) fn emit_helpers_for_type(
     if is_struct {
         let mut cur = "undef".to_owned();
         for (ci, v) in vals.iter().enumerate() {
-            let _ = writeln!(out, "  %agg{ci} = insertvalue {row_ty} {cur}, {} {v}, {ci}", col_meta[ci].0);
+            let _ = writeln!(out, "  %agg{ci} = insertvalue {row_ty} {cur}, {} {v}, {}", col_meta[ci].0, field_path(&layout[ci]));
             cur = format!("%agg{ci}");
         }
         let _ = writeln!(out, "  ret {row_ty} {cur}");
@@ -284,7 +298,7 @@ pub(crate) fn emit_helpers_for_type(
         let _ = writeln!(out, "  %c{ci} = load ptr, ptr %cp{ci}{cols_tbaa}");
         let _ = writeln!(out, "  %ep{ci} = getelementptr inbounds {cty}, ptr %c{ci}, i64 %idx64");
         let fv = if is_struct {
-            let _ = writeln!(out, "  %f{ci} = extractvalue {row_ty} %val, {ci}");
+            let _ = writeln!(out, "  %f{ci} = extractvalue {row_ty} %val, {}", field_path(&layout[ci]));
             format!("%f{ci}")
         } else {
             "%val".to_owned()
@@ -533,9 +547,19 @@ pub(crate) fn emit_columns_retain_mut(
     let dirty = table_retain::dirty_columns(em.m, cb, &elem_ty, col_meta.len());
     let helper_name = format!("__slime_col{}_retain_{}", etid.0, callback.0);
     if !pending_retain_fns.iter().any(|s| s.starts_with(&format!("define internal i32 @{helper_name}("))) {
+        // The owned-row path above always runs destructors. Only skip the
+        // rejected rows of a proven, nontrapping, field-local callback.
+        let predicate = if is_struct && em.tbaa.column_loops.is_some()
+            && em.opts.trap_mode != TrapMode::TrapSite
+        {
+            table_retain::column_predicate(cb, &col_meta, &extra_params, em.tbaa, pending_retain_fns)
+        } else {
+            None
+        };
         pending_retain_fns.push(build_bitmask_compactor_fn(
             em.m,
             &helper_name,
+            predicate.as_deref(),
             &cb_name,
             &elem_ty,
             is_struct,
@@ -543,6 +567,7 @@ pub(crate) fn emit_columns_retain_mut(
             &dirty,
             &extra_params,
             em.tbaa,
+            em.opts.opt_level == OptLevel::O3 && is_aarch64_native(em.opts),
         ));
     }
 
@@ -576,6 +601,7 @@ pub(crate) fn emit_columns_retain_mut(
 fn build_bitmask_compactor_fn(
     m: &Module,
     helper_name: &str,
+    predicate: Option<&str>,
     cb_name: &str,
     elem_ty: &Type,
     is_struct: bool,
@@ -583,6 +609,7 @@ fn build_bitmask_compactor_fn(
     dirty: &[bool],
     extra_params: &[(String, String)],
     tbaa: &crate::tbaa::Tbaa,
+    scan_bits: bool,
 ) -> String {
     let mut s = String::with_capacity(4096);
     let row_lty = llvm_type(m, elem_ty);
@@ -595,7 +622,50 @@ fn build_bitmask_compactor_fn(
     }
     let _ = writeln!(s, "define internal i32 @{helper_name}({}) nounwind #0 {{", sig_params.join(", "));
     let _ = writeln!(s, "entry:");
+    let loops = tbaa.column_loops;
+    if loops.is_some() && predicate.is_none() {
+        let _ = writeln!(s, "  %scratch = alloca [64 x i8], align 16");
+    }
     let _ = writeln!(s, "  %row_buf = alloca {row_lty}");
+    let mut cb_args = Vec::with_capacity(1 + extra_params.len());
+    cb_args.push("ptr %row_buf".to_owned());
+    for (_, name) in extra_params {
+        cb_args.push(name.clone());
+    }
+    let cb_args = cb_args.join(", ");
+    // Load the whole row before writing any destination. Moving a survivor
+    // copies clean fields too, while in-place updates only write dirty fields.
+    let emit_row = |s: &mut String, prefix: &str, src: &str, dst: Option<&str>| {
+        for (ci, (cty, orig_ty, _)) in col_meta.iter().enumerate() {
+            let ctbaa = tbaa.col_suffix(ci, orig_ty);
+            let _ = writeln!(s, "  %{prefix}lep{ci} = getelementptr inbounds {cty}, ptr %c{ci}, i64 {src}");
+            let _ = writeln!(s, "  %{prefix}lv{ci} = load {cty}, ptr %{prefix}lep{ci}{ctbaa}");
+            if is_struct {
+                let _ = writeln!(s, "  %{prefix}fp{ci} = getelementptr {row_lty}, ptr %row_buf, i32 0, i32 {ci}");
+                let _ = writeln!(s, "  store {cty} %{prefix}lv{ci}, ptr %{prefix}fp{ci}");
+            } else {
+                let _ = writeln!(s, "  store {cty} %{prefix}lv{ci}, ptr %row_buf");
+            }
+        }
+        let _ = writeln!(s, "  %{prefix}keep = call i1 @{cb_name}({cb_args})");
+        for (ci, ((cty, orig_ty, _), &is_dirty)) in col_meta.iter().zip(dirty.iter()).enumerate() {
+            if dst.is_none() && !is_dirty {
+                continue;
+            }
+            let ctbaa = tbaa.col_suffix(ci, orig_ty);
+            if is_struct {
+                let _ = writeln!(s, "  %{prefix}sv{ci} = load {cty}, ptr %{prefix}fp{ci}");
+            } else {
+                let _ = writeln!(s, "  %{prefix}sv{ci} = load {cty}, ptr %row_buf");
+            }
+            if let Some(index) = dst {
+                let _ = writeln!(s, "  %{prefix}out{ci} = getelementptr inbounds {cty}, ptr %c{ci}, i64 {index}");
+                let _ = writeln!(s, "  store {cty} %{prefix}sv{ci}, ptr %{prefix}out{ci}{ctbaa}");
+            } else {
+                let _ = writeln!(s, "  store {cty} %{prefix}sv{ci}, ptr %{prefix}lep{ci}{ctbaa}");
+            }
+        }
+    };
     let _ = writeln!(s, "  br label %chunk_hdr");
 
     // Outer 64-row chunk loop.
@@ -606,92 +676,87 @@ fn build_bitmask_compactor_fn(
     let _ = writeln!(s, "  %is_full = icmp uge i32 %rem_total, 64");
     let _ = writeln!(s, "  %clen = select i1 %is_full, i32 64, i32 %rem_total");
     let _ = writeln!(s, "  %clen64 = zext i32 %clen to i64");
-    let _ = writeln!(s, "  %sh_full = shl i64 1, %clen64");
-    let _ = writeln!(s, "  %part_mask = sub i64 %sh_full, 1");
-    let _ = writeln!(s, "  %full_mask = select i1 %is_full, i64 -1, i64 %part_mask");
-    let _ = writeln!(s, "  br label %eval_hdr");
-
-    // Inner branchless eval loop: computes 64-bit survival mask and updates dirty columns in place.
-    let _ = writeln!(s, "eval_hdr:");
-    let _ = writeln!(s, "  %j = phi i32 [ 0, %chunk_hdr ], [ %j_next, %eval_hdr ]");
-    let _ = writeln!(s, "  %mask_acc = phi i64 [ 0, %chunk_hdr ], [ %mask_next, %eval_hdr ]");
-    let _ = writeln!(s, "  %r_idx = add nuw i32 %base, %j");
-    let _ = writeln!(s, "  %r64 = zext i32 %r_idx to i64");
-    for (ci, (cty, orig_ty, _)) in col_meta.iter().enumerate() {
-        let ctbaa = tbaa.col_suffix(ci, orig_ty);
-        let _ = writeln!(s, "  %lep{ci} = getelementptr inbounds {cty}, ptr %c{ci}, i64 %r64");
-        let _ = writeln!(s, "  %lv{ci} = load {cty}, ptr %lep{ci}{ctbaa}");
-        if is_struct {
-            let _ = writeln!(s, "  %fp{ci} = getelementptr {row_lty}, ptr %row_buf, i32 0, i32 {ci}");
-            let _ = writeln!(s, "  store {cty} %lv{ci}, ptr %fp{ci}");
-        } else {
-            let _ = writeln!(s, "  store {cty} %lv{ci}, ptr %row_buf");
-        }
+    let projected = predicate.zip(loops);
+    if let Some((projection, (id, _))) = projected {
+        emit_projected_chunk(&mut s, projection, id, &emit_row);
+    } else {
+        emit_evaluated_chunk(&mut s, loops.map(|(id, _)| id), &emit_row);
     }
-    let mut cb_args = Vec::with_capacity(1 + extra_params.len());
-    cb_args.push("ptr %row_buf".to_owned());
-    for (_, name) in extra_params {
-        cb_args.push(name.clone());
-    }
-    let _ = writeln!(s, "  %keep = call i1 @{cb_name}({})", cb_args.join(", "));
-    for (ci, ((cty, orig_ty, _), &is_dirty)) in col_meta.iter().zip(dirty.iter()).enumerate() {
-        if !is_dirty {
-            continue;
-        }
-        let ctbaa = tbaa.col_suffix(ci, orig_ty);
-        if is_struct {
-            let _ = writeln!(s, "  %sv{ci} = load {cty}, ptr %fp{ci}");
-        } else {
-            let _ = writeln!(s, "  %sv{ci} = load {cty}, ptr %row_buf");
-        }
-        let _ = writeln!(s, "  store {cty} %sv{ci}, ptr %lep{ci}{ctbaa}");
-    }
-    let _ = writeln!(s, "  %kb = zext i1 %keep to i64");
-    let _ = writeln!(s, "  %j64 = zext i32 %j to i64");
-    let _ = writeln!(s, "  %kbit = shl i64 %kb, %j64");
-    let _ = writeln!(s, "  %mask_next = or i64 %mask_acc, %kbit");
-    let _ = writeln!(s, "  %j_next = add nuw nsw i32 %j, 1");
-    let _ = writeln!(s, "  %eval_more = icmp ult i32 %j_next, %clen");
-    let _ = writeln!(s, "  br i1 %eval_more, label %eval_hdr, label %eval_done");
-
     // Fast path checks for all-alive prefix chunks and all-dead chunks.
-    let _ = writeln!(s, "eval_done:");
-    let _ = writeln!(s, "  %all_alive = icmp eq i64 %mask_next, %full_mask");
+    let full_mask = if projected.is_some() { "-1" } else { "%full_mask" };
+    let _ = writeln!(s, "  %all_alive = icmp eq i64 %mask_next, {full_mask}");
     let _ = writeln!(s, "  %in_prefix = icmp eq i32 %w, %base");
     let _ = writeln!(s, "  %skip_prefix = and i1 %all_alive, %in_prefix");
-    let _ = writeln!(s, "  br i1 %skip_prefix, label %fast_alive, label %chk_dead");
+    let move_rows = if projected.is_some() { "cmp_prep" } else { "chk_dead" };
+    let _ = writeln!(s, "  br i1 %skip_prefix, label %fast_alive, label %{move_rows}");
 
     let _ = writeln!(s, "fast_alive:");
     let _ = writeln!(s, "  %w_alive = add i32 %w, %clen");
     let _ = writeln!(s, "  br label %chunk_latch");
 
-    let _ = writeln!(s, "chk_dead:");
-    let _ = writeln!(s, "  %all_dead = icmp eq i64 %mask_next, 0");
-    let _ = writeln!(s, "  br i1 %all_dead, label %chunk_latch, label %cmp_prep");
+    let sparse_incoming = if projected.is_some() {
+        "[ %w, %sparse_test ], [ %sparse_inc, %sparse_copy ]"
+    } else {
+        let _ = writeln!(s, "chk_dead:");
+        let _ = writeln!(s, "  %all_dead = icmp eq i64 %mask_next, 0");
+        let _ = writeln!(s, "  br i1 %all_dead, label %chunk_latch, label %cmp_prep");
+        "[ %w, %chk_dead ]"
+    };
 
-    // If first dead row happens in this chunk, skip its surviving prefix in place.
-    // Then pick cttz+memmove runs for clustered/sparse masks, or a branchless
-    // scatter loop for high-transition alternating/random masks.
+    // The mask describes already updated rows. ARM64 can enumerate just
+    // the set bits in order. Start at the chunk base, even at the first
+    // hole: copying an intact prefix onto itself is safe with memmove.
+    // Other targets retain the existing prefix skip and linear scatter.
     let _ = writeln!(s, "cmp_prep:");
-    let _ = writeln!(s, "  %inv_p = xor i64 %mask_next, -1");
-    let _ = writeln!(s, "  %fz64 = call i64 @llvm.cttz.i64(i64 %inv_p, i1 false)");
-    let _ = writeln!(s, "  %fz = trunc i64 %fz64 to i32");
-    let _ = writeln!(s, "  %w_pref = add i32 %base, %fz");
-    let _ = writeln!(s, "  %m_pref = lshr i64 %mask_next, %fz64");
-    let _ = writeln!(s, "  %w_start = select i1 %in_prefix, i32 %w_pref, i32 %w");
-    let _ = writeln!(s, "  %off_start = select i1 %in_prefix, i32 %fz, i32 0");
-    let _ = writeln!(s, "  %m_start = select i1 %in_prefix, i64 %m_pref, i64 %mask_next");
-    let _ = writeln!(s, "  %m_shr1 = lshr i64 %m_start, 1");
-    let _ = writeln!(s, "  %m_xor = xor i64 %m_start, %m_shr1");
+    let (mask, write, offset, threshold) = if scan_bits {
+        ("%mask_next", "%w", "0", 8)
+    } else {
+        let _ = writeln!(s, "  %inv_p = xor i64 %mask_next, -1");
+        let _ = writeln!(s, "  %fz64 = call i64 @llvm.cttz.i64(i64 %inv_p, i1 false)");
+        let _ = writeln!(s, "  %fz = trunc i64 %fz64 to i32");
+        let _ = writeln!(s, "  %w_pref = add i32 %base, %fz");
+        let _ = writeln!(s, "  %m_pref = lshr i64 %mask_next, %fz64");
+        let _ = writeln!(s, "  %w_start = select i1 %in_prefix, i32 %w_pref, i32 %w");
+        let _ = writeln!(s, "  %off_start = select i1 %in_prefix, i32 %fz, i32 0");
+        let _ = writeln!(s, "  %m_start = select i1 %in_prefix, i64 %m_pref, i64 %mask_next");
+        ("%m_start", "%w_start", "%off_start", 16)
+    };
+    let _ = writeln!(s, "  %m_shr1 = lshr i64 {mask}, 1");
+    let _ = writeln!(s, "  %m_xor = xor i64 {mask}, %m_shr1");
     let _ = writeln!(s, "  %trans = call i64 @llvm.ctpop.i64(i64 %m_xor)");
-    let _ = writeln!(s, "  %dense_runs = icmp ugt i64 %trans, 16");
-    let _ = writeln!(s, "  br i1 %dense_runs, label %scatter_hdr, label %run_hdr");
+    if loops.is_some() {
+        // Isolated survivors never benefit from one memmove per column.
+        let _ = writeln!(s, "  %irregular = icmp ugt i64 %trans, {threshold}");
+        let _ = writeln!(s, "  %pairs = and i64 %mask_next, %m_shr1");
+        let _ = writeln!(s, "  %isolated = icmp eq i64 %pairs, 0");
+        let _ = writeln!(s, "  %dense_runs = or i1 %irregular, %isolated");
+    } else {
+        let _ = writeln!(s, "  %dense_runs = icmp ugt i64 %trans, {threshold}");
+    }
+    let alternating_loop = loops.filter(|_| col_meta.iter().all(|(_, ty, size)| {
+        matches!(size, 1 | 2 | 4 | 8)
+            && matches!(ty, Type::I32 | Type::U32 | Type::I64 | Type::U64 | Type::F32 | Type::F64 | Type::Vec2)
+    }));
+    let alternating = alternating_loop.is_some();
+    let scatter_entry = if alternating { "scatter_select" } else { "cmp_prep" };
+    let dense_target = if alternating { "scatter_select" } else { "scatter_hdr" };
+    let _ = writeln!(s, "  br i1 %dense_runs, label %{dense_target}, label %run_hdr");
+    if let Some((_, id)) = alternating_loop {
+        emit_alternating_compaction(&mut s, col_meta, tbaa, id);
+    }
 
-    // Branchless scatter loop for high-transition masks (e.g. 50% alternating/random).
     let _ = writeln!(s, "scatter_hdr:");
-    let _ = writeln!(s, "  %sj = phi i32 [ %off_start, %cmp_prep ], [ %sj_next, %scatter_hdr ]");
-    let _ = writeln!(s, "  %sw = phi i32 [ %w_start, %cmp_prep ], [ %sw_next, %scatter_hdr ]");
-    let _ = writeln!(s, "  %sm = phi i64 [ %m_start, %cmp_prep ], [ %sm_next, %scatter_hdr ]");
+    if !scan_bits {
+        let _ = writeln!(s, "  %sj = phi i32 [ {offset}, %cmp_prep ], [ %sj_next, %scatter_hdr ]");
+    }
+    let _ = writeln!(s, "  %sw = phi i32 [ {write}, %{scatter_entry} ], [ %sw_next, %scatter_hdr ]");
+    let _ = writeln!(s, "  %sm = phi i64 [ {mask}, %{scatter_entry} ], [ %sm_next, %scatter_hdr ]");
+    if scan_bits {
+        // The transition test excludes zero. After each store, clearing
+        // the lowest set bit leaves only later, still unread survivors.
+        let _ = writeln!(s, "  %lane = call i64 @llvm.cttz.i64(i64 %sm, i1 true)");
+        let _ = writeln!(s, "  %sj = trunc i64 %lane to i32");
+    }
     let _ = writeln!(s, "  %ssrc_idx = add i32 %base, %sj");
     let _ = writeln!(s, "  %ssrc64 = zext i32 %ssrc_idx to i64");
     let _ = writeln!(s, "  %sdst64 = zext i32 %sw to i64");
@@ -702,19 +767,28 @@ fn build_bitmask_compactor_fn(
         let _ = writeln!(s, "  %sd{ci} = getelementptr inbounds {cty}, ptr %c{ci}, i64 %sdst64");
         let _ = writeln!(s, "  store {cty} %svx{ci}, ptr %sd{ci}{ctbaa}");
     }
-    let _ = writeln!(s, "  %sbit64 = and i64 %sm, 1");
-    let _ = writeln!(s, "  %sbit = trunc i64 %sbit64 to i32");
-    let _ = writeln!(s, "  %sw_next = add i32 %sw, %sbit");
-    let _ = writeln!(s, "  %sm_next = lshr i64 %sm, 1");
-    let _ = writeln!(s, "  %sj_next = add nuw nsw i32 %sj, 1");
-    let _ = writeln!(s, "  %smore = icmp ult i32 %sj_next, %clen");
+    if scan_bits {
+        let _ = writeln!(s, "  %sw_next = add nuw i32 %sw, 1");
+        let _ = writeln!(s, "  %prev = sub nuw i64 %sm, 1");
+        let _ = writeln!(s, "  %sm_next = and i64 %sm, %prev");
+        let _ = writeln!(s, "  %smore = icmp ne i64 %sm_next, 0");
+    } else {
+        let _ = writeln!(s, "  %sbit64 = and i64 %sm, 1");
+        let _ = writeln!(s, "  %sbit = trunc i64 %sbit64 to i32");
+        let _ = writeln!(s, "  %sw_next = add i32 %sw, %sbit");
+        let _ = writeln!(s, "  %sm_next = lshr i64 %sm, 1");
+        let _ = writeln!(s, "  %sj_next = add nuw nsw i32 %sj, 1");
+        let _ = writeln!(s, "  %smore = icmp ult i32 %sj_next, %clen");
+    }
     let _ = writeln!(s, "  br i1 %smore, label %scatter_hdr, label %chunk_latch");
 
     // Contiguous run compaction via cttz (scalar copy for 1-row runs, memmove for multi-row runs).
     let _ = writeln!(s, "run_hdr:");
-    let _ = writeln!(s, "  %rm = phi i64 [ %m_start, %cmp_prep ], [ %rm_next, %run_latch ]");
-    let _ = writeln!(s, "  %rw = phi i32 [ %w_start, %cmp_prep ], [ %rw_next, %run_latch ]");
-    let _ = writeln!(s, "  %roff = phi i32 [ %off_start, %cmp_prep ], [ %roff_next, %run_latch ]");
+    let _ = writeln!(s, "  %rm = phi i64 [ {mask}, %cmp_prep ], [ %rm_next, %run_latch ]");
+    let _ = writeln!(s, "  %rw = phi i32 [ {write}, %cmp_prep ], [ %rw_next, %run_latch ]");
+    if loops.is_none() {
+        let _ = writeln!(s, "  %roff = phi i32 [ {offset}, %cmp_prep ], [ %roff_next, %run_latch ]");
+    }
     let _ = writeln!(s, "  %rm_nz = icmp ne i64 %rm, 0");
     let _ = writeln!(s, "  br i1 %rm_nz, label %run_body, label %chunk_latch");
 
@@ -725,24 +799,30 @@ fn build_bitmask_compactor_fn(
     let _ = writeln!(s, "  %inv_r = xor i64 %rm_sh, -1");
     let _ = writeln!(s, "  %rlen64 = call i64 @llvm.cttz.i64(i64 %inv_r, i1 false)");
     let _ = writeln!(s, "  %rlen = trunc i64 %rlen64 to i32");
-    let _ = writeln!(s, "  %src_off = add i32 %roff, %skip");
-    let _ = writeln!(s, "  %src_idx = add i32 %base, %src_off");
+    if loops.is_some() {
+        let _ = writeln!(s, "  %src_idx = add i32 %base, %skip");
+    } else {
+        let _ = writeln!(s, "  %src_off = add i32 %roff, %skip");
+        let _ = writeln!(s, "  %src_idx = add i32 %base, %src_off");
+    }
     let _ = writeln!(s, "  %src64 = zext i32 %src_idx to i64");
     let _ = writeln!(s, "  %dst64 = zext i32 %rw to i64");
-    let _ = writeln!(s, "  %is_one = icmp eq i32 %rlen, 1");
-    let _ = writeln!(s, "  br i1 %is_one, label %copy_one, label %copy_run");
+    if loops.is_none() {
+        let _ = writeln!(s, "  %is_one = icmp eq i32 %rlen, 1");
+        let _ = writeln!(s, "  br i1 %is_one, label %copy_one, label %copy_run");
 
-    let _ = writeln!(s, "copy_one:");
-    for (ci, (cty, orig_ty, _)) in col_meta.iter().enumerate() {
-        let ctbaa = tbaa.col_suffix(ci, orig_ty);
-        let _ = writeln!(s, "  %os{ci} = getelementptr {cty}, ptr %c{ci}, i64 %src64");
-        let _ = writeln!(s, "  %ov{ci} = load {cty}, ptr %os{ci}{ctbaa}");
-        let _ = writeln!(s, "  %od{ci} = getelementptr {cty}, ptr %c{ci}, i64 %dst64");
-        let _ = writeln!(s, "  store {cty} %ov{ci}, ptr %od{ci}{ctbaa}");
+        let _ = writeln!(s, "copy_one:");
+        for (ci, (cty, orig_ty, _)) in col_meta.iter().enumerate() {
+            let ctbaa = tbaa.col_suffix(ci, orig_ty);
+            let _ = writeln!(s, "  %os{ci} = getelementptr {cty}, ptr %c{ci}, i64 %src64");
+            let _ = writeln!(s, "  %ov{ci} = load {cty}, ptr %os{ci}{ctbaa}");
+            let _ = writeln!(s, "  %od{ci} = getelementptr {cty}, ptr %c{ci}, i64 %dst64");
+            let _ = writeln!(s, "  store {cty} %ov{ci}, ptr %od{ci}{ctbaa}");
+        }
+        let _ = writeln!(s, "  br label %run_latch");
+
+        let _ = writeln!(s, "copy_run:");
     }
-    let _ = writeln!(s, "  br label %run_latch");
-
-    let _ = writeln!(s, "copy_run:");
     for (ci, (cty, _, sz)) in col_meta.iter().enumerate() {
         let _ = writeln!(s, "  %rs{ci} = getelementptr {cty}, ptr %c{ci}, i64 %src64");
         let _ = writeln!(s, "  %rd{ci} = getelementptr {cty}, ptr %c{ci}, i64 %dst64");
@@ -753,18 +833,29 @@ fn build_bitmask_compactor_fn(
 
     let _ = writeln!(s, "run_latch:");
     let _ = writeln!(s, "  %rw_next = add i32 %rw, %rlen");
-    let _ = writeln!(s, "  %step = add i32 %skip, %rlen");
-    let _ = writeln!(s, "  %roff_next = add i32 %roff, %step");
-    let _ = writeln!(s, "  %step64 = zext i32 %step to i64");
-    let _ = writeln!(s, "  %rm_sh2 = lshr i64 %rm, %step64");
-    let _ = writeln!(s, "  %step_done = icmp uge i32 %step, 64");
-    let _ = writeln!(s, "  %rm_next = select i1 %step_done, i64 0, i64 %rm_sh2");
+    if loops.is_some() {
+        // Adding the lowest set bit carries through the first run of ones.
+        // Intersecting with the original clears that run and keeps all
+        // later bit positions absolute, even if the carry wraps at bit 64.
+        let _ = writeln!(s, "  %neg_rm = sub i64 0, %rm");
+        let _ = writeln!(s, "  %low_bit = and i64 %neg_rm, %rm");
+        let _ = writeln!(s, "  %carry = add i64 %rm, %low_bit");
+        let _ = writeln!(s, "  %rm_next = and i64 %carry, %rm");
+    } else {
+        let _ = writeln!(s, "  %step = add i32 %skip, %rlen");
+        let _ = writeln!(s, "  %roff_next = add i32 %roff, %step");
+        let _ = writeln!(s, "  %step64 = zext i32 %step to i64");
+        let _ = writeln!(s, "  %rm_sh2 = lshr i64 %rm, %step64");
+        let _ = writeln!(s, "  %step_done = icmp uge i32 %step, 64");
+        let _ = writeln!(s, "  %rm_next = select i1 %step_done, i64 0, i64 %rm_sh2");
+    }
     let _ = writeln!(s, "  br label %run_hdr");
 
     let _ = writeln!(s, "chunk_latch:");
+    let alternate_incoming = if alternating { ", [ %w_alternating, %alternating_done ]" } else { "" };
     let _ = writeln!(
         s,
-        "  %w_after = phi i32 [ %w_alive, %fast_alive ], [ %w, %chk_dead ], [ %sw_next, %scatter_hdr ], [ %rw, %run_hdr ]"
+        "  %w_after = phi i32 [ %w_alive, %fast_alive ], {sparse_incoming}, [ %sw_next, %scatter_hdr ], [ %rw, %run_hdr ]{alternate_incoming}"
     );
     let _ = writeln!(s, "  %next_base = add nuw i32 %base, %clen");
     let _ = writeln!(s, "  %more = icmp ult i32 %next_base, %orig_len");
@@ -775,6 +866,187 @@ fn build_bitmask_compactor_fn(
     let _ = writeln!(s, "}}");
     let _ = writeln!(s);
     s
+}
+
+/// Pack one bit per predicate without widening every vector lane to i64.
+/// Pairwise sums cannot carry across bytes: each group of eight has unique
+/// weights. Little-endian lane order places row zero at the low bit.
+fn emit_neon_mask(out: &mut String) {
+    for i in 0..4 {
+        let offset = i * 16;
+        let _ = writeln!(out, "  %mp{i} = getelementptr inbounds i8, ptr %scratch, i32 {offset}");
+        let _ = writeln!(out, "  %raw{i} = load <16 x i8>, ptr %mp{i}, align 16");
+        // Only scratch bytes above clen can be undefined. Freeze each lane
+        // before the reduction, then mask those positions out of the result.
+        let _ = writeln!(out, "  %fixed{i} = freeze <16 x i8> %raw{i}");
+    }
+    pack_predicates(out, "fixed", "packed");
+    let _ = writeln!(out, "  %mask_next = and i64 %packed, %full_mask");
+}
+
+fn pack_predicates(out: &mut String, raw: &str, result: &str) {
+    const WEIGHTS: &str = "i8 1, i8 2, i8 4, i8 8, i8 16, i8 32, i8 64, i8 128";
+    for i in 0..4 {
+        let _ = writeln!(out, "  %mv{i} = and <16 x i8> %{raw}{i}, <{WEIGHTS}, {WEIGHTS}>");
+    }
+    for (dst, a, b) in [(4, 0, 1), (5, 2, 3), (6, 4, 5), (7, 6, 6)] {
+        let _ = writeln!(out, "  %mv{dst} = call <16 x i8> @llvm.aarch64.neon.addp.v16i8(<16 x i8> %mv{a}, <16 x i8> %mv{b})");
+    }
+    let _ = writeln!(out, "  %both = bitcast <16 x i8> %mv7 to <2 x i64>");
+    let _ = writeln!(out, "  %{result} = extractelement <2 x i64> %both, i32 0");
+}
+
+fn emit_evaluated_chunk(
+    s: &mut String,
+    loop_id: Option<usize>,
+    emit_row: &impl Fn(&mut String, &str, &str, Option<&str>),
+) {
+    if loop_id.is_some() {
+        // The entry guard and chunk latch guarantee 1 <= clen <= 64.
+        let _ = writeln!(s, "  %unused = sub nuw nsw i64 64, %clen64");
+        let _ = writeln!(s, "  %full_mask = lshr i64 -1, %unused");
+    } else {
+        let _ = writeln!(s, "  %sh_full = shl i64 1, %clen64");
+        let _ = writeln!(s, "  %part_mask = sub i64 %sh_full, 1");
+        let _ = writeln!(s, "  %full_mask = select i1 %is_full, i64 -1, i64 %part_mask");
+    }
+    let _ = writeln!(s, "  br label %eval_hdr");
+
+    // Inner branchless eval loop: computes 64-bit survival mask and updates dirty columns in place.
+    let _ = writeln!(s, "eval_hdr:");
+    let _ = writeln!(s, "  %j = phi i32 [ 0, %chunk_hdr ], [ %j_next, %eval_hdr ]");
+    if loop_id.is_none() {
+        let _ = writeln!(s, "  %mask_acc = phi i64 [ 0, %chunk_hdr ], [ %mask_next, %eval_hdr ]");
+    }
+    let _ = writeln!(s, "  %r_idx = add nuw i32 %base, %j");
+    let _ = writeln!(s, "  %r64 = zext i32 %r_idx to i64");
+    emit_row(s, "", "%r64", None);
+    if loop_id.is_some() {
+        let _ = writeln!(s, "  %kb = sext i1 %keep to i8");
+        let _ = writeln!(s, "  %out = getelementptr inbounds i8, ptr %scratch, i32 %j");
+        let _ = writeln!(s, "  store i8 %kb, ptr %out");
+    } else {
+        let _ = writeln!(s, "  %kb = zext i1 %keep to i64");
+        let _ = writeln!(s, "  %j64 = zext i32 %j to i64");
+        let _ = writeln!(s, "  %kbit = shl i64 %kb, %j64");
+        let _ = writeln!(s, "  %mask_next = or i64 %mask_acc, %kbit");
+    }
+    let _ = writeln!(s, "  %j_next = add nuw nsw i32 %j, 1");
+    let _ = writeln!(s, "  %eval_more = icmp ult i32 %j_next, %clen");
+    let hint = loop_id.map_or_else(String::new, |id| format!(", !llvm.loop !{id}"));
+    let _ = writeln!(s, "  br i1 %eval_more, label %eval_hdr, label %eval_done{hint}");
+    let _ = writeln!(s, "eval_done:");
+    if loop_id.is_some() {
+        emit_neon_mask(s);
+    }
+}
+
+/// Project a full chunk once. Sparse groups copy just the survivors.
+/// Dense groups update in place and feed that same mask to the mover.
+fn emit_projected_chunk(
+    out: &mut String,
+    projection: &str,
+    loop_id: usize,
+    emit_row: &impl Fn(&mut String, &str, &str, Option<&str>),
+) {
+    // The short tail never loads a vector past the end of a column.
+    // Its output index cannot exceed its input index. A rejected row
+    // writes only to the next vacant slot, outside the retained prefix.
+    out.push_str("  br i1 %is_full, label %sparse_test, label %tail
+tail:
+  %tail_idx = phi i32 [ %base, %chunk_hdr ], [ %tail_next, %tail ]
+  %tail_dst = phi i32 [ %w, %chunk_hdr ], [ %tail_inc, %tail ]
+  %tail_source = zext i32 %tail_idx to i64
+  %tail_target = zext i32 %tail_dst to i64
+");
+    emit_row(out, "tail_", "%tail_source", Some("%tail_target"));
+    out.push_str("  %tail_bit = zext i1 %tail_keep to i32
+  %tail_inc = add nuw i32 %tail_dst, %tail_bit
+  %tail_next = add nuw i32 %tail_idx, 1
+  %tail_more = icmp ult i32 %tail_next, %orig_len
+  br i1 %tail_more, label %tail, label %tail_exit
+tail_exit:
+  ret i32 %tail_inc
+sparse_test:
+  %sparse_base = zext i32 %base to i64
+");
+    out.push_str(projection);
+    pack_predicates(out, "sparse_raw", "mask_next");
+    out.push_str("  %empty = icmp eq i64 %mask_next, 0
+  br i1 %empty, label %chunk_latch, label %count
+count:
+  %sparse_population = call i64 @llvm.ctpop.i64(i64 %mask_next)
+  %sparse_dense = icmp ugt i64 %sparse_population, 16
+  br i1 %sparse_dense, label %alive_rows, label %sparse_copy
+sparse_copy:
+  %sparse_mask = phi i64 [ %mask_next, %count ], [ %sparse_remaining, %sparse_copy ]
+  %sparse_dst = phi i32 [ %w, %count ], [ %sparse_inc, %sparse_copy ]
+  %sparse_lane = call i64 @llvm.cttz.i64(i64 %sparse_mask, i1 true)
+  %sparse_source = add nuw i64 %sparse_base, %sparse_lane
+  %sparse_target = zext i32 %sparse_dst to i64
+");
+    emit_row(out, "sparse_", "%sparse_source", Some("%sparse_target"));
+    out.push_str("  %sparse_inc = add nuw i32 %sparse_dst, 1
+  %sparse_prev = sub nuw i64 %sparse_mask, 1
+  %sparse_remaining = and i64 %sparse_mask, %sparse_prev
+  %sparse_more = icmp ne i64 %sparse_remaining, 0
+  br i1 %sparse_more, label %sparse_copy, label %chunk_latch
+alive_rows:
+  %alive_lane = phi i64 [ 0, %count ], [ %alive_next, %alive_rows ]
+  %alive_r64 = add nuw i64 %sparse_base, %alive_lane
+");
+    emit_row(out, "alive_", "%alive_r64", None);
+    let _ = writeln!(out, "  %alive_next = add nuw i64 %alive_lane, 1
+  %alive_more = icmp ne i64 %alive_next, 64
+  br i1 %alive_more, label %alive_rows, label %alive_done, !llvm.loop !{loop_id}
+alive_done:");
+}
+
+fn emit_alternating_compaction(
+    out: &mut String,
+    columns: &[(String, Type, u64)],
+    tbaa: &crate::tbaa::Tbaa,
+    loop_id: usize,
+) {
+    // All 63 adjacent pairs must differ. A 63-row tail can match this
+    // pattern too, so separately require a complete chunk before loading.
+    let _ = writeln!(out, "scatter_select:");
+    let _ = writeln!(out, "  %all_changes = and i64 %m_xor, 9223372036854775807");
+    let _ = writeln!(out, "  %alt_mask = icmp eq i64 %all_changes, 9223372036854775807");
+    let _ = writeln!(out, "  %alt_even = trunc i64 %mask_next to i1");
+    let _ = writeln!(out, "  %alt_full = and i1 %alt_mask, %is_full");
+    let _ = writeln!(out, "  br i1 %alt_full, label %alternating_prep, label %scatter_hdr");
+    let _ = writeln!(out, "alternating_prep:");
+    let _ = writeln!(out, "  %alt_src_base = zext i32 %base to i64");
+    let _ = writeln!(out, "  %alt_dst_base = zext i32 %w to i64");
+    // One group fills a 128-bit output for 32-bit fields. Read all eight
+    // inputs before writing four survivors at or before the source.
+    let _ = writeln!(out, "  br label %alternating_copy");
+    let _ = writeln!(out, "alternating_copy:");
+    let _ = writeln!(out, "  %alt_i = phi i64 [ 0, %alternating_prep ], [ %alt_next, %alternating_copy ]");
+    let _ = writeln!(out, "  %alt_offset = shl i64 %alt_i, 1");
+    // Full chunks start at multiples of 64 and offsets stop at 56.
+    // Keeping the lane bits separate avoids carrying column pointers
+    // around the outer loop for this uncommon path.
+    let _ = writeln!(out, "  %alt_src = or i64 %alt_src_base, %alt_offset");
+    let _ = writeln!(out, "  %alt_dst = add i64 %alt_dst_base, %alt_i");
+    for (column, (storage, ty, size)) in columns.iter().enumerate() {
+        let bits = size * 8;
+        let ctbaa = tbaa.col_suffix(column, ty);
+        let _ = writeln!(out, "  %alt_from{column} = getelementptr inbounds {storage}, ptr %c{column}, i64 %alt_src");
+        let _ = writeln!(out, "  %alt_to{column} = getelementptr inbounds {storage}, ptr %c{column}, i64 %alt_dst");
+        let _ = writeln!(out, "  %alt_loaded{column} = load <8 x i{bits}>, ptr %alt_from{column}, align 1{ctbaa}");
+        let _ = writeln!(out, "  %alt_even{column} = shufflevector <8 x i{bits}> %alt_loaded{column}, <8 x i{bits}> poison, <4 x i32> <i32 0, i32 2, i32 4, i32 6>");
+        let _ = writeln!(out, "  %alt_odd{column} = shufflevector <8 x i{bits}> %alt_loaded{column}, <8 x i{bits}> poison, <4 x i32> <i32 1, i32 3, i32 5, i32 7>");
+        let _ = writeln!(out, "  %alt_packed{column} = select i1 %alt_even, <4 x i{bits}> %alt_even{column}, <4 x i{bits}> %alt_odd{column}");
+        let _ = writeln!(out, "  store <4 x i{bits}> %alt_packed{column}, ptr %alt_to{column}, align 1{ctbaa}");
+    }
+    let _ = writeln!(out, "  %alt_next = add nuw nsw i64 %alt_i, 4");
+    let _ = writeln!(out, "  %alt_more = icmp ult i64 %alt_next, 32");
+    let _ = writeln!(out, "  br i1 %alt_more, label %alternating_copy, label %alternating_done, !llvm.loop !{loop_id}");
+    let _ = writeln!(out, "alternating_done:");
+    let _ = writeln!(out, "  %w_alternating = add nuw i32 %w, 32");
+    let _ = writeln!(out, "  br label %chunk_latch");
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -907,4 +1179,28 @@ pub(crate) fn emit_columns_with_at(
         let _ = writeln!(em.out, "  store {ret_lty} {res}, ptr {dptr}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alternating_copy_gates_wide_loads_and_preserves_both_phases() {
+        let columns = [("float".into(), Type::F32, 4), ("i64".into(), Type::I64, 8)];
+        let tbaa = crate::tbaa::Tbaa::new(columns.len(), true, true, None);
+        let mut ir = String::new();
+        emit_alternating_compaction(&mut ir, &columns, &tbaa, 1);
+
+        // A 63-row tail ending in a live row also has 63 changes
+        // against the zero padding. Never issue the final wide load there.
+        assert!(ir.contains("%alt_full = and i1 %alt_mask, %is_full"));
+        assert!(ir.contains("br i1 %alt_full, label %alternating_prep, label %scatter_hdr"));
+        assert!(ir.contains("%alt_loaded0 = load <8 x i32>"));
+        assert!(ir.contains("%alt_loaded1 = load <8 x i64>"));
+        for phase in ["i32 0, i32 2, i32 4, i32 6", "i32 1, i32 3, i32 5, i32 7"] {
+            assert_eq!(ir.matches(phase).count(), columns.len());
+        }
+        assert!(ir.contains("%alt_next = add nuw nsw i64 %alt_i, 4"));
+    }
 }

@@ -1,0 +1,368 @@
+{
+  "hashes": [
+    "a7271e2d9c4570531c30e4873b20a43d755d7ea35192caf63282347c8870c422",
+    "2a4962dd3e796b91b5bae8fe052d5d44dcf5a37d0eb85c3548fa4799a87e610c"
+  ],
+  "times": {
+    "previous": {
+      "median": 125.3500000089407,
+      "p95": 149.90000000596046
+    },
+    "candidate": {
+      "median": 39.6499999910593,
+      "p95": 51.599999994039536
+    }
+  },
+  "medianRatio": 0.2997905308991093,
+  "ci95": [
+    0.28906683841729275,
+    0.33585921902423543
+  ],
+  "vendor": "apple",
+  "architecture": "metal-3",
+  "browser": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36",
+  "steps": 4096,
+  "checks": [
+    {
+      "n": 1,
+      "previous": {
+        "dispatches": 1,
+        "submits": 1,
+        "passes": 1,
+        "maps": 0,
+        "allocations": 0,
+        "bytes": 0,
+        "destroyed": 0
+      },
+      "candidate": {
+        "dispatches": 1,
+        "submits": 1,
+        "passes": 1,
+        "maps": 0,
+        "allocations": 2,
+        "bytes": 20,
+        "destroyed": 2
+      }
+    },
+    {
+      "n": 63,
+      "previous": {
+        "dispatches": 63,
+        "submits": 63,
+        "passes": 63,
+        "maps": 0,
+        "allocations": 0,
+        "bytes": 0,
+        "destroyed": 0
+      },
+      "candidate": {
+        "dispatches": 63,
+        "submits": 1,
+        "passes": 1,
+        "maps": 0,
+        "allocations": 64,
+        "bytes": 1012,
+        "destroyed": 64
+      }
+    },
+    {
+      "n": 64,
+      "previous": {
+        "dispatches": 64,
+        "submits": 64,
+        "passes": 64,
+        "maps": 0,
+        "allocations": 0,
+        "bytes": 0,
+        "destroyed": 0
+      },
+      "candidate": {
+        "dispatches": 64,
+        "submits": 1,
+        "passes": 1,
+        "maps": 0,
+        "allocations": 65,
+        "bytes": 1028,
+        "destroyed": 65
+      }
+    },
+    {
+      "n": 65,
+      "previous": {
+        "dispatches": 65,
+        "submits": 65,
+        "passes": 65,
+        "maps": 0,
+        "allocations": 0,
+        "bytes": 0,
+        "destroyed": 0
+      },
+      "candidate": {
+        "dispatches": 65,
+        "submits": 2,
+        "passes": 2,
+        "maps": 0,
+        "allocations": 65,
+        "bytes": 1028,
+        "destroyed": 65
+      }
+    },
+    {
+      "n": 127,
+      "previous": {
+        "dispatches": 127,
+        "submits": 127,
+        "passes": 127,
+        "maps": 0,
+        "allocations": 0,
+        "bytes": 0,
+        "destroyed": 0
+      },
+      "candidate": {
+        "dispatches": 127,
+        "submits": 2,
+        "passes": 2,
+        "maps": 0,
+        "allocations": 65,
+        "bytes": 1028,
+        "destroyed": 65
+      }
+    },
+    {
+      "n": 128,
+      "previous": {
+        "dispatches": 128,
+        "submits": 128,
+        "passes": 128,
+        "maps": 0,
+        "allocations": 0,
+        "bytes": 0,
+        "destroyed": 0
+      },
+      "candidate": {
+        "dispatches": 128,
+        "submits": 2,
+        "passes": 2,
+        "maps": 0,
+        "allocations": 65,
+        "bytes": 1028,
+        "destroyed": 65
+      }
+    },
+    {
+      "n": 129,
+      "previous": {
+        "dispatches": 129,
+        "submits": 129,
+        "passes": 129,
+        "maps": 0,
+        "allocations": 0,
+        "bytes": 0,
+        "destroyed": 0
+      },
+      "candidate": {
+        "dispatches": 129,
+        "submits": 3,
+        "passes": 3,
+        "maps": 0,
+        "allocations": 65,
+        "bytes": 1028,
+        "destroyed": 65
+      }
+    },
+    {
+      "n": 4095,
+      "previous": {
+        "dispatches": 4095,
+        "submits": 4095,
+        "passes": 4095,
+        "maps": 0,
+        "allocations": 0,
+        "bytes": 0,
+        "destroyed": 0
+      },
+      "candidate": {
+        "dispatches": 4095,
+        "submits": 64,
+        "passes": 64,
+        "maps": 0,
+        "allocations": 65,
+        "bytes": 1028,
+        "destroyed": 65
+      }
+    },
+    {
+      "n": 4096,
+      "previous": {
+        "dispatches": 4096,
+        "submits": 4096,
+        "passes": 4096,
+        "maps": 0,
+        "allocations": 0,
+        "bytes": 0,
+        "destroyed": 0
+      },
+      "candidate": {
+        "dispatches": 4096,
+        "submits": 64,
+        "passes": 64,
+        "maps": 0,
+        "allocations": 65,
+        "bytes": 1028,
+        "destroyed": 65
+      }
+    }
+  ],
+  "pairs": [
+    {
+      "first": 1,
+      "previous": 130.80000001192093,
+      "candidate": 43.69999998807907
+    },
+    {
+      "first": 0,
+      "previous": 132,
+      "candidate": 43.70000001788139
+    },
+    {
+      "first": 1,
+      "previous": 122.30000001192093,
+      "candidate": 43.20000001788139
+    },
+    {
+      "first": 0,
+      "previous": 118.09999999403954,
+      "candidate": 34.79999998211861
+    },
+    {
+      "first": 0,
+      "previous": 118.5,
+      "candidate": 35.400000005960464
+    },
+    {
+      "first": 0,
+      "previous": 120.5,
+      "candidate": 33.39999997615814
+    },
+    {
+      "first": 1,
+      "previous": 123.69999998807907,
+      "candidate": 34.30000001192093
+    },
+    {
+      "first": 0,
+      "previous": 126.2000000178814,
+      "candidate": 37.900000005960464
+    },
+    {
+      "first": 0,
+      "previous": 124.39999997615814,
+      "candidate": 42
+    },
+    {
+      "first": 0,
+      "previous": 124.5,
+      "candidate": 42.900000005960464
+    },
+    {
+      "first": 1,
+      "previous": 123.5,
+      "candidate": 43.5
+    },
+    {
+      "first": 1,
+      "previous": 119.30000001192093,
+      "candidate": 42.599999994039536
+    },
+    {
+      "first": 0,
+      "previous": 119.90000000596046,
+      "candidate": 33.5
+    },
+    {
+      "first": 0,
+      "previous": 117.7000000178814,
+      "candidate": 34
+    },
+    {
+      "first": 0,
+      "previous": 152.2000000178814,
+      "candidate": 41.5
+    },
+    {
+      "first": 1,
+      "previous": 149,
+      "candidate": 38.599999994039536
+    },
+    {
+      "first": 1,
+      "previous": 126.40000000596046,
+      "candidate": 52
+    },
+    {
+      "first": 1,
+      "previous": 143.09999999403954,
+      "candidate": 39.79999998211861
+    },
+    {
+      "first": 0,
+      "previous": 141.7000000178814,
+      "candidate": 39.5
+    },
+    {
+      "first": 0,
+      "previous": 149.90000000596046,
+      "candidate": 45.19999998807907
+    },
+    {
+      "first": 1,
+      "previous": 133.59999999403954,
+      "candidate": 51.599999994039536
+    },
+    {
+      "first": 1,
+      "previous": 130.69999998807907,
+      "candidate": 38.5
+    },
+    {
+      "first": 1,
+      "previous": 143.10000002384186,
+      "candidate": 37.900000005960464
+    },
+    {
+      "first": 1,
+      "previous": 149.80000001192093,
+      "candidate": 37.20000001788139
+    },
+    {
+      "first": 0,
+      "previous": 147.40000000596046,
+      "candidate": 50.099999994039536
+    },
+    {
+      "first": 1,
+      "previous": 142.5,
+      "candidate": 50.20000001788139
+    },
+    {
+      "first": 1,
+      "previous": 121.5,
+      "candidate": 47.29999998211861
+    },
+    {
+      "first": 0,
+      "previous": 122.09999999403954,
+      "candidate": 36.5
+    },
+    {
+      "first": 0,
+      "previous": 121.30000001192093,
+      "candidate": 36.79999998211861
+    },
+    {
+      "first": 1,
+      "previous": 122.30000001192093,
+      "candidate": 36.599999994039536
+    }
+  ]
+}

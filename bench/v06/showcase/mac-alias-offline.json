@@ -1,0 +1,119 @@
+{
+  "requests": [
+    "./Apex-Vela.html",
+    "./Studio.html"
+  ],
+  "apps": {
+    "racer": {
+      "sha256": "610b694e00b836325d02c794eda32760235d8c79f767a9ee9f31072271435010",
+      "raw": 706729,
+      "gzip": 234650,
+      "brotli": 186866,
+      "loadToReadyMs": 6669.0999999940395,
+      "heap": {
+        "usedSize": 2367424,
+        "totalSize": 6307840,
+        "embedderHeapUsedSize": 1501056,
+        "backingStorageSize": 1077400
+      }
+    },
+    "studio": {
+      "sha256": "67f030e2fae59030c8878cd7d9b616215463b187f38029d470d0cc7d9b83e1a4",
+      "raw": 176518,
+      "gzip": 57748,
+      "brotli": 48365,
+      "loadToReadyMs": 129,
+      "core": {
+        "before": -0.47999998927116394,
+        "moved": 0.3100000023841858,
+        "undone": -0.47999998927116394,
+        "redone": 0.3100000023841858,
+        "encLen": 360,
+        "decOk": 0,
+        "decBad": 4
+      },
+      "start": {
+        "backend": "WebGPU",
+        "crossOriginIsolated": false,
+        "wasmBytes": 66917,
+        "historyLen": 0,
+        "historyCursor": 0,
+        "activeVoices": 3,
+        "lastEnergy": 0.167641282081604,
+        "frameCount": 15,
+        "audioMode": "worklet-port"
+      },
+      "audio": {
+        "waves": [
+          {
+            "wave": "Sin",
+            "gain": "0.51",
+            "energy": 0.10074570775032043
+          },
+          {
+            "wave": "Saw",
+            "gain": "0.56",
+            "energy": 0.09468326717615128
+          },
+          {
+            "wave": "Tri",
+            "gain": "0.61",
+            "energy": 0.10323526710271835
+          },
+          {
+            "wave": "Sqr",
+            "gain": "0.66",
+            "energy": 0.2056162804365158
+          }
+        ],
+        "rate": 48000,
+        "seconds": 7.898666666666666,
+        "start": {
+          "underrunDuration": 0,
+          "underrunEvents": 0,
+          "totalDuration": 0,
+          "averageLatency": 0,
+          "minimumLatency": 0,
+          "maximumLatency": 0
+        },
+        "end": {
+          "underrunDuration": 0,
+          "underrunEvents": 0,
+          "totalDuration": 6.9929,
+          "averageLatency": 0.0286,
+          "minimumLatency": 0,
+          "maximumLatency": 0.03
+        },
+        "stats": {
+          "backend": "WebGPU",
+          "crossOriginIsolated": false,
+          "wasmBytes": 66917,
+          "historyLen": 0,
+          "historyCursor": 0,
+          "activeVoices": 3,
+          "lastEnergy": 0.2056162804365158,
+          "frameCount": 497,
+          "audioMode": "worklet-port"
+        },
+        "callback": {
+          "count": 2962,
+          "deadlineUs": 2666.6666666666665,
+          "p50Us": 10,
+          "p95Us": 22,
+          "p99Us": 28,
+          "maxUs": 721,
+          "minMarginUs": 1945.6666666666665,
+          "overruns": 0
+        },
+        "underruns": 0
+      },
+      "heap": {
+        "usedSize": 3807200,
+        "totalSize": 6832128,
+        "embedderHeapUsedSize": 6470624,
+        "backingStorageSize": 1483447
+      }
+    }
+  },
+  "browser": "Chrome/159.0.8154.113"
+}

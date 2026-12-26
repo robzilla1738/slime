@@ -1,3 +1,5 @@
+import { clockSources, verifyClock } from "./clock_replay.mjs";
+import { fixtures, verifyOrders } from "./task_orders.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -9,6 +11,43 @@ const wasmPath = resolve(
 );
 const wasmBytes = readFileSync(wasmPath);
 const engine = await loadSlimeEngine(wasmBytes);
+assert.equal(verifyOrders(engine, fixtures), true);
+assert.equal(verifyClock(engine, clockSources), true);
+
+// Same return value and release totals, different automatic cleanup order.
+{
+  const originalSource = readFileSync(new URL("../../../bench/v06/replay/automatic.slime", import.meta.url), "utf8");
+  const fixed = originalSource.replace("n - 3u32", "n - 2u32");
+  const prove = source => engine.proveEdit(source, "main", [], 200_000, {
+    originalSource, expectValue: "u32:0",
+  });
+  assert.equal(prove(fixed).verdict, "fixed_for_case");
+  const reordered = fixed.replace("rows.len()", "rows.swap(0usize, 1usize)\n    rows.len()");
+  const changed = prove(reordered);
+  assert.equal(changed.verdict, "inconclusive");
+  assert.match(changed.summary, /collection release 1 changed from table #2 to table #3/);
+  const saved = readFileSync(new URL("../../../bench/v06/replay/automatic-guard.slime", import.meta.url), "utf8");
+  const offline = (source, guard = saved) => engine.runTests(source + "\n" + guard, 200_000);
+  assert.equal(offline(fixed).passed, 1);
+  assert.equal(offline(originalSource).failed, 1);
+  assert.match(offline(reordered).tests[0].error, /collection release 1 changed from table #2 to table #3/);
+  assert.match(offline(fixed, saved.replace("t2,t3", "t2,t2")).tests[0].error, /duplicate collection/);
+}
+
+// Reversing sibling dispatch changes only the sequence of child releases.
+{
+  const originalSource = readFileSync(new URL("../../../bench/v06/replay/automatic-tasks.slime", import.meta.url), "utf8");
+  const race = originalSource.replace("/ divisor", "/ max(divisor, 1u64)");
+  const fixed = race.replace("if ledger.load() == 0u64 { rows.swap(0usize, 1usize) }", "");
+  const prove = (source, sims) => engine.proveEdit(source, "settle", [], 200_000, {
+    args: ["u64:0"], originalSource, expectValue: "u64:3", sims,
+  });
+  assert.equal(prove(fixed, 1).verdict, "fixed_for_case");
+  assert.equal(prove(race, 0).verdict, "fixed_for_case");
+  const changed = prove(race, 1);
+  assert.equal(changed.verdict, "inconclusive");
+  assert.match(changed.summary, /task order 1: collection release 1 changed from table #2 to table #3/);
+}
 
 // 1. Check + Run basic program
 const hello = `
@@ -324,13 +363,44 @@ const trace = engine.recordTrace(brokenCheckout, "main", 200_000, { target: ".st
 assert.equal(trace.ok, false);
 assert.ok(trace.crash_step > 0 && trace.events.length === trace.crash_step);
 assert.equal(trace.last_write?.new_value, "-2");
-const pStill = engine.proveEdit(brokenCheckout, "main", trace.caps, 200_000, { target: ".stock" });
+const proofOptions = { target: ".stock", originalSource: brokenCheckout, expectValue: "i32:6" };
+const proveCheckout = (source, opts = {}) => engine.proveEdit(source, "main", trace.caps, 200_000, { ...proofOptions, ...opts });
+const pStill = proveCheckout(brokenCheckout);
 assert.equal(pStill.verdict, "still_broken", JSON.stringify(pStill));
-const pFixed = engine.proveEdit(fixedCheckout, "main", trace.caps, 200_000, { target: ".stock" });
-assert.equal(pFixed.verdict, "fixed", JSON.stringify(pFixed));
+const pFixed = proveCheckout(fixedCheckout);
+assert.equal(pFixed.verdict, "fixed_for_case", JSON.stringify(pFixed));
+assert.equal(pFixed.ok, true);
 assert.equal(pFixed.value, "6");
-const pDiv = engine.proveEdit(divergedCheckout, "main", trace.caps, 200_000, { target: ".stock" });
+const pDiv = proveCheckout(divergedCheckout);
 assert.equal(pDiv.verdict, "diverged", JSON.stringify(pDiv));
+const unchecked = proveCheckout(fixedCheckout, { expectValue: undefined });
+assert.equal(unchecked.verdict, "no_longer_traps");
+assert.equal(unchecked.ok, false);
+assert.equal(proveCheckout("pub fn main() -> i32 { 999 }").verdict, "still_broken");
+assert.equal(proveCheckout("pub fn main() -> u32 { 6u32 }").verdict, "diverged");
+assert.equal(proveCheckout("pub fn main() -> i32 { println(6)\n 6 }").verdict, "diverged");
+assert.equal(proveCheckout(fixedCheckout, { originalSource: fixedCheckout }).verdict, "inconclusive");
+assert.equal(proveCheckout(fixedCheckout, { originalSource: undefined }).verdict, "inconclusive");
+assert.equal(proveCheckout(fixedCheckout, { expectValue: "u32:6" }).verdict, "inconclusive");
+const aliasTrace = engine.recordTrace(`
+fn update(mut xs: [u32]) {
+    for i in 0usize..2usize { xs[i] += 1u32 }
+}
+pub fn main() -> u32 {
+    let mut values = [2u32, 5u32, 8u32]
+    update(mut values[1usize..3usize])
+    values[1usize] -= 10u32
+    values[1usize]
+}
+`, "main", 200_000, { target: "values[1]" });
+assert.equal(aliasTrace.last_write?.func, "update", JSON.stringify(aliasTrace));
+assert.equal(aliasTrace.last_write.old_value, "5");
+assert.equal(aliasTrace.last_write.new_value, "6");
+assert.equal(aliasTrace.last_write.before, "u32:5");
+assert.equal(aliasTrace.last_write.after, "u32:6");
+assert.notEqual(aliasTrace.last_write.frame, aliasTrace.last_write.owner_frame);
+assert.equal(proveCheckout("pub fn main() -> i32 { let _x = Secret.new(6)\n6 }").verdict, "inconclusive");
+assert.equal(engine.proveEdit(fixedCheckout, "main", [{}], 200_000, proofOptions).verdict, "inconclusive");
 
 // 15. T26b: Edition::V05 default (interpolation, fmt_into, view structs, Owned.parse, Map views, comptime) + Edition::V04 opt-out + all site presets
 const edCheck = `
@@ -365,5 +435,5 @@ for (const id of v05Ids) {
 }
 
 console.log(
-  `PASS slime_wasm.wasm (${sizeInfo.raw_bytes} B raw / ${sizeInfo.gzip_bytes} B gz-9): all 15 engine checks passed.`
+  `PASS slime_wasm.wasm (${sizeInfo.raw_bytes} B raw / ${sizeInfo.gzip_bytes} B gz-9): engine checks and automatic release order passed.`
 );

@@ -1,0 +1,12 @@
+{
+  "name": "slime-compute-runtime-build",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs --write",
+    "test": "node build.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12"
+  }
+}

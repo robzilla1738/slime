@@ -1,0 +1,108 @@
+// D2Q9 lattice Boltzmann dynamics on a periodic 256 x 160 grid.
+// Stream populations into each site, then relax toward local equilibrium.
+@copy
+struct Cell {
+    c: f32,
+    e: f32,
+    s: f32,
+    w: f32,
+    n: f32,
+    se: f32,
+    sw: f32,
+    nw: f32,
+    ne: f32,
+    dye: f32,
+}
+
+fn relax(old: f32, rho_w: f32, dot: f32, base: f32) -> f32 {
+    old + 1.88 * (rho_w * (base + dot * (3.0 + 4.5 * dot)) - old)
+}
+
+fn site(src: [Cell], i: u32, brush: vec4) -> Cell {
+    let x = i % 256u32
+    let y = i / 256u32
+    let row = y * 256u32
+    let top = ((y + 159u32) % 160u32) * 256u32
+    let bottom = ((y + 1u32) % 160u32) * 256u32
+    let left = (x + 255u32) % 256u32
+    let right = (x + 1u32) % 256u32
+
+    let c = src[i].c
+    let e = src[row + left].e
+    let s = src[top + x].s
+    let w = src[row + right].w
+    let n = src[bottom + x].n
+    let se = src[top + left].se
+    let sw = src[top + right].sw
+    let nw = src[bottom + right].nw
+    let ne = src[bottom + left].ne
+    let rho = c + ((e + w) + (s + n)) + ((se + nw) + (sw + ne))
+    let ux = ((e - w) + (se - nw) + (ne - sw)) / rho
+    let uy = ((s - n) + (se - nw) + (sw - ne)) / rho
+
+    // The paddle transfers momentum without adding fluid. A compact
+    // quadratic falloff makes the brush continuous at its outer radius.
+    let dx = x.to_f32() - brush.x
+    let dy = y.to_f32() - brush.y
+    let fall = max(0.0, 1.0 - (dx * dx + dy * dy) / 196.0)
+    let k = fall * fall * 0.038
+    let vx = ux + k * (brush.z - ux)
+    let vy = uy + k * (brush.w - uy)
+
+    // Passive pigment follows a bilinear backtrace over the same torus.
+    let up_x = if vx >= 0.0 { left } else { right }
+    let up_y = if vy >= 0.0 { top } else { bottom }
+    let a = src[i].dye
+    let b = src[row + up_x].dye
+    let d = src[up_y + x].dye
+    let f = src[up_y + up_x].dye
+    let near = a + (b - a) * abs(vx)
+    let far = d + (f - d) * abs(vx)
+    let ink = near + (far - near) * abs(vy)
+
+    let base = 1.0 - 1.5 * (vx * vx + vy * vy)
+    let axis = rho / 9.0
+    let diag = axis * 0.25
+    let east = relax(e, axis, vx, base)
+    let south = relax(s, axis, vy, base)
+    let west = relax(w, axis, -vx, base)
+    let north = relax(n, axis, -vy, base)
+    let southeast = relax(se, diag, vx + vy, base)
+    let southwest = relax(sw, diag, vy - vx, base)
+    let northwest = relax(nw, diag, -vx - vy, base)
+    let northeast = relax(ne, diag, vx - vy, base)
+    // BGK conserves the incoming density. Express the zero-velocity
+    // population as the residual to avoid bias from rounded weights.
+    let axial = (east + west) + (north + south)
+    let diagonal = (northeast + southwest) + (northwest + southeast)
+    Cell {
+        c: rho - (axial + diagonal),
+        e: east, s: south, w: west, n: north,
+        se: southeast, sw: southwest, nw: northwest, ne: northeast,
+        dye: ink + k * (1.0 - ink),
+    }
+}
+
+@no_alloc
+pub fn step(src: [Cell], mut dst: [Cell], bx: f32, by: f32, vx: f32, vy: f32) {
+    let brush = vec4(bx, by, vx, vy)
+    for i in 0u32..40960u32 {
+        dst[i] = site(src, i, brush)
+    }
+}
+
+@gpu(compute)
+@workgroup_size(64)
+fn evolve(@builtin(global_invocation_id) id: vec3u,
+    @storage(read) cells: [Cell],
+    @storage(read_write) result: [Cell],
+    @uniform paddle: vec4) {
+    result[id.x] = site(cells, id.x, paddle)
+}
+
+test "a resting lattice is an equilibrium" {
+    let weight = 1.0 / 9.0
+    assert relax(weight, weight, 0.0, 1.0) == weight
+    let changing = relax(weight, weight, 0.1, 0.985)
+    assert changing > weight
+}

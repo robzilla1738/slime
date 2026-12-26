@@ -1,0 +1,137 @@
+//! Generate a zero-dependency WebGPU/Wasm loader only for --emit-compute.
+use crate::commands::json_escape;
+use slime_gpu::CompiledGpuBundle;
+use slime_llvm::emit::compute::{Batch, Buffer};
+use std::path::Path;
+
+pub struct Compute {
+    pub batches: Vec<Batch>,
+    descriptors: Vec<String>,
+}
+
+pub fn prepare(
+    shaders: Option<&CompiledGpuBundle>,
+    mir: &slime_mir::Module,
+    exports: &mut Vec<String>,
+    aliases: &[(String, String)],
+) -> Result<Compute, String> {
+    let missing = "--emit-compute requires a value-returning @cpu_gpu kernel";
+    let shaders = shaders.ok_or(missing)?;
+    let mut batches = Vec::new();
+    let mut descriptors = Vec::new();
+    for entry in &shaders.manifest.entry_points {
+        let Some(map) = &entry.pointwise else {
+            continue;
+        };
+        let symbol = format!("__slime_batch_{}", batches.len());
+        if mir.func_by_name(&symbol).is_some() || aliases.iter().any(|(_, alias)| alias == &symbol)
+        {
+            return Err(format!(
+                "generated compute export {symbol} is already in use"
+            ));
+        }
+        let mut buffers = Vec::new();
+        let mut bindings = Vec::new();
+        for name in map.inputs.iter().chain([&map.output, &map.count]) {
+            let (group, binding, bytes, uniform) =
+                if let Some(u) = shaders.manifest.uniforms.iter().find(|u| &u.name == name) {
+                    (u.group, u.binding, u.byte_size, true)
+                } else if let Some(s) = shaders
+                    .manifest
+                    .storage_columns
+                    .iter()
+                    .find(|s| &s.name == name)
+                {
+                    (s.group, s.binding, s.elem_stride, false)
+                } else {
+                    return Err(format!("missing compute binding {name}"));
+                };
+            if group != 0 || bytes == 0 || bytes % 4 != 0 {
+                return Err(format!("unsupported compute binding layout for {name}"));
+            }
+            bindings.push(format!(
+                "{{binding:{binding},bytes:{bytes},uniform:{uniform}}}"
+            ));
+            if name != &map.count {
+                let fields = shaders.element_ranges(group, binding)?;
+                if fields.iter().any(|f| f.end > bytes) {
+                    return Err(format!("compute fields exceed {name} buffer stride"));
+                }
+                buffers.push(Buffer {
+                    stride: if uniform { 0 } else { bytes },
+                    fields,
+                });
+            }
+        }
+        // Only a non-uniform first parameter of the exact result type
+        // can feed the next step. Equal strides alone are insufficient.
+        let function = mir
+            .func_by_name(&entry.source_name)
+            .ok_or_else(|| format!("missing compute function {}", entry.source_name))?;
+        let state = &buffers[0];
+        let result = buffers.last().expect("compute output");
+        let can_step = function
+            .param_locals()
+            .first()
+            .is_some_and(|p| p.ty == function.ret_ty)
+            && state.stride != 0
+            && state.stride == result.stride
+            && state.fields == result.fields;
+        let padded = result.fields.iter().map(|r| r.end - r.start).sum::<u32>() != result.stride;
+        let name = json_escape(&entry.source_name);
+        let shader = json_escape(&entry.shader_name);
+        let width = map.width;
+        let slots = bindings.join(",");
+        descriptors.push(format!(
+            r#"["{name}",{{shader:"{shader}",batch:"{symbol}",width:{width},canStep:{can_step},padded:{padded},slots:[{slots}]}}]"#
+        ));
+        exports.push(symbol.clone());
+        batches.push(Batch {
+            function: entry.source_name.clone(),
+            symbol,
+            buffers,
+        });
+    }
+    if batches.is_empty() {
+        return Err(missing.into());
+    }
+    Ok(Compute {
+        batches,
+        descriptors,
+    })
+}
+
+impl Compute {
+    pub fn write(
+        &self,
+        dir: &Path,
+        stem: &str,
+        release: bool,
+        artifacts: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let js = if release {
+            include_str!("../../../runtime/slime-rt-web/slime_compute.min.mjs")
+        } else {
+            include_str!("../../../runtime/slime-rt-web/slime_compute.mjs")
+        };
+        let types = include_str!("../../../runtime/slime-rt-web/slime_compute.d.mts");
+        let js_stem = json_escape(stem);
+        let entries = self.descriptors.join(",\n");
+        let loader =
+            format!("const stem = \"{js_stem}\";\nconst kernels = new Map([{entries}]);\n{js}");
+        let names = self
+            .batches
+            .iter()
+            .map(|b| format!("\"{}\"", json_escape(&b.function)))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let declarations = format!("export type KernelName = {names};\n{types}");
+        for (ext, code) in [("mjs", loader), ("d.mts", declarations)] {
+            let path = dir.join(format!("{stem}.compute.{ext}"));
+            std::fs::write(&path, code)
+                .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+            artifacts.push(path.display().to_string());
+        }
+        Ok(())
+    }
+}

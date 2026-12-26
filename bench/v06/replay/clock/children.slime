@@ -1,0 +1,7 @@
+pub fn rate(divisor: u32) -> u32 uses { Clock } {
+    tasks {
+        spawn { let _now = Clock.now_ns() }
+        spawn { let _dt = Clock.delta_secs() }
+    }
+    10u32 / divisor
+}

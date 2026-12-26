@@ -144,6 +144,10 @@ pub(crate) fn fix_path(
     for file in &files {
         let label = file.display().to_string();
         let source = read_source(&label)?;
+        // An opted-in file already uses interpolation. Escaping its braces
+        // would silently replace expressions with literal text.
+        let source_edition = slime_pkg::Manifest::source_edition(file)?;
+        let edition = edition.filter(|target| *target != source_edition);
         let file_canon = file.canonicalize().unwrap_or_else(|_| file.clone());
         let report = match pkg_db.as_mut() {
             Some((db, entry_set)) if entry_set.contains(&file_canon) => {
@@ -238,7 +242,11 @@ pub(crate) fn check_source_full(file_name: &str, source: &str) -> (SourceMap, Ve
     let mut sources = SourceMap::new();
     let fid = sources.add_file(file_name, source);
     let mut db = SlimeDb::new();
-    let rep = db.set_file(file_name, source);
+    let edition = match slime_pkg::Manifest::source_edition(Path::new(file_name)) {
+        Ok(edition) => edition,
+        Err(e) => return (sources, vec![Diagnostic::error(e).with_code("E0201")]),
+    };
+    let rep = db.set_file_with_edition(file_name, source, slime_pkg::TargetKind::Native, edition);
     let mut diags = db.diagnostics(rep.file);
     if let Some(hir) = db.hir(rep.file) {
         slime_hir::check_unresolved_imports(hir, &mut diags);
@@ -604,12 +612,18 @@ mod tests {
                 format!("@world struct W_{i} {{ t: i32 }}\n@step fn step_{i}(mut w: W_{i}) uses {{ Gpu }} {{ w.t += 1 }}\n"),
             ));
         }
-        // 12. E_MISSING_CAPABILITY: missing `uses { Cap }` on enclosing fn (20 cases)
+        // 12. E0315: public boundaries must declare effects inferred for private helpers.
         for i in 0..20 {
-            cases.push((
-                format!("ecap_{i}.slime"),
-                format!("fn need_{i}() uses {{ Clock }} {{}}\nfn caller_{i}() {{ need_{i}() }}\n"),
-            ));
+            let private = format!("fn need_{i}() uses {{ Clock }} {{}}\nfn caller_{i}() {{ need_{i}() }}\n");
+            let name = format!("ecap_{i}.slime");
+            let inferred = fix_source(&name, &private, None);
+            assert_eq!(inferred.errors_before, 0, "{name}");
+            assert_eq!(inferred.rewritten, private);
+            let public = private.replace("fn caller_", "pub fn caller_");
+            let fixed = fix_source(&name, &public, None);
+            assert!(fixed.errors_before > 0 && fixed.had_suggestions, "{name}");
+            assert_eq!(fixed.errors_after, 0, "{name}");
+            cases.push((name, public));
         }
         // 13. E0401: `@copy` on struct with owning field (15 cases)
         for i in 0..15 {

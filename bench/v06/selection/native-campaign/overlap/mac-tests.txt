@@ -1,0 +1,33 @@
+Running tests/audio_cartridges_e2e.rs (target/debug/build/slime-cli/c2f2df29ae0beef6/out/audio_cartridges_e2e-c2f2df29ae0beef6)
+test rejects_non_no_alloc_audio_entrypoints ... ok
+test dsp_cartridge_builds_and_verifies_web_worklet_and_clap ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.33s
+Running tests/cartridges_e2e.rs (target/debug/build/slime-cli/83ba4ba7ee782c12/out/cartridges_e2e-83ba4ba7ee782c12)
+test rust_and_swift_cartridges_own_handles_tagged_enums_and_result_error_boxes ... ok
+test unified_cartridge_demo_builds_and_runs_all_host_targets ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.42s
+Running tests/native_handles.rs (target/debug/build/slime-cli/1dd81cae728fa8e5/out/native_handles-1dd81cae728fa8e5)
+test c_nested_booleans_reject_invalid_values ... ok
+test c_fixed_arrays_preserve_width_and_value_semantics ... ok
+test c_and_cpp_own_and_transfer_native_records ... ok
+test nested_slice_descriptors_expand_through_tuples_arrays_and_tags ... ok
+test c_aggregate_registers_stack_and_indirect_returns ... ok
+test c_record_result_keeps_six_slice_descriptors_and_mutable_slice ... ok
+test c_tagged_values_translate_payloads_and_validate_tags ... ok
+test native_views_preserve_foreign_storage_across_calls_and_splits ... ok
+test optimized_library_dwarf_survives_the_client_link ... ok
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.52s
+Running tests/web_compute.rs (target/debug/build/slime-cli/6d1679cbdaa373ab/out/web_compute-6d1679cbdaa373ab)
+test reject_non_web_compute ... ok
+test compute_loader_is_opt_in_and_preserves_library_exports ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.69s
+Running tests/web_semantics.rs (target/debug/build/slime-cli/e654f0d0361dd4e0/out/web_semantics-e654f0d0361dd4e0)
+test generated_records_and_tagged_values_preserve_layout ... ok
+test generated_physics_wrapper_round_trips ... ok
+test web_host_and_table_storage_share_a_checked_allocator ... ok
+test web_strings_preserve_utf8_bytes_and_empty_results ... ok
+test web_inline_arrays_and_mvp_memory_operations ... ok
+test free_pow_observes_both_operands ... ok
+test wasm_pow_special_cases_and_widths ... ok
+test math_builtins_use_their_operands_in_freestanding_wasm ... ok
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.71s

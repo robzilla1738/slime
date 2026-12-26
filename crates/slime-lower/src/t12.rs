@@ -92,15 +92,37 @@ impl<'a> MirLowerCtx<'a> {
         let Some(&kind) = bc.conc_locals.get(&ml) else {
             return false;
         };
+        let fid = self.conc_drop_fn(kind, span);
+        let _ = self.call_stub(bc, fid, vec![Operand::copy_local(ml)], Type::Unit, span);
+        true
+    }
+
+    fn conc_drop_fn(&mut self, kind: ConcKind, span: MirSpan) -> FuncId {
         let (name, intr) = match kind {
             ConcKind::AtomicU64 => ("__conc_au64_drop", MirIntrinsic::AtomicU64Drop),
             ConcKind::AtomicBool => ("__conc_abool_drop", MirIntrinsic::AtomicBoolDrop),
             ConcKind::Chan => ("__conc_chan_drop", MirIntrinsic::ChanDrop),
             ConcKind::Lock => ("__conc_lock_drop", MirIntrinsic::LockDrop),
         };
-        let fid = self.get_or_add_conc_stub(name.to_owned(), vec![("h", Type::U64, false)], Type::Unit, intr, span);
-        let _ = self.call_stub(bc, fid, vec![Operand::copy_local(ml)], Type::Unit, span);
-        true
+        self.get_or_add_conc_stub(name.to_owned(), vec![("h", Type::U64, false)], Type::Unit, intr, span)
+    }
+
+    // Scope ownership is erased for handles in MIR. Retain the same order and
+    // move exclusions as emit_all_owned_drops for a failure inside a callee.
+    pub(super) fn record_call_cleanup(&mut self, bc: &mut BodyCtx, span: MirSpan) {
+        for &local in bc.owned_scopes.iter().flatten().rev() {
+            if bc.moved_owned.contains(&local) {
+                continue;
+            }
+            let drop_fn = if let Some(&kind) = bc.conc_locals.get(&local) {
+                self.conc_drop_fn(kind, span)
+            } else {
+                let ty = &bc.func.locals[local.index()].ty;
+                let Some(drop_fn) = self.ensure_t10_drop_fn(ty) else { continue };
+                drop_fn
+            };
+            bc.func.call_cleanup.entry(bc.cur_block).or_default().push((local, drop_fn));
+        }
     }
 
     /// Lowers static constructors & instance methods on `AtomicU64`, `AtomicBool`, `Chan<T>`, and `Lock<T>`.
@@ -349,6 +371,13 @@ impl<'a> MirLowerCtx<'a> {
                 }
                 let _ = self.lower_expr(bc, e);
             } else {
+                // A bound spawn still contributes a task. Lower the let as
+                // usual so its unit result remains available to the parent.
+                if let HirStmtKind::Let { init, .. } = &stmt.kind {
+                    if let Some(body) = unwrap_spawn_expr(init) {
+                        spawn_bodies.push(body);
+                    }
+                }
                 self.lower_stmt(bc, stmt);
             }
         }
@@ -371,15 +400,19 @@ impl<'a> MirLowerCtx<'a> {
             collect_free_locals_expr(b, &[], &mut free_all);
         }
         let captured = dedup_outer_locals(bc, free_all);
-        let (single_u64, env, ctx_op) = match captured.as_slice() {
-            [] => (None, None, Operand::Const(ConstValue::U64(0))),
-            [only] if bc.func.locals[bc.locals[only].index()].ty == Type::U64 => {
+        let (single_u64, env, ctx_op) = match (captured.as_slice(), bc.fixed_clock.is_none()) {
+            ([], true) => (None, None, Operand::Const(ConstValue::U64(0))),
+            ([only], true) if bc.func.locals[bc.locals[only].index()].ty == Type::U64 => {
                 (Some(*only), None, Operand::copy_local(bc.locals[only]))
             }
             _ => {
-                let Some(env) = self.pack_locals_env(bc, &captured, Vec::new(), true, span) else {
+                let extras = bc.fixed_clock.into_iter()
+                    .map(|delta| EnvCap { hl: None, ty: Type::F32, op: Operand::copy_local(delta) })
+                    .collect();
+                let Some(mut env) = self.pack_locals_env(bc, &captured, extras, true, span) else {
                     return Operand::Const(ConstValue::Unit);
                 };
+                env.clock_field = bc.fixed_clock.map(|_| env.fields.len() - 1);
                 let op = env.ctx_u64.clone();
                 (None, Some(env), op)
             }
@@ -390,10 +423,14 @@ impl<'a> MirLowerCtx<'a> {
             let tname = format!("__task_fn_{}", self.synth_counter);
             self.synth_counter += 1;
             let mut tf = Function::new(tname, Type::I32, span);
+            // The checker validated this lexical body against its enclosing
+            // capability set. Keep that boundary through synthetic functions.
+            tf.needs = bc.func.needs.clone();
             let ctx_ml = tf.add_param("ctx", Type::U64, false, span);
             let entry = tf.add_block();
             tf.entry_block = entry;
             let mut tbc = BodyCtx::empty(tf, entry);
+            tbc.task_worker = true;
             if let Some(hl) = single_u64 {
                 tbc.locals.insert(hl, ctx_ml);
             } else if let Some(ref e) = env {
@@ -412,6 +449,7 @@ impl<'a> MirLowerCtx<'a> {
         let scope_fid = {
             let mut sf = Function::new(format!("__task_scope_{}", self.synth_counter), Type::I32, span);
             self.synth_counter += 1;
+            sf.needs = bc.func.needs.clone();
             sf.add_param("ctx", Type::U64, false, span);
             sf.intrinsic = Some(MirIntrinsic::TaskScopeRun {
                 tasks: task_fids,
@@ -419,10 +457,29 @@ impl<'a> MirLowerCtx<'a> {
             });
             self.module.add_function(sf)
         };
-        let _ = self.call_stub(bc, scope_fid, vec![ctx_op], Type::I32, span);
+        let status = self.call_stub(bc, scope_fid, vec![ctx_op], Type::I32, span);
         if let Some(e) = env {
             self.drop_env(bc, &e, span);
         }
+        // A source-level tasks block has no status result the caller can
+        // inspect. Propagate failure after joining and releasing captures.
+        let cond = bc.value(Type::Bool, Rvalue::BinaryOp {
+            op: BinOp::Eq, lhs: status.clone(), rhs: Operand::Const(ConstValue::I32(0)),
+        }, span);
+        let joined = bc.func.add_block();
+        let failed = bc.func.add_block();
+        bc.fork(cond, joined, failed, span);
+        bc.cur_block = failed;
+        self.emit_all_owned_drops(bc, span);
+        // A worker must report failure to its enclosing join. Trapping on
+        // that thread would bypass its siblings' cleanup in native code.
+        let failure = if bc.task_worker {
+            Terminator::Return { value: status, span }
+        } else {
+            Terminator::Trap { code: slime_mir::TrapCode::Panic, span }
+        };
+        bc.func.block_mut(bc.cur_block).set_term(failure);
+        bc.cur_block = joined;
         Operand::Const(ConstValue::Unit)
     }
 
@@ -893,7 +950,7 @@ impl<'a> MirLowerCtx<'a> {
         });
         bc.cur_block = next_bb;
         let ctx_u64 = bc.value(Type::U64, Rvalue::Use(Operand::Copy(Place::local(sh_local).field(0))), span);
-        Some(PackedEnv { env_sid, sh_sid, sh_local, ctx_u64, get_fid, drop_fid, fields })
+        Some(PackedEnv { env_sid, sh_sid, sh_local, ctx_u64, get_fid, drop_fid, fields, clock_field: None })
     }
 
     fn add_env_stub(
@@ -944,7 +1001,10 @@ impl<'a> MirLowerCtx<'a> {
                 _ => self.read_place_op(&bc.func, fp),
             };
             let ml = bc.value_local(op, fty.clone(), span);
-            if let Some(hl) = hl_opt {
+            if env.clock_field == Some(fi) {
+                bc.fixed_clock = Some(ml);
+                bc.func.needs.caps.remove("Clock");
+            } else if let Some(hl) = hl_opt {
                 bc.locals.insert(*hl, ml);
             } else {
                 synth_slot = Some(ml);
@@ -981,6 +1041,7 @@ struct PackedEnv {
     get_fid: FuncId,
     drop_fid: FuncId,
     fields: Vec<(Option<HirLocal>, Type)>,
+    clock_field: Option<usize>,
 }
 
 enum LoSource {

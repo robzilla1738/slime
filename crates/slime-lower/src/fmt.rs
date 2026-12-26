@@ -917,6 +917,54 @@ impl MirLowerCtx<'_> {
         Operand::Copy(Place::local(out))
     }
 
+    /// Append one valid scalar with the same UTF-8 encoding as char formatting.
+    /// Invalid input returns false without touching the destination.
+    pub(super) fn append_scalar(
+        &mut self,
+        bc: &mut BodyCtx,
+        table: Place,
+        table_id: slime_mir::TableId,
+        scalar: Operand,
+        span: MirSpan,
+    ) -> Operand {
+        let cp = bc.value_local(scalar, Type::U32, span);
+        let lt = |bc: &mut BodyCtx, limit| {
+            bc.value(
+                Type::Bool,
+                Rvalue::BinaryOp {
+                    op: BinOp::Lt,
+                    lhs: Operand::copy_local(cp),
+                    rhs: Operand::Const(ConstValue::U32(limit)),
+                },
+                span,
+            )
+        };
+        let valid = bc.func.add_block();
+        let upper = bc.func.add_block();
+        let surrogate = bc.func.add_block();
+        let done = bc.func.add_block();
+        let result = bc.value_local(Operand::Const(ConstValue::Bool(false)), Type::Bool, span);
+        let low = lt(bc, 0xd800);
+        bc.fork(low, valid, surrogate, span);
+        bc.cur_block = surrogate;
+        let excluded = lt(bc, 0xe000);
+        bc.fork(excluded, done, upper, span);
+        bc.cur_block = upper;
+        let high = lt(bc, 0x110000);
+        bc.fork(high, valid, done, span);
+        bc.cur_block = valid;
+        let mut sink = ByteSink::Owned { table, table_id, span };
+        self.emit_fmt_place(bc, &Place::local(cp), &Ty::Char, FmtSpec::parse(None), &mut sink, span, 0);
+        bc.emit(Statement::Assign {
+            place: Place::local(result),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::Bool(true))),
+            span,
+        });
+        bc.jumps(done);
+        bc.cur_block = done;
+        Operand::copy_local(result)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_fmt_place(
         &mut self,

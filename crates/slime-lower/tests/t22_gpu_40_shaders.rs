@@ -3,13 +3,14 @@
 //! `@binding` collision diagnostics, `@storage` helper specialization, and physical Metal 3
 //! GPU compute readback parity on Apple Silicon.
 
-use std::env;
-use std::fs;
-use std::process::Command;
+#[cfg(target_os = "macos")]
+use slime_gpu::GpuBinaryOp;
+#[cfg(target_os = "macos")]
+use std::{env, fs, process::Command};
 
 use slime_gpu::{
     analyze_gpu_cost, compile_gpu_module, BackendLimits, CompileOptions, GpuAddressSpace,
-    GpuBinaryOp, GpuBuiltin, GpuCostConfig, GpuExpr, GpuGlobalVar, GpuIoBinding, GpuLiteral,
+    GpuBuiltin, GpuCostConfig, GpuExpr, GpuGlobalVar, GpuIoBinding, GpuLiteral,
     GpuMathFn, GpuModule, GpuParam, GpuPlace, GpuPlaceProj, GpuPlaceRoot, GpuReturn, GpuScalar,
     GpuStage, GpuStmt, GpuType, GpuVecSize,
 };

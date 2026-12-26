@@ -7,6 +7,7 @@
 #include "slime_rt.h"
 
 #ifndef SLIME_FREESTANDING
+#include <float.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -296,6 +297,9 @@ static const char *default_operand_kind(int32_t code) {
     }
 }
 
+/* Sign, DBL_MAX_10_EXP + 1 integer digits, decimal point, six digits, NUL. */
+#define SLIME_FLOAT_TEXT_CAP (DBL_MAX_10_EXP + 10)
+
 static void format_float_operand(double v, char *buf, size_t cap) {
     if (v != v) {
         snprintf(buf, cap, "NaN");
@@ -398,14 +402,14 @@ static void format_trap_detail_c(
         uint32_t bits = (uint32_t)v0;
         float fv = 0.0f;
         memcpy(&fv, &bits, sizeof(fv));
-        char fb[64];
+        char fb[SLIME_FLOAT_TEXT_CAP];
         format_float_operand((double)fv, fb, sizeof(fb));
         if (kind[0] == 'c') snprintf(out, cap, "cast operand %s out of range", fb);
         else snprintf(out, cap, "refinement failed for value %s", fb);
     } else if (strcmp(kind, "cast_f64") == 0 || strcmp(kind, "refine_f64") == 0) {
         double dv = 0.0;
         memcpy(&dv, &v0, sizeof(dv));
-        char fb[64];
+        char fb[SLIME_FLOAT_TEXT_CAP];
         format_float_operand(dv, fb, sizeof(fb));
         if (kind[0] == 'c') snprintf(out, cap, "cast operand %s out of range", fb);
         else snprintf(out, cap, "refinement failed for value %s", fb);
@@ -432,6 +436,21 @@ static void format_trap_detail_c(
         snprintf(out, cap, "refinement failed for value %llu", (unsigned long long)v0);
     } else if (strcmp(kind, "oom") == 0) {
         snprintf(out, cap, "out of memory requesting %llu bytes", (unsigned long long)v0);
+    } else if (strcmp(kind, "task_failure") == 0) {
+        /* Long names follow TrapCode::as_str in slime-mir. */
+        static const char *const names[] = {
+            NULL, "IntegerOverflow", "DivideByZero", "OutOfBounds",
+            "StaleHandle", "Panic", "AssertFailed", "OutOfMemory", "Unreachable",
+            "AliasedPairMut", "Alignment", "WrongTable", "GenerationExhausted",
+            "InvalidEnumTag", "MissingCapability", "InvalidRefinement",
+            "AllocationInNoAlloc", "WorldConstraint"
+        };
+        if (v0 > 0 && v0 < sizeof names / sizeof names[0]) {
+            snprintf(out, cap, "panic after child task trapped with %s (%llu)",
+                     names[v0], (unsigned long long)v0);
+        } else {
+            snprintf(out, cap, "panic after child task returned status %llu", (unsigned long long)v0);
+        }
     } else if (strcmp(kind, "call_depth") == 0) {
         snprintf(out, cap, "call depth %llu exceeded limit %llu", (unsigned long long)v0, (unsigned long long)v1);
     } else {

@@ -1,6 +1,6 @@
 //! Embedded `std.<module>` resolution and unresolved `use` diagnostics.
 
-use slime_diagnostics::{Diagnostic, FileId};
+use slime_diagnostics::{Diagnostic, FileId, SourceMap};
 use slime_syntax::ast::{ItemKind, UseItem, UseSuffix, UseTree};
 
 use crate::hir::HirModule;
@@ -8,13 +8,26 @@ use crate::hir::HirModule;
 /// Parses a bundled `std.<name>` module as a library unit with its `test` blocks removed.
 /// Returns `None` when `name` is not an embedded standard library module.
 pub fn resolve_std_module(name: &str, file: FileId) -> Option<slime_syntax::ParseResult> {
-    let module = slime_stdlib::get_module(name)?;
-    let mut parsed = slime_syntax::parse(file, module.source);
+    Some(parse_std_module(file, slime_stdlib::get_module(name)?.source))
+}
+
+/// Register the bundled source before parsing so all spans refer to its original bytes.
+pub fn resolve_std_module_with_sources(
+    name: &str,
+    sources: &mut SourceMap,
+) -> Option<slime_syntax::ParseResult> {
+    let source = slime_stdlib::get_module(name)?.source;
+    let file = sources.add_file(format!("std/{name}.slime"), source);
+    Some(parse_std_module(file, source))
+}
+
+fn parse_std_module(file: FileId, source: &str) -> slime_syntax::ParseResult {
+    let mut parsed = slime_syntax::parse(file, source);
     parsed
         .module
         .items
         .retain(|item| !matches!(item.kind, ItemKind::Test(_)));
-    Some(parsed)
+    parsed
 }
 
 /// Emits `E0211` directly on every unresolved `use` declaration left in `hir.imports`.

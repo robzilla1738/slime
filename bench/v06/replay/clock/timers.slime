@@ -1,0 +1,9 @@
+pub fn rate(divisor: u32) -> u32 uses { Clock } {
+    let now = Clock.now_ns()
+    let token = Clock.sleep_until_ns(now)
+    let count = Clock.poll_ready_timers()
+    let elapsed = Clock.delta_secs()
+    let epoch = Clock.unix_ms()
+    assert epoch > 0u64 && elapsed >= 0.0 && count == 1u64
+    10u32 / divisor
+}

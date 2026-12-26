@@ -1,0 +1,18 @@
+// A linear mark releases both the scratch allocation and alignment padding.
+// Earlier arena data must keep its exact high-water mark.
+@linear
+struct Mark { before: u32, bytes: u32 }
+
+fn rewind(take mark: Mark, mut cursor: u32) {
+    let Mark { before, bytes } = mark
+    cursor -= bytes
+    assert cursor == before
+}
+
+pub fn own_scratch(used: u32) -> u32 {
+    let mut cursor = used
+    let mark = Mark { before: cursor, bytes: 12u32 }
+    cursor = (cursor + 7u32) / 8u32 * 8u32 + mark.bytes
+    rewind(take mark, mut cursor)
+    cursor
+}

@@ -1,0 +1,8 @@
+[package]
+name = "slime_site"
+version = "0.1.0"
+edition = "0.5"
+
+[[bin]]
+name = "slime_site"
+path = "home.slime"

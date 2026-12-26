@@ -1,0 +1,26 @@
+Pre-change release, final release, and recompiled unmodified IR. Last assertion is the expected inverted-comparison failure.
+20196 W2 prefix cases passed
+20196 W2 prefix cases passed
+20196 W2 prefix cases passed
+Assertion failed: (out.length == live && out.free_count == free_count), function check, file prefix.c, line 71.
+AddressSanitizer on generated IR and C, UB sanitizer on C
+20196 W2 prefix cases passed
+Selected Cargo test results
+Running unittests src/lib.rs (target/debug/build/slime-llvm/5e7f62fe68d971b2/out/slime_llvm-5e7f62fe68d971b2)
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+Running unittests src/lib.rs (target/debug/build/slime-lower/14981ebe8deb0762/out/slime_lower-14981ebe8deb0762)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/aggregate_drop.rs (target/debug/build/slime-lower/c99bfb02110a265a/out/aggregate_drop-c99bfb02110a265a)
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.08s
+Running tests/ticket04_differential_fuzz.rs (target/debug/build/slime-lower/9d92067bace65f09/out/ticket04_differential_fuzz-9d92067bace65f09)
+test rejected_prefix_boundaries ... ok
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.99s
+SHA-256
+6d19943a5c61257ad0f89065458ba52dfd59accd8936ad0beb987bb1ddf7041e  target/filter19/base/libw2_stable_filter.o
+0bf4c52bb99289a88e81f77434c350eb9696610168a113bb260861ee0a27754a  target/filter19/validated/libw2_stable_filter.o
+9ca893c6c34d4e596969b1549131305e17a5f15026e924a9a12a4fe5b40d828c  target/release/slime
+ab71301543af29b91fedf0c7b0a99c21602f5378f4a625db9317874bd7a303a1  BUILD_ROOT/build/libblood_w2_stable_filter.a
+03d8ede6a64f5898db8856a4493c3e29947477ab4c54968574c2cad929ea584e  BUILD_ROOT/build/libv03_rust.a
+f965008ca2c210d03d378dfa007032c04b83532564ce486706253111aa6b31d1  bench/v06/retire/prefix.c
+874215e80a602033a719d4a149d564bc197edd212af0211f401a5480935dd763  crates/slime-llvm/src/retain_prefix.rs
+c4ed5d4362cc26eaea8a1a2caf1ccf879d81977ece9860d9f9ab1830d6a30287  bench/v03/slime/w2_stable_filter.slime

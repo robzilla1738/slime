@@ -1,0 +1,13 @@
+// An old subscription cannot deliver a replacement reader's notifications.
+@copy
+struct Reader { pending: u32 }
+
+pub fn stale_subscriber(disconnected: bool) -> u32 {
+    let mut readers = table.<Reader>.new()
+    let old = readers.insert(Reader { pending: 3u32 })
+    if disconnected {
+        let _ = readers.remove(old)
+        let replacement = readers.insert(Reader { pending: 8u32 })
+    }
+    readers.get(old).unwrap().pending
+}

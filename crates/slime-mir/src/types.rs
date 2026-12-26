@@ -150,7 +150,7 @@ pub struct FuncSig {
     pub ret: Type,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct FieldDef {
     pub name: String,
     pub ty: Type,
@@ -158,7 +158,7 @@ pub struct FieldDef {
     pub default_value: Option<crate::ir::ConstValue>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct StructDef {
     pub id: StructId,
     pub name: String,
@@ -168,14 +168,14 @@ pub struct StructDef {
     pub span: Span,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct VariantDef {
     pub name: String,
     pub payload: Vec<Type>,
     pub span: Span,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct EnumDef {
     pub id: EnumId,
     pub name: String,
@@ -184,13 +184,13 @@ pub struct EnumDef {
     pub span: Span,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct BufferLayout {
     /// Narrow scalar storage in native code. Other targets use MIR carrier widths.
     pub narrow_bits: Option<u32>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct TableTypeDef {
     /// Contiguous rows that may be borrowed as a slice. Ordinary tables use SoA.
     pub buffer: Option<BufferLayout>,
@@ -199,7 +199,7 @@ pub struct TableTypeDef {
     pub elem_ty: Type,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct TableDef {
     pub id: TableId,
     pub name: String,
@@ -225,7 +225,7 @@ pub enum GpuParamAttr {
 }
 
 /// Explicit capability set declared in `uses { ... }`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct CapabilitySet {
     pub caps: BTreeSet<String>,
 }

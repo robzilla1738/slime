@@ -168,6 +168,28 @@ impl SourceFile {
         }
     }
 
+    /// Replace a UTF-8 byte range and update only affected line offsets.
+    /// Invalid ranges and results exceeding the span address space leave the file intact.
+    pub fn replace_range(&mut self, range: std::ops::Range<usize>, text: &str) -> Option<()> {
+        let removed = self.source.get(range.clone())?.len();
+        let new_len = (self.source.len() - removed).checked_add(text.len())?;
+        u32::try_from(new_len).ok()?;
+        u32::try_from(self.source.len()).ok()?;
+        // A newline at byte n owns the entry n + 1. The start of the
+        // edited line stays in place even for an insertion at column zero.
+        let first = self.line_starts.partition_point(|&p| p as usize <= range.start);
+        let tail = self.line_starts.partition_point(|&p| p as usize <= range.end);
+        if text.len() != removed {
+            for offset in &mut self.line_starts[tail..] {
+                *offset = (*offset as usize - removed + text.len()) as u32;
+            }
+        }
+        let inserted = text.match_indices('\n').map(|(i, _)| (range.start + i + 1) as u32);
+        self.line_starts.splice(first..tail, inserted);
+        self.source.replace_range(range, text);
+        Some(())
+    }
+
     /// Returns the file's [`FileId`].
     #[inline]
     pub fn id(&self) -> FileId {
@@ -297,6 +319,13 @@ impl SourceMap {
         id
     }
 
+    /// Update a registered source without changing its file identity.
+    pub fn replace_source(&mut self, id: FileId, source: String) -> Option<()> {
+        let file = self.files.get_mut(id.index())?;
+        *file = SourceFile::new(id, file.name().to_owned(), source);
+        Some(())
+    }
+
     /// Retrieves a registered [`SourceFile`] by its [`FileId`].
     #[inline]
     pub fn get(&self, id: FileId) -> Option<&SourceFile> {
@@ -334,6 +363,28 @@ impl SourceMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edited_line_starts_match_a_full_index_for_every_range() {
+        let old = "a\r\nβ\n\n😀z\n";
+        let original = SourceFile::new(FileId(0), "", old);
+        for start in 0..=old.len() + 1 {
+            for end in 0..=old.len() + 1 {
+                for replacement in ["", "Δ", "\n", "\nabc\r\n", "🌿\n"] {
+                    let mut file = original.clone();
+                    let mut expected = old.to_owned();
+                    let range = start..end;
+                    let valid = old.get(range.clone()).is_some();
+                    if valid {
+                        expected.replace_range(range.clone(), replacement);
+                    }
+                    assert_eq!(file.replace_range(range, replacement).is_some(), valid);
+                    assert_eq!(file.source(), expected);
+                    assert_eq!(file.line_starts, compute_line_starts(&expected));
+                }
+            }
+        }
+    }
 
     #[test]
     fn line_col_lookup_handles_lf_crlf_utf8_and_eof() {

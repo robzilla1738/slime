@@ -46,6 +46,7 @@ pub fn compile_cr_math_objects(
             cc.arg("-target").arg(triple);
         }
         cc.arg("-c")
+            .arg("-O3")
             .arg("-I")
             .arg(dir)
             .args(&cr_flags)
@@ -103,6 +104,21 @@ pub fn compile_native_with_links(
     harness_c: Option<&str>,
     record_enabled: bool,
     extra_link_libs: &[String],
+) -> Result<CompileArtifact, CodegenError> {
+    compile_native_staged(
+        llvm_ir, out_path, options, harness_c, record_enabled, extra_link_libs, out_path,
+    )
+}
+
+/// Link privately while retaining the published shim path in debug information.
+pub fn compile_native_staged(
+    llvm_ir: &str,
+    out_path: &Path,
+    options: &CodegenOptions,
+    harness_c: Option<&str>,
+    record_enabled: bool,
+    extra_link_libs: &[String],
+    published_path: &Path,
 ) -> Result<CompileArtifact, CodegenError> {
     if options.target != Target::Native {
         return Err(CodegenError::new("compile_native requires Target::Native"));
@@ -216,7 +232,16 @@ pub fn compile_native_with_links(
     };
 
     let mut cmd = Command::new("clang");
-    if debug { cmd.arg("-g"); }
+    if debug {
+        cmd.arg("-g");
+        if out_path != published_path {
+            cmd.arg(format!(
+                "-fdebug-prefix-map={}={}",
+                shim_path.display(),
+                published_path.with_extension("shim.c").display()
+            ));
+        }
+    }
     if let Some(cpu_flag) = options.target_cpu.clang_flag(&options.native_triple) {
         cmd.arg(cpu_flag);
     }
@@ -345,6 +370,29 @@ pub fn compile_wasm_with_symbols(
     simd128: bool,
     symbols: Option<&mut Vec<WasmLinkSymbol>>,
 ) -> Result<CompileArtifact, CodegenError> {
+    link_wasm(llvm_ir, out_path, options, simd128, symbols, options.strip_wasm)
+}
+
+/// Use the production link settings but retain the linker's name section
+/// for disassembly. Only post-link custom section removal is deferred.
+pub fn compile_wasm_for_inspection(
+    llvm_ir: &str,
+    out_path: &Path,
+    options: &CodegenOptions,
+    simd128: bool,
+    symbols: &mut Vec<WasmLinkSymbol>,
+) -> Result<CompileArtifact, CodegenError> {
+    link_wasm(llvm_ir, out_path, options, simd128, Some(symbols), false)
+}
+
+fn link_wasm(
+    llvm_ir: &str,
+    out_path: &Path,
+    options: &CodegenOptions,
+    simd128: bool,
+    symbols: Option<&mut Vec<WasmLinkSymbol>>,
+    strip_custom_sections: bool,
+) -> Result<CompileArtifact, CodegenError> {
     if options.target != Target::Wasm32 {
         return Err(CodegenError::new("compile_wasm requires Target::Wasm32"));
     }
@@ -364,7 +412,9 @@ pub fn compile_wasm_with_symbols(
         .arg("-Wl,--no-entry")
         .arg("-Wl,--gc-sections");
     if options.strip_wasm {
-        cmd.arg("-Wl,--strip-debug");
+        // LLD reserves five bytes per relocatable LEB operand. Once debug
+        // offsets are discarded, encode those operands at their final width.
+        cmd.arg("-Wl,--strip-debug,--compress-relocations");
     }
 
     if simd128 {
@@ -506,8 +556,8 @@ pub fn compile_wasm_with_symbols(
             String::from_utf8_lossy(&output.stderr)
         )));
     }
-    if options.strip_wasm || symbols.is_some() {
-        finalize_wasm_symbols(out_path, options.strip_wasm, symbols)?;
+    if strip_custom_sections || symbols.is_some() {
+        finalize_wasm_symbols(out_path, strip_custom_sections, symbols)?;
     }
     if math {
         crate::wasm_math::add_notice(out_path, llvm_ir)

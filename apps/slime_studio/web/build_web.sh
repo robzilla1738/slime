@@ -27,6 +27,7 @@ echo "=== [Web] Verifying 0 B unassigned byte ledger ==="
 
 node --input-type=module - "$STAGE" "$SCRIPT_DIR" "$OUT" <<'EOF'
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import zlib from "node:zlib";
 
@@ -54,8 +55,14 @@ const assets = {
 };
 const template = fs.readFileSync(path.join(scriptDir, "studio.html"), "utf8");
 const appJs = fs.readFileSync(path.join(scriptDir, "app.mjs"), "utf8");
-const payload = `const ASSETS=${JSON.stringify(assets).replaceAll("<", "\\u003c")};\n${appJs}`;
-const html = template.replace("/*APP*/", () => payload);
+let development = "";
+if (process.env.STUDIO_LIVE_DSP === "1") {
+  assets.workletManifest = JSON.parse(fs.readFileSync(path.join(stageDir, "worklet", "slime_studio_core.worklet.manifest.json"), "utf8"));
+  development = fs.readFileSync(path.join(scriptDir, "live-dsp.mjs"), "utf8") + "\n";
+}
+const payload = `const ASSETS=${JSON.stringify(assets).replaceAll("<", "\\u003c")};\n${development}${appJs}`;
+const digest = createHash("sha256").update(payload.replace(/\r\n?/g, "\n")).digest("base64");
+const html = template.replace("APP_DIGEST", digest).replace("/*APP*/", () => payload);
 
 const outFile = path.join(outDir, "slime_studio.html");
 fs.writeFileSync(outFile, html);
@@ -64,8 +71,8 @@ const rawBytes = Buffer.byteLength(html);
 const gzBytes = zlib.gzipSync(Buffer.from(html), { level: 9 }).byteLength;
 console.log(`=== [Web] Single-file bundle: ${outFile} ===`);
 console.log(`  raw:  ${rawBytes} B (budget < 500000 B)`);
-console.log(`  gzip: ${gzBytes} B (budget < 180000 B)`);
+console.log(`  gzip: ${gzBytes} B (budget < 100000 B)`);
 console.log(`  wasm: ${wasmBytes.byteLength} B raw (shared worklet + studio)`);
 if (rawBytes >= 500_000) throw new Error(`raw HTML exceeds 500,000 B budget: ${rawBytes}`);
-if (gzBytes >= 180_000) throw new Error(`gzip HTML exceeds 180,000 B budget: ${gzBytes}`);
+if (gzBytes >= 100_000) throw new Error(`gzip HTML exceeds 100,000 B budget: ${gzBytes}`);
 EOF

@@ -1,0 +1,108 @@
+test "zone_rate" releases "v1:2:t2,t1" {
+    let arg0: u32 = 99u32
+    let arg1: u32 = 17u32
+    let arg2: u32 = 17u32
+    assert zone_rate(arg0, arg1) == arg2
+}
+
+test "stale_subscriber" releases "v1:1:t1" {
+    let arg0: bool = true
+    let arg1: u32 = 0u32
+    assert stale_subscriber(arg0) == arg1
+}
+
+test "restore_name" releases "v1:2:t2,t1" {
+    let arg0: bool = true
+    let arg1: u32 = 6u32
+    assert restore_name(arg0) == arg1
+}
+
+test "move_label" releases "v1:5:t5,t4,t2,t1,t3" {
+    let arg0: u32 = 1u32
+    let arg1: u32 = 5u32
+    assert move_label(arg0) == arg1
+}
+
+test "pending_flush" releases "v1:7:t2,t3,t4,t1,t6,t7,t5" {
+    let arg0: u32 = 5u32
+    let arg1: u32 = 15u32
+    assert pending_flush(arg0) == arg1
+}
+
+test "rollback_parse" releases "v1:1:t1" {
+    let arg0: bool = false
+    let arg1: u32 = 8u32
+    assert rollback_parse(arg0) == arg1
+}
+
+test "tx_receipt" releases "v1:2:t2,t1" {
+    let arg0: u32 = 31u32
+    let arg1: u32 = 6u32
+    assert tx_receipt(arg0) == arg1
+}
+
+test "tx_journal" releases "v1:1:t1" {
+    let arg0: bool = true
+    let arg1: u32 = 310u32
+    assert tx_journal(arg0) == arg1
+}
+
+test "tx_checkpoint" releases "v1:2:t2,t1" {
+    let arg0: bool = true
+    let arg1: u32 = 22u32
+    assert tx_checkpoint(arg0) == arg1
+}
+
+test "tx_outbox" releases "v1:3:t3,t2,t1" {
+    let arg0: bool = true
+    let arg1: u32 = 135u32
+    assert tx_outbox(arg0) == arg1
+}
+
+test "own_route" releases "v1:1:t1" {
+    let arg0: bool = true
+    let arg1: u32 = 5u32
+    assert own_route(arg0) == arg1
+}
+
+test "own_compact" releases "v1:3:t3,t2,c1" {
+    let arg0: bool = true
+    let arg1: u32 = 19u32
+    assert own_compact(arg0) == arg1
+}
+
+test "own_backpressure" releases "v1:1:t1" {
+    let arg0: bool = true
+    let arg1: u32 = 9u32
+    assert own_backpressure(arg0) == arg1
+}
+
+test "own_replace" releases "v1:10:t5,t4,t3,t10,t2,t9,t7,t8,t6,t1" {
+    let arg0: bool = true
+    let arg1: u32 = 21u32
+    assert own_replace(arg0) == arg1
+}
+
+test "own_checkout" releases "v1:2:t2,t1" {
+    let arg0: bool = true
+    let arg1: u32 = 10u32
+    assert own_checkout(arg0) == arg1
+}
+
+test "own_spool" releases "v1:4:t2,t3,t4,t1" {
+    let arg0: bool = true
+    let arg1: u32 = 345u32
+    assert own_spool(arg0) == arg1
+}
+
+test "data_dedup" releases "v1:2:t2,t1" {
+    let arg0: bool = true
+    let arg1: u32 = 3u32
+    assert data_dedup(arg0) == arg1
+}
+
+test "data_overlap" releases "v1:1:t1" {
+    let arg0: u32 = 5u32
+    let arg1: u32 = 12121u32
+    assert data_overlap(arg0) == arg1
+}

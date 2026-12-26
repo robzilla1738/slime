@@ -102,7 +102,12 @@ fn owned_contains_inner(
 }
 
 /// Normalizes a closure/trait parameter MIR type into the ABI param type used by vtable stubs.
-pub(super) fn abi_param_ty(module: &Module, mode: ParamMode, inner: Type) -> Type {
+pub(super) fn abi_param_ty(module: &Module, mode: ParamMode, mut inner: Type) -> Type {
+    // Match ordinary functions: a mutable slice parameter borrows both the
+    // descriptor and its elements exclusively.
+    if let (ParamMode::Mut, Type::Slice { mutable, .. }) = (mode, &mut inner) {
+        *mutable = true;
+    }
     if mode == ParamMode::Mut || (mode == ParamMode::Read && !module.is_type_copy(&inner)) {
         Type::Ref {
             mutable: mode == ParamMode::Mut,
@@ -766,7 +771,7 @@ impl<'a> MirLowerCtx<'a> {
         for (i, pty) in slot_params.iter().enumerate() {
             let is_ref = matches!(pty, Type::Ref { .. });
             let pl = f.add_param(format!("p{i}"), pty.clone(), is_ref, sp);
-            call_args.push(Operand::Copy(Place::local(pl)));
+            call_args.push(self.read_place_op(&f, Place::local(pl)));
         }
         let bb = f.add_block();
         let next_bb = f.add_block();
@@ -871,37 +876,8 @@ impl<'a> MirLowerCtx<'a> {
         };
         let mut call_args = Vec::with_capacity(1 + args.len());
         call_args.push(recv);
-        for (a, expected_pty) in args.iter().zip(slot_params.iter()) {
-            let mut wv = HashMap::new();
-            let mode = if matches!(expected_pty, Type::Ref { mutable: true, .. }) {
-                ParamMode::Mut
-            } else {
-                ParamMode::Read
-            };
-            let (_, op, _) = self.lower_call_operand(
-                bc,
-                &a.value,
-                mode,
-                Some(expected_pty),
-                None,
-                &mut wv,
-                None,
-                span,
-            );
-            call_args.push(op);
-        }
-        let dst = (slot_ret != Type::Unit).then(|| bc.new_temp(slot_ret, span));
-        let next_bb = bc.func.add_block();
-        bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
-            callee: Operand::FuncRef(stub),
-            args: call_args,
-            dst: dst.map(Place::local),
-            next: next_bb,
-            span,
-        });
-        bc.cur_block = next_bb;
-        dst.map(|d| self.read_place_op(&bc.func, Place::local(d)))
-            .unwrap_or(Operand::Const(ConstValue::Unit))
+        call_args.extend(self.lower_function_arguments(bc, &slot_params, args, span));
+        self.emit_direct_call(bc, stub, call_args, span)
     }
 
     /// Lowers `Shared.new(val)`, `Box.new(val)`, `s.clone()`, `s.get()`, `s.ref_count()`,
@@ -1016,39 +992,8 @@ impl<'a> MirLowerCtx<'a> {
                 let recv = self.copy_carrier(bc, &recv_place, fat_sid, span);
                 let mut call_args = Vec::with_capacity(1 + args.len());
                 call_args.push(recv);
-                for (a, expected_pty) in args.iter().zip(slot_params.iter()) {
-                    let mut wv = HashMap::new();
-                    let mode = if matches!(expected_pty, Type::Ref { mutable: true, .. }) {
-                        ParamMode::Mut
-                    } else {
-                        ParamMode::Read
-                    };
-                    let (_, op, _) = self.lower_call_operand(
-                        bc,
-                        &a.value,
-                        mode,
-                        Some(expected_pty),
-                        None,
-                        &mut wv,
-                        None,
-                        span,
-                    );
-                    call_args.push(op);
-                }
-                let dst = (slot_ret != Type::Unit).then(|| bc.new_temp(slot_ret, span));
-                let next_bb = bc.func.add_block();
-                bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
-                    callee: Operand::FuncRef(stub),
-                    args: call_args,
-                    dst: dst.map(Place::local),
-                    next: next_bb,
-                    span,
-                });
-                bc.cur_block = next_bb;
-                Some(
-                    dst.map(|d| self.read_place_op(&bc.func, Place::local(d)))
-                        .unwrap_or(Operand::Const(ConstValue::Unit)),
-                )
+                call_args.extend(self.lower_function_arguments(bc, &slot_params, args, span));
+                Some(self.emit_direct_call(bc, stub, call_args, span))
             }
             _ => None,
         }
@@ -1283,7 +1228,6 @@ impl<'a> MirLowerCtx<'a> {
             .iter()
             .map(|l| l.ty.clone())
             .collect();
-        let ret_ty = self.module.functions[fid.index()].ret_ty.clone();
         let mut call_args = Vec::with_capacity(1 + extra_args.len());
         let mut wv = HashMap::new();
         let (_, r_op, _) = self.lower_call_operand(
@@ -1311,19 +1255,6 @@ impl<'a> MirLowerCtx<'a> {
             );
             call_args.push(a_op);
         }
-        let dst = (ret_ty != Type::Unit).then(|| bc.new_temp(ret_ty, span));
-        let next_bb = bc.func.add_block();
-        bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
-            callee: Operand::FuncRef(fid),
-            args: call_args,
-            dst: dst.map(Place::local),
-            next: next_bb,
-            span,
-        });
-        bc.cur_block = next_bb;
-        Some(
-            dst.map(|d| self.read_place_op(&bc.func, Place::local(d)))
-                .unwrap_or(Operand::Const(ConstValue::Unit)),
-        )
+        Some(self.emit_direct_call(bc, fid, call_args, span))
     }
 }

@@ -1,0 +1,30 @@
+// Nested checkout leases release in reverse acquisition order. A parent
+// cannot be returned until its child has settled the reserved units.
+@linear
+struct Lease { units: u32, level: u32 }
+
+fn finish(take lease: Lease, mut pool: u32, mut active: u32, mut order: u32) {
+    let Lease { units, level } = lease
+    assert level == active
+    order = order * 10u32 + level
+    active -= 1u32
+    pool += units
+}
+
+pub fn close_children(nested: bool, audit: bool) -> u32 {
+    let mut pool = 20u32
+    let mut active = 1u32
+    let mut order = 0u32
+    let root = Lease { units: 7u32, level: active }
+    pool -= root.units
+    if nested {
+        active += 1u32
+        let child = Lease { units: 4u32, level: active }
+        pool -= child.units
+        finish(take root, mut pool, mut active, mut order)
+        finish(take child, mut pool, mut active, mut order)
+    } else {
+        finish(take root, mut pool, mut active, mut order)
+    }
+    if audit { order } else { pool }
+}

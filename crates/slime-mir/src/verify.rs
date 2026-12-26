@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::ir::{
     AggregateKind, BinOp, CastKind, Function, Module, Operand, Place, Projection, Rvalue,
@@ -493,27 +493,71 @@ impl LoanOrigin {
     }
 }
 
+type Origins = HashMap<usize, LoanOrigin>;
+
+fn write_origin(origins: &mut Origins, place: &Place, value: LoanOrigin) {
+    let id = place.local.index();
+    if !place.is_plain_local() {
+        // A field write cannot retire loans held by the rest of the aggregate.
+        if value != LoanOrigin::default() {
+            origins.entry(id).or_default().join(value);
+        }
+    } else if value == LoanOrigin::default() {
+        origins.remove(&id);
+    } else {
+        origins.insert(id, value);
+    }
+}
+
 fn returns_only_declared_loans(module: &Module, func: &Function) -> bool {
     let declared_mask = func.return_loan_shared_mask | func.return_loan_mut_mask;
     if func.param_count < 64 && (declared_mask >> func.param_count) != 0 {
         return false;
     }
-    let mut origins = vec![LoanOrigin::default(); func.locals.len()];
+    if func.entry_block.index() >= func.blocks.len() {
+        return false;
+    }
+    let mut entry = Origins::new();
     for (i, local) in func.locals.iter().enumerate().take(func.param_count) {
-        if i < 64 && (contains_borrow(module, &local.ty) || ((declared_mask >> i) & 1) != 0) {
-            origins[i].param_mask = 1u64 << i;
-            if contains_mut_borrow(module, &local.ty) || ((func.return_loan_mut_mask >> i) & 1) != 0 {
-                origins[i].mut_param_mask = 1u64 << i;
+        if i >= 64 {
+            if contains_borrow(module, &local.ty) {
+                entry.insert(
+                    i,
+                    LoanOrigin {
+                        has_local_borrow: true,
+                        ..Default::default()
+                    },
+                );
             }
+        } else if contains_borrow(module, &local.ty) || declared_mask & (1 << i) != 0 {
+            let mutable =
+                contains_mut_borrow(module, &local.ty) || func.return_loan_mut_mask & (1 << i) != 0;
+            entry.insert(
+                i,
+                LoanOrigin {
+                    param_mask: 1 << i,
+                    mut_param_mask: if mutable { 1 << i } else { 0 },
+                    has_local_borrow: false,
+                },
+            );
         }
     }
-    let op_origin = |origins: &[LoanOrigin], op: &Operand| match op {
-        Operand::Copy(p) | Operand::Move(p) => origins.get(p.local.index()).copied().unwrap_or_default(),
+    let op_origin = |origins: &Origins, op: &Operand| match op {
+        Operand::Copy(p) | Operand::Move(p) => {
+            origins.get(&p.local.index()).copied().unwrap_or_default()
+        }
         Operand::Const(_) | Operand::FuncRef(_) => LoanOrigin::default(),
     };
-    let borrow_origin = |origins: &[LoanOrigin], place: &Place, allow_slice_base: bool| {
-        if place.projections.iter().any(|p| matches!(p, Projection::Deref)) {
-            return origins.get(place.local.index()).copied().unwrap_or_default();
+    let borrow_origin = |origins: &Origins, place: &Place, allow_slice_base: bool| {
+        if place
+            .projections
+            .iter()
+            .any(|p| matches!(p, Projection::Deref))
+        {
+            return origins
+                .get(&place.local.index())
+                .copied()
+                .unwrap_or_default();
         }
         if allow_slice_base
             && func
@@ -521,159 +565,202 @@ fn returns_only_declared_loans(module: &Module, func: &Function) -> bool {
                 .get(place.local.index())
                 .is_some_and(|l| l.ty.is_slice())
         {
-            return origins.get(place.local.index()).copied().unwrap_or_default();
+            return origins
+                .get(&place.local.index())
+                .copied()
+                .unwrap_or_default();
         }
-        LoanOrigin { param_mask: 0, mut_param_mask: 0, has_local_borrow: true }
+        LoanOrigin {
+            param_mask: 0,
+            mut_param_mask: 0,
+            has_local_borrow: true,
+        }
     };
 
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for block in &func.blocks {
-            for stmt in &block.stmts {
-                match stmt {
-                    Statement::Assign { place, rvalue, .. } => {
-                        let rv_origin = match rvalue {
-                            Rvalue::StaticBytes(_)
-                            | Rvalue::EnumTag(_)
-                            | Rvalue::Len(_)
-                            | Rvalue::SliceOffset { .. }
-                            | Rvalue::BinaryOp { .. }
-                            | Rvalue::UnaryOp { .. }
-                            | Rvalue::ReadGlobal(_)
-                            | Rvalue::TableNew { .. }
-                            | Rvalue::TableLen { .. }
-                            | Rvalue::TableContains { .. }
-                            | Rvalue::TableGet { .. }
-                            | Rvalue::TableInsert { .. }
-                            | Rvalue::TableTryInsert { .. }
-                            | Rvalue::TableGetAt { .. }
-                            | Rvalue::TableHandleAt { .. }
-                            | Rvalue::ColumnsNew { .. }
-                            | Rvalue::ColumnsLen { .. }
-                            | Rvalue::ColumnsCap { .. }
-                            | Rvalue::ColumnsTryPush { .. }
-                            | Rvalue::ColumnsGetAt { .. }
-                            | Rvalue::ColumnsViewLen { .. }
-                            | Rvalue::TableIntoColumns { .. }
-                            | Rvalue::ColumnsIntoTable { .. }
-                            | Rvalue::Alloc { .. } => LoanOrigin::default(),
-                            Rvalue::Use(op) | Rvalue::Cast { operand: op, .. } => {
-                                op_origin(&origins, op)
-                            }
-                            Rvalue::Aggregate { kind, operands } => {
-                                if matches!(kind, AggregateKind::Struct(sid) if module.owned_structs.contains(sid)) {
-                                    LoanOrigin::default()
-                                } else {
-                                    let mut acc = LoanOrigin::default();
-                                    for op in operands {
-                                        acc.join(op_origin(&origins, op));
-                                    }
-                                    acc
-                                }
-                            }
-                            Rvalue::Borrow { place: src, mutable } => {
-                                let mut o = borrow_origin(&origins, src, true);
-                                if *mutable {
-                                    o.mut_param_mask |= o.param_mask;
-                                } else {
-                                    o.mut_param_mask = 0;
-                                }
-                                o
-                            }
-                            Rvalue::FreezeBuffer { table: src } => {
-                                let mut o = borrow_origin(&origins, src, false);
-                                o.mut_param_mask = 0;
-                                o
-                            }
-                            Rvalue::BufferView { table: src, mutable } => {
-                                let mut o = borrow_origin(&origins, src, false);
-                                if *mutable {
-                                    o.mut_param_mask |= o.param_mask;
-                                } else {
-                                    o.mut_param_mask = 0;
-                                }
-                                o
-                            }
-                            Rvalue::TableGetMut { table: src, .. } => {
-                                let mut o = borrow_origin(&origins, src, false);
-                                o.mut_param_mask |= o.param_mask;
-                                o
-                            }
-                            Rvalue::ColumnsProject { columns: src, mutable, .. } => {
-                                let mut o = borrow_origin(&origins, src, false);
-                                if *mutable {
-                                    o.mut_param_mask |= o.param_mask;
-                                } else {
-                                    o.mut_param_mask = 0;
-                                }
-                                o
-                            }
-                            Rvalue::ColumnsViewField { view, .. } => {
-                                origins.get(view.local.index()).copied().unwrap_or_default()
-                            }
-                            Rvalue::Subslice { place: src, mutable, .. } => {
-                                let mut o = borrow_origin(&origins, src, true);
-                                if *mutable {
-                                    o.mut_param_mask |= o.param_mask;
-                                } else {
-                                    o.mut_param_mask = 0;
-                                }
-                                o
-                            }
-                        };
-                        if let Some(slot) = origins.get_mut(place.local.index()) {
-                            changed |= slot.join(rv_origin);
+    // Successors see only values reaching their entry. A back edge can
+    // add an origin after the first visit, so recheck affected returns.
+    let mut inputs = vec![None; func.blocks.len()];
+    let start = func.entry_block.index();
+    inputs[start] = Some(entry);
+    let mut pending = VecDeque::from([start]);
+    let mut queued = vec![false; func.blocks.len()];
+    while let Some(index) = pending.pop_front() {
+        queued[index] = false;
+        let block = &func.blocks[index];
+        let mut origins = inputs[index].clone().expect("reachable block");
+        for stmt in &block.stmts {
+            match stmt {
+                Statement::Assign { place, rvalue, .. } => {
+                    let rv_origin = match rvalue {
+                        Rvalue::StaticBytes(_)
+                        | Rvalue::EnumTag(_)
+                        | Rvalue::Len(_)
+                        | Rvalue::SliceOffset { .. }
+                        | Rvalue::BinaryOp { .. }
+                        | Rvalue::UnaryOp { .. }
+                        | Rvalue::ReadGlobal(_)
+                        | Rvalue::TableNew { .. }
+                        | Rvalue::TableLen { .. }
+                        | Rvalue::TableContains { .. }
+                        | Rvalue::TableGet { .. }
+                        | Rvalue::TableInsert { .. }
+                        | Rvalue::TableTryInsert { .. }
+                        | Rvalue::TableGetAt { .. }
+                        | Rvalue::TableHandleAt { .. }
+                        | Rvalue::ColumnsNew { .. }
+                        | Rvalue::ColumnsLen { .. }
+                        | Rvalue::ColumnsCap { .. }
+                        | Rvalue::ColumnsTryPush { .. }
+                        | Rvalue::ColumnsGetAt { .. }
+                        | Rvalue::ColumnsViewLen { .. }
+                        | Rvalue::TableIntoColumns { .. }
+                        | Rvalue::ColumnsIntoTable { .. }
+                        | Rvalue::Alloc { .. } => LoanOrigin::default(),
+                        Rvalue::Use(op) | Rvalue::Cast { operand: op, .. } => {
+                            op_origin(&origins, op)
                         }
-                    }
-                    Statement::CapabilityCall { dst: Some(d), .. }
-                    | Statement::TableRemove { dst: Some(d), .. }
-                    | Statement::TableSwapRemove { dst: Some(d), .. }
-                        if contains_borrow(module, &func.locals[d.local.index()].ty) =>
-                    {
-                        changed |= origins[d.local.index()].join(LoanOrigin {
+                        Rvalue::Aggregate { kind, operands } => {
+                            if matches!(kind, AggregateKind::Struct(sid) if module.owned_structs.contains(sid))
+                            {
+                                LoanOrigin::default()
+                            } else {
+                                let mut acc = LoanOrigin::default();
+                                for op in operands {
+                                    acc.join(op_origin(&origins, op));
+                                }
+                                acc
+                            }
+                        }
+                        Rvalue::Borrow {
+                            place: src,
+                            mutable,
+                        } => {
+                            let mut o = borrow_origin(&origins, src, true);
+                            if *mutable {
+                                o.mut_param_mask |= o.param_mask;
+                            } else {
+                                o.mut_param_mask = 0;
+                            }
+                            o
+                        }
+                        Rvalue::FreezeBuffer { table: src } => {
+                            let mut o = borrow_origin(&origins, src, false);
+                            o.mut_param_mask = 0;
+                            o
+                        }
+                        Rvalue::BufferView {
+                            table: src,
+                            mutable,
+                        } => {
+                            let mut o = borrow_origin(&origins, src, false);
+                            if *mutable {
+                                o.mut_param_mask |= o.param_mask;
+                            } else {
+                                o.mut_param_mask = 0;
+                            }
+                            o
+                        }
+                        Rvalue::TableGetMut { table: src, .. } => {
+                            let mut o = borrow_origin(&origins, src, false);
+                            o.mut_param_mask |= o.param_mask;
+                            o
+                        }
+                        Rvalue::ColumnsProject {
+                            columns: src,
+                            mutable,
+                            ..
+                        } => {
+                            let mut o = borrow_origin(&origins, src, false);
+                            if *mutable {
+                                o.mut_param_mask |= o.param_mask;
+                            } else {
+                                o.mut_param_mask = 0;
+                            }
+                            o
+                        }
+                        Rvalue::ColumnsViewField { view, .. } => origins
+                            .get(&view.local.index())
+                            .copied()
+                            .unwrap_or_default(),
+                        Rvalue::Subslice {
+                            place: src,
+                            mutable,
+                            ..
+                        } => {
+                            let mut o = borrow_origin(&origins, src, true);
+                            if *mutable {
+                                o.mut_param_mask |= o.param_mask;
+                            } else {
+                                o.mut_param_mask = 0;
+                            }
+                            o
+                        }
+                    };
+                    write_origin(&mut origins, place, rv_origin);
+                }
+                Statement::CapabilityCall { dst: Some(d), .. }
+                | Statement::TableRemove { dst: Some(d), .. }
+                | Statement::TableSwapRemove { dst: Some(d), .. }
+                    if func
+                        .locals
+                        .get(d.local.index())
+                        .is_some_and(|l| contains_borrow(module, &l.ty)) =>
+                {
+                    write_origin(
+                        &mut origins,
+                        d,
+                        LoanOrigin {
                             param_mask: 0,
                             mut_param_mask: 0,
                             has_local_borrow: true,
-                        });
-                    }
-                    _ => {}
+                        },
+                    );
                 }
-            }
-            if let Terminator::Call { callee, args, dst: Some(d), .. } = &block.terminator {
-                let d_ty = &func.locals[d.local.index()].ty;
-                if contains_borrow(module, d_ty) {
-                    let call_origin = match callee {
-                        Operand::FuncRef(fid) => {
-                            let mut acc = LoanOrigin::default();
-                            if let Some(target) = module.functions.get(fid.index()) {
-                                let cmask =
-                                    target.return_loan_shared_mask | target.return_loan_mut_mask;
-                                let ret_has_mut = contains_mut_borrow(module, &target.ret_ty);
-                                for (i, arg) in args.iter().enumerate().take(64) {
-                                    let ao = op_origin(&origins, arg);
-                                    if ((cmask >> i) & 1) != 0 {
-                                        acc.param_mask |= ao.param_mask;
-                                        acc.has_local_borrow |= ao.has_local_borrow;
-                                    }
-                                    if ret_has_mut && ((target.return_loan_mut_mask >> i) & 1) != 0 {
-                                        acc.mut_param_mask |= ao.param_mask;
-                                    }
-                                }
-                            } else {
-                                acc.has_local_borrow = true;
-                            }
-                            acc
-                        }
-                        _ => LoanOrigin { param_mask: 0, mut_param_mask: 0, has_local_borrow: true },
-                    };
-                    changed |= origins[d.local.index()].join(call_origin);
-                }
+                _ => {}
             }
         }
-    }
-
-    for block in &func.blocks {
+        if let Terminator::Call {
+            callee,
+            args,
+            dst: Some(d),
+            ..
+        } = &block.terminator
+        {
+            let Some(d_ty) = func.locals.get(d.local.index()).map(|l| &l.ty) else {
+                return false;
+            };
+            if contains_borrow(module, d_ty) {
+                let call_origin = match callee {
+                    Operand::FuncRef(fid) => {
+                        let mut acc = LoanOrigin::default();
+                        if let Some(target) = module.functions.get(fid.index()) {
+                            let cmask =
+                                target.return_loan_shared_mask | target.return_loan_mut_mask;
+                            let ret_has_mut = contains_mut_borrow(module, &target.ret_ty);
+                            for (i, arg) in args.iter().enumerate().take(64) {
+                                let ao = op_origin(&origins, arg);
+                                if ((cmask >> i) & 1) != 0 {
+                                    acc.param_mask |= ao.param_mask;
+                                    acc.has_local_borrow |= ao.has_local_borrow;
+                                }
+                                if ret_has_mut && ((target.return_loan_mut_mask >> i) & 1) != 0 {
+                                    acc.mut_param_mask |= ao.param_mask;
+                                }
+                            }
+                        } else {
+                            acc.has_local_borrow = true;
+                        }
+                        acc
+                    }
+                    _ => LoanOrigin {
+                        param_mask: 0,
+                        mut_param_mask: 0,
+                        has_local_borrow: true,
+                    },
+                };
+                write_origin(&mut origins, d, call_origin);
+            }
+        }
         if let Terminator::Return { value, .. } = &block.terminator {
             let ret_origin = op_origin(&origins, value);
             if ret_origin.has_local_borrow
@@ -683,62 +770,28 @@ fn returns_only_declared_loans(module: &Module, func: &Function) -> bool {
                 return false;
             }
         }
+        for successor in block.terminator.successors() {
+            let next = successor.index();
+            let Some(input) = inputs.get_mut(next) else {
+                return false;
+            };
+            let changed = if let Some(saved) = input {
+                let mut changed = false;
+                for (&id, &origin) in &origins {
+                    changed |= saved.entry(id).or_default().join(origin);
+                }
+                changed
+            } else {
+                *input = Some(origins.clone());
+                true
+            };
+            if changed && !queued[next] {
+                queued[next] = true;
+                pending.push_back(next);
+            }
+        }
     }
     true
-}
-
-// Only literal-backed immutable byte slices may cross a return boundary.
-// Every definition must have static provenance, including other branches.
-// Direct callees are subject to the same module-wide rule.
-fn returns_static_bytes(func: &Function) -> bool {
-    if !matches!(&func.ret_ty, Type::Slice { mutable: false, elem } if **elem == Type::U32) {
-        return false;
-    }
-    let mut pending = Vec::new();
-    for block in &func.blocks {
-        if let Terminator::Return { value, .. } = &block.terminator {
-            match value {
-                Operand::Copy(p) | Operand::Move(p) if p.is_plain_local() => pending.push(p.local),
-                _ => return false,
-            }
-        }
-    }
-    let mut seen = HashSet::new();
-    while let Some(id) = pending.pop() {
-        if !seen.insert(id) { continue; }
-        if id.index() < func.param_count || func.locals.get(id.index()).map(|l| &l.ty) != Some(&func.ret_ty) { return false; }
-        let mut defined = false;
-        for block in &func.blocks {
-            for stmt in &block.stmts {
-                match stmt {
-                    Statement::Assign { rvalue: Rvalue::Borrow { mutable: true, place }, .. }
-                        if place.local == id => return false,
-                    Statement::Assign { place, rvalue, .. } if place.local == id => {
-                        defined = true;
-                        match rvalue {
-                            Rvalue::StaticBytes(_) => {}
-                            Rvalue::Use(Operand::Copy(p) | Operand::Move(p))
-                            | Rvalue::Subslice { place: p, mutable: false, .. }
-                                if p.is_plain_local() => pending.push(p.local),
-                            _ => return false,
-                        }
-                    }
-                    Statement::CapabilityCall { dst: Some(p), .. }
-                    | Statement::TableRemove { dst: Some(p), .. }
-                    | Statement::TableSwapRemove { dst: Some(p), .. } if p.local == id => return false,
-                    _ => {}
-                }
-            }
-            if let Terminator::Call { callee, dst: Some(p), .. } = &block.terminator {
-                if p.local == id {
-                    if !matches!(callee, Operand::FuncRef(_)) { return false; }
-                    defined = true;
-                }
-            }
-        }
-        if !defined { return false; }
-    }
-    !seen.is_empty()
 }
 
 fn verify_function(module: &Module, func: &Function, diags: &mut Vec<MirDiagnostic>) {
@@ -891,7 +944,6 @@ fn verify_function(module: &Module, func: &Function, diags: &mut Vec<MirDiagnost
     }
 
     if contains_borrow(module, &func.ret_ty)
-        && !returns_static_bytes(func)
         && !returns_only_declared_loans(module, func)
     {
         diags.push(err(
@@ -908,6 +960,35 @@ fn verify_function(module: &Module, func: &Function, diags: &mut Vec<MirDiagnost
             func.span,
         ));
         return;
+    }
+
+    for (&block, cleanup) in &func.call_cleanup {
+        let mut seen = HashSet::new();
+        let valid = func.blocks.get(block.index())
+            .is_some_and(|b| matches!(b.terminator, Terminator::Call { .. }))
+            && cleanup.iter().all(|&(local, drop_fn)| {
+                let Some(handle) = func.locals.get(local.index()) else { return false };
+                let Some(glue) = module.functions.get(drop_fn.index()) else { return false };
+                if !seen.insert(local) || glue.param_count != 1 || glue.ret_ty != Type::Unit {
+                    return false;
+                }
+                let Some(param) = glue.locals.first() else { return false };
+                use crate::ir::MirIntrinsic::*;
+                match glue.intrinsic {
+                    Some(AtomicU64Drop | AtomicBoolDrop | LockDrop | ChanDrop) =>
+                        handle.ty == Type::U64 && param.ty == Type::U64,
+                    None => glue.extern_c.is_none() && module.type_needs_drop(&handle.ty)
+                        && matches!(&param.ty, Type::Ref { mutable: false, inner } if **inner == handle.ty),
+                    _ => false,
+                }
+            });
+        if !valid {
+            diags.push(err(
+                "E_BAD_CFG",
+                format!("invalid call cleanup in block {block:?}"),
+                func.span,
+            ));
+        }
     }
 
     for (bidx, block) in func.blocks.iter().enumerate() {

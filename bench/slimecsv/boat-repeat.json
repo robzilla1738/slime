@@ -1,0 +1,663 @@
+{
+  "utc": "2026-12-26T20:12:34.133969+00:00",
+  "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.39",
+  "cpu": "AMD EPYC",
+  "allowed_cpus": [
+    0,
+    1,
+    2,
+    3
+  ],
+  "input": {
+    "rows": 2000000,
+    "bytes": 129272293,
+    "sha256": "3a0b337f8616d9b6412a4aa5692af990f6d5f3647671065d22f6dcc9298e9892",
+    "filter_sha256": "ffa9aadb77fea14e542217143326d265bb6896bd080610765ceaa723c2d77b28",
+    "counts": {
+      "INFO": 999499,
+      "WARN": 399550,
+      "DEBUG": 400141,
+      "ERROR": 200810
+    },
+    "totals": {
+      "INFO": 750315890,
+      "WARN": 299739974,
+      "DEBUG": 300597715,
+      "ERROR": 150723677
+    }
+  },
+  "runs": 12,
+  "versions": {
+    "duckdb": "v2.0.1 (Cyanoptera) 8d78114e90",
+    "xsv": "0.13.0",
+    "python": "Python 3.12.3",
+    "polars": "2.2.0"
+  },
+  "binaries": {
+    "slimecsv": {
+      "sha256": "bc162d4027170a7d6e437c26afb9735bacc6c2e29cad859f285b9f289ced5364",
+      "bytes": 29296
+    },
+    "duckdb": {
+      "sha256": "0cfaf92be9811346d43bd2b4d473509fad14e4fcf829b38854e61e1c7f53f679",
+      "bytes": 315
+    },
+    "xsv": {
+      "sha256": "f4465a685e487d7b0e4fbfc9ec64bb361a4f8c2ea7efa8f2f4b214703e2ddc9d",
+      "bytes": 42657336
+    },
+    "python": {
+      "sha256": "1643dacd9feaedc58f3cc581e4d22577dfe25c09b10282936186ccf0f2e61118",
+      "bytes": 8020928
+    }
+  },
+  "cases": {
+    "count": {
+      "commands": {
+        "slimecsv": [
+          "/home/user/csv/slime/target/slimecsv/bin/slimecsv",
+          "count",
+          "events.csv"
+        ],
+        "duckdb": [
+          "/home/user/csv/venv/bin/duckdb",
+          "-batch",
+          "-init",
+          "/dev/null",
+          "-c",
+          "SET threads=1; SET enable_progress_bar=false; CREATE VIEW events AS SELECT * FROM read_csv('events.csv', header=true, auto_detect=false, columns={'id': 'VARCHAR', 'service': 'VARCHAR', 'level': 'VARCHAR', 'status': 'VARCHAR', 'ms': 'BIGINT', 'user_id': 'VARCHAR', 'path': 'VARCHAR', 'message': 'VARCHAR'}); COPY (SELECT count(*) FROM events) TO STDOUT (FORMAT CSV, HEADER False)"
+        ],
+        "polars": [
+          "/home/user/csv/venv/bin/python3",
+          "-c",
+          "\nimport sys\nfrom time import perf_counter_ns\nimport polars as pl\n\nstart = perf_counter_ns()\ncase = sys.argv[1]\nschema = dict.fromkeys(\"id service level status ms user_id path message\".split(), pl.String)\nschema[\"ms\"] = pl.Int64\nevents = pl.scan_csv(\"events.csv\", schema=schema)\nif case == \"count\":\n    query = events.select(pl.len())\nelif case == \"filter\":\n    query = events.filter(pl.col(\"level\") == \"ERROR\")\nelif case == \"sum\":\n    query = events.select(pl.col(\"ms\").sum())\nelse:\n    fields = [pl.len().alias(\"count\")]\n    if case == \"group-sum\":\n        fields.append(pl.col(\"ms\").sum().alias(\"total\"))\n    query = events.group_by(\"level\").agg(fields).rename({\"level\": \"key\"})\nquery.collect().write_csv(sys.stdout.buffer, include_header=case not in (\"count\", \"sum\"))\nsys.stdout.buffer.flush()\nprint(perf_counter_ns() - start, file=sys.stderr)\n",
+          "count"
+        ],
+        "xsv": [
+          "/home/user/csv/bin/xsv",
+          "count",
+          "events.csv"
+        ]
+      },
+      "warmup": 1,
+      "core": 2,
+      "steal_pct": 0.28763183125599234,
+      "load_1m_start": 1.0068359375,
+      "load_1m_end": 1.00537109375,
+      "median_ms": {
+        "slimecsv": 62.5619525,
+        "duckdb": 377.7146,
+        "polars": 228.5358375,
+        "polars_after_import": 31.854096,
+        "xsv": 210.606821
+      },
+      "rounds_ns": [
+        {
+          "slimecsv": 42064037,
+          "duckdb": 300463659,
+          "polars": 179644681,
+          "polars_after_import": 25338981,
+          "xsv": 159579676
+        },
+        {
+          "duckdb": 300358231,
+          "polars": 223465010,
+          "polars_after_import": 25693357,
+          "xsv": 208293415,
+          "slimecsv": 54718439
+        },
+        {
+          "polars": 298066824,
+          "polars_after_import": 40428903,
+          "xsv": 212491688,
+          "slimecsv": 70346703,
+          "duckdb": 441401998
+        },
+        {
+          "xsv": 225396392,
+          "slimecsv": 68438235,
+          "duckdb": 475269556,
+          "polars": 251655304,
+          "polars_after_import": 33065639
+        },
+        {
+          "xsv": 219881795,
+          "polars": 228266940,
+          "polars_after_import": 31234837,
+          "duckdb": 387096046,
+          "slimecsv": 62091593
+        },
+        {
+          "slimecsv": 63032312,
+          "xsv": 197220609,
+          "polars": 167638519,
+          "polars_after_import": 26316089,
+          "duckdb": 370941494
+        },
+        {
+          "duckdb": 359165825,
+          "slimecsv": 58156795,
+          "xsv": 208721954,
+          "polars": 236953574,
+          "polars_after_import": 32473355
+        },
+        {
+          "polars": 247837118,
+          "polars_after_import": 37751209,
+          "duckdb": 399872962,
+          "slimecsv": 73407730,
+          "xsv": 239241286
+        },
+        {
+          "slimecsv": 68085102,
+          "duckdb": 384487706,
+          "polars": 228804735,
+          "polars_after_import": 36087982,
+          "xsv": 214079398
+        },
+        {
+          "duckdb": 404500114,
+          "polars": 267460325,
+          "polars_after_import": 42377297,
+          "xsv": 226921895,
+          "slimecsv": 58394072
+        },
+        {
+          "polars": 156009497,
+          "polars_after_import": 27927529,
+          "xsv": 189177438,
+          "slimecsv": 53214363,
+          "duckdb": 342619929
+        },
+        {
+          "xsv": 174332948,
+          "slimecsv": 64398672,
+          "duckdb": 369205385,
+          "polars": 186287746,
+          "polars_after_import": 28071941
+        }
+      ]
+    },
+    "filter": {
+      "commands": {
+        "slimecsv": [
+          "/home/user/csv/slime/target/slimecsv/bin/slimecsv",
+          "filter",
+          "level",
+          "ERROR",
+          "events.csv"
+        ],
+        "duckdb": [
+          "/home/user/csv/venv/bin/duckdb",
+          "-batch",
+          "-init",
+          "/dev/null",
+          "-c",
+          "SET threads=1; SET enable_progress_bar=false; CREATE VIEW events AS SELECT * FROM read_csv('events.csv', header=true, auto_detect=false, columns={'id': 'VARCHAR', 'service': 'VARCHAR', 'level': 'VARCHAR', 'status': 'VARCHAR', 'ms': 'BIGINT', 'user_id': 'VARCHAR', 'path': 'VARCHAR', 'message': 'VARCHAR'}); COPY (SELECT * FROM events WHERE level = 'ERROR') TO STDOUT (FORMAT CSV, HEADER True)"
+        ],
+        "polars": [
+          "/home/user/csv/venv/bin/python3",
+          "-c",
+          "\nimport sys\nfrom time import perf_counter_ns\nimport polars as pl\n\nstart = perf_counter_ns()\ncase = sys.argv[1]\nschema = dict.fromkeys(\"id service level status ms user_id path message\".split(), pl.String)\nschema[\"ms\"] = pl.Int64\nevents = pl.scan_csv(\"events.csv\", schema=schema)\nif case == \"count\":\n    query = events.select(pl.len())\nelif case == \"filter\":\n    query = events.filter(pl.col(\"level\") == \"ERROR\")\nelif case == \"sum\":\n    query = events.select(pl.col(\"ms\").sum())\nelse:\n    fields = [pl.len().alias(\"count\")]\n    if case == \"group-sum\":\n        fields.append(pl.col(\"ms\").sum().alias(\"total\"))\n    query = events.group_by(\"level\").agg(fields).rename({\"level\": \"key\"})\nquery.collect().write_csv(sys.stdout.buffer, include_header=case not in (\"count\", \"sum\"))\nsys.stdout.buffer.flush()\nprint(perf_counter_ns() - start, file=sys.stderr)\n",
+          "filter"
+        ],
+        "xsv": [
+          "/home/user/csv/bin/xsv",
+          "search",
+          "--select",
+          "level",
+          "^ERROR$",
+          "events.csv"
+        ]
+      },
+      "warmup": 1,
+      "core": 2,
+      "steal_pct": 0.8947368421052632,
+      "load_1m_start": 1.0048828125,
+      "load_1m_end": 1.15234375,
+      "median_ms": {
+        "slimecsv": 81.6552995,
+        "duckdb": 653.5996365,
+        "polars": 558.908767,
+        "polars_after_import": 379.321323,
+        "xsv": 268.6532985
+      },
+      "rounds_ns": [
+        {
+          "slimecsv": 65876130,
+          "duckdb": 572418318,
+          "polars": 497480591,
+          "polars_after_import": 324628354,
+          "xsv": 199879332
+        },
+        {
+          "duckdb": 510708303,
+          "polars": 535545222,
+          "polars_after_import": 352498617,
+          "xsv": 226105504,
+          "slimecsv": 76746179
+        },
+        {
+          "polars": 498326634,
+          "polars_after_import": 335497693,
+          "xsv": 249788583,
+          "slimecsv": 68258700,
+          "duckdb": 658237250
+        },
+        {
+          "xsv": 307939038,
+          "slimecsv": 82698730,
+          "duckdb": 681681732,
+          "polars": 506732272,
+          "polars_after_import": 332285647
+        },
+        {
+          "xsv": 306845423,
+          "polars": 648836429,
+          "polars_after_import": 429932875,
+          "duckdb": 663772813,
+          "slimecsv": 91744018
+        },
+        {
+          "slimecsv": 82979188,
+          "xsv": 276957359,
+          "polars": 612525870,
+          "polars_after_import": 398005867,
+          "duckdb": 671108800
+        },
+        {
+          "duckdb": 749992951,
+          "slimecsv": 83068066,
+          "xsv": 259331109,
+          "polars": 575436928,
+          "polars_after_import": 376234474
+        },
+        {
+          "polars": 621884692,
+          "polars_after_import": 382408172,
+          "duckdb": 648962023,
+          "slimecsv": 92793663,
+          "xsv": 249156460
+        },
+        {
+          "slimecsv": 71897433,
+          "duckdb": 636078542,
+          "polars": 558970882,
+          "polars_after_import": 384652114,
+          "xsv": 281455009
+        },
+        {
+          "duckdb": 686346448,
+          "polars": 785412387,
+          "polars_after_import": 529140095,
+          "xsv": 325006016,
+          "slimecsv": 80611869
+        },
+        {
+          "polars": 558846652,
+          "polars_after_import": 394888712,
+          "xsv": 260349238,
+          "slimecsv": 83665991,
+          "duckdb": 590187893
+        },
+        {
+          "xsv": 288417373,
+          "slimecsv": 69338683,
+          "duckdb": 557244531,
+          "polars": 502103274,
+          "polars_after_import": 316550932
+        }
+      ]
+    },
+    "sum": {
+      "commands": {
+        "slimecsv": [
+          "/home/user/csv/slime/target/slimecsv/bin/slimecsv",
+          "sum",
+          "ms",
+          "events.csv"
+        ],
+        "duckdb": [
+          "/home/user/csv/venv/bin/duckdb",
+          "-batch",
+          "-init",
+          "/dev/null",
+          "-c",
+          "SET threads=1; SET enable_progress_bar=false; CREATE VIEW events AS SELECT * FROM read_csv('events.csv', header=true, auto_detect=false, columns={'id': 'VARCHAR', 'service': 'VARCHAR', 'level': 'VARCHAR', 'status': 'VARCHAR', 'ms': 'BIGINT', 'user_id': 'VARCHAR', 'path': 'VARCHAR', 'message': 'VARCHAR'}); COPY (SELECT sum(ms) FROM events) TO STDOUT (FORMAT CSV, HEADER False)"
+        ],
+        "polars": [
+          "/home/user/csv/venv/bin/python3",
+          "-c",
+          "\nimport sys\nfrom time import perf_counter_ns\nimport polars as pl\n\nstart = perf_counter_ns()\ncase = sys.argv[1]\nschema = dict.fromkeys(\"id service level status ms user_id path message\".split(), pl.String)\nschema[\"ms\"] = pl.Int64\nevents = pl.scan_csv(\"events.csv\", schema=schema)\nif case == \"count\":\n    query = events.select(pl.len())\nelif case == \"filter\":\n    query = events.filter(pl.col(\"level\") == \"ERROR\")\nelif case == \"sum\":\n    query = events.select(pl.col(\"ms\").sum())\nelse:\n    fields = [pl.len().alias(\"count\")]\n    if case == \"group-sum\":\n        fields.append(pl.col(\"ms\").sum().alias(\"total\"))\n    query = events.group_by(\"level\").agg(fields).rename({\"level\": \"key\"})\nquery.collect().write_csv(sys.stdout.buffer, include_header=case not in (\"count\", \"sum\"))\nsys.stdout.buffer.flush()\nprint(perf_counter_ns() - start, file=sys.stderr)\n",
+          "sum"
+        ]
+      },
+      "warmup": 1,
+      "core": 2,
+      "steal_pct": 0.11025358324145534,
+      "load_1m_start": 1.220703125,
+      "load_1m_end": 1.20263671875,
+      "median_ms": {
+        "slimecsv": 78.056005,
+        "duckdb": 385.4250165,
+        "polars": 306.904437,
+        "polars_after_import": 133.0942355
+      },
+      "rounds_ns": [
+        {
+          "slimecsv": 64434563,
+          "duckdb": 335750040,
+          "polars": 286603153,
+          "polars_after_import": 117234819
+        },
+        {
+          "duckdb": 329705086,
+          "polars": 292858195,
+          "polars_after_import": 129925812,
+          "slimecsv": 96043606
+        },
+        {
+          "polars": 317875333,
+          "polars_after_import": 126395585,
+          "slimecsv": 73680798,
+          "duckdb": 415761974
+        },
+        {
+          "polars": 307854823,
+          "polars_after_import": 141332059,
+          "duckdb": 321535987,
+          "slimecsv": 69989317
+        },
+        {
+          "slimecsv": 84900284,
+          "polars": 260608518,
+          "polars_after_import": 115565441,
+          "duckdb": 399804761
+        },
+        {
+          "duckdb": 447284356,
+          "slimecsv": 90480176,
+          "polars": 318882489,
+          "polars_after_import": 137098880
+        },
+        {
+          "slimecsv": 88352555,
+          "duckdb": 398338787,
+          "polars": 385911260,
+          "polars_after_import": 146736311
+        },
+        {
+          "duckdb": 419835917,
+          "polars": 305954051,
+          "polars_after_import": 136262659,
+          "slimecsv": 92170624
+        },
+        {
+          "polars": 338425295,
+          "polars_after_import": 145122307,
+          "slimecsv": 73861298,
+          "duckdb": 411083481
+        },
+        {
+          "polars": 321996876,
+          "polars_after_import": 140790191,
+          "duckdb": 372511246,
+          "slimecsv": 82250712
+        },
+        {
+          "slimecsv": 71881766,
+          "polars": 264034764,
+          "polars_after_import": 119262745,
+          "duckdb": 297476021
+        },
+        {
+          "duckdb": 308119353,
+          "slimecsv": 63102358,
+          "polars": 255186777,
+          "polars_after_import": 116104196
+        }
+      ]
+    },
+    "group": {
+      "commands": {
+        "slimecsv": [
+          "/home/user/csv/slime/target/slimecsv/bin/slimecsv",
+          "group",
+          "level",
+          "events.csv"
+        ],
+        "duckdb": [
+          "/home/user/csv/venv/bin/duckdb",
+          "-batch",
+          "-init",
+          "/dev/null",
+          "-c",
+          "SET threads=1; SET enable_progress_bar=false; CREATE VIEW events AS SELECT * FROM read_csv('events.csv', header=true, auto_detect=false, columns={'id': 'VARCHAR', 'service': 'VARCHAR', 'level': 'VARCHAR', 'status': 'VARCHAR', 'ms': 'BIGINT', 'user_id': 'VARCHAR', 'path': 'VARCHAR', 'message': 'VARCHAR'}); COPY (SELECT level AS \"key\", count(*) AS count FROM events GROUP BY level) TO STDOUT (FORMAT CSV, HEADER True)"
+        ],
+        "polars": [
+          "/home/user/csv/venv/bin/python3",
+          "-c",
+          "\nimport sys\nfrom time import perf_counter_ns\nimport polars as pl\n\nstart = perf_counter_ns()\ncase = sys.argv[1]\nschema = dict.fromkeys(\"id service level status ms user_id path message\".split(), pl.String)\nschema[\"ms\"] = pl.Int64\nevents = pl.scan_csv(\"events.csv\", schema=schema)\nif case == \"count\":\n    query = events.select(pl.len())\nelif case == \"filter\":\n    query = events.filter(pl.col(\"level\") == \"ERROR\")\nelif case == \"sum\":\n    query = events.select(pl.col(\"ms\").sum())\nelse:\n    fields = [pl.len().alias(\"count\")]\n    if case == \"group-sum\":\n        fields.append(pl.col(\"ms\").sum().alias(\"total\"))\n    query = events.group_by(\"level\").agg(fields).rename({\"level\": \"key\"})\nquery.collect().write_csv(sys.stdout.buffer, include_header=case not in (\"count\", \"sum\"))\nsys.stdout.buffer.flush()\nprint(perf_counter_ns() - start, file=sys.stderr)\n",
+          "group"
+        ],
+        "xsv": [
+          "/home/user/csv/bin/xsv",
+          "frequency",
+          "--jobs",
+          "1",
+          "--select",
+          "level",
+          "events.csv"
+        ]
+      },
+      "warmup": 1,
+      "core": 2,
+      "steal_pct": 0.13995801259622112,
+      "load_1m_start": 1.18603515625,
+      "load_1m_end": 1.3046875,
+      "median_ms": {
+        "slimecsv": 83.1829565,
+        "duckdb": 365.1556515,
+        "polars": 313.264417,
+        "polars_after_import": 148.118775,
+        "xsv": 412.090427
+      },
+      "rounds_ns": [
+        {
+          "slimecsv": 82992888,
+          "duckdb": 331696555,
+          "polars": 264706067,
+          "polars_after_import": 145285305,
+          "xsv": 376015638
+        },
+        {
+          "duckdb": 348643080,
+          "polars": 321406308,
+          "polars_after_import": 150792190,
+          "xsv": 467846164,
+          "slimecsv": 88265072
+        },
+        {
+          "polars": 307529066,
+          "polars_after_import": 150000330,
+          "xsv": 461249441,
+          "slimecsv": 86148412,
+          "duckdb": 412654901
+        },
+        {
+          "xsv": 504288717,
+          "slimecsv": 86049506,
+          "duckdb": 401231332,
+          "polars": 313837218,
+          "polars_after_import": 146280888
+        },
+        {
+          "xsv": 416567659,
+          "polars": 309031102,
+          "polars_after_import": 147466206,
+          "duckdb": 368564631,
+          "slimecsv": 86984293
+        },
+        {
+          "slimecsv": 82109829,
+          "xsv": 452372643,
+          "polars": 363075590,
+          "polars_after_import": 166825347,
+          "duckdb": 369895193
+        },
+        {
+          "duckdb": 361746672,
+          "slimecsv": 74491454,
+          "xsv": 421989696,
+          "polars": 312691616,
+          "polars_after_import": 147471988
+        },
+        {
+          "polars": 385737102,
+          "polars_after_import": 167669044,
+          "duckdb": 373906166,
+          "slimecsv": 74210155,
+          "xsv": 407613195
+        },
+        {
+          "slimecsv": 81400295,
+          "duckdb": 352030054,
+          "polars": 314382957,
+          "polars_after_import": 148609427,
+          "xsv": 389780275
+        },
+        {
+          "duckdb": 341546422,
+          "polars": 289014568,
+          "polars_after_import": 146165583,
+          "xsv": 382213077,
+          "slimecsv": 91090936
+        },
+        {
+          "polars": 366531402,
+          "polars_after_import": 167032177,
+          "xsv": 390294754,
+          "slimecsv": 77607044,
+          "duckdb": 337289329
+        },
+        {
+          "xsv": 391076304,
+          "slimecsv": 83373025,
+          "duckdb": 380017119,
+          "polars": 285785497,
+          "polars_after_import": 147628123
+        }
+      ]
+    },
+    "group-sum": {
+      "commands": {
+        "slimecsv": [
+          "/home/user/csv/slime/target/slimecsv/bin/slimecsv",
+          "group-sum",
+          "level",
+          "ms",
+          "events.csv"
+        ],
+        "duckdb": [
+          "/home/user/csv/venv/bin/duckdb",
+          "-batch",
+          "-init",
+          "/dev/null",
+          "-c",
+          "SET threads=1; SET enable_progress_bar=false; CREATE VIEW events AS SELECT * FROM read_csv('events.csv', header=true, auto_detect=false, columns={'id': 'VARCHAR', 'service': 'VARCHAR', 'level': 'VARCHAR', 'status': 'VARCHAR', 'ms': 'BIGINT', 'user_id': 'VARCHAR', 'path': 'VARCHAR', 'message': 'VARCHAR'}); COPY (SELECT level AS \"key\", count(*) AS count, sum(ms) AS total FROM events GROUP BY level) TO STDOUT (FORMAT CSV, HEADER True)"
+        ],
+        "polars": [
+          "/home/user/csv/venv/bin/python3",
+          "-c",
+          "\nimport sys\nfrom time import perf_counter_ns\nimport polars as pl\n\nstart = perf_counter_ns()\ncase = sys.argv[1]\nschema = dict.fromkeys(\"id service level status ms user_id path message\".split(), pl.String)\nschema[\"ms\"] = pl.Int64\nevents = pl.scan_csv(\"events.csv\", schema=schema)\nif case == \"count\":\n    query = events.select(pl.len())\nelif case == \"filter\":\n    query = events.filter(pl.col(\"level\") == \"ERROR\")\nelif case == \"sum\":\n    query = events.select(pl.col(\"ms\").sum())\nelse:\n    fields = [pl.len().alias(\"count\")]\n    if case == \"group-sum\":\n        fields.append(pl.col(\"ms\").sum().alias(\"total\"))\n    query = events.group_by(\"level\").agg(fields).rename({\"level\": \"key\"})\nquery.collect().write_csv(sys.stdout.buffer, include_header=case not in (\"count\", \"sum\"))\nsys.stdout.buffer.flush()\nprint(perf_counter_ns() - start, file=sys.stderr)\n",
+          "group-sum"
+        ]
+      },
+      "warmup": 1,
+      "core": 2,
+      "steal_pct": 1.9047619047619047,
+      "load_1m_start": 1.2802734375,
+      "load_1m_end": 1.384765625,
+      "median_ms": {
+        "slimecsv": 119.825031,
+        "duckdb": 468.541684,
+        "polars": 431.3120995,
+        "polars_after_import": 238.0821095
+      },
+      "rounds_ns": [
+        {
+          "slimecsv": 96526146,
+          "duckdb": 352288052,
+          "polars": 322029287,
+          "polars_after_import": 175916112
+        },
+        {
+          "duckdb": 341351849,
+          "polars": 300106576,
+          "polars_after_import": 150847136,
+          "slimecsv": 83610251
+        },
+        {
+          "polars": 287578941,
+          "polars_after_import": 143574221,
+          "slimecsv": 82219045,
+          "duckdb": 403474918
+        },
+        {
+          "polars": 312506232,
+          "polars_after_import": 169341070,
+          "duckdb": 374895872,
+          "slimecsv": 94492813
+        },
+        {
+          "slimecsv": 93923263,
+          "polars": 383567458,
+          "polars_after_import": 195526015,
+          "duckdb": 427047152
+        },
+        {
+          "duckdb": 391920403,
+          "slimecsv": 111635186,
+          "polars": 431611706,
+          "polars_after_import": 229834526
+        },
+        {
+          "slimecsv": 131003003,
+          "duckdb": 510036216,
+          "polars": 664170554,
+          "polars_after_import": 341042900
+        },
+        {
+          "duckdb": 537046765,
+          "polars": 625511956,
+          "polars_after_import": 298828796,
+          "slimecsv": 169953873
+        },
+        {
+          "polars": 567105706,
+          "polars_after_import": 300672964,
+          "slimecsv": 150429752,
+          "duckdb": 562309277
+        },
+        {
+          "polars": 637486764,
+          "polars_after_import": 363967045,
+          "duckdb": 519514912,
+          "slimecsv": 155078394
+        },
+        {
+          "slimecsv": 160098693,
+          "polars": 571425560,
+          "polars_after_import": 295538431,
+          "duckdb": 623999295
+        },
+        {
+          "duckdb": 539364587,
+          "slimecsv": 128014876,
+          "polars": 431012493,
+          "polars_after_import": 246329693
+        }
+      ]
+    }
+  }
+}

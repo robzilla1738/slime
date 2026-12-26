@@ -81,6 +81,26 @@ fn tiled_scale(
     assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
     assert!(stdout.contains("\"gpu_oracle\":true"), "{stdout}");
     assert!(stdout.contains("gpu_oracle::tiled_scale"), "{stdout}");
+
+    // A package may infer its library entry from src/lib.slime. Running the
+    // oracle must retain that entry's linked imports and edition.
+    fs::create_dir_all(dir.join("src")).expect("package source root");
+    fs::write(
+        dir.join("slime.toml"),
+        "[package]\nname = \"tiles\"\nedition = \"0.5\"\n",
+    ).expect("package manifest");
+    let package_src = format!("{src}\n{}", r#"
+test "interpolation" {
+    let n = 7i32
+    assert "{n}" == "7"
+}
+"#);
+    fs::write(dir.join("src/lib.slime"), package_src).expect("implicit library entry");
+    let out = run_slime(&["test", dir.to_str().expect("package path"), "--gpu-oracle", "--json"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.contains("gpu_oracle::tiled_scale"), "{stdout}");
+    assert!(stdout.contains("\"passed\":2"), "{stdout}");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -468,4 +488,44 @@ fn particles_fs(@location(0) color: vec4) -> @location(0) vec4 {
     )
     .expect("particles_fs");
     assert_eq!(fp, Some(OracleValue::vec_f32(&[0.2, 0.6, 1.0, 1.0])));
+}
+
+#[test]
+fn pointwise_tests_report_real_coverage_for_files_and_packages() {
+    let dir = unique_tmp_dir("slime_pointwise");
+    fs::create_dir_all(dir.join("src")).expect("source dir");
+    fs::write(
+        dir.join("slime.toml"),
+        "[package]\nname = \"probe\"\nedition = \"0.5\"\n",
+    )
+    .expect("package");
+    let file = dir.join("src/lib.slime");
+    fs::write(
+        &file,
+        r#"
+@cpu_gpu @workgroup_size(8)
+fn negative(p: vec4) -> vec4 { fract(p - 0.25) }
+@cpu_gpu @workgroup_size(1)
+fn copy_value(v: f32) -> f32 { v }
+"#,
+    )
+    .expect("write map");
+    for path in [&file, &dir] {
+        let out = run_slime(&["test", path.to_str().unwrap(), "--gpu-oracle", "--json"]);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{text} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            text.contains("\"verified_records\":9,\"untouched_tail\":7"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\"verified_records\":2,\"untouched_tail\":0"),
+            "{text}"
+        );
+        assert!(text.contains("\"executed\":2"), "{text}");
+    }
 }

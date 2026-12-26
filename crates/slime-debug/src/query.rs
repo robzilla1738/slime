@@ -40,6 +40,8 @@ pub enum QueryOutput {
         addr: usize,
         /// Observed bytes.
         bytes: Vec<u8>,
+        /// Exact value for a named scalar in a VM recording.
+        scalar: Option<slime_replay::vm_trace::Scalar>,
     },
     /// Provenance result of `last-write`.
     LastWrite(Option<WriteProvenance>),
@@ -64,7 +66,14 @@ pub fn execute_query(
                     let (label, detail) = match op {
                         TraceOp::Write(w) => (
                             "write",
-                            format!("addr={} len={}", w.addr, w.new_bytes.len()),
+                            match session.scalars.get(&w.step) {
+                                Some(store) => format!(
+                                    "{} = {}",
+                                    w.field_path.as_deref().unwrap_or("?"),
+                                    store.after.encode()
+                                ),
+                                None => format!("addr={} len={}", w.addr, w.new_bytes.len()),
+                            },
                         ),
                         TraceOp::Cap(c) => (
                             "cap",
@@ -97,11 +106,23 @@ pub fn execute_query(
             QueryOutput::Tasks(rows)
         }
         QueryKind::Value { watch } => {
+            if watch.len == 0 && watch.field_path.is_some() {
+                let hit = find_last_write(session, watch, target_step);
+                return QueryOutput::Value {
+                    addr: hit.as_ref().map_or(0, |p| p.addr),
+                    scalar: hit
+                        .as_ref()
+                        .and_then(|p| p.scalar.as_ref())
+                        .map(|s| s.after),
+                    bytes: hit.map_or_else(Vec::new, |p| p.new_bytes),
+                };
+            }
             let mut cursor = ReplayCursor::new(session);
             cursor.seek_to_step(target_step);
             QueryOutput::Value {
                 addr: watch.addr,
                 bytes: cursor.mem().read_bytes(watch.addr, watch.len),
+                scalar: None,
             }
         }
         QueryKind::LastWrite { watch } => {
@@ -121,7 +142,9 @@ pub fn execute_query(
                             w.loc.line,
                             w.loc.col
                         ),
-                        TraceOp::Cap(c) => format!("{}.{} -> {}", c.capability, c.method, c.outcome),
+                        TraceOp::Cap(c) => {
+                            format!("{}.{} -> {}", c.capability, c.method, c.outcome)
+                        }
                         TraceOp::TaskSwitch { task_id, .. } => format!("switch -> task {task_id}"),
                         TraceOp::Trap(t) => format!(
                             "TRAP({}) {} @ {}:{}:{}",
@@ -143,6 +166,11 @@ pub fn execute_query(
 impl QueryOutput {
     /// Serialize the query result as compact JSON.
     pub fn to_json(&self) -> String {
+        self.to_json_with_coverage(None)
+    }
+
+    /// Include the recording's coverage in a timeline without changing legacy output.
+    pub fn to_json_with_coverage(&self, coverage: Option<&str>) -> String {
         let mut out = String::new();
         match self {
             Self::Events(rows) => {
@@ -171,9 +199,17 @@ impl QueryOutput {
                 }
                 out.push_str("]}");
             }
-            Self::Value { addr, bytes } => {
+            Self::Value {
+                addr,
+                bytes,
+                scalar,
+            } => {
                 let _ = write!(out, "{{\"kind\":\"value\",\"addr\":{addr},\"hex\":");
                 push_json_str(&mut out, &hex_bytes(bytes));
+                if let Some(value) = scalar {
+                    out.push_str(",\"value\":");
+                    push_json_str(&mut out, &value.encode());
+                }
                 out.push('}');
             }
             Self::LastWrite(None) => out.push_str("{\"kind\":\"last_write\",\"hit\":null}"),
@@ -190,10 +226,31 @@ impl QueryOutput {
                 push_json_str(&mut out, &hex_bytes(&p.prev_bytes));
                 out.push_str(",\"new_hex\":");
                 push_json_str(&mut out, &hex_bytes(&p.new_bytes));
+                if let Some(store) = &p.scalar {
+                    let _ = write!(
+                        out,
+                        ",\"frame\":{},\"owner_frame\":{},\"slot\":{},\"target\":",
+                        store.frame, store.owner, store.slot
+                    );
+                    push_json_str(&mut out, p.field_path.as_deref().unwrap_or(""));
+                    out.push_str(",\"before\":");
+                    if let Some(value) = store.before {
+                        push_json_str(&mut out, &value.encode());
+                    } else {
+                        out.push_str("null");
+                    }
+                    out.push_str(",\"after\":");
+                    push_json_str(&mut out, &store.after.encode());
+                }
                 out.push_str("}}");
             }
             Self::Timeline(rows) => {
-                out.push_str("{\"kind\":\"timeline\",\"items\":[");
+                out.push_str("{\"kind\":\"timeline\"");
+                if let Some(coverage) = coverage {
+                    out.push_str(",\"coverage\":");
+                    push_json_str(&mut out, coverage);
+                }
+                out.push_str(",\"items\":[");
                 for (i, (step, tid, summary)) in rows.iter().enumerate() {
                     if i > 0 {
                         out.push(',');
@@ -222,11 +279,41 @@ impl QueryOutput {
                     let _ = writeln!(out, "task {tid:<3} state={tag:<3} {top}");
                 }
             }
-            Self::Value { addr, bytes } => {
-                let _ = writeln!(out, "mem[{addr}..{}]: 0x{}", addr + bytes.len(), hex_bytes(bytes));
+            Self::Value {
+                addr,
+                bytes,
+                scalar,
+            } => {
+                if let Some(value) = scalar {
+                    let _ = write!(out, "{} ", value.encode());
+                }
+                let _ = writeln!(
+                    out,
+                    "mem[{addr}..{}]: 0x{}",
+                    addr + bytes.len(),
+                    hex_bytes(bytes)
+                );
             }
             Self::LastWrite(None) => out.push_str("no matching write found\n"),
             Self::LastWrite(Some(p)) => {
+                if let Some(store) = &p.scalar {
+                    let _ = writeln!(
+                        out,
+                        "last-write @ step #{} task {} in {} ({}:{}:{}) {} {} -> {}",
+                        p.step,
+                        p.task_id,
+                        p.func_name,
+                        p.file,
+                        p.line,
+                        p.col,
+                        p.field_path.as_deref().unwrap_or("?"),
+                        store
+                            .before
+                            .map_or_else(|| "<uninitialized>".to_owned(), |s| s.encode()),
+                        store.after.encode()
+                    );
+                    return out;
+                }
                 let _ = writeln!(
                     out,
                     "last-write @ step #{} task {} in {} ({}:{}:{}) {} -> {}",

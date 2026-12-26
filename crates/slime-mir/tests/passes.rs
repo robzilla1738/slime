@@ -627,3 +627,73 @@ fn partial_moves_keep_siblings_readable_but_reject_a_second_move() {
         }
     }
 }
+
+#[test]
+fn projected_loans_follow_each_possible_owner_at_branches_and_loops() {
+    let span = sp(0, 100);
+    let reference = Type::Ref { mutable: false, inner: Box::new(Type::U32) };
+    let mut f = Function::new("replace", Type::U32, span);
+    let flag = f.add_param("flag", Type::Bool, false, span);
+    let owners = ["old", "sibling", "new"].map(|name| f.add_param(name, Type::U32, true, span));
+    let pair = f.add_local("pair", Type::Tuple(vec![reference.clone(), reference.clone()]), true, span);
+    let entry = f.add_block();
+    let left = f.add_block();
+    let right = f.add_block();
+    let join = f.add_block();
+    let field = |i| Place::local(pair).field(i);
+    let borrow = |i: usize| Rvalue::Borrow { mutable: false, place: Place::local(owners[i]) };
+    let refs = ["first", "second"].map(|name| f.add_local(name, reference.clone(), false, span));
+    for (i, local) in refs.into_iter().enumerate() {
+        f.block_mut(entry).push(Statement::Assign {
+            place: Place::local(local), rvalue: borrow(i), span,
+        });
+    }
+    f.block_mut(entry).push(Statement::Assign {
+        place: Place::local(pair),
+        rvalue: Rvalue::Aggregate {
+            kind: AggregateKind::Tuple,
+            operands: refs.map(Operand::copy_local).to_vec(),
+        },
+        span,
+    });
+    f.block_mut(entry).set_term(Terminator::Branch {
+        cond: Operand::copy_local(flag), then_block: left, else_block: right, span,
+    });
+    f.block_mut(left).push(Statement::Assign { place: field(0), rvalue: borrow(2), span });
+    f.block_mut(left).set_term(Terminator::Goto(join));
+    f.block_mut(right).set_term(Terminator::Goto(join));
+    for (local, span) in owners.into_iter().zip([sp(10, 11), sp(20, 21), sp(30, 31)]) {
+        f.block_mut(join).push(Statement::Assign {
+            place: Place::local(local),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(42))),
+            span,
+        });
+    }
+    let conflicts = |mut f: Function, read| {
+        f.block_mut(join).set_term(Terminator::Return {
+            value: Operand::Copy(field(read).deref()), span,
+        });
+        let mut m = Module::new("views");
+        m.add_function(f);
+        let errors = verify_all(&mut m).expect_err("a possible owner is mutated before the read");
+        assert!(errors.iter().all(|d| d.code == "E_ALIAS_CONFLICT"), "{errors:?}");
+        errors.iter().map(|d| d.span.start).collect::<Vec<_>>()
+    };
+    assert_eq!(conflicts(f.clone(), 0), [10, 30]);
+    assert_eq!(conflicts(f.clone(), 1), [20]);
+
+    f.block_mut(right).push(Statement::Assign {
+        place: field(0), rvalue: Rvalue::Use(Operand::Copy(field(1))), span,
+    });
+    assert_eq!(conflicts(f.clone(), 0), [20, 30]);
+    assert_eq!(conflicts(f.clone(), 1), [20]);
+
+    // First iteration copies the sibling. Later iterations copy its replacement.
+    f.block_mut(entry).set_term(Terminator::Goto(right));
+    f.block_mut(right).push(Statement::Assign { place: field(1), rvalue: borrow(2), span });
+    f.block_mut(right).set_term(Terminator::Branch {
+        cond: Operand::copy_local(flag), then_block: right, else_block: join, span,
+    });
+    assert_eq!(conflicts(f.clone(), 0), [20, 30]);
+    assert_eq!(conflicts(f, 1), [30]);
+}

@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use slime_diagnostics::{FileId, Severity, SourceMap};
 use slime_interop::diff_size_reports;
 use slime_llvm::{emit_module, CodegenOptions, OptLevel, Target};
-use slime_lower::{compile_to_mir_for_target, BuildProfile};
+use slime_lower::{compile_to_mir_for_target_with_edition, BuildProfile};
 use slime_pkg::{
     compare_upgrade_with_repin, compile_package_with_sources, CompilePkgOptions, Manifest,
     TargetKind, UpgradeReport,
@@ -20,7 +20,7 @@ use slime_syntax::ast::{
     Block, ElseBranch, Expr, ExprKind, GenericArg, Item, ItemKind, Stmt, StmtKind, TypeExpr,
     TypeKind, Visibility,
 };
-use slime_syntax::parse;
+use slime_syntax::{parse_with_edition, Edition};
 
 use crate::cartridge::load_size_report_any;
 use crate::commands::json_escape;
@@ -234,7 +234,7 @@ fn run_single_audit(path: &Path, baseline: Option<&Path>, json: bool) -> Result<
         let source = fs::read_to_string(file)
             .map_err(|e| format!("failed to read `{}`: {e}", file.display()))?;
         let label = file.to_string_lossy().replace('\\', "/");
-        audit_source_ast(&label, &source, &mut findings);
+        audit_source_ast(&label, &source, Manifest::source_edition(file)?, &mut findings);
     }
 
     let size_delta = match (baseline, mir_opt.as_ref()) {
@@ -348,7 +348,13 @@ fn check_compatibility(
         .replace('-', "_");
     let mut sources = SourceMap::new();
     sources.add_file(&label, &source);
-    match compile_to_mir_for_target(&stem, &source, BuildProfile::Dev, TargetKind::Native.pointer_width()) {
+    match compile_to_mir_for_target_with_edition(
+        &stem,
+        &source,
+        BuildProfile::Dev,
+        TargetKind::Native.pointer_width(),
+        Manifest::source_edition(entry_file)?,
+    ) {
         Ok(mut mir) => match slime_lower::verify_mir(&mut mir) {
             Ok(()) => Ok((Vec::new(), Some(mir))),
             Err(diags) => Ok((collect_error_diags(&sources, &diags), None)),
@@ -389,8 +395,8 @@ struct AstAuditState {
     private_exports: Vec<String>,
 }
 
-fn audit_source_ast(file_label: &str, source: &str, findings: &mut Vec<AuditFinding>) {
-    let parsed = parse(FileId(0), source);
+fn audit_source_ast(file_label: &str, source: &str, edition: Edition, findings: &mut Vec<AuditFinding>) {
+    let parsed = parse_with_edition(FileId(0), source, edition);
     let mut state = AstAuditState::default();
     let mut unknown_attrs = Vec::new();
     for attr in &parsed.module.attrs {

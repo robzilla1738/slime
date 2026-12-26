@@ -28,7 +28,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.0.6"
 edition = "2021"
 rust-version = "1.80"
 license = "MIT OR Apache-2.0"
@@ -40,3 +40,7 @@ missing_docs = "warn"
 [workspace.lints.clippy]
 all = "warn"
 unwrap_used = "warn"
+
+# The test planner fingerprints the entire compiler, including debug symbols.
+[profile.dev.package.blake3]
+opt-level = 3

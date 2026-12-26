@@ -1,0 +1,68 @@
+{
+  "target": "apple-m1",
+  "source": "d1f489878db1a56720cc8975150aaea31f05f31869d97dc80b287e21248b990b",
+  "versions": [
+    {
+      "compiler": "ec53469598b85469b0d31a94ea037c0773fc8a0c480073f95b6173b374b5260a",
+      "object": "a7cdbc4c3daceac08f420a77bdff0121750284ff325f8372027d02189ee6d56d",
+      "object_bytes": 4328,
+      "dylib": "ea81e8c9d8b6477e20bba56348f212b406c55e2036241b04047c381df987572d",
+      "directory_hashes": {
+        "size": {
+          ".slime-native/writer.lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "libw2_columns_filter.a": "95545a054e5bf6cc8bd6ad316c9ce53e8f5e7d365d3b0025ce41127c08037836",
+          "libw2_columns_filter.o": "76ac16578f3a74e63f55d2426c26a1a2978bd503790f6798eabcb31b7d970ae5",
+          "w2_columns_filter.h": "04f3a4ad9c6c7c72e0dbb6342002fb0f7c062a1cdbe9558172d5c35b6bbeb88d",
+          "w2_columns_filter.slime-native.json": "b2434785815ed34f232ea69e5cb3cf4efa986ccc6558ac868f81fe7fcc9db6f5"
+        },
+        "web": {
+          ".slime-native/writer.lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "slime_host.383ad35402b0d3e9787d035cb10090cb752e2b49f5c7cd61fa03c8be37680cc0.mjs": "383ad35402b0d3e9787d035cb10090cb752e2b49f5c7cd61fa03c8be37680cc0",
+          "w2_columns_filter.d.mts": "1f37b65e0935c3666b88461234be50b4d0d3f6fae1fa0902075f28c1edc2773c",
+          "w2_columns_filter.d.ts": "1f37b65e0935c3666b88461234be50b4d0d3f6fae1fa0902075f28c1edc2773c",
+          "w2_columns_filter.mjs": "b9c77c070f3b5b9ff66d9322a82958c7309716f2703c8d2a9d0ab83b861a57ef",
+          "w2_columns_filter.wasm": "397e2b59ac9004c46c03bb5f484e3cc8ade46d46d7ba08f45d9dfc32d2b5ae83",
+          "w2_columns_filter.wasm.sym": "cca98fe40b641a029a3d44a0815e5af09b51362c88c339189816a5ff5c1b8183"
+        },
+        "handles": {
+          ".slime-native/writer.lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "libw2_stable_filter.a": "a8a5a12ec2af6edc9f03fb71b2fe010da133d9cde89976937cff4d257e02ad66",
+          "libw2_stable_filter.o": "3f95347b1d9d80c98fdd196c2840ffa2950853da7db2008dd5e7dd670b403f4e",
+          "w2_stable_filter.h": "2c3d3c5db084b7120cead1cc7e384b6ab951fa8fd02ab73f0dd7be34b4ffeb78",
+          "w2_stable_filter.slime-native.json": "e5e647a5669d7b4175dbc795025672d455e39c8aeb6db0bdd2abafba1add83f7"
+        }
+      }
+    },
+    {
+      "compiler": "8f72f5309d90660a0cd4538ad417b8fcadd60a5e5928200a99cf980d976cbceb",
+      "object": "a92149dbef9a6625d0d4180c182107e89afadac97248180cc1bdbf2b3f42466b",
+      "object_bytes": 3928,
+      "dylib": "b5c2b6c6db56fda2075479fd25524544c9519989f58cba51c3297c09706b2270",
+      "directory_hashes": {
+        "size": {
+          ".slime-native/writer.lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "libw2_columns_filter.a": "95545a054e5bf6cc8bd6ad316c9ce53e8f5e7d365d3b0025ce41127c08037836",
+          "libw2_columns_filter.o": "76ac16578f3a74e63f55d2426c26a1a2978bd503790f6798eabcb31b7d970ae5",
+          "w2_columns_filter.h": "04f3a4ad9c6c7c72e0dbb6342002fb0f7c062a1cdbe9558172d5c35b6bbeb88d",
+          "w2_columns_filter.slime-native.json": "b2434785815ed34f232ea69e5cb3cf4efa986ccc6558ac868f81fe7fcc9db6f5"
+        },
+        "web": {
+          ".slime-native/writer.lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "slime_host.383ad35402b0d3e9787d035cb10090cb752e2b49f5c7cd61fa03c8be37680cc0.mjs": "383ad35402b0d3e9787d035cb10090cb752e2b49f5c7cd61fa03c8be37680cc0",
+          "w2_columns_filter.d.mts": "1f37b65e0935c3666b88461234be50b4d0d3f6fae1fa0902075f28c1edc2773c",
+          "w2_columns_filter.d.ts": "1f37b65e0935c3666b88461234be50b4d0d3f6fae1fa0902075f28c1edc2773c",
+          "w2_columns_filter.mjs": "b9c77c070f3b5b9ff66d9322a82958c7309716f2703c8d2a9d0ab83b861a57ef",
+          "w2_columns_filter.wasm": "397e2b59ac9004c46c03bb5f484e3cc8ade46d46d7ba08f45d9dfc32d2b5ae83",
+          "w2_columns_filter.wasm.sym": "cca98fe40b641a029a3d44a0815e5af09b51362c88c339189816a5ff5c1b8183"
+        },
+        "handles": {
+          ".slime-native/writer.lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "libw2_stable_filter.a": "a8a5a12ec2af6edc9f03fb71b2fe010da133d9cde89976937cff4d257e02ad66",
+          "libw2_stable_filter.o": "3f95347b1d9d80c98fdd196c2840ffa2950853da7db2008dd5e7dd670b403f4e",
+          "w2_stable_filter.h": "2c3d3c5db084b7120cead1cc7e384b6ab951fa8fd02ab73f0dd7be34b4ffeb78",
+          "w2_stable_filter.slime-native.json": "e5e647a5669d7b4175dbc795025672d455e39c8aeb6db0bdd2abafba1add83f7"
+        }
+      }
+    }
+  ]
+}

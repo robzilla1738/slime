@@ -1,0 +1,20 @@
+// Expire a column row in constant time. The last row moves into the
+// hole, and its owner's reverse index must follow it.
+@copy
+struct Record { owner: u32, bytes: u32 }
+
+pub fn own_compact(expire: bool) -> u32 {
+    let mut rows = columns.<Record>.new()
+    rows.push(Record { owner: 1u32, bytes: 7u32 })
+    rows.push(Record { owner: 2u32, bytes: 13u32 })
+    rows.push(Record { owner: 3u32, bytes: 19u32 })
+    let mut index: Map<u32, u32> = Map.new()
+    index.insert(1u32, 0u32)
+    index.insert(2u32, 1u32)
+    index.insert(3u32, 2u32)
+    if expire {
+        let dead = rows.swap_remove(0u32).unwrap()
+        let _ = index.remove(dead.owner)
+    }
+    rows.get(index[3u32]).unwrap().bytes
+}

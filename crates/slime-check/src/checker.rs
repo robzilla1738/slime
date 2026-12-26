@@ -17,6 +17,8 @@ mod collections;
 mod gpu_resources;
 #[path = "layout_cycles.rs"]
 mod layout_cycles;
+#[path = "loan_flow.rs"]
+mod loan_flow;
 #[path = "linear.rs"]
 mod linear;
 #[path = "t10.rs"]
@@ -25,8 +27,14 @@ mod t10;
 mod t11;
 #[path = "t12.rs"]
 mod t12;
+#[path = "transfer.rs"]
+mod transfer;
+pub use transfer::TransferFacts;
 #[path = "t13_t14_t20_t21.rs"]
 mod t13_t14_t20_t21;
+pub use t13_t14_t20_t21::validate_embed_path;
+#[path = "view_fields.rs"]
+mod view_fields;
 #[path = "views.rs"]
 mod views;
 
@@ -236,17 +244,49 @@ impl std::hash::Hasher for HirIdHasher {
 /// Hash map keyed by dense [`HirId`] values using [`HirIdHasher`].
 pub type HirIdMap<V> = HashMap<HirId, V, std::hash::BuildHasherDefault<HirIdHasher>>;
 
+/// A logical dependency, including requests that failed resolution.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct EmbedRequest {
+    pub(crate) root: Option<std::path::PathBuf>,
+    pub(crate) raw: String,
+}
+
+impl EmbedRequest {
+    /// Retain symlink spelling without watching absolute or escaping paths.
+    pub fn logical_path(&self) -> Option<std::path::PathBuf> {
+        use std::path::{Component, Path};
+        let path = Path::new(&self.raw);
+        if self.raw.is_empty() || path.components().any(|part|
+            !matches!(part, Component::Normal(_) | Component::CurDir)) {
+            return None;
+        }
+        Some(self.root.as_ref().map_or_else(|| path.to_owned(), |root| root.join(path)))
+    }
+
+    /// Validate against the original package boundary on each observation.
+    pub fn resolve(&self) -> Result<std::path::PathBuf, String> {
+        validate_embed_path(&self.raw, self.root.as_deref())
+    }
+}
+
 /// Output of checking an [`HirModule`].
 #[derive(Clone, Debug)]
 pub struct CheckResult {
+    /// Literal embed requests seen by this check, including unresolved paths.
+    /// Do not open a request without validating it against its declaring root.
+    pub embed_requests: HashSet<EmbedRequest>,
     /// Width used for pointer-sized literals and subsequent lowering.
     pub pointer_width: PointerWidth,
     /// Resolved, zonked type assigned to each HIR node ID.
     pub expr_types: HirIdMap<Ty>,
     /// Functions depending transitively on a shader handle, derivative or discard.
     pub shader_only: HashSet<DefId>,
-    /// Resolved semantic arguments for direct generic calls, keyed by call expression.
+    /// Resolved arguments for generic calls and function values, keyed by the call or path expression.
     pub call_type_args: HirIdMap<Vec<Ty>>,
+    /// Declared and transitive capability requirements inferred across the current module.
+    pub inferred_caps: HashMap<DefId, std::collections::BTreeSet<String>>,
+    /// Per-definition facts for incremental generic transfer checking.
+    pub transfers: TransferFacts,
     /// Resolved trait `DefId` for trait-bounded type-parameter method calls, keyed by call expression.
     pub call_trait_ids: HirIdMap<DefId>,
     /// Diagnostics produced by type, capability, exclusivity, `@copy`/`@world`, and refinement checks.
@@ -268,9 +308,9 @@ impl CheckResult {
     }
 }
 
-/// Runs all static semantic checks on a lowered [`HirModule`] using [`Edition::V04`] rules.
+/// Runs all static semantic checks using the edition of each source file.
 pub fn check_module(hir: &HirModule) -> CheckResult {
-    check_module_for_target_with_edition(hir, PointerWidth::W64, Edition::V04)
+    check_module_for_target(hir, PointerWidth::W64)
 }
 
 /// Runs all static semantic checks on a lowered [`HirModule`] under the given [`Edition`].
@@ -278,9 +318,9 @@ pub fn check_module_with_edition(hir: &HirModule, edition: Edition) -> CheckResu
     check_module_for_target_with_edition(hir, PointerWidth::W64, edition)
 }
 
-/// Checks a module for the selected target using [`Edition::V04`] rules.
+/// Checks a module for the selected target using its declared editions.
 pub fn check_module_for_target(hir: &HirModule, pointer_width: PointerWidth) -> CheckResult {
-    check_module_for_target_with_edition(hir, pointer_width, Edition::V04)
+    check_module_for_target_with_edition(hir, pointer_width, hir.edition)
 }
 
 /// Checks a module for the selected target and [`Edition`], including pointer-sized literal bounds.
@@ -300,7 +340,74 @@ pub fn check_module_with_options(
     embed_root: Option<std::path::PathBuf>,
     is_trusted: bool,
 ) -> CheckResult {
+    check_module_tracking_calls(hir, pointer_width, edition, embed_root, is_trusted, None)
+}
+
+/// The same diagnostic is used when replaying unchanged argument bindings.
+pub fn missing_argument(fn_name: &str, pname: &str, call_span: Span) -> Diagnostic {
+    Diagnostic::error(format!("missing required argument `{pname}` in call to `{fn_name}`"))
+        .with_code("E0309")
+        .with_primary(call_span, format!("missing `{pname}`"))
+}
+
+/// Resolved calls in checking order. An address-taken function cannot use
+/// direct calls alone to account for all consumers of a signature change.
+#[derive(Default)]
+pub struct DirectCalls {
+    sites: HashMap<DefId, DirectSites>,
+    escaped: HashSet<DefId>,
+}
+
+/// Sites in checking order, with source names kept separately from link names.
+#[derive(Default)]
+pub struct DirectSites {
+    /// Spans can move after a body edit without changing the binding.
+    pub spans: Vec<Span>,
+    // A run of calls to the same import only needs one spelling.
+    names: Vec<(usize, String)>,
+}
+
+impl DirectSites {
+    fn push(&mut self, span: Span, spelling: &str, canonical: &str) {
+        let last = self.names.last().map_or(canonical, |(_, name)| name.as_str());
+        if spelling != last {
+            self.names.push((self.spans.len(), spelling.to_owned()));
+        }
+        self.spans.push(span);
+    }
+
+    /// Return the name as written at a particular call, including aliases.
+    pub fn spelling<'a>(&'a self, index: usize, canonical: &'a str) -> &'a str {
+        let end = self.names.partition_point(|(first, _)| *first <= index);
+        self.names[..end].last().map_or(canonical, |(_, name)| name.as_str())
+    }
+}
+
+impl DirectCalls {
+    /// Consume the verified call sites, excluding any first-class uses.
+    pub fn into_sites(self) -> impl Iterator<Item = (DefId, Vec<Span>)> {
+        self.into_named_sites().map(|(id, sites)| (id, sites.spans))
+    }
+
+    /// Retain source spellings when reproducing diagnostics after an edit.
+    pub fn into_named_sites(self) -> impl Iterator<Item = (DefId, DirectSites)> {
+        self.sites.into_iter().filter(move |(id, _)| !self.escaped.contains(id))
+    }
+}
+
+/// Check normally, optionally retaining the call index for a resident client.
+pub fn check_module_tracking_calls(
+    hir: &HirModule,
+    pointer_width: PointerWidth,
+    edition: Edition,
+    embed_root: Option<std::path::PathBuf>,
+    is_trusted: bool,
+    calls: Option<&mut DirectCalls>,
+) -> CheckResult {
     let mut checker = Checker::new(hir, pointer_width);
+    if calls.is_some() {
+        checker.calls = Some(Box::default());
+    }
     checker.edition = edition;
     checker.embed_root = embed_root;
     checker.is_trusted = hir.attrs.is_trusted || is_trusted;
@@ -310,6 +417,9 @@ pub fn check_module_with_options(
     checker.check_gpu_print_reachability();
     checker.check_entry_point_cap_reachability();
     checker.check_default_cycles();
+    if let (Some(out), Some(index)) = (calls, checker.calls.take()) {
+        *out = *index;
+    }
     checker.finish()
 }
 
@@ -454,11 +564,13 @@ pub fn check_module_same_bindings_owned(
     if sig_cache.has_defaults || new_default {
         checker.check_default_cycles();
     }
+    checker.reuse_transfers(&previous, |id| ordered_rechecked.binary_search(&id).is_err(), None)
+        .expect("stable definition identities");
     let fn_sigs = std::mem::take(&mut checker.fn_sigs);
     let run_gpu = checker.saw_gpu_dispatch
         || !previous.gpu_dispatches.is_empty()
         || !previous.diagnostics.is_empty();
-    let mut result = checker.finish_with_gpu_check(run_gpu);
+    let mut result = checker.finish_with_gpu_check(run_gpu, Some(&previous));
     if result.diagnostics.has_errors() {
         let ranges = merge_reusable_ranges(reusable);
         if !changed_sigs {
@@ -565,12 +677,15 @@ pub fn try_check_module_incremental_owned(
     let mut checker = Checker::new(hir, previous.pointer_width);
     checker.collect_signatures();
     checker.validate_type_contracts();
+    if checker.reuse_transfers(&previous, |id| reused_set.contains(&id), def_remap).is_none() {
+        return OwnedCheckOutcome::Fallback(previous);
+    }
     checker.check_all_items(&reused_set);
     checker.check_default_cycles();
     let run_gpu = checker.saw_gpu_dispatch
         || !previous.gpu_dispatches.is_empty()
         || !previous.diagnostics.is_empty();
-    let mut result = checker.finish_with_gpu_check(run_gpu);
+    let mut result = checker.finish_with_gpu_check(run_gpu, Some(&previous));
 
     let all_identity = def_remap.is_none()
         && reusable.iter().all(|(_, old, new)| old == new);
@@ -761,12 +876,14 @@ fn check_module_incremental_inner(
     let mut checker = Checker::new(hir, previous.pointer_width);
     checker.collect_signatures();
     checker.validate_type_contracts();
-    checker.check_all_items(&reusable.iter().map(|entry| entry.0).collect());
+    let reused_set = reusable.iter().map(|entry| entry.0).collect::<HashSet<_>>();
+    checker.reuse_transfers(previous, |id| reused_set.contains(&id), def_remap)?;
+    checker.check_all_items(&reused_set);
     checker.check_default_cycles();
     let run_gpu = checker.saw_gpu_dispatch
         || !previous.gpu_dispatches.is_empty()
         || !previous.diagnostics.is_empty();
-    let mut result = checker.finish_with_gpu_check(run_gpu);
+    let mut result = checker.finish_with_gpu_check(run_gpu, Some(previous));
     // HIR IDs are dense. Map only the reused ranges, then visit each
     // populated type entry once. Most nodes have no generic call arguments.
     let mut ranges: Vec<(u32, u32, i64)> = reusable
@@ -820,6 +937,9 @@ fn check_module_incremental_inner(
     Some(result)
 }
 
+// The bare Box.new receiver has no trait identity until its target type is known.
+const BOX_CONSTRUCTOR: DefId = DefId(u32::MAX);
+
 fn remap_nominal_ty(ty: &Ty, definitions: &HashMap<DefId, DefId>) -> Option<Ty> {
     let map = |ty: &Ty| remap_nominal_ty(ty, definitions).map(Box::new);
     let many = |items: &[Ty]| items.iter().map(|ty| remap_nominal_ty(ty, definitions)).collect::<Option<Vec<_>>>();
@@ -847,8 +967,9 @@ fn remap_nominal_ty(ty: &Ty, definitions: &HashMap<DefId, DefId>) -> Option<Ty> 
         Ty::AtomicU64 => Ty::AtomicU64,
         Ty::AtomicBool => Ty::AtomicBool,
         Ty::Iter(inner) => Ty::Iter(map(inner)?),
-        Ty::DynTrait(tid) => Ty::DynTrait(*tid),
-        Ty::BoxDyn(tid) => Ty::BoxDyn(*tid),
+        Ty::DynTrait(tid) => Ty::DynTrait(*definitions.get(tid)?),
+        Ty::BoxDyn(BOX_CONSTRUCTOR) => Ty::BoxDyn(BOX_CONSTRUCTOR),
+        Ty::BoxDyn(tid) => Ty::BoxDyn(*definitions.get(tid)?),
         Ty::Closure { kind, params, ret } => Ty::Closure {
             kind: *kind,
             params: params
@@ -862,6 +983,7 @@ fn remap_nominal_ty(ty: &Ty, definitions: &HashMap<DefId, DefId>) -> Option<Ty> 
         Ty::Run(world, input) => Ty::Run(map(world)?, map(input)?),
         Ty::Branch(world, input, params) => Ty::Branch(map(world)?, map(input)?, map(params)?),
         Ty::DiffWitness(inner) => Ty::DiffWitness(map(inner)?),
+        Ty::Array(_, Some(ConstLen::Infer(_))) => return None,
         Ty::Array(inner, len) => Ty::Array(map(inner)?, len.clone()),
         Ty::Slice(inner) => Ty::Slice(map(inner)?),
         Ty::View(inner) => Ty::View(map(inner)?),
@@ -922,6 +1044,20 @@ struct PlacePath {
 }
 
 impl PlacePath {
+    fn local(root: LocalId) -> Self {
+        Self { root, projs: Vec::new() }
+    }
+
+    fn roots(paths: &[Self]) -> Vec<LocalId> {
+        let mut roots = Vec::new();
+        for path in paths {
+            if !roots.contains(&path.root) {
+                roots.push(path.root);
+            }
+        }
+        roots
+    }
+
     fn overlaps(&self, other: &Self) -> bool {
         if self.root != other.root {
             return false;
@@ -991,12 +1127,32 @@ struct ActiveMutIter {
     for_span: Span,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct BorrowedViewInfo {
+    fields: Box<[view_fields::ViewField]>,
     // A conditional borrow can have more than one possible backing allocation.
-    owners: Vec<LocalId>,
+    sources: Vec<PlacePath>,
+    // A simple inferred str binding can be split into an owner and its view.
+    string_init: Option<Span>,
     col_fields: Option<Vec<String>>,
     invalidated_at: Option<(LocalId, Span)>,
+}
+
+impl loan_flow::Join for BorrowedViewInfo {
+    fn join(&mut self, other: &Self) {
+        for (field, incoming) in self.fields.iter_mut().zip(&other.fields) {
+            field.join(incoming);
+        }
+        for source in &other.sources {
+            if !self.sources.contains(source) {
+                self.sources.push(source.clone());
+            }
+        }
+        if self.col_fields != other.col_fields {
+            self.col_fields = None;
+        }
+        self.invalidated_at = self.invalidated_at.or(other.invalidated_at);
+    }
 }
 
 #[derive(Clone)]
@@ -1036,6 +1192,7 @@ impl IntegerLiteral {
 type ClosureCaptures = (Vec<(LocalId, Span)>, Vec<(LocalId, Span)>);
 
 struct Checker<'a> {
+    calls: Option<Box<DirectCalls>>,
     pointer_width: PointerWidth,
     edition: Edition,
     integers: Vec<IntegerLiteral>,
@@ -1045,6 +1202,9 @@ struct Checker<'a> {
     shader_only: HashSet<DefId>,
     expr_types: HirIdMap<Ty>,
     call_type_args: HirIdMap<Vec<Ty>>,
+    bounded_function_values: Vec<(HirId, DefId, Span, String)>,
+    transfer_owner: Option<(DefId, u32, u32)>,
+    transfers: TransferFacts,
     call_trait_ids: HirIdMap<DefId>,
     local_types: HashMap<LocalId, Ty>,
     fn_sigs: HashMap<DefId, FnSigInfo>,
@@ -1070,8 +1230,8 @@ struct Checker<'a> {
     fn_direct_unavailable_caps: HashMap<DefId, Vec<(String, Span)>>,
     /// Test item entry points `(name, direct_callees)` checked after `check_all_items`.
     test_roots: Vec<(String, Vec<DefId>)>,
-    /// Lexical stack of in-scope local/param/pattern binding names for `W0101` checking.
-    in_scope_names: Vec<String>,
+    /// Lexical binding identities for loan lifetime and interpolation checks.
+    in_scope_locals: Vec<LocalId>,
     /// Capabilities available in the current scope (`needs` + active `provide`).
     active_caps: HashSet<String>,
     /// Whether inside a `@step` function (forbids presentation/IO capabilities).
@@ -1081,9 +1241,12 @@ struct Checker<'a> {
     cur_is_no_alloc: bool,
     try_from_impls: HashMap<HirId, DefId>,
     in_tasks_scope: bool,
+    task_captures: Vec<t12::TaskCapture>,
+    task_body: Option<HirId>,
     cur_fn_has_on_cancel: bool,
     is_trusted: bool,
     embed_root: Option<std::path::PathBuf>,
+    embed_requests: HashSet<EmbedRequest>,
     inferred_caps: HashMap<DefId, std::collections::BTreeSet<String>>,
     /// Active mutable loop iterations (Law of Exclusivity §2.4).
     active_mut_iters: Vec<ActiveMutIter>,
@@ -1091,6 +1254,10 @@ struct Checker<'a> {
     moved_locals: HashMap<LocalId, Span>,
     /// Borrowed slice/view locals tracked back to their owner for refill/escape checks.
     borrowed_views: HashMap<LocalId, BorrowedViewInfo>,
+    view_access: Option<view_fields::Access>,
+    conditional_writes: bool,
+    view_loops: views::LoopBindings,
+    view_branches: loan_flow::Branches<BorrowedViewInfo>,
     /// Locals bound to (or wrapping) closures that capture outer state.
     escaping_closure_locals: HashMap<LocalId, Vec<(LocalId, Span)>>,
     /// Locals bound to closures, storing (all_caps, mut_caps) for exclusivity checks.
@@ -1117,6 +1284,7 @@ struct Checker<'a> {
     coerced_string_literals: HashSet<HirId>,
     /// Active `comptime for` descriptor bindings in lexical scope.
     comptime_env: HashMap<LocalId, Ty>,
+    reflected_types: HashMap<LocalId, Ty>,
 }
 
 impl<'a> Checker<'a> {
@@ -1124,14 +1292,18 @@ impl<'a> Checker<'a> {
         let module_has_linear = hir.structs.values().any(|s| s.attrs.is_linear)
             || hir.enums.values().any(|e| e.attrs.is_linear);
         Self {
+            calls: None,
             pointer_width,
-            edition: Edition::V04,
+            edition: hir.edition,
             hir,
             tctx: TypeCtx::new(),
             diagnostics: DiagnosticBag::new(),
             shader_only: HashSet::new(),
             expr_types: HirIdMap::default(),
             call_type_args: HirIdMap::default(),
+            bounded_function_values: Vec::new(),
+            transfer_owner: None,
+            transfers: TransferFacts::default(),
             call_trait_ids: HirIdMap::default(),
             integers: Vec::new(),
             local_types: HashMap::new(),
@@ -1148,20 +1320,27 @@ impl<'a> Checker<'a> {
             fn_direct_callees: HashMap::new(),
             fn_direct_unavailable_caps: HashMap::new(),
             test_roots: Vec::new(),
-            in_scope_names: Vec::new(),
+            in_scope_locals: Vec::new(),
             active_caps: HashSet::new(),
             in_step: false,
             current_gpu_stage: None,
             cur_is_no_alloc: false,
             try_from_impls: HashMap::new(),
             in_tasks_scope: false,
+            task_captures: Vec::new(),
+            task_body: None,
             cur_fn_has_on_cancel: false,
             is_trusted: hir.attrs.is_trusted,
             embed_root: None,
+            embed_requests: HashSet::new(),
             inferred_caps: t11::infer_private_uses(hir),
             active_mut_iters: Vec::new(),
             moved_locals: HashMap::new(),
             borrowed_views: HashMap::new(),
+            view_access: None,
+            conditional_writes: false,
+            view_loops: views::LoopBindings::default(),
+            view_branches: loan_flow::Branches::new(),
             escaping_closure_locals: HashMap::new(),
             closure_captures: HashMap::new(),
             borrowed_place_exprs: HashSet::new(),
@@ -1176,22 +1355,24 @@ impl<'a> Checker<'a> {
             saw_gpu_dispatch: false,
             coerced_string_literals: HashSet::new(),
             comptime_env: HashMap::new(),
+            reflected_types: HashMap::new(),
         }
     }
 
     fn finish(self) -> CheckResult {
         let run_gpu = self.saw_gpu_dispatch;
-        self.finish_with_gpu_check(run_gpu)
+        self.finish_with_gpu_check(run_gpu, None)
     }
 
-    fn finish_with_gpu_check(mut self, run_gpu: bool) -> CheckResult {
+    fn finish_with_gpu_check(mut self, run_gpu: bool, previous: Option<&CheckResult>) -> CheckResult {
         let pointer_width = self.pointer_width;
         for ty in self.expr_types.values_mut() {
-            *ty = self.tctx.zonk(ty, true);
+            self.tctx.zonk_in_place(ty, true);
         }
         for ty in self.call_type_args.values_mut().flatten() {
-            *ty = self.tctx.zonk(ty, true);
+            self.tctx.zonk_in_place(ty, true);
         }
+        self.transfers.validate(self.hir, &self.call_type_args, previous, &mut self.diagnostics);
         for literal in self.integers {
             let Some(Ty::Int(ty)) = self.expr_types.get(&literal.id) else { continue };
             if !literal.fits(*ty, pointer_width) {
@@ -1213,9 +1394,12 @@ impl<'a> Checker<'a> {
             Vec::new()
         };
         CheckResult {
+            embed_requests: self.embed_requests,
             pointer_width,
             expr_types: self.expr_types,
             call_type_args: self.call_type_args,
+            inferred_caps: self.inferred_caps,
+            transfers: self.transfers,
             call_trait_ids: self.call_trait_ids,
             diagnostics: self.diagnostics,
             shader_only: self.shader_only,
@@ -1774,6 +1958,7 @@ impl<'a> Checker<'a> {
             }
         }
 
+        self.check_function_value_bounds();
         let mut fn_ids: Vec<DefId> = self.hir.fns.keys().copied().collect();
         fn_ids.sort();
         for def_id in fn_ids {
@@ -1783,6 +1968,7 @@ impl<'a> Checker<'a> {
             if let Some(f) = hir.fns.get(&def_id) {
                 if self.hir.def(def_id).is_some_and(|d| d.kind == slime_hir::DefKind::ExternFn) {
                     self.check_extern_def(def_id, f.span);
+                    self.check_native_memory_signature(f);
                     continue;
                 }
                 self.check_fn(f);
@@ -1897,18 +2083,34 @@ impl<'a> Checker<'a> {
         }
     }
 
+    // HIR ranges include untyped nodes such as blocks, statements and
+    // argument wrappers. Reserve conservatively to avoid repeatedly moving
+    // the type table while checking a large body.
+    fn reserve_body_types(&mut self, nodes: &std::ops::Range<u32>) {
+        self.expr_types.reserve(nodes.len() / 2);
+    }
+
     fn check_test_item(&mut self, t: &slime_hir::HirTest) {
+        self.reserve_body_types(&t.node_ids);
         self.in_test = true;
         self.in_entry_point = true;
         self.current_fn_id = None;
+        self.transfer_owner = Some((t.def_id, t.node_ids.start, t.span.start));
         self.current_test_callees.clear();
-        self.in_scope_names.clear();
+        self.in_scope_locals.clear();
         self.cur_ret_ty = None;
         self.current_fn_params.clear();
         self.active_type_param_bounds.clear();
         self.active_caps = t.needs.iter().cloned().collect();
         self.active_caps.insert("Console".to_owned());
         self.check_entry_point_caps(&t.needs, t.span);
+        if t.replay.is_some() && self.hir.capabilities.contains_key("Clock") {
+            self.diagnostics.push(
+                Diagnostic::error("a replay fixture requires the built-in Clock capability")
+                    .with_code("E0315")
+                    .with_primary(t.span, "Clock is declared by this module"),
+            );
+        }
         self.active_mut_iters.clear();
         self.moved_locals.clear();
         self.borrowed_views.clear();
@@ -1926,6 +2128,7 @@ impl<'a> Checker<'a> {
             self.push_scope_local(p.local);
         }
         let _ = self.check_block(&t.body, None);
+        self.check_function_value_bounds();
         if !self.closure_captures.is_empty() {
             self.check_closure_var_exclusivity(&t.body);
         }
@@ -1939,6 +2142,7 @@ impl<'a> Checker<'a> {
                 &self.fn_sigs,
                 &self.call_trait_ids,
                 &self.mut_access_exprs,
+                &self.borrowed_views,
                 &t.body,
                 &mut loan_diags,
             );
@@ -1964,7 +2168,7 @@ impl<'a> Checker<'a> {
         }
         self.in_test = false;
         self.in_entry_point = false;
-        self.in_scope_names.clear();
+        self.in_scope_locals.clear();
         self.active_caps.clear();
         self.borrowed_views.clear();
         self.escaping_closure_locals.clear();
@@ -1979,6 +2183,7 @@ impl<'a> Checker<'a> {
         let Some(ref body) = f.body else {
             return;
         };
+        self.reserve_body_types(&f.node_ids);
         let sig = self.fn_sigs.get(&f.def_id).cloned();
         let ret_ty = sig.as_ref().map(|s| s.ret.clone()).unwrap_or(Ty::Unit);
 
@@ -2021,7 +2226,8 @@ impl<'a> Checker<'a> {
         self.in_test = false;
         self.in_entry_point = f.name == "main";
         self.current_fn_id = Some(f.def_id);
-        self.in_scope_names.clear();
+        self.transfer_owner = Some((f.def_id, f.node_ids.start, f.span.start));
+        self.in_scope_locals.clear();
         for p in &f.params {
             self.push_scope_local(p.local);
         }
@@ -2129,6 +2335,7 @@ impl<'a> Checker<'a> {
             let tail_span = body.tail.as_ref().map(|t| t.span).unwrap_or(body.span);
             self.type_mismatch(tail_span, &ret_ty, &body_ty);
         }
+        self.check_function_value_bounds();
         if let Some(ref tail) = body.tail {
             self.check_escaping_return(tail, &body_ty);
         }
@@ -2145,6 +2352,7 @@ impl<'a> Checker<'a> {
                 &self.fn_sigs,
                 &self.call_trait_ids,
                 &self.mut_access_exprs,
+                &self.borrowed_views,
                 body,
                 &mut loan_diags,
             );
@@ -2170,7 +2378,7 @@ impl<'a> Checker<'a> {
         self.active_type_param_bounds.clear();
         self.in_entry_point = false;
         self.current_fn_id = None;
-        self.in_scope_names.clear();
+        self.in_scope_locals.clear();
         self.in_step = false;
         self.current_gpu_stage = None;
         self.cur_is_no_alloc = false;
@@ -2191,7 +2399,7 @@ impl<'a> Checker<'a> {
     // -------------------------------------------------------------------------
 
     fn check_block(&mut self, block: &HirBlock, expected: Option<&Ty>) -> Ty {
-        let saved_scope = self.in_scope_names.len();
+        let saved_scope = self.in_scope_locals.len();
         for stmt in &block.stmts {
             self.check_stmt(stmt);
         }
@@ -2203,14 +2411,14 @@ impl<'a> Checker<'a> {
         } else {
             Ty::Unit
         };
-        self.in_scope_names.truncate(saved_scope);
+        self.in_scope_locals.truncate(saved_scope);
         ty
     }
 
     fn check_stmt(&mut self, stmt: &HirStmt) {
         match &stmt.kind {
             HirStmtKind::Let {
-                pattern, ty, init, else_branch, ..
+                pattern, ty, init, is_mut, from_sources, else_branch
             } => {
                 let ann_ty = ty.as_ref().map(|t| self.lower_hir_type(t));
                 let init_ty = self.check_expr(init, ann_ty.as_ref());
@@ -2251,7 +2459,9 @@ impl<'a> Checker<'a> {
                     );
                 }
                 if let Some(fallback) = else_branch {
+                    let outer = std::mem::replace(&mut self.conditional_writes, true);
                     let result = self.check_block(fallback, None);
+                    self.conditional_writes = outer;
                     if self.tctx.resolve(&result) != Ty::Never {
                         self.diagnostics.push(Diagnostic::error("the else block must exit on pattern mismatch")
                             .with_code("E0314").with_primary(fallback.span, "bindings would be uninitialized")
@@ -2267,8 +2477,11 @@ impl<'a> Checker<'a> {
                     if segments.len() == 1
                         && !matches!(final_ty, Ty::Slice(_) | Ty::Str | Ty::Fn { .. })
                         && !self.tctx.zonk(&final_ty, true).is_copy(self.hir) {
+                        self.check_task_write(&PlacePath::local(*src_id), init.span);
                         self.moved_locals.insert(*src_id, init.span);
                     }
+                } else {
+                    self.check_task_move(init, &final_ty);
                 }
                 self.bind_pattern(pattern, &final_ty);
                 if else_branch.is_none()
@@ -2301,11 +2514,30 @@ impl<'a> Checker<'a> {
                             .with_primary(pattern.span, "use `Box<dyn Trait>` for owned collections"),
                     );
                 }
-                if resolved_final == Ty::Str || contains_view(self.hir, &self.tctx.zonk(&resolved_final, false)) {
-                    let owners = self.view_owners(init);
+                let view_ty = self.tctx.zonk(&resolved_final, false);
+                if views::contains_return_view_in(self.hir, &view_ty) {
+                    let owners = match &pattern.kind {
+                        HirPatternKind::Binding { local, .. } => self.binding_sources(*local, init),
+                        _ => self.view_sources(init),
+                    };
                     if !owners.is_empty() || self.is_static_view_expr(init) {
                         let col_fields = self.expr_projected_fields(init);
                         self.record_borrowed_view_pattern(pattern, &owners, col_fields.as_deref());
+                        let can_snapshot = resolved_final == Ty::Str && !self.cur_is_no_alloc
+                            && !is_mut && ty.is_none() && from_sources.is_empty() && else_branch.is_none();
+                        if let HirPatternKind::Binding { local, subpattern: None, .. } = &pattern.kind {
+                            if let Some(view) = self.borrowed_views.get_mut(local) {
+                                view.string_init = can_snapshot.then_some(init.span);
+                            }
+                        }
+                    }
+                }
+                if let HirPatternKind::Binding { local, subpattern: None, .. } = &pattern.kind {
+                    if matches!(view_ty, Ty::Named(..) | Ty::Array(..)) {
+                        self.bind_view_fields(*local, &view_ty, init);
+                    }
+                    if self.view_loops.active && self.borrowed_views.contains_key(local) {
+                        self.view_loops.record(*local, &[], init, &self.local_types);
                     }
                 }
                 self.record_escaping_closure_let(pattern, init);
@@ -2320,27 +2552,6 @@ impl<'a> Checker<'a> {
                 }
             }
             HirStmtKind::Assign { target, op, value } => {
-                // Reject assigning to duplicate swizzle lanes (`p.xx = ...`).
-                if let HirExprKind::Field {
-                    base,
-                    field,
-                    field_span,
-                } = &target.kind
-                {
-                    self.borrowed_place_exprs.insert(base.id);
-                    let bty = self.check_expr(base, None);
-                    if let Ty::Vec(_, _) = self.tctx.resolve(&bty) {
-                        if has_duplicate_chars(field) && is_swizzle_name(field) {
-                            self.diagnostics.push(
-                                Diagnostic::error(format!(
-                                    "cannot assign to swizzle `.{field}` with duplicate components"
-                                ))
-                                .with_code("E0306")
-                                .with_primary(*field_span, "duplicate swizzle lane"),
-                            );
-                        }
-                    }
-                }
                 if let Some(root) = self.place_root_local(target) {
                     let root_ty = self
                         .local_types
@@ -2358,7 +2569,10 @@ impl<'a> Checker<'a> {
                                 .with_primary(target.span, "read-only `view` cannot be mutated")
                                 .with_help(format!("use `mut {}` instead of `view`", info.name)),
                             );
-                        } else if self.is_shared_view(target) {
+                        } else if match &target.kind {
+                            HirExprKind::Field { base, .. } if *op == AssignOp::Assign => self.is_shared_view(base),
+                            _ => (is_through_view || *op != AssignOp::Assign) && self.is_shared_view(target),
+                        } {
                             self.diagnostics.push(Diagnostic::error("cannot write through a shared slice")
                                 .with_code("E0405").with_primary(target.span, "read-only view")
                                 .with_help("use split_at_mut to obtain disjoint mutable views"));
@@ -2380,11 +2594,51 @@ impl<'a> Checker<'a> {
                     if *op == AssignOp::Assign && self.is_bare_local(target) {
                         self.moved_locals.remove(&root);
                     }
-                    self.invalidate_borrowed_views(root, target.span);
+                    // Replacing a shared header leaves its backing storage intact.
+                    if is_through_view || !self.is_shared_binding(root) {
+                        self.invalidate_place_views(root, target, None, target.span);
+                    } else {
+                        self.check_task_write(&PlacePath::local(root), target.span);
+                    }
                 }
                 self.borrowed_place_exprs.insert(target.id);
                 self.mut_access_exprs.insert(target.id);
+                // Assigning to a view slot does not read its old view. The RHS
+                // still sees the old loan, including any invalidation.
+                let rebind = self.place_root_local(target).filter(|id| {
+                    *op == AssignOp::Assign && self.is_bare_local(target)
+                        && self.is_shared_binding(*id)
+                        && self.borrowed_views.contains_key(id)
+                });
+                let projected = if *op == AssignOp::Assign {
+                    view_fields::field_path(target).filter(|(id, path)| {
+                        self.borrowed_views.get(id).is_some_and(|v| v.fields.iter().any(|f| f.suffix(path).is_some()))
+                    })
+                } else { None };
+                let slot = rebind.or_else(|| projected.as_ref().map(|(id, _)| *id));
+                if slot.is_some() {
+                    self.view_access = Some(view_fields::Access::Write);
+                }
                 let raw_t_ty = self.check_expr(target, None);
+                // Reject assigning to duplicate swizzle lanes (`p.xx = ...`).
+                if let HirExprKind::Field {
+                    base,
+                    field,
+                    field_span,
+                } = &target.kind
+                {
+                    if has_duplicate_chars(field) && is_swizzle_name(field)
+                        && self.expr_types.get(&base.id).is_some_and(|ty| matches!(self.tctx.resolve(ty), Ty::Vec(_, _)))
+                    {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "cannot assign to swizzle `.{field}` with duplicate components"
+                            ))
+                            .with_code("E0306")
+                            .with_primary(*field_span, "duplicate swizzle lane"),
+                        );
+                    }
+                }
                 let t_ty = match self.tctx.resolve(&raw_t_ty) {
                     Ty::MutView(inner) => *inner,
                     other => other,
@@ -2392,6 +2646,9 @@ impl<'a> Checker<'a> {
                 let is_shift = matches!(op, AssignOp::ShlAssign | AssignOp::ShrAssign);
                 let count = Ty::Int(IntTy::U32);
                 let v_ty = self.check_expr(value, Some(if is_shift { &count } else { &t_ty }));
+                if *op == AssignOp::Assign {
+                    self.check_task_move(value, &t_ty);
+                }
                 if is_shift || matches!(op, AssignOp::AddAssign | AssignOp::SubAssign | AssignOp::MulAssign | AssignOp::DivAssign | AssignOp::RemAssign) {
                     let res = self.check_binary_types(op_to_bin(*op), &t_ty, &v_ty, stmt.span);
                     if !self.tctx.unify(&t_ty, &res) {
@@ -2399,6 +2656,32 @@ impl<'a> Checker<'a> {
                     }
                 } else if !self.tctx.unify_coerce(&v_ty, &t_ty) {
                     self.type_mismatch(value.span, &t_ty, &v_ty);
+                } else if let Some((id, path)) = projected {
+                    self.view_loops.record(id, &path, value, &self.local_types);
+                    self.rebind_view_fields(id, &path, value);
+                } else if let Some(id) = rebind {
+                    if self.temp_row_view_ids.contains(&value.id) {
+                        self.diagnostics.push(
+                            Diagnostic::error("borrowed view of non-Copy Vec element cannot outlive the expression")
+                                .with_code("E0409")
+                                .with_primary(value.span, "view derived from temporary row borrow"),
+                        );
+                    }
+                    self.view_loops.record(id, &[], value, &self.local_types);
+                    let sources = self.binding_sources(id, value);
+                    if !sources.is_empty() || self.is_static_view_expr(value) {
+                        let next = BorrowedViewInfo {
+                            sources, ..BorrowedViewInfo::default()
+                        };
+                        if let Some(view) = self.borrowed_views.get_mut(&id) {
+                            self.view_branches.changing(id, view);
+                            if self.conditional_writes {
+                                loan_flow::Join::join(view, &next);
+                            } else {
+                                *view = next;
+                            }
+                        }
+                    }
                 }
             }
             HirStmtKind::Expr { expr, .. } => {
@@ -2448,7 +2731,16 @@ impl<'a> Checker<'a> {
         if let HirExprKind::Literal(lit) = &expr.kind {
             self.record_integer(expr.id, expr.span, lit, negated);
         }
+        let outer = self.conditional_writes;
+        self.conditional_writes |= views::may_skip_or_repeat(expr);
+        let outer_loop = self.view_loops.begin(expr);
         let ty = self.check_expr_inner(expr, expected);
+        if outer_loop {
+            if let Some(bindings) = self.view_loops.finish() {
+                bindings.solve(|id, path, value| self.propagate_loop_view(id, path, value));
+            }
+        }
+        self.conditional_writes = outer;
         if self.non_copy_index_ids.contains(&expr.id)
             && !self.borrowed_place_exprs.contains(&expr.id)
             && !matches!(expected, Some(Ty::View(_) | Ty::MutView(_)))
@@ -2491,7 +2783,7 @@ impl<'a> Checker<'a> {
                     None => self.tctx.fresh(InferKind::Float),
                 },
                 Literal::String(s) => {
-                    if self.edition == Edition::V04 {
+                    if self.hir.source_editions.get(&expr.span.file).copied().unwrap_or(self.edition) == Edition::V04 {
                         self.warn_v04_interpolation_braces(s, expr.span);
                     }
                     if expected.is_some_and(|e| self.tctx.resolve(e) == Ty::String) {
@@ -2513,7 +2805,7 @@ impl<'a> Checker<'a> {
                 Literal::Bool(_) => Ty::Bool,
             },
             HirExprKind::Path { segments, res } => {
-                self.check_path_res(segments, res, expr.span)
+                self.check_path_res(expr.id, segments, res, expr.span)
             }
             HirExprKind::EnumShorthand { name, args } => {
                 self.check_enum_shorthand(name, args.as_deref(), expected, expr.span)
@@ -2528,7 +2820,9 @@ impl<'a> Checker<'a> {
                     .iter()
                     .enumerate()
                     .map(|(i, e)| {
-                        self.check_expr(e, exp_elems.as_ref().and_then(|ts| ts.get(i)))
+                        let ty = self.check_expr(e, exp_elems.as_ref().and_then(|ts| ts.get(i)));
+                        self.check_task_move(e, &ty);
+                        ty
                     })
                     .collect();
                 Ty::Tuple(tys)
@@ -2541,6 +2835,7 @@ impl<'a> Checker<'a> {
                 let elem_ty = exp_elem.unwrap_or_else(|| self.tctx.fresh(InferKind::General));
                 for e in elems {
                     let et = self.check_expr(e, Some(&elem_ty));
+                    self.check_task_move(e, &et);
                     if !self.tctx.unify(&et, &elem_ty) {
                         self.type_mismatch(e.span, &elem_ty, &et);
                     }
@@ -2557,6 +2852,7 @@ impl<'a> Checker<'a> {
                     _ => None,
                 });
                 let vt = self.check_expr(value, exp_elem.as_ref());
+                self.check_task_move(value, &vt);
                 let repeated = self.tctx.zonk(&vt, true);
                 let arr_len = if let Some((idx, name)) = self.hir.array_const_params.get(&expr.id) {
                     Some(ConstLen::Param(*idx, name.clone()))
@@ -2583,6 +2879,8 @@ impl<'a> Checker<'a> {
                 for (k, v) in entries {
                     let kt = self.check_expr(k, Some(&kty));
                     let vt = self.check_expr(v, Some(&vty));
+                    self.check_task_move(k, &kt);
+                    self.check_task_move(v, &vt);
                     let _ = self.tctx.unify(&kt, &kty);
                     let _ = self.tctx.unify(&vt, &vty);
                 }
@@ -2752,6 +3050,7 @@ impl<'a> Checker<'a> {
                 field_span,
             } => {
                 self.borrowed_place_exprs.insert(base.id);
+                self.select_view_read(expr);
                 let ty = self.check_field_access(base, field, *field_span);
                 if self.non_copy_index_ids.contains(&base.id) {
                     self.non_copy_index_ids.insert(expr.id);
@@ -2808,6 +3107,15 @@ impl<'a> Checker<'a> {
                 }
                 self.borrowed_place_exprs.insert(base.id);
                 let ty = self.check_method_call(expr.id, base, method, *method_span, type_args, args, expected, expr.span);
+                // Some builtins mutate storage without invalidating its views.
+                // A task still needs exclusive access for those operations.
+                if !self.task_captures.is_empty()
+                    && (self.mut_access_exprs.contains(&base.id) || is_builtin_mutating_method(method))
+                {
+                    if let Some(place) = self.extract_place_path(base) {
+                        self.check_task_write(&place, expr.span);
+                    }
+                }
                 if self.non_copy_index_ids.contains(&base.id)
                     && matches!(self.tctx.resolve(&ty), Ty::Str | Ty::Slice(_))
                 {
@@ -2837,6 +3145,7 @@ impl<'a> Checker<'a> {
                 args,
             } => self.check_call(expr.id, callee, type_args, args, expected, expr.span),
             HirExprKind::Index { base, index } => {
+                self.select_view_read(expr);
                 self.borrowed_place_exprs.insert(base.id);
                 let bty = self.check_expr(base, None);
                 let bty_unwrapped = match self.tctx.resolve(&bty) {
@@ -2959,10 +3268,14 @@ impl<'a> Checker<'a> {
                     self.type_mismatch(cond.span, &Ty::Bool, &cty);
                 }
                 let before_moved = self.moved_locals.clone();
+                self.view_branches.begin();
                 let then_ty = self.check_block(then_branch, expected);
+                self.view_branches.finish_arm(&mut self.borrowed_views, self.conditional_writes || then_ty != Ty::Never);
                 let then_moved = std::mem::replace(&mut self.moved_locals, before_moved.clone());
                 if let Some(ref eb) = else_branch {
                     let else_ty = self.check_expr(eb, expected.or(Some(&then_ty)));
+                    self.view_branches.finish_arm(&mut self.borrowed_views, self.conditional_writes || else_ty != Ty::Never);
+                    self.view_branches.end(&mut self.borrowed_views);
                     let else_moved = std::mem::replace(&mut self.moved_locals, before_moved);
                     if then_ty == Ty::Never && else_ty != Ty::Never {
                         self.moved_locals = else_moved;
@@ -2990,6 +3303,8 @@ impl<'a> Checker<'a> {
                         if then_ty == Ty::Never { else_ty } else { then_ty }
                     }
                 } else {
+                    self.view_branches.finish_arm(&mut self.borrowed_views, true);
+                    self.view_branches.end(&mut self.borrowed_views);
                     self.moved_locals = before_moved;
                     for (k, v) in then_moved {
                         self.moved_locals.entry(k).or_insert(v);
@@ -3057,6 +3372,25 @@ impl<'a> Checker<'a> {
                 }
                 Ty::Never
             }
+            HirExprKind::Return(val) if self.task_body.is_some() => {
+                // The worker reports a status to its join. It cannot return a
+                // borrowed result via the enclosing function's loan contract.
+                if let Some(value) = val {
+                    let status = Ty::Int(IntTy::I32);
+                    let ty = self.check_expr(value, Some(&status));
+                    if views::contains_return_view_in(self.hir, &self.tctx.zonk(&ty, true)) {
+                        self.diagnostics.push(
+                            Diagnostic::error("a spawned task cannot return a borrowed value")
+                                .with_code("E0409")
+                                .with_primary(value.span, "this view cannot leave the task")
+                                .with_help("consume the view inside the task and send an owned result"),
+                        );
+                    } else if !self.tctx.unify_coerce(&ty, &status) {
+                        self.type_mismatch(value.span, &status, &ty);
+                    }
+                }
+                Ty::Never
+            }
             HirExprKind::Return(val) => {
                 let ret_exp = self.cur_ret_ty.clone();
                 if let Some(v) = val {
@@ -3088,7 +3422,7 @@ impl<'a> Checker<'a> {
                 Ty::Unit
             }
             HirExprKind::Closure { params, ret, body } => {
-                self.check_closure(params, ret.as_ref(), body, expected)
+                self.check_closure(params, ret.as_deref(), body, expected)
             }
             HirExprKind::Provide { providers, body } => {
                 let prev_caps = self.active_caps.clone();
@@ -3213,7 +3547,9 @@ impl<'a> Checker<'a> {
                 };
                 self.local_types.insert(*binder, desc_ty.clone());
                 let prev = self.comptime_env.insert(*binder, desc_ty);
+                self.reflected_types.insert(*binder, resolved_t);
                 let bty = self.check_block(body, Some(&Ty::Unit));
+                self.reflected_types.remove(binder);
                 if let Some(old) = prev {
                     self.comptime_env.insert(*binder, old);
                 } else {
@@ -3232,7 +3568,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn check_path_res(&mut self, segments: &[String], res: &Resolution, span: Span) -> Ty {
+    fn check_path_res(&mut self, id: HirId, segments: &[String], res: &Resolution, span: Span) -> Ty {
         match res {
             Resolution::Local(lid) => {
                 if let Some((_, split)) = self.split_owners.iter().find(|(owner, _)| owner == lid) {
@@ -3252,7 +3588,33 @@ impl<'a> Checker<'a> {
                             .with_help("use the value before moving it, or mark the type @copy if its fields support copying"),
                     );
                 }
-                if let Some(vinfo) = self.borrowed_views.get(lid) {
+                let access = self.view_access.take();
+                if let Some(view) = self.borrowed_views.get(lid).filter(|_| !matches!(access, Some(view_fields::Access::Write))) {
+                    let mut selected;
+                    let vinfo = if let Some(view_fields::Access::Read(path)) = access {
+                        selected = BorrowedViewInfo::default();
+                        for slot in &view.fields {
+                            if view_fields::overlaps(&slot.path, &path) {
+                                selected.sources.extend_from_slice(&slot.sources);
+                                selected.invalidated_at = selected.invalidated_at.or(slot.invalidated_at);
+                            }
+                        }
+                        &selected
+                    } else { view };
+                    if self.is_shared_binding(*lid) || matches!(self.local_types.get(lid), Some(Ty::Named(..) | Ty::Array(..))) {
+                        if let Some(owner) = vinfo.sources.iter()
+                            .find(|p| !self.in_scope_locals.contains(&p.root))
+                            .and_then(|p| self.hir.local(p.root))
+                        {
+                            self.diagnostics.push(
+                                Diagnostic::error(format!("borrowed view outlives local `{}`", owner.name))
+                                    .with_code("E0409")
+                                    .with_primary(span, "view used after the owner left scope")
+                                    .with_secondary(owner.span, "this owner was local to an inner scope")
+                                    .with_help("keep the owner in the outer scope or finish using the view inside the block"),
+                            );
+                        }
+                    }
                     if let Some((owner, inv_span)) = vinfo.invalidated_at {
                         let view_name = self.hir.local(*lid).map(|l| l.name.as_str()).unwrap_or("?");
                         let owner_name = self
@@ -3260,8 +3622,7 @@ impl<'a> Checker<'a> {
                             .local(owner)
                             .map(|l| l.name.as_str())
                             .unwrap_or("?");
-                        self.diagnostics.push(
-                            Diagnostic::error(format!(
+                        let mut diag = Diagnostic::error(format!(
                                 "borrowed view `{view_name}` was invalidated by mutation/refill of `{owner_name}`"
                             ))
                             .with_code("E0409")
@@ -3269,14 +3630,20 @@ impl<'a> Checker<'a> {
                             .with_secondary(inv_span, format!("`{owner_name}` mutated/refilled here"))
                             .with_help(format!(
                                 "consume `{view_name}` before mutating `{owner_name}`, or take an explicit owned copy first"
-                            )),
-                        );
+                            ));
+                        if let Some(init) = vinfo.string_init {
+                            diag = diag.with_string_snapshot(init);
+                        }
+                        self.diagnostics.push(diag);
                     }
                 }
                 self.local_types.get(lid).cloned().unwrap_or(Ty::Error)
             }
             Resolution::Def(def_id) => {
                 if let Some(sig) = self.fn_sigs.get(def_id) {
+                    if let Some(index) = &mut self.calls {
+                        index.escaped.insert(*def_id);
+                    }
                     let g_vars: Vec<Ty> = (0..sig.num_generics)
                         .map(|_| self.tctx.fresh(InferKind::General))
                         .collect();
@@ -3286,11 +3653,20 @@ impl<'a> Checker<'a> {
                         .map(|(_, m, t, _, _)| (*m, subst_ty(t, &g_vars)))
                         .collect();
                     let ret = subst_ty(&sig.ret, &g_vars);
-                    return Ty::Fn {
+                    let ty = Ty::Fn {
                         params,
                         ret: Box::new(ret),
-                        needs: sig.needs.clone(),
+                        needs: self.callee_caps(*def_id, &sig.needs),
                     };
+                    // Keep the same inference variables as the function value.
+                    // A later use of an alias can still constrain its arguments.
+                    if !g_vars.is_empty() {
+                        if sig.generic_bounds.iter().any(|bounds| !bounds.is_empty()) {
+                            self.bounded_function_values.push((id, *def_id, span, segments.join(".")));
+                        }
+                        self.generic_path(id, *def_id, span, g_vars, segments);
+                    }
+                    return ty;
                 }
                 if let Some(cty) = self.const_types.get(def_id) {
                     return cty.clone();
@@ -3363,7 +3739,7 @@ impl<'a> Checker<'a> {
                             needs: Vec::new(),
                         }
                     }
-                    BuiltinSym::Box => Ty::TypeRef(Box::new(Ty::BoxDyn(DefId(u32::MAX)))),
+                    BuiltinSym::Box => Ty::TypeRef(Box::new(Ty::BoxDyn(BOX_CONSTRUCTOR))),
                     _ => {
                         if let Some(ty) = Ty::from_builtin(*b, Vec::new()) {
                             Ty::TypeRef(Box::new(ty))
@@ -3408,6 +3784,7 @@ impl<'a> Checker<'a> {
         for (arg, field) in args.iter().zip(payload) {
             let expected = subst_ty(&self.lower_hir_type(field), type_args);
             let actual = self.check_expr(&arg.value, Some(&expected));
+            self.check_task_move(&arg.value, &expected);
             if !self.tctx.unify_coerce(&actual, &expected) {
                 self.type_mismatch(arg.span, &expected, &actual);
             }
@@ -3759,15 +4136,15 @@ impl<'a> Checker<'a> {
                 _ => Ty::Error,
             },
             Ty::ComptimeField => match field {
-                "name" | "ty" => Ty::Str,
+                "name" | "ty" | "element_ty" => Ty::Str,
                 "index" => Ty::Int(IntTy::Usize),
                 "attrs" => Ty::Slice(Box::new(Ty::Str)),
-                "is_copy" | "is_struct" | "is_enum" | "is_option" => Ty::Bool,
+                "is_copy" | "is_struct" | "is_enum" | "is_option" | "is_vector" | "is_array" => Ty::Bool,
                 _ => {
                     self.diagnostics.push(
                         Diagnostic::error(format!("comptime field descriptor has no property `{field}`"))
                             .with_code("E0306")
-                            .with_primary(field_span, "expected `name`, `ty`, `index`, `attrs`, `is_copy`, `is_struct`, `is_enum`, or `is_option`"),
+                            .with_primary(field_span, "expected `name`, `ty`, `element_ty`, `index`, `attrs`, `is_copy`, `is_struct`, `is_enum`, `is_option`, `is_vector`, or `is_array`"),
                     );
                     Ty::Error
                 }
@@ -3927,7 +4304,7 @@ impl<'a> Checker<'a> {
                 BuiltinSym::FnTasks => {
                     if let Some(a0) = args.first() {
                         if let HirExprKind::Block(b) = &a0.value.kind {
-                            return self.check_tasks_scope(b, call_span);
+                            return self.check_tasks_scope(b);
                         }
                     }
                     return Ty::Unit;
@@ -3942,8 +4319,16 @@ impl<'a> Checker<'a> {
                     }
                     if let Some(a0) = args.first() {
                         let prev = self.in_tasks_scope;
+                        if prev {
+                            self.capture_task_inputs(&a0.value);
+                        }
                         self.in_tasks_scope = false;
+                        let outer_body = self.task_body;
+                        if let HirExprKind::Closure { body, .. } = &a0.value.kind {
+                            self.task_body = Some(body.id);
+                        }
                         let _ = self.check_expr(&a0.value, None);
+                        self.task_body = outer_body;
                         self.in_tasks_scope = prev;
                     }
                     return Ty::Unit;
@@ -3964,7 +4349,7 @@ impl<'a> Checker<'a> {
         // Direct user function call (allows capability checking, named args, defaults, refinements, and mut-mode checks!).
         if let HirExprKind::Path {
             res: Resolution::Def(def_id),
-            ..
+            segments,
         } = &callee.kind
         {
             self.check_extern_def(*def_id, call_span);
@@ -3979,17 +4364,22 @@ impl<'a> Checker<'a> {
                             .unwrap_or_else(|| self.tctx.fresh(InferKind::General))
                     })
                     .collect();
-                let fn_name = self
-                    .hir
-                    .def(*def_id)
-                    .map(|d| d.name.clone())
-                    .unwrap_or_else(|| "fn".to_owned());
+                let fn_name = match segments.as_slice() {
+                    [name] => std::borrow::Cow::Borrowed(name.as_str()),
+                    _ => std::borrow::Cow::Owned(segments.join(".")),
+                };
                 self.check_call_against_sig(&fn_name, &sig, &g_vars, args, false, call_span);
+                // Record after argument checking so nested calls retain
+                // the exact diagnostic order of a clean check.
+                if let Some(index) = &mut self.calls {
+                    let canonical = self.hir.def(*def_id).expect("resolved function");
+                    index.sites.entry(*def_id).or_default().push(call_span, &fn_name, &canonical.name);
+                }
                 self.verify_trait_bounds(&fn_name, &sig.generic_bounds, &g_vars, call_span);
                 let ret = subst_ty(&sig.ret, &g_vars);
                 self.reject_t10_in_restricted_fn(&ret, call_span);
                 if !g_vars.is_empty() {
-                    self.call_type_args.insert(call_id, g_vars);
+                    self.generic_path(call_id, *def_id, call_span, g_vars, segments);
                 }
                 return ret;
             }
@@ -4004,6 +4394,15 @@ impl<'a> Checker<'a> {
                 needs,
             } => {
                 self.require_capabilities(&needs, call_span);
+                if params.len() != args.len() {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "function value expects {} arguments, received {}", params.len(), args.len()
+                        ))
+                        .with_code("E0309")
+                        .with_primary(call_span, "incorrect number of arguments"),
+                    );
+                }
                 for (i, arg) in args.iter().enumerate() {
                     if arg.label.is_some() {
                         self.diagnostics.push(
@@ -4012,36 +4411,10 @@ impl<'a> Checker<'a> {
                                 .with_primary(arg.span, "unexpected argument label"),
                         );
                     }
-                    let exp_p = params.get(i).map(|(_, t)| t);
-                    if params
-                        .get(i)
-                        .is_some_and(|(pmode, _)| *pmode != ParamMode::Take && arg.mode != ArgMode::Take)
-                    {
-                        self.borrowed_place_exprs.insert(arg.value.id);
-                    }
-                    if params
-                        .get(i)
-                        .is_some_and(|(pmode, _)| *pmode == ParamMode::Mut || arg.mode == ArgMode::Mut)
-                    {
-                        self.mut_access_exprs.insert(arg.value.id);
-                    }
-                    let got = self.check_expr(&arg.value, exp_p);
                     if let Some((pmode, pty)) = params.get(i) {
-                        if *pmode == ParamMode::Mut && arg.mode != ArgMode::Mut {
-                            self.diagnostics.push(
-                                Diagnostic::error("mutable parameter requires `mut` at call site")
-                                    .with_code("E0406")
-                                    .with_primary(arg.span, "prefix argument with `mut`"),
-                            );
-                        }
-                        if !self.can_coerce_t10(&got, pty)
-                            && !self.tctx.unify_coerce(&got, pty)
-                        {
-                            self.type_mismatch(arg.span, pty, &got);
-                        }
-                    }
-                    if arg.mode == ArgMode::Take {
-                        self.mark_moved_if_non_copy(&arg.value, &got);
+                        self.check_call_argument(arg, args, *pmode, pty, None);
+                    } else {
+                        self.check_expr(&arg.value, None);
                     }
                 }
                 *ret
@@ -4081,6 +4454,98 @@ impl<'a> Checker<'a> {
                 );
                 Ty::Error
             }
+        }
+    }
+
+    fn check_call_argument(
+        &mut self,
+        arg: &HirCallArg,
+        args: &[HirCallArg],
+        pmode: ParamMode,
+        pty: &Ty,
+        parameter: Option<(&str, &str)>,
+    ) {
+        if pmode != ParamMode::Take && arg.mode != ArgMode::Take {
+            self.borrowed_place_exprs.insert(arg.value.id);
+        }
+        if pmode == ParamMode::Mut || arg.mode == ArgMode::Mut {
+            self.mut_access_exprs.insert(arg.value.id);
+        }
+        let got = self.check_expr(&arg.value, Some(pty));
+
+        if matches!(self.tctx.resolve(pty), Ty::Slice(_)) {
+            let computed = matches!(arg.value.kind, HirExprKind::If { .. } | HirExprKind::Block(_));
+            if pmode == ParamMode::Mut && computed {
+                self.diagnostics.push(Diagnostic::error("a conditional slice is a shared view")
+                    .with_code("E0405").with_primary(arg.span, "cannot borrow this result mutably"));
+            } else if pmode == ParamMode::Read && (computed || self.is_shared_view(&arg.value)) {
+                for other in args.iter().filter(|a| a.mode == ArgMode::Mut) {
+                    if let Some(place) = self.extract_place_path(&other.value) {
+                        if self.view_overlaps(&arg.value, &place) {
+                            self.diagnostics.push(Diagnostic::error("shared slice overlaps a mutable argument")
+                                .with_code("E0404").with_primary(arg.span, "slice may reference this storage")
+                                .with_secondary(other.span, "exclusive access here"));
+                        }
+                    }
+                }
+            }
+        }
+        if pmode == ParamMode::Mut {
+            if arg.mode != ArgMode::Mut {
+                let message = match parameter {
+                    Some((fn_name, pname)) => format!(
+                        "parameter `{pname}` of `{fn_name}` is `mut`; write `mut` at the call site"
+                    ),
+                    None => "mutable parameter requires `mut` at call site".to_owned(),
+                };
+                self.diagnostics.push(
+                    Diagnostic::error(message)
+                        .with_code("E0406")
+                        .with_primary(arg.span, "missing `mut` at call site"),
+                );
+            }
+            // Only an explicit call loan can create a mutable range.
+            // Binding a range to a local still creates a shared slice.
+            let borrowed = match &arg.value.kind {
+                HirExprKind::Index { base, index } if matches!(index.kind, HirExprKind::Range { .. })
+                    && matches!(self.tctx.resolve(pty), Ty::Slice(_)) => base.as_ref(),
+                HirExprKind::MethodCall { base, method, .. } if method == "project"
+                    && matches!(self.tctx.resolve(pty), Ty::ColumnsView { .. }) => base.as_ref(),
+                _ => &arg.value,
+            };
+            if let Some(root) = self.place_root_local(borrowed) {
+                let root_ty = self
+                    .local_types
+                    .get(&root)
+                    .map(|t| self.tctx.resolve(t));
+                if let Some(linfo) = self.hir.local(root) {
+                    let is_read_view = matches!(root_ty, Some(Ty::View(_)));
+                    let is_mut_view = matches!(root_ty, Some(Ty::MutView(_)));
+                    if is_read_view || self.is_shared_view(borrowed) || (!linfo.is_mut && !is_mut_view) {
+                        let msg = if is_read_view {
+                            format!("cannot pass read-only view `{}` as `mut`", linfo.name)
+                        } else {
+                            format!("cannot pass immutable binding `{}` as `mut`", linfo.name)
+                        };
+                        self.diagnostics.push(
+                            Diagnostic::error(msg)
+                                .with_code("E0405")
+                                .with_primary(arg.span, "binding is not mutable"),
+                        );
+                    }
+                }
+                let proj = self.expr_projected_fields(&arg.value);
+                self.invalidate_place_views(root, borrowed, proj.as_deref(), arg.span);
+            } else if borrowed.id != arg.value.id {
+                self.diagnostics.push(Diagnostic::error("mutable range requires writable backing storage")
+                    .with_code("E0405").with_primary(arg.span, "expected a mutable array or slice"));
+            }
+        }
+        if arg.mode == ArgMode::Take || pmode == ParamMode::Take {
+            self.mark_moved_if_non_copy(&arg.value, &got);
+        }
+        if !self.can_coerce_t10(&got, pty) && !self.tctx.unify_coerce(&got, pty) {
+            self.type_mismatch(arg.span, pty, &got);
         }
     }
 
@@ -4128,97 +4593,14 @@ impl<'a> Checker<'a> {
             satisfied[idx] = true;
             let (ref pname, pmode, ref raw_pty, _, ref pref) = params[idx];
             let pty = subst_ty(raw_pty, g_vars);
-            if pmode != ParamMode::Take && arg.mode != ArgMode::Take {
-                self.borrowed_place_exprs.insert(arg.value.id);
-            }
-            if pmode == ParamMode::Mut || arg.mode == ArgMode::Mut {
-                self.mut_access_exprs.insert(arg.value.id);
-            }
-            let got = self.check_expr(&arg.value, Some(&pty));
-
-            if matches!(self.tctx.resolve(&pty), Ty::Slice(_)) {
-                let computed = matches!(arg.value.kind, HirExprKind::If { .. } | HirExprKind::Block(_));
-                if pmode == ParamMode::Mut && computed {
-                    self.diagnostics.push(Diagnostic::error("a conditional slice is a shared view")
-                        .with_code("E0405").with_primary(arg.span, "cannot borrow this result mutably"));
-                } else if pmode == ParamMode::Read && (computed || self.is_shared_view(&arg.value)) {
-                    for other in args.iter().filter(|a| a.mode == ArgMode::Mut) {
-                        if let Some(place) = self.extract_place_path(&other.value) {
-                            if self.view_overlaps(&arg.value, &place) {
-                                self.diagnostics.push(Diagnostic::error("shared slice overlaps a mutable argument")
-                                    .with_code("E0404").with_primary(arg.span, "slice may reference this storage")
-                                    .with_secondary(other.span, "exclusive access here"));
-                            }
-                        }
-                    }
-                }
-            }
-            if pmode == ParamMode::Mut {
-                if arg.mode != ArgMode::Mut {
-                    self.diagnostics.push(
-                        Diagnostic::error(format!(
-                            "parameter `{pname}` of `{fn_name}` is `mut`; write `mut` at the call site"
-                        ))
-                        .with_code("E0406")
-                        .with_primary(arg.span, "missing `mut` at call site"),
-                    );
-                }
-                // Only an explicit call loan can create a mutable range.
-                // Binding a range to a local still creates a shared slice.
-                let borrowed = match &arg.value.kind {
-                    HirExprKind::Index { base, index } if matches!(index.kind, HirExprKind::Range { .. })
-                        && matches!(self.tctx.resolve(&pty), Ty::Slice(_)) => base.as_ref(),
-                    HirExprKind::MethodCall { base, method, .. } if method == "project"
-                        && matches!(self.tctx.resolve(&pty), Ty::ColumnsView { .. }) => base.as_ref(),
-                    _ => &arg.value,
-                };
-                if let Some(root) = self.place_root_local(borrowed) {
-                    let root_ty = self
-                        .local_types
-                        .get(&root)
-                        .map(|t| self.tctx.resolve(t));
-                    if let Some(linfo) = self.hir.local(root) {
-                        let is_read_view = matches!(root_ty, Some(Ty::View(_)));
-                        let is_mut_view = matches!(root_ty, Some(Ty::MutView(_)));
-                        if is_read_view || self.is_shared_view(borrowed) || (!linfo.is_mut && !is_mut_view) {
-                            let msg = if is_read_view {
-                                format!("cannot pass read-only view `{}` as `mut`", linfo.name)
-                            } else {
-                                format!("cannot pass immutable binding `{}` as `mut`", linfo.name)
-                            };
-                            self.diagnostics.push(
-                                Diagnostic::error(msg)
-                                    .with_code("E0405")
-                                    .with_primary(arg.span, "binding is not mutable"),
-                            );
-                        }
-                    }
-                    let proj = self.expr_projected_fields(&arg.value);
-                    self.invalidate_borrowed_views_for(root, proj.as_deref(), arg.span);
-                } else if borrowed.id != arg.value.id {
-                    self.diagnostics.push(Diagnostic::error("mutable range requires writable backing storage")
-                        .with_code("E0405").with_primary(arg.span, "expected a mutable array or slice"));
-                }
-            }
-            if arg.mode == ArgMode::Take || pmode == ParamMode::Take {
-                self.mark_moved_if_non_copy(&arg.value, &got);
-            }
-            if !self.can_coerce_t10(&got, &pty) && !self.tctx.unify_coerce(&got, &pty) {
-                self.type_mismatch(arg.span, &pty, &got);
-            }
+            self.check_call_argument(arg, args, pmode, &pty, Some((fn_name, pname)));
             if let Some(pred) = pref {
                 self.check_literal_refinement(pred, &arg.value, pname);
             }
         }
         for (i, (pname, _, _, has_default, _)) in params.iter().enumerate() {
             if !satisfied[i] && !*has_default {
-                self.diagnostics.push(
-                    Diagnostic::error(format!(
-                        "missing required argument `{pname}` in call to `{fn_name}`"
-                    ))
-                    .with_code("E0309")
-                    .with_primary(call_span, format!("missing `{pname}`")),
-                );
+                self.diagnostics.push(missing_argument(fn_name, pname, call_span));
             }
         }
     }
@@ -4316,6 +4698,7 @@ impl<'a> Checker<'a> {
                                 return exp.clone();
                             }
                         }
+                        self.check_task_move(&a.value, &got);
                         got
                     })
                     .unwrap_or_else(|| self.tctx.fresh(InferKind::General));
@@ -4337,6 +4720,7 @@ impl<'a> Checker<'a> {
                                 return exp.clone();
                             }
                         }
+                        self.check_task_move(&a.value, &got);
                         got
                     })
                     .unwrap_or_else(|| self.tctx.fresh(InferKind::General));
@@ -4364,6 +4748,7 @@ impl<'a> Checker<'a> {
                                 return exp.clone();
                             }
                         }
+                        self.check_task_move(&a.value, &got);
                         got
                     })
                     .unwrap_or_else(|| self.tctx.fresh(InferKind::General));
@@ -4404,11 +4789,12 @@ impl<'a> Checker<'a> {
                 }
                 Some(first_ty)
             }
-            BuiltinSym::FnPow | BuiltinSym::FnExp | BuiltinSym::FnExp2 | BuiltinSym::FnLog | BuiltinSym::FnLog2 | BuiltinSym::FnTan
+            BuiltinSym::FnDivRn | BuiltinSym::FnPow | BuiltinSym::FnExp | BuiltinSym::FnExp2 | BuiltinSym::FnLog | BuiltinSym::FnLog2 | BuiltinSym::FnTan
             | BuiltinSym::FnSqrt | BuiltinSym::FnFloor | BuiltinSym::FnCeil | BuiltinSym::FnRound
             | BuiltinSym::FnSin | BuiltinSym::FnCos | BuiltinSym::FnAsin | BuiltinSym::FnAcos | BuiltinSym::FnSign | BuiltinSym::FnFract
             | BuiltinSym::FnAtan2 | BuiltinSym::FnSmoothstep | BuiltinSym::FnStep => {
                 let (name, arity) = match sym {
+                    BuiltinSym::FnDivRn => ("div_rn", 2),
                     BuiltinSym::FnPow => ("pow", 2),
                     BuiltinSym::FnExp => ("exp", 1),
                     BuiltinSym::FnExp2 => ("exp2", 1),
@@ -4712,6 +5098,24 @@ impl<'a> Checker<'a> {
             }
             return Ty::ComptimeProj;
         }
+        if resolved == Ty::ComptimeVariant && type_args.is_empty() {
+            if let HirExprKind::Path { res: Resolution::Local(lid), .. } = &base.kind {
+                if let Some(target) = self.reflected_types.get(lid).cloned() {
+                    if method == "matches" && args.len() == 1 && args[0].mode == ArgMode::Normal {
+                        let val = &args[0].value;
+                        self.borrowed_place_exprs.insert(val.id);
+                        let ty = self.check_expr(val, Some(&target));
+                        if !self.tctx.unify(&ty, &target) {
+                            self.type_mismatch(val.span, &target, &ty);
+                        }
+                        return Ty::Bool;
+                    }
+                    if method == "make_unit" && args.is_empty() {
+                        return Ty::Option(Box::new(target));
+                    }
+                }
+            }
+        }
         if let Ty::ComptimeField | Ty::ComptimeVariant = resolved {
             if method == "has_attr" && args.len() == 1 {
                 let at = self.check_expr(&args[0].value, Some(&Ty::Str));
@@ -4744,9 +5148,13 @@ impl<'a> Checker<'a> {
         }
 
         if let Ty::Array(elem, _) | Ty::Slice(elem) = &resolved {
-            let writes = matches!(method, "fill" | "copy_from" | "swap" | "split_at_mut");
-            if writes || matches!(method, "get" | "split_at") {
-                let arity = if method == "swap" { 2 } else { 1 };
+            let writes = matches!(method, "fill" | "copy_from" | "swap" | "split_at_mut" | "as_mut_slice");
+            if writes || matches!(method, "get" | "split_at" | "as_slice") {
+                let arity = match method {
+                    "as_slice" | "as_mut_slice" => 0,
+                    "swap" => 2,
+                    _ => 1,
+                };
                 if args.len() != arity {
                     self.diagnostics.push(Diagnostic::error(format!("{method} expects {arity} argument(s)"))
                         .with_code("E0304").with_primary(call_span, "wrong number of arguments"));
@@ -4756,12 +5164,13 @@ impl<'a> Checker<'a> {
                     if let Some(owner) = self.place_root_local(base).filter(|id|
                         !self.is_shared_view(base) && self.hir.local(*id).is_some_and(|l| l.is_mut)
                     ) {
+                        self.mut_access_exprs.insert(base.id);
                         if method == "copy_from" && self.view_owners(&args[0].value).contains(&owner) {
                             self.diagnostics.push(Diagnostic::error("copy source overlaps destination")
                                 .with_code("E0404").with_primary(call_span, "overlapping slice copy")
                                 .with_help("use split_at_mut for disjoint views"));
                         }
-                        self.invalidate_borrowed_views(owner, call_span);
+                        self.invalidate_place_views(owner, base, None, call_span);
                     } else {
                         self.diagnostics.push(Diagnostic::error(format!("{method} requires mutable storage"))
                             .with_code("E0405").with_primary(base.span, "cannot borrow this buffer mutably")
@@ -4788,6 +5197,7 @@ impl<'a> Checker<'a> {
                 }
                 return match method {
                     "get" => Ty::Option(elem.clone()),
+                    "as_slice" | "as_mut_slice" => Ty::Slice(elem.clone()),
                     "split_at" | "split_at_mut" => Ty::Option(Box::new(Ty::Tuple(vec![Ty::Slice(elem.clone()); 2]))),
                     _ => Ty::Unit,
                 };
@@ -4853,7 +5263,7 @@ impl<'a> Checker<'a> {
                 (Ty::BoxDyn(raw_tid), "new") if args.len() == 1 => {
                     let val_ty = self.check_expr(&args[0].value, None);
                     let resolved_v = self.tctx.zonk(&val_ty, true);
-                    let target_tid = if raw_tid == DefId(u32::MAX) {
+                    let target_tid = if raw_tid == BOX_CONSTRUCTOR {
                         match expected.map(|e| self.tctx.resolve(e)) {
                             Some(Ty::BoxDyn(tid)) => tid,
                             _ => {
@@ -4972,7 +5382,7 @@ impl<'a> Checker<'a> {
                             self.verify_trait_bounds(m, &sig.generic_bounds, &g_vars, call_span);
                             self.call_trait_ids.insert(call_id, trait_id);
                             if !g_vars.is_empty() {
-                                self.call_type_args.insert(call_id, g_vars.clone());
+                                self.generic_call(call_id, mid, call_span, g_vars.clone());
                             }
                             let ret = subst_ty(&sig.ret, &g_vars);
                             self.reject_t10_in_restricted_fn(&ret, call_span);
@@ -5035,7 +5445,7 @@ impl<'a> Checker<'a> {
                             self.check_call_against_sig(m, &sig, &g_vars, args, false, call_span);
                             self.verify_trait_bounds(m, &sig.generic_bounds, &g_vars, call_span);
                             if !g_vars.is_empty() {
-                                self.call_type_args.insert(call_id, g_vars.clone());
+                                self.generic_call(call_id, mid, call_span, g_vars.clone());
                             }
                             let ret = subst_ty(&sig.ret, &g_vars);
                             self.reject_t10_in_restricted_fn(&ret, call_span);
@@ -5077,6 +5487,9 @@ impl<'a> Checker<'a> {
                     if sig.params.first().is_some_and(|p| p.1 == ParamMode::Mut) {
                         self.mut_access_exprs.insert(base.id);
                         self.check_receiver_mut_exclusivity(base, args, call_span);
+                        if let Some(root) = self.place_root_local(base) {
+                            self.invalidate_place_views(root, base, None, call_span);
+                        }
                     } else if sig.params.first().is_some_and(|p| p.1 == ParamMode::Take) {
                         if self.non_copy_index_ids.contains(&base.id) && !resolved.is_copy(self.hir) {
                             self.diagnostics.push(
@@ -5101,7 +5514,7 @@ impl<'a> Checker<'a> {
                     self.verify_trait_bounds(method, &sig.generic_bounds, &g_vars, call_span);
                     self.call_trait_ids.insert(call_id, trait_id);
                     if !g_vars.is_empty() {
-                        self.call_type_args.insert(call_id, g_vars.clone());
+                        self.generic_call(call_id, mid, call_span, g_vars.clone());
                     }
                     let ret = subst_ty(&sig.ret, &g_vars);
                     self.reject_t10_in_restricted_fn(&ret, call_span);
@@ -5160,7 +5573,7 @@ impl<'a> Checker<'a> {
                         self.mut_access_exprs.insert(base.id);
                         self.check_receiver_mut_exclusivity(base, args, call_span);
                         if let Some(root) = self.place_root_local(base) {
-                            self.invalidate_borrowed_views(root, call_span);
+                            self.invalidate_place_views(root, base, None, call_span);
                         }
                     } else if sig.params.first().is_some_and(|p| p.1 == ParamMode::Take) {
                         if recv_view_mut.is_some() {
@@ -5197,7 +5610,7 @@ impl<'a> Checker<'a> {
                     self.check_call_against_sig(method, &sig, &g_vars, args, true, call_span);
                     self.verify_trait_bounds(method, &sig.generic_bounds, &g_vars, call_span);
                     if !g_vars.is_empty() {
-                        self.call_type_args.insert(call_id, g_vars.clone());
+                        self.generic_call(call_id, mid, call_span, g_vars.clone());
                     }
                     let ret = subst_ty(&sig.ret, &g_vars);
                     self.reject_t10_in_restricted_fn(&ret, call_span);
@@ -5210,7 +5623,7 @@ impl<'a> Checker<'a> {
         if is_builtin_mutating_method(method) {
             self.check_receiver_mut_exclusivity(base, args, call_span);
             if let Some(root) = self.place_root_local(base) {
-                self.invalidate_borrowed_views(root, call_span);
+                self.invalidate_place_views(root, base, None, call_span);
             }
         }
 
@@ -5337,6 +5750,9 @@ impl<'a> Checker<'a> {
                 if kind == crate::ty::ClosureKind::FnMut {
                     self.mut_access_exprs.insert(base.id);
                     self.check_receiver_mut_exclusivity(base, args, call_span);
+                    if let Some(root) = self.place_root_local(base) {
+                        self.invalidate_place_views(root, base, None, call_span);
+                    }
                 }
                 if args.len() != params.len() {
                     self.diagnostics.push(
@@ -5554,9 +5970,6 @@ impl<'a> Checker<'a> {
             (Ty::Array(_, _) | Ty::Slice(_) | Ty::VecList(_) | Ty::String | Ty::Str, "is_empty") => {
                 Some(Ty::Bool)
             }
-            (Ty::Array(elem, _) | Ty::Slice(elem) | Ty::VecList(elem), "as_slice" | "as_mut_slice") => {
-                Some(Ty::Slice(elem.clone()))
-            }
             (Ty::Array(elem, _) | Ty::Slice(elem) | Ty::VecList(elem), "sort_by") => {
                 if let Some(cb) = args.first() {
                     let exp_cb = Ty::Fn {
@@ -5701,8 +6114,9 @@ impl<'a> Checker<'a> {
             .unwrap_or_else(|| self.tctx.fresh(InferKind::General));
         let before_moved = self.moved_locals.clone();
         let mut merged_moved: Option<HashMap<LocalId, Span>> = None;
+        self.view_branches.begin();
         for arm in arms {
-            let saved_scope = self.in_scope_names.len();
+            let saved_scope = self.in_scope_locals.len();
             self.moved_locals = before_moved.clone();
             self.bind_pattern(&arm.pattern, &sc_resolved);
             let depth = self.split_owners.len();
@@ -5714,7 +6128,7 @@ impl<'a> Checker<'a> {
                     // A split of a borrowed view also borrows its backing collection.
                     // Growing that collection can relocate both halves.
                     if let Some(view) = self.borrowed_views.get(&owner) {
-                        for &backing in &view.owners {
+                        for backing in PlacePath::roots(&view.sources) {
                             if backing != owner {
                                 self.split_owners.push((backing, scrutinee.span));
                             }
@@ -5726,12 +6140,12 @@ impl<'a> Checker<'a> {
                     // A nested view must be invalidated only by writes to its own half.
                     if !mutable {
                         self.shared_slices.insert(local);
-                        self.borrowed_views.insert(local, BorrowedViewInfo { owners: vec![owner], col_fields: None, invalidated_at: None });
+                        self.borrowed_views.insert(local, BorrowedViewInfo { fields: Box::default(), sources: vec![PlacePath::local(owner)], string_init: None, col_fields: None, invalidated_at: None });
                     }
                 }
-            } else if contains_view(self.hir, &self.tctx.zonk(&sc_resolved, false)) {
-                let owners = self.view_owners(scrutinee);
-                if !owners.is_empty() {
+            } else if views::contains_return_view_in(self.hir, &self.tctx.zonk(&sc_resolved, false)) {
+                let owners = self.view_sources(scrutinee);
+                if !owners.is_empty() || self.is_static_view_expr(scrutinee) {
                     self.record_borrowed_view_pattern(&arm.pattern, &owners, None);
                 }
             }
@@ -5742,8 +6156,9 @@ impl<'a> Checker<'a> {
                 }
             }
             let bty = self.check_expr(&arm.body, Some(&out_ty));
-            self.in_scope_names.truncate(saved_scope);
+            self.in_scope_locals.truncate(saved_scope);
             self.split_owners.truncate(depth);
+            self.view_branches.finish_arm(&mut self.borrowed_views, self.conditional_writes || bty != Ty::Never);
             if bty != Ty::Never {
                 let arm_moved = self.moved_locals.clone();
                 match &mut merged_moved {
@@ -5762,6 +6177,7 @@ impl<'a> Checker<'a> {
                 out_ty = bty;
             }
         }
+        self.view_branches.end(&mut self.borrowed_views);
         self.moved_locals = merged_moved.unwrap_or(before_moved);
         let ty = self.tctx.zonk(&sc_resolved, true);
         if let Some(diagnostic) = check_match_exhaustiveness(
@@ -5803,7 +6219,7 @@ impl<'a> Checker<'a> {
                 pushed_mut_iter = true;
             }
         }
-        let saved_scope = self.in_scope_names.len();
+        let saved_scope = self.in_scope_locals.len();
         match (&iter_res, binders.len()) {
             (Ty::Table(elem), 2) => {
                 self.bind_pattern(&binders[0].1, &Ty::Id(elem.clone()));
@@ -5910,7 +6326,7 @@ impl<'a> Checker<'a> {
         self.loops.push(None);
         let _ = self.check_block(body, Some(&Ty::Unit));
         self.loops.pop();
-        self.in_scope_names.truncate(saved_scope);
+        self.in_scope_locals.truncate(saved_scope);
         if pushed_mut_iter {
             let _ = self.active_mut_iters.pop();
         }
@@ -5933,7 +6349,7 @@ impl<'a> Checker<'a> {
             Ty::Closure { params, ret, .. } => Some((params, *ret, Vec::new())),
             _ => None,
         });
-        let saved_scope = self.in_scope_names.len();
+        let saved_scope = self.in_scope_locals.len();
         let mut param_tys = Vec::new();
         for (i, (mode, pat, ann)) in params.iter().enumerate() {
             let pty = if let Some(t) = ann {
@@ -5956,10 +6372,13 @@ impl<'a> Checker<'a> {
             .unwrap_or_else(|| self.tctx.fresh(InferKind::General));
         let outer_ret = self.cur_ret_ty.replace(ret_hint.clone());
         let outer_loops = std::mem::take(&mut self.loops);
+        let outer_task = self.task_body;
+        self.task_body = outer_task.filter(|&id| id == body.id);
         let body_ty = self.check_expr(body, exp_ret.as_ref());
+        self.task_body = outer_task;
         self.loops = outer_loops;
         self.cur_ret_ty = outer_ret;
-        self.in_scope_names.truncate(saved_scope);
+        self.in_scope_locals.truncate(saved_scope);
         let ret_ty = if let Some(ref er) = exp_ret {
             let _ = self.tctx.unify_coerce(&body_ty, er);
             er.clone()
@@ -6174,15 +6593,15 @@ impl<'a> Checker<'a> {
     fn push_scope_local(&mut self, local: LocalId) {
         if let Some(name) = self.hir.local(local).map(|l| l.name.as_str()) {
             if name != "_" {
-                self.in_scope_names.push(name.to_owned());
+                self.in_scope_locals.push(local);
             }
         }
     }
 
     fn warn_v04_interpolation_braces(&mut self, literal: &str, span: Span) {
         for ident in find_interpolation_idents(literal) {
-            let in_scope = self.in_scope_names.iter().any(|n| n == ident)
-                || self.hir.consts.values().any(|c| c.name == ident);
+            let in_scope = self.in_scope_locals.iter().any(|&id| self.hir.local(id).is_some_and(|l| l.name == ident))
+                || self.hir.constant_in_scope(span, ident);
             if in_scope {
                 self.diagnostics.push(
                     Diagnostic::warning(format!(
@@ -6244,6 +6663,39 @@ impl<'a> Checker<'a> {
             if !is_cap_runtime_active(cap) {
                 self.emit_unavailable_cap_provider(cap, span, None);
             }
+        }
+    }
+
+    fn check_fixed_clock(&mut self, args: &[HirCallArg], span: Span) {
+        let [dt] = args else {
+            self.diagnostics.push(
+                Diagnostic::error(format!("`Clock.Fixed` expects one delta, found {}", args.len()))
+                    .with_code("E0309")
+                    .with_primary(span, "expected one argument: `dt: f32`"),
+            );
+            for arg in args {
+                self.check_expr(&arg.value, None);
+            }
+            return;
+        };
+        if dt.mode != ArgMode::Normal || dt.label.as_deref().is_some_and(|label| label != "dt") {
+            self.diagnostics.push(
+                Diagnostic::error("invalid argument to `Clock.Fixed`")
+                    .with_code("E0309")
+                    .with_primary(dt.span, "pass the delta positionally or as `dt: value`"),
+            );
+        }
+        let expected = Ty::Float(FloatTy::F32);
+        // Legacy replay fixtures spell a frozen clock as Clock.Fixed(0).
+        if matches!(dt.value.kind, HirExprKind::Literal(Literal::Int { suffix: None, .. }))
+            && eval_const_i64(&dt.value) == Some(0)
+        {
+            self.expr_types.insert(dt.value.id, expected);
+            return;
+        }
+        let got = self.check_expr(&dt.value, Some(&expected));
+        if !self.tctx.unify(&got, &expected) {
+            self.type_mismatch(dt.value.span, &expected, &got);
         }
     }
 
@@ -6323,6 +6775,10 @@ impl<'a> Checker<'a> {
             return Ty::Unit;
         }
 
+        if (cap_name, method) == ("Clock", "Fixed") {
+            self.check_fixed_clock(args, call_span);
+            return Ty::Capability(cap_name.to_owned());
+        }
         if spec.provider_ctors.contains(&method) {
             for a in args {
                 let _ = self.check_expr(&a.value, None);
@@ -6348,7 +6804,8 @@ impl<'a> Checker<'a> {
         self.require_capabilities(&[cap_name.to_owned()], call_span);
         self.record_unavailable_cap_call(cap_name, call_span);
         let expected_arity = match (cap_name, method) {
-            ("Clock", "delta_secs") => Some(0),
+            ("Clock", "delta_secs" | "now_ns" | "unix_ms" | "poll_ready_timers") => Some(0),
+            ("Clock", "sleep_until_ns") => Some(1),
             ("Input", "pressed" | "held" | "released") => Some(1),
             _ => None,
         };
@@ -6365,10 +6822,19 @@ impl<'a> Checker<'a> {
             }
         }
         for a in args {
-            let _ = self.check_expr(&a.value, None);
+            if (cap_name, method) == ("Clock", "sleep_until_ns") {
+                let expected = Ty::Int(IntTy::U64);
+                let got = self.check_expr(&a.value, Some(&expected));
+                if !self.tctx.unify_coerce(&got, &expected) {
+                    self.type_mismatch(a.span, &expected, &got);
+                }
+            } else {
+                let _ = self.check_expr(&a.value, None);
+            }
         }
         match (cap_name, method) {
             ("Clock", "delta_secs") => Ty::Float(FloatTy::F32),
+            ("Clock", "now_ns" | "unix_ms" | "sleep_until_ns" | "poll_ready_timers") => Ty::Int(IntTy::U64),
             ("Input", "pressed" | "held" | "released") => Ty::Bool,
             ("Gpu", "draw_instanced" | "dispatch") => Ty::Unit,
             _ => Ty::Error,
@@ -6419,10 +6885,16 @@ impl<'a> Checker<'a> {
                 format!("nearest valid member: `{cap_name}.{best}`")
             };
             if !methods.is_empty() && !providers.is_empty() {
+                // The closest spelling can be a poor match. Make each
+                // alternative usable without guessing its qualifier.
+                let qualify = |names: &[&str]| names.iter()
+                    .map(|name| format!("{cap_name}.{name}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 format!(
                     "{prefix} (operations: {}; providers: {})",
-                    methods.join(", "),
-                    providers.join(", ")
+                    qualify(methods),
+                    qualify(providers)
                 )
             } else {
                 prefix
@@ -6438,7 +6910,7 @@ impl<'a> Checker<'a> {
         );
     }
 
-    fn require_callee_caps(&mut self, def_id: DefId, declared: &[String], span: Span) {
+    fn callee_caps(&self, def_id: DefId, declared: &[String]) -> Vec<String> {
         let mut caps: Vec<String> = declared.to_vec();
         if self.hir.fns.get(&def_id).is_some_and(|f| !f.vis.is_pub()) {
             if let Some(inf) = self.inferred_caps.get(&def_id) {
@@ -6449,7 +6921,11 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        self.require_capabilities(&caps, span);
+        caps
+    }
+
+    fn require_callee_caps(&mut self, def_id: DefId, declared: &[String], span: Span) {
+        self.require_capabilities(&self.callee_caps(def_id, declared), span);
     }
 
     fn require_capabilities(&mut self, required: &[String], span: Span) {
@@ -6659,7 +7135,9 @@ impl<'a> Checker<'a> {
         };
         for a in args {
             if let Some(arg_place) = self.extract_place_path(&a.value) {
-                if base_place.overlaps(&arg_place) || self.views_alias(base_place.root, arg_place.root) {
+                if base_place.overlaps(&arg_place)
+                    || (base_place.root != arg_place.root && self.views_alias(base_place.root, arg_place.root))
+                {
                     let bs = base_place.display(self.hir);
                     let as_s = arg_place.display(self.hir);
                     self.diagnostics.push(
@@ -6860,6 +7338,16 @@ impl<'a> Checker<'a> {
         None
     }
 
+    // Aliases may get their type from the body's final expression. Check them
+    // before leaving the caller's scope so its own trait bounds still apply.
+    fn check_function_value_bounds(&mut self) {
+        for (id, callee, span, name) in std::mem::take(&mut self.bounded_function_values) {
+            let bounds = self.fn_sigs[&callee].generic_bounds.clone();
+            let args = self.call_type_args[&id].clone();
+            self.verify_trait_bounds(&name, &bounds, &args, span);
+        }
+    }
+
     fn verify_trait_bounds(
         &mut self,
         callee_name: &str,
@@ -6925,21 +7413,39 @@ impl<'a> Checker<'a> {
     }
 
     fn invalidate_borrowed_views(&mut self, owner: LocalId, mut_span: Span) {
-        self.invalidate_borrowed_views_for(owner, None, mut_span);
+        self.invalidate_borrowed_views_for(&PlacePath::local(owner), None, mut_span);
+    }
+
+    fn invalidate_place_views(
+        &mut self,
+        root: LocalId,
+        target: &HirExpr,
+        columns: Option<&[String]>,
+        span: Span,
+    ) {
+        let place = self.extract_place_path(target).unwrap_or_else(|| PlacePath::local(root));
+        self.invalidate_borrowed_views_for(&place, columns, span);
     }
 
     fn invalidate_borrowed_views_for(
         &mut self,
-        owner: LocalId,
+        place: &PlacePath,
         mut_fields: Option<&[String]>,
         mut_span: Span,
     ) {
-        for info in self.borrowed_views.values_mut() {
-            if info.owners.contains(&owner)
-                && info.invalidated_at.is_none()
+        self.check_task_write(place, mut_span);
+        for (&holder, info) in &mut self.borrowed_views {
+            if (info.invalidated_at.is_none() || !info.fields.is_empty())
+                && info.sources.iter().any(|source| source.overlaps(place))
                 && col_name_sets_overlap(info.col_fields.as_deref(), mut_fields)
             {
-                info.invalidated_at = Some((owner, mut_span));
+                self.view_branches.changing(holder, info);
+                for field in &mut info.fields {
+                    if field.sources.iter().any(|source| source.overlaps(place)) {
+                        field.invalidated_at.get_or_insert((place.root, mut_span));
+                    }
+                }
+                info.invalidated_at.get_or_insert((place.root, mut_span));
             }
         }
     }
@@ -7024,7 +7530,7 @@ impl<'a> Checker<'a> {
                 }
                 self.mark_moved_if_non_copy(base, resolved);
                 if let Some(owner) = self.place_root_local(base) {
-                    self.invalidate_borrowed_views(owner, call_span);
+                    self.invalidate_place_views(owner, base, None, call_span);
                 }
                 Some(Ty::Columns(elem.clone()))
             }
@@ -7141,7 +7647,7 @@ impl<'a> Checker<'a> {
                 }
                 self.mark_moved_if_non_copy(base, resolved);
                 if let Some(owner) = self.place_root_local(base) {
-                    self.invalidate_borrowed_views(owner, call_span);
+                    self.invalidate_place_views(owner, base, None, call_span);
                 }
                 Some(Ty::Table(elem.clone()))
             }
@@ -7161,7 +7667,7 @@ impl<'a> Checker<'a> {
             .filter(|id| self.hir.local(*id).is_some_and(|l| l.is_mut))
         {
             self.check_receiver_mut_exclusivity(base, args, call_span);
-            self.invalidate_borrowed_views(owner, call_span);
+            self.invalidate_place_views(owner, base, None, call_span);
         } else {
             self.diagnostics.push(
                 Diagnostic::error(format!("{method} requires a mutable columns collection"))
@@ -7246,11 +7752,11 @@ impl<'a> Checker<'a> {
         if a == b {
             return true;
         }
-        let owners = |root: LocalId| self.borrowed_views.get(&root).map(|v| v.owners.as_slice());
-        match (owners(a), owners(b)) {
-            (Some(oa), Some(ob)) => oa.iter().any(|id| ob.contains(id)),
-            (Some(oa), None) => oa.contains(&b),
-            (None, Some(ob)) => ob.contains(&a),
+        // Aliases through other bindings still require a root-level check.
+        match (self.borrowed_views.get(&a), self.borrowed_views.get(&b)) {
+            (Some(x), Some(y)) => x.sources.iter().any(|p| y.sources.iter().any(|q| p.root == q.root)),
+            (Some(x), None) => x.sources.iter().any(|p| p.root == b),
+            (None, Some(y)) => y.sources.iter().any(|p| p.root == a),
             (None, None) => false,
         }
     }
@@ -7258,74 +7764,25 @@ impl<'a> Checker<'a> {
     fn record_borrowed_view_pattern(
         &mut self,
         pat: &HirPattern,
-        owners: &[LocalId],
+        sources: &[PlacePath],
         col_fields: Option<&[String]>,
     ) {
-        match &pat.kind {
-            HirPatternKind::Binding { local, subpattern, .. } => {
-                self.borrowed_views.insert(
-                    *local,
-                    BorrowedViewInfo {
-                        owners: owners.to_vec(),
-                        col_fields: col_fields.map(<[String]>::to_vec),
-                        invalidated_at: None,
-                    },
-                );
-                if let Some(inner) = subpattern {
-                    self.record_borrowed_view_pattern(inner, owners, col_fields);
-                }
+        let mut locals = HashSet::new();
+        collect_pat_locals(pat, &mut locals);
+        for local in locals {
+            // Destructuring can also move an owned value. Its storage belongs
+            // to the new binding, even when a sibling borrows from the input.
+            if !self.local_types.get(&local).is_some_and(|ty| {
+                views::contains_return_view_in(self.hir, &self.tctx.zonk(ty, false))
+            }) {
+                continue;
             }
-            HirPatternKind::Tuple(elems)
-            | HirPatternKind::Slice(elems)
-            | HirPatternKind::Or(elems)
-            | HirPatternKind::TupleStruct { fields: elems, .. } => {
-                for e in elems {
-                    self.record_borrowed_view_pattern(e, owners, col_fields);
-                }
-            }
-            HirPatternKind::Struct { fields, .. } => {
-                for f in fields {
-                    if let Some(lid) = f.shorthand_local {
-                        self.borrowed_views.insert(
-                            lid,
-                            BorrowedViewInfo {
-                                owners: owners.to_vec(),
-                                col_fields: col_fields.map(<[String]>::to_vec),
-                                invalidated_at: None,
-                            },
-                        );
-                    }
-                    if let Some(ref inner) = f.pattern {
-                        self.record_borrowed_view_pattern(inner, owners, col_fields);
-                    }
-                }
-            }
-            HirPatternKind::EnumShorthand { payload, .. } => match payload {
-                HirEnumPatPayload::Unit => {}
-                HirEnumPatPayload::Tuple(elems) => {
-                    for e in elems {
-                        self.record_borrowed_view_pattern(e, owners, col_fields);
-                    }
-                }
-                HirEnumPatPayload::Struct { fields, .. } => {
-                    for f in fields {
-                        if let Some(lid) = f.shorthand_local {
-                            self.borrowed_views.insert(
-                                lid,
-                                BorrowedViewInfo {
-                                    owners: owners.to_vec(),
-                                    col_fields: col_fields.map(<[String]>::to_vec),
-                                    invalidated_at: None,
-                                },
-                            );
-                        }
-                        if let Some(ref inner) = f.pattern {
-                            self.record_borrowed_view_pattern(inner, owners, col_fields);
-                        }
-                    }
-                }
-            },
-            _ => {}
+            self.borrowed_views.insert(local, BorrowedViewInfo {
+                fields: Box::default(), sources: sources.to_vec(),
+                string_init: None,
+                col_fields: col_fields.map(<[String]>::to_vec),
+                invalidated_at: None,
+            });
         }
     }
 
@@ -7345,8 +7802,9 @@ impl<'a> Checker<'a> {
     fn is_static_view_expr(&self, expr: &HirExpr) -> bool {
         match &expr.kind {
             HirExprKind::Literal(Literal::String(_) | Literal::RawString { .. }) => true,
+            HirExprKind::Field { .. } | HirExprKind::Index { .. } => self.projected_sources(expr).is_some_and(|s| s.is_empty()),
             HirExprKind::Path { res: Resolution::Local(lid), .. } => {
-                self.borrowed_views.get(lid).is_some_and(|v| v.owners.is_empty())
+                self.borrowed_views.get(lid).is_some_and(|v| v.sources.is_empty())
             }
             HirExprKind::Call { callee, args, .. } => match &callee.kind {
                 HirExprKind::Path { res: Resolution::Builtin(BuiltinSym::Some | BuiltinSym::Ok | BuiltinSym::Err), .. } => {
@@ -7381,93 +7839,161 @@ impl<'a> Checker<'a> {
     }
 
     fn view_owners(&self, expr: &HirExpr) -> Vec<LocalId> {
-        match &expr.kind {
-            HirExprKind::Path { segments, res: Resolution::Local(lid) } if segments.len() == 1 =>
-                self.borrowed_views.get(lid).map_or_else(|| vec![*lid], |view| view.owners.clone()),
-            HirExprKind::Field { base, .. }
-            | HirExprKind::Index { base, .. }
-            | HirExprKind::Try(base) => self.view_owners(base),
-            HirExprKind::Call { callee, args, .. } => {
-                let mut owners = Vec::new();
-                if let HirExprKind::Path { res: Resolution::Builtin(BuiltinSym::Some | BuiltinSym::Ok | BuiltinSym::Err), .. } = &callee.kind {
-                    if let Some(arg) = args.first() {
-                        owners = self.view_owners(&arg.value);
+        PlacePath::roots(&self.view_sources(expr))
+    }
+
+    fn propagate_loop_view(&mut self, id: LocalId, path: &[PlaceProj], value: &HirExpr) -> bool {
+        let view = &self.borrowed_views[&id];
+        if !view.fields.is_empty() {
+            // A source already present in one field may be new to another.
+            let count = |info: &BorrowedViewInfo| {
+                info.fields.iter().map(|field| field.sources.len()).sum::<usize>()
+            };
+            let before = count(view);
+            self.rebind_view_fields(id, path, value);
+            return count(&self.borrowed_views[&id]) != before;
+        }
+        let next = BorrowedViewInfo {
+            sources: self.binding_sources(id, value),
+            col_fields: view.col_fields.clone(),
+            ..BorrowedViewInfo::default()
+        };
+        let view = self.borrowed_views.get_mut(&id).expect("recorded view");
+        self.view_branches.changing(id, view);
+        let before = view.sources.len();
+        loan_flow::Join::join(view, &next);
+        view.sources.len() != before
+    }
+
+    fn binding_sources(&self, local: LocalId, expr: &HirExpr) -> Vec<PlacePath> {
+        if !self.shared_slices.contains(&local) {
+            return self.view_sources(expr);
+        }
+        let mut sources = Vec::new();
+        views::for_each_view_result(expr, &mut |value| {
+            if matches!(self.expr_types.get(&value.id), Some(Ty::Never)) {
+                return;
+            }
+            // Anonymous storage has no HIR local. Anchor it to the binding
+            // so it cannot be returned as a borrow of a caller's buffer.
+            let array_temp = matches!(value.kind, HirExprKind::Array(_) | HirExprKind::ArrayRepeat { .. });
+            let origins = self.view_sources(value);
+            if array_temp || (origins.is_empty() && !self.is_static_view_expr(value)) {
+                let anchor = PlacePath::local(local);
+                if !sources.contains(&anchor) {
+                    sources.push(anchor);
+                }
+            } else {
+                for origin in origins {
+                    if !sources.contains(&origin) {
+                        sources.push(origin);
                     }
-                } else if let HirExprKind::Path { res: Resolution::Def(did), .. } = &callee.kind {
+                }
+            }
+        });
+        sources
+    }
+
+    fn view_sources(&self, expr: &HirExpr) -> Vec<PlacePath> {
+        let mut sources = Vec::new();
+        self.collect_view_sources(expr, &mut sources);
+        sources
+    }
+
+    fn collect_view_sources(&self, expr: &HirExpr, sources: &mut Vec<PlacePath>) {
+        let mut add = |path: PlacePath| {
+            if !sources.contains(&path) {
+                sources.push(path);
+            }
+        };
+        match &expr.kind {
+            HirExprKind::Path { segments, res: Resolution::Local(lid) } if segments.len() == 1 => {
+                if let Some(view) = self.borrowed_views.get(lid) {
+                    view.sources.iter().cloned().for_each(add);
+                } else {
+                    add(PlacePath::local(*lid));
+                }
+            }
+            HirExprKind::Field { base, .. } | HirExprKind::Index { base, .. } => {
+                if let Some(projected) = self.projected_sources(expr) {
+                    projected.into_iter().for_each(add);
+                    return;
+                }
+                // Only project fields of a direct owner. A field reached through
+                // an alias, a call or an index may use different coordinates.
+                if let Some(path) = self.extract_place_path(expr) {
+                    if !self.borrowed_views.contains_key(&path.root)
+                        && path.projs.iter().all(|p| matches!(p, PlaceProj::Field(_)))
+                    {
+                        add(path);
+                        return;
+                    }
+                }
+                self.collect_view_sources(base, sources);
+            }
+            HirExprKind::Try(base) => self.collect_view_sources(base, sources),
+            HirExprKind::Call { callee, args, .. } => match &callee.kind {
+                HirExprKind::Path { res: Resolution::Builtin(BuiltinSym::Some | BuiltinSym::Ok | BuiltinSym::Err), .. } => {
+                    if let Some(arg) = args.first() {
+                        self.collect_view_sources(&arg.value, sources);
+                    }
+                }
+                HirExprKind::Path { res: Resolution::Def(did), .. } => {
                     if let Some(sig) = self.fn_sigs.get(did) {
                         for (i, arg) in args.iter().enumerate() {
                             if sig.return_loans.borrows_param(i) {
-                                for id in self.view_owners(&arg.value) {
-                                    if !owners.contains(&id) { owners.push(id); }
-                                }
+                                self.collect_view_sources(&arg.value, sources);
                             }
                         }
                     }
                 }
-                owners
-            }
+                _ => {}
+            },
             HirExprKind::MethodCall { base, method, args, .. } => {
-                let mut owners = Vec::new();
-                if let Some(mid) = views::resolve_method_def(self.hir, base, method, expr.id, &self.expr_types, &self.call_trait_ids) {
-                    if let Some(sig) = self.fn_sigs.get(&mid) {
-                        if sig.return_loans.borrows_param(0) {
-                            owners.extend(self.view_owners(base));
+                let sig = views::resolve_method_def(self.hir, base, method, expr.id, &self.expr_types, &self.call_trait_ids)
+                    .and_then(|mid| self.fn_sigs.get(&mid));
+                if let Some(sig) = sig {
+                    for (i, input) in std::iter::once(base.as_ref()).chain(args.iter().map(|a| &a.value)).enumerate() {
+                        if sig.return_loans.borrows_param(i) {
+                            self.collect_view_sources(input, sources);
                         }
-                        for (i, arg) in args.iter().enumerate() {
-                            if sig.return_loans.borrows_param(i + 1) {
-                                for id in self.view_owners(&arg.value) {
-                                    if !owners.contains(&id) { owners.push(id); }
-                                }
-                            }
-                        }
-                        return owners;
                     }
+                } else {
+                    self.collect_view_sources(base, sources);
                 }
-                self.view_owners(base)
             }
             HirExprKind::Match { arms, .. } => {
-                let mut owners = Vec::new();
                 for arm in arms {
-                    for id in self.view_owners(&arm.body) {
-                        if !owners.contains(&id) { owners.push(id); }
-                    }
+                    self.collect_view_sources(&arm.body, sources);
                 }
-                owners
             }
-            HirExprKind::Block(block) => block.tail.as_ref().map_or_else(Vec::new, |e| self.view_owners(e)),
-            HirExprKind::Tuple(elems) | HirExprKind::Array(elems) => {
-                let mut owners = Vec::new();
-                for e in elems {
-                    for id in self.view_owners(e) {
-                        if !owners.contains(&id) { owners.push(id); }
-                    }
+            HirExprKind::Block(block) => {
+                if let Some(tail) = &block.tail {
+                    self.collect_view_sources(tail, sources);
                 }
-                owners
+            }
+            HirExprKind::Tuple(elems) | HirExprKind::Array(elems) => {
+                for e in elems {
+                    self.collect_view_sources(e, sources);
+                }
             }
             HirExprKind::StructLit { fields, rest, .. } => {
-                let mut owners = Vec::new();
                 for (_, e, _) in fields {
-                    for id in self.view_owners(e) {
-                        if !owners.contains(&id) { owners.push(id); }
-                    }
+                    self.collect_view_sources(e, sources);
                 }
                 if let Some(r) = rest {
-                    for id in self.view_owners(r) {
-                        if !owners.contains(&id) { owners.push(id); }
-                    }
+                    self.collect_view_sources(r, sources);
                 }
-                owners
             }
             HirExprKind::If { then_branch, else_branch, .. } => {
-                let mut owners = then_branch.tail.as_ref().map_or_else(Vec::new, |e| self.view_owners(e));
-                if let Some(other) = else_branch {
-                    for id in self.view_owners(other) {
-                        if !owners.contains(&id) { owners.push(id); }
-                    }
+                if let Some(tail) = &then_branch.tail {
+                    self.collect_view_sources(tail, sources);
                 }
-                owners
+                if let Some(other) = else_branch {
+                    self.collect_view_sources(other, sources);
+                }
             }
-            _ => Vec::new(),
+            _ => {}
         }
     }
 
@@ -7492,11 +8018,6 @@ impl<'a> Checker<'a> {
         {
             if let Some(fid) = self.current_fn_id {
                 if let (Some(f), Some(sig)) = (self.hir.fns.get(&fid), self.fn_sigs.get(&fid)) {
-                    let bviews: HashMap<LocalId, Vec<LocalId>> = self
-                        .borrowed_views
-                        .iter()
-                        .map(|(&k, v)| (k, v.owners.clone()))
-                        .collect();
                     let mut view_diags = Vec::new();
                     views::check_return_view_expr(
                         self.hir,
@@ -7510,7 +8031,7 @@ impl<'a> Checker<'a> {
                         &self.local_types,
                         &self.fn_sigs,
                         &self.call_trait_ids,
-                        &bviews,
+                        &self.borrowed_views,
                         &mut view_diags,
                     );
                     for d in view_diags {
@@ -8099,6 +8620,7 @@ impl<'a> Checker<'a> {
                 | "retain_id_mut"
                 | "push"
                 | "push_str"
+                | "push_scalar"
                 | "pop"
         );
         if !is_structural {
@@ -8141,6 +8663,8 @@ impl<'a> Checker<'a> {
                 self.invalidate_borrowed_views(*lid, expr.span);
                 self.moved_locals.insert(*lid, expr.span);
             }
+        } else {
+            self.check_task_move(expr, ty);
         }
     }
 
@@ -8169,12 +8693,30 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn is_shared_binding(&self, id: LocalId) -> bool {
+        self.local_types.get(&id) == Some(&Ty::Str) || self.shared_slices.contains(&id)
+    }
+
     fn is_shared_view(&self, expr: &HirExpr) -> bool {
         match &expr.kind {
             HirExprKind::Index { base, index } => {
                 matches!(index.kind, HirExprKind::Range { .. }) || self.is_shared_view(base)
             }
-            HirExprKind::Field { base, .. } => self.is_shared_view(base),
+            HirExprKind::Field { base, .. } => {
+                // A mutable packet may replace a shared slice header. Only a
+                // separate exclusive loan can authorize writes to its elements.
+                let field_ty = self.expr_types.get(&expr.id).cloned().or_else(|| {
+                    let (root, fields) = view_fields::field_path(expr)?;
+                    fields.iter().try_fold(self.local_types.get(&root)?.clone(), |ty, field| {
+                        match field {
+                            PlaceProj::Field(name) => self.resolve_struct_field_ty(&ty, name),
+                            PlaceProj::Index(_) => match ty { Ty::Array(elem, _) | Ty::Slice(elem) => Some(*elem), _ => None },
+                            _ => None,
+                        }
+                    })
+                });
+                matches!(field_ty, Some(Ty::Slice(_) | Ty::View(_))) || self.is_shared_view(base)
+            }
             HirExprKind::Path { res: Resolution::Local(id), .. } => self.shared_slices.contains(id),
             _ => false,
         }
@@ -8704,7 +9246,7 @@ const BUILTIN_CAP_SPECS: &[BuiltinCapSpec] = &[
     },
     BuiltinCapSpec {
         name: "Clock",
-        methods: &["delta_secs"],
+        methods: &["delta_secs", "now_ns", "unix_ms", "sleep_until_ns", "poll_ready_timers"],
         provider_ctors: &["Fixed"],
         provider_values: &[],
         runtime_active: true,
@@ -9218,6 +9760,11 @@ fn collect_expr_free_locals(
             collect_expr_free_locals(value, bound, out);
             collect_expr_free_locals(count, bound, out);
         }
+        HirExprKind::EnumShorthand { args: Some(args), .. } => {
+            for arg in args {
+                collect_expr_free_locals(&arg.value, bound, out);
+            }
+        }
         HirExprKind::MapLit(entries) => {
             for (k, v) in entries {
                 collect_expr_free_locals(k, bound, out);
@@ -9557,6 +10104,66 @@ mod same_bindings_tests {
     use slime_diagnostics::FileId;
     use slime_hir::{lower_module, ModuleId};
     use slime_syntax::parse;
+
+    #[test]
+    fn rekeyed_trait_objects_follow_the_trait_definition() {
+        let old = DefId(3);
+        let new = DefId(7);
+        let objects = |id| Ty::Tuple(vec![Ty::DynTrait(id), Ty::BoxDyn(id)]);
+        let remap = HashMap::from([(old, new)]);
+        assert_eq!(remap_nominal_ty(&objects(old), &remap), Some(objects(new)));
+        for ty in [Ty::DynTrait(old), Ty::BoxDyn(old)] {
+            assert_eq!(remap_nominal_ty(&ty, &HashMap::new()), None);
+        }
+        let constructor = Ty::TypeRef(Box::new(Ty::BoxDyn(BOX_CONSTRUCTOR)));
+        assert_eq!(remap_nominal_ty(&constructor, &remap), Some(constructor));
+    }
+
+    #[test]
+    fn retained_generic_call_with_foreign_array_length_requires_a_fresh_check() {
+        let src = "fn inspect<T>(x: T) {}\nfn caller(x: [i32; 4]) { inspect(x) }";
+        let hir = lower_module(ModuleId(0), &parse(FileId(0), src).module);
+        let mut old = check_module(&hir);
+        assert!(!old.diagnostics.has_errors());
+        let mut prior = TypeCtx::new();
+        let Ty::Infer(length) = prior.fresh(InferKind::Const) else { unreachable!() };
+        let args = old.call_type_args.values_mut().next().expect("generic call");
+        let Ty::Array(_, len) = &mut args[0] else { panic!("expected an array") };
+        *len = Some(ConstLen::Infer(length));
+
+        let remap = hir.defs.iter().map(|d| (d.id, d.id)).collect();
+        let caller = &hir.fns[&hir.symbols["caller"]];
+        let reuse = [(caller.def_id, caller.node_ids.clone(), caller.node_ids.clone())];
+        assert!(try_check_module_incremental_rekeyed(&hir, &old, &reuse, &remap).is_none());
+        let outcome = try_check_module_incremental_owned(&hir, old.clone(), &reuse, Some(&remap));
+        let OwnedCheckOutcome::Fallback(previous) = outcome else { panic!("expected fallback") };
+        assert_eq!(previous.call_type_args, old.call_type_args);
+    }
+
+    #[test]
+    fn same_bindings_retained_generic_call_uses_its_original_arguments_after_a_shift() {
+        let before = "fn publish<T>(x: T) {}\nfn caller(s: str) { publish(s) }";
+        let after = before.replace("{}", "{ let lock = Lock.new(x) }");
+        let old = lower_module(ModuleId(0), &parse(FileId(0), before).module);
+        let new = lower_module(ModuleId(0), &parse(FileId(0), &after).module);
+        let previous = check_module(&old);
+        assert!(!previous.diagnostics.has_errors());
+        let mut cache = build_sig_cache(&old, previous.pointer_width);
+        let changed = new.symbols["publish"];
+        let caller = new.symbols["caller"];
+        let from = old.fns[&caller].node_ids.clone();
+        let to = new.fns[&caller].node_ids.clone();
+        let delta = i64::from(to.start) - i64::from(from.start);
+        assert_ne!(delta, 0);
+        let outcome = check_module_same_bindings_owned(
+            &new, previous, &mut cache, &[changed], &[changed], false, &[(caller, from, to)], &[], delta,
+        );
+        let OwnedCheckOutcome::WithErrors { current, .. } = outcome else { panic!("expected a Send error") };
+        let fresh = check_module(&new);
+        assert_eq!(fresh.diagnostics.as_slice()[0].code.map(|code| code.as_str()), Some("E0425"));
+        assert_eq!(current.diagnostics, fresh.diagnostics);
+        assert_eq!(current.call_type_args, fresh.call_type_args);
+    }
 
     #[test]
     fn empty_rechecked_ranges_still_clears_stale_entries_at_zero_hir_delta() {

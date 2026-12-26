@@ -1,0 +1,14 @@
+// Resolve redirects until a page points to itself. A nonterminal cycle
+// returns the reserved "redirect loop" page 99 instead of a partial route.
+pub fn data_cycle(looped: bool) -> u32 {
+    let back = if looped { 1u32 } else { 3u32 }
+    let links = [1u32, 2u32, back, 3u32]
+    let mut page = 0u32
+    let mut seen = [false; 4]
+    while links[page.to_usize()] != page {
+        assert !seen[page.to_usize()]
+        seen[page.to_usize()] = true
+        page = links[page.to_usize()]
+    }
+    page
+}

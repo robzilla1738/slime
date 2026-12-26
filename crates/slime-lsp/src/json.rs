@@ -148,27 +148,24 @@ impl std::error::Error for JsonError {}
 
 /// Parses an RFC 8259 JSON string into a [`JsonValue`].
 pub fn parse_json(input: &str) -> Result<JsonValue, JsonError> {
-    let mut p = Parser {
-        bytes: input.as_bytes(),
-        pos: 0,
-    };
+    let mut p = Parser { input, pos: 0 };
     p.skip_ws();
     let val = p.parse_value(0)?;
     p.skip_ws();
-    if p.pos != p.bytes.len() {
+    if p.pos != input.len() {
         return Err(JsonError::TrailingData);
     }
     Ok(val)
 }
 
 struct Parser<'a> {
-    bytes: &'a [u8],
+    input: &'a str,
     pos: usize,
 }
 
 impl<'a> Parser<'a> {
     fn skip_ws(&mut self) {
-        while let Some(&b) = self.bytes.get(self.pos) {
+        while let Some(&b) = self.input.as_bytes().get(self.pos) {
             if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
                 self.pos += 1;
             } else {
@@ -178,7 +175,7 @@ impl<'a> Parser<'a> {
     }
 
     fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
+        self.input.as_bytes().get(self.pos).copied()
     }
 
     fn parse_value(&mut self, depth: usize) -> Result<JsonValue, JsonError> {
@@ -213,7 +210,7 @@ impl<'a> Parser<'a> {
 
     fn expect_bytes(&mut self, lit: &[u8]) -> Result<(), JsonError> {
         let end = self.pos + lit.len();
-        match self.bytes.get(self.pos..end) {
+        match self.input.as_bytes().get(self.pos..end) {
             Some(s) if s == lit => {
                 self.pos = end;
                 Ok(())
@@ -235,8 +232,17 @@ impl<'a> Parser<'a> {
         }
         self.pos += 1;
         let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
+        let bytes = self.input.as_bytes();
+        while self.pos < bytes.len() {
+            // Only ASCII bytes can end a raw run, so both ends are UTF-8
+            // boundaries. Never revalidate the remaining document per scalar.
+            let start = self.pos;
+            self.pos += bytes[start..]
+                .iter()
+                .position(|&b| matches!(b, b'"' | b'\\' | 0..=0x1f))
+                .ok_or(JsonError::UnexpectedEof)?;
+            out.push_str(&self.input[start..self.pos]);
+            let b = bytes[self.pos];
             if b == b'"' {
                 self.pos += 1;
                 return Ok(out);
@@ -257,7 +263,7 @@ impl<'a> Parser<'a> {
                     b'u' => {
                         let code = self.parse_hex4()?;
                         let ch = if (0xD800..=0xDBFF).contains(&code) {
-                            if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                            if bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
                                 return Err(JsonError::UnexpectedToken {
                                     pos: self.pos,
                                     msg: "missing low surrogate",
@@ -292,22 +298,11 @@ impl<'a> Parser<'a> {
                         });
                     }
                 }
-            } else if b < 0x20 {
+            } else {
                 return Err(JsonError::UnexpectedToken {
                     pos: self.pos,
                     msg: "unescaped control character",
                 });
-            } else {
-                // Consume full UTF-8 char safely.
-                let tail = std::str::from_utf8(&self.bytes[self.pos..]).map_err(|_| {
-                    JsonError::UnexpectedToken {
-                        pos: self.pos,
-                        msg: "invalid UTF-8",
-                    }
-                })?;
-                let ch = tail.chars().next().ok_or(JsonError::UnexpectedEof)?;
-                out.push(ch);
-                self.pos += ch.len_utf8();
             }
         }
         Err(JsonError::UnexpectedEof)
@@ -315,7 +310,8 @@ impl<'a> Parser<'a> {
 
     fn parse_hex4(&mut self) -> Result<u16, JsonError> {
         let slice = self
-            .bytes
+            .input
+            .as_bytes()
             .get(self.pos..self.pos + 4)
             .ok_or(JsonError::UnexpectedEof)?;
         let s = std::str::from_utf8(slice).map_err(|_| JsonError::UnexpectedToken {
@@ -376,12 +372,7 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
             }
         }
-        let s = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| {
-            JsonError::UnexpectedToken {
-                pos: start,
-                msg: "invalid UTF-8 number",
-            }
-        })?;
+        let s = &self.input[start..self.pos];
         let n = s.parse::<f64>().map_err(|_| JsonError::UnexpectedToken {
             pos: start,
             msg: "number parse failed",

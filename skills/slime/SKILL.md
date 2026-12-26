@@ -7,7 +7,7 @@ description: Write, inspect, fix, test, verify, and package Slime (.slime) v0.5 
 
 Slime is a zero-GC, lifetime-free, data-oriented systems language for native executables, freestanding `wasm32`, Naga-compiled GPU shaders, real-time `@no_alloc` audio, and multi-host Engine Cartridges.
 
-Every `slime` code block below is compiled, executed, or checked for its exact diagnostic code by `tools/check_docs_codeblocks.sh` (zero `ignore` blocks).
+`tools/check_docs_codeblocks.sh` checks every Slime example, including exact error codes.
 
 ## 1. Core Syntax & Edition 0.5 Rules
 
@@ -288,6 +288,8 @@ fn copy_buf(@builtin(global_invocation_id) gid: vec3u, @storage(read) src: gpu_b
 fn bad_dispatch(buf: gpu_buf<f32>) uses { Gpu } { Gpu.dispatch(copy_buf, [1u32, 1u32, 1u32], buf, buf) }
 ```
 
+For a pointwise map in the v0.0.6 compiler, mark a pure function returning one value per record with `@cpu_gpu`. Mark broadcast inputs `@uniform`. See `examples/07_cpu_gpu.slime`. Build with `--lib --target web --release --emit-compute`. Load the generated compute module with `loadCompute("advance",{backend:"auto"})`. Inspect the backend and fallbackReason. Use disjoint buffers for runInto, or bindGPU for resident GPU data. Check both backends on a non-multiple of the workgroup width.
+
 ## 9. Standard Library (`std/`, 22 Modules)
 
 Import with `use std.<module>.*` or `use std.<module>.{...}`:
@@ -297,18 +299,18 @@ Import with `use std.<module>.*` or `use std.<module>.{...}`:
 
 - **Understand & navigate:**
   - `slime map [--sig] [--path DIR] [glob] [--json]`
-  - `slime context <symbol|file:line> [--tokens N] [--path DIR|FILE] [--json]` (default `2000` tokens: def + diagnostics/fixes, referenced types, callers/callees, idiomatic snippet)
-  - `slime guide [--section TOPIC] [--list] [--json]` (this guide embedded in binary)
-  - `slime explain <E0xxx|E_*|topic|--list> [--json]` (failing + fixed examples for every code)
+  - `slime context <symbol|file:line> [--tokens N] [--path DIR|FILE] [--json]` (2000 tokens for definition, diagnostics/fixes, types, callers, callees and snippet). CLI/MCP `diagnostic_sites` links calls to causes by zero-based diagnostic index.
+  - `slime guide [--section TOPIC] [--list] [--json]` (embedded guide)
+  - `slime explain <E0xxx|E_*|topic|--list> [--json]` (failing and fixed examples)
   - `slime explain codegen <file|pkg> --fn NAME [--target native|web|gpu] [--json]`
 - **Check, autofix, format, test & run:**
-  - `slime check <file|pkg> [--locked] [--offline] [--json]`
+  - `slime check <file|pkg> [--locked] [--offline] [--watch] [--json]`
   - `slime fix <file|pkg> [--plan] [--edition 0.5] [--json]` (verified non-overlapping `Safe` fixes; never breaks compiling code)
-  - `slime fmt <file|dir|slime.toml> [--check] [--json]` (canonical idempotent formatting)
+  - `slime fmt <file|dir|slime.toml> [--check] [--json]` (idempotent formatting)
   - `slime test <file|pkg> [--filter PAT] [--backend vm|jit] [--jit-verify] [--gpu-oracle] [--fuzz-cases N] [--seed S] [--json]` (`--jit-verify` requires `--backend jit`; standalone files cannot `use` another `.slime` file without `slime.toml` + `mod`, so put inline `test` blocks in the file or a temp copy)
   - `slime run <file> [--fn F] [--arg T:V] [--backend vm|jit|native] [--jit-verify] [--json]` (`--jit-verify` requires `--backend jit`)
 - **MCP server (stdio JSON-RPC 2.0, NDJSON or Content-Length):**
-  - `slime mcp` — tools: `slime_check`, `slime_fix`, `slime_context`, `slime_explain`, `slime_guide`, `slime_fmt`, `slime_query`, `slime_prove`, `slime_keep`, `slime_gpu_cost`, `slime_audit`.
+  - `slime mcp` — tools: `slime_check`, `slime_fix`, `slime_context`, `slime_explain`, `slime_guide`, `slime_fmt`, `slime_query`, `slime_prove`, `slime_keep`, `slime_diff`, `slime_ci_plan`, `slime_gpu_cost`, `slime_audit`.
 - **v0.5 time-travel, GPU cost, FFI & package trust:**
   - `slime open|query|dap|prove|keep <file.slimerun>` (3-tier recording: `--save-run [PATH]` / `--no-record` on `run`/`test`; `--record` opt-in on `build --release`)
   - `slime gpu cost <file|pkg> [--json]`, `slime bind <header.h> --out DIR [--json]`, `slime audit [<file|pkg>] [--json]`
@@ -318,6 +320,16 @@ Import with `use std.<module>.*` or `use std.<module>.{...}`:
   - `slime query <file|pkg> explain-allocation [--fn NAME]`
   - `slime inspect layout <file|pkg> --type NAME [--target native|web] [--json]` / `slime inspect draw <file> [--json]`
   - `slime upgrade-diff <path> [--baseline OLD.wasm] [--json]`
+
+### v0.0.6 development workflow
+
+- `slime check PATH --watch --json` watches files. Add `--stdin` (requires both flags) for manual checks. Read generation 1. After closing each batch of edits, send `check` + LF or CRLF. Read one JSON `check` or `error` even if unchanged. EOF exits cleanly. Invalid or unterminated commands fail.
+- `slime test PATH --plan --json` runs tests and predicts reuse. Inspect dependencies, reason and blocker. `--reuse` accepts verified VM passes. Failures rerun. Absence proves nothing. Verify with `--fresh --all`.
+- `slime diff BASE NEW --case FILE --json` compares ordered VM observations. Exit 1 needs review. Exit 4 lacks coverage. Read first_review even if final states match. `--reduce smaller.case` preserves its exact watched values. If baseline is correct, rerun that case with `--keep-baseline guard.slime` to check an integer or boolean test on both revisions. Append it to the entry module and rerun. Both retain exit 1 for reproduced differences.
+- For scalar traps, give `slime prove RUN --original OLD --source FIX --expect T:V --json` an independent expectation. Reuse the inputs with `slime keep --out FILE`. A changed return alone cannot prove a fix.
+- For clock-only VM traps, add `--record-clock` to `run`. Keep the generated `uses { Clock } replay "..."` fixture intact. Child task IDs require VM replay.
+- Use the same `--sims N` on scalar `prove`, `keep` and `test FILE --filter NAME` to check N additional serial VM sibling orders. Inspect `sim_runs_passed` and `sim_last_choices`. Exhaustion is inconclusive. Plain tests do not explore orders. No mid-task preemption.
+- `slime ci --plan --base REV --json` is advisory. Run the actual checks.
 
 ## 11. Engine Cartridges & Byte Budgets
 

@@ -1,0 +1,81 @@
+// Exercise both compactors with the same observations through public operations.
+@copy
+struct Sample { ticket: u64, score: f32, step: f32, limit: f32 }
+
+@copy
+struct Probe { id: Id<Sample> }
+
+struct History {
+    plain: columns<Sample>,
+    indexed: table<Sample>,
+    probes: table<Probe>,
+}
+
+@export
+pub fn reset(mut h: History, capacity: u32) {
+    h.plain = columns.<Sample>.with_capacity(capacity)
+    h.indexed = table.<Sample>.with_capacity(capacity)
+    h.probes = table.<Probe>.with_capacity(capacity * 3u32)
+}
+
+@export
+@no_alloc
+pub fn append(mut h: History, first: u64, n: u32, values: [f32]) {
+    for i in 0u32..n {
+        let j = i * 3u32
+        let row = Sample { ticket: first + i.to_u64(), score: values[j],
+            step: values[j + 1u32], limit: values[j + 2u32] }
+        let _ = h.plain.try_push(row)
+        match h.indexed.try_insert(row) {
+            .Ok(id) => { let _ = h.probes.try_insert(Probe { id: id }) }
+            .Err(_) => {}
+        }
+    }
+}
+
+@export
+@no_alloc
+pub fn compact(mut h: History, scale: f32) {
+    h.plain.retain_mut(|mut row| {
+        let old = row.score
+        row.score = old + row.step
+        row.step = old * scale
+        row.score != row.step + row.limit
+    })
+    h.indexed.retain_mut(|mut row| {
+        let old = row.score
+        row.score = old + row.step
+        row.step = old * scale
+        row.score != row.step + row.limit
+    })
+}
+
+@no_alloc
+fn record(mut out: [u64], i: u32, row: Sample) {
+    out[i] = row.ticket
+    out[i + 1u32] = row.score.to_bits().to_u64()
+    out[i + 2u32] = row.step.to_bits().to_u64()
+    out[i + 3u32] = row.limit.to_bits().to_u64()
+}
+
+@export
+@no_alloc
+pub fn snapshot(mut h: History, mut out: [u64]) -> u32 {
+    let mut i = 0u32
+    for row in h.plain {
+        record(mut out, i, row)
+        i += 4u32
+    }
+    for _, row in h.indexed {
+        record(mut out, i, row)
+        i += 4u32
+    }
+    for _, probe in h.probes {
+        match h.indexed.get(probe.id) {
+            .Some(row) => { record(mut out, i, row) }
+            .None => { out[i] = 0u64 }
+        }
+        i += 4u32
+    }
+    i
+}

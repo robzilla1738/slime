@@ -84,6 +84,15 @@ impl<'m> ReplayCapabilityProvider<'m> {
             .iter()
             .find(|f| f.is_step)
             .map(|f| f.id);
+        Self::for_step(module, default_step_fn)
+    }
+
+    /// Construct fresh replay state using the step already located by the VM.
+    pub fn from_image(image: &slime_vm::VmImage<'m>) -> Self {
+        Self::for_step(image.module(), image.default_step())
+    }
+
+    fn for_step(module: &'m Module, default_step_fn: Option<FuncId>) -> Self {
         Self {
             module,
             default_step_fn,

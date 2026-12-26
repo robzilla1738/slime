@@ -1,13 +1,19 @@
 //! Entrypoint for the unified `slime` compiler and developer toolchain CLI.
 
 mod args;
+mod behavior_diff;
 mod cap_providers;
 mod cartridge;
+mod ci;
 mod codegen_explain;
 mod commands;
+mod compute;
 mod context;
 mod debugging;
 mod dev_host;
+mod source_watch;
+mod test_plan;
+mod test_watch;
 mod explain;
 mod ffi_links;
 mod fix;
@@ -15,8 +21,11 @@ mod guide;
 mod handles;
 mod map;
 mod mcp;
+mod native_output;
+mod native_reuse;
 mod native_values;
 mod native_views;
+mod program_inputs;
 mod prop_test;
 mod replay;
 mod specializations;
@@ -65,6 +74,8 @@ fn main() {
             json,
         } => commands::cmd_why(&binary, source.as_deref(), target.as_deref(), json),
         Command::Map(args) => args.run(),
+        Command::BehaviorDiff(args) => args.run(),
+        Command::Ci(args) => args.run(),
         Command::Explain(args) => args.run(),
         Command::Fix(args) => args.run(),
         Command::Context(args) => args.run(),
@@ -90,7 +101,12 @@ fn main() {
             })
         }
         Command::New { name, template } => commands::cmd_new(&name, template),
+        Command::Check { watch: true, file, locked, offline, json, stdin } => {
+            test_watch::check(&file, locked, offline, json, stdin)
+        }
         Command::Check {
+            watch: false,
+            stdin: _,
             file,
             locked,
             offline,
@@ -98,6 +114,7 @@ fn main() {
         } => commands::cmd_check(&file, locked, offline, json),
         Command::Fmt { file, check, json } => commands::cmd_fmt(&file, check, json),
         Command::Run {
+            record_clock,
             file,
             func,
             args,
@@ -107,6 +124,7 @@ fn main() {
             no_record,
             json,
         } => commands::cmd_run(
+            record_clock,
             &file,
             func.as_deref(),
             &args,
@@ -117,6 +135,7 @@ fn main() {
             json,
         ),
         Command::Test {
+            sims,
             file,
             filter,
             backend,
@@ -128,8 +147,11 @@ fn main() {
             offline,
             save_run,
             no_record,
+            plan,
+            watch,
             json,
         } => commands::cmd_test(
+            sims,
             &file,
             filter.as_deref(),
             backend,
@@ -141,6 +163,8 @@ fn main() {
             offline,
             save_run.as_deref(),
             no_record,
+            plan,
+            watch,
             json,
         ),
         Command::Build {
@@ -158,9 +182,11 @@ fn main() {
             locked,
             offline,
             emit_iface,
+            reuse,
             out,
             emit_llvm,
             emit_shaders,
+            emit_compute,
             bundle_html,
             budget_bytes,
             gzip_budget_bytes,
@@ -182,9 +208,11 @@ fn main() {
             locked,
             offline,
             emit_iface,
+            reuse,
             out: out.as_deref(),
             emit_llvm,
             emit_shaders,
+            emit_compute,
             bundle_html,
             budget_bytes,
             gzip_budget_bytes,
@@ -192,6 +220,8 @@ fn main() {
             gzip_budget_kb,
             json,
         }),
+        Command::AssetSize { path, raw_limit, gzip_limit, json } =>
+            commands::cmd_asset_size(&path, raw_limit, gzip_limit, json),
         Command::Size {
             binary,
             ledger,
@@ -223,8 +253,9 @@ fn main() {
             func,
             once,
             max_reloads,
+            allow_reset,
             json,
-        } => commands::cmd_dev(&file, func.as_deref(), once, max_reloads, json),
+        } => commands::cmd_dev(&file, func.as_deref(), once, max_reloads, allow_reset, json),
         Command::Replay {
             file,
             tape,
@@ -374,18 +405,31 @@ fn main() {
         ),
         Command::Dap { path } => v05_cli::cmd_dap(path.as_deref()),
         Command::Prove {
-            path,
-            source,
-            continue_sim,
-            sims,
-            json,
-        } => v05_cli::cmd_prove(&path, source.as_deref(), continue_sim, sims, json),
+            path, source, original, expect, continue_sim, sims, json,
+        } => {
+            let input = v05_cli::ReplayInput {
+                path: &path,
+                source: source.as_deref(),
+                original: original.as_deref(),
+                expect: expect.as_deref(),
+            };
+            v05_cli::prove_render(input, sims.max(usize::from(continue_sim)), json).map(|(code, text)| {
+                println!("{text}");
+                code
+            })
+        }
         Command::KeepSlimerun {
-            path,
-            name,
-            out,
-            json,
-        } => v05_cli::cmd_keep_slimerun(&path, &name, out.as_deref(), json),
+            sims,
+            path, name, source, original, expect, out, json,
+        } => {
+            let input = v05_cli::ReplayInput {
+                path: &path,
+                source: Some(&source),
+                original: original.as_deref(),
+                expect: Some(&expect),
+            };
+            v05_cli::cmd_keep_slimerun(input, sims, &name, out.as_deref(), json)
+        }
     };
 
     match res {

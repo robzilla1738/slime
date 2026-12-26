@@ -1,0 +1,112 @@
+
+==> cranelift: diff_table_ops_extended_and_callback_hot_swap (release)
+   Compiling slime-cranelift v0.5.0 (./crates/slime-cranelift)
+    Finished `release` profile [optimized] target(s) in 2.83s
+     Running tests/differential.rs (target/release/build/slime-cranelift/0e07764853a4fda0/out/differential-0e07764853a4fda0)
+
+running 1 test
+test diff_table_ops_extended_and_callback_hot_swap ... swap retain_cb generation=1 total=307.166µs verify=45.666µs compile=245.791µs publish=15.583µs reused_code=false scheduler(wait,slices)=None
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 0.00s
+
+    steal=n/a%
+
+==> cranelift: ticket11_dsp_48khz_deadlines_and_live_edit_latency_audit (release)
+   Compiling slime-cranelift v0.5.0 (./crates/slime-cranelift)
+    Finished `release` profile [optimized] target(s) in 1.24s
+     Running tests/dsp_and_live_audit.rs (target/release/build/slime-cranelift/d07206c4bc3c5340/out/dsp_and_live_audit-d07206c4bc3c5340)
+
+running 1 test
+test ticket11_dsp_48khz_deadlines_and_live_edit_latency_audit ... DSP 48kHz 64f (budget 1.333ms): p50=0.005ms p95=0.006ms p99=0.006ms worst=0.032ms underruns=0 peak=0.2087
+DSP 64f p999_ns=28911 max_ns=32375 thread_cpu_p50=Some(5.625µs)
+DSP 64f callback index=225 wall=32.375µs missed=false thread_cpu=Some(15.875µs) scheduler(wait,slices)=None events=None host_allocations=0
+DSP 48kHz 128f (budget 2.667ms): p50=0.011ms p95=0.011ms p99=0.020ms worst=0.050ms underruns=0 peak=0.2087
+DSP 128f p999_ns=42522 max_ns=50458 thread_cpu_p50=Some(11.291µs)
+DSP 128f callback index=229 wall=50.458µs missed=false thread_cpu=Some(34.583µs) scheduler(wait,slices)=None events=None host_allocations=0
+DSP 48kHz 256f (budget 5.333ms): p50=0.023ms p95=0.023ms p99=0.023ms worst=0.050ms underruns=0 peak=0.2724
+DSP 256f p999_ns=45080 max_ns=50375 thread_cpu_p50=Some(22.875µs)
+DSP 256f callback index=12 wall=50.375µs missed=false thread_cpu=Some(34.459µs) scheduler(wait,slices)=None events=None host_allocations=0
+DSP 900 callbacks: host_allocations=0
+swap soft_clip generation=2 total=89.125µs verify=81.875µs compile=3.958µs publish=3.25µs reused_code=true scheduler(wait,slices)=None
+swap soft_clip generation=3 total=69.833µs verify=65.666µs compile=2.083µs publish=2µs reused_code=true scheduler(wait,slices)=None
+swap soft_clip generation=4 total=64.5µs verify=61.958µs compile=833ns publish=1.625µs reused_code=true scheduler(wait,slices)=None
+swap soft_clip generation=5 total=60.208µs verify=57.833µs compile=750ns publish=1.542µs reused_code=true scheduler(wait,slices)=None
+swap soft_clip generation=6 total=64.625µs verify=62.291µs compile=833ns publish=1.417µs reused_code=true scheduler(wait,slices)=None
+swap soft_clip generation=7 total=61.834µs verify=58.542µs compile=1.792µs publish=1.375µs reused_code=true scheduler(wait,slices)=None
+swap soft_clip generation=8 total=61.375µs verify=59.25µs compile=750ns publish=1.333µs reused_code=true scheduler(wait,slices)=None
+swap soft_clip generation=9 total=59.834µs verify=57.667µs compile=709ns publish=1.375µs reused_code=true scheduler(wait,slices)=None
+swap soft_clip generation=10 total=59.583µs verify=57.5µs compile=667ns publish=1.333µs reused_code=true scheduler(wait,slices)=None
+swap soft_clip generation=11 total=58.625µs verify=56.583µs compile=667ns publish=1.333µs reused_code=true scheduler(wait,slices)=None
+swap soft_clip generation=12 total=58.208µs verify=56.125µs compile=709ns publish=1.333µs reused_code=true scheduler(wait,slices)=None
+swap soft_clip generation=13 total=58.5µs verify=56.5µs compile=667ns publish=1.25µs reused_code=true scheduler(wait,slices)=None
+swap soft_clip generation=14 total=58.625µs verify=56.458µs compile=834ns publish=1.333µs reused_code=true scheduler(wait,slices)=None
+swap soft_clip generation=15 total=58.542µs verify=56.5µs compile=667ns publish=1.291µs reused_code=true scheduler(wait,slices)=None
+swap soft_clip generation=16 total=58.459µs verify=56.375µs compile=667ns publish=1.334µs reused_code=true scheduler(wait,slices)=None
+swap soft_clip generation=17 total=67.917µs verify=65.833µs compile=708ns publish=1.292µs reused_code=true scheduler(wait,slices)=None
+swap soft_clip generation=18 total=58.375µs verify=56.291µs compile=708ns publish=1.292µs reused_code=true scheduler(wait,slices)=None
+swap soft_clip generation=19 total=58.25µs verify=56.208µs compile=708ns publish=1.25µs reused_code=true scheduler(wait,slices)=None
+swap soft_clip generation=20 total=57.792µs verify=55.75µs compile=667ns publish=1.334µs reused_code=true scheduler(wait,slices)=None
+swap soft_clip generation=21 total=58.084µs verify=56.042µs compile=708ns publish=1.25µs reused_code=true scheduler(wait,slices)=None
+swap soft_clip generation=22 total=58.334µs verify=56.25µs compile=708ns publish=1.334µs reused_code=true scheduler(wait,slices)=None
+swap soft_clip generation=23 total=61.958µs verify=58.833µs compile=1.292µs publish=1.709µs reused_code=true scheduler(wait,slices)=None
+swap soft_clip generation=24 total=59.375µs verify=57.209µs compile=667ns publish=1.333µs reused_code=true scheduler(wait,slices)=None
+swap soft_clip generation=25 total=58.292µs verify=56.208µs compile=667ns publish=1.292µs reused_code=true scheduler(wait,slices)=None
+swap soft_clip generation=26 total=59.084µs verify=56.917µs compile=791ns publish=1.334µs reused_code=true scheduler(wait,slices)=None
+Live body edit (n=25): total p50=0.059ms p95=0.070ms | verify p50=0.057ms | compile p50=0.001ms | swap p50=0.001ms
+Live rejected ABI edit (n=10): p50=0.000ms p95=0.002ms
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.02s
+
+    steal=n/a%
+
+==> slime-db: semantic_queries_on_golden_particle_arena_and_landing_flight (release)
+   Compiling libc v0.2.192
+   Compiling slime-check v0.5.0 (./crates/slime-check)
+   Compiling slime-vm v0.5.0 (./crates/slime-vm)
+   Compiling cpufeatures v0.2.17
+   Compiling sha2 v0.10.9
+   Compiling slime-lower v0.5.0 (./crates/slime-lower)
+   Compiling slime-pkg v0.5.0 (./crates/slime-pkg)
+   Compiling slime-db v0.5.0 (./crates/slime-db)
+    Finished `release` profile [optimized] target(s) in 18.39s
+     Running tests/db_suite.rs (target/release/build/slime-db/74effa850d24684f/out/db_suite-74effa850d24684f)
+
+running 1 test
+test semantic_queries_on_golden_particle_arena_and_landing_flight ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 28 filtered out; finished in 0.20s
+
+    steal=n/a%
+
+==> slime-lsp: full_lsp_session_over_stdio_framing_on_golden_examples (release)
+   Compiling slime-lsp v0.5.0 (./crates/slime-lsp)
+    Finished `release` profile [optimized] target(s) in 4.37s
+     Running tests/lsp_e2e.rs (target/release/build/slime-lsp/002a2d0cdfb6e17c/out/lsp_e2e-002a2d0cdfb6e17c)
+
+running 1 test
+test full_lsp_session_over_stdio_framing_on_golden_examples ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.01s
+
+    steal=n/a%
+
+==> order_service: memory-plateau.test.mjs
+✔ sustained fixed-identity pooled replay plateaus memory with zero errors (1843.797583ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 1
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 1951.999208
+    steal=n/a%
+
+=== Slime Perf Gate Summary (5 passed, 0 failed, 0 noisy) ===
+  [PASS] cranelift: diff_table_ops_extended_and_callback_hot_swap (release) (steal=n/a%)
+  [PASS] cranelift: ticket11_dsp_48khz_deadlines_and_live_edit_latency_audit (release) (steal=n/a%)
+  [PASS] slime-db: semantic_queries_on_golden_particle_arena_and_landing_flight (release) (steal=n/a%)
+  [PASS] slime-lsp: full_lsp_session_over_stdio_framing_on_golden_examples (release) (steal=n/a%)
+  [PASS] order_service: memory-plateau.test.mjs (steal=n/a%)

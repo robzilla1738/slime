@@ -1,0 +1,380 @@
+cargo build --locked --release -p slime-cli
+    Finished `release` profile [optimized] target(s) in 20.94s
+11057b69cf94048f334fc602c13db78385ed7787c3c203881c43fd76e2afbb3a  target/task06/before
+088ecbf16ef4b036a485c200b368c41ee5346a67067223c0507b3f76dce0c0d0  target/release/slime
+1e4f47eb3747838a18a4a186472403fef4a933ab11db4504fcc80efa90abf9b8  bench/v06/conformance/task-loans.mjs
+test "bound spawn executes" {
+    let total = AtomicU64.new(0u64)
+    tasks {
+        let result = spawn { total.store(7u64) }
+    }
+    assert total.load() == 7u64
+}
+Original failure timeline
+{"kind":"timeline","coverage":"vm_scalar","items":[{"step":1,"task":0,"summary":"write total @ target/task06/bound.slime:2:5"},{"step":2,"task":0,"summary":"TRAP(assertion) target/task06/bound.slime:6:5: AssertFailed: assertion failed @ target/task06/bound.slime:6:5"}]}
+Same source on new compiler
+{"file":"target/task06/bound.slime","backend":"vm","jit_verify":false,"gpu_oracle":false,"passed":1,"failed":0,"executed":1,"reused":0,"elapsed_ms":0.547,"tests":[{"name":"bound spawn executes","passed":true,"elapsed_ms":0.035,"error":null}]}
+fn example(label: str) {
+    let ch: Chan<Option<str>> = Chan.bounded(1usize)
+    let _ = ch.send(Some(label))
+}
+
+target/task06/before check target/task06/transfer.slime
+ok: target/task06/transfer.slime (0 errors, 0 warnings)
+target/release/slime check target/task06/transfer.slime
+error[E0425]: `Chan<T>` element is not Send (borrowed view cannot cross a channel/lock boundary)
+ --> target/task06/transfer.slime:2:33
+  |
+2 |     let ch: Chan<Option<str>> = Chan.bounded(1usize)
+  |                                 ^^^^^^^^^^^^^^^^^^^^ channel payload must be safe to transfer across threads
+  |
+
+error[E0425]: payload is not Send (borrowed view cannot cross a channel/lock boundary)
+ --> target/task06/transfer.slime:3:13
+  |
+3 |     let _ = ch.send(Some(label))
+  |             ^^^^^^^^^^^^^^^^^^^^ payload can outlive the borrowed storage
+  |
+fn f(flag: bool) -> str {
+ let mut label = "ok"
+ let mut data = [1, 2]
+ let view = data.as_slice()
+ tasks {
+ spawn { data.fill(2) }
+ }
+ label
+}
+target/task06/before check target/task06/child.slime
+ok: target/task06/child.slime (0 errors, 0 warnings)
+target/release/slime check target/task06/child.slime
+error[E0421]: cannot modify `data` while a task captures `data`
+ --> target/task06/child.slime:6:10
+  |
+6 |  spawn { data.fill(2) }
+  |          ---- borrowed by this task until the scope joins
+6 |  spawn { data.fill(2) }
+  |          ^^^^^^^^^^^^ this access requires exclusive storage
+  |
+  = help: move the write after the tasks scope or use a synchronized value
+fn f(flag: bool) -> str {
+ let mut label = "ok"
+ let mut data = [1, 2]
+ let view = data.as_slice()
+ tasks {
+ spawn { let mut t = data.as_mut_slice()
+t[0] = 3 }
+ }
+ label
+}
+target/task06/before check target/task06/child_alias.slime
+ok: target/task06/child_alias.slime (0 errors, 0 warnings)
+target/release/slime check target/task06/child_alias.slime
+error[E0421]: cannot modify `data` while a task captures `data`
+ --> target/task06/child_alias.slime:6:22
+  |
+6 |  spawn { let mut t = data.as_mut_slice()
+  |                      ---- borrowed by this task until the scope joins
+6 |  spawn { let mut t = data.as_mut_slice()
+  |                      ^^^^^^^^^^^^^^^^^^^ this access requires exclusive storage
+  |
+  = help: move the write after the tasks scope or use a synchronized value
+fn f(flag: bool) -> str {
+ let mut label = "ok"
+ let mut data = [1, 2]
+ let view = data.as_slice()
+ tasks {
+ spawn { let n = view[0] }
+data[0] = 8
+ }
+ label
+}
+target/task06/before check target/task06/parent.slime
+error[E_ALIAS_CONFLICT]: cannot mutate or move `data` while active shared borrow (`view`) overlaps it
+ --> target/task06/parent.slime:7:1
+  |
+7 | data[0] = 8
+  | ^^^^^^^^^^^ in function `f`
+  |
+  = note: borrow created at file#0:83..98
+  = help: copy or clone the overlapping argument, or separate the accesses sequentially
+7 | data[0] = 8.clone()
+  | +++++++++++++++++++
+target/release/slime check target/task06/parent.slime
+error[E0421]: cannot modify `data[0]` while a task captures `view`
+ --> target/task06/parent.slime:7:1
+  |
+6 |  spawn { let n = view[0] }
+  |                  ---- borrowed by this task until the scope joins
+7 | data[0] = 8
+  | ^^^^^^^ this access requires exclusive storage
+  |
+  = help: move the write after the tasks scope or use a synchronized value
+fn f(flag: bool) -> str {
+ let mut label = "ok"
+ let mut data = [1, 2]
+ let view = data.as_slice()
+ tasks {
+ spawn { return label }
+ }
+ label
+}
+target/task06/before check target/task06/return.slime
+error[E_TYPE_MISMATCH]: return expects I32, got Slice { mutable: false, elem: U32 }
+ --> target/task06/return.slime:6:10
+  |
+6 |  spawn { return label }
+  |          ^^^^^^^^^^^^ in function `__task_fn_4`
+  |
+target/release/slime check target/task06/return.slime
+error[E0409]: a spawned task cannot return a borrowed value
+ --> target/task06/return.slime:6:17
+  |
+6 |  spawn { return label }
+  |                 ^^^^^ this view cannot leave the task
+  |
+  = help: consume the view inside the task and send an owned result
+pub fn run(flag: bool) -> u64 {
+    let trace = AtomicU64.new(0u64)
+    tasks {
+        spawn {
+            if flag { return }
+            trace.store(42u64)
+        }
+    }
+    trace.load()
+}
+
+target/task06/before check target/task06/empty_return.slime
+error[E_TYPE_MISMATCH]: return expects I32, got Unit
+ --> target/task06/empty_return.slime:5:23
+  |
+5 |             if flag { return }
+  |                       ^^^^^^ in function `__task_fn_4`
+  |
+target/release/slime check target/task06/empty_return.slime
+ok: target/task06/empty_return.slime (0 errors, 0 warnings)
+env SLIME_BIN=$PWD/target/release/slime bash tools/check_docs_codeblocks.sh
+OK: verified 52 slime code blocks (check=8, run=24, compile_fail=20, ignore=0, legacy_spec_fragments=0)
+node bench/v06/conformance/field-loans.mjs target/release/slime
+{"sha256":"088ecbf16ef4b036a485c200b368c41ee5346a67067223c0507b3f76dce0c0d0","repairs":9,"executions":18}
+node bench/v06/conformance/task-loans.mjs target/release/slime
+{"sha256":"088ecbf16ef4b036a485c200b368c41ee5346a67067223c0507b3f76dce0c0d0","cases":9,"executions":18}
+cargo test --locked -p slime-check -p slime-diagnostics -p slime-db
+     Running unittests src/lib.rs (target/debug/build/slime-check/1ffc8a4e8a14d434/out/slime_check-1ffc8a4e8a14d434)
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/columns.rs (target/debug/build/slime-check/f1aa217e4c54e9da/out/columns-f1aa217e4c54e9da)
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/examples_check.rs (target/debug/build/slime-check/28b041644488b50f/out/examples_check-28b041644488b50f)
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+     Running tests/exhaustiveness.rs (target/debug/build/slime-check/965de1c81be71441/out/exhaustiveness-965de1c81be71441)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/gpu_resources.rs (target/debug/build/slime-check/84687901dcca7b11/out/gpu_resources-84687901dcca7b11)
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/invalid_source_corpus.rs (target/debug/build/slime-check/b2d7f7108557e449/out/invalid_source_corpus-b2d7f7108557e449)
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+     Running tests/linear.rs (target/debug/build/slime-check/d6bd5caa3d2ea2dd/out/linear-d6bd5caa3d2ea2dd)
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+     Running tests/negative_tests.rs (target/debug/build/slime-check/8b408bba9f67457b/out/negative_tests-8b408bba9f67457b)
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+     Running tests/t01_frontend.rs (target/debug/build/slime-check/a3fd044b6dc75b0a/out/t01_frontend-a3fd044b6dc75b0a)
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+     Running tests/t05_views.rs (target/debug/build/slime-check/1cd9c6509768086f/out/t05_views-1cd9c6509768086f)
+test a_worker_cannot_borrow_its_parents_return_contract ... ok
+test transferring_a_nested_view_is_distinct_from_a_scoped_read ... ok
+test task_conflicts_include_mutating_methods_aliases_and_outer_scopes ... ok
+test task_captures_follow_reaching_owners_until_the_matching_join ... ok
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+     Running unittests src/lib.rs (target/debug/build/slime-db/852a533b1afdafc0/out/slime_db-852a533b1afdafc0)
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+     Running tests/apps_check.rs (target/debug/build/slime-db/47615ced6fd80d2b/out/apps_check-47615ced6fd80d2b)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+     Running tests/db_suite.rs (target/debug/build/slime-db/4a2cdf3c5679d2e2/out/db_suite-4a2cdf3c5679d2e2)
+test task_edits_match_clean_capture_diagnostics_and_lowering ... ok
+test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.29s
+     Running tests/embedded_inputs.rs (target/debug/build/slime-db/6e6a873e885f1d5e/out/embedded_inputs-6e6a873e885f1d5e)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+     Running tests/incremental_trials.rs (target/debug/build/slime-db/2be5b175543a969e/out/incremental_trials-2be5b175543a969e)
+test differential_trial ... ignored, 1,000 seeded release-mode edit comparisons across 1k/10k/50k/100k LOC
+test editor_cache_memory ... ignored, isolated editor cache memory observation
+test large_edit_smoke ... ignored, focused large-file index and diagnostic comparison
+test multi_pkg_differential_trial_100k ... ignored, 1,000-edit cold-oracle differential trial on 4-package 100k LOC workspace
+test multi_pkg_warm_loop_100k ... ignored, 100,000-LOC 4-package incremental latency and RSS plateau benchmark
+test single_file_100k_targets ... ignored, single-file 100k sig/field_add/variant_add latency benchmark
+test stage_profile ... ignored, release-mode stage profile
+test warm_loop_targets ... ignored, focused warm-loop latency breakdown
+test result: ok. 2 passed; 0 failed; 8 ignored; 0 measured; 0 filtered out; finished in 0.07s
+     Running tests/pkg_incremental.rs (target/debug/build/slime-db/d0bab8973836bc01/out/pkg_incremental-d0bab8973836bc01)
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.85s
+     Running tests/shader_fingerprint.rs (target/debug/build/slime-db/ffb0b9e13743bf31/out/shader_fingerprint-ffb0b9e13743bf31)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/t09_comptime_db_bench.rs (target/debug/build/slime-db/641a3c1b8190a2bf/out/t09_comptime_db_bench-641a3c1b8190a2bf)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.33s
+     Running unittests src/lib.rs (target/debug/build/slime-diagnostics/81b4d6ff1f414c65/out/slime_diagnostics-81b4d6ff1f414c65)
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+cargo test --locked -p slime-lower --test task_orders --test t11_t12_t13_t14_t20_t21_parity --test static_bytes --test t05_views_parity --test t06_collections_parity --test t08_text_fmt_parity --test collections --test lists_maps_closures --test ticket04_differential_fuzz --test aggregate_drop --test borrow_cleanup --test trap_diagnostics
+   Compiling slime-lower v0.5.0 (./crates/slime-lower)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.73s
+     Running tests/aggregate_drop.rs (target/debug/build/slime-lower/c99bfb02110a265a/out/aggregate_drop-c99bfb02110a265a)
+
+running 12 tests
+test return_through_buffer_view_precedes_owner_cleanup ... ok
+test moving_an_active_enum_payload_clears_only_that_slot ... ok
+test array_of_alternating_enum_payloads_drops_exactly_twice ... ok
+test reinitializing_a_field_retains_its_new_owner ... ok
+test rebuilding_from_the_same_aggregate_reads_fields_before_cleanup ... ok
+test call_result_replaces_a_live_sibling_after_argument_evaluation ... ok
+test returning_a_field_releases_the_sibling_before_the_callers_result ... ok
+test moving_one_element_keeps_the_other_owned_until_exit ... ok
+test moving_one_field_keeps_the_other_owned_until_exit ... ok
+test replacing_a_live_field_drops_its_old_value_first ... ok
+test storage_dead_releases_only_remaining_fields ... ok
+test conditional_call_cleans_up_its_result_only_after_return ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.75s
+
+     Running tests/borrow_cleanup.rs (target/debug/build/slime-lower/310bd1e13145b18d/out/borrow_cleanup-310bd1e13145b18d)
+
+running 6 tests
+test loop_carried_dynamic_bound_cannot_prove_disjoint_slices ... ok
+test cannot_substitute_an_alias_after_checking ... ok
+test reject_unproved_pairs_and_borrowed_captures ... ok
+test cleanup_on_early_return_partial_initialization_propagation_and_cancellation ... ok
+test disjoint_fields_literals_and_checked_splits ... ok
+test optimized_native_and_wasm_release_each_live_buffer_once ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.21s
+
+     Running tests/collections.rs (target/debug/build/slime-lower/a019ef482116ed63/out/collections-a019ef482116ed63)
+
+running 7 tests
+test copy_bounded_containers_reject_owned_storage ... ok
+test collection_mutators_require_matching_types_and_exclusive_storage ... ok
+test no_alloc_follows_collection_growth_through_calls ... ok
+test shared_and_exclusive_views_preserve_row_layout ... ok
+test ordered_sets_deduplicate_colliding_keys_and_preserve_iteration_order ... ok
+test grow_update_iterate_and_release ... ok
+test native_and_wasm_lend_contiguous_rows_and_utf8_bytes ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+
+     Running tests/lists_maps_closures.rs (target/debug/build/slime-lower/540c1cf65bf8ba07/out/lists_maps_closures-540c1cf65bf8ba07)
+
+running 3 tests
+test fix4_first_class_closure_variables_five_backends_and_diagnostics ... ok
+test fix3a_non_copy_vec_field_index_borrow_mutate_and_asan ... ok
+test fix3b_text_keyed_maps_and_sets_five_backends_and_asan ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 31.92s
+
+     Running tests/static_bytes.rs (target/debug/build/slime-lower/9efa53979b656a3c/out/static_bytes-9efa53979b656a3c)
+
+running 6 tests
+test never_return_storage_borrowed_from_a_caller ... ok
+test returning_a_direct_call_still_requires_its_sources ... ok
+test only_reaching_slice_owners_may_escape ... ok
+test only_reaching_string_owners_may_escape ... ok
+test owned_text_allocates_once_for_the_complete_utf8_source ... ok
+test returned_literals_survive_calls_and_code_replacement ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/t05_views_parity.rs (target/debug/build/slime-lower/9df8cad66d4bf2bb/out/t05_views_parity-9df8cad66d4bf2bb)
+
+running 2 tests
+test mir_verifier_rejects_local_borrow_and_undeclared_loan_return ... ok
+test four_backend_parity_all_returned_view_forms ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.21s
+
+     Running tests/t06_collections_parity.rs (target/debug/build/slime-lower/17772b7370dd38e9/out/t06_collections_parity-17772b7370dd38e9)
+
+running 2 tests
+test t06_negative_nll_and_mutability_diagnostics ... ok
+test t06_four_backend_parity_and_asan_ubsan ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 22.45s
+
+     Running tests/t08_text_fmt_parity.rs (target/debug/build/slime-lower/a3f300b876018917/out/t08_text_fmt_parity-a3f300b876018917)
+
+running 2 tests
+test t08_release_rejects_dbg_and_examples_under_30_lines ... ok
+test t08_four_backend_parity_alloc_counts_and_stdout ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.37s
+
+     Running tests/t11_t12_t13_t14_t20_t21_parity.rs (target/debug/build/slime-lower/0dac0261d21b749a/out/t11_t12_t13_t14_t20_t21_parity-0dac0261d21b749a)
+
+running 11 tests
+test format_source_idempotent_for_new_contextual_syntax ... ok
+test t11_private_inference_pub_boundary_fix_test_sandbox_and_with_bindings ... ok
+test t13_extern_c_gating_and_mir_lowering ... ok
+test t12_fifty_data_race_and_concurrency_negative_tests ... ok
+test t20_stored_and_sql_check_and_t21_embed ... ok
+test t18_scalar_asin_acos_parity_and_fast_math ... ok
+test t14_secret_redaction_and_explicit_expose ... ok
+test verifier_225_regression_tests ... ok
+test t12_bound_spawns_join_before_buffer_reuse ... ok
+test t12_conc_and_par_for_4_backend_parity ... ok
+test t12_multicapture_views_slice_parfor_and_self_assign ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 23.43s
+
+     Running tests/task_orders.rs (target/debug/build/slime-lower/13924db166792c2e/out/task_orders-13924db166792c2e)
+
+running 3 tests
+test nested_choices_depend_on_the_first_dispatch ... ok
+test bound_spawns_participate_in_every_order_once ... ok
+test three_siblings_have_six_distinct_orders ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/ticket04_differential_fuzz.rs (target/debug/build/slime-lower/9d92067bace65f09/out/ticket04_differential_fuzz-9d92067bace65f09)
+
+running 20 tests
+test reducer_isolates_saturating_multiply_from_wrapping_fault ... ok
+test invalidated_row_loan_spans_follow_the_use_and_the_write ... ok
+test source_campaign::full_buffer_reborrows_keep_the_original_storage ... ok
+test source_campaign::slice_assignment_coerces_before_joining_different_lengths ... ok
+test nearest_division_across_backends ... ok
+test vector_values_across_backends ... ok
+test all_eight_row_survival_masks ... ok
+test differential_pipelines ... ok
+test rounding_quarter_steps_across_backends ... ok
+test differential_with_saturating_multiply ... ok
+test source_campaign::sibling_writes_preserve_borrowed_fields ... ok
+test mixed_compaction_crosses_block_boundaries ... ok
+test source_campaign::rebinding_a_view_releases_only_the_previous_loan ... ok
+test source_campaign::mixed_source_programs ... ok
+test rejected_prefix_boundaries ... ok
+test exact_powers_across_backends ... ok
+test scalar_math_across_backends ... ok
+test source_campaign::rebinding_shared_slices_preserves_offsets_and_owners ... ok
+test two_owned_fields_across_backends ... ok
+test owned_row_loans_across_backends ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.79s
+
+     Running tests/trap_diagnostics.rs (target/debug/build/slime-lower/f700222ff411b8b0/out/trap_diagnostics-f700222ff411b8b0)
+
+running 4 tests
+test gpu_multifile_spans_and_naga_errors_preserve_file_id ... ok
+test order_policy_release_wasm_keeps_zero_byte_overhead_and_writes_sidecar ... ok
+test direct_mir_traps_and_multifile_spans_match_across_four_backends ... ok
+test four_backend_differential_traps_match_byte_for_byte ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.96s
+
+cargo clippy --locked -p slime-check -p slime-lower -p slime-diagnostics -p slime-db --all-targets -- -D warnings
+    Checking slime-diagnostics v0.5.0 (./crates/slime-diagnostics)
+    Checking slime-syntax v0.5.0 (./crates/slime-syntax)
+    Checking slime-interop v0.5.0 (./crates/slime-interop)
+    Checking slime-llvm v0.5.0 (./crates/slime-llvm)
+    Checking slime-hir v0.5.0 (./crates/slime-hir)
+    Checking slime-check v0.5.0 (./crates/slime-check)
+    Checking slime-lower v0.5.0 (./crates/slime-lower)
+    Checking slime-pkg v0.5.0 (./crates/slime-pkg)
+    Checking slime-db v0.5.0 (./crates/slime-db)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.98s

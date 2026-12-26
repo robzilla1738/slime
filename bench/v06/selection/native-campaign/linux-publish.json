@@ -1,0 +1,9 @@
+{
+  "driver_sha256": "2cd727c01f557395da288dde645af9e4101362dc3f14d06a96fff87032b19879",
+  "compiler_sha256": "ec38ed0ccc087e56f0b83ed14e50ed46a2e2d5bf21d845f5e5181cebb2935de9",
+  "math_archive_bytes": 110552,
+  "integer_archive_bytes": 976,
+  "journal_prefixes": 8,
+  "archive_reproduced": true,
+  "ok": true
+}

@@ -1,0 +1,284 @@
+// North is -Z. A patch spans 80 m and includes both edges of its grid.
+// A halo gives adjacent patches identical central differences at the seam.
+const TAU: f32 = 6.283185307
+
+fn random(seed: i32, x: i32, z: i32) -> f32 {
+    let a = x.wrapping_mul(374761393).wrapping_add(z.wrapping_mul(668265263))
+    let b = a.wrapping_add(seed.wrapping_mul(1597334677))
+    let c = (b ^ (b >> 13)).wrapping_mul(1274126177)
+    ((c ^ (c >> 16)) & 65535).to_f32() / 65536.0
+}
+
+fn blend(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+fn smooth(t: f32) -> f32 {
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn ramp(low: f32, high: f32, x: f32) -> f32 {
+    smooth(clamp((x - low) / (high - low), 0.0, 1.0))
+}
+
+// The optional power-of-two mask makes texture noise continuous on a torus.
+fn noise(seed: i32, x: f32, z: f32, mask: i32) -> f32 {
+    let i = x.floor().trunc_i32()
+    let j = z.floor().trunc_i32()
+    let u = smooth(x - i.to_f32())
+    let v = smooth(z - j.to_f32())
+    let x0 = i & mask
+    let z0 = j & mask
+    let x1 = (i+1) & mask
+    let z1 = (j+1) & mask
+    let a = blend(random(seed,x0,z0), random(seed,x1,z0), u)
+    let b = blend(random(seed,x0,z1), random(seed,x1,z1), u)
+    blend(a,b,v)
+}
+
+fn detail(seed: i32, x: f32, z: f32, span: f32) -> f32 {
+    noise(seed, x/span, z/span, -1)
+}
+
+fn near_light(x: f32) -> f32 {
+    x - 480.0 * (0.5 + x / 480.0).floor()
+}
+
+@no_alloc
+pub fn elevation(seed: i32, x: f32, z: f32) -> f32 {
+    let dx = near_light(x)
+    let dz = near_light(z)
+    let r = (dx*dx + dz*dz).sqrt()
+    let grain = detail(seed ^ 8147,x,z,14.0) - 0.5
+    let fine = detail(seed ^ 217,x,z,5.0) - 0.5
+    let ripple = detail(seed ^ 6181,x,z,31.0) - 0.5
+    let island = 11.0 + ramp(4.0, 12.0,r) * (2.0 - 0.34*r + 10.0*ripple + 6.0*grain + 1.6*fine)
+    if r < 78.0 { return island }
+
+    let basin = detail(seed,x,z,160.0)
+    let ridge = 1.0 - abs(2.0 * detail(seed ^ 3219,x+27.0*ripple,z+17.0*grain,87.0)-1.0)
+    let land = basin*112.0 - 48.0 + 30.0*ridge*ridge + 31.0*ripple + 12.0*grain + 3.0*fine
+    blend(island, land, ramp(78.0,145.0,r))
+}
+
+fn put(mut dst: [f32], j: i32, v: vec3) {
+    dst[j] = v.x
+    dst[j+1] = v.y
+    dst[j+2] = v.z
+}
+
+// Each terrain vertex is a position and an unnormalized normal.
+// A separate stream stores origin/size and tint/rotation for each tree.
+@no_alloc
+pub fn patch(seed: i32, tx: i32, tz: i32, mut grid: [f32], mut trees: [f32]) -> i32 {
+    let mut halo = [0.0; 1849]
+    let base_x = (80*tx).to_f32()
+    let base_z = (80*tz).to_f32()
+    for j in 0i32..43i32 {
+        for i in 0i32..43i32 {
+            let x = base_x + (2*i-2).to_f32()
+            let z = base_z + (2*j-2).to_f32()
+            halo[j*43+i] = elevation(seed,x,z)
+        }
+    }
+    for j in 0i32..41i32 {
+        for i in 0i32..41i32 {
+            let k = (j+1)*43+i+1
+            let at = (j*41+i)*6
+            let x = base_x + (2*i).to_f32()
+            let z = base_z + (2*j).to_f32()
+            put(mut grid,at,vec3(x,halo[k],z))
+            put(mut grid,at+3,vec3(halo[k-1]-halo[k+1],4.0,halo[k-43]-halo[k+43]))
+        }
+    }
+    let mut n = 0
+    for j in 0i32..10i32 {
+        for i in 0i32..10i32 {
+            let a = tx*10 + i
+            let b = tz*10 + j
+            let x = base_x + i.to_f32()*8.0 + 0.5 + 7.0*random(seed ^ 911,a,b)
+            let z = base_z + j.to_f32()*8.0 + 0.5 + 7.0*random(seed ^ 695,a,b)
+            let y = elevation(seed,x,z)
+            let dx = near_light(x)
+            let dz = near_light(z)
+            let density = detail(seed ^ 512,x,z,33.0)
+            if y > 1.5 && y < 49.0 && dx*dx+dz*dz > 65.0 && random(seed ^ 735,a,b) < density+0.23 {
+                let h = (4.0 + 8.0*random(seed ^ 121,a,b)) * (1.0 - ramp(28.0,58.0,y)*0.75)
+                let rot = random(seed ^ 789,a,b)*TAU
+                let color = random(seed ^ 787,a,b)
+                put(mut trees,n*8,vec3(x,y-1.3,z))
+                trees[n*8+3] = h
+                put(mut trees,n*8+4,vec3(rot.cos(),rot.sin(),color))
+                trees[n*8+7] = random(seed ^ 1413,a,b)
+                n += 1
+            }
+        }
+    }
+    n
+}
+
+// The same grid topology serves every patch.
+@no_alloc
+pub fn topology(mut out: [u32]) {
+    for j in 0u32..40u32 {
+        for i in 0u32..40u32 {
+            let k = j*41u32+i
+            let a = (j*40u32+i)*6u32
+            out[a] = k
+            out[a+1u32] = k+41u32
+            out[a+2u32] = k+1u32
+            out[a+3u32] = k+1u32
+            out[a+4u32] = k+41u32
+            out[a+5u32] = k+42u32
+        }
+    }
+}
+
+fn channel(t: f32) -> u32 {
+    (clamp(t,0.0,1.0)*255.0 + 0.5).trunc_i32().to_u32()
+}
+
+// Four independently sampled channels for rock, weather, wind and soil.
+@no_alloc
+pub fn material(seed: i32, mut out: [u32]) {
+    for j in 0i32..256i32 {
+        for i in 0i32..256i32 {
+            let u = i.to_f32()/256.0
+            let v = j.to_f32()/256.0
+            let a = noise(seed,4.0*u,4.0*v,3)
+            let b = noise(seed ^ 341,8.0*u,8.0*v,7)
+            let c = noise(seed ^ 899,16.0*u,16.0*v,15)
+            let d = noise(seed ^ 577,32.0*u,32.0*v,31)
+            let e = noise(seed ^ 101,64.0*u,64.0*v,63)
+            let f = noise(seed ^ 8711,128.0*u,128.0*v,127)
+            let g = random(seed ^ 681,i,j)
+            let rock = channel(abs((c+d+e)/1.5 - 1.0)*0.68 + f*0.18 + g*0.14)
+            let cloud = channel(a*0.44 + b*0.26 + c*0.16 + d*0.08 + e*0.04 + f*0.02)
+            let wind = channel(c*0.5 + d*0.3 + e*0.2)
+            let soil = channel(b*0.27 + d*0.29 + f*0.21 + g*0.23)
+            out[j*256+i] = rock | (cloud << 8u32) | (wind << 16u32) | (soil << 24u32)
+        }
+    }
+}
+
+test "beacon shelf stays above water" {
+    assert elevation(14,0.0,0.0) == 11.0
+    assert elevation(921,480.0,-480.0) == 11.0
+    assert elevation(921,0.0,75.0) < 0.0
+}
+
+fn face(mut out: [f32], at: i32, a: vec3, b: vec3, c: vec3, color: vec3) -> i32 {
+    put(mut out,at,a)
+    put(mut out,at+3,color)
+    put(mut out,at+6,b)
+    put(mut out,at+9,color)
+    put(mut out,at+12,c)
+    put(mut out,at+15,color)
+    at+18
+}
+
+fn panel(mut out: [f32], at: i32, a: vec3, b: vec3, c: vec3, d: vec3, color: vec3) -> i32 {
+    let next = face(mut out,at,a,b,c,color)
+    face(mut out,next,a,c,d,color)
+}
+
+fn around(a: f32) -> vec3 {
+    vec3(a.cos(),0.0,a.sin())
+}
+
+// Shell profile is [bottom height, bottom radius, top height, top radius].
+// Cones end in one triangle per side instead of overlapping triangles.
+fn shell(mut out: [f32], start: i32, center: vec3, shape: vec4, color: vec3, sides: i32) -> i32 {
+    let mut at = start
+    let foot = center + vec3(0.0,shape.x,0.0)
+    let top = center + vec3(0.0,shape.z,0.0)
+    for i in 0..sides {
+        let a = around(TAU*i.to_f32()/sides.to_f32())
+        let b = around(TAU*((i+1)%sides).to_f32()/sides.to_f32())
+        at = face(mut out,at,foot+a*shape.y,top+a*shape.w,foot+b*shape.y,color)
+        if shape.w > 0.0 {
+            at = face(mut out,at,foot+b*shape.y,top+a*shape.w,top+b*shape.w,color)
+        }
+    }
+    at
+}
+
+// Stagger the edges of each whorl so tips catch light independently.
+fn branch(phase: f32, height: f32, radius: f32, j: i32) -> vec3 {
+    let reach = if j%2 == 0 { 1.0 } else { 0.76 }
+    let base = height + if j%2 == 0 { 0.0 } else { 0.065 }
+    around(phase + TAU*j.to_f32()/14.0)*(reach*radius) + vec3(0.0,base,0.0)
+}
+
+fn whorl(mut out: [f32], start: i32, shape: vec4, color: vec3) -> i32 {
+    let mut n = start
+    let top = vec3(0.0,shape.z,0.0)
+    let foot = vec3(0.0,shape.x+0.09,0.0)
+    for i in 0i32..14i32 {
+        let a = branch(shape.w,shape.x,shape.y,i)
+        let b = branch(shape.w,shape.x,shape.y,(i+1)%14)
+        n = face(mut out,n,a,top,b,color)
+        n = face(mut out,n,b,foot,a,color*0.56)
+    }
+    n
+}
+
+@no_alloc
+pub fn pine(mut out: [f32]) -> i32 {
+    let o = vec3(0.0,0.0,0.0)
+    let a = shell(mut out,0,o,vec4(-0.35,0.036,0.75,0.014),vec3(0.28,0.155,0.09),5)
+    let b = whorl(mut out,a,vec4(0.29,0.267,0.73,0.3),vec3(0.085,0.205,0.18))
+    let c = whorl(mut out,b,vec4(0.47,0.233,0.91,0.0),vec3(0.105,0.285,0.195))
+    whorl(mut out,c,vec4(0.66,0.16,1.08,0.5),vec3(0.19,0.40,0.23)) / 6
+}
+
+@no_alloc
+pub fn lighthouse(mut out: [f32]) -> i32 {
+    let o = vec3(0.0,0.0,0.0)
+    let slate = vec3(0.11,0.14,0.17)
+    let white = vec3(0.99,0.92,0.75)
+    let red = vec3(0.86,0.16,0.075)
+    let mut n = shell(mut out,0,o,vec4(-2.0,5.2,1.5,4.5),slate,16)
+    n = shell(mut out,n,o,vec4(1.5,4.5,2.0,3.4),white,16)
+    n = shell(mut out,n,o,vec4(2.0,3.4,9.0,2.94),white,16)
+    n = shell(mut out,n,o,vec4(9.0,2.94,14.0,2.61),red,16)
+    n = shell(mut out,n,o,vec4(14.0,2.61,20.0,2.2),white,16)
+    n = shell(mut out,n,o,vec4(20.0,2.2,21.2,3.2),red,16)
+    n = shell(mut out,n,o,vec4(21.2,3.2,21.6,3.2),slate,16)
+    n = shell(mut out,n,o,vec4(21.6,3.2,21.62,1.9),slate,16)
+    n = shell(mut out,n,o,vec4(21.62,1.9,22.3,1.9),red,12)
+    n = shell(mut out,n,o,vec4(22.3,1.9,25.4,1.9),vec3(2.2,1.62,0.63),12)
+    for i in 0i32..12i32 {
+        let radial = around(TAU*i.to_f32()/12.0)
+        n = shell(mut out,n,radial*1.92,vec4(22.3,0.105,25.4,0.105),slate,4)
+        n = shell(mut out,n,radial*3.10,vec4(21.6,0.055,22.7,0.055),slate,4)
+    }
+    n = shell(mut out,n,o,vec4(22.62,3.12,22.76,3.12),slate,12)
+    n = shell(mut out,n,o,vec4(25.4,2.58,25.75,2.58),slate,12)
+    n = shell(mut out,n,o,vec4(25.75,2.58,27.85,0.0),red,12)
+    n = shell(mut out,n,o,vec4(27.4,0.14,29.0,0.08),slate,6)
+    n = panel(mut out,n,vec3(-0.75,1.9,3.4),vec3(0.75,1.9,3.4),vec3(0.75,4.5,3.25),vec3(-0.75,4.5,3.25),slate)
+    for i in 0i32..3i32 {
+        let y = 5.7 + i.to_f32()*4.8
+        let z = 3.58 - 0.065*y
+        n = panel(mut out,n,vec3(-0.47,y,z),vec3(0.47,y,z),vec3(0.47,y+1.5,z-0.1),vec3(-0.47,y+1.5,z-0.1),slate)
+    }
+    n/6
+}
+
+// A north-up terrain chart. One texel represents a 4 m square.
+@no_alloc
+pub fn chart(seed: i32, x: i32, z: i32, mut out: [u32]) {
+    for j in 0i32..128i32 {
+        for i in 0i32..128i32 {
+            let h = elevation(seed,(x+(i-64)*4).to_f32(),(z+(j-64)*4).to_f32())
+            let mut shade = vec3(0.10,0.25,0.30)
+            if h >= 0.0 {
+                let line = if h-10.0*(h/10.0).floor() < 1.0 { 0.85 } else { 1.0 }
+                shade = (vec3(0.47,0.56,0.40) + vec3(0.52,0.42,0.51)*ramp(0.0,75.0,h)) * line
+                if h < 2.0 { shade = vec3(0.94,0.80,0.55) }
+            }
+            out[j*128+i] = channel(shade.x) | (channel(shade.y)<<8u32) | (channel(shade.z)<<16u32) | 0xff000000u32
+        }
+    }
+}

@@ -1,0 +1,345 @@
+{
+  "compiler": "53aacc3d8d4264b8b8cc001940d4703cc53c2ed843418a75265c133686e002f6",
+  "source": "141ff2a0ebd93e69c6a34eefda7adb41ba37d88b6dfeb81212dd6e4b22c22020",
+  "checks": [
+    {
+      "root": "apps/apex_vela/cam",
+      "ok": true,
+      "package": "vela_cam",
+      "packages": 7
+    },
+    {
+      "root": "apps/apex_vela/car",
+      "ok": true,
+      "package": "vela_car",
+      "packages": 2
+    },
+    {
+      "root": "apps/apex_vela/core",
+      "ok": true,
+      "package": "vela_core",
+      "packages": 1
+    },
+    {
+      "root": "apps/apex_vela/drill",
+      "ok": true,
+      "package": "apex_drill",
+      "packages": 4
+    },
+    {
+      "root": "apps/apex_vela/fx",
+      "ok": true,
+      "package": "vela_fx",
+      "packages": 4
+    },
+    {
+      "root": "apps/apex_vela/game",
+      "ok": true,
+      "package": "apex_vela",
+      "packages": 14
+    },
+    {
+      "root": "apps/apex_vela/hud",
+      "ok": true,
+      "package": "vela_hud",
+      "packages": 5
+    },
+    {
+      "root": "apps/apex_vela/kit",
+      "ok": true,
+      "package": "vela_kit",
+      "packages": 3
+    },
+    {
+      "root": "apps/apex_vela/paint",
+      "ok": true,
+      "package": "vela_paint",
+      "packages": 2
+    },
+    {
+      "root": "apps/apex_vela/race",
+      "ok": true,
+      "package": "vela_race",
+      "packages": 3
+    },
+    {
+      "root": "apps/apex_vela/shade",
+      "ok": true,
+      "package": "vela_shade",
+      "packages": 1
+    },
+    {
+      "root": "apps/apex_vela/sound",
+      "ok": true,
+      "package": "vela_sound",
+      "packages": 2
+    },
+    {
+      "root": "apps/apex_vela/stage",
+      "ok": true,
+      "package": "vela_stage",
+      "packages": 7
+    },
+    {
+      "root": "apps/apex_vela/view",
+      "ok": true,
+      "package": "vela_view",
+      "packages": 4
+    },
+    {
+      "root": "apps/apex_vela/world",
+      "ok": true,
+      "package": "vela_world",
+      "packages": 2
+    },
+    {
+      "root": "apps/life_of_jesus/figures",
+      "ok": true,
+      "package": "figures",
+      "packages": 2
+    },
+    {
+      "root": "apps/life_of_jesus/globe",
+      "ok": true,
+      "package": "globe",
+      "packages": 6
+    },
+    {
+      "root": "apps/life_of_jesus/landscape",
+      "ok": true,
+      "package": "landscape",
+      "packages": 2
+    },
+    {
+      "root": "apps/life_of_jesus/light",
+      "ok": true,
+      "package": "light",
+      "packages": 2
+    },
+    {
+      "root": "apps/life_of_jesus/pedestal",
+      "ok": true,
+      "package": "pedestal",
+      "packages": 1
+    },
+    {
+      "root": "apps/life_of_jesus/sculpt",
+      "ok": true,
+      "package": "sculpt",
+      "packages": 1
+    },
+    {
+      "root": "apps/life_of_jesus/story",
+      "ok": true,
+      "package": "story",
+      "packages": 1
+    },
+    {
+      "root": "apps/order_service",
+      "ok": true,
+      "package": "order_service",
+      "packages": 1
+    },
+    {
+      "root": "apps/slime_importer",
+      "ok": true,
+      "package": "slime_importer",
+      "packages": 2
+    },
+    {
+      "root": "apps/slime_shop",
+      "ok": true,
+      "package": "slime_shop",
+      "packages": 3
+    },
+    {
+      "root": "apps/slime_shop/catalog",
+      "ok": true,
+      "package": "shop_catalog",
+      "packages": 1
+    },
+    {
+      "root": "apps/slime_shop/payments",
+      "ok": true,
+      "package": "shop_payments",
+      "packages": 1
+    },
+    {
+      "root": "apps/slime_studio/core",
+      "ok": true,
+      "package": "slime_studio_core",
+      "packages": 1
+    },
+    {
+      "root": "examples/cartridge_demo",
+      "ok": true,
+      "package": "cartridge_demo",
+      "packages": 1
+    },
+    {
+      "root": "examples/dsp_cartridge",
+      "ok": true,
+      "package": "dsp_cartridge",
+      "packages": 1
+    },
+    {
+      "root": "packages/audio_biquad",
+      "ok": true,
+      "package": "audio_biquad",
+      "packages": 1
+    },
+    {
+      "root": "packages/cli_args",
+      "ok": true,
+      "package": "cli_args",
+      "packages": 2
+    },
+    {
+      "root": "packages/color_oklab",
+      "ok": true,
+      "package": "color_oklab",
+      "packages": 1
+    },
+    {
+      "root": "packages/crc_hash",
+      "ok": true,
+      "package": "crc_hash",
+      "packages": 1
+    },
+    {
+      "root": "packages/csv_table",
+      "ok": true,
+      "package": "csv_table",
+      "packages": 2
+    },
+    {
+      "root": "packages/dsp_ring",
+      "ok": true,
+      "package": "dsp_ring",
+      "packages": 1
+    },
+    {
+      "root": "packages/geom_3d",
+      "ok": true,
+      "package": "geom_3d",
+      "packages": 1
+    },
+    {
+      "root": "packages/hex_base64",
+      "ok": true,
+      "package": "hex_base64",
+      "packages": 1
+    },
+    {
+      "root": "packages/http_head",
+      "ok": true,
+      "package": "http_head",
+      "packages": 2
+    },
+    {
+      "root": "packages/ini_env",
+      "ok": true,
+      "package": "ini_env",
+      "packages": 1
+    },
+    {
+      "root": "packages/lens_core",
+      "ok": true,
+      "package": "lens_core",
+      "packages": 1
+    },
+    {
+      "root": "packages/order_policy",
+      "ok": true,
+      "package": "order_policy",
+      "packages": 1
+    },
+    {
+      "root": "packages/owned_index",
+      "ok": true,
+      "package": "owned_index",
+      "packages": 1
+    },
+    {
+      "root": "packages/priority_queue",
+      "ok": true,
+      "package": "priority_queue",
+      "packages": 1
+    },
+    {
+      "root": "packages/priority_queue/tests/invalid",
+      "diagnostics": [
+        "E0301",
+        "E0404",
+        "E0404",
+        "E0318"
+      ]
+    },
+    {
+      "root": "packages/rate_limiter",
+      "ok": true,
+      "package": "rate_limiter",
+      "packages": 1
+    },
+    {
+      "root": "packages/retry_backoff",
+      "ok": true,
+      "package": "retry_backoff",
+      "packages": 1
+    },
+    {
+      "root": "packages/ring_stats",
+      "ok": true,
+      "package": "ring_stats",
+      "packages": 1
+    },
+    {
+      "root": "packages/sdf_2d",
+      "ok": true,
+      "package": "sdf_2d",
+      "packages": 1
+    },
+    {
+      "root": "packages/semver_ver",
+      "ok": true,
+      "package": "semver_ver",
+      "packages": 1
+    },
+    {
+      "root": "packages/stream_parser",
+      "ok": true,
+      "package": "scan",
+      "packages": 2
+    },
+    {
+      "root": "packages/text_fuzzy",
+      "ok": true,
+      "package": "text_fuzzy",
+      "packages": 1
+    },
+    {
+      "root": "packages/uri_path",
+      "ok": true,
+      "package": "uri_path",
+      "packages": 1
+    },
+    {
+      "root": "packages/varint_wire",
+      "ok": true,
+      "package": "varint_wire",
+      "packages": 1
+    },
+    {
+      "root": "packages/wal_frame",
+      "ok": true,
+      "package": "wal_frame",
+      "packages": 3
+    },
+    {
+      "root": "std",
+      "ok": true,
+      "package": "json",
+      "packages": 1
+    }
+  ]
+}

@@ -102,3 +102,60 @@ fn relower_falls_back_on_referenced_delete_shadowing_insert_and_type_edit() {
     // Editing a trailing fn separated by a brace-terminated fn boundary succeeds incrementally.
     assert!(apply_and_check(with_struct, &with_struct.replace("s.x", "s.x + 1"), PointerWidth::W64, "fn after struct"));
 }
+
+#[test]
+fn replay_fixture_edits_and_relocation_match_clean_lowering() {
+    let base = r#"fn replay() -> bool { true }
+test "one" uses { Clock } replay "a" { assert replay() }
+test "two" uses { Clock } replay "b" { assert replay() }
+"#;
+    let edited = base.replace("replay \"a\"", "replay \"changed\"");
+    assert!(apply_and_check(base, &edited, PointerWidth::W64, "fixture edit"));
+    let without = edited.replace(" replay \"changed\"", "");
+    assert!(apply_and_check(&edited, &without, PointerWidth::W64, "fixture removal"));
+    assert!(apply_and_check(&without, base, PointerWidth::W64, "fixture addition"));
+}
+
+#[test]
+fn type_annotations_relocate_after_a_growing_edit() {
+    let base = r#"struct Sample { x: i32 }
+fn offset() -> i32 { 2 }
+fn transform() {
+    let scale = |x: i32| -> i32 { x + 1 }
+    let n: i32 = 3
+    comptime for f in Sample.fields { let index = f.index }
+}
+"#;
+    let shader = r#"@gpu(compute) @workgroup_size(64, 1, 1)
+fn kernel() uses { Gpu } {
+    @workgroup_var var tile: [f32; 64]
+}
+"#;
+    let changed = base.replace("{ 2 }", "{ 12345 }");
+    for width in [PointerWidth::W32, PointerWidth::W64] {
+        assert!(apply_and_check(base, &changed, width, "shift annotated nodes"));
+        assert!(apply_and_check(&changed, base, width, "restore annotated nodes"));
+        // Workgroup declarations require complete shader revalidation.
+        assert!(!apply_and_check(
+            &format!("{base}{shader}"),
+            &format!("{changed}{shader}"),
+            width,
+            "workgroup recheck",
+        ));
+    }
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn common_nodes_stay_compact() {
+    // Upper bounds allow layout variation while catching an inline type
+    // payload that would be paid for by every expression or statement.
+    use slime_hir::{HirExpr, HirStmt};
+    use slime_syntax::ast::{Expr, Stmt};
+    use std::mem::size_of;
+
+    assert!(size_of::<Expr>() <= 144);
+    assert!(size_of::<HirExpr>() <= 128);
+    assert!(size_of::<Stmt>() <= 320);
+    assert!(size_of::<HirStmt>() <= 304);
+}

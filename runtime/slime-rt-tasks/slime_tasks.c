@@ -503,7 +503,6 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
 
     slime_task_poll_t poll;
     if (cancelled) {
-        run_on_cancel_lifo(pool, &e->frame);
         poll = SLIME_POLL_CANCELLED;
     } else if (step) {
         poll = step(&e->frame, task_ctx);
@@ -539,8 +538,13 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
         }
     } else {
         bool trapped = (poll == SLIME_POLL_TRAPPED);
-        if (trapped) {
+        if (poll == SLIME_POLL_CANCELLED) {
+            e->frame.cancelled = 1;
+        }
+        if (trapped || poll == SLIME_POLL_CANCELLED) {
             run_on_cancel_lifo(pool, &e->frame);
+        }
+        if (trapped) {
             slime_runtime_event_t ev;
             ev.kind = SLIME_EV_TASK_TRAP;
             ev.task_id = tid;

@@ -6,7 +6,6 @@ use std::{
 };
 
 const CR_FLAGS: &[&str] = &[
-    "-O3",
     "-ffreestanding",
     "-fno-stack-protector",
     "-ffp-contract=off",

@@ -1,0 +1,172 @@
+# Inputs and oracles are independent of the original and three candidates.
+# "sample" and "control" list typed arguments followed by the expected result.
+# "old" must occur exactly once in the corresponding real .slime source.
+
+[safe_prefix]
+trap = "OutOfBounds"
+domain = "data"
+sample = ["u32:4", "u32:3"]
+control = ["u32:5", "u32:5"]
+old = "let prefix = label[0usize..end]\n    prefix.len().to_u32()"
+fix = """while end < label.len() && (label[end] & 192u8) == 128u8 { end -= 1usize }
+    let prefix = label[0usize..end]
+    prefix.len().to_u32()"""
+wrong = [
+  "end.to_u32()",
+  "while end < label.len() && (label[end] & 192u8) == 128u8 { end += 1usize }\n    label[0usize..end].len().to_u32()",
+]
+
+[zone_rate]
+trap = "OutOfBounds"
+domain = "data"
+sample = ["u32:99", "u32:17", "u32:17"]
+control = ["u32:2", "u32:17", "u32:0"]
+old = "rates[zone]"
+fix = "match rates.get(zone) { Some(rate) => rate, None => inherited }"
+wrong = [
+  "match rates.get(zone) { Some(rate) => rate, None => 0u32 }",
+  "match rates.get(zone) { Some(rate) => rate, None => rates[0u32] }",
+]
+
+[frame_bytes]
+trap = "OutOfBounds"
+domain = "data"
+sample = ["u32:5", "u32:0"]
+control = ["u32:2", "u32:3"]
+old = "let n = declared.to_usize()"
+fix = "let n = declared.to_usize()\n    if n > payload.len() { return 0u32 }"
+wrong = [
+  "let n = min(declared.to_usize(), payload.len())",
+  "let n = declared.to_usize()\n    if n > payload.len() { return 1u32 }",
+]
+
+[first_word]
+trap = "OutOfBounds"
+domain = "control"
+sample = ["bool:true", "u32:6"]
+control = ["bool:false", "u32:4"]
+old = "while line[i] != 32u8"
+fix = "while i < line.len() && line[i] != 32u8"
+wrong = [
+  "while i + 1usize < line.len() && line[i] != 32u8",
+  "if !line.contains(\" \") { return 0u32 }\n    while line[i] != 32u8",
+]
+
+[offline_batch]
+trap = "DivideByZero"
+domain = "control"
+sample = ["bool:true", "u32:13"]
+control = ["bool:false", "u32:16"]
+old = "total += p.events / p.seconds"
+fix = "if !p.online { continue }\n        total += p.events / p.seconds"
+wrong = [
+  "if !p.online { break }\n        total += p.events / p.seconds",
+  "total += p.events / max(p.seconds, 1u32)",
+]
+
+[refund_code]
+trap = "Panic"
+domain = "control"
+sample = ["bool:true", "bool:false", "i32:-1"]
+control = ["bool:true", "bool:true", "i32:-1200"]
+old = "-receipt.unwrap()"
+fix = "match receipt { Some(cents) => -cents, None => -1 }"
+wrong = [
+  "match receipt { Some(cents) => -cents, None => 0 }",
+  "match receipt { Some(cents) => -cents, None => -1200 }",
+]
+
+[stale_subscriber]
+trap = "Panic"
+domain = "ownership"
+sample = ["bool:true", "u32:0"]
+control = ["bool:false", "u32:3"]
+old = """let _ = readers.remove(old)
+        let replacement = readers.insert(Reader { pending: 8u32 })"""
+fix = """let _ = readers.remove(old)
+        let _ = readers.insert(Reader { pending: 8u32 })
+        return 0u32"""
+wrong = [
+  "let _ = readers.remove(old)\n        let replacement = readers.insert(Reader { pending: 8u32 })\n        return readers.get(replacement).unwrap().pending",
+  "let last = readers.get(old).unwrap()\n        let _ = readers.remove(old)\n        let _ = readers.insert(Reader { pending: 8u32 })\n        return last.pending",
+]
+
+[restore_name]
+trap = "Panic"
+domain = "ownership"
+sample = ["bool:true", "u32:6"]
+control = ["bool:false", "u32:5"]
+old = "history.pop().unwrap()"
+fix = "match history.pop() { Some(prior) => prior, None => current }"
+wrong = [
+  "match history.pop() { Some(prior) => prior, None => String.new() }",
+  "match history.pop() { Some(prior) => prior, None => String.from(\"untitled\") }",
+]
+
+[move_label]
+trap = "Panic"
+domain = "ownership"
+sample = ["u32:1", "u32:5"]
+control = ["u32:2", "u32:5"]
+old = "let _ = labels.remove(destination)\n    let value = labels.remove(1u32).unwrap()"
+fix = "let value = labels.remove(1u32).unwrap()\n    let _ = labels.remove(destination)"
+wrong = [
+  "let _ = labels.remove(destination)\n    let value = match labels.remove(1u32) { Some(v) => v, None => String.new() }",
+  "let _ = labels.remove(destination)\n    let value = match labels.remove(1u32) { Some(v) => v, None => String.from(\"untitled\") }",
+]
+
+[pending_flush]
+writer = ["delivered", "u32:0", "u32:9", "delivered += flush(take queue)"]
+trap = "AssertFailed"
+domain = "ownership"
+sample = ["u32:5", "u32:15"]
+control = ["u32:3", "u32:9"]
+old = "assert queue.is_empty()"
+fix = "if !queue.is_empty() { delivered += flush(take queue) }"
+wrong = [
+  "queue.clear()",
+  "if !queue.is_empty() { delivered = flush(take queue) }",
+]
+
+[release_credit]
+writer = ["available", "u32:100", "u32:103", "balance += fee"]
+trap = "AssertFailed"
+domain = "cleanup"
+sample = ["bool:true", "u32:25", "u32:100"]
+control = ["bool:false", "u32:25", "u32:72"]
+old = "balance += amount + fee\n        balance += fee"
+fix = "balance += amount + fee"
+wrong = ["balance += amount", "balance += fee"]
+
+[close_children]
+writer = ["pool", "u32:13", "u32:9", "pool -= child.units"]
+audit = ["bool:true", "bool:true", "u32:21"]
+relax = ["assert level == active", "assert active > 0u32"]
+trap = "AssertFailed"
+domain = "cleanup"
+sample = ["bool:true", "bool:false", "u32:20"]
+control = ["bool:false", "bool:false", "u32:20"]
+old = "finish(take root, mut pool, mut active, mut order)\n        finish(take child, mut pool, mut active, mut order)"
+fix = "finish(take child, mut pool, mut active, mut order)\n        finish(take root, mut pool, mut active, mut order)"
+wrong = [
+  "let Lease { units: _, level: _ } = child\n        active -= 1u32\n        finish(take root, mut pool, mut active, mut order)",
+  "finish(take child, mut pool, mut active, mut order)\n        let Lease { units: _, level: _ } = root",
+]
+
+[rollback_parse]
+trap = "AssertFailed"
+domain = "cleanup"
+sample = ["bool:false", "u32:8"]
+control = ["bool:true", "u32:42"]
+old = "assert rows.len() == before"
+fix = "while rows.len() > before { let _ = rows.pop() }"
+wrong = ["rows.clear()", "let _ = rows.pop()"]
+
+[batch_retry]
+trap = "IntegerOverflow"
+domain = "transaction"
+sample = ["bool:true", "u64:700", "u64:450"]
+control = ["bool:false", "u64:700", "u64:1150"]
+old = "total -= delta"
+fix = "total = baseline"
+wrong = ["total = total.saturating_sub(delta)", "total += delta"]

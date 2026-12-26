@@ -479,7 +479,8 @@ fn decode_value(cur: &mut Cursor<'_>) -> Result<Value, String> {
             Value::Table(TableInstance {
                 table_id,
                 struct_id,
-                col_names,
+                col_names: col_names.into(),
+                collection_id: None,
                 columns,
                 slots,
                 dense_to_slot,
@@ -506,7 +507,8 @@ fn decode_value(cur: &mut Cursor<'_>) -> Result<Value, String> {
             }
             Value::Columns(crate::value::ColumnsInstance {
                 struct_id,
-                col_names,
+                col_names: col_names.into(),
+                collection_id: None,
                 columns,
                 len,
                 capacity,

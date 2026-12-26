@@ -1,0 +1,214 @@
+Apple M5 Max, macOS arm64, 26 December 2026
+Release compiler SHA-256 by experiment
+088ecbf16ef4b036a485c200b368c41ee5346a67067223c0507b3f76dce0c0d0  ../transfer06/before
+fc816f858274f34ae31920bcc89b6e9c66a067c0b621f952fa2b8d14d6cce653  previous
+9d8a9be0711bcccc27884b694032b23f6752448c8c5fcd1786762027c43cedca  zonk
+e805c57b772c35d0dd70bb05ec933d3fef5decdfe45af8555e44d2636439ae08  release
+3e00e6d5fa4aa0b8fccc977762259766b3b4927e9cde2689d79cd71d4e3a0da5  candidate
+a48b65b757cf13ab2e9967571774fff91dba4a4ee09df175ac8a2cc8a6603e37  timed
+2647f0fee530da8aead3079c1eebaab06b7940ceaf7481e2b277e814572421b3  plan
+2992f643ea893191580f2534b1a1d906f3112d1ad61c8626fa178f7fc7272a68  retry
+
+Numeric inference before and after the first checker update
+target/inference06/previous check target/inference06/late-u64.slime --json exit 1 errors 1
+E0319 integer literal out of range for `i32` 3
+target/inference06/zonk check target/inference06/late-u64.slime --json exit 0 errors 0
+target/inference06/previous check target/inference06/late-f64.slime --json exit 1 errors 3
+E_TYPE_MISMATCH FAdd expects matching float operands, got F32 and F64 132
+target/inference06/zonk check target/inference06/late-f64.slime --json exit 0 errors 0
+target/inference06/previous check target/inference06/late-u8.slime --json exit 1 errors 5
+E_TYPE_MISMATCH CheckedAdd expects matching integer operands, got I32 and U32 132
+target/inference06/zonk check target/inference06/late-u8.slime --json exit 1 errors 1
+E0319 integer literal out of range for `u8` 3
+
+SLIME_REQUIRE_GPU=1 offline Orbit check on the release assets
+PASS device loss, interrupted readback, CPU replay max delta 5.960464477539063e-8 and exact GPU rejoin
+PASS running recovery and loss of replacement during display setup
+PASS replacement lost mid-replay, 129 CPU steps and exact GPU rejoin
+Match · 100,003 stars · max Δ 5.96e-8
+Match · 100,003 stars · max Δ 5.96e-8
+PASS Orbit offline, backend controls, comparison availability, fallback and mobile layouts
+Orbit index.html, Wasm, WGSL and loader plus normalization Wasm, WGSL and loader compared byte for byte across release, plan and retry.
+8030e195292313d2b3e261643c4b8771da2a8ebdf53fc46ef4bf8640afd21784  norm.wasm
+2a121adb341f7247fbf05cf1456f4cb94f769dc43d7c254e2f9555bfe19771ce  norm.wgsl
+fdf2c73d7dcfc217d1845351c3eaaa1fa171b5b5490f908b5359bfe8bf674d33  norm.compute.mjs
+bae4564ba363f54cc1bab1692b5fca284d0199e52cd724df4d49c722d70211a7  orbit.wasm
+c80240f3e6805b93b1285abae0048f11a850830112b02996114dad539850a837  orbit.wgsl
+08d93bb9a1c2b20e27521735abeadd7c6ce7c4a52033dec0d605770f24209fbd  orbit.compute.mjs
+00a7564ed161bc0eb33f42e083ee75707baaa867f86e1d1b20956f84eae37b11  index.html
+Metal normalization kernel identical between release and plan.
+
+Plan compiler CLI and documentation checks
+OK: verified 58 slime code blocks (check=8, run=27, compile_fail=23, ignore=0, legacy_spec_fragments=0)
+{"sha256":"2647f0fee530da8aead3079c1eebaab06b7940ceaf7481e2b277e814572421b3","repairs":9,"protectedReads":5,"releasedReads":13,"executions":44}
+{"sha256":"2647f0fee530da8aead3079c1eebaab06b7940ceaf7481e2b277e814572421b3","cases":9,"executions":18}
+{"sha256":"2647f0fee530da8aead3079c1eebaab06b7940ceaf7481e2b277e814572421b3","rejected":3,"executions":18}
+
+Selection control runs on plan, 25 edits from 0
+reuse {"matched":26,"uniqueValid":18,"executed":48,"reused":130,"failures":17,"diagnostics":3,"incremental":1}
+plan {"matched":26,"uniqueValid":18,"executed":178,"reused":0,"failures":17,"diagnostics":3,"incremental":1}
+all {"matched":26,"uniqueValid":18,"executed":178,"reused":0,"failures":17,"diagnostics":3,"incremental":1}
+watch-signature.mjs plan 40 3
+{"kind":"append","n":40,"rounds":3,"p50":17.60704199999998,"p95":18.85225000000014,"max":18.85225000000014}
+{"kind":"undo","n":40,"rounds":3,"p50":15.954791,"p95":18.51308400000005,"max":18.51308400000005}
+
+watch-sequence.mjs 1000 6719 3 on candidate, timed, plan and retry. Last three include --timings.
+{"verified":109000,"edits":108,"p50":163.7338749999999,"p95":1260.9517090000008,"max":1784.3977080000004}
+{"verified":109000,"edits":108,"p50":47.438083000000006,"p95":57.699125000000095,"max":69.33300000000008,"phases":{"write":{"p50":0.42162499999994907,"p95":1.2707919999998012,"max":4.054749999999785},"settle":{"p50":13.562,"p95":16.599,"max":22.402},"patch":{"p50":11.135,"p95":12.403,"max":12.976},"execute":{"p50":15.916,"p95":20.747,"max":25.985},"reconcile":{"p50":4.597,"p95":6.617,"max":11.585},"external":{"p50":1.2608330000000691,"p95":5.605958999999757,"max":12.710415999999874}}}
+{"verified":109000,"edits":108,"p50":43.566625000000386,"p95":49.03516599999966,"max":55.479665999999725,"phases":{"write":{"p50":0.4212499999994179,"p95":0.5440840000001117,"max":1.7631250000004002},"settle":{"p50":13.063,"p95":14.806,"max":15.52},"patch":{"p50":11.001,"p95":12.104,"max":12.553},"execute":{"p50":13.419,"p95":14.539,"max":15.146},"reconcile":{"p50":4.373,"p95":5.32,"max":6.935},"external":{"p50":1.1671669999997576,"p95":4.809165999999664,"max":13.047665999999722}}}
+{"verified":109000,"edits":108,"p50":40.50537499999973,"p95":45.1398750000003,"max":54.39316699999972,"phases":{"write":{"p50":0.35637500000007094,"p95":0.44670899999982794,"max":0.5285839999996824},"settle":{"p50":12.309,"p95":13.161,"max":13.633},"patch":{"p50":10.117,"p95":10.858,"max":13.121},"execute":{"p50":12.592,"p95":13.813,"max":14.288},"reconcile":{"p50":3.975,"p95":4.583,"max":5.394},"external":{"p50":1.0482079999999243,"p95":4.174917000000136,"max":12.955166999999726}}}
+
+Retry compiler, check-watch.mjs 40 1 and watch-sequence.mjs 40 6719 1 --timings
+{"standaloneChecks":4}
+{"verified":1480,"edits":36,"p50":73.37162499999977,"p95":137.527875,"max":220.86112500000013,"phases":{"write":{"p50":21.395958999999948,"p95":61.845916999999986,"max":107.31879099999992},"settle":{"p50":18.301,"p95":26.952,"max":36.232},"patch":{"p50":3.209,"p95":4.349,"max":5.461},"execute":{"p50":36.38,"p95":97.282,"max":107.25},"reconcile":{"p50":5.835,"p95":9.93,"max":15.811},"external":{"p50":12.951332999999636,"p95":58.438249999999925,"max":108.36612500000012}}}
+
+Selected Cargo runs, excluding duplicate runs of the planner integration test
+cargo test --locked -p slime-cli --test plan_dependencies
+cargo test --locked -p slime-check -p slime-db -p slime-mir -p slime-diagnostics
+env SLIME_TEST_CHROME='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' cargo test --locked -p slime-cli --test web_compute -p slime-gpu --test shader_suite -p slime-lower --test cpu_gpu_map --test gpu_lanes --test t22_gpu_40_shaders --test vector_math -p slime-vm --test gpu_oracle -- --nocapture
+cargo test --locked -p slime-lower --test t06_collections_parity --test t07_zero_copy_parity --test t05_views_parity --test t11_t12_t13_t14_t20_t21_parity --test task_orders --test generic_slices --test ticket04_differential_fuzz --test static_bytes
+cargo clippy --locked -p slime-check -p slime-mir -p slime-db -p slime-lower -p slime-cli -p slime-gpu -p slime-vm --all-targets -- -D warnings
+cargo test --locked -p slime-cli --bin slime test_plan
+     Running unittests src/lib.rs (target/debug/build/slime-check/1ffc8a4e8a14d434/out/slime_check-1ffc8a4e8a14d434)
+test checker::same_bindings_tests::rekeyed_trait_objects_follow_the_trait_definition ... ok
+test checker::same_bindings_tests::retained_generic_call_with_foreign_array_length_requires_a_fresh_check ... ok
+test checker::same_bindings_tests::empty_rechecked_ranges_still_clears_stale_entries_at_zero_hir_delta ... ok
+test checker::same_bindings_tests::same_bindings_retained_generic_call_uses_its_original_arguments_after_a_shift ... ok
+test checker::same_bindings_tests::same_bindings_owned_emits_diagnostics_in_def_id_order ... ok
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/columns.rs (target/debug/build/slime-check/f1aa217e4c54e9da/out/columns-f1aa217e4c54e9da)
+test allows_disjoint_mut_and_overlapping_shared_projections ... ok
+test rejects_invalid_duplicate_empty_and_unprojected_fields ... ok
+test rejects_overlapping_mutable_projections_with_e0404 ... ok
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+     Running tests/examples_check.rs (target/debug/build/slime-check/28b041644488b50f/out/examples_check-28b041644488b50f)
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+     Running tests/exhaustiveness.rs (target/debug/build/slime-check/965de1c81be71441/out/exhaustiveness-965de1c81be71441)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/generic_transfer.rs (target/debug/build/slime-check/2a42d200dc534f07/out/generic_transfer-2a42d200dc534f07)
+test reused_calls_follow_a_rekeyed_view_type_and_a_changed_sender ... ok
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+     Running tests/gpu_resources.rs (target/debug/build/slime-check/84687901dcca7b11/out/gpu_resources-84687901dcca7b11)
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/inference.rs (target/debug/build/slime-check/fd9a5469b1e735de/out/inference-fd9a5469b1e735de)
+test nested_solutions_do_not_mutate_the_inference_table_during_defaulting ... ok
+test long_chains_preserve_constraints_in_both_directions ... ok
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/inference_programs.rs (target/debug/build/slime-check/5b926f469f4760aa/out/inference_programs-5b926f469f4760aa)
+test late_range_checks_point_to_the_original_literal_and_use_target_width ... ok
+test late_return_type_matches_explicit_literal_at_every_generic_call ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+     Running tests/invalid_source_corpus.rs (target/debug/build/slime-check/b2d7f7108557e449/out/invalid_source_corpus-b2d7f7108557e449)
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+     Running tests/linear.rs (target/debug/build/slime-check/d6bd5caa3d2ea2dd/out/linear-d6bd5caa3d2ea2dd)
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s
+     Running tests/negative_tests.rs (target/debug/build/slime-check/8b408bba9f67457b/out/negative_tests-8b408bba9f67457b)
+test rejects_out_of_range_integer_literals_after_inference ... ok
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+     Running tests/t01_frontend.rs (target/debug/build/slime-check/a3fd044b6dc75b0a/out/t01_frontend-a3fd044b6dc75b0a)
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+     Running tests/t05_views.rs (target/debug/build/slime-check/1cd9c6509768086f/out/t05_views-1cd9c6509768086f)
+test projected_return_contract_uses_the_selected_field ... ok
+test projected_reassignment_retires_only_overwritten_slots ... ok
+test projected_slice_reassignment_preserves_shared_access_and_lifetimes ... ok
+test projected_reassignment_follows_live_fields_and_reaching_branches ... ok
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+     Running unittests src/lib.rs (target/debug/build/slime-db/852a533b1afdafc0/out/slime_db-852a533b1afdafc0)
+test codelens::tests::counts_checked_ops_casts_and_index_projections ... ok
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+     Running tests/apps_check.rs (target/debug/build/slime-db/47615ced6fd80d2b/out/apps_check-47615ced6fd80d2b)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+     Running tests/db_suite.rs (target/debug/build/slime-db/4a2cdf3c5679d2e2/out/db_suite-4a2cdf3c5679d2e2)
+test fine_grained_enum_variant_projection_reuses_open_matches ... ok
+test checked_types_rekey_nested_nominals_after_declaration_removal ... ok
+test fine_grained_struct_field_projection_reuses_unrelated_readers ... ok
+test moved_public_functions_rekey_mir_calls_and_entry_points ... ok
+test generic_transfer_requirements_follow_body_edits_and_rekeyed_calls ... ok
+test projected_view_edits_match_fresh_diagnostics_and_verified_mir ... ok
+test long_inference_matches_fresh_checks_after_edits_rekeying_and_target_switches ... ok
+test result: ok. 36 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.45s
+     Running tests/embedded_inputs.rs (target/debug/build/slime-db/6e6a873e885f1d5e/out/embedded_inputs-6e6a873e885f1d5e)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+     Running tests/incremental_trials.rs (target/debug/build/slime-db/2be5b175543a969e/out/incremental_trials-2be5b175543a969e)
+test differential_trial ... ignored, 1,000 seeded release-mode edit comparisons across 1k/10k/50k/100k LOC
+test editor_cache_memory ... ignored, isolated editor cache memory observation
+test large_edit_smoke ... ignored, focused large-file index and diagnostic comparison
+test multi_pkg_differential_trial_100k ... ignored, 1,000-edit cold-oracle differential trial on 4-package 100k LOC workspace
+test multi_pkg_warm_loop_100k ... ignored, 100,000-LOC 4-package incremental latency and RSS plateau benchmark
+test single_file_100k_targets ... ignored, single-file 100k sig/field_add/variant_add latency benchmark
+test stage_profile ... ignored, release-mode stage profile
+test warm_loop_targets ... ignored, focused warm-loop latency breakdown
+test result: ok. 2 passed; 0 failed; 8 ignored; 0 measured; 0 filtered out; finished in 0.07s
+     Running tests/pkg_incremental.rs (target/debug/build/slime-db/d0bab8973836bc01/out/pkg_incremental-d0bab8973836bc01)
+test cross_pkg_ast_projection_edge_cases_never_under_invalidate ... ok
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.29s
+     Running tests/shader_fingerprint.rs (target/debug/build/slime-db/ffb0b9e13743bf31/out/shader_fingerprint-ffb0b9e13743bf31)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/t09_comptime_db_bench.rs (target/debug/build/slime-db/641a3c1b8190a2bf/out/t09_comptime_db_bench-641a3c1b8190a2bf)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.33s
+     Running unittests src/lib.rs (target/debug/build/slime-diagnostics/81b4d6ff1f414c65/out/slime_diagnostics-81b4d6ff1f414c65)
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+     Running unittests src/lib.rs (target/debug/build/slime-mir/6ac465394b6e1cf9/out/slime_mir-6ac465394b6e1cf9)
+test ir::relocation_tests::rekeys_direct_calls_and_table_callback_slots_or_rejects_missing_targets ... ok
+test ownership::array_rebuilds_consume_an_index_and_reborrows_follow_the_selected_owner ... ok
+test ownership::reborrow_of_a_swapped_slice_field_keeps_its_backing_array_live ... ok
+test ownership::control_flow::tests::deep_chain_with_a_back_edge_keeps_the_prefix_acyclic ... ok
+test ownership::loop_propagates_a_late_owner_through_a_long_chain ... ok
+test ownership::control_flow::tests::all_four_block_graphs_match_transitive_closure ... ok
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+     Running tests/passes.rs (target/debug/build/slime-mir/ecf000da0b517896/out/passes-ecf000da0b517896)
+test projected_loans_follow_each_possible_owner_at_branches_and_loops ... ok
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+     Running tests/semantics_matrix.rs (target/debug/build/slime-mir/24829e1ffb97a5cd/out/semantics_matrix-24829e1ffb97a5cd)
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/web_compute.rs (target/debug/build/slime-cli/6d1679cbdaa373ab/out/web_compute-6d1679cbdaa373ab)
+{"backend":"cpu","normalizedVectors":4704,"widths":[2,3,4]}
+{"vendor":"apple","n":100003,"steps":129,"uploads":3200616,"downloads":3200096,"maps":1,"submits":3,"dispatches":129,"rounding":{"backend":"gpu","roundingValues":8228,"widths":[1,2,3,4]},"lanes":{"backend":"gpu","kernels":["repeat_cell","mirror","ratio","blend","bands"],"count":67,"adjacent":14,"adjacentLanes":[32,35,40,43,60,63,140,143,164,167,236,239,244,247]},"integers":{"backend":"gpu","integerLanes":536},"division":{"backend":"gpu","exactRatio":268,"divisionPairs":65181,"widths":[1,2,3,4]},"normalization":{"backend":"gpu","normalizedVectors":4704,"widths":[2,3,4]}}
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.30s
+     Running tests/shader_suite.rs (target/debug/build/slime-gpu/7fcb1c983f1e4b41/out/shader_suite-7fcb1c983f1e4b41)
+test broadcast_math_infers_vector_type_across_all_backends ... ok
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+     Running tests/cpu_gpu_map.rs (target/debug/build/slime-lower/64c435edbbefe730/out/cpu_gpu_map-64c435edbbefe730)
+test normalize_obeys_the_mir_zero_length_rule ... ok
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 27.67s
+     Running tests/gpu_lanes.rs (target/debug/build/slime-lower/1b585efaa87bca16/out/gpu_lanes-1b585efaa87bca16)
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+     Running tests/t22_gpu_40_shaders.rs (target/debug/build/slime-lower/214d8d0f94605949/out/t22_gpu_40_shaders-214d8d0f94605949)
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.56s
+     Running tests/vector_math.rs (target/debug/build/slime-lower/c4db023e53247ff9/out/vector_math-c4db023e53247ff9)
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.08s
+     Running tests/gpu_oracle.rs (target/debug/build/slime-vm/75b696e3f8649ed3/out/gpu_oracle-75b696e3f8649ed3)
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/generic_slices.rs (target/debug/build/slime-lower/61f4f4912427de1e/out/generic_slices-61f4f4912427de1e)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+     Running tests/static_bytes.rs (target/debug/build/slime-lower/9efa53979b656a3c/out/static_bytes-9efa53979b656a3c)
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+     Running tests/t05_views_parity.rs (target/debug/build/slime-lower/9df8cad66d4bf2bb/out/t05_views_parity-9df8cad66d4bf2bb)
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.80s
+     Running tests/t06_collections_parity.rs (target/debug/build/slime-lower/17772b7370dd38e9/out/t06_collections_parity-17772b7370dd38e9)
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 24.26s
+     Running tests/t07_zero_copy_parity.rs (target/debug/build/slime-lower/f40713b964525ac3/out/t07_zero_copy_parity-f40713b964525ac3)
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.70s
+     Running tests/t11_t12_t13_t14_t20_t21_parity.rs (target/debug/build/slime-lower/0dac0261d21b749a/out/t11_t12_t13_t14_t20_t21_parity-0dac0261d21b749a)
+test t11_private_inference_pub_boundary_fix_test_sandbox_and_with_bindings ... ok
+test projected_reassignment_keeps_live_siblings_across_backends ... ok
+test late_inference_preserves_wide_numbers_across_backends ... ok
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 28.21s
+     Running tests/task_orders.rs (target/debug/build/slime-lower/13924db166792c2e/out/task_orders-13924db166792c2e)
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/ticket04_differential_fuzz.rs (target/debug/build/slime-lower/9d92067bace65f09/out/ticket04_differential_fuzz-9d92067bace65f09)
+test source_campaign::full_buffer_reborrows_keep_the_original_storage ... ok
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.00s
+     Running tests/plan_dependencies.rs (target/debug/build/slime-cli/92d50080229805b0/out/plan_dependencies-92d50080229805b0)
+test repeated_diamond_edges_keep_order_and_invalidate_only_their_caller ... ok
+test blocked_traversal_leaves_no_pending_calls_or_visited_marks_for_the_next_test ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.35s
+     Running unittests src/main.rs (target/debug/build/slime-cli/c06587d74c83a752/out/slime-c06587d74c83a752)
+test test_plan::reject_mismatched_verdict_headers ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 0.00s
+Totals: 283 passed, 0 failed, 8 ignored
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.83s

@@ -3,10 +3,12 @@
 #![forbid(unsafe_code)]
 #![allow(missing_docs)]
 
+pub mod clock;
 pub mod codec;
 pub mod error;
 pub mod prop;
 pub mod provider;
+pub mod releases;
 pub mod run;
 pub mod schema;
 pub mod secret;
@@ -14,6 +16,8 @@ pub mod sim;
 pub mod slimerun;
 pub mod smt;
 pub mod tape;
+pub mod task_orders;
+pub mod vm_trace;
 
 pub use codec::{decode_tape_bin, decode_tape_json, encode_tape_bin, encode_tape_json};
 pub use error::ReplayError;

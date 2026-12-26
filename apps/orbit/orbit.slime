@@ -1,0 +1,25 @@
+// Symplectic Euler in a softened central field. Pointer input adds a second
+// attractive body. One record is exactly 16 bytes in Wasm and storage buffers.
+@copy
+struct Star {
+    pos: vec2,
+    vel: vec2,
+}
+
+@cpu_gpu
+fn advance(s: Star, @uniform control: vec4) -> Star {
+    let p = s.pos
+    let delta = vec2(control.x, control.y) - p
+    let r2 = p.x * p.x + p.y * p.y
+    let d2 = delta.x * delta.x + delta.y * delta.y
+    let gravity = p * (-0.32 / (0.018 + r2))
+    let force = delta * (control.z / (0.012 + d2))
+    let v = s.vel + (gravity + force) * control.w
+    Star { pos: p + v * control.w, vel: v }
+}
+
+test "zero step is identity" {
+    let star = Star { pos: vec2(0.25, 0.5), vel: vec2(1.0, 0.0) }
+    let moved = advance(star, vec4(0.0, 0.0, 1.0, 0.0))
+    assert moved.pos.x == 0.25 && moved.pos.y == 0.5 && moved.vel.x == 1.0
+}

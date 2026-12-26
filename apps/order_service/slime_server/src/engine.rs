@@ -110,7 +110,6 @@ impl<F: StoreFs> OrderEngine<F> {
     pub fn import(&mut self, req: &ImportRequest, deadline: Instant) -> Result<Vec<u8>, Problem> {
         self.check_deadline(deadline)?;
         let epoch = self.epoch;
-        let now_ms = elapsed_ms(epoch);
         let deadline_ms = deadline_offset_ms(epoch, deadline);
         let mut tx = self.store.begin_tx();
 
@@ -137,10 +136,8 @@ impl<F: StoreFs> OrderEngine<F> {
             None => 0i64,
         };
 
-        let mut summary = ApplySummary {
-            total_cents: total_before,
-            ..ApplySummary::default()
-        };
+        // Fold only this batch. Slime adds the prior ledger exactly once at commit.
+        let mut summary = ApplySummary::default();
         let mut decisions = String::with_capacity(req.rows.len() * 2);
 
         for (i, &(id, cents)) in req.rows.iter().enumerate() {
@@ -170,6 +167,15 @@ impl<F: StoreFs> OrderEngine<F> {
             let _ = write!(decisions, "{code}");
         }
 
+        if let Some(hook) = &self.before_commit {
+            hook();
+        }
+        match slime_ffi::finalize_import(&mut summary, elapsed_ms(epoch), deadline_ms, total_before) {
+            200 => {}
+            422 => return Err(Problem::new(422, "total_overflow")),
+            504 => return Err(Problem::new(504, "deadline")),
+            _ => return Err(Problem::new(503, "transaction_failed")),
+        }
         let outcome = format!(
             "{{\"req_id\":\"{}\",\"decisions\":[{decisions}],\"total_cents\":\"{}\"}}",
             req.req_id, summary.total_cents
@@ -186,21 +192,7 @@ impl<F: StoreFs> OrderEngine<F> {
         receipt.extend_from_slice(outcome.as_bytes());
         tx.put(TABLE_REQUESTS, req.req_id.as_bytes().to_vec(), receipt);
 
-        if let Some(hook) = &self.before_commit {
-            hook();
-        }
         if Instant::now() >= deadline {
-            return Err(Problem::new(504, "deadline"));
-        }
-        // Double-check linear Tx commit status rule directly via compiled Slime.
-        let status = slime_ffi::tx_commit_status(
-            0,
-            0,
-            now_ms.max(elapsed_ms(epoch)),
-            deadline_ms,
-            summary.total_cents,
-        );
-        if status == 504 {
             return Err(Problem::new(504, "deadline"));
         }
         tx.commit()

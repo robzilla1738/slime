@@ -2,7 +2,7 @@
 # Reproducible T16 `slime prove` demo for apps/slime_shop:
 # 1. Runs a 1-line unguarded variant (stock - qty underflow) with --save-run
 # 2. Verifies `slime prove` reports `still_broken` on the buggy code
-# 3. Verifies `slime prove` reports `fixed` on the 1-line guarded fix
+# 3. Verifies `slime prove` reports `fixed_for_case` on the 1-line guarded fix
 set -euo pipefail
 
 SLIME_BIN="${SLIME_BIN:-$(cd "$(dirname "$0")/../.." && pwd)/target/release/slime}"
@@ -36,7 +36,7 @@ fi
 "$SLIME_BIN" prove "$TMP/crash.slimerun" --source "$TMP/buggy.slime" --json > "$TMP/broken.json" || true
 grep -q '"verdict":"still_broken"' "$TMP/broken.json"
 
-"$SLIME_BIN" prove "$TMP/crash.slimerun" --source "$TMP/fixed.slime" --json > "$TMP/fixed.json"
-grep -q '"verdict":"fixed"' "$TMP/fixed.json"
+"$SLIME_BIN" prove "$TMP/crash.slimerun" --source "$TMP/fixed.slime" --expect u32:2 --json > "$TMP/fixed.json"
+grep -q '"verdict":"fixed_for_case"' "$TMP/fixed.json"
 
 echo "OK: slime_shop prove lifecycle verified (crash -> still_broken -> 1-line fix -> fixed)"

@@ -705,7 +705,12 @@ impl MirLowerCtx<'_> {
 
     pub(super) fn buffer_type(&mut self, ty: &Ty) -> (ElemTypeId, slime_mir::TableId) {
         let (elem, narrow_bits) = match ty {
-            Ty::VecList(t) => (self.lower_checked_ty(t), narrow_width(Some(t))),
+            Ty::VecList(t) => {
+                // Generic Vec<u8> and Vec<u16> must retain the same packed
+                // layout and table identity as their concrete callers.
+                let elem = slime_check::ty::subst_ty(t, &self.type_args);
+                (self.lower_checked_ty(&elem), narrow_width(Some(&elem)))
+            }
             Ty::String => (Type::U32, Some(8)),
             _ => unreachable!("checked sequence"),
         };
@@ -882,20 +887,17 @@ impl MirLowerCtx<'_> {
         if elem == Type::Unit {
             return self.unsupported_value(s, "Vec needs a non-unit element type");
         }
-        let ids = self.buffer_type(ty);
-        let storage = Self::dense_storage(b, ids, capacity, s);
         if method == "from" {
-            let Operand::Move(at) = &storage else {
-                unreachable!("owned string")
-            };
-            let rows = Rows {
-                elem,
-                at: at.clone(),
-                table_id: ids.1,
-            };
-            self.append_text(b, &rows, &args[0].value, s);
+            let arg = &args[0].value;
+            let view = self.as_view(b, arg, false, s);
+            if let HirExprKind::Literal(Literal::String(text) | Literal::RawString { value: text, .. }) = &arg.kind {
+                if let Ok(n) = u32::try_from(text.len()) {
+                    return self.copy_text_buffer(b, &view, word(n), word(n.max(4)), s);
+                }
+            }
+            return self.copy_str_to_string(b, &view, s);
         }
-        storage
+        Self::dense_storage(b, self.buffer_type(ty), capacity, s)
     }
 
     fn append_text(&mut self, b: &mut BodyCtx, rows: &Rows, arg: &HirExpr, s: MirSpan) {
@@ -910,23 +912,26 @@ impl MirLowerCtx<'_> {
     }
 
     pub(super) fn copy_str_to_string(&mut self, b: &mut BodyCtx, view: &Place, s: MirSpan) -> Operand {
-        let ids = self.buffer_type(&Ty::String);
-        let storage = Self::dense_storage(b, ids, word(4), s);
-        let Operand::Move(at) = &storage else {
-            unreachable!("owned key string")
-        };
-        let key_rows = Rows {
-            elem: Type::U32,
-            at: at.clone(),
-            table_id: ids.1,
-        };
+        // Reserve the entire byte range on first allocation, preserving
+        // the four-byte minimum for empty and short strings.
         let n = b.value(Type::U32, Rvalue::Len(view.clone()), s);
-        b.emit(Statement::TableReserve {
-            table: key_rows.at.clone(),
-            additional: n.clone(),
-            span: s,
-        });
-        b.dense_loop(n, s, |b, idx| key_rows.push(b, Operand::Copy(view.clone().index(idx)), s));
+        let short = b.value(Type::Bool, Rvalue::BinaryOp {
+            op: BinOp::Lt, lhs: n.clone(), rhs: word(4),
+        }, s);
+        let capacity = b.select_operand(Type::U32, short, s, |_| word(4), |_| n.clone());
+        self.copy_text_buffer(b, view, n, capacity, s)
+    }
+
+    fn copy_text_buffer(
+        &mut self, b: &mut BodyCtx, view: &Place, n: Operand, capacity: Operand, s: MirSpan,
+    ) -> Operand {
+        let ids = self.buffer_type(&Ty::String);
+        let storage = Self::dense_storage(b, ids, capacity, s);
+        let Operand::Move(at) = &storage else {
+            unreachable!("owned string")
+        };
+        let rows = Rows { elem: Type::U32, at: at.clone(), table_id: ids.1 };
+        b.dense_loop(n, s, |b, idx| rows.push(b, Operand::Copy(view.clone().index(idx)), s));
         storage
     }
 
@@ -1201,10 +1206,26 @@ impl MirLowerCtx<'_> {
         id: HirId,
         s: MirSpan,
     ) -> Option<Operand> {
-        let source = match self.check.expr_types.get(&base.id)?.clone() {
+        let source = match self.effective_expr_ty(base)? {
             Ty::View(inner) | Ty::MutView(inner) => *inner,
             other => other,
         };
+        if let Ty::Option(payload) = &source {
+            if method == "as_view" && args.is_empty() {
+                let at = self.materialize_place(b, base, false, s);
+                let tag = b.value(Type::U32, Rvalue::EnumTag(at.clone()), s);
+                let some = b.value(Type::Bool, Rvalue::BinaryOp {
+                    op: BinOp::Eq, lhs: tag, rhs: Operand::Const(ConstValue::U32(1)),
+                }, s);
+                let inner = self.lower_checked_ty(payload);
+                let view = Type::Ref { mutable: false, inner: Box::new(inner) };
+                return Some(self.maybe_row(b, view.clone(), some, s, |_, b| {
+                    b.value(view, Rvalue::Borrow {
+                        mutable: false, place: at.downcast(1).field(0),
+                    }, s)
+                }));
+            }
+        }
         if let Ty::TypeRef(ty) = &source {
             if !matches!(
                 ty.as_ref(),
@@ -1329,6 +1350,7 @@ impl MirLowerCtx<'_> {
                 | "swap"
                 | "split_at_mut"
                 | "push_str"
+                | "push_scalar"
                 | "push"
                 | "pop"
                 | "get_mut"
@@ -1483,6 +1505,10 @@ impl MirLowerCtx<'_> {
             "split_at" | "split_at_mut" => {
                 let view = self.buffer_view(b, rows.at, method == "split_at_mut", s);
                 self.lower_checked_slice_access(b, Place::local(view), rows.elem, method, &args[0].value, s)
+            }
+            "push_scalar" => {
+                let scalar = self.lower_expr(b, &args[0].value);
+                self.append_scalar(b, rows.at, rows.table_id, scalar, s)
             }
             "push_str" => {
                 self.append_text(b, &rows, &args[0].value, s);

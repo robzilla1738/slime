@@ -1,0 +1,20 @@
+// Deliver each (tenant, event) once. Two tenants can assign the same event ID.
+@copy
+struct Event { tenant: u32, id: u32, cents: u32 }
+
+pub fn tx_outbox(retry: bool) -> u32 {
+    let invoice = Event { tenant: 1u32, id: 6u32, cents: 80u32 }
+    let other_id = if retry { invoice.id } else { 7u32 }
+    let other = Event { tenant: 2u32, id: other_id, cents: 55u32 }
+    let mut batch: Vec<Event> = Vec.new()
+    batch.push(invoice)
+    if retry { batch.push(invoice) }
+    batch.push(other)
+
+    let mut total = 0u32
+    for event in batch {
+        total += event.cents
+    }
+    assert total <= 200u32
+    total
+}

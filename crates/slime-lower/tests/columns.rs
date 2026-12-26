@@ -331,6 +331,10 @@ fn run_case(n: u32, mode: u32) -> i32 {
             if i < n / 2u32 { 1i32 } else { 0i32 } // alive prefix then dead
         } else if mode == 4u32 {
             if i == 63u32 || i == 64u32 || i == 0u32 { 0i32 } else { 1i32 } // chunk boundary holes
+        } else if mode == 6u32 {
+            if (i & 1u32) != 0u32 { 1i32 } else { 0i32 }
+        } else if mode == 7u32 {
+            if i < 64u32 || (i >= 128u32 && (i & 1u32) == 0u32) { 1i32 } else { 0i32 }
         } else {
             if ((i.wrapping_mul(2654435761u32) >> 24u32) & 3u32) == 0u32 { 0i32 } else { 1i32 }
         }
@@ -353,7 +357,7 @@ pub fn run_matrix() -> i32 {
     let mut h = 0i32
     let lens = [0u32, 1u32, 2u32, 63u32, 64u32, 65u32, 127u32, 128u32, 300u32]
     for i in 0usize..9usize {
-        for mode in 0u32..6u32 {
+        for mode in 0u32..8u32 {
             h = h.wrapping_mul(131).wrapping_add(run_case(lens[i], mode))
         }
     }
@@ -435,6 +439,28 @@ pub fn filter(n: u32) -> i32 {
     assert!(!ir.contains("%fl "), "pure columns IR must not contain free list");
     assert!(ir.contains("ptr noalias %c0"), "expected noalias column parameters");
     assert!(ir.contains("!tbaa"), "expected disjoint TBAA metadata");
+    // Check the requested target independently of the host running this test.
+    for (triple, target, opt_level, packed) in [
+        ("arm64-apple-darwin", Target::Native, OptLevel::O3, true),
+        ("aarch64-unknown-linux-gnu", Target::Native, OptLevel::O3, true),
+        ("aarch64_be-unknown-linux-gnu", Target::Native, OptLevel::O3, false),
+        ("arm64-apple-darwin", Target::Native, OptLevel::Oz, false),
+        ("arm64-apple-darwin", Target::Wasm32, OptLevel::O3, false),
+        ("x86_64-unknown-linux-gnu", Target::Native, OptLevel::O3, false),
+    ] {
+        let cross = CodegenOptions {
+            native_triple: triple.into(), target, opt_level, ..Default::default()
+        };
+        let code = emit_module(&m, &cross).expect("cross-target column IR").llvm_ir;
+        for marker in [
+            "call <16 x i8> @llvm.aarch64.neon.addp.v16i8",
+            "llvm.loop.vectorize.width",
+            "alternating_copy:",
+            "select i1 %alt_even",
+        ] {
+            assert_eq!(code.contains(marker), packed, "{triple} {target:?} {opt_level:?}: {marker}");
+        }
+    }
 
     let dir = tmp_dir("opt_vec");
     let ll = dir.join("in.ll");
@@ -755,4 +781,55 @@ pub fn fuzz_seed(seed: u32, steps: u32) -> i32 {
             &format!("col_fuzz_{seed}"),
         );
     }
+}
+
+#[test]
+fn five_backend_vector_lanes_survive_growth_removal_and_reuse() {
+    let src = r#"
+@copy
+struct Pose {
+    id: i32,
+    position: vec3,
+    uv: vec2,
+    tint: vec4,
+}
+
+fn pose(i: i32) -> Pose {
+    let x = i.to_f32()
+    Pose { id: i, position: vec3(x, x+1.0, x+2.0),
+        uv: vec2(x+3.0, x+4.0), tint: vec4(x+5.0, x+6.0, x+7.0, x+8.0) }
+}
+
+@export
+pub fn run_poses() -> i32 {
+    let mut poses = columns.<Pose>.with_capacity(1u32)
+    let _ = poses.try_push(pose(10))
+    poses.push(pose(20))
+    poses.reserve(10u32)
+    poses.push(pose(30))
+    poses.push(pose(40))
+    let first = poses.remove(1u32).unwrap()
+    let second = poses.swap_remove(0u32).unwrap()
+    assert first.position.z == 22.0 && second.uv.y == 14.0
+    let _ = poses.try_push(pose(50))
+    for mut p in poses {
+        p.position = p.position + vec3(1.0, 2.0, 3.0)
+    }
+    let mut result = 0i32
+    for p in poses {
+        let x = p.id.to_f32()
+        assert p.position.x == x+1.0 && p.position.y == x+3.0 && p.position.z == x+5.0
+        assert p.uv.x == x+3.0 && p.uv.y == x+4.0
+        assert p.tint.x == x+5.0 && p.tint.y == x+6.0 && p.tint.z == x+7.0 && p.tint.w == x+8.0
+        result = result * 100 + p.id
+    }
+    assert result == 403050
+    result
+}
+"#;
+    let mut m = compile_to_mir("poses", src).expect("compile poses");
+    verify_mir(&mut m).expect("verify poses");
+    let result = Vm::new(&m).call_by_name("run_poses", Vec::new()).expect("pose result");
+    assert_eq!(result, Value::I32(403050));
+    assert_all_backends_match(src, "run_poses", &[], "run_poses()", "col_lane_growth");
 }

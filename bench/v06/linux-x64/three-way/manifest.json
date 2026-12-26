@@ -1,0 +1,164 @@
+{
+  "schema_version": 6,
+  "protocol_id": "v0.4-3way-pilot",
+  "run_id": "20261226T061458Z-76a0537",
+  "timestamp_utc": "2026-12-26T06:17:14.642Z",
+  "input_class": "public_development",
+  "formal_claims": false,
+  "comparators": [
+    "slime",
+    "rust",
+    "blood"
+  ],
+  "git_sha": "76a053745b7ded98de02e18a5cd50efec8cffb42",
+  "git_dirty": false,
+  "host": {
+    "host_id": "linux-x64-amdepyc",
+    "platform": "linux",
+    "arch": "x64",
+    "cpus": 8
+  },
+  "toolchains": {
+    "slime_version": "slime 0.5.0",
+    "slime_sha256": "4a8baa5337b1d85d1be99381b314144610c905fbd772e2ab356095cf0d35b2b4",
+    "blood_version": "blood 0.0.22 (#22a8a91f, store vintage #97d9c993)",
+    "blood_sha256": "00ef5d447d5caaf6ee633e00cf645aeb4904c7fd9f0e381145721d99067bfc88",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "clang": "Ubuntu clang version 23.1.8 (++20261215074230+8bd1f7f0e771-1~exp1~20261215074251.108)",
+    "node": "v24.22.1"
+  },
+  "flags": {
+    "target_cpu": "x86-64-v3",
+    "resolved_cpu": "x86-64-v3",
+    "target_features": [
+      "+avx",
+      "+avx2",
+      "+bmi",
+      "+bmi2",
+      "+cmov",
+      "+crc32",
+      "+cx16",
+      "+cx8",
+      "+f16c",
+      "+fma",
+      "+fxsr",
+      "+lzcnt",
+      "+mmx",
+      "+movbe",
+      "+popcnt",
+      "+sahf",
+      "+sse",
+      "+sse2",
+      "+sse3",
+      "+sse4.1",
+      "+sse4.2",
+      "+ssse3",
+      "+x87",
+      "+xsave"
+    ],
+    "rust_flags": [
+      "--crate-type=staticlib",
+      "-C",
+      "opt-level=3",
+      "-C",
+      "overflow-checks=on",
+      "-C",
+      "target-cpu=x86-64-v3"
+    ],
+    "clang_flags": [
+      "-std=c11",
+      "-O2",
+      "-ffp-contract=off",
+      "-march=x86-64-v3",
+      "-Wall",
+      "-Wextra",
+      "-Werror"
+    ],
+    "blood_flags": [
+      "build",
+      "--release",
+      "--opt",
+      "3",
+      "--emit",
+      "staticlib"
+    ],
+    "blood_cpu_env": "x86-64-v3",
+    "slime_flags": [
+      "build",
+      "<file>",
+      "--lib",
+      "--target",
+      "c",
+      "--target-cpu",
+      "x86-64-v3",
+      "--release"
+    ]
+  },
+  "config": {
+    "pilot": false,
+    "blocks_6perm": 30,
+    "warmup_6perm_blocks": 2,
+    "full_strata": false,
+    "bootstrap_resamples": 10000
+  },
+  "trials_sha256": "61389d27c4756978fa657d5c6ef08b3a2d4423928af6bb512118bb3b66281239",
+  "blood_builds": {
+    "w1": {
+      "load_ms": 329,
+      "check_ms": 9,
+      "build_exe_ms": 2526,
+      "exe_path": "/home/user/three.hBketT/out/build/blood_w1_stream_log",
+      "exe_bytes": 229440
+    },
+    "w3": {
+      "load_ms": 295,
+      "check_ms": 8,
+      "build_staticlib_ms": 1851,
+      "lib_path": "/home/user/three.hBketT/out/build/libblood_w3_particles.a",
+      "header_path": "/home/user/three.hBketT/out/build/blood_inc/blood_w3_particles.h",
+      "staticlib_bytes": 717374,
+      "wasm_bytes": 32029,
+      "wasm_gzip9_bytes": 10079
+    },
+    "w2": {
+      "load_ms": 304,
+      "check_ms": 10,
+      "build_staticlib_ms": 1244,
+      "lib_path": "/home/user/three.hBketT/out/build/libblood_w2_stable_filter.a",
+      "header_path": "/home/user/three.hBketT/out/build/blood_inc/blood_w2_stable_filter.h",
+      "staticlib_bytes": 727764,
+      "wasm_bytes": 32294,
+      "wasm_gzip9_bytes": 9652
+    },
+    "w4": {
+      "load_ms": 410,
+      "check_ms": 9,
+      "build_staticlib_ms": 733,
+      "lib_path": "/home/user/three.hBketT/out/build/libblood_w4_order_policy.a",
+      "header_path": "/home/user/three.hBketT/out/build/blood_inc/blood_w4_order_policy.h",
+      "staticlib_bytes": 661328,
+      "wasm_bytes": 7757,
+      "wasm_gzip9_bytes": 3352
+    },
+    "w6": {
+      "load_ms": 248,
+      "check_ms": 12,
+      "build_staticlib_ms": 510,
+      "lib_path": "/home/user/three.hBketT/out/build/libblood_w6_graph_pq.a",
+      "header_path": "/home/user/three.hBketT/out/build/blood_inc/blood_w6_graph_pq.h",
+      "staticlib_bytes": 663380,
+      "wasm_bytes": 12462,
+      "wasm_gzip9_bytes": 5349
+    },
+    "w10": {
+      "load_ms": 218,
+      "check_ms": 8,
+      "build_staticlib_ms": 390,
+      "lib_path": "/home/user/three.hBketT/out/build/libblood_w10_dsp.a",
+      "header_path": "/home/user/three.hBketT/out/build/blood_inc/blood_w10_dsp.h",
+      "staticlib_bytes": 648702,
+      "wasm_bytes": 5777,
+      "wasm_gzip9_bytes": 2424
+    }
+  }
+}

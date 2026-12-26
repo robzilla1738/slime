@@ -1,6 +1,6 @@
 //! Semantic type representation and union-find inference table for Slime v0.1.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use slime_hir::{BuiltinSym, DefId, HirModule};
 use slime_syntax::ast::ParamMode;
@@ -539,7 +539,7 @@ impl Ty {
                 format!("({})", parts.join(", "))
             }
             Self::Range(t) => format!("Range<{}>", t.display(hir)),
-            Self::Fn { params, ret, .. } => {
+            Self::Fn { params, ret, needs } => {
                 let ps: Vec<String> = params
                     .iter()
                     .map(|(m, t)| match m {
@@ -548,7 +548,11 @@ impl Ty {
                         ParamMode::Take => format!("take {}", t.display(hir)),
                     })
                     .collect();
-                format!("fn({}) -> {}", ps.join(", "), ret.display(hir))
+                let mut signature = format!("fn({}) -> {}", ps.join(", "), ret.display(hir));
+                if !needs.is_empty() {
+                    signature.push_str(&format!(" uses {{ {} }}", needs.join(", ")));
+                }
+                signature
             }
             Self::TypeParam(_, name) => name.clone(),
             Self::TypeRef(inner) => inner.display(hir),
@@ -715,12 +719,22 @@ impl Ty {
     }
 }
 
+/// Keep links and common numeric solutions inline. Only non-numeric solutions
+/// need space for a full Ty. The logical variable is independent of tree shape.
+#[derive(Clone, Copy, Debug)]
+enum Slot {
+    Root { representative: u32, kind: InferKind, rank: u8 },
+    Parent(u32),
+    Int(IntTy),
+    Float(FloatTy),
+    Bound(u32),
+}
+
 /// Type substitution / unification table.
 #[derive(Clone, Debug, Default)]
 pub struct TypeCtx {
-    next_var: u32,
-    subs: HashMap<u32, Ty>,
-    kinds: HashMap<u32, InferKind>,
+    slots: Vec<Slot>,
+    values: Vec<Ty>,
 }
 
 impl TypeCtx {
@@ -731,118 +745,153 @@ impl TypeCtx {
 
     /// Allocates a fresh inference variable.
     pub fn fresh(&mut self, kind: InferKind) -> Ty {
-        let id = self.next_var;
-        self.next_var = self.next_var.saturating_add(1);
-        self.kinds.insert(id, kind);
+        let id = u32::try_from(self.slots.len()).expect("inference variable ID overflow");
+        self.slots.push(Slot::Root { representative: id, kind, rank: 0 });
         Ty::Infer(InferVar { id, kind })
+    }
+
+    fn root(&self, mut id: u32) -> u32 {
+        while let Slot::Parent(parent) = self.slots[id as usize] {
+            id = parent;
+        }
+        id
     }
 
     /// Follows substitution links to the current representative type.
     pub fn resolve(&self, ty: &Ty) -> Ty {
-        let mut cur = ty.clone();
-        let mut steps = 0usize;
-        while let Ty::Infer(v) = &cur {
-            if steps > 128 {
-                break;
-            }
-            if let Some(next) = self.subs.get(&v.id) {
-                cur = next.clone();
-                steps += 1;
-            } else {
-                break;
-            }
+        let Ty::Infer(v) = ty else { return ty.clone() };
+        match self.slots[self.root(v.id) as usize] {
+            Slot::Root { representative, kind, .. } => Ty::Infer(InferVar { id: representative, kind }),
+            Slot::Int(t) => Ty::Int(t),
+            Slot::Float(t) => Ty::Float(t),
+            Slot::Bound(i) => self.values[i as usize].clone(),
+            Slot::Parent(_) => unreachable!("root cannot have a parent"),
         }
-        cur
     }
 
-    /// Deeply substitutes all resolved inference variables (and defaults int/float vars if `default_literals` is true).
+    // Union by rank bounds lookup depth by log2(variable count) even for
+    // read-only queries. Keep the narrower kind and the original tie break.
+    fn merge(&mut self, a: InferVar, b: InferVar) -> bool {
+        let chosen = match (a.kind, b.kind) {
+            (InferKind::General, _) => b,
+            (_, InferKind::General) => a,
+            (x, y) if x == y => b,
+            _ => return false,
+        };
+        let left = self.root(a.id);
+        let right = self.root(b.id);
+        if left == right {
+            return true;
+        }
+        let (Slot::Root { rank: l, .. }, Slot::Root { rank: r, .. }) =
+            (self.slots[left as usize], self.slots[right as usize])
+        else { unreachable!("only unsolved variables can merge") };
+        let (root, child) = if l > r { (left, right) } else { (right, left) };
+        self.slots[child as usize] = Slot::Parent(root);
+        self.slots[root as usize] = Slot::Root {
+            representative: chosen.id,
+            kind: chosen.kind,
+            rank: l.max(r) + u8::from(l == r),
+        };
+        true
+    }
+
+    fn bind(&mut self, v: InferVar, value: Ty) -> bool {
+        let valid = match v.kind {
+            InferKind::General => !self.occurs(v.id, &value),
+            InferKind::Int => matches!(value, Ty::Int(_)),
+            InferKind::Float => matches!(value, Ty::Float(_)),
+            InferKind::Const => matches!(value, Ty::ConstVal(_) | Ty::TypeParam(..)),
+        };
+        if !valid {
+            return false;
+        }
+        let root = self.root(v.id);
+        self.slots[root as usize] = match value {
+            Ty::Int(t) => Slot::Int(t),
+            Ty::Float(t) => Slot::Float(t),
+            other => {
+                let index = u32::try_from(self.values.len()).expect("inference solution ID overflow");
+                self.values.push(other);
+                Slot::Bound(index)
+            }
+        };
+        true
+    }
+
+    /// Deeply substitutes resolved variables and optionally defaults numeric literals.
     pub fn zonk(&self, ty: &Ty, default_literals: bool) -> Ty {
-        match self.resolve(ty) {
+        let mut result = ty.clone();
+        self.zonk_in_place(&mut result, default_literals);
+        result
+    }
+
+    /// Substitute into an owned result table without rebuilding every enclosing type.
+    pub(crate) fn zonk_in_place(&self, ty: &mut Ty, default_literals: bool) {
+        if let Ty::Infer(_) = ty {
+            *ty = self.resolve(ty);
+        }
+        let visit = |child: &mut Ty| self.zonk_in_place(child, default_literals);
+        match ty {
             Ty::Infer(v) if default_literals => match v.kind {
-                InferKind::Int => Ty::Int(IntTy::I32),
-                InferKind::Float => Ty::Float(FloatTy::F32),
-                InferKind::General | InferKind::Const => Ty::Infer(v),
+                InferKind::Int => *ty = Ty::Int(IntTy::I32),
+                InferKind::Float => *ty = Ty::Float(FloatTy::F32),
+                InferKind::General | InferKind::Const => {}
             },
-            Ty::Option(t) => Ty::Option(Box::new(self.zonk(&t, default_literals))),
-            Ty::Result(t, e) => Ty::Result(
-                Box::new(self.zonk(&t, default_literals)),
-                Box::new(self.zonk(&e, default_literals)),
-            ),
-            Ty::VecList(t) => Ty::VecList(Box::new(self.zonk(&t, default_literals))),
-            Ty::Table(t) => Ty::Table(Box::new(self.zonk(&t, default_literals))),
-            Ty::Columns(t) => Ty::Columns(Box::new(self.zonk(&t, default_literals))),
-            Ty::ColumnsView { elem, fields } => Ty::ColumnsView {
-                elem: Box::new(self.zonk(&elem, default_literals)),
-                fields,
-            },
-            Ty::Id(t) => Ty::Id(Box::new(self.zonk(&t, default_literals))),
-            Ty::Map(k, v) => Ty::Map(
-                Box::new(self.zonk(&k, default_literals)),
-                Box::new(self.zonk(&v, default_literals)),
-            ),
-            Ty::MapEntry(k, v) => Ty::MapEntry(
-                Box::new(self.zonk(&k, default_literals)),
-                Box::new(self.zonk(&v, default_literals)),
-            ),
-            Ty::Set(t) => Ty::Set(Box::new(self.zonk(&t, default_literals))),
-            Ty::Owned(v) => Ty::Owned(Box::new(self.zonk(&v, default_literals))),
-            Ty::Shared(t) => Ty::Shared(Box::new(self.zonk(&t, default_literals))),
-            Ty::Ptr(t) => Ty::Ptr(Box::new(self.zonk(&t, default_literals))),
-            Ty::MutPtr(t) => Ty::MutPtr(Box::new(self.zonk(&t, default_literals))),
-            Ty::Secret(t) => Ty::Secret(Box::new(self.zonk(&t, default_literals))),
-            Ty::Chan(t) => Ty::Chan(Box::new(self.zonk(&t, default_literals))),
-            Ty::Lock(t) => Ty::Lock(Box::new(self.zonk(&t, default_literals))),
-            Ty::Closure { kind, params, ret } => Ty::Closure {
-                kind,
-                params: params
-                    .into_iter()
-                    .map(|(m, t)| (m, self.zonk(&t, default_literals)))
-                    .collect(),
-                ret: Box::new(self.zonk(&ret, default_literals)),
-            },
-            Ty::Iter(e) => Ty::Iter(Box::new(self.zonk(&e, default_literals))),
-            Ty::Tape(i) => Ty::Tape(Box::new(self.zonk(&i, default_literals))),
-            Ty::Run(w, i) => Ty::Run(
-                Box::new(self.zonk(&w, default_literals)),
-                Box::new(self.zonk(&i, default_literals)),
-            ),
-            Ty::Branch(w, i, p) => Ty::Branch(
-                Box::new(self.zonk(&w, default_literals)),
-                Box::new(self.zonk(&i, default_literals)),
-                Box::new(self.zonk(&p, default_literals)),
-            ),
-            Ty::DiffWitness(t) => Ty::DiffWitness(Box::new(self.zonk(&t, default_literals))),
-            Ty::Array(t, n) => Ty::Array(
-                Box::new(self.zonk(&t, default_literals)),
-                n.map(|len| match len {
-                    ConstLen::Infer(v) => match self.resolve(&Ty::Infer(v)) {
-                        Ty::ConstVal(k) => ConstLen::Value(k),
-                        Ty::Infer(v2) => ConstLen::Infer(v2),
-                        Ty::TypeParam(idx, name) => ConstLen::Param(idx, name),
-                        _ => ConstLen::Infer(v),
-                    },
-                    ConstLen::Expr(expr) => self.eval_const_expr_in_ctx(&expr),
-                    other => other,
-                }),
-            ),
-            Ty::Slice(t) => Ty::Slice(Box::new(self.zonk(&t, default_literals))),
-            Ty::View(t) => Ty::View(Box::new(self.zonk(&t, default_literals))),
-            Ty::MutView(t) => Ty::MutView(Box::new(self.zonk(&t, default_literals))),
-            Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| self.zonk(t, default_literals)).collect()),
-            Ty::Range(t) => Ty::Range(Box::new(self.zonk(&t, default_literals))),
-            Ty::Named(id, args) => Ty::Named(
-                id,
-                args.iter().map(|t| self.zonk(t, default_literals)).collect(),
-            ),
-            Ty::Fn { params, ret, needs } => Ty::Fn {
-                params: params
-                    .into_iter()
-                    .map(|(m, t)| (m, self.zonk(&t, default_literals)))
-                    .collect(),
-                ret: Box::new(self.zonk(&ret, default_literals)),
-                needs,
-            },
-            other => other,
+            Ty::TypeRef(t)
+            | Ty::Option(t)
+            | Ty::VecList(t)
+            | Ty::Table(t)
+            | Ty::Columns(t)
+            | Ty::ColumnsView { elem: t, .. }
+            | Ty::Id(t)
+            | Ty::Set(t)
+            | Ty::Owned(t)
+            | Ty::Shared(t)
+            | Ty::Ptr(t)
+            | Ty::MutPtr(t)
+            | Ty::Secret(t)
+            | Ty::Chan(t)
+            | Ty::Lock(t)
+            | Ty::Iter(t)
+            | Ty::Tape(t)
+            | Ty::DiffWitness(t)
+            | Ty::Slice(t)
+            | Ty::View(t)
+            | Ty::MutView(t)
+            | Ty::Range(t) => visit(t),
+            Ty::Result(a, b) | Ty::Map(a, b) | Ty::MapEntry(a, b) | Ty::Run(a, b) => {
+                visit(a);
+                visit(b);
+            }
+            Ty::Branch(a, b, c) => {
+                visit(a);
+                visit(b);
+                visit(c);
+            }
+            Ty::Array(t, len) => {
+                visit(t);
+                match len {
+                    Some(ConstLen::Infer(v)) => {
+                        *len = Some(match self.resolve(&Ty::Infer(*v)) {
+                            Ty::ConstVal(k) => ConstLen::Value(k),
+                            Ty::Infer(other) => ConstLen::Infer(other),
+                            Ty::TypeParam(idx, name) => ConstLen::Param(idx, name),
+                            _ => return,
+                        });
+                    }
+                    Some(ConstLen::Expr(expr)) => *len = Some(self.eval_const_expr_in_ctx(expr)),
+                    _ => {}
+                }
+            }
+            Ty::Tuple(ts) | Ty::Named(_, ts) => ts.iter_mut().for_each(visit),
+            Ty::Fn { params, ret, .. } | Ty::Closure { params, ret, .. } => {
+                for (_, t) in params {
+                    visit(t);
+                }
+                visit(ret);
+            }
+            _ => {}
         }
     }
 
@@ -861,62 +910,8 @@ impl TypeCtx {
         }
 
         match (a, b) {
-            (Ty::Infer(va), Ty::Infer(vb)) => {
-                if va.id == vb.id {
-                    return true;
-                }
-                // Narrow general var to int/float var if unified together.
-                match (va.kind, vb.kind) {
-                    (InferKind::General, _) => {
-                        self.subs.insert(va.id, Ty::Infer(vb));
-                        true
-                    }
-                    (_, InferKind::General) => {
-                        self.subs.insert(vb.id, Ty::Infer(va));
-                        true
-                    }
-                    (k1, k2) if k1 == k2 => {
-                        self.subs.insert(va.id, Ty::Infer(vb));
-                        true
-                    }
-                    _ => false,
-                }
-            }
-            (Ty::Infer(v), other) | (other, Ty::Infer(v)) => {
-                if self.occurs(v.id, &other) {
-                    return false;
-                }
-                match v.kind {
-                    InferKind::General => {
-                        self.subs.insert(v.id, other);
-                        true
-                    }
-                    InferKind::Int => {
-                        if matches!(other, Ty::Int(_)) {
-                            self.subs.insert(v.id, other);
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    InferKind::Float => {
-                        if matches!(other, Ty::Float(_)) {
-                            self.subs.insert(v.id, other);
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    InferKind::Const => {
-                        if matches!(other, Ty::ConstVal(_) | Ty::TypeParam(..)) {
-                            self.subs.insert(v.id, other);
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                }
-            }
+            (Ty::Infer(va), Ty::Infer(vb)) => self.merge(va, vb),
+            (Ty::Infer(v), other) | (other, Ty::Infer(v)) => self.bind(v, other),
             (Ty::Named(da, aa), Ty::Named(db, ab)) if da == db && aa.len() == ab.len() => {
                 aa.iter().zip(ab.iter()).all(|(x, y)| self.unify(x, y))
             }
@@ -1000,24 +995,24 @@ impl TypeCtx {
                 aa.iter().zip(ab.iter()).all(|(x, y)| self.unify(x, y))
             }
             (
-                Ty::Fn {
-                    params: pa,
-                    ret: ra,
-                    ..
-                },
-                Ty::Fn {
-                    params: pb,
-                    ret: rb,
-                    ..
-                },
-            ) if pa.len() == pb.len() => {
-                pa.iter()
-                    .zip(pb.iter())
-                    .all(|((_, ta), (_, tb))| self.unify(ta, tb))
-                    && self.unify(&ra, &rb)
-            }
+                Ty::Fn { params: pa, ret: ra, needs: na },
+                Ty::Fn { params: pb, ret: rb, needs: nb },
+            ) => na.iter().all(|cap| nb.contains(cap)) && nb.iter().all(|cap| na.contains(cap))
+                && self.unify_signature(&pa, &ra, &pb, &rb),
             _ => false,
         }
+    }
+
+    fn unify_signature(
+        &mut self,
+        a: &[(ParamMode, Ty)],
+        ret_a: &Ty,
+        b: &[(ParamMode, Ty)],
+        ret_b: &Ty,
+    ) -> bool {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|((ma, ta), (mb, tb))| ma == mb && self.unify(ta, tb))
+            && self.unify(ret_a, ret_b)
     }
 
     /// Unifies `actual` against `expected`, allowing `[T; N]` / `Vec<T>` -> `[T]` slice view
@@ -1025,6 +1020,14 @@ impl TypeCtx {
     pub fn unify_coerce(&mut self, actual: &Ty, expected: &Ty) -> bool {
         let a = self.resolve(actual);
         let e = self.resolve(expected);
+        // A callback may need fewer capabilities than its caller provides.
+        if let (
+            Ty::Fn { params: pa, ret: ra, needs: required },
+            Ty::Fn { params: pb, ret: rb, needs: provided },
+        ) = (&a, &e) {
+            return required.iter().all(|cap| provided.contains(cap))
+                && self.unify_signature(pa, ra, pb, rb);
+        }
         if let (Ty::Array(elem_a, _), Ty::Slice(elem_e)) = (&a, &e) {
             return self.unify(elem_a, elem_e);
         }
@@ -1073,9 +1076,15 @@ impl TypeCtx {
     }
 
     fn occurs(&self, var_id: u32, ty: &Ty) -> bool {
-        match self.resolve(ty) {
-            Ty::Infer(v) => v.id == var_id,
-            Ty::Option(t)
+        match ty {
+            Ty::Infer(v) => match self.slots[self.root(v.id) as usize] {
+                Slot::Root { representative, .. } => representative == var_id,
+                Slot::Bound(i) => self.occurs(var_id, &self.values[i as usize]),
+                Slot::Int(_) | Slot::Float(_) => false,
+                Slot::Parent(_) => unreachable!("root cannot have a parent"),
+            },
+            Ty::TypeRef(t)
+            | Ty::Option(t)
             | Ty::VecList(t)
             | Ty::Table(t)
             | Ty::Columns(t)
@@ -1095,19 +1104,19 @@ impl TypeCtx {
             | Ty::Slice(t)
             | Ty::View(t)
             | Ty::MutView(t)
-            | Ty::Range(t) => self.occurs(var_id, &t),
+            | Ty::Range(t) => self.occurs(var_id, t),
             Ty::Array(t, len) => {
-                matches!(len, Some(ConstLen::Infer(v)) if v.id == var_id) || self.occurs(var_id, &t)
+                matches!(len, Some(ConstLen::Infer(v)) if self.occurs(var_id, &Ty::Infer(*v))) || self.occurs(var_id, t)
             }
             Ty::Result(a, b) | Ty::Map(a, b) | Ty::MapEntry(a, b) | Ty::Run(a, b) => {
-                self.occurs(var_id, &a) || self.occurs(var_id, &b)
+                self.occurs(var_id, a) || self.occurs(var_id, b)
             }
             Ty::Branch(a, b, c) => {
-                self.occurs(var_id, &a) || self.occurs(var_id, &b) || self.occurs(var_id, &c)
+                self.occurs(var_id, a) || self.occurs(var_id, b) || self.occurs(var_id, c)
             }
             Ty::Tuple(ts) | Ty::Named(_, ts) => ts.iter().any(|t| self.occurs(var_id, t)),
             Ty::Fn { params, ret, .. } | Ty::Closure { params, ret, .. } => {
-                params.iter().any(|(_, t)| self.occurs(var_id, t)) || self.occurs(var_id, &ret)
+                params.iter().any(|(_, t)| self.occurs(var_id, t)) || self.occurs(var_id, ret)
             }
             _ => false,
         }
@@ -1135,6 +1144,7 @@ fn subst_const_expr(expr: &slime_hir::ConstLenExpr, args: &[Ty]) -> Box<slime_hi
 pub fn subst_ty(ty: &Ty, args: &[Ty]) -> Ty {
     match ty {
         Ty::TypeParam(idx, _) => args.get(*idx as usize).cloned().unwrap_or_else(|| ty.clone()),
+        Ty::TypeRef(t) => Ty::TypeRef(Box::new(subst_ty(t, args))),
         Ty::Option(t) => Ty::Option(Box::new(subst_ty(t, args))),
         Ty::Result(t, e) => Ty::Result(Box::new(subst_ty(t, args)), Box::new(subst_ty(e, args))),
         Ty::VecList(t) => Ty::VecList(Box::new(subst_ty(t, args))),

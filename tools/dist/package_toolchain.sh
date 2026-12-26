@@ -3,12 +3,21 @@
 # into a < 15 MB offline toolchain tarball, optionally smoke-testing in an isolated temp dir.
 set -euo pipefail
 
+dist_out=${SLIME_DIST_OUT:-}
+if [[ -n "$dist_out" && "$dist_out" != /* ]]; then
+  dist_out="$PWD/$dist_out"
+fi
 cd "$(dirname "$0")/../.."
-export PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/opt/llvm/bin:$PATH"
+# Honor the selected toolchain, including CI's pinned LLVM and Rust.
+export PATH="$PATH:/opt/homebrew/opt/rustup/bin:/opt/homebrew/opt/llvm/bin"
 
-VERIFY=0
-if [ "${1:-}" = "--verify" ]; then
-  VERIFY=1
+mode=${1:-}
+case "$mode" in
+  ""|--verify|--verify-compute|--verify-preview) ;;
+  *) echo "usage: $0 [--verify|--verify-compute|--verify-preview]" >&2; exit 2 ;;
+esac
+if [[ -n "$dist_out" && -z "$mode" ]]; then
+  mode=--verify
 fi
 
 host="$(uname -sm)"
@@ -21,12 +30,17 @@ case "$host" in
 esac
 
 compiler="./target/release/slime"
-if [ ! -x "$compiler" ]; then
+if [ ! -x "$compiler" ] || [ "$mode" = "--verify-preview" ]; then
   echo "==> Building release slime CLI"
-  cargo build -p slime-cli --release
+  cargo build --locked -p slime-cli --release
 fi
 
-version="0.5.0"
+version="$("$compiler" --version)"
+version="${version#slime }"
+if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][a-zA-Z0-9.+-]+)?$ ]]; then
+  echo "Unexpected compiler version" >&2
+  exit 1
+fi
 name="slime-${version}-${target}"
 work="$(mktemp -d "${TMPDIR:-/tmp}/slime-dist.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
@@ -43,16 +57,7 @@ else
   strip "${root}/bin/slime"
 fi
 
-# Bundle runtime C headers/shims present in this checkout.
-for rt in slime-rt-c slime-rt-native slime-rt-io slime-rt-tasks slime-rt-record slime-rt-checkpoint slime-rt-store slime-rt-app slime-rt-tls; do
-  if [ -d "runtime/${rt}" ]; then
-    mkdir -p "${data}/runtime/${rt}"
-    for f in "runtime/${rt}"/*.h "runtime/${rt}"/*.c "runtime/${rt}"/*.hpp; do
-      [ -f "$f" ] && cp "$f" "${data}/runtime/${rt}/"
-    done
-  fi
-done
-[ -f skills/slime/SKILL.md ] && cp skills/slime/SKILL.md "${data}/skills/slime/SKILL.md"
+bash tools/dist/stage-runtime.sh "$data"
 [ -f LICENSE ] && cp LICENSE "${root}/LICENSE"
 
 # Generate SHA256SUMS inside archive root.
@@ -80,10 +85,15 @@ if [ "$size" -ge 15728640 ]; then
   exit 1
 fi
 
-if [ "$VERIFY" -eq 1 ]; then
+if [ -n "$mode" ]; then
   iso="$(mktemp -d "${TMPDIR:-/tmp}/slime-iso.XXXXXX")"
   trap 'rm -rf "$work" "$iso"' EXIT
   tar -xzf "$tarball" -C "$iso"
+  if command -v sha256sum >/dev/null 2>&1; then
+    (cd "$iso/$name" && sha256sum -c SHA256SUMS >/dev/null)
+  else
+    (cd "$iso/$name" && shasum -a 256 -c SHA256SUMS >/dev/null)
+  fi
   mkdir -p "$iso/home" "$iso/tmp" "$iso/pkg/src"
   cat > "$iso/pkg/slime.toml" <<'EOF'
 [package]
@@ -98,9 +108,73 @@ pub fn add(a: i32, b: i32) -> i32 { a + b }
 test "iso add" { assert add(20, 22) == 42 }
 EOF
   bin="$iso/${name}/bin/slime"
-  HOME="$iso/home" TMPDIR="$iso/tmp" "$bin" --version
-  HOME="$iso/home" TMPDIR="$iso/tmp" "$bin" guide --section overview >/dev/null 2>&1 || \
-    HOME="$iso/home" TMPDIR="$iso/tmp" "$bin" guide >/dev/null
-  HOME="$iso/home" TMPDIR="$iso/tmp" "$bin" test "$iso/pkg"
+  if [ "$mode" != "--verify" ]; then
+    cp examples/07_cpu_gpu.slime "$iso/particles.slime"
+  fi
+  repo="$PWD"
+  if [ "$mode" = "--verify-preview" ]; then
+    # Run the same host and worklet tests as Cargo, with the installed CLI
+    # and SDK. Compile the test driver before isolating the home directory.
+    CARGO_MANIFEST_DIR="$repo/crates/slime-cli" CARGO_BIN_EXE_slime="$bin" \
+      SLIME_TEST_SDK="$iso/$name/share/slime" rustc --edition=2021 --test \
+      crates/slime-cli/tests/audio_cartridges_e2e.rs -o "$iso/audio-tests"
+    node "$repo/tools/dist/preview_identity.mjs" "$compiler" "$iso/$name" "$tarball"
+  fi
+  cd "$iso"
+  unset SLIME_CACHE_DIR XDG_CACHE_HOME XDG_CONFIG_HOME XDG_DATA_HOME
+  export HOME="$iso/home" TMPDIR="$iso/tmp" TMP="$iso/tmp" TEMP="$iso/tmp"
+  "$bin" --version
+  "$bin" guide --section overview >/dev/null 2>&1 || \
+    "$bin" guide >/dev/null
+  "$bin" test "$iso/pkg"
+  if [ "$mode" != "--verify" ]; then
+    "$bin" test particles.slime
+    "$bin" build particles.slime --lib --release --target web --emit-compute --out dist
+    "$bin" size --asset dist/particles.wasm --json
+    node --input-type=module <<'JS'
+import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
+import {loadCompute} from "./dist/particles.compute.mjs";
+const wasm = readFileSync("dist/particles.wasm");
+const step = await loadCompute("advance", {backend: "cpu", wasm});
+try {
+  assert.equal(step.backend, "cpu");
+  const count = 65;
+  const input = Float32Array.from({length: count * 4}, (_, i) => [i >> 2, 1, 2, 0][i % 4]);
+  const output = new Float32Array(input.length + 1).fill(-777);
+  await step.runInto(output, count, input, new Float32Array([0.25]));
+  for (let i = 0; i < count; i++) {
+    assert.deepEqual([...output.subarray(i * 4, i * 4 + 4)], [i + 0.5, 0.5, 2, -2]);
+  }
+  assert.equal(output.at(-1), -777);
+} finally {
+  step.destroy();
+}
+JS
+    echo "ISOLATED_COMPUTE: PASS"
+  fi
+  if [ "$mode" = "--verify-preview" ]; then
+    node "$repo/bench/v06/test-plan.mjs" "$bin"
+    for check in editions replay w7; do
+      node "$repo/tools/dist/verify_$check.mjs" "$bin"
+    done
+    ./audio-tests --test-threads=1 --nocapture
+    echo "ISOLATED_PREVIEW: PASS"
+  fi
   echo "ISOLATED_VERIFY: PASS"
+fi
+
+if [ -n "$dist_out" ]; then
+  archive="${name}.tar.gz"
+  (
+    cd "$out_dir"
+    if command -v sha256sum >/dev/null 2>&1; then
+      sha256sum "$archive"
+    else
+      shasum -a 256 "$archive"
+    fi
+  ) > "$tarball.sha256"
+  mkdir -p "$dist_out"
+  cp "$tarball" "$tarball.sha256" "$dist_out/"
+  echo "RETAINED: $dist_out/$archive and $archive.sha256"
 fi

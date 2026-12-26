@@ -1,0 +1,135 @@
+@copy
+struct Writer {
+    used: usize,
+    raw: bool,
+    pretty: bool,
+}
+
+fn flush(mut writer: Writer, out: [u8]) {
+    send(1, out[0usize..writer.used])
+    writer.used = 0usize
+}
+
+fn put(mut w: Writer, mut out: [u8], c: u8) {
+    if w.used == out.len() { flush(mut w, out) }
+    out[w.used] = c
+    w.used += 1usize
+}
+
+fn append(mut w: Writer, mut out: [u8], src: [u8]) {
+    if src.len() > out.len() - w.used {
+        flush(mut w, out)
+        if src.len() > out.len() { send(1, src); return }
+    }
+    let _copied = memmove(slime_mut_address(mut out) + w.used, slime_slice_address(src), src.len())
+    w.used += src.len()
+}
+
+fn indent(mut w: Writer, mut out: [u8], depth: usize) {
+    if !w.pretty { return }
+    put(mut w, mut out, 10u8)
+    for i in 0usize..(depth * 2usize) { put(mut w, mut out, 32u8) }
+}
+
+fn quoted_byte(mut w: Writer, mut out: [u8], b: u8) {
+    if b > 31u8 && b != 92u8 && b != 34u8 && b != 127u8 {
+        put(mut w, mut out, b)
+        return
+    }
+    put(mut w, mut out, 92u8)
+    let short = match b {
+        34u8 => 34u8, 92u8 => 92u8, 8u8 => 98u8, 9u8 => 116u8, 10u8 => 110u8,
+        12u8 => 102u8, 13u8 => 114u8, _ => 0u8,
+    }
+    if short != 0u8 { put(mut w, mut out, short); return }
+    let digits = "0123456789abcdef".as_bytes()
+    append(mut w, mut out, "u00".as_bytes())
+    put(mut w, mut out, digits[b.to_usize() / 16usize])
+    put(mut w, mut out, digits[b.to_usize() % 16usize])
+}
+
+// String spans have already passed the JSON validator.
+fn emit_string(mut w: Writer, mut out: [u8], data: [u8], raw: bool) {
+    if !raw { put(mut w, mut out, 34u8) }
+    let mut start = 1usize
+    let mut i = start
+    let end = data.len() - 1usize
+    while i < end {
+        let b = data[i]
+        if b != 92u8 && (b != 127u8 || raw) { i += 1usize; continue }
+        append(mut w, mut out, data[start..i])
+        if b == 92u8 {
+            let mut bytes = [0u8; 4]
+            let (after, n) = escape_at(data, i, mut bytes)
+            for j in 0usize..n {
+                if raw { put(mut w, mut out, bytes[j]) }
+                else { quoted_byte(mut w, mut out, bytes[j]) }
+            }
+            i = after
+        } else {
+            quoted_byte(mut w, mut out, b)
+            i += 1usize
+        }
+        start = i
+    }
+    append(mut w, mut out, data[start..end])
+    if !raw { put(mut w, mut out, 34u8) }
+}
+
+fn emit_value(mut w: Writer, mut out: [u8], data: [u8], depth: usize) {
+    if data.len() == 0usize { append(mut w, mut out, "null".as_bytes()); return }
+    let raw = w.raw && depth == 0usize
+    if data[0] == 34u8 { emit_string(mut w, mut out, data, raw); return }
+    if data[0] != 91u8 && data[0] != 123u8 { append(mut w, mut out, data); return }
+    let mut i = 0usize
+    let mut level = depth
+    let mut previous = 0u8
+    while i < data.len() {
+        let c = data[i]
+        if whitespace(c) { i += 1usize; continue }
+        let opening = previous == 91u8 || previous == 123u8
+        if c == 93u8 || c == 125u8 {
+            level -= 1usize
+            if !opening { indent(mut w, mut out, level) }
+        } else if opening || previous == 44u8 {
+            indent(mut w, mut out, level)
+        }
+        if c == 34u8 {
+            let end = string_end(data, i)
+            emit_string(mut w, mut out, data[i..end], false)
+            i = end
+        } else {
+            put(mut w, mut out, c)
+            if c == 58u8 && w.pretty { put(mut w, mut out, 32u8) }
+            if c == 91u8 || c == 123u8 { level += 1usize }
+            i += 1usize
+        }
+        previous = c
+    }
+}
+
+fn render(mut w: Writer, mut out: [u8], data: [u8], root: Span, q: [u8], plan: Plan, row: Row) {
+    if plan.output == 0usize {
+        emit_value(mut w, mut out, data[root.start..root.end], 0usize)
+    } else if plan.output == 1usize {
+        let v = row.values[plan.fields[0]]
+        emit_value(mut w, mut out, data[v.start..v.end], 0usize)
+    } else {
+        put(mut w, mut out, 123u8)
+        for i in 0usize..plan.width {
+            if i != 0usize { put(mut w, mut out, 44u8) }
+            indent(mut w, mut out, 1usize)
+            let name = plan.names[i]
+            put(mut w, mut out, 34u8)
+            append(mut w, mut out, q[name.start..name.end])
+            put(mut w, mut out, 34u8)
+            put(mut w, mut out, 58u8)
+            if w.pretty { put(mut w, mut out, 32u8) }
+            let v = row.values[plan.fields[i]]
+            emit_value(mut w, mut out, data[v.start..v.end], 1usize)
+        }
+        if plan.width > 0usize { indent(mut w, mut out, 0usize) }
+        put(mut w, mut out, 125u8)
+    }
+    put(mut w, mut out, 10u8)
+}

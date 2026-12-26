@@ -1,6 +1,6 @@
 //! T12b 4-backend concurrency verification (`slime-vm`, native LLVM `-O0` ASan/UBSan + `-O3`
 //! linked against `runtime/slime-rt-tasks/slime_tasks.c`, freestanding `wasm32` in Node,
-//! zero-byte invariants on non-task binaries & `order_policy.wasm == 766 B`, `@no_alloc`/`@gpu`
+//! zero-byte invariants on non-task binaries & `order_policy.wasm == 734 B`, `@no_alloc`/`@gpu`
 //! rejection, LIFO `@on_cancel` unwinding, and bit-exact `f64` `ParForReduce` across `1..16` threads).
 
 use std::env;
@@ -511,8 +511,9 @@ int main(void) {{
         assert!(!syms.contains(forbidden), "non-task binary must not link `{forbidden}`");
     }
 
-    // order_policy.wasm == 766 B raw.
-    let slime_bin = root.join("target/release/slime");
+    // order_policy.wasm == 734 B raw.
+    let slime_bin = std::env::var_os("SLIME_BIN").map(PathBuf::from)
+        .unwrap_or_else(|| root.join("target/release/slime"));
     if slime_bin.exists() {
         let pkg = dir.0.join("order_policy");
         fs::create_dir_all(pkg.join("src")).expect("mkdir pkg");
@@ -521,7 +522,7 @@ int main(void) {{
         let out_dir = dir.0.join("op_out");
         let b = Command::new(slime_bin).args(["build"]).arg(&pkg).args(["--target", "web", "--lib", "--release", "--out"]).arg(&out_dir).output().expect("build order_policy");
         assert!(b.status.success());
-        assert_eq!(fs::read(out_dir.join("order_policy.wasm")).expect("read wasm").len(), 766);
+        assert_eq!(fs::read(out_dir.join("order_policy.wasm")).expect("read wasm").len(), 734);
     }
 }
 

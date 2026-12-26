@@ -1,0 +1,166 @@
+{
+  "alias-calls": {
+    "compiler": "53aacc3d8d4264b8b8cc001940d4703cc53c2ed843418a75265c133686e002f6",
+    "driver": "5fa0a1c6dc8becf910bef196bf4cfe11ae5cd38f9f9e9e8b7fa4c5242c4c4df9",
+    "edits": 18,
+    "rejected": 7,
+    "failed": 3,
+    "reused": 10,
+    "incremental": 2
+  },
+  "context-sites": {
+    "compiler": "53aacc3d8d4264b8b8cc001940d4703cc53c2ed843418a75265c133686e002f6",
+    "budgets": [
+      3,
+      40,
+      100,
+      256,
+      2000
+    ],
+    "sites": 2,
+    "repaired": true
+  },
+  "package-transfers": {
+    "compiler": "53aacc3d8d4264b8b8cc001940d4703cc53c2ed843418a75265c133686e002f6",
+    "driver": "70821c3689ac196103f614becd578a899dc4ecbae27513bae3890b49d86e6991",
+    "edits": 20,
+    "rejected": 10,
+    "diagnostics": 11,
+    "restored": 4,
+    "reused": 7,
+    "incremental": 2
+  },
+  "task-loans": {
+    "sha256": "53aacc3d8d4264b8b8cc001940d4703cc53c2ed843418a75265c133686e002f6",
+    "cases": 9,
+    "executions": 18
+  },
+  "inference": {
+    "sha256": "53aacc3d8d4264b8b8cc001940d4703cc53c2ed843418a75265c133686e002f6",
+    "rejected": 3,
+    "executions": 18
+  },
+  "field-loans": {
+    "sha256": "53aacc3d8d4264b8b8cc001940d4703cc53c2ed843418a75265c133686e002f6",
+    "repairs": 9,
+    "protectedReads": 5,
+    "releasedReads": 13,
+    "executions": 44
+  },
+  "layout-result": {
+    "outcomes": "5735320b42980184ab6d7b182f8e6360903fdc4ff3e73c186d5b715d1a9607a6",
+    "rejected": [
+      "wrongRustOffset",
+      "staleAsset",
+      "staleHeader",
+      "wrongHit",
+      "missingRecovery",
+      "changedDiagnostic",
+      "repeatedObject"
+    ]
+  },
+  "pub": {
+    "ok": true,
+    "journal_prefixes": 22,
+    "prefixes": {
+      "initial": 10,
+      "replacement": 12
+    },
+    "invalid_journals": [
+      "damaged",
+      "extra",
+      "redirected"
+    ],
+    "protected_destinations": [
+      "Cargo.toml",
+      "build.rs",
+      "src/lib.rs",
+      "src",
+      "src symlink"
+    ],
+    "refused_targets": [
+      "c",
+      "native"
+    ],
+    "legacy_upgrade": true,
+    "protected_legacy_members": [
+      "Cargo.toml",
+      "build.rs",
+      "src/lib.rs"
+    ],
+    "receipt_sha256": "7b0bc2484539d985cbec54602a49be4b24f5131c738d8ae0a3413974bb980bd2",
+    "compiler_sha256": "53aacc3d8d4264b8b8cc001940d4703cc53c2ed843418a75265c133686e002f6",
+    "driver_sha256": "26622df5473a237985dc048150a665bdfc1065bf454e4fe34f5f3965cb40e74f"
+  },
+  "shop": {
+    "passed": 11,
+    "failed": 0,
+    "executed": 11,
+    "reused": 0
+  },
+  "previousShop": {
+    "compiler": "85adf4071823994984374b448d70bebd66ce923d762afce45cf9e925177158ce",
+    "rejections": 19,
+    "first": {
+      "schema_version": 1,
+      "severity": "error",
+      "code": "E0409",
+      "message": "borrowed view outlives local `head`",
+      "primary_span": {
+        "file_id": 3,
+        "file": "std/serde.slime",
+        "start_byte": 26936,
+        "end_byte": 26941,
+        "start_line": 1,
+        "start_col": 1,
+        "end_line": 1,
+        "end_col": 1
+      },
+      "labels": [
+        {
+          "style": "primary",
+          "span": {
+            "file_id": 3,
+            "file": "std/serde.slime",
+            "start_byte": 26936,
+            "end_byte": 26941,
+            "start_line": 1,
+            "start_col": 1,
+            "end_line": 1,
+            "end_col": 1
+          },
+          "message": "view used after the owner left scope"
+        },
+        {
+          "style": "secondary",
+          "span": {
+            "file_id": 3,
+            "file": "std/serde.slime",
+            "start_byte": 26391,
+            "end_byte": 26395,
+            "start_line": 1,
+            "start_col": 1,
+            "end_line": 1,
+            "end_col": 1
+          },
+          "message": "this owner was local to an inner scope"
+        }
+      ],
+      "notes": [],
+      "helps": [
+        "keep the owner in the outer scope or finish using the view inside the block"
+      ],
+      "suggestions": []
+    }
+  },
+  "fixed": "53aacc3d8d4264b8b8cc001940d4703cc53c2ed843418a75265c133686e002f6",
+  "integrated": "85adf4071823994984374b448d70bebd66ce923d762afce45cf9e925177158ce",
+  "before": "d84a1e4843ed9447252635d1123b427c520cea74219ef14ee76c8fb8b74a390e",
+  "docs": "OK: verified 65 slime code blocks (check=8, run=30, compile_fail=27, ignore=0, legacy_spec_fragments=0)",
+  "drivers": {
+    "packages.py": "7180601d637af5fd022bac09d2525618a90a18d88852943c06251011995d9399",
+    "context-sites.mjs": "b31ba0814186bcbbe52affe39a08afb1ed297a68a87705ade2ad0d6f068c83f7",
+    "alias-calls.mjs": "5fa0a1c6dc8becf910bef196bf4cfe11ae5cd38f9f9e9e8b7fa4c5242c4c4df9",
+    "package-transfers.mjs": "70821c3689ac196103f614becd578a899dc4ecbae27513bae3890b49d86e6991"
+  }
+}

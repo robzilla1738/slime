@@ -709,3 +709,27 @@ fn ok_tuple_scalar() -> i32 {
     );
     assert!(ok_codes.is_empty(), "expected no errors, got {ok_codes:?}");
 }
+
+#[test]
+fn matching_a_borrowed_generic_enum_cannot_consume_its_payload() {
+    let src = r#"
+enum Data<T> { Ready(T) }
+fn extract<T>(data: Data<T>) -> T {
+    match data {
+        .Ready(x) => x,
+    }
+}
+pub fn run() -> String {
+    let data: Data<String> = Data.Ready(String.from("text"))
+    extract(data)
+}
+"#;
+    let mut mir = compile_to_mir("borrowed_payload", src).expect("lower match");
+    let errors = verify_mir(&mut mir).expect_err("cannot move a borrowed string");
+    assert!(
+        errors
+            .iter()
+            .any(|d| d.code.map(|c| c.as_str()) == Some("E_MOVE_OUT_OF_BORROW")),
+        "{errors:?}"
+    );
+}

@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use slime_mir::{FuncId, Module, TrapCode};
 use slime_tasks::{par_for_reduce, Chan, Lock, ScheduleMode, TaskId, TaskPool, TaskPoll};
@@ -22,6 +22,7 @@ type ScopeItem = (FuncId, Option<FuncId>, u64);
 pub(crate) struct JitSyncState {
     next_id: AtomicU64,
     next_tid: AtomicU64,
+    pub(super) release_log: OnceLock<Arc<Mutex<super::collection_trace::ReleaseLog>>>,
     pool: Mutex<Option<Arc<TaskPool>>>,
     atomic_u64s: Mutex<HashMap<u64, Arc<AtomicU64>>>,
     atomic_bools: Mutex<HashMap<u64, Arc<AtomicBool>>>,
@@ -38,6 +39,7 @@ impl JitSyncState {
         Self {
             next_id: AtomicU64::new(1),
             next_tid: AtomicU64::new(100),
+            release_log: OnceLock::new(),
             pool: Mutex::new(None),
             atomic_u64s: Mutex::new(HashMap::new()),
             atomic_bools: Mutex::new(HashMap::new()),
@@ -117,8 +119,15 @@ impl JitSyncState {
     }
 }
 
+impl JitHostState {
+    fn task_cancelled(&self) -> bool {
+        self.scope_failure.as_ref().is_some_and(|signal| signal.load(Ordering::Acquire) != 0)
+    }
+}
+
 fn spawn_child_host(module: Arc<Module>, sync: Arc<JitSyncState>) -> JitHostState {
     let mut child = JitHostState::new_with_verify(module, false).unwrap_or_else(|_| unreachable!());
+    child.collection_trace = sync.release_log.get().map(super::CollectionTrace::new);
     child.sync = sync;
     child
 }
@@ -139,6 +148,9 @@ pub(super) extern "C" fn rt_atomic_u64_new(ctx: *mut JitContext, init: u64, out:
 
 pub(super) extern "C" fn rt_atomic_u64_load(ctx: *mut JitContext, handle: u64, out: *mut u8) -> u32 {
     with_host_mut(ctx, |host| {
+        if host.task_cancelled() {
+            return TrapCode::Panic as u32;
+        }
         let cell = host
             .sync
             .atomic_u64s
@@ -247,6 +259,9 @@ pub(super) extern "C" fn rt_atomic_bool_new(ctx: *mut JitContext, init: u32, out
 
 pub(super) extern "C" fn rt_atomic_bool_load(ctx: *mut JitContext, handle: u64, out: *mut u8) -> u32 {
     with_host_mut(ctx, |host| {
+        if host.task_cancelled() {
+            return TrapCode::Panic as u32;
+        }
         let cell = host
             .sync
             .atomic_bools
@@ -337,6 +352,9 @@ pub(super) extern "C" fn rt_chan_send(
     out: *mut u8,
 ) -> u32 {
     with_host_mut(ctx, |host| {
+        if host.task_cancelled() {
+            return TrapCode::Panic as u32;
+        }
         let ch = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
         let Some(ch) = ch else { return TrapCode::StaleHandle as u32 };
         let Some(item) = with_bytes(src_ptr, elem_sz as usize, |b| b.to_vec()) else {
@@ -356,6 +374,9 @@ pub(super) extern "C" fn rt_chan_recv(
     out: *mut u8,
 ) -> u32 {
     with_host_mut(ctx, |host| {
+        if host.task_cancelled() {
+            return TrapCode::Panic as u32;
+        }
         let ch = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
         let Some(ch) = ch else { return TrapCode::StaleHandle as u32 };
         match ch.try_recv() {
@@ -382,6 +403,9 @@ pub(super) extern "C" fn rt_chan_try_recv(
     out: *mut u8,
 ) -> u32 {
     with_host_mut(ctx, |host| {
+        if host.task_cancelled() {
+            return TrapCode::Panic as u32;
+        }
         let ch = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
         let Some(ch) = ch else { return TrapCode::StaleHandle as u32 };
         let code = match ch.try_recv() {
@@ -567,17 +591,14 @@ fn run_tasks_on_pool(
     let pool = sync.pool();
     let mut scope = pool.scope();
     let first_trap = Arc::new(std::sync::atomic::AtomicI32::new(0));
-    let armed: Arc<Mutex<Vec<(usize, FuncId, u64)>>> = Arc::new(Mutex::new(Vec::new()));
-    for (idx, &(tf, cancel_fn, ctx_arg)) in items.iter().enumerate() {
-        if let Some(cf) = cancel_fn {
-            armed.lock().unwrap_or_else(|e| e.into_inner()).push((idx, cf, ctx_arg));
-        }
+    for &(tf, _, ctx_arg) in items {
         let mod_c = Arc::clone(&module);
         let sync_c = Arc::clone(&sync);
         let trap_c = Arc::clone(&first_trap);
         let _ = scope.spawn(0, move |_f| {}, Box::new(move |_frame| {
             let mut ret = [0u8; 4];
             let mut child = spawn_child_host(Arc::clone(&mod_c), Arc::clone(&sync_c));
+            child.scope_failure = Some(Arc::clone(&trap_c));
             let st = call_dispatch_with_child(hdr, &mut child, tf.0, &[ctx_arg], &mut ret);
             let rc = if st != 0 {
                 st as i32
@@ -590,12 +611,14 @@ fn run_tasks_on_pool(
             TaskPoll::Completed
         }));
     }
-    let _ = scope.join_all();
+    let fail = || {
+        let _ = first_trap.compare_exchange(0, TrapCode::Panic as i32, Ordering::AcqRel, Ordering::Acquire);
+    };
+    if scope.join_blocking(fail).is_err() { fail(); }
     let trap_rc = first_trap.load(Ordering::Acquire);
     if trap_rc != 0 {
-        let mut list = armed.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        list.sort_by_key(|(idx, _, _)| *idx);
-        for (_, cf, ctx_arg) in list.into_iter().rev() {
+        for &(_, cleanup, ctx_arg) in items.iter().rev() {
+            let Some(cf) = cleanup else { continue };
             let mut ret = [0u8; 4];
             let mut child = spawn_child_host(Arc::clone(&module), Arc::clone(&sync));
             let _ = call_dispatch_with_child(hdr, &mut child, cf.0, &[ctx_arg], &mut ret);
@@ -685,6 +708,33 @@ pub(super) extern "C" fn rt_par_for_reduce(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_workers_keep_local_handles_and_share_release_order() {
+        use crate::layout::CollectionHandle;
+        use slime_vm::value::CollectionId::Table;
+
+        let module = Arc::new(Module::new("worker_trace"));
+        let mut parent = JitHostState::new(module.clone()).expect("host");
+        let ordinary = spawn_child_host(module.clone(), parent.sync.clone());
+        assert!(ordinary.collection_trace.is_none());
+
+        parent.trace_collections();
+        let mut first = spawn_child_host(module.clone(), parent.sync.clone());
+        let mut second = spawn_child_host(module, parent.sync.clone());
+        let one = first.collection_trace.as_mut().expect("first worker");
+        let two = second.collection_trace.as_mut().expect("second worker");
+        let handle = CollectionHandle::Table(1);
+        one.create(handle);
+        two.create(handle);
+        two.release(handle);
+        one.release(handle);
+        assert_eq!(parent.collection_releases(), Ok((2, vec![Table(2), Table(1)])));
+
+        // An unknown owner in a worker must invalidate the shared transcript.
+        one.release(CollectionHandle::Columns(1));
+        assert!(parent.collection_releases().is_err());
+    }
 
     #[test]
     fn lock_holders_enforces_owner_and_clears_on_drop() {

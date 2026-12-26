@@ -8,12 +8,12 @@
 //!   macOS Mach-O deps & symbol hygiene, Windows COFF `0 B` ledger, and official `clap-validator`.
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
+use std::time::{Duration, Instant};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -449,13 +449,15 @@ console.log("SIMD128_PARITY_OK");
     // Headless Chrome WebAudio AudioWorklet + OfflineAudioContext @ 48 kHz (128-frame quantum).
     let chrome = [
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "google-chrome",
-        "chromium",
+        "/usr/bin/google-chrome",
+        "/usr/bin/chromium",
     ]
     .into_iter()
     .find(|p| Path::new(p).is_file());
     if let Some(chrome_bin) = chrome {
         verify_chrome_audioworklet(chrome_bin, &worklet_dir);
+    } else if option_env!("SLIME_TEST_SDK").is_some() {
+        panic!("preview verification requires Chrome or Chromium");
     }
 
     // 2. Native CLAP 1.2 plugin build + C11 host test + allocator proof + hotswap + clap-validator.
@@ -525,7 +527,8 @@ console.log("SIMD128_PARITY_OK");
     };
 
     // Self-contained C11 CLAP 1.2 host test with live allocation interception!
-    verify_clap_in_c_host(&root, &clap_dir, &clap_dso, &wasm_ref_pcm);
+    let sdk = option_env!("SLIME_TEST_SDK").map(Path::new).unwrap_or(&root);
+    verify_clap_in_c_host(sdk, &clap_dir, &clap_dso, &wasm_ref_pcm);
 
     // Official clap-validator verification when installed in /tmp or PATH.
     let validator = ["/tmp/clap-validator/clap-validator", "clap-validator"]
@@ -596,69 +599,88 @@ try {
 } catch (e) {
   document.getElementById('out').textContent = 'CHROME_AUDIO_ERR:' + e;
 }
+await fetch('/result/' + encodeURIComponent(document.getElementById('out').textContent));
 </script></body></html>"#;
     fs::write(worklet_dir.join("index.html"), html).expect("write worklet index.html");
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind localhost");
     let port = listener.local_addr().expect("addr").port();
-    let dir = worklet_dir.to_path_buf();
-    let handle = thread::spawn(move || {
-        for stream in listener.incoming().take(24).flatten() {
-            let mut s = stream;
-            let mut buf = [0u8; 4096];
-            let n = s.read(&mut buf).unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let path = req
-                .lines()
-                .next()
-                .and_then(|l| l.split_whitespace().nth(1))
-                .unwrap_or("/");
-            let clean = if path == "/" {
-                "index.html"
-            } else {
-                path.trim_start_matches('/')
-            };
-            let file_path = dir.join(clean);
-            if let Ok(body) = fs::read(&file_path) {
-                let ctype = if clean.ends_with(".wasm") {
-                    "application/wasm"
-                } else if clean.ends_with(".mjs") {
-                    "text/javascript"
-                } else {
-                    "text/html"
-                };
-                // COOP/COEP headers enable SharedArrayBuffer inside Chrome AudioWorklet.
-                let hdr = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = s.write_all(hdr.as_bytes());
-                let _ = s.write_all(&body);
-            } else {
-                let _ = s.write_all(
-                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
-            }
-        }
-    });
-
-    let dom = run_ok(
-        Command::new(chrome_bin).args([
+    listener.set_nonblocking(true).expect("nonblocking audio server");
+    let mut browser = Command::new(chrome_bin);
+    // macOS Chrome needs the OS account home for its system services.
+    // The profile remains private to this test. Slime keeps its isolated HOME.
+    if cfg!(target_os = "macos") {
+        browser.env_remove("HOME");
+    }
+    let mut chrome = browser
+        .args([
             "--headless=new",
+            "--no-first-run",
+            "--no-default-browser-check",
             "--disable-gpu",
-            "--no-sandbox",
             "--autoplay-policy=no-user-gesture-required",
-            "--virtual-time-budget=8000",
-            "--dump-dom",
-            &format!("http://127.0.0.1:{port}/"),
-        ]),
-        "headless Chrome AudioWorklet test",
-    );
-    drop(handle);
-    assert!(
-        dom.contains("CHROME_AUDIO_OK:"),
-        "headless Chrome AudioWorklet failed:\n{dom}"
-    );
+        ])
+        .arg(format!("--user-data-dir={}", worklet_dir.join("chrome-profile").display()))
+        .arg(format!("http://127.0.0.1:{port}/"))
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("launch headless Chrome");
+
+    // Dumping the DOM can finish before OfflineAudioContext renders. Wait
+    // for the page to send its measured result, including explicit failures.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let result = loop {
+        if let Some(status) = chrome.try_wait().expect("poll Chrome") {
+            panic!("Chrome exited before reporting audio results: {status}");
+        }
+        if Instant::now() >= deadline {
+            break "timeout".to_owned();
+        }
+        let (mut stream, _) = match listener.accept() {
+            Ok(conn) => conn,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            Err(err) => break err.to_string(),
+        };
+        // A speculative connection may sit idle while another fetch is pending.
+        stream.set_read_timeout(Some(Duration::from_secs(1))).expect("read timeout");
+        let mut line = String::new();
+        let mut reader = std::io::BufReader::new(&stream).take(16384);
+        if reader.read_line(&mut line).is_err() {
+            continue;
+        }
+        let mut header = String::new();
+        while let Ok(n) = reader.read_line(&mut header) {
+            if n == 0 || header == "\r\n" { break; }
+            header.clear();
+        }
+        let path = line.split_whitespace().nth(1).unwrap_or("");
+        if let Some(outcome) = path.strip_prefix("/result/") {
+            let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+            break outcome.to_owned();
+        }
+        let (file, mime) = match path {
+            "/" => ("index.html", "text/html"),
+            "/slime_worklet.mjs" | "/dsp_cartridge.worklet.mjs" => (&path[1..], "text/javascript"),
+            "/dsp_cartridge.wasm" => (&path[1..], "application/wasm"),
+            _ => {
+                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+                continue;
+            }
+        };
+        let body = fs::read(worklet_dir.join(file)).expect("read audio fixture");
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(header.as_bytes()).and_then(|_| stream.write_all(&body));
+    };
+    let _ = chrome.kill();
+    chrome.wait().expect("reap Chrome");
+    assert!(result.starts_with("CHROME_AUDIO_OK%3Ablocks%3D"), "Chrome AudioWorklet: {result}");
+    println!("{}", result.replace("%3A", ":").replace("%3D", "="));
 }
 
 fn verify_clap_in_c_host(root: &Path, clap_dir: &Path, clap_dso: &Path, wasm_ref_pcm: &Path) {

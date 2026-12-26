@@ -1,0 +1,289 @@
+@copy
+struct Options {
+    numbers: bool,
+    count: bool,
+    regex: bool,
+    workers: usize,
+}
+
+struct Search {
+    options: Options,
+    re: Regex,
+    used: usize,
+    lines: usize,
+    matches: usize,
+}
+
+fn flush(mut search: Search, out: [u8]) -> bool {
+    let ok = send(1, out[0usize..search.used])
+    search.used = 0usize
+    ok
+}
+
+fn append(mut out: [u8], pos: usize, data: [u8]) -> usize {
+    let end = pos + data.len()
+    if end > out.len() { _exit(2) }
+    let _copied = memmove(slime_mut_address(mut out) + pos, slime_slice_address(data), data.len())
+    end
+}
+
+fn decimal(mut out: [u8], pos: usize, value: usize) -> usize {
+    let mut digits = [0u8; 20]
+    let mut i = 20usize
+    let mut n = value
+    loop {
+        i -= 1usize
+        digits[i] = (48usize + n % 10usize).to_u8()
+        n /= 10usize
+        if n == 0usize { break }
+    }
+    append(mut out, pos, digits[i..20usize])
+}
+
+fn output(mut search: Search, mut out: [u8], path: [u8], line: [u8]) -> bool {
+    let count = search.options.count
+    let needed = path.len() + line.len() + 24usize
+    // Parallel count workers write batches no larger than PIPE_BUF.
+    let limit = if count && search.options.workers > 1usize { 4096usize } else { out.len() }
+    if search.used + needed > limit && !flush(mut search, out) { return false }
+    let mut pos = search.used
+    if path.len() != 0usize {
+        pos = append(mut out, pos, path)
+        out[pos] = 58u8
+        pos += 1usize
+    }
+    if count {
+        pos = decimal(mut out, pos, search.matches)
+    } else {
+        if search.options.numbers {
+            pos = decimal(mut out, pos, search.lines)
+            out[pos] = 58u8
+            pos += 1usize
+        }
+        if needed > out.len() {
+            return send(1, out[0usize..pos]) && send(1, line) && send(1, [10u8])
+        }
+        pos = append(mut out, pos, line)
+    }
+    out[pos] = 10u8
+    search.used = pos + 1usize
+    true
+}
+
+// Each slice contains complete records, except for a possible final record at EOF.
+fn scan(mut search: Search, pattern: [u8], path: [u8], text: [u8], mut out: [u8]) -> bool {
+    let numbered = search.options.numbers && !search.options.count
+    let mut pos = 0usize
+    while pos < text.len() {
+        let hit = if search.options.regex {
+            next_match(text, pos, mut search.re)
+        } else { literal(text, pos, pattern, numbered, mut search.lines) }
+        if numbered && search.options.regex { search.lines += newlines(text, pos, hit) }
+        if hit == text.len() { break }
+        let end = find_byte(text, hit, 10u8)
+        search.matches += 1usize
+        if !search.options.count {
+            let start = line_start(text, pos, hit)
+            if !output(mut search, mut out, path, text[start..end]) { return false }
+        }
+        search.lines += 1usize
+        pos = end + 1usize
+    }
+    true
+}
+
+fn stream(fd: i32, mut search: Search, pattern: [u8], path: [u8], mut buf: [u8], mut out: [u8]) -> i32 {
+    search.matches = 0usize
+    search.lines = 1usize
+    let mut held = 0usize
+    let mut first = true
+    // A record larger than the read buffer spills into a growable vector.
+    let mut long = Vec.<u8>.new()
+    loop {
+        let base = slime_mut_address(mut buf)
+        let n = read(fd, base + held, buf.len() - held)
+        if n < 0i64 { return fail("slimegrep: read failed ", path) }
+        let end = held + n.to_usize()
+        if first && path.len() > 0usize {
+            first = false
+            let sample = if end < 8192usize { end } else { 8192usize }
+            if find_byte(buf[0usize..sample], 0usize, 0u8) != sample { return 1 }
+        }
+        let mut start = 0usize
+        if long.len() > 0usize || (end == buf.len() && line_start(buf, 0usize, end) == 0usize) {
+            let nl = find_byte(buf[0usize..end], 0usize, 10u8)
+            for i in 0usize..nl { long.push(buf[i]) }
+            if nl == end && n != 0i64 { held = 0usize; continue }
+            long.push(10u8)
+            if !scan(mut search, pattern, path, long, mut out) { return 2 }
+            long.clear()
+            start = if nl == end { end } else { nl + 1usize }
+        }
+        let stop = if n == 0i64 { end } else { line_start(buf, start, end) }
+        if !scan(mut search, pattern, path, buf[start..stop], mut out) { return 2 }
+        if n == 0i64 { break }
+        held = end - stop
+        if held != 0usize { let _moved = memmove(base, base + stop, held) }
+    }
+    if search.matches == 0usize { return 1 }
+    if search.options.count && !output(mut search, mut out, path, pattern[0usize..0usize]) { return 2 }
+    0
+}
+
+fn combine(a: i32, b: i32) -> i32 {
+    if a == 2 || b == 2 { return 2 }
+    if a == 0 || b == 0 { return 0 }
+    1
+}
+
+fn walk(fd: i32, mut path: [u8], size: usize, mut search: Search, pattern: [u8],
+        mut buf: [u8], mut out: [u8], worker: usize, workers: usize) -> i32 {
+    let dir = fdopendir(fd)
+    if dir == 0usize {
+        let _closed = close(fd)
+        return fail("slimegrep: cannot list ", path[0usize..size])
+    }
+    let mut result = 1
+    let mut item = 0usize
+    let errno = error_address()
+    loop {
+        let _zero = memset(errno, 0, 4usize)
+        let entry = readdir(dir)
+        if entry == 0usize {
+            if slime_peek8(errno) != 0u8 { result = fail("slimegrep: listing failed ", path[0usize..size]) }
+            break
+        }
+        let name = entry + NAME_OFFSET
+        let kind = slime_peek8(entry + TYPE_OFFSET)
+        if slime_peek8(name) == 46u8 || (kind != 4u8 && kind != 8u8 && kind != 0u8) { continue }
+        item += 1usize
+        if item % workers != worker { continue }
+        let mut offset = size
+        if offset > 0usize && path[offset - 1usize] != 47u8 {
+            path[offset] = 47u8
+            offset += 1usize
+        }
+        let end = copy_name(name, mut path, offset)
+        if end == path.len() {
+            result = fail("slimegrep: path too long under ", path[0usize..size])
+            continue
+        }
+        let mut child = -1
+        if kind != 8u8 { child = openat(fd, name, DIRECTORY | NOFOLLOW) }
+        if child >= 0 {
+            let code = walk(child, mut path, end, mut search, pattern, mut buf, mut out, 0usize, 1usize)
+            result = combine(result, code)
+            continue
+        }
+        child = openat(fd, name, NOFOLLOW)
+        if child < 0 {
+            result = fail("slimegrep: cannot open ", path[0usize..end])
+            continue
+        }
+        let code = stream(child, mut search, pattern, path[0usize..end], mut buf, mut out)
+        let _closed = close(child)
+        result = combine(result, code)
+    }
+    let _done = closedir(dir)
+    result
+}
+
+fn run(mut search: Search, pattern: [u8], mut path: [u8], size: usize) -> i32 {
+    let mut input = [0u8; 131072]
+    let mut out = [0u8; 65536]
+    let address = slime_slice_address(path)
+    let stdin = size == 1usize && path[0] == 45u8
+    let dir = if stdin { -1 } else { openat(CWD, address, DIRECTORY) }
+    if dir < 0 {
+        let fd = if stdin { 0 } else { openat(CWD, address, 0) }
+        if fd < 0 { return fail("slimegrep: cannot open ", path[0usize..size]) }
+        let code = stream(fd, mut search, pattern, path[0usize..0usize], mut input, mut out)
+        let _closed = close(fd)
+        if !flush(mut search, out) { return 2 }
+        return code
+    }
+
+    // Each worker opens its own directory stream. Only the root is partitioned.
+    let workers = if search.options.count { search.options.workers } else { 1usize }
+    let mut children = 0usize
+    while children + 1usize < workers {
+        let pid = fork()
+        if pid < 0 { break }
+        if pid == 0 {
+            let _closed = close(dir)
+            let own = openat(CWD, address, DIRECTORY)
+            if own < 0 { _exit(2) }
+            let code = walk(own, mut path, size, mut search, pattern, mut input, mut out, children + 1usize, workers)
+            if !flush(mut search, out) { _exit(2) }
+            _exit(code)
+        }
+        children += 1usize
+    }
+    let mut result = walk(dir, mut path, size, mut search, pattern, mut input, mut out, 0usize, workers)
+    if !flush(mut search, out) || children + 1usize != workers { result = 2 }
+    let mut status = [0u8; 4]
+    for i in 0usize..children {
+        let pid = waitpid(-1, slime_mut_address(mut status), 0)
+        if pid < 0 || status[0] != 0u8 { result = 2 }
+        else { result = combine(result, status[1].to_i32()) }
+    }
+    result
+}
+
+fn usage() -> i32 {
+    let _shown = send(2, "usage: slimegrep [-n] [-c] [-F] [-j1..9] [--] PATTERN [PATH|-]\n".as_bytes())
+    2
+}
+
+fn main(argc: i32, argv: usize) -> i32 {
+    let mut opts = Options { numbers: false, count: false, regex: true, workers: 4usize }
+    let mut pattern = [0u8; 4096]
+    let mut size = 0usize
+    let mut index = 1
+    let mut flags = true
+    loop {
+        if index >= argc { return usage() }
+        let ptr = slime_peek64(argv + index.to_usize() * 8usize).to_usize()
+        size = copy_name(ptr, mut pattern, 0usize)
+        if size == pattern.len() { return usage() }
+        index += 1
+        if !flags || size < 2usize || pattern[0] != 45u8 { break }
+        if size == 6usize && equal_at(pattern, 0usize, "--help".as_bytes()) {
+            let _help = send(1, "usage: slimegrep [-n] [-c] [-F] [-j1..9] [--] PATTERN [PATH|-]\n  -n  print line numbers\n  -c  count matching lines per file\n  -F  treat pattern as literal bytes\n  -j  directory count workers (default 4)\nSearches the current directory by default. Use - for stdin.\n".as_bytes())
+            return 0
+        }
+        if size == 2usize && pattern[1] == 45u8 { flags = false; continue }
+        if size == 2usize && pattern[1] == 106u8 {
+            if index >= argc { return usage() }
+            let number = slime_peek64(argv + index.to_usize() * 8usize).to_usize()
+            size = copy_name(number, mut pattern, 2usize)
+            index += 1
+            if size != 3usize { return usage() }
+        }
+        if size == 3usize && pattern[1] == 106u8 && pattern[2] >= 49u8 && pattern[2] <= 57u8 {
+            opts.workers = pattern[2].to_usize() - 48usize
+            continue
+        }
+        for i in 1usize..size {
+            let b = pattern[i]
+            if b == 110u8 { opts.numbers = true }
+            else if b == 99u8 { opts.count = true }
+            else if b == 70u8 { opts.regex = false }
+            else { return usage() }
+        }
+    }
+    let mut path = [0u8; 4096]
+    path[0] = 46u8
+    let mut len = 1usize
+    if index < argc {
+        if index + 1 != argc { return usage() }
+        len = copy_name(slime_peek64(argv + index.to_usize() * 8usize).to_usize(), mut path, 0usize)
+        if len == path.len() || len == 0usize { return usage() }
+    }
+    let p = pattern[0usize..size]
+    if find_byte(p, 0usize, 10u8) != size { return usage() }
+    opts.regex = opts.regex && is_regex(p)
+    let mut search = Search { options: opts, re: empty_regex(), used: 0usize, lines: 1usize, matches: 0usize }
+    if opts.regex && !compile_regex(p, mut search.re) { return fail("slimegrep: invalid or unsupported regex ", p) }
+    run(mut search, p, mut path, len)
+}

@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Orbit · Slime</title>
+<link rel="icon" href="data:,">
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;--ink:#f5f4eb;--soft:#b6bdc9;--key:#ccfd7a;--line:#ffffff32;--gap:clamp(18px,4vw,64px)}
+body{margin:0;background:#050711;color:var(--ink);font:15px system-ui,sans-serif}
+canvas{position:fixed;inset:0;width:100%;height:100%;touch-action:none;cursor:crosshair}
+main{position:relative;min-height:100svh;padding:var(--gap);display:flex;flex-direction:column;justify-content:space-between;gap:28px;pointer-events:none}
+header,footer,nav,.group{display:flex;align-items:center;gap:10px}
+header,footer{justify-content:space-between}
+header{align-items:start}
+h1{font-size:clamp(54px,7vw,110px);letter-spacing:-.075em;line-height:1;margin:12px 0 16px;font-weight:550}
+small,dt,button,#status{font:13px ui-monospace,monospace}
+small{color:var(--key);letter-spacing:.12em}
+p{margin:0;color:var(--soft)}
+dl{margin:0;text-align:right}
+dd{font-size:21px;font-variant-numeric:tabular-nums;margin:2px 0 16px}
+dt{color:var(--soft)}
+nav{pointer-events:auto;flex-wrap:wrap}
+button{height:42px;min-width:60px;background:#0d1220e8;color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:0 15px;cursor:pointer}
+.group{gap:0}
+.group button:first-child{border-radius:8px 0 0 8px}
+.group button+button{border-radius:0 8px 8px 0;border-left:0}
+button[aria-pressed=true]{background:var(--key);color:#101407}
+button:focus-visible{outline:2px solid var(--ink);outline-offset:3px}
+button:hover:not(:disabled){box-shadow:inset 0 0 0 1px var(--ink)}
+button:disabled{cursor:default;color:#838999}
+#status{margin:0;max-width:42ch;text-align:right;color:var(--key)}
+@media(max-width:780px){footer{align-items:start;flex-direction:column-reverse;gap:18px}#status{text-align:left}button{padding:0 10px;min-width:48px}nav{gap:6px}p{font-size:13px}dd{font-size:17px}dt,small,#status{font-size:11px}}
+@media(max-height:490px){h1{font-size:38px}main{padding:14px}dd{margin-bottom:4px}}
+</style>
+<canvas aria-label="Spiral galaxy of 100,003 orbiting particles. Drag to attract stars or use the arrow keys."></canvas>
+<main>
+<header>
+<div><small>SLIME / COMPUTE</small><h1>Orbit</h1><p>Drag to bend gravity.</p></div>
+<dl>
+<dt>Particles</dt><dd>100,003</dd>
+<dt>Frame work</dt><dd id="step">—</dd>
+<dt>Frame rate</dt><dd id="fps">—</dd>
+</dl>
+</header>
+<footer>
+<nav aria-label="Simulation controls">
+<div class="group" role="group" aria-label="Compute backend"><button id="cpu">CPU</button><button id="gpu">GPU</button></div>
+<button id="pause">Pause</button><button id="reset">Reset</button><button id="compare">Compare</button>
+</nav>
+<p role="status" id="status">Preparing simulation…</p>
+</footer>
+</main>
+<script type="module">
+/* bundle */
+</script>
+</html>

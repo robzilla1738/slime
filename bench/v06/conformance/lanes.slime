@@ -1,0 +1,32 @@
+// The same inputs run in the VM, shader simulator, Wasm, WebGPU and Metal.
+@cpu_gpu
+fn repeat_cell(p: vec4, @uniform offset: f32) -> vec4 {
+    fract(p - offset)
+}
+
+@cpu_gpu
+fn mirror(p: vec4, @uniform offset: f32) -> vec4 {
+    offset - p
+}
+
+@cpu_gpu
+fn ratio(p: vec4, @uniform offset: f32) -> vec4 {
+    offset / (abs(p) + offset)
+}
+
+@cpu_gpu
+fn blend(p: vec4, @uniform offset: f32) -> vec4 {
+    let lo = vec4(-2.0)
+    let hi = vec4(2.0)
+    let a = clamp(p, lo, hi)
+    let b = max(lo, min(hi, p.wzyx))
+    mix(a, b, offset)
+}
+
+@cpu_gpu
+fn bands(p: vec4, @uniform offset: f32) -> vec4 {
+    let lo = vec4(0.0)
+    let hi = vec4(1.0)
+    let t = fract(p * offset)
+    step(vec4(0.5), t) + smoothstep(lo, hi, t)
+}

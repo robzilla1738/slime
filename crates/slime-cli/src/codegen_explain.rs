@@ -16,7 +16,7 @@ use slime_diagnostics::{FileId, SourceMap};
 use slime_gpu::{compile_gpu_module, BackendLimits, CompileOptions, GpuAddressSpace, GpuModule, GpuStage};
 use slime_interop::ExportModule;
 use slime_llvm::{emit_module, resolve_target_cpu, CodegenOptions, OptLevel, Target, TargetCpu};
-use slime_lower::{compile_to_gpu, compile_to_mir_for_target, verify_mir, BuildProfile};
+use slime_lower::{compile_to_mir_for_target_with_edition, verify_mir, BuildProfile};
 use slime_mir::no_alloc::allocation_paths;
 use slime_mir::{
     BinOp, CastKind, Function, Module as MirModule, Operand, Place, Projection, Rvalue, Span,
@@ -314,11 +314,10 @@ impl CodegenArgs {
 
 struct LoadedProgram {
     stem: String,
-    source: Option<String>,
     sources: SourceMap,
     mir: MirModule,
     interop: Option<ExportModule>,
-    package_gpu: Option<GpuModule>,
+    gpu: Option<GpuModule>,
 }
 
 fn load_program(args: &CodegenArgs) -> Result<LoadedProgram, String> {
@@ -349,27 +348,30 @@ fn load_program(args: &CodegenArgs) -> Result<LoadedProgram, String> {
         let interop = (!pkg.interop.functions.is_empty()).then_some(pkg.interop);
         Ok(LoadedProgram {
             stem: pkg.graph.root_name.replace('-', "_"),
-            source: None,
             sources,
             mir: pkg.mir,
             interop,
-            package_gpu: pkg.gpu,
+            gpu: pkg.gpu,
         })
     } else {
         let src = read_source(&args.file)?;
         sources.add_file(&args.file, src.clone());
         let stem = module_stem(&args.file);
-        let mut mir = compile_to_mir_for_target(&stem, &src, profile, target_kind.pointer_width())
+        let edition = slime_pkg::Manifest::source_edition(Path::new(&args.file))?;
+        let mut mir = compile_to_mir_for_target_with_edition(
+            &stem, &src, profile, target_kind.pointer_width(), edition,
+        )
             .map_err(|diags| render_diags(&args.file, &src, &diags, args.json))?;
         verify_mir(&mut mir).map_err(|diags| render_diags(&args.file, &src, &diags, args.json))?;
         let interop = try_compile_interop(&args.file, &src).ok().flatten();
         Ok(LoadedProgram {
             stem,
-            source: Some(src),
             sources,
             mir,
             interop,
-            package_gpu: None,
+            gpu: crate::commands::compile_gpu_source(&args.file, &src, args.json)
+                .ok()
+                .filter(|gm| gm.functions.iter().any(|f| f.stage.is_some())),
         })
     }
 }
@@ -433,19 +435,19 @@ fn resolve_function<'a>(
 /// Analyzes a single function across MIR, LLVM IR / machine code, and Naga GPU output.
 pub(crate) fn analyze_codegen(args: &CodegenArgs) -> Result<CodegenExplainReport, String> {
     let loaded = load_program(args)?;
-    let gpu_mod = load_gpu_module(&loaded);
+    let gpu_mod = loaded.gpu.as_ref();
 
     let (func, export_symbol) = match resolve_function(
         &args.file,
         &args.func,
         &loaded.mir,
         loaded.interop.as_ref(),
-        gpu_mod.as_ref(),
+        gpu_mod,
     ) {
         Ok(found) => found,
         Err(err) => {
             // `@gpu` entry points are lowered into `GpuModule` rather than `MirModule`.
-            if let Some(gm) = gpu_mod.as_ref() {
+            if let Some(gm) = gpu_mod {
                 if gm.functions.iter().any(|f| f.name == args.func && f.stage.is_some()) {
                     let gpu = analyze_gpu(gm, &args.func)?;
                     return Ok(CodegenExplainReport {
@@ -487,7 +489,6 @@ pub(crate) fn analyze_codegen(args: &CodegenArgs) -> Result<CodegenExplainReport
 
     let gpu = if args.target == ExplainTarget::Gpu || func.gpu_stage.is_some() {
         let gm = gpu_mod
-            .as_ref()
             .ok_or_else(|| format!("`{}` contains no `@gpu` shader module", args.file))?;
         Some(analyze_gpu(gm, &func.name)?)
     } else {
@@ -517,15 +518,6 @@ pub(crate) fn analyze_codegen(args: &CodegenArgs) -> Result<CodegenExplainReport
         llvm,
         gpu,
     })
-}
-
-fn load_gpu_module(loaded: &LoadedProgram) -> Option<GpuModule> {
-    if let Some(ref gm) = loaded.package_gpu {
-        return Some(gm.clone());
-    }
-    let src = loaded.source.as_ref()?;
-    let gm = compile_to_gpu(&loaded.stem, src).ok()?;
-    gm.functions.iter().any(|f| f.stage.is_some()).then_some(gm)
 }
 
 fn span_line(sources: &SourceMap, span: Span) -> Option<(String, u32)> {
@@ -1080,7 +1072,7 @@ fn analyze_llvm(
             target: Target::Wasm32,
             simd128,
             opt_level: opt,
-            strip_wasm: false,
+            strip_wasm: true,
             profile,
             wasm_exports,
             export_aliases,
@@ -1296,12 +1288,12 @@ fn inspect_wasm_artifact(
 ) -> Result<(String, bool, u64, u64, &'static str, Option<u32>, Vec<String>, AsmSymbols), String> {
     let wasm_path = tmp.join(format!("{stem}.wasm"));
     let mut symbols = Vec::new();
-    slime_llvm::driver::compile_wasm_with_symbols(
+    slime_llvm::driver::compile_wasm_for_inspection(
         ir_text,
         &wasm_path,
         opts,
         simd128,
-        Some(&mut symbols),
+        &mut symbols,
     )
     .map_err(|e| e.to_string())?;
     let _ = slime_db::costs::write_wasm_symbols(

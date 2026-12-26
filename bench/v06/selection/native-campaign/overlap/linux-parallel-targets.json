@@ -1,0 +1,37 @@
+{
+  "compiler": "b5b23f56cdcf927a80f834c781b094bb6e87cb687d994cd045444cae627b38b6",
+  "harness": "0bf900611820024c5134fbcee3aff8e848225ae21464451221d8e6f299be938d",
+  "events": [
+    [
+      "native first",
+      41
+    ],
+    [
+      "native first",
+      29
+    ],
+    [
+      "web first",
+      53
+    ],
+    [
+      "web first",
+      41
+    ],
+    [
+      "two web writers",
+      13
+    ],
+    [
+      "two web writers",
+      29
+    ],
+    [
+      "killed web driver",
+      53
+    ]
+  ],
+  "lock_contention": true,
+  "wasm": "ec6ec331403ef8bae5801d725ee21cd1466ccdd716de6bd036a8256f40e59a59",
+  "late_writer_isolated": true
+}

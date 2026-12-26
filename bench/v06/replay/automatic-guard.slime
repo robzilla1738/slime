@@ -1,0 +1,4 @@
+test "order" releases "v1:3:t2,t3,t1" {
+    let arg0: u32 = 0u32
+    assert main() == arg0
+}

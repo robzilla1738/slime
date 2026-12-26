@@ -29,6 +29,47 @@ fn frame_projections_are_bounds_checked_and_movable() {
 }
 
 #[test]
+fn cancellation_unwinds_live_field_before_join() {
+    let pool = TaskPool::new(ScheduleMode::Deterministic, None);
+    for poll in [TaskPoll::Cancelled, TaskPoll::Pending, TaskPoll::Yielded, TaskPoll::Completed] {
+        let mut scope = pool.scope();
+        let field = FrameRef::new(1, 4);
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let outcome = poll.clone();
+        let reader = scope.spawn(
+            8,
+            |frame| {
+                frame.write_u32(field, 41).expect("owner field");
+                for slot in 1..=3 {
+                    let observed = Arc::clone(&observed);
+                    frame.register_on_cancel(slot, "view", Box::new(move |frame| {
+                        let value = frame.read_u32(field).expect("live field");
+                        observed.lock().expect("cleanup log").push((slot, value));
+                    }));
+                }
+                assert!(frame.disarm_on_cancel(2));
+            },
+            Box::new(move |_| outcome.clone()),
+        );
+        assert!(pool.step_specific(reader));
+        if matches!(poll, TaskPoll::Pending | TaskPoll::Yielded) {
+            let fail = scope.spawn(0, |_| {}, Box::new(|_| TaskPoll::Trapped("child".into())));
+            assert!(pool.step_specific(fail));
+            // A trap can land while the parent is still registering siblings.
+            let late = scope.spawn(0, |_| {}, Box::new(|_| panic!("ran after scope cancellation")));
+            assert!(matches!(scope.join_all(), Err(TaskError::Trapped(t)) if t.task_id == fail));
+            assert_eq!(scope.with_frame(late, |frame| frame.cancelled), Some(true));
+        } else {
+            scope.join_all().expect("join");
+        }
+        let cancelled = poll != TaskPoll::Completed;
+        assert_eq!(scope.with_frame(reader, |frame| frame.cancelled), Some(cancelled));
+        let expected = if cancelled { vec![(3, 41), (1, 41)] } else { vec![] };
+        assert_eq!(*observed.lock().expect("cleanup log"), expected);
+    }
+}
+
+#[test]
 fn hundred_thousand_parked_tasks_under_200mb() {
     const N: usize = 100_000;
     let pool = TaskPool::new(ScheduleMode::Deterministic, None);
@@ -450,4 +491,20 @@ fn cancelled_lock_waiter_does_not_strand_later_tickets() {
     let mut holder_scope = holder_scope;
     holder_scope.join_all().expect("holder scope joins");
     assert!(got_lock.load(Ordering::Acquire));
+}
+
+#[test]
+fn finished_frames_live_only_as_long_as_the_scope() {
+    for mode in [ScheduleMode::Deterministic, ScheduleMode::WorkStealing { threads: 2 }] {
+        let pool = TaskPool::new(mode, None);
+        for _ in 0..100 {
+            let mut scope = pool.scope();
+            let id = scope.spawn(4096, |_| {}, Box::new(|_| TaskPoll::Completed));
+            scope.join_all().expect("completed");
+            assert!(scope.with_frame(id, |_| ()).is_some());
+            assert!(pool.approx_task_bytes() >= 4096);
+            drop(scope);
+            assert_eq!(pool.approx_task_bytes(), 0);
+        }
+    }
 }

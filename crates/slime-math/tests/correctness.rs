@@ -541,6 +541,7 @@ int main(int argc, char **argv) {
         .arg(&cr_dir)
         .arg(&harness_c)
         .args(&c_sources)
+        .args(cfg!(unix).then_some("-lm"))
         .arg("-o")
         .arg(&native_bin)
         .status()
@@ -558,29 +559,6 @@ int main(int argc, char **argv) {
     assert_eq!(rust_bytes, c_bytes, "Rust vs C native bit mismatch (rust={rust_sha}, c={c_sha})");
 
     // 4. Compile freestanding wasm32-unknown-unknown (0 imports) and run in Node.js.
-    let wasm_path = out_dir.join("slime_math.wasm");
-    let mut wcmd = Command::new("clang");
-    wcmd.args([
-        "--target=wasm32-unknown-unknown",
-        "-O3",
-        "-ffreestanding",
-        "-fno-stack-protector",
-        "-ffp-contract=off",
-        "-fno-builtin",
-        "-fvisibility=hidden",
-        "-nostdlib",
-        "-Wl,--no-entry",
-    ]);
-    for name in [
-        "sinf", "cosf", "tanf", "asinf", "acosf", "atanf", "atan2f", "expf", "logf", "log2f",
-        "powf", "sqrtf", "fmaf", "soft_fmaf", "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
-        "exp", "log", "log2", "pow", "sqrt", "fma", "soft_fma",
-    ] {
-        wcmd.arg(format!("-Wl,--export=__slime_cr_{name}"));
-    }
-    wcmd.args(&c_sources).arg("-o").arg(&wasm_path);
-    assert!(wcmd.status().expect("invoke clang wasm32").success(), "wasm32 compile failed");
-
     let run_js = out_dir.join("run.mjs");
     fs::write(
         &run_js,
@@ -651,61 +629,86 @@ fs.writeFileSync(outPath, out);
 "#,
     )
     .expect("write harness file");
-    let wasm_out = out_dir.join("wasm.bin");
-    let st = Command::new("node")
-        .arg(&run_js)
-        .arg(&wasm_path)
-        .arg(&inputs_path)
-        .arg(&wasm_out)
-        .status()
-        .expect("run node wasm32 parity");
-    assert!(st.success(), "node wasm32 parity failed");
-    let wasm_bytes = fs::read(&wasm_out).expect("read wasm.bin");
-    let wasm_sha = sha256_hex(&wasm_bytes);
-    if rust_bytes != wasm_bytes {
-        // Locate first differing tuple for quick diagnostics.
-        let n32 = f32_x.len();
-        let ops = [
-            "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "exp", "log", "log2", "pow",
-            "sqrt", "fma", "soft_fma",
-        ];
-        for i in 0..n32 {
-            for (oi, op) in ops.iter().enumerate() {
-                let p = (i * 14 + oi) * 4;
-                let rb = u32::from_le_bytes(rust_bytes[p..p + 4].try_into().expect("4 bytes"));
-                let wb = u32::from_le_bytes(wasm_bytes[p..p + 4].try_into().expect("4 bytes"));
-                if rb != wb {
-                    panic!(
-                        "f32 mismatch #{i} {op}f(x={:08x}, y={:08x}): rust={rb:08x} wasm={wb:08x}",
-                        f32_x[i].to_bits(),
-                        f32_y[i].to_bits()
-                    );
+    for opt in ["-O3", "-Oz"] {
+        let wasm_path = out_dir.join("slime_math.wasm");
+        let mut wcmd = Command::new("clang");
+        wcmd.args([
+            "--target=wasm32-unknown-unknown",
+            opt,
+            "-ffreestanding",
+            "-fno-stack-protector",
+            "-ffp-contract=off",
+            "-fno-builtin",
+            "-fvisibility=hidden",
+            "-nostdlib",
+            "-Wl,--no-entry,--strip-debug,--compress-relocations",
+        ]);
+        for name in [
+            "sinf", "cosf", "tanf", "asinf", "acosf", "atanf", "atan2f", "expf", "logf", "log2f",
+            "powf", "sqrtf", "fmaf", "soft_fmaf", "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
+            "exp", "log", "log2", "pow", "sqrt", "fma", "soft_fma",
+        ] {
+            wcmd.arg(format!("-Wl,--export=__slime_cr_{name}"));
+        }
+        wcmd.args(&c_sources).arg("-o").arg(&wasm_path);
+        assert!(wcmd.status().expect("invoke clang wasm32").success(), "wasm32 compile failed");
+
+        let wasm_out = out_dir.join("wasm.bin");
+        let st = Command::new("node")
+            .arg(&run_js)
+            .arg(&wasm_path)
+            .arg(&inputs_path)
+            .arg(&wasm_out)
+            .status()
+            .expect("run node wasm32 parity");
+        assert!(st.success(), "node wasm32 parity failed");
+        let wasm_bytes = fs::read(&wasm_out).expect("read wasm.bin");
+        let wasm_sha = sha256_hex(&wasm_bytes);
+        if rust_bytes != wasm_bytes {
+            // Locate first differing tuple for quick diagnostics.
+            let n32 = f32_x.len();
+            let ops = [
+                "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "exp", "log", "log2", "pow",
+                "sqrt", "fma", "soft_fma",
+            ];
+            for i in 0..n32 {
+                for (oi, op) in ops.iter().enumerate() {
+                    let p = (i * 14 + oi) * 4;
+                    let rb = u32::from_le_bytes(rust_bytes[p..p + 4].try_into().expect("4 bytes"));
+                    let wb = u32::from_le_bytes(wasm_bytes[p..p + 4].try_into().expect("4 bytes"));
+                    if rb != wb {
+                        panic!(
+                            "f32 mismatch #{i} {op}f(x={:08x}, y={:08x}): rust={rb:08x} wasm={wb:08x}",
+                            f32_x[i].to_bits(),
+                            f32_y[i].to_bits()
+                        );
+                    }
                 }
             }
-        }
-        let base64 = n32 * 14 * 4;
-        for i in 0..f64_x.len() {
-            for (oi, op) in ops.iter().enumerate() {
-                let p = base64 + (i * 14 + oi) * 8;
-                let rb = u64::from_le_bytes(rust_bytes[p..p + 8].try_into().expect("8 bytes"));
-                let wb = u64::from_le_bytes(wasm_bytes[p..p + 8].try_into().expect("8 bytes"));
-                if rb != wb {
-                    panic!(
-                        "f64 mismatch #{i} {op}(x={:016x}, y={:016x}): rust={rb:016x} wasm={wb:016x}",
-                        f64_x[i].to_bits(),
-                        f64_y[i].to_bits()
-                    );
+            let base64 = n32 * 14 * 4;
+            for i in 0..f64_x.len() {
+                for (oi, op) in ops.iter().enumerate() {
+                    let p = base64 + (i * 14 + oi) * 8;
+                    let rb = u64::from_le_bytes(rust_bytes[p..p + 8].try_into().expect("8 bytes"));
+                    let wb = u64::from_le_bytes(wasm_bytes[p..p + 8].try_into().expect("8 bytes"));
+                    if rb != wb {
+                        panic!(
+                            "f64 mismatch #{i} {op}(x={:016x}, y={:016x}): rust={rb:016x} wasm={wb:016x}",
+                            f64_x[i].to_bits(),
+                            f64_y[i].to_bits()
+                        );
+                    }
                 }
             }
+            panic!("Rust vs wasm32 SHA-256 mismatch: rust={rust_sha} wasm={wasm_sha}");
         }
-        panic!("Rust vs wasm32 SHA-256 mismatch: rust={rust_sha} wasm={wasm_sha}");
+        assert_eq!(rust_sha, c_sha);
+        assert_eq!(rust_sha, wasm_sha);
+        eprintln!(
+            "PARITY OK ({opt}): f32={}x14, f64={}x14, sha256={rust_sha}",
+            f32_x.len(),
+            f64_x.len()
+        );
     }
-    assert_eq!(rust_sha, c_sha);
-    assert_eq!(rust_sha, wasm_sha);
-    eprintln!(
-        "PARITY OK: f32={}x14, f64={}x14, sha256={rust_sha}",
-        f32_x.len(),
-        f64_x.len()
-    );
     let _ = fs::remove_dir_all(&out_dir);
 }

@@ -278,6 +278,8 @@ pub enum BuiltinSym {
     FnCeil,
     /// `round(x)`
     FnRound,
+    /// Division rounded to nearest, ties to even.
+    FnDivRn,
     /// `pow(x, y)`
     FnPow,
     /// `exp(x)`
@@ -433,6 +435,7 @@ impl BuiltinSym {
             "reflect" => Self::FnReflect,
             "ceil" => Self::FnCeil,
             "round" => Self::FnRound,
+            "div_rn" => Self::FnDivRn,
             "pow" => Self::FnPow,
             "exp" => Self::FnExp,
             "log" => Self::FnLog,
@@ -542,8 +545,17 @@ pub enum DefKind {
 /// Complete resolved HIR module.
 #[derive(Clone, Debug)]
 pub struct HirModule {
+    /// Edition of the primary source.
+    pub edition: slime_syntax::Edition,
+    /// Base directory for assets declared by each linked source file.
+    pub source_roots: HashMap<slime_diagnostics::FileId, std::path::PathBuf>,
+    /// Linked files retain their declaring package's edition.
+    pub source_editions: HashMap<slime_diagnostics::FileId, slime_syntax::Edition>,
     /// Resource declarations or stage-specific builtins require shader call graph validation.
     pub has_shader_operations: bool,
+    /// The builtin `Secret` was resolved, including in uninstantiated templates.
+    /// Preserved before transparent MIR lowering erases the wrapper.
+    pub has_secrets: bool,
     /// Module ID.
     pub id: ModuleId,
     /// Validated module-level attributes (`@!budget(...)`, etc.).
@@ -572,6 +584,8 @@ pub struct HirModule {
     pub type_aliases: HashMap<DefId, HirTypeAlias>,
     /// Resolved constants keyed by `DefId`.
     pub consts: HashMap<DefId, HirConst>,
+    /// Source spellings visible to legacy string interpolation diagnostics.
+    pub constant_scopes: crate::ModuleScopes,
     /// Resolved tests in source order.
     pub tests: Vec<HirTest>,
     /// Inherent methods indexed by `(target_def_id, method_name) -> fn_def_id`.
@@ -609,6 +623,13 @@ pub struct TraitMethodCandidate {
 }
 
 impl HirModule {
+    /// Whether an unqualified identifier resolves to a constant at this literal.
+    pub fn constant_in_scope(&self, span: Span, name: &str) -> bool {
+        self.constant_scopes.symbol(span, name)
+            .and_then(|symbol| self.symbols.get(symbol))
+            .is_some_and(|id| self.consts.contains_key(id))
+    }
+
     /// Retrieves definition metadata for a [`DefId`].
     #[inline]
     pub fn def(&self, id: DefId) -> Option<&DefInfo> {
@@ -1004,6 +1025,10 @@ pub struct HirTest {
     pub params: Vec<HirTestParam>,
     /// Explicit `needs { ... }` capabilities on the test.
     pub needs: Vec<String>,
+    /// Recorded provider inputs for this test, decoded by the replay runtime.
+    pub replay: Option<String>,
+    /// Expected automatic collection releases for this test.
+    pub releases: Option<String>,
     /// Test body block.
     pub body: HirBlock,
     /// Span.
@@ -1044,7 +1069,7 @@ pub enum HirStmtKind {
         /// Binding pattern.
         pattern: HirPattern,
         /// Optional type annotation.
-        ty: Option<HirType>,
+        ty: Option<Box<HirType>>,
         /// Optional contextual loan-source names (`from src`).
         from_sources: Vec<String>,
         /// Initializer expression.
@@ -1075,7 +1100,7 @@ pub enum HirStmtKind {
         /// Variable name.
         name: String,
         /// Declared type.
-        ty: HirType,
+        ty: Box<HirType>,
     },
     /// Nested item ignored/lowered separately.
     Item,
@@ -1274,7 +1299,7 @@ pub enum HirExprKind {
         /// Closure parameters.
         params: Vec<(ParamMode, HirPattern, Option<HirType>)>,
         /// Optional explicit return type.
-        ret: Option<HirType>,
+        ret: Option<Box<HirType>>,
         /// Body expression.
         body: Box<HirExpr>,
     },
@@ -1297,7 +1322,7 @@ pub enum HirExprKind {
         /// Name of the descriptor variable.
         binder_name: String,
         /// Reflected struct or enum type `T`.
-        target: HirType,
+        target: Box<HirType>,
         /// Whether iterating `T.fields` or `T.variants`.
         kind: slime_syntax::ast::ReflectKind,
         /// Unrolled body block.

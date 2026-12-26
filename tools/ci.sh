@@ -69,8 +69,13 @@ run_c_suite() {
       runtime/slime-rt-c/slime_rt.c runtime/slime-rt-c/test_slime_rt.c -o "$tmp/t_clang" && "$tmp/t_clang" || exit 1
     gcc -std=c11 -O2 -Wall -Wextra -Werror -pedantic \
       runtime/slime-rt-c/slime_rt.c runtime/slime-rt-c/test_slime_rt.c -o "$tmp/t_gcc" && "$tmp/t_gcc" || exit 1
-    clang++ -std=c++17 -Wall -Wextra -Werror -fsyntax-only -Iruntime/slime-rt-c -x c++ - << 'EOF' || exit 1
+    clang -std=c11 -O2 -Wall -Wextra -Werror -pedantic -pthread \
+      runtime/slime-rt-tasks/slime_tasks.c runtime/slime-rt-tasks/test_slime_tasks.c -lm \
+      -o "$tmp/t_tasks" && "$tmp/t_tasks" || exit 1
+    clang++ -std=c++17 -Wall -Wextra -Werror -fsyntax-only -Iruntime/slime-rt-c -Iruntime/slime-rt-tasks -x c++ - << 'EOF' || exit 1
 #include "slime_rt.h"
+#include "slime_tasks.h"
+static_assert(offsetof(slime_task_frame_t, bytes) == 16, "task frame ABI");
 static_assert(sizeof(SlimeId) == 8, "id");
 static_assert(sizeof(SlimeMat4) == 64, "mat4");
 int main() { return SLIME_TRAP_OK; }
@@ -269,7 +274,7 @@ fi
 
 run_step "runtime-web: self_test.mjs" node runtime/slime-rt-web/self_test.mjs
 run_step "runtime-web: test_app_bundle.mjs" node runtime/slime-rt-web/test_app_bundle.mjs
-run_step "runtime-c: clang/gcc/C++17/freestanding/ASan+UBSan" run_c_suite
+run_step "runtime-c: clang/gcc/C++17/tasks/freestanding/ASan+UBSan" run_c_suite
 run_step "runtime-native: clang/gcc/ASan+UBSan/PPM+PNG+WAV/streams" run_native_suite
 run_step "runtime-native-x11: tools/measure_native_ladder.sh" ./tools/measure_native_ladder.sh
 run_step "importer: 32-config bounded failures (compiled order_policy.wasm)" run_importer_compiled_gate

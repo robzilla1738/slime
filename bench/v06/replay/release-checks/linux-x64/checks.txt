@@ -1,0 +1,85 @@
+Linux x86_64
+rustc 1.100.1 (20ddd0171 2026-11-25)
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+v24.22.1
+Ubuntu clang version 23.1.8 (++20261215074230+8bd1f7f0e771-1~exp1~20261215074251.108)
+ad3ca58ade6ada251b72a2c33b41ade4699bbecc8a33c2344ea87d5b75fea649  ../SHA256SUMS
+180632159fee3f40499d68a6dc8bfa5597cbf89609ce4bd00fc016126ba5730c  target/release/slime
+2bddcdad1315819c7de43c7d124b8e554f657c5fbacdd39244c53285d032d8fd  crates/slime-wasm/target/wasm32-unknown-unknown/release/slime_wasm.wasm
+
+18 historical guards passed and altered release expectations failed on VM and JIT
+55 verified repairs, 110 rejected patches, {'arithmetic': 10, 'data': 14, 'control': 3, 'ownership': 8, 'cleanup': 7, 'transaction': 10, 'scheduling': 3}
+PASS slime_wasm.wasm (5070343 B raw / 1461314 B gz-9): engine checks and automatic release order passed.
+Running tests/release_plan.rs (target/release/build/slime-cli/189e921e453e56bc/out/release_plan-189e921e453e56bc)
+test guard_edits_invalidate_only_the_matching_test ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+Running tests/replay_helpers.rs (target/release/build/slime-cli/ba9f4d096155e546/out/replay_helpers-ba9f4d096155e546)
+test a_different_call_to_the_same_helper_is_not_proof ... ok
+test assertion_proof_preserves_automatic_release_order ... ok
+test earlier_loop_visit_cannot_stand_in_for_the_failing_one ... ok
+test release_prefix_survives_a_trap_with_a_live_outer_owner ... ok
+test alternative_task_order_changes_only_automatic_cleanup ... ok
+test a_saved_release_failure_can_be_proved_without_rewriting_the_oracle ... ok
+test helper_assertion_is_frozen_reached_and_cleanup_checked ... ok
+test scalar_cleanup_before_helper_trap_survives_prove_and_keep ... ok
+test saved_clock_and_release_expectations_are_both_enforced_offline ... ok
+test automatic_cleanup_distinguishes_identical_totals_and_results ... ok
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+Running unittests src/lib.rs (target/release/build/slime-cranelift/3ba59badd1e26a4e/out/slime_cranelift-3ba59badd1e26a4e)
+test runtime::buffer::tests::buffer_pop_distinguishes_wrong_table_from_stale_handle ... ok
+test runtime::buffer::tests::failed_buffer_table_new_does_not_drift_alloc_count_or_handles ... ok
+test runtime::conc::tests::scoped_workers_keep_local_handles_and_share_release_order ... ok
+test runtime::buffer::tests::release_visits_rows_in_order_and_children_before_parents ... ok
+test runtime::buffer::tests::release_follows_only_live_owners_after_retain_and_move ... ok
+test runtime::conc::tests::lock_holders_enforces_owner_and_clears_on_drop ... ok
+test session::tests::guard_canary_detects_overrun_and_underflow_across_trampoline ... ok
+test trampoline::tests::dispatch_and_slice_guards_reject_invalid_inputs ... ok
+test session::tests::slice_header_guards_length_and_indexing ... ok
+test session::tests::prepared_callback_runs_concurrent_epochs_with_zero_allocs ... ok
+test session::tests::warmed_callback_keeps_host_storage_across_edits ... ok
+test session::tests::module_swap_publishes_all_bodies_or_none ... ok
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/collection_trace.rs (target/release/build/slime-cranelift/ffce6122e9e359ba/out/collection_trace-ffce6122e9e359ba)
+test nested_releases_follow_row_order_and_preserve_creation_kind ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running unittests src/lib.rs (target/release/build/slime-lower/6e47e14b68202009/out/slime_lower-6e47e14b68202009)
+test mir_lower::same_bindings_tests::in_place_fallback_does_not_shift_earlier_suffix_functions ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/provider_tests.rs (target/release/build/slime-lower/2d3445f756344cb9/out/provider_tests-2d3445f756344cb9)
+test releases_require_one_literal_and_a_plain_test ... ok
+test releases_follow_test_symbols_with_or_without_clock ... ok
+test fixtures_survive_formatting_and_follow_live_test_symbols ... ok
+test fixture_requires_a_literal_and_a_plain_builtin_clock_test ... ok
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/ticket04_differential_fuzz.rs (target/release/build/slime-lower/848c6e9e98ad5977/out/ticket04_differential_fuzz-848c6e9e98ad5977)
+test invalidated_row_loan_spans_follow_the_use_and_the_write ... ok
+test reducer_isolates_saturating_multiply_from_wrapping_fault ... ok
+test nearest_division_across_backends ... ok
+test differential_pipelines ... ok
+test differential_with_saturating_multiply ... ok
+test all_eight_row_survival_masks ... ok
+test mixed_compaction_crosses_block_boundaries ... ok
+test rounding_quarter_steps_across_backends ... ok
+test rejected_prefix_boundaries ... ok
+test vector_values_across_backends ... ok
+test source_campaign::mixed_source_programs ... ok
+test exact_powers_across_backends ... ok
+test scalar_math_across_backends ... ok
+test owned_row_loans_across_backends ... ok
+test two_owned_fields_across_backends ... ok
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.42s
+Running unittests src/lib.rs (target/release/build/slime-replay/1e4428129824e30d/out/slime_replay-1e4428129824e30d)
+test clock::tests::mismatch_is_sticky_and_never_discloses_arguments ... ok
+test clock::tests::preserve_bits_and_replay_each_time_from_the_start ... ok
+test clock::tests::detect_extra_and_unused_events ... ok
+test releases::tests::guards_cover_order_kind_count_and_unknown_history ... ok
+test releases::tests::invalid_guards_cannot_be_silently_shortened ... ok
+test slimerun::tests::ring_decode_rejects_mismatched_sync_tag_framing ... ok
+test vm_trace::tests::scalar_roundtrip_preserves_bits ... ok
+test clock::tests::reject_invalid_or_ambiguous_recordings ... ok
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running unittests src/lib.rs (target/release/build/slime-vm/fa70c90c1ca85145/out/slime_vm-fa70c90c1ca85145)
+test vm::tests::release_visits_discarded_rows_in_field_order ... ok
+test vm::tests::collection_trace_requires_known_owners_and_complete_history ... ok
+test vm::tests::callback_trap_reclaims_row_and_mutable_argument_scratch ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

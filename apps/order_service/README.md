@@ -284,3 +284,23 @@ Each sample brackets the worker read with monotonic main-thread timestamps.
 the final `verified` row and process exit status for success. The meter adds
 one prepared statement, sample messages and transient allocations. It runs
 separately from the scored ladder and five-minute endurance control.
+
+## Native transaction accounting
+
+In the separate [native service](slime_server/src/engine.rs), the request-local
+`ApplySummary` starts at zero. Only new rows contribute pending cents. Slime
+[`finalize_import_ffi`](src/lib.slime) stages this subtotal in a linear
+transaction, checks the deadline and adds the prior ledger exactly once.
+On success the host writes that returned balance and the receipt in the
+same store transaction. Overflow or expiry abandons all pending rows.
+
+Run the native integration suite from the repository root with fish.
+
+```fish
+env SLIME=$PWD/target/release/slime cargo test --locked --manifest-path apps/order_service/slime_server/Cargo.toml --test service_39
+```
+
+The mixed-batch case starts with 4,500 cents and submits a duplicate,
+a new 3,000-cent row, an in-batch duplicate, a negative row and a conflict.
+A retry must return the same 7,500-cent receipt. A subsequent one-cent insert
+must observe a 7,501-cent balance.

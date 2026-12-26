@@ -1,0 +1,81 @@
+/// The playground accepts UTF-8 snippets as unpadded URL-safe base64.
+fn snippet(source: str) {
+    let abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let mut bits = 0u32
+    let mut count = 0u32
+    for b in source.bytes() {
+        bits = bits.wrapping_shl(8u32) | b.to_u32()
+        count += 8u32
+        while count >= 6u32 {
+            count -= 6u32
+            let index = (bits >> count & 63u32).to_usize()
+            print(abc[index..index + 1usize])
+        }
+    }
+    if count > 0u32 {
+        let index = (bits.wrapping_shl(6u32 - count) & 63u32).to_usize()
+        print(abc[index..index + 1usize])
+    }
+}
+
+fn highlight(code: str) {
+    let escaped = code.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    let keywords = escaped.replace("let ", "<b>let</b> ").replace("pub fn ", "<b>pub fn</b> ").replace("fn ", "<b>fn</b> ").replace("struct ", "<b>struct</b> ").replace("assert ", "<b>assert</b> ").replace("take ", "<b>take</b> ")
+    let types = keywords.replace("i32", "<em>i32</em>").replace("f32", "<em>f32</em>").replace("vec4", "<em>vec4</em>")
+    print(types.replace("@linear", "<strong>@linear</strong>").replace("@gpu(fragment)", "<strong>@gpu(fragment)</strong>").replace("@location(0)", "<strong>@location(0)</strong>"))
+}
+
+fn example(id: str, title: str, description: str, code: str) {
+    print("<article id='{id}'><h2>{title}</h2><p>{description}</p><pre><code>")
+    highlight(code)
+    print(r#"</code></pre><a class="line" href="playground.html"#)
+    if id == "replay" {
+        print(r#"">Fix in Playground"#)
+    } else {
+        print("#code=u.")
+        snippet(code)
+        print(r#"">Run in Playground"#)
+    }
+    println(r#"<svg aria-hidden="true" class="icon" viewBox="0 0 20 20"><path d="M4 16 16 4M4 4h12v12"/></svg></a></article>"#)
+}
+
+pub fn samples() {
+    println(r#"<div class="samples reveal">
+    <div class="choices" role="radiogroup" aria-label="Language feature">
+      <label class="choice"><input name="feature" value="replay" type="radio" aria-controls="replay" checked><span>Replay</span></label>
+      <label class="choice"><input name="feature" value="memory" type="radio" aria-controls="memory"><span>Memory</span></label>
+      <label class="choice"><input name="feature" value="shaders" type="radio" aria-controls="shaders"><span>Shaders</span></label>
+    </div><div class="examples">"#)
+    example("replay", "Rewind a crash.", "Step back to the write that broke the program. Replay the same inputs to check your fix.", r#"let qty = 4
+state.stock = state.stock - qty
+state.reserved = state.reserved + qty
+
+state.stock = state.stock - (qty * 2)
+state.charged_cents = qty * 1500
+assert state.stock >= 0"#)
+    example("memory", "Use it once.", "Mark a value @linear and the compiler checks that you consume it exactly once.", r#"@linear
+struct Token { id: i32 }
+
+fn redeem(take token: Token) -> i32 {
+    let Token { id } = token
+    id
+}
+
+pub fn main() -> i32 {
+    redeem(Token { id: 42 })
+}"#)
+    example("shaders", "Share the math.", "Write a function once. Call it on the CPU and use it in a GPU fragment shader.", r#"fn glow(x: f32) -> f32 {
+    1.0 - x * x
+}
+
+@gpu(fragment)
+fn shade(@location(0) x: f32)
+    -> @location(0) vec4 {
+    vec4(0.0, glow(x), 1.0, 1.0)
+}
+
+pub fn main() -> f32 {
+    glow(0.5)
+}"#)
+    println("</div></div>")
+}

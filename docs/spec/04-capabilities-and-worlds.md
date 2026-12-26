@@ -1,4 +1,4 @@
-# Slime Specification — 04 · Capabilities, `.slimerun`, Verification, and Worlds (v0.5)
+# Slime Specification — 04 · Capabilities, `.slimerun`, Verification, and Worlds (compiler 0.0.6)
 
 Slime keeps side effects explicit through statically specialized capabilities (`uses` / `with`), separates real OS execution (`slime run`) from zero-syscall test sandboxing (`slime test`), records 3-tier **`.slimerun` (`SLMRUN01`)** flight traces for CoW time-travel debugging and differential **`slime prove`**, and ships seeded `forall`, `std.verify`, `std.sim`, and opt-in `@world` with **zero bytes** linked into default `--release` builds.
 
@@ -11,7 +11,7 @@ Ordinary functions have no ambient access to hardware, clocks, files, sockets, o
 | Capability | Checked Built-in Operations | Provider Syntax | Runtime Status (`v0.5`) |
 | :--- | :--- | :--- | :--- |
 | `Gpu` | `draw_instanced`, `dispatch`, `workgroup_barrier`, `storage_barrier` | `Gpu.Null`, `Gpu.Headless` | Active (`Gpu.Null` in `slime test`/`slime-vm`; barriers in `@gpu(compute)` and `--gpu-oracle`) |
-| `Clock` | `delta_secs() -> f32` (plus `slime-io` monotonic/epoch bridge) | `Clock.Fixed(...)` | **Active** (`runtime_active: true`; real OS in `slime run`, sandboxed in `slime test`) |
+| `Clock` | `delta_secs() -> f32`, `now_ns()`, `unix_ms()`, `sleep_until_ns(u64)`, `poll_ready_timers()` (last four return `u64`) | `Clock.Fixed(...)` | **Active** (`runtime_active: true`; real OS in `slime run`, sandboxed in `slime test`) |
 | `Fs` | `slime-io` file/dir operations | `Fs.Memory` | **Active** (`runtime_active: true`; real OS in `slime run`, sandboxed in `slime test`) |
 | `Net` | `slime-io` TCP/DNS operations | `Net.Loopback`, `Net.Mock` | **Active** (`runtime_active: true`; real OS in `slime run`, sandboxed in `slime test`) |
 | `Random` | `slime-io` CSPRNG / deterministic PRNG | `Random.Seeded(seed: u64)` | **Active** (`runtime_active: true`; real OS in `slime run`, sandboxed in `slime test`) |
@@ -20,6 +20,51 @@ Ordinary functions have no ambient access to hardware, clocks, files, sockets, o
 | `Window` / `Audio` | *(reserved for window/audio host capabilities)* | `Window.Virtual(w, h)`, `Audio.Capture` | Provider syntax reserved; calls fail with `E0310` |
 
 **OS vs zero-syscall test sandboxing (`T11`):** Private helpers infer `uses { ... }` automatically while `pub fn` package boundaries require explicit `uses { ... }` (`E0315` with machine-applicable fix hints). `slime run` receives real OS providers (`slime-io::os`, recording capability invocations into `host_caps.trace` and persisting them on `--save-run` or crash). `slime test` exposes **only `Console`** by default at runtime, rejecting ungranted OS calls with `TrapCode::MissingCapability` unless overridden with deterministic in-memory or user capability-trait providers (`with { Cap: [dyn] provider }`, `Fs.Memory`, `Net.Loopback`, `Clock.Fixed`, `Random.Seeded`).
+
+### Fixed frame deltas in callbacks
+
+For a simulation that reads `Clock.delta_secs()`, bind `Clock.Fixed(dt: seconds)` around the step. The provider evaluates its one `f32` argument at scope entry. A positional argument also works, including the legacy spelling `Clock.Fixed(0)`. Inner providers temporarily replace the outer value. The value follows calls through private helpers, generic callbacks and scoped tasks. This lexical provider supplies only the frame delta. Calls to wall time, monotonic time and timer methods inside it are rejected during lowering. Use [recorded clock fixtures](#clock-fixtures) to replay those observations.
+
+```slime,run
+fn frame<T>(x: T) -> f32 { Clock.delta_secs() }
+fn invoke<T>(callback: fn(T) -> f32 uses { Clock }, value: T) -> f32 {
+    callback(value)
+}
+fn sample() -> f32 {
+    let call = invoke
+    call(frame, 7i32)
+}
+test "restore the outer frame delta" {
+    with { Clock.Fixed(dt: 0.5f32) } {
+        assert sample() == 0.5f32
+        with { Clock.Fixed(0.25f32) } { assert sample() == 0.25f32 }
+        assert sample() == 0.5f32
+    }
+}
+```
+
+A named callback uses the delta active **when it is called**. A private helper may choose and return it before a provider is bound. For example, if `let read = choose(flag)` selects `frame` above, calling `read(7i32)` under successive fixed deltas of `0.5f32` and `0.25f32` returns those two values. The helper runs once. An ordinary call outside the scope still requires `Clock`.
+
+The compiler follows named callbacks through local record fields, tuple elements, indexed arrays and private helpers, including recursive calls. It evaluates each index once. A directly called private helper can return a callback or a record containing callbacks. A sibling field that uses `Clock.now_ns()` is allowed until selected for a fixed-clock call. Every possible target of the selected field must support the fixed provider.
+
+Fixed-clock selection does not extend to callbacks supplied by public callers, replacements through mutable views or swaps, or factories called indirectly or across public or foreign boundaries. Returned values carrying loans, linear resources or cleanup obligations are also outside this support. Unsupported selections fail during lowering with `E0323`.
+
+The private helper below infers `Clock` at the call through `read`. The public boundary must declare the effect or supply a provider.
+
+```slime,compile_fail(E0315)
+fn frame() -> f32 { Clock.delta_secs() }
+fn sample() -> f32 {
+    let read = frame
+    read()
+}
+pub fn tick() -> f32 { sample() }
+```
+
+```slime,compile_fail(E0301)
+fn wrong_precision() -> f32 {
+    with { Clock.Fixed(dt: 0.125f64) } { Clock.delta_secs() }
+}
+```
 
 Calling an unknown operation or provider name on any built-in or user-declared capability fails at compile time with **`E0310`**, listing valid operations/providers for that capability and suggesting the nearest match by edit distance. Under `edition = "0.4"` (including manifests without `edition` or with legacy `edition = "2026"`), string literals containing `{ident}` where `ident` resolves to an in-scope local, parameter, or `const` emit warning **`W0101`** ahead of `edition = "0.5"` interpolation.
 
@@ -105,8 +150,57 @@ Canonical snapshots exclude allocator addresses and struct padding; cross-schema
 
 ### 4.2 CoW Time-Travel, Provenance, `slime prove` & `slime keep`
 - **`slime open <file.slimerun>`** inspects the timeline; **`slime query <file.slimerun> <events|tasks|value|last-write> [--at STEP|crash] [--target SPEC]`** walks 4 KiB CoW checkpoints + narrowed write-barrier logs (`p95 < 1 ms` on `256 MiB` state); **`slime dap [<file.slimerun>]`** speaks Content-Length stdio DAP (reverse-continue, step-back, watchpoints).
-- **`slime prove <file.slimerun> [--source FILE] [--continue sim] [--sims N]`** replays recorded capability streams against edited code, returning **`fixed`** (exit 0), **`still_broken`** (exit 1), or **`diverged`** (exit 2 — e.g. unrecorded/skipped capability calls). Verified `90/100` genuine fixes and `0/100` false `fixed` verdicts.
-- **`slime keep <file.slimerun> --name NAME [--out FILE]`** delta-minimizes and secret-scrubs a recording into a standalone `.slime` regression test.
+- **`slime prove RUN --original OLD --source NEW --expect T:V [--sims N] [--json]`** reproduces the recorded VM failure, checks the candidate signature and compares its result to a typed expectation. The exits are `fixed_for_case` (0), `still_broken` (1), `diverged` (2), `no_longer_traps` (3) and `inconclusive` (4). A supported recorded test can use its original assertion. Missing provider history cannot establish a fix.
+- **`--sims N`** requests N additional serial orders of sibling tasks for a scalar VM proof. `--continue sim` requests one alternative by default. Each execution starts from a fresh VM. The initial order does not count. An unmet request is inconclusive. See [dispatch choices and scope](../../bench/v06/replay/#controlled-task-orders).
+- Browser `proveEdit` accepts `sims` and `continueSim` in its options. Alternative runs share one additional step budget. Resource exhaustion is inconclusive. The ordinary trace remains available separately from the last dispatch history.
+- **`slime keep RUN --name NAME --source NEW --expect T:V [--sims N] [--out FILE]`** checks the scalar repair, reproduces the original trap with the generated test and reruns the test against the candidate. When asked for additional orders, both the call and the generated test must pass them and produce the same alternative history digest. Exhaustion or failure prevents output. MCP `slime_keep` accepts `sims` and `continue_sim`.
+- **`slime test FILE --filter NAME --sims N --json`** runs N additional sibling orders for each selected plain VM test. Repeat the count when rerunning a kept test. A plain test contains the assertion, without any scheduler directive. Every selected test must have enough orders. No matching test, unsupported inputs, JIT, GPU oracle, or an explicit archive request with positive N fail the command. A cached ordinary pass is never reused. An alternative failure includes the executed choice history in the JSON test row. Its ordinary trace cannot serve as a failure archive.
+
+#### Collection release expectations
+
+A plain test may include a `releases` string after its name and any provider fixture. `slime keep` writes this clause when a verified scalar repair creates collections. The generated test checks the result and the completed release history offline. For example, an outer vector created first contains two child vectors. Returning zero still fails this test if the function releases the second child first.
+
+```slime,run
+pub fn main() -> u32 {
+    let mut rows: Vec<Vec<u32>> = Vec.with_capacity(2usize)
+    let mut a: Vec<u32> = Vec.new()
+    let mut b: Vec<u32> = Vec.new()
+    a.push(11u32)
+    b.push(12u32)
+    rows.push(a)
+    rows.push(b)
+    rows.len().to_u32() - 2u32
+}
+
+test "order" releases "v1:3:t2,t3,t1" {
+    let arg0: u32 = 0u32
+    assert main() == arg0
+}
+```
+
+The format is `v1:<creation count>:<ordered releases>`. Each event is a lower-case `t` for a table or vector or `c` for columns, followed by the creation ordinal. Ordinals start at 1 and share one sequence across kinds. Moving an owner or converting its storage preserves its original identity. Separate events with commas. Counts and ordinals use unsigned decimal with no leading zeroes. A creation need not have been released by the observation boundary. For example, `v1:1:` expects one creation and no releases. Duplicate, zero and out-of-range ordinals fail the test.
+
+A guard enables tracing for one test invocation. The VM and JIT each record their own events. The Wasm compiler's test runner uses its VM. The creation count and every release must match. A malformed guard or incomplete history fails the test. The maximum is 65,536 creations per execution. A guard is incompatible with `forall`. A clock-backed test places `releases` after `replay` and must satisfy both expectations.
+
+For a supported, effect-free VM test that fails after returning, `slime prove` reproduces the recorded release mismatch and requires the same test body and expectation in the candidate. Changing a helper is allowed. A release assertion does not identify an external resource or verify the contents of a collection. See the [executable fixtures](../../bench/v06/replay/README.md#saved-release-expectations).
+
+#### Clock fixtures
+
+`slime run FILE --record-clock --save-run CASE.slimerun` opts a VM recording into clock replay. The source entrypoint must declare only `Clock`. Readings include nanoseconds since the provider was created, Unix milliseconds and elapsed seconds. `sleep_until_ns` registers a deadline and returns a timer ID. It does not block. `poll_ready_timers` consumes due timers and returns their count.
+
+A successful `keep` includes the typed call stream in a plain test. For example, this fixture supplies 0.5 seconds to the first clock call in the root task.
+
+```slime
+test "elapsed" uses { Clock } replay "clock-v1|0,delta_secs,,f32:0x3f000000" {
+    assert Clock.delta_secs() == 0.5
+}
+```
+
+Each record after the version contains a decimal task ID, method, typed argument or empty field, and typed outcome. U64 values use unsigned decimal. F32 values use eight hexadecimal digits for the exact bit pattern. Task 0 is the caller. A tasks scope reserves child IDs in spawn order on entry. Cancellation executes under the child ID. IDs are local to an execution.
+
+The archive metadata schema 3 checks the observation stream against the ordered provider log and binary events. Clock method IDs 1 through 5 denote `delta_secs`, `now_ns`, `unix_ms`, `sleep_until_ns` and `poll_ready_timers`. The argument word contains the entire deadline or zero for a nullary method. The value word contains the return bits. Consistency checks do not authenticate the author of a recording.
+
+Replay consumes every call in order without consulting the host. Different methods, arguments, tasks, missing calls and extra calls cause divergence. A missing original, unsupported call, redaction, truncation or inconsistent recording cannot prove a repair. The portable VM can replay child clocks. JIT tests support root-task clocks only. `--sims` cannot reorder a recorded clock sequence. The browser accepts the same fixture through the `clockReplay` option of `proveEdit` with original source and no separate capability list. This checks the supplied inputs without authenticating an archive.
 
 ### 4.3 Deterministic Simulation (`Sim` / `std.sim`) & SMT-LIB2 Export
 - **`std.sim`** provides `SimClock`, `SimSeed`, `TickQueue16`, `FaultSchedule16`, and `ReplayDigest` for pure-Slime deterministic fault/race replay tests.

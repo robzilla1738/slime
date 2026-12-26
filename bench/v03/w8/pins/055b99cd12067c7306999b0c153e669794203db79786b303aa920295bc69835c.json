@@ -1,0 +1,29 @@
+{
+  "schema": "w8-public-1",
+  "contracts_sha256": "198fb52b582848b612fb567ec2453f0972a188d22906b4e4ad6978bfd683c474",
+  "files": {
+    "LICENSE": "903d648acfc399f344e42748820791d5178ab4a7d218171b2a31e1e501a84628",
+    "runtime/slime-rt-web/slime_host.mjs": "c30223a714262b1f4902c965891ea757bf72f73ab4850c9704ac0e2a36bc3591",
+    "tools/dist/lens.mjs": "33821a433552a95ee31c4455dc2c5801535664208e0cd05700e26e76d011b1b4",
+    "tools/dist/package-lens.mjs": "6dbdb35178948ad88865857e51797c4187d0e75fc00d50c934c2d8ba4a0cfeab",
+    "apps/lens/native/embed.c": "ee3f91bac67d39f0687ed1321bae345375102b5efa0f322e217e5708761cad8e",
+    "bench/v03/contracts/w8_embed.json": "ab2ca07ef3f1d8593e4af33d134550f6fd7c61f95ce96d0c391eb6bf57a3c305",
+    "packages/lens_core/CONTRACT.md": "dce2ca3b7afb78cedd9decd3e578432331ab357ebc314f59b48131a0d7c2b430",
+    "packages/lens_core/slime.toml": "663f77f9d11c28cd1c514fd0930689eb9cfb493f0a1b8beeabb1ce9c828f432b",
+    "packages/lens_core/slime.lock": "5fd991e38c0436c6dec17ee4ccb09b375231355c489e17adcb18d8017aac1064",
+    "packages/lens_core/src/lib.slime": "164a8082a01e1195fb77965a31cad3d9992a73ee1bc9111ba2d00fc1e23524df",
+    "bench/v03/w8/archive.mjs": "8f6646519c2b14a52ba545bf31a111607c16b87c3badb15772ad16786e01eec7",
+    "bench/v03/w8/consumer.mjs": "34c784fe941a8cfc279e4ae386d25d9e09385c0bb50f3c405087e20927722703",
+    "bench/v03/w8/native.mjs": "c39b4ec2ba2cda77ebd1872a426aa5c54162db1e788474afc04caf548ed177d1",
+    "bench/v03/w8/public.mjs": "5996f2ae158587bd171a6787710b301abb63f84327dd628144d6c9ebb4e1be39",
+    "bench/v03/w8/registration.mjs": "00bb3cfb90d7ad337b322cef0b5a92d0ca595b424ea5448b137bbc13ca08997a",
+    "bench/v03/w8/task/TASK.md": "eeba3cce580439b5723cae988bdaad38e27ffd8cbd65eb8d63992848e08cf18b",
+    "bench/v03/w8/task/client.h": "0f1435f3ce60c773c422df55d62738d4dc1cd28ca88ecf98d017331ce38b1c04",
+    "bench/v03/w8/task/client-api.mts": "ab1b910dab9fb614de3bae498b55a9f72bf3268b70722c1aa23c301b44d14ade",
+    "bench/v03/w8/task/cases.mjs": "6ab9534b9197a56ce851a148f3399ece372ea79108fb478320b1284041ab0f0a",
+    "bench/v03/w8/task/check.mjs": "fb74c4344a50dc808c6f18d94ae0f5d8bc81b9d994f35dc909fab51b95de19ab",
+    "bench/v03/w8/reference/client.c": "eb4323c75b538001bfedbb1551ad04429076da4f74597f530053b6547a7eae77",
+    "bench/v03/w8/reference/client.cpp": "599a6dbbda88a8f356c8a27a1e611324c12afadac83a4e4534a88edbf8da6730",
+    "bench/v03/w8/reference/client.mts": "7a8f25343f700d662d7b7ae7fba706b9cf62aa3ed37beefec7953d9c92a0092d"
+  }
+}

@@ -1,0 +1,14 @@
+@copy
+struct Tile {
+    lanes: [vec3; 2],
+    tag: u32,
+}
+
+@cpu_gpu @workgroup_size(17)
+fn steer(tile: Tile, drift: vec3, @uniform axis: vec3) -> Tile {
+    let chosen = tile.lanes[tile.tag & 1u32]
+    let turned = cross(chosen, drift)
+    let score = dot(turned, axis)
+    let next = if score < 0.0 { drift - turned } else { chosen + turned }
+    Tile { lanes: [next, vec3(score, turned.z, chosen.x)], tag: tile.tag ^ 1u32 }
+}

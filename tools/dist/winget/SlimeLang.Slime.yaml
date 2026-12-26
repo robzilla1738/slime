@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
 PackageIdentifier: SlimeLang.Slime
-PackageVersion: 0.5.0
+PackageVersion: 0.0.6
 PackageLocale: en-US
 Publisher: Slime Language Contributors
 PublisherUrl: https://github.com/robzilla1738/slime
@@ -15,15 +15,15 @@ Installers:
     NestedInstallerFiles:
       - RelativeFilePath: bin\slime.exe
         PortableCommandAlias: slime
-    InstallerUrl: https://github.com/robzilla1738/slime/releases/download/v0.5.0/slime-0.5.0-windows-x86_64.zip
-    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+    InstallerUrl: https://github.com/robzilla1738/slime/releases/download/v0.0.6/slime-0.0.6-windows-x86_64.zip
+    InstallerSha256: "0000000000000000000000000000000000000000000000000000000000000000"
   - Architecture: arm64
     InstallerType: zip
     NestedInstallerType: portable
     NestedInstallerFiles:
       - RelativeFilePath: bin\slime.exe
         PortableCommandAlias: slime
-    InstallerUrl: https://github.com/robzilla1738/slime/releases/download/v0.5.0/slime-0.5.0-windows-arm64.zip
-    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+    InstallerUrl: https://github.com/robzilla1738/slime/releases/download/v0.0.6/slime-0.0.6-windows-arm64.zip
+    InstallerSha256: "0000000000000000000000000000000000000000000000000000000000000000"
 ManifestType: singleton
 ManifestVersion: 1.6.0

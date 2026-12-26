@@ -1,4 +1,4 @@
-# Slime Specification — 02 · Memory, Views, Exclusivity, SoA Containers, and `@linear` (v0.5)
+# Slime Specification — 02 · Memory, Views, Exclusivity, SoA Containers, and `@linear` (compiler 0.0.6)
 
 Slime achieves compile-time memory safety with **zero garbage collection**, **zero reference-counting cycles**, and **zero `'a` lifetime annotations**. Data lives in flat owned values, lifetime-free returned/aggregate views (`view T`, `view struct`, `StrSpan`, `Owned<V>`), handle-free dense SoA `columns<T>`, and generational `table<T>` collections (`Id<T>`).
 
@@ -44,12 +44,235 @@ test "view struct, StrSpan, and Owned.parse" {
 }
 ```
 
+### 1.2.3 Borrowing a field while updating its siblings
+
+A loan of a named field protects that field and its ancestors. In this example `stock` owns the string. The returned `str` borrows `stock.product.name` through the argument to `read`. Updating `stock.product.qty` is safe while the name is live. The first assertion is the last use of the view, so replacing the name afterward is safe too.
+
+```slime,run
+struct Product { name: String, qty: i32 }
+struct Stock { product: Product }
+fn read(s: String) -> str from s { s.as_str() }
+
+test "adjust quantity while reading a label" {
+    let mut stock = Stock { product: Product { name: String.from("tea"), qty: 2 } }
+    let label = read(stock.product.name)
+    stock.product.qty += 1
+    assert label == "tea"
+    stock.product.name = String.from("coffee")
+    assert stock.product.qty == 3
+    assert stock.product.name == "coffee"
+}
+```
+
+Replacing the parent would also replace the borrowed string. The checker marks the borrow, conflicting write and later use. Finish reading the label before replacing the product.
+
+```slime,compile_fail(E0404,E0409)
+struct Product { name: String, qty: i32 }
+struct Stock { product: Product }
+
+test "cannot replace the parent of a live label" {
+    let mut stock = Stock { product: Product { name: String.from("tea"), qty: 2 } }
+    let label = stock.product.name.as_str()
+    stock.product = Product { name: String.from("coffee"), qty: 3 }
+    assert label == "tea"
+}
+```
+
+If a branch can return either of two fields, both remain protected until the last use. Passing the whole product to a function that borrows from its argument protects the whole product. Pass the specific field to express a narrower loan. A view borrowed from a local owner cannot escape the function.
+
+### 1.2.4 Reassigning a borrowed string
+
+A mutable `str` binding can switch which string it reads. Reassignment reads its right-hand side before retiring the previous loan. If both branches replace a view, a later use protects only the new sources. An alias saved before reassignment keeps its own loan until its last use.
+
+Here `first` and `second` own the text. Both paths replace the loan of `first`, so the caller can clear it immediately. The helper borrows only from `second` on return.
+
+```slime,run
+fn label(first: String, second: String, trim: bool) -> str from second {
+    let mut current = first.as_str()
+    if trim { current = second.as_str().trim() }
+    else { current = second.as_str() }
+    current
+}
+
+test "retire the previous label" {
+    let mut first = String.from("tea")
+    let second = String.from(" coffee ")
+    let selected = label(first, second, true)
+    first.clear()
+    assert selected == "coffee"
+    assert first.as_str() == ""
+}
+```
+
+With only one replacing branch, the other path still needs the original owner. Read the selected label before clearing either string, or reassign it on both paths. Loop bodies can run zero or multiple times, so the checker retains possible sources across iterations.
+
+```slime,compile_fail(E0404,E0409)
+fn inspect(mut first: String, second: String, switch_label: bool) -> bool {
+    let mut selected = first.as_str()
+    if switch_label { selected = second.as_str() }
+    first.clear()
+    selected == "coffee"
+}
+```
+
+An inner block cannot extend the lifetime of its local string by assigning a view to an outer binding. Move the owner declaration into the outer scope or finish reading the view inside the block.
+
+```slime,compile_fail(E0409)
+fn inspect(first: String, switch_label: bool) -> bool {
+    let mut selected = first.as_str()
+    if switch_label {
+        let second = String.from("coffee")
+        selected = second.as_str()
+    }
+    selected == "coffee"
+}
+```
+
+### 1.2.5 Reassigning a shared slice
+
+`let mut` lets you replace a shared slice. Its elements remain read-only. After a replacement, the new slice keeps the selected buffer alive. A saved copy continues to borrow its own buffer until its last use.
+
+```slime,run
+test "switch buffers without copying their elements" {
+    let mut first = [10, 20]
+    let second = [30, 40, 50]
+    let mut window = first.as_slice()
+    let saved = window
+    window = second[1..3]
+    assert saved[1] == 20
+    first[1] = 99
+    assert window[0] == 40
+    assert window[1] == 50
+}
+```
+
+Use `as_mut_slice()` on mutable storage for exclusive access. A shared reborrow allows reads. Once its last read finishes, the exclusive slice can write again.
+
+```slime,run
+test "edit an array through an exclusive slice" {
+    let mut data = [1, 2, 3]
+    let mut window = data.as_mut_slice()
+    window[1] = 8
+    let shared = window.as_slice()
+    assert shared[1] == 8
+    window[2] = 9
+    assert data[2] == 9
+}
+```
+
+```slime,compile_fail(E0405)
+fn overwrite(a: [i32], b: [i32]) {
+    let mut window = a.as_slice()
+    window = b.as_slice()
+    window[0] = 42
+}
+```
+
+A function that promises a slice from its input cannot return a slice of temporary array storage on another path.
+
+```slime,compile_fail(E0409)
+fn choose(input: [i32], flag: bool) -> [i32] from input {
+    let mut window = input.as_slice()
+    if flag { window = [7, 8] }
+    window
+}
+```
+
+### 1.2.6 Replacing one field in a view struct
+
+A borrowed field follows the value most recently stored in that field on each reachable path. Replacing it can release the former owner while the other fields are still in use. Other live aliases, including a copy saved before the assignment, keep their own loans.
+
+```slime,run
+view struct Labels { first: str, second: str }
+
+test "reuse a buffer after replacing its label" {
+    let mut old = String.from("old")
+    let peer = String.from("peer")
+    let next = String.from("tea")
+    let mut labels = Labels { first: old.as_str(), second: peer.as_str() }
+    labels.first = next.as_str()
+    old.clear()
+    old.push_str("new")
+    assert labels.first == "tea"
+    assert labels.second == "peer"
+    assert old.as_str() == "new"
+}
+```
+
+The replacement owner must remain valid through the last read of its field. At a branch join each possible source is protected. A loop can carry a source from one field into another on a later iteration.
+
+```slime,compile_fail(E0404)
+view struct Labels { first: str, second: str }
+
+fn inspect(a: String, b: String, mut c: String) -> bool {
+    let mut labels = Labels { first: a.as_str(), second: b.as_str() }
+    for i in 0usize..2usize {
+        labels.first = labels.second
+        labels.second = c.as_str()
+    }
+    c.clear()
+    labels.first == "tea"
+}
+```
+
 ### 1.3 Non-`Copy` `Vec<T>` Place Indexing
 - Non-`Copy` `Vec<T>` elements may be indexed in place to read `Copy` fields (`v[i].age`, `v[i].meta.score`), borrow fields or elements (`v[i].name.len()`, `v[i].name.as_str()`, `v[i].name == "alice"`, `println(v[i].name)`, `greet(v[i])`), and mutate in place (`v[i].age = 31`, `v[i].name = String.from("bob")`, `v[i].children.push(...)`), with deterministic `BOUNDS` traps on out-of-range indices.
-- Moving out a whole non-`Copy` element (`let p = v[i]`, `take v[i]`), moving a non-`Copy` field (`let s = v[i].name`), or calling `v.get(i)` still fails with `E0401`. Escaping views (`let s = v[i].name.as_str()`) fail with `E0409`.
+- Moving out a whole non-`Copy` element (`let p = v[i]`, `take v[i]`) or a non-`Copy` field (`let s = v[i].name`) fails with `E0401`. An escaping borrow that outlives its owner fails with `E0409`.
+- For a non-`Copy` element, `get` returns an optional shared view. `get_mut` provides an optional exclusive view. The vector owns the elements throughout iteration. Reading a scalar field copies that field. Structural mutation must wait until the last use of an outstanding element view.
+
+Here `items` owns both strings. Matching `first` copies the quantity, ending the loan before the second push. The exclusive loan of the second item ends before iteration.
+
+```slime,run
+struct Item { name: String, qty: i32 }
+
+test "borrow then resize after the last use" {
+    let mut items: Vec<Item> = Vec.new()
+    items.push(Item { name: String.from("tea"), qty: 2 })
+    let first = items.get(0usize)
+    let qty = match first { Some(item) => item.qty, None => 0 }
+    items.push(Item { name: String.from("coffee"), qty: 3 })
+    match items.get_mut(1usize) {
+        Some(mut item) => { item.qty += qty }
+        None => {}
+    }
+    let mut sum = 0
+    for item in items { sum += item.qty }
+    assert sum == 7
+    assert items[1usize].qty == 5
+    assert items[0usize].name == "tea"
+}
+```
+
+Moving the push ahead of the match invalidates the live loan. The compiler points at the later use of `first`.
+
+```slime,compile_fail(E0409)
+struct Item { name: String, qty: i32 }
+
+test "cannot use a view after growing its owner" {
+    let mut items: Vec<Item> = Vec.new()
+    items.push(Item { name: String.from("tea"), qty: 2 })
+    let first = items.get(0usize)
+    items.push(Item { name: String.from("coffee"), qty: 3 })
+    let qty = match first { Some(item) => item.qty, None => 0 }
+    assert qty == 2
+}
+```
+
+Moving the first item out would leave an uninitialized slot in the vector.
+
+```slime,compile_fail(E0401)
+struct Item { name: String, qty: i32 }
+
+test "cannot move an indexed owner" {
+    let mut items: Vec<Item> = Vec.new()
+    items.push(Item { name: String.from("tea"), qty: 2 })
+    let owner = items[0usize]
+}
+```
 
 ### 1.4 Deterministic RAII & Recursive Heap Containers
 - MIR inserts destructors in reverse declaration order at scope exit, early `return`/`?`, `break`/`continue`, or overwrite. Field initializers evaluate in written order; a failing `?` drops only initialized owners.
+- For a vector of records, automatic cleanup visits live rows in increasing index order and owned fields in declaration order. A nested vector releases its children before its own storage. Stable filtering releases rejected rows in encounter order and transfers the survivors to the live prefix.
 - **Recursive heap-backed types (`Vec<Node<T>>`, `table<Node<T>>`, `columns<Node<T>>`, `Map<K, Node<T>>`):** Cycles routed through heap indirection have finite element stride and emit exact multi-level recursive drop glue across all backends. Direct unboxed value cycles fail with `E0408`.
 
 ---
@@ -63,6 +286,136 @@ At every program point, an exclusive mutable access (`mut`) cannot overlap any o
 4. **No structural mutation during iteration (`E0403`):** Calling `remove`, `insert`, `push`, or `clear` inside `for ... in` is rejected; use `retain_mut`.
 5. **Scoped mutable local captures:** Non-escaping callbacks (`retain_mut`, `for_each_pair_mut`, `sort_by`, and higher-order `fn(...)` parameters) exclusively borrow outer `let mut` scalars and aggregates under the Law of Exclusivity (`E0404` on conflicting concurrent access; `E0409` if a split/view escapes). `sort_by` requires `Copy` elements (`E0401` otherwise).
 6. **First-class closure variables:** Closures may be bound to locals (`let f = |x| ...; f(5)`), aliased, nested, and passed to HOFs. Non-capturing closure variables satisfy `fn(...)` parameter and return types directly. Capturing closure variables lower to zero-allocation concrete env locals: `Copy` immutable captures snapshot at creation, non-`Copy` immutable captures borrow, and `mut` captures take an exclusive borrow with NLL lifetimes (`E0404` while live; outer local usable again after the closure's last use; two overlapping live `mut`-capturing closures fail with `E_ALIAS_CONFLICT`; escaping captures fail with `E0409`).
+
+### 2.1 Borrowing until tasks join
+
+A `spawn` can read a shared slice or string that belongs to its parent. The borrow lasts until the enclosing `tasks` block joins its children. Binding the unit result of `spawn` still schedules that child exactly once. A nested join ends only the inner tasks’ borrows. A bare `return` ends the current child successfully. Other children still run, and the parent waits for them.
+
+```slime,run
+test "read a buffer before the parent reuses it" {
+    let mut data = [20i32, 22i32]
+    let window = data.as_slice()
+    let sum = AtomicU64.new(0u64)
+    tasks {
+        let _ = spawn { let _ = sum.fetch_add(window[0].to_u64()) }
+        spawn { let _ = sum.fetch_add(window[1].to_u64()) }
+    }
+    data.fill(0)
+    assert sum.load() == 42u64
+    assert data[0] == 0
+}
+```
+
+Replacing or mutating a possible owner during the borrow conflicts with the task. Finish the write before taking the view, or wait until the join.
+
+```slime,compile_fail(E0421)
+fn clear_early(mut data: [i32; 2]) {
+    let window = data.as_slice()
+    tasks {
+        spawn { let n = window[0] }
+        data.fill(0)
+    }
+}
+```
+
+A child cannot use the parent’s return contract to pass a borrowed result out of the task.
+
+```slime,compile_fail(E0409)
+fn forward(label: str) -> str from label {
+    tasks { spawn { return label } }
+    label
+}
+```
+
+A channel or lock may keep its payload beyond the join. Wrapping a borrowed value in an option, tuple, struct or enum preserves this restriction. Send an owned value or a computed scalar instead.
+
+```slime,compile_fail(E0425)
+fn enqueue(ch: Chan<Option<str>>, label: str) {
+    let _ = ch.send(Some(label))
+}
+```
+
+### 2.2 Generic task and transfer requirements
+
+A generic helper inherits the requirements of the operations it performs. A scoped task that reads a captured value requires `Sync`. Sending a value through a channel or storing it in a lock requires `Send`. The checker follows these requirements through statically resolved generic calls, including recursive helpers. A separate type parameter used only for a local label can still borrow.
+
+Here the child forwards a number through two helpers. The parent receives the same value after the join.
+
+```slime,run
+fn publish<T>(ch: Chan<T>, x: T) -> bool { ch.send(x) }
+fn relay<U>(ch: Chan<U>, x: U) -> bool { publish(ch, x) }
+test "round trip" {
+    let ch: Chan<u64> = Chan.bounded(2usize)
+    tasks { spawn { let _ = relay(ch, 42u64) } }
+    let value = match ch.recv() { Some(v) => v, None => 0u64 }
+    assert value == 42u64
+}
+```
+
+Changing the payload to a borrowed string fails even if only the innermost helper calls `send`. The diagnostic highlights `relay(ch, label)` and points back to `ch.send(value)`. To send text, give the channel an owned `String` and pass ownership to the sender.
+
+```slime,compile_fail(E0425)
+fn publish<T>(ch: Chan<T>, value: T) -> bool {
+    ch.send(value)
+}
+fn relay<U>(ch: Chan<U>, item: U) -> bool {
+    publish(ch, item)
+}
+fn escape(ch: Chan<str>, label: str) -> bool {
+    relay(ch, label)
+}
+```
+
+### 2.3 Generic functions as callbacks
+
+A named generic function used as a value specializes at that expression. The type can come from an annotation, a callback parameter, or a later use of the binding. Each binding has a single function type. The checker enforces the function's trait bounds and transfer requirements on the inferred arguments. An alias cannot bypass those requirements.
+
+```slime,run
+fn send<T>(ch: Chan<T>, x: T) -> bool { ch.send(x) }
+fn apply<T>(f: fn(Chan<T>, T) -> bool, ch: Chan<T>, x: T) -> bool { f(ch, x) }
+test "specialize a sender inside a task" {
+    let ch: Chan<u64> = Chan.bounded(1usize)
+    tasks {
+        spawn {
+            let publish = send
+            let _ = apply(publish, ch, 1099511627776u64)
+        }
+    }
+    ch.close()
+    let n = match ch.recv() { Some(value) => value, None => 0u64 }
+    assert n == 1099511627776u64
+}
+```
+
+The task above creates the function value inside its body. The rule against capturing a function value from the outer scope still applies. The following call specializes the sender for borrowed text, so the checker rejects the function value at `publish`.
+
+```slime,compile_fail(E0425)
+fn publish<T>(ch: Chan<T>, x: T) -> bool { ch.send(x) }
+fn apply<T>(f: fn(Chan<T>, T) -> bool, ch: Chan<T>, x: T) -> bool { f(ch, x) }
+fn escape(ch: Chan<str>, text: str) -> bool { apply(publish, ch, text) }
+```
+
+```slime,compile_fail(E0318)
+fn ordered<T: Ord>(value: T) -> bool { true }
+fn invalid(x: f32) -> bool {
+    let check = ordered
+    check(x)
+}
+```
+
+The function accepting a callback can also have an immutable alias. Each call chooses the callback to specialize. Its parameter modes still apply, so a `mut` callback writes the caller’s record and a `take` callback receives ownership. A runtime-reassigned higher-order template cannot be used this way.
+
+```slime,run
+struct Counter { n: i32 }
+fn bump(mut counter: Counter) { counter.n += 1i32 }
+fn change<T>(f: fn(mut T), mut value: T) { f(mut value) }
+test "change the original counter" {
+    let apply = change
+    let mut c = Counter { n: 41i32 }
+    apply(bump, mut c)
+    assert c.n == 42i32
+}
+```
 
 ---
 

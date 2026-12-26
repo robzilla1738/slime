@@ -175,6 +175,8 @@ impl Relocator<'_> {
             name: _,
             params,
             needs: _,
+            replay: _,
+            releases: _,
             body,
             span,
         } = t;

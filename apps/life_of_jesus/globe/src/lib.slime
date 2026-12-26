@@ -1,0 +1,212 @@
+//! Scene composition. Geometry and the light's depth map survive camera changes.
+
+use sculpt.{new_mesh, Mesh, Triangle}
+
+use landscape.{setting}
+
+use figures.{cast, ascending, onlookers, chapter_count}
+
+use light.{bloom, scatter, Surface, Camera, RADIUS, MAP_SIZE, FOCUS, sun, view, raster, shade, lamp, is_night, ramp, sky, glass, pack, hash, sq, flare, sat, stars, cloud}
+
+use pedestal.{pedestal_color}
+
+@copy
+pub struct Scene {
+    first_moving: usize,
+    offset: f32,
+}
+
+@export
+pub fn capacity() -> i32 {
+    160000
+}
+
+fn model(mut mesh: Mesh, ch: i32) -> Scene {
+    setting(mut mesh, ch)
+    if ch == chapter_count() {
+        onlookers(mut mesh)
+        let first_moving = mesh.faces.len()
+        ascending(mut mesh)
+        return Scene { first_moving, offset: 0.0 }
+    }
+    cast(mut mesh, ch)
+    Scene { first_moving: mesh.faces.len(), offset: 0.0 }
+}
+
+@export
+pub fn prepare(ch: i32, mut faces: [Triangle], mut surfaces: [Surface], mut shadow: [f32], mut scene: Scene) -> i32 {
+    let mut mesh = new_mesh()
+    scene = model(mut mesh, ch)
+    let n = mesh.faces.len()
+    assert n <= faces.len()
+    for i in 0usize..n {
+        faces[i] = mesh.faces[i]
+    }
+    raster(faces[0usize..n], sun(ch), MAP_SIZE, mut surfaces, mut shadow, true, scene.first_moving, 0.0, vec2(0.5, 0.5))
+    n.to_i32()
+}
+
+fn glow(p: vec2, cam: Camera, pos: vec3, strength: f32) -> vec3 {
+    let offset = pos - vec3(0.0, cam.center, 0.0)
+    let l = vec2(cam.right.dot(offset), -cam.down.dot(offset)) / cam.width
+    let d = (p - l).len()
+    vec3(1.0, 0.57, 0.21) * (strength * (flare(d, 0.024) * 0.55 + flare(d, 0.118) * 0.21))
+}
+
+fn shoulder(v: f32) -> f32 {
+    if v < 0.78 {
+        return v
+    }
+    1.0 - 0.22 / (1.0 + (v - 0.78) * 5.4)
+}
+
+fn miniature(ch: i32, p: vec2, angle: f32, cam: Camera, source: Camera, surfaces: [Surface], shadow: [f32], field: [f32], size: i32, offset: f32) -> vec3 {
+    let q = p * (0.96 + 0.044 * sq(p.len_sq()))
+    let x = clamp(((q.x + 1.0) * 0.5 * size.to_f32()).trunc_i32(), 0, size - 1)
+    let y = clamp(((1.0 - q.y) * 0.5 * size.to_f32()).trunc_i32(), 0, size - 1)
+    let depth = surfaces[y * size + x].depth
+    let mut c = if depth < -8.0 {
+        sky(q * (cam.width / RADIUS) + vec2(0.0, (cam.center - FOCUS) / RADIUS), ch, angle)
+    } else {
+        shade(surfaces, shadow, cam, source, ch, x, y, size, q)
+    }
+    if is_night(ch) {
+        c += bloom(q, field)
+        c += glow(q, cam, lamp(ch), if ch == 2 {
+            0.79
+        } else {
+            1.0
+        })
+        if ch == 9 {
+            c += glow(q, cam, vec3(-1.08, 1.02, 0.85), 1.0)
+        }
+    }
+    if ch == 12 || ch == 11 {
+        let pos = if ch == 12 {
+            vec3(0.0, 2.96 + offset, 0.0)
+        } else {
+            vec3(0.38, 1.7, 0.4)
+        }
+        c += glow(q, cam, pos, 0.38)
+        if ch == 12 && depth < -0.24 {
+            let shaft = flare(q.x, 0.19 + 0.18 * q.y) * ramp(-0.58, 0.7, q.y)
+            c += vec3(1.0, 0.72, 0.32) * (shaft * 0.29)
+        }
+    }
+    let edge = ramp(0.54, 1.0, p.len())
+    let grade = c * (1.045 - 0.16 * edge) - vec3(0.016, 0.016, 0.009)
+    glass(p, vec3(shoulder(grade.x), shoulder(grade.y), shoulder(grade.z)))
+}
+
+// Rotated grid. The first two positions already span both axes if a new
+// gesture interrupts refinement. Each pass reuses the same depth buffer.
+fn subpixel(pass: i32) -> vec2 {
+    match pass {
+        0 => vec2(0.375, 0.125),
+        1 => vec2(0.625, 0.875),
+        2 => vec2(0.875, 0.375),
+        _ => vec2(0.125, 0.625),
+    }
+}
+
+fn resolve(previous: u32, color: vec3, pass: i32) -> vec3 {
+    let old = vec3((previous & 255u32).to_f32(), ((previous >> 8u32) & 255u32).to_f32(), ((previous >> 16u32) & 255u32).to_f32()) / 255.0
+    old + (color - old) / (pass + 1).to_f32()
+}
+
+@no_alloc
+@export
+pub fn render(ch: i32, angle: f32, pitch: f32, mut field: [f32], faces: [Triangle], mut surfaces: [Surface], mut shadow: [f32], mut image: [u32], size: i32, mut scene: Scene, ascent: f32, close: bool, pass: i32) -> i32 {
+    let cam = view(angle, pitch, ch, close)
+    let source = sun(ch)
+    let offset = ascent - 1.0
+    if scene.offset != offset {
+        raster(faces, source, MAP_SIZE, mut surfaces, mut shadow, true, scene.first_moving, offset, vec2(0.5, 0.5))
+        scene.offset = offset
+    }
+    raster(faces, cam, size, mut surfaces, mut shadow, false, scene.first_moving, offset, subpixel(pass))
+    if is_night(ch) {
+        scatter(surfaces, size, mut field)
+    }
+    let scale = 2.0 / size.to_f32()
+    for y in 0..size * 11 / 10 {
+        for x in 0..size {
+            let p = vec2((x.to_f32() + 0.5) * scale - 1.0, 1.0 - (y.to_f32() + 0.5) * scale)
+            let i = y * size + x
+            if pass > 0 && (p.len_sq() >= 1.0 || p.y < -0.823) {
+                continue
+            }
+            if p.y < -0.70 {
+                let base = pedestal_color(p.x, p.y, angle)
+                if base.w > 0.0 {
+                    if pass == 0 {
+                        image[i] = pack(base.xyz, base.w)
+                    }
+                    continue
+                }
+            }
+            if p.y >= -0.823 && p.len_sq() < 1.0 {
+                let color = miniature(ch, p, angle, cam, source, surfaces, shadow, field, size, offset)
+                let dither = (hash(x, y) - 0.5) * 0.015
+                let current = color + vec3(dither, dither, dither)
+                let refined = if pass == 0 { current } else { resolve(image[i], current, pass) }
+                image[i] = pack(refined, sat((1.0 - p.len_sq()) * 0.5 / scale))
+            } else if p.y < -1.0 {
+                image[i] = pack(vec3(0.002, 0.004, 0.017), 0.94 * ramp(1.0, 0.17, sq(p.x) + sq((p.y + 1.105) * 10.0)))
+            } else {
+                image[i] = 0u32
+            }
+        }
+    }
+    (pass + 1) % 4
+}
+
+fn panorama(p: vec2, x: i32, y: i32) -> vec3 {
+    let distance = vec2((p.x - 0.716) * 1.32, (p.y - 0.43) * 0.87).len()
+    let focus = flare(distance, 0.32)
+    let grain = hash(x, y)
+    let air = cloud(vec2(p.x * 4.7 + 1.02, p.y * 6.2 - 0.2))
+    let nebula = ramp(0.01, 0.91, air) * (0.36 + focus * 1.3)
+    let ridge = ramp(0.98, 0.69, p.y)
+    let mut c = vec3(0.011, 0.029, 0.066) + vec3(0.023, 0.077, 0.147) * (nebula + 1.6 * focus)
+    c += vec3(0.022, 0.045, 0.084) * flare(p.y - 0.6, 0.3)
+    let valley = 0.06 * nebula
+    let slope = 0.68 - valley + 0.15 * (p.x * 3.1).sin()
+    let silhouette = cloud(vec2(p.x * 9.2 + 5.2, 1.61)) * 0.23
+    let hills = ramp(slope + silhouette - 0.04, slope + silhouette + 0.03, p.y)
+    c *= 1.0 - 0.55 * hills
+    let d = vec2((p.x - 0.7) * 2.4, (p.y - 0.83) * 13.0)
+    let reflection = flare(d.len(), 0.62)
+    c += vec3(0.10, 0.14, 0.19) * reflection
+    let veil = 0.33 + 0.67 * ramp(0.16, 0.52, abs(p.x - 0.23) + 0.62 * abs(p.y - 0.42))
+    let s = stars(vec2(p.x * 42.0, p.y * 24.0), 0.024) + 0.51 * stars(vec2(p.x * 104.0, p.y * 63.0), 0.033)
+    c += vec3(0.95, 0.87, 0.75) * (s * veil * (0.72 + focus * 0.51) * (1.0 - hills))
+    c * (0.45 + 0.55 * ridge) + vec3(0.018, 0.019, 0.022) * (grain - 0.5)
+}
+
+@export
+pub fn backdrop(mut image: [u32], w: i32, h: i32) {
+    for y in 0..h {
+        for x in 0..w {
+            let p = vec2(x.to_f32() / w.to_f32(), y.to_f32() / h.to_f32())
+            let q = if h > w {
+                vec2(0.72 + (p.x - 0.5) * 0.7, p.y * 1.56)
+            } else {
+                p
+            }
+            let c = panorama(q, x, y)
+            image[y * w + x] = pack(c, 1.0)
+        }
+    }
+}
+
+test "all twelve scenes fit the web renderer and only the Ascension has a moving figure" {
+    for ch in 1..chapter_count() + 1 {
+        let mut mesh = new_mesh()
+        let scene = model(mut mesh, ch)
+        assert scene.first_moving > 0usize
+        let has_moving_figure = scene.first_moving < mesh.faces.len()
+        assert has_moving_figure == (ch == chapter_count())
+        assert mesh.faces.len() <= capacity().to_usize()
+    }
+}

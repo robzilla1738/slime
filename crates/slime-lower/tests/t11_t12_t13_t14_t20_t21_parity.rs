@@ -132,7 +132,7 @@ fn run_4_backends_i32_opts(
     }
     let harness = format!("#include <stdint.h>\n{c_decls}int main(void) {{\n{c_checks}    return 0;\n}}\n");
     let san_harness = format!(
-        "#include <stdlib.h>\nvoid __slime_trap(uint32_t code) {{ exit(100 + (int)code); }}\n{harness}"
+        "{}\n{harness}", include_str!("sanitizer_trap.h")
     );
     for opt in [OptLevel::O0, OptLevel::O3] {
         let opts = CodegenOptions { target: Target::Native, opt_level: opt, ..Default::default() };
@@ -1060,4 +1060,657 @@ pub fn par_slice_f64_bits() -> u64 {
         let _ = fs::remove_file(&bin.path);
         assert!(r.status.success(), "par_slice_f64_bits mismatch on threads={threads} vs VM {vm_bits}");
     }
+}
+
+#[test]
+fn t12_bound_spawns_join_before_buffer_reuse() {
+    let src = r#"
+pub fn finish_early() -> i32 {
+    let trace = AtomicU64.new(0u64)
+    let text = String.from("joined")
+    let label = text.as_str()
+    tasks {
+        let _ = spawn {
+            if label == "joined" { return }
+            let _ = trace.fetch_add(99u64)
+        }
+        spawn { let _ = trace.fetch_add(7u64) }
+    }
+    trace.load().to_i32()
+}
+pub fn observe() -> i32 {
+    let mut first = [9i32, 2i32]
+    let mut second = [40i32, 50i32]
+    let mut selected = first.as_slice()
+    selected = second.as_slice()
+    let total = AtomicU64.new(0u64)
+    tasks {
+        let result = spawn { let _ = total.fetch_add(selected[0].to_u64()) }
+        first[0] = 7
+        spawn { let _ = total.fetch_add(selected[1].to_u64()) }
+        let _ = spawn { let _ = total.fetch_add(3u64) }
+    }
+    second[0] = 100
+    total.load().to_i32() + first[0] + second[0]
+}
+pub fn borrow_text() -> i32 {
+    let mut text = String.from("slime")
+    let label = text.as_str()
+    let total = AtomicU64.new(0u64)
+    tasks {
+        let _ = spawn { total.store(label.len().to_u64()) }
+    }
+    text.clear()
+    total.load().to_i32()
+}
+"#;
+    run_4_backends_i32(
+        "t12_bound",
+        src,
+        &[("observe", 200), ("borrow_text", 5), ("finish_early", 7)],
+        true,
+    );
+}
+
+#[test]
+fn t12_generic_channel_forwarding_keeps_the_concrete_payload() {
+    let source = r#"
+fn publish<T>(ch: Chan<T>, x: T) -> bool { ch.send(x) }
+fn relay<U>(ch: Chan<U>, x: U) -> bool { publish(ch, x) }
+pub fn round_trip() -> i32 {
+    let ch: Chan<u64> = Chan.bounded(2usize)
+    tasks {
+        spawn { let _ = relay(ch, 1099511627776u64) }
+        let _ = spawn { let _ = relay(ch, 42u64) }
+    }
+    let a = match ch.recv() { Some(v) => v, None => 0u64 }
+    let b = match ch.recv() { Some(v) => v, None => 0u64 }
+    if a + b == 1099511627818u64 { 42 } else { 0 }
+}
+"#;
+    run_4_backends_i32("generic_transfer", source, &[("round_trip", 42)], true);
+}
+
+#[test]
+fn generic_channel_sender_values_keep_the_concrete_task_payload() {
+    let source = r#"
+fn publish<T>(ch: Chan<T>, value: T) -> bool { ch.send(value) }
+fn skip<T>(ch: Chan<T>, value: T) -> bool { false }
+fn apply<T>(send: fn(Chan<T>, T) -> bool, ch: Chan<T>, value: T) -> bool { send(ch, value) }
+fn relay<T>(ch: Chan<T>, value: T) {
+    let send = publish
+    let _ = apply(send, ch, value)
+}
+pub fn round_trip() -> i32 {
+    let narrow: Chan<i32> = Chan.bounded(2usize)
+    let wide: Chan<u64> = Chan.bounded(1usize)
+    tasks {
+        spawn {
+            let mut send: fn(Chan<i32>, i32) -> bool = skip
+            send = publish
+            let _ = send(narrow, -7i32)
+            let _ = apply(publish, wide, 1099511627776u64)
+        }
+        spawn { relay(narrow, 49i32) }
+    }
+    narrow.close()
+    wide.close()
+    let a = match narrow.recv() { Some(value) => value, None => 0i32 }
+    let b = match narrow.recv() { Some(value) => value, None => 0i32 }
+    let c = match wide.recv() { Some(value) => value, None => 0u64 }
+    let narrow_ok = (a == -7i32 && b == 49i32) || (a == 49i32 && b == -7i32)
+    if narrow_ok && c == 1099511627776u64 { 42i32 } else { 0i32 }
+}
+"#;
+    run_4_backends_i32("generic_sender_values", source, &[("round_trip", 42)], true);
+}
+
+#[test]
+fn higher_order_function_aliases_specialize_at_the_call() {
+    let source = r#"
+fn identity<T>(value: T) -> T { value }
+fn apply<T, U>(f: fn(T) -> U, value: T) -> U { f(value) }
+fn relay<T>(value: T) -> T {
+    let apply_value = apply
+    let alias = apply_value
+    alias(identity, value)
+}
+fn plus_five(value: i32) -> i32 { value + 5i32 }
+fn run_callback(callback: fn(i32) -> i32, value: i32) -> i32 { callback(value) }
+pub fn result() -> i32 {
+    let apply_value: fn(fn(i32) -> i32, i32) -> i32 = apply
+    let a = apply_value(identity, 10i32)
+    let b = apply_value(plus_five, 10i32)
+    let extra = 5i32
+    let through_closure = |value: i32| apply_value(|x: i32| x + extra, value)
+    let c = run_callback(through_closure, 12i32)
+    if a == 10i32 && b == 15i32 && c == 17i32 &&
+        relay(1099511627776u64) == 1099511627776u64 {
+        a + b + c
+    } else { 0i32 }
+}
+"#;
+    run_4_backends_i32("higher_order_aliases", source, &[("result", 42)], false);
+}
+
+#[test]
+fn runtime_selected_higher_order_helpers_preserve_selection_and_arguments() {
+    let source = r#"
+fn yes<T>(x: T) -> bool { true }
+fn no<T>(x: T) -> bool { false }
+fn invoke<T>(f: fn(T) -> bool, x: T) -> bool { f(x) }
+fn invert<T>(f: fn(T) -> bool, x: T) -> bool { !f(x) }
+fn choose(mut count: i32, flag: bool) -> bool {
+    count += 1i32
+    flag
+}
+fn run(flag: bool) -> bool {
+    let mut count = 0i32
+    let alias = invert
+    let mut g = if choose(mut count, flag) { invoke } else { alias }
+    let mut callback = yes
+    let first = g(callback, {
+        g = invert
+        callback = no
+        1099511627776u64
+    })
+    let next = g(callback, 7u64)
+    let inline = (if flag { invert } else { invoke })(|x: i32| x == 3i32, 3i32)
+    count == 1i32 && first == flag && next && inline != flag
+}
+pub fn result() -> i32 {
+    if run(true) && run(false) { 42i32 } else { 0i32 }
+}
+"#;
+    run_4_backends_i32("runtime_helpers", source, &[("result", 42)], false);
+}
+
+#[test]
+fn runtime_selected_callbacks_keep_their_value_and_argument_order() {
+    let source = r#"
+fn first<T>(a: T, b: T) -> T { a }
+fn second<T>(a: T, b: T) -> T { b }
+fn apply<T>(f: fn(T, T) -> T, a: T, b: T) -> T { f(a, b) }
+fn relay<T>(f: fn(T, T) -> T, a: T, b: T) -> T {
+    let alias = f
+    apply(alias, a, b)
+}
+fn select(flag: bool) -> u64 {
+    let f = if flag { first } else { second }
+    relay(f, 1099511627776u64, 7u64)
+}
+fn snapshot(flag: bool) -> i32 {
+    let mut f = |a: i32, b: i32| b
+    if flag { f = first }
+    let x = apply(f, { f = second
+        11i32 }, 13i32)
+    x + apply(f, 19i32, 17i32)
+}
+pub fn result() -> i32 {
+    if select(true) == 1099511627776u64 && select(false) == 7u64 &&
+        snapshot(true) == 28i32 && snapshot(false) == 30i32 {
+        42i32
+    } else { 0i32 }
+}
+"#;
+    run_4_backends_i32("runtime_callbacks", source, &[("result", 42)], false);
+}
+
+#[test]
+fn higher_order_aliases_preserve_mutation_and_transfer() {
+    let source = r#"
+struct Counter { value: i32 }
+fn bump(mut counter: Counter, amount: i32) -> i32 {
+    counter.value += amount
+    counter.value
+}
+fn change<T>(f: fn(mut T, i32) -> i32, mut item: T, amount: i32) -> i32 {
+    f(mut item, amount)
+}
+fn consume(take shared: Shared<i32>) -> i32 {
+    let owned = shared
+    owned.get()
+}
+fn transfer<T, U>(f: fn(take T) -> U, take value: T) -> U {
+    let owned = value
+    f(take owned)
+}
+pub fn result() -> i32 {
+    let mutate = change
+    let mut counter = Counter { value: 10i32 }
+    let from_callback = mutate(bump, mut counter, 7i32)
+    let send = transfer
+    let shared = Shared.new(15i32)
+    let consumed = send(consume, take shared)
+    if counter.value == 17i32 && from_callback == 17i32 && consumed == 15i32 {
+        42i32
+    } else { 0i32 }
+}
+"#;
+    run_4_backends_i32("higher_order_alias_modes", source, &[("result", 42)], false);
+}
+
+#[test]
+fn mutable_array_callbacks_require_exclusive_writable_storage() {
+    for (body, code) in [
+        ("let xs = [1i32]; update(mut xs, mut ys)", "E0405"),
+        ("update(mut ys, mut ys)", "E0404"),
+        ("let xs = ys[..]; update(mut ys, mut zs); let after = xs[0usize]", "E0409"),
+    ] {
+        let source = format!(r#"
+fn pair(mut a: [i32], mut b: [i32]) {{ a[0usize] += b[0usize] }}
+fn bad(flag: bool) {{
+    let update = if flag {{ pair }} else {{ pair }}
+    let mut ys = [3i32]
+    let mut zs = [4i32]
+    {body}
+}}
+"#);
+        let errors = check_diags(&source, Edition::V05, None, false);
+        assert!(diag_codes(&errors).iter().any(|c| c == code), "{body}: {errors:?}");
+    }
+}
+
+#[test]
+fn mutable_array_callbacks_preserve_the_backing_storage() {
+    let source = r#"
+fn plus(mut data: [i32], n: i32) -> i32 uses { Clock } {
+    if Clock.delta_secs() != 0.25f32 { return 0i32 }
+    data[0usize] += n
+    data[0usize]
+}
+fn minus(mut data: [i32], n: i32) -> i32 uses { Clock } {
+    if Clock.delta_secs() != 0.25f32 { return 0i32 }
+    data[0usize] -= n
+    data[0usize]
+}
+fn run(flag: bool) -> i32 {
+    let update = if flag { plus } else { minus }
+    let mut data = [20i32, 3i32]
+    let answer = with { Clock.Fixed(0.25f32) } { update(mut data, data[1usize]) }
+    if answer == data[0usize] { answer } else { 0i32 }
+}
+pub fn result() -> i32 {
+    let update: Fn(mut [i32], i32) -> i32 = |mut data, n| {
+        data[2usize] += n
+        data[2usize]
+    }
+    let mut values = [8i32, 9i32, 1i32]
+    let answer = update(mut values, values[2usize])
+    if answer == 2i32 && values[2usize] == 2i32 && run(true) == 23i32 && run(false) == 17i32 {
+        42i32
+    } else { 0i32 }
+}
+"#;
+    run_4_backends_i32("mutable_array_callbacks", source, &[("result", 42)], false);
+}
+
+#[test]
+fn private_clock_returns_preserve_selection_and_call_site_scope() {
+    let source = r#"
+fn full<T>(x: T) -> f32 { Clock.delta_secs() }
+fn half<T>(x: T) -> f32 { Clock.delta_secs() * 0.5f32 }
+fn select(mut count: i32, flag: bool) -> fn(u64) -> f32 uses { Clock } {
+    count += 1i32
+    if flag { return full }
+    half
+}
+fn relay(mut count: i32, flag: bool, depth: i32) -> fn(u64) -> f32 uses { Clock } {
+    if depth == 0i32 { select(mut count, flag) }
+    else { relay(mut count, flag, depth - 1i32) }
+}
+fn check(flag: bool, expected: f32) -> bool {
+    let mut count = 0i32
+    let callback = relay(mut count, flag, 2i32)
+    let x = 1099511627776u64
+    let first = with { Clock.Fixed(0.5f32) } { callback(x) }
+    let second = with { Clock.Fixed(0.25f32) } { callback(x) }
+    count == 1i32 && first == expected && second * 2.0f32 == expected
+}
+pub fn result() -> i32 {
+    if check(true, 0.5f32) && check(false, 0.25f32) { 42i32 } else { 0i32 }
+}
+"#;
+    run_4_backends_i32("private_clock_returns", source, &[("result", 42)], false);
+}
+
+#[test]
+fn private_clock_returns_follow_used_fields_and_keep_host_signatures() {
+    let source = r#"
+struct Ops {
+    read: fn(i32) -> f32 uses { Clock },
+    scale: fn(i32) -> f32 uses { Clock },
+    host: fn(i32) -> u64 uses { Clock }
+}
+fn full(x: i32) -> f32 uses { Clock } { Clock.delta_secs() }
+fn half(x: i32) -> f32 uses { Clock } { Clock.delta_secs() * 0.5f32 }
+fn host(x: i32) -> u64 uses { Clock } { Clock.now_ns() }
+fn build(flag: bool) -> Ops {
+    if flag { Ops { read: full, scale: half, host: host } }
+    else { Ops { read: half, scale: full, host: host } }
+}
+fn check(flag: bool, expected: f32) -> bool {
+    let ops = build(flag)
+    with { Clock.Fixed(0.5f32) } {
+        (ops.read)(7i32) + (ops.scale)(7i32) * 2.0f32 == expected
+    }
+}
+fn ordinary(flag: bool) -> Ops {
+    let factory = if flag { build } else { build }
+    factory(flag)
+}
+pub fn result() -> i32 {
+    let unused = ordinary(true)
+    if check(true, 1.0f32) && check(false, 1.25f32) { 42i32 } else { 0i32 }
+}
+"#;
+    run_4_backends_i32("private_clock_records", source, &[("result", 42)], false);
+
+    let invalid = source.replace("(ops.read)(7i32) +", "let unused = (ops.host)(7i32)\n        (ops.read)(7i32) +");
+    let errors = slime_lower::compile_to_mir("returned_host_clock", &invalid)
+        .expect_err("selecting the returned host-only callback must fail under Fixed");
+    assert!(errors.iter().any(|error| error.message.contains("Clock.Fixed does not support Clock.now_ns")));
+}
+
+#[test]
+fn runtime_clock_callbacks_cross_aggregate_arguments() {
+    let source = r#"
+struct Ops {
+    first: fn(u64) -> f32 uses { Clock },
+    second: fn(u64) -> f32 uses { Clock },
+    stamp: fn(u64) -> u64 uses { Clock }
+}
+fn full<T>(x: T) -> f32 { Clock.delta_secs() }
+fn half<T>(x: T) -> f32 { Clock.delta_secs() * 0.5f32 }
+fn host<T>(x: T) -> u64 { Clock.now_ns() }
+fn read(ops: Ops, x: u64) -> f32 uses { Clock } {
+    (ops.first)(x) + (ops.second)(x) * 2.0f32
+}
+fn relay(ops: Ops, depth: i32) -> f32 {
+    if depth > 0i32 { relay(ops, depth - 1i32) }
+    else { with { Clock.Fixed(0.5f32) } { read(ops, 1u64) } }
+}
+fn from_pair(pair: (fn(u64) -> f32 uses { Clock }, fn(u64) -> f32 uses { Clock }), x: u64) -> f32 {
+    with { Clock.Fixed(0.25f32) } { (pair.1)(x) }
+}
+fn choose(mut count: i32, index: usize) -> usize {
+    count += 1i32
+    index
+}
+fn check(index: usize, expected: f32, pair_expected: f32) -> bool {
+    let mut count = 0i32
+    let table = [
+        Ops { first: full, second: half, stamp: host },
+        Ops { first: half, second: full, stamp: host }
+    ]
+    let actual = relay(table[choose(mut count, index)], 2i32)
+    let projected = from_pair((table[index].first, table[index].second), 1u64)
+    count == 1i32 && actual == expected && projected == pair_expected
+}
+pub fn result() -> i32 {
+    if check(0usize, 1.0f32, 0.125f32) && check(1usize, 1.25f32, 0.25f32) { 42i32 } else { 0i32 }
+}
+"#;
+    run_4_backends_i32("aggregate_arguments", source, &[("result", 42)], false);
+
+    let invalid = source.replace("(ops.first)(x) +", "let unused = (ops.stamp)(x)\n    (ops.first)(x) +");
+    let errors = slime_lower::compile_to_mir("aggregate_arguments_host", &invalid)
+        .expect_err("an unsupported callback crossing a helper must still be checked");
+    assert!(errors.iter().any(|error| error.message.contains("Clock.Fixed does not support Clock.now_ns")));
+}
+
+#[test]
+fn runtime_clock_callbacks_follow_aggregate_projections() {
+    let source = r#"
+struct Ops {
+    read: fn(u64) -> f32 uses { Clock },
+    stamp: fn(u64) -> u64 uses { Clock }
+}
+fn full<T>(x: T) -> f32 { Clock.delta_secs() }
+fn half<T>(x: T) -> f32 { Clock.delta_secs() * 0.5f32 }
+fn host<T>(x: T) -> u64 { Clock.now_ns() }
+fn invoke<T>(f: fn(T) -> f32 uses { Clock }, x: T) -> f32 { f(x) }
+fn choose(mut count: i32, index: usize) -> usize {
+    count += 1i32
+    index
+}
+fn observe(index: usize, expected: f32) -> bool {
+    let mut count = 0i32
+    let mut table = [
+        Ops { read: full, stamp: host },
+        Ops { read: half, stamp: host }
+    ]
+    let old = table[choose(mut count, index)].read
+    let pair = (table[0usize].read, table[1usize].read)
+    let choices = [pair.0, pair.1]
+    let x = 1099511627776u64
+    with { Clock.Fixed(0.5f32) } {
+        let before = (table[index].read)(x)
+        table[index].read = half
+        let updated = (table[index].read)(x)
+        let inside = with { Clock.Fixed(0.25f32) } { invoke(choices[index], x) }
+        let after = old(x)
+        count == 1i32 && before == expected && updated == 0.25f32 &&
+            inside * 2.0f32 == expected && after == expected
+    }
+}
+pub fn result() -> i32 {
+    if observe(0usize, 0.5f32) && observe(1usize, 0.25f32) { 42i32 } else { 0i32 }
+}
+"#;
+    run_4_backends_i32("aggregate_clock", source, &[("result", 42)], false);
+
+    let invalid = source.replace("let after = old(x)", "let after = old(x)\n        let unused = (table[index].stamp)(x)");
+    let errors = slime_lower::compile_to_mir("aggregate_host_clock", &invalid)
+        .expect_err("selecting the sibling must require its actual clock operation");
+    assert!(errors.iter().any(|error| error.message.contains("Clock.Fixed does not support Clock.now_ns")));
+}
+
+#[test]
+fn runtime_clock_callbacks_use_the_delta_at_each_call() {
+    let source = r#"
+fn full<T>(x: T) -> f32 { Clock.delta_secs() }
+fn half<T>(x: T) -> f32 { Clock.delta_secs() * 0.5f32 }
+fn apply<T>(f: fn(T) -> f32 uses { Clock }, x: T) -> f32 {
+    let alias = f
+    alias(x)
+}
+fn nested<T>(f: fn(T) -> f32 uses { Clock }, x: T, depth: i32) -> f32 {
+    if depth > 0i32 { nested(f, x, depth - 1i32) }
+    else { with { Clock.Fixed(0.25f32) } { apply(f, x) } }
+}
+fn choose(mut count: i32, flag: bool) -> bool {
+    count += 1i32
+    flag
+}
+fn run(flag: bool, expected: f32) -> bool {
+    let mut count = 0i32
+    let mut f = if choose(mut count, flag) { full } else { half }
+    let x = 1099511627776u64
+    let inner = nested(f, x, 2i32)
+    with { Clock.Fixed(0.5f32) } {
+        let before = f(x)
+        let scoped = with { Clock.Fixed(0.125f32) } { apply(f, x) }
+        let after = apply(f, x)
+        f = half
+        count == 1i32 && before == expected && after == expected &&
+            inner * 2.0f32 == expected && scoped * 4.0f32 == expected && f(x) == 0.25f32
+    }
+}
+pub fn result() -> i32 {
+    if run(true, 0.5f32) && run(false, 0.25f32) { 42i32 } else { 0i32 }
+}
+"#;
+    run_4_backends_i32("runtime_clock", source, &[("result", 42)], false);
+
+    let errors = slime_lower::compile_to_mir("unsupported_dynamic_clock", r#"
+fn first<T>(x: T) -> u64 { Clock.now_ns() }
+fn second<T>(x: T) -> u64 { Clock.now_ns() + 1u64 }
+pub fn result(flag: bool) -> u64 {
+    let f = if flag { first } else { second }
+    with { Clock.Fixed(0.5f32) } { f(7i32) }
+}
+"#).expect_err("dynamic calls must respect Fixed's supported operations");
+    assert!(errors.iter().any(|error| error.message.contains("Clock.Fixed does not support Clock.now_ns")));
+}
+
+#[test]
+fn higher_order_aliases_thread_lexical_fixed_clock_values() {
+    let source = r#"
+fn timed<T>(x: T) -> f32 { Clock.delta_secs() }
+fn apply<T>(f: fn(T) -> f32 uses { Clock }, x: T) -> f32 {
+    let callback = f
+    callback(x)
+}
+fn relay<T>(x: T) -> f32 {
+    let g = apply
+    let alias = g
+    alias(timed, x)
+}
+fn with_nested<T>(callback: fn(T) -> f32 uses { Clock }, x: T) -> f32 {
+    with { Clock.Fixed(0.125f32) } { callback(x) }
+}
+fn invoke(f: fn(i32) -> f32) -> f32 { f(7i32) }
+fn delta_input(mut evaluations: i32, delta: f32) -> f32 {
+    evaluations += 1i32
+    delta
+}
+pub fn result() -> i32 {
+    let mut evaluations = 0i32
+    let mut delta = 0.5f32
+    let already_bound = timed
+    let observed = with { Clock.Fixed(dt: delta_input(mut evaluations, delta)) } {
+        delta = 0.75f32
+        let before = already_bound(7i32)
+        let nested = with { Clock: Clock.Fixed(dt: 0.25f32) } { relay(7i32) }
+        let after = relay(7i32)
+        let through_closure = invoke(|x: i32| Clock.delta_secs())
+        before == 0.5f32 && nested == 0.25f32 && after == 0.5f32 && through_closure == 0.5f32
+    }
+    let nested_callback = with_nested(timed, 7i32)
+    if observed && evaluations == 1i32 && delta == 0.75f32 && nested_callback == 0.125f32 {
+        42i32
+    } else { 0i32 }
+}
+pub fn workers() -> i32 {
+    let mailbox: Chan<f32> = Chan.bounded(1usize)
+    with { Clock.Fixed(0.5f32) } {
+        tasks { spawn { let _ = mailbox.send(relay(7i32)) } }
+    }
+    mailbox.close()
+    let from_task = match mailbox.recv() { Some(value) => value, None => 0.0f32 }
+    if from_task == 0.5f32 { 42i32 } else { 0i32 }
+}
+"#;
+    run_4_backends_i32(
+        "higher_order_fixed_clock",
+        source,
+        &[("result", 42), ("workers", 42)],
+        true,
+    );
+
+    let errors = slime_lower::compile_to_mir(
+        "unsupported_fixed_clock_operation",
+        "pub fn monotonic() -> u64 { with { Clock.Fixed(0) } { Clock.now_ns() } }",
+    )
+    .expect_err("unsupported fixed-clock operation must not fall through to a host call");
+    assert!(errors.iter().any(|error| error.message.contains("Clock.Fixed does not support Clock.now_ns")));
+}
+
+#[test]
+fn late_inference_preserves_wide_numbers_across_backends() {
+    use std::fmt::Write;
+
+    const STEPS: u32 = 257;
+    // Only the return types constrain these unsuffixed chains. The first
+    // integer exceeds u32 and each half-step would round away in f32.
+    let mut src = String::from("fn identity<T>(x: T) -> T { x }\n");
+    for (ty, first, increment) in [("u64", "4294967296", "3"), ("f64", "16777216.0", "0.5")] {
+        writeln!(src, "fn chain_{ty}() -> {ty} {{\nlet x0 = identity({first})").expect("start chain");
+        for i in 0..STEPS {
+            writeln!(src, "let x{} = identity(x{i} + {increment})", i + 1).expect("extend chain");
+        }
+        writeln!(src, "x{STEPS}\n}}").expect("finish chain");
+    }
+    let integer = (1u64 << 32) + u64::from(STEPS) * 3;
+    let bits = (f64::from(1 << 24) + f64::from(STEPS) * 0.5).to_bits();
+    writeln!(
+        src,
+        "pub fn check_integer() -> i32 {{ if chain_u64() == {integer}u64 {{ 1 }} else {{ 0 }} }}
+         pub fn check_float() -> i32 {{ if chain_f64().to_bits() == {bits}u64 {{ 1 }} else {{ 0 }} }}"
+    )
+    .expect("append host expectations");
+    run_4_backends_i32("late_inference", &src, &[("check_integer", 1), ("check_float", 1)], false);
+}
+
+#[test]
+fn projected_reassignment_keeps_live_siblings_across_backends() {
+    let source = r#"
+view struct Pair { first: str, second: str }
+view struct Packet { labels: Pair, count: i32 }
+view struct Slices { first: [u8], second: [u8] }
+view struct Batch { slices: Slices, count: i32 }
+
+pub fn replace_first() -> i32 {
+    let mut a = String.from("old")
+    let mut b = String.from("peer")
+    let c = String.from("tea")
+    let mut p = Pair { first: a.as_str(), second: b.as_str() }
+    let before = p.first == "old" && p.second == "peer"
+    p.first = c.as_str()
+    a.clear()
+    a.push_str("new")
+    let kept = p.second == "peer" && p.first == "tea"
+    b.clear()
+    b.push_str("edit")
+    let after = p.first == "tea" && a.as_str() == "new" && b.as_str() == "edit"
+    if before && kept && after { 42 } else { 0 }
+}
+
+fn choose(flag: bool) -> i32 {
+    let mut a = String.from("zero")
+    let b = String.from("one")
+    let c = String.from("two")
+    let mut p = Packet { labels: Pair { first: a.as_str(), second: b.as_str() }, count: 3 }
+    if flag { p.labels.first = c.as_str() } else { p.labels.first = p.labels.second }
+    a.clear()
+    a.push_str("gone")
+    p.count += 1
+    if p.labels.second == "one" && p.count == 4 && a.as_str() == "gone" {
+        if p.labels.first == "two" { 2 } else if p.labels.first == "one" { 1 } else { 0 }
+    } else { 0 }
+}
+pub fn select_second() -> i32 { choose(false) }
+pub fn select_third() -> i32 { choose(true) }
+
+pub fn replace_slice() -> i32 {
+    let mut original = [1u8, 2u8, 3u8, 4u8]
+    let sibling = [5u8, 7u8, 11u8]
+    let replacement = [13u8, 17u8, 19u8, 23u8, 29u8]
+    let mut batch = Batch {
+        slices: Slices { first: original.as_slice(), second: sibling.as_slice() },
+        count: 3,
+    }
+    batch.slices.first = replacement[2..4]
+    original[0] = 31u8
+    let replaced = batch.slices.first.len() == 2 && batch.slices.first[0] == 19u8 && batch.slices.first[1] == 23u8
+    let kept = batch.slices.second[2] == 11u8 && batch.count == 3
+    batch.slices.second = original
+    let coerced = batch.slices.second.len() == 4 && batch.slices.second[0] == 31u8
+    if replaced && kept && coerced && batch.slices.first[1] == 23u8 {
+        42
+    } else { 0 }
+}
+"#;
+    run_4_backends_i32(
+        "projected_reassignment",
+        source,
+        &[
+            ("replace_first", 42),
+            ("select_second", 1),
+            ("select_third", 2),
+            ("replace_slice", 42),
+        ],
+        false,
+    );
 }

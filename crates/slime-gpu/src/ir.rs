@@ -562,6 +562,8 @@ pub enum GpuMathFn {
     Ceil,
     /// `round(x)`
     Round,
+    /// Division rounded to nearest, ties to even.
+    DivRn,
     /// `fract(x)`
     Fract,
     /// `sign(x)`
@@ -888,6 +890,19 @@ pub struct GpuFunction {
     pub body: Vec<GpuStmt>,
 }
 
+/// Resource names link a pointwise compute entry to manifest slots, even after binding overrides.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PointwiseDispatch {
+    /// Number of lanes in each one-dimensional workgroup.
+    pub width: u32,
+    /// Storage or uniform names in CPU argument order.
+    pub inputs: Vec<String>,
+    /// Writable output storage binding.
+    pub output: String,
+    /// Uniform binding for the logical element count.
+    pub count: String,
+}
+
 /// Complete self-contained GPU shader module ready for layout, validation, and Naga lowering.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GpuModule {
@@ -901,6 +916,8 @@ pub struct GpuModule {
     pub globals: Vec<GpuGlobalVar>,
     /// Pure helpers and `@gpu(vertex|fragment|compute)` entry points.
     pub functions: Vec<GpuFunction>,
+    /// Generated element-wise dispatches keyed by function index.
+    pub pointwise: std::collections::BTreeMap<u32, PointwiseDispatch>,
     /// Optional explicit SoA vertex-buffer column metadata for `slime inspect draw`.
     pub soa_vertex_columns: Vec<GpuSoaVertexColumn>,
     /// Optional source spans keyed by `GpuStructId.0` (preserves multi-file `FileId`).

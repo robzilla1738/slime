@@ -25,8 +25,13 @@ pub struct ResolvedPackage {
     pub version: String,
     /// Canonicalized filesystem root (symlinks resolved).
     pub root: PathBuf,
+    /// Paths which must continue to resolve to this package in a live graph.
+    /// Multiple dependency edges may name one canonical package.
+    pub resolution_aliases: Vec<PathBuf>,
     /// Parsed `slime.toml` manifest.
     pub manifest: Manifest,
+    /// Exact manifest bytes used to resolve and hash this package.
+    pub manifest_source: std::sync::Arc<str>,
     /// Primary entry `.slime` file.
     pub entry_file: PathBuf,
     /// Exact entry bytes covered by the lockfile digest.
@@ -51,6 +56,51 @@ pub struct ResolvedPackage {
     pub private_items: BTreeSet<String>,
     /// Parsed `use` import declarations in this package.
     pub imports: Vec<ImportDecl>,
+}
+
+impl ResolvedPackage {
+    /// Files covered by the package digest, including unimported source files.
+    pub fn source_snapshot(&self) -> impl Iterator<Item = (&Path, &str)> {
+        std::iter::once((self.entry_file.as_path(), self.entry_source.as_str()))
+            .chain(self.sources.iter().map(|(path, text)| (path.as_path(), text.as_str())))
+    }
+
+    /// Enumerate with the same hidden directory and file rules as lockfile generation.
+    pub fn source_paths(root: &Path) -> Result<Vec<PathBuf>, String> {
+        let mut paths = Vec::new();
+        crate::hash::collect_slime_files(root, root, &mut paths)?;
+        Ok(paths.into_iter().map(|relative| root.join(relative)).collect())
+    }
+
+    /// Visit the union of package sources, reporting errors for each failing root.
+    /// Only a completed walk can cover a nested root. An explicit root under a
+    /// hidden directory, a symlink or target still needs its own traversal.
+    pub fn visit_source_roots<'a>(
+        roots: impl IntoIterator<Item = &'a Path>,
+        mut visit: impl FnMut(&'a Path, Result<Vec<PathBuf>, String>),
+    ) {
+        let mut pending: BTreeSet<_> = roots.into_iter().collect();
+        while let Some(root) = pending.pop_first() {
+            let mut paths = Vec::new();
+            let mut covered = Vec::new();
+            let result = crate::hash::walk_sources(root, root, &mut paths, &mut |dir| {
+                if let Some(&nested) = pending.get(dir) {
+                    covered.push(nested);
+                }
+            });
+            visit(root, result.map(|()| {
+                for nested in covered {
+                    pending.remove(nested);
+                }
+                paths.into_iter().map(|relative| root.join(relative)).collect()
+            }));
+        }
+    }
+
+    /// Every file of a resolved package is parsed under its own manifest.
+    pub fn edition(&self) -> slime_syntax::Edition {
+        self.manifest.package.as_ref().expect("resolved package").edition
+    }
 }
 
 /// Parsed Slime module import (`use dep.mod.{item as alias}` / `use dep.item`).
@@ -212,6 +262,19 @@ pub(crate) fn resolve_with_replacement(
     replacement: Option<Replacement<'_>>,
     sources: &mut SourceMap,
 ) -> Result<(PackageGraph, LinkedSource), Vec<Diagnostic>> {
+    let mut graph = load_graph(root_dir, target, replacement, None)?;
+    let linked = LinkedSource::resolve(&mut graph, sources)?;
+    Ok((graph, linked))
+}
+
+// An editor must install its overlay before linking, even if the saved
+// version contains a syntax or import error.
+pub(crate) fn load_graph(
+    root_dir: &Path,
+    target: TargetKind,
+    replacement: Option<Replacement<'_>>,
+    overlay: Option<(&Path, &str)>,
+) -> Result<PackageGraph, Vec<Diagnostic>> {
     let canonical_root = canonicalize_dir(root_dir).map_err(|msg| {
         vec![Diagnostic::error(msg).with_code("E0201")]
     })?;
@@ -223,6 +286,7 @@ pub(crate) fn resolve_with_replacement(
 
     let resolver = Resolver {
         replacement,
+        overlay,
         vendor_root: canonical_root.join(".slime/vendor"),
         target,
     };
@@ -237,6 +301,11 @@ pub(crate) fn resolve_with_replacement(
 
     if !diagnostics.is_empty() {
         return Err(diagnostics);
+    }
+
+    if root_dir != canonical_root {
+        packages.get_mut(&root_name).expect("resolved root")
+            .resolution_aliases.push(root_dir.to_owned());
     }
 
     // Shortest-path cycle detection across package dependency graph.
@@ -254,12 +323,11 @@ pub(crate) fn resolve_with_replacement(
     // Compute deterministic topological order (dependencies before dependents).
     let topo_order = topo_sort(&edges);
 
-    let mut graph = PackageGraph {target, root_name, packages, topo_order};
-    let linked = LinkedSource::resolve(&mut graph, sources)?;
-    Ok((graph, linked))
+    Ok(PackageGraph {target, root_name, packages, topo_order})
 }
 
 struct Resolver<'a> {
+    overlay: Option<(&'a Path, &'a str)>,
     replacement: Option<Replacement<'a>>,
     vendor_root: PathBuf,
     target: TargetKind,
@@ -324,6 +392,7 @@ fn load_recursive(
         canonical_dir,
         Some(manifest_source.as_bytes()),
         true,
+        resolver.overlay,
     )
     .map_err(|e| vec![Diagnostic::error(e).with_code("E0201")])?;
     let src = sources.remove(&entry_file).ok_or_else(|| {
@@ -343,7 +412,9 @@ fn load_recursive(
         name: meta.name.clone(),
         version: meta.version.to_string(),
         root: canonical_dir.to_path_buf(),
+        resolution_aliases: Vec::new(),
         manifest: manifest.clone(),
+        manifest_source: manifest_source.into(),
         entry_file,
         entry_source: src,
         sha256,
@@ -443,6 +514,10 @@ fn load_recursive(
                     );
                 }
             }
+        }
+        if replacement.is_none() && !direct_path(canonical_dir, &raw_dep_path, &dep_canon) {
+            packages.get_mut(&dep_name).expect("resolved dependency")
+                .resolution_aliases.push(raw_dep_path);
         }
         pkg.deps.insert(dep_alias, dep_name.clone());
         dep_names.push(dep_name);
@@ -597,6 +672,24 @@ fn visit_topo(
         }
     }
     order.push(node.to_owned());
+}
+
+// Leading parents of a canonical directory are known. Never simplify
+// `child/..`: child could be a symlink, or cease to exist after a save.
+fn direct_path(base: &Path, path: &Path, resolved: &Path) -> bool {
+    if path == resolved {
+        return true;
+    }
+    let Ok(mut suffix) = path.strip_prefix(base) else {
+        return false;
+    };
+    let mut dir = base;
+    while let Ok(rest) = suffix.strip_prefix("..") {
+        let Some(parent) = dir.parent() else { return false };
+        dir = parent;
+        suffix = rest;
+    }
+    dir.join(suffix) == resolved
 }
 
 fn canonicalize_dir(path: &Path) -> Result<PathBuf, String> {

@@ -195,17 +195,75 @@ fn type_contains_table_inner(module: &Module, ty: &Type, visiting: &mut Vec<(boo
     }
 }
 
+/// Owned collection handles occupy separate host namespaces. References, slices
+/// and user-visible row handles never confer ownership of a collection.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum CollectionHandle {
+    Table(u64),
+    Columns(u64),
+}
+
+// Compute offsets once for all rows. Only the active variant of a given row
+// owns its payload. A different variant can have an integer in the same slot.
+pub(crate) enum CollectionSlot {
+    Table(u32),
+    Columns(u32),
+    Variant(u32, Vec<Vec<CollectionSlot>>),
+}
+
+impl CollectionSlot {
+    pub(crate) fn collect(&self, row: &[u8], out: &mut Vec<CollectionHandle>) -> Result<(), TrapCode> {
+        match self {
+            Self::Table(offset) => out.push(CollectionHandle::Table(read_u64(row, *offset as usize)?)),
+            Self::Columns(offset) => out.push(CollectionHandle::Columns(read_u64(row, *offset as usize)?)),
+            Self::Variant(offset, variants) => {
+                let tag = read_u32(row, *offset as usize)?;
+                for slot in variants.get(tag as usize).ok_or(TrapCode::InvalidEnumTag)? {
+                    slot.collect(row, out)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Recursively collects byte offsets of all `Type::Table` handles embedded in non-enum `ty`.
 pub fn collect_table_offsets(module: &Module, ty: &Type, base: u32, out: &mut Vec<u32>) {
+    let mut slots = Vec::new();
+    collection_slots(module, ty, base, &mut slots);
+    out.extend(slots.into_iter().filter_map(|slot| match slot {
+        CollectionSlot::Table(offset) => Some(offset),
+        _ => None,
+    }));
+}
+
+pub(crate) fn collection_slots(module: &Module, ty: &Type, base: u32, out: &mut Vec<CollectionSlot>) {
     match ty {
-        Type::Table(_) => out.push(base),
+        Type::Table(_) => out.push(CollectionSlot::Table(base)),
+        Type::Columns(_) => out.push(CollectionSlot::Columns(base)),
+        Type::Enum(eid) if type_contains_table(module, ty) => {
+            if let (Some(def), Some(layout)) = (
+                module.enums.get(eid.index()),
+                compute_enum_layout(module, *eid),
+            ) {
+                let mut variants = Vec::with_capacity(def.variants.len());
+                for (variant, offsets) in def.variants.iter().zip(layout.variants) {
+                    let mut slots = Vec::new();
+                    for (field, off) in variant.payload.iter().zip(offsets.field_offsets) {
+                        collection_slots(module, field, base + off, &mut slots);
+                    }
+                    variants.push(slots);
+                }
+                out.push(CollectionSlot::Variant(base, variants));
+            }
+        }
         Type::Struct(sid) => {
             if let (Some(def), Some(layout)) = (
                 module.structs.get(sid.index()),
                 compute_struct_layout(module, *sid, LayoutRule::Abi),
             ) {
                 for (f, fl) in def.fields.iter().zip(layout.fields.iter()) {
-                    collect_table_offsets(module, &f.ty, base + fl.offset, out);
+                    collection_slots(module, &f.ty, base + fl.offset, out);
                 }
             }
         }
@@ -214,15 +272,15 @@ pub fn collect_table_offsets(module: &Module, ty: &Type, base: u32, out: &mut Ve
             for elem in elems {
                 if let Some((s, a)) = type_size_align_abi(module, elem) {
                     off = align_up(off, a);
-                    collect_table_offsets(module, elem, base + off, out);
+                    collection_slots(module, elem, base + off, out);
                     off = off.saturating_add(s);
                 }
             }
         }
-        Type::Array(elem, len) => {
+        Type::Array(elem, len) if type_contains_table(module, elem) => {
             if let Some(stride) = array_elem_stride(module, elem) {
                 for i in 0..*len {
-                    collect_table_offsets(module, elem, base + i * stride, out);
+                    collection_slots(module, elem, base + i * stride, out);
                 }
             }
         }

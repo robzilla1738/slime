@@ -1,0 +1,11 @@
+{"compiler": "365c8e449634eacca0e2474f3d5e5a58da0e3a071178e1195600c2f7509f265e", "suite": "1a37eb608443d89683c38bb3cce184639e47c4715d919854ee499bfd263a425d"}
+{"case": "oversell", "verified": true, "rejected": 2, "test_sha256": "080cd7965d1de827d7b015d18dcca4581a0f67bfb3e2484b13549c32b68eb4da"}
+{"case": "wrapping_clock", "verified": true, "rejected": 2, "test_sha256": "90b2d5796705865c4a8f4abaefda8359b9448680c60292cfb3a8b16025c1ba8e"}
+{"case": "round_up_pages", "verified": true, "rejected": 2, "test_sha256": "37056ee43cef043171fdcda0d617acdf030748aa8c355b0fa77fbeb11abff5d8"}
+{"case": "midpoint", "verified": true, "rejected": 2, "test_sha256": "a5be9377001c6736a8306413c6beeab3cf0b7beebffeab0f615d20318a2c3c5c"}
+{"case": "discount_percent", "verified": true, "rejected": 2, "test_sha256": "f4c17a50a0e16d7d219224ec5875c56c7b63673e4ff27f542924f90b775e0da4"}
+{"case": "no_samples", "verified": true, "rejected": 2, "test_sha256": "6ca0f2ea3c8e19706eb16755a9b81e01be82b11bdedadd4ae7ade790f2303020"}
+{"case": "capped_counter", "verified": true, "rejected": 2, "test_sha256": "45b97db508f347215fea8e4aa4a09257c9608d5e33590db9f6f3eb20e5c61ca3"}
+{"case": "ring_read", "verified": true, "rejected": 2, "test_sha256": "aeed432b3b27114dcc3d569ca17a120c4350a69600dba1881a394f42320032ee"}
+{"case": "empty_tail", "verified": true, "rejected": 2, "test_sha256": "355e61d4bae36c4ddf57784767a5b215e4303bf6c7972194e59b43cf9455aa4b"}
+{"case": "unsharded", "verified": true, "rejected": 2, "test_sha256": "eabb4d9d33773d1eb742966c2615491dc5aa523af6329bf36ef0e758219997d1"}

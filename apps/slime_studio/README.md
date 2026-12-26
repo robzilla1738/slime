@@ -24,6 +24,104 @@ bash apps/slime_studio/verify_all.sh
 KEEP_ARTIFACTS=1 DURATION=1800 bash apps/slime_studio/verify_all.sh
 ```
 
+## Local-file audio in v0.0.6 development
+
+Run `node tools/build_showcase.mjs` from the repository root and open `target/showcase/Studio.html`. The 57,748-byte gzip build includes the WebAssembly core and both worklet paths. The current gzip budget is 100,000 bytes. The hosted modes keep blob URLs. For a downloaded file, the page embeds the processor as a data URL, with the entry script authorized by a build-time SHA-256 digest.
+
+`node bench/v06/showcase/offline.mjs` blocks network access in Chrome and exercises both the racer and the synth. The [browser trace summary](../../bench/v06/showcase/apple-m5-max-offline.json) covers all four waveforms, a gain change on each, WebGPU rendering and the MessagePort worklet. The browser reported zero underruns over 6.9875 seconds of playback statistics. Among 2,992 worklet calls, the longest took 338 µs against a 2,667 µs render quantum. This short headless measurement excludes physical device latency. The existing native soak and bit-exact checks remain separate.
+
+## Live edits in browser development builds
+
+From the repository root, build a baseline with the local release compiler.
+Use the first command for shader edits and the second to include live DSP.
+
+```fish
+bash apps/slime_studio/web/build_web.sh
+env STUDIO_LIVE_DSP=1 bash apps/slime_studio/web/build_web.sh
+```
+
+Serve `apps/slime_studio/web/dist/` from a local server and open
+`/slime_studio.html?dev=1` in Chrome. For DSP, use a loopback origin with
+`Cross-Origin-Opener-Policy: same-origin` and
+`Cross-Origin-Embedder-Policy: require-corp`. Start audio and check that
+the status reads **48 kHz · Live DSP** before applying a candidate.
+
+Edit a copy of the Studio core package and compile it offline. The edited
+copy needs a refreshed package lock.
+
+```fish
+target/release/slime build /path/to/edited-core --lib --target web-worklet --release --offline --simd128 --emit-shaders --out /path/to/candidate
+```
+
+Use `window.slimeStudioDev` in DevTools or local developer tooling. Pass
+the contents of local files, for example using `File.text()` and
+`File.arrayBuffer()` on files selected in a browser picker. Studio's
+content security policy blocks fetching the artifacts from the page.
+
+| Operation | Browser API |
+|---|---|
+| Apply a shader or restore the bundled shader | `await slimeStudioDev.applyShader(wgslText)` with the contents of `slime_studio_core.wgsl`, or `await slimeStudioDev.restoreShader()` |
+| Apply DSP or restore the bundled DSP code | `await slimeStudioDev.applyDsp(wasmBytes, manifest)` with the bytes of `slime_studio_core.wasm` and the parsed `slime_studio_core.worklet.manifest.json` from the same build, or `await slimeStudioDev.restoreDsp()` |
+| Apply a coordinated shader and DSP edit | `await slimeStudioDev.applyStudio({wgsl, wasmBytes, manifest})` with all three artifacts from the same build |
+| Roll back or restore both artifacts | `await slimeStudioDev.rollbackStudio()` returns to the pair active before the last coordinated edit. `await slimeStudioDev.restoreStudio()` restores the bundled pair. Both retain live state. |
+| Inspect DSP playback | `slimeStudioDev.dspStats()` reports consumed blocks, buffering, generation, underruns, dropped commands and faults |
+| Retry WebGPU recovery | `await slimeStudioDev.retryWebGpu()` retries a failed graphics recovery and reports whether WebGPU is ready |
+
+Shader edits require WebGPU and the existing Studio entry points and
+pipeline layout. The replacement is staged and submitted at a draw
+boundary. A compile or pipeline error keeps the active shader.
+
+DSP accepts trusted compiler output with a matching worklet ABI manifest
+and matching WebAssembly import and export names and kinds. The worker
+copies the live state and parameters into the candidate at a 128-frame
+block boundary. A candidate that traps in its first block returns
+`accepted: false` and the current DSP renders
+that block. An incompatible build rejects with a restart requirement.
+Restoring the bundled code retains the current state. A fault in
+already-active DSP requires stopping and restarting audio. The dev mode
+uses a six-block PCM buffer, equivalent to 16 ms at 48 kHz. Native hosts,
+the offline file and nonisolated audio use their existing paths.
+
+A coordinated edit needs WebGPU and a running Live DSP session. Studio
+validates the pipeline before trying the candidate DSP block. A rejected
+shader, incompatible DSP ABI or trapping candidate leaves the running
+pair in place. For a successful edit, the first frame submitted after
+the worklet takes the new DSP generation uses the new shader. This orders
+the browser submissions across the audio and draw boundaries. Physical
+audio and display presentation have their own latencies. Only one live
+edit can be in progress, including standalone shader and DSP edits.
+
+After WebGPU device loss, Studio pauses drawing while it requests a new
+device and rebuilds the last active shader and its buffers. The scene,
+audio session and rollback pair stay live. New shader edits require a
+ready device. If automatic recovery fails, graphics stay unavailable
+until a device becomes available on retry.
+
+Run the browser checks with a stable compiler binary.
+
+```fish
+node bench/v06/studio-live.mjs target/release/slime
+node bench/v06/studio-dsp-live.mjs target/release/slime
+node bench/v06/studio-dsp-live.mjs target/release/slime --coordinated
+node bench/v06/studio-dsp-live.mjs target/release/slime --device-loss
+node bench/v06/studio-dsp-live.mjs target/release/slime --soak 500
+```
+
+The soak holds a voice in one browser session, alternates 500 valid
+paired edits with 500 trapping candidates and destroys the GPU device
+every 25 pairs. It compares playback probes against direct Wasm renders
+and checks the canvas after each attempt. The capture under `target/`
+includes audio callback continuity, ring underruns, silent rendered
+blocks, command drops, queue depth and live buffer counts. Page and DSP
+Worker heaps are sampled during playback and after forced GC outside
+the continuity window, with the same active and rollback artifacts at
+both endpoints. Browser RSS sums the process tree and may count
+shared pages more than once. These measurements describe browser playback
+and app-tracked buffers. They exclude physical audio output, driver
+memory accounting and simultaneous audio/display presentation.
+The [archived macOS ARM64 runs](../../bench/v06/conformance/mac-studio-soak.json.gz)
+include the matching-artifact capture and two earlier measurements.
+
 ## Verified Results (Apple M5 Max, `6483059` + `forall` preset test)
 
 | Target | Artifact | Raw Bytes | Gzip Bytes | Budget | Unassigned |

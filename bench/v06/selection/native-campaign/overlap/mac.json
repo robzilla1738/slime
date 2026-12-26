@@ -1,0 +1,22 @@
+{
+  "compiler": "be4bbf8ca4b647774bfba504ee6cfb8be52dd2789e973c1ad6d40a3a8b69e092",
+  "platform": "darwin",
+  "arch": "arm64",
+  "client": "9199a36dfa36fc6a360c17265a57265cc7184b403e4c4d021f297966b86655f6",
+  "driver": "a94a04d13aeb4488582ca4ae2bc2d775e300d0a5dcdfab0b5e7a20ebd309aad3",
+  "fixture": "393024a641eda97c46fc7505c9a62c76af7dfd3ad6abd94b5a515af14c05df0c",
+  "object": "656f771964c7f133114b72635258bf7d8865e12ab7f6bbf9aee96a9dc79d2176",
+  "edits": 10000,
+  "baselines": 4,
+  "linked": 8804,
+  "diagnostics": 1200,
+  "failedRevisions": 5600,
+  "failedCases": 6800,
+  "interrupted": 2000,
+  "recoveredHits": 2000,
+  "relocatedHits": 400,
+  "unchangedArchiveMisses": 130,
+  "distinctInputs": 8001,
+  "outcomes": "d8fe5691351dd72d45b16be755068f476e8b4fb7f4e844d2d9b3f946aa8bcf62",
+  "archives": "57708e881e554559def8325cd55cba15b5157385ae68f19b0365846ac5ec8f63"
+}

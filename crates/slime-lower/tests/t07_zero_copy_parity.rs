@@ -385,7 +385,7 @@ fn t07_four_backend_parity_and_asan_ubsan() {
             let san_bin = san_dir.join("bin");
             std::fs::write(&ll, &ir.llvm_ir).expect("write ll");
             let san_harness = format!(
-                "#include <stdio.h>\n#include <stdlib.h>\nvoid __slime_trap(uint32_t code) {{ fprintf(stderr, \"TRAP code=%u\\n\", code); exit(100 + (int)code); }}\n{harness}"
+                "#include <stdio.h>\n#include <stdint.h>\n#include <stdlib.h>\nvoid __slime_trap(uint32_t code) {{ fprintf(stderr, \"TRAP code=%u\\n\", code); exit(100 + (int)code); }}\n{harness}"
             );
             std::fs::write(&main_c, san_harness).expect("write main.c");
             let build = Command::new("clang")

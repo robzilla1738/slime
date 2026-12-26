@@ -166,6 +166,7 @@ fn scalar_math(
     let y = args[1].clone();
     let mut binary = |op, lhs, rhs| bc.value(ty.clone(), Rvalue::BinaryOp { op, lhs, rhs }, span);
     match sym {
+        BuiltinSym::FnDivRn => binary(BinOp::FDiv, x, y),
         FnPow => binary(BinOp::FPow, x, y),
         FnAtan2 => binary(BinOp::FAtan2, x, y),
         FnMin if ty.is_float() => binary(BinOp::FMin, x, y),
@@ -199,6 +200,39 @@ pub(super) fn splat(bc: &mut BodyCtx, scalar: Operand, ty: &Type, span: MirSpan)
     let n = width(ty).expect("checked vector width") as usize;
     let (kind, ty) = vector_shape(n);
     bc.value(ty, Rvalue::Aggregate { kind, operands: vec![scalar; n] }, span)
+}
+
+// Integer vectors are fixed arrays in MIR. Snapshot the operand once and
+// use the scalar operation in lane order, retaining its overflow checks.
+pub(super) fn unary(
+    bc: &mut BodyCtx,
+    elem: Type,
+    n: u32,
+    op: UnOp,
+    value: Operand,
+    span: MirSpan,
+) -> Operand {
+    let ty = Type::Array(Box::new(elem.clone()), n);
+    let tmp = bc.new_temp(ty.clone(), span);
+    bc.emit(Statement::Assign {
+        place: Place::local(tmp),
+        rvalue: Rvalue::Use(value),
+        span,
+    });
+    let operands = (0..n)
+        .map(|i| {
+            let input = Operand::Copy(lane(Place::local(tmp), &ty, i, bc, span));
+            scalar_unary(bc, elem.clone(), op, input, span)
+        })
+        .collect();
+    bc.value(
+        ty,
+        Rvalue::Aggregate {
+            kind: AggregateKind::Array(elem),
+            operands,
+        },
+        span,
+    )
 }
 
 pub(super) fn binary(

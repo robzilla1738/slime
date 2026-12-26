@@ -1,0 +1,133 @@
+[tx_receipt]
+domain = "transaction"
+trap = "IntegerOverflow"
+sample = ["u32:31", "u32:6"]
+control = ["u32:33", "u32:1"]
+old = "stock -= units"
+fix = "if let Some(saved) = receipts.get(request) { return saved }\n    stock -= units"
+wrong = [
+  "if let Some(saved) = receipts.get(request) { return stock }\n    stock -= units",
+  "stock = stock.saturating_sub(units)",
+]
+
+[tx_split]
+domain = "transaction"
+trap = "AssertFailed"
+sample = ["u32:101", "u32:34"]
+control = ["u32:102", "u32:34"]
+old = "assert first + second + last == cents"
+fix = """if extra > 0u32 { first += 1u32 }
+    if extra > 1u32 { second += 1u32 }
+    assert first + second + last == cents"""
+wrong = [
+  "last += extra\n    assert first + second + last == cents",
+  "first += extra\n    assert first + second + last == cents",
+]
+
+[tx_journal]
+domain = "transaction"
+trap = "OutOfBounds"
+sample = ["bool:true", "u32:310"]
+control = ["bool:false", "u32:420"]
+old = """let mut cursor = before.len()
+        while cursor > 0usize {
+            price = before[cursor]
+            cursor -= 1usize
+        }"""
+fix = """while !before.is_empty() {
+            price = before.pop().unwrap()
+        }"""
+wrong = [
+  "for value in before { price = value }",
+  "let mut cursor = before.len() - 1usize\n        while cursor > 0usize {\n            price = before[cursor]\n            cursor -= 1usize\n        }",
+]
+
+[tx_fence]
+domain = "transaction"
+trap = "AssertFailed"
+sample = ["bool:true", "u32:120", "u32:75"]
+control = ["bool:false", "u32:120", "u32:120"]
+old = "assert active.revision == read.revision\n    requested"
+fix = "if active.revision == read.revision { requested } else { active.quota }"
+wrong = [
+  "if active.revision == read.revision { requested } else { read.quota }",
+  "if active.revision == read.revision { requested } else { active.quota + (requested - read.quota) }",
+]
+
+[tx_chargeback]
+domain = "transaction"
+trap = "IntegerOverflow"
+sample = ["u32:740", "u32:360"]
+control = ["u32:125", "u32:485"]
+old = "let unused = remaining - cents\n    paid - unused"
+fix = "if cents > remaining { prior } else { prior + cents }"
+wrong = [
+  "prior + min(remaining, cents)",
+  "if cents > remaining { cents } else { prior + cents }",
+]
+
+[tx_checkpoint]
+domain = "transaction"
+trap = "OutOfBounds"
+sample = ["bool:true", "u32:22"]
+control = ["bool:false", "u32:24"]
+old = "offset += completed[next]"
+fix = "if let Some(done) = completed.get(next) { offset += done } else { break }"
+wrong = [
+  "if let Some(done) = completed.get(next) { offset += done }",
+  "if let Some(done) = completed.get(next) { offset = next }",
+]
+
+[tx_capture]
+domain = "transaction"
+trap = "AssertFailed"
+sample = ["u32:650", "u32:1850"]
+control = ["u32:800", "u32:1700"]
+old = "assert held == settled"
+fix = "available += held - settled"
+wrong = [
+  "if settled < held { available += held }",
+  "if settled < held { available += settled }",
+]
+
+[tx_outbox]
+domain = "transaction"
+trap = "AssertFailed"
+sample = ["bool:true", "u32:135"]
+control = ["bool:false", "u32:135"]
+old = """for event in batch {
+        total += event.cents
+    }"""
+fix = """let mut delivered: Map<u64, u32> = Map.new()
+    for event in batch {
+        let key = event.tenant.to_u64() * 4294967296u64 + event.id.to_u64()
+        if let Some(prior) = delivered.get(key) { continue }
+        delivered.insert(key, event.cents)
+        total += event.cents
+    }"""
+wrong = [
+  """let mut delivered: Map<u32, u32> = Map.new()
+    for event in batch {
+        if let Some(prior) = delivered.get(event.id) { continue }
+        delivered.insert(event.id, event.cents)
+        total += event.cents
+    }""",
+  """let mut delivered: Map<u32, u32> = Map.new()
+    for event in batch {
+        if let Some(prior) = delivered.get(event.id) { total -= prior }
+        delivered.insert(event.id, event.cents)
+        total += event.cents
+    }""",
+]
+
+[tx_conversion]
+domain = "transaction"
+trap = "IntegerOverflow"
+sample = ["u32:511119", "u32:549452"]
+control = ["u32:20000", "u32:21500"]
+old = "cents * rate / scale"
+fix = "(cents.to_u64() * rate.to_u64() / scale.to_u64()).to_u32()"
+wrong = [
+  "cents / scale * rate",
+  "(cents / 100u32) * rate / (scale / 100u32)",
+]

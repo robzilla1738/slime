@@ -47,105 +47,318 @@ pub fn struct_hash<T>(val: T) -> u64 {
     h
 }
 
+const JSON_DIGITS: str = "0123456789abcdef"
+
+fn push_digit(mut out: String, digit: usize) {
+    out.push_str(JSON_DIGITS[digit..(digit + 1usize)])
+}
+
 fn push_u64_dec(mut out: String, v: u64) {
-    if v == 0u64 {
-        out.push_str("0")
-        return
-    }
-    let mut digits = [0u8; 24]
-    let mut n = 0usize
-    let mut x = v
-    while x > 0u64 {
-        digits[n] = (48u64 + (x % 10u64)).wrap_u8()
-        n += 1usize
-        x = x / 10u64
-    }
-    let mut buf = [0u8; 24]
-    let mut i = 0usize
-    while i < n {
-        buf[i] = digits[n - 1usize - i]
-        i += 1usize
-    }
-    let mut j = 0usize
-    while j < n {
-        let d = buf[j]
-        if d == 48u8 { out.push_str("0") }
-        else if d == 49u8 { out.push_str("1") }
-        else if d == 50u8 { out.push_str("2") }
-        else if d == 51u8 { out.push_str("3") }
-        else if d == 52u8 { out.push_str("4") }
-        else if d == 53u8 { out.push_str("5") }
-        else if d == 54u8 { out.push_str("6") }
-        else if d == 55u8 { out.push_str("7") }
-        else if d == 56u8 { out.push_str("8") }
-        else { out.push_str("9") }
-        j += 1usize
+    let mut scale = 1u64
+    while scale <= v / 10u64 { scale *= 10u64 }
+    while scale > 0u64 {
+        push_digit(mut out, ((v / scale) % 10u64).to_usize())
+        scale /= 10u64
     }
 }
 
-pub fn json_encode_struct<T>(val: T) -> String {
-    let mut out = String.from("{")
+fn push_i64_dec(mut out: String, v: i64) {
+    if v < 0i64 { out.push_str("-") }
+    push_u64_dec(mut out, abs_i64_u64(v))
+}
+
+// Little-endian base 10^9. A binary64 midpoint has at most 768 significant
+// decimal digits. The extra limbs hold exact powers of five during scaling.
+struct JsonDecimal {
+    limbs: [u32; 180],
+    used: usize,
+    exp: i32,
+    sticky: bool,
+}
+
+impl JsonDecimal {
+    fn new(n: u64) -> JsonDecimal {
+        let mut limbs = [0u32; 180]
+        limbs[0usize] = (n % 1000000000u64).to_u32()
+        limbs[1usize] = (n / 1000000000u64).to_u32()
+        let used = if limbs[1usize] == 0u32 { 1usize } else { 2usize }
+        JsonDecimal { limbs, used, exp: 0i32, sticky: false }
+    }
+
+    fn mul_add(mut self, factor: u64, add: u64) {
+        let mut carry = add
+        for i in 0usize..self.used {
+            let v = self.limbs[i].to_u64() * factor + carry
+            self.limbs[i] = (v % 1000000000u64).to_u32()
+            carry = v / 1000000000u64
+        }
+        if carry > 0u64 {
+            self.limbs[self.used] = carry.to_u32()
+            self.used += 1usize
+        }
+    }
+
+    // Multiply by 2^power exactly. Division by two is multiplication by 5
+    // followed by a decimal point shift. Chunk large powers to bound work.
+    fn scale_binary(mut self, power: i32) {
+        let mut p = power
+        while p >= 29i32 {
+            self.mul_add(536870912u64, 0u64)
+            p -= 29i32
+        }
+        while p <= -12i32 {
+            self.mul_add(244140625u64, 0u64)
+            self.exp -= 12i32
+            p += 12i32
+        }
+        let mut factor = 1u64
+        while p > 0i32 {
+            factor *= 2u64
+            p -= 1i32
+        }
+        while p < 0i32 {
+            factor *= 5u64
+            self.exp -= 1i32
+            p += 1i32
+        }
+        if factor > 1u64 { self.mul_add(factor, 0u64) }
+    }
+
+    fn len(self) -> i32 {
+        let mut count = (self.used.to_i32() - 1i32) * 9i32 + 1i32
+        let mut top = self.limbs[self.used - 1usize]
+        while top >= 10u32 {
+            count += 1i32
+            top /= 10u32
+        }
+        count
+    }
+
+    fn digit(self, index: i32) -> u64 {
+        if index < 0i32 { return 0u64 }
+        let mut v = self.limbs[(index / 9i32).to_usize()]
+        let mut shift = index % 9i32
+        while shift > 0i32 {
+            v /= 10u32
+            shift -= 1i32
+        }
+        (v % 10u32).to_u64()
+    }
+
+    fn significand(self, count: i32, round: bool) -> u64 {
+        let mut index = self.len()
+        let mut value = 0u64
+        for _ in 0i32..count {
+            index -= 1i32
+            value = value * 10u64 + self.digit(index)
+        }
+        if !round || index <= 0i32 { return value }
+        index -= 1i32
+        let next = self.digit(index)
+        if next < 5u64 { return value }
+        if next > 5u64 || self.sticky || value % 2u64 != 0u64 { return value + 1u64 }
+        while index > 0i32 {
+            index -= 1i32
+            if self.digit(index) != 0u64 { return value + 1u64 }
+        }
+        value
+    }
+}
+
+pub enum JsonEncodeError {
+    NonFinite,
+    UnsupportedField,
+}
+
+// Produce a 17-significant-digit binary64 or 9-digit binary32 decimal.
+// Preserve signed zero. Never round to a display-specific precision.
+fn push_json_float(mut out: String, x: f64, precision: i32) -> Result<(), JsonEncodeError> {
+    if x - x != 0.0f64 { return Err(.NonFinite) }
+    let negative = x < 0.0f64 || (x == 0.0f64 && 1.0f64 / x < 0.0f64)
+    if negative { out.push_str("-") }
+    if x == 0.0f64 {
+        out.push_str("0.0")
+        return Ok(())
+    }
+    let mut fraction = if negative { -x } else { x }
+    let mut exponent = 0i32
+    while fraction < 4503599627370496.0f64 {
+        fraction *= 2.0f64
+        exponent -= 1i32
+    }
+    while fraction >= 9007199254740992.0f64 {
+        fraction *= 0.5f64
+        exponent += 1i32
+    }
+    let mut mantissa = fraction.trunc_i64().to_u64()
+    while exponent < 0i32 && mantissa % 2u64 == 0u64 {
+        exponent += 1i32
+        mantissa /= 2u64
+    }
+    let mut dec = JsonDecimal.new(mantissa)
+    dec.scale_binary(exponent)
+    let mut point = dec.len() + dec.exp
+    let mut value = dec.significand(precision, true)
+    let mut width = precision
+    let mut scale = 1u64
+    for _ in 1i32..precision { scale *= 10u64 }
+    if value >= scale * 10u64 {
+        value /= 10u64
+        point += 1i32
+    }
+    while width > 1i32 && value % 10u64 == 0u64 {
+        value /= 10u64
+        scale /= 10u64
+        width -= 1i32
+    }
+    let scientific = point <= -6i32 || point > 21i32
+    let split = if scientific { 1i32 } else { point }
+    if split <= 0i32 {
+        out.push_str("0.")
+        for _ in split..0i32 { out.push_str("0") }
+    }
+    for i in 0i32..width {
+        if i == split && i != 0i32 { out.push_str(".") }
+        push_digit(mut out, (value / scale).to_usize())
+        value %= scale
+        scale /= 10u64
+    }
+    if scientific {
+        out.push_str("e")
+        push_i64_dec(mut out, (point - 1i32).to_i64())
+    } else {
+        for _ in width..split { out.push_str("0") }
+        if split >= width { out.push_str(".0") }
+    }
+    Ok(())
+}
+
+// Unit variants use their declared name rather than an unstable ordinal.
+fn encode_variant<T>(mut out: String, value: T) -> Result<(), JsonEncodeError> {
+    comptime for v in T.variants {
+        if v.matches(value) {
+            if v.field_count != 0usize { return Err(.UnsupportedField) }
+            push_json_escaped(mut out, v.name)
+            return Ok(())
+        }
+    }
+    Err(.UnsupportedField)
+}
+
+// Reflect an element's concrete type once per monomorphization. Non-copy
+// records and enum elements must stay borrowed from their collection.
+struct JsonCell<T> { value: T }
+view struct JsonBorrow<T> { value: view T }
+
+fn borrow_element<T>(value: T) -> view T from value { value }
+
+fn encode_vector<T>(mut out: String, values: view Vec<T>) -> Result<(), JsonEncodeError> {
+    encode_list(mut out, values.as_slice())
+}
+
+fn encode_text(mut out: String, value: view String) {
+    push_json_escaped(mut out, value.as_str())
+}
+
+fn encode_element<T>(mut out: String, value: T) -> Result<(), JsonEncodeError> {
+    comptime for f in JsonCell<T>.fields {
+        if f.is_vector || f.ty == "String" {
+            let cell: JsonBorrow<T> = JsonBorrow { value: borrow_element(value) }
+            comptime for ref_field in JsonBorrow<T>.fields {
+                if f.is_vector { encode_vector(mut out, cell.(ref_field))? }
+                else { encode_text(mut out, cell.(ref_field)) }
+            }
+        } else if f.is_struct {
+            encode_object(mut out, value)?
+        } else if f.is_enum {
+            encode_variant(mut out, value)?
+        } else if f.is_copy {
+            let cell = JsonCell { value: value }
+            if f.ty == "bool" {
+                if cell.(f) { out.push_str("true") } else { out.push_str("false") }
+            } else if f.ty == "i8" || f.ty == "i16" || f.ty == "i32" || f.ty == "i64" || f.ty == "isize" {
+                push_i64_dec(mut out, cell.(f).to_i64())
+            } else if f.ty == "u8" || f.ty == "u16" || f.ty == "u32" || f.ty == "u64" || f.ty == "usize" {
+                push_u64_dec(mut out, cell.(f).to_u64())
+            } else if f.ty == "f64" {
+                push_json_float(mut out, cell.(f), 17i32)?
+            } else if f.ty == "f32" {
+                push_json_float(mut out, cell.(f).to_f64(), 9i32)?
+            } else { return Err(.UnsupportedField) }
+        } else { return Err(.UnsupportedField) }
+    }
+    Ok(())
+}
+
+fn encode_list<T>(mut out: String, values: [T]) -> Result<(), JsonEncodeError> {
+    out.push_str("[")
+    for i in 0usize..values.len() {
+        if i != 0usize { out.push_str(",") }
+        encode_element(mut out, values[i])?
+    }
+    out.push_str("]")
+    Ok(())
+}
+
+fn encode_strings(mut out: String, values: [String]) {
+    out.push_str("[")
+    for i in 0usize..values.len() {
+        if i != 0usize { out.push_str(",") }
+        push_json_escaped(mut out, values[i].as_str())
+    }
+    out.push_str("]")
+}
+
+fn encode_optional_text(mut out: String, value: Option<view String>) {
+    if let Some(item) = value { push_json_escaped(mut out, item.as_str()) }
+    else { out.push_str("null") }
+}
+
+fn encode_optional<T>(mut out: String, value: Option<T>) -> Result<(), JsonEncodeError> {
+    if let Some(item) = value { encode_element(mut out, item)? }
+    else { out.push_str("null") }
+    Ok(())
+}
+
+fn encode_object<T>(mut out: String, val: T) -> Result<(), JsonEncodeError> {
+    out.push_str("{")
     let mut first = true
     comptime for f in T.fields {
-        if !first {
-            out.push_str(",")
-        }
+        if !first { out.push_str(",") }
         first = false
-        out.push_str("\"")
-        out.push_str(f.name)
-        out.push_str("\":")
-        if f.ty == "bool" {
-            if val.(f) {
-                out.push_str("true")
-            } else {
-                out.push_str("false")
-            }
-        } else if f.ty == "i32" {
-            let v: i32 = val.(f)
-            if v < 0i32 {
-                out.push_str("-")
-                let m = 0i64.wrapping_sub(v.to_i64())
-                push_u64_dec(mut out, m.to_u64())
-            } else {
-                push_u64_dec(mut out, v.to_u64())
-            }
-        } else if f.ty == "u32" {
-            push_u64_dec(mut out, val.(f).to_u64())
-        } else if f.ty == "u64" {
-            push_u64_dec(mut out, val.(f))
-        } else if f.ty == "i64" {
-            let v: i64 = val.(f)
-            if v < 0i64 {
-                out.push_str("-")
-                push_u64_dec(mut out, abs_i64_u64(v))
-            } else {
-                push_u64_dec(mut out, v.to_u64())
-            }
-        } else if f.ty == "String" {
+        push_json_escaped(mut out, f.name)
+        out.push_str(":")
+        if f.ty == "String" {
             push_json_escaped(mut out, val.(f).as_str())
+        } else if f.is_vector || f.is_array {
+            if f.element_ty == "String" { encode_strings(mut out, val.(f)) }
+            else { encode_list(mut out, val.(f))? }
+        } else if f.is_option {
+            if f.element_ty == "String" { encode_optional_text(mut out, val.(f).as_view()) }
+            else if f.is_copy { encode_optional(mut out, val.(f))? }
+            else { return Err(.UnsupportedField) }
+        } else {
+            encode_element(mut out, val.(f))?
         }
     }
     out.push_str("}")
-    out
+    Ok(())
 }
 
-fn push_hex_nibble(mut out: String, n: u8) {
-    if n == 0u8 { out.push_str("0") }
-    else if n == 1u8 { out.push_str("1") }
-    else if n == 2u8 { out.push_str("2") }
-    else if n == 3u8 { out.push_str("3") }
-    else if n == 4u8 { out.push_str("4") }
-    else if n == 5u8 { out.push_str("5") }
-    else if n == 6u8 { out.push_str("6") }
-    else if n == 7u8 { out.push_str("7") }
-    else if n == 8u8 { out.push_str("8") }
-    else if n == 9u8 { out.push_str("9") }
-    else if n == 10u8 { out.push_str("a") }
-    else if n == 11u8 { out.push_str("b") }
-    else if n == 12u8 { out.push_str("c") }
-    else if n == 13u8 { out.push_str("d") }
-    else if n == 14u8 { out.push_str("e") }
-    else { out.push_str("f") }
+/// Encode nested records, unit variants by name, arrays, vectors and options.
+/// Primitives include booleans, integers, finite floats and owned strings.
+/// A failure discards the partial output, including any preceding valid members.
+pub fn try_json_encode_struct<T>(val: T) -> Result<String, JsonEncodeError> {
+    let mut out = String.new()
+    encode_object(mut out, val)?
+    Ok(out)
+}
+
+/// Encode a supported record. Use try_json_encode_struct to handle errors
+/// explicitly when a schema or a floating-point value may be unsupported.
+pub fn json_encode_struct<T>(val: T) -> String {
+    let Ok(out) = try_json_encode_struct(val) else { assert false; return String.new() }
+    out
 }
 
 fn push_json_escaped(mut out: String, s: str) {
@@ -171,8 +384,8 @@ fn push_json_escaped(mut out: String, s: str) {
                 out.push_str("\\t")
             } else {
                 out.push_str("\\u00")
-                push_hex_nibble(mut out, (b >> 4u32) & 15u8)
-                push_hex_nibble(mut out, b & 15u8)
+                push_digit(mut out, (b >> 4u32).to_usize())
+                push_digit(mut out, (b & 15u8).to_usize())
             }
             run_start = i + 1usize
         }
@@ -191,10 +404,149 @@ fn hex_val(b: u8) -> Result<u8, FmtError> {
     else { Err(FmtError.BufferTooSmall) }
 }
 
-const JSON_CTRL_LUT: str = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f"
+fn json_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
 
-fn unescape_json_str(s: str) -> Result<String, FmtError> {
-    let t = s.trim()
+fn json_integer(s: str) -> bool {
+    let mut i = if s.starts_with("-") { 1usize } else { 0usize }
+    if i >= s.len() { return false }
+    if s[i] == 48u8 { return i + 1usize == s.len() }
+    while i < s.len() {
+        if !json_digit(s[i]) { return false }
+        i += 1usize
+    }
+    true
+}
+
+// Shift the exact decimal until its integer part fits the destination
+// significand. Stop at the minimum exponent for subnormals. Round once,
+// directly to binary32 or binary64, to avoid double rounding.
+fn decimal_float(mut dec: JsonDecimal, single: bool) -> Result<f64, FmtError> {
+    let width = if single { 7i32 } else { 16i32 }
+    let low = if single { 8388608u64 } else { 4503599627370496u64 }
+    let min_exponent = if single { -149i32 } else { -1074i32 }
+    let max_exponent = if single { 104i32 } else { 971i32 }
+    let mut exponent = 0i32
+    loop {
+        let point = dec.len() + dec.exp
+        if point > width + 1i32 {
+            let shift = 3i32 * (point - width - 1i32)
+            dec.scale_binary(-shift)
+            exponent += shift
+        } else if point < width && exponent > min_exponent {
+            let needed = 3i32 * (width - point)
+            let shift = if needed > exponent - min_exponent { exponent - min_exponent } else { needed }
+            dec.scale_binary(shift)
+            exponent -= shift
+        } else {
+            if point < 0i32 { return Ok(0.0f64) }
+            let n = dec.significand(point, false)
+            if n >= low * 2u64 {
+                dec.scale_binary(-1i32)
+                exponent += 1i32
+            } else if n < low && exponent > min_exponent {
+                dec.scale_binary(1i32)
+                exponent -= 1i32
+            } else {
+                if exponent > max_exponent { return Err(FmtError.BufferTooSmall) }
+                let rounded = dec.significand(point, true)
+                if rounded == low * 2u64 && exponent == max_exponent {
+                    return Err(FmtError.BufferTooSmall)
+                }
+                let mut x = rounded.to_f64()
+                while exponent > 0i32 {
+                    x *= 2.0f64
+                    exponent -= 1i32
+                }
+                while exponent < 0i32 {
+                    x *= 0.5f64
+                    exponent += 1i32
+                }
+                return Ok(x)
+            }
+        }
+    }
+}
+
+fn parse_json_float(s: str, single: bool) -> Result<f64, FmtError> {
+    let negative = s.starts_with("-")
+    let mut i = if negative { 1usize } else { 0usize }
+    if i >= s.len() || !json_digit(s[i]) { return Err(FmtError.BufferTooSmall) }
+    if s[i] == 48u8 && i + 1usize < s.len() && json_digit(s[i + 1usize]) {
+        return Err(FmtError.BufferTooSmall)
+    }
+    let mut dec = JsonDecimal.new(0u64)
+    let mut digits = 0i32
+    let mut power = 0i64
+    let mut fractional = false
+    while i < s.len() {
+        if s[i] == 46u8 && !fractional {
+            fractional = true
+            i += 1usize
+            if i >= s.len() || !json_digit(s[i]) { return Err(FmtError.BufferTooSmall) }
+        } else if json_digit(s[i]) {
+            let digit = (s[i] - 48u8).to_u64()
+            if fractional { power -= 1i64 }
+            if digits >= 800i32 {
+                if digit != 0u64 { dec.sticky = true }
+                power += 1i64
+            } else if digits > 0i32 || digit != 0u64 {
+                dec.mul_add(10u64, digit)
+                digits += 1i32
+            }
+            i += 1usize
+        } else { break }
+    }
+    if i < s.len() && (s[i] == 69u8 || s[i] == 101u8) {
+        i += 1usize
+        let neg_exp = i < s.len() && s[i] == 45u8
+        if neg_exp || (i < s.len() && s[i] == 43u8) { i += 1usize }
+        if i >= s.len() { return Err(FmtError.BufferTooSmall) }
+        let mut exponent = 0i64
+        while i < s.len() {
+            if !json_digit(s[i]) { return Err(FmtError.BufferTooSmall) }
+            if exponent < 10000000000i64 {
+                exponent = exponent * 10i64 + (s[i] - 48u8).to_i64()
+            }
+            i += 1usize
+        }
+        if neg_exp { power -= exponent } else { power += exponent }
+    }
+    if i != s.len() { return Err(FmtError.BufferTooSmall) }
+    let point = digits.to_i64() + power
+    if digits == 0i32 || point < -323i64 {
+        if negative { return Ok(-0.0f64) }
+        return Ok(0.0f64)
+    }
+    if point > 309i64 { return Err(FmtError.BufferTooSmall) }
+    dec.exp = power.to_i32()
+    let value = decimal_float(mut dec, single)?
+    if negative { Ok(-value) } else { Ok(value) }
+}
+
+fn json_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+fn trim_json(s: str) -> str {
+    let start = skip_ws(s)
+    let mut end = s.len()
+    while start < end && json_ws(s[end - 1usize]) { end -= 1usize }
+    s[start..end]
+}
+
+fn json_hex_quad(s: str, start: usize) -> Result<u32, FmtError> {
+    if s.len() - start < 4usize { return Err(FmtError.BufferTooSmall) }
+    let mut v = 0u32
+    for i in start..(start + 4usize) {
+        let h = hex_val(s[i])?
+        v = v * 16u32 + h.to_u32()
+    }
+    Ok(v)
+}
+
+fn unescape_json_str(t: str) -> Result<String, FmtError> {
     let n = t.len()
     if n < 2usize || t[0usize] != 34u8 || t[n - 1usize] != 34u8 {
         return Err(FmtError.BufferTooSmall)
@@ -205,125 +557,408 @@ fn unescape_json_str(s: str) -> Result<String, FmtError> {
     let mut i = 0usize
     let mut run_start = 0usize
     while i < blen {
+        if body[i] < 32u8 || body[i] == 34u8 { return Err(FmtError.BufferTooSmall) }
         if body[i] == 92u8 {
-            if i > run_start {
-                out.push_str(body[run_start..i])
-            }
-            if i + 1usize >= blen {
-                return Err(FmtError.BufferTooSmall)
-            }
+            if i > run_start { out.push_str(body[run_start..i]) }
+            if i + 1usize >= blen { return Err(FmtError.BufferTooSmall) }
             let esc = body[i + 1usize]
-            if esc == 34u8 { out.push_str("\""); i += 2usize }
-            else if esc == 92u8 { out.push_str("\\"); i += 2usize }
-            else if esc == 110u8 { out.push_str("\n"); i += 2usize }
-            else if esc == 114u8 { out.push_str("\r"); i += 2usize }
-            else if esc == 116u8 { out.push_str("\t"); i += 2usize }
+            i += 2usize
+            if esc == 34u8 { out.push_str("\"") }
+            else if esc == 92u8 { out.push_str("\\") }
+            else if esc == 47u8 { out.push_str("/") }
+            else if esc == 98u8 { out.push_str("\x08") }
+            else if esc == 102u8 { out.push_str("\x0c") }
+            else if esc == 110u8 { out.push_str("\n") }
+            else if esc == 114u8 { out.push_str("\r") }
+            else if esc == 116u8 { out.push_str("\t") }
             else if esc == 117u8 {
-                if i + 5usize >= blen {
-                    return Err(FmtError.BufferTooSmall)
+                let mut cp = json_hex_quad(body, i)?
+                i += 4usize
+                if cp >= 55296u32 && cp < 56320u32 {
+                    if blen - i < 6usize || body[i] != 92u8 || body[i + 1usize] != 117u8 {
+                        return Err(FmtError.BufferTooSmall)
+                    }
+                    let trail = json_hex_quad(body, i + 2usize)?
+                    if trail < 56320u32 || trail >= 57344u32 { return Err(FmtError.BufferTooSmall) }
+                    cp = 65536u32 + (cp - 55296u32) * 1024u32 + (trail - 56320u32)
+                    i += 6usize
                 }
-                let h0 = hex_val(body[i + 2usize])?
-                let h1 = hex_val(body[i + 3usize])?
-                let h2 = hex_val(body[i + 4usize])?
-                let h3 = hex_val(body[i + 5usize])?
-                let cp = (h0.to_u32() << 12u32) | (h1.to_u32() << 8u32) | (h2.to_u32() << 4u32) | h3.to_u32()
-                if cp < 32u32 {
-                    let k = cp.to_usize()
-                    out.push_str(JSON_CTRL_LUT[k..(k + 1usize)])
-                } else {
-                    return Err(FmtError.BufferTooSmall)
-                }
-                i += 6usize
-            } else {
-                return Err(FmtError.BufferTooSmall)
-            }
+                if !out.push_scalar(cp) { return Err(FmtError.BufferTooSmall) }
+            } else { return Err(FmtError.BufferTooSmall) }
             run_start = i
-        } else {
-            i += 1usize
-        }
+        } else { i += 1usize }
     }
-    if blen > run_start {
-        out.push_str(body[run_start..blen])
-    }
+    if blen > run_start { out.push_str(body[run_start..blen]) }
     Ok(out)
 }
 
-fn split_outside_quotes(s: str, sep: u8) -> Option<(str, str)> {
-    let n = s.len()
-    let mut i = 0usize
-    let mut in_str = false
+fn split_member(s: str, sep: u8) -> Option<(str, str)> {
+    let mut depth = 0usize
+    let mut quoted = false
     let mut escaped = false
-    while i < n {
+    for i in 0usize..s.len() {
         let b = s[i]
-        if in_str {
-            if escaped {
-                escaped = false
-            } else if b == 92u8 {
-                escaped = true
-            } else if b == 34u8 {
-                in_str = false
-            }
-        } else if b == 34u8 {
-            in_str = true
-        } else if b == sep {
-            return Some((s[0usize..i], s[(i + 1usize)..n]))
+        if quoted {
+            if escaped { escaped = false }
+            else if b == 92u8 { escaped = true }
+            else if b == 34u8 { quoted = false }
+        } else if b == 34u8 { quoted = true }
+        else if b == 123u8 || b == 91u8 { depth += 1usize }
+        else if (b == 125u8 || b == 93u8) && depth > 0usize { depth -= 1usize }
+        else if b == sep && depth == 0usize {
+            return Some((s[0usize..i], s[(i + 1usize)..s.len()]))
         }
-        i += 1usize
     }
     None
 }
 
-fn decode_json_entry<T>(raw_entry: str, mut out: T) -> Result<(), FmtError> {
-    let entry = raw_entry.trim()
-    if let Some((raw_k, raw_v)) = split_outside_quotes(entry, 58u8) {
-        let key = unescape_json_str(raw_k)?
-        let val = raw_v.trim()
+/// A schema error points at the first byte of the unexpected key or value.
+/// A missing field points at the closing brace of its enclosing object.
+@copy
+pub enum JsonDecodeKind {
+    Syntax,
+    ExpectedObject,
+    ExpectedArray,
+    InvalidValue,
+    InvalidString,
+    NumericRange,
+    DuplicateField,
+    UnknownField,
+    MissingField,
+    UnknownVariant,
+    ArrayLength,
+    DepthLimit,
+    UnsupportedField,
+}
+
+pub struct JsonDecodeError {
+    pub kind: JsonDecodeKind,
+    pub path: String,
+    pub byte_offset: usize,
+}
+
+fn skip_ws(s: str) -> usize {
+    let mut start = 0usize
+    while start < s.len() && json_ws(s[start]) { start += 1usize }
+    start
+}
+
+fn field_path(mut error: JsonDecodeError, parent: str, key: str) {
+    error.path.clear()
+    error.path.push_str(parent)
+    error.path.push_str(".")
+    error.path.push_str(key)
+}
+
+fn decode_variant<T>(src: str, mut out: T, apply: bool) -> Result<(), FmtError> {
+    let name = unescape_json_str(src)?
+    comptime for v in T.variants {
+        if name == v.name {
+            let Some(unit) = v.make_unit() else { return Err(FmtError.BufferTooSmall) }
+            if apply { out = unit }
+            return Ok(())
+        }
+    }
+    Err(FmtError.BufferTooSmall)
+}
+
+// Keep the temporary uninitialized until its exact element type has parsed.
+struct JsonSlot<T> { value: Option<T> }
+
+fn decode_vector_value<T>(src: str, mut slot: Option<Vec<T>>, mut error: JsonDecodeError, depth: usize) -> Result<(), FmtError> {
+    let mut items: Vec<T> = Vec.new()
+    decode_list(src, mut items, true, mut error, depth + 1usize)?
+    slot = Some(items)
+    Ok(())
+}
+
+/// Supply a valid fresh value for decoding an owned record. Every field
+/// will be replaced from JSON. Constructors should have no side effects,
+/// since in-place decoding validates a record before applying it.
+pub trait JsonRecord {
+    fn new_record() -> Self
+}
+
+fn decode_new_record<T: JsonRecord>(src: str, mut slot: Option<T>, mut error: JsonDecodeError, depth: usize) -> Result<(), FmtError> {
+    let mut value = T.new_record()
+    let path = error.path.as_str().to_string()
+    decode_object(src, mut value, true, mut error, path.as_str(), depth + 1usize)?
+    slot = Some(value)
+    Ok(())
+}
+
+fn decode_element<T>(src: str, mut slot: JsonSlot<T>, mut error: JsonDecodeError, depth: usize) -> Result<(), FmtError> {
+    comptime for item in JsonCell<T>.fields {
+        if item.is_struct {
+            comptime for f in JsonSlot<T>.fields {
+                decode_new_record(src, mut slot.(f), mut error, depth)?
+            }
+            return Ok(())
+        } else if item.is_vector {
+            comptime for f in JsonSlot<T>.fields {
+                decode_vector_value(src, mut slot.(f), mut error, depth)?
+            }
+            return Ok(())
+        } else if item.is_enum {
+            let name = unescape_json_str(src)?
+            comptime for variant in T.variants {
+                if name == variant.name {
+                    let Some(unit) = variant.make_unit() else { return Err(FmtError.BufferTooSmall) }
+                    slot.value = Some(unit)
+                    return Ok(())
+                }
+            }
+            return Err(FmtError.BufferTooSmall)
+        }
+    }
+    comptime for f in JsonSlot<T>.fields {
+        if f.element_ty == "String" {
+            let text = unescape_json_str(src)?
+            slot.(f) = Some(text)
+        } else if f.element_ty == "bool" {
+            if src != "false" && src != "true" { return Err(FmtError.BufferTooSmall) }
+            slot.(f) = Some(src == "true")
+        } else if f.element_ty == "f64" {
+            let x = parse_json_float(src, false)?
+            slot.(f) = Some(x)
+        } else if f.element_ty == "f32" {
+            let x = parse_json_float(src, true)?
+            slot.(f) = Some(x.to_f32())
+        } else {
+            if !json_integer(src) { return Err(FmtError.BufferTooSmall) }
+            if f.element_ty == "i8" || f.element_ty == "u8" || f.element_ty == "i16" || f.element_ty == "u16" ||
+               f.element_ty == "i32" || f.element_ty == "u32" || f.element_ty == "i64" || f.element_ty == "u64" ||
+               f.element_ty == "usize" || f.element_ty == "isize" {
+                let x = src.parse.<T>()?
+                slot.(f) = Some(x)
+            } else { return Err(FmtError.BufferTooSmall) }
+        }
+    }
+    Ok(())
+}
+
+fn decode_optional<T>(src: str, mut out: Option<T>, apply: bool, mut error: JsonDecodeError, depth: usize) -> Result<(), FmtError> {
+    let mut slot: JsonSlot<T> = JsonSlot { value: None }
+    if src != "null" { decode_element(src, mut slot, mut error, depth)? }
+    if apply { out = slot.value }
+    Ok(())
+}
+
+fn decode_list<T>(src: str, mut out: Vec<T>, apply: bool, mut error: JsonDecodeError, depth: usize) -> Result<(), FmtError> {
+    if depth > 64usize {
+        error.kind = .DepthLimit
+        return Err(FmtError.BufferTooSmall)
+    }
+    let n = src.len()
+    let base = error.byte_offset
+    error.kind = .ExpectedArray
+    if n < 2usize || src[0usize] != 91u8 || src[n - 1usize] != 93u8 {
+        return Err(FmtError.BufferTooSmall)
+    }
+    if apply { out.clear() }
+    let mut rest = trim_json(src[1usize..(n - 1usize)])
+    let mut offset = base + 1usize + skip_ws(src[1usize..(n - 1usize)])
+    let mut index = 0usize
+    while rest.len() != 0usize {
+        let mut entry = rest
+        let mut advance = rest.len()
+        if let Some((head, tail)) = split_member(rest, 44u8) {
+            entry = head
+            advance = head.len() + 1usize
+            if trim_json(tail).len() == 0usize {
+                error.kind = .Syntax
+                error.byte_offset = offset + head.len()
+                return Err(FmtError.BufferTooSmall)
+            }
+        }
+        let mut slot: JsonSlot<T> = JsonSlot { value: None }
+        error.byte_offset = offset
+        error.kind = .InvalidValue
+        let prefix = error.path.len()
+        if let Err(e) = decode_element(trim_json(entry), mut slot, mut error, depth) {
+            // Insert the outer index before the suffix built by inner lists.
+            let previous = error.path.as_str()
+            let mut path = previous[0usize..prefix].to_string()
+            path.push_str("[")
+            push_u64_dec(mut path, index.to_u64())
+            path.push_str("]")
+            path.push_str(previous[prefix..previous.len()])
+            error.path = path
+            return Err(e)
+        }
+        index += 1usize
+        if apply {
+            let Some(item) = slot.value else { return Err(FmtError.BufferTooSmall) }
+            out.push(item)
+        }
+        let next = rest[advance..rest.len()]
+        offset += advance + skip_ws(next)
+        rest = trim_json(next)
+    }
+    Ok(())
+}
+
+fn decode_array<T>(src: str, mut out: [T], apply: bool, mut error: JsonDecodeError, depth: usize) -> Result<(), FmtError> {
+    let mut parsed: Vec<T> = Vec.new()
+    let base = error.byte_offset
+    decode_list(src, mut parsed, true, mut error, depth)?
+    error.kind = .ArrayLength
+    error.byte_offset = base
+    if parsed.len() != out.len() { return Err(FmtError.BufferTooSmall) }
+    if apply {
+        while parsed.len() != 0usize {
+            let Some(item) = parsed.pop() else { return Err(FmtError.BufferTooSmall) }
+            out[parsed.len()] = item
+        }
+    }
+    Ok(())
+}
+
+fn decode_integer<T>(src: str, mut out: T, apply: bool) -> Result<(), FmtError> {
+    let x = src.parse.<T>()?
+    if apply { out = x }
+    Ok(())
+}
+
+fn decode_object<T>(src: str, mut out: T, apply: bool, mut error: JsonDecodeError, parent: str, depth: usize) -> Result<(), FmtError> {
+    if depth > 64usize {
+        error.kind = .DepthLimit
+        return Err(FmtError.BufferTooSmall)
+    }
+    let base = error.byte_offset
+    error.kind = .ExpectedObject
+    let n = src.len()
+    if n < 2usize || src[0usize] != 123u8 || src[n - 1usize] != 125u8 {
+        return Err(FmtError.BufferTooSmall)
+    }
+    let mut rest = trim_json(src[1usize..(n - 1usize)])
+    let mut seen: Vec<bool> = Vec.new()
+    comptime for f in T.fields { seen.push(false) }
+    let mut offset = base + 1usize + skip_ws(src[1usize..(n - 1usize)])
+    while rest.len() > 0usize {
+        error.kind = .Syntax
+        error.byte_offset = offset
+        let mut entry = rest
+        let mut advance = rest.len()
+        if let Some((head, tail)) = split_member(rest, 44u8) {
+            entry = head
+            advance = head.len() + 1usize
+            if trim_json(tail).len() == 0usize {
+                error.kind = .Syntax
+                error.byte_offset = offset + head.len()
+                return Err(FmtError.BufferTooSmall)
+            }
+        }
+        let Some((raw_key, raw_value)) = split_member(entry, 58u8) else { return Err(FmtError.BufferTooSmall) }
+        let key = unescape_json_str(trim_json(raw_key))?
+        if parent.len() > 0usize { field_path(mut error, parent, key.as_str()) }
+        let val = trim_json(raw_value)
+        let mut found = false
         comptime for f in T.fields {
             if key == f.name {
+                if seen[f.index] {
+                    error.kind = .DuplicateField
+                    return Err(FmtError.BufferTooSmall)
+                }
+                error.byte_offset = offset + raw_key.len() + 1usize + skip_ws(raw_value)
+                error.kind = .InvalidValue
+                seen[f.index] = true
+                found = true
                 if f.ty == "bool" {
-                    out.(f) = val.parse.<bool>()?
-                } else if f.ty == "i32" {
-                    out.(f) = val.parse.<i32>()?
-                } else if f.ty == "u32" {
-                    out.(f) = val.parse.<u32>()?
-                } else if f.ty == "i64" {
-                    out.(f) = val.parse.<i64>()?
-                } else if f.ty == "u64" {
-                    out.(f) = val.parse.<u64>()?
+                    if val != "false" && val != "true" { return Err(FmtError.BufferTooSmall) }
+                    if apply { out.(f) = val == "true" }
                 } else if f.ty == "f64" {
-                    out.(f) = val.parse.<f64>()?
+                    let x = parse_json_float(val, false)?
+                    if apply { out.(f) = x }
+                } else if f.ty == "f32" {
+                    let x = parse_json_float(val, true)?
+                    if apply { out.(f) = x.to_f32() }
                 } else if f.ty == "String" {
-                    out.(f) = unescape_json_str(val)?
+                    error.kind = .InvalidString
+                    let text = unescape_json_str(val)?
+                    if apply { out.(f) = text }
+                } else if f.is_vector {
+                    decode_list(val, mut out.(f), apply, mut error, depth + 1usize)?
+                } else if f.is_array {
+                    decode_array(val, mut out.(f), apply, mut error, depth + 1usize)?
+                } else if f.is_option {
+                    decode_optional(val, mut out.(f), apply, mut error, depth)?
+                } else if f.is_enum {
+                    error.kind = .UnknownVariant
+                    decode_variant(val, mut out.(f), apply)?
+                } else if f.is_struct {
+                    let path = error.path.as_str().to_string()
+                    decode_object(val, mut out.(f), apply, mut error, path.as_str(), depth + 1usize)?
+                } else if f.ty == "i8" || f.ty == "u8" || f.ty == "i16" || f.ty == "u16" ||
+                          f.ty == "i32" || f.ty == "u32" || f.ty == "i64" || f.ty == "u64" ||
+                          f.ty == "isize" || f.ty == "usize" {
+                    if !json_integer(val) { return Err(FmtError.BufferTooSmall) }
+                    error.kind = .NumericRange
+                    decode_integer(val, mut out.(f), apply)?
+                } else {
+                    error.kind = .UnsupportedField
+                    return Err(FmtError.BufferTooSmall)
                 }
             }
         }
-        Ok(())
-    } else {
-        Err(FmtError.BufferTooSmall)
+        if !found {
+            error.kind = .UnknownField
+            return Err(FmtError.BufferTooSmall)
+        }
+        let next = rest[advance..rest.len()]
+        offset += advance + skip_ws(next)
+        rest = trim_json(next)
     }
+    comptime for f in T.fields {
+        if !seen[f.index] {
+            error.kind = .MissingField
+            error.byte_offset = base + n - 1usize
+            field_path(mut error, parent, f.name)
+            return Err(FmtError.BufferTooSmall)
+        }
+    }
+    Ok(())
+}
+
+fn decode_passes<T>(src: str, mut out: T, mut error: JsonDecodeError, root: str) -> Result<(), FmtError> {
+    let obj = trim_json(src)
+    error.byte_offset = skip_ws(src)
+    decode_object(obj, mut out, false, mut error, root, 1usize)?
+    error.byte_offset = skip_ws(src)
+    decode_object(obj, mut out, true, mut error, "", 1usize)
+}
+
+/// Construct a fresh record in one pass. The caller receives it only after
+/// the entire input has been checked. No partially decoded value escapes.
+pub fn try_json_decode<T: JsonRecord>(src: str) -> Result<T, JsonDecodeError> {
+    let mut value = T.new_record()
+    let mut error = JsonDecodeError { kind: .Syntax, path: String.from("$"), byte_offset: skip_ws(src) }
+    if let Err(_) = decode_object(trim_json(src), mut value, true, mut error, "$", 1usize) {
+        return Err(error)
+    }
+    Ok(value)
+}
+
+/// Strict, transactional decoding. All keys, including optional ones, must
+/// appear exactly once. JSON null is accepted only for an Option field.
+pub fn try_json_decode_struct<T>(src: str, mut out: T) -> Result<(), JsonDecodeError> {
+    let mut error = JsonDecodeError { kind: .Syntax, path: String.from("$"), byte_offset: 0usize }
+    if let Err(_) = decode_passes(src, mut out, mut error, "$") { return Err(error) }
+    Ok(())
 }
 
 pub fn json_decode_struct<T>(src: str, mut out: T) -> Result<(), FmtError> {
-    let trimmed = src.trim()
-    let n = trimmed.len()
-    if n < 2usize || trimmed[0usize] != 123u8 || trimmed[n - 1usize] != 125u8 {
-        return Err(FmtError.BufferTooSmall)
-    }
-    let mut rest = trimmed[1usize..(n - 1usize)].trim()
-    if rest.len() == 0usize {
-        return Ok(())
-    }
-    loop {
-        if let Some((head, tail)) = split_outside_quotes(rest, 44u8) {
-            decode_json_entry(head, mut out)?
-            rest = tail
-        } else {
-            return decode_json_entry(rest, mut out)
-        }
-    }
+    let mut error = JsonDecodeError { kind: .Syntax, path: String.new(), byte_offset: 0usize }
+    decode_passes(src, mut out, mut error, "")
 }
 
+/// Copyable row convenience API. Use sql_scan_into for rows owning strings.
 pub fn sql_scan_row<T>(cells: [str], mut out: T) -> Result<T, FmtError> {
+    sql_scan_into(cells, mut out)?
+    Ok(out)
+}
+
+pub fn sql_scan_into<T>(cells: [str], mut out: T) -> Result<(), FmtError> {
     let mut idx = 0usize
     comptime for f in T.fields {
         if idx >= cells.len() {
@@ -347,7 +982,7 @@ pub fn sql_scan_row<T>(cells: [str], mut out: T) -> Result<T, FmtError> {
         }
         idx += 1usize
     }
-    Ok(out)
+    Ok(())
 }
 
 struct SerdeRow {
@@ -372,6 +1007,6 @@ test "serde comptime eq hash json sql" {
     let Ok(_) = json_decode_struct(tricky_enc.as_str(), mut tricky_dec) else { assert false; return }
     assert struct_eq(tricky, tricky_dec)
     let mut empty = SerdeRow { id: 0i32, active: false, label: String.from("") }
-    let Ok(row) = sql_scan_row(["42", "true", "hat"], mut empty) else { assert false; return }
-    assert row.id == 42i32 && row.active && row.label == "hat"
+    let Ok(_) = sql_scan_into(["42", "true", "hat"], mut empty) else { assert false; return }
+    assert empty.id == 42i32 && empty.active && empty.label == "hat"
 }

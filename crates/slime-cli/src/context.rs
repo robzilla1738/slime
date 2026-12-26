@@ -47,6 +47,7 @@ pub(crate) struct ContextReport {
     pub truncated: bool,
     pub definition: String,
     pub diagnostics: Vec<String>,
+    diagnostic_sites: Vec<DiagnosticSite>,
     pub referenced_types: Vec<String>,
     pub callers: Vec<String>,
     pub callees: Vec<String>,
@@ -132,10 +133,7 @@ fn parse_file_line(target: &str) -> Option<(&str, usize)> {
 fn load_into_db(path: &str) -> Result<(SlimeDb, Vec<FileId>), String> {
     let mut db = SlimeDb::new();
     let mut fids = Vec::new();
-    let p = Path::new(path);
-    if resolve_package_dir(path).is_some()
-        && db.load_workspace(p, TargetKind::Native).is_ok()
-    {
+    if resolve_package_dir(path).is_some_and(|dir| db.load_workspace(&dir, TargetKind::Native).is_ok()) {
         if let Some(ws) = db.workspace() {
             for pkg in ws.packages.values() {
                 let key = pkg
@@ -157,7 +155,8 @@ fn load_into_db(path: &str) -> Result<(SlimeDb, Vec<FileId>), String> {
     for file in files {
         let label = file.display().to_string();
         let src = read_source(&label)?;
-        let rep = db.set_file(label, &src);
+        let edition = slime_pkg::Manifest::source_edition(&file)?;
+        let rep = db.set_file_with_edition(label, &src, TargetKind::Native, edition);
         fids.push(rep.file);
     }
     Ok((db, fids))
@@ -169,7 +168,8 @@ fn collect_items(db: &SlimeDb, fids: &[FileId]) -> Vec<ItemSlice> {
         let Some(src) = db.source(fid) else { continue };
         let Some(path) = db.file_path(fid) else { continue };
         let sf = SourceFile::new(fid, path, src);
-        let parsed = slime_syntax::parse(fid, src);
+        let edition = db.hir(fid).map(|hir| hir.edition).unwrap_or_default();
+        let parsed = slime_syntax::parse_with_edition(fid, src, edition);
         for item in &parsed.module.items {
             collect_item(&sf, path, fid, item, None, &mut items);
         }
@@ -268,6 +268,72 @@ fn idiomatic_snippet(def_src: &str) -> String {
     }
 }
 
+#[derive(Clone, Debug)]
+struct DiagnosticSite {
+    diagnostic: usize,
+    style: &'static str,
+    file: String,
+    line: usize,
+    column: usize,
+    start: u32,
+    end: u32,
+    message: String,
+    excerpt: String,
+}
+
+impl DiagnosticSite {
+    fn json(&self) -> String {
+        format!(
+            r#"{{"diagnostic":{},"style":"{}","file":"{}","line":{},"column":{},"start_byte":{},"end_byte":{},"message":"{}","excerpt":"{}"}}"#,
+            self.diagnostic, self.style, json_escape(&self.file), self.line, self.column,
+            self.start, self.end, json_escape(&self.message), json_escape(&self.excerpt)
+        )
+    }
+}
+
+fn diagnostic_sites(
+    db: &SlimeDb,
+    diagnostics: &[&Diagnostic],
+    remaining: &mut usize,
+    truncated: &mut bool,
+) -> Vec<DiagnosticSite> {
+    let mut sites = Vec::new();
+    for (diagnostic, error) in diagnostics.iter().enumerate() {
+        for label in &error.labels {
+            if *remaining == 0 {
+                *truncated = true;
+                return sites;
+            }
+            let span = label.span;
+            let Some(file) = db.source_map().get(span.file) else { continue };
+            let Some(text) = file.source().get(span.start as usize..span.end as usize) else {
+                continue;
+            };
+            let start = file.line_col(span.start);
+            let site = DiagnosticSite {
+                diagnostic,
+                style: label.style.as_str(),
+                file: file.name().to_owned(),
+                line: start.line,
+                column: start.column,
+                start: span.start,
+                end: span.end,
+                message: label.message.clone(),
+                excerpt: truncate_to_tokens(text, 48),
+            };
+            let cost = estimate_tokens(&site.json()) + 1;
+            if cost > *remaining {
+                *truncated = true;
+                return sites;
+            }
+            *remaining -= cost;
+            *truncated |= site.excerpt.len() < text.len();
+            sites.push(site);
+        }
+    }
+    sites
+}
+
 fn format_diag_line(d: &Diagnostic) -> String {
     let code = d.code.map(|c| c.as_str()).unwrap_or("DIAG");
     let sugg = d
@@ -284,7 +350,7 @@ fn format_diag_line(d: &Diagnostic) -> String {
 }
 
 fn truncate_to_tokens(text: &str, max_tokens: usize) -> String {
-    let max_bytes = (max_tokens * 7) / 2;
+    let max_bytes = max_tokens.saturating_mul(7) / 2;
     if text.len() <= max_bytes {
         return text.to_owned();
     }
@@ -367,16 +433,17 @@ pub(crate) fn gather_context(
     // (a) Active diagnostics overlapping the chosen item (+ safe fixes).
     let mut diags = db.diagnostics(chosen.file);
     diags.extend(db.cross_pkg_diagnostics_for_file(chosen.file));
-    let diag_lines: Vec<String> = diags
+    let active: Vec<_> = diags
         .iter()
         .filter(|d| {
             d.primary_span().is_some_and(|sp| {
                 let s = sp.start as usize;
                 let e = sp.end as usize;
-                s <= chosen.byte_end && e >= chosen.byte_start
+                sp.file == chosen.file
+                    && s < chosen.byte_end
+                    && (e > chosen.byte_start || s == chosen.byte_start)
             })
         })
-        .map(format_diag_line)
         .collect();
 
     // (b) Transitive referenced struct/enum/trait/capability types from `FileIndex::deps`.
@@ -440,34 +507,32 @@ pub(crate) fn gather_context(
         }
     }
 
-    let snippet = idiomatic_snippet(&chosen.source);
-
-    // Strictly enforce `token_budget` in priority order: (a) def + diags, (b) types, (c) callers/callees, (d) snippet.
-    let mut used = 0usize;
-    let mut truncated = false;
-
-    let def_tokens = estimate_tokens(&chosen.source);
-    let definition = if def_tokens <= token_budget {
-        used += def_tokens;
-        chosen.source.clone()
-    } else {
-        truncated = true;
-        let t = truncate_to_tokens(&chosen.source, token_budget);
-        used += estimate_tokens(&t);
-        t
+    let snippet = match active.first().and_then(|d| d.code).map(|c| c.as_str()) {
+        Some("E0425") => "fn publish(ch: Chan<String>, take text: String) -> bool { ch.send(take text) }".to_owned(),
+        _ => idiomatic_snippet(&chosen.source),
     };
 
+    // Strictly enforce `token_budget` in priority order: (a) def + diags, (b) types, (c) callers/callees, (d) snippet.
+    let mut truncated = false;
+
+    // Reserve space for errors before truncating a long definition.
     let mut kept_diags = Vec::new();
-    for line in diag_lines {
-        let t = estimate_tokens(&line) + 1;
-        if used + t <= token_budget {
-            used += t;
-            kept_diags.push(line);
-        } else {
+    let mut remaining = token_budget;
+    for diagnostic in &active {
+        let line = format_diag_line(diagnostic);
+        let cost = estimate_tokens(&line) + 1;
+        if cost > remaining {
             truncated = true;
             break;
         }
+        remaining -= cost;
+        kept_diags.push(line);
     }
+    let definition = truncate_to_tokens(&chosen.source, remaining);
+    truncated |= definition.len() < chosen.source.len();
+    remaining -= estimate_tokens(&definition);
+    let sites = diagnostic_sites(&db, &active[..kept_diags.len()], &mut remaining, &mut truncated);
+    let mut used = token_budget - remaining;
 
     let mut kept_types = Vec::new();
     for ty in ref_types {
@@ -519,10 +584,11 @@ pub(crate) fn gather_context(
         file: chosen.file_path.clone(),
         line: chosen.line_start,
         token_budget,
-        estimated_tokens: used.min(token_budget),
+        estimated_tokens: used,
         truncated,
         definition,
         diagnostics: kept_diags,
+        diagnostic_sites: sites,
         referenced_types: kept_types,
         callers: kept_callers,
         callees: kept_callees,
@@ -543,8 +609,14 @@ pub(crate) fn render_human(r: &ContextReport) -> String {
     );
     if !r.diagnostics.is_empty() {
         out.push_str("\nDiagnostics:\n");
-        for d in &r.diagnostics {
+        for (index, d) in r.diagnostics.iter().enumerate() {
             out.push_str(&format!("  - {d}\n"));
+            for site in r.diagnostic_sites.iter().filter(|site| site.diagnostic == index) {
+                out.push_str(&format!(
+                    "    {} {}:{}:{}  {}  {:?}\n",
+                    site.style, site.file, site.line, site.column, site.message, site.excerpt
+                ));
+            }
         }
     }
     if !r.referenced_types.is_empty() {
@@ -579,7 +651,7 @@ pub(crate) fn render_json(r: &ContextReport) -> String {
             .join(",")
     };
     format!(
-        r#"{{"schema_version":1,"target":"{}","file":"{}","line":{},"token_budget":{},"estimated_tokens":{},"truncated":{},"definition":"{}","diagnostics":[{}],"referenced_types":[{}],"callers":[{}],"callees":[{}],"snippet":"{}"}}"#,
+        r#"{{"schema_version":1,"target":"{}","file":"{}","line":{},"token_budget":{},"estimated_tokens":{},"truncated":{},"definition":"{}","diagnostics":[{}],"diagnostic_sites":[{}],"referenced_types":[{}],"callers":[{}],"callees":[{}],"snippet":"{}"}}"#,
         json_escape(&r.target),
         json_escape(&r.file),
         r.line,
@@ -588,6 +660,7 @@ pub(crate) fn render_json(r: &ContextReport) -> String {
         r.truncated,
         json_escape(&r.definition),
         jlist(&r.diagnostics),
+        r.diagnostic_sites.iter().map(DiagnosticSite::json).collect::<Vec<_>>().join(","),
         jlist(&r.referenced_types),
         jlist(&r.callers),
         jlist(&r.callees),

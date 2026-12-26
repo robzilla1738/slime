@@ -1,6 +1,8 @@
-# Slime Specification — 00 · Overview and Design (v0.5)
+# Slime Specification — 00 · Overview and Design (compiler 0.0.6)
 
-This 6-chapter specification is the Slime v0.5 language contract (`<= 22 pages`). See [01 · Grammar and types](01-grammar-and-types.md), [02 · Memory, exclusivity, views, and `@linear`](02-memory-and-tables.md), [03 · CPU and GPU shaders](03-gpu-and-shaders.md), [04 · Capabilities, `.slimerun`, and verification](04-capabilities-and-worlds.md), and [05 · Interop, packages, cartridges, and CLI](05-interop-and-budgets.md).
+This specification covers compiler `0.0.6`. The language edition is set separately in each package’s `slime.toml`. Use `edition = "0.5"` for string interpolation. Omitting the edition or using the legacy value `"2026"` selects `"0.4"`. Keep the package’s own version independent of both settings.
+
+See [01 · Grammar and types](01-grammar-and-types.md), [02 · Memory, exclusivity, views, and `@linear`](02-memory-and-tables.md), [03 · CPU and GPU shaders](03-gpu-and-shaders.md), [04 · Capabilities, `.slimerun`, and verification](04-capabilities-and-worlds.md), and [05 · Interop, packages, cartridges, and CLI](05-interop-and-budgets.md).
 
 Slime is a **zero-GC, lifetime-free, data-oriented systems language** for sub-megabyte (`< 1,000,000 B`) interactive apps, unified CPU/GPU compute, real-time `@no_alloc` DSP, deterministic flight-recorded services, and drop-in Web, C, Swift, Rust, Windows MSVC, `AudioWorklet`, and CLAP engine cartridges from one codebase.
 

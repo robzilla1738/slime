@@ -1,0 +1,18 @@
+// Expand a back-reference. When length exceeds distance, newly copied
+// symbols become the source for the next part of the run.
+pub fn data_overlap(length: u32) -> u32 {
+    let mut output: Vec<u32> = Vec.new()
+    output.push(1u32)
+    output.push(2u32)
+    let distance = 2usize
+    let end = output.len()
+    let mut digits = 0u32
+    for i in 0u32..length {
+        let source = end - distance + i.to_usize()
+        assert source < end
+        let symbol = output[source]
+        output.push(symbol)
+        digits = 10u32 * digits + symbol
+    }
+    digits
+}

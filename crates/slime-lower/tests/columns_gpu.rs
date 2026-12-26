@@ -15,6 +15,11 @@ struct RecordingNullGpu {
 impl CapabilityProvider for RecordingNullGpu {
     fn call(&mut self, cap: &str, method: &str, args: &[Value]) -> Result<Value, TrapCode> {
         assert_eq!(cap, "Gpu");
+        match method {
+            "draw_instanced" => assert!(matches!(args, [Value::Unit, Value::Unit, _, _])),
+            "dispatch" => assert!(matches!(args, [Value::Unit, _, _])),
+            other => panic!("unexpected GPU method {other}"),
+        }
         let ref_count = args.iter().filter(|v| matches!(v, Value::Ref(_))).count();
         self.calls.push((method.to_string(), ref_count));
         Ok(Value::Unit)

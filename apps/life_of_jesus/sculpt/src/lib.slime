@@ -1,0 +1,159 @@
+//! Double-sided miniature geometry. Positions are in metres, pigments in sRGB.
+
+@copy
+pub struct Triangle {
+    pub a: vec3,
+    pub b: vec3,
+    pub c: vec3,
+    pub na: vec3,
+    pub nb: vec3,
+    pub nc: vec3,
+    pub pigment: vec3,
+}
+
+pub struct Mesh {
+    pub faces: Vec<Triangle>,
+}
+
+pub fn new_mesh() -> Mesh {
+    Mesh { faces: Vec.new() }
+}
+
+@export
+pub fn rgb(hex: i32) -> vec3 {
+    vec3((hex >> 16 & 255).to_f32(), (hex >> 8 & 255).to_f32(), (hex & 255).to_f32()) / 255.0
+}
+
+pub fn unit(v: vec3) -> vec3 {
+    v * (1.0 / max(v.dot(v), 0.000000000001).sqrt())
+}
+
+pub fn normal(a: vec3, b: vec3) -> vec3 {
+    unit(vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x))
+}
+
+pub fn smooth(mut mesh: Mesh, a: vec3, b: vec3, c: vec3, na: vec3, nb: vec3, nc: vec3, color: vec3) {
+    mesh.faces.push(Triangle { a, b, c, na, nb, nc, pigment: color })
+}
+
+pub fn tri(mut mesh: Mesh, a: vec3, b: vec3, c: vec3, color: vec3) {
+    let n = normal(b - a, c - a)
+    smooth(mut mesh, a, b, c, n, n, n, color)
+}
+
+pub fn quad(mut mesh: Mesh, a: vec3, b: vec3, c: vec3, d: vec3, color: vec3) {
+    tri(mut mesh, a, b, c, color)
+    tri(mut mesh, a, c, d, color)
+}
+
+pub fn block(mut mesh: Mesh, center: vec3, dimensions: vec3, color: vec3) {
+    let a = center - dimensions * 0.5
+    let x = vec3(dimensions.x, 0.0, 0.0)
+    let y = vec3(0.0, dimensions.y, 0.0)
+    let z = vec3(0.0, 0.0, dimensions.z)
+    let b = a + x + y + z
+    quad(mut mesh, a, a + x, a + x + y, a + y, color)
+    quad(mut mesh, a, a + y, a + y + z, a + z, color)
+    quad(mut mesh, a, a + z, a + z + x, a + x, color)
+    quad(mut mesh, b, b - y, b - y - x, b - x, color)
+    quad(mut mesh, b, b - z, b - z - y, b - y, color)
+    quad(mut mesh, b, b - x, b - x - z, b - z, color)
+}
+
+fn frustum(mut mesh: Mesh, a: vec3, b: vec3, ra: f32, rb: f32, color: vec3, sides: i32, capped: bool) {
+    let axis = b - a
+    let u = if abs(axis.y) < 0.95 * axis.len() {
+        normal(axis, vec3(0.0, 1.0, 0.0))
+    } else {
+        normal(axis, vec3(1.0, 0.0, 0.0))
+    }
+    let v = normal(axis, u)
+    let slope = axis * ((ra - rb) / max(axis.len_sq(), 0.0000001))
+    let mut prev = u
+    let mut na = unit(u + slope)
+    for i in 0..sides {
+        let angle = (i + 1).to_f32() * 6.2831853 / sides.to_f32()
+        let next = u * angle.cos() + v * angle.sin()
+        let nb = unit(next + slope)
+        let p = a + prev * ra
+        let q = a + next * ra
+        let r = b + next * rb
+        let s = b + prev * rb
+        if ra > 0.0 {
+            smooth(mut mesh, p, q, r, na, nb, nb, color)
+            if capped {
+                tri(mut mesh, a, q, p, color)
+            }
+        }
+        if rb > 0.0 {
+            smooth(mut mesh, p, r, s, na, nb, na, color)
+            if capped {
+                tri(mut mesh, b, s, r, color)
+            }
+        }
+        prev = next
+        na = nb
+    }
+}
+
+pub fn tube(mut mesh: Mesh, a: vec3, b: vec3, ra: f32, rb: f32, color: vec3, sides: i32) {
+    frustum(mut mesh, a, b, ra, rb, color, sides, false)
+}
+
+pub fn taper(mut mesh: Mesh, a: vec3, b: vec3, ra: f32, rb: f32, color: vec3, sides: i32) {
+    frustum(mut mesh, a, b, ra, rb, color, sides, true)
+}
+
+pub fn rod(mut mesh: Mesh, a: vec3, b: vec3, radius: f32, color: vec3) {
+    taper(mut mesh, a, b, radius, radius, color, 8)
+}
+
+fn ellipsoid(mut mesh: Mesh, center: vec3, radii: vec3, color: vec3, rings: i32) {
+    let mut lower = [vec3(0.0, -1.0, 0.0); 13]
+    let mut normals = lower
+    let inv = vec3(1.0 / radii.x, 1.0 / radii.y, 1.0 / radii.z)
+    for i in 0..rings {
+        let lat = 3.14159265 * ((i + 1).to_f32() / rings.to_f32() - 0.5)
+        let mut last = lower[0]
+        let mut last_n = normals[0]
+        for j in 0i32..13 {
+            let lon = j.to_f32() * 0.5235987756
+            let p = vec3(lon.cos() * lat.cos(), lat.sin(), lon.sin() * lat.cos())
+            let n = unit(p * inv)
+            if j > 0 {
+                let a = center + last * radii
+                let b = center + lower[j] * radii
+                let c = center + p * radii
+                let d = center + lower[j - 1] * radii
+                if i > 0 {
+                    smooth(mut mesh, a, b, c, last_n, normals[j], n, color)
+                }
+                if i + 1 < rings {
+                    smooth(mut mesh, a, c, d, last_n, n, normals[j - 1], color)
+                }
+            }
+            last = lower[j]
+            last_n = normals[j]
+            lower[j] = p
+            normals[j] = n
+        }
+    }
+}
+
+pub fn oval(mut mesh: Mesh, center: vec3, radii: vec3, color: vec3) {
+    ellipsoid(mut mesh, center, radii, color, 8)
+}
+
+pub fn ball(mut mesh: Mesh, center: vec3, radius: f32, color: vec3) {
+    ellipsoid(mut mesh, center, vec3(radius, radius, radius), color, 6)
+}
+
+test "miniature solids have complete caps" {
+    let mut m = new_mesh()
+    let center = vec3(0.0, 0.0, 0.0)
+    let white = rgb(0xffffff)
+    ball(mut m, center, 1.0, white)
+    assert m.faces.len() == 120usize
+    rod(mut m, center, white, 0.1, white)
+    assert m.faces.len() == 152usize
+}

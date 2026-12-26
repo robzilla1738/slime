@@ -6,6 +6,8 @@ an extracted Lens archive and the public checks. Keep this source directory,
 the reference solutions and the reviewer's inputs out of the participant
 environment.
 
+The [0.0.6 compatibility report](../../v06/w8/) compares the current public inventory with the preserved 0.4.0 inputs, including the two changed hashes. Historical results retain their original pins.
+
 ## Public control
 
 Use Node 22+, clang, clang++, wasm-ld, tar and TypeScript 5.9.3. Use a built

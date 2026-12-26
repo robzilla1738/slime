@@ -1,0 +1,38 @@
+{
+  "compiler": "0b78fffdfdf35e682bb1823bd62a4026a70961b1b4539701b7bee3ed28b96a7e",
+  "platform": "darwin",
+  "arch": "arm64",
+  "driver": "6c8c6ec38d87c477ecafd6a4dfdfaff29fe142c151ce7d1df64a328274355868",
+  "fixture": "393024a641eda97c46fc7505c9a62c76af7dfd3ad6abd94b5a515af14c05df0c",
+  "layoutDriver": "4f0f80843d46b6732157fcdfbf8d7a4b583f8a635fb7750f8f421f311d5396fa",
+  "rustDriver": "dea057df5553d2f79178c44d274377184dffc557eccbee098811588a62ab87a9",
+  "c": "bd591e7cdce2e9cc1e7a77eed19467e4267c6e17567a5a3fa3c00098ff600dc8",
+  "rust": "88871a65a84312b35dc44f7e8e7024df151c9f64281b0cfa4983623e24eebdb2",
+  "edits": 10000,
+  "baselines": 4,
+  "linked": 8804,
+  "diagnostics": 1200,
+  "interrupted": 2000,
+  "hits": 2000,
+  "layoutChanges": 6400,
+  "headers": {
+    "0": "3a7e5b0aa4866392086890db7cb5591714518ce86b644aee8e4d88138ed62655",
+    "1": "432e1f10784cfa09bb7befb095cf5c62c1c75972134f4323067c9f14e4c0c74d",
+    "2": "f301f1c1a08891f69da4820fff8983aa6ce7daee5aa91b390bc1af4bee54f06a"
+  },
+  "objects": {
+    "c": {
+      "0": "4170f2cf933acd8d6452b12d427fa5d57cd384b6d1b15e1cdee84d1bb96225ed",
+      "1": "f51a07e5461013110758b9ff0dccb55e4530d5e797fb124be336d5d33dbe956f",
+      "2": "a0cf1beb1e6431d58141d488105183378a2be49323d926b147cbb2c43daac379"
+    },
+    "rust": {
+      "0": "2815e5aad49ae19d41096847a3d2e8bbb6eebfff3a66cc63217c13e2764b1d08",
+      "1": "ffbb4a2d3cc942e2cbd37ca81f0d184353e97908d25c19adb97f9338ac6248d4",
+      "2": "eb2697a1c3a0fe2870cc12dae0d5fb8b71e53e1a6e3757d9f8488b4bcf869de0"
+    }
+  },
+  "distinctInputs": 8404,
+  "distinctArchives": 2406,
+  "outcomes": "29fdaec1724f2b437216b1e548cb7d605fe9949ba8cba5b12157ca68bcf72039"
+}

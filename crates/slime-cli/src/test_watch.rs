@@ -1,0 +1,915 @@
+//! Resident check and test runner. Reconcile the input digest before publishing results.
+//! A revision with unrecognized changes goes through normal package compilation.
+use crate::commands::{json_escape, TestProgram};
+use crate::source_watch::{revision, Change, Inputs, Notifications, Snapshot};
+use slime_diagnostics::FileId;
+use slime_mir::Span;
+use slime_pkg::Manifest;
+use slime_syntax::{lex, token::TokenKind};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+pub(crate) trait Revision {
+    fn inputs(&self) -> &Inputs;
+    fn into_inputs(self) -> Inputs;
+    fn patch(&mut self, files: Snapshot, watcher: Option<&mut Notifications>) -> Option<()>;
+    fn publish(&mut self, _file: &str) {}
+    fn rejection(&self, _json: bool) -> Option<String> {
+        None
+    }
+}
+
+impl Revision for TestProgram {
+    fn publish(&mut self, file: &str) {
+        if let Some((seed, cases)) = self.pending_empty.take() {
+            if let Err(error) = crate::test_plan::Plan::open(file, seed, cases)
+                .and_then(crate::test_plan::Plan::finish)
+            {
+                eprintln!("could not persist empty test suite: {error}");
+            }
+        }
+    }
+    fn into_inputs(self) -> Inputs {
+        self.inputs
+    }
+    fn inputs(&self) -> &Inputs {
+        &self.inputs
+    }
+    fn patch(&mut self, files: Snapshot, _: Option<&mut Notifications>) -> Option<()> {
+        if self.gpu.is_some() || self.mir.contains_secrets {
+            return None;
+        }
+        let edit = VerifiedEdit::read(&self.inputs, files)?;
+        let (id, path) = patch_revision(
+            &mut self.inputs,
+            &mut self.sources,
+            &mut self.mir,
+            edit,
+            WatchMode::Test,
+        )?;
+        self.bodies.invalidate(id);
+        if let Some(lock) = self.lockfile.as_mut() {
+            for p in &mut lock.packages {
+                let root = self.inputs.roots.get(&p.name)?;
+                if path.starts_with(root) {
+                    if p.trusted || p.git_rev.is_some() || p.ed25519_sig.is_some() {
+                        return None;
+                    }
+                    p.sha256 = self.inputs.package_digest(root, &self.sources)?;
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Tests,
+    Check,
+    Stdin,
+}
+
+// The writer fences a batch by sending "check" only after closing its files.
+// Bound the read even if a client forgets the delimiter. Leave subsequent
+// commands in Stdin's shared buffer so a pipelined request is never lost.
+fn requested() -> Result<bool, String> {
+    use std::io::{BufRead, Read, Write};
+    std::io::stdout().flush().map_err(|e| e.to_string())?;
+    let mut line = Vec::new();
+    std::io::stdin().lock().take(8).read_until(b'\n', &mut line)
+        .map_err(|e| format!("reading check request: {e}"))?;
+    match line.as_slice() {
+        b"" => Ok(false),
+        b"check\n" | b"check\r\n" => Ok(true),
+        _ => Err("slime check --stdin: expected check followed by a newline".to_owned()),
+    }
+}
+
+impl Mode {
+    fn wait(self, notifications: &mut Option<Notifications>, inputs: &Inputs) -> Result<Option<Change>, String> {
+        if self != Self::Stdin {
+            let watcher = notifications.as_mut().ok_or("watch initialization failed")?;
+            return Ok(Some(watcher.wait(inputs, self == Self::Check)));
+        }
+        if !requested()? {
+            return Ok(None);
+        }
+        let start = Instant::now();
+        Ok(Some(Change {
+            files: inputs.snapshot(),
+            wakeup: "stdin",
+            settle_ms: start.elapsed().as_secs_f64() * 1000.0,
+        }))
+    }
+}
+
+pub(crate) fn run<P: Revision>(
+    file: &str,
+    json: bool,
+    mode: Mode,
+    compile: impl Fn() -> Result<P, String>,
+    execute: impl Fn(&mut P, Instant, &mut String) -> Result<i32, String>,
+) -> Result<i32, String> {
+    let event = if mode == Mode::Tests { "tests" } else { "check" };
+    let mut resident: Option<P> = None;
+    let mut notifications: Option<Notifications> = None;
+    let mut previous: Option<Inputs> = None;
+    let mut error = None;
+    let mut generation = 0u64;
+    let mut retry = 100;
+    // Each wake belongs to one attempt. A superseded build or error retry
+    // must never report the previous edit's notification and patch costs.
+    let mut pending = Some(("startup", 0.0, 0.0));
+    loop {
+        let (wakeup, mut settle_ms, patch_ms) = pending.take().unwrap_or(("retry", 0.0, 0.0));
+        let start = Instant::now();
+        let incremental = resident.is_some();
+        let before = previous.as_ref().map(|inputs| revision(&inputs.snapshot()));
+        let mut program = match resident.take().map(Ok).unwrap_or_else(&compile) {
+            Ok(program) => program,
+            Err(message) => {
+                // An invalid edit can introduce a new import or a missing asset.
+                // Rediscover until the graph is valid, reporting each error once.
+                // A repair may touch many packages during one compile. Never
+                // report a diagnostic from a known mixed input snapshot.
+                if previous.as_ref().map(|i| revision(&i.snapshot())) != before {
+                    retry = 100;
+                    continue;
+                }
+                if mode == Mode::Stdin || error.as_ref() != Some(&(before, message.clone())) {
+                    generation += 1;
+                    if json {
+                        use slime_lsp::json::{parse_json, JsonValue};
+                        let details = match parse_json(&message) {
+                            Ok(JsonValue::Array(_)) => format!(r#""diagnostics":{message}"#),
+                            _ => format!(r#""message":"{}""#, json_escape(&message)),
+                        };
+                        let observed =
+                            before.map_or_else(|| "null".into(), |id| format!(r#""{id}""#));
+                        println!(
+                            r#"{{"event":"error","generation":{generation},"observed_revision":{observed},"file":"{}",{details}}}"#,
+                            json_escape(file)
+                        );
+                    } else {
+                        eprintln!("{message}");
+                    }
+                    error = Some((before, message));
+                    retry = 100;
+                }
+                if mode == Mode::Stdin {
+                    if !requested()? {
+                        return Ok(0);
+                    }
+                    pending = Some(("stdin", 0.0, 0.0));
+                    continue;
+                }
+                if let (Some(w), Some(inputs)) = (&mut notifications, &previous) {
+                    w.receive(inputs, Duration::from_millis(retry));
+                } else {
+                    std::thread::sleep(Duration::from_millis(retry));
+                }
+                retry = (retry * 2).min(2000);
+                continue;
+            }
+        };
+        previous = None;
+        if !incremental {
+            notifications = (mode != Mode::Stdin).then(|| Notifications::new(program.inputs()));
+            // Error recovery bypasses Notifications::wait because the graph
+            // may have changed. Give newly discovered inputs the same settling
+            // interval before accepting the repair, including an empty suite.
+            if error.is_some() && mode != Mode::Stdin {
+                let settle = Instant::now();
+                std::thread::sleep(crate::source_watch::SETTLE_TIME);
+                settle_ms += settle.elapsed().as_secs_f64() * 1000.0;
+            }
+            // Avoid executing a superseded suite and replacing saved verdicts.
+            // Still reconcile after execution to catch edits during a test.
+            if (event == "tests" || error.is_some())
+                && program.inputs().snapshot() != program.inputs().files
+            {
+                previous = Some(program.into_inputs());
+                continue;
+            }
+        }
+        let id = revision(&program.inputs().files);
+        if !json {
+            println!("revision {} ({id})", generation + 1);
+        }
+        if let Some(message) = program.rejection(json) {
+            // An invalid signature never becomes executable or reusable.
+            // Reconcile every input, even when only one event woke us up.
+            if program.inputs().snapshot() == program.inputs().files {
+                generation += 1;
+                if json {
+                    println!(
+                        r#"{{"event":"error","generation":{generation},"observed_revision":"{id}","file":"{}","incremental":true,"wakeup":"{wakeup}","settle_ms":{settle_ms:.3},"patch_ms":{patch_ms:.3},"diagnostics":{message}}}"#,
+                        json_escape(file)
+                    );
+                } else {
+                    eprintln!("{message}");
+                }
+            } else {
+                previous = Some(program.into_inputs());
+                continue;
+            }
+        } else {
+            let mut summary = String::new();
+            let execution = Instant::now();
+            let _code = execute(&mut program, start, &mut summary)?;
+            let execute_ms = execution.elapsed().as_secs_f64() * 1000.0;
+            let verify = Instant::now();
+            if program.inputs().snapshot() != program.inputs().files {
+                previous = Some(program.into_inputs());
+                continue;
+            }
+            program.publish(file);
+            error = None;
+            generation += 1;
+            if json {
+                let verify_ms = verify.elapsed().as_secs_f64() * 1000.0;
+                let body = summary.strip_prefix('{').ok_or("missing test summary")?;
+                println!(
+                    r#"{{"event":"{event}","generation":{generation},"revision":"{id}","incremental":{incremental},"wakeup":"{wakeup}","settle_ms":{settle_ms:.3},"patch_ms":{patch_ms:.3},"execute_ms":{execute_ms:.3},"reconcile_ms":{verify_ms:.3},{body}"#
+                );
+            }
+        }
+        let Some(change) = mode.wait(&mut notifications, program.inputs())? else {
+            return Ok(0);
+        };
+        let patch = Instant::now();
+        if change.files == program.inputs().files
+            || program.patch(change.files, notifications.as_mut()).is_some()
+        {
+            resident = Some(program);
+        } else {
+            previous = Some(program.into_inputs());
+        }
+        pending = Some((
+            change.wakeup,
+            change.settle_ms,
+            patch.elapsed().as_secs_f64() * 1000.0,
+        ));
+    }
+}
+
+// Move only complete source ranges outside the replacement. Any ambiguous
+// location forces normal compilation. A failed patch discards the resident
+// program before execution, including its partially shifted syntax and MIR.
+fn relocate_suffix(
+    mir: &mut slime_mir::Module,
+    replaced: Span,
+    new_end: u32,
+    skip: Option<slime_mir::FuncId>,
+) -> Option<()> {
+    if replaced.end == new_end {
+        return Some(());
+    }
+    let shift = |span: Span| -> Option<Span> {
+        if span.file != replaced.file || span.end <= replaced.start {
+            return Some(span);
+        }
+        let move_offset = |n: u32| n.checked_sub(replaced.end)?.checked_add(new_end);
+        Some(Span::new(
+            span.file,
+            move_offset(span.start)?,
+            move_offset(span.end)?,
+        ))
+    };
+    for f in &mut mir.functions {
+        if Some(f.id) == skip {
+            continue;
+        }
+        let old = f.span;
+        let next = shift(old)?;
+        if old != next && !f.relocate_source_spans_in_place(old, next) {
+            return None;
+        }
+    }
+    for global in &mut mir.globals {
+        global.span = shift(global.span)?;
+    }
+    // The VM looks up messages and embedded bytes by exact statement span.
+    fn rekey<T>(
+        map: &mut std::collections::BTreeMap<Span, T>,
+        shift: impl Fn(Span) -> Option<Span>,
+    ) -> Option<()> {
+        for (span, value) in std::mem::take(map) {
+            if map.insert(shift(span)?, value).is_some() {
+                return None;
+            }
+        }
+        Some(())
+    }
+    rekey(&mut mir.embedded_assets, shift)?;
+    rekey(&mut mir.assertion_messages, shift)
+}
+
+fn lower_closed_leaf(
+    module: &slime_syntax::ast::Module,
+    item: &slime_syntax::ast::Item,
+    func: &slime_mir::Function,
+) -> Option<(
+    slime_mir::Function,
+    std::collections::BTreeMap<Span, String>,
+)> {
+    let ast = slime_syntax::ast::Module {
+        edition: module.edition,
+        inner_docs: Vec::new(),
+        attrs: Vec::new(),
+        items: vec![item.clone()],
+        span: module.span,
+    };
+    let hir = slime_hir::lower_module(slime_hir::ModuleId(0), &ast);
+    if !hir.diagnostics.is_empty() || hir.fns.len() != 1 || hir.has_secrets {
+        return None;
+    }
+    let check = slime_check::check_module_with_edition(&hir, module.edition);
+    if !check.diagnostics.is_empty() {
+        return None;
+    }
+    let mut mir = slime_lower::lower_to_mir_with_profile(
+        "leaf",
+        &hir,
+        &check,
+        slime_lower::BuildProfile::Dev,
+    )
+    .ok()?;
+    slime_lower::verify_mir(&mut mir).ok()?;
+    if mir.contains_secrets
+        || mir.functions.len() != 1
+        || !mir.globals.is_empty()
+        || !mir.extern_fns.is_empty()
+    {
+        return None;
+    }
+    let mut f = mir.functions.pop()?;
+    if !crate::test_plan::closed_leaf(&f) {
+        return None;
+    }
+    f.name = func.name.clone();
+    f.id = func.id;
+    f.is_pub = func.is_pub;
+    Some((f, mir.assertion_messages))
+}
+
+fn patch_release(
+    mir: &mut slime_mir::Module,
+    fid: slime_mir::FuncId,
+    edition: slime_pkg::Edition,
+    old: &str,
+    new: &str,
+    first: usize,
+    updated_end: u32,
+) -> Option<()> {
+    let func = mir.functions.get_mut(fid.index())?;
+    let id = FileId(func.span.file);
+    let start = func.span.start as usize;
+    let end = func.span.end;
+    // Parse in file context so a changed quote or delimiter cannot
+    // silently absorb a neighbouring declaration. Only the release
+    // expectation is stored outside the already-verified body.
+    let parse_test = |source: &str, end: u32| {
+        let parsed = slime_syntax::parse_with_edition(id, source, edition);
+        if parsed.diagnostics.has_errors() {
+            return None;
+        }
+        let item = parsed
+            .module
+            .items
+            .into_iter()
+            .find(|item| item.span.start as usize == start && item.span.end == end)?;
+        let slime_syntax::ast::ItemKind::Test(test) = item.kind else {
+            return None;
+        };
+        (item.attrs.is_empty() && test.params.is_empty()).then_some(test)
+    };
+    let before = parse_test(old, end)?;
+    let after = parse_test(new, updated_end)?;
+    let body = |span: slime_diagnostics::Span| Span::new(id.0, span.start, span.end);
+    let left = body(before.body.span);
+    let right = body(after.body.span);
+    if first < before.name_span.end as usize
+        || before.name_span != after.name_span
+        || before.name != after.name
+        || before.needs != after.needs
+        || before.replay != after.replay
+        || before.releases == after.releases
+        || mir.release_tests.get(&func.name) != before.releases.as_ref()
+        || old.get(left.start as usize..)? != new.get(right.start as usize..)?
+        || !func.relocate_test_body(left, right)
+    {
+        return None;
+    }
+    if let Some(expected) = after.releases {
+        mir.release_tests.insert(func.name.clone(), expected);
+    } else {
+        mir.release_tests.remove(&func.name);
+    }
+    let header = Span::new(id.0, before.name_span.end, left.start);
+    relocate_suffix(mir, header, right.start, Some(fid))
+}
+
+enum WatchMode {
+    Check,
+    Test,
+}
+
+// Bind the edited text to the snapshot that selected it. Both the fast
+// check paths and leaf lowering consume this same verified buffer.
+struct VerifiedEdit {
+    files: Snapshot,
+    path: PathBuf,
+    id: FileId,
+    edition: slime_pkg::Edition,
+    hash: blake3::Hash,
+    text: String,
+}
+
+impl VerifiedEdit {
+    fn read(inputs: &Inputs, files: Snapshot) -> Option<Self> {
+        if inputs.locked || files.len() != inputs.files.len() {
+            return None;
+        }
+        let mut changes = files
+            .iter()
+            .filter(|(p, v)| inputs.files.get(*p) != Some(*v));
+        let (path, &Some(hash)) = changes.next()? else {
+            return None;
+        };
+        if changes.next().is_some() {
+            return None;
+        }
+        let &(id, edition) = inputs.patchable.get(path)?;
+        let text = String::from_utf8(inputs.read(path)?).ok()?;
+        if blake3::hash(text.as_bytes()) != hash {
+            return None;
+        }
+        Some(Self {
+            path: path.clone(),
+            files,
+            id,
+            edition,
+            hash,
+            text,
+        })
+    }
+}
+
+fn patch_revision(
+    inputs: &mut Inputs,
+    sources: &mut slime_diagnostics::SourceMap,
+    mir: &mut slime_mir::Module,
+    edit: VerifiedEdit,
+    mode: WatchMode,
+) -> Option<(slime_mir::FuncId, PathBuf)> {
+    if mir.contains_secrets {
+        return None;
+    }
+    let VerifiedEdit {
+        files,
+        path,
+        id,
+        edition,
+        text: new,
+        ..
+    } = edit;
+    let old = sources.get(id)?.source();
+    let first = old.bytes().zip(new.bytes()).position(|(a, b)| a != b)?;
+    let suffix = old.as_bytes()[first..]
+        .iter()
+        .rev()
+        .zip(new.as_bytes()[first..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old_end = old.len() - suffix;
+    let new_end = new.len() - suffix;
+    let delta =
+        i64::from(u32::try_from(new.len()).ok()?) - i64::from(u32::try_from(old.len()).ok()?);
+    let func = mir.functions.iter_mut().find(|f| {
+        f.span.file == id.0 && f.span.start as usize <= first && f.span.end as usize >= old_end
+    })?;
+    let start = func.span.start as usize;
+    let end = func.span.end;
+    let updated_end = u32::try_from(i64::from(end) + delta).ok()?;
+    if matches!(mode, WatchMode::Test) && func.name.starts_with("__test_") {
+        let fid = func.id;
+        patch_release(mir, fid, edition, old, &new, first, updated_end)?;
+        sources.replace_source(id, new)?;
+        inputs.syntax = None;
+        inputs.files = files;
+        return Some((fid, path));
+    }
+    // Compile both versions independently. The old isolated MIR must match
+    // the linked body exactly after remapping its symbol and ID.
+    let original = old.get(start..end as usize)?;
+    let updated = new.get(start..updated_end as usize)?;
+    let before = lex(id, original);
+    let after = lex(id, updated);
+    if before.tokens.len() != after.tokens.len()
+        || before.diagnostics.has_errors()
+        || after.diagnostics.has_errors()
+    {
+        return None;
+    }
+    let mut offsets = (0, 0);
+    for (a, b) in before.tokens.iter().zip(&after.tokens) {
+        // Preserve the existing trivia-only fast path when token positions
+        // match. Otherwise require byte-identical gaps between the literals.
+        if a.has_newline_before != b.has_newline_before
+            || (a.span != b.span
+                && original.get(offsets.0..a.span.start as usize)?
+                    != updated.get(offsets.1..b.span.start as usize)?)
+        {
+            return None;
+        }
+        offsets = (a.span.end as usize, b.span.end as usize);
+        if a.kind != b.kind
+            && !matches!((&a.kind, &b.kind),
+                (TokenKind::Int { base: x, suffix: u, .. }, TokenKind::Int { base: y, suffix: v, .. })
+                    if x == y && u == v)
+        {
+            return None;
+        }
+    }
+    let syntax = &mut inputs.syntax;
+    if syntax.as_ref().is_none_or(|ast| ast.span.file != id) {
+        let parsed = slime_syntax::parse_with_edition(id, old, edition);
+        if parsed.diagnostics.has_errors() {
+            return None;
+        }
+        *syntax = Some(parsed.module);
+    }
+    let syntax = syntax.as_mut()?;
+    let isolated = |module: &slime_syntax::ast::Module, item_end: u32, change_end: usize| {
+        let item = module
+            .items
+            .iter()
+            .find(|item| item.span.start == func.span.start && item.span.end == item_end)?;
+        let slime_syntax::ast::ItemKind::Fn(decl) = &item.kind else {
+            return None;
+        };
+        let body = decl.body.as_ref()?;
+        if !item.attrs.is_empty()
+            || !decl.generics.is_empty()
+            || !module.attrs.is_empty()
+            || first < body.span.start as usize
+            || change_end > body.span.end as usize
+        {
+            return None;
+        }
+        lower_closed_leaf(module, item, func)
+    };
+    let (linked, old_messages) = isolated(syntax, end, old_end)?;
+    if linked != *func
+        || old_messages
+            .iter()
+            .any(|(span, text)| mir.assertion_messages.get(span) != Some(text))
+    {
+        return None;
+    }
+    // The parser can include preceding imports up to the previous brace.
+    // The byte diff is already confined to this one function body.
+    let index = syntax
+        .items
+        .iter()
+        .position(|item| item.span.start == func.span.start)?;
+    let edit = slime_syntax::reparse_module_range(syntax, old, &new)?;
+    if !edit.old_items.contains(&index)
+        || edit.new_item_count != edit.old_items.len()
+        || edit.byte_delta != delta
+    {
+        return None;
+    }
+    let (replacement, messages) = isolated(syntax, updated_end, new_end)?;
+    if replacement.ret_ty != func.ret_ty
+        || replacement.param_count != func.param_count
+        || replacement.locals.len() != func.locals.len()
+        || replacement
+            .locals
+            .iter()
+            .zip(&func.locals)
+            .any(|(new, old)| {
+                let mut expected = old.clone();
+                expected.span = new.span;
+                *new != expected
+            })
+    {
+        return None;
+    }
+    let fid = func.id;
+    // Exclude the independently re-lowered body from suffix relocation.
+    let replaced = func.span;
+    *func = replacement;
+    for span in old_messages.keys() {
+        mir.assertion_messages.remove(span);
+    }
+    relocate_suffix(mir, replaced, updated_end, Some(fid))?;
+    for (span, text) in messages {
+        if mir.assertion_messages.insert(span, text).is_some() {
+            return None;
+        }
+    }
+    sources.replace_source(id, new)?;
+    inputs.files = files;
+    Some((fid, path))
+}
+
+#[path = "watch_repair.rs"]
+mod repair;
+
+enum CheckReport {
+    File(String),
+    Package(crate::commands::PackageCheck),
+}
+
+impl CheckReport {
+    fn shift(&mut self, file: FileId, old_end: u32, new_end: u32) -> Option<()> {
+        let Self::Package(report) = self else { return None };
+        for diagnostic in &mut report.diagnostics {
+            let labels = diagnostic.labels.iter_mut().map(|label| &mut label.span);
+            let fixes = diagnostic.suggestions.iter_mut().map(|fix| &mut fix.span);
+            for span in labels.chain(fixes).filter(|span| span.file == file) {
+                // A span straddling the edit needs a fresh analysis.
+                if span.end <= old_end && span.start < old_end {
+                    continue;
+                }
+                span.start = span.start.checked_sub(old_end)?.checked_add(new_end)?;
+                span.end = span.end.checked_sub(old_end)?.checked_add(new_end)?;
+            }
+        }
+        Some(())
+    }
+}
+
+struct Checked {
+    inputs: Inputs,
+    sources: slime_diagnostics::SourceMap,
+    package: Option<slime_mir::Module>,
+    report: CheckReport,
+    calls: signature::CallSites,
+    overlay: Option<signature::Overlay>,
+}
+
+#[path = "watch_signature.rs"]
+mod signature;
+
+impl Revision for Checked {
+    fn rejection(&self, json: bool) -> Option<String> {
+        let diagnostics = self.overlay.as_ref()?.diagnostics();
+        (!diagnostics.is_empty())
+            .then(|| crate::commands::render_mapped_diags(&self.sources, &diagnostics, json))
+    }
+
+    fn into_inputs(self) -> Inputs {
+        self.inputs
+    }
+    fn inputs(&self) -> &Inputs {
+        &self.inputs
+    }
+    fn patch(&mut self, mut files: Snapshot, watcher: Option<&mut Notifications>) -> Option<()> {
+        let mir = self.package.as_mut()?;
+        if let Some(overlay) = self.overlay.as_mut() {
+            let edited = overlay.definition_edited(&self.inputs, &files);
+            if !overlay.at_original(&files) {
+                // Only a change to the defining file can also be a new
+                // signature edit relative to the last verified program.
+                let retry = edited.then(|| files.clone());
+                if overlay
+                    .repair_batch(&mut self.inputs, &mut self.sources, files, watcher)
+                    .is_some()
+                {
+                    if overlay.at_original(&self.inputs.files) {
+                        self.overlay = None;
+                    }
+                    return Some(());
+                }
+                files = retry?;
+            }
+            self.overlay
+                .take()?
+                .restore(&mut self.inputs, &mut self.sources)?;
+            if files == self.inputs.files {
+                return Some(());
+            }
+        }
+        let edit = VerifiedEdit::read(&self.inputs, files)?;
+        let id = edit.id;
+        let old = self.sources.get(id)?.source();
+        let new = edit.text.as_str();
+        let leading = leading_line(old, new);
+        if let Some((start, end)) = leading {
+            relocate_suffix(mir, Span::new(id.0, 0, start), end, None)?;
+            self.calls.shift(id, start, end)?;
+            self.report.shift(id, start, end)?;
+        }
+        if leading.is_some() || trailing_comment(id, old, new) {
+            self.sources.replace_source(id, edit.text)?;
+            self.inputs.syntax = None;
+            self.inputs.files = edit.files;
+            return Some(());
+        }
+        if let Some(required) = self.calls.required_arguments(id, edit.edition, old, new, mir) {
+            self.overlay = Some(signature::Overlay::new(
+                required,
+                edit.path,
+                edit.hash,
+                std::mem::replace(&mut self.inputs.files, edit.files),
+                id,
+                old.to_owned(),
+            ));
+            self.sources.replace_source(id, edit.text)?;
+            return Some(());
+        }
+        // Closed scalar replacements have no calls. All other call
+        // spans are either before the change or in its unchanged tail.
+        if old.len() != new.len() {
+            let suffix = old
+                .bytes()
+                .rev()
+                .zip(new.bytes().rev())
+                .take_while(|(x, y)| x == y)
+                .count();
+            let old_end = (old.len() - suffix).try_into().ok()?;
+            let new_end = (new.len() - suffix).try_into().ok()?;
+            self.calls.shift(id, old_end, new_end)?;
+            self.report.shift(id, old_end, new_end)?;
+        }
+        patch_revision(
+            &mut self.inputs,
+            &mut self.sources,
+            mir,
+            edit,
+            WatchMode::Check,
+        )
+        .map(|_| ())
+    }
+}
+
+#[test]
+fn leaf_patch_uses_verified_bytes_and_reconciliation_rejects_a_later_save() {
+    use std::fs;
+
+    let root = std::env::temp_dir().join(format!(
+        "slime-watch-leaf-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    fs::create_dir_all(root.join("src")).expect("package");
+    fs::write(root.join("slime.toml"), "[package]\nname = \"leaf\"\n").expect("manifest");
+    let path = root.join("src/lib.slime");
+    fs::write(&path, "pub fn price() -> i32 { 1 }").expect("initial source");
+    let mut pkg = slime_pkg::compile_package(&root, &Default::default()).expect("compile");
+    let mut inputs = Inputs::package(&pkg, false).expect("inputs");
+
+    fs::write(&path, "pub fn price() -> i32 { 2 }").expect("first save");
+    let stale = inputs.snapshot();
+    let verified = "pub fn price() -> i32 { 3 }";
+    fs::write(&path, verified).expect("second save");
+    assert!(VerifiedEdit::read(&inputs, stale).is_none());
+    let edit = VerifiedEdit::read(&inputs, inputs.snapshot()).expect("matching digest");
+    let id = edit.id;
+    fs::write(&path, "pub fn price() -> i32 { 4 }").expect("concurrent save");
+    patch_revision(
+        &mut inputs,
+        &mut pkg.sources,
+        &mut pkg.mir,
+        edit,
+        WatchMode::Check,
+    )
+    .expect("patch the verified revision");
+    assert_eq!(pkg.sources.get(id).expect("patched leaf").source(), verified);
+    assert_ne!(inputs.files, inputs.snapshot());
+}
+
+// Restrict prefix changes to ordinary, complete, non-doc comment lines.
+// Everything after the line must be byte-for-byte identical.
+fn leading_line(old: &str, new: &str) -> Option<(u32, u32)> {
+    fn split(text: &str) -> Option<(u32, &str)> {
+        let Some(comment) = text.strip_prefix("//") else {
+            return Some((0, text));
+        };
+        if comment.starts_with(['/', '!']) {
+            return Some((0, text));
+        }
+        let (line, rest) = comment.split_once('\n')?;
+        if line.contains('\r') {
+            return None;
+        }
+        Some(((text.len() - rest.len()).try_into().ok()?, rest))
+    }
+    let (a, left) = split(old)?;
+    let (b, right) = split(new)?;
+    (left == right && (a > 0 || b > 0)).then_some((a, b))
+}
+
+fn trailing_comment(id: FileId, old: &str, new: &str) -> bool {
+    let (short, long) = if old.len() <= new.len() {
+        (old, new)
+    } else {
+        (new, old)
+    };
+    let Some(suffix) = long.strip_prefix(short) else {
+        return false;
+    };
+    let Some(comment) = suffix
+        .trim_start_matches([' ', '\n', '\t', '\r'])
+        .strip_prefix("//")
+    else {
+        return false;
+    };
+    if comment.starts_with(['/', '!']) || comment.trim_end().contains(['\r', '\n']) {
+        return false;
+    }
+    let a = lex(id, short);
+    let b = lex(id, long);
+    !a.diagnostics.has_errors()
+        && !b.diagnostics.has_errors()
+        && a.tokens.len() == b.tokens.len()
+        && a.tokens
+            .iter()
+            .zip(&b.tokens)
+            .take(a.tokens.len().saturating_sub(1))
+            .all(|(a, b)| a == b)
+}
+
+pub(crate) fn check(file: &str, locked: bool, offline: bool, json: bool, stdin: bool) -> Result<i32, String> {
+    use crate::commands::{
+        file_diagnostics, read_source, render_mapped_diags, resolve_package_dir,
+    };
+    use slime_pkg::{compile_package_tracking_calls, CompilePkgOptions, TargetKind};
+    let compile = || {
+        let mut sources = slime_diagnostics::SourceMap::new();
+        if let Some(root) = resolve_package_dir(file) {
+            let opts = CompilePkgOptions {
+                target: TargetKind::Native,
+                profile: slime_lower::BuildProfile::Dev,
+                locked,
+                offline,
+            };
+            let mut index = slime_check::DirectCalls::default();
+            let pkg = compile_package_tracking_calls(&root, &opts, &mut sources, &mut index)
+                .map_err(|diags| render_mapped_diags(&sources, &diags, json))?;
+            let inputs = Inputs::package(&pkg, locked)?;
+            let calls = signature::CallSites::new(index, &pkg);
+            let report = CheckReport::Package(crate::commands::PackageCheck::new(&pkg));
+            Ok(Checked {
+                inputs,
+                sources,
+                calls,
+                overlay: None,
+                package: Some(pkg.mir),
+                report,
+            })
+        } else {
+            let source = read_source(file)?;
+            let edition = Manifest::source_edition(Path::new(file))?;
+            let (diags, db, id) = file_diagnostics(file, &source, edition);
+            let mut inputs = Inputs::single(file, &source, edition, db.verified_mir(id))?;
+            inputs.track_requests(db.check_result(id));
+            sources.add_file(file, source);
+            let diagnostics = render_mapped_diags(&sources, &diags, json);
+            if diags
+                .iter()
+                .any(|d| d.severity == slime_diagnostics::Severity::Error)
+            {
+                return Err(diagnostics);
+            }
+            let report = if json {
+                format!(r#"{{"ok":true,"diagnostics":{diagnostics}}}"#)
+            } else {
+                diagnostics
+            };
+            Ok(Checked {
+                inputs,
+                sources,
+                calls: Default::default(),
+                overlay: None,
+                package: None,
+                report: CheckReport::File(report),
+            })
+        }
+    };
+    let mode = if stdin { Mode::Stdin } else { Mode::Check };
+    run(file, json, mode, compile, |checked, _, summary| {
+        let rendered;
+        let report = match &checked.report {
+            CheckReport::File(text) => text,
+            CheckReport::Package(package) => {
+                rendered = package.watch_report(&checked.sources, json);
+                &rendered
+            }
+        };
+        if json {
+            summary.push_str(report);
+        } else {
+            eprint!("{report}");
+            println!("ok: {file} (0 errors)");
+        }
+        Ok(0)
+    })
+}

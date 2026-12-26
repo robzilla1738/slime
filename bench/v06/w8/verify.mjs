@@ -1,0 +1,107 @@
+// Validate archived development reports and the source inventory, without a compiler.
+import assert from "node:assert/strict";
+import {createHash} from "node:crypto";
+import {readFileSync} from "node:fs";
+
+const root = new URL("../../../", import.meta.url);
+const read = path => readFileSync(new URL(path, root));
+const json = path => JSON.parse(read(path));
+const hash = bytes => createHash("sha256").update(bytes).digest("hex");
+const prior = "055b99cd12067c7306999b0c153e669794203db79786b303aa920295bc69835c";
+const current = "daea50d412db57ee6e139c6a5c095f6dc24a017339166cde5942d5a390bc7362";
+const runtime = "runtime/slime-rt-web/slime_host.mjs";
+const lock = "packages/lens_core/slime.lock";
+const fixture = "bench/v03/w8/";
+
+function pin(path, id) {
+  assert.equal(hash(read(path)), id, path);
+  const pin = json(path);
+  assert.equal(pin.schema, "w8-public-1");
+  assert.equal(pin.contracts_sha256, hash(read("bench/v03/contracts/manifest.json")));
+  return pin.files;
+}
+
+const old = pin(fixture + "pins/" + prior + ".json", prior);
+const live = pin(fixture + "public-pin.json", current);
+for (const [path, expected] of Object.entries(live)) assert.equal(hash(read(path)), expected, path);
+assert.deepEqual(Object.keys(old), Object.keys(live));
+assert.deepEqual(Object.keys(live).filter(path => old[path] !== live[path]), [runtime, lock]);
+assert.equal(hash(read(lock).toString().replace("slime-0.0.6", "slime-0.4.0")), old[lock]);
+
+const contract = json("bench/v03/contracts/manifest.json").contracts.W8;
+assert.equal(contract.sha256, live[contract.file]);
+const clients = json(contract.file).required_clients;
+const sources = ["client.c", "client.cpp", "client.mts"].map(name => [name, live[fixture + "reference/" + name]]);
+const submission = hash(JSON.stringify(sources));
+
+function check(name, checksum) {
+  const path = "bench/v06/w8/" + name + ".json";
+  assert.equal(hash(read(path)), checksum, path);
+  const report = json(path);
+  const historical = name === "historical";
+  assert.equal(report.schema, "w8-scripted-1");
+  assert.equal(report.origin.mode, "development");
+  assert.equal(report.human_result, null);
+  assert.equal(report.public_pin_sha256, historical ? prior : current);
+  assert.equal(report.submission_sha256, submission);
+  assert.match(report.origin.revision, /^[0-9a-f]{40}$/);
+  assert.match(report.origin.compiler_sha256, /^[0-9a-f]{64}$/);
+  assert.match(report.archive_sha256, /^[0-9a-f]{64}$/);
+  assert(Number.isSafeInteger(report.archive_bytes) && report.archive_bytes > 0);
+  const host = "slime_host." + (historical ? old : live)[runtime] + ".mjs";
+  const {["liblens_core.a"]:native, ["lib.wasm"]:wasm, ...shared} = report.delivered;
+  assert(Number.isSafeInteger(native) && native > 0);
+  assert.equal(wasm, historical ? 29418 : 28296);
+  assert.deepEqual(shared, {
+    "lens_core.h":16036, "lib.mjs":28314, "lib.d.mts":7225,
+    "CONTRACT.md":read("packages/lens_core/CONTRACT.md").length, LICENSE:read("LICENSE").length,
+    [host]:historical ? 27561 : read(runtime).length,
+  });
+  assert.deepEqual(report.passed.map(c => c.client), clients);
+  for (const [i, client] of report.passed.entries()) {
+    assert.equal(client.source_sha256, sources[i][1]);
+    if (client.client === "TypeScript/WASM") {
+      assert.equal(client.compiler, "Version 5.9.3");
+      assert.match(client.node, /^v\d+\.\d+\.\d+$/);
+      assert(Number(client.node.slice(1).split(".")[0]) >= 22);
+    } else {
+      assert.match(client.compiler, /\bclang version 23\.1\.8\b/);
+      assert.deepEqual(client.sanitizers, ["address", "undefined"]);
+    }
+  }
+  return report;
+}
+
+const historical = check("historical", "7e722d119d8a9830b1ee07f98eae67cda5c0fa0683ffb571ff0335e9bc67d2a7");
+const mac = check("mac", "de7286a4286f8657fa469a44306410e4d2b488ffef099339ea86cdb1719c8292");
+assert.equal(historical.origin.revision, "8a6c0eeb4e5559ced726ad2a34f31ae314681325");
+assert.deepEqual(historical.passed, mac.passed);
+const linux = check("linux", "535d982db977fe71aa3d573ed27e1922912adfd269bd93a305245d62e07a0450");
+const reports = [historical, mac, linux];
+assert.equal(new Set(reports.map(r => r.archive_sha256)).size, reports.length);
+assert.equal(new Set(reports.map(r => r.origin.compiler_sha256)).size, reports.length);
+console.log(JSON.stringify({clients, submission, archiveBytes:reports.map(r => r.archive_bytes),
+  wasmBytes:reports.map(r => r.delivered["lib.wasm"]), humanResult:null}));
+
+const installed = json("bench/v06/w8/linux-installed.json");
+assert.deepEqual(installed.passed, linux.passed);
+assert.deepEqual(installed.delivered, linux.delivered);
+assert.equal(installed.submission_sha256, submission);
+assert.equal(installed.public_pin_sha256, current);
+assert.equal(installed.human_result, null);
+for (const host of ["mac", "linux"]) {
+  const kit = json(`bench/v06/w8/${host}-identity.json`);
+  const log = read(`bench/v06/w8/${host}-kit.log.txt`).toString();
+  assert(kit.bytes > 0 && kit.bytes < 10_000_000);
+  assert.equal(kit.clapHeaders, 69);
+  assert(log.includes(`/${kit.archive} (${kit.bytes} bytes, sha256=${kit.sha256})`));
+  assert(log.includes("Artifact: worklet/dsp_cartridge.wasm (wasm)"));
+  assert(log.includes("Artifact: clap/dsp_cartridge.clap"));
+  assert(log.includes("Offline install, upgrade, downgrade, relocation and tamper controls passed"));
+  assert(log.includes("Installed toolchain smoke test passed"));
+  if (host === "linux") {
+    assert.equal(kit.lens, installed.archive_sha256);
+    assert.deepEqual(installed.origin, {mode:"sdk-member", revision:kit.revision, compiler_sha256:kit.compiler});
+  }
+  console.log(JSON.stringify({host, kitBytes:kit.bytes, files:kit.files, clapHeaders:kit.clapHeaders}));
+}

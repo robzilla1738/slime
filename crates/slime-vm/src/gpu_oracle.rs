@@ -202,6 +202,44 @@ impl OracleValue {
         }
     }
 
+    fn matches_type(&self, module: &GpuModule, ty: &GpuType) -> bool {
+        match (self, ty) {
+            (Self::Unit, GpuType::Unit)
+            | (Self::Bool(_), GpuType::Scalar(GpuScalar::Bool))
+            | (Self::I32(_), GpuType::Scalar(GpuScalar::I32))
+            | (Self::U32(_), GpuType::Scalar(GpuScalar::U32))
+            | (Self::F32(_), GpuType::Scalar(GpuScalar::F32)) => true,
+            (Self::Vec { scalar, bits, lanes }, GpuType::Vector { size, scalar: ty }) => {
+                scalar == ty && bits.len() == vec_size_count(*size)
+                    && (*scalar == GpuScalar::Bool || lanes.len() == bits.len())
+            }
+            (Self::Mat { cols, rows, data }, GpuType::Matrix { cols: c, rows: r }) => {
+                *cols == vec_size_count(*c) && *rows == vec_size_count(*r)
+                    && data.len() == cols * rows
+            }
+            (Self::Array(items), GpuType::Array { elem, len }) => {
+                items.len() == *len as usize && items.iter().all(|v| v.matches_type(module, elem))
+            }
+            (Self::Struct { id, fields }, GpuType::Struct(expected)) if id == expected => {
+                module.structs.get(id.0 as usize).is_some_and(|def| {
+                    fields.len() == def.fields.len()
+                        && fields.iter().zip(&def.fields).all(|(v, f)| v.matches_type(module, &f.ty))
+                })
+            }
+            _ => false,
+        }
+    }
+
+    fn checked_return(self, module: &GpuModule, func: &GpuFunction) -> Result<Self, OracleError> {
+        if self.matches_type(module, &func.ret.ty) {
+            Ok(self)
+        } else {
+            Err(OracleError::Execution(format!(
+                "shader function {} expected return type {:?}, got {self:?}", func.name, func.ret.ty
+            )))
+        }
+    }
+
     pub fn zero_for(module: &GpuModule, ty: &GpuType) -> Self {
         match ty {
             GpuType::Unit | GpuType::Texture(_) | GpuType::Sampler { .. } => Self::Unit,
@@ -406,6 +444,101 @@ impl AccessEpoch {
     }
 }
 
+/// Observed coverage of a pointwise dispatch. The output sentinel is not
+/// representable by a host-shareable element, including an all-zero record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PointwiseCoverage {
+    pub verified_records: usize,
+    pub untouched_tail: usize,
+}
+
+/// Exercise a full group and one additional record. Short input arrays
+/// also catch reads incorrectly hoisted above the generated count guard.
+/// This checks execution and output coverage, not numerical accuracy.
+pub fn probe_pointwise(
+    module: &GpuModule,
+    entry: GpuFuncId,
+) -> Result<PointwiseCoverage, OracleError> {
+    let func = module
+        .functions
+        .get(entry.0 as usize)
+        .ok_or_else(|| OracleError::Execution("unknown pointwise entry".into()))?;
+    let map = module
+        .pointwise
+        .get(&entry.0)
+        .ok_or_else(|| OracleError::Execution("missing pointwise layout".into()))?;
+    if map.width == 0
+        || map.width > BackendLimits::default().max_workgroup_size_x
+        || func.workgroup_size != Some([map.width, 1, 1])
+    {
+        return Err(OracleError::Execution(
+            "invalid pointwise workgroup width".into(),
+        ));
+    }
+    let binding = |name: &str| {
+        module
+            .globals
+            .iter()
+            .enumerate()
+            .find(|(_, g)| g.name == name)
+            .map(|(id, g)| (id as u32, &g.ty))
+            .ok_or_else(|| OracleError::Execution(format!("missing pointwise binding {name}")))
+    };
+    let count = map.width + 1;
+    let capacity = 2 * map.width as usize;
+    let mut globals = BTreeMap::new();
+    for name in &map.inputs {
+        let (id, ty) = binding(name)?;
+        let input = match ty {
+            GpuType::RuntimeArray { elem } => {
+                OracleValue::Array(vec![OracleValue::zero_for(module, elem); count as usize])
+            }
+            _ => OracleValue::zero_for(module, ty),
+        };
+        globals.insert(id, input);
+    }
+    let (output, GpuType::RuntimeArray { elem }) = binding(&map.output)? else {
+        return Err(OracleError::Execution(
+            "expected pointwise output array".into(),
+        ));
+    };
+    globals.insert(
+        output,
+        OracleValue::Array(vec![OracleValue::Unit; capacity]),
+    );
+    globals.insert(binding(&map.count)?.0, OracleValue::U32(count));
+    run_compute(module, &func.name, [2, 1, 1], &mut globals)?;
+    let Some(OracleValue::Array(rows)) = globals.get(&output) else {
+        return Err(OracleError::Execution(
+            "missing pointwise output array".into(),
+        ));
+    };
+    if rows.len() != capacity {
+        return Err(OracleError::Execution(
+            "pointwise output length changed".into(),
+        ));
+    }
+    let (live, tail) = rows.split_at(count as usize);
+    if let Some(i) = live.iter().position(|row| !row.matches_type(module, elem)) {
+        return Err(OracleError::Execution(format!(
+            "missing or invalid output at record {i}"
+        )));
+    }
+    if let Some(i) = tail
+        .iter()
+        .position(|row| !matches!(row, OracleValue::Unit))
+    {
+        return Err(OracleError::Execution(format!(
+            "write past count at record {}",
+            live.len() + i
+        )));
+    }
+    Ok(PointwiseCoverage {
+        verified_records: live.len(),
+        untouched_tail: tail.len(),
+    })
+}
+
 /// Runs a `@gpu(compute)` entry point deterministically across `workgroups`, checking
 /// barrier uniformity and shared/storage memory races in cooperative lockstep.
 pub fn run_compute(
@@ -605,7 +738,7 @@ pub fn run_fragment(
     if fiber.discarded {
         Ok(None)
     } else {
-        Ok(Some(fiber.ret_val))
+        fiber.ret_val.checked_return(module, &module.functions[entry_idx]).map(Some)
     }
 }
 
@@ -638,7 +771,7 @@ fn run_single_stage(
     };
     let mut fiber = Fiber::new(GpuFuncId(entry_idx as u32), &module.functions[entry_idx], params, 0);
     let _ = ctx.run_fiber(&mut fiber)?;
-    Ok(fiber.ret_val)
+    fiber.ret_val.checked_return(module, &module.functions[entry_idx])
 }
 
 fn build_compute_params(
@@ -1000,7 +1133,7 @@ impl<'a, 'm> ExecCtx<'a, 'm> {
         let result = self.run_fiber(&mut hf);
         self.storage_bindings = saved_bindings;
         match result? {
-            FiberYield::Done => Ok((hf.ret_val, hf.params)),
+            FiberYield::Done => Ok((hf.ret_val.checked_return(self.module, func)?, hf.params)),
             FiberYield::Barrier(_) => Err(OracleError::Unsupported(
                 "barriers inside called helper functions are not supported by oracle".into(),
             )),
@@ -1653,13 +1786,75 @@ fn push_scalar_component(
     Ok(())
 }
 
+// Scalar operands broadcast in their original argument position. Extract
+// integer components from their bits, never the approximate f32 projection.
+fn map_lanes(
+    args: &[OracleValue],
+    eval: impl Fn(&[OracleValue]) -> Result<OracleValue, OracleError>,
+) -> Result<OracleValue, OracleError> {
+    use OracleValue as V;
+    let mut width = None;
+    for arg in args {
+        match arg {
+            V::Vec {
+                scalar,
+                lanes,
+                bits,
+            } => {
+                let n = bits.len();
+                if !(2..=4).contains(&n)
+                    || width.is_some_and(|w| w != n)
+                    || (*scalar == GpuScalar::F32 && lanes.len() != n)
+                {
+                    return Err(OracleError::Execution("inconsistent vector width".into()));
+                }
+                width = Some(n);
+            }
+            V::Bool(_) | V::F32(_) | V::I32(_) | V::U32(_) => {}
+            _ => return Err(OracleError::Execution("expected scalar or vector".into())),
+        }
+    }
+    let n = width.ok_or_else(|| OracleError::Execution("missing vector".into()))?;
+    let mut operands = [V::Unit, V::Unit, V::Unit];
+    let inputs = operands
+        .get_mut(..args.len())
+        .ok_or_else(|| OracleError::Execution("too many vector operands".into()))?;
+    let mut lanes = Vec::with_capacity(n);
+    let mut bits = Vec::with_capacity(n);
+    let mut scalar = GpuScalar::F32;
+    for i in 0..n {
+        for (input, arg) in inputs.iter_mut().zip(args) {
+            *input = match arg {
+                V::Vec { .. } => read_index(arg, i as i64, "math", "operand")?,
+                _ => arg.clone(),
+            };
+        }
+        let result = eval(inputs)?;
+        let kind = match result {
+            V::Bool(_) => GpuScalar::Bool,
+            V::U32(_) => GpuScalar::U32,
+            V::I32(_) => GpuScalar::I32,
+            V::F32(_) => GpuScalar::F32,
+            _ => return Err(OracleError::Execution("expected scalar result".into())),
+        };
+        if i != 0 && scalar != kind {
+            return Err(OracleError::Execution("inconsistent vector result".into()));
+        }
+        scalar = kind;
+        push_scalar_component(&result, scalar, &mut lanes, &mut bits)?;
+    }
+    Ok(V::Vec {
+        scalar,
+        lanes,
+        bits,
+    })
+}
+
 fn eval_unary(op: GpuUnaryOp, v: OracleValue) -> Result<OracleValue, OracleError> {
     match (op, v) {
         (GpuUnaryOp::Neg, OracleValue::F32(x)) => Ok(OracleValue::F32(-x)),
         (GpuUnaryOp::Neg, OracleValue::I32(x)) => Ok(OracleValue::I32(x.wrapping_neg())),
-        (GpuUnaryOp::Neg, OracleValue::Vec { scalar: GpuScalar::F32, lanes, .. }) => {
-            Ok(OracleValue::vec_f32(&lanes.into_iter().map(|x| -x).collect::<Vec<_>>()))
-        }
+        (_, v @ OracleValue::Vec { .. }) => map_lanes(&[v], |a| eval_unary(op, a[0].clone())),
         (GpuUnaryOp::Not, OracleValue::Bool(b)) => Ok(OracleValue::Bool(!b)),
         (GpuUnaryOp::BitNot, OracleValue::I32(x)) => Ok(OracleValue::I32(!x)),
         (GpuUnaryOp::BitNot, OracleValue::U32(x)) => Ok(OracleValue::U32(!x)),
@@ -1730,58 +1925,6 @@ fn eval_binary(op: GpuBinaryOp, l: OracleValue, r: OracleValue) -> Result<Oracle
             _ => return Err(OracleError::Execution(format!("invalid f32 op {op:?}"))),
         }),
         (
-            OracleValue::Vec {
-                scalar: GpuScalar::F32,
-                lanes: la,
-                ..
-            },
-            OracleValue::Vec {
-                scalar: GpuScalar::F32,
-                lanes: lb,
-                ..
-            },
-        ) => {
-            let f: fn(f32, f32) -> f32 = match op {
-                Add => |a, b| a + b,
-                Sub => |a, b| a - b,
-                Mul => |a, b| a * b,
-                Div => |a, b| a / b,
-                _ => return Err(OracleError::Execution(format!("invalid f32 vec op {op:?}"))),
-            };
-            let out: Vec<f32> = la.iter().zip(&lb).map(|(&a, &b)| f(a, b)).collect();
-            Ok(OracleValue::vec_f32(&out))
-        }
-        (
-            OracleValue::Vec {
-                scalar: GpuScalar::F32,
-                lanes,
-                ..
-            },
-            OracleValue::F32(s),
-        )
-        | (
-            OracleValue::F32(s),
-            OracleValue::Vec {
-                scalar: GpuScalar::F32,
-                lanes,
-                ..
-            },
-        ) => {
-            let f: fn(f32, f32) -> f32 = match op {
-                Add => |a, b| a + b,
-                Sub => |a, b| a - b,
-                Mul => |a, b| a * b,
-                Div => |a, b| a / b,
-                _ => {
-                    return Err(OracleError::Execution(format!(
-                        "invalid f32 vec-scalar op {op:?}"
-                    )));
-                }
-            };
-            let out: Vec<f32> = lanes.iter().map(|&a| f(a, s)).collect();
-            Ok(OracleValue::vec_f32(&out))
-        }
-        (
             OracleValue::Mat { cols, rows, data },
             OracleValue::Vec { lanes, .. },
         ) if op == Mul && lanes.len() == cols => {
@@ -1792,6 +1935,9 @@ fn eval_binary(op: GpuBinaryOp, l: OracleValue, r: OracleValue) -> Result<Oracle
                 }
             }
             Ok(OracleValue::vec_f32(&out))
+        }
+        (l @ OracleValue::Vec { .. }, r) | (l, r @ OracleValue::Vec { .. }) => {
+            map_lanes(&[l, r], |a| eval_binary(op, a[0].clone(), a[1].clone()))
         }
         (l, r) => Err(OracleError::Execution(format!("invalid binary {op:?} on ({l:?}, {r:?})"))),
     }
@@ -1816,14 +1962,14 @@ fn eval_cast(v: OracleValue, to: GpuScalar) -> Result<OracleValue, OracleError> 
 
 fn eval_math(func: GpuMathFn, args: &[OracleValue]) -> Result<OracleValue, OracleError> {
     use GpuMathFn::*;
+    if !matches!(
+        func,
+        Dot | Cross | Length | LengthSq | Normalize | Reflect | Refract | Dpdx | Dpdy | Fwidth
+    ) && args.iter().any(|v| matches!(v, OracleValue::Vec { .. })) {
+        return map_lanes(args, |a| eval_math(func, a));
+    }
     let map1 = |f: fn(f32) -> f32| -> Result<OracleValue, OracleError> {
-        match &args[0] {
-            OracleValue::F32(x) => Ok(OracleValue::F32(f(*x))),
-            OracleValue::Vec { lanes, .. } => {
-                Ok(OracleValue::vec_f32(&lanes.iter().copied().map(f).collect::<Vec<_>>()))
-            }
-            other => Err(OracleError::Execution(format!("math {func:?} expected float, got {other:?}"))),
-        }
+        Ok(OracleValue::F32(f(args[0].as_f32()?)))
     };
     match func {
         Sin => map1(f32::sin),
@@ -1843,8 +1989,9 @@ fn eval_math(func: GpuMathFn, args: &[OracleValue]) -> Result<OracleValue, Oracl
         },
         Floor => map1(f32::floor),
         Ceil => map1(f32::ceil),
+        DivRn => Ok(OracleValue::F32(args[0].as_f32()? / args[1].as_f32()?)),
         Round => map1(f32::round),
-        Fract => map1(f32::fract),
+        Fract => map1(|x| x - x.floor()),
         Sign => map1(|x| if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 }),
         Min => match (&args[0], &args[1]) {
             (OracleValue::F32(a), OracleValue::F32(b)) => Ok(OracleValue::F32(a.min(*b))),
@@ -1860,13 +2007,13 @@ fn eval_math(func: GpuMathFn, args: &[OracleValue]) -> Result<OracleValue, Oracl
         },
         Clamp => match (&args[0], &args[1], &args[2]) {
             (OracleValue::F32(x), OracleValue::F32(lo), OracleValue::F32(hi)) => {
-                Ok(OracleValue::F32(x.clamp(*lo, *hi)))
+                Ok(OracleValue::F32(x.max(*lo).min(*hi)))
             }
             (OracleValue::I32(x), OracleValue::I32(lo), OracleValue::I32(hi)) => {
-                Ok(OracleValue::I32((*x).clamp(*lo, *hi)))
+                Ok(OracleValue::I32((*x).max(*lo).min(*hi)))
             }
             (OracleValue::U32(x), OracleValue::U32(lo), OracleValue::U32(hi)) => {
-                Ok(OracleValue::U32((*x).clamp(*lo, *hi)))
+                Ok(OracleValue::U32((*x).max(*lo).min(*hi)))
             }
             _ => Err(OracleError::Execution("invalid clamp args".into())),
         },
@@ -1912,8 +2059,10 @@ fn eval_math(func: GpuMathFn, args: &[OracleValue]) -> Result<OracleValue, Oracl
         Normalize => match &args[0] {
             OracleValue::Vec { lanes, .. } => {
                 let len = lanes.iter().map(|x| x * x).sum::<f32>().sqrt();
-                let inv = if len > 0.0 { 1.0 / len } else { 0.0 };
-                Ok(OracleValue::vec_f32(&lanes.iter().map(|x| x * inv).collect::<Vec<_>>()))
+                // Match VecNormalize in the VM, including positive zero and the
+                // single rounding of each quotient.
+                let normalized = lanes.iter().map(|x| if len == 0.0 { 0.0 } else { x / len });
+                Ok(OracleValue::vec_f32(&normalized.collect::<Vec<_>>()))
             }
             _ => Err(OracleError::Execution("normalize expects vector".into())),
         },

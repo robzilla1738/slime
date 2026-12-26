@@ -1,6 +1,7 @@
 //! Zero-dependency CLI argument parsing for the `slime` toolchain binary.
 
 use crate::templates::ProjectTemplate;
+use crate::test_plan::Mode;
 
 /// Execution backend selected for `slime run`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +47,8 @@ pub enum BuildTarget {
 /// Parsed top-level CLI command.
 #[derive(Clone, Debug)]
 pub enum Command {
+    /// Plan required CI checks without executing any job.
+    Ci(crate::ci::CiArgs),
     /// Inspect a source type.
     Layout { file:String, name:String, target:String, json:bool },
     /// Explain reachable allocation effects.
@@ -66,6 +69,7 @@ pub enum Command {
     Mcp,
     /// Compare two packages and recheck known consumers.
     UpgradeDiff(crate::upgrade::UpgradeArgs),
+    BehaviorDiff(crate::behavior_diff::DiffArgs),
     /// Print help text.
     Help,
     /// Usage and options for a specific subcommand.
@@ -86,8 +90,12 @@ pub enum Command {
         /// Scaffold template kind.
         template: ProjectTemplate,
     },
-    /// `slime check <file|pkg> [--locked] [--offline] [--json]`
+    /// `slime check <file|pkg> [--locked] [--offline] [--watch [--stdin]] [--json]`
     Check {
+        /// Follow edits and publish diagnostics after each save.
+        watch: bool,
+        /// Check only on explicit line-delimited requests after startup.
+        stdin: bool,
         /// Source file or package directory / `slime.toml` path.
         file: String,
         /// Enforce `slime.lock` verification.
@@ -108,6 +116,7 @@ pub enum Command {
     },
     /// `slime run <file> [--fn <name>] [--arg <spec>]... [--backend vm|jit|native] [--jit-verify] [--save-run [PATH]] [--no-record] [--json]`
     Run {
+        record_clock: bool,
         /// Source file path.
         file: String,
         /// Optional entrypoint function name.
@@ -125,10 +134,12 @@ pub enum Command {
         /// Emit JSON result.
         json: bool,
     },
-    /// `slime test <file|pkg> [--backend vm|jit] [--jit-verify] [--gpu-oracle] [--fuzz-cases N] [--seed S] [--locked] [--offline] [--save-run [PATH]] [--no-record] [--json] [--filter <pat>]`
+    /// `slime test <file|pkg> [--sims N] [--backend vm|jit] [--jit-verify] [--gpu-oracle] [--fuzz-cases N] [--seed S] [--locked] [--offline] [--save-run [PATH]] [--no-record] [--json] [--filter <pat>]`
     Test {
         /// Source file or package directory / `slime.toml` path.
         file: String,
+        /// Additional VM sibling dispatch orders per selected test.
+        sims: usize,
         /// Substring filter for test names.
         filter: Option<String>,
         /// Execution backend.
@@ -149,6 +160,10 @@ pub enum Command {
         save_run: Option<String>,
         /// Disable automatic `.slimerun` failure recording.
         no_record: bool,
+        /// Observe or consume eligible VM test verdicts.
+        plan: Mode,
+        /// Watch the current workspace and emit one result per revision.
+        watch: bool,
         /// Emit JSON test report.
         json: bool,
     },
@@ -178,12 +193,14 @@ pub enum Command {
         offline: bool,
         /// Emit `.slime.iface.json` package interface(s).
         emit_iface: bool,
+        reuse: bool,
         /// Output directory or artifact path.
         out: Option<String>,
         /// Emit LLVM IR (`.ll`).
         emit_llvm: bool,
         /// Emit Naga shaders (`.wgsl`, `.spv`, `.msl`, `.hlsl`, `.manifest.json`).
         emit_shaders: bool,
+        emit_compute: bool,
         /// Bundle freestanding `.wasm` + WGSL + manifest + descriptor into a single `.html` app.
         bundle_html: bool,
         /// Strict decimal raw binary byte budget (e.g. `1000000`).
@@ -197,6 +214,8 @@ pub enum Command {
         /// Emit JSON build & size report.
         json: bool,
     },
+    /// Portable whole-file measurement for non-binary assets.
+    AssetSize { path: String, raw_limit: Option<u64>, gzip_limit: Option<u64>, json: bool },
     /// `slime size <binary> [--ledger] [--diff <other>] [--budget-bytes N] [--budget-kb N] [--gzip-budget-kb N] [--json]`
     Size {
         /// Path to a WASM, ELF or thin 64-bit Mach-O binary.
@@ -234,7 +253,7 @@ pub enum Command {
         /// Emit JSON (default for query).
         json: bool,
     },
-    /// `slime dev <file> [--fn <name>] [--once | --watch] [--max-reloads N] [--json]`
+    /// `slime dev <file> [--fn <name>] [--once | --watch] [--max-reloads N] [--allow-reset] [--json]`
     Dev {
         /// Source file path.
         file: String,
@@ -244,6 +263,8 @@ pub enum Command {
         once: bool,
         /// Maximum watch reloads before exiting cleanly (0 = unlimited).
         max_reloads: usize,
+        /// Permit a fresh JIT session when live layout changes.
+        allow_reset: bool,
         /// Emit JSON telemetry lines.
         json: bool,
     },
@@ -388,17 +409,23 @@ pub enum Command {
     },
     /// `slime dap [<file.slimerun>]`
     Dap { path: Option<String> },
-    /// `slime prove <file.slimerun> [--source FILE] [--continue sim] [--sims N] [--json]`
+    /// `slime prove <file.slimerun> [--source FILE] [--original FILE] [--expect T:V] [--continue sim] [--sims N] [--json]`
     Prove {
         path: String,
         source: Option<String>,
+        original: Option<String>,
+        expect: Option<String>,
         continue_sim: bool,
         sims: usize,
         json: bool,
     },
-    /// `slime keep <file.slimerun> --name NAME [--out FILE] [--json]`
+    /// `slime keep <file.slimerun> [--sims N] --name NAME --source FILE --expect T:V [--original FILE] [--out FILE] [--json]`
     KeepSlimerun {
+        sims: usize,
         path: String,
+        source: String,
+        original: Option<String>,
+        expect: String,
         name: String,
         out: Option<String>,
         json: bool,
@@ -457,6 +484,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
             _ => Err("usage: slime vendor <package> --into <client>".into()),
         },
         "new" => parse_new(rest),
+        "ci" => crate::ci::CiArgs::parse(rest).map(Command::Ci),
         "map" => crate::map::MapArgs::parse(rest).map(Command::Map),
         "explain" => crate::explain::ExplainArgs::parse(rest).map(Command::Explain),
         "fix" => crate::fix::FixArgs::parse(rest).map(Command::Fix),
@@ -489,6 +517,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         "publish" => parse_publish(rest),
         "open" => parse_open(rest),
         "dap" => parse_dap(rest),
+        "diff" => crate::behavior_diff::DiffArgs::parse(rest).map(Command::BehaviorDiff),
         "prove" => parse_prove(rest),
         other => Err(format!("unknown subcommand `{other}` (run `slime --help`)")),
     }
@@ -529,11 +558,15 @@ fn parse_check(args: &[String]) -> Result<Command, String> {
     let mut file = None;
     let mut locked = false;
     let mut offline = false;
+    let mut watch = false;
+    let mut stdin = false;
     let mut json = false;
     for a in args {
         match a.as_str() {
             "--locked" => locked = true,
             "--offline" => offline = true,
+            "--watch" => watch = true,
+            "--stdin" => stdin = true,
             "--json" => json = true,
             f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime check`")),
             pos => {
@@ -544,8 +577,13 @@ fn parse_check(args: &[String]) -> Result<Command, String> {
             }
         }
     }
+    if stdin && !(watch && json) {
+        return Err("slime check --stdin requires --watch and --json".to_owned());
+    }
     Ok(Command::Check {
         file: file.ok_or_else(|| "missing <file|pkg> for `slime check`".to_owned())?,
+        watch,
+        stdin,
         locked,
         offline,
         json,
@@ -583,6 +621,7 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
     let mut backend = RunBackend::Vm;
     let mut jit_verify = false;
     let mut save_run = None;
+    let mut record_clock = false;
     let mut no_record = false;
     let mut json = false;
     let mut i = 0;
@@ -611,6 +650,7 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
                     save_run = Some(String::new());
                 }
             }
+            "--record-clock" => record_clock = true,
             "--no-record" => no_record = true,
             "--json" => json = true,
             f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime run`")),
@@ -626,7 +666,11 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
     if jit_verify && backend != RunBackend::Jit {
         return Err("--jit-verify requires --backend jit".to_owned());
     }
+    if record_clock && (backend != RunBackend::Vm || no_record) {
+        return Err("--record-clock requires VM recording".into());
+    }
     Ok(Command::Run {
+        record_clock,
         file: file.ok_or_else(|| "missing <file> for `slime run`".to_owned())?,
         func,
         args: fn_args,
@@ -636,6 +680,11 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
         no_record,
         json,
     })
+}
+
+fn parse_sims(args: &[String], i: &mut usize) -> Result<usize, String> {
+    let raw = next_arg(args, i, "--sims")?;
+    raw.parse().map_err(|_| format!("invalid `--sims` value `{raw}`"))
 }
 
 fn parse_test(args: &[String]) -> Result<Command, String> {
@@ -650,10 +699,16 @@ fn parse_test(args: &[String]) -> Result<Command, String> {
     let mut offline = false;
     let mut save_run = None;
     let mut no_record = false;
+    let mut plan = Mode::Full;
+    let mut all = false;
+    let mut fresh = false;
+    let mut watch = false;
+    let mut sims = 0;
     let mut json = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--sims" => sims = parse_sims(args, &mut i)?,
             "--filter" => filter = Some(next_arg(args, &mut i, "--filter")?),
             "--fuzz-cases" => {
                 let raw = next_arg(args, &mut i, "--fuzz-cases")?;
@@ -694,6 +749,13 @@ fn parse_test(args: &[String]) -> Result<Command, String> {
                 }
             }
             "--no-record" => no_record = true,
+            "--all" => all = true,
+            "--fresh" => fresh = true,
+            "--watch" => watch = true,
+            "--plan" | "--reuse" => {
+                if plan != Mode::Full { return Err("choose either --plan or --reuse".into()); }
+                plan = if args[i] == "--plan" { Mode::Observe } else { Mode::Reuse };
+            }
             "--json" => json = true,
             f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime test`")),
             pos => {
@@ -708,7 +770,17 @@ fn parse_test(args: &[String]) -> Result<Command, String> {
     if jit_verify && backend != TestBackend::Jit {
         return Err("--jit-verify requires --backend jit".to_owned());
     }
+    if (all || fresh) && (filter.is_some() || plan != Mode::Full) {
+        return Err("--all and --fresh require a full suite without --filter, --plan or --reuse".into());
+    }
+    if fresh && watch {
+        return Err("--fresh requires a single clean invocation without --watch".into());
+    }
+    if sims > 0 && (backend != TestBackend::Vm || gpu_oracle || save_run.is_some()) {
+        return Err("--sims requires VM tests without --gpu-oracle or --save-run".into());
+    }
     Ok(Command::Test {
+        sims,
         file: file.ok_or_else(|| "missing <file|pkg> for `slime test`".to_owned())?,
         filter,
         backend,
@@ -720,6 +792,8 @@ fn parse_test(args: &[String]) -> Result<Command, String> {
         offline,
         save_run,
         no_record,
+        plan,
+        watch,
         json,
     })
 }
@@ -739,9 +813,11 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
     let mut locked = false;
     let mut offline = false;
     let mut emit_iface = false;
+    let mut reuse = false;
     let mut out = None;
     let mut emit_llvm = false;
     let mut emit_shaders = false;
+    let mut emit_compute = false;
     let mut bundle_html = false;
     let mut budget_bytes = None;
     let mut gzip_budget_bytes = None;
@@ -793,9 +869,11 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
             "--locked" => locked = true,
             "--offline" => offline = true,
             "--emit-iface" => emit_iface = true,
+            "--reuse" => reuse = true,
             "--out" | "-o" => out = Some(next_arg(args, &mut i, "--out")?),
             "--emit-llvm" => emit_llvm = true,
             "--emit-shaders" => emit_shaders = true,
+            "--emit-compute" => emit_compute = true,
             "--bundle-html" => bundle_html = true,
             "--budget-bytes" => {
                 let raw = next_arg(args, &mut i, "--budget-bytes")?;
@@ -824,6 +902,9 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
         }
         i += 1;
     }
+    if emit_compute && (!lib || target != BuildTarget::Web) {
+        return Err("--emit-compute requires --lib --target web".into());
+    }
     if host_allocator && target != BuildTarget::Web {
         return Err("--host-allocator requires --target web".into());
     }
@@ -843,6 +924,9 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
     if record && target != BuildTarget::Native {
         return Err("--record requires --target native".into());
     }
+    if reuse && !(matches!(target, BuildTarget::C | BuildTarget::Rust | BuildTarget::Web | BuildTarget::WebWorklet) || (target == BuildTarget::Native && lib)) {
+        return Err("build --reuse requires --target web, web-worklet, c, rust or native --lib".into());
+    }
     Ok(Command::Build {
         opt,
         target_cpu,
@@ -858,9 +942,11 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
         locked,
         offline,
         emit_iface,
+        reuse,
         out,
         emit_llvm,
         emit_shaders,
+        emit_compute,
         bundle_html,
         budget_bytes,
         gzip_budget_bytes,
@@ -871,6 +957,7 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
 }
 
 fn parse_size(args: &[String]) -> Result<Command, String> {
+    let mut asset = false;
     let mut binary = None;
     let mut why = false;
     let mut source = None;
@@ -885,6 +972,8 @@ fn parse_size(args: &[String]) -> Result<Command, String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--asset" if !asset => asset = true,
+            "-" if binary.is_none() => binary = Some("-".into()),
             "--why" => why=true,
             "--source" => source=Some(next_arg(args,&mut i,"--source")?),
             "--target" => target=Some(next_arg(args,&mut i,"--target")?),
@@ -916,6 +1005,21 @@ fn parse_size(args: &[String]) -> Result<Command, String> {
             }
         }
         i += 1;
+    }
+    if asset {
+        if why || ledger || diff.is_some() || source.is_some() || target.is_some()
+            || budget_kb.is_some() || gzip_budget_kb.is_some() {
+            return Err("--asset accepts only byte budgets and --json".into());
+        }
+        return Ok(Command::AssetSize {
+            path: binary.ok_or("expected an asset path or - for stdin")?,
+            raw_limit: budget_bytes,
+            gzip_limit: gzip_budget_bytes,
+            json,
+        });
+    }
+    if binary.as_deref() == Some("-") {
+        return Err("stdin requires --asset".into());
     }
     if why {
         if ledger || diff.is_some() || budget_bytes.is_some() || gzip_budget_bytes.is_some() || budget_kb.is_some() || gzip_budget_kb.is_some() {
@@ -1057,6 +1161,7 @@ fn parse_dev(args: &[String]) -> Result<Command, String> {
     let mut func = None;
     let mut once = false;
     let mut max_reloads = 0usize;
+    let mut allow_reset = false;
     let mut json = false;
     let mut i = 0;
     while i < args.len() {
@@ -1064,6 +1169,7 @@ fn parse_dev(args: &[String]) -> Result<Command, String> {
             "--fn" => func = Some(next_arg(args, &mut i, "--fn")?),
             "--once" => once = true,
             "--watch" => once = false,
+            "--allow-reset" => allow_reset = true,
             "--max-reloads" => {
                 let raw = next_arg(args, &mut i, "--max-reloads")?;
                 max_reloads = raw
@@ -1086,6 +1192,7 @@ fn parse_dev(args: &[String]) -> Result<Command, String> {
         func,
         once,
         max_reloads,
+        allow_reset,
         json,
     })
 }
@@ -1230,12 +1337,20 @@ fn parse_compare(args: &[String]) -> Result<Command, String> {
 fn parse_keep(args: &[String]) -> Result<Command, String> {
     if args.first().is_some_and(|a| a.ends_with(".slimerun")) {
         let path = args[0].clone();
+        let mut source = None;
+        let mut original = None;
+        let mut expect = None;
         let mut name = None;
         let mut out = None;
+        let mut sims = 0;
         let mut json = false;
         let mut i = 1;
         while i < args.len() {
             match args[i].as_str() {
+                "--sims" => sims = parse_sims(args, &mut i)?,
+                "--source" => source = Some(next_arg(args, &mut i, "--source")?),
+                "--original" => original = Some(next_arg(args, &mut i, "--original")?),
+                "--expect" => expect = Some(next_arg(args, &mut i, "--expect")?),
                 "--name" => name = Some(next_arg(args, &mut i, "--name")?),
                 "--out" | "-o" => out = Some(next_arg(args, &mut i, "--out")?),
                 "--json" => json = true,
@@ -1247,7 +1362,11 @@ fn parse_keep(args: &[String]) -> Result<Command, String> {
             i += 1;
         }
         return Ok(Command::KeepSlimerun {
+            sims,
             path,
+            original,
+            source: source.ok_or_else(|| "missing `--source FILE` for `slime keep`".to_owned())?,
+            expect: expect.ok_or_else(|| "missing `--expect T:V` for `slime keep`".to_owned())?,
             name: name.ok_or_else(|| "missing `--name <test_name>` for `slime keep`".to_owned())?,
             out,
             json,
@@ -1348,8 +1467,10 @@ Commands:
                   [--target-cpu generic|x86-64-v3|apple-m1|native]
                   [--simd128|--no-simd128] [--json]
                                                  Explain MIR, traps, allocs, SIMD, bytes, and GPU bindings
-  check <file|pkg> [--locked] [--offline] [--json]
+  check <file|pkg> [--locked] [--offline] [--watch [--stdin]] [--json]
+      --watch --json --stdin emits startup, then one report per check line. EOF exits.
                                                  Parse, resolve, and type-check source or package
+  ci --plan --base REV [--json]                  Report affected jobs and prerequisites in shadow mode
   fix <file|pkg> [--plan] [--edition 0.4|0.5] [--json]
                                                  Apply safe, verified compiler quick-fixes
   context <symbol|file:line> [--tokens N] [--path DIR|FILE] [--json]
@@ -1361,28 +1482,35 @@ Commands:
   upgrade-diff OLD NEW [--consumer DIR]... [--repin] [--json]
                                                  Check package changes and consumers (exit 3 on breakage)
   fmt <file|dir|slime.toml> [--check] [--json]   Format file or package canonically (or verify)
-  run <file> [--fn F] [--arg T:V] [--backend vm|jit|native] [--jit-verify] [--json]
+  run <file> [--record-clock] [--fn F] [--arg T:V] [--backend vm|jit|native] [--jit-verify] [--json]
                                                  Compile and execute a Slime function
-  test <file|pkg> [--filter PAT] [--backend vm|jit] [--jit-verify] [--gpu-oracle]
+  test <file|pkg> [--sims N] [--watch] [--plan|--reuse|--all [--fresh]] [--filter PAT] [--backend vm|jit] [--jit-verify] [--gpu-oracle]
                   [--fuzz-cases N] [--seed S] [--locked] [--offline] [--json]
                                                  Run tests in VM/JIT, GPU oracle, and `forall` properties
+                                                 --sims N requires N additional sibling orders per selected plain VM test
+                                                 --plan predicts reuse and runs all requested tests
+                                                 --reuse accepts eligible local VM passes
   build <file|pkg> [--target native|web|web-worklet|clap|c|swift|rust|windows-x86_64-msvc] [--lib] [--window]
                    [--release|--dev] [--debug] [--opt size|speed]
                    [--target-cpu generic|x86-64-v3|apple-m1|native]
                    [--simd128|--no-simd128 (web|web-worklet)]
-                   [--host-allocator (web)] [--locked] [--offline] [--emit-iface] [--out DIR]
-                   [--emit-llvm] [--emit-shaders] [--bundle-html] [--budget-bytes N]
+                   [--host-allocator (web)] [--locked] [--offline] [--emit-iface] [--reuse] [--out DIR]
+                   [--emit-llvm] [--emit-shaders] [--emit-compute] [--bundle-html] [--budget-bytes N]
                    [--gzip-budget-bytes N] [--budget-kib N] [--gzip-budget-kib N] [--json]
                                                  Build native/X11, Web, AudioWorklet, CLAP, C/MSVC, Swift, or Rust cartridge
+                                                 --reuse verifies local native, C, Rust or Wasm backend results
+                                                 --emit-compute adds WebGPU/Wasm map bindings for --lib --target web
   size <binary> [--ledger] [--diff OLD] [--budget-bytes N] [--gzip-budget-bytes N]
                 [--budget-kib N] [--gzip-budget-kib N] [--json]
                                                  Inspect decimal bytes, ledger, or build diff
+  size --asset FILE|- [--budget-bytes N] [--gzip-budget-bytes N] [--json]
+                                                 Measure complete files using portable level-9 gzip
   size <binary> --why [--source FILE] [--target native|web] [--json]
   inspect layout <file|pkg> --type NAME [--target native|web] [--json]
   query <file|pkg> explain-allocation [--fn NAME] [--offset N] [--json]
   inspect draw <file> [--json]                   Inspect SoA draw bindings & Naga shaders
   query <file> <kind> [--offset N] [--json]      Incremental DB query for IDE/agent tooling
-  dev <file> [--fn F] [--once|--watch] [--max-reloads N] [--json]
+  dev <file> [--fn F] [--once|--watch] [--max-reloads N] [--allow-reset] [--json]
                                                  Live Cranelift hot-swap + Naga shader reload
   replay <file> --tape T [--tick N] [--init F] [--step F] [--params F] [--json]
                                                  Replay a recorded `.tape` and inspect tick N
@@ -1394,13 +1522,16 @@ Commands:
                                                  Emit a runnable `.slime` regression test
   keep --replay <token> [--file PATH] [--name NAME] [--out OUT.slime | --stdout]
                                                  Emit a `test \"...\"` snippet from a `forall` replay token
-  keep <file.slimerun> --name NAME [--out FILE] [--json]
-                                                 Delta-minimize a `.slimerun` into a regression test
+  keep <file.slimerun> [--sims N] --name NAME --source FILE --expect T:V [--original FILE] [--out FILE] [--json]
+                                                 Verify a scalar regression test against both revisions
   open <file.slimerun> [--json]                  Inspect a `.slimerun` timeline summary
   query <file.slimerun> <events|tasks|value|last-write> [--at STEP|crash] [--target SPEC] [--json]
   dap [<file.slimerun>]                          Run Content-Length stdio DAP server
-  prove <file.slimerun> [--source FILE] [--continue sim] [--sims N] [--json]
-                                                 Differentially verify a fix against `.slimerun`
+  diff BASE CANDIDATE --case FILE [--prefix FILE | --reduce FILE | --keep-baseline FILE] [--json]
+                                                 Compare ordered VM observations
+  prove <file.slimerun> [--source FILE] [--original FILE] [--expect T:V] [--continue sim] [--sims N] [--json]
+                                                 Replay a scalar trap. Only a checked expectation can verify a fix.
+                                                 --sims N checks N alternative whole-task orders in the VM.
   gpu cost <file|pkg> [--json]                   Estimate GPU pass costs, bottlenecks & savings
   bind <header.h> --out DIR [--name N] [--lib L] [--json]
                                                  Generate safe Slime FFI bindings from C11 header
@@ -1596,12 +1727,16 @@ fn parse_dap(args: &[String]) -> Result<Command, String> {
 fn parse_prove(args: &[String]) -> Result<Command, String> {
     let mut path = None;
     let mut source = None;
+    let mut original = None;
+    let mut expect = None;
     let mut continue_sim = false;
     let mut sims = 0usize;
     let mut json = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--original" => original = Some(next_arg(args, &mut i, "--original")?),
+            "--expect" => expect = Some(next_arg(args, &mut i, "--expect")?),
             "--source" => source = Some(next_arg(args, &mut i, "--source")?),
             "--continue" => {
                 let mode = next_arg(args, &mut i, "--continue")?;
@@ -1610,12 +1745,7 @@ fn parse_prove(args: &[String]) -> Result<Command, String> {
                 }
                 continue_sim = true;
             }
-            "--sims" => {
-                let raw = next_arg(args, &mut i, "--sims")?;
-                sims = raw
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid `--sims` value `{raw}`"))?;
-            }
+            "--sims" => sims = parse_sims(args, &mut i)?,
             "--json" => json = true,
             f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime prove`")),
             p => {
@@ -1630,6 +1760,8 @@ fn parse_prove(args: &[String]) -> Result<Command, String> {
     Ok(Command::Prove {
         path: path.ok_or_else(|| "missing <file.slimerun> for `slime prove`".to_owned())?,
         source,
+        original,
+        expect,
         continue_sim,
         sims,
         json,

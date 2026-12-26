@@ -335,7 +335,7 @@ fn four_backend_parity_all_returned_view_forms() {
             let main_c = san_dir.join("main.c");
             let san_bin = san_dir.join("bin");
             std::fs::write(&ll, &ir.llvm_ir).expect("write ll");
-            let san_harness = format!("#include <stdlib.h>\nvoid __slime_trap(uint32_t code) {{ exit(100 + (int)code); }}\n{harness}");
+            let san_harness = format!("{}\n{harness}", include_str!("sanitizer_trap.h"));
             std::fs::write(&main_c, san_harness).expect("write main.c");
             let build = Command::new("clang")
                 .args(["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-Wno-override-module"])

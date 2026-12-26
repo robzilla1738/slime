@@ -1,0 +1,13 @@
+// A full pipe gives ownership of the rejected payload back to the sender.
+// Only pending bytes, including the existing backlog, need another send.
+fn send(take payload: String, full: bool) -> Result<u32, String> {
+    if full { Err(payload) } else { Ok(payload.len().to_u32()) }
+}
+
+pub fn own_backpressure(full: bool) -> u32 {
+    let payload = String.from("record")
+    let mut pending = 3u32
+    let result = send(take payload, full)
+    let _ = result.unwrap()
+    pending
+}

@@ -517,6 +517,22 @@ fn t18_body_too_large_413_and_wrong_content_type_415() {
 }
 
 #[test]
+fn pending_batch_applies_only_new_rows_to_existing_balance() {
+    let dir = TempDir::new("pending_batch");
+    let srv = start_default(&dir);
+    assert_eq!(http_post_json(srv.addr(), "/import", &import_json("A", "1,4500")).0, 200);
+    let body = import_json("B", "1,4500\n2,3000\n2,3000\n3,-1\n1,10");
+    let expected = r#"{"req_id":"B","decisions":[2,1,2,3,4],"total_cents":"7500"}"#;
+    for _ in 0..2 {
+        assert_eq!(http_post_json(srv.addr(), "/import", &body), (200, expected.to_owned()));
+    }
+    assert_eq!(
+        http_post_json(srv.addr(), "/import", &import_json("C", "3,1")),
+        (200, r#"{"req_id":"C","decisions":[1],"total_cents":"7501"}"#.to_owned())
+    );
+}
+
+#[test]
 fn t19_total_overflow_422_rolls_back_atomically() {
     let dir = TempDir::new("t19");
     let srv = start_default(&dir);

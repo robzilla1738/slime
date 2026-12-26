@@ -138,6 +138,18 @@ impl PoolShared {
         self.waiters.fetch_sub(1, Ordering::Release);
     }
 
+    fn take_scoped(&self, scope_id: u64) -> Option<(ReadyTask, usize)> {
+        for (index, queue) in self.queues.iter().enumerate() {
+            let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = q.iter().position(|task| task.scope_id == scope_id) {
+                let task = q.remove(pos)?;
+                self.queue_lens[index].store(q.len(), Ordering::Release);
+                return Some((task, index));
+            }
+        }
+        None
+    }
+
     fn pop_local_queue(&self, worker_idx: usize) -> Option<ReadyTask> {
         let mut local = self.queues[worker_idx]
             .lock()
@@ -257,8 +269,6 @@ impl PoolShared {
         } = task;
 
         let poll = if frame.cancelled || cancel_flag.load(Ordering::Acquire) {
-            frame.cancelled = true;
-            frame.run_on_cancel(self.hook.as_ref(), &self.cancel_seq);
             TaskPoll::Cancelled
         } else if let Some(ref mut f) = step {
             f(&mut frame)
@@ -308,6 +318,8 @@ impl PoolShared {
                 None
             }
             TaskPoll::Cancelled => {
+                frame.cancelled = true;
+                frame.run_on_cancel(self.hook.as_ref(), &self.cancel_seq);
                 self.finish_task(scope_id, id, frame, TaskStatus::Cancelled, None);
                 None
             }
@@ -597,22 +609,9 @@ impl TaskScope {
         if !sites.is_empty() {
             self.shared.wait_graph.set_call_sites(id, sites);
         }
-        let cancelled = {
-            let mut scopes = self.shared.scopes.lock().unwrap_or_else(|e| e.into_inner());
-            let scope = scopes.entry(self.id).or_insert(ScopeState {
-                remaining: 0,
-                cancelled: false,
-                first_trap: None,
-                tasks: Vec::new(),
-            });
-            scope.remaining += 1;
-            scope.tasks.push(id);
-            scope.cancelled
-        };
-        if cancelled {
-            frame.cancelled = true;
-        }
-        let cancel_flag = Arc::new(AtomicBool::new(cancelled));
+        // Install the flag before publishing the id. Concurrent cancellation
+        // either sees the entry or sets scope.cancelled before registration.
+        let cancel_flag = Arc::new(AtomicBool::new(false));
         {
             let mut tasks = self.shared.task_shard(id).lock().unwrap_or_else(|e| e.into_inner());
             tasks.insert(
@@ -626,6 +625,15 @@ impl TaskScope {
                     step: None,
                 },
             );
+        }
+        {
+            let mut scopes = self.shared.scopes.lock().unwrap_or_else(|e| e.into_inner());
+            let scope = scopes.get_mut(&self.id).expect("live task scope");
+            scope.remaining += 1;
+            scope.tasks.push(id);
+            if scope.cancelled {
+                cancel_flag.store(true, Ordering::Release);
+            }
         }
         if let Some(h) = &self.shared.hook {
             h(RuntimeEvent::TaskSpawn { task_id: id });
@@ -653,6 +661,64 @@ impl TaskScope {
     pub fn with_frame<R>(&self, id: TaskId, f: impl FnOnce(&TaskFrame) -> R) -> Option<R> {
         let tasks = self.shared.task_shard(id).lock().unwrap_or_else(|e| e.into_inner());
         tasks.get(&id.0).and_then(|e| e.frame.as_ref().map(f))
+    }
+
+    /// Join synchronous callbacks which cannot return Pending while waiting
+    /// for a sibling. After a stalled interval, lend this scope one extra
+    /// worker. It can only claim jobs from this scope, never unrelated work.
+    /// Callers must check a cancellation signal in waits and set it in
+    /// `on_exhaustion` if the OS cannot supply another stack.
+    pub fn join_blocking(&mut self, on_exhaustion: impl FnOnce()) -> Result<(), TaskError> {
+        if self.shared.deterministic {
+            return self.join_all();
+        }
+        let shared = &self.shared;
+        let id = self.id;
+        let remaining = || {
+            shared.scopes.lock().unwrap_or_else(|e| e.into_inner())
+                .get(&id).map_or(0, |scope| scope.remaining)
+        };
+        std::thread::scope(|threads| {
+            let mut last = remaining();
+            let mut since = std::time::Instant::now();
+            while last != 0 {
+                let seen = shared.notify_gen.load(Ordering::SeqCst);
+                if remaining() == last {
+                    shared.wait_for_wake(seen, false);
+                }
+                let now = remaining();
+                if now != last {
+                    last = now;
+                    since = std::time::Instant::now();
+                    continue;
+                }
+                if since.elapsed() < std::time::Duration::from_millis(2) {
+                    continue;
+                }
+                since = std::time::Instant::now();
+                let ready = shared.queues.iter().any(|queue| {
+                    queue.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|t| t.scope_id == id)
+                });
+                if !ready { continue; }
+                let worker = std::thread::Builder::new().name("slime-scope".into())
+                    .spawn_scoped(threads, move || {
+                        while let Some((task, index)) = shared.take_scoped(id) {
+                            shared.run_one(task, index);
+                        }
+                    });
+                if worker.is_err() {
+                    on_exhaustion();
+                    shared.cancel_scope(id);
+                    // Queued steps are cancelled before dispatch. They can
+                    // be drained here even when every worker is occupied.
+                    while let Some((task, index)) = shared.take_scoped(id) {
+                        shared.run_one(task, index);
+                    }
+                    break;
+                }
+            }
+        });
+        self.join_all()
     }
 
     /// Wait until every child task finishes (or detect a deadlock cycle in deterministic mode).
@@ -702,9 +768,20 @@ impl TaskScope {
 
 impl Drop for TaskScope {
     fn drop(&mut self) {
-        if !self.joined {
+        let unfinished = self.shared.scopes.lock().unwrap_or_else(|e| e.into_inner())
+            .get(&self.id).is_some_and(|scope| scope.remaining != 0);
+        if !self.joined || unfinished {
             self.cancel_all();
             let _ = self.join_all();
+        }
+        // with_frame remains valid until the scope handle is dropped.
+        // Release the scope lock before taking any task shard locks.
+        let scope = self.shared.scopes.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+        if let Some(scope) = scope {
+            for id in scope.tasks {
+                let entry = self.shared.task_shard(id).lock().unwrap_or_else(|e| e.into_inner()).remove(&id.0);
+                drop(entry);
+            }
         }
     }
 }

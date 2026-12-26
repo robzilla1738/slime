@@ -1,0 +1,24 @@
+// A particle is two vec2 values in both the CPU function and shader.
+// Build the web runner with --lib --target web --release --emit-compute.
+// See docs/spec/03-gpu-and-shaders.md for runInto, runStepsInto and bindGPU examples.
+// Dispatch ceil(count / 64) workgroups in X. Bind count or more particles
+// in each buffer, a shared f32 time step, and a u32 element count.
+// The default binding order is input, dt, output, count (group 0).
+@copy
+struct Particle {
+    pos: vec2,
+    vel: vec2,
+}
+
+@cpu_gpu
+fn advance(p: Particle, @uniform dt: f32) -> Particle {
+    let gravity = vec2(0.0, -8.0)
+    let v = p.vel + gravity * dt
+    Particle { pos: p.pos + v * dt, vel: v }
+}
+
+test "particle step" {
+    let p = Particle { pos: vec2(0.0, 1.0), vel: vec2(2.0, 0.0) }
+    let q = advance(p, 0.25)
+    assert q.pos.x == 0.5 && q.pos.y == 0.5 && q.vel.y == -2.0
+}

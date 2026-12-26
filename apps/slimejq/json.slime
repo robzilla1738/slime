@@ -1,0 +1,298 @@
+// End offsets are exclusive. Zero means that a token is invalid or incomplete.
+fn whitespace(c: u8) -> bool {
+    c == 32u8 || c == 10u8 || c == 13u8 || c == 9u8
+}
+
+fn skip_space(data: [u8], start: usize) -> usize {
+    let mut i = start
+    while i < data.len() && whitespace(data[i]) { i += 1usize }
+    i
+}
+
+// Decode one JSON escape. The standard library validates surrogate pairs.
+fn escape_at(data: [u8], pos: usize, mut bytes: [u8]) -> (usize, usize) {
+    if pos + 2usize > data.len() { return (0usize, 0usize) }
+    let mut end = pos + 2usize
+    if data[pos + 1usize] == 117u8 {
+        end = pos + 6usize
+        if end > data.len() { return (0usize, 0usize) }
+        let second = data[pos + 3usize] | 32u8
+        if (data[pos + 2usize] | 32u8) == 100u8 &&
+            (second == 56u8 || second == 57u8 || second == 97u8 || second == 98u8) {
+            end += 6usize
+        }
+    }
+    if end > data.len() { return (0usize, 0usize) }
+    match unescape_json_bytes(data, pos, end, mut bytes, 0usize) {
+        .Ok(n) => (end, n), .Err(_) => (0usize, 0usize),
+    }
+}
+
+fn slow_string(data: [u8], start: usize) -> usize {
+    let mut pos = start
+    let mut unicode = false
+    while pos < data.len() {
+        let c = data[pos]
+        if c == 34u8 {
+            if unicode {
+                let Ok(_) = validate_utf8_slice(data, start, pos) else { return 0usize }
+            }
+            return pos + 1usize
+        }
+        if c < 32u8 { return 0usize }
+        if c == 92u8 {
+            let mut buf = [0u8; 4]
+            let (end, n) = escape_at(data, pos, mut buf)
+            if n == 0usize { return 0usize }
+            pos = end
+        } else {
+            if c >= 128u8 { unicode = true }
+            pos += 1usize
+        }
+    }
+    0usize
+}
+
+fn string_end(data: [u8], quote: usize) -> usize {
+    let mut i = quote + 1usize
+    while i + 32usize <= data.len() {
+        let quotes = slime_eq_mask32(data, i, 34u8)
+        let special = slime_eq_mask32(data, i, 92u8) | slime_lt_mask32(data, i, 32u8) |
+            ~slime_lt_mask32(data, i, 128u8)
+        if (quotes | special) != 0u32 {
+            if quotes.trailing_zeros() < special.trailing_zeros() {
+                return i + quotes.trailing_zeros().to_usize() + 1usize
+            }
+            break
+        }
+        i += 32usize
+    }
+    slow_string(data, i)
+}
+
+fn primitive(data: [u8], pos: usize, token: str) -> usize {
+    let bytes = token.as_bytes()
+    if pos + bytes.len() > data.len() { return 0usize }
+    for i in 0usize..bytes.len() {
+        if bytes[i] != data[pos + i] { return 0usize }
+    }
+    pos + bytes.len()
+}
+
+fn value_end(data: [u8], pos: usize, depth: usize) -> usize {
+    if pos >= data.len() || depth > 128usize { return 0usize }
+    let c = data[pos]
+    if c == 34u8 { return string_end(data, pos) }
+    if c == 110u8 { return primitive(data, pos, "null") }
+    if c == 116u8 { return primitive(data, pos, "true") }
+    if c == 102u8 { return primitive(data, pos, "false") }
+    if c != 91u8 && c != 123u8 { return number_end(data, pos) }
+    let stop = c + 2u8
+    let mut i = skip_space(data, pos + 1usize)
+    if i < data.len() && data[i] == stop { return i + 1usize }
+    while i < data.len() {
+        if c == 123u8 {
+            if data[i] != 34u8 { return 0usize }
+            i = string_end(data, i)
+            if i == 0usize { return 0usize }
+            i = skip_space(data, i)
+            if i == data.len() || data[i] != 58u8 { return 0usize }
+            i = skip_space(data, i + 1usize)
+        }
+        let end = value_end(data, i, depth + 1usize)
+        if end == 0usize { return 0usize }
+        i = skip_space(data, end)
+        if i == data.len() { return 0usize }
+        if data[i] == stop { return i + 1usize }
+        if data[i] != 44u8 { return 0usize }
+        i = skip_space(data, i + 1usize)
+    }
+    0usize
+}
+
+// Build a first-byte index once. Keys with the same prefix share a chain.
+struct Lookup {
+    first: [usize; 256],
+    next: [usize; 17],
+}
+
+fn make_lookup(q: [u8], plan: Plan) -> Lookup {
+    let mut index = Lookup { first: [17usize; 256], next: [17usize; 17] }
+    for i in 0usize..plan.count {
+        let b = q[plan.keys[i].start].to_usize()
+        index.next[i] = index.first[b]
+        index.first[b] = i
+    }
+    index
+}
+
+// Cache short, validated key tokens by position. Include the closing quote
+// in the comparison so longer keys with a shared prefix cannot hit.
+@copy
+struct KeyHint {
+    token: u64,
+    mask: u64,
+    size: usize,
+    slot: usize,
+}
+
+struct Row {
+    hints: [KeyHint; 32],
+    values: [Span; 17],
+}
+
+fn same_key(data: [u8], pos: usize, q: [u8], key: Span) -> bool {
+    let n = key.end - key.start
+    if n <= 8usize && pos + 8usize <= data.len() && key.start + 8usize <= q.len() {
+        let bits = slime_load64(data, pos) ^ slime_load64(q, key.start)
+        return (bits << ((8usize - n) * 8usize).to_u32()) == 0u64
+    }
+    for i in 0usize..n {
+        if data[pos+i] != q[key.start+i] { return false }
+    }
+    true
+}
+
+fn decoded_key(data: [u8], start: usize, end: usize, q: [u8], plan: Plan) -> usize {
+    for slot in 0usize..plan.count {
+        let key = plan.keys[slot]
+        let mut i = start
+        let mut j = key.start
+        while i < end && j < key.end {
+            let mut c = data[i]
+            if c == 92u8 {
+                let mut tmp = [0u8; 4]
+                let (after, n) = escape_at(data, i, mut tmp)
+                if n != 1usize { break }
+                c = tmp[0]
+                i = after
+            } else { i += 1usize }
+            if c != q[j] { break }
+            j += 1usize
+        }
+        if i == end && j == key.end { return slot }
+    }
+    17usize
+}
+
+fn lookup_key(data: [u8], start: usize, end: usize, q: [u8], plan: Plan, index: Lookup) -> usize {
+    let mut slot = index.first[data[start].to_usize()]
+    while slot < 17usize {
+        let key = plan.keys[slot]
+        if key.end - key.start == end - start && same_key(data, start, q, key) { return slot }
+        slot = index.next[slot]
+    }
+    if end - start >= 6usize {
+        for i in start..end {
+            if data[i] == 92u8 { return decoded_key(data, start, end, q, plan) }
+        }
+    }
+    17usize
+}
+
+// Retain spans only for queried fields. Validate all other values as well.
+fn record_end(data: [u8], start: usize, q: [u8], plan: Plan, index: Lookup, mut row: Row) -> usize {
+    for s in 0usize..plan.count { row.values[s] = Span { start: 0usize, end: 0usize } }
+    if data[start] != 123u8 || plan.count == 0usize { return value_end(data, start, 0usize) }
+    let mut i = skip_space(data, start + 1usize)
+    if i < data.len() && data[i] == 125u8 { return i + 1usize }
+    let mut field = 0usize
+    while i < data.len() {
+        if data[i] != 34u8 { return 0usize }
+        let name = i + 1usize
+        let mut key_end = 0usize
+        let mut slot = 17usize
+        if field < 32usize && name + 8usize <= data.len() {
+            let word = slime_load64(data, name)
+            let hint = row.hints[field]
+            if hint.size > 0usize && (word & hint.mask) == hint.token {
+                slot = hint.slot
+                key_end = name + hint.size
+            }
+        }
+        if key_end == 0usize {
+            key_end = string_end(data, i)
+            if key_end == 0usize { return 0usize }
+            slot = lookup_key(data, name, key_end - 1usize, q, plan, index)
+            let size = key_end - name
+            if field < 32usize && size <= 8usize && name + 8usize <= data.len() {
+                let mask = ~0u64 >> ((8usize - size) * 8usize).to_u32()
+                row.hints[field] = KeyHint { token: slime_load64(data, name) & mask, mask: mask, size: size, slot: slot }
+            }
+        }
+        field += 1usize
+        i = skip_space(data, key_end)
+        if i == data.len() || data[i] != 58u8 { return 0usize }
+        let pos = skip_space(data, i + 1usize)
+        if pos >= data.len() { return 0usize }
+        let c = data[pos]
+        let end = if c == 34u8 { string_end(data, pos) }
+            else if num_digit(c) { unsigned_end(data, pos) }
+            else { value_end(data, pos, 1usize) }
+        if end == 0usize { return 0usize }
+        if slot < 17usize { row.values[slot] = Span { start: pos, end: end } }
+        i = skip_space(data, end)
+        if i == data.len() { return 0usize }
+        if data[i] == 125u8 { return i + 1usize }
+        if data[i] != 44u8 { return 0usize }
+        i = skip_space(data, i + 1usize)
+    }
+    0usize
+}
+
+// jq's type order. An absent field has the same comparison value as null.
+fn rank(data: [u8]) -> i32 {
+    if data.len() == 0usize || data[0] == 110u8 { return 0 }
+    let c = data[0]
+    if c == 102u8 { return 1 }
+    if c == 116u8 { return 2 }
+    if c == 34u8 { return 4 }
+    if c == 91u8 { return 5 }
+    if c == 123u8 { return 6 }
+    3
+}
+
+fn decode_string(data: [u8]) -> Vec<u8> {
+    let mut bytes = Vec.<u8>.new()
+    let mut i = 1usize
+    while i + 1usize < data.len() {
+        if data[i] != 92u8 {
+            bytes.push(data[i])
+            i += 1usize
+        } else {
+            let mut tmp = [0u8; 4]
+            let (after, n) = escape_at(data, i, mut tmp)
+            for j in 0usize..n { bytes.push(tmp[j]) }
+            i = after
+        }
+    }
+    bytes
+}
+
+fn compare(a: [u8], b: [u8]) -> i32 {
+    let r = rank(a)
+    let other = rank(b)
+    if r != other { return r - other }
+    if r == 3 { return compare_numbers(a, b) }
+    if r != 4 { return 0 }
+    let left = decode_string(a)
+    let right = decode_string(b)
+    let mut i = 0usize
+    while i < left.len() && i < right.len() {
+        if left[i] != right[i] { return left[i].to_i32() - right[i].to_i32() }
+        i += 1usize
+    }
+    if left.len() < right.len() { return -1 }
+    if left.len() > right.len() { return 1 }
+    0
+}
+
+fn selected(data: [u8], q: [u8], plan: Plan, row: Row) -> bool {
+    if plan.op == 0u8 { return true }
+    let v = row.values[plan.predicate]
+    let cmp = compare(data[v.start..v.end], q[plan.rhs.start..plan.rhs.end])
+    match plan.op {
+        1u8 => cmp == 0, 2u8 => cmp != 0, 3u8 => cmp < 0,
+        4u8 => cmp <= 0, 5u8 => cmp > 0, _ => cmp >= 0,
+    }
+}

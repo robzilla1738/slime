@@ -1,0 +1,78 @@
+PACKAGED: slime-0.5.0-macos-arm64.tar.gz (9288040 bytes, 8.86 MiB)
+{"platform":"darwin","arch":"arm64","version":"slime 0.5.0","node":"v26.15.1","rustc":"rustc 1.100.1 (20ddd0171 2026-11-25)","clang":"Homebrew clang version 23.1.8","llvm":"Homebrew LLVM version 23.1.8","build_sha256":"d88e877e1c871baa409651d81c1e98abe5d6356ddce27a207609ca23f733fd6a","installed_sha256":"c4780663d77980e0660c98679933ef2f77996dea1976881ce10ad4a375767c8f","files_sha256":"efa0c7dc753d7c6eb12bc359962455b6bbe66b6314ffec1dbec346e61de7050b","archive_sha256":"aec10ba99451efd3c97480e2ef4ad4f787ae43acf77a3cefefce27712992ccb2","archive_bytes":9288040}
+slime 0.5.0
+test iso add ... ok (0.17 ms)
+test result: 1 passed; 0 failed (3.04 ms)
+test particle step ... ok (0.04 ms)
+test result: 1 passed; 0 failed (1.14 ms)
+Built 6 artifact(s) (release):
+  dist/particles.manifest.json
+  dist/particles.wgsl
+  dist/particles.wasm
+  dist/particles.compute.mjs
+  dist/particles.compute.d.mts
+  dist/particles.wasm.sym
+
+Artifact: dist/particles.wasm (wasm)
+  Raw size:        338 B (0.33 KiB)
+  Gzip size:       264 B (0.26 KiB)
+  Code size:       228 B (0.22 KiB)
+
+Sections:
+  type                         19 B    5.6%  |#                   |
+  function                      5 B    1.5%  |                    |
+  memory                        5 B    1.5%  |                    |
+  global                       10 B    3.0%  |#                   |
+  export                       60 B   17.8%  |####                |
+  code                        231 B   68.3%  |##############      |
+
+Top functions:
+  __slime_batch_0                     162 B
+  advance                              65 B
+{"schema_version":1,"kind":"asset","raw_bytes":338,"gzip_bytes":264,"compressor":"miniz_oxide-9","passed":true}
+ISOLATED_COMPUTE: PASS
+{"mode":"--plan","name":"cold","wall":26.337417,"full":3.961207999999999,"hits":0,"failed":0}
+{"mode":"--plan","name":"comment","wall":23.862916,"full":4.232500000000002,"hits":2,"failed":0}
+{"mode":"--plan","name":"mutation","wall":22.414708000000005,"full":4.356207999999995,"hits":1,"failed":1}
+{"mode":"--plan","name":"moved failure","wall":23.103459,"full":5.57074999999999,"hits":1,"failed":1}
+{"mode":"--plan","name":"restore","wall":23.117541999999986,"full":3.515208000000001,"hits":1,"failed":0}
+{"mode":"--plan","name":"seed","wall":23.030207999999988,"full":4.18587500000001,"hits":0,"failed":0}
+{"mode":"--plan","name":"filter","wall":4.525499999999994,"full":4.138833000000005,"hits":0,"failed":0}
+{"mode":"--plan","name":"lost cache","wall":23.309416,"full":3.9885419999999954,"hits":0,"failed":0}
+{"mode":"--plan","name":"table cold","wall":22.384582999999992,"full":5.2400829999999985,"hits":0,"failed":0}
+{"mode":"--plan","name":"table warm","wall":23.500917000000015,"full":4.527209000000028,"hits":2,"failed":0}
+{"mode":"--plan","name":"table callback","wall":22.930124999999975,"full":5.872292000000016,"hits":1,"failed":1}
+{"mode":"--plan","name":"table restored","wall":23.869500000000016,"full":4.020792000000029,"hits":1,"failed":0}
+{"mode":"--plan","name":"table callee","wall":23.428707999999972,"full":3.9520840000000135,"hits":1,"failed":1}
+{"mode":"--plan","name":"empty","wall":21.861958000000016,"full":4.263500000000022,"hits":0,"failed":0}
+{"mode":"--plan","name":"restore removed suite","wall":22.319000000000017,"full":5.864332999999988,"hits":0,"failed":0}
+{"mode":"--reuse","name":"cold","wall":23.86787499999997,"full":6.069749999999999,"hits":0,"failed":0}
+{"mode":"--reuse","name":"comment","wall":23.264792,"full":4.6908750000000055,"hits":2,"failed":0}
+{"mode":"--reuse","name":"mutation","wall":24.20141600000005,"full":4.878916000000004,"hits":1,"failed":1}
+{"mode":"--reuse","name":"moved failure","wall":23.55704099999997,"full":4.153332999999975,"hits":1,"failed":1}
+{"mode":"--reuse","name":"restore","wall":24.636541999999963,"full":5.08400000000006,"hits":1,"failed":0}
+{"mode":"--reuse","name":"seed","wall":24.31595900000002,"full":5.103917000000024,"hits":0,"failed":0}
+{"mode":"--reuse","name":"filter","wall":6.650250000000028,"full":4.712292000000048,"hits":0,"failed":0}
+{"mode":"--reuse","name":"lost cache","wall":23.538832999999954,"full":4.094791999999984,"hits":0,"failed":0}
+{"mode":"--reuse","name":"table cold","wall":23.383959000000004,"full":5.020792000000029,"hits":0,"failed":0}
+{"mode":"--reuse","name":"table warm","wall":23.849290999999994,"full":4.301000000000045,"hits":2,"failed":0}
+{"mode":"--reuse","name":"table callback","wall":24.071500000000015,"full":6.621665999999891,"hits":1,"failed":1}
+{"mode":"--reuse","name":"table restored","wall":23.299207999999908,"full":4.592333000000053,"hits":1,"failed":0}
+{"mode":"--reuse","name":"table callee","wall":24.822832999999946,"full":4.56412499999999,"hits":1,"failed":1}
+{"mode":"--reuse","name":"empty","wall":22.337333000000058,"full":3.4575419999999895,"hits":0,"failed":0}
+{"mode":"--reuse","name":"restore removed suite","wall":23.001541999999972,"full":4.615750000000048,"hits":0,"failed":0}
+{"projects":65,"slots":42,"evicted":23}
+{"checks":10,"mappedWarnings":12,"warmControls":12,"staleAssertions":5,"jit":2,"mcp":4,"watch":2}
+{"original":"still_broken","unchecked999":"no_longer_traps","checked999":"still_broken","guarded":"fixed_for_case","frozenAssertion":true,"changedExpectationRejected":true,"offlineTests":5,"serde":["vm","jit","native"]}
+{"check":"w7_private_fault","project":"lens_cli_with_lens_core","added_lines":1000,"compiler_sha256":"c4780663d77980e0660c98679933ef2f77996dea1976881ce10ad4a375767c8f","public_pin_sha256":"6f3c5658f568aedb3f9c194affb155e857901fba359e6b875c542e5dbdc65589","linked_consumers":3,"vm_tests":12,"expected_failures":1,"stale_consumer_rejected":true,"repaired_digest":"12706675174777654052","fault_digest":"3975378887846660707","revert_matches":true}
+
+running 2 tests
+test dsp_cartridge_builds_and_verifies_web_worklet_and_clap ... CHROME_AUDIO_OK:blocks=38:cmds=5:err=3.77e-6
+CLAP_VALIDATOR_SUMMARY: 44 tests run, 35 passed, 0 failed, 0 warnings, 9 skipped
+ok
+test rejects_non_no_alloc_audio_entrypoints ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.25s
+
+ISOLATED_PREVIEW: PASS
+ISOLATED_VERIFY: PASS

@@ -1,0 +1,96 @@
+@copy
+struct Group {
+    hash: u64,
+    start: usize,
+    size: usize,
+    count: i64,
+    total: i64,
+}
+
+// Slots contain one-based indices. Key bytes and groups remain in encounter order.
+struct Table {
+    slots: Vec<usize>,
+    groups: Vec<Group>,
+    keys: Vec<u8>,
+}
+
+fn grow(mut table: Table) {
+    let size = if table.slots.len() == 0usize { 16usize } else { table.slots.len() * 2usize }
+    table.slots.clear()
+    table.slots.reserve(size)
+    for i in 0usize..size { table.slots.push(0usize) }
+    for i in 0usize..table.groups.len() {
+        let mut slot = table.groups[i].hash.to_usize() & (size - 1usize)
+        while table.slots[slot] != 0usize { slot = (slot + 1usize) & (size - 1usize) }
+        table.slots[slot] = i + 1usize
+    }
+}
+
+fn same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0usize..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+fn find_group(mut table: Table, key: [u8]) -> usize {
+    if table.groups.len() * 2usize >= table.slots.len() { grow(mut table) }
+    let mut hash = 14695981039346656037u64
+    for i in 0usize..key.len() { hash = (hash ^ key[i].to_u64()).wrapping_mul(1099511628211u64) }
+    let mask = table.slots.len() - 1usize
+    let mut slot = hash.to_usize() & mask
+    while table.slots[slot] != 0usize {
+        let index = table.slots[slot] - 1usize
+        let g = table.groups[index]
+        if g.hash == hash && same(key, table.keys[g.start..(g.start + g.size)]) { return index }
+        slot = (slot + 1usize) & mask
+    }
+    let index = table.groups.len()
+    table.slots[slot] = index + 1usize
+    table.groups.push(Group { hash, start: table.keys.len(), size: key.len(), count: 0i64, total: 0i64 })
+    for i in 0usize..key.len() { table.keys.push(key[i]) }
+    index
+}
+
+fn integer(data: [u8]) -> Option<i64> {
+    if data.len() == 0usize { return None }
+    let negative = data[0] == 45u8
+    let mut i = if negative || data[0] == 43u8 { 1usize } else { 0usize }
+    if i == data.len() { return None }
+    let mut n = 0i64
+    while i < data.len() {
+        let c = data[i]
+        if c < 48u8 || c > 57u8 { return None }
+        if n <= -922337203685477580i64 {
+            if n < -922337203685477580i64 || c > 56u8 || (c == 56u8 && !negative) { return None }
+        }
+        n = n * 10i64 - (c - 48u8).to_i64()
+        i += 1usize
+    }
+    if negative { return Some(n) }
+    Some(0i64 - n)
+}
+
+fn overflows(a: i64, b: i64, sum: i64) -> bool {
+    ((a ^ sum) & (b ^ sum)) < 0i64
+}
+
+fn emit_groups(table: Table, totals: bool, mut w: Writer, mut out: [u8]) {
+    if totals { emit_row(mut w, mut out, "key,count,total".as_bytes()) }
+    else { emit_row(mut w, mut out, "key,count".as_bytes()) }
+    for i in 0usize..table.groups.len() {
+        let g = table.groups[i]
+        // Quoted keys retain their inner doubled quotes in the key arena.
+        put(mut w, mut out, 34u8)
+        append(mut w, mut out, table.keys[g.start..(g.start + g.size)])
+        put(mut w, mut out, 34u8)
+        put(mut w, mut out, 44u8)
+        number(mut w, mut out, g.count)
+        if totals {
+            put(mut w, mut out, 44u8)
+            number(mut w, mut out, g.total)
+        }
+        put(mut w, mut out, 10u8)
+    }
+}

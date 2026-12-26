@@ -1,0 +1,11 @@
+rustc 1.100.1 (20ddd0171 2026-11-25)
+v24.22.1
+Python 3.12.3
+Ubuntu clang version 23.1.8 (++20261215074230+8bd1f7f0e771-1~exp1~20261215074251.108)
+Target: x86_64-pc-linux-gnu
+Thread model: posix
+InstalledDir: /home/user/llvm23/usr/lib/llvm-23/bin
+Ubuntu LLD 23.1.8
+Linux 6.8.0-117-generic x86_64
+MemTotal:       16374768 kB
+4a8baa5337b1d85d1be99381b314144610c905fbd772e2ab356095cf0d35b2b4  /home/user/slime/target/release/slime

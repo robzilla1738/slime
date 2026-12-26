@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#071021">
+<title>The Life of Jesus</title>
+<meta name="description" content="Turn a glass snow globe and follow twelve miniature scenes from the journey to Bethlehem to the Ascension. Made in Slime v0.4.">
+<style>
+:root{color-scheme:dark;--white:#fff9ed;--gold:#ebc888;--faint:#bfcad7;--line:#cadbff38;--s:1;--d:550px;--serif:"Times New Roman",Times,serif}
+*{box-sizing:border-box}
+body{margin:0;isolation:isolate;background:#050d1c;color:var(--white);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;-webkit-font-smoothing:antialiased}
+#night,#snow{position:fixed;inset:0;pointer-events:none;width:100%;height:100%;z-index:-2}
+#snow{z-index:1}
+button{font:inherit;border:0;background:none;color:inherit;padding:0;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:10px;transition:background .25s,color .25s,border-color .25s;-webkit-tap-highlight-color:transparent}
+button:focus-visible,a:focus-visible{outline:2px solid var(--gold);outline-offset:5px}
+button:hover{color:var(--gold)}
+svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.55;stroke-linecap:round;stroke-linejoin:round;flex:none}
+#page{width:100%;max-width:2000px;min-height:100svh;margin:auto;padding:calc(32px * var(--s)) 5.1% calc(31px * var(--s));display:grid;grid-template-rows:auto 1fr auto;gap:calc(14px * var(--s))}
+header,footer,.controls,.navigation,.hint,.number,.brand{display:flex;align-items:center}
+header{justify-content:space-between}
+.brand{font:normal max(21px,calc(27px * var(--s))) var(--serif);letter-spacing:-.025em;gap:12px;white-space:nowrap}
+#mark{height:calc(51px * var(--s));width:calc(42px * var(--s));color:var(--gold);filter:drop-shadow(0 0 9px #ffc86644)}
+.controls,.navigation{gap:calc(13px * var(--s))}
+.ring,.key{border:1px solid #cadbff45;border-radius:40px;background:#16223635;min-width:var(--height);height:var(--height);font-size:max(14px,calc(15px * var(--s)));font-weight:500}
+.controls{--height:max(42px,calc(44px * var(--s)))}
+.ring:hover,.key:hover{background:#a5c0f01a;border-color:#ebc888a8}
+.index{padding:0 calc(21px * var(--s))}
+.index svg{width:18px}
+main{display:grid;grid-template-columns:44% 56%;align-items:center}
+.copy{margin-left:8.4%;position:relative;z-index:2;padding:24px 0;max-width:calc(505px * var(--s))}
+.number{font:600 max(11px,calc(12px * var(--s)))/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;letter-spacing:.24em;text-transform:uppercase;color:var(--gold);gap:17px}
+.number:before{content:"";height:1px;width:42px;background:currentColor}
+h1,h2,p{margin:0}
+h1{font:normal var(--title)/.995 var(--serif);letter-spacing:-.043em;margin:calc(24px * var(--s)) 0 calc(26px * var(--s));text-wrap:balance}
+#narrative{font-size:max(15px,var(--body));line-height:1.68;letter-spacing:.002em;color:#d1d9e5;max-width:calc(414px * var(--s));text-wrap:pretty}
+#book{font-size:max(14px,calc(15px * var(--s)));color:var(--gold);margin-top:calc(12px * var(--s));min-height:40px}
+#book:hover{text-decoration:underline;text-underline-offset:4px}
+#book svg{width:18px}
+.navigation{--height:max(47px,calc(55px * var(--s)));margin-top:calc(32px * var(--s))}
+.key,.key:hover{padding:0 calc(27px * var(--s));gap:calc(25px * var(--s));font-weight:600;color:#28211a;background:#f1d29b;border-color:transparent}
+.key:hover{background:#ffdfab}
+.navigation svg{width:22px;height:22px}#forward{display:flex}
+.stage{display:flex;align-items:center;flex-direction:column;justify-content:center;min-width:0;position:relative}
+#glass{position:relative;touch-action:none;cursor:grab;display:block;width:var(--d);aspect-ratio:10/11;user-select:none;border-radius:44% 44% 18% 18%;transform-origin:50% 90%}
+#glass:active{cursor:grabbing}
+#glass canvas{width:100%;height:100%;display:block;pointer-events:none}
+.hint{color:#b4c1d2;font-size:max(12px,calc(13px * var(--s)));font-weight:400;letter-spacing:.018em;justify-content:center;gap:10px;line-height:1.5;margin-top:calc(6px * var(--s))}
+.hint svg{width:19px;height:19px}#detail{gap:5px;min-height:38px;padding-inline:3px;margin-block:-8px}#detail svg{width:16px;height:16px}#detail[aria-pressed=true]{color:var(--gold)}.sep{width:3px;height:3px;background:#bac4ce;border-radius:50%}
+footer{gap:3.3%;font-size:max(13px,calc(14px * var(--s)));color:#d5dce6}
+#play{min-height:44px;white-space:nowrap;font-weight:500;gap:12px}
+#play svg{width:16px;height:16px;fill:var(--gold);stroke:var(--gold)}
+#timeline{display:flex;justify-content:space-between;align-items:center;position:relative;flex:1;min-width:0}
+#timeline:before{content:"";position:absolute;inset:50% 18px auto 18px;height:1px;background:linear-gradient(to right,var(--gold) var(--progress,0%),#bbcce452 var(--progress,0%))}
+.stop{height:44px;width:min(36px,8.33%);position:relative}
+.stop:before,.stop:after{content:"";width:6px;height:6px;border-radius:50%;background:#8594ab}
+.stop:after{position:absolute;background:transparent;width:20px;height:20px;border:1px solid transparent}
+.stop:hover:after,.stop[aria-current]:after{border-color:var(--gold)}
+.stop:hover:before,.stop[aria-current]:before,.past:before{background:var(--gold)}
+.stop[aria-current]:before{height:10px;width:10px;border-radius:1px;transform:rotate(45deg);box-shadow:0 0 16px #efbd6e}
+.stop span{display:none;position:absolute;bottom:105%;width:max-content;max-width:180px;font-size:13px;padding:9px 13px;background:#15233a;border:1px solid var(--line);border-radius:8px;pointer-events:none}
+.stop:hover span,.stop:focus-visible span{display:block}
+.stop:last-child span,.stop:nth-last-child(2) span{right:0}
+#count{font-variant-numeric:tabular-nums;color:var(--gold);letter-spacing:.05em}
+#count span{margin-left:7px;color:var(--faint)}
+dialog{color:var(--white);background:#0b172a;border:1px solid #afbed452;border-radius:20px;padding:32px;width:min(92vw,596px);max-height:90svh;box-shadow:0 30px 120px #0009}
+dialog::backdrop{background:#020914b8;backdrop-filter:blur(9px)}
+dialog h2{font:normal 36px/1.2 var(--serif);letter-spacing:-.025em;padding-right:42px}
+.close{position:absolute;right:19px;top:22px;width:44px;height:44px}
+#entries{margin:21px -8px 14px;display:grid;grid-template-columns:1fr 1fr;gap:4px}
+#entries button{font-size:14px;padding:11px;min-height:48px;border-radius:8px;gap:12px;justify-content:flex-start;text-align:left}
+#entries span{color:var(--gold);font-size:12px;letter-spacing:.06em}
+#entries :is(button:hover,[aria-current]){background:#ffffff0d}
+.credits{font-size:13px;color:var(--faint);line-height:1.6}
+.credits a{color:var(--gold);text-underline-offset:3px}
+#scripture{width:min(92vw,510px)}
+blockquote{font:normal clamp(23px,3vw,31px)/1.43 var(--serif);margin:25px 0}
+#notice{position:fixed;inset:auto 0 10% 0;width:fit-content;max-width:94vw;margin:auto;padding:12px 20px;border-radius:12px;background:#132036;border:1px solid var(--line);font-size:14px;z-index:4;text-align:center}
+#notice:empty{display:none}
+#link{width:100%;border:1px solid var(--line);border-radius:8px;background:#050d1c;color:white;font-size:16px;padding:12px;margin-top:20px}
+@media(prefers-reduced-motion:no-preference){
+  .reveal{animation:reveal .46s ease-out}
+  @keyframes reveal{from{opacity:.12;transform:translateY(6px)}}
+  dialog[open]{animation:reveal .21s ease-out}
+}
+@media(max-width:980px){.copy{margin-left:3%}.controls{gap:8px}#page{padding-inline:4%}}
+.portrait #page{padding:14px 5% 12px;gap:8px}
+.portrait .brand{font-size:clamp(17px,5vw,23px);gap:6px}
+.portrait #mark{width:26px;height:38px}
+.portrait .controls{--height:40px;gap:6px}
+.portrait .index{padding:0}
+.portrait .index span,.portrait #expand,.portrait #play span,.portrait .stop span{display:none}
+.portrait main{display:flex;flex-direction:column-reverse;justify-content:center;gap:17px}
+.portrait .copy{text-align:center;margin:0;padding:0;max-width:490px}
+.portrait .number{justify-content:center;gap:12px;font-size:10px}
+.portrait .number:before,.portrait .number:after{content:"";height:1px;width:23px;background:var(--gold)}
+.portrait h1{line-height:1.01;margin:10px 0 12px}
+.portrait #narrative{font-size:max(14px,var(--body));line-height:1.52;padding:0 2%;margin:auto;max-width:420px}
+.portrait #book{margin-top:3px;font-size:13px;min-height:38px;gap:8px}
+.portrait #book svg{width:16px}
+.portrait .navigation{justify-content:center;margin-top:9px;--height:45px}
+.portrait .hint{font-size:11px;margin-top:0;gap:7px}
+.portrait .hint svg{width:16px}.portrait #detail{padding-inline:0;gap:3px}
+.portrait #play{width:35px;justify-content:flex-start}
+.portrait footer{gap:6px}.portrait #count{font-size:11px;margin-left:7px}
+.portrait #timeline:before{inset-inline:4.16%}
+.portrait .stop:after{width:16px;height:16px}
+@media(max-width:540px){#entries{grid-template-columns:1fr;gap:0}dialog{padding:23px}.close{top:21px;right:16px}#entries button{padding:8px;min-height:43px}}
+@media(max-height:710px){.portrait main{gap:11px}.portrait .navigation{margin-top:4px}.portrait #page{padding-block:10px 6px}.portrait h1{margin:6px 0 9px}.portrait #book{min-height:36px}.portrait #narrative{line-height:1.45}}
+@media(max-width:360px){.portrait .controls{--height:36px;gap:4px}.portrait #page{padding-inline:4%}}
+</style>
+<body data-opening="1">
+<canvas id="night" aria-hidden="true"></canvas>
+<canvas id="snow" aria-hidden="true"></canvas>
+<div id="page">
+<header>
+  <div class="brand"><svg id="mark" viewBox="-20 -24 40 48" aria-hidden="true"></svg>The Life of Jesus</div>
+  <nav class="controls" aria-label="Journey controls">
+    <button class="ring index" data-icon="1" aria-label="Chapters" aria-haspopup="dialog"><span>Chapters</span></button>
+    <button class="ring" id="sound" data-icon="2" aria-label="Enable sound" aria-pressed="false"></button>
+    <button class="ring" id="share" data-icon="4" aria-label="Share chapter"></button>
+    <button class="ring" id="expand" data-icon="13" aria-label="Full screen"></button>
+  </nav>
+</header>
+<main>
+  <section class="copy" aria-label="Chapter">
+    <div id="text" aria-live="polite" aria-atomic="true">
+      <div class="number" id="chapter"></div>
+      <h1></h1>
+      <p id="narrative"></p>
+      <button id="book" data-icon="5" aria-haspopup="dialog"><span></span></button>
+    </div>
+    <nav class="navigation" aria-label="Read another chapter">
+      <button class="ring" id="previous" data-icon="6" aria-label="Previous chapter"></button>
+      <button class="key" id="next"><span>Next chapter</span><span id="forward" data-icon="7"></span></button>
+    </nav>
+  </section>
+  <section class="stage" aria-label="Miniature">
+    <button id="glass" aria-describedby="hint"><canvas id="scene"></canvas></button>
+    <div class="hint" id="hint" data-icon="12">Drag to rotate <i class="sep"></i> Tap to shake <i class="sep"></i><button id="detail" data-icon="15" aria-pressed="false"><span>Zoom in</span></button></div>
+  </section>
+</main>
+<footer>
+  <button id="play" data-icon="8" aria-label="Play journey" aria-pressed="false"><span>Play journey</span></button>
+  <nav id="timeline" aria-label="Chapter timeline"></nav>
+  <div id="count"></div>
+</footer>
+</div>
+<dialog id="chapters" aria-labelledby="contents"><h2 id="contents">Chapters</h2>
+  <button class="close" data-icon="10" aria-label="Close"></button><nav id="entries" aria-label="All chapters"></nav>
+  <p class="credits">A miniature world made with <a href="https://github.com/robzilla1738/slime" target="_blank" rel="noopener">Slime v0.4</a>. Drag to look around, double-click to reset, or use the arrow keys to change chapters.</p>
+</dialog>
+<dialog id="scripture" aria-labelledby="reference">
+  <button class="close" data-icon="10" aria-label="Close"></button>
+  <div id="reference" class="number"></div><blockquote></blockquote><p class="credits">King James Version</p>
+</dialog>
+<dialog id="sharing" aria-labelledby="sharingTitle"><h2 id="sharingTitle">Share this chapter</h2>
+  <button class="close" data-icon="10" aria-label="Close"></button>
+  <input id="link" aria-label="Chapter link" readonly>
+</dialog>
+<output id="notice" role="status" aria-live="polite"></output>
+<noscript>Open this page in a browser with WebAssembly and JavaScript enabled to explore the globe.</noscript>
+<script>
+/*APP*/
+</script>
+</body>
+</html>

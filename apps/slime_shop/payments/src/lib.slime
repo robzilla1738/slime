@@ -1,0 +1,28 @@
+//! A simulated local payment has no provider-side effects. The database
+//! commits the resulting balance and receipt in one transaction.
+@no_alloc
+pub fn charge_units(qty: u32, price: u64, balance: u64) -> Option<u64> {
+    let room = 18446744073709551615u64 - balance
+    if price != 0u64 && qty.to_u64() > room / price { return None }
+    Some(qty.to_u64() * price)
+}
+
+// Zero is reserved for an absent receipt. Decoding rejects zero-unit orders.
+@no_alloc
+fn has_receipt(prior_qty: u32) -> bool { prior_qty != 0u32 }
+
+@no_alloc
+pub fn checkout_status(sku: u32, qty: u32, prior_sku: u32, prior_qty: u32) -> u32 {
+    if !has_receipt(prior_qty) {
+        // A fresh charge is only valid with an empty receipt slot.
+        assert prior_sku == 0u32
+        return 201u32
+    }
+    if prior_sku != sku || prior_qty != qty { return 409u32 }
+    200u32
+}
+
+test "retry_after_timeout" {
+    assert checkout_status(101u32, 3u32, 101u32, 3u32) == 200u32
+    assert checkout_status(101u32, 2u32, 101u32, 3u32) == 409u32
+}

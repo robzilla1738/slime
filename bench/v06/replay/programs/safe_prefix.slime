@@ -1,0 +1,7 @@
+// A byte budget must never split a UTF-8 scalar or exceed the wire limit.
+pub fn safe_prefix(budget: u32) -> u32 {
+    let label = "café!"
+    let mut end = min(label.len(), budget.to_usize())
+    let prefix = label[0usize..end]
+    prefix.len().to_u32()
+}

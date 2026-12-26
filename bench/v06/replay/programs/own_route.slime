@@ -1,0 +1,17 @@
+// Parsing the path component operates on a view of the request without
+// the "v2/" prefix. A legacy unversioned request already starts at zero.
+view struct Route { path: str }
+
+fn parse(line: str) -> Route from line {
+    let start = if line.starts_with("v2/") { 3usize } else { 0usize }
+    let rest = line[start..line.len()]
+    let mut end = start
+    while end < line.len() && line[end] != 63u8 { end += 1usize }
+    Route { path: rest[0usize..end] }
+}
+
+pub fn own_route(versioned: bool) -> u32 {
+    let raw = if versioned { String.from("v2/files?x") } else { String.from("files?x") }
+    let route = Owned.parse(take raw, |line| parse(line))
+    route.view().path.len().to_u32()
+}

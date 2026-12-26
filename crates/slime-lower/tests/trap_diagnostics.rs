@@ -131,6 +131,11 @@ pub fn trig_slice_range() -> i32 {
     sub.len().to_i32()
 }
 
+pub fn trig_task_failure() -> i32 {
+    tasks { spawn { let n = 1u32 } }
+    0
+}
+
 pub fn trig_assert() -> i32 {
     let ok: bool = false
     assert ok
@@ -234,6 +239,15 @@ fn four_backend_differential_traps_match_byte_for_byte() {
     sources.add_file("fixtures/traps.slime", source);
 
     let mut module = compile_to_mir("trap_suite", source).expect("lower trap suite");
+    // Exercise the join failure path even on backends where trapping directly
+    // inside a worker would terminate the process before the parent resumes.
+    let worker = module.functions.iter_mut()
+        .find(|f| f.name.starts_with("__task_fn_"))
+        .expect("generated task worker");
+    worker.blocks[0].terminator = Terminator::Return {
+        value: Operand::Const(ConstValue::I32(TrapCode::DivideByZero as i32)),
+        span: worker.span,
+    };
     verify_mir(&mut module).expect("verify trap suite");
 
     let cases: &[(&str, &str)] = &[
@@ -249,6 +263,7 @@ fn four_backend_differential_traps_match_byte_for_byte() {
         ("trig_array_bounds", "index 5 >= len 3"),
         ("trig_slice_range", "range start 3 > end 1"),
         ("trig_assert", "assertion failed"),
+        ("trig_task_failure", "panic after child task trapped with DivideByZero (2)"),
         ("trig_invalid_refinement", "refinement failed for value -3"),
         ("trig_call_depth", "call depth 512 exceeded limit 512"),
     ];
@@ -451,6 +466,7 @@ fn direct_mir_traps_and_multifile_spans_match_across_four_backends() {
                 Default::default()
             },
             narrow_views: Default::default(),
+            call_cleanup: Default::default(),
             gpu_io: vec![],
             span,
             lexical_scopes: vec![],
@@ -1085,8 +1101,8 @@ fn order_policy_release_wasm_keeps_zero_byte_overhead_and_writes_sidecar() {
     let parsed = TrapTable::from_json(&fs::read_to_string(&sidecar).expect("read order_policy sidecar")).expect("valid JSON");
     assert!(!parsed.funcs.is_empty());
     assert_eq!(
-        artifact.bytes, 766,
-        "release order_policy.wasm grew from 766 B baseline to {} B",
+        artifact.bytes, 734,
+        "release order_policy.wasm grew from 734 B baseline to {} B",
         artifact.bytes
     );
     let _ = fs::remove_dir_all(&dir);

@@ -1,3 +1,5 @@
+import { clockSources, verifyClock } from "./clock_replay.mjs";
+import { fixtures, verifyOrders } from "./task_orders.mjs";
 // Zero-dependency headless Chrome (CDP) verification for site/ over local HTTP.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -23,6 +25,7 @@ const MIME = {
   ".json": "application/json; charset=utf-8",
   ".wasm": "application/wasm",
   ".svg": "image/svg+xml",
+  ".webp": "image/webp",
   ".wgsl": "text/plain; charset=utf-8",
 };
 
@@ -48,6 +51,7 @@ const httpServer = createServer((req, res) => {
 await new Promise((r) => httpServer.listen(0, "127.0.0.1", r));
 const port = httpServer.address().port;
 const baseUrl = `http://127.0.0.1:${port}/`;
+const playgroundUrl = existsSync(join(siteDir, "playground.html")) ? `${baseUrl}playground.html` : baseUrl;
 
 const chrome = spawn(CHROME, [
   "--headless=new",
@@ -146,11 +150,30 @@ try {
   await cdp.send("Page.enable");
   await cdp.send("Runtime.enable");
   await cdp.send("Network.enable");
+  const orbit = process.argv.includes("--orbit");
+  if (orbit) {
+    const {verifyOrbit} = await import("../../../apps/orbit/verify.mjs");
+    await verifyOrbit({cdp, siteDir, evalJs, waitFor, saveShot});
+  } else {
   await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
   await cdp.send("Page.navigate", { url: baseUrl });
+  if (playgroundUrl !== baseUrl) {
+    await waitFor(cdp, `document.querySelector("h1 img")?.naturalWidth > 0`, 10000, "Slime wordmark");
+    const install = await evalJs(cdp, `document.querySelector("#install .setup p")?.textContent`);
+    assert.match(install, /v0\.0\.6 development release/);
+    await saveShot(cdp, "00-home.png");
+    await evalJs(cdp, `document.querySelector('.actions a[href="playground.html"]').click()`);
+  }
 
-  // Wait for engine load and initial v0.5 Rewind & Prove landing challenge
+  // Wait for engine load and the initial Rewind & Prove challenge.
   await waitFor(cdp, `document.getElementById("panel-rewind")?.textContent?.includes("STILL_BROKEN")`, 15000, "initial Rewind & Prove STILL_BROKEN");
+  const ordersVerified = await evalJs(cdp, `(async () => {
+    const { loadSlimeEngine } = await import("./engine.mjs");
+    const engine = await loadSlimeEngine("./engine/slime_wasm.wasm");
+    return (${verifyOrders})(engine, ${JSON.stringify(fixtures)}) &&
+      (${verifyClock})(engine, ${JSON.stringify(clockSources)});
+  })()`);
+  assert.equal(ordersVerified, true, "Browser task-order proof checks");
   const initMeta = await evalJs(cdp, `({
     exampleId: document.getElementById("example-select")?.value,
     edition: document.getElementById("edition-select")?.value,
@@ -176,9 +199,24 @@ try {
 
   // Exercise Apply 1-Line Fix -> FIXED, Test Diverged Edit -> DIVERGED, and Reset Bug -> STILL_BROKEN
   await evalJs(cdp, `[...document.querySelectorAll("#panel-rewind button")].find(b => b.textContent === "Apply 1-Line Fix").click()`);
-  await waitFor(cdp, `document.getElementById("panel-rewind")?.textContent?.includes("FIXED") && document.getElementById("status-pill")?.textContent?.startsWith("OK")`, 10000, "prove_edit FIXED verdict");
+  await waitFor(cdp, `document.querySelector("#panel-rewind .status-ok")?.textContent === "FIXED_FOR_CASE" && document.getElementById("status-pill")?.textContent?.startsWith("OK")`, 10000, "prove_edit FIXED_FOR_CASE verdict");
+  await saveShot(cdp, "01b-desktop-dark-fixed-for-case.png");
+  await cdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+  await evalJs(cdp, `document.querySelector("#panel-rewind .status-ok").scrollIntoView({block: "center"})`);
+  assert.ok(await evalJs(cdp, `document.documentElement.scrollWidth <= window.innerWidth + 1`), "Rewind verdict overflows at 390px");
+  await saveShot(cdp, "01b-mobile-dark-fixed-for-case.png");
+  await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
+  await evalJs(cdp, `(() => {
+    const source = document.getElementById("code-input");
+    source.value = "pub fn main() -> i32 { 999 }";
+    source.dispatchEvent(new Event("input", { bubbles: true }));
+    [...document.querySelectorAll("#panel-rewind button")].find(b => b.textContent === "Re-run Prove").click();
+  })()`);
+  await waitFor(cdp, `document.querySelector("#panel-rewind .status-err")?.textContent === "STILL_BROKEN" && document.getElementById("panel-rewind").textContent.includes("999") && !document.querySelector("#panel-rewind .rewind-slider")`, 10000, "wrong value rejected and stale trace cleared");
+  await saveShot(cdp, "01c-desktop-dark-wrong-result.png");
   await evalJs(cdp, `[...document.querySelectorAll("#panel-rewind button")].find(b => b.textContent === "Test Diverged Edit").click()`);
   await waitFor(cdp, `document.getElementById("panel-rewind")?.textContent?.includes("DIVERGED")`, 10000, "prove_edit DIVERGED verdict");
+  await saveShot(cdp, "01d-desktop-dark-diverged.png");
   await evalJs(cdp, `[...document.querySelectorAll("#panel-rewind button")].find(b => b.textContent === "Reset Bug").click()`);
   await waitFor(cdp, `document.getElementById("panel-rewind")?.textContent?.includes("STILL_BROKEN")`, 10000, "prove_edit reset STILL_BROKEN");
 
@@ -192,6 +230,7 @@ try {
   // Version badge, doc links, and syntax highlight layer parity
   const chromeMeta = await evalJs(cdp, `({
     version: document.querySelector(".version-badge")?.textContent?.trim(),
+    description: document.querySelector('meta[name="description"]')?.content,
     links: [...document.querySelectorAll('a[href^="https://github.com/robzilla1738/slime"]')].map(a => a.href),
     kwCount: document.querySelectorAll("#code-highlight .tok-kw").length,
     attrCount: document.querySelectorAll("#code-highlight .tok-attr").length,
@@ -199,12 +238,13 @@ try {
     typeCount: document.querySelectorAll("#code-highlight .tok-type").length,
     highlightMatches: document.getElementById("code-highlight").textContent === (document.getElementById("code-input").value.endsWith("\\n") ? document.getElementById("code-input").value + "\\n" : document.getElementById("code-input").value),
   })`);
-  assert.equal(chromeMeta.version, "v0.5.0", `Unexpected version badge: ${chromeMeta.version}`);
+  assert.equal(chromeMeta.version, "v0.0.6 dev", `Unexpected version badge: ${chromeMeta.version}`);
+  assert.match(chromeMeta.description, /v0\.0\.6 development release/);
   assert.ok(chromeMeta.links.length >= 4, `Expected GitHub/Spec/SKILL.md links, got ${JSON.stringify(chromeMeta.links)}`);
   assert.ok(chromeMeta.kwCount > 0 && chromeMeta.attrCount > 0 && chromeMeta.commentCount > 0 && chromeMeta.typeCount > 0, `Missing highlight tokens: ${JSON.stringify(chromeMeta)}`);
   assert.equal(chromeMeta.highlightMatches, true, "Syntax highlight text drifted from textarea value");
 
-  // Verify all 4 v0.5 presets run and pass unit tests under default ed. 0.5
+  // Verify all four edition 0.5 presets run and pass unit tests.
   const v05Presets = [
     { id: "interp_fmt_v05", val: "11", stdoutPart: "score=42, pct=87.6, hex=1a, bin=11010" },
     { id: "views_owned_v05", val: "49", stdoutPart: "key=host, val=localhost" },
@@ -249,13 +289,15 @@ try {
   }`);
   await waitFor(cdp, `document.querySelector(".stdout-block")?.textContent?.includes("pct=87.6")`, 10000, "restore ed. 0.5 interpolation");
 
-  // Verify Hello Slime (v0.4) showcase
+  // Verify the Hello Slime example.
   await evalJs(cdp, `{
     const s = document.getElementById("example-select");
     s.value = "hello_slime";
     s.dispatchEvent(new Event("change"));
   }`);
   await waitFor(cdp, `document.getElementById("status-pill")?.textContent?.startsWith("OK") && document.querySelector(".value-display")?.textContent === "42"`, 10000, "hello_slime OK check");
+  assert.equal(await evalJs(cdp, `document.querySelector("#example-select option:checked")?.textContent`), "Hello Slime");
+  assert.equal(await evalJs(cdp, `document.getElementById("code-input").value.split("\\n")[0]`), "//! Welcome to Slime.");
   const initStdout = await evalJs(cdp, `document.querySelector(".stdout-block")?.textContent`);
   assert.equal(
     initStdout,
@@ -376,7 +418,7 @@ try {
 
   // Check Byte Ledger (slime-interop live WASM inspection!)
   await evalJs(cdp, `document.querySelector('[data-tab="ledger"]').click()`);
-  await waitFor(cdp, `document.getElementById("ledger-detail")?.textContent?.includes("766 B raw")`, 10000, "order_policy 766 B ledger");
+  await waitFor(cdp, `document.getElementById("ledger-detail")?.textContent?.includes("734 B raw")`, 10000, "order_policy 734 B ledger");
   await saveShot(cdp, "05-desktop-dark-ledger.png");
 
   // Check Live Demos tab (physics, asteroids, synth, order_policy, lens, apex_vela, studio)
@@ -425,15 +467,17 @@ try {
   // Shared #code= link hides Break E0404 toggle and runs shared code
   const sharedHash = "u." + Buffer.from("pub fn main() -> i32 { 77 }").toString("base64url");
   await cdp.send("Page.navigate", { url: "about:blank" });
-  await cdp.send("Page.navigate", { url: `${baseUrl}#code=${sharedHash}` });
-  await waitFor(cdp, `document.querySelector(".value-display")?.textContent === "77"`, 10000, "shared #code execution");
+  await cdp.send("Page.navigate", { url: `${playgroundUrl}#code=${sharedHash}` });
+  await waitFor(cdp, `document.querySelector("#panel-output:not([hidden]) .value-display")?.textContent === "77"`, 10000, "shared #code result visible");
   const exclHidden = await evalJs(cdp, `document.getElementById("btn-excl-toggle").hidden`);
   assert.equal(exclHidden, true, "Break E0404 must be hidden for shared #code= snippets");
 
+  }
   assert.deepEqual(failedRequests, [], `Failed HTTP requests: ${JSON.stringify(failedRequests)}`);
   assert.deepEqual(pageErrors, [], `Page errors: ${JSON.stringify(pageErrors)}`);
   assert.deepEqual(consoleErrors, [], `Console errors: ${JSON.stringify(consoleErrors)}`);
-  console.log("PASS headless Chrome verification: 0 console errors, 0 page errors, 0 HTTP errors, v0.5 Rewind & Prove + edition toggle + v0.5 presets + E0404 + shaders + ledger + live demos + mobile widths verified.");
+  if (orbit) console.log("PASS Orbit offline, backend controls, comparison availability, fallback and mobile layouts");
+  else console.log("PASS headless Chrome verification: 0 console errors, 0 page errors, 0 HTTP errors, v0.0.6 development release labels + Rewind & Prove + edition 0.5 presets + E0404 + shaders + ledger + live demos + mobile widths verified.");
 } catch (err) {
   console.error(err);
   process.exitCode = 1;

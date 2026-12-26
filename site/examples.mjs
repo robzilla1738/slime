@@ -5,8 +5,9 @@ export const EXAMPLES = [
     entry: "main",
     defaultTab: "rewind",
     rewindTarget: ".stock",
-    summary: "Scrub backward through a crashed checkout trace, inspect last-write provenance, and click Apply 1-Line Fix to watch in-browser slime prove turn FIXED.",
-    fixedSource: `//! Slime v0.5.0 Rewind & Prove Challenge — FIXED!
+    rewindExpected: "i32:6",
+    summary: "Find the duplicate deduction, then check that the edited checkout leaves 6 items in stock.",
+    fixedSource: `//! Slime Rewind & Prove Challenge — FIXED!
 //! Removed the duplicate retry deduction so inventory conservation holds.
 
 @copy
@@ -27,7 +28,7 @@ pub fn main() -> i32 {
     state.stock
 }
 `,
-    divergedSource: `//! Slime v0.5.0 Rewind & Prove Challenge — DIVERGED!
+    divergedSource: `//! Slime Rewind & Prove Challenge — DIVERGED!
 //! Injecting an unrecorded Clock.delta_secs() capability call breaks deterministic replay.
 
 pub fn main() -> i32 uses { Clock } {
@@ -35,7 +36,7 @@ pub fn main() -> i32 uses { Clock } {
     6
 }
 `,
-    source: `//! Slime v0.5.0 Rewind & Prove Challenge.
+    source: `//! Slime Rewind & Prove Challenge.
 //! Scrub the .slimerun timeline slider to see state.stock drop from 6 -> -2,
 //! then click "Apply 1-Line Fix" to re-run slime prove in the browser!
 
@@ -61,12 +62,12 @@ pub fn main() -> i32 {
   },
   {
     id: "interp_fmt_v05",
-    label: "v0.5 Interpolation & fmt_into",
+    label: "Interpolation & fmt_into",
     edition: "0.5",
     entry: "main",
     defaultTab: "output",
     summary: "Edition 0.5 string interpolation ({x:.1}, {mask:x}, {mask:b}), @no_alloc fmt_into into stack bytes, and universal println.",
-    source: `//! Slime v0.5 Edition 0.5: single-buffer string interpolation, @no_alloc fmt_into,
+    source: `//! Edition 0.5: single-buffer string interpolation, @no_alloc fmt_into,
 //! and universal println(value) for structs, enums, slices, and maps.
 
 @copy
@@ -106,12 +107,12 @@ test "interpolation and @no_alloc fmt_into agree" {
   },
   {
     id: "views_owned_v05",
-    label: "v0.5 view Structs & Owned.parse",
+    label: "view Structs & Owned.parse",
     edition: "0.5",
     entry: "main",
     defaultTab: "output",
     summary: "Zero-copy view struct slices, StrSpan offsets, and self-owning Owned.parse(raw, |src| ...) without 'a lifetimes.",
-    source: `//! Slime v0.5 zero-copy parsing: \`view struct\` holds borrowed \`str\` slices
+    source: `//! Zero-copy parsing: \`view struct\` holds borrowed \`str\` slices
 //! backed by \`Owned<Pair>\`, validated with zero 'a lifetime annotations.
 
 view struct Pair {
@@ -156,12 +157,12 @@ test "Owned.parse preserves zero-copy slices" {
   },
   {
     id: "map_views_v05",
-    label: "v0.5 Map views & map[k]",
+    label: "Map views & map[k]",
     edition: "0.5",
     entry: "main",
     defaultTab: "output",
     summary: "Borrow non-Copy Map entries directly via Option<view V>, map.entry(k).or_insert_with(...), and map[k].",
-    source: `//! Slime v0.5 collections: \`map.get(k)\` returns \`Option<view V>\` with zero clones,
+    source: `//! Collections: \`map.get(k)\` returns \`Option<view V>\` with zero clones,
 //! \`map.entry(k)\` mutates in place, and \`map[k]\` indexes directly.
 
 struct Item {
@@ -204,12 +205,12 @@ test "map entry and Option<view V> stay zero-copy" {
   },
   {
     id: "comptime_codec_v05",
-    label: "v0.5 comptime T.fields & [T; N + 1]",
+    label: "comptime T.fields & [T; N + 1]",
     edition: "0.5",
     entry: "main",
     defaultTab: "output",
     summary: "Compile-time struct reflection with comptime for f in T.fields, rec.(f) access, and const-generic [T; N + 1] arithmetic.",
-    source: `//! Slime v0.5 metaprogramming: unroll field-level codecs at compile time using
+    source: `//! Metaprogramming: unroll field-level codecs at compile time using
 //! \`comptime for f in T.fields\` and \`rec.(f)\` — plus const-generic \`[T; N + 1]\`.
 
 struct Packet {
@@ -256,11 +257,11 @@ test "comptime reflection updates @copy fields and computes checksum" {
   },
   {
     id: "hello_slime",
-    label: "Hello Slime (v0.4)",
+    label: "Hello Slime",
     entry: "main",
     defaultTab: "output",
     summary: "First-class println, generic trait method calls, non-Copy Vec<T> place indexing, text-keyed Map<String, i32>, and closure variables.",
-    source: `//! Welcome to Slime v0.4 — zero-GC, lifetime-free systems language.
+    source: `//! Welcome to Slime.
 //! Exercises println, generic trait methods, non-Copy Vec<T> place indexing,
 //! text-keyed Map<String, i32> with zero-alloc str lookup, and closure vars.
 
@@ -541,12 +542,12 @@ pub fn main() -> f32 {
   },
   {
     id: "order_policy",
-    label: "Order Policy (766 B)",
+    label: "Order Policy",
     entry: "demo_conflict_delta",
     defaultTab: "tests",
-    summary: "Real shared business-logic package compiled to a 766 B raw / 459 B gzip WASM library.",
+    summary: "A shared order policy compiled to WebAssembly. See Byte Ledger for measured sizes.",
     source: `//! Financial order import policy — compiles with --lib --target web --release
-//! to 766 B raw / 459 B gzip WASM (see Byte Ledger & Live Demos tabs).
+//! to standalone WASM (see Byte Ledger & Live Demos tabs).
 
 @copy
 pub struct Order {

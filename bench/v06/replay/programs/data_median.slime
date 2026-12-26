@@ -1,0 +1,5 @@
+// Floor the median of the two middle samples in a sorted latency window.
+pub fn data_median(lower: u32, upper: u32) -> u32 {
+    assert lower <= upper
+    (lower + upper) / 2u32
+}

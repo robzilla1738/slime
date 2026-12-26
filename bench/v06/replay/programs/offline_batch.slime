@@ -1,0 +1,16 @@
+// Offline probes must be skipped before calculating individual rates.
+@copy
+struct Probe { online: bool, events: u32, seconds: u32 }
+
+pub fn offline_batch(suspended: bool) -> u32 {
+    let probes = [
+        Probe { online: true, events: 33u32, seconds: 3u32 },
+        Probe { online: !suspended, events: 9u32, seconds: if suspended { 0u32 } else { 3u32 } },
+        Probe { online: true, events: 12u32, seconds: 6u32 },
+    ]
+    let mut total = 0u32
+    for p in probes {
+        total += p.events / p.seconds
+    }
+    total
+}

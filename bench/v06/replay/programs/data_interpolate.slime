@@ -1,0 +1,10 @@
+// Interpolate a rising level between ordered sensor readings. When two
+// readings share a timestamp the newer measurement supersedes the first.
+pub fn data_interpolate(start: u32, end: u32, at: u32) -> u32 {
+    assert start <= at && at <= end
+    let previous = 12u32
+    let current = 36u32
+    let span = end - start
+    let rise = (current - previous).to_u64() * (at - start).to_u64()
+    previous + (rise / span.to_u64()).to_u32()
+}

@@ -1,0 +1,173 @@
+{
+  "schema_version": 6,
+  "protocol_id": "v0.4-3way-pilot",
+  "run_id": "20261226T044656Z-97d9aeb",
+  "timestamp_utc": "2026-12-26T04:48:00.294Z",
+  "input_class": "public_development",
+  "formal_claims": false,
+  "comparators": [
+    "slime",
+    "rust",
+    "blood"
+  ],
+  "git_sha": "97d9aeb78ffc47c645c399db48c790488e6fe694",
+  "git_dirty": true,
+  "host": {
+    "host_id": "darwin-arm64-applem5max",
+    "platform": "darwin",
+    "arch": "arm64",
+    "cpus": 18
+  },
+  "toolchains": {
+    "slime_version": "slime 0.5.0",
+    "slime_sha256": "faef0efbf68b7db2493974ce98a2baa254a99e6e7bfd7cc650e12d770331c25e",
+    "blood_version": "blood 0.0.22 (#609f4152, store vintage #97d9c993)",
+    "blood_sha256": "ebe937efe9b4639d2767c8978a81a69ca41f9a3b7ffab14624a953df24d551c4",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "clang": "Homebrew clang version 23.1.8",
+    "node": "v26.15.1"
+  },
+  "flags": {
+    "target_cpu": "apple-m1",
+    "resolved_cpu": "apple-a14",
+    "target_features": [
+      "+aes",
+      "+altnzcv",
+      "+ccdp",
+      "+ccidx",
+      "+ccpp",
+      "+complxnum",
+      "+crc",
+      "+dit",
+      "+dotprod",
+      "+flagm",
+      "+fp-armv8",
+      "+fp16fml",
+      "+fptoint",
+      "+fullfp16",
+      "+jsconv",
+      "+lse",
+      "+neon",
+      "+pauth",
+      "+perfmon",
+      "+predres",
+      "+ras",
+      "+rcpc",
+      "+rdm",
+      "+sb",
+      "+sha2",
+      "+sha3",
+      "+specrestrict",
+      "+ssbs",
+      "+v8.1a",
+      "+v8.2a",
+      "+v8.3a",
+      "+v8.4a",
+      "+v8a"
+    ],
+    "rust_flags": [
+      "--crate-type=staticlib",
+      "-C",
+      "opt-level=3",
+      "-C",
+      "overflow-checks=on",
+      "-C",
+      "target-cpu=apple-m1"
+    ],
+    "clang_flags": [
+      "-std=c11",
+      "-O2",
+      "-ffp-contract=off",
+      "-mcpu=apple-m1",
+      "-Wall",
+      "-Wextra",
+      "-Werror"
+    ],
+    "blood_flags": [
+      "build",
+      "--release",
+      "--opt",
+      "3",
+      "--emit",
+      "staticlib"
+    ],
+    "blood_cpu_env": "apple-m1",
+    "slime_flags": [
+      "build",
+      "<file>",
+      "--lib",
+      "--target",
+      "c",
+      "--target-cpu",
+      "apple-m1",
+      "--release"
+    ]
+  },
+  "config": {
+    "pilot": false,
+    "blocks_6perm": 30,
+    "warmup_6perm_blocks": 2,
+    "full_strata": false,
+    "bootstrap_resamples": 10000
+  },
+  "trials_sha256": "513524dab4dde7860877187158c48fd00114e66208a92c1cf9a0e99ddd6cb7b5",
+  "blood_builds": {
+    "w1": {
+      "load_ms": 216,
+      "check_ms": 25,
+      "build_exe_ms": 786,
+      "exe_path": "BUILD_ROOT/build/blood_w1_stream_log",
+      "exe_bytes": 250912
+    },
+    "w3": {
+      "load_ms": 227,
+      "check_ms": 24,
+      "build_staticlib_ms": 495,
+      "lib_path": "BUILD_ROOT/build/libblood_w3_particles.a",
+      "header_path": "BUILD_ROOT/build/blood_inc/blood_w3_particles.h",
+      "staticlib_bytes": 490168,
+      "wasm_bytes": 32029,
+      "wasm_gzip9_bytes": 9999
+    },
+    "w2": {
+      "load_ms": 232,
+      "check_ms": 31,
+      "build_staticlib_ms": 476,
+      "lib_path": "BUILD_ROOT/build/libblood_w2_stable_filter.a",
+      "header_path": "BUILD_ROOT/build/blood_inc/blood_w2_stable_filter.h",
+      "staticlib_bytes": 496680,
+      "wasm_bytes": 32294,
+      "wasm_gzip9_bytes": 9575
+    },
+    "w4": {
+      "load_ms": 191,
+      "check_ms": 20,
+      "build_staticlib_ms": 369,
+      "lib_path": "BUILD_ROOT/build/libblood_w4_order_policy.a",
+      "header_path": "BUILD_ROOT/build/blood_inc/blood_w4_order_policy.h",
+      "staticlib_bytes": 459648,
+      "wasm_bytes": 7757,
+      "wasm_gzip9_bytes": 3313
+    },
+    "w6": {
+      "load_ms": 196,
+      "check_ms": 31,
+      "build_staticlib_ms": 352,
+      "lib_path": "BUILD_ROOT/build/libblood_w6_graph_pq.a",
+      "header_path": "BUILD_ROOT/build/blood_inc/blood_w6_graph_pq.h",
+      "staticlib_bytes": 460144,
+      "wasm_bytes": 12462,
+      "wasm_gzip9_bytes": 5307
+    },
+    "w10": {
+      "load_ms": 191,
+      "check_ms": 29,
+      "build_staticlib_ms": 336,
+      "lib_path": "BUILD_ROOT/build/libblood_w10_dsp.a",
+      "header_path": "BUILD_ROOT/build/blood_inc/blood_w10_dsp.h",
+      "staticlib_bytes": 450720,
+      "wasm_bytes": 5777,
+      "wasm_gzip9_bytes": 2405
+    }
+  }
+}

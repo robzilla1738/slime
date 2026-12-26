@@ -1,99 +1,41 @@
-//! Zero-dependency FIPS 180-4 SHA-256 content hashing for deterministic `slime.lock` digests.
+//! SHA-256 content hashing for deterministic `slime.lock` digests.
 
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::collections::BTreeMap;
-
-const K: [u32; 64] = [
-    0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4,
-    0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe,
-    0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f,
-    0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da, 0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7,
-    0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc,
-    0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
-    0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070, 0x19a4_c116,
-    0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
-    0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7,
-    0xc671_78f2,
-];
 
 /// Computes the SHA-256 digest of `data`.
 pub fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut h: [u32; 8] = [
-        0x6a09_e667,
-        0xbb67_ae85,
-        0x3c6e_f372,
-        0xa54f_f53a,
-        0x510e_527f,
-        0x9b05_688c,
-        0x1f83_d9ab,
-        0x5be0_cd19,
-    ];
-
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in msg.chunks_exact(64) {
-        let mut w = [0u32; 64];
-        for (i, slot) in w.iter_mut().take(16).enumerate() {
-            let base = i * 4;
-            *slot = u32::from_be_bytes([chunk[base], chunk[base + 1], chunk[base + 2], chunk[base + 3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
-        }
-
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    }
-
-    let mut out = [0u8; 32];
-    for (i, word) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
+    Sha256::digest(data).into()
 }
 
 /// Computes the lowercase hex SHA-256 digest of `data`.
 pub fn sha256_hex(data: &[u8]) -> String {
-    let digest = sha256(data);
+    digest_hex(sha256(data))
+}
+
+/// Stream a file or reader into the same lowercase SHA-256 representation.
+pub fn sha256_reader(mut reader: impl std::io::Read) -> std::io::Result<(u64, String)> {
+    let mut hash = Sha256::new();
+    let mut bytes = 0;
+    let mut buffer = [0; 16384];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => {
+                hash.update(&buffer[..n]);
+                bytes += n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((bytes, digest_hex(hash.finalize().into())))
+}
+
+fn digest_hex(digest: [u8; 32]) -> String {
     let mut s = String::with_capacity(64);
     for b in digest {
         let _ = write!(s, "{b:02x}");
@@ -110,25 +52,55 @@ pub fn hash_package_dir(pkg_root: &Path) -> Result<String, String> {
     } else {
         None
     };
-    hash_sources(pkg_root, bytes.as_deref(), false).map(|(digest, _)| digest)
+    hash_sources(pkg_root, bytes.as_deref(), false, None).map(|(digest, _)| digest)
 }
 
 pub(crate) fn hash_sources(
     root: &Path,
     manifest: Option<&[u8]>,
     snapshot: bool,
+    overlay: Option<(&Path, &str)>,
+) -> Result<(String, BTreeMap<PathBuf, String>), String> {
+    stream_package(root, manifest, snapshot, |path| {
+        // Enumerate the same files as a disk build. Only the active buffer
+        // supplies its bytes, to both the digest and the parser.
+        if let Some((_, text)) = overlay.filter(|(active, _)| *active == path) {
+            return Ok(std::borrow::Cow::Borrowed(text.as_bytes()));
+        }
+        fs::read(path).map(std::borrow::Cow::Owned)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))
+    })
+}
+
+/// Hash the on-disk package membership using bytes from a caller's source
+/// snapshot. The caller must verify that the snapshot is still current.
+pub fn hash_package_sources<'a>(
+    root: &Path,
+    manifest: Option<&[u8]>,
+    read: impl FnMut(&Path) -> Result<std::borrow::Cow<'a, [u8]>, String>,
+) -> Result<String, String> {
+    stream_package(root, manifest, false, read).map(|(digest, _)| digest)
+}
+
+fn stream_package<'a>(
+    root: &Path,
+    manifest: Option<&[u8]>,
+    snapshot: bool,
+    mut read: impl FnMut(&Path) -> Result<std::borrow::Cow<'a, [u8]>, String>,
 ) -> Result<(String, BTreeMap<PathBuf, String>), String> {
     let mut files = Vec::new();
     collect_slime_files(root, root, &mut files)?;
     files.sort();
 
-    let mut buf = Vec::new();
+    // Preserve the canonical lockfile byte stream without constructing a
+    // second package-sized buffer. File lengths are big-endian byte counts.
+    let mut hash = Sha256::new();
     let mut append = |name: &str, bytes: &[u8]| {
-        buf.extend_from_slice(name.as_bytes());
-        buf.push(0);
-        buf.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
-        buf.extend_from_slice(bytes);
-        buf.push(0);
+        hash.update(name.as_bytes());
+        hash.update([0]);
+        hash.update((bytes.len() as u64).to_be_bytes());
+        hash.update(bytes);
+        hash.update([0]);
     };
     if let Some(bytes) = manifest {
         append("slime.toml", bytes);
@@ -136,18 +108,26 @@ pub(crate) fn hash_sources(
     let mut sources = BTreeMap::new();
     for rel in files {
         let full = root.join(&rel);
-        let bytes = fs::read(&full)
-            .map_err(|e| format!("failed to read {}: {e}", full.display()))?;
+        let bytes = read(&full)?;
         append(&rel, &bytes);
         if snapshot {
-            sources.insert(full, String::from_utf8(bytes)
+            sources.insert(full, String::from_utf8(bytes.into_owned())
                 .map_err(|e| format!("invalid UTF-8 in `{rel}`: {e}"))?);
         }
     }
-    Ok((sha256_hex(&buf), sources))
+    Ok((digest_hex(hash.finalize().into()), sources))
 }
 
 pub(crate) fn collect_slime_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), String> {
+    walk_sources(root, dir, out, &mut |_| {})
+}
+
+pub(crate) fn walk_sources(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<String>,
+    visited: &mut impl FnMut(&Path),
+) -> Result<(), String> {
     let rd = fs::read_dir(dir)
         .map_err(|e| format!("failed to read directory {}: {e}", dir.display()))?;
     for entry in rd {
@@ -159,7 +139,8 @@ pub(crate) fn collect_slime_files(root: &Path, dir: &Path, out: &mut Vec<String>
         }
         let kind = entry.file_type().map_err(|e| format!("cannot inspect {name}: {e}"))?;
         if kind.is_dir() {
-            collect_slime_files(root, &path, out)?;
+            walk_sources(root, &path, out, visited)?;
+            visited(&path);
         } else if path.extension().and_then(|e| e.to_str()) == Some("slime") {
             if !kind.is_file() {
                 return Err(format!("source `{name}` must be a regular file"));

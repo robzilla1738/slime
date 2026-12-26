@@ -1,0 +1,489 @@
+{
+  "compiler": "484d18bba6fb06cdfae4375953c26eeae6988374ad6b5fe6a4a9a60810b2222d",
+  "stdin": false,
+  "round": 1,
+  "kind": "finish",
+  "failure": {
+    "name": "AssertionError",
+    "code": "ERR_ASSERTION",
+    "message": "finish\n\n'error' !== 'check'\n"
+  },
+  "expected": {
+    "generation": 11,
+    "event": "check",
+    "source": "0d35acf6f9b03f784ead1a02d226ab208468f9eb0ac1e8145354003cc68889fa",
+    "errors": 0,
+    "knownObserved": "6ae7605f86c26e5d12303c97581941cc3ee8b2836eb2d33f8c584815360c04b9",
+    "previousSource": "be8934295c828f4a25d7e3ee525f3817759836d198f0ead682724b3cff723eed",
+    "locations": [],
+    "fresh": {
+      "ok": true,
+      "package": "freight",
+      "packages": 20
+    }
+  },
+  "actual": {
+    "event": "error",
+    "generation": 11,
+    "observed_revision": "11ee9714e9631887f4b4752bdc6c6cd4090c81a69f0911d8f98d61a1867026aa",
+    "file": ".",
+    "incremental": true,
+    "wakeup": "notification",
+    "settle_ms": 5.296,
+    "patch_ms": 200.551,
+    "diagnostics": [
+      {
+        "schema_version": 1,
+        "severity": "error",
+        "code": "E0309",
+        "message": "missing required argument `offset_1` in call to `handling_0`",
+        "primary_span": {
+          "file_id": 3,
+          "file": "carrier_10/src/lib.slime",
+          "start_byte": 3080,
+          "end_byte": 3096,
+          "start_line": 100,
+          "start_col": 14,
+          "end_line": 100,
+          "end_col": 30
+        },
+        "labels": [
+          {
+            "style": "primary",
+            "span": {
+              "file_id": 3,
+              "file": "carrier_10/src/lib.slime",
+              "start_byte": 3080,
+              "end_byte": 3096,
+              "start_line": 100,
+              "start_col": 14,
+              "end_line": 100,
+              "end_col": 30
+            },
+            "message": "missing `offset_1`"
+          }
+        ],
+        "notes": [],
+        "helps": [],
+        "suggestions": []
+      },
+      {
+        "schema_version": 1,
+        "severity": "error",
+        "code": "E0309",
+        "message": "missing required argument `offset_1` in call to `handling_0`",
+        "primary_span": {
+          "file_id": 4,
+          "file": "carrier_11/src/lib.slime",
+          "start_byte": 3082,
+          "end_byte": 3098,
+          "start_line": 100,
+          "start_col": 14,
+          "end_line": 100,
+          "end_col": 30
+        },
+        "labels": [
+          {
+            "style": "primary",
+            "span": {
+              "file_id": 4,
+              "file": "carrier_11/src/lib.slime",
+              "start_byte": 3082,
+              "end_byte": 3098,
+              "start_line": 100,
+              "start_col": 14,
+              "end_line": 100,
+              "end_col": 30
+            },
+            "message": "missing `offset_1`"
+          }
+        ],
+        "notes": [],
+        "helps": [],
+        "suggestions": []
+      },
+      {
+        "schema_version": 1,
+        "severity": "error",
+        "code": "E0309",
+        "message": "missing required argument `offset_1` in call to `handling_0`",
+        "primary_span": {
+          "file_id": 5,
+          "file": "carrier_12/src/lib.slime",
+          "start_byte": 3088,
+          "end_byte": 3104,
+          "start_line": 100,
+          "start_col": 14,
+          "end_line": 100,
+          "end_col": 30
+        },
+        "labels": [
+          {
+            "style": "primary",
+            "span": {
+              "file_id": 5,
+              "file": "carrier_12/src/lib.slime",
+              "start_byte": 3088,
+              "end_byte": 3104,
+              "start_line": 100,
+              "start_col": 14,
+              "end_line": 100,
+              "end_col": 30
+            },
+            "message": "missing `offset_1`"
+          }
+        ],
+        "notes": [],
+        "helps": [],
+        "suggestions": []
+      },
+      {
+        "schema_version": 1,
+        "severity": "error",
+        "code": "E0309",
+        "message": "missing required argument `offset_1` in call to `handling_0`",
+        "primary_span": {
+          "file_id": 6,
+          "file": "carrier_13/src/lib.slime",
+          "start_byte": 3090,
+          "end_byte": 3106,
+          "start_line": 100,
+          "start_col": 14,
+          "end_line": 100,
+          "end_col": 30
+        },
+        "labels": [
+          {
+            "style": "primary",
+            "span": {
+              "file_id": 6,
+              "file": "carrier_13/src/lib.slime",
+              "start_byte": 3090,
+              "end_byte": 3106,
+              "start_line": 100,
+              "start_col": 14,
+              "end_line": 100,
+              "end_col": 30
+            },
+            "message": "missing `offset_1`"
+          }
+        ],
+        "notes": [],
+        "helps": [],
+        "suggestions": []
+      },
+      {
+        "schema_version": 1,
+        "severity": "error",
+        "code": "E0309",
+        "message": "missing required argument `offset_1` in call to `handling_0`",
+        "primary_span": {
+          "file_id": 7,
+          "file": "carrier_14/src/lib.slime",
+          "start_byte": 3091,
+          "end_byte": 3107,
+          "start_line": 100,
+          "start_col": 14,
+          "end_line": 100,
+          "end_col": 30
+        },
+        "labels": [
+          {
+            "style": "primary",
+            "span": {
+              "file_id": 7,
+              "file": "carrier_14/src/lib.slime",
+              "start_byte": 3091,
+              "end_byte": 3107,
+              "start_line": 100,
+              "start_col": 14,
+              "end_line": 100,
+              "end_col": 30
+            },
+            "message": "missing `offset_1`"
+          }
+        ],
+        "notes": [],
+        "helps": [],
+        "suggestions": []
+      },
+      {
+        "schema_version": 1,
+        "severity": "error",
+        "code": "E0309",
+        "message": "missing required argument `offset_1` in call to `handling_0`",
+        "primary_span": {
+          "file_id": 8,
+          "file": "carrier_15/src/lib.slime",
+          "start_byte": 3080,
+          "end_byte": 3096,
+          "start_line": 100,
+          "start_col": 14,
+          "end_line": 100,
+          "end_col": 30
+        },
+        "labels": [
+          {
+            "style": "primary",
+            "span": {
+              "file_id": 8,
+              "file": "carrier_15/src/lib.slime",
+              "start_byte": 3080,
+              "end_byte": 3096,
+              "start_line": 100,
+              "start_col": 14,
+              "end_line": 100,
+              "end_col": 30
+            },
+            "message": "missing `offset_1`"
+          }
+        ],
+        "notes": [],
+        "helps": [],
+        "suggestions": []
+      },
+      {
+        "schema_version": 1,
+        "severity": "error",
+        "code": "E0309",
+        "message": "missing required argument `offset_1` in call to `handling_0`",
+        "primary_span": {
+          "file_id": 9,
+          "file": "carrier_16/src/lib.slime",
+          "start_byte": 3081,
+          "end_byte": 3097,
+          "start_line": 100,
+          "start_col": 14,
+          "end_line": 100,
+          "end_col": 30
+        },
+        "labels": [
+          {
+            "style": "primary",
+            "span": {
+              "file_id": 9,
+              "file": "carrier_16/src/lib.slime",
+              "start_byte": 3081,
+              "end_byte": 3097,
+              "start_line": 100,
+              "start_col": 14,
+              "end_line": 100,
+              "end_col": 30
+            },
+            "message": "missing `offset_1`"
+          }
+        ],
+        "notes": [],
+        "helps": [],
+        "suggestions": []
+      },
+      {
+        "schema_version": 1,
+        "severity": "error",
+        "code": "E0309",
+        "message": "missing required argument `offset_1` in call to `handling_0`",
+        "primary_span": {
+          "file_id": 10,
+          "file": "carrier_17/src/lib.slime",
+          "start_byte": 3084,
+          "end_byte": 3100,
+          "start_line": 100,
+          "start_col": 14,
+          "end_line": 100,
+          "end_col": 30
+        },
+        "labels": [
+          {
+            "style": "primary",
+            "span": {
+              "file_id": 10,
+              "file": "carrier_17/src/lib.slime",
+              "start_byte": 3084,
+              "end_byte": 3100,
+              "start_line": 100,
+              "start_col": 14,
+              "end_line": 100,
+              "end_col": 30
+            },
+            "message": "missing `offset_1`"
+          }
+        ],
+        "notes": [],
+        "helps": [],
+        "suggestions": []
+      },
+      {
+        "schema_version": 1,
+        "severity": "error",
+        "code": "E0309",
+        "message": "missing required argument `offset_1` in call to `handling_0`",
+        "primary_span": {
+          "file_id": 17,
+          "file": "carrier_8/src/lib.slime",
+          "start_byte": 3070,
+          "end_byte": 3086,
+          "start_line": 100,
+          "start_col": 14,
+          "end_line": 100,
+          "end_col": 30
+        },
+        "labels": [
+          {
+            "style": "primary",
+            "span": {
+              "file_id": 17,
+              "file": "carrier_8/src/lib.slime",
+              "start_byte": 3070,
+              "end_byte": 3086,
+              "start_line": 100,
+              "start_col": 14,
+              "end_line": 100,
+              "end_col": 30
+            },
+            "message": "missing `offset_1`"
+          }
+        ],
+        "notes": [],
+        "helps": [],
+        "suggestions": []
+      },
+      {
+        "schema_version": 1,
+        "severity": "error",
+        "code": "E0309",
+        "message": "missing required argument `offset_1` in call to `handling_0`",
+        "primary_span": {
+          "file_id": 18,
+          "file": "carrier_9/src/lib.slime",
+          "start_byte": 3065,
+          "end_byte": 3081,
+          "start_line": 100,
+          "start_col": 14,
+          "end_line": 100,
+          "end_col": 30
+        },
+        "labels": [
+          {
+            "style": "primary",
+            "span": {
+              "file_id": 18,
+              "file": "carrier_9/src/lib.slime",
+              "start_byte": 3065,
+              "end_byte": 3081,
+              "start_line": 100,
+              "start_col": 14,
+              "end_line": 100,
+              "end_col": 30
+            },
+            "message": "missing `offset_1`"
+          }
+        ],
+        "notes": [],
+        "helps": [],
+        "suggestions": []
+      }
+    ]
+  },
+  "plannedWrites": [
+    "carrier_0/src/lib.slime",
+    "carrier_3/src/lib.slime",
+    "carrier_4/src/lib.slime",
+    "carrier_5/src/lib.slime",
+    "carrier_6/src/lib.slime",
+    "carrier_7/src/lib.slime",
+    "carrier_8/src/lib.slime",
+    "carrier_9/src/lib.slime",
+    "carrier_10/src/lib.slime",
+    "carrier_11/src/lib.slime",
+    "carrier_12/src/lib.slime",
+    "carrier_13/src/lib.slime",
+    "carrier_14/src/lib.slime",
+    "carrier_15/src/lib.slime",
+    "carrier_16/src/lib.slime",
+    "carrier_17/src/lib.slime"
+  ],
+  "completedWrites": [
+    {
+      "path": "carrier_0/src/lib.slime",
+      "sha256": "feee5af8d560de9c3825b633921419db0105599f564d69f9ff436283b0084f91",
+      "completedMs": 42.29158300000017
+    },
+    {
+      "path": "carrier_3/src/lib.slime",
+      "sha256": "6fb54d40c442bb5b60a0863b115df9539cc0109bb67b2c0fbdb71f36325d94f9",
+      "completedMs": 43.38749999999982
+    },
+    {
+      "path": "carrier_4/src/lib.slime",
+      "sha256": "91f87f7f8523467ee366d566584236d83ce62dd1beaf7e3355c28168277feaf6",
+      "completedMs": 54.45275000000038
+    },
+    {
+      "path": "carrier_5/src/lib.slime",
+      "sha256": "2f6c847419598fb027e3b916dcc255f8b2295ddd6748bc70ad82a9e47f86eafa",
+      "completedMs": 65.58795800000007
+    },
+    {
+      "path": "carrier_6/src/lib.slime",
+      "sha256": "5e277e608905223bdb8c20455b2620b0fb21e7557a12acde5e4d366a8238cbcd",
+      "completedMs": 145.61974999999984
+    },
+    {
+      "path": "carrier_7/src/lib.slime",
+      "sha256": "b15969595eed6bdfebe82d3ff18f6e770201f5f843d80959a0d1e5e6b65ba306",
+      "completedMs": 166.3008749999999
+    },
+    {
+      "path": "carrier_8/src/lib.slime",
+      "sha256": "c53a8cab1f8e25a838c48b63cee1ce0b0b89231a0c1fc419dde0a689dc215471",
+      "completedMs": 353.3764170000004
+    },
+    {
+      "path": "carrier_9/src/lib.slime",
+      "sha256": "d98a90a9cd0abf9b9a249e631efb9b4b648e7fdc454048bdad090e0ec395b4de",
+      "completedMs": 365.31775000000016
+    },
+    {
+      "path": "carrier_10/src/lib.slime",
+      "sha256": "edf3abe116f3f81993d094bc47266b38011268a1595ff41fe959256088d0c73b",
+      "completedMs": 456.9995829999998
+    },
+    {
+      "path": "carrier_11/src/lib.slime",
+      "sha256": "17e4f7002c61ef1ebf7a0e9320851722b2848089fd7ed6e5f5f6864014b49960",
+      "completedMs": 461.38345800000025
+    },
+    {
+      "path": "carrier_12/src/lib.slime",
+      "sha256": "039820843a26bb00dd6a9e24c9c47f4123105a770216dbdeff1536fe6c7f1c30",
+      "completedMs": 483.65999999999985
+    },
+    {
+      "path": "carrier_13/src/lib.slime",
+      "sha256": "1aa9b70ea9223b5c834152aa2e8717607bac36dc7fd57ac65494444df01993c8",
+      "completedMs": 488.7886669999998
+    },
+    {
+      "path": "carrier_14/src/lib.slime",
+      "sha256": "3df46bf2a773465baa73a8f4a77f2d36ee888e0f9762eefa208f21e85bad1f11",
+      "completedMs": 534.3595830000004
+    },
+    {
+      "path": "carrier_15/src/lib.slime",
+      "sha256": "bcf2a20249cf48ddfc5b071a428363d90079678db97dc5286e82226701c3ad12",
+      "completedMs": 535.819125
+    },
+    {
+      "path": "carrier_16/src/lib.slime",
+      "sha256": "8fbed8d3404bda425c85d7cb7ba63694661d71015e738e862dd44f3c0d0acd47",
+      "completedMs": 537.295333
+    },
+    {
+      "path": "carrier_17/src/lib.slime",
+      "sha256": "2258a2fcc36e94ec200e3ba652af8e37ff14c62520a4661e847ca4fc2d75f134",
+      "completedMs": 556.1470829999998
+    }
+  ],
+  "writeMs": 556.1500830000004,
+  "ms": 556.325417
+}

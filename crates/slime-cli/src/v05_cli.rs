@@ -1,17 +1,20 @@
 //! Unified v0.5 CLI handlers: `gpu cost`, `bind`, `audit`, `add`, `publish --dry-run`,
 //! `.slimerun` crash capture, `open`, `query <.slimerun>`, `dap`, `prove`, and `keep <.slimerun>`.
 
-use std::collections::{BTreeMap, BTreeSet};
+mod assertion;
+mod assertion_operands;
+mod schedules;
+pub(crate) use schedules::Exploration;
+mod trace;
+pub(crate) use trace::VmRecording;
+
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use slime_debug::checkpoint::{
-    CapEvent, SessionMeta, SessionTrace, SourceLoc, TraceOp, TrapInfo, TrapKind, WriteOp,
-};
-use slime_debug::keep::{emit_slime_test, minimize_trace, scrub_secrets, verify_no_secret_leaks};
-use slime_debug::prove::{
-    prove_edit, CandidateOutcome, FieldSpec, ProveEnv, ProveVerdict, StructSchema,
+    CapEvent, SessionMeta, SessionTrace, SourceLoc, TraceOp, TrapInfo, TrapKind,
 };
 use slime_debug::provenance::WatchRange;
 use slime_debug::query::{execute_query, QueryKind};
@@ -22,7 +25,7 @@ use slime_interop::audit::{
     AuditParam, AuditSymbol, PointerKind,
 };
 use slime_interop::bind::{bind_header_to_package, BindOptions};
-use slime_lower::{compile_to_gpu, BuildProfile};
+use slime_lower::BuildProfile;
 use slime_lsp::json::{parse_json, JsonValue};
 use slime_pkg::{
     add_package, compare_upgrade, compile_package_with_sources, compute_trust_card, parse_toml,
@@ -32,9 +35,12 @@ use slime_replay::slimerun::{
     decode_slimerun_bin, encode_slimerun_bin, ReplayFidelity, RunEvent, RunEventKind,
     SlimerunArchive, SlimerunHeader,
 };
+use slime_replay::clock::ClockTape;
+use slime_replay::releases::ReleaseGuard;
+use slime_replay::PropValue;
 use slime_syntax::ast::{GenericArg, Item, ItemKind, TypeExpr, TypeKind};
-use slime_syntax::parse;
-use slime_vm::{Vm, VmError};
+use slime_syntax::{parse_with_edition, Edition};
+use slime_vm::{Value, Vm, VmError};
 
 use crate::commands::{
     compile_verified_mir, json_escape, module_stem, parse_typed_arg, read_source,
@@ -77,14 +83,7 @@ pub(crate) fn gpu_cost_render(target: &str, json: bool) -> Result<String, String
             .ok_or_else(|| format!("package `{target}` defines no `@gpu` entry points"))?
     } else {
         let src = read_source(target)?;
-        let stem = module_stem(target);
-        compile_to_gpu(&stem, &src).map_err(|diags| {
-            diags
-                .into_iter()
-                .map(|d| d.message)
-                .collect::<Vec<_>>()
-                .join("\n")
-        })?
+        crate::commands::compile_gpu_source(target, &src, json)?
     };
 
     let report = analyze_gpu_cost(&gpu_mod, &GpuCostConfig::default());
@@ -188,7 +187,7 @@ fn audit_target_with_links(
             let declared_trusted = rp.manifest.package.as_ref().is_some_and(|m| m.trusted);
             let mut syms = Vec::new();
             let mut caps: BTreeSet<String> = rp.direct_capabilities.clone();
-            scan_source_audit(&rp.entry_source, &mut syms, &mut caps);
+            scan_source_audit(&rp.entry_source, rp.edition(), &mut syms, &mut caps);
             if declared_trusted || !syms.is_empty() {
                 pkgs.push(AuditPackage {
                     name: rp.name.clone(),
@@ -205,7 +204,8 @@ fn audit_target_with_links(
         let src = read_source(path)?;
         let mut syms = Vec::new();
         let mut caps = BTreeSet::new();
-        scan_source_audit(&src, &mut syms, &mut caps);
+        let edition = slime_pkg::Manifest::source_edition(Path::new(path))?;
+        scan_source_audit(&src, edition, &mut syms, &mut caps);
         pkgs.push(AuditPackage {
             name: module_stem(path),
             trusted: !syms.is_empty(),
@@ -219,8 +219,8 @@ fn audit_target_with_links(
     Ok((build_audit_report(pkgs), links))
 }
 
-fn scan_source_audit(src: &str, out_syms: &mut Vec<AuditSymbol>, out_caps: &mut BTreeSet<String>) {
-    let parsed = parse(slime_diagnostics::FileId(0), src);
+fn scan_source_audit(src: &str, edition: Edition, out_syms: &mut Vec<AuditSymbol>, out_caps: &mut BTreeSet<String>) {
+    let parsed = parse_with_edition(slime_diagnostics::FileId(0), src, edition);
     scan_items_audit(&parsed.module.items, out_syms, out_caps);
 }
 
@@ -637,6 +637,7 @@ pub(crate) fn cmd_publish(
 // ---------- T14–T16: `.slimerun` capture, `open`, `query`, `dap`, `prove`, `keep` ----------
 
 pub(crate) struct CrashRecord<'a> {
+    pub observed: Option<&'a VmRecording<'a>>,
     pub save_path: Option<&'a str>,
     pub file: &'a str,
     pub func: &'a str,
@@ -652,6 +653,7 @@ pub(crate) struct CrashRecord<'a> {
 }
 
 pub(crate) fn save_crash_slimerun(rec: &CrashRecord<'_>) -> Result<PathBuf, String> {
+    static NEXT_RECORDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let out_path = match rec.save_path {
         Some(p) => PathBuf::from(p),
         None => {
@@ -667,34 +669,49 @@ pub(crate) fn save_crash_slimerun(rec: &CrashRecord<'_>) -> Result<PathBuf, Stri
             } else {
                 Path::new(".")
             };
-            base_dir
-                .join(".slime/runs")
-                .join(format!("{stem}_{}.slimerun", std::process::id()))
+            let sequence = NEXT_RECORDING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let pid = std::process::id();
+            base_dir.join(".slime/runs").join(format!("{stem}_{pid}_{sequence}.slimerun"))
         }
     };
     if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create `{}`: {e}", parent.display()))?;
     }
-    let build_sha256 = if let Some(pkg_dir) = resolve_package_dir(rec.file) {
-        let toml_bytes = fs::read(pkg_dir.join("slime.toml"))
-            .map_err(|e| format!("failed to read `{}/slime.toml`: {e}", pkg_dir.display()))?;
-        sha256(&toml_bytes)
+    let build_sha256 = if let Some(vm) = rec.observed {
+        vm.digest()?
+    } else if let Some(pkg_dir) = resolve_package_dir(rec.file) {
+        let graph = resolve_package_graph(&pkg_dir, TargetKind::Native)
+            .map_err(|ds| ds.into_iter().map(|d| d.message).collect::<Vec<_>>().join("\n"))?;
+        sha256(graph.to_lockfile().to_toml().as_bytes())
     } else {
         let src_bytes = fs::read(rec.file)
             .map_err(|e| format!("failed to read `{}`: {e}", rec.file))?;
         sha256(&src_bytes)
     };
+    let coverage = rec.observed.map_or("unavailable", VmRecording::coverage);
+    let redact = coverage == "redacted";
+    let events = rec.observed.map_or_else(|| "[]".into(), VmRecording::encode);
+    let site = rec.observed.and_then(|vm| vm.site.as_ref());
+    let step = rec.observed.map_or(2, |vm| vm.trace.events.len() + 1);
+    let clock = rec.observed.and_then(|vm| vm.clock_recording(rec.cap_trace));
+    let schema = if clock.is_some() { 3 } else { 2 };
     let header = SlimerunHeader {
         build_sha256,
+        seed: rec.observed.map_or(0, |vm| vm.seed),
         target_triple: std::env::consts::ARCH.to_owned(),
-        fidelity: ReplayFidelity::Exact,
+        fidelity: if clock.is_some() {
+            ReplayFidelity::Exact
+        } else if rec.cap_trace.is_empty() {
+            rec.observed.map_or(ReplayFidelity::BoundaryTainted, VmRecording::fidelity)
+        } else {
+            ReplayFidelity::BoundaryTainted
+        },
         ..Default::default()
     };
     let mut archive = SlimerunArchive::new(header);
 
-    let args_json = rec
-        .args
+    let args_json = (if redact { &[] } else { rec.args })
         .iter()
         .map(|a| format!("\"{}\"", json_escape(a)))
         .collect::<Vec<_>>()
@@ -713,38 +730,31 @@ pub(crate) fn save_crash_slimerun(rec: &CrashRecord<'_>) -> Result<PathBuf, Stri
         .collect::<Vec<_>>()
         .join(",");
     let meta_json = format!(
-        r#"{{"schema":1,"file":"{}","func":"{}","is_trap":{},"trap_kind":"{}","code":"{}","message":"{}","line":{},"col":{},"step":2,"task_id":0,"args":[{args_json}],"stdout":"{}","caps":[{caps_json}]}}"#,
+        r#"{{"schema":{schema},"coverage":"{coverage}","trace":{events},"file":"{}","func":"{}","is_trap":{},"trap_kind":"{}","code":"{}","message":"{}","line":{},"col":{},"site_file":"{}","site_func":"{}","step":{step},"task_id":0,"args":[{args_json}],"stdout":"{}","caps":[{caps_json}]}}"#,
         json_escape(rec.file),
         json_escape(rec.func),
         rec.is_trap,
         rec.trap_kind.as_str(),
         json_escape(rec.trap_code),
-        json_escape(rec.message),
-        rec.line,
-        rec.col,
-        json_escape(rec.stdout),
+        json_escape(if redact { "<redacted>" } else { rec.message }),
+        site.map_or(rec.line, |loc| loc.line),
+        site.map_or(rec.col, |loc| loc.col),
+        json_escape(site.map_or(rec.file, |loc| loc.file.as_str())),
+        json_escape(site.map_or(rec.func, |loc| loc.func.as_str())),
+        json_escape(if redact { "" } else { rec.stdout }),
     );
     let payload_id = archive.push_payload_scrubbed(meta_json.into_bytes(), &[]);
-    if rec.cap_trace.is_empty() {
-        archive.events.push(RunEvent {
+    if let Some(tape) = clock {
+        archive.events.extend(tape.events());
+    } else {
+        archive.events.extend(rec.cap_trace.iter().enumerate().map(|(idx, c)| RunEvent {
             task_id: 0,
             kind: RunEventKind::CapCall,
-            target_id: 1,
-            seq: 1,
+            target_id: (idx as u32).saturating_add(1),
+            seq: (idx as u64).saturating_add(1),
             arg_hash: payload_id,
-            value: u64::from(rec.line),
-        });
-    } else {
-        for (idx, c) in rec.cap_trace.iter().enumerate() {
-            archive.events.push(RunEvent {
-                task_id: 0,
-                kind: RunEventKind::CapCall,
-                target_id: (idx as u32).saturating_add(1),
-                seq: (idx as u64).saturating_add(1),
-                arg_hash: payload_id,
-                value: u64::from(c.ok),
-            });
-        }
+            value: u64::from(c.ok),
+        }));
     }
     let bin = encode_slimerun_bin(&archive).map_err(|e| format!("encode .slimerun failed: {e}"))?;
     fs::write(&out_path, bin)
@@ -754,8 +764,14 @@ pub(crate) fn save_crash_slimerun(rec: &CrashRecord<'_>) -> Result<PathBuf, Stri
 
 #[derive(Clone, Debug)]
 struct CrashMeta {
+    clock: bool,
+    coverage: String,
+    site_file: Option<String>,
+    site_func: Option<String>,
+    events: Option<Vec<JsonValue>>,
     file: String,
     func: String,
+    code: String,
     is_trap: bool,
     trap_kind: TrapKind,
     message: String,
@@ -792,6 +808,17 @@ fn load_slimerun_session(path: &str) -> Result<(SlimerunArchive, SessionTrace, O
             "panic" => TrapKind::Panic,
             _ => TrapKind::Assertion,
         };
+        let clock = v.get("schema").and_then(JsonValue::as_u64) == Some(3);
+        if clock {
+            // Never skip a corrupted row or infer success from a missing outcome.
+            for item in v.get("caps")?.as_array()? {
+                item.get("cap")?.as_str()?;
+                item.get("method")?.as_str()?;
+                if !matches!(item.get("ok"), Some(JsonValue::Bool(true))) {
+                    return None;
+                }
+            }
+        }
         let caps = v
             .get("caps")
             .and_then(JsonValue::as_array)
@@ -808,6 +835,12 @@ fn load_slimerun_session(path: &str) -> Result<(SlimerunArchive, SessionTrace, O
             })
             .unwrap_or_default();
         Some(CrashMeta {
+            clock,
+            coverage: v.get("coverage").and_then(JsonValue::as_str).unwrap_or("legacy").to_owned(),
+            site_file: v.get("site_file").and_then(JsonValue::as_str).map(str::to_owned),
+            site_func: v.get("site_func").and_then(JsonValue::as_str).map(str::to_owned),
+            events: v.get("trace").and_then(JsonValue::as_array).map(<[JsonValue]>::to_vec),
+            code: v.get("code")?.as_str()?.to_owned(),
             file: v.get("file").and_then(JsonValue::as_str).unwrap_or("").to_owned(),
             func: v.get("func").and_then(JsonValue::as_str).unwrap_or("main").to_owned(),
             is_trap: !matches!(v.get("is_trap"), Some(JsonValue::Bool(false))),
@@ -834,11 +867,17 @@ fn load_slimerun_session(path: &str) -> Result<(SlimerunArchive, SessionTrace, O
             seed: archive.header.seed,
             secrets: Vec::new(),
         },
-        4096,
+        slime_replay::vm_trace::MAX_OBSERVATIONS * 8,
     );
     if let Some(meta) = &crash_meta {
-        let loc = SourceLoc::new(&meta.file, meta.line, meta.col, &meta.func);
-        for (idx, c) in meta.caps.iter().enumerate() {
+        let loc = SourceLoc::new(meta.site_file.as_ref().unwrap_or(&meta.file),
+            meta.line, meta.col, meta.site_func.as_ref().unwrap_or(&meta.func));
+        let captured = matches!(meta.coverage.as_str(), "vm_scalar" | "truncated");
+        if captured {
+            let events = meta.events.as_deref().ok_or("missing VM observations")?;
+            trace::restore(events, &mut session)?;
+        }
+        for (idx, c) in meta.caps.iter().filter(|_| !captured).enumerate() {
             session.ops.push(TraceOp::Cap(CapEvent {
                 step: (idx as u64).saturating_add(1),
                 task_id: meta.task_id,
@@ -849,19 +888,12 @@ fn load_slimerun_session(path: &str) -> Result<(SlimerunArchive, SessionTrace, O
                 is_secret: false,
             }));
         }
-        let next_step = meta.step.max((meta.caps.len() as u64).saturating_add(2));
-        if meta.is_trap {
-            session.ops.push(TraceOp::Write(WriteOp {
-                step: next_step.saturating_sub(1).max(1),
-                task_id: meta.task_id,
-                addr: 0,
-                new_bytes: meta.message.as_bytes().iter().take(64).copied().collect(),
-                field_path: Some("result".to_owned()),
-                loc: loc.clone(),
-                call_stack: vec![loc.clone()],
-            }));
-        }
-        if !meta.stdout.is_empty() {
+        let next_step = if captured {
+            session.ops.len() as u64 + 1
+        } else {
+            meta.step.max((meta.caps.len() as u64).saturating_add(2))
+        };
+        if !captured && !meta.stdout.is_empty() {
             session.ops.push(TraceOp::Cap(CapEvent {
                 step: next_step.saturating_sub(1).max(1),
                 task_id: meta.task_id,
@@ -899,12 +931,14 @@ fn load_slimerun_session(path: &str) -> Result<(SlimerunArchive, SessionTrace, O
 }
 
 pub(crate) fn cmd_open(path: &str, json: bool) -> Result<i32, String> {
-    let (_archive, session, _meta) = load_slimerun_session(path)?;
+    let (_archive, session, meta) = load_slimerun_session(path)?;
     let out = execute_query(&session, &QueryKind::Timeline, None);
+    let coverage = meta.as_ref().map_or("unavailable", |m| m.coverage.as_str());
     if json {
-        println!("{}", out.to_json());
+        println!("{}", out.to_json_with_coverage(Some(coverage)));
     } else {
         println!("session: {}", session.metadata.session_id);
+        println!("coverage: {coverage}");
         print!("{}", out.render_human());
     }
     Ok(0)
@@ -933,7 +967,7 @@ pub(crate) fn query_slimerun_render(
     target_str: Option<&str>,
     json: bool,
 ) -> Result<String, String> {
-    let (_archive, session, _meta) = load_slimerun_session(path)?;
+    let (_archive, session, meta) = load_slimerun_session(path)?;
     let at_step = match at_str {
         None | Some("crash") => None,
         Some(raw) => Some(
@@ -956,6 +990,12 @@ pub(crate) fn query_slimerun_render(
             ));
         }
     };
+    if meta.as_ref().is_some_and(|m| m.coverage == "truncated")
+        && matches!(kind, QueryKind::LastWrite { .. } | QueryKind::Value { .. })
+        && at_step.is_none_or(|at| at >= session.max_step())
+    {
+        return Err("recording truncated, final writer unavailable".into());
+    }
     let out = execute_query(&session, &kind, at_step);
     Ok(if json { out.to_json() } else { out.render_human() })
 }
@@ -995,160 +1035,432 @@ pub(crate) fn cmd_dap(session_path: Option<&str>) -> Result<i32, String> {
     Ok(0)
 }
 
-pub(crate) fn cmd_prove(
-    slimerun_path: &str,
-    source_opt: Option<&str>,
-    continue_sim: bool,
-    sims: usize,
-    json: bool,
-) -> Result<i32, String> {
-    let (code, text) = prove_render(slimerun_path, source_opt, continue_sim, sims, json)?;
-    println!("{text}");
-    Ok(code)
+/// A recording, candidate and independently supplied expectation. Original
+/// source can be restored separately when the user edited the file in place.
+pub(crate) struct ReplayInput<'a> {
+    pub path: &'a str,
+    pub original: Option<&'a str>,
+    pub source: Option<&'a str>,
+    pub expect: Option<&'a str>,
+}
+
+enum Verdict {
+    FixedForCase(String),
+    StillBroken(String),
+    Diverged(String),
+    NoLongerTraps(String),
+    Inconclusive(String),
+}
+
+impl Verdict {
+    fn parts(&self) -> (i32, &'static str, &str) {
+        match self {
+            Self::FixedForCase(msg) => (0, "fixed_for_case", msg),
+            Self::StillBroken(msg) => (1, "still_broken", msg),
+            Self::Diverged(msg) => (2, "diverged", msg),
+            Self::NoLongerTraps(msg) => (3, "no_longer_traps", msg),
+            Self::Inconclusive(msg) => (4, "inconclusive", msg),
+        }
+    }
+}
+
+struct Revision {
+    input: crate::program_inputs::Source,
+    sources: SourceMap,
+    digest: [u8; 32],
+    mir: slime_mir::Module,
+}
+
+impl Revision {
+    fn load(file: &str) -> Result<Self, String> {
+        let (sources, digest, mir, input) = if let Some(dir) = resolve_package_dir(file) {
+            let pkg = compile_package_with_sources(
+                &dir,
+                &CompilePkgOptions {
+                    target: TargetKind::Native,
+                    profile: BuildProfile::Dev,
+                    locked: false,
+                    offline: true,
+                },
+                &mut SourceMap::new(),
+            )
+            .map_err(|ds| {
+                ds.into_iter()
+                    .map(|d| d.message)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })?;
+            (
+                pkg.sources,
+                sha256(&crate::program_inputs::identity(&pkg.mir, pkg.lockfile.to_toml().as_bytes())),
+                pkg.mir,
+                crate::program_inputs::Source::Package(pkg.graph),
+            )
+        } else {
+            let text = read_source(file)?;
+            let mir = compile_verified_mir(file, &text)?;
+            let digest = sha256(&crate::program_inputs::identity(&mir, text.as_bytes()));
+            let mut sources = SourceMap::new();
+            sources.add_file(file, text.clone());
+            (sources, digest, mir, crate::program_inputs::Source::File(file.to_owned(), text))
+        };
+        if !mir.extern_fns.is_empty() {
+            return Err("VM replay requires a recording without foreign calls".into());
+        }
+        if mir.contains_secrets {
+            return Err("VM value replay unavailable for a module containing Secret<T>".into());
+        }
+        if mir.functions.iter().any(|f| f.is_fast_math) {
+            return Err("exact VM replay unavailable with fast math".into());
+        }
+        Ok(Self {
+            input,
+            sources,
+            digest,
+            mir,
+        })
+    }
+
+    fn test_body(&self, f: &slime_mir::Function) -> Option<&str> {
+        let span = f.span;
+        self.sources
+            .get(slime_diagnostics::FileId(span.file))?
+            .source()
+            .get(span.start as usize..span.end as usize)
+            .filter(|body| !body.is_empty())
+    }
+
+    fn run_regression(
+        self,
+        test: &str,
+        orders: &mut Exploration,
+        expected: Option<&ReleaseGuard>,
+    ) -> Result<Result<Value, VmError>, String> {
+        let (module, id) = self.input.with_test(&self.mir, test)?;
+        let function = &module.functions[id.index()].name;
+        let releases = module.release_tests.get(function)
+            .map(|text| ReleaseGuard::decode(text)).transpose()?;
+        if releases.as_ref() != expected {
+            return Err("generated test changed the collection release expectation".into());
+        }
+        let mut vm = Vm::new(&module);
+        if releases.is_some() || orders.requested() {
+            vm.trace_collections();
+        }
+        let result = match module.provider_tests.get(function) {
+            Some(text) => ClockTape::decode(text)?.execute(&mut vm, function, vec![], None)?,
+            None => orders.execute(&mut vm, function, &[]),
+        };
+        if result.is_ok() {
+            if let Some(guard) = releases {
+                guard.check(vm.collection_releases())?;
+            }
+            if orders.requested() {
+                let stdout = vm.take_stdout();
+                orders.check_test(&vm, function, &stdout)?;
+            }
+        }
+        Ok(result)
+    }
+}
+
+struct VerifiedCase {
+    releases: Option<ReleaseGuard>,
+    clock: Option<ClockTape>,
+    original: Revision,
+    candidate: Revision,
+    function: String,
+    arguments: Vec<Value>,
+    expected: Value,
+    trap: String,
+}
+
+fn scalar(raw: &str, ty: &slime_mir::Type) -> Result<Value, String> {
+    use slime_mir::Type;
+    let value = parse_typed_arg(raw, ty)?;
+    match (&value, ty) {
+        (Value::Bool(_), Type::Bool)
+        | (Value::I32(_), Type::I32)
+        | (Value::U32(_), Type::U32)
+        | (Value::I64(_), Type::I64)
+        | (Value::U64(_), Type::U64) => Ok(value),
+        (Value::F32(v), Type::F32) if v.is_finite() => Ok(value),
+        (Value::F64(v), Type::F64) if v.is_finite() => Ok(value),
+        _ => Err(format!(
+            "expected a finite scalar of type {ty:?}, got {raw}"
+        )),
+    }
+}
+
+fn verify_case(input: &ReplayInput<'_>, exploration: &mut Exploration) -> Result<VerifiedCase, Verdict> {
+    use Verdict::*;
+    let (archive, session, meta) = load_slimerun_session(input.path).map_err(Inconclusive)?;
+    let meta = meta.ok_or_else(|| Inconclusive("missing recorded entrypoint".into()))?;
+    let test = meta.func.starts_with("__test_");
+    if test && exploration.requested() {
+        return Err(Inconclusive("task exploration requires a scalar entrypoint with --expect".into()));
+    }
+    if !meta.is_trap || meta.code.is_empty() || (meta.code == "TEST_FAIL" && !test) {
+        return Err(Inconclusive(
+            "requires a recorded VM call trap with a stable entrypoint".into(),
+        ));
+    }
+    if meta.coverage != "vm_scalar" || (!meta.clock && !meta.caps.is_empty()) || archive.header.fidelity != ReplayFidelity::Exact {
+        return Err(Inconclusive(
+            "recording lacks exact provider inputs and outcomes".into(),
+        ));
+    }
+    let clock = if meta.clock {
+        if exploration.requested() || test {
+            return Err(Inconclusive("clock replay requires the recorded task order and scalar entrypoint".into()));
+        }
+        Some(trace::restore_clock(&archive, &session, &meta).map_err(Inconclusive)?)
+    } else {
+        None
+    };
+    let original = Revision::load(input.original.unwrap_or(&meta.file)).map_err(Inconclusive)?;
+    if original.digest != archive.header.build_sha256 {
+        return Err(Inconclusive(
+            "original source changed, supply the recorded revision with --original".into(),
+        ));
+    }
+    let old = original
+        .mir
+        .func_by_name(&meta.func)
+        .ok_or_else(|| Inconclusive("missing original entrypoint".into()))?;
+    let supported = if clock.is_some() {
+        old.needs.caps.len() == 1 && old.needs.contains("Clock")
+    } else {
+        old.needs.is_empty()
+    };
+    if old.param_count != meta.args.len() || !supported {
+        return Err(Inconclusive(
+            "unsupported original parameters or effects".into(),
+        ));
+    }
+    let arguments = meta
+        .args
+        .iter()
+        .zip(&old.locals)
+        .map(|(raw, local)| scalar(raw, &local.ty))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(Inconclusive)?;
+    let mut vm = Vm::new(&original.mir);
+    vm.trace_collections();
+    let original_trap = match &clock {
+        Some(tape) => tape.execute(&mut vm, &meta.func, arguments.clone(), None).map_err(Inconclusive)?,
+        None => vm.call_by_name(&meta.func, arguments.clone()),
+    };
+    let baseline_stdout = vm.take_stdout();
+    let baseline = vm;
+    let release_text = original.mir.release_tests.get(&meta.func);
+    let release_guard = release_text.map(|text| ReleaseGuard::decode(text))
+        .transpose().map_err(Inconclusive)?;
+    // A post-return guard failure leaves no trap frame. Reproduce the exact
+    // observation independently before treating it as a recorded assertion.
+    let release_failure = test && meta.code == "TEST_FAIL"
+        && baseline_stdout == meta.stdout
+        && matches!(original_trap, Ok(Value::Unit))
+        && release_guard.as_ref().is_some_and(|guard| {
+            baseline.collection_releases().is_ok_and(|events| {
+                guard.check(Ok(events)).err().as_ref() == Some(&meta.message)
+            })
+        });
+    match original_trap {
+        Ok(_) if release_failure => {}
+        Err(VmError::Trap { code, message, span }) if baseline_stdout == meta.stdout => {
+            // Tests record a located diagnostic. A supplied --original snapshot can
+            // have a different filename, but its source position must still match.
+            let matches = if test {
+                let located = crate::commands::format_located_trap(&original.sources, span, code, &message);
+                let detail = original.sources.get(slime_diagnostics::FileId(span.file))
+                    .and_then(|file| located.strip_prefix(file.name())).unwrap_or(&located);
+                (meta.code == format!("{code:?}") || meta.code == "TEST_FAIL")
+                    && meta.message.ends_with(detail)
+            } else {
+                meta.code == format!("{code:?}") && meta.message == message
+            };
+            if !matches {
+                return Err(Inconclusive("original failure did not reproduce".into()));
+            }
+        }
+        _ => return Err(Inconclusive("original failure did not reproduce".into())),
+    }
+
+    let expected = input
+        .expect
+        .map(|spec| scalar(spec, &old.ret_ty))
+        .transpose()
+        .map_err(Inconclusive)?;
+    let candidate = Revision::load(input.source.unwrap_or(&meta.file)).map_err(Inconclusive)?;
+    exploration.bind_inputs(original.digest, candidate.digest);
+    let new = candidate
+        .mir
+        .func_by_name(&meta.func)
+        .ok_or_else(|| Diverged("candidate entrypoint missing".into()))?;
+    if new.param_count != old.param_count
+        || new.ret_ty != old.ret_ty
+        || new.needs != old.needs
+        || old
+            .locals
+            .iter()
+            .zip(&new.locals)
+            .take(old.param_count)
+            .any(|(a, b)| a.ty != b.ty)
+    {
+        return Err(Diverged("candidate signature or effects changed".into()));
+    }
+    if test && release_text != candidate.mir.release_tests.get(&meta.func) {
+        return Err(Diverged("recorded release expectation changed".into()));
+    }
+    if release_failure {
+        let body = original.test_body(old)
+            .ok_or_else(|| Inconclusive("recorded test source unavailable".into()))?;
+        if candidate.test_body(new) != Some(body) {
+            return Err(Diverged("recorded test body changed".into()));
+        }
+    }
+    let mut vm = Vm::new(&candidate.mir);
+    vm.trace_collections();
+    let result = match &clock {
+        Some(tape) => tape.execute(&mut vm, &meta.func, arguments.clone(), None).map_err(Diverged)?,
+        None => exploration.execute(&mut vm, &meta.func, &arguments),
+    };
+    if vm.take_stdout() != baseline_stdout {
+        return Err(Diverged("console output changed".into()));
+    }
+    let actual = match result {
+        Ok(v) => v,
+        Err(VmError::Trap { message, .. }) => return Err(StillBroken(message)),
+        Err(e) => return Err(Inconclusive(e.to_string())),
+    };
+    if let Some(guard) = release_guard {
+        let events = vm.collection_releases().map_err(|e| Inconclusive(e.into()))?;
+        guard.check(Ok(events)).map_err(StillBroken)?;
+    }
+    let expected = if release_failure || (test && assertion::verify(&original, &candidate, &meta.func, &baseline)?) {
+        Value::Unit
+    } else if let Some(expected) = expected {
+        expected
+    } else {
+        let result = match actual {
+            Value::Bool(_)
+            | Value::I32(_)
+            | Value::I64(_)
+            | Value::U32(_)
+            | Value::U64(_)
+            | Value::F32(_)
+            | Value::F64(_) => {
+                format!("returned {actual:?}, supply --expect T:V to check this case")
+            }
+            _ => "call returned without a checked scalar expectation".to_owned(),
+        };
+        return Err(NoLongerTraps(result));
+    };
+    if actual != expected {
+        return Err(StillBroken(format!(
+            "expected {expected:?}, returned {actual:?}"
+        )));
+    }
+    if !test {
+        assertion::completed_cleanup(&baseline, &vm)?;
+        exploration.check(&vm, &meta.func, &arguments, &expected, &baseline_stdout)?;
+    }
+    let (created, events) = vm.collection_releases().map_err(|e| Inconclusive(e.into()))?;
+    let releases = ReleaseGuard::capture(created, events).map_err(Inconclusive)?;
+    Ok(VerifiedCase {
+        releases,
+        clock,
+        original,
+        candidate,
+        function: meta.func,
+        arguments,
+        expected,
+        trap: if test { "TEST_FAIL".into() } else { meta.code },
+    })
 }
 
 pub(crate) fn prove_render(
-    slimerun_path: &str,
-    source_opt: Option<&str>,
-    continue_sim: bool,
+    input: ReplayInput<'_>,
     sims: usize,
     json: bool,
 ) -> Result<(i32, String), String> {
-    let (_archive, session, meta_opt) = load_slimerun_session(slimerun_path)?;
-    let meta = meta_opt.ok_or_else(|| {
-        format!("`.slimerun` `{slimerun_path}` has no recorded entrypoint metadata for `prove`")
-    })?;
-    let target_file = source_opt.unwrap_or(&meta.file);
-    let mir = if let Some(pkg_dir) = resolve_package_dir(target_file) {
-        let mut sources = SourceMap::new();
-        let compiled = compile_package_with_sources(
-            &pkg_dir,
-            &CompilePkgOptions {
-                target: TargetKind::Native,
-                profile: BuildProfile::Dev,
-                locked: false,
-                offline: true,
-            },
-            &mut sources,
-        )
-        .map_err(|diags| {
-            diags
-                .into_iter()
-                .map(|d| d.message)
-                .collect::<Vec<_>>()
-                .join("\n")
-        })?;
-        compiled.mir
-    } else {
-        let source = read_source(target_file)?;
-        compile_verified_mir(target_file, &source)?
+    let mut exploration = Exploration::new(sims);
+    let verdict = match verify_case(&input, &mut exploration) {
+        Ok(case) if case.trap == "TEST_FAIL" => Verdict::FixedForCase(format!(
+            "{} executed and passed the original assertion", case.function
+        )),
+        Ok(case) => Verdict::FixedForCase(format!(
+            "{} returned the expected {:?}", case.function, case.expected
+        )),
+        Err(v) => v,
     };
-
-    let old_schema = StructSchema {
-        name: "run_state".to_owned(),
-        fields: vec![FieldSpec {
-            name: "status".to_owned(),
-            ty_tag: "str".to_owned(),
-            default_val: Some("pending".to_owned()),
-        }],
-    };
-    let new_schema = old_schema.clone();
-    let init_state = BTreeMap::from([("status".to_owned(), "pending".to_owned())]);
-    let report = prove_edit(
-        &session,
-        &old_schema,
-        &new_schema,
-        &init_state,
-        None,
-        sims,
-        continue_sim,
-        |env: &mut ProveEnv| {
-            let Some(func) = mir.func_by_name(&meta.func) else {
-                return CandidateOutcome::Diverged(Box::new(slime_debug::ProveDivergence {
-                    step: 0,
-                    reason: format!("function `{}` no longer exists in `{target_file}`", meta.func),
-                    expected_call: None,
-                    actual_call: None,
-                }));
-            };
-            if func.param_count != meta.args.len() {
-                return CandidateOutcome::Diverged(Box::new(slime_debug::ProveDivergence {
-                    step: 0,
-                    reason: format!(
-                        "function `{}` arity changed ({} -> {})",
-                        meta.func,
-                        meta.args.len(),
-                        func.param_count
-                    ),
-                    expected_call: None,
-                    actual_call: None,
-                }));
-            }
-            let mut vals = Vec::with_capacity(meta.args.len());
-            for (raw, local) in meta.args.iter().zip(func.locals.iter().take(func.param_count)) {
-                match parse_typed_arg(raw, &local.ty) {
-                    Ok(v) => vals.push(v),
-                    Err(e) => {
-                        return CandidateOutcome::Diverged(Box::new(slime_debug::ProveDivergence {
-                            step: 0,
-                            reason: e,
-                            expected_call: None,
-                            actual_call: None,
-                        }));
-                    }
-                }
-            }
-            let mut vm = Vm::new(&mir);
-            match vm.call_by_name(&meta.func, vals) {
-                Ok(_) => {
-                    let out = vm.take_stdout();
-                    if !meta.stdout.is_empty() || !out.is_empty() {
-                        if let Err(div) = env.call_cap(meta.task_id, "Console", "write", &out) {
-                            return CandidateOutcome::Diverged(div);
-                        }
-                    }
-                    env.set_state("status", "ok");
-                    CandidateOutcome::Ok
-                }
-                Err(VmError::Trap { message, .. }) => CandidateOutcome::Trapped(TrapInfo {
-                    step: meta.step,
-                    task_id: meta.task_id,
-                    kind: meta.trap_kind,
-                    message,
-                    loc: SourceLoc::new(target_file, meta.line, meta.col, &meta.func),
-                }),
-                Err(e) => CandidateOutcome::Trapped(TrapInfo {
-                    step: meta.step,
-                    task_id: meta.task_id,
-                    kind: TrapKind::Assertion,
-                    message: e.to_string(),
-                    loc: SourceLoc::new(target_file, meta.line, meta.col, &meta.func),
-                }),
-            }
-        },
-        |state| state.get("status").is_some_and(|s| s == "ok"),
-    );
-
+    let (code, name, detail) = verdict.parts();
+    let detail = format!("{detail}{}", exploration.summary());
     let text = if json {
-        report.to_json()
+        format!(
+            r#"{{"schema_version":2,"verdict":"{name}","detail":"{}",{}}}"#,
+            json_escape(&detail), exploration.fields()
+        )
     } else {
-        report.render_human()
-    };
-    let code = match report.verdict {
-        ProveVerdict::Fixed { .. } => 0,
-        ProveVerdict::StillBroken { .. } => 1,
-        ProveVerdict::Diverged { .. } => 2,
+        format!("{}: {detail}", name.replace('_', " ").to_uppercase())
     };
     Ok((code, text))
 }
 
+fn scalar_property(value: Value) -> Result<PropValue, String> {
+    Ok(match value {
+        Value::Bool(v) => PropValue::Bool(v),
+        Value::I32(v) => PropValue::I32(v),
+        Value::U32(v) => PropValue::U32(v),
+        Value::I64(v) => PropValue::I64(v),
+        Value::U64(v) => PropValue::U64(v),
+        Value::F32(v) => PropValue::F32(v),
+        Value::F64(v) => PropValue::F64(v),
+        _ => return Err("regression requires scalar inputs and expectation".into()),
+    })
+}
+
+fn verified_regression(input: ReplayInput<'_>, name: &str, sims: usize) -> Result<(String, String), String> {
+    let mut proof = Exploration::new(sims);
+    let case = verify_case(&input, &mut proof).map_err(|v| {
+        let (_, verdict, detail) = v.parts();
+        format!("{verdict}: {detail}")
+    })?;
+    if case.trap == "TEST_FAIL" {
+        return Err(
+            "the original assertion already supplies a test, keep requires a scalar call".into(),
+        );
+    }
+    let args = case
+        .arguments
+        .into_iter()
+        .map(scalar_property)
+        .collect::<Result<_, _>>()?;
+    let test = slime_debug::keep::emit_scalar_test_with_guards(
+        name, &case.function, args, scalar_property(case.expected)?, case.clock.as_ref(), case.releases.as_ref(),
+    )?;
+    match case.original.run_regression(&test, &mut Exploration::default(), case.releases.as_ref())? {
+        Err(VmError::Trap { code, .. }) if format!("{code:?}") == case.trap => {}
+        _ => return Err("generated test did not reproduce the original trap".into()),
+    }
+    let mut replay = Exploration::new(sims);
+    case.candidate.run_regression(&test, &mut replay, case.releases.as_ref())?
+        .map_err(|e| format!("generated test failed against candidate: {e}"))?;
+    if replay.history_digest() != proof.history_digest() {
+        return Err("generated test changed task order history".into());
+    }
+    Ok((test, proof.fields()))
+}
+
 pub(crate) fn cmd_keep_slimerun(
-    slimerun_path: &str,
+    input: ReplayInput<'_>,
+    sims: usize,
     name: &str,
     out_opt: Option<&str>,
     json: bool,
 ) -> Result<i32, String> {
-    let text = keep_slimerun_render(slimerun_path, name, out_opt, json)?;
+    let text = keep_slimerun_render(input, sims, name, out_opt, json)?;
     if json || out_opt.is_some() {
         println!("{text}");
     } else {
@@ -1158,27 +1470,26 @@ pub(crate) fn cmd_keep_slimerun(
 }
 
 pub(crate) fn keep_slimerun_render(
-    slimerun_path: &str,
+    input: ReplayInput<'_>,
+    sims: usize,
     name: &str,
     out_opt: Option<&str>,
     json: bool,
 ) -> Result<String, String> {
-    let (_archive, mut session, _meta) = load_slimerun_session(slimerun_path)?;
-    scrub_secrets(&mut session);
-    verify_no_secret_leaks(&session)?;
-    let minimized = minimize_trace(&session, |cand| {
-        cand.ops.iter().any(|op| matches!(op, TraceOp::Trap(_)))
-    });
-    let test_src = emit_slime_test(name, &minimized);
+    let (test_src, fields) = verified_regression(input, name, sims)?;
     if let Some(out) = out_opt {
-        fs::write(out, &test_src).map_err(|e| format!("failed to write `{out}`: {e}"))?;
+        use std::io::Write;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(out)
+            .and_then(|mut file| file.write_all(test_src.as_bytes()))
+            .map_err(|e| format!("failed to create regression `{out}`: {e}"))?;
     }
     if json {
         Ok(format!(
-            r#"{{"schema_version":1,"name":"{}","ops_before":{},"ops_after":{},"out":{},"source":"{}"}}"#,
+            r#"{{"schema_version":2,"name":"{}","verified":true,{fields},"out":{},"source":"{}"}}"#,
             json_escape(name),
-            session.ops.len(),
-            minimized.ops.len(),
             out_opt
                 .map(|p| format!("\"{}\"", json_escape(p)))
                 .unwrap_or_else(|| "null".to_owned()),
@@ -1187,7 +1498,10 @@ pub(crate) fn keep_slimerun_render(
     } else if out_opt.is_none() {
         Ok(test_src)
     } else {
-        Ok(format!("wrote minimized test `{name}` to {}", out_opt.unwrap_or("")))
+        Ok(format!(
+            "wrote verified test `{name}` to {}",
+            out_opt.unwrap_or("")
+        ))
     }
 }
 
@@ -1217,6 +1531,7 @@ mod tests {
 
         let ok_path = dir.join("ok.slimerun");
         save_crash_slimerun(&CrashRecord {
+            observed: None,
             save_path: Some(ok_path.to_str().expect("utf8")),
             file: src.to_str().expect("utf8"),
             func: "main",
@@ -1242,6 +1557,7 @@ mod tests {
 
         let trap_path = dir.join("trap.slimerun");
         save_crash_slimerun(&CrashRecord {
+            observed: None,
             save_path: Some(trap_path.to_str().expect("utf8")),
             file: src.to_str().expect("utf8"),
             func: "main",
@@ -1258,7 +1574,7 @@ mod tests {
         .expect("save trap");
         let (_arch, trap_sess, _) = load_slimerun_session(trap_path.to_str().expect("utf8")).expect("load trap");
         let steps: Vec<u64> = trap_sess.ops.iter().map(|op| op.step()).collect();
-        assert_eq!(steps, vec![1, 2, 3, 4], "expected strictly ascending steps");
+        assert_eq!(steps, vec![1, 2, 4], "a trap is not a write");
         let _ = fs::remove_dir_all(&dir);
     }
 }

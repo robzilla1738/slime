@@ -5,12 +5,14 @@ cd "$(dirname "$0")/.."
 export PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/opt/llvm/bin:$PATH"
 
 SITE_DIR="${1:-site}"
+PLAYGROUND_HTML="${2:-index.html}"
 ENGINE_DIR="$SITE_DIR/engine"
 DEMOS_DIR="$SITE_DIR/demos"
 mkdir -p "$ENGINE_DIR" "$DEMOS_DIR"
 
 if [ "$(cd "$SITE_DIR" && pwd)" != "$(pwd)/site" ]; then
-  cp site/index.html site/style.css site/playground.mjs site/engine.mjs site/examples.mjs site/demo_runners.mjs "$SITE_DIR/"
+  cp site/index.html "$SITE_DIR/$PLAYGROUND_HTML"
+  cp site/style.css site/playground.mjs site/engine.mjs site/examples.mjs site/demo_runners.mjs "$SITE_DIR/"
 fi
 
 echo "==> Building crates/slime-wasm (wasm32-unknown-unknown, release)"

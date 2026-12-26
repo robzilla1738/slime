@@ -6,5 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 description = "CoW time-travel checkpoints, backward provenance, DAP adapter, edit-replay prover, and ddmin test exporter for Slime"
 
+[dependencies]
+slime-replay = { path = "../slime-replay" }
+
 [lints]
 workspace = true

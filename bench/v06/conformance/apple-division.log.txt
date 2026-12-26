@@ -1,0 +1,74 @@
+Apple M5 Max, arm64 macOS. Selected output from 8 test suites. See docs/v0.6-report.md for commands.
+Running tests/gpu_lang_oracle_e2e.rs (target/debug/build/slime-cli/b1a84ff8bb15176b/out/gpu_lang_oracle_e2e-b1a84ff8bb15176b)
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.60s
+Running tests/web_compute.rs (target/debug/build/slime-cli/6d1679cbdaa373ab/out/web_compute-6d1679cbdaa373ab)
+{"backend":"cpu","exactRatio":268,"divisionPairs":65181,"widths":[1,2,3,4]}
+{"vendor":"apple","n":100003,"steps":129,"uploads":3200616,"downloads":3200096,"maps":1,"submits":3,"dispatches":129,"rounding":{"backend":"gpu","roundingValues":8228,"widths":[1,2,3,4]},"lanes":{"backend":"gpu","kernels":["repeat_cell","mirror","ratio","blend","bands"],"count":67,"adjacent":14,"adjacentLanes":[32,35,40,43,60,63,140,143,164,167,236,239,244,247]},"integers":{"backend":"gpu","integerLanes":536},"division":{"backend":"gpu","exactRatio":268,"divisionPairs":65181,"widths":[1,2,3,4]}}
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.15s
+Running tests/cpu_gpu_map.rs (target/debug/build/slime-lower/64c435edbbefe730/out/cpu_gpu_map-64c435edbbefe730)
+Metal precise_ratio 268 exact values and 61 untouched tail records
+Metal nearest division 65250 pairs passed
+test nearest_division_is_opt_in_and_shared ... ok
+Metal 1340 values, 14 divisions adjacent to nearest at lanes [32, 35, 40, 43, 60, 63, 140, 143, 164, 167, 236, 239, 244, 247]
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.59s
+Running tests/gpu_lanes.rs (target/debug/build/slime-lower/1b585efaa87bca16/out/gpu_lanes-1b585efaa87bca16)
+test nearest_division ... ok
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+Running tests/t22_gpu_40_shaders.rs (target/debug/build/slime-lower/214d8d0f94605949/out/t22_gpu_40_shaders-214d8d0f94605949)
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.73s
+Running tests/ticket04_differential_fuzz.rs (target/debug/build/slime-lower/9d92067bace65f09/out/ticket04_differential_fuzz-9d92067bace65f09)
+test nearest_division_across_backends ... ok
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.64s
+Running tests/vector_math.rs (target/debug/build/slime-lower/c4db023e53247ff9/out/vector_math-c4db023e53247ff9)
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.39s
+Running tests/gpu_oracle.rs (target/debug/build/slime-vm/75b696e3f8649ed3/out/gpu_oracle-75b696e3f8649ed3)
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+Orbit release
+{"bytes":36498,"gzip":12456,"brotli":10892}
+
+Initial integer correction
+Apple M5 Max, 4194304 float pairs, 5 warmups and 31 samples per path
+ordinary GPU us 158.917 110.833 111.625 159.417 156.875 159.083 157.125 156.833 156.750 157.375 111.542 111.000 121.708 157.625 142.042 111.708 111.292 112.625 119.333 110.542 153.500 111.625 110.500 117.375 111.000 157.125 111.792 114.167 134.083 156.833 143.792
+median 121.708 us, p95 159.083 us, differences 1192112, beyond one neighbor 831
+nearest GPU us 276.417 275.000 277.667 275.000 272.000 277.500 272.125 275.250 274.792 277.583 272.375 275.167 272.333 272.833 272.292 275.000 272.000 277.625 272.000 272.250 275.042 272.292 272.208 274.875 272.458 274.875 272.208 272.125 272.125 274.750 272.333
+median 272.833 us, p95 277.625 us, differences 0, beyond one neighbor 0
+Apple M5 Max, 4194304 float pairs, 5 warmups and 31 samples per path
+ordinary GPU us 110.833 112.750 152.375 112.125 133.833 157.208 119.167 130.667 110.750 120.333 111.125 115.000 111.250 158.250 157.875 156.250 157.167 156.917 140.750 133.167 110.667 116.500 125.583 111.417 123.125 157.375 152.292 110.667 116.875 119.417 110.667
+median 120.333 us, p95 157.875 us, differences 1192112, beyond one neighbor 831
+nearest GPU us 272.042 271.750 271.750 272.000 347.375 278.083 272.750 274.292 272.208 272.083 351.125 275.125 272.250 275.250 354.625 272.583 274.583 271.958 272.125 274.375 272.250 272.000 272.125 274.750 271.958 272.250 272.292 274.792 272.125 271.917 274.708
+median 272.250 us, p95 351.125 us, differences 0, beyond one neighbor 0
+Apple M5 Max, 4194304 float pairs, 5 warmups and 31 samples per path
+ordinary GPU us 143.250 140.000 111.625 110.917 177.375 158.583 148.208 125.000 111.958 156.125 139.000 144.500 111.500 125.125 111.458 111.375 110.875 148.875 111.625 131.250 137.125 157.167 157.542 156.542 162.250 157.042 111.708 111.333 155.750 110.375 124.750
+median 137.125 us, p95 162.250 us, differences 1192112, beyond one neighbor 831
+nearest GPU us 272.125 274.750 272.375 275.167 272.583 277.000 272.250 274.833 272.500 275.542 272.250 275.125 272.583 350.000 272.333 272.083 272.250 274.875 272.208 275.042 275.167 272.292 275.458 273.000 274.792 272.625 272.292 272.625 272.042 275.000 272.208
+median 272.625 us, p95 277.000 us, differences 0, beyond one neighbor 0
+
+Rounded estimate with exact integer residual
+Apple M5 Max, 4194304 float pairs, 5 warmups and 31 samples per path
+ordinary GPU us 111.917 157.875 113.542 159.625 158.625 159.583 111.167 159.750 158.375 121.500 110.833 111.875 156.625 156.792 121.375 137.125 111.208 121.125 142.500 113.792 145.708 157.667 131.458 133.750 112.000 111.167 111.125 125.833 157.375 123.250 111.500
+median 125.833 us, p95 159.625 us, differences 1192112, beyond one neighbor 831
+nearest GPU us 238.333 241.333 238.500 238.167 243.917 243.625 240.708 238.500 241.167 240.542 241.083 312.625 238.000 238.042 238.375 238.083 238.000 240.500 238.125 240.875 238.083 240.542 238.125 238.125 238.500 238.458 238.292 240.875 238.250 240.833 241.125
+median 238.500 us, p95 243.917 us, differences 0, beyond one neighbor 0
+Apple M5 Max, 4194304 float pairs, 5 warmups and 31 samples per path
+ordinary GPU us 111.875 131.792 154.875 110.375 150.042 111.458 156.208 111.375 110.833 160.125 157.792 120.375 140.542 176.417 138.792 111.083 157.375 143.000 110.792 154.125 111.208 137.292 157.625 111.208 157.750 113.917 123.000 156.500 119.375 115.583 123.875
+median 131.792 us, p95 160.125 us, differences 1192112, beyond one neighbor 831
+nearest GPU us 238.000 238.750 284.375 238.250 238.000 240.625 240.000 238.750 238.125 238.708 241.167 238.292 238.208 238.500 238.167 240.875 238.458 241.375 238.583 241.583 238.333 238.375 238.125 241.083 238.083 241.250 238.125 241.000 238.250 240.917 255.000
+median 238.583 us, p95 255.000 us, differences 0, beyond one neighbor 0
+Apple M5 Max, 4194304 float pairs, 5 warmups and 31 samples per path
+ordinary GPU us 144.750 159.292 157.292 156.917 123.625 131.833 110.792 117.958 147.375 147.625 111.375 112.000 111.250 150.250 112.167 216.958 145.750 156.375 133.750 112.125 116.583 112.792 156.375 118.750 110.875 135.125 126.125 116.083 144.167 130.292 111.292
+median 130.292 us, p95 159.292 us, differences 1192112, beyond one neighbor 831
+nearest GPU us 238.125 240.417 241.000 238.208 271.250 237.625 238.125 242.708 238.625 320.458 238.458 240.292 238.417 240.875 238.208 238.500 238.333 238.500 238.250 238.458 238.042 238.583 238.333 241.125 238.333 238.292 238.625 276.542 238.500 240.875 238.208
+median 238.500 us, p95 276.542 us, differences 0, beyond one neighbor 0
+
+SHA-256
+484e2896aa878e98cd39fc9e9be48d7f579e21efb51f69a1b36159132f7c120f  bench/v06/conformance/division.slime
+52bc4f7bfbf61d29c2b8270813666e0dd186be0449e5d7233547b514deb67f1e  bench/v06/conformance/quotients.slime
+3cc9d01b86d8c2e148f7fd91152694d3dc97c90cfb1e262a73e89086621c6007  bench/v06/conformance/quotients.m
+299971bb909ef51ab03ea8da0729f0ece8f9ff9564ad6bf542c1dc463e500d40  crates/slime-gpu/src/div_rn.wgsl
+e0c8296aa96598d83b5ad4d663870a2e54613895dfa3079b32ad52a2fe379f6f  target/release/slime
+ad5fef3a48e8875df55203023f2310cb3a0d8bae967f1c7dd162d3fcf7d9601c  target/div18/release/division.wasm
+ca588c7505f4de108f7447dd4d9fb0d0563e588818c89a977f62c0f36087d3bc  target/div18/release/division.wgsl
+bb8f16d25cf5b7890132cc47605b8f3a34306ec10219362792949f1d3466582e  target/div18/bench/quotients.msl
+bfda6dea6ea87d22eef09edd3c4088053cb7f3dfb3c90e305bddcba4d2e7a27a  target/div18/optimized/quotients.msl
+2a4962dd3e796b91b5bae8fe052d5d44dcf5a37d0eb85c3548fa4799a87e610c  target/div18/orbit/index.html

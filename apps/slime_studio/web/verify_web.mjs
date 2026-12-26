@@ -10,27 +10,43 @@ import os from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import zlib from "node:zlib";
+import {verifyStudioSoak} from "./verify_soak.mjs";
 
 const { values } = parseArgs({
   options: {
     "out-dir": { type: "string", default: "" },
     "save-screenshots": { type: "string", default: "" },
+    "stage-dir": { type: "string" },
+    html: { type: "string" },
+    "live-shader": { type: "string" },
+    "live-dsp": { type: "string" },
+    "reject-dsp": { type: "string" },
+    "incompatible-dsp": { type: "string" },
+    "active-fault-dsp": { type: "string" },
+    coordinated: { type: "boolean" },
+    "device-loss": { type: "boolean" },
+    "soak-pairs": { type: "string" },
   },
 });
 
 const scriptDir = path.dirname(new URL(import.meta.url).pathname);
 const studioDir = path.resolve(scriptDir, "..");
 const repoRoot = path.resolve(studioDir, "..", "..");
-const stageDir = path.join(scriptDir, "build", "worklet");
-const htmlPath = path.join(scriptDir, "dist", "slime_studio.html");
+const stageDir = values["stage-dir"] ?? path.join(scriptDir, "build", "worklet");
+const htmlPath = values.html ?? path.join(scriptDir, "dist", "slime_studio.html");
 const outDir = values["out-dir"] ? path.resolve(values["out-dir"]) : path.join(scriptDir, "build", "verify");
+assert(!values["device-loss"] || (values.coordinated && values["live-dsp"]),
+  "Device-loss verification requires a coordinated live DSP session");
+const soakPairs = values["soak-pairs"] === undefined ? 0 : Number(values["soak-pairs"]);
+assert(values["soak-pairs"] === undefined || (values["device-loss"] && Number.isSafeInteger(soakPairs) && soakPairs >= 2),
+  "A Studio soak requires device-loss mode and at least two pairs");
 fs.mkdirSync(outDir, { recursive: true });
 
 // 1. Check strict HTML budgets.
 const htmlBytes = fs.readFileSync(htmlPath);
 const htmlGzBytes = zlib.gzipSync(htmlBytes, { level: 9 }).byteLength;
 assert.ok(htmlBytes.byteLength < 500_000, `HTML raw budget exceeded: ${htmlBytes.byteLength}`);
-assert.ok(htmlGzBytes < 180_000, `HTML gzip budget exceeded: ${htmlGzBytes}`);
+assert.ok(htmlGzBytes < 100_000, `HTML gzip budget exceeded: ${htmlGzBytes}`);
 console.log(`[web] HTML budget PASS: raw=${htmlBytes.byteLength} B, gzip=${htmlGzBytes} B`);
 
 // 2. Render golden PCM sequence via generated AudioWorklet + SlimeSpscRing in Node.
@@ -147,7 +163,7 @@ const server = http.createServer((_req, res) => {
 });
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const port = server.address().port;
-const url = `http://127.0.0.1:${port}/`;
+const url = `http://127.0.0.1:${port}/${values["live-shader"] || values["live-dsp"] ? "?dev=1" : ""}`;
 
 const userData = fs.mkdtempSync(path.join(os.tmpdir(), "slime-studio-chrome-"));
 const chromeArgs = [
@@ -199,6 +215,7 @@ try {
   const pending = new Map();
   const consoleErrors = [];
   const pageErrors = [];
+  const workerSessions = new Set();
   ws.onmessage = (ev) => {
     const msg = JSON.parse(ev.data);
     if (msg.id && pending.has(msg.id)) {
@@ -210,12 +227,16 @@ try {
       pageErrors.push(msg.params.exceptionDetails?.text ?? "exception");
     } else if (msg.method === "Runtime.consoleAPICalled" && msg.params.type === "error") {
       consoleErrors.push(msg.params.args.map((a) => a.value ?? a.description).join(" "));
+    } else if (msg.method === "Target.attachedToTarget" && msg.params.targetInfo.type === "worker") {
+      workerSessions.add(msg.params.sessionId);
+    } else if (msg.method === "Target.detachedFromTarget") {
+      workerSessions.delete(msg.params.sessionId);
     }
   };
-  const send = (method, params = {}) => new Promise((resolve, reject) => {
+  const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
     const id = nextId++;
     pending.set(id, { resolve, reject });
-    ws.send(JSON.stringify({ id, method, params }));
+    ws.send(JSON.stringify({ id, method, params, sessionId }));
   });
   const evalJs = async (expression) => {
     const res = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
@@ -225,6 +246,28 @@ try {
     }
     return res.result?.value;
   };
+  const snapshot = () => evalJs(`new Promise(resolve => requestAnimationFrame(() => {
+    const canvas = document.querySelector("#studioCanvas");
+    if (!window.__studioPixelReader) {
+      const reader = document.createElement("canvas");
+      reader.width = reader.height = 1;
+      window.__studioPixelReader = reader.getContext("2d", {willReadFrequently:true});
+    }
+    const context = window.__studioPixelReader;
+    context.drawImage(canvas, 4, 4, 1, 1, 0, 0, 1, 1);
+    resolve({
+      ...window.__slimeStudio.stats(),
+      dspGeneration:window.slimeStudioDev.dspStats?.()?.generation ?? null,
+      pixel:Array.from(context.getImageData(0, 0, 1, 1).data),
+    });
+  }))`);
+  const editScene = () => evalJs(`(() => {
+    const canvas = document.getElementById("studioCanvas");
+    const rect = canvas.getBoundingClientRect();
+    canvas.dispatchEvent(new MouseEvent("dblclick", {
+      clientX:rect.left + rect.width / 2, clientY:rect.top + rect.height / 2,
+    }));
+  })()`);
 
   await send("Page.enable");
   await send("Runtime.enable");
@@ -266,6 +309,315 @@ try {
     console.log(`[web] WebGPU reference frame captured: ${refFrame.width}x${refFrame.height}, instances=${refFrame.count}, bytes=${rgba.byteLength}`);
   } else {
     console.log(`[web] WebGPU reference frame skipped (backend=${refFrame?.backend ?? stats.backend})`);
+  }
+
+  if (values["live-shader"]) {
+    assert.equal(stats.backend, "WebGPU", "Live shader verification requires actual WebGPU");
+    const shader = fs.readFileSync(values["live-shader"], "utf8");
+    const shaderWithoutEntry = shader.replace(/\bstudio_frag\b/g, "retired_frag");
+    assert.notEqual(shaderWithoutEntry, shader);
+    await evalJs("document.getElementById('audioBtn').click()");
+    let before;
+    for (let i = 0; i < 40; i++) {
+      before = await snapshot();
+      if (before.audioMode === "worklet-spsc" && before.audioBlocks > 0) break;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.equal(before.audioMode, "worklet-spsc");
+    assert.ok(before.audioBlocks > 0, "Expected live audio rendering");
+    await editScene();
+    await evalJs("document.getElementById('chordBtn').click()");
+    before = await snapshot();
+    assert.ok(before.historyCursor > 0 && before.historyLen > 0, "Expected a scene edit before the shader edit");
+    assert.ok(before.pixel[0] > 0 && before.pixel[0] < 45, "Expected the original dark background");
+    const applied = await evalJs(`window.slimeStudioDev.applyShader(${JSON.stringify(shader)})`);
+    const edited = await snapshot();
+    assert.equal(edited.shaderGeneration, before.shaderGeneration + 1);
+    assert.equal(edited.shaderGeneration, applied.generation);
+    assert.ok(edited.pixel[0] >= before.pixel[0] + 25, `Edited shader pixel: ${edited.pixel}`);
+    const rejected = await evalJs(`window.slimeStudioDev.applyShader(${JSON.stringify(shaderWithoutEntry)})
+      .then(() => null, error => ({name:error.name, reason:error.reason}))`);
+    assert.deepEqual(rejected, {name:"GPUPipelineError", reason:"validation"});
+    const retained = await snapshot();
+    assert.equal(retained.shaderGeneration, edited.shaderGeneration);
+    assert.deepEqual(retained.pixel, edited.pixel);
+    const restored = await evalJs("window.slimeStudioDev.restoreShader()");
+    const reverted = await snapshot();
+    assert.equal(reverted.shaderGeneration, edited.shaderGeneration + 1);
+    assert.deepEqual(reverted.pixel, before.pixel);
+    let previous = before;
+    for (const sample of [edited, retained, reverted]) {
+      assert.ok(sample.frameCount > previous.frameCount, "The same canvas must keep drawing");
+      assert.ok(sample.audioBlocks > previous.audioBlocks, "The same worklet must keep rendering");
+      assert.ok(sample.audioTime > previous.audioTime, "The same AudioContext must keep advancing");
+      assert.equal(sample.audioMode, "worklet-spsc");
+      assert.equal(sample.audioFault, 0);
+      assert.equal(sample.droppedCommands, 0);
+      assert.equal(sample.historyLen, before.historyLen);
+      assert.equal(sample.historyCursor, before.historyCursor);
+      previous = sample;
+    }
+    fs.writeFileSync(path.join(outDir, "live-shader.json"), JSON.stringify({
+      browser:(await send("Browser.getVersion")).product,
+      before, edited, retained, reverted, applied, rejected, restored,
+    }, null, 2) + "\n");
+    await evalJs("document.getElementById('audioBtn').click()");
+    console.log(`[web] Live shader edit, rejection and revert PASS (${before.pixel} -> ${edited.pixel}, audio blocks ${before.audioBlocks} -> ${reverted.audioBlocks})`);
+  }
+
+  if (values["live-dsp"]) {
+    assert(values["reject-dsp"] && values["incompatible-dsp"] && values["active-fault-dsp"],
+      "Live DSP verification needs trapping, incompatible and active-fault candidates");
+    assert.equal(stats.backend, "WebGPU");
+    function readCandidate(directory) {
+      const stem = path.join(directory, "slime_studio_core");
+      return {
+        bytes:fs.readFileSync(stem + ".wasm"),
+        manifest:JSON.parse(fs.readFileSync(stem + ".worklet.manifest.json", "utf8")),
+        wgsl:fs.readFileSync(stem + ".wgsl", "utf8"),
+      };
+    }
+    const good = readCandidate(values["live-dsp"]);
+    const bad = readCandidate(values["reject-dsp"]);
+    const incompatible = readCandidate(values["incompatible-dsp"]);
+    const activeFault = readCandidate(values["active-fault-dsp"]);
+    assert.deepEqual(bad.manifest, good.manifest);
+    assert.equal(incompatible.manifest.state.byte_size, good.manifest.state.byte_size);
+    assert.notDeepEqual(incompatible.manifest.structs.find(layout => layout.name === "Voice"),
+      good.manifest.structs.find(layout => layout.name === "Voice"));
+    const observeBlock = async (expression, paired = false) => {
+      const {result, playback} = await evalJs(`(async () => {
+        const result = await (${expression});
+        return {result, playback:window.slimeStudioDev.dspStats()};
+      })()`);
+      if (!paired) return {...result, playback};
+      const {dsp, ...studio} = result;
+      return {...dsp, studio, playback};
+    };
+    const bytes = build => `Uint8Array.from(atob(${JSON.stringify(build.bytes.toString("base64"))}), c => c.charCodeAt(0))`;
+    const applyDsp = build => observeBlock(`window.slimeStudioDev.applyDsp(${bytes(build)}, ${JSON.stringify(build.manifest)})`);
+    const studioArgument = build => `{wgsl:${JSON.stringify(build.wgsl)}, wasmBytes:${bytes(build)}, manifest:${JSON.stringify(build.manifest)}}`;
+    const apply = build => values.coordinated
+      ? observeBlock(`window.slimeStudioDev.applyStudio(${studioArgument(build)})`, true)
+      : applyDsp(build);
+    const oracleModules = new Map();
+    function direct(bytes, snapshot) {
+      if (!oracleModules.has(bytes)) oracleModules.set(bytes, new WebAssembly.Module(bytes));
+      const proc = new workletMod.SlimeSlimeStudioCoreProcessor({
+        processorOptions:{wasmModule:oracleModules.get(bytes), maxBlockFrames:128, sampleRate:snapshot.sampleRate},
+      });
+      proc._u8.set(snapshot.state, proc._statePtr);
+      proc._u8.set(snapshot.params, proc._paramsPtr);
+      const left = new Float32Array(128), right = new Float32Array(128);
+      const rendered = proc.process([], [[left, right]], {});
+      return {rendered, audioBits:[...new Uint32Array(left.buffer), ...new Uint32Array(right.buffer)]};
+    }
+    if (soakPairs) {
+      await send("Target.setAutoAttach", {
+        autoAttach:true, waitForDebuggerOnStart:false, flatten:true,
+        filter:[{type:"worker"}, {exclude:true}],
+      });
+    }
+    await evalJs("document.getElementById('audioBtn').click()");
+    let before;
+    for (let i = 0; i < 60; i++) {
+      before = await evalJs("window.slimeStudioDev.dspStats()");
+      if (before?.blocks > 0) break;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.ok(before?.blocks > 0, "Expected a running audio worklet");
+    assert.equal(before.generation, 0);
+    assert.equal(await evalJs("document.getElementById('audioLbl').textContent"), "48 kHz · Live DSP");
+    await evalJs(`document.querySelector("[data-note='60']").dispatchEvent(new PointerEvent("pointerdown"))`);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    if (values.coordinated) await editScene();
+    const visuals = values.coordinated ? {before:await snapshot()} : null;
+    const applied = values.coordinated ? await observeBlock(`(async () => {
+      const dev = window.slimeStudioDev;
+      const pair = ${studioArgument(good)};
+      const edit = dev.applyStudio(pair);
+      pair.wasmBytes.fill(0);
+      pair.manifest.abi_version = -1;
+      const overlapping = await Promise.allSettled([
+        dev.applyStudio(pair), dev.applyDsp(pair.wasmBytes, pair.manifest),
+        dev.applyShader(pair.wgsl), dev.restoreStudio(),
+      ]);
+      return {...await edit, overlapping:overlapping.map(result => result.reason?.message ?? result.status)};
+    })()`, true) : await apply(good);
+    assert.equal(applied.accepted, true);
+    assert.equal(applied.generation, 1);
+    assert.deepEqual(applied.audioBits, direct(good.bytes, applied).audioBits);
+    assert.notDeepEqual(applied.audioBits, direct(wasmBytes, applied).audioBits, "Candidate must change audible PCM");
+    if (visuals) {
+      visuals.edited = await snapshot();
+      assert.equal(applied.studio.generation, 1);
+      assert.equal(applied.studio.shader.audioGeneration, applied.generation);
+      assert.equal(visuals.edited.dspGeneration, applied.generation);
+      assert.equal(visuals.edited.shaderGeneration, applied.studio.shader.generation);
+      assert.equal(visuals.edited.studioGeneration, applied.studio.generation);
+      assert.ok(visuals.edited.pixel[0] >= visuals.before.pixel[0] + 25);
+      assert.ok(visuals.before.historyCursor > 0 && visuals.before.historyLen > 0);
+      assert.deepEqual(applied.studio.overlapping, Array(4).fill("A Studio edit is already in progress"));
+      const brokenShader = {...good, wgsl:good.wgsl.replace(/\bstudio_frag\b/g, "retired_frag")};
+      assert.notEqual(brokenShader.wgsl, good.wgsl);
+      const rejectedShader = await evalJs(`window.slimeStudioDev.applyStudio(${studioArgument(brokenShader)})
+        .then(() => null, error => ({name:error.name, reason:error.reason}))`);
+      assert.deepEqual(rejectedShader, {name:"GPUPipelineError", reason:"validation"});
+      visuals.afterShaderError = await snapshot();
+    }
+    await assert.rejects(() => apply(incompatible), /DSP ABI changed/);
+    if (visuals) visuals.afterAbiError = await snapshot();
+    const rejected = await apply(bad);
+    assert.equal(rejected.accepted, false);
+    assert.equal(rejected.generation, 1);
+    assert.ok(rejected.fault > 0);
+    assert.equal(direct(bad.bytes, rejected).rendered, false);
+    assert.deepEqual(rejected.audioBits, direct(good.bytes, rejected).audioBits);
+    if (visuals) {
+      visuals.afterTrap = await snapshot();
+      assert.equal(rejected.studio.shader, null);
+      assert.equal(rejected.studio.generation, 1);
+      for (const retained of [visuals.afterShaderError, visuals.afterAbiError, visuals.afterTrap]) {
+        for (const key of ["pixel", "shaderGeneration", "dspGeneration", "studioGeneration"]) {
+          assert.deepEqual(retained[key], visuals.edited[key], key + " changed on rejected edit");
+        }
+      }
+    }
+    let second, rolledBack, deviceLoss;
+    if (visuals) {
+      second = await apply(activeFault);
+      visuals.second = await snapshot();
+      assert.equal(second.studio.generation, 2);
+      assert.equal(second.generation, 2);
+      assert.equal(second.studio.shader.audioGeneration, second.generation);
+      assert.notDeepEqual(visuals.second.pixel, visuals.edited.pixel);
+      assert.notDeepEqual(visuals.second.pixel, visuals.before.pixel);
+      assert.deepEqual(second.audioBits, direct(activeFault.bytes, second).audioBits);
+      if (values["device-loss"]) {
+        const audioBefore = await evalJs("window.slimeStudioDev.dspStats()");
+        const start = performance.now();
+        const lost = await evalJs("window.__slimeStudio.destroyWebGpuDevice()");
+        assert.deepEqual(lost, {reason:"destroyed", status:"recovering", label:"WebGPU recovering", fits:true},
+          "Expected GPUDevice.destroy() to cause a real loss and show the recovery status");
+        for (let i = 0; i < 90; i++) {
+          visuals.recovered = await snapshot();
+          if (visuals.recovered.gpuFrameEpoch > visuals.second.gpuFrameEpoch) break;
+          await new Promise(resolve => setTimeout(resolve, 25));
+        }
+        const observedMs = performance.now() - start;
+        const recovered = visuals.recovered;
+        assert.equal(recovered.gpuStatus, "ready");
+        assert.equal(recovered.gpuLossReason, "destroyed");
+        assert.equal(recovered.gpuEpoch, visuals.second.gpuEpoch + 1);
+        assert.equal(recovered.gpuFrameEpoch, recovered.gpuEpoch);
+        assert.equal(recovered.backend, "WebGPU");
+        assert.equal(await evalJs("document.getElementById('backendLbl').textContent"), "WebGPU");
+        for (const key of ["pixel", "shaderGeneration", "dspGeneration", "studioGeneration", "audioMode"]) {
+          assert.deepEqual(recovered[key], visuals.second[key], key + " changed on device loss");
+        }
+        const audioAfter = await evalJs("window.slimeStudioDev.dspStats()");
+        assert.ok(audioAfter.blocks > audioBefore.blocks);
+        assert.equal(audioAfter.generation, audioBefore.generation);
+        assert.equal(audioAfter.underruns, audioBefore.underruns);
+        assert.equal(audioAfter.droppedCommands, audioBefore.droppedCommands);
+        assert.equal(audioAfter.fault, 0);
+        const rejectedAfterLoss = await apply(bad);
+        assert.equal(rejectedAfterLoss.accepted, false);
+        assert.equal(rejectedAfterLoss.generation, second.generation);
+        assert.deepEqual(rejectedAfterLoss.audioBits, direct(activeFault.bytes, rejectedAfterLoss).audioBits);
+        visuals.afterRecoveredTrap = await snapshot();
+        assert.deepEqual(visuals.afterRecoveredTrap.pixel, recovered.pixel);
+        deviceLoss = { lost, observedMs, audioBefore, audioAfter, rejectedAfterLoss };
+      }
+      await assert.rejects(() => apply(incompatible), /DSP ABI changed/);
+      rolledBack = await observeBlock("window.slimeStudioDev.rollbackStudio()", true);
+      visuals.rolledBack = await snapshot();
+      assert.equal(rolledBack.studio.generation, 3);
+      assert.equal(rolledBack.generation, 3);
+      assert.equal(rolledBack.studio.shader.audioGeneration, rolledBack.generation);
+      assert.equal(visuals.rolledBack.dspGeneration, rolledBack.generation);
+      assert.equal(visuals.rolledBack.shaderGeneration, rolledBack.studio.shader.generation);
+      assert.deepEqual(visuals.rolledBack.pixel, visuals.edited.pixel);
+      assert.deepEqual(rolledBack.audioBits, direct(good.bytes, rolledBack).audioBits);
+      assert.notDeepEqual(rolledBack.audioBits, direct(wasmBytes, rolledBack).audioBits);
+    }
+    const restored = await observeBlock(values.coordinated
+      ? "window.slimeStudioDev.restoreStudio()" : "window.slimeStudioDev.restoreDsp()", values.coordinated);
+    assert.equal(restored.accepted, true);
+    assert.equal(restored.generation, visuals ? 4 : 2);
+    assert.deepEqual(restored.audioBits, direct(wasmBytes, restored).audioBits);
+    if (visuals) {
+      visuals.restored = await snapshot();
+      assert.equal(restored.studio.generation, 4);
+      assert.equal(restored.studio.shader.audioGeneration, restored.generation);
+      assert.equal(visuals.restored.dspGeneration, restored.generation);
+      assert.equal(visuals.restored.shaderGeneration, restored.studio.shader.generation);
+      assert.equal(visuals.restored.studioGeneration, restored.studio.generation);
+      assert.deepEqual(visuals.restored.pixel, visuals.before.pixel);
+      for (const sample of Object.values(visuals)) {
+        assert.equal(sample.historyLen, visuals.before.historyLen);
+        assert.equal(sample.historyCursor, visuals.before.historyCursor);
+      }
+    }
+    const after = await evalJs("window.slimeStudioDev.dspStats()");
+    assert.equal(after.generation, restored.generation);
+    for (const sample of [before, after]) {
+      assert.equal(sample.fault, 0);
+      assert.equal(sample.underruns, 0);
+      assert.equal(sample.droppedCommands, 0);
+      assert.ok(sample.buffered * 128 <= sample.leadFrames);
+    }
+    const counter = sample => Buffer.from(sample.state).readUInt32LE(548);
+    const voices = sample => Buffer.from(sample.state).readUInt32LE(552);
+    const edits = [applied, rejected];
+    if (visuals) edits.push(second);
+    if (deviceLoss) edits.push(deviceLoss.rejectedAfterLoss);
+    if (visuals) edits.push(rolledBack);
+    edits.push(restored);
+    let block = before.blocks;
+    for (const sample of edits) {
+      assert.equal(counter(sample), (sample.block - 1) * 128, "There must be one DSP render per published block");
+      assert.equal(voices(sample), 1, "Live voice state must survive");
+      assert.equal(sample.playback.generation, sample.generation, "The observed edit must already be published");
+      assert.ok(sample.playback.blocks >= sample.block, "The observed PCM block must already be consumed");
+      assert.ok(sample.block > block, "Each operation must observe a new audio block");
+      block = sample.block;
+    }
+    assert.ok(block <= after.blocks);
+    let soak;
+    if (soakPairs) {
+      assert.equal(workerSessions.size, 1, "Expected exactly one dedicated Studio DSP Worker");
+      soak = await verifyStudioSoak({
+        pairs:soakPairs, outDir, chromePid:chrome.pid, workerSession:[...workerSessions][0],
+        send, evalJs, snapshot, studioArgument, direct,
+        good, alternative:activeFault, bad, goodPixel:visuals.edited.pixel, alternativePixel:visuals.second.pixel,
+      });
+      console.log(`[web] Studio soak PASS (${soak.operations.length} attempts, ${soak.losses.length} device losses, ${soak.end.blocks - soak.start.blocks} audio blocks)`);
+    }
+    assert.equal((await applyDsp(activeFault)).accepted, true, "The later-faulting candidate should be compatible");
+    await evalJs(`document.querySelector("[data-note='61']").dispatchEvent(new PointerEvent("pointerdown"))`);
+    let terminalFault;
+    for (let i = 0; i < 40; i++) {
+      terminalFault = await evalJs("window.slimeStudioDev.dspStats()");
+      if (terminalFault.fault) break;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.equal(terminalFault.fault, 2, "Expected the active DSP fault");
+    const refused = await evalJs(`Promise.race([
+      window.slimeStudioDev.restoreDsp().then(() => null, error => error.message),
+      new Promise(resolve => setTimeout(() => resolve("timed out"), 1000)),
+    ])`);
+    assert.match(refused, /slime trap|Restart the session/);
+    await evalJs(`document.querySelector("[data-note='60']").dispatchEvent(new PointerEvent("pointerup"))`);
+    await evalJs("document.getElementById('audioBtn').click()");
+    fs.writeFileSync(path.join(outDir, "live-dsp.json"), JSON.stringify({
+      browser:(await send("Browser.getVersion")).product,
+      before, applied, rejected, restored, after, incompatibleLayoutRejected:true, terminalFault,
+      ...(visuals && {visuals, second, rolledBack}),
+      ...(deviceLoss && {deviceLoss}),
+      ...(soak && {soak:{pairs:soak.pairs, losses:soak.losses.length, pcmSHA256:soak.pcmSHA256}}),
+    }, null, 2) + "\n");
+    console.log(`[web] Live DSP edit, trap recovery and revert PASS (blocks ${before.blocks} -> ${after.blocks}, no underruns)`);
   }
 
   // Wait a couple frames after undo/preset round-trip, capture desktop screenshot & check non-blank pixel entropy.

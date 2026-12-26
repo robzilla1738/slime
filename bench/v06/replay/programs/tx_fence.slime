@@ -1,0 +1,12 @@
+// A renewal may replace the quota only while its observed revision is current.
+@copy
+struct Snapshot { revision: u32, quota: u32 }
+
+pub fn tx_fence(interleaved: bool, requested: u32) -> u32 {
+    let read = Snapshot { revision: 8u32, quota: 90u32 }
+    let active = if interleaved {
+        Snapshot { revision: read.revision + 1u32, quota: read.quota - 15u32 }
+    } else { read }
+    assert active.revision == read.revision
+    requested
+}

@@ -1,0 +1,101 @@
+{
+  "node": "v26.15.1",
+  "baseline": {
+    "sha256": "fc816f858274f34ae31920bcc89b6e9c66a067c0b621f952fa2b8d14d6cce653",
+    "compilerBytes": 25795776,
+    "assets": {
+      "wasm": {
+        "sha256": "8030e195292313d2b3e261643c4b8771da2a8ebdf53fc46ef4bf8640afd21784",
+        "raw": 464,
+        "gzip": 325,
+        "brotli": 289
+      },
+      "wgsl": {
+        "sha256": "2e49498f158a064cb1c349de34f403321f714fe68ab4bdab85edfa139223a18b",
+        "raw": 583,
+        "gzip": 295,
+        "brotli": 243
+      },
+      "compute.mjs": {
+        "sha256": "25c1d380f84c87d81c7a7ee995832fe8f2a1f94841beac3f566b97c5df118581",
+        "raw": 15552,
+        "gzip": 4866,
+        "brotli": 4264
+      }
+    },
+    "totals": {
+      "raw": 16599,
+      "gzip": 5486,
+      "brotli": 4796
+    },
+    "orbit": {
+      "page": {
+        "sha256": "2a4962dd3e796b91b5bae8fe052d5d44dcf5a37d0eb85c3548fa4799a87e610c",
+        "raw": 36498,
+        "gzip": 12456,
+        "brotli": 10892
+      },
+      "wasm": {
+        "sha256": "bae4564ba363f54cc1bab1692b5fca284d0199e52cd724df4d49c722d70211a7",
+        "raw": 479,
+        "gzip": 356,
+        "brotli": 329
+      },
+      "wgsl": {
+        "sha256": "c80240f3e6805b93b1285abae0048f11a850830112b02996114dad539850a837",
+        "raw": 1631,
+        "gzip": 609,
+        "brotli": 561
+      }
+    }
+  },
+  "candidate": {
+    "sha256": "2992f643ea893191580f2534b1a1d906f3112d1ad61c8626fa178f7fc7272a68",
+    "compilerBytes": 25906128,
+    "assets": {
+      "wasm": {
+        "sha256": "8030e195292313d2b3e261643c4b8771da2a8ebdf53fc46ef4bf8640afd21784",
+        "raw": 464,
+        "gzip": 325,
+        "brotli": 289
+      },
+      "wgsl": {
+        "sha256": "2a121adb341f7247fbf05cf1456f4cb94f769dc43d7c254e2f9555bfe19771ce",
+        "raw": 1378,
+        "gzip": 584,
+        "brotli": 528
+      },
+      "compute.mjs": {
+        "sha256": "fdf2c73d7dcfc217d1845351c3eaaa1fa171b5b5490f908b5359bfe8bf674d33",
+        "raw": 8589,
+        "gzip": 3783,
+        "brotli": 3423
+      }
+    },
+    "totals": {
+      "raw": 10431,
+      "gzip": 4692,
+      "brotli": 4240
+    },
+    "orbit": {
+      "page": {
+        "sha256": "00a7564ed161bc0eb33f42e083ee75707baaa867f86e1d1b20956f84eae37b11",
+        "raw": 29535,
+        "gzip": 11583,
+        "brotli": 10288
+      },
+      "wasm": {
+        "sha256": "bae4564ba363f54cc1bab1692b5fca284d0199e52cd724df4d49c722d70211a7",
+        "raw": 479,
+        "gzip": 356,
+        "brotli": 329
+      },
+      "wgsl": {
+        "sha256": "c80240f3e6805b93b1285abae0048f11a850830112b02996114dad539850a837",
+        "raw": 1631,
+        "gzip": 609,
+        "brotli": 561
+      }
+    }
+  }
+}

@@ -24,6 +24,9 @@ pub struct LspServer {
     // Cached URI -> (FileId, canonical workspace path) avoiding `fs::canonicalize`
     // syscalls on every keystroke, hover, definition, and diagnostic notification.
     uri_cache: std::cell::RefCell<BTreeMap<String, CachedUriEntry>>,
+    // Opt-in for a single-buffer client without filesystem notifications.
+    single_buffer: bool,
+    buffer: slime_pkg::BufferSession,
     initialized: bool,
     shutdown_requested: bool,
 }
@@ -42,6 +45,8 @@ impl LspServer {
             open_versions: BTreeMap::new(),
             line_indexes: std::cell::RefCell::new(BTreeMap::new()),
             uri_cache: std::cell::RefCell::new(BTreeMap::new()),
+            single_buffer: false,
+            buffer: slime_pkg::BufferSession::default(),
             initialized: false,
             shutdown_requested: false,
         }
@@ -119,7 +124,11 @@ impl LspServer {
             "initialize" => {
                 self.initialized = true;
                 if let Some(root_path) = extract_workspace_root(params) {
-                    if root_path.join("slime.toml").is_file() {
+                    if params.and_then(|p| p.get("initializationOptions"))
+                        .and_then(|o| o.get("slimeSingleBuffer")) == Some(&JsonValue::Bool(true))
+                    {
+                        self.single_buffer = true;
+                    } else if root_path.join("slime.toml").is_file() {
                         let _ = self.db.load_workspace(&root_path, TargetKind::Native);
                         self.uri_cache.borrow_mut().clear();
                     }
@@ -229,7 +238,7 @@ impl LspServer {
                         // didSave has no version. A delayed save must never overwrite
                         // a newer unsaved buffer supplied through didChange.
                         if !self.open_versions.contains_key(uri) {
-                            return (self.apply_text_update(uri, text.to_owned()), false);
+                            return (self.apply_text_update(uri, text.to_owned(), None), false);
                         }
                     }
                     return (vec![self.publish_diagnostics_for_uri(uri)], false);
@@ -252,6 +261,13 @@ impl LspServer {
                     Err(e)=>vec![rpc_error(rid,-32602,&e)],
                 }).unwrap_or_default();
                 (out,false)
+            }
+            "slime/checkBuffer" if self.single_buffer => {
+                let out = id.map(|rid| match self.check_buffer(params) {
+                    Ok(result) => vec![rpc_ok(rid, result)],
+                    Err(message) => vec![rpc_error(rid, -32602, message)],
+                }).unwrap_or_default();
+                (out, false)
             }
             "slime/stats" => {
                 let (updates, hits, checks) = self.db.stats();
@@ -352,10 +368,17 @@ impl LspServer {
         }
     }
 
-    fn apply_text_update(&mut self, uri: &str, text: String) -> Vec<JsonValue> {
+    fn apply_text_update(&mut self, uri: &str, text: String, index: Option<SourceFile>) -> Vec<JsonValue> {
+        let update_index = |indexes: &mut BTreeMap<FileId, SourceFile>, fid| {
+            if let Some(file) = index.filter(|file| file.id() == fid) {
+                indexes.insert(fid, file);
+            } else {
+                indexes.remove(&fid);
+            }
+        };
         if let Some(path) = self.workspace_path_for_uri(uri) {
             let rep = self.db.update_overlay(&path, text);
-            self.line_indexes.borrow_mut().remove(&rep.file);
+            update_index(self.line_indexes.get_mut(), rep.file);
             let mut out = vec![self.publish_diagnostics_for_uri(uri)];
             for dep_name in &rep.invalidated_dependents {
                 if let Some(dep_uri) = self.uri_for_package(dep_name) {
@@ -364,8 +387,13 @@ impl LspServer {
             }
             return out;
         }
-        let rep = self.db.set_file(uri, text);
-        self.line_indexes.borrow_mut().remove(&rep.file);
+        // Secondary modules and standalone buffers may live under a package
+        // even when the workspace only indexes its entry point.
+        let edition = file_uri_to_path(uri)
+            .and_then(|path| slime_pkg::Manifest::source_edition(&path).ok())
+            .unwrap_or_default();
+        let rep = self.db.set_file_with_edition(uri, text, TargetKind::Native, edition);
+        update_index(self.line_indexes.get_mut(), rep.file);
         vec![self.publish_diagnostics_for_uri(uri)]
     }
 
@@ -408,7 +436,7 @@ impl LspServer {
             return Vec::new();
         }
         self.open_versions.insert(uri.to_owned(), version);
-        self.apply_text_update(uri, text.to_owned())
+        self.apply_text_update(uri, text.to_owned(), None)
     }
 
     fn on_did_change(&mut self, params: Option<&JsonValue>) -> Vec<JsonValue> {
@@ -432,49 +460,45 @@ impl LspServer {
             return Vec::new();
         };
 
-        // Changes are sequential within a notification. Commit text and version
-        // together only after every range resolves against the staged buffer.
-        // Avoid cloning the previous buffer when the first change replaces all text.
-        let mut text = if changes.first().is_some_and(|c| c.get("range").is_none()) {
-            String::new()
-        } else {
-            self.file_id_for_uri(uri)
-                .and_then(|fid| self.db.source(fid))
-                .unwrap_or_default()
-                .to_owned()
-        };
-        let cached_fid = self.file_id_for_uri(uri);
-        for (idx, change) in changes.iter().enumerate() {
-            let Some(new_part) = change.get("text").and_then(JsonValue::as_str) else {
+        // Stage range edits on the cached index. If a later range fails, the
+        // database and version remain unchanged and the old index is rebuilt lazily.
+        let fid = self.file_id_for_uri(uri).unwrap_or(FileId::DUMMY);
+        let mut staged = None;
+        let mut replacement = None;
+        for change in changes {
+            let Some(part) = change.get("text").and_then(JsonValue::as_str) else {
                 return Vec::new();
             };
-            if let Some(range) = change.get("range") {
-                // Use cached O(log L) line table for the first incremental edit
-                // instead of scanning the entire 100k-line buffer from byte 0.
-                let offset = |key| {
-                    let (line, col) = extract_pos(range.get(key))?;
-                    if idx == 0 {
-                        if let Some(fid) = cached_fid {
-                            return self.lsp_offset(fid, &text, line, col);
-                        }
-                    }
-                    lsp_pos_to_offset(&text, line, col)
-                };
-                let (Some(start), Some(end)) = (offset("start"), offset("end")) else {
-                    return Vec::new();
-                };
-                if end < start {
-                    return Vec::new();
+            let Some(range) = change.get("range") else {
+                staged = None;
+                replacement = Some(part);
+                continue;
+            };
+            let file = staged.get_or_insert_with(|| {
+                if let Some(full) = replacement.take() {
+                    return SourceFile::new(fid, "", full);
                 }
-                text.replace_range(start..end, new_part);
-            } else {
-                text = new_part.to_owned();
+                self.line_indexes.get_mut().remove(&fid).unwrap_or_else(|| {
+                    SourceFile::new(fid, "", self.db.source(fid).unwrap_or_default())
+                })
+            });
+            let offset = |key| {
+                let (line, col) = extract_pos(range.get(key))?;
+                source_lsp_pos_to_offset(file, line, col)
+            };
+            let (Some(start), Some(end)) = (offset("start"), offset("end")) else {
+                return Vec::new();
+            };
+            if file.replace_range(start..end, part).is_none() {
+                return Vec::new();
             }
         }
+        let text = replacement.or_else(|| staged.as_ref().map(SourceFile::source))
+            .expect("nonempty document changes").to_owned();
         if let Some(current) = self.open_versions.get_mut(uri) {
             *current = version;
         }
-        self.apply_text_update(uri, text)
+        self.apply_text_update(uri, text, staged)
     }
 
     fn on_hover(&self, params: &JsonValue) -> Result<JsonValue, &'static str> {
@@ -558,6 +582,43 @@ impl LspServer {
             })
             .collect();
         Ok(JsonValue::Array(items))
+    }
+
+    // Each request is an independent snapshot. It must never change the
+    // source or version of an open, incrementally synchronized LSP document.
+    fn check_buffer(&mut self, params: Option<&JsonValue>) -> Result<JsonValue, &'static str> {
+        let td = params.and_then(|p| p.get("textDocument")).ok_or("missing textDocument")?;
+        let uri = td.get("uri").and_then(JsonValue::as_str).ok_or("missing uri")?;
+        let path = file_uri_to_path(uri).ok_or("expected a file URI")?;
+        let text = td.get("text").and_then(JsonValue::as_str).ok_or("missing text")?;
+        let version = document_version(td).ok().flatten().ok_or("invalid version")?;
+        let render = match params.and_then(|p| p.get("symbolFormat")) {
+            None => sym_to_json,
+            Some(JsonValue::String(format)) if format == "lines" => symbol_line,
+            Some(_) => return Err("invalid symbolFormat"),
+        };
+        let report = self.buffer.check(&path, text, TargetKind::Native);
+        let outline = report.as_ref().and_then(|r| r.outline.as_ref());
+        let reused = outline.is_some_and(|o| o.reused);
+        let (diagnostics, symbols) = if let Some(outline) = outline {
+            let symbols = slime_db::FileIndex::buffer_symbols(outline);
+            (report.expect("package outline").diagnostics, symbols)
+        } else {
+            // Loose files and recovered syntax still need a local outline.
+            let mut db = SlimeDb::new();
+            let edition = slime_pkg::Manifest::source_edition(&path).unwrap_or_default();
+            let file = db.set_file_with_edition(uri, text, TargetKind::Native, edition).file;
+            let diagnostics = report.map_or_else(|| db.diagnostics(file), |r| r.diagnostics);
+            (diagnostics, db.document_symbols(file))
+        };
+        let source = SourceFile::new(FileId(0), uri, text);
+        Ok(obj([
+            ("uri", JsonValue::String(uri.to_owned())),
+            ("version", JsonValue::Number(f64::from(version))),
+            ("reused", JsonValue::Bool(reused)),
+            ("diagnostics", JsonValue::Array(diagnostics.iter().map(|d| diag_to_lsp(&source, d)).collect())),
+            ("symbols", JsonValue::Array(symbols.iter().map(|s| render(&source, s)).collect())),
+        ]))
     }
 
     fn on_doc_symbols(&self, params: &JsonValue) -> Result<JsonValue, &'static str> {
@@ -785,8 +846,14 @@ impl LspServer {
     fn publish_diagnostics_for_uri(&self, uri: &str) -> JsonValue {
         let diags = if let Some(fid) = self.file_id_for_uri(uri) {
             let src = self.db.source(fid).unwrap_or("");
-            let mut all = self.db.diagnostics(fid);
-            all.extend(self.db.cross_pkg_diagnostics_for_file(fid));
+            let package = file_uri_to_path(uri)
+                .filter(|_| self.single_buffer)
+                .and_then(|path| slime_pkg::check_buffer(&path, src, TargetKind::Native));
+            let all = package.unwrap_or_else(|| {
+                let mut local = self.db.diagnostics(fid);
+                local.extend(self.db.cross_pkg_diagnostics_for_file(fid));
+                local
+            });
             if all.is_empty() {
                 Vec::new()
             } else {
@@ -872,8 +939,8 @@ fn span_to_lsp_range(file: &SourceFile, span: Span) -> JsonValue {
     obj([("start", pos_json(sl, sc)), ("end", pos_json(el, ec))])
 }
 
-fn sym_to_json(file: &SourceFile, s: &DocumentSymbol) -> JsonValue {
-    let kind = match s.kind {
+fn symbol_kind(kind: SymbolKind) -> JsonValue {
+    let id = match kind {
         SymbolKind::Module => 2,
         SymbolKind::Method => 6,
         SymbolKind::Field => 8,
@@ -885,12 +952,27 @@ fn sym_to_json(file: &SourceFile, s: &DocumentSymbol) -> JsonValue {
         SymbolKind::Variant => 22,
         SymbolKind::Struct | SymbolKind::TypeAlias | SymbolKind::Capability => 23,
     };
+    JsonValue::Number(f64::from(id))
+}
+
+// The editor shows only top-level declarations. Compute the same zero-based
+// selection line without building a recursive tree of UTF-16 ranges.
+fn symbol_line(file: &SourceFile, s: &DocumentSymbol) -> JsonValue {
+    let line = file.line_col(s.selection_span.start).line.saturating_sub(1);
+    JsonValue::Array(vec![
+        JsonValue::String(s.name.clone()),
+        symbol_kind(s.kind),
+        JsonValue::Number(line as f64),
+    ])
+}
+
+fn sym_to_json(file: &SourceFile, s: &DocumentSymbol) -> JsonValue {
     let children: Vec<JsonValue> = s.children.iter().map(|c| sym_to_json(file, c)).collect();
     let range = span_to_lsp_range(file, s.span);
     let sel_range = span_to_lsp_range(file, s.selection_span);
     obj([
         ("name", JsonValue::String(s.name.clone())),
-        ("kind", JsonValue::Number(kind as f64)),
+        ("kind", symbol_kind(s.kind)),
         ("range", range),
         ("selectionRange", sel_range),
         ("children", JsonValue::Array(children)),

@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #ifdef __cplusplus
+#include <atomic>
 extern "C" {
 #endif
 
@@ -64,7 +65,12 @@ typedef struct slime_cancel_entry_t {
 struct slime_task_frame_t {
     slime_task_id_t id;
     uint32_t state_tag;
-    uint8_t cancelled;
+    /* A sibling may request cancellation while this step is polling. */
+#ifdef __cplusplus
+    std::atomic<uint8_t> cancelled;
+#else
+    _Atomic uint8_t cancelled;
+#endif
     uint8_t _pad[3];
     uint8_t *bytes;
     uint32_t byte_len;

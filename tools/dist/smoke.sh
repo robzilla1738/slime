@@ -67,6 +67,13 @@ fi
 grep -F 'broken.slime:1:' diagnostic.log
 # A read-only installation must never receive test outputs or lockfile edits.
 mkdir target
+cp -R "$prefix/share/slime/examples/dsp_cartridge" .
+"$slime" test dsp_cartridge --offline
+"$slime" build dsp_cartridge --offline --lib --target web-worklet --release --out worklet
+"$slime" build dsp_cartridge --offline --lib --target clap --release --out clap
+test -s worklet/dsp_cartridge.wasm
+test -e clap/dsp_cartridge.clap
+test -s clap/dsp_cartridge.clap.manifest.json
 cp -R "$prefix/share/slime"/{packages,std,bench} .
 SLIME_BIN="$slime" node packages/priority_queue/tests/graphs.mjs
 SLIME="$slime" node packages/owned_index/check.mjs

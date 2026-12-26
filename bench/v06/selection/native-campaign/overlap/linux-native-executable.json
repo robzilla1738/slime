@@ -1,0 +1,22 @@
+{
+  "compiler": "b5b23f56cdcf927a80f834c781b094bb6e87cb687d994cd045444cae627b38b6",
+  "harness": "445cad69e7db6c0f43886e6a6f59f7351177b983ccd1ac9cb7dacd2aa6180141",
+  "results": [
+    {
+      "debug": false,
+      "failed_link_preserved": true,
+      "interrupted_link_preserved": true,
+      "late_writer_isolated": true,
+      "final_value": 41,
+      "files": 2
+    },
+    {
+      "debug": true,
+      "failed_link_preserved": true,
+      "interrupted_link_preserved": true,
+      "late_writer_isolated": true,
+      "final_value": 41,
+      "files": 4
+    }
+  ]
+}

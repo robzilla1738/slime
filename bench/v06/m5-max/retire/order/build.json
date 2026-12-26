@@ -1,0 +1,77 @@
+{
+  "host": "Apple M5 Max",
+  "platform": "macOS 27.2.1",
+  "target": "apple-m1",
+  "node": "26.15.1",
+  "clang": "Homebrew clang 23.1.8",
+  "source": "d1f489878db1a56720cc8975150aaea31f05f31869d97dc80b287e21248b990b",
+  "header": "04f3a4ad9c6c7c72e0dbb6342002fb0f7c062a1cdbe9558172d5c35b6bbeb88d",
+  "driver": "b23a16c44a5977919fe3eccc7e9becfb1c563af22809dc96383eda13a540c5d0",
+  "driver_source": "e7f7899d949c839a73bbb34cda43bb56648cae723025f333774f272c16191f5d",
+  "schedule": "692ab2d12466f97cdcaea75217501a548a1af9cf0d3a0fcf6f8fab48539a8272",
+  "builds": {
+    "split": {
+      "compiler": "ec53469598b85469b0d31a94ea037c0773fc8a0c480073f95b6173b374b5260a",
+      "object": "a7cdbc4c3daceac08f420a77bdff0121750284ff325f8372027d02189ee6d56d",
+      "object_bytes": 4328,
+      "text_bytes": 3168,
+      "dylib": "ea81e8c9d8b6477e20bba56348f212b406c55e2036241b04047c381df987572d"
+    },
+    "reuse": {
+      "compiler": "8f72f5309d90660a0cd4538ad417b8fcadd60a5e5928200a99cf980d976cbceb",
+      "object": "a92149dbef9a6625d0d4180c182107e89afadac97248180cc1bdbf2b3f42466b",
+      "object_bytes": 3928,
+      "text_bytes": 2748,
+      "dylib": "b5c2b6c6db56fda2075479fd25524544c9519989f58cba51c3297c09706b2270"
+    },
+    "order": {
+      "compiler": "a5a36b4630541a1670964eb5fab2bd217f745feb542cca62baa04761ded5c373",
+      "object": "47914610792d80bc6617bfc63c4cd2ccc891b1d9069e57f2321f690f17eae32d",
+      "object_bytes": 3864,
+      "text_bytes": 2684,
+      "dylib": "a81e39f913ed8ec432527c00fb53c5b84d6321c3e461151f6920ec33d5d4e221"
+    }
+  },
+  "checks": {
+    "projected": {
+      "compiler": "a5a36b4630541a1670964eb5fab2bd217f745feb542cca62baa04761ded5c373",
+      "driver": "379fd6ecafeb0fa746c71eaa4c1887b1373d1f8010e6e823a0637b46e573b827",
+      "cpu": "apple-m1",
+      "baseline": false,
+      "archive": "0ca9c2659b461cd0e200881a097cf20b65e85e60a919faa019842c1242aedb43",
+      "cases": 3924,
+      "passes": 11772,
+      "survivors": 5179439,
+      "negativeZero": 9131,
+      "positiveZero": 1348462,
+      "nan": 44700,
+      "infinite": 36486
+    },
+    "irregular": {
+      "compiler": "a5a36b4630541a1670964eb5fab2bd217f745feb542cca62baa04761ded5c373",
+      "driver": "c2620bc5e664a647c143ba7ee0e9ff49a38d3b5528f7a081cd7f2921ac545141",
+      "cpu": "apple-m1",
+      "archive": "6113bbbd060585a952684b326201eead9372edba13d40af10cdbc6f6006335dc",
+      "inputs": "2a88fe2ee56688839eb278d45f039c669dc710bb5f84b1c91a3fa457e79d7d63",
+      "irregular": 4160,
+      "cases": 7201,
+      "passes": 21603,
+      "rows": 1388364
+    },
+    "mixed": {
+      "compiler": "a5a36b4630541a1670964eb5fab2bd217f745feb542cca62baa04761ded5c373",
+      "driver": "5b3b3b994187d74ad8c4c6d79b22d64000ceacec72cbc30b0cea9df9a22f7f3b",
+      "source": "45d3029aa3e6636c2ca078ee6e88b434cf11b8f42059f8a19a176074f35ffb85",
+      "oracle": "f899e5e12a41fd0f4be73a2c434389dd155ae721594f08d8233ced7010e116ad",
+      "cpu": "apple-m1",
+      "archive": "84453cb9a23c9795abe33e1a96a96beae720fca71c2322307f815773219fc931",
+      "cases": 11388,
+      "passes": 34164,
+      "handleChecks": 36468956,
+      "densePairs": 18702463,
+      "evenChunks": 3439,
+      "oddChunks": 3561,
+      "shortEven": 34
+    }
+  }
+}

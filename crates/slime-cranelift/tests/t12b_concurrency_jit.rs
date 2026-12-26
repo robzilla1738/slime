@@ -26,6 +26,15 @@ fn add_intr(m: &mut Module, name: &str, params: Vec<(&str, Type)>, ret: Type, in
 
 #[test]
 fn t12b_jit_verify_concurrency_and_bit_exact_par_for_reduce() {
+    verify_scope(false);
+}
+
+#[test]
+fn trapped_child_unwinds_before_lifo_cancellation_and_parent_resume() {
+    verify_scope(true);
+}
+
+fn verify_scope(trap_child: bool) {
     let mut m = Module::new("t12b_jit");
 
     let au_new = add_intr(&mut m, "au_new", vec![("init", Type::U64)], Type::U64, MirIntrinsic::AtomicU64New);
@@ -96,7 +105,12 @@ fn t12b_jit_verify_concurrency_and_bit_exact_par_for_reduce() {
         let mut f = Function::new("t_fail", Type::I32, sp());
         f.add_param("c", Type::U64, false, sp());
         let bb = f.add_block();
-        f.block_mut(bb).set_term(Terminator::Return { value: Operand::Const(ConstValue::I32(6)), span: sp() });
+        let failure = if trap_child {
+            Terminator::Trap { code: TrapCode::DivideByZero, span: sp() }
+        } else {
+            Terminator::Return { value: Operand::Const(ConstValue::I32(6)), span: sp() }
+        };
+        f.block_mut(bb).set_term(failure);
         m.add_function(f)
     };
     let mk_cancel = |m: &mut Module, name: &str, d: u64| {
@@ -242,6 +256,23 @@ fn t12b_jit_verify_concurrency_and_bit_exact_par_for_reduce() {
         next(&mut f, &mut bi, lk_drop, vec![Operand::copy_local(lk)], None);
         next(&mut f, &mut bi, au_new, vec![Operand::Const(ConstValue::U64(0))], Some(Place::local(cu)));
         next(&mut f, &mut bi, scope_cancel, vec![Operand::copy_local(cu)], Some(Place::local(rc)));
+        // The raw scope intrinsic returns the child status before the
+        // parent checks cleanup and consumes its own live atomic handle.
+        let status = if trap_child { TrapCode::DivideByZero as i32 } else { 6 };
+        f.block_mut(blks[bi]).push(Statement::Assign {
+            place: Place::local(chk),
+            rvalue: Rvalue::BinaryOp {
+                op: BinOp::Eq,
+                lhs: Operand::copy_local(rc),
+                rhs: Operand::Const(ConstValue::I32(status)),
+            },
+            span: sp(),
+        });
+        f.block_mut(blks[bi]).push(Statement::Assert {
+            cond: Operand::copy_local(chk),
+            code: TrapCode::AssertFailed,
+            span: sp(),
+        });
         next(&mut f, &mut bi, au_load, vec![Operand::copy_local(cu)], Some(Place::local(cv)));
         next(&mut f, &mut bi, au_drop, vec![Operand::copy_local(cu)], None);
         let end = f.block_mut(blks[bi]);

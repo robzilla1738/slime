@@ -1,0 +1,9 @@
+// A disputed refund must fit in full within the unrefunded principal.
+// Return the new cumulative amount, leaving earlier refunds intact on rejection.
+pub fn tx_chargeback(cents: u32) -> u32 {
+    let paid = 940u32
+    let prior = 360u32
+    let remaining = paid - prior
+    let unused = remaining - cents
+    paid - unused
+}

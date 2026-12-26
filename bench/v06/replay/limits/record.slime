@@ -1,0 +1,6 @@
+@copy
+struct Count { value: u32 }
+
+pub fn rate(divisor: u32) -> Count {
+    Count { value: 10u32 / divisor }
+}

@@ -1,0 +1,9 @@
+@cpu_gpu
+fn cap(v: vec4u, @uniform ceiling: u32) -> vec4u {
+    min(~v, vec4u(ceiling))
+}
+
+@cpu_gpu
+fn signed(v: vec4i, @uniform limit: i32) -> vec4i {
+    clamp(-v, vec4i(-limit), vec4i(limit))
+}

@@ -1,0 +1,454 @@
+{
+  "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+  "compilers": [
+    "e501622300846a766e08b42ffbfaff5493052433acee221ee0156e97a7ec4cc4",
+    "3610aee8a8927c617cc68239ec69d3fae3264feeecad433370b86aa75dc20c58",
+    "99c1170434dd5abbb114c289f3479cadb67d9d3cf32d80d496da7349767f4005"
+  ],
+  "groups": [
+    {
+      "slots": 200,
+      "reassign": false,
+      "source": "fa72dc58c055aae7f28c106cf502a824ae5f4274ecba366bb59d3067985f3e0c",
+      "samples": [
+        {
+          "compiler": 0,
+          "ns": 15631166,
+          "rss_bytes": 31113216
+        },
+        {
+          "compiler": 1,
+          "ns": 19000667,
+          "rss_bytes": 33538048
+        },
+        {
+          "compiler": 2,
+          "ns": 14469625,
+          "rss_bytes": 31244288
+        },
+        {
+          "compiler": 0,
+          "ns": 14746583,
+          "rss_bytes": 30916608
+        },
+        {
+          "compiler": 2,
+          "ns": 14974334,
+          "rss_bytes": 31113216
+        },
+        {
+          "compiler": 1,
+          "ns": 18700667,
+          "rss_bytes": 33587200
+        },
+        {
+          "compiler": 1,
+          "ns": 17387584,
+          "rss_bytes": 33570816
+        },
+        {
+          "compiler": 0,
+          "ns": 14202291,
+          "rss_bytes": 30965760
+        },
+        {
+          "compiler": 2,
+          "ns": 14157792,
+          "rss_bytes": 30982144
+        },
+        {
+          "compiler": 1,
+          "ns": 18059750,
+          "rss_bytes": 33538048
+        },
+        {
+          "compiler": 2,
+          "ns": 13887000,
+          "rss_bytes": 31129600
+        },
+        {
+          "compiler": 0,
+          "ns": 15379625,
+          "rss_bytes": 30949376
+        },
+        {
+          "compiler": 2,
+          "ns": 14912625,
+          "rss_bytes": 31064064
+        },
+        {
+          "compiler": 0,
+          "ns": 15987750,
+          "rss_bytes": 30900224
+        },
+        {
+          "compiler": 1,
+          "ns": 18444833,
+          "rss_bytes": 33603584
+        },
+        {
+          "compiler": 2,
+          "ns": 14335292,
+          "rss_bytes": 30982144
+        },
+        {
+          "compiler": 1,
+          "ns": 17828250,
+          "rss_bytes": 33538048
+        },
+        {
+          "compiler": 0,
+          "ns": 14339083,
+          "rss_bytes": 30932992
+        }
+      ],
+      "medians": [
+        {
+          "ns": 15063104.0,
+          "rss_bytes": 30941184.0
+        },
+        {
+          "ns": 18252291.5,
+          "rss_bytes": 33554432.0
+        },
+        {
+          "ns": 14402458.5,
+          "rss_bytes": 31088640.0
+        }
+      ]
+    },
+    {
+      "slots": 200,
+      "reassign": true,
+      "source": "bbc2994be67463c6cdc53e3bc4842fffcd228b7f77c2a102442c3441e043bac4",
+      "samples": [
+        {
+          "compiler": 0,
+          "ns": 16597500,
+          "rss_bytes": 34635776
+        },
+        {
+          "compiler": 1,
+          "ns": 20361000,
+          "rss_bytes": 38240256
+        },
+        {
+          "compiler": 2,
+          "ns": 16110500,
+          "rss_bytes": 34865152
+        },
+        {
+          "compiler": 0,
+          "ns": 17647417,
+          "rss_bytes": 34570240
+        },
+        {
+          "compiler": 2,
+          "ns": 16518666,
+          "rss_bytes": 34914304
+        },
+        {
+          "compiler": 1,
+          "ns": 20590875,
+          "rss_bytes": 38223872
+        },
+        {
+          "compiler": 1,
+          "ns": 20887125,
+          "rss_bytes": 38174720
+        },
+        {
+          "compiler": 0,
+          "ns": 17127500,
+          "rss_bytes": 34553856
+        },
+        {
+          "compiler": 2,
+          "ns": 16217250,
+          "rss_bytes": 34832384
+        },
+        {
+          "compiler": 1,
+          "ns": 20357500,
+          "rss_bytes": 38158336
+        },
+        {
+          "compiler": 2,
+          "ns": 16442375,
+          "rss_bytes": 34979840
+        },
+        {
+          "compiler": 0,
+          "ns": 16294875,
+          "rss_bytes": 34471936
+        },
+        {
+          "compiler": 2,
+          "ns": 16561209,
+          "rss_bytes": 34848768
+        },
+        {
+          "compiler": 0,
+          "ns": 16918417,
+          "rss_bytes": 34488320
+        },
+        {
+          "compiler": 1,
+          "ns": 20968792,
+          "rss_bytes": 38191104
+        },
+        {
+          "compiler": 2,
+          "ns": 16492792,
+          "rss_bytes": 34914304
+        },
+        {
+          "compiler": 1,
+          "ns": 21412042,
+          "rss_bytes": 38207488
+        },
+        {
+          "compiler": 0,
+          "ns": 16110417,
+          "rss_bytes": 34603008
+        }
+      ],
+      "medians": [
+        {
+          "ns": 16757958.5,
+          "rss_bytes": 34562048.0
+        },
+        {
+          "ns": 20739000.0,
+          "rss_bytes": 38199296.0
+        },
+        {
+          "ns": 16467583.5,
+          "rss_bytes": 34889728.0
+        }
+      ]
+    },
+    {
+      "slots": 1200,
+      "reassign": false,
+      "source": "85b60333f4aecac1acfb8930f39a50a4e14faf5fa2528e5e8b7a78b11c7c63a1",
+      "samples": [
+        {
+          "compiler": 0,
+          "ns": 319536000,
+          "rss_bytes": 658997248
+        },
+        {
+          "compiler": 1,
+          "ns": 448434209,
+          "rss_bytes": 715423744
+        },
+        {
+          "compiler": 2,
+          "ns": 318770917,
+          "rss_bytes": 659718144
+        },
+        {
+          "compiler": 0,
+          "ns": 326042583,
+          "rss_bytes": 658898944
+        },
+        {
+          "compiler": 2,
+          "ns": 315188875,
+          "rss_bytes": 659685376
+        },
+        {
+          "compiler": 1,
+          "ns": 447757583,
+          "rss_bytes": 715472896
+        },
+        {
+          "compiler": 1,
+          "ns": 444993208,
+          "rss_bytes": 715292672
+        },
+        {
+          "compiler": 0,
+          "ns": 320659583,
+          "rss_bytes": 659472384
+        },
+        {
+          "compiler": 2,
+          "ns": 317616333,
+          "rss_bytes": 659587072
+        },
+        {
+          "compiler": 1,
+          "ns": 453618083,
+          "rss_bytes": 715390976
+        },
+        {
+          "compiler": 2,
+          "ns": 320369375,
+          "rss_bytes": 659603456
+        },
+        {
+          "compiler": 0,
+          "ns": 316602750,
+          "rss_bytes": 659062784
+        },
+        {
+          "compiler": 2,
+          "ns": 313903292,
+          "rss_bytes": 659668992
+        },
+        {
+          "compiler": 0,
+          "ns": 323166959,
+          "rss_bytes": 659357696
+        },
+        {
+          "compiler": 1,
+          "ns": 447488083,
+          "rss_bytes": 715407360
+        },
+        {
+          "compiler": 2,
+          "ns": 315127042,
+          "rss_bytes": 659554304
+        },
+        {
+          "compiler": 1,
+          "ns": 447098416,
+          "rss_bytes": 715309056
+        },
+        {
+          "compiler": 0,
+          "ns": 319341791,
+          "rss_bytes": 659406848
+        }
+      ],
+      "medians": [
+        {
+          "ns": 320097791.5,
+          "rss_bytes": 659210240.0
+        },
+        {
+          "ns": 447622833.0,
+          "rss_bytes": 715399168.0
+        },
+        {
+          "ns": 316402604.0,
+          "rss_bytes": 659636224.0
+        }
+      ]
+    },
+    {
+      "slots": 1200,
+      "reassign": true,
+      "source": "131a2120855f2ec7c87617d4b736c194de32bcd9bdec47d83f7bf86c8a2b7222",
+      "samples": [
+        {
+          "compiler": 0,
+          "ns": 378968208,
+          "rss_bytes": 781500416
+        },
+        {
+          "compiler": 1,
+          "ns": 519935791,
+          "rss_bytes": 871825408
+        },
+        {
+          "compiler": 2,
+          "ns": 371460916,
+          "rss_bytes": 782991360
+        },
+        {
+          "compiler": 0,
+          "ns": 372616083,
+          "rss_bytes": 781107200
+        },
+        {
+          "compiler": 2,
+          "ns": 370263042,
+          "rss_bytes": 782909440
+        },
+        {
+          "compiler": 1,
+          "ns": 513995584,
+          "rss_bytes": 871858176
+        },
+        {
+          "compiler": 1,
+          "ns": 517804834,
+          "rss_bytes": 871989248
+        },
+        {
+          "compiler": 0,
+          "ns": 375341458,
+          "rss_bytes": 781090816
+        },
+        {
+          "compiler": 2,
+          "ns": 366911542,
+          "rss_bytes": 785432576
+        },
+        {
+          "compiler": 1,
+          "ns": 529424459,
+          "rss_bytes": 872169472
+        },
+        {
+          "compiler": 2,
+          "ns": 367531334,
+          "rss_bytes": 782729216
+        },
+        {
+          "compiler": 0,
+          "ns": 368412833,
+          "rss_bytes": 781074432
+        },
+        {
+          "compiler": 2,
+          "ns": 366004333,
+          "rss_bytes": 782254080
+        },
+        {
+          "compiler": 0,
+          "ns": 375403792,
+          "rss_bytes": 781369344
+        },
+        {
+          "compiler": 1,
+          "ns": 520388250,
+          "rss_bytes": 871792640
+        },
+        {
+          "compiler": 2,
+          "ns": 359409250,
+          "rss_bytes": 782712832
+        },
+        {
+          "compiler": 1,
+          "ns": 524814792,
+          "rss_bytes": 871514112
+        },
+        {
+          "compiler": 0,
+          "ns": 380278750,
+          "rss_bytes": 781041664
+        }
+      ],
+      "medians": [
+        {
+          "ns": 375372625.0,
+          "rss_bytes": 781099008.0
+        },
+        {
+          "ns": 520162020.5,
+          "rss_bytes": 871841792.0
+        },
+        {
+          "ns": 367221438.0,
+          "rss_bytes": 782819328.0
+        }
+      ]
+    }
+  ]
+}

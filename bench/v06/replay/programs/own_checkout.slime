@@ -1,0 +1,13 @@
+// Checkout requests may repeat a device ID. One lease covers each unique
+// device and returns its capacity once, even after duplicate requests.
+pub fn own_checkout(duplicate: bool) -> u32 {
+    let mut devices: Map<u32, u32> = Map.new()
+    devices.insert(3u32, 10u32)
+    devices.insert(6u32, 7u32)
+    let mut returned = 0u32
+    let ids = [3u32, if duplicate { 3u32 } else { 6u32 }]
+    for id in ids {
+        returned += devices.remove(id).unwrap()
+    }
+    returned
+}
