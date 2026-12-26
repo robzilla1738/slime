@@ -80,7 +80,7 @@ To hold this specification at or below **22 pages** and keep the compiler audita
 | [02-memory-and-tables.md](02-memory-and-tables.md) | Ownership, exclusivity, `columns<T>`, `table<T>`, recursive drops, `mut` captures, `@linear`, `@no_alloc`, traps |
 | [03-gpu-and-shaders.md](03-gpu-and-shaders.md) | `@gpu`, `@workgroup_var`, barrier uniformity, `gpu_buf<T>`/`gpu_columns<T>` exclusivity, `std140`/`std430`, VM oracle |
 | [04-capabilities-and-worlds.md](04-capabilities-and-worlds.md) | `uses`/`with`, `forall` shrinking, `std.verify`, opt-in `@world`/`Tape<I>`/`Run<W, I>`, multi-rate audio |
-| [05-interop-and-budgets.md](05-interop-and-budgets.md) | 7 cartridge targets, `--target-cpu`/`--simd128`, `@budget`, `slime size --why`, `slime dev`, v0.4 CLI surface |
+| [05-interop-and-budgets.md](05-interop-and-budgets.md) | 7 cartridge targets, `slime bind`/Trust Cards, `--target-cpu`/`--simd128`, `@budget`, `slime size --why`, `slime dev`, `.slimerun`/`mcp`, v0.5 CLI surface |
 
 - **0-based tick indexing:** Tick `0` holds the initial world state; `inputs[t]` (`0 <= t < N`) transitions `state[t]` → `state[t + 1]`.
 - **Normative keywords:** "must", "must not", and "cannot" denote compile-time errors or hard runtime invariants.
