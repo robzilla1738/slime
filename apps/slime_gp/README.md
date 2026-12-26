@@ -4,10 +4,11 @@ A single-seater racing game in five cities. Seen from above, the circuits
 spell **S L I M E**: Singapore at night, London, Istanbul at sunset, Monaco at
 noon and Edinburgh in autumn.
 
-Everything in this folder is Slime: 31 packages, about 12,700 lines, no
-pictures, no models, no sound files, no script. The game builds its cities, cars, letters
-and textures when it starts, and ships as one HTML file of about 0.8 MB
-(280 kB gzipped).
+Everything in this folder is Slime: 31 packages, about 13,500 lines, no
+pictures, no models, no sound files. The game builds its cities, cars, letters
+and textures when it starts, and ships as one HTML file of 0.9 MB (about
+300 kB to download, compressed). Play it at
+[formula-slime.vercel.app](https://formula-slime.vercel.app).
 
 ## Build and play
 
@@ -32,9 +33,32 @@ Safari 26, Firefox 141 and newer). It works from the disk, without a server.
 | Back to the track | R | |
 | Driving line, pause, fullscreen | L, Escape, F | Start |
 
-Phones and tablets get a slider for steering and pedals on the right. Steering
-help, braking help, traction control and the rest sit in Settings; turn them
-off one at a time to feel the car underneath.
+Phones and tablets get a slider for steering and pedals on the right.
+
+Settings has three levels of help. **Full**: the car follows the road and you
+decide where on it and how fast. **Some**: you steer, and the car stops you from
+asking more than the tyres can give. **Off**: just you and the car.
+
+| | |
+|---|---|
+| ![London in the rain](media/london.jpg) | ![Monaco](media/monaco.jpg) |
+| ![Singapore at night](media/singapore.jpg) | ![Edinburgh](media/edinburgh.jpg) |
+
+## Build it yourself
+
+The game uses Slime's *stage* target for the browser, which for now lives on a
+branch of the Slime repository:
+
+```bash
+git clone --branch claude/eloquent-ride-aw74md https://github.com/robzilla1738/slime
+(cd slime && cargo build --locked -p slime-cli --release)
+
+git clone https://github.com/robzilla1738/Formula-Slime
+cd Formula-Slime/packages
+../../slime/target/release/slime build game --lib --target web --release --bundle-html --out ../dist
+```
+
+Then open `dist/slime_gp.html`.
 
 ## What is in it
 
@@ -55,7 +79,9 @@ off one at a time to feel the car underneath.
 - **Cities** (`track`, `land`, `town`, `marks`, `trackside`, `yard`): streets,
   water and hills around each letter, with landmarks modelled in code.
 - **Sound** (`synth`, `ear`): engines, tyres, wind, rain, crowd and music are
-  synthesised sample by sample in an audio worklet running the same module.
+  synthesised sample by sample in an audio worklet running the same module. No
+  two bangs of an engine are alike, the turbo sighs when you lift, and walls,
+  streets and bridges send the sound back.
 - **Modes**: a race, a season of five, and time trials against your own ghost.
 
 ## How it is put together
@@ -67,8 +93,8 @@ racing. It hands over input and plays back a list of drawing commands
 that `wire` and `render` write into a buffer. After the start nothing is
 allocated: the frame functions are `@no_alloc`, and the compiler checks it.
 
-A frame of a twenty-car race costs well under a millisecond of WebAssembly
-time on a current desktop processor, not counting the graphics chip.
+A frame of a twenty-car race in the rain takes about 1.2 ms of WebAssembly time
+on a 2.1 GHz server core, not counting the graphics chip.
 
 ## Tests
 
@@ -80,6 +106,7 @@ done
 ```
 
 They check among other things that the outlines read S, L, I, M, E, that a
-driver laps every circuit without touching a wall, that braking and
+driver laps every circuit without touching a wall, that two keys are enough to
+do the same with steering help, that braking and
 acceleration stay within what such cars do, that twenty drivers finish a race,
 and that no combination of sounds overloads the speaker.
