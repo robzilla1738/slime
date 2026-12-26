@@ -1,0 +1,521 @@
+//! A Formula car, 480 times a second. The body moves on the plane, heaves,
+//! pitches and rolls on four springs; four wheels spin; four tyres push it
+//! around. Every car in a race is stepped by this code, whoever drives it.
+//!
+//! Signs: x right, y up, z forward. Yaw grows to the right, pitch with the
+//! nose up, roll with the right side down.
+use gp_math.*
+use gp_track.{Track, Where, locate, at}
+
+pub const DT: f32 = 0.00208333333
+pub const MASS: f32 = 768.0
+/// Wheels: front left, front right, rear left, rear right.
+const WX: [f32; 4] = [-0.80, 0.80, -0.755, 0.755]
+const WZ: [f32; 4] = [1.72, 1.72, -1.68, -1.68]
+const WR: [f32; 4] = [0.355, 0.355, 0.358, 0.358]
+/// Middle of gravity, forward of the model's origin and above the road.
+const CZ: f32 = -0.15
+const CH: f32 = 0.29
+const YAW_I: f32 = 1080.0
+const PITCH_I: f32 = 980.0
+const ROLL_I: f32 = 210.0
+const SPRING: [f32; 4] = [205000.0, 205000.0, 185000.0, 185000.0]
+const DAMPER: [f32; 4] = [7600.0, 7600.0, 7200.0, 7200.0]
+const BAR: [f32; 2] = [66000.0, 50000.0]
+/// Slip at which a tyre holds best: sideways (radians) and lengthways.
+pub const SIDE_PEAK: f32 = 0.105
+const LONG_PEAK: f32 = 0.105
+/// Speed, in m/s, at which each gear reaches 12 000 a minute.
+const GEAR_TOP: [f32; 9] = [0.0, 28.5, 40.0, 51.0, 61.5, 71.5, 81.0, 90.0, 99.0]
+pub const REV_TOP: f32 = 12000.0
+pub const STORE: f32 = 4000000.0
+
+/// What a driver asks for.
+@copy
+pub struct Drive {
+    pub steer: f32, pub gas: f32, pub brake: f32,
+    pub up: bool, pub down: bool,
+    /// Open the wings; spend the battery faster.
+    pub slim: bool, pub boost: bool,
+}
+@no_alloc
+pub fn hands_off() -> Drive { Drive { steer: 0.0, gas: 0.0, brake: 0.0, up: false, down: false, slim: false, boost: false } }
+
+@copy
+pub struct Wheel {
+    /// Turning speed and angle.
+    pub w: f32, pub turn: f32,
+    /// Slip angle as the carcass feels it, and how far beyond its best the
+    /// tyre is (1 is the peak).
+    lag: f32, pub slip: f32,
+    pub load: f32, pub press: f32, road: f32,
+    pub fx: f32, pub fy: f32,
+    /// Degrees; share of tread left; brake disc, 0 cold to 1 white hot.
+    pub temp: f32, pub tread: f32, pub disc: f32,
+    /// 0 road, 1 kerb, 2 painted run-off.
+    pub on: u32, pub slide: f32,
+}
+/// How one team's car differs from another's, around 1.
+@copy
+pub struct Spec { pub power: f32, pub wings: f32, pub drag: f32, pub grip: f32 }
+
+@copy
+pub struct Car {
+    pub p: vec3, pub vx: f32, pub vz: f32, pub vy: f32,
+    pub yaw: f32, pub spin: f32,
+    pub pitch: f32, pitch_v: f32, pub roll: f32, roll_v: f32,
+    pub wh: [Wheel; 4],
+    pub at: Where,
+    pub steer: f32, pub gas: f32, pub brake: f32,
+    pub rpm: f32, pub gear: u32, shift: f32, pub cut: f32,
+    pub store: f32, pub flow: f32, pub boost: bool, pub harvest: f32,
+    /// 0 wings closed, 1 open.
+    pub open: f32,
+    pub fuel: f32, pub burn: f32,
+    pub spec: Spec,
+    /// 0 soft, 1 medium, 2 hard, 3 wet weather.
+    pub rubber: u32,
+    /// Air that others have stirred: less drag, less grip.
+    pub tow: f32, pub dirty: f32,
+    /// Share of the front wing still there.
+    pub wing: f32,
+    /// Driver aids: 0 none to 1 full. Brakes, traction, steering, balance.
+    pub abs: f32, pub tc: f32, pub help: f32, pub lean: f32, pub auto: bool,
+    /// Told to the rest of the game: hardest knock this frame, sparks, kerb
+    /// rumble, sideways and forward acceleration in g.
+    pub knock: f32, pub knock_x: f32, pub scrape: f32, pub rumble: f32, pub gx: f32, pub gz: f32,
+    pub speed: f32, pub beta: f32,
+}
+@no_alloc
+pub fn blank_car() -> Car {
+    let w = Wheel { w: 0.0, turn: 0.0, lag: 0.0, slip: 0.0, load: 2000.0, press: 0.0, road: 0.0, fx: 0.0, fy: 0.0, temp: 82.0, tread: 1.0, disc: 0.0, on: 0u32, slide: 0.0 }
+    Car { p: vec3(0.0, 0.0, 0.0), vx: 0.0, vz: 0.0, vy: 0.0, yaw: 0.0, spin: 0.0, pitch: 0.0, pitch_v: 0.0, roll: 0.0, roll_v: 0.0,
+        wh: [w; 4], at: Where { s: 0.0, o: 0.0, i: 0u32 }, steer: 0.0, gas: 0.0, brake: 0.0, rpm: 4500.0, gear: 1u32, shift: 0.0, cut: 0.0,
+        store: STORE, flow: 0.0, boost: false, harvest: 0.0, open: 0.0, fuel: 40.0, burn: 0.0, spec: Spec { power: 1.0, wings: 1.0, drag: 1.0, grip: 1.0 }, rubber: 1u32,
+        tow: 0.0, dirty: 0.0, wing: 1.0, abs: 1.0, tc: 1.0, help: 1.0, lean: 1.0, auto: true, knock: 0.0, knock_x: 0.0, scrape: 0.0, rumble: 0.0, gx: 0.0, gz: 0.0, speed: 0.0, beta: 0.0 }
+}
+/// Put a car on the road, `s` along and `o` right of the middle, at a speed.
+@no_alloc
+pub fn set_down(mut c: Car, t: Track, s: f32, o: f32, v: f32) {
+    let i = min(fu(wrap(s, t.len) / t.ds), t.n - 1u32)
+    c.at = Where { s: wrap(s, t.len), o: o, i: i }
+    c.yaw = atan2(at(t.tx, t, s), at(t.tz, t, s))
+    let x = at(t.x, t, s) + at(t.tz, t, s) * o
+    let z = at(t.z, t, s) - at(t.tx, t, s) * o
+    c.p = vec3(x, road(t, s, o, i).x, z)
+    c.vx = c.yaw.sin() * v
+    c.vz = c.yaw.cos() * v
+    c.vy = 0.0
+    c.spin = 0.0
+    c.pitch = at(t.rise, t, s)
+    c.roll = at(t.bank, t, s)
+    c.pitch_v = 0.0
+    c.roll_v = 0.0
+    c.steer = 0.0
+    c.gear = 1u32
+    while c.gear < 8u32 && v > GEAR_TOP[c.gear] * 0.9 { c.gear += 1u32 }
+    c.speed = v
+    c.knock = 0.0
+    c.cut = 0.0
+    c.shift = 0.0
+    for k in 0u32..4u32 { c.wh[k].w = v / WR[k]; c.wh[k].lag = 0.0; c.wh[k].road = wheel_road(t, c, k).x }
+}
+
+/// Height of the surface and what it is made of (as `Wheel.on`), `o` metres
+/// right of the middle, near sample `i`.
+@no_alloc
+fn road(t: Track, s: f32, o: f32, i: u32) -> vec2 {
+    let q = clamp(o, 0.0 - t.half - 3.0, t.half + 3.0)
+    let mut y = at(t.y, t, s) - at(t.bank, t, s) * q - q * q * 0.0009
+    // Streets are never quite flat.
+    y += 0.0035 * ((s * 0.71 + o * 0.9).sin() + (s * 0.23 - o * 0.4).sin() + 0.5 * (s * 2.3).sin())
+    let e = o.abs() - t.half
+    let mut kind = 0.0
+    if e > 0.0 {
+        let k = if o < 0.0 { t.kl[i] } else { t.kr[i] }
+        if e < 1.3 * k {
+            let u = e / 1.3
+            y += (0.055 * (u * PI).sin() + 0.010 * (s * 9.0).sin().abs()) * k
+            kind = 1.0
+        } else { kind = 2.0 }
+    }
+    vec2(y, kind)
+}
+@no_alloc
+fn wheel_road(t: Track, c: Car, k: u32) -> vec2 {
+    let sn = c.yaw.sin()
+    let cs = c.yaw.cos()
+    let dx = sn * WZ[k] + cs * WX[k]
+    let dz = cs * WZ[k] - sn * WX[k]
+    let i = c.at.i
+    let along = dx * t.tx[i] + dz * t.tz[i]
+    let side = dx * t.tz[i] - dz * t.tx[i] - 0.5 * t.k[i] * along * along
+    road(t, c.at.s + along, c.at.o + side, i)
+}
+
+/// Power of the engine at a speed, as a share of its best.
+@no_alloc
+fn breath(rpm: f32) -> f32 { let x = rpm / 10800.0; sat(x * (1.75 - 0.75 * x)) * (if rpm > REV_TOP { 0.0 } else { 1.0 }) }
+/// How well rubber holds at a temperature.
+@no_alloc
+pub fn warm(kind: u32, temp: f32) -> f32 {
+    let best = match kind { 0u32 => 94.0, 1u32 => 100.0, 2u32 => 106.0, _ => 68.0 }
+    1.0 - min(sq((temp - best) / 78.0), 0.16)
+}
+@no_alloc
+fn grip_of(c: Car, k: u32, wet: f32) -> f32 {
+    let w = c.wh[k]
+    let base = match c.rubber { 0u32 => 1.775, 1u32 => 1.735, 2u32 => 1.70, _ => 1.56 }
+    let worn = 0.86 + 0.14 * sat(w.tread * 2.2) - 0.05 * (1.0 - w.tread)
+    let ground = match w.on { 0u32 => 1.0, 1u32 => 0.90, _ => 0.88 }
+    // Slicks lose far more on a wet road than grooved tyres do.
+    let damp = if c.rubber == 3u32 { 1.0 - 0.13 * wet } else { 1.0 - 0.42 * wet }
+    // More load, a little less grip per newton.
+    let heavy = 1.0 - 0.045 * (w.load / 2000.0 - 1.0)
+    base * worn * ground * damp * max(heavy, 0.70) * warm(c.rubber, w.temp) * c.spec.grip
+}
+
+/// One step of `DT`. `wet` runs from 0 to 1.
+@no_alloc
+pub fn step(mut c: Car, t: Track, d: Drive, wet: f32) {
+    let sn = c.yaw.sin()
+    let cs = c.yaw.cos()
+    let m = MASS + c.fuel
+    let ahead = c.vx * sn + c.vz * cs
+    let aside = c.vx * cs - c.vz * sn
+    let v = (c.vx * c.vx + c.vz * c.vz).sqrt()
+    c.speed = v
+    let v2 = v * v
+
+    // ---- hands and feet
+    let fast = max(ahead, 4.0)
+    let front = atan2(aside + c.spin * (WZ[0] - CZ), fast)
+    let reach = 0.34
+    let mut want = d.steer * reach
+    if c.help > 0.0 {
+        // Turn the wheels no further than the front tyres can use, measured
+        // from where the front axle is really heading.
+        let most = SIDE_PEAK * 1.12
+        let hi = clamp(front + most, 0.015, reach)
+        let lo = clamp(front - most, 0.0 - reach, -0.015)
+        let eased = if d.steer > 0.0 { d.steer * hi } else { 0.0 - d.steer * lo }
+        want = lerpf(want, eased, c.help)
+    }
+    c.steer = toward(c.steer, want, DT * 3.4)
+    c.gas = toward(c.gas, d.gas, DT * 14.0)
+    c.brake = toward(c.brake, d.brake, DT * 16.0)
+    c.open = toward(c.open, if d.slim && c.brake < 0.05 { 1.0 } else { 0.0 }, DT * 3.2)
+
+    // ---- air
+    let q = 0.6 * v2
+    let wings = lerpf(4.25, 2.35, c.open) * c.spec.wings * (1.0 - 0.30 * c.dirty)
+    let down = q * wings
+    let share = lerpf(0.462, 0.475, c.open) * (0.62 + 0.38 * c.wing) - 0.035 * c.dirty
+    let drag = q * lerpf(1.36, 0.90, c.open) * c.spec.drag * (1.0 - 0.36 * c.tow)
+    let down_f = down * share
+    let down_r = down * (1.0 - share)
+
+    // ---- springs
+    let grav = m * 9.81
+    let still_f = grav * (CZ - WZ[2]) / (WZ[0] - WZ[2]) * 0.5
+    let still_r = grav * 0.5 - still_f
+    let mut press = [0.0; 4]
+    let mut rate = [0.0; 4]
+    let mut rumble = 0.0
+    for k in 0u32..4u32 {
+        let r = wheel_road(t, c, k)
+        let arm = WZ[k] - CZ
+        let h = c.p.y + arm * c.pitch - WX[k] * c.roll
+        let hv = c.vy + arm * c.pitch_v - WX[k] * c.roll_v
+        press[k] = r.x - h
+        rate[k] = clamp((r.x - c.wh[k].road) / DT, -3.0, 3.0) - hv
+        c.wh[k].road = r.x
+        c.wh[k].on = fu(r.y + 0.5)
+        if r.y > 0.5 && r.y < 1.5 { rumble = max(rumble, sat(v / 40.0)) }
+        else if r.y > 1.5 { rumble = max(rumble, sat(v / 60.0) * 0.35) }
+    }
+    c.rumble = max(rumble, c.rumble - DT * 6.0)
+    let mut lift = 0.0
+    let mut pitch_m = 0.0
+    let mut roll_m = 0.0
+    for k in 0u32..4u32 {
+        let still = if k < 2u32 { still_f } else { still_r }
+        let mate = if k % 2u32 == 0u32 { k + 1u32 } else { k - 1u32 }
+        let f = max(still + press[k] * SPRING[k] + rate[k] * DAMPER[k] + (press[k] - press[mate]) * BAR[k / 2u32], 0.0)
+        c.wh[k].load = min(f, 16000.0)
+        c.wh[k].press = press[k]
+        lift += c.wh[k].load
+        pitch_m += c.wh[k].load * (WZ[k] - CZ)
+        roll_m -= c.wh[k].load * WX[k]
+    }
+    // The plank meets the road when the car is pressed low enough.
+    let low = max(max(press[0], press[1]), max(press[2], press[3]))
+    c.scrape = if low > 0.034 && v > 25.0 { min(c.scrape + DT * 30.0, 1.0) } else { max(c.scrape - DT * 8.0, 0.0) }
+
+    // ---- engine, battery, gears
+    let wheels = (c.wh[2].w + c.wh[3].w) * 0.5
+    let ratio = REV_TOP / 60.0 * TAU / (GEAR_TOP[c.gear] / WR[2])
+    let turned = wheels * ratio * 60.0 / TAU
+    let idle = 4200.0 + 5600.0 * c.gas
+    // Off the line the clutch slips and the engine keeps singing.
+    let slipping = c.gear == 1u32 && turned < idle
+    let target = if slipping { idle } else { max(turned, 4000.0) }
+    c.rpm += (target - c.rpm) * min(DT * (if slipping { 14.0 } else { 90.0 }), 1.0)
+    c.shift = max(c.shift - DT, 0.0)
+    c.cut = max(c.cut - DT, 0.0)
+    if c.shift <= 0.0 {
+        let mut go = 0
+        let loose = c.wh[2].slip > 1.6 || c.wh[3].slip > 1.6
+        if c.auto {
+            if turned > 11750.0 && c.gear < 8u32 && !(loose && c.gear < 3u32) { go = 1 }
+            else if c.gear > 1u32 && wheels * WR[2] < GEAR_TOP[c.gear - 1u32] * (if c.brake > 0.1 { 0.88 } else { 0.76 }) { go = -1 }
+        } else {
+            if d.up && c.gear < 8u32 { go = 1 }
+            else if d.down && c.gear > 1u32 && wheels * WR[2] < GEAR_TOP[c.gear - 1u32] * 1.03 { go = -1 }
+        }
+        let g = c.gear
+        if go > 0 { shift_to(mut c, g + 1u32) } else if go < 0 { shift_to(mut c, g - 1u32) }
+    }
+    let pull = if c.cut > 0.0 { 0.0 } else { c.gas }
+    let fire = 425000.0 * c.spec.power * breath(c.rpm) * pull * (if c.fuel > 0.0 { 1.0 } else { 0.15 })
+    c.fuel = max(c.fuel - fire * DT * 0.0000000485, 0.0)
+    c.burn = pull
+    // The electric half: full to 290 km/h, then fading; overtaking keeps it longer.
+    let fade = if d.boost { within(98.0, 92.0, v) } else { within(95.0, 79.0, v) }
+    let mut spark = 0.0
+    c.boost = d.boost && c.store > 60000.0
+    if pull > 0.75 && c.store > 1000.0 && v > 8.0 {
+        // Without the button it spares the battery on short straights.
+        let ask = if d.boost { 350000.0 } else { 350000.0 * lerpf(0.45, 0.85, sat(c.store / STORE * 1.5 - 0.2)) }
+        spark = ask * fade * (pull - 0.75) * 4.0
+        c.store = max(c.store - spark * DT, 0.0)
+    }
+    c.flow = spark
+    let spin_w = max(max(wheels, turned / 60.0 * TAU / ratio), 16.0)
+    let mut torque = (fire + spark) / spin_w
+    let first = 11800.0
+    if slipping { torque = min(torque, 5200.0 * c.gas) }
+    torque = min(torque, first)
+    // Engine braking.
+    if c.gas < 0.05 && wheels > 12.0 { torque -= 26.0 * ratio * sat(c.rpm / 9000.0) }
+
+    // ---- brakes; the motor takes its share at the back and fills the battery
+    let mut reap = 0.0
+    if v > 12.0 && c.store < STORE {
+        let room = if c.brake > 0.02 { 350000.0 * sat(c.brake * 1.6) } else if c.gas < 0.05 { 110000.0 } else { 0.0 }
+        reap = min(room / max(wheels, 20.0), 3300.0)
+        c.store = min(c.store + reap * wheels * DT * 0.92, STORE)
+        c.flow -= reap * wheels
+    }
+    c.harvest = reap
+    let stop_f = 5600.0 * c.brake
+    let stop_r = max(4100.0 * c.brake - reap * 0.5, 0.0)
+
+    // ---- tyres
+    let mut sum_f = 0.0
+    let mut sum_s = 0.0
+    let mut turn_m = 0.0
+    let lock = clamp((c.wh[2].w - c.wh[3].w) * 95.0, -1.0, 1.0) * (110.0 + 0.24 * torque.abs())
+    let hold_still = v < 0.6 && c.gas < 0.02
+    for k in 0u32..4u32 {
+        let mut w = c.wh[k]
+        let steer = if k < 2u32 { c.steer } else { 0.0 }
+        let sd = steer.sin()
+        let cd = steer.cos()
+        let arm = WZ[k] - CZ
+        let uf = ahead - c.spin * WX[k]
+        let us = aside + c.spin * arm
+        let along = uf * cd + us * sd
+        let across = us * cd - uf * sd
+        let den = max(along.abs(), 3.5)
+        let aim = across / den
+        // The carcass needs a third of a metre of road to lean over.
+        w.lag += (aim - w.lag) * min(den * DT / 0.34, 1.0)
+        let long = (w.w * WR[k] - along) / den
+        let mu = grip_of(c, k, wet)
+        let sx = long / LONG_PEAK
+        let sy = atan2(w.lag, 1.0) / SIDE_PEAK
+        let s = max((sx * sx + sy * sy).sqrt(), 0.0001)
+        // Best at 1, then easing off to seven tenths.
+        let f = mu * w.load * (1.52 * atan2(1.70 * s, 1.0)).sin()
+        w.fx = f * sx / s
+        w.fy = 0.0 - f * sy / s
+        w.slip = s
+        let slide = len2(w.w * WR[k] - along, across)
+        w.slide = slide
+
+        // Spin the wheel. Its grip answers its speed so quickly that the
+        // step has to look ahead (implicit in the wheel's own speed).
+        let mut drive = 0.0
+        if k > 1u32 {
+            drive = torque * 0.5 + (if k == 2u32 { 0.0 - lock } else { lock }) - reap * 0.5
+            if c.tc > 0.0 && torque > 0.0 { drive = lerpf(drive, drive * within(1.65, 0.85, max(sx, 0.55 * s)), c.tc) }
+        }
+        let mut stop = if k < 2u32 { stop_f } else { stop_r }
+        if c.abs > 0.0 && sx < 0.0 { stop = lerpf(stop, stop * within(-1.55, -0.85, sx), c.abs) }
+        let stiff = f / s / LONG_PEAK / den * WR[k] * WR[k]
+        let inertia = if k < 2u32 { 1.05 } else { 1.35 }
+        let give = inertia + DT * stiff
+        let mut nw = w.w + DT * (drive - w.fx * WR[k]) / give
+        let most = DT * (stop + 6.0 + (if hold_still { 3000.0 } else { 0.0 })) / give
+        nw = if nw > most { nw - most } else if nw < 0.0 - most { nw + most } else { 0.0 }
+        w.w = clamp(nw, -30.0, 330.0)
+        w.turn = wrap(w.turn + w.w * DT, TAU)
+
+        // Heat from sliding and from carrying load, cooled by the wind.
+        let work = (w.fx.abs() * (w.w * WR[k] - along).abs() + w.fy.abs() * across.abs()) * 0.001
+        let air = 24.0 - 6.0 * wet
+        w.temp += DT * (work * (if k < 2u32 { 0.150 } else { 0.105 }) + w.load * v * 0.0000170 - (w.temp - air) * (0.012 + 0.00090 * v + 0.03 * wet))
+        w.temp = clamp(w.temp, 20.0, 165.0)
+        let soft = match c.rubber { 0u32 => 1.55, 1u32 => 1.0, 2u32 => 0.66, _ => 1.2 }
+        w.tread = max(w.tread - DT * work * soft * 0.0000105 * (1.0 + sq(max(w.temp - 112.0, 0.0) * 0.05)), 0.0)
+        w.disc = clamp(w.disc + DT * ((if k < 2u32 { stop_f } else { stop_r }) * w.w.abs() * 0.00000105 - w.disc * (0.35 + 0.012 * v)), 0.0, 1.0)
+
+        let ff = w.fx * cd - w.fy * sd
+        let fs = w.fy * cd + w.fx * sd
+        sum_f += ff
+        sum_s += fs
+        turn_m += fs * arm - ff * WX[k]
+        c.wh[k] = w
+    }
+
+    // ---- the body
+    // A slope pushes back along the road and down the camber.
+    let i = c.at.i
+    let climb = at(t.rise, t, c.at.s)
+    let lean = at(t.bank, t, c.at.s)
+    let off = wrap_angle(c.yaw - atan2(t.tx[i], t.tz[i]))
+    let push_f = 0.0 - lift * (climb * off.cos() - lean * off.sin())
+    let push_s = lift * (climb * off.sin() + lean * off.cos())
+    let roll_drag = 0.013 * lift * sat(ahead * 0.5)
+    let vn = 1.0 / max(v, 0.5)
+    let af = (sum_f + push_f - roll_drag - drag * ahead * vn) / m
+    let side_a = (sum_s + push_s - drag * aside * vn * 1.6) / m
+    c.gz += (af / 9.81 - c.gz) * min(DT * 30.0, 1.0)
+    c.gx += (side_a / 9.81 - c.gx) * min(DT * 30.0, 1.0)
+    c.vx += DT * (af * sn + side_a * cs)
+    c.vz += DT * (af * cs - side_a * sn)
+    // Balance: the wings weigh on each axle through the springs; yaw is damped by air.
+    let mut balance = turn_m - c.spin * (260.0 + 9.0 * v)
+    c.beta = atan2(aside, fast)
+    if c.lean > 0.0 && ahead > 8.0 {
+        // The aid leans against a slide before it becomes a spin.
+        let back = (aside - c.spin * (CZ - WZ[2])) / fast
+        let over = back.abs() - SIDE_PEAK * 0.95
+        if over > 0.0 { balance += signf(back) * min(over, 0.35) * 62000.0 * c.lean - c.spin * 2600.0 * c.lean * sat(over * 8.0) }
+    }
+    c.spin += DT * balance / YAW_I
+    if hold_still { let k = 1.0 - min(DT * 12.0, 1.0); c.vx *= k; c.vz *= k; c.spin *= k }
+    c.yaw = wrap_angle(c.yaw + c.spin * DT)
+    c.vy += DT * ((lift - grav - down) / m)
+    let nose = pitch_m - down_f * (WZ[0] - CZ) - down_r * (WZ[2] - CZ) + (sum_f - roll_drag) * CH
+    c.pitch_v += DT * nose / PITCH_I
+    c.roll_v += DT * (roll_m - sum_s * CH) / ROLL_I
+    c.p = c.p + vec3(c.vx, c.vy, c.vz) * DT
+    c.pitch += c.pitch_v * DT
+    c.roll += c.roll_v * DT
+    c.at = locate(t, c.p.x, c.p.z, c.at.i)
+    walls(mut c, t)
+}
+@no_alloc
+fn shift_to(mut c: Car, g: u32) {
+    c.cut = if g > c.gear { 0.028 } else { 0.045 }
+    c.shift = if g > c.gear { 0.10 } else { 0.085 }
+    c.gear = g
+}
+
+/// Corners of the car against the walls.
+@no_alloc
+fn walls(mut c: Car, t: Track) {
+    let i = c.at.i
+    if c.at.o - 3.0 > 0.0 - t.wl[i] && c.at.o + 3.0 < t.wr[i] { return }
+    let sn = c.yaw.sin()
+    let cs = c.yaw.cos()
+    for k in 0u32..4u32 {
+        let x = if k % 2u32 == 0u32 { -0.95 } else { 0.95 }
+        let z = if k < 2u32 { 2.75 } else { -2.45 }
+        let dx = sn * z + cs * x
+        let dz = cs * z - sn * x
+        let along = dx * t.tx[i] + dz * t.tz[i]
+        let j = (i + t.n + fu(along / t.ds + 8.5) - 8u32) % t.n
+        let o = (c.p.x + dx - t.x[j]) * t.tz[j] - (c.p.z + dz - t.z[j]) * t.tx[j]
+        // How deep, and which way is out of the wall (to the right is +1).
+        let deep_l = 0.0 - t.wl[j] - o
+        let deep_r = o - t.wr[j]
+        let deep = max(deep_l, deep_r)
+        if deep <= 0.0 { continue }
+        let sg = if deep_l > deep_r { 1.0 } else { -1.0 }
+        // The wall's own direction, where it narrows or widens.
+        let a = (j + t.n - 1u32) % t.n
+        let b = (j + 1u32) % t.n
+        let wide = if sg > 0.0 { t.wl[a] - t.wl[b] } else { t.wr[b] - t.wr[a] }
+        let tilt = clamp(wide / (t.ds * 2.0), -0.5, 0.5)
+        let n = norm3(vec3(t.tz[j] * sg - t.tx[j] * tilt * sg, 0.0, 0.0 - t.tx[j] * sg - t.tz[j] * tilt * sg))
+        c.p = c.p + n * min(deep, 0.6)
+        strike(mut c, dx, dz, n, vec2(0.0, 0.0), 0.22, 0.20, 1.0)
+        c.at = locate(t, c.p.x, c.p.z, i)
+    }
+}
+/// A knock at (dx, dz) from the middle, along `n`. `other` is how fast the
+/// thing being hit moves, `heft` the share of the blow this car takes.
+@no_alloc
+pub fn strike(mut c: Car, dx: f32, dz: f32, n: vec3, other: vec2, bounce: f32, rub: f32, heft: f32) -> f32 {
+    // Speed of that corner: turning right carries it by (dz, -dx).
+    let px = c.vx + c.spin * dz - other.x
+    let pz = c.vz - c.spin * dx - other.y
+    let into = px * n.x + pz * n.z
+    if into >= 0.0 { return 0.0 }
+    let m = MASS + c.fuel
+    let arm = n.x * dz - n.z * dx
+    let j = 0.0 - (1.0 + bounce) * into * heft / (1.0 / m + arm * arm / YAW_I)
+    c.vx += n.x * j / m
+    c.vz += n.z * j / m
+    c.spin += arm * j / YAW_I
+    // Rubbing along it.
+    let tx = n.z
+    let tz = 0.0 - n.x
+    let slip = px * tx + pz * tz
+    let arm2 = tx * dz - tz * dx
+    let f = clamp(0.0 - slip * heft / (1.0 / m + arm2 * arm2 / YAW_I), 0.0 - rub * j, rub * j)
+    c.vx += tx * f / m
+    c.vz += tz * f / m
+    c.spin += arm2 * f / YAW_I
+    c.spin = clamp(c.spin, -7.0, 7.0)
+    let hit = 0.0 - into
+    if hit > c.knock { c.knock = hit; c.knock_x = signf(dx * c.yaw.cos() - dz * c.yaw.sin()) }
+    // Hard blows to the front take the wing with them.
+    let nose = dx * c.yaw.sin() + dz * c.yaw.cos()
+    if hit > 7.0 && nose > 1.0 { c.wing = max(c.wing - (hit - 7.0) * 0.045, 0.0) }
+    hit
+}
+/// Two cars, each three discs wide. Returns how hard they met.
+@no_alloc
+pub fn meet(mut a: Car, mut b: Car) -> f32 {
+    let dx = b.p.x - a.p.x
+    let dz = b.p.z - a.p.z
+    if dx * dx + dz * dz > 36.0 || (b.p.y - a.p.y).abs() > 1.5 { return 0.0 }
+    let r = 0.93
+    let mut most = 0.0
+    for i in 0u32..3u32 { for j in 0u32..3u32 {
+        let za = 1.75 - i.to_f32() * 1.75
+        let zb = 1.75 - j.to_f32() * 1.75
+        let ax = a.yaw.sin() * za
+        let az = a.yaw.cos() * za
+        let bx = b.yaw.sin() * zb
+        let bz = b.yaw.cos() * zb
+        let ex = b.p.x + bx - a.p.x - ax
+        let ez = b.p.z + bz - a.p.z - az
+        let d = len2(ex, ez)
+        if d >= r * 2.0 || d < 0.001 { continue }
+        let n = vec3(ex / d, 0.0, ez / d)
+        let half = (r * 2.0 - d) * 0.5
+        a.p = a.p - n * half
+        b.p = b.p + n * half
+        let va = vec2(a.vx + a.spin * az, a.vz - a.spin * ax)
+        let vb = vec2(b.vx + b.spin * bz, b.vz - b.spin * bx)
+        let h = strike(mut a, ax + n.x * r, az + n.z * r, n * -1.0, vb, 0.15, 0.12, 0.5)
+        strike(mut b, bx - n.x * r, bz - n.z * r, n, va, 0.15, 0.12, 0.5)
+        most = max(most, h)
+    } }
+    most
+}

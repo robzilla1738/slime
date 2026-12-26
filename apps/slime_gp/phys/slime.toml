@@ -1,0 +1,9 @@
+[package]
+name = "gp_phys"
+version = "1.0.0"
+edition = "2026"
+[lib]
+path = "src/lib.slime"
+[dependencies]
+gp_math = { path = "../math" }
+gp_track = { path = "../track" }
