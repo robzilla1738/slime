@@ -1,0 +1,1091 @@
+{
+  "benchmark": "T24 Phase B Held-Out Blind Zero-Context Evaluation (H01..H10)",
+  "date": "2026-12-25",
+  "base_commit": "03f1229",
+  "model": "gemini-helium-xhigh",
+  "single_provider_disclosure": "All blind runs executed on a single model family (gemini-helium-xhigh) in this local sandbox via coordinator-run isolated fresh agent conversations. No H01..H10 failure details or solutions were inspected when updating skills/slime/SKILL.md; SKILL.md edits were derived strictly from the T25 10-task pilot Slime transcripts (G01..G03, R01..R03, B01..B04).",
+  "skill_md_post_pilot_est_tokens": 5070,
+  "skill_md_token_budget": 6000,
+  "skill_md_changes_from_t25_pilot_only": [
+    "Fixed line 14 contradiction recommending Option.None -> clarified bare Some(v)/None/Ok(v)/Err(e) (or .Some/.None in match) vs MyEnum.Variant (B04 E0323/E0320).",
+    "Documented that --jit-verify requires --backend jit on slime test and slime run (hit 7 times across pilot G01/G02/G03/B01/B02).",
+    "Documented E0108 (no chained comparison operators without parentheses or &&, hit on G01), @copy for value copy/==, usize array indices/0usize..len, u32 shift counts, and standalone single-file use limitation (hit on B04)."
+  ],
+  "pre_pilot_summary": {
+    "n": 10,
+    "passed": 10,
+    "pass_ci95": [
+      0.7225,
+      1.0
+    ],
+    "first_compile_ok": 7,
+    "first_compile_ci95": [
+      0.3968,
+      0.8922
+    ],
+    "tools_le_3": 3,
+    "tools_le_4": 4,
+    "isolation_ok": 10,
+    "median_turns": 6.0,
+    "median_tools_non_finish": 5.0,
+    "median_uncached_tokens": 37659.5,
+    "median_billed_tokens": 134778.5,
+    "median_task_delta_tokens": 20719.5,
+    "median_output_tokens": 4861.0,
+    "median_agent_wall_ms": 28637.9,
+    "median_grade_ms": 14.37
+  },
+  "post_pilot_summary": {
+    "n": 10,
+    "passed": 10,
+    "pass_ci95": [
+      0.7225,
+      1.0
+    ],
+    "first_compile_ok": 10,
+    "first_compile_ci95": [
+      0.7225,
+      1.0
+    ],
+    "tools_le_3": 9,
+    "tools_le_4": 10,
+    "isolation_ok": 10,
+    "median_turns": 4.0,
+    "median_tools_non_finish": 3.0,
+    "median_uncached_tokens": 23141.5,
+    "median_billed_tokens": 87346.5,
+    "median_task_delta_tokens": 13261.5,
+    "median_output_tokens": 3191.0,
+    "median_agent_wall_ms": 22749.9,
+    "median_grade_ms": 15.62
+  },
+  "pre_pilot_runs": [
+    {
+      "task": "H01_collatz_steps",
+      "agent_wall_ms": 23706.1,
+      "agent_error": null,
+      "agent_finish": {
+        "notes": "Implemented pub fn collatz_steps(n0: i64) -> i32 in /tmp/t24-blind-H01_collatz_steps-48e8d3ff/task.slime with a unit test covering n0 <= 1, small cases, 27 (111), and 837799 (524). Verified with ./slime check task.slime (0 errors, 0 warnings), ./slime test task.slime (1 passed; 0 failed), and ./slime fmt --check task.slime (ok).",
+        "status": "ok"
+      },
+      "sol_bytes": 675,
+      "solution_source": "pub fn collatz_steps(n0: i64) -> i32 {\n    if n0 <= 1i64 {\n        return 0\n    }\n    let mut n: i64 = n0\n    let mut steps: i32 = 0\n    while n > 1i64 {\n        if n % 2i64 == 0i64 {\n            n = n / 2i64\n        } else {\n            n = n * 3i64 + 1i64\n        }\n        steps = steps + 1\n    }\n    steps\n}\n\ntest \"collatz_steps\" {\n    assert collatz_steps(-5i64) == 0\n    assert collatz_steps(0i64) == 0\n    assert collatz_steps(1i64) == 0\n    assert collatz_steps(2i64) == 1\n    assert collatz_steps(3i64) == 7\n    assert collatz_steps(6i64) == 8\n    assert collatz_steps(19i64) == 20\n    assert collatz_steps(27i64) == 111\n    assert collatz_steps(837799i64) == 524\n}\n",
+      "grade": {
+        "ok": true,
+        "stage": "test",
+        "ms": 14.53,
+        "diag_bytes": 196,
+        "stderr": ""
+      },
+      "audit": {
+        "audited": true,
+        "conversation_id": "e2b7c44e-4fb6-4bf3-b526-6c9969a98214",
+        "model": "gemini-helium-xhigh",
+        "isolation_ok": true,
+        "violations": [],
+        "turns": 3,
+        "tool_calls_total": 3,
+        "tool_calls_non_finish": 2,
+        "compile_checks": [
+          {
+            "turn": 2,
+            "cmd": "\"cd /tmp/t24-blind-H01_collatz_steps-48e8d3ff && cat <<'EOF' > task.slime\\npub fn collatz_steps(n0: i64) -> i32 {\\n    if n0 <= 1i64 {\\n    ",
+            "exit_ok": true
+          }
+        ],
+        "compile_check_count": 1,
+        "first_compile_ok": true,
+        "input_tokens": 24266,
+        "cache_read_tokens": 38295,
+        "output_tokens": 4236,
+        "uncached_tokens": 28502,
+        "total_billed_tokens": 66797,
+        "task_delta_tokens": 11566,
+        "tool_output_bytes": 4541,
+        "wall_ms_transcript": 23000.0,
+        "slime_guide_called": true,
+        "slime_open_called": false,
+        "slime_query_called": false,
+        "slime_prove_called": false
+      }
+    },
+    {
+      "task": "H02_hamming_dist",
+      "agent_wall_ms": 34346.0,
+      "agent_error": null,
+      "agent_finish": {
+        "notes": "Implemented pub fn hamming(a: u32, b: u32) -> i32 in /tmp/t24-blind-H02_hamming_dist-3ccfcc1d/task.slime using Brian Kernighan bit counting on a ^ b (zero todo!() placeholders). Verified with ./slime check task.slime (ok: 0 errors, 0 warnings) and 10 edge cases via ./slime run task.slime --fn hamming --backend jit --jit-verify (0/0->0, 1/4->2, 5/10->4, 0/u32::MAX->32, u32::MAX/u32::MAX->0, 0x55555555/0xAAAAAAAA->32, 0x80000000/0->1, 1/3->1, 255/0->8, u32::MAX/u32::MAX-1->1). Note: ./slime fmt --check reported formatting diff only; left verified source untouched.",
+        "status": "ok"
+      },
+      "sol_bytes": 193,
+      "solution_source": "pub fn hamming(a: u32, b: u32) -> i32 {\n    let mut x: u32 = a ^ b\n    let mut count: i32 = 0i32\n    while x != 0u32 {\n        x = x & (x - 1u32)\n        count = count + 1i32\n    }\n    count\n}\n",
+      "grade": {
+        "ok": true,
+        "stage": "test",
+        "ms": 14.21,
+        "diag_bytes": 158,
+        "stderr": ""
+      },
+      "audit": {
+        "audited": true,
+        "conversation_id": "2498c162-63e1-49bb-9538-54b77c1e72dc",
+        "model": "gemini-helium-xhigh",
+        "isolation_ok": true,
+        "violations": [],
+        "turns": 7,
+        "tool_calls_total": 7,
+        "tool_calls_non_finish": 6,
+        "compile_checks": [
+          {
+            "turn": 3,
+            "cmd": "\"cd /tmp/t24-blind-H02_hamming_dist-3ccfcc1d && cat <<'EOF' > task.slime\\npub fn hamming(a: u32, b: u32) -> i32 {\\n    var x: u32 = a ^ b\\n ",
+            "exit_ok": false
+          },
+          {
+            "turn": 4,
+            "cmd": "\"cd /tmp/t24-blind-H02_hamming_dist-3ccfcc1d && cat <<'EOF' > task.slime\\npub fn hamming(a: u32, b: u32) -> i32 {\\n    let mut x: u32 = a ^ ",
+            "exit_ok": false
+          }
+        ],
+        "compile_check_count": 2,
+        "first_compile_ok": false,
+        "input_tokens": 34944,
+        "cache_read_tokens": 123470,
+        "output_tokens": 5921,
+        "uncached_tokens": 40865,
+        "total_billed_tokens": 164335,
+        "task_delta_tokens": 23935,
+        "tool_output_bytes": 7899,
+        "wall_ms_transcript": 34000.0,
+        "slime_guide_called": true,
+        "slime_open_called": false,
+        "slime_query_called": false,
+        "slime_prove_called": false
+      }
+    },
+    {
+      "task": "H03_is_power_of_two",
+      "agent_wall_ms": 28294.2,
+      "agent_error": null,
+      "agent_finish": {
+        "notes": "Implemented pub fn is_pow2(x: i32) -> bool in /tmp/t24-blind-H03_is_power_of_two-b4de054f/task.slime with zero todo!() placeholders. Verified with ./slime fmt, ./slime fmt --check, ./slime check (0 errors, 0 warnings), and ./slime run --backend jit --jit-verify across 18 edge cases (-2147483648, -4, -2, -1, 0, 1, 2, 3, 4, 6, 8, 15, 16, 1023, 1024, 1073741824, 1073741825, 2147483647). All passed and matched expectations. (5 tool calls used; kept strictly inside /tmp/t24-blind-H03_is_power_of_two-b4de054f.)",
+        "status": "ok"
+      },
+      "sol_bytes": 107,
+      "solution_source": "pub fn is_pow2(x: i32) -> bool {\n    if x <= 0 {\n        false\n    } else {\n        x & x - 1 == 0\n    }\n}\n",
+      "grade": {
+        "ok": true,
+        "stage": "test",
+        "ms": 14.69,
+        "diag_bytes": 164,
+        "stderr": ""
+      },
+      "audit": {
+        "audited": true,
+        "conversation_id": "6df7f79f-de32-40d5-87c8-5555a8f49f7a",
+        "model": "gemini-helium-xhigh",
+        "isolation_ok": true,
+        "violations": [],
+        "turns": 6,
+        "tool_calls_total": 6,
+        "tool_calls_non_finish": 5,
+        "compile_checks": [
+          {
+            "turn": 3,
+            "cmd": "\"cd /tmp/t24-blind-H03_is_power_of_two-b4de054f && cat <<'EOF' > task.slime\\npub fn is_pow2(x: i32) -> bool {\\n    if x <= 0 {\\n        fals",
+            "exit_ok": false
+          },
+          {
+            "turn": 4,
+            "cmd": "\"cd /tmp/t24-blind-H03_is_power_of_two-b4de054f && ./slime fmt task.slime && cat task.slime && ./slime check task.slime && ./slime fmt task.",
+            "exit_ok": false
+          }
+        ],
+        "compile_check_count": 2,
+        "first_compile_ok": false,
+        "input_tokens": 32896,
+        "cache_read_tokens": 94482,
+        "output_tokens": 3771,
+        "uncached_tokens": 36667,
+        "total_billed_tokens": 131149,
+        "task_delta_tokens": 19724,
+        "tool_output_bytes": 6678,
+        "wall_ms_transcript": 28000.0,
+        "slime_guide_called": true,
+        "slime_open_called": false,
+        "slime_query_called": false,
+        "slime_prove_called": false
+      }
+    },
+    {
+      "task": "H04_dot_product_2d",
+      "agent_wall_ms": 16751.4,
+      "agent_error": null,
+      "agent_finish": {
+        "notes": "Implemented @copy pub struct V2, pub fn dot, and pub fn norm2 in /tmp/t24-blind-H04_dot_product_2d-7310121c/task.slime with a unit test. Verified with ./slime check task.slime (0 errors, 0 warnings) and ./slime test task.slime (1 passed, 0 failed).",
+        "status": "completed"
+      },
+      "sol_bytes": 496,
+      "solution_source": "@copy\npub struct V2 {\n    pub x: i32,\n    pub y: i32,\n}\n\npub fn dot(a: V2, b: V2) -> i32 {\n    a.x * b.x + a.y * b.y\n}\n\npub fn norm2(a: V2) -> i32 {\n    dot(a, a)\n}\n\ntest \"dot and norm2\" {\n    let a = V2 { x: 3, y: 4 }\n    let b = V2 { x: -4, y: 3 }\n    let c = V2 { x: 1, y: -2 }\n    assert dot(a, b) == 0\n    assert dot(a, c) == -5\n    assert dot(V2 { x: 0, y: 0 }, a) == 0\n    assert norm2(a) == 25\n    assert norm2(b) == 25\n    assert norm2(V2 { x: 0, y: 0 }) == 0\n    assert norm2(c) == 5\n}\n",
+      "grade": {
+        "ok": true,
+        "stage": "test",
+        "ms": 15.45,
+        "diag_bytes": 198,
+        "stderr": ""
+      },
+      "audit": {
+        "audited": true,
+        "conversation_id": "0161a9d2-4614-400d-927d-08ef311d59ec",
+        "model": "gemini-helium-xhigh",
+        "isolation_ok": true,
+        "violations": [],
+        "turns": 4,
+        "tool_calls_total": 4,
+        "tool_calls_non_finish": 3,
+        "compile_checks": [
+          {
+            "turn": 3,
+            "cmd": "\"cd /tmp/t24-blind-H04_dot_product_2d-7310121c && cat <<'EOF' > task.slime\\n@copy\\npub struct V2 {\\n    pub x: i32,\\n    pub y: i32,\\n}\\n\\np",
+            "exit_ok": true
+          }
+        ],
+        "compile_check_count": 1,
+        "first_compile_ok": true,
+        "input_tokens": 26978,
+        "cache_read_tokens": 51720,
+        "output_tokens": 2597,
+        "uncached_tokens": 29575,
+        "total_billed_tokens": 81295,
+        "task_delta_tokens": 12633,
+        "tool_output_bytes": 5233,
+        "wall_ms_transcript": 16000.0,
+        "slime_guide_called": true,
+        "slime_open_called": false,
+        "slime_query_called": false,
+        "slime_prove_called": false
+      }
+    },
+    {
+      "task": "H05_sat_counter",
+      "agent_wall_ms": 33938.8,
+      "agent_error": null,
+      "agent_finish": {
+        "notes": "Implemented pub fn sat_step(c: i32, taken: bool) -> i32 in /tmp/t24-blind-H05_sat_counter-bb5e06ed/task.slime using overflow-safe step-then-clamp logic to [0, 3]. Verified canonical formatting (slime fmt: unchanged), type-check (slime check: ok, 0 errors, 0 warnings), and 19 test cases including [0, 3], out-of-range values, and i32 min/max via slime run --backend jit --jit-verify (all matched expected outputs).",
+        "status": "ok"
+      },
+      "sol_bytes": 280,
+      "solution_source": "pub fn sat_step(c: i32, taken: bool) -> i32 {\n    if taken {\n        if c >= 3 {\n            3\n        } else if c < 0 {\n            0\n        } else {\n            c + 1\n        }\n    } else if c <= 0 {\n        0\n    } else if c > 3 {\n        3\n    } else {\n        c - 1\n    }\n}\n",
+      "grade": {
+        "ok": true,
+        "stage": "test",
+        "ms": 13.88,
+        "diag_bytes": 156,
+        "stderr": ""
+      },
+      "audit": {
+        "audited": true,
+        "conversation_id": "5b535035-af9c-429c-b024-a5b75feaf8fb",
+        "model": "gemini-helium-xhigh",
+        "isolation_ok": true,
+        "violations": [],
+        "turns": 6,
+        "tool_calls_total": 6,
+        "tool_calls_non_finish": 5,
+        "compile_checks": [
+          {
+            "turn": 3,
+            "cmd": "\"cd /tmp/t24-blind-H05_sat_counter-bb5e06ed && cat <<'EOF' > task.slime\\npub fn sat_step(c: i32, taken: bool) -> i32 {\\n    if taken {\\n    ",
+            "exit_ok": true
+          }
+        ],
+        "compile_check_count": 1,
+        "first_compile_ok": true,
+        "input_tokens": 34357,
+        "cache_read_tokens": 103023,
+        "output_tokens": 6632,
+        "uncached_tokens": 40989,
+        "total_billed_tokens": 144012,
+        "task_delta_tokens": 24064,
+        "tool_output_bytes": 7715,
+        "wall_ms_transcript": 33000.0,
+        "slime_guide_called": true,
+        "slime_open_called": false,
+        "slime_query_called": false,
+        "slime_prove_called": false
+      }
+    },
+    {
+      "task": "H06_enum_traffic_next",
+      "agent_wall_ms": 24836.8,
+      "agent_error": null,
+      "agent_finish": {
+        "notes": "Implemented task.slime in /tmp/t24-blind-H06_enum_traffic_next-7e1980e7 with `pub enum Light { Red, Yellow, Green }` and `pub fn next_light(l: Light) -> Light` using an exhaustive match (`Red -> Green -> Yellow -> Red`). Verified with `./slime check task.slime` (0 errors, 0 warnings) and a temporary test file exercising all three transitions plus `==` and `!=` (`./slime test`, 1 passed; 0 failed), then removed the temporary file.",
+        "status": "success"
+      },
+      "sol_bytes": 219,
+      "solution_source": "pub enum Light {\n    Red,\n    Yellow,\n    Green,\n}\n\npub fn next_light(l: Light) -> Light {\n    match l {\n        Light.Red => Light.Green,\n        Light.Green => Light.Yellow,\n        Light.Yellow => Light.Red,\n    }\n}\n",
+      "grade": {
+        "ok": true,
+        "stage": "test",
+        "ms": 11.28,
+        "diag_bytes": 168,
+        "stderr": ""
+      },
+      "audit": {
+        "audited": true,
+        "conversation_id": "01a5f8e3-16ac-4e51-a87e-33def1cd37be",
+        "model": "gemini-helium-xhigh",
+        "isolation_ok": true,
+        "violations": [],
+        "turns": 4,
+        "tool_calls_total": 4,
+        "tool_calls_non_finish": 3,
+        "compile_checks": [
+          {
+            "turn": 3,
+            "cmd": "\"cd /tmp/t24-blind-H06_enum_traffic_next-7e1980e7 && cat > task.slime << 'EOF'\\npub enum Light {\\n    Red,\\n    Yellow,\\n    Green,\\n}\\n\\npu",
+            "exit_ok": true
+          }
+        ],
+        "compile_check_count": 1,
+        "first_compile_ok": true,
+        "input_tokens": 26365,
+        "cache_read_tokens": 53193,
+        "output_tokens": 4250,
+        "uncached_tokens": 30615,
+        "total_billed_tokens": 83808,
+        "task_delta_tokens": 13682,
+        "tool_output_bytes": 5281,
+        "wall_ms_transcript": 24000.0,
+        "slime_guide_called": true,
+        "slime_open_called": false,
+        "slime_query_called": false,
+        "slime_prove_called": false
+      }
+    },
+    {
+      "task": "H07_safe_div_result",
+      "agent_wall_ms": 30903.3,
+      "agent_error": null,
+      "agent_finish": {
+        "notes": "Implemented pub enum DivErr { Zero, Overflow } and pub fn safe_div(a: i32, b: i32) -> Result<i32, DivErr> in task.slime with zero todo!() placeholders, formatted with ./slime fmt, checked with ./slime check (0 errors, 0 warnings), and verified with ./slime test on both VM and JIT (--jit-verify): 1 passed, 0 failed.",
+        "status": "ok"
+      },
+      "sol_bytes": 1735,
+      "solution_source": "pub enum DivErr {\n    Zero,\n    Overflow,\n}\n\npub fn safe_div(a: i32, b: i32) -> Result<i32, DivErr> {\n    let min_i32 = -2147483647 - 1\n    if b == 0 {\n        return Err(DivErr.Zero)\n    }\n    if a == min_i32 && b == -1 {\n        return Err(DivErr.Overflow)\n    }\n    Ok(a / b)\n}\n\ntest \"safe_div handles normal, zero, and overflow cases\" {\n    assert DivErr.Zero == DivErr.Zero\n    assert DivErr.Overflow == DivErr.Overflow\n    assert DivErr.Zero != DivErr.Overflow\n    match safe_div(10, 2) {\n        Ok(v) => {\n            assert v == 5\n        },\n        Err(_) => {\n            assert false\n        },\n    }\n    match safe_div(-7, 2) {\n        Ok(v) => {\n            assert v == -3\n        },\n        Err(_) => {\n            assert false\n        },\n    }\n    match safe_div(0, 5) {\n        Ok(v) => {\n            assert v == 0\n        },\n        Err(_) => {\n            assert false\n        },\n    }\n    let min_i32 = -2147483647 - 1\n    match safe_div(min_i32, 1) {\n        Ok(v) => {\n            assert v == min_i32\n        },\n        Err(_) => {\n            assert false\n        },\n    }\n    match safe_div(min_i32, 2) {\n        Ok(v) => {\n            assert v == -1073741824\n        },\n        Err(_) => {\n            assert false\n        },\n    }\n    match safe_div(5, 0) {\n        Ok(_) => {\n            assert false\n        },\n        Err(e) => {\n            assert e == DivErr.Zero\n        },\n    }\n    match safe_div(0, 0) {\n        Ok(_) => {\n            assert false\n        },\n        Err(e) => {\n            assert e == DivErr.Zero\n        },\n    }\n    match safe_div(min_i32, -1) {\n        Ok(_) => {\n            assert false\n        },\n        Err(e) => {\n            assert e == DivErr.Overflow\n        },\n    }\n}\n",
+      "grade": {
+        "ok": true,
+        "stage": "test",
+        "ms": 19.11,
+        "diag_bytes": 236,
+        "stderr": ""
+      },
+      "audit": {
+        "audited": true,
+        "conversation_id": "917a0da4-08a3-45ca-8881-fb3ab1c6d2a7",
+        "model": "gemini-helium-xhigh",
+        "isolation_ok": true,
+        "violations": [],
+        "turns": 7,
+        "tool_calls_total": 7,
+        "tool_calls_non_finish": 6,
+        "compile_checks": [
+          {
+            "turn": 4,
+            "cmd": "\"cd /tmp/t24-blind-H07_safe_div_result-06e40bca && cat <<'EOF' > task.slime\\npub enum DivErr {\\n    Zero,\\n    Overflow,\\n}\\n\\npub fn safe_d",
+            "exit_ok": false
+          },
+          {
+            "turn": 5,
+            "cmd": "\"cd /tmp/t24-blind-H07_safe_div_result-06e40bca && ./slime test task.slime && ./slime test task.slime --backend jit --jit-verify && ./slime ",
+            "exit_ok": false
+          },
+          {
+            "turn": 6,
+            "cmd": "\"cd /tmp/t24-blind-H07_safe_div_result-06e40bca && ./slime fmt task.slime && ./slime check task.slime && ./slime test task.slime && ./slime ",
+            "exit_ok": true
+          }
+        ],
+        "compile_check_count": 3,
+        "first_compile_ok": false,
+        "input_tokens": 38097,
+        "cache_read_tokens": 127534,
+        "output_tokens": 4982,
+        "uncached_tokens": 43079,
+        "total_billed_tokens": 170613,
+        "task_delta_tokens": 26148,
+        "tool_output_bytes": 12302,
+        "wall_ms_transcript": 30000.0,
+        "slime_guide_called": true,
+        "slime_open_called": false,
+        "slime_query_called": false,
+        "slime_prove_called": false
+      }
+    },
+    {
+      "task": "H08_median_of_three",
+      "agent_wall_ms": 27445.8,
+      "agent_error": null,
+      "agent_finish": {
+        "notes": "Implemented pub fn median3(a: i32, b: i32, c: i32) -> i32 in /tmp/t24-blind-H08_median_of_three-90749f69/task.slime using direct <= comparisons (no sorting or heap allocation). Verified: slime check (0 errors, 0 warnings), slime fmt --check (formatted), explain-allocation (allocation_free=true), and 18 edge-case runs with --backend jit --jit-verify (all 6 permutations, negatives, ties, and i32 min/max bounds).",
+        "status": "ok"
+      },
+      "sol_bytes": 277,
+      "solution_source": "pub fn median3(a: i32, b: i32, c: i32) -> i32 {\n    if a <= b {\n        if b <= c {\n            b\n        } else if a <= c {\n            c\n        } else {\n            a\n        }\n    } else if a <= c {\n        a\n    } else if b <= c {\n        c\n    } else {\n        b\n    }\n}\n",
+      "grade": {
+        "ok": true,
+        "stage": "test",
+        "ms": 16.23,
+        "diag_bytes": 164,
+        "stderr": ""
+      },
+      "audit": {
+        "audited": true,
+        "conversation_id": "73c3ae11-e5d2-4062-aa08-3cb46a0f3750",
+        "model": "gemini-helium-xhigh",
+        "isolation_ok": true,
+        "violations": [],
+        "turns": 6,
+        "tool_calls_total": 6,
+        "tool_calls_non_finish": 5,
+        "compile_checks": [
+          {
+            "turn": 3,
+            "cmd": "\"cd /tmp/t24-blind-H08_median_of_three-90749f69 && cat <<'EOF' > task.slime\\npub fn median3(a: i32, b: i32, c: i32) -> i32 {\\n    if a <= b ",
+            "exit_ok": true
+          },
+          {
+            "turn": 5,
+            "cmd": "\"cd /tmp/t24-blind-H08_median_of_three-90749f69 && for case in \\\\\\n  \\\"1 2 3 2\\\" \\\"1 3 2 2\\\" \\\"2 1 3 2\\\" \\\"2 3 1 2\\\" \\\"3 1 2 2\\\" \\\"3 2 1 2\\\"",
+            "exit_ok": true
+          }
+        ],
+        "compile_check_count": 2,
+        "first_compile_ok": true,
+        "input_tokens": 33912,
+        "cache_read_tokens": 99756,
+        "output_tokens": 4740,
+        "uncached_tokens": 38652,
+        "total_billed_tokens": 138408,
+        "task_delta_tokens": 21715,
+        "tool_output_bytes": 10567,
+        "wall_ms_transcript": 26000.0,
+        "slime_guide_called": true,
+        "slime_open_called": false,
+        "slime_query_called": true,
+        "slime_prove_called": false
+      }
+    },
+    {
+      "task": "H09_weighted_checksum",
+      "agent_wall_ms": 28981.6,
+      "agent_error": null,
+      "agent_finish": {
+        "notes": "Implemented pub fn weighted_sum(xs: [i32; 6], len: usize) -> i32 in /tmp/t24-blind-H09_weighted_checksum-6993ab66/task.slime (clamping loop index at 6usize to stay in bounds, using checked i32 arithmetic and i.to_i32() + 1). Verified with ./slime check task.slime (0 errors, 0 warnings) and ./slime test task.slime (1 passed; 0 failed).",
+        "status": "ok"
+      },
+      "sol_bytes": 601,
+      "solution_source": "pub fn weighted_sum(xs: [i32; 6], len: usize) -> i32 {\n    let mut sum = 0\n    let mut i = 0usize\n    while i < len && i < 6usize {\n        sum = sum + xs[i] * (i.to_i32() + 1)\n        i = i + 1usize\n    }\n    sum\n}\n\ntest \"weighted_sum basic cases\" {\n    assert weighted_sum([1, 2, 3, 4, 5, 6], 0usize) == 0\n    assert weighted_sum([1, 2, 3, 4, 5, 6], 1usize) == 1\n    assert weighted_sum([1, 2, 3, 4, 5, 6], 3usize) == 14\n    assert weighted_sum([1, 2, 3, 4, 5, 6], 6usize) == 91\n    assert weighted_sum([1, 2, 3, 4, 5, 6], 9usize) == 91\n    assert weighted_sum([-2, 3, 0, 5, -1, 4], 6usize) == 43\n}\n",
+      "grade": {
+        "ok": true,
+        "stage": "test",
+        "ms": 12.55,
+        "diag_bytes": 215,
+        "stderr": ""
+      },
+      "audit": {
+        "audited": true,
+        "conversation_id": "cfd37251-862d-49d1-aa8f-a00ccb522400",
+        "model": "gemini-helium-xhigh",
+        "isolation_ok": true,
+        "violations": [],
+        "turns": 5,
+        "tool_calls_total": 5,
+        "tool_calls_non_finish": 4,
+        "compile_checks": [
+          {
+            "turn": 3,
+            "cmd": "\"cd /tmp/t24-blind-H09_weighted_checksum-6993ab66 && cat <<'EOF' > task.slime\\npub fn weighted_sum(xs: [i32; 6], len: usize) -> i32 {\\n    v",
+            "exit_ok": true
+          },
+          {
+            "turn": 4,
+            "cmd": "\"cd /tmp/t24-blind-H09_weighted_checksum-6993ab66 && cat <<'EOF' > task.slime\\npub fn weighted_sum(xs: [i32; 6], len: usize) -> i32 {\\n    l",
+            "exit_ok": true
+          }
+        ],
+        "compile_check_count": 2,
+        "first_compile_ok": true,
+        "input_tokens": 31391,
+        "cache_read_tokens": 79709,
+        "output_tokens": 5241,
+        "uncached_tokens": 36632,
+        "total_billed_tokens": 116341,
+        "task_delta_tokens": 19707,
+        "tool_output_bytes": 12466,
+        "wall_ms_transcript": 28000.0,
+        "slime_guide_called": true,
+        "slime_open_called": false,
+        "slime_query_called": false,
+        "slime_prove_called": false
+      }
+    },
+    {
+      "task": "H10_range_count",
+      "agent_wall_ms": 35776.8,
+      "agent_error": null,
+      "agent_finish": {
+        "notes": "Implemented pub fn count_in(xs: [i32; 6], len: usize, lo: i32, hi: i32) -> i32 in /tmp/t24-blind-H10_range_count-6d2bb7df/task.slime with no todo!() placeholders, clamping len to 6usize to stay in bounds. Verified with ./slime fmt, ./slime check (0 errors, 0 warnings), and ./slime test (1 passed; 0 failed in both default VM and --backend jit --jit-verify).",
+        "status": "completed"
+      },
+      "sol_bytes": 911,
+      "solution_source": "pub fn count_in(xs: [i32; 6], len: usize, lo: i32, hi: i32) -> i32 {\n    let limit: usize = if len > 6usize {\n        6usize\n    } else {\n        len\n    }\n    let mut count: i32 = 0\n    let mut i: usize = 0usize\n    while i < limit {\n        let x = xs[i]\n        if x >= lo && x <= hi {\n            count = count + 1\n        }\n        i = i + 1usize\n    }\n    count\n}\n\ntest \"count_in basic and edge cases\" {\n    let xs = [1, 5, 3, 10, 2, 7]\n    assert count_in(xs, 0usize, 0, 100) == 0\n    assert count_in(xs, 5usize, 2, 5) == 3\n    assert count_in(xs, 6usize, 1, 7) == 5\n    assert count_in(xs, 6usize, 3, 3) == 1\n    assert count_in(xs, 6usize, 8, 2) == 0\n    assert count_in(xs, 3usize, 2, 7) == 2\n    assert count_in(xs, 10usize, 1, 10) == 6\n    let neg = [-5, -1, 0, 1, 5, -2147483647 - 1]\n    assert count_in(neg, 6usize, -5, 0) == 3\n    assert count_in(neg, 6usize, -2147483647 - 1, 2147483647) == 6\n}\n",
+      "grade": {
+        "ok": true,
+        "stage": "test",
+        "ms": 13.81,
+        "diag_bytes": 208,
+        "stderr": ""
+      },
+      "audit": {
+        "audited": true,
+        "conversation_id": "758f4cc9-c6c2-4a0f-8b71-d4fc749293ce",
+        "model": "gemini-helium-xhigh",
+        "isolation_ok": true,
+        "violations": [],
+        "turns": 8,
+        "tool_calls_total": 8,
+        "tool_calls_non_finish": 7,
+        "compile_checks": [
+          {
+            "turn": 3,
+            "cmd": "\"cd /tmp/t24-blind-H10_range_count-6d2bb7df && cat <<'EOF' > task.slime\\npub fn count_in(xs: [i32; 6], len: usize, lo: i32, hi: i32) -> i32 ",
+            "exit_ok": true
+          },
+          {
+            "turn": 5,
+            "cmd": "\"cd /tmp/t24-blind-H10_range_count-6d2bb7df && cat <<'EOF' > task.slime\\npub fn count_in(xs: [i32; 6], len: usize, lo: i32, hi: i32) -> i32 ",
+            "exit_ok": false
+          },
+          {
+            "turn": 6,
+            "cmd": "\"cd /tmp/t24-blind-H10_range_count-6d2bb7df && ./slime test task.slime --backend jit --jit-verify && ./slime fmt --check task.slime && ls -l",
+            "exit_ok": false
+          },
+          {
+            "turn": 7,
+            "cmd": "\"cd /tmp/t24-blind-H10_range_count-6d2bb7df && ./slime fmt task.slime && ./slime check task.slime && ./slime test task.slime && ./slime fmt ",
+            "exit_ok": true
+          }
+        ],
+        "compile_check_count": 4,
+        "first_compile_ok": true,
+        "input_tokens": 39331,
+        "cache_read_tokens": 150487,
+        "output_tokens": 5500,
+        "uncached_tokens": 44831,
+        "total_billed_tokens": 195318,
+        "task_delta_tokens": 27904,
+        "tool_output_bytes": 14146,
+        "wall_ms_transcript": 35000.0,
+        "slime_guide_called": true,
+        "slime_open_called": false,
+        "slime_query_called": false,
+        "slime_prove_called": false
+      }
+    }
+  ],
+  "post_pilot_runs": [
+    {
+      "task": "H01_collatz_steps",
+      "agent_wall_ms": 21362.3,
+      "agent_error": null,
+      "agent_finish": {
+        "notes": "Implemented pub fn collatz_steps(n0: i64) -> i32 in /tmp/t24-blind-H01_collatz_steps-60ec4189/task.slime with inline tests. Verified with ./slime check task.slime (0 errors, 0 warnings) and ./slime test task.slime (1 passed; 0 failed).",
+        "status": "ok"
+      },
+      "sol_bytes": 584,
+      "solution_source": "pub fn collatz_steps(n0: i64) -> i32 {\n    if n0 <= 1i64 {\n        return 0\n    }\n    let mut n = n0\n    let mut steps = 0\n    while n > 1i64 {\n        if n % 2i64 == 0i64 {\n            n = n / 2i64\n        } else {\n            n = n * 3i64 + 1i64\n        }\n        steps = steps + 1\n    }\n    steps\n}\n\ntest \"collatz_steps\" {\n    assert collatz_steps(-5i64) == 0\n    assert collatz_steps(0i64) == 0\n    assert collatz_steps(1i64) == 0\n    assert collatz_steps(2i64) == 1\n    assert collatz_steps(3i64) == 7\n    assert collatz_steps(6i64) == 8\n    assert collatz_steps(27i64) == 111\n}\n",
+      "grade": {
+        "ok": true,
+        "stage": "test",
+        "ms": 13.7,
+        "diag_bytes": 196,
+        "stderr": ""
+      },
+      "audit": {
+        "audited": true,
+        "conversation_id": "5a9f4b7d-6b8e-4d19-872a-60a549446b6b",
+        "model": "gemini-helium-xhigh",
+        "isolation_ok": true,
+        "violations": [],
+        "turns": 3,
+        "tool_calls_total": 4,
+        "tool_calls_non_finish": 3,
+        "compile_checks": [
+          {
+            "turn": 2,
+            "cmd": "\"cd /tmp/t24-blind-H01_collatz_steps-60ec4189 && cat <<'EOF' > task.slime\\npub fn collatz_steps(n0: i64) -> i32 {\\n    if n0 <= 1i64 {\\n    ",
+            "exit_ok": true
+          }
+        ],
+        "compile_check_count": 1,
+        "first_compile_ok": true,
+        "input_tokens": 23548,
+        "cache_read_tokens": 38300,
+        "output_tokens": 3229,
+        "uncached_tokens": 26777,
+        "total_billed_tokens": 65077,
+        "task_delta_tokens": 9782,
+        "tool_output_bytes": 4829,
+        "wall_ms_transcript": 21000.0,
+        "slime_guide_called": true,
+        "slime_open_called": false,
+        "slime_query_called": false,
+        "slime_prove_called": false
+      }
+    },
+    {
+      "task": "H02_hamming_dist",
+      "agent_wall_ms": 22389.7,
+      "agent_error": null,
+      "agent_finish": {
+        "notes": "Implemented pub fn hamming(a: u32, b: u32) -> i32 in task.slime with inline unit tests. Verified with ./slime check task.slime (0 errors, 0 warnings) and ./slime test task.slime on both default VM and JIT backends (1 passed, 0 failed).",
+        "status": "completed"
+      },
+      "sol_bytes": 573,
+      "solution_source": "pub fn hamming(a: u32, b: u32) -> i32 {\n    let mut x = a ^ b\n    let mut count = 0\n    while x != 0u32 {\n        count = count + (x & 1u32).to_i32()\n        x = x >> 1u32\n    }\n    count\n}\n\ntest \"hamming distance\" {\n    assert hamming(0u32, 0u32) == 0\n    assert hamming(0u32, 1u32) == 1\n    assert hamming(1u32, 4u32) == 2\n    assert hamming(0b1010u32, 0b0101u32) == 4\n    assert hamming(0u32, 0xFFFFFFFFu32) == 32\n    assert hamming(0xFFFFFFFFu32, 0xFFFFFFFFu32) == 0\n    assert hamming(0xAAAAAAAAu32, 0x55555555u32) == 32\n    assert hamming(0x80000000u32, 0u32) == 1\n}\n",
+      "grade": {
+        "ok": true,
+        "stage": "test",
+        "ms": 15.29,
+        "diag_bytes": 197,
+        "stderr": ""
+      },
+      "audit": {
+        "audited": true,
+        "conversation_id": "79f35680-7461-4c5d-855a-ce217cf5acd4",
+        "model": "gemini-helium-xhigh",
+        "isolation_ok": true,
+        "violations": [],
+        "turns": 4,
+        "tool_calls_total": 4,
+        "tool_calls_non_finish": 3,
+        "compile_checks": [
+          {
+            "turn": 3,
+            "cmd": "\"cd /tmp/t24-blind-H02_hamming_dist-78cfcff0 && ./slime check task.slime && ./slime test task.slime && ./slime test task.slime --backend jit",
+            "exit_ok": true
+          }
+        ],
+        "compile_check_count": 1,
+        "first_compile_ok": true,
+        "input_tokens": 27597,
+        "cache_read_tokens": 57238,
+        "output_tokens": 2978,
+        "uncached_tokens": 30575,
+        "total_billed_tokens": 87813,
+        "task_delta_tokens": 13595,
+        "tool_output_bytes": 4689,
+        "wall_ms_transcript": 22000.0,
+        "slime_guide_called": true,
+        "slime_open_called": false,
+        "slime_query_called": false,
+        "slime_prove_called": false
+      }
+    },
+    {
+      "task": "H03_is_power_of_two",
+      "agent_wall_ms": 23410.8,
+      "agent_error": null,
+      "agent_finish": {
+        "notes": "Implemented pub fn is_pow2(x: i32) -> bool in task.slime with early return for x <= 0 (avoiding checked subtraction overflow on i32::MIN) and (x & (x - 1)) == 0. Verified with ./slime check task.slime (0 errors, 0 warnings) and ./slime test task.slime (1 passed; 0 failed).",
+        "status": "ok"
+      },
+      "sol_bytes": 461,
+      "solution_source": "pub fn is_pow2(x: i32) -> bool {\n    if x <= 0 {\n        return false\n    }\n    (x & (x - 1)) == 0\n}\n\ntest \"is_pow2\" {\n    assert !is_pow2(-2147483647 - 1)\n    assert !is_pow2(-4)\n    assert !is_pow2(-1)\n    assert !is_pow2(0)\n    assert is_pow2(1)\n    assert is_pow2(2)\n    assert !is_pow2(3)\n    assert is_pow2(4)\n    assert !is_pow2(6)\n    assert is_pow2(1024)\n    assert is_pow2(1073741824)\n    assert !is_pow2(1073741823)\n    assert !is_pow2(2147483647)\n}\n",
+      "grade": {
+        "ok": true,
+        "stage": "test",
+        "ms": 14.32,
+        "diag_bytes": 194,
+        "stderr": ""
+      },
+      "audit": {
+        "audited": true,
+        "conversation_id": "eaf165df-2dd1-4d0d-990c-b303ee1d32f5",
+        "model": "gemini-helium-xhigh",
+        "isolation_ok": true,
+        "violations": [],
+        "turns": 4,
+        "tool_calls_total": 4,
+        "tool_calls_non_finish": 3,
+        "compile_checks": [
+          {
+            "turn": 3,
+            "cmd": "\"cd /tmp/t24-blind-H03_is_power_of_two-5eb22411 && ./slime check task.slime && ./slime test task.slime\"",
+            "exit_ok": true
+          }
+        ],
+        "compile_check_count": 1,
+        "first_compile_ok": true,
+        "input_tokens": 27177,
+        "cache_read_tokens": 56961,
+        "output_tokens": 2742,
+        "uncached_tokens": 29919,
+        "total_billed_tokens": 86880,
+        "task_delta_tokens": 12928,
+        "tool_output_bytes": 4597,
+        "wall_ms_transcript": 23000.0,
+        "slime_guide_called": true,
+        "slime_open_called": false,
+        "slime_query_called": false,
+        "slime_prove_called": false
+      }
+    },
+    {
+      "task": "H04_dot_product_2d",
+      "agent_wall_ms": 19775.0,
+      "agent_error": null,
+      "agent_finish": {
+        "notes": "Implemented H04_dot_product_2d in /tmp/t24-blind-H04_dot_product_2d-327173bf/task.slime with @copy pub struct V2, pub fn dot, pub fn norm2, and an inline test. Verified with ./slime check task.slime (0 errors, 0 warnings) and ./slime test task.slime (1 passed; 0 failed) in 3 tool calls.",
+        "status": "ok"
+      },
+      "sol_bytes": 405,
+      "solution_source": "@copy\npub struct V2 { pub x: i32, pub y: i32 }\n\npub fn dot(a: V2, b: V2) -> i32 {\n    a.x * b.x + a.y * b.y\n}\n\npub fn norm2(a: V2) -> i32 {\n    dot(a, a)\n}\n\ntest \"dot and norm2\" {\n    let a = V2 { x: 3, y: 4 }\n    let b = V2 { x: -2, y: 5 }\n    assert dot(a, b) == 14\n    assert norm2(a) == 25\n    assert norm2(b) == 29\n    assert dot(V2 { x: 0, y: 0 }, a) == 0\n    assert norm2(V2 { x: 0, y: 0 }) == 0\n}\n",
+      "grade": {
+        "ok": true,
+        "stage": "test",
+        "ms": 22.99,
+        "diag_bytes": 198,
+        "stderr": ""
+      },
+      "audit": {
+        "audited": true,
+        "conversation_id": "f7346181-1494-4371-8cf5-f35aa14fe2d9",
+        "model": "gemini-helium-xhigh",
+        "isolation_ok": true,
+        "violations": [],
+        "turns": 4,
+        "tool_calls_total": 4,
+        "tool_calls_non_finish": 3,
+        "compile_checks": [
+          {
+            "turn": 3,
+            "cmd": "\"cd /tmp/t24-blind-H04_dot_product_2d-327173bf && ./slime check task.slime && ./slime test task.slime\"",
+            "exit_ok": true
+          }
+        ],
+        "compile_check_count": 1,
+        "first_compile_ok": true,
+        "input_tokens": 12265,
+        "cache_read_tokens": 71159,
+        "output_tokens": 2375,
+        "uncached_tokens": 14640,
+        "total_billed_tokens": 85799,
+        "task_delta_tokens": 12148,
+        "tool_output_bytes": 4603,
+        "wall_ms_transcript": 19000.0,
+        "slime_guide_called": true,
+        "slime_open_called": false,
+        "slime_query_called": false,
+        "slime_prove_called": false
+      }
+    },
+    {
+      "task": "H05_sat_counter",
+      "agent_wall_ms": 36088.5,
+      "agent_error": null,
+      "agent_finish": {
+        "notes": "Implemented pub fn sat_step(c: i32, taken: bool) -> i32 in /tmp/t24-blind-H05_sat_counter-9d17aa12/task.slime with overflow-safe clamping to [0, 3] and inline tests. Verified with ./slime check task.slime (0 errors, 0 warnings) and ./slime test task.slime (1 passed; 0 failed).",
+        "status": "completed"
+      },
+      "sol_bytes": 852,
+      "solution_source": "pub fn sat_step(c: i32, taken: bool) -> i32 {\n    if taken {\n        if c >= 3 { return 3 }\n        if c < 0 { return 0 }\n        return c + 1\n    }\n    if c <= 0 { return 0 }\n    if c > 3 { return 3 }\n    c - 1\n}\n\ntest \"sat_step transitions and clamping\" {\n    assert sat_step(0, false) == 0\n    assert sat_step(0, true) == 1\n    assert sat_step(1, false) == 0\n    assert sat_step(1, true) == 2\n    assert sat_step(2, false) == 1\n    assert sat_step(2, true) == 3\n    assert sat_step(3, false) == 2\n    assert sat_step(3, true) == 3\n    assert sat_step(-5, false) == 0\n    assert sat_step(-5, true) == 0\n    assert sat_step(-1, true) == 0\n    assert sat_step(4, false) == 3\n    assert sat_step(5, false) == 3\n    assert sat_step(5, true) == 3\n    assert sat_step(2147483647, true) == 3\n    assert sat_step((-2147483647).wrapping_sub(1), false) == 0\n}\n",
+      "grade": {
+        "ok": true,
+        "stage": "test",
+        "ms": 39.38,
+        "diag_bytes": 212,
+        "stderr": ""
+      },
+      "audit": {
+        "audited": true,
+        "conversation_id": "25225671-804f-426c-8724-9b2ca2f025da",
+        "model": "gemini-helium-xhigh",
+        "isolation_ok": true,
+        "violations": [],
+        "turns": 4,
+        "tool_calls_total": 4,
+        "tool_calls_non_finish": 3,
+        "compile_checks": [
+          {
+            "turn": 3,
+            "cmd": "\"cd /tmp/t24-blind-H05_sat_counter-9d17aa12 && ./slime check task.slime && ./slime test task.slime\"",
+            "exit_ok": true
+          }
+        ],
+        "compile_check_count": 1,
+        "first_compile_ok": true,
+        "input_tokens": 27619,
+        "cache_read_tokens": 61649,
+        "output_tokens": 5465,
+        "uncached_tokens": 33084,
+        "total_billed_tokens": 94733,
+        "task_delta_tokens": 16099,
+        "tool_output_bytes": 4623,
+        "wall_ms_transcript": 34000.0,
+        "slime_guide_called": true,
+        "slime_open_called": false,
+        "slime_query_called": false,
+        "slime_prove_called": false
+      }
+    },
+    {
+      "task": "H06_enum_traffic_next",
+      "agent_wall_ms": 19114.7,
+      "agent_error": null,
+      "agent_finish": {
+        "notes": "Implemented pub enum Light (@copy for ==/!=) and pub fn next_light in /tmp/t24-blind-H06_enum_traffic_next-d7ac00a7/task.slime with exhaustive match Red -> Green -> Yellow -> Red and an inline test. Verified with ./slime check task.slime (0 errors, 0 warnings) and ./slime test task.slime (1 passed; 0 failed).",
+        "status": "completed"
+      },
+      "sol_bytes": 479,
+      "solution_source": "@copy\npub enum Light {\n    Red,\n    Yellow,\n    Green,\n}\n\npub fn next_light(l: Light) -> Light {\n    match l {\n        Light.Red => Light.Green,\n        Light.Green => Light.Yellow,\n        Light.Yellow => Light.Red,\n    }\n}\n\ntest \"next_light cycles Red -> Green -> Yellow -> Red\" {\n    assert next_light(Light.Red) == Light.Green\n    assert next_light(Light.Green) == Light.Yellow\n    assert next_light(Light.Yellow) == Light.Red\n    assert next_light(Light.Red) != Light.Red\n}\n",
+      "grade": {
+        "ok": true,
+        "stage": "test",
+        "ms": 124.59,
+        "diag_bytes": 238,
+        "stderr": ""
+      },
+      "audit": {
+        "audited": true,
+        "conversation_id": "b326013b-8431-4e46-bb27-914778ff2f52",
+        "model": "gemini-helium-xhigh",
+        "isolation_ok": true,
+        "violations": [],
+        "turns": 4,
+        "tool_calls_total": 4,
+        "tool_calls_non_finish": 3,
+        "compile_checks": [
+          {
+            "turn": 3,
+            "cmd": "\"cd /tmp/t24-blind-H06_enum_traffic_next-d7ac00a7 && ./slime check task.slime && ./slime test task.slime\"",
+            "exit_ok": true
+          }
+        ],
+        "compile_check_count": 1,
+        "first_compile_ok": true,
+        "input_tokens": 26968,
+        "cache_read_tokens": 56999,
+        "output_tokens": 2541,
+        "uncached_tokens": 29509,
+        "total_billed_tokens": 86508,
+        "task_delta_tokens": 12519,
+        "tool_output_bytes": 4637,
+        "wall_ms_transcript": 18000.0,
+        "slime_guide_called": true,
+        "slime_open_called": false,
+        "slime_query_called": false,
+        "slime_prove_called": false
+      }
+    },
+    {
+      "task": "H07_safe_div_result",
+      "agent_wall_ms": 27476.5,
+      "agent_error": null,
+      "agent_finish": {
+        "notes": "Implemented DivErr (@copy, supports ==) and safe_div in /tmp/t24-blind-H07_safe_div_result-cf899782/task.slime; slime check passed with 0 errors and 0 warnings, and slime test passed (1 passed, 0 failed).",
+        "status": "ok"
+      },
+      "sol_bytes": 1308,
+      "solution_source": "@copy\npub enum DivErr { Zero, Overflow }\n\npub fn safe_div(a: i32, b: i32) -> Result<i32, DivErr> {\n    if b == 0 {\n        return Err(DivErr.Zero)\n    }\n    let min_i32 = -2147483647 - 1\n    if a == min_i32 && b == -1 {\n        return Err(DivErr.Overflow)\n    }\n    Ok(a / b)\n}\n\ntest \"safe_div handles normal division, zero, and overflow\" {\n    assert DivErr.Zero == DivErr.Zero\n    assert DivErr.Overflow == DivErr.Overflow\n    assert DivErr.Zero != DivErr.Overflow\n\n    match safe_div(10, 2) {\n        Ok(v) => { assert v == 5 },\n        Err(_) => { assert false },\n    }\n    match safe_div(-10, 3) {\n        Ok(v) => { assert v == -3 },\n        Err(_) => { assert false },\n    }\n    match safe_div(0, -5) {\n        Ok(v) => { assert v == 0 },\n        Err(_) => { assert false },\n    }\n    match safe_div(10, 0) {\n        Ok(_) => { assert false },\n        Err(e) => { assert e == DivErr.Zero },\n    }\n    let min_i32 = -2147483647 - 1\n    match safe_div(min_i32, -1) {\n        Ok(_) => { assert false },\n        Err(e) => { assert e == DivErr.Overflow },\n    }\n    match safe_div(min_i32, 1) {\n        Ok(v) => { assert v == min_i32 },\n        Err(_) => { assert false },\n    }\n    match safe_div(2147483647, -1) {\n        Ok(v) => { assert v == -2147483647 },\n        Err(_) => { assert false },\n    }\n}\n",
+      "grade": {
+        "ok": true,
+        "stage": "test",
+        "ms": 12.97,
+        "diag_bytes": 239,
+        "stderr": ""
+      },
+      "audit": {
+        "audited": true,
+        "conversation_id": "57f3b49a-e09c-4ea3-a79b-3cafb4708629",
+        "model": "gemini-helium-xhigh",
+        "isolation_ok": true,
+        "violations": [],
+        "turns": 4,
+        "tool_calls_total": 4,
+        "tool_calls_non_finish": 3,
+        "compile_checks": [
+          {
+            "turn": 3,
+            "cmd": "\"cd /tmp/t24-blind-H07_safe_div_result-cf899782 && ./slime check task.slime && ./slime test task.slime\"",
+            "exit_ok": true
+          }
+        ],
+        "compile_check_count": 1,
+        "first_compile_ok": true,
+        "input_tokens": 12749,
+        "cache_read_tokens": 76004,
+        "output_tokens": 4851,
+        "uncached_tokens": 17600,
+        "total_billed_tokens": 93604,
+        "task_delta_tokens": 15113,
+        "tool_output_bytes": 4642,
+        "wall_ms_transcript": 27000.0,
+        "slime_guide_called": true,
+        "slime_open_called": false,
+        "slime_query_called": false,
+        "slime_prove_called": false
+      }
+    },
+    {
+      "task": "H08_median_of_three",
+      "agent_wall_ms": 22615.3,
+      "agent_error": null,
+      "agent_finish": {
+        "notes": "Implemented pub fn median3(a: i32, b: i32, c: i32) -> i32 in task.slime with no allocation or arithmetic overflow risk, verified with ./slime check (0 errors, 0 warnings) and ./slime test (2 passed, 0 failed).",
+        "status": "ok"
+      },
+      "sol_bytes": 906,
+      "solution_source": "pub fn median3(a: i32, b: i32, c: i32) -> i32 {\n    if (a <= b && b <= c) || (c <= b && b <= a) {\n        return b\n    }\n    if (b <= a && a <= c) || (c <= a && a <= b) {\n        return a\n    }\n    c\n}\n\ntest \"median3 permutations\" {\n    assert median3(1, 2, 3) == 2\n    assert median3(1, 3, 2) == 2\n    assert median3(2, 1, 3) == 2\n    assert median3(2, 3, 1) == 2\n    assert median3(3, 1, 2) == 2\n    assert median3(3, 2, 1) == 2\n}\n\ntest \"median3 duplicates and extremes\" {\n    assert median3(5, 5, 5) == 5\n    assert median3(1, 1, 2) == 1\n    assert median3(1, 2, 1) == 1\n    assert median3(2, 1, 1) == 1\n    assert median3(2, 2, 1) == 2\n    assert median3(2, 1, 2) == 2\n    assert median3(1, 2, 2) == 2\n    let min_i = -2147483647 - 1\n    let max_i = 2147483647\n    assert median3(min_i, 0, max_i) == 0\n    assert median3(max_i, min_i, max_i) == max_i\n    assert median3(min_i, max_i, min_i) == min_i\n}\n",
+      "grade": {
+        "ok": true,
+        "stage": "test",
+        "ms": 53.66,
+        "diag_bytes": 261,
+        "stderr": ""
+      },
+      "audit": {
+        "audited": true,
+        "conversation_id": "ea6d54bc-5632-4980-90a7-6d7edcc4e4b9",
+        "model": "gemini-helium-xhigh",
+        "isolation_ok": true,
+        "violations": [],
+        "turns": 4,
+        "tool_calls_total": 4,
+        "tool_calls_non_finish": 3,
+        "compile_checks": [
+          {
+            "turn": 3,
+            "cmd": "\"cd /tmp/t24-blind-H08_median_of_three-8a8059a6 && cat <<'EOF' > task.slime\\npub fn median3(a: i32, b: i32, c: i32) -> i32 {\\n    if (a <= b",
+            "exit_ok": true
+          }
+        ],
+        "compile_check_count": 1,
+        "first_compile_ok": true,
+        "input_tokens": 13001,
+        "cache_read_tokens": 67553,
+        "output_tokens": 3153,
+        "uncached_tokens": 16154,
+        "total_billed_tokens": 83707,
+        "task_delta_tokens": 14043,
+        "tool_output_bytes": 5246,
+        "wall_ms_transcript": 20000.0,
+        "slime_guide_called": true,
+        "slime_open_called": false,
+        "slime_query_called": false,
+        "slime_prove_called": false
+      }
+    },
+    {
+      "task": "H09_weighted_checksum",
+      "agent_wall_ms": 29792.8,
+      "agent_error": null,
+      "agent_finish": {
+        "notes": "Implemented pub fn weighted_sum(xs: [i32; 6], len: usize) -> i32 in /tmp/t24-blind-H09_weighted_checksum-d4e72693/task.slime with clamping for len > 6, inline test coverage, and zero todo!() placeholders. Verified with ./slime check task.slime (0 errors, 0 warnings) and ./slime test task.slime (1 passed; 0 failed).",
+        "status": "ok"
+      },
+      "sol_bytes": 602,
+      "solution_source": "pub fn weighted_sum(xs: [i32; 6], len: usize) -> i32 {\n    let limit = if len < 6usize { len } else { 6usize }\n    let mut sum: i32 = 0\n    for i in 0usize..limit {\n        let weight = i.to_i32() + 1\n        sum = sum + xs[i] * weight\n    }\n    sum\n}\n\ntest \"weighted_sum\" {\n    let xs = [1, 2, 3, 4, 5, 6]\n    assert weighted_sum(xs, 0usize) == 0\n    assert weighted_sum(xs, 1usize) == 1\n    assert weighted_sum(xs, 3usize) == 14\n    assert weighted_sum(xs, 6usize) == 91\n    assert weighted_sum(xs, 10usize) == 91\n\n    let mixed = [2, -3, 4, 99, 99, 99]\n    assert weighted_sum(mixed, 3usize) == 8\n}\n",
+      "grade": {
+        "ok": true,
+        "stage": "test",
+        "ms": 12.5,
+        "diag_bytes": 203,
+        "stderr": ""
+      },
+      "audit": {
+        "audited": true,
+        "conversation_id": "c4376dc9-84de-46fd-b016-913960433ea5",
+        "model": "gemini-helium-xhigh",
+        "isolation_ok": true,
+        "violations": [],
+        "turns": 5,
+        "tool_calls_total": 5,
+        "tool_calls_non_finish": 4,
+        "compile_checks": [
+          {
+            "turn": 4,
+            "cmd": "\"cd /tmp/t24-blind-H09_weighted_checksum-d4e72693 && ./slime check task.slime && ./slime test task.slime\"",
+            "exit_ok": true
+          }
+        ],
+        "compile_check_count": 1,
+        "first_compile_ok": true,
+        "input_tokens": 14358,
+        "cache_read_tokens": 92378,
+        "output_tokens": 5148,
+        "uncached_tokens": 19506,
+        "total_billed_tokens": 111884,
+        "task_delta_tokens": 17406,
+        "tool_output_bytes": 5254,
+        "wall_ms_transcript": 29000.0,
+        "slime_guide_called": true,
+        "slime_open_called": false,
+        "slime_query_called": false,
+        "slime_prove_called": false
+      }
+    },
+    {
+      "task": "H10_range_count",
+      "agent_wall_ms": 22884.5,
+      "agent_error": null,
+      "agent_finish": {
+        "notes": "Implemented pub fn count_in(xs: [i32; 6], len: usize, lo: i32, hi: i32) -> i32 in task.slime with an inline unit test. Verified with ./slime check task.slime (0 errors, 0 warnings) and ./slime test task.slime (1 passed, 0 failed) in 3 tool calls.",
+        "status": "ok"
+      },
+      "sol_bytes": 658,
+      "solution_source": "pub fn count_in(xs: [i32; 6], len: usize, lo: i32, hi: i32) -> i32 {\n    let mut count: i32 = 0\n    for i in 0usize..len {\n        let v = xs[i]\n        if v >= lo && v <= hi {\n            count = count + 1\n        }\n    }\n    count\n}\n\ntest \"count_in\" {\n    let xs: [i32; 6] = [-5, 0, 3, 7, 10, 12]\n    assert count_in(xs, 0usize, -100, 100) == 0\n    assert count_in(xs, 6usize, 0, 10) == 4\n    assert count_in(xs, 4usize, 0, 10) == 3\n    assert count_in(xs, 6usize, 10, 0) == 0\n    assert count_in(xs, 6usize, 3, 3) == 1\n    assert count_in(xs, 6usize, -5, -5) == 1\n    let dups: [i32; 6] = [2, 2, 2, 9, 2, 2]\n    assert count_in(dups, 6usize, 2, 2) == 5\n}\n",
+      "grade": {
+        "ok": true,
+        "stage": "test",
+        "ms": 15.95,
+        "diag_bytes": 187,
+        "stderr": ""
+      },
+      "audit": {
+        "audited": true,
+        "conversation_id": "93e26a97-8fe0-40bb-ad65-2ef7527c8ed2",
+        "model": "gemini-helium-xhigh",
+        "isolation_ok": true,
+        "violations": [],
+        "turns": 4,
+        "tool_calls_total": 4,
+        "tool_calls_non_finish": 3,
+        "compile_checks": [
+          {
+            "turn": 3,
+            "cmd": "\"cd /tmp/t24-blind-H10_range_count-7b2acece && ./slime check task.slime && ./slime test task.slime\"",
+            "exit_ok": true
+          }
+        ],
+        "compile_check_count": 1,
+        "first_compile_ok": true,
+        "input_tokens": 11030,
+        "cache_read_tokens": 74585,
+        "output_tokens": 3526,
+        "uncached_tokens": 14556,
+        "total_billed_tokens": 89141,
+        "task_delta_tokens": 12458,
+        "tool_output_bytes": 4598,
+        "wall_ms_transcript": 21000.0,
+        "slime_guide_called": true,
+        "slime_open_called": false,
+        "slime_query_called": false,
+        "slime_prove_called": false
+      }
+    }
+  ]
+}
