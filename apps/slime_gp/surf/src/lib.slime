@@ -44,7 +44,7 @@ pub fn v_leaf(@location(0) p: vec3, @location(1) e: vec2, @location(2) uv: vec2,
     let w = w0 + vec3(sin(t) + 0.4 * sin(t * 3.1 + p.y * 2.0), 0.15 * sin(t * 2.3 + p.x), 0.6 * cos(t * 0.83 + p.y)) * k2
     let a = frame.now * vec4(w, 1.0)
     let b = frame.was * vec4(w, 1.0)
-    Vary { clip: frame.vp * vec4(w, 1.0), w: w, n: turned(i, unoct(e)), uv: uv, c: vec4(c.xyz * mix(vec3(0.75 + 0.25 * i.c0.y), i.c0.xyz, step(abs(m.x * 255.0 - 5.0), 1.5)), c.w), m: m, now: a.xyw, was: b.xyw }
+    Vary { clip: frame.vp * vec4(w, 1.0), w: w, n: turned(i, unoct(e)), uv: uv, c: vec4(c.xyz * mix(vec3(0.75 + 0.25 * i.c0.y), i.c0.xyz, step(abs(abs(m.x * 255.0 - 5.0) - 1.0), 0.5)), c.w), m: m, now: a.xyw, was: b.xyw }
 }
 @gpu(vertex)
 pub fn v_car(@location(0) p: vec3, @location(1) e: vec2, @location(2) uv: vec2, @location(3) c: vec4, @location(4) m: vec4,
@@ -123,6 +123,8 @@ fn finish(fr: Frame, s: Surf, w: vec3, shade: f32, lamp: vec3, far: vec3, back: 
     Left { hdr: vec4(c, s01(lum(amb) / max(lum(c), 0.0001))), nrm: vec4(oct(s.n), s.rough, lum(e)), vel: motion(now, was) }
 }
 
+/// The part after the point, also below zero.
+fn wrap01(x: f32) -> f32 { x - floor(x) }
 /// One lamp's light on a surface.
 fn lamp_on(s: Surf, v: vec3, w: vec3, a: Lamp) -> vec3 {
     let d = a.p.xyz - w
@@ -150,12 +152,23 @@ fn style_of(k: f32) -> Style {
     if k < 7.5 { return Style { cell: vec2(4.4, 4.4), win: vec2(3.9, 3.0), low: 0.25, arch: 0.0, trim: 0.3, rail: 0.0, shut: 0.0, bars: 1.0 } }
     Style { cell: vec2(4.2, 3.2), win: vec2(3.9, 2.3), low: 0.1, arch: 0.0, trim: 0.0, rail: 1.0, shut: 0.0, bars: 1.0 }
 }
+/// Which walls have shops at the foot, and the colour of each shop's board.
+fn has_shop(uv: vec2, seed: f32, kind: f32) -> bool { uv.y < 4.4 && hash1(seed + 3.7) < 0.75 && kind < 5.5 && kind > 0.5 }
+fn shop_tint(one: f32, seed: f32) -> vec3 {
+    let k = hash(vec2(one, seed))
+    if k < 0.20 { return vec3(0.012, 0.024, 0.062) }
+    if k < 0.40 { return vec3(0.010, 0.046, 0.028) }
+    if k < 0.56 { return vec3(0.105, 0.012, 0.017) }
+    if k < 0.74 { return vec3(0.014, 0.013, 0.013) }
+    if k < 0.88 { return vec3(0.52, 0.46, 0.35) }
+    vec3(0.015, 0.085, 0.095)
+}
 /// A wall with windows, and rooms behind them that stay put as you pass.
 /// uv is metres along the wall and up from its foot.
 fn facade(fr: Frame, s0: Surf, w: vec3, v: vec3, uv: vec2, m: vec4, nz: vec4, px: vec2) -> Surf {
     let mut s = s0
     let seed = floor(m.w * 255.0 + 0.5)
-    let shop = uv.y < 4.4 && hash1(seed + 3.7) < 0.75 && m.y * 255.0 < 5.5 && m.y * 255.0 > 0.5
+    let shop = has_shop(uv, seed, m.y * 255.0)
     let kind = if shop { 7.0 } else { floor(m.y * 255.0 + 0.5) }
     let t = style_of(kind)
     let q = uv / t.cell
@@ -226,10 +239,26 @@ fn facade(fr: Frame, s0: Surf, w: vec3, v: vec3, uv: vec2, m: vec4, nz: vec4, px
         s.rough = mix(s.rough, 0.5, bars)
     }
     if shop {
+        // The board over the windows, in one of the colours sign painters like,
+        // and an awning under some of them.
+        let one = floor(uv.x / 8.8)
+        let hue = shop_tint(one, seed)
         let sign = stripe(uv.y - 3.75, 0.36, px.y)
-        let hue = cos(vec3(0.0, 2.1, 4.2) + vec3(hash(vec2(id.x, seed)) * 6.28)) * 0.5 + vec3(0.5)
-        s.alb = mix(s.alb, hue * 0.35 + vec3(0.04), sign)
-        s.emit = s.emit + hue * (sign * fr.sunc.w * 1.2 * step(0.35, r.x)) * (0.4 + 0.6 * step(0.5, fract(uv.x * 0.9 + r.x)))
+        let edge = stripe(uv.y - 4.08, 0.025, px.y) + stripe(uv.y - 3.42, 0.025, px.y)
+        s.alb = mix(s.alb, hue, sign)
+        s.alb = mix(s.alb, vec3(0.42, 0.32, 0.15), s01(edge) * near)
+        s.emit = s.emit * (1.0 - sign)
+        s.rough = mix(s.rough, 0.35, sign)
+        if hash(vec2(one, seed + 5.0)) > 0.45 {
+            let drop = 2.72 + 0.05 * abs(sin(uv.x * 8.0))
+            let awn = past(uv.y - drop, px.y) * past(3.39 - uv.y, px.y) * past(4.05 - abs(fract(uv.x / 8.8) * 8.8 - 4.4), px.x)
+            let cloth = mix(hue * 1.6 + vec3(0.02), vec3(0.62, 0.59, 0.52), mix(0.5, step(0.5, fract(uv.x * 1.9)), near)) * (0.55 + 0.45 * s01((uv.y - 2.7) * 1.6))
+            s.alb = mix(s.alb, cloth, awn)
+            s.emit = s.emit * (1.0 - awn)
+            s.rough = mix(s.rough, 0.9, awn)
+            s.f0 = mix(s.f0, 0.03, awn)
+            s.n = (s.n + vec3(0.0, 0.9 * awn, 0.0)).normalize()
+        }
     }
     s
 }
@@ -274,6 +303,31 @@ pub fn f_world(i: Vary, @binding(0, 0) @uniform frame: Frame,
         }
         s.alb = s.alb * (0.74 + 0.30 * nz.x + 0.16 * big.x + 0.06 * fine.y) * mix(0.70, 1.0, ramp(0.0, 3.0, i.uv.y + big.w * 2.0))
         s = facade(frame, s, i.w, v, i.uv, i.m, nz, px)
+        let seed = floor(i.m.w * 255.0 + 0.5)
+        if has_shop(i.uv, seed, i.m.y * 255.0) && abs(i.uv.y - 3.75) < 0.30 {
+            let one = floor(i.uv.x / 8.8)
+            let k = (140u32 + (hash(vec2(one + 0.5, seed)) * 15.99).to_u32()) * 24u32
+            let head = words[k]
+            let wide = (head >> 8u32).to_f32() / 64.0
+            let x = (fract(i.uv.x / 8.8) - 0.5) * 8.8 / 0.44 + wide * 0.5
+            let y = (i.uv.y - 3.75) / 0.44 + 0.5
+            let mut sd = 0.0
+            if x > -0.1 && x < wide + 0.1 {
+                for j in 0u32..head & 255u32 {
+                    let g = words[k + 1u32 + j]
+                    let x0 = ((g >> 8u32) & 4095u32).to_f32() / 64.0
+                    let x1 = x0 + (g >> 20u32).to_f32() / 64.0
+                    if x >= x0 - 0.06 && x < x1 + 0.06 {
+                        let c = vec2((g & 7u32).to_f32(), ((g >> 3u32) & 31u32).to_f32())
+                        sd = max(sd, font_map.sample_level(edge_samp, (c + vec2(0.125 + (x - x0) * 0.75, 0.875 - y * 0.75)) * 0.125, 0.0).x)
+                    }
+                }
+            }
+            let ink = s01((sd - 0.5) / max(max(px.x, px.y) / 0.44 * 1.7, 0.04) + 0.5)
+            let gold = if lum(s.alb) > 0.2 { vec3(0.03, 0.03, 0.035) } else { vec3(0.70, 0.56, 0.30) }
+            s.alb = mix(s.alb, gold, ink)
+            s.emit = s.emit + vec3(1.0, 0.80, 0.48) * (ink * frame.sunc.w * 2.2)
+        }
     } else if id < 4.5 {
         // Stone and brick. p: size of the blocks, q: dirt.
         let size = if i.m.y < 0.2 { vec2(0.9, 0.42) } else if i.m.y < 0.6 { vec2(0.23, 0.077) } else { vec2(1.7, 0.8) }
@@ -352,18 +406,41 @@ pub fn f_world(i: Vary, @binding(0, 0) @uniform frame: Frame,
         // Fence: wires, thinned out into a haze far away.
         let q = spin2(i.uv, 0.7854) * 14.0
         let e = max(px.x, px.y) * 14.0
-        let wire = max(stripe(abs(fract(q.x) - 0.5), 0.045, e), stripe(abs(fract(q.y) - 0.5), 0.045, e))
-        let solid = mix(0.16, wire, s01(1.2 - e * 1.3))
+        let wire = max(stripe(abs(fract(q.x) - 0.5), 0.028, e), stripe(abs(fract(q.y) - 0.5), 0.028, e))
+        let solid = mix(0.10, wire, s01(1.2 - e * 1.3))
         if solid < 0.05 + 0.9 * grain(i.clip.xy, frame.par.z + 3.0) { discard() }
-        s.alb = i.c.xyz
-        s.rough = 0.4
-        s.metal = 0.6
+        s.alb = i.c.xyz * 0.5
+        s.rough = 0.5
+        s.metal = 0.5
     } else if id < 10.5 {
         // Screens and light strips; r picks the pattern.
         let t = frame.cam.w
         let g = floor(i.uv * 6.0)
         let a = sin(g.x * 0.35 + t * 1.7) + sin(g.y * 0.5 - t * 1.1) + sin((g.x + g.y) * 0.22 + t * 0.7)
-        let c = if i.m.w > 0.5 { cos(vec3(0.0, 1.9, 4.1) + vec3(a + t * 0.2)) * 0.5 + vec3(0.5) } else { vec3(1.0) }
+        let mut c = vec3(1.0)
+        if i.m.w > 0.5 {
+            // What the race director shows between two pictures: the name,
+            // with a light running across it.
+            let q = i.uv
+            let slant = q.x - q.y * 0.35
+            c = mix(vec3(0.004, 0.020, 0.012), vec3(0.010, 0.060, 0.026), s01(q.y / 5.4 + 0.25 * sin(slant * 1.1 - t * 0.8)))
+            let beam = exp(-sq((wrap01((slant - t * 2.2) / 14.0) - 0.5) * 9.0))
+            c += vec3(0.02, 0.09, 0.02) * beam
+            let bars = step(q.y, 0.62) + step(4.95, q.y)
+            c = mix(c, mix(vec3(0.13, 0.52, 0.02), vec3(0.42, 0.95, 0.06), step(0.5, fract((q.x + q.y - t * 0.9) / 1.3))), s01(bars))
+            let em = 2.3
+            let x = (q.x - 0.75) / em
+            let y = (q.y - 1.62) / em
+            let g = if x < 0.79 { 28.0 } else if x < 1.58 { 21.0 } else if x < 1.74 { 18.0 } else if x < 2.74 { 22.0 } else { 14.0 }
+            let x0 = if x < 0.79 { 0.0 } else if x < 1.58 { 0.79 } else if x < 1.74 { 1.58 } else if x < 2.74 { 1.74 } else { 2.74 }
+            if x > 0.0 && x < 3.53 && y > 0.0 && y < 1.0 {
+                let cell = vec2(g - 8.0 * floor(g * 0.125), floor(g * 0.125))
+                let sd = font_map.sample_level(edge_samp, (cell + vec2(0.125 + (x - x0) * 0.75, 0.875 - y * 0.75)) * 0.125, 0.0).x
+                c = mix(c, vec3(0.80, 0.95, 0.78) * (0.75 + 0.6 * beam), s01((sd - 0.40) / max(px.x / em * 1.7, 0.03) + 0.5))
+            }
+            let dots = (fract(q * 24.0) - vec2(0.5)).len()
+            c = c * mix(0.62, 1.35 * ramp(0.62, 0.30, dots), s01(1.4 - max(px.x, px.y) * 40.0))
+        }
         s.alb = i.c.xyz * 0.2
         s.emit = i.c.xyz * c * (i.m.y * 14.0)
         s.rough = 0.3
@@ -569,18 +646,20 @@ pub fn f_leaf(i: Vary, @binding(0, 0) @uniform frame: Frame, @binding(1, 0) nois
     @binding(3, 1) @storage(read) lamps: [Lamp], @binding(3, 2) @storage(read) cells: [u32]) -> Left {
     let v = (frame.cam.xyz - i.w).normalize()
     let leaf = leaf_map.sample(tile_samp, i.uv)
-    let bark = noise_map.sample(tile_samp, i.uv * vec2(1.3, 0.35))
     let id = i.m.x * 255.0
     let leafy = id > 5.5 && id < 6.5
+    // Bark for the trunk; for the crown, patches of older and younger green.
+    let bark = noise_map.sample(tile_samp, if leafy { i.w.xz * 0.11 + vec2(i.w.y * 0.17, i.w.y * 0.07) } else { i.uv * vec2(1.3, 0.35) })
     if leafy && leaf.w < 0.30 + 0.25 * grain(i.clip.xy, frame.par.z) { discard() }
     let mut n = i.n.normalize()
     let shade = sunlit(frame, i.w, n, grain(i.clip.xy, frame.par.z), shadow_map, near_samp)
     let mut s = surf(i.c.xyz, 0.62, n)
     s.ao = i.c.w
     if leafy {
-        s.alb = i.c.xyz * (0.45 + 0.95 * leaf.x) * mix(vec3(1.0), vec3(1.25, 1.05, 0.6), leaf.y * 0.6)
+        let hue = mix(vec3(0.80, 0.98, 1.15), vec3(1.22, 1.02, 0.62), s01(leaf.y * 0.55 + (bark.x - 0.3) * 0.9))
+        s.alb = i.c.xyz * (0.30 + 1.05 * leaf.x) * hue * (0.72 + 0.5 * bark.w)
         s.n = (n + (vec3(leaf.y, leaf.z, leaf.x) - vec3(0.5)) * 0.7).normalize()
-        s.thin = 0.85
+        s.thin = 0.75
     } else {
         s.alb = i.c.xyz * (0.55 + 0.8 * bark.x) * (0.7 + 0.5 * bark.y)
         s.rough = 0.92
@@ -664,13 +743,26 @@ pub fn f_car(i: CarV, @builtin(front_facing) front: bool, @binding(0, 0) @unifor
         let part = floor(i.m.y * 255.0 + 0.5)
         if part > 0.5 && part < 1.5 { c = i.c1.xyz }
         if part > 1.5 && part < 2.5 { c = i.c2.xyz }
+        if part > 4.5 { c = mix(vec3(0.016), i.c2.xyz, past(i.ln.y - 0.90, 0.03)) }
+        else if part > 3.5 { c = i.c0.xyz * 0.9 }
+        else if part > 2.5 {
+            // Wing plates: dark below, the second colour above a slanted edge.
+            let a = if i.l.z < 0.0 { i.l.y - 0.66 + (i.l.z + 2.05) * 0.55 } else { 2.40 - i.l.z + (i.l.y - 0.14) * 1.2 }
+            c = mix(i.c0.xyz * 0.8, i.c1.xyz * 0.9, past(a, e))
+            c = mix(c, i.c2.xyz, stripe(a + 0.030, 0.007, e))
+        }
         // Names and numbers, thrown on from the side or from above.
         let from_top = abs(i.ln.y) > 0.72
         let sg = if i.l.x > 0.0 { 1.0 } else { -1.0 }
         let mut word = 0u32
         let mut box = vec4(0.0)
         let mut p = vec2(0.0)
-        if from_top {
+        if part > 3.5 && part < 4.5 {
+            // The upper flap carries the team's name, read from behind or ahead.
+            word = 20u32 + team.to_u32()
+            box = vec4(0.0, 0.032, 0.046, 0.0)
+            p = vec2(i.l.x * (if i.ln.z < 0.0 { 0.56 } else { -0.56 }), i.l.y)
+        } else if from_top {
             if i.l.z > 1.45 && i.l.z < 2.25 { word = 40u32 + number; box = vec4(0.0, -1.86, 0.22, 0.0); p = vec2(-i.l.x, -i.l.z) }
         } else if i.l.y > 0.30 && i.l.y < 0.62 && i.l.z < 0.62 && i.l.z > -1.05 && abs(i.l.x) > 0.3 {
             word = 20u32 + team.to_u32()
@@ -703,25 +795,25 @@ pub fn f_car(i: CarV, @builtin(front_facing) front: bool, @binding(0, 0) @unifor
             c = mix(c, if lum(c) > 0.30 { vec3(0.015) } else { vec3(0.92) }, ink)
         }
         s.alb = c * (0.92 + 0.16 * flake.y)
-        s.metal = 0.35
-        s.rough = 0.36
-        s.coat = 1.0
-        s.n = (n + (vec3(flake.w, flake.x, flake.y) - vec3(0.5)) * 0.035).normalize()
+        s.metal = 0.12
+        s.rough = 0.42
+        s.coat = 0.72
+        s.n = (n + (vec3(flake.w, flake.x, flake.y) - vec3(0.5)) * 0.010).normalize()
         // Dust and rubber picked up low down.
         s.alb = mix(s.alb, vec3(0.06, 0.055, 0.05), 0.35 * ramp(0.30, 0.05, i.l.y) * nz.x)
     } else if id < 21.5 {
         let t = twill(i.uv * 160.0)
         let near = s01(1.4 - max(px.x, px.y) * 160.0)
         s.alb = i.c.xyz * mix(0.028, 0.012 + 0.030 * t.x, near)
-        s.rough = 0.42
-        s.coat = 0.65
-        s.f0 = 0.05
+        s.rough = 0.46
+        s.coat = 0.45
+        s.f0 = 0.04
         s.n = (n + vec3(t.x - 0.5, 0.0, 0.5 - t.x) * (0.10 * near)).normalize()
     } else if id < 22.5 {
         // Tyre. uv.x around, uv.y across: 0..1 tread, 1..2 sidewall outwards in.
-        s.alb = vec3(0.020) * (0.8 + 0.5 * nz.x)
-        s.rough = 0.82
-        s.f0 = 0.03
+        s.alb = vec3(0.016, 0.016, 0.017) * (0.8 + 0.5 * nz.x)
+        s.rough = 0.90
+        s.f0 = 0.012
         if i.uv.y > 1.0 {
             let q = i.uv.y - 1.0
             let ring = stripe(q - 0.44, 0.085, px.y) * (step(0.12, abs(fract(i.uv.x * 2.0) - 0.5)))
@@ -737,6 +829,15 @@ pub fn f_car(i: CarV, @builtin(front_facing) front: bool, @binding(0, 0) @unifor
         s.alb = i.c.xyz
         s.metal = 1.0
         s.rough = max(i.m.y, 0.08)
+        // The mirrors are turned so that they show the road behind.
+        if i.m.w > 0.5 {
+            let flat = vec3(n.z, 0.0, -n.x)
+            let look = (n * vec3(1.0, 0.0, 1.0) + flat * ((abs(i.l.x) - 0.59) * (if i.l.x > 0.0 { 5.0 } else { -5.0 })) + vec3(0.0, (i.l.y - 0.796) * 6.0, 0.0)).normalize()
+            s.emit = live_map.sample_level(edge_samp, look, 0.0).xyz * 0.80
+            s.alb = vec3(0.0)
+            s.metal = 0.0
+            s.f0 = 0.0
+        }
     } else if id < 24.5 {
         s.rough = max(i.m.y, 0.05)
         s.metal = i.m.z
@@ -744,7 +845,11 @@ pub fn f_car(i: CarV, @builtin(front_facing) front: bool, @binding(0, 0) @unifor
     } else if id < 25.5 {
         // Lamps on the car, driven by c2.w.
         s.alb = i.c.xyz * 0.15
-        s.emit = i.c.xyz * (fract(i.c2.w) * 28.0 + 0.10)
+        // A cluster of diodes, one blur from afar.
+        let q = i.l.xy * 62.0
+        let sharp = s01(1.6 - e * 90.0)
+        let diode = mix(0.55, 1.5 * ramp(0.46, 0.22, (fract(q) - vec2(0.5)).len()), sharp)
+        s.emit = i.c.xyz * ((fract(i.c2.w) * 28.0 + 0.10) * diode)
         s.rough = 0.15
         s.coat = 1.0
     } else if id < 26.5 {
@@ -823,8 +928,11 @@ pub fn f_car(i: CarV, @builtin(front_facing) front: bool, @binding(0, 0) @unifor
     if s.coat > 0.0 {
         let rc = reflect(-v, n)
         let nv = s01(dot(n, v))
-        let f = (0.04 + 0.96 * pow(1.0 - nv, 5.0)) * s.coat * s01(s.ao * 1.6)
-        let sky = live_map.sample_level(edge_samp, rc, 0.3).xyz
+        // Paint and carbon are satin, as on every car that counts its grams, and
+        // never quite a mirror even along the surface; glass is.
+        let satin = id < 21.5
+        let f = (0.04 + (if satin { 0.42 } else { 0.96 }) * pow(1.0 - nv, 5.0)) * s.coat * s01(s.ao * 1.6)
+        let sky = live_map.sample_level(edge_samp, rc, if satin { 2.1 } else { 0.3 }).xyz
         s.emit = s.emit * (1.0 - f) + sky * f
         back = back * (1.0 - f)
     }

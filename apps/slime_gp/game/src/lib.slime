@@ -56,6 +56,8 @@ pub struct Game {
     steer: f32, pads: [bool; 20], hold: u32, hold_x: f32, view: u32, line: bool,
     season: bool, scored: bool, over: f32, blast: f32,
     parked: Car, spin_x: f32,
+    /// Display hidden; a self-driven race seen from beside the road.
+    bare: bool, tv: bool,
     named: u32,
     /// A new sky is being painted: the step it is at, from 1.
     resky: u32,
@@ -262,14 +264,14 @@ fn rainy(m0: Mood) -> Mood {
     m.soft = 0.06
     m.cover = if day > 0.5 { 1.25 } else { 0.9 }
     m.stars = 0.0
-    m.fog = if day > 0.5 { vec3(0.40, 0.44, 0.48) } else { m.fog * 1.5 }
+    m.fog = if day > 0.5 { vec3(0.52, 0.555, 0.60) } else { m.fog * 1.5 }
     m.fogs = m.fog * 1.1
     m.dense = max(m.dense * 2.2, 0.0016)
     m.wet = 1.0
     m.pools = 0.85
     m.rain = 1.0
     m.wind = 0.9
-    m.expo = m.expo * lerpf(1.0, 1.45, day)
+    m.expo = m.expo * lerpf(1.0, 1.12, day)
     m.cool = vec3(0.97, 1.0, 1.04)
     m.warm = vec3(1.0, 1.0, 0.99)
     m
@@ -382,6 +384,8 @@ fn play(mut g: Game, input: [f32], mut w: [u32], mut d: [u32], dt: f32, edge: ve
         look = if input[22].abs() > 0.15 { input[22] } else { 0.0 }
         back = input[117] > 0.5 || input[35] > 0.5
         if input[175] > 0.5 || tap(mut g, input, 3u32) { g.view = (g.view + 1u32) % VIEWS; g.o.view = g.view; g.o.dirty = true; g.r.fresh = true }
+        if input[185] > 0.5 { g.bare = !g.bare }
+        if input[180] > 0.5 && g.q.robot { g.tv = !g.tv; g.r.fresh = true }
         if input[186] > 0.5 { g.o.line = 1u32 - min(g.o.line, 1u32); g.o.dirty = true }
         if input[178] > 0.5 || tap(mut g, input, 8u32) { put_back(mut g.q, g.w.t, me); g.r.fresh = true; cam_cut(mut g.c); show_reset(mut g.v) }
         let far_corner = touch && g.u.press && g.u.x < 90.0 && g.u.y < 90.0
@@ -403,7 +407,7 @@ fn play(mut g: Game, input: [f32], mut w: [u32], mut d: [u32], dt: f32, edge: ve
         }
         8u32 => {
             let v = g.view
-            if g.q.r[me].done { cam_show(mut g.c, g.w.t, g.q, dt) } else { cam_drive(mut g.c, g.w.t, g.q.r[me].car, g.q.rest, v, look, back, dt) }
+            if g.q.r[me].done || g.tv { let shot = g.c.shot_t; cam_show(mut g.c, g.w.t, g.q, dt); if g.c.shot_t < shot { g.r.fresh = true } } else { cam_drive(mut g.c, g.w.t, g.q.r[me].car, g.q.rest, v, look, back, dt) }
         }
         9u32 => { }
         _ => { if sim > 0.0 { let shot = g.c.shot_t; cam_show(mut g.c, g.w.t, g.q, dt); if g.c.shot_t < shot { g.r.fresh = true } } }
@@ -422,7 +426,8 @@ fn play(mut g: Game, input: [f32], mut w: [u32], mut d: [u32], dt: f32, edge: ve
 
     // ---- flat things on top
     g.p.show = 1.0
-    if g.screen == S_DRIVE && !g.q.r[me].done {
+    if g.bare && g.screen == S_DRIVE { }
+    else if g.screen == S_DRIVE && !g.q.r[me].done {
         hud_draw(mut g.h, mut g.p, mut d, g.w.t, g.maps, g.q, touch, dt, g.o.kmh)
         if touch { hud_touch(mut g.p, mut d, g.steer, hands.gas, hands.brake, g.q.r[me].car.boost, false) }
     } else if g.screen == S_GRID { greet(mut g, mut d) }

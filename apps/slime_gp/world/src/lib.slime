@@ -54,7 +54,16 @@ pub fn send_names(mut w: [u32], mut d: [u32]) {
     for i in 0u32..BOARDS { write_name(mut d[at.to_usize()..], i, board_name(i)) }
     for i in 0u32..10u32 { write_name(mut d[at.to_usize()..], 20u32 + i, team_name(i)) }
     for i in 0u32..100u32 { write_number(mut d[at.to_usize()..], 40u32 + i, i) }
+    for i in 0u32..16u32 { write_name(mut d[at.to_usize()..], 140u32 + i, shop_name(i)) }
     c_upload(mut w, B_WORD, 0u32, SRC_DYN, at, NAMES * 24u32)
+}
+/// Over the shop windows in every street.
+@no_alloc
+fn shop_name(k: u32) -> str {
+    match k {
+        0u32 => "CAFE", 1u32 => "BAKERY", 2u32 => "BOOKS", 3u32 => "HOTEL", 4u32 => "TAILOR", 5u32 => "PHARMACY", 6u32 => "FLORIST", 7u32 => "RECORDS",
+        8u32 => "BISTRO", 9u32 => "GALLERY", 10u32 => "MARKET", 11u32 => "OPTICIAN", 12u32 => "WINE BAR", 13u32 => "SHOES", 14u32 => "WATCHES", _ => "TEA ROOMS"
+    }
 }
 @no_alloc
 pub fn team_name(k: u32) -> str {
@@ -280,15 +289,15 @@ pub fn mood_of(c: u32) -> Mood {
     match c {
         0u32 => Mood { sun: norm3(vec3(0.35, 0.80, -0.45)), soft: 0.02, sunc: vec3(0.10, 0.12, 0.17), night: 1.0,
             fog: vec3(0.030, 0.026, 0.040), dense: 0.00045, fogs: vec3(0.02, 0.02, 0.03), low: 0.012, wet: 0.55, pools: 0.30, rain: 0.0, wind: 0.35,
-            zen: vec3(0.006, 0.008, 0.020), hor: vec3(0.085, 0.052, 0.060), cover: 0.45, stars: 1.0, sky: 1.0, expo: 1.0, cool: vec3(0.94, 0.98, 1.06), warm: vec3(1.05, 1.0, 0.95), glow: 0.42 },
+            zen: vec3(0.006, 0.008, 0.020), hor: vec3(0.072, 0.054, 0.056), cover: 0.45, stars: 1.0, sky: 1.0, expo: 1.0, cool: vec3(0.94, 0.98, 1.06), warm: vec3(1.05, 1.0, 0.95), glow: 0.42 },
         1u32 => Mood { sun: norm3(vec3(-0.55, 0.50, -0.42)), soft: 0.012, sunc: vec3(3.9, 3.6, 3.1), night: 0.0,
             fog: vec3(0.46, 0.52, 0.60), dense: 0.00075, fogs: vec3(0.55, 0.48, 0.38), low: 0.010, wet: 0.45, pools: 0.55, rain: 0.0, wind: 0.6,
             zen: none, hor: none, cover: 0.66, stars: 0.0, sky: 1.0, expo: 0.60, cool: vec3(0.97, 1.0, 1.04), warm: vec3(1.03, 1.0, 0.96), glow: 0.30 },
-        2u32 => Mood { sun: norm3(vec3(0.62, 0.165, 0.50)), soft: 0.006, sunc: vec3(5.8, 3.1, 1.25), night: 0.0,
+        2u32 => Mood { sun: norm3(vec3(0.62, 0.165, 0.50)), soft: 0.006, sunc: vec3(5.4, 3.35, 1.70), night: 0.0,
             fog: vec3(0.60, 0.40, 0.33), dense: 0.00070, fogs: vec3(1.50, 0.72, 0.30), low: 0.010, wet: 0.0, pools: 0.0, rain: 0.0, wind: 0.35,
             zen: none, hor: none, cover: 0.46, stars: 0.0, sky: 1.0, expo: 0.62, cool: vec3(0.96, 0.96, 1.07), warm: vec3(1.08, 1.0, 0.90), glow: 0.36 },
         3u32 => Mood { sun: norm3(vec3(-0.38, 0.74, -0.55)), soft: 0.003, sunc: vec3(6.0, 5.6, 4.9), night: 0.0,
-            fog: vec3(0.42, 0.56, 0.74), dense: 0.00028, fogs: vec3(0.50, 0.46, 0.38), low: 0.006, wet: 0.0, pools: 0.0, rain: 0.0, wind: 0.45,
+            fog: vec3(0.42, 0.56, 0.74), dense: 0.00036, fogs: vec3(0.50, 0.46, 0.38), low: 0.0022, wet: 0.0, pools: 0.0, rain: 0.0, wind: 0.45,
             zen: none, hor: none, cover: 0.30, stars: 0.0, sky: 1.0, expo: 0.50, cool: one, warm: vec3(1.04, 1.0, 0.95), glow: 0.24 },
         _ => Mood { sun: norm3(vec3(0.66, 0.26, -0.34)), soft: 0.02, sunc: vec3(4.4, 3.3, 2.1), night: 0.0,
             fog: vec3(0.60, 0.58, 0.57), dense: 0.0016, fogs: vec3(1.05, 0.72, 0.42), low: 0.026, wet: 0.12, pools: 0.10, rain: 0.0, wind: 0.25,

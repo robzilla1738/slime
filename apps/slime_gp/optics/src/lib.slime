@@ -136,7 +136,8 @@ pub fn lit(s: Surf, v: vec3, l: vec3, soft: f32) -> vec3 {
     let fr = f0 + (vec3(1.0) - f0) * pow(1.0 - vh, 5.0)
     let mut o = s.alb * ((1.0 - s.metal) * 0.3183 * (c + through)) + fr * (d * g * c)
     if s.coat > 0.0 {
-        let ca = max(0.0025, soft)
+        // A thin coat is a satin one: its glint is wide and soft.
+        let ca = max(if s.coat < 0.9 { 0.035 } else { 0.0025 }, soft)
         let c2 = ca * ca
         let cd = c2 / max(3.14159 * sq(nh * nh * (c2 - 1.0) + 1.0), 0.000001)
         let cf = (0.04 + 0.96 * pow(1.0 - vh, 5.0)) * s.coat

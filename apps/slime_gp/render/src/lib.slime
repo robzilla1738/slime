@@ -53,7 +53,7 @@ pub const CELL_WORDS: u32 = 65536u32
 pub const MAX_PUFFS: u32 = 3072u32
 pub const MAX_MARKS: u32 = 3072u32
 pub const MAX_SHAPES: u32 = 6000u32
-pub const NAMES: u32 = 144u32
+pub const NAMES: u32 = 160u32
 const GLOWS: u32 = 6u32
 const CUBE: u32 = 128u32
 

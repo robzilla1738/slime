@@ -75,12 +75,19 @@ pub fn f_leaves(i: Flat) -> @location(0) vec4 {
     let mut o = vec4(0.35, 0.4, 0.5, 0.0)
     if kind < 0.5 || kind > 2.5 {
         let maple = kind > 2.5
-        for j in 0u32..64u32 {
+        // Two hundred leaves the length of a finger, twigs under them.
+        for j in 0u32..5u32 {
+            let a = j.to_f32() * 1.2566 + kind
+            let l = spin2(p, a)
+            let w = (0.0045 * (1.0 - l.y * 2.3) - abs(l.x + 0.03 * sin(l.y * 9.0 + a))) * 190.0
+            if l.y > 0.0 && l.y < 0.40 && w > 0.0 { o = vec4(0.10, 0.9, 0.5, s01(w)) }
+        }
+        for j in 0u32..210u32 {
             let r = hash22(vec2(j.to_f32() * 1.37, 3.0 + kind))
             let r2 = hash22(vec2(j.to_f32() * 2.11, 9.0 + kind))
-            let c = vec2(cos(r.x * 6.2832), sin(r.x * 6.2832)) * (sqrt(r.y) * 0.38)
+            let c = vec2(cos(r.x * 6.2832), sin(r.x * 6.2832)) * (sqrt(r.y) * 0.435)
             let l = spin2(p - c, r2.x * 6.2832)
-            let len = if maple { 0.062 } else { 0.080 + 0.02 * r2.y }
+            let len = if maple { 0.040 + 0.012 * r2.y } else { 0.038 + 0.014 * r2.y }
             let t = l.y / len
             let mut wide = if maple { 0.95 * len * (1.0 - t * t) * (0.55 + 0.45 * abs(cos(t * 7.5))) } else { 0.42 * len * (1.0 - t * t) }
             if abs(t) > 1.0 { wide = -1.0 }
@@ -202,6 +209,15 @@ pub fn f_sky(i: Flat, @binding(0, 0) @uniform frame: Frame, @binding(1, 0) noise
         }
         let fade = ramp(0.012, 0.10, d.y)
         c = mix(c, light + c * thru, fade)
+    }
+    // A closed lid of rain cloud: light grey, brighter above, with darker rags.
+    if cover > 1.0 {
+        let p = d.xz / (d.y + 0.22)
+        let a = noise_map.sample_level(tile_samp, p * 0.055, 0.0)
+        let b = noise_map.sample_level(tile_samp, p * vec2(0.17, 0.13) + vec2(0.3, 0.1), 0.0)
+        let rag = a.x * 0.6 + b.x * 0.4
+        let grey = mix(vec3(0.50, 0.545, 0.60), vec3(0.86, 0.89, 0.93), s01(rag * 1.5 - 0.30)) * (0.72 + 0.34 * s01(d.y * 1.6))
+        c = mix(c, grey, 0.88)
     }
     // Under the horizon: the ground, seen through a lot of air.
     if d.y < 0.0 { c = mix(c, (frame.sunc.xyz * max(l.y, 0.0) * (1.0 - night) + c * 1.2 + frame.fogc.xyz * night) * vec3(0.17, 0.16, 0.14), ramp(0.0, -0.12, d.y)) }
@@ -466,12 +482,56 @@ fn develop(c0: vec3) -> vec3 {
     let o = vec3(dot(q, vec3(1.1968, -0.0980, -0.0990)), dot(q, vec3(-0.0529, 1.1519, -0.0989)), dot(q, vec3(-0.0529, -0.0980, 1.1510)))
     clamp(o, vec3(0.0), vec3(1.0))
 }
+/// Where a drop on the lens bends the view to, how it shades it, and how much
+/// of the drop is here.
+fn lens_drops(uv: vec2, t: f32, aspect: f32) -> vec4 {
+    let mut o = vec4(0.0, 0.0, 1.0, 0.0)
+    for j in 0u32..2u32 {
+        let f = j.to_f32()
+        let size = 6.0 + f * 8.0
+        let q = vec2(uv.x * aspect, uv.y) * size + vec2(f * 0.37, f * 0.61)
+        let id = floor(q)
+        let r = hash22(id + vec2(f * 17.3, 2.0))
+        let life = t * (0.22 + 0.22 * r.x) + r.y * 9.0
+        let age = fract(life)
+        let h = hash22(id * 1.31 + vec2(floor(life) * 3.7, f * 5.1))
+        if h.x > 0.80 {
+            // It hangs, then the wind takes it outwards.
+            let run = sq(s01(age * 1.6 - 0.6))
+            let away = (uv - vec2(0.5)) * (run * 0.45)
+            let p = fract(q) - vec2(0.30 + 0.40 * h.y, 0.30 + 0.40 * r.x) - away
+            // Never quite round, and out of focus: it sits on the glass.
+            let ang = atan2(p.y, p.x)
+            let odd = 1.0 + 0.10 * sin(ang * 2.0 + h.y * 6.0) + 0.06 * sin(ang * 3.0 + r.x * 9.0)
+            let rad = (0.06 + 0.13 * r.y * r.y) * s01(age * 26.0) * (1.0 - 0.8 * run) * odd
+            let d = vec2(p.x, p.y * (1.0 - 0.22 * h.y)).len() / max(rad, 0.001)
+            if d < 1.0 {
+                let bend = p * (-7.0 * (0.5 + 0.5 * d * d) / size) / vec2(aspect, 1.0)
+                o = vec4(bend.x, bend.y, 1.05 - 0.14 * pow(d, 3.0) + 0.10 * s01(-p.y / rad), ramp(1.0, 0.45, d) * 0.85)
+            }
+        }
+    }
+    o
+}
 /// The last pass: streaks of speed, glow, film and grain. wet.w: how strong
 /// the streaks are; zen.xyz and hor.xyz tint shadows and lights; par.y: fade.
 @gpu(fragment)
 pub fn f_final(i: Flat, @binding(0, 0) @uniform frame: Frame, @binding(1, 7) src_a: texture2d<f32>, @binding(1, 8) src_b: texture2d<f32>,
     @binding(1, 9) src_c: texture2d<f32>, @binding(2, 1) edge_samp: sampler) -> @location(0) vec4 {
     let e = frame.res.zw
+    // Rain on the front of the lens: every drop shows the world upside down.
+    let mut drop = vec4(0.0)
+    if frame.wet.z > 0.5 {
+        let k = lens_drops(i.uv, frame.cam.w, frame.res.x * e.y)
+        if k.w > 0.0 {
+            // Blurred, for the drop sits far in front of what the lens looks at.
+            let at = clamp(i.uv + k.xy, vec2(0.004), vec2(0.996))
+            let w = e * 2.5
+            let a = src_a.sample_level(edge_samp, at + vec2(w.x, w.y), 0.0).xyz + src_a.sample_level(edge_samp, at + vec2(-w.x, w.y), 0.0).xyz
+            let b = src_a.sample_level(edge_samp, at + vec2(w.x, -w.y), 0.0).xyz + src_a.sample_level(edge_samp, at - vec2(w.x, w.y), 0.0).xyz
+            drop = vec4((a + b) * (0.25 * k.z), k.w)
+        }
+    }
     let mut c = src_a.sample_level(edge_samp, i.uv, 0.0).xyz
     let mut near = vec3(0.0)
     for j in 0u32..4u32 {
@@ -495,6 +555,7 @@ pub fn f_final(i: Flat, @binding(0, 0) @uniform frame: Frame, @binding(1, 7) src
         }
         c = mix(sharp, s / w, s01(long * 0.4 - 0.6))
     } else { c = sharp }
+    c = mix(c, drop.xyz, drop.w)
     c = wild(min(max(c, vec3(0.0)), vec3(0.997)))
     c += src_b.sample_level(edge_samp, i.uv, 0.0).xyz * frame.sunc.w
     let q = (i.uv - vec2(0.5)) * vec2(1.0, 0.82)

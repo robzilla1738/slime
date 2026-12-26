@@ -201,13 +201,13 @@ pub fn sea(l: Land, mut s: Scene, mut c: Clay) {
     // Far country: rings of ground from the edge of the map outwards.
     let grass = if l.city == MONACO || l.city == ISTANBUL { vec3(0.30, 0.27, 0.21) } else { vec3(0.16, 0.16, 0.13) }
     c.paint(17.0, grass)
-    c.knobs(0.9, 0.0, 0.0)
+    c.knobs(if l.city == MONACO { 0.62 } else { 0.9 }, 0.0, 0.0)
     part_open(mut s, c)
     let v0 = c.v
     let i0 = c.i
-    let sides = 96u32
-    for r in 0u32..12u32 {
-        let f = r.to_f32() / 11.0
+    let sides = 200u32
+    for r in 0u32..24u32 {
+        let f = r.to_f32() / 23.0
         for a in 0u32..sides + 1u32 {
             let an = a.to_f32() / sides.to_f32() * TAU
             let dx = an.sin()
@@ -223,7 +223,7 @@ pub fn sea(l: Land, mut s: Scene, mut c: Clay) {
             c.vert(vec3(x, y, z), vec3(0.0, 1.0, 0.0), x, z)
         }
     }
-    c.weave(v0, 12u32, sides + 1u32, true)
+    c.weave(v0, 24u32, sides + 1u32, true)
     c.smooth(v0, i0)
     part_close(mut s, c, K_WORLD, 12000.0, false)
 }
