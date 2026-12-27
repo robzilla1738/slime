@@ -2,18 +2,43 @@
 
 Find a pickup point, reserve the last slot and recover the same receipt after a lost response. Slime owns scoring, ranking, request handling and SQLite transactions. Node serves static files and starts the native process. The browser uses JavaScript for display and device scheduling. Use synthetic data on a trusted machine only.
 
-## Start from an installed CLI
+## First result from an installed CLI
 
-With the extracted bin directory on PATH, create a writable copy. Run this in a new directory, with Python 3, clang and the SQLite CLI installed. No GPU is required.
+Slime 0.0.8 is a very early preview. Use synthetic inputs on a trusted machine.
+Put the extracted `bin` directory on PATH. From an empty directory in bash or
+fish, run the following commands. This first exercise uses the CPU and works
+offline without a GPU, browser or database server.
 
-```fish
+```sh
+slime --version
 slime new routing --template dispatch
 cd routing
-python3 apps/dispatch/replay/reproduce.py --slime (command -v slime)
+slime test packages/dispatch_score --offline
+slime context dispatch_score.score --path packages/dispatch_score --target native --json
+```
+
+Look for the passing test named `full point excluded and ties prefer lower IDs`.
+Point 3 is full. Points 7 and 11 tie, so 7 wins regardless of input order.
+The query shows the signature, the `@cpu_gpu` attribute and the source of
+that test under `api.example`. To see a failure, change the expected ID in
+the first assertion in `packages/dispatch_score/src/lib.slime` from `7u32`
+to `11u32` and rerun the test. Restore `7u32` and check that it passes again.
+
+## Reproduce the incident
+
+Stay in `routing`. For the native exercise, install Python 3, clang and
+SQLite with its development headers and CLI. The interactive app also
+uses Node 24 or later. Check `slime --version`, `clang --version`,
+`sqlite3 --version`, `python3 --version` and `node --version` if setup
+fails. When multiple Slime versions are on PATH, `command -v slime` should
+resolve to the extracted CLI.
+
+```sh
+python3 apps/dispatch/replay/reproduce.py --slime "$(command -v slime)"
 bash apps/dispatch/start.sh
 ```
 
-The first check builds three real servers. Expect a failure for the deliberately broken server, a correct but over-budget result for the map copy and a pass for the original. All three end at the same version. Only the intermediate write exposes the error. See [the incident](replay/README.md) and [the retained assertions](replay/dispatch.contract).
+The incident check builds three real servers. Expect a failure for the deliberately broken server, a correct but over-budget result for the map copy and a pass for the original. All three end at the same version. Only the intermediate write exposes the error. See [the incident](replay/README.md) and [the retained assertions](replay/dispatch.contract).
 
 ## Try it
 
