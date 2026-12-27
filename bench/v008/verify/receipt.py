@@ -154,16 +154,39 @@ def purchases(folder, compiler):
             require([list(r) for r in actual] == expected, f"wrong recovered purchases {name}")
 
 
+def redaction(folder, binary):
+    """Match the policy, captured evidence and retained container for each probe."""
+    contract = digest(BENCH / "cases/purchases/purchases.contract")
+    for stem, count, reason, field in (
+        ("nested", 2, None, "payment"),
+        ("identity", 1, "redacted_request_id", "x-request-id"),
+        ("query", 8, "redacted_query", "referer"),
+        ("private_url", 1, "redacted_query", "query"),
+        ("opaque", 2, "redacted_body", "raw_body"),
+    ):
+        recording = folder / f"{stem}.slimerun"
+        case = folder / f"{stem}.slimecase"
+        raw = recording.read_bytes()
+        require(raw.startswith(b"SLMRUN02") and b"SYNTHETIC_FIELD_7359" not in raw
+                and b"SYNTHETIC_FIELD_7359" not in case.read_bytes(), f"private marker in {stem}")
+        end = 20 + int.from_bytes(raw[8:12], "little")
+        header = json.loads(raw[20:end], object_pairs_hook=unique)
+        info = json.loads(command(binary, "open", case, "--json"), object_pairs_hook=unique)
+        starts = sum(row["kind"] == "request_start" for row in info["timeline"])
+        require(starts == count and field in header["redacted_fields"]
+                and header["incomplete_reason"] == reason and info["complete"] is (reason is None)
+                and info["truncated"] is False and info["dropped_events"] == 0
+                and info["contract_sha256"] == contract and info["recording_sha256"] == digest(recording)
+                and info["case_sha256"] == digest(case), f"mismatched redaction evidence for {stem}")
+
+
 def audit(out, binary, mode):
     compiler = digest(binary)
     purchases(out / "purchases", compiler)
     reduction(out / "reduction", binary)
     folder = out / "contention"
     transaction_evidence.contention(read(folder / "contention.json"), folder, compiler)
-    for stem in ("nested", "identity"):
-        for ext in ("slimerun", "slimecase"):
-            raw = (out / "redaction" / f"{stem}.{ext}").read_bytes()
-            require(len(raw) > 44 and b"SYNTHETIC_FIELD_7359" not in raw, "redaction evidence invalid")
+    redaction(out / "redaction", binary)
     smoke = mode == "smoke"
     n = 12 if smoke else 1000
     incident = read(out / "incident.json")

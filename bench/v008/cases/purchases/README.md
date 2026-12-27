@@ -76,9 +76,27 @@ Explicitly denying `X-Request-Id` also removes its value from event metadata
 and marks the capture incomplete. A generated ID cannot establish the original
 request identity.
 
-This tests field-based scrubbing. Treat all captures as private. Arbitrary
-paths, unstructured text and a service copying private data into a public
-field remain outside this test.
+Native HTTP recording checks query parameter names against the mandatory
+and configured deny lists. It decodes percent escapes and treats malformed
+or ambiguous names conservatively. A match masks the entire request target
+or URL-bearing header and both bodies on that connection, including an
+echoed reply. An ordinary public query remains unchanged. Withhold even
+public queries and all body content, including binary data, by adding
+these entries to the recording policy's deny list.
+
+```toml
+[redaction]
+deny_fields = ["query", "raw_body"]
+```
+
+The native recorder disables capture if it cannot read the supplied policy
+or encounters an unfinished deny list. The service continues running.
+The experiment verifies both conditions. It also scans the query and opaque
+body probes for the marker and requires incomplete captures to block a pass.
+
+Treat all captures as private. Unstructured bodies require explicit suppression.
+Path segments, arbitrary headers and application data copied into unrelated
+public fields can still contain sensitive values.
 
 ## Competing writers
 

@@ -116,6 +116,7 @@ typedef struct {
     size_t rx_cap;
     int rx_overflow;
     int req_emitted;
+    int private_query;
     int peer_eof;
     uint8_t *tx;
     size_t tx_len;
@@ -272,7 +273,11 @@ static void parse_quoted_items(const char *p) {
 
 static void parse_policy_file(const char *path) {
     FILE *fp = fopen(path, "r");
-    if (!fp) return;
+    if (!fp) {
+        s_rec_mode = 0;
+        fputs("slime: recording disabled, cannot read recording policy\n", stderr);
+        return;
+    }
     char line[1024];
     int in_deny_array = 0;
     while (fgets(line, sizeof(line), fp)) {
@@ -299,7 +304,18 @@ static void parse_policy_file(const char *path) {
             if (!strchr(br + 1, ']')) in_deny_array = 1;
         }
     }
+    if (ferror(fp) || in_deny_array) {
+        s_rec_mode = 0;
+        fputs("slime: recording disabled, incomplete recording policy\n", stderr);
+    }
     fclose(fp);
+}
+
+static int denies_field(const char *field) {
+    for (size_t i = 0; i < s_extra_deny_len; i++) {
+        if (strcmp(field, s_extra_deny[i]) == 0) return 1;
+    }
+    return 0;
 }
 
 static int matches_deny_rule(const char *text, size_t len) {
@@ -919,9 +935,56 @@ static size_t redacted_value_end(const uint8_t *body, size_t len, size_t i) {
     return i;
 }
 
-static void write_redacted_body_locked(FILE *mem, const uint8_t *body, size_t body_len) {
+/* Decode names only. A malformed or ambiguous escape cannot establish
+ * that a field is public. Never persist fragments of a sensitive query. */
+static int private_query(const char *text, size_t len) {
+    const char *query = memchr(text, '?', len);
+    if (!query) return 0;
+    if (denies_field("query")) return 1;
+    const char *end = text + len;
+    char name[256];
+    const char *p = query + 1;
+    while (p < end) {
+        size_t n = 0;
+        while (p < end && *p != '=' && *p != '&' && *p != ';') {
+            unsigned char c = (unsigned char)*p++;
+            if (c == '%') {
+                if (end - p < 2 || !isxdigit((unsigned char)p[0]) || !isxdigit((unsigned char)p[1])) return 1;
+                char hex[] = {p[0], p[1], 0};
+                c = (unsigned char)strtoul(hex, NULL, 16);
+                if (!c || strchr("%&;=?", c)) return 1;
+                p += 2;
+            } else if (c == '+') {
+                c = ' ';
+            }
+            if (n == sizeof(name)) return 1;
+            name[n++] = (char)c;
+        }
+        if (matches_deny_rule(name, n)) return 1;
+        while (p < end && *p != '&' && *p != ';') p++;
+        if (p < end) p++;
+    }
+    return 0;
+}
+
+static void hide_query_locked(rec_conn_t *conn) {
+    /* Suppress both bodies too. A service can echo a query value. */
+    conn->private_query = 1;
+    record_redacted_field_locked("query", 5u);
+    s_rec_complete = 0;
+    strcpy(s_incomplete_reason, "redacted_query");
+}
+
+static void write_redacted_body_locked(FILE *mem, const uint8_t *body, size_t body_len, int hide) {
     if (body_len == 0u) {
         fputs("\"\"", mem);
+        return;
+    }
+    if (hide || denies_field("raw_body")) {
+        record_redacted_field_locked("raw_body", 8u);
+        if (s_rec_complete) strcpy(s_incomplete_reason, "redacted_body");
+        s_rec_complete = 0;
+        fputs("\"<REDACTED>\"", mem);
         return;
     }
     char *out = NULL;
@@ -1011,7 +1074,14 @@ void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n
         fputs("{\"method\":", mem);
         json_escape_append(mem, m_ptr, m_len);
         fputs(",\"path\":", mem);
-        json_escape_append(mem, (const char *)(c->rx + p_start), p_end - p_start);
+        const char *path = (const char *)c->rx + p_start;
+        size_t path_len = p_end - p_start;
+        if (private_query(path, path_len)) {
+            hide_query_locked(c);
+            fputs("\"<REDACTED>\"", mem);
+        } else {
+            json_escape_append(mem, path, path_len);
+        }
         fputs(",\"headers\":{", mem);
         size_t hi = (rl_end < hlen && c->rx[rl_end] == '\r') ? rl_end + 2u : rl_end + 1u;
         int first_h = 1;
@@ -1031,7 +1101,9 @@ void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n
             while (vs < le && (c->rx[vs] == ' ' || c->rx[vs] == '\t')) vs++;
             const char *hv = (const char *)(c->rx + vs);
             size_t hvl = le - vs;
-            int denied = matches_deny_rule(hn, hnl);
+            int hide_url = private_query(hv, hvl);
+            if (hide_url) hide_query_locked(c);
+            int denied = hide_url || matches_deny_rule(hn, hnl);
             int identity = hnl == 12u && strncasecmp(hn, "X-Request-Id", 12u) == 0 && hvl > 0u;
             if (identity && denied) {
                 /* A generated ID cannot verify assertions about the original request. */
@@ -1054,7 +1126,7 @@ void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n
             }
         }
         fputs("},\"body\":", mem);
-        write_redacted_body_locked(mem, c->rx + hlen, (size_t)clen);
+        write_redacted_body_locked(mem, c->rx + hlen, (size_t)clen, c->private_query);
         fprintf(mem, ",\"raw_len\":%zu}", hlen + (size_t)clen);
         fclose(mem);
     }
@@ -1111,7 +1183,7 @@ void slime_runtime_record_net_write(uint64_t handle, const uint8_t *buf, size_t 
     FILE *mem = open_memstream(&pbuf, &plen);
     if (mem) {
         fprintf(mem, "{\"status\":%d,\"body\":", status);
-        write_redacted_body_locked(mem, c->tx + hlen, (size_t)clen);
+        write_redacted_body_locked(mem, c->tx + hlen, (size_t)clen, c->private_query);
 #ifdef SLIME_RECORD_HEAP
         if (exact && c->tx_len == hlen + (size_t)clen && status >= 200 && status <= 599)
             heap_write_locked(mem, c);
