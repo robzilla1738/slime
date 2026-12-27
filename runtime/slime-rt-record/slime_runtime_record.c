@@ -234,7 +234,7 @@ typedef struct rec_conn {
 #ifdef SLIME_RECORD_HEAP
     size_t heap_index; /* One-based. Zero means outside a measured interval. */
     uint64_t heap_start, heap_peak, heap_count, heap_bytes;
-    uint64_t heap_start_seq, heap_new_live, heap_new_peak;
+    uint64_t heap_start_epoch, heap_new_live, heap_new_peak;
     uint64_t http_copy_count, http_copy_bytes;
     int http_copy_invalid;
 #endif
@@ -256,23 +256,25 @@ static rec_conn_t s_pending[SLIME_REC_MAX_PENDING];
 typedef struct heap_entry {
     const void *ptr;
     uint64_t bytes;
-    uint64_t birth_seq;
+    uint64_t birth_epoch;
     struct heap_entry *next;
 } heap_entry_t;
 
 #define HEAP_BUCKETS 4096u
 static heap_entry_t *s_heap[HEAP_BUCKETS];
+static pthread_mutex_t s_heap_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t s_heap_epoch; /* advances once per measured request start */
 static uint64_t s_heap_live;
 static int s_heap_invalid;
 
 /* Small bounded pool for recorder metadata only. An import can create
  * hundreds of short-lived allocations. Reuse the detached entries under
- * s_rec_mu without changing the application's allocator or event stream. */
+ * s_heap_mu without changing the application's allocator or event stream. */
 #define HEAP_REUSE_LIMIT 128u
 static heap_entry_t *s_heap_spare;
 static size_t s_heap_spares;
 
-/* Dense list protected by s_rec_mu. Connections can outlive many
+/* Dense list protected by s_heap_mu. Connections can outlive many
  * intervals. Retire each interval in constant time on every exit path. */
 static rec_conn_t *s_heap_windows[SLIME_REC_MAX_CONNS + SLIME_REC_MAX_PENDING];
 static size_t s_window_count;
@@ -309,7 +311,7 @@ static void heap_clear_locked(void) {
 }
 
 void slime_runtime_record_alloc(const void *ptr, uint64_t bytes) {
-    pthread_mutex_lock(&s_rec_mu);
+    pthread_mutex_lock(&s_heap_mu);
     if (!s_rec_enabled || s_heap_invalid) goto done;
     heap_entry_t **slot = heap_slot(ptr);
     /* Reuse of an outstanding address means a free escaped the observer.
@@ -323,7 +325,7 @@ void slime_runtime_record_alloc(const void *ptr, uint64_t bytes) {
         *slot = malloc(sizeof(**slot));
         if (!*slot) goto invalid;
     }
-    **slot = (heap_entry_t){ptr, bytes, s_rec_seq, NULL};
+    **slot = (heap_entry_t){ptr, bytes, s_heap_epoch, NULL};
     s_heap_live += bytes;
     /* On overflow, swap in an already visited entry from the end. */
     for (size_t i = s_window_count; i > 0; --i) {
@@ -343,23 +345,22 @@ invalid:
     s_heap_invalid = 1;
     heap_clear_locked();
 done:
-    pthread_mutex_unlock(&s_rec_mu);
+    pthread_mutex_unlock(&s_heap_mu);
 }
 
 void slime_runtime_record_free(const void *ptr) {
-    pthread_mutex_lock(&s_rec_mu);
+    pthread_mutex_lock(&s_heap_mu);
     if (s_rec_enabled && !s_heap_invalid) {
         heap_entry_t **slot = heap_slot(ptr);
         heap_entry_t *entry = *slot;
         if (entry) {
             s_heap_live -= entry->bytes;
-            /* birth_seq is the next archive event at allocation. RequestStart
-             * advances that sequence while the same lock is held. An older
-             * allocation may be freed mid-request without reducing new live
-             * bytes. Compare each window independently, including overlaps. */
+            /* The request clock and all allocation callbacks share the heap
+             * lock. A free only reduces new live bytes in windows that were
+             * already open at allocation, including overlapping windows. */
             for (size_t i = s_window_count; i > 0; --i) {
                 rec_conn_t *c = s_heap_windows[i - 1];
-                if (entry->birth_seq > c->heap_start_seq)
+                if (entry->birth_epoch >= c->heap_start_epoch)
                     c->heap_new_live -= entry->bytes;
             }
             *slot = entry->next;
@@ -372,13 +373,13 @@ void slime_runtime_record_free(const void *ptr) {
             }
         }
     }
-    pthread_mutex_unlock(&s_rec_mu);
+    pthread_mutex_unlock(&s_heap_mu);
 }
 
 /* Only successful, nonempty copies into Http.parse_request owned fields.
  * These are transfer bytes, not allocations, and must never be added to RSS. */
 void slime_runtime_record_http_copy(uint64_t bytes) {
-    pthread_mutex_lock(&s_rec_mu);
+    pthread_mutex_lock(&s_heap_mu);
     if (s_rec_enabled && bytes) {
         for (size_t i = s_window_count; i > 0; --i) {
             rec_conn_t *c = s_heap_windows[i - 1];
@@ -391,7 +392,7 @@ void slime_runtime_record_http_copy(uint64_t bytes) {
             c->http_copy_count++;
         }
     }
-    pthread_mutex_unlock(&s_rec_mu);
+    pthread_mutex_unlock(&s_heap_mu);
 }
 
 static void heap_write_locked(json_buf *mem, const rec_conn_t *c) {
@@ -1124,8 +1125,26 @@ static void flush_archive_locked(void) {
     }
 }
 
-static void on_exit_flush(void) {
+/* HTTP window transitions and recorder lifetime changes need both locks,
+ * always in this order. The store can serialize large snapshots under the
+ * recorder lock alone. Allocations, frees and HTTP copies use only the heap
+ * lock and never access the frame array or its sequence number. */
+static void lock_windows(void) {
     pthread_mutex_lock(&s_rec_mu);
+#ifdef SLIME_RECORD_HEAP
+    pthread_mutex_lock(&s_heap_mu);
+#endif
+}
+
+static void unlock_windows(void) {
+#ifdef SLIME_RECORD_HEAP
+    pthread_mutex_unlock(&s_heap_mu);
+#endif
+    pthread_mutex_unlock(&s_rec_mu);
+}
+
+static void on_exit_flush(void) {
+    lock_windows();
     flush_archive_locked();
     s_tail = (json_buf){0};
     for (size_t i = 0; i < s_frames_len; i++)
@@ -1149,7 +1168,7 @@ static void on_exit_flush(void) {
     heap_clear_locked();
 #endif
     s_rec_enabled = 0;
-    pthread_mutex_unlock(&s_rec_mu);
+    unlock_windows();
 }
 
 void slime_runtime_record_note_exit(int code) {
@@ -1184,9 +1203,9 @@ void slime_runtime_record_init(int argc, char **argv) {
         else { out = argv[++i]; has_out = 1; }
     }
     if (!out || out[0] == '\0') return;
-    pthread_mutex_lock(&s_rec_mu);
+    lock_windows();
     if (s_rec_enabled) {
-        pthread_mutex_unlock(&s_rec_mu);
+        unlock_windows();
         return;
     }
     s_frame_budget = SLIME_REC_MAX_BYTES;
@@ -1198,13 +1217,17 @@ void slime_runtime_record_init(int argc, char **argv) {
     if (policy) parse_policy_file(policy);
     if (s_rec_mode == 0 || strlen(out) >= sizeof(s_out_path)) {
         clear_strings(&s_extra_deny, &s_extra_deny_len, &s_extra_deny_cap);
-        pthread_mutex_unlock(&s_rec_mu);
+        unlock_windows();
         if (strlen(out) >= sizeof(s_out_path))
             fputs("slime: recording disabled, output path too long\n", stderr);
         return;
     }
     memcpy(s_out_path, out, strlen(out) + 1u);
     s_rec_enabled = 1;
+#ifdef SLIME_RECORD_HEAP
+    s_heap_epoch = s_heap_live = 0;
+    s_heap_invalid = 0;
+#endif
     s_rec_flushed = 0;
     s_rec_failed = 0;
     s_rec_complete = 1;
@@ -1222,7 +1245,7 @@ void slime_runtime_record_init(int argc, char **argv) {
     s_window_count = 0;
 #endif
     atexit(on_exit_flush);
-    pthread_mutex_unlock(&s_rec_mu);
+    unlock_windows();
 }
 
 static rec_conn_t *find_or_alloc_conn_locked(uint64_t h, int create) {
@@ -1713,11 +1736,15 @@ static int record_request_locked(rec_conn_t *head, rec_conn_t *c,
     s_sole_request = ++s_active_requests == 1 ? c->req_id : NULL;
 #ifdef SLIME_RECORD_HEAP
     if (c->reusable) {
+        if (s_heap_epoch == UINT64_MAX) {
+            s_heap_invalid = 1;
+        } else {
+            c->heap_start_epoch = ++s_heap_epoch;
+        }
         s_heap_windows[s_window_count++] = c;
         c->heap_index = s_window_count;
     }
     c->heap_start = c->heap_peak = s_heap_live;
-    c->heap_start_seq = s_rec_seq;
 #endif
     finish_handle_event_locked(&frame, SLIME_EV_REQUEST_START, c->req_id);
     return 1;
@@ -1775,8 +1802,8 @@ static void consume_requests_locked(rec_conn_t *head) {
 }
 
 void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n) {
-    pthread_mutex_lock(&s_rec_mu);
-    if (!s_rec_enabled || !buf) { pthread_mutex_unlock(&s_rec_mu); return; }
+    lock_windows();
+    if (!s_rec_enabled || !buf) { unlock_windows(); return; }
     rec_conn_t *c = find_or_alloc_conn_locked(handle, n > 0u);
     if (n == 0u) {
         if (c && c->next) http_gap_locked("ambiguous_pipeline_disconnect");
@@ -1785,12 +1812,12 @@ void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n
             emit_handle_event_locked(SLIME_EV_CLIENT_DISCONNECT, "ClientDisconnect", handle,
                                      c->req_id, "{\"reason\":\"peer_write_eof\"}");
         }
-        pthread_mutex_unlock(&s_rec_mu);
+        unlock_windows();
         return;
     }
     if (!c || (c->req_emitted && !c->reusable)) {
         http_gap_locked(c ? "unsupported_http_overlap" : "connection_limit_exceeded");
-        pthread_mutex_unlock(&s_rec_mu);
+        unlock_windows();
         return;
     }
     if (c->resp_emitted) next_request_locked(c);
@@ -1802,11 +1829,11 @@ void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n
         s_rec_dropped_events++;
         strncpy(s_incomplete_reason, "http_rx_limit_exceeded", sizeof(s_incomplete_reason) - 1u);
         emit_handle_event_locked(SLIME_EV_RECORD_GAP, "RecordGap", handle, "", "{\"gap_kind\":\"http_rx_limit_exceeded\",\"required_field\":\"body\"}");
-        pthread_mutex_unlock(&s_rec_mu);
+        unlock_windows();
         return;
     }
     consume_requests_locked(c);
-    pthread_mutex_unlock(&s_rec_mu);
+    unlock_windows();
 }
 
 static void record_response_locked(rec_conn_t *c, const uint8_t *tx,
@@ -1886,12 +1913,12 @@ static void consume_responses_locked(rec_conn_t *head) {
 }
 
 void slime_runtime_record_net_write(uint64_t handle, const uint8_t *buf, size_t n) {
-    pthread_mutex_lock(&s_rec_mu);
-    if (!s_rec_enabled || n == 0u || !buf) { pthread_mutex_unlock(&s_rec_mu); return; }
+    lock_windows();
+    if (!s_rec_enabled || n == 0u || !buf) { unlock_windows(); return; }
     rec_conn_t *c = find_or_alloc_conn_locked(handle, 1);
     if (!c || c->resp_emitted) {
         http_gap_locked(c ? "unsupported_response_overlap" : "connection_limit_exceeded");
-        pthread_mutex_unlock(&s_rec_mu);
+        unlock_windows();
         return;
     }
     conn_append_buf_locked(&c->tx, &c->tx_len, &c->tx_cap, &c->tx_overflow, buf, n);
@@ -1902,16 +1929,16 @@ void slime_runtime_record_net_write(uint64_t handle, const uint8_t *buf, size_t 
         s_rec_complete = 0;
         s_rec_dropped_events++;
         strncpy(s_incomplete_reason, "http_tx_limit_exceeded", sizeof(s_incomplete_reason) - 1u);
-        pthread_mutex_unlock(&s_rec_mu);
+        unlock_windows();
         return;
     }
     consume_responses_locked(c);
-    pthread_mutex_unlock(&s_rec_mu);
+    unlock_windows();
 }
 
 void slime_runtime_record_net_close(uint64_t handle) {
-    pthread_mutex_lock(&s_rec_mu);
-    if (!s_rec_enabled) { pthread_mutex_unlock(&s_rec_mu); return; }
+    lock_windows();
+    if (!s_rec_enabled) { unlock_windows(); return; }
     rec_conn_t *c = find_or_alloc_conn_locked(handle, 0);
     const char *rid = c ? c->req_id : "";
     if (c && (c->overlapping_tail || (c->pipelined && c->active)))
@@ -1932,7 +1959,7 @@ void slime_runtime_record_net_close(uint64_t handle) {
         free(c->tx);
         memset(c, 0, sizeof(*c));
     }
-    pthread_mutex_unlock(&s_rec_mu);
+    unlock_windows();
 }
 
 #ifdef SLIME_CAP_DB_ACTIVE

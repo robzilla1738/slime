@@ -274,7 +274,7 @@ static void check_reuse(void) {
     for (size_t i = 0; i < sizeof(items); ++i) slime_runtime_record_alloc(&items[i], 1);
     for (size_t i = 0; i < sizeof(items); ++i) slime_runtime_record_free(&items[i]);
     assert(!s_heap_invalid && !s_heap_live && s_heap_spares == HEAP_REUSE_LIMIT);
-    assert(!s_heap_spare->ptr && !s_heap_spare->bytes && !s_heap_spare->birth_seq);
+    assert(!s_heap_spare->ptr && !s_heap_spare->bytes && !s_heap_spare->birth_epoch);
     slime_runtime_record_alloc(items, 19);
     assert(s_heap_spares == HEAP_REUSE_LIMIT - 1 && s_heap_live == 19);
     slime_runtime_record_free(items);
@@ -282,11 +282,16 @@ static void check_reuse(void) {
     const uint64_t h = UINT64_C(1) << 32 | 99u;
     slime_runtime_record_net_accept(h);
     request_part(h, "GET /pool HTTP/1.1\r\nHost: local\r\n\r\n");
+    /* Simulate a store callback holding the archive lock for the entire
+     * allocation burst. Heap observations must make progress independently.
+     * The enclosing policy test runs this probe with a hard timeout. */
+    assert(!pthread_mutex_lock(&s_rec_mu));
     pthread_t threads[WORKERS];
     uint8_t buffers[WORKERS][32];
     for (size_t i = 0; i < WORKERS; ++i)
         assert(!pthread_create(&threads[i], NULL, reuse_worker, buffers[i]));
     for (size_t i = 0; i < WORKERS; ++i) assert(!pthread_join(threads[i], NULL));
+    assert(!pthread_mutex_unlock(&s_rec_mu));
     assert(!s_heap_invalid && !s_heap_live && s_heap_spares == HEAP_REUSE_LIMIT);
     response_parts(h);
     slime_runtime_record_net_close(h);
