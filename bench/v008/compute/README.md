@@ -159,3 +159,52 @@ A separate C++ consumer covers a map with no explicit scalar export. The
 macOS ARM64 run observed four NEON arithmetic instructions and verified
 counts through 1,000,000. Independent x86-64 execution remains outstanding.
 This test measures correctness only.
+
+## Force a web worker pool
+
+Every web library built with `--emit-compute` includes a separate worker
+loader, a module worker and TypeScript declarations. Host these beside
+the ordinary compute loader and Wasm module. Only importing and calling
+the worker loader starts threads. The automatic selector is unchanged.
+
+```js
+import { loadWorkerCompute } from "./out/pair.compute.workers.mjs";
+
+const pool = await loadWorkerCompute("times", {
+  workers: 3,
+  maxTransferBytes: 2 * 1024 * 1024,
+  timeoutMs: 30000,
+});
+try {
+  const a = new Float32Array(100003).fill(2);
+  const b = new Float32Array(100003).fill(3);
+  const result = await pool.runSteps(a.length, 2, a, b);
+  console.log(new Float32Array(result.buffer)[0], pool.lastRun); // 18
+} finally {
+  await pool.destroy();
+}
+```
+
+Use module workers in a browser or Node 24+. Pass `wasm` bytes or a
+compiled module when working from local files in Node. The loader
+requires standalone Wasm without imports. Each of 2–16 workers (default
+2) has its own instance. Each run must have at least one element per
+worker. Overlapping calls and shared input buffers are rejected. The
+loader snapshots the active input spans before yielding to the caller.
+Uniforms include one value per step and are copied to each worker.
+Typed input arrays remain usable after the call.
+
+The default 64 MiB transfer limit counts all input and output payloads
+per call, including duplicate uniform copies. It excludes initialization,
+message headers, instance memory and final assembly. `lastRun` reports
+payload totals, synchronized time, contiguous partitions and Node thread
+IDs. A worker error, timeout or cancellation discards outstanding work
+and closes the pool. The timeout applies independently to initialization
+and each worker request. No scalar retry occurs.
+
+The [Node check](../../../crates/slime-cli/tests/web_workers.mjs) compares
+three-step results with a separate scalar instance, tests the exact
+byte limit and one byte below it, verifies three distinct reused threads,
+cancels work and forces one thread to exit. The Chrome integration checks
+an uneven 2/2/3 partition. Run the web compute test in [Reproduce](#reproduce).
+These checks verify distributed execution. OS scheduling and speedup vary.

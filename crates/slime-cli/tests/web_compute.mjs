@@ -499,6 +499,16 @@ async function checkRound(loadCompute, options) {
 }
 
 async function browserTest() {
+  const { loadWorkerCompute } = await import("./maps.compute.workers.mjs");
+  const pool = await loadWorkerCompute("scale", { workers: 3 });
+  try {
+    const result = await pool.run(7, Float32Array.of(1,2,3,4,5,6,7), new Float32Array(7).fill(2));
+    if (String(new Float32Array(result.buffer)) !== "2,4,6,8,10,12,14"
+        || String(pool.lastRun.ranges.map(r => r.count)) !== "2,2,3")
+      throw Error("invalid browser worker partition");
+  } finally {
+    await pool.destroy();
+  }
   const { loadCompute } = await import("./maps.compute.mjs");
   const kernel = await loadCompute("adjust", { backend: "gpu" }).catch(async error => {
     const adapter = await navigator.gpu.requestAdapter();
@@ -734,6 +744,8 @@ if (process.env.SLIME_TEST_CHROME) {
   const files = new Map([
     ["/", ["text/html", html]],
     ["/maps.compute.mjs", ["text/javascript", readFileSync("maps.compute.mjs")]],
+    ["/maps.compute.workers.mjs", ["text/javascript", readFileSync("maps.compute.workers.mjs")]],
+    ["/maps.compute.worker.mjs", ["text/javascript", readFileSync("maps.compute.worker.mjs")]],
     ["/maps.compute.auto.mjs", ["text/javascript", readFileSync("maps.compute.auto.mjs")]],
     ["/maps.wasm", ["application/wasm", wasm]],
     ["/maps.wgsl", ["text/plain", readFileSync("maps.wgsl")]],

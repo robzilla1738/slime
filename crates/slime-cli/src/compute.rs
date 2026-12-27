@@ -201,11 +201,26 @@ extern "C" {
             "import type {{ KernelName, ComputeOptions }} from \"./{js_stem}.compute.mjs\";\n{}",
             include_str!("../../../runtime/slime-rt-web/slime_adaptive.d.mts")
         );
+        let workers = format!(
+            "const stem = \"{js_stem}\";\nconst plans = new Map([{entries}]);\n{}",
+            include_str!("../../../runtime/slime-rt-web/slime_workers.mjs")
+        );
+        let worker = format!(
+            "import {{ loadCompute }} from \"./{js_stem}.compute.mjs\";\n{}",
+            include_str!("../../../runtime/slime-rt-web/slime_worker.mjs")
+        );
+        let worker_types = format!(
+            "import type {{ KernelName }} from \"./{js_stem}.compute.mjs\";\n{}",
+            include_str!("../../../runtime/slime-rt-web/slime_workers.d.mts")
+        );
         for (ext, code) in [
             ("mjs", loader),
             ("d.mts", declarations),
             ("auto.mjs", adaptive),
             ("auto.d.mts", adaptive_types),
+            ("workers.mjs", workers),
+            ("workers.d.mts", worker_types),
+            ("worker.mjs", worker),
         ] {
             let path = dir.join(format!("{stem}.compute.{ext}"));
             std::fs::write(&path, code)

@@ -113,6 +113,8 @@ pub fn scale(x: f32, y: f32) -> f32 { x * y }
             .args(["build", "maps.slime", "--lib", "--target", "web", "--release",
                 "--emit-compute", "--simd128", "--out", "vector"]));
     }
+    fs::write(dir.join("workers.mjs"), include_str!("web_workers.mjs")).expect("worker tests");
+    success(Command::new("node").current_dir(&dir).arg("workers.mjs"));
     fs::write(dir.join("check.mjs"), include_str!("web_compute.mjs")).expect("write JS test");
     success(Command::new("node").current_dir(&dir).arg("check.mjs"));
 }
