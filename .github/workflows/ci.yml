@@ -229,9 +229,7 @@ jobs:
           brew install llvm@23 lld openssl@3 pkgconf
           openssl_bin="$(brew --prefix openssl@3)/bin"
           "$openssl_bin/openssl" version | grep '^OpenSSL 3\.'
-          echo "$openssl_bin" >> "$GITHUB_PATH"
-          echo "/opt/homebrew/opt/llvm@23/bin" >> "$GITHUB_PATH"
-          echo "/opt/homebrew/opt/lld/bin" >> "$GITHUB_PATH"
+          printf '%s\n' "$openssl_bin" /opt/homebrew/opt/llvm@23/bin /opt/homebrew/opt/lld/bin >> "$GITHUB_PATH"
           llvm_version="$(/opt/homebrew/opt/llvm@23/bin/llc --version)"
           lld_version="$(/opt/homebrew/opt/lld/bin/wasm-ld --version)"
           head -n 2 <<< "$llvm_version"
@@ -343,10 +341,10 @@ jobs:
           node --test bench/v06/showcase/race-contract.test.mjs
           target/release/slime test apps/relay/relay.slime
           target/release/slime test apps/slime_editor/highlight.slime
-      - name: Workspace tests (excluding Linux-only X11 test)
+      - name: Workspace tests including native AppKit and web parity
         env:
           SLIME_ENFORCE_TIMING: "0"
-        run: cargo test --workspace --no-fail-fast -- --skip v02_asteroids_dual_target_release_and_rule_change
+        run: cargo test --workspace --no-fail-fast
       - name: Check and test slime-wasm and wasm32 lowering
         run: |
           cargo check -p slime-lower --target wasm32-unknown-unknown
