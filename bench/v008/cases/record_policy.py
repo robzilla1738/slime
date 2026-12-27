@@ -134,6 +134,9 @@ def check(slime, out):
                     source, store / "slime_store.c", "-lsqlite3", "-o", test], check=True)
     subprocess.run([test], cwd=out, check=True, timeout=10)
     subprocess.run([test, "frame-storage"], cwd=out, check=True, timeout=10)
+    saturated = subprocess.run([test, "saturated.slimerun"], cwd=out, check=True,
+                               capture_output=True, timeout=10)
+    assert saturated.stderr.count(b"recording incomplete") == 1
 
     subprocess.run([test, "windows.slimerun"], cwd=out, check=True, timeout=10)
     subprocess.run([test, "pool.slimerun"], cwd=out, check=True, timeout=10)

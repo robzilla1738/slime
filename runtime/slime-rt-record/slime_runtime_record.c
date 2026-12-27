@@ -1455,8 +1455,19 @@ static void finish_handle_event_locked(json_buf *mem, uint16_t kind, const char 
     if (finish_event_locked(mem)) push_frame_locked(kind, mem);
 }
 
+/* Once full, preserve the number of omitted events without allocating or
+ * serializing discarded frames. Only their header size is known. */
+static void drop_unbuilt_frame_locked(void) {
+    s_rec_dropped_events++;
+    s_rec_dropped_bytes += 22u;
+}
+
 static void emit_handle_event_locked(
     uint16_t kind, const char *kname, uint64_t handle, const char *req_id, const char *payload_json) {
+    if (recording_full()) {
+        drop_unbuilt_frame_locked();
+        return;
+    }
     json_buf frame = {0}, *mem = &frame;
     begin_event(mem, kind, kname, handle, 1, mono_ns());
     json_text(mem, payload_json);
@@ -1676,6 +1687,16 @@ void slime_runtime_record_net_accept(uint64_t handle) {
 
 static int record_request_locked(rec_conn_t *head, rec_conn_t *c,
                                  const uint8_t *rx, size_t hlen, size_t clen, int exact) {
+    if (recording_full()) {
+        /* Keep HTTP message boundaries for partial reads and pipelining.
+         * There will be no more retained frames needing request IDs. */
+        s_saw_http = 1;
+        c->req_emitted = 1;
+        c->reusable = exact && !c->resp_emitted;
+        if (!c->reusable) http_gap_locked("ambiguous_request_framing");
+        drop_unbuilt_frame_locked();
+        return 1;
+    }
     uint64_t handle = head->handle;
     /* Parse request line: METHOD SP PATH SP HTTP/... */
     size_t rl_end = 0u;
@@ -1903,8 +1924,10 @@ static void record_response_locked(rec_conn_t *c, const uint8_t *tx,
         status = 100 * (sp[1] - '0') + 10 * (sp[2] - '0') + (sp[3] - '0');
     }
     json_buf frame = {0};
-    begin_event(&frame, SLIME_EV_RESPONSE_SENT, "ResponseSent", handle, 1, mono_ns());
-    {
+    if (recording_full()) {
+        drop_unbuilt_frame_locked();
+    } else {
+        begin_event(&frame, SLIME_EV_RESPONSE_SENT, "ResponseSent", handle, 1, mono_ns());
         json_buf *mem = &frame;
         json_text(mem, "{\"status\":");
         json_int(mem, status);
@@ -1922,7 +1945,7 @@ static void record_response_locked(rec_conn_t *c, const uint8_t *tx,
         http_gap_locked("ambiguous_response_framing");
     }
     end_request_locked(c);
-    finish_handle_event_locked(&frame, SLIME_EV_RESPONSE_SENT, c->req_id);
+    if (!recording_full()) finish_handle_event_locked(&frame, SLIME_EV_RESPONSE_SENT, c->req_id);
 }
 
 /* Advance after a final response, repairing the dense heap-window index
@@ -2070,10 +2093,7 @@ static void on_store_event(void *ctx, const slime_store_record_event_t *ev) {
         s_rec_failed = 1;
     }
     if (recording_full()) {
-        /* After saturation count DB events and their frame headers. Do
-         * not fabricate a payload size for a snapshot never captured. */
-        s_rec_dropped_events++;
-        s_rec_dropped_bytes += 22u;
+        drop_unbuilt_frame_locked();
         pthread_mutex_unlock(&s_rec_mu);
         return;
     }

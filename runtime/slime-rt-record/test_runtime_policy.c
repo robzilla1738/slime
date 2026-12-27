@@ -385,6 +385,31 @@ static void reply_chunk(uint64_t h, const char *data) {
     slime_runtime_record_net_write(h, (const uint8_t *)data, strlen(data));
 }
 
+/* Saturate in the middle of a keep-alive exchange. Retire the old
+ * window and count omitted messages, including two pipelined after it. */
+static void check_saturated(const char *output) {
+    char *args[] = {"probe", "--record-out", (char *)output};
+    slime_runtime_record_init(3, args);
+    uint64_t h = UINT64_C(1) << 32 | 1u;
+    assert(parse_policy("max_ring_events = 2"));
+    slime_runtime_record_net_accept(h);
+    request_part(h, "GET /first HTTP/1.1\r\nX-Request-Id: A\r\n\r\n");
+    assert(s_window_count == 1 && !s_frame_full);
+    push_test_json("{}");
+    assert(s_frame_full && !s_rec_complete);
+    response_parts(h);
+    assert(!s_window_count && !s_active_requests);
+    request_part(h, "GET /second HTTP/1.1\r\nX-Request-Id: B\r\n\r\nPOST /third HTTP/1.1\r\n");
+    request_part(h, "Content-Length: 2\r\nX-Request-Id: C\r\n\r\n{}");
+    assert(!s_window_count && !s_active_requests);
+    reply_chunk(h, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\naHTTP/1.1 200 OK\r\n");
+    reply_chunk(h, "Content-Length: 1\r\n\r\nb");
+    slime_runtime_record_net_close(h);
+    assert(s_frames_len == 2 && s_rec_dropped_events == 7);
+    assert(s_rec_dropped_bytes == 24 + 6 * 22);
+    assert(!strcmp(s_incomplete_reason, "ring_overflow"));
+}
+
 /* Independently vary every possible two-chunk boundary in each direction,
  * including an exact header end or a split inside a body. */
 static void check_splits(const char *output) {
@@ -564,7 +589,8 @@ int main(int argc, char **argv) {
             return 0;
         }
 #endif
-        if (!strcmp(argv[1], "windows.slimerun")) check_heap_windows();
+        if (!strcmp(argv[1], "saturated.slimerun")) check_saturated(argv[1]);
+        else if (!strcmp(argv[1], "windows.slimerun")) check_heap_windows();
         else if (!strcmp(argv[1], "pool.slimerun")) check_reuse();
         else if (!strcmp(argv[1], "splits.slimerun")) check_splits(argv[1]);
         else if (!strncmp(argv[1], "fifo", 4)) check_pipeline(argv[1]);
@@ -602,6 +628,8 @@ int main(int argc, char **argv) {
 
     slime_runtime_record_init(3, args);
     assert(s_rec_enabled);
+    assert(parse_policy("max_bytes = 50331648") && s_frame_budget == 48u * 1024 * 1024);
+    assert(!parse_policy("max_bytes = 50331649"));
     assert(parse_policy("max_bytes = 48"));
     push_test_json("{}");
     push_test_json("{}");
