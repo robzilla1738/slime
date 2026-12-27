@@ -46,6 +46,10 @@ def healthy(command, env, ca):
             _, stderr = child.communicate(timeout=5)
             assert child.returncode == 0, (child.returncode, stderr)
             assert events(stderr) == ["listening", "shutdown"], stderr
+            steps = ["main", "db_open", "db_ready", "listen", "listening"] if env.get("SLIME_TRACE_STARTUP") == "1" else []
+            assert [line for line in stderr.splitlines() if line.startswith("slime-startup ")] == [
+                f"slime-startup {step}" for step in steps
+            ]
         finally:
             if child.poll() is None:
                 child.kill()
@@ -56,6 +60,7 @@ def verify(binary, work, tls):
     db = work / "orders.db"
     environment = {key: value for key, value in os.environ.items()
                    if not key.startswith(("SLIME_GRANT_", "SLIME_RECORD_"))}
+    environment.pop("SLIME_TRACE_STARTUP", None)
     allowed = dict(environment, SLIME_GRANT_DB=str(db), SLIME_GRANT_NET="loopback")
     flags = [binary]
     ca = None
@@ -83,8 +88,9 @@ def verify(binary, work, tls):
         rejected([*command, "--port", str(occupied.getsockname()[1])], allowed, 12)
 
     # Reopen the same store after listener failures and a normal shutdown.
-    for _ in range(2):
-        healthy([*command, "--port", "0"], allowed, ca)
+    healthy([*command, "--port", "0"], allowed, ca)
+    restart = allowed if tls else dict(allowed, SLIME_TRACE_STARTUP="1")
+    healthy([*command, "--port", "0"], restart, ca)
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
         assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
         assert conn.execute("SELECT stock, reserved, ledger FROM balance").fetchall() == [(10, 0, 0)]

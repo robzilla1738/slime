@@ -253,8 +253,11 @@ Neither outcome claims to have checked the remaining contract.
 
 ## Diagnosing candidate startup
 
-On Unix, run the existing W5 campaign with `env SLIME_TRACE_STARTUP=1`
-to observe launch progress. The CLI reports connection attempts, last
+On Unix, run the Shop HTTP, W5 or Dispatch campaign with
+`env SLIME_TRACE_STARTUP=1` to observe launch progress. Shop and Dispatch
+mark entry, database open, schema initialization, listener bind and port
+discovery. W5 also identifies worker and writer progress.
+The CLI reports connection attempts, last
 socket error and process status on timeout. The trace accepts only seven
 fixed progress names from the candidate. It reads at most 4 KiB before
 teardown. A missing marker cannot establish where a child stopped. A

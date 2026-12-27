@@ -1096,6 +1096,8 @@ fn run_server(conn: DbConn, checkout: Checkout, listener: TcpListener, cfg: Serv
 }
 
 fn serve() -> i32 uses { Process, Console, Clock, Net, Http, Db } {
+    let trace_startup = match Process.env("SLIME_TRACE_STARTUP") { Some(v) => v.as_str() == "1", None => false }
+    if trace_startup { Console.eprintln("slime-startup main") }
     Process.install_shutdown_signals()
     let (cfg, db_path, stop_stage, recovery_stop) = parse_cli()
     if cfg.bad_arg || cfg.db_missing {
@@ -1103,6 +1105,7 @@ fn serve() -> i32 uses { Process, Console, Clock, Net, Http, Db } {
         return 2i32
     }
 
+    if trace_startup { Console.eprintln("slime-startup db_open") }
     let conn = match Db.open(db_path.as_str(), MAX_DL) {
         Ok(c) => c,
         Err(e) => {
@@ -1110,6 +1113,7 @@ fn serve() -> i32 uses { Process, Console, Clock, Net, Http, Db } {
             return if e == DbError.PermissionDenied { 13i32 } else { 10i32 }
         }
     }
+    if trace_startup { Console.eprintln("slime-startup db_ready") }
     let schema_ok = init_schema(conn, MAX_DL, recovery_stop.as_str())
     if schema_ok {
         let checkout = match prepare_checkout(conn) {
@@ -1130,10 +1134,12 @@ fn serve() -> i32 uses { Process, Console, Clock, Net, Http, Db } {
             tx_seq: 0u64,
             trace_seq: 0u64,
         }
+        if trace_startup { Console.eprintln("slime-startup listen") }
         let rc = match Net.tcp_listen(SockAddr.loopback(cfg.port)) {
             Ok(listener) => {
                 let code = match listener.local_addr() {
                     Ok(local) => {
+                        if trace_startup { Console.eprintln("slime-startup listening") }
                         println(local.port())
                         log_event("listening", 0u64, 0u64, 200u32, "ready")
                         run_server(conn, checkout, listener, cfg, stop_stage.as_str(), mut m)

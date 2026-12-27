@@ -54,19 +54,24 @@ def startup(tmp, binary=BINARY):
     db = tmp / "startup.sqlite"
     env = dict(os.environ, SLIME_GRANT_NET="loopback", SLIME_GRANT_DB=str(db))
 
-    def rejected(status, *args):
-        result = subprocess.run([binary, *args], env=env, capture_output=True, timeout=5)
+    def rejected(status, *args, steps=()):
+        child_env = dict(env, SLIME_TRACE_STARTUP="1" if steps else "0")
+        result = subprocess.run([binary, *args], env=child_env, capture_output=True, timeout=5)
         assert result.returncode == status and not result.stdout, result
+        assert [line for line in result.stderr.splitlines() if line.startswith(b"slime-startup ")] == [
+            f"slime-startup {step}".encode() for step in steps
+        ]
 
     rejected(2)
     rejected(2, "--db", db, "--port", "65536")
     denied = tmp / "ungranted.sqlite"
-    rejected(13, "--db", denied, "--port", "0")
+    rejected(13, "--db", denied, "--port", "0", steps=("main", "db_open"))
     assert not denied.exists()
     with socket.socket() as occupied:
         occupied.bind(("127.0.0.1", 0))
         occupied.listen()
-        rejected(12, "--db", db, "--port", str(occupied.getsockname()[1]))
+        rejected(12, "--db", db, "--port", str(occupied.getsockname()[1]),
+                 steps=("main", "db_open", "db_ready", "listen"))
     with server(db, binary) as (proc, port):
         assert request(port, "points")[0] == 200
     assert proc.returncode == 0

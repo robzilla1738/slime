@@ -605,6 +605,8 @@ fn serve(conn: DbConn, listener: TcpListener, origin: str) uses { Process, Net, 
 }
 
 fn run_dispatch() -> i32 uses { Process, Console, Clock, Net, Http, Db } {
+    let trace_startup = match Process.env("SLIME_TRACE_STARTUP") { Some(v) => v.as_str() == "1", None => false }
+    if trace_startup { Console.eprintln("slime-startup main") }
     Process.install_shutdown_signals()
     let mut port = 8791u32
     let mut browser = 8790u32
@@ -636,6 +638,7 @@ fn run_dispatch() -> i32 uses { Process, Console, Clock, Net, Http, Db } {
     }
     let mut origin = String.from("http://127.0.0.1:")
     push_u64_dec(mut origin, browser.to_u64())
+    if trace_startup { Console.eprintln("slime-startup db_open") }
     let conn = match Db.open(db.as_str(), MAX_DL) {
         Ok(c) => c,
         Err(e) => {
@@ -643,12 +646,15 @@ fn run_dispatch() -> i32 uses { Process, Console, Clock, Net, Http, Db } {
             return if e == DbError.PermissionDenied { 13i32 } else { 10i32 }
         }
     }
+    if trace_startup { Console.eprintln("slime-startup db_ready") }
     let mut rc = 11i32
     if schema(conn, MAX_DL, large) {
+        if trace_startup { Console.eprintln("slime-startup listen") }
         match Net.tcp_listen(SockAddr.loopback(port)) {
             Ok(listener) => {
                 match listener.local_addr() {
                     Ok(addr) => {
+                        if trace_startup { Console.eprintln("slime-startup listening") }
                         println(addr.port())
                         serve(conn, listener, origin.as_str())
                         rc = 0i32

@@ -7,7 +7,7 @@ targets = ["native", "web"]
 name = "dispatch"
 version = "0.1.0"
 source = "path:dispatch"
-sha256 = "69fd3a757d6be9914ff8732252e0bd316696d9ade87d6dc02e0609e506ca36c3"
+sha256 = "f652279451bffc8cb8410f4721031db0a94c9f6336e360a72d377c3f3e6f49eb"
 dependencies = ["dispatch_score"]
 capabilities = ["Clock", "Console", "Db", "Http", "Net", "Process"]
 
