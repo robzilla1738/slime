@@ -108,3 +108,36 @@ Before enabling skips, compare live predictions with **all** actual provider res
 ### Follow-up after adding receipt assertions
 
 The VM suite now verifies a new checkout returns 201 and a retry with a mismatched SKU returns 409 without changing inventory or the ledger. A [second frozen run](../bench/v06/ci/apple-m5-max-shop.jsonl) repeated all 100 comparisons and all 20 injected failures. Both the native clients and VM suites detected 20/20. Selection remained unchanged. The two added assertions were informed by the first campaign, so this is a regression check on known faults.
+
+## v0.0.8 offline provider audit
+
+**Selection stays advisory.** The [auditor](../bench/v008/ci/audit.py) only reads local files and Git objects. Keep every provider job and every release qualification running. It neither requests provider access nor installs a workflow, changes caches or grants skip permission. The earlier historical replay cannot supply these observations. No qualifying provider campaign ships with this tool.
+
+Use Python 3.11 or later and Git with `--no-lazy-fetch`. Run from the repository root. The [protocol tests](../bench/v008/ci/test_audit.py) use 100 **synthetic** comparisons plus 20 **synthetic** controls. They exercise missed failures, an expired review, mismatched job attempts, unavailable jobs and the full-suite switch. Synthetic data cannot enter the provider CLI.
+
+```fish
+python3 -B bench/v008/ci/test_audit.py -v
+python3 -B bench/v008/ci/audit.py evidence/manifest.json --manifest-sha256 $reviewed_digest --planner target/release/slime > target/ci-audit.json
+python3 -B bench/v008/ci/audit.py evidence/manifest.json --manifest-sha256 $reviewed_digest --planner target/release/slime --force-full > target/ci-disabled.json
+```
+
+Exit 0 means the supplied sample was structurally complete and no missed failures were observed in that mode. Exit 1 identifies missed failures. Exit 2 is inconclusive. Never replace a failed normal audit with a forced-full pass. The switch rehearses the projection with all checks retained. It changes no scheduling.
+
+### Evidence handoff
+
+A trusted collector outside the candidate checkout must capture the original clean prediction before any full job finishes. Collect all results, including ordinary failures. Never rerun the planner retrospectively for old outcomes. Freeze a representative sample and runner weights before evaluation. Have an independent reviewer reconcile the complete inventory against provider records, check the policy and job mapping, verify the summary ran unconditionally, and pass the reviewed manifest SHA-256 separately. **A digest from the same untrusted bundle cannot establish provenance.** The auditor cannot verify a provider identity, coverage of the sampling frame or causal independence of mutations from local bytes alone.
+
+Use UTF-8 JSON. All timestamps and elapsed durations use integer milliseconds. Timestamps are Unix time. Hashes are lowercase SHA-256 over exact file bytes unless specified. Git revisions are full 40-character commit IDs. The fixture constructors in the protocol tests illustrate the shape.
+
+- `manifest.json` contains `schema: "slime-ci-shadow/1"`, `kind: "provider"`, `reviewed_ms`, `expires_ms`, `planner_sha256`, `weights` and the chronological `pairs` array. Use positive relative runner-minute weights for `linux`, `macos`, `windows-msvc` and `wasm-determinism` from the reviewed rate sheet. Pin the exact planner binary supplied on the command line.
+- Each pair contains `candidate`, `base`, positive integer `run_id` and `attempt`, boolean `release`, `workflow_sha256`, `policy_sha256` and `sha256` of the adjacent `<candidate>.json`. Bind the workflow and policy to the candidate's `.github/workflows/ci.yml` and `slime-ci.toml`. Release rows always retain all jobs. The auditor checks the local Git diff, including both names of a rename. Supply complete local history.
+- For at least 20 extra control pairs, add `seed` with `producer`, downstream logical `consumer`, failing provider `job` and `mutation_sha256`. Compute the latter over raw bytes of `git diff --raw -z --no-abbrev --no-renames --no-ext-diff --no-textconv BASE CANDIDATE --`. Each control needs a distinct passing ordinary candidate as its base and a distinct mutation. Verify independently that the change actually caused the specified downstream failure. Controls never contribute to savings.
+- Each candidate file repeats the pair identity, release flag, workflow and policy hashes, plus `planner_sha256`. Include the unmodified `plan` from `slime ci --plan --base <base> --json`, `ready_ms` for the common runner-ready origin, `planned_ms` when the Linux prediction finished, `full_suite: true`, `jobs` and `summary`. A missing, dirty or projected plan is ineligible. A valid full fallback is measurable.
+- Key `jobs` by all four provider IDs. Each entry repeats `candidate`, `run_id`, `attempt` and supplies `completed: true`, `start_ms`, `end_ms`, `cache_ms` contained within that interval, `result` of `success` or `failure`, and `failed_checks` listing each failing logical ID, empty on success. Never substitute zero for missing cache telemetry. A cancelled, skipped or blocked dependent job leaves an incomplete observation. Do not silently discard such a run or infer its result.
+- The independent `summary` repeats the same candidate, run and attempt, with `unconditional: true`, `end_ms` and the aggregate `result`. Require failure if any full job failed. An unclassified provider failure, missing summary or changed job map requires review before the evidence can be used.
+
+### Reading the projection
+
+A provider job contributes its **entire** duration whenever any mapped check is selected. The cross-host comparison also requires both Linux and macOS. An omitted failing logical check counts as a miss even if another check retained its provider. Unknown inputs and changed shared files require full coverage. Review the conservative `GROUPS` mapping in the auditor whenever workflow steps change, including changes within an existing job ID.
+
+Weighted minutes sum elapsed job minutes multiplied by runner weights. Cache maintenance inside each job is reported separately and already charged. The projection adds the full Linux planning interval once. Wall time runs from readiness until the last job finishes. The projection preserves observed job start offsets and adds the planner delay. Neither calculation measures a skipped run, queue savings, billing rounding, external cache storage or altered contention. Review actual and projected wall medians and p95, fallback fraction, path areas, distinct diffs and the chronological observations. The paired 95% interval resamples ordinary candidate rows, assuming independent changes. Related changes need a separate blocked analysis. Compare the projection with the roadmap's 35% target and 70% stretch goal only after checking representativeness and provenance. Zero misses alone does not qualify an optimization.
