@@ -72,6 +72,14 @@ run_c_suite() {
     clang -std=c11 -O2 -Wall -Wextra -Werror -pedantic -pthread \
       runtime/slime-rt-tasks/slime_tasks.c runtime/slime-rt-tasks/test_slime_tasks.c -lm \
       -o "$tmp/t_tasks" && "$tmp/t_tasks" || exit 1
+    clang -std=c11 -O2 -Wall -Wextra -Werror -pedantic -pthread \
+      runtime/slime-rt-tasks/slime_tasks.c runtime/slime-rt-tasks/test_slime_tasks_v007.c -lm \
+      -o "$tmp/t_channels" && "$tmp/t_channels" || exit 1
+    # This test includes the implementation to deny allocations after task admission.
+    clang -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -pthread \
+      -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all \
+      runtime/slime-rt-tasks/test_slime_tasks_queue.c -lm \
+      -o "$tmp/t_queue" && "$tmp/t_queue" || exit 1
     clang++ -std=c++17 -Wall -Wextra -Werror -fsyntax-only -Iruntime/slime-rt-c -Iruntime/slime-rt-tasks -x c++ - << 'EOF' || exit 1
 #include "slime_rt.h"
 #include "slime_tasks.h"
