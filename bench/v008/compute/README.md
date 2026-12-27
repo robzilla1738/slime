@@ -173,15 +173,24 @@ For supported kernels this loads one compiled Wasm module into two private insta
 
 ## Force a native SIMD map
 
-The same strict two-input f32 maps can be built as native libraries on
-ARM64 and x86-64. For the `times` example above, save the kernel as
-`pair.slime` and run
+On ARM64 and x86-64, native libraries can vectorize straight-line expressions
+on two `f32` storage inputs. Save these kernels as `pair.slime`.
+
+```slime
+@cpu_gpu fn times(x:f32, y:f32) -> f32 { x*y }
+@cpu_gpu fn blend(x:f32, y:f32) -> f32 {
+    let delta = y-x
+    x + delta*0.25f32
+}
+```
+
+Build both entry points for each kernel with one command.
 
 ```fish
 slime build pair.slime --lib --target native --release --emit-compute --simd128 --out out
 ```
 
-The generated `out/pair.h` declares a C11 and C++17 entry point. Link a
+The generated `out/pair.h` declares scalar and SIMD C11/C++17 entry points. Link a
 consumer against `out/libpair.a`. The C cartridge target also accepts
 both switches. No web loader, device or runtime selection is involved.
 
@@ -193,20 +202,31 @@ int main(void) {
     const float b[] = {3, 3, 3, 3, 3};
     float out[5];
     uint32_t groups = slime_map_times_simd(5, a, b, out);
-    return groups != 1 || out[0] != 3 || out[4] != 15;
+    if (groups != 1 || out[0] != 3 || out[4] != 15) return 1;
+    if (slime_map_blend_scalar(2, a, b, out) != 2) return 1;
+    return out[0] != 1.5f || out[1] != 2.25f;
 }
 ```
 
-All pointwise kernels in this build must pass the same MIR check as the
-four-lane Wasm path. A uniform, a compound expression or reversed operands
-cause a build diagnostic. Ordinary native builds keep their existing ABI.
+Each native kernel must return an expression that uses both inputs.
+Copies, finite `f32` literals and `+`, `-`, `*`, `/` are supported.
+The compiler follows local assignments in order, including repeated use of
+the same intermediate. It preserves operand order and intermediate rounding.
+It rejects branches, calls, uniforms, fast math and unsupported layouts.
+The Web SIMD subset above and ordinary native builds are unchanged.
 
 Pass three arrays of at least `count` floats. The two read-only inputs may
 alias. The output must be disjoint from both. Pointers need float alignment
-only. Counts below 4 or above `INT32_MAX`, null or misaligned pointers and
-output overlap return zero before any write. The caller remains responsible
-for capacity and pointer validity. Success returns `count / 4` groups after
-the scalar helper has handled any final one to three elements.
+only. Counts above `INT32_MAX`, null or misaligned pointers and output
+overlap return zero before any write. The caller remains responsible for
+capacity and pointer validity.
+
+* `_simd` requires at least four elements. It returns `count / 4` groups
+  after processing any final one to three elements with the scalar helper.
+* `_scalar` forces the scalar loop and returns the number of elements.
+  Use it for short inputs or a scalar reference. Both entry points return
+  zero without writes for counts below their minimum. Choose the entry
+  point explicitly. A rejected SIMD call does not dispatch another path.
 
 Run the [native integration test](../../../crates/slime-cli/tests/native_simd.rs)
 with LLVM 23 tools (Clang, Clang++, llc, llvm-objdump, llvm-nm and llvm-lib or llvm-ar) on the path.
@@ -216,11 +236,13 @@ cargo test -p slime-cli --test native_simd -- --nocapture
 ```
 
 It disassembles the generated object and links a [C driver](../../../crates/slime-cli/tests/native_simd.c)
-against the actual archive. A second build swaps all four vector operations
-in disposable LLVM IR. The expected result changes only for complete groups.
-A separate C++ consumer covers a map with no explicit scalar export. The
-macOS ARM64 run observed four NEON arithmetic instructions and verified
-counts through 1,000,000. Independent x86-64 execution remains outstanding.
+against the actual archive. It compares seven maps with independent C
+arithmetic, including a multiply-add that changes under contraction, signed
+zero and a subnormal input. A second build swaps every vector operation
+in disposable LLVM IR. Only complete groups in the SIMD entry point should
+change. A separate C++ consumer covers an internal kernel. The macOS ARM64
+run verified counts through 1,000,000. Independent x86-64 execution of
+the compound maps remains outstanding.
 This test measures correctness only.
 
 ### Check Linux and Windows x86-64 output

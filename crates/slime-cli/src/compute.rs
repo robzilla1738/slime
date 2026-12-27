@@ -103,9 +103,14 @@ pub fn prepare(
         let shader = json_escape(&entry.shader_name);
         let width = map.width;
         let slots = bindings.join(",");
-        let vectorized = simd && slime_llvm::emit::compute::simd_op(function, &buffers).is_some();
+        let vectorized = simd
+            && if native {
+                slime_llvm::emit::compute::supports_native_simd(function, &buffers)
+            } else {
+                slime_llvm::emit::compute::simd_op(function, &buffers).is_some()
+            };
         if native && !vectorized {
-            return Err(format!("native SIMD requires a strict f32 binary map (+, -, *, /) on two storage arguments in order, unsupported kernel {name}"));
+            return Err(format!("native SIMD requires straight-line strict f32 arithmetic (+, -, *, /) using both storage arguments, unsupported kernel {name}"));
         }
         let vector_flag = if vectorized { ",simd:true" } else { "" };
         descriptors.push(format!(
@@ -114,7 +119,9 @@ pub fn prepare(
         if vectorized {
             let vector = format!("{symbol}_simd");
             reserve(&vector)?;
-            if !native {
+            if native {
+                reserve(&format!("{symbol}_scalar"))?;
+            } else {
                 exports.push(vector);
             }
         }
@@ -148,14 +155,16 @@ impl Compute {
 extern "C" {
 #endif
 /* Supply count floats per array, with output disjoint from both inputs.
-   Returns count / 4 vector groups after writing all results including the tail.
-   Zero means rejected with no writes. Count must be between 4 and INT32_MAX. */
+   _simd returns count / 4 groups after writing all results including the tail.
+   _scalar returns count. Minimum counts are 4 and 1 respectively.
+   Zero means rejected with no writes. Maximum count is INT32_MAX. */
 "#,
         );
         for batch in &self.batches {
             let _ = writeln!(
                 header,
-                "uint32_t {}_simd(uint32_t count, const float *a, const float *b, float *out);",
+                "uint32_t {0}_simd(uint32_t count, const float *a, const float *b, float *out);\n\
+                 uint32_t {0}_scalar(uint32_t count, const float *a, const float *b, float *out);",
                 batch.symbol
             );
         }

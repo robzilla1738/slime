@@ -670,7 +670,7 @@ pub fn emit_module_with_record_sites(
         .map(|(i, tt)| table_storage_cols(m, i as u32, &tt.elem_ty, options.target, &layouts).len().max(layouts.columns(m, i as u32, options.target).len()))
         .max()
         .unwrap_or(0);
-    let tbaa = crate::tbaa::Tbaa::new(
+    let mut tbaa = crate::tbaa::Tbaa::new(
         max_cols, uses_tables || uses_columns, column_loops, debug.as_mut(),
     );
 
@@ -884,7 +884,8 @@ pub fn emit_module_with_record_sites(
         if native_maps && !batch.simd {
             return Err(CodegenError::new("native compute requires a SIMD batch"));
         }
-        compute::append_batch(&mut out, m, options, func, &batch.symbol, &batch.buffers)
+        let scalar_loop = native_maps.then(|| tbaa.scalar_loop(debug.as_mut()));
+        compute::append_batch(&mut out, m, options, func, &batch.symbol, &batch.buffers, scalar_loop)
             .map_err(CodegenError::new)?;
         if options.target == Target::Wasm32 {
             exported.push(batch.symbol.clone());
@@ -894,9 +895,13 @@ pub fn emit_module_with_record_sites(
                 return Err(CodegenError::new("forced SIMD batch requires simd128"));
             }
             let vector = format!("{}_simd", batch.symbol);
-            let op = compute::simd_op(func, &batch.buffers)
+            let plan = compute::vector_plan(func, &batch.buffers, options.target)
                 .ok_or_else(|| CodegenError::new("unsupported SIMD batch after lowering"))?;
-            compute::append_simd(&mut out, &batch.symbol, op, options.target);
+            if native_maps {
+                compute::append_scalar(&mut out, &batch.symbol);
+                exported.push(format!("{}_scalar", batch.symbol));
+            }
+            compute::append_simd(&mut out, &batch.symbol, &plan, options.target);
             exported.push(vector);
         }
     }

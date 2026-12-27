@@ -55,6 +55,7 @@ pub(super) fn append_batch(
     func: &Function,
     symbol: &str,
     buffers: &[Buffer],
+    scalar_loop: Option<usize>,
 ) -> Result<(), String> {
     let out = func.param_locals().len();
     if buffers.len() != out + 1 {
@@ -65,7 +66,7 @@ pub(super) fn append_batch(
     let (linkage, attrs) = if opts.target == Target::Native {
         if !(is_aarch64_native(opts) || is_x86_64_native(opts)) {
             return Err(format!(
-                "native SIMD requires an ARM64 or x86-64 binary f32 map for {}",
+                "native SIMD requires an ARM64 or x86-64 two-input f32 map for {}",
                 func.name
             ));
         }
@@ -92,11 +93,20 @@ pub(super) fn append_batch(
             return Err(format!("incompatible compute layout for {} buffer {i}: CPU {size} bytes, GPU {bytes} live bytes", func.name));
         }
         let lty = llvm_type(module, ty);
-        let _ = writeln!(body, "  %offset{i} = mul i32 %i, {}", buffer.stride);
-        let _ = writeln!(
-            body,
-            "  %element{i} = getelementptr i8, ptr %buf{i}, i32 %offset{i}"
-        );
+        if opts.target == Target::Native {
+            // Only f32 arrays reach this path. Use element indices so a valid
+            // large count cannot overflow a signed i32 byte offset.
+            let _ = writeln!(
+                body,
+                "  %element{i} = getelementptr float, ptr %buf{i}, i32 %i"
+            );
+        } else {
+            let _ = writeln!(body, "  %offset{i} = mul i32 %i, {}", buffer.stride);
+            let _ = writeln!(
+                body,
+                "  %element{i} = getelementptr i8, ptr %buf{i}, i32 %offset{i}"
+            );
+        }
         let ptr = if buffer.needs_pack() {
             let _ = writeln!(ir, "  %packed{i} = alloca {lty}, align 4");
             if i != out {
@@ -124,6 +134,7 @@ pub(super) fn append_batch(
             args.push(format!("{lty} %arg{i}"));
         }
     }
+    let hint = scalar_loop.map_or_else(String::new, |id| format!(", !llvm.loop !{id}"));
     let _ = writeln!(
         ir,
         "  %empty = icmp eq i32 %count, 0
@@ -132,7 +143,7 @@ loop:
   %i = phi i32 [0, %entry], [%next, %loop]
 {body}  %next = add i32 %i, 1
   %more = icmp ult i32 %next, %count
-  br i1 %more, label %loop, label %done
+  br i1 %more, label %loop, label %done{hint}
 done:
   ret void
 }}"
@@ -140,16 +151,44 @@ done:
     Ok(())
 }
 
-/// Prove that the returned scalar is exactly one IEEE binary operation on
-/// two distinct storage arguments. Follow lowered copies, never calls, state
-/// accesses, casts, projections or branches. Unrecognized MIR stays scalar.
+#[derive(Clone)]
+struct Lanes {
+    operand: String,
+    // Bits 0 and 1 identify storage inputs contributing to this value.
+    inputs: u8,
+}
+
+pub(super) struct VectorPlan {
+    instructions: String,
+    result: String,
+    first_op: &'static str,
+}
+
+/// Keep the Web adapter restricted to its original ordered binary contract.
 pub fn simd_op(func: &Function, buffers: &[Buffer]) -> Option<&'static str> {
+    vector_plan(func, buffers, Target::Wasm32).map(|plan| plan.first_op)
+}
+
+pub fn supports_native_simd(func: &Function, buffers: &[Buffer]) -> bool {
+    vector_plan(func, buffers, Target::Native).is_some()
+}
+
+/// Map each MIR definition to a fresh four-lane SSA value. Preserve operand
+/// order and intermediate rounding, including when a local is reassigned.
+/// Reject the whole batch for any non-arithmetic statement or control flow.
+pub(super) fn vector_plan(
+    func: &Function,
+    buffers: &[Buffer],
+    target: Target,
+) -> Option<VectorPlan> {
     if func.is_fast_math
         || func.param_count != 2
         || func.ret_ty != Type::F32
         || func.param_locals().iter().any(|p| p.ty != Type::F32)
         || buffers.len() != 3
-        || buffers.iter().any(|b| b.stride != 4 || b.needs_pack())
+        || buffers
+            .iter()
+            .any(|b| b.stride != 4 || b.fields.len() != 1 || b.fields[0] != (0..4))
     {
         return None;
     }
@@ -157,56 +196,98 @@ pub fn simd_op(func: &Function, buffers: &[Buffer]) -> Option<&'static str> {
         return None;
     };
     let mut values = vec![None; func.locals.len()];
-    values[0] = Some(0);
-    values[1] = Some(1);
-    let read = |arg: &Operand, map: &[Option<u8>]| match arg {
-        Operand::Move(p) | Operand::Copy(p) if p.projections.is_empty() => map[p.local.0 as usize],
+    values[0] = Some(Lanes {
+        operand: "%x".into(),
+        inputs: 1,
+    });
+    values[1] = Some(Lanes {
+        operand: "%y".into(),
+        inputs: 2,
+    });
+    let read = |arg: &Operand, map: &[Option<Lanes>]| match arg {
+        Operand::Move(p) | Operand::Copy(p) if p.projections.is_empty() => {
+            map.get(p.local.index())?.clone()
+        }
+        Operand::Const(ConstValue::F32(v)) if target == Target::Native && v.is_finite() => {
+            let c = fmt_f32(*v);
+            Some(Lanes {
+                operand: format!("<float {c}, float {c}, float {c}, float {c}>"),
+                inputs: 0,
+            })
+        }
         _ => None,
     };
-    let mut operation = None;
-    for stmt in &block.stmts {
+    let mut instructions = String::new();
+    let mut first_op = None;
+    for (index, stmt) in block.stmts.iter().enumerate() {
         match stmt {
             Statement::StorageLive { .. }
             | Statement::StorageDead { .. }
             | Statement::Nop { .. } => {}
-            Statement::Assign { place, rvalue, .. } if place.projections.is_empty() => {
+            Statement::Assign { place, rvalue, .. }
+                if place.projections.is_empty()
+                    && func.locals.get(place.local.index())?.ty == Type::F32 =>
+            {
                 let value = match rvalue {
                     Rvalue::Use(arg) => read(arg, &values)?,
-                    Rvalue::BinaryOp { op, lhs, rhs }
-                        if operation.is_none()
-                            && read(lhs, &values)? == 0
-                            && read(rhs, &values)? == 1 =>
-                    {
-                        operation = Some(match op {
+                    Rvalue::BinaryOp { op, lhs, rhs } => {
+                        let lhs = read(lhs, &values)?;
+                        let rhs = read(rhs, &values)?;
+                        if target == Target::Wasm32
+                            && (first_op.is_some() || lhs.inputs != 1 || rhs.inputs != 2)
+                        {
+                            return None;
+                        }
+                        let opcode = match op {
                             BinOp::FAdd => "fadd",
                             BinOp::FSub => "fsub",
                             BinOp::FMul => "fmul",
                             BinOp::FDiv => "fdiv",
                             _ => return None,
-                        });
-                        2
+                        };
+                        first_op.get_or_insert(opcode);
+                        let operand = format!("%lane{index}");
+                        let _ = writeln!(
+                            instructions,
+                            "  {operand} = {opcode} <4 x float> {}, {}",
+                            lhs.operand, rhs.operand
+                        );
+                        Lanes {
+                            operand,
+                            inputs: lhs.inputs | rhs.inputs,
+                        }
                     }
                     _ => return None,
                 };
-                values[place.local.0 as usize] = Some(value);
+                values[place.local.index()] = Some(value);
             }
             _ => return None,
         }
     }
-    match &block.terminator {
-        Terminator::Return { value, .. } if read(value, &values)? == 2 => operation,
-        _ => None,
+    let Terminator::Return { value, .. } = &block.terminator else {
+        return None;
+    };
+    let result = read(value, &values)?;
+    if result.inputs != 3 {
+        return None;
     }
+    Some(VectorPlan {
+        instructions,
+        result: result.operand,
+        first_op: first_op?,
+    })
 }
 
 /// Use unaligned vector loads: chunk buffers are packed end to end, and
 /// even a page-aligned start does not imply a 16-byte-aligned second array.
-pub(super) fn append_simd(ir: &mut String, batch: &str, op: &str, target: Target) {
+pub(super) fn append_simd(ir: &mut String, batch: &str, plan: &VectorPlan, target: Target) {
+    let body = &plan.instructions;
+    let value = &plan.result;
     let (result, guard, finish) = match target {
-        Target::Wasm32 => ("void", "", "ret void"),
+        Target::Wasm32 => ("void", String::new(), "ret void"),
         Target::Native => (
             "i32",
-            NATIVE_GUARD,
+            native_guard(4),
             "%groups = lshr i32 %count, 2\n  ret i32 %groups",
         ),
     };
@@ -230,8 +311,7 @@ vector:
   %po = getelementptr float, ptr %out, i32 %i
   %x = load <4 x float>, ptr %pa, align 1
   %y = load <4 x float>, ptr %pb, align 1
-  %result = {op} <4 x float> %x, %y
-  store <4 x float> %result, ptr %po, align 1
+{body}  store <4 x float> {value}, ptr %po, align 1
   %next = add i32 %i, 4
   %more = icmp ult i32 %next, %end
   br i1 %more, label %vector, label %tail
@@ -246,10 +326,26 @@ tail:
     );
 }
 
+/// The scalar ABI returns the number of elements, including counts below 4.
+pub(super) fn append_scalar(ir: &mut String, batch: &str) {
+    let guard = native_guard(1);
+    let _ = writeln!(
+        ir,
+        r#"
+define i32 @{batch}_scalar(i32 %count, ptr %a, ptr %b, ptr %out) nounwind #0 {{
+entry:
+{guard}  call void @{batch}(i32 %count, ptr %a, ptr %b, ptr %out)
+  ret i32 %count
+}}"#
+    );
+}
+
 // Signed GEP indices require a positive i32 count. Reject overlaps before
 // the first write, including partial overlaps in either direction. The two
 // read-only arrays may alias. Array capacity remains a C caller obligation.
-const NATIVE_GUARD: &str = r#"  %short_count = icmp slt i32 %count, 4
+fn native_guard(minimum: u32) -> String {
+    format!(
+        r#"  %short_count = icmp slt i32 %count, {minimum}
   %aa = ptrtoint ptr %a to i64
   %bb = ptrtoint ptr %b to i64
   %oo = ptrtoint ptr %out to i64
@@ -282,4 +378,6 @@ const NATIVE_GUARD: &str = r#"  %short_count = icmp slt i32 %count, 4
 invalid:
   ret i32 0
 start:
-"#;
+"#
+    )
+}

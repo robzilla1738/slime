@@ -1,7 +1,7 @@
 //! Exercise the native ABI and prove the four-lane body actually produced the prefix.
 #![cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
 
-use slime_llvm::emit::compute::{Batch, Buffer};
+use slime_llvm::emit::compute::{supports_native_simd, Batch, Buffer};
 use slime_llvm::{CodegenOptions, TargetCpu};
 use std::{fs, path::Path, process::Command};
 
@@ -11,12 +11,18 @@ const MAPS: &str = r#"
 @export("product")
 @cpu_gpu pub fn times(x:f32, y:f32) -> f32 { x*y }
 @cpu_gpu fn quotient(x:f32, y:f32) -> f32 { x/y }
+@cpu_gpu fn chain(x:f32, y:f32) -> f32 { x*y+x }
+@cpu_gpu fn reverse(x:f32, y:f32) -> f32 { y-x }
+@cpu_gpu fn blend(x:f32, y:f32) -> f32 { let delta = y-x; x + delta*0.25f32 }
 "#;
-const OPS: [(&str, &str); 4] = [
+const OPS: [(&str, &str); 7] = [
     ("plus", "add"),
     ("minus", "sub"),
     ("times", "mul"),
     ("quotient", "div"),
+    ("chain", "mul"),
+    ("reverse", "sub"),
+    ("blend", "mul"),
 ];
 
 fn success(command: &mut Command) -> String {
@@ -74,12 +80,32 @@ fn forced_native_simd_runs_vectors_preserves_tails_and_rejects_unsupported_maps(
             .expect("missing native packed instruction");
         println!("{instruction}");
     }
+    for (name, _) in OPS {
+        let symbol = format!("slime_map_{name}_scalar>:");
+        let (_, rest) = assembly.split_once(&symbol).expect("missing scalar export");
+        let body = rest.split("\n\n").next().unwrap();
+        assert!(
+            !body.contains(".4s")
+                && !["addps", "subps", "mulps", "divps"]
+                    .iter()
+                    .any(|op| body.contains(op)),
+            "packed arithmetic in {symbol}{body}"
+        );
+    }
     fs::write(out.join("test.c"), include_str!("native_simd.c"))?;
     let run = |input: &str, exe: &str, flags: &[&str]| {
         success(
             Command::new("clang")
                 .current_dir(&out)
-                .args(["-std=c11", "-O2", "test.c", input, "-o", exe])
+                .args([
+                    "-std=c11",
+                    "-O2",
+                    "-ffp-contract=off",
+                    "test.c",
+                    input,
+                    "-o",
+                    exe,
+                ])
                 .args(flags),
         );
         print!("{}", success(&mut Command::new(out.join(exe))));
@@ -106,7 +132,7 @@ fn forced_native_simd_runs_vectors_preserves_tails_and_rejects_unsupported_maps(
         })
         .collect::<Vec<_>>()
         .join("\n");
-    assert_eq!(changed, 4);
+    assert_eq!(changed, 10);
     fs::write(out.join("mutant.ll"), mutant)?;
     run("mutant.ll", "mutated", &["-DMUTATED"]);
 
@@ -133,7 +159,7 @@ int main() {
     success(&mut Command::new(out.join("consumer")));
 
     let previous = fs::read(out.join("libmaps.a"))?;
-    for body in ["x*y+x", "y-x"] {
+    for body in ["x*x", "round(y-x)", "if x > y { x } else { y }"] {
         fs::write(
             &src,
             format!("@cpu_gpu fn unsupported(x:f32, y:f32) -> f32 {{ {body} }}"),
@@ -177,7 +203,7 @@ fn x86_maps_preserve_cpu_and_bindings_in_elf_and_coff() -> std::io::Result<()> {
     let mir =
         slime_lower::compile_to_mir_with_profile("maps", MAPS, slime_lower::BuildProfile::Release)
             .expect("lower native maps");
-    let batches = OPS.map(|(name, _)| Batch {
+    let mut batches = OPS.map(|(name, _)| Batch {
         function: name.to_owned(),
         symbol: format!("slime_map_{name}"),
         simd: true,
@@ -188,6 +214,14 @@ fn x86_maps_preserve_cpu_and_bindings_in_elf_and_coff() -> std::io::Result<()> {
             })
             .collect(),
     });
+    let mut chain = mir.func_by_name("chain").unwrap().clone();
+    assert!(supports_native_simd(&chain, &batches[0].buffers));
+    chain.is_fast_math = true;
+    assert!(!supports_native_simd(&chain, &batches[0].buffers));
+    chain.is_fast_math = false;
+    batches[0].buffers[1].stride = 0;
+    assert!(!supports_native_simd(&chain, &batches[0].buffers));
+    batches[0].buffers[1].stride = 4;
     let windows_build = || {
         let mut command = Command::new(env!("CARGO_BIN_EXE_slime"));
         command.current_dir(&dir).args([
@@ -266,6 +300,12 @@ fn x86_maps_preserve_cpu_and_bindings_in_elf_and_coff() -> std::io::Result<()> {
         for (name, _) in OPS {
             assert!(
                 symbols.contains(&format!(" T slime_map_{name}_simd")),
+                "{symbols}"
+            );
+        }
+        for (name, _) in OPS {
+            assert!(
+                symbols.contains(&format!(" T slime_map_{name}_scalar")),
                 "{symbols}"
             );
         }
