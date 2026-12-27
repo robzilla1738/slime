@@ -24,7 +24,9 @@ One batch raises price and lowers tax by the same amount. The observed bill stay
 
 ## Target selection and renames
 
-Each normal run also checks five edits against both dependency graphs selected by `[target.native.dependencies]` and `[target.web.dependencies]`. Both providers use the same package name, function name and initial source label. The changed native and web values are chosen independently. A baseline and five fresh WebAssembly builds run the exported `outer()` in Node.
+Each normal run also checks five edits against both dependency graphs selected by `[target.native.dependencies]` and `[target.web.dependencies]`. Both providers use the same package name, function name and initial source label. The changed native and web values are chosen independently. Run this group separately with `node bench/v008/editor/parity.mjs target/release/slime --targets`. It requires a C11 compiler named `cc` and the native Slime build tools.
+
+The baseline and all five edits each build a native library and a WebAssembly module. A fresh C caller checks the generated `outer` prototype and runs the linked archive. Node runs the web export. The receipt verifier checks both answers in edit order, including the return to the original values.
 
 | Edit | Expected native observation | Expected web result |
 | --- | --- | --- |
@@ -176,7 +178,10 @@ bash bench/v008/editor/host.sh /path/to/editor target/debug/slime
 
 ## F100 disk saves
 
-Use Node 24 on an otherwise idle host. Run the editor and an independent
+Use Node 24 on an otherwise idle host. First build the [editor's web
+bindings](../../../apps/slime_editor/README.md#run) with the compiler under test.
+For older logs, use the recorded revision's editor and driver. The verifier
+binds both source files by digest. Run the editor and an independent
 `slime check --watch` process against the same workspace. Choose a new log.
 
 ```fish

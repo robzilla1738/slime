@@ -71,8 +71,14 @@ export function verify(lines, compiler, bridgeFile = new URL("../../../target/sl
       if (row.incremental) incremental++;
       const p = row.phasesMs;
       for (const phase of ["settle", "refresh", "patch", "execute", "reconcile"]) duration(p[phase]);
-      if (!Object.hasOwn(row, "refreshedPaths")) assert(!Object.hasOwn(row, "adopted"));
-      if (Object.hasOwn(row, "refreshedPaths")) {
+      // Refresh is timed inside settling. The three descriptor timings
+      // are only available together on a live macOS vnode subscription.
+      assert(p.refresh <= p.settle, "refresh exceeds settling interval");
+      if (!Object.hasOwn(row, "refreshedPaths")) {
+        assert(!Object.hasOwn(row, "adopted"));
+        for (const key of ["identity", "acquire", "register"]) assert(!Object.hasOwn(p, key));
+      } else {
+        assert.equal(header.platform, "darwin");
         assert(Number.isSafeInteger(row.refreshedPaths) && row.refreshedPaths >= 0);
         assert(row.adopted === 0 || (handoff && row.adopted === 1 && row.refreshedPaths >= 1));
         adopted += row.adopted;

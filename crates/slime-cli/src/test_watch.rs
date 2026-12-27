@@ -941,7 +941,7 @@ fn trailing_comment(id: FileId, old: &str, new: &str) -> bool {
 
 pub(crate) fn check(file: &str, locked: bool, offline: bool, json: bool, stdin: bool) -> Result<i32, String> {
     use crate::commands::{
-        file_diagnostics, read_source, render_mapped_diags, resolve_package_dir,
+        file_diagnostics, render_mapped_diags, resolve_package_dir,
     };
     use slime_pkg::{compile_package_tracking_calls, CompilePkgOptions, TargetKind};
     let compile = || {
@@ -968,7 +968,7 @@ pub(crate) fn check(file: &str, locked: bool, offline: bool, json: bool, stdin: 
                 report,
             })
         } else {
-            let source = read_source(file)?;
+            let source = crate::source_watch::read_watched_text(file)?;
             let edition = Manifest::source_edition(Path::new(file))?;
             let (diags, db, id) = file_diagnostics(file, &source, edition);
             let mut inputs = Inputs::single(file, &source, edition, db.verified_mir(id))?;

@@ -19,6 +19,13 @@ const changes = {
   droppedControl: rows => { delete rows.at(-1).controls.recovered; },
   wrongError: rows => { rows.at(-1).controls.diagnostic = "E0301"; },
   bogusDuration: rows => { rows[3].ms = -1; },
+  overlappingPhases: rows => { rows[1].phasesMs.refresh = rows[1].phasesMs.settle + 1; },
+  partialVnode: rows => {
+    delete rows[1].refreshedPaths;
+    delete rows[1].adopted;
+    rows[1].phasesMs.acquire = 0;
+  },
+  missingStale: rows => { delete rows.at(-1).staleConflicts; },
   wrongTail: rows => { rows.at(-1).leaf.p95++; },
   differentCompiler: rows => { rows[0].compiler = "wrong"; },
 };

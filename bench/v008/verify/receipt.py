@@ -303,10 +303,17 @@ def editor_coverage(path, n, compiler):
     }
     require(layout == expected_layout and all(type(layout[k]) is type(v) for k, v in expected_layout.items()),
             "layout edit coverage mismatch")
-    require(editor["compilerSha256"] == compiler and editor["count"] == 2*n
-            and editor["planted"] == n and editor["realImporter"] is True
-            and editor["targetEvidence"]["count"] == 10 and editor["targetEvidence"]["webBuilds"] == 6
-            and editor["targetEvidence"]["diffTargets"] == ["native", "web"]
+    targets = {
+        "count": 10, "nativeBuilds": 6, "webBuilds": 6, "diffTargets": ["native", "web"],
+        "corpusSha256": "5c3e691d6aca839ce9cf285c4e43d4c1a8d93e92fe4a838de6c4b91a42bdbbde",
+        "observations": [["base", 10, 70], ["rename", 10, 70], ["native", 11, 70],
+                         ["web", 10, 71], ["both", 12, 72], ["restored", 10, 70]],
+    }
+    # Check both executable answers in order, retaining integer types even in nested rows.
+    require(json.dumps(editor.get("targetEvidence"), sort_keys=True) == json.dumps(targets, sort_keys=True),
+            "target edit coverage mismatch")
+    require(editor["compilerSha256"] == compiler and type(editor["count"]) is int and editor["count"] == 2*n
+            and type(editor["planted"]) is int and editor["planted"] == n and editor["realImporter"] is True
             and editor["embedded"] == {
                 "count": 13, "missing": 1,
                 "corpusSha256": "2ecc8af81f083db04cc19852f6e2aeafdaa27368f780b648dab7ae03014ac0ee",
