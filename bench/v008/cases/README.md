@@ -153,9 +153,19 @@ The CLI and retained test also replay the first-request cancellation. The v2 con
 
 ```fish
 python3 -B bench/v008/cases/heap.py --slime target/release/slime --out target/dispatch-heap.json
+python3 -B bench/v008/cases/shop_heap.py --slime target/release/slime --out target/shop-heap.json
 ```
 
-The harness checks all six request windows, including a validation probe. It builds a second server that copies the response headers once per request. Both return the same replies and produce the same durable state. A baseline-derived exact boundary must pass and one less must fail. A candidate without recording must stay inconclusive. CLI, MCP and the readable regression must agree. Optionally supply `--legacy /path/to/earlier/slime` to build a pre-counter candidate with handle events. It must pass its old policy and remain inconclusive under the new limits. These are sensitivity controls. Use independently reviewed fixed limits for an application release.
+The Dispatch harness checks all six request windows, including a validation probe. It builds a second server that copies the response headers once per request. Both return the same replies and produce the same durable state. A baseline-derived exact boundary must pass and one less must fail. A candidate without recording must stay inconclusive. CLI, MCP and the readable regression must agree. Optionally supply `--legacy /path/to/earlier/slime` to build a pre-counter candidate with handle events. It must pass its old policy and remain inconclusive under the new limits. These are sensitivity controls. Use independently reviewed fixed limits for an application release.
+
+The Shop harness captures the real double debit, verifies that the faulty server fails the durable contract, and measures two successful orders, a receipt retry and a rejected order (409) on the repair. Two temporary builds change only the retry or the rejection. Both preserve HTTP and durable outcomes. Each allocates one temporary string immediately before sending the reply, drops it and holds separate strings through the write.
+
+| Modified window | Temporary bytes | Bytes held through response | Extra allocations | Extra bytes requested |
+| --- | ---: | ---: | ---: | ---: |
+| `A_retry` | 8,191 | 506 | 24 | 8,697 |
+| `probe_invalid` | 4,093 | 765 | 18 | 4,858 |
+
+These deltas come from the inserted string lengths. The predicted peak is the larger of the healthy peak and the healthy end balance plus the temporary bytes. Only the held strings contribute to the final balance. All other windows must match the healthy service exactly. Direct and retained proof check exact and one-below limits for each metric. The allocation-count control also checks the readable companion and MCP, including an uninstrumented candidate. Output files use exclusive creation, so choose fresh paths for repeat runs.
 
 In a v2 native contract, add any of the following keys under `[contract]`. The following example values illustrate units and scope.
 
