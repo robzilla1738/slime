@@ -1,14 +1,45 @@
 """Small offline controls for the recording-cost verifier."""
 from hashlib import sha256
 import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from record_perf_verify import timing, verify
+from record_perf_verify import check_receipts, timing, verify, wire
 
 
 class VerifyControls(unittest.TestCase):
+    def test_w5_receipt_order(self):
+        # Keep each HTTP reply equal to the corresponding database row.
+        # A permutation of totals still violates the sole writer order.
+        with TemporaryDirectory() as scratch:
+            db = Path(scratch) / "service.db"
+            exchanges = []
+            with closing(sqlite3.connect(db)) as writer:
+                writer.executescript("""
+                    PRAGMA journal_mode=WAL;
+                    CREATE TABLE ledger(id INTEGER, total INTEGER);
+                    CREATE TABLE orders(id TEXT, cents INTEGER);
+                    CREATE TABLE requests(req_id TEXT, payload_hash TEXT, outcome TEXT);
+                    INSERT INTO ledger VALUES (1,2);
+                    INSERT INTO orders VALUES ('1',1),('2',1);
+                """)
+                for key in ("1", "2"):
+                    body = wire(dict(req_id=key, csv=f"{key},1"))
+                    reply = wire(dict(req_id=key, decisions=[1], total_cents=key))
+                    exchanges.append((body, 200, reply))
+                    digest = sha256(f"{key},1\n".encode()).hexdigest()
+                    writer.execute("INSERT INTO requests VALUES(?,?,?)", (key, digest, reply.decode()))
+                writer.commit()
+            check_receipts(db, "w5", exchanges)
+            with closing(sqlite3.connect(db)) as writer:
+                writer.execute("UPDATE requests SET rowid=-rowid")
+                writer.commit()
+            with self.assertRaisesRegex(ValueError, "receipt order"):
+                check_receipts(db, "w5", exchanges)
+
     def test_raw_timings(self):
         metrics = dict(elapsed_ns=10000, shutdown_ns=10, samples_ns=list(range(1, 101)),
                        p99_ns=99, rps=1e7)

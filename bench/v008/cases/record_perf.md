@@ -22,11 +22,20 @@ Inspect `report.json` for recorded/default ratios and per-arm metrics, plus each
 
 ## Reading the DB audit
 
+The HTTP audit requires observed connection opens and closes, a matching
+socket generation for each reply and consistent heap and HTTP copy counters.
+The counters cover all work in the process during the exchange, including
+overlapping windows. Summing them can double-count work.
+
 The scope audit checks frame order. Startup and shutdown use `native`. A single active request must own its DB events and have a transaction outcome before its reply. After requests overlap, shared DB events must have an empty request ID and `request_scope="overlap"` until the last response in that interval. Guessing the last arrival or switching to the last remaining request invalidates the run.
 
 Each archive reports DB event and outcome counts by scope. A correctly declared overlap is allowed in the overhead comparison and leaves `effect_attribution_verified` false. That flag describes serial scope checks only. It does not establish causality for shared work.
 
-For W5, `batches.json` maps transaction handles to application request IDs from newly durable rows in successive commit snapshots. Each intent must have a committed outcome. The audit checks every snapshot against client receipts, CSV hashes, one-cent orders, the running ledger, and the sequence of totals. This proves membership in committed batches independently of HTTP timing or DB scope. It does not assign shared reads or CPU costs to an individual client.
+For W5, `batches.json` maps transaction handles to application request IDs from newly durable rows in successive commit snapshots. The audit follows the single writer from each transaction handle open
+through close. Each transaction requires one prestate per table matching
+the preceding commit or the initial empty service with a zero balance.
+Each intent must have a committed outcome. The independent SQLite check
+also compares running totals to request insertion order. The audit checks every snapshot against client receipts, CSV hashes, one-cent orders, the running ledger, and the sequence of totals. This proves membership in committed batches independently of HTTP timing or DB scope. It does not assign shared reads or CPU costs to an individual client.
 
 ## Locating Shop stalls
 

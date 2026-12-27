@@ -127,11 +127,13 @@ def check_w5(db, exchanges):
     with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)) as reader:
         require(reader.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "bad W5 database")
         require(reader.execute("PRAGMA journal_mode").fetchone() == ("wal",), "W5 WAL disabled")
-        require(reader.execute("SELECT total FROM ledger").fetchall() == [(n,)], "bad W5 ledger")
+        require(reader.execute("SELECT id,total FROM ledger").fetchall() == [(1, n)], "bad W5 ledger")
         require(sorted(reader.execute("SELECT id,cents FROM orders")) == sorted((k, 1) for k in expected),
                 "bad W5 orders")
-        rows = reader.execute("SELECT req_id,payload_hash,outcome FROM requests")
+        rows = reader.execute("SELECT req_id,payload_hash,outcome FROM requests ORDER BY rowid").fetchall()
         require(sorted(rows) == sorted((k, *v) for k, v in expected.items()), "bad W5 receipts")
+        require(all(json.loads(outcome)["total_cents"] == str(i)
+                    for i, (_, _, outcome) in enumerate(rows, 1)), "W5 receipt order")
 
 
 def drive(port, submit, clients, warmup, measured):

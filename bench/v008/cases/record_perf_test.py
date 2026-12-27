@@ -18,7 +18,9 @@ def archive(events, **overrides):
     data = json.dumps(header | overrides).encode()
     raw = b"SLMRUN02" + struct.pack("<IQ", len(data), checksum(data)) + data
     for seq, (kind, name, payload) in enumerate(events, 1):
-        body = json.dumps(dict(seq=seq, kind=kind, kind_name=name, payload=payload, request_id="r")).encode()
+        handle = dict(gen=1, slot=1, packed=1 << 32 | 1)
+        body = json.dumps(dict(seq=seq, kind=kind, kind_name=name, payload=payload,
+                               request_id="r", handle=handle)).encode()
         key = struct.pack("<QH", seq, kind)
         raw += struct.pack("<IQHQ", len(body), seq, kind, checksum(key + body)) + body
     return raw
@@ -27,8 +29,14 @@ def archive(events, **overrides):
 class Controls(unittest.TestCase):
     def test_exchange_coverage(self):
         request = (4, "RequestStart", dict(method="POST", path="/import", body=EXCHANGE[0].decode()))
-        reply = (8, "ResponseSent", dict(status=200, body=EXCHANGE[2].decode()))
-        events = [request, reply]
+        heap = dict(allocations=1, allocated_bytes=50, peak_live_bytes=70, live_start_bytes=20,
+                    live_end_bytes=60, peak_new_live_bytes=50, new_live_end_bytes=50)
+        copies = dict(operations=2, bytes=3)
+        payload = dict(status=200, body=EXCHANGE[2].decode(), slime_heap=heap, http_copies=copies)
+        reply = (8, "ResponseSent", payload)
+        opening = (11, "HandleOpen", dict(handle_kind="NetConn"))
+        close = (12, "HandleClose", dict(handle_kind="NetConn"))
+        events = [opening, request, reply, close]
         raw = archive(events)
         self.assertEqual(audit_http(frames(raw), "/import", [EXCHANGE])["exchanges"], 1)
         for invalid in [archive(events, dropped_events=1), archive(events, complete=False),
@@ -36,6 +44,16 @@ class Controls(unittest.TestCase):
                         archive([request]), archive([reply, request]), raw[:-1], raw[:-1] + b"!"]:
             with self.assertRaises(ValueError):
                 audit_http(frames(invalid), "/import", [EXCHANGE])
+        for trace in (events[1:], events[:-1], [opening, request, close, reply]):
+            with self.assertRaises(ValueError):
+                audit_http(frames(archive(trace)), "/import", [EXCHANGE])
+        for change in [dict(slime_heap=None), dict(http_copies=None),
+                       dict(slime_heap=heap | dict(peak_live_bytes=71)),
+                       dict(slime_heap=heap | dict(allocations=True)),
+                       dict(http_copies=dict(operations=4, bytes=3))]:
+            bad = [opening, request, (8, "ResponseSent", payload | change), close]
+            with self.assertRaises(ValueError):
+                audit_http(frames(archive(bad)), "/import", [EXCHANGE])
         for expected in [[EXCHANGE, EXCHANGE], [(EXCHANGE[0], 200, b"wrong")]]:
             with self.assertRaises(ValueError):
                 audit_http(frames(raw), "/import", expected)
@@ -77,15 +95,40 @@ class Controls(unittest.TestCase):
             orders.append(row(key, id=key, cents=1))
         tables = [dict(table="requests", rows=requests), dict(table="orders", rows=orders),
                   dict(table="ledger", rows=[row("1", id=1, total=2)])]
-        intent = dict(kind_name="TxCommitIntent", payload=dict(tx=7, tables=tables, incomplete=False))
-        commit = dict(kind_name="TxOutcome", payload=dict(tx=7, outcome="committed"))
-        self.assertEqual(w5_batches([intent, commit], exchanges), [dict(tx=7, req_ids=["1", "2"])])
-        for trace in [[intent], [commit], [intent, commit, intent, commit]]:
+        tx = 1 << 32 | 7
+        handle = dict(packed=tx, gen=1, slot=7)
+
+        def event(kind, **fields):
+            data = dict(tx=tx, db_err=0, incomplete=False) if kind != "TxPrestate" else {}
+            return dict(kind_name=kind, handle=handle, payload=data | fields)
+
+        opening = event("HandleOpen", handle_kind="DbTx")
+        pre = [event("TxPrestate", tables=[dict(table=name, rows=prior)]) for name, prior in (
+            ("requests", []), ("ledger", [row("1", id=1, total=0)]), ("orders", []))]
+        intent = event("TxCommitIntent", tables=tables)
+        commit = event("TxOutcome", outcome="committed")
+        close = event("HandleClose", handle_kind="DbTx", outcome="committed")
+        valid = [opening, *pre, intent, commit, close]
+        self.assertEqual(w5_batches(valid, exchanges), [dict(tx=tx, req_ids=["1", "2"])])
+        for i in range(len(valid)):
+            for trace in [valid[:i] + valid[i+1:], valid[:i+1] + valid[i:],
+                          valid[:i] + [valid[i] | {"handle": None}] + valid[i+1:]]:
+                with self.assertRaises(ValueError):
+                    w5_batches(trace, exchanges)
+        for trace in [valid * 2, [opening, intent, *pre, commit, close],
+                      [opening, *pre, intent, commit, event("HandleClose", handle_kind="DbTx", outcome="rolled_back")]]:
             with self.assertRaises(ValueError):
                 w5_batches(trace, exchanges)
-        orders[0]["cols"]["cents"]["v"] += 1
-        with self.assertRaises(ValueError):
-            w5_batches([intent, commit], exchanges)
+        previous = pre[1]["payload"]["tables"][0]["rows"][0]["cols"]["total"]
+        for bad in [1, False, 0.0]:
+            previous["v"] = bad
+            with self.assertRaises(ValueError):
+                w5_batches(valid, exchanges)
+        previous["v"] = 0
+        for bad in [True, 1.0, 2]:
+            orders[0]["cols"]["cents"]["v"] = bad
+            with self.assertRaises(ValueError):
+                w5_batches(valid, exchanges)
 
     def test_shop_diagnostic_matches_original_socket_calls(self):
         phases = [None]

@@ -3,7 +3,7 @@ from collections import Counter
 from hashlib import sha256
 import json
 
-from record_perf_audit import require
+from record_perf_audit import packed, require
 
 
 def db_scopes(events):
@@ -48,7 +48,54 @@ def db_scopes(events):
 def rows(table):
     result = {row["pk"]: row["cols"] for row in table["rows"]}
     require(len(result) == len(table["rows"]), "duplicate primary key in W5 snapshot")
+    for cells in result.values():
+        for cell in cells.values():
+            require((cell["t"] == "i64" and type(cell["v"]) is int)
+                    or (cell["t"] == "text" and type(cell["v"]) is str),
+                    "incorrect W5 cell type")
     return result
+
+
+def w5_transactions(events):
+    """W5 uses one writer. Bind every prestate to a single observed transaction."""
+    active = intent = outcome = None
+    used = set()
+    before = {}
+    for event in events:
+        name, data = event["kind_name"], event["payload"]
+        lifecycle = name in {"HandleOpen", "HandleClose"} and data.get("handle_kind") == "DbTx"
+        if not lifecycle and name not in {"TxPrestate", "TxCommitIntent", "TxOutcome"}:
+            continue
+        tx = packed(event)
+        if name != "TxPrestate":
+            require(data.get("tx") == tx and data.get("incomplete") is False
+                    and data.get("db_err") == 0, "incomplete or mismatched W5 transaction")
+        if name == "HandleOpen":
+            require(active is None and tx not in used, "overlapping or reused W5 transaction")
+            used.add(tx)
+            active = tx
+            continue
+        require(active == tx, "unmatched W5 transaction")
+        if name == "TxPrestate":
+            tables = data["tables"]
+            require(intent is None and len(tables) == 1 and tables[0]["table"] not in before,
+                    "late, duplicate or ambiguous W5 prestate")
+            before[tables[0]["table"]] = rows(tables[0])
+        elif name == "TxCommitIntent":
+            require(intent is None and before.keys() == {"orders", "requests", "ledger"},
+                    "missing W5 prestate or duplicate intent")
+            intent = data["tables"]
+        elif name == "TxOutcome":
+            require(intent is not None and outcome is None and data["outcome"] == "committed",
+                    "bad W5 transaction outcome")
+            outcome = data["outcome"]
+        else:
+            require(outcome == "committed" and data["outcome"] == outcome,
+                    "missing W5 transaction outcome or incorrect close")
+            yield tx, before, intent
+            active = intent = outcome = None
+            before = {}
+    require(active is None, "unclosed W5 transaction")
 
 
 def w5_batches(events, exchanges):
@@ -63,18 +110,11 @@ def w5_batches(events, exchanges):
         orders[key] = dict(id=dict(t="text", v=key), cents=dict(t="i64", v=1))
     require(len(receipts) == len(exchanges), "duplicate W5 client receipt")
 
-    intents, committed, batches = {}, set(), []
-    for event in events:
-        data = event["payload"]
-        if event["kind_name"] == "TxCommitIntent":
-            require(data["tx"] not in intents and not data["incomplete"], "bad W5 commit intent")
-            intents[data["tx"]] = data["tables"]
-            continue
-        if event["kind_name"] != "TxOutcome":
-            continue
-        tx = data["tx"]
-        require(data["outcome"] == "committed" and tx in intents, f"W5 commit mismatch {tx}")
-        snapshot = intents.pop(tx)
+    committed, batches = set(), []
+    previous = {"orders": {}, "requests": {},
+                "ledger": {"1": dict(id=dict(t="i64", v=1), total=dict(t="i64", v=0))}}
+    for tx, before, snapshot in w5_transactions(events):
+        require(before == previous, f"incorrect W5 prestate {tx}")
         tables = {table["table"]: rows(table) for table in snapshot}
         require(len(snapshot) == 3 and tables.keys() == {"orders", "requests", "ledger"},
                 f"incomplete W5 snapshot {tx}")
@@ -90,5 +130,6 @@ def w5_batches(events, exchanges):
         require(totals == set(range(len(committed)+1, len(keys)+1)), f"wrong W5 batch totals {tx}")
         batches.append(dict(tx=tx, req_ids=sorted(delta)))
         committed.update(delta)
-    require(not intents and committed == receipts.keys(), "missing W5 committed receipts")
+        previous = tables
+    require(committed == receipts.keys(), "missing W5 committed receipts")
     return batches
