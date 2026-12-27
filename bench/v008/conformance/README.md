@@ -43,7 +43,7 @@ The Python audit rebuilds the expected bit patterns, byte sums and record values
 
 ## Standalone generated records, binary32 and UTF-8
 
-Run the separate campaign with Node 22+, Clang, Python 3 and a fresh output directory. Omit `--smoke` from both commands for the full corpus.
+Both qualification modes now run the mixed corpus alongside the original suite. Receipt verification repeats the independent audit and requires the same compiler. To run just this corpus, use Node 22+, Clang, Python 3 and a fresh output directory. Omit `--smoke` from both commands for the full corpus.
 
 ```sh
 node bench/v008/conformance/mixed.mjs target/release/slime target/conformance-mixed --smoke

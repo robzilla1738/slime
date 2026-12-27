@@ -42,6 +42,8 @@ node tools/validate_editor.mjs
 conformance() {
   node bench/v008/conformance/run.mjs "$slime" "$out/conformance" ${extra[@]+"${extra[@]}"}
   python3 -B bench/v008/conformance/audit.py "$out/conformance" ${extra[@]+"${extra[@]}"}
+  node bench/v008/conformance/mixed.mjs "$slime" "$out/mixed-values" ${extra[@]+"${extra[@]}"}
+  python3 -B bench/v008/conformance/mixed_audit.py "$out/mixed-values" ${extra[@]+"${extra[@]}"}
 }
 
 mixed_edits() {

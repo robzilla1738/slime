@@ -223,6 +223,10 @@ def audit(out, binary, mode):
                 "count": 13, "missing": 1,
                 "corpusSha256": "2ecc8af81f083db04cc19852f6e2aeafdaa27368f780b648dab7ae03014ac0ee",
             }
+            and editor["transitive"] == {
+                "count": 16,
+                "corpusSha256": "47c49d99926cd9f84e8c07d58fe349cd4fb26ae9b038e6328ed7a591856ad7f3",
+            }
             and editor["gpu"]["count"] == 4
             and editor["allocations"] == {"count": 4, "site": "ColumnsNew", "compilerAnalysis": "static"},
             "adapter coverage mismatch")
@@ -232,6 +236,10 @@ def audit(out, binary, mode):
             and report["backendExecutions"] == (208 if smoke else 400112)
             and report["uniqueSources"] == (45 if smoke else 110013), "conformance mismatch")
     command(sys.executable, "-B", BENCH / "conformance/audit.py", out / "conformance",
+            *(["--smoke"] if smoke else []))
+    mixed = out / "mixed-values"
+    require(read(mixed / "mixed.json")["compiler"] == compiler, "mixed conformance compiler mismatch")
+    command(sys.executable, "-B", BENCH / "conformance/mixed_audit.py", mixed,
             *(["--smoke"] if smoke else []))
     if not smoke:
         w5.protocol((out / "order/protocol.log").read_text())
