@@ -307,10 +307,14 @@ def verify_schedule(slime, binaries, work, cancel, late=False):
         code = 1 if candidate == fault else 0
         report = check(slime, source, contract, case, binary, code)
         if code:
-            mismatch = ("A", 0, 4500) if cancel else ("A_retry", 7500, 12000)
-            if late:
-                mismatch = ("A", 3000, 7500)
-            assert report["error_code"] == "E_DURABLE_MISMATCH", report
+            # The cancelled commit precedes the ledger divergence checked above.
+            if cancel:
+                assert report["error_code"] == "E_CANCELLED_COMMIT", report
+                assert report["first_wrong_effect"] == {"kind": "TxOutcome"}, report
+                mismatch = ("A", "rolled_back", "committed")
+            else:
+                assert report["error_code"] == "E_DURABLE_MISMATCH", report
+                mismatch = ("A_retry", 7500, 12000)
             assert (report["request_id"], report["expected"], report["actual"]) == mismatch, report
         assert report["candidate_sha256"] == digest(binary)
         serial[candidate] = dict(verdict=report["verdict"], detail=report["detail"])

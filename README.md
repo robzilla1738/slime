@@ -9,7 +9,7 @@ Slime is a systems programming language for small native and WebAssembly program
 
 **[Open the playground](https://robzilla1738.github.io/slime/playground.html)** · **[Download five offline demos](https://github.com/robzilla1738/slime/releases/download/v0.0.6/Slime-offline-demos.zip)** · [Install the preview](docs/v0.0.6-release.md) · [Language reference](docs/spec/00-overview.md)
 
-**In 0.0.8 development** · [Run Dispatch](apps/dispatch/) to search 100,003 pickup points, race for the last slot and retry a lost reply. [Replay a real reservation error](apps/dispatch/replay/) that returned the right receipt and wrote the wrong value. Compare the [current evidence](docs/v0.0.8-report.md) with the [release criteria](docs/v0.0.8-roadmap.md). The public links above refer to 0.0.6.
+**In 0.0.8 development** · [Remote session handoff](docs/v0.0.8-handoff.md#start-here-for-the-remote-session) · [Run Dispatch](apps/dispatch/) to search 100,003 pickup points, race for the last slot and retry a lost reply. [Replay a real reservation error](apps/dispatch/replay/) that returned the right receipt and wrote the wrong value. Compare the [current evidence](docs/v0.0.8-report.md) with the [release criteria](docs/v0.0.8-roadmap.md). The public links above refer to 0.0.6.
 
 With a locally built or extracted 0.0.8 CLI on your path, create a writable example. The [prerequisites](apps/dispatch/README.md) include Node, SQLite and the native build toolchain. GPU support is optional.
 
