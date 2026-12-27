@@ -37,12 +37,16 @@ python3 -B bench/v008/ci/test_audit.py
 python3 -B bench/v008/cases/test_w5_peers.py
 python3 -B bench/v008/verify/test_w5.py
 python3 -B bench/v008/verify/test_w5_imports.py
+python3 -B apps/order_service/slime_native/test_verify_startup.py
 node --test apps/order_service/slime_native/http_client.test.mjs
 bash bench/v008/cases/tls.sh "$out/tls-interop" | tee "$out/tls.log"
 node tools/validate_editor.mjs
 conformance() {
   node bench/v008/conformance/run.mjs "$slime" "$out/conformance" ${extra[@]+"${extra[@]}"}
   python3 -B bench/v008/conformance/audit.py "$out/conformance" ${extra[@]+"${extra[@]}"}
+  if [[ "$mode" == smoke ]]; then
+    python3 -B bench/v008/conformance/test_conformance_audit.py "$out/conformance"
+  fi
   node bench/v008/conformance/mixed.mjs "$slime" "$out/mixed-values" ${extra[@]+"${extra[@]}"}
   python3 -B bench/v008/conformance/mixed_audit.py "$out/mixed-values" ${extra[@]+"${extra[@]}"}
 }
