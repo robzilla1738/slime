@@ -41,16 +41,11 @@ encoder=
 # The compiler dominates the kit. Optimize across crates only for this
 # distribution build, keeping unwind support and all backends enabled.
 export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
-build=(cargo build --target-dir "$target" --release --locked --offline -p slime-cli --config tools/dist/linux-kit.toml)
 if [[ "$platform" == "linux-x86_64" ]]; then
-  # Tune the distributed compiler executable only. Slime's generated
-  # programs retain their normal target, optimizer and runtime flags.
-  build+=(--config tools/dist/linux-x86-kit.toml)
   encoder="$work/kit-gzip"
   cc -std=c11 -Wall -Wextra -Werror -O2 tools/dist/kit-gzip.c -ldeflate -o "$encoder"
 fi
-"${build[@]}"
-compiler="$target/release/slime"
+compiler="$(CARGO_TARGET_DIR="$target" bash tools/dist/build-compiler.sh compact "$platform")"
 version="$("$compiler" --version | awk '{print $2}')"
 name="slime-$version-${rev:0:12}-$platform"
 root="$work/$name"

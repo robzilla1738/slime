@@ -7,7 +7,7 @@ host. Neither script publishes a release.
 
 | Script | Source and contents | Hosts | Compressed archive limit |
 |---|---|---|---:|
-| `package_toolchain.sh` | Uses the current checkout and normally reuses an existing `target/release/slime`. Stages the CLI, runtime sources, Slime skill, license and `SHA256SUMS` for extraction checks. Set `SLIME_DIST_OUT` to retain the verified archive and checksum. | Linux x86-64 and ARM64, macOS x86-64 and ARM64 | Fewer than 15,728,640 bytes (15 MiB) |
+| `package_toolchain.sh` | Runs a locked release build and stages the exact executable Cargo reports, including with a custom target directory. Stages the CLI, runtime sources, Slime skill, license and `SHA256SUMS` for extraction checks. Set `SLIME_DIST_OUT` to retain the verified archive and checksum. | Linux x86-64 and ARM64, macOS x86-64 and ARM64 | Fewer than 15,728,640 bytes (15 MiB) |
 | `package-kit.sh` | Builds from a clean committed `HEAD` with `git archive` and Cargo `--locked --offline`. The filename includes the compiler version and abbreviated commit, and the kit records the full commit. Adds the standard library, examples, sample packages, docs, tools, notices and `files.sha256`. Linux also gets the Lens embedding SDK. Writes the archive and its `.sha256` sidecar to `dist/` after the extracted smoke test. | Linux x86-64 with glibc, macOS ARM64 | Fewer than 10,000,000 bytes (10 MB decimal) |
 
 ## Prerequisites
@@ -48,11 +48,33 @@ bash tools/dist/package_toolchain.sh --verify
 `--verify` extracts the archive, checks its hashes, then runs the guide
 and package smoke test in a temporary directory with an isolated home.
 `--verify-compute` adds a WebAssembly compute build and exercises its CPU
-binding in Node. `--verify-preview` rebuilds the CLI and adds compiler
+binding in Node. `--verify-preview` adds compiler
 identity, test-plan, edition, replay, native reuse and audio cartridge
 checks. Preview needs Chrome or Chromium at one of the paths detected by
 the audio test and a C/C++ toolchain. These checks use the host tools and
 local fixtures.
+
+The optional `--compact` toolchain uses the SDK compiler profile on
+macOS ARM64 and Linux x86-64. It builds offline under a separate
+`compact` target directory, retains all backends and uses the same
+runtime staging and extracted tests. The archive must be under
+10,000,000 bytes. Standard packaging keeps the normal release profile.
+The flags on the compiler build do not change how Slime optimizes your
+application. Compiler performance should be measured separately.
+
+Use separate output directories because the installer expects the same
+filename for both profiles. Run these from the same source revision.
+
+```fish
+env SLIME_DIST_OUT=dist/standard bash tools/dist/package_toolchain.sh --verify-preview
+env SLIME_DIST_OUT=dist/compact bash tools/dist/package_toolchain.sh --compact --verify-preview
+python3 -B tools/dist/compare_toolchains.py dist/standard/slime-*.tar.gz dist/compact/slime-*.tar.gz
+```
+
+The comparison reads both archives without executing them. It checks
+the checksum sidecars, manifests, modes and identical runtime payloads.
+The compiler and its manifest may differ. Use the preview checks above
+for behavior. On Linux the compact build also needs `libdeflate-dev`.
 
 To retain the archive for `tools/dist/install.sh`, set `SLIME_DIST_OUT` to
 an output directory. The script writes `slime-<version>-<target>.tar.gz`

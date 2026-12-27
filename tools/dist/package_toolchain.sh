@@ -11,10 +11,16 @@ cd "$(dirname "$0")/../.."
 # Honor the selected toolchain, including CI's pinned LLVM and Rust.
 export PATH="$PATH:/opt/homebrew/opt/rustup/bin:/opt/homebrew/opt/llvm/bin"
 
+profile=standard
+if [[ ${1:-} == --compact ]]; then
+  profile=compact
+  shift
+fi
 mode=${1:-}
+if (( $# > 1 )); then echo "Too many packaging arguments" >&2; exit 2; fi
 case "$mode" in
   ""|--verify|--verify-compute|--verify-preview) ;;
-  *) echo "usage: $0 [--verify|--verify-compute|--verify-preview]" >&2; exit 2 ;;
+  *) echo "usage: $0 [--compact] [--verify|--verify-compute|--verify-preview]" >&2; exit 2 ;;
 esac
 if [[ -n "$dist_out" && -z "$mode" ]]; then
   mode=--verify
@@ -29,10 +35,15 @@ case "$host" in
   *) echo "Unsupported host: $host" >&2; exit 2 ;;
 esac
 
-compiler="./target/release/slime"
-if [ ! -x "$compiler" ] || [ "$mode" = "--verify-preview" ]; then
-  echo "==> Building release slime CLI"
-  cargo build --locked -p slime-cli --release
+# Always let Cargo check freshness. The binary may be under a configured
+# target directory or target triple even if target/release/slime exists.
+echo "==> Building release slime CLI"
+if [[ "$profile" == compact ]]; then
+  # Keep the normal release compiler intact, even with a shared Cargo cache.
+  compiler="$(CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/compact" \
+    bash tools/dist/build-compiler.sh compact "$target")"
+else
+  compiler="$(bash tools/dist/build-compiler.sh standard "$target")"
 fi
 
 version="$("$compiler" --version)"
@@ -63,11 +74,20 @@ bash tools/dist/stage-runtime.sh "$data"
 out_dir="${work}/out"
 mkdir -p "$out_dir"
 tarball="${out_dir}/${name}.tar.gz"
-python3 -B tools/dist/pack_archive.py toolchain "$root" "${SOURCE_DATE_EPOCH:-0}" "$tarball"
+encoder=
+if [[ "$profile" == compact && "$target" == linux-x86_64 ]]; then
+  encoder="$work/kit-gzip"
+  cc -std=c11 -Wall -Wextra -Werror -O2 tools/dist/kit-gzip.c -ldeflate -o "$encoder"
+fi
+python3 -B tools/dist/pack_archive.py toolchain "$root" "${SOURCE_DATE_EPOCH:-0}" "$tarball" "$encoder"
 
 size="$(wc -c < "$tarball" | tr -d ' ')"
 mb="$(awk "BEGIN { printf \"%.2f\", ${size} / 1048576 }")"
 echo "PACKAGED: ${name}.tar.gz (${size} bytes, ${mb} MiB)"
+if [[ "$profile" == compact && "$size" -ge 10000000 ]]; then
+  echo "ERROR: compact toolchain exceeds 10 MB decimal budget ($size bytes)" >&2
+  exit 1
+fi
 if [ "$size" -ge 15728640 ]; then
   echo "ERROR: archive exceeds 15 MiB budget (${size} bytes)" >&2
   exit 1

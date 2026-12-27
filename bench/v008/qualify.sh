@@ -30,6 +30,7 @@ echo "Evidence directory $out"
 python3 -B bench/v008/verify/receipt.py start "$mode" "$slime" "$out"
 python3 -B tools/dist/check-version.py "$slime"
 python3 -B tools/dist/test_pack_archive.py
+python3 -B tools/dist/test_compare_toolchains.py
 python3 -B bench/v008/verify/test_report.py
 python3 -B bench/v008/verify/test_receipt.py
 python3 -B bench/v008/agents/test_trial.py

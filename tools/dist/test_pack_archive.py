@@ -1,5 +1,6 @@
 """The archive must contain exactly the files covered by its manifest."""
 import hashlib
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -7,8 +8,34 @@ import tarfile
 import tempfile
 import unittest
 
+from compiler_path import compiler_path
+
 
 class Pack(unittest.TestCase):
+    def test_current_compiler_only(self):
+        manifest = Path(__file__).resolve().parents[2] / "crates/slime-cli/Cargo.toml"
+        with tempfile.TemporaryDirectory() as work:
+            binary = Path(work).resolve() / "custom target" / "release" / "slime"
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b"current")
+            binary.chmod(0o755)
+            row = dict(reason="compiler-artifact", executable=str(binary), fresh=True,
+                       manifest_path=str(manifest), target=dict(name="slime", kind=["bin"]),
+                       profile=dict(test=False))
+            other = dict(row, manifest_path=str(binary.parent / "Cargo.toml"))
+            test = dict(row, profile=dict(test=True))
+            finish = dict(reason="build-finished", success=True)
+
+            def select(*rows):
+                return compiler_path(map(json.dumps, rows))
+
+            self.assertEqual(select(other, test, row, finish), binary)
+            for rows in [(other, test, finish), (row,), (row, row, finish),
+                         (row, dict(finish, success=False)), (row, finish, row),
+                         (dict(row, executable=str(binary.parent / "missing")), finish)]:
+                with self.subTest(rows=rows), self.assertRaises(ValueError):
+                    select(*rows)
+
     def test_normalize_and_cover(self):
         with tempfile.TemporaryDirectory() as work:
             home = Path(work)

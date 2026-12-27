@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Both packagers must stage the executable from this invocation of Cargo.
+set -euo pipefail
+profile=${1:?expected compiler profile}
+platform=${2:?expected host platform}
+build=(cargo build --locked --release -p slime-cli --bin slime)
+case "$profile" in
+  standard) ;;
+  compact)
+    export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+    build+=(--offline --config tools/dist/linux-kit.toml)
+    case "$platform" in
+      macos-arm64) ;;
+      linux-x86_64) build+=(--config tools/dist/linux-x86-kit.toml) ;;
+      *) echo "No compact compiler profile for $platform" >&2; exit 2 ;;
+    esac
+    ;;
+  *) echo "Unknown compiler profile $profile" >&2; exit 2 ;;
+esac
+"${build[@]}" --message-format=json-render-diagnostics | python3 -B tools/dist/compiler_path.py
