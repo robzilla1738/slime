@@ -1650,31 +1650,27 @@ fn step_conn(
 
     // 2. While waiting for writer, check client disconnect (EOF) or deadline expiry.
     if !should_close && phases[slot] == 2u32 {
-        let mut pbuf = [0u8; 64]
-        match st.read(pbuf.as_slice(), 0u64) {
-            Ok(0) => {
-                if active_job[slot] >= 0i32 {
-                    mark_job_cancelled(cancel_mask, active_job[slot].to_u32())
-                }
-                should_close = true
-            },
-            Ok(n) => {
-                // Keep pipelined bytes if room remains.
-                let cur = in_len[slot]
-                if cur + n <= in_stride {
-                    let mut i = 0usize
-                    while i < n { in_buf[ibase + cur + i] = pbuf[i]; i = i + 1usize }
+        // Save pipelined bytes in place. When the slot fills, leave the
+        // rest queued on the socket until the writer frees us to parse.
+        // A zero-length read would look like EOF and cancel a live job.
+        let cur = in_len[slot]
+        let avail = in_stride - cur
+        if avail > 0usize {
+            let cap = if avail < 4096usize { avail } else { 4096usize }
+            let start = ibase + cur
+            match st.read(in_buf[start..(start + cap)], 0u64) {
+                Ok(0) => { should_close = true },
+                Ok(n) => {
                     in_len[slot] = cur + n
-                }
-            },
-            Err(e) => {
-                if e != IoError.WouldBlock {
-                    if active_job[slot] >= 0i32 {
-                        mark_job_cancelled(cancel_mask, active_job[slot].to_u32())
-                    }
-                    should_close = true
-                }
-            },
+                    progress[0] = 1u32
+                },
+                Err(e) => {
+                    if e != IoError.WouldBlock { should_close = true }
+                },
+            }
+            if should_close && active_job[slot] >= 0i32 {
+                mark_job_cancelled(cancel_mask, active_job[slot].to_u32())
+            }
         }
         if !should_close && req_deadline[slot] > 0u64 && now >= req_deadline[slot] {
             if active_job[slot] >= 0i32 {
