@@ -287,15 +287,20 @@ function collectBinaryAudit(binPath, tempDir) {
   const rawBytes = statSync(binPath).size;
   const stripped = join(tempDir, "relay_server.stripped");
   copyFileSync(binPath, stripped);
-  execFileSync("/usr/bin/strip", [stripped]);
+  execFileSync(process.platform === "darwin" ? "/usr/bin/strip" : "strip", [stripped]);
   const strippedBytes = statSync(stripped).size;
   const gz = execFileSync("gzip", ["-9", "-c", stripped]);
-  const otool = execFileSync("otool", ["-L", binPath], { encoding: "utf8" });
-  const dylibs = otool
-    .split("\n")
-    .slice(1)
-    .map((l) => l.trim().split(/\s+/)[0])
-    .filter(Boolean);
+  const isDarwin = process.platform === "darwin";
+  const dylibs = isDarwin
+    ? execFileSync("otool", ["-L", binPath], { encoding: "utf8" })
+        .split("\n")
+        .slice(1)
+        .map((l) => l.trim().split(/\s+/)[0])
+        .filter(Boolean)
+    : execFileSync("ldd", [binPath], { encoding: "utf8" })
+        .split("\n")
+        .map((l) => l.trim().split(/\s+/)[0])
+        .filter((l) => l && l !== "linux-vdso.so.1");
   const nm = execFileSync("nm", [binPath], { encoding: "utf8" });
   const forbidden = [
     "sqlite",
@@ -315,10 +320,13 @@ function collectBinaryAudit(binPath, tempDir) {
   ];
   const leaked = forbidden.filter((sym) => nm.includes(sym));
   assert.deepEqual(leaked, [], `relay binary leaked forbidden symbols: ${leaked}`);
+  const allowedLibs = isDarwin
+    ? ["libSystem.B.dylib"]
+    : ["libm.so.6", "libgcc_s.so.1", "libc.so.6", "ld-linux-x86-64.so.2"];
   for (const lib of dylibs) {
     assert(
-      lib.endsWith("libSystem.B.dylib"),
-      `relay binary must link only libSystem.B.dylib, found ${lib}`
+      allowedLibs.some((a) => lib.endsWith(a)),
+      `relay binary linked unexpected library ${lib}`
     );
   }
   return { rawBytes, strippedBytes, gzip9Bytes: gz.length, dylibs, forbiddenLeaked: leaked };

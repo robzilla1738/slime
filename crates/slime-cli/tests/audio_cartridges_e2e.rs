@@ -533,7 +533,7 @@ console.log("SIMD128_PARITY_OK");
     // Official clap-validator verification when installed in /tmp or PATH.
     let validator = ["/tmp/clap-validator/clap-validator", "clap-validator"]
         .into_iter()
-        .find(|p| Path::new(p).is_file() || Command::new(p).arg("--version").output().is_ok());
+        .find(|p| Path::new(p).is_file() || Command::new(p).arg("--version").output().is_ok_and(|o| o.status.success()));
     if let Some(cv) = validator {
         let out = run_ok(
             Command::new(cv).args(["validate"]).arg(&clap_bundle),

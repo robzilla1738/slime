@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
-import { copyFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
@@ -93,6 +93,13 @@ function sampleRssBytes(pid) {
 }
 
 function sampleFdCount(pid) {
+  if (process.platform === "linux") {
+    try {
+      return readdirSync(`/proc/${pid}/fd`).length;
+    } catch {
+      return -1;
+    }
+  }
   try {
     const out = execFileSync("lsof", ["-n", "-P", "-p", String(pid)], { encoding: "utf8" });
     return Math.max(0, out.trim().split("\n").length - 1);
@@ -102,17 +109,29 @@ function sampleFdCount(pid) {
 }
 
 function auditBinary(binPath, tempDir) {
+  const isDarwin = process.platform === "darwin";
   const rawBytes = statSync(binPath).size;
   const stripped = join(tempDir, "slime_order.stripped");
   copyFileSync(binPath, stripped);
-  execFileSync("/usr/bin/strip", [stripped]);
+  execFileSync(isDarwin ? "/usr/bin/strip" : "strip", [stripped]);
   const strippedBytes = statSync(stripped).size;
   const gz = execFileSync("gzip", ["-9", "-c", stripped]);
-  const otool = execFileSync("otool", ["-L", binPath], { encoding: "utf8" });
-  const dylibs = otool.split("\n").slice(1).map((l) => l.trim().split(/\s+/)[0]).filter(Boolean);
+  const dylibs = isDarwin
+    ? execFileSync("otool", ["-L", binPath], { encoding: "utf8" })
+        .split("\n")
+        .slice(1)
+        .map((l) => l.trim().split(/\s+/)[0])
+        .filter(Boolean)
+    : execFileSync("ldd", [binPath], { encoding: "utf8" })
+        .split("\n")
+        .map((l) => l.trim().split(/\s+/)[0])
+        .filter((l) => l && l !== "linux-vdso.so.1");
+  const allowedLibs = isDarwin
+    ? ["libSystem.B.dylib", "libsqlite3.dylib"]
+    : ["libm.so.6", "libsqlite3.so.0", "libgcc_s.so.1", "libc.so.6", "ld-linux-x86-64.so.2"];
   for (const lib of dylibs) {
     assert(
-      lib.endsWith("libSystem.B.dylib") || lib.endsWith("libsqlite3.dylib"),
+      allowedLibs.some((a) => lib.endsWith(a)),
       `unexpected dylib on slime_order: ${lib}`
     );
   }
