@@ -40,10 +40,14 @@ def line(child):
 
 
 @contextmanager
-def primary(binary, db, archive):
+def primary(binary, db, archive, *, stop_request=None):
     env = dict(PATH=os.environ["PATH"], SLIME_GRANT_NET="loopback",
                SLIME_GRANT_DB=str(db), SLIME_RECORD_OUT=str(archive))
-    with subprocess.Popen([binary, "--db", db, "--port", "0"], cwd=db.parent, env=env,
+    command = [binary, "--db", db, "--port", "0"]
+    if stop_request is not None:
+        command.extend(["--stop", "before_commit"])
+        env["SLIME_STOP_REQUEST"] = stop_request
+    with subprocess.Popen(command, cwd=db.parent, env=env,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
         try:
             yield int(line(proc)), proc

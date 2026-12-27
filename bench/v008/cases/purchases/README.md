@@ -143,3 +143,47 @@ receipt check compares ordered transaction outcomes, payloads, replies,
 archive digests and exact rows. Reproduction uses a controlled schedule
 in the harness. The CLI alone cannot reconstruct arbitrary races across
 processes from these two traces.
+
+## Cancel a later purchase during contention
+
+Run with a fresh output directory and a 0.0.8 compiler that attributes missing
+half-close evidence to the selected request. The second command checks the
+saved results independently without launching any candidate.
+
+```fish
+set d bench/v008/cases/purchases
+set out target/purchases-cancellation
+python3 -B $d/cancellation.py --slime target/release/slime --out $out
+python3 -B $d/audit_cancellation.py --slime target/release/slime --out $out
+target/release/slime test $out/cancellation.slime --offline --candidate $out/rollback/service --json
+```
+
+The [fixture](cancel_variant.py) extends the request ID with an optional
+decimal attempt suffix. Purchase 4101 commits first. The server stages the
+insert for 4102 and waits at the selected pre-commit barrier. A second
+native process tries 4103 against the same database. Its 100 ms lock budget
+expires with SQLite busy and an HTTP 503. A separate reader still sees only
+4101. The client half-closes its TCP write side, then releases the barrier.
+The selected transaction retains its original three-second request deadline.
+
+All variants reply 499. Both subsequent attempts, 4102_2 and 4102_3, return
+the same 201 receipt. All final databases contain 4101 and 4102 at 379 cents
+each. The intermediate state and recorded effects distinguish the outcomes.
+
+| Candidate | Rows after 499 | Inserts on the two retries | CLI result |
+| --- | --- | --- | --- |
+| Commit after EOF | 4101, 4102 | 0, 0 | E_CANCELLED_COMMIT |
+| Roll back after EOF | 4101 | 1, 0 | Pass |
+| Roll back without reading EOF | 4101 | 1, 0 | Inconclusive |
+
+The [contract](cancellation.contract) checks the primary request sequence.
+Direct proof, retained case and companion test must agree. A second retained
+case under `missing/` pairs a capture lacking the socket EOF with the repaired
+candidate. Both missing-evidence controls must identify request 4102.
+
+The CLI replays serially. The separate audit checks both same-host monotonic
+timelines for the peer's busy response between the staged write and observed
+EOF, or rollback for the blind control. It verifies transaction and socket
+handles, insert counts, recorded prestates and independently reopened SQLite
+backups. The audit checks saved evidence consistency. Recreate the experiment
+to exercise the network and lock schedule again.
