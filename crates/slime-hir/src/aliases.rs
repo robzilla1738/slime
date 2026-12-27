@@ -74,14 +74,17 @@ pub(super) fn validate(
                 active.remove(&id);
                 done.insert(id);
                 // Compress chains of plain renames, retaining actual substitutions.
-                let target = direct_target(&aliases[&id])
+                let parent = direct_target(&aliases[&id]);
+                let target = parent
                     .and_then(|next| aliases.get(&next))
                     .and_then(direct_target);
                 if let Some(target) = target {
+                    let alias = aliases.get_mut(&id).expect("visited alias");
+                    alias.namespace_parent = parent;
                     if let Some(HirType {
                         kind: HirTypeKind::Named { res, .. },
                         ..
-                    }) = aliases.get_mut(&id).and_then(|alias| alias.target.as_mut())
+                    }) = alias.target.as_mut()
                     {
                         *res = Resolution::Def(target);
                     }

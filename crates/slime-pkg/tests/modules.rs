@@ -614,3 +614,81 @@ fn draw_properties() -> u32 {
         "{message}"
     );
 }
+
+#[test]
+fn alias_static_methods_shadow_only_their_own_qualified_calls() {
+    let root = app(
+        "alias_static_override",
+        r#"
+        use dep.{Point as Original, Cmd as OriginalCmd}
+        mod facade {
+            use dep.{Point as Core, Cmd as CoreCmd}
+            pub type Point = Core
+            pub type Cmd = CoreCmd
+            impl Point {
+                pub fn make(n: u32) -> Point { Core.make(n + 10u32) }
+                pub fn twice() -> Point { Self.make(2u32) }
+            }
+            impl Cmd { pub fn make() -> Cmd { CoreCmd.make(3u32) } }
+        }
+        use facade.{Point as P, Cmd}
+        type Local = P
+        pub fn run() -> u32 {
+            let x: Original = P.make(1u32)
+            let y: P = Original.make(2u32)
+            let z = Local.make(3u32)
+            let first = match Cmd.make() { Cmd.A(n) => n }
+            let second = match OriginalCmd.make(4u32) { Cmd.A(n) => n }
+            x.read() + y.read() + z.read() + facade.Point.twice().read() +
+                P.fallback().read() + first + second
+        }
+        "#,
+        r#"
+        pub struct Point { pub x: u32 }
+        impl Point {
+            pub fn make(n: u32) -> Point { Point { x: n } }
+            pub fn fallback() -> Point { Point.make(5u32) }
+            pub fn read(self) -> u32 { self.x }
+        }
+        @copy pub enum Cmd { A(u32) }
+        impl Cmd { pub fn make(n: u32) -> Cmd { Cmd.A(n) } }
+        "#,
+    );
+    let pkg = compile_package(&root, &CompilePkgOptions::default()).expect("alias statics");
+    assert_eq!(
+        Vm::new(&pkg.mir).call_by_name("run", vec![]),
+        Ok(Value::U32(11 + 2 + 13 + 12 + 5 + 3 + 4))
+    );
+}
+
+#[test]
+fn alias_duplicates_still_conflict_within_the_declaring_namespace() {
+    for (case, impls) in [
+        (
+            "duplicate_alias_static",
+            "impl P { fn make() {} }\nimpl P { fn make() {} }",
+        ),
+        ("alias_mixed", "impl P { fn make() {}\nfn make(self) {} }"),
+        (
+            "alias_receiver",
+            "impl Point { fn read(self) {} }\nimpl P { fn read(self) {} }",
+        ),
+        (
+            "original_duplicate",
+            "impl Point { fn make() {}\nfn make() {} }",
+        ),
+    ] {
+        let root = app(
+            case,
+            &format!("struct Point {{ x: u32 }}\ntype P = Point\n{impls}"),
+            "",
+        );
+        let errors = compile_package(&root, &CompilePkgOptions::default()).expect_err("duplicate");
+        assert!(
+            errors
+                .iter()
+                .any(|d| d.code.is_some_and(|code| code.as_str() == "E0316")),
+            "{case}: {errors:?}"
+        );
+    }
+}
