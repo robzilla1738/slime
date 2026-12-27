@@ -10,6 +10,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { copyFileSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import http from "node:http";
+import { BURST_SIZE, httpCall } from "./http_client.mjs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -57,58 +58,7 @@ const BIN = process.env.SLIME_ORDER_BIN || join(ROOT, "apps/order_service/slime_
 const EVIDENCE_OUT = process.env.W5_EVIDENCE_OUT || join(ROOT, "bench/v007/w5/v007_slime_native_evidence.json");
 const MODE = process.argv[2] || "all";
 
-const BURST_SIZE = 80;
 const extrasPath = process.env.EXTRAS_JSON ? resolve(process.env.EXTRAS_JSON) : null;
-
-function httpCall(port, path, body, { method, agent = false, timeoutMs = 5000, burst } = {}) {
-  const payload = body === undefined ? undefined : JSON.stringify(body);
-  const headers = payload === undefined ? {} : {
-    "Content-Type": "application/json",
-    "Content-Length": Buffer.byteLength(payload),
-  };
-  return new Promise((resolve, reject) => {
-    const started = performance.now();
-    let connectedAt, localPort;
-    const req = http.request({
-      host: "127.0.0.1",
-      port,
-      path,
-      method: method ?? (payload === undefined ? "GET" : "POST"),
-      headers,
-      agent,
-    }, (res) => {
-      const chunks = [];
-      res.on("data", (c) => chunks.push(c));
-      res.on("end", () => resolve([res.statusCode, Buffer.concat(chunks).toString("utf8")]));
-      res.on("error", reject);
-    });
-    req.once("socket", socket => {
-      function connected() {
-        localPort = socket.localPort;
-        connectedAt = performance.now();
-        if (burst) {
-          if (!req.reusedSocket) burst.fresh.add(socket);
-          burst.lastConnectMs = Math.round(connectedAt - burst.start);
-        }
-      }
-      if (socket.connecting) socket.once("connect", connected);
-      else connected();
-    });
-    req.setTimeout(timeoutMs, () => req.destroy(new Error("client_timeout")));
-    req.on("error", error => {
-      error.reusedSocket = req.reusedSocket;
-      error.startedAtMs = Math.round(performance.timeOrigin + started);
-      error.elapsedMs = Math.round(performance.now() - started);
-      error.connectMs = connectedAt == null ? null : Math.round(connectedAt - started);
-      error.localPort = localPort;
-      error.bytesRead = req.socket?.bytesRead;
-      error.bytesWritten = req.socket?.bytesWritten;
-      reject(error);
-    });
-    if (payload !== undefined) req.write(payload);
-    req.end();
-  });
-}
 
 // Do not stop every HTTP client while ps and lsof walk the process table.
 const inspectProcess = promisify(execFile);

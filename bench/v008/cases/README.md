@@ -93,6 +93,15 @@ env SLIME_ORDER_BIN="$PWD/target/order-check/slime_order" node --test apps/order
 
 The separate 30-second stress test in `verify_extras.mjs` treats a reset of any measured request as unexpected, including fresh connections during bursts. The deliberate partial disconnects remain a separate workload. Record errors by phase, socket reuse and timing. Descriptor and resident memory samples are independent of allocation leak analysis. No leak result is implied by missing data.
 
+For an independent transport control, run the same client against a local Node HTTP echo server. Each wave sends 80 fresh requests without pacing or retries. The output contains one JSON object per wave. The command exits nonzero on any error, missing socket, or mismatched echo.
+
+```fish
+node --test apps/order_service/slime_native/http_client.test.mjs
+node apps/order_service/slime_native/loopback_control.mjs 1
+```
+
+The optional argument sets the wave count. For each failure, `peer` records the last server event observed for that client port during the wave. A null value means no matching accept was observed. A flushed write only proves the server handed bytes to its transport. This control shares a Node event loop between client and server and omits W5's database, steady clients and intentional disconnects. It cannot clear a failed W5 run or identify the source of a reset on its own.
+
 ## Shop overlapping clients and cancellation
 
 ```fish
