@@ -279,6 +279,80 @@ static void test_prestate_and_fault_matrix(void) {
     snprintf(aux, sizeof(aux), "%s-shm", path); unlink(aux);
 }
 
+/* A cached statement may retain a query plan, never a result or layout. */
+typedef struct {
+    uint64_t schema, user, value;
+    const char *ddl;
+    uint32_t columns, rows, snapshots;
+} snapshot_case_t;
+
+static void check_snapshot(void *ctx, const slime_store_record_event_t *ev) {
+    snapshot_case_t *expected = ctx;
+    assert(ev->event_kind != SLIME_STORE_EV_RECORD_GAP);
+    bool after = ev->event_kind == SLIME_STORE_EV_TX_COMMIT_INTENT;
+    if (!after && ev->event_kind != SLIME_STORE_EV_TX_PRESTATE) return;
+    assert(expected->snapshots++ == (after ? 1u : 0u));
+    const uint8_t *p = ev->payload;
+    size_t len = ev->payload_len;
+    if (after) {
+        assert(len >= 12 && !memcmp(p, "SLMB", 4) && rd_u32_le(p+4) == 1);
+        assert(rd_u32_le(p+8) == len-12);
+        p += 12;
+        len -= 12;
+    }
+    size_t ddl_len = after ? 0 : strlen(expected->ddl);
+    /* SLMP header + 3-byte name + DDL + one-byte column names + integer cells. */
+    assert(len == 41 + ddl_len + expected->columns * (3 + 9 * expected->rows));
+    assert(!memcmp(p, "SLMP", 4) && rd_u32_le(p+4) == 1);
+    assert(rd_u64_le(p+8) == expected->schema && rd_u64_le(p+16) == expected->user);
+    assert(rd_u16_le(p+24) == 3 && !memcmp(p+26, "q\"n", 3));
+    assert(rd_u32_le(p+29) == ddl_len && !memcmp(p+33, expected->ddl, ddl_len));
+    p += 33 + ddl_len;
+    assert(rd_u32_le(p) == expected->columns && rd_u32_le(p+4) == expected->rows);
+    p += 8;
+    for (uint32_t i = 0; i < expected->columns; ++i, p += 3) {
+        assert(rd_u16_le(p) == 1 && p[2] == (uint8_t)"nk"[i]);
+    }
+    if (expected->rows) {
+        assert(p[0] == SLIME_DB_VAL_I64 && rd_u64_le(p+1) == expected->value + after);
+        if (expected->columns == 2) assert(p[9] == SLIME_DB_VAL_I64 && rd_u64_le(p+10) == 7);
+    }
+}
+
+static void test_fresh_snapshots(void) {
+    slime_store_handle_t conn = 0, tx = 0;
+    assert(slime_store_v1_open(":memory:", 0, &conn) == SLIME_DB_OK);
+    snapshot_case_t sample = {0};
+    assert(slime_store_v1_set_recorder(conn, check_snapshot, &sample, 4096) == SLIME_DB_OK);
+    const char *setup[] = {
+        "CREATE TABLE [q\"n](n INTEGER); INSERT INTO [q\"n] VALUES(10);",
+        "PRAGMA user_version=3;",
+        "ALTER TABLE [q\"n] ADD COLUMN k INTEGER DEFAULT 7;",
+        "DROP TABLE [q\"n]; CREATE TABLE [q\"n](n INT);",
+        "INSERT INTO [q\"n] VALUES(90); CREATE TEMP TABLE [q\"n](other INTEGER);"
+    };
+    for (unsigned i = 0; i < sizeof(setup)/sizeof(*setup); ++i) {
+        assert(slime_store_v1_exec_sql(conn, setup[i], 0, NULL) == SLIME_DB_OK);
+        uint64_t prior = sample.schema;
+        assert(slime_store_v1_schema_version(conn, &sample.schema) == SLIME_DB_OK);
+        if (i == 0 || i == 2 || i == 3) assert(sample.schema > prior);
+        else assert(sample.schema == prior);
+        sample.user = i ? 3 : 0;
+        sample.value = i == 4 ? 90 : 10 + i;
+        sample.ddl = i < 2 ? "CREATE TABLE [q\"n](n INTEGER)" :
+                     i == 2 ? "CREATE TABLE [q\"n](n INTEGER, k INTEGER DEFAULT 7)" :
+                              "CREATE TABLE [q\"n](n INT)";
+        sample.columns = i == 2 ? 2 : 1;
+        sample.rows = i == 3 ? 0 : 1;
+        sample.snapshots = 0;
+        assert(slime_store_v1_begin_immediate(conn, 0, &tx) == SLIME_DB_OK);
+        assert(slime_store_v1_exec_sql(conn, "UPDATE main.[q\"n] SET n=n+1;", 0, NULL) == SLIME_DB_OK);
+        assert(slime_store_v1_commit(tx) == SLIME_DB_OK);
+        assert(sample.snapshots == 2);
+    }
+    assert(slime_store_v1_close_cleanup(conn, NULL, NULL) == SLIME_DB_OK);
+}
+
 static void test_exec_sql_recording_and_gap(void) {
     slime_store_handle_t conn = 0, tx = 0;
     assert(slime_store_v1_open(":memory:", 0, &conn) == SLIME_DB_OK);
@@ -551,6 +625,7 @@ static void test_five_barrier_crash_reopen(void) {
 
 int main(void) {
     test_prestate_and_fault_matrix();
+    test_fresh_snapshots();
     test_exec_sql_recording_and_gap();
     test_concurrent_close_cleanup_and_cancel_interrupt();
     test_five_barrier_crash_reopen();
