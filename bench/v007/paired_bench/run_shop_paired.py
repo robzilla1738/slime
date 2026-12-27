@@ -465,7 +465,7 @@ def _summarize_comparisons(
                 "p99_ms": _paired_stats([r["p99_ms"] for r in a_rows], [r["p99_ms"] for r in b_rows], "ms", c + 400),
                 "peak_rss_mib": _paired_stats([r["peak_rss_mib"] for r in a_rows], [r["peak_rss_mib"] for r in b_rows], "MiB", c + 500),
             }
-        comparisons[key] = {"sequential": seq_cmp, "concurrent_retries": conc_cmp}
+        comparisons[key] = {"fresh_durable_commits": seq_cmp, "concurrent_receipt_retries": conc_cmp}
     return comparisons
 
 
@@ -479,13 +479,13 @@ def main() -> None:
     parser.add_argument("--slime-compiler", type=Path, help="Path to slime compiler CLI for build timing")
     parser.add_argument("--launches", type=int, default=100)
     parser.add_argument("--warm-pairs", type=int, default=1000)
-    parser.add_argument("--trials", type=int, default=3)
-    parser.add_argument("--conc-warmup-s", type=float, default=2.0)
-    parser.add_argument("--conc-duration-s", type=float, default=5.0)
+    parser.add_argument("--trials", type=int, default=5)
+    parser.add_argument("--conc-warmup-s", type=float, default=5.0)
+    parser.add_argument("--conc-duration-s", type=float, default=30.0)
     parser.add_argument("--ladder", default="1,4,16,32")
     parser.add_argument("--skip-builds", action="store_true")
     parser.add_argument("--quick", action="store_true", help="Fast smoke profile")
-    parser.add_argument("--out", type=Path)
+    parser.add_argument("--out", type=Path, default=Path("target/v007-paired/shop_paired.json"))
     args = parser.parse_args()
 
     if args.quick:
@@ -515,8 +515,13 @@ def main() -> None:
         impls.append(("python_ref", ServerSpec.python_reference(py_so)))
 
     work = Path(tempfile.mkdtemp(prefix="v007-shop-paired-"))
+    out_path = args.out.resolve()
+    if out_path.is_relative_to(work):
+        parser.error("--out must point outside the auto-cleaned temp workdir")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    slime_compiler = args.slime_compiler.resolve() if args.slime_compiler else None
     try:
-        builds = "skipped" if args.skip_builds else _measure_builds(work, args.slime_compiler.resolve() if args.slime_compiler else None)
+        builds = "skipped" if args.skip_builds else _measure_builds(work, slime_compiler)
         footprint = {
             "slime_shop": _inventory_binary(slime_bin, work),
             "rust_shop": _inventory_binary(rust_bin, work),
@@ -528,6 +533,16 @@ def main() -> None:
                 )
                 if py_so
                 else "unmeasured (no --python-shop-so)"
+            ),
+        }
+        artifacts_sha256 = {
+            "slime_shop": footprint["slime_shop"]["sha256"],
+            "rust_shop": footprint["rust_shop"]["sha256"],
+            **({"python_shop_so": footprint["python_ref"]["sha256"]} if py_so else {}),
+            **(
+                {"slime_cli": hashlib.sha256(slime_compiler.read_bytes()).hexdigest()}
+                if slime_compiler and slime_compiler.is_file()
+                else {}
             ),
         }
         seq_data = _run_launch_and_warm_pairs(impls, args.launches, args.warm_pairs, work)
@@ -550,11 +565,14 @@ def main() -> None:
 
         impl_names = [name for name, _ in impls]
         comparisons = _summarize_comparisons(impl_names, seq_data, conc_rows)
+        all_errors = sum(r["unexpected_errors"] for r in conc_rows)
+        verdict = "pass" if all_errors == 0 and bool(conc_rows) else "fail"
 
         report = {
-            "schema_version": 1,
+            "schema_version": 2,
             "workload": "Shop_paired",
-            "host": _host_info(args.slime_compiler.resolve() if args.slime_compiler else None),
+            "host": _host_info(slime_compiler),
+            "artifacts_sha256": artifacts_sha256,
             "config": {
                 "storage": "sqlite_wal_synchronous_full",
                 "launches": args.launches,
@@ -563,22 +581,31 @@ def main() -> None:
                 "ladder": ladder,
                 "conc_warmup_s": args.conc_warmup_s,
                 "conc_duration_s": args.conc_duration_s,
-                "concurrent_workload_note": "Fixed OPENING_STOCK=10 fixture seeded with orders 1..10; steady-state measures durable idempotent 201 retries with full receipt byte checks. Both slime_shop and rust_shop hold a persistent WAL+synchronous=FULL SQLite connection; bench/v007/shop/launcher.py drains stderr.",
+                "architecture": {
+                    "slime_shop": "serial accept loop, persistent WAL+synchronous=FULL SQLite handle",
+                    "rust_shop": "thread per admitted connection (max 64), Arc<Mutex<Store>> persistent WAL+synchronous=FULL SQLite handle",
+                },
+                "concurrent_workload": "concurrent_receipt_retries",
+                "concurrent_workload_note": "Distinct from fresh_durable_commits (cold_launch + warm_commit). Fixed OPENING_STOCK=10 fixture seeded with orders 1..10; concurrent steady-state measures durable idempotent 201 receipt retries with full receipt byte checks.",
                 "bootstrap_iters": BOOTSTRAP_ITERS,
                 "bootstrap_seed": BOOTSTRAP_SEED,
                 "quick": args.quick,
+                "out_path": str(out_path),
             },
             "builds": builds,
             "footprint": footprint,
-            "sequential_summary": seq_summary,
-            "concurrent_runs": conc_rows,
+            "fresh_durable_commits_summary": seq_summary,
+            "concurrent_receipt_retries": conc_rows,
             "paired_comparisons": comparisons,
+            "verdict": verdict,
+            "passed": verdict == "pass",
             "samples_ns": seq_data,
         }
-        out_path = args.out or (work / "shop_paired.json")
         out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-        print(json.dumps({"sequential_summary": seq_summary, "paired_comparisons": comparisons}, indent=2))
+        print(json.dumps({"verdict": verdict, "fresh_durable_commits_summary": seq_summary, "paired_comparisons": comparisons}, indent=2))
         print(f"report: {out_path}")
+        if verdict != "pass":
+            sys.exit(1)
     finally:
         shutil.rmtree(work, ignore_errors=True)
 

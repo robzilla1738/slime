@@ -5,10 +5,10 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { cpus, loadavg, platform, arch, totalmem, tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { createHistogram } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
 import { parseArgs } from "node:util";
@@ -411,13 +411,14 @@ async function main() {
       "rust-bin": { type: "string" },
       "slime-wasm": { type: "string" },
       "rust-wasm": { type: "string" },
+      "slime-compiler": { type: "string" },
       only: { type: "string" },
       trials: { type: "string", default: String(CONTRACT.benchmark.min_runs_per_cell) },
       "warmup-s": { type: "string", default: String(CONTRACT.benchmark.warmup_seconds) },
       "steady-s": { type: "string", default: String(CONTRACT.benchmark.steady_state_seconds) },
       ladder: { type: "string", default: CONTRACT.benchmark.concurrency_ladder.join(",") },
       quick: { type: "boolean", default: false },
-      out: { type: "string" },
+      out: { type: "string", default: "target/v007-paired/w5_paired.json" },
     },
   });
 
@@ -465,12 +466,25 @@ async function main() {
     if (!existsSync(e.path)) throw new Error(`missing artifact for ${e.label}: ${e.path}`);
   }
 
+  const outPath = resolve(values.out);
+  mkdirSync(dirname(outPath), { recursive: true });
   const work = mkdtempSync(join(tmpdir(), "v007-w5-paired-"));
+  if (outPath.startsWith(work + "/")) {
+    throw new Error("--out must point outside the auto-cleaned temp workdir");
+  }
   try {
     const artifacts = {};
+    const artifactsSha256 = {};
     for (const label of ["slime_native", "rust_native", "node_slime_wasm", "node_rust_wasm"]) {
       const entry = candidates.find((e) => e.label === label);
       artifacts[label] = entry ? inventoryArtifact(entry.path, work, entry.kind) : "unmeasured";
+      if (entry) artifactsSha256[label] = artifacts[label].sha256;
+    }
+    if (values["slime-compiler"]) {
+      const compilerPath = resolve(values["slime-compiler"]);
+      if (existsSync(compilerPath)) {
+        artifactsSha256.slime_cli = createHash("sha256").update(readFileSync(compilerPath)).digest("hex");
+      }
     }
 
     const rows = [];
@@ -486,8 +500,9 @@ async function main() {
 
     const labels = candidates.map((e) => e.label);
     const comparisons = buildPairedComparisons(labels, ladder, rows);
+    const allEligible = rows.length > 0 && rows.every((r) => r.eligible);
     const report = {
-      schema_version: 1,
+      schema_version: 2,
       workload: "W5_paired_roadmap",
       host: {
         timestamp_utc: new Date().toISOString(),
@@ -501,6 +516,7 @@ async function main() {
         sqlite: process.versions.sqlite,
         load_avg_end: loadavg().map((x) => Number(x.toFixed(3))),
       },
+      artifacts_sha256: artifactsSha256,
       config: {
         ...CONTRACT.limits,
         ladder,
@@ -511,15 +527,16 @@ async function main() {
         bootstrap_seed: BOOTSTRAP_SEED,
         quick: values.quick,
         interleaved_rotation: "(concurrency_index + trial) % N",
+        out_path: outPath,
       },
       artifacts,
       runs: rows,
       paired_comparisons: comparisons,
-      all_eligible: rows.every((r) => r.eligible),
+      all_eligible: allEligible,
+      verdict: allEligible ? "pass" : "fail",
     };
-    const outPath = values.out ? resolve(values.out) : join(work, "w5_paired.json");
     writeFileSync(outPath, JSON.stringify(report, null, 2) + "\n");
-    console.log(JSON.stringify({ all_eligible: report.all_eligible, paired_comparisons: comparisons }, null, 2));
+    console.log(JSON.stringify({ verdict: report.verdict, all_eligible: report.all_eligible, paired_comparisons: comparisons }, null, 2));
     console.log(`report: ${outPath}`);
   } finally {
     rmSync(work, { recursive: true, force: true });
