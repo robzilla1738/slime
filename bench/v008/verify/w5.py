@@ -16,6 +16,12 @@ def receipts(row, checked, committed, issued):
                             unacknowledged=committed - checked), "reopened receipts")
 
 
+def protocol(log):
+    names = [line.split(":", 1)[0] for line in log.splitlines() if line.startswith("PASS ")]
+    require(names == ["PASS model", "PASS protocol_and_limits", "PASS overload_429_503",
+                      "PASS lost_reply_and_kill"], "protocol and crash controls")
+
+
 def audit(report, binary_hash):
     binary = report["binary"]
     require(binary["sha256"] == binary_hash and binary["forbiddenLeaked"] == [], "executable")

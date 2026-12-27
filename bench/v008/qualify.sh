@@ -67,6 +67,10 @@ services() {
     python3 -B bench/v007/agent_bench/run.py --cli "$slime" --mode self-test --out "$out/decoys.json"
     SLIME="$slime" SLIME_ORDER_FAULT_INJECT=1 bash apps/order_service/slime_native/build.sh "$out/order"
     SLIME_ORDER_BIN="$out/order/slime_order" node --test apps/order_service/slime_native/verify_connections.mjs
+    TMPDIR="$out/order" SLIME_GRANT_NET=loopback SLIME_GRANT_DB="$out/order/" \
+      SLIME_GRANT_FS_ROOT="$out/order" node bench/v007/w5/harness.mjs --mode full \
+      --server-cmd "\"$out/order/slime_order\" --db {db} --port {port} --fault {fault}" \
+      | tee "$out/order/protocol.log"
     python3 -B bench/v008/cases/heap.py --slime "$slime" --out "$out/heap.json"
     python3 -B bench/v008/cases/shop_heap.py --slime "$slime" --out "$out/shop-heap.json"
     python3 -B bench/v008/cases/shop_schedule.py --slime "$slime" --out "$out/shop-schedule.json"

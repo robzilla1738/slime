@@ -234,6 +234,7 @@ def audit(out, binary, mode):
     command(sys.executable, "-B", BENCH / "conformance/audit.py", out / "conformance",
             *(["--smoke"] if smoke else []))
     if not smoke:
+        w5.protocol((out / "order/protocol.log").read_text())
         w5.audit(read(out / "order/load.json"), digest(out / "order/slime_order"))
         command(sys.executable, "-B", BENCH / "peers/dispatch.py", "--verify",
                 "--slime", binary, "--out", out / "peer")
