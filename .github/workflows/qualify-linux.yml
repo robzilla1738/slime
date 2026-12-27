@@ -1,0 +1,146 @@
+name: Linux candidate qualification
+
+# Keep this slower campaign separate from the PR correctness jobs.
+on:
+  workflow_dispatch:
+  push:
+    branches: ['codex/v*', 'release/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-qualification-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'qualify-linux: ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    env:
+      CC: clang
+      CXX: clang++
+      SLIME_QUALIFY_PARALLEL: '1'
+      SLIME_CONFORMANCE_JOBS: '2'
+      SLIME_MIXED_JOBS: '3'
+      SLIME_CANDIDATE_JOBS: '4'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install LLVM 23, GTK3, X11, Xvfb, SQLite, and SPIR-V tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            binutils build-essential curl gnupg lsb-release \
+            libgtk-3-dev libx11-dev xvfb \
+            sqlite3 libsqlite3-dev pkg-config spirv-tools openssl libssl-dev
+          CODENAME="$(lsb_release -cs)"
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/llvm-23.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-23.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-23 main" | sudo tee /etc/apt/sources.list.d/llvm-23.list
+          sudo apt-get update
+          sudo apt-get install -y llvm-23 clang-23 lld-23 libclang-rt-23-dev libdeflate-dev
+          echo "/usr/lib/llvm-23/bin" >> "$GITHUB_PATH"
+          llvm_version="$(/usr/lib/llvm-23/bin/llc --version)"
+          lld_version="$(/usr/lib/llvm-23/bin/wasm-ld --version)"
+          head -n 2 <<< "$llvm_version"
+          echo "$lld_version"
+          grep -q 'LLVM version 23\.' <<< "$llvm_version"
+          grep -q 'LLD 23\.' <<< "$lld_version"
+      - name: Build the frozen release compiler
+        id: compiler
+        run: |
+          python3 -m pip install psutil==7.2.2
+          cargo build --release --locked -p slime-cli
+          test -z "$(git status --porcelain)"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          sha256sum target/release/slime | tee target/compiler.sha256
+      - name: Measure Dispatch with SQLite included
+        run: |
+          out=target/linux-resources
+          python3 -B bench/v008/resources/ledger.py target/release/slime "$out" --static-pie \
+            --sqlite-archive "$(pkg-config --variable=libdir sqlite3)/libsqlite3.a"
+          python3 -B bench/v008/resources/audit.py "$out"
+      - name: Check 10,000 saves and a continuous 10,000-edit watch
+        if: "!cancelled() && steps.compiler.outcome == 'success'"
+        run: |
+          set -euo pipefail
+          bin="$PWD/target/release/slime"
+          out=target/linux-editor
+          mkdir "$out"
+          git rev-parse HEAD > "$out/revision"
+          git status --porcelain >> "$out/revision"
+          "$bin" build apps/slime_editor/highlight.slime --release --lib --target web --out target/slime_editor
+          node bench/v06/editor-save.mjs "$bin" 1000 2500 > "$out/saves.jsonl"
+          node bench/v06/watch.mjs "$bin" 1000 10000 --trace > "$out/watch.jsonl"
+          node bench/v008/editor/verify-save.test.mjs "$bin" "$out/saves.jsonl"
+          node bench/v008/editor/verify-save.mjs "$bin" "$out/saves.jsonl"
+          node bench/v008/editor/sustained.test.mjs "$bin" "$out/watch.jsonl" "$out/saves.jsonl"
+          node bench/v008/editor/sustained.mjs "$bin" "$out/watch.jsonl" "$out/saves.jsonl" | tee "$out/summary.json"
+      - name: Check the eight recording comparisons
+        if: "!cancelled() && steps.compiler.outcome == 'success'"
+        run: |
+          set -euo pipefail
+          # A strict miss still requires calibration. Invalid inputs fail immediately.
+          rc=0
+          python3 -B bench/v008/cases/record_matrix.py run target/linux-recording || rc=$?
+          test "$rc" -le 1
+          test -s target/linux-recording/matrix.json
+      - name: Check 2,000-order growth and recording saturation
+        if: "!cancelled() && hashFiles('target/linux-recording/matrix.json') != ''"
+        run: |
+          python3 -B bench/v008/cases/record_growth.py \
+            --default target/linux-recording/w5-default/main \
+            --record target/linux-recording/w5-record/main --out target/linux-growth
+      - name: Verify full compiler and service qualification on the same revision
+        if: "!cancelled() && steps.compiler.outcome == 'success'"
+        run: |
+          set -euo pipefail
+          sha256sum --check target/compiler.sha256
+          bash bench/v008/qualify.sh full
+          export SLIME_BIN="$PWD/target/release/slime"
+          python3 -B bench/v008/verify/receipt.py verify full "$SLIME_BIN" target/qualification-full.*
+      - name: Run independent null and delayed controls
+        if: "!cancelled() && hashFiles('target/linux-recording/matrix.json') != ''"
+        run: |
+          set -euo pipefail
+          python3 -B bench/v008/cases/record_matrix.py calibrate target/linux-recording > /dev/null
+      - name: Recompute verdicts from raw evidence
+        if: "!cancelled() && steps.compiler.outcome == 'success'"
+        run: |
+          set -euo pipefail
+          sha256sum --check target/compiler.sha256
+          test -s target/linux-recording/calibrated.json
+          export SLIME_BIN="$PWD/target/release/slime"
+          python3 -B bench/v008/verify/local.py --qualification target/qualification-full.* \
+            --recording target/linux-recording --editor target/linux-editor \
+            --resources target/linux-resources | tee target/review.json
+      - name: Retain summaries without raw request or database contents
+        if: "!cancelled() && steps.compiler.outcome == 'success'"
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-candidate-${{ github.sha }}-${{ github.run_attempt }}
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            target/compiler.sha256
+            target/review.json
+            target/linux-editor/revision
+            target/linux-editor/summary.json
+            target/linux-resources/report.json
+            target/linux-recording/matrix.json
+            target/linux-recording/calibrated.json
+            target/linux-growth/report.json
+            target/qualification-full.*/start.json
+            target/qualification-full.*/receipt.json

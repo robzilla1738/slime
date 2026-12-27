@@ -116,7 +116,9 @@ if __name__ == "__main__":
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
     with TemporaryDirectory() as tmp:
-        root = Path(tmp)
+        # Open documents with the same canonical root the server indexes.
+        # On macOS the temporary directory can start with /var or /private/var.
+        root = Path(tmp).resolve(strict=True)
         package(root / "rates", "rates", 'use pricing.{price}\npub fn total() -> u64 { price() }\n',
                 ''.join(f'[target.{target}.dependencies]\npricing = {{ path = "../{target}", capabilities = [] }}\n'
                         for target in ("native", "web")))

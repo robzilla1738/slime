@@ -27,7 +27,8 @@ LOGICAL = set.union(*GROUPS.values())
 WORKFLOW = ".github/workflows/ci.yml"
 POLICY = "slime-ci.toml"
 # Job IDs alone cannot bind their implementation to the GROUPS map.
-REVIEWED_WORKFLOW = "1cd039e1914a1fe9eaea4600595a3465e6be3d246aa718f21039de72ad3d0294"
+# Linux also builds and reads back WebGL2 draw stages in the Chrome check.
+REVIEWED_WORKFLOW = "6c721a76dc76dbfab2dd2d43cdb3e9554b120a693fc2f51adbe8f439da67c361"
 SHARED = {POLICY, "Cargo.toml", "slime.toml", "build.rs", "rust-toolchain",
           "rust-toolchain.toml", "package.json", "package-lock.json", "pnpm-lock.yaml", ".gitmodules"}
 
