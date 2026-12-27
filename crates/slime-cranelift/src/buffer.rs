@@ -588,13 +588,16 @@ mod tests {
     fn failed_buffer_table_new_does_not_drift_alloc_count_or_handles() {
         let mut m = Module::new("buf_oom_test");
         let big_tt = ElemTypeId(0);
-        // 2 GiB stride * u32::MAX capacity exceeds isize::MAX so reservation
-        // fails immediately without touching gigabytes of host RAM.
+        // A 2 GiB stride times u32::MAX is still below isize::MAX on 64-bit
+        // hosts. One more u64 forces a layout error before any host allocation.
+        let oversized = Type::Array(Box::new(Type::U64), (1 << 28) + 1);
+        let stride = u64::from(array_elem_stride(&m, &oversized).expect("array stride"));
+        assert!(stride * u64::from(u32::MAX) > isize::MAX as u64);
         m.table_types.push(TableTypeDef {
             buffer: Some(BufferLayout { narrow_bits: None }),
             id: big_tt,
             name: "huge_buf".into(),
-            elem_ty: Type::Array(Box::new(Type::U64), 1 << 28),
+            elem_ty: oversized,
         });
         m.tables.push(TableDef {
             id: TableId(0),
