@@ -226,7 +226,7 @@ def recording_event_limits(folder, binary):
 
 def recording_policy(folder, binary):
     command(sys.executable, "-B", BENCH / "cases/record_windows.py",
-            folder / "windows.slimerun", folder / "fifo.slimerun")
+            folder / "windows.slimerun", folder / "fifo.slimerun", folder / "pool.slimerun")
 
     # Reopen each distinct control. A missing tail or a different incomplete
     # capture must not satisfy a negative expectation by returning non-pass.

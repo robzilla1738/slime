@@ -89,9 +89,25 @@ def verify_pipeline(path):
             "pipeline replies, per-window copies or allocation lifetimes differ")
 
 
+def verify_pool(path):
+    events = list(frames(path.read_bytes()))
+    require([(e["kind_name"], e["request_id"]) for e in events] == [
+        ("HandleOpen", ""), ("RequestStart", "req_1"),
+        ("ResponseSent", "req_1"), ("HandleClose", "req_1"),
+    ], "concurrent heap probe event sequence")
+    require(all(e["handle"] == dict(gen=1, slot=99, packed=1 << 32 | 99) for e in events)
+            and events[1]["payload"]["path"] == "/pool", "concurrent heap probe identity")
+    expected = reply(0, 0, 4096, 131072, 256, 0, 0, 256, 0)
+    require(json.dumps(events[2]["payload"], sort_keys=True) == json.dumps(expected, sort_keys=True),
+            "missing concurrent allocations or incorrect peak")
+
+
 if __name__ == "__main__":
     verify(Path(sys.argv[1]))
     print("Verified all 268 events across 64 overlapping intervals, slot reuse and overflow.")
     if len(sys.argv) > 2:
         verify_pipeline(Path(sys.argv[2]))
         print("Verified four ordered HTTP exchanges across coalesced and fragmented callbacks.")
+    if len(sys.argv) > 3:
+        verify_pool(Path(sys.argv[3]))
+        print("Verified 4,096 allocations from eight concurrent workers.")

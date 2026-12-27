@@ -185,8 +185,29 @@ static void response_parts(uint64_t id) {
     slime_runtime_record_net_write(id, (const uint8_t *)"}", 1);
 }
 
-static void check_heap_windows(void) {
-    char *args[] = {"probe", "--record-out", "windows.slimerun"};
+/* The first rendezvous forces all eight allocations to be live at once,
+ * so a single response has deterministic peak and cumulative evidence. */
+enum { WORKERS = 8, REPEATS = 512 };
+static pthread_mutex_t ready_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ready_cv = PTHREAD_COND_INITIALIZER;
+static size_t ready_count;
+
+static void *reuse_worker(void *arg) {
+    for (size_t i = 0; i < REPEATS; ++i) {
+        slime_runtime_record_alloc(arg, 32);
+        if (!i) {
+            assert(!pthread_mutex_lock(&ready_mu));
+            if (++ready_count == WORKERS) assert(!pthread_cond_broadcast(&ready_cv));
+            while (ready_count < WORKERS) assert(!pthread_cond_wait(&ready_cv, &ready_mu));
+            assert(!pthread_mutex_unlock(&ready_mu));
+        }
+        slime_runtime_record_free(arg);
+    }
+    return NULL;
+}
+
+static void check_reuse(void) {
+    char *args[] = {"probe", "--record-out", "pool.slimerun"};
     slime_runtime_record_init(3, args);
     assert(s_rec_enabled);
     /* Fill past the metadata cap and reuse slots at different sizes.
@@ -200,6 +221,27 @@ static void check_heap_windows(void) {
     assert(s_heap_spares == HEAP_REUSE_LIMIT - 1 && s_heap_live == 19);
     slime_runtime_record_free(items);
     assert(s_heap_spares == HEAP_REUSE_LIMIT && !s_heap_live);
+    const uint64_t h = UINT64_C(1) << 32 | 99u;
+    slime_runtime_record_net_accept(h);
+    request_part(h, "GET /pool HTTP/1.1\r\nHost: local\r\n\r\n");
+    pthread_t threads[WORKERS];
+    uint8_t buffers[WORKERS][32];
+    for (size_t i = 0; i < WORKERS; ++i)
+        assert(!pthread_create(&threads[i], NULL, reuse_worker, buffers[i]));
+    for (size_t i = 0; i < WORKERS; ++i) assert(!pthread_join(threads[i], NULL));
+    assert(!s_heap_invalid && !s_heap_live && s_heap_spares == HEAP_REUSE_LIMIT);
+    response_parts(h);
+    slime_runtime_record_net_close(h);
+    assert(s_rec_complete && !s_active_requests && !s_window_count);
+    on_exit_flush();
+    assert(!s_rec_enabled && !s_heap_spare && !s_heap_spares);
+    for (size_t i = 0; i < HEAP_BUCKETS; ++i) assert(!s_heap[i]);
+}
+
+static void check_heap_windows(void) {
+    char *args[] = {"probe", "--record-out", "windows.slimerun"};
+    slime_runtime_record_init(3, args);
+    assert(s_rec_enabled);
     const char *request = "GET / HTTP/1.1\r\nHost: local\r\n\r\n";
     const uint64_t first = (UINT64_C(1) << 32) | 1;
     const uint64_t last = first + 63;
@@ -440,6 +482,7 @@ int main(int argc, char **argv) {
     if (argc == 2) {
         assert(unsetenv("SLIME_RECORD_POLICY") == 0);
         if (!strcmp(argv[1], "windows.slimerun")) check_heap_windows();
+        else if (!strcmp(argv[1], "pool.slimerun")) check_reuse();
         else if (!strcmp(argv[1], "splits.slimerun")) check_splits(argv[1]);
         else if (!strncmp(argv[1], "fifo", 4)) check_pipeline(argv[1]);
         else check_keepalive(argv[1], !strcmp(argv[1], "pipeline.slimerun"));
