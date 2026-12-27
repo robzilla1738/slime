@@ -114,6 +114,13 @@ def run(slime, report_path=None, case=CASE):
     rows = []
     with tempfile.TemporaryDirectory(prefix="dispatch-proof-") as tmp:
         work = Path(tmp)
+        companion = work / "incident.slime"
+        fixture = companion.with_suffix(".slimecase")
+        fixture.write_bytes(payload)
+        subprocess.run([slime, "keep", fixture, "--out", companion, "--max-opens", str(budget)],
+                       cwd=work, check=True)
+        if case.resolve() == CASE.resolve() and companion.read_bytes() != (HERE / "incident.slime").read_bytes():
+            raise RuntimeError("The installed Slime regression is stale.")
         shutil.copytree(ROOT / "packages/dispatch_score", work / "packages/dispatch_score")
         for kind in ("broken", "snapshot", "fixed"):
             project = work / "apps/dispatch" / kind
@@ -144,6 +151,17 @@ def run(slime, report_path=None, case=CASE):
             within_budget = opened <= budget
             if kind != "broken" and within_budget != (kind == "fixed"):
                 raise RuntimeError(f"Unexpected handle count for {kind}: {opened}")
+            test = subprocess.run([slime, "test", companion, "--offline", "--candidate",
+                                   output / "dispatch", "--json"], cwd=work, timeout=45,
+                                  text=True, stdout=subprocess.PIPE)
+            check = json.loads(test.stdout)
+            if (test.returncode != (0 if kind == "fixed" else 1) or not check["executed"]
+                    or check["verdict"] != ("pass" if kind == "fixed" else "fail")
+                    or check["max_opens"] != budget or check["opened"] != opened
+                    or check["budget_exceeded"] != (not within_budget)
+                    or check["proof"]["verdict"] != report["verdict"]
+                    or check["proof"]["candidate_sha256"] != report["candidate_sha256"]):
+                raise RuntimeError(f"Slime assertion disagreed for {kind}: {check}")
             rows.append(dict(kind=kind, opened=opened, correct=result.returncode == 0,
                              within_budget=within_budget, proof=report))
             if not valid:

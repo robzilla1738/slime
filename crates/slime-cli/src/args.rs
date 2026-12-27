@@ -50,6 +50,7 @@ pub enum Command {
     /// Bundle an explicit contract and a request recording.
     KeepCase { path: String, expect: String, out: String, reduce_with: Option<String> },
     /// Evaluate a retained case with an explicitly chosen candidate.
+    KeepSource { path: String, out: String, limit: Option<u64> },
     TestCase { path: String, candidate: String, json: bool },
     /// Plan required CI checks without executing any job.
     Ci(crate::ci::CiArgs),
@@ -482,6 +483,18 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         return Ok(Command::Help);
     };
     let rest = &args[1..];
+    if sub == "keep" && rest.first().is_some_and(|p| p.ends_with(".slimecase")) {
+        let (opts,limit) = match rest {
+            [args @ .., flag, n] if flag == "--max-opens" =>
+                (args, Some(n.parse::<u64>().map_err(|_| "expected unsigned --max-opens")?)),
+            _ => (rest, None),
+        };
+        return match opts {
+            [path, flag, out] if flag == "--out" && out.ends_with(".slime") =>
+                Ok(Command::KeepSource { path: path.clone(), out: out.clone(), limit }),
+            _ => Err("usage: slime keep TEST.slimecase --out TEST.slime [--max-opens N]".into()),
+        };
+    }
     if sub == "keep" && rest.windows(2).any(|p| p[0] == "--out" && p[1].ends_with(".slimecase")) {
         let (args, reduce_with) = match rest {
             [args @ .., flag, candidate] if flag == "--reduce-with" => (args, Some(candidate.clone())),
@@ -493,7 +506,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
             _ => Err("usage: slime keep RUN.slimerun --expect CONTRACT --out TEST.slimecase [--reduce-with BAD]".into()),
         };
     }
-    if sub == "test" && rest.first().is_some_and(|s| s.ends_with(".slimecase")) {
+    if sub == "test" && rest.first().is_some_and(|s| s.ends_with(".slimecase") || (s.ends_with(".slime") && rest.iter().any(|o| o == "--candidate"))) {
         let (opts, json) = match rest.split_last() {
             Some((last, opts)) if last == "--json" => (opts, true),
             _ => (rest, false),
@@ -1600,6 +1613,8 @@ Commands:
   run <file|pkg> [--record off|failed|all] [--record-policy TOML] [--record-out PATH] [--record-clock] [--fn F] [--arg T:V] [--backend vm|jit|native] [--jit-verify] [--json]
                                                  Compile and execute a Slime function (recording defaults to off)
   test TEST.slimecase --offline --candidate PATH [--json]
+  test TEST.slime --offline --candidate PATH [--json]
+  keep TEST.slimecase --out TEST.slime [--max-opens N]
   test <file|pkg> [--sims N] [--watch] [--plan|--reuse|--all [--fresh]] [--filter PAT] [--backend vm|jit] [--jit-verify] [--gpu-oracle]
                   [--fuzz-cases N] [--seed S] [--locked] [--offline] [--json]
                                                  Run tests in VM/JIT, GPU oracle, and `forall` properties

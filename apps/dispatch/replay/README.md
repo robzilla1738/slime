@@ -35,3 +35,13 @@ bin/slime test share/slime/apps/dispatch/replay/incident.slimecase --offline --c
 ```
 
 The capture has only synthetic IDs and coordinates, local loopback traffic, SQLite rows and runtime metadata. It has no embedded server executable. Its SHA-256 is `8a90b465547c2bc68a04a2672e2f60e2739f34b6ed2cf9e23bcd66a3e90d58ad`. A fresh capture made by `bench/v008/cases/dispatch.py` will have a different port and timestamps.
+
+## Check correctness and cost in one command
+
+The installed CLI runs the companion test without the Python comparison script or a browser. Supply a trusted, recorded build of Dispatch.
+
+```sh
+bin/slime test share/slime/apps/dispatch/replay/incident.slime --offline --candidate /path/to/dispatch --json
+```
+
+The first assertion checks the embedded contract. The second limits the complete replay to 30 recorded handle opens. A correct full-map copy passes the inner proof but fails the outer test at 32. The repaired implementation passes both. Keep `incident.slime` and `incident.slimecase` together when copying this regression. The tool checks the case digest before running the candidate on loopback.

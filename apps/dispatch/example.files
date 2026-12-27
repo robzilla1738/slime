@@ -13,6 +13,7 @@ apps/dispatch/server/build.sh
 apps/dispatch/compute/build.sh
 apps/dispatch/compute/index.mjs
 apps/dispatch/replay/incident.slimecase
+apps/dispatch/replay/incident.slime
 apps/dispatch/replay/dispatch.contract
 apps/dispatch/replay/reproduce.py
 apps/dispatch/replay/README.md

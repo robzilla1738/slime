@@ -103,3 +103,16 @@ The inspector reads ordered event metadata without invoking a candidate or print
 To attempt a smaller regression, add `--reduce-with ./broken` to the keep command and choose a fresh output name. This runs the supplied program more than once. The reducer must reproduce the initial failure with the same request, expected and observed values, first wrong effect and candidate digest. It reports before/after request counts and recording bytes. A contract requiring every request can preclude any reduction. Confirm the result against a known repair too.
 
 The format begins with the eight bytes `SLMCASE1`, a little-endian 32-bit contract length and a 32-byte BLAKE3 checksum over the length, contract and recording. The UTF-8 contract is followed by the recorded `SLMRUN02` bytes. Integrity is independent of trust. Use only trusted candidates. Offline execution can create a disposable local database and start a loopback server. See the [working example](../apps/dispatch/replay/README.md).
+
+### Run the retained test as Slime
+
+Keep the recording and the generated test together. The filenames share a stem. From the directory containing the case, run
+
+```fish
+slime keep regression.slimecase --out regression.slime --max-opens 30
+slime test regression.slime --offline --candidate ./candidate --json
+```
+
+The CLI checks the SHA-256 of the companion and the generated test form before starting the candidate. It binds the contract result and measured handle count as typed values and runs the assertions in the Slime VM. It never copies request data into the program. Only the generated form is supported. Keep both files under review because the digest cannot establish who authorized a change. Export refuses to overwrite an existing file.
+
+Omit `--max-opens` to check the contract alone. A limit requires a contract with handle cleanup enabled. The count covers the whole execution, including startup, probes and shutdown. A higher count fails even if the durable result is correct. Missing measurements leave the test inconclusive unless a violation is already known. The outer verdict includes the budget, while `proof` contains the original contract result. Exit codes are 0 for pass, 1 for failure and 4 for inconclusive.
