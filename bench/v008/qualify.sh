@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# A smoke run must not write a full campaign verdict.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+mode=${1:-smoke}
+case "$mode" in
+  full)  extra=(); comparisons=1000 ;;
+  smoke) extra=(--smoke); comparisons=12 ;;
+  *) echo 'usage: bash bench/v008/qualify.sh [smoke|full]' >&2; exit 2 ;;
+esac
+slime="$PWD/target/release/slime"
+cargo build --release --locked -p slime-cli
+export SLIME_BIN="$slime"
+out="$(mktemp -d "$PWD/target/qualification-$mode.XXXXXX")"
+echo "Evidence directory $out"
+python3 -B tools/dist/check-version.py "$slime"
+python3 -B bench/v008/verify/test_report.py
+node tools/validate_editor.mjs
+node bench/v008/semantics/run.mjs "$slime" "$out/semantics"
+node bench/v008/editor/parity.mjs "$slime" "$comparisons" | tee "$out/editor.log"
+node bench/v008/selection/run.mjs "$slime" "$comparisons" 8401 >"$out/selection.jsonl"
+node bench/v008/conformance/run.mjs "$slime" "$out/conformance" ${extra[@]+"${extra[@]}"}
+python3 -B bench/v008/conformance/audit.py "$out/conformance" ${extra[@]+"${extra[@]}"}
+bash apps/dispatch/server/build.sh
+python3 -B apps/dispatch/server/verify.py
+bash apps/dispatch/compute/build.sh
+node apps/dispatch/bundle.mjs
+node apps/dispatch/compute/verify.mjs
+python3 -B apps/dispatch/replay/reproduce.py --slime "$slime"
+if [[ "$mode" == full ]]; then
+  for service in shop w5 dispatch; do
+    python3 -B "bench/v008/cases/$service.py" --slime "$slime"
+    python3 -B bench/v008/cases/campaign.py "$service" --slime "$slime" --jobs 2 --out "$out/$service.json"
+  done
+  python3 -B bench/v008/cases/audit.py --slime "$slime" "$out"/{shop,w5,dispatch}.json
+fi
+echo "Slime 0.0.8 $mode compiler and service checks passed"

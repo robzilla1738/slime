@@ -2152,6 +2152,126 @@ pub fn minimize_request_archive(
     out
 }
 
+/// Native request bodies are JSON text. Only drop complete, unselected
+/// request/reply pairs with no observed effects or shared identities. An
+/// incomplete trace cannot establish independence.
+fn preserve_typed_requests(archive: &RequestArchive, contract: &ProofContract) -> RequestArchive {
+    if contract.require_all_requests
+        || archive.truncated_tail
+        || !archive.header.complete
+        || archive.header.dropped_events != 0
+        || archive.header.dropped_bytes != 0
+        || archive.header.excluded_requests != 0
+        || !archive.header.redacted_fields.is_empty()
+    {
+        return archive.clone();
+    }
+    let mut kept: BTreeSet<&str> = contract
+        .response_status
+        .keys()
+        .chain(contract.response_body.keys())
+        .chain(contract.after_i64.keys())
+        .chain(contract.retry_of.keys())
+        .chain(contract.retry_of.values())
+        .chain(contract.identity_field.keys())
+        .map(String::as_str)
+        .collect();
+    let mut started = BTreeSet::new();
+    let mut replied = BTreeSet::new();
+    let mut handles = BTreeMap::<LogicalHandle, BTreeSet<&str>>::new();
+    let mut identities = BTreeMap::<(&str, String), BTreeSet<&str>>::new();
+    let fields: BTreeSet<_> = contract
+        .identity_field
+        .values()
+        .map(String::as_str)
+        .collect();
+
+    for event in &archive.events {
+        let id = event.request_id.as_str();
+        if let Some(handle) = event.handle {
+            handles.entry(handle).or_default().insert(id);
+        }
+        match event.kind {
+            RunEventKind::RequestStart => {
+                if id.is_empty() || !started.insert(id) {
+                    return archive.clone();
+                }
+                let parsed;
+                let body = match event.payload.get("body") {
+                    Some(Json::Str(text)) if text.is_empty() => continue,
+                    Some(Json::Str(text)) => {
+                        let Ok(value) = crate::mini_json::parse(text) else {
+                            kept.insert(id);
+                            continue;
+                        };
+                        parsed = value;
+                        &parsed
+                    }
+                    Some(value) => value,
+                    None => return archive.clone(),
+                };
+                for &field in &fields {
+                    if let Some(value) = body.get(field) {
+                        identities
+                            .entry((field, value.to_compact()))
+                            .or_default()
+                            .insert(id);
+                    }
+                }
+            }
+            RunEventKind::ResponseSent => {
+                if !started.contains(id) || !replied.insert(id) {
+                    return archive.clone();
+                }
+                let Some(body) = event.payload.get("body").and_then(Json::as_str) else {
+                    return archive.clone();
+                };
+                if contract
+                    .expected_response_contains
+                    .iter()
+                    .any(|needle| body.contains(needle))
+                {
+                    kept.insert(id);
+                }
+            }
+            RunEventKind::RecordGap => return archive.clone(),
+            // Include the whole request when any observation may contribute
+            // prestate, writes, nondeterminism, scheduling or handle evidence.
+            _ => {
+                kept.insert(id);
+            }
+        }
+    }
+    if started != replied {
+        return archive.clone();
+    }
+
+    // Connect each group as a star. A traversal now follows transitive
+    // siblings even when handles and identity fields alternate along a chain.
+    let mut edges = BTreeMap::<&str, Vec<&str>>::new();
+    for group in handles.values().chain(identities.values()) {
+        let mut ids = group.iter().copied();
+        if let Some(first) = ids.next() {
+            for other in ids {
+                edges.entry(first).or_default().push(other);
+                edges.entry(other).or_default().push(first);
+            }
+        }
+    }
+    let mut pending = kept.iter().copied().collect::<Vec<_>>();
+    while let Some(id) = pending.pop() {
+        for &sibling in edges.get(id).into_iter().flatten() {
+            if kept.insert(sibling) {
+                pending.push(sibling);
+            }
+        }
+    }
+    let mut out = archive.clone();
+    out.events
+        .retain(|event| kept.contains(event.request_id.as_str()));
+    out
+}
+
 /// Retain every causally required request for `contract` (all requests writing to
 /// contracted tables, all retry requests, and every sibling sharing an `order_key` with a
 /// kept request) while pruning unrelated read-only noise requests.
@@ -2159,6 +2279,10 @@ pub fn preserve_contract_causal_requests(
     archive: &RequestArchive,
     contract: &ProofContract,
 ) -> RequestArchive {
+    if contract.contract_version == 2 {
+        return preserve_typed_requests(archive, contract);
+    }
+
     let mut contracted_tables: BTreeSet<&str> = BTreeSet::new();
     for path in contract.expected_i64.keys() {
         if let Some((t, _, _)) = split3(path) {

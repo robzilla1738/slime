@@ -32,3 +32,9 @@ python3 -B apps/dispatch/server/verify.py
 ```
 
 Set `SLIME_BIN` during both build and verification to select another compiler. The verifier starts isolated servers, races two processes, retries and cancels the winner, and inspects the reopened database with Python SQLite. It builds an instrumented copy in a private directory to stop at five transaction boundaries. Every restart uses the original binary. It also compares the large dataset with an independent integer ranking implementation. No application host or test barrier runs in the shipped service.
+
+## Streaming and memory
+
+`GET /points` sends the ordered JSON object as HTTP/1.1 chunks. A deferred SQLite read transaction keeps one snapshot while other WAL writers commit. Each page advances by point ID and has at most 512 rows. The server releases the row handle and writes that page before fetching another. The response inherits the request deadline. A failure before headers yields 503. After headers, a failure closes the stream without a final chunk. Discard that partial response and retry the GET.
+
+Reservation searches use the same bounded page size inside the existing write transaction. The best rank carries across page boundaries, including ties. The full snapshot implementation in `full_snapshot.slime` is injected only into the deliberately expensive replay candidate. The [resource ledger](../../../bench/v008/resources/README.md) measures the stripped release server with 100,003 points.

@@ -48,7 +48,7 @@ pub enum BuildTarget {
 #[derive(Clone, Debug)]
 pub enum Command {
     /// Bundle an explicit contract and a request recording.
-    KeepCase { path: String, expect: String, out: String },
+    KeepCase { path: String, expect: String, out: String, reduce_with: Option<String> },
     /// Evaluate a retained case with an explicitly chosen candidate.
     TestCase { path: String, candidate: String, json: bool },
     /// Plan required CI checks without executing any job.
@@ -479,10 +479,14 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
     };
     let rest = &args[1..];
     if sub == "keep" && rest.windows(2).any(|p| p[0] == "--out" && p[1].ends_with(".slimecase")) {
-        return match rest {
+        let (args, reduce_with) = match rest {
+            [args @ .., flag, candidate] if flag == "--reduce-with" => (args, Some(candidate.clone())),
+            _ => (rest, None),
+        };
+        return match args {
             [path, exp, expect, flag, out] if exp == "--expect" && flag == "--out" && path.ends_with(".slimerun") =>
-                Ok(Command::KeepCase { path: path.clone(), expect: expect.clone(), out: out.clone() }),
-            _ => Err("usage: slime keep RUN.slimerun --expect CONTRACT --out TEST.slimecase".into()),
+                Ok(Command::KeepCase { path: path.clone(), expect: expect.clone(), out: out.clone(), reduce_with }),
+            _ => Err("usage: slime keep RUN.slimerun --expect CONTRACT --out TEST.slimecase [--reduce-with BAD]".into()),
         };
     }
     if sub == "test" && rest.first().is_some_and(|s| s.ends_with(".slimecase")) {
@@ -1609,7 +1613,8 @@ Commands:
                                                  Branch from tick N onto edited code & trace diff
   compare <orig> <edited> --tape T [--after N] [--observe F] [--json]
                                                  Diff baseline vs edited outcome over a `.tape`
-  keep RUN.slimerun --expect CONTRACT --out TEST.slimecase
+  keep RUN.slimerun --expect CONTRACT --out TEST.slimecase [--reduce-with BAD]
+  open TEST.slimecase [--json]   Inspect recorded order without running code
   keep <orig> --tape T --candidate C --after N --out OUT.slime [--observe F]
                                                  Emit a runnable `.slime` regression test
   keep --replay <token> [--file PATH] [--name NAME] [--out OUT.slime | --stdout]

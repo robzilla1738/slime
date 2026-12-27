@@ -6,9 +6,21 @@ From the installation directory, run the following command. It needs Python 3, t
 python3 share/slime/apps/dispatch/replay/reproduce.py
 ```
 
-In a source checkout, run `python3 apps/dispatch/replay/reproduce.py --slime target/release/slime`. Both builds run from temporary copies. The test starts each server on loopback with a fresh SQLite file. No production database, cloud service or package download is involved.
+In a source checkout, run `python3 apps/dispatch/replay/reproduce.py --slime target/release/slime`. All three builds run from temporary copies. The test starts each server on loopback with a fresh SQLite file. No production database, cloud service or package download is involved.
 
-The first build increments point 7's version twice on reservation. The client gets a correct 201 receipt. Cancellation restores capacity without incrementing the version, hiding the first mistake from a final-state check. Expect a failure on `reserve` at `points.7.version` with 2 instead of 1, followed by a pass for the unmodified server. The script succeeds only if it observes both outcomes and the repaired candidate records balanced handles.
+The first build increments point 7's version twice on reservation. The client gets a correct 201 receipt. Cancellation restores capacity without incrementing the version, hiding the first mistake from a final-state check. Expect a failure on `reserve` at `points.7.version` with 2 instead of 1, followed by a correct but expensive build, then the unmodified server. The expensive build materializes a full map before choosing a winner. It opens 32 handles against a limit of 30 across the complete fixture. This measures recorded handle opens, not allocated bytes. The final build must pass the assertions with balanced handles and stay within that limit.
+
+## Open the comparison offline
+
+Run from a checkout or generated example. Choose a new report filename each time. Reports include local paths. The HTML includes the synthetic incident, selected evidence and a link to save the case. It shows previously measured results and never executes a candidate in the browser.
+
+```fish
+python3 -B apps/dispatch/replay/reproduce.py --slime (command -v slime) --report target/dispatch/proof.json
+env SLIME_BIN=(command -v slime) bash apps/dispatch/compute/build.sh
+node apps/dispatch/bundle.mjs target/dispatch/proof.json
+```
+
+Open `target/dispatch/index.html` and select **Copy map**, then **Fix write**. To reproduce the verdicts independently, rerun the script with a trusted compiler.
 
 ## Inspect or rerun
 

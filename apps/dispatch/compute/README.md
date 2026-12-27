@@ -18,7 +18,26 @@ Use Node 22+, Python 3.11+ and a built Slime compiler. Set `SLIME_BIN` for a pat
 
 `createDispatch()` returns a private scheduler. Call `prepare(points)` to pack a validated snapshot, then `await search(snapshot, {x,y,radius}, mode)` on that instance. Replace the snapshot after any point change. Passing a raw array validates and packs on every call. Points have unique unsigned integer IDs, coordinates from 0 to 32767, unsigned capacity and an optional boolean closed flag. Version belongs to the durable reservation protocol. Radius is an integer from 0 to 65535.
 
-The forced modes `cpu` and `gpu` propagate failures. Automatic mode measures each eligible path on real queries, distinguishes uploaded from resident work, and retains an in-memory history per batch size. It uses the CPU for small batches. The reported elapsed time includes waiting, initialization and any fallback. The separate compute time excludes queue delay and setup. Test `loseDevice()` with a real active GPU. A failed forced search rejects. An automatic search can recover on the CPU with its original snapshot. Always call `await destroy()` on completion.
+The forced modes `cpu`, `workers` and `gpu` propagate failures. Automatic mode measures each eligible path on real queries, distinguishes uploaded from resident work, and retains an in-memory history per batch size. It uses the CPU for small batches. The reported elapsed time includes waiting, initialization and any fallback. The separate compute time excludes queue delay and setup. Test `loseDevice()` with a real active GPU. A failed forced search rejects. An automatic search can recover on the CPU with its original snapshot. Always call `await destroy()` on completion.
+
+## Parallel CPU execution
+
+```js
+const d = await createDispatch({ workers: 3 });
+try {
+  const snapshot = d.prepare(points);
+  const result = await d.search(snapshot, {x: 10, y: 10, radius: 1}, "workers");
+  console.log(result.id, result.workerCount, result.workerInputBytes, result.workerOutputBytes);
+} finally {
+  await d.destroy();
+}
+```
+
+The pool starts on the first forced worker query. The limit defaults to four, accepts integers from 1 to 32 and is capped at the number of points for each query. Node uses worker threads. Browsers use module workers. Served applications need permission to load blob workers and the app module. The standalone page uses data URLs throughout the worker module graph so it also works directly from disk. Each worker calls the same generated Slime Wasm kernels as scalar CPU. Contiguous shards reduce to one rank each. The coordinator applies the Slime minimum reduction to these ranks in shard order.
+
+The last prepared snapshot stays resident. A changed snapshot transfers 20 bytes per point plus a 16-byte query per worker. Repeated queries transfer only that query per worker. Each returns an 8-byte result. These payload counts exclude worker startup, code loading and protocol framing. GPU transfer counters remain zero. Worker compute time includes startup on a cold pool. The selector does not choose or train on workers. The two-backend benchmark is not a claim about the fastest available parallel implementation.
+
+Use `node apps/dispatch/compute/verify.mjs --web-workers` to check Node and Chrome, including the embedded data-URL module used by the offline bundle. The GPU command also runs these checks.
 
 ## What the reports cover
 

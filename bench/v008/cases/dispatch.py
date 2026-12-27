@@ -35,7 +35,7 @@ def faulty_build(slime, work):
     project = work / "mutant"
     project.mkdir()
     src = (APP / "dispatch.slime").read_text()
-    src = candidate_source(src, broken=True)
+    src = candidate_source(src, "broken")
     (project / "dispatch.slime").write_text(src)
     manifest = (APP / "slime.toml").read_text().replace("../../../packages", str(ROOT / "packages"))
     (project / "slime.toml").write_text(manifest)
@@ -81,5 +81,14 @@ def run(slime, work):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--slime", type=Path, default=ROOT / "target/release/slime")
+    parser.add_argument("--export", type=Path, help="Retain a fresh faulty capture for cross-host replay")
+    args = parser.parse_args()
+    slime = args.slime.resolve()
     with tempfile.TemporaryDirectory(prefix="dispatch-case-") as tmp:
-        run(parser.parse_args().slime.resolve(), Path(tmp))
+        work = Path(tmp)
+        if args.export:
+            archive = capture(faulty_build(slime, work), work)
+            subprocess.run([slime, "keep", archive, "--expect", HERE / "dispatch.contract",
+                            "--out", args.export], check=True)
+        else:
+            run(slime, work)

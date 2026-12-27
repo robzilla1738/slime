@@ -53,7 +53,8 @@ fn main() {
         0
     };
     let res = match cmd {
-        Command::KeepCase { path, expect, out } => portable_case::keep(&path, &expect, &out),
+        Command::KeepCase { path, expect, out, reduce_with } =>
+            portable_case::keep(&path, &expect, &out, reduce_with.as_deref()),
         Command::TestCase { path, candidate, json } => {
             v05_cli::request::prove_v007_render(&path, &candidate, None, None, json)
                 .map(|(code, text)| { println!("{text}"); code })
@@ -406,6 +407,7 @@ fn main() {
             baseline,
             json,
         } => v05_cli::cmd_publish(&pkg_path, dry_run, baseline.as_deref(), json),
+        Command::Open { path, json } if path.ends_with(".slimecase") => portable_case::inspect(&path, json),
         Command::Open { path, json } => v05_cli::cmd_open(&path, json),
         Command::QuerySlimerun {
             path,

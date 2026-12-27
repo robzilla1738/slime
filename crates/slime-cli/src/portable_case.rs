@@ -19,10 +19,20 @@ fn validate(run: &[u8], contract: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn keep(input: &str, expect: &str, output: &str) -> Result<i32, String> {
+pub fn keep(
+    input: &str,
+    expect: &str,
+    output: &str,
+    reduce_with: Option<&str>,
+) -> Result<i32, String> {
     let run = fs::read(input).map_err(|e| e.to_string())?;
     let contract = fs::read_to_string(expect).map_err(|e| e.to_string())?;
     validate(&run, &contract)?;
+    let run = if let Some(bad) = reduce_with {
+        reduce(run, input, &contract, bad)?
+    } else {
+        run
+    };
     let length = u32::try_from(contract.len())
         .map_err(|_| "contract too large")?
         .to_le_bytes();
@@ -61,4 +71,142 @@ pub fn decode(input: &[u8]) -> Result<(&[u8], &str), String> {
     let contract = std::str::from_utf8(text).map_err(|e| e.to_string())?;
     validate(run, contract)?;
     Ok((run, contract))
+}
+
+/// Inspect the event order without executing a candidate or printing bodies.
+pub fn inspect(path: &str, json: bool) -> Result<i32, String> {
+    let input = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let (run, policy) = decode(&input)?;
+    let archive = RequestArchive::decode(run)?;
+    let digest = |bytes: &[u8]| slime_pkg::encode_hex(&slime_pkg::sha256(bytes));
+    if json {
+        println!("{}", inspection(&input, run, policy, &archive));
+    } else {
+        println!(
+            "SLMCASE1  {} events  SHA-256 {}",
+            archive.events.len(),
+            digest(&input)
+        );
+        if archive.truncated_tail {
+            println!("Recording ends with an incomplete event");
+        }
+        for event in archive.events {
+            println!(
+                "{:>6}  {:<22}  {:?}",
+                event.seq,
+                event.kind.as_str(),
+                event.request_id
+            );
+        }
+    }
+    Ok(0)
+}
+
+// Reduction is opt-in because this runs a caller-provided program. Never
+// infer safety from the final state or from matching exit codes alone.
+fn reduce(original: Vec<u8>, input: &str, text: &str, candidate: &str) -> Result<Vec<u8>, String> {
+    use slime_replay::{
+        mini_json, request_proof::preserve_contract_causal_requests, slimerun::RunEventKind,
+    };
+    let archive = RequestArchive::decode(&original)?;
+    if archive.truncated_tail || !archive.header.complete || archive.header.dropped_events != 0 {
+        return Err("cannot reduce an incomplete recording".into());
+    }
+    let contract = ProofContract::parse_toml(text)?;
+    let signature = |run: &[u8]| -> Result<_, String> {
+        let (code, raw) = crate::v05_cli::request::prove_recording_render(
+            input,
+            candidate,
+            run,
+            Some(text),
+            None,
+            None,
+            true,
+        )?;
+        let report = mini_json::parse(&raw)?;
+        if code != 1 || report.get("verdict").and_then(mini_json::Json::as_str) != Some("fail") {
+            return Err("reduction requires a reproducibly failing candidate".into());
+        }
+        Ok([
+            "error_code",
+            "request_id",
+            "expected",
+            "actual",
+            "first_wrong_effect",
+            "candidate_sha256",
+        ]
+        .map(|key| report.get(key).cloned()))
+    };
+    let expected = signature(&original)?;
+    let reduced = preserve_contract_causal_requests(&archive, &contract);
+    let count = |a: &RequestArchive| {
+        a.events
+            .iter()
+            .filter(|ev| ev.kind == RunEventKind::RequestStart)
+            .count()
+    };
+    let before = count(&archive);
+    let encoded = reduced.encode()?;
+    let (result, after) = if count(&reduced) < before
+        && encoded.len() < original.len()
+        && signature(&encoded).is_ok_and(|got| got == expected)
+    {
+        (encoded, count(&reduced))
+    } else {
+        (original.clone(), before)
+    };
+    if signature(&result)? != expected {
+        return Err("the first failure changed during reduction".into());
+    }
+    println!(
+        "Recording {before} -> {after} requests, {} -> {} bytes",
+        original.len(),
+        result.len()
+    );
+    Ok(result)
+}
+
+pub fn inspect_json(path: &str) -> Result<String, String> {
+    let input = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let (run, policy) = decode(&input)?;
+    let archive = RequestArchive::decode(run)?;
+    Ok(inspection(&input, run, policy, &archive))
+}
+fn inspection(input: &[u8], run: &[u8], policy: &str, archive: &RequestArchive) -> String {
+    use slime_replay::mini_json::Json;
+    let digest = |bytes: &[u8]| slime_pkg::encode_hex(&slime_pkg::sha256(bytes));
+    let timeline = archive
+        .events
+        .iter()
+        .map(|event| {
+            Json::obj([
+                ("sequence", Json::Uint(event.seq)),
+                ("request_id", Json::s(&event.request_id)),
+                ("kind", Json::s(event.kind.as_str())),
+            ])
+        })
+        .collect();
+    Json::obj([
+        ("format", Json::s("SLMCASE1")),
+        ("case_sha256", Json::s(digest(input))),
+        ("recording_sha256", Json::s(digest(run))),
+        ("contract_sha256", Json::s(digest(policy.as_bytes()))),
+        ("compiler", Json::s(&archive.header.compiler_version)),
+        ("recorded_abi", Json::s(&archive.header.abi_version)),
+        ("source_sha256", Json::s(&archive.header.source_sha256)),
+        ("provider", Json::s(&archive.header.provider_id)),
+        ("dropped_events", Json::Uint(archive.header.dropped_events)),
+        (
+            "complete",
+            Json::Bool(
+                archive.header.complete
+                    && !archive.truncated_tail
+                    && archive.header.dropped_events == 0,
+            ),
+        ),
+        ("schema", Json::s(&archive.header.schema_id)),
+        ("truncated", Json::Bool(archive.truncated_tail)),
+        ("timeline", Json::Arr(timeline)),
+    ])
+    .to_compact()
 }

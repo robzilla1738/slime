@@ -27,10 +27,15 @@ function pack(points) {
 }
 
 async function reduceCPU(score, best, points, uniform) {
-  let n = points.length / 5;
-  let input = new Uint32Array(n * 2);
-  let output = new Uint32Array(Math.ceil(n / 2) * 2);
+  const n = points.length / 5;
+  const input = new Uint32Array(n * 2);
   await score.runInto(input, n, points, uniform);
+  return reduceRanks(best, input);
+}
+
+async function reduceRanks(best, input) {
+  let n = input.length / 2;
+  let output = new Uint32Array(Math.ceil(n / 2) * 2);
   while (n > 1) {
     const pairs = Math.floor(n / 2);
     await best.runInto(output, pairs, input, input.subarray(2 * pairs));
@@ -39,6 +44,141 @@ async function reduceCPU(score, best, points, uniform) {
     n = Math.ceil(n / 2);
   }
   return input.subarray(0, 2);
+}
+
+// Each worker imports this same module, including the bundled Slime kernels.
+// No copy of the scoring or tie-breaking rules lives in the coordinator.
+export async function createScoreShard() {
+  const score = await loadCompute("score", { backend: "cpu", wasm });
+  const best = await loadCompute("best", { backend: "cpu", wasm });
+  let points;
+  return async ({ chunk, uniform }) => {
+    if (chunk) points = chunk;
+    const rank = await reduceCPU(score, best, points, uniform);
+    return rank.slice();
+  };
+}
+
+async function createLane() {
+  const web = typeof globalThis.Worker === "function";
+  const script = `
+    import { createScoreShard } from ${JSON.stringify(import.meta.url)};
+    ${web ? "" : 'import { parentPort } from "node:worker_threads";'}
+    let run;
+    async function receive(data) {
+      run ??= await createScoreShard();
+      const rank=await run(data);
+      ${web ? "self" : "parentPort"}.postMessage(rank,[rank.buffer]);
+    }
+    ${web ? "self.onmessage=e=>receive(e.data).catch(e=>setTimeout(()=>{throw e}));" : 'parentPort.on("message",receive);'}
+  `;
+  let worker, url;
+  if (web && import.meta.url.startsWith("data:")) {
+    // Chrome file pages give blob module workers an opaque origin that
+    // cannot import a nested module. Keep the entire offline graph inline.
+    worker = new globalThis.Worker(
+      "data:text/javascript," + encodeURIComponent(script),
+      { type: "module" },
+    );
+  } else if (web) {
+    url = URL.createObjectURL(new Blob([script], { type: "text/javascript" }));
+    try {
+      worker = new globalThis.Worker(url, { type: "module" });
+    } catch (error) {
+      URL.revokeObjectURL(url);
+      throw error;
+    }
+  } else {
+    const { Worker } = await import("node:worker_threads");
+    worker = new Worker(
+      new URL("data:text/javascript," + encodeURIComponent(script)),
+      { execArgv: [] },
+    );
+  }
+  let pending, error;
+  const fail = (reason) => {
+    error =
+      reason instanceof Error
+        ? reason
+        : Error(reason.message || "Worker failed");
+    pending?.reject(error);
+  };
+  const finish = (rank) => {
+    if (!(rank instanceof Uint32Array) || rank.length !== 2)
+      return fail(Error("Invalid worker rank"));
+    pending?.resolve(rank);
+  };
+  if (web) {
+    worker.onmessage = (event) => finish(event.data);
+    worker.onerror = fail;
+    worker.onmessageerror = fail;
+  } else {
+    worker
+      .on("message", finish)
+      .on("error", fail)
+      .on("messageerror", fail)
+      .on("exit", (code) => fail(Error("Worker exited " + code)));
+  }
+  return {
+    async run(chunk, uniform) {
+      if (error) throw error;
+      if (pending) throw Error("Worker busy");
+      let timer;
+      try {
+        return await new Promise((resolve, reject) => {
+          pending = { resolve, reject };
+          timer = setTimeout(() => fail(Error("Worker timed out")), 30000);
+          worker.postMessage({ chunk, uniform }, chunk ? [chunk.buffer] : []);
+        });
+      } finally {
+        clearTimeout(timer);
+        pending = null;
+      }
+    },
+    destroy() {
+      fail(Error("Worker destroyed"));
+      if (url) URL.revokeObjectURL(url);
+      return worker.terminate();
+    },
+  };
+}
+
+function workerPool(limit, best) {
+  const lanes = [];
+  let resident;
+  async function clear() {
+    resident = null;
+    await Promise.all(lanes.splice(0).map((lane) => lane.destroy()));
+  }
+  return {
+    destroy: clear,
+    async run(data, uniform, stats) {
+      const n = data.length / 5;
+      const count = Math.min(n, limit);
+      try {
+        while (lanes.length < count) lanes.push(await createLane());
+        const upload = data !== resident;
+        stats.workerCount = count;
+        stats.workerInputBytes =
+          (upload ? data.byteLength : 0) + count * uniform.byteLength;
+        stats.workerOutputBytes = count * 8;
+        const ranks = await Promise.all(
+          lanes.slice(0, count).map((lane, i) => {
+            const start = 5 * Math.floor((n * i) / count);
+            const end = 5 * Math.floor((n * (i + 1)) / count);
+            return lane.run(upload ? data.slice(start, end) : null, uniform);
+          }),
+        );
+        resident = data;
+        const winners = new Uint32Array(count * 2);
+        ranks.forEach((rank, i) => winners.set(rank, i * 2));
+        return await reduceRanks(best, winners);
+      } catch (error) {
+        await clear();
+        throw error;
+      }
+    },
+  };
 }
 
 // The generated Slime function owns the ordering. The workgroup only
@@ -188,9 +328,12 @@ async function createGPU() {
   };
 }
 
-export async function createDispatch() {
+export async function createDispatch({ workers = 4 } = {}) {
+  if (!Number.isInteger(workers) || workers < 1 || workers > 32)
+    throw new RangeError("workers must be between 1 and 32");
   const score = await loadCompute("score", { backend: "cpu", wasm });
   const best = await loadCompute("best", { backend: "cpu", wasm });
+  let pool;
   let gpu,
     destroyed = false,
     queue = Promise.resolve();
@@ -252,15 +395,21 @@ export async function createDispatch() {
         reason = "GPU fallback: " + error.message;
       }
     }
+    if (backend === "workers") {
+      pool ??= workerPool(workers, best);
+      rank = await pool.run(data, uniform, transfers);
+    }
     if (backend === "cpu") rank = await reduceCPU(score, best, data, uniform);
     if (destroyed) throw Error("Dispatch destroyed");
     const elapsedMs = performance.now() - start;
     const computeMs = performance.now() - started;
-    samples[backend] =
-      samples[backend] === undefined
-        ? computeMs
-        : samples[backend] * 0.75 + computeMs * 0.25;
-    samples.last = backend;
+    if (backend !== "workers") {
+      samples[backend] =
+        samples[backend] === undefined
+          ? computeMs
+          : samples[backend] * 0.75 + computeMs * 0.25;
+      samples.last = backend;
+    }
     const [distance, id] = rank;
     return {
       id: distance === INVALID ? null : id,
@@ -288,7 +437,7 @@ export async function createDispatch() {
       return true;
     },
     async search(points, query, mode = "auto") {
-      if (!["auto", "cpu", "gpu"].includes(mode))
+      if (!["auto", "cpu", "gpu", "workers"].includes(mode))
         throw Error("Unsupported mode");
       const start = performance.now();
       const uniform = new Uint32Array([
@@ -316,7 +465,8 @@ export async function createDispatch() {
     },
     destroy() {
       destroyed = true;
-      return queue.then(() => {
+      return queue.then(async () => {
+        await pool?.destroy();
         gpu?.destroy();
         score.destroy();
         best.destroy();

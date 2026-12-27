@@ -128,7 +128,7 @@ impl Compute {
         let declarations = format!("export type KernelName = {names};\n{types}");
         // A separate import keeps existing fixed-backend bundles byte-identical.
         let adaptive = format!(
-            "import {{ loadCompute }} from \"./{js_stem}.compute.mjs\";\n{}",
+            "import {{ loadCompute }} from \"./{js_stem}.compute.mjs\";\nconst plans = new Map([{entries}]);\n{}",
             include_str!("../../../runtime/slime-rt-web/slime_adaptive.mjs")
         );
         let adaptive_types = format!(

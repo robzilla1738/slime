@@ -9,7 +9,17 @@ Slime is a systems programming language for small native and WebAssembly program
 
 **[Open the playground](https://robzilla1738.github.io/slime/playground.html)** · **[Download five offline demos](https://github.com/robzilla1738/slime/releases/download/v0.0.6/Slime-offline-demos.zip)** · [Install the preview](docs/v0.0.6-release.md) · [Language reference](docs/spec/00-overview.md)
 
-On this development branch, [try Dispatch](apps/dispatch/) to search 100,003 pickup points on CPU or GPU, reserve a slot and reproduce a lost reply. [Read the 0.0.8 plan](docs/v0.0.8-roadmap.md) and [check qualification status](docs/v0.0.8-report.md). The public preview links above refer to 0.0.6.
+**In 0.0.8 development** · [Run Dispatch](apps/dispatch/) to search 100,003 pickup points, race for the last slot and retry a lost reply. [Replay a real reservation error](apps/dispatch/replay/) that returned the right receipt and wrote the wrong value. Compare the [current evidence](docs/v0.0.8-report.md) with the [release criteria](docs/v0.0.8-roadmap.md). The public links above refer to 0.0.6.
+
+With a locally built or extracted 0.0.8 CLI on your path, create a writable example. The [prerequisites](apps/dispatch/README.md) include Node, SQLite and the native build toolchain. GPU support is optional.
+
+```sh
+slime new routing --template dispatch
+cd routing
+bash apps/dispatch/start.sh
+```
+
+Open [the local map](http://127.0.0.1:8790) and reserve point 7. The next search selects point 11. Cancel to restore the original result.
 
 | [Apex Vela](apps/apex_vela/) | [Studio](apps/slime_studio/) | [Undertow](apps/fluid/) |
 |:---:|:---:|:---:|

@@ -14,8 +14,8 @@ chmod +x guard/cargo
 export PATH="$work/guard:$PATH"
 "$bin" new routing --template dispatch
 cd routing
-bash apps/dispatch/compute/build.sh
-node apps/dispatch/bundle.mjs
+bash apps/dispatch/compute/build.sh | sed 's/^/dispatch compute | /'
+python3 -B apps/dispatch/replay/reproduce.py --slime "$bin" --report target/dispatch/proof.json
+node apps/dispatch/bundle.mjs target/dispatch/proof.json | sed 's/^/dispatch bundle | /'
 test -s target/dispatch/index.html
-python3 -B apps/dispatch/replay/reproduce.py --slime "$bin"
 echo "ISOLATED_DISPATCH: PASS"

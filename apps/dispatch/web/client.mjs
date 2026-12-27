@@ -1,7 +1,8 @@
 import { createDispatch } from "../compute/index.mjs";
 
 const $ = (id) => document.getElementById(id);
-const standalone = location.protocol === "file:";
+const standalone =
+  location.protocol === "file:" || document.documentElement.hasAttribute("data-standalone");
 const service = "http://127.0.0.1:8791";
 const compute = await createDispatch();
 const canvas = document.querySelector("canvas");
@@ -15,7 +16,7 @@ let points = [],
   busy = false,
   connected = false;
 let visible = 8;
-const synthetic = () => $("dataset").value === "large";
+const synthetic = () => standalone || $("dataset").value === "large";
 const query = () =>
   Object.fromEntries(
     ["x", "y", "radius"].map((id) => [id, $(id).valueAsNumber]),
@@ -136,6 +137,10 @@ async function search() {
       " B uploaded · " +
       r.readbackBytes.toLocaleString() +
       " B read back";
+    if (r.backend === "workers") {
+      $("bytes").textContent = r.workerCount + " workers · " +
+        r.workerInputBytes.toLocaleString() + " B sent · " + r.workerOutputBytes + " B returned";
+    }
     $("reason").textContent = r.reason;
   } catch (e) {
     if (token !== generation) return;
@@ -292,3 +297,50 @@ if (active)
     " at point #" +
     active.body.point;
 await refresh();
+
+if ($("evidence")) {
+  const comparison = JSON.parse($("evidence").textContent);
+  $("incident").hidden = false;
+  $("download").href =
+    "data:application/octet-stream;base64," + comparison.archive;
+  const titles = {
+    broken: "Receipt only",
+    snapshot: "Copy map",
+    fixed: "Fix write",
+  };
+  const notes = {
+    broken:
+      "The first reserve wrote version 2 instead of 1. The HTTP receipt and final state both look correct.",
+    snapshot:
+      "Correct result, but rebuilding the entire map opened extra database statements.",
+    fixed:
+      "The write matches the receipt. Retrying, cancelling and reopening the database preserved the expected state.",
+  };
+  for (const row of comparison.rows) {
+    const tab = document.createElement("button");
+    tab.textContent = titles[row.kind];
+    $("variants").append(tab);
+    tab.onclick = () => {
+      for (const item of $("variants").children)
+        item.setAttribute("aria-pressed", String(item === tab));
+      $("outcome").textContent =
+        row.verdict !== "pass"
+          ? "Incorrect write"
+          : row.opened > comparison.budget
+            ? "Over budget"
+            : "Checks passed";
+      $("explanation").textContent = notes[row.kind];
+      $("cost").textContent =
+        row.opened +
+        " handle opens · limit " +
+        comparison.budget +
+        " for this replay";
+      $("hashes").textContent =
+        "Recorded locally. SHA-256 of case " +
+        comparison.digest +
+        " • Candidate " +
+        row.sha;
+    };
+  }
+  $("variants").firstElementChild.click();
+}

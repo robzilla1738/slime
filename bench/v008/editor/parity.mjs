@@ -6,7 +6,7 @@ import { createInterface } from "node:readline";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { compare } from "../../../editors/vscode-slime/src/compare.js";
+import { compare, inspect } from "../../../editors/vscode-slime/src/compare.js";
 
 const slime = resolve(process.argv[2] ?? "target/release/slime");
 const count = Number(process.argv[3] ?? 1000);
@@ -18,6 +18,16 @@ const mcp = spawn(slime, ["mcp"], { stdio: ["pipe", "pipe", "inherit"] });
 const lines = createInterface({ input: mcp.stdout })[Symbol.asyncIterator]();
 let failures = 0;
 try {
+  const path = resolve("apps/dispatch/replay/incident.slimecase");
+  const params = { name:"slime_inspect_case", arguments:{path} };
+  mcp.stdin.write(JSON.stringify({jsonrpc:"2.0",id:0,method:"tools/call",params})+"\n");
+  const rpc = JSON.parse((await lines.next()).value);
+  const inspected = await inspect(slime,path);
+  assert.equal(inspected.trim(),rpc.result.content[0].text);
+  const metadata = JSON.parse(inspected);
+  assert(metadata.timeline.some(event => event.request_id === "reserve"));
+  assert(metadata.timeline.every(event => !("payload" in event)));
+  assert(metadata.complete);
   for (let id = 1; id <= count; id++) {
     const base = join(root, "base.slime");
     const candidate = join(root, "candidate " + (id % 7) + ".slime");

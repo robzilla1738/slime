@@ -177,3 +177,99 @@ fn one_commit_per_change_requires_intent_and_outcome() -> Result<(), String> {
     assert!(check_atomicity(&archive, &changed).is_err());
     Ok(())
 }
+
+#[test]
+fn typed_reduction_keeps_read_only_selectors_and_transitive_evidence() -> Result<(), String> {
+    use slime_replay::{
+        mini_json::Json, preserve_contract_causal_requests, LogicalHandle, RequestArchive,
+        RequestEvent, RequestHeader, RunEventKind,
+    };
+    use RunEventKind::{HandleOpen, RecordGap, RequestStart, ResponseSent, TxCommitIntent};
+    let mut contract = ProofContract::parse_toml(
+        r#"
+[contract]
+contract_version = 2
+schema_id = "native_http_sql_v1"
+require_all_requests = false
+[response_status]
+status = 409
+[response_body]
+body = "ok"
+[after_i64]
+"state.entries.1.count" = 3
+[retry_of]
+retry = "prior"
+[identity_field]
+retry = "key"
+"#,
+    )?;
+    let mut archive = RequestArchive::new(RequestHeader::default());
+    let mut add = |id: &str, kind, slot, body: &str| {
+        archive.events.push(RequestEvent {
+            seq: archive.events.len() as u64 + 1,
+            request_id: id.into(),
+            kind,
+            task_id: 0,
+            handle: LogicalHandle::new(1, slot),
+            monotonic_ns: None,
+            span: None,
+            callers: vec![],
+            payload: Json::obj([("body", Json::s(body))]),
+        });
+    };
+    add("native", HandleOpen, 99, "");
+    for (id, slot, key) in [
+        ("noise", 1, 23),
+        ("connection", 2, 42),
+        ("sibling", 2, 7),
+        ("status", 3, 99),
+        ("body", 4, 98),
+        ("state", 5, 97),
+        ("writer", 6, 30),
+        ("prior", 7, 7),
+        ("retry", 8, 7),
+    ] {
+        add(id, RequestStart, slot, &format!(r#"{{"key":{key}}}"#));
+        if id == "writer" {
+            add(id, TxCommitIntent, slot, "");
+        }
+        add(id, ResponseSent, slot, "ok");
+    }
+    let reduced = preserve_contract_causal_requests(&archive, &contract);
+    let ids = reduced
+        .events
+        .iter()
+        .filter(|e| e.kind == RequestStart)
+        .map(|e| e.request_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ids,
+        [
+            "connection",
+            "sibling",
+            "status",
+            "body",
+            "state",
+            "writer",
+            "prior",
+            "retry"
+        ]
+    );
+    assert_eq!(reduced.events[0].request_id, "native");
+    assert_eq!(
+        RequestArchive::decode(&reduced.encode()?)?.events,
+        reduced.events
+    );
+    contract.require_all_requests = true;
+    assert_eq!(
+        preserve_contract_causal_requests(&archive, &contract).events,
+        archive.events
+    );
+    contract.require_all_requests = false;
+    archive.events[0].kind = RecordGap;
+    assert_eq!(
+        preserve_contract_causal_requests(&archive, &contract).events,
+        archive.events
+    );
+    Ok(())
+}

@@ -13,7 +13,7 @@ python3 apps/dispatch/replay/reproduce.py --slime (command -v slime)
 bash apps/dispatch/start.sh
 ```
 
-The first check builds two real servers. Expect a red result for the deliberately broken server, then a pass for the original. Both end at the same version. Only the intermediate write exposes the error. See [the incident](replay/README.md) and [the retained assertions](replay/dispatch.contract).
+The first check builds three real servers. Expect a failure for the deliberately broken server, a correct but over-budget result for the map copy and a pass for the original. All three end at the same version. Only the intermediate write exposes the error. See [the incident](replay/README.md) and [the retained assertions](replay/dispatch.contract).
 
 ## Try it
 

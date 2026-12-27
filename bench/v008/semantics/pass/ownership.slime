@@ -1,0 +1,17 @@
+fn title() -> String { String.from("green") }
+fn label(s: String) -> str from s { s.as_str() }
+fn size(s: String) -> usize { s.len() }
+fn increment(mut x: i32) { x += 1i32 }
+
+@export("probe")
+pub fn probe() -> i32 {
+    let source = title()
+    let mut current = source
+    let a = size(current)
+    let text = label(current)
+    if text != "green" { return -1i32 }
+    current.clear()
+    let mut n = a.to_i32()
+    increment(mut n)
+    n + current.len().to_i32()
+}

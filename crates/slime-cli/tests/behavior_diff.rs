@@ -304,3 +304,16 @@ pub fn outer() -> u32 { inner() }";
     assert!(impact.get("affected").expect("callers").to_json_string().contains("outer"));
     assert_eq!(impact.get("can_skip_tests"), Some(&Json::Bool(false)));
 }
+
+#[test]
+fn unchanged_observation_still_reports_record_layout_change() {
+    let base = "pub struct Point { x: u32, y: u32 }\npub fn outer() -> u32 { 7u32 }";
+    let fixture = Fixture::new("layout", base, &base.replace("y: u32", "y: u64"));
+    let report = fixture.check("case v1 layout\nwatch result\nstep check outer\n", &[], 0, "equivalent_observations");
+    let impact = report.get("impact").expect("impact");
+    let layouts = impact.get("layout_changes").expect("layouts").to_json_string();
+    assert!(layouts.contains("Point"), "{layouts}");
+    assert!(layouts.contains("\"size\":16"), "{layouts}");
+    assert!(layouts.contains("\"std430\":null"), "{layouts}");
+    assert!(impact.get("affected").expect("affected").to_json_string().contains("outer"));
+}

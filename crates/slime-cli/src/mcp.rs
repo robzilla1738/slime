@@ -76,6 +76,12 @@ const TOOLS: &[ToolSpec] = &[
         handler: tool_query_slimerun,
     },
     ToolSpec {
+        name: "slime_inspect_case",
+        description: "Read .slimecase provenance and event order without executing a candidate or exposing payloads.",
+        schema_json: r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}"#,
+        handler: |args| Ok((crate::portable_case::inspect_json(req_str(args, "path")?)?,false)),
+    },
+    ToolSpec {
         name: "slime_rewind",
         description: "Rewind a recorded .slimerun session offline using checkpoint restore and step-back.",
         schema_json: r#"{"type":"object","properties":{"path":{"type":"string"},"request":{"type":"string"},"at":{"type":"string"},"step_back":{"type":"integer","minimum":0}},"required":["path"]}"#,

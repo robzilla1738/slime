@@ -7,7 +7,20 @@ export async function loadAdaptiveCompute(name, options = {}) {
   }
   if (options.backend !== undefined) throw new TypeError("Use loadCompute to force a backend");
   const cpu = await loadCompute(name, { ...options, backend: "cpu" });
+  const inputs = plans.get(name).slots.slice(0, -2);
   const history = new Map();
+  let device = options.device;
+  // Stage only the active part of each view. A lost GPU operation must
+  // restart with the same inputs even if the caller has since reused them.
+  function snapshot(views, count, steps) {
+    if (views.length !== inputs.length) throw new Error("Expected " + inputs.length + " input views");
+    return views.map((view,i) => {
+      const slot = inputs[i];
+      const length = slot.bytes * (slot.uniform ? steps : count);
+      if (!ArrayBuffer.isView(view) || view.byteLength < length) throw new RangeError("Invalid input " + i);
+      return new Uint8Array(view.buffer, view.byteOffset, length).slice();
+    });
+  }
   let gpu, unavailable, busy = false, destroyed = false;
   let report = null;
 
@@ -27,6 +40,7 @@ export async function loadAdaptiveCompute(name, options = {}) {
     busy = true;
     try {
       let selected = cpu;
+      let staged = null;
       let reason;
       if (!count || count < minGpuCount) {
         reason = "small batch";
@@ -40,13 +54,15 @@ export async function loadAdaptiveCompute(name, options = {}) {
         // Existing loadCompute falls back for absent capabilities only.
         // Shader, contract, IO and execution errors always propagate.
         if (!gpu) {
-          const candidate = await loadCompute(name, { ...options, backend: "auto" });
+          staged = snapshot(views, count, steps);
+          const candidate = await loadCompute(name, { ...options, device, backend: "auto" });
           if (candidate.backend === "cpu") {
             unavailable = candidate.fallbackReason;
             candidate.destroy();
           } else {
             gpu = candidate;
             gpu.device.lost.then(() => {
+              if (destroyed || gpu !== candidate) return;
               unavailable = "WebGPU device lost";
               history.clear();
             });
@@ -69,9 +85,24 @@ export async function loadAdaptiveCompute(name, options = {}) {
         }
       }
       const ready = performance.now();
-      const output = await selected.runSteps(count, steps, ...views);
+      if (selected === gpu && !staged) staged = snapshot(views, count, steps);
+      let output;
+      let interrupted = false;
+      try {
+        output = await selected.runSteps(count, steps, ...(staged ?? views));
+      } catch (error) {
+        // A map failure may precede the device-lost callback by one task.
+        if (selected !== gpu) throw error;
+        if (!unavailable) await new Promise(resolve => setTimeout(resolve, 0));
+        if (!unavailable) throw error;
+      }
+      if (selected === gpu && unavailable) {
+        interrupted = true;
+        selected = cpu;
+        reason = "device loss recovery";
+        output = await cpu.runSteps(count, steps, ...staged);
+      }
       const finished = performance.now();
-      if (selected === gpu && unavailable) throw new Error(unavailable);
       const backend = selected.backend;
       const runMs = finished - ready;
       if (count && count >= minGpuCount && bytes <= maxReadbackBytes && !unavailable) {
@@ -81,7 +112,9 @@ export async function loadAdaptiveCompute(name, options = {}) {
         history.set(key, times);
       }
       report = Object.freeze({backend, count, steps, reason, ...predicted, runMs,
-        elapsedMs: finished-started, readbackBytes: backend === "gpu" ? bytes : 0});
+        elapsedMs: finished-started, interrupted,
+        snapshotBytes: staged?.reduce((total,view) => total+view.byteLength,0) ?? 0,
+        readbackBytes: interrupted ? null : backend === "gpu" ? bytes : 0});
       return output;
     } finally {
       busy = false;
@@ -91,6 +124,15 @@ export async function loadAdaptiveCompute(name, options = {}) {
     run(count,...views) { return runSteps(count,1,...views); },
     runSteps,
     get lastDecision() { return report; },
+    resetDevice(replacement) {
+      if (busy || destroyed) throw new Error("Adaptive kernel is busy or destroyed");
+      const old = gpu;
+      gpu = undefined;
+      device = replacement;
+      unavailable = undefined;
+      history.clear();
+      old?.destroy();
+    },
     destroy() {
       if (busy) throw new Error("Adaptive kernel is busy");
       if (destroyed) return;

@@ -212,6 +212,10 @@ impl Inputs {
         if let Some(mir) = mir {
             inputs.add_assets(mir)?;
         }
+        // Single-file checks share the same descriptor and inode validation
+        // as package checks, including after atomic saves.
+        #[cfg(unix)]
+        inputs.open_sources();
         Ok(inputs)
     }
 
@@ -428,6 +432,8 @@ pub(crate) struct Change {
     pub files: Snapshot,
     pub wakeup: &'static str,
     pub settle_ms: f64,
+    // Subset of settle_ms spent rearming paths after the wakeup, before hashing.
+    pub refresh_ms: f64,
 }
 
 #[cfg(target_os = "macos")]
@@ -568,9 +574,7 @@ impl Notifications {
                 .filter(|(p, v)| inputs.files.get(*p) != Some(*v));
             if let Some((path, Some(hash))) = delta.next() {
                 if inputs.patchable.contains_key(path) && delta.next().is_none() {
-                    return inputs
-                        .read(path)
-                        .is_some_and(|bytes| blake3::hash(&bytes) == *hash);
+                    return inputs.fingerprint(path) == Some(*hash);
                 }
             }
         }
@@ -594,13 +598,14 @@ impl Notifications {
         loop {
             let timeout = if self.watcher.is_some() { 250 } else { 120 };
             let (wakeup, hint, detected) = self.receive(inputs, Duration::from_millis(timeout));
+            let refresh_ms = detected.elapsed().as_secs_f64() * 1000.0;
             // Only diagnostics may speculate on a single path. The caller
             // reconciles every input before publishing and discards the
             // speculative program if another edit landed or an event was lost.
             let before = hint
                 .filter(|path| check_only && inputs.patchable.contains_key(path))
                 .and_then(|path| {
-                    let hash = blake3::hash(&inputs.read(&path)?);
+                    let hash = inputs.fingerprint(&path)?;
                     if inputs.files.get(&path) == Some(&Some(hash)) {
                         return None;
                     }
@@ -613,6 +618,7 @@ impl Notifications {
                 return Change {
                     files,
                     wakeup,
+                    refresh_ms,
                     settle_ms: detected.elapsed().as_secs_f64() * 1000.0,
                 };
             }
@@ -665,9 +671,13 @@ fn identical_atomic_save_keeps_the_next_edit_subscribed() {
     let source = root.join("main.slime");
     let stage = root.join("stage");
     fs::write(&source, "// original").expect("original");
-    let mut inputs = Inputs::default();
-    inputs.track(source.clone());
-    inputs.open_sources();
+    let mut inputs = Inputs::single(
+        source.to_str().expect("source path"),
+        "// original",
+        Manifest::source_edition(&source).expect("source edition"),
+        None,
+    )
+    .expect("single-file inputs");
     let (old, _) = inputs.resident(&source).expect("original handle");
     let mut watcher = Notifications::new(&inputs);
     let original = identity(&source);

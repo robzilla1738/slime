@@ -207,3 +207,23 @@ li span {
     padding-inline: 6px;
   }
 }
+[hidden] {
+  display: none !important;
+}
+#incident {
+  margin-top: 24px;
+}
+#incident a {
+  color: var(--accent);
+}
+#variants {
+  justify-content: flex-start;
+}
+#variants [aria-pressed="false"] {
+  color: var(--accent);
+  background: var(--bg);
+  border: 1px solid var(--line);
+}
+#hashes {
+  overflow-wrap: anywhere;
+}

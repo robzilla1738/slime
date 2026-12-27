@@ -111,3 +111,52 @@ export async function checkLoss() {
     await d.destroy();
   }
 }
+
+export async function checkWorkers(factory = createDispatch) {
+  const d = await factory({ workers: 3 });
+  try {
+    const points = Array.from({ length: 100003 }, (_, id) => ({
+      id: id + 1,
+      x: 10,
+      y: 10,
+      capacity: 1,
+    }));
+    points.reverse();
+    const prepared = d.prepare(points);
+    points.at(-1).capacity = 0;
+    const changed = d.prepare(points);
+    const query = { x: 10, y: 10, radius: 0 };
+    const rows = await Promise.all(
+      [prepared, prepared, changed, prepared].map((p) =>
+        d.search(p, query, "workers"),
+      ),
+    );
+    const ids = [1, 1, 2, 1];
+    rows.forEach((row, i) => {
+      const bytes = 3 * 16 + (i === 1 ? 0 : points.length * 20);
+      if (
+        row.id !== ids[i] ||
+        row.backend !== "workers" ||
+        row.workerCount !== 3 ||
+        row.workerInputBytes !== bytes ||
+        row.workerOutputBytes !== 24 ||
+        row.uploadBytes ||
+        row.readbackBytes ||
+        row.distanceSquared !== 0
+      )
+        throw Error(
+          "worker partition or transfer error: " + JSON.stringify(row),
+        );
+    });
+    const sample = await d.search(prepared, query);
+    if (sample.backend !== "cpu" || sample.id !== 1)
+      throw Error("Workers changed automatic selection");
+    return {
+      ids,
+      firstBytes: rows[0].workerInputBytes,
+      residentBytes: rows[1].workerInputBytes,
+    };
+  } finally {
+    await d.destroy();
+  }
+}

@@ -14,3 +14,11 @@ Each generated package has a changing graph of 6–12 function calls rooted in a
 The resident `test --watch --reuse` process and a separate `test --fresh --all` process use distinct working directories and cache roots. Every generation must agree on ordered test names, pass/fail results and errors, or on the complete diagnostic array. The runner also checks the predicted failure set and rejects any reused failed result.
 
 This extends the [selection campaign](../../v06/selection/README.md). The restart occurs between completed generations. Keep the existing interruption and corruption checks for writes in progress, and run full CI for release qualification.
+
+## Mixed histories
+
+Run ten independent 10,000-edit sessions from the repository root. Adjust concurrency to keep the host responsive. The runner verifies the compiler digest before and after, rejects missing generations, and reports only after all histories finish. Each history deliberately crosses restart boundaries. It does not measure uninterrupted daemon memory growth.
+
+```fish
+python3 -B bench/v008/selection/campaign.py target/release/slime target/mixed-history --jobs 3
+```

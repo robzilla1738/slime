@@ -8,6 +8,7 @@ apps/dispatch/web/client.mjs
 apps/dispatch/server/slime.toml
 apps/dispatch/server/slime.lock
 apps/dispatch/server/dispatch.slime
+apps/dispatch/server/full_snapshot.slime
 apps/dispatch/server/build.sh
 apps/dispatch/compute/build.sh
 apps/dispatch/compute/index.mjs
@@ -18,3 +19,4 @@ apps/dispatch/replay/README.md
 packages/dispatch_score/slime.toml
 packages/dispatch_score/slime.lock
 packages/dispatch_score/src/lib.slime
+apps/dispatch/incident.mjs

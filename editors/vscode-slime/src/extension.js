@@ -197,6 +197,22 @@ function toVsSymbols(items) {
 let activeClient = null;
 
 async function activate(context) {
+  context.subscriptions.push(vscode.commands.registerCommand("slime.inspectCase", async () => {
+    if (!vscode.workspace.isTrusted) return;
+    const [fixture] = await vscode.window.showOpenDialog({
+      title: "Inspect recorded events without executing a program",
+      filters: { Slime: ["slimecase"] }, canSelectMany: false, canSelectFiles: true
+    }) || [];
+    if (!fixture || fixture.scheme !== "file") return;
+    const command = vscode.workspace.getConfiguration("slime").get("cli.path", "slime");
+    try {
+      const content = await require("./compare").inspect(command, fixture.fsPath);
+      const doc = await vscode.workspace.openTextDocument({ language: "json", content });
+      await vscode.window.showTextDocument(doc, vscode.ViewColumn.Beside);
+    } catch (e) {
+      vscode.window.showErrorMessage(e.message);
+    }
+  }));
   context.subscriptions.push(vscode.commands.registerCommand("slime.compareCase", async () => {
     const editor = vscode.window.activeTextEditor;
     if (!vscode.workspace.isTrusted || editor?.document.languageId !== "slime") return;

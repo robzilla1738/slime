@@ -196,6 +196,24 @@ fn unified_v007_service_template_cli_mcp_and_full_proof_contract_matrix() {
         let (text, _) = run_cli(dir.path(), &["test", "retry.slimecase", "--offline", "--candidate", candidate, "--json"], status);
         assert_eq!(parse_json(&text).expect("case JSON").get("verdict").and_then(JsonValue::as_str), Some(verdict));
     }
+    let reduce = |candidate: &str, status| {
+        run_cli(dir.path(), &["keep", "retry.slimerun", "--expect", "shop/order.contract", "--out",
+            "reduced.slimecase", "--reduce-with", candidate], status)
+    };
+    reduce("self_with_contract.slime", 1);
+    assert!(!dir.path().join("reduced.slimecase").exists());
+    let (summary, _) = reduce("extra_charge.slime", 0);
+    assert!(summary.contains("requests") && summary.contains("bytes"));
+    for (candidate, status) in [("self_with_contract.slime", 0), ("extra_charge.slime", 1)] {
+        run_cli(dir.path(), &["test", "reduced.slimecase", "--offline", "--candidate", candidate, "--json"], status);
+    }
+    let (inspection, _) = run_cli(dir.path(), &["open", "retry.slimecase", "--json"], 0);
+    let details = parse_json(&inspection).expect("case inspection");
+    assert!(details.get("timeline").is_some());
+    assert!(!inspection.contains("payload"));
+    let (stored, _) = run_cli(dir.path(), &["rewind", "retry.slimecase", "--at", "end", "--json"], 0);
+    let (recording, _) = run_cli(dir.path(), &["rewind", "retry.slimerun", "--at", "end", "--json"], 0);
+    assert_eq!(parse_json(&stored).expect("stored").get("actual"),parse_json(&recording).expect("recording").get("actual"));
     let mut corrupt = fs::read(dir.path().join("retry.slimecase")).expect("case");
     corrupt[50] ^= 1;
     fs::write(dir.path().join("broken.slimecase"), corrupt).expect("corrupt fixture");

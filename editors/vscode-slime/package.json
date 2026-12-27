@@ -18,6 +18,11 @@
   "contributes": {
     "commands": [
       {
+        "command": "slime.inspectCase",
+        "title": "Slime: Inspect Retained Case",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
         "command": "slime.compareCase",
         "title": "Slime: Compare Saved File Against Baseline",
         "enablement": "editorLangId == slime && isWorkspaceTrusted"

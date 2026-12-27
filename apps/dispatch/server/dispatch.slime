@@ -160,15 +160,16 @@ fn status_reason(status: u32) -> str {
     if status == 504u32 { return "Gateway Timeout" }
     "Error"
 }
-fn write_all_stream(mut stream: TcpStream, data: [u8], dl: u64) uses { Net } {
+fn write_all_stream(mut stream: TcpStream, data: [u8], dl: u64) -> bool uses { Net } {
     let mut off = 0usize
     while off < data.len() {
         match stream.write(data[off..data.len()], dl) {
-            Ok(0usize) => { return }
+            Ok(0usize) => { return false }
             Ok(n) => { off = off + n }
-            Err(_) => { return }
+            Err(_) => { return false }
         }
     }
+    true
 }
 
 fn exec_sql(conn: DbConn, sql: str, dl: u64) -> bool uses { Db } {
@@ -282,73 +283,119 @@ fn cell(rows: DbRows, row: u32, col: u32) -> i64 uses { Db } {
     match rows.cell_i64(row, col) { Ok(v) => v, Err(_) => -1i64 }
 }
 
-fn points(conn: DbConn, dl: u64) -> HttpReply uses { Db } {
-    let stmt = match conn.prepare("SELECT id,x,y,capacity,version FROM points ORDER BY id") {
-        Ok(s) => s,
-        Err(_) => { return err_reply(503u32) }
+// A complete chunk is delivered only after the preceding one has drained.
+// A client can detect truncation because only success writes the terminal chunk.
+fn write_chunk(mut stream: TcpStream, content: str, dl: u64) -> bool uses { Net } {
+    let hex = "0123456789abcdef".as_bytes()
+    let mut header = [0u8; 18]
+    header[16] = 13u8
+    header[17] = 10u8
+    let mut n = content.as_bytes().len()
+    let mut pos = 16usize
+    while n > 0usize {
+        pos = pos - 1usize
+        header[pos] = hex[n % 16usize]
+        n = n / 16usize
     }
-    let result = stmt.query(dl)
-    let _ = stmt.finalize()
-    let rows = match result { Ok(r) => r, Err(_) => { return err_reply(503u32) } }
+    if !write_all_stream(mut stream, header[pos..18usize], dl) { return false }
+    if !write_all_stream(mut stream, content.as_bytes(), dl) { return false }
+    write_all_stream(mut stream, "\r\n".as_bytes(), dl)
+}
+
+fn stream_pages(conn: DbConn, mut stream: TcpStream, headers: str, mut started: bool, dl: u64) -> bool uses { Db, Net } {
+    let mut last = 0i64
     let mut json = String.from("{\"points\":[")
-    let mut i = 0u32
-    let mut ok = true
-    while i < rows.row_count() && ok {
-        if i > 0u32 { json.push_str(",") }
-        let mut col = 0u32
-        while col < 5u32 {
-            let v = cell(rows, i, col)
-            if v < 0i64 { ok = false; break }
-            if col == 0u32 { json.push_str("{\"id\":") }
-            if col == 1u32 { json.push_str(",\"x\":") }
-            if col == 2u32 { json.push_str(",\"y\":") }
-            if col == 3u32 { json.push_str(",\"capacity\":") }
-            if col == 4u32 { json.push_str(",\"version\":") }
-            push_u64_dec(mut json, v.to_u64())
-            col = col + 1u32
+    loop {
+        let stmt = match conn.prepare("SELECT id,x,y,capacity,version FROM points WHERE id>? ORDER BY id LIMIT 512") {
+            Ok(s) => s,
+            Err(_) => { return false }
         }
-        json.push_str("}")
-        i = i + 1u32
+        let args = [last]
+        let result = if bind_values(stmt, args.as_slice()) {
+            match stmt.query(dl) { Ok(r) => Some(r), Err(_) => None }
+        } else { None }
+        let _ = stmt.finalize()
+        let rows = match result { Some(r) => r, None => { return false } }
+        let n = rows.row_count()
+        let first = last == 0i64
+        let mut i = 0u32
+        let mut ok = true
+        while i < n && ok {
+            if last != 0i64 { json.push_str(",") }
+            let mut col = 0u32
+            while col < 5u32 {
+                let v = cell(rows, i, col)
+                if v < 0i64 { ok = false; break }
+                if col == 0u32 {
+                    last = v
+                    json.push_str("{\"id\":")
+                }
+                if col == 1u32 { json.push_str(",\"x\":") }
+                if col == 2u32 { json.push_str(",\"y\":") }
+                if col == 3u32 { json.push_str(",\"capacity\":") }
+                if col == 4u32 { json.push_str(",\"version\":") }
+                push_u64_dec(mut json, v.to_u64())
+                col = col + 1u32
+            }
+            json.push_str("}")
+            i = i + 1u32
+        }
+        let _ = rows.free()
+        if !ok { return false }
+        if first {
+            let mut head = String.from("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n")
+            head.push_str(headers)
+            head.push_str("\r\n\r\n")
+            started = true
+            if !write_all_stream(mut stream, head.as_str().as_bytes(), dl) { return false }
+        }
+        if n < 512u32 { json.push_str("]}") }
+        if !write_chunk(mut stream, json.as_str(), dl) { return false }
+        if n < 512u32 { return true }
+        json.clear()
     }
-    let _ = rows.free()
-    if !ok { return err_reply(503u32) }
-    json.push_str("]}")
-    HttpReply { status: 200u32, body: str_to_bytes(json.as_str()) }
 }
 
 // Bound the scan by the query square. The shared CPU/GPU function still
 // decides circular eligibility and the total order among candidates.
 fn winner(conn: DbConn, cmd: Command, dl: u64) -> Option<u32> uses { Db } {
-    let stmt = match conn.prepare("SELECT id,x,y FROM points WHERE capacity>0 AND x BETWEEN ? AND ? AND y BETWEEN ? AND ?") {
-        Ok(s) => s,
-        Err(_) => { return None }
-    }
     let x = cmd.x.to_u64().to_i64()
     let y = cmd.y.to_u64().to_i64()
     let r = cmd.radius.to_u64().to_i64()
-    let values = [x-r, x+r, y-r, y+r]
-    let ok = bind_values(stmt, values.as_slice())
-    let result = stmt.query(dl)
-    let _ = stmt.finalize()
-    let rows = match result { Ok(rs) => rs, Err(_) => { return None } }
     let query = Query { x: cmd.x, y: cmd.y, radiusSquared: cmd.radius * cmd.radius }
     let mut rank = Rank { distance: 4294967295u32, id: 0u32 }
-    let mut valid = ok
-    let mut i = 0u32
-    while i < rows.row_count() && valid {
-        let id = cell(rows, i, 0u32)
-        let px = cell(rows, i, 1u32)
-        let py = cell(rows, i, 2u32)
-        if id <= 0i64 || id > 4294967295i64 || px < 0i64 || py < 0i64 {
-            valid = false
-        } else {
-            let point = Point { id: id.to_u64().to_u32(), x: px.to_u64().to_u32(), y: py.to_u64().to_u32(), capacity: 1u32, closed: 0u32 }
-            rank = best(rank, score(point, query))
+    let mut last = 0i64
+    loop {
+        let stmt = match conn.prepare("SELECT id,x,y FROM points WHERE id>? AND capacity>0 AND x BETWEEN ? AND ? AND y BETWEEN ? AND ? ORDER BY id LIMIT 512") {
+            Ok(s) => s,
+            Err(_) => { return None }
         }
-        i = i + 1u32
+        let values = [last, x-r, x+r, y-r, y+r]
+        let result = if bind_values(stmt, values.as_slice()) {
+            match stmt.query(dl) { Ok(r) => Some(r), Err(_) => None }
+        } else { None }
+        let _ = stmt.finalize()
+        let rows = match result { Some(r) => r, None => { return None } }
+        let n = rows.row_count()
+        let mut i = 0u32
+        let mut valid = true
+        while i < n && valid {
+            let id = cell(rows, i, 0u32)
+            let px = cell(rows, i, 1u32)
+            let py = cell(rows, i, 2u32)
+            if id <= last || id > 4294967295i64 || px < 0i64 || py < 0i64 {
+                valid = false
+            } else {
+                last = id
+                let point = Point { id: id.to_u64().to_u32(), x: px.to_u64().to_u32(), y: py.to_u64().to_u32(), capacity: 1u32, closed: 0u32 }
+                rank = best(rank, score(point, query))
+            }
+            i = i + 1u32
+        }
+        let _ = rows.free()
+        if !valid { return None }
+        if n < 512u32 { return Some(rank.id) }
     }
-    let _ = rows.free()
-    if valid { Some(rank.id) } else { None }
 }
 
 fn insert_receipt(conn: DbConn, cmd: Command, body: str, dl: u64) -> bool uses { Db } {
@@ -446,7 +493,6 @@ fn transact(conn: DbConn, cmd: Command, cancel: bool, dl: u64) -> HttpReply uses
 fn route(conn: DbConn, method: str, path: str, body: [u8], dl: u64) -> HttpReply uses { Db, Clock } {
     if method == "OPTIONS" { return err_reply(200u32) }
     if method == "GET" && path == "/health" { return err_reply(200u32) }
-    if method == "GET" && path == "/points" { return points(conn, dl) }
     if path != "/cancel" && path != "/reserve" { return err_reply(404u32) }
     if method != "POST" { return err_reply(405u32) }
     let cancel = path == "/cancel"
@@ -471,16 +517,18 @@ fn route(conn: DbConn, method: str, path: str, body: [u8], dl: u64) -> HttpReply
     }
 }
 
-fn receive(conn: DbConn, mut stream: TcpStream, origin: str, dl: u64) -> HttpReply uses { Net, Http, Clock, Db } {
+enum Response { Json(HttpReply), Points }
+
+fn receive(conn: DbConn, mut stream: TcpStream, origin: str, dl: u64) -> Response uses { Net, Http, Clock, Db } {
     let mut raw: Vec<u8> = Vec.new()
     while !Clock.is_expired(dl) {
         let mut chunk = [0u8; 4096]
         let n = match stream.read(chunk.as_slice(), dl) {
-            Ok(0usize) => { return err_reply(400u32) }
+            Ok(0usize) => { return Response.Json(err_reply(400u32)) }
             Ok(v) => v,
-            Err(_) => { return err_reply(504u32) }
+            Err(_) => { return Response.Json(err_reply(504u32)) }
         }
-        if raw.len() + n > (MAX_HEADER_BYTES + MAX_BODY_BYTES + 16u32).to_usize() { return err_reply(413u32) }
+        if raw.len() + n > (MAX_HEADER_BYTES + MAX_BODY_BYTES + 16u32).to_usize() { return Response.Json(err_reply(413u32)) }
         let mut i = 0usize
         while i < n {
             raw.push(chunk[i])
@@ -497,17 +545,27 @@ fn receive(conn: DbConn, mut stream: TcpStream, origin: str, dl: u64) -> HttpRep
                 let body = req.body()
                 let te = match req.header("transfer-encoding") { Some(_) => true, None => false }
                 let _ = req.free()
-                if !allowed { return err_reply(403u32) }
-                if te || has_duplicate_content_length(raw.as_slice()) { return err_reply(400u32) }
-                return route(conn, method.as_str(), path.as_str(), body.as_slice(), dl)
+                if !allowed { return Response.Json(err_reply(403u32)) }
+                if te || has_duplicate_content_length(raw.as_slice()) { return Response.Json(err_reply(400u32)) }
+                if method.as_str() == "GET" && path.as_str() == "/points" { return Response.Points }
+                return Response.Json(route(conn, method.as_str(), path.as_str(), body.as_slice(), dl))
             }
             Err(e) => {
-                if e == -3i32 || e == -4i32 { return err_reply(413u32) }
-                if e != -1i32 { return err_reply(400u32) }
+                if e == -3i32 || e == -4i32 { return Response.Json(err_reply(413u32)) }
+                if e != -1i32 { return Response.Json(err_reply(400u32)) }
             }
         }
     }
-    err_reply(504u32)
+    Response.Json(err_reply(504u32))
+}
+
+fn send_json(mut stream: TcpStream, headers: str, reply: HttpReply) uses { Net, Http, Clock } {
+    match Http.encode_response(reply.status, status_reason(reply.status), "application/json", headers, reply.body.as_slice(), false) {
+        Ok(resp) => {
+            let _ = write_all_stream(mut stream, resp.as_slice(), Clock.deadline_after_ns(1000000000u64))
+        }
+        Err(_) => {}
+    }
 }
 
 fn serve(conn: DbConn, listener: TcpListener, origin: str) uses { Process, Net, Http, Clock, Db } {
@@ -519,15 +577,27 @@ fn serve(conn: DbConn, listener: TcpListener, origin: str) uses { Process, Net, 
             Ok(pair) => {
                 let (s, _peer) = pair
                 let mut stream = s
-                let reply = receive(conn, mut stream, origin, Clock.deadline_after_ns(3000000000u64))
-                match Http.encode_response(reply.status, status_reason(reply.status), "application/json", headers.as_str(), reply.body.as_slice(), false) {
-                    Ok(resp) => {
-                        write_all_stream(mut stream, resp.as_slice(), Clock.deadline_after_ns(1000000000u64))
-                        let _ = stream.shutdown_write()
+                let mut healthy = true
+                let dl = Clock.deadline_after_ns(3000000000u64)
+                match receive(conn, mut stream, origin, dl) {
+                    Response.Points => {
+                        // Deferred reads keep one WAL snapshot without taking the write lock.
+                        let mut started = false
+                        if exec_sql(conn, "BEGIN DEFERRED", dl) {
+                            let complete = stream_pages(conn, mut stream, headers.as_str(), mut started, dl)
+                            let released = exec_sql(conn, "ROLLBACK", MAX_DL)
+                            if complete && released {
+                                let _ = write_all_stream(mut stream, "0\r\n\r\n".as_bytes(), dl)
+                            }
+                            healthy = released
+                        }
+                        if !started { send_json(mut stream, headers.as_str(), err_reply(503u32)) }
                     }
-                    Err(_) => {}
+                    Response.Json(reply) => { send_json(mut stream, headers.as_str(), reply) }
                 }
+                let _ = stream.shutdown_write()
                 let _ = stream.close()
+                if !healthy { return }
             }
             Err(e) => { if e != IoError.TimedOut { break } }
         }

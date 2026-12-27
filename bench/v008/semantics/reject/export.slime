@@ -1,0 +1,2 @@
+@export("probe")
+pub fn probe<T>(x: T) -> T { x }

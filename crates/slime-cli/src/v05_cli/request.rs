@@ -1107,7 +1107,12 @@ pub(crate) fn rewind_render(
     json: bool,
 ) -> Result<(i32, String), String> {
     let bytes = fs::read(path).map_err(|e| format!("failed to read `{path}`: {e}"))?;
-    if !RequestArchive::is_slimerun02(&bytes) {
+    let recording = if path.ends_with(".slimecase") {
+        crate::portable_case::decode(&bytes)?.0
+    } else {
+        bytes.as_slice()
+    };
+    if !RequestArchive::is_slimerun02(recording) {
         // Backward-compatible read-only rewind over v0.0.6 SLMRUN01 archives.
         let (archive, session, meta) = super::load_slimerun_session(path)?;
         let total = session.ops.len();
@@ -1156,7 +1161,7 @@ pub(crate) fn rewind_render(
             if json { report.to_json_string() } else { report.render_human() },
         ));
     }
-    let archive = match RequestArchive::decode(&bytes) {
+    let archive = match RequestArchive::decode(recording) {
         Ok(a) => a,
         Err(e) if e.contains("format_version") || e.contains("schema") => {
             let r = unknown_schema_report("rewind", path, e);
@@ -1198,6 +1203,18 @@ pub(crate) fn prove_v007_render(
     } else {
         (bytes.as_slice(), None)
     };
+    prove_recording_render(archive_path, candidate_path, run, embedded, expect_opt, emit_test_opt, json)
+}
+
+pub(crate) fn prove_recording_render(
+    archive_path: &str,
+    candidate_path: &str,
+    run: &[u8],
+    embedded: Option<&str>,
+    expect_opt: Option<&str>,
+    emit_test_opt: Option<&str>,
+    json: bool,
+) -> Result<(i32, String), String> {
     let archive = match RequestArchive::decode(run) {
         Ok(a) => a,
         Err(e) if e.contains("format_version") || e.contains("schema") => {

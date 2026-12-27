@@ -78,3 +78,26 @@ When the original behavior is the contract you want to keep, pass the reduced ca
 Both commands return **1** for a reproduced unapproved difference. Check the JSON verdict and `reduction` or `verified_test` before using the output. Existing files are never overwritten. Generated assertions currently support integer and boolean inputs and observations, record fields and array indices. Mixed approvals, stdout, floating-point values and expressions the type checker cannot represent are excluded. For an intentional change, use exact approvals instead of freezing prior behavior.
 
 The [application test](../bench/v06/diff/run.py) inserts 192 rejected requests and one subsequent purchase around Shop's A, B, retry-A sequence. The reducer keeps all three purchases in 40 trials. Dropping B would still trigger a double charge but produce different balances. The test checks ledger, stock, reservations, status and amount at all three steps. The identical Shop regression also fails when a replacement returns status 200 and the correct amount without updating inventory or the ledger. Studio checks node kind and undo history after both the edit and undo. Each generated test runs independently on copies of both versions with `slime test --offline --no-record` on the VM and JIT.
+
+## Reading 0.0.8 change reports
+
+The JSON from `slime diff`, the `slime_diff` MCP tool and **Slime: Compare Saved File Against Baseline** in VS Code includes an advisory `impact` object. It compares both verified modules, walks callers in the old and new direct-call graphs and reports unresolved indirect calls. The function summaries include parameter and return types, capability requirements, shared and mutable return origins, source byte ranges, GPU eligibility and allocation restrictions.
+
+Inspect `layout_changes` when named records change. Each side describes native, Wasm32, std140 and std430 sizes, alignment and field offsets. A null layout means the representation is unavailable. If a layout changes, the advisory set includes every local function. Function bodies may refer to unchanged type IDs even when a field moves. Duplicate display names and ambiguous edges are reported conservatively. A matching observation is not a compatibility guarantee. The impact report never authorizes test reuse.
+
+## Keeping an HTTP incident
+
+Capture only synthetic or approved inputs. Review the expected contract independently of the candidate. With a trusted recording, a matching contract and a previously built instrumented candidate, run the following from the directory containing them.
+
+```fish
+slime keep incident.slimerun --expect policy.contract --out regression.slimecase
+slime open regression.slimecase --json
+slime rewind regression.slimecase --at end --json
+slime test regression.slimecase --offline --candidate ./candidate --json
+```
+
+The inspector reads ordered event metadata without invoking a candidate or printing request bodies. In VS Code use **Slime: Inspect Retained Case**. MCP exposes the same data as `slime_inspect_case` and uses `slime_prove` for candidate evaluation. The case embeds the reviewed contract. Passing another contract is rejected.
+
+To attempt a smaller regression, add `--reduce-with ./broken` to the keep command and choose a fresh output name. This runs the supplied program more than once. The reducer must reproduce the initial failure with the same request, expected and observed values, first wrong effect and candidate digest. It reports before/after request counts and recording bytes. A contract requiring every request can preclude any reduction. Confirm the result against a known repair too.
+
+The format begins with the eight bytes `SLMCASE1`, a little-endian 32-bit contract length and a 32-byte BLAKE3 checksum over the length, contract and recording. The UTF-8 contract is followed by the recorded `SLMRUN02` bytes. Integrity is independent of trust. Use only trusted candidates. Offline execution can create a disposable local database and start a loopback server. See the [working example](../apps/dispatch/replay/README.md).

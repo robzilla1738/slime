@@ -1440,6 +1440,21 @@ impl<'a> Checker<'a> {
     }
 
     fn collect_fn_signature(&mut self, def_id: DefId, f: &HirFn) -> bool {
+        // Generic helpers specialize at Slime call sites. A host importing a
+        // symbol has no type arguments to supply, even for a phantom parameter.
+        if f.attrs.export.is_some() {
+            if let Some(param) = f.generics.first() {
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "cannot export generic function `{}` with a single ABI signature",
+                        f.name
+                    ))
+                    .with_code("E0611")
+                    .with_primary(param.span, "generic parameter on an exported function")
+                    .with_help("move `@export` to a non-generic wrapper that calls this function with concrete types"),
+                );
+            }
+        }
         let mut has_default = false;
         let mut params = Vec::with_capacity(f.params.len());
         for p in &f.params {
@@ -2402,13 +2417,38 @@ impl<'a> Checker<'a> {
     // Blocks & statements
     // -------------------------------------------------------------------------
 
+    fn warn_discarded_send(&mut self, expr: &HirExpr) {
+        if let HirExprKind::MethodCall { base, method, .. } = &expr.kind {
+            if matches!(method.as_str(), "send" | "try_send_owned" | "send_wait")
+                && matches!(
+                    self.expr_types.get(&base.id).map(|t| self.tctx.resolve(t)),
+                    Some(Ty::Chan(_))
+                )
+            {
+                self.diagnostics.push(
+                    Diagnostic::warning(format!(
+                        "unchecked fallible channel send `.{method}(...)`; handle the return value or discard explicitly"
+                    ))
+                    .with_code("W0401")
+                    .with_primary(expr.span, "return value dropped without checking whether the send was accepted")
+                    .with_help(format!("bind the result or write `let _ = <chan>.{method}(...)` to discard explicitly")),
+                );
+            }
+        }
+    }
+
     fn check_block(&mut self, block: &HirBlock, expected: Option<&Ty>) -> Ty {
         let saved_scope = self.in_scope_locals.len();
         for stmt in &block.stmts {
             self.check_stmt(stmt);
         }
         let ty = if let Some(ref tail) = block.tail {
-            self.check_expr(tail, expected)
+            let ty = self.check_expr(tail, expected);
+            // A unit block drops its tail even without a terminating semicolon.
+            if matches!(expected, Some(Ty::Unit)) {
+                self.warn_discarded_send(tail);
+            }
+            ty
         } else if matches!(block.stmts.last().map(|s| &s.kind), Some(HirStmtKind::Expr { expr, .. })
             if self.expr_types.get(&expr.id) == Some(&Ty::Never)) {
             Ty::Never
@@ -2690,23 +2730,7 @@ impl<'a> Checker<'a> {
             }
             HirStmtKind::Expr { expr, .. } => {
                 let _ = self.check_expr(expr, None);
-                if let HirExprKind::MethodCall { base, method, .. } = &expr.kind {
-                    if matches!(method.as_str(), "send" | "try_send_owned" | "send_wait")
-                        && matches!(
-                            self.expr_types.get(&base.id).map(|t| self.tctx.resolve(t)),
-                            Some(Ty::Chan(_))
-                        )
-                    {
-                        self.diagnostics.push(
-                            Diagnostic::warning(format!(
-                                "unchecked fallible channel send `.{method}(...)`; handle the return value or discard explicitly"
-                            ))
-                            .with_code("W0401")
-                            .with_primary(expr.span, "return value dropped without checking whether the send was accepted")
-                            .with_help(format!("bind the result or write `let _ = <chan>.{method}(...)` to discard explicitly")),
-                        );
-                    }
-                }
+                self.warn_discarded_send(expr);
             }
             HirStmtKind::WorkgroupVar { local, name: _, ty } => {
                 if self.current_gpu_stage != Some(slime_hir::GpuStage::Compute) {

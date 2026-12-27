@@ -35,3 +35,9 @@ python3 -B bench/v008/cases/campaign.py w5 --jobs 2 --out target/v008-campaign-w
 Use `--groups 1` for a three-build smoke run, `--seed N` to repeat a source set or `--capture FILE` to reuse an existing faulty recording for the service. Reports require a new output path. A smoke run does not satisfy the full campaign.
 
 The campaign covers generated arithmetic and recording availability. It does not establish behavior for arbitrary algorithms, crash schedules, external services, distributed transactions or hostile executables. HTTP replay uses temporary SQLite state and local loopback. Candidate execution is not an operating-system sandbox.
+
+Use the exact compiler binary from the run to audit all reports together. The audit checks that each service used its own incident, all source and binary digests are distinct within each service, the checked-in contracts still match, and the first observed mismatch agrees with an independent prediction for every negative case.
+
+```sh
+python3 -B bench/v008/cases/audit.py --slime target/release/slime target/v008-campaign-dispatch.json target/v008-campaign-shop.json target/v008-campaign-w5.json
+```

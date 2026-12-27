@@ -1,0 +1,8 @@
+@export("probe")
+pub fn probe() -> i32 {
+    let count = AtomicU64.new(0u64)
+    par for i in 0usize..8usize { let _ = count.fetch_add(1u64) }
+    if count.load() != 8u64 { return -1i32 }
+    par for i in 3usize..3usize { let _ = count.fetch_add(100u64) }
+    count.load().to_i32()
+}

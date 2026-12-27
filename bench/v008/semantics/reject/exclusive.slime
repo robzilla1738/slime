@@ -1,0 +1,2 @@
+fn inc(mut x: i32) { x += 1 }
+fn f(mut x: i32) { inc(x) }

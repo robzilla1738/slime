@@ -70,6 +70,30 @@ const server = spawn(
       document.querySelector("#winner").textContent.startsWith("Point #"),
     );
     assert(await page.locator("#reserve").isDisabled());
+    await page.locator("#mode").selectOption("cpu");
+    await page.locator("#timing").filter({ hasText: /^CPU ·/ }).waitFor();
+    const reference = await page.locator("#winner").textContent();
+    await page.locator("#mode").selectOption("workers");
+    await page.locator("#timing").filter({ hasText: /^WORKERS ·/ }).waitFor();
+    assert.equal(await page.locator("#winner").textContent(), reference);
+    assert.match(await page.locator("#bytes").textContent(), /workers/);
+    if (process.argv.includes("--incident")) {
+      await page.getByText("Incorrect write", { exact: true }).waitFor();
+      await page.getByText("Copy map", { exact: true }).click();
+      await page.getByText("Over budget", { exact: true }).waitFor();
+      await page.getByText("Fix write", { exact: true }).click();
+      await page.getByText("Checks passed", { exact: true }).waitFor();
+      const href = await page.locator("#download").getAttribute("href");
+      assert.deepEqual(
+        Buffer.from(href.split(",")[1], "base64"),
+        fs.readFileSync(
+          path.resolve(__dirname, "../replay/incident.slimecase"),
+        ),
+      );
+      await page
+        .locator("#incident")
+        .screenshot({ path: path.join(tmp, "replay.png") });
+    }
     assert.deepEqual(errors, []);
     console.log("Dispatch web passed", tmp);
   } finally {

@@ -26,3 +26,17 @@ exports.compare = (command, base, candidate, fixture) =>
       },
     );
   });
+
+// Keep the source JSON unchanged, including event IDs wider than 53 bits.
+exports.inspect = async (command, path) => {
+  const run = require("node:util").promisify(execFile);
+  const {stdout} = await run(command, ["open", path, "--json"], {
+    timeout: 60000,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  const report = JSON.parse(stdout);
+  if (report.format !== "SLMCASE1" || !Array.isArray(report.timeline)) {
+    throw new Error("Incomplete Slime case timeline.");
+  }
+  return stdout;
+};

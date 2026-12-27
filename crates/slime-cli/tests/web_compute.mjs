@@ -506,6 +506,38 @@ async function browserTest() {
     }
   }
   chooser.destroy();
+
+  // Lose a separate real device immediately after submitting the first GPU
+  // calibration. The successful CPU retry must use the original arguments.
+  const disposable = await (await navigator.gpu.requestAdapter()).requestDevice();
+  const resilient = await loadAdaptiveCompute("scale", {device:disposable,minGpuCount:1});
+  const numbers = new Float32Array([1,2,3]);
+  const factors = new Float32Array([2,3,4]);
+  await resilient.runSteps(3,2,numbers,factors);
+  let submitted = false;
+  const submit = disposable.queue.submit.bind(disposable.queue);
+  disposable.queue.submit = commands => {
+    submit(commands);
+    submitted = true;
+    numbers.fill(-1);
+    disposable.destroy();
+  };
+  const replayed = await resilient.runSteps(3,2,numbers,factors);
+  const afterLoss = resilient.lastDecision;
+  if (!submitted || String(new Float32Array(replayed.buffer)) !== "4,18,48" ||
+      afterLoss.backend !== "cpu" || !afterLoss.interrupted ||
+      afterLoss.readbackBytes !== null || afterLoss.snapshotBytes !== 24) {
+    throw Error("adaptive recovery " + JSON.stringify(afterLoss));
+  }
+  resilient.resetDevice(device);
+  numbers.set([1,2,3]);
+  await resilient.runSteps(3,2,numbers,factors);
+  const rejoined = await resilient.runSteps(3,2,numbers,factors);
+  if (resilient.lastDecision.backend !== "gpu" ||
+      String(new Float32Array(rejoined.buffer)) !== "4,18,48") {
+    throw Error("adaptive rejoin failed");
+  }
+  resilient.destroy();
   const integers = await checkIntegerLanes(loadCompute,{backend:"gpu",device});
   const lanes = await checkLanes(loadCompute,{backend:"gpu",device});
   const division = await checkDivision(loadCompute,{backend:"gpu",device});

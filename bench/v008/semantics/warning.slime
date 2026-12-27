@@ -1,0 +1,3 @@
+fn ignored(ch: Chan<i32>) { ch.try_send_owned(1i32) }
+fn forwarded(ch: Chan<i32>) -> bool { ch.send(2i32) }
+fn deliberate(ch: Chan<i32>) { let _ = ch.send(3i32) }

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import select
+import socket
 import sqlite3
 import subprocess
 import tempfile
@@ -153,8 +154,44 @@ def crash(tmp):
         verify_rows(db, (0, 1), [(1, 0)], [(1, "reserved")])
 
 
+def snapshot_stream(db, port):
+    with closing(sqlite3.connect(db, timeout=1)) as writer:
+        writer.row_factory = sqlite3.Row
+        rows = writer.execute("SELECT id,x,y,capacity,version FROM points ORDER BY id")
+        points = [dict(row) for row in rows]
+        encoded = json.dumps({"points": points}, separators=(",", ":")).encode()
+
+        # Stop reading after the first page. A WAL writer must be able to commit
+        # while the service is backpressured, without changing the last page.
+        with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as client:
+            client.connect()
+            client.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+            client.request("GET", "/points", headers={"Origin": ORIGIN})
+            with client.getresponse() as response:
+                assert response.status == 200 and response.chunked
+                assert response.getheader("Access-Control-Allow-Origin") == ORIGIN
+                first = response.read(128)
+                tail = points[-1]
+                writer.execute("UPDATE points SET version=1 WHERE id=?", (tail["id"],))
+                writer.commit()
+                assert first + response.read() == encoded
+        tail["version"] = 1
+        assert request(port, "points") == (200, json.dumps({"points": points}, separators=(",", ":")).encode())
+        writer.execute("UPDATE points SET version=0 WHERE id=?", (tail["id"],))
+        writer.commit()
+
+        # Abort a read and demand a clean retry from the same service.
+        with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as client:
+            client.request("GET", "/points")
+            with client.getresponse() as response:
+                assert response.read(128) == encoded[:128]
+        assert request(port, "points") == (200, encoded)
+        assert request(port, "points", origin="https://example.org")[0] == 403
+
+
 def large_fixture(db):
     with server(db, large=True) as (_, port):
+        snapshot_stream(db, port)
         status, raw = request(port, "points")
         assert status == 200
         points = json.loads(raw)["points"]
@@ -179,4 +216,4 @@ if __name__ == "__main__":
         crash(tmp)
         print("PASS five process-death boundaries, restart and independent SQLite inspection")
         large_fixture(tmp / "large.sqlite")
-        print("PASS 100,003-point fixture and independent ranking")
+        print("PASS exact streamed snapshot across a WAL write, disconnect/retry, CORS and independent ranking on 100,003 points")

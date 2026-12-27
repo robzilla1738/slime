@@ -1,4 +1,4 @@
-import { check } from "./checks.mjs";
+import { check, checkWorkers } from "./checks.mjs";
 import { createDispatch } from "./index.mjs";
 import assert from "node:assert/strict";
 import { browser } from "./browser.mjs";
@@ -12,6 +12,53 @@ await assert.rejects(d.search([p, p], q), RangeError);
 await d.destroy();
 await assert.rejects(d.search([p], q), /destroyed/);
 console.log(await check("cpu"));
+await assert.rejects(createDispatch({ workers: 0 }), RangeError);
+await assert.rejects(createDispatch({ workers: 33 }), RangeError);
+// A denied worker launch must reject rather than silently executing scalar CPU.
+const denial = await createDispatch();
+const original = globalThis.Worker;
+try {
+  globalThis.Worker = class {
+    constructor() {
+      throw Error("test launch denied");
+    }
+  };
+  await assert.rejects(denial.search([p], q, "workers"), /test launch denied/);
+  assert.equal((await denial.search([p], q, "cpu")).id, 1);
+} finally {
+  if (original === undefined) delete globalThis.Worker;
+  else globalThis.Worker = original;
+  await denial.destroy();
+}
+console.log(await check("workers"), await checkWorkers());
+if (process.argv.includes("--web-workers") || process.argv.includes("--gpu")) {
+  const asModule = (source) =>
+    "data:text/javascript;base64," + Buffer.from(source).toString("base64");
+  const kernel = readFileSync(
+    new URL("./generated/kernel.mjs", import.meta.url),
+    "utf8",
+  );
+  const bundled = readFileSync(
+    new URL("./index.mjs", import.meta.url),
+    "utf8",
+  ).replace('"./generated/kernel.mjs"', JSON.stringify(asModule(kernel)));
+  const page = `<script type=module>
+  let result;
+  try{
+    const {checkWorkers}=await import("./checks.mjs");
+    const {createDispatch}=await import(${JSON.stringify(asModule(bundled))});
+    result={web:await checkWorkers(),offlineModule:await checkWorkers(createDispatch)};
+  }catch(e){result={error:e.message,stack:e.stack};}
+  await fetch("/result",{method:"POST",body:JSON.stringify(result)});
+  </script>`;
+  const files = new Map(
+    ["checks.mjs", "index.mjs", "generated/kernel.mjs"].map((f) => [
+      "/" + f,
+      readFileSync(new URL(f, import.meta.url)),
+    ]),
+  );
+  console.log(await browser(page, files));
+}
 if (process.argv.includes("--gpu")) {
   const page = `<script type=module>
     let result;
