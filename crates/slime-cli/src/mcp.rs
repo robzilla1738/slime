@@ -47,8 +47,8 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "slime_context",
-        description: "Return a token-budgeted context slice (def, diagnostics/fixes, types, callers/callees, snippet).",
-        schema_json: r#"{"type":"object","properties":{"target":{"type":"string"},"path":{"type":"string"},"tokens":{"type":"integer"}},"required":["target"]}"#,
+        description: "Return token-budgeted context. Set compile_target for exact API facts, authored docs and a source test.",
+        schema_json: r#"{"type":"object","properties":{"target":{"type":"string"},"path":{"type":"string"},"tokens":{"type":"integer"},"compile_target":{"type":"string","enum":["native","web"]}},"required":["target"]}"#,
         handler: tool_context,
     },
     ToolSpec {
@@ -366,7 +366,10 @@ fn tool_context(args: &JsonValue) -> Result<(String, bool), String> {
         .get("tokens")
         .and_then(JsonValue::as_usize)
         .unwrap_or(2000);
-    let report = gather_context(target, path, tokens)?;
+    let compile_target = args.get("compile_target")
+        .map(|v| crate::context::parse_target(v.as_str().ok_or("compile_target must be a string")?))
+        .transpose()?;
+    let report = gather_context(target, path, tokens, compile_target)?;
     Ok((render_context_json(&report), false))
 }
 

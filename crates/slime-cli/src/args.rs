@@ -66,7 +66,7 @@ pub enum Command {
     Explain(crate::explain::ExplainArgs),
     /// Apply safe, verified machine-applicable fixes (`slime fix <path> [--plan] [--edition 0.4|0.5] [--json]`).
     Fix(crate::fix::FixArgs),
-    /// Token-budgeted semantic context slice (`slime context <symbol|file:line> [--tokens N] [--path DIR|FILE] [--json]`).
+    /// Token-budgeted semantic context slice (`slime context <symbol|file:line> [--tokens N] [--path DIR|FILE] [--target native|web] [--json]`).
     Context(crate::context::ContextArgs),
     /// Embedded Slime Agent Guide (`slime guide [--section TOPIC] [--list] [--json]`).
     Guide(crate::guide::GuideArgs),
@@ -1608,7 +1608,7 @@ Commands:
   ci --plan --base REV [--json]                  Report affected jobs and prerequisites in shadow mode
   fix <file|pkg> [--plan] [--edition 0.4|0.5] [--json]
                                                  Apply safe, verified compiler quick-fixes
-  context <symbol|file:line> [--tokens N] [--path DIR|FILE] [--json]
+  context <symbol|file:line> [--tokens N] [--path DIR|FILE] [--target native|web] [--json]
                                                  Emit token-budgeted semantic context slice
   guide [--section TOPIC] [--list] [--json]      Read embedded Slime Agent Guide (SKILL.md)
   mcp                                            Run zero-dep stdio MCP server (JSON-RPC 2.0)

@@ -345,6 +345,35 @@ pub(super) fn parse_cap_binding(expr: &HirExpr) -> Option<(&str, &HirExpr)> {
     None
 }
 
+/// Explain one shortest path using the same calls and scoped providers as
+/// inference. Only diagnostics pay for the walk. Visit recursive helpers once.
+pub(super) fn requirement_path(hir: &HirModule, start: DefId, cap: &str) -> Option<String> {
+    use std::collections::VecDeque;
+    let mut parents = HashMap::from([(start, None)]);
+    let mut pending = VecDeque::from([start]);
+    while let Some(id) = pending.pop_front() {
+        let Some(f) = hir.fns.get(&id) else { continue };
+        let scan = Scan::function(hir, f);
+        if scan.direct.contains(cap) {
+            let mut names = vec![f.name.as_str()];
+            let mut at = id;
+            while let Some(parent) = parents[&at] {
+                names.push(hir.fns[&parent].name.as_str());
+                at = parent;
+            }
+            names.reverse();
+            return Some(names.join(" -> "));
+        }
+        for (next, provided) in scan.callees {
+            if !provided.contains(cap) && !parents.contains_key(&next) {
+                parents.insert(next, Some(id));
+                pending.push_back(next);
+            }
+        }
+    }
+    None
+}
+
 /// Builds a machine-applicable `E0315` diagnostic suggesting inserting `uses { Cap }` on a `pub fn`.
 pub(super) fn missing_pub_cap_diagnostic(f: &HirFn, cap: &str, call_span: Span) -> Diagnostic {
     let mut diag = Diagnostic::error(format!(

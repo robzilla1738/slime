@@ -7505,17 +7505,30 @@ impl<'a> Checker<'a> {
     }
 
     fn require_callee_caps(&mut self, def_id: DefId, declared: &[String], span: Span) {
-        self.require_capabilities(&self.callee_caps(def_id, declared), span);
+        self.require_call_caps(&self.callee_caps(def_id, declared), span, Some(def_id));
     }
 
     fn require_capabilities(&mut self, required: &[String], span: Span) {
+        self.require_call_caps(required, span, None);
+    }
+
+    fn require_call_caps(&mut self, required: &[String], span: Span, callee: Option<DefId>) {
         for cap in required {
             if !self.active_caps.contains(cap) {
                 if !self.in_step {
                     if let Some(fid) = self.current_fn_id {
                         if let Some(f) = self.hir.fns.get(&fid) {
                             if f.vis.is_pub() || f.attrs.export.is_some() {
-                                self.diagnostics.push(t11::missing_pub_cap_diagnostic(f, cap, span));
+                                let mut diag = t11::missing_pub_cap_diagnostic(f, cap, span);
+                                if let Some(path) = callee.and_then(|id| {
+                                    t11::requirement_path(self.hir, id, cap)
+                                }) {
+                                    diag = diag.with_help(format!(
+                                        "capability path for `{cap}` from the public boundary is {} -> {path}",
+                                        f.name
+                                    ));
+                                }
+                                self.diagnostics.push(diag);
                                 continue;
                             }
                         }

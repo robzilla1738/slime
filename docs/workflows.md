@@ -56,6 +56,65 @@ For a package you are editing, try `slime test PATH --plan --json`. It runs ever
 
 For a compiler error, run `slime context path/to/file.slime:42 --json` or call `slime_context` over MCP. Follow `diagnostic_sites` from the failing expression to the operation that imposed the requirement. For example, Slime can point from an aliased callback to a channel send inside the helper. [See the tested cases and limits](v0.6-report.md#higher-order-aliases-capability-inference-and-agent-diagnostics).
 
+## Look up a declaration for the target you build
+
+From the checkout, ask for Dispatch's scoring function and run its package tests.
+
+```sh
+slime context dispatch_score.score --target native --path packages/dispatch_score --json
+slime test packages/dispatch_score --all --fresh --no-record
+```
+
+Use `--target web` when the web graph chooses different dependencies. Over
+MCP, pass `target` for the symbol and `compile_target` for `native` or
+`web`. Omitting the compilation target keeps the original schema.
+An explicit target selects schema 2. For ambiguous names, use a package
+qualifier or a source path and line number from the diagnostic.
+
+The `api` record includes the exact function header, attributes, UTF-8 byte
+range (end exclusive), source SHA-256 and local loaded graph digest. It also
+includes the checker’s parameter modes, explicit return sources, required
+capabilities and `@no_alloc` flag when available. A false flag does not
+establish that the function allocates. Paths enter the graph digest, so it
+can change when a checkout moves. Reload after edits or a target change.
+
+`api.docs` comes from source doc comments. `api.example` contains a
+same-file test that references the declaration. For `score`, look for the
+tie between points 7 and 11 and check both argument orders of `best`.
+The lookup itself never executes a test. Missing documentation and examples
+are null. With a very small token budget the entire `api` record can be
+null and `truncated` will be true. Raise `--tokens` to see the full record.
+
+### Trace a capability through private helpers
+
+In the 0.0.8 checkout, private helpers infer their effects. A public
+function must declare the capabilities it exposes. Remove the `uses`
+clause from this example to see E0315 and the path
+`sample -> nested -> now`. The suggested edit restores the declaration.
+
+```slime
+fn now() -> u64 { Clock.now_ns() }
+fn nested() -> u64 { now() }
+pub fn sample() -> u64 uses { Clock } { nested() }
+```
+
+Use a fixed frame delta in simulation tests.
+
+```slime
+fn delta() -> f32 { Clock.delta_secs() }
+test "frame" {
+    with { Clock.Fixed(dt: 0.25f32) } { assert delta() == 0.25f32 }
+}
+```
+
+`Clock.Fixed` supplies only the frame delta. Calling `Clock.now_ns()`
+inside this block produces E0323. Slime already requires `let mut` to
+reassign a local binding. A mutable binding alone grants no OS access.
+
+The [capability specification](spec/04-capabilities-and-worlds.md)
+describes 0.0.6. In 0.0.8, the checker also recognizes operations such
+as `Net.tcp_connect` and `Fs.open`. Runtime grants still apply.
+
 ## Check a batch of edits
 
 `slime check packages/rate_limiter --watch --json` reports changes automatically. If your tool updates several files together, use `slime check packages/rate_limiter --watch --json --stdin` to control when the checker reads them.
