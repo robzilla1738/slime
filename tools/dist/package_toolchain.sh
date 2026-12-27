@@ -60,22 +60,10 @@ fi
 bash tools/dist/stage-runtime.sh "$data"
 [ -f LICENSE ] && cp LICENSE "${root}/LICENSE"
 
-# Generate SHA256SUMS inside archive root.
-(
-  cd "$root"
-  find . -type f ! -name SHA256SUMS | sort | while read -r rel; do
-    if command -v sha256sum >/dev/null 2>&1; then
-      sha256sum "$rel"
-    else
-      shasum -a 256 "$rel"
-    fi
-  done > SHA256SUMS
-)
-
 out_dir="${work}/out"
 mkdir -p "$out_dir"
 tarball="${out_dir}/${name}.tar.gz"
-tar -czf "$tarball" -C "$work" "$name"
+python3 -B tools/dist/pack_archive.py toolchain "$root" "${SOURCE_DATE_EPOCH:-0}" "$tarball"
 
 size="$(wc -c < "$tarball" | tr -d ' ')"
 mb="$(awk "BEGIN { printf \"%.2f\", ${size} / 1048576 }")"
@@ -166,14 +154,6 @@ fi
 
 if [ -n "$dist_out" ]; then
   archive="${name}.tar.gz"
-  (
-    cd "$out_dir"
-    if command -v sha256sum >/dev/null 2>&1; then
-      sha256sum "$archive"
-    else
-      shasum -a 256 "$archive"
-    fi
-  ) > "$tarball.sha256"
   mkdir -p "$dist_out"
   cp "$tarball" "$tarball.sha256" "$dist_out/"
   echo "RETAINED: $dist_out/$archive and $archive.sha256"
