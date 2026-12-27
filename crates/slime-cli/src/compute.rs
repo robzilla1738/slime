@@ -198,7 +198,7 @@ extern "C" {
             include_str!("../../../runtime/slime-rt-web/slime_adaptive.mjs")
         );
         let adaptive_types = format!(
-            "import type {{ KernelName, ComputeOptions }} from \"./{js_stem}.compute.mjs\";\n{}",
+            "import type {{ KernelName, ComputeOptions }} from \"./{js_stem}.compute.mjs\";\nimport type {{ WorkerRun }} from \"./{js_stem}.compute.workers.mjs\";\n{}",
             include_str!("../../../runtime/slime-rt-web/slime_adaptive.d.mts")
         );
         let workers = format!(

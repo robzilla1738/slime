@@ -1,3 +1,4 @@
+export class WorkerUnavailable extends Error {}
 export interface WorkerRun {
   readonly count: number;
   readonly steps: number;
@@ -20,6 +21,8 @@ export interface WorkerCompute {
   destroy(): Promise<void>;
 }
 export function loadWorkerCompute(name: KernelName, options?: {
+  /** Cancel initialization. Use destroy() to stop a live pool. */
+  signal?: AbortSignal;
   wasm?: BufferSource | WebAssembly.Module;
   workers?: number;
   maxTransferBytes?: number;

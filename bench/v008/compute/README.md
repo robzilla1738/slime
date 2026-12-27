@@ -24,7 +24,7 @@ try {
 }
 ```
 
-Use a pure kernel whose numerical contract permits both backends. The first eligible call measures Wasm. The second tries WebGPU, subject to device support and all four byte limits. Later calls use measured cost and periodic drift probes. Each call returns one result. Zero is a valid ceiling. Negative, fractional and unsafe limits fail at load time.
+Use a pure kernel whose numerical contract permits both backends. The first eligible call measures Wasm. With these options the second tries WebGPU, subject to device support and all four byte limits. Later calls use measured cost and periodic drift probes. Each call returns one result. Zero is a valid ceiling. Negative, fractional and unsafe limits fail at load time.
 
 | Option | What the limit covers |
 | --- | --- |
@@ -33,11 +33,11 @@ Use a pure kernel whose numerical contract permits both backends. The first elig
 | `maxGpuBufferBytes` | Requested sizes of the retained WebGPU buffers, including inputs, output, count, readback and up to 64 sets of step uniforms |
 | `maxReadbackBytes` | Total output bytes mapped for the host across all chunks |
 
-The ceilings constrain eligibility for WebGPU. They do not cap Wasm, process RSS, browser-internal allocations, device padding or pipeline memory. The loader reuses larger buffers for smaller calls. Additional uniform buffers can push a retained pool over budget even when a fresh pool would fit. In that case the operation uses Wasm without increasing the pool. Call `resetDevice` between operations to release the old pool and clear timing history.
+All four ceilings constrain WebGPU eligibility. The snapshot ceiling also constrains optional workers. They do not cap Wasm, process RSS, browser-internal allocations, device padding or pipeline memory. The loader reuses larger buffers for smaller calls. Additional uniform buffers can push a retained pool over budget even when a fresh pool would fit. In that case the operation uses Wasm without increasing the pool. Call `resetDevice` between operations to release the old pool and clear timing history.
 
 Inspect `lastDecision.gpuEstimate` for the proposed snapshot, uploads, readback, buffer bytes, chunk count and rejection reason. Before a device is known, estimates assume only the loader's 16 MiB storage chunk limit. The sidecar recalculates with device limits before submitting GPU work. Actual completed transfers appear as `uploadBytes` and `readbackBytes`. Interrupted GPU transfers are unknown and reported as null. A loss recovery uses the active input snapshot.
 
-`elapsedMs` covers the whole call. `setupMs` isolates first GPU acquisition and compilation. `runMs` includes `snapshotMs` plus `synchronizedMs` on both cold and warm samples. The synchronized interval is host time through completion, including any Wasm retry. These are not hardware shader timestamps.
+`elapsedMs` covers the whole call. `setupMs` isolates worker initialization or first GPU acquisition and compilation. `runMs` includes `snapshotMs` plus `synchronizedMs` on both cold and warm samples. The synchronized interval is host time through completion, including any Wasm retry. These are not hardware shader timestamps.
 
 ## Reproduce
 
@@ -164,8 +164,8 @@ This test measures correctness only.
 
 Every web library built with `--emit-compute` includes a separate worker
 loader, a module worker and TypeScript declarations. Host these beside
-the ordinary compute loader and Wasm module. Only importing and calling
-the worker loader starts threads. The automatic selector is unchanged.
+the ordinary compute loader and Wasm module. The default adaptive policy starts no
+threads. A forced call or explicit adaptive opt-in enables the pool.
 
 ```js
 import { loadWorkerCompute } from "./out/pair.compute.workers.mjs";
@@ -208,3 +208,62 @@ byte limit and one byte below it, verifies three distinct reused threads,
 cancels work and forces one thread to exit. The Chrome integration checks
 an uneven 2/2/3 partition. Run the web compute test in [Reproduce](#reproduce).
 These checks verify distributed execution. OS scheduling and speedup vary.
+
+## Select workers alongside scalar Wasm, SIMD and WebGPU
+
+For repeated calls, opt into worker measurement in the adaptive loader.
+Use a `--simd128` build for the SIMD path and a standalone module for
+workers. The browser loads the two worker modules only if a call reaches
+worker calibration. A Node caller must supply the Wasm bytes or module.
+
+```js
+import { loadAdaptiveCompute } from "./out/pair.compute.auto.mjs";
+
+const map = await loadAdaptiveCompute("times", {
+  simd: true, workers: 3, minWorkerCount: 4096,
+  maxSnapshotBytes: 1 << 20, maxWorkerTransferBytes: 2 << 20,
+  workerTimeoutMs: 30000,
+});
+try {
+  const a = new Float32Array(100003).fill(3);
+  const b = new Float32Array(100003).fill(2);
+  for (let i = 0; i < 5; i++) {
+    const bytes = await map.runSteps(a.length, 2, a, b);
+    console.log(new Float32Array(bytes.buffer)[0], map.lastDecision);
+  }
+} finally {
+  await map.close();
+}
+```
+
+Each call runs one eligible implementation, starting with scalar, SIMD,
+workers and GPU in order. A failed device or worker can trigger a retry.
+After calibration the selector compares measured costs per count and
+step bucket, keeps the incumbent within 10% and rotates drift probes.
+First-use setup is reported separately. A short session may end before
+a pool saves enough time to cover startup.
+
+- `workers` defaults to zero. Set 2–16. The minimum is 4,096 elements by
+  default and always at least one per worker. The transfer and timeout
+  defaults match forced worker mode.
+- `workerEstimate` prices the input partitions, duplicated uniform series,
+  result payload and a separate recovery snapshot. A byte limit or shared
+  input can exclude workers before startup. `workerRejected` includes
+  runtime failures. `workerRun` records completed partitions only.
+- `workersMs` predicts steady-state cost. `runMs` includes the snapshot,
+  worker copies, message transfer, synchronized execution and assembly.
+  A transport failure discards partial results and retries the snapshot
+  on scalar Wasm. The failed attempt and retry stay out of calibration.
+  Worker kernel exceptions propagate to the caller. After transport loss
+  use `await map.resetWorkers()` to permit a fresh probe.
+- During a call, `map.cancel()` requests cancellation. Await the pending
+  promise, which rejects with `AbortError` without publishing a result or
+  decision. Active workers terminate. Submitted GPU work may finish and
+  retained buffers still count toward the budget. Call `destroy()` when
+  idle for synchronous disposal or `await map.close()` to join workers.
+
+Chrome on Apple WebGPU exercised all four paths on the same map. A separate
+[Node test](../../../crates/slime-cli/tests/web_workers.mjs) compares the
+actual choice against measured costs on a 256-step map, kills a worker,
+checks recovery after caller input mutation and verifies kernel errors,
+cancellation and exact transfer limits. No hardware speedup is assumed.

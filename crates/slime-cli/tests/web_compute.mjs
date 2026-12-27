@@ -556,6 +556,30 @@ async function browserTest() {
       times[final.backend] !== Math.min(...Object.values(times))) throw Error("wrong choice " + JSON.stringify(final));
   three.destroy();
 
+  const four = await combined.loadAdaptiveCompute("scale", { device, simd:true, workers:3 });
+  const fourTrace = [];
+  try {
+    for (let i = 0; i < 5; i++) {
+      const result = await four.runSteps(left.length, 2, left, right);
+      const d = four.lastDecision;
+      if (!new Float32Array(result.buffer).every(v => v === 12)
+          || d.eligible.join() !== "cpu,simd,workers,gpu" || d.workerRejected)
+        throw Error("four-way selection " + JSON.stringify(d));
+      if (d.backend === "workers" && (d.workerRun.inputBytes !== left.length * 8
+          || d.workerRun.outputBytes !== left.length * 4 || d.workerRun.ranges.length !== 3
+          || d.snapshotBytes !== left.length * 8 || d.uploadBytes || d.readbackBytes))
+        throw Error("worker transfer accounting " + JSON.stringify(d));
+      fourTrace.push(d.backend);
+    }
+    const d = four.lastDecision;
+    const prices = d.eligible.map(id => d[id + "Ms"]);
+    if (fourTrace.slice(0, 4).join() !== "cpu,simd,workers,gpu" || d.reason !== "measured cost"
+        || !prices.every(Number.isFinite) || d[d.backend + "Ms"] !== Math.min(...prices))
+      throw Error("four-way choice " + JSON.stringify(d));
+  } finally {
+    await four.close();
+  }
+
   // Compare the adaptive sidecar's price to actual WebGPU requests. Step 65
   // uploads another uniform set but must reuse the first 64 buffers.
   const limited = await loadAdaptiveCompute("drive", {device,minGpuCount:1,
@@ -723,7 +747,7 @@ async function browserTest() {
   const result = await scale.run(1, new Float32Array([3]), new Float32Array([-2]));
   if (new Float32Array(result.buffer)[0] !== -6) throw Error("wrong product");
   scale.destroy();
-  return {...stats,rounding,lanes,integers,division,normalization,trace,times};
+  return {...stats,rounding,lanes,integers,division,normalization,trace,times,fourTrace};
 }
 
 if (process.env.SLIME_TEST_CHROME) {
@@ -750,7 +774,7 @@ if (process.env.SLIME_TEST_CHROME) {
     ["/maps.wasm", ["application/wasm", wasm]],
     ["/maps.wgsl", ["text/plain", readFileSync("maps.wgsl")]],
   ]);
-  for (const asset of ["maps.compute.mjs","maps.compute.auto.mjs","maps.wasm","maps.wgsl"]) {
+  for (const asset of ["maps.compute.mjs","maps.compute.auto.mjs","maps.compute.workers.mjs","maps.compute.worker.mjs","maps.wasm","maps.wgsl"]) {
     files.set("/vector/"+asset,[files.get("/"+asset)[0],readFileSync("vector/"+asset)]);
   }
   const { promise, resolve, reject } = Promise.withResolvers();

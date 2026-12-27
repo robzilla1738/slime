@@ -1,7 +1,15 @@
+// The adaptive loader may retry a lost transport, never a kernel exception.
+export class WorkerUnavailable extends Error {}
+
 // A pool admits one logical call at a time, with one outstanding message
 // per worker. A failed or timed out worker closes the entire pool.
 function openWorker(Worker, workerUrl, web, timeoutMs) {
-  const worker = new Worker(workerUrl, { type: "module" });
+  let worker;
+  try {
+    worker = new Worker(workerUrl, { type: "module" });
+  } catch (error) {
+    throw new WorkerUnavailable(error.message, { cause: error });
+  }
   let pending, failure;
   function fail(error) {
     failure = error;
@@ -13,19 +21,19 @@ function openWorker(Worker, workerUrl, web, timeoutMs) {
   }
   if (web) {
     worker.onmessage = event => receive(event.data);
-    worker.onerror = event => fail(new Error(event.message || "Worker failed"));
-    worker.onmessageerror = () => fail(new Error("Invalid worker message"));
+    worker.onerror = event => fail(new WorkerUnavailable(event.message || "Worker failed"));
+    worker.onmessageerror = () => fail(new WorkerUnavailable("Invalid worker message"));
   } else {
     worker.on("message", receive);
-    worker.on("error", fail);
-    worker.on("messageerror", fail);
-    worker.on("exit", code => fail(new Error("Worker exited with code " + code)));
+    worker.on("error", error => fail(new WorkerUnavailable(error.message, { cause: error })));
+    worker.on("messageerror", error => fail(new WorkerUnavailable(error.message, { cause: error })));
+    worker.on("exit", code => fail(new WorkerUnavailable("Worker exited with code " + code)));
   }
   return {
     async send(message, transfers = []) {
       if (failure) throw failure;
       pending = Promise.withResolvers();
-      const timer = setTimeout(() => fail(new Error("Worker deadline exceeded")), timeoutMs);
+      const timer = setTimeout(() => fail(new WorkerUnavailable("Worker deadline exceeded")), timeoutMs);
       try {
         worker.postMessage(message, transfers);
         return await pending.promise;
@@ -42,6 +50,8 @@ function openWorker(Worker, workerUrl, web, timeoutMs) {
 }
 
 export async function loadWorkerCompute(name, options = {}) {
+  const { signal } = options;
+  signal?.throwIfAborted();
   const spec = plans.get(name);
   if (!spec) throw new Error("Unknown Slime kernel " + name);
   const { workers = 2, maxTransferBytes = 64 << 20, timeoutMs = 30000 } = options;
@@ -54,12 +64,12 @@ export async function loadWorkerCompute(name, options = {}) {
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 0x7fffffff)
     throw new RangeError("Expected a positive 31-bit timeoutMs");
   const web = typeof globalThis.Worker === "function";
-  if (!web && !globalThis.process?.versions?.node) throw new Error("Module workers unavailable");
+  if (!web && !globalThis.process?.versions?.node) throw new WorkerUnavailable("Module workers unavailable");
   const Worker = web ? globalThis.Worker : (await import("node:worker_threads")).Worker;
   const path = ext => new URL("./" + encodeURIComponent(stem) + ext, import.meta.url);
   let wasm = options.wasm;
   if (wasm === undefined) {
-    const response = await fetch(path(".wasm"));
+    const response = await fetch(path(".wasm"), { signal });
     if (!response.ok) throw new Error("Wasm download returned " + response.status);
     wasm = await response.arrayBuffer();
   }
@@ -71,13 +81,19 @@ export async function loadWorkerCompute(name, options = {}) {
     closed ??= Promise.all(pool.map(lane => lane.close())).then(() => {});
     return closed;
   }
+  signal?.throwIfAborted();
+  signal?.addEventListener("abort", destroy, { once: true });
   try {
     for (let i = 0; i < workers; i++)
       pool.push(openWorker(Worker, path(".compute.worker.mjs"), web, timeoutMs));
     await Promise.all(pool.map(lane => lane.send({ name, wasm })));
+    signal?.throwIfAborted();
   } catch (error) {
     await destroy();
+    signal?.throwIfAborted();
     throw error;
+  } finally {
+    signal?.removeEventListener("abort", destroy);
   }
 
   const slots = spec.slots.slice(0, -2);

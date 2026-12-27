@@ -9,11 +9,22 @@ export interface AdaptiveGpuEstimate {
   readonly bufferBytes: number;
   readonly rejected: string | null;
 }
-export type AdaptiveBackend = "cpu" | "simd" | "gpu";
+export interface AdaptiveWorkerEstimate {
+  readonly workers: number;
+  readonly snapshotBytes: number;
+  readonly inputBytes: number;
+  readonly outputBytes: number;
+  readonly rejected: string | null;
+}
+export type AdaptiveBackend = "cpu" | "simd" | "workers" | "gpu";
 export interface AdaptiveDecision {
   readonly backend: AdaptiveBackend;
   readonly eligible: readonly AdaptiveBackend[];
   readonly simdRejected: string | null;
+  readonly workerEstimate: AdaptiveWorkerEstimate;
+  readonly workerRejected: string | null;
+  readonly workerRun: WorkerRun | null;
+  readonly workersMs: number | null;
   readonly gpuRejected: string | null;
   readonly simdMs: number | null;
   readonly count: number;
@@ -39,13 +50,27 @@ export interface AdaptiveKernel<D = object> {
   run(count: number, ...views: ArrayBufferView[]): Promise<Uint8Array>;
   runSteps(count: number, steps: number, ...views: ArrayBufferView[]): Promise<Uint8Array>;
   resetDevice(replacement?: D): void;
+  /** Discard an active call. True if cancellation was requested. */
+  cancel(): boolean;
+  /** Re-enable probing after worker loss and forget timing history. */
+  resetWorkers(): Promise<void>;
   destroy(): void;
+  /** Dispose idle resources and await worker termination. */
+  close(): Promise<void>;
 }
 export type AdaptiveOptions<D = object> = Omit<ComputeOptions<D>, "backend"> & {
   /** Include an explicitly compiled SIMD adapter in measured selection. */
   simd?: boolean;
   /** At least four elements. Defaults to four when SIMD is enabled. */
   minSimdCount?: number;
+  /** Opt into a pool of 2–16 workers. Zero (default) disables it. */
+  workers?: number;
+  /** At least one element per worker, default minimum 4096. */
+  minWorkerCount?: number;
+  /** Worker input and output payloads, default 64 MiB. */
+  maxWorkerTransferBytes?: number;
+  /** Per worker startup and execution deadline in milliseconds. */
+  workerTimeoutMs?: number;
   minGpuCount?: number;
   maxReadbackBytes?: number;
   /** Recovery copy of all active input spans on the host. */
