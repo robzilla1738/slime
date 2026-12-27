@@ -189,6 +189,17 @@ static void check_heap_windows(void) {
     char *args[] = {"probe", "--record-out", "windows.slimerun"};
     slime_runtime_record_init(3, args);
     assert(s_rec_enabled);
+    /* Fill past the metadata cap and reuse slots at different sizes.
+     * Pool entries must never masquerade as live application memory. */
+    uint8_t items[HEAP_REUSE_LIMIT + 1];
+    for (size_t i = 0; i < sizeof(items); ++i) slime_runtime_record_alloc(&items[i], 1);
+    for (size_t i = 0; i < sizeof(items); ++i) slime_runtime_record_free(&items[i]);
+    assert(!s_heap_invalid && !s_heap_live && s_heap_spares == HEAP_REUSE_LIMIT);
+    assert(!s_heap_spare->ptr && !s_heap_spare->bytes && !s_heap_spare->birth_seq);
+    slime_runtime_record_alloc(items, 19);
+    assert(s_heap_spares == HEAP_REUSE_LIMIT - 1 && s_heap_live == 19);
+    slime_runtime_record_free(items);
+    assert(s_heap_spares == HEAP_REUSE_LIMIT && !s_heap_live);
     const char *request = "GET / HTTP/1.1\r\nHost: local\r\n\r\n";
     const uint64_t first = (UINT64_C(1) << 32) | 1;
     const uint64_t last = first + 63;

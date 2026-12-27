@@ -253,6 +253,13 @@ static heap_entry_t *s_heap[HEAP_BUCKETS];
 static uint64_t s_heap_live;
 static int s_heap_invalid;
 
+/* Small bounded pool for recorder metadata only. An import can create
+ * hundreds of short-lived allocations. Reuse the detached entries under
+ * s_rec_mu without changing the application's allocator or event stream. */
+#define HEAP_REUSE_LIMIT 128u
+static heap_entry_t *s_heap_spare;
+static size_t s_heap_spares;
+
 /* Dense list protected by s_rec_mu. Connections can outlive many
  * intervals. Retire each interval in constant time on every exit path. */
 static rec_conn_t *s_heap_windows[SLIME_REC_MAX_CONNS + SLIME_REC_MAX_PENDING];
@@ -274,6 +281,12 @@ static heap_entry_t **heap_slot(const void *ptr) {
 }
 
 static void heap_clear_locked(void) {
+    while (s_heap_spare) {
+        heap_entry_t *entry = s_heap_spare;
+        s_heap_spare = entry->next;
+        free(entry);
+    }
+    s_heap_spares = 0;
     for (size_t i = 0; i < HEAP_BUCKETS; ++i) {
         while (s_heap[i]) {
             heap_entry_t *entry = s_heap[i];
@@ -290,8 +303,14 @@ void slime_runtime_record_alloc(const void *ptr, uint64_t bytes) {
     /* Reuse of an outstanding address means a free escaped the observer.
      * Never guess its size or keep reporting after metadata loss. */
     if (!ptr || *slot || bytes > UINT64_MAX - s_heap_live) goto invalid;
-    *slot = malloc(sizeof(**slot));
-    if (!*slot) goto invalid;
+    if (s_heap_spare) {
+        *slot = s_heap_spare;
+        s_heap_spare = s_heap_spare->next;
+        s_heap_spares--;
+    } else {
+        *slot = malloc(sizeof(**slot));
+        if (!*slot) goto invalid;
+    }
     **slot = (heap_entry_t){ptr, bytes, s_rec_seq, NULL};
     s_heap_live += bytes;
     /* On overflow, swap in an already visited entry from the end. */
@@ -332,7 +351,13 @@ void slime_runtime_record_free(const void *ptr) {
                     c->heap_new_live -= entry->bytes;
             }
             *slot = entry->next;
-            free(entry);
+            if (s_heap_spares < HEAP_REUSE_LIMIT) {
+                *entry = (heap_entry_t){.next = s_heap_spare};
+                s_heap_spare = entry;
+                s_heap_spares++;
+            } else {
+                free(entry);
+            }
         }
     }
     pthread_mutex_unlock(&s_rec_mu);
