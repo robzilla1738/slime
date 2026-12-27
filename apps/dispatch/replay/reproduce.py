@@ -1,5 +1,11 @@
 """Run a real retained Dispatch incident against two freshly built candidates."""
 import argparse
+from contextlib import closing
+import http.client
+import os
+import select
+import sqlite3
+import tomllib
 import hashlib
 import json
 from pathlib import Path
@@ -33,6 +39,68 @@ def candidate_source(source, kind):
             raise RuntimeError("Dispatch changed. Review the seeded version fault.")
         source = source.replace(prefix + "1", prefix + increment)
     return source
+
+
+def retained_requests(recording):
+    """Read the replay-approved v2 frame sequence, without copying recorded host headers."""
+    if recording[:8] != b"SLMRUN02":
+        raise ValueError("Expected native v2 recording")
+    offset = 20 + int.from_bytes(recording[8:12], "little")
+    while offset < len(recording):
+        # Frame header contains length, sequence, type, and an integrity field.
+        length = int.from_bytes(recording[offset:offset+4], "little")
+        offset += 22
+        event = json.loads(recording[offset:offset+length])
+        offset += length
+        if event["kind_name"] == "RequestStart":
+            yield event["request_id"], event["payload"]
+
+
+def observe_steps(binary, db, report, contract, recording):
+    """Read each committed state separately from the CLI proof and its resource count."""
+    if hashlib.sha256(binary.read_bytes()).hexdigest() != report["candidate_sha256"]:
+        raise ValueError("Candidate changed since proof")
+    requests = list(retained_requests(recording))
+    if [name for name, _ in requests] != list(contract["response_status"]):
+        raise ValueError("Request order differs from the reviewed incident")
+    env = dict(os.environ, SLIME_GRANT_NET="loopback", SLIME_GRANT_DB=str(db))
+    env.pop("SLIME_RECORD_OUT", None)
+    steps = []
+    args = [binary, "--port", "0", "--db", db]
+    with subprocess.Popen(args, cwd=db.parent, stdout=subprocess.PIPE, env=env) as process:
+        try:
+            if not select.select([process.stdout], [], [], 10)[0]:
+                raise TimeoutError("No loopback port from replay candidate")
+            port = int(process.stdout.readline())
+            if not 1024 < port < 65536:
+                raise ValueError("Candidate did not start")
+            for name, request in requests:
+                if request["method"] != "POST" or request["path"] not in ("/reserve", "/cancel"):
+                    raise ValueError("Unexpected Dispatch operation")
+                with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as client:
+                    client.request("POST", request["path"], request["body"], {"X-Request-Id": name})
+                    with client.getresponse() as reply:
+                        status, body = reply.status, reply.read().decode()
+                original = contract["retry_of"].get(name, name)
+                if (status != contract["response_status"][name] or
+                        body != contract["response_body"][original]):
+                    raise ValueError(f"Unexpected receipt on {name}")
+                with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as reader:
+                    version, capacity = reader.execute("SELECT version,capacity FROM points WHERE id=7").fetchone()
+                expected = contract["after_i64"][f"{name}.points.7.version"]
+                steps.append(dict(name=name, status=status, body=body, version=version,
+                                  expected=expected, capacity=capacity))
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    raise
+    if process.returncode != 0:
+        raise RuntimeError("Observation server failed shutdown")
+    return steps
 
 
 def run(slime, report_path=None, case=CASE):
@@ -80,6 +148,11 @@ def run(slime, report_path=None, case=CASE):
                              within_budget=within_budget, proof=report))
             if not valid:
                 raise RuntimeError(f"Unexpected verdict for {kind}: {report}")
+            if report_path:
+                rows[-1]["steps"] = observe_steps(
+                    output / "dispatch", work / f"{kind}.db", report,
+                    tomllib.loads(contract.decode()), payload[44+len(contract):],
+                )
             print(f'{kind} used {opened} handle opens (limit {budget})')
             print(f'{kind}: {report["verdict"]} — {report["detail"]}', flush=True)
 

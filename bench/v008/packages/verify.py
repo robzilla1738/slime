@@ -229,18 +229,77 @@ def verify(binary, case, root):
             "tampering": "E0221", "offlineRebuild": recovered, "regenerated": True}
 
 
+def registry_yank(binary, case, root):
+    # The credential is ephemeral. Only the public key and a signature over
+    # the immutable package digest are placed in the temporary static index.
+    registry = root / "registry"
+    (registry / "index").mkdir(parents=True)
+    name = case.dependency
+    source = registry / name
+    stage_release(case, source, BASE)
+    upstream = ROOT / "apps" / case.application / "slime.lock"
+    entries = tomllib.loads(upstream.read_text())["package"]
+    sha = next(p["sha256"] for p in entries if p["name"] == name)
+    message = root / "message"
+    message.write_bytes(f"slime-pkg-sig-v1\n{name}\n{BASE}\n{sha}".encode())
+    key = root / "test-only.pem"
+    subprocess.run(["openssl", "genpkey", "-algorithm", "Ed25519", "-out", key], check=True)
+    public = subprocess.check_output(["openssl", "pkey", "-in", key, "-pubout", "-outform", "DER"])
+    # SubjectPublicKeyInfo for an Ed25519 key has the RFC 8410 prefix.
+    assert public[:-32].hex() == "302a300506032b6570032100"
+    pk = public[-32:].hex()
+    signature = subprocess.check_output([
+        "openssl", "pkeyutl", "-sign", "-inkey", key, "-rawin", "-in", message,
+    ]).hex()
+    index = registry / "index" / f"{name}.json"
+    index.write_text(json.dumps({"name": name, "versions": [{
+        "version": BASE, "path": name, "sha256": sha,
+        "ed25519_pubkey": pk, "ed25519_sig": signature,
+    }]}))
+    index_hash = digest(index)
+    spec = f"{name}@{BASE}"
+    add = ["add", spec, "--registry", registry, "--pubkey", pk]
+    original = root / "pinned"
+    stage_client(case, original, BASE)
+    cli(binary, original, *add)
+    lock = (original / "slime.lock").read_bytes()
+    manifest = (original / "slime.toml").read_bytes()
+    assert signature.encode() in lock and pk.encode() in lock
+    cli(binary, root, "yank", spec, "--registry", registry)
+    assert digest(index) == index_hash
+    cli(binary, original, "check", ".", "--locked", "--offline")
+    fresh = root / "fresh"
+    stage_client(case, fresh, BASE)
+    rejection = cli(binary, fresh, *add, status=1)
+    assert "yanked" in rejection and not (fresh / ".slime").exists(), rejection
+    (fresh / "slime.toml").write_bytes(manifest)
+    assert "slime.lock" in cli(binary, fresh, "restore", name, status=1)
+    (fresh / "slime.lock").write_bytes(lock)
+    cli(binary, fresh, "restore", name)
+    cli(binary, fresh, "check", ".", "--locked", "--offline")
+    assert (fresh / "slime.lock").read_bytes() == lock
+    assert (fresh / "slime.toml").read_bytes() == manifest
+    assert digest(fresh / ".slime/vendor" / name / BASE / LIB) == digest(source / LIB)
+    return {"yanked": spec, "freshAddRejected": True, "signedRestore": True}
+
+
 def main():
     if not __debug__:
         raise RuntimeError("Assertions are required")
     parser = argparse.ArgumentParser()
     parser.add_argument("compiler", type=Path, nargs="?", default=ROOT / "target/release/slime")
-    binary = parser.parse_args().compiler.resolve(strict=True)
+    parser.add_argument("--registry-only", action="store_true")
+    args = parser.parse_args()
+    binary = args.compiler.resolve(strict=True)
     compiler_hash = digest(binary)
     with tempfile.TemporaryDirectory(prefix="slime-offline-") as base:
         root = Path(base)
         print(json.dumps({"compiler": compiler_hash, "version": cli(binary, root, "--version")}), flush=True)
         for case in (IMPORTER, DISPATCH):
-            report = verify(binary, case, root / case.dependency)
+            path = root / case.dependency
+            report = registry_yank(binary, case, path / "signed")
+            if not args.registry_only:
+                report.update(verify(binary, case, path))
             print(json.dumps(report, sort_keys=True), flush=True)
     assert digest(binary) == compiler_hash
 

@@ -2,7 +2,8 @@ import { createDispatch } from "../compute/index.mjs";
 
 const $ = (id) => document.getElementById(id);
 const standalone =
-  location.protocol === "file:" || document.documentElement.hasAttribute("data-standalone");
+  location.protocol === "file:" ||
+  document.documentElement.hasAttribute("data-standalone");
 const service = "http://127.0.0.1:8791";
 const compute = await createDispatch();
 const canvas = document.querySelector("canvas");
@@ -138,8 +139,13 @@ async function search() {
       r.readbackBytes.toLocaleString() +
       " B read back";
     if (r.backend === "workers") {
-      $("bytes").textContent = r.workerCount + " workers · " +
-        r.workerInputBytes.toLocaleString() + " B sent · " + r.workerOutputBytes + " B returned";
+      $("bytes").textContent =
+        r.workerCount +
+        " workers · " +
+        r.workerInputBytes.toLocaleString() +
+        " B sent · " +
+        r.workerOutputBytes +
+        " B returned";
     }
     $("reason").textContent = r.reason;
   } catch (e) {
@@ -316,11 +322,48 @@ if ($("evidence")) {
     fixed:
       "The write matches the receipt. Retrying, cancelling and reopening the database preserved the expected state.",
   };
+  const operation = $("operation");
+  const descriptions = {
+    reserve: "The receipt promised version 1 for point #7.",
+    rival: "The slot was full. The second reservation was rejected.",
+    retry: "The server returned the original receipt without booking again.",
+    cancel: "Cancellation restored the slot.",
+    repeat: "Repeating cancellation left the slot available.",
+  };
+  let selected;
+  function showStep(index) {
+    operation.selectedIndex = index;
+    const step = selected.steps[index];
+    const matches = step.version === step.expected;
+    $("previous").disabled = index === 0;
+    $("next").disabled = index === selected.steps.length - 1;
+    $("response").textContent = step.status;
+    $("expected").textContent = step.expected;
+    $("actual").textContent = step.version;
+    $("capacity").textContent = step.capacity;
+    $("receipt").textContent = step.body;
+    $("step-status").textContent =
+      "Point #7 · " + (matches ? "Version matches" : "Version mismatch");
+    $("observed").dataset.match = String(matches);
+    const earlierError = selected.steps
+      .slice(0, index)
+      .some((s) => s.expected !== s.version);
+    $("step-note").textContent =
+      descriptions[step.name] +
+      (matches && earlierError
+        ? " The earlier write error is now hidden."
+        : "");
+  }
+  operation.onchange = () => showStep(operation.selectedIndex);
+  $("previous").onclick = () => showStep(operation.selectedIndex - 1);
+  $("next").onclick = () => showStep(operation.selectedIndex + 1);
   for (const row of comparison.rows) {
     const tab = document.createElement("button");
     tab.textContent = titles[row.kind];
     $("variants").append(tab);
     tab.onclick = () => {
+      selected = row;
+      showStep(operation.selectedIndex);
       for (const item of $("variants").children)
         item.setAttribute("aria-pressed", String(item === tab));
       $("outcome").textContent =

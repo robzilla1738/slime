@@ -102,6 +102,18 @@ fn main() {
             println!("slime {}", env!("CARGO_PKG_VERSION"));
             Ok(0)
         }
+        Command::Yank { name, version, registry } => {
+            slime_pkg::yank_registry_version(registry.as_ref(), &name, &version).map(|()| {
+                println!("yanked {name}@{version}");
+                0
+            })
+        }
+        Command::Restore { name } => {
+            slime_pkg::restore_registry_package(std::path::Path::new("."), &name).map(|path| {
+                println!("{}", path.display());
+                0
+            })
+        }
         Command::Vendor { source, client } => {
             slime_pkg::vendor_package(source.as_ref(), client.as_ref()).map(|path| {
                 println!("{}", path.display());

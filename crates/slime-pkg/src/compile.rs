@@ -135,24 +135,59 @@ fn compile_graph_inner(
     sources: &SourceMap,
     calls: Option<&mut slime_check::DirectCalls>,
 ) -> Result<CompiledPackage, Vec<Diagnostic>> {
-    let lockfile = graph.to_lockfile();
+    let mut lockfile = graph.to_lockfile();
+    let mut registry = std::collections::BTreeSet::new();
+    for package in graph.packages.values() {
+        let manifest = &package.manifest;
+        for (alias, name) in &package.deps {
+            let spec = manifest.target_dependencies.get(&graph.target)
+                .and_then(|deps| deps.get(alias))
+                .or_else(|| manifest.dependencies.get(alias));
+            if spec.is_some_and(|dep| matches!(dep.source, crate::DepSource::Registry { .. })) {
+                registry.insert(name.as_str());
+            }
+        }
+    }
 
-    if options.locked {
+    if options.locked || !registry.is_empty() {
         let lock_path = graph.packages[&graph.root_name].root.join("slime.lock");
         if !lock_path.is_file() {
             return Err(vec![Diagnostic::error(format!(
-                "`--locked` requested but `{}` does not exist",
+                "{} requires `{}` but it does not exist",
+                if options.locked { "`--locked`" } else { "signed registry dependency" },
                 lock_path.display()
             ))
             .with_code("E0220")]);
         }
         let expected = Lockfile::load(&lock_path)
             .map_err(|e| vec![Diagnostic::error(e).with_code("E0220")])?;
-        if let Err(errs) = verify_lockfile_for_target(&lockfile, &expected, options.target) {
-            return Err(errs
-                .into_iter()
-                .map(|m| Diagnostic::error(m).with_code("E0221"))
-                .collect());
+        if options.locked {
+            if let Err(errs) = verify_lockfile_for_target(&lockfile, &expected, options.target) {
+                return Err(errs.into_iter().map(|m| Diagnostic::error(m).with_code("E0221")).collect());
+            }
+        }
+        // An unlocked rebuild may update the client, but cannot turn a
+        // cache copy into a new registry resolution or discard the signature.
+        for package in &mut lockfile.packages {
+            if !registry.contains(package.name.as_str()) {
+                continue;
+            }
+            let pin = expected.packages.iter().find(|p| p.name == package.name);
+            let Some((key, sig)) = pin.filter(|p| p.version == package.version
+                && p.sha256 == package.sha256 && p.source == package.source)
+                .and_then(|p| p.ed25519_pubkey.as_ref().zip(p.ed25519_sig.as_ref()))
+            else {
+                return Err(vec![Diagnostic::error(format!(
+                    "missing matching signed lock entry for registry dependency `{}`; use `slime add`",
+                    package.name
+                )).with_code("E0221")]);
+            };
+            if !options.locked {
+                crate::verify_package_signature(key, &package.name, &package.version, &package.sha256, sig)
+                    .map_err(|error| vec![Diagnostic::error(error).with_code("E0221")])?;
+            }
+            package.ed25519_pubkey = Some(key.clone());
+            package.ed25519_sig = Some(sig.clone());
         }
     }
 

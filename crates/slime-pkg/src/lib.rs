@@ -17,7 +17,7 @@ mod trust;
 mod upgrade;
 mod vendor;
 
-pub use add::{add_package, AddRequest, AddResult};
+pub use add::{add_package, restore_registry_package, yank_registry_version, AddRequest, AddResult};
 pub use ed25519::{
     decode_hex_exact, ed25519_verify, encode_hex, package_signature_message, sha512,
     verify_package_signature, Ed25519Keypair,

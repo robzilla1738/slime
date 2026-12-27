@@ -227,3 +227,70 @@ li span {
 #hashes {
   overflow-wrap: anywhere;
 }
+#incident .bar {
+  padding: 0;
+}
+#variants {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: stretch;
+}
+#variants [aria-pressed="true"] {
+  color: var(--card);
+  background: var(--accent);
+  border-color: var(--accent);
+}
+#variants button {
+  padding-inline: 5px;
+}
+#incident summary {
+  cursor: pointer;
+}
+.timeline {
+  container-type: inline-size;
+  background: var(--bg);
+  border-radius: 12px;
+  padding: 14px;
+  display: grid;
+  gap: 14px;
+}
+.step-controls {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 10px;
+}
+.step-controls :is(button, select) {
+  border-color: var(--muted);
+}
+#observed dl {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin: 10px 0;
+}
+#observed dt {
+  color: var(--muted);
+  font-size: 13px;
+}
+#observed dd {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+#observed[data-match="false"] :is(#actual, #step-status) {
+  color: var(--hot);
+}
+#receipt {
+  overflow-wrap: anywhere;
+}
+@container (max-width: 460px) {
+  .step-controls,
+  #observed dl {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  #operation {
+    grid-column: 1/-1;
+    grid-row: 1;
+  }
+}

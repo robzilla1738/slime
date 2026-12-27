@@ -152,6 +152,7 @@ function workerPool(limit, best) {
   }
   return {
     destroy: clear,
+    contains: (data) => data === resident,
     async run(data, uniform, stats) {
       const n = data.length / 5;
       const count = Math.min(n, limit);
@@ -328,7 +329,12 @@ async function createGPU() {
   };
 }
 
-export async function createDispatch({ workers = 4 } = {}) {
+export async function createDispatch({
+  workers = 4,
+  autoWorkers = false,
+} = {}) {
+  if (typeof autoWorkers !== "boolean")
+    throw new TypeError("autoWorkers must be boolean");
   if (!Number.isInteger(workers) || workers < 1 || workers > 32)
     throw new RangeError("workers must be between 1 and 32");
   const score = await loadCompute("score", { backend: "cpu", wasm });
@@ -339,38 +345,57 @@ export async function createDispatch({ workers = 4 } = {}) {
     queue = Promise.resolve();
   const snapshots = new WeakMap();
   const timings = new Map();
-  let retryAfter = 0;
+  let retryAfter = 0,
+    workerRetryAfter = 0;
   async function execute(data, uniform, mode, start) {
     if (destroyed) throw Error("Dispatch destroyed");
     const transfers = { uploadBytes: 0, readbackBytes: 0 };
     const n = data.length / 5;
     const bucket =
-      Math.ceil(Math.log2(n)) + (gpu?.contains(data) ? ":resident" : ":upload");
+      Math.ceil(Math.log2(n)) +
+      (gpu?.contains(data) ? ":resident" : ":upload") +
+      (autoWorkers && pool?.contains(data) ? ":worker-resident" : "");
     if (!timings.has(bucket)) timings.set(bucket, {});
     const samples = timings.get(bucket);
+    const rejected = {};
+    const now = performance.now();
+    if (!globalThis.navigator?.gpu) rejected.gpu = "WebGPU unavailable";
+    else if (now < retryAfter) rejected.gpu = "GPU recovery cooldown";
+    else if (n < 4096) rejected.gpu = "small batch";
+    if (!autoWorkers) rejected.workers = "worker calibration disabled";
+    else if (workers < 2) rejected.workers = "single lane";
+    else if (now < workerRetryAfter)
+      rejected.workers = "worker recovery cooldown";
+    else if (n < 4096) rejected.workers = "small batch";
+    const eligible = ["cpu", "gpu", "workers"].filter((key) => !rejected[key]);
     const prediction = {
       cpuMs: samples.cpu ?? null,
       gpuMs: samples.gpu ?? null,
+      workersMs: samples.workers ?? null,
+      autoEligible: eligible,
+      autoRejected: rejected,
       bucket,
     };
     let reason = "forced";
     let backend = mode;
     if (mode === "auto") {
-      if (!globalThis.navigator?.gpu || n < 4096) {
+      const unseen = eligible.find((key) => samples[key] === undefined);
+      if (eligible.length === 1) {
         backend = "cpu";
-        reason = n < 4096 ? "small batch" : "WebGPU unavailable";
-      } else if (performance.now() < retryAfter) {
-        backend = "cpu";
-        reason = "GPU recovery cooldown";
-      } else if (samples.cpu === undefined || samples.gpu === undefined) {
-        backend = samples.cpu === undefined ? "cpu" : "gpu";
+        reason = n < 4096 ? "small batch" : rejected.gpu;
+      } else if (unseen) {
+        backend = unseen;
         reason = "calibration";
       } else {
-        const threshold = samples.last === "gpu" ? 1.1 : 0.9;
-        backend = samples.gpu < samples.cpu * threshold ? "gpu" : "cpu";
+        const fastest = eligible.reduce((a, b) =>
+          samples[b] < samples[a] ? b : a,
+        );
+        const last = eligible.includes(samples.last) ? samples.last : fastest;
+        backend = samples[fastest] < samples[last] * 0.9 ? fastest : last;
         reason = "measured batch cost";
       }
     }
+    prediction.selected = backend;
     let rank;
     let started = performance.now();
     let calibrating = false;
@@ -396,14 +421,24 @@ export async function createDispatch({ workers = 4 } = {}) {
       }
     }
     if (backend === "workers") {
-      pool ??= workerPool(workers, best);
-      rank = await pool.run(data, uniform, transfers);
+      try {
+        pool ??= workerPool(workers, best);
+        rank = await pool.run(data, uniform, transfers);
+        workerRetryAfter = 0;
+      } catch (error) {
+        timings.clear();
+        workerRetryAfter = performance.now() + 1000;
+        if (mode === "workers") throw error;
+        started = performance.now();
+        backend = "cpu";
+        reason = "worker fallback: " + error.message;
+      }
     }
     if (backend === "cpu") rank = await reduceCPU(score, best, data, uniform);
     if (destroyed) throw Error("Dispatch destroyed");
     const elapsedMs = performance.now() - start;
     const computeMs = performance.now() - started;
-    if (backend !== "workers") {
+    if (mode === "auto") {
       samples[backend] =
         samples[backend] === undefined
           ? computeMs

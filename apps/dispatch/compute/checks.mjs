@@ -160,3 +160,42 @@ export async function checkWorkers(factory = createDispatch) {
     await d.destroy();
   }
 }
+
+// Use an independently computed winner across equally ranked shards.
+export async function checkAutoWorkers(factory = createDispatch) {
+  const d = await factory({ workers: 3, autoWorkers: true });
+  try {
+    const points = Array.from({ length: 8193 }, (_, i) => ({
+      x: 12,
+      y: 11,
+      capacity: 1,
+      id: 8193 - i,
+    }));
+    const snapshot = d.prepare(points);
+    const trace = [];
+    for (let i = 0; i < 10; ++i) {
+      const row = await d.search(snapshot, { x: 12, y: 11, radius: 0 });
+      if (
+        row.id !== 1 ||
+        row.distanceSquared !== 0 ||
+        row.backend !== row.prediction.selected
+      )
+        throw Error("Automatic ranking mismatch " + JSON.stringify(row));
+      trace.push(row);
+    }
+    const last = trace.at(-1);
+    if (
+      last.reason !== "measured batch cost" ||
+      !trace.some(
+        (row) => row.backend === "workers" && row.workerInputBytes === 48,
+      ) ||
+      !last.prediction.autoEligible.every((key) =>
+        Number.isFinite(last.prediction[key + "Ms"]),
+      )
+    )
+      throw Error("Incomplete multicore calibration " + JSON.stringify(trace));
+    return trace.map((row) => row.backend);
+  } finally {
+    await d.destroy();
+  }
+}

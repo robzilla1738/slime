@@ -1,4 +1,4 @@
-import { check, checkWorkers } from "./checks.mjs";
+import { check, checkWorkers, checkAutoWorkers } from "./checks.mjs";
 import { createDispatch } from "./index.mjs";
 import assert from "node:assert/strict";
 import { browser } from "./browser.mjs";
@@ -15,7 +15,8 @@ console.log(await check("cpu"));
 await assert.rejects(createDispatch({ workers: 0 }), RangeError);
 await assert.rejects(createDispatch({ workers: 33 }), RangeError);
 // A denied worker launch must reject rather than silently executing scalar CPU.
-const denial = await createDispatch();
+console.log("Automatic workers", await checkAutoWorkers());
+const denial = await createDispatch({ autoWorkers: true });
 const original = globalThis.Worker;
 try {
   globalThis.Worker = class {
@@ -23,6 +24,18 @@ try {
       throw Error("test launch denied");
     }
   };
+  const batch = denial.prepare(
+    Array.from({ length: 4097 }, (_, id) => ({ ...p, id })),
+  );
+  await denial.search(batch, q);
+  const fallback = await denial.search(batch, q);
+  assert.equal(fallback.id, 0);
+  assert.equal(fallback.backend, "cpu");
+  assert.match(fallback.reason, /worker fallback: test launch denied/);
+  assert.equal(
+    (await denial.search(batch, q)).prediction.autoRejected.workers,
+    "worker recovery cooldown",
+  );
   await assert.rejects(denial.search([p], q, "workers"), /test launch denied/);
   assert.equal((await denial.search([p], q, "cpu")).id, 1);
 } finally {
@@ -45,9 +58,9 @@ if (process.argv.includes("--web-workers") || process.argv.includes("--gpu")) {
   const page = `<script type=module>
   let result;
   try{
-    const {checkWorkers}=await import("./checks.mjs");
+    const {checkWorkers,checkAutoWorkers}=await import("./checks.mjs");
     const {createDispatch}=await import(${JSON.stringify(asModule(bundled))});
-    result={web:await checkWorkers(),offlineModule:await checkWorkers(createDispatch)};
+    result={automatic:await checkAutoWorkers(createDispatch),web:await checkWorkers(),offlineModule:await checkWorkers(createDispatch)};
   }catch(e){result={error:e.message,stack:e.stack};}
   await fetch("/result",{method:"POST",body:JSON.stringify(result)});
   </script>`;

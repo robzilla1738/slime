@@ -1,6 +1,6 @@
 # Replay a missed reservation error
 
-From the installation directory, run the following command. It needs Python 3, the native Slime toolchain and the SQLite command-line tool.
+From the installation directory, run the following command. It needs Python 3.11 or later, the native Slime toolchain and the SQLite command-line tool.
 
 ```sh
 python3 share/slime/apps/dispatch/replay/reproduce.py
@@ -20,7 +20,9 @@ env SLIME_BIN=(command -v slime) bash apps/dispatch/compute/build.sh
 node apps/dispatch/bundle.mjs target/dispatch/proof.json
 ```
 
-Open `target/dispatch/index.html` and select **Copy map**, then **Fix write**. To reproduce the verdicts independently, rerun the script with a trusted compiler.
+Open `target/dispatch/index.html` with the network disabled. Select **Receipt only** and compare the response body with the stored version. Use **Next** through the rival request and retry. At cancellation the versions agree again, even though the earlier write was wrong. **Back** returns to the mismatch. The request selector jumps directly to any of the five operations. Switching to **Copy map** or **Fix write** keeps the same step selected. The handle limit applies to the entire replay.
+
+With `--report`, the script checks the binary digest against the CLI proof, then starts a separate run of that candidate on a fresh loopback database. It reads the five operations from the retained recording in order, compares each response to the reviewed contract and opens a read-only SQLite connection after every response to observe point 7. The browser displays those observations alongside the original proof verdict. Stepping through a recording does not rerun the service. Regenerate older reports that lack the per-request evidence.
 
 ## Inspect or rerun
 

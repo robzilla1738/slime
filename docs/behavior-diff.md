@@ -83,6 +83,8 @@ The [application test](../bench/v06/diff/run.py) inserts 192 rejected requests a
 
 The JSON from `slime diff`, the `slime_diff` MCP tool and **Slime: Compare Saved File Against Baseline** in VS Code includes an advisory `impact` object. It compares both verified modules, walks callers in the old and new direct-call graphs and reports unresolved indirect calls. The function summaries include parameter and return types, capability requirements, shared and mutable return origins, source byte ranges, GPU eligibility and allocation restrictions.
 
+Use `inputs_before` and `inputs_after` to check BLAKE3 digests of the source snapshot and each embedded input. The file name in a function's `location` is the package-relative logical name, or `input.slime` for a standalone file. Line and Unicode scalar column start at one. The byte range is zero-based with an exclusive end. A missing source span gives a null location. These summaries contain neither asset bytes nor their filesystem paths.
+
 Inspect `layout_changes` when named records change. Each side describes native, Wasm32, std140 and std430 sizes, alignment and field offsets. A null layout means the representation is unavailable. If a layout changes, the advisory set includes every local function. Function bodies may refer to unchanged type IDs even when a field moves. Duplicate display names and ambiguous edges are reported conservatively. A matching observation is not a compatibility guarantee. The impact report never authorizes test reuse.
 
 ## Keeping an HTTP incident

@@ -186,7 +186,7 @@ mod impact;
 mod regression;
 use crate::program_inputs::Source;
 
-fn load(path: &str) -> Result<(Module, String, Source), String> {
+fn load(path: &str, files: &mut SourceMap) -> Result<(Module, String, Source), String> {
     if let Some(dir) = resolve_package_dir(path) {
         let pkg = compile_package_with_sources(
             &dir,
@@ -196,7 +196,7 @@ fn load(path: &str) -> Result<(Module, String, Source), String> {
                 locked: false,
                 offline: true,
             },
-            &mut SourceMap::new(),
+            files,
         )
         .map_err(|errors| {
             errors
@@ -213,6 +213,7 @@ fn load(path: &str) -> Result<(Module, String, Source), String> {
     } else {
         let text = read_source(path)?;
         let mir = compile_verified_mir(path, &text)?;
+        files.add_file("input.slime", text.clone());
         let hash = blake3::hash(&crate::program_inputs::identity(&mir, text.as_bytes()));
         Ok((mir, hash.to_string(), Source::File(path.to_owned(), text)))
     }
@@ -560,8 +561,10 @@ impl DiffArgs {
             .map(|l| l.split_whitespace().collect())
             .collect::<Vec<_>>();
         let case = Case::parse(&rows)?;
-        let (base, base_hash, original) = load(&self.base)?;
-        let (candidate, candidate_hash, proposed) = load(&self.candidate)?;
+        let mut original_files = SourceMap::new();
+        let mut proposed_files = SourceMap::new();
+        let (base, base_hash, original) = load(&self.base, &mut original_files)?;
+        let (candidate, candidate_hash, proposed) = load(&self.candidate, &mut proposed_files)?;
         let mut report = Report::default();
         report.missing = report.compare(&case, &base, &candidate).err();
         let (verdict, code) = report.verdict();
@@ -619,7 +622,10 @@ impl DiffArgs {
             ("case", text(case.name)),
             ("verdict", text(verdict)),
             ("backend", text("vm")),
-            ("impact", impact::report(&base, &candidate)),
+            (
+                "impact",
+                impact::report(&base, &candidate, &original_files, &proposed_files),
+            ),
             ("baseline_blake3", text(&base_hash)),
             ("candidate_blake3", text(&candidate_hash)),
             (

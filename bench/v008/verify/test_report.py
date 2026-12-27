@@ -1,6 +1,6 @@
 """Independent negative controls for raw Dispatch evidence."""
 import unittest
-from report import evaluate, winner
+from report import evaluate, winner, validate_workload
 
 
 class ReportTests(unittest.TestCase):
@@ -10,7 +10,7 @@ class ReportTests(unittest.TestCase):
         self.query = dict(x=10, y=10, radius=1)
         self.config = dict(profile="test", backend="gpu", input_points=3, observations=100,
                            limits=dict(steady_p99_ms=16.67, result_readback_bytes=64))
-        self.samples = [dict(sequence=i, backend="gpu", query=self.query, id=7,
+        self.samples = [dict(sequence=i, backend="gpu", query=self.query, id=7, distance_squared=1,
                              elapsed_ms=1, result_readback_bytes=8) for i in range(100)]
 
     def report(self):
@@ -32,6 +32,24 @@ class ReportTests(unittest.TestCase):
                 self.samples[0][key] = value
                 self.assertEqual(self.report()["verdict"], "fail")
                 self.samples[0][key] = original
+
+    def test_distance_required_even_for_correct_id(self):
+        self.samples[0].pop("distance_squared")
+        self.assertEqual(self.report()["verdict"], "inconclusive")
+        self.samples[0]["distance_squared"] = True
+        self.assertEqual(self.report()["verdict"], "fail")
+        self.samples[0]["distance_squared"] = 2
+        self.assertEqual(self.report()["verdict"], "fail")
+
+    def test_workload_cannot_repeat_an_easy_query(self):
+        points = [dict(id=0, x=0, y=0, capacity=0, closed=True, version=1)]
+        samples = [dict(query=dict(x=113, y=101, radius=0))]
+        validate_workload(points, samples)
+        with self.assertRaises(ValueError):
+            validate_workload(points, samples * 2)
+        points[0]["x"] = 1
+        with self.assertRaises(ValueError):
+            validate_workload(points, samples)
 
     def test_p99(self):
         self.samples[0]["elapsed_ms"] = 30

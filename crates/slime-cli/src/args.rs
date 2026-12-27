@@ -80,6 +80,10 @@ pub enum Command {
     Usage(String),
     /// Print version info.
     Version,
+    /// Mark one local registry release as unavailable for new adds.
+    Yank { name: String, version: semver::Version, registry: String },
+    /// Recover a signed dependency without changing its manifest or lock.
+    Restore { name: String },
     /// Copy a package into a client's offline cache.
     Vendor {
         /// Package source directory.
@@ -517,6 +521,21 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         "-h" | "--help" | "help" => Ok(Command::Help),
         "-V" | "--version" | "version" => Ok(Command::Version),
         "lsp" => Ok(Command::Lsp),
+        "yank" => match rest {
+            [spec, flag, registry] if flag == "--registry" => {
+                let (name, version) = spec.split_once('@').ok_or("expected name@version")?;
+                Ok(Command::Yank {
+                    name: name.to_owned(),
+                    version: version.parse().map_err(|e| format!("invalid version: {e}"))?,
+                    registry: registry.clone(),
+                })
+            }
+            _ => Err("usage: slime yank NAME@VERSION --registry DIR".into()),
+        },
+        "restore" => match rest {
+            [name] => Ok(Command::Restore { name: name.clone() }),
+            _ => Err("usage: slime restore NAME".into()),
+        },
         "vendor" => match rest {
             [source, flag, client] if flag == "--into" => Ok(Command::Vendor {
                 source: source.clone(),
@@ -1553,6 +1572,8 @@ Usage: slime <command> [options]
 
 Commands:
   vendor <package> --into <client>               Install a pinned source package offline
+  yank NAME@VERSION --registry DIR               Withdraw a local registry version from new adds
+  restore NAME                                   Restore an exact signed registry pin from slime.lock
   new <name> [--template app|game|lib|service|dispatch]   Scaffold a new Slime project
   map [--sig] [--path DIR] [glob] [--json]       List packages, files, AST items, and signatures
   explain <E0xxx|E_*|topic> [--json]             Explain a compiler error code or language topic

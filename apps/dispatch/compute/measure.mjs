@@ -25,6 +25,7 @@ async function measure(createDispatch, points, options) {
         query,
         backend: run.backend,
         id: run.id,
+        distance_squared: run.distanceSquared,
         elapsed_ms: run.elapsedMs,
         upload_bytes: run.uploadBytes,
         result_readback_bytes: run.readbackBytes,

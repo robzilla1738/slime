@@ -30,6 +30,7 @@ node apps/dispatch/compute/verify.mjs
 python3 -B apps/dispatch/replay/reproduce.py --slime "$slime"
 if [[ "$mode" == full ]]; then
   python3 -B bench/v007/agent_bench/run.py --cli "$slime" --mode self-test --out "$out/decoys.json"
+  python3 -B bench/v008/cases/history.py --slime "$slime" --out "$out/history.json"
   python3 -B bench/v008/packages/verify.py "$slime"
   python3 -B bench/v008/selection/campaign.py "$slime" "$out/mixed" --jobs 3
   for service in shop w5 dispatch; do

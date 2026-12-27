@@ -71,18 +71,69 @@ const server = spawn(
     );
     assert(await page.locator("#reserve").isDisabled());
     await page.locator("#mode").selectOption("cpu");
-    await page.locator("#timing").filter({ hasText: /^CPU ·/ }).waitFor();
+    await page
+      .locator("#timing")
+      .filter({ hasText: /^CPU ·/ })
+      .waitFor();
     const reference = await page.locator("#winner").textContent();
     await page.locator("#mode").selectOption("workers");
-    await page.locator("#timing").filter({ hasText: /^WORKERS ·/ }).waitFor();
+    await page
+      .locator("#timing")
+      .filter({ hasText: /^WORKERS ·/ })
+      .waitFor();
     assert.equal(await page.locator("#winner").textContent(), reference);
     assert.match(await page.locator("#bytes").textContent(), /workers/);
     if (process.argv.includes("--incident")) {
       await page.getByText("Incorrect write", { exact: true }).waitFor();
+      const operation = page.getByRole("combobox", {
+        name: "Recorded request",
+      });
+      const shot = async (name, width, colorScheme) => {
+        await page.setViewportSize({ width, height: 1300 });
+        await page.emulateMedia({ colorScheme });
+        assert(
+          await page.evaluate(
+            () => document.documentElement.scrollWidth <= innerWidth,
+          ),
+        );
+        await page
+          .locator("#incident")
+          .screenshot({ path: path.join(tmp, name + ".png") });
+      };
+      const read = (id) => page.locator("#" + id).textContent();
+      assert.equal(await read("actual"), "2");
+      assert.equal(await read("expected"), "1");
+      assert(await page.locator("#previous").isDisabled());
+      await shot("incorrect", 1100, "light");
+      await page.locator("#next").focus();
+      await page.keyboard.press("Enter");
+      assert.equal(await read("response"), "409");
+      await page.keyboard.press("Space");
+      assert.equal(await read("response"), "201");
+      assert.equal(await read("receipt"), '{"id":1,"point":7,"version":1}');
+      await page.locator("#next").click();
+      assert.match(await read("step-note"), /hidden/);
+      assert.equal(await read("capacity"), "1");
+      await page.locator("#next").click();
+      assert(await page.locator("#next").isDisabled());
+      await shot("repeat", 390, "dark");
+      await shot("compact", 320, "light");
+      await page.locator("#previous").click();
+      await operation.selectOption({ index: 0 });
       await page.getByText("Copy map", { exact: true }).click();
+      assert.equal(await read("actual"), "1");
+      assert.equal(await read("expected"), "1");
+      await shot("snapshot", 550, "dark");
       await page.getByText("Over budget", { exact: true }).waitFor();
       await page.getByText("Fix write", { exact: true }).click();
       await page.getByText("Checks passed", { exact: true }).waitFor();
+      await page.getByText("Response body", { exact: true }).click();
+      await page.evaluate(() => (document.body.style.zoom = "200%"));
+      await page.locator("#next").focus();
+      await page.locator("#next").hover();
+      await shot("zoom", 1100, "light");
+      assert(await operation.evaluate((e) => e.clientWidth > 210));
+      await page.evaluate(() => (document.body.style.zoom = ""));
       const href = await page.locator("#download").getAttribute("href");
       assert.deepEqual(
         Buffer.from(href.split(",")[1], "base64"),

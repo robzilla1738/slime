@@ -58,3 +58,23 @@ python3 -B apps/dispatch/replay/reproduce.py --case target/origin.slimecase --re
 ```
 
 Compare the case SHA-256 before interpreting the results. Local executable hashes can differ across operating systems. Check the request, row, column, expected and actual values, and measured cleanup. Repeat in the opposite direction.
+
+## Dispatch request ordering, rollback and cancellation
+
+```fish
+python3 -B bench/v008/cases/history.py --out target/v008-dispatch-history.json
+```
+
+The runner uses an existing Slime CLI and compiles eight native development builds in temporary projects. Pass `--slime /path/to/slime` to select another CLI. Run with assertions enabled and choose a fresh report path, or omit `--out` for a console-only run.
+
+Each of five faulty servers records a real HTTP incident. An independent client checks the status and exact receipt bytes after every request. It reopens SQLite after each response and again after shutdown to observe capacity, version, reservation state, the original receipt and the ordered outbox. A separate reader checks the transaction outcome frames. The repaired binary must return the same HTTP observations. Both `prove` and retained `test --offline` must reject the fault at the expected request and accept the repair.
+
+| Fault | First divergence | Repair |
+| --- | --- | --- |
+| A conflicting reservation commits a bad version. The winner’s retry silently restores it. | `rival` stores version 2 instead of 1. | Stage the same write but roll back the conflict. |
+| A retry increments the version early. Cancellation then skips its increment. | `retry` stores version 2 instead of 1. | Let cancellation own the second increment. |
+| A repeated cancellation restores the same slot twice. | `repeat` leaves capacity 2 instead of 1. | Return the existing cancellation result without another update. |
+| Cancellation returns 503 after staging all writes but commits them anyway. | `cancel` leaves capacity 1 instead of 0. | Roll back the capacity, reservation flag and outbox event on both failed attempts. |
+| An extra transaction commits before the normal operation. All observed rows and replies agree. | `reserve` has two commits. | Commit once per successful request. |
+
+The report includes binary, incident, contract and retained-case digests, response body hashes, per-request rows and transaction outcomes. This covers serial HTTP cancellation of reservations on SQLite. Task cancellation, concurrent scheduling, power loss and distributed transactions require separate tests.

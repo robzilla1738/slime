@@ -26,6 +26,20 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def validate_workload(points, samples):
+    """Independently reconstruct the frozen point cloud and query sequence."""
+    for i, point in enumerate(points):
+        expected = dict(id=i, x=i * 129 % 32768, y=i * 31 % 32768,
+                        capacity=i % 5, closed=i % 11 == 0, version=1)
+        if point != expected or type(point["version"]) is not int:
+            raise ValueError(f"wrong input point {i}")
+    for i, row in enumerate(samples):
+        slot = i % 16
+        if row["query"] != dict(x=113 + 1877 * slot, y=101 + 167 * slot,
+                                radius=1536 if slot else 0):
+            raise ValueError(f"wrong query at sample {i}")
+
+
 def evaluate(config, evidence, points):
     if set(config) != {"profile", "backend", "input_points", "observations", "limits"}:
         raise ValueError("invalid workload")
@@ -42,6 +56,7 @@ def evaluate(config, evidence, points):
         raise ValueError("incomplete measurement series")
     missing, failures, durations = set(), [], []
     metrics = {}
+    by_id = {p["id"]: p for p in points}
     expected = {}
     for i, row in enumerate(samples):
         if uint(row["sequence"]) != i:
@@ -57,6 +72,16 @@ def evaluate(config, evidence, points):
             uint(actual)
         if actual != expected[key]:
             failures.append(f"sample {i} expected {expected[key]}, got {actual}")
+        else:
+            distance = None
+            if actual is not None:
+                point = by_id[actual]
+                distance = (point["x"] - key[0])**2 + (point["y"] - key[1])**2
+            if "distance_squared" not in row:
+                missing.add("distance_squared")
+            elif (row["distance_squared"] != distance or
+                  (distance is not None and type(row["distance_squared"]) is not int)):
+                failures.append(f"sample {i} incorrect squared distance")
         for name in limits:
             field = "elapsed_ms" if name == "steady_p99_ms" else name
             value = row.get(field)
@@ -98,8 +123,9 @@ def main():
         for k, v in pins.items():
             if data[k] != v:
                 raise ValueError(f"stale or mismatched {k}")
-        report = evaluate(policy["workloads"][args.workload], data,
-                          json.loads(points, object_pairs_hook=unique))
+        rows = json.loads(points, object_pairs_hook=unique)
+        validate_workload(rows, data["samples"])
+        report = evaluate(policy["workloads"][args.workload], data, rows)
         report.update(**pins, evidence_sha256=digest(raw))
     except (ValueError, TypeError, KeyError, OSError, OverflowError) as exc:
         report = dict(verdict="error", detail=str(exc))

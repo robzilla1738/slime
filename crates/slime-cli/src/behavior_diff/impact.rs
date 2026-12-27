@@ -9,9 +9,70 @@ use slime_mir::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-fn contract(f: Option<&Function>) -> Json {
+use slime_diagnostics::{FileId, SourceMap};
+
+fn location(files: &SourceMap, span: slime_mir::Span) -> Json {
+    let Some(file) = files.get(FileId(span.file)) else {
+        return Json::Null;
+    };
+    let start = span.start as usize;
+    if span.end <= span.start
+        || span.end as usize > file.source().len()
+        || !file.source().is_char_boundary(start)
+    {
+        return Json::Null;
+    }
+    let pos = file.line_col(span.start);
+    object([
+        ("file", text(file.name())),
+        ("line", Json::Number(pos.line as f64)),
+        ("column", Json::Number(pos.column as f64)),
+        ("start_byte", Json::Number(span.start as f64)),
+    ])
+}
+
+// Use the verified snapshot, never a second filesystem read. Avoid embedding
+// generated content or absolute asset paths in diagnostics sent to an agent.
+fn inputs(module: &Module, files: &SourceMap) -> Json {
+    let sources = files
+        .files()
+        .map(|file| {
+            object([
+                ("file", text(file.name())),
+                (
+                    "digest",
+                    text(&blake3::hash(file.source().as_bytes()).to_string()),
+                ),
+            ])
+        })
+        .collect();
+    let assets: BTreeSet<_> = module
+        .asset_inputs()
+        .map(|(span, _, bytes)| (span, blake3::hash(bytes).to_string()))
+        .collect();
+    object([
+        ("sources", Json::Array(sources)),
+        (
+            "embedded",
+            Json::Array(
+                assets
+                    .into_iter()
+                    .map(|(span, digest)| {
+                        object([
+                            ("location", location(files, span)),
+                            ("digest", text(&digest)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+    ])
+}
+
+fn contract(f: Option<&Function>, files: &SourceMap) -> Json {
     let Some(f) = f else { return Json::Null };
     object([
+        ("location", location(files, f.span)),
         ("public", Json::Bool(f.is_pub)),
         (
             "parameters",
@@ -112,7 +173,12 @@ fn changed_layouts(before: &Module, after: &Module) -> Vec<Json> {
         .collect()
 }
 
-pub(super) fn report(before: &Module, after: &Module) -> Json {
+pub(super) fn report(
+    before: &Module,
+    after: &Module,
+    original: &SourceMap,
+    proposed: &SourceMap,
+) -> Json {
     let mut reverse = BTreeMap::<&str, BTreeSet<&str>>::new();
     let mut by_name = BTreeMap::<&str, [Option<&Function>; 2]>::new();
     let mut indirect = BTreeSet::new();
@@ -142,8 +208,8 @@ pub(super) fn report(before: &Module, after: &Module) -> Json {
             affected.insert(name);
             changed.push(object([
                 ("symbol", text(name)),
-                ("before", contract(old)),
-                ("after", contract(new)),
+                ("before", contract(old, original)),
+                ("after", contract(new, proposed)),
             ]));
         }
     }
@@ -175,6 +241,8 @@ pub(super) fn report(before: &Module, after: &Module) -> Json {
             "scope",
             text("advisory MIR changes and direct-call closure only"),
         ),
+        ("inputs_before", inputs(before, original)),
+        ("inputs_after", inputs(after, proposed)),
         ("layout_changes", Json::Array(layouts)),
         ("changed", Json::Array(changed)),
         ("affected", names(affected)),
