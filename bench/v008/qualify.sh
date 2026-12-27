@@ -56,6 +56,9 @@ conformance() {
   python3 -B bench/v008/conformance/float_audit.py "$slime" "$out/float"
   node bench/v008/conformance/mixed.mjs "$slime" "$out/mixed-values" ${extra[@]+"${extra[@]}"}
   python3 -B bench/v008/conformance/mixed_audit.py "$out/mixed-values" ${extra[@]+"${extra[@]}"}
+  python3 -B bench/v008/conformance/channels.py --slime "$slime" --out "$out/channels" ${extra[@]+"${extra[@]}"}
+  python3 -B bench/v008/conformance/channels_audit.py --slime "$slime" --out "$out/channels" \
+    --self-test ${extra[@]+"${extra[@]}"}
 }
 
 mixed_edits() {

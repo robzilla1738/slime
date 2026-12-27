@@ -115,6 +115,10 @@ def check(slime, out):
                     source, store / "slime_store.c", "-lsqlite3", "-o", test], check=True)
     subprocess.run([test], cwd=out, check=True, timeout=10)
 
+    subprocess.run([test, "windows.slimerun"], cwd=out, check=True, timeout=10)
+    subprocess.run([sys.executable, "-B", Path(__file__).with_name("record_windows.py"),
+                    out / "windows.slimerun"], check=True, timeout=10)
+
     for name in ("keepalive", "pipeline"):
         archive = out / f"{name}.slimerun"
         subprocess.run([test, archive.name], cwd=out, check=True, timeout=10)

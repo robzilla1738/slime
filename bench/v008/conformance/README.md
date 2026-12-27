@@ -76,3 +76,29 @@ python3 -B bench/v008/conformance/mixed_audit.py target/conformance-mixed --smok
 These are separate counts from `run.mjs`. Each generated source exports two probes. The full corpus rotates through all six field orders for a mixed integer and binary32 record. The first probe copies a returned record, edits two fields and combines original and edited values. Compare exact result bits with rounding after each operation. The second returns the length and every three-byte chunk of a dynamically assembled UTF-8 string through separate calls, including chunks across code point boundaries. Each variant removes mutability and must produce exactly two E0405 errors at the assignments.
 
 The runner exercises VM, JIT, release C object code and release Wasm. It saves the compiler copy, generated sources, diagnostics, calls and observed values under the output directory. The audit pins the source digests and recomputes expectations from the source with Python binary32 packing and UTF-8 encoding. It checks saved evidence only. To reproduce a discrepancy, retain the output directory and inspect the named module, function and argument. The generated floating values are finite and normal. See the fixed probes above for special values and traps.
+
+## Channels and effect-only parallel loops
+
+Use a fresh output directory for each run. For the short check add
+`--smoke` to both commands.
+
+```fish
+set cli target/release/slime
+set trial (mktemp -d)
+python3 -B bench/v008/conformance/channels.py --slime $cli --out $trial/channels
+python3 -B bench/v008/conformance/channels_audit.py --slime $cli --out $trial/channels --self-test
+```
+
+Every probe combines atomic effects in an empty and a nonempty parallel
+range, an empty queue, a later delivery, a task join and two items drained
+in FIFO order after close. The bounded program runs on VM, JIT, native and
+freestanding Wasm. The second program uses a rendezvous to coordinate the
+producer and consumer. It runs on JIT and native. VM execution and Wasm
+compilation must explicitly refuse parked waits with `E0426`.
+
+Four smoke probes or 64 full probes run per supported path. Count their
+outputs separately from distinct source files. The offline audit checks
+the reviewed source hashes, web exports, binaries, compiler and transcripts
+against independent calculations. Its negative controls alter copies in
+memory. These cases check observable semantics. They cannot show which
+thread ran first or establish a bound on scheduling latency.

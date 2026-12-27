@@ -225,6 +225,7 @@ def recording_event_limits(folder, binary):
 
 
 def recording_policy(folder, binary):
+    command(sys.executable, "-B", BENCH / "cases/record_windows.py", folder / "windows.slimerun")
     for name in ("pipeline", "keepalive"):
         tape = folder / f"{name}.slimerun"
         info = json.loads(command(binary, "open", tape, "--json"), object_pairs_hook=unique)
@@ -430,6 +431,8 @@ def audit(out, binary, mode):
     require(read(mixed / "mixed.json")["compiler"] == compiler, "mixed conformance compiler mismatch")
     command(sys.executable, "-B", BENCH / "conformance/mixed_audit.py", mixed,
             *(["--smoke"] if smoke else []))
+    command(sys.executable, "-B", BENCH / "conformance/channels_audit.py",
+            "--slime", binary, "--out", out / "channels", *(["--smoke"] if smoke else []))
     if not smoke:
         require(not (out / "launch-failures").exists(), "candidate launch failed")
         w5.protocol((out / "order/protocol.log").read_text())

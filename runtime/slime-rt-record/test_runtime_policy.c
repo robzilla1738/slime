@@ -185,7 +185,6 @@ static void check_heap_windows(void) {
     assert(strstr(reply, "\"http_copies\":{\"operations\":1,\"bytes\":3}"));
     slime_runtime_record_net_close(older);
     slime_runtime_record_net_close(newer);
-    on_exit_flush();
 }
 
 static void check_keepalive(const char *output, int pipelined) {
@@ -229,7 +228,8 @@ int main(int argc, char **argv) {
 #ifdef SLIME_RECORD_HEAP
     if (argc == 2) {
         assert(unsetenv("SLIME_RECORD_POLICY") == 0);
-        check_keepalive(argv[1], !strcmp(argv[1], "pipeline.slimerun"));
+        if (!strcmp(argv[1], "windows.slimerun")) check_heap_windows();
+        else check_keepalive(argv[1], !strcmp(argv[1], "pipeline.slimerun"));
         return 0;
     }
 #else
@@ -258,9 +258,6 @@ int main(int argc, char **argv) {
     assert(!s_frames_len && !s_frames_cap && !s_rec_bytes);
     assert(s_rec_dropped_events == 2 && s_rec_dropped_bytes == 49);
 
-#ifdef SLIME_RECORD_HEAP
-    check_heap_windows();
-#endif
     slime_runtime_record_init(3, args);
     assert(s_rec_enabled);
     assert(parse_policy("max_bytes = 48"));
