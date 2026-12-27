@@ -47,6 +47,10 @@ conformance() {
   if [[ "$mode" == smoke ]]; then
     python3 -B bench/v008/conformance/test_conformance_audit.py "$out/conformance"
   fi
+  node bench/v008/conformance/text.mjs "$slime" "$out/text"
+  python3 -B bench/v008/conformance/text_audit.py "$out/text"
+  python3 -B bench/v008/conformance/float_oracle.py "$slime" "$out/float"
+  python3 -B bench/v008/conformance/float_audit.py "$slime" "$out/float"
   node bench/v008/conformance/mixed.mjs "$slime" "$out/mixed-values" ${extra[@]+"${extra[@]}"}
   python3 -B bench/v008/conformance/mixed_audit.py "$out/mixed-values" ${extra[@]+"${extra[@]}"}
 }

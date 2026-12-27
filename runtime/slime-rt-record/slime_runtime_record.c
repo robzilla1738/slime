@@ -435,9 +435,12 @@ static int denies_field(const char *field) {
 
 static int matches_deny_rule(const char *text, size_t len) {
     if (!text || len == 0u) return 0;
-    char *low = (char *)malloc(len + 1u);
+    char local[256];
+    char *low = len < sizeof(local) ? local : (char *)malloc(len + 1u);
     if (!low) return 1;
-    for (size_t i = 0; i < len; i++) low[i] = (char)tolower((unsigned char)text[i]);
+    /* A NUL inside a database blob must not hide the rest from the scan. */
+    for (size_t i = 0; i < len; i++)
+        low[i] = text[i] ? (char)tolower((unsigned char)text[i]) : ' ';
     low[len] = '\0';
     int hit = 0;
     for (size_t j = 0; k_mandatory_deny[j]; j++) {
@@ -448,7 +451,7 @@ static int matches_deny_rule(const char *text, size_t len) {
             if (s_extra_deny[j] && strstr(low, s_extra_deny[j])) { hit = 1; break; }
         }
     }
-    free(low);
+    if (low != local) free(low);
     return hit;
 }
 
@@ -457,17 +460,25 @@ static void record_redacted_field_locked(const char *name, size_t len) {
     add_unique_str(&s_redacted_fields, &s_redacted_len, &s_redacted_cap, name, len);
 }
 
-static void json_escape_append(FILE *fp, const char *s, size_t len) {
-    fputc('"', fp);
+static void json_string_content(FILE *fp, const char *s, size_t len) {
+    size_t start = 0;
     for (size_t i = 0; i < len; i++) {
         unsigned char c = (unsigned char)s[i];
+        if (c >= 0x20u && c != '"' && c != '\\') continue;
+        if (i > start) fwrite(s + start, 1, i - start, fp);
         if (c == '"' || c == '\\') { fputc('\\', fp); fputc((int)c, fp); }
         else if (c == '\n') fputs("\\n", fp);
         else if (c == '\r') fputs("\\r", fp);
         else if (c == '\t') fputs("\\t", fp);
-        else if (c < 0x20u) fprintf(fp, "\\u%04x", c);
-        else fputc((int)c, fp);
+        else fprintf(fp, "\\u%04x", (unsigned)c);
+        start = i + 1;
     }
+    if (len > start) fwrite(s + start, 1, len - start, fp);
+}
+
+static void json_escape_append(FILE *fp, const char *s, size_t len) {
+    fputc('"', fp);
+    json_string_content(fp, s, len);
     fputc('"', fp);
 }
 
@@ -1187,10 +1198,8 @@ static void write_redacted_body_locked(FILE *mem, const uint8_t *body, size_t bo
         fputs("\"<REDACTED>\"", mem);
         return;
     }
-    char *out = NULL;
-    size_t olen = 0u;
-    FILE *b = open_memstream(&out, &olen);
-    if (!b) { fputs("\"<REDACTED>\"", mem); return; }
+    /* Stream only approved spans, escaping once for the containing frame. */
+    fputc('"', mem);
     size_t i = 0u, copy_from = 0u;
     while (i < body_len) {
         if (body[i] != '"') { i++; continue; }
@@ -1201,19 +1210,13 @@ static void write_redacted_body_locked(FILE *mem, const uint8_t *body, size_t bo
         if (colon == body_len || body[colon] != ':' || !redact_key_locked(body + key, i - key - 1)) continue;
         i = colon + 1;
         while (i < body_len && isspace(body[i])) i++;
-        fwrite(body + copy_from, 1, i - copy_from, b);
-        fputs("\"<REDACTED>\"", b);
+        json_string_content(mem, (const char *)body + copy_from, i - copy_from);
+        fputs("\\\"<REDACTED>\\\"", mem);
         i = redacted_value_end(body, body_len, i);
         copy_from = i;
     }
-    fwrite(body + copy_from, 1, body_len - copy_from, b);
-    int failed = ferror(b);
-    if (fclose(b) != 0 || failed || !out) {
-        fputs("\"<REDACTED>\"", mem);
-    } else {
-        json_escape_append(mem, out, olen);
-    }
-    free(out);
+    json_string_content(mem, (const char *)body + copy_from, body_len - copy_from);
+    fputc('"', mem);
 }
 
 void slime_runtime_record_net_accept(uint64_t handle) {

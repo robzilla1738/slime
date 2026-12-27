@@ -238,6 +238,13 @@ def editor_coverage(path, n, compiler):
     # JSON true and 1.0 compare equal to 1 in Python. Neither is a count.
     require(disk == expected and all(type(disk[key]) is type(value) for key, value in expected.items()),
             "multi-file editor coverage mismatch")
+    layout = editor.get("layout")
+    expected_layout = {
+        "count": 16, "missing": 2, "webBuilds": 7,
+        "corpusSha256": "3c0d5324141f821ec830566c3c9df63877805a3a47930902af6c42a632a75eba",
+    }
+    require(layout == expected_layout and all(type(layout[k]) is type(v) for k, v in expected_layout.items()),
+            "layout edit coverage mismatch")
     require(editor["compilerSha256"] == compiler and editor["count"] == 2*n
             and editor["planted"] == n and editor["realImporter"] is True
             and editor["targetEvidence"]["count"] == 10 and editor["targetEvidence"]["webBuilds"] == 6
@@ -354,6 +361,9 @@ def audit(out, binary, mode):
             and report["uniqueSources"] == (45 if smoke else 110013), "conformance mismatch")
     command(sys.executable, "-B", BENCH / "conformance/audit.py", out / "conformance",
             *(["--smoke"] if smoke else []))
+    require(read(out / "text/text.json")["compiler"] == compiler, "text conformance compiler mismatch")
+    command(sys.executable, "-B", BENCH / "conformance/text_audit.py", out / "text")
+    command(sys.executable, "-B", BENCH / "conformance/float_audit.py", binary, out / "float")
     mixed = out / "mixed-values"
     require(read(mixed / "mixed.json")["compiler"] == compiler, "mixed conformance compiler mismatch")
     command(sys.executable, "-B", BENCH / "conformance/mixed_audit.py", mixed,

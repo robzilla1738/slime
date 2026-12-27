@@ -4,7 +4,22 @@
 #include <signal.h>
 #include <sys/resource.h>
 
+static void check_json(void) {
+    const char bytes[] = "text\0API_KEY";
+    assert(matches_deny_rule(bytes, sizeof(bytes) - 1u));
+    const char *payload = "{\"password\":{\"user\":\"abc\"},\"text\":\"a\\n界\"}";
+    char *out = NULL;
+    size_t len = 0;
+    FILE *m = open_memstream(&out, &len);
+    assert(m);
+    write_redacted_body_locked(m, (const uint8_t *)payload, strlen(payload), 0);
+    assert(!fclose(m));
+    assert(!strcmp(out, "\"{\\\"password\\\":\\\"<REDACTED>\\\",\\\"text\\\":\\\"a\\\\n界\\\"}\""));
+    free(out);
+}
+
 int main(void) {
+    check_json();
     char *args[] = {"probe", "--record-out", "prior.slimerun"};
     assert(unsetenv("SLIME_RECORD_POLICY") == 0);
     char *missing[] = {"probe", "--record-out", args[2], "--record-policy"};

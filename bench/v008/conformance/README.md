@@ -1,5 +1,10 @@
 # Slime 0.0.8 source conformance
 
+Both smoke and full qualification also run the [Unicode scalar and ownership](text.md)
+and [exact floating-point](float.md) checks. Their results are separate from the
+generated source counts. The receipt checks both evidence sets against the
+same compiler used for the rest of the campaign.
+
 Run from the checkout with a release CLI, Node 22+ and Clang. Use a new output directory each time.
 
 ```sh

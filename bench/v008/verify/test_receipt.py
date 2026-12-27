@@ -13,6 +13,8 @@ class Evidence(unittest.TestCase):
                     corpusSha256="9c7f869f3848879ae642b6b3a987e5cb5fe58b482329a05a23b90fbdaca93f3e")
         summary = dict(
             compilerSha256="binary", count=2, planted=1, realImporter=True,
+            layout=dict(count=16, missing=2, webBuilds=7,
+                        corpusSha256="3c0d5324141f821ec830566c3c9df63877805a3a47930902af6c42a632a75eba"),
             targetEvidence=dict(count=10, webBuilds=6, diffTargets=["native", "web"]),
             embedded=dict(count=13, missing=1,
                           corpusSha256="2ecc8af81f083db04cc19852f6e2aeafdaa27368f780b648dab7ae03014ac0ee"),
@@ -28,6 +30,10 @@ class Evidence(unittest.TestCase):
                 receipt.editor_coverage(path, 1, "binary")
 
             check(disk=disk)
+            for invalid in (None, {}, dict(summary["layout"], missing=1),
+                            dict(summary["layout"], count=16.0), dict(summary["layout"], webBuilds=6)):
+                with self.assertRaisesRegex(ValueError, "layout edit"):
+                    check(disk=disk, layout=invalid)
             with self.assertRaisesRegex(ValueError, "multi-file"):
                 check()
             for field in disk:
