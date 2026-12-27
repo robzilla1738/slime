@@ -104,7 +104,7 @@ test("save validates both snapshots and atomically replaces source", {timeout:15
   const crlf = "// first\r\n";
   const source = name => join(root, name, "lib.slime");
   const cases = [
-    "late-source", "late-stage",
+    "late-source", "late-stage", "large", "escaped",
     "stable", "contents", "identity", "permissions", "encoding", "sync-failure", "collision",
     "foreign-stage", "stage-only", "linked-stage", "edited-stage", "mode-stage",
   ];
@@ -277,5 +277,24 @@ test("save validates both snapshots and atomically replaces source", {timeout:15
     const dir = join(root, name);
     assert.deepEqual(readdirSync(dir), ["hard-link", "lib.slime"]);
     assert.equal(readFileSync(join(dir, "hard-link"), "utf8"), "// edited\n");
+  });
+
+  await t.test("interleaved bodies, exact UTF-8 capacity and shrinking saves", async () => {
+    const full = "🟩".repeat(65536);
+    const escaped = "\t".repeat(200000);
+    for (const [name, text] of [["large",full], ["escaped",escaped]]) {
+      const bytes = Buffer.byteLength(text);
+      assert.equal(bytes, name === "large" ? project.body.limit : 200000);
+    }
+    await Promise.all([["large",full], ["escaped",escaped]].map(async ([name,text]) => {
+      assert.deepEqual(await save(name, version(original), text), {status:200,body:{version:version(text)}});
+      assert.equal(readFileSync(source(name), "utf8"), text);
+      assert.equal((await post("/open",{id:id(name)})).body.text, text);
+      assert.equal((await save(name, version(text), full+"!")).status, 413);
+      assert.equal(readFileSync(source(name), "utf8"), text);
+      const short = "// " + name;
+      assert.equal((await save(name, version(text), short)).status, 200);
+      assert.equal(readFileSync(source(name), "utf8"), short);
+    }));
   });
 });

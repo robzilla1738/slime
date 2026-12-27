@@ -70,9 +70,16 @@ function sameSnapshot(before, after) {
     after.ctimeNs === before.ctimeNs;
 }
 
-function readBytes(fd, size) {
+// Save and open run synchronously. No borrowed bytes may outlive that
+// call or cross an await. Keep the original and replacement independent
+// through the last byte comparison, then reuse the verification space.
+const original = Buffer.allocUnsafe(limit + 1);
+const replacement = Buffer.allocUnsafe(limit);
+const verification = Buffer.allocUnsafe(limit + 1);
+
+function readBytes(fd, size, storage) {
   if (size > limit) throw new Problem(413,"This file exceeds the 256 KiB limit.");
-  const bytes = Buffer.allocUnsafe(Number(size) + 1);
+  const bytes = storage.subarray(0, Number(size) + 1);
   let used = 0;
   while (used < bytes.length) {
     const count = readSync(fd, bytes, used, bytes.length - used, used);
@@ -83,7 +90,7 @@ function readBytes(fd, size) {
   return bytes.subarray(0, used);
 }
 
-function readSource(path) {
+function readSource(path, storage = original) {
   if (realpathSync(path) !== path) throw new Problem(409, "The path changed. Start a new session.");
   const reuse = resident?.path === path && matchingEntry(path, resident.fd);
   if (reuse) accessSync(path, constants.R_OK);
@@ -91,7 +98,7 @@ function readSource(path) {
   try {
     const stat = fstatSync(fd, {bigint:true});
     if (!stat.isFile() || stat.nlink !== 1n) throw new Problem(409,"Only regular, unlinked source files can be edited.");
-    const bytes = readBytes(fd, stat.size);
+    const bytes = readBytes(fd, stat.size, storage);
     const entry = lstatSync(path, {bigint:true, throwIfNoEntry:false});
     if (!sameSnapshot(stat,entry)) throw new Problem(409, "File changed while reading. Reopen it.");
     if (!reuse) remember(path,fd);
@@ -122,8 +129,9 @@ function save(path, previous, text) {
   const current = readSource(path);
   const {crlf} = decodeSource(current.bytes);
   if (digest(current.bytes) !== previous) throw new Problem(409, "Changed on disk. Copy your edits before reopening this file.");
-  const bytes = Buffer.from(crlf ? text.replaceAll("\n","\r\n") : text);
-  if (bytes.length > limit) throw new Problem(413, "Save exceeds the 256 KiB limit.");
+  const output = crlf ? text.replaceAll("\n","\r\n") : text;
+  if (Buffer.byteLength(output) > limit) throw new Problem(413, "Save exceeds the 256 KiB limit.");
+  const bytes = replacement.subarray(0, replacement.write(output));
   // Keep the inode and its file watches when the verified disk bytes match.
   if (current.bytes.equals(bytes)) return {version:previous};
   // Stage beside this file so replacing it after flush is atomic.
@@ -133,7 +141,7 @@ function save(path, previous, text) {
     writeFileSync(fd,bytes);
     fchmodSync(fd,Number(current.mode & 0o777n));
     fsyncSync(fd);
-    const latest = readSource(path);
+    const latest = readSource(path, verification);
     const sameBytes = latest.bytes.equals(current.bytes);
     if (!sameBytes || !sameSnapshot(current.stat,latest.stat)) {
       // Preserve the validation error for changed bytes that can no longer be edited.
@@ -142,7 +150,7 @@ function save(path, previous, text) {
     }
     const entry = matchingEntry(stage,fd);
     if (entry?.nlink !== 1n || entry.mode !== current.mode || entry.size !== BigInt(bytes.length)
-        || !readBytes(fd, entry.size).equals(bytes)
+        || !readBytes(fd, entry.size, verification).equals(bytes)
         || !sameSnapshot(entry,lstatSync(stage, {bigint:true, throwIfNoEntry:false}))) {
       throw new Problem(409, "Staging file changed during save. Copy your edits before reopening.");
     }
@@ -290,7 +298,12 @@ async function body(req) {
     if (size > limit * 6 + 1024) throw new Problem(413,"Request too large.");
     chunks.push(chunk);
   }
-  try { return JSON.parse(utf8.decode(Buffer.concat(chunks))); }
+  // Only borrow storage after the last asynchronous read. Large escaped
+  // requests still use a temporary buffer up to the existing request cap.
+  const input = size <= verification.length ? verification.subarray(0, size) : Buffer.allocUnsafe(size);
+  let offset = 0;
+  for (const chunk of chunks) offset += chunk.copy(input, offset);
+  try { return JSON.parse(utf8.decode(input)); }
   catch { throw new Problem(400,"Invalid request."); }
 }
 
@@ -336,7 +349,11 @@ function start(root) {
     const host = "127.0.0.1:" + server.address().port;
     const route = req.url;
     function send(status,bytes,type = "application/json") {
-      const gzip = /\bgzip\b/.test(req.headers["accept-encoding"] ?? "");
+      // A save returns a short digest. A fresh deflater for each tiny
+      // response costs more memory and usually more wire bytes.
+      const encodings = req.headers["accept-encoding"] ?? "";
+      const gzip = /\bgzip\b/.test(encodings) &&
+        (bytes.length >= 128 || /identity|\*/i.test(encodings));
       const zipped = measuring ? gzipSync(bytes,{level:9}) : gzip ? gzipSync(bytes,{level:1}) : null;
       res.writeHead(status,{
         "Content-Type":type, "Cache-Control":"no-store","X-Content-Type-Options":"nosniff",
