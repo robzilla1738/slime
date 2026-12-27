@@ -13,6 +13,7 @@ extern void slime_runtime_record_net_read(uint64_t, const uint8_t *, size_t);
 extern void slime_runtime_record_net_write(uint64_t, const uint8_t *, size_t);
 extern void slime_runtime_record_net_close(uint64_t);
 extern void slime_runtime_record_alloc(const void *, uint64_t);
+extern void slime_runtime_record_http_copy(uint64_t);
 static void begin(uint64_t id) {
     const char *req = "GET / HTTP/1.1\r\nHost: local\r\n\r\n";
     slime_runtime_record_net_accept(id);
@@ -30,19 +31,24 @@ int main(int argc, char **argv) {
 #ifdef SLIME_RECORD_HEAP
     slime_runtime_record_init(argc, argv);
     void *old = take_bytes(11);
+    slime_runtime_record_http_copy(999);
     begin(1);
+    slime_runtime_record_http_copy(7);
     void *zero = take_bytes(0);
     void *a = take_bytes(5);
     drop_bytes(old);
     begin(2);
     send_part(1, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{");
     void *b = take_bytes(9);
+    slime_runtime_record_http_copy(11);
     drop_bytes(malloc(99));
     send_part(1, "}");
     slime_runtime_record_net_close(1);
     drop_bytes(zero);
     drop_bytes(a);
     void *c = take_bytes(7);
+    slime_runtime_record_http_copy(0);
+    slime_runtime_record_http_copy(3);
     drop_bytes(b);
     finish(2);
     drop_bytes(c);
@@ -52,6 +58,8 @@ int main(int argc, char **argv) {
     send_part(4, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
     slime_runtime_record_net_close(4);
     begin(5);
+    slime_runtime_record_http_copy(UINT64_MAX);
+    slime_runtime_record_http_copy(1);
     void *dup = take_bytes(3);
     slime_runtime_record_alloc(dup, 3);
     finish(5);
@@ -118,6 +126,11 @@ attributes #0 = { alwaysinline }
     assert!(archive.starts_with("SLMRUN02"));
     assert_eq!(archive.matches("ResponseSent").count(), 5);
     assert_eq!(archive.matches("\"slime_heap\":").count(), 3);
+    assert_eq!(archive.matches("\"http_copies\":").count(), 3);
+    for (operations, bytes) in [(2, 18), (2, 14), (0, 0)] {
+        let expected = format!(r#""http_copies":{{"operations":{operations},"bytes":{bytes}}}"#);
+        assert!(archive.contains(&expected), "missing {expected}");
+    }
     for (count, bytes, peak, start, end) in
         [(3, 14, 16, 11, 14), (2, 16, 16, 5, 7), (0, 0, 0, 0, 0)]
     {

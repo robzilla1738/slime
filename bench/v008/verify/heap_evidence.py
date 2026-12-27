@@ -1,5 +1,6 @@
-"""Recompute scoped allocation deltas from the two independent workload contracts."""
+"""Recompute scoped allocation and owned HTTP field copy deltas."""
 from hashlib import sha256
+import json
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -33,6 +34,31 @@ def evidence(data, compiler, service, path, ids):
 def dispatch(data, compiler):
     ids = ["reserve", "rival", "retry", "cancel", "repeat", "probe_invalid"]
     base = evidence(data, compiler, "dispatch", "apps/dispatch/server/dispatch.slime", ids)
+    # Reconstruct the native replay request fields independently. The five
+    # digit ephemeral port contributes five bytes, HTTP separators contribute
+    # none, and every nonempty owned span is a separate copy.
+    control = data["http_copies"]
+    expected = []
+    for name in ids:
+        if name in ("reserve", "rival", "retry"):
+            path = "/reserve"
+            body = json.dumps(dict(id=2 if name == "rival" else 1, point=7, version=0, x=10, y=10, radius=1))
+        else:
+            path = "/cancel"
+            body = "{}" if name == "probe_invalid" else '{"id": 1}'
+        fields = ["POST", path, body, "Host", "127.0.0.1:12345", "X-Request-Id", name, "Content-Type",
+                  "application/json", "Content-Length", str(len(body)), "Connection", "close"]
+        expected.append((name, len(fields), sum(map(len, fields))))
+    require(control["ceiling"] == max(size for _, _, size in expected), "wrong HTTP copy ceiling")
+    for key, factor in (("baseline", 1), ("repeated", 2)):
+        report = control[key]
+        require(report["complete"] is True and report["gap"] is None
+                and report["scope"] == "native_process_http_parse_owned_fields_request_start_through_response_sent",
+                "invalid HTTP copy coverage")
+        for row, (name, count, size) in zip(report["requests"], expected, strict=True):
+            require(type(row["operations"]) is int and type(row["bytes"]) is int
+                    and row == dict(request_id=name, operations=count * factor, bytes=size * factor),
+                    f"wrong HTTP field copies at {key}/{name}")
     changed = data["additional_copy"]
     windows(changed, ids)
     # The candidate duplicates the response headers once, immediately before

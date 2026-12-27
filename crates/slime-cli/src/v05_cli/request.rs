@@ -2580,6 +2580,9 @@ fn prove_native_http_sql(
                 if assessment.gap.is_none() {
                     effects.push(Json::s("SlimeHeap"));
                 }
+                if assessment.copy_gap.is_none() {
+                    effects.push(Json::s("HttpOwnedCopy"));
+                }
                 measured_heap = Some(assessment);
                 if let Some(id) = &contract.half_close {
                     if cancellation::evidence(&capture, id)? == cancellation::Outcome::Committed {
@@ -2753,9 +2756,14 @@ fn prove_native_http_sql(
     }
     if report.is_none() {
         if let Some(v) = measured_heap.as_ref().and_then(|h| h.violation.as_ref()) {
+            let (code, kind) = if v.name == "http_copy_bytes" {
+                ("E_REQUEST_HTTP_COPY_BUDGET", "HttpOwnedCopy")
+            } else {
+                ("E_REQUEST_HEAP_BUDGET", "SlimeHeap")
+            };
             report = Some(make_fail(
-                "E_REQUEST_HEAP_BUDGET", Some(v.id.clone()),
-                Json::obj([("kind", Json::s("SlimeHeap")), ("metric", Json::s(v.name))]),
+                code, Some(v.id.clone()),
+                Json::obj([("kind", Json::s(kind)), ("metric", Json::s(v.name))]),
                 Json::Uint(v.limit), Json::Uint(v.actual),
                 format!("{} used {} {} (limit {})", v.id, v.actual, v.name, v.limit),
             ));
@@ -2783,6 +2791,13 @@ fn prove_native_http_sql(
             if let Some(reason) = measured_heap.as_ref().and_then(|h| h.gap.as_ref()) {
                 return emit_rep(make_inconclusive(
                     "E_INCONCLUSIVE_MISSING_INPUT", reason.clone(), "missing_input:slime_heap".into(),
+                ));
+            }
+        }
+        if contract.max_request_http_copy_bytes.is_some() {
+            if let Some(reason) = measured_heap.as_ref().and_then(|h| h.copy_gap.as_ref()) {
+                return emit_rep(make_inconclusive(
+                    "E_INCONCLUSIVE_MISSING_INPUT", reason.clone(), "missing_input:http_copies".into(),
                 ));
             }
         }
@@ -2827,7 +2842,9 @@ fn prove_native_http_sql(
         sites::annotate(&mut final_report, &events);
     }
     if let Some(heap) = measured_heap {
-        final_report.extra_fields.insert("slime_heap".into(), heap.report());
+        let (allocation_report, copies) = heap.reports();
+        final_report.extra_fields.insert("slime_heap".into(), allocation_report);
+        final_report.extra_fields.insert("http_copies".into(), copies);
     }
 
     if let Some(emit_p) = emit_test_opt {

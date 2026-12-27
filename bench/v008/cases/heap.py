@@ -26,8 +26,51 @@ def verify_companion(slime, case, candidate, expected):
     mcp, cli = json.loads(result["content"][0]["text"]), json.loads(direct.stdout)
     assert mcp["exit_code"] == cli["exit_code"] == expected
     assert mcp["executed"] == cli["executed"] == (expected != 4)
-    for key in ("verdict", "first_wrong_effect", "actual", "expected", "slime_heap", "missing_evidence"):
+    for key in ("verdict", "first_wrong_effect", "actual", "expected", "slime_heap", "http_copies", "missing_evidence"):
         assert mcp["proof"].get(key) == cli["proof"].get(key), (key, mcp["proof"].get(key), cli["proof"].get(key))
+
+
+def copy_control(slime, work, archive, source, manifest, good, plain, template, base_case):
+    # Reparse the same request. No extra generated Slime allocation is
+    # necessary, but the native HTTP bridge duplicates every owned field.
+    parse = "Http.parse_request(raw.as_slice(), MAX_HEADER_COUNT, MAX_HEADER_BYTES, MAX_BODY_BYTES)"
+    marker = "                let _ = req.free()"
+    assert source.count(marker) == 1 and source.count(parse) == 1
+    injected = f"""
+                match {parse} {{
+                    Ok(duplicate) => {{ let _ = duplicate.free() }}
+                    Err(_) => {{ return Response.Json(err_reply(400u32)) }}
+                }}"""
+    project = work / "reparse"
+    project.mkdir()
+    (project / "slime.toml").write_text(manifest)
+    (project / "dispatch.slime").write_text(source.replace(marker, marker + injected))
+    extra = build(slime, project, work / "twice")
+    normal, double = [check(slime, archive, HERE / "dispatch.contract", base_case, binary, 0)
+                      for binary in (good, extra)]
+    assert normal["slime_heap"] == double["slime_heap"]
+    baseline, repeated = normal["http_copies"], double["http_copies"]
+    assert baseline["complete"] and repeated["complete"]
+    assert repeated["requests"] == [dict(row, operations=row["operations"] * 2, bytes=row["bytes"] * 2)
+                                     for row in baseline["requests"]]
+    ceiling = max(row["bytes"] for row in baseline["requests"])
+    assert ceiling > 0
+    for limit in (ceiling, ceiling - 1):
+        policy = work / f"http-copy-{limit}.contract"
+        policy.write_text(template.replace("[contract]", f"[contract]\nmax_request_http_copy_bytes = {limit}"))
+        case = retain(slime, archive, policy, work)
+        if limit == ceiling:
+            check(slime, archive, policy, case, good, 0)
+            check(slime, archive, policy, case, plain, 4)
+            for binary, code in [(good, 0), (extra, 1), (plain, 4)]:
+                verify_companion(slime, case, binary, code)
+        binary, data = (extra, repeated) if limit == ceiling else (good, baseline)
+        hit = next(row for row in data["requests"] if row["bytes"] > limit)
+        violation = check(slime, archive, policy, case, binary, 1, hit["request_id"], hit["bytes"])
+        assert violation["expected"] == limit
+        assert violation["error_code"] == "E_REQUEST_HTTP_COPY_BUDGET"
+        assert violation["first_wrong_effect"] == {"kind": "HttpOwnedCopy", "metric": "http_copy_bytes"}
+    return dict(baseline=baseline, repeated=repeated, ceiling=ceiling)
 
 
 def run(slime, work, legacy=None):
@@ -50,6 +93,7 @@ def run(slime, work, legacy=None):
     (project / "dispatch.slime").write_text(source.replace(start, copied))
     extra = build(slime, project, work / "extra")
     base_case = retain(slime, archive, HERE / "dispatch.contract", work)
+    http_copies = copy_control(slime, work, archive, source, manifest, good, plain, template, base_case)
     def observed(binary):
         proof = check(slime, archive, HERE / "dispatch.contract", base_case, binary, 0)
         data = proof["slime_heap"]
@@ -87,7 +131,8 @@ def run(slime, work, legacy=None):
         assert report["expected"] == limit - 1 and report["actual"] == limit
         assert report["request_id"] == next(r["request_id"] for r in baseline if r[metric] == limit)
     return dict(schema="slime-dispatch-heap/1", compiler_sha256=sha256(slime.read_bytes()).hexdigest(),
-                source_sha256=sha256(source.encode()).hexdigest(), baseline=baseline, additional_copy=copy)
+                source_sha256=sha256(source.encode()).hexdigest(), baseline=baseline, additional_copy=copy,
+                http_copies=http_copies)
 
 
 if __name__ == "__main__":
@@ -103,4 +148,4 @@ if __name__ == "__main__":
     if args.out:
         with args.out.open("x") as f:
             json.dump(result, f, indent=2)
-    print("Verified six measured windows, exact limits, one extra allocation and absent evidence")
+    print("Verified six windows, exact limits, extra allocation, duplicated HTTP parse and absent evidence")

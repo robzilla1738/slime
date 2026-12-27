@@ -79,10 +79,19 @@ static void free_req(http_req_t *r) {
     free(r);
 }
 
+#ifdef SLIME_RECORD_HEAP
+extern void slime_runtime_record_http_copy(uint64_t bytes);
+#endif
+
 static uint8_t *dup_bytes(const uint8_t *src, size_t len) {
     uint8_t *dst = (uint8_t *)malloc(len ? len : 1u);
     if (!dst) return NULL;
-    if (len > 0) memcpy(dst, src, len);
+    if (len > 0) {
+        memcpy(dst, src, len);
+#ifdef SLIME_RECORD_HEAP
+        slime_runtime_record_http_copy(len);
+#endif
+    }
     return dst;
 }
 

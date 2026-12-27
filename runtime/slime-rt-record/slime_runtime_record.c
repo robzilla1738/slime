@@ -127,6 +127,8 @@ typedef struct {
 #ifdef SLIME_RECORD_HEAP
     int heap_window;
     uint64_t heap_start, heap_peak, heap_count, heap_bytes;
+    uint64_t http_copy_count, http_copy_bytes;
+    int http_copy_invalid;
 #endif
 } rec_conn_t;
 
@@ -211,7 +213,30 @@ void slime_runtime_record_free(const void *ptr) {
     pthread_mutex_unlock(&s_rec_mu);
 }
 
+/* Only successful, nonempty copies into Http.parse_request owned fields.
+ * These are transfer bytes, not allocations, and must never be added to RSS. */
+void slime_runtime_record_http_copy(uint64_t bytes) {
+    pthread_mutex_lock(&s_rec_mu);
+    if (s_rec_enabled && bytes) {
+        for (size_t i = 0; i < SLIME_REC_MAX_CONNS; ++i) {
+            rec_conn_t *c = &s_conns[i];
+            if (!c->heap_window || c->http_copy_invalid) continue;
+            if (bytes > UINT64_MAX - c->http_copy_bytes) {
+                c->http_copy_invalid = 1;
+                continue;
+            }
+            c->http_copy_bytes += bytes;
+            c->http_copy_count++;
+        }
+    }
+    pthread_mutex_unlock(&s_rec_mu);
+}
+
 static void heap_write_locked(FILE *mem, const rec_conn_t *c) {
+    if (c->heap_window && !c->http_copy_invalid) {
+        fprintf(mem, ",\"http_copies\":{\"operations\":%" PRIu64 ",\"bytes\":%" PRIu64 "}",
+                c->http_copy_count, c->http_copy_bytes);
+    }
     if (s_heap_invalid || !c->heap_window) return;
     fprintf(mem, ",\"slime_heap\":{\"allocations\":%" PRIu64
             ",\"allocated_bytes\":%" PRIu64 ",\"peak_live_bytes\":%" PRIu64

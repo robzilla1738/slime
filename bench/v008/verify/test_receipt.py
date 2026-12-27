@@ -38,8 +38,22 @@ class Evidence(unittest.TestCase):
         data["additional_copy"] = [dict(r, allocations=6, allocated_bytes=269,
                                           live_end_bytes=201, peak_live_bytes=201)
                                    for r in data["baseline"]]
+        data["http_copies"] = {"ceiling": 175}
+        for label, n in (("baseline", 1), ("repeated", 2)):
+            data["http_copies"][label] = dict(
+                scope="native_process_http_parse_owned_fields_request_start_through_response_sent",
+                complete=True, gap=None,
+                requests=[dict(request_id=r["request_id"], operations=13*n, bytes=size*n)
+                          for r, size in zip(data["baseline"], (175, 173, 173, 115, 115, 115), strict=True)])
         verify = receipt.heap_evidence.dispatch
         verify(data, "fixture")
+        altered = data["http_copies"]["repeated"]["requests"][0]
+        for key, value in (("bytes", 349), ("operations", 13), ("request_id", "retry")):
+            original = altered[key]
+            altered[key] = value
+            with self.assertRaises(ValueError):
+                verify(data, "fixture")
+            altered[key] = original
         with self.assertRaises(ValueError):
             verify(data, "other")
         for change in (dict(allocated_bytes=268), dict(allocations=True),

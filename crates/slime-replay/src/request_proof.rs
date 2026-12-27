@@ -442,6 +442,7 @@ pub struct ProofContract {
     pub max_request_allocations: Option<u64>,
     pub max_request_allocated_bytes: Option<u64>,
     pub max_request_peak_live_bytes: Option<u64>,
+    pub max_request_http_copy_bytes: Option<u64>,
     pub retry_of: BTreeMap<String, String>,
     pub identity_field: BTreeMap<String, String>,
     pub response_body: BTreeMap<String, String>,
@@ -615,6 +616,7 @@ impl ProofContract {
                     "max_request_allocations" => c.max_request_allocations = Some(val.parse::<u64>().map_err(|_| format!("contract:{line_no}: invalid max_request_allocations"))?),
                     "max_request_allocated_bytes" => c.max_request_allocated_bytes = Some(val.parse::<u64>().map_err(|_| format!("contract:{line_no}: invalid max_request_allocated_bytes"))?),
                     "max_request_peak_live_bytes" => c.max_request_peak_live_bytes = Some(val.parse::<u64>().map_err(|_| format!("contract:{line_no}: invalid max_request_peak_live_bytes"))?),
+                    "max_request_http_copy_bytes" => c.max_request_http_copy_bytes = Some(val.parse::<u64>().map_err(|_| format!("contract:{line_no}: invalid max_request_http_copy_bytes"))?),
                     "require_handle_cleanup" => c.require_handle_cleanup = parse_toml_bool(val, line_no)?,
                     "require_tx_atomicity" => c.require_tx_atomicity = parse_toml_bool(val, line_no)?,
                     "check_validation_probe" => c.check_validation_probe = parse_toml_bool(val, line_no)?,
@@ -656,8 +658,9 @@ impl ProofContract {
             && (c.contract_version != 2 || c.require_all_requests || c.optional_get_status.is_empty()) {
             return Err("optional GETs require v2, require_all_requests = false and a path".into());
         }
-        if c.requires_heap() && (c.contract_version != 2 || !c.require_handle_cleanup || !c.require_all_requests) {
-            return Err("request heap budgets require v2, all requests and handle cleanup".into());
+        if (c.requires_heap() || c.max_request_http_copy_bytes.is_some())
+            && (c.contract_version != 2 || !c.require_handle_cleanup || !c.require_all_requests) {
+            return Err("request resource budgets require v2, all requests and handle cleanup".into());
         }
         match c.contract_version {
             1 => {

@@ -1,4 +1,6 @@
-//! Process-wide generated Slime heap activity in serial HTTP request windows.
+//! Process-wide generated Slime heap activity and separate HTTP parser copy
+//! counters in serial request windows. Copies measure bytes moved into owned
+//! request fields, excluding scratch buffers and application-level copies.
 //! Recorder, SQLite, driver and platform allocations lie outside this scope.
 use super::{Json, ProofContract, RequestArchive, RunEventKind as Kind};
 
@@ -12,11 +14,39 @@ pub(super) struct Violation {
 #[derive(Default)]
 pub(super) struct Assessment {
     rows: Vec<Json>,
+    copies: Vec<Json>,
     pub gap: Option<String>,
+    pub copy_gap: Option<String>,
     pub violation: Option<Violation>,
 }
 
 impl Assessment {
+    fn observe_copies(&mut self, id: &str, raw: &Json, limit: Option<u64>) -> Result<(), String> {
+        let Some(operations) = raw.get("operations").and_then(Json::as_u64) else {
+            return Err(format!("missing HTTP copy count for {id}"));
+        };
+        let Some(bytes) = raw.get("bytes").and_then(Json::as_u64) else {
+            return Err(format!("missing HTTP copy bytes for {id}"));
+        };
+        if operations > bytes || (operations == 0 && bytes != 0) {
+            return Err(format!("inconsistent HTTP copy counters for {id}"));
+        }
+        if let Some(limit) = limit.filter(|limit| bytes > *limit) {
+            self.violation.get_or_insert_with(|| Violation {
+                id: id.to_owned(),
+                name: "http_copy_bytes",
+                actual: bytes,
+                limit,
+            });
+        }
+        self.copies.push(Json::obj([
+            ("request_id", Json::s(id)),
+            ("operations", Json::Uint(operations)),
+            ("bytes", Json::Uint(bytes)),
+        ]));
+        Ok(())
+    }
+
     fn observe(&mut self, id: &str, raw: &Json, contract: &ProofContract) -> Result<(), String> {
         let read = |key| {
             raw.get(key)
@@ -87,11 +117,18 @@ impl Assessment {
                     if let Err(reason) = result.observe(id, raw, contract) {
                         result.gap.get_or_insert(reason);
                     }
+                    let copies = event.payload.get("http_copies").unwrap_or(&Json::Null);
+                    if let Err(reason) =
+                        result.observe_copies(id, copies, contract.max_request_http_copy_bytes)
+                    {
+                        result.copy_gap.get_or_insert(reason);
+                    }
                     active = None;
                     completed += 1;
                 }
                 Kind::RequestStart | Kind::ResponseSent => {
                     result.gap = Some("unmatched or overlapping heap windows".into());
+                    result.copy_gap = Some("unmatched or overlapping HTTP copy windows".into());
                     break;
                 }
                 _ => {}
@@ -99,14 +136,17 @@ impl Assessment {
         }
         if completed != expected.len() || active.is_some() || expected.is_empty() {
             result
+                .copy_gap
+                .get_or_insert("incomplete request windows".into());
+            result
                 .gap
                 .get_or_insert("incomplete request windows".into());
         }
         result
     }
 
-    pub(super) fn report(self) -> Json {
-        Json::obj([
+    pub(super) fn reports(self) -> (Json, Json) {
+        let heap = Json::obj([
             (
                 "scope",
                 Json::s("native_process_slime_heap_request_start_through_response_sent"),
@@ -114,13 +154,41 @@ impl Assessment {
             ("complete", Json::Bool(self.gap.is_none())),
             ("gap", self.gap.map_or(Json::Null, Json::s)),
             ("requests", Json::Arr(self.rows)),
-        ])
+        ]);
+        let copies = Json::obj([
+            (
+                "scope",
+                Json::s(
+                    "native_process_http_parse_owned_fields_request_start_through_response_sent",
+                ),
+            ),
+            ("complete", Json::Bool(self.copy_gap.is_none())),
+            ("gap", self.copy_gap.map_or(Json::Null, Json::s)),
+            ("requests", Json::Arr(self.copies)),
+        ]);
+        (heap, copies)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn copy_budget_requires_measured_nonempty_operations() -> Result<(), String> {
+        let counters =
+            |n, bytes| Json::obj([("operations", Json::Uint(n)), ("bytes", Json::Uint(bytes))]);
+        let mut a = Assessment::default();
+        a.observe_copies("none", &counters(0, 0), Some(0))?;
+        a.observe_copies("exact", &counters(2, 10), Some(10))?;
+        assert!(a.violation.is_none());
+        a.observe_copies("extra", &counters(3, 11), Some(10))?;
+        assert_eq!(a.violation.as_ref().map(|v| v.id.as_str()), Some("extra"));
+        for malformed in [Json::Null, counters(0, 10), counters(2, 1)] {
+            assert!(a.observe_copies("missing", &malformed, Some(10)).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn exact_boundary_and_missing_data() -> Result<(), String> {
         let zero = Json::obj([
