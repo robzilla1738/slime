@@ -7,10 +7,13 @@ from pathlib import Path
 import sys
 import tomllib
 
+from dispatch_resources import audit
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from oracle.dispatch import winner, uint
 
 MANIFEST = Path(__file__).resolve().parents[1] / "manifest.toml"
+DRIVER = MANIFEST.parents[2] / "apps/dispatch/compute"
 
 
 def unique(items):
@@ -98,8 +101,9 @@ def evaluate(config, evidence, points):
     for name, observed in metrics.items():
         if observed > limits[name]:
             failures.append(f"{name} {observed} exceeds {limits[name]}")
-    return dict(verdict="fail" if failures else "inconclusive" if missing else "pass",
-                samples=len(samples), metrics=metrics, missing=sorted(missing), failures=failures)
+    report = dict(samples=len(samples), metrics=metrics, missing=sorted(missing), failures=failures)
+    audit(config, evidence, points, report)
+    return report
 
 
 def main():
@@ -119,7 +123,9 @@ def main():
         points = args.points.read_bytes()
         pins = dict(revision=args.revision, workload=args.workload,
                     manifest_sha256=digest(manifest), input_sha256=digest(points),
-                    artifact_sha256=digest(args.artifact.read_bytes()))
+                    artifact_sha256=digest(args.artifact.read_bytes()),
+                    driver_sha256=digest((DRIVER / "measure.mjs").read_bytes()),
+                    tracer_sha256=digest((DRIVER / "resource-checks.mjs").read_bytes()))
         for k, v in pins.items():
             if data[k] != v:
                 raise ValueError(f"stale or mismatched {k}")

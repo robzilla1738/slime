@@ -93,7 +93,19 @@ node apps/dispatch/compute/resource-report.test.mjs target/dispatch-resources.js
 
 ## What the reports cover
 
-The raw benchmark measures prepared snapshots, including the winning rank readback. It records preparation and first-use costs separately, warms 16 searches, then runs the manifest sample count over 16 deterministic queries. The checker independently calculates expected winners and checks the manifest, input and exact bundled module hashes. Keep the full output directory, including the unmodified sample sequence.
+The raw benchmark measures prepared snapshots, including the winning rank readback. It retains preparation, first-use cost and all 16 warmup searches, then runs the manifest sample count over 16 deterministic queries. The checker independently calculates expected winners and checks the manifest, input, driver, tracer and exact bundled module hashes. It checks the reported cold upload separately from resident query transfers. Keep the full output directory, including the unmodified sample sequence.
+
+After timing, a fresh scheduler replays all 16 queries once with instrumentation. The `untimed_replay` section covers only that sweep. The independent [Python verifier](../../../bench/v008/verify/dispatch_resources.py) checks every operation against the current adapter layout. Missing evidence blocks success. An altered binding, additional copy or changed reduction layout requires investigation even when every result is correct and the existing readback ceiling is met.
+
+- On CPU, the trace records JavaScript calls to `WebAssembly.Memory.grow` and typed-array `set`. It tracks the score and minimum adapters separately, including chunks, uniform copies, returned ranks and the odd tail at each reduction step. It excludes the initial Wasm memories, internal copies and other JS or engine allocations.
+- On WebGPU, the trace records actual buffer requests and releases, upload hashes, copies, submission, mapping and raw winner bytes. The verifier checks the non-fallback adapter and reconstructs the packed point and query payloads. Peak bytes refer to requested buffer sizes. Physical device memory, driver-internal copies, electricity and process RSS remain outside this trace.
+
+Repeat verification offline on the same checkout with the original full commit hash. The command below expects the CPU output directory created above. Use the historical verifier for older evidence.
+
+```sh
+d=target/dispatch-cpu-run
+python3 -B bench/v008/verify/report.py dispatch_cpu "$d/points.json" "$d/dispatch.mjs" "$d/evidence.json" --revision "$(git rev-parse HEAD)"
+```
 
 The selector comparison uses three independent instances. Forced results never train automatic decisions. The resident case repeats a single snapshot. Streaming alternates two distinct point buffers. Query order is paired by block with randomized backend order. Full mode omits `--smoke` and runs 30 blocks per cell after eight warmups. A separate scalar oracle checks every result, including warmups. Report cells below the 0.025 ms timing floor individually and exclude them from the slowdown ratio gate. A smoke result cannot establish a performance win. These are Dispatch-specific CPU/Wasm and GPU trials. They do not establish native SIMD, multicore, device-energy or cross-hardware results.
 
