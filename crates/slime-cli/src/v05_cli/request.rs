@@ -1739,6 +1739,7 @@ fn read_sqlite_snapshot(db_path: &Path) -> Result<MemDb, String> {
 
 mod cancellation;
 mod heap;
+mod response;
 mod sites;
 
 fn send_http_request(
@@ -1771,15 +1772,7 @@ fn send_http_request(
     stream
         .read_to_end(&mut raw)
         .map_err(|e| format!("HTTP read failed for `{req_id}`: {e}"))?;
-    let text = String::from_utf8_lossy(&raw);
-    let (head, body_part) = text.split_once("\r\n\r\n").unwrap_or((text.as_ref(), ""));
-    let status = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse::<i64>().ok())
-        .ok_or_else(|| format!("malformed HTTP response status line for `{req_id}`: {head:?}"))?;
-    Ok((status, body_part.to_owned()))
+    response::decode(&raw, method).map_err(|why| format!("invalid HTTP response for `{req_id}`: {why}"))
 }
 
 fn pick_free_port() -> Result<u16, String> {
@@ -1997,7 +1990,7 @@ fn emit_native_http_sql_test(
     let src = format!(
 r#"#!/usr/bin/env python3
 """Auto-generated offline regression test from SLMRUN02 ({schema_id} v{schema_ver})."""
-import argparse, json, operator, os, socket, sqlite3, subprocess, sys, tempfile, time
+import argparse, http.client, json, operator, os, socket, sqlite3, subprocess, sys, tempfile, time
 from pathlib import Path
 
 PRESTATE_SQL = {prestate_sql}
@@ -2023,15 +2016,15 @@ def send_http(port: int, method: str, path: str, req_id: str, body: str) -> tupl
     ).encode()
     with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
         sock.sendall(raw)
-        chunks = []
-        while True:
-            b = sock.recv(4096)
-            if not b:
-                break
-            chunks.append(b)
-    text = b"".join(chunks).decode("utf-8", "replace")
-    head, _, resp_body = text.partition("\r\n\r\n")
-    return int(head.splitlines()[0].split()[1]), resp_body
+        with http.client.HTTPResponse(sock, method=method) as response:
+            response.begin()
+            lengths = response.headers.get_all("Content-Length", [])
+            encodings = response.headers.get_all("Transfer-Encoding", [])
+            if len(lengths) > 1 or (lengths and not lengths[0].strip().isdigit()):
+                raise ValueError("invalid HTTP length")
+            if encodings and (lengths or len(encodings) != 1 or not response.chunked):
+                raise ValueError("ambiguous HTTP transfer encoding")
+            return response.status, response.read().decode("utf-8")
 
 def check_fields(ro, fields):
     for path, want in fields.items():
