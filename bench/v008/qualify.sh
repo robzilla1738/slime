@@ -94,6 +94,9 @@ services() {
   if [[ "$mode" == full ]]; then
     python3 -B bench/v007/agent_bench/run.py --cli "$slime" --mode self-test --out "$out/decoys.json"
     SLIME="$slime" SLIME_ORDER_FAULT_INJECT=1 bash apps/order_service/slime_native/build.sh "$out/order"
+    SLIME="$slime" SLIME_ORDER_RECORD=1 SLIME_ORDER_FAULT_INJECT=1 \
+      bash apps/order_service/slime_native/build.sh "$out/order-record"
+    python3 -B bench/v008/cases/pipeline.py "$slime" "$out/order-record/slime_order" "$out/pipeline"
     SLIME_ORDER_BIN="$out/order/slime_order" node --test --test-reporter=tap \
       apps/order_service/slime_native/verify_connections.mjs | tee "$out/order/connections.log"
     SLIME_ORDER_BIN="$out/order/slime_order" node --test --test-reporter=tap \

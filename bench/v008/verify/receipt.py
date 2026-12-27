@@ -548,6 +548,8 @@ def audit(out, binary, mode):
         controls.packages([json.loads(line, object_pairs_hook=unique)
                            for line in (out / "packages.jsonl").read_bytes().splitlines()], compiler)
         controls.interrupted(read(out / "interrupted.json"), (out / "interrupted.log").read_text(), compiler)
+        command(sys.executable, "-B", BENCH / "cases/pipeline.py", "--verify",
+                binary, out / "order-record/slime_order", out / "pipeline")
         w5.connections((out / "order/connections.log").read_text())
         w5.protocol((out / "order/protocol.log").read_text())
         require((out / "shop-startup.log").read_text().splitlines() == [

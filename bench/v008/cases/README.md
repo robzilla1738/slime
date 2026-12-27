@@ -395,3 +395,34 @@ never commit. A disconnect after the planned shutdown is distinct from a
 reset during load. The command exits nonzero for unexpected results,
 missing data or zero acknowledged requests. Its success alone cannot
 clear the workload, timing, memory or descriptor gates.
+
+## W5 pipeline and writer barriers
+
+Use a fresh directory. The service under test includes recording and fault
+injection. Keep the default load binary separate.
+
+```sh
+out=$(mktemp -d "$PWD/target/w5-wire.XXXXXX")
+bin="$PWD/target/release/slime"
+SLIME="$bin" SLIME_ORDER_RECORD=1 SLIME_ORDER_FAULT_INJECT=1 \
+  bash apps/order_service/slime_native/build.sh "$out/server"
+python3 -B bench/v008/cases/pipeline.py "$bin" "$out/server/slime_order" "$out/run"
+python3 -B bench/v008/cases/pipeline.py --verify "$bin" "$out/server/slime_order" "$out/run"
+```
+
+On a single real connection all three starts must precede the first response.
+A and B add 7 and 11 cents. A_retry has its own wire ID and must return
+the original 7-cent receipt. Check response order, transaction snapshots
+and the final SQLite rows independently. The archive has no job-to-transaction
+ownership proof. Both direct and retained replay must return exit 4 with
+`missing_input:transaction_ownership`. Repeated or absent IDs on overlapping
+requests and a partly received pipeline must leave visible gaps.
+
+While the writer is paused, fragment a header and body, send more than one
+input slot of valid requests, and drive the reactor with independent health
+requests. Verify all eleven replies. Also cancel a queued write, reuse the
+only connection slot before a pending job returns, and interrupt the process
+on either side of commit. SQLite backups preserve the paused, stopped and
+retried states for reinspection. After each restart check the exact receipt
+and reject a conflicting payload. Process death exercises SQLite recovery
+on a live host. It makes no claim about a power failure.
