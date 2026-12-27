@@ -120,3 +120,115 @@ fn binary_file_round_trip_requires_a_grant_and_replays_offline() {
         .any(|d| d.code.is_some_and(|code| code.as_str() == "E0315")));
     fs::remove_dir_all(dir).expect("cleanup");
 }
+
+#[test]
+fn unsupported_run_modes_never_fall_back_to_granted_os_writes() {
+    let dir = std::env::temp_dir().join(format!("slime-io-modes-{}", std::process::id()));
+    let root = dir.join("root");
+    fs::create_dir_all(&root).expect("mkdir");
+    fs::write(dir.join("probe.slime"), PROBE).expect("probe");
+    let cases: &[(&str, &[&str], &str)] = &[
+        ("native", &["--io-mode", "memory"], "--io-mode os"),
+        (
+            "native",
+            &["--io-mode", "recorded", "--replay-io", "calls.tsv"],
+            "--io-mode os",
+        ),
+        ("native", &["--record-io", "calls.tsv"], "--record-io"),
+        ("native", &["--replay-io", "calls.tsv"], "--replay-io"),
+        ("native", &["--grant-net", "invalid"], "--grant-net"),
+        ("vm", &["--replay-io", "calls.tsv"], "--io-mode recorded"),
+        (
+            "jit",
+            &["--io-mode", "recorded", "--record-io", "calls.tsv"],
+            "--record-io",
+        ),
+    ];
+    for (backend, args, hint) in cases {
+        let out = Command::new(env!("CARGO_BIN_EXE_slime"))
+            .current_dir(&dir)
+            .args([
+                "run",
+                "probe.slime",
+                "--grant-fs",
+                "root",
+                "--backend",
+                backend,
+            ])
+            .args(*args)
+            .output()
+            .expect("launch");
+        assert!(!out.status.success(), "{backend}: {args:?} {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(hint),
+            "{backend}: {args:?} {out:?}"
+        );
+        assert!(!dir.join("calls.tsv").exists());
+        assert_eq!(fs::read_dir(&root).expect("read directory").count(), 0);
+    }
+    fs::remove_dir_all(dir).expect("clean up");
+}
+
+#[test]
+fn returned_permission_errors_identify_the_refusing_os_provider() {
+    let dir = std::env::temp_dir().join(format!("slime-denied-result-{}", std::process::id()));
+    fs::create_dir(&dir).expect("work directory");
+    fs::write(
+        dir.join("denied.slime"),
+        r#"pub fn files() -> Result<(), IoError> uses { Fs } {
+    Fs.write_atomic("sample", "x".as_bytes())
+}
+pub fn listen() -> Result<(), IoError> uses { Net } {
+    let listener = Net.tcp_listen(SockAddr.loopback(0u32))?
+    listener.close()
+}
+pub fn database() -> Result<(), DbError> uses { Db } {
+    let db = Db.open(":memory:", 0u64)?
+    db.close()
+}
+pub fn both() -> Result<(), IoError> uses { Fs, Net } {
+    let result = files()
+    let _ = files()
+    let _ = listen()
+    result
+}
+pub fn recovered() -> Result<(), IoError> uses { Fs } {
+    let _ = Fs.exists("optional")
+    Ok(())
+}
+pub fn unrelated() -> Result<(), u32> { Err(3u32) }
+"#,
+    )
+    .expect("source");
+    for backend in ["vm", "jit"] {
+        for (func, expected) in [
+            ("files", Some("--grant-fs")),
+            ("listen", Some("--grant-net")),
+            ("database", Some("--grant-db")),
+            ("both", Some("--grant-fs DIR")),
+            ("recovered", None),
+            ("unrelated", None),
+        ] {
+            let out = Command::new(env!("CARGO_BIN_EXE_slime"))
+                .current_dir(&dir)
+                .args(["run", "denied.slime", "--backend", backend, "--fn", func])
+                .output()
+                .expect("launch");
+            assert!(out.status.success(), "{backend} {func}: {out:?}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if func == "both" {
+                assert!(stderr.contains("--grant-net"), "{backend}: {out:?}");
+                assert_eq!(stderr.lines().count(), 2, "{backend}: {out:?}");
+            }
+            if let Some(flag) = expected {
+                assert!(
+                    stderr.contains("PermissionDenied") && stderr.contains(flag),
+                    "{backend} {func}: {out:?}"
+                );
+            } else {
+                assert!(stderr.is_empty(), "{backend} {func}: {out:?}");
+            }
+        }
+    }
+    fs::remove_dir_all(dir).expect("clean up");
+}

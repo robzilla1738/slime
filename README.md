@@ -7,9 +7,9 @@
 
 Slime is a systems programming language for small native and WebAssembly programs. Write a simulation once, test it on the CPU and run it on the GPU. Ownership and scoped views manage memory without a garbage collector.
 
-**[Open the playground](https://robzilla1738.github.io/slime/playground.html)** · **[Download five offline demos](https://github.com/robzilla1738/slime/releases/download/v0.0.6/Slime-offline-demos.zip)** · [Install the preview](docs/v0.0.6-release.md) · [Language reference](docs/spec/00-overview.md)
+**[Open the playground](https://robzilla1738.github.io/slime/playground.html)** · **[Download five 0.0.6 offline demos](https://github.com/robzilla1738/slime/releases/download/v0.0.6/Slime-offline-demos.zip)** · [Build 0.0.8](#try-slime-from-source) · [Language reference](docs/spec/00-overview.md)
 
-**In 0.0.8 development** · [Remote session handoff](docs/v0.0.8-handoff.md#start-here-for-the-remote-session) · [Run Dispatch](apps/dispatch/) to search 100,003 pickup points, race for the last slot and retry a lost reply. [Replay a real reservation error](apps/dispatch/replay/) that returned the right receipt and wrote the wrong value. Compare the [current evidence](docs/v0.0.8-report.md) with the [release criteria](docs/v0.0.8-roadmap.md). The public links above refer to 0.0.6.
+**In 0.0.8 development** · [Remote session handoff](docs/v0.0.8-handoff.md#start-here-for-the-remote-session) · [Run Dispatch](apps/dispatch/) to search 100,003 pickup points, race for the last slot and retry a lost reply. [Replay a real reservation error](apps/dispatch/replay/) that returned the right receipt and wrote the wrong value. Compare the [current evidence](docs/v0.0.8-report.md) with the [release criteria](docs/v0.0.8-roadmap.md).
 
 With a locally built or extracted 0.0.8 CLI on your path, create a writable example. The [prerequisites](apps/dispatch/README.md) include Node, SQLite and the native build toolchain. GPU support is optional.
 
@@ -55,16 +55,14 @@ test "particle step" {
 
 ## Install
 
-The [v0.0.6 release](https://github.com/robzilla1738/slime/releases/tag/v0.0.6) has binaries for **macOS on Apple silicon** and **Linux x86-64**. Follow the [installation and upgrade guide](docs/v0.0.6-release.md) for checksums, host tools and lockfiles.
-
-We reset the compiler version during development. **v0.0.6 came after v0.4.0.** Check the compiler with `slime --version`. Your package version and language edition are separate.
+For 0.0.8, [build the development branch](#try-slime-from-source) and check the version with `slime --version`. The [development report](docs/v0.0.8-report.md) tracks outstanding release checks. The [archived 0.0.6 installation guide](docs/v0.0.6-release.md) applies to the older binaries and offline demos.
 
 ## Try Slime from source
 
 Use Rust 1.98 or newer with Cargo and a native linker. Our [build setup](tools/dist/README.md#prerequisites) uses Rust 1.100.1, LLVM 23 with Clang and LLD, Node 24.2+ and Python 3.12.
 
 ```sh
-git clone --branch v0.0.6 https://github.com/robzilla1738/slime.git
+git clone --branch codex/v0.0.8 https://github.com/robzilla1738/slime.git
 cd slime
 cargo build --locked --release -p slime-cli
 target/release/slime --version
@@ -72,13 +70,19 @@ target/release/slime test examples/01_hello_math.slime
 target/release/slime test examples/07_cpu_gpu.slime
 ```
 
-Expect `slime 0.0.6`, three passing math tests and one passing particle test. These tests run on the CPU. To generate the web artifacts, put Clang and LLD 23 on your PATH and run the following command.
+Expect `slime 0.0.8`, three passing math tests and one passing particle test. These tests run on the CPU. To generate the web artifacts, put Clang and LLD 23 on your PATH and run the following command.
 
 ```sh
 target/release/slime build examples/07_cpu_gpu.slime --lib --target web --release --emit-compute --out target/particles
 ```
 
-On the preview build, the Wasm module alone measured **338 bytes**. The [shader and JavaScript bindings](docs/spec/03-gpu-and-shaders.md) are separate files in `target/particles/`. For current development and fixes, clone `main` instead of the tag.
+The build puts a Wasm module and separate [shader and JavaScript bindings](docs/spec/03-gpu-and-shaders.md) in `target/particles/`.
+
+## File, TCP and database access
+
+Slime 0.0.8 includes built-in file, loopback TCP and SQLite operations. Declare effects in your code with `uses { Fs }`, `uses { Net }` or `uses { Db }`. Choose the resources each program can access at launch. For example, `slime run read.slime --grant-fs ./data --grant-fs-ro` gives a reader access to one directory. Without a grant, OS access to these resources is denied.
+
+[Write a file with the CLI and a native executable](docs/v0.0.7-tutorial.md#write-a-file-with-slime-008) · [Runtime grants](docs/spec/04-capabilities-and-worlds.md#runtime-grants) · [API reference](docs/v0.0.7-api-reference.md)
 
 ## Catch a double charge
 
@@ -111,10 +115,9 @@ Run `node tools/build_showcase.mjs` after building the release CLI. The [showcas
 
 ## Where the preview stands
 
-File and network providers currently expose [no built-in Slime methods](docs/spec/04-capabilities-and-worlds.md). Some structured GPU uniforms fail validation. Automatic file saves on Mac still miss our latency targets. Replay checks the recorded case and the supplied expectations. [How replay checks cleanup](docs/workflows.md#rewind-and-slime-prove). Review recordings for sensitive data before sharing them.
+**0.0.8 is in development.** See the [0.0.8 report](docs/v0.0.8-report.md), [Linux measurements](docs/v0.0.8-linux-development.md) and [release checklist](docs/v0.0.8-roadmap.md#release-decision). Replay checks the recorded case and the supplied expectations. [How replay checks cleanup](docs/workflows.md#rewind-and-slime-prove). Review recordings for sensitive data before sharing them.
 
-- [Preview limitations](docs/v0.0.6-release.md#what-remains-open) and [measurements by workload and host](docs/v0.6-report.md)
-- [v0.0.7 roadmap](docs/v0.0.7-roadmap.md) · [Engineering handoff](docs/v0.0.7-handoff.md) · [Original roadmap](docs/v0.6-roadmap.md)
+- [0.0.8 engineering handoff](docs/v0.0.8-handoff.md) · [0.0.8 semantics](docs/v0.0.8-semantics.md)
 - [Compiler architecture and contributor handoff](HANDOFF.md), [distribution](tools/dist/README.md) and [historical benchmarks and design influences](https://github.com/robzilla1738/slime/blob/00f71b1fbb836e10e5a1606d7d5edb51bec4d4f9/README.md#historical-v05-benchmarks)
 
 ## Build the website

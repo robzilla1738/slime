@@ -123,6 +123,9 @@ pub(crate) struct OsProviders {
     env: OsEnv,
     args: OsArgs,
     db: DbRpcClient,
+    // Keep the actual provider that refused the operation. Fs and Net share
+    // an IoError code, and the return value alone cannot distinguish them.
+    denied: std::collections::BTreeSet<(u32, &'static str)>,
 }
 
 /// Active runtime host provider suite.
@@ -157,6 +160,7 @@ impl HostCapabilities {
                 env: OsEnv,
                 args: OsArgs,
                 db: DbRpcClient::denied(),
+                denied: Default::default(),
             }),
             trace: Vec::new(),
             io_log: None,
@@ -189,6 +193,7 @@ impl HostCapabilities {
                         env: OsEnv,
                         args: OsArgs,
                         db,
+                        denied: Default::default(),
                     }),
                     trace: Vec::new(),
                     io_log,
@@ -279,6 +284,19 @@ impl HostCapabilities {
         }
     }
 
+    /// Explain a permission failure propagated out of the entry function.
+    /// A handled error, in-memory run or replay should not suggest more access.
+    pub(crate) fn report_denied_grants(&self, returned: &Value) {
+        let Self::RealOs { providers, .. } = self else { return };
+        let Value::Enum { variant: 1, payload, .. } = returned else { return };
+        let [Value::U32(code)] = payload.as_slice() else { return };
+        for (denied, hint) in &providers.denied {
+            if denied == code {
+                eprintln!("{hint}");
+            }
+        }
+    }
+
     /// Returns recorded capability calls emitted so far.
     pub(crate) fn recorded_calls(&self) -> &[RecordedCapCall] {
         match self {
@@ -332,7 +350,7 @@ impl CapabilityProvider for HostCapabilities {
                 },
             },
             Self::RealOs { providers, .. } => {
-                let OsProviders { fs, net, clock, rng, env, args: os_args, db } = providers.as_mut();
+                let OsProviders { fs, net, clock, rng, env, args: os_args, db, .. } = providers.as_mut();
                 match cap {
                     "Fs" => call_fs_handle(fs, method, args),
                     "Net" => call_net_handle(net, clock, true, method, args),
@@ -361,6 +379,22 @@ impl CapabilityProvider for HostCapabilities {
                 _ => Err(TrapCode::MissingCapability),
             },
         };
+        if let (Self::RealOs { providers, .. }, Ok(Value::Enum { variant: 1, payload, .. })) = (&mut *self, &res) {
+            if let [Value::U32(code)] = payload.as_slice() {
+                let hint = match cap {
+                    "Fs" if *code == IoErrorKind::PermissionDenied as u32 =>
+                        Some("Fs returned IoError.PermissionDenied. Check --grant-fs DIR and whether --grant-fs-ro blocks writes."),
+                    "Net" if *code == IoErrorKind::PermissionDenied as u32 =>
+                        Some("Net returned IoError.PermissionDenied. Check --grant-net 127.0.0.1:PORT or --grant-net loopback."),
+                    "Db" if slime_check::Ty::DbError.error_code("PermissionDenied") == Some(*code) =>
+                        Some("Db returned DbError.PermissionDenied. Check --grant-db PATH."),
+                    _ => None,
+                };
+                if let Some(message) = hint {
+                    providers.denied.insert((*code, message));
+                }
+            }
+        }
         self.record(cap, method, &res);
         res
     }

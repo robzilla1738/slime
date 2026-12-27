@@ -863,7 +863,7 @@ pub fn cmd_fmt(path: &str, check: bool, json: bool) -> Result<i32, String> {
     Ok(if rep.errors > 0 { 1 } else { 0 })
 }
 
-/// `slime run <file|pkg> [--record off|failed|all] [--record-policy TOML] [--record-out PATH] [--fn F] [--arg T:V] [--backend vm|jit|native] [--jit-verify] [--json]`
+/// Execute a function with the provider grants selected by `slime run`.
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_run(
     record_clock: bool,
@@ -949,9 +949,6 @@ pub fn cmd_run(
     }
 
     let has_stdio = func.needs.contains("Stdio");
-    if has_stdio && backend == RunBackend::Native && io_cfg.mode != crate::cap_providers::IoMode::Os {
-        return Err("native Stdio requires --io-mode os".into());
-    }
     let binary_stdout = has_stdio && io_cfg.mode == crate::cap_providers::IoMode::Os && mir.functions.iter().any(|f| {
         f.blocks.iter().any(|b| b.stmts.iter().any(|s| matches!(s,
             slime_mir::Statement::CapabilityCall { cap, method, .. }
@@ -965,6 +962,15 @@ pub fn cmd_run(
             .iter()
             .any(|b| b.stmts.iter().any(|s| matches!(s, slime_mir::Statement::Print { .. })))
     });
+    let finish_run = |caps: &crate::cap_providers::HostCapabilities, value: &Value| -> Result<(), String> {
+        caps.flush_io_log(io_cfg)?;
+        if !json && matches!(ret_ty, MirType::Enum(id)
+            if mir.enums[id.0 as usize].variants.get(1).is_some_and(|v| v.name == "Err"))
+        {
+            caps.report_denied_grants(value);
+        }
+        Ok(())
+    };
     let start = Instant::now();
     let (backend_name, val_str, val_json, printed) = match backend {
         RunBackend::Vm => {
@@ -976,7 +982,7 @@ pub fn cmd_run(
             let hook = observed.trace.hook(legacy_trace_enabled);
             match vm.call_by_name_with_caps(&target_name, vals, &mut host_caps, hook) {
                 Ok(v) => {
-                    host_caps.flush_io_log(io_cfg)?;
+                    finish_run(&host_caps, &v)?;
                     let stdout = vm.take_stdout();
                     if legacy_trace_enabled {
                         if let Some(save_raw) = save_run {
@@ -1084,7 +1090,7 @@ pub fn cmd_run(
             let mut session = LiveSession::new(mir.clone(), jit_opts).map_err(|e| e.to_string())?;
             match session.call_by_name_with_caps(&target_name, vals, &mut host_caps) {
                 Ok(v) => {
-                    host_caps.flush_io_log(io_cfg)?;
+                    finish_run(&host_caps, &v)?;
                     ("jit", format_value(&v), value_to_json(&v), session.take_stdout())
                 }
                 Err(e) => {

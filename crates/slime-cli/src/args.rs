@@ -123,7 +123,7 @@ pub enum Command {
         /// Emit RFC 8259 JSON report.
         json: bool,
     },
-    /// `slime run <file|pkg> [--record off|failed|all] [--record-policy TOML] [--record-out PATH] [--fn <name>] [--arg <spec>]... [--backend vm|jit|native] [--jit-verify] [--save-run [PATH]] [--no-record] [--json]`
+    /// Execute a function with explicit provider grants. See `slime run --help`.
     Run {
         record_clock: bool,
         record_mode: Option<String>,
@@ -782,6 +782,24 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
         }
         i += 1;
     }
+    // A native process only has OS providers. Silently ignoring a requested
+    // memory provider could turn a simulated write into a real one.
+    if backend == RunBackend::Native
+        && (io_cfg.mode != crate::cap_providers::IoMode::Os
+            || io_cfg.record_io.is_some()
+            || io_cfg.replay_io.is_some())
+    {
+        return Err("--backend native requires --io-mode os. Use --backend vm or jit for memory, --record-io or --replay-io".into());
+    }
+    if io_cfg.replay_io.is_some() && io_cfg.mode != crate::cap_providers::IoMode::Recorded {
+        return Err("--replay-io requires --io-mode recorded".into());
+    }
+    if io_cfg.mode == crate::cap_providers::IoMode::Recorded && io_cfg.record_io.is_some() {
+        return Err("--record-io requires --io-mode os or memory".into());
+    }
+    if io_cfg.mode != crate::cap_providers::IoMode::Recorded && io_cfg.net_grant.is_some() {
+        io_cfg.net_grant()?;
+    }
     if jit_verify && backend != RunBackend::Jit {
         return Err("--jit-verify requires --backend jit".to_owned());
     }
@@ -806,6 +824,37 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
         no_record,
         json,
     })
+}
+
+#[test]
+fn run_help_lists_and_demonstrates_every_parsed_option() {
+    use std::collections::BTreeSet;
+
+    let Command::Usage(help) = parse_args(&["run".into(), "--help".into()]).expect("run help") else {
+        panic!("missing run help");
+    };
+    // Discover literal flags directly from parse_run, including aliases. A
+    // second hand-maintained list could miss a new flag in both places.
+    let parser = include_str!("args.rs")
+        .split_once("fn parse_run(").expect("run parser").1
+        .split_once("\n}").expect("end of run parser").0;
+    let flags: BTreeSet<_> = parser.split('"')
+        .filter(|s| s.starts_with("--") && !s.contains(char::is_whitespace))
+        .collect();
+    assert!(!flags.is_empty());
+    let (usage, examples) = help.split_once("    Examples\n").expect("run examples");
+    let listed: BTreeSet<_> = usage.split_ascii_whitespace()
+        .map(|word| word.trim_matches(['[', ']']))
+        .filter(|word| word.starts_with("--"))
+        .collect();
+    let mut shown = BTreeSet::new();
+    for example in examples.lines().filter_map(|line| line.trim().strip_prefix("slime run ")) {
+        let args: Vec<_> = example.split_ascii_whitespace().map(String::from).collect();
+        parse_run(&args).unwrap_or_else(|e| panic!("invalid example {example}: {e}"));
+        shown.extend(example.split_ascii_whitespace().filter(|word| word.starts_with("--")));
+    }
+    assert_eq!(flags, listed, "run usage and parser disagree");
+    assert_eq!(flags, shown, "run examples and parser disagree");
 }
 
 fn parse_sims(args: &[String], i: &mut usize) -> Result<usize, String> {
@@ -1690,8 +1739,30 @@ Commands:
   upgrade-diff OLD NEW [--consumer DIR]... [--repin] [--json]
                                                  Check package changes and consumers (exit 3 on breakage)
   fmt <file|dir|slime.toml> [--check] [--json]   Format file or package canonically (or verify)
-  run <file|pkg> [--record off|failed|all] [--record-policy TOML] [--record-out PATH] [--record-clock] [--fn F] [--arg T:V] [--backend vm|jit|native] [--jit-verify] [--json]
-                                                 Compile and execute a Slime function (recording defaults to off)
+  run <file|pkg> [--fn F] [--arg T:V]... [--backend vm|jit|native] [--jit-verify] [--json]
+                 [--record off|failed|all] [--record-policy TOML] [--record-out PATH]
+                 [--record-clock] [--save-run [PATH]] [--no-record]
+    Execute a function (default main on the VM). Recording is off by default.
+    Host files, TCP and SQLite need explicit grants, even with uses { Fs, Net, Db }.
+      --grant-fs DIR              Read and write beneath an existing directory
+      --grant-fs-ro               Make the preceding --grant-fs read-only
+      --grant-net ADDR            Allow loopback or one 127.0.0.1:PORT
+      --grant-db PATH             Allow one database, a directory ending in / or :memory:
+      --io-mode os|memory|recorded   OS by default. Memory and replay require VM or JIT.
+      --record-io PATH            Save provider responses for offline replay (VM or JIT)
+      --replay-io PATH            Supply the transcript for --io-mode recorded
+    Examples
+      slime run write.slime --io-mode os --grant-fs ./data
+      slime run read.slime --grant-fs ./data --grant-fs-ro
+      slime run server.slime --grant-net 127.0.0.1:8080 --grant-db ./shop.db
+      slime run demo.slime --io-mode memory --record-io calls.tsv
+      slime run demo.slime --io-mode recorded --replay-io calls.tsv
+      slime run math.slime --fn square --arg i32:7 --backend jit --jit-verify --json
+      slime run demo.slime --record all --record-policy record.toml --record-out demo.slimerun
+      slime run demo.slime --record-clock --save-run clock.slimerun
+      slime run demo.slime --no-record
+    For built executables set SLIME_GRANT_FS_ROOT, SLIME_GRANT_FS_RO=1,
+    SLIME_GRANT_NET or SLIME_GRANT_DB in the process environment.
   test TEST.slimecase --offline --candidate PATH [--json]
   test TEST.slime --offline --candidate PATH [--json]
   keep TEST.slimecase --out TEST.slime [--max-opens N]

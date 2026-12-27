@@ -1,4 +1,4 @@
-# Slime Specification — 04 · Capabilities, `.slimerun`, Verification, and Worlds (compiler 0.0.6)
+# Slime Specification — 04 · Capabilities, `.slimerun`, Verification, and Worlds (compiler 0.0.8)
 
 Slime keeps side effects explicit through statically specialized capabilities (`uses` / `with`), separates real OS execution (`slime run`) from zero-syscall test sandboxing (`slime test`), records 3-tier **`.slimerun` (`SLMRUN01`)** flight traces for CoW time-travel debugging and differential **`slime prove`**, and ships seeded `forall`, `std.verify`, `std.sim`, and opt-in `@world` with **zero bytes** linked into default `--release` builds.
 
@@ -14,17 +14,35 @@ Ordinary functions have no ambient access to hardware, clocks, files, sockets, o
 | `Clock` | `delta_secs() -> f32`, `now_ns()`, `unix_ms()`, `sleep_until_ns(u64)`, `poll_ready_timers()` (last four return `u64`) | `Clock.Fixed(...)` | **Active** (`runtime_active: true`; real OS in `slime run`, sandboxed in `slime test`) |
 | `Fs` | `open`, `stat`, `rename`, `remove`, `sync_dir`, `mkdir_all`, `read_dir`, `read_bytes`, `write_atomic`, `exists`, `mkdir_p` | `--grant-fs DIR` or `--io-mode memory` | Rooted files. Binary convenience methods added in 0.0.8. |
 | `Stdio` | `read_bytes`, `write_bytes`, `flush` | OS streams | Binary input and output in 0.0.8. |
-| `Net` | `tcp_listen`, `tcp_connect` | `Net.Mock` | TCP requires a grant. DNS is a host API. |
+| `Net` | `tcp_listen`, `tcp_connect` | `--grant-net ADDR` or `--io-mode memory` | Loopback TCP. DNS is a host API. |
+| `Db` | `open`, prepared statements, transaction and row methods | `--grant-db PATH` or `--io-mode memory` | SQLite with explicit database access. |
 | `Random` | None | `Random.Seeded(seed: u64)` | The host supplies randomness. No source methods are registered. |
 | `Env` / `Args` | `slime-io` env/CLI access | `MemEnv` / `MemArgs` | **Active** (`runtime_active: true`; real OS in `slime run`, sandboxed in `slime test`) |
 | `Input` | `pressed(key)`, `held(key)`, `released(key) -> bool` | `Input.Scripted([(tick, ev), ...])` | Type-checked in library `uses { Input }` functions; `E0315` in `main`/`test` until host input wiring |
 | `Window` / `Audio` | *(reserved for window/audio host capabilities)* | `Window.Virtual(w, h)`, `Audio.Capture` | Provider syntax reserved; calls fail with `E0310` |
 
-Private helpers infer `uses`. Public functions declare their required capabilities explicitly (`E0315`). The CLI supplies OS providers to `slime run` and limits `slime test` to `Console` by default. An ungranted runtime call traps with `MissingCapability`.
+Private helpers infer `uses`. Public functions declare their required capabilities explicitly (`E0315`). Tests run in a sandbox with ambient host files, TCP and SQLite disabled. A missing provider can trap with `MissingCapability`.
+
+### Runtime grants
+
+A declaration such as `uses { Fs }` describes a function's effects. Each run starts without OS file, TCP or SQLite access. The OS provider returns `Err(IoError.PermissionDenied)` for ungranted file and TCP operations and `Err(DbError.PermissionDenied)` for an ungranted database. Handle the error, or use `println(e)` to see its name and the relevant grant options.
+
+Use flags with `slime run`, including `slime run --backend native`. For a standalone executable built with `slime build`, set the corresponding environment variables when launching it. The CLI ignores inherited grant variables when choosing grants for `slime run`.
+
+| Access | Example flags for `slime run app.slime` | Environment for a built executable |
+|---|---|---|
+| Files relative to an existing directory | `--grant-fs ./data` | `SLIME_GRANT_FS_ROOT=./data` |
+| Read-only files | `--grant-fs ./data --grant-fs-ro` | `SLIME_GRANT_FS_ROOT=./data SLIME_GRANT_FS_RO=1` |
+| One loopback TCP port | `--grant-net 127.0.0.1:8080` | `SLIME_GRANT_NET=127.0.0.1:8080` |
+| Any loopback port, including ephemeral listeners | `--grant-net loopback` | `SLIME_GRANT_NET=loopback` |
+| One SQLite database file | `--grant-db ./orders.db` | `SLIME_GRANT_DB=./orders.db` |
+| In-memory SQLite | `--grant-db :memory:` | `SLIME_GRANT_DB=:memory:` |
+
+A database grant ending in `/` allows database paths under that directory. Prefer an exact file for a single database. File grants and database grants are independent. See the [two-directory tutorial](../v0.0.7-tutorial.md#write-a-file-with-slime-008).
+
+`--io-mode os` is the default. For VM and JIT runs, `--io-mode memory` provides isolated in-memory files, simulated loopback TCP and in-memory SQLite. Save provider responses with `--record-io calls.tsv` and supply them offline with `--io-mode recorded --replay-io calls.tsv`. Transcripts can contain file contents and database values. Keep them private. The native backend supports OS mode only.
 
 ### Rooted files in 0.0.8
-
-Use `slime run app.slime --io-mode os --grant-fs ./data` for a writable directory. Add `--grant-fs-ro` for read-only access. Native executables take `SLIME_GRANT_FS_ROOT` and optional `SLIME_GRANT_FS_RO=1`. An OS provider without a grant returns `IoError.PermissionDenied`. For deterministic tests, use `--io-mode memory`. Capture calls with `--record-io FILE` and replay them offline with `--io-mode recorded --replay-io FILE`.
 
 ```slime
 pub fn has_config() -> Result<bool, IoError> uses { Fs } {

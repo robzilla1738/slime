@@ -167,6 +167,64 @@ fn slime_cmd(args: &[&str]) -> std::process::Output {
 }
 
 #[test]
+fn active_file_tcp_and_database_operations_run_with_real_grants() {
+    let root = repo_root();
+    let contract = parse_contract(&fs::read_to_string(root.join("contracts/v007_ops.toml")).expect("catalog"));
+    let source = root.join("crates/slime-cli/tests/fixtures/granted_ops.slime");
+    let dir = std::env::temp_dir().join(format!("slime-granted-ops-{}", std::process::id()));
+    fs::create_dir(&dir).expect("create test root");
+    for backend in ["vm", "jit", "native"] {
+        let grant = dir.join(backend);
+        fs::create_dir(&grant).expect("create grant");
+        let trace = dir.join(format!("{backend}.tsv"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_slime"));
+        cmd.arg("run").arg(&source)
+            .args(["--backend", backend, "--grant-net", "loopback", "--grant-db", ":memory:", "--grant-fs"])
+            .arg(&grant);
+        if backend != "native" {
+            cmd.arg("--record-io").arg(&trace);
+        }
+        let out = cmd.output().expect("run granted operations");
+        assert!(out.status.success(), "{backend}: {out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "0", "{backend}: {out:?}");
+        assert_eq!(fs::read(grant.join("notes/meta/a")).expect("file contents"), b"x");
+        if backend == "native" {
+            continue;
+        }
+        // Check actual successful provider responses, including handle methods
+        // with the same source name (File.close and TcpListener.close).
+        let transcript = fs::read_to_string(trace).expect("provider transcript");
+        let seen: BTreeSet<_> = transcript.lines().map(|line| {
+            let (key, result) = line.rsplit_once('\t').expect("transcript result");
+            assert!(!result.starts_with("ER:"), "{backend}: {line}");
+            key
+        }).collect();
+        let mut covered = BTreeSet::new();
+        for op in contract.ops.iter().filter(|op| {
+            op.status == "active" && matches!(op.cap.as_str(), "Fs" | "Net" | "Db")
+        }) {
+            let (owner, _) = op.signature.split_once('.').expect("method signature");
+            let mut method = if op.receiver == "cap" {
+                op.method.clone()
+            } else {
+                format!("{}_{}", owner.to_ascii_lowercase(), op.method)
+            };
+            if op.method == "read" {
+                method.push_str("_into");
+            }
+            let key = format!("{}\t{method}", op.cap);
+            assert!(seen.contains(key.as_str()), "{backend} missed {} ({key})", op.id);
+            assert!(covered.insert(key), "duplicate method on op {}", op.id);
+        }
+        assert!(covered.len() >= 49, "active operation coverage regressed");
+        for key in seen.into_iter().filter(|key| !key.starts_with("Clock\t")) {
+            assert!(covered.contains(key), "{backend} ran {key} without an active contract");
+        }
+    }
+    fs::remove_dir_all(dir).expect("clean up");
+}
+
+#[test]
 fn contract_ids_handles_matrix_and_compiler_signatures_are_synced() {
     let root = repo_root();
     let text = fs::read_to_string(root.join("contracts/v007_ops.toml")).expect("read contract");
@@ -195,6 +253,15 @@ fn contract_ids_handles_matrix_and_compiler_signatures_are_synced() {
     assert_eq!(c.trap_codes.get("GenerationExhausted"), Some(&12));
     assert_eq!(c.io_errors.get("Other"), Some(&255));
     assert_eq!(c.db_errors.get("Other"), Some(&255));
+    for (ty, expected) in [
+        (slime_check::Ty::IoError, &c.io_errors),
+        (slime_check::Ty::DbError, &c.db_errors),
+    ] {
+        assert_eq!(ty.error_variants().len(), expected.len());
+        for (name, &code) in expected {
+            assert_eq!(ty.error_code(name), Some(code), "{ty:?}.{name}");
+        }
+    }
     assert!(c.handles.contains("DbRows"), "missing DbRows handle contract");
     for h in ["File", "TcpListener", "TcpStream", "DbConn", "DbStmt", "DbTx", "DbRows"] {
         assert!(c.handles.contains(h), "missing handle {h}");
