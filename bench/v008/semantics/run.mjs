@@ -215,10 +215,8 @@ for (const step of ["clean", "allocate", "revert"]) {
         "metrics/lib.slime",
       );
       assert.equal(diag.primary_span.start_line, 1);
-      assert.match(
-        diag.message,
-        /process -> __pkg_metrics__measure -> __pkg_metrics__inner/,
-      );
+      assert.match(diag.message, /process -> measure -> inner\b/);
+      assert.doesNotMatch(diag.message, /__pkg_|__module_/);
     }
   } else {
     assert.equal(result.ok, true);
