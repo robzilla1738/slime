@@ -362,12 +362,17 @@ fn server_surface_opt_in_record_emits_slmrun02_and_default_has_zero_recorder_sym
         Ok(c) => c,
         Err(_) => { return 2 }
     }
+    let tx0 = match conn.begin_tx(max_dl) {
+        Ok(t) => t,
+        Err(_) => { let _ = conn.close(); return 3 }
+    }
     let ddl = match conn.prepare("CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY, my_custom_secret TEXT, api_key TEXT, note TEXT)") {
         Ok(s) => s,
-        Err(_) => { let _ = conn.close(); return 3 }
+        Err(_) => { let _ = tx0.rollback(); let _ = conn.close(); return 3 }
     }
     let _ = ddl.exec(max_dl)
     let _ = ddl.finalize()
+    let _ = tx0.commit()
 
     let tx1 = match conn.begin_tx(max_dl) {
         Ok(t) => t,
@@ -467,6 +472,11 @@ fn server_surface_opt_in_record_emits_slmrun02_and_default_has_zero_recorder_sym
             && !format!("{:?}", t_tbl.rows[0]).contains("my_custom_secret_val"),
         "secret leaked into parsed prestate row: {:?}",
         t_tbl.rows[0]
+    );
+    assert_eq!(
+        arch.header.dropped_events, 0,
+        "DDL bootstrap must not emit RecordGap/dropped_events, got {:?}",
+        arch.events
     );
     let rec = arch.reconcile();
     assert!(

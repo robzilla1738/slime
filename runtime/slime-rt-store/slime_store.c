@@ -1120,29 +1120,20 @@ static char *quote_ident_sql(const char *ident) {
     return out;
 }
 
-static void capture_table_prestate(v1_conn_t *conn, v1_tx_t *tx, const char *table) {
+static void capture_table_prestate(v1_conn_t *conn, v1_tx_t *tx, const char *table, bool is_ddl) {
     if (!conn->recorder_cb || str_list_contains(&tx->captured_tables, table)) return;
-    if (!str_list_add_unique(&tx->captured_tables, table)) {
-        tx->prestate_incomplete = true;
-        emit_event(conn, SLIME_STORE_EV_RECORD_GAP, 0u, tx->self_h, 0ULL,
-                   SLIME_DB_ERR_OTHER, SQLITE_NOMEM, 0u, true, tx->schema_version, 0ULL, 0ULL,
-                   "prestate_oom", NULL, 0u);
-        return;
-    }
 
     conn->in_prestate = true;
-    uint64_t schema_ver = 0ULL, user_ver = 0ULL;
-    (void)query_u64_pragma(conn, "PRAGMA schema_version;", &schema_ver);
-    (void)query_u64_pragma(conn, "PRAGMA user_version;", &user_ver);
-
-    /* Fetch exact DDL from sqlite_master. */
+    /* Fetch exact DDL from sqlite_master (also detects tables not yet created by DDL). */
     char *ddl = NULL;
     size_t ddl_len = 0u;
+    bool table_exists = false;
     sqlite3_stmt *ms = NULL;
     if (sqlite3_prepare_v2(conn->raw,
             "SELECT sql FROM sqlite_master WHERE type='table' AND name=?1;", -1, &ms, NULL) == SQLITE_OK) {
         if (sqlite3_bind_text(ms, 1, table, (int)strlen(table), SQLITE_TRANSIENT) == SQLITE_OK &&
             sqlite3_step(ms) == SQLITE_ROW) {
+            table_exists = true;
             const unsigned char *s = sqlite3_column_text(ms, 0);
             int slen = sqlite3_column_bytes(ms, 0);
             if (s && slen >= 0) {
@@ -1156,6 +1147,24 @@ static void capture_table_prestate(v1_conn_t *conn, v1_tx_t *tx, const char *tab
         }
         sqlite3_finalize(ms);
     }
+    if (is_ddl && !table_exists) {
+        free(ddl);
+        conn->in_prestate = false;
+        return;
+    }
+    if (!str_list_add_unique(&tx->captured_tables, table)) {
+        free(ddl);
+        conn->in_prestate = false;
+        tx->prestate_incomplete = true;
+        emit_event(conn, SLIME_STORE_EV_RECORD_GAP, 0u, tx->self_h, 0ULL,
+                   SLIME_DB_ERR_OTHER, SQLITE_NOMEM, 0u, true, tx->schema_version, 0ULL, 0ULL,
+                   "prestate_oom", NULL, 0u);
+        return;
+    }
+
+    uint64_t schema_ver = 0ULL, user_ver = 0ULL;
+    (void)query_u64_pragma(conn, "PRAGMA schema_version;", &schema_ver);
+    (void)query_u64_pragma(conn, "PRAGMA user_version;", &user_ver);
 
     char *quoted = quote_ident_sql(table);
     size_t qlen = quoted ? strlen(quoted) : 0u;
@@ -1268,7 +1277,7 @@ static void capture_table_prestate(v1_conn_t *conn, v1_tx_t *tx, const char *tab
 static void capture_stmt_prestate(v1_conn_t *conn, v1_stmt_t *stmt) {
     if (!conn->recorder_cb || !conn->active_tx) return;
     for (size_t i = 0u; i < stmt->touched_tables.count; ++i) {
-        capture_table_prestate(conn, conn->active_tx, stmt->touched_tables.items[i]);
+        capture_table_prestate(conn, conn->active_tx, stmt->touched_tables.items[i], stmt->saw_ddl);
     }
 }
 
