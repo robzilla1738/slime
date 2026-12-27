@@ -235,6 +235,8 @@ def audit(out, binary, mode):
             *(["--smoke"] if smoke else []))
     if not smoke:
         w5.audit(read(out / "order/load.json"), digest(out / "order/slime_order"))
+        command(sys.executable, "-B", BENCH / "peers/dispatch.py", "--verify",
+                "--slime", binary, "--out", out / "peer")
         transaction_evidence.shop(read(out / "shop-schedule.json"), compiler)
         transaction_evidence.dispatch(read(out / "history.json"))
         require("Stalled W5 writer correctly inconclusive." in (out / "startup.log").read_text(),
