@@ -1,20 +1,20 @@
 /*
- * Thin live Linux x86-64 X11 window host driver for compiled Slime apps using
+ * Shared live window host driver for compiled Slime apps using
  * `slime-llvm`'s single-owner `AppAdapterSpec` ABI.
  *
  * Zero simulation logic lives here — Slime owns the world, physics, collisions,
  * score, and RenderInstance packing. This host supplies only windowing, input
- * polling, frame pacing, and software blit presentation via `libX11`.
+ * polling, frame pacing, and software blit presentation via X11 or AppKit.
  *
  * Optional CLI flags for automated CI / dual-target verification:
  *   --input-bits <mask>   Initial synthetic input bitmask (u32)
  *   --frames <N>          Run exactly N fixed-dt steps (1/60s) then close cleanly
  *   --seed <u32>          Pass seed to slime_app_init(seed)
  *   --json-report         Print final compiled state & playfield pixel hash as JSON
- *   --headless            Skip XOpenDisplay (pure raster + pixel hash check)
+ *   --headless            Skip native window creation (pure raster + pixel hash check)
  */
 
-#include "slime_window_x11.h"
+#include "slime_window.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -158,12 +158,12 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    SlimeWindowX11 *win = NULL;
+    SlimeWindow *win = NULL;
     if (!headless) {
         win = slime_win_open("Slime App", 640, 360);
         if (!win) {
             slime_fb_free(&fb);
-            fprintf(stderr, "error: failed to open X11 display\n");
+            fprintf(stderr, "error: failed to open %s window\n", slime_win_backend());
             return 2;
         }
     }
@@ -180,7 +180,12 @@ int main(int argc, char **argv) {
     for (;;) {
         if (win) {
             int alive = slime_win_poll_events(win, &input, &fb);
-            if (alive <= 0) break;
+            if (alive < 0) {
+                fprintf(stderr, "error: native window polling failed\n");
+                rc = 5;
+                goto cleanup_app;
+            }
+            if (!alive) break;
         }
         uint32_t bits = synth_bits | input_bits_from_host(&input);
         if (slime_app_step(bits, fixed_dt) != 0) {
@@ -189,8 +194,10 @@ int main(int argc, char **argv) {
             goto cleanup_app;
         }
         render_instances(&fb);
-        if (win) {
-            slime_win_present(win, &fb);
+        if (win && slime_win_present(win, &fb) != 0) {
+            fprintf(stderr, "error: native frame presentation failed\n");
+            rc = 6;
+            goto cleanup_app;
         }
         slime_input_end_frame(&input);
         frames += 1;
@@ -202,20 +209,22 @@ int main(int argc, char **argv) {
     uint64_t fb_hash = slime_fb_hash_fnv1a(&fb);
     uint32_t render_count = slime_app_render_count();
     if (json_report) {
+        SlimeWindowStats stats = {0};
+        if (win) slime_win_get_stats(win, &stats);
 #ifdef SLIME_APP_HAS_OBSERVERS
         printf(
-            "{\"backend\":\"%s\",\"frames\":%d,\"render_count\":%u,\"fb_hash\":\"0x%016llx\","
+            "{\"backend\":\"%s\",\"frames\":%d,\"presented\":%llu,\"render_count\":%u,\"fb_hash\":\"0x%016llx\","
             "\"ship_x\":%.6f,\"ship_y\":%.6f,\"ship_angle\":%.6f,\"score\":%u}\n",
-            win ? "x11" : "headless",
-            frames, render_count, (unsigned long long)fb_hash,
+            win ? slime_win_backend() : "headless",
+            frames, (unsigned long long)stats.frames_presented, render_count, (unsigned long long)fb_hash,
             (double)slime_app_ship_x(), (double)slime_app_ship_y(),
             (double)slime_app_ship_angle(), slime_app_score()
         );
 #else
         printf(
-            "{\"backend\":\"%s\",\"frames\":%d,\"render_count\":%u,\"fb_hash\":\"0x%016llx\"}\n",
-            win ? "x11" : "headless",
-            frames, render_count, (unsigned long long)fb_hash
+            "{\"backend\":\"%s\",\"frames\":%d,\"presented\":%llu,\"render_count\":%u,\"fb_hash\":\"0x%016llx\"}\n",
+            win ? slime_win_backend() : "headless",
+            frames, (unsigned long long)stats.frames_presented, render_count, (unsigned long long)fb_hash
         );
 #endif
     }

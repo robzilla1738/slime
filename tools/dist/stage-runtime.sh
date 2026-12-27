@@ -5,7 +5,7 @@ data="${1:?expected share/slime directory}"
 shopt -s nullglob
 for dir in runtime/slime-rt-{c,native,io,tasks,record,checkpoint,store,app,tls}; do
   mkdir -p "$data/$dir"
-  cp "$dir"/*.{h,c,hpp} "$data/$dir/"
+  cp "$dir"/*.{h,c,hpp,m} "$data/$dir/"
 done
 
 clap=runtime/slime-rt-clap

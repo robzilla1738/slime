@@ -53,7 +53,7 @@ pub struct BuildRequest<'a> {
     pub target: BuildTarget,
     /// Build a reusable library with ABI bindings instead of an executable/app.
     pub lib: bool,
-    /// Link a live Linux x86-64 X11 window host (`--target native --window`).
+    /// Link a live X11 or AppKit window host (`--target native --window`).
     pub window: bool,
     /// Use shipping `--release` profile (strips dev/test/replay/HUD/scrubber).
     pub release: bool,
@@ -209,7 +209,7 @@ fn resource_root() -> PathBuf {
 
 fn find_repo_runtime_dir() -> Option<PathBuf> {
     let path = resource_root().join("runtime");
-    path.join("slime-rt-native/slime_window_x11.c").is_file().then_some(path)
+    path.join("slime-rt-native/slime_native_host.c").is_file().then_some(path)
 }
 
 pub(crate) fn detect_app_adapter(
@@ -2601,7 +2601,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 "`--target native --window` requires `@export(\"slime_app_init\")` and `@export(\"slime_app_step\")`".to_owned()
             })?;
             let rt_dir = find_repo_runtime_dir()
-                .ok_or_else(|| "could not locate runtime/slime-rt-native/slime_window_x11.c".to_owned())?;
+                .ok_or_else(|| "could not locate runtime/slime-rt-native/slime_native_host.c".to_owned())?;
             let has_obs = ad
                 .observers
                 .iter()
@@ -2661,7 +2661,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 cmd.arg(flag);
             }
             cmd.arg(if req.release { opt.as_flag() } else if req.debug { "-O0" } else { "-O2" })
-                .args(["-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"])
+                .args(["-ffunction-sections", "-fdata-sections"])
                 .arg(format!("-I{}", rt_dir.join("slime-rt-native").display()));
             if has_obs {
                 cmd.arg("-DSLIME_APP_HAS_OBSERVERS");
@@ -2683,18 +2683,23 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             cmd.args(["-x", "c"])
                 .arg(rt_dir.join("slime-rt-c/slime_rt.c"))
                 .arg(rt_dir.join("slime-rt-native/slime_native_host.c"))
-                .arg(rt_dir.join("slime-rt-native/slime_window_x11.c"))
-                .arg(rt_dir.join("slime-rt-native/slime_app_x11_main.c"))
-                .args(["-lX11", "-lm", "-o"])
-                .arg(&bin_out);
-            let output = cmd
+                .arg(rt_dir.join("slime-rt-native/slime_app_x11_main.c"));
+            if cfg!(target_os = "macos") {
+                cmd.args(["-x", "objective-c", "-fobjc-arc"])
+                    .arg(rt_dir.join("slime-rt-native/slime_window_appkit.m"))
+                    .args(["-framework", "AppKit", "-framework", "CoreGraphics", "-Wl,-dead_strip"]);
+            } else {
+                cmd.arg(rt_dir.join("slime-rt-native/slime_window_x11.c"))
+                    .args(["-lX11", "-lm", "-Wl,--gc-sections"]);
+            }
+            let output = cmd.arg("-o").arg(&bin_out)
                 .output()
-                .map_err(|e| format!("failed to invoke clang for X11 window build: {e}"));
+                .map_err(|e| format!("failed to invoke clang for native window build: {e}"));
             let _ = fs::remove_dir_all(&cr_dir);
             let output = output?;
             if !output.status.success() {
                 return Err(format!(
-                    "native X11 build failed:\n{}",
+                    "native window build failed:\n{}",
                     String::from_utf8_lossy(&output.stderr)
                 ));
             }

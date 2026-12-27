@@ -188,7 +188,7 @@ pub enum Command {
         target: BuildTarget,
         /// Emit a drop-in library instead of an executable/app.
         lib: bool,
-        /// Link a live native X11 window host (`--target native --window`).
+        /// Link a live native AppKit or X11 window host (`--target native --window`).
         window: bool,
         /// Shipping profile (`--release`: strips dev/test/replay/HUD/scrubber).
         release: bool,
@@ -1630,7 +1630,7 @@ Commands:
                    [--host-allocator (web)] [--record-runtime] [--fault-inject] [--locked] [--offline] [--emit-iface] [--reuse] [--out DIR]
                    [--emit-llvm] [--emit-shaders] [--emit-compute] [--bundle-html] [--budget-bytes N]
                    [--gzip-budget-bytes N] [--budget-kib N] [--gzip-budget-kib N] [--json]
-                                                 Build native/X11, Web, AudioWorklet, CLAP, C/MSVC, Swift, or Rust cartridge
+                                                 Build native (AppKit/X11), Web, AudioWorklet, CLAP, C/MSVC, Swift, or Rust cartridge
                                                  --reuse verifies local native, C, Rust or Wasm backend results
                                                  --emit-compute adds WebGPU/Wasm map bindings for --lib --target web
                                                  --emit-compute --simd128 adds native f32 maps for --lib --target native|c
