@@ -112,7 +112,11 @@ try {
     assert.equal(event.revision, revisions.get(step.id) ?? event.revision, step.name + " revisit");
     revisions.set(step.id, event.revision);
     assert.equal(new Set(revisions.values()).size, revisions.size, "stale watcher revision");
-    return {elapsed, incremental: !!event.incremental, wakeup: event.wakeup, revision: event.revision};
+    // refresh_ms is a component of settle_ms. Keep both rather than
+    // summing overlapping clocks or treating the HTTP path as sequential.
+    const phases = {settle: event.settle_ms, refresh: event.refresh_ms, patch: event.patch_ms,
+      execute: event.execute_ms, reconcile: event.reconcile_ms};
+    return {elapsed, phases, incremental: !!event.incremental, wakeup: event.wakeup, revision: event.revision};
   }
 
   const initialCheck = await check(baseline, started);
@@ -151,7 +155,7 @@ try {
     console.log(JSON.stringify({
       round, kind, edit: step.name, source: step.id, generation: observed ? generation : undefined,
       version, observed: observed?.revision, incremental: observed?.incremental, wakeup: observed?.wakeup,
-      ms, httpMs: response.elapsed, checkMs: observed?.elapsed,
+      ms, httpMs: response.elapsed, checkMs: observed?.elapsed, phasesMs: observed?.phases,
     }));
   }
 
