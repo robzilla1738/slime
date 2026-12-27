@@ -234,6 +234,10 @@ def recording_event_limits(folder, binary):
                 and info["dropped_events"] == header["dropped_events"] == dropped
                 and (header["dropped_bytes"] > 22 * dropped if dropped else header["dropped_bytes"] == 0),
                 f"invalid event-limit recording {name}")
+        warning = tape.with_suffix(".stderr").read_text()
+        require(warning.count("recording incomplete") == int(bool(dropped)) and
+                (not dropped or (f"event limit reached ({count})" in warning and "max_ring_events" in warning)),
+                f"incorrect event limit warning {name}")
         if dropped:
             case = tape.with_suffix(".slimecase")
             kept = json.loads(command(binary, "open", case, "--json"), object_pairs_hook=unique)
@@ -364,6 +368,9 @@ def recording_policy(folder, binary):
         end = 20 + int.from_bytes(raw[8:12], "little")
         header = json.loads(raw[20:end], object_pairs_hook=unique)
         info = json.loads(command(binary, "open", case, "--json"), object_pairs_hook=unique)
+        warning = recording.with_suffix(".stderr").read_text()
+        require(warning.count("recording incomplete") == 1 and f"byte limit reached ({budget})" in warning
+                and "max_bytes" in warning and "--record-policy" in warning, f"invalid warning {budget}")
         used = len(raw) - end
         require(0 <= used <= budget and bool(used) == bool(budget)
                 and header["incomplete_reason"] == "byte_limit_exceeded"
@@ -480,6 +487,9 @@ def audit(out, binary, mode):
     transaction_evidence.contention(read(folder / "contention.json"), folder, compiler)
     redaction(out / "redaction", binary)
     recording_policy(out / "record-policy", binary)
+    if sys.platform == "linux":
+        command(sys.executable, "-B", BENCH / "cases/record_tables.py",
+                "--slime", binary, "--verify", "--out", out / "record-tables")
     command(sys.executable, "-B", BENCH / "cases/purchases/audit_cancellation.py",
             "--slime", binary, "--out", out / "purchases-cancel")
     smoke = mode == "smoke"

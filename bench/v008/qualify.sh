@@ -93,6 +93,9 @@ services() {
   python3 -B bench/v008/cases/purchases/reduce.py --slime "$slime" --out "$out/reduction"
   python3 -B bench/v008/cases/purchases/redaction.py --slime "$slime" --out "$out/redaction"
   python3 -B bench/v008/cases/record_policy.py --slime "$slime" --out "$out/record-policy"
+  if [[ $(uname -s) == Linux ]]; then
+    python3 -B bench/v008/cases/record_tables.py --slime "$slime" --out "$out/record-tables"
+  fi
   python3 -B bench/v008/cases/purchases/cancellation.py --slime "$slime" --out "$out/purchases-cancel"
   python3 -B bench/v008/cases/purchases/cancel_precedence.py --slime "$slime" \
     --capture "$out/purchases-cancel/commit/register.slimerun" --out "$out/cancel-precedence"
