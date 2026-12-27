@@ -14,6 +14,14 @@ case "$parallel" in
   1) [[ "$mode" == full ]] || { echo 'Parallel qualification requires full mode' >&2; exit 2; } ;;
   *) echo 'SLIME_QUALIFY_PARALLEL must be 0 or 1' >&2; exit 2 ;;
 esac
+mixed_jobs=${SLIME_MIXED_JOBS-3}
+candidate_jobs=${SLIME_CANDIDATE_JOBS-2}
+for jobs in "$mixed_jobs" "$candidate_jobs"; do
+  case "$jobs" in
+    [1-9]|10) ;;
+    *) echo 'SLIME_MIXED_JOBS and SLIME_CANDIDATE_JOBS must be 1 through 10' >&2; exit 2 ;;
+  esac
+done
 slime="$PWD/target/release/slime"
 cargo build --release --locked -p slime-cli
 export SLIME_BIN="$slime"
@@ -34,7 +42,7 @@ conformance() {
 }
 
 mixed_edits() {
-  python3 -B bench/v008/selection/campaign.py "$slime" "$out/mixed" --jobs 3
+  python3 -B bench/v008/selection/campaign.py "$slime" "$out/mixed" --jobs "$mixed_jobs"
 }
 
 services() {
@@ -66,7 +74,7 @@ services() {
     if [[ "$parallel" == 0 ]]; then mixed_edits; fi
     for service in shop w5 dispatch; do
       python3 -B "bench/v008/cases/$service.py" --slime "$slime"
-      python3 -B bench/v008/cases/campaign.py "$service" --slime "$slime" --jobs 2 --out "$out/$service.json"
+      python3 -B bench/v008/cases/campaign.py "$service" --slime "$slime" --jobs "$candidate_jobs" --out "$out/$service.json"
     done
     python3 -B bench/v008/cases/audit.py --slime "$slime" "$out"/{shop,w5,dispatch}.json
   fi

@@ -53,6 +53,8 @@ def inputs(binary, mode):
     tools["python"] = {"version": platform.python_version(), "sha256": digest(Path(sys.executable))}
     return {
         "parallel": os.environ.get("SLIME_QUALIFY_PARALLEL", "0"),
+        "mixed_jobs": os.environ.get("SLIME_MIXED_JOBS", "3"),
+        "candidate_jobs": os.environ.get("SLIME_CANDIDATE_JOBS", "2"),
         "conformance_jobs": os.environ.get("SLIME_CONFORMANCE_JOBS", "6"),
         "schema": 1, "mode": mode, "command": ["bash", "bench/v008/qualify.sh", mode],
         "revision": command("git", "rev-parse", "HEAD"),
