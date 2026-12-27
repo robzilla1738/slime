@@ -110,6 +110,14 @@ def check(slime, out):
     source = ROOT / "runtime/slime-rt-record/test_runtime_policy.c"
     test = out / "check-policy"
     store = ROOT / "runtime/slime-rt-store"
+    for name, sources in (
+        ("check-snapshots", [Path(__file__).with_name("snapshot_capacity.c")]),
+        ("check-store", [store / "slime_store.c", store / "test_slime_store_faults.c"]),
+    ):
+        subprocess.run(["cc", "-std=c11", "-O2", "-pthread", "-DSLIME_STORE_FAULT_INJECT",
+                        "-DSLIME_STORE_RECORDING", "-I", store, *sources, "-lsqlite3",
+                        "-o", out / name], check=True)
+        subprocess.run([out / name], cwd=out, check=True, timeout=30)
     subprocess.run(["cc", "-std=c11", "-O2", "-pthread", "-DSLIME_RECORD_HEAP",
                     "-DSLIME_CAP_DB_ACTIVE", "-DSLIME_STORE_RECORDING", "-I", store,
                     source, store / "slime_store.c", "-lsqlite3", "-o", test], check=True)

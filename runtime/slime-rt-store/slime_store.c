@@ -398,7 +398,7 @@ typedef struct str_list {
     size_t cap;
 } str_list_t;
 
-/* Only compiled queries survive a capture. Never cache rows, DDL, column
+/* Only compiled queries and bounded capacity hints survive a capture. Never cache rows, DDL, column
  * metadata or version values. All access is serialized by the connection. */
 enum { RECORD_SCAN_SLOTS = 8 };
 typedef struct {
@@ -408,7 +408,9 @@ typedef struct {
     struct {
         char *table;
         sqlite3_stmt *stmt;
+        size_t prestate_hint;
     } scans[RECORD_SCAN_SLOTS];
+    size_t commit_hint;
     size_t next;
 } record_queries_t;
 #endif
@@ -1158,11 +1160,22 @@ static int slime_authorizer_cb(
     return SQLITE_OK;
 }
 
-static int record_scan(v1_conn_t *conn, const char *table, sqlite3_stmt **out) {
+/* Reserve for the previous successful snapshot size up front, up to 16 KiB.
+ * Keep no snapshot bytes. If the hint cannot be satisfied, incremental
+ * growth still gets a chance. A size hint must never trigger truncation. */
+enum { RECORD_HINT_MAX = 16 * 1024 };
+static void reserve_snapshot(byte_buf_t *empty, size_t hint) {
+    if (hint > RECORD_HINT_MAX) hint = RECORD_HINT_MAX;
+    if (empty->limit && hint > empty->limit) hint = empty->limit;
+    if (hint > 128u) (void)buf_reserve(empty, hint);
+}
+
+static int record_scan(v1_conn_t *conn, const char *table, sqlite3_stmt **out, size_t **hint) {
     record_queries_t *q = &conn->queries;
     for (size_t i = 0; i < RECORD_SCAN_SLOTS; ++i) {
         if (q->scans[i].table && strcmp(q->scans[i].table, table) == 0) {
             *out = q->scans[i].stmt;
+            *hint = &q->scans[i].prestate_hint;
             return SQLITE_OK;
         }
     }
@@ -1182,6 +1195,8 @@ static int record_scan(v1_conn_t *conn, const char *table, sqlite3_stmt **out) {
     sqlite3_free(q->scans[index].table);
     q->scans[index].table = key;
     q->scans[index].stmt = *out;
+    q->scans[index].prestate_hint = 0;
+    *hint = &q->scans[index].prestate_hint;
     return SQLITE_OK;
 }
 
@@ -1190,7 +1205,8 @@ static int serialize_table_slmp(
     uint64_t schema_ver, uint64_t user_ver, byte_buf_t *out_buf, uint32_t *out_rows) {
     *out_rows = 0u;
     sqlite3_stmt *ds = NULL;
-    int prc = record_scan(conn, table, &ds);
+    size_t *hint;
+    int prc = record_scan(conn, table, &ds, &hint);
     if (prc != SQLITE_OK) return prc;
     /* sqlite3_prepare_v2 statements recompile on the first step after a
      * schema change. Only then are column count and names current, even
@@ -1207,6 +1223,8 @@ static int serialize_table_slmp(
         sqlite3_reset(ds);
         return SQLITE_TOOBIG;
     }
+    bool prestate = out_buf->len == 0u; /* A commit already has an SLMB header. */
+    if (prestate) reserve_snapshot(out_buf, *hint);
     bool ok = buf_push(out_buf, "SLMP", 4u);
     ok = ok && buf_push_u32_le(out_buf, 1u);
     ok = ok && buf_push_u64_le(out_buf, schema_ver);
@@ -1281,6 +1299,7 @@ static int serialize_table_slmp(
     if (!ok) return out_buf->truncated ? SQLITE_TOOBIG : SQLITE_NOMEM;
     if (step_rc != SQLITE_DONE) return step_rc;
     write_u32_le(out_buf->data + row_count_pos, row_count);
+    if (prestate) *hint = out_buf->len;
     *out_rows = row_count;
     return SQLITE_OK;
 }
@@ -1392,7 +1411,9 @@ static void capture_tx_commit_snapshot(v1_conn_t *conn, v1_tx_t *tx, byte_buf_t 
     int rc = conn->last_sqlite_ext_err;
     const char *reason = "commit_snapshot_version_unavailable";
     if (err == SLIME_DB_OK) {
+        reserve_snapshot(batch, conn->queries.commit_hint);
         rc = write_commit_batch(conn, tx, batch, schema_ver, user_ver);
+        if (rc == SQLITE_OK) conn->queries.commit_hint = batch->len;
         err = map_sqlite_err(rc, false, false);
         if (batch->truncated) {
             err = SLIME_DB_ERR_RANGE;
