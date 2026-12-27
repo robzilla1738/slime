@@ -116,8 +116,36 @@ def check(slime, out):
     subprocess.run([test], cwd=out, check=True, timeout=10)
 
     subprocess.run([test, "windows.slimerun"], cwd=out, check=True, timeout=10)
+    subprocess.run([test, "splits.slimerun"], cwd=out, check=True, timeout=10)
+    subprocess.run([test, "fifo.slimerun"], cwd=out, check=True, timeout=10)
+    pipeline = out / "fifo.slimerun"
+    info = inspect_cli(slime, pipeline)
+    assert info["complete"] and info["reconciled"] and not info["gap_count"]
+    assert [e["request_id"] for e in info["timeline"]] == ["", *"ABCABCDDD"]
     subprocess.run([sys.executable, "-B", Path(__file__).with_name("record_windows.py"),
-                    out / "windows.slimerun"], check=True, timeout=10)
+                    out / "windows.slimerun", pipeline], check=True, timeout=10)
+
+    subprocess.run([test, "fifo-store.slimerun"], cwd=out, check=True, timeout=10)
+    shared = inspect_cli(slime, out / "fifo-store.slimerun")
+    assert shared["complete"] and not shared["reconciled"] and shared["ambiguous_transaction_ownership"]
+    assert [e["request_id"] for e in shared["timeline"] if e["kind"] == "tx_outcome"] == [""]
+
+    for name, reason in {
+        "duplicate": "unsupported_http_overlap",
+        "private": "redacted_query",
+        "limit": "http_pipeline_limit_exceeded",
+        "framing": "ambiguous_response_framing",
+        "close": "incomplete_http_pipeline",
+    }.items():
+        archive = out / f"fifo-{name}.slimerun"
+        subprocess.run([test, archive.name], cwd=out, check=True, timeout=10)
+        header, frames = inspect(archive)
+        info = inspect_cli(slime, archive)
+        assert not info["complete"] and not info["reconciled"] and info["gap_count"]
+        assert not header["complete"] and header["incomplete_reason"] == reason
+        if name == "private":
+            assert frames[1]["path"] == "<REDACTED>"
+            assert [f["body"] for f in frames if "status" in f] == ["a", "<REDACTED>"]
 
     for name in ("keepalive", "pipeline"):
         archive = out / f"{name}.slimerun"

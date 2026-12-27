@@ -15,8 +15,57 @@ static char *render_table(const uint8_t *data, size_t n) {
     return text;
 }
 
+/* A complete wide table, every shorter prefix, and a damaged cell.
+ * Exercise both the inline and heap column descriptor paths. */
+static void check_snapshots(void) {
+    for (unsigned cols = 16; cols <= 17; ++cols) {
+        uint8_t bytes[512] = "SLMB";
+        put_u32_le(bytes + 4, 1);
+        uint8_t *data = bytes + 12;
+        memcpy(data, "SLMP", 4);
+        put_u32_le(data + 4, 1);
+        put_u16_le(data + 24, 1);
+        data[26] = 't';
+        put_u32_le(data + 31, cols);
+        put_u32_le(data + 35, 1);
+        size_t pos = 39;
+        for (unsigned i = 0; i < cols; ++i) {
+            put_u16_le(data + pos, 1);
+            data[pos + 2] = 'a' + i;
+            pos += 3;
+        }
+        size_t row = pos;
+        for (unsigned i = 0; i < cols; ++i) {
+            data[pos++] = 1;
+            put_u64_le(data + pos, 100 + i);
+            pos += 8;
+        }
+        put_u32_le(bytes + 8, pos);
+        json_buf good = {0};
+        write_slmb_tables_json_locked(&good, bytes, pos + 12);
+        char *json = json_finish(&good);
+        assert(json && strstr(json, "\"pk\":\"100\"") && strstr(json, "\"v\":115}"));
+        assert((strstr(json, "\"v\":116}") != NULL) == (cols == 17));
+        free(json);
+        for (size_t n = 0; n < pos + 12; ++n) {
+            json_buf short_batch = {0};
+            write_slmb_tables_json_locked(&short_batch, bytes, n);
+            assert(short_batch.failed == JSON_BAD_SNAPSHOT && !json_finish(&short_batch));
+            if (n >= pos) continue;
+            json_buf short_table = {0};
+            write_single_slmp_table_locked(&short_table, data, n);
+            assert(short_table.failed == JSON_BAD_SNAPSHOT && !json_finish(&short_table));
+        }
+        data[row + 9] = 81;
+        json_buf damaged = {0};
+        write_slmb_tables_json_locked(&damaged, bytes, pos + 12);
+        assert(!finish_event_locked(&damaged));
+        assert(!s_rec_complete && !strcmp(s_incomplete_reason, "invalid_store_snapshot"));
+    }
+}
+
 static void check_prefixes(void) {
-    uint8_t data[512] = "SLMP";
+    uint8_t data[4096] = "SLMP";
     put_u32_le(data + 4, 1);
     put_u16_le(data + 24, 1);
     data[26] = 't';
@@ -25,7 +74,7 @@ static void check_prefixes(void) {
     memcpy(data + 41, "id", 2);
     put_u16_le(data + 43, 5);
     memcpy(data + 45, "title", 5);
-    for (unsigned i = 0; i < 12; i++) {
+    for (unsigned i = 0; i < 150; i++) {
         uint8_t *row = data + 50 + i * 20;
         row[0] = 1;
         put_u64_le(row + 1, i);
@@ -57,6 +106,35 @@ static void check_prefixes(void) {
         free(warm);
         free(cold);
     }
+    clear_prefixes_locked();
+
+    /* Compare an incrementally growing prefix with a cold rendering of
+     * the exact same snapshot, including both reallocation and saturation. */
+    row_prefix *slot = &s_prefixes[fnv1a64(data + 26, 1) % 4];
+    size_t old_budget = s_frame_budget;
+    s_frame_budget = 4 * 8192;
+    memcpy(data + 64, "edited", 6);
+    unsigned reserved = 0, appended = 0, full = 0;
+    for (unsigned n = 8; n <= 150; ++n) {
+        size_t len = 50 + 20 * n;
+        put_u32_le(data + 35, n);
+        size_t raw_cap = slot->raw_cap, encoded_cap = slot->encoded_cap;
+        char *warm = render_table(data, len);
+        assert(slot->raw_cap + slot->encoded_cap <= 8192);
+        if (slot->rows < n) full++;
+        else if (raw_cap == slot->raw_cap && encoded_cap == slot->encoded_cap) appended++;
+        else reserved++;
+        row_prefix saved = *slot;
+        *slot = (row_prefix){0};
+        char *cold = render_table(data, len);
+        assert(!strcmp(warm, cold));
+        free(warm);
+        free(cold);
+        free(slot->bytes);
+        *slot = saved;
+    }
+    assert(reserved > 1 && appended && full);
+    s_frame_budget = old_budget;
     clear_prefixes_locked();
 }
 #endif
@@ -187,6 +265,128 @@ static void check_heap_windows(void) {
     slime_runtime_record_net_close(newer);
 }
 
+static void reply_chunk(uint64_t h, const char *data) {
+    slime_runtime_record_net_write(h, (const uint8_t *)data, strlen(data));
+}
+
+/* Independently vary every possible two-chunk boundary in each direction,
+ * including an exact header end or a split inside a body. */
+static void check_splits(const char *output) {
+    const char *rx = "GET /first HTTP/1.1\r\nX-Request-Id: A\r\n\r\n"
+                     "POST /second HTTP/1.1\r\nX-Request-Id: B\r\nContent-Length: 2\r\n\r\n{}";
+    const char *tx = "HTTP/1.1 201 Created\r\nContent-Length: 1\r\n\r\na"
+                     "HTTP/1.1 202 Accepted\r\nContent-Length: 1\r\n\r\nb";
+    char *args[] = {"probe", "--record-out", (char *)output};
+    slime_runtime_record_init(3, args);
+    assert(s_rec_enabled);
+    for (size_t i = 1; i < strlen(rx) + strlen(tx); ++i) {
+        uint64_t h = (uint64_t)i << 32 | 1u;
+        size_t r = i <= strlen(rx) ? i : strlen(rx);
+        size_t t = i <= strlen(rx) ? strlen(tx) : i - strlen(rx);
+        size_t base = s_frames_len;
+        slime_runtime_record_net_accept(h);
+        slime_runtime_record_net_read(h, (const uint8_t *)rx, r);
+        if (r < strlen(rx)) request_part(h, rx + r);
+        assert(s_active_requests == 2 && s_window_count == 2 && !s_sole_request);
+        slime_runtime_record_net_write(h, (const uint8_t *)tx, t);
+        if (t < strlen(tx)) reply_chunk(h, tx + t);
+        slime_runtime_record_net_close(h);
+        assert(s_rec_complete && !s_active_requests && !s_window_count);
+        assert(s_frames_len == base + 6);
+        assert(strstr(s_frames[base + 3].json, "\"request_id\":\"A\""));
+        assert(strstr(s_frames[base + 3].json, "\"body\":\"a\""));
+        assert(strstr(s_frames[base + 4].json, "\"request_id\":\"B\""));
+        assert(strstr(s_frames[base + 4].json, "\"body\":\"b\""));
+    }
+}
+
+static void check_pipeline(const char *output) {
+    char *args[] = {"probe", "--record-out", (char *)output};
+    slime_runtime_record_init(3, args);
+    assert(s_rec_enabled);
+    const uint64_t h = (UINT64_C(1) << 32) | 101u;
+    slime_runtime_record_net_accept(h);
+    const char *first = "GET /first HTTP/1.1\r\nX-Request-Id: A\r\n\r\n";
+    const char *second = "GET /second HTTP/1.1\r\nX-Request-Id: B\r\n\r\n";
+    if (!strcmp(output, "fifo.slimerun")) {
+        request_part(h, "GET /first HTTP/1.1\r\nX-Request-Id: A\r\n\r\n"
+                        "POST /second HTTP/1.1\r\nX-Request-Id: B\r\nContent-Length: 2\r\n\r\n{");
+        assert(s_active_requests == 1 && !strcmp(s_sole_request, "A"));
+        slime_runtime_record_http_copy(7);
+        request_part(h, "}GET /third HTTP/1.1\r\nX-Request-Id: C\r\n\r\nGET /fou");
+        assert(s_active_requests == 3 && !s_sole_request);
+        slime_runtime_record_http_copy(11);
+        uint8_t shared[3];
+        slime_runtime_record_alloc(shared, sizeof(shared));
+        reply_chunk(h, "HTTP/1.1 201 Created\r\nContent-Length: 1\r\n\r\na"
+                       "HTTP/1.1 202 Accepted\r\nContent-Len");
+        assert(s_active_requests == 2 && !s_sole_request);
+        slime_runtime_record_free(shared);
+        slime_runtime_record_http_copy(13);
+        reply_chunk(h, "gth: 1\r\n\r\nbHTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nc");
+        assert(!s_active_requests && !s_window_count && !s_sole_request);
+        request_part(h, "rth HTTP/1.1\r\nX-Request-Id: D\r\n\r\n");
+        assert(s_active_requests == 1 && !strcmp(s_sole_request, "D"));
+        response_parts(h);
+        slime_runtime_record_net_close(h);
+        assert(s_rec_complete && !s_active_requests && !s_window_count && s_frames_len == 10);
+        return;
+    }
+    request_part(h, first);
+#ifdef SLIME_CAP_DB_ACTIVE
+    if (!strcmp(output, "fifo-store.slimerun")) {
+        request_part(h, second);
+        response_parts(h);
+        /* A synchronous callback after the first reply still cannot
+         * establish which of the overlapping requests owned the work. */
+        slime_store_record_event_t ev = {
+            .event_kind = SLIME_EV_TX_OUTCOME,
+            .tx = (UINT64_C(1) << 32) | 77u,
+            .outcome = SLIME_DB_OUTCOME_COMMITTED
+        };
+        on_store_event(NULL, &ev);
+        const char *outcome = s_frames[s_frames_len - 1].json;
+        assert(strstr(outcome, "\"request_id\":\"\""));
+        assert(strstr(outcome, "\"request_scope\":\"overlap\""));
+        response_parts(h);
+        slime_runtime_record_net_close(h);
+        assert(s_rec_complete && !s_active_requests && !s_window_count);
+        return;
+    }
+#endif
+    if (!strcmp(output, "fifo-duplicate.slimerun")) {
+        request_part(h, first);
+        assert(!s_rec_complete && !strcmp(s_incomplete_reason, "unsupported_http_overlap"));
+    } else if (!strcmp(output, "fifo-private.slimerun")) {
+        request_part(h, "GET /private?token=SYNTHETIC_FIELD_7359 HTTP/1.1\r\nX-Request-Id: B\r\n\r\n");
+        reply_chunk(h, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na"
+                       "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nSYNTHETIC_FIELD_7359");
+        assert(!s_rec_complete && !s_active_requests);
+    } else if (!strcmp(output, "fifo-limit.slimerun")) {
+        for (unsigned i = 0; i < SLIME_REC_MAX_PENDING; ++i) {
+            char data[96];
+            snprintf(data, sizeof(data), "GET /test HTTP/1.1\r\nX-Request-Id: id-%u\r\n\r\n", i);
+            request_part(h, data);
+        }
+        assert(s_active_requests == SLIME_REC_MAX_PENDING + 1 && s_rec_complete);
+        request_part(h, second);
+        assert(!s_rec_complete && !strcmp(s_incomplete_reason, "http_pipeline_limit_exceeded"));
+    } else if (!strcmp(output, "fifo-close.slimerun")) {
+        request_part(h, second);
+        response_parts(h);
+        assert(s_active_requests == 1 && !s_sole_request);
+    } else if (!strcmp(output, "fifo-framing.slimerun")) {
+        request_part(h, second);
+        reply_chunk(h, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\na");
+        assert(!s_rec_complete && !strcmp(s_incomplete_reason, "ambiguous_response_framing"));
+    } else {
+        assert(0);
+    }
+    slime_runtime_record_net_close(h);
+    assert(!s_rec_complete && !s_active_requests && !s_window_count);
+    for (unsigned i = 0; i < SLIME_REC_MAX_PENDING; ++i) assert(!s_pending[i].used);
+}
+
 static void check_keepalive(const char *output, int pipelined) {
     char *args[] = {"probe", "--record-out", (char *)output};
     slime_runtime_record_init(3, args);
@@ -229,6 +429,8 @@ int main(int argc, char **argv) {
     if (argc == 2) {
         assert(unsetenv("SLIME_RECORD_POLICY") == 0);
         if (!strcmp(argv[1], "windows.slimerun")) check_heap_windows();
+        else if (!strcmp(argv[1], "splits.slimerun")) check_splits(argv[1]);
+        else if (!strncmp(argv[1], "fifo", 4)) check_pipeline(argv[1]);
         else check_keepalive(argv[1], !strcmp(argv[1], "pipeline.slimerun"));
         return 0;
     }
@@ -257,6 +459,9 @@ int main(int argc, char **argv) {
     assert(s_frame_full && !s_rec_complete && !strcmp(s_incomplete_reason, "ring_overflow"));
     assert(!s_frames_len && !s_frames_cap && !s_rec_bytes);
     assert(s_rec_dropped_events == 2 && s_rec_dropped_bytes == 49);
+#ifdef SLIME_CAP_DB_ACTIVE
+    check_snapshots();
+#endif
 
     slime_runtime_record_init(3, args);
     assert(s_rec_enabled);

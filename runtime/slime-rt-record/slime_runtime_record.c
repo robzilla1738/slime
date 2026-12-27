@@ -41,19 +41,19 @@
 typedef struct {
     char *data;
     size_t len, cap;
-    int failed;
+    enum { JSON_OK, JSON_OOM, JSON_BAD_SNAPSHOT } failed;
 } json_buf;
 
 static int json_reserve(json_buf *b, size_t n) {
     if (b->failed) return 0;
-    if (n >= SIZE_MAX - b->len) { b->failed = 1; return 0; }
+    if (n >= SIZE_MAX - b->len) { b->failed = JSON_OOM; return 0; }
     size_t need = b->len + n + 1;
     if (need <= b->cap) return 1;
     size_t cap = b->cap ? b->cap : 512;
     while (cap < need && cap <= SIZE_MAX / 2) cap *= 2;
     if (cap < need) cap = need;
     char *data = realloc(b->data, cap);
-    if (!data) { b->failed = 1; return 0; }
+    if (!data) { b->failed = JSON_OOM; return 0; }
     b->data = data;
     b->cap = cap;
     return 1;
@@ -98,7 +98,7 @@ static void json_format(json_buf *b, const char *format, ...) {
         va_start(args, format);
         int n = vsnprintf(b->data + b->len, available, format, args);
         va_end(args);
-        if (n < 0) { b->failed = 1; return; }
+        if (n < 0) { b->failed = JSON_OOM; return; }
         if ((size_t)n < available) { b->len += (size_t)n; return; }
         if (!json_reserve(b, (size_t)n)) return;
     }
@@ -199,7 +199,9 @@ static const char *s_sole_request;
 static int s_saw_http = 0;
 static uint64_t s_http_req_counter = 0u;
 
-typedef struct {
+typedef struct rec_conn {
+    struct rec_conn *next;
+    int pipeline_ok, pipelined, overlapping_tail;
     int used;
     uint64_t handle;
     uint8_t *rx;
@@ -227,6 +229,10 @@ typedef struct {
 } rec_conn_t;
 
 static rec_conn_t s_conns[SLIME_REC_MAX_CONNS];
+/* Extra pending exchanges share a bounded pool. Only the connection at
+ * the front of each FIFO owns receive and transmit buffers. */
+#define SLIME_REC_MAX_PENDING 64u
+static rec_conn_t s_pending[SLIME_REC_MAX_PENDING];
 
 #ifdef SLIME_RECORD_HEAP
 /* Requested bytes between LLVM __slime_alloc and __slime_free events.
@@ -249,7 +255,7 @@ static int s_heap_invalid;
 
 /* Dense list protected by s_rec_mu. Connections can outlive many
  * intervals. Retire each interval in constant time on every exit path. */
-static rec_conn_t *s_heap_windows[SLIME_REC_MAX_CONNS];
+static rec_conn_t *s_heap_windows[SLIME_REC_MAX_CONNS + SLIME_REC_MAX_PENDING];
 static size_t s_window_count;
 
 static void retire_window_locked(rec_conn_t *c) {
@@ -608,7 +614,7 @@ static void json_escape_append(json_buf *fp, const char *s, size_t len) {
  * At most four 128 KiB entries, only when no redaction was required. */
 typedef struct {
     uint8_t *bytes;
-    size_t raw, encoded;
+    size_t raw, encoded, raw_cap, encoded_cap;
     uint32_t rows, columns;
 } row_prefix;
 
@@ -620,46 +626,74 @@ static void clear_prefixes_locked(void) {
 }
 
 static void save_prefix_locked(row_prefix *entry, const uint8_t *data, size_t raw,
-                               const json_buf *mem, size_t start, uint32_t rows, uint32_t columns) {
+                               const json_buf *mem, size_t start, uint32_t rows, uint32_t columns,
+                               int append) {
     if (mem->failed || rows < 8u || !columns || s_frame_full) return;
     size_t encoded = mem->len - start;
     size_t cap = s_frame_budget / 4;
     if (cap > 128 * 1024) cap = 128 * 1024;
     if (raw > cap || encoded > cap - raw || !encoded) return;
-    uint8_t *bytes = realloc(entry->bytes, raw + encoded);
-    if (!bytes) return;
-    memcpy(bytes, data, raw);
-    memcpy(bytes + raw, mem->data + start, encoded);
-    *entry = (row_prefix){bytes, raw, encoded, rows, columns};
+    /* Append only the new suffix of an exactly matched prefix. Reserve
+     * separate space for raw and JSON bytes in the same allocation, so a
+     * new row need not move all previous rows. Growth stays under cap. */
+    size_t old_raw = append ? entry->raw : 0;
+    size_t old_encoded = append ? entry->encoded : 0;
+    if (raw > entry->raw_cap || encoded > entry->encoded_cap) {
+        size_t raw_cap = raw * 2;
+        if (raw_cap > cap - encoded) raw_cap = cap - encoded;
+        size_t encoded_cap = encoded * 2;
+        if (encoded_cap > cap - raw_cap) encoded_cap = cap - raw_cap;
+        uint8_t *bytes = realloc(entry->bytes, raw_cap + encoded_cap);
+        if (!bytes) return;
+        /* A different table may previously have occupied this slot and
+         * left spare capacity biased toward either representation. */
+        old_raw = old_encoded = 0;
+        entry->bytes = bytes;
+        entry->raw_cap = raw_cap;
+        entry->encoded_cap = encoded_cap;
+    }
+    memcpy(entry->bytes + old_raw, data + old_raw, raw - old_raw);
+    memcpy(entry->bytes + entry->raw_cap + old_encoded,
+           mem->data + start + old_encoded, encoded - old_encoded);
+    entry->raw = raw;
+    entry->encoded = encoded;
+    entry->rows = rows;
+    entry->columns = columns;
 }
 
 static void write_single_slmp_table_locked(
     json_buf *mem, const uint8_t *p, size_t len) {
     if (!p || len < 30u || memcmp(p, "SLMP", 4) != 0) {
+        mem->failed = JSON_BAD_SNAPSHOT;
         return;
     }
     size_t pos = 4u;
     uint32_t ver = rd_u32_le(p + pos); pos += 4u;
     uint64_t schema_v = rd_u64_le(p + pos); pos += 8u;
     uint64_t user_v = rd_u64_le(p + pos); pos += 8u;
-    if (ver != 1u || pos + 2u > len) return;
+    if (ver != 1u || pos + 2u > len) { mem->failed = JSON_BAD_SNAPSHOT; return; }
     uint16_t tlen = rd_u16_le(p + pos); pos += 2u;
-    if (pos + tlen + 4u > len) return;
+    if (pos + tlen + 4u > len) { mem->failed = JSON_BAD_SNAPSHOT; return; }
     const char *tname = (const char *)(p + pos); pos += tlen;
     uint32_t ddl_len = rd_u32_le(p + pos); pos += 4u;
-    if (pos + ddl_len + 8u > len) return;
+    if (pos + ddl_len + 8u > len) { mem->failed = JSON_BAD_SNAPSHOT; return; }
     const char *ddl = (const char *)(p + pos);
     pos += ddl_len;
     uint32_t col_count = rd_u32_le(p + pos); pos += 4u;
     uint32_t row_count = rd_u32_le(p + pos); pos += 4u;
 
     size_t columns_start = pos;
-    const char **cols = (col_count > 0u) ? (const char **)calloc(col_count, sizeof(char *)) : NULL;
-    size_t *clens = (col_count > 0u) ? (size_t *)calloc(col_count, sizeof(size_t)) : NULL;
-    int *creacted = (col_count > 0u) ? (int *)calloc(col_count, sizeof(int)) : NULL;
-    if (col_count > 0u && (!cols || !clens || !creacted)) {
-        mem->failed = 1;
-        free(cols); free(clens); free(creacted);
+    /* Most tables fit on the stack. Wide tables use one allocation,
+     * and a truncated column list can never become a complete prestate. */
+    typedef struct { const char *name; size_t len; int redacted; } column_t;
+    column_t local[16];
+    if (!col_count || col_count > (len - pos) / 2u) {
+        mem->failed = JSON_BAD_SNAPSHOT;
+        return;
+    }
+    column_t *cols = col_count <= 16 ? local : malloc(col_count * sizeof(*cols));
+    if (!cols) {
+        mem->failed = JSON_OOM;
         return;
     }
     uint32_t pk_col_idx = 0u;
@@ -671,51 +705,55 @@ static void write_single_slmp_table_locked(
         json_text(mem, ",\"ddl\":");
         json_escape_append(mem, ddl, ddl_len);
     }
-    json_format(mem, ",\"schema_version\":%llu,\"user_version\":%llu,\"columns\":[",
-        (unsigned long long)schema_v, (unsigned long long)user_v);
+    json_text(mem, ",\"schema_version\":");
+    json_uint(mem, schema_v);
+    json_text(mem, ",\"user_version\":");
+    json_uint(mem, user_v);
+    json_text(mem, ",\"columns\":[");
     for (uint32_t c = 0; c < col_count; c++) {
         if (pos + 2u > len) break;
         uint16_t cl = rd_u16_le(p + pos); pos += 2u;
         if (pos + cl > len) break;
-        cols[c] = (const char *)(p + pos);
-        clens[c] = cl;
-        creacted[c] = denied_label_locked(cols[c], cl);
-        if (!has_id_col && ((cl == 2u && memcmp(cols[c], "id", 2) == 0)
-            || (cl == 9u && memcmp(cols[c], "singleton", 9) == 0))) {
+        cols[c].name = (const char *)(p + pos);
+        cols[c].len = cl;
+        cols[c].redacted = denied_label_locked(cols[c].name, cl);
+        if (!has_id_col && ((cl == 2u && memcmp(cols[c].name, "id", 2) == 0)
+            || (cl == 9u && memcmp(cols[c].name, "singleton", 9) == 0))) {
             pk_col_idx = c;
             has_id_col = 1;
         }
         if (c > 0u) json_char(mem, ',');
-        json_escape_append(mem, cols[c], cl);
+        json_escape_append(mem, cols[c].name, cl);
         pos += cl;
         parsed_cols++;
     }
-    json_text(mem, "],\"pk_column\":");
-    if (parsed_cols > 0u) {
-        json_escape_append(mem, cols[pk_col_idx], clens[pk_col_idx]);
-    } else {
-        json_text(mem, "\"id\"");
+    if (parsed_cols != col_count) {
+        mem->failed = JSON_BAD_SNAPSHOT;
+        if (cols != local) free(cols);
+        return;
     }
+    json_text(mem, "],\"pk_column\":");
+    json_escape_append(mem, cols[pk_col_idx].name, cols[pk_col_idx].len);
     json_text(mem, ",\"rows\":[");
     row_prefix *entry = &s_prefixes[fnv1a64((const uint8_t *)tname, tlen) % 4u];
     size_t start = mem->len;
     uint32_t reused = 0;
-    int cacheable = parsed_cols == col_count && !s_frame_full;
+    int cacheable = !s_frame_full;
     if (cacheable && entry->bytes && entry->columns == col_count && entry->rows <= row_count
         && entry->raw <= len - columns_start
         && !memcmp(entry->bytes, p + columns_start, entry->raw)) {
-        json_bytes(mem, (const char *)entry->bytes + entry->raw, entry->encoded);
+        json_bytes(mem, (const char *)entry->bytes + entry->raw_cap, entry->encoded);
         pos = columns_start + entry->raw;
         reused = entry->rows;
     }
-    for (uint32_t r = reused; r < row_count && parsed_cols == col_count; r++) {
+    for (uint32_t r = reused; r < row_count; r++) {
         if (r > 0u) json_char(mem, ',');
         size_t r_pos = pos;
         char pk_buf[64];
         const char *pk_ptr = NULL;
         size_t pk_len = 0u;
         int pk_redacted = 0;
-        for (uint32_t c = 0; c < col_count; c++) {
+        for (uint32_t c = 0; c <= pk_col_idx; c++) {
             if (r_pos >= len) break;
             uint8_t tag = p[r_pos++];
             int is_pk = (c == pk_col_idx);
@@ -724,20 +762,20 @@ static void write_single_slmp_table_locked(
             } else if (tag == 1u && r_pos + 8u <= len) {
                 int64_t iv = (int64_t)rd_u64_le(p + r_pos); r_pos += 8u;
                 if (is_pk) {
-                    if (creacted[c]) pk_redacted = 1;
+                    if (cols[c].redacted) pk_redacted = 1;
                     else { int n = snprintf(pk_buf, sizeof(pk_buf), "%lld", (long long)iv); pk_ptr = pk_buf; pk_len = (n > 0) ? (size_t)n : 0u; }
                 }
             } else if (tag == 2u && r_pos + 8u <= len) {
                 uint64_t bits = rd_u64_le(p + r_pos); r_pos += 8u;
                 if (is_pk) {
-                    if (creacted[c]) pk_redacted = 1;
+                    if (cols[c].redacted) pk_redacted = 1;
                     else { int n = snprintf(pk_buf, sizeof(pk_buf), "%llu", (unsigned long long)bits); pk_ptr = pk_buf; pk_len = (n > 0) ? (size_t)n : 0u; }
                 }
             } else if ((tag == 3u || tag == 4u) && r_pos + 4u <= len) {
                 uint32_t vlen = rd_u32_le(p + r_pos); r_pos += 4u;
                 if (r_pos + vlen > len) break;
                 if (is_pk) {
-                    if (creacted[c] || matches_deny_rule((const char *)(p + r_pos), vlen)) pk_redacted = 1;
+                    if (cols[c].redacted || matches_deny_rule((const char *)(p + r_pos), vlen)) pk_redacted = 1;
                     else if (tag == 3u) { pk_ptr = (const char *)(p + r_pos); pk_len = vlen; }
                 }
                 r_pos += vlen;
@@ -756,18 +794,18 @@ static void write_single_slmp_table_locked(
         json_escape_append(mem, pk_ptr, pk_len);
         json_text(mem, ",\"version\":1,\"cols\":{");
         for (uint32_t c = 0; c < col_count; c++) {
-            if (pos >= len) { json_text(mem, "}}"); goto end_rows; }
+            if (pos >= len) goto invalid;
             uint8_t tag = p[pos++];
             if (c > 0u) json_char(mem, ',');
-            json_escape_append(mem, cols[c], clens[c]);
+            json_escape_append(mem, cols[c].name, cols[c].len);
             json_char(mem, ':');
             if (tag == 0u) {
                 json_text(mem, "{\"t\":\"null\"}");
             } else if (tag == 1u && pos + 8u <= len) {
                 int64_t iv = (int64_t)rd_u64_le(p + pos); pos += 8u;
-                if (creacted[c]) {
+                if (cols[c].redacted) {
                     cacheable = 0;
-                    record_redacted_field_locked(cols[c], clens[c]);
+                    record_redacted_field_locked(cols[c].name, cols[c].len);
                     json_text(mem, "{\"t\":\"text\",\"v\":\"<REDACTED>\"}");
                 } else {
                     json_text(mem, "{\"t\":\"i64\",\"v\":");
@@ -776,9 +814,9 @@ static void write_single_slmp_table_locked(
                 }
             } else if (tag == 2u && pos + 8u <= len) {
                 uint64_t bits = rd_u64_le(p + pos); pos += 8u;
-                if (creacted[c]) {
+                if (cols[c].redacted) {
                     cacheable = 0;
-                    record_redacted_field_locked(cols[c], clens[c]);
+                    record_redacted_field_locked(cols[c].name, cols[c].len);
                     json_text(mem, "{\"t\":\"text\",\"v\":\"<REDACTED>\"}");
                 } else {
                     json_text(mem, "{\"t\":\"f64\",\"v\":");
@@ -787,12 +825,12 @@ static void write_single_slmp_table_locked(
                 }
             } else if ((tag == 3u || tag == 4u) && pos + 4u <= len) {
                 uint32_t vlen = rd_u32_le(p + pos); pos += 4u;
-                if (pos + vlen > len) { json_text(mem, "{\"t\":\"null\"}}}"); goto end_rows; }
+                if (vlen > len - pos) goto invalid;
                 const char *vp = (const char *)(p + pos);
                 pos += vlen;
-                if (creacted[c] || matches_deny_rule(vp, vlen)) {
+                if (cols[c].redacted || matches_deny_rule(vp, vlen)) {
                     cacheable = 0;
-                    record_redacted_field_locked(creacted[c] ? cols[c] : "value", creacted[c] ? clens[c] : 5u);
+                    record_redacted_field_locked(cols[c].redacted ? cols[c].name : "value", cols[c].redacted ? cols[c].len : 5u);
                     json_text(mem, "{\"t\":\"text\",\"v\":\"<REDACTED>\"}");
                 } else if (tag == 3u) {
                     json_text(mem, "{\"t\":\"text\",\"v\":");
@@ -809,35 +847,33 @@ static void write_single_slmp_table_locked(
                     json_text(mem, "\"}");
                 }
             } else {
-                json_text(mem, "{\"t\":\"null\"}");
+                goto invalid;
             }
         }
         json_text(mem, "}}");
     }
-    if (cacheable && reused < row_count && pos == len)
+    if (pos != len) goto invalid;
+    if (cacheable && reused < row_count)
         save_prefix_locked(entry, p + columns_start, len - columns_start,
-                           mem, start, row_count, col_count);
-end_rows:
+                           mem, start, row_count, col_count, reused != 0);
     json_text(mem, "]}");
-    free(cols);
-    free(clens);
-    free(creacted);
+    if (cols != local) free(cols);
+    return;
+invalid:
+    mem->failed = JSON_BAD_SNAPSHOT;
+    if (cols != local) free(cols);
 }
 
 static void write_prestate_payload_json_locked(
     json_buf *mem, const uint8_t *p, size_t len, const char *fallback_table) {
     (void)fallback_table;
-    if (!p || len < 30u || memcmp(p, "SLMP", 4) != 0) {
-        json_text(mem, "\"tables\":[]");
-        return;
-    }
     json_text(mem, "\"tables\":[");
     write_single_slmp_table_locked(mem, p, len);
     json_char(mem, ']');
 }
 
 static void write_slmb_tables_json_locked(json_buf *mem, const uint8_t *p, size_t len) {
-    if (!p || len < 8u || memcmp(p, "SLMB", 4) != 0) return;
+    if (!p || len < 8u || memcmp(p, "SLMB", 4) != 0) { mem->failed = JSON_BAD_SNAPSHOT; return; }
     uint32_t count = rd_u32_le(p + 4u);
     size_t pos = 8u;
     json_text(mem, ",\"tables\":[");
@@ -851,6 +887,7 @@ static void write_slmb_tables_json_locked(json_buf *mem, const uint8_t *p, size_
         emitted++;
         pos += tlen;
     }
+    if (emitted != count || pos != len) mem->failed = JSON_BAD_SNAPSHOT;
     json_char(mem, ']');
 }
 #endif
@@ -948,6 +985,15 @@ static void flush_archive_locked(void) {
     if (s_rec_flushed || !s_rec_enabled) return;
     s_rec_flushed = 1;
     if (s_rec_mode == 1 && !s_rec_failed) return;
+
+    /* A process may flush before the connection close callback. */
+    for (size_t i = 0; i < SLIME_REC_MAX_CONNS; ++i) {
+        const rec_conn_t *c = &s_conns[i];
+        if (c->overlapping_tail || (c->pipelined && c->active)) {
+            if (s_rec_complete) strcpy(s_incomplete_reason, "incomplete_http_pipeline");
+            s_rec_complete = 0;
+        }
+    }
 
     /* A short write at a frame boundary could otherwise look complete. */
     struct stat st;
@@ -1128,6 +1174,7 @@ void slime_runtime_record_init(int argc, char **argv) {
     s_saw_http = 0;
     s_http_req_counter = 0u;
     memset(s_conns, 0, sizeof(s_conns));
+    memset(s_pending, 0, sizeof(s_pending));
 #ifdef SLIME_RECORD_HEAP
     s_window_count = 0;
 #endif
@@ -1153,7 +1200,7 @@ static rec_conn_t *find_or_alloc_conn_locked(uint64_t h, int create) {
 static void conn_append_buf_locked(
     uint8_t **buf, size_t *len, size_t *cap, int *overflow, const uint8_t *src, size_t n) {
     if (*overflow || n == 0u) return;
-    if (*len + n > SLIME_REC_HTTP_CAP) {
+    if (n > SLIME_REC_HTTP_CAP - *len) {
         *overflow = 1;
         return;
     }
@@ -1198,6 +1245,16 @@ static long parse_content_length(const uint8_t *buf, size_t hdr_len, int respons
         size_t le = i;
         if (le > ls && buf[le - 1u] == '\r') le--;
         if (i < hdr_len) i++;
+        /* Reject folded or malformed fields instead of interpreting
+         * their trailing bytes as the start of another exchange. */
+        if (le > ls) {
+            size_t key = ls;
+            while (key < le && buf[key] != ':') {
+                if (buf[key] <= ' ' || buf[key] >= 127) *exact = 0;
+                key++;
+            }
+            if (key == ls || key == le) *exact = 0;
+        }
         if (le - ls >= 18u && strncasecmp((const char *)(buf + ls), "Transfer-Encoding:", 18u) == 0)
             *exact = 0;
         if (le - ls >= 15u && strncasecmp((const char *)(buf + ls), "Content-Length:", 15u) == 0) {
@@ -1228,7 +1285,7 @@ static char *finish_event_locked(json_buf *mem) {
     if (!json) {
         s_rec_complete = 0;
         s_rec_dropped_events++;
-        strcpy(s_incomplete_reason, "recorder_oom");
+        strcpy(s_incomplete_reason, mem->failed == JSON_BAD_SNAPSHOT ? "invalid_store_snapshot" : "recorder_oom");
     }
     return json;
 }
@@ -1256,11 +1313,7 @@ static void begin_event(json_buf *mem, uint16_t kind, const char *name,
     json_text(mem, ",\"payload\":");
 }
 
-static void emit_handle_event_locked(
-    uint16_t kind, const char *kname, uint64_t handle, const char *req_id, const char *payload_json) {
-    json_buf frame = {0}, *mem = &frame;
-    begin_event(mem, kind, kname, handle, 1, mono_ns());
-    json_text(mem, payload_json);
+static void finish_handle_event_locked(json_buf *mem, uint16_t kind, const char *req_id) {
     json_text(mem, ",\"request_id\":");
     json_escape_append(mem, req_id ? req_id : "", req_id ? strlen(req_id) : 0u);
     json_text(mem, ",\"seq\":");
@@ -1268,6 +1321,14 @@ static void emit_handle_event_locked(
     json_text(mem, ",\"span\":null,\"task_id\":0}");
     char *buf = finish_event_locked(mem);
     if (buf) push_frame_locked(kind, buf, mem->len);
+}
+
+static void emit_handle_event_locked(
+    uint16_t kind, const char *kname, uint64_t handle, const char *req_id, const char *payload_json) {
+    json_buf frame = {0}, *mem = &frame;
+    begin_event(mem, kind, kname, handle, 1, mono_ns());
+    json_text(mem, payload_json);
+    finish_handle_event_locked(mem, kind, req_id);
 }
 
 /* Decode escapes only for matching field names. Keep original spelling in
@@ -1452,7 +1513,8 @@ static void end_request_locked(rec_conn_t *c) {
     retire_window_locked(c);
 #endif
     c->active = 0;
-    if (--s_active_requests == 0) s_sole_request = NULL;
+    --s_active_requests;
+    if (s_sole_request == c->req_id) s_sole_request = NULL;
 }
 
 static void http_gap_locked(const char *reason) {
@@ -1466,7 +1528,8 @@ static void http_gap_locked(const char *reason) {
 static void next_request_locked(rec_conn_t *c) {
     *c = (rec_conn_t){
         .used = 1, .handle = c->handle,
-        .rx = c->rx, .rx_cap = c->rx_cap,
+        .rx = c->rx, .rx_cap = c->rx_cap, .rx_len = c->rx_len,
+        .overlapping_tail = c->overlapping_tail,
         .tx = c->tx, .tx_cap = c->tx_cap,
     };
 }
@@ -1479,61 +1542,33 @@ void slime_runtime_record_net_accept(uint64_t handle) {
     pthread_mutex_unlock(&s_rec_mu);
 }
 
-void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n) {
-    pthread_mutex_lock(&s_rec_mu);
-    if (!s_rec_enabled || !buf) { pthread_mutex_unlock(&s_rec_mu); return; }
-    rec_conn_t *c = find_or_alloc_conn_locked(handle, n > 0u);
-    if (n == 0u) {
-        if (c && c->req_emitted && !c->resp_emitted && !c->peer_eof) {
-            c->peer_eof = 1;
-            emit_handle_event_locked(SLIME_EV_CLIENT_DISCONNECT, "ClientDisconnect", handle,
-                                     c->req_id, "{\"reason\":\"peer_write_eof\"}");
-        }
-        pthread_mutex_unlock(&s_rec_mu);
-        return;
-    }
-    if (!c || (c->req_emitted && !(c->resp_emitted && c->reusable))) {
-        http_gap_locked(c ? "unsupported_http_overlap" : "connection_limit_exceeded");
-        pthread_mutex_unlock(&s_rec_mu);
-        return;
-    }
-    if (c->resp_emitted) next_request_locked(c);
-    conn_append_buf_locked(&c->rx, &c->rx_len, &c->rx_cap, &c->rx_overflow, buf, n);
-    if (c->rx_overflow) {
-        c->req_emitted = 1;
-        s_rec_complete = 0;
-        s_rec_dropped_events++;
-        strncpy(s_incomplete_reason, "http_rx_limit_exceeded", sizeof(s_incomplete_reason) - 1u);
-        emit_handle_event_locked(SLIME_EV_RECORD_GAP, "RecordGap", handle, "", "{\"gap_kind\":\"http_rx_limit_exceeded\",\"required_field\":\"body\"}");
-        pthread_mutex_unlock(&s_rec_mu);
-        return;
-    }
-    const uint8_t *hend = find_hdr_end(c->rx, c->rx_len);
-    if (!hend) { pthread_mutex_unlock(&s_rec_mu); return; }
-    size_t hlen = (size_t)(hend - c->rx);
-    int exact;
-    long clen = parse_content_length(c->rx, hlen, 0, &exact);
-    if (c->rx_len < hlen + (size_t)clen) { pthread_mutex_unlock(&s_rec_mu); return; }
-
+static int record_request_locked(rec_conn_t *head, rec_conn_t *c,
+                                 const uint8_t *rx, size_t hlen, size_t clen, int exact) {
+    uint64_t handle = head->handle;
     /* Parse request line: METHOD SP PATH SP HTTP/... */
     size_t rl_end = 0u;
-    while (rl_end < hlen && c->rx[rl_end] != '\r' && c->rx[rl_end] != '\n') rl_end++;
-    const char *m_ptr = (const char *)c->rx;
+    while (rl_end < hlen && rx[rl_end] != '\r' && rx[rl_end] != '\n') rl_end++;
+    const char *m_ptr = (const char *)rx;
     size_t m_len = 0u;
-    while (m_len < rl_end && c->rx[m_len] != ' ') m_len++;
+    while (m_len < rl_end && rx[m_len] != ' ') m_len++;
     size_t p_start = (m_len < rl_end) ? (m_len + 1u) : rl_end;
     size_t p_end = p_start;
-    while (p_end < rl_end && c->rx[p_end] != ' ') p_end++;
+    while (p_end < rl_end && rx[p_end] != ' ') p_end++;
 
     /* Extract optional X-Request-Id header and emit sanitized RequestStart. */
+    c->pipeline_ok = exact && m_len && p_end > p_start && rl_end - p_end == 9u
+        && !memcmp(rx + p_end, " HTTP/1.1", 9u)
+        && !(m_len == 4 && !memcmp(rx, "HEAD", 4))
+        && !(m_len == 7 && !memcmp(rx, "CONNECT", 7));
     c->req_id[0] = '\0';
-    json_buf payload = {0};
+    json_buf frame = {0};
+    begin_event(&frame, SLIME_EV_REQUEST_START, "RequestStart", handle, 1, mono_ns());
     {
-        json_buf *mem = &payload;
+        json_buf *mem = &frame;
         json_text(mem, "{\"method\":");
         json_escape_append(mem, m_ptr, m_len);
         json_text(mem, ",\"path\":");
-        const char *path = (const char *)c->rx + p_start;
+        const char *path = (const char *)rx + p_start;
         size_t path_len = p_end - p_start;
         /* A path can recur in forwarded URLs, custom headers and identities.
          * Keep the method and timing, but omit the entire header block and
@@ -1553,28 +1588,32 @@ void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n
             json_escape_append(mem, path, path_len);
         }
         json_text(mem, ",\"headers\":{");
-        size_t hi = (rl_end < hlen && c->rx[rl_end] == '\r') ? rl_end + 2u : rl_end + 1u;
+        size_t hi = (rl_end < hlen && rx[rl_end] == '\r') ? rl_end + 2u : rl_end + 1u;
         int first_h = 1;
         while (!hide_path && hi < hlen) {
             size_t ls = hi;
-            while (hi < hlen && c->rx[hi] != '\n') hi++;
+            while (hi < hlen && rx[hi] != '\n') hi++;
             size_t le = hi;
-            if (le > ls && c->rx[le - 1u] == '\r') le--;
+            if (le > ls && rx[le - 1u] == '\r') le--;
             if (hi < hlen) hi++;
             if (le == ls) break;
             size_t col = ls;
-            while (col < le && c->rx[col] != ':') col++;
+            while (col < le && rx[col] != ':') col++;
             if (col == le) continue;
-            const char *hn = (const char *)(c->rx + ls);
+            const char *hn = (const char *)(rx + ls);
             size_t hnl = col - ls;
             size_t vs = col + 1u;
-            while (vs < le && (c->rx[vs] == ' ' || c->rx[vs] == '\t')) vs++;
-            const char *hv = (const char *)(c->rx + vs);
+            while (vs < le && (rx[vs] == ' ' || rx[vs] == '\t')) vs++;
+            const char *hv = (const char *)(rx + vs);
             size_t hvl = le - vs;
             int hide_url = private_query(hv, hvl);
             if (hide_url) hide_query_locked(c);
             int denied = hide_url || denied_label_locked(hn, hnl);
             int identity = hnl == 12u && strncasecmp(hn, "X-Request-Id", 12u) == 0 && hvl > 0u;
+            if (identity && (c->req_id[0] || hvl >= sizeof(c->req_id) || memchr(hv, 0, hvl))) {
+                c->pipeline_ok = 0;
+                http_gap_locked("ambiguous_request_identity");
+            }
             if (identity && denied) {
                 /* A generated ID cannot verify assertions about the original request. */
                 s_rec_complete = 0;
@@ -1596,33 +1635,202 @@ void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n
             }
         }
         json_text(mem, "},\"body\":");
-        write_redacted_body_locked(mem, c->rx + hlen, (size_t)clen, c->private_target);
-        json_format(mem, ",\"raw_len\":%zu}", hlen + (size_t)clen);
+        write_redacted_body_locked(mem, rx + hlen, (size_t)clen, c->private_target);
+        json_text(mem, ",\"raw_len\":");
+        json_uint(mem, hlen + (size_t)clen);
+        json_char(mem, '}');
     }
-    char *pbuf = finish_event_locked(&payload);
+    if (!c->req_id[0]) c->pipeline_ok = 0;
+    if (c != head) {
+        for (rec_conn_t *prev = head; prev; prev = prev->next) {
+            if (!prev->pipeline_ok || !c->pipeline_ok || !strcmp(prev->req_id, c->req_id)) {
+                free(frame.data);
+                return 0;
+            }
+        }
+    }
     if (c->req_id[0] == '\0') {
         s_http_req_counter++;
         snprintf(c->req_id, sizeof(c->req_id), "req_%llu", (unsigned long long)s_http_req_counter);
     }
     c->req_emitted = 1;
     s_saw_http = 1;
-    c->reusable = exact && c->rx_len == hlen + (size_t)clen && !c->resp_emitted;
+    c->reusable = exact && !c->resp_emitted;
     if (!c->reusable) http_gap_locked("ambiguous_request_framing");
     c->active = 1;
     s_sole_request = ++s_active_requests == 1 ? c->req_id : NULL;
-    if (pbuf) {
 #ifdef SLIME_RECORD_HEAP
-        if (exact && c->rx_len == hlen + (size_t)clen && !c->resp_emitted) {
-            s_heap_windows[s_window_count++] = c;
-            c->heap_index = s_window_count;
-        }
-        c->heap_start = c->heap_peak = s_heap_live;
-        c->heap_start_seq = s_rec_seq;
-#endif
-        emit_handle_event_locked(SLIME_EV_REQUEST_START, "RequestStart", handle, c->req_id, pbuf);
-        free(pbuf);
+    if (c->reusable) {
+        s_heap_windows[s_window_count++] = c;
+        c->heap_index = s_window_count;
     }
+    c->heap_start = c->heap_peak = s_heap_live;
+    c->heap_start_seq = s_rec_seq;
+#endif
+    finish_handle_event_locked(&frame, SLIME_EV_REQUEST_START, c->req_id);
+    return 1;
+}
+
+/* Parse only complete messages. Keep partial bytes on the socket even
+ * when the previous response finishes between two receive callbacks. */
+static void consume_requests_locked(rec_conn_t *head) {
+    rec_conn_t *last = head;
+    while (last->next) last = last->next;
+    size_t pos = 0;
+    while (pos < head->rx_len) {
+        const uint8_t *rx = head->rx + pos;
+        size_t left = head->rx_len - pos;
+        if (last->req_emitted) head->overlapping_tail = 1;
+        const uint8_t *hend = find_hdr_end(rx, left);
+        if (!hend) break;
+        size_t hlen = (size_t)(hend - rx);
+        int exact;
+        size_t clen = (size_t)parse_content_length(rx, hlen, 0, &exact);
+        if (clen > left - hlen) {
+            if (!exact) http_gap_locked("ambiguous_request_framing");
+            break;
+        }
+
+        rec_conn_t *c = head;
+        if (last->req_emitted) {
+            size_t i = 0;
+            while (i < SLIME_REC_MAX_PENDING && s_pending[i].used) i++;
+            if (i == SLIME_REC_MAX_PENDING) {
+                http_gap_locked("http_pipeline_limit_exceeded");
+                head->reusable = head->overlapping_tail = 0;
+                return;
+            }
+            c = &s_pending[i];
+            *c = (rec_conn_t){.handle = head->handle, .used = 1};
+        }
+        if (!record_request_locked(head, c, rx, hlen, clen, exact)) {
+            c->used = 0;
+            http_gap_locked("unsupported_http_overlap");
+            head->reusable = head->overlapping_tail = 0;
+            return;
+        }
+        if (c != head) {
+            head->pipelined = c->pipelined = 1;
+            last->next = c;
+        }
+        last = c;
+        head->overlapping_tail = 0;
+        pos += hlen + clen;
+        if (!exact) return;
+    }
+    head->rx_len -= pos;
+    if (pos && head->rx_len) memmove(head->rx, head->rx + pos, head->rx_len);
+}
+
+void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n) {
+    pthread_mutex_lock(&s_rec_mu);
+    if (!s_rec_enabled || !buf) { pthread_mutex_unlock(&s_rec_mu); return; }
+    rec_conn_t *c = find_or_alloc_conn_locked(handle, n > 0u);
+    if (n == 0u) {
+        if (c && c->next) http_gap_locked("ambiguous_pipeline_disconnect");
+        if (c && c->req_emitted && !c->resp_emitted && !c->peer_eof) {
+            c->peer_eof = 1;
+            emit_handle_event_locked(SLIME_EV_CLIENT_DISCONNECT, "ClientDisconnect", handle,
+                                     c->req_id, "{\"reason\":\"peer_write_eof\"}");
+        }
+        pthread_mutex_unlock(&s_rec_mu);
+        return;
+    }
+    if (!c || (c->req_emitted && !c->reusable)) {
+        http_gap_locked(c ? "unsupported_http_overlap" : "connection_limit_exceeded");
+        pthread_mutex_unlock(&s_rec_mu);
+        return;
+    }
+    if (c->resp_emitted) next_request_locked(c);
+    conn_append_buf_locked(&c->rx, &c->rx_len, &c->rx_cap, &c->rx_overflow, buf, n);
+    if (c->rx_overflow) {
+        c->req_emitted = 1;
+        c->reusable = 0;
+        s_rec_complete = 0;
+        s_rec_dropped_events++;
+        strncpy(s_incomplete_reason, "http_rx_limit_exceeded", sizeof(s_incomplete_reason) - 1u);
+        emit_handle_event_locked(SLIME_EV_RECORD_GAP, "RecordGap", handle, "", "{\"gap_kind\":\"http_rx_limit_exceeded\",\"required_field\":\"body\"}");
+        pthread_mutex_unlock(&s_rec_mu);
+        return;
+    }
+    consume_requests_locked(c);
     pthread_mutex_unlock(&s_rec_mu);
+}
+
+static void record_response_locked(rec_conn_t *c, const uint8_t *tx,
+                                   size_t hlen, size_t clen, int exact) {
+    uint64_t handle = c->handle;
+    int status = 0;
+    const uint8_t *sp = memchr(tx, ' ', hlen);
+    if (sp && hlen - (size_t)(sp - tx) >= 5 && isdigit(sp[1]) && isdigit(sp[2])
+        && isdigit(sp[3]) && (sp[4] == ' ' || sp[4] == '\r')) {
+        status = 100 * (sp[1] - '0') + 10 * (sp[2] - '0') + (sp[3] - '0');
+    }
+    json_buf frame = {0};
+    begin_event(&frame, SLIME_EV_RESPONSE_SENT, "ResponseSent", handle, 1, mono_ns());
+    {
+        json_buf *mem = &frame;
+        json_text(mem, "{\"status\":");
+        json_int(mem, status);
+        json_text(mem, ",\"body\":");
+        write_redacted_body_locked(mem, tx + hlen, (size_t)clen, c->private_target || denies_field("path"));
+#ifdef SLIME_RECORD_HEAP
+        if (exact && status >= 200 && status <= 599)
+            heap_write_locked(mem, c);
+#endif
+        json_char(mem, '}');
+    }
+    c->resp_emitted = 1;
+    if (!exact || status < 200 || status > 599 || !c->req_emitted) {
+        c->reusable = 0;
+        http_gap_locked("ambiguous_response_framing");
+    }
+    end_request_locked(c);
+    finish_handle_event_locked(&frame, SLIME_EV_RESPONSE_SENT, c->req_id);
+}
+
+/* Advance after a final response, repairing the dense heap-window index
+ * after moving the pending exchange. DB ownership stays ambiguous until
+ * all overlapping requests have retired. */
+static void advance_response_locked(rec_conn_t *head) {
+    rec_conn_t *next = head->next;
+    next->rx = head->rx;
+    next->rx_cap = head->rx_cap;
+    next->rx_len = head->rx_len;
+    next->overlapping_tail = head->overlapping_tail;
+    next->tx = head->tx;
+    next->tx_cap = head->tx_cap;
+    next->tx_len = head->tx_len;
+    *head = *next;
+    *next = (rec_conn_t){0};
+#ifdef SLIME_RECORD_HEAP
+    if (head->heap_index) s_heap_windows[head->heap_index - 1] = head;
+#endif
+}
+
+static void consume_responses_locked(rec_conn_t *head) {
+    size_t pos = 0;
+    while (pos < head->tx_len) {
+        const uint8_t *tx = head->tx + pos;
+        size_t left = head->tx_len - pos;
+        const uint8_t *hend = find_hdr_end(tx, left);
+        if (!hend) break;
+        size_t hlen = (size_t)(hend - tx);
+        int exact;
+        size_t clen = (size_t)parse_content_length(tx, hlen, 1, &exact);
+        if (clen > left - hlen) {
+            if (!exact) http_gap_locked("ambiguous_response_framing");
+            break;
+        }
+        pos += hlen + clen;
+        if (!head->next && pos < head->tx_len) exact = 0;
+        if (head->pipelined && (hlen < 9 || memcmp(tx, "HTTP/1.1 ", 9))) exact = 0;
+        record_response_locked(head, tx, hlen, clen, exact);
+        if (!head->reusable || !head->next) break;
+        advance_response_locked(head);
+    }
+    head->tx_len -= pos;
+    if (pos && head->tx_len) memmove(head->tx, head->tx + pos, head->tx_len);
 }
 
 void slime_runtime_record_net_write(uint64_t handle, const uint8_t *buf, size_t n) {
@@ -1645,42 +1853,7 @@ void slime_runtime_record_net_write(uint64_t handle, const uint8_t *buf, size_t 
         pthread_mutex_unlock(&s_rec_mu);
         return;
     }
-    const uint8_t *hend = find_hdr_end(c->tx, c->tx_len);
-    if (!hend) { pthread_mutex_unlock(&s_rec_mu); return; }
-    size_t hlen = (size_t)(hend - c->tx);
-    int exact;
-    long clen = parse_content_length(c->tx, hlen, 1, &exact);
-    if (c->tx_len < hlen + (size_t)clen) { pthread_mutex_unlock(&s_rec_mu); return; }
-
-    int status = 0;
-    const uint8_t *sp = memchr(c->tx, ' ', hlen);
-    if (sp && (size_t)(sp + 4 - c->tx) <= hlen) {
-        status = atoi((const char *)(sp + 1));
-    }
-    json_buf payload = {0};
-    {
-        json_buf *mem = &payload;
-        json_text(mem, "{\"status\":");
-        json_int(mem, status);
-        json_text(mem, ",\"body\":");
-        write_redacted_body_locked(mem, c->tx + hlen, (size_t)clen, c->private_target || denies_field("path"));
-#ifdef SLIME_RECORD_HEAP
-        if (exact && c->tx_len == hlen + (size_t)clen && status >= 200 && status <= 599)
-            heap_write_locked(mem, c);
-#endif
-        json_char(mem, '}');
-    }
-    char *pbuf = finish_event_locked(&payload);
-    c->resp_emitted = 1;
-    if (!exact || c->tx_len != hlen + (size_t)clen || status < 200 || status > 599 || !c->req_emitted) {
-        c->reusable = 0;
-        http_gap_locked("ambiguous_response_framing");
-    }
-    end_request_locked(c);
-    if (pbuf) {
-        emit_handle_event_locked(SLIME_EV_RESPONSE_SENT, "ResponseSent", handle, c->req_id, pbuf);
-        free(pbuf);
-    }
+    consume_responses_locked(c);
     pthread_mutex_unlock(&s_rec_mu);
 }
 
@@ -1689,12 +1862,20 @@ void slime_runtime_record_net_close(uint64_t handle) {
     if (!s_rec_enabled) { pthread_mutex_unlock(&s_rec_mu); return; }
     rec_conn_t *c = find_or_alloc_conn_locked(handle, 0);
     const char *rid = c ? c->req_id : "";
+    if (c && (c->overlapping_tail || (c->pipelined && c->active)))
+        http_gap_locked("incomplete_http_pipeline");
     if (c && c->req_emitted && !c->resp_emitted) {
         emit_handle_event_locked(SLIME_EV_CLIENT_DISCONNECT, "ClientDisconnect", handle, rid, "{\"reason\":\"close_before_response\"}");
     }
     emit_handle_event_locked(SLIME_EV_HANDLE_CLOSE, "HandleClose", handle, rid, "{\"handle_kind\":\"NetConn\"}");
     if (c) {
         end_request_locked(c);
+        while (c->next) {
+            rec_conn_t *next = c->next;
+            c->next = next->next;
+            end_request_locked(next);
+            *next = (rec_conn_t){0};
+        }
         free(c->rx);
         free(c->tx);
         memset(c, 0, sizeof(*c));
@@ -1782,7 +1963,9 @@ static void on_store_event(void *ctx, const slime_store_record_event_t *ev) {
     json_char(mem, '{');
     if (ev->event_kind == SLIME_EV_HANDLE_OPEN || ev->event_kind == SLIME_EV_HANDLE_CLOSE) {
         const char *resource = ev->stmt ? "DbStmt" : (ev->tx ? "DbTx" : "DbConn");
-        json_format(mem, "\"handle_kind\":\"%s\",", resource);
+        json_text(mem, "\"handle_kind\":\"");
+        json_text(mem, resource);
+        json_text(mem, "\",");
     }
     if (ev->event_kind == SLIME_EV_TX_PRESTATE) {
         write_prestate_payload_json_locked(mem, ev->payload, ev->payload_len, safe_detail);
@@ -1811,7 +1994,7 @@ static void on_store_event(void *ctx, const slime_store_record_event_t *ev) {
         json_uint(mem, ev->tx);
         json_text(mem, ",\"user_version\":");
         json_uint(mem, ev->user_version);
-        if (ev->event_kind == SLIME_EV_TX_COMMIT_INTENT && ev->payload && ev->payload_len >= 8u) {
+        if (ev->event_kind == SLIME_EV_TX_COMMIT_INTENT && (ev->payload || ev->payload_len)) {
             write_slmb_tables_json_locked(mem, ev->payload, ev->payload_len);
         }
     }
