@@ -34,3 +34,30 @@ The harness checks the actual recorded request bodies, transaction outcomes and 
 Each candidate goes through direct proof, retained-case replay and companion replay via CLI and MCP. The harness also checks the saved case against each fresh candidate. The two faulty builds must fail at `purchases.4102.cents`, after response 4102. A deliberately incorrect contract declaring request 4102 a retry must reject the fixed candidate for a receipt mismatch.
 
 The [receipt](receipt.json) records one run's hashes, HTTP and SQLite observations, verdicts and handle counts. Fresh captures contain new timestamps. Compare their outcomes, not their binary hashes, across runs.
+
+## Reduce a live recording
+
+Run the separate reduction experiment in a fresh directory.
+
+```fish
+python3 -B bench/v008/cases/purchases/reduce.py --slime target/debug/slime --out target/purchases-reduction
+```
+
+The experiment extends the register with a readiness probe and a deliberately
+state-changing GET. Both paths have explicit expected statuses. Version 2
+contracts can opt into this form of reduction with `require_all_requests = false`
+and an additional section alongside the required named `[response_status]` checks.
+
+```toml
+[optional_get_status]
+"/ready" = 200
+"/write" = 201
+```
+
+These assertions apply to bodyless GETs on the exact path. Named expectations
+take priority. Each optional request that runs still has its status checked.
+The reducer only considers isolated, successful socket lifetimes with no
+other recorded effect. It preserves the named probe, a 400 negative control,
+the database write and both purchases. It drops two unselected readiness
+probes and rechecks the failure signature against the supplied candidate.
+Keep the original recording for testing future behavior on the omitted routes.

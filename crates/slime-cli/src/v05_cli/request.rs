@@ -1852,6 +1852,7 @@ fn native_plan(reqs: &[NativeRequest], c: &ProofContract) -> Result<Vec<RequestC
             (c.expected_response_status, (first != idx).then_some(first))
         } else {
             let status = c.response_status.get(id)
+                .or_else(|| c.optional_get_status(method, path, body))
                 .ok_or_else(|| format!("missing expected status for {id}"))?;
             let retry_of = c.retry_of.get(id).map(|prior| {
                 seen.get(prior).copied().ok_or_else(|| format!("{id} must retry an earlier request, got {prior}"))

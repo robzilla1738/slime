@@ -366,3 +366,85 @@ fn invariant_zero_needs_observable_integer_inputs() {
         assert_eq!(code("ledger == 0", &ledger("cents", cells)), Some(missing));
     }
 }
+
+#[test]
+fn optional_gets_require_an_explicit_successful_route_and_complete_socket() -> Result<(), String> {
+    use slime_replay::{
+        mini_json::Json, preserve_contract_causal_requests, LogicalHandle, RequestArchive,
+        RequestEvent, RequestHeader, RunEventKind,
+    };
+    use RunEventKind::{HandleClose, HandleOpen, RequestStart, ResponseSent, TxCommitIntent};
+    let policy = format!("{NATIVE}\n[optional_get_status]\n\"/ready\" = 200\n");
+    assert!(ProofContract::parse_toml(&policy).is_err());
+    let policy = policy.replace("[contract]", "[contract]\nrequire_all_requests = false");
+    for invalid in ["404", "199", "300"] {
+        assert!(ProofContract::parse_toml(&policy.replace("200", invalid)).is_err());
+    }
+    let contract = ProofContract::parse_toml(&policy)?;
+    assert_eq!(
+        contract.optional_get_status("GET", "/ready", ""),
+        Some(&200)
+    );
+    assert_eq!(contract.optional_get_status("GET", "/ready?", ""), None);
+    assert_eq!(contract.optional_get_status("GET", "/ready", "{}"), None);
+    assert_eq!(contract.optional_get_status("POST", "/ready", ""), None);
+
+    let mut archive = RequestArchive::new(RequestHeader::default());
+    for (slot, id) in [
+        (1, "noise"),
+        (2, "A"),
+        (3, "writer"),
+        (4, "abnormal"),
+        (5, "shared"),
+    ] {
+        let mut push = |kind, payload| {
+            archive.events.push(RequestEvent {
+                seq: archive.events.len() as u64 + 1,
+                request_id: if kind == HandleOpen { "" } else { id }.into(),
+                kind,
+                task_id: 0,
+                handle: LogicalHandle::new(1, slot),
+                monotonic_ns: None,
+                span: None,
+                callers: vec![],
+                payload,
+            });
+        };
+        let net = Json::obj([("handle_kind", Json::s("NetConn"))]);
+        push(HandleOpen, net.clone());
+        push(
+            RequestStart,
+            Json::obj([
+                ("method", Json::s("GET")),
+                ("path", Json::s("/ready")),
+                ("body", Json::s("")),
+            ]),
+        );
+        if id == "writer" {
+            push(TxCommitIntent, Json::Null);
+        }
+        push(
+            ResponseSent,
+            Json::obj([
+                ("body", Json::s("ok")),
+                (
+                    "status",
+                    Json::Int(if id == "abnormal" { 503 } else { 200 }),
+                ),
+            ]),
+        );
+        push(HandleClose, net);
+    }
+    let mut shared = archive.events.last().ok_or("missing handle close")?.clone();
+    shared.request_id = "separate".into();
+    shared.seq += 1;
+    archive.events.push(shared);
+    let reduced = preserve_contract_causal_requests(&archive, &contract);
+    assert_eq!(reduced.events, archive.events[4..]);
+    archive.events[3].handle = None;
+    assert_eq!(
+        preserve_contract_causal_requests(&archive, &contract).events,
+        archive.events
+    );
+    Ok(())
+}

@@ -434,6 +434,8 @@ pub struct ProofContract {
     pub expected_response_status: Option<i64>,
     /// Contract v2 names each recorded request and its expected response.
     pub response_status: BTreeMap<String, i64>,
+    /// Exact path selectors for optional bodyless GETs. Named assertions take priority.
+    pub optional_get_status: BTreeMap<String, i64>,
     /// A single TCP write half-close at the named pre-commit barrier.
     pub half_close: Option<String>,
     /// One serial native request, including the validation probe when present.
@@ -460,6 +462,13 @@ pub struct ProofContract {
 }
 
 impl ProofContract {
+    pub fn optional_get_status(&self, method: &str, path: &str, body: &str) -> Option<&i64> {
+        if method != "GET" || !body.is_empty() {
+            return None;
+        }
+        self.optional_get_status.get(path)
+    }
+
     pub fn requires_heap(&self) -> bool {
         self.max_request_allocations.is_some() || self.max_request_allocated_bytes.is_some()
             || self.max_request_peak_live_bytes.is_some()
@@ -512,7 +521,7 @@ impl ProofContract {
             if let Some(sec) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
                 section = sec.trim().to_owned();
                 if !matches!(section.as_str(), "contract" | "expected_i64" | "expected_row_counts" |
-                    "readonly_digests" | "response_status" | "half_close" | "retry_of" | "identity_field" | "response_body" | "validation_probe" | "after_i64") {
+                    "readonly_digests" | "response_status" | "optional_get_status" | "half_close" | "retry_of" | "identity_field" | "response_body" | "validation_probe" | "after_i64") {
                     return Err(format!("contract:{line_no}: unknown section {section}"));
                 }
                 if !sections.insert(section.clone()) {
@@ -540,6 +549,14 @@ impl ProofContract {
                 return Err(format!("contract:{line_no}: empty or duplicate key {key}"));
             }
             match section.as_str() {
+                "optional_get_status" => {
+                    let status = http_status(val, line_no)?;
+                    if !id.starts_with('/') || id.bytes().any(|b| b <= 32 || b == 127)
+                        || !(200..300).contains(&status) {
+                        return Err(format!("contract:{line_no}: expected a GET path and 2xx status"));
+                    }
+                    c.optional_get_status.insert(id.to_owned(), status);
+                }
                 "response_status" => {
                     c.response_status.insert(id.to_owned(), http_status(val, line_no)?);
                 }
@@ -634,6 +651,10 @@ impl ProofContract {
             if assertions.iter().any(|s| s.trim().is_empty() || !seen.insert(s)) {
                 return Err("contract: empty or duplicate required field or response fragment".into());
             }
+        }
+        if sections.contains("optional_get_status")
+            && (c.contract_version != 2 || c.require_all_requests || c.optional_get_status.is_empty()) {
+            return Err("optional GETs require v2, require_all_requests = false and a path".into());
         }
         if c.requires_heap() && (c.contract_version != 2 || !c.require_handle_cleanup || !c.require_all_requests) {
             return Err("request heap budgets require v2, all requests and handle cleanup".into());
@@ -2243,6 +2264,58 @@ pub fn minimize_request_archive(
     out
 }
 
+/// A native socket opens before its request ID is known. Remove its entire
+/// lifetime only when no other observation references the ID or handle.
+/// A GET with a write, an interleaved task or an abnormal reply stays intact.
+fn reduce_optional_gets(
+    archive: &RequestArchive,
+    contract: &ProofContract,
+    selected: &BTreeSet<&str>,
+) -> RequestArchive {
+    use RunEventKind::{HandleClose, HandleOpen, RequestStart, ResponseSent};
+    let mut ids = BTreeMap::new();
+    let mut handles = BTreeMap::new();
+    for event in &archive.events {
+        if event.kind == RunEventKind::RecordGap {
+            return archive.clone();
+        }
+        *ids.entry(event.request_id.as_str()).or_insert(0usize) += 1;
+        if let Some(handle) = event.handle {
+            *handles.entry(handle).or_insert(0usize) += 1;
+        }
+    }
+
+    let mut remove = BTreeSet::new();
+    for events in archive.events.windows(4) {
+        let [open, start, reply, close] = events else { continue };
+        let Some(handle) = open.handle else { continue };
+        let id = start.request_id.as_str();
+        if open.kind != HandleOpen || start.kind != RequestStart
+            || reply.kind != ResponseSent || close.kind != HandleClose
+            || !open.request_id.is_empty() || id.is_empty() || selected.contains(id)
+            || reply.request_id != id || close.request_id != id || ids[id] != 3
+            || handles[&handle] != 4 || events.iter().any(|e| e.handle != Some(handle))
+            || [open, close].iter().any(|e| e.payload.get("handle_kind").and_then(Json::as_str) != Some("NetConn"))
+        {
+            continue;
+        }
+        let field = |key| start.payload.get(key).and_then(Json::as_str);
+        let (Some(method), Some(path), Some(body)) = (field("method"), field("path"), field("body")) else {
+            continue;
+        };
+        let Some(status) = contract.optional_get_status(method, path, body) else { continue };
+        let Some(response) = reply.payload.get("body").and_then(Json::as_str) else { continue };
+        if reply.payload.get("status").and_then(Json::as_i64) == Some(*status)
+            && !contract.expected_response_contains.iter().any(|needle| response.contains(needle))
+        {
+            remove.insert(handle);
+        }
+    }
+    let mut out = archive.clone();
+    out.events.retain(|event| !event.handle.is_some_and(|h| remove.contains(&h)));
+    out
+}
+
 /// Native request bodies are JSON text. Only drop complete, unselected
 /// request/reply pairs with no observed effects or shared identities. An
 /// incomplete trace cannot establish independence.
@@ -2268,6 +2341,9 @@ fn preserve_typed_requests(archive: &RequestArchive, contract: &ProofContract) -
         .chain(contract.identity_field.keys())
         .map(String::as_str)
         .collect();
+    if !contract.optional_get_status.is_empty() {
+        return reduce_optional_gets(archive, contract, &kept);
+    }
     let mut started = BTreeSet::new();
     let mut replied = BTreeSet::new();
     let mut handles = BTreeMap::<LogicalHandle, BTreeSet<&str>>::new();
