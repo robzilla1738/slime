@@ -17,3 +17,26 @@ The runner copies the input CLI, records its SHA-256 and uses that copy for all 
 Inspect `report.json` for unique counts, timings, compiler identity and corpus digest. Inspect `group_N.json` alongside `group_N.slime` for inputs, expected values and generated source. `rejections.jsonl` contains accepted rejection checks and the per-slot negative files preserve a failed case. The runner stops on errors. An absent report or a smoke verdict cannot qualify a full run.
 
 After the run, use `python3 -B bench/v008/conformance/audit.py target/conformance-full` or add `--smoke` for the smoke directory. This independent checker reconstructs inputs and answers with Python integers, verifies that the Slime source contains the corresponding guards and functions, reconstructs source order from the seed, checks rejection categories and validates the compiler and corpus digests. It checks evidence consistency only. Running the actual compiler campaign is still required.
+
+## Floating point, text, aggregate and trap checks
+
+The smoke and full commands both run [edges.slime](edges.slime). For a development check with an existing debug CLI, use a fresh output path and run both commands from the repository root.
+
+```sh
+node bench/v008/conformance/run.mjs target/debug/slime target/conformance-dev --smoke
+python3 -B bench/v008/conformance/audit.py target/conformance-dev --smoke
+```
+
+The additional module has nine exported probes with 20 successful calls and four expected traps per backend. The six nearby invalid modules each change one fragment of that same checked source. These add seven source records and 96 backend executions. Separate inputs to a function never count as new programs. The smoke totals are 45 unique source records and 208 executions. Full totals are 110,013 and 400,112. Existing generated and historical curated counts remain separate in the report. The new counts are under `edges`.
+
+| Area | Independent expectation |
+| --- | --- |
+| Floating point | Nearest-even rounding around 2²⁴ and 2⁵³. Compare binary32 bits or the high word of binary64 after subtraction. Classify signed zero, a quiet NaN, infinity, the least positive subnormal and a normal number. |
+| Text | Return an owned string after appending multibyte characters. Check the weighted sum of its UTF-8 bytes in order and the byte length on the successful assertion path. |
+| Aggregates | Return a nested record, copy it, update one nested field and check both records through a weighted sum on positive and negative inputs. |
+| Runtime failures | Check assertion, division by zero, out-of-bounds indexing and propagation of a child-task panic. Invoke the same probes successfully on other inputs. |
+| Static errors | Require exit 1 and exactly one diagnostic with the expected severity, code, line and column for each mutation. Reject missing or extra diagnostics. |
+
+`edges.json` contains the per-backend observations and complete checker diagnostics. VM and JIT run individual calls. A release C consumer links the repository task runtime for native values. Native traps use isolated `slime run --backend native` processes. VM, JIT and native must report the correct named trap and numeric code. VM and JIT must also retain the child assertion cause. Each Wasm call starts with a new instance. Its observable trap is `unreachable`, which does not distinguish causes. These cases exercise owned text at a trap boundary but cannot establish leak freedom.
+
+The Python audit rebuilds the expected bit patterns, byte sums and record values, checks all observations against them, and compares the source and mutations with the current fixtures. Keep the compiler and repository revision with the evidence. Reports predating these cases require the auditor from their original revision.

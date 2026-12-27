@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import re
+import struct
 from pathlib import Path
 
 
@@ -48,6 +49,82 @@ def require(value, message):
         raise ValueError(message)
 
 
+def edge_values():
+    """Use Python's IEEE packing, UTF-8 encoding and a weighted field sum."""
+    for x in (1, 2, 3):
+        rounded = struct.unpack(">f", struct.pack(">f", 2**24 + x))[0]
+        yield "round32", x, int.from_bytes(struct.pack(">f", rounded - 2**24), "big")
+    for x in (1, 2, 3):
+        delta = float(2**53 + x) - 2**53
+        yield "round64", x, int.from_bytes(struct.pack(">d", delta)[:4], "big")
+    for x in (0x7FC00007, -1, 0, 0x7F800000, 1, 0x3F800000):
+        bits = x if x != -1 else 0x80000000
+        exponent, fraction = (bits >> 23) & 255, bits & 0x7FFFFF
+        if exponent == 255:
+            tag = 1 if fraction else 4
+        elif bits & 0x7FFFFFFF == 0:
+            tag = 2 if bits >> 31 else 3
+        else:
+            tag = 5 if bits == 1 else 6
+        yield "classify", x, tag
+    for x, text in enumerate(("é中", "é😀中")):
+        data = text.encode("utf-8")
+        yield "text", x, sum(b * 3**i for i, b in enumerate(reversed(data)))
+    for x in (7, -5):
+        yield "record", x, 31 * x + 98
+    yield "checked", 0, len("é中".encode())
+    yield "divide", 2, 12 // 2
+    yield "lookup", 1, [7, 11][1]
+    yield "child", 1, 2
+
+
+def audit_edges(directory, remember):
+    data = json.loads((directory / "edges.json").read_text())
+    source = (directory / "edges.slime").read_text()
+    require(source == Path(__file__).with_name("edges.slime").read_text(), "edge source")
+    remember({"source": source, "key": data["key"]}, "source")
+    changes = [
+        ("assert x >= 0", "assert x", "E0301", 66, 12),
+        ("let mut b = a", "let b = a", "E0405", 59, 5),
+        ("b.second.a", "b.second.absent", "E0306", 59, 26),
+        ("    value.as_str()", "    let consume = value\n    value.as_str()", "E0407", 68, 5),
+        ("    let bytes = title", "    title.clear()\n    let bytes = title", "E0405", 38, 5),
+        ("    x + 1\n}", "    Clock.now_ns().to_i32()\n}", "E0315", 82, 5),
+    ]
+    require(len(data["rejected"]) == len(changes), "edge refusals")
+    for i, (before, after, code, line, col) in enumerate(changes):
+        row = data["rejected"][i]
+        require(row["name"] == f"mutation_{i}.slime", "mutation filename")
+        variant = (directory / row["name"]).read_text()
+        require(variant == source.replace(before, after), "mutation source")
+        remember({"source": variant, "key": row["key"]}, "source")
+        diagnostic, = row["diagnostics"]
+        span = diagnostic["primary_span"]
+        require(
+            diagnostic["severity"] == "error" and diagnostic["code"] == code
+            and (span["start_line"], span["start_col"]) == (line, col),
+            f"mutation {i} diagnostic",
+        )
+    observations = data["observations"]
+    backends = {"vm", "jit", "native", "wasm"}
+    values = list(edge_values())
+    traps = [("checked", -1, "AssertFailed", 6), ("divide", 0, "DivideByZero", 2),
+             ("lookup", 2, "OutOfBounds", 3), ("child", 0, "Panic", 5)]
+    require(len(observations) == len(values) + len(traps), "edge coverage")
+    for row, (fn, x, value) in zip(observations, values):
+        expected = dict.fromkeys(backends, value)
+        require(row == {"fn": fn, "x": x, "actual": expected}, f"{fn}({x})")
+    for row, (fn, x, kind, number) in zip(observations[len(values):], traps):
+        actual = row["actual"]
+        require((row["fn"], row["x"]) == (fn, x) and set(actual) == backends, fn)
+        require(actual["wasm"] == "unreachable", f"{fn} wasm trap")
+        require(f"native trap code {number} (Some({kind}))" in actual["native"], fn)
+        for backend in ("vm", "jit"):
+            require(f"trap {kind} ({number})" in actual[backend], fn)
+            if kind == "Panic":
+                require("AssertFailed (6)" in actual[backend], "child trap cause")
+
+
 def audit(directory, smoke):
     report = json.loads((directory / "report.json").read_text())
     positive, negative = (24, 8) if smoke else (100000, 10000)
@@ -55,8 +132,9 @@ def audit(directory, smoke):
         "positive": positive,
         "negative": negative,
         "curatedChecks": 6,
-        "uniqueSources": positive + negative + 6,
-        "backendExecutions": 4 * (positive + 4),
+        "uniqueSources": positive + negative + 6 + 7,
+        "backendExecutions": 4 * (positive + 4 + 24),
+        "edges": {"sources": 7, "values": 20, "traps": 4, "refusals": 6, "backendExecutions": 96},
         "smoke": smoke,
         "verdict": "smoke" if smoke else "pass",
         "compiler": hashlib.sha256((directory / "slime").read_bytes()).hexdigest(),
@@ -90,6 +168,8 @@ def audit(directory, smoke):
     for row, line in zip(negatives[:2], [5, 4]):
         require((row["code"], row["line"]) == ("E0407", line), "curated diagnostic")
         remember(row, "source")
+
+    audit_edges(directory, remember)
 
     for offset in range(0, positive, 128):
         stem = directory / f"group_{offset}"

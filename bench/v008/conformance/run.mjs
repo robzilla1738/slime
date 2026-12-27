@@ -1,5 +1,6 @@
 // V008 augments the six v007 categories with an independent integer oracle.
 // Keep v007-cross-backend.mjs as a separate historical qualification gate.
+import { runEdges } from "./edges.mjs";
 import { strict as assert } from "node:assert";
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
@@ -326,6 +327,8 @@ for (const [file, line] of [
   await reject(src, "E0407", line, 0);
   report.curatedChecks++;
 }
+report.edges = await runEdges({ out, run, bin, identify });
+report.backendExecutions += report.edges.backendExecutions;
 const target = smoke ? 24 : 100000;
 report.curatedMs = performance.now() - started;
 const pending = [];
@@ -382,7 +385,7 @@ while (report.negative < negatives) {
 }
 assert.equal(
   unique.size,
-  report.positive + report.negative + report.curatedChecks,
+  report.positive + report.negative + report.curatedChecks + report.edges.sources,
 );
 report.negativeMs = performance.now() - positiveEnd;
 report.elapsedMs = performance.now() - started;
