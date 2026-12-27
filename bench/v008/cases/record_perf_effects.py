@@ -56,7 +56,7 @@ def rows(table):
     return result
 
 
-def w5_transactions(events):
+def w5_transactions(events, *, receipt_reads=frozenset()):
     """W5 uses one writer. Bind every prestate to a single observed transaction."""
     active = intent = outcome = None
     used = set()
@@ -82,7 +82,10 @@ def w5_transactions(events):
                     "late, duplicate or ambiguous W5 prestate")
             before[tables[0]["table"]] = rows(tables[0])
         elif name == "TxCommitIntent":
-            require(intent is None and before.keys() == {"orders", "requests", "ledger"},
+            # Only explicitly identified retries may read just the receipt.
+            # The import benchmark requires all three tables on every commit.
+            expected = {"requests"} if tx in receipt_reads else {"orders", "requests", "ledger"}
+            require(intent is None and before.keys() == expected,
                     "missing W5 prestate or duplicate intent")
             intent = data["tables"]
         elif name == "TxOutcome":

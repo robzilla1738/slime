@@ -15,7 +15,7 @@ import time
 
 from native_matrix import check, retain
 from record_perf_audit import audit_http, checksum, frames, packed, require, unique
-from record_perf_effects import db_scopes, rows
+from record_perf_effects import db_scopes, rows, w5_transactions
 
 HERE = Path(__file__).resolve().parent
 CONTRACT = HERE / "w5.contract"
@@ -86,13 +86,13 @@ def durable(db, items, snapshot=None):
 
 
 @contextmanager
-def service(binary, db, fault, recording=None, *, kill=False, slots=128):
+def service(binary, db, fault, recording=None, *, kill=False, slots=128, capacity=64):
     env = {k: v for k, v in os.environ.items() if not k.startswith("SLIME_")}
     env.update(SLIME_GRANT_FS_ROOT=str(db.parent), SLIME_GRANT_NET="loopback", SLIME_GRANT_DB=str(db))
     if recording:
         env["SLIME_RECORD_OUT"] = str(recording)
     with subprocess.Popen([binary, "--db", db, "--port", "0", "--fault", fault,
-                           "--max-connections", str(slots)],
+                           "--max-connections", str(slots), "--capacity", str(capacity)],
                           env=env, stdout=subprocess.PIPE) as proc:
         try:
             require(select.select([proc.stdout], [], [], 5)[0], "W5 startup timeout")
@@ -138,7 +138,7 @@ def pressure(binary, folder):
         sock.sendall(request(A))
         paused(db)
         # Legal requests individually, collectively larger than one input slot.
-        batch = [(f"B_{i}", *B[1:]) for i in range(9)]
+        batch = [(f"wire_{i}", *(A if i % 2 else B)[1:]) for i in range(9)]
         wire = b"".join(request(item, 3400) for item in batch) + request(RETRY)
         end = len(request(batch[0], 3400))
         sock.sendall(wire[:24])
@@ -156,12 +156,17 @@ def pressure(binary, folder):
 
 def queued(binary, folder):
     db = folder / "queued.sqlite"
-    with service(binary, db, "pause") as (_, port), connect(port) as first, first.makefile("rb") as reader:
+    with service(binary, db, "pause", capacity=2) as (_, port), connect(port) as first, first.makefile("rb") as reader:
         first.sendall(request(A))
         paused(db)
         with connect(port) as other:
             other.sendall(request(B))
             advance(port, 3)
+            # With A paused inside the writer, an immediate 429 proves B
+            # already occupies the second slot before we disconnect it.
+            with connect(port) as probe, probe.makefile("rb") as rejected:
+                probe.sendall(request(C))
+                receive(rejected, "admission probe", b'{"error":"queue_full"}', 429)
             disconnect(other)
         Path(str(db) + ".resume").touch()
         receipt(reader, A)
@@ -205,21 +210,14 @@ def verify_archive(archive):
     expected = [[], [A], [A, B], [A, B]]
     intents = [e for e in events if e["kind_name"] == "TxCommitIntent"]
     require(len(intents) == 3 and len({packed(e) for e in intents}) == 3, "transaction handle reuse")
-    for i, intent in enumerate(intents):
-        tx = packed(intent)
-        before, after = [], []
-        for event in events:
-            if event["kind_name"] in ("TxPrestate", "TxOutcome") and packed(event) == tx:
-                if event["kind_name"] == "TxPrestate":
-                    require(event["seq"] < intent["seq"], "late prestate")
-                    before.extend(event["payload"]["tables"])
-                else:
-                    require(event["seq"] > intent["seq"] and event["payload"]["outcome"] == "committed",
-                            "uncommitted intent")
-                    after.append(event)
-        require(len(after) == 1, "unmatched intent")
+    transactions = list(w5_transactions(events, receipt_reads={packed(intents[2])}))
+    require(len(transactions) == 3, "wrong commit count")
+    for i, (tx, before, snapshot) in enumerate(transactions):
+        require(packed(intents[i]) == tx, "transaction order")
+        after = {table["table"]: rows(table) for table in snapshot}
+        require(len(after) == len(snapshot), "duplicate table in commit intent")
         compare_tables(before, expected[i], i == 2)
-        compare_tables(intent["payload"]["tables"], expected[i + 1], i == 2)
+        compare_tables(after, expected[i + 1], i == 2)
 
 
 def compare_tables(tables, items, retry):
@@ -228,9 +226,9 @@ def compare_tables(tables, items, retry):
     if not retry:
         expected["orders"] = {str(i[2]): dict(id=str(i[2]), cents=i[3]) for i in items}
         expected["ledger"] = {"1": dict(id=1, total=sum(i[3] for i in items))}
-    actual = {table["table"]: {pk: {col: cell["v"] for col, cell in row.items()}
-                                for pk, row in rows(table).items()} for table in tables}
-    require(len(tables) == len(expected) and actual == expected, "wrong transaction snapshot")
+    actual = {name: {pk: {col: cell["v"] for col, cell in row.items()} for pk, row in data.items()}
+              for name, data in tables.items()}
+    require(actual == expected, "wrong transaction snapshot")
 
 
 def recovery(binary, folder, fault):
