@@ -12,15 +12,25 @@ from pathlib import Path
 from audit_cancellation import audit, evidence_files
 from cancel_variant import POLICY, variant
 from contention import line, primary
-from run import REQUEST, build, digest, post, receipt, server, snapshot
+from run import build, digest, post, server, snapshot
 
 
-def exercise(binary, peer, fault):
-    folder = binary.parent
+def exercise(binary, peer, fault, *, folder=None, first=4101, cents=379):
+    folder = folder or binary.parent
+    cancelled = first + 1
+    body = json.dumps({"cents": cents}, separators=(",", ":")).encode()
+    replies = []
+
+    def check(key, response, status, purchase=None):
+        actual, payload = response
+        replies.append([str(key), actual, payload.decode()])
+        expected = {} if purchase is None else {"purchase": purchase, "cents": cents}
+        assert (actual, payload) == (status, json.dumps(expected, separators=(",", ":")).encode())
+
     db = folder / "register.sqlite"
     archive = folder / "register.slimerun"
-    prior = [(4101, 379)]
-    final = [*prior, (4102, 379)]
+    prior = [(first, cents)]
+    final = [*prior, (cancelled, cents)]
 
     def observe(stage, expected):
         copy = folder / f"{stage}.sqlite"
@@ -32,41 +42,43 @@ def exercise(binary, peer, fault):
         assert snapshot(copy) == expected, stage
 
     with (
-        primary(binary, db, archive, stop_request="4102") as (port, child),
+        primary(binary, db, archive, stop_request=str(cancelled)) as (port, child),
         server(peer, db, folder / "peer.slimerun") as other,
     ):
-        assert post(port, 4101, REQUEST) == (201, receipt(4101))
+        check(first, post(port, first, body), 201, first)
         observe("prior", prior)
         with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as client:
             client.request(
-                "POST", "/purchases", REQUEST, {"X-Request-Id": "4102", "Content-Type": "application/json"}
+                "POST", "/purchases", body, {"X-Request-Id": str(cancelled), "Content-Type": "application/json"}
             )
             assert line(child) == "before_commit"
             try:
-                assert post(other, 4103, REQUEST) == (503, b"{}")
+                check(first + 2, post(other, first + 2, body), 503)
                 observe("contended", prior)
                 client.sock.shutdown(socket.SHUT_WR)
             finally:
                 child.stdin.write("await_eof\n")
                 child.stdin.flush()
             with client.getresponse() as response:
-                assert (response.status, response.read()) == (499, b"{}")
+                check(cancelled, (response.status, response.read()), 499)
         observe("cancelled", final if fault else prior)
         for attempt in (2, 3):
-            assert post(port, f"4102_{attempt}", REQUEST) == (201, receipt(4102))
+            key = f"{cancelled}_{attempt}"
+            check(key, post(port, key, body), 201, cancelled)
             observe(f"retry_{attempt}", final)
     assert snapshot(db) == final
+    (folder / "client.json").write_text(json.dumps(replies, indent=2) + "\n")
 
 
-def prove(slime, out, archive, binaries):
+def prove(slime, out, archive, binaries, *, policy=POLICY, mcp=False):
     case = out / "cancellation.slimecase"
     companion = case.with_suffix(".slime")
-    subprocess.run([slime, "keep", archive, "--expect", POLICY, "--out", case], timeout=20, check=True)
+    subprocess.run([slime, "keep", archive, "--expect", policy, "--out", case], timeout=20, check=True)
     subprocess.run([slime, "keep", case, "--out", companion], timeout=20, check=True)
     for name, binary in binaries.items():
         folder = out if name == "missing" else out / name
         for route, args in {
-            "direct": ["prove", archive, "--expect", POLICY],
+            "direct": ["prove", archive, "--expect", policy],
             "case": ["test", case, "--offline"],
             "companion": ["test", companion, "--offline"],
         }.items():
@@ -74,9 +86,17 @@ def prove(slime, out, archive, binaries):
                 [slime, *args, "--candidate", binary, "--json"], capture_output=True, timeout=30, check=False
             )
             (folder / f"{route}.json").write_bytes(result.stdout)
-            assert result.returncode == {"commit": 1, "rollback": 0, "blind": 4, "missing": 4}[name], (
-                result.stdout
-            )
+            code = {"commit": 1, "rollback": 0, "blind": 4, "missing": 4}[name]
+            assert result.returncode == code, (result.stdout, result.stderr)
+            if mcp:
+                arguments = dict(path=str(args[1]), candidate=str(binary))
+                if route == "direct":
+                    arguments["expect"] = str(policy)
+                request = dict(jsonrpc="2.0", id=1, method="tools/call",
+                               params=dict(name="slime_prove", arguments=arguments))
+                reply = subprocess.run([slime, "mcp"], input=(json.dumps(request) + "\n").encode(),
+                                       capture_output=True, check=True, timeout=30)
+                (folder / f"{route}.mcp.json").write_bytes(reply.stdout)
 
 
 def run(slime, out):

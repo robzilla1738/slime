@@ -4,8 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 mode=${1:-smoke}
 case "$mode" in
-  full)  extra=(); comparisons=1000 ;;
-  smoke) extra=(--smoke); comparisons=12 ;;
+  full)  extra=(); comparisons=1000; cancel_groups=34 ;;
+  smoke) extra=(--smoke); comparisons=12; cancel_groups=1 ;;
   *) echo 'usage: bash bench/v008/qualify.sh [smoke|full]' >&2; exit 2 ;;
 esac
 parallel=${SLIME_QUALIFY_PARALLEL:-0}
@@ -78,6 +78,11 @@ services() {
   python3 -B bench/v008/cases/purchases/redaction.py --slime "$slime" --out "$out/redaction"
   python3 -B bench/v008/cases/record_policy.py --slime "$slime" --out "$out/record-policy"
   python3 -B bench/v008/cases/purchases/cancellation.py --slime "$slime" --out "$out/purchases-cancel"
+  python3 -B bench/v008/cases/purchases/cancel_precedence.py --slime "$slime" \
+    --capture "$out/purchases-cancel/commit/register.slimerun" --out "$out/cancel-precedence"
+  python3 -B bench/v008/cases/purchases/cancel_rotation.py --slime "$slime" \
+    --groups "$cancel_groups" --jobs "$candidate_jobs" --out "$out/cancel-edits"
+  python3 -B bench/v008/cases/purchases/test_cancel_edits.py --slime "$slime" --out "$out/cancel-edits"
   python3 -B bench/v008/cases/purchases/contention.py --slime "$slime" --out "$out/contention"
   if [[ "$mode" == full ]]; then
     python3 -B bench/v007/agent_bench/run.py --cli "$slime" --mode self-test --out "$out/decoys.json"

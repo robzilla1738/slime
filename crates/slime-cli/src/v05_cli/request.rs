@@ -1738,6 +1738,7 @@ fn read_sqlite_snapshot(db_path: &Path) -> Result<MemDb, String> {
 }
 
 mod cancellation;
+mod order;
 mod heap;
 mod response;
 mod sites;
@@ -2437,6 +2438,12 @@ fn prove_native_http_sql(
         cmd.spawn()
             .map_err(|e| format!("failed to launch isolated native candidate: {e}"))?,
     );
+    // Once launched, identify the tested executable even on an evidence
+    // gap. A preflight rejection above must not imply candidate execution.
+    let emit_rep = |mut report: DiagnosisReport| {
+        report.extra_fields.insert("candidate_sha256".into(), Json::s(&cand_sha));
+        emit_rep(report)
+    };
     // Closing an empty readiness connection can cause a server to record a
     // spurious HTTP error. Send the first real request over this connection.
     let mut ready = match wait_port_ready(port, &mut child.0) {
@@ -2555,13 +2562,45 @@ fn prove_native_http_sql(
         None
     };
     child.stop_gracefully();
+    // Transaction outcomes are observable only after the candidate has flushed
+    // its recording. Merge them into request order before interpreting any
+    // later response, probe, final-state error or interrupted request.
+    let recording = needs_recording.then(|| {
+        fs::read(&lifecycle_path)
+            .map_err(|_| "candidate cannot produce handle events, rebuild with --record-runtime".to_string())
+            .and_then(|bytes| RequestArchive::decode(&bytes))
+    });
+    if let (Some(id), Some(Ok(capture))) = (&contract.half_close, &recording) {
+        let earlier = divergence.as_ref().map(|(_, rid, ..)| rid.as_str());
+        if matches!(cancellation::evidence(capture, id), Ok(cancellation::Outcome::Committed))
+            && order::precedes_response(capture, id, &responses, earlier)
+        {
+            divergence = Some(("E_CANCELLED_COMMIT", id.clone(),
+                Json::obj([("kind", Json::s("TxOutcome"))]),
+                Json::s("rolled_back"), Json::s("committed"),
+                "candidate committed a cancelled request".into()));
+        }
+    }
+    let split_violation = |id: String| (
+        "E_TX_ATOMICITY", id, Json::obj([("kind", Json::s("split_commit"))]),
+        Json::s("at most one commit per request"), Json::s("multiple commits"),
+        String::from("candidate committed multiple transactions within one request"),
+    );
+    let atomicity = recording.as_ref().and_then(|r| r.as_ref().ok())
+        .filter(|_| verify_atomicity)
+        .map(|capture| slime_replay::native_lifecycle::check_atomicity(capture, &changed));
+    if let (Some(Ok(Some(id))), Some(Ok(capture))) = (&atomicity, &recording) {
+        let earlier = divergence.as_ref().map(|(_, rid, ..)| rid.as_str());
+        if order::precedes_response(capture, id, &responses, earlier) {
+            divergence = Some(split_violation(id.clone()));
+        }
+    }
     if let Some((interrupted, gap, error)) = interruption {
         // A lost later reply leaves the contract incomplete. Only the prefix
         // with observed responses can establish a violation. Never compare a
         // partial run against final-state assertions or claim full cleanup.
         let mut report = make_inconclusive("E_INCONCLUSIVE_UNSUPPORTED_EFFECT", error, gap.into());
         report.request_id = Some(interrupted.into());
-        report.extra_fields.insert("candidate_sha256".into(), Json::s(&cand_sha));
         report.extra_fields.insert("interrupted_request".into(), Json::s(interrupted));
         if let Json::Obj(scope) = &mut report.confidence_scope {
             scope.insert("covered_requests".into(),
@@ -2576,6 +2615,9 @@ fn prove_native_http_sql(
             report.expected = Some(expected);
             report.actual = Some(actual);
             report.detail = format!("{detail}. Replay then stopped at {interrupted}: {}", report.detail);
+            if let Some(Ok(capture)) = &recording {
+                sites::annotate(&mut report, capture);
+            }
         }
         return emit_rep(report);
     }
@@ -2587,17 +2629,14 @@ fn prove_native_http_sql(
     let mut cleanup_failed = false;
     let mut split_commit = None;
     let mut cancellation_gap = None;
-    let mut cancelled_commit = None;
     let mut candidate_events = None;
     let mut measured_heap = None;
-    if needs_recording {
+    if let Some(recording) = recording {
         let mut expected: Vec<&str> = reqs.iter().map(|r| r.0.as_str()).collect();
         if contract.validation_probe.is_some() {
             expected.push("probe_invalid");
         }
-        let result = fs::read(&lifecycle_path)
-            .map_err(|_| "candidate cannot produce handle events, rebuild with --record-runtime".to_string())
-            .and_then(|bytes| RequestArchive::decode(&bytes))
+        let result = recording
             .and_then(|capture| {
                 let stats = slime_replay::native_lifecycle::inspect(&capture, &expected)?;
                 let assessment = heap::Assessment::inspect(&capture, &expected, contract);
@@ -2610,17 +2649,15 @@ fn prove_native_http_sql(
                 measured_heap = Some(assessment);
                 if let Some(id) = &contract.half_close {
                     match cancellation::evidence(&capture, id) {
-                        Ok(outcome) => {
-                            if outcome == cancellation::Outcome::Committed {
-                                cancelled_commit = Some(id.clone());
-                            }
-                            effects.push(Json::s("ClientDisconnect"));
+                        Ok(cancellation::Outcome::Committed) if divergence.is_none() => {
+                            cancellation_gap = Some(missing_disconnect(id, "unverified cancellation prefix".into()));
                         }
+                        Ok(_) => effects.push(Json::s("ClientDisconnect")),
                         Err(reason) => cancellation_gap = Some(missing_disconnect(id, reason)),
                     }
                 }
-                if verify_atomicity {
-                    match slime_replay::native_lifecycle::check_atomicity(&capture, &changed) {
+                if let Some(result) = atomicity {
+                    match result {
                         Ok(split) => {
                             split_commit = split;
                             effects.push(Json::s("TxOutcome"));
@@ -2669,7 +2706,7 @@ fn prove_native_http_sql(
             detail,
             diff_preview: None,
             emitted_test: None,
-            extra_fields: BTreeMap::from([("candidate_sha256".into(), Json::s(&cand_sha))]),
+            extra_fields: BTreeMap::new(),
         }
     };
 
@@ -2767,20 +2804,10 @@ fn prove_native_http_sql(
     }
     if report.is_none() {
         if let Some(rid) = split_commit {
-            report = Some(make_fail(
-                "E_TX_ATOMICITY", Some(rid), Json::obj([("kind", Json::s("split_commit"))]),
-                Json::s("at most one commit per request"), Json::s("multiple commits"),
-                "candidate committed multiple transactions within one request".into(),
-            ));
-        }
-    }
-    if report.is_none() {
-        if let Some(id) = cancelled_commit {
-            report = Some(make_fail(
-                "E_CANCELLED_COMMIT", Some(id), Json::obj([("kind", Json::s("TxOutcome"))]),
-                Json::s("rolled_back"), Json::s("committed"),
-                "candidate committed a cancelled request".into(),
-            ));
+            // A fully verified lifecycle can also prove a split in the
+            // validation probe, outside the ordinary response sequence.
+            let (code, id, effect, expected, actual, detail) = split_violation(rid);
+            report = Some(make_fail(code, Some(id), effect, expected, actual, detail));
         }
     }
     if report.is_none() {
@@ -2868,7 +2895,7 @@ fn prove_native_http_sql(
         detail: "checked native HTTP and reopened SQLite assertions passed".into(),
         diff_preview: None,
         emitted_test: None,
-        extra_fields: BTreeMap::from([("candidate_sha256".into(), Json::s(&cand_sha))]),
+        extra_fields: BTreeMap::new(),
     });
     if let Some(events) = candidate_events {
         sites::annotate(&mut final_report, &events);

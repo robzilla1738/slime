@@ -187,3 +187,50 @@ EOF, or rollback for the blind control. It verifies transaction and socket
 handles, insert counts, recorded prestates and independently reopened SQLite
 backups. The audit checks saved evidence consistency. Recreate the experiment
 to exercise the network and lock schedule again.
+
+## Vary the purchase and the implementation
+
+The full cancellation campaign chooses 34 distinct sets of purchase keys,
+amounts and implementation edits. Each group freezes a fresh capture from
+the original register before building three variants. They change the
+price expression, bind order, retry logic or EOF branch. The peer still
+contends for the same database. Every group tests a commit, a rollback,
+a candidate missing EOF evidence and a recording missing EOF evidence.
+The last control reuses the rollback executable.
+
+Run from the repository root with fresh output paths.
+
+```fish
+set suite bench/v008/cases/purchases
+set cli target/release/slime
+set trial (mktemp -d)
+python3 -B $suite/cancel_rotation.py --slime $cli --groups 34 --jobs 4 --out $trial/edits
+python3 -B $suite/audit_edits.py --slime $cli --groups 34 --out $trial/edits
+python3 -B $suite/test_cancel_edits.py --slime $cli --out $trial/edits
+```
+
+Use the seed printed at startup with `--seed` to reproduce the generated
+inputs. Use `--groups 1` on the first two commands for a smoke check.
+The offline audit reopens the databases and checks both event streams,
+client receipts, candidate hashes, retained inputs and CLI/MCP agreement
+for the capture, case and companion. A preflight refusal has no candidate
+hash. A missing observation after launch still identifies the executable.
+The tamper tests alter copies and recompute checksums before verification.
+These are generated changes to one service, with the same barrier protocol
+and schema. They do not establish arbitrary concurrent replay.
+
+## Check the first failure
+
+```fish
+python3 -B $suite/cancellation.py --slime $cli --out $trial/base
+set capture $trial/base/commit/register.slimerun
+python3 -B $suite/cancel_precedence.py --slime $cli --capture $capture --out $trial/order
+python3 -B $suite/cancel_precedence.py --slime $cli --capture $capture --out $trial/order --verify
+```
+
+An earlier split transaction or a wrong receipt for 4101 must win over
+a commit after cancellation for 4102. That commit must in turn win over
+a bad retry, rejected validation check or lost validation reply. A lost
+reply leaves the rest of the contract unchecked even if the observed
+prefix proves a failure. The rollback controls isolate each second fault.
+EOF alone never proves a transaction outcome.

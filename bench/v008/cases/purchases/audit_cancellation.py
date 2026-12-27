@@ -11,9 +11,17 @@ from pathlib import Path
 from cancel_variant import POLICY, variant
 from run import digest
 
-IDS = ["4101", "4102", "4102_2", "4102_3"]
-PRIOR = [(4101, 379)]
-FINAL = [*PRIOR, (4102, 379)]
+INSERT_SQL = "INSERT INTO purchases(id,cents) VALUES(?,?)"
+
+
+def request_ids(first):
+    cancelled = str(first + 1)
+    return [str(first), cancelled, f"{cancelled}_2", f"{cancelled}_3"]
+
+
+def expected_rows(first, cents):
+    prior = [(first, cents)]
+    return prior, [*prior, (first + 1, cents)]
 
 
 def checksum(data):
@@ -58,21 +66,21 @@ def select(records, kind, **fields):
     ]
 
 
-def exchange(records, rid, status, body):
+def exchange(records, rid, status, body, cents):
     (request,) = select(records, "RequestStart")
     (reply,) = select(records, "ResponseSent")
     assert request["seq"] < reply["seq"] and request["handle"] == reply["handle"] is not None
     payload = request["payload"]
     assert payload["method"] == "POST" and payload["path"] == "/purchases"
-    assert payload["headers"]["X-Request-Id"] == rid and payload["body"] == '{"cents":379}'
+    assert payload["headers"]["X-Request-Id"] == rid and payload["body"] == f'{{"cents":{cents}}}'
     assert reply["payload"]["status"] == status and reply["payload"]["body"] == body
     return request, reply
 
 
-def transaction(records, rid, previous, write, rollback, blind=False):
-    cancel = rid == "4102"
-    body = "{}" if cancel else '{"purchase":' + rid.split("_")[0] + ',"cents":379}'
-    start, reply = exchange(records, rid, 499 if cancel else 201, body)
+def transaction(records, rid, previous, cents, insert_sql, *, write, cancel=False, rollback=False, blind=False):
+    key = rid.split("_")[0]
+    body = "{}" if cancel else f'{{"purchase":{key},"cents":{cents}}}'
+    start, reply = exchange(records, rid, 499 if cancel else 201, body, cents)
     (begin,) = select(records, "HandleOpen", handle_kind="DbTx")
     (prestate,) = select(records, "TxPrestate")
     (outcome,) = select(records, "TxOutcome")
@@ -87,7 +95,7 @@ def transaction(records, rid, previous, write, rollback, blind=False):
     writes = select(records, "CapCall", detail="stmt_exec")
     assert len(writes) == int(write), rid
     if write:
-        (insert,) = select(records, "HandleOpen", detail="INSERT INTO purchases(id,cents) VALUES(?,?)")
+        (insert,) = select(records, "HandleOpen", detail=insert_sql)
         (action,) = writes
         assert prestate["seq"] < insert["seq"] < action["seq"] < outcome["seq"]
         assert action["handle"] == insert["handle"] and action["payload"]["changes"] == 1
@@ -103,34 +111,40 @@ def transaction(records, rid, previous, write, rollback, blind=False):
     assert not select(records, "ClientDisconnect")
 
 
-def contention(main, peer, fault, blind):
-    assert [e["request_id"] for e in select(main, "RequestStart")] == IDS
-    assert [e["request_id"] for e in select(peer, "RequestStart")] == ["4103"]
+def contention(main, peer, fault, blind, *, first=4101, cents=379, insert_sql=INSERT_SQL):
+    ids = request_ids(first)
+    prior, final = expected_rows(first, cents)
+    competitor = str(first + 2)
+    assert [e["request_id"] for e in select(main, "RequestStart")] == ids
+    assert [e["request_id"] for e in select(peer, "RequestStart")] == [competitor]
     assert len(select(main, "ClientDisconnect")) == int(not blind)
     assert len(select(main, "TxOutcome")) == len(select(main, "ResponseSent")) == 4
     assert not select(peer, "TxOutcome") and not select(peer, "HandleOpen", handle_kind="DbTx")
-    competing = [e for e in peer if e["request_id"] == "4103"]
-    request, reply = exchange(competing, "4103", 503, "{}")
+    competing = [e for e in peer if e["request_id"] == competitor]
+    request, reply = exchange(competing, competitor, 503, "{}", cents)
     (busy,) = select(competing, "CapCall", detail="begin_err", sqlite_ext_err=5)
     assert request["seq"] < busy["seq"] < reply["seq"]
-    requests = [[e for e in main if e["request_id"] == rid] for rid in IDS]
+    requests = [[e for e in main if e["request_id"] == rid] for rid in ids]
     assert all(left[-1]["seq"] < right[0]["seq"] for left, right in itertools.pairwise(requests))
-    transaction(requests[0], IDS[0], [], True, False)
-    staged, boundary = transaction(requests[1], IDS[1], PRIOR, True, not fault, blind)
+    transaction(requests[0], ids[0], [], cents, insert_sql, write=True)
+    staged, boundary = transaction(
+        requests[1], ids[1], prior, cents, insert_sql, write=True, cancel=True, rollback=not fault, blind=blind
+    )
     # The peer must have attempted its write during this exact transaction.
     assert staged < request["monotonic_ns"] <= reply["monotonic_ns"] < boundary
-    transaction(requests[2], IDS[2], FINAL if fault else PRIOR, not fault, False)
-    transaction(requests[3], IDS[3], FINAL, False, False)
+    transaction(requests[2], ids[2], final if fault else prior, cents, insert_sql, write=not fault)
+    transaction(requests[3], ids[3], final, cents, insert_sql, write=False)
 
 
-def snapshots(folder, fault):
+def snapshots(folder, fault, *, first=4101, cents=379):
+    prior, final = expected_rows(first, cents)
     stages = {
-        "prior": PRIOR,
-        "contended": PRIOR,
-        "cancelled": FINAL if fault else PRIOR,
-        "retry_2": FINAL,
-        "retry_3": FINAL,
-        "register": FINAL,
+        "prior": prior,
+        "contended": prior,
+        "cancelled": final if fault else prior,
+        "retry_2": final,
+        "retry_3": final,
+        "register": final,
     }
     for stage, expected in stages.items():
         path = folder / f"{stage}.sqlite"
@@ -140,7 +154,9 @@ def snapshots(folder, fault):
             assert db.execute("SELECT id,cents FROM purchases ORDER BY id").fetchall() == expected, stage
 
 
-def proof(folder):
+def proof(folder, *, first=4101, cents=379):
+    ids = request_ids(first)
+    cancelled = ids[1]
     fault = folder.name == "commit"
     blind = folder.name in {"blind", "missing"}
     direct, case, wrapper = (
@@ -156,27 +172,28 @@ def proof(folder):
     assert scope["replay_mode"] == "isolated_loopback_sqlite"
     if blind:
         assert verdict == (4, "inconclusive", "E_INCONCLUSIVE_MISSING_INPUT")
-        assert direct["request_id"] == "4102" and direct["missing_evidence"] == ["half_close_evidence"]
+        assert direct["request_id"] == cancelled and direct["missing_evidence"] == ["half_close_evidence"]
         detail = (
-            "inconsistent cancellation sequence for 4102"
+            f"inconsistent cancellation sequence for {cancelled}"
             if folder.name == "blind"
-            else "expected request 4102 to record an in-transaction peer EOF and 499"
+            else f"expected request {cancelled} to record an in-transaction peer EOF and 499"
         )
         assert direct["detail"] == detail and not scope["contract_checked"]
         return
     assert direct["candidate_sha256"] == digest(folder / "service") and not direct["missing_evidence"]
-    assert scope["contract_checked"] and scope["covered_requests"] == IDS
+    assert scope["contract_checked"] and scope["covered_requests"] == ids
     assert {"ClientDisconnect", "TxOutcome", "Db", "Http", "Handle"} <= set(scope["covered_effects"])
     ownership = direct["ownership"]
     assert ownership["complete"] and ownership["opened"] == ownership["closed"] > 3
     assert not ownership["violations"] and not ownership["leaked"]
     if fault:
-        assert verdict == (1, "fail", "E_CANCELLED_COMMIT") and direct["request_id"] == "4102"
+        assert verdict == (1, "fail", "E_CANCELLED_COMMIT") and direct["request_id"] == cancelled
         assert direct["expected"] == "rolled_back" and direct["actual"] == "committed"
         assert direct["first_wrong_effect"] == {"kind": "TxOutcome"}
     else:
         assert verdict == (0, "pass", "OK") and direct["first_wrong_effect"] is None
-        assert [(r["cols"]["id"], r["cols"]["cents"]) for r in direct["actual"]["purchases"]] == FINAL
+        _, final = expected_rows(first, cents)
+        assert [(r["cols"]["id"], r["cols"]["cents"]) for r in direct["actual"]["purchases"]] == final
 
 
 def evidence_files(out):

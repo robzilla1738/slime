@@ -383,6 +383,11 @@ def audit(out, binary, mode):
     command(sys.executable, "-B", BENCH / "cases/purchases/audit_cancellation.py",
             "--slime", binary, "--out", out / "purchases-cancel")
     smoke = mode == "smoke"
+    command(sys.executable, "-B", BENCH / "cases/purchases/cancel_precedence.py",
+            "--slime", binary, "--out", out / "cancel-precedence", "--verify",
+            "--capture", out / "purchases-cancel/commit/register.slimerun")
+    command(sys.executable, "-B", BENCH / "cases/purchases/audit_edits.py",
+            "--slime", binary, "--out", out / "cancel-edits", "--groups", "1" if smoke else "34")
     n = 12 if smoke else 1000
     incident = read(out / "incident.json")
     require(incident["cli_sha256"] == compiler and incident["budget"] == 30
