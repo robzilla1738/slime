@@ -1,0 +1,140 @@
+"""Offline consistency check for full paired recording-cost runs, including failed gates."""
+import argparse
+from hashlib import sha256
+import json
+from pathlib import Path
+import shutil
+from tempfile import TemporaryDirectory
+
+from record_perf import LedgerModel, OPENING_STOCK, SKU, check_w5, paired_summary, wire
+from record_perf_audit import audit_http, frames, require
+from record_perf_effects import db_scopes, w5_batches
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, allow_nan=False).encode()
+
+
+def same(actual, expected, label):
+    require(canonical(actual) == canonical(expected), f"inconsistent {label}")
+
+
+def timing(metrics, n, clients):
+    samples = metrics["samples_ns"]
+    elapsed = metrics["elapsed_ns"]
+    require(len(samples) == n and all(type(v) is int and v > 0
+            for v in [*samples, elapsed, metrics["shutdown_ns"]]), "invalid timing samples")
+    require(max(samples) <= elapsed and sum(samples) <= elapsed * clients, "impossible elapsed time")
+    same(metrics["rps"], n * 1e9 / elapsed, "throughput")
+    same(metrics["p99_ns"], sorted(samples)[(99*n+99)//100-1], "p99")
+
+
+def check_receipts(db, service, exchanges):
+    # Let SQLite create any shared-memory sidecars only in a disposable copy.
+    with TemporaryDirectory() as scratch:
+        copy = Path(scratch).resolve() / "service.db"
+        shutil.copyfile(db, copy)
+        wal = db.with_suffix(".db-wal")
+        if wal.exists():
+            shutil.copyfile(wal, copy.with_suffix(".db-wal"))
+        if service == "shop":
+            ledger = LedgerModel()
+            for i, exchange in enumerate(exchanges):
+                order = dict(id=i % OPENING_STOCK + 1, sku=SKU, qty=1)
+                require(exchange == (wire(order), *ledger.post(order)), f"Shop receipt {i}")
+            ledger.check(copy)
+        else:
+            for i, (body, status, _) in enumerate(exchanges, 1):
+                require(body == wire(dict(req_id=str(i), csv=f"{i},1")) and status == 200,
+                        f"W5 import {i}")
+            check_w5(copy, exchanges)
+
+
+def check_archive(directory, service, exchanges):
+    raw = (directory / "capture.slimerun").read_bytes()
+    events = list(frames(raw))
+    http = audit_http(events, "/import" if service == "w5" else "/checkout", exchanges)
+    scopes = db_scopes(events)
+    exact = not scopes["ambiguous_events"] and scopes["serial_requests_with_outcomes"] == len(exchanges)
+    info = dict(**http, bytes=len(raw), sha256=sha256(raw).hexdigest(), events=len(events),
+                db_scopes=scopes, effect_attribution_verified=exact)
+    if service == "w5":
+        batches = w5_batches(events, exchanges)
+        same(json.loads((directory / "batches.json").read_bytes()), batches, "W5 batches")
+        info["committed_batches"] = len(batches)
+    return info
+
+
+def arm_metrics(directory, plan, clients, record):
+    metrics = json.loads((directory / "metrics.json").read_bytes())
+    timing(metrics, plan["measured"], clients)
+    exchanges = []
+    for line in (directory / "observed.jsonl").read_bytes().splitlines():
+        body, status, reply = json.loads(line)
+        require(type(status) is int, "invalid HTTP status")
+        exchanges.append((body.encode(), status, reply.encode()))
+    service = plan["service"]
+    seeds = OPENING_STOCK if service == "shop" else 0
+    require(len(exchanges) == seeds + plan["warmup"] + plan["measured"], "receipt count")
+    check_receipts(directory / "service.db", service, exchanges)
+    expected = {k: metrics[k] for k in ("elapsed_ns", "rps", "p99_ns", "shutdown_ns")}
+    if record:
+        expected["archive"] = check_archive(directory, service, exchanges)
+    else:
+        require(not (directory / "capture.slimerun").exists(), "unexpected default capture")
+    metrics.pop("samples_ns")
+    same(metrics, expected, str(directory))
+    return expected
+
+
+def verify(root, binaries, log):
+    plan = json.loads((root / "plan.json").read_bytes())
+    service = plan["service"]
+    require(service in {"w5", "shop"} and plan["smoke"] is False and plan.get("shop_phases", False) is False,
+            "full W5 or Shop report required")
+    warmup, measured = (32, 100) if service == "w5" else (100, 1000)
+    ladder = [1, 4, 16, 32]
+    same([plan["pairs"], plan["ladder"], plan["warmup"], plan["measured"]],
+         [5, ladder, warmup, measured], "paired protocol")
+    hashes = {}
+    for arm in ("default", "record"):
+        raw = binaries[arm].read_bytes()
+        require((b"SLIME_RECORD_OUT" in raw) == (arm == "record"), f"wrong {arm} binary")
+        hashes[arm] = sha256(raw).hexdigest()
+    same(plan["binary_sha256"], hashes, "binary hashes")
+    results, entries, captures = {}, [], set()
+    for offset, clients in enumerate(ladder):
+        rows = []
+        for pair in range(1, 6):
+            row = {}
+            for arm in (hashes if (offset + pair) % 2 else reversed(hashes)):
+                directory = root / f"c{clients}-p{pair}-{arm}"
+                require(directory.is_dir(), f"missing {directory}")
+                row[arm] = arm_metrics(directory, plan, clients, arm == "record")
+            digest = row["record"]["archive"]["sha256"]
+            require(digest not in captures, f"reused recording at {directory}")
+            captures.add(digest)
+            entries.append(dict(clients=clients, pair=pair, **row))
+            rows.append(row)
+        results[str(clients)] = dict(rows=rows, summary=paired_summary(rows))
+    passed = all(cell["summary"]["within_10_percent"] for cell in results.values())
+    lines = log.read_bytes().splitlines()
+    if not passed and lines[-1:] == [b"Recording overhead or p99 not demonstrated within budget"]:
+        lines.pop()
+    original = [json.loads(line) for line in lines]
+    same(original, entries, "original run log")
+    same([list(row) for row in original], [list(row) for row in entries], "arm order")
+    report = (root / "report.json").read_bytes()
+    same(json.loads(report), dict(**plan, results=results, passed=passed), "report")
+    return dict(service=service, report_sha256=sha256(report).hexdigest(), verified_arms=len(entries)*2,
+                within_budget=passed)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--default", required=True, type=Path)
+    parser.add_argument("--record", required=True, type=Path)
+    parser.add_argument("--log", required=True, type=Path)
+    args = parser.parse_args()
+    print(json.dumps(verify(args.directory, {"default": args.default, "record": args.record}, args.log)))
