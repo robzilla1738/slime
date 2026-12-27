@@ -329,6 +329,7 @@ async function runSoak(work, durationS = 30) {
         await traffic.batch("prewarm", 16, { agent });
       }
       const prewarmAttempts = traffic.seq;
+      const prewarmOk = ok;
       const { rss: rssAfterPrewarm } = await sampleProcess(srv.pid);
       const t0 = performance.now();
       const warmupMs = Number(process.env.SOAK_WARMUP_MS || 5000);
@@ -337,7 +338,7 @@ async function runSoak(work, durationS = 30) {
         if (sampling || sampleError) return;
         sampling = sampleProcess(srv.pid).then(({rss, fds}) => {
           const el = performance.now() - t0;
-          fdSamples.push({ ms: Math.round(el), fds });
+          fdSamples.push({ ms: Math.floor(el), fds, ok });
           if (el < warmupMs) rssWarm.push(rss);
           else if (el < warmupMs + halfMs) rssWin1.push(rss);
           else rssWin2.push(rss);
@@ -354,7 +355,7 @@ async function runSoak(work, durationS = 30) {
       if (sampleError) throw sampleError;
       assert(rssAfterPrewarm > 0 && rssWin1.length && rssWin2.length, "missing RSS window");
       const { fds: finalFds, rss: finalRss } = await sampleProcess(srv.pid);
-      fdSamples.push({ ms: Math.round(performance.now() - t0), fds: finalFds });
+      fdSamples.push({ ms: Math.round(performance.now() - t0), fds: finalFds, ok });
       await srv.stop("SIGTERM", { requireRunning: true });
 
       if (tracePath) {
@@ -370,7 +371,8 @@ async function runSoak(work, durationS = 30) {
       const w1 = med(rssWin1);
       const w2 = med(rssWin2);
       const growthPct = w1 > 0 ? ((w2 - w1) / w1) * 100 : 0;
-      const fdStart = fdSamples.find((x) => x.ms >= warmupMs)?.fds ?? -1;
+      const measuredStart = fdSamples.find(x => x.ms >= warmupMs);
+      const fdStart = measuredStart?.fds ?? -1;
       const snap = inspectOrderDb(db);
       const connectionStats = {
         waves: bursts.length,
@@ -397,6 +399,7 @@ async function runSoak(work, durationS = 30) {
       }
       if (auditError) throw auditError;
       assert.equal(unexpected, 0, `unexpected soak errors: ${unexpected} ${JSON.stringify(Object.fromEntries(errors))}`);
+      assert(ok > measuredStart.ok, "no successful imports during measured load");
       assert.equal(traffic.partialWrites, 8 * Math.floor(traffic.cycles / 5));
       assert.equal(bursts.length, Math.floor(traffic.cycles / 10));
       assert(bursts.length > 0 && bursts.every(b => b.fresh === BURST_SIZE), "missing fresh sockets");
@@ -411,6 +414,7 @@ async function runSoak(work, durationS = 30) {
         warmup_s: warmupMs / 1000,
         prewarm_rows: prewarmRows,
         prewarm_attempts: prewarmAttempts,
+        prewarm_ok: prewarmOk,
         rss_after_prewarm_bytes: rssAfterPrewarm,
         ok,
         overload_or_abort: overloadOrAbort,

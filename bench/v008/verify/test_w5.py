@@ -10,23 +10,53 @@ def sample():
                 shutdown=dict(submitted=320, ackedBeforeSignal=17, pendingAtSignal=16,
                               clean_sigterm_exit=0, acked=20, committed=21,
                               receipts=dict(checked=20, committed=21, unacknowledged=1)),
-                soak=dict(duration_s=30, warmup_s=5, prewarm_rows=50000, prewarm_attempts=50000,
+                soak=dict(duration_s=30, warmup_s=5, prewarm_rows=50000, prewarm_attempts=50000, prewarm_ok=50000,
                           unexpected=0, ok=50239, overload_or_abort=1, db_total=50239,
                           receipts=dict(checked=50239, committed=50239, unacknowledged=0),
                           bursts=dict(waves=1, cycles=10, partialWrites=16, attempted=80, connected=80),
                           rss_win1_median_bytes=102400, rss_win2_median_bytes=111616,
-                          rss_win1_kib=[100], rss_win2_kib=[109],
-                          fd_samples=[dict(ms=5050, fds=18), dict(ms=35100, fds=9)],
+                          rss_warm_kib=[], rss_win1_kib=[100], rss_win2_kib=[109],
+                          fd_samples=[dict(ms=5050, fds=18, ok=50010), dict(ms=20100, fds=18, ok=50100),
+                                      dict(ms=35100, fds=9, ok=50239)],
                           fd_post_warmup=18, fd_final=9, fd_leak_delta=-9))
 
 
 class LoadEvidence(unittest.TestCase):
+    def test_fast_shutdown(self):
+        report = sample()
+        report["shutdown"].update(submitted=337, ackedBeforeSignal=320, acked=321, committed=322,
+                                  receipts=dict(checked=321, committed=322, unacknowledged=1))
+        w5.audit(report, "a"*64)
+        report["shutdown"]["submitted"] = 335
+        with self.assertRaises(ValueError):
+            w5.audit(report, "a"*64)
+
+    def test_misleading_samples(self):
+        for change in ("only_final", "stalled", "inflated_prewarm", "rounding"):
+            with self.subTest(change=change):
+                report = sample()
+                run = report["soak"]
+                if change == "only_final":
+                    run["fd_samples"] = run["fd_samples"][-1:]
+                elif change == "stalled":
+                    for entry in run["fd_samples"]:
+                        entry["ok"] = run["ok"]
+                elif change == "inflated_prewarm":
+                    run.update(prewarm_attempts=50032, ok=50271, db_total=50271)
+                    run["receipts"].update(checked=50271, committed=50271)
+                    run["fd_samples"][-1]["ok"] = 50271
+                else:
+                    run.update(rss_win2_median_bytes=112639, rss_win2_kib=[110])
+                with self.assertRaises(ValueError):
+                    w5.audit(report, "a"*64)
+
     def test_mutations(self):
         report = sample()
         w5.audit(report, "a"*64)
         for field, value in [
             ("binary.sha256", "b"*64), ("split.detected", False),
             ("caps.capacity_1_429", False), ("shutdown.pendingAtSignal", 0),
+            ("shutdown.submitted", 319), ("shutdown.pendingAtSignal", 17),
             ("shutdown.receipts.unacknowledged", 0), ("soak.receipts.checked", 50238),
             ("soak.unexpected", 1), ("soak.bursts.connected", 79),
             ("soak.bursts.partialWrites", 15), ("soak.duration_s", 29),

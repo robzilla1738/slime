@@ -22,8 +22,11 @@ def audit(report, binary_hash):
     require(report["split"]["detected"] is True and report["caps"]["capacity_1_429"] is True
             and report["caps"]["max_connections_128_enforced_and_recovered"] is True, "controls")
     drain = report["shutdown"]
-    require(drain["submitted"] == 320 and drain["pendingAtSignal"] > 0
-            and 0 < drain["ackedBeforeSignal"] <= drain["acked"]
+    submitted, pending = drain["submitted"], drain["pendingAtSignal"]
+    before_signal = drain["ackedBeforeSignal"]
+    require(count(submitted) and submitted >= 320 and count(pending) and 0 < pending <= 16
+            and count(before_signal) and 0 < before_signal <= drain["acked"]
+            and before_signal + pending <= submitted
             and drain["clean_sigterm_exit"] == 0, "shutdown")
     receipts(drain["receipts"], drain["acked"], drain["committed"], drain["submitted"])
 
@@ -37,6 +40,9 @@ def audit(report, binary_hash):
             and burst["connected"] == burst["attempted"] == 80 * burst["waves"], "traffic")
     prewarm = run["prewarm_attempts"]
     require(count(prewarm) and prewarm >= 50000 and prewarm % 16 == 0, "prewarm")
+    ready = run["prewarm_ok"]
+    require(count(ready) and 50000 <= ready <= min(50015, prewarm)
+            and run["overload_or_abort"] >= prewarm - ready, "prewarm outcomes")
     issued = prewarm + cycles * 16 + burst["attempted"]
     require(count(run["overload_or_abort"]) and run["ok"] >= 50000
             and run["ok"] + run["overload_or_abort"] == issued, "request count")
@@ -46,10 +52,20 @@ def audit(report, binary_hash):
     require(before > 0 and 0 < 10 * after < 11 * before, "memory growth")
     for i, median in enumerate((before, after), 1):
         samples = sorted(run[f"rss_win{i}_kib"])
-        require(samples and samples[0] > 0 and abs(1024 * samples[len(samples)//2] - median) <= 512,
+        require(samples and samples[0] > 0 and all(map(count, samples))
+                and 1024 * samples[len(samples)//2] == median,
                 "memory samples")
     fds = run["fd_samples"]
-    start = next((s["fds"] for s in fds if s["ms"] >= 5000), None)
+    require(len(fds) == 1 + sum(len(run[k]) for k in ("rss_warm_kib", "rss_win1_kib", "rss_win2_kib"))
+            and all(count(s["ms"]) and count(s["fds"]) and s["fds"] > 0 and count(s["ok"]) for s in fds)
+            and all(a["ms"] <= b["ms"] and a["ok"] <= b["ok"] for a, b in zip(fds, fds[1:])),
+            "sample sequence")
+    warm = sum(s["ms"] < 5000 for s in fds[:-1])
+    first = sum(5000 <= s["ms"] < 20000 for s in fds[:-1])
+    require(warm == len(run["rss_warm_kib"]) and first == len(run["rss_win1_kib"])
+            and ready <= fds[0]["ok"] and fds[warm]["ok"] < fds[-1]["ok"] == run["ok"],
+            "measured progress")
+    start = fds[warm]["fds"]
     require(start == run["fd_post_warmup"] and start > 0 and fds[-1]["ms"] >= 35000
             and 0 < fds[-1]["fds"] == run["fd_final"] <= start
             and run["fd_leak_delta"] == run["fd_final"] - start, "descriptors")
