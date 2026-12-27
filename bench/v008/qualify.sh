@@ -13,12 +13,14 @@ cargo build --release --locked -p slime-cli
 export SLIME_BIN="$slime"
 out="$(mktemp -d "$PWD/target/qualification-$mode.XXXXXX")"
 echo "Evidence directory $out"
+python3 -B bench/v008/verify/receipt.py start "$mode" "$slime" "$out"
 python3 -B tools/dist/check-version.py "$slime"
 python3 -B bench/v008/verify/test_report.py
+python3 -B bench/v008/verify/test_receipt.py
 python3 -B bench/v008/agents/test_trial.py
 python3 -B bench/v008/ci/test_audit.py
 node --test apps/order_service/slime_native/http_client.test.mjs
-bash bench/v008/cases/tls.sh "$out/tls-interop"
+bash bench/v008/cases/tls.sh "$out/tls-interop" | tee "$out/tls.log"
 node tools/validate_editor.mjs
 node bench/v008/semantics/run.mjs "$slime" "$out/semantics"
 node bench/v008/editor/parity.mjs "$slime" "$comparisons" | tee "$out/editor.log"
@@ -26,11 +28,11 @@ node bench/v008/selection/run.mjs "$slime" "$comparisons" 8401 >"$out/selection.
 node bench/v008/conformance/run.mjs "$slime" "$out/conformance" ${extra[@]+"${extra[@]}"}
 python3 -B bench/v008/conformance/audit.py "$out/conformance" ${extra[@]+"${extra[@]}"}
 bash apps/dispatch/server/build.sh
-python3 -B apps/dispatch/server/verify.py
+python3 -B apps/dispatch/server/verify.py | tee "$out/server.log"
 bash apps/dispatch/compute/build.sh
 node apps/dispatch/bundle.mjs
-node apps/dispatch/compute/verify.mjs
-python3 -B apps/dispatch/replay/reproduce.py --slime "$slime"
+node apps/dispatch/compute/verify.mjs | tee "$out/compute.log"
+python3 -B apps/dispatch/replay/reproduce.py --slime "$slime" --report "$out/incident.json"
 if [[ "$mode" == full ]]; then
   python3 -B bench/v007/agent_bench/run.py --cli "$slime" --mode self-test --out "$out/decoys.json"
   SLIME="$slime" SLIME_ORDER_FAULT_INJECT=1 bash apps/order_service/slime_native/build.sh "$out/order"
@@ -46,4 +48,5 @@ if [[ "$mode" == full ]]; then
   done
   python3 -B bench/v008/cases/audit.py --slime "$slime" "$out"/{shop,w5,dispatch}.json
 fi
+python3 -B bench/v008/verify/receipt.py finish "$mode" "$slime" "$out"
 echo "Slime 0.0.8 $mode compiler and service checks passed"
