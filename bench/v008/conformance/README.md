@@ -102,3 +102,18 @@ the reviewed source hashes, web exports, binaries, compiler and transcripts
 against independent calculations. Its negative controls alter copies in
 memory. These cases check observable semantics. They cannot show which
 thread ran first or establish a bound on scheduling latency.
+
+## VM callback scaling
+
+```fish
+python3 -B bench/v008/conformance/preflight.py --before /path/to/previous/slime --after /path/to/candidate/slime --out target/retain-comparison
+```
+
+Compare release compilers on one host. The driver starts a new VM process
+for each observation and includes parsing and lowering. It runs the
+[same ten retention passes](retain.slime) alone and with 2,000 unrelated
+functions. After a warmup pair it alternates arm order over ten measured
+pairs per program. Each pass increments the surviving rows and removes
+any value reaching 10,001. Every invocation must print 9,991. The report
+records all observations, including warmups. This local scaling diagnostic
+has no release threshold.

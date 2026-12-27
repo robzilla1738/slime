@@ -1,0 +1,15 @@
+@copy
+struct Item { n: u32 }
+fn main() {
+    let mut rows = columns.<Item>.with_capacity(10000u32)
+    for i in 0u32..10000u32 {
+        rows.push(Item { n: i })
+    }
+    for i in 0u32..10u32 {
+        rows.retain_mut(|mut r| {
+            r.n = r.n + 1u32
+            r.n < 10001u32
+        })
+    }
+    println(rows.len())
+}

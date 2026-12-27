@@ -201,19 +201,35 @@ impl Releases {
 
 type LiteralPool<'m> = Option<Arc<HashMap<&'m [u8], Arc<[u8]>>>>;
 
+fn requires_parking(function: &slime_mir::Function) -> bool {
+    matches!(
+        function.intrinsic,
+        Some(MirIntrinsic::ChanRecvWait { .. } | MirIntrinsic::ChanSendWait { .. })
+    )
+}
+
+fn parked_task_error() -> VmError {
+    VmError::Runtime(
+        "[E0426] Chan.recv_wait / Chan.send_wait require parked-task resumption, which is unavailable on the single-threaded VM (use Chan.recv_state / Chan.try_send_owned, or run on --backend jit|native)".into(),
+    )
+}
+
 /// Read-only data compiled once for a group of isolated VM invocations.
 /// The borrowed module pins the exact revision used for the literal pool.
 pub struct VmImage<'m> {
     module: &'m Module,
     literals: LiteralPool<'m>,
     step: Option<FuncId>,
+    needs_parking: bool,
 }
 
 impl<'m> VmImage<'m> {
     pub fn new(module: &'m Module) -> Self {
         let mut pool = HashMap::new();
         let mut step = None;
+        let mut needs_parking = false;
         for function in &module.functions {
+            needs_parking |= requires_parking(function);
             if step.is_none() && function.is_step {
                 step = Some(function.id);
             }
@@ -224,7 +240,7 @@ impl<'m> VmImage<'m> {
             }
         }
         let literals = (!pool.is_empty()).then(|| Arc::new(pool));
-        Self { module, literals, step }
+        Self { module, literals, step, needs_parking }
     }
 
     pub fn module(&self) -> &'m Module {
@@ -244,6 +260,10 @@ impl<'m> VmImage<'m> {
 /// Deterministic MIR Reference Oracle interpreter.
 pub struct Vm<'m> {
     pub module: &'m Module,
+    // The public module reference can be replaced. Only reuse preflight for
+    // the exact immutable module checked when constructing the image.
+    checked_module: &'m Module,
+    needs_parking: bool,
     pub config: VmConfig,
     pub globals: Vec<Value>,
     pub tick: u64,
@@ -293,6 +313,8 @@ impl<'m> Vm<'m> {
         let globals = module.globals.iter().map(|g| const_to_value(&g.init)).collect();
         Self {
             literals: image.literals.clone(),
+            checked_module: module,
+            needs_parking: image.needs_parking,
             module,
             config,
             globals,
@@ -1110,9 +1132,7 @@ impl<'m> Vm<'m> {
                 }
             }
             MirIntrinsic::ChanRecvWait { .. } | MirIntrinsic::ChanSendWait { .. } => {
-                Err(VmError::Runtime(
-                    "[E0426] Chan.recv_wait / Chan.send_wait require parked-task resumption, which is unavailable on the single-threaded VM (use Chan.recv_state / Chan.try_send_owned, or run on --backend jit|native)".into(),
-                ))
+                Err(parked_task_error())
             }
             MirIntrinsic::ChanClose => {
                 let h = arg_u64(&args, 0, "ChanClose")?;
@@ -1546,6 +1566,13 @@ impl<'m> Vm<'m> {
         caps: &mut dyn CapabilityProvider,
         mut tracer: Option<&mut dyn WriteTraceHook>,
     ) -> Result<Value, VmError> {
+        if !std::ptr::eq(self.module, self.checked_module) {
+            self.needs_parking = self.module.functions.iter().any(requires_parking);
+            self.checked_module = self.module;
+        }
+        if self.needs_parking {
+            return Err(parked_task_error());
+        }
         self.call_with_tracer_ref(func_id, args, caps, &mut tracer)
     }
 
@@ -1556,16 +1583,6 @@ impl<'m> Vm<'m> {
         caps: &mut dyn CapabilityProvider,
         tracer: &mut Option<&mut dyn WriteTraceHook>,
     ) -> Result<Value, VmError> {
-        if self.module.functions.iter().any(|f| {
-            matches!(
-                f.intrinsic,
-                Some(MirIntrinsic::ChanRecvWait { .. } | MirIntrinsic::ChanSendWait { .. })
-            )
-        }) {
-            return Err(VmError::Runtime(
-                "[E0426] Chan.recv_wait / Chan.send_wait require parked-task resumption, which is unavailable on the single-threaded VM (use Chan.recv_state / Chan.try_send_owned, or run on --backend jit|native)".into(),
-            ));
-        }
         self.run_nested_call(func_id, args, Span::synthetic(), caps, tracer)
     }
 
