@@ -1,0 +1,6 @@
+@!trusted
+extern "c" fn external_probe(x: i32) -> i32
+fn bridge(x: i32) -> i32 { external_probe(x) }
+pub fn ordinary(x: i32) -> i32 { bridge(x) }
+@no_alloc
+pub fn clean(x: i32) -> i32 { x + 1 }

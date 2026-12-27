@@ -71,6 +71,9 @@ function check(name, expected = []) {
   report.checks.push({ name, backend: "check", diagnostics: messages });
 }
 const rejected = {
+  lock: ["E_ALLOC_IN_NO_ALLOC@1", "E_ALLOC_IN_NO_ALLOC@1"],
+  foreign: ["E_INDIRECT_IN_NO_ALLOC@2"],
+  provider: ["E_INDIRECT_IN_NO_ALLOC@1"],
   move: ["E0407@4"],
   borrow: ["E0404@3", "E0409@4"],
   exclusive: ["E0406@2"],
@@ -117,6 +120,113 @@ for (const [group, cases] of Object.entries({
 for (const [key, expected] of Object.entries(rejected))
   check("reject/" + key, expected);
 check("warning", ["W0401@1"]);
+check("allocation");
+
+// The same unknown boundary is legal outside @no_alloc. Unreachable
+// declarations do not taint unrelated roots, nor does a fixed provider
+// specialized away by lowering.
+for (const [name, fn, kind, hops, violates] of [
+  [
+    "reject/foreign",
+    "process",
+    "ForeignCall",
+    ["process", "bridge", "external_probe"],
+    true,
+  ],
+  ["reject/provider", "process", "ProviderCall", ["process", "now"], true],
+  [
+    "allocation",
+    "ordinary",
+    "ForeignCall",
+    ["ordinary", "bridge", "external_probe"],
+    false,
+  ],
+  ["allocation", "clean"],
+  ["pass/effect", "probe"],
+]) {
+  const { stdout } = execute(bin, [
+    "query",
+    source(name),
+    "explain-allocation",
+    "--fn",
+    fn,
+    "--json",
+  ]);
+  const proof = JSON.parse(stdout);
+  assert.equal(proof.allocation_free, !kind);
+  assert.equal(proof.chains.length, kind ? 1 : 0);
+  if (kind) {
+    const [chain] = proof.chains;
+    assert.equal(chain.alloc_kind, kind);
+    assert.equal(chain.violates_no_alloc, violates);
+    assert.deepEqual(
+      chain.call_chain.map((h) => h.func_name),
+      hops,
+    );
+    assert.match(
+      chain.suggested_alternative,
+      /outside the allocation-free path/,
+    );
+  }
+  report.checks.push({ name, backend: "explain-allocation", fn, proof });
+}
+
+// Edit only a private dependency helper. A cached signature is insufficient
+// to preserve the importing package's transitive @no_alloc guarantee.
+const app = join(out, "mix");
+const lib = join(app, "metrics");
+mkdirSync(lib, { recursive: true });
+const manifest = (name) =>
+  `[package]\nname = "${name}"\nversion = "0.1.0"\nedition = "2026"\n[lib]\npath = "lib.slime"\n`;
+writeFileSync(
+  join(app, "slime.toml"),
+  manifest("mix") +
+    '[dependencies]\nmetrics = { path = "metrics", capabilities = [] }\n',
+);
+writeFileSync(join(lib, "slime.toml"), manifest("metrics"));
+writeFileSync(
+  join(app, "lib.slime"),
+  "use metrics.{measure}\n@no_alloc\npub fn process() -> usize { measure() }\n",
+);
+for (const step of ["clean", "allocate", "revert"]) {
+  const allocating = step === "allocate";
+  const body = allocating ? 'String.from("value").len()' : "5usize";
+  const sourceFile = join(lib, "lib.slime");
+  writeFileSync(
+    sourceFile,
+    `fn inner() -> usize { ${body} }\npub fn measure() -> usize { inner() }\n`,
+  );
+  const { stdout } = execute(
+    bin,
+    ["check", app, "--offline", "--json"],
+    allocating ? 1 : 0,
+  );
+  const result = JSON.parse(stdout);
+  if (allocating) {
+    assert.equal(result.length, 2);
+    for (const diag of result) {
+      assert.equal(diag.code, "E_ALLOC_IN_NO_ALLOC");
+      assert.equal(
+        diag.primary_span.file.replaceAll("\\", "/"),
+        "metrics/lib.slime",
+      );
+      assert.equal(diag.primary_span.start_line, 1);
+      assert.match(
+        diag.message,
+        /process -> __pkg_metrics__measure -> __pkg_metrics__inner/,
+      );
+    }
+  } else {
+    assert.equal(result.ok, true);
+    assert.equal(result.packages, 2);
+  }
+  report.checks.push({
+    name: "dependency/" + step,
+    backend: "check",
+    sha256: digest(sourceFile),
+    result,
+  });
+}
 for (const key of [...Object.keys(values), ...Object.keys(traps)]) {
   const [trap, input] = traps[key] ?? [];
   const name = (trap ? "trap/" : "pass/") + key;

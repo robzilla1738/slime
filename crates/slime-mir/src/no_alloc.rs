@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use crate::ir::{Function, Module, Operand, Rvalue, Statement, Terminator};
+use crate::ir::{Function, MirIntrinsic, Module, Operand, Rvalue, Statement, Terminator};
 use crate::span::{MirDiagnostic, Span};
 use crate::types::FuncId;
 
@@ -67,6 +67,12 @@ fn direct_alloc_sites(func: &Function) -> Vec<DirectAllocSite> {
                     kind: "ColumnsReserve",
                     span: *span,
                 }),
+                // The provider can be supplied by the host. An effect
+                // declaration alone says nothing about its heap behavior.
+                Statement::CapabilityCall { span, .. } => sites.push(DirectAllocSite {
+                    kind: "ProviderCall",
+                    span: *span,
+                }),
                 Statement::Print { span, .. } => sites.push(DirectAllocSite {
                     kind: "Print",
                     span: *span,
@@ -82,6 +88,37 @@ fn direct_alloc_sites(func: &Function) -> Vec<DirectAllocSite> {
 pub fn callees_of(func: &Function) -> (Vec<(FuncId, Span)>, Vec<Span>) {
     let mut direct = Vec::new();
     let mut indirect = Vec::new();
+    // Some runtime calls enter Slime code without a Call terminator.
+    // Keep the indirect paths unproved even when a concrete vtable is
+    // present elsewhere in the module.
+    match &func.intrinsic {
+        Some(MirIntrinsic::FatPtrCall { .. } | MirIntrinsic::FatPtrDrop { .. }) => {
+            indirect.push(func.span);
+        }
+        Some(MirIntrinsic::SharedDrop {
+            drop_fn: Some(drop),
+            ..
+        }) => {
+            direct.push((*drop, func.span));
+        }
+        Some(MirIntrinsic::LockWith { callback, .. }) => {
+            direct.push((*callback, func.span));
+        }
+        Some(MirIntrinsic::TaskScopeRun { tasks, on_cancel }) => {
+            direct.extend(tasks.iter().chain(on_cancel).map(|&id| (id, func.span)));
+        }
+        Some(MirIntrinsic::TaskSpawn { task_fn, on_cancel }) => {
+            direct.push((*task_fn, func.span));
+            direct.extend(on_cancel.iter().map(|&id| (id, func.span)));
+        }
+        Some(MirIntrinsic::ParForReduce {
+            map_leaf, merge, ..
+        }) => {
+            direct.push((*map_leaf, func.span));
+            direct.push((*merge, func.span));
+        }
+        _ => {}
+    }
     for block in &func.blocks {
         for stmt in &block.stmts {
             match stmt {
@@ -96,6 +133,11 @@ pub fn callees_of(func: &Function) -> (Vec<(FuncId, Span)>, Vec<Span>) {
             }
         }
         if let Terminator::Call { callee, span, .. } = &block.terminator {
+            // Failure-only drop glue is executable even if every normal
+            // return path consumed the owned values.
+            if let Some(cleanup) = func.call_cleanup.get(&block.id) {
+                direct.extend(cleanup.iter().map(|&(_, drop)| (drop, *span)));
+            }
             match callee {
                 Operand::FuncRef(fid) => direct.push((*fid, *span)),
                 _ => indirect.push(*span),
@@ -109,7 +151,7 @@ pub fn callees_of(func: &Function) -> (Vec<(FuncId, Span)>, Vec<Span>) {
 /// A potential allocation, with each caller's call site and the final operation.
 #[derive(Debug, Clone)]
 pub struct AllocationPath {
-    /// Operation requiring memory or an indirect call with unknown effects.
+    /// Possible allocation or call with no verified allocation summary.
     pub kind: &'static str,
     /// Ordered from the root to the site, including both endpoints.
     pub hops: Vec<(FuncId, Span)>,
@@ -130,22 +172,28 @@ pub fn allocation_paths(module: &Module, root: &Function) -> Vec<AllocationPath>
         };
         let (direct, indirect) = callees_of(f);
         let intr_site = match &f.intrinsic {
-            Some(crate::ir::MirIntrinsic::SharedNew { .. }) => Some("SharedNew"),
-            Some(crate::ir::MirIntrinsic::SharedClone { .. }) => Some("SharedClone"),
-            Some(crate::ir::MirIntrinsic::SharedGet { .. }) => Some("SharedGet"),
-            Some(crate::ir::MirIntrinsic::SharedRefCount { .. }) => Some("SharedRefCount"),
-            Some(crate::ir::MirIntrinsic::SharedDrop { .. }) => Some("SharedDrop"),
-            Some(crate::ir::MirIntrinsic::FatPtrMake { owned: true, .. }) => Some("BoxDynNew"),
-            Some(crate::ir::MirIntrinsic::AtomicU64New)
-            | Some(crate::ir::MirIntrinsic::AtomicBoolNew) => Some("AtomicNew"),
-            Some(crate::ir::MirIntrinsic::ChanNew { .. })
-            | Some(crate::ir::MirIntrinsic::ChanNewRendezvous { .. }) => Some("ChanNew"),
-            Some(crate::ir::MirIntrinsic::LockNew { .. }) => Some("LockNew"),
-            Some(crate::ir::MirIntrinsic::TaskScopeRun { .. })
-            | Some(crate::ir::MirIntrinsic::TaskScopeNew)
-            | Some(crate::ir::MirIntrinsic::TaskSpawn { .. })
-            | Some(crate::ir::MirIntrinsic::TaskScopeJoin) => Some("TaskScope"),
-            Some(crate::ir::MirIntrinsic::ParForReduce { .. }) => Some("ParForReduce"),
+            // Extern declarations are stubs, so an empty body cannot
+            // establish allocation freedom. No foreign summary is currently
+            // bound to the implementation that will be linked at runtime.
+            _ if f.extern_c.is_some() => Some("ForeignCall"),
+            Some(MirIntrinsic::SharedNew { .. }) => Some("SharedNew"),
+            Some(MirIntrinsic::SharedClone { .. }) => Some("SharedClone"),
+            Some(MirIntrinsic::SharedGet { .. }) => Some("SharedGet"),
+            Some(MirIntrinsic::SharedRefCount { .. }) => Some("SharedRefCount"),
+            Some(MirIntrinsic::SharedDrop { .. }) => Some("SharedDrop"),
+            Some(MirIntrinsic::FatPtrMake { owned: true, .. }) => Some("BoxDynNew"),
+            Some(MirIntrinsic::AtomicU64New) | Some(MirIntrinsic::AtomicBoolNew) => {
+                Some("AtomicNew")
+            }
+            Some(MirIntrinsic::ChanNew { .. }) | Some(MirIntrinsic::ChanNewRendezvous { .. }) => {
+                Some("ChanNew")
+            }
+            Some(MirIntrinsic::LockNew { .. }) => Some("LockNew"),
+            Some(MirIntrinsic::TaskScopeRun { .. })
+            | Some(MirIntrinsic::TaskScopeNew)
+            | Some(MirIntrinsic::TaskSpawn { .. })
+            | Some(MirIntrinsic::TaskScopeJoin) => Some("TaskScope"),
+            Some(MirIntrinsic::ParForReduce { .. }) => Some("ParForReduce"),
             _ => None,
         }
         .map(|kind| DirectAllocSite { kind, span: f.span });
@@ -165,6 +213,16 @@ pub fn allocation_paths(module: &Module, root: &Function) -> Vec<AllocationPath>
                 cur = caller;
             }
             hops.reverse();
+            // Synthesized dispatch shims have no source body. Attribute
+            // those hops to the closest real call site in the chain.
+            let mut source = root.span;
+            for (_, span) in &mut hops {
+                if span.is_synthetic() || *span == Span::default() {
+                    *span = source;
+                } else {
+                    source = *span;
+                }
+            }
             paths.push(AllocationPath {
                 kind: site.kind,
                 hops,
@@ -208,6 +266,18 @@ pub fn check_no_alloc(module: &Module) -> Result<(), Vec<MirDiagnostic>> {
             };
             let (code, message) = if site.kind == "IndirectCall" {
                 ("E_INDIRECT_IN_NO_ALLOC", format!("{attr} function `{}` reaches indirect call via shortest path: {path} (cannot prove allocation-free)", root.name))
+            } else if matches!(site.kind, "ForeignCall" | "ProviderCall") {
+                let boundary = if site.kind == "ForeignCall" {
+                    "foreign"
+                } else {
+                    "provider"
+                };
+                let code = if root.gpu_stage.is_some() && site.kind == "ProviderCall" {
+                    "E_GPU_EFFECT"
+                } else {
+                    "E_INDIRECT_IN_NO_ALLOC"
+                };
+                (code, format!("{attr} function `{}` reaches a {boundary} call via shortest path: {path} (no verified allocation summary)", root.name))
             } else if site.kind == "Print" {
                 ("E_ALLOC_IN_NO_ALLOC", format!("{attr} function `{}` reaches `print`/`println` via shortest path: {path} (I/O is forbidden in @no_alloc)", root.name))
             } else {
@@ -226,3 +296,6 @@ pub fn check_no_alloc(module: &Module) -> Result<(), Vec<MirDiagnostic>> {
         Err(diags)
     }
 }
+
+#[cfg(test)]
+mod tests;
