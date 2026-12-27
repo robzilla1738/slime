@@ -9,7 +9,8 @@ for dir in runtime/slime-rt-{c,native,io,tasks,record,checkpoint,store,app,tls};
 done
 
 clap=runtime/slime-rt-clap
-mkdir -p "$data/$clap" "$data/skills/slime"
+mkdir -p "$data/$clap" "$data/skills/slime" "$data/contracts"
 cp "$clap"/{slime_clap_shim.c,slime_clap_hotswap.h,LICENSE.clap} "$data/$clap/"
 cp -R "$clap/include" "$data/$clap/"
 cp skills/slime/SKILL.md "$data/skills/slime/"
+cp contracts/v007_ops.toml "$data/contracts/"

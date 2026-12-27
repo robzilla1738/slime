@@ -38,12 +38,11 @@ target="${CARGO_TARGET_DIR:-$work/target}"
 cd "$work"
 find crates -type f -exec touch {} +
 encoder=
-build=(cargo build --target-dir "$target" --release --locked --offline -p slime-cli)
+# The compiler dominates the kit. Optimize across crates only for this
+# distribution build, keeping unwind support and all backends enabled.
+export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+build=(cargo build --target-dir "$target" --release --locked --offline -p slime-cli --config tools/dist/linux-kit.toml)
 if [[ "$platform" == "linux-x86_64" ]]; then
-  # The compiler dominates the kit. Optimize across crates only for this
-  # distribution build, keeping unwind support and all backends enabled.
-  export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
-  build+=(--config tools/dist/linux-kit.toml)
   encoder="$work/kit-gzip"
   cc -std=c11 -Wall -Wextra -Werror -O2 tools/dist/kit-gzip.c -ldeflate -o "$encoder"
 fi
