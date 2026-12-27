@@ -40,3 +40,21 @@ The additional module has nine exported probes with 20 successful calls and four
 `edges.json` contains the per-backend observations and complete checker diagnostics. VM and JIT run individual calls. A release C consumer links the repository task runtime for native values. Native traps use isolated `slime run --backend native` processes. VM, JIT and native must report the correct named trap and numeric code. VM and JIT must also retain the child assertion cause. Each Wasm call starts with a new instance. Its observable trap is `unreachable`, which does not distinguish causes. These cases exercise owned text at a trap boundary but cannot establish leak freedom.
 
 The Python audit rebuilds the expected bit patterns, byte sums and record values, checks all observations against them, and compares the source and mutations with the current fixtures. Keep the compiler and repository revision with the evidence. Reports predating these cases require the auditor from their original revision.
+
+## Standalone generated records, binary32 and UTF-8
+
+Run the separate campaign with Node 22+, Clang, Python 3 and a fresh output directory. Omit `--smoke` from both commands for the full corpus.
+
+```sh
+node bench/v008/conformance/mixed.mjs target/release/slime target/conformance-mixed --smoke
+python3 -B bench/v008/conformance/mixed_audit.py target/conformance-mixed --smoke
+```
+
+| Mode | Distinct passing modules | Rejected variants | Backend calls |
+| --- | ---: | ---: | ---: |
+| Smoke | 2 | 2 | 344 |
+| Full | 24 | 24 | 4,020 |
+
+These are separate counts from `run.mjs`. Each generated source exports two probes. The full corpus rotates through all six field orders for a mixed integer and binary32 record. The first probe copies a returned record, edits two fields and combines original and edited values. Compare exact result bits with rounding after each operation. The second returns the length and every three-byte chunk of a dynamically assembled UTF-8 string through separate calls, including chunks across code point boundaries. Each variant removes mutability and must produce exactly two E0405 errors at the assignments.
+
+The runner exercises VM, JIT, release C object code and release Wasm. It saves the compiler copy, generated sources, diagnostics, calls and observed values under the output directory. The audit pins the source digests and recomputes expectations from the source with Python binary32 packing and UTF-8 encoding. It checks saved evidence only. To reproduce a discrepancy, retain the output directory and inspect the named module, function and argument. The generated floating values are finite and normal. See the fixed probes above for special values and traps.
