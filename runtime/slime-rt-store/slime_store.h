@@ -238,6 +238,13 @@ int slime_store_v1_canon_json(
 /* ============================================================================
  * Opt-in recording hooks (compiled out completely unless `-DSLIME_STORE_RECORDING`).
  *
+ * max_prestate_bytes independently bounds the sum of prestate payloads
+ * and the complete commit-intent batch in a transaction. Zero is unlimited.
+ * The commit batch is "SLMB", u32 LE table count, then one u32 LE length
+ * and SLMP payload (without DDL) per captured table. If any table is
+ * unavailable or the complete batch cannot be written, a commit RecordGap
+ * precedes an intent with no payload. TxOutcome still reports SQLite's result.
+ *
  * Prestate binary format (`SLIME_STORE_EV_TX_PRESTATE` payload):
  *   magic "SLMP" (4B)
  *   version u32 LE (1)

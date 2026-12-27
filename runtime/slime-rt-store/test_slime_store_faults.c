@@ -10,6 +10,7 @@
 
 #include <assert.h>
 #include <pthread.h>
+#include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -353,6 +354,87 @@ static void test_fresh_snapshots(void) {
     assert(slime_store_v1_close_cleanup(conn, NULL, NULL) == SLIME_DB_OK);
 }
 
+static void test_empty_table_budget(void) {
+    slime_store_handle_t conn = 0, tx = 0;
+    assert(slime_store_v1_open(":memory:", 0, &conn) == SLIME_DB_OK);
+    const char *ddl = "CREATE TABLE a(v BLOB)";
+    assert(slime_store_v1_exec_sql(conn, ddl, 0, NULL) == SLIME_DB_OK);
+    size_t bytes = 42 + strlen(ddl);
+    for (size_t limit = bytes - 1; limit <= bytes; ++limit) {
+        rec_log_t log = {0};
+        assert(slime_store_v1_set_recorder(conn, on_record, &log, limit) == SLIME_DB_OK);
+        assert(slime_store_v1_begin_immediate(conn, 0, &tx) == SLIME_DB_OK);
+        assert(slime_store_v1_exec_sql(conn, "DELETE FROM a;", 0, NULL) == SLIME_DB_OK);
+        assert(slime_store_v1_rollback(tx) == SLIME_DB_OK);
+        assert(log.saw_record_gap == (limit < bytes));
+        assert(log.prestate_len == (limit < bytes ? 0 : bytes));
+    }
+    assert(slime_store_v1_set_recorder(conn, NULL, NULL, 0) == SLIME_DB_OK);
+    assert(slime_store_v1_close(conn) == SLIME_DB_OK);
+}
+
+/* Two empty tables fit the prestate budget. The second post-write BLOB
+ * may not fit the separately bounded commit evidence. */
+typedef struct {
+    const char *expected_gap;
+    unsigned prestates, gaps, intents, outcomes;
+} commit_log_t;
+
+static void check_commit_batch(void *ctx, const slime_store_record_event_t *ev) {
+    commit_log_t *log = ctx;
+    if (ev->event_kind == SLIME_STORE_EV_TX_PRESTATE) log->prestates++;
+    if (ev->event_kind == SLIME_STORE_EV_RECORD_GAP && ev->op_code == SLIME_DB_OP_COMMIT) {
+        assert(ev->incomplete && log->expected_gap && !strcmp(ev->detail, log->expected_gap));
+        assert(!log->intents && !log->outcomes);
+        log->gaps++;
+    }
+    if (ev->event_kind == SLIME_STORE_EV_TX_COMMIT_INTENT) {
+        log->intents++;
+        if (log->expected_gap) {
+            assert(log->gaps == 1 && !ev->payload && !ev->payload_len);
+        } else {
+            const uint8_t *p = ev->payload;
+            assert(ev->payload_len == 238 && !memcmp(p, "SLMB", 4) && rd_u32_le(p + 4) == 2);
+            assert(rd_u32_le(p + 8) == 79 && rd_u32_le(p + 91) == 143);
+            assert(p[12 + 26] == 'a' && p[95 + 26] == 'b');
+        }
+    }
+    if (ev->event_kind == SLIME_STORE_EV_TX_OUTCOME) {
+        assert(log->intents == 1 && ev->outcome == SLIME_DB_OUTCOME_COMMITTED);
+        assert(!ev->incomplete && ev->db_err == SLIME_DB_OK);
+        log->outcomes++;
+    }
+}
+
+static void test_commit_evidence(size_t limit, bool drop) {
+    slime_store_handle_t conn = 0, tx = 0, stmt = 0, rows = 0;
+    assert(slime_store_v1_open(":memory:", 0, &conn) == SLIME_DB_OK);
+    assert(slime_store_v1_exec_sql(conn, "CREATE TABLE a(v BLOB); CREATE TABLE b(v BLOB);",
+                                   0, NULL) == SLIME_DB_OK);
+    commit_log_t log = {0};
+    if (drop) log.expected_gap = "commit_snapshot_table_unavailable";
+    else if (limit && limit < 238) log.expected_gap = "commit_snapshot_byte_limit_exceeded";
+    assert(slime_store_v1_set_recorder(conn, check_commit_batch, &log, limit) == SLIME_DB_OK);
+    assert(slime_store_v1_begin_immediate(conn, 0, &tx) == SLIME_DB_OK);
+    assert(slime_store_v1_exec_sql(conn,
+        "INSERT INTO a VALUES(zeroblob(32)); INSERT INTO b VALUES(zeroblob(96));",
+        0, NULL) == SLIME_DB_OK);
+    if (drop) assert(slime_store_v1_exec_sql(conn, "DROP TABLE b;", 0, NULL) == SLIME_DB_OK);
+    assert(slime_store_v1_commit(tx) == SLIME_DB_OK);
+    assert(log.prestates == 2 && log.intents == 1 && log.outcomes == 1);
+    const char *sql = drop
+        ? "SELECT length(v) + (SELECT count(*) FROM sqlite_master WHERE name='b') FROM a;"
+        : "SELECT length(a.v) + length(b.v) FROM a, b;";
+    int64_t value = 0;
+    assert(slime_store_v1_prepare(conn, sql, &stmt) == SLIME_DB_OK);
+    assert(slime_store_v1_query_owned(stmt, 0, &rows) == SLIME_DB_OK);
+    assert(slime_store_v1_rows_cell_i64(rows, 0, 0, &value) == SLIME_DB_OK);
+    assert(value == (drop ? 32 : 128));
+    assert(slime_store_v1_rows_free(rows) == SLIME_DB_OK);
+    assert(slime_store_v1_finalize(stmt) == SLIME_DB_OK);
+    assert(slime_store_v1_close(conn) == SLIME_DB_OK);
+}
+
 static void test_exec_sql_recording_and_gap(void) {
     slime_store_handle_t conn = 0, tx = 0;
     assert(slime_store_v1_open(":memory:", 0, &conn) == SLIME_DB_OK);
@@ -573,7 +655,9 @@ static void verify_db_state(const char *db_path, int64_t exp_stock, int64_t exp_
     assert(slime_store_v1_close(conn) == SLIME_DB_OK);
 }
 
-static void test_five_barrier_crash_reopen(void) {
+extern char **environ;
+
+static void test_five_barrier_crash_reopen(char *program) {
     const char *barriers[] = { "before_begin", "after_begin", "after_receipt", "before_commit", "after_commit" };
     const char *exp_a = "{\"order\":{\"id\":1,\"sku\":101,\"qty\":3},\"amount\":4500,\"balance\":{\"stock\":7,\"reserved\":0,\"ledger\":4500}}";
     for (int i = 0; i < 5; ++i) {
@@ -591,16 +675,17 @@ static void test_five_barrier_crash_reopen(void) {
         ) == SLIME_DB_OK);
         assert(slime_store_v1_close(conn) == SLIME_DB_OK);
 
-        pid_t pid = fork();
-        assert(pid >= 0);
-        if (pid == 0) {
-            char tmp[256];
-            (void)run_order(path, 1, 101, 3, barriers[i], tmp, sizeof(tmp));
-            _exit(0);
-        }
+        /* SQLite may enter OS logging when it opens a database. Run the
+         * order in a fresh process, never between fork and exec. */
+        char *args[] = {program, "--crash-order", path, (char *)barriers[i], NULL};
+        pid_t pid;
+        assert(posix_spawnp(&pid, program, NULL, NULL, args, environ) == 0);
         int status = 0;
         assert(waitpid(pid, &status, 0) == pid);
-        assert(WIFEXITED(status) && WEXITSTATUS(status) == 99);
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 99) {
+            fprintf(stderr, "crash barrier %s: child %ld status=%d\n", barriers[i], (long)pid, status);
+            abort();
+        }
 
         bool committed_a = strcmp(barriers[i], "after_commit") == 0;
         verify_db_state(path, committed_a ? 7 : 10, 0, committed_a ? 4500 : 0, committed_a ? 1 : 0);
@@ -623,12 +708,25 @@ static void test_five_barrier_crash_reopen(void) {
     }
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[1], "--crash-order")) {
+        char tmp[256];
+        (void)run_order(argv[2], 1, 101, 3, argv[3], tmp, sizeof(tmp));
+        return 1; /* Only the barrier callback may exit with 99. */
+    }
+    assert(argc == 1);
     test_prestate_and_fault_matrix();
     test_fresh_snapshots();
+    test_empty_table_budget();
+    test_commit_evidence(237, false);
+    test_commit_evidence(238, false);
+    test_commit_evidence(239, false);
+    test_commit_evidence(160, false);
+    test_commit_evidence(0, false);
+    test_commit_evidence(0, true);
     test_exec_sql_recording_and_gap();
     test_concurrent_close_cleanup_and_cancel_interrupt();
-    test_five_barrier_crash_reopen();
+    test_five_barrier_crash_reopen(argv[0]);
     printf("slime-rt-store recording/prestate + fault matrix + 5-barrier crash-reopen tests PASS\n");
     return 0;
 }
