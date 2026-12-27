@@ -94,15 +94,22 @@ these entries to the recording policy's deny list.
 deny_fields = ["query", "raw_body"]
 ```
 
+For a service that puts private data in the path itself, use
+`deny_fields = ["path"]`. The recorder omits the entire target and
+all request headers, assigns a synthetic ID and masks both bodies.
+The test sends the same synthetic marker in a path segment, forwarded
+URL, identity header, message body and a separate opaque reply.
+Review stored database values separately before sharing any capture.
+
 The native recorder disables capture if it cannot read the supplied policy
 or encounters an unfinished deny list. The service continues running.
 The experiment verifies both conditions. It also scans the query and opaque
 body probes for the marker and requires incomplete captures to block a pass.
 
-The five probes must leave zero marker matches across all ten recording
+The six probes must leave zero marker matches across all twelve recording
 and case files. Both `prove` and `test --offline` must return exit 4 in
 each probe. The nested request reports `redaction_gap:body:4102`. Query,
-opaque body and denied identity probes report `incomplete_recording`.
+path, opaque body and denied identity probes report `incomplete_recording`.
 A successful HTTP response alone cannot prove a missing input.
 
 [Rebuild the recording service](../../../../docs/behavior-diff.md#choose-what-may-reach-disk)

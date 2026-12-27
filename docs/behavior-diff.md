@@ -135,7 +135,12 @@ passed to `slime keep --expect` specifies what replay must prove.
 
 Native HTTP capture masks denied JSON values, including nested containers,
 before writing them. A denied URL query masks the request target or affected
-header and both bodies. Use explicit suppression for unstructured data.
+header and both bodies. Under `[redaction]`, add `"raw_body"` to
+`deny_fields` for unstructured content. Add `"path"` when a URL path may
+carry private data. This withholds the whole target, request headers and
+both bodies, replaces the HTTP request identity with a synthetic ID and
+makes replay inconclusive. Database fields, lengths and timing may still
+reveal information. Use synthetic fixtures and review the whole recording.
 [Run the redaction probes](../bench/v008/cases/purchases/README.md#check-recording-redaction)
 to check captured bytes and the direct and retained verdicts.
 

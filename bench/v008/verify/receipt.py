@@ -164,6 +164,7 @@ def redaction(folder, binary):
         ("identity", 1, "redacted_request_id", "x-request-id"),
         ("query", 8, "redacted_query", "referer"),
         ("private_url", 1, "redacted_query", "query"),
+        ("private_path", 2, "redacted_path", "path"),
         ("opaque", 2, "redacted_body", "raw_body"),
     ):
         recording = folder / f"{stem}.slimerun"

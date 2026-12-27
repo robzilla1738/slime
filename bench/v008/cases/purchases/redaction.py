@@ -134,6 +134,22 @@ def run(slime, work):
     inconclusive(slime, binary, archive, POLICY)
 
     query_tests(slime, work, binary, policy)
+    policy.write_text('[redaction]\ndeny_fields = ["path"]\n')
+    archive = work / "private_path.slimerun"
+    with server(binary, work / "private_path.db", archive, policy) as port:
+        send_probe(port, f"/purchases/{MARKER}?public=1",
+                   {"X-Forwarded-Uri": f"/{MARKER}", "X-Request-Id": MARKER},
+                   body=MARKER.encode())
+        assert send_probe(port, "/opaque", body=MARKER.encode()) == f"reply:{MARKER}".encode()
+    header, frames = inspect(archive)
+    assert not header["complete"] and header["incomplete_reason"] == "redacted_path"
+    assert {"path", "headers", "raw_body"} <= set(header["redacted_fields"])
+    assert len(frames) == 4 and all(f["body"] == "<REDACTED>" for f in frames)
+    for frame in frames[::2]:
+        assert frame["path"] == "<REDACTED>" and frame["headers"] == {}
+        assert frame["method"] == "POST"
+    inconclusive(slime, binary, archive, POLICY)
+
     policy.write_text('[redaction]\ndeny_fields = ["raw_body"]\n')
     archive = work / "opaque.slimerun"
     with server(binary, work / "opaque.db", archive, policy) as port:

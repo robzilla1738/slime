@@ -116,7 +116,7 @@ typedef struct {
     size_t rx_cap;
     int rx_overflow;
     int req_emitted;
-    int private_query;
+    int private_target;
     int peer_eof;
     uint8_t *tx;
     size_t tx_len;
@@ -1009,7 +1009,7 @@ static int private_query(const char *text, size_t len) {
 
 static void hide_query_locked(rec_conn_t *conn) {
     /* Suppress both bodies too. A service can echo a query value. */
-    conn->private_query = 1;
+    conn->private_target = 1;
     record_redacted_field_locked("query", 5u);
     s_rec_complete = 0;
     strcpy(s_incomplete_reason, "redacted_query");
@@ -1116,7 +1116,18 @@ void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n
         fputs(",\"path\":", mem);
         const char *path = (const char *)c->rx + p_start;
         size_t path_len = p_end - p_start;
-        if (private_query(path, path_len)) {
+        /* A path can recur in forwarded URLs, custom headers and identities.
+         * Keep the method and timing, but omit the entire header block and
+         * use a local synthetic ID when the target is private by policy. */
+        int hide_path = denies_field("path");
+        if (hide_path) {
+            c->private_target = 1;
+            s_rec_complete = 0;
+            strcpy(s_incomplete_reason, "redacted_path");
+            record_redacted_field_locked("path", 4u);
+            record_redacted_field_locked("headers", 7u);
+            fputs("\"<REDACTED>\"", mem);
+        } else if (private_query(path, path_len)) {
             hide_query_locked(c);
             fputs("\"<REDACTED>\"", mem);
         } else {
@@ -1125,7 +1136,7 @@ void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n
         fputs(",\"headers\":{", mem);
         size_t hi = (rl_end < hlen && c->rx[rl_end] == '\r') ? rl_end + 2u : rl_end + 1u;
         int first_h = 1;
-        while (hi < hlen) {
+        while (!hide_path && hi < hlen) {
             size_t ls = hi;
             while (hi < hlen && c->rx[hi] != '\n') hi++;
             size_t le = hi;
@@ -1166,7 +1177,7 @@ void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n
             }
         }
         fputs("},\"body\":", mem);
-        write_redacted_body_locked(mem, c->rx + hlen, (size_t)clen, c->private_query);
+        write_redacted_body_locked(mem, c->rx + hlen, (size_t)clen, c->private_target);
         fprintf(mem, ",\"raw_len\":%zu}", hlen + (size_t)clen);
         fclose(mem);
     }
@@ -1224,7 +1235,7 @@ void slime_runtime_record_net_write(uint64_t handle, const uint8_t *buf, size_t 
     FILE *mem = open_memstream(&pbuf, &plen);
     if (mem) {
         fprintf(mem, "{\"status\":%d,\"body\":", status);
-        write_redacted_body_locked(mem, c->tx + hlen, (size_t)clen, c->private_query);
+        write_redacted_body_locked(mem, c->tx + hlen, (size_t)clen, c->private_target || denies_field("path"));
 #ifdef SLIME_RECORD_HEAP
         if (exact && c->tx_len == hlen + (size_t)clen && status >= 200 && status <= 599)
             heap_write_locked(mem, c);
