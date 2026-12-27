@@ -188,3 +188,18 @@ both preserve the earlier wrong version when it was observed. With a
 correct prefix the verdict is inconclusive. Inspect `interrupted_request`,
 `missing_evidence` and the ordered prefix in `confidence_scope.covered_requests`.
 Neither outcome claims to have checked the remaining contract.
+
+## Diagnosing candidate startup
+
+On Unix, run the existing W5 campaign with `env SLIME_TRACE_STARTUP=1`
+to observe launch progress. The CLI reports connection attempts, last
+socket error and process status on timeout. The trace accepts only seven
+fixed progress names from the candidate. It reads at most 4 KiB before
+teardown. A missing marker cannot establish where a child stopped. A
+marker is self-reported and never affects the verdict. This mode routes
+candidate stderr through a nonblocking socket. Leave it off for timing.
+
+Run `python3 -B bench/v008/cases/startup.py --slime target/release/slime`
+to reproduce a writer that cannot announce readiness. The program must
+stay inconclusive after the five-second deadline. No arbitrary stderr may
+appear in the JSON. The two-hour service run is separate.
