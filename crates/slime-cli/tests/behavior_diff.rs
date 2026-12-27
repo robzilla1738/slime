@@ -317,3 +317,24 @@ fn unchanged_observation_still_reports_record_layout_change() {
     assert!(layouts.contains("\"std430\":null"), "{layouts}");
     assert!(impact.get("affected").expect("affected").to_json_string().contains("outer"));
 }
+
+#[test]
+fn retained_cases_preserve_target_and_reject_ambiguous_selection() {
+    let fixture = Fixture::new("web", BASE, &BASE.replace("+= n", "+= n + 1u64"));
+    let (header, rest) = OBSERVE.trim().split_once('\n').expect("case header");
+    let case = format!("{header}\ntarget web\n{rest}\n");
+    for mode in ["--prefix", "--reduce"] {
+        let path = format!("saved{mode}.case");
+        let report = fixture.check(&case, &[mode, &path], 1, "needs_review");
+        assert_eq!(report.get("target").and_then(Json::as_str), Some("web"));
+        let saved = fs::read_to_string(fixture.0.join(&path)).expect("saved case");
+        assert_eq!(saved.lines().nth(1), Some("target web"));
+        let replay = fixture.check(&saved, &[], 1, "needs_review");
+        assert_eq!(report.get("first_difference"), replay.get("first_difference"));
+    }
+    for directive in ["target web\ntarget native", "target gpu", "target web extra"] {
+        let run = fixture.run(&format!("{header}\n{directive}\n{rest}"), &[]);
+        assert!(!run.status.success());
+        assert!(String::from_utf8_lossy(&run.stderr).contains("invalid diff directive"));
+    }
+}

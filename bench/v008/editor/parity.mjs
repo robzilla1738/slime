@@ -209,9 +209,14 @@ function platformTree(side, entry, native, web) {
   return { dir: join(dir, "app"), files, entry };
 }
 
-function checkPlatform(impact, side, tree) {
-  const provider = "pricing/" + tree.entry;
-  const code = tree.files["native/" + tree.entry];
+function checkPlatform(impact, side, tree, target) {
+  const entry = target === "web" ? "generated.slime" : tree.entry;
+  const provider = "pricing/" + entry;
+  const code = tree.files[target + "/" + entry];
+  const inactive =
+    tree.files[
+      target === "web" ? "native/" + tree.entry : "web/generated.slime"
+    ];
   const rows = impact["inputs_" + side].sources;
   assert.deepEqual(rows.map((r) => r.file).sort(), [
     provider,
@@ -219,7 +224,7 @@ function checkPlatform(impact, side, tree) {
   ]);
   const source = rows.find((r) => r.file === provider);
   assert.equal(source.sha256, sha256(code));
-  assert.notEqual(source.sha256, sha256(tree.files["web/generated.slime"]));
+  assert.notEqual(source.sha256, sha256(inactive));
   assert.equal(
     rows.find((r) => r.file !== provider).sha256,
     sha256(tree.files["app/rates.slime"]),
@@ -243,15 +248,12 @@ function checkPlatform(impact, side, tree) {
       row.loc.file === provider,
   );
   assert.match(code.slice(offset(code, declaration)), /^pub fn price/);
-  assert.throws(
-    () => offset(tree.files["web/generated.slime"], declaration),
-    /Source changed/,
-  );
+  assert.throws(() => offset(inactive, declaration), /Source changed/);
   return { digest: source.digest, pin: graph.packages[0].sha256 };
 }
 
-// A web-only change must actually affect a web build, even though diff
-// currently runs only the native package graph.
+// Compare both VM projections and real web exports against literal results.
+// Equal projections omit the values from the diff JSON.
 async function webResult(tree, name, expected) {
   const out = join(root, "wasm-" + name);
   await promisify(execFile)(slime, [
@@ -272,7 +274,14 @@ async function webResult(tree, name, expected) {
 }
 
 async function targetControls() {
-  const digest = createHash("sha256").update(readFileSync(fixture));
+  const webCase = join(root, "result-web.case");
+  writeFileSync(
+    webCase,
+    "case v1 impact\ntarget web\nwatch result\nstep check outer\n",
+  );
+  const digest = createHash("sha256")
+    .update(readFileSync(fixture))
+    .update(readFileSync(webCase));
   const before = platformTree("base", "generated.slime", 10, 70);
   const controls = [
     // name, native entry, expected native value, expected web value
@@ -293,26 +302,55 @@ async function targetControls() {
     digest.update(
       JSON.stringify([name, before.files, after.files, native, web]),
     );
-    const changed = native !== 10;
-    const { impact } = await compareAll(
-      "target-" + name,
-      before.dir,
-      after.dir,
-      fixture,
-      Number(changed),
-    );
-    assert.equal(impact.can_skip_tests, false);
-    assert.equal(impact.affected.includes("outer"), changed, name);
-    const base = checkPlatform(impact, "before", before);
-    const candidate = checkPlatform(impact, "after", after);
-    assert.equal(base.digest === candidate.digest, !changed);
-    assert.equal(base.pin === candidate.pin, !changed && name !== "rename");
+    for (const [target, casePath, oldValue, newValue] of [
+      ["native", fixture, 10, native],
+      ["web", webCase, 70, web],
+    ]) {
+      const changed = oldValue !== newValue;
+      const report = await compareAll(
+        `target-${target}-${name}`,
+        before.dir,
+        after.dir,
+        casePath,
+        Number(changed),
+      );
+      assert.equal(report.target, target);
+      assert.equal(report.backend, "vm");
+      assert.equal(report.steps_compared, 1);
+      assert.equal(report.differences, Number(changed));
+      assert.equal(report.last_compared_step_equal, !changed);
+      const difference = report.first_difference;
+      if (changed) {
+        assert.equal(difference.function, "outer");
+        assert.equal(difference.projection, "result");
+        assert.equal(difference.before, "u32:" + oldValue);
+        assert.equal(difference.after, "u32:" + newValue);
+        assert.equal(difference.accepted, false);
+        assert.deepEqual(report.first_review, difference);
+      } else {
+        assert.equal(difference, null);
+        assert.equal(report.first_review, null);
+      }
+      const { impact } = report;
+      assert.equal(impact.can_skip_tests, false);
+      assert.equal(impact.affected.includes("outer"), changed, name);
+      assert.equal(
+        impact.affected.includes("__pkg_pricing__price"),
+        changed,
+        name,
+      );
+      const base = checkPlatform(impact, "before", before, target);
+      const candidate = checkPlatform(impact, "after", after, target);
+      const renamed = target === "native" && name === "rename";
+      assert.equal(base.digest === candidate.digest, !changed);
+      assert.equal(base.pin === candidate.pin, !changed && !renamed);
+    }
     await webResult(after, name, web);
   }
   return {
-    count: controls.length,
+    count: 2 * controls.length,
     corpusSha256: digest.digest("hex"),
-    diffTarget: "native",
+    diffTargets: ["native", "web"],
     webBuilds: controls.length + 1,
   };
 }

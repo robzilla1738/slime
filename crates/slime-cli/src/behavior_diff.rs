@@ -75,6 +75,7 @@ struct Step<'a> {
 
 #[derive(Clone)]
 struct Case<'a> {
+    target: TargetKind,
     name: &'a str,
     init: Option<&'a str>,
     watch: &'a [&'a str],
@@ -95,14 +96,22 @@ impl<'a> Case<'a> {
         if !identifier(name) {
             return Err("invalid case name".into());
         }
+        // Select dependencies and pointer width before resolving either side.
+        // Older cases without the directive keep native semantics.
+        let (target, directives) = match rows.get(1).map(Vec::as_slice) {
+            Some(["target", "web"]) => (TargetKind::Web, &rows[2..]),
+            Some(["target", "native"]) => (TargetKind::Native, &rows[2..]),
+            _ => (TargetKind::Native, &rows[1..]),
+        };
         let mut case = Self {
+            target,
             name,
             init: None,
             watch: &[],
             steps: vec![],
             accepted: BTreeMap::new(),
         };
-        for line in &rows[1..] {
+        for line in directives {
             match line.as_slice() {
                 ["init", function]
                     if case.init.is_none() && case.steps.is_empty() && identifier(function) =>
@@ -160,6 +169,9 @@ impl<'a> Case<'a> {
 
     fn prefix(&self, count: usize) -> String {
         let mut text = format!("case v1 {}\n", self.name);
+        if self.target == TargetKind::Web {
+            text.push_str("target web\n");
+        }
         if let Some(init) = self.init {
             text.push_str(&format!("init {init}\n"));
         }
@@ -187,12 +199,12 @@ mod shaders;
 mod regression;
 use crate::program_inputs::Source;
 
-fn load(path: &str, context: &mut consumers::Context) -> Result<(Module, String, Source), String> {
+fn load(path: &str, target: TargetKind, context: &mut consumers::Context) -> Result<(Module, String, Source), String> {
     if let Some(dir) = resolve_package_dir(path) {
         let pkg = compile_package_with_sources(
             &dir,
             &CompilePkgOptions {
-                target: TargetKind::Native,
+                target,
                 profile: BuildProfile::Dev,
                 locked: false,
                 offline: true,
@@ -220,7 +232,7 @@ fn load(path: &str, context: &mut consumers::Context) -> Result<(Module, String,
             crate::commands::render_diags(path, &text, &errors, false)
         };
         let (hir, check) = slime_lower::compile_source_for_target_with_edition(
-            &text, TargetKind::Native.pointer_width(), edition,
+            &text, target.pointer_width(), edition,
         ).map_err(render)?;
         let name = module_stem(path);
         let mut mir = slime_lower::lower_to_mir_with_profile(&name, &hir, &check, BuildProfile::Dev)
@@ -231,7 +243,7 @@ fn load(path: &str, context: &mut consumers::Context) -> Result<(Module, String,
         }
         context.files.add_file("input.slime", text.clone());
         let hash = blake3::hash(&crate::program_inputs::identity(&mir, text.as_bytes()));
-        Ok((mir, hash.to_string(), Source::File(path.to_owned(), text)))
+        Ok((mir, hash.to_string(), Source::File(path.to_owned(), text, target)))
     }
 }
 
@@ -579,8 +591,8 @@ impl DiffArgs {
         let case = Case::parse(&rows)?;
         let mut original_files = consumers::Context::default();
         let mut proposed_files = consumers::Context::default();
-        let (base, base_hash, original) = load(&self.base, &mut original_files)?;
-        let (candidate, candidate_hash, proposed) = load(&self.candidate, &mut proposed_files)?;
+        let (base, base_hash, original) = load(&self.base, case.target, &mut original_files)?;
+        let (candidate, candidate_hash, proposed) = load(&self.candidate, case.target, &mut proposed_files)?;
         let mut report = Report::default();
         report.missing = report.compare(&case, &base, &candidate).err();
         let (verdict, code) = report.verdict();
@@ -638,6 +650,7 @@ impl DiffArgs {
             ("case", text(case.name)),
             ("verdict", text(verdict)),
             ("backend", text("vm")),
+            ("target", text(case.target.as_str())),
             (
                 "impact",
                 impact::report(&base, &candidate, &original_files, &proposed_files),
@@ -688,6 +701,9 @@ impl DiffArgs {
             case.steps.len(),
             report.differences
         )];
+        if case.target == TargetKind::Web {
+            lines.push("web target graph evaluated in the VM".into());
+        }
         for (label, observation) in [("first", &report.first), ("review", &report.review)] {
             if let Some(o) = observation {
                 if label == "review" && report.first.as_ref() == Some(o) {

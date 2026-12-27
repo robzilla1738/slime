@@ -43,6 +43,7 @@ target/release/slime diff apps/slime_studio/core/src/main.slime apps/slime_studi
 ```
 
 1. `case v1 NAME` identifies the scenario. Names and step IDs use ASCII letters, digits and underscores. IDs are unique within a case.
+   The next directive can be `target native` (default) or `target web`. It selects the dependency graph and pointer width for both versions. The VM evaluates both cases. The JSON fields `target` and `backend` distinguish them. Prefixes and reduced cases preserve web selection. Generated Slime assertions use the selected graph for verification. Keep the case with them when a test depends on that target.
 2. Optional `init FUNCTION` calls a zero-argument function once on each side. It returns a record or scalar. Every step then takes that state as its first `mut` parameter. Omit `init` to call ordinary functions directly.
 3. `watch` lists observations in tie-breaking order. Use `state` or `result` followed by dot-separated field names or zero-based array and tuple indices. Each projection must resolve to a finite scalar after every step. A bare `result` watches a scalar return. `stdout` watches the exact bytes emitted by one step, represented as `hex:` followed by lowercase hexadecimal, up to 512 bytes.
 4. Each `step ID FUNCTION [T:V ...]` supplies typed scalar arguments after the optional state. Supported types are `bool`, `i32`, `u32`, `i64`, `u64`, `f32` and `f64`. Large integers remain decimal strings in reports. Finite floats use round-trippable representations, including signed zero.
@@ -97,9 +98,17 @@ stage and workgroup dimensions. Shader dependencies are separate from native
 ABI consumers. A change to shared bindings, constants or storage layout can
 mark every entry. Reordered IDs can also overestimate impact.
 
-Package comparison resolves the native dependency graph. A Web-only provider
-can therefore change the emitted Wasm without appearing in this report.
-[The adapter controls](../bench/v008/editor/) build that target independently.
+To check a Web-only provider, use a separate case for that target.
+
+```text
+case v1 web_price
+target web
+watch result
+step price outer
+```
+
+[The adapter controls](../bench/v008/editor/) compare both graphs through all
+three interfaces and execute the matching WebAssembly exports independently.
 A static impact report cannot establish rendered output, frame cost or device
 compatibility. It never authorizes skipping a test.
 

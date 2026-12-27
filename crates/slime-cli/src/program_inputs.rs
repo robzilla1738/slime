@@ -28,7 +28,7 @@ pub(crate) fn identity<'a>(module: &Module, source: &'a [u8]) -> Cow<'a, [u8]> {
 /// Source snapshot retained only when a generated test must be checked.
 pub(crate) enum Source {
     Package(slime_pkg::PackageGraph),
-    File(String, String),
+    File(String, String, slime_pkg::TargetKind),
 }
 
 impl Source {
@@ -45,8 +45,10 @@ impl Source {
                     .collect::<Vec<_>>()
                     .join("\n")
             })?,
-            Self::File(path, source) => {
-                crate::commands::compile_verified_mir(&path, &format!("{source}\n{test}"))?
+            Self::File(path, source, target) => {
+                crate::commands::compile_verified_mir_with_profile(
+                    &path, &format!("{source}\n{test}"), slime_lower::BuildProfile::Dev, target,
+                )?
             }
         };
         // Recompilation can reread embedded files. A changed input invalidates

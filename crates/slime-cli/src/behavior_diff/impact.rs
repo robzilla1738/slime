@@ -226,7 +226,7 @@ pub(super) fn report(
     let consumers = object([
         (
             "scope",
-            text("static package calls and MIR types in this native graph"),
+            text("static package calls and MIR types in the selected target graph"),
         ),
         ("execution", text("unknown")),
         ("external_consumers", text("unknown")),

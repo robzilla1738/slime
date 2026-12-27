@@ -1103,7 +1103,7 @@ impl Revision {
             let digest = sha256(&crate::program_inputs::identity(&mir, text.as_bytes()));
             let mut sources = SourceMap::new();
             sources.add_file(file, text.clone());
-            (sources, digest, mir, crate::program_inputs::Source::File(file.to_owned(), text))
+            (sources, digest, mir, crate::program_inputs::Source::File(file.to_owned(), text, slime_pkg::TargetKind::Native))
         };
         if !mir.extern_fns.is_empty() {
             return Err("VM replay requires a recording without foreign calls".into());

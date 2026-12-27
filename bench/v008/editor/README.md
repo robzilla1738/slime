@@ -12,7 +12,7 @@ The importer experiment reorders `Order.id` and `Order.cents` in its real `order
 
 ## Target selection and renames
 
-Each normal run also checks five two-package comparisons with `[target.native.dependencies]` and `[target.web.dependencies]`. Both providers use the same package name, function name and initial source label. The changed native and web values are chosen independently. A baseline and five fresh WebAssembly builds run the exported `outer()` in Node.
+Each normal run also checks five edits against both dependency graphs selected by `[target.native.dependencies]` and `[target.web.dependencies]`. Both providers use the same package name, function name and initial source label. The changed native and web values are chosen independently. A baseline and five fresh WebAssembly builds run the exported `outer()` in Node.
 
 | Edit | Expected native observation | Expected web result |
 | --- | --- | --- |
@@ -22,9 +22,20 @@ Each normal run also checks five two-package comparisons with `[target.native.de
 | Both providers | 12 | 72 |
 | Restore both | 10 | 70 |
 
-The rename uses separate trees so the old filename is absent from the candidate. Its source digest must stay equal while its package digest changes. On each side, the editor must jump to the selected provider and refuse a web file with the same logical name and different bytes. Later edits reuse the same paths to expose stale reports.
+The rename uses separate trees so the old filename is absent from the candidate. Its source digest must stay equal while its package digest changes. On each side, the editor must jump to the selected provider and refuse the inactive provider’s bytes, even when both implementations use the same logical name. Later edits reuse the same paths to expose stale reports.
 
-`slime diff` compares the native graph. A web-only edit can give equivalent native observations even though the web result changes. Run web tests independently. The summary reports these five comparisons in `targetEvidence`, separately from the generated `count` and `planted` fields. Its corpus SHA-256 covers the case bytes, relative file names, manifests, source text and expected values in fixture order. It excludes the temporary workspace and compiler, which has its own SHA-256.
+Place `target web` or `target native` immediately after the case header. Omitting this line selects native.
+
+```text
+case v1 impact
+target web
+watch result
+step check outer
+```
+
+The CLI, editor and MCP must agree on the complete report for each target. The JSON field `target` identifies the selected package graph. The `backend` remains `vm` for both. Changed observations must show the expected values and identify the affected caller and provider. Equal observations omit the values, so the harness checks the equality flag and the absence of differences. It also runs the actual web exports against the expected values in the table.
+
+The summary reports these ten comparisons in `targetEvidence`, separately from the generated `count` and `planted` fields. Its corpus SHA-256 covers both case files, relative file names, manifests, source text and expected values in fixture order. It excludes the temporary workspace and compiler, which has its own SHA-256.
 
 ## GPU impact regression
 
@@ -36,7 +47,7 @@ Every run includes four shader comparisons. Use the command above to run them al
 
 ## Reading a report
 
-`slime diff BASE CANDIDATE --case FILE --json` includes `impact.abi_consumers.before` and `.after` for the compiled native package graphs.
+`slime diff BASE CANDIDATE --case FILE --json` includes `impact.abi_consumers.before` and `.after` for the package graphs selected by the case.
 
 - `packages` gives the package name, version and source SHA-256 for each side. A single file lacks package ownership and reports `state: unknown`.
 - `direct_calls` connects a consumer's source location to its provider's declaration. `parameters` and `returns` are MIR types within that snapshot. Use `signature_records` for record names, including nested members, and `changed_records` to look up corresponding shapes in `impact.layout_changes`.
