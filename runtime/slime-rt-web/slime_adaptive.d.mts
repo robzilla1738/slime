@@ -9,7 +9,22 @@ export interface AdaptiveGpuEstimate {
   readonly bufferBytes: number;
   readonly rejected: string | null;
 }
+export interface AdaptiveCpuEstimate {
+  readonly outputBytes: number;
+  /** Minimum total Wasm adapter scratch, including retained pages. */
+  readonly minimumBytes: number;
+  readonly chunk: number;
+  readonly chunks: number;
+  /** Scalar instance page reservation for this call. */
+  readonly scratchBytes: number;
+  /** All adapter reservations before this call. */
+  readonly retainedBytes: number;
+  /** Total reservation across instances if this call uses scalar. */
+  readonly totalBytes: number;
+}
 export interface AdaptiveWorkerEstimate {
+  /** Total reservation across instances if this call uses workers. */
+  readonly scratchBytes: number;
   readonly workers: number;
   readonly snapshotBytes: number;
   readonly inputBytes: number;
@@ -19,6 +34,11 @@ export interface AdaptiveWorkerEstimate {
 export type AdaptiveBackend = "cpu" | "simd" | "workers" | "gpu";
 export interface AdaptiveDecision {
   readonly backend: AdaptiveBackend;
+  readonly objective: "latency" | "memory";
+  readonly cpuEstimate: AdaptiveCpuEstimate;
+  readonly simdScratchBytes: number;
+  /** Total reservation across live Wasm instances after execution. */
+  readonly reservedScratchBytes: number;
   readonly eligible: readonly AdaptiveBackend[];
   readonly simdRejected: string | null;
   readonly workerEstimate: AdaptiveWorkerEstimate;
@@ -59,6 +79,12 @@ export interface AdaptiveKernel<D = object> {
   close(): Promise<void>;
 }
 export type AdaptiveOptions<D = object> = Omit<ComputeOptions<D>, "backend"> & {
+  /** Memory minimizes page growth and avoids additional execution instances. */
+  objective?: "latency" | "memory";
+  /** Page-rounded adapter scratch above initial Wasm memories across all instances. */
+  maxCpuScratchBytes?: number;
+  /** Byte length of the final result. */
+  maxOutputBytes?: number;
   /** Include an explicitly compiled SIMD adapter in measured selection. */
   simd?: boolean;
   /** At least four elements. Defaults to four when SIMD is enabled. */

@@ -113,3 +113,17 @@ for (const reason of ["CPU calibration","SIMD calibration","WebGPU adapter unava
 assert.deepEqual(offline.lastDecision.eligible,["cpu","simd"]);
 assert.equal(offline.lastDecision.gpuRejected,"WebGPU adapter unavailable");
 offline.destroy();
+
+// Scalar and SIMD adapters have distinct memories. A second instance's
+// scratch must fit alongside the first even for a seven-element call.
+for (const limit of [131071, 131072]) {
+  const map = await loadAdaptiveCompute("times", {wasm,simd:true,maxCpuScratchBytes:limit});
+  const first = await map.run(7,x,y);
+  assert.deepEqual(await map.run(7,x,y), first);
+  const d = map.lastDecision;
+  assert.equal(d.simdScratchBytes, 131072);
+  assert.equal(d.reservedScratchBytes, limit === 131072 ? 131072 : 65536);
+  assert.equal(d.backend, limit === 131072 ? "simd" : "cpu");
+  assert.equal(d.simdRejected, limit === 131072 ? null : "CPU scratch limit");
+  map.destroy();
+}

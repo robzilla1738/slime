@@ -39,6 +39,69 @@ Inspect `lastDecision.gpuEstimate` for the proposed snapshot, uploads, readback,
 
 `elapsedMs` covers the whole call. `setupMs` isolates worker initialization or first GPU acquisition and compilation. `runMs` includes `snapshotMs` plus `synchronizedMs` on both cold and warm samples. The synchronized interval is host time through completion, including any Wasm retry. These are not hardware shader timestamps.
 
+## Bound CPU scratch and output
+
+Use `objective: "memory"` for a host-to-host map when minimizing adapter
+storage matters more than learning the fastest device. The default
+`"latency"` policy also respects hard ceilings. Both limits below default
+to `Number.MAX_SAFE_INTEGER`.
+
+```js
+import { loadAdaptiveCompute } from "./maps.compute.auto.mjs";
+
+const map = await loadAdaptiveCompute("scale", {
+  objective: "memory",
+  maxCpuScratchBytes: 65536,
+  maxOutputBytes: 400012,
+});
+try {
+  const a = new Float32Array(100003).fill(3);
+  const b = new Float32Array(100003).fill(2);
+  const result = await map.runSteps(a.length, 2, a, b);
+  console.log(new Float32Array(result.buffer)[0], map.lastDecision.cpuEstimate);
+} catch (error) {
+  if (error.code !== "SLIME_COMPUTE_BUDGET") throw error;
+  console.error(error.resource, error.requiredBytes, error.limitBytes);
+} finally {
+  await map.close();
+}
+```
+
+- `maxCpuScratchBytes` bounds the sum of additional Wasm pages reserved
+  for input, output and uniform staging across this loader's scalar, SIMD
+  and worker instances. A page is 65,536 bytes. Retained pages count on
+  subsequent calls. The loader tiles large scalar maps to fit, keeping
+  all steps of each tile together. SIMD and workers become ineligible
+  when their additional pages exceed the ceiling. Await `resetWorkers()`
+  to release a pool's reservation.
+- `maxOutputBytes` bounds the byte length of the final result, on every
+  backend. A nonempty call must also fit one scalar record and its
+  uniforms for recovery. Infeasible calls reject before dispatch with a
+  `RangeError` carrying the fields shown above. `lastDecision` stays null.
+- Memory priority uses the smallest page count that can process one
+  record, filling each tile within it. For the current host-returning
+  maps the scalar path needs no second instance or recovery snapshot.
+  It skips calibration, worker setup and GPU acquisition. Cancellation
+  discards the private result, including partially completed tiles.
+- Inspect `cpuEstimate` for retained, minimum and projected total scratch,
+  tile size, tile count and final output bytes. Compare `simdScratchBytes`
+  and `workerEstimate.scratchBytes` to see projected totals for those
+  paths. `reservedScratchBytes` is the post-call reservation.
+
+These ceilings cover adapter-owned growth and the final result. Initial
+Wasm stack and data pages, caller-owned inputs, engine allocations,
+worker messages and recovery snapshots are outside the scratch count.
+Use the separate transfer and snapshot ceilings for those payloads.
+Neither limit is a process RSS or browser heap guarantee.
+
+The [Node test](../../../crates/slime-cli/tests/web_workers.mjs) observes
+real Wasm memory growth and compares every output byte against an
+unrestricted run. The 100,003-element three-step map with two uniform
+series used 19 tiles of up to 5,459 elements, grew by one page and
+returned 400,012 bytes. One byte below either required limit failed
+before any growth. [SIMD tests](../../../crates/slime-cli/tests/web_simd.mjs)
+check the two-instance boundary.
+
 ## Reproduce
 
 Run from the repository root with LLVM 23, Node and Chrome with actual WebGPU support. Without `SLIME_TEST_CHROME`, the tests run only the Node and Wasm checks.

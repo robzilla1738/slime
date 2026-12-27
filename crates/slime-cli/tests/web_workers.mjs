@@ -218,3 +218,106 @@ try {
 } finally {
   await dense.close();
 }
+
+// Account for the real page growth of the emitted Wasm adapter. A final
+// partial tile must keep every uniform step and preserve all output bytes.
+const page = 65536;
+const reference = await loadCompute("drive", { wasm, backend: "cpu" });
+const baseline = await run(reference);
+reference.destroy();
+for (const invalid of [{ objective: "speed" }, { maxCpuScratchBytes: -1 }, { maxOutputBytes: 1.5 }])
+  await assert.rejects(loadAdaptiveCompute("drive", { wasm, ...invalid }), RangeError);
+const grow = WebAssembly.Memory.prototype.grow;
+const observed = [];
+WebAssembly.Memory.prototype.grow = function(pages) {
+  observed.push(pages * page);
+  return grow.call(this, pages);
+};
+try {
+  for (const policy of [{ objective: "memory" }, { maxCpuScratchBytes: page }]) {
+    observed.length = 0;
+    const kernel = await loadAdaptiveCompute("drive", { ...options, maxOutputBytes: baseline.length, ...policy });
+    try {
+      await assert.rejects(kernel.run(count, left, factors, right, new Uint8Array()), /Invalid input/);
+      assert.deepEqual(await run(kernel), baseline);
+      assert.deepEqual(observed, [page]);
+      const d = kernel.lastDecision;
+      assert.equal(d.backend, "cpu");
+      assert.equal(d.cpuEstimate.retainedBytes, 0);
+      assert.equal(d.cpuEstimate.chunk, 5459);
+      assert.equal(d.cpuEstimate.chunks, 19);
+      assert.equal(d.cpuEstimate.scratchBytes, page);
+      assert.equal(d.cpuEstimate.outputBytes, baseline.length);
+      assert.equal(d.reservedScratchBytes, page);
+      assert.equal(d.snapshotBytes, 0);
+      assert.equal(d.workerRejected, policy.objective ? "memory priority" : "CPU scratch limit");
+      assert.deepEqual(await run(kernel), baseline);
+      assert.deepEqual(observed, [page]);
+      assert.equal(kernel.lastDecision.cpuEstimate.retainedBytes, page);
+      const tiled = run(kernel);
+      assert(kernel.cancel());
+      await assert.rejects(tiled, { name: "AbortError" });
+      assert.equal(kernel.lastDecision, null);
+      console.log(JSON.stringify({ objective: d.objective, measuredGrowth: observed[0], plan: d.cpuEstimate }));
+    } finally {
+      await kernel.close();
+    }
+  }
+  observed.length = 0;
+  const fallback = await loadAdaptiveCompute("drive", { wasm, minGpuCount: 1, maxCpuScratchBytes: page });
+  try {
+    assert.deepEqual(await run(fallback), baseline);
+    const pending = run(fallback);
+    const old = left[0];
+    left[0] += 1;
+    assert.deepEqual(await pending, baseline);
+    left[0] = old;
+    assert.equal(fallback.lastDecision.backend, "cpu");
+    assert.equal(fallback.lastDecision.snapshotBytes, count * 8 + 60);
+    assert.deepEqual(observed, [page]);
+  } finally {
+    await fallback.close();
+  }
+  observed.length = 0;
+  for (const [resource, requiredBytes, cap] of [
+    ["CPU scratch", page, { maxCpuScratchBytes: page - 1 }],
+    ["output", baseline.length, { maxOutputBytes: baseline.length - 1 }],
+  ]) {
+    const kernel = await loadAdaptiveCompute("drive", { ...options, ...cap });
+    try {
+      await assert.rejects(run(kernel), { code: "SLIME_COMPUTE_BUDGET", resource, requiredBytes, limitBytes: requiredBytes - 1 });
+      assert.equal(kernel.lastDecision, null);
+      assert.deepEqual(observed, []);
+    } finally {
+      await kernel.close();
+    }
+  }
+  const empty = await loadAdaptiveCompute("scale", { wasm, maxOutputBytes: 0, maxCpuScratchBytes: 0 });
+  assert.equal((await empty.run(0, left, right)).length, 0);
+  assert.equal(empty.lastDecision.reservedScratchBytes, 0);
+  assert.deepEqual(observed, []);
+  empty.destroy();
+} finally {
+  WebAssembly.Memory.prototype.grow = grow;
+}
+
+// A worker pool retains its high-water pages even on a subsequent scalar
+// run. Only releasing it frees those reservations for a larger scalar tile.
+for (const cap of [3 * page - 1, 3 * page]) {
+  const kernel = await loadAdaptiveCompute("scale", { ...options, workers: 2, maxCpuScratchBytes: cap });
+  try {
+    await kernel.run(7, left, right);
+    await kernel.run(7, left, right);
+    const exact = cap === 3 * page;
+    assert.equal(kernel.lastDecision.backend, exact ? "workers" : "cpu");
+    assert.equal(kernel.lastDecision.workerEstimate.scratchBytes, 3 * page);
+    assert.equal(kernel.lastDecision.reservedScratchBytes, exact ? 3 * page : page);
+    await kernel.run(7000, left, right);
+    assert.equal(kernel.lastDecision.cpuEstimate.chunks, exact ? 2 : 1);
+    await kernel.resetWorkers();
+    await kernel.run(7000, left, right);
+    assert.equal(kernel.lastDecision.cpuEstimate.chunks, 1);
+  } finally {
+    await kernel.close();
+  }
+}

@@ -2,13 +2,20 @@
 // compiled kernel and device. No cached timings survive a reload or loss.
 export async function loadAdaptiveCompute(name, options = {}) {
   const unlimited = Number.MAX_SAFE_INTEGER;
-  const { simd = false, minSimdCount = 4, minGpuCount = 4096, maxReadbackBytes = unlimited, maxSnapshotBytes = unlimited,
+  const { objective = "latency", maxCpuScratchBytes = unlimited, maxOutputBytes = unlimited,
+    simd = false, minSimdCount = 4, minGpuCount = 4096, maxReadbackBytes = unlimited, maxSnapshotBytes = unlimited,
     maxUploadBytes = unlimited, maxGpuBufferBytes = unlimited, workers = 0, minWorkerCount = 4096,
     maxWorkerTransferBytes = 64 << 20, workerTimeoutMs = 30000 } = options;
   for (const n of [minGpuCount, maxReadbackBytes, maxSnapshotBytes, maxUploadBytes, maxGpuBufferBytes,
-    minWorkerCount, maxWorkerTransferBytes]) {
+    minWorkerCount, maxWorkerTransferBytes, maxCpuScratchBytes, maxOutputBytes]) {
     if (!Number.isSafeInteger(n) || n < 0) throw new RangeError("Invalid compute policy limit");
   }
+  if (objective !== "latency" && objective !== "memory")
+    throw new RangeError("Expected latency or memory objective");
+  // Every accelerated host path needs a second instance or a recovery copy.
+  // Minimize added storage by keeping the single scalar instance and staging
+  // no snapshots. Equal footprints prefer the path with no setup.
+  const memoryFirst = objective === "memory";
   if (options.backend !== undefined) throw new TypeError("Use loadCompute to force a backend");
   if (typeof simd !== "boolean" || !Number.isSafeInteger(minSimdCount) || minSimdCount < 4) {
     throw new RangeError("Expected boolean simd and minSimdCount >= 4");
@@ -21,11 +28,11 @@ export async function loadAdaptiveCompute(name, options = {}) {
   if (!spec) throw new Error("Unknown Slime kernel " + name);
   const {slots, width} = spec;
   const {loadCompute, loadSimdCompute} = loaders;
-  const simdUnavailable = !simd ? "disabled" : !loadSimdCompute ? "build without --simd128"
+  const simdUnavailable = !simd ? "disabled" : memoryFirst ? "memory priority" : !loadSimdCompute ? "build without --simd128"
     : !spec.simd ? "unsupported SIMD kernel" : null;
   // One fetch and compilation for all private Wasm instances. A mismatch
   // between emitted metadata and the actual artifact is a hard error.
-  if (!simdUnavailable || workers) {
+  if (!simdUnavailable || (workers && !memoryFirst)) {
     let source = options.wasm;
     if (source == null) {
       const response = await fetch(new URL("./" + encodeURIComponent(stem) + ".wasm", import.meta.url));
@@ -35,7 +42,7 @@ export async function loadAdaptiveCompute(name, options = {}) {
     const wasm = source instanceof WebAssembly.Module ? source : await WebAssembly.compile(source);
     options = {...options, wasm};
   }
-  const workerUnsupported = !workers ? "disabled"
+  const workerUnsupported = !workers ? "disabled" : memoryFirst ? "memory priority"
     : options.imports !== undefined || WebAssembly.Module.imports(options.wasm).length
       ? "workers require standalone Wasm" : null;
   const cpu = await loadCompute(name, { ...options, backend: "cpu" });
@@ -46,6 +53,56 @@ export async function loadAdaptiveCompute(name, options = {}) {
   const uniformStride = inputs.reduce((n,s) => n + (s.uniform ? s.bytes : 0), 0);
   const stride = inputStride + cpu.outputStride;
   let capacity = 0, groups = 0;
+
+  // The CPU adapter stages one scalar per uniform and one input/output
+  // record per element. Its memory starts at a Wasm page boundary and
+  // cannot shrink. Track the high-water reservation for every live instance.
+  const page = 65536;
+  const cpuLimit = Math.max(1, Math.floor((1 << 20) / stride));
+  let cpuPages = 0, simdPages = 0;
+  let workerPages = Array(workers).fill(0);
+  const total = pages => pages.reduce((sum, n) => sum + n, 0);
+  function pagesFor(count) {
+    return count ? Math.ceil((Math.min(cpuLimit, count) * stride + uniformStride) / page) : 0;
+  }
+  function requireBytes(resource, required, limit) {
+    if (required > limit) throw Object.assign(
+      new RangeError("No feasible compute path: " + resource + " needs " + required + " bytes, limit " + limit),
+      { code: "SLIME_COMPUTE_BUDGET", resource, requiredBytes: required, limitBytes: limit });
+  }
+  function cpuPlan(count) {
+    const outputBytes = count * cpu.outputStride;
+    requireBytes("output", outputBytes, maxOutputBytes);
+    const others = simdPages + total(workerPages);
+    const minimum = pagesFor(Math.min(count, 1));
+    // CPU recovery must always fit, including after a device loss.
+    const minimumBytes = (others + Math.max(cpuPages, minimum)) * page;
+    requireBytes("CPU scratch", minimumBytes, maxCpuScratchBytes);
+    const available = memoryFirst ? minimum : Math.floor(maxCpuScratchBytes / page) - others;
+    const chunk = count ? Math.min(count, cpuLimit, Math.floor((available * page - uniformStride) / stride)) : 0;
+    const scratchBytes = Math.max(cpuPages, pagesFor(chunk)) * page;
+    return Object.freeze({ outputBytes, minimumBytes, chunk, chunks: count ? Math.ceil(count / chunk) : 0,
+      scratchBytes, retainedBytes: (cpuPages + others) * page, totalBytes: scratchBytes + others * page });
+  }
+  function runCpu(plan, count, steps, views, signal) {
+    cpuPages = plan.scratchBytes / page;
+    if (plan.chunk >= Math.min(cpuLimit, count)) return cpu.runSteps(count, steps, ...views);
+    return runTiled(plan, count, steps, views, signal);
+  }
+  async function runTiled(plan, count, steps, sources, signal) {
+    // Smaller tiles retain the same uniform series and step order. Write
+    // directly into private slices of the one eventual result.
+    const result = new Uint8Array(plan.outputBytes);
+    for (let start = 0; start < count; start += plan.chunk) {
+      signal.throwIfAborted();
+      const end = Math.min(count, start + plan.chunk);
+      const part = sources.map((view, i) => inputs[i].uniform ? view
+        : view.subarray(start * inputs[i].bytes, end * inputs[i].bytes));
+      const output = result.subarray(start * cpu.outputStride, end * cpu.outputStride);
+      await cpu.runStepsInto(output, end - start, steps, ...part);
+    }
+    return result;
+  }
 
   // Mirror the host dispatcher's 16 MiB chunks and 64-step batches.
   // Only successful GPU submissions grow the retained pool. A larger
@@ -72,29 +129,28 @@ export async function loadAdaptiveCompute(name, options = {}) {
   }
   // Worker messages copy each uniform series once per partition. The
   // independent recovery snapshot on the caller is budgeted separately.
-  function workerPrice(count, steps, views) {
+  function workerPrice(count, steps, views, scratchBytes) {
     const snapshotBytes = inputStride * count + uniformStride * steps;
     const inputBytes = inputStride * count + uniformStride * steps * workers;
     const outputBytes = cpu.outputStride * count;
     const rejected = workerUnsupported ?? workerFailure ?? (
       count < Math.max(workers, minWorkerCount) ? "below worker minimum"
       : snapshotBytes > maxSnapshotBytes ? "snapshot limit"
+      : scratchBytes > maxCpuScratchBytes ? "CPU scratch limit"
       : inputBytes + outputBytes > maxWorkerTransferBytes ? "worker transfer limit"
       : views.some(v => Object.prototype.toString.call(v?.buffer) !== "[object ArrayBuffer]")
         ? "workers require unshared inputs" : null);
-    return Object.freeze({ workers, snapshotBytes, inputBytes, outputBytes, rejected });
+    return Object.freeze({ workers, snapshotBytes, inputBytes, outputBytes, scratchBytes, rejected });
   }
   const history = new Map();
   let device = options.device;
-  // Stage only the active part of each view. A lost GPU operation must
-  // restart with the same inputs even if the caller has since reused them.
-  function snapshot(views, count, steps) {
+  function activeInputs(views, count, steps) {
     if (views.length !== inputs.length) throw new Error("Expected " + inputs.length + " input views");
     return views.map((view,i) => {
       const slot = inputs[i];
       const length = slot.bytes * (slot.uniform ? steps : count);
       if (!ArrayBuffer.isView(view) || view.byteLength < length) throw new RangeError("Invalid input " + i);
-      return new Uint8Array(view.buffer, view.byteOffset, length).slice();
+      return new Uint8Array(view.buffer, view.byteOffset, length);
     });
   }
   let gpu, unavailable, active, destroyed = false;
@@ -103,7 +159,7 @@ export async function loadAdaptiveCompute(name, options = {}) {
 
   function stopWorkers() {
     if (pool) {
-      stopping = pool.destroy();
+      stopping = pool.destroy().then(() => { workerPages.fill(0); });
       pool = undefined;
     }
     return stopping;
@@ -127,11 +183,24 @@ export async function loadAdaptiveCompute(name, options = {}) {
     if (!Number.isInteger(count) || count < 0 || count > 0xffffffff) throw new RangeError("Expected u32 count");
     if (!Number.isInteger(steps) || steps < 1 || steps > 0xffffffff) throw new RangeError("Expected positive u32 steps");
     if (steps > 1 && !cpu.canStep) throw new Error("First storage input must match the result type");
+    const cpuEstimate = cpuPlan(count);
+    // Validate before reserving pages. A rejected span cannot consume the
+    // budget of a later call.
+    views = activeInputs(views, count, steps);
+    const nextWorkerPages = workerPages.map((pages, i) => {
+      const n = Math.floor((i + 1) * count / workers) - Math.floor(i * count / workers);
+      return Math.max(pages, pagesFor(n));
+    });
+    const workerScratch = (cpuPages + simdPages + total(nextWorkerPages)) * page;
+    const nextSimdPages = Math.max(simdPages, pagesFor(count));
+    const simdScratchBytes = (cpuPages + nextSimdPages + total(workerPages)) * page;
     let estimate = price(count, steps, gpu?.device ?? device);
-    const workerEstimate = workerPrice(count, steps, views);
+    const workerEstimate = workerPrice(count, steps, views, workerScratch);
     let workerRejected = workerEstimate.rejected;
-    const simdRejected = simdUnavailable ?? (count < minSimdCount ? "below SIMD minimum" : null);
-    let gpuRejected = !count || count < minGpuCount ? "small batch" : estimate.rejected ?? unavailable ?? null;
+    const simdRejected = simdUnavailable ?? (count < minSimdCount ? "below SIMD minimum"
+      : simdScratchBytes > maxCpuScratchBytes ? "CPU scratch limit" : null);
+    let gpuRejected = memoryFirst ? "memory priority"
+      : !count || count < minGpuCount ? "small batch" : estimate.rejected ?? unavailable ?? null;
     const key = Math.ceil(Math.log2(count || 1)) + "/" + Math.ceil(Math.log2(steps))
       + (simdRejected ? "" : "/simd") + (workerRejected ? "" : "/workers");
     const times = history.get(key) ?? {};
@@ -149,14 +218,15 @@ export async function loadAdaptiveCompute(name, options = {}) {
       let setupMs = 0, snapshotMs = 0;
       function stage() {
         const start = performance.now();
-        staged = snapshot(views, count, steps);
+        // Recovery must see the original inputs even if the caller reuses them.
+        staged = views.map(view => view.slice());
         snapshotMs = performance.now() - start;
       }
       let reason;
       const cold = eligible.find(id => times[id] === undefined);
       let choice = cold ?? "cpu";
       if (eligible.length === 1) {
-        reason = gpuRejected;
+        reason = memoryFirst ? "minimum scratch" : gpuRejected;
       } else if (cold) {
         reason = cold.toUpperCase() + " calibration";
       } else {
@@ -228,7 +298,10 @@ export async function loadAdaptiveCompute(name, options = {}) {
       const ready = performance.now();
       let output;
       try {
-        output = await selected.runSteps(count, steps, ...(staged ?? views));
+        if (choice === "workers") workerPages = nextWorkerPages;
+        if (choice === "simd") simdPages = nextSimdPages;
+        output = choice === "cpu" ? await runCpu(cpuEstimate, count, steps, staged ?? views, signal)
+          : await selected.runSteps(count, steps, ...(staged ?? views));
       } catch (error) {
         if (choice === "workers") {
           await stopWorkers();
@@ -239,7 +312,7 @@ export async function loadAdaptiveCompute(name, options = {}) {
           history.clear();
           interrupted = true;
           selected = cpu;
-          output = await cpu.runSteps(count, steps, ...staged);
+          output = await runCpu(cpuEstimate, count, steps, staged, signal);
         } else {
           // A map failure may precede the device-lost callback by one task.
           if (selected !== gpu) throw error;
@@ -258,7 +331,7 @@ export async function loadAdaptiveCompute(name, options = {}) {
         interrupted = true;
         selected = cpu;
         reason = "device loss recovery";
-        output = await cpu.runSteps(count, steps, ...staged);
+        output = await runCpu(cpuEstimate, count, steps, staged, signal);
       }
       signal.throwIfAborted();
       const finished = performance.now();
@@ -274,7 +347,8 @@ export async function loadAdaptiveCompute(name, options = {}) {
         if (reason === "measured cost") times.last = backend;
         history.set(key, times);
       }
-      report = Object.freeze({backend, count, steps, reason, ...predicted, runMs,
+      report = Object.freeze({backend, objective, count, steps, reason, ...predicted, runMs,
+        cpuEstimate, simdScratchBytes, reservedScratchBytes: (cpuPages + simdPages + total(workerPages)) * page,
         elapsedMs: finished-started, setupMs, snapshotMs, synchronizedMs, interrupted,
         gpuEstimate: estimate, simdRejected, gpuRejected: lost ? unavailable : gpuRejected,
         workerEstimate, workerRejected, workerRun: backend === "workers" ? pool.lastRun : null,
