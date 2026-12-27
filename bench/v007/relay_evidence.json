@@ -8,9 +8,9 @@
   },
   "binary": {
     "path": "apps/relay/native/out/relay_server",
-    "rawBytes": 534296,
-    "strippedBytes": 405784,
-    "gzip9Bytes": 188233,
+    "rawBytes": 506792,
+    "strippedBytes": 387528,
+    "gzip9Bytes": 175492,
     "dylibs": [
       "/usr/lib/libSystem.B.dylib"
     ],
@@ -46,7 +46,7 @@
         "clients_remaining": 1,
         "counter": 12,
         "event": "client_disconnect",
-        "monotonic_ns": 264958369167000,
+        "monotonic_ns": 266183255979000,
         "reason": "eof",
         "seq": 6
       },
@@ -88,10 +88,10 @@
       "exit_code": 0,
       "expected": null,
       "first_wrong_effect": null,
-      "last_clock_ns": 264958369167000,
+      "last_clock_ns": 266183255979000,
       "last_response": null,
       "missing_evidence": [],
-      "next_command": "slime rewind /var/folders/98/j36zgdnd0h507whjl16gxl780000gp/T/slime-relay-ws-iFezFx/offline_rewind/relay_disconnect.slimerun --at 2 --step-back 1 --json",
+      "next_command": "slime rewind /var/folders/98/j36zgdnd0h507whjl16gxl780000gp/T/slime-relay-ws-pYSRov/offline_rewind/relay_disconnect.slimerun --at 2 --step-back 1 --json",
       "ownership": {
         "closed": 0,
         "complete": true,
@@ -130,7 +130,7 @@
       "seq": 6,
       "counter": 12,
       "clients_remaining": 1,
-      "monotonic_ns": 264958369167000
+      "monotonic_ns": 266183255979000
     },
     "state_after_reconnect": {
       "type": "state",
@@ -149,7 +149,7 @@
       "seq": 3,
       "counter": 0,
       "clients_remaining": 1,
-      "monotonic_ns": 264958406296000
+      "monotonic_ns": 266183290848000
     }
   }
 }

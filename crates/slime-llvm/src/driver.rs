@@ -425,6 +425,16 @@ pub fn compile_native_staged(
         cmd.arg("-x").arg("none");
     }
     cmd.arg("-o").arg(out_path).arg("-lm");
+    if options.profile == slime_mir::BuildProfile::Release && !record_enabled {
+        let triple = options.native_triple.as_str();
+        let is_apple = triple.contains("apple") || (triple.is_empty() && cfg!(target_os = "macos"));
+        let is_win = triple.contains("windows") || (triple.is_empty() && cfg!(target_os = "windows"));
+        if is_apple {
+            cmd.arg("-Wl,-dead_strip");
+        } else if !is_win {
+            cmd.arg("-Wl,--gc-sections");
+        }
+    }
     if uses_tasks
         || uses_cap_db
         || uses_cap_tls
