@@ -194,17 +194,22 @@ fn skipped() -> i32 { unused() }
 fn last() -> i32 { shared(2) }
 "#,
         )
-        .unwrap();
-        slime_lower::verify_mir(&mut mir).unwrap();
+        .expect("compile reachability fixture");
+        slime_lower::verify_mir(&mut mir).expect("verify complete module");
         let roots: Vec<_> = ["last", "first"]
             .into_iter()
             .map(|name| {
-                let id = mir.functions.iter().find(|f| f.name == name).unwrap().id;
+                let id = mir
+                    .functions
+                    .iter()
+                    .find(|f| f.name == name)
+                    .expect("resolve fixture function")
+                    .id;
                 (name.to_string(), name.to_string(), id)
             })
             .collect();
-        let (mut selected, entries) = selected_module(&mir, &roots).unwrap();
-        slime_lower::verify_mir(&mut selected).unwrap();
+        let (mut selected, entries) = selected_module(&mir, &roots).expect("select test roots");
+        slime_lower::verify_mir(&mut selected).expect("verify reachable module");
         assert_eq!(selected.functions.len(), 3);
         assert!(selected.functions.iter().any(|f| f.name == "shared"));
         for (_, name, id) in roots {
