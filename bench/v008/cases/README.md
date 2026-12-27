@@ -107,3 +107,23 @@ The harness builds three native development binaries sequentially. Two faults ar
 The JSON report includes exact SQLite observations, transaction outcomes, receipts, first divergent ledger values, serial CLI verdicts and digests. Temporary recordings and executables stay local to the run. Shop serializes its handlers. This exercises overlapping TCP clients and a controlled disconnect, without proving parallel database execution or arbitrary task scheduling.
 
 The CLI and retained test also replay the first-request cancellation. The v2 contract names the request under `[half_close]` with `A = "before_commit"`. Shop announces the barrier before commit. The CLI half-closes the stream and signals `await_eof`. Shop waits for a real socket result under the original deadline. The recorder must observe EOF on the request connection inside the transaction, followed by its outcome and the 499 response. A committed cancellation fails even if later data looks right. Without evidence the CLI cannot certify the repair. The CLI sends the retry serially. The separate harness still verifies queueing and partial sends.
+
+## Request heap limits
+
+```fish
+python3 -B bench/v008/cases/heap.py --slime target/release/slime --out target/dispatch-heap.json
+```
+
+The harness checks all six request windows, including a validation probe. It builds a second server that copies the response headers once per request. Both return the same replies and produce the same durable state. A baseline-derived exact boundary must pass and one less must fail. A candidate without recording must stay inconclusive. CLI, MCP and the readable regression must agree. Optionally supply `--legacy /path/to/earlier/slime` to build a pre-counter candidate with handle events. It must pass its old policy and remain inconclusive under the new limits. These are sensitivity controls. Use independently reviewed fixed limits for an application release.
+
+In a v2 native contract, add any of the following keys under `[contract]`. The following example values illustrate units and scope.
+
+```toml
+max_request_allocations = 28
+max_request_allocated_bytes = 1106
+max_request_peak_live_bytes = 1024
+```
+
+All requests and cleanup evidence must be required. Run with a trusted native candidate built using `--record-runtime`. Inspect `slime_heap.requests` in the proof JSON. The count includes zero-byte requests. Allocated bytes sum requested sizes. The peak includes bytes still live at the start. Each window opens when the recorder recognizes a complete request and closes when it recognizes a complete reply. Incoming data before recognition and cleanup after the reply are outside this interval. The process-wide counters cover generated Slime allocator calls and releases. Other threads can contribute. The proof checker requires serial request windows with matching handles.
+
+The observer leaves pointers unchanged. Allocations in the C runtime, database, other libraries, stack, GPU and recorder are outside its scope. Foreign code freeing Slime memory directly bypasses the release hook. Such transfers can inflate live bytes. Observed address reuse or metadata loss invalidates measurements. Missing, incomplete or inconsistent evidence cannot justify passing a required limit. For process memory, measure the [separate process-tree ledger](../resources/README.md).

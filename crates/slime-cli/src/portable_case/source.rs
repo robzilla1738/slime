@@ -83,7 +83,7 @@ fn measured(proof: &Json) -> Option<u64> {
     }
 }
 
-pub(crate) fn run(path: &str, candidate: &str, json: bool) -> Result<i32, String> {
+pub(crate) fn run(path: &str, candidate: &str, json: bool) -> Result<(i32, String), String> {
     let case = Path::new(path).with_extension("slimecase");
     let case = case.to_str().ok_or("invalid case path")?;
     let bytes = fs::read(case).map_err(|e| format!("{case}: {e}"))?;
@@ -122,42 +122,34 @@ pub(crate) fn run(path: &str, candidate: &str, json: bool) -> Result<i32, String
     } else {
         (4, "inconclusive")
     };
-    if json {
-        println!(
-            "{}",
-            Json::obj([
-                ("verdict", Json::s(outcome)),
-                ("executed", Json::Bool(executed)),
-                ("max_opens", limit.map_or(Json::Null, Json::Uint)),
-                ("opened", opens.map_or(Json::Null, Json::Uint)),
-                (
-                    "budget_exceeded",
-                    if limit.is_some() && opens.is_some() {
-                        Json::Bool(exceeded)
-                    } else {
-                        Json::Null
-                    }
-                ),
-                ("proof", proof),
-            ])
-            .to_compact()
-        );
+    let report = if json {
+        Json::obj([
+            ("verdict", Json::s(outcome)),
+            ("exit_code", Json::Int(code.into())),
+            ("executed", Json::Bool(executed)),
+            ("max_opens", limit.map_or(Json::Null, Json::Uint)),
+            ("opened", opens.map_or(Json::Null, Json::Uint)),
+            (
+                "budget_exceeded",
+                limit
+                    .zip(opens)
+                    .map_or(Json::Null, |_| Json::Bool(exceeded)),
+            ),
+            ("proof", proof),
+        ])
+        .to_compact()
     } else {
-        println!(
-            "{outcome}: {path} — {}",
-            proof
-                .get("detail")
-                .and_then(Json::as_str)
-                .unwrap_or("see --json")
-        );
-        if let Some(n) = limit {
-            println!(
-                "Handle opens: {} (limit {n})",
-                opens.map_or_else(|| "unknown".to_string(), |v| v.to_string())
-            );
-        }
-    }
-    Ok(code)
+        let detail = proof
+            .get("detail")
+            .and_then(Json::as_str)
+            .unwrap_or("see --json");
+        let budget = limit.map_or(String::new(), |n| {
+            let actual = opens.map_or_else(|| "unknown".to_string(), |v| v.to_string());
+            format!("\nHandle opens: {actual} (limit {n})")
+        });
+        format!("{outcome}: {path} — {detail}{budget}")
+    };
+    Ok((code, report))
 }
 
 #[cfg(test)]

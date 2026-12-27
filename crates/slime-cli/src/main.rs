@@ -57,7 +57,8 @@ fn main() {
             portable_case::keep(&path, &expect, &out, reduce_with.as_deref()),
         Command::KeepSource { path, out, limit } => portable_case::source::export(&path, &out, limit),
         Command::TestCase { path, candidate, json } if path.ends_with(".slime") =>
-            portable_case::source::run(&path, &candidate, json),
+            portable_case::source::run(&path, &candidate, json)
+                .map(|(code, text)| { println!("{text}"); code }),
         Command::TestCase { path, candidate, json } => {
             v05_cli::request::prove_v007_render(&path, &candidate, None, None, json)
                 .map(|(code, text)| { println!("{text}"); code })

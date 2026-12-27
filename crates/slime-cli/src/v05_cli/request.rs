@@ -1738,6 +1738,7 @@ fn read_sqlite_snapshot(db_path: &Path) -> Result<MemDb, String> {
 }
 
 mod cancellation;
+mod heap;
 
 fn send_http_request(
     interrupt: Option<&mut std::process::Child>,
@@ -2326,7 +2327,9 @@ fn prove_native_http_sql(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let work_dir = std::env::temp_dir().join(format!("slime-prove-native-{}-{nanos}", std::process::id()));
+    // The candidate can keep its database path live across requests. A PID
+    // rolling from 9999 to 10000 must not change a replay's heap budget.
+    let work_dir = std::env::temp_dir().join(format!("slime-prove-native-{:010}-{nanos:020}", std::process::id()));
     let cwd_dir = work_dir.join("cwd");
     fs::create_dir_all(&cwd_dir).map_err(|e| format!("failed to create temp prove dir: {e}"))?;
     struct TmpCleanup(PathBuf);
@@ -2527,6 +2530,7 @@ fn prove_native_http_sql(
     let mut cleanup_failed = false;
     let mut split_commit = None;
     let mut cancelled_commit = None;
+    let mut measured_heap = None;
     if needs_recording {
         let mut expected: Vec<&str> = reqs.iter().map(|r| r.0.as_str()).collect();
         if contract.validation_probe.is_some() {
@@ -2537,6 +2541,11 @@ fn prove_native_http_sql(
             .and_then(|bytes| RequestArchive::decode(&bytes))
             .and_then(|capture| {
                 let stats = slime_replay::native_lifecycle::inspect(&capture, &expected)?;
+                let assessment = heap::Assessment::inspect(&capture, &expected, contract);
+                if assessment.gap.is_none() {
+                    effects.push(Json::s("SlimeHeap"));
+                }
+                measured_heap = Some(assessment);
                 if let Some(id) = &contract.half_close {
                     if cancellation::evidence(&capture, id)? == cancellation::Outcome::Committed {
                         cancelled_commit = Some(id.clone());
@@ -2706,6 +2715,16 @@ fn prove_native_http_sql(
             ));
         }
     }
+    if report.is_none() {
+        if let Some(v) = measured_heap.as_ref().and_then(|h| h.violation.as_ref()) {
+            report = Some(make_fail(
+                "E_REQUEST_HEAP_BUDGET", Some(v.id.clone()),
+                Json::obj([("kind", Json::s("SlimeHeap")), ("metric", Json::s(v.name))]),
+                Json::Uint(v.limit), Json::Uint(v.actual),
+                format!("{} used {} {} (limit {})", v.id, v.actual, v.name, v.limit),
+            ));
+        }
+    }
     if report.is_none() && cleanup_failed {
         report = Some(make_fail(
             "E_HANDLE_CLEANUP", None, Json::obj([("kind", Json::s("handle_cleanup"))]),
@@ -2723,6 +2742,13 @@ fn prove_native_http_sql(
             return emit_rep(make_inconclusive(
                 "E_INCONCLUSIVE_MISSING_INPUT", reason, "missing_input:handle_lifecycle".into(),
             ));
+        }
+        if contract.requires_heap() {
+            if let Some(reason) = measured_heap.as_ref().and_then(|h| h.gap.as_ref()) {
+                return emit_rep(make_inconclusive(
+                    "E_INCONCLUSIVE_MISSING_INPUT", reason.clone(), "missing_input:slime_heap".into(),
+                ));
+            }
         }
         if needs_recording && emit_test_opt.is_some() {
             return emit_rep(make_inconclusive(
@@ -2761,6 +2787,9 @@ fn prove_native_http_sql(
         emitted_test: None,
         extra_fields: BTreeMap::from([("candidate_sha256".into(), Json::s(&cand_sha))]),
     });
+    if let Some(heap) = measured_heap {
+        final_report.extra_fields.insert("slime_heap".into(), heap.report());
+    }
 
     if let Some(emit_p) = emit_test_opt {
         if !needs_recording {

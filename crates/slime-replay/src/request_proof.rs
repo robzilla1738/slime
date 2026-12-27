@@ -436,6 +436,10 @@ pub struct ProofContract {
     pub response_status: BTreeMap<String, i64>,
     /// A single TCP write half-close at the named pre-commit barrier.
     pub half_close: Option<String>,
+    /// One serial native request, including the validation probe when present.
+    pub max_request_allocations: Option<u64>,
+    pub max_request_allocated_bytes: Option<u64>,
+    pub max_request_peak_live_bytes: Option<u64>,
     pub retry_of: BTreeMap<String, String>,
     pub identity_field: BTreeMap<String, String>,
     pub response_body: BTreeMap<String, String>,
@@ -456,6 +460,11 @@ pub struct ProofContract {
 }
 
 impl ProofContract {
+    pub fn requires_heap(&self) -> bool {
+        self.max_request_allocations.is_some() || self.max_request_allocated_bytes.is_some()
+            || self.max_request_peak_live_bytes.is_some()
+    }
+
     /// A required field names a top-level JSON input in every captured request.
     /// Native HTTP stores the body as text, service traces as an object.
     pub fn missing_request_field(&self, archive: &RequestArchive) -> Option<String> {
@@ -586,6 +595,9 @@ impl ProofContract {
                     "schema_id" => c.schema_id = Some(parse_toml_str(val, line_no)?),
                     "schema_version" => c.schema_version = Some(u32::try_from(parse_toml_usize(val, line_no)?).map_err(|_| format!("contract:{line_no}: version overflow"))?),
                     "require_all_requests" => c.require_all_requests = parse_toml_bool(val, line_no)?,
+                    "max_request_allocations" => c.max_request_allocations = Some(val.parse::<u64>().map_err(|_| format!("contract:{line_no}: invalid max_request_allocations"))?),
+                    "max_request_allocated_bytes" => c.max_request_allocated_bytes = Some(val.parse::<u64>().map_err(|_| format!("contract:{line_no}: invalid max_request_allocated_bytes"))?),
+                    "max_request_peak_live_bytes" => c.max_request_peak_live_bytes = Some(val.parse::<u64>().map_err(|_| format!("contract:{line_no}: invalid max_request_peak_live_bytes"))?),
                     "require_handle_cleanup" => c.require_handle_cleanup = parse_toml_bool(val, line_no)?,
                     "require_tx_atomicity" => c.require_tx_atomicity = parse_toml_bool(val, line_no)?,
                     "check_validation_probe" => c.check_validation_probe = parse_toml_bool(val, line_no)?,
@@ -622,6 +634,9 @@ impl ProofContract {
             if assertions.iter().any(|s| s.trim().is_empty() || !seen.insert(s)) {
                 return Err("contract: empty or duplicate required field or response fragment".into());
             }
+        }
+        if c.requires_heap() && (c.contract_version != 2 || !c.require_handle_cleanup || !c.require_all_requests) {
+            return Err("request heap budgets require v2, all requests and handle cleanup".into());
         }
         match c.contract_version {
             1 => {
