@@ -22,6 +22,8 @@ pub(crate) struct Inputs {
     pub(crate) source_workers: usize,
     #[cfg(target_os = "macos")]
     directories: macos::Directories,
+    #[cfg(target_os = "macos")]
+    vnode_readers: macos::VnodeReaders,
     #[cfg(unix)]
     handles: BTreeMap<PathBuf, std::sync::Mutex<Arc<SourceHandle>>>,
     assets: BTreeMap<PathBuf, slime_check::EmbedRequest>,
@@ -45,6 +47,17 @@ struct SourceHandle {
 
 #[cfg(unix)]
 impl SourceHandle {
+    fn renew(slot: &mut Arc<Self>, path: &Path, current: (u64, u64)) -> Option<Arc<Self>> {
+        if slot.identity != current {
+            let replacement = Self::open(path)?;
+            if replacement.identity != current {
+                return None;
+            }
+            *slot = Arc::new(replacement);
+        }
+        Some(Arc::clone(slot))
+    }
+
     fn open(path: &Path) -> Option<Self> {
         use std::os::unix::fs::MetadataExt;
         let file = fs::File::open(path).ok()?;
@@ -245,19 +258,20 @@ impl Inputs {
     #[cfg(unix)]
     fn resident(&self, path: &Path) -> Option<(Arc<SourceHandle>, u64)> {
         use std::os::unix::fs::MetadataExt;
-        let mut handle = self.handles.get(path)?.lock().ok()?;
+        let Some(slot) = self.handles.get(path) else {
+            #[cfg(target_os = "macos")]
+            if let Some(handle) = self.vnode_readers.get(path) {
+                let meta = fs::metadata(path).ok()?;
+                return (handle.identity == (meta.dev(), meta.ino())).then_some((handle, meta.len()));
+            }
+            return None;
+        };
+        let mut handle = slot.lock().ok()?;
         let meta = fs::metadata(path).ok()?;
         let current = (meta.dev(), meta.ino());
-        if handle.identity != current {
-            let replacement = SourceHandle::open(path)?;
-            if replacement.identity != current {
-                return None;
-            }
-            *handle = Arc::new(replacement);
-        }
         // Release the slot before positional I/O. Readers verify the path
         // again after reading, even when a newer scan has renewed this slot.
-        Some((Arc::clone(&handle), meta.len()))
+        Some((SourceHandle::renew(&mut handle, path, current)?, meta.len()))
     }
 
     pub(crate) fn read(&self, path: &Path) -> Option<Vec<u8>> {

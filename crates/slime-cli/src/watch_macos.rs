@@ -6,14 +6,32 @@ use nix::errno::Errno;
 use nix::sys::event::{EvFlags, EventFilter, FilterFlag, KEvent, Kqueue};
 use nix::sys::resource::{getrlimit, Resource};
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 pub(super) fn file_budget() -> usize {
     // Leave room for package discovery, temporary files, and replacement
     // descriptors. Unsubscribed files still take part in full snapshots.
     getrlimit(Resource::RLIMIT_NOFILE).map_or(96, |(soft, _)| (soft as usize).saturating_sub(32))
+}
+
+// Sources outside the resident reader budget may still have a readable
+// vnode registration. Borrow it without keeping descriptors alive after
+// the watcher detaches, falls back to polling, or reaches its file limit.
+#[derive(Default)]
+pub(super) struct VnodeReaders(Mutex<std::collections::HashMap<PathBuf, Weak<SourceHandle>>>);
+
+impl VnodeReaders {
+    pub(super) fn get(&self, path: &Path) -> Option<Arc<SourceHandle>> {
+        self.0.lock().ok()?.get(path)?.upgrade()
+    }
+
+    fn remember(&self, path: &Path, handle: &Arc<SourceHandle>) {
+        if let Ok(mut readers) = self.0.lock() {
+            readers.insert(path.to_owned(), Arc::downgrade(handle));
+        }
+    }
 }
 
 const OPEN_WIDTH: usize = 4;
@@ -90,11 +108,15 @@ impl Notifications {
         let acquire = |&(index, current): &Replacement| {
             let id = current?;
             let path = &files[index].path;
-            inputs
-                .resident(path)
-                .map(|(handle, _)| handle)
-                .or_else(|| SourceHandle::open(path).map(Arc::new))
+            // The scan just resolved this path. A new descriptor must
+            // still match that identity, and every read checks it again.
+            if let Some(slot) = inputs.handles.get(path) {
+                let mut handle = slot.lock().ok()?;
+                return SourceHandle::renew(&mut handle, path, id);
+            }
+            SourceHandle::open(path)
                 .filter(|handle| handle.identity == id)
+                .map(Arc::new)
         };
         let mut handles = std::array::from_fn(|_| None);
         if group.len() == 1 || group.iter().all(|&(i, _)| files[i].handle.is_none()) {
@@ -155,6 +177,11 @@ impl Notifications {
                 if queue.kevent(&[add], &mut [], None).is_err() {
                     self.disable();
                     return None;
+                }
+                if !inputs.handles.contains_key(&entry.path)
+                    && !inputs.assets.contains_key(&entry.path)
+                {
+                    inputs.vnode_readers.remember(&entry.path, &handle);
                 }
                 entry.handle = Some(handle);
             }
@@ -312,4 +339,49 @@ fn rearm_simultaneous_replacements_before_reconciling() {
     assert_eq!(next.wakeup, "notification");
     assert_eq!(next.files, inputs.snapshot());
     fs::remove_dir_all(root).expect("clean fixture");
+}
+
+#[test]
+fn borrowed_vnode_reader_tracks_atomic_replacements_without_retaining_the_watch() {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!(
+        "slime-watch-overflow-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos()
+    ));
+    fs::create_dir(&root).expect("fixture");
+    let source = root.join("last.slime");
+    let stage = root.join("stage");
+    let mut inputs = Inputs::default();
+    // A watched source without a resident slot has the same behavior
+    // regardless of the machine's descriptor limit.
+    fs::write(&source, "old").expect("initial source");
+    inputs.track(source.clone());
+    let mut watcher = Notifications::new(&inputs);
+    let (old, _) = inputs.resident(&source).expect("borrowed reader");
+    assert!(Arc::ptr_eq(
+        &old,
+        watcher.files[0].handle.as_ref().expect("vnode")
+    ));
+    fs::write(&stage, "new").expect("replacement");
+    fs::rename(&stage, &source).expect("atomic save");
+
+    // Even a still-live old reader cannot authorize the replacement's bytes.
+    assert!(inputs.resident(&source).is_none());
+    assert_eq!(inputs.read(&source).expect("fallback"), b"new");
+    let change = watcher.wait(&inputs, false);
+    assert_eq!(change.files[&source], Some(blake3::hash(b"new")));
+    let (new, _) = inputs.resident(&source).expect("new reader");
+    assert_ne!(old.identity, new.identity);
+    assert!(Arc::ptr_eq(
+        &new,
+        watcher.files[0].handle.as_ref().expect("new vnode")
+    ));
+    drop(new);
+    watcher.disable();
+    assert!(inputs.resident(&source).is_none());
+    assert_eq!(inputs.snapshot(), change.files);
 }

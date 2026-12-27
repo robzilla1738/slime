@@ -309,14 +309,25 @@ impl Overlay {
         &mut self,
         inputs: &mut Inputs,
         sources: &mut SourceMap,
+        files: Snapshot,
+        watcher: Option<&mut Notifications>,
+    ) -> Option<()> {
+        self.repair_batch_since(inputs, sources, files, watcher, Instant::now())
+    }
+
+    fn repair_batch_since(
+        &mut self,
+        inputs: &mut Inputs,
+        sources: &mut SourceMap,
         mut files: Snapshot,
         mut watcher: Option<&mut Notifications>,
+        mut quiet_since: Instant,
     ) -> Option<()> {
         const SINGLE_FILE: Duration = Duration::from_millis(75);
         const MULTI_FILE: Duration = Duration::from_millis(250);
         let mut callers = 0;
         let mut adding = None;
-        let mut quiet_since = Instant::now();
+        let mut retried = false;
         let mut deadline = quiet_since + SINGLE_FILE;
         while files != inputs.files {
             let Some(batch) = self.validate_batch(inputs, sources, &files) else {
@@ -336,9 +347,13 @@ impl Overlay {
                         deadline = quiet_since + MULTI_FILE;
                     }
                 }
-                if Instant::now() >= deadline {
+                // Opening a replacement can consume the whole quiet period.
+                // Always reconcile one failed validation, even then. Waiting
+                // and further retries stay bounded by the original deadline.
+                if retried && Instant::now() >= deadline {
                     return None;
                 }
+                retried = true;
                 let mut latest = inputs.snapshot();
                 if writing && latest == files {
                     latest = wait_for_change(inputs, &files, watcher.as_deref_mut()?, deadline)?;
@@ -363,6 +378,7 @@ impl Overlay {
             // polling interval for a stalled writer. Completion never waits.
             callers += advanced;
             quiet_since = Instant::now();
+            retried = false;
             deadline = quiet_since + if callers > 1 { MULTI_FILE } else { SINGLE_FILE };
             // The first hint may cover only one of several completed writes.
             // Reconcile immediately, then wake on writes instead of repeatedly
@@ -647,8 +663,10 @@ fn retry_superseded_caller_bytes_but_reject_stable_unrelated_edits() {
     fs::File::create_new(&path).expect("create empty fixture");
     let stale = inputs.snapshot();
     fs::write(&path, fixed).expect("finish save");
+    // Simulate a slow first read without sleeping or changing the deadlines.
+    let started = Instant::now() - Duration::from_millis(300);
     overlay
-        .repair_batch(&mut inputs, &mut sources, stale, None)
+        .repair_batch_since(&mut inputs, &mut sources, stale, None, started)
         .expect("retry changed digest");
     assert_eq!(inputs.files, inputs.snapshot());
     assert!(overlay.diagnostics().is_empty());
