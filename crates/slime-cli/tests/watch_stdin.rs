@@ -5,20 +5,27 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 const APP: &str = "mod rates\npub fn total() -> i32 { rates.price(10i32) }\n";
 const RATE: &str = "pub fn price(x: i32) -> i32 { x + 1i32 }\n";
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 fn project() -> PathBuf {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock after Unix epoch")
-        .as_nanos();
-    let root =
-        std::env::temp_dir().join(format!("slime-check-stdin-{}-{nonce}", std::process::id()));
-    fs::create_dir_all(root.join("src")).expect("create package source directory");
+    // Sibling test threads can observe the same clock tick. Claim each
+    // directory atomically, including when a previous process reused our PID.
+    let root = (0u64..)
+        .find_map(|id| {
+            let path =
+                std::env::temp_dir().join(format!("slime-check-stdin-{}-{id}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => Some(path),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(e) => panic!("create {}: {e}", path.display()),
+            }
+        })
+        .expect("available watch fixture directory");
+    fs::create_dir(root.join("src")).expect("create package source directory");
     fs::write(
         root.join("slime.toml"),
         "[package]\nname = \"shop\"\nedition = \"2026\"\n",
