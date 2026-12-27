@@ -28,8 +28,6 @@ import sys
 import tempfile
 import threading
 import time
-from collections import deque
-from contextlib import contextmanager
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -271,27 +269,6 @@ def _make_rust_spec(binary: Path) -> ServerSpec:
     return ServerSpec.from_command(f"{binary} --db {{db}} --port {{port}} --timeout {{timeout}}")
 
 
-@contextmanager
-def _launch_server_drained(spec: ServerSpec, db: Path):
-    """Reuse bench/v007/shop/launcher.py while draining stderr so verbose servers never block on a 64 KiB pipe."""
-    tail: deque[str] = deque(maxlen=20)
-    reader: threading.Thread | None = None
-    with launch_server(spec, db) as server:
-        stderr = server.proc.stderr
-
-        def _drain() -> None:
-            if stderr is None:
-                return
-            for line in stderr:
-                tail.append(line)
-
-        reader = threading.Thread(target=_drain, daemon=True)
-        reader.start()
-        yield server, tail
-    if reader is not None:
-        reader.join(timeout=1.0)
-
-
 def _run_launch_and_warm_pairs(
     impls: list[tuple[str, ServerSpec]],
     launches: int,
@@ -306,7 +283,7 @@ def _run_launch_and_warm_pairs(
             db = work / f"seq_{round_idx}_{name}.db"
             expected = LedgerModel()
             t_launch = time.perf_counter_ns()
-            with _launch_server_drained(spec, db) as (server, _tail):
+            with launch_server(spec, db) as server:
                 first_body = _order(1, 1)
                 first_exp = expected.post(first_body)
                 first_res = send_request(server.port, first_body)
@@ -356,7 +333,7 @@ def _run_concurrent_cell(
     orders = [_order(i, 1) for i in range(1, OPENING_STOCK + 1)]
     expected_replies = [expected.post(body) for body in orders]
 
-    with _launch_server_drained(spec, db) as (server, _tail):
+    with launch_server(spec, db) as server:
         # Commit all 10 opening-stock orders so concurrent steady-state tests durable 201 retries.
         for body, exp in zip(orders, expected_replies):
             res = send_request(server.port, body)
@@ -586,7 +563,7 @@ def main() -> None:
                 "ladder": ladder,
                 "conc_warmup_s": args.conc_warmup_s,
                 "conc_duration_s": args.conc_duration_s,
-                "concurrent_workload_note": "Fixed OPENING_STOCK=10 fixture seeded with orders 1..10; steady-state measures durable idempotent 201 retries with full receipt byte checks. Note: slime_shop emits JSON event logs on stderr (drained by runner to avoid 64 KiB pipe blocking); rust_shop logs errors only.",
+                "concurrent_workload_note": "Fixed OPENING_STOCK=10 fixture seeded with orders 1..10; steady-state measures durable idempotent 201 retries with full receipt byte checks. Both slime_shop and rust_shop hold a persistent WAL+synchronous=FULL SQLite connection; bench/v007/shop/launcher.py drains stderr.",
                 "bootstrap_iters": BOOTSTRAP_ITERS,
                 "bootstrap_seed": BOOTSTRAP_SEED,
                 "quick": args.quick,

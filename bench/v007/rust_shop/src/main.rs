@@ -80,10 +80,13 @@ fn main() {
         signal(SIGINT, on_signal);
         signal(SIGTERM, on_signal);
     }
-    if let Err(err) = db::init_database(&cfg.db, &cfg.recovery_stop) {
-        eprintln!("rust_shop init failed: {}", err);
-        std::process::exit(1);
-    }
+    let store = match db::init_database(&cfg.db, &cfg.recovery_stop) {
+        Ok(store) => Arc::new(Mutex::new(store)),
+        Err(err) => {
+            eprintln!("rust_shop init failed: {}", err);
+            std::process::exit(1);
+        }
+    };
     let listener = match TcpListener::bind(("127.0.0.1", cfg.port)) {
         Ok(l) => l,
         Err(err) => {
@@ -100,7 +103,6 @@ fn main() {
     drop(out);
 
     let active = Arc::new((Mutex::new(0usize), Condvar::new()));
-    let db_path = Arc::new(cfg.db);
     let stop = Arc::new(cfg.stop);
     let timeout = cfg.timeout;
 
@@ -120,10 +122,10 @@ fn main() {
                     *count += 1;
                 }
                 let active_c = Arc::clone(&active);
-                let db_c = Arc::clone(&db_path);
+                let store_c = Arc::clone(&store);
                 let stop_c = Arc::clone(&stop);
                 thread::spawn(move || {
-                    http::serve_connection(stream, &db_c, &stop_c, timeout);
+                    http::serve_connection(stream, &store_c, &stop_c, timeout);
                     let (lock, cvar) = &*active_c;
                     let mut count = lock.lock().unwrap();
                     *count -= 1;

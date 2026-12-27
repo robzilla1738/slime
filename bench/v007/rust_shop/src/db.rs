@@ -36,6 +36,7 @@ extern "C" {
     ) -> c_int;
     fn sqlite3_close_v2(db: *mut c_void) -> c_int;
     fn sqlite3_busy_timeout(db: *mut c_void, ms: c_int) -> c_int;
+    fn sqlite3_get_autocommit(db: *mut c_void) -> c_int;
     fn sqlite3_exec(
         db: *mut c_void,
         sql: *const c_char,
@@ -53,6 +54,8 @@ extern "C" {
         pz_tail: *mut *const c_char,
     ) -> c_int;
     fn sqlite3_finalize(stmt: *mut c_void) -> c_int;
+    fn sqlite3_reset(stmt: *mut c_void) -> c_int;
+    fn sqlite3_clear_bindings(stmt: *mut c_void) -> c_int;
     fn sqlite3_step(stmt: *mut c_void) -> c_int;
     fn sqlite3_bind_int64(stmt: *mut c_void, idx: c_int, val: i64) -> c_int;
     fn sqlite3_bind_blob(
@@ -100,6 +103,28 @@ impl Drop for Stmt {
     }
 }
 
+impl Stmt {
+    fn reset(&self) {
+        unsafe {
+            sqlite3_reset(self.raw);
+            sqlite3_clear_bindings(self.raw);
+        }
+    }
+}
+
+/// Persistent WAL + synchronous=FULL SQLite connection with cached prepared statements.
+/// Statement fields are declared before `db` so Rust finalizes them before closing `db`.
+pub struct Store {
+    read_receipt: Stmt,
+    read_balance: Stmt,
+    insert_receipt: Stmt,
+    update_balance: Stmt,
+    db: Db,
+}
+
+// SAFETY: Access is serialized through Mutex<Store>, and SQLite NOMUTEX handles may move across threads.
+unsafe impl Send for Store {}
+
 struct Tx<'a> {
     db: &'a Db,
     active: bool,
@@ -120,7 +145,7 @@ impl<'a> Tx<'a> {
 
 impl Drop for Tx<'_> {
     fn drop(&mut self) {
-        if self.active {
+        if self.active && unsafe { sqlite3_get_autocommit(self.db.raw) } == 0 {
             let _ = self.db.exec("ROLLBACK");
         }
     }
@@ -191,7 +216,7 @@ impl Db {
     }
 }
 
-pub fn init_database(path: &str, recovery_stop: &str) -> Result<(), String> {
+pub fn init_database(path: &str, recovery_stop: &str) -> Result<Store, String> {
     let db = Db::open(path, 5000)?;
     let stmt = db.prepare("PRAGMA journal_mode=WAL")?;
     let rc = unsafe { sqlite3_step(stmt.raw) };
@@ -233,17 +258,35 @@ pub fn init_database(path: &str, recovery_stop: &str) -> Result<(), String> {
     if recovery_stop == "recovery_before_commit" {
         pause_at_barrier("recovery_before_commit");
     }
-    tx.commit()
+    tx.commit()?;
+    let read_receipt = db.prepare("SELECT sku, qty, response FROM receipts WHERE id=?")?;
+    let read_balance = db.prepare("SELECT stock, reserved, ledger FROM balance WHERE singleton=1")?;
+    let insert_receipt = db.prepare("INSERT INTO receipts VALUES (?, ?, ?, ?)")?;
+    let update_balance = db.prepare("UPDATE balance SET stock=?, reserved=?, ledger=? WHERE singleton=1")?;
+    Ok(Store {
+        read_receipt,
+        read_balance,
+        insert_receipt,
+        update_balance,
+        db,
+    })
 }
 
 pub fn checkout(
-    db_path: &str,
+    store: &std::sync::Mutex<Store>,
     order: Checkout,
     stop: &str,
     deadline: Instant,
     gate: impl Fn() -> Option<u16>,
 ) -> (u16, Vec<u8>) {
-    match checkout_inner(db_path, order, stop, deadline, gate) {
+    if Instant::now() >= deadline {
+        return (504, encode_error(504));
+    }
+    let guard = match store.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    match checkout_inner(&guard, order, stop, deadline, gate) {
         Ok(res) => res,
         Err(_) => {
             let status = if Instant::now() >= deadline { 504 } else { 503 };
@@ -253,14 +296,15 @@ pub fn checkout(
 }
 
 fn checkout_inner(
-    db_path: &str,
+    store: &Store,
     order: Checkout,
     stop: &str,
     deadline: Instant,
     gate: impl Fn() -> Option<u16>,
 ) -> Result<(u16, Vec<u8>), String> {
+    let db = &store.db;
     let remaining_ms = deadline.saturating_duration_since(Instant::now()).as_millis().min(c_int::MAX as u128) as c_int;
-    let db = Db::open(db_path, remaining_ms)?;
+    unsafe { sqlite3_busy_timeout(db.raw, remaining_ms.max(0)) };
     let checkpoint = |stage: &str| {
         if stop == stage {
             pause_at_barrier(stage);
@@ -268,14 +312,14 @@ fn checkout_inner(
     };
 
     checkpoint("before_begin");
-    let tx = Tx::begin_immediate(&db)?;
+    let tx = Tx::begin_immediate(db)?;
     checkpoint("after_begin");
     if let Some(status) = gate() {
         return Ok((status, encode_error(status)));
     }
 
-    let prior = read_receipt(&db, order.id)?;
-    let (stock, reserved, ledger) = read_balance(&db)?;
+    let prior = read_receipt(store, order.id)?;
+    let (stock, reserved, ledger) = read_balance(store)?;
 
     if let Some((prior_sku, prior_qty, response)) = prior {
         if prior_sku == order.sku && prior_qty == order.qty {
@@ -296,35 +340,37 @@ fn checkout_inner(
     let new_stock = stock - order.qty;
     let response = encode_receipt(order, amount, new_stock, reserved, new_ledger);
 
-    let insert = db.prepare("INSERT INTO receipts VALUES (?, ?, ?, ?)")?;
+    store.insert_receipt.reset();
     unsafe {
-        sqlite3_bind_int64(insert.raw, 1, order.id as i64);
-        sqlite3_bind_int64(insert.raw, 2, order.sku as i64);
-        sqlite3_bind_int64(insert.raw, 3, order.qty as i64);
+        sqlite3_bind_int64(store.insert_receipt.raw, 1, order.id as i64);
+        sqlite3_bind_int64(store.insert_receipt.raw, 2, order.sku as i64);
+        sqlite3_bind_int64(store.insert_receipt.raw, 3, order.qty as i64);
         sqlite3_bind_blob(
-            insert.raw,
+            store.insert_receipt.raw,
             4,
             response.as_ptr().cast(),
             response.len() as c_int,
             sqlite_transient(),
         );
     }
-    if unsafe { sqlite3_step(insert.raw) } != SQLITE_DONE {
+    let ins_rc = unsafe { sqlite3_step(store.insert_receipt.raw) };
+    store.insert_receipt.reset();
+    if ins_rc != SQLITE_DONE {
         return Err(db.errmsg());
     }
-    drop(insert);
     checkpoint("after_receipt");
 
-    let update = db.prepare("UPDATE balance SET stock=?, reserved=?, ledger=? WHERE singleton=1")?;
+    store.update_balance.reset();
     unsafe {
-        sqlite3_bind_int64(update.raw, 1, new_stock as i64);
-        sqlite3_bind_int64(update.raw, 2, reserved as i64);
-        sqlite3_bind_int64(update.raw, 3, new_ledger as i64);
+        sqlite3_bind_int64(store.update_balance.raw, 1, new_stock as i64);
+        sqlite3_bind_int64(store.update_balance.raw, 2, reserved as i64);
+        sqlite3_bind_int64(store.update_balance.raw, 3, new_ledger as i64);
     }
-    if unsafe { sqlite3_step(update.raw) } != SQLITE_DONE {
+    let upd_rc = unsafe { sqlite3_step(store.update_balance.raw) };
+    store.update_balance.reset();
+    if upd_rc != SQLITE_DONE {
         return Err(db.errmsg());
     }
-    drop(update);
     checkpoint("before_commit");
     if let Some(status) = gate() {
         return Ok((status, encode_error(status)));
@@ -334,35 +380,43 @@ fn checkout_inner(
     Ok((201, response))
 }
 
-fn read_receipt(db: &Db, id: u32) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
-    let stmt = db.prepare("SELECT sku, qty, response FROM receipts WHERE id=?")?;
+fn read_receipt(store: &Store, id: u32) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+    let stmt = &store.read_receipt;
+    stmt.reset();
     unsafe { sqlite3_bind_int64(stmt.raw, 1, id as i64) };
     let rc = unsafe { sqlite3_step(stmt.raw) };
-    if rc == SQLITE_DONE {
-        return Ok(None);
-    }
-    if rc != SQLITE_ROW {
-        return Err(db.errmsg());
-    }
-    let sku = unsafe { sqlite3_column_int64(stmt.raw, 0) } as u32;
-    let qty = unsafe { sqlite3_column_int64(stmt.raw, 1) } as u32;
-    let len = unsafe { sqlite3_column_bytes(stmt.raw, 2) } as usize;
-    let ptr = unsafe { sqlite3_column_blob(stmt.raw, 2) }.cast::<u8>();
-    let bytes = if len == 0 || ptr.is_null() {
-        Vec::new()
+    let result = if rc == SQLITE_DONE {
+        Ok(None)
+    } else if rc != SQLITE_ROW {
+        Err(store.db.errmsg())
     } else {
-        unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()
+        let sku = unsafe { sqlite3_column_int64(stmt.raw, 0) } as u32;
+        let qty = unsafe { sqlite3_column_int64(stmt.raw, 1) } as u32;
+        let len = unsafe { sqlite3_column_bytes(stmt.raw, 2) } as usize;
+        let ptr = unsafe { sqlite3_column_blob(stmt.raw, 2) }.cast::<u8>();
+        let bytes = if len == 0 || ptr.is_null() {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()
+        };
+        Ok(Some((sku, qty, bytes)))
     };
-    Ok(Some((sku, qty, bytes)))
+    stmt.reset();
+    result
 }
 
-fn read_balance(db: &Db) -> Result<(u32, u32, u64), String> {
-    let stmt = db.prepare("SELECT stock, reserved, ledger FROM balance WHERE singleton=1")?;
-    if unsafe { sqlite3_step(stmt.raw) } != SQLITE_ROW {
-        return Err("balance row missing".to_string());
-    }
-    let stock = unsafe { sqlite3_column_int64(stmt.raw, 0) } as u32;
-    let reserved = unsafe { sqlite3_column_int64(stmt.raw, 1) } as u32;
-    let ledger = unsafe { sqlite3_column_int64(stmt.raw, 2) } as u64;
-    Ok((stock, reserved, ledger))
+fn read_balance(store: &Store) -> Result<(u32, u32, u64), String> {
+    let stmt = &store.read_balance;
+    stmt.reset();
+    let rc = unsafe { sqlite3_step(stmt.raw) };
+    let result = if rc != SQLITE_ROW {
+        Err("balance row missing".to_string())
+    } else {
+        let stock = unsafe { sqlite3_column_int64(stmt.raw, 0) } as u32;
+        let reserved = unsafe { sqlite3_column_int64(stmt.raw, 1) } as u32;
+        let ledger = unsafe { sqlite3_column_int64(stmt.raw, 2) } as u64;
+        Ok((stock, reserved, ledger))
+    };
+    stmt.reset();
+    result
 }

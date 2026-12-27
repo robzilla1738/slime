@@ -21,7 +21,7 @@ Three zero-dependency runners implementing the `docs/v0.0.7-roadmap.md` scorecar
    - 10s sampling of active connections, OS threads, open FDs, resident/peak RSS, DB/WAL/SHM disk bytes (separate from memory), throughput, p50/p95/p99, and errors
    - Streaming `--jsonl` log plus final window comparison (`< 10%` retained RSS growth, zero net live FD/thread/connection leaks, full DB invariant & sampled receipt verification)
    - Note: unpaced 16-client traffic on fast hardware can write ~25–30 GiB over 2 hours; set `TMPDIR` to a roomy volume.
-   - Note on `run_shop_paired.py`: `slime_shop` logs JSON events to `stderr` (drained by the runner to avoid 64 KiB pipe deadlock) and holds a persistent SQLite connection; the existing `bench/v007/rust_shop/` opens/closes SQLite per request and logs errors only. Both differences are disclosed in the report metadata.
+   - Note on `run_shop_paired.py`: both `slime_shop` and `rust_shop` hold a persistent WAL+`synchronous=FULL` SQLite connection, and `bench/v007/shop/launcher.py` drains child `stderr` so verbose event logs never block on a 64 KiB pipe.
 
 ## Example Commands
 

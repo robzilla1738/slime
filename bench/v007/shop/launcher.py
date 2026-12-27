@@ -6,9 +6,11 @@ import select
 import shlex
 import subprocess
 import sys
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+import threading
 from typing import Iterator
 
 from model import DEFAULT_TIMEOUT_S
@@ -74,9 +76,10 @@ class ServerSpec:
 
 
 class RunningServer:
-    def __init__(self, proc: subprocess.Popen[str], port: int) -> None:
+    def __init__(self, proc: subprocess.Popen[str], port: int, stderr_tail: deque[str]) -> None:
         self.proc = proc
         self.port = port
+        self._stderr_tail = stderr_tail
 
     def wait_event(self, timeout_s: float = 10.0) -> str:
         if self.proc.stdout is None:
@@ -85,7 +88,7 @@ class RunningServer:
             raise TimeoutError(f"timed out waiting for server barrier event after {timeout_s}s")
         line = self.proc.stdout.readline()
         if not line:
-            stderr = self.proc.stderr.read() if self.proc.stderr else ""
+            stderr = "".join(self._stderr_tail)
             raise RuntimeError(f"server exited unexpectedly with code {self.proc.poll()}\n{stderr}")
         return line.strip()
 
@@ -126,7 +129,17 @@ def launch_server(
         text=True,
         env=env,
     )
-    server = RunningServer(proc, 0)
+    stderr_tail: deque[str] = deque(maxlen=64)
+
+    def _drain_stderr() -> None:
+        if proc.stderr is None:
+            return
+        for line in proc.stderr:
+            stderr_tail.append(line)
+
+    stderr_reader = threading.Thread(target=_drain_stderr, daemon=True)
+    stderr_reader.start()
+    server = RunningServer(proc, 0, stderr_tail)
     try:
         if recovery_stop == "none":
             line = server.wait_event()
@@ -136,8 +149,10 @@ def launch_server(
         if proc.poll() is None:
             proc.kill()
         proc.wait(timeout=5)
+        stderr_reader.join(timeout=1.0)
         raise
     finally:
         if proc.poll() is None:
             proc.kill()
         proc.wait(timeout=5)
+        stderr_reader.join(timeout=1.0)

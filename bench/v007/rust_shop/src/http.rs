@@ -4,9 +4,10 @@ use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::os::raw::{c_int, c_short, c_void};
 use std::os::unix::io::AsRawFd;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::db::checkout;
+use crate::db::{checkout, Store};
 use crate::json::{decode_checkout, encode_error};
 
 const MAX_HEADER_BYTES: usize = 8192;
@@ -60,7 +61,7 @@ fn is_disconnected(stream: &TcpStream) -> bool {
     false
 }
 
-pub fn serve_connection(mut stream: TcpStream, db_path: &str, stop: &str, timeout: Duration) {
+pub fn serve_connection(mut stream: TcpStream, store: &Mutex<Store>, stop: &str, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     let _ = stream.set_nodelay(true);
     let (method, path, body) = match parse_http(&mut stream, deadline) {
@@ -96,7 +97,7 @@ pub fn serve_connection(mut stream: TcpStream, db_path: &str, stop: &str, timeou
             None
         }
     };
-    let (status, payload) = checkout(db_path, order, stop, deadline, gate);
+    let (status, payload) = checkout(store, order, stop, deadline, gate);
     let _ = write_response(&mut stream, status, &payload, is_head);
 }
 
