@@ -1073,6 +1073,30 @@ static const char *outcome_name(uint8_t o) {
     }
 }
 
+/* Generated code sets this only across one synchronous DB entry point.
+ * Both names point into constant storage in the candidate executable. */
+typedef struct { const char *file, *func; uint32_t line, col; } db_site_t;
+static _Thread_local db_site_t s_db_site;
+
+void slime_runtime_db_site(const char *file, const char *func, uint32_t line, uint32_t col) {
+    s_db_site = (db_site_t){file, func, line, col};
+}
+
+static void write_db_site_locked(FILE *mem) {
+    const db_site_t site = s_db_site;
+    if (!site.file || !site.func || !site.line || !site.col ||
+        matches_deny_rule(site.file, strlen(site.file)) ||
+        matches_deny_rule(site.func, strlen(site.func))) {
+        fputs("null", mem);
+        return;
+    }
+    fprintf(mem, "{\"line\":%u,\"col\":%u,\"file\":", site.line, site.col);
+    json_escape_append(mem, site.file, strlen(site.file));
+    fputs(",\"func\":", mem);
+    json_escape_append(mem, site.func, strlen(site.func));
+    fputc('}', mem);
+}
+
 static void on_store_event(void *ctx, const slime_store_record_event_t *ev) {
     (void)ctx;
     if (!ev) return;
@@ -1158,8 +1182,9 @@ static void on_store_event(void *ctx, const slime_store_record_event_t *ev) {
     fputs("},\"request_id\":", mem);
     const char *rid = (s_active_req_id[0] != '\0') ? s_active_req_id : "native";
     json_escape_append(mem, rid, strlen(rid));
-    fprintf(mem, ",\"seq\":%llu,\"span\":null,\"task_id\":0}",
-        (unsigned long long)seq);
+    fprintf(mem, ",\"seq\":%llu,\"span\":", (unsigned long long)seq);
+    write_db_site_locked(mem);
+    fputs(",\"task_id\":0}", mem);
     fclose(mem);
     if (buf) push_frame_locked(ev->event_kind, buf, blen);
     pthread_mutex_unlock(&s_rec_mu);

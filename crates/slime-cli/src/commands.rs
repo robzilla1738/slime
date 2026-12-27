@@ -2249,12 +2249,13 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
     }).transpose()?;
     let mut emit_build = |options: &CodegenOptions| {
         let batches = compute.as_ref().map_or(&[][..], |c| c.batches.as_slice());
-        let mut emitted = slime_llvm::emit::emit_module_with_compute_and_barriers(
+        let mut emitted = slime_llvm::emit::emit_module_with_record_sites(
             &mir,
             options,
             req.debug.then_some(&sources),
             batches,
             req.fault_inject,
+            req.record.then_some(&sources),
         )
             .map_err(|error| error.to_string())?;
         // Multi-slice cartridges emit the primary object first. A secondary

@@ -1739,6 +1739,7 @@ fn read_sqlite_snapshot(db_path: &Path) -> Result<MemDb, String> {
 
 mod cancellation;
 mod heap;
+mod sites;
 
 fn send_http_request(
     interrupt: Option<&mut std::process::Child>,
@@ -2530,6 +2531,7 @@ fn prove_native_http_sql(
     let mut cleanup_failed = false;
     let mut split_commit = None;
     let mut cancelled_commit = None;
+    let mut candidate_events = None;
     let mut measured_heap = None;
     if needs_recording {
         let mut expected: Vec<&str> = reqs.iter().map(|r| r.0.as_str()).collect();
@@ -2561,6 +2563,7 @@ fn prove_native_http_sql(
                         Err(reason) => evidence_gap = Some(reason),
                     }
                 }
+                candidate_events = Some(capture);
                 Ok(stats)
             });
         match result {
@@ -2787,6 +2790,9 @@ fn prove_native_http_sql(
         emitted_test: None,
         extra_fields: BTreeMap::from([("candidate_sha256".into(), Json::s(&cand_sha))]),
     });
+    if let Some(events) = candidate_events {
+        sites::annotate(&mut final_report, &events);
+    }
     if let Some(heap) = measured_heap {
         final_report.extra_fields.insert("slime_heap".into(), heap.report());
     }

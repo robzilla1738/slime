@@ -196,6 +196,22 @@ pub fn emit_module_with_compute_and_barriers(
     batches: &[compute::Batch],
     fault_inject: bool,
 ) -> Result<EmittedModule, CodegenError> {
+    emit_module_with_record_sites(module, options, sources, batches, fault_inject, None)
+}
+
+#[path = "record_sites.rs"]
+mod record_sites;
+
+/// The recording map is independent of debug info. Regular builds pass None.
+pub fn emit_module_with_record_sites(
+    module: &Module,
+    options: &CodegenOptions,
+    sources: Option<&slime_diagnostics::SourceMap>,
+    batches: &[compute::Batch],
+    fault_inject: bool,
+    record_files: Option<&slime_diagnostics::SourceMap>,
+) -> Result<EmittedModule, CodegenError> {
+    let record_files = record_files.filter(|_| options.target == Target::Native);
     let mut explicit_roots: Vec<_> = options
         .wasm_exports
         .iter()
@@ -553,6 +569,9 @@ pub fn emit_module_with_compute_and_barriers(
         let _ = writeln!(out, "declare <16 x i8> @llvm.aarch64.neon.addp.v16i8(<16 x i8>, <16 x i8>)");
     }
     cap_emit::emit_declarations(&mut out, m, options.target, fault_inject);
+    if let Some(files) = record_files {
+        record_sites::declare(&mut out, m, files);
+    }
     let _ = writeln!(out);
 
     // Emit allocator ONLY if actually used (pure compute kernels stay tiny with zero allocator!).
@@ -780,6 +799,7 @@ pub fn emit_module_with_compute_and_barriers(
                 worker,
                 &workers,
                 fault_inject,
+                record_files,
             )?;
         }
         if let Some(start) = start {
@@ -3357,6 +3377,7 @@ struct FnEmitter<'a> {
     preheader_redirects: std::collections::HashSet<(u32, u32)>,
     outline_ctx: Option<OutlineCtx>,
     pub(crate) fault_inject: bool,
+    record_files: Option<&'a slime_diagnostics::SourceMap>,
 }
 
 struct OutlineCtx {
@@ -3424,6 +3445,7 @@ impl<'a> FnEmitter<'a> {
             preheader_redirects: std::collections::HashSet::new(),
             outline_ctx: None,
             fault_inject: false,
+            record_files: None,
         }
     }
 
@@ -5405,11 +5427,13 @@ impl<'a> FnEmitter<'a> {
 
                 let _ = writeln!(self.out, "{}:", l_done);
             }
-            Statement::CapabilityCall { cap, method, args, dst, .. } => {
-                if self.opts.target == Target::Native
-                    && self.emit_native_cap_call(cap, method, args, dst.as_ref())?
-                {
-                    return Ok(());
+            Statement::CapabilityCall { cap, method, args, dst, span, .. } => {
+                if self.opts.target == Target::Native {
+                    let site = cap == "Db" && (method != "barrier" || self.fault_inject)
+                        && self.begin_db_site(*span);
+                    let emitted = self.emit_native_cap_call(cap, method, args, dst.as_ref())?;
+                    if site { self.end_db_site(); }
+                    if emitted { return Ok(()); }
                 }
                 // Unresolved capability call traps cleanly with MissingCapability.
                 if self.opts.trap_mode == TrapMode::TrapSite {
@@ -8301,6 +8325,7 @@ impl<'a> FnEmitter<'a> {
             self.sources,
         );
         helper.fault_inject = self.fault_inject;
+        helper.record_files = self.record_files;
         helper.cloned_loop_blocks = plan.blocks.clone();
         helper.outline_ctx = Some(OutlineCtx {
             loop_blocks: plan.blocks.clone(),
@@ -8838,6 +8863,7 @@ fn emit_function(
     worker: Option<&task_failure::Workers>,
     all_workers: &task_failure::Workers,
     fault_inject: bool,
+    record_files: Option<&slime_diagnostics::SourceMap>,
 ) -> Result<(), CodegenError> {
     let ret_lty = llvm_type(m, &f.ret_ty);
     let ret_hdr = match sroa_enum_rets.get(&f.id) {
@@ -8955,6 +8981,7 @@ fn emit_function(
     );
     em.worker = cleanup.as_ref();
     em.fault_inject = fault_inject;
+    em.record_files = record_files;
     let loop_plans = if worker.is_none() && debug.is_none() && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3) {
         em.slice_dom.loop_plans.clone()
     } else {

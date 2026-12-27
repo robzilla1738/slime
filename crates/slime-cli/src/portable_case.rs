@@ -183,6 +183,7 @@ fn inspection(input: &[u8], run: &[u8], policy: &str, archive: &RequestArchive) 
                 ("sequence", Json::Uint(event.seq)),
                 ("request_id", Json::s(&event.request_id)),
                 ("kind", Json::s(event.kind.as_str())),
+                ("span", event.span.as_ref().map_or(Json::Null, |site| site.to_json())),
             ])
         })
         .collect();

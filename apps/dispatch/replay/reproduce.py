@@ -136,6 +136,18 @@ def run(slime, report_path=None, case=CASE):
                                     text=True, stdout=subprocess.PIPE)
             report = json.loads(result.stdout)
             if kind == "broken":
+                lines = (project / "dispatch.slime").read_text().splitlines()
+
+                def matches(site, function, operation):
+                    return (site["file"] == "dispatch.slime" and site["func"] == function
+                            and lines[site["line"] - 1][site["col"] - 1:].startswith(operation))
+
+                source = report["candidate_source"]
+                if not (matches(report["span"], "route", "tx.commit(")
+                        and source["transaction_outcomes"] == 1 and source["omitted_writes"] == 0
+                        and any(matches(w["span"], "reserve", "stmt.exec(") and w["changed_rows"] == 1
+                                for w in source["writes"])):
+                    raise RuntimeError(f"Incorrect candidate source context: {report}")
                 valid = (result.returncode == 1 and report["error_code"] == "E_DURABLE_MISMATCH"
                          and report["request_id"] == "reserve" and report["expected"] == 1
                          and report["actual"] == 2 and report["first_wrong_effect"]["column"] == "version"
@@ -184,7 +196,7 @@ def run(slime, report_path=None, case=CASE):
 
 
 if __name__ == "__main__":
-    installed = ROOT.parents[1] / "bin/slime"
+    installed = ROOT.parent.parent / "bin/slime"
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--slime", type=Path,
                         default=installed if installed.is_file() else ROOT / "target/release/slime")

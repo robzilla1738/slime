@@ -307,8 +307,8 @@ impl SpanRef {
     pub fn from_json(j: &Json) -> Option<Self> {
         Some(Self {
             file: j.get("file")?.as_str()?.to_owned(),
-            line: j.get("line")?.as_u64()? as u32,
-            col: j.get("col").and_then(Json::as_u64).unwrap_or(1) as u32,
+            line: u32::try_from(j.get("line")?.as_u64()?).ok()?,
+            col: u32::try_from(j.get("col").and_then(Json::as_u64).unwrap_or(1)).ok()?,
             func: j.get("func").and_then(Json::as_str).unwrap_or("").to_owned(),
         })
     }
