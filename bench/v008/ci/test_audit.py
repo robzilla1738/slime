@@ -109,6 +109,15 @@ class SyntheticAudit(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "digest"):
             audit.audit(self.manifest, "0" * 64, PLANNER)
 
+    def test_macos_short_load_is_not_hidden_by_selected_host(self):
+        # A docs-only prediction already retains the Mac runner. It still
+        # missed a failure if it would have omitted the W5 check on that host.
+        row = self.rows[50]
+        row["jobs"]["macos"].update(result="failure", failed_checks=["order-service"])
+        row["summary"]["result"] = "failure"
+        self.assertEqual(self.check()["misses"], {row["candidate"]: ["macos"]})
+        self.assertEqual(self.check(force=True)["misses"], {})
+
     def test_refusals(self):
         for label, mutate in [
             ("unpaired", lambda d, r: d["pairs"].pop()),

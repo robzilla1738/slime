@@ -18,7 +18,7 @@ from pathlib import Path
 # Whole Actions jobs are indivisible. A logical check can have multiple hosts.
 GROUPS = {
     "linux": set("compiler workspace wasm site docs editor linux-integration shop shop-recovery importer order-service perf wasm-linux".split()),
-    "macos": set("compiler workspace wasm site docs editor perf wasm-macos".split()),
+    "macos": set("compiler workspace wasm site docs editor shop importer order-service perf wasm-macos".split()),
     "windows-msvc": {"windows-msvc"},
     "wasm-determinism": {"wasm-determinism"},
 }
