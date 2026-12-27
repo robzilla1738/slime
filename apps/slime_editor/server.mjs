@@ -1,5 +1,6 @@
 // Single-user loopback editor. The command line chooses the project once.
 // Browser requests use file indexes, never paths or compiler arguments.
+import {isUtf8} from "node:buffer";
 import {spawn} from "node:child_process";
 import {createHash, randomUUID} from "node:crypto";
 import {accessSync, constants, closeSync, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, readSync,
@@ -127,7 +128,11 @@ function matchingEntry(path, fd) {
 
 function save(path, previous, text) {
   const current = readSource(path);
-  const {crlf} = decodeSource(current.bytes);
+  // The common LF case only needs validation. Avoid constructing a full
+  // second JS string for the saved copy while the edit is also resident.
+  const crlf = current.bytes.includes(13);
+  if (crlf) decodeSource(current.bytes); // reject mixed or lone carriage returns
+  else if (!isUtf8(current.bytes)) throw new Problem(422, "Choose a UTF-8 file.");
   if (digest(current.bytes) !== previous) throw new Problem(409, "Changed on disk. Copy your edits before reopening this file.");
   const output = crlf ? text.replaceAll("\n","\r\n") : text;
   if (Buffer.byteLength(output) > limit) throw new Problem(413, "Save exceeds the 256 KiB limit.");

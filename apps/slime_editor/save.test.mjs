@@ -104,7 +104,7 @@ test("save validates both snapshots and atomically replaces source", {timeout:15
   const crlf = "// first\r\n";
   const source = name => join(root, name, "lib.slime");
   const cases = [
-    "late-source", "late-stage", "large", "escaped",
+    "late-source", "late-stage", "large", "escaped", "endings",
     "stable", "contents", "identity", "permissions", "encoding", "sync-failure", "collision",
     "foreign-stage", "stage-only", "linked-stage", "edited-stage", "mode-stage",
   ];
@@ -277,6 +277,15 @@ test("save validates both snapshots and atomically replaces source", {timeout:15
     const dir = join(root, name);
     assert.deepEqual(readdirSync(dir), ["hard-link", "lib.slime"]);
     assert.equal(readFileSync(join(dir, "hard-link"), "utf8"), "// edited\n");
+  });
+
+  await t.test("save rejects invalid on-disk encodings even with the current digest", async () => {
+    for (const data of [Buffer.from([0xc0,0x80]), Buffer.from([0xf0,0x9f]),
+                        Buffer.from("one\ntwo\r\n"), Buffer.from("one\rtwo")]) {
+      writeFileSync(source("endings"), data);
+      assert.equal((await save("endings", version(data), "new text")).status, 422);
+      assert.deepEqual(readFileSync(source("endings")), data);
+    }
   });
 
   await t.test("interleaved bodies, exact UTF-8 capacity and shrinking saves", async () => {
