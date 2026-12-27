@@ -2174,7 +2174,10 @@ fn prove_native_http_sql(
     json: bool,
 ) -> Result<(i32, String), String> {
     let rec = archive.reconcile();
-    let covered_reqs: Vec<String> = rec.per_request.keys().cloned().collect();
+    let covered_reqs: Vec<&str> = archive.events.iter()
+        .filter(|event| event.kind == RunEventKind::RequestStart)
+        .map(|event| event.request_id.as_str())
+        .collect();
     let emit_rep = |mut r: DiagnosisReport| -> Result<(i32, String), String> {
         if archive_path.ends_with(".slimecase") {
             r.next_command = format!("slime test {archive_path} --offline --candidate {candidate_path} --json");
@@ -2191,7 +2194,7 @@ fn prove_native_http_sql(
         verdict: "inconclusive".into(),
         error_code: code.into(),
         exit_code: EXIT_INCONCLUSIVE,
-        request_id: covered_reqs.first().cloned(),
+        request_id: covered_reqs.first().map(|id| (*id).to_owned()),
         span: None,
         callers: Vec::new(),
         first_wrong_effect: None,
@@ -2200,7 +2203,7 @@ fn prove_native_http_sql(
         ownership: unknown_native_ownership(),
         missing_evidence: vec![gap],
         confidence_scope: Json::obj([
-            ("covered_requests", Json::Arr(covered_reqs.iter().map(Json::s).collect())),
+            ("covered_requests", Json::Arr(covered_reqs.iter().copied().map(Json::s).collect())),
             ("contract_checked", Json::Bool(false)),
             ("live_io", Json::Bool(false)),
             ("replay_mode", Json::s("isolated_loopback_sqlite")),
@@ -2262,6 +2265,17 @@ fn prove_native_http_sql(
             ));
         }
     }
+    if rec.gaps.iter().any(|gap| gap == "missing_input:transaction_ownership") {
+        return emit_rep(DiagnosisReport {
+            request_id: None,
+            ..make_inconclusive(
+                "E_INCONCLUSIVE_MISSING_INPUT",
+                "Concurrent HTTP requests share database effects without a recorded owner".into(),
+                "missing_input:transaction_ownership".into(),
+            )
+        });
+    }
+
     if !rec.complete || !rec.gaps.is_empty() {
         return emit_rep(make_inconclusive(
             "E_INCONCLUSIVE_TRUNCATED",

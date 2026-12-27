@@ -725,6 +725,58 @@ impl RequestArchive {
         })
     }
 
+    /// A native DB callback only sees the in-flight HTTP interval. Older
+    /// recordings guessed the last request ID, newer ones mark overlap.
+    /// Don't infer individual commits from either form of shared work.
+    fn shared_db_requests(&self) -> (bool, BTreeSet<&str>) {
+        if self.header.schema_id != "native_http_sql_v1" {
+            return (false, BTreeSet::new());
+        }
+        let mut active = 0usize;
+        let mut group = BTreeSet::new();
+        let mut uncertain = BTreeSet::new();
+        let mut shared = false;
+        let mut gap = false;
+        for event in &self.events {
+            match event.kind {
+                RunEventKind::RequestStart => {
+                    group.insert(event.request_id.as_str());
+                    active += 1;
+                }
+                RunEventKind::ResponseSent => {
+                    active = active.saturating_sub(1);
+                    if active == 0 {
+                        if shared {
+                            uncertain.extend(group.iter().copied());
+                        }
+                        group.clear();
+                        shared = false;
+                    }
+                }
+                _ => {
+                    let labeled = event.payload.get("request_scope").and_then(Json::as_str)
+                        == Some("overlap");
+                    if labeled
+                        || (group.len() > 1
+                            && matches!(
+                                event.kind,
+                                RunEventKind::TxPrestate
+                                    | RunEventKind::TxCommitIntent
+                                    | RunEventKind::TxOutcome
+                            ))
+                    {
+                        shared = true;
+                        gap = true;
+                    }
+                }
+            }
+        }
+        if shared {
+            uncertain.extend(group.iter().copied());
+        }
+        (gap, uncertain)
+    }
+
     /// Reconcile durable request outcomes and gaps after normal completion or mid-log crash.
     pub fn reconcile(&self) -> ReconcileReport {
         let mut gaps = Vec::new();
@@ -804,8 +856,16 @@ impl RequestArchive {
             }
         }
 
+        let (ownership_gap, shared) = self.shared_db_requests();
+        if ownership_gap {
+            gaps.push("missing_input:transaction_ownership".to_owned());
+        }
         let mut per_request = BTreeMap::new();
         for req in seen_reqs {
+            if shared.contains(req.as_str()) {
+                per_request.insert(req, "unknown_transaction_owner".to_owned());
+                continue;
+            }
             let status = match (
                 intents.contains(&req),
                 outcomes.get(&req).map(String::as_str),

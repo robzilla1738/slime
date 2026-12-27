@@ -191,7 +191,10 @@ static int s_frame_full = 0;
 static size_t s_frame_budget = SLIME_REC_MAX_BYTES;
 static char s_out_path[1024];
 static char s_incomplete_reason[128];
-static char s_active_req_id[128];
+/* A synchronous database callback has no connection ID. If requests
+ * overlap, don't assign any shared work to the last arrival. */
+static size_t s_active_requests;
+static const char *s_sole_request;
 static int s_saw_http = 0;
 static uint64_t s_http_req_counter = 0u;
 
@@ -203,6 +206,8 @@ typedef struct {
     size_t rx_cap;
     int rx_overflow;
     int req_emitted;
+    int active;
+    int reusable;
     int private_target;
     int peer_eof;
     uint8_t *tx;
@@ -1037,7 +1042,8 @@ void slime_runtime_record_init(int argc, char **argv) {
     s_rec_dropped_bytes = 0u;
     s_rec_bytes = 0u;
     s_incomplete_reason[0] = '\0';
-    s_active_req_id[0] = '\0';
+    s_active_requests = 0;
+    s_sole_request = NULL;
     s_saw_http = 0;
     s_http_req_counter = 0u;
     memset(s_conns, 0, sizeof(s_conns));
@@ -1356,10 +1362,32 @@ static void write_redacted_body_locked(json_buf *mem, const uint8_t *body, size_
     json_char(mem, '"');
 }
 
+static void end_request_locked(rec_conn_t *c) {
+    if (!c->active) return;
+    c->active = 0;
+    if (--s_active_requests == 0) s_sole_request = NULL;
+}
+
+static void http_gap_locked(const char *reason) {
+    if (s_rec_complete) snprintf(s_incomplete_reason, sizeof(s_incomplete_reason), "%s", reason);
+    s_rec_complete = 0;
+    s_rec_dropped_events++;
+}
+
+/* Reset message identity, privacy flags, EOF and per-request heap counters.
+ * The socket and the two bounded buffer allocations survive keep-alive. */
+static void next_request_locked(rec_conn_t *c) {
+    *c = (rec_conn_t){
+        .used = 1, .handle = c->handle,
+        .rx = c->rx, .rx_cap = c->rx_cap,
+        .tx = c->tx, .tx_cap = c->tx_cap,
+    };
+}
+
 void slime_runtime_record_net_accept(uint64_t handle) {
     pthread_mutex_lock(&s_rec_mu);
     if (!s_rec_enabled) { pthread_mutex_unlock(&s_rec_mu); return; }
-    (void)find_or_alloc_conn_locked(handle, 1);
+    if (!find_or_alloc_conn_locked(handle, 1)) http_gap_locked("connection_limit_exceeded");
     emit_handle_event_locked(SLIME_EV_HANDLE_OPEN, "HandleOpen", handle, "", "{\"handle_kind\":\"NetConn\"}");
     pthread_mutex_unlock(&s_rec_mu);
 }
@@ -1377,7 +1405,12 @@ void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n
         pthread_mutex_unlock(&s_rec_mu);
         return;
     }
-    if (!c || c->req_emitted) { pthread_mutex_unlock(&s_rec_mu); return; }
+    if (!c || (c->req_emitted && !(c->resp_emitted && c->reusable))) {
+        http_gap_locked(c ? "unsupported_http_overlap" : "connection_limit_exceeded");
+        pthread_mutex_unlock(&s_rec_mu);
+        return;
+    }
+    if (c->resp_emitted) next_request_locked(c);
     conn_append_buf_locked(&c->rx, &c->rx_len, &c->rx_cap, &c->rx_overflow, buf, n);
     if (c->rx_overflow) {
         c->req_emitted = 1;
@@ -1486,8 +1519,10 @@ void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n
     }
     c->req_emitted = 1;
     s_saw_http = 1;
-    strncpy(s_active_req_id, c->req_id, sizeof(s_active_req_id) - 1u);
-    s_active_req_id[sizeof(s_active_req_id) - 1u] = '\0';
+    c->reusable = exact && c->rx_len == hlen + (size_t)clen && !c->resp_emitted;
+    if (!c->reusable) http_gap_locked("ambiguous_request_framing");
+    c->active = 1;
+    s_sole_request = ++s_active_requests == 1 ? c->req_id : NULL;
     if (pbuf) {
 #ifdef SLIME_RECORD_HEAP
         c->heap_window = exact && c->rx_len == hlen + (size_t)clen && !c->resp_emitted;
@@ -1504,13 +1539,19 @@ void slime_runtime_record_net_write(uint64_t handle, const uint8_t *buf, size_t 
     pthread_mutex_lock(&s_rec_mu);
     if (!s_rec_enabled || n == 0u || !buf) { pthread_mutex_unlock(&s_rec_mu); return; }
     rec_conn_t *c = find_or_alloc_conn_locked(handle, 1);
-    if (!c || c->resp_emitted) { pthread_mutex_unlock(&s_rec_mu); return; }
+    if (!c || c->resp_emitted) {
+        http_gap_locked(c ? "unsupported_response_overlap" : "connection_limit_exceeded");
+        pthread_mutex_unlock(&s_rec_mu);
+        return;
+    }
     conn_append_buf_locked(&c->tx, &c->tx_len, &c->tx_cap, &c->tx_overflow, buf, n);
     if (c->tx_overflow) {
 #ifdef SLIME_RECORD_HEAP
         c->heap_window = 0;
 #endif
         c->resp_emitted = 1;
+        c->reusable = 0;
+        end_request_locked(c);
         s_rec_complete = 0;
         s_rec_dropped_events++;
         strncpy(s_incomplete_reason, "http_tx_limit_exceeded", sizeof(s_incomplete_reason) - 1u);
@@ -1547,6 +1588,11 @@ void slime_runtime_record_net_write(uint64_t handle, const uint8_t *buf, size_t 
     c->heap_window = 0;
 #endif
     c->resp_emitted = 1;
+    if (!exact || c->tx_len != hlen + (size_t)clen || status < 200 || status > 599 || !c->req_emitted) {
+        c->reusable = 0;
+        http_gap_locked("ambiguous_response_framing");
+    }
+    end_request_locked(c);
     if (pbuf) {
         emit_handle_event_locked(SLIME_EV_RESPONSE_SENT, "ResponseSent", handle, c->req_id, pbuf);
         free(pbuf);
@@ -1564,9 +1610,7 @@ void slime_runtime_record_net_close(uint64_t handle) {
     }
     emit_handle_event_locked(SLIME_EV_HANDLE_CLOSE, "HandleClose", handle, rid, "{\"handle_kind\":\"NetConn\"}");
     if (c) {
-        if (s_active_req_id[0] != '\0' && strcmp(s_active_req_id, c->req_id) == 0) {
-            s_active_req_id[0] = '\0';
-        }
+        end_request_locked(c);
         free(c->rx);
         free(c->tx);
         memset(c, 0, sizeof(*c));
@@ -1687,8 +1731,10 @@ static void on_store_event(void *ctx, const slime_store_record_event_t *ev) {
             write_slmb_tables_json_locked(mem, ev->payload, ev->payload_len);
         }
     }
+    if (s_active_requests && !s_sole_request)
+        json_text(mem, ",\"request_scope\":\"overlap\"");
     json_text(mem, "},\"request_id\":");
-    const char *rid = (s_active_req_id[0] != '\0') ? s_active_req_id : "native";
+    const char *rid = !s_active_requests ? "native" : (s_sole_request ? s_sole_request : "");
     json_escape_append(mem, rid, strlen(rid));
     json_text(mem, ",\"seq\":");
     json_uint(mem, seq);

@@ -44,8 +44,19 @@ def check_retention(binary, out, policy):
 def check(slime, out):
     source = ROOT / "runtime/slime-rt-record/test_runtime_policy.c"
     test = out / "check-policy"
-    subprocess.run(["cc", "-std=c11", "-O2", "-pthread", source, "-o", test], check=True)
+    subprocess.run(["cc", "-std=c11", "-O2", "-pthread", "-DSLIME_RECORD_HEAP", source, "-o", test], check=True)
     subprocess.run([test], cwd=out, check=True, timeout=10)
+
+    for name in ("keepalive", "pipeline"):
+        archive = out / f"{name}.slimerun"
+        subprocess.run([test, archive.name], cwd=out, check=True, timeout=10)
+        header, frames = inspect(archive)
+        if name == "pipeline":
+            assert not header["complete"] and header["incomplete_reason"] == "unsupported_http_overlap"
+            continue
+        assert header["complete"] and not header["dropped_events"]
+        assert [f["path"] for f in frames if "path" in f] == ["/first", "/parallel", "/second"]
+        assert [f["http_copies"]["bytes"] for f in frames if "status" in f] == [37, 37, 11]
 
     binary = build(slime, out / "register", (HERE / "service.slime").read_text())
     policy = out / "policy.toml"

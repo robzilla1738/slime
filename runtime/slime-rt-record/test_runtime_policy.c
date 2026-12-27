@@ -31,12 +31,71 @@ static void check_json(void) {
     assert(!denied_label_locked("label", 5));
     assert(parse_policy("deny_fields = [\"label\"]"));
     assert(denied_label_locked("label", 5));
-    assert(!denied_label_locked("other", 5));
+    /* Collision on the same cache slot and length must still check bytes. */
+    assert(fnv1a64((const uint8_t *)"label", 5) % 64 == fnv1a64((const uint8_t *)"x0002", 5) % 64);
+    assert(!denied_label_locked("x0002", 5));
+    assert(denied_label_locked("label", 5));
     assert(denied_label_locked("LABEL", 5));
     clear_strings(&s_extra_deny, &s_extra_deny_len, &s_extra_deny_cap);
 }
 
-int main(void) {
+#ifdef SLIME_RECORD_HEAP
+static void request_part(uint64_t id, const char *data) {
+    slime_runtime_record_net_read(id, (const uint8_t *)data, strlen(data));
+}
+
+static void response_parts(uint64_t id) {
+    const char *header = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{";
+    slime_runtime_record_net_write(id, (const uint8_t *)header, strlen(header));
+    slime_runtime_record_net_write(id, (const uint8_t *)"}", 1);
+}
+
+static void check_keepalive(const char *output, int pipelined) {
+    char *args[] = {"probe", "--record-out", (char *)output};
+    slime_runtime_record_init(3, args);
+    assert(s_rec_enabled);
+    const char *next = "GET /second HTTP/1.1\r\nHost: local\r\n\r\n";
+    slime_runtime_record_net_accept(101);
+    request_part(101, "POST /first HTTP/1.1\r\nX-Request-Id: alpha\r\nContent-Length: 2\r\n\r\n{");
+    assert(!s_active_requests);
+    request_part(101, "}");
+    assert(s_active_requests == 1 && !strcmp(s_sole_request, "alpha"));
+    if (pipelined) {
+        request_part(101, next);
+        assert(!s_rec_complete && s_rec_dropped_events);
+    } else {
+        slime_runtime_record_net_accept(102);
+        request_part(102, "GET /parallel HTTP/1.1\r\nX-Request-Id: beta\r\n\r\n");
+        assert(s_active_requests == 2 && !s_sole_request);
+        slime_runtime_record_http_copy(37);
+        response_parts(102);
+        assert(s_active_requests == 1 && !s_sole_request);
+        slime_runtime_record_net_close(102);
+    }
+    response_parts(101);
+    assert(!s_active_requests && !s_sole_request);
+    if (!pipelined) {
+        request_part(101, next);
+        assert(s_active_requests == 1 && !strcmp(s_sole_request, "req_1"));
+        slime_runtime_record_http_copy(11);
+        response_parts(101);
+        assert(s_rec_complete && !s_active_requests);
+    }
+    slime_runtime_record_net_close(101);
+}
+
+#endif
+int main(int argc, char **argv) {
+#ifdef SLIME_RECORD_HEAP
+    if (argc == 2) {
+        assert(unsetenv("SLIME_RECORD_POLICY") == 0);
+        check_keepalive(argv[1], !strcmp(argv[1], "pipeline.slimerun"));
+        return 0;
+    }
+#else
+    (void)argc;
+    (void)argv;
+#endif
     check_json();
     char *args[] = {"probe", "--record-out", "prior.slimerun"};
     assert(unsetenv("SLIME_RECORD_POLICY") == 0);

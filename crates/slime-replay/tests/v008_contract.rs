@@ -448,3 +448,53 @@ fn optional_gets_require_an_explicit_successful_route_and_complete_socket() -> R
     );
     Ok(())
 }
+
+#[test]
+fn overlapping_native_transactions_have_no_invented_owner() {
+    use slime_replay::{
+        mini_json::Json, RequestArchive, RequestEvent, RequestHeader, RunEventKind,
+    };
+    use RunEventKind::{RequestStart, ResponseSent, TxOutcome};
+    let mut archive = RequestArchive::new(RequestHeader {
+        schema_id: "native_http_sql_v1".into(),
+        ..Default::default()
+    });
+    let event = |seq, kind, id: &str| RequestEvent {
+        seq,
+        kind,
+        task_id: 0,
+        request_id: id.into(),
+        handle: None,
+        monotonic_ns: None,
+        span: None,
+        callers: vec![],
+        payload: Json::obj([("outcome", Json::s("committed"))]),
+    };
+    archive.events = vec![
+        event(1, RequestStart, "A"),
+        event(2, RequestStart, "B"),
+        event(3, ResponseSent, "B"),
+        event(4, TxOutcome, "B"),
+        event(5, ResponseSent, "A"),
+        event(6, RequestStart, "C"),
+        event(7, TxOutcome, "C"),
+        event(8, ResponseSent, "C"),
+    ];
+    for marked in [false, true] {
+        if marked {
+            let tx = &mut archive.events[3];
+            tx.request_id.clear();
+            tx.payload = Json::obj([
+                ("outcome", Json::s("committed")),
+                ("request_scope", Json::s("overlap")),
+            ]);
+        }
+        let report = archive.reconcile();
+        assert!(!report.complete);
+        assert_eq!(report.gaps, ["missing_input:transaction_ownership"]);
+        for id in ["A", "B"] {
+            assert_eq!(report.per_request[id], "unknown_transaction_owner");
+        }
+        assert_eq!(report.per_request["C"], "committed");
+    }
+}
