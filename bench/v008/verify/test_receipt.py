@@ -72,6 +72,11 @@ class Evidence(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "selection.jsonl"
             rows = []
+            inputs = [
+                "f7b85dd192050bcdd5f52ad39507904c1388c357481daa99d335d3f3f446b1f3",
+                "22d251cb7e4909ef76a609bbdb8687c220b10e74cc475e9a55dc7aef9af1d3d4",
+                "b3d41f60d14afd947cfcb2adb73e0f430d59ca8063d2d85ed32e800bc5215fbe",
+            ]
             for i, (kind, path_name, digest, failures) in enumerate([
                 ("graph", "src/lib.slime",
                  "f08c4d898b7cfee4847b062f1d9d9d9243b88a5b04fa9bb6391c41fac48c6f76", []),
@@ -83,7 +88,7 @@ class Evidence(unittest.TestCase):
                 observed = dict(fresh=failures, selected=failures, reused=["constant"] if i else [],
                                 tests=["constant", "input"] + [f"price {j}" for j in range(9)])
                 rows.append(dict(i=i, generation=i+1, kind=kind, path=path_name, hash=digest,
-                                 failures=failures, observed=observed))
+                                 failures=failures, observed=observed, inputs=inputs[i], revision=f"{i:064x}"))
             stats = dict(edits=2, matched=3, seed=8401, compiler="binary", restarts=0,
                          diagnostics=0, failures=3, executed=31, reused=2)
 
@@ -92,7 +97,13 @@ class Evidence(unittest.TestCase):
                 receipt.history(path, 2, 8401, "binary")
 
             check(rows + [stats])
-            for edit in (dict(hash="a"*64), dict(i=True), dict(generation=1), dict(failures=[]),
+            # Preserve all totals while moving reuse to the cold baseline.
+            cold = dict(rows[0], observed=dict(rows[0]["observed"], reused=["constant"]))
+            executed = dict(rows[1], observed=dict(rows[1]["observed"], reused=[]))
+            with self.assertRaises(ValueError):
+                check([cold, executed, rows[2], stats])
+            for edit in (dict(inputs=inputs[0]), dict(revision=rows[0]["revision"]),
+                         dict(revision=""), dict(hash="a"*64), dict(i=True), dict(generation=1), dict(failures=[]),
                          dict(observed=dict(rows[1]["observed"], selected=[])),
                          dict(observed=dict(rows[1]["observed"], reused=["price 4"]))):
                 with self.subTest(edit=edit), self.assertRaises(ValueError):
@@ -101,6 +112,46 @@ class Evidence(unittest.TestCase):
                             rows + [dict(stats, reused=1)], rows + [dict(stats, matched=2)], rows + [dict(stats, compiler="other")]):
                 with self.assertRaises(ValueError):
                     check(altered)
+
+    def test_history_reuse_and_restoration(self):
+        from itertools import islice
+        from selection_evidence import audit, edits
+
+        rows = []
+        generation = failures = executions = 0
+        for i, (edit, tests) in enumerate(islice(edits(8401), 12)):
+            generation = 1 if i == 5 else generation + 1
+            failed = edit["failures"]
+            if failed is None:
+                observed = dict(fresh=["E0301"], selected=["E0301"])
+            else:
+                # The diagnostic did not publish a test plan, so the restored
+                # graph at 8 may reuse a previously successful price.
+                reused = ["price 4"] if i == 8 else ["constant"] if i else []
+                observed = dict(fresh=failed, selected=failed, tests=sorted(tests), reused=reused)
+                failures += len(failed)
+                executions += len(tests) - len(reused)
+            rows.append(dict(edit, i=i, generation=generation, observed=observed,
+                             revision=f"{0 if i in (6, 8, 10) else i:064x}"))
+        stats = dict(compiler="binary", seed=8401, edits=11, matched=12, restarts=1,
+                     diagnostics=1, failures=failures, executed=executions, reused=10)
+
+        def check(records):
+            audit(iter(records + [stats]), 11, 8401, "binary")
+
+        check(rows)
+        # Keep the total reuse count unchanged. Restoring an asset, a
+        # dependency or a private edit must rerun its previous failures.
+        for i, name in [(5, "input"), (6, "price 1"), (10, "price 4"), (11, "price 0")]:
+            bad = rows.copy()
+            bad[i] = dict(rows[i], observed=dict(rows[i]["observed"], reused=[name]))
+            with self.subTest(edit=i), self.assertRaisesRegex(ValueError, f"edit {i}"):
+                check(bad)
+        for i in (6, 7, 8, 10):
+            bad = rows.copy()
+            bad[i] = dict(rows[i], revision=rows[1]["revision"] if i == 7 else "e"*64)
+            with self.subTest(edit=i), self.assertRaisesRegex(ValueError, f"edit {i}"):
+                check(bad)
 
     @staticmethod
     def heap(service, source, ids):

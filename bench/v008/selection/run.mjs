@@ -100,6 +100,14 @@ for (const dir of [live, cold]) {
   stage(dir, asset, "A");
 }
 
+// Compare all five logical inputs after each result, including unchanged
+// manifests and dependency bytes. The two roots must stay independent.
+const files = [main, leaf, asset, "slime.toml", "fees/slime.toml"].sort();
+function snapshot(dir) {
+  return hash(files.map(path => path + "\0" + hash(readFileSync(join(dir, path))) + "\n").join(""));
+}
+const byRevision = new Map(), bySnapshot = new Map();
+let previousPasses = new Set();
 let proc, lines, generation, i = 0;
 const summary = {compiler, seed, edits: count, restarts: 0, failures: 0, diagnostics: 0, reused: 0, executed: 0};
 async function interrupt() {
@@ -122,6 +130,7 @@ try {
     });
     assert.equal(result.status, Number(failures === null || failures.length > 0), result.stderr);
     const fresh = JSON.parse((result.stdout || result.stderr).trim().replace(/^error: /, ""));
+    const inputs = snapshot(cold);
     stage(live, path, bytes);
     if (!proc) {
       proc = spawn(binary, [...args, "--watch", "--reuse"], {
@@ -135,6 +144,13 @@ try {
     assert(!line.done, "watch ended before publishing " + kind);
     const selected = JSON.parse(line.value);
     assert.equal(selected.generation, ++generation);
+    assert.equal(snapshot(live), inputs, "cold and resident input trees differ");
+    const revision = failures === null ? selected.observed_revision : selected.revision;
+    assert.match(revision, /^[0-9a-f]{64}$/);
+    assert.equal(byRevision.get(revision) ?? inputs, inputs, "stale revision");
+    assert.equal(bySnapshot.get(inputs) ?? revision, revision, "unstable revision");
+    byRevision.set(revision, inputs);
+    bySnapshot.set(inputs, revision);
     let observed;
     if (failures === null) {
       assert(Array.isArray(fresh) && fresh.length > 0);
@@ -144,6 +160,12 @@ try {
       summary.diagnostics++;
     } else {
       assert.equal(selected.event, "tests");
+      assert.equal(selected.mode, "reuse");
+      assert.equal(selected.backend, "vm");
+      assert.equal(fresh.backend, "vm");
+      assert.equal(fresh.failed, failures.length);
+      assert.equal(selected.passed, fresh.tests.length - failures.length);
+      assert.equal(fresh.passed, selected.passed);
       assert.equal(fresh.executed, fresh.tests.length);
       assert.equal(fresh.reused, 0);
       assert.deepEqual(fresh.tests.filter(t => !t.passed).map(t => t.name).sort(), failures.sort());
@@ -151,7 +173,15 @@ try {
       assert.equal(selected.failed, failures.length);
       assert.equal(selected.executed + selected.reused, fresh.tests.length);
       assert.equal(selected.reused, selected.tests.filter(t => t.reused).length);
-      assert(!selected.tests.some(t => !t.passed && (t.reused || t.would_reuse)));
+      for (const test of selected.tests) {
+        assert.equal(typeof test.passed, "boolean");
+        assert.equal(test.reused, test.reason === "unchanged_pass");
+        assert.equal(test.would_reuse, test.reused);
+        if (test.reused) assert(test.passed && previousPasses.has(test.name), "no prior pass for " + test.name);
+      }
+      // A diagnostic has no test plan. A completed failing execution does,
+      // and its failures must run again on repair.
+      previousPasses = new Set(selected.tests.filter(t => t.passed).map(t => t.name));
       const failed = result => result.tests.filter(t => !t.passed).map(t => t.name).sort();
       observed = {fresh: failed(fresh), selected: failed(selected),
         tests: fresh.tests.map(t => t.name).sort(),
@@ -160,7 +190,7 @@ try {
       summary.reused += selected.reused;
       summary.executed += selected.executed;
     }
-    console.log(JSON.stringify({i, kind, path, hash: hash(bytes), generation, failures, observed}));
+    console.log(JSON.stringify({i, kind, path, hash: hash(bytes), generation, failures, observed, inputs, revision}));
     if (i++ === count) break;
   }
   assert.equal(hash(readFileSync(binary)), compiler);
