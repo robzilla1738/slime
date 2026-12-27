@@ -1300,7 +1300,7 @@ fn run_writer(
                 }
             }
         } else {
-            // POST /import (single write tx, with group-commit batching when fault_mode == 0).
+            // POST /import (one write transaction per batch).
             if fault_mode == 4u32 {
                 let pc = query_page_count(conn, max_dl)
                 if pc > 0i64 {
@@ -1319,7 +1319,7 @@ fn run_writer(
                 match conn.begin_tx(tx_dl) {
                     Ok(tx) => {
                         let first_dl = first.deadline_ns
-                        if fault_mode == 1u32 {
+                        if fault_mode == 1u32 || fault_mode == 6u32 {
                             fault_pause_at(db_base.as_str())
                         }
                         let _ = conn.set_busy_deadline(first_dl)
@@ -1330,10 +1330,10 @@ fn run_writer(
                         let mut staged_deadline = max_dl
                         let mut batch_failed_storage = false
 
-                        // Collect consecutive queued imports only in normal mode (fault_mode == 0).
+                        // Collect queued imports in normal mode and at the two batch barriers.
                         let mut batch: Vec<WriterJob> = Vec.new()
                         batch.push(first)
-                        if fault_mode == 0u32 {
+                        if fault_mode == 0u32 || fault_mode == 6u32 {
                             let mut draining = true
                             while draining && batch.len() < 64usize {
                                 match job_ch.recv_state() {
@@ -1408,6 +1408,12 @@ fn run_writer(
                         }
                         if fault_mode == 2u32 {
                             fault_pause_at(db_base.as_str())
+                        } else if fault_mode == 6u32 && staged_jobs != 0u64 && (staged_jobs & (staged_jobs - 1u64)) != 0u64 {
+                            // Only announce this barrier when at least two distinct
+                            // job slots staged successful operations in this tx.
+                            let mut stage = String.from(db_base.as_str())
+                            stage.push_str(".staged")
+                            fault_pause_at(stage.as_str())
                         }
                         let _ = conn.set_busy_deadline(first_dl)
                         // A disconnect can arrive after the last SQL statement.
@@ -2023,6 +2029,7 @@ fn parse_fault_mode(s: str) -> u32 {
     else if s == "lost" { 3u32 }
     else if s == "full" { 4u32 }
     else if s == "split" { 5u32 }
+    else if s == "batch" { 6u32 }
     else { 0u32 }
 }
 

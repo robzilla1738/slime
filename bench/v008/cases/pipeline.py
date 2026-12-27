@@ -202,6 +202,78 @@ def queued(binary, folder):
     durable(db, [A])
 
 
+BATCH_CASES = ("commit", "cancel-first", "cancel-last", "kill")
+
+
+def shared_batch(binary, folder, case):
+    """Observe both sides of a shared writer transaction, including a lost member."""
+    db = folder / f"batch-{case}.sqlite"
+    archive = db.with_suffix(".slimerun") if case == "commit" else None
+    with service(binary, db, "batch", archive, kill=case == "kill", capacity=2) as (proc, port), \
+            connect(port) as first, connect(port) as last:
+        first.sendall(request(A))
+        paused(db)
+        last.sendall(request(B))
+        advance(port, 3)
+        with connect(port) as probe, probe.makefile("rb") as rejected:
+            probe.sendall(request(C))
+            receive(rejected, "full batch", b'{"error":"queue_full"}', 429)
+        Path(str(db) + ".resume").touch()
+        paused(str(db) + ".staged")
+        durable(db, [], folder / f"batch-{case}-before.sqlite")
+        if case == "kill":
+            proc.kill()
+            proc.wait(timeout=5)
+        else:
+            if case.startswith("cancel-"):
+                cancelled, survivor = (first, last) if case == "cancel-first" else (last, first)
+                disconnect(cancelled)
+            Path(str(db) + ".staged.resume").touch()
+            if case == "commit":
+                with first.makefile("rb") as a, last.makefile("rb") as b:
+                    receipt(a, A)
+                    receipt(b, B)
+            else:
+                with survivor.makefile("rb") as reader:
+                    receive(reader, "aborted sibling", b'{"error":"batch_cancelled"}', 503)
+    durable(db, [A, B] if case == "commit" else [], folder / f"batch-{case}-after.sqlite")
+    with service(binary, db, "none") as (_, port), connect(port) as sock, sock.makefile("rb") as reader:
+        sock.sendall(request(RETRY) + request(B))
+        receipt(reader, RETRY)
+        receipt(reader, B)
+    durable(db, [A, B])
+
+
+def verify_shared(folder):
+    for case in BATCH_CASES:
+        durable(folder / f"batch-{case}-before.sqlite", [])
+        durable(folder / f"batch-{case}-after.sqlite", [A, B] if case == "commit" else [])
+        durable(folder / f"batch-{case}.sqlite", [A, B])
+    events = list(frames((folder / "batch-commit.slimerun").read_bytes()))
+    # Health probes and a rejected import are also on the wire. They
+    # must not produce additional commits or affect the receipt delta.
+    transactions = list(w5_transactions(events))
+    require(len(transactions) == 1, "expected exactly one shared commit")
+    tx, before, snapshot = transactions[0]
+    compare_tables(before, [], False)
+    require(len(snapshot) == 3, "wrong batch snapshot table count")
+    compare_tables({t["table"]: rows(t) for t in snapshot}, [A, B], False)
+    intent, = [e for e in events if e["kind_name"] == "TxCommitIntent"]
+    require(packed(intent) == tx and intent["request_id"] == ""
+            and intent["payload"].get("request_scope") == "overlap", "false sole owner")
+    connections = set()
+    for item in A, B:
+        start, reply = [e for e in events if e["kind_name"] in ("RequestStart", "ResponseSent")
+                        and e["request_id"] == item[0]]
+        body, _, result = exchange(item)
+        require(start["kind_name"] == "RequestStart" and start["payload"]["body"].encode() == body
+                and reply["kind_name"] == "ResponseSent" and reply["payload"]["body"].encode() == result
+                and packed(start) == packed(reply) and start["seq"] < intent["seq"] < reply["seq"],
+                "shared batch wire order or receipt mismatch")
+        connections.add(packed(start))
+    require(len(connections) == 2, "shared batch must use two socket generations")
+
+
 def pipeline(binary, folder):
     db, archive = folder / "pipeline.sqlite", folder / "pipeline.slimerun"
     with service(binary, db, "pause", archive) as (_, port):
@@ -333,6 +405,7 @@ def gap(slime, archive, reason):
 def verify(slime, binary, folder):
     archive = folder / "pipeline.slimerun"
     verify_archive(archive)
+    verify_shared(folder)
     durable(folder / "queued.sqlite", [A])
     durable(folder / "limit.sqlite", [A])
     require(json.loads((folder / "inputs.json").read_bytes(), object_pairs_hook=unique) ==
@@ -369,6 +442,8 @@ def run(slime, binary, folder):
     connection_limit(binary, folder)
     pressure(binary, folder)
     queued(binary, folder)
+    for case in BATCH_CASES:
+        shared_batch(binary, folder, case)
     for fault in ("pause", "uncommitted"):
         cancel(binary, folder, fault)
     verify(slime, binary, folder)

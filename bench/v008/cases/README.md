@@ -426,3 +426,16 @@ on either side of commit. SQLite backups preserve the paused, stopped and
 retried states for reinspection. After each restart check the exact receipt
 and reject a conflicting payload. Process death exercises SQLite recovery
 on a live host. It makes no claim about a power failure.
+
+For a shared commit, the W5 `batch` fault pauses one writer after begin.
+The runner fills its other slot on another socket and checks a rejected
+third import. The second barrier fires only with at least two staged job
+slots in the same transaction. An independent SQLite reader sees neither
+write at this point. The positive control checks a single commit, both
+ordered receipts and the two socket generations. Cancelling either member
+must roll back the whole transaction and return 503 to the surviving
+sibling. A separate process death at this barrier must leave no writes.
+All four paths reopen SQLite before and after restart and retry both keys.
+Shared work retains its overlap label. These checks establish the durable
+receipt changes in this workload and leave ownership of individual reads
+unassigned.
