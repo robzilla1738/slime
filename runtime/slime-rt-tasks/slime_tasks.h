@@ -113,6 +113,8 @@ bool slime_frame_read_bytes(const slime_task_frame_t *frame, uint32_t offset, vo
 
 /* Pool & structured scope (`threads == 0` selects deterministic single-thread mode). */
 slime_task_pool_t *slime_task_pool_create(size_t threads, slime_event_fn hook, void *hook_ctx);
+/* Only the owner may destroy the pool after joining its scopes.
+ * Calls from a worker in this pool are ignored. */
 void slime_task_pool_destroy(slime_task_pool_t *pool);
 size_t slime_task_pool_parked_count(slime_task_pool_t *pool);
 size_t slime_task_pool_approx_bytes(slime_task_pool_t *pool);

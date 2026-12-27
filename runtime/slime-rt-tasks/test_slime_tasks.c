@@ -489,7 +489,27 @@ static void test_cancelled_lock_waiter(void) {
     printf("[c11] cancelled lock waiter does not strand later tickets: PASS\n");
 }
 
+static slime_task_poll_t destroy_from_worker(slime_task_frame_t *frame, void *ctx) {
+    (void)frame;
+    slime_task_pool_destroy(ctx);
+    return SLIME_POLL_COMPLETED;
+}
+
+static void test_worker_cannot_destroy_borrowed_pool(void) {
+    slime_task_pool_t *pool = slime_task_pool_create(2, NULL, NULL);
+    assert(pool);
+    for (int turn = 0; turn < 2; ++turn) {
+        slime_task_scope_t *scope = slime_task_scope_create(pool);
+        assert(scope);
+        assert(slime_task_scope_spawn(scope, 0, "destroy", destroy_from_worker, pool));
+        assert(slime_task_scope_join_all(scope, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+        slime_task_scope_destroy(scope);
+    }
+    slime_task_pool_destroy(pool);
+}
+
 int main(void) {
+    test_worker_cannot_destroy_borrowed_pool();
     test_cancel_with_borrow();
     test_100k_parked();
     test_par_for_bit_exact();

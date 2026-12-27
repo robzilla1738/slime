@@ -37,6 +37,7 @@ static bool st_thread_start(st_thread_t *t, st_thread_ret_t (ST_THREAD_CALL *fn)
     *t = CreateThread(NULL, 0, fn, arg, 0, NULL);
     return *t != NULL;
 }
+static bool st_thread_is_current(st_thread_t t) { return GetThreadId(t) == GetCurrentThreadId(); }
 static void st_thread_join(st_thread_t t) {
     WaitForSingleObject(t, INFINITE);
     CloseHandle(t);
@@ -84,6 +85,7 @@ static void st_cond_wait_ms(st_cond_t *c, st_mutex_t *m, unsigned long ms) {
 static bool st_thread_start(st_thread_t *t, st_thread_ret_t (ST_THREAD_CALL *fn)(void *), void *arg) {
     return pthread_create(t, NULL, fn, arg) == 0;
 }
+static bool st_thread_is_current(st_thread_t t) { return pthread_equal(t, pthread_self()) != 0; }
 static void st_thread_join(st_thread_t t) { (void)pthread_join(t, NULL); }
 uint64_t slime_monotonic_now_ns(void) {
     struct timespec ts;
@@ -157,6 +159,7 @@ struct slime_task_pool_t {
     bool deterministic;
     bool shutdown;
     size_t num_workers;
+    size_t started_workers;
     st_thread_t *workers;
     st_queue_t *queues;
 
@@ -937,7 +940,6 @@ slime_task_pool_t *slime_task_pool_create(size_t threads, slime_event_fn hook, v
         for (size_t i = 0; i < pool->num_workers; i++) {
             st_worker_arg_t *wa = (st_worker_arg_t *)malloc(sizeof(st_worker_arg_t));
             if (!wa) {
-                pool->num_workers = i;
                 slime_task_pool_destroy(pool);
                 return NULL;
             }
@@ -945,10 +947,10 @@ slime_task_pool_t *slime_task_pool_create(size_t threads, slime_event_fn hook, v
             wa->idx = i;
             if (!st_thread_start(&pool->workers[i], worker_main, wa)) {
                 free(wa);
-                pool->num_workers = i;
                 slime_task_pool_destroy(pool);
                 return NULL;
             }
+            pool->started_workers++;
         }
     }
     return pool;
@@ -958,12 +960,19 @@ void slime_task_pool_destroy(slime_task_pool_t *pool) {
     if (!pool) {
         return;
     }
+    /* Callbacks borrow the pool. Skipping just the self-join and freeing
+     * the pool would leave run_one_task using released queues and frames. */
+    for (size_t i = 0; i < pool->started_workers; i++) {
+        if (st_thread_is_current(pool->workers[i])) {
+            return;
+        }
+    }
     st_mutex_lock(&pool->mu);
     pool->shutdown = true;
     st_cond_broadcast(&pool->cv);
     st_mutex_unlock(&pool->mu);
     if (pool->workers) {
-        for (size_t i = 0; i < pool->num_workers; i++) {
+        for (size_t i = 0; i < pool->started_workers; i++) {
             st_thread_join(pool->workers[i]);
         }
         free(pool->workers);
@@ -3399,7 +3408,7 @@ bool slime_par_for_reduce(
         }
         size_t started = 0;
         for (size_t i = 0; i < workers; i++) {
-            if (st_thread_start(&ts[i], pf_worker, &ctx)) {
+            if (st_thread_start(&ts[started], pf_worker, &ctx)) {
                 started++;
             }
         }

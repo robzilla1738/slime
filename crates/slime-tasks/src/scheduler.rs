@@ -378,12 +378,17 @@ impl PoolShared {
                 re_enqueue
             }
             TaskPoll::Completed => {
+                // Release worker captures before publishing completion. In
+                // particular, a JIT callback can hold the pool's final Arc
+                // if its parent tears the session down just after join.
+                drop(step);
                 self.finish_task(scope_id, id, frame, TaskStatus::Done, None);
                 None
             }
             TaskPoll::Cancelled => {
                 frame.cancelled = true;
                 frame.run_on_cancel(self.hook.as_ref(), &self.cancel_seq);
+                drop(step);
                 self.finish_task(scope_id, id, frame, TaskStatus::Cancelled, None);
                 None
             }
@@ -399,6 +404,7 @@ impl PoolShared {
                     task_id: id,
                     message: msg,
                 };
+                drop(step);
                 self.finish_task(scope_id, id, frame, TaskStatus::Trapped, Some(trap));
                 self.cancel_scope(scope_id);
                 None
@@ -681,8 +687,13 @@ impl Drop for TaskPool {
     fn drop(&mut self) {
         self.shared.shutdown.store(true, Ordering::Release);
         self.shared.wake_all();
+        let current = std::thread::current().id();
         for w in self.workers.drain(..) {
-            let _ = w.join();
+            // A callback can itself release the last owner. This worker
+            // retains PoolShared until it observes shutdown and exits.
+            if w.thread().id() != current {
+                let _ = w.join();
+            }
         }
     }
 }
