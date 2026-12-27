@@ -8,6 +8,36 @@ import receipt
 
 
 class Evidence(unittest.TestCase):
+    def test_editor_disk_evidence(self):
+        disk = dict(count=12, renames=4, comparisons=11, failures=11, reused=19, diagnostics=1,
+                    corpusSha256="9c7f869f3848879ae642b6b3a987e5cb5fe58b482329a05a23b90fbdaca93f3e")
+        summary = dict(
+            compilerSha256="binary", count=2, planted=1, realImporter=True,
+            targetEvidence=dict(count=10, webBuilds=6, diffTargets=["native", "web"]),
+            embedded=dict(count=13, missing=1,
+                          corpusSha256="2ecc8af81f083db04cc19852f6e2aeafdaa27368f780b648dab7ae03014ac0ee"),
+            transitive=dict(count=16,
+                            corpusSha256="47c49d99926cd9f84e8c07d58fe349cd4fb26ae9b038e6328ed7a591856ad7f3"),
+            gpu=dict(count=4), allocations=dict(count=4, site="ColumnsNew", compilerAnalysis="static"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "editor.log"
+
+            def check(**extra):
+                path.write_text("progress\n" + json.dumps({**summary, **extra}) + "\n")
+                receipt.editor_coverage(path, 1, "binary")
+
+            check(disk=disk)
+            with self.assertRaisesRegex(ValueError, "multi-file"):
+                check()
+            for field in disk:
+                with self.subTest(field=field), self.assertRaisesRegex(ValueError, "multi-file"):
+                    check(disk={**disk, field: "0"*64 if field == "corpusSha256" else disk[field]-1})
+            for invalid in (None, [], dict(disk, diagnostics=True), dict(disk, failures=11.0),
+                            dict(disk, extra=1), {k: v for k, v in disk.items() if k != "renames"}):
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "multi-file"):
+                    check(disk=invalid)
+
     def test_history(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "selection.jsonl"

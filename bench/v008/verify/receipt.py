@@ -183,6 +183,37 @@ def redaction(folder, binary):
                 and info["case_sha256"] == digest(case), f"mismatched redaction evidence for {stem}")
 
 
+def editor_coverage(path, n, compiler):
+    lines = path.read_text().splitlines()
+    require(lines, "missing editor evidence")
+    editor = json.loads(lines[-1], object_pairs_hook=unique)
+    require(isinstance(editor, dict), "invalid editor evidence")
+    disk = editor.get("disk")
+    expected = {
+        "count": 12, "renames": 4, "comparisons": 11, "failures": 11,
+        "reused": 19, "diagnostics": 1,
+        "corpusSha256": "9c7f869f3848879ae642b6b3a987e5cb5fe58b482329a05a23b90fbdaca93f3e",
+    }
+    # JSON true and 1.0 compare equal to 1 in Python. Neither is a count.
+    require(disk == expected and all(type(disk[key]) is type(value) for key, value in expected.items()),
+            "multi-file editor coverage mismatch")
+    require(editor["compilerSha256"] == compiler and editor["count"] == 2*n
+            and editor["planted"] == n and editor["realImporter"] is True
+            and editor["targetEvidence"]["count"] == 10 and editor["targetEvidence"]["webBuilds"] == 6
+            and editor["targetEvidence"]["diffTargets"] == ["native", "web"]
+            and editor["embedded"] == {
+                "count": 13, "missing": 1,
+                "corpusSha256": "2ecc8af81f083db04cc19852f6e2aeafdaa27368f780b648dab7ae03014ac0ee",
+            }
+            and editor["transitive"] == {
+                "count": 16,
+                "corpusSha256": "47c49d99926cd9f84e8c07d58fe349cd4fb26ae9b038e6328ed7a591856ad7f3",
+            }
+            and editor["gpu"]["count"] == 4
+            and editor["allocations"] == {"count": 4, "site": "ColumnsNew", "compilerAnalysis": "static"},
+            "adapter coverage mismatch")
+
+
 def audit(out, binary, mode):
     compiler = digest(binary)
     purchases(out / "purchases", compiler)
@@ -216,22 +247,7 @@ def audit(out, binary, mode):
     require(semantic["compiler"] == compiler and semantic["sources"] == sources
             and len(semantic["checks"]) == 109 and semantic["verdict"] == "PASS", "semantic fixture mismatch")
     semantic_evidence.audit(semantic)
-    editor = json.loads((out / "editor.log").read_text().splitlines()[-1], object_pairs_hook=unique)
-    require(editor["compilerSha256"] == compiler and editor["count"] == 2*n
-            and editor["planted"] == n and editor["realImporter"] is True
-            and editor["targetEvidence"]["count"] == 10 and editor["targetEvidence"]["webBuilds"] == 6
-            and editor["targetEvidence"]["diffTargets"] == ["native", "web"]
-            and editor["embedded"] == {
-                "count": 13, "missing": 1,
-                "corpusSha256": "2ecc8af81f083db04cc19852f6e2aeafdaa27368f780b648dab7ae03014ac0ee",
-            }
-            and editor["transitive"] == {
-                "count": 16,
-                "corpusSha256": "47c49d99926cd9f84e8c07d58fe349cd4fb26ae9b038e6328ed7a591856ad7f3",
-            }
-            and editor["gpu"]["count"] == 4
-            and editor["allocations"] == {"count": 4, "site": "ColumnsNew", "compilerAnalysis": "static"},
-            "adapter coverage mismatch")
+    editor_coverage(out / "editor.log", n, compiler)
     history(out / "selection.jsonl", n, 8401, compiler)
     report = read(out / "conformance/report.json")
     require(report["compiler"] == compiler and report["smoke"] is smoke
