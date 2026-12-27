@@ -203,6 +203,7 @@ name = "slime-gpu"
 version = "0.0.8"
 dependencies = [
  "naga",
+ "spirv",
 ]
 
 [[package]]
