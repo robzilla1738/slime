@@ -1,9 +1,12 @@
 """Independent negative controls for raw Dispatch evidence."""
 import hashlib
+import json
+from pathlib import Path
 import struct
+import tempfile
 import unittest
 from copy import deepcopy
-from report import evaluate, winner, validate_workload
+from report import check_raw, evaluate, winner, validate_workload
 
 
 class ReportTests(unittest.TestCase):
@@ -43,6 +46,16 @@ class ReportTests(unittest.TestCase):
 
     def report(self):
         return evaluate(self.config, self.data, self.points)
+
+    def test_raw_comparison(self):
+        with tempfile.TemporaryDirectory() as out:
+            raw = Path(out) / "samples.json"
+            observed = {k: v for k, v in self.data.items() if k != "profile"}
+            raw.write_text(json.dumps(observed))
+            check_raw(raw, self.data, {})
+            self.rows[1]["operations"].pop()
+            with self.assertRaisesRegex(ValueError, "raw measurements"):
+                check_raw(raw, self.data, {})
 
     def test_missing_trace_cannot_pass(self):
         for field in ["resources", "warmup", "first", "prepare_ms"]:

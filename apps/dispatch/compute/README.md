@@ -100,7 +100,7 @@ After timing, a fresh scheduler replays all 16 queries once with instrumentation
 - On CPU, the trace records JavaScript calls to `WebAssembly.Memory.grow` and typed-array `set`. It tracks the score and minimum adapters separately, including chunks, uniform copies, returned ranks and the odd tail at each reduction step. It excludes the initial Wasm memories, internal copies and other JS or engine allocations.
 - On WebGPU, the trace records actual buffer requests and releases, upload hashes, copies, submission, mapping and raw winner bytes. The verifier checks the non-fallback adapter and reconstructs the packed point and query payloads. Peak bytes refer to requested buffer sizes. Physical device memory, driver-internal copies, electricity and process RSS remain outside this trace.
 
-Repeat verification offline on the same checkout with the original full commit hash. The command below expects the CPU output directory created above. Use the historical verifier for older evidence.
+Repeat verification offline on the same checkout with the original full commit hash. The command below expects the CPU output directory created above. Use the historical verifier for older evidence. To compare the original `samples.json` and rebuild the entire measured module byte for byte, append `--compiler target/release/slime` with the same compiler used for capture. Smoke and full qualification require this extra check for the CPU profile. The profile verifies output and accounting only.
 
 ```sh
 d=target/dispatch-cpu-run

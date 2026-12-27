@@ -146,6 +146,9 @@ if [[ "$parallel" == 1 ]]; then
 else
   services
 fi
+# Audit scalar output, adapter growth and copy volume on the frozen point set.
+# The CPU profile makes no latency claim. Never include traced calls in timings.
+python3 -B apps/dispatch/compute/measure.py dispatch_cpu "$out/dispatch-cpu"
 # Run only after the CPU-heavy campaigns have joined. Keep diagnostic
 # binaries and nonstandard workload settings out of the release receipt.
 if [[ "$mode" == full ]]; then
