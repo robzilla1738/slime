@@ -14,6 +14,7 @@ import math
 import os
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -178,8 +179,55 @@ def check_shutdown_under_saturation(bin_path: Path, work: Path) -> dict:
     return {"sigterm_exit": 0, "committed_unique": len(committed_receipts), "total_201": total_ok}
 
 
+def validate_recording(raw: bytes) -> None:
+    """A fast run with absent, damaged or partial recording is not a timing sample."""
+    def checksum(data):
+        value = 0xcbf29ce484222325
+        for byte in data:
+            value = ((value ^ byte) * 0x100000001b3) & 0xffffffffffffffff
+        return value
+
+    if raw[:8] != b"SLMRUN02":
+        raise ValueError("missing measured recording")
+    size, expected = struct.unpack_from("<IQ", raw, 8)
+    pos = 20 + size
+    if pos > len(raw) or checksum(raw[20:pos]) != expected:
+        raise ValueError("invalid measured header")
+    header = json.loads(raw[20:pos])
+    if header["complete"] is not True or header["dropped_events"] or header["dropped_bytes"]:
+        raise ValueError("incomplete measured recording")
+    seq = 0
+    http = []
+    while pos < len(raw):
+        n, number, kind, expected = struct.unpack_from("<IQHQ", raw, pos)
+        seq += 1
+        body = raw[pos+22:pos+22+n]
+        if number != seq or len(body) != n or checksum(raw[pos+4:pos+14] + body) != expected:
+            raise ValueError(f"invalid measured frame {seq}")
+        event = json.loads(body)
+        if event["seq"] != seq or event["kind"] != kind:
+            raise ValueError(f"inconsistent measured frame {seq}")
+        if event["kind_name"] in ("RequestStart", "ResponseSent"):
+            http.append(event)
+        pos += 22 + n
+    if len(http) != 40:
+        raise ValueError("expected ten measured purchases and ten retries")
+    receipts = {}
+    for i in range(20):
+        oid = i % 10 + 1
+        request, reply = http[2*i:2*i+2]
+        start, end = request["payload"], reply["payload"]
+        order = {"id": oid, "sku": 101, "qty": 1}
+        if (request["kind_name"] != "RequestStart" or reply["kind_name"] != "ResponseSent"
+                or request["request_id"] != reply["request_id"] or start["method"] != "POST"
+                or start["path"] != "/checkout" or json.loads(start["body"]) != order
+                or end["status"] != 201 or json.loads(end["body"])["order"] != order
+                or receipts.setdefault(oid, end["body"]) != end["body"]):
+            raise ValueError(f"missing purchase or changed retry at request {i+1}")
+
+
 def measure_recording_overhead(default_bin: Path, record_bin: Path, policy: Path, work: Path) -> dict:
-    # Interleave 5 rounds per mode on identical fresh DBs (10 commits + 10 retries per round = 500 ops? Run 10 rounds -> 100 commits + 100 retries).
+    # Each matched pair covers ten purchases and ten retries per mode.
     rounds = 15
     rec_samples_ns: list[int] = []
     def_samples_ns: list[int] = []
@@ -214,10 +262,14 @@ def measure_recording_overhead(default_bin: Path, record_bin: Path, policy: Path
                 server.proc.terminate()
                 assert server.proc.wait(timeout=5) == 0
 
-        assert recording.read_bytes().startswith(b"SLMRUN02"), "missing recording for measured pair"
+    # Parse evidence outside all timed rounds.
+    for r in range(rounds):
+        validate_recording((work / f"pair-{r}/record.slimerun").read_bytes())
 
-    def_total_ms = sum(def_samples_ns) / 1e6 + sum(def_retry_ns) / 1e6
-    rec_total_ms = sum(rec_samples_ns) / 1e6 + sum(rec_retry_ns) / 1e6
+    default_ns = sum(def_samples_ns) + sum(def_retry_ns)
+    recorded_ns = sum(rec_samples_ns) + sum(rec_retry_ns)
+    def_total_ms = default_ns / 1e6
+    rec_total_ms = recorded_ns / 1e6
     overhead_pct = round(((rec_total_ms - def_total_ms) / def_total_ms) * 100.0, 2)
     def_commit_p50 = _pct(def_samples_ns, 50)
     rec_commit_p50 = _pct(rec_samples_ns, 50)
@@ -234,9 +286,12 @@ def measure_recording_overhead(default_bin: Path, record_bin: Path, policy: Path
         "record_total_ms": round(rec_total_ms, 3),
         "relative_total_overhead_pct": overhead_pct,
         "relative_commit_p50_overhead_pct": commit_p50_overhead_pct,
-        "target_le_10pct_ok": overhead_pct <= 10.0,
+        "default_total_ns": default_ns,
+        "record_total_ns": recorded_ns,
+        "target_le_10pct_ok": recorded_ns * 10 <= default_ns * 11,
     }
-    print(f"PASS recording_overhead: {json.dumps(result)}")
+    label = "PASS" if result["target_le_10pct_ok"] else "MISS"
+    print(f"{label} recording_overhead: {json.dumps(result)}")
     return result
 
 
@@ -354,7 +409,11 @@ def main() -> None:
         }
     args.out.write_text(json.dumps(report, indent=2) + "\n")
     print(f"wrote {args.out}")
+    if not report["recording_overhead"]["target_le_10pct_ok"]:
+        raise SystemExit("Shop recording exceeded the 10% elapsed-time target")
 
 
 if __name__ == "__main__":
+    if not __debug__:
+        raise SystemExit("Run with assertions enabled")
     main()
