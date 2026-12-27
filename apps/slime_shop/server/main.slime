@@ -602,10 +602,63 @@ fn query_order_reply(conn: DbConn, order_id: u32, dl: u64) -> HttpReply uses { D
     }
 }
 
+// One prepared set per connection. Query and exec reset the SQLite cursor,
+// but preserve bindings. Reject every failed bind before executing a statement.
+@linear
+struct Checkout {
+    prior: DbStmt,
+    balance: DbStmt,
+    insert_receipt: DbStmt,
+    update_balance: DbStmt,
+}
+
+fn prepare_checkout(conn: DbConn) -> Option<Checkout> uses { Db } {
+    let prior = match conn.prepare("SELECT sku, qty, response FROM receipts WHERE id=?") {
+        Ok(q) => q,
+        Err(_) => {
+            return None
+        }
+    }
+    let balance = match conn.prepare("SELECT stock, reserved, ledger FROM balance WHERE singleton=1") {
+        Ok(q) => q,
+        Err(_) => {
+            let _ = prior.finalize()
+            return None
+        }
+    }
+    let insert_receipt = match conn.prepare("INSERT INTO receipts (id, sku, qty, response) VALUES (?, ?, ?, ?)") {
+        Ok(q) => q,
+        Err(_) => {
+            let _ = balance.finalize()
+            let _ = prior.finalize()
+            return None
+        }
+    }
+    let update_balance = match conn.prepare("UPDATE balance SET stock=?, reserved=?, ledger=? WHERE singleton=1") {
+        Ok(q) => q,
+        Err(_) => {
+            let _ = insert_receipt.finalize()
+            let _ = balance.finalize()
+            let _ = prior.finalize()
+            return None
+        }
+    }
+    Some(Checkout { prior, balance, insert_receipt, update_balance })
+}
+
+fn finalize_checkout(take checkout: Checkout) uses { Db } {
+    let Checkout { prior, balance, insert_receipt, update_balance } = checkout
+    let _ = update_balance.finalize()
+    let _ = insert_receipt.finalize()
+    let _ = balance.finalize()
+    let _ = prior.finalize()
+}
+
 /// Runs the checkout transaction body after `BEGIN IMMEDIATE` and returns the reply
 /// so the caller commits only when `status == 201 && should_commit` and rolls back on every other path.
 fn apply_checkout_in_tx(
     conn: DbConn,
+    checkout: Checkout,
     mut stream: TcpStream,
     order: Order,
     req_trace_id: u64,
@@ -630,24 +683,20 @@ fn apply_checkout_in_tx(
     let mut prior_qty = 0i64
     let mut prior_resp: Vec<u8> = Vec.new()
     let mut db_ok = true
-    match conn.prepare("SELECT sku, qty, response FROM receipts WHERE id=?") {
-        Ok(sp) => {
-            let _ = sp.bind_i64(1i32, order.id.to_u64().to_i64())
-            match sp.query(dl) {
-                Ok(rp) => {
-                    if rp.row_count() == 1u32 {
-                        has_prior = true
-                        match rp.cell_i64(0u32, 0u32) { Ok(v) => { prior_sku = v }, Err(_) => { db_ok = false } }
-                        match rp.cell_i64(0u32, 1u32) { Ok(v) => { prior_qty = v }, Err(_) => { db_ok = false } }
-                        match rp.cell_bytes(0u32, 2u32) { Ok(v) => { prior_resp = v }, Err(_) => { db_ok = false } }
-                    }
-                    let _ = rp.free()
+    match checkout.prior.bind_i64(1i32, order.id.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { db_ok = false } }
+    if db_ok {
+        match checkout.prior.query(dl) {
+            Ok(rp) => {
+                if rp.row_count() == 1u32 {
+                    has_prior = true
+                    match rp.cell_i64(0u32, 0u32) { Ok(v) => { prior_sku = v }, Err(_) => { db_ok = false } }
+                    match rp.cell_i64(0u32, 1u32) { Ok(v) => { prior_qty = v }, Err(_) => { db_ok = false } }
+                    match rp.cell_bytes(0u32, 2u32) { Ok(v) => { prior_resp = v }, Err(_) => { db_ok = false } }
                 }
-                Err(_) => { db_ok = false }
+                let _ = rp.free()
             }
-            let _ = sp.finalize()
+            Err(_) => { db_ok = false }
         }
-        Err(_) => { db_ok = false }
     }
     if !db_ok {
         let st = if Clock.is_expired(dl) { 504u32 } else { 503u32 }
@@ -667,22 +716,16 @@ fn apply_checkout_in_tx(
     let mut stock = 0i64
     let mut reserved = 0i64
     let mut ledger = 0i64
-    match conn.prepare("SELECT stock, reserved, ledger FROM balance WHERE singleton=1") {
-        Ok(sb) => {
-            match sb.query(dl) {
-                Ok(rb) => {
-                    if rb.row_count() == 1u32 {
-                        match rb.cell_i64(0u32, 0u32) { Ok(v) => { stock = v }, Err(_) => { db_ok = false } }
-                        match rb.cell_i64(0u32, 1u32) { Ok(v) => { reserved = v }, Err(_) => { db_ok = false } }
-                        match rb.cell_i64(0u32, 2u32) { Ok(v) => { ledger = v }, Err(_) => { db_ok = false } }
-                    } else {
-                        db_ok = false
-                    }
-                    let _ = rb.free()
-                }
-                Err(_) => { db_ok = false }
+    match checkout.balance.query(dl) {
+        Ok(rb) => {
+            if rb.row_count() == 1u32 {
+                match rb.cell_i64(0u32, 0u32) { Ok(v) => { stock = v }, Err(_) => { db_ok = false } }
+                match rb.cell_i64(0u32, 1u32) { Ok(v) => { reserved = v }, Err(_) => { db_ok = false } }
+                match rb.cell_i64(0u32, 2u32) { Ok(v) => { ledger = v }, Err(_) => { db_ok = false } }
+            } else {
+                db_ok = false
             }
-            let _ = sb.finalize()
+            let _ = rb.free()
         }
         Err(_) => { db_ok = false }
     }
@@ -707,16 +750,12 @@ fn apply_checkout_in_tx(
     let new_ledger = ledger + charge
     let receipt = receipt_json(order.id, order.sku, order.qty, charge, new_stock, reserved, new_ledger)
 
-    match conn.prepare("INSERT INTO receipts (id, sku, qty, response) VALUES (?, ?, ?, ?)") {
-        Ok(ins) => {
-            let _ = ins.bind_i64(1i32, order.id.to_u64().to_i64())
-            let _ = ins.bind_i64(2i32, order.sku.to_u64().to_i64())
-            let _ = ins.bind_i64(3i32, qty_i64)
-            let _ = ins.bind_blob(4i32, receipt.as_bytes())
-            match ins.exec(dl) { Ok(_) => {}, Err(_) => { db_ok = false } }
-            let _ = ins.finalize()
-        }
-        Err(_) => { db_ok = false }
+    match checkout.insert_receipt.bind_i64(1i32, order.id.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { db_ok = false } }
+    match checkout.insert_receipt.bind_i64(2i32, order.sku.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { db_ok = false } }
+    match checkout.insert_receipt.bind_i64(3i32, qty_i64) { Ok(_) => {}, Err(_) => { db_ok = false } }
+    match checkout.insert_receipt.bind_blob(4i32, receipt.as_bytes()) { Ok(_) => {}, Err(_) => { db_ok = false } }
+    if db_ok {
+        match checkout.insert_receipt.exec(dl) { Ok(n) => { db_ok = n == 1u64 }, Err(_) => { db_ok = false } }
     }
     if !db_ok {
         let st = if Clock.is_expired(dl) { 504u32 } else { 503u32 }
@@ -725,15 +764,11 @@ fn apply_checkout_in_tx(
     }
     let _ = pause_at(stop_stage, "after_receipt")
 
-    match conn.prepare("UPDATE balance SET stock=?, reserved=?, ledger=? WHERE singleton=1") {
-        Ok(upd) => {
-            let _ = upd.bind_i64(1i32, new_stock)
-            let _ = upd.bind_i64(2i32, reserved)
-            let _ = upd.bind_i64(3i32, new_ledger)
-            match upd.exec(dl) { Ok(_) => {}, Err(_) => { db_ok = false } }
-            let _ = upd.finalize()
-        }
-        Err(_) => { db_ok = false }
+    match checkout.update_balance.bind_i64(1i32, new_stock) { Ok(_) => {}, Err(_) => { db_ok = false } }
+    match checkout.update_balance.bind_i64(2i32, reserved) { Ok(_) => {}, Err(_) => { db_ok = false } }
+    match checkout.update_balance.bind_i64(3i32, new_ledger) { Ok(_) => {}, Err(_) => { db_ok = false } }
+    if db_ok {
+        match checkout.update_balance.exec(dl) { Ok(n) => { db_ok = n == 1u64 }, Err(_) => { db_ok = false } }
     }
     if !db_ok {
         let st = if Clock.is_expired(dl) { 504u32 } else { 503u32 }
@@ -761,6 +796,7 @@ fn apply_checkout_in_tx(
 
 fn execute_checkout(
     conn: DbConn,
+    checkout: Checkout,
     mut stream: TcpStream,
     order: Order,
     req_trace_id: u64,
@@ -781,7 +817,7 @@ fn execute_checkout(
         }
     }
     let _ = pause_at(stop_stage, "after_begin")
-    let (should_commit, reply, receipt) = apply_checkout_in_tx(conn, mut stream, order, req_trace_id, tx_id, dl, stop_stage, mut m)
+    let (should_commit, reply, receipt) = apply_checkout_in_tx(conn, checkout, mut stream, order, req_trace_id, tx_id, dl, stop_stage, mut m)
     if should_commit {
         match tx.commit() {
             Ok(_) => {
@@ -805,6 +841,7 @@ fn execute_checkout(
 
 fn route_request(
     conn: DbConn,
+    checkout: Checkout,
     mut stream: TcpStream,
     raw: [u8],
     method: str,
@@ -865,11 +902,12 @@ fn route_request(
         Some(o) => o,
         None => { return err_reply(400u32) }
     }
-    execute_checkout(conn, mut stream, order, trace_id, dl, stop_stage, mut m)
+    execute_checkout(conn, checkout, mut stream, order, trace_id, dl, stop_stage, mut m)
 }
 
 fn read_and_handle_conn(
     conn: DbConn,
+    checkout: Checkout,
     take s: TcpStream,
     timeout_ns: u64,
     stop_stage: str,
@@ -922,6 +960,7 @@ fn read_and_handle_conn(
                                 let _ = req.free()
                                 reply = route_request(
                                     conn,
+                                    checkout,
                                     mut stream,
                                     raw.as_slice(),
                                     method.as_str(),
@@ -1029,14 +1068,14 @@ fn parse_cli() -> (ServerConfig, String, String, String) uses { Process } {
     (cfg, db_path, stop_stage, recovery_stop)
 }
 
-fn run_server(conn: DbConn, listener: TcpListener, cfg: ServerConfig, stop_stage: str, mut m: Metrics) uses { Process, Console, Clock, Net, Http, Db } {
+fn run_server(conn: DbConn, checkout: Checkout, listener: TcpListener, cfg: ServerConfig, stop_stage: str, mut m: Metrics) uses { Process, Console, Clock, Net, Http, Db } {
     let mut running = true
     while running && !Process.shutdown_requested() {
         match listener.accept(Clock.deadline_after_ns(ACCEPT_IDLE_NS)) {
             Ok(pair) => {
                 let (stream, _peer) = pair
                 m.accepted = m.accepted + 1u64
-                read_and_handle_conn(conn, take stream, cfg.timeout_ns, stop_stage, mut m, false)
+                read_and_handle_conn(conn, checkout, take stream, cfg.timeout_ns, stop_stage, mut m, false)
             }
             Err(e) => {
                 if e != IoError.TimedOut { running = false }
@@ -1062,6 +1101,14 @@ pub fn main() -> i32 uses { Process, Console, Clock, Net, Http, Db } {
     }
     let schema_ok = init_schema(conn, MAX_DL, recovery_stop.as_str())
     if schema_ok {
+        let checkout = match prepare_checkout(conn) {
+            Some(q) => q,
+            None => {
+                let _ = conn.close()
+                log_event("schema_failed", 0u64, 0u64, 503u32, "prepare_checkout")
+                return 11i32
+            }
+        }
         let mut m = Metrics {
             accepted: 0u64,
             rejected: 0u64,
@@ -1078,7 +1125,7 @@ pub fn main() -> i32 uses { Process, Console, Clock, Net, Http, Db } {
                     Ok(local) => {
                         println(local.port())
                         log_event("listening", 0u64, 0u64, 200u32, "ready")
-                        run_server(conn, listener, cfg, stop_stage.as_str(), mut m)
+                        run_server(conn, checkout, listener, cfg, stop_stage.as_str(), mut m)
                         log_event("shutdown", 0u64, 0u64, 200u32, "drained")
                         0i32
                     }
@@ -1092,6 +1139,7 @@ pub fn main() -> i32 uses { Process, Console, Clock, Net, Http, Db } {
                 if e == IoError.PermissionDenied { 13i32 } else { 12i32 }
             }
         }
+        finalize_checkout(take checkout)
         let _ = conn.close()
         rc
     } else {

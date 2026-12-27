@@ -52,3 +52,32 @@ The successful response is HTTP 201 with the following body.
 | Launch and first commit | 10 | 58.634 ms | 66.008 ms |
 | Warm durable purchase | 90 | 2.360 ms | 4.077 ms |
 | Warm receipt replay | 100 | 0.933 ms | 1.866 ms |
+
+## Standalone native checkout diagnostics
+
+The [native HTTP server](server/main.slime) prepares its four checkout
+statements once per SQLite connection. Every checkout rebinds all arguments
+and checks each bind before executing. Both native HTTP and TLS require
+one inserted receipt and one updated balance before committing. A trigger
+that skips either write causes a rollback. WAL, synchronous FULL and the
+existing kill barriers remain in force.
+
+```fish
+target/release/slime build apps/slime_shop/server/main.slime --backend native --release -o target/shop-http
+target/release/slime build apps/slime_shop/server/main_tls.slime --backend native --release -o target/shop-tls
+python3 -B apps/slime_shop/tests/checkout_reuse.py target/shop-http/main
+python3 -B apps/slime_shop/tests/checkout_reuse.py target/shop-tls/main_tls --tls
+python3 -B apps/slime_shop/tests/checkout_phases.py --slime target/release/slime
+```
+
+The [rollback check](tests/checkout_reuse.py) changes the schema on a
+second connection, forces ignored writes and a database error, then
+checks replay, conflicts, a subsequent purchase and the reopened ledger.
+The TLS mode uses OpenSSL for a temporary local certificate.
+
+The [phase probe](tests/checkout_phases.py) adds clocks to a private build
+and reports timing after the response. It verifies 15 fresh databases
+with 10 purchases each, retaining every sample in `phases.json`. The warm
+summary excludes the first request on each database. Client and server
+intervals overlap. Compare their distributions separately. The official
+[scorecard](../../bench/v007/shop/scorecard.py) still determines the gate.

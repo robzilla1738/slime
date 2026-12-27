@@ -230,7 +230,8 @@ fn apply_checkout_tls_in_tx(conn: DbConn, order: Order, dl: u64, mut m: Metrics)
     let mut ok = true
     match conn.prepare("SELECT sku, qty, response FROM receipts WHERE id=?") {
         Ok(sp) => {
-            let _ = sp.bind_i64(1i32, order.id.to_u64().to_i64())
+            match sp.bind_i64(1i32, order.id.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { ok = false } }
+            if !ok { let _ = sp.finalize(); return (false, err_reply(503u32), String.new()) }
             match sp.query(dl) {
                 Ok(rp) => {
                     if rp.row_count() == 1u32 {
@@ -285,11 +286,13 @@ fn apply_checkout_tls_in_tx(conn: DbConn, order: Order, dl: u64, mut m: Metrics)
     let receipt = receipt_json(order.id, order.sku, order.qty, charge, new_stock, reserved, new_ledger)
     match conn.prepare("INSERT INTO receipts (id, sku, qty, response) VALUES (?, ?, ?, ?)") {
         Ok(ins) => {
-            let _ = ins.bind_i64(1i32, order.id.to_u64().to_i64())
-            let _ = ins.bind_i64(2i32, order.sku.to_u64().to_i64())
-            let _ = ins.bind_i64(3i32, qty_i64)
-            let _ = ins.bind_blob(4i32, receipt.as_bytes())
-            match ins.exec(dl) { Ok(_) => {}, Err(_) => { ok = false } }
+            match ins.bind_i64(1i32, order.id.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { ok = false } }
+            match ins.bind_i64(2i32, order.sku.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { ok = false } }
+            match ins.bind_i64(3i32, qty_i64) { Ok(_) => {}, Err(_) => { ok = false } }
+            match ins.bind_blob(4i32, receipt.as_bytes()) { Ok(_) => {}, Err(_) => { ok = false } }
+            if ok {
+                match ins.exec(dl) { Ok(n) => { ok = n == 1u64 }, Err(_) => { ok = false } }
+            }
             let _ = ins.finalize()
         }
         Err(_) => { ok = false }
@@ -297,10 +300,12 @@ fn apply_checkout_tls_in_tx(conn: DbConn, order: Order, dl: u64, mut m: Metrics)
     if ok {
         match conn.prepare("UPDATE balance SET stock=?, reserved=?, ledger=? WHERE singleton=1") {
             Ok(upd) => {
-                let _ = upd.bind_i64(1i32, new_stock)
-                let _ = upd.bind_i64(2i32, reserved)
-                let _ = upd.bind_i64(3i32, new_ledger)
-                match upd.exec(dl) { Ok(_) => {}, Err(_) => { ok = false } }
+                match upd.bind_i64(1i32, new_stock) { Ok(_) => {}, Err(_) => { ok = false } }
+                match upd.bind_i64(2i32, reserved) { Ok(_) => {}, Err(_) => { ok = false } }
+                match upd.bind_i64(3i32, new_ledger) { Ok(_) => {}, Err(_) => { ok = false } }
+                if ok {
+                    match upd.exec(dl) { Ok(n) => { ok = n == 1u64 }, Err(_) => { ok = false } }
+                }
                 let _ = upd.finalize()
             }
             Err(_) => { ok = false }
