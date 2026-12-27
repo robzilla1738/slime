@@ -1189,7 +1189,7 @@ fn run_writer(
         Ok(c) => c,
         Err(_) => {
             Console.eprintln("{\"event\":\"db_open_failed\"}")
-            let _ = ready_ch.send_wait(0u32, max_dl)
+            ready_ch.close()
             return
         },
     }
@@ -1198,16 +1198,16 @@ fn run_writer(
         Ok(_) => {},
         Err(_) => {
             let _ = conn.close()
-            let _ = ready_ch.send_wait(0u32, max_dl)
+            ready_ch.close()
             return
         },
     }
 
-    let stmt_get_req = match conn.prepare("SELECT payload_hash, outcome FROM requests WHERE req_id=?") { Ok(s) => s, Err(_) => { let _ = conn.close(); let _ = ready_ch.send_wait(0u32, max_dl); return } }
-    let stmt_ins_req = match conn.prepare("INSERT INTO requests VALUES(?,?,?)") { Ok(s) => s, Err(_) => { let _ = stmt_get_req.finalize(); let _ = conn.close(); let _ = ready_ch.send_wait(0u32, max_dl); return } }
-    let stmt_get_ord = match conn.prepare("SELECT cents FROM orders WHERE id=?") { Ok(s) => s, Err(_) => { let _ = stmt_ins_req.finalize(); let _ = stmt_get_req.finalize(); let _ = conn.close(); let _ = ready_ch.send_wait(0u32, max_dl); return } }
-    let stmt_ins_ord = match conn.prepare("INSERT INTO orders VALUES(?,?)") { Ok(s) => s, Err(_) => { let _ = stmt_get_ord.finalize(); let _ = stmt_ins_req.finalize(); let _ = stmt_get_req.finalize(); let _ = conn.close(); let _ = ready_ch.send_wait(0u32, max_dl); return } }
-    let stmt_get_bal = match conn.prepare("SELECT total FROM ledger WHERE id=1") { Ok(s) => s, Err(_) => { let _ = stmt_ins_ord.finalize(); let _ = stmt_get_ord.finalize(); let _ = stmt_ins_req.finalize(); let _ = stmt_get_req.finalize(); let _ = conn.close(); let _ = ready_ch.send_wait(0u32, max_dl); return } }
+    let stmt_get_req = match conn.prepare("SELECT payload_hash, outcome FROM requests WHERE req_id=?") { Ok(s) => s, Err(_) => { let _ = conn.close(); ready_ch.close(); return } }
+    let stmt_ins_req = match conn.prepare("INSERT INTO requests VALUES(?,?,?)") { Ok(s) => s, Err(_) => { let _ = stmt_get_req.finalize(); let _ = conn.close(); ready_ch.close(); return } }
+    let stmt_get_ord = match conn.prepare("SELECT cents FROM orders WHERE id=?") { Ok(s) => s, Err(_) => { let _ = stmt_ins_req.finalize(); let _ = stmt_get_req.finalize(); let _ = conn.close(); ready_ch.close(); return } }
+    let stmt_ins_ord = match conn.prepare("INSERT INTO orders VALUES(?,?)") { Ok(s) => s, Err(_) => { let _ = stmt_get_ord.finalize(); let _ = stmt_ins_req.finalize(); let _ = stmt_get_req.finalize(); let _ = conn.close(); ready_ch.close(); return } }
+    let stmt_get_bal = match conn.prepare("SELECT total FROM ledger WHERE id=1") { Ok(s) => s, Err(_) => { let _ = stmt_ins_ord.finalize(); let _ = stmt_get_ord.finalize(); let _ = stmt_ins_req.finalize(); let _ = stmt_get_req.finalize(); let _ = conn.close(); ready_ch.close(); return } }
     // A pre-existing ledger makes the initialization insert a valid no-op.
     // Require the row itself before advertising readiness.
     match balance(stmt_get_bal, max_dl) {
@@ -1219,19 +1219,23 @@ fn run_writer(
             let _ = stmt_ins_req.finalize()
             let _ = stmt_get_req.finalize()
             let _ = conn.close()
-            let _ = ready_ch.send_wait(0u32, max_dl)
+            ready_ch.close()
             return
         },
     }
-    let stmt_upd_bal = match conn.prepare("UPDATE ledger SET total=? WHERE id=1") { Ok(s) => s, Err(_) => { let _ = stmt_get_bal.finalize(); let _ = stmt_ins_ord.finalize(); let _ = stmt_get_ord.finalize(); let _ = stmt_ins_req.finalize(); let _ = stmt_get_req.finalize(); let _ = conn.close(); let _ = ready_ch.send_wait(0u32, max_dl); return } }
-    let stmt_sp_begin = match conn.prepare("SAVEPOINT job") { Ok(s) => s, Err(_) => { let _ = stmt_upd_bal.finalize(); let _ = stmt_get_bal.finalize(); let _ = stmt_ins_ord.finalize(); let _ = stmt_get_ord.finalize(); let _ = stmt_ins_req.finalize(); let _ = stmt_get_req.finalize(); let _ = conn.close(); let _ = ready_ch.send_wait(0u32, max_dl); return } }
-    let stmt_sp_rel = match conn.prepare("RELEASE job") { Ok(s) => s, Err(_) => { let _ = stmt_sp_begin.finalize(); let _ = stmt_upd_bal.finalize(); let _ = stmt_get_bal.finalize(); let _ = stmt_ins_ord.finalize(); let _ = stmt_get_ord.finalize(); let _ = stmt_ins_req.finalize(); let _ = stmt_get_req.finalize(); let _ = conn.close(); let _ = ready_ch.send_wait(0u32, max_dl); return } }
-    let stmt_sp_rb = match conn.prepare("ROLLBACK TO job") { Ok(s) => s, Err(_) => { let _ = stmt_sp_rel.finalize(); let _ = stmt_sp_begin.finalize(); let _ = stmt_upd_bal.finalize(); let _ = stmt_get_bal.finalize(); let _ = stmt_ins_ord.finalize(); let _ = stmt_get_ord.finalize(); let _ = stmt_ins_req.finalize(); let _ = stmt_get_req.finalize(); let _ = conn.close(); let _ = ready_ch.send_wait(0u32, max_dl); return } }
+    let stmt_upd_bal = match conn.prepare("UPDATE ledger SET total=? WHERE id=1") { Ok(s) => s, Err(_) => { let _ = stmt_get_bal.finalize(); let _ = stmt_ins_ord.finalize(); let _ = stmt_get_ord.finalize(); let _ = stmt_ins_req.finalize(); let _ = stmt_get_req.finalize(); let _ = conn.close(); ready_ch.close(); return } }
+    let stmt_sp_begin = match conn.prepare("SAVEPOINT job") { Ok(s) => s, Err(_) => { let _ = stmt_upd_bal.finalize(); let _ = stmt_get_bal.finalize(); let _ = stmt_ins_ord.finalize(); let _ = stmt_get_ord.finalize(); let _ = stmt_ins_req.finalize(); let _ = stmt_get_req.finalize(); let _ = conn.close(); ready_ch.close(); return } }
+    let stmt_sp_rel = match conn.prepare("RELEASE job") { Ok(s) => s, Err(_) => { let _ = stmt_sp_begin.finalize(); let _ = stmt_upd_bal.finalize(); let _ = stmt_get_bal.finalize(); let _ = stmt_ins_ord.finalize(); let _ = stmt_get_ord.finalize(); let _ = stmt_ins_req.finalize(); let _ = stmt_get_req.finalize(); let _ = conn.close(); ready_ch.close(); return } }
+    let stmt_sp_rb = match conn.prepare("ROLLBACK TO job") { Ok(s) => s, Err(_) => { let _ = stmt_sp_rel.finalize(); let _ = stmt_sp_begin.finalize(); let _ = stmt_upd_bal.finalize(); let _ = stmt_get_bal.finalize(); let _ = stmt_ins_ord.finalize(); let _ = stmt_get_ord.finalize(); let _ = stmt_ins_req.finalize(); let _ = stmt_get_req.finalize(); let _ = conn.close(); ready_ch.close(); return } }
 
     if trace_startup { Console.eprintln("slime-startup writer_ready") }
-    let _ = ready_ch.send_wait(1u32, max_dl)
-
-    let mut running = true
+    // Only the fully initialized writer can deliver readiness. Closing an
+    // empty channel wakes the listener on every initialization failure.
+    let mut running = match ready_ch.try_send_owned(1u32) {
+        SendOwnedResult.Ok => true,
+        _ => false,
+    }
+    ready_ch.close()
     let mut out_status: Vec<u32> = Vec.new()
     out_status.push(200u32)
     let mut out_body: Vec<String> = Vec.new()
@@ -2061,6 +2065,7 @@ pub fn main() -> i32 uses { Net, Http, Db, Fs, Clock, Process, Console } {
     }
     if db_path.len() == 0usize {
         Console.eprintln("{\"error\":\"missing_db_arg\"}")
+        Process.exit(1)
         return 1
     }
 
@@ -2071,7 +2076,16 @@ pub fn main() -> i32 uses { Net, Http, Db, Fs, Clock, Process, Console } {
 
     let cfg_db = String.from(db_path.as_str())
     let db_cfg_ch: Chan<String> = Chan.bounded(1usize)
-    let _ = db_cfg_ch.try_send_owned(cfg_db)
+    // Configuration is a single owned transfer completed before either
+    // task starts. There can never be another sender to wait for.
+    match db_cfg_ch.try_send_owned(cfg_db) {
+        SendOwnedResult.Ok => db_cfg_ch.close(),
+        _ => {
+            Console.eprintln("{\"event\":\"config_send_failed\"}")
+            Process.exit(1)
+            return 1
+        },
+    }
     let cfg_fault = fault_mode
     let cfg_busy = busy_ms
     let cfg_port = port
@@ -2082,9 +2096,9 @@ pub fn main() -> i32 uses { Net, Http, Db, Fs, Clock, Process, Console } {
     tasks {
         spawn {
             if trace_startup { Console.eprintln("slime-startup worker") }
-            let db_p = match db_cfg_ch.recv_wait(18446744073709551615u64) {
-                RecvWaitResult.Item(s) => s,
-                _ => String.new(),
+            let db_p = match db_cfg_ch.recv_state() {
+                RecvState.Item(s) => s,
+                _ => { ready_ch.close(); return },
             }
             run_writer(db_p, cfg_fault, cfg_busy, job_ch, reply_ch, ready_ch, cancel_mask)
         }
@@ -2094,6 +2108,7 @@ pub fn main() -> i32 uses { Net, Http, Db, Fs, Clock, Process, Console } {
                 _ => false,
             }
             if !db_ok {
+                Console.eprintln("{\"event\":\"writer_not_ready\"}")
                 Process.exit(1)
                 return
             }
@@ -2102,8 +2117,8 @@ pub fn main() -> i32 uses { Net, Http, Db, Fs, Clock, Process, Console } {
                 Ok(l) => l,
                 Err(_) => {
                     Console.eprintln("{\"event\":\"listen_failed\"}")
-                    let _ = job_ch.send_wait(WriterJob { kind: 0u32, conn_slot: 0u32, conn_gen: 0u64, job_slot: 0u32, deadline_ns: 0u64, key: String.new(), hash: String.new(), canon_csv: String.new(), close_after: false }, 18446744073709551615u64)
                     job_ch.close()
+                    Process.exit(1)
                     return
                 },
             }
@@ -2112,8 +2127,8 @@ pub fn main() -> i32 uses { Net, Http, Db, Fs, Clock, Process, Console } {
                 Ok(a) => a,
                 Err(_) => {
                     let _ = listener.close()
-                    let _ = job_ch.send_wait(WriterJob { kind: 0u32, conn_slot: 0u32, conn_gen: 0u64, job_slot: 0u32, deadline_ns: 0u64, key: String.new(), hash: String.new(), canon_csv: String.new(), close_after: false }, 18446744073709551615u64)
                     job_ch.close()
+                    Process.exit(1)
                     return
                 },
             }

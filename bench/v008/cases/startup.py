@@ -14,7 +14,7 @@ from native_matrix import retain, retain_launch_failure
 def run(slime, work):
     archive = w5.capture(w5.build(slime, work, True), work, True)
     src = w5.APP.read_text()
-    ready = '    let _ = ready_ch.send_wait(1u32, max_dl)'
+    ready = '    let mut running = match ready_ch.try_send_owned(1u32) {'
     assert src.count(ready) == 1
     # The writer and listener both wait for readiness. No sender can make progress.
     source = work / "stalled.slime"
