@@ -569,10 +569,61 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::Notifications;
 
+// Linux reports IN_MODIFY for truncation and for each partial write.
+// A close can arrive while the one-slot notification channel is full.
+// Keep its state separately so a slow in-place save can finish before
+// we choose between a leaf patch and recompiling the entire package.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct Writes {
+    active: std::sync::Mutex<std::collections::BTreeSet<PathBuf>>,
+    closed: std::sync::Condvar,
+}
+
+#[cfg(target_os = "linux")]
+impl Writes {
+    fn observe(&self, event: &notify::Event) {
+        use notify::event::{AccessKind, AccessMode, ModifyKind};
+        match event.kind {
+            EventKind::Modify(ModifyKind::Data(_)) => {
+                self.active
+                    .lock()
+                    .expect("write paths")
+                    .extend(event.paths.iter().cloned());
+            }
+            EventKind::Access(AccessKind::Close(AccessMode::Write))
+            | EventKind::Remove(_)
+            | EventKind::Modify(ModifyKind::Name(_)) => {
+                let mut active = self.active.lock().expect("write paths");
+                for path in &event.paths {
+                    active.remove(path);
+                }
+                self.closed.notify_all();
+            }
+            _ => {}
+        }
+    }
+
+    fn settle(&self, path: &Path) {
+        // Editors may retain a writable descriptor indefinitely. A lost
+        // close or a writer that stays open must never block the next check.
+        let active = self.active.lock().expect("write paths");
+        let (mut active, _) = self
+            .closed
+            .wait_timeout_while(active, Duration::from_millis(75), |paths| {
+                paths.contains(path)
+            })
+            .expect("write close");
+        active.remove(path);
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 pub(crate) struct Notifications {
     watcher: Option<notify::RecommendedWatcher>,
     events: mpsc::Receiver<Option<PathBuf>>,
+    #[cfg(target_os = "linux")]
+    writes: Arc<Writes>,
     #[cfg(unix)]
     detached: Arc<std::sync::Mutex<std::collections::BTreeSet<PathBuf>>>,
     #[cfg(unix)]
@@ -587,7 +638,15 @@ impl Notifications {
         let detached = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
         #[cfg(unix)]
         let pending = detached.clone();
+        #[cfg(target_os = "linux")]
+        let writes = Arc::new(Writes::default());
+        #[cfg(target_os = "linux")]
+        let progress = writes.clone();
         let watcher = notify::recommended_watcher(move |e: notify::Result<notify::Event>| {
+            #[cfg(target_os = "linux")]
+            if let Ok(event) = &e {
+                progress.observe(event);
+            }
             // A rename can detach the subscription even if the same inode
             // returns. Preserve each affected path across coalesced wakeups.
             #[cfg(unix)]
@@ -614,6 +673,8 @@ impl Notifications {
         let mut notifications = Self {
             watcher,
             events,
+            #[cfg(target_os = "linux")]
+            writes,
             #[cfg(unix)]
             detached,
             #[cfg(unix)]
@@ -743,6 +804,10 @@ impl Notifications {
         loop {
             let timeout = if self.watcher.is_some() { 250 } else { 120 };
             let (wakeup, hint, detected, refresh) = self.receive(inputs, Duration::from_millis(timeout));
+            #[cfg(target_os = "linux")]
+            if let Some(path) = &hint {
+                self.writes.settle(path);
+            }
             // Only diagnostics may speculate on one source. Tests and live
             // reload always settle the complete snapshot before execution.
             let check = hint
@@ -817,6 +882,41 @@ fn a_superseded_wakeup_settles_without_another_event() {
     fs::write(&path, "original").expect("undo edit");
     assert_eq!(watcher.settle(&inputs, partial, true), None);
     fs::remove_file(path).expect("clean fixture");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_in_place_save_waits_for_close_before_testing_a_partial_file() {
+    use std::io::Write;
+    let source = std::env::temp_dir().join(format!("slime-in-place-{}.slime", std::process::id()));
+    fs::write(&source, "// original").expect("original");
+    let inputs = Inputs::single(
+        source.to_str().expect("source path"),
+        "// original",
+        Manifest::source_edition(&source).expect("source edition"),
+        None,
+    )
+    .expect("single-file inputs");
+    let mut watcher = Notifications::new(&inputs);
+    let mut writer = fs::File::create(&source).expect("truncate");
+    writer.write_all(b"// partial").expect("first part");
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            writer.write_all(b" completed").expect("second part");
+        });
+        let change = watcher.wait(&inputs, false);
+        assert_eq!(
+            change.files[&source],
+            Some(blake3::hash(b"// partial completed"))
+        );
+    });
+    // A descriptor left open still delivers the new bytes.
+    let mut writer = fs::File::create(&source).expect("reopen");
+    writer.write_all(b"// retained").expect("retained edit");
+    let change = watcher.wait(&inputs, false);
+    assert_eq!(change.files[&source], Some(blake3::hash(b"// retained")));
+    fs::remove_file(source).expect("remove");
 }
 
 #[cfg(unix)]
