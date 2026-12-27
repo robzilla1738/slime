@@ -22,6 +22,12 @@ two spellings of é without normalizing them.
 
 The Python audit independently encodes the scalars, reconstructs the generated
 sources and C driver, checks diagnostic byte spans and compares all 256
-observations from VM, JIT, a native C consumer and Wasm. These probes cover
-selected encoding boundaries. They do not test grapheme segmentation or
-every Unicode scalar.
+observations from VM, JIT, a native C consumer and Wasm. The long-suffix fixture also runs every integer from 0 through
+0x110000 inclusive through both the native and Wasm exports. That covers
+every Unicode scalar, every surrogate and the first out-of-range value.
+At byte offset eight times the input, `text_3/native.bin` and
+`text_3/wasm.bin` retain the eight-byte result in big-endian order.
+The verifier checks each file's length and digest and independently
+compares all 2,228,226 additional results with Python UTF-8 encoding.
+VM and JIT coverage remains the original 16 inputs per source.
+This checks scalar insertion, not grapheme segmentation.

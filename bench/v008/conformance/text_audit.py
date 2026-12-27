@@ -43,11 +43,35 @@ def predict(prefix, other, suffix, x):
     return int.from_bytes(bytes([tag, len(full)]) + inserted.ljust(4, b"\0"), "big")
 
 
+def unique(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate UTF-8 observation field")
+    return result
+
+
+def audit_range(folder, record, prefix, other, suffix):
+    count = 0x110001
+    assert (folder / "range.c").read_bytes() == Path(__file__).with_name("text_range.c").read_bytes()
+    data = {name: (folder / (name + ".bin")).read_bytes() for name in ("native", "wasm")}
+    assert record == dict(count=count, **{k: hashlib.sha256(v).hexdigest() for k, v in data.items()})
+    for values in data.values():
+        assert len(values) == count * 8
+    for x in range(count):
+        expected = predict(prefix, other, suffix, x).to_bytes(8, "big")
+        for backend, values in data.items():
+            if values[8*x : 8*x+8] != expected:
+                raise ValueError(f"{backend} UTF-8 result at U+{x:04X}")
+    return count * len(data)
+
+
 def audit(folder):
-    report = json.loads((folder / "text.json").read_bytes())
+    if not __debug__:
+        raise RuntimeError("Run with assertions enabled")
+    report = json.loads((folder / "text.json").read_bytes(), object_pairs_hook=unique)
     assert report["compiler"] == hashlib.sha256((folder / "slime").read_bytes()).hexdigest()
     template = Path(__file__).with_name("text.slime.in").read_text()
-    checks = 0
+    checks = swept = 0
     for i, (suffix, record) in enumerate(zip(SUFFIXES, report["records"], strict=True)):
         name = f"text_{i}"
         assert record["name"] == name
@@ -88,13 +112,14 @@ def audit(folder):
             for backend, value in actual.items():
                 assert type(value) is int and value == expected, (name, x, backend, expected, value)
                 checks += 1
+        if i == 3:
+            swept = audit_range(folder / name, record["range"], prefix, other, suffix)
     assert report["backendExecutions"] == checks == 256
-    return checks
+    assert swept == 2 * 0x110001
+    return checks + swept
 
 
 if __name__ == "__main__":
-    if not __debug__:
-        raise RuntimeError("Run with assertions enabled")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path)
     print(audit(parser.parse_args().folder), "UTF-8 backend observations verified")

@@ -33,6 +33,30 @@ function predict(prefix, suffix, x) {
   return (tag * 256 + size) * 2 ** 32 + padded.readUInt32BE();
 }
 
+// The long suffix exercises reallocation after appending the scalar.
+// Save every result even if the two implementations agree on a wrong answer.
+function sweep(dir, wasm) {
+  const count = 0x110001;
+  const exe = join(dir, "range");
+  const driver = new URL("./text_range.c", import.meta.url);
+  copyFileSync(driver, exe + ".c");
+  run(process.env.CC ?? "clang", ["-O2", exe + ".c", join(dir, "libtext_3.o"), "-o", exe]);
+  const native = spawnSync(exe, [], { cwd: dir, maxBuffer: count * 8 + 1, timeout: 30000 });
+  if (native.error) throw native.error;
+  assert.equal(native.status, 0, native.stderr.toString());
+  writeFileSync(join(dir, "native.bin"), native.stdout);
+  assert.equal(native.stdout.length, count * 8);
+  const bytes = Buffer.alloc(count * 8);
+  for (let x = 0; x < count; x++)
+    bytes.writeBigInt64BE(wasm.exports.scalar(x), x * 8);
+  writeFileSync(join(dir, "wasm.bin"), bytes);
+  for (let x = 0; x < count; x++) {
+    if (native.stdout.readBigInt64BE(x * 8) !== bytes.readBigInt64BE(x * 8))
+      throw new Error("UTF-8 backend disagreement at U+" + x.toString(16));
+  }
+  return { count, native: sha(join(dir, "native.bin")), wasm: sha(join(dir, "wasm.bin")) };
+}
+
 function exercise(i, suffix) {
   const prefix = i % 2 ? "e\u0301" : "é";
   const other = i % 2 ? "é" : "e\u0301";
@@ -72,7 +96,8 @@ function exercise(i, suffix) {
       assert.equal(value, expected, JSON.stringify({ name, x, expected, actual }));
     return { x, actual };
   });
-  return { name, source: sha(file), moved: sha(rejected), diagnostics, observations };
+  return { name, source: sha(file), moved: sha(rejected), diagnostics, observations,
+    range: i === 3 ? sweep(dir, wasm) : undefined };
 }
 
 const compilerHash = sha(bin);
@@ -80,4 +105,4 @@ const records = ["", "👩‍💻", "हिन्दी", "雨".repeat(24) + "�
 assert.equal(sha(bin), compilerHash);
 const report = { compiler: compilerHash, backendExecutions: records.length * inputs.length * 4, records };
 writeFileSync(join(out, "text.json"), JSON.stringify(report, null, 2));
-console.log("UTF-8 backend checks", report.backendExecutions);
+console.log("UTF-8 backend checks", report.backendExecutions, "plus native/Wasm sweep", records[3].range.count);
