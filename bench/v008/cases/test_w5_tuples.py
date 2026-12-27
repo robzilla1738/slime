@@ -3,6 +3,7 @@
 import unittest
 
 from w5_tuples import analyze
+from w5_loopback_report import compare
 
 
 def connection(phase, cycle, key, port, start):
@@ -39,6 +40,25 @@ class PriorPorts(unittest.TestCase):
                 }
             ],
         }
+
+    def test_independent_listener(self):
+        self.trace.update(timeOriginMs=1000, endMs=750, wallEndMs=1750)
+        self.trace["connections"][-80]["connectedMs"] = 634
+        samples = [dict(startMs=start, connectMs=duration, port=51000)
+                   for start, duration in [(980, 1), (1030, 1), (1060, 15), (1751, 1)]]
+        wave, = compare(self.trace, samples)["waves"]["reset"]
+        self.assertEqual(wave["nearbyMs"], 1)
+        self.assertEqual(wave["overlappingSlow"], 1)
+        self.assertEqual(wave["resets"], 1)
+        wave, = compare(self.trace, samples[::3])["waves"]["reset"]
+        self.assertIsNone(wave["nearbyMs"])
+        self.assertEqual(wave["overlapping"], 0)
+        with self.assertRaises(AssertionError):
+            compare(self.trace, samples[:-1])
+        with self.assertRaises(AssertionError):
+            compare(dict(self.trace, wallEndMs=1780), samples)
+        with self.assertRaises(AssertionError):
+            compare(dict(self.trace, endpoint=51000), samples)
 
     def test_prior_partial(self):
         result = analyze(self.trace)

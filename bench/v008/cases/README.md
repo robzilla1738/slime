@@ -327,6 +327,33 @@ caused a reset. The report cannot account for sockets outside this run,
 failed connects without a client port, or packets in transit. The audit
 does not change the original workload verdict.
 
+### Compare a second loopback listener during W5
+
+Run on a quiet machine with Node 24. Pick a new directory. The first
+command propagates a failed W5 verdict. Inspect the saved trace even on
+failure.
+
+```fish
+python3 -B bench/v008/cases/w5_loopback.py --slime target/release/slime --out target/w5-probe
+python3 -B bench/v008/cases/w5_loopback_report.py target/w5-probe
+python3 -B bench/v008/verify/w5_imports.py target/w5-probe/native/run.json.imports target/w5-probe/native/slime_order
+```
+
+A separate Python process connects to its own listener on another port,
+exchanges one byte in each direction, closes the socket and waits 25 ms.
+Only the connect call is timed. The recorder runs through the build and
+load test. The extra connections change the host workload. Keep this
+diagnostic separate from qualification.
+
+For each burst of 80 requests, compare the first client submission through
+the last connect callback with the independent samples. The report takes
+the nearest probe start within 40 ms of the first submission. Missing
+samples stay missing. It also counts overlapping connects taking at least
+10 ms. Longer waves have more chances for overlap. Clean waves are split
+at 100 ms. These cutoffs describe observations and never change a verdict.
+The report checks time alignment at the end of the trace. It cannot
+exclude clock movement in the middle or prove which process caused a delay.
+
 ### Independent W5 receipt audit
 
 Use Node 24 and a fresh output directory. When `EXTRAS_JSON` is set,
