@@ -1109,6 +1109,7 @@ pub(crate) mod fiber {
             "mov 40(%rsi), %r15",
             "mov 48(%rsi), %rsp",
             "jmp *56(%rsi)",
+            options(att_syntax),
         );
 
         #[cfg(all(target_arch = "x86_64", not(target_vendor = "apple")))]
@@ -1140,6 +1141,7 @@ pub(crate) mod fiber {
             "mov 40(%rsi), %r15",
             "mov 48(%rsi), %rsp",
             "jmp *56(%rsi)",
+            options(att_syntax),
         );
 
         /// Handle stored on `JitHostState` so migrating fibers never touch TLS.
