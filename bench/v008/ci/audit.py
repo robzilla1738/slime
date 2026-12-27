@@ -5,6 +5,7 @@ import functools
 import hashlib
 import json
 import math
+import posixpath
 import random
 import re
 import statistics
@@ -25,6 +26,8 @@ GROUPS = {
 LOGICAL = set.union(*GROUPS.values())
 WORKFLOW = ".github/workflows/ci.yml"
 POLICY = "slime-ci.toml"
+# Job IDs alone cannot bind their implementation to the GROUPS map.
+REVIEWED_WORKFLOW = "863975cecec4d5252eca5fe580af8f97d2ec76796ce92e1b470fea5f8b5e6d31"
 SHARED = {POLICY, "Cargo.toml", "slime.toml", "build.rs", "rust-toolchain",
           "rust-toolchain.toml", "package.json", "package-lock.json", "pnpm-lock.yaml", ".gitmodules"}
 
@@ -71,11 +74,15 @@ def checkout(pair):
         change = git("diff", "--raw", "-z", "--no-abbrev", "--no-renames", "--no-ext-diff",
                      "--no-textconv", base, tip, "--")
         require(pair["seed"]["mutation_sha256"] == digest(change), "wrong control diff")
-    return sorted(paths), git("show", tip + ":" + POLICY), git("show", tip + ":" + WORKFLOW)
+
+    def read_file(name):
+        return git("show", tip + ":" + name)
+
+    return sorted(paths), read_file(POLICY), read_file(WORKFLOW), read_file
 
 
-@functools.lru_cache(maxsize=16)
-def policy_graph(raw):
+@functools.lru_cache(maxsize=64)
+def manifest_data(raw):
     return tomllib.loads(raw.decode())
 
 
@@ -93,7 +100,76 @@ def matches(path, patterns):
     return any(p in (".", path) or (p.endswith("/") and path.startswith(p)) for p in patterns)
 
 
-def prediction(plan, paths, policy):
+def local_path(root, path):
+    require(isinstance(path, str) and path and not path.startswith("/") and "\\" not in path,
+            "unsupported manifest path")
+    target = posixpath.normpath(posixpath.join(root, path))
+    require(not target.startswith("../") and target not in ("..", "."), "nonlocal manifest path")
+    return target
+
+
+def dependencies(data, root, workspace=None):
+    # Read the candidate as data. Do not run Cargo, build scripts or package
+    # resolvers. Native and web dependencies both contribute to Slime jobs.
+    targets = data.get("target", {})
+    tables = [data] + list(targets.values())
+    groups = ["dependencies"]
+    if workspace is not None:
+        groups += ["dev-dependencies", "build-dependencies"]
+    else:
+        require(set(targets) <= {"native", "web"}, "unknown Slime target")
+    for table in tables:
+        for group in groups:
+            for name, spec in table.get(group, {}).items():
+                base = root
+                if workspace is not None:
+                    if isinstance(spec, dict) and spec.get("workspace") is True:
+                        spec = workspace["dependencies"][name]
+                        base = ""
+                    if not isinstance(spec, dict) or "path" not in spec:
+                        continue
+                elif isinstance(spec, str):
+                    spec = {"path": spec}
+                require(isinstance(spec, dict) and "path" in spec, "unresolved Slime dependency")
+                yield local_path(base, spec["path"])
+
+
+def candidate_inputs(policy, read_file):
+    """Independently resolve the explicit local manifests in the reviewed policy."""
+    workspace = manifest_data(read_file("Cargo.toml"))["workspace"]
+    crates, graph = {}, {}
+    for member in workspace["members"]:
+        root = local_path("", member)
+        require(not any(c in root for c in "*?[]"), "unsupported Cargo member pattern")
+        data = manifest_data(read_file(root + "/Cargo.toml"))
+        name = data["package"]["name"]
+        require(name not in crates and root not in graph, "duplicate workspace member")
+        crates[name] = root
+        graph[root] = set(dependencies(data, root, workspace))
+    require(all(edges <= graph.keys() for edges in graph.values()), "unknown Cargo dependency")
+
+    packages = {}
+    inputs = {}
+    for name, job in policy["jobs"].items():
+        roots = set()
+        for crate in job.get("cargo", []):
+            roots.update(graph if crate == "*" else closure([crates[crate]], graph))
+        pending = [local_path("", path) for path in job.get("packages", [])]
+        visited = set()
+        while pending:
+            path = pending.pop()
+            if path in visited:
+                continue
+            visited.add(path)
+            if path not in packages:
+                data = manifest_data(read_file(path + "/slime.toml"))
+                packages[path] = set(dependencies(data, path))
+            pending.extend(packages[path])
+        inputs[name] = set(job.get("paths", [])) | {p + "/" for p in roots | visited}
+    return inputs
+
+
+def prediction(plan, paths, policy, read_file):
     require(integer(plan["schema_version"]) == 1 and plan["dirty"] is False
             and plan["shadow_only"] is True and plan["summary_required"] is True
             and plan["historical_projection"] is False and plan["assumed_changed"] == [],
@@ -101,7 +177,7 @@ def prediction(plan, paths, policy):
     require(paths and paths == plan["changed"], "empty or stale diff")
     jobs = policy["jobs"]
     graph = {k: set(v.get("needs", [])) for k, v in jobs.items()}
-    require(set(jobs) == LOGICAL and policy["version"] == 1, "unreviewed policy map")
+    require(set(jobs) == LOGICAL and integer(policy["version"]) == 1, "unreviewed policy map")
     for name, deps in graph.items():
         require(name not in closure(deps, graph), "cyclic policy")
     full = plan["full"]
@@ -112,29 +188,42 @@ def prediction(plan, paths, policy):
     require(selected and sorted(selected) == plan["required"] and selected <= LOGICAL, "bad required set")
     require((not full or selected == LOGICAL) and closure(selected, graph) == selected, "missing prerequisite")
     require(sorted(j["id"] for j in plan["jobs"]) == sorted(LOGICAL), "incomplete logical inventory")
-    direct = set()
+    direct = {path: set() for path in paths}
     for job in plan["jobs"]:
         name = job["id"]
         run = name in selected
         require(job["needs"] == sorted(graph[name]) and job["action"] == ("run" if run else "unaffected")
                 and isinstance(job["reasons"], list) and bool(job["reasons"]) == run, "inconsistent job plan")
-        direct.update(r[7:] for r in job["reasons"] if r.startswith("input: "))
+        if full:
+            require(job["reasons"] == ["full suite"], "incomplete fallback evidence")
+        for reason in job["reasons"]:
+            require(isinstance(reason, str) and reason, "invalid planner reason")
+            if reason.startswith("input: "):
+                require(reason[7:] in direct, "stale input reason")
+                direct[reason[7:]].add(name)
     if not full:
-        require(direct == set(paths), "unclassified path")
+        inputs = candidate_inputs(policy, read_file)
         for path in paths:
             file = path.split("/")[-1]
             require(not (path.startswith((".github/", ".cargo/")) or file in SHARED or file.endswith(".lock")
                          or matches(path, policy.get("full", []))), "shared path requires full fallback")
-            owners = {name for name, job in jobs.items() if matches(path, job.get("paths", []))
-                      or any(path.startswith(p + "/") for p in job.get("packages", []))}
-            # The repo's Cargo wildcard covers member crates. Never infer a
-            # new top-level input from an untrusted planner reason alone.
+            owners = {name for name, patterns in inputs.items() if matches(path, patterns)}
             if path.startswith("crates/"):
-                owners.add("workspace")
-            require(owners and owners <= selected, "unknown path or missing direct owner")
-            for name in graph:
-                if closure([name], graph) & owners:
-                    require(name in selected, "missing downstream consumer")
+                require("workspace" in owners, "unreviewed Cargo path")
+            require(owners and owners == direct[path] and owners <= selected,
+                    "unknown path or incorrect direct owners")
+        changed = set.union(*direct.values())
+        affected = {name for name in graph if closure([name], graph) & changed}
+        require(selected == closure(affected, graph), "wrong downstream consumers or prerequisites")
+        for job in plan["jobs"]:
+            name, reasons = job["id"], job["reasons"]
+            if name in affected:
+                expected = ["input: " + path for path in paths if name in direct[path]]
+                expected += ["changed dependency: " + dep for dep in graph[name] & affected]
+                require(reasons == sorted(expected), "wrong input or dependency reasons")
+            elif name in selected:
+                callers = {"required by: " + caller for caller in selected if name in graph[caller]}
+                require(len(reasons) == 1 and reasons[0] in callers, "wrong setup reason")
     return selected, graph
 
 
@@ -144,17 +233,15 @@ def observe(pair, row, weights, planner, cutoff, force, source):
     for key in ("candidate", "base", "run_id", "attempt", "release"):
         require(row[key] == pair[key] and type(row[key]) is type(pair[key]), f"stale {key}")
     require(type(pair["release"]) is bool and row["planner_sha256"] == planner, "wrong planner or release flag")
-    require(plan["base"] == pair["base"] and plan["candidate"] == tip, "stale plan")
-    paths, policy, workflow = source(pair)
+    require(plan["base"] == pair["base"] and plan["candidate"] == tip
+            and plan.get("base_requested") == pair["base"], "stale plan")
+    paths, policy, workflow, read_file = source(pair)
     require(pair["policy_sha256"] == row["policy_sha256"] == digest(policy)
             and pair["workflow_sha256"] == row["workflow_sha256"] == digest(workflow), "stale policy or workflow")
     providers = re.findall(r"^  ([\w-]+):\s*$", workflow.decode().split("\njobs:\n", 1)[-1], re.M)
-    require(sorted(providers) == sorted(GROUPS), "unreviewed provider inventory")
-    selected, graph = prediction(plan, paths, policy_graph(policy))
-    if not plan["full"] and any(path.startswith("crates/") for path in paths):
-        members = tomllib.loads(git("show", tip + ":Cargo.toml").decode())["workspace"]["members"]
-        require(all(not path.startswith("crates/") or any(path.startswith(m.rstrip("/") + "/") for m in members)
-                    for path in paths), "unreviewed Cargo path")
+    require(sorted(providers) == sorted(GROUPS) and digest(workflow) == REVIEWED_WORKFLOW,
+            "unreviewed provider inventory or workflow")
+    selected, graph = prediction(plan, paths, manifest_data(policy), read_file)
     keep = {name for name, checks in GROUPS.items() if selected & checks}
     if "wasm-determinism" in keep:
         keep.update(("linux", "macos"))
@@ -184,6 +271,7 @@ def observe(pair, row, weights, planner, cutoff, force, source):
             failures[name] = checks
             if not fallback and (name not in keep or set(checks) - selected):
                 misses.append(name)
+    require(row["jobs"]["linux"]["start_ms"] <= planned, "prediction predates Linux runner")
     require(row["jobs"]["wasm-determinism"]["start_ms"] >= max(ends["linux"], ends["macos"]),
             "impossible provider dependencies")
     summary = row["summary"]

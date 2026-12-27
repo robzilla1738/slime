@@ -33,3 +33,17 @@ hashes, failing tests, restart generations and execution totals. It checks
 each mixed-history report entry against its underlying trace. The live
 driver still compares complete errors and diagnostic objects. The saved
 summary alone cannot establish their contents.
+
+Each trace also records the selected watcher's revision token and a SHA-256
+snapshot of the two manifests, two Slime sources and embedded asset. The
+driver reads those inputs on disk in both workspaces. The independent
+verifier derives the snapshot from the seed and checks that each token
+corresponds to one snapshot and each restored snapshot returns to its
+original token. Tokens include absolute paths, so this tests consistency
+within a run. It does not reconstruct the watcher's token from scratch.
+
+A test can reuse only a pass in the preceding completed plan with the same
+generated dependency chain. Restoring a failed test requires executing it.
+A compile-time diagnostic publishes no plan, so undo may still reuse the
+last successful observation. Use the verifier from the recording revision
+for earlier traces without these fields.

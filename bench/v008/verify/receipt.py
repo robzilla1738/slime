@@ -563,7 +563,8 @@ def audit(out, binary, mode):
             trace = out / f"mixed/{seed}.jsonl"
             stats = history(trace, 10000, seed, compiler)
             mixed.append(dict(stats, trace_sha256=digest(trace)))
-        require(read(out / "mixed/report.json") == mixed, "mixed campaign summary mismatch")
+        require(json.dumps(read(out / "mixed/report.json"), sort_keys=True) == json.dumps(mixed, sort_keys=True),
+                "mixed campaign summary mismatch")
         command(sys.executable, "-B", BENCH / "cases/audit.py", "--slime", binary,
                 *(out / f"{service}.json" for service in ("shop", "w5", "dispatch")))
 

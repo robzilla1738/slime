@@ -136,6 +136,24 @@ Use UTF-8 JSON. All timestamps and elapsed durations use integer milliseconds. T
 - Key `jobs` by all four provider IDs. Each entry repeats `candidate`, `run_id`, `attempt` and supplies `completed: true`, `start_ms`, `end_ms`, `cache_ms` contained within that interval, `result` of `success` or `failure`, and `failed_checks` listing each failing logical ID, empty on success. Never substitute zero for missing cache telemetry. A cancelled, skipped or blocked dependent job leaves an incomplete observation. Do not silently discard such a run or infer its result.
 - The independent `summary` repeats the same candidate, run and attempt, with `unconditional: true`, `end_ms` and the aggregate `result`. Require failure if any full job failed. An unclassified provider failure, missing summary or changed job map requires review before the evidence can be used.
 
+### Independent path checks
+
+Pass the full comparison SHA to `--base` when collecting evidence. The auditor
+checks `base_requested` as well as the resolved endpoints. It reads manifests
+from the candidate Git tree and reconstructs the local dependency graph without
+running Cargo or the candidate compiler. It checks direct owners for each
+changed path, downstream jobs, and setup prerequisites. This includes local
+Cargo build, dev and target dependencies plus the native and web Slime graphs.
+The current reader supports explicit workspace members and repository-local
+packages. Unsupported or unresolved inputs require full fallback.
+
+The auditor binds the provider map to the workflow digest in
+`REVIEWED_WORKFLOW`. Changes to steps under an existing job name still need
+review. Check the runner map, dependencies and workload before updating the
+digest and running `python3 -B bench/v008/ci/test_audit.py`. Keep prior
+observations with their original verifier revision. The synthetic tests cannot
+supply provider minutes or authorize a skipped job.
+
 ### Reading the projection
 
 A provider job contributes its **entire** duration whenever any mapped check is selected. The cross-host comparison also requires both Linux and macOS. An omitted failing logical check counts as a miss even if another check retained its provider. Unknown inputs and changed shared files require full coverage. Review the conservative `GROUPS` mapping in the auditor whenever workflow steps change, including changes within an existing job ID.
