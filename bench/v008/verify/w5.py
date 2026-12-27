@@ -53,6 +53,7 @@ def verify_signal(drain):
             and before - drain["pendingAtSignal"] <= connected, "signal progress")
     rows = signal["initial"]
     require(len(rows) == 16 and before >= 16, "first wave")
+    early_ok = early_rejected = still_pending = late_connections = 0
     for i, row in enumerate(rows, 1):
         start, finish = row["startedMs"], row["completedMs"]
         require(row["id"] == str(i) and milliseconds(start) and milliseconds(finish)
@@ -60,12 +61,27 @@ def verify_signal(drain):
         if "connectedMs" in row:
             at = row["connectedMs"]
             require(milliseconds(at) and start <= at <= finish, "connection timeline")
+            late_connections += at > elapsed
+        else:
+            late_connections += 1
+        still_pending += finish > elapsed
         if "status" in row:
             require("error" not in row and row["status"] in (200, 429, 503)
                     and "connectedMs" in row, "client status")
+            if finish < elapsed:
+                early_ok += row["status"] == 200
+                early_rejected += row["status"] != 200
         else:
             require(finish >= elapsed and row.get("error") in ("ECONNRESET", "ECONNREFUSED", "EPIPE"),
                     "client disconnect")
+
+    # Equal timestamps may straddle a timer tick. Only use strict temporal
+    # order to contradict the synchronous snapshot taken before SIGTERM.
+    completed = before - signal["pending"]
+    require(early_ok <= signal["acknowledged"]
+            and early_rejected <= completed - signal["acknowledged"]
+            and still_pending <= signal["pending"] and late_connections <= before - connected,
+            "first wave at signal")
 
 
 def audit(report, binary_hash):
@@ -93,6 +109,13 @@ def audit(report, binary_hash):
             and burst["connected"] == burst["attempted"] == 80 * burst["waves"], "traffic")
     prewarm = run["prewarm_attempts"]
     require(count(prewarm) and prewarm >= 50000 and prewarm % 16 == 0, "prewarm")
+    waves = run["burst_waves"]
+    require(len(waves) == burst["waves"] and all(
+        wave["firstId"] == prewarm + (index + 1) * 160 + index * 80 + 1
+        and wave["fresh"] == 80 and count(wave["lastConnectMs"])
+        for index, wave in enumerate(waves))
+        and max(wave["lastConnectMs"] for wave in waves) == burst["maxConnectMs"],
+        "individual fresh connection waves")
     ready = run["prewarm_ok"]
     require(count(ready) and 50000 <= ready <= min(50015, prewarm)
             and run["overload_or_abort"] >= prewarm - ready, "prewarm outcomes")
@@ -115,7 +138,8 @@ def audit(report, binary_hash):
             "sample sequence")
     warm = sum(s["ms"] < 5000 for s in fds[:-1])
     first = sum(5000 <= s["ms"] < 20000 for s in fds[:-1])
-    require(warm == len(run["rss_warm_kib"]) and first == len(run["rss_win1_kib"])
+    require(0 < warm == len(run["rss_warm_kib"])
+            and all(count(kib) and kib > 0 for kib in run["rss_warm_kib"]) and first == len(run["rss_win1_kib"])
             and ready <= fds[0]["ok"] and fds[warm]["ok"] < fds[-1]["ok"] == run["ok"],
             "measured progress")
     start = fds[warm]["fds"]

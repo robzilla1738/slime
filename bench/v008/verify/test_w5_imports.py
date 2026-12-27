@@ -161,7 +161,7 @@ class ImportEvidence(unittest.TestCase):
             "shutdown": dict(report, submitted=2, signal={"initial": [
                 {"id": "1", "status": 200}, {"id": "2", "error": "EPIPE"}
             ]}),
-            "soak": dict(report, prewarm_attempts=2, bursts={"cycles": 0, "attempted": 0}),
+            "soak": dict(report, prewarm_attempts=2, prewarm_ok=1, bursts={"cycles": 0, "attempted": 0}),
         }
         with self.assertRaises(FileNotFoundError):
             audit(self.folder, "a" * 64, load)
@@ -170,6 +170,10 @@ class ImportEvidence(unittest.TestCase):
         (self.folder / "shutdown.json").write_text(json.dumps(doc))
         (self.folder / "shutdown.sqlite").write_bytes(self.db.read_bytes())
         audit(self.folder, "a"*64, load)
+        load["soak"]["prewarm_ok"] = 2
+        with self.assertRaisesRegex(ValueError, "prewarm"):
+            audit(self.folder, "a"*64, load)
+        load["soak"]["prewarm_ok"] = 1
         with self.assertRaisesRegex(ValueError, "signal mismatch"):
             load["shutdown"]["signal"]["initial"][0]["status"] = 429
             audit(self.folder, "a"*64, load)

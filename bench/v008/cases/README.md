@@ -373,6 +373,14 @@ observed after SIGTERM may belong to an earlier connection attempt.
 Require at least one acknowledged and one outstanding request at the
 signal. Preserve all 320 or more submissions when diagnosing a failure.
 
+Full qualification also checks the first wave against the counts taken
+at the signal. It counts successful prewarm IDs directly from the client
+records and checks that the preceding batch was below 50,000 successes.
+The short load report retains each fresh wave in `soak.burst_waves`.
+The verifier checks every starting ID, all 80 fresh sockets per wave and
+the maximum connect time, as well as samples from warmup and both RSS
+windows. A failed or missing observation blocks the full receipt.
+
 To investigate one run in fish, set `order` to its order directory.
 
 ```fish

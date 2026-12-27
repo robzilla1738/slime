@@ -459,6 +459,7 @@ async function runSoak(work, durationS = 30) {
       console.log(`PASS soak_${durationS}s: ok=${ok} overload_or_abort=${overloadOrAbort} unexpected=${unexpected} rss_w1=${w1} rss_w2=${w2} growth=${growthPct.toFixed(2)}% fd_start=${fdStart} fd_final=${finalFds}`);
       return {
         bursts: connectionStats,
+        burst_waves: bursts,
         receipts,
         duration_s: durationS,
         warmup_s: warmupMs / 1000,

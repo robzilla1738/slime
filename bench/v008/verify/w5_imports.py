@@ -29,7 +29,7 @@ def receipt(text, key, position):
           and type(data["decisions"][0]) is int, f"receipt {key}")
 
 
-def inspect(folder, phase, binary):
+def inspect(folder, phase, binary, *, load=None):
     snapshot = folder / f"{phase}.sqlite"
     report = json.loads((folder / f"{phase}.json").read_bytes(), object_pairs_hook=unique)
     check(report["schema"] == "slime-w5-imports/1" and report["phase"] == phase
@@ -55,6 +55,13 @@ def inspect(folder, phase, binary):
             continue
         else:
             errors[key] = status
+    if load is not None:
+        # IDs are assigned before issuing each batch. A total across the
+        # entire run cannot establish when the prewarm target was reached.
+        end = load["prewarm_attempts"]
+        acknowledged = sum(int(key) <= end for key in replies)
+        previous = sum(int(key) <= end - 16 for key in replies)
+        check(acknowledged == load["prewarm_ok"] and previous < 50000, "prewarm acknowledgements")
     # Node captured a SQLite online backup after shutdown. Open that one file
     # independently, without modifying the evidence or consulting adjacent WALs.
     uri = snapshot.resolve().as_uri() + "?immutable=1&mode=ro"
@@ -89,7 +96,7 @@ def audit(folder, binary, report):
         row = report[phase]
         sent = (row["submitted"] if phase == "shutdown" else
                 row["prewarm_attempts"] + row["bursts"]["cycles"] * 16 + row["bursts"]["attempted"])
-        observed = inspect(folder, phase, binary)
+        observed = inspect(folder, phase, binary, load=row if phase == "soak" else None)
         if phase == "shutdown":
             raw = json.loads((folder / "shutdown.json").read_bytes(), object_pairs_hook=unique)
             signal = row["signal"]

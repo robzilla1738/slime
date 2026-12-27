@@ -17,10 +17,11 @@ def sample():
                 soak=dict(duration_s=30, warmup_s=5, prewarm_rows=50000, prewarm_attempts=50000, prewarm_ok=50000,
                           unexpected=0, ok=50239, overload_or_abort=1, db_total=50239,
                           receipts=dict(checked=50239, committed=50239, unacknowledged=0),
-                          bursts=dict(waves=1, cycles=10, partialWrites=16, attempted=80, connected=80),
+                          bursts=dict(waves=1, cycles=10, partialWrites=16, attempted=80, connected=80, maxConnectMs=3),
+                          burst_waves=[dict(firstId=50161, fresh=80, lastConnectMs=3)],
                           rss_win1_median_bytes=102400, rss_win2_median_bytes=111616,
-                          rss_warm_kib=[], rss_win1_kib=[100], rss_win2_kib=[109],
-                          fd_samples=[dict(ms=5050, fds=18, ok=50010), dict(ms=20100, fds=18, ok=50100),
+                          rss_warm_kib=[99], rss_win1_kib=[100], rss_win2_kib=[109],
+                          fd_samples=[dict(ms=1100, fds=18, ok=50001), dict(ms=5050, fds=18, ok=50010), dict(ms=20100, fds=18, ok=50100),
                                       dict(ms=35100, fds=9, ok=50239)],
                           fd_post_warmup=18, fd_final=9, fd_leak_delta=-9))
 
@@ -82,6 +83,28 @@ ok 4 - W5 refuses to start without a ledger row and can recover
                     run.update(rss_win2_median_bytes=112639, rss_win2_kib=[110])
                 with self.assertRaises(ValueError):
                     w5.audit(report, "a"*64)
+
+    def test_raw_observations(self):
+        for change in (dict(firstId=50160), dict(fresh=79), dict(lastConnectMs=2),
+                       dict(lastConnectMs=-1)):
+            report = sample()
+            report["soak"]["burst_waves"][0].update(change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                w5.audit(report, "a"*64)
+        for change in (dict(connectedMs=42, completedMs=43), dict(completedMs=44)):
+            report = sample()
+            # All 17 completed responses before the signal were acknowledged.
+            # A completed first-wave rejection would contradict that count.
+            report["shutdown"]["signal"]["initial"][0].update(status=429)
+            with self.assertRaises(ValueError):
+                w5.audit(report, "a"*64)
+            report["shutdown"]["signal"]["initial"][0].update(change)
+            w5.audit(report, "a"*64)
+        report = sample()
+        report["soak"]["rss_warm_kib"] = []
+        report["soak"]["fd_samples"].pop(0)
+        with self.assertRaises(ValueError):
+            w5.audit(report, "a"*64)
 
     def test_mutations(self):
         report = sample()
