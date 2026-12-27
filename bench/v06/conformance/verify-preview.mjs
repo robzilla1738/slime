@@ -44,11 +44,15 @@ function verify(file) {
   assert.equal(Number(archiveBytes), host.archive_bytes, "archive size differs");
   assert(host.archive_bytes > 0 && host.archive_bytes < 15 * 1024 ** 2, "archive size budget");
 
-  for (const expected of ["iso add", "particle step"]) {
-    match(new RegExp(`^test ${expected} \\.\\.\\. ok \\(\\d+(?:\\.\\d+)? ms\\)$`));
-  }
-  assert.equal(lines.filter(line => line.startsWith("test result: 1 passed; 0 failed (")).length, 2,
-    "extracted package and particle tests");
+  const installedTests = ["iso add", "particle step"];
+  if (version === "0.0.8") installedTests.push("full point excluded and ties prefer lower IDs");
+  const summaries = installedTests.map(name => {
+    const {index} = match(new RegExp(`^test ${name} \\.\\.\\. ok \\(\\d+(?:\\.\\d+)? ms\\)$`));
+    assert.match(lines[index + 1], /^test result: 1 passed; 0 failed \(\d+(?:\.\d+)? ms\)$/, name);
+    return index + 1;
+  });
+  assert.deepEqual(lines.flatMap((line, i) => line.startsWith("test result: 1 passed;") ? [i] : []),
+    summaries, "extracted toolchain test order and counts");
   if (version === "0.0.8") {
     const files = [
       "manifest.json", "wgsl", "wasm", "compute.mjs", "compute.d.mts",
