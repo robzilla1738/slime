@@ -18,6 +18,19 @@ Inspect `report.json` for unique counts, timings, compiler identity and corpus d
 
 After the run, use `python3 -B bench/v008/conformance/audit.py target/conformance-full` or add `--smoke` for the smoke directory. This independent checker reconstructs inputs and answers with Python integers, verifies that the Slime source contains the corresponding guards and functions, reconstructs source order from the seed, checks rejection categories and validates the compiler and corpus digests. It checks evidence consistency only. Running the actual compiler campaign is still required.
 
+## Rotating million-case run
+
+Choose and record a different decimal seed (1 through 4294967295) before each campaign. Reuse the original seed to investigate a failure. A date in YYYYMMDD form works for one daily run. The fixed qualification campaign above always uses its original seed and counts.
+
+```sh
+node bench/v008/conformance/run.mjs target/release/slime target/rotation-20261227 --million 20261227
+python3 -B bench/v008/conformance/audit.py target/rotation-20261227 --million 20261227
+```
+
+This opt-in run checks 1,000,000 distinct generated positive function bodies, 10,000 rejected programs and the curated controls. It retains intermediate builds for each batch. Allow multiple gigabytes of free space. Four backends exercise each positive function on one generated input. The six templates still limit what this campaign can establish. Count uniqueness within each run. Never sum distinct counts across seeds without deduplicating the sources.
+
+All three modes keep the VM and JIT guard results, each native and Wasm result and the diagnostic locations reported for negative tests. A batch missing its observations is incomplete. Use the matching revision of the auditor for older evidence.
+
 ## Floating point, text, aggregate and trap checks
 
 The smoke and full commands both run [edges.slime](edges.slime). For a development check with an existing debug CLI, use a fresh output path and run both commands from the repository root.

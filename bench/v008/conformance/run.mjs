@@ -20,16 +20,20 @@ import {
   appendFileSync,
 } from "node:fs";
 
-const [compiler, output, flag] = process.argv.slice(2);
-if (!compiler || !output || (flag && flag !== "--smoke"))
-  throw Error("node run.mjs SLIME_BIN NEW_OUTPUT_DIR [--smoke]");
-const smoke = flag === "--smoke";
+const [compiler, output, ...options] = process.argv.slice(2);
+const smoke = options.length === 1 && options[0] === "--smoke";
+const million = options.length === 2 && options[0] === "--million";
+if (!compiler || !output || (options.length && !smoke && !million))
+  throw Error("node run.mjs SLIME_BIN NEW_OUTPUT_DIR [--smoke | --million SEED]");
+// Keep qualification pinned. Only the separate rotating campaign takes a seed.
+if (million && (!/^[1-9][0-9]{0,9}$/.test(options[1]) || Number(options[1]) > 0xffffffff))
+  throw Error("SEED must be a decimal integer from 1 to 4294967295");
+const seed = million ? Number(options[1]) : 0x20260008;
 const out = resolve(output);
 mkdirSync(out);
 const bin = join(out, "slime");
 copyFileSync(resolve(compiler), bin);
 const digest = (b) => createHash("sha256").update(b).digest("hex");
-const seed = 0x20260008;
 const started = performance.now();
 let state = seed;
 function next() {
@@ -197,6 +201,7 @@ ${guards}
     join(out, label + ".json"),
     JSON.stringify({ input, rows }, null, 2),
   );
+  const observed = {};
   for (const backend of ["vm", "jit"]) {
     const invoke = async (name) =>
       JSON.parse(
@@ -213,6 +218,7 @@ ${guards}
         ]),
       ).result;
     const result = await invoke("verify");
+    observed[backend] = result;
     if (result !== 0) {
       const bad = rows[result - 1];
       checkValue(backend, bad, await invoke("case_" + (result - 1)));
@@ -256,10 +262,18 @@ ${rows.map((_, i) => '  printf("%lld\\n", (long long)case_' + i + "(x));").join(
   const { instance } = await WebAssembly.instantiate(
     readFileSync(join(dir, label + ".wasm")),
   );
+  observed.native = native;
+  observed.wasm = rows.map((_, i) => Number(instance.exports["case_" + i](input)));
   rows.forEach((r, i) => {
     checkValue("native", r, native[i]);
-    checkValue("wasm", r, Number(instance.exports["case_" + i](input)));
+    checkValue("wasm", r, observed.wasm[i]);
   });
+  // Before successful completion the file intentionally has no observations.
+  // A partial batch is useful for reproduction but cannot certify a result.
+  writeFileSync(
+    join(out, label + ".json"),
+    JSON.stringify({ input, rows, observed }),
+  );
   report.backendExecutions += 4 * rows.length;
 }
 
@@ -298,7 +312,10 @@ async function reject(source, code, line, slot) {
   );
   appendFileSync(
     join(out, "rejections.jsonl"),
-    JSON.stringify({ key, code, line, source }) + "\n",
+    JSON.stringify({
+      key, code, line, source,
+      errors: errors.map((d) => ({ code: d.code, line: d.primary_span?.start_line })),
+    }) + "\n",
   );
   report.diagnostics[code] = (report.diagnostics[code] ?? 0) + 1;
   return true;
@@ -329,7 +346,7 @@ for (const [file, line] of [
 }
 report.edges = await runEdges({ out, run, bin, identify });
 report.backendExecutions += report.edges.backendExecutions;
-const target = smoke ? 24 : 100000;
+const target = smoke ? 24 : million ? 1_000_000 : 100_000;
 report.curatedMs = performance.now() - started;
 const pending = [];
 let scheduled = 0;
@@ -391,6 +408,7 @@ report.negativeMs = performance.now() - positiveEnd;
 report.elapsedMs = performance.now() - started;
 report.uniqueSources = unique.size;
 report.corpusDigest = digest([...unique].join("\n"));
+assert.equal(digest(readFileSync(bin)), report.compiler, "compiler changed during campaign");
 report.verdict = smoke ? "smoke" : "pass";
 writeFileSync(join(out, "report.json"), JSON.stringify(report, null, 2));
 console.log(report);
