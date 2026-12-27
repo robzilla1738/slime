@@ -10,7 +10,7 @@ fn committed_timeout_precedes_later_message_or_close() {
             let ch = if rendezvous {
                 Chan::rendezvous("ordering")
             } else {
-                Chan::new(1, "ordering").unwrap()
+                Chan::new(1, "ordering").expect("capacity one is valid")
             };
             assert!(matches!(
                 ch.poll_recv_wait(receiver, Some(10), 9, false),
