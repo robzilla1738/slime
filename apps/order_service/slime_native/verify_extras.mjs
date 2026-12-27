@@ -5,6 +5,7 @@
 // 4. Sustained overload / disconnect / recovery soak (RSS growth < 10%, zero FD leaks)
 // 5. Binary audit (raw/stripped/gzip-9, otool -L, nm) + interleaved paired W5 benchmark merge
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import { execFile, execFileSync } from "node:child_process";
 import { once } from "node:events";
@@ -121,7 +122,8 @@ function auditBinary(binPath, tempDir) {
   const leaked = forbidden.filter((sym) => nm.includes(sym));
   assert.deepEqual(leaked, [], `slime_order leaked forbidden symbols: ${leaked}`);
   const linkedNetFfiUnusedWs = nm.includes("slime_ws_v1_");
-  return { rawBytes, strippedBytes, gzip9Bytes: gz.length, dylibs, forbiddenLeaked: leaked, linkedNetFfiUnusedWs };
+  const sha256 = createHash("sha256").update(readFileSync(binPath)).digest("hex");
+  return { sha256, rawBytes, strippedBytes, gzip9Bytes: gz.length, dylibs, forbiddenLeaked: leaked, linkedNetFfiUnusedWs };
 }
 
 function makeEnv(dbDir) {
@@ -326,6 +328,7 @@ async function runSoak(work, durationS = 30) {
         assert(performance.now() - prewarmStart < 300000, "prewarm made insufficient progress");
         await traffic.batch("prewarm", 16, { agent });
       }
+      const prewarmAttempts = traffic.seq;
       const { rss: rssAfterPrewarm } = await sampleProcess(srv.pid);
       const t0 = performance.now();
       const warmupMs = Number(process.env.SOAK_WARMUP_MS || 5000);
@@ -407,6 +410,7 @@ async function runSoak(work, durationS = 30) {
         duration_s: durationS,
         warmup_s: warmupMs / 1000,
         prewarm_rows: prewarmRows,
+        prewarm_attempts: prewarmAttempts,
         rss_after_prewarm_bytes: rssAfterPrewarm,
         ok,
         overload_or_abort: overloadOrAbort,

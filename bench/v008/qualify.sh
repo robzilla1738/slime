@@ -33,6 +33,8 @@ python3 -B bench/v008/verify/test_report.py
 python3 -B bench/v008/verify/test_receipt.py
 python3 -B bench/v008/agents/test_trial.py
 python3 -B bench/v008/ci/test_audit.py
+python3 -B bench/v008/cases/test_w5_peers.py
+python3 -B bench/v008/verify/test_w5.py
 node --test apps/order_service/slime_native/http_client.test.mjs
 bash bench/v008/cases/tls.sh "$out/tls-interop" | tee "$out/tls.log"
 node tools/validate_editor.mjs
@@ -100,6 +102,12 @@ if [[ "$parallel" == 1 ]]; then
   if [[ "$failed" != 0 ]]; then exit 1; fi
 else
   services
+fi
+# Run only after the CPU-heavy campaigns have joined. Keep diagnostic
+# binaries and nonstandard workload settings out of the release receipt.
+if [[ "$mode" == full ]]; then
+  SLIME_ORDER_BIN="$out/order/slime_order" EXTRAS_JSON="$out/order/load.json" \
+    node apps/order_service/slime_native/verify_extras.mjs 2>&1 | tee "$out/order/load.log"
 fi
 python3 -B bench/v008/verify/receipt.py finish "$mode" "$slime" "$out"
 echo "Slime 0.0.8 $mode compiler and service checks passed"

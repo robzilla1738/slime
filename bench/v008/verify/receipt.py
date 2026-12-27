@@ -15,6 +15,7 @@ import sys
 import heap_evidence
 import semantic_evidence
 import transaction_evidence
+import w5
 
 ROOT = Path(__file__).resolve().parents[3]
 BENCH = ROOT / "bench/v008"
@@ -233,6 +234,7 @@ def audit(out, binary, mode):
     command(sys.executable, "-B", BENCH / "conformance/audit.py", out / "conformance",
             *(["--smoke"] if smoke else []))
     if not smoke:
+        w5.audit(read(out / "order/load.json"), digest(out / "order/slime_order"))
         transaction_evidence.shop(read(out / "shop-schedule.json"), compiler)
         transaction_evidence.dispatch(read(out / "history.json"))
         require("Stalled W5 writer correctly inconclusive." in (out / "startup.log").read_text(),

@@ -196,6 +196,15 @@ jobs:
           echo "$sha_a" > target/wasm-determinism/order_policy.wasm.sha256
           python3 -B bench/v008/verify/cold_wasm.py build target/release/slime target/wasm-determinism/cold
           cmp target/wasm-determinism/order_policy.wasm target/wasm-determinism/cold/order_policy.wasm
+      - name: Check the native Dispatch viewer
+        run: xvfb-run -a sh apps/dispatch/desktop/linux/build.sh --test
+      - name: Preserve short-load evidence even on failure
+        if: always() && env.SLIME_SOURCE_CAMPAIGN == 'full'
+        uses: actions/upload-artifact@v4
+        with:
+          name: w5-short-linux
+          path: target/qualification-full.*/order/load.*
+          if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         with:
           name: wasm-linux
@@ -415,6 +424,15 @@ jobs:
       - name: Retain the tested demo pack for release
         if: env.SLIME_SOURCE_CAMPAIGN == 'full'
         run: cp target/showcase/Slime-offline-demos.zip dist/
+      - name: Check the native Dispatch viewer
+        run: sh apps/dispatch/desktop/build.sh --test
+      - name: Preserve short-load evidence even on failure
+        if: always() && env.SLIME_SOURCE_CAMPAIGN == 'full'
+        uses: actions/upload-artifact@v4
+        with:
+          name: w5-short-macos
+          path: target/qualification-full.*/order/load.*
+          if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         with:
           name: wasm-macos
