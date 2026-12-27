@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import platform
 import select
+import socket
 import sqlite3
 from statistics import median
 import subprocess
@@ -22,7 +23,7 @@ from record_perf_audit import audit_http, frames, require
 from record_perf_effects import db_scopes, w5_batches
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "v007/shop"))
-from http_client import send_request
+from http_client import format_request, read_http_response, send_request
 from model import LedgerModel, OPENING_STOCK, SKU, wire
 
 
@@ -50,14 +51,47 @@ def server(binary, db, recording):
         require(proc.returncode == 0, f"shutdown failed for {db}")
 
 
-def shop(port):
+def timed_checkout(port, body, phases, index):
+    # Mirror v007 shop/http_client.send_request. Keep setup and close separate
+    # so thread scheduling there cannot be misreported as server response time.
+    raw = format_request(body)
+    start = perf_counter_ns()
+    with socket.create_connection(("127.0.0.1", port), timeout=6.0) as sock:
+        connected = perf_counter_ns()
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.settimeout(6.0)
+        ready = perf_counter_ns()
+        sock.sendall(raw)
+        sent = perf_counter_ns()
+        status, _, payload = read_http_response(sock)
+        received = perf_counter_ns()
+    closed = perf_counter_ns()
+    phases[index] = dict(connect=connected-start, setup=ready-connected,
+                         send=sent-ready, read=received-sent, close=closed-received)
+    return status, payload
+
+
+def phase_summary(phases):
+    summary = {}
+    for name in phases[0]:
+        values = sorted(item[name] for item in phases)
+        summary[name] = dict(max_ns=values[-1], p99_ns=values[math.ceil(.99*len(values))-1],
+                             over_10ms=sum(ns > 10_000_000 for ns in values))
+    return summary
+
+
+def shop(port, phases=None):
     ledger = LedgerModel()
     orders = [wire(dict(id=i+1, sku=SKU, qty=1)) for i in range(OPENING_STOCK)]
     expected = [ledger.post(json.loads(order)) for order in orders]
 
     def submit(connection, index):
         slot = index % OPENING_STOCK
-        reply = send_request(port, orders[slot])
+        if phases is None:
+            reply = send_request(port, orders[slot])
+        else:
+            arrival = index if connection is None else OPENING_STOCK + index
+            reply = timed_checkout(port, orders[slot], phases, arrival)
         require(reply == expected[slot], f"bad Shop receipt {index}")
         return (orders[slot], *reply)
 
@@ -135,18 +169,22 @@ def drive(port, submit, clients, warmup, measured):
                            p99_ns=sorted(elapsed)[math.ceil(.99*measured)-1])
 
 
-def trial(directory, service, binary, record, **load):
+def trial(directory, service, binary, record, diagnostic=False, **load):
     directory.mkdir()
     db = directory / "service.db"
     recording = directory / "capture.slimerun" if record else None
+    phases = [None] * (OPENING_STOCK + load["warmup"] + load["measured"]) if diagnostic else None
     with server(binary, db, recording) as port:
         if service == "shop":
-            submit, seeds, check = shop(port)
+            submit, seeds, check = shop(port, phases)
         else:
             submit, seeds = w5, []
         observed, result = drive(port, submit, **load)
         start = perf_counter_ns()
     result["shutdown_ns"] = perf_counter_ns() - start
+    if diagnostic:
+        (directory / "phases_ns.json").write_text(json.dumps(phases) + "\n")
+        result["measured_phases"] = phase_summary(phases[-load["measured"]:])
     exchanges = seeds + observed
     with (directory / "observed.jsonl").open("x") as log:
         for request, status, reply in exchanges:
@@ -194,8 +232,14 @@ def main():
     parser.add_argument("--default", type=Path, required=True)
     parser.add_argument("--record", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--smoke", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--smoke", action="store_true")
+    mode.add_argument("--shop-phases", action="store_true",
+                      help="diagnostic only, five Shop pairs at four clients with TCP phase timings")
     args = parser.parse_args()
+    if args.shop_phases and args.service != "shop":
+        parser.error("--shop-phases requires --service shop")
+    diagnostic = args.shop_phases or args.smoke
     binaries = {"default": args.default.resolve(), "record": args.record.resolve()}
     hashes = {}
     for arm, path in binaries.items():
@@ -206,11 +250,11 @@ def main():
     directory = args.out.resolve()
     directory.mkdir(parents=True)
     pairs = 1 if args.smoke else 5
-    ladder = [4] if args.smoke else [1, 4, 16, 32]
+    ladder = [4] if diagnostic else [1, 4, 16, 32]
     warmup, measured = (32, 100) if args.smoke or args.service == "w5" else (100, 1000)
     manifest = dict(service=args.service, binary_sha256=hashes, platform=platform.platform(),
                     python=platform.python_version(), pairs=pairs, ladder=ladder, warmup=warmup,
-                    measured=measured, smoke=args.smoke)
+                    measured=measured, smoke=args.smoke, shop_phases=args.shop_phases)
     (directory / "plan.json").write_text(json.dumps(manifest, indent=2) + "\n")
     results = {}
     for offset, clients in enumerate(ladder):
@@ -225,13 +269,13 @@ def main():
                 require(sha256(binaries[arm].read_bytes()).hexdigest() == hashes[arm],
                         f"changed binary {arm}")
                 metrics = trial(run, args.service, binaries[arm], arm == "record",
-                                clients=clients, warmup=warmup, measured=measured)
+                                diagnostic=args.shop_phases, clients=clients, warmup=warmup, measured=measured)
                 row[arm] = {k: v for k, v in metrics.items() if k != "samples_ns"}
             rows.append(row)
             print(json.dumps(dict(clients=clients, pair=pair+1, **row)), flush=True)
-        results[clients] = dict(rows=rows, summary=None if args.smoke else paired_summary(rows))
+        results[clients] = dict(rows=rows, summary=None if diagnostic else paired_summary(rows))
 
-    passed = all(r["summary"]["within_10_percent"] for r in results.values()) if not args.smoke else None
+    passed = all(r["summary"]["within_10_percent"] for r in results.values()) if not diagnostic else None
     report = dict(**manifest, results=results, passed=passed)
     (directory / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     if passed is False:

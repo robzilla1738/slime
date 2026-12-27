@@ -3,8 +3,9 @@ import json
 from hashlib import sha256
 import struct
 import unittest
+from unittest.mock import patch
 
-from record_perf import paired_summary
+from record_perf import paired_summary, send_request, timed_checkout
 from record_perf_audit import audit_http, checksum, frames
 from record_perf_effects import db_scopes, w5_batches
 
@@ -85,6 +86,20 @@ class Controls(unittest.TestCase):
         orders[0]["cols"]["cents"]["v"] += 1
         with self.assertRaises(ValueError):
             w5_batches([intent, commit], exchanges)
+
+    def test_shop_diagnostic_matches_original_socket_calls(self):
+        phases = [None]
+        args = (8080, b'{"id":1,"sku":101,"qty":1}')
+        with patch("socket.create_connection") as create:
+            sock = create.return_value.__enter__.return_value
+            sock.recv.return_value = b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\n{}"
+            expected = send_request(*args)
+            calls = list(create.mock_calls)
+            create.reset_mock()
+            self.assertEqual(timed_checkout(*args, phases, 0), expected)
+            self.assertEqual(create.mock_calls, calls)
+        self.assertEqual(set(phases[0]), {"connect", "setup", "send", "read", "close"})
+        self.assertTrue(all(ns >= 0 for ns in phases[0].values()))
 
     def test_paired_budget(self):
         def result(speed, p99):
