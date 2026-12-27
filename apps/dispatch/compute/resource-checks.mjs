@@ -1,7 +1,7 @@
 import { createDispatch } from "./index.mjs";
 import { resourceBudget, resourceFixture } from "./resource-fixture.mjs";
 
-function traceWebGPU() {
+export function traceWebGPU() {
   const originals = [];
   const buffers = new WeakMap();
   const initialViews = new WeakMap();

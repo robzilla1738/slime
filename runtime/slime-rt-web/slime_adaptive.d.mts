@@ -32,9 +32,31 @@ export interface AdaptiveWorkerEstimate {
   readonly rejected: string | null;
 }
 export type AdaptiveBackend = "cpu" | "simd" | "workers" | "gpu";
+export interface AdaptiveEnergyMeter {
+  readonly calibrationId: string;
+  /** Measurement boundary, e.g. wall, package or GPU. */
+  readonly domain: string;
+  readonly resolutionJ: number;
+  /** Synchronous cumulative counter. Read twice for a completed call. */
+  readJoules(): number;
+}
+export interface AdaptiveEnergyObservation {
+  readonly calibrationId: string;
+  readonly domain: string;
+  readonly resolutionJ: number;
+  readonly startJ: number;
+  readonly endJ: number;
+  /** Gross delta, unknown for mixed-backend recovery. */
+  readonly observedJ: number | null;
+  /** True only for samples admitted to warm calibration. */
+  readonly sampled: boolean;
+  /** Prior medians for this exact shape, null until calibrated. */
+  readonly predictedJ: Readonly<Record<AdaptiveBackend, number | null>>;
+}
 export interface AdaptiveDecision {
   readonly backend: AdaptiveBackend;
-  readonly objective: "latency" | "memory";
+  readonly objective: "latency" | "memory" | "energy";
+  readonly energy: AdaptiveEnergyObservation | null;
   readonly cpuEstimate: AdaptiveCpuEstimate;
   readonly simdScratchBytes: number;
   /** Total reservation across live Wasm instances after execution. */
@@ -78,9 +100,10 @@ export interface AdaptiveKernel<D = object> {
   /** Dispose idle resources and await worker termination. */
   close(): Promise<void>;
 }
-export type AdaptiveOptions<D = object> = Omit<ComputeOptions<D>, "backend"> & {
-  /** Memory minimizes page growth and avoids additional execution instances. */
-  objective?: "latency" | "memory";
+export type AdaptiveOptions<D = object> = Omit<ComputeOptions<D>, "backend"> & (
+  | { objective: "energy"; energyMeter: AdaptiveEnergyMeter }
+  | { objective?: "latency" | "memory"; energyMeter?: never }
+) & {
   /** Page-rounded adapter scratch above initial Wasm memories across all instances. */
   maxCpuScratchBytes?: number;
   /** Byte length of the final result. */

@@ -127,3 +127,38 @@ for (const limit of [131071, 131072]) {
   assert.equal(d.simdRejected, limit === 131072 ? null : "CPU scratch limit");
   map.destroy();
 }
+
+// Scripted joules exercise the policy on a vector prefix and scalar tail.
+// The resolution tie keeps CPU, then a larger gap makes SIMD preferable.
+{
+  let counter = 0, reads = 0, delta;
+  const energyMeter = {
+    calibrationId: "fixture", domain: "fixture", resolutionJ: 0.5,
+    readJoules() {
+      if (++reads % 2 === 0) counter += delta;
+      return counter;
+    },
+  };
+  const map = await loadAdaptiveCompute("times", {wasm,simd:true,objective:"energy",energyMeter});
+  try {
+    for (let i = 0; i < 34; i++) {
+      const vector = i < 8 ? i % 2 === 1 : i >= 11 && i !== 32;
+      delta = vector ? 2 : i < 8 ? 2.5 : 8;
+      const result = await map.runSteps(37,2,x,y);
+      assert(new Float32Array(result.buffer).every(v => v === 24));
+      const d = map.lastDecision;
+      assert.equal(d.backend, vector ? "simd" : "cpu");
+      assert.equal(d.energy.sampled, i >= 2);
+      assert.equal(d.energy.observedJ, delta);
+      if (i >= 8) assert.equal(d.reason, i < 11 ? "energy within resolution"
+        : i === 32 ? "drift probe" : "measured energy");
+    }
+    assert.equal(reads, 68);
+    map.resetDevice();
+    await map.runSteps(37,2,x,y);
+    assert.equal(map.lastDecision.energy.sampled, false);
+    assert.equal(map.lastDecision.energy.predictedJ.simd, null);
+  } finally {
+    map.destroy();
+  }
+}

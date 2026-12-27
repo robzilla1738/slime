@@ -68,6 +68,8 @@ def main():
         "manifest_sha256": digest(manifest),
         "input_sha256": digest(points),
         "artifact_sha256": digest(artifact),
+        "driver_sha256": digest(HERE / "measure.mjs"),
+        "tracer_sha256": digest(HERE / "resource-checks.mjs"),
         "host": platform.platform(),
         "timestamp": datetime.now(UTC).isoformat(),
     }
