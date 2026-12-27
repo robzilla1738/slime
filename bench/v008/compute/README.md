@@ -245,6 +245,48 @@ run verified counts through 1,000,000. Independent x86-64 execution of
 the compound maps remains outstanding.
 This test measures correctness only.
 
+### Compare native scalar and SIMD on one CPU
+
+Run the [paired benchmark](native_pair.py) from the repository root with
+Python 3.10+, a Slime CLI built from this revision, Clang and llvm-objdump
+on macOS or Linux. Choose a new output directory for each run. Pass
+`--check-only` to build, inspect instructions and exercise the correctness
+controls without collecting timings.
+
+```fish
+python3 bench/v008/compute/native_pair.py --slime target/debug/slime --out target/native-pair-01
+```
+
+The [kernel](blend.slime) blends two intensity arrays by one quarter.
+The [C driver](native_pair.c) computes the independent reference as
+`(3*x+y)/262144` from deterministic 16-bit integer samples. All intermediate
+values are exactly representable. It checks input values, every output bit,
+return counts and guard values on warmup and after each timed batch.
+The runner requires matching checksums within each pair and across blocks.
+Checksums are fingerprints for comparing samples. The full element checks
+decide correctness. A control corrupts a vector result, a scalar tail value
+and the output after a rejected call. Each must fail validation. The runner
+also checks the linked executable for separate scalar and four-lane
+subtract, multiply and add instructions.
+
+Each of 30 fresh processes runs a shuffled size matrix. Each size starts
+with scalar in 15 blocks and SIMD in 15. Both use the same resident inputs
+and output address. Counts 0, 1 and 3 record SIMD refusal without a timing
+ratio. Counts 4, 5, 37, 63–65, 255–257, 4,096, 100,003 and 1,000,000 cover
+complete groups and tails. After a warm call, the timer includes
+`ceil(262144/count)` synchronous checked C ABI calls and their return-count
+checks. Allocation, setup, output validation, hashing and I/O are excluded.
+
+Inspect `report.json` for the CPU, OS, load averages, compiler versions,
+build commands, SHA-256 digests and chronological samples. Each timing
+summary reports median, nearest-rank p95, sample variance and standard
+deviation of **batch average nanoseconds per call**. The paired effect is
+the median of scalar time divided by SIMD time. Values above 1 favor SIMD.
+The 95% percentile interval resamples the 30 paired blocks 5,000 times.
+Keep all raw block files, including slow observations. This diagnostic
+measures one warm kernel. It cannot establish cold latency, energy use,
+general speedup, or performance on another processor.
+
 ### Check Linux and Windows x86-64 output
 
 Use the Windows cartridge to build a C header, COFF object and static
