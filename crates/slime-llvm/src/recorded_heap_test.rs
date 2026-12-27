@@ -67,7 +67,10 @@ int main(int argc, char **argv) {
 #[test]
 fn recorded_heap_only_instruments_known_slime_helpers() {
     let user_text = r#"@name = private constant [15 x i8] c"@__slime_alloc(""#;
-    assert_eq!(crate::emit::recording_ir(user_text).unwrap(), user_text);
+    assert_eq!(
+        crate::emit::recording_ir(user_text).expect("preserve user constant"),
+        user_text
+    );
     assert!(crate::emit::recording_ir("declare ptr @__slime_alloc(i64)").is_err());
 }
 
@@ -100,16 +103,17 @@ attributes #0 = { alwaysinline }
     let run = dir.join("heap.slimerun");
     for enabled in [false, true] {
         let bin = dir.join(if enabled { "recorded" } else { "ordinary" });
-        compile_native_with_record(&ir, &bin, &opts, Some(HARNESS), enabled).unwrap();
+        compile_native_with_record(&ir, &bin, &opts, Some(HARNESS), enabled)
+            .expect("build native heap probe");
         let status = Command::new(&bin)
             .env("SLIME_RECORD_OUT", &run)
             .env_remove("SLIME_RECORD_POLICY")
             .status()
-            .unwrap();
+            .expect("execute heap probe");
         assert!(status.success());
         assert_eq!(run.exists(), enabled);
     }
-    let bytes = fs::read(&run).unwrap();
+    let bytes = fs::read(&run).expect("load heap recording");
     let archive = String::from_utf8_lossy(&bytes);
     assert!(archive.starts_with("SLMRUN02"));
     assert_eq!(archive.matches("ResponseSent").count(), 5);
@@ -122,5 +126,5 @@ attributes #0 = { alwaysinline }
         );
         assert!(archive.contains(&expected), "missing {expected}");
     }
-    fs::remove_dir_all(dir).unwrap();
+    fs::remove_dir_all(dir).expect("clean temporary heap probe");
 }
