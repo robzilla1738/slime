@@ -585,6 +585,38 @@ static void json_escape_append(json_buf *fp, const char *s, size_t len) {
 }
 
 #ifdef SLIME_CAP_DB_ACTIVE
+/* SQLite still supplies a fresh snapshot on every event. Reuse only the
+ * already-encoded row prefix whose complete binary column names, types and
+ * values match this snapshot. Table metadata is always encoded afresh.
+ * The hash only chooses a slot. Never accept a hash as proof of equality.
+ * At most four 128 KiB entries, only when no redaction was required. */
+typedef struct {
+    uint8_t *bytes;
+    size_t raw, encoded;
+    uint32_t rows, columns;
+} row_prefix;
+
+static row_prefix s_prefixes[4];
+
+static void clear_prefixes_locked(void) {
+    for (size_t i = 0; i < 4; ++i) free(s_prefixes[i].bytes);
+    memset(s_prefixes, 0, sizeof(s_prefixes));
+}
+
+static void save_prefix_locked(row_prefix *entry, const uint8_t *data, size_t raw,
+                               const json_buf *mem, size_t start, uint32_t rows, uint32_t columns) {
+    if (mem->failed || rows < 8u || !columns || s_frame_full) return;
+    size_t encoded = mem->len - start;
+    size_t cap = s_frame_budget / 4;
+    if (cap > 128 * 1024) cap = 128 * 1024;
+    if (raw > cap || encoded > cap - raw || !encoded) return;
+    uint8_t *bytes = realloc(entry->bytes, raw + encoded);
+    if (!bytes) return;
+    memcpy(bytes, data, raw);
+    memcpy(bytes + raw, mem->data + start, encoded);
+    *entry = (row_prefix){bytes, raw, encoded, rows, columns};
+}
+
 static void write_single_slmp_table_locked(
     json_buf *mem, const uint8_t *p, size_t len) {
     if (!p || len < 30u || memcmp(p, "SLMP", 4) != 0) {
@@ -605,6 +637,7 @@ static void write_single_slmp_table_locked(
     uint32_t col_count = rd_u32_le(p + pos); pos += 4u;
     uint32_t row_count = rd_u32_le(p + pos); pos += 4u;
 
+    size_t columns_start = pos;
     const char **cols = (col_count > 0u) ? (const char **)calloc(col_count, sizeof(char *)) : NULL;
     size_t *clens = (col_count > 0u) ? (size_t *)calloc(col_count, sizeof(size_t)) : NULL;
     int *creacted = (col_count > 0u) ? (int *)calloc(col_count, sizeof(int)) : NULL;
@@ -648,7 +681,18 @@ static void write_single_slmp_table_locked(
         json_text(mem, "\"id\"");
     }
     json_text(mem, ",\"rows\":[");
-    for (uint32_t r = 0; r < row_count && parsed_cols == col_count; r++) {
+    row_prefix *entry = &s_prefixes[fnv1a64((const uint8_t *)tname, tlen) % 4u];
+    size_t start = mem->len;
+    uint32_t reused = 0;
+    int cacheable = parsed_cols == col_count && !s_frame_full;
+    if (cacheable && entry->bytes && entry->columns == col_count && entry->rows <= row_count
+        && entry->raw <= len - columns_start
+        && !memcmp(entry->bytes, p + columns_start, entry->raw)) {
+        json_bytes(mem, (const char *)entry->bytes + entry->raw, entry->encoded);
+        pos = columns_start + entry->raw;
+        reused = entry->rows;
+    }
+    for (uint32_t r = reused; r < row_count && parsed_cols == col_count; r++) {
         if (r > 0u) json_char(mem, ',');
         size_t r_pos = pos;
         char pk_buf[64];
@@ -684,6 +728,7 @@ static void write_single_slmp_table_locked(
             }
         }
         if (pk_redacted) {
+            cacheable = 0;
             pk_ptr = "<REDACTED>";
             pk_len = 10u;
         } else if (!pk_ptr) {
@@ -705,6 +750,7 @@ static void write_single_slmp_table_locked(
             } else if (tag == 1u && pos + 8u <= len) {
                 int64_t iv = (int64_t)rd_u64_le(p + pos); pos += 8u;
                 if (creacted[c]) {
+                    cacheable = 0;
                     record_redacted_field_locked(cols[c], clens[c]);
                     json_text(mem, "{\"t\":\"text\",\"v\":\"<REDACTED>\"}");
                 } else {
@@ -715,6 +761,7 @@ static void write_single_slmp_table_locked(
             } else if (tag == 2u && pos + 8u <= len) {
                 uint64_t bits = rd_u64_le(p + pos); pos += 8u;
                 if (creacted[c]) {
+                    cacheable = 0;
                     record_redacted_field_locked(cols[c], clens[c]);
                     json_text(mem, "{\"t\":\"text\",\"v\":\"<REDACTED>\"}");
                 } else {
@@ -728,6 +775,7 @@ static void write_single_slmp_table_locked(
                 const char *vp = (const char *)(p + pos);
                 pos += vlen;
                 if (creacted[c] || matches_deny_rule(vp, vlen)) {
+                    cacheable = 0;
                     record_redacted_field_locked(creacted[c] ? cols[c] : "value", creacted[c] ? clens[c] : 5u);
                     json_text(mem, "{\"t\":\"text\",\"v\":\"<REDACTED>\"}");
                 } else if (tag == 3u) {
@@ -750,6 +798,9 @@ static void write_single_slmp_table_locked(
         }
         json_text(mem, "}}");
     }
+    if (cacheable && reused < row_count && pos == len)
+        save_prefix_locked(entry, p + columns_start, len - columns_start,
+                           mem, start, row_count, col_count);
 end_rows:
     json_text(mem, "]}");
     free(cols);
@@ -967,6 +1018,9 @@ static void on_exit_flush(void) {
     for (size_t i = 0; i < s_frames_len; i++) free(s_frames[i].json);
     clear_strings(&s_extra_deny, &s_extra_deny_len, &s_extra_deny_cap);
     clear_strings(&s_redacted_fields, &s_redacted_len, &s_redacted_cap);
+#ifdef SLIME_CAP_DB_ACTIVE
+    clear_prefixes_locked();
+#endif
     free(s_frames);
     s_frames = NULL;
     s_frames_len = 0u;

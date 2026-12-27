@@ -4,6 +4,63 @@
 #include <signal.h>
 #include <sys/resource.h>
 
+#ifdef SLIME_CAP_DB_ACTIVE
+/* SLMP with the real little-endian field order. Compare warm encodes
+ * against fresh encodes of the same bytes across each kind of edit. */
+static char *render_table(const uint8_t *data, size_t n) {
+    json_buf buf = {0};
+    write_single_slmp_table_locked(&buf, data, n);
+    char *text = json_finish(&buf);
+    assert(text);
+    return text;
+}
+
+static void check_prefixes(void) {
+    uint8_t data[512] = "SLMP";
+    put_u32_le(data + 4, 1);
+    put_u16_le(data + 24, 1);
+    data[26] = 't';
+    put_u32_le(data + 31, 2);
+    put_u16_le(data + 39, 2);
+    memcpy(data + 41, "id", 2);
+    put_u16_le(data + 43, 5);
+    memcpy(data + 45, "title", 5);
+    for (unsigned i = 0; i < 12; i++) {
+        uint8_t *row = data + 50 + i * 20;
+        row[0] = 1;
+        put_u64_le(row + 1, i);
+        row[9] = 3;
+        put_u32_le(row + 10, 6);
+        memcpy(row + 14, "public", 6);
+    }
+
+    const unsigned counts[] = {8, 8, 12, 12, 10, 10, 10, 10, 0};
+    for (unsigned i = 0; i < sizeof(counts) / sizeof(counts[0]); i++) {
+        size_t len = 50 + 20 * counts[i];
+        put_u32_le(data + 35, counts[i]);
+        if (i == 1) put_u64_le(data + 8, 812);
+        if (i == 3) memcpy(data + 64, "edited", 6);
+        if (i == 5) memcpy(data + 45, "token", 5);
+        if (i == 6) memcpy(data + 45, "other", 5);
+        if (i == 7) memcpy(data + 64, "secret", 6);
+        char *warm = render_table(data, len);
+        clear_prefixes_locked();
+        char *cold = render_table(data, len);
+        assert(!strcmp(warm, cold));
+        row_prefix *entry = &s_prefixes[fnv1a64(data + 26, 1) % 4];
+        if (i == 5 || i == 7) {
+            assert(!entry->bytes && strstr(warm, "<REDACTED>"));
+            assert(!strstr(warm, "secret"));
+        } else {
+            assert(entry->rows == counts[i]);
+        }
+        free(warm);
+        free(cold);
+    }
+    clear_prefixes_locked();
+}
+#endif
+
 static void check_json(void) {
     const char bytes[] = "text\0API_KEY";
     assert(matches_deny_rule(bytes, sizeof(bytes) - 1u));
@@ -99,6 +156,9 @@ int main(int argc, char **argv) {
     (void)argv;
 #endif
     check_json();
+#ifdef SLIME_CAP_DB_ACTIVE
+    check_prefixes();
+#endif
     char *args[] = {"probe", "--record-out", "prior.slimerun"};
     assert(unsetenv("SLIME_RECORD_POLICY") == 0);
     char *missing[] = {"probe", "--record-out", args[2], "--record-policy"};

@@ -61,7 +61,10 @@ def check_retention(binary, out, policy):
 def check(slime, out):
     source = ROOT / "runtime/slime-rt-record/test_runtime_policy.c"
     test = out / "check-policy"
-    subprocess.run(["cc", "-std=c11", "-O2", "-pthread", "-DSLIME_RECORD_HEAP", source, "-o", test], check=True)
+    store = ROOT / "runtime/slime-rt-store"
+    subprocess.run(["cc", "-std=c11", "-O2", "-pthread", "-DSLIME_RECORD_HEAP",
+                    "-DSLIME_CAP_DB_ACTIVE", "-DSLIME_STORE_RECORDING", "-I", store,
+                    source, store / "slime_store.c", "-lsqlite3", "-o", test], check=True)
     subprocess.run([test], cwd=out, check=True, timeout=10)
 
     for name in ("keepalive", "pipeline"):
