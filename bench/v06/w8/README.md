@@ -11,7 +11,7 @@ The [historical control](historical.json) came from an isolated copy of commit `
 
 All three ran the same C11 and C++17 clients under AddressSanitizer and UndefinedBehaviorSanitizer and the same TypeScript 5.9.3 client against Wasm. The native library itself is outside the instrumentation. Mutation checks rejected incorrect field offsets. The Wasm shrank by 1,122 bytes while the complete Mac archive grew by 3,093 bytes. The web runtime now includes more detailed trap reports.
 
-The [prior inventory](../../v03/w8/pins/055b99cd12067c7306999b0c153e669794203db79786b303aa920295bc69835c.json) and [current inventory](../../v03/w8/public-pin.json) differ in two of 23 inputs. The Lens lock changed only its toolchain line. The other change is the web runtime. The package source, contract, reference clients, public tasks, consumer, archive builder and registration code stayed fixed. No private study was run. A new registration requires independent review.
+The [prior inventory](../../v03/w8/pins/055b99cd12067c7306999b0c153e669794203db79786b303aa920295bc69835c.json) and [0.0.6 inventory](../../v03/w8/pins/daea50d412db57ee6e139c6a5c095f6dc24a017339166cde5942d5a390bc7362.json) differ in two of 23 inputs. The Lens lock changed only its toolchain line. The other change is the web runtime. The [0.0.8 inventory](../../v03/w8/public-pin.json) differs from 0.0.6 only in the Lens lock, which now declares both native and web targets and names the 0.0.8 toolchain. The package source, contract, reference clients, public tasks, consumer, archive builder and registration code stayed fixed. No private study was run. A new registration requires independent review.
 
 ## Reproduce
 
