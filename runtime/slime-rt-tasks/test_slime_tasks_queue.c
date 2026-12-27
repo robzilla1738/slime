@@ -246,6 +246,59 @@ static void test_admission(void) {
     slime_task_pool_destroy(pool);
 }
 
+typedef struct {
+    slime_chan_t *channel;
+    uint64_t *recovered;
+    unsigned cleanups;
+} owned_recv_t;
+
+static void cancel_owned_recv(slime_task_frame_t *frame, uint32_t slot, void *ctx) {
+    owned_recv_t *recv = ctx;
+    assert(slot == 1 && recv->cleanups == 0);
+    recv->cleanups++;
+    bool committed = slime_chan_cancel_recv_waiter(recv->channel, frame->id, &recv->recovered);
+    assert(committed == (recv->recovered != NULL));
+}
+
+static slime_task_poll_t park_owned_recv(slime_task_frame_t *frame, void *ctx) {
+    owned_recv_t *recv = ctx;
+    uint64_t *item = NULL;
+    assert(slime_frame_register_on_cancel(frame, 1, "owned", cancel_owned_recv, recv));
+    assert(slime_chan_poll_recv(recv->channel, frame->id, &item) == 0);
+    return SLIME_POLL_PENDING;
+}
+
+static void test_cancel_owned_recv(bool delivered) {
+    deny = false;
+    slime_task_pool_t *pool = slime_task_pool_create(0, NULL, NULL);
+    slime_task_scope_t *scope = slime_task_scope_create(pool);
+    uint64_t *payload = malloc(sizeof(*payload));
+    assert(payload);
+    *payload = 42;
+    owned_recv_t recv = {slime_chan_create_rendezvous(pool, sizeof(payload), "owned"), NULL, 0};
+    slime_task_id_t id = slime_task_scope_spawn(scope, 0, "receiver", park_owned_recv, &recv);
+    assert(id && slime_task_pool_step_specific(pool, id));
+    assert(slime_task_pool_parked_count(pool) == 1);
+
+    /* No worker can resume the receiver between delivery and cancellation. */
+    uint64_t *rejected = NULL, *duplicate = NULL;
+    if (delivered) assert(slime_chan_try_send_owned(recv.channel, &payload, &rejected) == 1);
+    slime_task_scope_cancel_all(scope);
+    assert(slime_task_scope_join_all(scope, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+    assert(recv.cleanups == 1 && !slime_chan_waiter_count(recv.channel));
+    if (!delivered) assert(slime_chan_try_send_owned(recv.channel, &payload, &rejected) == 0);
+    assert(recv.recovered == (delivered ? payload : NULL));
+    assert(rejected == (delivered ? NULL : payload));
+    assert(!slime_chan_cancel_recv_waiter(recv.channel, id, &duplicate));
+    assert(slime_chan_try_recv(recv.channel, &duplicate) == 0 && !duplicate);
+    uint64_t *owner = delivered ? recv.recovered : rejected;
+    assert(*owner == 42);
+    free(owner);
+    slime_task_scope_destroy(scope);
+    slime_chan_destroy(recv.channel);
+    slime_task_pool_destroy(pool);
+}
+
 static void test_timer_batches(void) {
     deny = false;
     slime_task_pool_t *pool = slime_task_pool_create(0, NULL, NULL);
@@ -284,6 +337,9 @@ int main(void) {
     test_ready_queue();
     test_expiry_precedence();
     test_admission();
+    test_cancel_owned_recv(false);
+    test_cancel_owned_recv(true);
+    puts("PASS cancelled rendezvous returns an owned pointer exactly once");
     test_timer_batches();
     for (int fiber = ST_HAS_FIBERS; fiber >= 0; --fiber) {
         for (int send = 0; send <= 1; ++send) {
