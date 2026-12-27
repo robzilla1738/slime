@@ -102,6 +102,78 @@ returned 400,012 bytes. One byte below either required limit failed
 before any growth. [SIMD tests](../../../crates/slime-cli/tests/web_simd.mjs)
 check the two-instance boundary.
 
+## Choose by calibrated energy
+
+Use `objective: "energy"` only with a host-provided, calibrated cumulative
+joule counter. The following adapter assumes a synchronous instrument
+with an independently recorded calibration, a documented measurement
+domain and exclusive access for this session. Browsers do not supply such
+a meter by default. Keep the latency policy when a meter is unavailable.
+
+```js
+import { loadAdaptiveCompute } from "./out/pair.compute.auto.mjs";
+
+export async function measureQueries(instrument, queries, record) {
+  const map = await loadAdaptiveCompute("times", {
+    objective: "energy",
+    workers: 3,
+    energyMeter: {
+      calibrationId: instrument.calibrationId,
+      domain: instrument.domain,
+      resolutionJ: instrument.resolutionJ,
+      readJoules: () => instrument.cumulativeJoules(),
+    },
+  });
+  try {
+    for (const { a, b } of queries) {
+      const output = await map.run(a.length, a, b);
+      await record(output, map.lastDecision);
+    }
+  } finally {
+    await map.close();
+  }
+}
+```
+
+- Supply nonempty `calibrationId` and `domain` strings and a finite,
+  positive `resolutionJ`. The runtime checks the interface and stable
+  metadata. The operator must verify calibration and match the measurement
+  boundary to the question. For example, a GPU-only counter misses CPU
+  work. Prefer a common whole-system boundary when comparing processors.
+- Each completed call reads the meter after input and budget checks,
+  before selection, then after synchronized completion. The interval
+  includes setup, recovery copies, transfers and output assembly. Load
+  time and validation of the returned result are separate. The readings
+  must be finite, nonnegative and monotonic across calls. A backwards
+  counter, changed calibration, sensor error or delta below resolution
+  rejects the call with no decision. Use a new loader after replacing
+  the meter or resetting the counter.
+- The same eligibility and byte limits still apply. For each exact count,
+  step count, scalar tile size and eligible set, each path gets one
+  warmup and three interleaved samples from actual calls. Selection uses
+  the median of the latest five warm samples, or the latest three until
+  five are available. Within one resolution unit of the minimum, keep
+  the incumbent or prefer the earliest eligible path. After each 32 calls
+  probe another eligible path for drift. Cache at most 128 shapes per
+  loader. Device or worker reset clears history.
+- `lastDecision.energy` is null outside energy mode. In energy mode it
+  includes calibration metadata, raw `startJ` and `endJ`, the gross
+  `observedJ` and whether it entered the warm history (`sampled`).
+  `predictedJ` holds each eligible backend's prior median or null for
+  missing evidence. Recovery involving a failed probe or lost backend
+  preserves the raw interval and returns null for attributed energy
+  and predictions. Cancelled calls publish no decision.
+
+The [worker](../../../crates/slime-cli/tests/web_workers.mjs),
+[SIMD](../../../crates/slime-cli/tests/web_simd.mjs) and
+[browser](../../../crates/slime-cli/tests/web_compute.mjs) controls use
+**simulated counters**. They test selection, outliers and failure handling.
+They provide no electrical measurements. For a comparison, retain raw
+readings, elapsed time, idle controls and independently checked useful
+work in long matched-throughput trials. Report any idle adjustment
+separately from gross joules. Follow the
+[measurement rules](../../../docs/v0.0.8-roadmap.md#measurement-discipline).
+
 ## Reproduce
 
 Run from the repository root with LLVM 23, Node and Chrome with actual WebGPU support. Without `SLIME_TEST_CHROME`, the tests run only the Node and Wasm checks.

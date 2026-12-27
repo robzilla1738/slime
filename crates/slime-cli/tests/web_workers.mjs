@@ -321,3 +321,125 @@ for (const cap of [3 * page - 1, 3 * page]) {
     await kernel.close();
   }
 }
+
+// Real scalar and worker kernels with a scripted cumulative sensor. The
+// numbers exercise selection and accounting, never a physical energy claim.
+const energyOptions = { ...options, objective: "energy" };
+const sensor = { calibrationId: "fixture", domain: "fixture", resolutionJ: 0.001 };
+await assert.rejects(loadAdaptiveCompute("drive", energyOptions), /energy/i);
+for (const end of [10, 9, NaN, Infinity]) {
+  let reads = 0;
+  const energyMeter = { ...sensor, readJoules: () => ++reads === 1 ? 10 : end };
+  const kernel = await loadAdaptiveCompute("drive", { ...energyOptions, energyMeter });
+  try {
+    await assert.rejects(run(kernel), /energy/i);
+    assert.equal(kernel.lastDecision, null);
+    assert.equal(reads, 2);
+  } finally {
+    await kernel.close();
+  }
+}
+
+{
+  const ones = new Float32Array(18).fill(1);
+  let total = 0, reads = 0, cost;
+  const energyMeter = { ...sensor, readJoules() {
+    if (++reads % 2 === 0) total += cost;
+    return total;
+  }};
+  const kernel = await loadAdaptiveCompute("drive", { ...energyOptions, energyMeter });
+  async function measure(backend, joules, sampled, size = 17, steps = 3) {
+    cost = joules;
+    const before = reads;
+    const bytes = await kernel.runSteps(size, steps, ones, ones, ones, ones);
+    assert.equal(reads - before, 2);
+    assert.deepEqual(bytes, new Uint8Array(new Float32Array(size).fill(1 + steps * 2).buffer));
+    const d = kernel.lastDecision;
+    assert.equal(d.backend, backend);
+    assert.equal(d.objective, "energy");
+    assert.deepEqual(d.eligible, ["cpu", "workers"]);
+    assert.equal(d.energy.calibrationId, sensor.calibrationId);
+    assert.equal(d.energy.domain, sensor.domain);
+    assert.equal(d.energy.resolutionJ, sensor.resolutionJ);
+    assert.equal(d.energy.observedJ, joules);
+    assert.equal(d.energy.sampled, sampled);
+    if (backend === "workers") assert.equal(d.workerRun.ranges.length, options.workers);
+    return d;
+  }
+  try {
+    // Warmups favor the CPU. Including them or averaging the worker
+    // outlier gives the wrong winner. The measured medians are 5 and 2.
+    await measure("cpu", 1, false);
+    await measure("workers", 100, false);
+    for (const [scalar, parallel] of [[6, 2], [5, 100], [4, 1]]) {
+      await measure("cpu", scalar, true);
+      await measure("workers", parallel, true);
+    }
+    const picked = await measure("workers", 2, true);
+    assert.equal(picked.reason, "measured energy");
+    assert.deepEqual(picked.energy.predictedJ, { cpu: 5, simd: null, workers: 2, gpu: null });
+
+    // These neighbors share the latency buckets. No energy comparison is
+    // valid until each path has done exactly the same amount of work.
+    await measure("cpu", 1, false, 18, 3);
+    await measure("cpu", 1, false, 17, 4);
+    assert.equal((await measure("workers", 2, true)).reason, "measured energy");
+    await kernel.resetWorkers();
+    const reset = await measure("cpu", 1, false);
+    assert.deepEqual(reset.energy.predictedJ, { cpu: null, simd: null, workers: null, gpu: null });
+    await measure("workers", 2, false);
+    for (let i = 0; i < 3; i++) {
+      await measure("cpu", 1, true);
+      await measure("workers", 4, true);
+    }
+    const reversed = await measure("cpu", 1, true);
+    assert.equal(reversed.reason, "measured energy");
+    assert.deepEqual(reversed.energy.predictedJ, { cpu: 1, simd: null, workers: 4, gpu: null });
+  } finally {
+    await kernel.close();
+  }
+
+  const limited = await loadAdaptiveCompute("drive", { ...energyOptions, energyMeter, maxCpuScratchBytes: page });
+  try {
+    for (let i = 0; i < 5; i++) {
+      assert.deepEqual(await run(limited), baseline);
+      const d = limited.lastDecision;
+      assert.deepEqual(d.eligible, ["cpu"]);
+      assert.equal(d.workerRejected, "CPU scratch limit");
+      assert.equal(d.backend, "cpu");
+      assert.equal(d.reservedScratchBytes, page);
+      assert.equal(d.energy.predictedJ.workers, null);
+    }
+  } finally {
+    await limited.close();
+  }
+}
+
+// Lost worker attempts and cancelled work must not train the replacement pool.
+{
+  let counter = 0;
+  const energyMeter = { ...sensor, readJoules() { return ++counter; } };
+  const kernel = await loadFaulty("scale", { ...energyOptions, workers: 2, energyMeter });
+  try {
+    const reference = await kernel.run(7, left, right);
+    assert.deepEqual(await kernel.run(7, left, right), reference);
+    assert.equal(kernel.lastDecision.interrupted, true);
+    assert.equal(kernel.lastDecision.energy.sampled, false);
+    assert.equal(kernel.lastDecision.energy.observedJ, null);
+    assert(Object.values(kernel.lastDecision.energy.predictedJ).every(v => v === null));
+    await kernel.resetWorkers();
+    const short = await kernel.run(6, left, right);
+    assert.deepEqual(await kernel.run(6, left, right), short);
+    assert.equal(kernel.lastDecision.backend, "workers");
+    await kernel.run(6, left, right);
+    const pending = kernel.run(6, left, right);
+    assert(kernel.cancel());
+    await assert.rejects(pending, {name: "AbortError"});
+    assert.equal(kernel.lastDecision, null);
+    assert.deepEqual(await kernel.run(6, left, right), short);
+    assert.equal(kernel.lastDecision.backend, "cpu");
+    assert.equal(kernel.lastDecision.energy.sampled, false);
+  } finally {
+    await kernel.close();
+  }
+}

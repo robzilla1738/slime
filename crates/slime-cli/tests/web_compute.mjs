@@ -73,12 +73,82 @@ for (const [limit, exact, reason] of [
   bounded.destroy();
 }
 assert.equal(requests,beforeRequests);
+// Synthetic cumulative readings exercise selection logic, not physical energy.
+function fixtureMeter() {
+  let total = 100;
+  const meter = {
+    calibrationId:"fixture", domain:"fixture", resolutionJ:0.5, delta:1, reads:0,
+    readJoules() {
+      if (++meter.reads % 2 === 0) total += meter.delta;
+      return total;
+    },
+  };
+  return meter;
+}
+
+const energyOptions = { wasm, minGpuCount:1, maxReadbackBytes:11, objective:"energy" };
+await assert.rejects(loadAdaptiveCompute("scale", { wasm, energyMeter:fixtureMeter() }), /energy/i);
+for (const invalid of [
+  { calibrationId: " " }, { domain: 1 }, { resolutionJ: 0 }, { resolutionJ: Infinity },
+  { resolutionJ: "1" }, { readJoules: 1 },
+]) {
+  await assert.rejects(loadAdaptiveCompute("scale", {
+    ...energyOptions, energyMeter: { ...fixtureMeter(), ...invalid },
+  }), /energy/i);
+}
+for (const readJoules of [() => -1, () => NaN, () => Promise.resolve(10), () => { throw Error("offline"); }]) {
+  const invalid = await loadAdaptiveCompute("scale", {
+    ...energyOptions, energyMeter: { ...fixtureMeter(), readJoules },
+  });
+  await assert.rejects(invalid.run(3, x, y), /energy/i);
+  assert.equal(invalid.lastDecision, null);
+  invalid.destroy();
+}
+const meter = fixtureMeter();
+const constrained = await loadAdaptiveCompute("scale", { ...energyOptions, energyMeter:meter });
+for (let i = 0; i < 5; i++) {
+  const result = await constrained.run(3, x, y);
+  assert.deepEqual([...new Float32Array(result.buffer)], [-4,15,12]);
+  const d = constrained.lastDecision;
+  assert.equal(d.backend, "cpu");
+  assert.equal(d.gpuRejected, "readback limit");
+  assert.equal(d.uploadBytes + d.snapshotBytes + d.readbackBytes, 0);
+  assert.equal(d.energy.startJ, 100 + i);
+  assert.equal(d.energy.endJ, 101 + i);
+  assert.equal(d.energy.observedJ, 1);
+  assert(Object.isFrozen(d.energy) && Object.isFrozen(d.energy.predictedJ));
+  assert.equal(d.energy.sampled, i !== 0);
+  assert.equal(d.energy.predictedJ.gpu, null);
+  assert.equal(meter.reads, 2 * (i + 1));
+}
+assert.equal(requests, beforeRequests);
+meter.delta = 0.25;
+await assert.rejects(constrained.run(3, x, y), /resolution/i);
+assert.equal(constrained.lastDecision, null);
+meter.delta = 1;
+meter.domain = "changed";
+await assert.rejects(constrained.run(3, x, y), /calibration/i);
+assert.equal(constrained.lastDecision, null);
+constrained.destroy();
+
+// A failed GPU probe cannot provide a clean CPU sample.
+const noDevice = await loadAdaptiveCompute("scale", {
+  wasm, objective: "energy", minGpuCount: 1, energyMeter: fixtureMeter(),
+});
+await noDevice.run(3, x, y);
+assert.deepEqual([...new Float32Array((await noDevice.run(3, x, y)).buffer)], [-4,15,12]);
+assert.match(noDevice.lastDecision.gpuRejected, /unavailable/);
+assert.equal(noDevice.lastDecision.energy.observedJ, null);
+assert.equal(noDevice.lastDecision.energy.sampled, false);
+noDevice.destroy();
+
 const adaptive = await loadAdaptiveCompute("scale", { wasm, minGpuCount:1 });
 assert.equal(adaptive.lastDecision, null);
 const firstRun = adaptive.run(3, x, y);
 await assert.rejects(adaptive.run(3, x, y), /busy/);
 await firstRun;
 assert.equal(adaptive.lastDecision.reason,"CPU calibration");
+assert.equal(adaptive.lastDecision.energy, null);
 await adaptive.run(3, x, y);
 assert.match(adaptive.lastDecision.reason,/unavailable/);
 assert.equal(adaptive.lastDecision.backend,"cpu");
@@ -498,6 +568,70 @@ async function checkRound(loadCompute, options) {
   return {backend:options.backend,roundingValues:values.length,widths:[1,2,3,4]};
 }
 
+async function checkEnergy(loadAdaptiveCompute, device) {
+  const disposable = await (await navigator.gpu.requestAdapter()).requestDevice();
+  const energyMeter = fixtureMeter();
+  const runner = await loadAdaptiveCompute("scale", {
+    device:disposable, minGpuCount:1, objective:"energy", energyMeter,
+  });
+  const values = Float32Array.of(1,2,3);
+  const factors = Float32Array.of(2,3,4);
+  async function step(delta, backend, sampled, interrupted = false) {
+    energyMeter.delta = delta;
+    const reads = energyMeter.reads;
+    const output = await runner.runSteps(3, 2, values, factors);
+    const d = runner.lastDecision;
+    const e = d.energy;
+    if (String(new Float32Array(output.buffer)) !== "4,18,48" || d.backend !== backend
+        || energyMeter.reads !== reads + 2 || e.calibrationId !== "fixture"
+        || e.domain !== "fixture" || e.resolutionJ !== 0.5 || e.sampled !== sampled
+        || e.observedJ !== (interrupted ? null : delta) || !!d.interrupted !== interrupted) {
+      throw Error("energy observation " + JSON.stringify(d));
+    }
+    return d;
+  }
+  async function calibrate(cpu, gpu) {
+    // Invert warmup costs and inject a single GPU outlier. Selecting by
+    // first reading, latest reading or mean must disagree with the median.
+    const cold = await step(1, "cpu", false);
+    if (!Object.values(cold.energy.predictedJ).every(v => v === null)) {
+      throw Error("stale predictions " + JSON.stringify(cold));
+    }
+    await step(128, "gpu", false);
+    for (const cost of [gpu, gpu, 96]) {
+      const a = await step(cpu, "cpu", true);
+      const b = await step(cost, "gpu", true);
+      if ([a,b].some(d => d.reason === "measured energy")) throw Error("premature energy choice");
+    }
+  }
+  try {
+    await calibrate(8, 2);
+    const best = await step(2, "gpu", true);
+    if (best.reason !== "measured energy" || best.energy.predictedJ.cpu !== 8
+        || best.energy.predictedJ.gpu !== 2) throw Error("energy median " + JSON.stringify(best));
+
+    const submit = disposable.queue.submit.bind(disposable.queue);
+    disposable.queue.submit = commands => {
+      submit(commands);
+      values.fill(-1);
+      disposable.destroy();
+    };
+    const recovered = await step(16, "cpu", false, true);
+    if (!Object.values(recovered.energy.predictedJ).every(v => v === null)) {
+      throw Error("loss retained energy history " + JSON.stringify(recovered));
+    }
+    values.set([1,2,3]);
+    for (const cpu of [4, 4.25]) {
+      runner.resetDevice(device);
+      await calibrate(cpu, 4);
+      const tied = await step(cpu, "cpu", true);
+      if (tied.reason !== "energy within resolution") throw Error("energy tie " + JSON.stringify(tied));
+    }
+  } finally {
+    runner.destroy();
+  }
+}
+
 async function browserTest() {
   const { loadWorkerCompute } = await import("./maps.compute.workers.mjs");
   const pool = await loadWorkerCompute("scale", { workers: 3 });
@@ -525,6 +659,7 @@ async function browserTest() {
   if (kernel.backend !== "gpu") throw Error("expected WebGPU");
   await checkRecords(kernel);
   const { loadAdaptiveCompute } = await import("./maps.compute.auto.mjs");
+  await checkEnergy(loadAdaptiveCompute, device);
   const chooser = await loadAdaptiveCompute("scale", {device,minGpuCount:1});
   for (const reason of ["CPU calibration", "GPU calibration", "measured cost"]) {
     const out = await chooser.runSteps(3, 2, new Float32Array([1,2,3]), new Float32Array([2,3,4]));
@@ -752,6 +887,8 @@ async function browserTest() {
 
 if (process.env.SLIME_TEST_CHROME) {
   const html = `<script type="module">
+    ${fixtureMeter}
+    ${checkEnergy}
     ${checkRecords}
     ${checkSequence}
     ${checkControls}

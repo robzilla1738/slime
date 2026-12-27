@@ -1,5 +1,65 @@
 // Imported by the optional auto sidecar only. Each plan is private to one
 // compiled kernel and device. No cached timings survive a reload or loss.
+// The host owns calibration and exclusive access to the counter. A clock,
+// power estimate or unlabelled reading cannot stand in for a joule counter.
+function calibratedMeter(sensor) {
+  const { calibrationId, domain, resolutionJ, readJoules } = sensor ?? {};
+  if (![calibrationId, domain].every(s => typeof s === "string" && s.trim())
+      || !Number.isFinite(resolutionJ) || resolutionJ <= 0 || typeof readJoules !== "function")
+    throw new TypeError("Expected a calibrated cumulative energy meter");
+  let previous = 0;
+  function read() {
+    let value;
+    try {
+      value = readJoules.call(sensor);
+    } catch (cause) {
+      throw new Error("Energy meter failed", {cause});
+    }
+    if (sensor.calibrationId !== calibrationId || sensor.domain !== domain
+        || sensor.resolutionJ !== resolutionJ || sensor.readJoules !== readJoules)
+      throw new Error("Energy calibration changed");
+    if (!Number.isFinite(value) || value < previous)
+      throw new RangeError("Invalid or decreasing cumulative energy reading");
+    previous = value;
+    return value;
+  }
+  return { calibrationId, domain, resolutionJ, read };
+}
+
+function unknownEnergy() {
+  return { cpu: null, simd: null, workers: null, gpu: null };
+}
+
+// A missing series needs a warmup. Then alternate real calls until each
+// eligible implementation has three observations. Never rerun a caller's job
+// for calibration. Keep an odd window to avoid interpolating sensor readings.
+function energyChoice(state, eligible, resolutionJ) {
+  const samples = state.samples ??= {};
+  const predictedJ = unknownEnergy();
+  let probe, least = 3;
+  for (const id of eligible) {
+    const series = samples[id];
+    const n = series?.length ?? -1;
+    if (n < least) {
+      probe = id;
+      least = n;
+    }
+    if (n >= 3) {
+      const sorted = series.slice(n >= 5 ? -5 : -3).sort((a,b) => a-b);
+      predictedJ[id] = sorted[Math.floor(sorted.length / 2)];
+    }
+  }
+  if (probe) return {choice: probe, reason: probe.toUpperCase() + " calibration", predictedJ};
+  const best = Math.min(...eligible.map(id => predictedJ[id]));
+  const tied = eligible.filter(id => predictedJ[id] - best <= resolutionJ);
+  const choice = tied.includes(state.last) ? state.last : tied[0];
+  if (eligible.length > 1 && state.runs % 32 === 0) {
+    const others = eligible.filter(id => id !== choice);
+    return {choice: others[(state.runs / 32 - 1) % others.length], reason: "drift probe", predictedJ};
+  }
+  return {choice, reason: tied.length > 1 ? "energy within resolution" : "measured energy", predictedJ};
+}
+
 export async function loadAdaptiveCompute(name, options = {}) {
   const unlimited = Number.MAX_SAFE_INTEGER;
   const { objective = "latency", maxCpuScratchBytes = unlimited, maxOutputBytes = unlimited,
@@ -10,8 +70,11 @@ export async function loadAdaptiveCompute(name, options = {}) {
     minWorkerCount, maxWorkerTransferBytes, maxCpuScratchBytes, maxOutputBytes]) {
     if (!Number.isSafeInteger(n) || n < 0) throw new RangeError("Invalid compute policy limit");
   }
-  if (objective !== "latency" && objective !== "memory")
-    throw new RangeError("Expected latency or memory objective");
+  if (objective !== "latency" && objective !== "memory" && objective !== "energy")
+    throw new RangeError("Expected latency, memory or energy objective");
+  if (objective !== "energy" && options.energyMeter !== undefined)
+    throw new TypeError("An energy meter requires the energy objective");
+  const meter = objective === "energy" ? calibratedMeter(options.energyMeter) : null;
   // Every accelerated host path needs a second instance or a recovery copy.
   // Minimize added storage by keeping the single scalar instance and staging
   // no snapshots. Equal footprints prefer the path with no setup.
@@ -159,6 +222,8 @@ export async function loadAdaptiveCompute(name, options = {}) {
 
   function stopWorkers() {
     if (pool) {
+      // A replacement pool must pay a fresh warmup, including after cancellation.
+      if (meter) history.clear();
       stopping = pool.destroy().then(() => { workerPages.fill(0); });
       pool = undefined;
     }
@@ -201,19 +266,24 @@ export async function loadAdaptiveCompute(name, options = {}) {
       : simdScratchBytes > maxCpuScratchBytes ? "CPU scratch limit" : null);
     let gpuRejected = memoryFirst ? "memory priority"
       : !count || count < minGpuCount ? "small batch" : estimate.rejected ?? unavailable ?? null;
-    const key = Math.ceil(Math.log2(count || 1)) + "/" + Math.ceil(Math.log2(steps))
-      + (simdRejected ? "" : "/simd") + (workerRejected ? "" : "/workers");
-    const times = history.get(key) ?? {};
-    const predicted = {cpuMs: times.cpu ?? null, simdMs: times.simd ?? null,
-      workersMs: times.workers ?? null, gpuMs: times.gpu ?? null};
     const eligible = ["cpu"];
     if (!simdRejected) eligible.push("simd");
     if (!workerRejected) eligible.push("workers");
     if (!gpuRejected) eligible.push("gpu");
+    // Energy comparisons require identical amounts of work, including CPU
+    // tiling. Exact shapes have a separate bounded cache per kernel.
+    const key = meter ? [count, steps, cpuEstimate.chunk, ...eligible].join("/")
+      : Math.ceil(Math.log2(count || 1)) + "/" + Math.ceil(Math.log2(steps))
+      + (simdRejected ? "" : "/simd") + (workerRejected ? "" : "/workers");
+    const times = history.get(key) ?? {};
+    const predicted = {cpuMs: times.cpu ?? null, simdMs: times.simd ?? null,
+      workersMs: times.workers ?? null, gpuMs: times.gpu ?? null};
     const started = performance.now();
     active = new AbortController();
     const { signal } = active;
     try {
+      const startJ = meter?.read();
+      signal.throwIfAborted();
       let staged = null;
       let setupMs = 0, snapshotMs = 0;
       function stage() {
@@ -222,10 +292,13 @@ export async function loadAdaptiveCompute(name, options = {}) {
         staged = views.map(view => view.slice());
         snapshotMs = performance.now() - start;
       }
-      let reason;
+      let reason, predictedJ;
       const cold = eligible.find(id => times[id] === undefined);
       let choice = cold ?? "cpu";
-      if (eligible.length === 1) {
+      if (meter) {
+        ({choice, reason, predictedJ} = energyChoice(times, eligible, meter.resolutionJ));
+        if (eligible.length === 1) reason = gpuRejected;
+      } else if (eligible.length === 1) {
         reason = memoryFirst ? "minimum scratch" : gpuRejected;
       } else if (cold) {
         reason = cold.toUpperCase() + " calibration";
@@ -263,7 +336,7 @@ export async function loadAdaptiveCompute(name, options = {}) {
         if (gpuRejected) {
           reason = gpuRejected;
           eligible.pop();
-          choice = eligible.reduce((a,b) => times[a] <= times[b] ? a : b);
+          choice = meter ? "cpu" : eligible.reduce((a,b) => times[a] <= times[b] ? a : b);
         }
       }
       signal.throwIfAborted();
@@ -335,21 +408,47 @@ export async function loadAdaptiveCompute(name, options = {}) {
       }
       signal.throwIfAborted();
       const finished = performance.now();
+      const endJ = meter?.read();
+      signal.throwIfAborted();
       const backend = selected.backend;
       const synchronizedMs = finished - ready;
       // Include recovery staging, transfers and final assembly. One-time
       // worker or GPU acquisition stays separate from steady-state costs.
       const runMs = synchronizedMs + snapshotMs;
       const lost = unavailable && eligible.includes("gpu");
-      if (eligible.length > 1 && !lost && (!staged || backend === "gpu" || backend === "workers")) {
+      let energy = null;
+      if (meter) {
+        // A failed probe or interrupted attempt includes work from another
+        // backend. Retain the raw interval but never credit it to the retry.
+        const mixed = interrupted || lost || (staged && backend === "cpu");
+        const {calibrationId, domain, resolutionJ} = meter;
+        const observedJ = mixed ? null : endJ - startJ;
+        if (endJ - startJ < resolutionJ)
+          throw new RangeError("Energy delta below meter resolution");
+        const sampled = !mixed && times.samples[backend] !== undefined;
+        if (!mixed) {
+          const series = times.samples[backend] ??= [];
+          if (sampled) {
+            series.push(observedJ);
+            if (series.length > 5) series.shift();
+          }
+          times.runs = (times.runs ?? 0) + 1;
+          if (reason === "measured energy" || reason === "energy within resolution") times.last = backend;
+          history.delete(key);
+          history.set(key, times);
+          if (history.size > 128) history.delete(history.keys().next().value);
+        }
+        energy = Object.freeze({calibrationId, domain, resolutionJ, startJ, endJ, observedJ, sampled,
+          predictedJ: Object.freeze(mixed ? unknownEnergy() : predictedJ)});
+      } else if (eligible.length > 1 && !lost && (!staged || backend === "gpu" || backend === "workers")) {
         times[backend] = times[backend] === undefined ? runMs : times[backend]*0.75 + runMs*0.25;
         times.runs = (times.runs ?? 0) + 1;
         if (reason === "measured cost") times.last = backend;
         history.set(key, times);
       }
-      report = Object.freeze({backend, objective, count, steps, reason, ...predicted, runMs,
+      report = Object.freeze({backend, objective, energy, count, steps, reason, ...predicted, runMs,
         cpuEstimate, simdScratchBytes, reservedScratchBytes: (cpuPages + simdPages + total(workerPages)) * page,
-        elapsedMs: finished-started, setupMs, snapshotMs, synchronizedMs, interrupted,
+        elapsedMs: (meter ? performance.now() : finished) - started, setupMs, snapshotMs, synchronizedMs, interrupted,
         gpuEstimate: estimate, simdRejected, gpuRejected: lost ? unavailable : gpuRejected,
         workerEstimate, workerRejected, workerRun: backend === "workers" ? pool.lastRun : null,
         eligible: Object.freeze(eligible.filter(id => !(lost && id === "gpu" || workerRejected && id === "workers"))),
