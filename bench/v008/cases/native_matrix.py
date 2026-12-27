@@ -67,6 +67,29 @@ def verify(slime, archive, contract, good, faults, plain=None):
         retained = retain(slime, archive, path, work)
         check(slime, archive, path, retained, good, code, request, actual)
 
+    # A required input must exist in every recorded request. Aggregate
+    # invariants also require an actual table and integer column.
+    field = "req_id" if contract.stem == "w5" else "id"
+    valid_field = work / "required-field.contract"
+    valid_field.write_text(text.replace("[contract]", f'[contract]\nrequired_fields = ["{field}"]'))
+    check(slime, archive, valid_field, retain(slime, archive, valid_field, work), good, 0)
+    missing_input = text.replace("[contract]", '[contract]\nrequired_fields = ["missing_field"]')
+    missing_table = text.replace("[contract]", '[contract]\ninvariants = ["receipt_count == debit_count"]')
+    if "invariants =" in text:
+        missing_table = text.replace('invariants = [', 'invariants = ["receipt_count == debit_count", ')
+    missing = [("missing-input", missing_input, "missing_input:"),
+               ("missing-table", missing_table, "missing_input:invariant")]
+    if contract.stem == "w5":
+        missing.append(("missing-column", text.replace("[contract]", '[contract]\ninvariants = ["ledger == 0"]'),
+                        "missing_input:invariant"))
+    for label, data, prefix in missing:
+        path = work / (label + ".contract")
+        path.write_text(data)
+        report = check(slime, archive, path, retain(slime, archive, path, work), good, 4)
+        assert any(gap.startswith(prefix) for gap in report["missing_evidence"]), report
+        if label == "missing-input":
+            assert "missing_field" in report["detail"], report
+
     # These incomplete controls may be rejected at retention, so exercise prove directly.
     identity = text.split("[identity_field]\n")[1].splitlines()[0]
     for old, new, expected in [

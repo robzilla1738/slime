@@ -15,6 +15,7 @@ out="$(mktemp -d "$PWD/target/qualification-$mode.XXXXXX")"
 echo "Evidence directory $out"
 python3 -B tools/dist/check-version.py "$slime"
 python3 -B bench/v008/verify/test_report.py
+python3 -B bench/v008/agents/test_trial.py
 node tools/validate_editor.mjs
 node bench/v008/semantics/run.mjs "$slime" "$out/semantics"
 node bench/v008/editor/parity.mjs "$slime" "$comparisons" | tee "$out/editor.log"
@@ -28,6 +29,9 @@ node apps/dispatch/bundle.mjs
 node apps/dispatch/compute/verify.mjs
 python3 -B apps/dispatch/replay/reproduce.py --slime "$slime"
 if [[ "$mode" == full ]]; then
+  python3 -B bench/v007/agent_bench/run.py --cli "$slime" --mode self-test --out "$out/decoys.json"
+  python3 -B bench/v008/packages/verify.py "$slime"
+  python3 -B bench/v008/selection/campaign.py "$slime" "$out/mixed" --jobs 3
   for service in shop w5 dispatch; do
     python3 -B "bench/v008/cases/$service.py" --slime "$slime"
     python3 -B bench/v008/cases/campaign.py "$service" --slime "$slime" --jobs 2 --out "$out/$service.json"

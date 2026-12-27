@@ -454,6 +454,32 @@ pub struct ProofContract {
 }
 
 impl ProofContract {
+    /// A required field names a top-level JSON input in every captured request.
+    /// Native HTTP stores the body as text, service traces as an object.
+    pub fn missing_request_field(&self, archive: &RequestArchive) -> Option<String> {
+        if self.required_fields.is_empty() {
+            return None;
+        }
+        for event in archive.events.iter().filter(|e| e.kind == RunEventKind::RequestStart) {
+            let parsed;
+            let body = match event.payload.get("body") {
+                Some(Json::Str(raw)) => {
+                    parsed = crate::mini_json::parse(raw).ok();
+                    parsed.as_ref()
+                }
+                value => value,
+            };
+            for field in &self.required_fields {
+                let value = body.and_then(|obj| obj.get(field));
+                if matches!(value, None | Some(Json::Null))
+                    || value.and_then(Json::as_str) == Some("<REDACTED>") {
+                    return Some(format!("{}.{}", event.request_id, field));
+                }
+            }
+        }
+        None
+    }
+
     pub fn parse_toml(src: &str) -> Result<Self, String> {
         let mut c = Self {
             contract_version: 1,
@@ -468,7 +494,7 @@ impl ProofContract {
         let (mut method, mut path, mut body, mut status) = (None, None, None, None);
         for (idx, raw) in src.lines().enumerate() {
             let line_no = idx + 1;
-            let line = raw.split('#').next().unwrap_or("").trim();
+            let line = crate::policy::strip_toml_comment(raw).trim();
             if line.is_empty() {
                 continue;
             }
@@ -489,8 +515,17 @@ impl ProofContract {
             let key = lhs.trim();
             let val = rhs.trim();
             let group = if section.is_empty() { "contract" } else { &section };
-            let id = key.trim_matches('"');
-            if id.is_empty() || !keys.insert((group.to_owned(), id.to_owned())) {
+            let decoded;
+            let id = if key.starts_with('"') {
+                decoded = parse_toml_str(key, line_no)?;
+                decoded.as_str()
+            } else if key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')) {
+                key
+            } else {
+                return Err(format!("contract:{line_no}: malformed key {key}"));
+            };
+            if id.trim().is_empty() || id.chars().any(char::is_control)
+                || !keys.insert((group.to_owned(), id.to_owned())) {
                 return Err(format!("contract:{line_no}: empty or duplicate key {key}"));
             }
             match section.as_str() {
@@ -530,13 +565,13 @@ impl ProofContract {
                     target.insert(clean_key, n);
                 }
                 "expected_row_counts" => {
-                    let clean_key = key.trim_matches('"').to_owned();
+                    let clean_key = id.to_owned();
                     c.expected_row_counts
                         .insert(clean_key, parse_toml_usize(val, line_no)?);
                 }
                 "readonly_digests" => {
                     c.readonly_digests
-                        .insert(key.trim_matches('"').to_owned(), parse_toml_str(val, line_no)?);
+                        .insert(id.to_owned(), parse_toml_str(val, line_no)?);
                 }
                 "" | "contract" => match key {
                     "contract_version" => c.contract_version = u32::try_from(parse_toml_usize(val, line_no)?).map_err(|_| format!("contract:{line_no}: version overflow"))?,
@@ -572,6 +607,12 @@ impl ProofContract {
                 other => {
                     return Err(format!("contract:{line_no}: unknown section `[{other}]`"));
                 }
+            }
+        }
+        for assertions in [&c.required_fields, &c.expected_response_contains] {
+            let mut seen = BTreeSet::new();
+            if assertions.iter().any(|s| s.trim().is_empty() || !seen.insert(s)) {
+                return Err("contract: empty or duplicate required field or response fragment".into());
             }
         }
         match c.contract_version {
@@ -1129,6 +1170,13 @@ pub fn judge_request_proof(
                     &covered_reqs,
                 );
             }
+        }
+        if let Some(field) = c.missing_request_field(archive) {
+            return inconclusive_report(
+                archive, archive_path, "E_INCONCLUSIVE_MISSING_INPUT",
+                &format!("missing required request field {field}"),
+                vec![format!("missing_input:{field}")], &covered_reqs,
+            );
         }
     }
 
@@ -1753,8 +1801,13 @@ pub fn judge_request_proof(
         }
     }
 
+    let mut invariant_gap = None;
     for inv in &contract.invariants {
         if let Some((code, msg)) = check_invariant_with_code(inv, &cand_reopened) {
+            if code == "E_INCONCLUSIVE_MISSING_INPUT" {
+                invariant_gap.get_or_insert(msg);
+                continue;
+            }
             return DiagnosisReport {
                 schema_version: 3,
                 command: "prove".into(),
@@ -1777,6 +1830,11 @@ pub fn judge_request_proof(
                 extra_fields: BTreeMap::new(),
             };
         }
+    }
+
+    if let Some(msg) = invariant_gap {
+        return inconclusive_report(archive, archive_path, "E_INCONCLUSIVE_MISSING_INPUT",
+            &msg, vec![format!("missing_input:invariant:{msg}")], &covered_reqs);
     }
 
     // Verify retry receipt consistency against the candidate's own original receipt for the same
@@ -1950,76 +2008,77 @@ fn cmp_i64(actual: i64, op: &str, want: i64) -> bool {
     }
 }
 
+/// Evaluate a declared invariant against actual schema and rows. Missing data
+/// is distinct from a measured zero on an empty, correctly typed relation.
 pub fn check_invariant_with_code(inv: &str, db: &MemDb) -> Option<(&'static str, String)> {
+    match evaluate_invariant(inv, db) {
+        Ok(result) => result,
+        Err(reason) => Some(("E_INCONCLUSIVE_MISSING_INPUT", reason)),
+    }
+}
+
+fn evaluate_invariant(inv: &str, db: &MemDb) -> Result<Option<(&'static str, String)>, String> {
+    let table = |name: &str| db.tables.get(name)
+        .ok_or_else(|| format!("missing invariant table `{name}`"));
+    let count = |name: &str| -> Result<i64, String> {
+        i64::try_from(table(name)?.rows.len()).map_err(|_| format!("row count overflow in {name}"))
+    };
+    let sum = |name: &str, column: &str| -> Result<i64, String> {
+        let relation = table(name)?;
+        if !relation.columns.iter().any(|c| c == column) {
+            return Err(format!("missing invariant column `{name}.{column}`"));
+        }
+        relation.rows.iter().try_fold(0i64, |total, row| {
+            let value = row.cols.get(column).and_then(DbCell::as_i64)
+                .ok_or_else(|| format!("expected integer at {name}.{}.{column}", row.pk))?;
+            total.checked_add(value).ok_or_else(|| format!("aggregate overflow in {name}.{column}"))
+        })
+    };
     let norm = inv.replace(' ', "");
-    match norm.as_str() {
-        "receipt_count==debit_count" => {
-            let r = db.row_count("receipts");
-            let d = db.row_count("debits");
-            (r != d).then(|| ("E_TX_ATOMICITY", format!("receipts={r} != debits={d}")))
-        }
-        "sum_debits==ledger_cents" => {
-            let sd = db.sum_i64("debits", "cents");
-            let lg = db.sum_i64("ledger", "cents");
-            (sd != lg).then(|| ("E_TX_ATOMICITY", format!("sum_debits={sd} != ledger_cents={lg}")))
-        }
+    let atomicity = "E_TX_ATOMICITY";
+    let mismatch = "E_DURABLE_MISMATCH";
+    let (code, field, value, op, want) = match norm.as_str() {
+        "receipt_count==debit_count" => (atomicity, "receipt_count", count("receipts")?, "==", count("debits")?),
+        "sum_debits==ledger_cents" => (atomicity, "sum_debits", sum("debits", "cents")?, "==", sum("ledger", "cents")?),
         _ => {
-            let (field, op, want) = match parse_cmp_invariant(&norm) {
-                Ok(parsed) => parsed,
-                Err(e) => return Some(("E_DURABLE_MISMATCH", e)),
-            };
-            match field {
+            let (field, op, want) = parse_cmp_invariant(&norm)?;
+            let (code, value) = match field {
                 "stock" | "reserved" => {
                     let mut checked = false;
-                    for tbl_name in ["inventory", "balance"] {
-                        if let Some(t) = db.tables.get(tbl_name) {
-                            for row in &t.rows {
-                                if let Some(v) = row.cols.get(field).and_then(DbCell::as_i64) {
-                                    checked = true;
-                                    if !cmp_i64(v, op, want) {
-                                        return Some((
-                                            "E_DURABLE_MISMATCH",
-                                            format!("{tbl_name}.{}.{field}={v} failed `{op} {want}`", row.pk),
-                                        ));
-                                    }
+                    for name in ["inventory", "balance"] {
+                        if let Some(relation) = db.tables.get(name) {
+                            for row in &relation.rows {
+                                let value = row.cols.get(field).and_then(DbCell::as_i64)
+                                    .ok_or_else(|| format!("expected integer at {name}.{}.{field}", row.pk))?;
+                                checked = true;
+                                if !cmp_i64(value, op, want) {
+                                    return Ok(Some((mismatch, format!("{name}.{}.{field}={value} failed `{op} {want}`", row.pk))));
                                 }
                             }
                         }
                     }
-                    (!checked).then(|| {
-                        ("E_DURABLE_MISMATCH", format!("no `{field}` rows found to satisfy `{norm}`"))
-                    })
+                    if !checked {
+                        return Err(format!("no `{field}` rows found to satisfy `{norm}`"));
+                    }
+                    return Ok(None);
                 }
                 "ledger_cents" | "ledger" => {
-                    let val = if db.tables.contains_key("ledger") {
-                        db.sum_i64("ledger", "cents")
-                    } else if db.tables.contains_key("balance") {
-                        db.sum_i64("balance", "ledger")
+                    let amount = if db.tables.contains_key("ledger") {
+                        sum("ledger", "cents")?
                     } else {
-                        return Some(("E_DURABLE_MISMATCH", format!("no ledger/balance table found for `{norm}`")));
+                        sum("balance", "ledger")?
                     };
-                    (!cmp_i64(val, op, want))
-                        .then(|| ("E_DURABLE_MISMATCH", format!("{field}={val} failed `{op} {want}`")))
+                    (mismatch, amount)
                 }
-                "receipt_count" => {
-                    let val = db.row_count("receipts") as i64;
-                    (!cmp_i64(val, op, want))
-                        .then(|| ("E_TX_ATOMICITY", format!("receipt_count={val} failed `{op} {want}`")))
-                }
-                "debit_count" => {
-                    let val = db.row_count("debits") as i64;
-                    (!cmp_i64(val, op, want))
-                        .then(|| ("E_TX_ATOMICITY", format!("debit_count={val} failed `{op} {want}`")))
-                }
-                "sum_debits" => {
-                    let val = db.sum_i64("debits", "cents");
-                    (!cmp_i64(val, op, want))
-                        .then(|| ("E_TX_ATOMICITY", format!("sum_debits={val} failed `{op} {want}`")))
-                }
-                _ => Some(("E_DURABLE_MISMATCH", format!("unsupported invariant `{norm}`"))),
-            }
+                "receipt_count" => (atomicity, count("receipts")?),
+                "debit_count" => (atomicity, count("debits")?),
+                "sum_debits" => (atomicity, sum("debits", "cents")?),
+                _ => return Err(format!("unsupported invariant `{norm}`")),
+            };
+            (code, field, value, op, want)
         }
-    }
+    };
+    Ok((!cmp_i64(value, op, want)).then(|| (code, format!("{field}={value} failed `{op} {want}`"))))
 }
 
 fn split3(path: &str) -> Option<(&str, &str, &str)> {

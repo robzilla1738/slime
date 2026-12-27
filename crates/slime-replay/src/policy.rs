@@ -398,7 +398,7 @@ fn looks_like_credential(val: &str) -> bool {
         || lower.contains("password=")
 }
 
-fn strip_toml_comment(line: &str) -> &str {
+pub(crate) fn strip_toml_comment(line: &str) -> &str {
     let mut in_str = false;
     let mut escaped = false;
     for (i, ch) in line.char_indices() {
@@ -436,6 +436,8 @@ pub(crate) fn parse_toml_str(raw: &str, line_no: usize) -> Result<String, String
                         return Err(format!("line {line_no}: unsupported escape {other:?}"));
                     }
                 }
+            } else if c == '"' || (c.is_control() && c != '\t') {
+                return Err(format!("line {line_no}: invalid character in quoted string"));
             } else {
                 out.push(c);
             }
@@ -471,11 +473,12 @@ pub(crate) fn parse_toml_str_list(raw: &str, line_no: usize) -> Result<Vec<Strin
     if trimmed.is_empty() {
         return Ok(out);
     }
-    for part in split_top_level_commas(trimmed) {
-        let p = part.trim();
-        if !p.is_empty() {
-            out.push(parse_toml_str(p, line_no)?);
+    let items = split_top_level_commas(trimmed);
+    for (index, part) in items.iter().enumerate() {
+        if part.trim().is_empty() && index + 1 == items.len() {
+            break;
         }
+        out.push(parse_toml_str(part, line_no)?);
     }
     Ok(out)
 }

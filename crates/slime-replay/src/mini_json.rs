@@ -280,7 +280,9 @@ impl Parser<'_> {
                     self.ws();
                     self.expect(b':')?;
                     let v = self.value(depth + 1)?;
-                    map.insert(k, v);
+                    if map.insert(k, v).is_some() {
+                        return Err("duplicate JSON object key".into());
+                    }
                     self.ws();
                     match self.peek() {
                         Some(b',') => self.pos += 1,

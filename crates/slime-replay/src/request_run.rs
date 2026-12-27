@@ -419,7 +419,8 @@ impl RequestHeader {
         let format_version = j
             .get("format_version")
             .and_then(Json::as_u64)
-            .ok_or("header missing `format_version`")? as u16;
+            .and_then(|n| u16::try_from(n).ok())
+            .ok_or("header missing or invalid `format_version`")?;
         if format_version != SLMRUN02_VERSION {
             return Err(format!(
                 "unsupported SLMRUN02 format_version {format_version}"
@@ -441,7 +442,8 @@ impl RequestHeader {
             build_options: str_or(j, "build_options", "dev"),
             capability_grants: str_list(j, "capability_grants"),
             schema_id: str_or(j, "schema_id", "default_v1"),
-            schema_version: j.get("schema_version").and_then(Json::as_u64).unwrap_or(1) as u32,
+            schema_version: j.get("schema_version").and_then(Json::as_u64)
+                .and_then(|n| u32::try_from(n).ok()).ok_or("header missing or invalid `schema_version`")?,
             provider_id: str_or(j, "provider_id", "memory_sqlite_v1"),
             abi_version: str_or(j, "abi_version", "0.0.7-v1"),
             handler_fn: str_or(j, "handler_fn", "handle_request"),
@@ -459,7 +461,8 @@ impl RequestHeader {
                 .get("excluded_requests")
                 .and_then(Json::as_u64)
                 .unwrap_or(0),
-            complete: j.get("complete").and_then(Json::as_bool).unwrap_or(true),
+            complete: j.get("complete").and_then(Json::as_bool)
+                .ok_or("header missing or invalid `complete`")?,
             incomplete_reason: j
                 .get("incomplete_reason")
                 .and_then(Json::as_str)

@@ -41,3 +41,20 @@ Use the exact compiler binary from the run to audit all reports together. The au
 ```sh
 python3 -B bench/v008/cases/audit.py --slime target/release/slime target/v008-campaign-dispatch.json target/v008-campaign-shop.json target/v008-campaign-w5.json
 ```
+
+## Exchange a Dispatch recording
+
+On the recording machine, use the same source tree to generate a synthetic incident.
+
+```fish
+python3 -B bench/v008/cases/dispatch.py --export target/origin.slimecase
+slime open target/origin.slimecase --json
+```
+
+Review and transfer only the case to the second host. Put it at the same relative location or adjust the path. The receiving host must use its own compiler and locally built executables.
+
+```fish
+python3 -B apps/dispatch/replay/reproduce.py --case target/origin.slimecase --report target/replayed.json
+```
+
+Compare the case SHA-256 before interpreting the results. Local executable hashes can differ across operating systems. Check the request, row, column, expected and actual values, and measured cleanup. Repeat in the opposite direction.

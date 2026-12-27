@@ -1639,8 +1639,8 @@ fn read_sqlite_snapshot(db_path: &Path) -> Result<MemDb, String> {
             "-readonly",
             "-json",
             db_path.to_str().ok_or("non-utf8 db path")?,
-            "SELECT m.name AS tbl, p.name AS col FROM sqlite_master AS m
-             LEFT JOIN pragma_table_info(m.name) AS p ON p.pk > 0
+            "SELECT m.name AS tbl, p.name AS col, p.pk AS pk FROM sqlite_master AS m
+             LEFT JOIN pragma_table_info(m.name) AS p
              WHERE m.type='table' AND m.name NOT LIKE 'sqlite_%'
              ORDER BY m.name, p.pk;",
         ])
@@ -1654,18 +1654,21 @@ fn read_sqlite_snapshot(db_path: &Path) -> Result<MemDb, String> {
     }
     let mut tables = Vec::new();
     let schema = String::from_utf8(list_out.stdout).map_err(|e| e.to_string())?;
-    let mut keys = BTreeMap::<String, Vec<String>>::new();
+    let mut schema_columns = BTreeMap::<String, (Vec<String>, Vec<String>)>::new();
     if !schema.trim().is_empty() {
         let parsed = slime_replay::mini_json::parse(&schema)?;
         for row in parsed.as_arr().ok_or("expected SQLite schema rows")? {
             let table = row.get("tbl").and_then(Json::as_str).ok_or("missing SQLite table name")?;
-            let cols = keys.entry(table.to_owned()).or_default();
+            let (cols, keys) = schema_columns.entry(table.to_owned()).or_default();
             if let Some(col) = row.get("col").and_then(Json::as_str) {
                 cols.push(col.to_owned());
+                if row.get("pk").and_then(Json::as_u64).is_some_and(|pk| pk > 0) {
+                    keys.push(col.to_owned());
+                }
             }
         }
     }
-    for (table, pk_columns) in keys {
+    for (table, (cols_seen, pk_columns)) in schema_columns {
         let tname = table.as_str();
         let q = format!("SELECT * FROM {};", quote_sql_ident(tname));
         let out = std::process::Command::new("sqlite3")
@@ -1686,16 +1689,12 @@ fn read_sqlite_snapshot(db_path: &Path) -> Result<MemDb, String> {
         let stdout = String::from_utf8_lossy(&out.stdout);
         let trimmed = stdout.trim();
         let mut rows = Vec::new();
-        let mut cols_seen = Vec::new();
         if !trimmed.is_empty() {
             let parsed = slime_replay::mini_json::parse(trimmed)
                 .map_err(|e| format!("failed to parse sqlite3 -json output for `{tname}`: {e}"))?;
             if let Some(arr) = parsed.as_arr() {
                 for (idx, rj) in arr.iter().enumerate() {
                     if let Some(obj) = rj.as_obj() {
-                        if cols_seen.is_empty() {
-                            cols_seen = obj.keys().cloned().collect();
-                        }
                         let values = pk_columns.iter().map(|name| {
                             obj.get(name).cloned().ok_or_else(|| format!("missing key column {tname}.{name}"))
                         }).collect::<Result<Vec<_>, _>>()?;
@@ -2243,6 +2242,13 @@ fn prove_native_http_sql(
                 ));
             }
         }
+        if let Some(field) = c.missing_request_field(archive) {
+            return emit_rep(make_inconclusive(
+                "E_INCONCLUSIVE_MISSING_INPUT",
+                format!("missing required request field {field}"),
+                format!("missing_input:{field}"),
+            ));
+        }
     }
     if !rec.complete || !rec.gaps.is_empty() {
         return emit_rep(make_inconclusive(
@@ -2396,6 +2402,7 @@ fn prove_native_http_sql(
     let mut changed = std::collections::BTreeSet::new();
     let mut responses: Vec<(String, i64, String)> = Vec::new();
     let mut divergence = None;
+    let mut invariant_gap = None;
 
     for ((rid, method, path, body), check) in reqs.iter().zip(&plan) {
         let (status, resp_body) = match send_http_request(port, ready.take(), method, path, rid, body) {
@@ -2447,6 +2454,10 @@ fn prove_native_http_sql(
         if divergence.is_none() {
             for inv in &contract.invariants {
                 if let Some((code, msg)) = slime_replay::request_proof::check_invariant_with_code(inv, &cur_db) {
+                    if code == "E_INCONCLUSIVE_MISSING_INPUT" {
+                        invariant_gap.get_or_insert(msg);
+                        continue;
+                    }
                     divergence = Some((code, rid.clone(), Json::obj([("kind", Json::s("invariant_failed"))]),
                         Json::s(inv), Json::s(&msg), format!("invariant {inv} failed after {rid}: {msg}")));
                     break;
@@ -2636,6 +2647,10 @@ fn prove_native_http_sql(
             if report.is_none() {
                 for inv in &c.invariants {
                     if let Some((code, msg)) = slime_replay::request_proof::check_invariant_with_code(inv, &reopened) {
+                        if code == "E_INCONCLUSIVE_MISSING_INPUT" {
+                            invariant_gap.get_or_insert(msg);
+                            continue;
+                        }
                         report = Some(make_fail(
                             code,
                             reqs.last().map(|r| r.0.clone()),
@@ -2666,6 +2681,11 @@ fn prove_native_http_sql(
         ));
     }
     if report.is_none() {
+        if let Some(reason) = invariant_gap {
+            return emit_rep(make_inconclusive(
+                "E_INCONCLUSIVE_MISSING_INPUT", reason, "missing_input:invariant".into(),
+            ));
+        }
         if let Some(reason) = evidence_gap {
             return emit_rep(make_inconclusive(
                 "E_INCONCLUSIVE_MISSING_INPUT", reason, "missing_input:handle_lifecycle".into(),

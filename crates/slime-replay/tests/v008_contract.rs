@@ -273,3 +273,96 @@ retry = "key"
     );
     Ok(())
 }
+
+#[test]
+fn contracts_keep_literal_hashes_and_reject_ambiguous_values() -> Result<(), String> {
+    let text = NATIVE.replace(r#"B = "conflict""#, r##"B = "conflict #7" # explanation"##);
+    let parsed = ProofContract::parse_toml(&text)?;
+    assert_eq!(parsed.response_body["B"], "conflict #7");
+    for bad in [
+        "require_handle_cleanup = 0",
+        "require_handle_cleanup = \"false\"",
+        "require_handle_cleanup = False",
+        "require_handle_cleanup = false\nrequire_handle_cleanup = true",
+        "required_fields = [\"x\", \"x\"]",
+        "required_fields = [\"x\" \"y\"]",
+        "required_fields = [\"x\",,\"y\"]",
+        "expected_response_contains = [\"\"]",
+        "expected_response_contains = [\"ok\", \"ok\"]",
+    ] {
+        assert!(
+            ProofContract::parse_toml(&NATIVE.replace("require_handle_cleanup = false", bad))
+                .is_err(),
+            "accepted {bad}"
+        );
+    }
+    for invalid in ["\"B = 409", "B\" = 409", "\"\"B\"\" = 409"] {
+        assert!(ProofContract::parse_toml(&NATIVE.replace("B = 409", invalid)).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn archive_flags_and_object_keys_fail_closed() {
+    use slime_replay::{
+        mini_json::{parse, Json},
+        RequestHeader,
+    };
+    let mut raw = RequestHeader::default().to_json();
+    assert!(RequestHeader::from_json(&raw).is_ok());
+    if let Json::Obj(map) = &mut raw {
+        map.insert("complete".into(), Json::s("true"));
+    }
+    assert!(RequestHeader::from_json(&raw).is_err());
+    if let Json::Obj(map) = &mut raw {
+        map.remove("complete");
+    }
+    assert!(RequestHeader::from_json(&raw).is_err());
+    assert!(parse(r#"{"complete": false, "complete": true}"#).is_err());
+    assert!(parse(r#"{"id": 1, "id": 2}"#).is_err());
+}
+
+#[test]
+fn invariant_zero_needs_observable_integer_inputs() {
+    use slime_replay::request_proof::{check_invariant_with_code, MemDb};
+    use slime_replay::request_run::{DbCell, PrestateRow, TablePrestate};
+    let ledger = |column: &str, values: Vec<DbCell>| {
+        MemDb::from_prestate(vec![TablePrestate {
+            table: "ledger".into(),
+            columns: vec![column.into()],
+            pk_column: "id".into(),
+            ddl: None,
+            rows: values
+                .into_iter()
+                .enumerate()
+                .map(|(idx, value)| PrestateRow {
+                    pk: idx.to_string(),
+                    version: 1,
+                    cols: std::collections::BTreeMap::from([(column.into(), value)]),
+                })
+                .collect(),
+        }])
+    };
+    let missing = "E_INCONCLUSIVE_MISSING_INPUT";
+    let code = |inv: &str, db: &MemDb| check_invariant_with_code(inv, db).map(|(code, _)| code);
+    let empty = ledger("cents", vec![]);
+    assert_eq!(code("ledger == 0", &empty), None);
+    assert_eq!(code("receipt_count == debit_count", &empty), Some(missing));
+    assert_eq!(code("sum_debits == ledger_cents", &empty), Some(missing));
+    assert_eq!(code("debit_count == 0", &empty), Some(missing));
+    assert_eq!(
+        code("ledger == 0", &ledger("total", vec![DbCell::I64(18)])),
+        Some(missing)
+    );
+    assert_eq!(
+        code("ledger == 0", &ledger("cents", vec![DbCell::I64(18)])),
+        Some("E_DURABLE_MISMATCH")
+    );
+    for cells in [
+        vec![DbCell::I64(0), DbCell::Null],
+        vec![DbCell::Text("0".into())],
+        vec![DbCell::I64(i64::MAX), DbCell::I64(1)],
+    ] {
+        assert_eq!(code("ledger == 0", &ledger("cents", cells)), Some(missing));
+    }
+}
