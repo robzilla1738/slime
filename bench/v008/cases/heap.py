@@ -104,7 +104,8 @@ def run(slime, work, legacy=None):
     baseline, copy = observed(good), observed(extra)
     assert all(b["allocations"] == a["allocations"] + 1 and b["allocated_bytes"] > a["allocated_bytes"]
                for a, b in zip(baseline, copy)), (baseline, copy)
-    for metric in ("allocations", "allocated_bytes", "peak_live_bytes"):
+    for metric in ("allocations", "allocated_bytes", "peak_live_bytes",
+                   "peak_new_live_bytes", "new_live_end_bytes"):
         limit = max(row[metric] for row in baseline)
         assert limit > 0
         def budget(n, label):
@@ -113,6 +114,10 @@ def run(slime, work, legacy=None):
             return contract, retain(slime, archive, contract, work)
         policy, case = budget(limit, "exact")
         check(slime, archive, policy, case, good, 0)
+        if metric == "new_live_end_bytes":
+            report = check(slime, archive, policy, case, extra, 1)
+            assert report["first_wrong_effect"]["metric"] == metric
+            assert report["actual"] == next(row[metric] for row in copy if row[metric] > limit)
         if metric == "allocations":
             check(slime, archive, policy, case, plain, 4)
             for binary, code in [(good, 0), (extra, 1), (plain, 4)]:

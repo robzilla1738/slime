@@ -61,19 +61,53 @@ impl Assessment {
         if peak < start.max(end) || peak - start > bytes || (count == 0 && bytes != 0) {
             return Err(format!("inconsistent Slime heap measurement for {id}"));
         }
+        // Pre-window objects may be released at any time. Track the new
+        // cohort independently and keep older recordings usable without
+        // treating unobserved bytes as zero.
+        let (new_peak, new_end) = if raw.get("peak_new_live_bytes").is_some()
+            || raw.get("new_live_end_bytes").is_some()
+            || contract.max_request_peak_new_live_bytes.is_some()
+            || contract.max_request_new_live_end_bytes.is_some()
+        {
+            let new_peak = read("peak_new_live_bytes")?;
+            let new_end = read("new_live_end_bytes")?;
+            if new_peak > bytes.min(peak)
+                || new_end > new_peak.min(end)
+                || peak - start > new_peak
+                || end - new_end > start
+                || end - new_end > peak - new_peak
+                || (bytes > 0 && new_peak == 0)
+            {
+                return Err(format!("inconsistent new Slime heap lifetimes for {id}"));
+            }
+            (Some(new_peak), Some(new_end))
+        } else {
+            (None, None)
+        };
         for (name, actual, limit) in [
-            ("allocations", count, contract.max_request_allocations),
+            ("allocations", Some(count), contract.max_request_allocations),
             (
                 "allocated_bytes",
-                bytes,
+                Some(bytes),
                 contract.max_request_allocated_bytes,
             ),
             (
                 "peak_live_bytes",
-                peak,
+                Some(peak),
                 contract.max_request_peak_live_bytes,
             ),
+            (
+                "peak_new_live_bytes",
+                new_peak,
+                contract.max_request_peak_new_live_bytes,
+            ),
+            (
+                "new_live_end_bytes",
+                new_end,
+                contract.max_request_new_live_end_bytes,
+            ),
         ] {
+            let Some(actual) = actual else { continue };
             if let Some(limit) = limit.filter(|limit| actual > *limit) {
                 self.violation.get_or_insert_with(|| Violation {
                     id: id.to_owned(),
@@ -88,6 +122,11 @@ impl Assessment {
             ("allocations", Json::Uint(count)),
             ("allocated_bytes", Json::Uint(bytes)),
             ("peak_live_bytes", Json::Uint(peak)),
+            (
+                "peak_new_live_bytes",
+                new_peak.map_or(Json::Null, Json::Uint),
+            ),
+            ("new_live_end_bytes", new_end.map_or(Json::Null, Json::Uint)),
             ("live_start_bytes", Json::Uint(start)),
             ("live_end_bytes", Json::Uint(end)),
         ]));
@@ -186,6 +225,49 @@ mod tests {
         for malformed in [Json::Null, counters(0, 10), counters(2, 1)] {
             assert!(a.observe_copies("missing", &malformed, Some(10)).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn new_live_limits_require_coherent_lifetimes() -> Result<(), String> {
+        let sample = |peak, end| {
+            Json::obj([
+                ("allocations", Json::Uint(2)),
+                ("allocated_bytes", Json::Uint(15)),
+                ("live_start_bytes", Json::Uint(16)),
+                ("live_end_bytes", Json::Uint(9)),
+                ("peak_live_bytes", Json::Uint(20)),
+                ("peak_new_live_bytes", Json::Uint(peak)),
+                ("new_live_end_bytes", Json::Uint(end)),
+            ])
+        };
+        let mut contract = ProofContract {
+            max_request_peak_new_live_bytes: Some(12),
+            max_request_new_live_end_bytes: Some(3),
+            ..ProofContract::default()
+        };
+        let mut a = Assessment::default();
+        a.observe("exact", &sample(12, 3), &contract)?;
+        assert!(a.violation.is_none());
+        for invalid in [sample(16, 3), sample(5, 6), sample(3, 2), sample(13, 1)] {
+            assert!(a.observe("invalid", &invalid, &contract).is_err());
+        }
+        a.observe("burst", &sample(13, 3), &contract)?;
+        assert_eq!(a.violation.map(|v| v.name), Some("peak_new_live_bytes"));
+        let mut b = Assessment::default();
+        contract.max_request_peak_new_live_bytes = None;
+        b.observe("held", &sample(12, 4), &contract)?;
+        assert_eq!(b.violation.map(|v| v.name), Some("new_live_end_bytes"));
+
+        let mut legacy = sample(12, 3);
+        if let Json::Obj(ref mut row) = legacy {
+            row.remove("peak_new_live_bytes");
+            row.remove("new_live_end_bytes");
+        }
+        let mut c = Assessment::default();
+        assert!(c.observe("legacy", &legacy, &contract).is_err());
+        c.observe("legacy", &legacy, &ProofContract::default())?;
+        assert_eq!(c.rows[0].get("new_live_end_bytes"), Some(&Json::Null));
         Ok(())
     }
 

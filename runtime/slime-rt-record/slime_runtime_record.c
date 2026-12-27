@@ -127,6 +127,7 @@ typedef struct {
 #ifdef SLIME_RECORD_HEAP
     int heap_window;
     uint64_t heap_start, heap_peak, heap_count, heap_bytes;
+    uint64_t heap_start_seq, heap_new_live, heap_new_peak;
     uint64_t http_copy_count, http_copy_bytes;
     int http_copy_invalid;
 #endif
@@ -144,6 +145,7 @@ static rec_conn_t s_conns[SLIME_REC_MAX_CONNS];
 typedef struct heap_entry {
     const void *ptr;
     uint64_t bytes;
+    uint64_t birth_seq;
     struct heap_entry *next;
 } heap_entry_t;
 
@@ -178,7 +180,7 @@ void slime_runtime_record_alloc(const void *ptr, uint64_t bytes) {
     if (!ptr || *slot || bytes > UINT64_MAX - s_heap_live) goto invalid;
     *slot = malloc(sizeof(**slot));
     if (!*slot) goto invalid;
-    **slot = (heap_entry_t){ptr, bytes, NULL};
+    **slot = (heap_entry_t){ptr, bytes, s_rec_seq, NULL};
     s_heap_live += bytes;
     for (size_t i = 0; i < SLIME_REC_MAX_CONNS; ++i) {
         rec_conn_t *c = &s_conns[i];
@@ -189,6 +191,8 @@ void slime_runtime_record_alloc(const void *ptr, uint64_t bytes) {
         }
         c->heap_count++;
         c->heap_bytes += bytes;
+        c->heap_new_live += bytes;
+        if (c->heap_new_peak < c->heap_new_live) c->heap_new_peak = c->heap_new_live;
         if (c->heap_peak < s_heap_live) c->heap_peak = s_heap_live;
     }
     goto done;
@@ -206,6 +210,15 @@ void slime_runtime_record_free(const void *ptr) {
         heap_entry_t *entry = *slot;
         if (entry) {
             s_heap_live -= entry->bytes;
+            /* birth_seq is the next archive event at allocation. RequestStart
+             * advances that sequence while the same lock is held. An older
+             * allocation may be freed mid-request without reducing new live
+             * bytes. Compare each window independently, including overlaps. */
+            for (size_t i = 0; i < SLIME_REC_MAX_CONNS; ++i) {
+                rec_conn_t *c = &s_conns[i];
+                if (c->heap_window && entry->birth_seq > c->heap_start_seq)
+                    c->heap_new_live -= entry->bytes;
+            }
             *slot = entry->next;
             free(entry);
         }
@@ -240,8 +253,10 @@ static void heap_write_locked(FILE *mem, const rec_conn_t *c) {
     if (s_heap_invalid || !c->heap_window) return;
     fprintf(mem, ",\"slime_heap\":{\"allocations\":%" PRIu64
             ",\"allocated_bytes\":%" PRIu64 ",\"peak_live_bytes\":%" PRIu64
-            ",\"live_start_bytes\":%" PRIu64 ",\"live_end_bytes\":%" PRIu64 "}",
-            c->heap_count, c->heap_bytes, c->heap_peak, c->heap_start, s_heap_live);
+            ",\"live_start_bytes\":%" PRIu64 ",\"live_end_bytes\":%" PRIu64
+            ",\"peak_new_live_bytes\":%" PRIu64 ",\"new_live_end_bytes\":%" PRIu64 "}",
+            c->heap_count, c->heap_bytes, c->heap_peak, c->heap_start, s_heap_live,
+            c->heap_new_peak, c->heap_new_live);
 }
 #endif
 
@@ -1167,6 +1182,7 @@ void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n
 #ifdef SLIME_RECORD_HEAP
         c->heap_window = exact && c->rx_len == hlen + (size_t)clen && !c->resp_emitted;
         c->heap_start = c->heap_peak = s_heap_live;
+        c->heap_start_seq = s_rec_seq;
 #endif
         emit_handle_event_locked(SLIME_EV_REQUEST_START, "RequestStart", handle, c->req_id, pbuf);
         free(pbuf);

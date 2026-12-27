@@ -442,6 +442,8 @@ pub struct ProofContract {
     pub max_request_allocations: Option<u64>,
     pub max_request_allocated_bytes: Option<u64>,
     pub max_request_peak_live_bytes: Option<u64>,
+    pub max_request_new_live_end_bytes: Option<u64>,
+    pub max_request_peak_new_live_bytes: Option<u64>,
     pub max_request_http_copy_bytes: Option<u64>,
     pub retry_of: BTreeMap<String, String>,
     pub identity_field: BTreeMap<String, String>,
@@ -473,6 +475,8 @@ impl ProofContract {
     pub fn requires_heap(&self) -> bool {
         self.max_request_allocations.is_some() || self.max_request_allocated_bytes.is_some()
             || self.max_request_peak_live_bytes.is_some()
+            || self.max_request_new_live_end_bytes.is_some()
+            || self.max_request_peak_new_live_bytes.is_some()
     }
 
     /// A required field names a top-level JSON input in every captured request.
@@ -616,6 +620,8 @@ impl ProofContract {
                     "max_request_allocations" => c.max_request_allocations = Some(val.parse::<u64>().map_err(|_| format!("contract:{line_no}: invalid max_request_allocations"))?),
                     "max_request_allocated_bytes" => c.max_request_allocated_bytes = Some(val.parse::<u64>().map_err(|_| format!("contract:{line_no}: invalid max_request_allocated_bytes"))?),
                     "max_request_peak_live_bytes" => c.max_request_peak_live_bytes = Some(val.parse::<u64>().map_err(|_| format!("contract:{line_no}: invalid max_request_peak_live_bytes"))?),
+                    "max_request_new_live_end_bytes" => c.max_request_new_live_end_bytes = Some(val.parse::<u64>().map_err(|_| format!("contract:{line_no}: invalid max_request_new_live_end_bytes"))?),
+                    "max_request_peak_new_live_bytes" => c.max_request_peak_new_live_bytes = Some(val.parse::<u64>().map_err(|_| format!("contract:{line_no}: invalid max_request_peak_new_live_bytes"))?),
                     "max_request_http_copy_bytes" => c.max_request_http_copy_bytes = Some(val.parse::<u64>().map_err(|_| format!("contract:{line_no}: invalid max_request_http_copy_bytes"))?),
                     "require_handle_cleanup" => c.require_handle_cleanup = parse_toml_bool(val, line_no)?,
                     "require_tx_atomicity" => c.require_tx_atomicity = parse_toml_bool(val, line_no)?,

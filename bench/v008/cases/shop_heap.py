@@ -9,7 +9,7 @@ from heap import verify_companion
 from native_matrix import check, retain
 from shop import APP, HERE, ROOT, demo
 
-METRICS = ("allocations", "allocated_bytes", "peak_live_bytes")
+METRICS = ("allocations", "allocated_bytes", "peak_live_bytes", "peak_new_live_bytes", "new_live_end_bytes")
 REQUESTS = ("A", "B", "A_retry", "probe_invalid")
 # trigger, transient bytes, retained lengths. Independent of observed counters.
 CONTROLS = {
@@ -45,6 +45,9 @@ def predict(baseline, request, transient, retained):
     row["allocated_bytes"] += transient + sum(retained)
     row["peak_live_bytes"] = max(row["peak_live_bytes"], end + transient, end + sum(retained))
     row["live_end_bytes"] += sum(retained)
+    new_end = row["new_live_end_bytes"]
+    row["peak_new_live_bytes"] = max(row["peak_new_live_bytes"], new_end + transient, new_end + sum(retained))
+    row["new_live_end_bytes"] += sum(retained)
     return rows
 
 
@@ -101,7 +104,7 @@ def run(slime, work):
             assert fail["slime_heap"]["requests"] == rows
             assert fail["error_code"] == "E_REQUEST_HEAP_BUDGET"
             assert fail["first_wrong_effect"]["metric"] == metric and fail["expected"] == limit
-        if metric == "allocations":
+        if metric in ("allocations", "peak_new_live_bytes", "new_live_end_bytes"):
             gap = check(slime, archive, exact, case, plain, 4)
             assert gap["missing_evidence"]
             for binary, code in [(healthy, 0), (plain, 4), (controls["A_retry"][0], 1),

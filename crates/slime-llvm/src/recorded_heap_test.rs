@@ -131,11 +131,16 @@ attributes #0 = { alwaysinline }
         let expected = format!(r#""http_copies":{{"operations":{operations},"bytes":{bytes}}}"#);
         assert!(archive.contains(&expected), "missing {expected}");
     }
-    for (count, bytes, peak, start, end) in
-        [(3, 14, 16, 11, 14), (2, 16, 16, 5, 7), (0, 0, 0, 0, 0)]
-    {
+    // Request 1 releases an older allocation. Its process peak minus start
+    // is only 5, but 14 bytes allocated in the window are live together.
+    // Request 2 frees a buffer born in 1 and retains 7 of its own 16.
+    for (count, bytes, peak, start, end, new_peak, new_end) in [
+        (3, 14, 16, 11, 14, 14, 14),
+        (2, 16, 16, 5, 7, 16, 7),
+        (0, 0, 0, 0, 0, 0, 0),
+    ] {
         let expected = format!(
-            r#""slime_heap":{{"allocations":{count},"allocated_bytes":{bytes},"peak_live_bytes":{peak},"live_start_bytes":{start},"live_end_bytes":{end}}}"#
+            r#""slime_heap":{{"allocations":{count},"allocated_bytes":{bytes},"peak_live_bytes":{peak},"live_start_bytes":{start},"live_end_bytes":{end},"peak_new_live_bytes":{new_peak},"new_live_end_bytes":{new_end}}}"#
         );
         assert!(archive.contains(&expected), "missing {expected}");
     }

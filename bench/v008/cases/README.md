@@ -165,7 +165,7 @@ The Shop harness captures the real double debit, verifies that the faulty server
 | `A_retry` | 8,191 | 506 | 24 | 8,697 |
 | `probe_invalid` | 4,093 | 765 | 18 | 4,858 |
 
-These deltas come from the inserted string lengths. The predicted peak is the larger of the healthy peak and the healthy end balance plus the temporary bytes. Only the held strings contribute to the final balance. All other windows must match the healthy service exactly. Direct and retained proof check exact and one-below limits for each metric. The allocation-count control also checks the readable companion and MCP, including an uninstrumented candidate. Output files use exclusive creation, so choose fresh paths for repeat runs.
+These deltas come from the inserted string lengths. The predicted peak is the larger of the healthy peak and the healthy end balance plus the temporary bytes. Only the held strings contribute to the final balance. All other windows must match the healthy service exactly. Direct and retained proof check exact and one-below limits for each metric. The Shop allocation-count and new-live controls also check the readable companion and MCP, including an uninstrumented candidate. Output files use exclusive creation, so choose fresh paths for repeat runs.
 
 In a v2 native contract, add any of the following keys under `[contract]`. The following example values illustrate units and scope.
 
@@ -173,9 +173,17 @@ In a v2 native contract, add any of the following keys under `[contract]`. The f
 max_request_allocations = 28
 max_request_allocated_bytes = 1106
 max_request_peak_live_bytes = 1024
+max_request_peak_new_live_bytes = 768
+max_request_new_live_end_bytes = 512
 ```
 
 All requests and cleanup evidence must be required. Run with a trusted native candidate built using `--record-runtime`. Inspect `slime_heap.requests` in the proof JSON. The count includes zero-byte requests. Allocated bytes sum requested sizes. The peak includes bytes still live at the start. Each window opens when the recorder recognizes a complete request and closes when it recognizes a complete reply. Incoming data before recognition and cleanup after the reply are outside this interval. The process-wide counters cover generated Slime allocator calls and releases. Other threads can contribute. The proof checker requires serial request windows with matching handles.
+
+Two limits isolate allocations made inside the window. `peak_new_live_bytes` is the largest number of those bytes simultaneously live. `new_live_end_bytes` counts the subset still live at the response boundary. A later cleanup can release those bytes normally. These counters overlap the process-wide measurements and should never be added to them.
+
+For example, start with 11 live bytes, allocate 5, release the original 11, then allocate 9 more before replying. The process peak is 16. Subtracting the starting 11 gives 5, while the new peak and new end balance are both 14. The recorder uses allocation lifetimes to distinguish these cases.
+
+Existing contracts continue to work. When replaying an older candidate the new fields can be `null`. A contract requiring either new limit returns inconclusive if the measurement is absent. Rebuild the candidate with the current compiler and `--record-runtime`, inspect a healthy replay, then retain a new case with the selected limits. Use the same compiler revision to regenerate the benchmark evidence.
 
 The observer leaves pointers unchanged. Allocations in the C runtime, database, other libraries, stack, GPU and recorder are outside its scope. Foreign code freeing Slime memory directly bypasses the release hook. Such transfers can inflate live bytes. Observed address reuse or metadata loss invalidates measurements. Missing, incomplete or inconsistent evidence cannot justify passing a required limit. For process memory, measure the [separate process-tree ledger](../resources/README.md).
 

@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-METRICS = ("allocations", "allocated_bytes", "peak_live_bytes")
+METRICS = ("allocations", "allocated_bytes", "peak_live_bytes", "peak_new_live_bytes", "new_live_end_bytes")
 COUNTERS = (*METRICS, "live_start_bytes", "live_end_bytes")
 
 
@@ -16,11 +16,18 @@ def require(ok, message):
 def windows(rows, ids):
     require([r["request_id"] for r in rows] == ids, "missing or reordered request windows")
     for row in rows:
-        require(all(type(row[k]) is int and row[k] >= 0 for k in COUNTERS), "bad heap counter")
+        require(all(type(row.get(k)) is int and row[k] >= 0 for k in COUNTERS), "bad heap counter")
         start, end = row["live_start_bytes"], row["live_end_bytes"]
         require(max(start, end) <= row["peak_live_bytes"] <= start + row["allocated_bytes"],
                 "impossible live byte count")
         require(row["allocations"] and row["allocated_bytes"], "unmeasured allocation window")
+        # Old bytes surviving to the end must have remained live throughout.
+        # All new bytes at either peak must fit alongside those survivors.
+        new_peak, new_end = row["peak_new_live_bytes"], row["new_live_end_bytes"]
+        require(0 <= end - new_end <= start and new_end <= new_peak
+                and 0 < new_peak <= row["allocated_bytes"]
+                and end - new_end + new_peak <= row["peak_live_bytes"] <= start + new_peak,
+                "impossible lifetime for allocations born in the request")
 
 
 def evidence(data, compiler, service, path, ids):
@@ -68,9 +75,12 @@ def dispatch(data, compiler):
                  b"\r\nAccess-Control-Allow-Headers: Content-Type")
     for old, new in zip(base, changed, strict=True):
         end = old["live_end_bytes"] + length
+        new_end = old["new_live_end_bytes"] + length
         require(new == dict(old, allocations=old["allocations"] + 1,
                             allocated_bytes=old["allocated_bytes"] + length,
-                            live_end_bytes=end, peak_live_bytes=max(old["peak_live_bytes"], end)),
+                            live_end_bytes=end, peak_live_bytes=max(old["peak_live_bytes"], end),
+                            new_live_end_bytes=new_end,
+                            peak_new_live_bytes=max(old["peak_new_live_bytes"], new_end)),
                 "response header copy mismatch")
 
 
@@ -95,8 +105,12 @@ def shop(data, compiler):
                 continue
             # Temporary copy is already freed when the held strings accumulate.
             end = old["live_end_bytes"]
+            new_end = old["new_live_end_bytes"]
             require(new == dict(old, allocations=old["allocations"] + 1 + len(held),
                                 allocated_bytes=old["allocated_bytes"] + temporary + sum(held),
                                 live_end_bytes=end + sum(held),
+                                new_live_end_bytes=new_end + sum(held),
+                                peak_new_live_bytes=max(old["peak_new_live_bytes"],
+                                                        new_end + temporary, new_end + sum(held)),
                                 peak_live_bytes=max(old["peak_live_bytes"], end + temporary, end + sum(held)))
                     and all(new[k] > limits[k] for k in METRICS), "Shop controlled allocation mismatch")

@@ -29,14 +29,16 @@ class Evidence(unittest.TestCase):
         return dict(schema=f"slime-{service}-heap/1", compiler_sha256="fixture",
                     source_sha256=receipt.digest(receipt.ROOT / source),
                     baseline=[dict(request_id=rid, allocations=5, allocated_bytes=100,
-                                   live_start_bytes=8, live_end_bytes=32, peak_live_bytes=60)
+                                   live_start_bytes=8, live_end_bytes=32, peak_live_bytes=60,
+                                   peak_new_live_bytes=52, new_live_end_bytes=24)
                               for rid in ids])
 
     def test_dispatch_heap(self):
         data = self.heap("dispatch", "apps/dispatch/server/dispatch.slime",
                          ["reserve", "rival", "retry", "cancel", "repeat", "probe_invalid"])
         data["additional_copy"] = [dict(r, allocations=6, allocated_bytes=269,
-                                          live_end_bytes=201, peak_live_bytes=201)
+                                          live_end_bytes=201, peak_live_bytes=201,
+                                          peak_new_live_bytes=193, new_live_end_bytes=193)
                                    for r in data["baseline"]]
         data["http_copies"] = {"ceiling": 175}
         for label, n in (("baseline", 1), ("repeated", 2)):
@@ -57,6 +59,7 @@ class Evidence(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify(data, "other")
         for change in (dict(allocated_bytes=268), dict(allocations=True),
+                       dict(peak_new_live_bytes=192), dict(new_live_end_bytes=None),
                        dict(live_end_bytes=202), dict(request_id="cancel")):
             row = dict(data["additional_copy"][0], **change)
             with self.assertRaises(ValueError):
@@ -65,7 +68,8 @@ class Evidence(unittest.TestCase):
     def test_shop_heap(self):
         data = self.heap("shop", "apps/slime_shop/server/main.slime",
                          ["A", "B", "A_retry", "probe_invalid"])
-        data["limits"] = dict(allocations=5, allocated_bytes=100, peak_live_bytes=60)
+        data["limits"] = dict(allocations=5, allocated_bytes=100, peak_live_bytes=60,
+                              peak_new_live_bytes=52, new_live_end_bytes=24)
         data["controls"] = {}
         for rid, transient, held, allocs, total, end, peak in (
             ("A_retry", 8191, range(11, 34), 29, 8797, 538, 8223),
@@ -73,7 +77,8 @@ class Evidence(unittest.TestCase):
         ):
             rows = [r.copy() for r in data["baseline"]]
             next(r for r in rows if r["request_id"] == rid).update(
-                allocations=allocs, allocated_bytes=total, live_end_bytes=end, peak_live_bytes=peak)
+                allocations=allocs, allocated_bytes=total, live_end_bytes=end, peak_live_bytes=peak,
+                peak_new_live_bytes=peak - 8, new_live_end_bytes=end - 8)
             data["controls"][rid] = dict(transient_bytes=transient, held_lengths=list(held),
                                           verified_rows=rows)
         verify = receipt.heap_evidence.shop
@@ -83,10 +88,11 @@ class Evidence(unittest.TestCase):
                 verify(dict(data, **change), "fixture")
         for i in (0, 2):
             row = data["controls"]["A_retry"]["verified_rows"][i]
-            row["peak_live_bytes"] -= 1
-            with self.assertRaises(ValueError):
-                verify(data, "fixture")
-            row["peak_live_bytes"] += 1
+            for key in ("peak_live_bytes", "peak_new_live_bytes", "new_live_end_bytes"):
+                row[key] -= 1
+                with self.assertRaises(ValueError):
+                    verify(data, "fixture")
+                row[key] += 1
 
     def test_content_and_duplicate_fields(self):
         with tempfile.TemporaryDirectory() as directory:

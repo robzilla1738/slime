@@ -20,6 +20,9 @@ def check(slime, archive, contract, case, binary, code, request=None, actual=Non
     for field in ["verdict", "error_code", "confidence_scope", "interrupted_request", "request_id", "actual", "expected", "first_wrong_effect",
                   "missing_evidence", "candidate_sha256", "span", "candidate_source"]:
         assert reports[0].get(field) == reports[1].get(field), (field, reports)
+    if "max_request_" in contract.read_text():
+        for field in ("slime_heap", "http_copies"):
+            assert reports[0].get(field) == reports[1].get(field), (field, reports)
     print(contract.stem, binary.parent.name, report["verdict"], report["detail"])
     return report
 
