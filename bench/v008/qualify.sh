@@ -40,6 +40,7 @@ if [[ "$mode" == full ]]; then
   python3 -B bench/v008/cases/heap.py --slime "$slime" --out "$out/heap.json"
   python3 -B bench/v008/cases/shop_heap.py --slime "$slime" --out "$out/shop-heap.json"
   python3 -B bench/v008/cases/shop_schedule.py --slime "$slime" --out "$out/shop-schedule.json"
+  python3 -B bench/v008/cases/interrupted.py --slime "$slime" | tee "$out/interrupted.log"
   python3 -B bench/v008/cases/history.py --slime "$slime" --out "$out/history.json"
   python3 -B bench/v008/packages/verify.py "$slime"
   python3 -B bench/v008/selection/campaign.py "$slime" "$out/mixed" --jobs 3

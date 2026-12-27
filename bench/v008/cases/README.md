@@ -178,3 +178,13 @@ max_request_peak_live_bytes = 1024
 All requests and cleanup evidence must be required. Run with a trusted native candidate built using `--record-runtime`. Inspect `slime_heap.requests` in the proof JSON. The count includes zero-byte requests. Allocated bytes sum requested sizes. The peak includes bytes still live at the start. Each window opens when the recorder recognizes a complete request and closes when it recognizes a complete reply. Incoming data before recognition and cleanup after the reply are outside this interval. The process-wide counters cover generated Slime allocator calls and releases. Other threads can contribute. The proof checker requires serial request windows with matching handles.
 
 The observer leaves pointers unchanged. Allocations in the C runtime, database, other libraries, stack, GPU and recorder are outside its scope. Foreign code freeing Slime memory directly bypasses the release hook. Such transfers can inflate live bytes. Observed address reuse or metadata loss invalidates measurements. Missing, incomplete or inconsistent evidence cannot justify passing a required limit. For process memory, measure the [separate process-tree ledger](../resources/README.md).
+
+## Interrupted native replay
+
+Run `python3 -B bench/v008/cases/interrupted.py --slime target/release/slime`.
+The native candidates close the connection during either the second request
+or the later validation probe. Direct replay and the retained test must
+both preserve the earlier wrong version when it was observed. With a
+correct prefix the verdict is inconclusive. Inspect `interrupted_request`,
+`missing_evidence` and the ordered prefix in `confidence_scope.covered_requests`.
+Neither outcome claims to have checked the remaining contract.

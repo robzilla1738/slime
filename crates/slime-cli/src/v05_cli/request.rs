@@ -2422,6 +2422,7 @@ fn prove_native_http_sql(
     let mut changed = std::collections::BTreeSet::new();
     let mut responses: Vec<(String, i64, String)> = Vec::new();
     let mut divergence = None;
+    let mut interruption = None;
     let mut invariant_gap = None;
 
     for ((rid, method, path, body), check) in reqs.iter().zip(&plan) {
@@ -2429,12 +2430,8 @@ fn prove_native_http_sql(
         let (status, resp_body) = match send_http_request(interrupt, port, ready.take(), method, path, rid, body) {
             Ok(x) => x,
             Err(e) => {
-                child.stop_gracefully();
-                return emit_rep(make_inconclusive(
-                    "E_INCONCLUSIVE_UNSUPPORTED_EFFECT",
-                    e,
-                    "candidate_http_error".into(),
-                ));
+                interruption = Some((rid.as_str(), "candidate_http_error", e));
+                break;
             }
         };
         let cur_db = read_sqlite_snapshot(&db_path)?;
@@ -2509,20 +2506,42 @@ fn prove_native_http_sql(
         prev_db = cur_db;
     }
 
-    let rejected_probe_status = if let Some(p) = &contract.validation_probe {
+    let rejected_probe_status = if let Some(p) = contract.validation_probe.as_ref().filter(|_| interruption.is_none()) {
         match send_http_request(None, port, None, &p.method, &p.path, "probe_invalid", &p.body) {
             Ok((st, _)) => (!(400..500).contains(&st) || p.status.is_some_and(|want| want != st)).then_some(st),
             Err(e) => {
-                child.stop_gracefully();
-                return emit_rep(make_inconclusive(
-                    "E_INCONCLUSIVE_UNSUPPORTED_EFFECT", e, "validation_probe_unavailable".into(),
-                ));
+                interruption = Some(("probe_invalid", "validation_probe_unavailable", e));
+                None
             }
         }
     } else {
         None
     };
     child.stop_gracefully();
+    if let Some((interrupted, gap, error)) = interruption {
+        // A lost later reply leaves the contract incomplete. Only the prefix
+        // with observed responses can establish a violation. Never compare a
+        // partial run against final-state assertions or claim full cleanup.
+        let mut report = make_inconclusive("E_INCONCLUSIVE_UNSUPPORTED_EFFECT", error, gap.into());
+        report.request_id = Some(interrupted.into());
+        report.extra_fields.insert("candidate_sha256".into(), Json::s(&cand_sha));
+        report.extra_fields.insert("interrupted_request".into(), Json::s(interrupted));
+        if let Json::Obj(scope) = &mut report.confidence_scope {
+            scope.insert("covered_requests".into(),
+                Json::Arr(responses.iter().map(|(id, _, _)| Json::s(id)).collect()));
+        }
+        if let Some((code, id, effect, expected, actual, detail)) = divergence {
+            report.verdict = "fail".into();
+            report.exit_code = EXIT_FAIL;
+            report.error_code = code.into();
+            report.request_id = Some(id);
+            report.first_wrong_effect = Some(effect);
+            report.expected = Some(expected);
+            report.actual = Some(actual);
+            report.detail = format!("{detail}. Replay then stopped at {interrupted}: {}", report.detail);
+        }
+        return emit_rep(report);
+    }
     let reopened = read_sqlite_snapshot(&db_path)?;
 
     let mut effects = vec![Json::s("Http"), Json::s("Db")];
