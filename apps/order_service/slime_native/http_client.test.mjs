@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import test from "node:test";
+import { SoakTraffic } from "./soak_traffic.mjs";
 import { httpCall } from "./http_client.mjs";
 
 test("fresh connections keep their diagnostics across early and partial HTTP failures", async t => {
@@ -29,4 +30,44 @@ test("fresh connections keep their diagnostics across early and partial HTTP fai
   }
   assert.equal(ports.length, 2);
   assert.equal(burst.fresh.size, 2);
+});
+
+test("W5 exercises the full traffic mix and reports a failed burst request exactly once", async t => {
+  const ids = new Set();
+  let partial = 0, health = 0;
+  const server = createServer((req, res) => {
+    if (req.url === "/health") {
+      health++;
+      return res.end("ok");
+    }
+    let body = "";
+    req.on("aborted", () => { if (body === "{") partial++; });
+    req.on("data", chunk => { body += chunk; });
+    req.on("end", () => {
+      const { req_id: id } = JSON.parse(body);
+      assert(!ids.has(id), "replayed request");
+      ids.add(id);
+      if (id === "170") return req.socket.destroy();
+      res.end(body);
+    });
+  });
+  server.listen(0, "127.0.0.1", 256);
+  await once(server, "listening");
+  const counts = { steady: 0, burst: 0 };
+  const failures = [];
+  const traffic = new SoakTraffic(server.address().port, (phase, id, [status, text], body) => {
+    counts[phase]++;
+    assert.equal(status, 200);
+    assert.equal(text, JSON.stringify(body));
+  }, (phase, id, error) => failures.push([phase, id, error.code]));
+  t.after(() => { traffic.agent.destroy(); server.close(); });
+  for (let i = 0; i < 10; i++) await traffic.cycle();
+  assert.deepEqual(counts, { steady: 160, burst: 79 });
+  assert.deepEqual(failures, [["burst", "170", "ECONNRESET"]]);
+  assert.equal(ids.size, 240);
+  assert.equal(health, 2);
+  assert.equal(partial, 16);
+  assert.equal(traffic.bursts.length, 1);
+  assert.equal(traffic.bursts[0].fresh, 80);
+  assert.equal(traffic.bursts[0].firstId, 161);
 });

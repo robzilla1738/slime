@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 import { execFile, execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { copyFileSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
-import http from "node:http";
+import { SoakTraffic } from "./soak_traffic.mjs";
 import { BURST_SIZE, httpCall } from "./http_client.mjs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
@@ -255,7 +255,6 @@ async function runSoak(work, durationS = 30) {
     const rssWin1 = [];
     const rssWin2 = [];
     const fdSamples = [];
-    let seq = 0;
     let ok = 0;
     let overloadOrAbort = 0;
     let unexpected = 0;
@@ -275,12 +274,13 @@ async function runSoak(work, durationS = 30) {
         "read", reason.bytesRead, "written", reason.bytesWritten, "last sample", fdSamples.at(-1),
         "local port", reason.localPort, "connect ms", reason.connectMs, "elapsed ms", reason.elapsedMs);
     }
-    const bursts = [];
+    const traffic = new SoakTraffic(srv.port, (phase, id, [status]) => {
+      if (status === 200) ok++;
+      else if (status === 429 || status === 503 || status === 504) overloadOrAbort++;
+      else failure(phase, id, status);
+    }, failure);
+    const { agent, bursts } = traffic;
     let sampleTimer, sampling, sampleError;
-    // A long overload wave can outlast W5's 2 s idle deadline. Retire
-    // unused pool entries first. Active requests still have the explicit
-    // 5 s timeout above. Never retry or discard a failed request.
-    const agent = new http.Agent({ keepAlive: true, maxSockets: 16, timeout: 1500 });
     const prewarmRows = Number(process.env.SOAK_PREWARM_ROWS || 50000);
 
     try {
@@ -288,17 +288,7 @@ async function runSoak(work, durationS = 30) {
       const prewarmStart = performance.now();
       while (ok < prewarmRows) {
         assert(performance.now() - prewarmStart < 300000, "prewarm made insufficient progress");
-        await Promise.all(Array.from({ length: 16 }, async () => {
-          const id = String(++seq);
-          try {
-            const [st] = await httpCall(srv.port, "/import", { req_id: id, csv: `${id},1` }, { agent });
-            if (st === 200) ok++;
-            else if (st === 429 || st === 503 || st === 504) overloadOrAbort++;
-            else failure("prewarm", id, st);
-          } catch (err) {
-            failure("prewarm", id, err);
-          }
-        }));
+        await traffic.batch("prewarm", 16, { agent });
       }
       const { rss: rssAfterPrewarm } = await sampleProcess(srv.pid);
       const t0 = performance.now();
@@ -317,53 +307,7 @@ async function runSoak(work, durationS = 30) {
       sampleTimer.unref();
 
       const endAll = t0 + warmupMs + durationS * 1000;
-      let cycle = 0;
-      while (performance.now() < endAll) {
-        cycle++;
-        // Phase A: steady keep-alive commits (16 clients)
-        await Promise.all(Array.from({ length: 16 }, async () => {
-          const id = String(++seq);
-          try {
-            const [st] = await httpCall(srv.port, "/import", { req_id: id, csv: `${id},1` }, { agent });
-            if (st === 200) ok++;
-            else if (st === 429 || st === 503 || st === 504) overloadOrAbort++;
-            else failure("steady", id, st);
-          } catch (err) {
-            failure("steady", id, err);
-          }
-        }));
-        // Phase B: abrupt client disconnects + recovery every 5th cycle
-        if (cycle % 5 === 0) {
-          for (let d = 0; d < 8; d++) {
-            const s = connect(srv.port, "127.0.0.1");
-            s.on("error", () => {});
-            s.write("POST /import HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 50\r\n\r\n{");
-            await sleep(5);
-            s.destroy();
-          }
-          // Verify recovery via /health + durable commit
-          const [hst] = await httpCall(srv.port, "/health");
-          assert.equal(hst, 200);
-        }
-        // Phase C: brief overload burst (80 concurrent fresh sockets) every 10th cycle
-        if (cycle % 10 === 0) {
-          // Count socket objects, not ephemeral ports which can be recycled.
-          // All writes still start immediately, with no retries or pacing.
-          const burst = { fresh: new Set(), start: performance.now(), lastConnectMs: 0 };
-          await Promise.all(Array.from({ length: BURST_SIZE }, async () => {
-            const id = String(++seq);
-            try {
-              const [st] = await httpCall(srv.port, "/import", { req_id: id, csv: `${id},1` }, { burst });
-              if (st === 200) ok++;
-              else if (st === 429 || st === 503 || st === 504) overloadOrAbort++;
-              else failure("burst", id, st);
-            } catch (err) {
-              failure("burst", id, err);
-            }
-          }));
-          bursts.push({ firstId: seq - BURST_SIZE + 1, fresh: burst.fresh.size, lastConnectMs: burst.lastConnectMs });
-        }
-      }
+      while (performance.now() < endAll) await traffic.cycle();
       clearInterval(sampleTimer);
       agent.destroy();
       await sleep(100);
@@ -386,6 +330,7 @@ async function runSoak(work, durationS = 30) {
       const snap = inspectOrderDb(db);
       const connectionStats = {
         waves: bursts.length,
+        cycles: traffic.cycles, partialWrites: traffic.partialWrites,
         attempted: BURST_SIZE * bursts.length, connected: bursts.reduce((n, b) => n + b.fresh, 0),
         maxConnectMs: Math.max(0, ...bursts.map(b => b.lastConnectMs)),
       };
@@ -398,6 +343,8 @@ async function runSoak(work, durationS = 30) {
         console.error("Failed W5 requests", failed);
       }
       assert.equal(unexpected, 0, `unexpected soak errors: ${unexpected} ${JSON.stringify(Object.fromEntries(errors))}`);
+      assert.equal(traffic.partialWrites, 8 * Math.floor(traffic.cycles / 5));
+      assert.equal(bursts.length, Math.floor(traffic.cycles / 10));
       assert(bursts.length > 0 && bursts.every(b => b.fresh === BURST_SIZE), "missing fresh sockets");
       assert(fdStart > 0 && finalFds <= fdStart, "descriptor count did not return to baseline");
       assert(snap.total >= ok, `DB lost committed rows: total=${snap.total} < ok=${ok}`);

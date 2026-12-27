@@ -102,6 +102,38 @@ node apps/order_service/slime_native/loopback_control.mjs 1
 
 The optional argument sets the wave count. For each failure, `peer` records the last server event observed for that client port during the wave. A null value means no matching accept was observed. A flushed write only proves the server handed bytes to its transport. This control shares a Node event loop between client and server and omits W5's database, steady clients and intentional disconnects. It cannot clear a failed W5 run or identify the source of a reset on its own.
 
+### Mixed HTTP control
+
+Use this control to distinguish a Slime-specific error from one that also
+occurs without Slime. The second command runs the native gate. Keep both
+outputs, including failures, in a new directory for each trial.
+
+```fish
+set out (mktemp -d)
+node apps/order_service/slime_native/mixed_control.mjs 110 > "$out/echo.json"
+env SLIME_ORDER_BIN="$PWD/target/order-check/slime_order" EXTRAS_JSON="$out/native.json" node apps/order_service/slime_native/verify_extras.mjs
+```
+
+The control uses the same [client cycle](../../../apps/order_service/slime_native/soak_traffic.mjs)
+with a Node echo server on a separate event loop. After 50,000 warm-up
+requests, each wave sends ten rounds of 16 steady requests, two sets of
+eight partial writes and a health check after each set, then 80 concurrent
+fresh requests. The partial connection closes after both the 5 ms timer
+and the local write callback have completed. A local write alone cannot
+prove remote receipt. The control checks all echoed bodies and counts the
+partial requests observed by the server. It exits nonzero on a mismatch.
+
+For each failure, `connections` contains observed accept lifetimes for the
+client port. A reused port can have several. `request` uses the exact body
+ID to correlate a completed request with the server. An empty list means
+no matching accept was observed. These are application observations, not
+packet traces. They cannot attribute a reset to a particular component.
+
+The control runs a fixed number of waves with no storage. The native test
+uses a fixed duration, SQLite, admission limits and process sampling.
+Never compare their throughput or replace a failed native trial with a
+control result. The earlier burst-only control remains useful in isolation.
+
 ## Shop overlapping clients and cancellation
 
 ```fish
