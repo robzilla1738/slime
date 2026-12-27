@@ -875,7 +875,7 @@ static void pool_register_chan(slime_task_pool_t *pool, slime_chan_t *chan) {
 }
 
 static bool chan_enter_timer_scan_locked(slime_chan_t *c);
-static void chan_leave_timer_scan_locked(slime_chan_t *c);
+static bool chan_leave_timer_scan_locked(slime_chan_t *c);
 
 void slime_task_pool_fire_expired_timers(slime_task_pool_t *pool, uint64_t now_ns) {
     if (!pool) {
@@ -898,15 +898,28 @@ void slime_task_pool_fire_expired_timers(slime_task_pool_t *pool, uint64_t now_n
             list[count++] = c;
         }
     }
+    if (count == 0) {
+        st_mutex_unlock(&pool->mu);
+        if (list != snapshot) {
+            free(list);
+        }
+        return;
+    }
     st_mutex_unlock(&pool->mu);
+    size_t expired = 0;
     for (size_t i = 0; i < count; i++) {
-        (void)slime_chan_expire_waiters(list[i], now_ns);
+        expired += slime_chan_expire_waiters(list[i], now_ns);
     }
     st_mutex_lock(&pool->mu);
+    bool wake_destroy = false;
     for (size_t i = 0; i < count; i++) {
-        chan_leave_timer_scan_locked(list[i]);
+        if (chan_leave_timer_scan_locked(list[i])) {
+            wake_destroy = true;
+        }
     }
-    st_cond_broadcast(&pool->cv);
+    if (expired > 0 || wake_destroy) {
+        st_cond_broadcast(&pool->cv);
+    }
     st_mutex_unlock(&pool->mu);
     if (list != snapshot) {
         free(list);
@@ -1530,10 +1543,12 @@ static bool chan_enter_timer_scan_locked(slime_chan_t *c) {
     return false;
 }
 
-static void chan_leave_timer_scan_locked(slime_chan_t *c) {
+static bool chan_leave_timer_scan_locked(slime_chan_t *c) {
     if (c && c->in_timer_scan > 0) {
         c->in_timer_scan--;
+        return c->destroying && c->in_timer_scan == 0;
     }
+    return false;
 }
 
 static slime_chan_t *chan_create_internal(
