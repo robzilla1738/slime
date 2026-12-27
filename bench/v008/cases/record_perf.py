@@ -1,0 +1,230 @@
+"""Paired native recording cost at identical client counts and request counts."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
+from hashlib import sha256
+from http.client import HTTPConnection
+import itertools
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import select
+import sqlite3
+from statistics import median
+import subprocess
+import sys
+import threading
+from time import perf_counter_ns
+
+from record_perf_audit import audit, require
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "v007/shop"))
+from http_client import send_request
+from model import LedgerModel, OPENING_STOCK, SKU, wire
+
+
+@contextmanager
+def server(binary, db, recording):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SLIME_")}
+    env.update(SLIME_GRANT_NET="loopback", SLIME_GRANT_DB=str(db))
+    if recording:
+        env["SLIME_RECORD_OUT"] = str(recording)
+    with db.with_suffix(".stderr").open("xb") as log, subprocess.Popen(
+        [binary, "--db", db, "--port", "0"], stdout=subprocess.PIPE, stderr=log, env=env
+    ) as proc:
+        try:
+            if not select.select([proc.stdout], [], [], 10)[0]:
+                raise TimeoutError(f"no listening port for {db}")
+            ready = json.loads(proc.stdout.readline())
+            yield ready["port"] if isinstance(ready, dict) else ready
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                raise
+        require(proc.returncode == 0, f"shutdown failed for {db}")
+
+
+def shop(port):
+    ledger = LedgerModel()
+    orders = [wire(dict(id=i+1, sku=SKU, qty=1)) for i in range(OPENING_STOCK)]
+    expected = [ledger.post(json.loads(order)) for order in orders]
+
+    def submit(connection, index):
+        slot = index % OPENING_STOCK
+        reply = send_request(port, orders[slot])
+        require(reply == expected[slot], f"bad Shop receipt {index}")
+        return (orders[slot], *reply)
+
+    seeds = [submit(None, i) for i in range(OPENING_STOCK)]
+    return submit, seeds, ledger.check
+
+
+def w5(connection, index):
+    key = str(index+1)
+    body = wire(dict(req_id=key, csv=f"{key},1"))
+    connection.request("POST", "/import", body, {"Content-Type": "application/json"})
+    with connection.getresponse() as response:
+        reply = response.read()
+        require(response.status == 200, f"W5 status {response.status} for {key}")
+        return body, response.status, reply
+
+
+def check_w5(db, exchanges):
+    # Concurrent commits can be reordered. Check each observed receipt against
+    # the durable transaction and require each running total exactly once.
+    expected = {}
+    totals = set()
+    for request, _, reply in exchanges:
+        key = json.loads(request)["req_id"]
+        total = json.loads(reply)["total_cents"]
+        require(reply == wire(dict(req_id=key, decisions=[1], total_cents=str(int(total)))),
+                f"bad W5 receipt {key}")
+        totals.add(int(total))
+        expected[key] = (sha256(f"{key},1\n".encode()).hexdigest(), reply.decode())
+    n = len(exchanges)
+    require(totals == set(range(1, n+1)) and set(expected) == {str(i+1) for i in range(n)},
+            "duplicate or missing W5 import")
+    with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)) as reader:
+        require(reader.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "bad W5 database")
+        require(reader.execute("PRAGMA journal_mode").fetchone() == ("wal",), "W5 WAL disabled")
+        require(reader.execute("SELECT total FROM ledger").fetchall() == [(n,)], "bad W5 ledger")
+        require(sorted(reader.execute("SELECT id,cents FROM orders")) == sorted((k, 1) for k in expected),
+                "bad W5 orders")
+        rows = reader.execute("SELECT req_id,payload_hash,outcome FROM requests")
+        require(sorted(rows) == sorted((k, *v) for k, v in expected.items()), "bad W5 receipts")
+
+
+def drive(port, submit, clients, warmup, measured):
+    # Reuse W5 HTTP connections across the barrier. Shop opens one socket per request.
+    exchanges = [None] * (warmup + measured)
+    elapsed = [0] * measured
+    stamps = []
+    gate = threading.Barrier(clients, action=lambda: stamps.append(perf_counter_ns()), timeout=15)
+    jobs = iter(range(measured))
+    lock = threading.Lock()
+
+    def worker(slot):
+        try:
+            with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as connection:
+                for index in range(slot, warmup, clients):
+                    exchanges[index] = submit(connection, index)
+                gate.wait()
+                while True:
+                    with lock:
+                        index = next(jobs, None)
+                    if index is None:
+                        break
+                    start = perf_counter_ns()
+                    exchanges[warmup+index] = submit(connection, warmup+index)
+                    elapsed[index] = perf_counter_ns() - start
+                gate.wait()
+        except BaseException:
+            gate.abort()
+            raise
+
+    with ThreadPoolExecutor(max_workers=clients) as pool:
+        list(pool.map(worker, range(clients)))
+    duration = stamps[1] - stamps[0]
+    return exchanges, dict(elapsed_ns=duration, rps=1e9*measured/duration, samples_ns=elapsed,
+                           p99_ns=sorted(elapsed)[math.ceil(.99*measured)-1])
+
+
+def trial(directory, service, binary, record, **load):
+    directory.mkdir()
+    db = directory / "service.db"
+    recording = directory / "capture.slimerun" if record else None
+    with server(binary, db, recording) as port:
+        if service == "shop":
+            submit, seeds, check = shop(port)
+        else:
+            submit, seeds = w5, []
+        observed, result = drive(port, submit, **load)
+        start = perf_counter_ns()
+    result["shutdown_ns"] = perf_counter_ns() - start
+    exchanges = seeds + observed
+    with (directory / "observed.jsonl").open("x") as log:
+        for request, status, reply in exchanges:
+            print(json.dumps([request.decode(), status, reply.decode()]), file=log)
+    if service == "shop":
+        check(db)
+    else:
+        check_w5(db, observed)
+    if record:
+        path = "/checkout" if service == "shop" else "/import"
+        result["archive"] = audit(recording.read_bytes(), path, exchanges)
+    (directory / "metrics.json").write_text(json.dumps(result) + "\n")
+    return result
+
+
+def paired_summary(rows):
+    def ratios(metric):
+        values = [row["record"][metric] / row["default"][metric] for row in rows]
+        # Enumerate all 5**5 paired bootstrap resamples, including ties.
+        samples = sorted(median(draw) for draw in itertools.product(values, repeat=len(values)))
+        return dict(median=median(values), low=samples[int(len(samples)*.025)],
+                    high=samples[math.ceil(len(samples)*.975)-1])
+
+    speed, tail = ratios("rps"), ratios("p99_ns")
+    matched = tail["high"] <= 1
+    return dict(record_over_default_rps=speed, record_over_default_p99=tail,
+                within_10_percent=matched and speed["low"] >= .90,
+                within_3_percent=matched and speed["low"] >= .97)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--service", required=True, choices=["shop", "w5"])
+    parser.add_argument("--default", type=Path, required=True)
+    parser.add_argument("--record", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--smoke", action="store_true")
+    args = parser.parse_args()
+    binaries = {"default": args.default.resolve(), "record": args.record.resolve()}
+    hashes = {}
+    for arm, path in binaries.items():
+        contents = path.read_bytes()
+        require((b"SLIME_RECORD_OUT" in contents) == (arm == "record"), f"wrong {arm} binary")
+        hashes[arm] = sha256(contents).hexdigest()
+
+    directory = args.out.resolve()
+    directory.mkdir(parents=True)
+    pairs = 1 if args.smoke else 5
+    ladder = [4] if args.smoke else [1, 4, 16, 32]
+    warmup, measured = (32, 100) if args.smoke or args.service == "w5" else (100, 1000)
+    manifest = dict(service=args.service, binary_sha256=hashes, platform=platform.platform(),
+                    python=platform.python_version(), pairs=pairs, ladder=ladder, warmup=warmup,
+                    measured=measured, smoke=args.smoke)
+    (directory / "plan.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    results = {}
+    for offset, clients in enumerate(ladder):
+        rows = []
+        for pair in range(pairs):
+            row = {}
+            order = list(binaries)
+            if (pair + offset) % 2:
+                order.reverse()
+            for arm in order:
+                run = directory / f"c{clients}-p{pair+1}-{arm}"
+                require(sha256(binaries[arm].read_bytes()).hexdigest() == hashes[arm],
+                        f"changed binary {arm}")
+                metrics = trial(run, args.service, binaries[arm], arm == "record",
+                                clients=clients, warmup=warmup, measured=measured)
+                row[arm] = {k: v for k, v in metrics.items() if k != "samples_ns"}
+            rows.append(row)
+            print(json.dumps(dict(clients=clients, pair=pair+1, **row)), flush=True)
+        results[clients] = dict(rows=rows, summary=None if args.smoke else paired_summary(rows))
+
+    passed = all(r["summary"]["within_10_percent"] for r in results.values()) if not args.smoke else None
+    report = dict(**manifest, results=results, passed=passed)
+    (directory / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+    if passed is False:
+        raise SystemExit("Recording overhead or p99 not demonstrated within budget")
+
+
+if __name__ == "__main__":
+    main()

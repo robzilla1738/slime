@@ -1,0 +1,21 @@
+# Native recording overhead
+
+Build the same source twice from one checkout using the same compiler. Use a fresh output directory per run. Run from the repository root on a quiet machine.
+
+```sh
+slime build apps/order_service/slime_native/src/main.slime --backend native --release -o target/perf-w5
+slime build apps/order_service/slime_native/src/main.slime --backend native --release --record-runtime -o target/perf-w5-record
+python3 -B bench/v008/cases/record_perf.py --service w5 --default target/perf-w5/main --record target/perf-w5-record/main --out target/perf-w5-results
+python3 -B bench/v008/cases/record_perf_test.py
+```
+
+Use `apps/slime_shop/server/main.slime` for `--service shop` and point to the two corresponding native executables. Add `--smoke` for one four-client pair. Smoke reports always have `passed: null`.
+
+Each service runs five independent pairs per concurrency (1, 4, 16, 32), alternating arm order. Every arm uses a new process, database and the same number of closed-loop requests. The recording arm captures everything from startup to graceful shutdown with no sampling or filtering. The 16 MiB recorder budget makes this a bounded request-count test. It cannot establish sustained 30-second throughput or replace the separate v007 time-based benchmarks.
+
+* Shop seeds ten purchases, warms up with 100 retries, then times 1,000 round-robin retries, opening a new socket per request. Smoke uses 32 warmup and 100 timed retries.
+* W5 imports new sequential request IDs with one new one-cent order each over persistent HTTP connections. It warms up with 32 imports and times 100. The client checks exact durable outcomes, hashes and the permutation of running totals across concurrent requests.
+
+Client latency includes the complete HTTP response. Throughput includes draining all timed requests. Shutdown and archive flushing are timed separately. Archive checks include the header, frame checksums and numbering, and one-to-one request and response matching against all client exchanges including setup. Each arm saves the client exchanges in `observed.jsonl`. Any incomplete capture, changed receipt, bad database or server failure aborts the run. The HTTP check and durable-state checks do not establish causal attribution of individual effects to requests in group commits. That remains a separate replay requirement.
+
+Inspect `report.json` for recorded/default ratios and per-arm metrics, plus each run's `metrics.json` for raw nanoseconds. The report takes the median paired ratio with a percentile 95% interval over every bootstrap resample of five pairs. At each concurrency the lower throughput bound must reach 0.90 (0.97 stretch) and the upper p99 latency bound must stay at or below 1.00. A failure to establish the budget returns a nonzero status. Small samples make p99 noisy. Retain the report and captures with the source revision and compiler identity.
