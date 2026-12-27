@@ -34,7 +34,7 @@ fn find_openssl_prefix() -> Option<String> {
     None
 }
 
-fn ensure_net_ffi_staticlib() -> Result<PathBuf, CodegenError> {
+fn ensure_net_ffi_staticlib(staging: &Path) -> Result<PathBuf, CodegenError> {
     const LIB: &str = "libslime_net_ffi.a";
     if let Ok(exe) = std::env::current_exe() {
         if let Some(prefix) = exe.parent().and_then(Path::parent) {
@@ -51,6 +51,20 @@ fn ensure_net_ffi_staticlib() -> Result<PathBuf, CodegenError> {
     // accepting any preexisting archive from a previous checkout.
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../slime-net/ffi");
     let target = root.join("target");
+    // Cargo may unlink its top-level archive alias even on a warm build.
+    // Its own lock ends when Cargo exits, before clang opens that alias.
+    // Serialize validation and snapshotting only. Concurrent linkers consume
+    // private archives and installed SDKs never need a writable library dir.
+    let staging_error = |e| CodegenError::new(format!("cannot stage slime-net-ffi: {e}"));
+    fs::create_dir_all(&target).map_err(staging_error)?;
+    let guard = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(target.join(".slime-ffi.lock"))
+        .map_err(staging_error)?;
+    guard.lock().map_err(staging_error)?;
     let lib = target.join("release").join(LIB);
     let out = Command::new("cargo")
         .current_dir(&root)
@@ -64,7 +78,9 @@ fn ensure_net_ffi_staticlib() -> Result<PathBuf, CodegenError> {
             String::from_utf8_lossy(&out.stderr)
         )));
     }
-    Ok(lib)
+    let private = staging.join(LIB);
+    fs::copy(lib, &private).map_err(staging_error)?;
+    Ok(private)
 }
 
 fn unique_temp_dir(prefix: &str) -> PathBuf {
@@ -336,7 +352,7 @@ pub fn compile_native_staged(
         }
     }
     if uses_http_ffi {
-        let lib_path = ensure_net_ffi_staticlib()?;
+        let lib_path = ensure_net_ffi_staticlib(&tmp)?;
         cap_link_args.push(lib_path.display().to_string());
     }
     let rt_rec_c_path = tmp.join("slime_runtime_record.c");
@@ -1141,6 +1157,26 @@ mod tests {
         assert_eq!(dbg_syms, syms);
         // Truncated section fails explicitly.
         assert!(parse_and_maybe_strip_wasm(&wasm[..wasm.len() - 1], true, Some(&mut Vec::new())).is_err());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn concurrent_http_links_have_private_archives() {
+        let build = || {
+            let staging = unique_temp_dir("slime_ffi_link");
+            let lib = super::ensure_net_ffi_staticlib(&staging).expect("build the HTTP library");
+            assert_eq!(lib.parent(), Some(staging.as_path()));
+            (staging, lib)
+        };
+        let other = thread::spawn(build);
+        let (first, a) = build();
+        let (second, b) = other.join().expect("concurrent build");
+        assert_ne!(a, b);
+        let bytes = fs::read(a).expect("read first archive after both builds");
+        assert!(bytes.starts_with(b"!<arch>\n"));
+        assert_eq!(bytes.len(), fs::metadata(b).expect("second archive").len() as usize);
+        let _ = fs::remove_dir_all(first);
+        let _ = fs::remove_dir_all(second);
     }
 
     #[test]
