@@ -28,12 +28,32 @@ def pinned(value):
     return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
 
 
+def parse(raw):
+    def unique(pairs):
+        result = dict(pairs)
+        require(len(result) == len(pairs), "duplicate trial field")
+        return result
+
+    def invalid(value):
+        raise ValueError(f"non-finite trial number {value}")
+
+    return json.loads(raw, object_pairs_hook=unique, parse_constant=invalid)
+
+
+def label(value):
+    return type(value) is str and bool(value) and value == value.strip()
+
+
 def schedule(plan):
-    require(plan["version"] == 1, "unknown trial format")
+    require(type(plan["version"]) is int and plan["version"] == 1, "unknown trial format")
     tasks, models = plan["tasks"], plan["models"]
+    require(isinstance(tasks, list) and all(type(t["id"]) is int or label(t["id"]) for t in tasks),
+            "task IDs must be integers or nonempty strings")
     require(len(tasks) == 60 and len({t["id"] for t in tasks}) == 60, "need 60 unique tasks")
-    require(len(models) == 2 and len({m["provider"] for m in models}) == 2, "two distinct providers required")
-    require(all(m["provider"] and m["version"] for m in models), "missing provider or version")
+    require(isinstance(models, list) and len(models) == 2
+            and all(label(m["provider"]) and (label(m["version"]) or positive(m["version"])) for m in models),
+            "missing provider or version")
+    require(len({m["provider"].casefold() for m in models}) == 2, "two distinct providers required")
     require(FAMILIES <= {t["family"] for t in tasks}, "missing required issue family")
     require(all(positive(plan[k]) for k in ("timeout_ms", "token_budget", "seed")), "invalid trial limits")
     for key in ("compiler", "context", "cli_tools", "structured_tools", "criteria"):
@@ -42,6 +62,8 @@ def schedule(plan):
     for key in ("issue", "oracle"):
         hashes = [t[key] for t in tasks]
         require(all(map(pinned, hashes)) and len(set(hashes)) == 60, f"invalid or repeated {key}")
+    require({t["issue"] for t in tasks}.isdisjoint(t["oracle"] for t in tasks),
+            "hidden oracle reused as an issue")
     rng = random.Random(plan["seed"])
     pairs = [(t["id"], m["provider"], n) for t in tasks for m in models for n in range(5)]
     rng.shuffle(pairs)
@@ -90,7 +112,7 @@ def audit(plan, rows, frozen):
     seen = set()
     tasks = {t["id"]: t for t in plan["tasks"]}
     for n, (expected, row) in enumerate(zip(order, rows)):
-        require(all(row[k] == v for k, v in expected.items()), f"wrong assignment at {n}")
+        require(all(type(row[k]) is type(v) and row[k] == v for k, v in expected.items()), f"wrong assignment at {n}")
         require(row["frozen"] == frozen and row["oracle"] == tasks[row["task"]]["oracle"],
                 f"changed evidence at {n}")
         require(pinned(row["evidence"]) and row["evidence"] not in seen, "missing or reused evidence")
@@ -106,6 +128,9 @@ def audit(plan, rows, frozen):
         require(not row["accepted"] or not row["timeout"], "timeout cannot count as a repair")
         require(not row["first_pass"] or row["accepted"], "false first pass")
         grouped[row["provider"]][row["task"]].append(row)
+    # A false acceptance anywhere stops the campaign. Keep each
+    # provider's rate, uncertainty and arm-level counts independent.
+    false_accept = any(r["proposed_pass"] and not r["accepted"] for r in rows)
     result = {}
     for provider, clusters in grouped.items():
         arms = {a: metrics([r for group in clusters.values() for r in group if r["arm"] == a]) for a in ARMS}
@@ -114,7 +139,7 @@ def audit(plan, rows, frozen):
         ci = interval(clusters.values(), plan["seed"])
         result[provider] = dict(arms=arms, ratio=ratio, ratio_ci95=ci,
                                 meets_goal=bool(ci and ci[0] >= 2 and plus["success_rate"] >= base["success_rate"]
-                                                and not plus["false_accepts"] and not base["false_accepts"]))
+                                                and not false_accept))
     return result
 
 
@@ -124,10 +149,10 @@ if __name__ == "__main__":
     parser.add_argument("--results", type=Path)
     parser.add_argument("--frozen")
     args = parser.parse_args()
-    plan = json.loads(args.plan.read_text())
+    plan = parse(args.plan.read_text())
     order = schedule(plan)
     if args.results:
-        rows = [json.loads(line) for line in args.results.read_text().splitlines()]
+        rows = [parse(line) for line in args.results.read_text().splitlines()]
         result = audit(plan, rows, args.frozen)
     else:
         result = dict(frozen=digest([plan, order]), order=order)

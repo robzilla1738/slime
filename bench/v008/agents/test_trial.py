@@ -1,7 +1,7 @@
 """Synthetic arithmetic and refusal controls, never evidence of model performance."""
 import unittest
 
-from trial import FAMILIES, audit, digest, schedule
+from trial import FAMILIES, audit, digest, schedule, parse
 
 
 class Trial(unittest.TestCase):
@@ -43,6 +43,44 @@ class Trial(unittest.TestCase):
         self.rows.pop()
         with self.assertRaises(ValueError):
             self.check()
+
+    def test_campaign_false_accept(self):
+        # No rate or time changes for provider b. The false acceptance
+        # nonetheless blocks the campaign-wide claim for both providers.
+        bad = next(r for r in self.rows if r["provider"] == "a" and r["arm"] == "cli")
+        bad.update(accepted=False, first_pass=False)
+        results = self.check()
+        self.assertEqual(results["b"]["ratio_ci95"], [2, 2])
+        self.assertEqual(results["a"]["arms"]["cli"]["false_accepts"], 1)
+        self.assertFalse(results["b"]["meets_goal"])
+        self.assertFalse(results["a"]["meets_goal"])
+
+    def test_ambiguous_input(self):
+        for raw in ('{"accepted":false,"accepted":true}', '{"models":[{"version":"a","version":"b"}]}',
+                    '{"value":NaN}', '{"value":Infinity}'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                parse(raw)
+
+    def test_assignment_types(self):
+        for key in ("repeat", "task"):
+            row = next(r for r in self.rows if r[key] == 0)
+            for replacement in (False, 0.0):
+                with self.subTest(key=key, replacement=replacement), self.assertRaises(ValueError):
+                    row[key] = replacement
+                    self.check()
+            row[key] = 0
+
+    def test_provider_identity(self):
+        for provider in (" ", "A", "a ", 1):
+            self.plan["models"][1]["provider"] = provider
+            with self.subTest(provider=provider), self.assertRaises(ValueError):
+                schedule(self.plan)
+
+    def test_hidden_inputs(self):
+        for issue in (0, 1):
+            self.plan["tasks"][0]["oracle"] = self.plan["tasks"][issue]["issue"]
+            with self.subTest(issue=issue), self.assertRaises(ValueError):
+                schedule(self.plan)
 
     def test_drift(self):
         self.plan["token_budget"] += 1
