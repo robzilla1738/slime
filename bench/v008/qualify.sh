@@ -77,6 +77,7 @@ services() {
   python3 -B apps/dispatch/server/verify.py | tee "$out/server.log"
   bash apps/dispatch/compute/build.sh
   node apps/dispatch/bundle.mjs
+  node --test --test-reporter=tap apps/dispatch/web/runner.test.cjs | tee "$out/dispatch-runner.log"
   node apps/dispatch/compute/verify.mjs | tee "$out/compute.log"
   python3 -B apps/dispatch/replay/reproduce.py --slime "$slime" --report "$out/incident.json"
   python3 -B bench/v008/cases/purchases/run.py --slime "$slime" --out "$out/purchases"

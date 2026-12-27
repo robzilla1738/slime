@@ -514,6 +514,11 @@ def audit(out, binary, mode):
             "--revision", read(out / "start.json")["inputs"]["revision"], "--compiler", binary)
     require("PASS Dispatch startup exit codes, grants, port conflict and clean restart"
             in (out / "server.log").read_text().splitlines(), "missing Dispatch startup evidence")
+    w5.tap((out / "dispatch-runner.log").read_text(), [
+        "an occupied port 8790 prevents browser actions",
+        "an occupied port 8791 prevents browser actions",
+        "both servers are ready and released after a failed browser check",
+    ], "Dispatch listener ownership and restart")
     semantic = read(out / "semantics/report.json")
     sources = {str(p.relative_to(BENCH / "semantics").with_suffix("")): digest(p)
                for p in (BENCH / "semantics").rglob("*.slime")}
