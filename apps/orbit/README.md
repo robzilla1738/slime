@@ -38,7 +38,11 @@ For the full log check, run this additional command in fish.
 env SLIME_REQUIRE_GPU=1 SLIME_ORBIT_SOAK=1 node crates/slime-wasm/tests/verify_site.mjs target/orbit target/orbit-shots --orbit
 ```
 
-This pass renders 8,192 steps at normal browser cadence, checks for zero application readbacks in the first 4,096 and one checkpoint across both windows, and then destroys the device with a full log. It requires an exact same-adapter GPU replay. An independent JavaScript model rounds each operation to binary32 and checks every CPU component after 4,096 steps. The test also measures CPU divergence from the GPU trajectory. Its map timer covers the mapping wait. Recovery timers run from destruction to binding the restored vertex buffer or uploading the WebGL data. They include browser scheduling and exclude final presentation. Floating-point operation ordering can differ across processors. The single-step tolerance does not apply to a whole trajectory.
+This pass requires a physical WebGPU adapter and prints its identity. It renders 8,192 steps at normal browser cadence, checks for zero application readbacks in the first 4,096 and one checkpoint across both windows, then destroys the device with a full log. Same-adapter replay must reproduce all 400,012 binary32 components exactly, including signed zeros. The fallback must match an independent binary32 model after 4,096 steps on the CPU. On rejoin, the uploaded checkpoint must match exactly, and the next GPU dispatch must agree with the independent model within the existing single-step tolerance of 0.000002. The endpoint report includes the measured CPU–GPU difference after all 4,096 replay steps.
+
+With the pointer force disabled, the test measures each particle's specific energy and signed angular momentum at the two checkpoints bounding the second 4,096-step window. It requires finite state and bounds the maximum relative drift across all particles to 5% for energy and 0.1% for angular momentum on both the original GPU trajectory and the recovered CPU trajectory. The energy bound allows for the finite integration step. Energy uses the softened central potential with its zero at the origin. Reversing one particle's velocity provides a control that preserves its energy and changes its angular momentum.
+
+The map timer covers the mapping wait. Recovery timers run from destruction to binding the restored vertex buffer or uploading the WebGL data. They include browser scheduling and exclude final presentation.
 
 
 ## Measuring CPU replay

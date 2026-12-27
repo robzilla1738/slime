@@ -11,6 +11,8 @@ export function observeOrbit() {
   const create = GPUAdapter.prototype.requestDevice;
   GPUAdapter.prototype.requestDevice = async function(...args) {
     const device = await create.apply(this,args);
+    const {vendor,architecture,isFallbackAdapter} = this.info;
+    probe.adapter = {vendor,architecture,isFallbackAdapter};
     probe.device = device;
     probe.devices++;
     return device;
@@ -76,14 +78,40 @@ export function observeOrbit() {
     if (!Number.isFinite(error)) throw Error("Non-finite state");
     return error;
   };
+  probe.exact = function(a,b) {
+    if (a.length !== 400012 || b.length !== a.length) throw Error("Unexpected particle count");
+    for (let i=0;i<a.length;i++) {
+      if (!Number.isFinite(a[i]) || !Object.is(a[i],b[i])) {
+        throw Error(`Checkpoint lane ${i}: ${b[i]} vs ${a[i]}`);
+      }
+    }
+    return a.length;
+  };
+  // For zero pointer force, the central field has potential
+  // 0.16 * log(0.018 + r²). Shift its zero to the origin for the relative bound.
+  probe.invariants = function(start,end) {
+    if (start.length !== 400012 || end.length !== start.length) throw Error("Unexpected particle count");
+    const energy = (x,y,vx,vy) => 0.5*(vx*vx+vy*vy) + 0.16*Math.log1p((x*x+y*y)/0.018);
+    let energyDrift = 0, angularMomentumDrift = 0;
+    for (let i=0;i<start.length;i+=4) {
+      const x=start[i], y=start[i+1], vx=start[i+2], vy=start[i+3];
+      const px=end[i], py=end[i+1], ux=end[i+2], uy=end[i+3];
+      const e = energy(x,y,vx,vy), l = x*vy-y*vx;
+      energyDrift = Math.max(energyDrift, Math.abs(energy(px,py,ux,uy)-e)/e);
+      angularMomentumDrift = Math.max(angularMomentumDrift, Math.abs(px*uy-py*ux-l)/Math.abs(l));
+    }
+    if (!Number.isFinite(energyDrift) || !Number.isFinite(angularMomentumDrift)) {
+      throw Error("Non-finite invariant drift");
+    }
+    return {particles:start.length/4,energyDrift,angularMomentumDrift};
+  };
   // Independent scalar model for the no-input soak. Keep all intermediate
   // operations in binary32. The replacement CPU must reproduce its own
   // trajectory from the checkpoint, even if a GPU rounds differently.
-  probe.verifyCPU = async function(steps=4096) {
+  probe.verifyTrajectory = async function(start,actual,steps,tolerance=0) {
     const f = Math.fround;
     const dt = f(1/120), field = f(-0.32), softening = f(0.018);
-    const start = probe.checkpoint;
-    if (start.length !== 400012 || probe.cpu.length !== start.length) throw Error("Bad replay length");
+    if (start.length !== 400012 || actual.length !== start.length) throw Error("Bad replay length");
     for (let i=0; i<start.length; i+=4) {
       let x=start[i], y=start[i+1], vx=start[i+2], vy=start[i+3];
       for (let j=0; j<steps; j++) {
@@ -96,8 +124,10 @@ export function observeOrbit() {
       }
       const expected = [x,y,vx,vy];
       for (let k=0;k<4;k++) {
-        if (!Number.isFinite(expected[k]) || !Object.is(expected[k],probe.cpu[i+k])) {
-          throw Error(`CPU replay lane ${i+k}: ${probe.cpu[i+k]} vs ${expected[k]}`);
+        const got = actual[i+k], want = expected[k];
+        const matches = tolerance ? Math.abs(got-want) <= tolerance : Object.is(got,want);
+        if (!Number.isFinite(want) || !matches) {
+          throw Error(`Trajectory lane ${i+k}: ${got} vs ${want}`);
         }
       }
       if (i%16384===0) await new Promise(requestAnimationFrame);

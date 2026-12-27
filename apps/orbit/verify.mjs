@@ -35,7 +35,7 @@ export async function verifyOrbit({cdp, siteDir, evalJs, waitFor, saveShot}) {
     await saveShot(cdp, "orbit-" + width + ".png");
     const gpu = await run("!document.querySelector('#gpu').disabled");
     if (width === 320) assert(!gpu);
-    if (process.env.SLIME_REQUIRE_GPU && width !== 320) assert(gpu);
+    if ((process.env.SLIME_REQUIRE_GPU && width !== 320) || (process.env.SLIME_ORBIT_SOAK && width === 1100)) assert(gpu);
     if (width === 1100 && gpu) await verifyRecovery({run,click,visible,cdp,saveShot,waitFor});
     await click("cpu");
     assert(await run("document.querySelector('#cpu').ariaPressed === 'true'"));
@@ -62,6 +62,9 @@ async function verifyRecovery({run,click,visible,cdp,saveShot,waitFor}) {
   const paused = "document.getElementById('pause').textContent==='Play'";
   const recovered = "p.draws>p.before && !document.getElementById('compare').disabled";
   if (process.env.SLIME_ORBIT_SOAK) {
+    const adapter = await probe("return p.adapter");
+    assert(adapter && adapter.vendor && adapter.architecture && adapter.isFallbackAdapter === false &&
+      !/swiftshader|llvmpipe|software/i.test(adapter.vendor+adapter.architecture), "Physical WebGPU adapter required");
     await probe("p.pauseAt=4096");
     await waitFor(cdp,paused,240000);
     assert.equal(await probe("return p.draws"),4096);
@@ -71,20 +74,46 @@ async function verifyRecovery({run,click,visible,cdp,saveShot,waitFor}) {
     await probe("p.checkpoint=await p.snapshot(); p.pauseAt=8192");
     await click("pause");
     await waitFor(cdp,paused,240000);
+    assert.equal(await probe("return p.draws"),8192);
     assert.equal(await probe("return p.reads"),1);
     await probe("p.saved=await p.snapshot(); p.lose()");
     await waitFor(cdp,"orbitProbe.draws>8192",60000);
-    assert.equal(await probe("return p.delta(p.saved,await p.snapshot())"),0);
-    console.log("PASS full Orbit replay",await probe("return p.metrics"));
+    assert.deepEqual(await probe("return p.adapter"),adapter);
+    assert.equal(await probe("return p.exact(p.saved,await p.snapshot())"),400012);
+    const checkInvariants = async state => {
+      const result = await probe(`return p.invariants(p.checkpoint,p.${state})`);
+      assert.equal(result.particles,100003);
+      assert(result.energyDrift <= 0.05, `${state}: energy drift ${result.energyDrift}`);
+      assert(result.angularMomentumDrift <= 0.001, `${state}: angular momentum drift ${result.angularMomentumDrift}`);
+      return result;
+    };
+    const gpuInvariants = await checkInvariants("saved");
+    const reversed = await probe(`
+      const wrong = p.checkpoint.slice();
+      wrong[2] = -wrong[2]; wrong[3] = -wrong[3];
+      return p.invariants(p.checkpoint,wrong);
+    `);
+    assert.equal(reversed.energyDrift,0);
+    assert.equal(reversed.angularMomentumDrift,2);
+    console.log("PASS full Orbit replay",{adapter,...await probe("return p.metrics"),...gpuInvariants});
     await probe("p.offline=true; p.lose()");
     await waitFor(cdp,"orbitProbe.cpu && !document.getElementById('gpu').disabled",60000);
     console.log("CPU replay over 4096 steps",await probe("return {elapsedMs:p.metrics.cpuMs,delta:p.delta(p.saved,p.cpu)}"));
-    assert.equal(await probe("return await p.verifyCPU()"),400012);
+    assert.equal(await probe("return await p.verifyTrajectory(p.checkpoint,p.cpu,4096)"),400012);
+    console.log("CPU invariants",await checkInvariants("cpu"));
     console.log("PASS all 400,012 CPU replay lanes against independent binary32 model");
     await probe("p.offline=false");
     await click("gpu");
     await wait(recovered);
-    assert.equal(await probe("return p.delta(p.cpu,await p.snapshot())"),0);
+    assert.deepEqual(await probe("return p.adapter"),adapter);
+    assert.equal(await probe("return p.exact(p.cpu,await p.snapshot())"),400012);
+    await probe("p.pauseAt=p.draws+1");
+    const dispatches = await run("orbitTelemetry().dispatches");
+    await click("pause");
+    await wait(paused);
+    assert.equal(await run("orbitTelemetry().dispatches"),dispatches+1);
+    assert.equal(await probe("return await p.verifyTrajectory(p.cpu,await p.snapshot(),1,0.000002)"),400012);
+    console.log("PASS exact CPU-to-GPU upload and one resumed GPU step");
     await click("pause");
     return;
   }
@@ -96,7 +125,7 @@ async function verifyRecovery({run,click,visible,cdp,saveShot,waitFor}) {
   await probe("p.saved=await p.snapshot(); p.lose()");
   await wait(recovered);
   assert.equal(await probe("return p.devices"),2);
-  assert.equal(await probe("return p.delta(p.saved,await p.snapshot())"),0);
+  assert.equal(await probe("return p.exact(p.saved,await p.snapshot())"),400012);
   assert(await run(paused));
   await saveShot(cdp,"orbit-recovered.png");
   // Lose the replacement device during a transfer, before mapAsync resolves.
@@ -104,7 +133,7 @@ async function verifyRecovery({run,click,visible,cdp,saveShot,waitFor}) {
   await click("compare");
   await wait(recovered);
   assert.equal(await probe("return p.devices"),3);
-  assert.equal(await probe("return p.delta(p.saved,await p.snapshot())"),0);
+  assert.equal(await probe("return p.exact(p.saved,await p.snapshot())"),400012);
   // Commit the checkpoint, then test CPU replay with exactly one missing step.
   await click("compare");
   await visible("document.getElementById('status').textContent.startsWith('Match')");
@@ -121,7 +150,7 @@ async function verifyRecovery({run,click,visible,cdp,saveShot,waitFor}) {
   await probe("p.offline=false");
   await click("gpu");
   await wait(recovered);
-  assert.equal(await probe("return p.delta(p.cpu,await p.snapshot())"),0);
+  assert.equal(await probe("return p.exact(p.cpu,await p.snapshot())"),400012);
   console.log("PASS device loss, interrupted readback, CPU replay max delta",cpuError,"and exact GPU rejoin");
   await click("pause");
   await probe("p.lose()");
@@ -135,7 +164,7 @@ async function verifyRecovery({run,click,visible,cdp,saveShot,waitFor}) {
   await probe("p.cpu=null; p.saved=await p.snapshot(); p.dropReplacement=true; p.lose()");
   await wait("p.cpu && !document.getElementById('gpu').disabled");
   assert.equal(await probe("return p.devices"),6);
-  assert.equal(await probe("return p.delta(p.saved,p.cpu)"),0);
+  assert.equal(await probe("return p.exact(p.saved,p.cpu)"),400012);
   await click("gpu");
   await wait(recovered);
   console.log("PASS running recovery and loss of replacement during display setup");
@@ -147,10 +176,10 @@ async function verifyRecovery({run,click,visible,cdp,saveShot,waitFor}) {
   await probe("p.cpu=null; p.dropReplay=true; p.lose()");
   await wait("p.cpu && !document.getElementById('gpu').disabled");
   assert.equal(await probe("return p.dropReplay"),false);
-  assert.equal(await probe("return await p.verifyCPU(129)"),400012);
+  assert.equal(await probe("return await p.verifyTrajectory(p.checkpoint,p.cpu,129)"),400012);
   await click("gpu");
   await wait(recovered);
-  assert.equal(await probe("return p.delta(p.cpu,await p.snapshot())"),0);
+  assert.equal(await probe("return p.exact(p.cpu,await p.snapshot())"),400012);
   await click("pause");
   console.log("PASS replacement lost mid-replay, 129 CPU steps and exact GPU rejoin");
 }
