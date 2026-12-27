@@ -245,7 +245,12 @@ def audit(out, binary, mode):
             *(["--smoke"] if smoke else []))
     if not smoke:
         w5.protocol((out / "order/protocol.log").read_text())
+        for service in ("shop-http", "shop-tls"):
+            proof = (out / service / "writes.log").read_text()
+            require(proof.startswith("PASS statement reuse after schema changes, ignored writes, abort, conflict and retry "),
+                    f"missing rollback evidence for {service}")
         order = out / "order"
+        w5.writes((order / "writes.log").read_text())
         require(not (order / "load.json.failures.json").exists(), "failed W5 trial")
         load = read(order / "load.json")
         binary_hash = digest(order / "slime_order")

@@ -70,6 +70,12 @@ services() {
     python3 -B bench/v007/agent_bench/run.py --cli "$slime" --mode self-test --out "$out/decoys.json"
     SLIME="$slime" SLIME_ORDER_FAULT_INJECT=1 bash apps/order_service/slime_native/build.sh "$out/order"
     SLIME_ORDER_BIN="$out/order/slime_order" node --test apps/order_service/slime_native/verify_connections.mjs
+    SLIME_ORDER_BIN="$out/order/slime_order" node --test --test-reporter=tap \
+      apps/order_service/slime_native/verify_writes.mjs | tee "$out/order/writes.log"
+    bash apps/slime_shop/build_native.sh "$out/shop-http" default
+    python3 -B apps/slime_shop/tests/checkout_reuse.py "$out/shop-http/slime_shop" | tee "$out/shop-http/writes.log"
+    bash apps/slime_shop/build_native.sh "$out/shop-tls" tls
+    python3 -B apps/slime_shop/tests/checkout_reuse.py "$out/shop-tls/slime_shop" --tls | tee "$out/shop-tls/writes.log"
     TMPDIR="$out/order" SLIME_GRANT_NET=loopback SLIME_GRANT_DB="$out/order/" \
       SLIME_GRANT_FS_ROOT="$out/order" node bench/v007/w5/harness.mjs --mode full \
       --server-cmd "\"$out/order/slime_order\" --db {db} --port {port} --fault {fault}" \
@@ -115,8 +121,14 @@ fi
 # Run only after the CPU-heavy campaigns have joined. Keep diagnostic
 # binaries and nonstandard workload settings out of the release receipt.
 if [[ "$mode" == full ]]; then
+  load_rc=0
   SLIME_ORDER_BIN="$out/order/slime_order" EXTRAS_JSON="$out/order/load.json" \
-    node apps/order_service/slime_native/verify_extras.mjs 2>&1 | tee "$out/order/load.log"
+    node apps/order_service/slime_native/verify_extras.mjs 2>&1 | tee "$out/order/load.log" || load_rc=$?
+  # Reopen the SQLite snapshots even when the client saw a transport failure.
+  # A balanced ledger never excuses a failed workload or a missing observation.
+  python3 -B bench/v008/verify/w5_imports.py "$out/order/load.json.imports" "$out/order/slime_order" \
+    2>&1 | tee "$out/order/load.audit.log"
+  if [[ "$load_rc" != 0 ]]; then exit "$load_rc"; fi
 fi
 python3 -B bench/v008/verify/receipt.py finish "$mode" "$slime" "$out"
 echo "Slime 0.0.8 $mode compiler and service checks passed"

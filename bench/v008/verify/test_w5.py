@@ -22,6 +22,22 @@ def sample():
 
 
 class LoadEvidence(unittest.TestCase):
+    def test_write_controls(self):
+        tap = """ok 1 - W5 rolls back ignored INSERT ON orders WHEN NEW.id = '3' and retries exactly once
+ok 2 - W5 rolls back ignored UPDATE ON ledger and retries exactly once
+ok 3 - W5 rolls back ignored INSERT ON requests and retries exactly once
+ok 4 - W5 refuses to start without a ledger row and can recover
+# tests 4
+# pass 4
+# fail 0
+# skipped 0
+"""
+        w5.writes(tap)
+        for bad in (tap.replace("ok 1", "not ok 1"), tap.replace("ledger", "other"),
+                    tap.replace("# skipped 0", "# skipped 1"), tap.replace("ok 4", "ok 3")):
+            with self.assertRaises(ValueError):
+                w5.writes(bad)
+
     def test_fast_shutdown(self):
         report = sample()
         report["shutdown"].update(submitted=337, ackedBeforeSignal=320, acked=321, committed=322,

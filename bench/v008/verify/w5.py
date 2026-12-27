@@ -22,6 +22,17 @@ def protocol(log):
                       "PASS lost_reply_and_kill"], "protocol and crash controls")
 
 
+def writes(log):
+    lines = log.splitlines()
+    cases = [f"W5 rolls back ignored {target} and retries exactly once"
+             for target in ("INSERT ON orders WHEN NEW.id = '3'", "UPDATE ON ledger", "INSERT ON requests")]
+    cases.append("W5 refuses to start without a ledger row and can recover")
+    require([line for line in lines if line.startswith(("ok ", "not ok "))]
+            == [f"ok {i} - {name}" for i, name in enumerate(cases, 1)]
+            and {"# tests 4", "# pass 4", "# fail 0", "# skipped 0"} <= set(lines),
+            "ignored writes and ledger bootstrap")
+
+
 def audit(report, binary_hash):
     binary = report["binary"]
     require(binary["sha256"] == binary_hash and binary["forbiddenLeaked"] == [], "executable")

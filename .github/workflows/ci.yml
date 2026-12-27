@@ -203,7 +203,13 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: w5-short-linux
-          path: target/qualification-full.*/order/load.*
+          path: |
+            target/qualification-full.*/order/load.*
+            target/qualification-full.*/order/load.json.imports/*
+            target/qualification-full.*/order/writes.log
+            target/qualification-full.*/order/protocol.log
+            target/qualification-full.*/order/slime_order
+            target/qualification-full.*/shop-*/writes.log
           if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         with:
@@ -431,7 +437,13 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: w5-short-macos
-          path: target/qualification-full.*/order/load.*
+          path: |
+            target/qualification-full.*/order/load.*
+            target/qualification-full.*/order/load.json.imports/*
+            target/qualification-full.*/order/writes.log
+            target/qualification-full.*/order/protocol.log
+            target/qualification-full.*/order/slime_order
+            target/qualification-full.*/shop-*/writes.log
           if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         with:
