@@ -1636,8 +1636,21 @@ static void capture_tx_commit_snapshot(v1_conn_t *conn, v1_tx_t *tx, byte_buf_t 
         emit_event(conn, SLIME_STORE_EV_RECORD_GAP, SLIME_DB_OP_COMMIT, tx->self_h, 0,
                    SLIME_DB_OK, SQLITE_OK, 0, true, tx->schema_version, 0, 0,
                    "untracked_table_write", NULL, 0);
-    if (!tx->captured_tables.count) return;
     if (conn->record_full && conn->record_full()) return;
+    if (!tx->captured_tables.count) {
+        /* CREATE TABLE by itself has no prestate. Observe its new cookie
+         * before COMMIT, just as for a bootstrap transaction with seeds. */
+        if (tx->reconcile && conn->queries.delta_enabled) {
+            int rc = query_u64_pragma(conn, "PRAGMA schema_version;", &tx->intent_schema);
+            if (rc != SLIME_DB_OK) {
+                emit_event(conn, SLIME_STORE_EV_RECORD_GAP, SLIME_DB_OP_COMMIT, tx->self_h, 0,
+                           rc, conn->last_sqlite_ext_err, 0, true, tx->schema_version, 0, 0,
+                           "commit_snapshot_version_unavailable", NULL, 0);
+                clear_conn_err(conn);
+            }
+        }
+        return;
+    }
     conn->in_prestate = true;
     batch->limit = conn->max_prestate_bytes;
     uint64_t schema_ver = 0, user_ver = 0;
