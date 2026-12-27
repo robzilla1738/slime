@@ -31,9 +31,12 @@ assert.throws(() => offset(unicode + " ", cursor), /Source changed/);
 
 const slime = resolve(process.argv[2] ?? "target/release/slime");
 const compilerSha256 = sha256(readFileSync(slime));
-const gpuOnly = process.argv[3] === "--gpu";
-const allocationsOnly = process.argv[3] === "--allocations";
-const count = gpuOnly || allocationsOnly ? 1 : Number(process.argv[3] ?? 1000);
+const focused = new Map([
+  ["--gpu", ["gpu", gpuControls]],
+  ["--allocations", ["allocations", allocationControls]],
+  ["--embedded", ["embedded", embeddedControls]],
+]).get(process.argv[3]);
+const count = focused ? 1 : Number(process.argv[3] ?? 1000);
 assert(Number.isSafeInteger(count) && count > 0);
 const root = mkdtempSync(join(tmpdir(), "slime parity "));
 const fixture = join(root, "result.case");
@@ -356,6 +359,186 @@ async function targetControls() {
   };
 }
 
+// Identical Slime sources embed same-named generated files in the root
+// and both providers. Only the selected graph may contribute evidence.
+async function embeddedControls() {
+  const base = platformTree("embed-base", "generated.slime", 10, 70);
+  const edit = platformTree("embed-edit", "generated.slime", 10, 70);
+  const web = join(root, "asset-web.case");
+  writeFileSync(
+    web,
+    "case v1 impact\ntarget web\nwatch result\nstep check outer\n",
+  );
+  const sources = {
+    "rates/rates.slime":
+      'use pricing.{price}\npub fn outer() -> u32 { let data = embed("weights.bin")\n price() + data[0usize].to_u32() }\n',
+    "pricing/generated.slime":
+      '// Generated 水\npub fn price() -> u32 { let data = embed("weights.bin")\n data[0usize].to_u32() }\n',
+  };
+  const path = (tree, pkg, file) => join(tree.dir, "..", pkg, file);
+  for (const tree of [base, edit]) {
+    writeFileSync(
+      path(tree, "app", "rates.slime"),
+      sources["rates/rates.slime"],
+    );
+    for (const pkg of ["native", "web"])
+      writeFileSync(
+        path(tree, pkg, "generated.slime"),
+        sources["pricing/generated.slime"],
+      );
+  }
+  function publish(tree, bytes) {
+    for (const [pkg, values] of Object.entries(bytes))
+      writeFileSync(path(tree, pkg, "weights.bin"), Buffer.from(values));
+  }
+  const initial = { app: [2, 0], native: [10, 0], web: [70, 0] };
+  publish(base, initial);
+  const edits = [
+    ["unused-byte", { web: [70, 1] }],
+    ["native-only", { native: [11, 0] }],
+    ["offsetting", { app: [1, 0], web: [71, 0] }],
+    ["both", { web: [72, 0, 9], native: [12, 0] }],
+    ["restored", {}],
+  ];
+  const hash = createHash("sha256").update(
+    JSON.stringify([sources, initial, edits]),
+  );
+  for (const [name, changes] of edits) {
+    const bytes = { ...initial, ...changes };
+    publish(edit, bytes);
+    for (const target of ["native", "web"]) {
+      const file = target === "web" ? web : fixture;
+      const oldValue = initial.app[0] + initial[target][0];
+      const newValue = bytes.app[0] + bytes[target][0];
+      const report = await compareAll(
+        "asset-" + name + target,
+        base.dir,
+        edit.dir,
+        file,
+        Number(oldValue !== newValue),
+      );
+      const { impact } = report;
+      const affected = [];
+      if (changes.app) affected.push("rates/rates.slime");
+      if (changes[target]) affected.push("pricing/generated.slime");
+      assert.equal(report.target, target);
+      assert.equal(
+        report.baseline_blake3 === report.candidate_blake3,
+        !affected.length,
+      );
+      assert.deepEqual(
+        impact.inputs_before.sources,
+        impact.inputs_after.sources,
+      );
+      assert.equal(impact.affected.includes("outer"), !!affected.length);
+      assert.equal(impact.can_skip_tests, false);
+      if (oldValue !== newValue) {
+        assert.equal(report.first_difference.before, "u32:" + oldValue);
+        assert.equal(report.first_difference.after, "u32:" + newValue);
+      }
+      for (const [side, data] of [
+        ["before", initial],
+        ["after", bytes],
+      ]) {
+        const rows = impact["inputs_" + side].embedded;
+        assert.equal(rows.length, 2);
+        for (const row of rows) {
+          const label = row.location.file;
+          assert.equal(
+            row.bytes,
+            data[label.startsWith("pricing/") ? target : "app"].length,
+          );
+          assert.equal(
+            row.comparison,
+            affected.includes(label) ? "changed" : "unchanged",
+          );
+        }
+        const jumps = choices(report).filter(
+          (row) => row.side === side && row.label === "Embedded input",
+        );
+        assert.deepEqual(
+          jumps.map((j) => j.loc.file).sort(),
+          affected.toSorted(),
+        );
+        for (const jump of jumps) {
+          const source = sources[jump.loc.file];
+          assert.equal(offset(source, jump), source.indexOf("embed("));
+          assert(jump.detail.includes(target));
+        }
+      }
+      if (target === "web" && name === "unused-byte") {
+        const { stdout } = await promisify(execFile)(slime, [
+          "diff",
+          base.dir,
+          edit.dir,
+          "--case",
+          file,
+        ]);
+        assert.match(stdout, /Changed embedded inputs +1/);
+      }
+    }
+  }
+  // Reuse the candidate and MCP process. An unavailable selected asset
+  // must not recover the previous bytes, or invalidate the other graph.
+  const generated = path(edit, "web", "generated.slime");
+  const source = sources["pricing/generated.slime"];
+  const missing = source.replace("weights.bin", "missing.bin");
+  writeFileSync(generated, missing);
+  hash.update(missing).update(readFileSync(web)).update(readFileSync(fixture));
+  const native = await compareAll(
+    "absent-native",
+    base.dir,
+    edit.dir,
+    fixture,
+    0,
+  );
+  assert.equal(native.baseline_blake3, native.candidate_blake3);
+  await missingInput(base.dir, edit.dir, web);
+  writeFileSync(generated, "\n" + source);
+  const moved = await compareAll("moved-site", base.dir, edit.dir, web, 0);
+  for (const side of ["before", "after"]) {
+    const [site] = moved.impact["inputs_" + side].embedded.filter(
+      (row) => row.location.file === "pricing/generated.slime",
+    );
+    assert.equal(site.comparison, "unmatched");
+  }
+  return {
+    count: 2 * edits.length + 3,
+    missing: 1,
+    corpusSha256: hash.digest("hex"),
+  };
+}
+
+async function missingInput(base, candidate, file) {
+  const id = "absent-web";
+  const params = {
+    name: "slime_diff",
+    arguments: { base, candidate, case: file },
+  };
+  mcp.stdin.write(
+    JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params }) + "\n",
+  );
+  const rpc = JSON.parse((await lines.next()).value);
+  assert.equal(rpc.id, id);
+  assert.equal(rpc.result.isError, true);
+  const error = JSON.parse(rpc.result.content[0].text);
+  assert.match(error.error, /cannot read embedded asset `missing.bin`/);
+  assert(!("verdict" in error));
+  const message = "error: " + error.error;
+  await assert.rejects(
+    promisify(execFile)(slime, [
+      "diff",
+      base,
+      candidate,
+      "--case",
+      file,
+      "--json",
+    ]),
+    (e) => e.code === 1 && !e.stdout && e.stderr.trim() === message,
+  );
+  await assert.rejects(compare(slime, base, candidate, file), { message });
+}
+
 // A private helper starts using a temporary buffer. Only the web target
 // reaches the edit. Every observed return value stays the same.
 async function allocationControls() {
@@ -669,19 +852,10 @@ async function realImporter() {
 }
 
 async function main() {
-  if (allocationsOnly) {
+  if (focused) {
+    const [name, controls] = focused;
     console.log(
-      JSON.stringify({
-        compilerSha256,
-        allocations: await allocationControls(),
-        root,
-      }),
-    );
-    return;
-  }
-  if (gpuOnly) {
-    console.log(
-      JSON.stringify({ compilerSha256, gpu: await gpuControls(), root }),
+      JSON.stringify({ compilerSha256, [name]: await controls(), root }),
     );
     return;
   }
@@ -701,6 +875,7 @@ async function main() {
   assert(metadata.complete);
   await realImporter();
   const targetEvidence = await targetControls();
+  const embedded = await embeddedControls();
   const allocations = await allocationControls();
   const gpu = await gpuControls();
   for (let id = 1; id <= 2 * count; id++) {
@@ -752,6 +927,7 @@ async function main() {
       planted: failures,
       realImporter: true,
       targetEvidence,
+      embedded,
       allocations,
       gpu,
       compilerSha256,

@@ -32,6 +32,15 @@ function choices(report) {
     });
   };
   for (const side of ["after", "before"]) {
+    for (const row of impact["inputs_" + side]?.embedded ?? []) {
+      if (!row.comparison || row.comparison === "unchanged") continue;
+      add(
+        side,
+        "Embedded input",
+        row.location,
+        [report.target, row.comparison, row.bytes + " B", row.digest].join(" · "),
+      );
+    }
     for (const entry of impact.allocations ?? []) {
       const info = entry[side];
       const path = info?.first_unmatched_path;

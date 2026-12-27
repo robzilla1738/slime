@@ -218,6 +218,10 @@ def audit(out, binary, mode):
             and editor["planted"] == n and editor["realImporter"] is True
             and editor["targetEvidence"]["count"] == 10 and editor["targetEvidence"]["webBuilds"] == 6
             and editor["targetEvidence"]["diffTargets"] == ["native", "web"]
+            and editor["embedded"] == {
+                "count": 13, "missing": 1,
+                "corpusSha256": "2ecc8af81f083db04cc19852f6e2aeafdaa27368f780b648dab7ae03014ac0ee",
+            }
             and editor["gpu"]["count"] == 4
             and editor["allocations"] == {"count": 4, "site": "ColumnsNew", "compilerAnalysis": "static"},
             "adapter coverage mismatch")

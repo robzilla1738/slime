@@ -33,7 +33,47 @@ pub(super) fn location(files: &SourceMap, span: slime_mir::Span) -> Json {
 
 // Use the verified snapshot, never a second filesystem read. Avoid embedding
 // generated content or absolute asset paths in diagnostics sent to an agent.
-fn inputs(module: &Module, files: &SourceMap) -> Json {
+fn embedded_inputs(modules: [&Module; 2], files: [&SourceMap; 2]) -> [Vec<Json>; 2] {
+    // Numeric file IDs belong to one snapshot. Compare exact logical sites
+    // only, keeping moved or ambiguous sites separate from byte changes.
+    let mut sites = BTreeMap::new();
+    for (side, module) in modules.into_iter().enumerate() {
+        for (span, _, bytes) in module.asset_inputs() {
+            let file = files[side].get(FileId(span.file)).map(|f| f.name());
+            let pair = sites
+                .entry((file, span.start, span.end))
+                .or_insert_with(|| [BTreeSet::new(), BTreeSet::new()]);
+            pair[side].insert((span, blake3::hash(bytes).to_string(), bytes.len()));
+        }
+    }
+    let mut rows = [Vec::new(), Vec::new()];
+    for ((file, _, _), pair) in sites {
+        let comparison = if file.is_none() || pair.iter().any(|set| set.len() > 1) {
+            "unknown"
+        } else if let (Some(before), Some(after)) = (pair[0].first(), pair[1].first()) {
+            if before.1 == after.1 {
+                "unchanged"
+            } else {
+                "changed"
+            }
+        } else {
+            "unmatched"
+        };
+        for (side, inputs) in pair.into_iter().enumerate() {
+            for (span, digest, bytes) in inputs {
+                rows[side].push(object([
+                    ("location", location(files[side], span)),
+                    ("digest", text(&digest)),
+                    ("bytes", Json::Number(bytes as f64)),
+                    ("comparison", text(comparison)),
+                ]));
+            }
+        }
+    }
+    rows
+}
+
+fn inputs(files: &SourceMap, embedded: Vec<Json>) -> Json {
     let sources = files
         .files()
         .map(|file| {
@@ -51,26 +91,9 @@ fn inputs(module: &Module, files: &SourceMap) -> Json {
             ])
         })
         .collect();
-    let assets: BTreeSet<_> = module
-        .asset_inputs()
-        .map(|(span, _, bytes)| (span, blake3::hash(bytes).to_string()))
-        .collect();
     object([
         ("sources", Json::Array(sources)),
-        (
-            "embedded",
-            Json::Array(
-                assets
-                    .into_iter()
-                    .map(|(span, digest)| {
-                        object([
-                            ("location", location(files, span)),
-                            ("digest", text(&digest)),
-                        ])
-                    })
-                    .collect(),
-            ),
-        ),
+        ("embedded", Json::Array(embedded)),
     ])
 }
 
@@ -308,6 +331,7 @@ pub(super) fn report(
 ) -> Json {
     let original = &old_context.files;
     let proposed = &new_context.files;
+    let [old_assets, new_assets] = embedded_inputs([before, after], [original, proposed]);
     let roots: BTreeSet<_> = case
         .init
         .into_iter()
@@ -405,8 +429,8 @@ pub(super) fn report(
             "scope",
             text("advisory MIR and shader changes with static caller impact"),
         ),
-        ("inputs_before", inputs(before, original)),
-        ("inputs_after", inputs(after, proposed)),
+        ("inputs_before", inputs(original, old_assets)),
+        ("inputs_after", inputs(proposed, new_assets)),
         (
             "layout_changes",
             Json::Array(layouts.into_values().collect()),

@@ -719,6 +719,19 @@ impl DiffArgs {
                 ));
             }
         }
+        if let Some(assets) = result
+            .get("impact")
+            .and_then(|i| i.get("inputs_after"))
+            .and_then(|i| i.get("embedded"))
+            .and_then(Json::as_array)
+        {
+            let changed = assets.iter()
+                .filter(|row| row.get("comparison").and_then(Json::as_str) == Some("changed"))
+                .count();
+            if changed > 0 {
+                lines.push(format!("Changed embedded inputs  {changed}"));
+            }
+        }
         if let Some(roots) = result
             .get("impact")
             .and_then(|i| i.get("allocations"))
