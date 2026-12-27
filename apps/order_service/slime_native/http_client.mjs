@@ -30,6 +30,7 @@ export function httpCall(port, path, body, { method, agent = false, timeoutMs = 
         connectedAt = performance.now();
         if (burst) {
           if (!req.reusedSocket) burst.fresh.add(socket);
+          burst.ports?.set(body.req_id, localPort);
           burst.lastConnectMs = Math.round(connectedAt - burst.start);
         }
       }

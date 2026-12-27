@@ -203,3 +203,25 @@ Run `python3 -B bench/v008/cases/startup.py --slime target/release/slime`
 to reproduce a writer that cannot announce readiness. The program must
 stay inconclusive after the five-second deadline. No arbitrary stderr may
 appear in the JSON. The two-hour service run is separate.
+
+## Matching fresh W5 connections to accepts
+
+On a quiet host, use Node 24 and a fresh output directory.
+
+```fish
+python3 -B bench/v008/cases/test_w5_peers.py
+python3 -B bench/v008/cases/w5_peers.py --slime target/release/slime --out target/w5-peers
+```
+
+This diagnostic builds a temporary copy of the Slime service. It emits
+the remote port at all four successful accept sites. The standard 30-second
+workload records each fresh burst client's local port. Read `summary.json`
+for the matched, absent and ambiguous counts and `trace.json` for the
+observations. Multiple observations of one port can make a match ambiguous.
+An absent port means no successful accept was observed for it. It does
+not tell us which component reset a socket. A missing successful control
+invalidates the comparison.
+
+The script preserves the workload's exit status on load failures. A
+diagnostic run cannot supply paired benchmark results. Repeat the normal
+unmodified service check separately for release qualification.

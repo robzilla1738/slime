@@ -14,7 +14,8 @@ export class SoakTraffic {
   partialWrites = 0;
   bursts = [];
 
-  constructor(port, onResponse, onFailure) {
+  constructor(port, onResponse, onFailure, burstPorts) {
+    this.burstPorts = burstPorts;
     this.port = port;
     this.onResponse = onResponse;
     this.onFailure = onFailure;
@@ -47,7 +48,7 @@ export class SoakTraffic {
       assert.equal(status, 200);
     }
     if (this.cycles % 10 === 0) {
-      const burst = { fresh: new Set(), start: performance.now(), lastConnectMs: 0 };
+      const burst = { ports: this.burstPorts, fresh: new Set(), start: performance.now(), lastConnectMs: 0 };
       await this.batch("burst", BURST_SIZE, { burst });
       this.bursts.push({
         firstId: this.seq - BURST_SIZE + 1,

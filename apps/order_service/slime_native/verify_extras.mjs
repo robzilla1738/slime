@@ -301,6 +301,8 @@ async function runSoak(work, durationS = 30) {
     }
     const replies = new Map();
     const rejected = new Set();
+    const tracePath = process.env.SLIME_W5_ACCEPT_TRACE;
+    const burstPorts = tracePath ? new Map() : undefined;
     const traffic = new SoakTraffic(srv.port, (phase, id, [status, body]) => {
       if (status === 200) {
         replies.set(id, body);
@@ -312,7 +314,7 @@ async function runSoak(work, durationS = 30) {
         // A deadline may race the commit. Reconcile it as unacknowledged.
         overloadOrAbort++;
       } else failure(phase, id, status);
-    }, failure);
+    }, failure, burstPorts);
     const { agent, bursts } = traffic;
     let sampleTimer, sampling, sampleError;
     const prewarmRows = Number(process.env.SOAK_PREWARM_ROWS || 50000);
@@ -352,6 +354,11 @@ async function runSoak(work, durationS = 30) {
       fdSamples.push({ ms: Math.round(performance.now() - t0), fds: finalFds });
       await srv.stop("SIGTERM", { requireRunning: true });
 
+      if (tracePath) {
+        const lines = (await srv.drainedStderr()).split("\n").filter(line => /^accept (slot|full|wait) [0-9]+$/.test(line));
+        assert(lines.length > 0, "missing diagnostic accept trace");
+        writeFileSync(tracePath, JSON.stringify({ accepts: lines, ports: [...burstPorts], bursts, failures }), { flag: "wx" });
+      }
       const med = (arr) => {
         if (!arr.length) return 0;
         const s = [...arr].sort((a, b) => a - b);
@@ -443,6 +450,8 @@ async function main() {
     const shutdown = await testShutdownUnderBurst(work);
     const soak = await runSoak(work, 30);
     process.chdir(origCwd);
+    // Instrumented binaries must never supply paired performance evidence.
+    if (process.env.SLIME_W5_ACCEPT_TRACE) return;
     if (MODE === "write") {
       writeFileSync(
         join(work, "extras_part.json"),

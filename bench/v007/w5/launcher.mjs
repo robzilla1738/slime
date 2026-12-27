@@ -80,6 +80,7 @@ export async function launchW5(spec, { database, port = 0, fault = "none", start
   let stderr = "";
   child.stderr.setEncoding("utf8");
   child.stderr.on("data", chunk => { stderr += chunk; });
+  const drained = new Promise(resolve => child.stderr.once("close", resolve));
   const exited = once(child, "exit");
   const lines = createInterface({ input: child.stdout });
   const timer = new Promise((_, reject) => {
@@ -113,6 +114,7 @@ export async function launchW5(spec, { database, port = 0, fault = "none", start
     pid: child.pid,
     port: listeningPort,
     stderr: () => stderr,
+    async drainedStderr() { await drained; return stderr; },
     async stop(signal = "SIGTERM", { requireRunning = false } = {}) {
       lines.close();
       if (child.exitCode !== null || child.signalCode !== null) {

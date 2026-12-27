@@ -35,6 +35,7 @@ test("fresh connections keep their diagnostics across early and partial HTTP fai
 test("W5 exercises the full traffic mix and reports a failed burst request exactly once", async t => {
   const ids = new Set();
   let partial = 0, health = 0;
+  let resetPeer;
   const server = createServer((req, res) => {
     if (req.url === "/health") {
       health++;
@@ -47,7 +48,10 @@ test("W5 exercises the full traffic mix and reports a failed burst request exact
       const { req_id: id } = JSON.parse(body);
       assert(!ids.has(id), "replayed request");
       ids.add(id);
-      if (id === "170") return req.socket.destroy();
+      if (id === "170") {
+        resetPeer = req.socket.remotePort;
+        return req.socket.destroy();
+      }
       res.end(body);
     });
   });
@@ -55,11 +59,12 @@ test("W5 exercises the full traffic mix and reports a failed burst request exact
   await once(server, "listening");
   const counts = { steady: 0, burst: 0 };
   const failures = [];
+  const ports = new Map();
   const traffic = new SoakTraffic(server.address().port, (phase, id, [status, text], body) => {
     counts[phase]++;
     assert.equal(status, 200);
     assert.equal(text, JSON.stringify(body));
-  }, (phase, id, error) => failures.push([phase, id, error.code]));
+  }, (phase, id, error) => failures.push([phase, id, error.code]), ports);
   t.after(() => { traffic.agent.destroy(); server.close(); });
   for (let i = 0; i < 10; i++) await traffic.cycle();
   assert.deepEqual(counts, { steady: 160, burst: 79 });
@@ -70,6 +75,9 @@ test("W5 exercises the full traffic mix and reports a failed burst request exact
   assert.equal(traffic.bursts.length, 1);
   assert.equal(traffic.bursts[0].fresh, 80);
   assert.equal(traffic.bursts[0].firstId, 161);
+  assert.equal(ports.size, 80);
+  assert.equal(ports.get("170"), resetPeer);
+  for (let id = 161; id <= 240; id++) assert.ok(ports.get(String(id)) > 0);
 });
 
 test("reopening W5 checks acknowledged IDs and both receipts even when totals balance", async () => {
