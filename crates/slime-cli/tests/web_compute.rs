@@ -107,6 +107,12 @@ pub fn scale(x: f32, y: f32) -> f32 { x * y }
     let declarations = fs::read_to_string(dir.join("maps.compute.d.mts")).expect("declarations");
     assert!(declarations.contains("\"adjust\"") && declarations.contains("\"scale\""));
     assert!(declarations.contains("runStepsGPU"));
+    if std::env::var_os("SLIME_TEST_CHROME").is_some() {
+        success(Command::new(env!("CARGO_BIN_EXE_slime"))
+            .current_dir(&dir)
+            .args(["build", "maps.slime", "--lib", "--target", "web", "--release",
+                "--emit-compute", "--simd128", "--out", "vector"]));
+    }
     fs::write(dir.join("check.mjs"), include_str!("web_compute.mjs")).expect("write JS test");
     success(Command::new("node").current_dir(&dir).arg("check.mjs"));
 }

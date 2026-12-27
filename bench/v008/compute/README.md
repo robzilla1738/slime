@@ -78,3 +78,32 @@ try {
 The supported form is one strict f32 addition, subtraction, multiplication or division with two storage parameters in declaration order. The compiler checks the returned MIR value, including copies. Uniforms, records, other element types, fast math, compound expressions and branches are outside this subset. Unsupported kernels fail at load time. Counts below four fail before execution. Each Wasm chunk runs groups of four through unaligned 128-bit loads, arithmetic and stores, with zero to three remaining elements handled by the original batch function. Use a host with Wasm SIMD enabled. Compile a separate ordinary library for incompatible hosts.
 
 The [SIMD test](../../../crates/slime-cli/tests/web_simd.mjs) compares three-step results with a separate `--no-simd128` build on byte-offset views, checks output guard bytes and crosses the Wasm chunk boundary. It changes each emitted four-lane opcode in a disposable module and requires exactly the four vector results to change for a seven-element input. This distinguishes an exported but unused vector path from execution. It measures correctness, not relative speed.
+
+## Measure SIMD alongside CPU and WebGPU
+
+With the same explicit SIMD build, enable vector selection in the adaptive module. It stays off by default.
+
+```js
+import { loadAdaptiveCompute } from "./out/pair.compute.auto.mjs";
+const kernel = await loadAdaptiveCompute("times", {
+  simd: true,
+  minSimdCount: 64,
+  minGpuCount: 4096,
+});
+try {
+  const a = new Float32Array(100003).fill(3);
+  const b = new Float32Array(100003).fill(2);
+  for (let i = 0; i < 4; i++) {
+    await kernel.runSteps(a.length, 2, a, b);
+    console.log(kernel.lastDecision);
+  }
+} finally {
+  kernel.destroy();
+}
+```
+
+With all three paths eligible, successive calls in a fresh size and step bucket measure the ordinary CPU adapter, explicit four-lane SIMD and WebGPU. The fourth call uses the shortest measured time. Later calls use a 10% switching margin and rotate drift probes among challengers every 32 observations. The numeric policy and output layout are unchanged. These samples are real calls, with one output per call. Coarse browser clocks can produce ties, which retain the incumbent or favor the first eligible path during initial selection.
+
+Read `eligible`, `simdRejected` and `gpuRejected` for constraints and `cpuMs`, `simdMs`, `gpuMs` for prior measurements. GPU transfer limits and adapter absence leave SIMD available. The default `minSimdCount` is four. Shorter inputs and unsupported kernels keep the ordinary paths. A build without explicit SIMD reports the missing build option. A mismatched Wasm artifact fails instead of silently changing backends.
+
+For supported kernels this loads one compiled Wasm module into two private instances, each with its own linear memory. Load time and that memory cost are separate from steady dispatch timings and GPU limits. CPU means the ordinary compiler adapter, which may itself be optimized. Selection does not imply an independent speedup. A browser without Wasm SIMD support still needs a non-SIMD build.

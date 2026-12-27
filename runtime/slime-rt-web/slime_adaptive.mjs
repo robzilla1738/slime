@@ -2,14 +2,35 @@
 // compiled kernel and device. No cached timings survive a reload or loss.
 export async function loadAdaptiveCompute(name, options = {}) {
   const unlimited = Number.MAX_SAFE_INTEGER;
-  const { minGpuCount = 4096, maxReadbackBytes = unlimited, maxSnapshotBytes = unlimited,
+  const { simd = false, minSimdCount = 4, minGpuCount = 4096, maxReadbackBytes = unlimited, maxSnapshotBytes = unlimited,
     maxUploadBytes = unlimited, maxGpuBufferBytes = unlimited } = options;
   for (const n of [minGpuCount, maxReadbackBytes, maxSnapshotBytes, maxUploadBytes, maxGpuBufferBytes]) {
     if (!Number.isSafeInteger(n) || n < 0) throw new RangeError("Invalid compute policy limit");
   }
   if (options.backend !== undefined) throw new TypeError("Use loadCompute to force a backend");
+  if (typeof simd !== "boolean" || !Number.isSafeInteger(minSimdCount) || minSimdCount < 4) {
+    throw new RangeError("Expected boolean simd and minSimdCount >= 4");
+  }
+  const spec = plans.get(name);
+  if (!spec) throw new Error("Unknown Slime kernel " + name);
+  const {slots, width} = spec;
+  const {loadCompute, loadSimdCompute} = loaders;
+  const simdUnavailable = !simd ? "disabled" : !loadSimdCompute ? "build without --simd128"
+    : !spec.simd ? "unsupported SIMD kernel" : null;
+  // One fetch and compilation for both private Wasm instances. A mismatch
+  // between emitted metadata and the actual artifact is a hard error.
+  if (!simdUnavailable) {
+    let source = options.wasm;
+    if (source == null) {
+      const response = await fetch(new URL("./" + encodeURIComponent(stem) + ".wasm", import.meta.url));
+      if (!response.ok) throw new Error("Wasm download returned " + response.status);
+      source = await response.arrayBuffer();
+    }
+    const wasm = source instanceof WebAssembly.Module ? source : await WebAssembly.compile(source);
+    options = {...options, wasm};
+  }
   const cpu = await loadCompute(name, { ...options, backend: "cpu" });
-  const {slots, width} = plans.get(name);
+  const vector = simdUnavailable ? null : await loadSimdCompute(name, options);
   const inputs = slots.slice(0, -2);
   const countBytes = slots.at(-1).bytes;
   const inputStride = inputs.reduce((n,s) => n + (s.uniform ? 0 : s.bytes), 0);
@@ -65,13 +86,18 @@ export async function loadAdaptiveCompute(name, options = {}) {
     if (!Number.isInteger(steps) || steps < 1 || steps > 0xffffffff) throw new RangeError("Expected positive u32 steps");
     if (steps > 1 && !cpu.canStep) throw new Error("First storage input must match the result type");
     let estimate = price(count, steps, gpu?.device ?? device);
-    const key = Math.ceil(Math.log2(count || 1)) + "/" + Math.ceil(Math.log2(steps));
+    const simdRejected = simdUnavailable ?? (count < minSimdCount ? "below SIMD minimum" : null);
+    let gpuRejected = !count || count < minGpuCount ? "small batch" : estimate.rejected ?? unavailable ?? null;
+    const key = Math.ceil(Math.log2(count || 1)) + "/" + Math.ceil(Math.log2(steps))
+      + (simdRejected ? "" : "/simd");
     const times = history.get(key) ?? {};
-    const predicted = {cpuMs: times.cpu ?? null, gpuMs: times.gpu ?? null};
+    const predicted = {cpuMs: times.cpu ?? null, simdMs: times.simd ?? null, gpuMs: times.gpu ?? null};
+    const eligible = ["cpu"];
+    if (!simdRejected) eligible.push("simd");
+    if (!gpuRejected) eligible.push("gpu");
     const started = performance.now();
     busy = true;
     try {
-      let selected = cpu;
       let staged = null;
       let setupMs = 0, snapshotMs = 0;
       function stage() {
@@ -80,52 +106,50 @@ export async function loadAdaptiveCompute(name, options = {}) {
         snapshotMs = performance.now() - start;
       }
       let reason;
-      if (!count || count < minGpuCount) {
-        reason = "small batch";
-      } else if (estimate.rejected) {
-        reason = estimate.rejected;
-      } else if (unavailable) {
-        reason = unavailable;
-      } else if (times.cpu === undefined) {
-        reason = "CPU calibration";
+      const cold = eligible.find(id => times[id] === undefined);
+      let choice = cold ?? "cpu";
+      if (eligible.length === 1) {
+        reason = gpuRejected;
+      } else if (cold) {
+        reason = cold.toUpperCase() + " calibration";
       } else {
-        // Existing loadCompute falls back for absent capabilities only.
-        // Shader, contract, IO and execution errors always propagate.
-        if (!gpu) {
-          stage();
-          const setupStart = performance.now();
-          const candidate = await loadCompute(name, { ...options, device, backend: "auto" });
-          setupMs = performance.now() - setupStart;
-          if (candidate.backend === "cpu") {
-            unavailable = candidate.fallbackReason;
-            candidate.destroy();
-          } else {
-            gpu = candidate;
-            // Adapter limits may impose more chunks than the preflight.
-            estimate = price(count, steps, gpu.device);
-            gpu.device.lost.then(() => {
-              if (destroyed || gpu !== candidate) return;
-              unavailable = "WebGPU device lost";
-              history.clear();
-            });
-          }
-        }
-        if (unavailable || estimate.rejected) {
-          reason = unavailable || estimate.rejected;
-        } else if (times.gpu === undefined) {
-          reason = "GPU calibration";
-          selected = gpu;
-        } else {
-          // Insist on a 10% improvement to switch. Sample the other
-          // eligible backend occasionally to notice contention changes.
-          const current = times.last;
-          const other = current === "gpu" ? "cpu" : "gpu";
-          const probe = times.runs % 32 === 0;
-          const choice = probe || times[other] < times[current] * 0.9 ? other : current;
-          selected = choice === "gpu" ? gpu : cpu;
-          reason = probe ? "drift probe" : "measured cost";
+        const fastest = eligible.reduce((a,b) => times[a] <= times[b] ? a : b);
+        const current = eligible.includes(times.last) ? times.last : fastest;
+        choice = times[fastest] < times[current] * 0.9 ? fastest : current;
+        reason = "measured cost";
+        if (times.runs % 32 === 0) {
+          // Rotate through every eligible challenger, without installing a
+          // temporary probe as the new hysteresis incumbent.
+          const alternatives = eligible.filter(id => id !== choice);
+          choice = alternatives[(times.runs / 32 - 1) % alternatives.length];
+          reason = "drift probe";
         }
       }
+      if (choice === "gpu" && !gpu) {
+        stage();
+        const setupStart = performance.now();
+        const candidate = await loadCompute(name, { ...options, device, backend: "auto" });
+        setupMs = performance.now() - setupStart;
+        if (candidate.backend === "cpu") {
+          unavailable = candidate.fallbackReason;
+          candidate.destroy();
+        } else {
+          gpu = candidate;
+          estimate = price(count, steps, gpu.device);
+          gpu.device.lost.then(() => {
+            if (destroyed || gpu !== candidate) return;
+            unavailable = "WebGPU device lost";
+            history.clear();
+          });
+        }
+        gpuRejected = unavailable ?? estimate.rejected;
+        if (gpuRejected) {
+          reason = gpuRejected;
+          eligible.pop();
+          choice = eligible.reduce((a,b) => times[a] <= times[b] ? a : b);
+        }
+      }
+      let selected = choice === "gpu" ? gpu : choice === "simd" ? vector : cpu;
       if (selected === gpu && !staged) stage();
       const ready = performance.now();
       let output;
@@ -154,15 +178,17 @@ export async function loadAdaptiveCompute(name, options = {}) {
         capacity = estimate.nextCapacity;
         groups = estimate.nextGroups;
       }
-      if (count && count >= minGpuCount && !estimate.rejected && !unavailable) {
+      const lost = unavailable && eligible.includes("gpu");
+      if (eligible.length > 1 && !lost && !(staged && selected !== gpu)) {
         times[backend] = times[backend] === undefined ? runMs : times[backend]*0.75 + runMs*0.25;
         times.runs = (times.runs ?? 0) + 1;
-        if (reason !== "drift probe") times.last = backend;
+        if (reason === "measured cost") times.last = backend;
         history.set(key, times);
       }
       report = Object.freeze({backend, count, steps, reason, ...predicted, runMs,
         elapsedMs: finished-started, setupMs, snapshotMs, synchronizedMs, interrupted,
-        gpuEstimate: estimate,
+        gpuEstimate: estimate, simdRejected, gpuRejected: lost ? unavailable : gpuRejected,
+        eligible: Object.freeze(lost ? eligible.filter(id => id !== "gpu") : eligible),
         snapshotBytes: staged ? estimate.snapshotBytes : 0,
         uploadBytes: interrupted ? null : backend === "gpu" ? estimate.uploadBytes : 0,
         readbackBytes: interrupted ? null : backend === "gpu" ? estimate.readbackBytes : 0});
@@ -190,6 +216,7 @@ export async function loadAdaptiveCompute(name, options = {}) {
       if (destroyed) return;
       destroyed = true;
       cpu.destroy();
+      vector?.destroy();
       gpu?.destroy();
       history.clear();
     },

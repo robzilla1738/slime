@@ -526,6 +526,26 @@ async function browserTest() {
   }
   chooser.destroy();
 
+  const combined = await import("./vector/maps.compute.auto.mjs");
+  const three = await combined.loadAdaptiveCompute("scale", {device,simd:true,minGpuCount:1});
+  const trace = [];
+  const left = new Float32Array(100003).fill(3), right = new Float32Array(100003).fill(2);
+  for (const reason of ["CPU calibration","SIMD calibration","GPU calibration","measured cost"]) {
+    const result = await three.runSteps(left.length,2,left,right);
+    const d = three.lastDecision;
+    if (!new Float32Array(result.buffer).every(v => v === 12) || d.reason !== reason ||
+        d.eligible.join() !== "cpu,simd,gpu" || d.gpuRejected || d.simdRejected ||
+        (d.backend !== "gpu" && d.uploadBytes + d.readbackBytes !== 0)) {
+      throw Error("three-way selection " + JSON.stringify(d));
+    }
+    trace.push(d.backend);
+  }
+  const final = three.lastDecision;
+  const times = {cpu:final.cpuMs,simd:final.simdMs,gpu:final.gpuMs};
+  if (trace.slice(0,3).join() !== "cpu,simd,gpu" || !Object.values(times).every(Number.isFinite) ||
+      times[final.backend] !== Math.min(...Object.values(times))) throw Error("wrong choice " + JSON.stringify(final));
+  three.destroy();
+
   // Compare the adaptive sidecar's price to actual WebGPU requests. Step 65
   // uploads another uniform set but must reuse the first 64 buffers.
   const limited = await loadAdaptiveCompute("drive", {device,minGpuCount:1,
@@ -693,7 +713,7 @@ async function browserTest() {
   const result = await scale.run(1, new Float32Array([3]), new Float32Array([-2]));
   if (new Float32Array(result.buffer)[0] !== -6) throw Error("wrong product");
   scale.destroy();
-  return {...stats,rounding,lanes,integers,division,normalization};
+  return {...stats,rounding,lanes,integers,division,normalization,trace,times};
 }
 
 if (process.env.SLIME_TEST_CHROME) {
@@ -718,6 +738,9 @@ if (process.env.SLIME_TEST_CHROME) {
     ["/maps.wasm", ["application/wasm", wasm]],
     ["/maps.wgsl", ["text/plain", readFileSync("maps.wgsl")]],
   ]);
+  for (const asset of ["maps.compute.mjs","maps.compute.auto.mjs","maps.wasm","maps.wgsl"]) {
+    files.set("/vector/"+asset,[files.get("/"+asset)[0],readFileSync("vector/"+asset)]);
+  }
   const { promise, resolve, reject } = Promise.withResolvers();
   const server = createServer(async (req, res) => {
     if (req.method === "POST" && req.url === "/result") {

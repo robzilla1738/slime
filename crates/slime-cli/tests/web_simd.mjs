@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { loadSimdCompute } from "./vector/pair.compute.mjs";
+import { loadAdaptiveCompute } from "./vector/pair.compute.auto.mjs";
 import * as ordinary from "./ordinary/pair.compute.mjs";
 
 const wasm = readFileSync("vector/pair.wasm");
@@ -48,7 +49,67 @@ for (const [name, opcode] of [["plus",0xe4],["minus",0xe5],["times",0xe6],["quot
   const original = new Float32Array((await cpu.run(7,a,b)).buffer);
   const changed = new Float32Array((await probe.run(7,a,b)).buffer);
   assert.deepEqual([...changed], [...Array(4).fill(name === "plus" ? 4 : 8), ...original.slice(4)]);
+  const selection = await loadAdaptiveCompute(name,{wasm:mutated,simd:true});
+  const baseline = await selection.run(7,a,b);
+  assert.deepEqual(new Float32Array(baseline.buffer),original);
+  const calibrated = await selection.run(7,a,b);
+  assert.equal(selection.lastDecision.backend,"simd");
+  assert.deepEqual(new Float32Array(calibrated.buffer),changed);
+  selection.destroy();
   probe.destroy();
   vector.destroy();
   cpu.destroy();
 }
+
+// SIMD remains eligible when GPU work is either too small or over budget.
+const plain = await import("./ordinary/pair.compute.auto.mjs");
+const x = new Float32Array(37).fill(6), y = new Float32Array(37).fill(2);
+for (const [loader, name, options, rejection] of [
+  [plain.loadAdaptiveCompute, "times", {wasm:scalar,simd:true}, "build without --simd128"],
+  [loadAdaptiveCompute, "times", {wasm}, "disabled"],
+  [loadAdaptiveCompute, "chain", {wasm,simd:true}, "unsupported SIMD kernel"],
+  [loadAdaptiveCompute, "times", {wasm,simd:true,minSimdCount:38}, "below SIMD minimum"],
+]) {
+  const runner = await loader(name,options);
+  await runner.run(37,x,y);
+  assert.equal(runner.lastDecision.simdRejected,rejection);
+  assert.deepEqual(runner.lastDecision.eligible,["cpu"]);
+  runner.destroy();
+}
+await assert.rejects(loadAdaptiveCompute("times",{wasm,simd:true,minSimdCount:3}),/minSimdCount/);
+await assert.rejects(loadAdaptiveCompute("times",{wasm:scalar,simd:true}),/Missing Wasm compute adapter/);
+const auto = await loadAdaptiveCompute("times", {wasm,simd:true,minGpuCount:1,maxUploadBytes:0});
+for (let n = 0; n < 4; n++) {
+  await auto.run(n,x,y);
+  assert.equal(auto.lastDecision.simdRejected,"below SIMD minimum");
+}
+for (let i = 0; i < 34; i++) {
+  const bytes = await auto.runSteps(37,2,x,y);
+  assert(new Float32Array(bytes.buffer).every(v => v === 24));
+  const d = auto.lastDecision;
+  assert.deepEqual(d.eligible,["cpu","simd"]);
+  assert.equal(d.gpuRejected,"upload limit");
+  assert.equal(d.reason, i === 0 ? "CPU calibration" : i === 1 ? "SIMD calibration" :
+    i === 32 ? "drift probe" : "measured cost");
+  if (i === 1) assert.equal(d.backend,"simd");
+  if (i === 2) {
+    assert(Number.isFinite(d.cpuMs) && Number.isFinite(d.simdMs));
+    assert.equal(d.backend,d.cpuMs <= d.simdMs ? "cpu" : "simd");
+  }
+}
+auto.resetDevice();
+await auto.runSteps(37,2,x,y);
+assert.equal(auto.lastDecision.simdMs,null);
+auto.destroy();
+
+// Absent WebGPU must not disable the measured SIMD path.
+Object.defineProperty(globalThis,"navigator",{value:{gpu:{requestAdapter:async () => null}}});
+const offline = await loadAdaptiveCompute("times",{wasm,simd:true,minGpuCount:1});
+for (const reason of ["CPU calibration","SIMD calibration","WebGPU adapter unavailable","measured cost"]) {
+  const bytes = await offline.run(37,x,y);
+  assert(new Float32Array(bytes.buffer).every(v => v === 12));
+  assert.equal(offline.lastDecision.reason,reason);
+}
+assert.deepEqual(offline.lastDecision.eligible,["cpu","simd"]);
+assert.equal(offline.lastDecision.gpuRejected,"WebGPU adapter unavailable");
+offline.destroy();

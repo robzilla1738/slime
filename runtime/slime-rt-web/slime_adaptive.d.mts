@@ -9,8 +9,13 @@ export interface AdaptiveGpuEstimate {
   readonly bufferBytes: number;
   readonly rejected: string | null;
 }
+export type AdaptiveBackend = "cpu" | "simd" | "gpu";
 export interface AdaptiveDecision {
-  readonly backend: "cpu" | "gpu";
+  readonly backend: AdaptiveBackend;
+  readonly eligible: readonly AdaptiveBackend[];
+  readonly simdRejected: string | null;
+  readonly gpuRejected: string | null;
+  readonly simdMs: number | null;
   readonly count: number;
   readonly steps: number;
   readonly reason: string;
@@ -37,6 +42,10 @@ export interface AdaptiveKernel<D = object> {
   destroy(): void;
 }
 export type AdaptiveOptions<D = object> = Omit<ComputeOptions<D>, "backend"> & {
+  /** Include an explicitly compiled SIMD adapter in measured selection. */
+  simd?: boolean;
+  /** At least four elements. Defaults to four when SIMD is enabled. */
+  minSimdCount?: number;
   minGpuCount?: number;
   maxReadbackBytes?: number;
   /** Recovery copy of all active input spans on the host. */
