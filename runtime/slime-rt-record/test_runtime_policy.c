@@ -197,7 +197,79 @@ static void check_frame_storage(void) {
     assert(!s_frames && !s_tail.cap && !s_tail.data);
 }
 
+static void check_decimal(uint64_t value) {
+    char expected[21], data[21];
+    int n = snprintf(expected, sizeof(expected), "%" PRIu64, value);
+    assert(n > 0 && (size_t)n < sizeof(expected));
+    json_buf out = {.data = data, .cap = (size_t)n + 1, .borrowed = 1};
+    json_uint(&out, value);
+    assert(json_finish(&out) == data && !strcmp(data, expected));
+}
+
+static void check_serializers(void) {
+    /* All pairs including internal zeroes, plus every decimal width change. */
+    for (uint64_t i = 0; i < 10000; i++) check_decimal(i);
+    for (uint64_t p = 1; ; p *= 10) {
+        check_decimal(p - 1);
+        check_decimal(p);
+        check_decimal(p + 1);
+        if (p > UINT64_MAX / 10) break;
+    }
+    check_decimal(UINT64_MAX);
+    char bytes[4] = "x";
+    json_buf failed = {.data = bytes, .cap = sizeof(bytes), .len = 1, .borrowed = 1};
+    assert(!json_reserve(&failed, SIZE_MAX - failed.len) && failed.failed == JSON_OOM);
+    json_uint(&failed, 5); /* Would otherwise fit. Failure must remain sticky. */
+    assert(!json_finish(&failed) && failed.len == 1 && !strcmp(bytes, "x"));
+
+#ifdef SLIME_RECORD_HEAP
+    rec_conn_t c = {.heap_index = 1, .http_copy_count = 9, .http_copy_bytes = 10,
+            .heap_count = 99, .heap_bytes = UINT64_MAX, .heap_peak = 12345,
+            .heap_start = 12, .heap_new_peak = 4567, .heap_new_live = 0};
+    json_buf out = {0};
+    assert(!s_heap_invalid && !s_heap_live);
+    heap_write_locked(&out, &c);
+    assert(json_finish(&out) && !strcmp(out.data,
+            ",\"http_copies\":{\"operations\":9,\"bytes\":10}"
+            ",\"slime_heap\":{\"allocations\":99,\"allocated_bytes\":18446744073709551615,"
+            "\"peak_live_bytes\":12345,\"live_start_bytes\":12,\"live_end_bytes\":0,"
+            "\"peak_new_live_bytes\":4567,\"new_live_end_bytes\":0}"));
+    free(out.data);
+#endif
+}
+
+static void check_label_probes(void) {
+    /* Same-length collisions starting at the final slot exercise wraparound,
+     * full-probe eviction and policy invalidation beyond the home slot. */
+    char keys[10][6];
+    size_t count = sizeof(s_public_labels) / sizeof(s_public_labels[0]);
+    size_t n = 0;
+    for (unsigned i = 0; n < 10 && i < 10000; i++) {
+        assert(snprintf(keys[n], sizeof(keys[n]), "x%04u", i) == 5);
+        if (fnv1a64((const uint8_t *)keys[n], 5) % count == count - 1) n++;
+    }
+    assert(n == 10 && parse_policy(""));
+    for (size_t i = 0; i < n; i++) assert(!denied_label_locked(keys[i], 5));
+    assert(s_public_labels[0].len == 5 && !memcmp(s_public_labels[0].text, keys[1], 5));
+    char policy[64];
+    snprintf(policy, sizeof(policy), "deny_fields = [\"%s\"]", keys[1]);
+    assert(parse_policy(policy));
+    for (size_t i = n; i-- > 0; )
+        assert(denied_label_locked(keys[i], 5) == (i == 1));
+    assert(denied_label_locked(keys[1], 5));
+    for (size_t i = 0; k_mandatory_deny[i]; i++)
+        assert(denied_label_locked(k_mandatory_deny[i], strlen(k_mandatory_deny[i])));
+    char long_name[sizeof(s_public_labels[0].text) + 1];
+    memset(long_name, 'x', sizeof(long_name));
+    memcpy(long_name + sizeof(long_name) - 6, "\0ToKeN", 6);
+    assert(!denied_label_locked(long_name, sizeof(long_name) - 1));
+    assert(denied_label_locked(long_name, sizeof(long_name)));
+    clear_strings(&s_extra_deny, &s_extra_deny_len, &s_extra_deny_cap);
+}
+
 static void check_json(void) {
+    check_serializers();
+    check_label_probes();
     const char bytes[] = "text\0API_KEY";
     assert(matches_deny_rule(bytes, sizeof(bytes) - 1u));
     const char *payload = "{\"password\":{\"user\":\"abc\"},\"text\":\"a\\n界\"}";

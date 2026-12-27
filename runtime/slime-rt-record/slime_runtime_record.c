@@ -50,11 +50,11 @@ typedef struct {
     enum { JSON_OK, JSON_OOM, JSON_BAD_SNAPSHOT } failed;
 } json_buf;
 
-static int json_reserve(json_buf *b, size_t n) {
-    if (b->failed) return 0;
+/* Most appends fit the current frame. Keep the spill and allocation code
+ * out of the serializers, which may inline dozens of these checks. */
+static __attribute__((noinline, cold)) int json_grow(json_buf *b, size_t n) {
     if (n >= SIZE_MAX - b->len) { b->failed = JSON_OOM; return 0; }
     size_t need = b->len + n + 1;
-    if (need <= b->cap) return 1;
     size_t cap = b->cap ? b->cap : 512;
     while (cap < need && cap <= SIZE_MAX / 2) cap *= 2;
     if (cap < need) cap = need;
@@ -69,6 +69,13 @@ static int json_reserve(json_buf *b, size_t n) {
     b->data = data;
     b->cap = cap;
     return 1;
+}
+
+static inline int json_reserve(json_buf *b, size_t n) {
+    if (b->failed) return 0;
+    /* len <= cap, including the zero-initialized builder. Reserve the NUL. */
+    if (n < b->cap - b->len) return 1;
+    return json_grow(b, n);
 }
 
 static void json_bytes(json_buf *b, const char *s, size_t n) {
@@ -87,10 +94,26 @@ static void json_char(json_buf *b, char c) {
 
 static void json_uint(json_buf *b, uint64_t x) {
     char digits[20], *end = digits + sizeof(digits), *p = end;
-    do {
-        *--p = (char)('0' + x % 10);
-        x /= 10;
-    } while (x);
+    static const char pairs[] =
+        "0001020304050607080910111213141516171819"
+        "2021222324252627282930313233343536373839"
+        "4041424344454647484950515253545556575859"
+        "6061626364656667686970717273747576777879"
+        "8081828384858687888990919293949596979899";
+    if (x < 10) {
+        json_char(b, (char)('0' + x));
+        return;
+    }
+    while (x >= 100) {
+        p -= 2;
+        memcpy(p, pairs + 2 * (x % 100), 2);
+        x /= 100;
+    }
+    if (x < 10) *--p = (char)('0' + x);
+    else {
+        p -= 2;
+        memcpy(p, pairs + 2 * x, 2);
+    }
     json_bytes(b, p, (size_t)(end - p));
 }
 
@@ -409,16 +432,19 @@ void slime_runtime_record_http_copy(uint64_t bytes) {
 
 static void heap_write_locked(json_buf *mem, const rec_conn_t *c) {
     if (c->heap_index && !c->http_copy_invalid) {
-        json_format(mem, ",\"http_copies\":{\"operations\":%" PRIu64 ",\"bytes\":%" PRIu64 "}",
-                c->http_copy_count, c->http_copy_bytes);
+        json_text(mem, ",\"http_copies\":{\"operations\":"); json_uint(mem, c->http_copy_count);
+        json_text(mem, ",\"bytes\":"); json_uint(mem, c->http_copy_bytes);
+        json_char(mem, '}');
     }
     if (s_heap_invalid || !c->heap_index) return;
-    json_format(mem, ",\"slime_heap\":{\"allocations\":%" PRIu64
-            ",\"allocated_bytes\":%" PRIu64 ",\"peak_live_bytes\":%" PRIu64
-            ",\"live_start_bytes\":%" PRIu64 ",\"live_end_bytes\":%" PRIu64
-            ",\"peak_new_live_bytes\":%" PRIu64 ",\"new_live_end_bytes\":%" PRIu64 "}",
-            c->heap_count, c->heap_bytes, c->heap_peak, c->heap_start, s_heap_live,
-            c->heap_new_peak, c->heap_new_live);
+    json_text(mem, ",\"slime_heap\":{\"allocations\":"); json_uint(mem, c->heap_count);
+    json_text(mem, ",\"allocated_bytes\":"); json_uint(mem, c->heap_bytes);
+    json_text(mem, ",\"peak_live_bytes\":"); json_uint(mem, c->heap_peak);
+    json_text(mem, ",\"live_start_bytes\":"); json_uint(mem, c->heap_start);
+    json_text(mem, ",\"live_end_bytes\":"); json_uint(mem, s_heap_live);
+    json_text(mem, ",\"peak_new_live_bytes\":"); json_uint(mem, c->heap_new_peak);
+    json_text(mem, ",\"new_live_end_bytes\":"); json_uint(mem, c->heap_new_live);
+    json_char(mem, '}');
 }
 #endif
 
@@ -627,9 +653,16 @@ static int matches_deny_rule(const char *text, size_t len) {
 static int denied_label_locked(const char *text, size_t len) {
     if (!len) return 0;
     if (len > sizeof(s_public_labels[0].text)) return matches_deny_rule(text, len);
-    size_t index = fnv1a64((const uint8_t *)text, len) % 64;
+    const size_t count = sizeof(s_public_labels) / sizeof(s_public_labels[0]);
+    size_t index = fnv1a64((const uint8_t *)text, len) % count;
     rec_label_t *entry = &s_public_labels[index];
-    if (entry->len == len && !memcmp(entry->text, text, len)) return 0;
+    /* Common HTTP and SQL labels collide. Bound probing, then evict the
+     * home slot if necessary, only after checking the current policy. */
+    for (size_t j = 0; j < 8; j++) {
+        rec_label_t *slot = &s_public_labels[(index + j) % count];
+        if (slot->len == len && !memcmp(slot->text, text, len)) return 0;
+        if (!slot->len) { entry = slot; break; }
+    }
     if (matches_deny_rule(text, len)) return 1;
     memcpy(entry->text, text, len);
     entry->len = len;
