@@ -116,6 +116,7 @@ def check(slime, out):
     subprocess.run([test], cwd=out, check=True, timeout=10)
 
     subprocess.run([test, "windows.slimerun"], cwd=out, check=True, timeout=10)
+    subprocess.run([test, "pool.slimerun"], cwd=out, check=True, timeout=10)
     subprocess.run([test, "splits.slimerun"], cwd=out, check=True, timeout=10)
     subprocess.run([test, "fifo.slimerun"], cwd=out, check=True, timeout=10)
     pipeline = out / "fifo.slimerun"
@@ -123,7 +124,7 @@ def check(slime, out):
     assert info["complete"] and info["reconciled"] and not info["gap_count"]
     assert [e["request_id"] for e in info["timeline"]] == ["", *"ABCABCDDD"]
     subprocess.run([sys.executable, "-B", Path(__file__).with_name("record_windows.py"),
-                    out / "windows.slimerun", pipeline], check=True, timeout=10)
+                    out / "windows.slimerun", pipeline, out / "pool.slimerun"], check=True, timeout=10)
 
     subprocess.run([test, "fifo-store.slimerun"], cwd=out, check=True, timeout=10)
     shared = inspect_cli(slime, out / "fifo-store.slimerun")
