@@ -515,9 +515,7 @@ export async function createDispatch({
   const reduceCPU = cpuReducer(score, best, maxCpuRankBytes);
   let pool;
   let cpuCold = true;
-  let gpu,
-    destroyed = false,
-    queue = Promise.resolve();
+  let gpu, queue, destroyed = false;
   const snapshots = new WeakMap();
   const timings = new Map();
   let retryAfter = 0,
@@ -742,25 +740,32 @@ export async function createDispatch({
       return true;
     },
     async search(points, query, mode = "auto") {
-      if (!["auto", "cpu", "gpu", "workers"].includes(mode))
+      if (mode !== "auto" && mode !== "cpu" && mode !== "gpu" && mode !== "workers")
         throw Error("Unsupported mode");
       const start = performance.now();
       const uniform = packQuery(query);
       if (destroyed) throw Error("Dispatch destroyed");
       const snapshot = snapshots.get(points) ?? snapshotOf(points, false);
       if (!snapshot.n) return emptyResult(start);
-      const result = queue.then(() => execute(snapshot, uniform, mode, start));
-      queue = result.catch(() => {});
+      // Idle calls can start immediately. Only simultaneous searches need
+      // to wait for the kernels and their shared scratch buffers.
+      const result = queue
+        ? queue.then(() => execute(snapshot, uniform, mode, start))
+        : execute(snapshot, uniform, mode, start);
+      const release = () => {
+        if (queue === tail) queue = undefined;
+      };
+      const tail = result.then(release, release);
+      queue = tail;
       return result;
     },
-    destroy() {
+    async destroy() {
       destroyed = true;
-      return queue.then(async () => {
-        await pool?.destroy();
-        gpu?.destroy();
-        score.destroy();
-        best.destroy();
-      });
+      await queue;
+      await pool?.destroy();
+      gpu?.destroy();
+      score.destroy();
+      best.destroy();
     },
   };
 }

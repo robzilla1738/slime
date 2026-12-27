@@ -47,6 +47,18 @@ const q = { x: 0, y: 0, radius: 10 };
 await assert.rejects(d.search([p, p], q), RangeError);
 await d.destroy();
 await assert.rejects(d.search([p], q), /destroyed/);
+const queued = await createDispatch({ maxGpuBufferBytes: 0 });
+try {
+  const snapshot = queued.prepare([p, { ...p, id: 2, x: 1 }]);
+  const hit = queued.search(snapshot, { ...q, radius: 0 }, "cpu");
+  const blocked = assert.rejects(queued.search(snapshot, q, "gpu"), /GPU buffer budget/);
+  const next = queued.search(snapshot, { ...q, x: 1, radius: 0 }, "cpu");
+  const rows = await Promise.all([hit, blocked, next]);
+  assert.equal(rows[0].id, 1);
+  assert.equal(rows[2].id, 2);
+} finally {
+  await queued.destroy();
+}
 console.log(await check("cpu"));
 console.log("Bounded scalar", await checkBudgets());
 await assert.rejects(createDispatch({ maxCpuRankBytes: 23 }), RangeError);
