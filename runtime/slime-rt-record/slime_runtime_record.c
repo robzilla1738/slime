@@ -614,7 +614,7 @@ static void json_escape_append(json_buf *fp, const char *s, size_t len) {
  * At most four 128 KiB entries, only when no redaction was required. */
 typedef struct {
     uint8_t *bytes;
-    size_t raw, encoded;
+    size_t raw, encoded, raw_cap, encoded_cap;
     uint32_t rows, columns;
 } row_prefix;
 
@@ -626,17 +626,39 @@ static void clear_prefixes_locked(void) {
 }
 
 static void save_prefix_locked(row_prefix *entry, const uint8_t *data, size_t raw,
-                               const json_buf *mem, size_t start, uint32_t rows, uint32_t columns) {
+                               const json_buf *mem, size_t start, uint32_t rows, uint32_t columns,
+                               int append) {
     if (mem->failed || rows < 8u || !columns || s_frame_full) return;
     size_t encoded = mem->len - start;
     size_t cap = s_frame_budget / 4;
     if (cap > 128 * 1024) cap = 128 * 1024;
     if (raw > cap || encoded > cap - raw || !encoded) return;
-    uint8_t *bytes = realloc(entry->bytes, raw + encoded);
-    if (!bytes) return;
-    memcpy(bytes, data, raw);
-    memcpy(bytes + raw, mem->data + start, encoded);
-    *entry = (row_prefix){bytes, raw, encoded, rows, columns};
+    /* Append only the new suffix of an exactly matched prefix. Reserve
+     * separate space for raw and JSON bytes in the same allocation, so a
+     * new row need not move all previous rows. Growth stays under cap. */
+    size_t old_raw = append ? entry->raw : 0;
+    size_t old_encoded = append ? entry->encoded : 0;
+    if (raw > entry->raw_cap || encoded > entry->encoded_cap) {
+        size_t raw_cap = raw * 2;
+        if (raw_cap > cap - encoded) raw_cap = cap - encoded;
+        size_t encoded_cap = encoded * 2;
+        if (encoded_cap > cap - raw_cap) encoded_cap = cap - raw_cap;
+        uint8_t *bytes = realloc(entry->bytes, raw_cap + encoded_cap);
+        if (!bytes) return;
+        /* A different table may previously have occupied this slot and
+         * left spare capacity biased toward either representation. */
+        old_raw = old_encoded = 0;
+        entry->bytes = bytes;
+        entry->raw_cap = raw_cap;
+        entry->encoded_cap = encoded_cap;
+    }
+    memcpy(entry->bytes + old_raw, data + old_raw, raw - old_raw);
+    memcpy(entry->bytes + entry->raw_cap + old_encoded,
+           mem->data + start + old_encoded, encoded - old_encoded);
+    entry->raw = raw;
+    entry->encoded = encoded;
+    entry->rows = rows;
+    entry->columns = columns;
 }
 
 static void write_single_slmp_table_locked(
@@ -720,7 +742,7 @@ static void write_single_slmp_table_locked(
     if (cacheable && entry->bytes && entry->columns == col_count && entry->rows <= row_count
         && entry->raw <= len - columns_start
         && !memcmp(entry->bytes, p + columns_start, entry->raw)) {
-        json_bytes(mem, (const char *)entry->bytes + entry->raw, entry->encoded);
+        json_bytes(mem, (const char *)entry->bytes + entry->raw_cap, entry->encoded);
         pos = columns_start + entry->raw;
         reused = entry->rows;
     }
@@ -833,7 +855,7 @@ static void write_single_slmp_table_locked(
     if (pos != len) goto invalid;
     if (cacheable && reused < row_count)
         save_prefix_locked(entry, p + columns_start, len - columns_start,
-                           mem, start, row_count, col_count);
+                           mem, start, row_count, col_count, reused != 0);
     json_text(mem, "]}");
     if (cols != local) free(cols);
     return;

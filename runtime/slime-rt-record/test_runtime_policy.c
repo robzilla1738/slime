@@ -65,7 +65,7 @@ static void check_snapshots(void) {
 }
 
 static void check_prefixes(void) {
-    uint8_t data[512] = "SLMP";
+    uint8_t data[4096] = "SLMP";
     put_u32_le(data + 4, 1);
     put_u16_le(data + 24, 1);
     data[26] = 't';
@@ -74,7 +74,7 @@ static void check_prefixes(void) {
     memcpy(data + 41, "id", 2);
     put_u16_le(data + 43, 5);
     memcpy(data + 45, "title", 5);
-    for (unsigned i = 0; i < 12; i++) {
+    for (unsigned i = 0; i < 150; i++) {
         uint8_t *row = data + 50 + i * 20;
         row[0] = 1;
         put_u64_le(row + 1, i);
@@ -106,6 +106,35 @@ static void check_prefixes(void) {
         free(warm);
         free(cold);
     }
+    clear_prefixes_locked();
+
+    /* Compare an incrementally growing prefix with a cold rendering of
+     * the exact same snapshot, including both reallocation and saturation. */
+    row_prefix *slot = &s_prefixes[fnv1a64(data + 26, 1) % 4];
+    size_t old_budget = s_frame_budget;
+    s_frame_budget = 4 * 8192;
+    memcpy(data + 64, "edited", 6);
+    unsigned reserved = 0, appended = 0, full = 0;
+    for (unsigned n = 8; n <= 150; ++n) {
+        size_t len = 50 + 20 * n;
+        put_u32_le(data + 35, n);
+        size_t raw_cap = slot->raw_cap, encoded_cap = slot->encoded_cap;
+        char *warm = render_table(data, len);
+        assert(slot->raw_cap + slot->encoded_cap <= 8192);
+        if (slot->rows < n) full++;
+        else if (raw_cap == slot->raw_cap && encoded_cap == slot->encoded_cap) appended++;
+        else reserved++;
+        row_prefix saved = *slot;
+        *slot = (row_prefix){0};
+        char *cold = render_table(data, len);
+        assert(!strcmp(warm, cold));
+        free(warm);
+        free(cold);
+        free(slot->bytes);
+        *slot = saved;
+    }
+    assert(reserved > 1 && appended && full);
+    s_frame_budget = old_budget;
     clear_prefixes_locked();
 }
 #endif
