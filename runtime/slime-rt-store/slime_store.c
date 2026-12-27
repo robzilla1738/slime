@@ -1235,14 +1235,22 @@ static int serialize_table_slmp(
             int ct = sqlite3_column_type(ds, (int)c);
             if (ct == SQLITE_NULL) {
                 ok = buf_push_u8(out_buf, (uint8_t)SLIME_DB_VAL_NULL);
-            } else if (ct == SQLITE_INTEGER) {
-                uint64_t bits = (uint64_t)sqlite3_column_int64(ds, (int)c);
-                ok = buf_push_u8(out_buf, (uint8_t)SLIME_DB_VAL_I64) && buf_push_u64_le(out_buf, bits);
-            } else if (ct == SQLITE_FLOAT) {
-                double d = sqlite3_column_double(ds, (int)c);
-                uint64_t bits = 0ULL;
-                memcpy(&bits, &d, sizeof(bits));
-                ok = buf_push_u8(out_buf, (uint8_t)SLIME_DB_VAL_F64) && buf_push_u64_le(out_buf, bits);
+            } else if (ct == SQLITE_INTEGER || ct == SQLITE_FLOAT) {
+                /* Reserve a whole cell once, including the tag. */
+                ok = buf_reserve(out_buf, 9u);
+                if (!ok) break;
+                uint8_t *cell = out_buf->data + out_buf->len;
+                uint64_t bits;
+                if (ct == SQLITE_INTEGER) {
+                    cell[0] = SLIME_DB_VAL_I64;
+                    bits = (uint64_t)sqlite3_column_int64(ds, (int)c);
+                } else {
+                    cell[0] = SLIME_DB_VAL_F64;
+                    double d = sqlite3_column_double(ds, (int)c);
+                    memcpy(&bits, &d, sizeof(bits));
+                }
+                write_u64_le(cell + 1, bits);
+                out_buf->len += 9u;
             } else {
                 bool text = ct == SQLITE_TEXT;
                 const uint8_t *p = text ? sqlite3_column_text(ds, (int)c) : sqlite3_column_blob(ds, (int)c);
@@ -1251,9 +1259,13 @@ static int serialize_table_slmp(
                     return SQLITE_NOMEM;
                 }
                 size_t n = (size_t)sqlite3_column_bytes(ds, (int)c);
-                uint8_t tag = text ? SLIME_DB_VAL_TEXT : SLIME_DB_VAL_BLOB;
-                ok = buf_push_u8(out_buf, tag) && buf_push_u32_le(out_buf, (uint32_t)n) &&
-                     (n == 0u || (p && buf_push(out_buf, p, n)));
+                ok = (n == 0u || p) && buf_reserve(out_buf, 5u + n);
+                if (!ok) break;
+                uint8_t *cell = out_buf->data + out_buf->len;
+                cell[0] = text ? SLIME_DB_VAL_TEXT : SLIME_DB_VAL_BLOB;
+                write_u32_le(cell + 1, (uint32_t)n);
+                if (n) memcpy(cell + 5, p, n);
+                out_buf->len += 5u + n;
             }
         }
         if (ok) {

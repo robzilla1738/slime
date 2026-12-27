@@ -107,6 +107,87 @@ static void response_parts(uint64_t id) {
     slime_runtime_record_net_write(id, (const uint8_t *)"}", 1);
 }
 
+static void check_heap_windows(void) {
+    char *args[] = {"probe", "--record-out", "windows.slimerun"};
+    slime_runtime_record_init(3, args);
+    assert(s_rec_enabled);
+    const char *request = "GET / HTTP/1.1\r\nHost: local\r\n\r\n";
+    const uint64_t first = (UINT64_C(1) << 32) | 1;
+    const uint64_t last = first + 63;
+    const uint64_t replacement = last + (UINT64_C(1) << 32);
+    uint8_t early[7], shared[13], late[19];
+    for (uint64_t id = first; id <= last; ++id) {
+        slime_runtime_record_net_accept(id);
+        request_part(id, request);
+        if (id == first) slime_runtime_record_alloc(early, sizeof(early));
+    }
+    assert(s_active_requests == 64);
+    slime_runtime_record_alloc(shared, sizeof(shared));
+    slime_runtime_record_free(early);
+    slime_runtime_record_http_copy(5);
+    for (uint64_t id = first; id <= last; ++id) {
+        const rec_conn_t *c = find_or_alloc_conn_locked(id, 0);
+        assert(c && c->heap_count == (id == first ? 2u : 1u));
+        assert(c->heap_start == (id == first ? 0u : 7u));
+        assert(c->heap_new_peak == (id == first ? 20u : 13u));
+        assert(c->heap_new_live == 13 && c->heap_peak == 20);
+        assert(c->http_copy_count == 1 && c->http_copy_bytes == 5);
+    }
+
+    /* One completed response and one disconnect while 62 windows survive.
+     * No allocation or copy can belong to the replacement before its read. */
+    response_parts(first);
+    slime_runtime_record_net_close(last);
+    slime_runtime_record_net_accept(replacement);
+    slime_runtime_record_alloc(late, sizeof(late));
+    slime_runtime_record_http_copy(11);
+    const rec_conn_t *completed = find_or_alloc_conn_locked(first, 0);
+    const rec_conn_t *fresh = find_or_alloc_conn_locked(replacement, 0);
+    assert(completed && completed->heap_count == 2 && completed->http_copy_bytes == 5);
+    assert(fresh && fresh->heap_count == 0 && fresh->http_copy_bytes == 0);
+    request_part(replacement, request);
+    slime_runtime_record_free(shared);
+    slime_runtime_record_free(late);
+    slime_runtime_record_http_copy(3);
+    assert(fresh->heap_start == 32 && fresh->heap_new_live == 0);
+    assert(fresh->heap_count == 0 && fresh->http_copy_bytes == 3);
+    response_parts(replacement);
+    slime_runtime_record_net_close(replacement);
+    slime_runtime_record_net_close(first);
+    for (uint64_t id = first + 1; id < last; ++id) {
+        const rec_conn_t *c = find_or_alloc_conn_locked(id, 0);
+        assert(c && c->heap_count == 2 && c->heap_bytes == 32);
+        assert(c->heap_new_live == 0 && c->heap_new_peak == 32);
+        assert(c->http_copy_count == 3 && c->http_copy_bytes == 19);
+        response_parts(id);
+        slime_runtime_record_net_close(id);
+    }
+    assert(!s_active_requests && !s_heap_live && !s_heap_invalid && s_rec_complete);
+
+    /* Overflow only the older window's cumulative bytes. Retiring it mid-loop
+     * must not skip the next window, whose baseline is still zero. */
+    const uint64_t older = (UINT64_C(2) << 32) | 1;
+    const uint64_t newer = older + 1;
+    slime_runtime_record_net_accept(older);
+    request_part(older, request);
+    slime_runtime_record_alloc(early, UINT64_MAX);
+    slime_runtime_record_free(early);
+    slime_runtime_record_net_accept(newer);
+    request_part(newer, request);
+    slime_runtime_record_alloc(shared, sizeof(shared));
+    slime_runtime_record_http_copy(3);
+    slime_runtime_record_free(shared);
+    response_parts(older);
+    assert(!strstr(s_frames[s_frames_len - 1].json, "\"slime_heap\""));
+    response_parts(newer);
+    const char *reply = s_frames[s_frames_len - 1].json;
+    assert(strstr(reply, "\"allocations\":1,\"allocated_bytes\":13,"));
+    assert(strstr(reply, "\"http_copies\":{\"operations\":1,\"bytes\":3}"));
+    slime_runtime_record_net_close(older);
+    slime_runtime_record_net_close(newer);
+    on_exit_flush();
+}
+
 static void check_keepalive(const char *output, int pipelined) {
     char *args[] = {"probe", "--record-out", (char *)output};
     slime_runtime_record_init(3, args);
@@ -177,6 +258,9 @@ int main(int argc, char **argv) {
     assert(!s_frames_len && !s_frames_cap && !s_rec_bytes);
     assert(s_rec_dropped_events == 2 && s_rec_dropped_bytes == 49);
 
+#ifdef SLIME_RECORD_HEAP
+    check_heap_windows();
+#endif
     slime_runtime_record_init(3, args);
     assert(s_rec_enabled);
     assert(parse_policy("max_bytes = 48"));

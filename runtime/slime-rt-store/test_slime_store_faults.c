@@ -354,6 +354,41 @@ static void test_fresh_snapshots(void) {
     assert(slime_store_v1_close_cleanup(conn, NULL, NULL) == SLIME_DB_OK);
 }
 
+/* Independent SLMP wire bytes for all cell types, including empty and
+ * embedded-NUL values. No truncated prefix may become a prestate. */
+static void test_cell_encoding(void) {
+    static const uint8_t cells[] = {
+        0,
+        1, 0, 0, 0, 0, 0, 0, 0, 0x80,
+        2, 0, 0, 0, 0, 0, 0, 0xf8, 0xbf,
+        3, 4, 0, 0, 0, 'a', 0, 0xc3, 0xa9,
+        4, 3, 0, 0, 0, 0xff, 0, 0x41,
+        3, 0, 0, 0, 0,
+        4, 0, 0, 0, 0
+    };
+    slime_store_handle_t conn = 0, tx = 0;
+    assert(slime_store_v1_open(":memory:", 0, &conn) == SLIME_DB_OK);
+    const char *ddl = "CREATE TABLE a(v)";
+    assert(slime_store_v1_exec_sql(conn, ddl, 0, NULL) == SLIME_DB_OK);
+    assert(slime_store_v1_exec_sql(conn,
+        "INSERT INTO a VALUES(NULL),(-9223372036854775808),(-1.5),"
+        "(CAST(x'6100c3a9' AS TEXT)),(x'ff0041'),(''),(x'');", 0, NULL) == SLIME_DB_OK);
+    size_t header = 42 + strlen(ddl);
+    for (size_t available = 0; available <= sizeof(cells); ++available) {
+        rec_log_t log = {0};
+        assert(slime_store_v1_set_recorder(conn, on_record, &log, header + available) == SLIME_DB_OK);
+        assert(slime_store_v1_begin_immediate(conn, 0, &tx) == SLIME_DB_OK);
+        assert(slime_store_v1_exec_sql(conn, "DELETE FROM a;", 0, NULL) == SLIME_DB_OK);
+        assert(slime_store_v1_rollback(tx) == SLIME_DB_OK);
+        bool complete = available == sizeof(cells);
+        assert(log.saw_record_gap == !complete && log.saw_prestate == complete);
+        assert(log.prestate_len == (complete ? header + sizeof(cells) : 0));
+        if (complete) assert(!memcmp(log.prestate_payload + header, cells, sizeof(cells)));
+    }
+    assert(slime_store_v1_set_recorder(conn, NULL, NULL, 0) == SLIME_DB_OK);
+    assert(slime_store_v1_close(conn) == SLIME_DB_OK);
+}
+
 static void test_empty_table_budget(void) {
     slime_store_handle_t conn = 0, tx = 0;
     assert(slime_store_v1_open(":memory:", 0, &conn) == SLIME_DB_OK);
@@ -717,6 +752,7 @@ int main(int argc, char **argv) {
     assert(argc == 1);
     test_prestate_and_fault_matrix();
     test_fresh_snapshots();
+    test_cell_encoding();
     test_empty_table_budget();
     test_commit_evidence(237, false);
     test_commit_evidence(238, false);

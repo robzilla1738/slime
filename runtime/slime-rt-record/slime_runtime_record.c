@@ -218,7 +218,7 @@ typedef struct {
     int resp_emitted;
     char req_id[128];
 #ifdef SLIME_RECORD_HEAP
-    int heap_window;
+    size_t heap_index; /* One-based. Zero means outside a measured interval. */
     uint64_t heap_start, heap_peak, heap_count, heap_bytes;
     uint64_t heap_start_seq, heap_new_live, heap_new_peak;
     uint64_t http_copy_count, http_copy_bytes;
@@ -246,6 +246,19 @@ typedef struct heap_entry {
 static heap_entry_t *s_heap[HEAP_BUCKETS];
 static uint64_t s_heap_live;
 static int s_heap_invalid;
+
+/* Dense list protected by s_rec_mu. Connections can outlive many
+ * intervals. Retire each interval in constant time on every exit path. */
+static rec_conn_t *s_heap_windows[SLIME_REC_MAX_CONNS];
+static size_t s_window_count;
+
+static void retire_window_locked(rec_conn_t *c) {
+    if (!c->heap_index) return;
+    rec_conn_t *last = s_heap_windows[--s_window_count];
+    s_heap_windows[c->heap_index - 1] = last;
+    last->heap_index = c->heap_index;
+    c->heap_index = 0;
+}
 
 static heap_entry_t **heap_slot(const void *ptr) {
     uintptr_t key = (uintptr_t)ptr >> 3;
@@ -275,11 +288,11 @@ void slime_runtime_record_alloc(const void *ptr, uint64_t bytes) {
     if (!*slot) goto invalid;
     **slot = (heap_entry_t){ptr, bytes, s_rec_seq, NULL};
     s_heap_live += bytes;
-    for (size_t i = 0; i < SLIME_REC_MAX_CONNS; ++i) {
-        rec_conn_t *c = &s_conns[i];
-        if (!c->heap_window) continue;
+    /* On overflow, swap in an already visited entry from the end. */
+    for (size_t i = s_window_count; i > 0; --i) {
+        rec_conn_t *c = s_heap_windows[i - 1];
         if (c->heap_count == UINT64_MAX || bytes > UINT64_MAX - c->heap_bytes) {
-            c->heap_window = 0;
+            retire_window_locked(c);
             continue;
         }
         c->heap_count++;
@@ -307,9 +320,9 @@ void slime_runtime_record_free(const void *ptr) {
              * advances that sequence while the same lock is held. An older
              * allocation may be freed mid-request without reducing new live
              * bytes. Compare each window independently, including overlaps. */
-            for (size_t i = 0; i < SLIME_REC_MAX_CONNS; ++i) {
-                rec_conn_t *c = &s_conns[i];
-                if (c->heap_window && entry->birth_seq > c->heap_start_seq)
+            for (size_t i = s_window_count; i > 0; --i) {
+                rec_conn_t *c = s_heap_windows[i - 1];
+                if (entry->birth_seq > c->heap_start_seq)
                     c->heap_new_live -= entry->bytes;
             }
             *slot = entry->next;
@@ -324,9 +337,9 @@ void slime_runtime_record_free(const void *ptr) {
 void slime_runtime_record_http_copy(uint64_t bytes) {
     pthread_mutex_lock(&s_rec_mu);
     if (s_rec_enabled && bytes) {
-        for (size_t i = 0; i < SLIME_REC_MAX_CONNS; ++i) {
-            rec_conn_t *c = &s_conns[i];
-            if (!c->heap_window || c->http_copy_invalid) continue;
+        for (size_t i = s_window_count; i > 0; --i) {
+            rec_conn_t *c = s_heap_windows[i - 1];
+            if (c->http_copy_invalid) continue;
             if (bytes > UINT64_MAX - c->http_copy_bytes) {
                 c->http_copy_invalid = 1;
                 continue;
@@ -339,11 +352,11 @@ void slime_runtime_record_http_copy(uint64_t bytes) {
 }
 
 static void heap_write_locked(json_buf *mem, const rec_conn_t *c) {
-    if (c->heap_window && !c->http_copy_invalid) {
+    if (c->heap_index && !c->http_copy_invalid) {
         json_format(mem, ",\"http_copies\":{\"operations\":%" PRIu64 ",\"bytes\":%" PRIu64 "}",
                 c->http_copy_count, c->http_copy_bytes);
     }
-    if (s_heap_invalid || !c->heap_window) return;
+    if (s_heap_invalid || !c->heap_index) return;
     json_format(mem, ",\"slime_heap\":{\"allocations\":%" PRIu64
             ",\"allocated_bytes\":%" PRIu64 ",\"peak_live_bytes\":%" PRIu64
             ",\"live_start_bytes\":%" PRIu64 ",\"live_end_bytes\":%" PRIu64
@@ -1043,6 +1056,7 @@ static void on_exit_flush(void) {
         memset(&s_conns[i], 0, sizeof(s_conns[i]));
     }
 #ifdef SLIME_RECORD_HEAP
+    s_window_count = 0;
     heap_clear_locked();
 #endif
     s_rec_enabled = 0;
@@ -1114,6 +1128,9 @@ void slime_runtime_record_init(int argc, char **argv) {
     s_saw_http = 0;
     s_http_req_counter = 0u;
     memset(s_conns, 0, sizeof(s_conns));
+#ifdef SLIME_RECORD_HEAP
+    s_window_count = 0;
+#endif
     atexit(on_exit_flush);
     pthread_mutex_unlock(&s_rec_mu);
 }
@@ -1431,6 +1448,9 @@ static void write_redacted_body_locked(json_buf *mem, const uint8_t *body, size_
 
 static void end_request_locked(rec_conn_t *c) {
     if (!c->active) return;
+#ifdef SLIME_RECORD_HEAP
+    retire_window_locked(c);
+#endif
     c->active = 0;
     if (--s_active_requests == 0) s_sole_request = NULL;
 }
@@ -1592,7 +1612,10 @@ void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n
     s_sole_request = ++s_active_requests == 1 ? c->req_id : NULL;
     if (pbuf) {
 #ifdef SLIME_RECORD_HEAP
-        c->heap_window = exact && c->rx_len == hlen + (size_t)clen && !c->resp_emitted;
+        if (exact && c->rx_len == hlen + (size_t)clen && !c->resp_emitted) {
+            s_heap_windows[s_window_count++] = c;
+            c->heap_index = s_window_count;
+        }
         c->heap_start = c->heap_peak = s_heap_live;
         c->heap_start_seq = s_rec_seq;
 #endif
@@ -1613,9 +1636,6 @@ void slime_runtime_record_net_write(uint64_t handle, const uint8_t *buf, size_t 
     }
     conn_append_buf_locked(&c->tx, &c->tx_len, &c->tx_cap, &c->tx_overflow, buf, n);
     if (c->tx_overflow) {
-#ifdef SLIME_RECORD_HEAP
-        c->heap_window = 0;
-#endif
         c->resp_emitted = 1;
         c->reusable = 0;
         end_request_locked(c);
@@ -1651,9 +1671,6 @@ void slime_runtime_record_net_write(uint64_t handle, const uint8_t *buf, size_t 
         json_char(mem, '}');
     }
     char *pbuf = finish_event_locked(&payload);
-#ifdef SLIME_RECORD_HEAP
-    c->heap_window = 0;
-#endif
     c->resp_emitted = 1;
     if (!exact || c->tx_len != hlen + (size_t)clen || status < 200 || status > 599 || !c->req_emitted) {
         c->reusable = 0;
