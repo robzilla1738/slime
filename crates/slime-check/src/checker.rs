@@ -23,6 +23,8 @@ mod layout_cycles;
 mod loan_flow;
 #[path = "linear.rs"]
 mod linear;
+#[path = "output.rs"]
+mod output;
 #[path = "t10.rs"]
 mod t10;
 #[path = "t11.rs"]
@@ -3509,18 +3511,7 @@ impl<'a> Checker<'a> {
                     if let slime_hir::HirFormatPart::Expr { expr: inner, .. } = p {
                         self.borrowed_place_exprs.insert(inner.id);
                         let got = self.check_expr(inner, None);
-                        let resolved = self.tctx.zonk(&got, true);
-                        self.reject_secret_output(&resolved, inner.span);
-                        if matches!(resolved, Ty::Capability(_) | Ty::Fn { .. }) {
-                            self.diagnostics.push(
-                                Diagnostic::error(format!(
-                                    "cannot format value of type `{}`",
-                                    resolved.display(self.hir)
-                                ))
-                                .with_code("E0302")
-                                .with_primary(inner.span, "value is not formattable"),
-                            );
-                        }
+                        self.check_output(&got, inner.span, "format");
                     }
                 }
                 Ty::String
@@ -4293,27 +4284,8 @@ impl<'a> Checker<'a> {
                 if *inner == Ty::FmtError && field == "BufferTooSmall" {
                     return Ty::FmtError;
                 }
-                if *inner == Ty::IoError {
-                    const IO_VARIANTS: &[&str] = &[
-                        "NotFound", "AlreadyExists", "PermissionDenied", "WouldBlock",
-                        "ConnectionRefused", "ConnectionReset", "NoSpace", "Io",
-                        "InvalidInput", "NotSupported", "TimedOut", "Cancelled",
-                        "Eof", "LimitExceeded", "Closed", "StaleHandle", "PathEscape", "Other",
-                    ];
-                    if IO_VARIANTS.contains(&field) {
-                        return Ty::IoError;
-                    }
-                }
-                if *inner == Ty::DbError {
-                    const DB_VARIANTS: &[&str] = &[
-                        "Busy", "Locked", "Constraint", "UniqueConflict", "NullViolation",
-                        "RangeError", "NoSpace", "Io", "CommitUncertain", "SchemaMismatch",
-                        "InvalidSql", "ActiveStatements", "FinalizedHandle", "StaleHandle",
-                        "TxAlreadyClosed", "Cancelled", "TimedOut", "PermissionDenied", "Other",
-                    ];
-                    if DB_VARIANTS.contains(&field) {
-                        return Ty::DbError;
-                    }
+                if inner.error_code(field).is_some() {
+                    return *inner;
                 }
                 match inner.as_ref() {
                     Ty::RecvState(elem) if matches!(field, "Empty" | "Closed") => {
@@ -5116,22 +5088,7 @@ impl<'a> Checker<'a> {
                 for a in args {
                     self.borrowed_place_exprs.insert(a.value.id);
                     let got = self.check_expr(&a.value, None);
-                    let resolved = self.tctx.zonk(&got, true);
-                    self.reject_secret_output(&resolved, a.span);
-                    let printable = !matches!(resolved, Ty::Capability(_) | Ty::Fn { .. });
-                    if !printable {
-                        let ty_disp = resolved.display(self.hir);
-                        self.diagnostics.push(
-                            Diagnostic::error(format!(
-                                "cannot print value of type `{ty_disp}`"
-                            ))
-                            .with_code("E0302")
-                            .with_primary(
-                                a.span,
-                                "capabilities and function values are not printable",
-                            ),
-                        );
-                    }
+                    self.check_output(&got, a.span, "print");
                 }
                 Some(Ty::Unit)
             }
@@ -5152,7 +5109,7 @@ impl<'a> Checker<'a> {
                     return Some(Ty::Error);
                 }
                 let val = self.check_expr(&args[0].value, expected);
-                self.reject_secret_output(&val, args[0].span);
+                self.check_output(&val, args[0].span, "print");
                 Some(val)
             }
             BuiltinSym::FnFmtInto => {
@@ -5182,18 +5139,7 @@ impl<'a> Checker<'a> {
                         if let slime_hir::HirFormatPart::Expr { expr: inner, .. } = p {
                             self.borrowed_place_exprs.insert(inner.id);
                             let got = self.check_expr(inner, None);
-                            let resolved = self.tctx.zonk(&got, true);
-                            self.reject_secret_output(&resolved, inner.span);
-                            if matches!(resolved, Ty::Capability(_) | Ty::Fn { .. }) {
-                                self.diagnostics.push(
-                                    Diagnostic::error(format!(
-                                        "cannot format value of type `{}`",
-                                        resolved.display(self.hir)
-                                    ))
-                                    .with_code("E0302")
-                                    .with_primary(inner.span, "value is not formattable"),
-                                );
-                            }
+                            self.check_output(&got, inner.span, "format");
                         }
                     }
                     self.expr_types.insert(args[1].value.id, Ty::Str);

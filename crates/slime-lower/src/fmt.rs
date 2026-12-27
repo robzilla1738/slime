@@ -965,6 +965,69 @@ impl MirLowerCtx<'_> {
         Operand::copy_local(result)
     }
 
+    // Select a static string once. All variants share one copy/print site,
+    // including when formatting into a caller-supplied buffer.
+    fn emit_error_name(
+        &self,
+        bc: &mut BodyCtx,
+        place: &Place,
+        ty: &Ty,
+        sink: &mut ByteSink,
+        span: MirSpan,
+    ) {
+        let dispatch = bc.cur_block;
+        let done = bc.func.add_block();
+        let otherwise = bc.func.add_block();
+        let text = bc.new_temp(text_type(), span);
+        let family = ty.display(self.hir);
+        let mut targets = Vec::new();
+        for &(code, name) in ty.error_variants() {
+            bc.cur_block = if name == "Other" {
+                otherwise
+            } else {
+                let bb = bc.func.add_block();
+                targets.push((u64::from(code), bb));
+                bb
+            };
+            // IoError is shared by Fs and Net. The discriminant alone can't
+            // distinguish them. Keep hints out of interpolated data.
+            let hint = match (&*sink, name, ty) {
+                (ByteSink::Print, "PermissionDenied", Ty::IoError) =>
+                    " (check --grant-fs <root> or SLIME_GRANT_FS_ROOT for files, --grant-net loopback or SLIME_GRANT_NET for network access)",
+                (ByteSink::Print, "PermissionDenied", Ty::DbError) =>
+                    " (check --grant-db <path> or SLIME_GRANT_DB)",
+                _ => "",
+            };
+            bc.emit(Statement::Assign {
+                place: Place::local(text),
+                rvalue: Rvalue::StaticBytes(format!("{family}.{name}{hint}").into_bytes()),
+                span,
+            });
+            bc.jumps(done);
+        }
+        bc.func.block_mut(dispatch).set_term(Terminator::SwitchInt {
+            discr: Operand::Copy(place.clone()),
+            targets,
+            otherwise,
+            span,
+        });
+        bc.cur_block = done;
+        sink.push_slice(bc, &Place::local(text), span);
+    }
+
+    // Generic parameters and reflected fields can first become concrete
+    // during specialization. Never silently replace their value with text.
+    fn unprintable(&mut self, ty: &Ty, span: MirSpan) {
+        self.diagnostics.push(
+            Diagnostic::error(format!("cannot format value of type `{}`", ty.display(self.hir)))
+                .with_code("E0302")
+                .with_primary(
+                    SrcSpan::new(slime_diagnostics::FileId(span.file), span.start, span.end),
+                    "select a printable field or convert the value to a string",
+                ),
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_fmt_place(
         &mut self,
@@ -989,6 +1052,7 @@ impl MirLowerCtx<'_> {
                 self.emit_fmt_place(bc, &p, inner, spec, sink, span, depth + 1);
             }
             Ty::Unit => sink.push_lit(bc, "()", span),
+            Ty::IoError | Ty::DbError => self.emit_error_name(bc, place, ty, sink, span),
             Ty::FmtError => sink.push_lit(bc, "FmtError.BufferTooSmall", span),
             Ty::Bool => {
                 let t_bb = bc.func.add_block();
@@ -1348,10 +1412,10 @@ impl MirLowerCtx<'_> {
                     bc.jumps(done_bb);
                     bc.cur_block = done_bb;
                 } else {
-                    sink.push_lit(bc, "<value>", span);
+                    self.unprintable(ty, span);
                 }
             }
-            _ => sink.push_lit(bc, "<value>", span),
+            _ => self.unprintable(ty, span),
         }
     }
 }

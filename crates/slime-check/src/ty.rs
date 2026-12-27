@@ -485,6 +485,62 @@ pub enum Ty {
 }
 
 impl Ty {
+    /// Stable I/O and database discriminants from contracts/v007_ops.toml.
+    /// Field access, constant lowering and formatting share this mapping.
+    pub fn error_variants(&self) -> &'static [(u32, &'static str)] {
+        match self {
+            Self::IoError => &[
+                (1, "NotFound"),
+                (2, "AlreadyExists"),
+                (3, "PermissionDenied"),
+                (4, "WouldBlock"),
+                (5, "ConnectionRefused"),
+                (6, "ConnectionReset"),
+                (7, "NoSpace"),
+                (8, "Io"),
+                (9, "InvalidInput"),
+                (10, "NotSupported"),
+                (11, "TimedOut"),
+                (12, "Cancelled"),
+                (13, "Eof"),
+                (14, "LimitExceeded"),
+                (15, "Closed"),
+                (16, "StaleHandle"),
+                (17, "PathEscape"),
+                (255, "Other"),
+            ],
+            Self::DbError => &[
+                (1, "Busy"),
+                (2, "Locked"),
+                (3, "Constraint"),
+                (4, "UniqueConflict"),
+                (5, "NullViolation"),
+                (6, "RangeError"),
+                (7, "NoSpace"),
+                (8, "Io"),
+                (9, "CommitUncertain"),
+                (10, "SchemaMismatch"),
+                (11, "InvalidSql"),
+                (12, "ActiveStatements"),
+                (13, "FinalizedHandle"),
+                (14, "StaleHandle"),
+                (15, "TxAlreadyClosed"),
+                (16, "Cancelled"),
+                (17, "TimedOut"),
+                (18, "PermissionDenied"),
+                (255, "Other"),
+            ],
+            _ => &[],
+        }
+    }
+
+    /// Resolve a field on an I/O or database error type.
+    pub fn error_code(&self, field: &str) -> Option<u32> {
+        self.error_variants()
+            .iter()
+            .find_map(|&(code, name)| (name == field).then_some(code))
+    }
+
     /// Converts a built-in type symbol to its uninstantiated [`Ty`].
     pub fn from_builtin(sym: BuiltinSym, args: Vec<Ty>) -> Option<Self> {
         let arg0 = |d: Ty| args.first().cloned().unwrap_or(d);

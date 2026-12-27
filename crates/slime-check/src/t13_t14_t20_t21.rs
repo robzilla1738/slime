@@ -224,20 +224,21 @@ impl Checker<'_> {
         );
     }
 
-    /// Emits `E0332` if `ty` is or contains a redacted `Secret<T>` passed to output/formatting.
-    pub(super) fn reject_secret_output(&mut self, ty: &Ty, span: Span) {
-        let z = self.tctx.zonk(ty, true);
-        if contains_secret(self.hir, &z) {
+    /// Reports `E0332` if the resolved output type contains a redacted `Secret<T>`.
+    pub(super) fn reject_secret_output(&mut self, ty: &Ty, span: Span) -> bool {
+        if contains_secret(self.hir, ty) {
             self.diagnostics.push(
                 Diagnostic::error(format!(
                     "cannot print, log, or interpolate `Secret` value of type `{}`",
-                    z.display(self.hir)
+                    ty.display(self.hir)
                 ))
                 .with_code("E0332")
                 .with_primary(span, "redacted secret cannot enter formatted output or logs")
                 .with_help("call `.expose_secret()` explicitly only at the intended secret boundary"),
             );
+            return true;
         }
+        false
     }
 
     /// Checks `embed("relative/path")` (`T21`), rejecting absolute or escaping paths with `E0333`.

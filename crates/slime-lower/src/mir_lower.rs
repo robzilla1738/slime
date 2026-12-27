@@ -4170,28 +4170,10 @@ impl<'a> MirLowerCtx<'a> {
                     return Operand::Const(ConstValue::U32(0));
                 }
                 if let Some(Ty::TypeRef(t)) = self.check.expr_types.get(&base.id) {
+                    if let Some(code) = t.error_code(field) {
+                        return Operand::Const(ConstValue::U32(code));
+                    }
                     match t.as_ref() {
-                        Ty::IoError => {
-                            let code = match field.as_str() {
-                                "NotFound" => 1, "AlreadyExists" => 2, "PermissionDenied" => 3,
-                                "WouldBlock" => 4, "ConnectionRefused" => 5, "ConnectionReset" => 6,
-                                "NoSpace" => 7, "Io" => 8, "InvalidInput" => 9, "NotSupported" => 10,
-                                "TimedOut" => 11, "Cancelled" => 12, "Eof" => 13, "LimitExceeded" => 14,
-                                "Closed" => 15, "StaleHandle" => 16, "PathEscape" => 17, _ => 255,
-                            };
-                            return Operand::Const(ConstValue::U32(code));
-                        }
-                        Ty::DbError => {
-                            let code = match field.as_str() {
-                                "Busy" => 1, "Locked" => 2, "Constraint" => 3, "UniqueConflict" => 4,
-                                "NullViolation" => 5, "RangeError" => 6, "NoSpace" => 7, "Io" => 8,
-                                "CommitUncertain" => 9, "SchemaMismatch" => 10, "InvalidSql" => 11,
-                                "ActiveStatements" => 12, "FinalizedHandle" => 13, "StaleHandle" => 14,
-                                "TxAlreadyClosed" => 15, "Cancelled" => 16, "TimedOut" => 17,
-                                "PermissionDenied" => 18, _ => 255,
-                            };
-                            return Operand::Const(ConstValue::U32(code));
-                        }
                         Ty::RecvState(inner) if matches!(field.as_str(), "Empty" | "Closed") => {
                             let ty = self.lower_checked_ty(inner);
                             let eid = self.ensure_chan_enum(0, ty);
