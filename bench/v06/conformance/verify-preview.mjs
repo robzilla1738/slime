@@ -50,9 +50,15 @@ function verify(file) {
   assert.equal(lines.filter(line => line.startsWith("test result: 1 passed; 0 failed (")).length, 2,
     "extracted package and particle tests");
   if (version === "0.0.8") {
-    match(/^Built 8 artifact\(s\) \(release\):$/);
-    match(/^  dist\/particles\.compute\.auto\.mjs$/);
-    match(/^  dist\/particles\.compute\.auto\.d\.mts$/);
+    const files = [
+      "manifest.json", "wgsl", "wasm", "compute.mjs", "compute.d.mts",
+      "compute.auto.mjs", "compute.auto.d.mts", "compute.workers.mjs",
+      "compute.workers.d.mts", "compute.worker.mjs", "wasm.sym",
+    ].map(suffix => "  dist/particles." + suffix);
+    const {index} = match(/^Built 11 artifact\(s\) \(release\):$/);
+    assert.deepEqual(lines.slice(index + 1, index + 1 + files.length).sort(), files.sort(),
+      "incomplete installed compute artifacts");
+    assert.equal(lines.filter(line => line.startsWith("  dist/particles.")).length, files.length);
     match(/^ISOLATED_DISPATCH: PASS$/);
     match(/^broken: fail — durable mismatch at points\.7\.version after reserve:/);
     match(/^snapshot used 32 handle opens \(limit 30\)$/);
