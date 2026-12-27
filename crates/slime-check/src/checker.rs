@@ -3351,8 +3351,13 @@ impl<'a> Checker<'a> {
                     self.view_branches.finish_arm(&mut self.borrowed_views, true);
                     self.view_branches.end(&mut self.borrowed_views);
                     self.moved_locals = before_moved;
-                    for (k, v) in then_moved {
-                        self.moved_locals.entry(k).or_insert(v);
+                    // A diverging arm cannot reach the implicit else join.
+                    // Inside a loop, break and continue also have type Never
+                    // and can carry a move to a later iteration or loop exit.
+                    if then_ty != Ty::Never || !self.loops.is_empty() {
+                        for (k, v) in then_moved {
+                            self.moved_locals.entry(k).or_insert(v);
+                        }
                     }
                     Ty::Unit
                 }

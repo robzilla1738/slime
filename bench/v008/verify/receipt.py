@@ -156,6 +156,12 @@ def audit(out, binary, mode):
     compiler = digest(binary)
     purchases(out / "purchases", compiler)
     reduction(out / "reduction", binary)
+    folder = out / "contention"
+    transaction_evidence.contention(read(folder / "contention.json"), folder, compiler)
+    for stem in ("nested", "identity"):
+        for ext in ("slimerun", "slimecase"):
+            raw = (out / "redaction" / f"{stem}.{ext}").read_bytes()
+            require(len(raw) > 44 and b"SYNTHETIC_FIELD_7359" not in raw, "redaction evidence invalid")
     smoke = mode == "smoke"
     n = 12 if smoke else 1000
     incident = read(out / "incident.json")

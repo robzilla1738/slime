@@ -113,3 +113,28 @@ def dispatch(rows):
                     outcomes[rid].insert(0, "committed")
             expect(row[prefix + "observations"], values, fault + " states")
             expect(row[prefix + "transactions"], outcomes, fault + " outcomes")
+
+
+def contention(report, folder, compiler):
+    expect(report["compiler"], compiler, "contention compiler")
+    hashes([report["fault"]["first"], report["repair"]["first"]], 2)
+    buy = ["RequestStart", "4102", '{"cents":379}']
+    saved = ["ResponseSent", "4102", 201, '{"purchase":4102,"cents":379}']
+    commit = ["TxOutcome", "4102", "committed"]
+    peer = [buy, ["ResponseSent", "4102", 503, "{}"], buy, commit, saved,
+            ["RequestStart", "4102", '{"cents":380}'], ["TxOutcome", "4102", "rolled_back"],
+            ["ResponseSent", "4102", 409, "{}"], buy, commit, saved]
+    for name, subdir in (("fault", "commit"), ("repair", "rollback")):
+        row = report[name]
+        bad = name == "fault"
+        expected = [[4101, 379]] if bad else []
+        expect(row["after"], expected, "after release")
+        expect(row["final"], expected + [[4102, 379]], "after retry")
+        expect(row["peer"], report["repair"]["first"], "independent peer")
+        first = [["RequestStart", "4101", '{"cents":379}'],
+                 ["TxOutcome", "4101", "committed" if bad else "rolled_back"],
+                 ["ResponseSent", "4101", 503, "{}"]]
+        expect(row["records"], [first, peer], name)
+        archives = [sha256((folder / subdir / f"{stem}.slimerun").read_bytes()).hexdigest()
+                    for stem in ("first", "second")]
+        expect(row["archives"], archives, "contention tapes")
