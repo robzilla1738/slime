@@ -8,6 +8,12 @@ case "$mode" in
   smoke) extra=(--smoke); comparisons=12 ;;
   *) echo 'usage: bash bench/v008/qualify.sh [smoke|full]' >&2; exit 2 ;;
 esac
+parallel=${SLIME_QUALIFY_PARALLEL:-0}
+case "$parallel" in
+  0) ;;
+  1) [[ "$mode" == full ]] || { echo 'Parallel qualification requires full mode' >&2; exit 2; } ;;
+  *) echo 'SLIME_QUALIFY_PARALLEL must be 0 or 1' >&2; exit 2 ;;
+esac
 slime="$PWD/target/release/slime"
 cargo build --release --locked -p slime-cli
 export SLIME_BIN="$slime"
@@ -22,34 +28,66 @@ python3 -B bench/v008/ci/test_audit.py
 node --test apps/order_service/slime_native/http_client.test.mjs
 bash bench/v008/cases/tls.sh "$out/tls-interop" | tee "$out/tls.log"
 node tools/validate_editor.mjs
-node bench/v008/semantics/run.mjs "$slime" "$out/semantics"
-node bench/v008/editor/parity.mjs "$slime" "$comparisons" | tee "$out/editor.log"
-node bench/v008/selection/run.mjs "$slime" "$comparisons" 8401 >"$out/selection.jsonl"
-node bench/v008/conformance/run.mjs "$slime" "$out/conformance" ${extra[@]+"${extra[@]}"}
-python3 -B bench/v008/conformance/audit.py "$out/conformance" ${extra[@]+"${extra[@]}"}
-bash apps/dispatch/server/build.sh
-python3 -B apps/dispatch/server/verify.py | tee "$out/server.log"
-bash apps/dispatch/compute/build.sh
-node apps/dispatch/bundle.mjs
-node apps/dispatch/compute/verify.mjs | tee "$out/compute.log"
-python3 -B apps/dispatch/replay/reproduce.py --slime "$slime" --report "$out/incident.json"
-python3 -B bench/v008/cases/purchases/run.py --slime "$slime" --out "$out/purchases"
-if [[ "$mode" == full ]]; then
-  python3 -B bench/v007/agent_bench/run.py --cli "$slime" --mode self-test --out "$out/decoys.json"
-  SLIME="$slime" SLIME_ORDER_FAULT_INJECT=1 bash apps/order_service/slime_native/build.sh "$out/order"
-  SLIME_ORDER_BIN="$out/order/slime_order" node --test apps/order_service/slime_native/verify_connections.mjs
-  python3 -B bench/v008/cases/heap.py --slime "$slime" --out "$out/heap.json"
-  python3 -B bench/v008/cases/shop_heap.py --slime "$slime" --out "$out/shop-heap.json"
-  python3 -B bench/v008/cases/shop_schedule.py --slime "$slime" --out "$out/shop-schedule.json"
-  python3 -B bench/v008/cases/interrupted.py --slime "$slime" | tee "$out/interrupted.log"
-  python3 -B bench/v008/cases/history.py --slime "$slime" --out "$out/history.json"
-  python3 -B bench/v008/packages/verify.py "$slime"
+conformance() {
+  node bench/v008/conformance/run.mjs "$slime" "$out/conformance" ${extra[@]+"${extra[@]}"}
+  python3 -B bench/v008/conformance/audit.py "$out/conformance" ${extra[@]+"${extra[@]}"}
+}
+
+mixed_edits() {
   python3 -B bench/v008/selection/campaign.py "$slime" "$out/mixed" --jobs 3
-  for service in shop w5 dispatch; do
-    python3 -B "bench/v008/cases/$service.py" --slime "$slime"
-    python3 -B bench/v008/cases/campaign.py "$service" --slime "$slime" --jobs 2 --out "$out/$service.json"
+}
+
+services() {
+  node bench/v008/semantics/run.mjs "$slime" "$out/semantics"
+  node bench/v008/editor/parity.mjs "$slime" "$comparisons" | tee "$out/editor.log"
+  node bench/v008/selection/run.mjs "$slime" "$comparisons" 8401 >"$out/selection.jsonl"
+  if [[ "$parallel" == 0 ]]; then conformance; fi
+  bash apps/dispatch/server/build.sh
+  python3 -B apps/dispatch/server/verify.py | tee "$out/server.log"
+  bash apps/dispatch/compute/build.sh
+  node apps/dispatch/bundle.mjs
+  node apps/dispatch/compute/verify.mjs | tee "$out/compute.log"
+  python3 -B apps/dispatch/replay/reproduce.py --slime "$slime" --report "$out/incident.json"
+  python3 -B bench/v008/cases/purchases/run.py --slime "$slime" --out "$out/purchases"
+  if [[ "$mode" == full ]]; then
+    python3 -B bench/v007/agent_bench/run.py --cli "$slime" --mode self-test --out "$out/decoys.json"
+    SLIME="$slime" SLIME_ORDER_FAULT_INJECT=1 bash apps/order_service/slime_native/build.sh "$out/order"
+    SLIME_ORDER_BIN="$out/order/slime_order" node --test apps/order_service/slime_native/verify_connections.mjs
+    python3 -B bench/v008/cases/heap.py --slime "$slime" --out "$out/heap.json"
+    python3 -B bench/v008/cases/shop_heap.py --slime "$slime" --out "$out/shop-heap.json"
+    python3 -B bench/v008/cases/shop_schedule.py --slime "$slime" --out "$out/shop-schedule.json"
+    python3 -B bench/v008/cases/interrupted.py --slime "$slime" | tee "$out/interrupted.log"
+    python3 -B bench/v008/cases/history.py --slime "$slime" --out "$out/history.json"
+    python3 -B bench/v008/packages/verify.py "$slime"
+    if [[ "$parallel" == 0 ]]; then mixed_edits; fi
+    for service in shop w5 dispatch; do
+      python3 -B "bench/v008/cases/$service.py" --slime "$slime"
+      python3 -B bench/v008/cases/campaign.py "$service" --slime "$slime" --jobs 2 --out "$out/$service.json"
+    done
+    python3 -B bench/v008/cases/audit.py --slime "$slime" "$out"/{shop,w5,dispatch}.json
+  fi
+}
+
+if [[ "$parallel" == 1 ]]; then
+  # Independent correctness workloads use the same frozen compiler, with
+  # disjoint output directories. Never benchmark speed or energy in this mode.
+  conformance >"$out/conformance.log" 2>&1 &
+  conformance_pid=$!
+  mixed_edits >"$out/mixed.log" 2>&1 &
+  mixed_pid=$!
+  services >"$out/services.log" 2>&1 &
+  services_pid=$!
+  failed=0
+  for job in "$conformance_pid:conformance" "$mixed_pid:mixed" "$services_pid:services"; do
+    if ! wait "${job%%:*}"; then
+      failed=1
+      echo "Qualification failed in ${job#*:}. See $out/${job#*:}.log" >&2
+      tail -n 15 "$out/${job#*:}.log" >&2
+    fi
   done
-  python3 -B bench/v008/cases/audit.py --slime "$slime" "$out"/{shop,w5,dispatch}.json
+  if [[ "$failed" != 0 ]]; then exit 1; fi
+else
+  services
 fi
 python3 -B bench/v008/verify/receipt.py finish "$mode" "$slime" "$out"
 echo "Slime 0.0.8 $mode compiler and service checks passed"

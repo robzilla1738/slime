@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
+import os
 import platform
 import shutil
 import subprocess
@@ -50,6 +51,8 @@ def inputs(binary, mode):
         tools[name] = {"version": command(path, "--version").splitlines()[0], "sha256": digest(Path(path))}
     tools["python"] = {"version": platform.python_version(), "sha256": digest(Path(sys.executable))}
     return {
+        "parallel": os.environ.get("SLIME_QUALIFY_PARALLEL", "0"),
+        "conformance_jobs": os.environ.get("SLIME_CONFORMANCE_JOBS", "6"),
         "schema": 1, "mode": mode, "command": ["bash", "bench/v008/qualify.sh", mode],
         "revision": command("git", "rev-parse", "HEAD"),
         "tree": command("git", "rev-parse", "HEAD^{tree}"),
