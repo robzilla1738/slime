@@ -481,6 +481,22 @@ int main(int argc, char **argv) {
 #ifdef SLIME_RECORD_HEAP
     if (argc == 2) {
         assert(unsetenv("SLIME_RECORD_POLICY") == 0);
+#ifdef SLIME_CAP_DB_ACTIVE
+        if (!strcmp(argv[1], "gap.slimerun")) {
+            char *args[] = {"probe", "--record-out", argv[1]};
+            slime_runtime_record_init(3, args);
+            assert(s_rec_enabled);
+            slime_store_record_event_t ev = {
+                .event_kind = SLIME_EV_RECORD_GAP, .incomplete = true,
+                .detail = "secret_SYNTHETIC_FIELD_7359"
+            };
+            on_store_event(NULL, &ev);
+            assert(s_rec_failed && !s_rec_complete && s_rec_dropped_events == 1);
+            assert(!strcmp(s_incomplete_reason, "<REDACTED>"));
+            assert(s_frames_len == 1 && strstr(s_frames[0].json, "\"gap_kind\":\"<REDACTED>\""));
+            return 0;
+        }
+#endif
         if (!strcmp(argv[1], "windows.slimerun")) check_heap_windows();
         else if (!strcmp(argv[1], "pool.slimerun")) check_reuse();
         else if (!strcmp(argv[1], "splits.slimerun")) check_splits(argv[1]);

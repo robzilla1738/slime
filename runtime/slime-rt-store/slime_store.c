@@ -1345,8 +1345,20 @@ static void capture_table_prestate(v1_conn_t *conn, v1_tx_t *tx, const char *tab
     }
 
     uint64_t schema_ver = 0ULL, user_ver = 0ULL;
-    (void)query_u64_pragma(conn, "PRAGMA schema_version;", &schema_ver);
-    (void)query_u64_pragma(conn, "PRAGMA user_version;", &user_ver);
+    int err = query_u64_pragma(conn, "PRAGMA schema_version;", &schema_ver);
+    if (err == SLIME_DB_OK) err = query_u64_pragma(conn, "PRAGMA user_version;", &user_ver);
+    if (err != SLIME_DB_OK) {
+        /* Zero is a valid version. Never serialize it for a failed read. */
+        sqlite3_reset(ms);
+        sqlite3_clear_bindings(ms);
+        conn->in_prestate = false;
+        tx->prestate_incomplete = true;
+        emit_event(conn, SLIME_STORE_EV_RECORD_GAP, 0u, tx->self_h, 0ULL,
+                   err, conn->last_sqlite_ext_err, 0u, true, schema_ver, user_ver, 0ULL,
+                   "prestate_version_unavailable", NULL, 0u);
+        clear_conn_err(conn);
+        return;
+    }
 
     size_t rem_limit = 0u;
     if (conn->max_prestate_bytes > 0u) {
@@ -2798,7 +2810,7 @@ int slime_store_v1_begin_immediate(slime_store_handle_t conn_h, uint64_t deadlin
     }
 
     uint64_t schema_ver = 0ULL;
-    (void)query_u64_pragma(conn, "PRAGMA schema_version;", &schema_ver);
+    int schema_rc = query_u64_pragma(conn, "PRAGMA schema_version;", &schema_ver);
 
     v1_tx_t *tx = (v1_tx_t *)calloc(1, sizeof(*tx));
     if (!tx) {
@@ -2825,6 +2837,16 @@ int slime_store_v1_begin_immediate(slime_store_handle_t conn_h, uint64_t deadlin
     *out_tx = tx_h;
     emit_event(conn, SLIME_STORE_EV_HANDLE_OPEN, SLIME_DB_OP_BEGIN_TX, tx_h, 0ULL,
                SLIME_DB_OK, SQLITE_OK, 0u, false, schema_ver, 0ULL, 0ULL, "begin_immediate", NULL, 0u);
+#ifdef SLIME_STORE_RECORDING
+    if (schema_rc != SLIME_DB_OK && conn->recorder_cb) {
+        emit_event(conn, SLIME_STORE_EV_RECORD_GAP, SLIME_DB_OP_BEGIN_TX, tx_h, 0ULL,
+                   schema_rc, conn->last_sqlite_ext_err, 0u, true, 0ULL, 0ULL, 0ULL,
+                   "begin_schema_version_unavailable", NULL, 0u);
+        clear_conn_err(conn);
+    }
+#else
+    (void)schema_rc;
+#endif
     pthread_mutex_unlock(&conn->mu);
 
     fire_barrier(conn, tx_h, "after_begin");

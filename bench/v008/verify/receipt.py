@@ -260,6 +260,7 @@ def recording_policy(folder, binary):
         "fifo": (None, 0, [*pair, ("request_start", "C"), first, second, ("response_sent", "C"),
                            ("request_start", "D"), ("response_sent", "D"), ("handle_close", "D")]),
         "fifo-store": (None, 0, [*pair, first, ("tx_outcome", ""), second, end]),
+        "gap": ("<REDACTED>", 1, [("record_gap", "native")]),
         "fifo-private": ("redacted_query", 0, [*pair, first, second, end]),
         "fifo-duplicate": ("unsupported_http_overlap", 1, [*start, *abort]),
         "fifo-limit": ("http_pipeline_limit_exceeded", 2, [*start, *pending, *abort]),
@@ -301,6 +302,9 @@ def recording_policy(folder, binary):
         if name == "fifo-store":
             require(data[4]["request_scope"] == "overlap" and data[4]["outcome"] == "committed"
                     and data[4]["tx"] == (1 << 32 | 77), "missing shared transaction")
+        elif name == "gap":
+            require(header["redacted_fields"] == ["detail"] and data[0]["gap_kind"] == "<REDACTED>",
+                    "incorrect recording gap redaction")
         elif name == "fifo-private":
             require(set(header["redacted_fields"]) == {"query", "raw_body"}
                     and data[2]["path"] == data[4]["body"] == "<REDACTED>"

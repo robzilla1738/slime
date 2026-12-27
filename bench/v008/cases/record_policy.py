@@ -139,6 +139,13 @@ def check(slime, out):
     assert shared["complete"] and not shared["reconciled"] and shared["ambiguous_transaction_ownership"]
     assert [e["request_id"] for e in shared["timeline"] if e["kind"] == "tx_outcome"] == [""]
 
+    gap = out / "gap.slimerun"
+    subprocess.run([test, gap.name], cwd=out, check=True, timeout=10)
+    header, _ = inspect(gap)
+    info = inspect_cli(slime, gap)
+    assert not info["complete"] and not info["reconciled"] and info["gap_count"]
+    assert header["incomplete_reason"] == "<REDACTED>" and header["redacted_fields"] == ["detail"]
+
     for name, reason in {
         "duplicate": "unsupported_http_overlap",
         "private": "redacted_query",

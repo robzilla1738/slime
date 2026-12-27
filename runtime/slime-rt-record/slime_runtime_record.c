@@ -1958,12 +1958,6 @@ static void on_store_event(void *ctx, const slime_store_record_event_t *ev) {
         || ev->event_kind == SLIME_EV_RECORD_GAP) {
         s_rec_failed = 1;
     }
-    if (ev->event_kind == SLIME_EV_RECORD_GAP || ev->incomplete) {
-        s_rec_complete = 0;
-        s_rec_dropped_events++;
-        strncpy(s_incomplete_reason, ev->detail ? ev->detail : "store_record_gap", sizeof(s_incomplete_reason) - 1u);
-    }
-
     uint64_t seq = s_rec_seq;
     uint64_t ns = mono_ns();
     uint64_t handle = ev->stmt ? ev->stmt : (ev->tx ? ev->tx : ev->conn);
@@ -1981,6 +1975,14 @@ static void on_store_event(void *ctx, const slime_store_record_event_t *ev) {
         record_redacted_field_locked("detail", 6u);
         safe_detail = "<REDACTED>";
         dlen = strlen(safe_detail);
+    }
+
+    if (ev->event_kind == SLIME_EV_RECORD_GAP || ev->incomplete) {
+        s_rec_complete = 0;
+        s_rec_dropped_events++;
+        /* The archive header must follow the same policy as the frame. */
+        snprintf(s_incomplete_reason, sizeof(s_incomplete_reason), "%s",
+                 ev->detail ? safe_detail : "store_record_gap");
     }
 
     json_buf frame = {0}, *mem = &frame;
