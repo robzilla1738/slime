@@ -483,6 +483,10 @@ def audit(out, binary, mode):
     command(sys.executable, "-B", BENCH / "cases/purchases/audit_cancellation.py",
             "--slime", binary, "--out", out / "purchases-cancel")
     smoke = mode == "smoke"
+    history = command(sys.executable, "-B", BENCH / "editor/distinct.py", binary,
+                      out / "distinct.jsonl", "--verify", *(["--smoke"] if smoke else []))
+    transaction_evidence.expect(read(out / "distinct.json"), json.loads(history),
+                                "distinct editor replay")
     require((out / "context-history.log").read_text().splitlines() == [
         f"{target} {6 if smoke else 500} distinct CLI, MCP and definition checks passed"
         for target in ("native", "web")], "incomplete target-specific context history")

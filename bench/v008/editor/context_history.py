@@ -12,9 +12,9 @@ from context_test import package
 
 
 @contextmanager
-def session(binary, mode):
+def session(binary, mode, publications=None, timeout=180):
     with Popen([binary, mode], stdin=PIPE, stdout=PIPE) as proc:
-        deadline = Timer(180, proc.kill)
+        deadline = Timer(timeout, proc.kill)
         deadline.start()
 
         def send(method, params, number=None):
@@ -40,12 +40,15 @@ def session(binary, mode):
                     assert proc.stdout.readline() == b"\r\n"
                     response = json.loads(proc.stdout.read(length))
                 if response.get("method") == "textDocument/publishDiagnostics":
-                    assert not response["params"]["diagnostics"], response
+                    if publications is None:
+                        assert not response["params"]["diagnostics"], response
+                    else:
+                        publications.append(response["params"])
                     continue
                 assert response["id"] == number and "result" in response, response
                 return response["result"]
         try:
-            yield send
+            yield send, proc.pid
             if mode == "lsp":
                 send("shutdown", {}, -1)
                 send("exit", {})
@@ -62,7 +65,7 @@ def run(binary, root, target, count):
     doc = entry / "lib.slime"
     seed = 0xA8100 if target == "native" else 0xB8100
     seen = set()
-    with session(binary, "mcp") as mcp, session(binary, "lsp") as lsp:
+    with session(binary, "mcp") as (mcp, _), session(binary, "lsp") as (lsp, _):
         lsp("initialize", dict(rootUri=entry.as_uri(), capabilities={},
                                initializationOptions=dict(slimeCompileTarget=target)), 0)
         lsp("initialized", {})

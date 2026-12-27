@@ -288,3 +288,56 @@ The clocks overlap. A p95 over 20 ms for comment changes, 30 ms for private
 diagnostics or 250 ms through the watched test result fails the check.
 The verifier also flags a 2 GiB excess or growth of 10% or more. These are
 within-session quantiles. A single session cannot show run-to-run variance.
+
+## Distinct edits in one running session
+
+Build the editor highlighter as in the disk-save check. Then run the
+following from the repository root, with Node 24+ on PATH.
+
+```sh
+python3 -B bench/v008/editor/distinct.py target/release/slime target/distinct-smoke.jsonl --smoke
+python3 -B bench/v008/editor/distinct.py target/release/slime target/distinct.jsonl
+python3 -B bench/v008/editor/distinct.py target/release/slime target/distinct.jsonl --verify
+python3 -B bench/v008/editor/context_history.py target/release/slime
+```
+
+Use fresh output paths. Smoke performs 100 edits and nine deliberate
+evidence mutations. The long session changes a small package 10,000
+times, including 1,000 unresolved calls and their repairs. The signature
+change updates twelve callers. Generated arguments, renames, comments,
+private edits and logical reverts all have unique source text. The driver
+keeps the editor, watcher and language server alive. It records the time
+through both the HTTP save and the watcher result. A second clock measures
+a full-text language server update through the symbol request, including
+diagnostic delivery. Neither clock includes the independent cold CLI check,
+which uses a fresh directory and cache at every step.
+
+The verifier reconstructs the sources, checks reported errors and clean
+repairs, rejects stale generations and duplicate revisions, and compares
+the same ten early and ten late checkpoints used by the F100 checks. It
+reports p95 against the applicable thresholds. It cannot establish process
+independence, replicate the large F100 corpus or qualify a platform. Keep
+the separate large-fixture checks. The target-specific context history
+runs 500 other edits per target with fresh CLI lookup, persistent MCP and
+definition requests for local and imported symbols. Pass `--smoke` for
+six edits per target.
+
+### Separate disk timing investigation
+
+Use a fresh path for the per-write log and keep this instrumented run
+separate from the performance decision. The preload runs only in the
+editor server. It times staging, writing, flushing, verification and
+rename. Every original operation still executes synchronously, including
+the real file sync.
+
+```sh
+SLIME_SAVE_PHASES="$PWD/target/storage.jsonl" \
+  NODE_OPTIONS="--import=$PWD/bench/v008/editor/save-phases.mjs" \
+  node bench/v06/editor-save.mjs target/release/slime 1000 250 >target/diagnostic.jsonl
+node bench/v008/editor/save-breakdown.mjs target/release/slime target/diagnostic.jsonl target/storage.jsonl
+```
+
+The analysis joins each changed save to a completed rename, requires
+the two diagnostic control writes, and reports how many slow saves
+spent over half their wall time inside file sync. The intervals overlap
+other activity. Never sum the watcher, HTTP and file times.
