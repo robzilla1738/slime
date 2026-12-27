@@ -116,7 +116,16 @@ try {
     // summing overlapping clocks or treating the HTTP path as sequential.
     const phases = {settle: event.settle_ms, refresh: event.refresh_ms, patch: event.patch_ms,
       execute: event.execute_ms, reconcile: event.reconcile_ms};
-    return {elapsed, phases, incremental: !!event.incremental, wakeup: event.wakeup, revision: event.revision};
+    if (event.vnode_refresh) {
+      const {changed, identity_ms, acquire_ms, register_ms} = event.vnode_refresh;
+      assert(Number.isSafeInteger(changed) && changed >= 0);
+      for (const ms of [identity_ms, acquire_ms, register_ms]) assert(Number.isFinite(ms) && ms >= 0);
+      // Only the initial refresh is timed. Acquisition is wall time, even
+      // when the watcher opens several replaced files in parallel.
+      assert(identity_ms + acquire_ms + register_ms <= phases.refresh + .001);
+      Object.assign(phases, {identity: identity_ms, acquire: acquire_ms, register: register_ms});
+    }
+    return {elapsed, phases, replacements: event.vnode_refresh?.changed, incremental: !!event.incremental, wakeup: event.wakeup, revision: event.revision};
   }
 
   const initialCheck = await check(baseline, started);
@@ -155,7 +164,7 @@ try {
     console.log(JSON.stringify({
       round, kind, edit: step.name, source: step.id, generation: observed ? generation : undefined,
       version, observed: observed?.revision, incremental: observed?.incremental, wakeup: observed?.wakeup,
-      ms, httpMs: response.elapsed, checkMs: observed?.elapsed, phasesMs: observed?.phases,
+      ms, httpMs: response.elapsed, checkMs: observed?.elapsed, phasesMs: observed?.phases, refreshedPaths: observed?.replacements,
     }));
   }
 

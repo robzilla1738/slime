@@ -1,7 +1,7 @@
 //! A vnode subscription uses the same descriptor as its source reader.
 //! Update only replaced inodes. Keeping unrelated registrations in place
 //! preserves pending events while the editor saves several files.
-use super::{identity, Inputs, SourceHandle};
+use super::{identity, Inputs, Refresh, SourceHandle, VnodeRefresh};
 use nix::errno::Errno;
 use nix::sys::event::{EvFlags, EventFilter, FilterFlag, KEvent, Kqueue};
 use nix::sys::resource::{getrlimit, Resource};
@@ -15,6 +15,9 @@ pub(super) fn file_budget() -> usize {
     // descriptors. Unsubscribed files still take part in full snapshots.
     getrlimit(Resource::RLIMIT_NOFILE).map_or(96, |(soft, _)| (soft as usize).saturating_sub(32))
 }
+
+const OPEN_WIDTH: usize = 4;
+type Replacement = (usize, Option<(u64, u64)>);
 
 struct Entry {
     path: PathBuf,
@@ -78,44 +81,93 @@ impl Notifications {
         self.files.clear();
     }
 
-    pub(super) fn refresh(&mut self, inputs: &Inputs) {
-        let Some(queue) = &self.watcher else { return };
-        for (index, entry) in self.files.iter_mut().enumerate() {
-            let path = &entry.path;
-            let current = identity(path);
-            if entry.handle.as_ref().map(|file| file.identity) == current {
-                continue;
-            }
-            if let Some(old) = entry.handle.take() {
-                let remove = registration(old.file.as_raw_fd(), index, EvFlags::EV_DELETE);
-                let _ = queue.kevent(&[remove], &mut [], None);
-            }
-            let Some(id) = current else { continue };
-            let handle = inputs
+    fn acquire(
+        &self,
+        inputs: &Inputs,
+        group: &[Replacement],
+    ) -> [Option<Arc<SourceHandle>>; OPEN_WIDTH] {
+        let files = &self.files;
+        let acquire = |&(index, current): &Replacement| {
+            let id = current?;
+            let path = &files[index].path;
+            inputs
                 .resident(path)
                 .map(|(handle, _)| handle)
-                .or_else(|| SourceHandle::open(path).map(Arc::new));
-            let Some(handle) = handle.filter(|h| h.identity == id) else {
-                continue;
-            };
-            let add = registration(
-                handle.file.as_raw_fd(),
-                index,
-                EvFlags::EV_ADD | EvFlags::EV_CLEAR,
-            );
-            if queue.kevent(&[add], &mut [], None).is_err() {
-                self.disable();
-                return;
+                .or_else(|| SourceHandle::open(path).map(Arc::new))
+                .filter(|handle| handle.identity == id)
+        };
+        let mut handles = std::array::from_fn(|_| None);
+        if group.len() == 1 || group.iter().all(|&(i, _)| files[i].handle.is_none()) {
+            for (slot, change) in handles.iter_mut().zip(group) {
+                *slot = acquire(change);
             }
-            entry.handle = Some(handle);
+        } else {
+            std::thread::scope(|scope| {
+                let mut jobs = Vec::new();
+                for (slot, change) in group.iter().enumerate().skip(1) {
+                    match std::thread::Builder::new().spawn_scoped(scope, move || acquire(change)) {
+                        Ok(job) => jobs.push((slot, job)),
+                        Err(_) => handles[slot] = acquire(change),
+                    }
+                }
+                handles[0] = acquire(&group[0]);
+                for (slot, job) in jobs {
+                    handles[slot] = job.join().expect("watch replacement worker");
+                }
+            });
         }
+        handles
+    }
+
+    pub(super) fn refresh(&mut self, inputs: &Inputs) -> Option<VnodeRefresh> {
+        let queue = self.watcher.as_ref()?;
+        let mut stats = VnodeRefresh::default();
+        let scan = Instant::now();
+        let mut changes = Vec::new();
+        for (index, entry) in self.files.iter().enumerate() {
+            let current = identity(&entry.path);
+            if entry.handle.as_ref().map(|h| h.identity) != current {
+                changes.push((index, current));
+            }
+        }
+        stats.identity = scan.elapsed();
+        stats.changed = changes.len();
+
+        // Independent replacements can block on the first open. Keep the
+        // single-save path inline and bound extra descriptors and workers.
+        for group in changes.chunks(OPEN_WIDTH) {
+            let start = Instant::now();
+            let handles = self.acquire(inputs, group);
+            stats.acquire += start.elapsed();
+            let register = Instant::now();
+            for (&(index, _), handle) in group.iter().zip(handles) {
+                let entry = &mut self.files[index];
+                if let Some(old) = entry.handle.take() {
+                    let remove = registration(old.file.as_raw_fd(), index, EvFlags::EV_DELETE);
+                    let _ = queue.kevent(&[remove], &mut [], None);
+                }
+                let Some(handle) = handle else { continue };
+                let add = registration(
+                    handle.file.as_raw_fd(),
+                    index,
+                    EvFlags::EV_ADD | EvFlags::EV_CLEAR,
+                );
+                if queue.kevent(&[add], &mut [], None).is_err() {
+                    self.disable();
+                    return None;
+                }
+                entry.handle = Some(handle);
+            }
+            stats.register += register.elapsed();
+        }
+        Some(stats)
     }
 
     pub(crate) fn receive(
         &mut self,
         inputs: &Inputs,
         timeout: Duration,
-    ) -> (&'static str, Option<PathBuf>, Instant) {
+    ) -> (&'static str, Option<PathBuf>, Instant, Refresh) {
         let mut hint = None;
         let mut wakeup = "poll";
         if let Some(queue) = &self.watcher {
@@ -140,8 +192,16 @@ impl Notifications {
             std::thread::sleep(timeout);
         }
         let detected = Instant::now();
-        self.refresh(inputs);
-        (wakeup, hint, detected)
+        let vnodes = self.refresh(inputs);
+        (
+            wakeup,
+            hint,
+            detected,
+            Refresh {
+                elapsed: detected.elapsed(),
+                vnodes,
+            },
+        )
     }
 }
 
@@ -169,7 +229,10 @@ impl Directories {
 
         let mut cache = self.0.lock().ok()?;
         let current = identity(path)?;
-        if cache.get(path).is_none_or(|entry| entry.identity != current) {
+        if cache
+            .get(path)
+            .is_none_or(|entry| entry.identity != current)
+        {
             cache.remove(path);
             if cache.len() >= file_budget().saturating_sub(files).min(128) {
                 return None;
@@ -180,7 +243,13 @@ impl Directories {
             if (meta.st_dev as u64, meta.st_ino) != current {
                 return None;
             }
-            cache.insert(path.to_owned(), Directory { stream, identity: current });
+            cache.insert(
+                path.to_owned(),
+                Directory {
+                    stream,
+                    identity: current,
+                },
+            );
         }
         let mut entries = Vec::new();
         for item in cache.get_mut(path)?.stream.iter() {
@@ -195,4 +264,52 @@ impl Directories {
         }
         (identity(path) == Some(current)).then_some(entries)
     }
+}
+
+#[test]
+fn rearm_simultaneous_replacements_before_reconciling() {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("slime-watch-group-{}", std::process::id()));
+    fs::create_dir(&root).expect("exclusive fixture");
+    let mut inputs = Inputs::default();
+    for i in 0..10 {
+        let path = root.join(format!("{i}.slime"));
+        fs::write(&path, "// original").expect("initial source");
+        inputs.track(path);
+    }
+    inputs.open_sources();
+    let mut watcher = Notifications::new(&inputs);
+    let mut expected = inputs.files.clone();
+    for (i, (path, hash)) in expected.iter_mut().enumerate() {
+        // Span multiple worker groups with an unchanged inode, one
+        // identical replacement, and eight files with differing bytes.
+        if i == 0 {
+            continue;
+        }
+        let text = if i == 1 {
+            "// original".to_owned()
+        } else {
+            format!("// saved {i}")
+        };
+        let stage = root.join("stage");
+        fs::write(&stage, &text).expect("stage replacement");
+        fs::rename(&stage, path).expect("publish replacement");
+        *hash = Some(blake3::hash(text.as_bytes()));
+    }
+    let change = watcher.wait(&inputs, false);
+    assert_eq!(change.wakeup, "notification");
+    assert_eq!(
+        change.refresh.vnodes.expect("active vnode watcher").changed,
+        9
+    );
+    assert_eq!(change.files, expected);
+    for path in expected.keys() {
+        assert_eq!(watcher.watched_identity(path), identity(path));
+    }
+    inputs.files = expected;
+    fs::write(root.join("1.slime"), "// second edit").expect("second edit");
+    let next = watcher.wait(&inputs, false);
+    assert_eq!(next.wakeup, "notification");
+    assert_eq!(next.files, inputs.snapshot());
+    fs::remove_dir_all(root).expect("clean fixture");
 }

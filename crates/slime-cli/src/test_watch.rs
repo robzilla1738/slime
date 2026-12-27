@@ -1,7 +1,7 @@
 //! Resident check and test runner. Reconcile the input digest before publishing results.
 //! A revision with unrecognized changes goes through normal package compilation.
 use crate::commands::{json_escape, TestProgram};
-use crate::source_watch::{revision, Change, Inputs, Notifications, Snapshot};
+use crate::source_watch::{revision, Change, Inputs, Notifications, Refresh, Snapshot};
 use slime_diagnostics::FileId;
 use slime_mir::Span;
 use slime_pkg::Manifest;
@@ -86,6 +86,18 @@ fn requested() -> Result<bool, String> {
     }
 }
 
+fn refresh_fields(refresh: &Refresh) -> String {
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    let mut fields = format!(r#""refresh_ms":{:.3}"#, ms(refresh.elapsed));
+    if let Some(v) = &refresh.vnodes {
+        fields.push_str(&format!(
+            r#","vnode_refresh":{{"changed":{},"identity_ms":{:.6},"acquire_ms":{:.6},"register_ms":{:.6}}}"#,
+            v.changed, ms(v.identity), ms(v.acquire), ms(v.register)
+        ));
+    }
+    fields
+}
+
 impl Mode {
     fn wait(self, notifications: &mut Option<Notifications>, inputs: &Inputs) -> Result<Option<Change>, String> {
         if self != Self::Stdin {
@@ -99,7 +111,7 @@ impl Mode {
         Ok(Some(Change {
             files: inputs.snapshot(),
             wakeup: "stdin",
-            refresh_ms: 0.0,
+            refresh: Refresh::default(),
             settle_ms: start.elapsed().as_secs_f64() * 1000.0,
         }))
     }
@@ -121,10 +133,10 @@ pub(crate) fn run<P: Revision>(
     let mut retry = 100;
     // Each wake belongs to one attempt. A superseded build or error retry
     // must never report the previous edit's notification and patch costs.
-    let mut pending = Some(("startup", 0.0, 0.0, 0.0));
+    let mut pending = Some(("startup", 0.0, Refresh::default(), 0.0));
     loop {
-        let (wakeup, mut settle_ms, refresh_ms, patch_ms) =
-            pending.take().unwrap_or(("retry", 0.0, 0.0, 0.0));
+        let (wakeup, mut settle_ms, refresh, patch_ms) =
+            pending.take().unwrap_or(("retry", 0.0, Refresh::default(), 0.0));
         let start = Instant::now();
         let incremental = resident.is_some();
         let before = previous.as_ref().map(|inputs| revision(&inputs.snapshot()));
@@ -163,7 +175,7 @@ pub(crate) fn run<P: Revision>(
                     if !requested()? {
                         return Ok(0);
                     }
-                    pending = Some(("stdin", 0.0, 0.0, 0.0));
+                    pending = Some(("stdin", 0.0, Refresh::default(), 0.0));
                     continue;
                 }
                 if let (Some(w), Some(inputs)) = (&mut notifications, &previous) {
@@ -205,8 +217,9 @@ pub(crate) fn run<P: Revision>(
             if program.inputs().snapshot() == program.inputs().files {
                 generation += 1;
                 if json {
+                    let refresh = refresh_fields(&refresh);
                     println!(
-                        r#"{{"event":"error","generation":{generation},"observed_revision":"{id}","file":"{}","incremental":true,"wakeup":"{wakeup}","settle_ms":{settle_ms:.3},"refresh_ms":{refresh_ms:.3},"patch_ms":{patch_ms:.3},"diagnostics":{message}}}"#,
+                        r#"{{"event":"error","generation":{generation},"observed_revision":"{id}","file":"{}","incremental":true,"wakeup":"{wakeup}","settle_ms":{settle_ms:.3},{refresh},"patch_ms":{patch_ms:.3},"diagnostics":{message}}}"#,
                         json_escape(file)
                     );
                 } else {
@@ -231,9 +244,10 @@ pub(crate) fn run<P: Revision>(
             generation += 1;
             if json {
                 let verify_ms = verify.elapsed().as_secs_f64() * 1000.0;
+                let refresh = refresh_fields(&refresh);
                 let body = summary.strip_prefix('{').ok_or("missing test summary")?;
                 println!(
-                    r#"{{"event":"{event}","generation":{generation},"revision":"{id}","incremental":{incremental},"wakeup":"{wakeup}","settle_ms":{settle_ms:.3},"refresh_ms":{refresh_ms:.3},"patch_ms":{patch_ms:.3},"execute_ms":{execute_ms:.3},"reconcile_ms":{verify_ms:.3},{body}"#
+                    r#"{{"event":"{event}","generation":{generation},"revision":"{id}","incremental":{incremental},"wakeup":"{wakeup}","settle_ms":{settle_ms:.3},{refresh},"patch_ms":{patch_ms:.3},"execute_ms":{execute_ms:.3},"reconcile_ms":{verify_ms:.3},{body}"#
                 );
             }
         }
@@ -251,7 +265,7 @@ pub(crate) fn run<P: Revision>(
         pending = Some((
             change.wakeup,
             change.settle_ms,
-            change.refresh_ms,
+            change.refresh,
             patch.elapsed().as_secs_f64() * 1000.0,
         ));
     }

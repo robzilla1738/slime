@@ -428,12 +428,26 @@ pub(crate) fn revision(files: &Snapshot) -> blake3::Hash {
     hash.finalize()
 }
 
+#[derive(Default)]
+pub(crate) struct Refresh {
+    pub elapsed: Duration,
+    pub vnodes: Option<VnodeRefresh>,
+}
+
+#[derive(Default)]
+pub(crate) struct VnodeRefresh {
+    pub changed: usize,
+    pub identity: Duration,
+    pub acquire: Duration,
+    pub register: Duration,
+}
+
 pub(crate) struct Change {
     pub files: Snapshot,
     pub wakeup: &'static str,
     pub settle_ms: f64,
     // Subset of settle_ms spent rearming paths after the wakeup, before hashing.
-    pub refresh_ms: f64,
+    pub refresh: Refresh,
 }
 
 #[cfg(target_os = "macos")]
@@ -535,7 +549,7 @@ impl Notifications {
         &mut self,
         inputs: &Inputs,
         timeout: Duration,
-    ) -> (&'static str, Option<PathBuf>, Instant) {
+    ) -> (&'static str, Option<PathBuf>, Instant, Refresh) {
         // A notification without a usable path still woke the watcher.
         let (wakeup, hint) = if self.watcher.is_some() {
             match self.events.recv_timeout(timeout) {
@@ -552,7 +566,7 @@ impl Notifications {
         };
         let detected = Instant::now();
         self.refresh(inputs);
-        (wakeup, hint, detected)
+        (wakeup, hint, detected, Refresh { elapsed: detected.elapsed(), vnodes: None })
     }
 
     #[cfg(all(test, unix))]
@@ -597,8 +611,7 @@ impl Notifications {
     pub(crate) fn wait(&mut self, inputs: &Inputs, check_only: bool) -> Change {
         loop {
             let timeout = if self.watcher.is_some() { 250 } else { 120 };
-            let (wakeup, hint, detected) = self.receive(inputs, Duration::from_millis(timeout));
-            let refresh_ms = detected.elapsed().as_secs_f64() * 1000.0;
+            let (wakeup, hint, detected, refresh) = self.receive(inputs, Duration::from_millis(timeout));
             // Only diagnostics may speculate on a single path. The caller
             // reconciles every input before publishing and discards the
             // speculative program if another edit landed or an event was lost.
@@ -618,7 +631,7 @@ impl Notifications {
                 return Change {
                     files,
                     wakeup,
-                    refresh_ms,
+                    refresh,
                     settle_ms: detected.elapsed().as_secs_f64() * 1000.0,
                 };
             }
