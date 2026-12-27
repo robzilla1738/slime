@@ -139,6 +139,64 @@ static void check_prefixes(void) {
 }
 #endif
 
+static void push_test_json(const char *text) {
+    size_t n = strlen(text);
+    json_buf frame = {.data = strdup(text), .len = n, .cap = n + 1};
+    assert(frame.data);
+    push_frame_locked(1, &frame);
+}
+
+/* Exercise publication, spill, abandonment and the exact byte boundary
+ * without invoking the archive writer or allocating a second frame array. */
+static void check_frame_storage(void) {
+    json_buf first = {0};
+    begin_event(&first, 1, "HandleOpen", 1, 1, 0);
+    json_text(&first, "{}");
+    finish_handle_event_locked(&first, 1, "first");
+    assert(s_frames_len == 1 && !s_frames[0].borrowed);
+    char *saved = strdup(s_frames[0].json);
+    assert(saved && s_tail.cap > 512);
+    char *tail = s_tail.data;
+
+    json_buf failed = {0};
+    begin_event(&failed, 1, "HandleOpen", 2, 1, 0);
+    assert(failed.borrowed && failed.data == tail);
+    assert(!json_reserve(&failed, SIZE_MAX) && !json_finish(&failed));
+    assert(s_tail.data == tail && !strcmp(s_frames[0].json, saved));
+
+    json_buf next = {0};
+    begin_event(&next, 1, "HandleOpen", 2, 1, 0);
+    json_text(&next, "{}");
+    finish_handle_event_locked(&next, 1, "next");
+    assert(s_frames_len == 2 && s_frames[1].borrowed && s_frames[1].json == tail);
+    assert(strstr(s_frames[1].json, "\"request_id\":\"next\""));
+    json_buf spill = {0};
+    begin_event(&spill, 1, "HandleOpen", 3, 1, 0);
+    assert(spill.borrowed);
+    size_t len = spill.len;
+    char *original = spill.data;
+    assert(json_reserve(&spill, spill.cap));
+    assert(!spill.borrowed && !memcmp(spill.data, original, len));
+    json_text(&spill, "{}");
+    finish_handle_event_locked(&spill, 1, "spill");
+    assert(s_frames_len == 3 && !s_frames[2].borrowed);
+    assert(!strcmp(s_frames[0].json, saved));
+    free(saved);
+
+    size_t prior = s_rec_bytes;
+    tail = s_tail.data;
+    s_frame_budget = prior + 23;
+    json_buf rejected = s_tail;
+    json_text(&rejected, "{}");
+    assert(json_finish(&rejected));
+    push_frame_locked(1, &rejected);
+    assert(s_frames_len == 3 && s_rec_bytes == prior && s_frame_full);
+    assert(!s_rec_complete && s_rec_dropped_events == 1 && s_rec_dropped_bytes == 24);
+    assert(s_tail.data == tail);
+    on_exit_flush();
+    assert(!s_frames && !s_tail.cap && !s_tail.data);
+}
+
 static void check_json(void) {
     const char bytes[] = "text\0API_KEY";
     assert(matches_deny_rule(bytes, sizeof(bytes) - 1u));
@@ -478,6 +536,10 @@ static void check_keepalive(const char *output, int pipelined) {
 
 #endif
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "frame-storage")) {
+        check_frame_storage();
+        return 0;
+    }
 #ifdef SLIME_RECORD_HEAP
     if (argc == 2) {
         assert(unsetenv("SLIME_RECORD_POLICY") == 0);
@@ -524,8 +586,8 @@ int main(int argc, char **argv) {
      * omitted frame, including its 22-byte prefix. A fresh initialization
      * below must restore both budgets and clear the overflow state. */
     assert(parse_policy("max_ring_events = 0"));
-    push_frame_locked(1, strdup("{}"), 2);
-    push_frame_locked(1, strdup("[1]"), 3);
+    push_test_json("{}");
+    push_test_json("[1]");
     assert(s_frame_full && !s_rec_complete && !strcmp(s_incomplete_reason, "ring_overflow"));
     assert(!s_frames_len && !s_frames_cap && !s_rec_bytes);
     assert(s_rec_dropped_events == 2 && s_rec_dropped_bytes == 49);
@@ -536,13 +598,13 @@ int main(int argc, char **argv) {
     slime_runtime_record_init(3, args);
     assert(s_rec_enabled);
     assert(parse_policy("max_bytes = 48"));
-    push_frame_locked(1, strdup("{}"), 2);
-    push_frame_locked(1, strdup("{}"), 2);
+    push_test_json("{}");
+    push_test_json("{}");
     assert(s_rec_complete && s_rec_bytes == 48 && s_frames_len == 2);
 
     s_frame_budget = 72;
-    push_frame_locked(1, strdup("[1]"), 3);
-    push_frame_locked(1, strdup("{}"), 2);
+    push_test_json("[1]");
+    push_test_json("{}");
     assert(!s_rec_complete && s_rec_bytes == 48 && s_frames_len == 2);
     assert(s_rec_dropped_bytes == 49 && s_rec_dropped_events == 2);
 

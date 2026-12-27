@@ -122,6 +122,7 @@ def check(slime, out):
                     "-DSLIME_CAP_DB_ACTIVE", "-DSLIME_STORE_RECORDING", "-I", store,
                     source, store / "slime_store.c", "-lsqlite3", "-o", test], check=True)
     subprocess.run([test], cwd=out, check=True, timeout=10)
+    subprocess.run([test, "frame-storage"], cwd=out, check=True, timeout=10)
 
     subprocess.run([test, "windows.slimerun"], cwd=out, check=True, timeout=10)
     subprocess.run([test, "pool.slimerun"], cwd=out, check=True, timeout=10)

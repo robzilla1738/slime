@@ -36,11 +36,13 @@
 #define SLIME_REC_MAX_CONNS 64u
 #define SLIME_REC_HTTP_CAP (64u * 1024u)
 
-/* One private JSON buffer per frame. No stdio stream or per-field locking.
+/* Frame builders run serially under s_rec_mu. A new frame can borrow the
+ * unused tail of an earlier allocation. Published bytes never move.
  * A failed append poisons the entire frame, never a shorter valid history. */
 typedef struct {
     char *data;
     size_t len, cap;
+    int borrowed;
     enum { JSON_OK, JSON_OOM, JSON_BAD_SNAPSHOT } failed;
 } json_buf;
 
@@ -52,8 +54,14 @@ static int json_reserve(json_buf *b, size_t n) {
     size_t cap = b->cap ? b->cap : 512;
     while (cap < need && cap <= SIZE_MAX / 2) cap *= 2;
     if (cap < need) cap = need;
-    char *data = realloc(b->data, cap);
+    /* A borrowed tail need not be a power of two and cannot be resized.
+     * Spill into private storage without modifying earlier frames. */
+    char *data = b->borrowed ? malloc(cap) : realloc(b->data, cap);
     if (!data) { b->failed = JSON_OOM; return 0; }
+    if (b->borrowed) {
+        memcpy(data, b->data, b->len);
+        b->borrowed = 0;
+    }
     b->data = data;
     b->cap = cap;
     return 1;
@@ -106,20 +114,23 @@ static void json_format(json_buf *b, const char *format, ...) {
 
 static char *json_finish(json_buf *b) {
     if (!json_reserve(b, 0)) {
-        free(b->data);
+        if (!b->borrowed) free(b->data);
         return NULL;
     }
     b->data[b->len] = '\0';
     return b->data;
 }
 
-static uint64_t fnv1a64(const uint8_t *data, size_t len) {
-    uint64_t h = 0xcbf29ce484222325ULL;
+static uint64_t fnv1a64_update(uint64_t h, const uint8_t *data, size_t len) {
     for (size_t i = 0; i < len; i++) {
         h ^= (uint64_t)data[i];
         h *= 0x00000100000001b3ULL;
     }
     return h;
+}
+
+static uint64_t fnv1a64(const uint8_t *data, size_t len) {
+    return fnv1a64_update(0xcbf29ce484222325ULL, data, len);
 }
 
 #ifdef SLIME_CAP_DB_ACTIVE
@@ -171,6 +182,7 @@ static const char *const k_mandatory_deny[] = {
 typedef struct {
     uint64_t seq;
     uint16_t kind;
+    int borrowed;
     char *json;
     size_t len;
 } rec_frame_t;
@@ -405,6 +417,7 @@ static char **s_redacted_fields = NULL;
 static size_t s_redacted_len = 0u;
 static size_t s_redacted_cap = 0u;
 
+static json_buf s_tail; /* borrows storage owned by a retained frame */
 static rec_frame_t *s_frames = NULL;
 static size_t s_frames_len = 0u;
 static size_t s_frames_cap = 0u;
@@ -917,7 +930,8 @@ static void write_slmb_tables_json_locked(json_buf *mem, const uint8_t *p, size_
 }
 #endif
 
-static void push_frame_locked(uint16_t kind, char *json, size_t len) {
+static void push_frame_locked(uint16_t kind, const json_buf *frame) {
+    size_t len = frame->len;
     /* Match the portable recorder: payload plus the 22-byte frame header.
      * Once over budget, retain only the contiguous prefix of the history. */
     size_t frame_bytes = len + 22u;
@@ -934,7 +948,7 @@ static void push_frame_locked(uint16_t kind, char *json, size_t len) {
     if (s_frame_full) {
         s_rec_dropped_events++;
         s_rec_dropped_bytes += (uint64_t)frame_bytes;
-        free(json);
+        if (!frame->borrowed) free(frame->data);
         return;
     }
     if (s_frames_len == s_frames_cap) {
@@ -947,7 +961,7 @@ static void push_frame_locked(uint16_t kind, char *json, size_t len) {
             s_rec_dropped_events++;
             s_rec_dropped_bytes += (uint64_t)frame_bytes;
             strncpy(s_incomplete_reason, "recorder_oom", sizeof(s_incomplete_reason) - 1u);
-            free(json);
+            if (!frame->borrowed) free(frame->data);
             return;
         }
         s_frames = nf;
@@ -955,7 +969,13 @@ static void push_frame_locked(uint16_t kind, char *json, size_t len) {
     }
     s_frames[s_frames_len].seq = s_rec_seq++;
     s_frames[s_frames_len].kind = kind;
-    s_frames[s_frames_len].json = json;
+    s_frames[s_frames_len].json = frame->data;
+    s_frames[s_frames_len].borrowed = frame->borrowed;
+    /* Include the terminator in the reservation, never in the wire size.
+     * Commit the borrowed range only once the frame is accepted. */
+    size_t spare = frame->cap - len - 1u;
+    if (frame->borrowed || spare > s_tail.cap)
+        s_tail = (json_buf){.data = frame->data + len + 1u, .cap = spare, .borrowed = 1};
     s_frames[s_frames_len].len = len;
     s_frames_len++;
     s_rec_bytes += frame_bytes;
@@ -1081,18 +1101,14 @@ static void flush_archive_locked(void) {
 
     for (size_t i = 0; i < s_frames_len && io_ok; i++) {
         rec_frame_t *fr = &s_frames[i];
-        uint8_t *csum_in = (uint8_t *)malloc(10u + fr->len);
-        if (!csum_in) { io_ok = 0; break; }
-        put_u64_le(csum_in, fr->seq);
-        put_u16_le(csum_in + 8, fr->kind);
-        memcpy(csum_in + 10, fr->json, fr->len);
-        uint64_t csum = fnv1a64(csum_in, 10u + fr->len);
-        free(csum_in);
-
         uint8_t fhdr[22];
         put_u32_le(fhdr, (uint32_t)fr->len);
         put_u64_le(fhdr + 4, fr->seq);
         put_u16_le(fhdr + 12, fr->kind);
+        /* The checksum covers little-endian sequence and kind followed by
+         * the payload. Stream both spans directly from their wire buffers. */
+        uint64_t csum = fnv1a64(fhdr + 4, 10);
+        csum = fnv1a64_update(csum, (const uint8_t *)fr->json, fr->len);
         put_u64_le(fhdr + 14, csum);
         if (fwrite(fhdr, 1, sizeof(fhdr), fp) != sizeof(fhdr)
             || fwrite(fr->json, 1, fr->len, fp) != fr->len) {
@@ -1111,7 +1127,9 @@ static void flush_archive_locked(void) {
 static void on_exit_flush(void) {
     pthread_mutex_lock(&s_rec_mu);
     flush_archive_locked();
-    for (size_t i = 0; i < s_frames_len; i++) free(s_frames[i].json);
+    s_tail = (json_buf){0};
+    for (size_t i = 0; i < s_frames_len; i++)
+        if (!s_frames[i].borrowed) free(s_frames[i].json);
     clear_strings(&s_extra_deny, &s_extra_deny_len, &s_extra_deny_cap);
     clear_strings(&s_redacted_fields, &s_redacted_len, &s_redacted_cap);
 #ifdef SLIME_CAP_DB_ACTIVE
@@ -1317,6 +1335,16 @@ static char *finish_event_locked(json_buf *mem) {
 
 static void begin_event(json_buf *mem, uint16_t kind, const char *name,
                         uint64_t handle, int present, uint64_t ns) {
+    /* A failed reservation is only a missed optimization. The ordinary
+     * builder still gets to try its smaller initial allocation. */
+    enum { BLOCK = 16384 };
+    if (s_tail.cap >= 512u) {
+        *mem = s_tail;
+    } else if (!s_frame_full && s_frames_len < s_event_budget &&
+               s_frame_budget >= s_rec_bytes + BLOCK && s_event_budget - s_frames_len >= 16u) {
+        mem->data = malloc(BLOCK);
+        if (mem->data) mem->cap = BLOCK;
+    }
     json_text(mem, "{\"callers\":[],\"handle\":");
     if (present) {
         json_text(mem, "{\"gen\":");
@@ -1344,8 +1372,7 @@ static void finish_handle_event_locked(json_buf *mem, uint16_t kind, const char 
     json_text(mem, ",\"seq\":");
     json_uint(mem, s_rec_seq);
     json_text(mem, ",\"span\":null,\"task_id\":0}");
-    char *buf = finish_event_locked(mem);
-    if (buf) push_frame_locked(kind, buf, mem->len);
+    if (finish_event_locked(mem)) push_frame_locked(kind, mem);
 }
 
 static void emit_handle_event_locked(
@@ -1669,7 +1696,7 @@ static int record_request_locked(rec_conn_t *head, rec_conn_t *c,
     if (c != head) {
         for (rec_conn_t *prev = head; prev; prev = prev->next) {
             if (!prev->pipeline_ok || !c->pipeline_ok || !strcmp(prev->req_id, c->req_id)) {
-                free(frame.data);
+                if (!frame.borrowed) free(frame.data);
                 return 0;
             }
         }
@@ -2035,8 +2062,7 @@ static void on_store_event(void *ctx, const slime_store_record_event_t *ev) {
     json_text(mem, ",\"span\":");
     write_db_site_locked(mem);
     json_text(mem, ",\"task_id\":0}");
-    char *buf = finish_event_locked(mem);
-    if (buf) push_frame_locked(ev->event_kind, buf, mem->len);
+    if (finish_event_locked(mem)) push_frame_locked(ev->event_kind, mem);
     pthread_mutex_unlock(&s_rec_mu);
 }
 
