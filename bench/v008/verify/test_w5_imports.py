@@ -158,7 +158,8 @@ class ImportEvidence(unittest.TestCase):
         self.save(self.clients)
         report = {"receipts": {"checked": 1, "committed": 1, "unacknowledged": 0}}
         load = {
-            "shutdown": dict(report, submitted=2, signal={"initial": [
+            "shutdown": dict(report, submitted=2, signal={"submitted": 3, "pending": 2, "acknowledged": 1,
+                                                       "submissions": [2, 1], "initial": [
                 {"id": "1", "status": 200}, {"id": "2", "error": "EPIPE"}
             ]}),
             "soak": dict(report, prewarm_attempts=2, prewarm_ok=1, bursts={"cycles": 0, "attempted": 0}),
@@ -166,10 +167,18 @@ class ImportEvidence(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             audit(self.folder, "a" * 64, load)
         doc = json.loads((self.folder / "soak.json").read_text())
-        doc.update(phase="shutdown", signal=load["shutdown"]["signal"], clients=[self.clients[0], ["2", "after-signal/EPIPE"]])
+        load["shutdown"]["submitted"] = 3
+        doc.update(phase="shutdown", issued=3, signal=load["shutdown"]["signal"],
+                   clients=[self.clients[0], ["2", "after-signal/EPIPE"], ["3", 503]])
         (self.folder / "shutdown.json").write_text(json.dumps(doc))
         (self.folder / "shutdown.sqlite").write_bytes(self.db.read_bytes())
         audit(self.folder, "a"*64, load)
+        for change in (dict(submissions=[1, 2]), dict(acknowledged=0)):
+            altered = dict(doc["signal"], **change)
+            (self.folder / "shutdown.json").write_text(json.dumps(dict(doc, signal=altered)))
+            with self.assertRaisesRegex(ValueError, "shutdown"):
+                audit(self.folder, "a"*64, dict(load, shutdown=dict(load["shutdown"], signal=altered)))
+        (self.folder / "shutdown.json").write_text(json.dumps(doc))
         load["soak"]["prewarm_ok"] = 2
         with self.assertRaisesRegex(ValueError, "prewarm"):
             audit(self.folder, "a"*64, load)

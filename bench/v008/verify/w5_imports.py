@@ -102,7 +102,21 @@ def audit(folder, binary, report):
             signal = row["signal"]
             check(raw.get("signal") == signal, "shutdown signal mismatch")
             outcomes = {key: status for key, status, *_ in raw["clients"]}
-            for client in signal["initial"]:
+            # The client retains two independent completion orders (responses
+            # other than 200, then the insertion-ordered acknowledgement map).
+            # Neither pre-signal prefix can include an ID submitted later.
+            limit = signal["submitted"]
+            successes = signal["acknowledged"]
+            failures = limit - signal["pending"] - successes
+            ok = [key for key, status in outcomes.items() if status == 200]
+            other = [key for key, status in outcomes.items() if status != 200]
+            check(0 <= successes <= len(ok) and 0 <= failures <= len(other)
+                  and all(int(key) <= limit for key in ok[:successes])
+                  and all(int(key) <= limit and outcomes[key] in (429, 503)
+                          for key in other[:failures]), "shutdown completion prefixes")
+            completed = set(ok[:successes] + other[:failures])
+            for client, submissions in zip(signal["initial"], signal["submissions"], strict=True):
+                check((client["id"] in completed) == (submissions > 1), "shutdown first completion")
                 status = client.get("status") or "after-signal/" + client["error"]
                 check(outcomes.get(client["id"]) == status, "shutdown first wave")
         check(observed == {**row["receipts"], "issued": sent, "unexpected": 0}

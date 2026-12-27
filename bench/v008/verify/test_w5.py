@@ -9,7 +9,7 @@ def sample():
                 caps=dict(capacity_1_429=True, max_connections_128_enforced_and_recovered=True),
                 shutdown=dict(submitted=320, ackedBeforeSignal=17, pendingAtSignal=16,
                               signal=dict(delayMs=40, elapsedMs=41, pending=16, connected=30,
-                                          acknowledged=17, submitted=33,
+                                          acknowledged=17, submitted=33, submissions=[3] + [2]*15,
                                           initial=[dict(id=str(i), startedMs=1, connectedMs=2,
                                                         completedMs=3, status=200) for i in range(1, 17)]),
                               clean_sigterm_exit=0, acked=20, committed=21,
@@ -45,7 +45,8 @@ ok 4 - W5 refuses to start without a ledger row and can recover
 
     def test_fast_shutdown(self):
         report = sample()
-        report["shutdown"]["signal"].update(connected=327, submitted=336, acknowledged=320)
+        report["shutdown"]["signal"].update(connected=327, submitted=336, acknowledged=320,
+                                              submissions=[19, 23] + [21]*14)
         report["shutdown"].update(submitted=337, ackedBeforeSignal=320, acked=321, committed=322,
                                   receipts=dict(checked=321, committed=322, unacknowledged=1))
         w5.audit(report, "a"*64)
@@ -98,6 +99,7 @@ ok 4 - W5 refuses to start without a ledger row and can recover
             report["shutdown"]["signal"]["initial"][0].update(status=429)
             with self.assertRaises(ValueError):
                 w5.audit(report, "a"*64)
+            report["shutdown"]["signal"]["submissions"][:2] = [1, 4]
             report["shutdown"]["signal"]["initial"][0].update(change)
             w5.audit(report, "a"*64)
         report = sample()
@@ -105,6 +107,29 @@ ok 4 - W5 refuses to start without a ledger row and can recover
         report["soak"]["fd_samples"].pop(0)
         with self.assertRaises(ValueError):
             w5.audit(report, "a"*64)
+
+    def test_impossible_timelines(self):
+        for change in ("pending", "elapsed", "connection", "submissions", "duration", "boolean"):
+            report = sample()
+            drain, run = report["shutdown"], report["soak"]
+            signal = drain["signal"]
+            if change == "pending":
+                drain["pendingAtSignal"] = signal["pending"] = 1
+            elif change == "elapsed":
+                for client in signal["initial"]:
+                    client["completedMs"] = 42
+            elif change == "connection":
+                signal["connected"] = 17
+                signal["submissions"][:2] = [1, 4]
+                signal["initial"][0]["completedMs"] = 42
+            elif change == "submissions":
+                drain["submitted"] += 1
+            elif change == "duration":
+                run["burst_waves"][0]["lastConnectMs"] = run["bursts"]["maxConnectMs"] = 36000
+            else:
+                run["bursts"]["waves"] = True
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                w5.audit(report, "a"*64)
 
     def test_mutations(self):
         report = sample()

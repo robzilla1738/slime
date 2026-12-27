@@ -252,11 +252,13 @@ async function testShutdownUnderBurst(work) {
     let pending = 0;
     const initial = [];
     const burst = { start: performance.now(), fresh: new Set() };
-    const workers = Array.from({ length: 16 }, async () => {
+    const submissions = Array(16).fill(0);
+    const workers = Array.from({ length: 16 }, async (_, lane) => {
       // Retain at least 320 submissions. Fast servers must still have
       // active clients when the 40 ms signal timer fires.
       for (let k = 0; k < 20 || !stopping; k++) {
         const id = String(++seq);
+        submissions[lane]++;
         const timing = seq <= 16 ? { id } : null;
         if (timing) initial.push(timing);
         pending++;
@@ -285,7 +287,7 @@ async function testShutdownUnderBurst(work) {
     await sleep(delayMs);
     const signal = {
       submitted: seq, connected: burst.fresh.size, pending, acknowledged: replies.size,
-      elapsedMs: performance.now() - burst.start, delayMs, initial,
+      elapsedMs: performance.now() - burst.start, delayMs, initial, submissions: submissions.slice(),
     };
     const pendingAtSignal = pending;
     const ackedBeforeSignal = replies.size;
