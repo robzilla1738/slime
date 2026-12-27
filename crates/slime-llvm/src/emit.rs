@@ -867,6 +867,16 @@ pub fn emit_module_with_record_sites(
         compute::append_batch(&mut out, m, options, func, &batch.symbol, &batch.buffers)
             .map_err(CodegenError::new)?;
         exported.push(batch.symbol.clone());
+        if batch.simd {
+            if !options.simd128 {
+                return Err(CodegenError::new("forced SIMD batch requires simd128"));
+            }
+            let vector = format!("{}_simd", batch.symbol);
+            let op = compute::simd_op(func, &batch.buffers)
+                .ok_or_else(|| CodegenError::new("unsupported SIMD batch after lowering"))?;
+            compute::append_simd(&mut out, &batch.symbol, op);
+            exported.push(vector);
+        }
     }
 
     if let Some(ref adapter) = options.app_adapter {

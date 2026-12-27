@@ -7,6 +7,7 @@ use std::path::Path;
 pub struct Compute {
     pub batches: Vec<Batch>,
     descriptors: Vec<String>,
+    simd: bool,
 }
 
 pub fn prepare(
@@ -14,6 +15,7 @@ pub fn prepare(
     mir: &slime_mir::Module,
     exports: &mut Vec<String>,
     aliases: &[(String, String)],
+    simd: bool,
 ) -> Result<Compute, String> {
     let missing = "--emit-compute requires a value-returning @cpu_gpu kernel";
     let shaders = shaders.ok_or(missing)?;
@@ -82,14 +84,24 @@ pub fn prepare(
         let shader = json_escape(&entry.shader_name);
         let width = map.width;
         let slots = bindings.join(",");
+        let vectorized = simd && slime_llvm::emit::compute::simd_op(function, &buffers).is_some();
+        let vector_flag = if vectorized { ",simd:true" } else { "" };
         descriptors.push(format!(
-            r#"["{name}",{{shader:"{shader}",batch:"{symbol}",width:{width},canStep:{can_step},padded:{padded},slots:[{slots}]}}]"#
+            r#"["{name}",{{shader:"{shader}",batch:"{symbol}",width:{width},canStep:{can_step},padded:{padded},slots:[{slots}]{vector_flag}}}]"#
         ));
+        if vectorized {
+            let vector = format!("{symbol}_simd");
+            if mir.func_by_name(&vector).is_some() || aliases.iter().any(|(_, a)| a == &vector) {
+                return Err(format!("generated compute export {vector} is already in use"));
+            }
+            exports.push(vector);
+        }
         exports.push(symbol.clone());
         batches.push(Batch {
             function: entry.source_name.clone(),
             symbol,
             buffers,
+            simd: vectorized,
         });
     }
     if batches.is_empty() {
@@ -98,6 +110,7 @@ pub fn prepare(
     Ok(Compute {
         batches,
         descriptors,
+        simd,
     })
 }
 
@@ -117,7 +130,7 @@ impl Compute {
         let types = include_str!("../../../runtime/slime-rt-web/slime_compute.d.mts");
         let js_stem = json_escape(stem);
         let entries = self.descriptors.join(",\n");
-        let loader =
+        let mut loader =
             format!("const stem = \"{js_stem}\";\nconst kernels = new Map([{entries}]);\n{js}");
         let names = self
             .batches
@@ -125,7 +138,11 @@ impl Compute {
             .map(|b| format!("\"{}\"", json_escape(&b.function)))
             .collect::<Vec<_>>()
             .join(" | ");
-        let declarations = format!("export type KernelName = {names};\n{types}");
+        let mut declarations = format!("export type KernelName = {names};\n{types}");
+        if self.simd {
+            loader.push_str(include_str!("../../../runtime/slime-rt-web/slime_simd.mjs"));
+            declarations.push_str(include_str!("../../../runtime/slime-rt-web/slime_simd.d.mts"));
+        }
         // A separate import keeps existing fixed-backend bundles byte-identical.
         let adaptive = format!(
             "import {{ loadCompute }} from \"./{js_stem}.compute.mjs\";\nconst plans = new Map([{entries}]);\n{}",

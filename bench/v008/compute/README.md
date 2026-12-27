@@ -48,3 +48,33 @@ env SLIME_TEST_CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chr
 ```
 
 The [integration test](../../../crates/slime-cli/tests/web_compute.mjs) checks the emitted modules. Node verifies each cap one byte below the request without any adapter acquisition. Chrome intercepts real buffer creation and queue writes on a mixed-input, 65-step kernel at its exact ceilings. Expected totals are 1,332 bytes in GPU buffers and 1,328 bytes uploaded. The same test checks retained capacity, reset, a 262,145-element padded record spanning two chunks, device loss and a replacement device. A local Apple WebGPU run passed these controls. This is functional evidence only. It does not establish a speedup.
+
+## Force SIMD for simple binary maps
+
+Use explicit `--simd128` together with `--emit-compute` on a web library. Automatic target tuning alone does not add the extra exports. Call `loadSimdCompute` from the **regular** compute module. The forced path never probes WebGPU or chooses a scalar-only implementation.
+
+```slime
+@cpu_gpu
+fn times(x: f32, y: f32) -> f32 { x * y }
+```
+
+```fish
+slime build pair.slime --lib --target web --release --emit-compute --simd128 --out out
+```
+
+```js
+import { loadSimdCompute } from "./out/pair.compute.mjs";
+const kernel = await loadSimdCompute("times");
+try {
+  const a = Float32Array.of(1, 2, 3, 4, 5);
+  const b = Float32Array.of(3, 3, 3, 3, 3);
+  const bytes = await kernel.run(5, a, b);
+  console.log(new Float32Array(bytes.buffer)); // 3, 6, 9, 12, 15
+} finally {
+  kernel.destroy();
+}
+```
+
+The supported form is one strict f32 addition, subtraction, multiplication or division with two storage parameters in declaration order. The compiler checks the returned MIR value, including copies. Uniforms, records, other element types, fast math, compound expressions and branches are outside this subset. Unsupported kernels fail at load time. Counts below four fail before execution. Each Wasm chunk runs groups of four through unaligned 128-bit loads, arithmetic and stores, with zero to three remaining elements handled by the original batch function. Use a host with Wasm SIMD enabled. Compile a separate ordinary library for incompatible hosts.
+
+The [SIMD test](../../../crates/slime-cli/tests/web_simd.mjs) compares three-step results with a separate `--no-simd128` build on byte-offset views, checks output guard bytes and crosses the Wasm chunk boundary. It changes each emitted four-lane opcode in a disposable module and requires exactly the four vector results to change for a seven-element input. This distinguishes an exported but unused vector path from execution. It measures correctness, not relative speed.

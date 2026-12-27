@@ -120,3 +120,29 @@ fn reject_non_web_compute() {
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("--lib --target web"));
 }
+
+#[test]
+fn explicit_simd_runs_vector_body_and_scalar_tail() {
+    let dir = std::env::temp_dir().join(format!("slime-vector-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("SIMD test directory");
+    fs::write(
+        dir.join("pair.slime"),
+        r#"
+@cpu_gpu fn plus(x:f32, y:f32) -> f32 { x+y }
+@cpu_gpu fn minus(x:f32, y:f32) -> f32 { x-y }
+@cpu_gpu fn times(x:f32, y:f32) -> f32 { x*y }
+@cpu_gpu fn quotient(x:f32, y:f32) -> f32 { x/y }
+@cpu_gpu fn gain(x:f32, @uniform y:f32) -> f32 { x*y }
+@cpu_gpu fn chain(x:f32, y:f32) -> f32 { x*y+x }
+"#,
+    )
+    .expect("write SIMD source");
+    for (flag, folder) in [("--simd128", "vector"), ("--no-simd128", "ordinary")] {
+        success(Command::new(env!("CARGO_BIN_EXE_slime"))
+            .current_dir(&dir)
+            .args(["build", "pair.slime", "--lib", "--target", "web", "--release",
+                "--emit-compute", flag, "--out", folder]));
+    }
+    fs::write(dir.join("simd.mjs"), include_str!("web_simd.mjs")).expect("write SIMD runner");
+    success(Command::new("node").current_dir(&dir).arg("simd.mjs"));
+}

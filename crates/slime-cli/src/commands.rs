@@ -2245,7 +2245,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
     let mut resolved_cpu_info: Option<slime_llvm::ResolvedCpu> = None;
     let mut costs = crate::specializations::BuildCosts::default();
     let compute = req.emit_compute.then(|| {
-        crate::compute::prepare(shaders.as_ref(), &mir, &mut wasm_exports, &export_aliases)
+        crate::compute::prepare(shaders.as_ref(), &mir, &mut wasm_exports, &export_aliases, req.simd128 == Some(true))
     }).transpose()?;
     let mut emit_build = |options: &CodegenOptions| {
         let batches = compute.as_ref().map_or(&[][..], |c| c.batches.as_slice());

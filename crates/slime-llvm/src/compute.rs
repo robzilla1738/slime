@@ -6,6 +6,7 @@ pub struct Batch {
     pub function: String,
     pub symbol: String,
     pub buffers: Vec<Buffer>,
+    pub simd: bool,
 }
 
 pub struct Buffer {
@@ -124,4 +125,97 @@ done:
 }}"
     );
     Ok(())
+}
+
+/// Prove that the returned scalar is exactly one IEEE binary operation on
+/// two distinct storage arguments. Follow lowered copies, never calls, state
+/// accesses, casts, projections or branches. Unrecognized MIR stays scalar.
+pub fn simd_op(func: &Function, buffers: &[Buffer]) -> Option<&'static str> {
+    if func.is_fast_math
+        || func.param_count != 2
+        || func.ret_ty != Type::F32
+        || func.param_locals().iter().any(|p| p.ty != Type::F32)
+        || buffers.len() != 3
+        || buffers.iter().any(|b| b.stride != 4 || b.needs_pack())
+    {
+        return None;
+    }
+    let [block] = func.blocks.as_slice() else {
+        return None;
+    };
+    let mut values = vec![None; func.locals.len()];
+    values[0] = Some(0);
+    values[1] = Some(1);
+    let read = |arg: &Operand, map: &[Option<u8>]| match arg {
+        Operand::Move(p) | Operand::Copy(p) if p.projections.is_empty() => map[p.local.0 as usize],
+        _ => None,
+    };
+    let mut operation = None;
+    for stmt in &block.stmts {
+        match stmt {
+            Statement::StorageLive { .. }
+            | Statement::StorageDead { .. }
+            | Statement::Nop { .. } => {}
+            Statement::Assign { place, rvalue, .. } if place.projections.is_empty() => {
+                let value = match rvalue {
+                    Rvalue::Use(arg) => read(arg, &values)?,
+                    Rvalue::BinaryOp { op, lhs, rhs }
+                        if operation.is_none()
+                            && read(lhs, &values)? == 0
+                            && read(rhs, &values)? == 1 =>
+                    {
+                        operation = Some(match op {
+                            BinOp::FAdd => "fadd",
+                            BinOp::FSub => "fsub",
+                            BinOp::FMul => "fmul",
+                            BinOp::FDiv => "fdiv",
+                            _ => return None,
+                        });
+                        2
+                    }
+                    _ => return None,
+                };
+                values[place.local.0 as usize] = Some(value);
+            }
+            _ => return None,
+        }
+    }
+    match &block.terminator {
+        Terminator::Return { value, .. } if read(value, &values)? == 2 => operation,
+        _ => None,
+    }
+}
+
+/// Use unaligned vector loads: chunk buffers are packed end to end, and
+/// even a page-aligned start does not imply a 16-byte-aligned second array.
+pub(super) fn append_simd(ir: &mut String, batch: &str, op: &str) {
+    let _ = writeln!(
+        ir,
+        r#"
+define void @{batch}_simd(i32 %count, ptr %a, ptr %b, ptr %out) nounwind {{
+entry:
+  %end = and i32 %count, -4
+  %short = icmp eq i32 %end, 0
+  br i1 %short, label %tail, label %vector
+vector:
+  %i = phi i32 [0, %entry], [%next, %vector]
+  %pa = getelementptr float, ptr %a, i32 %i
+  %pb = getelementptr float, ptr %b, i32 %i
+  %po = getelementptr float, ptr %out, i32 %i
+  %x = load <4 x float>, ptr %pa, align 1
+  %y = load <4 x float>, ptr %pb, align 1
+  %result = {op} <4 x float> %x, %y
+  store <4 x float> %result, ptr %po, align 1
+  %next = add i32 %i, 4
+  %more = icmp ult i32 %next, %end
+  br i1 %more, label %vector, label %tail
+tail:
+  %remaining = sub i32 %count, %end
+  %ta = getelementptr float, ptr %a, i32 %end
+  %tb = getelementptr float, ptr %b, i32 %end
+  %to = getelementptr float, ptr %out, i32 %end
+  call void @{batch}(i32 %remaining, ptr %ta, ptr %tb, ptr %to)
+  ret void
+}}"#
+    );
 }
