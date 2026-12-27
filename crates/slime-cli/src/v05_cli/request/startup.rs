@@ -64,11 +64,12 @@ mod tests {
     use std::io::Write;
 
     #[test]
-    fn only_complete_known_steps_survive() {
-        let (reader, mut writer) = UnixStream::pair().unwrap();
-        reader.set_nonblocking(true).unwrap();
+    fn only_complete_known_steps_survive() -> std::io::Result<()> {
+        let (reader, mut writer) = UnixStream::pair()?;
+        reader.set_nonblocking(true)?;
         assert_eq!(progress(&reader), "none observed");
-        writer.write_all(b"private\nslime-startup main\nslime-startup main\nslime-startup db_open\nslime-startup secret\nslime-startup listen").unwrap();
+        writer.write_all(b"private\nslime-startup main\nslime-startup main\nslime-startup db_open\nslime-startup secret\nslime-startup listen")?;
         assert_eq!(progress(&reader), "main,db_open");
+        Ok(())
     }
 }

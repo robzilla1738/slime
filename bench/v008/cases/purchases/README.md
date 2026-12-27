@@ -79,3 +79,29 @@ request identity.
 This tests field-based scrubbing. Treat all captures as private. Arbitrary
 paths, unstructured text and a service copying private data into a public
 field remain outside this test.
+
+## Competing writers
+
+```fish
+python3 -B bench/v008/cases/purchases/contention.py --slime target/release/slime --out target/purchases-contention
+```
+
+Choose a fresh output directory. The harness launches two native workers in
+separate processes with their own SQLite connections to one database. A
+pipe holds purchase 4101 after insertion. A fresh reader must see no rows.
+Writer 4102 has a separate 100 ms lock deadline and must return 503 while
+the first request is outstanding. The harness releases the first writer,
+reads the database again and submits the retry, changed-price conflict and
+final retry. All client replies must agree between the two builds.
+
+| Observed value | Faulty commit | Rollback |
+|---|---:|---:|
+| Rows before release | 0 | 0 |
+| Rows after two 503s | 1 | 0 |
+| Final cents including the rejected purchase | 758 | 379 |
+
+A correct service can never store rejected purchase 4101. The independent
+receipt check compares ordered transaction outcomes, payloads, replies,
+archive digests and exact rows. Reproduction uses a controlled schedule
+in the harness. The CLI alone cannot reconstruct arbitrary races across
+processes from these two traces.
