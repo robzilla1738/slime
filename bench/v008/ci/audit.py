@@ -27,7 +27,7 @@ LOGICAL = set.union(*GROUPS.values())
 WORKFLOW = ".github/workflows/ci.yml"
 POLICY = "slime-ci.toml"
 # Job IDs alone cannot bind their implementation to the GROUPS map.
-REVIEWED_WORKFLOW = "863975cecec4d5252eca5fe580af8f97d2ec76796ce92e1b470fea5f8b5e6d31"
+REVIEWED_WORKFLOW = "1cd039e1914a1fe9eaea4600595a3465e6be3d246aa718f21039de72ad3d0294"
 SHARED = {POLICY, "Cargo.toml", "slime.toml", "build.rs", "rust-toolchain",
           "rust-toolchain.toml", "package.json", "package-lock.json", "pnpm-lock.yaml", ".gitmodules"}
 

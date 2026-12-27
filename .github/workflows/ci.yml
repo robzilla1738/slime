@@ -75,6 +75,19 @@ jobs:
           cargo check --manifest-path crates/slime-wasm/Cargo.toml --target wasm32-unknown-unknown
       - name: Run full CI suite
         run: bash tools/ci.sh
+      - name: Run Dispatch online and from a local file in sandboxed Chrome
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d "$RUNNER_TEMP/dispatch-browser.XXXXXX")"
+          chrome="$(command -v google-chrome)"
+          "$chrome" --version
+          npm install --prefix "$work" --ignore-scripts --no-audit --no-fund playwright@1.62.1
+          cargo build --release --locked -p slime-cli
+          bash apps/dispatch/server/build.sh
+          bash apps/dispatch/compute/build.sh
+          python3 -B apps/dispatch/replay/reproduce.py --slime target/release/slime --report "$work/incident.json"
+          node apps/dispatch/bundle.mjs "$work/incident.json"
+          NODE_PATH="$work/node_modules" SLIME_TEST_CHROME="$chrome" node apps/dispatch/web/test.cjs --incident
       - name: Build the Linux showcase and enforce client budgets
         env:
           SLIME_DIST_OUT: ${{ env.SLIME_SOURCE_CAMPAIGN == 'full' && 'dist/toolchain' || '' }}
