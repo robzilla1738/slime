@@ -20,6 +20,8 @@ A retained synthetic Dispatch incident and two-build demo are available in [apps
 
 ## Generated source campaign
 
+The runner snapshots the service template before the first build and refuses to report success if the template, contract or compiler changes underneath it. The auditor independently reconstructs every mutated source and compares its digest. Reports from before template pinning can describe a past experiment but cannot pass this check. Use a clean checkout and a new report path per run.
+
 The default campaign draws a fresh seed after the service and contract are chosen. Each run builds 102 distinct Slime sources for **one** service. The generator edits a real prepared SQL statement in each program. It uses five equivalent integer transformations, validates their behavior against SQLite independently, and compares the first wrong request and value against the generated expectation. All compilation and replay occurs in fresh temporary directories. Each report includes the seed, input and compiler digests, and every source and binary digest.
 
 ```sh
@@ -78,3 +80,15 @@ Each of five faulty servers records a real HTTP incident. An independent client 
 | An extra transaction commits before the normal operation. All observed rows and replies agree. | `reserve` has two commits. | Commit once per successful request. |
 
 The report includes binary, incident, contract and retained-case digests, response body hashes, per-request rows and transaction outcomes. This covers serial HTTP cancellation of reservations on SQLite. Task cancellation, concurrent scheduling, power loss and distributed transactions require separate tests.
+
+
+## W5 storage errors and persistent connections
+
+Run the real native service against the [connection regression](../../../apps/order_service/slime_native/verify_connections.mjs). The test forces SQLite to return a storage error after admission, then checks the database, the replies and recovery of all eight slots. It also issues 257 requests to check the last response on a persistent connection and the next connection. The full qualification script includes this regression.
+
+```fish
+env SLIME="$PWD/target/release/slime" SLIME_ORDER_FAULT_INJECT=1 bash apps/order_service/slime_native/build.sh "$PWD/target/order-check"
+env SLIME_ORDER_BIN="$PWD/target/order-check/slime_order" node --test apps/order_service/slime_native/verify_connections.mjs
+```
+
+The separate 30-second stress test in `verify_extras.mjs` treats a reset of any measured request as unexpected, including fresh connections during bursts. The deliberate partial disconnects remain a separate workload. Record errors by phase, socket reuse and timing. Descriptor and resident memory samples are independent of allocation leak analysis. No leak result is implied by missing data.

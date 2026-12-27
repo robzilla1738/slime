@@ -8,6 +8,13 @@ import random
 import re
 
 HERE = Path(__file__).resolve().parent
+# Reconstruct source bytes independently. A list of distinct hashes alone
+# cannot show whether all candidates came from the same source revision.
+TEMPLATES = {
+    "dispatch": ("dispatch/server/dispatch.slime", "capacity=capacity-1, version=", "version+1", "(version+1)"),
+    "shop": ("slime_shop/server/main.slime", "UPDATE balance SET stock=?, reserved=?, ledger=", "?", "?3"),
+    "w5": ("order_service/slime_native/src/main.slime", "INSERT INTO orders VALUES(?,", "?", "?2"),
+}
 # Expected observations from the independent client and SQLite fixture checks.
 BOUNDARIES = {
     "dispatch": ("reserve", "points", "7", "version", 0, 1),
@@ -42,6 +49,10 @@ def audit(report, tool):
     contract = (HERE / (name + ".contract")).read_bytes()
     if sha256(contract).hexdigest() != report["contract_sha256"] or tool != report["tool_sha256"]:
         raise ValueError(f"{name} contract or compiler mismatch")
+    path, prefix, value, token = TEMPLATES[name]
+    source = (HERE.parents[2] / "apps" / path).read_text()
+    if source.count(prefix + value) != 1 or sha256(source.encode()).hexdigest() != report.get("template_sha256"):
+        raise ValueError(f"{name} unpinned or stale source template")
     digest(report["incident_sha256"])
     groups = report["groups"]
     rows = report["cases"]
@@ -59,6 +70,9 @@ def audit(report, tool):
         if type(i) is not int or i not in range(len(rows)) or i in indices:
             raise ValueError(f"{name} missing or duplicate candidate index")
         indices.add(i)
+        edited = source.replace(prefix + value, prefix + row["expression"].replace("X", token))
+        if sha256(edited.encode()).hexdigest() != row["source_sha256"]:
+            raise ValueError(f"{name} #{i} source digest mismatch")
         kind = ("valid", "invalid", "incomplete")[i % 3]
         if row["kind"] != kind or (row["verdict"], row["error_code"]) != OUTCOMES[kind]:
             raise ValueError(f"{name} #{i} unexpected verdict")

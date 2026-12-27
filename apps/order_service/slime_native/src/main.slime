@@ -850,8 +850,7 @@ fn queue_http_reply(
     mut close_after: Vec<u32>,
 ) uses { Http } {
     let eff_keep = keep_alive && status < 400u32
-    let extra = if eff_keep { "" } else { "Connection: close\r\n" }
-    match Http.encode_response(status, reason_for_status(status), "application/json", extra, body.as_bytes(), eff_keep) {
+    match Http.encode_response(status, reason_for_status(status), "application/json", "", body.as_bytes(), eff_keep) {
         Ok(bytes) => {
             let base = slot * out_stride
             let n = if bytes.len() <= out_stride { bytes.len() } else { out_stride }
@@ -1336,11 +1335,14 @@ fn run_writer(
                             }
                         }
                         let mut deferred_read: Option<WriterJob> = None
-                        while fifo.len() > 0usize && !batch_failed_storage {
+                        while fifo.len() > 0usize {
                             let jb = fifo.pop()
                             match jb {
                                 Some(cur) => {
-                                    if cur.kind != 1u32 {
+                                    // Every dequeued job needs a reply to release its admission slot.
+                                    if batch_failed_storage {
+                                        pending_replies.push(WriterReply { conn_slot: cur.conn_slot, conn_gen: cur.conn_gen, job_slot: cur.job_slot, status: 503u32, body: err_body("storage_unavailable"), close_after: true })
+                                    } else if cur.kind != 1u32 {
                                         deferred_read = Some(cur)
                                     } else {
                                         if use_sp { let _ = stmt_sp_begin.exec(max_dl) }
@@ -1735,7 +1737,7 @@ fn step_conn(
                             let method = req.method()
                             let path = req.path()
                             let body_bytes = req.body()
-                            let keep = req.keep_alive() && (now < life_deadline[slot]) && (req_count[slot] + 1u32 < 256u32)
+                            let keep = !shutting_down && req.keep_alive() && (now < life_deadline[slot]) && (req_count[slot] + 1u32 < 256u32)
                             let _ = req.free()
                             in_len[slot] = compact_prefix(mut in_buf, ibase, in_len[slot], total_need)
                             hdr_end[slot] = 0usize
@@ -1887,6 +1889,9 @@ fn step_conn(
     }
 
     if should_close {
+        if phases[slot] == 3u32 && out_pos[slot] == out_len[slot] {
+            let _ = st.shutdown_write()
+        }
         let _ = st.close()
         reset_conn(slot, mut phases, mut in_len, mut out_len, mut out_pos, mut close_after, mut req_count, mut active_job, mut hdr_end, mut body_need, mut conn_gen, mut live_conns)
         None
@@ -2246,9 +2251,9 @@ pub fn main() -> i32 uses { Net, Http, Db, Fs, Clock, Process, Console } {
                             let cs = rep.conn_slot.to_usize()
                             if cs < cfg_max_conns && phases[cs] == 2u32 && conn_gen[cs] == rep.conn_gen {
                                 active_job[cs] = -1i32
-                                let alive_ok = Clock.now_ns() < req_deadline[cs]
-                                if alive_ok {
-                                    queue_http_reply(cs, rep.status, rep.body.as_str(), !rep.close_after, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
+                                let reply_time = Clock.now_ns()
+                                if reply_time < req_deadline[cs] {
+                                    queue_http_reply(cs, rep.status, rep.body.as_str(), !rep.close_after && !shutting_down && reply_time < life_deadline[cs], out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
                                 } else {
                                     queue_http_reply(cs, 504u32, err_body("deadline").as_str(), false, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
                                 }
@@ -2695,9 +2700,9 @@ pub fn main() -> i32 uses { Net, Http, Db, Fs, Clock, Process, Console } {
                                 let cs = rep.conn_slot.to_usize()
                                 if cs < cfg_max_conns && phases[cs] == 2u32 && conn_gen[cs] == rep.conn_gen {
                                     active_job[cs] = -1i32
-                                    let alive_ok = Clock.now_ns() < req_deadline[cs]
-                                    if alive_ok {
-                                        queue_http_reply(cs, rep.status, rep.body.as_str(), !rep.close_after, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
+                                    let reply_time = Clock.now_ns()
+                                    if reply_time < req_deadline[cs] {
+                                        queue_http_reply(cs, rep.status, rep.body.as_str(), !rep.close_after && !shutting_down && reply_time < life_deadline[cs], out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
                                     } else {
                                         queue_http_reply(cs, 504u32, err_body("deadline").as_str(), false, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
                                     }

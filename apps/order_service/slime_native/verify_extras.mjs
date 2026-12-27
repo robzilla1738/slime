@@ -5,7 +5,8 @@
 // 4. Sustained overload / disconnect / recovery soak (RSS growth < 10%, zero FD leaks)
 // 5. Binary audit (raw/stripped/gzip-9, otool -L, nm) + interleaved paired W5 benchmark merge
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { promisify } from "node:util";
+import { execFile, execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { copyFileSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import http from "node:http";
@@ -63,6 +64,8 @@ function httpCall(port, path, body, { method, agent = false, timeoutMs = 5000 } 
     "Content-Length": Buffer.byteLength(payload),
   };
   return new Promise((resolve, reject) => {
+    const started = performance.now();
+    let connectedAt, localPort;
     const req = http.request({
       host: "127.0.0.1",
       port,
@@ -76,36 +79,42 @@ function httpCall(port, path, body, { method, agent = false, timeoutMs = 5000 } 
       res.on("end", () => resolve([res.statusCode, Buffer.concat(chunks).toString("utf8")]));
       res.on("error", reject);
     });
+    req.once("socket", socket => {
+      function connected() {
+        localPort = socket.localPort;
+        connectedAt = performance.now();
+      }
+      if (socket.connecting) socket.once("connect", connected);
+      else connected();
+    });
     req.setTimeout(timeoutMs, () => req.destroy(new Error("client_timeout")));
-    req.on("error", reject);
+    req.on("error", error => {
+      error.reusedSocket = req.reusedSocket;
+      error.elapsedMs = Math.round(performance.now() - started);
+      error.connectMs = connectedAt == null ? null : Math.round(connectedAt - started);
+      error.localPort = localPort;
+      error.bytesRead = req.socket?.bytesRead;
+      error.bytesWritten = req.socket?.bytesWritten;
+      reject(error);
+    });
     if (payload !== undefined) req.write(payload);
     req.end();
   });
 }
 
-function sampleRssBytes(pid) {
-  try {
-    const out = execFileSync("ps", ["-o", "rss=", "-p", String(pid)], { encoding: "utf8" }).trim();
-    return Number(out) * 1024;
-  } catch {
-    return 0;
-  }
-}
-
-function sampleFdCount(pid) {
-  if (process.platform === "linux") {
-    try {
-      return readdirSync(`/proc/${pid}/fd`).length;
-    } catch {
-      return -1;
-    }
-  }
-  try {
-    const out = execFileSync("lsof", ["-n", "-P", "-p", String(pid)], { encoding: "utf8" });
-    return Math.max(0, out.trim().split("\n").length - 1);
-  } catch {
-    return -1;
-  }
+// Do not stop every HTTP client while ps and lsof walk the process table.
+const inspectProcess = promisify(execFile);
+async function sampleProcess(pid) {
+  const options = { encoding: "utf8", timeout: 5000 };
+  const [{ stdout }, fds] = await Promise.all([
+    inspectProcess("ps", ["-o", "rss=", "-p", String(pid)], options),
+    process.platform === "linux" ? readdirSync(`/proc/${pid}/fd`).length :
+      inspectProcess("lsof", ["-n", "-P", "-p", String(pid), "-Ff"], options)
+        .then(({ stdout }) => stdout.split("\n").filter(line => /^f[0-9]+$/.test(line)).length),
+  ]);
+  const rss = Number(stdout.trim()) * 1024;
+  assert(Number.isSafeInteger(rss) && rss > 0 && fds > 0, "incomplete process telemetry");
+  return { rss, fds };
 }
 
 function auditBinary(binPath, tempDir) {
@@ -292,36 +301,50 @@ async function runSoak(work, durationS = 30) {
     let ok = 0;
     let overloadOrAbort = 0;
     let unexpected = 0;
+    const errors = new Map();
+    function failure(phase, id, reason) {
+      const key = [phase, reason.code ?? reason.message ?? reason,
+                   reason.reusedSocket ? "reused" : "fresh"].join("/");
+      errors.set(key, (errors.get(key) ?? 0) + 1);
+      unexpected++;
+      if (errors.get(key) <= 3) console.error("Unexpected W5 response", key, "request", id,
+        "read", reason.bytesRead, "written", reason.bytesWritten, "last sample", fdSamples.at(-1),
+        "local port", reason.localPort, "connect ms", reason.connectMs, "elapsed ms", reason.elapsedMs);
+    }
+    let sampleTimer, sampling, sampleError;
+    const agent = new http.Agent({ keepAlive: true, maxSockets: 16 });
     const prewarmRows = Number(process.env.SOAK_PREWARM_ROWS || 50000);
 
     try {
       // Pre-warm DB past SQLite's default 2000-page cache (~48k rows) so win1/win2 are true post-warmup windows.
-      const agent = new http.Agent({ keepAlive: true, maxSockets: 16 });
+      const prewarmStart = performance.now();
       while (ok < prewarmRows) {
+        assert(performance.now() - prewarmStart < 300000, "prewarm made insufficient progress");
         await Promise.all(Array.from({ length: 16 }, async () => {
           const id = String(++seq);
           try {
             const [st] = await httpCall(srv.port, "/import", { req_id: id, csv: `${id},1` }, { agent });
             if (st === 200) ok++;
             else if (st === 429 || st === 503 || st === 504) overloadOrAbort++;
-            else unexpected++;
-          } catch {
-            unexpected++;
+            else failure("prewarm", id, st);
+          } catch (err) {
+            failure("prewarm", id, err);
           }
         }));
       }
-      const rssAfterPrewarm = sampleRssBytes(srv.pid);
+      const { rss: rssAfterPrewarm } = await sampleProcess(srv.pid);
       const t0 = performance.now();
       const warmupMs = Number(process.env.SOAK_WARMUP_MS || 5000);
       const halfMs = (durationS * 1000) / 2;
-      const sampleTimer = setInterval(() => {
-        const el = performance.now() - t0;
-        const r = sampleRssBytes(srv.pid);
-        const fds = sampleFdCount(srv.pid);
-        fdSamples.push({ ms: Math.round(el), fds });
-        if (el < warmupMs) rssWarm.push(r);
-        else if (el < warmupMs + halfMs) rssWin1.push(r);
-        else rssWin2.push(r);
+      sampleTimer = setInterval(() => {
+        if (sampling || sampleError) return;
+        sampling = sampleProcess(srv.pid).then(({rss, fds}) => {
+          const el = performance.now() - t0;
+          fdSamples.push({ ms: Math.round(el), fds });
+          if (el < warmupMs) rssWarm.push(rss);
+          else if (el < warmupMs + halfMs) rssWin1.push(rss);
+          else rssWin2.push(rss);
+        }).catch(err => { sampleError = err; }).finally(() => { sampling = null; });
       }, 1000);
       sampleTimer.unref();
 
@@ -336,9 +359,9 @@ async function runSoak(work, durationS = 30) {
             const [st] = await httpCall(srv.port, "/import", { req_id: id, csv: `${id},1` }, { agent });
             if (st === 200) ok++;
             else if (st === 429 || st === 503 || st === 504) overloadOrAbort++;
-            else unexpected++;
-          } catch {
-            unexpected++;
+            else failure("steady", id, st);
+          } catch (err) {
+            failure("steady", id, err);
           }
         }));
         // Phase B: abrupt client disconnects + recovery every 5th cycle
@@ -362,9 +385,9 @@ async function runSoak(work, durationS = 30) {
               const [st] = await httpCall(srv.port, "/import", { req_id: id, csv: `${id},1` });
               if (st === 200) ok++;
               else if (st === 429 || st === 503 || st === 504) overloadOrAbort++;
-              else unexpected++;
-            } catch {
-              overloadOrAbort++;
+              else failure("burst", id, st);
+            } catch (err) {
+              failure("burst", id, err);
             }
           }));
         }
@@ -372,8 +395,10 @@ async function runSoak(work, durationS = 30) {
       clearInterval(sampleTimer);
       agent.destroy();
       await sleep(100);
-      const finalFds = sampleFdCount(srv.pid);
-      const finalRss = sampleRssBytes(srv.pid);
+      await sampling;
+      if (sampleError) throw sampleError;
+      assert(rssAfterPrewarm > 0 && rssWin1.length && rssWin2.length, "missing RSS window");
+      const { fds: finalFds, rss: finalRss } = await sampleProcess(srv.pid);
       fdSamples.push({ ms: Math.round(performance.now() - t0), fds: finalFds });
       await srv.stop("SIGTERM");
 
@@ -387,7 +412,8 @@ async function runSoak(work, durationS = 30) {
       const growthPct = w1 > 0 ? ((w2 - w1) / w1) * 100 : 0;
       const fdStart = fdSamples.find((x) => x.ms >= warmupMs)?.fds ?? -1;
       const snap = inspectOrderDb(db);
-      assert.equal(unexpected, 0, `unexpected soak errors: ${unexpected}`);
+      assert.equal(unexpected, 0, `unexpected soak errors: ${unexpected} ${JSON.stringify(Object.fromEntries(errors))}`);
+      assert(fdStart > 0 && finalFds <= fdStart, "descriptor count did not return to baseline");
       assert(snap.total >= ok, `DB lost committed rows: total=${snap.total} < ok=${ok}`);
       assert(growthPct < 10, `retained RSS growth >= 10%: ${growthPct.toFixed(2)}%`);
       console.log(`PASS soak_${durationS}s: ok=${ok} overload_or_abort=${overloadOrAbort} unexpected=${unexpected} rss_w1=${w1} rss_w2=${w2} growth=${growthPct.toFixed(2)}% fd_start=${fdStart} fd_final=${finalFds}`);
@@ -411,9 +437,13 @@ async function runSoak(work, durationS = 30) {
         fd_final: finalFds,
         fd_max: Math.max(...fdSamples.map((x) => x.fds)),
         fd_leak_delta: fdStart >= 0 && finalFds >= 0 ? finalFds - fdStart : null,
-        macos_leaks_check: "0 leaks for 0 total leaked bytes (verified separately via `leaks` on 20k fixed-ID replays, 96k unique+disconnects, and 40s mixed soak)",
+        macos_leaks_check: null,
+        fd_samples: fdSamples,
       };
     } finally {
+      clearInterval(sampleTimer);
+      agent.destroy();
+      await sampling;
       await srv.stop("SIGTERM").catch(() => {});
     }
   } finally {

@@ -72,10 +72,9 @@ def validate_sql(cases):
                 assert result == (x + delta,), (expr, x, result)
 
 
-def qualify(service, slime, work, archive, fixture, variant):
+def qualify(service, slime, work, archive, fixture, variant, text):
     index, kind, expression, delta = variant
     src, prefix, value, token, rid, expected = TARGETS[service]
-    text = src.read_text()
     assert text.count(prefix + value) == 1, service
     edited = text.replace(prefix + value, prefix + expression.replace("X", token))
     with tempfile.TemporaryDirectory(dir=work, prefix=f"candidate-{index}-") as tmp:
@@ -109,6 +108,11 @@ def qualify(service, slime, work, archive, fixture, variant):
 def run(args):
     seed = args.seed if args.seed is not None else secrets.randbits(64)
     print(f"{args.service} seed {seed}", flush=True)
+    # Freeze the template once, even if a developer saves during a long campaign.
+    source = TARGETS[args.service][0]
+    template = source.read_text()
+    contract = HERE / (args.service + ".contract")
+    contract_bytes = contract.read_bytes()
     cases = variants(seed, args.groups)
     validate_sql(cases)
     with tempfile.TemporaryDirectory(prefix="slime-campaign-") as tmp:
@@ -120,20 +124,22 @@ def run(args):
             shutil.copyfile(args.capture, archive)
         else:
             archive = capture(args.service, slime, work)
-        contract = HERE / (args.service + ".contract")
         fixture = retain(slime, archive, contract, work)
         results = []
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-            for row in pool.map(lambda v: qualify(args.service, slime, work, archive, fixture, v), cases):
+            for row in pool.map(lambda v: qualify(args.service, slime, work, archive, fixture, v, template), cases):
                 print(json.dumps(row), flush=True)
                 results.append(row)
         for field in ("source_sha256", "binary_sha256"):
             assert len({row[field] for row in results}) == len(cases), field
         if sha256(slime.read_bytes()).hexdigest() != tool_digest:
             raise RuntimeError("toolchain changed during campaign")
-        report = dict(service=args.service, seed=seed, groups=args.groups, tool_sha256=tool_digest,
+        if source.read_text() != template or contract.read_bytes() != contract_bytes:
+            raise RuntimeError("source or contract changed during campaign")
+        report = dict(template_sha256=sha256(template.encode()).hexdigest(),
+                      service=args.service, seed=seed, groups=args.groups, tool_sha256=tool_digest,
                       incident_sha256=sha256(archive.read_bytes()).hexdigest(),
-                      contract_sha256=sha256(contract.read_bytes()).hexdigest(),
+                      contract_sha256=sha256(contract_bytes).hexdigest(),
                       cases=results)
         with args.out.open("x") as output:
             json.dump(report, output, indent=2)
