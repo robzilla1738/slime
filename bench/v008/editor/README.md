@@ -37,6 +37,33 @@ The CLI, editor and MCP must agree on the complete report for each target. The J
 
 The summary reports these ten comparisons in `targetEvidence`, separately from the generated `count` and `planted` fields. Its corpus SHA-256 covers both case files, relative file names, manifests, source text and expected values in fixture order. It excludes the temporary workspace and compiler, which has its own SHA-256.
 
+## Find an allocation that changes no results
+
+```sh
+node bench/v008/editor/parity.mjs target/debug/slime --allocations
+```
+
+The web provider already creates a buffer in `price`. Introduce another one
+inside its private `score` helper. Both calls still return 70. The editor
+shows `outer → price → score` and jumps to the new `columns` expression.
+The same edit leaves the native graph alone. Four comparisons cover both
+targets, the reverse change, and removing `@no_alloc` from a pure caller.
+The ordinary parity run includes these checks.
+
+In `impact.allocations`, each distinct case initializer or step function
+has a baseline and candidate summary. `state: ran` means Slime checked the
+selected target's static call graph using the same rules as `@no_alloc`.
+A missing or ambiguous root gives `state: unknown`. The `no_alloc` field
+reports the caller's contract. `potential_sites` includes unproved calls.
+It cannot tell you how many allocations ran or how many bytes they used.
+
+`first_unmatched_path` gives one example per side after matching operations
+by kind and call chain. A moved line alone does not create a new path.
+Repeated operations on the same chain are counted together. If one is
+added, its example may be an equivalent site on that chain. Compare the
+source digests before using a location. These static checks never authorize
+skipping tests and leave `resources` unmeasured.
+
 ## GPU impact regression
 
 ```sh

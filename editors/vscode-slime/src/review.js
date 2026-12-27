@@ -32,6 +32,18 @@ function choices(report) {
     });
   };
   for (const side of ["after", "before"]) {
+    for (const entry of impact.allocations ?? []) {
+      const info = entry[side];
+      const path = info?.first_unmatched_path;
+      if (!path) continue;
+      const chain = path.hops.map((hop) => hop.function).join(" → ");
+      const detail = [report.target, "Potential allocation", path.kind, chain]
+        .filter(Boolean)
+        .join(" · ");
+      for (const hop of path.hops) {
+        add(side, hop.function, hop.location, detail);
+      }
+    }
     const abi = impact.abi_consumers?.[side];
     for (const u of abi?.changed_layout_users ?? []) {
       add(

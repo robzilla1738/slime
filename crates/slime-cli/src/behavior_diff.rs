@@ -653,7 +653,7 @@ impl DiffArgs {
             ("target", text(case.target.as_str())),
             (
                 "impact",
-                impact::report(&base, &candidate, &original_files, &proposed_files),
+                impact::report(&base, &candidate, &original_files, &proposed_files, &case),
             ),
             ("baseline_blake3", text(&base_hash)),
             ("candidate_blake3", text(&candidate_hash)),
@@ -718,6 +718,13 @@ impl DiffArgs {
                     field("after")
                 ));
             }
+        }
+        if let Some(roots) = result
+            .get("impact")
+            .and_then(|i| i.get("allocations"))
+            .and_then(Json::as_array)
+        {
+            lines.extend(roots.iter().filter_map(impact::allocation_change));
         }
         if let Some(side) = result.get("impact").and_then(|impact| impact.get("abi_consumers")).and_then(|abi| abi.get("after")) {
             if let Some(calls) = side.get("direct_calls").and_then(Json::as_array) {

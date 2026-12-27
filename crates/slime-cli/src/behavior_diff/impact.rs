@@ -3,7 +3,7 @@
 use super::{object, text, Json, Module};
 use slime_mir::{
     compute_struct_layout,
-    no_alloc::callees_of,
+    no_alloc::{allocation_paths, callees_of, AllocationPath},
     types::{LayoutRule, StructDef},
     Function,
 };
@@ -40,7 +40,10 @@ fn inputs(module: &Module, files: &SourceMap) -> Json {
             object([
                 ("file", text(file.name())),
                 // Native editor hosts can check this without a third-party digest package.
-                ("sha256", text(&slime_pkg::sha256_hex(file.source().as_bytes()))),
+                (
+                    "sha256",
+                    text(&slime_pkg::sha256_hex(file.source().as_bytes())),
+                ),
                 (
                     "digest",
                     text(&blake3::hash(file.source().as_bytes()).to_string()),
@@ -179,14 +182,155 @@ fn changed_layouts<'a>(before: &'a Module, after: &'a Module) -> BTreeMap<&'a st
         .collect()
 }
 
+// Compare @no_alloc witnesses by operation and call chain. Byte offsets
+// move even when a provider only adds documentation.
+struct AllocationSites<'a> {
+    module: &'a Module,
+    paths: Vec<AllocationPath>,
+    no_alloc: bool,
+}
+
+impl<'a> AllocationSites<'a> {
+    fn from_root(module: &'a Module, root: &str) -> Option<Self> {
+        let mut matches = module.functions.iter().filter(|f| f.name == root);
+        let (Some(f), None) = (matches.next(), matches.next()) else {
+            return None;
+        };
+        Some(Self {
+            module,
+            paths: allocation_paths(module, f),
+            no_alloc: f.is_no_alloc || f.gpu_stage.is_some(),
+        })
+    }
+
+    fn route(&self, path: &AllocationPath) -> (&'static str, Vec<&'a str>) {
+        let chain = path
+            .hops
+            .iter()
+            .map(|(id, _)| self.module.functions[id.index()].name.as_str())
+            .collect();
+        (path.kind, chain)
+    }
+
+    fn first_unmatched(&self, other: &Self) -> Option<&AllocationPath> {
+        let mut remaining = BTreeMap::new();
+        for path in &other.paths {
+            *remaining.entry(other.route(path)).or_insert(0usize) += 1;
+        }
+        for path in &self.paths {
+            match remaining.get_mut(&self.route(path)) {
+                Some(n) if *n > 0 => *n -= 1,
+                _ => return Some(path),
+            }
+        }
+        None
+    }
+}
+
+fn allocation_summary(
+    side: Option<&AllocationSites>,
+    other: Option<&AllocationSites>,
+    files: &SourceMap,
+) -> Json {
+    let Some(sites) = side else {
+        return object([("state", text("unknown"))]);
+    };
+    // One changed witness per root keeps repeated steps and large callees
+    // from flooding the editor. A missing counterpart cannot establish a delta.
+    let changed = other
+        .and_then(|old| sites.first_unmatched(old))
+        .map(|path| {
+            let hops = path
+                .hops
+                .iter()
+                .map(|(id, span)| {
+                    object([
+                        ("function", text(&sites.module.functions[id.index()].name)),
+                        ("location", location(files, *span)),
+                    ])
+                })
+                .collect();
+            object([("kind", text(path.kind)), ("hops", Json::Array(hops))])
+        });
+    object([
+        ("state", text("ran")),
+        ("no_alloc", Json::Bool(sites.no_alloc)),
+        ("potential_sites", Json::Number(sites.paths.len() as f64)),
+        ("first_unmatched_path", changed.unwrap_or(Json::Null)),
+    ])
+}
+
+pub(super) fn allocation_change(root: &Json) -> Option<String> {
+    let summary = |side| {
+        let info = root.get(side)?;
+        let sites = info.get("potential_sites")?.as_usize()?;
+        let mut label = sites.to_string();
+        if info.get("no_alloc") == Some(&Json::Bool(true)) {
+            label.push_str(" @no_alloc");
+        }
+        if let Some(path) = info
+            .get("first_unmatched_path")
+            .filter(|p| **p != Json::Null)
+        {
+            let chain = path
+                .get("hops")?
+                .as_array()?
+                .iter()
+                .filter_map(|hop| hop.get("function")?.as_str())
+                .collect::<Vec<_>>();
+            label.push_str(&format!(
+                " ({} via {})",
+                path.get("kind")?.as_str()?,
+                chain.join(" → ")
+            ));
+        }
+        Some(label)
+    };
+    let before = summary("before");
+    let after = summary("after");
+    if before == after {
+        return None;
+    }
+    Some(format!(
+        "{}  potential allocation sites (static)  {} → {}",
+        root.get("root")?.as_str()?,
+        before.as_deref().unwrap_or("unknown"),
+        after.as_deref().unwrap_or("unknown")
+    ))
+}
+
 pub(super) fn report(
     before: &Module,
     after: &Module,
     old_context: &super::consumers::Context,
     new_context: &super::consumers::Context,
+    case: &super::Case<'_>,
 ) -> Json {
     let original = &old_context.files;
     let proposed = &new_context.files;
+    let roots: BTreeSet<_> = case
+        .init
+        .into_iter()
+        .chain(case.steps.iter().map(|s| s.function))
+        .collect();
+    let allocations = roots
+        .into_iter()
+        .map(|root| {
+            let old = AllocationSites::from_root(before, root);
+            let new = AllocationSites::from_root(after, root);
+            object([
+                ("root", text(root)),
+                (
+                    "before",
+                    allocation_summary(old.as_ref(), new.as_ref(), original),
+                ),
+                (
+                    "after",
+                    allocation_summary(new.as_ref(), old.as_ref(), proposed),
+                ),
+            ])
+        })
+        .collect();
     let mut reverse = BTreeMap::<&str, BTreeSet<&str>>::new();
     let mut by_name = BTreeMap::<&str, [Option<&Function>; 2]>::new();
     let mut indirect = BTreeSet::new();
@@ -274,6 +418,7 @@ pub(super) fn report(
         ("indirect_callers", names(indirect)),
         ("ambiguous_symbols", names(ambiguous)),
         ("tests", text("not run by diff")),
+        ("allocations", Json::Array(allocations)),
         ("resources", text("unmeasured")),
         ("can_skip_tests", Json::Bool(false)),
     ])

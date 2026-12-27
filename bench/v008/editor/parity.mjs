@@ -32,7 +32,8 @@ assert.throws(() => offset(unicode + " ", cursor), /Source changed/);
 const slime = resolve(process.argv[2] ?? "target/release/slime");
 const compilerSha256 = sha256(readFileSync(slime));
 const gpuOnly = process.argv[3] === "--gpu";
-const count = gpuOnly ? 1 : Number(process.argv[3] ?? 1000);
+const allocationsOnly = process.argv[3] === "--allocations";
+const count = gpuOnly || allocationsOnly ? 1 : Number(process.argv[3] ?? 1000);
 assert(Number.isSafeInteger(count) && count > 0);
 const root = mkdtempSync(join(tmpdir(), "slime parity "));
 const fixture = join(root, "result.case");
@@ -355,6 +356,105 @@ async function targetControls() {
   };
 }
 
+// A private helper starts using a temporary buffer. Only the web target
+// reaches the edit. Every observed return value stays the same.
+async function allocationControls() {
+  const base = platformTree("clean", "generated.slime", 10, 70);
+  const edit = platformTree("buffer", "generated.slime", 10, 70);
+  const code = `// Price 水
+@copy
+struct Point { x: u32 }
+fn score() -> u32 {
+    let _ = columns.<Point>.with_capacity(4u32)
+    70u32
+}
+pub fn price() -> u32 { let _ = columns.<Point>.new(); score() }
+`;
+  const path = (tree) => join(tree.dir, "../web/generated.slime");
+  writeFileSync(path(base), code.replace(/    let _ = .*\n/, ""));
+  writeFileSync(path(edit), code);
+  const web = join(root, "alloc-web.case");
+  writeFileSync(
+    web,
+    "case v1 alloc\ntarget web\nwatch result\nstep a outer\nstep b outer\n",
+  );
+  for (const [target, left, right, oldSites, newSites] of [
+    ["native", base, edit, 0, 0],
+    ["web", base, edit, 1, 2],
+    ["web", edit, base, 2, 1],
+  ]) {
+    const casePath = target === "native" ? fixture : web;
+    const report = await compareAll(
+      "buffer-" + target + newSites,
+      left.dir,
+      right.dir,
+      casePath,
+      0,
+    );
+    const { impact } = report;
+    assert.equal(report.target, target);
+    assert.equal(impact.resources, "unmeasured");
+    assert.equal(impact.can_skip_tests, false);
+    assert.equal(impact.allocations.length, 1);
+    const [entry] = impact.allocations;
+    assert.equal(entry.root, "outer");
+    for (const [side, count] of [
+      ["before", oldSites],
+      ["after", newSites],
+    ]) {
+      const info = entry[side];
+      assert.equal(info.state, "ran");
+      assert.equal(info.potential_sites, count);
+      const jumps = choices(report).filter(
+        (row) => row.side === side && row.detail.includes("ColumnsNew"),
+      );
+      if (count < 2) {
+        assert.equal(info.first_unmatched_path, null);
+        assert.deepEqual(jumps, []);
+        continue;
+      }
+      const { kind, hops } = info.first_unmatched_path;
+      assert.equal(kind, "ColumnsNew");
+      assert.deepEqual(
+        hops.map((hop) => hop.function),
+        ["outer", "__pkg_pricing__price", "__pkg_pricing__score"],
+      );
+      assert.equal(hops.at(-1).location.file, "pricing/generated.slime");
+      assert.equal(jumps.length, 3);
+      const leaf = jumps.find((jump) => jump.label === "__pkg_pricing__score");
+      assert.equal(offset(code, leaf), code.indexOf("columns."));
+      assert.throws(
+        () => offset(readFileSync(path(base), "utf8"), leaf),
+        /Source changed/,
+      );
+    }
+  }
+  // Removing a contract is visible even when the implementation stays pure.
+  const app = join(base.dir, "rates.slime");
+  writeFileSync(
+    app,
+    readFileSync(app, "utf8").replace("@export", "@no_alloc\n@export"),
+  );
+  const contract = await compareAll("budget", base.dir, edit.dir, fixture, 0);
+  const [budget] = contract.impact.allocations;
+  assert.equal(budget.before.no_alloc, true);
+  assert.equal(budget.after.no_alloc, false);
+  assert.equal(budget.before.potential_sites, 0);
+  assert.equal(budget.after.potential_sites, 0);
+  const { stdout } = await promisify(execFile)(slime, [
+    "diff",
+    base.dir,
+    edit.dir,
+    "--case",
+    fixture,
+  ]);
+  assert.match(
+    stdout,
+    /outer  potential allocation sites \(static\)  0 @no_alloc → 0/,
+  );
+  return { count: 4, site: "ColumnsNew", compilerAnalysis: "static" };
+}
+
 // Keep the CPU observation, workgroup attribute and dependency body
 // independently editable. Equal-width changes preserve all unrelated spans.
 function gpuTree(side, group, value, shared) {
@@ -569,6 +669,16 @@ async function realImporter() {
 }
 
 async function main() {
+  if (allocationsOnly) {
+    console.log(
+      JSON.stringify({
+        compilerSha256,
+        allocations: await allocationControls(),
+        root,
+      }),
+    );
+    return;
+  }
   if (gpuOnly) {
     console.log(
       JSON.stringify({ compilerSha256, gpu: await gpuControls(), root }),
@@ -591,6 +701,7 @@ async function main() {
   assert(metadata.complete);
   await realImporter();
   const targetEvidence = await targetControls();
+  const allocations = await allocationControls();
   const gpu = await gpuControls();
   for (let id = 1; id <= 2 * count; id++) {
     let base = join(root, "base.slime");
@@ -641,6 +752,7 @@ async function main() {
       planted: failures,
       realImporter: true,
       targetEvidence,
+      allocations,
       gpu,
       compilerSha256,
       root,
