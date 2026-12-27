@@ -118,14 +118,16 @@ typedef struct st_task_entry_t {
     slime_task_frame_t frame;
     slime_task_step_fn step;
     void *task_ctx;
+    /* The task owns its ready-queue node. Entries have a stable address
+     * until pool destruction, even when the slots array grows. */
+    struct st_task_entry_t *ready_prev;
+    struct st_task_entry_t *ready_next;
 } st_task_entry_t;
 
 typedef struct st_queue_t {
     st_mutex_t mu;
-    slime_task_id_t *ids;
-    size_t head;
-    size_t len;
-    size_t cap;
+    st_task_entry_t *head;
+    st_task_entry_t *tail;
 } st_queue_t;
 
 typedef struct st_wait_edge_t {
@@ -384,72 +386,66 @@ static void emit_event(slime_task_pool_t *pool, slime_runtime_event_t ev) {
     }
 }
 
-static bool queue_push(st_queue_t *q, slime_task_id_t id) {
+/* Only the transition to ST_READY publishes a node, once per transition.
+ * Once a spawn is visible, no queue operation may depend on allocation.
+ * The queue mutex protects links. Release it before taking the pool mutex. */
+static void queue_push(st_queue_t *q, st_task_entry_t *e) {
     st_mutex_lock(&q->mu);
-    if (q->len == q->cap) {
-        size_t new_cap = q->cap == 0 ? 64 : q->cap * 2;
-        slime_task_id_t *nb = (slime_task_id_t *)malloc(new_cap * sizeof(slime_task_id_t));
-        if (!nb) {
-            st_mutex_unlock(&q->mu);
-            return false;
-        }
-        for (size_t i = 0; i < q->len; i++) {
-            nb[i] = q->ids[(q->head + i) % q->cap];
-        }
-        free(q->ids);
-        q->ids = nb;
-        q->head = 0;
-        q->cap = new_cap;
+    e->ready_prev = q->tail;
+    e->ready_next = NULL;
+    if (q->tail) {
+        q->tail->ready_next = e;
+    } else {
+        q->head = e;
     }
-    q->ids[(q->head + q->len) % q->cap] = id;
-    q->len++;
+    q->tail = e;
     st_mutex_unlock(&q->mu);
-    return true;
+}
+
+static void queue_unlink_locked(st_queue_t *q, st_task_entry_t *e) {
+    if (e->ready_prev) {
+        e->ready_prev->ready_next = e->ready_next;
+    } else {
+        q->head = e->ready_next;
+    }
+    if (e->ready_next) {
+        e->ready_next->ready_prev = e->ready_prev;
+    } else {
+        q->tail = e->ready_prev;
+    }
+    e->ready_prev = e->ready_next = NULL;
+}
+
+static bool queue_pop(st_queue_t *q, bool steal, slime_task_id_t *out) {
+    st_mutex_lock(&q->mu);
+    st_task_entry_t *e = steal ? q->tail : q->head;
+    if (e) {
+        *out = e->id;
+        queue_unlink_locked(q, e);
+    }
+    st_mutex_unlock(&q->mu);
+    return e != NULL;
 }
 
 static bool queue_pop_front(st_queue_t *q, slime_task_id_t *out) {
-    st_mutex_lock(&q->mu);
-    if (q->len == 0) {
-        st_mutex_unlock(&q->mu);
-        return false;
-    }
-    *out = q->ids[q->head];
-    q->head = (q->head + 1) % q->cap;
-    q->len--;
-    st_mutex_unlock(&q->mu);
-    return true;
+    return queue_pop(q, false, out);
 }
 
 static bool queue_pop_back(st_queue_t *q, slime_task_id_t *out) {
-    st_mutex_lock(&q->mu);
-    if (q->len == 0) {
-        st_mutex_unlock(&q->mu);
-        return false;
-    }
-    size_t tail = (q->head + q->len - 1) % q->cap;
-    *out = q->ids[tail];
-    q->len--;
-    st_mutex_unlock(&q->mu);
-    return true;
+    return queue_pop(q, true, out);
 }
 
 static bool queue_remove(st_queue_t *q, slime_task_id_t target) {
     st_mutex_lock(&q->mu);
-    for (size_t i = 0; i < q->len; i++) {
-        size_t pos = (q->head + i) % q->cap;
-        if (q->ids[pos] == target) {
-            for (size_t j = i; j + 1 < q->len; j++) {
-                size_t dst = (q->head + j) % q->cap;
-                size_t src = (q->head + j + 1) % q->cap;
-                q->ids[dst] = q->ids[src];
-            }
-            q->len--;
-            st_mutex_unlock(&q->mu);
-            return true;
-        }
+    st_task_entry_t *e = q->head;
+    while (e && e->id != target) {
+        e = e->ready_next;
+    }
+    if (e) {
+        queue_unlink_locked(q, e);
     }
     st_mutex_unlock(&q->mu);
-    return false;
+    return e != NULL;
 }
 
 static st_task_entry_t *slot_get_locked(slime_task_pool_t *pool, slime_task_id_t id) {
@@ -637,7 +633,7 @@ static void wake_task(slime_task_pool_t *pool, slime_task_id_t tid) {
     }
     st_mutex_unlock(&pool->mu);
     if (push) {
-        (void)queue_push(&pool->queues[qidx], tid);
+        queue_push(&pool->queues[qidx], e);
         st_mutex_lock(&pool->mu);
         st_cond_broadcast(&pool->cv);
         st_mutex_unlock(&pool->mu);
@@ -650,7 +646,7 @@ static void chan_remove_waiter(slime_chan_t *chan, slime_task_id_t tid);
 static void cancel_scope_tasks(slime_task_pool_t *pool, slime_task_scope_t *scope) {
     size_t idx = 0;
     for (;;) {
-        slime_task_id_t batch[64];
+        st_task_entry_t *batch[64];
         size_t blen = 0;
         bool done = false;
         st_mutex_lock(&pool->mu);
@@ -667,7 +663,7 @@ static void cancel_scope_tasks(slime_task_pool_t *pool, slime_task_scope_t *scop
             if (e->status == ST_PARKED) {
                 e->status = ST_READY;
                 pool->parked_count--;
-                batch[blen++] = e->id;
+                batch[blen++] = e;
             }
         }
         done = (idx >= scope->tasks_len);
@@ -677,7 +673,7 @@ static void cancel_scope_tasks(slime_task_pool_t *pool, slime_task_scope_t *scop
             st_mutex_lock(&pool->mu);
             qidx = pool->next_worker++ % pool->num_workers;
             st_mutex_unlock(&pool->mu);
-            (void)queue_push(&pool->queues[qidx], batch[i]);
+            queue_push(&pool->queues[qidx], batch[i]);
         }
         if (done) {
             break;
@@ -777,7 +773,7 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
         st_mutex_lock(&pool->mu);
         e->status = ST_READY;
         st_mutex_unlock(&pool->mu);
-        (void)queue_push(&pool->queues[widx], tid);
+        queue_push(&pool->queues[widx], e);
         st_mutex_lock(&pool->mu);
         st_cond_broadcast(&pool->cv);
         st_mutex_unlock(&pool->mu);
@@ -794,7 +790,7 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
         }
         st_mutex_unlock(&pool->mu);
         if (requeue) {
-            (void)queue_push(&pool->queues[widx], tid);
+            queue_push(&pool->queues[widx], e);
             st_mutex_lock(&pool->mu);
             st_cond_broadcast(&pool->cv);
             st_mutex_unlock(&pool->mu);
@@ -1038,7 +1034,6 @@ void slime_task_pool_destroy(slime_task_pool_t *pool) {
     free(pool->chans);
     if (pool->queues) {
         for (size_t i = 0; i < pool->num_workers; i++) {
-            free(pool->queues[i].ids);
             st_mutex_destroy(&pool->queues[i].mu);
         }
         free(pool->queues);
@@ -1280,7 +1275,7 @@ static slime_task_id_t task_scope_spawn_internal(
     ev.label = e->frame.call_site;
     emit_event(pool, ev);
 
-    (void)queue_push(&pool->queues[qidx], id);
+    queue_push(&pool->queues[qidx], e);
     st_mutex_lock(&pool->mu);
     st_cond_broadcast(&pool->cv);
     st_mutex_unlock(&pool->mu);
