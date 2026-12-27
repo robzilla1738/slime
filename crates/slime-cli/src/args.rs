@@ -1024,13 +1024,15 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
         }
         i += 1;
     }
-    if emit_compute && (!lib || target != BuildTarget::Web) {
-        return Err("--emit-compute requires --lib --target web".into());
+    let native_map = emit_compute && lib && matches!(target, BuildTarget::Native | BuildTarget::C)
+        && simd128 == Some(true);
+    if emit_compute && !native_map && (!lib || target != BuildTarget::Web) {
+        return Err("--emit-compute requires --lib --target web or --lib --target native|c --simd128".into());
     }
     if host_allocator && target != BuildTarget::Web {
         return Err("--host-allocator requires --target web".into());
     }
-    if simd128.is_some() && !matches!(target, BuildTarget::Web | BuildTarget::WebWorklet) {
+    if simd128.is_some() && !native_map && !matches!(target, BuildTarget::Web | BuildTarget::WebWorklet) {
         return Err("--simd128/--no-simd128 requires --target web or web-worklet".into());
     }
     if target_cpu.is_some() && matches!(target, BuildTarget::Web | BuildTarget::WebWorklet) {
@@ -1624,13 +1626,14 @@ Commands:
   build <file|pkg> [--target native|web|web-worklet|clap|c|swift|rust|windows-x86_64-msvc] [--lib] [--window]
                    [--release|--dev] [--debug] [--opt size|speed]
                    [--target-cpu generic|x86-64-v3|apple-m1|native]
-                   [--simd128|--no-simd128 (web|web-worklet)]
+                   [--simd128|--no-simd128 (web|web-worklet)] [--simd128 (native|c with --emit-compute)]
                    [--host-allocator (web)] [--record-runtime] [--fault-inject] [--locked] [--offline] [--emit-iface] [--reuse] [--out DIR]
                    [--emit-llvm] [--emit-shaders] [--emit-compute] [--bundle-html] [--budget-bytes N]
                    [--gzip-budget-bytes N] [--budget-kib N] [--gzip-budget-kib N] [--json]
                                                  Build native/X11, Web, AudioWorklet, CLAP, C/MSVC, Swift, or Rust cartridge
                                                  --reuse verifies local native, C, Rust or Wasm backend results
                                                  --emit-compute adds WebGPU/Wasm map bindings for --lib --target web
+                                                 --emit-compute --simd128 adds native f32 maps for --lib --target native|c
   size <binary> [--ledger] [--diff OLD] [--budget-bytes N] [--gzip-budget-bytes N]
                 [--budget-kib N] [--gzip-budget-kib N] [--json]
                                                  Inspect decimal bytes, ledger, or build diff

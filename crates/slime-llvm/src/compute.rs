@@ -1,4 +1,4 @@
-//! Optional Wasm batch adapter. One JS call loops over a chunk of GPU-layout records.
+//! Batch adapters for Wasm and native SIMD maps.
 use super::*;
 use std::ops::Range;
 
@@ -57,10 +57,21 @@ pub(super) fn append_batch(
     buffers: &[Buffer],
 ) -> Result<(), String> {
     let out = func.param_locals().len();
-    if buffers.len() != out + 1 || opts.target != Target::Wasm32 {
-        return Err(format!("invalid Wasm compute signature for {}", func.name));
+    if buffers.len() != out + 1 {
+        return Err(format!("invalid compute signature for {}", func.name));
     }
-    let _ = write!(ir, "\ndefine void @{symbol}(i32 %count");
+    let linkage = if opts.target == Target::Native {
+        if !(is_aarch64_native(opts) || is_x86_64_native(opts)) {
+            return Err(format!(
+                "native SIMD requires an ARM64 or x86-64 binary f32 map for {}",
+                func.name
+            ));
+        }
+        "internal "
+    } else {
+        ""
+    };
+    let _ = write!(ir, "\ndefine {linkage}void @{symbol}(i32 %count");
     for i in 0..buffers.len() {
         let _ = write!(ir, ", ptr %buf{i}");
     }
@@ -73,7 +84,7 @@ pub(super) fn append_batch(
     let mut body = String::new();
     let mut args = Vec::new();
     for (i, (buffer, ty)) in buffers.iter().zip(types).enumerate() {
-        let (size, align) = llvm_type_size_align(module, ty, Target::Wasm32);
+        let (size, align) = llvm_type_size_align(module, ty, opts.target);
         let bytes: u32 = buffer.fields.iter().map(|f| f.end - f.start).sum();
         if size != bytes || size == 0 || align > 4 {
             return Err(format!("incompatible compute layout for {} buffer {i}: CPU {size} bytes, GPU {bytes} live bytes", func.name));
@@ -188,17 +199,30 @@ pub fn simd_op(func: &Function, buffers: &[Buffer]) -> Option<&'static str> {
 
 /// Use unaligned vector loads: chunk buffers are packed end to end, and
 /// even a page-aligned start does not imply a 16-byte-aligned second array.
-pub(super) fn append_simd(ir: &mut String, batch: &str, op: &str) {
+pub(super) fn append_simd(ir: &mut String, batch: &str, op: &str, target: Target) {
+    let (result, guard, finish) = match target {
+        Target::Wasm32 => ("void", "", "ret void"),
+        Target::Native => (
+            "i32",
+            NATIVE_GUARD,
+            "%groups = lshr i32 %count, 2\n  ret i32 %groups",
+        ),
+    };
+    let vector_entry = if target == Target::Native {
+        "start"
+    } else {
+        "entry"
+    };
     let _ = writeln!(
         ir,
         r#"
-define void @{batch}_simd(i32 %count, ptr %a, ptr %b, ptr %out) nounwind {{
+define {result} @{batch}_simd(i32 %count, ptr %a, ptr %b, ptr %out) nounwind {{
 entry:
-  %end = and i32 %count, -4
+{guard}  %end = and i32 %count, -4
   %short = icmp eq i32 %end, 0
   br i1 %short, label %tail, label %vector
 vector:
-  %i = phi i32 [0, %entry], [%next, %vector]
+  %i = phi i32 [0, %{vector_entry}], [%next, %vector]
   %pa = getelementptr float, ptr %a, i32 %i
   %pb = getelementptr float, ptr %b, i32 %i
   %po = getelementptr float, ptr %out, i32 %i
@@ -215,7 +239,45 @@ tail:
   %tb = getelementptr float, ptr %b, i32 %end
   %to = getelementptr float, ptr %out, i32 %end
   call void @{batch}(i32 %remaining, ptr %ta, ptr %tb, ptr %to)
-  ret void
+  {finish}
 }}"#
     );
 }
+
+// Signed GEP indices require a positive i32 count. Reject overlaps before
+// the first write, including partial overlaps in either direction. The two
+// read-only arrays may alias. Array capacity remains a C caller obligation.
+const NATIVE_GUARD: &str = r#"  %short_count = icmp slt i32 %count, 4
+  %aa = ptrtoint ptr %a to i64
+  %bb = ptrtoint ptr %b to i64
+  %oo = ptrtoint ptr %out to i64
+  %null_a = icmp eq i64 %aa, 0
+  %null_b = icmp eq i64 %bb, 0
+  %null_out = icmp eq i64 %oo, 0
+  %null_in = or i1 %null_a, %null_b
+  %null = or i1 %null_in, %null_out
+  %in_bits = or i64 %aa, %bb
+  %bits = or i64 %in_bits, %oo
+  %low = and i64 %bits, 3
+  %unaligned = icmp ne i64 %low, 0
+  %length = zext i32 %count to i64
+  %bytes = shl i64 %length, 2
+  %ao = sub i64 %aa, %oo
+  %oa = sub i64 %oo, %aa
+  %bo = sub i64 %bb, %oo
+  %ob = sub i64 %oo, %bb
+  %a_after = icmp ult i64 %ao, %bytes
+  %a_before = icmp ult i64 %oa, %bytes
+  %b_after = icmp ult i64 %bo, %bytes
+  %b_before = icmp ult i64 %ob, %bytes
+  %alias_a = or i1 %a_after, %a_before
+  %alias_b = or i1 %b_after, %b_before
+  %alias = or i1 %alias_a, %alias_b
+  %bad_ptr = or i1 %null, %unaligned
+  %bad_range = or i1 %short_count, %alias
+  %reject = or i1 %bad_ptr, %bad_range
+  br i1 %reject, label %invalid, label %start
+invalid:
+  ret i32 0
+start:
+"#;

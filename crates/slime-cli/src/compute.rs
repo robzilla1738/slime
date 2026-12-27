@@ -1,4 +1,4 @@
-//! Generate a zero-dependency WebGPU/Wasm loader only for --emit-compute.
+//! Generate WebGPU/Wasm or native SIMD bindings only for --emit-compute.
 use crate::commands::json_escape;
 use slime_gpu::CompiledGpuBundle;
 use slime_llvm::emit::compute::{Batch, Buffer};
@@ -16,22 +16,41 @@ pub fn prepare(
     exports: &mut Vec<String>,
     aliases: &[(String, String)],
     simd: bool,
+    native: bool,
 ) -> Result<Compute, String> {
     let missing = "--emit-compute requires a value-returning @cpu_gpu kernel";
     let shaders = shaders.ok_or(missing)?;
     let mut batches = Vec::new();
     let mut descriptors = Vec::new();
-    for entry in &shaders.manifest.entry_points {
-        let Some(map) = &entry.pointwise else {
-            continue;
-        };
-        let symbol = format!("__slime_batch_{}", batches.len());
-        if mir.func_by_name(&symbol).is_some() || aliases.iter().any(|(_, alias)| alias == &symbol)
+    let mut symbols = std::collections::BTreeSet::new();
+    let mut reserve = |symbol: &str| {
+        if mir.func_by_name(symbol).is_some()
+            || aliases.iter().any(|(_, alias)| alias == symbol)
+            || !symbols.insert(symbol.to_owned())
         {
             return Err(format!(
                 "generated compute export {symbol} is already in use"
             ));
         }
+        Ok(())
+    };
+    for entry in &shaders.manifest.entry_points {
+        let Some(map) = &entry.pointwise else {
+            continue;
+        };
+        let symbol = if native {
+            if !entry
+                .source_name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            {
+                return Err(format!("invalid native compute name {}", entry.source_name));
+            }
+            format!("slime_map_{}", entry.source_name)
+        } else {
+            format!("__slime_batch_{}", batches.len())
+        };
+        reserve(&symbol)?;
         let mut buffers = Vec::new();
         let mut bindings = Vec::new();
         for name in map.inputs.iter().chain([&map.output, &map.count]) {
@@ -85,18 +104,23 @@ pub fn prepare(
         let width = map.width;
         let slots = bindings.join(",");
         let vectorized = simd && slime_llvm::emit::compute::simd_op(function, &buffers).is_some();
+        if native && !vectorized {
+            return Err(format!("native SIMD requires a strict f32 binary map (+, -, *, /) on two storage arguments in order, unsupported kernel {name}"));
+        }
         let vector_flag = if vectorized { ",simd:true" } else { "" };
         descriptors.push(format!(
             r#"["{name}",{{shader:"{shader}",batch:"{symbol}",width:{width},canStep:{can_step},padded:{padded},slots:[{slots}]{vector_flag}}}]"#
         ));
         if vectorized {
             let vector = format!("{symbol}_simd");
-            if mir.func_by_name(&vector).is_some() || aliases.iter().any(|(_, a)| a == &vector) {
-                return Err(format!("generated compute export {vector} is already in use"));
+            reserve(&vector)?;
+            if !native {
+                exports.push(vector);
             }
-            exports.push(vector);
         }
-        exports.push(symbol.clone());
+        if !native {
+            exports.push(symbol.clone());
+        }
         batches.push(Batch {
             function: entry.source_name.clone(),
             symbol,
@@ -115,6 +139,29 @@ pub fn prepare(
 }
 
 impl Compute {
+    pub fn append_native_header(&self, header: &mut String) {
+        use std::fmt::Write;
+        header.push_str(
+            r#"
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+/* Supply count floats per array, with output disjoint from both inputs.
+   Returns count / 4 vector groups after writing all results including the tail.
+   Zero means rejected with no writes. Count must be between 4 and INT32_MAX. */
+"#,
+        );
+        for batch in &self.batches {
+            let _ = writeln!(
+                header,
+                "uint32_t {}_simd(uint32_t count, const float *a, const float *b, float *out);",
+                batch.symbol
+            );
+        }
+        header.push_str("#ifdef __cplusplus\n}\n#endif\n");
+    }
+
     pub fn write(
         &self,
         dir: &Path,
@@ -141,7 +188,9 @@ impl Compute {
         let mut declarations = format!("export type KernelName = {names};\n{types}");
         if self.simd {
             loader.push_str(include_str!("../../../runtime/slime-rt-web/slime_simd.mjs"));
-            declarations.push_str(include_str!("../../../runtime/slime-rt-web/slime_simd.d.mts"));
+            declarations.push_str(include_str!(
+                "../../../runtime/slime-rt-web/slime_simd.d.mts"
+            ));
         }
         // A separate import keeps existing fixed-backend bundles byte-identical.
         let adaptive = format!(

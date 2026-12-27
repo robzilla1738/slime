@@ -217,6 +217,10 @@ pub fn emit_module_with_record_sites(
         .iter()
         .filter_map(|name| module.func_by_name(name).map(|f| f.id))
         .collect();
+    let native_maps = options.target == Target::Native && !batches.is_empty();
+    if native_maps && options.export_aliases.is_empty() && explicit_roots.is_empty() {
+        explicit_roots = release_roots(module, &[]);
+    }
     for batch in batches {
         let f = module.func_by_name(&batch.function)
             .ok_or_else(|| CodegenError::new(format!("missing compute function {}", batch.function)))?;
@@ -246,6 +250,19 @@ pub fn emit_module_with_record_sites(
         }
     }
 
+    let shake = |roots: &[slime_mir::FuncId]| {
+        let mut shaken = tree_shake(module, roots).0;
+        if native_maps {
+            // The scalar tail needs its helper reachable, but an internal map
+            // such as "div" must never replace a C library symbol.
+            shaken.entry_points.retain(|id| {
+                let f = &shaken.functions[id.index()];
+                f.is_pub || !batches.iter().any(|batch| batch.function == f.name)
+                    || options.export_aliases.iter().any(|(name, _)| name == &f.name)
+            });
+        }
+        shaken
+    };
     let shaken_owned;
     let m: &Module = if options.profile == BuildProfile::Release {
         let rel_roots = release_roots(module, &explicit_roots);
@@ -259,10 +276,10 @@ pub fn emit_module_with_record_sites(
                 msgs.join("\n")
             )));
         }
-        shaken_owned = tree_shake(module, &rel_roots).0;
+        shaken_owned = shake(&rel_roots);
         &shaken_owned
     } else if options.tree_shake {
-        shaken_owned = tree_shake(module, &explicit_roots).0;
+        shaken_owned = shake(&explicit_roots);
         &shaken_owned
     } else {
         module
@@ -864,9 +881,14 @@ pub fn emit_module_with_record_sites(
     for batch in batches {
         let func = m.func_by_name(&batch.function)
             .ok_or_else(|| CodegenError::new(format!("compute function {} unavailable in this profile", batch.function)))?;
+        if native_maps && !batch.simd {
+            return Err(CodegenError::new("native compute requires a SIMD batch"));
+        }
         compute::append_batch(&mut out, m, options, func, &batch.symbol, &batch.buffers)
             .map_err(CodegenError::new)?;
-        exported.push(batch.symbol.clone());
+        if options.target == Target::Wasm32 {
+            exported.push(batch.symbol.clone());
+        }
         if batch.simd {
             if !options.simd128 {
                 return Err(CodegenError::new("forced SIMD batch requires simd128"));
@@ -874,7 +896,7 @@ pub fn emit_module_with_record_sites(
             let vector = format!("{}_simd", batch.symbol);
             let op = compute::simd_op(func, &batch.buffers)
                 .ok_or_else(|| CodegenError::new("unsupported SIMD batch after lowering"))?;
-            compute::append_simd(&mut out, &batch.symbol, op);
+            compute::append_simd(&mut out, &batch.symbol, op, options.target);
             exported.push(vector);
         }
     }

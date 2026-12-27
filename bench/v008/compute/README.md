@@ -107,3 +107,55 @@ With all three paths eligible, successive calls in a fresh size and step bucket 
 Read `eligible`, `simdRejected` and `gpuRejected` for constraints and `cpuMs`, `simdMs`, `gpuMs` for prior measurements. GPU transfer limits and adapter absence leave SIMD available. The default `minSimdCount` is four. Shorter inputs and unsupported kernels keep the ordinary paths. A build without explicit SIMD reports the missing build option. A mismatched Wasm artifact fails instead of silently changing backends.
 
 For supported kernels this loads one compiled Wasm module into two private instances, each with its own linear memory. Load time and that memory cost are separate from steady dispatch timings and GPU limits. CPU means the ordinary compiler adapter, which may itself be optimized. Selection does not imply an independent speedup. A browser without Wasm SIMD support still needs a non-SIMD build.
+
+## Force a native SIMD map
+
+The same strict two-input f32 maps can be built as native libraries on
+ARM64 and x86-64. For the `times` example above, save the kernel as
+`pair.slime` and run
+
+```fish
+slime build pair.slime --lib --target native --release --emit-compute --simd128 --out out
+```
+
+The generated `out/pair.h` declares a C11 and C++17 entry point. Link a
+consumer against `out/libpair.a`. The C cartridge target also accepts
+both switches. No web loader, device or runtime selection is involved.
+
+```c
+#include "pair.h"
+
+int main(void) {
+    const float a[] = {1, 2, 3, 4, 5};
+    const float b[] = {3, 3, 3, 3, 3};
+    float out[5];
+    uint32_t groups = slime_map_times_simd(5, a, b, out);
+    return groups != 1 || out[0] != 3 || out[4] != 15;
+}
+```
+
+All pointwise kernels in this build must pass the same MIR check as the
+four-lane Wasm path. A uniform, a compound expression or reversed operands
+cause a build diagnostic. Ordinary native builds keep their existing ABI.
+
+Pass three arrays of at least `count` floats. The two read-only inputs may
+alias. The output must be disjoint from both. Pointers need float alignment
+only. Counts below 4 or above `INT32_MAX`, null or misaligned pointers and
+output overlap return zero before any write. The caller remains responsible
+for capacity and pointer validity. Success returns `count / 4` groups after
+the scalar helper has handled any final one to three elements.
+
+Run the [native integration test](../../../crates/slime-cli/tests/native_simd.rs)
+with Clang and llvm-objdump on the path.
+
+```fish
+cargo test -p slime-cli --test native_simd -- --nocapture
+```
+
+It disassembles the generated object and links a [C driver](../../../crates/slime-cli/tests/native_simd.c)
+against the actual archive. A second build swaps all four vector operations
+in disposable LLVM IR. The expected result changes only for complete groups.
+A separate C++ consumer covers a map with no explicit scalar export. The
+macOS ARM64 run observed four NEON arithmetic instructions and verified
+counts through 1,000,000. Independent x86-64 execution remains outstanding.
+This test measures correctness only.
