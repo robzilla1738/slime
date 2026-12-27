@@ -37,6 +37,35 @@ The CLI, editor and MCP must agree on the complete report for each target. The J
 
 The summary reports these ten comparisons in `targetEvidence`, separately from the generated `count` and `planted` fields. Its corpus SHA-256 covers both case files, relative file names, manifests, source text and expected values in fixture order. It excludes the temporary workspace and compiler, which has its own SHA-256.
 
+## Generated assets on different targets
+
+```sh
+node bench/v008/editor/parity.mjs target/debug/slime --embedded
+```
+
+The application and both providers embed their own `weights.bin`. Across
+ten comparisons the Slime source stays identical. The controls replace
+a byte that no caller reads, edit only the native provider, offset a change
+in the web provider with an opposite change in the app, change both
+providers and restore the original bytes. An unchanged result can still
+have different inputs. The CLI prints the number of matched sites with
+changed bytes. In the editor choose **Embedded input** to jump to the
+source expression. The target, size and digest distinguish the two sides.
+
+Three more comparisons leave a web input unavailable and then restore
+it at a new source offset. The native comparison still works. The web
+comparison must fail on all three transports without reusing a prior
+result. The moved site must appear as unmatched.
+
+`impact.inputs_before.embedded` and `impact.inputs_after.embedded` describe
+the bytes consumed by lowering. Each entry includes a BLAKE3 digest, byte
+length and location in the declaring source. The comparison pairs exact
+logical file labels and byte ranges. It reports `changed` or `unchanged`
+only for unique paired sites, `unmatched` for a site on one side and
+`unknown` for an ambiguous or unavailable mapping. The location checks
+the Slime document. Rerun the comparison if the binary asset changes.
+These controls exercise VM observations on both selected graphs.
+
 ## Find an allocation that changes no results
 
 ```sh
