@@ -183,6 +183,36 @@ def redaction(folder, binary):
                 and info["case_sha256"] == digest(case), f"mismatched redaction evidence for {stem}")
 
 
+def recording_policy(folder, binary):
+    require((folder / "prior.slimerun").read_bytes() == b"prior"
+            and not list(folder.glob("*.tmp.*")), "short write damaged prior recording")
+    require(not list(folder.glob("disabled-*.slimerun")), "disabled recorder persisted data")
+    for i in range(13):
+        db = (folder / f"disabled-{i}.db").resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(db, uri=True)) as conn:
+            require(list(conn.execute("SELECT id,cents FROM purchases")) == [(4101, 379)],
+                    f"policy control {i} did not serve the purchase")
+    private = folder / "private.slimerun"
+    data = private.read_bytes()
+    require(data.startswith(b"SLMRUN02") and b"SYNTHETIC_FIELD_7359" not in data
+            and b'"X-Private":"<REDACTED>"' in data, "long deny list failed")
+    for budget in (0, 4096):
+        recording = folder / f"limit-{budget}.slimerun"
+        case = recording.with_suffix(".slimecase")
+        raw = recording.read_bytes()
+        end = 20 + int.from_bytes(raw[8:12], "little")
+        header = json.loads(raw[20:end], object_pairs_hook=unique)
+        info = json.loads(command(binary, "open", case, "--json"), object_pairs_hook=unique)
+        used = len(raw) - end
+        require(0 <= used <= budget and bool(used) == bool(budget)
+                and header["incomplete_reason"] == "byte_limit_exceeded"
+                and header["dropped_bytes"] > 0 and info["complete"] is False
+                and info["dropped_events"] == header["dropped_events"] > 0
+                and info["recording_sha256"] == digest(recording)
+                and info["contract_sha256"] == digest(BENCH / "cases/purchases/purchases.contract")
+                and info["case_sha256"] == digest(case), f"invalid byte-limit evidence {budget}")
+
+
 def editor_coverage(path, n, compiler):
     lines = path.read_text().splitlines()
     require(lines, "missing editor evidence")
@@ -274,6 +304,9 @@ def audit(out, binary, mode):
     folder = out / "contention"
     transaction_evidence.contention(read(folder / "contention.json"), folder, compiler)
     redaction(out / "redaction", binary)
+    recording_policy(out / "record-policy", binary)
+    command(sys.executable, "-B", BENCH / "cases/purchases/audit_cancellation.py",
+            "--slime", binary, "--out", out / "purchases-cancel")
     smoke = mode == "smoke"
     n = 12 if smoke else 1000
     incident = read(out / "incident.json")

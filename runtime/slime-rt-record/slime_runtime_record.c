@@ -25,6 +25,8 @@
 #include <string.h>
 #include <strings.h>
 #include <time.h>
+#include <unistd.h>
+#include <sys/stat.h>
 
 #define SLIME_REC_MAX_BYTES (16u * 1024u * 1024u)
 #define SLIME_REC_MAX_CONNS 64u
@@ -102,6 +104,8 @@ static uint64_t s_rec_dropped_events = 0u;
 static uint64_t s_rec_dropped_bytes = 0u;
 static uint64_t s_rec_seq = 1u;
 static size_t s_rec_bytes = 0u;
+static int s_frame_full = 0;
+static size_t s_frame_budget = SLIME_REC_MAX_BYTES;
 static char s_out_path[1024];
 static char s_incomplete_reason[128];
 static char s_active_req_id[128];
@@ -272,83 +276,148 @@ static rec_frame_t *s_frames = NULL;
 static size_t s_frames_len = 0u;
 static size_t s_frames_cap = 0u;
 
-static void trim_ws(char *s) {
-    size_t len = strlen(s);
-    while (len > 0 && isspace((unsigned char)s[len - 1])) s[--len] = '\0';
-    size_t start = 0;
-    while (s[start] && isspace((unsigned char)s[start])) start++;
-    if (start > 0) memmove(s, s + start, strlen(s + start) + 1u);
-}
-
-static void add_unique_str(char ***arr, size_t *len, size_t *cap, const char *s, size_t slen) {
+static int add_unique_str(char ***arr, size_t *len, size_t *cap, const char *s, size_t slen) {
     for (size_t i = 0; i < *len; i++) {
-        if (strlen((*arr)[i]) == slen && strncmp((*arr)[i], s, slen) == 0) return;
+        if (strlen((*arr)[i]) == slen && strncasecmp((*arr)[i], s, slen) == 0) return 1;
     }
     if (*len == *cap) {
         size_t ncap = (*cap) ? (*cap * 2u) : 16u;
         char **na = (char **)realloc(*arr, ncap * sizeof(char *));
-        if (!na) return;
+        if (!na) return 0;
         *arr = na;
         *cap = ncap;
     }
     char *tok = (char *)malloc(slen + 1u);
-    if (!tok) return;
+    if (!tok) return 0;
     for (size_t i = 0; i < slen; i++) tok[i] = (char)tolower((unsigned char)s[i]);
     tok[slen] = '\0';
     (*arr)[(*len)++] = tok;
+    return 1;
 }
 
-static void parse_quoted_items(const char *p) {
-    while (p && *p) {
-        const char *q1 = strchr(p, '"');
-        if (!q1) break;
-        const char *end_br = strchr(p, ']');
-        if (end_br && end_br < q1) break;
-        const char *q2 = strchr(q1 + 1, '"');
-        if (!q2) break;
-        add_unique_str(&s_extra_deny, &s_extra_deny_len, &s_extra_deny_cap, q1 + 1, (size_t)(q2 - (q1 + 1)));
-        p = q2 + 1;
+static void clear_strings(char ***arr, size_t *len, size_t *cap) {
+    for (size_t i = 0; i < *len; i++) free((*arr)[i]);
+    free(*arr);
+    *arr = NULL;
+    *len = *cap = 0;
+}
+
+/* A bounded policy subset, not a general TOML parser. Consume every token.
+ * Never start a recorder with a partially read list of denied fields. */
+static const char *policy_space(const char *p, int multiline) {
+    for (;;) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || (multiline && *p == '\n')) p++;
+        if (*p != '#') return p;
+        while (*p && *p != '\n') p++;
+        if (!multiline) return p;
     }
+}
+
+static const char *policy_list(const char *p, int deny) {
+    if (*p != '[') return NULL;
+    p = policy_space(p + 1, 1);
+    while (*p != ']') {
+        if (*p != '"') return NULL;
+        const char *start = ++p;
+        while (*p != '"') {
+            if ((unsigned char)*p < 32 || *p == '\\') return NULL;
+            p++;
+        }
+        if (p == start) return NULL;
+        if (deny && !add_unique_str(&s_extra_deny, &s_extra_deny_len, &s_extra_deny_cap,
+                                    start, (size_t)(p - start))) return NULL;
+        p = policy_space(p + 1, 1);
+        if (*p == ']') break;
+        if (*p != ',') return NULL;
+        p = policy_space(p + 1, 1);
+    }
+    return p + 1;
+}
+
+static const char *policy_number(const char *p, size_t *value) {
+    size_t n = 0;
+    if (!isdigit((unsigned char)*p)) return NULL;
+    for (;;) {
+        size_t d = (size_t)(*p++ - '0');
+        if (n > (SIZE_MAX - d) / 10u) return NULL;
+        n = n * 10u + d;
+        if (*p == '_') {
+            ++p;
+            if (!isdigit((unsigned char)*p)) return NULL;
+        }
+        if (!isdigit((unsigned char)*p)) break;
+    }
+    *value = n;
+    return p;
+}
+
+static int parse_policy(const char *p) {
+    enum { MODE, BYTES, EVENTS, RETAINED, UNRELATED, SHARE, ALLOW, TARGET, DENY };
+    static const char *const keys[] = {
+        "mode", "max_bytes", "max_ring_events", "max_retained", "capture_unrelated",
+        "allow_share", "allow_fields", "target_requests", "deny_fields", "redact_fields"
+    };
+    unsigned seen = 0;
+    while (*(p = policy_space(p, 1))) {
+        if (*p == '[') {
+            if (!strncmp(p, "[record]", 8) || !strncmp(p, "[limits]", 8)) p += 8;
+            else if (!strncmp(p, "[redaction]", 11)) p += 11;
+            else return 0;
+        } else {
+            const char *key = p;
+            while (isalpha((unsigned char)*p) || *p == '_') p++;
+            size_t len = (size_t)(p - key);
+            size_t i = 0;
+            size_t count = sizeof(keys) / sizeof(keys[0]);
+            while (i < count && (len != strlen(keys[i]) || memcmp(keys[i], key, len))) i++;
+            if (i == count) return 0;
+            if (i > DENY) i = DENY; /* legacy redact_fields alias */
+            if (seen & (1u << i)) return 0;
+            seen |= 1u << i;
+            p = policy_space(p, 0);
+            if (*p != '=') return 0;
+            p = policy_space(p + 1, 0);
+            if (i == MODE) {
+                if (!strncmp(p, "\"all\"", 5)) { s_rec_mode = 2; p += 5; }
+                else if (!strncmp(p, "\"failed\"", 8)) { s_rec_mode = 1; p += 8; }
+                else if (!strncmp(p, "\"off\"", 5)) { s_rec_mode = 0; p += 5; }
+                else return 0;
+            } else if (i <= RETAINED) {
+                size_t n;
+                p = policy_number(p, &n);
+                if (!p) return 0;
+                if (i == BYTES && n < s_frame_budget) s_frame_budget = n;
+            } else if (i <= SHARE) {
+                if (!strncmp(p, "true", 4)) p += 4;
+                else if (!strncmp(p, "false", 5)) p += 5;
+                else return 0;
+            } else {
+                p = policy_list(p, i == DENY);
+                if (!p) return 0;
+            }
+        }
+        p = policy_space(p, 0);
+        if (*p != '\n' && *p != '\0') return 0;
+    }
+    return 1;
 }
 
 static void parse_policy_file(const char *path) {
-    FILE *fp = fopen(path, "r");
-    if (!fp) {
+    enum { POLICY_LIMIT = 65536 };
+    FILE *fp = fopen(path, "rb");
+    char *buf = fp ? (char *)malloc(POLICY_LIMIT + 1u) : NULL;
+    size_t size = buf ? fread(buf, 1, POLICY_LIMIT + 1u, fp) : 0;
+    int valid = buf && !ferror(fp) && feof(fp) && size <= POLICY_LIMIT && !memchr(buf, 0, size);
+    if (fp && fclose(fp)) valid = 0;
+    if (valid) {
+        buf[size] = '\0';
+        valid = parse_policy(buf);
+    }
+    free(buf);
+    if (!valid) {
         s_rec_mode = 0;
-        fputs("slime: recording disabled, cannot read recording policy\n", stderr);
-        return;
+        fputs("slime: recording disabled, invalid or unreadable recording policy\n", stderr);
     }
-    char line[1024];
-    int in_deny_array = 0;
-    while (fgets(line, sizeof(line), fp)) {
-        char *hash = strchr(line, '#');
-        if (hash) *hash = '\0';
-        trim_ws(line);
-        if (line[0] == '\0') continue;
-        if (in_deny_array) {
-            parse_quoted_items(line);
-            if (strchr(line, ']')) in_deny_array = 0;
-            continue;
-        }
-        if (strncmp(line, "mode", 4) == 0 && (line[4] == ' ' || line[4] == '=')) {
-            char *eq = strchr(line, '=');
-            if (!eq) continue;
-            trim_ws(eq + 1);
-            if (strstr(eq + 1, "all")) s_rec_mode = 2;
-            else if (strstr(eq + 1, "failed")) s_rec_mode = 1;
-            else s_rec_mode = 0;
-        } else if (strncmp(line, "deny_fields", 11) == 0 || strncmp(line, "redact_fields", 13) == 0) {
-            char *br = strchr(line, '[');
-            if (!br) continue;
-            parse_quoted_items(br + 1);
-            if (!strchr(br + 1, ']')) in_deny_array = 1;
-        }
-    }
-    if (ferror(fp) || in_deny_array) {
-        s_rec_mode = 0;
-        fputs("slime: recording disabled, incomplete recording policy\n", stderr);
-    }
-    fclose(fp);
 }
 
 static int denies_field(const char *field) {
@@ -591,10 +660,14 @@ static void write_slmb_tables_json_locked(FILE *mem, const uint8_t *p, size_t le
 #endif
 
 static void push_frame_locked(uint16_t kind, char *json, size_t len) {
-    if (s_rec_bytes + len > SLIME_REC_MAX_BYTES) {
+    /* Match the portable recorder: payload plus the 22-byte frame header.
+     * Once over budget, retain only the contiguous prefix of the history. */
+    size_t frame_bytes = len + 22u;
+    if (s_frame_full || frame_bytes > s_frame_budget - s_rec_bytes) {
+        s_frame_full = 1;
         s_rec_complete = 0;
         s_rec_dropped_events++;
-        s_rec_dropped_bytes += (uint64_t)len;
+        s_rec_dropped_bytes += (uint64_t)frame_bytes;
         strncpy(s_incomplete_reason, "byte_limit_exceeded", sizeof(s_incomplete_reason) - 1u);
         free(json);
         return;
@@ -605,7 +678,7 @@ static void push_frame_locked(uint16_t kind, char *json, size_t len) {
         if (!nf) {
             s_rec_complete = 0;
             s_rec_dropped_events++;
-            s_rec_dropped_bytes += (uint64_t)len;
+            s_rec_dropped_bytes += (uint64_t)frame_bytes;
             strncpy(s_incomplete_reason, "recorder_oom", sizeof(s_incomplete_reason) - 1u);
             free(json);
             return;
@@ -618,7 +691,7 @@ static void push_frame_locked(uint16_t kind, char *json, size_t len) {
     s_frames[s_frames_len].json = json;
     s_frames[s_frames_len].len = len;
     s_frames_len++;
-    s_rec_bytes += len;
+    s_rec_bytes += frame_bytes;
 }
 
 static void flush_archive_locked(void) {
@@ -626,13 +699,17 @@ static void flush_archive_locked(void) {
     s_rec_flushed = 1;
     if (s_rec_mode == 1 && !s_rec_failed) return;
 
-    FILE *fp = fopen(s_out_path, "wb");
-    if (!fp) return;
+    /* A short write at a frame boundary could otherwise look complete. */
+    struct stat st;
+    if (lstat(s_out_path, &st) == 0 && !S_ISREG(st.st_mode)) {
+        fputs("slime: recording output must be a regular file\n", stderr);
+        return;
+    }
 
     char *hdr = NULL;
     size_t hlen = 0u;
     FILE *hmem = open_memstream(&hdr, &hlen);
-    if (!hmem) { fclose(fp); return; }
+    if (!hmem) return;
     const char *mode_s = (s_rec_mode == 2) ? "all" : "failed";
     fprintf(hmem,
         "{\"abi_version\":\"0.0.7-v1\",\"build_options\":\"record\",\"capability_grants\":[],"
@@ -659,8 +736,19 @@ static void flush_archive_locked(void) {
     fputs("],\"schema_id\":\"", hmem);
     fputs(s_saw_http ? "native_http_sql_v1" : "native_v1", hmem);
     fputs("\",\"schema_version\":1,\"seed\":0,\"source_sha256\":\"\"}", hmem);
-    fclose(hmem);
-    if (!hdr) { fclose(fp); return; }
+    int header_ok = !ferror(hmem);
+    if (fclose(hmem) != 0 || !header_ok || !hdr) { free(hdr); return; }
+
+    char temp[sizeof(s_out_path) + sizeof(".tmp.XXXXXX")];
+    snprintf(temp, sizeof(temp), "%s.tmp.XXXXXX", s_out_path);
+    int fd = mkstemp(temp);
+    FILE *fp = fd < 0 ? NULL : fdopen(fd, "wb");
+    if (!fp) {
+        if (fd >= 0) { close(fd); unlink(temp); }
+        free(hdr);
+        fputs("slime: cannot create recording\n", stderr);
+        return;
+    }
 
     int io_ok = 1;
     uint8_t prefix[20];
@@ -694,13 +782,18 @@ static void flush_archive_locked(void) {
     }
     if (fflush(fp) != 0) io_ok = 0;
     if (fclose(fp) != 0) io_ok = 0;
-    (void)io_ok;
+    if (!io_ok || rename(temp, s_out_path) != 0) {
+        unlink(temp);
+        fputs("slime: cannot publish recording\n", stderr);
+    }
 }
 
 static void on_exit_flush(void) {
     pthread_mutex_lock(&s_rec_mu);
     flush_archive_locked();
     for (size_t i = 0; i < s_frames_len; i++) free(s_frames[i].json);
+    clear_strings(&s_extra_deny, &s_extra_deny_len, &s_extra_deny_cap);
+    clear_strings(&s_redacted_fields, &s_redacted_len, &s_redacted_cap);
     free(s_frames);
     s_frames = NULL;
     s_frames_len = 0u;
@@ -735,9 +828,18 @@ void slime_runtime_record_finish(int failed) {
 void slime_runtime_record_init(int argc, char **argv) {
     const char *policy = getenv("SLIME_RECORD_POLICY");
     const char *out = getenv("SLIME_RECORD_OUT");
-    for (int i = 1; i + 1 < argc; i++) {
-        if (strcmp(argv[i], "--record-policy") == 0) policy = argv[i + 1];
-        else if (strcmp(argv[i], "--record-out") == 0) out = argv[i + 1];
+    int has_policy = 0, has_out = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--") == 0) break;
+        int is_policy = strcmp(argv[i], "--record-policy") == 0;
+        if (!is_policy && strcmp(argv[i], "--record-out") != 0) continue;
+        if (i + 1 >= argc || !argv[i + 1][0] || !strncmp(argv[i + 1], "--", 2)
+            || (is_policy ? has_policy : has_out)) {
+            fputs("slime: recording disabled, invalid recorder arguments\n", stderr);
+            return;
+        }
+        if (is_policy) { policy = argv[++i]; has_policy = 1; }
+        else { out = argv[++i]; has_out = 1; }
     }
     if (!out || out[0] == '\0') return;
     pthread_mutex_lock(&s_rec_mu);
@@ -745,13 +847,18 @@ void slime_runtime_record_init(int argc, char **argv) {
         pthread_mutex_unlock(&s_rec_mu);
         return;
     }
+    s_frame_budget = SLIME_REC_MAX_BYTES;
+    s_frame_full = 0;
     s_rec_mode = 2; /* default all when --record-out supplied */
-    if (policy && policy[0] != '\0') parse_policy_file(policy);
-    if (s_rec_mode == 0) {
+    if (policy) parse_policy_file(policy);
+    if (s_rec_mode == 0 || strlen(out) >= sizeof(s_out_path)) {
+        clear_strings(&s_extra_deny, &s_extra_deny_len, &s_extra_deny_cap);
         pthread_mutex_unlock(&s_rec_mu);
+        if (strlen(out) >= sizeof(s_out_path))
+            fputs("slime: recording disabled, output path too long\n", stderr);
         return;
     }
-    strncpy(s_out_path, out, sizeof(s_out_path) - 1u);
+    memcpy(s_out_path, out, strlen(out) + 1u);
     s_rec_enabled = 1;
     s_rec_flushed = 0;
     s_rec_failed = 0;

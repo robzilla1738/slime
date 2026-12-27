@@ -133,6 +133,24 @@ A native service built with `--record-runtime` starts recording when given
 same process. The recording policy controls capture. The `.contract` file
 passed to `slime keep --expect` specifies what replay must prove.
 
+Native recording accepts a policy up to 64 KiB. Use double-quoted strings
+without escapes, decimal integers and lists of quoted field names. Invalid
+keys, duplicate keys, malformed lists and unreadable files disable recording.
+With no policy and an explicit output, capture defaults to `mode = "all"`.
+Use `"failed"` for failed runs or `"off"` to suppress output.
+
+`max_bytes` limits the combined payloads and 22-byte frame prefixes to at
+most 16 MiB. The archive header is separate. Once a frame cannot fit, all
+later frames are dropped and replay reports incomplete evidence. A private
+temporary file is published by rename after successful writes and close.
+Use a fresh output for each run. A failed write can leave an older file
+in place. This does not guarantee persistence across power loss.
+
+Only mode, the byte limit and denied fields control native capture. The
+native reader accepts the portable recorder's event count, retention,
+sharing, request selection and field allowlist keys for compatibility.
+They do **not** filter or limit native output. Do not rely on them for privacy.
+
 Native HTTP capture masks denied JSON values, including nested containers,
 before writing them. A denied URL query masks the request target or affected
 header and both bodies. Under `[redaction]`, add `"raw_body"` to

@@ -2316,11 +2316,14 @@ fn prove_native_http_sql(
             "missing_input:contract".into(),
         ));
     };
+    let missing_disconnect = |id: &str, reason: String| DiagnosisReport {
+        request_id: Some(id.to_owned()),
+        ..make_inconclusive("E_INCONCLUSIVE_MISSING_INPUT", reason, "half_close_evidence".into())
+    };
     if let Some(id) = &contract.half_close {
         if cancellation::evidence(archive, id).is_err() {
-            return emit_rep(make_inconclusive("E_INCONCLUSIVE_MISSING_INPUT",
-                format!("expected request {id} to record an in-transaction peer EOF and 499"),
-                "half_close_evidence".into()));
+            return emit_rep(missing_disconnect(id,
+                format!("expected request {id} to record an in-transaction peer EOF and 499")));
         }
     }
     let plan = match native_plan(&reqs, contract) {
@@ -2569,6 +2572,7 @@ fn prove_native_http_sql(
     let mut evidence_gap = None;
     let mut cleanup_failed = false;
     let mut split_commit = None;
+    let mut cancellation_gap = None;
     let mut cancelled_commit = None;
     let mut candidate_events = None;
     let mut measured_heap = None;
@@ -2591,10 +2595,15 @@ fn prove_native_http_sql(
                 }
                 measured_heap = Some(assessment);
                 if let Some(id) = &contract.half_close {
-                    if cancellation::evidence(&capture, id)? == cancellation::Outcome::Committed {
-                        cancelled_commit = Some(id.clone());
+                    match cancellation::evidence(&capture, id) {
+                        Ok(outcome) => {
+                            if outcome == cancellation::Outcome::Committed {
+                                cancelled_commit = Some(id.clone());
+                            }
+                            effects.push(Json::s("ClientDisconnect"));
+                        }
+                        Err(reason) => cancellation_gap = Some(missing_disconnect(id, reason)),
                     }
-                    effects.push(Json::s("ClientDisconnect"));
                 }
                 if verify_atomicity {
                     match slime_replay::native_lifecycle::check_atomicity(&capture, &changed) {
@@ -2787,6 +2796,9 @@ fn prove_native_http_sql(
             return emit_rep(make_inconclusive(
                 "E_INCONCLUSIVE_MISSING_INPUT", reason, "missing_input:invariant".into(),
             ));
+        }
+        if let Some(gap) = cancellation_gap {
+            return emit_rep(gap);
         }
         if let Some(reason) = evidence_gap {
             return emit_rep(make_inconclusive(

@@ -69,6 +69,8 @@ services() {
   python3 -B bench/v008/cases/purchases/run.py --slime "$slime" --out "$out/purchases"
   python3 -B bench/v008/cases/purchases/reduce.py --slime "$slime" --out "$out/reduction"
   python3 -B bench/v008/cases/purchases/redaction.py --slime "$slime" --out "$out/redaction"
+  python3 -B bench/v008/cases/record_policy.py --slime "$slime" --out "$out/record-policy"
+  python3 -B bench/v008/cases/purchases/cancellation.py --slime "$slime" --out "$out/purchases-cancel"
   python3 -B bench/v008/cases/purchases/contention.py --slime "$slime" --out "$out/contention"
   if [[ "$mode" == full ]]; then
     python3 -B bench/v007/agent_bench/run.py --cli "$slime" --mode self-test --out "$out/decoys.json"
