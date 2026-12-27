@@ -109,6 +109,7 @@ impl Mode {
         }
         let start = Instant::now();
         Ok(Some(Change {
+            pending: None,
             files: inputs.snapshot(),
             wakeup: "stdin",
             refresh: Refresh::default(),
@@ -255,19 +256,27 @@ pub(crate) fn run<P: Revision>(
             return Ok(0);
         };
         let patch = Instant::now();
-        if change.files == program.inputs().files
-            || program.patch(change.files, notifications.as_mut()).is_some()
-        {
+        let patched = change.files == program.inputs().files
+            || program.patch(change.files, notifications.as_mut()).is_some();
+        let patch_ms = patch.elapsed().as_secs_f64() * 1000.0;
+        let mut settle_ms = change.settle_ms;
+        let stable = if let Some(check) = change.pending {
+            let start = Instant::now();
+            let watcher = notifications.as_mut().ok_or("missing check watcher")?;
+            let stable = check.confirm(watcher, program.inputs());
+            // Attribute only the remaining wait to settling. The patch
+            // already accounts for time spent inside the quiet interval.
+            settle_ms += start.elapsed().as_secs_f64() * 1000.0;
+            stable
+        } else {
+            true
+        };
+        if patched && stable {
             resident = Some(program);
         } else {
             previous = Some(program.into_inputs());
         }
-        pending = Some((
-            change.wakeup,
-            change.settle_ms,
-            change.refresh,
-            patch.elapsed().as_secs_f64() * 1000.0,
-        ));
+        pending = Some((change.wakeup, settle_ms, change.refresh, patch_ms));
     }
 }
 

@@ -9,9 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(not(target_os = "macos"))]
 use std::sync::mpsc;
-use std::time::Duration;
-#[cfg(not(target_os = "macos"))]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub(crate) type Snapshot = BTreeMap<PathBuf, Option<blake3::Hash>>;
 pub(crate) const SETTLE_TIME: Duration = Duration::from_millis(1);
@@ -60,9 +58,8 @@ impl SourceHandle {
 
     fn open(path: &Path) -> Option<Self> {
         use std::os::unix::fs::MetadataExt;
-        let file = fs::File::open(path).ok()?;
-        let meta = file.metadata().ok()?;
-        meta.is_file().then_some(Self {
+        let (file, meta) = open_source(path)?;
+        Some(Self {
             file,
             identity: (meta.dev(), meta.ino()),
         })
@@ -86,8 +83,30 @@ impl std::io::Read for SourceReader<'_> {
     }
 }
 
+fn open_source(path: &Path) -> Option<(fs::File, fs::Metadata)> {
+    let mut options = fs::File::options();
+    // A path can become a pipe between the vnode notification and open.
+    // Do not wait for a writer just to discover it is no longer a source.
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NONBLOCK);
+    }
+    let file = options.read(true).open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    meta.is_file().then_some((file, meta))
+}
+
+fn read_source(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let (mut file, meta) = open_source(path)?;
+    let mut bytes = Vec::with_capacity(meta.len().min(4 * 1024 * 1024) as usize);
+    file.read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
 fn digest(path: &Path) -> Option<blake3::Hash> {
-    hash_reader(fs::File::open(path).ok()?)
+    hash_reader(open_source(path)?.0)
 }
 
 fn hash_reader(reader: impl std::io::Read) -> Option<blake3::Hash> {
@@ -276,7 +295,7 @@ impl Inputs {
 
     pub(crate) fn read(&self, path: &Path) -> Option<Vec<u8>> {
         if let Some(request) = self.assets.get(path) {
-            return fs::read(request.resolve().ok()?).ok();
+            return read_source(&request.resolve().ok()?);
         }
         #[cfg(unix)]
         if let Some((handle, len)) = self.resident(path) {
@@ -291,7 +310,7 @@ impl Inputs {
                 return Some(bytes);
             }
         }
-        fs::read(path).ok()
+        read_source(path)
     }
 
     // Lock digests must describe the program under test. Reuse the exact
@@ -456,7 +475,52 @@ pub(crate) struct VnodeRefresh {
     pub register: Duration,
 }
 
+// A check can prepare an in-memory patch during the quiet interval. It
+// must still rearm the path and compare bytes before using that patch.
+pub(crate) struct PendingCheck {
+    path: PathBuf,
+    hash: blake3::Hash,
+    observed: Instant,
+}
+
+impl PendingCheck {
+    fn from_hint(inputs: &Inputs, path: PathBuf) -> Option<Self> {
+        if inputs.locked || !inputs.patchable.contains_key(&path) {
+            return None;
+        }
+        let hash = inputs.fingerprint(&path)?;
+        (inputs.files.get(&path) != Some(&Some(hash))).then(|| Self {
+            path,
+            hash,
+            observed: Instant::now(),
+        })
+    }
+
+    pub(crate) fn confirm(self, watcher: &mut Notifications, inputs: &Inputs) -> bool {
+        let mut observed = self.observed;
+        let mut hash = Some(self.hash);
+        loop {
+            if let Some(remaining) = SETTLE_TIME.checked_sub(observed.elapsed()) {
+                std::thread::sleep(remaining);
+            }
+            watcher.refresh(inputs);
+            let next = inputs.fingerprint(&self.path);
+            if next == hash {
+                // A signature repair can consume a newer, complete caller
+                // after waking on its truncated draft. Validate the bytes
+                // the patch actually used, never the original notification.
+                return next.is_some() && inputs.files.get(&self.path) == Some(&next);
+            }
+            // An atomic replacement can supersede the patch without another
+            // wakeup. Demand two stable reads of the replacement as well.
+            observed = Instant::now();
+            hash = next;
+        }
+    }
+}
+
 pub(crate) struct Change {
+    pub pending: Option<PendingCheck>,
     pub files: Snapshot,
     pub wakeup: &'static str,
     pub settle_ms: f64,
@@ -626,23 +690,26 @@ impl Notifications {
         loop {
             let timeout = if self.watcher.is_some() { 250 } else { 120 };
             let (wakeup, hint, detected, refresh) = self.receive(inputs, Duration::from_millis(timeout));
-            // Only diagnostics may speculate on a single path. The caller
-            // reconciles every input before publishing and discards the
-            // speculative program if another edit landed or an event was lost.
-            let before = hint
-                .filter(|path| check_only && inputs.patchable.contains_key(path))
-                .and_then(|path| {
-                    let hash = inputs.fingerprint(&path)?;
-                    if inputs.files.get(&path) == Some(&Some(hash)) {
-                        return None;
-                    }
-                    let mut files = inputs.files.clone();
-                    files.insert(path, Some(hash));
-                    Some(files)
-                })
-                .unwrap_or_else(|| inputs.snapshot());
+            // Only diagnostics may speculate on one source. Tests and live
+            // reload always settle the complete snapshot before execution.
+            let check = hint
+                .filter(|_| check_only)
+                .and_then(|path| PendingCheck::from_hint(inputs, path));
+            if let Some(check) = check {
+                let mut files = inputs.files.clone();
+                files.insert(check.path.clone(), Some(check.hash));
+                return Change {
+                    pending: Some(check),
+                    files,
+                    wakeup,
+                    refresh,
+                    settle_ms: detected.elapsed().as_secs_f64() * 1000.0,
+                };
+            }
+            let before = inputs.snapshot();
             if let Some(files) = self.settle(inputs, before, check_only) {
                 return Change {
+                    pending: None,
                     files,
                     wakeup,
                     refresh,
@@ -979,4 +1046,62 @@ fn parallel_snapshot_matches_disk_across_replacements_and_membership_changes() {
     fs::rename(&new, current.join(".hidden.slime")).expect("hide module");
     expected.remove(&new);
     compare(&mut inputs, &expected);
+}
+
+#[test]
+fn speculative_check_rejects_a_superseded_patch_and_rearms_the_new_path() {
+    let root = std::env::temp_dir().join(format!("slime-watch-gap-{}", std::process::id()));
+    fs::create_dir(&root).expect("exclusive fixture");
+    let path = root.join("leaf.slime");
+    let next = root.join("pending");
+    fs::write(&path, "original").expect("initial source");
+    let mut inputs = Inputs::default();
+    inputs.track(path.clone());
+    inputs.patchable.insert(path.clone(), (FileId(0), Edition::V05));
+    #[cfg(unix)]
+    inputs.open_sources();
+    let mut watcher = Notifications::new(&inputs);
+    assert!(PendingCheck::from_hint(&inputs, path.clone()).is_none());
+    fs::write(&path, "draft").expect("first write");
+    let draft = PendingCheck::from_hint(&inputs, path.clone()).expect("changed bytes");
+    inputs.files.insert(path.clone(), Some(draft.hash));
+    fs::write(&next, "final").expect("second write");
+    fs::rename(&next, &path).expect("replace during patch");
+    assert!(!draft.confirm(&mut watcher, &inputs));
+    #[cfg(unix)]
+    assert_eq!(watcher.watched_identity(&path), identity(&path));
+    let current = PendingCheck::from_hint(&inputs, path.clone()).expect("current source");
+    let observed = current.observed;
+    inputs.files.insert(path.clone(), Some(current.hash));
+    assert!(current.confirm(&mut watcher, &inputs));
+    assert!(observed.elapsed() >= SETTLE_TIME);
+    fs::write(&path, "next").expect("locked edit");
+    inputs.locked = true;
+    assert!(PendingCheck::from_hint(&inputs, path).is_none());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_pipe_cannot_block_vnode_refresh_or_fallback_reads() {
+    use nix::{sys::stat::Mode, unistd::mkfifo};
+    let root = std::env::temp_dir().join(format!("slime-watch-pipe-{}", std::process::id()));
+    fs::create_dir(&root).expect("exclusive fixture");
+    let path = root.join("main.slime");
+    let stage = root.join("pending");
+    fs::write(&path, "original").expect("initial source");
+    let mut inputs = Inputs::default();
+    inputs.track(path.clone());
+    inputs.open_sources();
+    let mut watcher = Notifications::new(&inputs);
+    mkfifo(&stage, Mode::S_IRUSR | Mode::S_IWUSR).expect("pipe");
+    fs::rename(&stage, &path).expect("replace source");
+    watcher.refresh(&inputs);
+    assert!(watcher.watched_identity(&path).is_none());
+    assert!(inputs.read(&path).is_none());
+    assert!(inputs.fingerprint(&path).is_none());
+    fs::write(&stage, "restored").expect("restore source");
+    fs::rename(&stage, &path).expect("replace pipe");
+    watcher.refresh(&inputs);
+    assert_eq!(watcher.watched_identity(&path), identity(&path));
+    assert_eq!(inputs.read(&path).as_deref(), Some(b"restored".as_slice()));
 }
