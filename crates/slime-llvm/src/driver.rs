@@ -283,6 +283,9 @@ pub fn compile_native_staged(
         }
         stage_c("slime_net_v1.c", include_str!("../../../runtime/slime-rt-io/slime_net_v1.c"))?;
         stage_c("slime_cap_net.c", include_str!("../../../runtime/slime-rt-io/slime_cap_net.c"))?;
+        if record_enabled {
+            cap_cflags.push("-DSLIME_STORE_RECORDING".to_owned());
+        }
     }
     if uses_cap_http || uses_cap_ws {
         stage_c("slime_http_v1.h", include_str!("../../../runtime/slime-rt-io/slime_http_v1.h"))?;

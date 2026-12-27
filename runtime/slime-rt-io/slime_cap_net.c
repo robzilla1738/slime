@@ -18,6 +18,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef SLIME_STORE_RECORDING
+extern void slime_runtime_record_net_accept(uint64_t handle);
+extern void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n);
+extern void slime_runtime_record_net_write(uint64_t handle, const uint8_t *buf, size_t n);
+extern void slime_runtime_record_net_close(uint64_t handle);
+#endif
+
 static slime_net_v1_t *s_net = NULL;
 static int s_net_port_restricted = 0;
 static uint16_t s_net_allowed_port = 0;
@@ -93,7 +100,12 @@ uint32_t slime_cap_net_tcplistener_accept(
     slime_sockaddr_t peer;
     memset(&peer, 0, sizeof(peer));
     slime_io_err_t rc = slime_net_v1_tcp_accept(cap_net(), h, dl, out_stream, &peer);
-    if (rc == SLIME_IO_OK) pack_addr(peer, out_addr);
+    if (rc == SLIME_IO_OK) {
+        pack_addr(peer, out_addr);
+#ifdef SLIME_STORE_RECORDING
+        if (out_stream) slime_runtime_record_net_accept(*out_stream);
+#endif
+    }
     return (uint32_t)rc;
 }
 
@@ -106,6 +118,9 @@ uint32_t slime_cap_net_tcpstream_read(
     size_t n = 0;
     slime_io_err_t rc = slime_net_v1_tcp_read(cap_net(), h, buf, (size_t)cap, dl, &n);
     if (out_n) *out_n = (uint64_t)n;
+#ifdef SLIME_STORE_RECORDING
+    if (rc == SLIME_IO_OK && n > 0u) slime_runtime_record_net_read(h, buf, n);
+#endif
     return (uint32_t)rc;
 }
 
@@ -114,6 +129,9 @@ uint32_t slime_cap_net_tcpstream_write(
     size_t n = 0;
     slime_io_err_t rc = slime_net_v1_tcp_write(cap_net(), h, buf, (size_t)len, dl, &n);
     if (out_n) *out_n = (uint64_t)n;
+#ifdef SLIME_STORE_RECORDING
+    if (rc == SLIME_IO_OK && n > 0u) slime_runtime_record_net_write(h, buf, n);
+#endif
     return (uint32_t)rc;
 }
 
@@ -127,6 +145,9 @@ uint32_t slime_cap_net_tcpstream_shutdown_write(uint64_t h) {
 }
 
 uint32_t slime_cap_net_tcpstream_close(uint64_t h) {
+#ifdef SLIME_STORE_RECORDING
+    slime_runtime_record_net_close(h);
+#endif
     return (uint32_t)slime_net_v1_tcp_close(cap_net(), h);
 }
 

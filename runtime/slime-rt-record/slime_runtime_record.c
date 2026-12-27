@@ -22,9 +22,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 
 #define SLIME_REC_MAX_BYTES (16u * 1024u * 1024u)
+#define SLIME_REC_MAX_CONNS 64u
+#define SLIME_REC_HTTP_CAP (64u * 1024u)
 
 static uint64_t fnv1a64(const uint8_t *data, size_t len) {
     uint64_t h = 0xcbf29ce484222325ULL;
@@ -35,6 +38,7 @@ static uint64_t fnv1a64(const uint8_t *data, size_t len) {
     return h;
 }
 
+#ifdef SLIME_CAP_DB_ACTIVE
 static uint16_t rd_u16_le(const uint8_t *p) {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
 }
@@ -49,6 +53,7 @@ static uint64_t rd_u64_le(const uint8_t *p) {
     for (int i = 0; i < 8; i++) v |= ((uint64_t)p[i] << (i * 8));
     return v;
 }
+#endif
 
 static void put_u16_le(uint8_t *p, uint16_t v) {
     p[0] = (uint8_t)(v & 0xffu);
@@ -98,6 +103,27 @@ static uint64_t s_rec_seq = 1u;
 static size_t s_rec_bytes = 0u;
 static char s_out_path[1024];
 static char s_incomplete_reason[128];
+static char s_active_req_id[128];
+static int s_saw_http = 0;
+static uint64_t s_http_req_counter = 0u;
+
+typedef struct {
+    int used;
+    uint64_t handle;
+    uint8_t *rx;
+    size_t rx_len;
+    size_t rx_cap;
+    int rx_overflow;
+    int req_emitted;
+    uint8_t *tx;
+    size_t tx_len;
+    size_t tx_cap;
+    int tx_overflow;
+    int resp_emitted;
+    char req_id[128];
+} rec_conn_t;
+
+static rec_conn_t s_conns[SLIME_REC_MAX_CONNS];
 
 static char **s_extra_deny = NULL;
 static size_t s_extra_deny_len = 0u;
@@ -220,31 +246,23 @@ static void json_escape_append(FILE *fp, const char *s, size_t len) {
     fputc('"', fp);
 }
 
-static void write_prestate_payload_json_locked(
-    FILE *mem, const uint8_t *p, size_t len, const char *fallback_table) {
+#ifdef SLIME_CAP_DB_ACTIVE
+static void write_single_slmp_table_locked(
+    FILE *mem, const uint8_t *p, size_t len) {
     if (!p || len < 30u || memcmp(p, "SLMP", 4) != 0) {
-        fputs("\"tables\":[]", mem);
         return;
     }
     size_t pos = 4u;
     uint32_t ver = rd_u32_le(p + pos); pos += 4u;
     uint64_t schema_v = rd_u64_le(p + pos); pos += 8u;
     uint64_t user_v = rd_u64_le(p + pos); pos += 8u;
-    if (ver != 1u || pos + 2u > len) {
-        fputs("\"tables\":[]", mem);
-        return;
-    }
+    if (ver != 1u || pos + 2u > len) return;
     uint16_t tlen = rd_u16_le(p + pos); pos += 2u;
-    if (pos + tlen + 4u > len) {
-        fputs("\"tables\":[]", mem);
-        return;
-    }
+    if (pos + tlen + 4u > len) return;
     const char *tname = (const char *)(p + pos); pos += tlen;
     uint32_t ddl_len = rd_u32_le(p + pos); pos += 4u;
-    if (pos + ddl_len + 8u > len) {
-        fputs("\"tables\":[]", mem);
-        return;
-    }
+    if (pos + ddl_len + 8u > len) return;
+    const char *ddl = (const char *)(p + pos);
     pos += ddl_len;
     uint32_t col_count = rd_u32_le(p + pos); pos += 4u;
     uint32_t row_count = rd_u32_le(p + pos); pos += 4u;
@@ -254,14 +272,17 @@ static void write_prestate_payload_json_locked(
     int *creacted = (col_count > 0u) ? (int *)calloc(col_count, sizeof(int)) : NULL;
     if (col_count > 0u && (!cols || !clens || !creacted)) {
         free(cols); free(clens); free(creacted);
-        fputs("\"tables\":[]", mem);
         return;
     }
     uint32_t pk_col_idx = 0u;
     int has_id_col = 0;
     uint32_t parsed_cols = 0u;
-    fputs("\"tables\":[{\"table\":", mem);
+    fputs("{\"table\":", mem);
     json_escape_append(mem, tname, tlen);
+    if (ddl_len > 0u) {
+        fputs(",\"ddl\":", mem);
+        json_escape_append(mem, ddl, ddl_len);
+    }
     fprintf(mem, ",\"schema_version\":%llu,\"user_version\":%llu,\"columns\":[",
         (unsigned long long)schema_v, (unsigned long long)user_v);
     for (uint32_t c = 0; c < col_count; c++) {
@@ -271,7 +292,8 @@ static void write_prestate_payload_json_locked(
         cols[c] = (const char *)(p + pos);
         clens[c] = cl;
         creacted[c] = matches_deny_rule(cols[c], cl);
-        if (!has_id_col && cl == 2u && memcmp(cols[c], "id", 2) == 0) {
+        if (!has_id_col && ((cl == 2u && memcmp(cols[c], "id", 2) == 0)
+            || (cl == 9u && memcmp(cols[c], "singleton", 9) == 0))) {
             pk_col_idx = c;
             has_id_col = 1;
         }
@@ -294,7 +316,6 @@ static void write_prestate_payload_json_locked(
         const char *pk_ptr = NULL;
         size_t pk_len = 0u;
         int pk_redacted = 0;
-        /* First pass: locate pk cell text matching pk_col_idx (or row index fallback). */
         for (uint32_t c = 0; c < col_count; c++) {
             if (r_pos >= len) break;
             uint8_t tag = p[r_pos++];
@@ -382,12 +403,42 @@ static void write_prestate_payload_json_locked(
         fputs("}}", mem);
     }
 end_rows:
-    fputs("]}]", mem);
-    (void)fallback_table;
+    fputs("]}", mem);
     free(cols);
     free(clens);
     free(creacted);
 }
+
+static void write_prestate_payload_json_locked(
+    FILE *mem, const uint8_t *p, size_t len, const char *fallback_table) {
+    (void)fallback_table;
+    if (!p || len < 30u || memcmp(p, "SLMP", 4) != 0) {
+        fputs("\"tables\":[]", mem);
+        return;
+    }
+    fputs("\"tables\":[", mem);
+    write_single_slmp_table_locked(mem, p, len);
+    fputc(']', mem);
+}
+
+static void write_slmb_tables_json_locked(FILE *mem, const uint8_t *p, size_t len) {
+    if (!p || len < 8u || memcmp(p, "SLMB", 4) != 0) return;
+    uint32_t count = rd_u32_le(p + 4u);
+    size_t pos = 8u;
+    fputs(",\"tables\":[", mem);
+    uint32_t emitted = 0u;
+    for (uint32_t i = 0u; i < count && pos + 4u <= len; i++) {
+        uint32_t tlen = rd_u32_le(p + pos);
+        pos += 4u;
+        if (pos + tlen > len) break;
+        if (emitted > 0u) fputc(',', mem);
+        write_single_slmp_table_locked(mem, p + pos, tlen);
+        emitted++;
+        pos += tlen;
+    }
+    fputc(']', mem);
+}
+#endif
 
 static void push_frame_locked(uint16_t kind, char *json, size_t len) {
     if (s_rec_bytes + len > SLIME_REC_MAX_BYTES) {
@@ -455,7 +506,9 @@ static void flush_archive_locked(void) {
         if (i > 0u) fputc(',', hmem);
         json_escape_append(hmem, s_redacted_fields[i], strlen(s_redacted_fields[i]));
     }
-    fputs("],\"schema_id\":\"native_v1\",\"schema_version\":1,\"seed\":0,\"source_sha256\":\"\"}", hmem);
+    fputs("],\"schema_id\":\"", hmem);
+    fputs(s_saw_http ? "native_http_sql_v1" : "native_v1", hmem);
+    fputs("\",\"schema_version\":1,\"seed\":0,\"source_sha256\":\"\"}", hmem);
     fclose(hmem);
     if (!hdr) { fclose(fp); return; }
 
@@ -502,6 +555,11 @@ static void on_exit_flush(void) {
     s_frames = NULL;
     s_frames_len = 0u;
     s_frames_cap = 0u;
+    for (size_t i = 0; i < SLIME_REC_MAX_CONNS; i++) {
+        free(s_conns[i].rx);
+        free(s_conns[i].tx);
+        memset(&s_conns[i], 0, sizeof(s_conns[i]));
+    }
     s_rec_enabled = 0;
     pthread_mutex_unlock(&s_rec_mu);
 }
@@ -549,7 +607,322 @@ void slime_runtime_record_init(int argc, char **argv) {
     s_rec_dropped_bytes = 0u;
     s_rec_bytes = 0u;
     s_incomplete_reason[0] = '\0';
+    s_active_req_id[0] = '\0';
+    s_saw_http = 0;
+    s_http_req_counter = 0u;
+    memset(s_conns, 0, sizeof(s_conns));
     atexit(on_exit_flush);
+    pthread_mutex_unlock(&s_rec_mu);
+}
+
+static rec_conn_t *find_or_alloc_conn_locked(uint64_t h, int create) {
+    rec_conn_t *free_slot = NULL;
+    for (size_t i = 0; i < SLIME_REC_MAX_CONNS; i++) {
+        if (s_conns[i].used && s_conns[i].handle == h) return &s_conns[i];
+        if (!s_conns[i].used && !free_slot) free_slot = &s_conns[i];
+    }
+    if (create && free_slot) {
+        memset(free_slot, 0, sizeof(*free_slot));
+        free_slot->used = 1;
+        free_slot->handle = h;
+        return free_slot;
+    }
+    return NULL;
+}
+
+static void conn_append_buf_locked(
+    uint8_t **buf, size_t *len, size_t *cap, int *overflow, const uint8_t *src, size_t n) {
+    if (*overflow || n == 0u) return;
+    if (*len + n > SLIME_REC_HTTP_CAP) {
+        *overflow = 1;
+        return;
+    }
+    if (*len + n > *cap) {
+        size_t ncap = (*cap) ? (*cap * 2u) : 1024u;
+        while (ncap < *len + n) ncap *= 2u;
+        if (ncap > SLIME_REC_HTTP_CAP) ncap = SLIME_REC_HTTP_CAP;
+        uint8_t *nb = (uint8_t *)realloc(*buf, ncap);
+        if (!nb) {
+            *overflow = 1;
+            return;
+        }
+        *buf = nb;
+        *cap = ncap;
+    }
+    memcpy(*buf + *len, src, n);
+    *len += n;
+}
+
+static const uint8_t *find_hdr_end(const uint8_t *buf, size_t len) {
+    if (len < 4u) return NULL;
+    for (size_t i = 0u; i + 3u < len; i++) {
+        if (buf[i] == '\r' && buf[i + 1u] == '\n' && buf[i + 2u] == '\r' && buf[i + 3u] == '\n') {
+            return buf + i + 4u;
+        }
+    }
+    return NULL;
+}
+
+static long parse_content_length(const uint8_t *buf, size_t hdr_len) {
+    size_t i = 0u;
+    while (i < hdr_len && buf[i] != '\n') i++;
+    if (i < hdr_len) i++;
+    while (i < hdr_len) {
+        size_t ls = i;
+        while (i < hdr_len && buf[i] != '\n') i++;
+        size_t le = i;
+        if (le > ls && buf[le - 1u] == '\r') le--;
+        if (i < hdr_len) i++;
+        if (le - ls > 15u && strncasecmp((const char *)(buf + ls), "Content-Length:", 15u) == 0) {
+            size_t p = ls + 15u;
+            while (p < le && (buf[p] == ' ' || buf[p] == '\t')) p++;
+            char tmp[32];
+            size_t tl = (le - p < 31u) ? (le - p) : 31u;
+            memcpy(tmp, buf + p, tl);
+            tmp[tl] = '\0';
+            char *end = NULL;
+            long v = strtol(tmp, &end, 10);
+            if (end && end != tmp && v >= 0) return v;
+        }
+    }
+    return 0;
+}
+
+static void emit_simple_net_event_locked(
+    uint16_t kind, const char *kname, uint64_t handle, const char *req_id, const char *payload_json) {
+    char *buf = NULL;
+    size_t blen = 0u;
+    FILE *mem = open_memstream(&buf, &blen);
+    if (!mem) return;
+    fprintf(mem, "{\"callers\":[],\"handle\":{\"gen\":%u,\"packed\":%llu,\"slot\":%u},"
+        "\"kind\":%u,\"kind_name\":\"%s\",\"monotonic_ns\":%llu,\"payload\":%s,\"request_id\":",
+        (unsigned)(handle >> 32), (unsigned long long)handle, (unsigned)(handle & 0xffffffffu),
+        (unsigned)kind, kname, (unsigned long long)mono_ns(), payload_json);
+    json_escape_append(mem, req_id ? req_id : "", req_id ? strlen(req_id) : 0u);
+    fprintf(mem, ",\"seq\":%llu,\"span\":null,\"task_id\":0}", (unsigned long long)s_rec_seq);
+    fclose(mem);
+    if (buf) push_frame_locked(kind, buf, blen);
+}
+
+/* Redact deny-listed string/number values in flat JSON bodies before persistence. */
+static void write_redacted_body_locked(FILE *mem, const uint8_t *body, size_t body_len) {
+    if (body_len == 0u) {
+        fputs("\"\"", mem);
+        return;
+    }
+    char *out = NULL;
+    size_t olen = 0u;
+    FILE *b = open_memstream(&out, &olen);
+    if (!b) { fputs("\"\"", mem); return; }
+    size_t i = 0u;
+    while (i < body_len) {
+        if (body[i] == '"') {
+            size_t ks = ++i;
+            while (i < body_len && body[i] != '"') {
+                if (body[i] == '\\' && i + 1u < body_len) i++;
+                i++;
+            }
+            size_t ke = i;
+            if (i < body_len) i++;
+            fputc('"', b);
+            fwrite(body + ks, 1, ke - ks, b);
+            fputc('"', b);
+            size_t p = i;
+            while (p < body_len && isspace(body[p])) p++;
+            if (p < body_len && body[p] == ':' && matches_deny_rule((const char *)(body + ks), ke - ks)) {
+                record_redacted_field_locked((const char *)(body + ks), ke - ks);
+                fwrite(body + i, 1, (p + 1u) - i, b);
+                i = p + 1u;
+                while (i < body_len && isspace(body[i])) { fputc((int)body[i], b); i++; }
+                if (i < body_len && body[i] == '"') {
+                    i++;
+                    while (i < body_len && body[i] != '"') {
+                        if (body[i] == '\\' && i + 1u < body_len) i++;
+                        i++;
+                    }
+                    if (i < body_len) i++;
+                } else {
+                    while (i < body_len && body[i] != ',' && body[i] != '}' && body[i] != ']') i++;
+                }
+                fputs("\"<REDACTED>\"", b);
+            }
+        } else {
+            fputc((int)body[i], b);
+            i++;
+        }
+    }
+    fclose(b);
+    if (out) {
+        json_escape_append(mem, out, olen);
+        free(out);
+    } else {
+        fputs("\"\"", mem);
+    }
+}
+
+void slime_runtime_record_net_accept(uint64_t handle) {
+    pthread_mutex_lock(&s_rec_mu);
+    if (!s_rec_enabled) { pthread_mutex_unlock(&s_rec_mu); return; }
+    (void)find_or_alloc_conn_locked(handle, 1);
+    emit_simple_net_event_locked(SLIME_EV_HANDLE_OPEN, "HandleOpen", handle, "", "{\"handle_kind\":\"NetConn\"}");
+    pthread_mutex_unlock(&s_rec_mu);
+}
+
+void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n) {
+    pthread_mutex_lock(&s_rec_mu);
+    if (!s_rec_enabled || n == 0u || !buf) { pthread_mutex_unlock(&s_rec_mu); return; }
+    rec_conn_t *c = find_or_alloc_conn_locked(handle, 1);
+    if (!c || c->req_emitted) { pthread_mutex_unlock(&s_rec_mu); return; }
+    conn_append_buf_locked(&c->rx, &c->rx_len, &c->rx_cap, &c->rx_overflow, buf, n);
+    if (c->rx_overflow) {
+        c->req_emitted = 1;
+        s_rec_complete = 0;
+        s_rec_dropped_events++;
+        strncpy(s_incomplete_reason, "http_rx_limit_exceeded", sizeof(s_incomplete_reason) - 1u);
+        emit_simple_net_event_locked(SLIME_EV_RECORD_GAP, "RecordGap", handle, "", "{\"gap_kind\":\"http_rx_limit_exceeded\",\"required_field\":\"body\"}");
+        pthread_mutex_unlock(&s_rec_mu);
+        return;
+    }
+    const uint8_t *hend = find_hdr_end(c->rx, c->rx_len);
+    if (!hend) { pthread_mutex_unlock(&s_rec_mu); return; }
+    size_t hlen = (size_t)(hend - c->rx);
+    long clen = parse_content_length(c->rx, hlen);
+    if (c->rx_len < hlen + (size_t)clen) { pthread_mutex_unlock(&s_rec_mu); return; }
+
+    /* Parse request line: METHOD SP PATH SP HTTP/... */
+    size_t rl_end = 0u;
+    while (rl_end < hlen && c->rx[rl_end] != '\r' && c->rx[rl_end] != '\n') rl_end++;
+    const char *m_ptr = (const char *)c->rx;
+    size_t m_len = 0u;
+    while (m_len < rl_end && c->rx[m_len] != ' ') m_len++;
+    size_t p_start = (m_len < rl_end) ? (m_len + 1u) : rl_end;
+    size_t p_end = p_start;
+    while (p_end < rl_end && c->rx[p_end] != ' ') p_end++;
+
+    /* Extract optional X-Request-Id header and emit sanitized RequestStart. */
+    c->req_id[0] = '\0';
+    char *pbuf = NULL;
+    size_t plen = 0u;
+    FILE *mem = open_memstream(&pbuf, &plen);
+    if (mem) {
+        fputs("{\"method\":", mem);
+        json_escape_append(mem, m_ptr, m_len);
+        fputs(",\"path\":", mem);
+        json_escape_append(mem, (const char *)(c->rx + p_start), p_end - p_start);
+        fputs(",\"headers\":{", mem);
+        size_t hi = (rl_end < hlen && c->rx[rl_end] == '\r') ? rl_end + 2u : rl_end + 1u;
+        int first_h = 1;
+        while (hi < hlen) {
+            size_t ls = hi;
+            while (hi < hlen && c->rx[hi] != '\n') hi++;
+            size_t le = hi;
+            if (le > ls && c->rx[le - 1u] == '\r') le--;
+            if (hi < hlen) hi++;
+            if (le == ls) break;
+            size_t col = ls;
+            while (col < le && c->rx[col] != ':') col++;
+            if (col == le) continue;
+            const char *hn = (const char *)(c->rx + ls);
+            size_t hnl = col - ls;
+            size_t vs = col + 1u;
+            while (vs < le && (c->rx[vs] == ' ' || c->rx[vs] == '\t')) vs++;
+            const char *hv = (const char *)(c->rx + vs);
+            size_t hvl = le - vs;
+            if (hnl == 12u && strncasecmp(hn, "X-Request-Id", 12u) == 0 && hvl > 0u) {
+                size_t copy = (hvl < sizeof(c->req_id) - 1u) ? hvl : (sizeof(c->req_id) - 1u);
+                memcpy(c->req_id, hv, copy);
+                c->req_id[copy] = '\0';
+            }
+            if (!first_h) fputc(',', mem);
+            first_h = 0;
+            json_escape_append(mem, hn, hnl);
+            fputc(':', mem);
+            if (matches_deny_rule(hn, hnl)) {
+                record_redacted_field_locked(hn, hnl);
+                fputs("\"<REDACTED>\"", mem);
+            } else {
+                json_escape_append(mem, hv, hvl);
+            }
+        }
+        fputs("},\"body\":", mem);
+        write_redacted_body_locked(mem, c->rx + hlen, (size_t)clen);
+        fprintf(mem, ",\"raw_len\":%zu}", hlen + (size_t)clen);
+        fclose(mem);
+    }
+    if (c->req_id[0] == '\0') {
+        s_http_req_counter++;
+        snprintf(c->req_id, sizeof(c->req_id), "req_%llu", (unsigned long long)s_http_req_counter);
+    }
+    c->req_emitted = 1;
+    s_saw_http = 1;
+    strncpy(s_active_req_id, c->req_id, sizeof(s_active_req_id) - 1u);
+    s_active_req_id[sizeof(s_active_req_id) - 1u] = '\0';
+    if (pbuf) {
+        emit_simple_net_event_locked(SLIME_EV_REQUEST_START, "RequestStart", handle, c->req_id, pbuf);
+        free(pbuf);
+    }
+    pthread_mutex_unlock(&s_rec_mu);
+}
+
+void slime_runtime_record_net_write(uint64_t handle, const uint8_t *buf, size_t n) {
+    pthread_mutex_lock(&s_rec_mu);
+    if (!s_rec_enabled || n == 0u || !buf) { pthread_mutex_unlock(&s_rec_mu); return; }
+    rec_conn_t *c = find_or_alloc_conn_locked(handle, 1);
+    if (!c || c->resp_emitted) { pthread_mutex_unlock(&s_rec_mu); return; }
+    conn_append_buf_locked(&c->tx, &c->tx_len, &c->tx_cap, &c->tx_overflow, buf, n);
+    if (c->tx_overflow) {
+        c->resp_emitted = 1;
+        s_rec_complete = 0;
+        s_rec_dropped_events++;
+        strncpy(s_incomplete_reason, "http_tx_limit_exceeded", sizeof(s_incomplete_reason) - 1u);
+        pthread_mutex_unlock(&s_rec_mu);
+        return;
+    }
+    const uint8_t *hend = find_hdr_end(c->tx, c->tx_len);
+    if (!hend) { pthread_mutex_unlock(&s_rec_mu); return; }
+    size_t hlen = (size_t)(hend - c->tx);
+    long clen = parse_content_length(c->tx, hlen);
+    if (c->tx_len < hlen + (size_t)clen) { pthread_mutex_unlock(&s_rec_mu); return; }
+
+    int status = 0;
+    const uint8_t *sp = memchr(c->tx, ' ', hlen);
+    if (sp && (size_t)(sp + 4 - c->tx) <= hlen) {
+        status = atoi((const char *)(sp + 1));
+    }
+    char *pbuf = NULL;
+    size_t plen = 0u;
+    FILE *mem = open_memstream(&pbuf, &plen);
+    if (mem) {
+        fprintf(mem, "{\"status\":%d,\"body\":", status);
+        write_redacted_body_locked(mem, c->tx + hlen, (size_t)clen);
+        fputc('}', mem);
+        fclose(mem);
+    }
+    c->resp_emitted = 1;
+    if (pbuf) {
+        emit_simple_net_event_locked(SLIME_EV_RESPONSE_SENT, "ResponseSent", handle, c->req_id, pbuf);
+        free(pbuf);
+    }
+    pthread_mutex_unlock(&s_rec_mu);
+}
+
+void slime_runtime_record_net_close(uint64_t handle) {
+    pthread_mutex_lock(&s_rec_mu);
+    if (!s_rec_enabled) { pthread_mutex_unlock(&s_rec_mu); return; }
+    rec_conn_t *c = find_or_alloc_conn_locked(handle, 0);
+    const char *rid = c ? c->req_id : "";
+    if (c && c->req_emitted && !c->resp_emitted) {
+        emit_simple_net_event_locked(SLIME_EV_CLIENT_DISCONNECT, "ClientDisconnect", handle, rid, "{\"reason\":\"close_before_response\"}");
+    }
+    emit_simple_net_event_locked(SLIME_EV_HANDLE_CLOSE, "HandleClose", handle, rid, "{\"handle_kind\":\"NetConn\"}");
+    if (c) {
+        if (s_active_req_id[0] != '\0' && strcmp(s_active_req_id, c->req_id) == 0) {
+            s_active_req_id[0] = '\0';
+        }
+        free(c->rx);
+        free(c->tx);
+        memset(c, 0, sizeof(*c));
+    }
     pthread_mutex_unlock(&s_rec_mu);
 }
 
@@ -637,8 +1010,14 @@ static void on_store_event(void *ctx, const slime_store_record_event_t *ev) {
             (unsigned long long)ev->stmt,
             (unsigned long long)ev->tx,
             (unsigned long long)ev->user_version);
+        if (ev->event_kind == SLIME_EV_TX_COMMIT_INTENT && ev->payload && ev->payload_len >= 8u) {
+            write_slmb_tables_json_locked(mem, ev->payload, ev->payload_len);
+        }
     }
-    fprintf(mem, "},\"request_id\":\"native\",\"seq\":%llu,\"span\":null,\"task_id\":0}",
+    fputs("},\"request_id\":", mem);
+    const char *rid = (s_active_req_id[0] != '\0') ? s_active_req_id : "native";
+    json_escape_append(mem, rid, strlen(rid));
+    fprintf(mem, ",\"seq\":%llu,\"span\":null,\"task_id\":0}",
         (unsigned long long)seq);
     fclose(mem);
     if (buf) push_frame_locked(ev->event_kind, buf, blen);

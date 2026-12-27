@@ -166,12 +166,13 @@ pub struct TablePrestate {
     pub table: String,
     pub columns: Vec<String>,
     pub pk_column: String,
+    pub ddl: Option<String>,
     pub rows: Vec<PrestateRow>,
 }
 
 impl TablePrestate {
     pub fn to_json(&self) -> Json {
-        Json::obj([
+        let mut fields = vec![
             ("table", Json::s(&self.table)),
             (
                 "columns",
@@ -182,7 +183,11 @@ impl TablePrestate {
                 "rows",
                 Json::Arr(self.rows.iter().map(PrestateRow::to_json).collect()),
             ),
-        ])
+        ];
+        if let Some(ddl) = &self.ddl {
+            fields.push(("ddl", Json::s(ddl)));
+        }
+        Json::obj(fields)
     }
 
     pub fn from_json(j: &Json) -> Result<Self, String> {
@@ -196,6 +201,7 @@ impl TablePrestate {
             .and_then(Json::as_str)
             .unwrap_or("id")
             .to_owned();
+        let ddl = j.get("ddl").and_then(Json::as_str).map(str::to_owned);
         let columns = j
             .get("columns")
             .and_then(Json::as_arr)
@@ -215,6 +221,7 @@ impl TablePrestate {
             table,
             columns,
             pk_column,
+            ddl,
             rows,
         })
     }
@@ -851,6 +858,45 @@ impl RequestArchive {
                 if let Some(arr) = ev.payload.get("tables").and_then(Json::as_arr) {
                     for t in arr {
                         tables.push(TablePrestate::from_json(t)?);
+                    }
+                }
+            }
+        }
+        Ok(tables)
+    }
+
+    /// Return the first reconstructed snapshot for each table at the start of recorded
+    /// request traffic (skipping pre-request DDL bootstrap snapshots when `RequestStart`
+    /// events are present).
+    pub fn initial_prestate_tables(&self) -> Result<Vec<TablePrestate>, String> {
+        let first_req_idx = self
+            .events
+            .iter()
+            .position(|e| e.kind == RunEventKind::RequestStart)
+            .unwrap_or(0);
+        let mut tables = Vec::new();
+        let mut seen = BTreeSet::new();
+        for ev in &self.events[first_req_idx..] {
+            if ev.kind == RunEventKind::TxPrestate {
+                if let Some(arr) = ev.payload.get("tables").and_then(Json::as_arr) {
+                    for t in arr {
+                        let parsed = TablePrestate::from_json(t)?;
+                        if seen.insert(parsed.table.clone()) {
+                            tables.push(parsed);
+                        }
+                    }
+                }
+            }
+        }
+        // Fallback if a table was only snapshotted before the first RequestStart.
+        for ev in &self.events[..first_req_idx] {
+            if ev.kind == RunEventKind::TxPrestate {
+                if let Some(arr) = ev.payload.get("tables").and_then(Json::as_arr) {
+                    for t in arr {
+                        let parsed = TablePrestate::from_json(t)?;
+                        if seen.insert(parsed.table.clone()) {
+                            tables.push(parsed);
+                        }
                     }
                 }
             }

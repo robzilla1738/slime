@@ -241,6 +241,7 @@ fn offline_caps_blocks_unrecorded_reads_and_redacted_fields_with_zero_live_io() 
         table: "inventory".into(),
         columns: vec!["stock".into()],
         pk_column: "sku".into(),
+        ddl: None,
         rows: vec![PrestateRow {
             pk: "101".into(),
             version: 1,

@@ -15,7 +15,7 @@ use slime_replay::policy::{RecordMode, RecordPolicy};
 use slime_replay::request_proof::{
     emit_offline_regression_test, judge_request_proof, preserve_contract_causal_requests,
     rewind_archive, CandidateRun, DiagnosisReport, MemDb, OfflineReplayCaps, ProofContract,
-    RecordedRead, RequestExecution, EXIT_FAIL, EXIT_INCONCLUSIVE,
+    RecordedRead, RequestExecution, EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_PASS,
 };
 use slime_replay::request_run::{
     DbCell, RequestArchive, RequestHeader, RequestRecorder, StagedWrite,
@@ -1357,6 +1357,20 @@ pub(crate) fn prove_v007_render(
         }
     }
 
+    // Dispatch real native HTTP+SQLite recordings (`native_http_sql_v1`) to isolated
+    // loopback+SQLite replay against the real compiled native candidate server.
+    if archive.header.schema_id == "native_http_sql_v1" {
+        return prove_native_http_sql(
+            &archive,
+            archive_path,
+            candidate_path,
+            contract.as_ref(),
+            emit_test_opt,
+            &ro_before,
+            json,
+        );
+    }
+
     // Compile candidate and execute strictly offline in `slime-vm`.
     let (cand_mir, cand_sha) = match load_module(candidate_path) {
         Ok(x) => x,
@@ -1438,4 +1452,1050 @@ pub(crate) fn prove_v007_render(
             report.render_human()
         },
     ))
+}
+
+struct ChildGuard(std::process::Child);
+
+impl ChildGuard {
+    fn stop_gracefully(&mut self) {
+        if self.0.try_wait().ok().flatten().is_some() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &self.0.id().to_string()])
+                .status();
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self.0.kill();
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if self.0.try_wait().ok().flatten().is_some() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+fn sql_escape_literal(cell: &DbCell) -> String {
+    match cell {
+        DbCell::Null => "NULL".to_owned(),
+        DbCell::I64(n) => n.to_string(),
+        DbCell::F64(f) => format!("{f}"),
+        DbCell::Text(s) => format!("'{}'", s.replace('\'', "''")),
+        DbCell::Blob(b) => {
+            let mut h = String::with_capacity(b.len() * 2 + 3);
+            h.push_str("X'");
+            for byte in b {
+                use std::fmt::Write as _;
+                let _ = write!(h, "{byte:02x}");
+            }
+            h.push('\'');
+            h
+        }
+    }
+}
+
+fn quote_sql_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn build_sqlite_from_prestate(
+    db_path: &Path,
+    prestate: &[slime_replay::request_run::TablePrestate],
+) -> Result<(), String> {
+    use std::io::Write as _;
+    let mut sql = String::from("PRAGMA journal_mode=WAL;\nPRAGMA synchronous=FULL;\nBEGIN;\n");
+    for t in prestate {
+        if let Some(ddl) = &t.ddl {
+            let stmt = ddl.trim();
+            if stmt.starts_with("CREATE TABLE ") && !stmt.starts_with("CREATE TABLE IF NOT EXISTS ") {
+                sql.push_str("CREATE TABLE IF NOT EXISTS ");
+                sql.push_str(&stmt["CREATE TABLE ".len()..]);
+            } else {
+                sql.push_str(stmt);
+            }
+            if !stmt.ends_with(';') {
+                sql.push(';');
+            }
+            sql.push('\n');
+        } else if !t.columns.is_empty() {
+            let cols = t
+                .columns
+                .iter()
+                .map(|c| quote_sql_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            sql.push_str(&format!(
+                "CREATE TABLE IF NOT EXISTS {} ({cols});\n",
+                quote_sql_ident(&t.table)
+            ));
+        }
+        for row in &t.rows {
+            if t.columns.is_empty() {
+                continue;
+            }
+            let cols = t
+                .columns
+                .iter()
+                .map(|c| quote_sql_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let vals = t
+                .columns
+                .iter()
+                .map(|c| {
+                    row.cols
+                        .get(c)
+                        .map(sql_escape_literal)
+                        .unwrap_or_else(|| "NULL".to_owned())
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            sql.push_str(&format!(
+                "INSERT OR REPLACE INTO {} ({cols}) VALUES ({vals});\n",
+                quote_sql_ident(&t.table)
+            ));
+        }
+    }
+    sql.push_str("COMMIT;\n");
+    let mut child = std::process::Command::new("sqlite3")
+        .arg(db_path)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn sqlite3 CLI for isolated DB reconstruction: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(sql.as_bytes())
+            .map_err(|e| format!("failed to feed prestate SQL to sqlite3: {e}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("sqlite3 wait failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "sqlite3 prestate reconstruction failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(())
+}
+
+fn read_sqlite_snapshot(db_path: &Path) -> Result<MemDb, String> {
+    let list_out = std::process::Command::new("sqlite3")
+        .args([
+            "-readonly",
+            db_path.to_str().ok_or("non-utf8 db path")?,
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name;",
+        ])
+        .output()
+        .map_err(|e| format!("failed to run sqlite3 snapshot: {e}"))?;
+    if !list_out.status.success() {
+        return Err(format!(
+            "sqlite3 table list failed: {}",
+            String::from_utf8_lossy(&list_out.stderr)
+        ));
+    }
+    let mut tables = Vec::new();
+    for tname in String::from_utf8_lossy(&list_out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let q = format!("SELECT * FROM {};", quote_sql_ident(tname));
+        let out = std::process::Command::new("sqlite3")
+            .args([
+                "-readonly",
+                "-json",
+                db_path.to_str().ok_or("non-utf8 db path")?,
+                &q,
+            ])
+            .output()
+            .map_err(|e| format!("sqlite3 query failed for `{tname}`: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "sqlite3 query failed for `{tname}`: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let trimmed = stdout.trim();
+        let mut rows = Vec::new();
+        let mut cols_seen = Vec::new();
+        if !trimmed.is_empty() {
+            let parsed = slime_replay::mini_json::parse(trimmed)
+                .map_err(|e| format!("failed to parse sqlite3 -json output for `{tname}`: {e}"))?;
+            if let Some(arr) = parsed.as_arr() {
+                for (idx, rj) in arr.iter().enumerate() {
+                    if let Some(obj) = rj.as_obj() {
+                        if cols_seen.is_empty() {
+                            cols_seen = obj.keys().cloned().collect();
+                        }
+                        let pk = obj
+                            .get("id")
+                            .or_else(|| obj.get("singleton"))
+                            .or_else(|| obj.values().next())
+                            .map(|v| match v {
+                                Json::Int(n) => n.to_string(),
+                                Json::Uint(n) => n.to_string(),
+                                Json::Str(s) => s.clone(),
+                                _ => idx.to_string(),
+                            })
+                            .unwrap_or_else(|| idx.to_string());
+                        let mut cols = BTreeMap::new();
+                        for (k, v) in obj {
+                            let cell = match v {
+                                Json::Null => DbCell::Null,
+                                Json::Int(n) => DbCell::I64(*n),
+                                Json::Uint(n) => DbCell::I64(*n as i64),
+                                Json::Float(f) => DbCell::F64(*f),
+                                Json::Str(s) => DbCell::Text(s.clone()),
+                                other => DbCell::Text(other.to_compact()),
+                            };
+                            cols.insert(k.clone(), cell);
+                        }
+                        rows.push(slime_replay::request_run::PrestateRow {
+                            pk,
+                            version: 1,
+                            cols,
+                        });
+                    }
+                }
+            }
+        }
+        tables.push(slime_replay::request_run::TablePrestate {
+            table: tname.to_owned(),
+            columns: cols_seen,
+            pk_column: "id".to_owned(),
+            ddl: None,
+            rows,
+        });
+    }
+    Ok(MemDb::from_prestate(tables))
+}
+
+fn send_http_request(
+    port: u16,
+    method: &str,
+    path: &str,
+    req_id: &str,
+    body: &str,
+) -> Result<(i64, String), String> {
+    use std::io::{Read as _, Write as _};
+    let addr = format!("127.0.0.1:{port}");
+    let mut stream = std::net::TcpStream::connect(&addr)
+        .map_err(|e| format!("failed to connect to isolated candidate on {addr}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nX-Request-Id: {req_id}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("HTTP write failed for `{req_id}`: {e}"))?;
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("HTTP read failed for `{req_id}`: {e}"))?;
+    let text = String::from_utf8_lossy(&raw);
+    let (head, body_part) = text.split_once("\r\n\r\n").unwrap_or((text.as_ref(), ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<i64>().ok())
+        .ok_or_else(|| format!("malformed HTTP response status line for `{req_id}`: {head:?}"))?;
+    Ok((status, body_part.to_owned()))
+}
+
+fn pick_free_port() -> Result<u16, String> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("failed to allocate ephemeral loopback port: {e}"))?;
+    listener
+        .local_addr()
+        .map(|a| a.port())
+        .map_err(|e| format!("failed to read local_addr: {e}"))
+}
+
+fn wait_port_ready(port: u16, child: &mut std::process::Child) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().expect("loopback");
+    while std::time::Instant::now() < deadline {
+        if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
+            return Err(format!("isolated candidate server exited early with {st}"));
+        }
+        if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(50)).is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    Err(format!("timed out waiting for candidate server on 127.0.0.1:{port}"))
+}
+
+fn py_repr_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn emit_native_http_sql_test(
+    archive: &RequestArchive,
+    prestate: &[slime_replay::request_run::TablePrestate],
+    reqs: &[(String, String, String, String)],
+    contract: &ProofContract,
+    target_path: &str,
+) -> Result<(String, String), String> {
+    use std::fmt::Write as _;
+    let mut ddl_lines = String::from("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; BEGIN;\n");
+    for t in prestate {
+        if let Some(ddl) = &t.ddl {
+            let stmt = ddl.trim();
+            if stmt.starts_with("CREATE TABLE ") && !stmt.starts_with("CREATE TABLE IF NOT EXISTS ") {
+                ddl_lines.push_str("CREATE TABLE IF NOT EXISTS ");
+                ddl_lines.push_str(&stmt["CREATE TABLE ".len()..]);
+            } else {
+                ddl_lines.push_str(stmt);
+            }
+            if !stmt.ends_with(';') {
+                ddl_lines.push(';');
+            }
+            ddl_lines.push('\n');
+        }
+        for row in &t.rows {
+            if t.columns.is_empty() {
+                continue;
+            }
+            let cols = t
+                .columns
+                .iter()
+                .map(|c| quote_sql_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let vals = t
+                .columns
+                .iter()
+                .map(|c| {
+                    row.cols
+                        .get(c)
+                        .map(sql_escape_literal)
+                        .unwrap_or_else(|| "NULL".to_owned())
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(
+                ddl_lines,
+                "INSERT OR REPLACE INTO {} ({cols}) VALUES ({vals});",
+                quote_sql_ident(&t.table)
+            );
+        }
+    }
+    ddl_lines.push_str("COMMIT;\n");
+
+    let mut reqs_py = String::from("[\n");
+    for (rid, method, path, body) in reqs {
+        let _ = writeln!(
+            reqs_py,
+            "    ({}, {}, {}, {}),",
+            py_repr_str(rid),
+            py_repr_str(method),
+            py_repr_str(path),
+            py_repr_str(body)
+        );
+    }
+    reqs_py.push(']');
+
+    let mut exp_i64_py = String::from("{");
+    for (k, v) in &contract.expected_i64 {
+        let _ = write!(exp_i64_py, "{}: {v}, ", py_repr_str(k));
+    }
+    exp_i64_py.push('}');
+
+    let mut exp_rows_py = String::from("{");
+    for (k, v) in &contract.expected_row_counts {
+        let _ = write!(exp_rows_py, "{}: {v}, ", py_repr_str(k));
+    }
+    exp_rows_py.push('}');
+
+    let want_status_py = contract
+        .expected_response_status
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "None".to_owned());
+    let probe_py = if contract.check_validation_probe { "True" } else { "False" };
+    let invs_py = format!(
+        "[{}]",
+        contract
+            .invariants
+            .iter()
+            .map(|s| py_repr_str(s))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+
+    let src = format!(
+r#"#!/usr/bin/env python3
+"""Auto-generated offline regression test from SLMRUN02 ({schema_id} v{schema_ver})."""
+import argparse, json, operator, os, socket, sqlite3, subprocess, sys, tempfile, time
+from pathlib import Path
+
+PRESTATE_SQL = {prestate_sql}
+REQUESTS = {reqs_py}
+EXPECTED_I64 = {exp_i64_py}
+EXPECTED_ROW_COUNTS = {exp_rows_py}
+EXPECTED_STATUS = {want_status_py}
+CHECK_PROBE = {probe_py}
+INVARIANTS = {invs_py}
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+def send_http(port: int, method: str, path: str, req_id: str, body: str) -> tuple[int, str]:
+    raw = (
+        f"{{method}} {{path}} HTTP/1.1\r\nHost: 127.0.0.1:{{port}}\r\n"
+        f"X-Request-Id: {{req_id}}\r\nContent-Type: application/json\r\n"
+        f"Content-Length: {{len(body.encode())}}\r\nConnection: close\r\n\r\n{{body}}"
+    ).encode()
+    with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+        sock.sendall(raw)
+        chunks = []
+        while True:
+            b = sock.recv(4096)
+            if not b:
+                break
+            chunks.append(b)
+    text = b"".join(chunks).decode("utf-8", "replace")
+    head, _, resp_body = text.partition("\r\n\r\n")
+    return int(head.splitlines()[0].split()[1]), resp_body
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--server-bin", required=True)
+    args = ap.parse_args()
+    with tempfile.TemporaryDirectory(prefix="slime-native-repro-") as td:
+        work = Path(td)
+        db = work / "replay.db"
+        conn = sqlite3.connect(db)
+        conn.executescript(PRESTATE_SQL)
+        conn.close()
+        cwd = work / "cwd"
+        cwd.mkdir()
+        port = free_port()
+        env = {{"PATH": os.environ.get("PATH", ""), "SLIME_GRANT_NET": "loopback", "SLIME_GRANT_DB": str(db)}}
+        proc = subprocess.Popen(
+            [args.server_bin, "--db", str(db), "--port", str(port), "--timeout", "3.0"],
+            cwd=cwd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            for _ in range(250):
+                if proc.poll() is not None:
+                    raise SystemExit(f"server exited early: {{proc.returncode}}")
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.05):
+                        break
+                except OSError:
+                    time.sleep(0.02)
+            first_seen = {{}}
+            for rid, method, path, body in REQUESTS:
+                status, resp = send_http(port, method, path, rid, body)
+                if EXPECTED_STATUS is not None and status != EXPECTED_STATUS:
+                    raise AssertionError(f"status mismatch on {{rid}}: {{status}} != {{EXPECTED_STATUS}}")
+                key = (method, path, body)
+                if key in first_seen:
+                    if (status, resp) != first_seen[key]:
+                        raise AssertionError(f"retry receipt mismatch on {{rid}}: {{(status, resp)}} != {{first_seen[key]}}")
+                else:
+                    first_seen[key] = (status, resp)
+            if CHECK_PROBE:
+                pst, _ = send_http(port, "POST", "/orders", "probe_invalid", '{{"id":99999,"sku":101,"qty":9999}}')
+                if pst < 400:
+                    raise AssertionError(f"validation probe bypassed: HTTP {{pst}}")
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        ro = sqlite3.connect(f"file:{{db}}?mode=ro", uri=True)
+        ro.row_factory = sqlite3.Row
+        try:
+            for path, want in EXPECTED_I64.items():
+                table, pk, col = path.split(".", 2)
+                rows = [dict(r) for r in ro.execute(f'SELECT * FROM "{{table}}"').fetchall()]
+                matched = [r for r in rows if str(r.get("id", r.get("singleton", ""))) == pk]
+                got = matched[0][col] if matched else None
+                if got != want:
+                    raise AssertionError(f"durable mismatch at {{path}}: {{got}} != {{want}}")
+            for table, want in EXPECTED_ROW_COUNTS.items():
+                got = ro.execute(f'SELECT COUNT(*) FROM "{{table}}"').fetchone()[0]
+                if got != want:
+                    raise AssertionError(f"row count mismatch in {{table}}: {{got}} != {{want}}")
+            for inv in INVARIANTS:
+                norm = inv.replace(" ", "")
+                for op in ("==", "!=", ">=", "<=", ">", "<"):
+                    if op in norm:
+                        lhs, rhs = norm.split(op, 1)
+                        want = int(rhs)
+                        if lhs in ("stock", "reserved"):
+                            for tbl in ("balance", "inventory"):
+                                try:
+                                    vals = [r[lhs] for r in ro.execute(f'SELECT "{{lhs}}" FROM "{{tbl}}"').fetchall()]
+                                except sqlite3.OperationalError:
+                                    continue
+                                for v in vals:
+                                    ops = {{"==": operator.eq, "!=": operator.ne, ">=": operator.ge, "<=": operator.le, ">": operator.gt, "<": operator.lt}}
+                                    ok = ops[op](v, want)
+                                    if not ok:
+                                        raise AssertionError(f"invariant {{inv}} failed: {{tbl}}.{{lhs}}={{v}}")
+                        break
+        finally:
+            ro.close()
+    print("PASS")
+
+if __name__ == "__main__":
+    main()
+"#,
+        schema_id = archive.header.schema_id,
+        schema_ver = archive.header.schema_version,
+        prestate_sql = py_repr_str(&ddl_lines),
+        reqs_py = reqs_py,
+        exp_i64_py = exp_i64_py,
+        exp_rows_py = exp_rows_py,
+        want_status_py = want_status_py,
+        probe_py = probe_py,
+        invs_py = invs_py,
+    );
+    let mut diff = format!(
+        "--- /dev/null\n+++ b/{target_path}\n@@ -0,0 +1,{} @@\n",
+        src.lines().count()
+    );
+    for line in src.lines() {
+        let _ = writeln!(diff, "+{line}");
+    }
+    Ok((src, diff))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prove_native_http_sql(
+    archive: &RequestArchive,
+    archive_path: &str,
+    candidate_path: &str,
+    contract: Option<&ProofContract>,
+    emit_test_opt: Option<&str>,
+    ro_before: &BTreeMap<String, String>,
+    json: bool,
+) -> Result<(i32, String), String> {
+    let rec = archive.reconcile();
+    let covered_reqs: Vec<String> = rec.per_request.keys().cloned().collect();
+    let emit_rep = |r: DiagnosisReport| -> Result<(i32, String), String> {
+        verify_readonly(ro_before)?;
+        Ok((
+            r.exit_code,
+            if json { r.to_json_string() } else { r.render_human() },
+        ))
+    };
+    let make_inconclusive = |code: &str, detail: String, gap: String| DiagnosisReport {
+        schema_version: 3,
+        command: "prove".into(),
+        verdict: "inconclusive".into(),
+        error_code: code.into(),
+        exit_code: EXIT_INCONCLUSIVE,
+        request_id: covered_reqs.first().cloned(),
+        span: None,
+        callers: Vec::new(),
+        first_wrong_effect: None,
+        expected: None,
+        actual: None,
+        ownership: Json::obj([
+            ("opened", Json::Uint(0)),
+            ("closed", Json::Uint(0)),
+            ("leaked", Json::Arr(Vec::new())),
+            ("violations", Json::Arr(Vec::new())),
+            ("complete", Json::Bool(false)),
+        ]),
+        missing_evidence: vec![gap],
+        confidence_scope: Json::obj([
+            ("covered_requests", Json::Arr(covered_reqs.iter().map(Json::s).collect())),
+            ("contract_checked", Json::Bool(false)),
+            ("live_io", Json::Bool(false)),
+            ("replay_mode", Json::s("isolated_loopback_sqlite")),
+            ("schema_id", Json::s(&archive.header.schema_id)),
+            ("schema_version", Json::Uint(u64::from(archive.header.schema_version))),
+        ]),
+        next_command: format!("slime rewind {archive_path} --at end --json"),
+        detail,
+        diff_preview: None,
+        emitted_test: None,
+        extra_fields: BTreeMap::new(),
+    };
+
+    if let Some(c) = contract {
+        if let Some(sid) = &c.schema_id {
+            if sid != &archive.header.schema_id {
+                return emit_rep(make_inconclusive(
+                    "E_INCONCLUSIVE_UNKNOWN_SCHEMA",
+                    format!(
+                        "schema mismatch: contract expects `{sid}`, recording has `{}`",
+                        archive.header.schema_id
+                    ),
+                    format!("unknown_schema:{sid}"),
+                ));
+            }
+        }
+        if let Some(sv) = c.schema_version {
+            if sv != archive.header.schema_version {
+                return emit_rep(make_inconclusive(
+                    "E_INCONCLUSIVE_UNKNOWN_SCHEMA",
+                    format!(
+                        "schema version mismatch: contract expects v{sv}, recording has v{}",
+                        archive.header.schema_version
+                    ),
+                    format!("unknown_schema_version:{sv}"),
+                ));
+            }
+        }
+        let redacted: std::collections::BTreeSet<String> = archive
+            .header
+            .redacted_fields
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        for rf in &c.required_fields {
+            if redacted.contains(&rf.to_ascii_lowercase()) {
+                return emit_rep(make_inconclusive(
+                    "E_INCONCLUSIVE_REDACTION_GAP",
+                    format!("redacted field `{rf}` is required for proof computation"),
+                    format!("redaction_gap:{rf}"),
+                ));
+            }
+        }
+    }
+    if !rec.complete {
+        return emit_rep(make_inconclusive(
+            "E_INCONCLUSIVE_TRUNCATED",
+            format!("recording is incomplete/inconclusive: {}", rec.gaps.join(", ")),
+            "incomplete_recording".into(),
+        ));
+    }
+
+    let prestate = archive.initial_prestate_tables()?;
+    if prestate.is_empty() {
+        return emit_rep(make_inconclusive(
+            "E_INCONCLUSIVE_MISSING_INPUT",
+            "native_http_sql_v1 recording missing reconstructible TxPrestate tables".into(),
+            "missing_input:prestate".into(),
+        ));
+    }
+
+    let mut reqs: Vec<(String, String, String, String)> = Vec::new();
+    for ev in &archive.events {
+        if ev.kind != RunEventKind::RequestStart {
+            continue;
+        }
+        let method = ev.payload.get("method").and_then(Json::as_str).unwrap_or("POST").to_owned();
+        let path = ev.payload.get("path").and_then(Json::as_str).unwrap_or("/").to_owned();
+        let body = ev.payload.get("body").and_then(Json::as_str).unwrap_or("").to_owned();
+        if body.contains("<REDACTED>") {
+            return emit_rep(make_inconclusive(
+                "E_INCONCLUSIVE_REDACTION_GAP",
+                format!("request `{}` body contains redacted field required for replay", ev.request_id),
+                format!("redaction_gap:body:{}", ev.request_id),
+            ));
+        }
+        reqs.push((ev.request_id.clone(), method, path, body));
+    }
+    if reqs.is_empty() {
+        return emit_rep(make_inconclusive(
+            "E_INCONCLUSIVE_MISSING_INPUT",
+            "native_http_sql_v1 recording contains zero RequestStart events".into(),
+            "missing_input:requests".into(),
+        ));
+    }
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let work_dir = std::env::temp_dir().join(format!("slime-prove-native-{}-{nanos}", std::process::id()));
+    let cwd_dir = work_dir.join("cwd");
+    fs::create_dir_all(&cwd_dir).map_err(|e| format!("failed to create temp prove dir: {e}"))?;
+    struct TmpCleanup(PathBuf);
+    impl Drop for TmpCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = TmpCleanup(work_dir.clone());
+
+    let cand_path_buf = Path::new(candidate_path);
+    let server_bin = if cand_path_buf.extension().and_then(|s| s.to_str()) == Some("slime") {
+        let out_dir = work_dir.join("build");
+        fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let bout = std::process::Command::new(exe)
+            .args(["build", candidate_path, "--backend", "native", "--release", "-o"])
+            .arg(&out_dir)
+            .output()
+            .map_err(|e| format!("failed to compile native candidate: {e}"))?;
+        if !bout.status.success() {
+            return emit_rep(make_inconclusive(
+                "E_INCONCLUSIVE_MISSING_INPUT",
+                format!("candidate failed to compile: {}", String::from_utf8_lossy(&bout.stderr)),
+                "candidate_compile_error".into(),
+            ));
+        }
+        let stem = cand_path_buf
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("main");
+        out_dir.join(stem)
+    } else {
+        fs::canonicalize(cand_path_buf)
+            .map_err(|e| format!("candidate binary `{candidate_path}` not found: {e}"))?
+    };
+    let cand_sha = file_sha256_hex(&server_bin)?;
+
+    let db_path = work_dir.join("replay.db");
+    build_sqlite_from_prestate(&db_path, &prestate)?;
+    let port = pick_free_port()?;
+    let mut cmd = std::process::Command::new(&server_bin);
+    cmd.env_clear();
+    if let Ok(path_env) = std::env::var("PATH") {
+        cmd.env("PATH", path_env);
+    }
+    cmd.env("SLIME_GRANT_NET", "loopback")
+        .env("SLIME_GRANT_DB", &db_path)
+        .current_dir(&cwd_dir)
+        .args(["--db"])
+        .arg(&db_path)
+        .args(["--port", &port.to_string(), "--timeout", "3.0"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut child = ChildGuard(
+        cmd.spawn()
+            .map_err(|e| format!("failed to launch isolated native candidate: {e}"))?,
+    );
+    if let Err(e) = wait_port_ready(port, &mut child.0) {
+        child.stop_gracefully();
+        return emit_rep(make_inconclusive(
+            "E_INCONCLUSIVE_UNSUPPORTED_EFFECT",
+            e,
+            "candidate_launch_failed".into(),
+        ));
+    }
+
+    let mut prev_db = read_sqlite_snapshot(&db_path)?;
+    let mut responses: Vec<(String, String, String, String, i64, String)> = Vec::new();
+    let mut overshoot: Option<(String, String, i64, i64, i64)> = None;
+    let mut first_receipt: BTreeMap<(String, String, String), (i64, String)> = BTreeMap::new();
+    let mut retry_mismatch: Option<(String, i64, String, i64, String)> = None;
+
+    for (rid, method, path, body) in &reqs {
+        let (status, resp_body) = match send_http_request(port, method, path, rid, body) {
+            Ok(x) => x,
+            Err(e) => {
+                child.stop_gracefully();
+                return emit_rep(make_inconclusive(
+                    "E_INCONCLUSIVE_UNSUPPORTED_EFFECT",
+                    e,
+                    "candidate_http_error".into(),
+                ));
+            }
+        };
+        let key = (method.clone(), path.clone(), body.clone());
+        if let Some((orig_st, orig_body)) = first_receipt.get(&key) {
+            if (*orig_st, orig_body.as_str()) != (status, resp_body.as_str()) && retry_mismatch.is_none() {
+                retry_mismatch = Some((rid.clone(), *orig_st, orig_body.clone(), status, resp_body.clone()));
+            }
+        } else {
+            first_receipt.insert(key, (status, resp_body.clone()));
+        }
+        responses.push((rid.clone(), method.clone(), path.clone(), body.clone(), status, resp_body));
+
+        let cur_db = read_sqlite_snapshot(&db_path)?;
+        if overshoot.is_none() {
+            if let Some(c) = contract {
+                for (p, &want) in &c.expected_i64 {
+                    let mut parts = p.splitn(3, '.');
+                    if let (Some(t), Some(pk), Some(col)) = (parts.next(), parts.next(), parts.next()) {
+                        let prev = prev_db.get_i64(t, pk, col);
+                        let got = cur_db.get_i64(t, pk, col);
+                        if let (Some(pv), Some(gv)) = (prev, got) {
+                            if gv > want && pv <= want {
+                                overshoot = Some((rid.clone(), p.clone(), pv, gv, want));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        prev_db = cur_db;
+    }
+
+    let probe_rejected = if contract.is_some_and(|c| c.check_validation_probe) {
+        send_http_request(
+            port,
+            "POST",
+            "/orders",
+            "probe_invalid",
+            "{\"id\":99999,\"sku\":101,\"qty\":9999}",
+        )
+        .ok()
+        .map(|(st, _)| st >= 400)
+    } else {
+        None
+    };
+    child.stop_gracefully();
+    let reopened = read_sqlite_snapshot(&db_path)?;
+
+    let scope = Json::obj([
+        ("covered_requests", Json::Arr(reqs.iter().map(|r| Json::s(&r.0)).collect())),
+        ("covered_effects", Json::Arr(vec![Json::s("Http"), Json::s("Db"), Json::s("Handle")])),
+        ("contract_checked", Json::Bool(contract.is_some())),
+        ("live_io", Json::Bool(false)),
+        ("replay_mode", Json::s("isolated_loopback_sqlite")),
+        ("schema_id", Json::s(&archive.header.schema_id)),
+        ("schema_version", Json::Uint(u64::from(archive.header.schema_version))),
+    ]);
+    let ownership = Json::obj([
+        ("opened", Json::Uint(reqs.len() as u64)),
+        ("closed", Json::Uint(reqs.len() as u64)),
+        ("leaked", Json::Arr(Vec::new())),
+        ("violations", Json::Arr(Vec::new())),
+        ("complete", Json::Bool(true)),
+    ]);
+    let make_fail = |code: &str, req_id: Option<String>, eff: Json, exp: Json, act: Json, detail: String| -> DiagnosisReport {
+        DiagnosisReport {
+            schema_version: 3,
+            command: "prove".into(),
+            verdict: "fail".into(),
+            error_code: code.into(),
+            exit_code: EXIT_FAIL,
+            request_id: req_id,
+            span: None,
+            callers: Vec::new(),
+            first_wrong_effect: Some(eff),
+            expected: Some(exp),
+            actual: Some(act),
+            ownership: ownership.clone(),
+            missing_evidence: Vec::new(),
+            confidence_scope: scope.clone(),
+            next_command: format!("slime rewind {archive_path} --at commit --json"),
+            detail,
+            diff_preview: None,
+            emitted_test: None,
+            extra_fields: BTreeMap::from([("candidate_sha256".into(), Json::s(&cand_sha))]),
+        }
+    };
+
+    let mut report = None;
+    if let Some((rid, path, before, actual, want)) = overshoot {
+        let mut parts = path.splitn(3, '.');
+        let (tbl, pk, col) = (
+            parts.next().unwrap_or(""),
+            parts.next().unwrap_or(""),
+            parts.next().unwrap_or(""),
+        );
+        report = Some(make_fail(
+            "E_DURABLE_MISMATCH",
+            Some(rid.clone()),
+            Json::obj([
+                ("request_id", Json::s(&rid)),
+                ("boundary", Json::s("tx_commit")),
+                ("table", Json::s(tbl)),
+                ("pk", Json::s(pk)),
+                ("column", Json::s(col)),
+                ("before", Json::Int(before)),
+                ("actual", Json::Int(actual)),
+                ("expected", Json::Int(want)),
+            ]),
+            Json::Int(want),
+            Json::Int(actual),
+            format!("extra durable write to `{path}` on request `{rid}`: got {actual}, expected {want} (before {before})"),
+        ));
+    }
+    if report.is_none() {
+        if let Some(c) = contract {
+            if c.check_validation_probe && probe_rejected == Some(false) {
+                report = Some(make_fail(
+                    "E_VALIDATION_BYPASS",
+                    reqs.first().map(|r| r.0.clone()),
+                    Json::obj([("kind", Json::s("validation_bypass"))]),
+                    Json::obj([("invalid_qty_rejected", Json::Bool(true))]),
+                    Json::obj([("invalid_qty_rejected", Json::Bool(false))]),
+                    "candidate accepted invalid oversell probe".into(),
+                ));
+            }
+            if report.is_none() {
+                for (p, &want) in &c.expected_i64 {
+                    let mut parts = p.splitn(3, '.');
+                    if let (Some(t), Some(pk), Some(col)) = (parts.next(), parts.next(), parts.next()) {
+                        let got = reopened.get_i64(t, pk, col);
+                        if got != Some(want) {
+                            report = Some(make_fail(
+                                "E_DURABLE_MISMATCH",
+                                reqs.last().map(|r| r.0.clone()),
+                                Json::obj([
+                                    ("boundary", Json::s("reopen")),
+                                    ("table", Json::s(t)),
+                                    ("pk", Json::s(pk)),
+                                    ("column", Json::s(col)),
+                                    ("expected", Json::Int(want)),
+                                    ("actual", got.map(Json::Int).unwrap_or(Json::Null)),
+                                ]),
+                                Json::Int(want),
+                                got.map(Json::Int).unwrap_or(Json::Null),
+                                format!("reopened SQLite state mismatch at `{p}`: actual {got:?}, expected {want}"),
+                            ));
+                            break;
+                        }
+                    }
+                }
+            }
+            if report.is_none() {
+                for (table, &want) in &c.expected_row_counts {
+                    let got = reopened.row_count(table);
+                    if got != want {
+                        report = Some(make_fail(
+                            "E_DURABLE_MISMATCH",
+                            reqs.last().map(|r| r.0.clone()),
+                            Json::obj([("boundary", Json::s("reopen")), ("table", Json::s(table))]),
+                            Json::Uint(want as u64),
+                            Json::Uint(got as u64),
+                            format!("row count mismatch in `{table}`: actual {got}, expected {want}"),
+                        ));
+                        break;
+                    }
+                }
+            }
+            if report.is_none() {
+                if let Some(want_st) = c.expected_response_status {
+                    for (rid, _, _, _, st, _) in &responses {
+                        if *st != want_st {
+                            report = Some(make_fail(
+                                "E_RESPONSE_MISMATCH",
+                                Some(rid.clone()),
+                                Json::obj([("kind", Json::s("response_status")), ("request_id", Json::s(rid))]),
+                                Json::Int(want_st),
+                                Json::Int(*st),
+                                format!("response status mismatch on request `{rid}`: actual {st}, expected {want_st}"),
+                            ));
+                            break;
+                        }
+                    }
+                }
+            }
+            if report.is_none() {
+                for needle in &c.expected_response_contains {
+                    if !responses.iter().any(|(_, _, _, _, _, b)| b.contains(needle)) {
+                        report = Some(make_fail(
+                            "E_RESPONSE_MISMATCH",
+                            reqs.last().map(|r| r.0.clone()),
+                            Json::obj([("kind", Json::s("response_body")), ("missing", Json::s(needle))]),
+                            Json::s(needle),
+                            Json::s(responses.last().map(|x| x.5.as_str()).unwrap_or("")),
+                            format!("expected response fragment `{needle}` not found"),
+                        ));
+                        break;
+                    }
+                }
+            }
+            if report.is_none() {
+                for inv in &c.invariants {
+                    if let Some((code, msg)) = slime_replay::request_proof::check_invariant_with_code(inv, &reopened) {
+                        report = Some(make_fail(
+                            code,
+                            reqs.last().map(|r| r.0.clone()),
+                            Json::obj([("kind", Json::s("invariant_failed")), ("invariant", Json::s(inv))]),
+                            Json::s(inv),
+                            Json::s(&msg),
+                            format!("invariant `{inv}` violated: {msg}"),
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if report.is_none() {
+        if let Some((rid, orig_st, orig_body, got_st, got_body)) = retry_mismatch {
+            report = Some(make_fail(
+                "E_RESPONSE_MISMATCH",
+                Some(rid.clone()),
+                Json::obj([("kind", Json::s("retry_receipt_mismatch")), ("request_id", Json::s(&rid))]),
+                Json::obj([("status", Json::Int(orig_st)), ("body", Json::s(&orig_body))]),
+                Json::obj([("status", Json::Int(got_st)), ("body", Json::s(&got_body))]),
+                format!("retry request `{rid}` receipt differed from original receipt"),
+            ));
+        }
+    }
+
+    let mut final_report = report.unwrap_or_else(|| DiagnosisReport {
+        schema_version: 3,
+        command: "prove".into(),
+        verdict: "pass".into(),
+        error_code: "OK".into(),
+        exit_code: EXIT_PASS,
+        request_id: reqs.first().map(|r| r.0.clone()),
+        span: None,
+        callers: Vec::new(),
+        first_wrong_effect: None,
+        expected: Some(reopened.summary_json()),
+        actual: Some(reopened.summary_json()),
+        ownership,
+        missing_evidence: Vec::new(),
+        confidence_scope: scope,
+        next_command: format!("slime prove {archive_path} --candidate <bin> --expect <contract> --emit-test tests/repro.py"),
+        detail: "all contract assertions, retry receipts, reopened SQLite durable state, and invariants passed".into(),
+        diff_preview: None,
+        emitted_test: None,
+        extra_fields: BTreeMap::from([("candidate_sha256".into(), Json::s(&cand_sha))]),
+    });
+
+    if let (Some(emit_p), Some(c)) = (emit_test_opt, contract) {
+        if final_report.verdict != "inconclusive" {
+            let (test_src, diff) = emit_native_http_sql_test(archive, &prestate, &reqs, c, emit_p)?;
+            let dest = Path::new(emit_p);
+            if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create `{}`: {e}", parent.display()))?;
+            }
+            fs::write(dest, test_src.as_bytes())
+                .map_err(|e| format!("failed to write emitted test `{emit_p}`: {e}"))?;
+            final_report.diff_preview = Some(diff);
+            final_report.emitted_test = Some(emit_p.to_owned());
+        }
+    }
+    emit_rep(final_report)
 }

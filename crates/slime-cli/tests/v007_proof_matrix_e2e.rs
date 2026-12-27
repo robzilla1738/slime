@@ -420,6 +420,45 @@ fn unified_v007_service_template_cli_mcp_and_full_proof_contract_matrix() {
     assert_ne!(wrong_retry_stock, good_src);
     prove_case("wrong_retry_stock", &wrong_retry_stock, Some("shop/order.contract"), 1, "fail", "E_RESPONSE_MISMATCH");
 
+    // - Codex #1A negative control: `impossible.contract` (`stock == 999` with actual stock 5) MUST FAIL (exit 1)!
+    let base_c = fs::read_to_string(shop.join("order.contract")).expect("read contract");
+    let imp_c = base_c.replace(
+        "invariants = [\"receipt_count == debit_count\", \"sum_debits == ledger_cents\", \"stock >= 0\"]",
+        "invariants = [\"receipt_count == debit_count\", \"sum_debits == ledger_cents\", \"stock >= 0\", \"stock == 999\"]",
+    );
+    assert_ne!(imp_c, base_c);
+    let imp_path = dir.path().join("impossible.contract");
+    fs::write(&imp_path, &imp_c).expect("write impossible.contract");
+    prove_case("impossible_invariant", &good_src, Some(imp_path.to_str().unwrap()), 1, "fail", "E_DURABLE_MISMATCH");
+
+    // - Unsupported invariant syntax MUST fail strictly at parse time (never silently skipped)!
+    let unk_c = base_c.replace("\"stock >= 0\"", "\"magic_unicorn_holds\"");
+    let unk_path = dir.path().join("unknown_inv.contract");
+    fs::write(&unk_path, &unk_c).expect("write unknown_inv.contract");
+    let (_, unk_err) = run_cli(
+        dir.path(),
+        &["prove", "retry.slimerun", "--candidate", "shop", "--expect", unk_path.to_str().unwrap(), "--json"],
+        1,
+    );
+    assert!(unk_err.contains("unsupported invariant"), "{unk_err}");
+
+    // - Codex #1B negative control: ONLY request B returns 202 instead of 201 -> MUST FAIL on B (E_RESPONSE_MISMATCH)!
+    let bad_b_status = good_src.replace(
+        "    ServiceOutcome {\n        status: 201i64,\n        stock: next_stock,",
+        "    ServiceOutcome {\n        status: if qty == 2i64 { 202i64 } else { 201i64 },\n        stock: next_stock,",
+    );
+    assert_ne!(bad_b_status, good_src);
+    let bad_b_j = prove_case("bad_b_status", &bad_b_status, Some("shop/order.contract"), 1, "fail", "E_RESPONSE_MISMATCH");
+    assert_eq!(bad_b_j.get("request_id").and_then(JsonValue::as_str), Some("B"), "{bad_b_j:?}");
+
+    // - Codex #2 negative control: `slime rewind --request MISSING --at commit` MUST return inconclusive (exit 4)!
+    let (mr_out, _) = run_cli(
+        dir.path(),
+        &["rewind", "retry.slimerun", "--request", "NO_SUCH_REQ", "--at", "commit", "--json"],
+        4,
+    );
+    assert!(mr_out.contains("E_INCONCLUSIVE_MISSING_INPUT") && mr_out.contains("NO_SUCH_REQ"), "{mr_out}");
+
     // - Torn tail -> BOTH `prove` AND `rewind` return exit 4 inconclusive!
     let mut torn_bytes = raw_arch.clone();
     torn_bytes.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef, 0x00]);

@@ -1120,6 +1120,88 @@ static char *quote_ident_sql(const char *ident) {
     return out;
 }
 
+static int serialize_table_slmp(
+    v1_conn_t *conn, const char *table, const char *ddl, size_t ddl_len,
+    uint64_t schema_ver, uint64_t user_ver, size_t limit,
+    byte_buf_t *out_buf, uint32_t *out_rows, bool *out_truncated) {
+    *out_rows = 0u;
+    *out_truncated = false;
+    char *quoted = quote_ident_sql(table);
+    size_t qlen = quoted ? strlen(quoted) : 0u;
+    char *sel_sql = quoted ? (char *)malloc(qlen + 16u) : NULL;
+    if (!sel_sql) {
+        free(quoted);
+        return SQLITE_NOMEM;
+    }
+    snprintf(sel_sql, qlen + 16u, "SELECT * FROM %s;", quoted);
+    free(quoted);
+
+    sqlite3_stmt *ds = NULL;
+    int prc = sqlite3_prepare_v2(conn->raw, sel_sql, -1, &ds, NULL);
+    free(sel_sql);
+    if (prc != SQLITE_OK) return prc;
+
+    uint32_t col_count = (uint32_t)sqlite3_column_count(ds);
+    size_t tlen = strlen(table);
+    bool ok = tlen <= 0xffffu && ddl_len <= 0xffffffffu;
+    ok = ok && buf_push(out_buf, "SLMP", 4u);
+    ok = ok && buf_push_u32_le(out_buf, 1u);
+    ok = ok && buf_push_u64_le(out_buf, schema_ver);
+    ok = ok && buf_push_u64_le(out_buf, user_ver);
+    ok = ok && buf_push_u16_le(out_buf, (uint16_t)tlen);
+    ok = ok && buf_push(out_buf, table, tlen);
+    ok = ok && buf_push_u32_le(out_buf, (uint32_t)ddl_len);
+    if (ddl_len > 0u) ok = ok && buf_push(out_buf, ddl, ddl_len);
+    ok = ok && buf_push_u32_le(out_buf, col_count);
+    size_t row_count_pos = out_buf->len;
+    ok = ok && buf_push_u32_le(out_buf, 0u);
+    for (uint32_t c = 0u; ok && c < col_count; ++c) {
+        const char *cn = sqlite3_column_name(ds, (int)c);
+        size_t cnlen = cn ? strlen(cn) : 0u;
+        ok = cnlen <= 0xffffu && buf_push_u16_le(out_buf, (uint16_t)cnlen) && buf_push(out_buf, cn ? cn : "", cnlen);
+    }
+
+    uint32_t row_count = 0u;
+    int step_rc = SQLITE_DONE;
+    while (ok && (step_rc = sqlite3_step(ds)) == SQLITE_ROW) {
+        for (uint32_t c = 0u; ok && c < col_count; ++c) {
+            int ct = sqlite3_column_type(ds, (int)c);
+            if (ct == SQLITE_NULL) {
+                ok = buf_push_u8(out_buf, (uint8_t)SLIME_DB_VAL_NULL);
+            } else if (ct == SQLITE_INTEGER) {
+                uint64_t bits = (uint64_t)sqlite3_column_int64(ds, (int)c);
+                ok = buf_push_u8(out_buf, (uint8_t)SLIME_DB_VAL_I64) && buf_push_u64_le(out_buf, bits);
+            } else if (ct == SQLITE_FLOAT) {
+                double d = sqlite3_column_double(ds, (int)c);
+                uint64_t bits = 0ULL;
+                memcpy(&bits, &d, sizeof(bits));
+                ok = buf_push_u8(out_buf, (uint8_t)SLIME_DB_VAL_F64) && buf_push_u64_le(out_buf, bits);
+            } else if (ct == SQLITE_TEXT) {
+                const uint8_t *p = (const uint8_t *)sqlite3_column_text(ds, (int)c);
+                size_t n = (size_t)sqlite3_column_bytes(ds, (int)c);
+                ok = buf_push_u8(out_buf, (uint8_t)SLIME_DB_VAL_TEXT) && buf_push_u32_le(out_buf, (uint32_t)n) &&
+                     (n == 0u || buf_push(out_buf, p, n));
+            } else {
+                const uint8_t *p = (const uint8_t *)sqlite3_column_blob(ds, (int)c);
+                size_t n = (size_t)sqlite3_column_bytes(ds, (int)c);
+                ok = buf_push_u8(out_buf, (uint8_t)SLIME_DB_VAL_BLOB) && buf_push_u32_le(out_buf, (uint32_t)n) &&
+                     (n == 0u || buf_push(out_buf, p, n));
+            }
+            if (limit > 0u && out_buf->len > limit) {
+                *out_truncated = true;
+                ok = false;
+                break;
+            }
+        }
+        if (ok) row_count += 1u;
+    }
+    sqlite3_finalize(ds);
+    if (*out_truncated || !ok || step_rc != SQLITE_DONE) return step_rc == SQLITE_DONE ? SQLITE_NOMEM : step_rc;
+    write_u32_le(out_buf->data + row_count_pos, row_count);
+    *out_rows = row_count;
+    return SQLITE_OK;
+}
+
 static void capture_table_prestate(v1_conn_t *conn, v1_tx_t *tx, const char *table, bool is_ddl) {
     if (!conn->recorder_cb || str_list_contains(&tx->captured_tables, table)) return;
 
@@ -1166,112 +1248,69 @@ static void capture_table_prestate(v1_conn_t *conn, v1_tx_t *tx, const char *tab
     (void)query_u64_pragma(conn, "PRAGMA schema_version;", &schema_ver);
     (void)query_u64_pragma(conn, "PRAGMA user_version;", &user_ver);
 
-    char *quoted = quote_ident_sql(table);
-    size_t qlen = quoted ? strlen(quoted) : 0u;
-    char *sel_sql = quoted ? (char *)malloc(qlen + 16u) : NULL;
-    if (!sel_sql) {
-        free(quoted);
-        free(ddl);
-        conn->in_prestate = false;
-        tx->prestate_incomplete = true;
-        emit_event(conn, SLIME_STORE_EV_RECORD_GAP, 0u, tx->self_h, 0ULL,
-                   SLIME_DB_ERR_OTHER, SQLITE_NOMEM, 0u, true, schema_ver, user_ver, 0ULL,
-                   "prestate_oom", NULL, 0u);
-        return;
+    size_t rem_limit = 0u;
+    if (conn->max_prestate_bytes > 0u) {
+        rem_limit = (tx->prestate_bytes_used >= conn->max_prestate_bytes)
+            ? 1u : (conn->max_prestate_bytes - tx->prestate_bytes_used);
     }
-    snprintf(sel_sql, qlen + 16u, "SELECT * FROM %s;", quoted);
-    free(quoted);
-
-    sqlite3_stmt *ds = NULL;
-    if (sqlite3_prepare_v2(conn->raw, sel_sql, -1, &ds, NULL) != SQLITE_OK) {
-        free(sel_sql);
-        free(ddl);
-        conn->in_prestate = false;
-        tx->prestate_incomplete = true;
-        emit_event(conn, SLIME_STORE_EV_RECORD_GAP, 0u, tx->self_h, 0ULL,
-                   SLIME_DB_ERR_IO, sqlite3_extended_errcode(conn->raw), 0u, true,
-                   schema_ver, user_ver, 0ULL, table, NULL, 0u);
-        return;
-    }
-    free(sel_sql);
-
-    uint32_t col_count = (uint32_t)sqlite3_column_count(ds);
     byte_buf_t buf = {0};
-    size_t tlen = strlen(table);
-    bool ok = tlen <= 0xffffu && ddl_len <= 0xffffffffu;
-    ok = ok && buf_push(&buf, "SLMP", 4u);
-    ok = ok && buf_push_u32_le(&buf, 1u);
-    ok = ok && buf_push_u64_le(&buf, schema_ver);
-    ok = ok && buf_push_u64_le(&buf, user_ver);
-    ok = ok && buf_push_u16_le(&buf, (uint16_t)tlen);
-    ok = ok && buf_push(&buf, table, tlen);
-    ok = ok && buf_push_u32_le(&buf, (uint32_t)ddl_len);
-    if (ddl_len > 0u) ok = ok && buf_push(&buf, ddl, ddl_len);
-    ok = ok && buf_push_u32_le(&buf, col_count);
-    size_t row_count_pos = buf.len;
-    ok = ok && buf_push_u32_le(&buf, 0u);
-    for (uint32_t c = 0u; ok && c < col_count; ++c) {
-        const char *cn = sqlite3_column_name(ds, (int)c);
-        size_t cnlen = cn ? strlen(cn) : 0u;
-        ok = cnlen <= 0xffffu && buf_push_u16_le(&buf, (uint16_t)cnlen) && buf_push(&buf, cn ? cn : "", cnlen);
-    }
-
     uint32_t row_count = 0u;
-    size_t limit = conn->max_prestate_bytes;
     bool truncated = false;
-    int step_rc = SQLITE_DONE;
-    while (ok && (step_rc = sqlite3_step(ds)) == SQLITE_ROW) {
-        for (uint32_t c = 0u; ok && c < col_count; ++c) {
-            int ct = sqlite3_column_type(ds, (int)c);
-            if (ct == SQLITE_NULL) {
-                ok = buf_push_u8(&buf, (uint8_t)SLIME_DB_VAL_NULL);
-            } else if (ct == SQLITE_INTEGER) {
-                uint64_t bits = (uint64_t)sqlite3_column_int64(ds, (int)c);
-                ok = buf_push_u8(&buf, (uint8_t)SLIME_DB_VAL_I64) && buf_push_u64_le(&buf, bits);
-            } else if (ct == SQLITE_FLOAT) {
-                double d = sqlite3_column_double(ds, (int)c);
-                uint64_t bits = 0ULL;
-                memcpy(&bits, &d, sizeof(bits));
-                ok = buf_push_u8(&buf, (uint8_t)SLIME_DB_VAL_F64) && buf_push_u64_le(&buf, bits);
-            } else if (ct == SQLITE_TEXT) {
-                const uint8_t *p = (const uint8_t *)sqlite3_column_text(ds, (int)c);
-                size_t n = (size_t)sqlite3_column_bytes(ds, (int)c);
-                ok = buf_push_u8(&buf, (uint8_t)SLIME_DB_VAL_TEXT) && buf_push_u32_le(&buf, (uint32_t)n) &&
-                     (n == 0u || buf_push(&buf, p, n));
-            } else {
-                const uint8_t *p = (const uint8_t *)sqlite3_column_blob(ds, (int)c);
-                size_t n = (size_t)sqlite3_column_bytes(ds, (int)c);
-                ok = buf_push_u8(&buf, (uint8_t)SLIME_DB_VAL_BLOB) && buf_push_u32_le(&buf, (uint32_t)n) &&
-                     (n == 0u || buf_push(&buf, p, n));
-            }
-            if (limit > 0u && (tx->prestate_bytes_used >= limit || buf.len > limit - tx->prestate_bytes_used)) {
-                truncated = true;
-                ok = false;
-                break;
-            }
-        }
-        if (ok) row_count += 1u;
-    }
-    sqlite3_finalize(ds);
+    int ser_rc = serialize_table_slmp(
+        conn, table, ddl, ddl_len, schema_ver, user_ver, rem_limit, &buf, &row_count, &truncated);
     free(ddl);
     conn->in_prestate = false;
 
-    if (truncated || !ok || step_rc != SQLITE_DONE) {
+    if (truncated || ser_rc != SQLITE_OK) {
         free(buf.data);
         tx->prestate_incomplete = true;
         emit_event(conn, SLIME_STORE_EV_RECORD_GAP, 0u, tx->self_h, 0ULL,
-                   truncated ? SLIME_DB_ERR_RANGE : SLIME_DB_ERR_IO, step_rc, 0u, true,
+                   truncated ? SLIME_DB_ERR_RANGE : SLIME_DB_ERR_IO, ser_rc, 0u, true,
                    schema_ver, user_ver, 0ULL,
                    truncated ? "prestate_byte_limit_exceeded" : table, NULL, 0u);
         return;
     }
 
-    write_u32_le(buf.data + row_count_pos, row_count);
     tx->prestate_bytes_used += buf.len;
     emit_event(conn, SLIME_STORE_EV_TX_PRESTATE, SLIME_DB_OP_EXEC, tx->self_h, 0ULL,
                SLIME_DB_OK, SQLITE_OK, 0u, false, schema_ver, user_ver, row_count,
                table, buf.data, buf.len);
     free(buf.data);
+}
+
+static void capture_tx_commit_snapshot(v1_conn_t *conn, v1_tx_t *tx, byte_buf_t *out_batch) {
+    memset(out_batch, 0, sizeof(*out_batch));
+    if (!conn->recorder_cb || tx->captured_tables.count == 0u) return;
+    conn->in_prestate = true;
+    uint64_t schema_ver = 0ULL, user_ver = 0ULL;
+    (void)query_u64_pragma(conn, "PRAGMA schema_version;", &schema_ver);
+    (void)query_u64_pragma(conn, "PRAGMA user_version;", &user_ver);
+    bool ok = buf_push(out_batch, "SLMB", 4u);
+    size_t count_pos = out_batch->len;
+    ok = ok && buf_push_u32_le(out_batch, 0u);
+    uint32_t captured = 0u;
+    size_t limit = conn->max_prestate_bytes;
+    for (size_t i = 0u; ok && i < tx->captured_tables.count; ++i) {
+        const char *table = tx->captured_tables.items[i];
+        byte_buf_t one = {0};
+        uint32_t rows = 0u;
+        bool trunc = false;
+        size_t rem = (limit > 0u) ? ((out_batch->len >= limit) ? 1u : (limit - out_batch->len)) : 0u;
+        if (serialize_table_slmp(conn, table, NULL, 0u, schema_ver, user_ver, rem, &one, &rows, &trunc) == SQLITE_OK && !trunc) {
+            ok = buf_push_u32_le(out_batch, (uint32_t)one.len) && buf_push(out_batch, one.data, one.len);
+            if (ok) captured++;
+        }
+        free(one.data);
+    }
+    conn->in_prestate = false;
+    if (!ok || captured == 0u) {
+        free(out_batch->data);
+        out_batch->data = NULL;
+        out_batch->len = 0u;
+        out_batch->cap = 0u;
+        return;
+    }
+    write_u32_le(out_batch->data + count_pos, captured);
 }
 
 static void capture_stmt_prestate(v1_conn_t *conn, v1_stmt_t *stmt) {
@@ -2718,9 +2757,12 @@ int slime_store_v1_commit(slime_store_handle_t tx_h) {
 
 #ifdef SLIME_STORE_RECORDING
     uint64_t changes = (uint64_t)sqlite3_changes64(conn->raw);
+    byte_buf_t commit_snap = {0};
+    capture_tx_commit_snapshot(conn, tx, &commit_snap);
     emit_event(conn, SLIME_STORE_EV_TX_COMMIT_INTENT, SLIME_DB_OP_COMMIT, tx_h, 0ULL,
                SLIME_DB_OK, SQLITE_OK, 0u, false, tx->schema_version, 0ULL, changes,
-               "commit_intent", NULL, 0u);
+               "commit_intent", commit_snap.data, commit_snap.len);
+    free(commit_snap.data);
 #endif
 
 #ifdef SLIME_STORE_FAULT_INJECT

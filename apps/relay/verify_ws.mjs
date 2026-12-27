@@ -274,8 +274,20 @@ async function launchRelay(emptyCwd, extraArgs = []) {
       throw new Error(`timeout waiting for stderr event; saw:\n${stderr}`);
     },
     async stop(sig = "SIGTERM") {
-      if (child.exitCode === null && child.signalCode === null) child.kill(sig);
-      const r = await exited;
+      let r;
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill(sig);
+        r = await Promise.race([
+          exited,
+          sleep(3000).then(() => null),
+        ]);
+        if (r === null && child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGKILL");
+          r = await exited;
+        }
+      } else {
+        r = await exited;
+      }
       stdoutLines.close();
       stderrLines.close();
       return r;

@@ -146,6 +146,7 @@ impl MemDb {
                 table: w.table.clone(),
                 columns: w.cols.keys().cloned().collect(),
                 pk_column: "id".to_owned(),
+                ddl: None,
                 rows: Vec::new(),
             });
         match w.op.as_str() {
@@ -490,7 +491,14 @@ impl ProofContract {
                     "expected_response_contains" => {
                         c.expected_response_contains = parse_toml_str_list(val, line_no)?;
                     }
-                    "invariants" => c.invariants = parse_toml_str_list(val, line_no)?,
+                    "invariants" => {
+                        let invs = parse_toml_str_list(val, line_no)?;
+                        for inv in &invs {
+                            validate_invariant(inv)
+                                .map_err(|e| format!("contract:{line_no}: {e}"))?;
+                        }
+                        c.invariants = invs;
+                    }
                     other => {
                         return Err(format!("contract:{line_no}: unknown key `{other}`"));
                     }
@@ -632,64 +640,101 @@ pub fn rewind_archive(
     step_back: usize,
 ) -> DiagnosisReport {
     let rec = archive.reconcile();
-    let events: Vec<&RequestEvent> = archive
-        .events
-        .iter()
-        .filter(|e| {
-            request_filter.is_none_or(|r| {
-                e.request_id == r || e.kind == RunEventKind::TxPrestate
-            })
-        })
-        .collect();
+    let covered_reqs: Vec<String> = rec.per_request.keys().cloned().collect();
+    let all_events: Vec<&RequestEvent> = archive.events.iter().collect();
 
-    if events.is_empty() {
-        return DiagnosisReport {
-            schema_version: 1,
-            command: "rewind".into(),
-            verdict: "inconclusive".into(),
-            error_code: "E_INCONCLUSIVE_MISSING_INPUT".into(),
-            exit_code: EXIT_INCONCLUSIVE,
-            request_id: request_filter.map(str::to_owned),
-            span: None,
-            callers: Vec::new(),
-            first_wrong_effect: None,
-            expected: None,
-            actual: None,
-            ownership: Json::obj([("opened", Json::Uint(0)), ("closed", Json::Uint(0)), ("leaked", Json::Arr(Vec::new())), ("complete", Json::Bool(true))]),
-            missing_evidence: vec![format!("no events matching request={request_filter:?}")],
-            confidence_scope: scope_json(archive, &[], false),
-            next_command: format!("slime open {archive_path}"),
-            detail: "no matching events found in recording".into(),
-            diff_preview: None,
-            emitted_test: None,
-            extra_fields: BTreeMap::new(),
-        };
+    let missing_rewind = |code: &str, detail: String, gap: String| DiagnosisReport {
+        schema_version: 1,
+        command: "rewind".into(),
+        verdict: "inconclusive".into(),
+        error_code: code.into(),
+        exit_code: EXIT_INCONCLUSIVE,
+        request_id: request_filter.map(str::to_owned),
+        span: None,
+        callers: Vec::new(),
+        first_wrong_effect: None,
+        expected: None,
+        actual: None,
+        ownership: Json::obj([("opened", Json::Uint(0)), ("closed", Json::Uint(0)), ("leaked", Json::Arr(Vec::new())), ("complete", Json::Bool(false))]),
+        missing_evidence: vec![gap],
+        confidence_scope: scope_json(archive, &covered_reqs, false),
+        next_command: format!("slime open {archive_path}"),
+        detail,
+        diff_preview: None,
+        emitted_test: None,
+        extra_fields: BTreeMap::new(),
+    };
+
+    if all_events.is_empty() {
+        return missing_rewind(
+            "E_INCONCLUSIVE_MISSING_INPUT",
+            "recording contains no events".into(),
+            "empty_recording".into(),
+        );
     }
 
-    // Resolve target event index within filtered slice.
+    // Enforce exact request match when --request <id> is supplied (never fall back to TxPrestate or another request).
+    if let Some(req) = request_filter {
+        if !all_events.iter().any(|e| e.request_id == req) {
+            return missing_rewind(
+                "E_INCONCLUSIVE_MISSING_INPUT",
+                format!("request `{req}` not found in recording"),
+                format!("missing_request:{req}"),
+            );
+        }
+    }
+
+    let is_match = |e: &&RequestEvent| request_filter.is_none_or(|r| e.request_id == r);
+    // Resolve target event index within the full chronological archive so db_state reflects prior requests.
     let raw_target_idx = match at_spec {
-        None | Some("end") | Some("crash") => events.len() - 1,
-        Some("commit") => events
+        None | Some("end") | Some("crash") => all_events
             .iter()
-            .rposition(|e| matches!(e.kind, RunEventKind::TxCommitIntent | RunEventKind::TxOutcome))
-            .unwrap_or(events.len() - 1),
-        Some("start") => 0,
+            .rposition(is_match)
+            .expect("request presence verified"),
+        Some("commit") => match all_events.iter().rposition(|e| {
+            is_match(e) && matches!(e.kind, RunEventKind::TxCommitIntent | RunEventKind::TxOutcome)
+        }) {
+            Some(i) => i,
+            None => {
+                let req_label = request_filter.unwrap_or("*");
+                return missing_rewind(
+                    "E_INCONCLUSIVE_MISSING_INPUT",
+                    format!("no commit event (TxCommitIntent/TxOutcome) found for request `{req_label}`"),
+                    format!("missing_event:commit:{req_label}"),
+                );
+            }
+        },
+        Some("start") => all_events
+            .iter()
+            .position(is_match)
+            .expect("request presence verified"),
         Some(raw) => {
             if let Ok(seq) = raw.parse::<u64>() {
-                events
-                    .iter()
-                    .position(|e| e.seq >= seq)
-                    .unwrap_or(events.len() - 1)
+                match all_events.iter().position(|e| is_match(e) && e.seq >= seq) {
+                    Some(i) => i,
+                    None => {
+                        return missing_rewind(
+                            "E_INCONCLUSIVE_MISSING_INPUT",
+                            format!("no event with seq >= {seq} matching request {:?}", request_filter),
+                            format!("missing_seq:{seq}"),
+                        );
+                    }
+                }
             } else {
-                events.len() - 1
+                return missing_rewind(
+                    "E_INCONCLUSIVE_MISSING_INPUT",
+                    format!("invalid `--at` boundary `{raw}`"),
+                    format!("invalid_at:{raw}"),
+                );
             }
         }
     };
     let target_idx = raw_target_idx.saturating_sub(step_back);
+    let events = all_events;
 
     // Build periodic checkpoints while stepping forward from reconstructed prestate,
     // then restore nearest checkpoint <= target_idx and execute forward.
-    let prestate = archive.prestate_tables().unwrap_or_default();
+    let prestate = archive.initial_prestate_tables().unwrap_or_default();
     type RewindCheckpoint = (usize, MemDb, BTreeMap<LogicalHandle, String>, u64, u64);
     let mut checkpoints: Vec<RewindCheckpoint> = Vec::new();
     let mut db = MemDb::from_prestate(prestate);
@@ -832,6 +877,23 @@ fn apply_event_to_state(
                         if let Err(e) = db.stage(w) {
                             first_bad.get_or_insert_with(|| {
                                 Json::obj([("seq", Json::Uint(ev.seq)), ("detail", Json::s(e))])
+                            });
+                        }
+                    }
+                }
+            }
+            // When recorded from real SQLite (native_http_sql_v1), staged table snapshots
+            // reflect exact row state at the commit boundary; stage via MemDb tx so rollback works.
+            if let Some(tables) = ev.payload.get("tables").and_then(Json::as_arr) {
+                for tj in tables {
+                    if let Ok(tp) = TablePrestate::from_json(tj) {
+                        for row in tp.rows {
+                            let _ = db.stage(StagedWrite {
+                                table: tp.table.clone(),
+                                op: "upsert".into(),
+                                pk: row.pk,
+                                version: row.version,
+                                cols: row.cols,
                             });
                         }
                     }
@@ -1004,7 +1066,7 @@ pub fn judge_request_proof(
     }
 
     // 5. Reconstruct starting prestate & simulate baseline vs candidate commit-by-commit + reopen.
-    let prestate = match archive.prestate_tables() {
+    let prestate = match archive.initial_prestate_tables() {
         Ok(p) => p,
         Err(e) => {
             return inconclusive_report(
@@ -1521,25 +1583,33 @@ pub fn judge_request_proof(
     }
 
     if let Some(want_status) = contract.expected_response_status {
-        if let Some(last) = candidate.requests_executed.last() {
-            if last.response_status != want_status {
+        for req_exec in &candidate.requests_executed {
+            if req_exec.response_status != want_status {
                 return DiagnosisReport {
                     schema_version: 3,
                     command: "prove".into(),
                     verdict: "fail".into(),
                     error_code: "E_RESPONSE_MISMATCH".into(),
                     exit_code: EXIT_FAIL,
-                    request_id: Some(last.request_id.clone()),
-                    span: last.span.clone(),
-                    callers: last.callers.clone(),
-                    first_wrong_effect: Some(Json::obj([("kind", Json::s("response_status")), ("expected", Json::Int(want_status)), ("actual", Json::Int(last.response_status))])),
+                    request_id: Some(req_exec.request_id.clone()),
+                    span: req_exec.span.clone(),
+                    callers: req_exec.callers.clone(),
+                    first_wrong_effect: Some(Json::obj([
+                        ("kind", Json::s("response_status")),
+                        ("request_id", Json::s(&req_exec.request_id)),
+                        ("expected", Json::Int(want_status)),
+                        ("actual", Json::Int(req_exec.response_status)),
+                    ])),
                     expected: Some(Json::Int(want_status)),
-                    actual: Some(Json::Int(last.response_status)),
+                    actual: Some(Json::Int(req_exec.response_status)),
                     ownership,
                     missing_evidence: Vec::new(),
                     confidence_scope: scope_json(archive, &covered_reqs, true),
-                    next_command: format!("slime rewind {archive_path} --request {} --json", last.request_id),
-                    detail: format!("response status mismatch: actual {}, expected {want_status}", last.response_status),
+                    next_command: format!("slime rewind {archive_path} --request {} --json", req_exec.request_id),
+                    detail: format!(
+                        "response status mismatch on request `{}`: actual {}, expected {want_status}",
+                        req_exec.request_id, req_exec.response_status
+                    ),
                     diff_preview: None,
                     emitted_test: None,
                     extra_fields: BTreeMap::new(),
@@ -1579,12 +1649,12 @@ pub fn judge_request_proof(
     }
 
     for inv in &contract.invariants {
-        if let Some(msg) = check_invariant(inv, &cand_reopened) {
+        if let Some((code, msg)) = check_invariant_with_code(inv, &cand_reopened) {
             return DiagnosisReport {
                 schema_version: 3,
                 command: "prove".into(),
                 verdict: "fail".into(),
-                error_code: "E_TX_ATOMICITY".into(),
+                error_code: code.into(),
                 exit_code: EXIT_FAIL,
                 request_id: candidate.requests_executed.last().map(|r| r.request_id.clone()),
                 span: None,
@@ -1736,32 +1806,114 @@ pub fn judge_request_proof(
     }
 }
 
-fn check_invariant(inv: &str, db: &MemDb) -> Option<String> {
+pub fn validate_invariant(inv: &str) -> Result<(), String> {
+    let norm = inv.replace(' ', "");
+    match norm.as_str() {
+        "receipt_count==debit_count" | "sum_debits==ledger_cents" => Ok(()),
+        _ => parse_cmp_invariant(&norm).map(|_| ()),
+    }
+}
+
+fn parse_cmp_invariant(norm: &str) -> Result<(&str, &str, i64), String> {
+    for op in ["==", "!=", ">=", "<=", ">", "<"] {
+        if let Some((lhs, rhs)) = norm.split_once(op) {
+            let val = rhs
+                .parse::<i64>()
+                .map_err(|_| format!("unsupported invariant `{norm}` (expected integer RHS)"))?;
+            match lhs {
+                "stock" | "reserved" | "ledger_cents" | "ledger" | "receipt_count" | "debit_count" | "sum_debits" => {
+                    return Ok((lhs, op, val));
+                }
+                _ => {
+                    return Err(format!("unsupported invariant field `{lhs}` in `{norm}`"));
+                }
+            }
+        }
+    }
+    Err(format!("unsupported invariant `{norm}`"))
+}
+
+fn cmp_i64(actual: i64, op: &str, want: i64) -> bool {
+    match op {
+        "==" => actual == want,
+        "!=" => actual != want,
+        ">=" => actual >= want,
+        "<=" => actual <= want,
+        ">" => actual > want,
+        "<" => actual < want,
+        _ => false,
+    }
+}
+
+pub fn check_invariant_with_code(inv: &str, db: &MemDb) -> Option<(&'static str, String)> {
     let norm = inv.replace(' ', "");
     match norm.as_str() {
         "receipt_count==debit_count" => {
             let r = db.row_count("receipts");
             let d = db.row_count("debits");
-            (r != d).then(|| format!("receipts={r} != debits={d}"))
+            (r != d).then(|| ("E_TX_ATOMICITY", format!("receipts={r} != debits={d}")))
         }
         "sum_debits==ledger_cents" => {
             let sd = db.sum_i64("debits", "cents");
             let lg = db.sum_i64("ledger", "cents");
-            (sd != lg).then(|| format!("sum_debits={sd} != ledger_cents={lg}"))
+            (sd != lg).then(|| ("E_TX_ATOMICITY", format!("sum_debits={sd} != ledger_cents={lg}")))
         }
-        "stock>=0" => {
-            if let Some(t) = db.tables.get("inventory") {
-                for row in &t.rows {
-                    if let Some(st) = row.cols.get("stock").and_then(DbCell::as_i64) {
-                        if st < 0 {
-                            return Some(format!("inventory.{}.stock={st} < 0", row.pk));
+        _ => {
+            let (field, op, want) = match parse_cmp_invariant(&norm) {
+                Ok(parsed) => parsed,
+                Err(e) => return Some(("E_DURABLE_MISMATCH", e)),
+            };
+            match field {
+                "stock" | "reserved" => {
+                    let mut checked = false;
+                    for tbl_name in ["inventory", "balance"] {
+                        if let Some(t) = db.tables.get(tbl_name) {
+                            for row in &t.rows {
+                                if let Some(v) = row.cols.get(field).and_then(DbCell::as_i64) {
+                                    checked = true;
+                                    if !cmp_i64(v, op, want) {
+                                        return Some((
+                                            "E_DURABLE_MISMATCH",
+                                            format!("{tbl_name}.{}.{field}={v} failed `{op} {want}`", row.pk),
+                                        ));
+                                    }
+                                }
+                            }
                         }
                     }
+                    (!checked).then(|| {
+                        ("E_DURABLE_MISMATCH", format!("no `{field}` rows found to satisfy `{norm}`"))
+                    })
                 }
+                "ledger_cents" | "ledger" => {
+                    let val = if db.tables.contains_key("ledger") {
+                        db.sum_i64("ledger", "cents")
+                    } else if db.tables.contains_key("balance") {
+                        db.sum_i64("balance", "ledger")
+                    } else {
+                        return Some(("E_DURABLE_MISMATCH", format!("no ledger/balance table found for `{norm}`")));
+                    };
+                    (!cmp_i64(val, op, want))
+                        .then(|| ("E_DURABLE_MISMATCH", format!("{field}={val} failed `{op} {want}`")))
+                }
+                "receipt_count" => {
+                    let val = db.row_count("receipts") as i64;
+                    (!cmp_i64(val, op, want))
+                        .then(|| ("E_TX_ATOMICITY", format!("receipt_count={val} failed `{op} {want}`")))
+                }
+                "debit_count" => {
+                    let val = db.row_count("debits") as i64;
+                    (!cmp_i64(val, op, want))
+                        .then(|| ("E_TX_ATOMICITY", format!("debit_count={val} failed `{op} {want}`")))
+                }
+                "sum_debits" => {
+                    let val = db.sum_i64("debits", "cents");
+                    (!cmp_i64(val, op, want))
+                        .then(|| ("E_TX_ATOMICITY", format!("sum_debits={val} failed `{op} {want}`")))
+                }
+                _ => Some(("E_DURABLE_MISMATCH", format!("unsupported invariant `{norm}`"))),
             }
-            None
         }
-        _ => None,
     }
 }
 
@@ -2097,6 +2249,7 @@ pub fn emit_offline_regression_test(
     let _ = writeln!(src, "    let mut ledger: i64 = {init_ledger}i64");
     let _ = writeln!(src, "    let mut receipts: i64 = {init_receipts}i64");
     let _ = writeln!(src, "    let mut debits: i64 = {init_receipts}i64");
+    let _ = writeln!(src, "    let mut sum_debits: i64 = {init_ledger}i64");
     for var in order_vars.values() {
         let _ = writeln!(src, "    let mut {var}: i64 = -1i64");
     }
@@ -2130,6 +2283,7 @@ pub fn emit_offline_regression_test(
         let _ = writeln!(src, "    ledger = out.ledger_cents");
         let _ = writeln!(src, "    receipts = receipts + out.receipts_added");
         let _ = writeln!(src, "    debits = debits + out.debits_added");
+        let _ = writeln!(src, "    sum_debits = sum_debits + out.debit_cents");
         let _ = writeln!(src, "    assert out.handles_opened == out.handles_closed");
         if contract.require_tx_atomicity {
             let _ = writeln!(src, "    assert receipts == debits");
@@ -2155,6 +2309,30 @@ pub fn emit_offline_regression_test(
     }
     if let Some(&want_r) = contract.expected_row_counts.get("receipts") {
         let _ = writeln!(src, "    assert receipts == {want_r}i64");
+    }
+    for inv in &contract.invariants {
+        let norm = inv.replace(' ', "");
+        match norm.as_str() {
+            "receipt_count==debit_count" => {
+                let _ = writeln!(src, "    assert receipts == debits");
+            }
+            "sum_debits==ledger_cents" => {
+                let _ = writeln!(src, "    assert sum_debits == ledger");
+            }
+            _ => {
+                let (field, op, want) = parse_cmp_invariant(&norm)?;
+                let var = match field {
+                    "stock" => "stock",
+                    "reserved" => "reserved",
+                    "ledger_cents" | "ledger" => "ledger",
+                    "receipt_count" => "receipts",
+                    "debit_count" => "debits",
+                    "sum_debits" => "sum_debits",
+                    _ => return Err(format!("cannot emit assertion for invariant `{inv}`")),
+                };
+                let _ = writeln!(src, "    assert {var} {op} {want}i64");
+            }
+        }
     }
     if contract.check_validation_probe {
         let _ = writeln!(
