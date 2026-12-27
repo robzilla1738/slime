@@ -7,8 +7,12 @@ import shutil
 from tempfile import TemporaryDirectory
 
 from record_perf import LedgerModel, OPENING_STOCK, SKU, check_w5, paired_summary, wire
-from record_perf_audit import audit_http, frames, require
+from record_perf_audit import audit_http, frames, require, unique
 from record_perf_effects import db_scopes, w5_batches
+
+
+def decode(raw):
+    return json.loads(raw, object_pairs_hook=unique)
 
 
 def canonical(value):
@@ -22,7 +26,7 @@ def same(actual, expected, label):
 def timing(metrics, n, clients):
     samples = metrics["samples_ns"]
     elapsed = metrics["elapsed_ns"]
-    require(len(samples) == n and all(type(v) is int and v > 0
+    require(isinstance(samples, list) and len(samples) == n and all(type(v) is int and v > 0
             for v in [*samples, elapsed, metrics["shutdown_ns"]]), "invalid timing samples")
     require(max(samples) <= elapsed and sum(samples) <= elapsed * clients, "impossible elapsed time")
     same(metrics["rps"], n * 1e9 / elapsed, "throughput")
@@ -60,17 +64,17 @@ def check_archive(directory, service, exchanges):
                 db_scopes=scopes, effect_attribution_verified=exact)
     if service == "w5":
         batches = w5_batches(events, exchanges)
-        same(json.loads((directory / "batches.json").read_bytes()), batches, "W5 batches")
+        same(decode((directory / "batches.json").read_bytes()), batches, "W5 batches")
         info["committed_batches"] = len(batches)
     return info
 
 
 def arm_metrics(directory, plan, clients, record):
-    metrics = json.loads((directory / "metrics.json").read_bytes())
+    metrics = decode((directory / "metrics.json").read_bytes())
     timing(metrics, plan["measured"], clients)
     exchanges = []
     for line in (directory / "observed.jsonl").read_bytes().splitlines():
-        body, status, reply = json.loads(line)
+        body, status, reply = decode(line)
         require(type(status) is int, "invalid HTTP status")
         exchanges.append((body.encode(), status, reply.encode()))
     service = plan["service"]
@@ -88,7 +92,7 @@ def arm_metrics(directory, plan, clients, record):
 
 
 def verify(root, binaries, log):
-    plan = json.loads((root / "plan.json").read_bytes())
+    plan = decode((root / "plan.json").read_bytes())
     service = plan["service"]
     require(service in {"w5", "shop"} and plan["smoke"] is False and plan.get("shop_phases", False) is False,
             "full W5 or Shop report required")
@@ -121,11 +125,11 @@ def verify(root, binaries, log):
     lines = log.read_bytes().splitlines()
     if not passed and lines[-1:] == [b"Recording overhead or p99 not demonstrated within budget"]:
         lines.pop()
-    original = [json.loads(line) for line in lines]
+    original = [decode(line) for line in lines]
     same(original, entries, "original run log")
     same([list(row) for row in original], [list(row) for row in entries], "arm order")
     report = (root / "report.json").read_bytes()
-    same(json.loads(report), dict(**plan, results=results, passed=passed), "report")
+    same(decode(report), dict(**plan, results=results, passed=passed), "report")
     return dict(service=service, report_sha256=sha256(report).hexdigest(), verified_arms=len(entries)*2,
                 within_budget=passed)
 

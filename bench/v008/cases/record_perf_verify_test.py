@@ -58,6 +58,12 @@ class VerifyControls(unittest.TestCase):
             plan = dict(service="w5", pairs=5, ladder=[1, 4, 16, 32], smoke=False,
                         warmup=32, measured=100, binary_sha256={
                             arm: sha256(path.read_bytes()).hexdigest() for arm, path in binaries.items()})
+            # A parser that keeps only the last value would accept both plans.
+            for key in ("service", "default"):
+                raw = json.dumps(plan).replace(f'"{key}":', f'"{key}": "wrong", "{key}":')
+                (root / "plan.json").write_text(raw)
+                with self.assertRaisesRegex(ValueError, "duplicate recording field"):
+                    verify(root, binaries, root / "log")
             (root / "plan.json").write_text(json.dumps(plan))
             with self.assertRaisesRegex(ValueError, "missing .*c1-p1-default"):
                 verify(root, binaries, root / "log")
