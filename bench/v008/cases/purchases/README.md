@@ -64,6 +64,11 @@ Keep the original recording for testing future behavior on the omitted routes.
 
 ## Check recording redaction
 
+Run from the repository root with a current 0.0.8 CLI, LLVM and SQLite.
+Use a fresh output directory. The script builds a local test server with
+`--record-runtime`, sets `SLIME_RECORD_OUT` and `SLIME_RECORD_POLICY` for
+each capture, and retains cases alongside the original recordings.
+
 ```fish
 python3 -B bench/v008/cases/purchases/redaction.py --slime target/debug/slime --out target/purchases-redaction
 ```
@@ -94,6 +99,14 @@ or encounters an unfinished deny list. The service continues running.
 The experiment verifies both conditions. It also scans the query and opaque
 body probes for the marker and requires incomplete captures to block a pass.
 
+The five probes must leave zero marker matches across all ten recording
+and case files. Both `prove` and `test --offline` must return exit 4 in
+each probe. The nested request reports `redaction_gap:body:4102`. Query,
+opaque body and denied identity probes report `incomplete_recording`.
+A successful HTTP response alone cannot prove a missing input.
+
+[Rebuild the recording service](../../../../docs/behavior-diff.md#choose-what-may-reach-disk)
+when upgrading. The new protections apply to new recordings only.
 Treat all captures as private. Unstructured bodies require explicit suppression.
 Path segments, arbitrary headers and application data copied into unrelated
 public fields can still contain sensitive values.

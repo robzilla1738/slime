@@ -125,6 +125,26 @@ slime test regression.slimecase --offline --candidate ./candidate --json
 
 The inspector reads ordered event metadata without invoking a candidate or printing request bodies. In VS Code use **Slime: Inspect Retained Case**. MCP exposes the same data as `slime_inspect_case` and uses `slime_prove` for candidate evaluation. The case embeds the reviewed contract. Passing another contract is rejected.
 
+### Choose what may reach disk
+
+A native service built with `--record-runtime` starts recording when given
+`SLIME_RECORD_OUT` or `--record-out`. Use a fresh private path. Set
+`SLIME_RECORD_POLICY` or `--record-policy` to the recording policy on that
+same process. The recording policy controls capture. The `.contract` file
+passed to `slime keep --expect` specifies what replay must prove.
+
+Native HTTP capture masks denied JSON values, including nested containers,
+before writing them. A denied URL query masks the request target or affected
+header and both bodies. Use explicit suppression for unstructured data.
+[Run the redaction probes](../bench/v008/cases/purchases/README.md#check-recording-redaction)
+to check captured bytes and the direct and retained verdicts.
+
+**Upgrading a recorder** requires rebuilding the service that writes the
+recording. Existing `.slimerun` and `.slimecase` files retain their original
+bytes. Neither opening a recording nor wrapping it in a new case scrubs it.
+Keep old captures private and record a fresh synthetic incident if necessary.
+Treat replacement inputs as a new case with separately reviewed expectations.
+
 ### Locate the transaction in a candidate
 
 With `--record-runtime`, native database events can include a source basename,
@@ -162,7 +182,7 @@ The CLI checks the SHA-256 of the companion and the generated test form before s
 
 Omit `--max-opens` to check the contract alone. A limit requires a contract with handle cleanup enabled. The count covers the whole execution, including startup, probes and shutdown. A higher count fails even if the durable result is correct. Missing measurements leave the test inconclusive unless a violation is already known. The outer verdict includes the budget, while `proof` contains the original contract result. Exit codes are 0 for pass, 1 for failure and 4 for inconclusive.
 
-MCP `slime_prove` accepts the companion `.slime` path and an explicit candidate. It returns the same structured verdict, with `isError` set for failures and inconclusive results. For budgets inside the reviewed policy, see [per-request allocation and live-byte checks](../bench/v008/cases/README.md#request-heap-limits).
+MCP `slime_prove` accepts the companion `.slime` path and an explicit candidate. It returns the same structured verdict, with `isError` set for failures and inconclusive results. For budgets inside the reviewed contract, see [per-request allocation and live-byte checks](../bench/v008/cases/README.md#request-heap-limits) and [native HTTP field copies](../bench/v008/cases/README.md#native-http-field-copies).
 
 ## Jump to the affected source
 

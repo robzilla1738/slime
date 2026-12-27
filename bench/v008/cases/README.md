@@ -179,6 +179,60 @@ All requests and cleanup evidence must be required. Run with a trusted native ca
 
 The observer leaves pointers unchanged. Allocations in the C runtime, database, other libraries, stack, GPU and recorder are outside its scope. Foreign code freeing Slime memory directly bypasses the release hook. Such transfers can inflate live bytes. Observed address reuse or metadata loss invalidates measurements. Missing, incomplete or inconsistent evidence cannot justify passing a required limit. For process memory, measure the [separate process-tree ledger](../resources/README.md).
 
+## Native HTTP field copies
+
+Parsing the same request twice can produce identical replies and database
+rows while doubling the number of bytes copied by the HTTP bridge. Run the
+Dispatch control from the repository root with a current 0.0.8 CLI, LLVM
+and SQLite. Choose a fresh report path.
+
+```fish
+python3 -B bench/v008/cases/heap.py --slime target/debug/slime --out target/dispatch-copy.json
+```
+
+The runner also exercises the heap limits above. In the report, compare
+`http_copies.baseline.requests` with `http_copies.repeated.requests`.
+For the frozen replay with a five-digit loopback port, the first reservation
+copies 13 nonempty fields totaling 175 bytes. The second parse raises those
+totals to 26 and 350. Generated Slime heap counters remain identical. The
+[verifier](../verify/heap_evidence.py) derives the expected lengths from
+the request fields independently.
+
+To make a limit enforceable, add the following key to the existing
+`[contract]` section of a copy of [dispatch.contract](dispatch.contract).
+This example uses the measured maximum for that fixture. Measure your
+own inputs before choosing a ceiling.
+
+```toml
+max_request_http_copy_bytes = 175
+```
+
+The limit requires a v2 native contract with `require_all_requests = true`
+and `require_handle_cleanup = true`. It applies separately to each request,
+including the validation probe. Equality passes. A ceiling of 174 fails on
+`reserve` with `E_REQUEST_HTTP_COPY_BUDGET`, expected 174 and actual 175.
+The proof JSON exposes `http_copies.complete`, `gap` and ordered `requests`
+with `request_id`, `operations` and `bytes`. In a readable companion's
+report, look under `proof.http_copies`.
+
+**Scope.** Count successful nonempty copies of the method, target, header
+names and values, and body into storage owned by `Http.parse_request`.
+The recorder observes the entire process from recognition of a complete
+request through recognition of its complete response. Other threads can
+contribute. Replay requires serial windows and matching handles. This
+excludes parser scratch space, application copies, network transfers and
+response encoding. Keep transfer bytes separate from allocations and RSS.
+
+**Migration.** Rebuild the candidate with the current CLI and
+`--record-runtime`. An older recording can supply the inputs because the
+counter measures the new candidate during replay. An older candidate can
+still pass a contract without the limit. If a required counter is missing,
+an otherwise clean run is inconclusive (exit 4). A candidate with older
+heap instrumentation alone reports `missing_input:http_copies`. A plain
+binary can lack lifecycle evidence too. To change a retained contract,
+create a new case from the reviewed recording and the revised contract,
+then regenerate any readable companion. [See the retention commands](../../../docs/behavior-diff.md#keeping-an-http-incident).
+
 ## Interrupted native replay
 
 Run `python3 -B bench/v008/cases/interrupted.py --slime target/release/slime`.
