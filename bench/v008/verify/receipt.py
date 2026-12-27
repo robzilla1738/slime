@@ -77,6 +77,26 @@ def history(path, count, seed, compiler):
             "selection compiler, seed or coverage mismatch")
 
 
+def reduction(folder, binary):
+    """Read both containers independently of the reducer's own success signal."""
+    original = folder / "original.slimecase"
+    reduced = folder / "reduced.slimecase"
+    require(reduced.stat().st_size < original.stat().st_size, "retained case did not shrink")
+    contract = digest(folder / "reduction.contract")
+    archive = digest(folder / "source.slimerun")
+    for path, expected in (
+        (original, ["4101", "11", "12", "15", "13", "4102", "14"]),
+        (reduced, ["4101", "12", "15", "13", "4102"]),
+    ):
+        info = json.loads(command(binary, "open", path, "--json"), object_pairs_hook=unique)
+        ids = [row["request_id"] for row in info["timeline"] if row["kind"] == "request_start"]
+        require(info["complete"] is True and info["truncated"] is False
+                and info["dropped_events"] == 0 and ids == expected
+                and info["case_sha256"] == digest(path) and info["contract_sha256"] == contract
+                and (info["recording_sha256"] == archive) == (path == original),
+                f"lost controls or mismatched source in {path.name}")
+
+
 def purchases(folder, compiler):
     source = BENCH / "cases/purchases"
     data = read(folder / "receipt.json")
@@ -134,6 +154,7 @@ def purchases(folder, compiler):
 def audit(out, binary, mode):
     compiler = digest(binary)
     purchases(out / "purchases", compiler)
+    reduction(out / "reduction", binary)
     smoke = mode == "smoke"
     n = 12 if smoke else 1000
     incident = read(out / "incident.json")
@@ -186,7 +207,7 @@ def audit(out, binary, mode):
 
 def manifests(out):
     return {str(p.relative_to(out)): digest(p) for p in sorted(out.rglob("*"))
-            if p.is_file() and p != out / "receipt.json" and p.suffix in {".json", ".jsonl", ".log"}}
+            if p.is_file() and p != out / "receipt.json" and p.suffix in {".json", ".jsonl", ".log", ".slimecase", ".slimerun", ".contract"}}
 
 
 def save(path, data):

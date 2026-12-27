@@ -48,6 +48,8 @@ def run(slime, work):
     policy.write_text(text + '\n[optional_get_status]\n"/ready" = 200\n"/write" = 201\n')
     before = proof_call(slime, candidate, archive, 1, policy=policy)
     assert before["error_code"] == "E_DURABLE_MISMATCH"
+    subprocess.run([slime, "keep", archive, "--expect", policy, "--out", work / "original.slimecase"],
+                   check=True, timeout=30)
     case = work / "reduced.slimecase"
     subprocess.run([slime, "keep", archive, "--expect", policy, "--out", case,
                     "--reduce-with", candidate], check=True, timeout=30)

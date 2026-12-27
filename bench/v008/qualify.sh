@@ -49,6 +49,7 @@ services() {
   node apps/dispatch/compute/verify.mjs | tee "$out/compute.log"
   python3 -B apps/dispatch/replay/reproduce.py --slime "$slime" --report "$out/incident.json"
   python3 -B bench/v008/cases/purchases/run.py --slime "$slime" --out "$out/purchases"
+  python3 -B bench/v008/cases/purchases/reduce.py --slime "$slime" --out "$out/reduction"
   if [[ "$mode" == full ]]; then
     python3 -B bench/v007/agent_bench/run.py --cli "$slime" --mode self-test --out "$out/decoys.json"
     SLIME="$slime" SLIME_ORDER_FAULT_INJECT=1 bash apps/order_service/slime_native/build.sh "$out/order"
