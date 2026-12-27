@@ -289,13 +289,17 @@ typedef struct {
 typedef void (*slime_store_record_cb_t)(void *ctx, const slime_store_record_event_t *event);
 
 /* Native bridge opts into versioned row changes and a nonblocking budget probe.
- * Standalone callback consumers continue to receive full SLMP v1 snapshots. */
+ * Standalone callback consumers continue to receive full SLMP v1 snapshots.
+ * SLMP v2 inserts a u64 connection and u8 mode (base, ref, changes) after
+ * version. Each row starts with a u8 operation (base, remove, put) and an
+ * i64 SQLite rowid. All other fields use the same encoding as v1. */
 int slime_store_v1_set_native_recorder(
     slime_store_handle_t conn_h,
     slime_store_record_cb_t cb,
     void *ctx,
     size_t max_prestate_bytes,
-    bool (*full)(void)
+    bool (*full)(void),
+    bool (*public_column)(const char *)
 );
 int slime_store_v1_set_recorder(
     slime_store_handle_t conn,

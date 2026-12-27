@@ -206,7 +206,7 @@ fn execute_candidate_offline(
         );
     }
 
-    let prestate = match archive.prestate_tables() {
+    let prestate = match archive.initial_prestate_tables() {
         Ok(p) => p,
         Err(e) => return empty_candidate_gap("missing_input", e, false),
     };

@@ -942,39 +942,41 @@ pub fn rewind_archive(
 
     // Build periodic checkpoints while stepping forward from reconstructed prestate,
     // then restore nearest checkpoint <= target_idx and execute forward.
-    let prestate = archive.initial_prestate_tables().unwrap_or_default();
+    let prestate = match archive.initial_prestate_tables() {
+        Ok(tables) => tables,
+        Err(e) => return missing_rewind("E_INCONCLUSIVE_MISSING_INPUT", e, "table_history".into()),
+    };
     type RewindCheckpoint = (usize, MemDb, BTreeMap<LogicalHandle, String>, u64, u64);
-    let mut checkpoints: Vec<RewindCheckpoint> = Vec::new();
+    let nearest_ckpt = target_idx - target_idx % 8;
     let mut db = MemDb::from_prestate(prestate);
     let mut open_handles: BTreeMap<LogicalHandle, String> = BTreeMap::new();
     let mut opened = 0u64;
     let mut closed = 0u64;
-    checkpoints.push((0, db.clone(), open_handles.clone(), opened, closed));
+    let mut checkpoint: RewindCheckpoint = (0, db.clone(), open_handles.clone(), opened, closed);
 
     let mut last_clock_ns = None;
     let mut last_response = None;
     let mut first_bad: Option<Json> = None;
 
     for (idx, ev) in events.iter().enumerate().take(target_idx + 1) {
-        if idx > 0 && idx.is_multiple_of(8) {
-            checkpoints.push((idx, db.clone(), open_handles.clone(), opened, closed));
+        if idx > 0 && idx == nearest_ckpt {
+            checkpoint = (idx, db.clone(), open_handles.clone(), opened, closed);
         }
         apply_event_to_state(ev, &mut db, &mut open_handles, &mut opened, &mut closed, &mut last_clock_ns, &mut last_response, &mut first_bad);
     }
-    let nearest_ckpt = checkpoints.last().map(|c| c.0).unwrap_or(0);
-    // Demonstrate genuine restore-from-checkpoint + forward replay to exact target_idx.
-    let (ckpt_idx, mut rdb, mut rhandles, mut ropen, mut rclose) = checkpoints
-        .into_iter()
-        .rev()
-        .find(|(ci, _, _, _, _)| *ci <= target_idx)
-        .unwrap_or((0, MemDb::from_prestate(Vec::new()), BTreeMap::new(), 0, 0));
-    for ev in events.iter().skip(ckpt_idx).take((target_idx + 1).saturating_sub(ckpt_idx)) {
-        if ckpt_idx == target_idx && ckpt_idx > 0 {
-            break;
-        }
+    // Only the last checkpoint is needed for the requested rewind.
+    let (ckpt_idx, mut rdb, mut rhandles, mut ropen, mut rclose) = checkpoint;
+    for ev in events.iter().skip(ckpt_idx).take(target_idx + 1 - ckpt_idx) {
         apply_event_to_state(ev, &mut rdb, &mut rhandles, &mut ropen, &mut rclose, &mut last_clock_ns, &mut last_response, &mut first_bad);
     }
 
+    // Use physical row identities for native deltas. A user-visible key
+    // may change, be composite, or repeat in two different rows.
+    if let Err(e) = crate::table_history::History::read(
+        &archive.events[..=target_idx], false, |_, _, _| Ok(()),
+    ).and_then(|history| history.restore(&mut rdb.tables)) {
+        return missing_rewind("E_INCONCLUSIVE_MISSING_INPUT", e, "table_history".into());
+    }
     let focused = events[target_idx];
     let leaked: Vec<Json> = open_handles
         .iter()
@@ -988,7 +990,7 @@ pub fn rewind_archive(
     extra.insert("total_events".into(), Json::Uint(events.len() as u64));
     extra.insert("restored_checkpoint_index".into(), Json::Uint(nearest_ckpt as u64));
     extra.insert("step_back".into(), Json::Uint(step_back as u64));
-    extra.insert("db_state".into(), db.summary_json());
+    extra.insert("db_state".into(), rdb.summary_json());
     extra.insert("last_clock_ns".into(), last_clock_ns.map(Json::Uint).unwrap_or(Json::Null));
     extra.insert("last_response".into(), last_response.unwrap_or(Json::Null));
     extra.insert("reconciled_requests".into(), {
@@ -2568,7 +2570,7 @@ pub fn emit_offline_regression_test(
     contract: &ProofContract,
     target_path: &str,
 ) -> Result<(String, String), String> {
-    let prestate = archive.prestate_tables()?;
+    let prestate = archive.initial_prestate_tables()?;
     let init_stock = find_i64_in_prestate(&prestate, "inventory", "101", "stock")
         .ok_or("missing prestate inventory.101.stock for emitted test")?;
     let init_reserved = find_i64_in_prestate(&prestate, "inventory", "101", "reserved")

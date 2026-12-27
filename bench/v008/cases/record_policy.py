@@ -118,6 +118,9 @@ def check(slime, out):
     source = ROOT / "runtime/slime-rt-record/test_runtime_policy.c"
     test = out / "check-policy"
     store = ROOT / "runtime/slime-rt-store"
+    if sys.platform == "linux":
+        import record_delta
+        record_delta.check(slime, out, store)
     for name, sources in (
         ("check-snapshots", [Path(__file__).with_name("snapshot_capacity.c")]),
         ("check-store", [store / "slime_store.c", store / "test_slime_store_faults.c"]),

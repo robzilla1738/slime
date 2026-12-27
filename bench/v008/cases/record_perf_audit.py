@@ -22,6 +22,79 @@ def unique(pairs):
     return value
 
 
+class TableHistory:
+    """Independent SLMP v2 audit. A commit intent never advances a baseline."""
+
+    def __init__(self):
+        self.tables = {}
+        self.pending = {}
+
+    def apply(self, event):
+        payload = event["payload"]
+        kind = event["kind_name"]
+        if kind == "TxOutcome":
+            tx = packed(event)
+            if tx in self.pending:
+                changes = self.pending.pop(tx)
+                require(payload["outcome"] in ("committed", "rolled_back"), "ambiguous delta outcome")
+                if payload["outcome"] == "committed":
+                    require(all(value is not None for value in changes.values()), "missing delta intent")
+                    self.tables.update(changes)
+            return
+        if kind not in ("TxPrestate", "TxCommitIntent"):
+            return
+        for table in payload.get("tables", []):
+            if not {"delta_version", "snapshot", "delta", "connection"}.intersection(table):
+                # Legacy fallback after a savepoint or a statement failure.
+                if kind == "TxCommitIntent" and self.pending:
+                    pending = self.pending.get(packed(event), {})
+                    for key in list(pending):
+                        if key[1] == table["table"]:
+                            del pending[key]
+                            self.tables.pop(key, None)
+                continue
+            tx = packed(event)
+            require(type(table.get("delta_version")) is int and table["delta_version"] == 1,
+                    "unknown table delta version")
+            conn, mode = table["connection"], table["snapshot"]
+            require(type(conn) is int and 0 < conn < 2**64, "missing connection")
+            key = (conn, table["table"])
+            schema = (table["schema_version"], table["columns"], table["pk_column"])
+            pending = self.pending.setdefault(tx, {})
+            if mode == "base":
+                require("delta" not in table, "delta in baseline")
+                rows = {}
+                for row in table["rows"]:
+                    rid = row["rowid"]
+                    require(type(rid) is int and -(2**63) <= rid < 2**63 and rid not in rows
+                            and "op" not in row, "invalid baseline row")
+                    rows[rid] = row
+                self.tables[key] = schema, rows
+            else:
+                require(key in self.tables and "rows" not in table, "missing or conflicting baseline")
+                previous, rows = self.tables[key]
+                require(schema == previous, "delta schema mismatch")
+            if kind == "TxPrestate":
+                require(key not in pending and (mode == "base" or mode == "ref" and table["delta"] == []),
+                        "invalid table reference")
+                pending[key] = None
+            else:
+                require(mode == "changes" and key in pending and pending[key] is None,
+                        "unmatched table changes")
+                rows = rows.copy()
+                for change in table["delta"]:
+                    row = change.copy()
+                    op, rid = row.pop("op"), row["rowid"]
+                    require(type(rid) is int and -(2**63) <= rid < 2**63, "invalid delta key")
+                    if op == "remove":
+                        require(rows.pop(rid, None) == row, "stale old value in delta")
+                    else:
+                        require(op == "put" and rid not in rows, "invalid insert in delta")
+                        rows[rid] = row
+                pending[key] = schema, rows
+            table["rows"] = [rows[rid] for rid in sorted(rows)]
+
+
 def frames(raw):
     require(raw[:8] == b"SLMRUN02" and len(raw) >= 20, "invalid recording")
     length, digest = struct.unpack_from("<IQ", raw, 8)
@@ -32,6 +105,7 @@ def frames(raw):
             and header["policy"]["mode"] == "all" and not header["redacted_fields"]
             and header["dropped_events"] == header["dropped_bytes"] == header["excluded_requests"] == 0,
             f"incomplete recording {header}")
+    history = TableHistory()
     sequence = 0
     while pos < len(raw):
         sequence += 1
@@ -44,8 +118,10 @@ def frames(raw):
         event = json.loads(body, object_pairs_hook=unique)
         require(event["seq"] == seq == sequence and event["kind"] == kind
                 and event["kind_name"] != "RecordGap", f"inconsistent frame {sequence}")
+        history.apply(event)
         yield event
         pos = end
+    require(not history.pending, "missing transaction outcome")
 
 
 def packed(event):

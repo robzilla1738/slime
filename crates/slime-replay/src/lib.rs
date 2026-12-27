@@ -21,6 +21,7 @@ pub mod sim;
 pub mod slimerun;
 pub mod smt;
 pub mod tape;
+mod table_history;
 pub mod task_orders;
 pub mod vm_trace;
 

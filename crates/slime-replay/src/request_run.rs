@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::mini_json::{self, hex_decode, hex_encode, Json};
 use crate::policy::RecordPolicy;
 use crate::slimerun::{LogicalHandle, RunEventKind};
+use crate::table_history::History;
 
 pub const SLMRUN02_MAGIC: &[u8; 8] = b"SLMRUN02";
 pub const SLMRUN02_VERSION: u16 = 2;
@@ -717,6 +718,11 @@ impl RequestArchive {
             pos += len;
         }
 
+        // Partial archives may end before a matching outcome. A malformed
+        // committed delta must never be accepted as a complete proof.
+        if header.complete {
+            History::read(&events, !truncated_tail, |_, _, _| Ok(()))?;
+        }
         Ok(Self {
             header,
             events,
@@ -913,57 +919,36 @@ impl RequestArchive {
         }
     }
 
-    /// Extract reconstructed starting `TablePrestate` entries.
+    /// Return every prestate, including historical versions of each table.
+    /// For a single starting image use `initial_prestate_tables` instead.
     pub fn prestate_tables(&self) -> Result<Vec<TablePrestate>, String> {
         let mut tables = Vec::new();
-        for ev in &self.events {
-            if ev.kind == RunEventKind::TxPrestate {
-                if let Some(arr) = ev.payload.get("tables").and_then(Json::as_arr) {
-                    for t in arr {
-                        tables.push(TablePrestate::from_json(t)?);
-                    }
-                }
-            }
-        }
+        History::read(&self.events, false, |_, _, read| {
+            tables.push(read()?);
+            Ok(())
+        })?;
         Ok(tables)
     }
 
-    /// Return the first reconstructed snapshot for each table at the start of recorded
-    /// request traffic (skipping pre-request DDL bootstrap snapshots when `RequestStart`
-    /// events are present).
+    /// Reconstruct each first request prestate, including bootstrap
+    /// commits made before HTTP traffic. Materialize each table at most
+    /// twice, even for a long chain of references.
     pub fn initial_prestate_tables(&self) -> Result<Vec<TablePrestate>, String> {
-        let first_req_idx = self
-            .events
-            .iter()
-            .position(|e| e.kind == RunEventKind::RequestStart)
-            .unwrap_or(0);
+        let first = self.events.iter().position(|ev| ev.kind == RunEventKind::RequestStart).unwrap_or(0);
+        let mut bootstrap = Vec::new();
         let mut tables = Vec::new();
         let mut seen = BTreeSet::new();
-        for ev in &self.events[first_req_idx..] {
-            if ev.kind == RunEventKind::TxPrestate {
-                if let Some(arr) = ev.payload.get("tables").and_then(Json::as_arr) {
-                    for t in arr {
-                        let parsed = TablePrestate::from_json(t)?;
-                        if seen.insert(parsed.table.clone()) {
-                            tables.push(parsed);
-                        }
-                    }
+        History::read(&self.events, false, |index, name, read| {
+            if index < first {
+                if !bootstrap.iter().any(|t: &TablePrestate| t.table == name) {
+                    bootstrap.push(read()?);
                 }
+            } else if seen.insert(name.to_owned()) {
+                tables.push(read()?);
             }
-        }
-        // Fallback if a table was only snapshotted before the first RequestStart.
-        for ev in &self.events[..first_req_idx] {
-            if ev.kind == RunEventKind::TxPrestate {
-                if let Some(arr) = ev.payload.get("tables").and_then(Json::as_arr) {
-                    for t in arr {
-                        let parsed = TablePrestate::from_json(t)?;
-                        if seen.insert(parsed.table.clone()) {
-                            tables.push(parsed);
-                        }
-                    }
-                }
-            }
-        }
+            Ok(())
+        })?;
+        tables.extend(bootstrap.into_iter().filter(|t| !seen.contains(&t.table)));
         Ok(tables)
     }
 }

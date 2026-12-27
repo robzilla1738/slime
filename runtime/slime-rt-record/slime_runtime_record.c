@@ -35,6 +35,8 @@
 #include <sys/stat.h>
 
 #define SLIME_REC_MAX_BYTES (16u * 1024u * 1024u)
+/* The 64 MiB archive reader also reserves up to 16 MiB for its header. */
+#define SLIME_REC_POLICY_MAX_BYTES (48u * 1024u * 1024u)
 #define SLIME_REC_MAX_CONNS 64u
 #define SLIME_REC_HTTP_CAP (64u * 1024u)
 
@@ -550,7 +552,13 @@ static int parse_policy(const char *p) {
                 size_t n;
                 p = policy_number(p, &n);
                 if (!p) return 0;
-                if (i == BYTES && n < s_frame_budget) s_frame_budget = n;
+                if (i == BYTES) {
+                    if (n > SLIME_REC_POLICY_MAX_BYTES) {
+                        fputs("slime: max_bytes exceeds 48 MiB native recording limit\n", stderr);
+                        return 0;
+                    }
+                    s_frame_budget = n;
+                }
                 if (i == EVENTS) s_event_budget = n;
                 if (i == RETAINED) { s_retention_enabled = 1; s_retention_limit = n; }
             } else if (i != DENY) {
@@ -718,9 +726,17 @@ static void write_single_slmp_table_locked(
     }
     size_t pos = 4u;
     uint32_t ver = rd_u32_le(p + pos); pos += 4u;
+    uint64_t connection = 0;
+    uint8_t mode = 0;
+    if (ver == 2) {
+        if (len < 39u) { mem->failed = JSON_BAD_SNAPSHOT; return; }
+        connection = rd_u64_le(p + pos); pos += 8;
+        mode = p[pos++];
+        if (!connection || mode > 2) { mem->failed = JSON_BAD_SNAPSHOT; return; }
+    }
     uint64_t schema_v = rd_u64_le(p + pos); pos += 8u;
     uint64_t user_v = rd_u64_le(p + pos); pos += 8u;
-    if (ver != 1u || pos + 2u > len) { mem->failed = JSON_BAD_SNAPSHOT; return; }
+    if ((ver != 1u && ver != 2u) || pos + 2u > len) { mem->failed = JSON_BAD_SNAPSHOT; return; }
     uint16_t tlen = rd_u16_le(p + pos); pos += 2u;
     if (pos + tlen + 4u > len) { mem->failed = JSON_BAD_SNAPSHOT; return; }
     const char *tname = (const char *)(p + pos); pos += tlen;
@@ -748,8 +764,15 @@ static void write_single_slmp_table_locked(
     uint32_t pk_col_idx = 0u;
     int has_id_col = 0;
     uint32_t parsed_cols = 0u;
+    bool private_id = false;
     json_text(mem, "{\"table\":");
     json_escape_append(mem, tname, tlen);
+    if (ver == 2) {
+        json_text(mem, ",\"delta_version\":1,\"connection\":");
+        json_uint(mem, connection);
+        json_text(mem, ",\"snapshot\":");
+        json_text(mem, mode == 0 ? "\"base\"" : mode == 1 ? "\"ref\"" : "\"changes\"");
+    }
     if (ddl_len > 0u) {
         json_text(mem, ",\"ddl\":");
         json_escape_append(mem, ddl, ddl_len);
@@ -766,6 +789,9 @@ static void write_single_slmp_table_locked(
         cols[c].name = (const char *)(p + pos);
         cols[c].len = cl;
         cols[c].redacted = denied_label_locked(cols[c].name, cl);
+        /* An INTEGER PRIMARY KEY can alias rowid, regardless of its name.
+         * Never expose the physical key when a column is private. */
+        if (cols[c].redacted) private_id = true;
         if (!has_id_col && ((cl == 2u && memcmp(cols[c].name, "id", 2) == 0)
             || (cl == 9u && memcmp(cols[c].name, "singleton", 9) == 0))) {
             pk_col_idx = c;
@@ -783,11 +809,11 @@ static void write_single_slmp_table_locked(
     }
     json_text(mem, "],\"pk_column\":");
     json_escape_append(mem, cols[pk_col_idx].name, cols[pk_col_idx].len);
-    json_text(mem, ",\"rows\":[");
+    json_text(mem, mode ? ",\"delta\":[" : ",\"rows\":[");
     row_prefix *entry = &s_prefixes[fnv1a64((const uint8_t *)tname, tlen) % 4u];
     size_t start = mem->len;
     uint32_t reused = 0;
-    int cacheable = !s_frame_full;
+    int cacheable = ver == 1 && !s_frame_full;
     if (cacheable && entry->bytes && entry->columns == col_count && entry->rows <= row_count
         && entry->raw <= len - columns_start
         && !memcmp(entry->bytes, p + columns_start, entry->raw)) {
@@ -797,6 +823,18 @@ static void write_single_slmp_table_locked(
     }
     for (uint32_t r = reused; r < row_count; r++) {
         if (r > 0u) json_char(mem, ',');
+        json_char(mem, '{');
+        if (ver == 2) {
+            if (len - pos < 9 || mode == 1) goto invalid;
+            uint8_t op = p[pos++];
+            if (mode == 0 ? op != 0 : (op != 1 && op != 2)) goto invalid;
+            if (op) json_text(mem, op == 1 ? "\"op\":\"remove\"," : "\"op\":\"put\",");
+            if (private_id) goto invalid;
+            json_text(mem, "\"rowid\":");
+            json_int(mem, (int64_t)rd_u64_le(p + pos));
+            json_char(mem, ',');
+            pos += 8;
+        }
         size_t r_pos = pos;
         char pk_buf[64];
         const char *pk_ptr = NULL;
@@ -839,7 +877,7 @@ static void write_single_slmp_table_locked(
             pk_ptr = pk_buf;
             pk_len = (n > 0) ? (size_t)n : 0u;
         }
-        json_text(mem, "{\"pk\":");
+        json_text(mem, "\"pk\":");
         json_escape_append(mem, pk_ptr, pk_len);
         json_text(mem, ",\"version\":1,\"cols\":{");
         for (uint32_t c = 0; c < col_count; c++) {
@@ -955,7 +993,10 @@ static void push_frame_locked(uint16_t kind, const json_buf *frame) {
             s_rec_complete = 0;
             strcpy(s_incomplete_reason, reason);
             int ring = s_frames_len >= s_event_budget;
-            fprintf(stderr, "slime: recording incomplete, %s limit reached (%zu). "
+            if (!ring && s_frame_budget == SLIME_REC_POLICY_MAX_BYTES)
+                fprintf(stderr, "slime: recording incomplete, byte limit reached (%zu). "
+                        "max_bytes is at its maximum. Start a new recording.\n", s_frame_budget);
+            else fprintf(stderr, "slime: recording incomplete, %s limit reached (%zu). "
                     "Raise [limits] %s in --record-policy or SLIME_RECORD_POLICY.\n",
                     ring ? "event" : "byte", ring ? s_event_budget : s_frame_budget,
                     ring ? "max_ring_events" : "max_bytes");
@@ -2117,13 +2158,21 @@ static void on_store_event(void *ctx, const slime_store_record_event_t *ev) {
     pthread_mutex_unlock(&s_rec_mu);
 }
 
+static bool record_public_column(const char *name) {
+    pthread_mutex_lock(&s_rec_mu);
+    bool allowed = !denied_label_locked(name, strlen(name));
+    pthread_mutex_unlock(&s_rec_mu);
+    return allowed;
+}
+
 void slime_runtime_record_attach_db(uint64_t conn) {
     pthread_mutex_lock(&s_rec_mu);
     int enabled = s_rec_enabled;
     pthread_mutex_unlock(&s_rec_mu);
     if (enabled) {
         /* The connection was opened before we could install its callback. */
-        int rc = slime_store_v1_set_native_recorder(conn, on_store_event, NULL, 1024u * 1024u, recording_full);
+        int rc = slime_store_v1_set_native_recorder(conn, on_store_event, NULL, 1024u * 1024u,
+                                                   recording_full, record_public_column);
         pthread_mutex_lock(&s_rec_mu);
         if (rc == SLIME_DB_OK) {
             emit_handle_event_locked(SLIME_EV_HANDLE_OPEN, "HandleOpen", conn, "native", "{\"handle_kind\":\"DbConn\"}");
