@@ -187,11 +187,14 @@ def measure_recording_overhead(default_bin: Path, record_bin: Path, policy: Path
     rec_retry_ns: list[int] = []
 
     for r in range(rounds):
+        trial = work / f"pair-{r}"
+        trial.mkdir()
+        recording = trial / "record.slimerun"
         for label, bin_path, extra, c_out, r_out in (
             ("default", default_bin, "", def_samples_ns, def_retry_ns),
-            ("record", record_bin, f"--record-policy {policy} --record-out {work / f'ov_{r}.slimerun'}", rec_samples_ns, rec_retry_ns),
+            ("record", record_bin, f"--record-policy {policy} --record-out {recording}", rec_samples_ns, rec_retry_ns),
         ):
-            db = work / f"ov_{label}_{r}.db"
+            db = trial / f"{label}.db"
             spec = ServerSpec.from_command(
                 f"env SLIME_GRANT_NET=loopback SLIME_GRANT_DB={{db}} {bin_path} --db {{db}} --port {{port}} --timeout 3 {extra}".strip()
             )
@@ -210,6 +213,8 @@ def measure_recording_overhead(default_bin: Path, record_bin: Path, policy: Path
                     r_out.append(dt)
                 server.proc.terminate()
                 assert server.proc.wait(timeout=5) == 0
+
+        assert recording.read_bytes().startswith(b"SLMRUN02"), "missing recording for measured pair"
 
     def_total_ms = sum(def_samples_ns) / 1e6 + sum(def_retry_ns) / 1e6
     rec_total_ms = sum(rec_samples_ns) / 1e6 + sum(rec_retry_ns) / 1e6

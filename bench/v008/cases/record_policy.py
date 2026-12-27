@@ -1,5 +1,7 @@
 """Exercise native recorder limits and publication using a real register and fixed frames."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from pathlib import Path
 import subprocess
 import sys
@@ -7,6 +9,36 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent / "purchases"))
 from redaction import MARKER, inconclusive, inspect, send_probe
 from run import HERE, POLICY, REQUEST, ROOT, build, post, receipt, server
+
+
+def check_retention(binary, out, policy):
+    folder = out / "retained"
+    folder.mkdir()
+    policy.write_text("[limits]\nmax_retained = 2\n")
+    existing = folder / "earlier.slimerun"
+    existing.write_bytes(b"preserve me")
+    finish = Barrier(5, timeout=10)
+
+    def compete(i):
+        with server(binary, folder / f"{i}.db", folder / f"{i}.slimerun", policy) as port:
+            assert post(port, 4101, REQUEST) == (201, receipt(4101))
+            finish.wait()
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        list(pool.map(compete, range(5)))
+    assert existing.read_bytes() == b"preserve me"
+    winner, = folder.glob("[0-4].slimerun")
+    header, events = inspect(winner)
+    assert header["complete"] and len(events) == 2
+    saved = winner.read_bytes()
+    for i, (limit, dest) in enumerate([(3, winner), (3, folder / "other.bin"),
+                                       (0, out / "zero.slimerun")]):
+        policy.write_text(f"max_retained = {limit}\n")
+        with server(binary, folder / f"another-{i}.db", dest, policy) as port:
+            assert post(port, 4102, REQUEST) == (201, receipt(4102))
+        assert dest == winner or not dest.exists()
+        assert winner.read_bytes() == saved
+    assert not list(folder.glob("*.tmp.*"))
 
 
 def check(slime, out):
@@ -55,7 +87,8 @@ def check(slime, out):
         used = len(raw) - 20 - int.from_bytes(raw[8:12], "little")
         assert 0 <= used <= budget and (used > 0) == bool(budget)
         inconclusive(slime, binary, archive, POLICY)
-    print("Native policy, truncation and publication checks passed")
+    check_retention(binary, out, policy)
+    print("Native policy, retention, truncation and publication checks passed")
 
 
 if __name__ == "__main__":

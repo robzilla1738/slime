@@ -17,6 +17,9 @@
 #endif
 
 #include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <sys/file.h>
 #include <inttypes.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -104,6 +107,8 @@ static uint64_t s_rec_dropped_events = 0u;
 static uint64_t s_rec_dropped_bytes = 0u;
 static uint64_t s_rec_seq = 1u;
 static size_t s_rec_bytes = 0u;
+static int s_retention_enabled = 0;
+static size_t s_retention_limit = 0;
 static int s_frame_full = 0;
 static size_t s_frame_budget = SLIME_REC_MAX_BYTES;
 static char s_out_path[1024];
@@ -387,6 +392,7 @@ static int parse_policy(const char *p) {
                 p = policy_number(p, &n);
                 if (!p) return 0;
                 if (i == BYTES && n < s_frame_budget) s_frame_budget = n;
+                if (i == RETAINED) { s_retention_enabled = 1; s_retention_limit = n; }
             } else if (i <= SHARE) {
                 if (!strncmp(p, "true", 4)) p += 4;
                 else if (!strncmp(p, "false", 5)) p += 5;
@@ -694,6 +700,51 @@ static void push_frame_locked(uint16_t kind, char *json, size_t len) {
     s_rec_bytes += frame_bytes;
 }
 
+/* Count and publish under one directory lock shared by native writers.
+ * Never evict existing evidence. No state file or cleanup job is needed. */
+static int archive_name(const char *name) {
+    const size_t suffix = sizeof(".slimerun") - 1u;
+    size_t len = strlen(name);
+    return len >= suffix && strcasecmp(name + len - suffix, ".slimerun") == 0;
+}
+
+static int publish_archive(const char *temp) {
+    if (!s_retention_enabled) return rename(temp, s_out_path) == 0;
+    if (!s_retention_limit || !archive_name(s_out_path)) return 0;
+
+    char parent[sizeof(s_out_path)];
+    strcpy(parent, s_out_path);
+    char *slash = strrchr(parent, '/');
+    if (slash) slash[1] = '\0';
+    DIR *dir = opendir(slash ? parent : ".");
+    if (!dir) return 0;
+    int fd = dirfd(dir);
+    int ok = 0;
+    /* Avoid an unbounded wait at server shutdown, even on a busy directory. */
+    for (int attempt = 0; attempt < 100; attempt++) {
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+            size_t count = 0;
+            struct dirent *entry;
+            errno = 0;
+            while ((entry = readdir(dir)) != NULL) {
+                if (archive_name(entry->d_name) && ++count >= s_retention_limit) break;
+                errno = 0;
+            }
+            /* A hard link publishes only if the requested name is fresh. */
+            if (!entry && !errno && link(temp, s_out_path) == 0) {
+                ok = 1;
+                if (unlink(temp)) fputs("slime: recording temporary file remains\n", stderr);
+            }
+            break;
+        }
+        if (errno != EWOULDBLOCK && errno != EINTR) break;
+        struct timespec delay = {0, 1000000};
+        nanosleep(&delay, NULL);
+    }
+    closedir(dir);
+    return ok;
+}
+
 static void flush_archive_locked(void) {
     if (s_rec_flushed || !s_rec_enabled) return;
     s_rec_flushed = 1;
@@ -782,9 +833,10 @@ static void flush_archive_locked(void) {
     }
     if (fflush(fp) != 0) io_ok = 0;
     if (fclose(fp) != 0) io_ok = 0;
-    if (!io_ok || rename(temp, s_out_path) != 0) {
+    if (!io_ok || !publish_archive(temp)) {
         unlink(temp);
-        fputs("slime: cannot publish recording\n", stderr);
+        fputs(!s_retention_enabled ? "slime: cannot publish recording\n"
+            : "slime: cannot retain recording, check max_retained and fresh .slimerun path\n", stderr);
     }
 }
 
@@ -848,6 +900,7 @@ void slime_runtime_record_init(int argc, char **argv) {
         return;
     }
     s_frame_budget = SLIME_REC_MAX_BYTES;
+    s_retention_enabled = 0;
     s_frame_full = 0;
     s_rec_mode = 2; /* default all when --record-out supplied */
     if (policy) parse_policy_file(policy);

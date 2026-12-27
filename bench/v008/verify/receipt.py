@@ -192,6 +192,17 @@ def recording_policy(folder, binary):
         with closing(sqlite3.connect(db, uri=True)) as conn:
             require(list(conn.execute("SELECT id,cents FROM purchases")) == [(4101, 379)],
                     f"policy control {i} did not serve the purchase")
+    retained = folder / "retained"
+    winners = list(retained.glob("[0-4].slimerun"))
+    require(len(winners) == 1 and winners[0].read_bytes().startswith(b"SLMRUN02")
+            and (retained / "earlier.slimerun").read_bytes() == b"preserve me"
+            and not (retained / "other.bin").exists() and not (folder / "zero.slimerun").exists()
+            and not list(retained.glob("*.tmp.*")), "retention count or preservation mismatch")
+    for i in range(5):
+        db = (retained / f"{i}.db").resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(db, uri=True)) as conn:
+            require(list(conn.execute("SELECT id,cents FROM purchases")) == [(4101, 379)],
+                    f"retention contender {i} did not commit")
     private = folder / "private.slimerun"
     data = private.read_bytes()
     require(data.startswith(b"SLMRUN02") and b"SYNTHETIC_FIELD_7359" not in data

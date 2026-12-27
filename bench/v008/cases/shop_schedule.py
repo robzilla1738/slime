@@ -283,7 +283,10 @@ def verify_schedule(slime, binaries, work, cancel, late=False):
     serial = {}
     for candidate in (fault, "healthy"):
         binary = binaries[candidate]
-        replay = exercise(binary, work / f"{stem}-{candidate}.slimerun", recorded_inputs, half_close, late)
+        # Give each replay its own database and archive, apart from the original captures.
+        trial = work / f"{stem}-{candidate}"
+        trial.mkdir()
+        replay = exercise(binary, trial / "replay.slimerun", recorded_inputs, half_close, late)
         oracle = expected(cancel, candidate == fault, late)
         for field, value in oracle.items():
             assert replay[field] == value, (candidate, field, replay[field], value)

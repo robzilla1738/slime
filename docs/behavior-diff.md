@@ -142,13 +142,20 @@ Use `"failed"` for failed runs or `"off"` to suppress output.
 `max_bytes` limits the combined payloads and 22-byte frame prefixes to at
 most 16 MiB. The archive header is separate. Once a frame cannot fit, all
 later frames are dropped and replay reports incomplete evidence. A private
-temporary file is published by rename after successful writes and close.
+temporary file is published only after successful writes and close.
 Use a fresh output for each run. A failed write can leave an older file
 in place. This does not guarantee persistence across power loss.
 
-Only mode, the byte limit and denied fields control native capture. The
-native reader accepts the portable recorder's event count, retention,
-sharing, request selection and field allowlist keys for compatibility.
+Set `max_retained` to cap the number of `.slimerun` entries in a private
+local output directory. Use a fresh `.slimerun` filename. Zero prevents
+publication. Native writers sharing that policy lock the directory before
+counting and publishing. They never evict earlier recordings. A full
+directory, an existing destination or a filesystem without directory
+locking and hard links prevents publication. Explicitly exported cases
+and other directories are outside this limit.
+
+The native reader accepts the portable recorder's event count, sharing,
+request selection and field allowlist keys for compatibility.
 They do **not** filter or limit native output. Do not rely on them for privacy.
 
 Native HTTP capture masks denied JSON values, including nested containers,
