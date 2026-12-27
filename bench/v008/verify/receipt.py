@@ -294,6 +294,8 @@ def audit(out, binary, mode):
                 and (0 < row["opened"] <= 30) is budget, f"incident mismatch {kind}")
     for filename in ("server.log", "tls.log", "compute.log"):
         require((out / filename).stat().st_size > 0, f"empty {filename}")
+    require("PASS Dispatch startup exit codes, grants, port conflict and clean restart"
+            in (out / "server.log").read_text().splitlines(), "missing Dispatch startup evidence")
     semantic = read(out / "semantics/report.json")
     sources = {str(p.relative_to(BENCH / "semantics").with_suffix("")): digest(p)
                for p in (BENCH / "semantics").rglob("*.slime")}
@@ -315,6 +317,9 @@ def audit(out, binary, mode):
     if not smoke:
         require(not (out / "launch-failures").exists(), "candidate launch failed")
         w5.protocol((out / "order/protocol.log").read_text())
+        require((out / "shop-startup.log").read_text().splitlines() == [
+            f"PASS {mode} startup failures, health, SIGTERM and restart" for mode in ("HTTP", "TLS")
+        ], "missing Shop startup evidence")
         for service in ("shop-http", "shop-tls"):
             proof = (out / service / "writes.log").read_text()
             require(proof.startswith("PASS statement reuse after schema changes, ignored writes, abort, conflict and retry "),

@@ -270,6 +270,8 @@ fn narrow() -> u8 {
 - **UTF-8 `str`/`String` methods:** `starts_with`, `ends_with`, `contains`, `find`, `split`, `split_once`, `lines`, `trim`, `trim_start`, `trim_end`, `replace`, `chars`, `bytes`, `to_string`, `parse.<T>()`, direct `str == String`, and visible literal coercion where `String` is expected.
 - `print`/`println` remain rejected inside `@no_alloc` (`E_ALLOC_IN_NO_ALLOC`) and `@gpu` (direct or transitive, `E_GPU_EFFECT`). Unused formatting emits zero runtime helpers or imports.
 
+**Native executable status.** A native `main() -> i32` prints its result on standard output and exits successfully on normal return. To report failure to a shell or supervisor, call `Process.exit(code)` with an `i32` in a function declaring the `Process` effect. This terminates the process immediately. Release resources before calling it. If standard output carries protocol data, use a unit-returning `main` and write diagnostics to standard error. See [Dispatch](../../apps/dispatch/server/dispatch.slime) and its [process tests](../../apps/dispatch/server/verify.py).
+
 ### 3.6 Exhaustive `match`, Single Error Channel & Refinements
 - `match` is exhaustive (`E0312`); guards (`if cond`) do not count toward coverage. Contextual `.Variant` shorthand works whenever the enum type is expected.
 - Postfix `?` unwraps `Ok`/`Some` or returns `Err`/`None` (matching `From` error conversion; `E0313` on mismatch). `test` blocks provide an implicit `?` context.

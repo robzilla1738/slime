@@ -12,6 +12,8 @@ env SLIME_GRANT_DB="$db" SLIME_GRANT_NET=loopback target/dispatch/dispatch --db 
 
 The server prints its listening port. The default is 8791. Use `--port 0` for a free port. Browser requests must originate from `http://127.0.0.1:8790` unless you specify another `--origin-port`. Specify `--large` to add 100,000 deterministic synthetic points. This is persistent. Use a fresh database to return to the three-point example. Stop the service with Ctrl+C.
 
+If startup fails, the server exits without printing a port. Exit codes distinguish invalid arguments (2), opening the database (10), schema initialization (11), binding the listener (12), database permission (13) and reading the bound address (14). A clean shutdown exits with 0.
+
 ## Try the three-point case
 
 ```fish

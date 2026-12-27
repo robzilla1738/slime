@@ -76,6 +76,8 @@ services() {
     python3 -B apps/slime_shop/tests/checkout_reuse.py "$out/shop-http/slime_shop" | tee "$out/shop-http/writes.log"
     bash apps/slime_shop/build_native.sh "$out/shop-tls" tls
     python3 -B apps/slime_shop/tests/checkout_reuse.py "$out/shop-tls/slime_shop" --tls | tee "$out/shop-tls/writes.log"
+    python3 -B apps/slime_shop/tests/startup.py "$out/shop-http/slime_shop" "$out/shop-tls/slime_shop" \
+      | tee "$out/shop-startup.log"
     TMPDIR="$out/order" SLIME_GRANT_NET=loopback SLIME_GRANT_DB="$out/order/" \
       SLIME_GRANT_FS_ROOT="$out/order" node bench/v007/w5/harness.mjs --mode full \
       --server-cmd "\"$out/order/slime_order\" --db {db} --port {port} --fault {fault}" \
