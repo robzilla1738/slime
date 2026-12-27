@@ -1,0 +1,102 @@
+"""Reconstruct one-cent imports from HTTP observations and a closed SQLite snapshot."""
+import argparse
+from contextlib import closing
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+
+
+def check(ok, detail):
+    if not ok:
+        raise ValueError(f"W5 import evidence mismatch: {detail}")
+
+
+def unique(pairs):
+    result = dict(pairs)
+    check(len(result) == len(pairs), "duplicate JSON field")
+    return result
+
+
+def sha(path):
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def receipt(text, key, position):
+    data = json.loads(text, object_pairs_hook=unique)
+    check(data == dict(req_id=key, decisions=[1], total_cents=str(position))
+          and type(data["decisions"][0]) is int, f"receipt {key}")
+
+
+def inspect(folder, phase, binary):
+    snapshot = folder / f"{phase}.sqlite"
+    report = json.loads((folder / f"{phase}.json").read_bytes(), object_pairs_hook=unique)
+    check(report["schema"] == "slime-w5-imports/1" and report["phase"] == phase
+          and report["binary"] == binary and report["database"] == sha(snapshot), "provenance")
+    sent = report["issued"]
+    check(type(sent) is int and sent > 0 and len(report["clients"]) == sent, "submission count")
+    seen, rejected, replies, errors = set(), set(), {}, {}
+    for key, status, *body in report["clients"]:
+        check(type(key) is str and key.isascii() and key.isdecimal() and not key.startswith("0")
+              and int(key) <= sent and key not in seen, f"request ID {key}")
+        seen.add(key)
+        if type(status) is int and status == 200:
+            check(len(body) == 1 and isinstance(body[0], str), f"HTTP body {key}")
+            replies[key] = body[0]
+            continue
+        check(not body, f"extra receipt {key}")
+        if type(status) is int and status in (429, 503):
+            rejected.add(key)
+        elif phase == "soak" and type(status) is int and status == 504:
+            continue  # A deadline may race the commit.
+        elif phase == "shutdown" and status in ("after-signal/ECONNREFUSED",
+                                                "after-signal/ECONNRESET", "after-signal/EPIPE"):
+            continue
+        else:
+            errors[key] = status
+    # Node captured a SQLite online backup after shutdown. Open that one file
+    # independently, without modifying the evidence or consulting adjacent WALs.
+    uri = snapshot.resolve().as_uri() + "?immutable=1&mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        check(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "integrity")
+        orders = dict(db.execute("SELECT id, cents FROM orders"))
+        total = len(orders)
+        check(db.execute("SELECT count(*) FROM orders").fetchone() == (total,), "duplicate order")
+        check(db.execute("SELECT id, total FROM ledger").fetchall() == [(1, total)], "ledger")
+        rows = db.execute("SELECT req_id, payload_hash, outcome FROM requests ORDER BY rowid")
+        missing = set(replies)
+        for pos, (key, payload, outcome) in enumerate(rows, 1):
+            check(key in seen and key not in rejected and orders.pop(key, None) == 1,
+                  f"order {key}")
+            check(hashlib.sha256(f"{key},1\n".encode()).hexdigest() == payload, f"payload {key}")
+            receipt(outcome, key, pos)
+            if key in replies:
+                receipt(replies[key], key, pos)
+                missing.remove(key)
+        check(not missing and not orders, "missing durable receipt")
+    return dict(issued=sent, checked=len(replies), committed=total,
+                unacknowledged=total-len(replies), unexpected=len(errors))
+
+
+def audit(folder, binary, report):
+    for phase in ("shutdown", "soak"):
+        row = report[phase]
+        sent = (row["submitted"] if phase == "shutdown" else
+                row["prewarm_attempts"] + row["bursts"]["cycles"] * 16 + row["bursts"]["attempted"])
+        observed = inspect(folder, phase, binary)
+        check(observed == {**row["receipts"], "issued": sent, "unexpected": 0}
+              and observed["checked"] > 0, f"{phase} outcomes")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("folder", type=Path)
+    parser.add_argument("binary", type=Path)
+    args = parser.parse_args()
+    failed = False
+    for phase in ("shutdown", "soak"):
+        summary = inspect(args.folder, phase, sha(args.binary))
+        print(phase, json.dumps(summary))
+        failed |= summary["unexpected"] > 0 or summary["checked"] == 0
+    raise SystemExit(int(failed))

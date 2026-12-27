@@ -36,6 +36,7 @@ python3 -B bench/v008/agents/test_trial.py
 python3 -B bench/v008/ci/test_audit.py
 python3 -B bench/v008/cases/test_w5_peers.py
 python3 -B bench/v008/verify/test_w5.py
+python3 -B bench/v008/verify/test_w5_imports.py
 node --test apps/order_service/slime_native/http_client.test.mjs
 bash bench/v008/cases/tls.sh "$out/tls-interop" | tee "$out/tls.log"
 node tools/validate_editor.mjs

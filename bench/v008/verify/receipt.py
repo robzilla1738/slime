@@ -16,6 +16,7 @@ import heap_evidence
 import semantic_evidence
 import transaction_evidence
 import w5
+import w5_imports
 
 ROOT = Path(__file__).resolve().parents[3]
 BENCH = ROOT / "bench/v008"
@@ -243,7 +244,12 @@ def audit(out, binary, mode):
             *(["--smoke"] if smoke else []))
     if not smoke:
         w5.protocol((out / "order/protocol.log").read_text())
-        w5.audit(read(out / "order/load.json"), digest(out / "order/slime_order"))
+        order = out / "order"
+        require(not (order / "load.json.failures.json").exists(), "failed W5 trial")
+        load = read(order / "load.json")
+        binary_hash = digest(order / "slime_order")
+        w5.audit(load, binary_hash)
+        w5_imports.audit(order / "load.json.imports", binary_hash, load)
         command(sys.executable, "-B", BENCH / "peers/dispatch.py", "--verify",
                 "--slime", binary, "--out", out / "peer")
         transaction_evidence.shop(read(out / "shop-schedule.json"), compiler)
@@ -260,7 +266,7 @@ def audit(out, binary, mode):
 
 def manifests(out):
     return {str(p.relative_to(out)): digest(p) for p in sorted(out.rglob("*"))
-            if p.is_file() and p != out / "receipt.json" and p.suffix in {".json", ".jsonl", ".log", ".slimecase", ".slimerun", ".contract"}}
+            if p.is_file() and p != out / "receipt.json" and p.suffix in {".json", ".jsonl", ".log", ".slimecase", ".slimerun", ".contract", ".sqlite"}}
 
 
 def save(path, data):

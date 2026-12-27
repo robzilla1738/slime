@@ -287,3 +287,26 @@ invalidates the comparison.
 The script preserves the workload's exit status on load failures. A
 diagnostic run cannot supply paired benchmark results. Repeat the normal
 unmodified service check separately for release qualification.
+
+### Independent W5 receipt audit
+
+Use Node 24 and a fresh output directory. When `EXTRAS_JSON` is set,
+`verify_extras.mjs` also writes a sibling directory with the suffix
+`.imports`. It keeps the client results and a SQLite backup for both the
+shutdown and short load trials. The server has stopped before each backup.
+The full verifier requires these records, even when every total agrees.
+
+To investigate one run in fish, set `order` to its order directory.
+
+```fish
+python3 -B bench/v008/verify/w5_imports.py "$order/load.json.imports" "$order/slime_order"
+```
+
+The command reopens each snapshot read-only. It reconstructs the payload
+hash for every one-cent order, verifies the request insertion order,
+ledger, decisions, client replies and rejected IDs, and reports unexpected
+transport errors. A 504 may race a commit. A rejected 429 or 503 must
+never commit. A disconnect after the planned shutdown is distinct from a
+reset during load. The command exits nonzero for unexpected results,
+missing data or zero acknowledged requests. Its success alone cannot
+clear the workload, timing, memory or descriptor gates.

@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import { execFile, execFileSync } from "node:child_process";
 import { once } from "node:events";
-import { copyFileSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { auditUnitImports } from "./receipt_audit.mjs";
 import { SoakTraffic } from "./soak_traffic.mjs";
 import { BURST_SIZE, httpCall } from "./http_client.mjs";
@@ -17,7 +17,7 @@ import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createHistogram } from "node:perf_hooks";
-import { DatabaseSync } from "node:sqlite";
+import { backup, DatabaseSync } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
 import { externalCmdSpec, launchW5, waitForPaused } from "../../../bench/v007/w5/launcher.mjs";
 import { expected, initial } from "../test/model.mjs";
@@ -62,6 +62,27 @@ const EVIDENCE_OUT = process.env.W5_EVIDENCE_OUT || join(ROOT, "bench/v007/w5/v0
 const MODE = process.argv[2] || "all";
 
 const extrasPath = process.env.EXTRAS_JSON ? resolve(process.env.EXTRAS_JSON) : null;
+
+// Preserve the completed WAL view after shutdown. Capture both client and
+// database facts before checking them, including on a failed load trial.
+async function retainImports(phase, database, issued, replies, other) {
+  if (!extrasPath) return;
+  const prefix = join(extrasPath + ".imports", phase);
+  const snapshot = prefix + ".sqlite";
+  const db = new DatabaseSync(database, { readOnly: true });
+  try {
+    await backup(db, snapshot);
+  } finally {
+    db.close();
+  }
+  const clients = [...other];
+  for (const [id, body] of replies) clients.push([id, 200, body]);
+  const sha = path => createHash("sha256").update(readFileSync(path)).digest("hex");
+  writeFileSync(prefix + ".json", JSON.stringify({
+    schema: "slime-w5-imports/1", phase, issued, clients,
+    binary: sha(BIN), database: sha(snapshot),
+  }) + "\n", { flag: "wx" });
+}
 
 // Do not stop every HTTP client while ps and lsof walk the process table.
 const inspectProcess = promisify(execFile);
@@ -224,6 +245,7 @@ async function testShutdownUnderBurst(work) {
     let seq = 0;
     const replies = new Map();
     const rejected = new Set();
+    const other = [];
     const errors = [];
     let stopping = false;
     let pending = 0;
@@ -236,9 +258,13 @@ async function testShutdownUnderBurst(work) {
         try {
           const [st, body] = await httpCall(srv.port, "/import", { req_id: id, csv: `${id},1` }, { timeoutMs: 2500 });
           if (st === 200) replies.set(id, body);
-          else if (st === 429 || st === 503) rejected.add(id);
-          else errors.push({ id, status: st });
+          else {
+            other.push([id, st]);
+            if (st === 429 || st === 503) rejected.add(id);
+            else errors.push({ id, status: st });
+          }
         } catch (error) {
+          other.push([id, (stopping ? "after-signal/" : "error/") + error.code]);
           if (!stopping || !["ECONNRESET", "ECONNREFUSED", "EPIPE"].includes(error.code)) {
             errors.push({ id, error: error.message });
           }
@@ -256,6 +282,7 @@ async function testShutdownUnderBurst(work) {
     } finally {
       await Promise.all(workers);
     }
+    await retainImports("shutdown", db, seq, replies, other);
     assert.deepEqual(errors, [], "unexpected shutdown responses or transport failures");
     assert(ackedBeforeSignal > 0 && pendingAtSignal > 0, "missing successful or outstanding work before SIGTERM");
     const snap = inspectOrderDb(db);
@@ -287,9 +314,11 @@ async function runSoak(work, durationS = 30) {
     let unexpected = 0;
     const errors = new Map();
     const failures = [];
+    const other = [];
     function failure(phase, id, reason) {
       const key = [phase, reason.code ?? reason.message ?? reason,
                    reason.reusedSocket ? "reused" : "fresh"].join("/");
+      other.push([id, "error/" + key]);
       errors.set(key, (errors.get(key) ?? 0) + 1);
       unexpected++;
       failures.push({
@@ -311,8 +340,10 @@ async function runSoak(work, durationS = 30) {
         ok++;
       } else if (status === 429 || status === 503) {
         rejected.add(id);
+        other.push([id, status]);
         overloadOrAbort++;
       } else if (status === 504) {
+        other.push([id, status]);
         // A deadline may race the commit. Reconcile it as unacknowledged.
         overloadOrAbort++;
       } else failure(phase, id, status);
@@ -358,6 +389,7 @@ async function runSoak(work, durationS = 30) {
       fdSamples.push({ ms: Math.round(performance.now() - t0), fds: finalFds, ok });
       await srv.stop("SIGTERM", { requireRunning: true });
 
+      await retainImports("soak", db, traffic.seq, replies, other);
       if (tracePath) {
         const lines = (await srv.drainedStderr()).split("\n").filter(line => /^accept (slot|full|wait) [0-9]+$/.test(line));
         assert(lines.length > 0, "missing diagnostic accept trace");
@@ -452,6 +484,12 @@ async function main() {
   const origCwd = process.cwd();
   try {
     process.chdir(emptyCwd);
+    if (extrasPath) {
+      // SQLite backup can replace a file. Always reserve a fresh directory.
+      assert(!existsSync(extrasPath) && !existsSync(extrasPath + ".failures.json"),
+        "Use a new EXTRAS_JSON path for each trial");
+      mkdirSync(extrasPath + ".imports");
+    }
     const audit = auditBinary(BIN, work);
     const split = await testNativeSplitMutation(work);
     const caps = await testCapacityAndMaxConns(work);
@@ -467,7 +505,7 @@ async function main() {
       );
     }
     if (extrasPath) {
-      writeFileSync(extrasPath, JSON.stringify({ binary: audit, split, caps, shutdown, soak }, null, 2) + "\n");
+      writeFileSync(extrasPath, JSON.stringify({ binary: audit, split, caps, shutdown, soak }, null, 2) + "\n", { flag: "wx" });
     }
   } finally {
     process.chdir(origCwd);
