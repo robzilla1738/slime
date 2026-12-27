@@ -57,7 +57,10 @@ const BIN = process.env.SLIME_ORDER_BIN || join(ROOT, "apps/order_service/slime_
 const EVIDENCE_OUT = process.env.W5_EVIDENCE_OUT || join(ROOT, "bench/v007/w5/v007_slime_native_evidence.json");
 const MODE = process.argv[2] || "all";
 
-function httpCall(port, path, body, { method, agent = false, timeoutMs = 5000 } = {}) {
+const BURST_SIZE = 80;
+const extrasPath = process.env.EXTRAS_JSON ? resolve(process.env.EXTRAS_JSON) : null;
+
+function httpCall(port, path, body, { method, agent = false, timeoutMs = 5000, burst } = {}) {
   const payload = body === undefined ? undefined : JSON.stringify(body);
   const headers = payload === undefined ? {} : {
     "Content-Type": "application/json",
@@ -83,6 +86,10 @@ function httpCall(port, path, body, { method, agent = false, timeoutMs = 5000 } 
       function connected() {
         localPort = socket.localPort;
         connectedAt = performance.now();
+        if (burst) {
+          if (!req.reusedSocket) burst.fresh.add(socket);
+          burst.lastConnectMs = Math.round(connectedAt - burst.start);
+        }
       }
       if (socket.connecting) socket.once("connect", connected);
       else connected();
@@ -90,6 +97,7 @@ function httpCall(port, path, body, { method, agent = false, timeoutMs = 5000 } 
     req.setTimeout(timeoutMs, () => req.destroy(new Error("client_timeout")));
     req.on("error", error => {
       error.reusedSocket = req.reusedSocket;
+      error.startedAtMs = Math.round(performance.timeOrigin + started);
       error.elapsedMs = Math.round(performance.now() - started);
       error.connectMs = connectedAt == null ? null : Math.round(connectedAt - started);
       error.localPort = localPort;
@@ -302,17 +310,27 @@ async function runSoak(work, durationS = 30) {
     let overloadOrAbort = 0;
     let unexpected = 0;
     const errors = new Map();
+    const failures = [];
     function failure(phase, id, reason) {
       const key = [phase, reason.code ?? reason.message ?? reason,
                    reason.reusedSocket ? "reused" : "fresh"].join("/");
       errors.set(key, (errors.get(key) ?? 0) + 1);
       unexpected++;
+      failures.push({
+        key, id, startedAtMs: reason.startedAtMs, failedAtMs: Date.now(),
+        localPort: reason.localPort, connectMs: reason.connectMs, elapsedMs: reason.elapsedMs,
+        bytesRead: reason.bytesRead, bytesWritten: reason.bytesWritten,
+      });
       if (errors.get(key) <= 3) console.error("Unexpected W5 response", key, "request", id,
         "read", reason.bytesRead, "written", reason.bytesWritten, "last sample", fdSamples.at(-1),
         "local port", reason.localPort, "connect ms", reason.connectMs, "elapsed ms", reason.elapsedMs);
     }
+    const bursts = [];
     let sampleTimer, sampling, sampleError;
-    const agent = new http.Agent({ keepAlive: true, maxSockets: 16 });
+    // A long overload wave can outlast W5's 2 s idle deadline. Retire
+    // unused pool entries first. Active requests still have the explicit
+    // 5 s timeout above. Never retry or discard a failed request.
+    const agent = new http.Agent({ keepAlive: true, maxSockets: 16, timeout: 1500 });
     const prewarmRows = Number(process.env.SOAK_PREWARM_ROWS || 50000);
 
     try {
@@ -379,10 +397,13 @@ async function runSoak(work, durationS = 30) {
         }
         // Phase C: brief overload burst (80 concurrent fresh sockets) every 10th cycle
         if (cycle % 10 === 0) {
-          await Promise.all(Array.from({ length: 80 }, async () => {
+          // Count socket objects, not ephemeral ports which can be recycled.
+          // All writes still start immediately, with no retries or pacing.
+          const burst = { fresh: new Set(), start: performance.now(), lastConnectMs: 0 };
+          await Promise.all(Array.from({ length: BURST_SIZE }, async () => {
             const id = String(++seq);
             try {
-              const [st] = await httpCall(srv.port, "/import", { req_id: id, csv: `${id},1` });
+              const [st] = await httpCall(srv.port, "/import", { req_id: id, csv: `${id},1` }, { burst });
               if (st === 200) ok++;
               else if (st === 429 || st === 503 || st === 504) overloadOrAbort++;
               else failure("burst", id, st);
@@ -390,6 +411,7 @@ async function runSoak(work, durationS = 30) {
               failure("burst", id, err);
             }
           }));
+          bursts.push({ firstId: seq - BURST_SIZE + 1, fresh: burst.fresh.size, lastConnectMs: burst.lastConnectMs });
         }
       }
       clearInterval(sampleTimer);
@@ -412,12 +434,27 @@ async function runSoak(work, durationS = 30) {
       const growthPct = w1 > 0 ? ((w2 - w1) / w1) * 100 : 0;
       const fdStart = fdSamples.find((x) => x.ms >= warmupMs)?.fds ?? -1;
       const snap = inspectOrderDb(db);
+      const connectionStats = {
+        waves: bursts.length,
+        attempted: BURST_SIZE * bursts.length, connected: bursts.reduce((n, b) => n + b.fresh, 0),
+        maxConnectMs: Math.max(0, ...bursts.map(b => b.lastConnectMs)),
+      };
+      console.log("Fresh bursts", JSON.stringify(connectionStats));
+      if (unexpected && extrasPath) {
+        // Keep failed evidence separate from input accepted by run_paired_bench.
+        const report = { pid: srv.pid, port: srv.port, connectionStats, bursts, failures, fdSamples };
+        const failed = extrasPath + ".failures.json";
+        writeFileSync(failed, JSON.stringify(report, null, 2) + "\n", { flag: "wx" });
+        console.error("Failed W5 requests", failed);
+      }
       assert.equal(unexpected, 0, `unexpected soak errors: ${unexpected} ${JSON.stringify(Object.fromEntries(errors))}`);
+      assert(bursts.length > 0 && bursts.every(b => b.fresh === BURST_SIZE), "missing fresh sockets");
       assert(fdStart > 0 && finalFds <= fdStart, "descriptor count did not return to baseline");
       assert(snap.total >= ok, `DB lost committed rows: total=${snap.total} < ok=${ok}`);
       assert(growthPct < 10, `retained RSS growth >= 10%: ${growthPct.toFixed(2)}%`);
       console.log(`PASS soak_${durationS}s: ok=${ok} overload_or_abort=${overloadOrAbort} unexpected=${unexpected} rss_w1=${w1} rss_w2=${w2} growth=${growthPct.toFixed(2)}% fd_start=${fdStart} fd_final=${finalFds}`);
       return {
+        bursts: connectionStats,
         duration_s: durationS,
         warmup_s: warmupMs / 1000,
         prewarm_rows: prewarmRows,
@@ -470,9 +507,8 @@ async function main() {
         JSON.stringify({ binary: audit, split, caps, shutdown, soak }, null, 2)
       );
     }
-    const outPath = process.env.EXTRAS_JSON || "";
-    if (outPath) {
-      writeFileSync(outPath, JSON.stringify({ binary: audit, split, caps, shutdown, soak }, null, 2) + "\n");
+    if (extrasPath) {
+      writeFileSync(extrasPath, JSON.stringify({ binary: audit, split, caps, shutdown, soak }, null, 2) + "\n");
     }
   } finally {
     process.chdir(origCwd);
