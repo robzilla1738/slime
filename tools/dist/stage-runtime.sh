@@ -27,7 +27,9 @@ cargo build --offline --locked --release --manifest-path "$ffi/Cargo.toml" --tar
 mkdir -p "$data/lib"
 archive=libslime_net_ffi.a
 if [[ "$(uname -s)" == Darwin ]]; then
-  /usr/bin/strip -S -x -o "$data/lib/$archive" "$ffi/target/release/$archive"
+  # Darwin strip rewrites ar member dates and owner IDs on each invocation.
+  # Keep identical runtime payloads byte-comparable across compiler profiles.
+  ZERO_AR_DATE=1 /usr/bin/strip -S -x -o "$data/lib/$archive" "$ffi/target/release/$archive"
 else
   strip --strip-debug --discard-locals -o "$data/lib/$archive" "$ffi/target/release/$archive"
 fi
