@@ -16,6 +16,9 @@ echo "Evidence directory $out"
 python3 -B tools/dist/check-version.py "$slime"
 python3 -B bench/v008/verify/test_report.py
 python3 -B bench/v008/agents/test_trial.py
+python3 -B bench/v008/ci/test_audit.py
+node --test apps/order_service/slime_native/http_client.test.mjs
+bash bench/v008/cases/tls.sh "$out/tls-interop"
 node tools/validate_editor.mjs
 node bench/v008/semantics/run.mjs "$slime" "$out/semantics"
 node bench/v008/editor/parity.mjs "$slime" "$comparisons" | tee "$out/editor.log"

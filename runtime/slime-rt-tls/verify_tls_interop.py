@@ -69,13 +69,24 @@ def gen_leaf(
         encoding="utf-8",
     )
     if expired:
-        # Use OpenSSL 4 x509 -not_before/-not_after to generate a genuinely expired cert.
-        run([
-            "openssl", "x509", "-req", "-in", str(csr), "-CA", str(ca_cert), "-CAkey", str(ca_key),
-            "-set_serial", serial, "-sha256",
-            "-not_before", "20200101000000Z", "-not_after", "20200102000000Z",
-            "-extfile", str(ext), "-out", str(cert),
-        ])
+        # openssl ca accepts explicit validity dates on both OpenSSL 3 and 4.
+        # Keep all CA state in this fixture's private working directory.
+        config = d / f"{name}.cnf"
+        (d / "index").touch()
+        (d / "serial").write_text(f"{int(serial, 0):02X}\n")
+        config.write_text(
+            "[ca]\ndefault_ca=fixture\n[fixture]\ndatabase=index\nserial=serial\n"
+            "new_certs_dir=.\ndefault_md=sha256\npolicy=names\n[names]\ncommonName=supplied\n"
+        )
+        subprocess.run([
+            "openssl", "ca", "-batch", "-notext", "-config", str(config),
+            "-cert", str(ca_cert), "-keyfile", str(ca_key),
+            "-startdate", "20200101000000Z", "-enddate", "20200102000000Z",
+            "-extfile", str(ext), "-in", str(csr), "-out", str(cert),
+        ], cwd=d, check=True, timeout=10)
+        check = run(["openssl", "verify", "-CAfile", str(ca_cert), str(cert)], check=False)
+        if check.returncode == 0 or b"error 10 " not in check.stdout + check.stderr:
+            raise RuntimeError("expired certificate fixture did not produce X509_V_ERR_CERT_HAS_EXPIRED")
     else:
         run([
             "openssl", "x509", "-req", "-in", str(csr), "-CA", str(ca_cert), "-CAkey", str(ca_key),
@@ -157,7 +168,11 @@ def start_server(bin_path: Path, cert: Path, key: Path, port_file: Path, rot_cer
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
-    return proc, wait_port(port_file)
+    try:
+        return proc, wait_port(port_file)
+    except Exception as error:
+        details = stop_server(proc)
+        raise RuntimeError(f"{error} (status {proc.returncode}): {details}") from error
 
 
 def stop_server(proc: subprocess.Popen) -> str:
@@ -171,6 +186,8 @@ def stop_server(proc: subprocess.Popen) -> str:
 
 
 def main() -> int:
+    if not __debug__:
+        raise RuntimeError("TLS verification requires Python assertions")
     if len(sys.argv) != 2:
         print("usage: verify_tls_interop.py <tls_interop_server_bin>", file=sys.stderr)
         return 2
@@ -197,6 +214,20 @@ def main() -> int:
             ok_slime, out_slime = check_slime_client(bin_path, ca1_cert, "localhost", port)
             assert ok_slime and "serial=11" in out_slime, f"slime valid failed: {out_slime}"
             print("[tls-interop] 1. VALID cert (openssl, curl, python ssl, slime_tls): PASS (epoch=1, serial=11)")
+
+            # Drop a verified TLS session before sending HTTP or close_notify.
+            # The test server writes a response even after EOF. A process-level
+            # SIGPIPE regression will prevent the next verified connection.
+            for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
+                ctx = ssl.create_default_context(cafile=str(ca1_cert))
+                ctx.minimum_version = ctx.maximum_version = version
+                with socket.create_connection(("127.0.0.1", port), timeout=3) as raw:
+                    with ctx.wrap_socket(raw, server_hostname="localhost") as peer:
+                        assert peer.getpeercert()["serialNumber"] == ser_py
+                        os.close(peer.detach())
+                assert cert_serial_via_python(ca1_cert, "localhost", port) == (True, ser_py, 1)
+                assert srv.poll() is None
+                print(f"[tls-interop] {version.name} peer disconnect and recovery: PASS")
 
             # 2. Wrong hostname MUST FAIL on all 4 clients.
             assert not cert_serial_from_s_client(ca1_cert, "wrong.example.com", port)[0]
