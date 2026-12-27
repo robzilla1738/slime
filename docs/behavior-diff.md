@@ -145,8 +145,16 @@ to check a candidate.
 
 The native HTTP recorder supports successive length-delimited exchanges
 on one connection. Each exchange starts fresh counters and a fresh
-request identity. Pipelined or ambiguous framing marks evidence incomplete.
-When requests on separate connections overlap, the recorder labels shared
+request identity. It can also record pipelined HTTP/1.1 requests with
+distinct explicit `X-Request-Id` values and length-delimited final replies
+in request order. The recorder buffers up to 64 additional pending
+exchanges across all sockets. Ambiguous framing, missing or duplicate
+pipeline identities, an early close, or exceeding that pool makes the
+capture incomplete. HEAD, CONNECT and interim responses are outside
+this pipeline support. These controls test capture at the socket callbacks.
+They do not establish that a particular service accepts pipelining.
+
+When requests overlap on one or several connections, the recorder labels shared
 database effects with `request_scope = "overlap"` and an empty request ID
 until the last response. Heap counters still measure the entire process
 during each request window. For a shared transaction, serial replay returns

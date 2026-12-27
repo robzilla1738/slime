@@ -56,6 +56,42 @@ def verify(path):
     require(next(events, None) is None, "unexpected trailing events")
 
 
+def verify_pipeline(path):
+    events = list(frames(path.read_bytes()))
+    expected = [
+        ("HandleOpen", ""),
+        ("RequestStart", "A"), ("RequestStart", "B"), ("RequestStart", "C"),
+        ("ResponseSent", "A"), ("ResponseSent", "B"), ("ResponseSent", "C"),
+        ("RequestStart", "D"), ("ResponseSent", "D"), ("HandleClose", "D"),
+    ]
+    require([(e["kind_name"], e["request_id"]) for e in events] == expected, "pipeline order")
+    handle = dict(gen=1, slot=101, packed=(1 << 32) | 101)
+    require(all(e["handle"] == handle for e in events), "socket handle changed during pipeline")
+    requests = [e["payload"] for e in events if e["kind_name"] == "RequestStart"]
+    for rid, target, body, request in zip("ABCD", ["first", "second", "third", "fourth"],
+                                          ["", "{}", "", ""], requests, strict=True):
+        method = "POST" if body else "GET"
+        headers = {"X-Request-Id": rid}
+        if body:
+            headers["Content-Length"] = "2"
+        raw = f"{method} /{target} HTTP/1.1\r\n"
+        raw += "".join(f"{k}: {v}\r\n" for k, v in headers.items()) + "\r\n" + body
+        require(request == dict(method=method, path="/" + target, headers=headers,
+                                body=body, raw_len=len(raw)), f"pipeline request {rid}")
+    responses = [e["payload"] for e in events if e["kind_name"] == "ResponseSent"]
+    expected = [
+        dict(reply(2, 18, 1, 3, 3, 0, 3, 3, 3), status=201, body="a"),
+        dict(reply(2, 24, 1, 3, 3, 0, 0, 3, 0), status=202, body="b"),
+        dict(reply(2, 24, 1, 3, 3, 0, 0, 3, 0), body="c"),
+        reply(0, 0, 0, 0, 0, 0, 0, 0, 0),
+    ]
+    require(json.dumps(responses, sort_keys=True) == json.dumps(expected, sort_keys=True),
+            "pipeline replies, per-window copies or allocation lifetimes differ")
+
+
 if __name__ == "__main__":
     verify(Path(sys.argv[1]))
     print("Verified all 268 events across 64 overlapping intervals, slot reuse and overflow.")
+    if len(sys.argv) > 2:
+        verify_pipeline(Path(sys.argv[2]))
+        print("Verified four ordered HTTP exchanges across coalesced and fragmented callbacks.")
