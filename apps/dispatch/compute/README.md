@@ -77,6 +77,20 @@ try {
 
 All three limits default to unrestricted logical sizes. Automatic mode excludes over-budget devices. Forcing one rejects before launch. `prediction.gpuBufferBytes` counts points, ranks, query, count, readback and every reduction level. `prediction.workerPointBytes` counts one partitioned copy of the point map. The CPU budget bounds the two reusable rank arrays per scoring lane. At 24 bytes, the minimum, each step can combine a previous winner and one new point. The same Slime kernel orders every tile. None of these counters includes driver overhead, JS runtime, Wasm linear memory, thread stacks, messages, coordinator reduction or the caller's snapshot. They do not bound process RSS.
 
+Run `node apps/dispatch/compute/verify.mjs --gpu-resources` for the focused Chrome WebGPU audit. The full `--gpu` check includes it. The audit traces actual browser buffer calls on a non-fallback adapter and independently checks the answer for each search. A 100,003-point snapshot fits at exactly 2,806,432 live buffer bytes. At one byte below that limit it must use CPU in automatic mode and reject forced GPU before requesting a device. The audit also checks resident queries, same-size uploads, refusal with a live device, resize and release. Injecting a second result copy must fail the audit even though the winner and the scheduler's 8-byte readback report stay the same.
+
+These observations cover logical live `GPUBuffer.size` values, explicit buffer transfers, mapped ranges and queue synchronization calls in Dispatch. Chrome does not expose physical VRAM residency, internal staging copies or driver memory through these calls. The audit runs outside the timing benchmarks.
+
+Use a fresh path to write a versioned report, then verify it offline with Node.
+
+```sh
+node apps/dispatch/compute/verify.mjs --gpu-resources --resource-report target/dispatch-resources.json
+node apps/dispatch/compute/resource-report.mjs target/dispatch-resources.json
+node apps/dispatch/compute/resource-report.test.mjs target/dispatch-resources.json
+```
+
+`--gpu` also accepts `--resource-report PATH`. Keep the report with the captured source tree and exact `generated/kernel.mjs`, which embeds the WGSL and Wasm used in the run. The verifier needs those files and the fixture definition. It reads the report and local files without launching Chrome or using the network. It checks source and input SHA-256 digests, compares actual upload payload digests against regenerated packed inputs, and recomputes winners, transfers, peak live bytes and budget refusals from the ordered trace. The final command tests rejection of mutated evidence. The report records browser calls and their payloads at the JavaScript boundary. Its source and payload checks detect inconsistency with the fixture and checkout. They do not authenticate who ran Chrome.
+
 ## What the reports cover
 
 The raw benchmark measures prepared snapshots, including the winning rank readback. It records preparation and first-use costs separately, warms 16 searches, then runs the manifest sample count over 16 deterministic queries. The checker independently calculates expected winners and checks the manifest, input and exact bundled module hashes. Keep the full output directory, including the unmodified sample sequence.

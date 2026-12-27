@@ -7,7 +7,18 @@ import {
 import { createDispatch, searchOnce } from "./index.mjs";
 import assert from "node:assert/strict";
 import { browser } from "./browser.mjs";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
+import { createResourceReport, verifyResourceReport } from "./resource-report.mjs";
+
+const gpu = process.argv.includes("--gpu");
+const gpuResources = process.argv.includes("--gpu-resources");
+const reportFlag = process.argv.indexOf("--resource-report");
+const reportPath = reportFlag < 0 ? undefined : process.argv[reportFlag + 1];
+if (reportFlag >= 0) {
+  assert(gpu || gpuResources, "--resource-report requires --gpu or --gpu-resources");
+  assert(reportPath && !reportPath.startsWith("--"), "--resource-report requires a fresh output path");
+  assert.equal(process.argv.lastIndexOf("--resource-report"), reportFlag, "Use --resource-report once");
+}
 // Exercise simultaneous first calls before any scheduler or worker exists.
 const firstPoints = [0xffffffff, 31, 32, 0].map((id) => ({
   id,
@@ -174,22 +185,30 @@ if (process.argv.includes("--web-workers") || process.argv.includes("--gpu")) {
   );
   console.log(await browser(page, files));
 }
-if (process.argv.includes("--gpu")) {
+if (gpu || gpuResources) {
   const page = `<script type=module>
     let result;
     try {
-      const {check, checkLoss} = await import("./checks.mjs");
-      result = {info:(await navigator.gpu.requestAdapter()).info.vendor,...await check("gpu"),loss:await checkLoss()};
+      const {checkResources} = await import("./resource-checks.mjs");
+      result = {observed:await checkResources()};
+      if (${gpu}) {
+        const {check, checkLoss} = await import("./checks.mjs");
+        Object.assign(result, await check("gpu"), {loss:await checkLoss()});
+      }
     } catch(e) { result = {error:e.message,stack:e.stack}; }
     await fetch("/result",{method:"POST", body:JSON.stringify(result)});
   </script>`;
   const files = new Map(
-    ["checks.mjs", "index.mjs", "generated/kernel.mjs"].map((f) => [
+    ["checks.mjs", "resource-checks.mjs", "resource-fixture.mjs", "index.mjs", "generated/kernel.mjs"].map((f) => [
       "/" + f,
       readFileSync(new URL(f, import.meta.url)),
     ]),
   );
-  console.log(await browser(page, files));
+  const { observed, ...checks } = await browser(page, files);
+  const report = createResourceReport(observed, files);
+  const resources = verifyResourceReport(report);
+  if (reportFlag >= 0) writeFileSync(reportPath, JSON.stringify(report, null, 2) + "\n", { flag: "wx" });
+  console.dir({ info: resources.adapter.vendor, resources, ...checks }, { depth: null });
 }
 
 // Moving an input between lanes must not invalidate the scalar timing or
