@@ -156,6 +156,8 @@ def build(binary, case, path, version, *, locked=False):
     if case == DISPATCH:
         artifact = path / "out/dispatch"
         exercise_dispatch(artifact, path)
+        if b"/slime_native_" in artifact.read_bytes():
+            raise AssertionError("Release executable includes a private linker staging path")
     else:
         artifact = path / "out/slime_importer.wasm"
         tests = json.loads(cli(binary, path, "test", ".", "--offline", "--locked", "--fresh",

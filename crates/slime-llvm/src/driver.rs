@@ -468,6 +468,13 @@ pub fn compile_native_staged(
         let is_win = triple.contains("windows") || (triple.is_empty() && cfg!(target_os = "windows"));
         if is_apple {
             cmd.arg("-Wl,-dead_strip");
+            // ld64 emits N_OSO records for archive members with debug info.
+            // Their paths contain the per-link private staging directory,
+            // changing even a locked rebuild and disclosing the build path.
+            // Preserve the complete symbol table for explicit debug builds.
+            if !debug {
+                cmd.arg("-Wl,-S");
+            }
         } else if !is_win {
             cmd.arg("-Wl,--gc-sections");
         }
