@@ -9,6 +9,7 @@ import { promisify } from "node:util";
 import { execFile, execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { copyFileSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { auditUnitImports } from "./receipt_audit.mjs";
 import { SoakTraffic } from "./soak_traffic.mjs";
 import { BURST_SIZE, httpCall } from "./http_client.mjs";
 import { connect } from "node:net";
@@ -25,12 +26,13 @@ function inspectOrderDb(database) {
   try {
     assert.equal(db.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
     assert.equal(db.prepare("PRAGMA journal_mode").get().journal_mode, "wal");
-    const requests = db.prepare("SELECT req_id, payload_hash, outcome FROM requests ORDER BY req_id").all();
+    const requests = db.prepare("SELECT req_id, outcome FROM requests ORDER BY rowid").all();
     const orders = db.prepare("SELECT id, cents FROM orders ORDER BY CAST(id AS INTEGER)").all();
     const ledger = db.prepare("SELECT total FROM ledger WHERE id=1").get();
     assert(ledger, "ledger singleton row missing");
     return {
-      requests: requests.map((r) => r.req_id),
+      receipts: requests,
+      requests: requests.map((r) => r.req_id).sort(),
       orders: orders.map((r) => [r.id, r.cents]),
       total: ledger.total,
     };
@@ -218,13 +220,13 @@ async function testShutdownUnderBurst(work) {
     const spec = externalCmdSpec(`${BIN} --db {db} --port {port} --fault none --capacity 64 --max-connections 128 --timeout-ms 2000`);
     const srv = await launchW5(spec, { database: db });
     let seq = 0;
-    let acked = 0;
+    const replies = new Map();
     const workers = Array.from({ length: 16 }, async () => {
       for (let k = 0; k < 20; k++) {
         const id = String(++seq);
         try {
-          const [st] = await httpCall(srv.port, "/import", { req_id: id, csv: `${id},1` }, { timeoutMs: 2500 });
-          if (st === 200) acked++;
+          const [st, body] = await httpCall(srv.port, "/import", { req_id: id, csv: `${id},1` }, { timeoutMs: 2500 });
+          if (st === 200) replies.set(id, body);
         } catch {
           // expected during SIGTERM drain
         }
@@ -234,11 +236,13 @@ async function testShutdownUnderBurst(work) {
     await srv.stop("SIGTERM");
     await Promise.all(workers);
     const snap = inspectOrderDb(db);
+    const acked = replies.size;
+    const receipts = auditUnitImports(snap, seq, replies);
     assert(snap.total >= acked && snap.total <= seq, `total=${snap.total} acked=${acked} seq=${seq}`);
     assert.equal(snap.orders.length, snap.total);
     assert.equal(snap.requests.length, snap.total);
     console.log(`PASS shutdown_under_burst: acked=${acked} committed=${snap.total} submitted=${seq}`);
-    return { acked, committed: snap.total, submitted: seq, clean_sigterm_exit: 0 };
+    return { acked, receipts, committed: snap.total, submitted: seq, clean_sigterm_exit: 0 };
   } finally {
     process.env = prevEnv;
   }
@@ -274,8 +278,12 @@ async function runSoak(work, durationS = 30) {
         "read", reason.bytesRead, "written", reason.bytesWritten, "last sample", fdSamples.at(-1),
         "local port", reason.localPort, "connect ms", reason.connectMs, "elapsed ms", reason.elapsedMs);
     }
-    const traffic = new SoakTraffic(srv.port, (phase, id, [status]) => {
-      if (status === 200) ok++;
+    const replies = new Map();
+    const traffic = new SoakTraffic(srv.port, (phase, id, [status, body]) => {
+      if (status === 200) {
+        replies.set(id, body);
+        ok++;
+      }
       else if (status === 429 || status === 503 || status === 504) overloadOrAbort++;
       else failure(phase, id, status);
     }, failure);
@@ -335,13 +343,23 @@ async function runSoak(work, durationS = 30) {
         maxConnectMs: Math.max(0, ...bursts.map(b => b.lastConnectMs)),
       };
       console.log("Fresh bursts", JSON.stringify(connectionStats));
-      if (unexpected && extrasPath) {
+      let receipts, auditError;
+      try {
+        assert.equal(replies.size, ok, "duplicate acknowledgement");
+        receipts = auditUnitImports(snap, traffic.seq, replies);
+        console.log("Durable receipts", JSON.stringify(receipts));
+      } catch (error) {
+        auditError = error;
+      }
+      if ((unexpected || auditError) && extrasPath) {
         // Keep failed evidence separate from input accepted by run_paired_bench.
-        const report = { pid: srv.pid, port: srv.port, connectionStats, bursts, failures, fdSamples };
+        const report = { pid: srv.pid, port: srv.port, connectionStats, bursts, failures, fdSamples,
+          receipts, auditError: auditError?.message };
         const failed = extrasPath + ".failures.json";
         writeFileSync(failed, JSON.stringify(report, null, 2) + "\n", { flag: "wx" });
         console.error("Failed W5 requests", failed);
       }
+      if (auditError) throw auditError;
       assert.equal(unexpected, 0, `unexpected soak errors: ${unexpected} ${JSON.stringify(Object.fromEntries(errors))}`);
       assert.equal(traffic.partialWrites, 8 * Math.floor(traffic.cycles / 5));
       assert.equal(bursts.length, Math.floor(traffic.cycles / 10));
@@ -352,6 +370,7 @@ async function runSoak(work, durationS = 30) {
       console.log(`PASS soak_${durationS}s: ok=${ok} overload_or_abort=${overloadOrAbort} unexpected=${unexpected} rss_w1=${w1} rss_w2=${w2} growth=${growthPct.toFixed(2)}% fd_start=${fdStart} fd_final=${finalFds}`);
       return {
         bursts: connectionStats,
+        receipts,
         duration_s: durationS,
         warmup_s: warmupMs / 1000,
         prewarm_rows: prewarmRows,

@@ -71,3 +71,19 @@ test("W5 exercises the full traffic mix and reports a failed burst request exact
   assert.equal(traffic.bursts[0].fresh, 80);
   assert.equal(traffic.bursts[0].firstId, 161);
 });
+
+test("reopening W5 checks acknowledged IDs and both receipts even when totals balance", async () => {
+  const { auditUnitImports } = await import("./receipt_audit.mjs");
+  const receipt = (req_id, total_cents) =>
+    JSON.stringify({ req_id, decisions: [1], total_cents });
+  const snap = {
+    receipts: [{ req_id: "3", outcome: receipt("3", "1") }, { req_id: "1", outcome: receipt("1", "2") }],
+    orders: [["1", 1], ["3", 1]], total: 2,
+  };
+  const replies = new Map([["1", receipt("1", "2")]]);
+  assert.deepEqual(auditUnitImports(snap, 3, replies), { checked: 1, committed: 2, unacknowledged: 1 });
+  assert.throws(() => auditUnitImports(snap, 3, new Map([["2", receipt("2", "1")]])), /missing after/);
+  assert.throws(() => auditUnitImports(snap, 3, new Map([["1", receipt("1", "1")]])), /wrong HTTP/);
+  assert.throws(() => auditUnitImports({ ...snap, receipts: snap.receipts.toReversed() }, 3, replies), /wrong stored/);
+  assert.throws(() => auditUnitImports({ ...snap, orders: [["1", 2], ["3", 0]] }, 3, replies), /altered order/);
+});
