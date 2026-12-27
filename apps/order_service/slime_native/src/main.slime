@@ -1324,7 +1324,10 @@ fn run_writer(
                         }
                         let _ = conn.set_busy_deadline(first_dl)
                         let mut pending_replies: Vec<WriterReply> = Vec.new()
-                        let mut staged = 0u32
+                        // Job slots remain reserved until the reactor consumes a
+                        // reply. Track exactly the members whose writes can commit.
+                        let mut staged_jobs = 0u64
+                        let mut staged_deadline = max_dl
                         let mut batch_failed_storage = false
 
                         // Collect consecutive queued imports only in normal mode (fault_mode == 0).
@@ -1386,7 +1389,8 @@ fn run_writer(
                                         if st_v >= 400u32 { rep_close = true }
                                         if rcode == 0u32 {
                                             if use_sp && !savepoint_ok(stmt_sp_rel, max_dl) { batch_failed_storage = true }
-                                            staged = staged + 1u32
+                                            staged_jobs = staged_jobs | (1u64 << cur.job_slot)
+                                            if cur.deadline_ns < staged_deadline { staged_deadline = cur.deadline_ns }
                                             pending_replies.push(WriterReply { conn_slot: cur.conn_slot, conn_gen: cur.conn_gen, job_slot: cur.job_slot, status: st_v, body: bd_copy, close_after: rep_close })
                                         } else if rcode == 1u32 || rcode == 3u32 {
                                             if use_sp && (!savepoint_ok(stmt_sp_rb, max_dl) || !savepoint_ok(stmt_sp_rel, max_dl)) {
@@ -1406,13 +1410,18 @@ fn run_writer(
                             fault_pause_at(db_base.as_str())
                         }
                         let _ = conn.set_busy_deadline(first_dl)
-                        if batch_failed_storage || staged == 0u32 {
+                        // A disconnect can arrive after the last SQL statement.
+                        // Later receipts depend on earlier totals, so a cancelled
+                        // member invalidates the entire uncommitted batch.
+                        let cancelled = staged_jobs != 0u64 && (Clock.is_expired(staged_deadline) || (cancel_mask.load() & staged_jobs) != 0u64)
+                        if batch_failed_storage || staged_jobs == 0u64 || cancelled {
                             match tx.rollback() { Ok(_) => {}, Err(_) => { batch_failed_storage = true } }
-                            if batch_failed_storage {
+                            if batch_failed_storage || cancelled {
+                                let reason = if batch_failed_storage { "storage_unavailable" } else { "batch_cancelled" }
                                 while pending_replies.len() > 0usize {
                                     match pending_replies.pop() {
                                         Some(p) => {
-                                            let _ = reply_ch.send_wait(WriterReply { conn_slot: p.conn_slot, conn_gen: p.conn_gen, job_slot: p.job_slot, status: 503u32, body: err_body("storage_unavailable"), close_after: true }, max_dl)
+                                            let _ = reply_ch.send_wait(WriterReply { conn_slot: p.conn_slot, conn_gen: p.conn_gen, job_slot: p.job_slot, status: 503u32, body: err_body(reason), close_after: true }, max_dl)
                                         },
                                         None => {},
                                     }
