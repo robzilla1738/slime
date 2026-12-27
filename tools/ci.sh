@@ -268,6 +268,7 @@ if [ "$RUNTIME_ONLY" -eq 0 ]; then
 fi
 
 run_step "runtime-web: self_test.mjs" node runtime/slime-rt-web/self_test.mjs
+run_step "runtime-web: test_stage.mjs" node runtime/slime-rt-web/test_stage.mjs
 run_step "runtime-web: test_app_bundle.mjs" node runtime/slime-rt-web/test_app_bundle.mjs
 run_step "runtime-c: clang/gcc/C++17/freestanding/ASan+UBSan" run_c_suite
 run_step "runtime-native: clang/gcc/ASan+UBSan/PPM+PNG+WAV/streams" run_native_suite

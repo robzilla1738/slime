@@ -290,6 +290,31 @@ function curtain(v, w, h) {
   return svg;
 }
 
+/**
+ * The fingers on the glass, and the mouse button. Browsers number fingers as
+ * they like: iPhones use numbers so large that some come out negative. The
+ * program gets small numbers of our own, always above zero.
+ */
+export function createFingers() {
+  let all = [], count = 0;
+  const find = id => all.find(f => f.id === id && !(f.phase & 2));
+  const lift = f => { if (f) f.phase |= 2; };
+  return {
+    /** Phase 1: came down since the last picture; 2: went up; 3: both. */
+    press(id, x, y) { lift(find(id)); count = count % 9999 + 1; all.push({ id, n: count, x, y, phase: 1 }); },
+    move(id, x, y) { const f = find(id); if (f) { f.x = x; f.y = y; } },
+    lift(id) { lift(find(id)); },
+    /** The page says how many fingers are really down: older ones were missed. */
+    keep(many) { const down = all.filter(f => !(f.phase & 2)); if (many < 2) down.slice(0, down.length - many).forEach(lift); },
+    clear() { all = []; },
+    /** Write number, place and phase of each into `out`, four values a finger. */
+    take(out, at, most) {
+      all.slice(0, most).forEach((f, k) => out.set([f.n, f.x, f.y, f.phase], at + 4 * k));
+      all = all.filter(f => !(f.phase & 2)); all.forEach(f => { f.phase = 0; });
+    },
+  };
+}
+
 /** Run a Slime application in the page. `opts` holds wasm bytes, WGSL and the manifest. */
 export async function runStage(page) {
   const first = {};
@@ -329,7 +354,7 @@ async function start({ wasm, wgsl, manifest, name, canvas, edge, tell }, first) 
   const player = createPlayer(dev, module, manifest, format, () => ctx.getCurrentTexture());
 
   // ---- input
-  const down = new Uint8Array(KEYS.length), hit = new Uint8Array(KEYS.length), pointers = new Map();
+  const down = new Uint8Array(KEYS.length), hit = new Uint8Array(KEYS.length), fingers = createFingers();
   let touch = matchMedia("(pointer: coarse)").matches ? 1 : 0, wheel = 0, away = 0, mx = -1, my = -1, moved = 0;
   addEventListener("keydown", e => {
     if (e.metaKey || e.altKey || (e.ctrlKey && e.code !== "ControlLeft")) return;
@@ -339,14 +364,13 @@ async function start({ wasm, wgsl, manifest, name, canvas, edge, tell }, first) 
     down[k] = 1; if (!e.repeat) hit[k] = 1;
   });
   addEventListener("keyup", e => { const k = KEYS.indexOf(e.code); if (k >= 0) down[k] = 0; });
-  const id = e => e.pointerId % 100000;
-  addEventListener("pointerdown", e => { e.preventDefault(); focus(); wake(); touch = e.pointerType === "mouse" ? 0 : 1; if (e.button === 0) pointers.set(id(e), { x: e.clientX, y: e.clientY, phase: 1 }); });
-  addEventListener("pointermove", e => { mx = e.clientX; my = e.clientY; moved = 1; const p = pointers.get(id(e)); if (p) { p.x = mx; p.y = my; } });
-  for (const t of ["pointerup", "pointercancel"]) addEventListener(t, e => { wake(); const p = pointers.get(id(e)); if (p) p.phase |= 2; });
+  addEventListener("pointerdown", e => { e.preventDefault(); focus(); wake(); touch = e.pointerType === "mouse" ? 0 : 1; if (e.button === 0) fingers.press(e.pointerId, mx = e.clientX, my = e.clientY); });
+  addEventListener("pointermove", e => { mx = e.clientX; my = e.clientY; moved = 1; fingers.move(e.pointerId, mx, my); });
+  for (const t of ["pointerup", "pointercancel"]) addEventListener(t, e => { wake(); fingers.lift(e.pointerId); });
   addEventListener("wheel", e => { wheel += Math.sign(e.deltaY); }, { passive: true });
   for (const t of ["contextmenu", "selectstart", "dragstart", "gesturestart"]) addEventListener(t, e => e.preventDefault());
-  for (const t of ["touchstart", "touchmove", "touchend"]) document.addEventListener(t, e => e.preventDefault(), { passive: false });
-  const leave = () => { down.fill(0); pointers.clear(); away = 1; };
+  for (const t of ["touchstart", "touchmove", "touchend", "touchcancel"]) document.addEventListener(t, e => { if (e.cancelable) e.preventDefault(); if (t !== "touchmove") fingers.keep(e.touches.length); }, { passive: false });
+  const leave = () => { down.fill(0); fingers.clear(); away = 1; };
   addEventListener("blur", leave);
   document.addEventListener("visibilitychange", () => { if (document.hidden) { leave(); audio?.suspend(); } else audio?.resume(); });
   // A frame's policy may forbid gamepads, which throws.
@@ -390,11 +414,7 @@ async function start({ wasm, wgsl, manifest, name, canvas, edge, tell }, first) 
       parseFloat(css.paddingLeft), parseFloat(css.paddingTop), parseFloat(css.paddingRight), parseFloat(css.paddingBottom),
       touch, player.waiting, flight, gpu, cpu, away, wheel, mx, my, moved, g ? 1 : 0]);
     if (g) { input.set(g.axes.slice(0, 4), 20); g.buttons.slice(0, 17).forEach((b, k) => { input[24 + k] = b.value; }); }
-    let n = 0;
-    for (const [key, p] of pointers) {
-      if (n < TOUCHES) input.set([key + 1, p.x, p.y, p.phase], 48 + 4 * n++);
-      if (p.phase & 2) pointers.delete(key); else p.phase = 0;
-    }
+    fingers.take(input, 48, TOUCHES);
     input.set(down, 96); input.set(hit, 160);
     hit.fill(0); last = now; away = wheel = moved = 0; list[0] = 0;
     x.stage_frame(state, inp.at, inp.n, vert.at, index.ref, dyn.ref, land.ref, cmd.ref, voice.ref);
