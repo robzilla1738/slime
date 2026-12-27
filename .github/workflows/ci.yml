@@ -222,9 +222,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: Install LLVM 23 and LLD
+      - name: Install LLVM 23, LLD and OpenSSL 3
         run: |
-          brew install llvm@23 lld
+          brew install llvm@23 lld openssl@3
+          openssl_bin="$(brew --prefix openssl@3)/bin"
+          "$openssl_bin/openssl" version | grep '^OpenSSL 3\.'
+          echo "$openssl_bin" >> "$GITHUB_PATH"
           echo "/opt/homebrew/opt/llvm@23/bin" >> "$GITHUB_PATH"
           echo "/opt/homebrew/opt/lld/bin" >> "$GITHUB_PATH"
           llvm_version="$(/opt/homebrew/opt/llvm@23/bin/llc --version)"
@@ -580,6 +583,36 @@ jobs:
         with:
           node-version: 24
       - uses: ilammy/msvc-dev-cmd@v1
+      - name: Verify Windows installer with an offline ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $fixture = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString("N"))
+          $destination = Join-Path $fixture "install"
+          $payload = Join-Path $fixture "bin"
+          New-Item -ItemType Directory -Path $payload -Force | Out-Null
+          Set-Content "$payload/slime.exe" "fixture"
+          $zip = Join-Path $fixture "slime-0.0.8-windows-x86_64.zip"
+          Compress-Archive -LiteralPath $payload -DestinationPath $zip
+          (Get-FileHash $zip).Hash | Set-Content "$zip.sha256"
+          function Invoke-WebRequest([switch]$UseBasicParsing, $Uri, $OutFile) {
+            Copy-Item -LiteralPath (Join-Path $fixture ([IO.Path]::GetFileName($Uri))) -Destination $OutFile
+          }
+          $options = @{InstallDir = $destination; NoPath = $true}
+          try {
+            & ./tools/dist/install.ps1 @options
+            throw "Expected unavailable target diagnostic"
+          } catch {
+            if ($_.Exception.Message -notlike "*no official windows-x86_64*") { throw }
+          }
+          & ./tools/dist/install.ps1 @options -BaseUrl "https://fixture.invalid"
+          try {
+            & ./tools/dist/install.ps1 @options -BaseUrl "https://fixture.invalid"
+            throw "Overwrite was allowed"
+          } catch {
+            if ($_.Exception.Message -notlike "*Refusing to overwrite*") { throw }
+          }
+          if ((Get-Content "$destination/bin/slime.exe") -ne "fixture") { throw "Install changed" }
       - name: Install LLVM
         run: |
           choco install -y llvm

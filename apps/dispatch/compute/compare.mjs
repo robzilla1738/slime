@@ -4,7 +4,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { browser } from "./browser.mjs";
 
 async function compare(createDispatch, plan) {
-  const modes = ["cpu", "gpu", "auto"];
+  const modes = [...plan.forced, "auto"];
   const rows = [];
   let seed = plan.seed;
   function random() {
@@ -43,7 +43,10 @@ async function compare(createDispatch, plan) {
     for (const residency of ["resident", "stream"]) {
       const runners = {};
       try {
-        for (const mode of modes) runners[mode] = await createDispatch();
+        for (const mode of modes)
+          runners[mode] = await createDispatch({
+            autoWorkers: plan.forced.includes("workers"),
+          });
         const a = dataset(n);
         // Alternate two maps with a changed first point for a forced full upload.
         const b = residency === "stream" ? a.slice() : a;
@@ -61,7 +64,7 @@ async function compare(createDispatch, plan) {
           };
           const reference = oracle(block & 1 ? b : a, query);
           const order = modes.slice();
-          for (let i = 2; i > 0; i--) {
+          for (let i = order.length - 1; i > 0; i--) {
             const j = random() % (i + 1);
             [order[i], order[j]] = [order[j], order[i]];
           }
@@ -85,6 +88,15 @@ async function compare(createDispatch, plan) {
               r.uploadBytes !== (a === b ? 16 : 16 + n * 20)
             )
               throw Error("Unexpected forced GPU residency");
+            if (mode === "workers" && block >= 0) {
+              const lanes = Math.min(4, n);
+              if (
+                r.workerCount !== lanes ||
+                r.workerInputBytes !== lanes * 16 + (a === b ? 0 : n * 20) ||
+                r.workerOutputBytes !== lanes * 8
+              )
+                throw Error("Unexpected forced worker residency");
+            }
             rows.push({ n, residency, block, mode, query, ...r });
           }
         }
@@ -95,6 +107,7 @@ async function compare(createDispatch, plan) {
   }
   const info = (await navigator.gpu.requestAdapter()).info;
   return {
+    nextSeed: seed,
     runtime: navigator.userAgent,
     vendor: info.vendor,
     architecture: info.architecture,
@@ -109,7 +122,7 @@ function median(samples) {
 }
 
 // Resample whole blocks to keep identical queries paired across backends.
-function interval(cpu, gpu, auto, seed) {
+function interval(forced, auto, seed) {
   const ratios = [];
   const indexes = Array(auto.length);
   for (let draw = 0; draw < 2000; draw++) {
@@ -118,7 +131,7 @@ function interval(cpu, gpu, auto, seed) {
       indexes[i] = Math.floor((seed / 4294967296) * auto.length);
     }
     const sample = (values) => median(indexes.map((i) => values[i].elapsedMs));
-    const baseline = Math.min(sample(cpu), sample(gpu));
+    const baseline = Math.min(...forced.map(sample));
     if (!baseline) return null;
     ratios.push(sample(auto) / baseline);
   }
@@ -132,7 +145,7 @@ function summarize(rows, plan) {
     for (const residency of ["resident", "stream"]) {
       const all = rows.filter((r) => r.n === n && r.residency === residency);
       const matches = all.filter((r) => r.block >= 0);
-      for (const mode of ["cpu", "gpu", "auto"]) {
+      for (const mode of [...plan.forced, "auto"]) {
         const samples = all.filter((r) => r.mode === mode);
         if (
           samples.length !== plan.blocks + plan.warmup ||
@@ -150,7 +163,7 @@ function summarize(rows, plan) {
       const cpu = ms("cpu"),
         gpu = ms("gpu"),
         auto = ms("auto");
-      const fastest = Math.min(cpu, gpu);
+      const fastest = Math.min(...plan.forced.map(ms));
       const ratio = fastest > 0 ? auto / fastest : null;
       const meaningful = fastest >= plan.timerFloorMs;
       cells.push({
@@ -159,18 +172,16 @@ function summarize(rows, plan) {
         cpu,
         gpu,
         auto,
+        workers: plan.forced.includes("workers") ? ms("workers") : null,
         ratio,
         meaningful,
         autoStartupMs: all.find((r) => r.mode === "auto").elapsedMs,
         ratio95:
           meaningful && !plan.smoke
-            ? interval(
-                byMode("cpu"),
-                byMode("gpu"),
-                byMode("auto"),
-                plan.seed ^ n,
-              )
+            ? interval(plan.forced.map(byMode), byMode("auto"), plan.seed ^ n)
             : null,
+        workerSelections: byMode("auto").filter((r) => r.backend === "workers")
+          .length,
         gpuSelections: byMode("auto").filter((r) => r.backend === "gpu").length,
         fallbacks: all.filter(
           (r) =>
@@ -192,7 +203,7 @@ function summarize(rows, plan) {
         ? "pass"
         : "miss";
   const sum = (mode) => cells.reduce((total, c) => total + c[mode], 0);
-  const fixed = Math.min(sum("cpu"), sum("gpu"));
+  const fixed = Math.min(...plan.forced.map(sum));
   return {
     cells,
     withinTenPercent: fraction,
@@ -205,8 +216,11 @@ function summarize(rows, plan) {
 const smoke = process.argv.includes("--smoke");
 const out = process.argv[2];
 if (!out || out.startsWith("-"))
-  throw Error("node compare.mjs OUTPUT.json [--smoke]");
+  throw Error("node compare.mjs OUTPUT.json [--smoke] [--workers]");
 const plan = {
+  forced: process.argv.includes("--workers")
+    ? ["cpu", "gpu", "workers"]
+    : ["cpu", "gpu"],
   smoke,
   seed: smoke ? 0x597181ef : 0x23a5c08b,
   blocks: smoke ? 3 : 30,
@@ -225,16 +239,29 @@ const files = new Map(
 const digests = Object.fromEntries(
   [...files].map(([k, v]) => [k, createHash("sha256").update(v).digest("hex")]),
 );
-const page = `<script type=module>
+// Each count gets its own browser. A terminated worker may retain its Wasm
+// address space until GC. Carry the RNG across processes so the ordered
+// corpus and paired mode permutations remain exactly reproducible.
+let seed = plan.seed;
+let result;
+for (const n of plan.counts) {
+  const subset = { ...plan, seed, counts: [n] };
+  const page = `<script type=module>
 let data;
 try {
   const {createDispatch}=await import("./index.mjs");
-  data=await (${compare.toString()})(createDispatch,${JSON.stringify(plan)});
+  data=await (${compare.toString()})(createDispatch,${JSON.stringify(subset)});
 } catch(e){data={error:e.message,stack:e.stack};}
 await fetch("/result",{method:"POST",body:JSON.stringify(data)});
 </script>`;
-const result = await browser(page, files);
-if (!result.isolated) throw Error("High-resolution timers unavailable");
+  const { nextSeed, rows, ...host } = await browser(page, files);
+  if (!host.isolated) throw Error("High-resolution timers unavailable");
+  seed = nextSeed;
+  result ??= { ...host, rows: [] };
+  if (Object.keys(host).some((k) => result[k] !== host[k]))
+    throw Error("Browser or device changed during comparison");
+  result.rows.push(...rows);
+}
 const summary = summarize(result.rows, plan);
 writeFileSync(
   out,

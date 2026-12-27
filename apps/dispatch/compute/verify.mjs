@@ -89,3 +89,28 @@ if (process.argv.includes("--gpu")) {
   );
   console.log(await browser(page, files));
 }
+
+// Moving an input between lanes must not invalidate the scalar timing or
+// use a cold thread startup to predict steady-state uploads.
+if (!globalThis.navigator?.gpu) {
+  const selector = await createDispatch({ workers: 2, autoWorkers: true });
+  try {
+    const points = Array.from({ length: 4096 }, (_, id) => ({ ...p, id }));
+    const a = selector.prepare(points);
+    const b = selector.prepare(points.slice().reverse());
+    const scalar = await selector.search(a, q);
+    const cold = await selector.search(a, q);
+    const resident = await selector.search(a, q);
+    const upload = await selector.search(b, q);
+    const next = await selector.search(a, q);
+    assert.equal(cold.startedWorkerPool, true);
+    assert.equal(resident.prediction.cpuMs, scalar.computeMs);
+    assert.equal(resident.workerInputBytes, 32);
+    assert.equal(upload.prediction.workersMs, null);
+    assert.equal(upload.workerInputBytes, points.length * 20 + 32);
+    assert.equal(next.prediction.workersMs, upload.computeMs);
+    assert.equal(next.id, 0);
+  } finally {
+    await selector.destroy();
+  }
+}

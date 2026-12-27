@@ -1,5 +1,5 @@
 #!/bin/sh
-# 1-command POSIX installer for Slime (macOS arm64/x86_64, Linux arm64/x86_64).
+# Slime toolchain installer. Custom release mirrors may provide additional targets.
 # Usage: curl -fsSL https://github.com/robzilla1738/slime/releases/download/v0.0.8/install.sh | sh
 set -eu
 
@@ -21,6 +21,20 @@ case "${os}_${arch}" in
     ;;
 esac
 
+case "${VERSION}:${target}" in
+  0.0.8:macos-x86_64|0.0.8:linux-arm64)
+    if [ -z "${SLIME_DOWNLOAD_BASE:-}" ]; then
+      echo "Slime v${VERSION} has no official ${target} toolchain. Release hosts are macos-arm64 and linux-x86_64. Build from source or set SLIME_DOWNLOAD_BASE to a trusted mirror with this target." >&2
+      exit 1
+    fi
+    ;;
+esac
+
+if [ -e "$INSTALL_DIR" ] || [ -L "$INSTALL_DIR" ] || [ -e "$BIN_DIR/slime" ] || [ -L "$BIN_DIR/slime" ]; then
+  echo "Refusing to overwrite $INSTALL_DIR or $BIN_DIR/slime. Choose a new SLIME_INSTALL_DIR and an unused link in SLIME_BIN_DIR." >&2
+  exit 1
+fi
+
 archive="slime-${VERSION}-${target}.tar.gz"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
@@ -38,9 +52,17 @@ else
   exit 1
 fi
 
-mkdir -p "$INSTALL_DIR" "$BIN_DIR"
-tar -xzf "${tmp}/${archive}" -C "$INSTALL_DIR" --strip-components=1
-ln -sf "${INSTALL_DIR}/bin/slime" "${BIN_DIR}/slime"
+mkdir "$tmp/staged"
+tar -xzf "${tmp}/${archive}" -C "$tmp/staged" --strip-components=1
+if [ ! -f "$tmp/staged/bin/slime" ] || [ ! -x "$tmp/staged/bin/slime" ]; then
+  echo "Invalid $archive: missing executable bin/slime" >&2
+  exit 1
+fi
+
+mkdir -p "$(dirname "$INSTALL_DIR")" "$BIN_DIR"
+mkdir "$INSTALL_DIR"
+cp -Rp "$tmp/staged/." "$INSTALL_DIR/"
+ln -s "$(cd "$INSTALL_DIR" && pwd -P)/bin/slime" "$BIN_DIR/slime"
 
 echo "Installed Slime ${VERSION} to ${INSTALL_DIR} (linked ${BIN_DIR}/slime)."
 case ":${PATH}:" in

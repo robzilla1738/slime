@@ -351,12 +351,20 @@ export async function createDispatch({
     if (destroyed) throw Error("Dispatch destroyed");
     const transfers = { uploadBytes: 0, readbackBytes: 0 };
     const n = data.length / 5;
-    const bucket =
-      Math.ceil(Math.log2(n)) +
-      (gpu?.contains(data) ? ":resident" : ":upload") +
-      (autoWorkers && pool?.contains(data) ? ":worker-resident" : "");
-    if (!timings.has(bucket)) timings.set(bucket, {});
-    const samples = timings.get(bucket);
+    // Residency belongs to each backend. Moving a map to the GPU says
+    // nothing about the CPU cost or the map already loaded in a worker.
+    const size = Math.ceil(Math.log2(n));
+    const gpuKey = gpu?.contains(data) ? "gpuResident" : "gpuUpload";
+    const workerKey = pool?.contains(data) ? "workerResident" : "workerUpload";
+    const bucket = size + ":" + gpuKey + (autoWorkers ? ":" + workerKey : "");
+    if (!timings.has(size)) timings.set(size, {});
+    const history = timings.get(size);
+    const keys = { cpu: "cpu", gpu: gpuKey, workers: workerKey };
+    const samples = {
+      cpu: history.cpu,
+      gpu: history[gpuKey],
+      workers: history[workerKey],
+    };
     const rejected = {};
     const now = performance.now();
     if (!globalThis.navigator?.gpu) rejected.gpu = "WebGPU unavailable";
@@ -390,7 +398,7 @@ export async function createDispatch({
         const fastest = eligible.reduce((a, b) =>
           samples[b] < samples[a] ? b : a,
         );
-        const last = eligible.includes(samples.last) ? samples.last : fastest;
+        const last = eligible.includes(history.last) ? history.last : fastest;
         backend = samples[fastest] < samples[last] * 0.9 ? fastest : last;
         reason = "measured batch cost";
       }
@@ -399,6 +407,7 @@ export async function createDispatch({
     let rank;
     let started = performance.now();
     let calibrating = false;
+    const startingPool = backend === "workers" && !pool;
     if (backend === "gpu") {
       try {
         if (!gpu) {
@@ -426,6 +435,7 @@ export async function createDispatch({
         rank = await pool.run(data, uniform, transfers);
         workerRetryAfter = 0;
       } catch (error) {
+        pool = null;
         timings.clear();
         workerRetryAfter = performance.now() + 1000;
         if (mode === "workers") throw error;
@@ -438,12 +448,14 @@ export async function createDispatch({
     if (destroyed) throw Error("Dispatch destroyed");
     const elapsedMs = performance.now() - start;
     const computeMs = performance.now() - started;
-    if (mode === "auto") {
-      samples[backend] =
+    // Report cold startup, but never let thread and Wasm initialization
+    // stand in for the cost of sending data to an existing pool.
+    if (mode === "auto" && !startingPool) {
+      history[keys[backend]] =
         samples[backend] === undefined
           ? computeMs
           : samples[backend] * 0.75 + computeMs * 0.25;
-      samples.last = backend;
+      history.last = backend;
     }
     const [distance, id] = rank;
     return {
@@ -453,6 +465,7 @@ export async function createDispatch({
       elapsedMs,
       computeMs,
       initializedGPU: calibrating,
+      startedWorkerPool: startingPool,
       prediction,
       reason,
       ...transfers,
