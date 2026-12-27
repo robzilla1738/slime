@@ -9,7 +9,7 @@ const read = name => readFileSync(new URL(name, import.meta.url));
 const pins = JSON.parse(read("../../v06/f100/pins.json"));
 assert.deepEqual(sources(), pins.sources);
 
-function stats(values) {
+export function stats(values) {
   const sorted = values.toSorted((a,b) => a - b);
   const at = percentile => sorted[Math.ceil(sorted.length * percentile / 100) - 1];
   return {count: sorted.length, p50: at(50), p95: at(95), max: sorted.at(-1)};
@@ -20,7 +20,7 @@ function duration(value) {
   return value;
 }
 
-export function verify(lines, compiler) {
+export function verify(lines, compiler, bridgeFile = new URL("../../../target/slime_editor/descriptor.node", import.meta.url)) {
   const header = lines[0], summary = lines.at(-1);
   assert.equal(header.compiler, compiler);
   assert.equal(header.driver, digest(read("../../v06/editor-save.mjs")));
@@ -29,7 +29,7 @@ export function verify(lines, compiler) {
   assert.equal(typeof handoff, "boolean");
   if (handoff) assert.equal(header.platform, "darwin");
   assert.equal(header.launcherHash, handoff ? digest(read("../../../apps/slime_editor/watch.mjs")) : null);
-  assert.equal(header.bridge, handoff ? digest(read("../../../target/slime_editor/descriptor.node")) : null);
+  assert.equal(header.bridge, handoff ? digest(readFileSync(bridgeFile)) : null);
   let adopted = 0;
   assert([40, 1000].includes(n) && Number.isSafeInteger(rounds) && rounds > 0);
   assert.equal(lines.length, rounds * 5 + 2);

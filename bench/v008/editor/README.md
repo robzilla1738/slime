@@ -206,3 +206,42 @@ For the 1,000-route fixture with at least 50 rounds, a missed 20 ms comment
 or 30 ms private-edit p95 exits nonzero. Shorter checks and the 40-route
 development fixture report a null budget verdict. A single run cannot
 satisfy the roadmap's independent observations or confidence intervals.
+
+## Compare macOS descriptor handoff
+
+Build the [editor and optional add-on](../../../apps/slime_editor/README.md#pair-the-editor-with-a-disk-watcher-on-macos).
+Use the same release binary and driver for every trial. Keep the host idle
+and the output directory fresh. Run the four trials sequentially.
+
+```fish
+set bin target/release/slime
+set out (mktemp -d target/editor-compare.XXXXXX)
+node bench/v008/editor/descriptor.test.mjs $bin
+node bench/v06/editor-save.mjs $bin 1000 50 > $out/disk1.jsonl
+node bench/v06/editor-save.mjs $bin 1000 50 --handoff > $out/paired1.jsonl
+node bench/v06/editor-save.mjs $bin 1000 50 --handoff > $out/paired2.jsonl
+node bench/v06/editor-save.mjs $bin 1000 50 > $out/disk2.jsonl
+node bench/v008/editor/verify-save.test.mjs $bin $out/paired1.jsonl
+node bench/v008/editor/compare-saves.mjs $bin $out
+```
+
+The comparison checks all four input hashes against their binaries,
+fixture and source, requires distinct workspaces and verifies adoption for
+every changed save on the paired path. It recomputes nearest-rank p95
+from individual observations in each group. It exits nonzero if any run
+misses either latency budget. To recheck a saved bundle, pass its exact
+`descriptor.node` as the third argument after the binary and log directory.
+The verifier reads the binary files for hashing and never loads them.
+
+The optional transport uses the watcher's stdin for a private Unix datagram
+socket and sets `SLIME_WATCH_DESCRIPTORS=1` only on that process.
+The protocol is one byte `S` and one file descriptor via `SCM_RIGHTS`.
+It never carries edits or commands. Only macOS check watchers opt in.
+The explicit `--stdin` check protocol, test watcher and live reload stay
+separate. A full channel drops the offer and never retries a save. The
+watcher considers up to eight offers per replacement scan. Normal file
+identity, byte and package checks determine the result in both modes.
+
+The small macOS CI test requires every changed file to use the channel
+with `--require-handoff`. Missing acquisition falls back safely for users
+but fails that specific test. CI retains the standalone save test.
