@@ -166,6 +166,31 @@ function summarize(rows, plan) {
       const fastest = Math.min(...plan.forced.map(ms));
       const ratio = fastest > 0 ? auto / fastest : null;
       const meaningful = fastest >= plan.timerFloorMs;
+      // The warmup represents eight real queries, including cold initialization.
+      // Estimate payback relative to a caller pinning the fastest steady path.
+      const fastestMode = plan.forced.find((mode) => ms(mode) === fastest);
+      const warmMs = (mode) =>
+        all
+          .filter((r) => r.mode === mode && r.block < 0)
+          .reduce((sum, r) => sum + r.elapsedMs, 0);
+      const premium = warmMs("auto") - warmMs(fastestMode);
+      const calibrations = all.filter(
+        (r) => r.mode === "auto" && r.reason === "calibration",
+      );
+      const cost = {
+        fastestMode,
+        autoWarmupMs: warmMs("auto"),
+        forcedWarmupMs: warmMs(fastestMode),
+        calibrationQueries: calibrations.length,
+        calibrationMs: calibrations.reduce((sum, r) => sum + r.elapsedMs, 0),
+        extraQueriesToRecover: !meaningful
+          ? null
+          : premium <= 0
+            ? 0
+            : auto < fastest
+              ? Math.ceil(premium / (fastest - auto))
+              : null,
+      };
       cells.push({
         n,
         residency,
@@ -175,6 +200,7 @@ function summarize(rows, plan) {
         workers: plan.forced.includes("workers") ? ms("workers") : null,
         ratio,
         meaningful,
+        cost,
         autoStartupMs: all.find((r) => r.mode === "auto").elapsedMs,
         ratio95:
           meaningful && !plan.smoke
@@ -216,13 +242,24 @@ function summarize(rows, plan) {
 const smoke = process.argv.includes("--smoke");
 const out = process.argv[2];
 if (!out || out.startsWith("-"))
-  throw Error("node compare.mjs OUTPUT.json [--smoke] [--workers]");
+  throw Error("node compare.mjs OUTPUT.json [--smoke] [--workers] [--seed=N]");
+const requested = process.argv.find((arg) => arg.startsWith("--seed="));
+if (
+  requested &&
+  (!/^--seed=[0-9]+$/.test(requested) ||
+    Number(requested.slice(7)) > 0xffffffff)
+)
+  throw Error("Expected unsigned 32-bit seed");
 const plan = {
   forced: process.argv.includes("--workers")
     ? ["cpu", "gpu", "workers"]
     : ["cpu", "gpu"],
   smoke,
-  seed: smoke ? 0x597181ef : 0x23a5c08b,
+  seed: requested
+    ? Number(requested.slice(7))
+    : smoke
+      ? 0x597181ef
+      : 0x23a5c08b,
   blocks: smoke ? 3 : 30,
   warmup: 8,
   timerFloorMs: 0.025,

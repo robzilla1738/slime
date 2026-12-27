@@ -199,3 +199,52 @@ export async function checkAutoWorkers(factory = createDispatch) {
     await d.destroy();
   }
 }
+
+// Cross-tile ties, a partial tail and all-rejected input must reduce exactly
+// even with only two Rank slots and one output slot per scalar lane.
+export async function checkBudgets(factory = createDispatch) {
+  const d = await factory({
+    maxCpuRankBytes: 24,
+    maxGpuBufferBytes: 0,
+    maxWorkerPointBytes: 0,
+    autoWorkers: true,
+  });
+  const query = { x: 0, y: 0, radius: 10 };
+  const points = Array.from({ length: 37 }, (_, i) => ({
+    id: 37 - i,
+    x: 5,
+    y: 0,
+    capacity: 1,
+  }));
+  try {
+    const row = await d.search(points, query);
+    if (
+      row.id !== 1 ||
+      row.distanceSquared !== 25 ||
+      row.prediction.gpuBufferBytes !== 1072 ||
+      row.prediction.workerPointBytes !== 740 ||
+      row.prediction.autoEligible.join() !== "cpu" ||
+      row.prediction.autoRejected.gpu !== "GPU buffer budget" ||
+      row.prediction.autoRejected.workers !== "worker point budget"
+    )
+      throw Error("Bad constrained rank " + JSON.stringify(row));
+    for (const mode of ["gpu", "workers"]) {
+      let blocked = false;
+      try {
+        await d.search(points, query, mode);
+      } catch (error) {
+        blocked =
+          error instanceof RangeError &&
+          error.message.includes("budget exceeded");
+      }
+      if (!blocked) throw Error("Missing forced budget refusal: " + mode);
+    }
+    const none = await d.search(points, { ...query, radius: 4 });
+    if (none.id !== null) throw Error("Invalid winner leaked between tiles");
+    const one = await d.search(points.slice(0, 1), query);
+    if (one.id !== 37) throw Error("Scratch buffer retained a stale rank");
+    return row.prediction;
+  } finally {
+    await d.destroy();
+  }
+}

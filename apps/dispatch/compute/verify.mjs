@@ -1,8 +1,44 @@
-import { check, checkWorkers, checkAutoWorkers } from "./checks.mjs";
-import { createDispatch } from "./index.mjs";
+import {
+  check,
+  checkWorkers,
+  checkAutoWorkers,
+  checkBudgets,
+} from "./checks.mjs";
+import { createDispatch, searchOnce } from "./index.mjs";
 import assert from "node:assert/strict";
 import { browser } from "./browser.mjs";
 import { readFileSync } from "node:fs";
+// Exercise simultaneous first calls before any scheduler or worker exists.
+const firstPoints = [0xffffffff, 31, 32, 0].map((id) => ({
+  id,
+  x: 0,
+  y: 1,
+  capacity: 1,
+}));
+const firstQuery = { x: 0, y: 0, radius: 1 };
+const originalSearch = searchOnce(firstPoints, firstQuery, {
+  maxCpuRankBytes: 24,
+});
+firstPoints[3].capacity = 0;
+const changedSearch = searchOnce(firstPoints, firstQuery);
+firstQuery.radius = 0;
+const [before, after] = await Promise.all([originalSearch, changedSearch]);
+assert.equal(before.id, 0);
+assert.equal(after.id, 31);
+assert.equal(before.backend, "cpu");
+assert.equal(before.uploadBytes, 0);
+assert.equal((await searchOnce(firstPoints, firstQuery)).id, null);
+assert.equal((await searchOnce([], firstQuery)).backend, "none");
+for (const point of firstPoints)
+  await assert.rejects(
+    searchOnce([point, point], firstQuery),
+    /Duplicate point ID/,
+  );
+await assert.rejects(searchOnce([], { ...firstQuery, radius: -1 }), RangeError);
+await assert.rejects(
+  searchOnce(firstPoints, firstQuery, { maxCpuRankBytes: 0 }),
+  RangeError,
+);
 const d = await createDispatch();
 await assert.rejects(d.search([], { x: -1, y: 10, radius: 1 }), RangeError);
 await assert.rejects(d.search([], { x: 0, y: 10, radius: 65536 }), RangeError);
@@ -12,10 +48,64 @@ await assert.rejects(d.search([p, p], q), RangeError);
 await d.destroy();
 await assert.rejects(d.search([p], q), /destroyed/);
 console.log(await check("cpu"));
+console.log("Bounded scalar", await checkBudgets());
+await assert.rejects(createDispatch({ maxCpuRankBytes: 23 }), RangeError);
+await assert.rejects(createDispatch({ maxWorkerPointBytes: -1 }), RangeError);
+await assert.rejects(createDispatch({ maxGpuBufferBytes: NaN }), RangeError);
 await assert.rejects(createDispatch({ workers: 0 }), RangeError);
 await assert.rejects(createDispatch({ workers: 33 }), RangeError);
-// A denied worker launch must reject rather than silently executing scalar CPU.
 console.log("Automatic workers", await checkAutoWorkers());
+// Deterministic clock control for cache lifetime only. The comparison runner
+// uses real browser time and does not load this test module.
+const scheduler = await createDispatch({
+  workers: 2,
+  autoWorkers: true,
+  maxGpuBufferBytes: 0,
+});
+const realClock = performance;
+try {
+  let t = 0;
+  let quantum = 1;
+  globalThis.performance = { now: () => (t += quantum) };
+  const batch = scheduler.prepare(
+    Array.from({ length: 4099 }, (_, id) => ({ ...p, id })),
+  );
+  const search = async () => {
+    const row = await scheduler.search(batch, q);
+    assert.equal(row.id, 0);
+    return row;
+  };
+  // The first CPU query can be much slower than any warm query. Worker
+  // calibration must not permanently disqualify a cold-started scalar path.
+  quantum = 100;
+  assert((await search()).coldScalar);
+  quantum = 5;
+  assert((await search()).startedWorkerPool);
+  assert.equal((await search()).backend, "workers");
+  quantum = 1;
+  const confirmed = await search();
+  assert.equal(confirmed.backend, "cpu");
+  assert.equal(confirmed.reason, "calibration");
+  assert.equal((await search()).prediction.cpuMs, confirmed.computeMs);
+  let refreshes = 0;
+  for (let i = 0; i < 75; i++)
+    if ((await search()).reason === "refresh stale cost") refreshes++;
+  assert(refreshes > 0);
+  // One long pause must not reset the table. Repeated drift must.
+  quantum = 100;
+  await search();
+  quantum = 1;
+  assert.equal((await search()).reason, "measured batch cost");
+  quantum = 100;
+  let recalibrated = false;
+  for (let i = 0; i < 8; i++)
+    if ((await search()).reason === "calibration") recalibrated = true;
+  assert(recalibrated);
+} finally {
+  globalThis.performance = realClock;
+  await scheduler.destroy();
+}
+// A denied worker launch must reject rather than silently executing scalar CPU.
 const denial = await createDispatch({ autoWorkers: true });
 const original = globalThis.Worker;
 try {
@@ -58,9 +148,9 @@ if (process.argv.includes("--web-workers") || process.argv.includes("--gpu")) {
   const page = `<script type=module>
   let result;
   try{
-    const {checkWorkers,checkAutoWorkers}=await import("./checks.mjs");
+    const {checkWorkers,checkAutoWorkers,checkBudgets}=await import("./checks.mjs");
     const {createDispatch}=await import(${JSON.stringify(asModule(bundled))});
-    result={automatic:await checkAutoWorkers(createDispatch),web:await checkWorkers(),offlineModule:await checkWorkers(createDispatch)};
+    result={budgets:await checkBudgets(),automatic:await checkAutoWorkers(createDispatch),web:await checkWorkers(),offlineModule:await checkWorkers(createDispatch)};
   }catch(e){result={error:e.message,stack:e.stack};}
   await fetch("/result",{method:"POST",body:JSON.stringify(result)});
   </script>`;

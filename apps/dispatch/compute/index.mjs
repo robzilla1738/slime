@@ -10,12 +10,23 @@ function uint(value, max, name) {
 // Snapshot before yielding so mutation or device loss cannot change the query.
 function pack(points) {
   const packed = new Uint32Array(points.length * 5);
-  const ids = new Set();
+  // A bounded bitmap covers dense IDs. Outliers still get exact, full u32 checks.
+  const dense = new Uint32Array(Math.min(32768, Math.ceil(points.length / 32)));
+  let sparse;
   let i = 0;
   for (const p of points) {
-    if (ids.has(p.id)) throw new RangeError("Duplicate point ID");
-    ids.add(p.id);
-    packed[i++] = uint(p.id, INVALID, "id");
+    const id = uint(p.id, INVALID, "id");
+    const word = id >>> 5;
+    if (word < dense.length) {
+      const mask = 1 << (id & 31);
+      if (dense[word] & mask) throw new RangeError("Duplicate point ID");
+      dense[word] |= mask;
+    } else {
+      sparse ??= new Set();
+      if (sparse.has(id)) throw new RangeError("Duplicate point ID");
+      sparse.add(id);
+    }
+    packed[i++] = id;
     packed[i++] = uint(p.x, 32767, "point.x");
     packed[i++] = uint(p.y, 32767, "point.y");
     packed[i++] = uint(p.capacity, INVALID, "capacity");
@@ -26,16 +37,131 @@ function pack(points) {
   return packed;
 }
 
-async function reduceCPU(score, best, points, uniform) {
-  const n = points.length / 5;
-  const input = new Uint32Array(n * 2);
-  await score.runInto(input, n, points, uniform);
-  return reduceRanks(best, input);
+function packQuery(query) {
+  return new Uint32Array([
+    uint(query.x, 32767, "x"),
+    uint(query.y, 32767, "y"),
+    uint(query.radius, 65535, "radius") ** 2,
+    0,
+  ]);
 }
 
-async function reduceRanks(best, input) {
-  let n = input.length / 2;
-  let output = new Uint32Array(Math.ceil(n / 2) * 2);
+function emptyResult(start) {
+  return {
+    id: null,
+    distanceSquared: null,
+    backend: "none",
+    elapsedMs: performance.now() - start,
+    reason: "empty input",
+    uploadBytes: 0,
+    readbackBytes: 0,
+  };
+}
+
+// Score and minimum share a module, but each adapter owns private instance memory.
+let compiled;
+function cpuModule() {
+  return (compiled ??= WebAssembly.compile(wasm).catch((error) => {
+    compiled = undefined;
+    throw error;
+  }));
+}
+async function cpuKernels() {
+  const options = { backend: "cpu", wasm: await cpuModule() };
+  return Promise.all([
+    loadCompute("score", options),
+    loadCompute("best", options),
+  ]);
+}
+
+// One query, no scheduler state or accelerator probes. Start compiling before
+// copying the input, but never yield while the caller's snapshot is mutable.
+export async function searchOnce(
+  points,
+  query,
+  { maxCpuRankBytes = Number.MAX_SAFE_INTEGER } = {},
+) {
+  const start = performance.now();
+  checkBudget("maxCpuRankBytes", maxCpuRankBytes, 24);
+  const uniform = packQuery(query);
+  if (!points.length) return emptyResult(start);
+  const compiling = cpuModule();
+  let data;
+  try {
+    data = pack(points);
+  } catch (error) {
+    // The validation failure takes precedence over a pending compile failure.
+    compiling.catch(() => {});
+    throw error;
+  }
+  const packed = performance.now();
+  const [score, best] = await cpuKernels();
+  try {
+    const ready = performance.now();
+    const [distance, id] = await cpuReducer(
+      score,
+      best,
+      maxCpuRankBytes,
+    )(data, uniform);
+    const end = performance.now();
+    return {
+      id: distance === INVALID ? null : id,
+      distanceSquared: distance === INVALID ? null : distance,
+      backend: "cpu",
+      reason: "one-shot scalar",
+      elapsedMs: end - start,
+      prepareMs: packed - start,
+      setupWaitMs: ready - packed,
+      computeMs: end - ready,
+      uploadBytes: 0,
+      readbackBytes: 0,
+    };
+  } finally {
+    score.destroy();
+    best.destroy();
+  }
+}
+
+// Each serialized CPU lane keeps two scratch buffers. When a map is
+// larger than the budget, carry the previous tile winner in the first slot.
+function cpuReducer(score, best, bytes) {
+  const maxRanks = 2 * Math.floor(bytes / 24);
+  let input, output;
+  return async (points, uniform) => {
+    const n = points.length / 5;
+    const width = Math.min(n, maxRanks);
+    if (!input || input.length < width * 2) {
+      input = new Uint32Array(width * 2);
+      output = new Uint32Array(Math.ceil(width / 2) * 2);
+    }
+    if (width === n) {
+      await score.runInto(input, n, points, uniform);
+      return reduceRanks(best, input, n, output);
+    }
+    let winner;
+    for (let start = 0; start < n;) {
+      const carry = start === 0 ? 0 : 1;
+      if (carry) input.set(winner, 0);
+      const count = Math.min(width - carry, n - start);
+      await score.runInto(
+        input.subarray(2 * carry),
+        count,
+        points.subarray(5 * start, 5 * (start + count)),
+        uniform,
+      );
+      winner = await reduceRanks(best, input, count + carry, output);
+      start += count;
+    }
+    return winner;
+  };
+}
+
+async function reduceRanks(
+  best,
+  input,
+  n = input.length / 2,
+  output = new Uint32Array(Math.ceil(n / 2) * 2),
+) {
   while (n > 1) {
     const pairs = Math.floor(n / 2);
     await best.runInto(output, pairs, input, input.subarray(2 * pairs));
@@ -48,25 +174,25 @@ async function reduceRanks(best, input) {
 
 // Each worker imports this same module, including the bundled Slime kernels.
 // No copy of the scoring or tie-breaking rules lives in the coordinator.
-export async function createScoreShard() {
-  const score = await loadCompute("score", { backend: "cpu", wasm });
-  const best = await loadCompute("best", { backend: "cpu", wasm });
+export async function createScoreShard(rankBytes = Number.MAX_SAFE_INTEGER) {
+  const [score, best] = await cpuKernels();
+  const reduce = cpuReducer(score, best, rankBytes);
   let points;
   return async ({ chunk, uniform }) => {
     if (chunk) points = chunk;
-    const rank = await reduceCPU(score, best, points, uniform);
+    const rank = await reduce(points, uniform);
     return rank.slice();
   };
 }
 
-async function createLane() {
+async function createLane(rankBytes) {
   const web = typeof globalThis.Worker === "function";
   const script = `
     import { createScoreShard } from ${JSON.stringify(import.meta.url)};
     ${web ? "" : 'import { parentPort } from "node:worker_threads";'}
     let run;
     async function receive(data) {
-      run ??= await createScoreShard();
+      run ??= await createScoreShard(${rankBytes});
       const rank=await run(data);
       ${web ? "self" : "parentPort"}.postMessage(rank,[rank.buffer]);
     }
@@ -143,7 +269,7 @@ async function createLane() {
   };
 }
 
-function workerPool(limit, best) {
+function workerPool(limit, best, rankBytes) {
   const lanes = [];
   let resident;
   async function clear() {
@@ -157,7 +283,9 @@ function workerPool(limit, best) {
       const n = data.length / 5;
       const count = Math.min(n, limit);
       try {
-        while (lanes.length < count) lanes.push(await createLane());
+        while (lanes.length < count) lanes.push(await createLane(rankBytes));
+        if (lanes.length > count)
+          await Promise.all(lanes.splice(count).map((lane) => lane.destroy()));
         const upload = data !== resident;
         stats.workerCount = count;
         stats.workerInputBytes =
@@ -224,12 +352,12 @@ async function createGPU() {
   device.lost.then(() => {
     lost = true;
   });
-  function contains(data) {
+  function contains(data, prepared) {
     return (
       !lost &&
       resident?.snapshot?.length === data.length &&
       (resident.snapshot === data ||
-        data.every((v, i) => v === resident.snapshot[i]))
+        (!prepared && data.every((v, i) => v === resident.snapshot[i])))
     );
   }
   function allocate(n) {
@@ -271,15 +399,18 @@ async function createGPU() {
       },
     };
   }
-  async function run(data, uniform, transfers) {
+  async function run(data, uniform, transfers, alreadyResident) {
     const fresh = resident?.points.size !== data.byteLength;
+    transfers.allocatedGpuBuffers = fresh;
     if (fresh) {
+      const start = performance.now();
       resident?.destroy();
       resident = allocate(data.length / 5);
+      transfers.gpuBufferSetupMs = performance.now() - start;
       transfers.uploadBytes += 4; // bindGPU initializes the element count.
     }
     const { points, query, map, passes, ranks, readback } = resident;
-    if (fresh || !contains(data)) {
+    if (fresh || !alreadyResident) {
       device.queue.writeBuffer(points, 0, data);
       transfers.uploadBytes += data.byteLength;
       resident.snapshot = data;
@@ -311,11 +442,11 @@ async function createGPU() {
       lost = true;
       device.destroy();
     },
-    async run(data, uniform, transfers) {
+    async run(data, uniform, transfers, alreadyResident) {
       if (lost) throw Error("WebGPU device lost");
       device.pushErrorScope("validation");
       try {
-        return await run(data, uniform, transfers);
+        return await run(data, uniform, transfers, alreadyResident);
       } finally {
         const issue = await device.popErrorScope();
         if (issue) throw Error(issue.message);
@@ -329,17 +460,41 @@ async function createGPU() {
   };
 }
 
+// Count logical GPUBuffer sizes for the adapter count, query, readback,
+// points, ranks and every reduction level. Driver overhead is separate.
+function gpuBufferBytes(n) {
+  let bytes = 4 + 16 + 8 + 28 * n;
+  while (n > 1) {
+    n = Math.ceil(n / 128);
+    bytes += 8 * n;
+  }
+  return bytes;
+}
+function checkBudget(name, bytes, minimum = 0) {
+  if (!Number.isSafeInteger(bytes) || bytes < minimum)
+    throw new RangeError(
+      name + " must be an integer of at least " + minimum + " bytes",
+    );
+}
+
 export async function createDispatch({
   workers = 4,
   autoWorkers = false,
+  maxGpuBufferBytes = Number.MAX_SAFE_INTEGER,
+  maxWorkerPointBytes = Number.MAX_SAFE_INTEGER,
+  maxCpuRankBytes = Number.MAX_SAFE_INTEGER,
 } = {}) {
+  checkBudget("maxGpuBufferBytes", maxGpuBufferBytes);
+  checkBudget("maxWorkerPointBytes", maxWorkerPointBytes);
+  checkBudget("maxCpuRankBytes", maxCpuRankBytes, 24);
   if (typeof autoWorkers !== "boolean")
     throw new TypeError("autoWorkers must be boolean");
   if (!Number.isInteger(workers) || workers < 1 || workers > 32)
     throw new RangeError("workers must be between 1 and 32");
-  const score = await loadCompute("score", { backend: "cpu", wasm });
-  const best = await loadCompute("best", { backend: "cpu", wasm });
+  const [score, best] = await cpuKernels();
+  const reduceCPU = cpuReducer(score, best, maxCpuRankBytes);
   let pool;
+  let cpuCold = true;
   let gpu,
     destroyed = false,
     queue = Promise.resolve();
@@ -347,63 +502,116 @@ export async function createDispatch({
   const timings = new Map();
   let retryAfter = 0,
     workerRetryAfter = 0;
-  async function execute(data, uniform, mode, start) {
+  // Immutable facts belong to the packed snapshot. Only changing device
+  // residency and recovery state need to be evaluated on every search.
+  function snapshotOf(points, prepared) {
+    const data = pack(points);
+    const n = data.length / 5;
+    return {
+      data,
+      prepared,
+      n,
+      size: Math.ceil(Math.log2(n) * 4),
+      gpuBytes: gpuBufferBytes(n),
+    };
+  }
+  async function execute(snapshot, uniform, mode, start) {
     if (destroyed) throw Error("Dispatch destroyed");
     const transfers = { uploadBytes: 0, readbackBytes: 0 };
-    const n = data.length / 5;
-    // Residency belongs to each backend. Moving a map to the GPU says
-    // nothing about the CPU cost or the map already loaded in a worker.
-    const size = Math.ceil(Math.log2(n));
-    const gpuKey = gpu?.contains(data) ? "gpuResident" : "gpuUpload";
+    const { data, prepared, n, size, gpuBytes } = snapshot;
+    const gpuOver = gpuBytes > maxGpuBufferBytes;
+    const workersOver = data.byteLength > maxWorkerPointBytes;
+    if (mode === "gpu" && gpuOver)
+      throw new RangeError(
+        "GPU buffer budget exceeded: " + gpuBytes + " bytes",
+      );
+    if (mode === "workers" && workersOver)
+      throw new RangeError(
+        "Worker point budget exceeded: " + data.byteLength + " bytes",
+      );
+    const resident = !!gpu && !gpuOver && gpu.contains(data, prepared);
+    const gpuKey = resident ? "gpuResident" : "gpuUpload";
     const workerKey = pool?.contains(data) ? "workerResident" : "workerUpload";
-    const bucket = size + ":" + gpuKey + (autoWorkers ? ":" + workerKey : "");
-    if (!timings.has(size)) timings.set(size, {});
-    const history = timings.get(size);
-    const keys = { cpu: "cpu", gpu: gpuKey, workers: workerKey };
-    const samples = {
-      cpu: history.cpu,
-      gpu: history[gpuKey],
-      workers: history[workerKey],
-    };
-    const rejected = {};
+    let history = timings.get(size);
+    if (!history) {
+      history = { tick: 0 };
+      timings.set(size, history);
+    }
     const now = performance.now();
-    if (!globalThis.navigator?.gpu) rejected.gpu = "WebGPU unavailable";
+    const rejected = {};
+    if (gpuOver) rejected.gpu = "GPU buffer budget";
+    else if (!globalThis.navigator?.gpu) rejected.gpu = "WebGPU unavailable";
     else if (now < retryAfter) rejected.gpu = "GPU recovery cooldown";
     else if (n < 4096) rejected.gpu = "small batch";
-    if (!autoWorkers) rejected.workers = "worker calibration disabled";
+    if (workersOver) rejected.workers = "worker point budget";
+    else if (!autoWorkers) rejected.workers = "worker calibration disabled";
     else if (workers < 2) rejected.workers = "single lane";
     else if (now < workerRetryAfter)
       rejected.workers = "worker recovery cooldown";
     else if (n < 4096) rejected.workers = "small batch";
-    const eligible = ["cpu", "gpu", "workers"].filter((key) => !rejected[key]);
-    const prediction = {
-      cpuMs: samples.cpu ?? null,
-      gpuMs: samples.gpu ?? null,
-      workersMs: samples.workers ?? null,
-      autoEligible: eligible,
-      autoRejected: rejected,
-      bucket,
-    };
+    const eligible = ["cpu"];
+    if (!rejected.gpu) eligible.push("gpu");
+    if (!rejected.workers) eligible.push("workers");
+    const cpuCost = history.cpu;
+    const gpuCost = history[gpuKey];
+    const workerCost = history[workerKey];
     let reason = "forced";
     let backend = mode;
+    let cost = cpuCost;
     if (mode === "auto") {
-      const unseen = eligible.find((key) => samples[key] === undefined);
+      history.tick++;
       if (eligible.length === 1) {
         backend = "cpu";
         reason = n < 4096 ? "small batch" : rejected.gpu;
-      } else if (unseen) {
-        backend = unseen;
-        reason = "calibration";
       } else {
-        const fastest = eligible.reduce((a, b) =>
-          samples[b] < samples[a] ? b : a,
-        );
-        const last = eligible.includes(history.last) ? history.last : fastest;
-        backend = samples[fastest] < samples[last] * 0.9 ? fastest : last;
+        backend = "cpu";
         reason = "measured batch cost";
+        let lastCost;
+        let provisional;
+        for (const key of eligible) {
+          const candidate =
+            key === "cpu" ? cpuCost : key === "gpu" ? gpuCost : workerCost;
+          if (!candidate || history.tick - candidate.tick >= 64) {
+            backend = key;
+            cost = candidate;
+            reason = candidate ? "refresh stale cost" : "calibration";
+            break;
+          }
+          if (candidate.cold && !provisional) provisional = key;
+          if (key === history.last) lastCost = candidate;
+          if (candidate.ms < cost.ms) {
+            backend = key;
+            cost = candidate;
+          }
+        }
+        // Give unseen paths their first query before confirming cold costs.
+        // A one-off Wasm compile or GPU allocation must never set a warm
+        // price indefinitely just because a different path won initially.
+        if (reason === "measured batch cost" && provisional) {
+          backend = provisional;
+          cost = backend === "cpu" ? cpuCost : gpuCost;
+          reason = "calibration";
+        } else if (
+          reason === "measured batch cost" &&
+          lastCost &&
+          cost.ms >= lastCost.ms * 0.9
+        ) {
+          backend = history.last;
+          cost = lastCost;
+        }
       }
     }
-    prediction.selected = backend;
+    const prediction = {
+      cpuMs: cpuCost?.ms ?? null,
+      gpuMs: gpuCost?.ms ?? null,
+      workersMs: workerCost?.ms ?? null,
+      autoEligible: eligible,
+      autoRejected: rejected,
+      selected: backend,
+      gpuBufferBytes: gpuBytes,
+      workerPointBytes: data.byteLength,
+      bucket: size + ":" + gpuKey + (autoWorkers ? ":" + workerKey : ""),
+    };
     let rank;
     let started = performance.now();
     let calibrating = false;
@@ -416,7 +624,7 @@ export async function createDispatch({
           started = performance.now();
           calibrating = true;
         }
-        rank = await gpu.run(data, uniform, transfers);
+        rank = await gpu.run(data, uniform, transfers, resident);
         retryAfter = 0;
       } catch (error) {
         gpu?.destroy();
@@ -431,7 +639,7 @@ export async function createDispatch({
     }
     if (backend === "workers") {
       try {
-        pool ??= workerPool(workers, best);
+        pool ??= workerPool(workers, best, maxCpuRankBytes);
         rank = await pool.run(data, uniform, transfers);
         workerRetryAfter = 0;
       } catch (error) {
@@ -444,17 +652,45 @@ export async function createDispatch({
         reason = "worker fallback: " + error.message;
       }
     }
-    if (backend === "cpu") rank = await reduceCPU(score, best, data, uniform);
+    const cold = backend === "cpu" && cpuCold;
+    if (backend === "cpu") {
+      rank = await reduceCPU(data, uniform);
+      cpuCold = false;
+    }
     if (destroyed) throw Error("Dispatch destroyed");
-    const elapsedMs = performance.now() - start;
-    const computeMs = performance.now() - started;
+    const finished = performance.now();
+    const elapsedMs = finished - start;
+    // Buffer creation is an observed setup cost, not a reason to replay
+    // the same transfer during calibration. Keep it in end-to-end elapsedMs.
+    const computeMs =
+      finished -
+      started -
+      (backend === "gpu" ? (transfers.gpuBufferSetupMs ?? 0) : 0);
     // Report cold startup, but never let thread and Wasm initialization
     // stand in for the cost of sending data to an existing pool.
-    if (mode === "auto" && !startingPool) {
-      history[keys[backend]] =
-        samples[backend] === undefined
-          ? computeMs
-          : samples[backend] * 0.75 + computeMs * 0.25;
+    if (mode === "auto" && !startingPool && backend === prediction.selected) {
+      const key =
+        backend === "cpu" ? "cpu" : backend === "gpu" ? gpuKey : workerKey;
+      if (!cost || cost.cold || reason === "refresh stale cost") {
+        history[key] = {
+          ms: computeMs,
+          tick: history.tick,
+          slow: 0,
+          cold: !!cold,
+        };
+      } else {
+        // Isolated scheduling pauses should not evict the winner. Sustained
+        // degradation invalidates competing estimates for fresh calibration.
+        cost.tick = history.tick;
+        cost.slow = computeMs > cost.ms * 1.5 ? cost.slow + 1 : 0;
+        if (cost.slow >= 3) {
+          timings.delete(size);
+        } else {
+          cost.ms =
+            cost.ms * 0.75 +
+            Math.min(computeMs, cost.ms * 2 || computeMs) * 0.25;
+        }
+      }
       history.last = backend;
     }
     const [distance, id] = rank;
@@ -465,6 +701,7 @@ export async function createDispatch({
       elapsedMs,
       computeMs,
       initializedGPU: calibrating,
+      coldScalar: backend === "cpu" && cold,
       startedWorkerPool: startingPool,
       prediction,
       reason,
@@ -475,7 +712,7 @@ export async function createDispatch({
     prepare(points) {
       if (destroyed) throw Error("Dispatch destroyed");
       const handle = Object.freeze({ length: points.length });
-      snapshots.set(handle, pack(points));
+      snapshots.set(handle, snapshotOf(points, true));
       return handle;
     },
     loseDevice() {
@@ -488,26 +725,11 @@ export async function createDispatch({
       if (!["auto", "cpu", "gpu", "workers"].includes(mode))
         throw Error("Unsupported mode");
       const start = performance.now();
-      const uniform = new Uint32Array([
-        uint(query.x, 32767, "x"),
-        uint(query.y, 32767, "y"),
-        uint(query.radius, 65535, "radius") ** 2,
-        0,
-      ]);
-      const data = snapshots.get(points) ?? pack(points);
-      if (!data.length) {
-        if (destroyed) throw Error("Dispatch destroyed");
-        return {
-          id: null,
-          distanceSquared: null,
-          backend: "none",
-          elapsedMs: performance.now() - start,
-          reason: "empty input",
-          uploadBytes: 0,
-          readbackBytes: 0,
-        };
-      }
-      const result = queue.then(() => execute(data, uniform, mode, start));
+      const uniform = packQuery(query);
+      if (destroyed) throw Error("Dispatch destroyed");
+      const snapshot = snapshots.get(points) ?? snapshotOf(points, false);
+      if (!snapshot.n) return emptyResult(start);
+      const result = queue.then(() => execute(snapshot, uniform, mode, start));
       queue = result.catch(() => {});
       return result;
     },
