@@ -18,7 +18,8 @@ import sys
 import threading
 from time import perf_counter_ns
 
-from record_perf_audit import audit, require
+from record_perf_audit import audit_http, frames, require
+from record_perf_effects import db_scopes, w5_batches
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "v007/shop"))
 from http_client import send_request
@@ -156,7 +157,18 @@ def trial(directory, service, binary, record, **load):
         check_w5(db, observed)
     if record:
         path = "/checkout" if service == "shop" else "/import"
-        result["archive"] = audit(recording.read_bytes(), path, exchanges)
+        raw = recording.read_bytes()
+        events = list(frames(raw))
+        http = audit_http(events, path, exchanges)
+        scopes = db_scopes(events)
+        exact = not scopes["ambiguous_events"] and scopes["serial_requests_with_outcomes"] == len(exchanges)
+        result["archive"] = dict(**http, bytes=len(raw), sha256=sha256(raw).hexdigest(),
+                                 events=len(events), db_scopes=scopes,
+                                 effect_attribution_verified=exact)
+        if service == "w5":
+            batches = w5_batches(events, exchanges)
+            (directory / "batches.json").write_text(json.dumps(batches) + "\n")
+            result["archive"]["committed_batches"] = len(batches)
     (directory / "metrics.json").write_text(json.dumps(result) + "\n")
     return result
 

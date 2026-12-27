@@ -1,10 +1,12 @@
 """Negative controls for matched recording measurements."""
 import json
+from hashlib import sha256
 import struct
 import unittest
 
 from record_perf import paired_summary
-from record_perf_audit import audit, checksum
+from record_perf_audit import audit_http, checksum, frames
+from record_perf_effects import db_scopes, w5_batches
 
 EXCHANGE = b'{"req_id":"1","csv":"1,1"}', 200, b'{"ok":true}'
 
@@ -27,15 +29,62 @@ class Controls(unittest.TestCase):
         reply = (8, "ResponseSent", dict(status=200, body=EXCHANGE[2].decode()))
         events = [request, reply]
         raw = archive(events)
-        self.assertEqual(audit(raw, "/import", [EXCHANGE])["exchanges"], 1)
+        self.assertEqual(audit_http(frames(raw), "/import", [EXCHANGE])["exchanges"], 1)
         for invalid in [archive(events, dropped_events=1), archive(events, complete=False),
                         archive(events, excluded_requests=1), archive(events * 2),
                         archive([request]), archive([reply, request]), raw[:-1], raw[:-1] + b"!"]:
             with self.assertRaises(ValueError):
-                audit(invalid, "/import", [EXCHANGE])
+                audit_http(frames(invalid), "/import", [EXCHANGE])
         for expected in [[EXCHANGE, EXCHANGE], [(EXCHANGE[0], 200, b"wrong")]]:
             with self.assertRaises(ValueError):
-                audit(raw, "/import", expected)
+                audit_http(frames(raw), "/import", expected)
+
+    def test_sticky_overlap(self):
+        def frame(name, rid, **payload):
+            return dict(kind_name=name, request_id=rid, payload=payload, seq=1)
+
+        ambiguous = frame("TxOutcome", "", request_scope="overlap")
+        trace = [
+            frame("HandleOpen", "native", handle_kind="DbConn"),
+            frame("RequestStart", "a"), frame("CapCall", "a"),
+            frame("RequestStart", "b"), ambiguous, frame("ResponseSent", "a"),
+            ambiguous, frame("ResponseSent", "b"),
+            frame("RequestStart", "c"), frame("TxOutcome", "c"), frame("ResponseSent", "c"),
+            frame("HandleClose", "native", handle_kind="DbConn"),
+        ]
+        report = db_scopes(trace)
+        self.assertEqual(report["events"], dict(native=2, serial=2, overlap=2))
+        self.assertEqual(report["ambiguous_events"], 2)
+        for index, wrong in [(0, frame("CapCall", "a")), (2, frame("CapCall", "b")),
+                             (4, frame("TxOutcome", "")), (6, frame("TxOutcome", "b")),
+                             (9, ambiguous), (9, frame("CapCall", "c"))]:
+            with self.assertRaises(ValueError):
+                db_scopes(trace[:index] + [wrong] + trace[index+1:])
+
+    def test_committed_batch_membership(self):
+        def row(key, **values):
+            return dict(pk=key, cols={k: dict(t="text" if isinstance(v, str) else "i64", v=v)
+                                     for k, v in values.items()})
+
+        exchanges, requests, orders = [], [], []
+        for key, total in [("2", "1"), ("1", "2")]:
+            csv = f"{key},1"
+            receipt = json.dumps(dict(req_id=key, decisions=[1], total_cents=total))
+            exchanges.append((json.dumps(dict(req_id=key, csv=csv)).encode(), 200, receipt.encode()))
+            digest = sha256((csv + "\n").encode()).hexdigest()
+            requests.append(row(key, req_id=key, outcome=receipt, payload_hash=digest))
+            orders.append(row(key, id=key, cents=1))
+        tables = [dict(table="requests", rows=requests), dict(table="orders", rows=orders),
+                  dict(table="ledger", rows=[row("1", id=1, total=2)])]
+        intent = dict(kind_name="TxCommitIntent", payload=dict(tx=7, tables=tables, incomplete=False))
+        commit = dict(kind_name="TxOutcome", payload=dict(tx=7, outcome="committed"))
+        self.assertEqual(w5_batches([intent, commit], exchanges), [dict(tx=7, req_ids=["1", "2"])])
+        for trace in [[intent], [commit], [intent, commit, intent, commit]]:
+            with self.assertRaises(ValueError):
+                w5_batches(trace, exchanges)
+        orders[0]["cols"]["cents"]["v"] += 1
+        with self.assertRaises(ValueError):
+            w5_batches([intent, commit], exchanges)
 
     def test_paired_budget(self):
         def result(speed, p99):

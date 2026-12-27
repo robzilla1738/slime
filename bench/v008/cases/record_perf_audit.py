@@ -1,6 +1,5 @@
 """Check the native archive against every client exchange, including warmup."""
 from collections import Counter
-from hashlib import sha256
 import json
 import struct
 
@@ -43,16 +42,14 @@ def frames(raw):
         pos = end
 
 
-def audit(raw, path, exchanges):
+def audit_http(events, path, exchanges):
     pending, finished = {}, set()
     remaining = Counter(exchanges)
     outcomes = Counter()
-    count = 0
-    for event in frames(raw):
-        count += 1
+    for event in events:
         rid, data = event["request_id"], event["payload"]
         if event["kind_name"] == "RequestStart":
-            require(event["kind"] == 4 and rid and rid not in pending and rid not in finished
+            require(event["kind"] == 4 and rid and rid != "native" and rid not in pending and rid not in finished
                     and data["method"] == "POST" and data["path"] == path, f"bad request {rid}")
             pending[rid] = data["body"].encode()
         elif event["kind_name"] == "ResponseSent":
@@ -66,7 +63,4 @@ def audit(raw, path, exchanges):
             outcomes[data["outcome"]] += 1
     require(finished and not pending and not any(remaining.values()),
             f"missing exchanges: {len(finished)} of {len(exchanges)} complete, {len(pending)} pending")
-    # W5 may group multiple imports in one transaction. HTTP completeness alone
-    # cannot demonstrate attribution of those effects to individual requests.
-    return dict(bytes=len(raw), sha256=sha256(raw).hexdigest(), events=count, exchanges=len(finished),
-                tx_outcomes=dict(outcomes), effect_attribution_verified=False)
+    return dict(exchanges=len(finished), tx_outcomes=dict(outcomes))
