@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) type Snapshot = BTreeMap<PathBuf, Option<blake3::Hash>>;
 pub(crate) const SETTLE_TIME: Duration = Duration::from_millis(1);
+const TRUNCATE_SETTLE_TIME: Duration = Duration::from_millis(12);
 
 #[derive(Default)]
 pub(crate) struct Inputs {
@@ -518,6 +519,11 @@ impl PendingCheck {
             return None;
         }
         let hash = inputs.fingerprint(&path)?;
+        // A truncate followed by a write may span two notifications.
+        // Let the complete-snapshot path settle an empty intermediate file.
+        if hash == blake3::hash(b"") {
+            return None;
+        }
         (inputs.files.get(&path) != Some(&Some(hash))).then(|| Self {
             path,
             hash,
@@ -708,7 +714,21 @@ impl Notifications {
 
     fn settle(&mut self, inputs: &Inputs, mut files: Snapshot, check_only: bool) -> Option<Snapshot> {
         while files != inputs.files {
-            std::thread::sleep(SETTLE_TIME);
+            // An in-place save briefly exposes an empty source. Confirm
+            // it over a longer interval before discarding the live program.
+            // A genuinely empty edit must still reach the compiler.
+            let empty = Some(blake3::hash(b""));
+            let truncated = files.iter().any(|(path, hash)| {
+                *hash == empty
+                    && inputs.files.get(path) != Some(hash)
+                    && inputs.patchable.contains_key(path)
+            });
+            let interval = if truncated {
+                TRUNCATE_SETTLE_TIME
+            } else {
+                SETTLE_TIME
+            };
+            std::thread::sleep(interval);
             if self.stable(inputs, &files, check_only) {
                 return Some(files);
             }
@@ -778,6 +798,22 @@ fn a_superseded_wakeup_settles_without_another_event() {
             Some(&complete)
         );
     }
+    // A transient zero-length write must go through full settling.
+    // If it persists, it is still a real revision.
+    fs::write(&path, "").expect("truncate");
+    let truncated = inputs.snapshot();
+    assert!(PendingCheck::from_hint(&inputs, path.clone()).is_none());
+    let observed = Instant::now();
+    assert_eq!(
+        watcher.settle(&inputs, truncated.clone(), false),
+        Some(truncated.clone())
+    );
+    assert!(observed.elapsed() >= TRUNCATE_SETTLE_TIME);
+    fs::write(&path, "complete").expect("finish delayed write");
+    assert_eq!(
+        watcher.settle(&inputs, truncated, true).as_ref(),
+        Some(&complete)
+    );
     fs::write(&path, "original").expect("undo edit");
     assert_eq!(watcher.settle(&inputs, partial, true), None);
     fs::remove_file(path).expect("clean fixture");

@@ -56,6 +56,7 @@ function bounded(sample) {
 }
 
 export function watch(rows, compiler) {
+  assert(rows.length >= N+3, "incomplete watcher trace or missing memory summary");
   const summary = rows[N+1], memory = rows[N+2];
   assert.equal(summary.compiler, compiler);
   assert.equal(summary.driver, digest(read("../../v06/watch.mjs")));
