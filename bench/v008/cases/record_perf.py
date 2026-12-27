@@ -18,6 +18,7 @@ import subprocess
 import sys
 import threading
 from time import perf_counter_ns, sleep
+from traceback import extract_tb
 
 from record_perf_audit import audit_http, frames, require
 from record_perf_effects import db_scopes, w5_batches
@@ -106,7 +107,12 @@ def shop(port, phases=None):
         require(reply == expected[slot], f"bad Shop receipt {index}")
         return (orders[slot], *reply)
 
-    seeds = [submit(None, i) for i in range(OPENING_STOCK)]
+    seeds = []
+    for index in range(OPENING_STOCK):
+        try:
+            seeds.append(submit(None, index))
+        except Exception as exc:
+            raise WorkerFailure(None, "seed", index, exc) from exc
     return submit, seeds, ledger.check
 
 
@@ -147,6 +153,34 @@ def check_w5(db, exchanges):
                     for i, (_, _, outcome) in enumerate(rows, 1)), "W5 receipt order")
 
 
+class WorkerFailure(ValueError):
+    """Report zero-based slot and phase-local index without requests or replies."""
+
+    def __init__(self, slot, phase, index, cause):
+        operation = failed_operation(cause) if index is not None else "worker"
+        errno = cause.errno if isinstance(cause, OSError) else None
+        super().__init__(f"slot={slot} phase={phase} index={index} operation={operation} "
+                         f"error={type(cause).__name__} errno={errno}")
+
+
+def failed_operation(exc):
+    # Classify only known client calls on failure. Leave the socket protocol
+    # and timed path alone, and never print traceback lines or local values.
+    for frame in extract_tb(exc.__traceback__, limit=12):
+        if frame.name not in ("send_request", "timed_checkout", "w5", "submit"):
+            continue
+        for call, operation in (
+            ("socket.create_connection(", "connect"), ("sock.set", "setup"),
+            ("sock.sendall(", "send"), ("read_http_response(", "read"),
+            ("connection.request(", "request"), ("connection.getresponse(", "read"),
+            ("response.read(", "read"), ("require(response.status", "status"),
+            ("require(reply == expected", "receipt"),
+        ):
+            if call in (frame.line or ""):
+                return operation
+    return "submit"
+
+
 def drive(port, submit, clients, warmup, measured, delay_ns=0):
     # Reuse W5 HTTP connections across the barrier. Shop opens one socket per request.
     exchanges = [None] * (warmup + measured)
@@ -156,8 +190,10 @@ def drive(port, submit, clients, warmup, measured, delay_ns=0):
     gate = threading.Barrier(clients, action=lambda: stamps.append(perf_counter_ns()), timeout=15)
     jobs = iter(range(measured))
     lock = threading.Lock()
+    failure = []
 
     def worker(slot):
+        index = None
         try:
             with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as connection:
                 for index in range(slot, warmup, clients):
@@ -181,12 +217,28 @@ def drive(port, submit, clients, warmup, measured, delay_ns=0):
                         end = perf_counter_ns()
                     elapsed[index] = end - start
                 gate.wait()
-        except BaseException:
+        except BaseException as exc:
+            # pool.map returns in slot order. A peer awakened by abort()
+            # can otherwise hide the original failure behind BrokenBarrierError.
+            with lock:
+                if not failure:
+                    failure.append((exc, slot, len(stamps), index))
             gate.abort()
             raise
 
-    with ThreadPoolExecutor(max_workers=clients) as pool:
-        list(pool.map(worker, range(clients)))
+    try:
+        with ThreadPoolExecutor(max_workers=clients) as pool:
+            list(pool.map(worker, range(clients)))
+    except Exception:
+        if not failure:
+            raise
+        cause, slot, stage, index = failure[0]
+        if not isinstance(cause, Exception):
+            raise cause
+        phase = ("warmup", "measured", "close")[stage]
+        if isinstance(cause, threading.BrokenBarrierError):
+            phase, index = phase + "_barrier", None
+        raise WorkerFailure(slot, phase, index, cause) from cause
     duration = stamps[1] - stamps[0]
     result = dict(elapsed_ns=duration, rps=1e9*measured/duration, samples_ns=elapsed,
                   p99_ns=sorted(elapsed)[math.ceil(.99*measured)-1])
@@ -295,8 +347,11 @@ def main():
                 run = directory / f"c{clients}-p{pair+1}-{arm}"
                 require(sha256(binaries[arm].read_bytes()).hexdigest() == hashes[arm],
                         f"changed binary {arm}")
-                metrics = trial(run, args.service, binaries[arm], arm == "record",
-                                diagnostic=args.shop_phases, clients=clients, warmup=warmup, measured=measured)
+                try:
+                    metrics = trial(run, args.service, binaries[arm], arm == "record",
+                                    diagnostic=args.shop_phases, clients=clients, warmup=warmup, measured=measured)
+                except WorkerFailure as exc:
+                    parser.exit(2, f"service={args.service} arm={run.name} {exc}\n")
                 row[arm] = {k: v for k, v in metrics.items() if k != "samples_ns"}
             rows.append(row)
             print(json.dumps(dict(clients=clients, pair=pair+1, **row)), flush=True)

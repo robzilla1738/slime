@@ -7,7 +7,7 @@ import platform
 import subprocess
 import sys
 
-from record_perf import LADDER, PAIRS, SOURCES, paired_summary, request_counts, trial
+from record_perf import LADDER, PAIRS, SOURCES, WorkerFailure, paired_summary, request_counts, trial
 from record_perf_audit import require
 from record_perf_verify import arm_metrics, canonical, decode, digest, read, same, save
 
@@ -79,8 +79,11 @@ def campaign(root, binaries, measure):
         load = config["loads"][service]
         if measure:
             same(digest(binaries[service]), config["binary_sha256"][service], "control binary")
-            data = trial(directory, service, binaries[service], False, clients=clients,
-                         delay_ns=delay_ns, **load)
+            try:
+                data = trial(directory, service, binaries[service], False, clients=clients,
+                             delay_ns=delay_ns, **load)
+            except WorkerFailure as exc:
+                raise ValueError(f"arm={name} {exc}") from exc
         else:
             arm_metrics(directory, dict(service=service, **load), clients, False, delay_ns=delay_ns)
             data = read(directory / "metrics.json")

@@ -9,8 +9,8 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from record_matrix import calibrated, cells
-from record_perf import drive, request_counts
+from record_matrix import calibrated, cells, measure_service
+from record_perf import WorkerFailure, drive, request_counts, send_request, shop, w5
 import record_perf_controls as controls
 from record_perf_verify import arm_metrics
 
@@ -26,6 +26,76 @@ class MatrixTests(unittest.TestCase):
 
     def test_exact_limits(self):
         self.assertTrue(all(row["passed"] for row in cells("shop", self.report, self.audit, 0)))
+
+    def test_measurement_failure_visible_without_private_traceback(self):
+        message = b"service=w5 arm=c4-p1-record slot=1 phase=warmup index=1 operation=read error=TimeoutError errno=None"
+        for detail, public in [(message + b"\nprivate", message), (b"private", b"")]:
+            log = io.BytesIO()
+            with patch("record_matrix.subprocess.run") as run, redirect_stderr(io.StringIO()) as errors:
+                run.return_value.returncode = 2
+                run.return_value.stderr = detail
+                self.assertEqual(measure_service([], "w5", log), 2)
+            self.assertEqual(errors.getvalue().strip().encode(), public)
+            self.assertEqual(log.getvalue(), detail)
+
+    def test_first_failure_survives_peer_barrier_abort(self):
+        def submit(_connection, index):
+            if index == 1:
+                raise TimeoutError("private payload")
+
+        with self.assertRaises(WorkerFailure) as caught:
+            drive(8080, submit, clients=2, warmup=2, measured=1)
+        self.assertIn("slot=1 phase=warmup index=1", str(caught.exception))
+        self.assertIsInstance(caught.exception.__cause__, TimeoutError)
+        self.assertNotIn("private payload", str(caught.exception))
+
+    def test_control_timeout_identifies_arm_and_stage_without_retrying(self):
+        def fixture(directory, service, binary, record, clients, delay_ns, **load):
+            if directory.name.startswith("pilot-"):
+                return dict(samples_ns=[100])
+
+            def submit(_connection, index):
+                if index:
+                    return send_request(8080, b"private request")
+
+            return drive(8080, submit, clients, **load)
+
+        with (TemporaryDirectory() as temp, patch("socket.create_connection") as create,
+              patch.multiple(controls, SOURCES={"shop": ""}, LADDER=(1,),
+                             trial=fixture, request_counts=lambda _: (1, 1))):
+            root = Path(temp) / "controls"
+            binary = Path(temp) / "default"
+            binary.write_bytes(b"default")
+            sock = create.return_value.__enter__.return_value
+            sock.recv.side_effect = TimeoutError("private reply")
+            with self.assertRaises(ValueError) as caught:
+                controls.calibrate(root, {"shop": binary}, True)
+            self.assertIn("arm=r01-null-shop-c1-p1-default slot=0 phase=measured index=0 "
+                          "operation=read error=TimeoutError", str(caught.exception))
+            self.assertNotIn("private", str(caught.exception))
+            create.assert_called_once()
+            self.assertEqual(len((root / "arms.jsonl").read_text().splitlines()), 1)
+            self.assertFalse((root / "controls.json").exists())
+
+    def test_seed_failures_distinguish_connect_and_send(self):
+        for operation in ("connect", "send"):
+            with self.subTest(operation), patch("socket.create_connection") as create:
+                sock = create.return_value.__enter__.return_value
+                failing = create if operation == "connect" else sock.sendall
+                failing.side_effect = TimeoutError()
+                with self.assertRaisesRegex(WorkerFailure, f"phase=seed index=0 operation={operation}"):
+                    shop(8080)
+                failing.assert_called_once()
+
+    def test_w5_failure_identifies_request_or_read(self):
+        for call, operation in [("request", "request"), ("getresponse", "read")]:
+            with self.subTest(call), patch("record_perf.HTTPConnection") as connection:
+                failed = getattr(connection.return_value, call)
+                failed.side_effect = ConnectionResetError(104, "private")
+                with self.assertRaisesRegex(WorkerFailure,
+                                            f"operation={operation} error=ConnectionResetError errno=104"):
+                    drive(8080, w5, clients=1, warmup=0, measured=1)
+                failed.assert_called_once()
 
     def test_verified_miss(self):
         for key, bound, value in [("record_over_default_rps", "low", math.nextafter(.90, 0.)),

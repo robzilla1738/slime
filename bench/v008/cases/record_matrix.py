@@ -33,6 +33,16 @@ def paths(out, service):
     return {arm: out / f"{service}-{arm}" / "main" for arm in ("default", "record")}
 
 
+def measure_service(args, service, log):
+    # Keep the complete diagnostic locally. Only the runner's bounded worker
+    # message belongs in a public job log, never an arbitrary traceback.
+    result = subprocess.run(args, cwd=ROOT, stdout=log, stderr=subprocess.PIPE)
+    log.write(result.stderr)
+    if result.returncode == 2 and result.stderr.startswith(f"service={service} arm=".encode()):
+        print(result.stderr.splitlines()[0][:256].decode("ascii", "replace"), file=sys.stderr)
+    return result.returncode
+
+
 def run(out, compiler):
     out.mkdir()
     inputs = identity(compiler)
@@ -50,7 +60,7 @@ def run(out, compiler):
         args = [sys.executable, "-B", HERE / "record_perf.py", "--service", service,
                 "--default", binaries["default"], "--record", binaries["record"], "--out", out / service]
         with (out / f"{service}.log").open("xb") as log:
-            exits[service] = subprocess.run(args, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT).returncode
+            exits[service] = measure_service(args, service, log)
     save(out / "exits.json", exits)
     same(identity(compiler), inputs, "inputs after run")
 

@@ -126,3 +126,10 @@ python3 -B bench/v008/cases/record_perf_controls.py verify target/control-008 --
 
 The standalone commands return 0 for successful 1.10 calibration, 1 for
 a verified miss and 2 for invalid evidence.
+
+A failed client request stops the arm without a retry. The runner identifies
+the service, arm, zero-based worker slot and request index within the phase.
+For example, `phase=measured index=0 operation=read` refers to reading the
+first timed response. A Shop seed has no worker slot. A barrier timeout has
+no request index. Retain the service log and stderr for investigation.
+These failures invalidate the comparison even when other arms finished.
