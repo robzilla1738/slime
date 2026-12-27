@@ -66,6 +66,24 @@ only for unique paired sites, `unmatched` for a site on one side and
 the Slime document. Rerun the comparison if the binary asset changes.
 These controls exercise VM observations on both selected graphs.
 
+## Follow inputs through a target-specific dependency
+
+```sh
+node bench/v008/editor/parity.mjs target/debug/slime --transitive
+```
+
+The app calls `pricing`, which selects a `units` package for each target.
+Both libraries embed a local `weights.bin`. Sixteen comparisons change
+the inactive copy, redirect only the web manifest, select identical bytes,
+append an unread byte, offset changes in both libraries, share a provider
+across targets, split them again and restore the original tree.
+
+The CLI, editor adapter and MCP must agree on each VM observation. The
+checks trace both call edges, distinguish manifest changes from changes
+to embedded bytes, follow affected callers and verify editor jumps on
+both sides. The normal parity run records these cases under `transitive`,
+separately from the 13 direct `embedded` comparisons.
+
 ## Find an allocation that changes no results
 
 ```sh

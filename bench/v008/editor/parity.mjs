@@ -35,6 +35,7 @@ const focused = new Map([
   ["--gpu", ["gpu", gpuControls]],
   ["--allocations", ["allocations", allocationControls]],
   ["--embedded", ["embedded", embeddedControls]],
+  ["--transitive", ["transitive", transitiveControls]],
 ]).get(process.argv[3]);
 const count = focused ? 1 : Number(process.argv[3] ?? 1000);
 assert(Number.isSafeInteger(count) && count > 0);
@@ -509,6 +510,149 @@ async function embeddedControls() {
   };
 }
 
+// The middle package owns the target selection. Redirecting its dependency
+// can change the selected bytes while every Slime document stays identical.
+async function transitiveControls() {
+  const web = join(root, "transitive-web.case");
+  writeFileSync(
+    web,
+    "case v1 impact\ntarget web\nwatch result\nstep check outer\n",
+  );
+  const sources = {
+    rates: "use pricing.{price}\npub fn outer() -> u32 { price() }\n",
+    pricing:
+      'use units.{unit}\npub fn price() -> u32 { let data = embed("weights.bin")\n unit() + data[0usize].to_u32() }\n',
+    units:
+      '// Generated 水\npub fn unit() -> u32 { let data = embed("weights.bin")\n data[0usize].to_u32() }\n',
+  };
+  const digest = createHash("sha256")
+    .update(readFileSync(fixture))
+    .update(readFileSync(web));
+  function publish(side, route, data) {
+    const dir = join(root, "transitive", side);
+    const deps = {
+      rates:
+        '[dependencies]\npricing = { path = "../pricing", capabilities = [] }\n',
+      pricing:
+        '[target.native.dependencies]\nunits = { path = "../native", capabilities = [] }\n' +
+        `[target.web.dependencies]\nunits = { path = "../${route}", capabilities = [] }\n`,
+    };
+    for (const folder of ["rates", ...Object.keys(data)]) {
+      const pkg = folder in deps ? folder : "units";
+      const config = manifest(pkg, "lib.slime") + (deps[pkg] ?? "");
+      const path = join(dir, folder);
+      mkdirSync(path, { recursive: true });
+      writeFileSync(join(path, "slime.toml"), config);
+      writeFileSync(join(path, "lib.slime"), sources[pkg]);
+      if (folder !== "rates")
+        writeFileSync(join(path, "weights.bin"), Buffer.from(data[folder]));
+      digest.update(
+        JSON.stringify([folder, config, sources[pkg], data[folder]]),
+      );
+    }
+    return join(dir, "rates");
+  }
+
+  const initial = { pricing: [2], native: [10], web: [70], shadow: [80] };
+  const base = publish("base", "web", initial);
+  const edits = [
+    // name, selected web folder, replacement bytes, native and web results
+    ["inactive", "web", { shadow: [99] }, 12, 72],
+    ["redirect", "shadow", {}, 12, 82],
+    ["same-bytes", "shadow", { shadow: [70] }, 12, 72],
+    ["unused-tail", "shadow", { shadow: [70, 0] }, 12, 72],
+    ["offsetting", "web", { pricing: [1], web: [71] }, 11, 72],
+    ["shared", "native", { native: [11] }, 13, 13],
+    ["split", "web", { web: [75] }, 12, 77],
+    ["restored", "web", {}, 12, 72],
+  ];
+  for (const [name, route, changes, nativeResult, webResult] of edits) {
+    digest.update(JSON.stringify([name, nativeResult, webResult]));
+    const data = { ...initial, ...changes };
+    const edit = publish("edit", route, data);
+    for (const target of ["native", "web"]) {
+      const native = target === "native";
+      const oldValue = native ? 12 : 72;
+      const newValue = native ? nativeResult : webResult;
+      const report = await compareAll(
+        `transitive-${name}-${target}`,
+        base,
+        edit,
+        native ? fixture : web,
+        Number(oldValue !== newValue),
+      );
+      assert.equal(report.target, target);
+      if (oldValue !== newValue) {
+        assert.equal(report.first_difference.before, "u32:" + oldValue);
+        assert.equal(report.first_difference.after, "u32:" + newValue);
+      }
+      const { inputs_before, inputs_after, abi_consumers, affected } =
+        report.impact;
+      assert.deepEqual(inputs_before.sources, inputs_after.sources);
+      const unit = data[native ? "native" : route];
+      const unitChanged = !Buffer.from(unit).equals(
+        Buffer.from(initial[target]),
+      );
+      const changed = [];
+      if (changes.pricing) changed.push("pricing/lib.slime");
+      if (unitChanged) changed.push("units/lib.slime");
+      assert.deepEqual(
+        affected.toSorted(),
+        [
+          ...(changed.length ? ["__pkg_pricing__price", "outer"] : []),
+          ...(unitChanged ? ["__pkg_units__unit"] : []),
+        ].sort(),
+      );
+      assert.equal(report.impact.can_skip_tests, false);
+
+      const pin = (side) =>
+        abi_consumers[side].packages.find((pkg) => pkg.name === "pricing")
+          .sha256;
+      assert.equal(pin("before") === pin("after"), route === "web");
+      for (const row of inputs_before.embedded) {
+        const file = row.location.file;
+        const after = inputs_after.embedded.find(
+          (r) => r.location.file === file,
+        );
+        assert.equal(row.digest === after.digest, !changed.includes(file));
+      }
+      checkTransitiveSide(report, "before", sources, changed, initial[target]);
+      checkTransitiveSide(report, "after", sources, changed, unit);
+    }
+  }
+  return { count: edits.length * 2, corpusSha256: digest.digest("hex") };
+}
+
+function checkTransitiveSide(report, side, sources, changed, unit) {
+  const graph = report.impact.abi_consumers[side];
+  assert.equal(graph.unresolved, 0);
+  assert.deepEqual(
+    graph.direct_calls.map((c) => c.consumer + "/" + c.provider).sort(),
+    ["pricing/units", "rates/pricing"],
+  );
+  const rows = report.impact["inputs_" + side].embedded;
+  assert.deepEqual(rows.map((r) => r.location.file).sort(), [
+    "pricing/lib.slime",
+    "units/lib.slime",
+  ]);
+  for (const row of rows) {
+    const file = row.location.file;
+    assert.equal(
+      row.comparison,
+      changed.includes(file) ? "changed" : "unchanged",
+    );
+    assert.equal(row.bytes, file === "units/lib.slime" ? unit.length : 1);
+  }
+  const jumps = choices(report).filter(
+    (row) => row.side === side && row.label === "Embedded input",
+  );
+  assert.deepEqual(jumps.map((j) => j.loc.file).sort(), changed);
+  for (const jump of jumps) {
+    const text = sources[jump.loc.file.split("/")[0]];
+    assert.equal(offset(text, jump), text.indexOf("embed("));
+  }
+}
+
 async function missingInput(base, candidate, file) {
   const id = "absent-web";
   const params = {
@@ -876,6 +1020,7 @@ async function main() {
   await realImporter();
   const targetEvidence = await targetControls();
   const embedded = await embeddedControls();
+  const transitive = await transitiveControls();
   const allocations = await allocationControls();
   const gpu = await gpuControls();
   for (let id = 1; id <= 2 * count; id++) {
@@ -928,6 +1073,7 @@ async function main() {
       realImporter: true,
       targetEvidence,
       embedded,
+      transitive,
       allocations,
       gpu,
       compilerSha256,
