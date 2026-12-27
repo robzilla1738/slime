@@ -1,5 +1,7 @@
 """Bind a local qualification run to its inputs. Never authorizes publication."""
 import argparse
+from contextlib import closing
+import sqlite3
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -72,8 +74,60 @@ def history(path, count, seed, compiler):
             "selection compiler, seed or coverage mismatch")
 
 
+def purchases(folder, compiler):
+    source = BENCH / "cases/purchases"
+    data = read(folder / "receipt.json")
+    require(data["schema"] == "slime-purchases/1" and data["compiler_sha256"] == compiler
+            and data["contract_sha256"] == digest(source / "purchases.contract")
+            and data["case_sha256"] == digest(folder / "purchases.slimecase")
+            and data["companion_sha256"] == digest(folder / "purchases.slime")
+            and data["interfaces"] == ["cli", "mcp"]
+            and data["checked_paths"] == ["direct", "retained", "companion"],
+            "purchase inputs or interfaces differ")
+    require(data["wrong_retry"]["error_code"] == "E_RESPONSE_MISMATCH"
+            and data["wrong_retry"]["exit_code"] == 1, "incorrect retry policy accepted")
+    for name in ("broken", "cosmetic", "fixed"):
+        candidate = folder / name
+        row = data["candidates"][name]
+        proof = row["proof"]
+        require(row["binary_sha256"] == proof["candidate_sha256"] == digest(candidate / "service")
+                and row["source_sha256"] == digest(candidate / "service.slime")
+                and row["capture_sha256"] == digest(candidate / "register.slimerun"),
+                f"missing purchase artifacts {name}")
+        expected = [[4101, 379]]
+        events = []
+        for key in (4101, 4102):
+            receipt_id = 4101 if name == "broken" else key
+            events.extend([["RequestStart", str(key), '{"cents":379}'],
+                           ["TxOutcome", str(key), "committed"],
+                           ["ResponseSent", str(key), 201, '{"purchase":%d,"cents":379}' % receipt_id]])
+        if name == "fixed":
+            expected.append([4102, 379])
+            require(row["source_sha256"] == digest(source / "service.slime")
+                    and proof["exit_code"] == 0 and proof["verdict"] == "pass"
+                    and proof["first_wrong_effect"] is None, "purchase repair failed")
+        else:
+            require(proof["exit_code"] == 1 and proof["verdict"] == "fail"
+                    and proof["error_code"] == "E_DURABLE_MISMATCH"
+                    and proof["first_wrong_effect"] == dict(actual=None, before=None, expected=379,
+                        boundary="after_response", column="cents", table="purchases", pk="4102", request_id="4102"),
+                    f"missed purchase failure {name}")
+        handles = proof["ownership"]
+        require(row["rows"] == expected and row["events"] == events and handles["complete"] is True
+                and handles["opened"] == handles["closed"] > 3 and not handles["violations"]
+                and not handles["leaked"], f"purchase observations differ {name}")
+        # The fixed service also accepts a new 801-cent order after restart.
+        if name == "fixed":
+            expected.append([4103, 801])
+        db = (candidate / "register.db").resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(db, uri=True)) as conn:
+            actual = conn.execute("SELECT id,cents FROM purchases ORDER BY id")
+            require([list(r) for r in actual] == expected, f"wrong recovered purchases {name}")
+
+
 def audit(out, binary, mode):
     compiler = digest(binary)
+    purchases(out / "purchases", compiler)
     smoke = mode == "smoke"
     n = 12 if smoke else 1000
     incident = read(out / "incident.json")

@@ -1,0 +1,33 @@
+[contract]
+contract_version = 2
+schema_id = "native_http_sql_v1"
+schema_version = 1
+require_all_requests = true
+require_handle_cleanup = true
+require_tx_atomicity = true
+
+[response_status]
+"4101" = 201
+"4102" = 201
+
+[response_body]
+"4101" = "{\"purchase\":4101,\"cents\":379}"
+"4102" = "{\"purchase\":4102,\"cents\":379}"
+
+[after_i64]
+"4101.purchases.4101.cents" = 379
+"4102.purchases.4101.cents" = 379
+"4102.purchases.4102.cents" = 379
+
+[expected_i64]
+"purchases.4101.cents" = 379
+"purchases.4102.cents" = 379
+
+[expected_row_counts]
+purchases = 2
+
+[validation_probe]
+method = "POST"
+path = "/purchases"
+body = "{\"cents\":0}"
+status = 400

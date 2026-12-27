@@ -1,0 +1,279 @@
+{
+  "schema": "slime-purchases/1",
+  "compiler_sha256": "a1add59a5aae7da8571edbc0818246b4cec51c817075ea37a72e2a6f7eb3a87b",
+  "contract_sha256": "da67d1499ca91ccc58403b244641eee63d23ecd31001a38ed43b326fc1a913c0",
+  "case_sha256": "fea31cc17c3b06a892c232a3dea6ba4174240318e4a30f7b53cae32717ec78ae",
+  "companion_sha256": "519b85cccc54da57a3f24a3b2d1d6560173ed26c18815cd54f40bf1bc630ebb9",
+  "candidates": {
+    "broken": {
+      "events": [
+        [
+          "RequestStart",
+          "4101",
+          "{\"cents\":379}"
+        ],
+        [
+          "TxOutcome",
+          "4101",
+          "committed"
+        ],
+        [
+          "ResponseSent",
+          "4101",
+          201,
+          "{\"purchase\":4101,\"cents\":379}"
+        ],
+        [
+          "RequestStart",
+          "4102",
+          "{\"cents\":379}"
+        ],
+        [
+          "TxOutcome",
+          "4102",
+          "committed"
+        ],
+        [
+          "ResponseSent",
+          "4102",
+          201,
+          "{\"purchase\":4101,\"cents\":379}"
+        ]
+      ],
+      "rows": [
+        [
+          4101,
+          379
+        ]
+      ],
+      "capture_sha256": "5953c3f971cc5d8e869bfc29914dd0bdfde2677988d38a3512f7a9c176d97d4a",
+      "binary_sha256": "7aa484bc30a72f7b088c7a49696fb06c753eba4705728d9e5a29d3017567cf73",
+      "source_sha256": "1aefd8bf4d031703d410241668e7526b22dd3f49a64cd08a47e5455980c89b7a",
+      "proof": {
+        "exit_code": 1,
+        "verdict": "fail",
+        "error_code": "E_DURABLE_MISMATCH",
+        "actual": null,
+        "expected": 379,
+        "first_wrong_effect": {
+          "actual": null,
+          "before": null,
+          "boundary": "after_response",
+          "column": "cents",
+          "expected": 379,
+          "pk": "4102",
+          "request_id": "4102",
+          "table": "purchases"
+        },
+        "ownership": {
+          "closed": 10,
+          "complete": true,
+          "leaked": [],
+          "opened": 10,
+          "scope": "NetConn,DbConn,DbStmt,DbTx",
+          "violations": []
+        },
+        "candidate_sha256": "7aa484bc30a72f7b088c7a49696fb06c753eba4705728d9e5a29d3017567cf73"
+      }
+    },
+    "cosmetic": {
+      "events": [
+        [
+          "RequestStart",
+          "4101",
+          "{\"cents\":379}"
+        ],
+        [
+          "TxOutcome",
+          "4101",
+          "committed"
+        ],
+        [
+          "ResponseSent",
+          "4101",
+          201,
+          "{\"purchase\":4101,\"cents\":379}"
+        ],
+        [
+          "RequestStart",
+          "4102",
+          "{\"cents\":379}"
+        ],
+        [
+          "TxOutcome",
+          "4102",
+          "committed"
+        ],
+        [
+          "ResponseSent",
+          "4102",
+          201,
+          "{\"purchase\":4102,\"cents\":379}"
+        ]
+      ],
+      "rows": [
+        [
+          4101,
+          379
+        ]
+      ],
+      "capture_sha256": "bb27a6e038d74d5ce39a854ee35a4f5f29485d196ea13d18acbb0c3420729445",
+      "binary_sha256": "5fde78f00c57e3e873e45254f32530c909492fd1fb4a07a6130a495bad1320b6",
+      "source_sha256": "faf543258f46a01e88a8eba7ec28396d4545fe8d4d4bfda745a40c1d74e03d84",
+      "proof": {
+        "exit_code": 1,
+        "verdict": "fail",
+        "error_code": "E_DURABLE_MISMATCH",
+        "actual": null,
+        "expected": 379,
+        "first_wrong_effect": {
+          "actual": null,
+          "before": null,
+          "boundary": "after_response",
+          "column": "cents",
+          "expected": 379,
+          "pk": "4102",
+          "request_id": "4102",
+          "table": "purchases"
+        },
+        "ownership": {
+          "closed": 10,
+          "complete": true,
+          "leaked": [],
+          "opened": 10,
+          "scope": "NetConn,DbConn,DbStmt,DbTx",
+          "violations": []
+        },
+        "candidate_sha256": "5fde78f00c57e3e873e45254f32530c909492fd1fb4a07a6130a495bad1320b6"
+      }
+    },
+    "fixed": {
+      "events": [
+        [
+          "RequestStart",
+          "4101",
+          "{\"cents\":379}"
+        ],
+        [
+          "TxOutcome",
+          "4101",
+          "committed"
+        ],
+        [
+          "ResponseSent",
+          "4101",
+          201,
+          "{\"purchase\":4101,\"cents\":379}"
+        ],
+        [
+          "RequestStart",
+          "4102",
+          "{\"cents\":379}"
+        ],
+        [
+          "TxOutcome",
+          "4102",
+          "committed"
+        ],
+        [
+          "ResponseSent",
+          "4102",
+          201,
+          "{\"purchase\":4102,\"cents\":379}"
+        ]
+      ],
+      "rows": [
+        [
+          4101,
+          379
+        ],
+        [
+          4102,
+          379
+        ]
+      ],
+      "capture_sha256": "b9882af11bfb9b9340a11613795329f4aec3d0fd5030147f8458f8acd372cc80",
+      "binary_sha256": "f0cf1d4e76ee562cb2e8f9a79f14f79cb7f89ec0e0ca0241956f8bbb714710ac",
+      "source_sha256": "24c8813378bbf1fd998fa69b36f51c91aca72b05c6e4bc3dfdbc6efeb4ac65af",
+      "proof": {
+        "exit_code": 0,
+        "verdict": "pass",
+        "error_code": "OK",
+        "actual": {
+          "purchases": [
+            {
+              "cols": {
+                "cents": 379,
+                "id": 4101
+              },
+              "pk": "4101",
+              "version": 1
+            },
+            {
+              "cols": {
+                "cents": 379,
+                "id": 4102
+              },
+              "pk": "4102",
+              "version": 1
+            }
+          ]
+        },
+        "expected": {
+          "expected_i64": {
+            "purchases.4101.cents": 379,
+            "purchases.4102.cents": 379
+          },
+          "expected_row_counts": {
+            "purchases": 2
+          }
+        },
+        "first_wrong_effect": null,
+        "ownership": {
+          "closed": 11,
+          "complete": true,
+          "leaked": [],
+          "opened": 11,
+          "scope": "NetConn,DbConn,DbStmt,DbTx",
+          "violations": []
+        },
+        "candidate_sha256": "f0cf1d4e76ee562cb2e8f9a79f14f79cb7f89ec0e0ca0241956f8bbb714710ac"
+      }
+    }
+  },
+  "wrong_retry": {
+    "exit_code": 1,
+    "verdict": "fail",
+    "error_code": "E_RESPONSE_MISMATCH",
+    "actual": {
+      "body": "{\"purchase\":4102,\"cents\":379}",
+      "status": 201
+    },
+    "expected": {
+      "body": "{\"purchase\":4101,\"cents\":379}",
+      "status": 201
+    },
+    "first_wrong_effect": {
+      "kind": "retry_receipt_mismatch",
+      "request_id": "4102"
+    },
+    "ownership": {
+      "closed": 11,
+      "complete": true,
+      "leaked": [],
+      "opened": 11,
+      "scope": "NetConn,DbConn,DbStmt,DbTx",
+      "violations": []
+    },
+    "candidate_sha256": "f0cf1d4e76ee562cb2e8f9a79f14f79cb7f89ec0e0ca0241956f8bbb714710ac"
+  },
+  "checked_paths": [
+    "direct",
+    "retained",
+    "companion"
+  ],
+  "interfaces": [
+    "cli",
+    "mcp"
+  ]
+}

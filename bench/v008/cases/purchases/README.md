@@ -1,0 +1,36 @@
+# Equal bodies, different purchases
+
+A loopback cash register accepts a canonical `POST /purchases` body such as `{"cents":379}`. A positive decimal `X-Request-Id` identifies the purchase. Two buyers may pay the same amount. Repeating a key and amount returns the stored receipt. Reusing a key for a different amount returns 409.
+
+The [native Slime service](service.slime) uses public HTTP, TCP and SQLite APIs. It looks up the purchase key inside a transaction, inserts a new row only when needed and commits before sending a receipt. It accepts a deliberately narrow wire format. It is a local semantics example, with no authentication or payment processor.
+
+## Replay the saved incident
+
+From the repository root, use a Slime 0.0.8 compiler, the native LLVM toolchain and the SQLite CLI.
+
+```fish
+set d bench/v008/cases/purchases
+target/release/slime test $d/purchases.slime --offline --candidate $d/service.slime --json
+```
+
+The [readable test](purchases.slime) pins the companion [case](purchases.slimecase). The case contains a capture of the faulty native service and an independently authored [contract](purchases.contract). It requires two distinct 201 receipts, committed rows for keys 4101 and 4102 with 379 cents each, atomic transactions and complete observed handle cleanup. There is no retry declaration. The saved test needs no original database or running service. Offline proof starts its own candidate on loopback.
+
+## Recreate the experiment
+
+Use a new output directory. Python runs the clients and independent SQLite checks. All three servers are compiled from Slime.
+
+```fish
+python3 -B bench/v008/cases/purchases/run.py --slime target/release/slime --out target/purchase-proof
+```
+
+| Candidate | Receipt on request 4102 | Stored purchase IDs | Expected verdict |
+| --- | --- | --- | --- |
+| Keyed by amount | 4101 | 4101 | Durable mismatch |
+| Receipt-only patch | 4102 | 4101 | Durable mismatch |
+| Keyed by request ID | 4102 | 4101, 4102 | Pass |
+
+The harness checks the actual recorded request bodies, transaction outcomes and replies. It reads SQLite independently after each request and after shutdown. Following a restart it exercises an actual retry, a conflicting amount, a rejected zero amount and a new 801-cent purchase. These extra checks leave the two-request recording untouched.
+
+Each candidate goes through direct proof, retained-case replay and companion replay via CLI and MCP. The harness also checks the saved case against each fresh candidate. The two faulty builds must fail at `purchases.4102.cents`, after response 4102. A deliberately incorrect contract declaring request 4102 a retry must reject the fixed candidate for a receipt mismatch.
+
+The [receipt](receipt.json) records one run's hashes, HTTP and SQLite observations, verdicts and handle counts. Fresh captures contain new timestamps. Compare their outcomes, not their binary hashes, across runs.
