@@ -1049,7 +1049,7 @@ fn parse_cli() -> (ServerConfig, String, String, String) uses { Process } {
         let flag = Process.arg(i)
         if flag == "--db" && i + 1u32 < argc {
             db_path = Process.arg(i + 1u32)
-            cfg.db_missing = false
+            cfg.db_missing = db_path.len() == 0usize
             i = i + 2u32
         } else if flag == "--port" && i + 1u32 < argc {
             match parse_u32_str(Process.arg(i + 1u32).as_str()) {
@@ -1095,7 +1095,7 @@ fn run_server(conn: DbConn, checkout: Checkout, listener: TcpListener, cfg: Serv
     }
 }
 
-pub fn main() -> i32 uses { Process, Console, Clock, Net, Http, Db } {
+fn serve() -> i32 uses { Process, Console, Clock, Net, Http, Db } {
     Process.install_shutdown_signals()
     let (cfg, db_path, stop_stage, recovery_stop) = parse_cli()
     if cfg.bad_arg || cfg.db_missing {
@@ -1158,4 +1158,12 @@ pub fn main() -> i32 uses { Process, Console, Clock, Net, Http, Db } {
         log_event("schema_failed", 0u64, 0u64, 503u32, "init_schema")
         11i32
     }
+}
+
+// Native main prints an i32 result. Set a failing process status only
+// after serve has released the resources it acquired during startup.
+pub fn main() -> i32 uses { Process, Console, Clock, Net, Http, Db } {
+    let status = serve()
+    if status != 0i32 { Process.exit(status) }
+    status
 }

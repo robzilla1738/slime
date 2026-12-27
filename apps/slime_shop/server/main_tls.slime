@@ -409,7 +409,7 @@ fn handle_tls_conn(conn: DbConn, take tls_in: TlsStream, mut m: Metrics) uses { 
     let _ = tls.close()
 }
 
-pub fn main() -> i32 uses { Process, Console, Clock, Net, Tls, Http, Db } {
+fn serve() -> i32 uses { Process, Console, Clock, Net, Tls, Http, Db } {
     Process.install_shutdown_signals()
     let argc = Process.arg_count()
     let mut db_path = String.new()
@@ -434,7 +434,6 @@ pub fn main() -> i32 uses { Process, Console, Clock, Net, Tls, Http, Db } {
         } else { return 2i32 }
     }
     if db_path.len() == 0usize || cert_path.len() == 0usize || key_path.len() == 0usize {
-        Console.eprintln("{\"event\":\"usage_error\",\"detail\":\"usage: slime_shop_tls --db <path> --tls-cert <pem> --tls-key <pem> [--port <u16>]\"}")
         return 2i32
     }
     let conn = match Db.open(db_path.as_str(), MAX_DL) {
@@ -484,4 +483,15 @@ pub fn main() -> i32 uses { Process, Console, Clock, Net, Tls, Http, Db } {
     } else { 11i32 }
     let _ = conn.close()
     rc
+}
+
+// Native main prints an i32 result. Set a failing process status only
+// after serve has released the resources it acquired during startup.
+pub fn main() -> i32 uses { Process, Console, Clock, Net, Tls, Http, Db } {
+    let status = serve()
+    if status == 2i32 {
+        Console.eprintln("{\"event\":\"usage_error\",\"detail\":\"usage: slime_shop_tls --db <path> --tls-cert <pem> --tls-key <pem> [--port <u16>]\"}")
+    }
+    if status != 0i32 { Process.exit(status) }
+    status
 }
