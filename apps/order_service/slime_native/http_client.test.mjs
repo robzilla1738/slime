@@ -81,6 +81,8 @@ test("reopening W5 checks acknowledged IDs and both receipts even when totals ba
     orders: [["1", 1], ["3", 1]], total: 2,
   };
   const replies = new Map([["1", receipt("1", "2")]]);
+  assert.throws(() => auditUnitImports({ receipts: [], orders: [], total: 0 }, 320, new Map()), /no successful/);
+  assert.throws(() => auditUnitImports(snap, 3, replies, new Set(["3"])), /rejected request/);
   assert.deepEqual(auditUnitImports(snap, 3, replies), { checked: 1, committed: 2, unacknowledged: 1 });
   assert.throws(() => auditUnitImports(snap, 3, new Map([["2", receipt("2", "1")]])), /missing after/);
   assert.throws(() => auditUnitImports(snap, 3, new Map([["1", receipt("1", "1")]])), /wrong HTTP/);

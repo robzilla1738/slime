@@ -221,28 +221,49 @@ async function testShutdownUnderBurst(work) {
     const srv = await launchW5(spec, { database: db });
     let seq = 0;
     const replies = new Map();
+    const rejected = new Set();
+    const errors = [];
+    let stopping = false;
+    let pending = 0;
     const workers = Array.from({ length: 16 }, async () => {
-      for (let k = 0; k < 20; k++) {
+      // Retain at least 320 submissions. Fast servers must still have
+      // active clients when the 40 ms signal timer fires.
+      for (let k = 0; k < 20 || !stopping; k++) {
         const id = String(++seq);
+        pending++;
         try {
           const [st, body] = await httpCall(srv.port, "/import", { req_id: id, csv: `${id},1` }, { timeoutMs: 2500 });
           if (st === 200) replies.set(id, body);
-        } catch {
-          // expected during SIGTERM drain
+          else if (st === 429 || st === 503) rejected.add(id);
+          else errors.push({ id, status: st });
+        } catch (error) {
+          if (!stopping || !["ECONNRESET", "ECONNREFUSED", "EPIPE"].includes(error.code)) {
+            errors.push({ id, error: error.message });
+          }
+        } finally {
+          pending--;
         }
       }
     });
     await sleep(40);
-    await srv.stop("SIGTERM");
-    await Promise.all(workers);
+    const pendingAtSignal = pending;
+    const ackedBeforeSignal = replies.size;
+    stopping = true;
+    try {
+      await srv.stop("SIGTERM", { requireRunning: true });
+    } finally {
+      await Promise.all(workers);
+    }
+    assert.deepEqual(errors, [], "unexpected shutdown responses or transport failures");
+    assert(ackedBeforeSignal > 0 && pendingAtSignal > 0, "missing successful or outstanding work before SIGTERM");
     const snap = inspectOrderDb(db);
     const acked = replies.size;
-    const receipts = auditUnitImports(snap, seq, replies);
+    const receipts = auditUnitImports(snap, seq, replies, rejected);
     assert(snap.total >= acked && snap.total <= seq, `total=${snap.total} acked=${acked} seq=${seq}`);
     assert.equal(snap.orders.length, snap.total);
     assert.equal(snap.requests.length, snap.total);
     console.log(`PASS shutdown_under_burst: acked=${acked} committed=${snap.total} submitted=${seq}`);
-    return { acked, receipts, committed: snap.total, submitted: seq, clean_sigterm_exit: 0 };
+    return { acked, ackedBeforeSignal, pendingAtSignal, receipts, committed: snap.total, submitted: seq, clean_sigterm_exit: 0 };
   } finally {
     process.env = prevEnv;
   }
@@ -279,13 +300,18 @@ async function runSoak(work, durationS = 30) {
         "local port", reason.localPort, "connect ms", reason.connectMs, "elapsed ms", reason.elapsedMs);
     }
     const replies = new Map();
+    const rejected = new Set();
     const traffic = new SoakTraffic(srv.port, (phase, id, [status, body]) => {
       if (status === 200) {
         replies.set(id, body);
         ok++;
-      }
-      else if (status === 429 || status === 503 || status === 504) overloadOrAbort++;
-      else failure(phase, id, status);
+      } else if (status === 429 || status === 503) {
+        rejected.add(id);
+        overloadOrAbort++;
+      } else if (status === 504) {
+        // A deadline may race the commit. Reconcile it as unacknowledged.
+        overloadOrAbort++;
+      } else failure(phase, id, status);
     }, failure);
     const { agent, bursts } = traffic;
     let sampleTimer, sampling, sampleError;
@@ -324,7 +350,7 @@ async function runSoak(work, durationS = 30) {
       assert(rssAfterPrewarm > 0 && rssWin1.length && rssWin2.length, "missing RSS window");
       const { fds: finalFds, rss: finalRss } = await sampleProcess(srv.pid);
       fdSamples.push({ ms: Math.round(performance.now() - t0), fds: finalFds });
-      await srv.stop("SIGTERM");
+      await srv.stop("SIGTERM", { requireRunning: true });
 
       const med = (arr) => {
         if (!arr.length) return 0;
@@ -346,7 +372,7 @@ async function runSoak(work, durationS = 30) {
       let receipts, auditError;
       try {
         assert.equal(replies.size, ok, "duplicate acknowledgement");
-        receipts = auditUnitImports(snap, traffic.seq, replies);
+        receipts = auditUnitImports(snap, traffic.seq, replies, rejected);
         console.log("Durable receipts", JSON.stringify(receipts));
       } catch (error) {
         auditError = error;

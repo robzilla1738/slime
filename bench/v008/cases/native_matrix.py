@@ -17,7 +17,7 @@ def check(slime, archive, contract, case, binary, code, request=None, actual=Non
             stats = report["ownership"]
             assert stats["complete"] and stats["opened"] == stats["closed"] > 3, stats
         reports.append(report)
-    for field in ["verdict", "request_id", "actual", "expected", "first_wrong_effect",
+    for field in ["verdict", "error_code", "confidence_scope", "interrupted_request", "request_id", "actual", "expected", "first_wrong_effect",
                   "missing_evidence", "candidate_sha256", "span", "candidate_source"]:
         assert reports[0].get(field) == reports[1].get(field), (field, reports)
     print(contract.stem, binary.parent.name, report["verdict"], report["detail"])

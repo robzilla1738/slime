@@ -113,10 +113,14 @@ export async function launchW5(spec, { database, port = 0, fault = "none", start
     pid: child.pid,
     port: listeningPort,
     stderr: () => stderr,
-    async stop(signal = "SIGTERM") {
+    async stop(signal = "SIGTERM", { requireRunning = false } = {}) {
       lines.close();
-      if (child.exitCode !== null || child.signalCode !== null) return;
-      child.kill(signal);
+      if (child.exitCode !== null || child.signalCode !== null) {
+        if (requireRunning) throw new Error(`server exited before ${signal}: ${child.exitCode}/${child.signalCode}`);
+        return;
+      }
+      const sent = child.kill(signal);
+      if (requireRunning && !sent) throw new Error(`could not deliver ${signal}`);
       const [code, reason] = await exited;
       if (signal === "SIGKILL") {
         if (reason !== "SIGKILL") {

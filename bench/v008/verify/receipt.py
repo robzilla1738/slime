@@ -85,7 +85,10 @@ def purchases(folder, compiler):
             and data["checked_paths"] == ["direct", "retained", "companion"],
             "purchase inputs or interfaces differ")
     require(data["wrong_retry"]["error_code"] == "E_RESPONSE_MISMATCH"
-            and data["wrong_retry"]["exit_code"] == 1, "incorrect retry policy accepted")
+            and data["wrong_retry"]["exit_code"] == 1
+            and data["wrong_retry"]["first_wrong_effect"] == {
+                "kind": "retry_receipt_mismatch", "request_id": "4102"
+            }, "incorrect retry policy accepted")
     for name in ("broken", "cosmetic", "fixed"):
         candidate = folder / name
         row = data["candidates"][name]
