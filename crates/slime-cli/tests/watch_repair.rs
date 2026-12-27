@@ -436,18 +436,32 @@ fn nested_sibling_repairs_shift_only_enclosing_ends() {
 
 #[test]
 fn staggered_whole_file_repairs_and_undo_publish_one_generation_each() {
-    check_staggered_callers("staggered", false);
+    check_staggered_callers("staggered", false, false);
 }
 
 #[test]
 fn staggered_truncate_and_split_writes_preserve_the_complete_caller_batch() {
-    check_staggered_callers("split", true);
+    check_staggered_callers("split", true, false);
 }
 
-fn check_staggered_callers(name: &str, split: bool) {
+// Linux also tracks IN_CLOSE_WRITE. Keep all eight descriptors open through
+// publication so a missing close cannot hide a complete in-place repair.
+#[cfg(target_os = "linux")]
+#[test]
+fn staggered_in_place_writers_do_not_require_close_write() {
+    check_staggered_callers("open", false, true);
+    check_staggered_callers("open-split", true, true);
+}
+
+fn check_staggered_callers(name: &str, split: bool, hold_open: bool) {
     const CALLERS: usize = 8;
+    const PREFIX: &str = "use rates.*\n";
+    enum Save {
+        Whole { staged: PathBuf, live: PathBuf },
+        InPlace { file: fs::File, text: String },
+    }
     let caller = |i: usize, suffix: &str| {
-        format!("use rates.*\npub fn cost_{i}() -> i32 {{ price(2i32{suffix}) }}\n")
+        format!("{PREFIX}pub fn cost_{i}() -> i32 {{ price(2i32{suffix}) }}\n")
     };
     let mut checks = WatchChecks::start(name, |root| {
         let modules = (0..CALLERS).map(|i| format!("mod item_{i}\n")).collect::<String>();
@@ -469,43 +483,81 @@ fn check_staggered_callers(name: &str, split: bool) {
         // Keep unrelated disk I/O out of the timed writer. Opening a file or
         // writing the cold oracle can itself exceed the single-file quiet
         // period under heavy load. No live bytes change during preparation.
-        let mut edits = Vec::new();
+        let mut edits = Vec::with_capacity(CALLERS);
         for i in 0..CALLERS {
             let path = format!("app/src/item_{i}.slime");
             let text = caller(i, suffix);
             fs::write(checks.root.join("cold").join(&path), &text).expect("cold caller");
-            let file = fs::OpenOptions::new()
-                .write(true)
-                .open(checks.root.join("watch").join(path))
-                .expect("open live caller");
-            edits.push((file, text));
+            let live = checks.root.join("watch").join(path);
+            let save = if hold_open || (split && (i <= 1 || i == CALLERS / 2)) {
+                let file = fs::OpenOptions::new()
+                    .write(true)
+                    .open(live)
+                    .expect("open live caller");
+                Save::InPlace { file, text }
+            } else {
+                let staged = live.with_extension("pending");
+                fs::write(&staged, text).expect("stage whole caller");
+                Save::Whole { staged, live }
+            };
+            edits.push(save);
         }
-        for (i, (file, text)) in edits.iter_mut().enumerate() {
-            if split && (i <= 1 || i == CALLERS / 2) {
+        let mut timings = Vec::with_capacity(CALLERS);
+        let start = Instant::now();
+        for (i, save) in edits.iter_mut().enumerate() {
+            let begin = start.elapsed();
+            let partial = split && (i <= 1 || i == CALLERS / 2);
+            if let (true, Save::InPlace { file, .. }) = (partial, &mut *save) {
+                // Each handle starts at offset zero. Hold the first caller
+                // empty and the two later ones partially written.
                 file.set_len(0).expect("truncate caller");
-                if i == 0 {
-                    std::thread::sleep(Duration::from_millis(20));
-                } else {
-                    file.write_all(b"use rates.*\n").expect("start staggered write");
+                if i != 0 {
+                    file.write_all(PREFIX.as_bytes()).expect("start split save");
                 }
             }
-            // One longer write stalls an established stream of edits.
-            // The complete rewrite spans more than one polling interval.
-            if i != 0 {
-                // The split second caller may share a snapshot with the
-                // first complete one. Exercise both that boundary and a
-                // later stall after multiple callers have advanced.
-                let gap = if i == CALLERS / 2 || (split && i == 1) { 185 } else { 22 };
+            let ready = start.elapsed();
+            // Stall the split second caller at the first snapshot boundary
+            // and both kinds of saves once multiple callers have advanced.
+            let gap = match i {
+                0 if split => 20,
+                0 => 0,
+                1 if split => 185,
+                _ if i == CALLERS / 2 => 185,
+                _ => 22,
+            };
+            if gap != 0 {
                 std::thread::sleep(Duration::from_millis(gap));
             }
-            file.rewind().expect("rewind caller");
-            file.set_len(0).expect("truncate before rewrite");
-            file.write_all(text.as_bytes()).expect("staggered edit");
+            let awake = start.elapsed();
+            match save {
+                Save::Whole { staged, live } => {
+                    fs::rename(staged, live).expect("publish whole caller");
+                }
+                Save::InPlace { file, text } => {
+                    let remaining = if hold_open {
+                        // Exercise a complete rewrite, including replacing
+                        // the prefix that was visible during a split save.
+                        file.rewind().expect("rewind caller");
+                        file.set_len(0).expect("truncate before rewrite");
+                        text.as_str()
+                    } else if i == 0 {
+                        text.as_str()
+                    } else {
+                        text.strip_prefix(PREFIX)
+                            .expect("caller starts with import")
+                    };
+                    file.write_all(remaining.as_bytes())
+                        .expect("finish split save");
+                }
+            }
+            timings.push((i, begin, ready, awake, start.elapsed()));
         }
-        let (revision, incremental) = checks.check(step, None, codes);
-        assert!(incremental, "{step}");
+        let context =
+            format!("{name} {step}, elapsed (caller, begin, ready, awake, published) {timings:?}");
+        let (revision, incremental) = checks.check(&context, None, codes);
+        assert!(incremental, "{context}");
         if suffix.is_empty() {
-            assert_eq!(revision, broken);
+            assert_eq!(revision, broken, "{context}");
         }
     }
     checks.finish();
