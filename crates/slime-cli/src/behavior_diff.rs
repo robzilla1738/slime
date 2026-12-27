@@ -1,6 +1,5 @@
 //! Ordered, projection-scoped comparison of two independently compiled VM sessions.
 use crate::commands::{compile_verified_mir, parse_typed_arg, read_source, resolve_package_dir};
-use slime_diagnostics::SourceMap;
 use slime_lower::BuildProfile;
 use slime_lsp::json::JsonValue as Json;
 use slime_mir::{Module, Type};
@@ -182,11 +181,12 @@ impl<'a> Case<'a> {
     }
 }
 
+mod consumers;
 mod impact;
 mod regression;
 use crate::program_inputs::Source;
 
-fn load(path: &str, files: &mut SourceMap) -> Result<(Module, String, Source), String> {
+fn load(path: &str, context: &mut consumers::Context) -> Result<(Module, String, Source), String> {
     if let Some(dir) = resolve_package_dir(path) {
         let pkg = compile_package_with_sources(
             &dir,
@@ -196,7 +196,7 @@ fn load(path: &str, files: &mut SourceMap) -> Result<(Module, String, Source), S
                 locked: false,
                 offline: true,
             },
-            files,
+            &mut context.files,
         )
         .map_err(|errors| {
             errors
@@ -205,6 +205,7 @@ fn load(path: &str, files: &mut SourceMap) -> Result<(Module, String, Source), S
                 .collect::<Vec<_>>()
                 .join("\n")
         })?;
+        context.bind(&pkg);
         let hash = blake3::hash(&crate::program_inputs::identity(
             &pkg.mir,
             pkg.lockfile.to_toml().as_bytes(),
@@ -213,7 +214,7 @@ fn load(path: &str, files: &mut SourceMap) -> Result<(Module, String, Source), S
     } else {
         let text = read_source(path)?;
         let mir = compile_verified_mir(path, &text)?;
-        files.add_file("input.slime", text.clone());
+        context.files.add_file("input.slime", text.clone());
         let hash = blake3::hash(&crate::program_inputs::identity(&mir, text.as_bytes()));
         Ok((mir, hash.to_string(), Source::File(path.to_owned(), text)))
     }
@@ -561,8 +562,8 @@ impl DiffArgs {
             .map(|l| l.split_whitespace().collect())
             .collect::<Vec<_>>();
         let case = Case::parse(&rows)?;
-        let mut original_files = SourceMap::new();
-        let mut proposed_files = SourceMap::new();
+        let mut original_files = consumers::Context::default();
+        let mut proposed_files = consumers::Context::default();
         let (base, base_hash, original) = load(&self.base, &mut original_files)?;
         let (candidate, candidate_hash, proposed) = load(&self.candidate, &mut proposed_files)?;
         let mut report = Report::default();
@@ -684,6 +685,15 @@ impl DiffArgs {
                     field("projection"),
                     field("before"),
                     field("after")
+                ));
+            }
+        }
+        if let Some(side) = result.get("impact").and_then(|impact| impact.get("abi_consumers")).and_then(|abi| abi.get("after")) {
+            if let Some(calls) = side.get("direct_calls").and_then(Json::as_array) {
+                let users = side.get("changed_layout_users").and_then(Json::as_array).map_or(0, <[_]>::len);
+                lines.push(format!(
+                    "Candidate package graph  {} cross-package call sites  {users} changed record uses  external consumers unknown",
+                    calls.len()
                 ));
             }
         }

@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use slime_diagnostics::{FileId, SourceMap};
 
-fn location(files: &SourceMap, span: slime_mir::Span) -> Json {
+pub(super) fn location(files: &SourceMap, span: slime_mir::Span) -> Json {
     let Some(file) = files.get(FileId(span.file)) else {
         return Json::Null;
     };
@@ -69,20 +69,21 @@ fn inputs(module: &Module, files: &SourceMap) -> Json {
     ])
 }
 
+pub(super) fn parameters(f: &Function) -> Json {
+    Json::Array(
+        f.param_locals()
+            .iter()
+            .map(|p| text(&format!("{:?}", p.ty)))
+            .collect(),
+    )
+}
+
 fn contract(f: Option<&Function>, files: &SourceMap) -> Json {
     let Some(f) = f else { return Json::Null };
     object([
         ("location", location(files, f.span)),
         ("public", Json::Bool(f.is_pub)),
-        (
-            "parameters",
-            Json::Array(
-                f.param_locals()
-                    .iter()
-                    .map(|p| text(&format!("{:?}", p.ty)))
-                    .collect(),
-            ),
-        ),
+        ("parameters", parameters(f)),
         ("returns", text(&format!("{:?}", f.ret_ty))),
         ("fast_math", Json::Bool(f.is_fast_math)),
         ("foreign", Json::Bool(f.extern_c.is_some())),
@@ -152,7 +153,7 @@ fn layout(module: &Module, def: &StructDef) -> Json {
     ])
 }
 
-fn changed_layouts(before: &Module, after: &Module) -> Vec<Json> {
+fn changed_layouts<'a>(before: &'a Module, after: &'a Module) -> BTreeMap<&'a str, Json> {
     // Preserve duplicate display names rather than guessing which instantiation corresponds.
     let mut pairs = BTreeMap::<&str, [Vec<Json>; 2]>::new();
     for (side, module) in [before, after].into_iter().enumerate() {
@@ -164,11 +165,14 @@ fn changed_layouts(before: &Module, after: &Module) -> Vec<Json> {
         .into_iter()
         .filter(|(_, [old, new])| old != new)
         .map(|(name, [old, new])| {
-            object([
-                ("record", text(name)),
-                ("before", Json::Array(old)),
-                ("after", Json::Array(new)),
-            ])
+            (
+                name,
+                object([
+                    ("record", text(name)),
+                    ("before", Json::Array(old)),
+                    ("after", Json::Array(new)),
+                ]),
+            )
         })
         .collect()
 }
@@ -176,9 +180,11 @@ fn changed_layouts(before: &Module, after: &Module) -> Vec<Json> {
 pub(super) fn report(
     before: &Module,
     after: &Module,
-    original: &SourceMap,
-    proposed: &SourceMap,
+    old_context: &super::consumers::Context,
+    new_context: &super::consumers::Context,
 ) -> Json {
+    let original = &old_context.files;
+    let proposed = &new_context.files;
     let mut reverse = BTreeMap::<&str, BTreeSet<&str>>::new();
     let mut by_name = BTreeMap::<&str, [Option<&Function>; 2]>::new();
     let mut indirect = BTreeSet::new();
@@ -214,8 +220,19 @@ pub(super) fn report(
         }
     }
     let layouts = changed_layouts(before, after);
+    let changed_records = layouts.keys().copied().collect();
+    let consumers = object([
+        (
+            "scope",
+            text("static package calls and MIR types in this native graph"),
+        ),
+        ("execution", text("unknown")),
+        ("external_consumers", text("unknown")),
+        ("before", old_context.consumers(before, &changed_records)),
+        ("after", new_context.consumers(after, &changed_records)),
+    ]);
     // Identical function MIR may reference a record by an unchanged numeric
-    // ID. Until layout consumers can be proved, include every local caller.
+    // ID. Typed users are evidence, not exhaustive. Keep the full local fallback.
     if !layouts.is_empty() {
         affected.extend(by_name.keys().copied());
     }
@@ -243,7 +260,11 @@ pub(super) fn report(
         ),
         ("inputs_before", inputs(before, original)),
         ("inputs_after", inputs(after, proposed)),
-        ("layout_changes", Json::Array(layouts)),
+        (
+            "layout_changes",
+            Json::Array(layouts.into_values().collect()),
+        ),
+        ("abi_consumers", consumers),
         ("changed", Json::Array(changed)),
         ("affected", names(affected)),
         ("affected_kernels", Json::Array(kernels)),
