@@ -374,7 +374,7 @@ The CPU must reconstruct the entire result from the snapshot. A separate
 JavaScript calculation checks all 8,388,832 bytes, including padding.
 Calibration uses different inputs to rule out a stale result.
 
-On Chrome with Apple WebGPU, the frozen `cce9e1d` compiler passed. Recovery
+On Chrome with Apple WebGPU, the `311c3d0` and `95785f6` compilers passed. Recovery
 used 257 CPU tiles with a 65,536-byte Wasm scratch reservation. The runtime
 reported unknown transfer totals on loss. Chrome received a fourth submit
 call after destruction, but only the first readback completed. The report
