@@ -21,6 +21,14 @@ In `TokenBucket.try_take`, change `now_ms > self.last_ms` to `now_ms > true`. Se
 - The outline and diagnostics refer to the active buffer. Slime LSP checks it against the project loaded from disk. The results cover that file and do not run tests or certify the entire package.
 - Opening a different file or reopening the current one asks before discarding edits. The browser keeps up to 200 undo steps in memory for a single open file.
 
+### External saves and competing edits
+
+The editor keeps one file descriptor for the last source read or saved. It checks the path and read permission before reusing it, then reads the bytes again. Replacing the file from another editor changes the descriptor on the next read. Saving a stale version still returns HTTP 409.
+
+The service checks the original and staged file metadata again after reading the staged bytes. A detected change stops the save before rename. This narrows the race with another writer. The checks and rename are separate filesystem operations, so use a single writer when coordinating edits.
+
+After building the web bindings, run `node --test apps/slime_editor/save.test.mjs` to exercise replacement, descriptor reuse and conflicts during the final read. The [standalone disk benchmark](../../bench/v008/editor/README.md#f100-disk-saves) includes the time spent by a separate watcher opening the replacement.
+
 ## Pair the editor with a disk watcher on macOS
 
 For a trusted local package, you can run the editor and an independent

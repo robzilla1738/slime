@@ -34,6 +34,7 @@ assert.throws(() => offset(unicode + " ", cursor), /Source changed/);
 const slime = resolve(process.argv[2] ?? "target/release/slime");
 const compilerSha256 = sha256(readFileSync(slime));
 const focused = new Map([
+  ["--targets", ["targetEvidence", targetControls]],
   ["--layout", ["layout", layoutHistory]],
   ["--disk", ["disk", diskHistory]],
   ["--gpu", ["gpu", gpuControls]],
@@ -261,6 +262,65 @@ function checkPlatform(impact, side, tree, target) {
   return { digest: source.digest, pin: graph.packages[0].sha256 };
 }
 
+// Exercise the native target with an actual caller. Recompile against the
+// generated header and link the fresh archive, even when the VM saw no delta.
+async function nativeResult(tree, name, expected) {
+  const out = join(root, "native-" + name);
+  const run = promisify(execFile);
+  await run(slime, [
+    "build",
+    tree.dir,
+    "--offline",
+    "--target",
+    "native",
+    "--lib",
+    "--release",
+    "--out",
+    out,
+  ]);
+  const receipt = JSON.parse(readFileSync(join(out, "rates.slime-native.json")));
+  assert.equal(receipt.schema_version, 1);
+  assert.deepEqual(receipt.artifacts.map((item) => item.name).sort(), [
+    "librates.a",
+    "librates.o",
+    "rates.h",
+  ]);
+  for (const artifact of receipt.artifacts) {
+    const bytes = readFileSync(join(out, artifact.name));
+    assert.equal(artifact.bytes, bytes.length);
+    assert.equal(artifact.sha256, sha256(bytes));
+  }
+  const source = join(root, name + "-caller.c");
+  const probe = join(root, name + "-caller");
+  writeFileSync(
+    source,
+    `#include "rates.h"
+#include <inttypes.h>
+#include <stdio.h>
+
+_Static_assert(_Generic(&outer, uint32_t (*)(void): 1, default: 0), "outer ABI");
+int main(void) {
+    printf("%" PRIu32 "\\n", outer());
+    return 0;
+}
+`,
+  );
+  await run("cc", [
+    "-std=c11",
+    "-Wall",
+    "-Werror",
+    "-I" + out,
+    source,
+    join(out, "librates.a"),
+    "-lm",
+    "-o",
+    probe,
+  ]);
+  const { stdout } = await run(probe, []);
+  assert.equal(stdout, expected + "\n");
+  return Number(stdout);
+}
+
 // Compare both VM projections and real web exports against literal results.
 // Equal projections omit the values from the diff JSON.
 async function webResult(tree, name, expected) {
@@ -279,7 +339,9 @@ async function webResult(tree, name, expected) {
   const { instance } = await WebAssembly.instantiate(
     readFileSync(join(out, "rates.wasm")),
   );
-  assert.equal(instance.exports.outer(), expected);
+  const actual = instance.exports.outer();
+  assert.equal(actual, expected);
+  return actual;
 }
 
 async function targetControls() {
@@ -300,7 +362,13 @@ async function targetControls() {
     ["both", "generated.slime", 12, 72],
     ["restored", "generated.slime", 10, 70],
   ];
-  await webResult(before, "base", 70);
+  const observations = [];
+  async function observe(tree, name, native, web) {
+    const cpu = await nativeResult(tree, name, native);
+    const wasm = await webResult(tree, name, web);
+    observations.push([name, cpu, wasm]);
+  }
+  await observe(before, "base", 10, 70);
   for (const [name, entry, native, web] of controls) {
     const after = platformTree(
       name === "rename" ? name : "candidate",
@@ -354,13 +422,15 @@ async function targetControls() {
       assert.equal(base.digest === candidate.digest, !changed);
       assert.equal(base.pin === candidate.pin, !changed && !renamed);
     }
-    await webResult(after, name, web);
+    await observe(after, name, native, web);
   }
   return {
     count: 2 * controls.length,
     corpusSha256: digest.digest("hex"),
     diffTargets: ["native", "web"],
-    webBuilds: controls.length + 1,
+    nativeBuilds: observations.length,
+    webBuilds: observations.length,
+    observations,
   };
 }
 

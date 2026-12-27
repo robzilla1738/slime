@@ -58,7 +58,7 @@ impl SourceHandle {
 
     fn open(path: &Path) -> Option<Self> {
         use std::os::unix::fs::MetadataExt;
-        let (file, meta) = open_source(path)?;
+        let (file, meta) = open_source(path).ok()?;
         Some(Self {
             file,
             identity: (meta.dev(), meta.ino()),
@@ -83,30 +83,58 @@ impl std::io::Read for SourceReader<'_> {
     }
 }
 
-fn open_source(path: &Path) -> Option<(fs::File, fs::Metadata)> {
-    let mut options = fs::File::options();
-    // A path can become a pipe between the vnode notification and open.
-    // Do not wait for a writer just to discover it is no longer a source.
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(nix::libc::O_NONBLOCK);
+fn open_source(path: &Path) -> std::io::Result<(fs::File, fs::Metadata)> {
+    // A path can become a pipe between notification and open. Do not
+    // wait for a writer just to discover it is no longer a source.
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{open, Mode, OFlags};
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        fs::File::from(open(path, flags, Mode::empty())?)
+    };
+    #[cfg(not(unix))]
+    let file = fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::other("expected a regular file"));
     }
-    let file = options.read(true).open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    meta.is_file().then_some((file, meta))
+    Ok((file, meta))
+}
+
+// Single-file recompilation must use the same nonblocking open as the
+// wakeup path. The initial and recovery snapshots check the bytes again.
+pub(crate) fn read_watched_text(file: &str) -> Result<String, String> {
+    open_source(Path::new(file))
+        .and_then(|(source, _)| std::io::read_to_string(source))
+        .map_err(|e| format!("failed to read `{file}`: {e}"))
+}
+
+// Files beyond the resident reader budget and resolved assets must also
+// reject a descriptor that lost its path during a slow open or read.
+fn read_current<T>(path: &Path, read: impl FnOnce(&fs::File, u64) -> Option<T>) -> Option<T> {
+    let (file, meta) = open_source(path).ok()?;
+    let result = read(&file, meta.len())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if identity(path) != Some((meta.dev(), meta.ino())) {
+            return None;
+        }
+    }
+    Some(result)
 }
 
 fn read_source(path: &Path) -> Option<Vec<u8>> {
     use std::io::Read;
-    let (mut file, meta) = open_source(path)?;
-    let mut bytes = Vec::with_capacity(meta.len().min(4 * 1024 * 1024) as usize);
-    file.read_to_end(&mut bytes).ok()?;
-    Some(bytes)
+    read_current(path, |mut file, len| {
+        let mut bytes = Vec::with_capacity(len.min(4 * 1024 * 1024) as usize);
+        file.read_to_end(&mut bytes).ok()?;
+        Some(bytes)
+    })
 }
 
 fn digest(path: &Path) -> Option<blake3::Hash> {
-    hash_reader(open_source(path)?.0)
+    read_current(path, |file, _| hash_reader(file))
 }
 
 fn hash_reader(reader: impl std::io::Read) -> Option<blake3::Hash> {
@@ -610,7 +638,11 @@ impl Notifications {
             // Release the mutex before calling into the event thread.
             let detached = std::mem::take(&mut *self.detached.lock().expect("watch paths"));
             for (path, watched) in &mut self.identities {
-                let current = identity(path);
+                use std::os::unix::fs::MetadataExt;
+                let current = fs::metadata(path)
+                    .ok()
+                    .filter(fs::Metadata::is_file)
+                    .map(|m| (m.dev(), m.ino()));
                 if *watched == current && !detached.contains(path) {
                     continue;
                 }
@@ -1081,10 +1113,9 @@ fn speculative_check_rejects_a_superseded_patch_and_rearms_the_new_path() {
     assert!(PendingCheck::from_hint(&inputs, path).is_none());
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[test]
-fn a_pipe_cannot_block_vnode_refresh_or_fallback_reads() {
-    use nix::{sys::stat::Mode, unistd::mkfifo};
+fn a_pipe_cannot_block_watch_refresh_or_fallback_reads() {
     let root = std::env::temp_dir().join(format!("slime-watch-pipe-{}", std::process::id()));
     fs::create_dir(&root).expect("exclusive fixture");
     let path = root.join("main.slime");
@@ -1094,10 +1125,15 @@ fn a_pipe_cannot_block_vnode_refresh_or_fallback_reads() {
     inputs.track(path.clone());
     inputs.open_sources();
     let mut watcher = Notifications::new(&inputs);
-    mkfifo(&stage, Mode::S_IRUSR | Mode::S_IWUSR).expect("pipe");
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&stage)
+        .status()
+        .expect("mkfifo")
+        .success());
     fs::rename(&stage, &path).expect("replace source");
     watcher.refresh(&inputs);
     assert!(watcher.watched_identity(&path).is_none());
+    assert!(read_watched_text(path.to_str().expect("fixture path")).is_err());
     assert!(inputs.read(&path).is_none());
     assert!(inputs.fingerprint(&path).is_none());
     fs::write(&stage, "restored").expect("restore source");
@@ -1105,4 +1141,26 @@ fn a_pipe_cannot_block_vnode_refresh_or_fallback_reads() {
     watcher.refresh(&inputs);
     assert_eq!(watcher.watched_identity(&path), identity(&path));
     assert_eq!(inputs.read(&path).as_deref(), Some(b"restored".as_slice()));
+}
+
+#[cfg(unix)]
+#[test]
+fn uncached_read_rejects_an_atomic_replacement_before_returning() {
+    let root = std::env::temp_dir().join(format!("slime-watch-read-{}", std::process::id()));
+    fs::create_dir(&root).expect("exclusive fixture");
+    let source = root.join("main.slime");
+    let stage = root.join("stage");
+    fs::write(&source, "old").expect("original");
+    fs::write(&stage, "new").expect("stage");
+    let stale = read_current(&source, |file, len| {
+        assert_eq!(len, 3);
+        fs::rename(&stage, &source).expect("save during read");
+        let hash = hash_reader(file)?;
+        assert_eq!(hash, blake3::hash(b"old"));
+        Some(hash)
+    });
+    assert!(stale.is_none());
+    assert_eq!(read_source(&source).as_deref(), Some(b"new".as_slice()));
+    assert_eq!(digest(&source), Some(blake3::hash(b"new")));
+    fs::remove_dir_all(root).expect("clean fixture");
 }

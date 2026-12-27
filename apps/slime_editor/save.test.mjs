@@ -17,8 +17,14 @@ import {basename, dirname, join} from "node:path";
 
 process.umask(0o077);
 const stages = new Map();
+let stableOpens = 0;
 const open = fs.openSync;
 fs.openSync = (path, flags, mode) => {
+  if (typeof path === "string" && basename(path) === "lib.slime" &&
+      basename(dirname(path)) === "stable" && typeof flags === "number") {
+    // One initial descriptor and one more after an external atomic save.
+    assert(++stableOpens <= 2, "unnecessary source reopen");
+  }
   if (typeof path !== "string" || flags !== "wx+" || !basename(path).startsWith(".slime-save-")) {
     return open(path, flags, mode);
   }
@@ -28,6 +34,16 @@ fs.openSync = (path, flags, mode) => {
   return fd;
 };
 
+const read = fs.readSync;
+let finalRead;
+fs.readSync = (fd, ...args) => {
+  const count = read(fd, ...args);
+  if (count && finalRead?.fd === fd) {
+    fs.chmodSync(finalRead.path, 0o640);
+    finalRead = undefined;
+  }
+  return count;
+};
 const sync = fs.fsyncSync;
 fs.fsyncSync = fd => {
   const path = stages.get(fd);
@@ -46,6 +62,10 @@ fs.fsyncSync = fd => {
     case "identity":
       fs.writeFileSync(join(dir, "replacement"), fs.readFileSync(source), {mode:0o600});
       fs.renameSync(join(dir, "replacement"), source);
+      break;
+    case "late-source":
+    case "late-stage":
+      finalRead = {fd, path: name === "late-source" ? source : path};
       break;
     case "permissions":
       fs.chmodSync(source, 0o640);
@@ -84,6 +104,7 @@ test("save validates both snapshots and atomically replaces source", {timeout:15
   const crlf = "// first\r\n";
   const source = name => join(root, name, "lib.slime");
   const cases = [
+    "late-source", "late-stage",
     "stable", "contents", "identity", "permissions", "encoding", "sync-failure", "collision",
     "foreign-stage", "stage-only", "linked-stage", "edited-stage", "mode-stage",
   ];
@@ -165,6 +186,21 @@ test("save validates both snapshots and atomically replaces source", {timeout:15
     assert.equal((await save("stable", previous, "// next\n")).status, 409);
     assert.equal(readFileSync(file, "utf8"), "// replacement\n");
   });
+
+  for (const name of ["late-source", "late-stage"]) {
+    await t.test("rejects a mode change during final stage validation " + name, async () => {
+      const file = source(name);
+      const before = statSync(file, {bigint:true});
+      assert.deepEqual(await save(name, version(original), "// edited\n"), {
+        status:409, body:name === "late-source" ? lateConflict : stageConflict,
+      });
+      const after = statSync(file, {bigint:true});
+      assert.equal(after.ino, before.ino);
+      assert.equal(after.mode & 0o777n, name === "late-source" ? 0o640n : 0o600n);
+      assert.equal(readFileSync(file, "utf8"), original);
+      assert.deepEqual(readdirSync(join(root, name)), ["lib.slime"]);
+    });
+  }
 
   for (const name of ["contents", "identity", "permissions", "encoding"]) {
     await t.test("preserves concurrent change to " + name, async () => {

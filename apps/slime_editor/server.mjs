@@ -54,9 +54,22 @@ function list(root, dir = "") {
   });
 }
 
-// Keep only the last published descriptor. Always reread bytes at offset zero,
-// including for a same-length edit on the same inode.
-let published;
+// Keep a single descriptor, including the first open after an external
+// replacement. Always reread bytes at offset zero and recheck the path.
+let resident;
+function remember(path, fd) {
+  const old = resident;
+  resident = {path, fd};
+  if (old) closeSync(old.fd);
+}
+
+function sameSnapshot(before, after) {
+  return after?.dev === before.dev && after.ino === before.ino &&
+    after.nlink === before.nlink && after.mode === before.mode &&
+    after.size === before.size && after.mtimeNs === before.mtimeNs &&
+    after.ctimeNs === before.ctimeNs;
+}
+
 function readBytes(fd, size) {
   if (size > limit) throw new Problem(413,"This file exceeds the 256 KiB limit.");
   const bytes = Buffer.allocUnsafe(Number(size) + 1);
@@ -72,17 +85,19 @@ function readBytes(fd, size) {
 
 function readSource(path) {
   if (realpathSync(path) !== path) throw new Problem(409, "The path changed. Start a new session.");
-  const reuse = published?.path === path && matchingEntry(path, published.fd);
+  const reuse = resident?.path === path && matchingEntry(path, resident.fd);
   if (reuse) accessSync(path, constants.R_OK);
-  const fd = reuse ? published.fd : openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const fd = reuse ? resident.fd : openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = fstatSync(fd, {bigint:true});
     if (!stat.isFile() || stat.nlink !== 1n) throw new Problem(409,"Only regular, unlinked source files can be edited.");
     const bytes = readBytes(fd, stat.size);
-    if (!matchingEntry(path,fd)) throw new Problem(409, "File changed while reading. Reopen it.");
-    return {bytes, dev:stat.dev, ino:stat.ino, mode:stat.mode};
+    const entry = lstatSync(path, {bigint:true, throwIfNoEntry:false});
+    if (!sameSnapshot(stat,entry)) throw new Problem(409, "File changed while reading. Reopen it.");
+    if (!reuse) remember(path,fd);
+    return {bytes, stat, mode:stat.mode};
   } finally {
-    if (!reuse) closeSync(fd);
+    if (resident?.fd !== fd) closeSync(fd);
   }
 }
 
@@ -120,24 +135,27 @@ function save(path, previous, text) {
     fsyncSync(fd);
     const latest = readSource(path);
     const sameBytes = latest.bytes.equals(current.bytes);
-    if (!sameBytes || latest.dev !== current.dev || latest.ino !== current.ino || latest.mode !== current.mode) {
+    if (!sameBytes || !sameSnapshot(current.stat,latest.stat)) {
       // Preserve the validation error for changed bytes that can no longer be edited.
       if (!sameBytes) decodeSource(latest.bytes);
       throw new Problem(409, "File changed during save. Copy your edits before reopening.");
     }
     const entry = matchingEntry(stage,fd);
     if (entry?.nlink !== 1n || entry.mode !== current.mode || entry.size !== BigInt(bytes.length)
-        || !readBytes(fd, entry.size).equals(bytes)) {
+        || !readBytes(fd, entry.size).equals(bytes)
+        || !sameSnapshot(entry,lstatSync(stage, {bigint:true, throwIfNoEntry:false}))) {
       throw new Problem(409, "Staging file changed during save. Copy your edits before reopening.");
+    }
+    // The source can change while validating the staged bytes.
+    if (!sameSnapshot(latest.stat,lstatSync(path, {bigint:true, throwIfNoEntry:false}))) {
+      throw new Problem(409, "File changed during save. Copy your edits before reopening.");
     }
     // Queue before rename triggers the vnode event. A missed offer only
     // costs an open. Even a failed rename cannot make the watcher accept
     // bytes from a staging file that does not match the watched path.
     transport?.offer(3,fd);
     renameSync(stage,path);
-    const old = published;
-    published = {path, fd};
-    if (old) closeSync(old.fd);
+    remember(path,fd);
   } catch (error) {
     try {
       if (matchingEntry(stage,fd)) unlinkSync(stage);
@@ -146,7 +164,7 @@ function save(path, previous, text) {
     }
     throw error;
   } finally {
-    if (published?.fd !== fd) closeSync(fd);
+    if (resident?.fd !== fd) closeSync(fd);
   }
   return {version:digest(bytes)};
 }

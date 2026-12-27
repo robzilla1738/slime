@@ -15,7 +15,11 @@ class Evidence(unittest.TestCase):
             compilerSha256="binary", count=2, planted=1, realImporter=True,
             layout=dict(count=16, missing=2, webBuilds=7,
                         corpusSha256="3c0d5324141f821ec830566c3c9df63877805a3a47930902af6c42a632a75eba"),
-            targetEvidence=dict(count=10, webBuilds=6, diffTargets=["native", "web"]),
+            targetEvidence=dict(
+                count=10, nativeBuilds=6, webBuilds=6, diffTargets=["native", "web"],
+                corpusSha256="5c3e691d6aca839ce9cf285c4e43d4c1a8d93e92fe4a838de6c4b91a42bdbbde",
+                observations=[["base", 10, 70], ["rename", 10, 70], ["native", 11, 70],
+                              ["web", 10, 71], ["both", 12, 72], ["restored", 10, 70]]),
             embedded=dict(count=13, missing=1,
                           corpusSha256="2ecc8af81f083db04cc19852f6e2aeafdaa27368f780b648dab7ae03014ac0ee"),
             transitive=dict(count=16,
@@ -30,6 +34,17 @@ class Evidence(unittest.TestCase):
                 receipt.editor_coverage(path, 1, "binary")
 
             check(disk=disk)
+            targets = summary["targetEvidence"]
+            rows = targets["observations"]
+            for invalid in (None, {}, dict(targets, nativeBuilds=5), dict(targets, corpusSha256="0"*64),
+                            dict(targets, observations=rows[::-1]), dict(targets, observations=rows[:-1]),
+                            dict(targets, observations=rows[:-1] + [["restored", 12, 70]]),
+                            dict(targets, observations=rows[:-1] + [["restored", 10.0, 70]])):
+                with self.assertRaisesRegex(ValueError, "target edit"):
+                    check(disk=disk, targetEvidence=invalid)
+            for invalid in (dict(count=2.0), dict(planted=True)):
+                with self.assertRaisesRegex(ValueError, "adapter"):
+                    check(disk=disk, **invalid)
             for invalid in (None, {}, dict(summary["layout"], missing=1),
                             dict(summary["layout"], count=16.0), dict(summary["layout"], webBuilds=6)):
                 with self.assertRaisesRegex(ValueError, "layout edit"):

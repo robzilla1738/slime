@@ -1368,7 +1368,11 @@ fn compile_tests(
         lockfile = Some(pkg.lockfile);
         (pkg.hir.tests.into_iter().map(|t| t.name).collect(), pkg.mir, pkg.gpu, libs)
     } else {
-        let source = read_source(file)?;
+        let source = if watch {
+            crate::source_watch::read_watched_text(file)?
+        } else {
+            read_source(file)?
+        };
         let edition = Manifest::source_edition(Path::new(file))?;
         let render = |diags: Vec<Diagnostic>| {
             TestCompileError::Diagnostics(render_diags(file, &source, &diags, json))
@@ -3160,7 +3164,11 @@ pub fn cmd_dev(
     use crate::source_watch::{Inputs, Notifications};
     use crate::dev_host::source_hash;
     let mut db = SlimeDb::new();
-    let source = read_source(file)?;
+    let source = if once {
+        read_source(file)?
+    } else {
+        crate::source_watch::read_watched_text(file)?
+    };
     let edition = Manifest::source_edition(Path::new(file))?;
     let initial = db.set_file_with_edition(file, &source, TargetKind::Native, edition);
     let (mir, mut shaders) = dev_revision(&db, initial.file, file, &source)?;
@@ -3211,7 +3219,7 @@ pub fn cmd_dev(
     loop {
         inputs.files = watch.wait(&inputs, false).files;
         let t0 = Instant::now();
-        let read = read_source(file).and_then(|text|
+        let read = crate::source_watch::read_watched_text(file).and_then(|text|
             Manifest::source_edition(Path::new(file)).map(|edition| (text, edition)));
         let (source, edition) = match read {
             Ok(pair) => pair,
