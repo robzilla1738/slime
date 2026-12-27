@@ -38,6 +38,7 @@ static slime_task_poll_t park_step(slime_task_frame_t *frame, void *ctx) {
     slime_chan_t *ch = (slime_chan_t *)ctx;
     uint64_t val = 0;
     int r = slime_chan_poll_recv(ch, frame->id, &val);
+    assert(r != SLIME_CHAN_NO_MEMORY);
     if (r == 1) {
         (void)slime_frame_write_bytes(frame, 8, &val, sizeof(val));
         return SLIME_POLL_COMPLETED;
@@ -173,6 +174,7 @@ static slime_task_poll_t sibling_step(slime_task_frame_t *f, void *ctx) {
     }
     uint32_t v = 0;
     int r = slime_chan_poll_recv(ch, f->id, &v);
+    assert(r != SLIME_CHAN_NO_MEMORY);
     if (r == 0) {
         return SLIME_POLL_PENDING;
     }
@@ -361,6 +363,7 @@ static slime_task_poll_t prod_step(slime_task_frame_t *f, void *u) {
     }
     uint64_t val = idx + 1;
     int r = slime_chan_poll_send(s->ch, f->id, &val);
+    assert(r != SLIME_CHAN_NO_MEMORY);
     if (r == 1) {
         idx += s->producers;
         (void)slime_frame_write_bytes(f, 0, &idx, sizeof(idx));
@@ -378,6 +381,7 @@ static slime_task_poll_t cons_step(slime_task_frame_t *f, void *u) {
     if (f->state_tag == 0) {
         uint64_t v = 0;
         int r = slime_chan_poll_recv(s->ch, f->id, &v);
+        assert(r != SLIME_CHAN_NO_MEMORY);
         if (r == 1) {
             (void)slime_frame_write_bytes(f, 0, &v, sizeof(v));
             f->state_tag = 1;

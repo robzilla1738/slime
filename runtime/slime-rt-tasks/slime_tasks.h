@@ -171,6 +171,10 @@ slime_chan_t *slime_chan_create_rendezvous(
     size_t elem_size,
     const char *label);
 void slime_chan_destroy(slime_chan_t *chan);
+/* All poll variants can also return SLIME_CHAN_NO_MEMORY before parking.
+ * The channel stays open. A failed change of deadline preserves the prior
+ * registration. A failed send leaves the payload with its caller. */
+#define SLIME_CHAN_NO_MEMORY (-4)
 /* Returns 1 = sent, 0 = parked (check slime_chan_take_send_result on wake), -1 = closed. */
 int slime_chan_poll_send(slime_chan_t *chan, slime_task_id_t task_id, const void *item);
 /* Returns 1 = send completed, 0 = still parked, -1 = closed, -2 = timed out, -3 = cancelled. */

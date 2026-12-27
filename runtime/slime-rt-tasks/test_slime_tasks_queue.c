@@ -115,6 +115,7 @@ static slime_task_poll_t poll_waiter(slime_task_frame_t *frame, void *ctx) {
         assert(rejected == item);
     } else {
         assert(slime_chan_poll_recv(g->channel, frame->id, &item) == g->outcome);
+        if (g->outcome == 1) assert(item == 42);
     }
     g->done++;
     return SLIME_POLL_COMPLETED;
@@ -157,17 +158,6 @@ static void test_waiters(bool send, bool fiber, bool close_channel) {
     }
     assert(slime_task_pool_parked_count(pool) == TASKS);
     deny = true;
-    if (!fiber && !send) {
-        /* Failed rendezvous copies must not detach a parked receiver. */
-        uint64_t item = 42, rejected = 0;
-        assert(slime_chan_try_send_owned(group.channel, &item, &rejected) == -1);
-        assert(rejected == item);
-        rejected = 0;
-        assert(slime_chan_poll_send_wait(group.channel, 0, &item, false, 0, 0, false, &rejected) == -1);
-        assert(rejected == item && denied == 2);
-        assert(slime_chan_waiter_count(group.channel) == TASKS);
-        denied = 0;
-    }
     if (close_channel) slime_chan_close(group.channel, 0);
     else assert(slime_chan_expire_waiters(group.channel, UINT64_MAX) == TASKS);
     assert(!slime_task_pool_parked_count(pool));
@@ -175,6 +165,84 @@ static void test_waiters(bool send, bool fiber, bool close_channel) {
     assert(group.done == TASKS && !denied && !slime_chan_waiter_count(group.channel));
     slime_task_scope_destroy(scope);
     slime_chan_destroy(group.channel);
+    slime_task_pool_destroy(pool);
+}
+
+static void test_expiry_precedence(void) {
+    deny = false;
+    slime_task_pool_t *pool = slime_task_pool_create(0, NULL, NULL);
+    slime_task_scope_t *scope = slime_task_scope_create(pool);
+    slime_chan_t *ch = slime_chan_create(pool, 1, sizeof(uint64_t), "expiry");
+    waiter_group_t group = {ch, false, -2, 0};
+    uint64_t value = 42, out = 0;
+    /* Schedule each completion after the timer fires but before resumption. */
+    for (int i = 0; i < 3; ++i) {
+        group.send = i == 1;
+        if (group.send) assert(slime_chan_try_send(ch, &value) == 1);
+        slime_task_id_t id = slime_task_scope_spawn(scope, 0, "expiry", poll_waiter, &group);
+        assert(id && slime_task_pool_step_specific(pool, id));
+        assert(slime_chan_expire_waiters(ch, 100) == 1);
+        if (i == 0) assert(slime_chan_try_send(ch, &value) == 1);
+        if (i == 1) assert(slime_chan_try_recv(ch, &out) == 1 && out == value);
+        if (i == 2) slime_chan_close(ch, 0);
+        assert(slime_task_pool_step_specific(pool, id));
+        /* A new poll at its deadline still checks data and closure first. */
+        int rc = slime_chan_poll_recv_wait(ch, id, true, 100, 100, false, &out);
+        if (i == 0) assert(rc == 1 && out == value);
+        if (i == 1) assert(rc == -2 && slime_chan_take_send_result(ch, id) == 0);
+        if (i == 2) assert(rc == -1);
+    }
+    assert(group.done == 3);
+    slime_task_scope_destroy(scope);
+    slime_chan_destroy(ch);
+    slime_task_pool_destroy(pool);
+}
+
+static void test_admission(void) {
+    deny = false;
+    slime_task_pool_t *pool = slime_task_pool_create(0, NULL, NULL);
+    slime_task_scope_t *scope = slime_task_scope_create(pool);
+    slime_chan_t *ch = slime_chan_create(pool, 1, sizeof(uint64_t), "admission");
+    uint64_t value = 42, out = 0;
+    /* Fill the outcome table without occupying any receiver slots. */
+    for (size_t i = 1; i <= 16; ++i) {
+        assert(slime_chan_poll_recv_wait(ch, i, true, 100, 0, false, &out) == 0);
+    }
+    assert(slime_chan_expire_waiters(ch, 100) == 16);
+    assert(ch->rto_len == ch->rto_cap && !ch->rw_len);
+    deny = true;
+    assert(slime_chan_poll_recv(ch, 17, &out) == 0 && !denied);
+    assert(slime_chan_poll_recv_wait(ch, 17, true, 100, 0, false, &out) == SLIME_CHAN_NO_MEMORY);
+    assert(denied == 1 && slime_chan_expire_waiters(ch, 100) == 0 && ch->rw_len == 1);
+    denied = 0;
+    assert(slime_chan_poll_recv(ch, 1, &out) == -2);
+    assert(slime_chan_poll_recv_wait(ch, 17, true, 100, 0, false, &out) == 0);
+    assert(slime_chan_expire_waiters(ch, 100) == 1);
+    for (size_t i = 2; i <= 17; ++i) assert(slime_chan_poll_recv(ch, i, &out) == -2);
+    assert(!denied && slime_chan_try_send(ch, &value) == 1);
+    assert(slime_chan_poll_send_wait(ch, 1, &value, false, 0, 0, false, &out) == SLIME_CHAN_NO_MEMORY);
+    assert(denied == 1 && out == value && !slime_chan_waiter_count(ch));
+    assert(slime_chan_try_recv(ch, &out) == 1 && out == value);
+    slime_chan_destroy(ch);
+
+    deny = false;
+    denied = 0;
+    ch = slime_chan_create_rendezvous(pool, sizeof(value), "handoff");
+    waiter_group_t group = {ch, false, 1, 0};
+    for (int i = 0; i < 2; ++i) {
+        slime_task_id_t id = slime_task_scope_spawn(scope, 0, "handoff", poll_waiter, &group);
+        assert(id && slime_task_pool_step_specific(pool, id));
+    }
+    deny = true;
+    assert(slime_chan_poll_recv(ch, 3, &out) == SLIME_CHAN_NO_MEMORY);
+    assert(denied == 1 && slime_chan_waiter_count(ch) == 2);
+    denied = 0;
+    assert(slime_chan_try_send_owned(ch, &value, &out) == 1);
+    assert(slime_chan_poll_send_wait(ch, 0, &value, false, 0, 0, false, &out) == 1);
+    assert(slime_task_scope_join_all(scope, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+    assert(!denied && group.done == 2);
+    slime_task_scope_destroy(scope);
+    slime_chan_destroy(ch);
     slime_task_pool_destroy(pool);
 }
 
@@ -214,6 +282,8 @@ static void test_timer_batches(void) {
 
 int main(void) {
     test_ready_queue();
+    test_expiry_precedence();
+    test_admission();
     test_timer_batches();
     for (int fiber = ST_HAS_FIBERS; fiber >= 0; --fiber) {
         for (int send = 0; send <= 1; ++send) {

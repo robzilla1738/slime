@@ -121,6 +121,7 @@ static slime_task_poll_t mpmc_prod_step(slime_task_frame_t *frame, void *arg) {
 
     uint64_t val = item_token(s->trial, idx);
     int r = slime_chan_poll_send(s->chan, frame->id, &val);
+    CHECK(r != SLIME_CHAN_NO_MEMORY, s->trial, "channel registration allocation");
     if (r == 1) {
         idx += (uint64_t)s->producers;
         (void)slime_frame_write_bytes(frame, 0, &idx, sizeof(idx));
@@ -138,6 +139,7 @@ static slime_task_poll_t mpmc_cons_step(slime_task_frame_t *frame, void *arg) {
     if (frame->state_tag == 0) {
         uint64_t val = 0;
         int r = slime_chan_poll_recv(s->chan, frame->id, &val);
+        CHECK(r != SLIME_CHAN_NO_MEMORY, s->trial, "channel registration allocation");
         if (r == 1) {
             if (!s->lock) {
                 atomic_fetch_add_explicit(&s->recv_count, 1, memory_order_relaxed);
@@ -382,6 +384,7 @@ static slime_task_poll_t cancel_lock_holder_step(slime_task_frame_t *frame, void
     }
     uint64_t sig = 0;
     int r = slime_chan_poll_recv(h->gate, frame->id, &sig);
+    CHECK(r != SLIME_CHAN_NO_MEMORY, h->trial, "channel registration allocation");
     if (r == 0) {
         return SLIME_POLL_PENDING;
     }
@@ -552,6 +555,7 @@ static slime_task_poll_t cancel_chan_step(slime_task_frame_t *frame, void *arg) 
     if (!t->is_send) {
         uint64_t v = 0;
         int r = slime_chan_poll_recv(t->chan, frame->id, &v);
+        CHECK(r != SLIME_CHAN_NO_MEMORY, t->rec.trial, "channel registration allocation");
         atomic_store_explicit(&t->polled, 1, memory_order_release);
         if (r == 1) {
             atomic_store_explicit(&t->got_val, v, memory_order_release);
@@ -565,6 +569,7 @@ static slime_task_poll_t cancel_chan_step(slime_task_frame_t *frame, void *arg) 
     }
     if (frame->state_tag == 1) {
         int r = slime_chan_poll_send(t->chan, frame->id, &t->send_val);
+        CHECK(r != SLIME_CHAN_NO_MEMORY, t->rec.trial, "channel registration allocation");
         atomic_store_explicit(&t->polled, 1, memory_order_release);
         if (r == 1) {
             atomic_store_explicit(&t->done, 1, memory_order_release);
@@ -682,6 +687,7 @@ static slime_task_poll_t trap_sib_step(slime_task_frame_t *frame, void *arg) {
     }
     uint64_t v = 0;
     int r = slime_chan_poll_recv(s->ch, frame->id, &v);
+    CHECK(r != SLIME_CHAN_NO_MEMORY, s->rec.trial, "channel registration allocation");
     if (r == 0) {
         return SLIME_POLL_PENDING;
     }

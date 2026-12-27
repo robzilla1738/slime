@@ -122,6 +122,7 @@ static slime_task_poll_t prod_step(slime_task_frame_t *frame, void *arg) {
         }
         c_msg_t m = {p->producer, p->seq, p->start_id + p->seq};
         int st = slime_chan_poll_send_wait(p->ch, frame->id, &m, false, 0, 0, false, &rej);
+        assert(st != SLIME_CHAN_NO_MEMORY);
         if (st == 1) {
             p->seq++;
         } else if (st == 0) {
@@ -140,6 +141,7 @@ static slime_task_poll_t cons_step(slime_task_frame_t *frame, void *arg) {
     for (int iter = 0; iter < 64; iter++) {
         uint64_t ds = 0;
         int st = slime_chan_poll_recv_wait_seq(c->ch, frame->id, false, 0, 0, false, &m, &ds);
+        assert(st != SLIME_CHAN_NO_MEMORY);
         if (st == 1) {
             uint8_t prev = atomic_exchange(&c->seen[m.id], 1);
             if (prev != 0) atomic_fetch_add(c->dups, 1);
