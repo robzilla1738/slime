@@ -208,10 +208,8 @@ pub(crate) fn run<P: Revision>(
                 continue;
             }
         }
+        // Tests stream progress. Report checks only after verifying every input.
         let id = revision(&program.inputs().files);
-        if !json {
-            println!("revision {} ({id})", generation + 1);
-        }
         if let Some(message) = program.rejection(json) {
             // An invalid signature never becomes executable or reusable.
             // Reconcile every input, even when only one event woke us up.
@@ -224,6 +222,7 @@ pub(crate) fn run<P: Revision>(
                         json_escape(file)
                     );
                 } else {
+                    println!("revision {generation} ({id})");
                     eprintln!("{message}");
                 }
             } else {
@@ -231,6 +230,9 @@ pub(crate) fn run<P: Revision>(
                 continue;
             }
         } else {
+            if !json && mode == Mode::Tests {
+                println!("revision {} ({id})", generation + 1);
+            }
             let mut summary = String::new();
             let execution = Instant::now();
             let _code = execute(&mut program, start, &mut summary)?;
@@ -250,6 +252,10 @@ pub(crate) fn run<P: Revision>(
                 println!(
                     r#"{{"event":"{event}","generation":{generation},"revision":"{id}","incremental":{incremental},"wakeup":"{wakeup}","settle_ms":{settle_ms:.3},{refresh},"patch_ms":{patch_ms:.3},"execute_ms":{execute_ms:.3},"reconcile_ms":{verify_ms:.3},{body}"#
                 );
+            } else if mode != Mode::Tests {
+                println!("revision {generation} ({id})");
+                eprint!("{summary}");
+                println!("ok: {file} (0 errors)");
             }
         }
         let Some(change) = mode.wait(&mut notifications, program.inputs())? else {
@@ -730,6 +736,15 @@ struct Checked {
 #[path = "watch_signature.rs"]
 mod signature;
 
+impl Checked {
+    fn render(&self, json: bool) -> String {
+        match &self.report {
+            CheckReport::File(text) => text.clone(),
+            CheckReport::Package(package) => package.watch_report(&self.sources, json),
+        }
+    }
+}
+
 impl Revision for Checked {
     fn rejection(&self, json: bool) -> Option<String> {
         let diagnostics = self.overlay.as_ref()?.diagnostics();
@@ -977,20 +992,7 @@ pub(crate) fn check(file: &str, locked: bool, offline: bool, json: bool, stdin: 
     };
     let mode = if stdin { Mode::Stdin } else { Mode::Check };
     run(file, json, mode, compile, |checked, _, summary| {
-        let rendered;
-        let report = match &checked.report {
-            CheckReport::File(text) => text,
-            CheckReport::Package(package) => {
-                rendered = package.watch_report(&checked.sources, json);
-                &rendered
-            }
-        };
-        if json {
-            summary.push_str(report);
-        } else {
-            eprint!("{report}");
-            println!("ok: {file} (0 errors)");
-        }
+        *summary = checked.render(json);
         Ok(0)
     })
 }

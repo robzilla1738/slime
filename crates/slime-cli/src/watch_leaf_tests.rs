@@ -96,3 +96,64 @@ fn comment_then_leaf_matches_rebuilt_mir_and_locations() {
         assert_eq!(checked.inputs.files, checked.inputs.snapshot());
     }
 }
+
+#[test]
+fn plain_check_discards_superseded_diagnostics_before_printing() {
+    use std::{fs, process::Command};
+    // Run the resident loop with captured streams and EOF after one
+    // publication. The first edit lands deterministically during rendering.
+    const CHILD: &str = "SLIME_WATCH_RENDER_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                std::thread::current().name().expect("test name"),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .expect("capture plain check");
+        let out = String::from_utf8_lossy(&output.stdout);
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{out}\n{err}");
+        assert_eq!(out.matches("revision 1 (").count(), 1, "{out}");
+        assert_eq!(out.matches("ok: demo (0 errors)").count(), 1, "{out}");
+        assert!(!err.contains("stale diagnostic"), "{err}");
+        assert!(err.contains("current diagnostic"), "{err}");
+        return;
+    }
+
+    let root = std::env::temp_dir().join(format!("slime-watch-render-{}", std::process::id()));
+    fs::create_dir(&root).expect("fixture");
+    let file = root.join("demo.slime");
+    fs::write(&file, "stale diagnostic").expect("initial");
+    let compile = || {
+        let text = fs::read_to_string(&file).expect("source");
+        let mut inputs = Inputs::default();
+        inputs
+            .files
+            .insert(file.clone(), Some(blake3::hash(text.as_bytes())));
+        Ok(Checked {
+            inputs,
+            sources: slime_diagnostics::SourceMap::new(),
+            package: None,
+            report: CheckReport::File(text),
+            calls: Default::default(),
+            overlay: None,
+        })
+    };
+    run(
+        "demo",
+        false,
+        Mode::Stdin,
+        compile,
+        |checked, _, summary| {
+            *summary = checked.render(false);
+            if summary == "stale diagnostic" {
+                fs::write(&file, "current diagnostic").expect("supersede pending check");
+            }
+            Ok(0)
+        },
+    )
+    .expect("published current check");
+}
