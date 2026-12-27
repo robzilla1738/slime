@@ -15,6 +15,55 @@ static char *render_table(const uint8_t *data, size_t n) {
     return text;
 }
 
+/* A complete wide table, every shorter prefix, and a damaged cell.
+ * Exercise both the inline and heap column descriptor paths. */
+static void check_snapshots(void) {
+    for (unsigned cols = 16; cols <= 17; ++cols) {
+        uint8_t bytes[512] = "SLMB";
+        put_u32_le(bytes + 4, 1);
+        uint8_t *data = bytes + 12;
+        memcpy(data, "SLMP", 4);
+        put_u32_le(data + 4, 1);
+        put_u16_le(data + 24, 1);
+        data[26] = 't';
+        put_u32_le(data + 31, cols);
+        put_u32_le(data + 35, 1);
+        size_t pos = 39;
+        for (unsigned i = 0; i < cols; ++i) {
+            put_u16_le(data + pos, 1);
+            data[pos + 2] = 'a' + i;
+            pos += 3;
+        }
+        size_t row = pos;
+        for (unsigned i = 0; i < cols; ++i) {
+            data[pos++] = 1;
+            put_u64_le(data + pos, 100 + i);
+            pos += 8;
+        }
+        put_u32_le(bytes + 8, pos);
+        json_buf good = {0};
+        write_slmb_tables_json_locked(&good, bytes, pos + 12);
+        char *json = json_finish(&good);
+        assert(json && strstr(json, "\"pk\":\"100\"") && strstr(json, "\"v\":115}"));
+        assert((strstr(json, "\"v\":116}") != NULL) == (cols == 17));
+        free(json);
+        for (size_t n = 0; n < pos + 12; ++n) {
+            json_buf short_batch = {0};
+            write_slmb_tables_json_locked(&short_batch, bytes, n);
+            assert(short_batch.failed == JSON_BAD_SNAPSHOT && !json_finish(&short_batch));
+            if (n >= pos) continue;
+            json_buf short_table = {0};
+            write_single_slmp_table_locked(&short_table, data, n);
+            assert(short_table.failed == JSON_BAD_SNAPSHOT && !json_finish(&short_table));
+        }
+        data[row + 9] = 81;
+        json_buf damaged = {0};
+        write_slmb_tables_json_locked(&damaged, bytes, pos + 12);
+        assert(!finish_event_locked(&damaged));
+        assert(!s_rec_complete && !strcmp(s_incomplete_reason, "invalid_store_snapshot"));
+    }
+}
+
 static void check_prefixes(void) {
     uint8_t data[512] = "SLMP";
     put_u32_le(data + 4, 1);
@@ -257,6 +306,9 @@ int main(int argc, char **argv) {
     assert(s_frame_full && !s_rec_complete && !strcmp(s_incomplete_reason, "ring_overflow"));
     assert(!s_frames_len && !s_frames_cap && !s_rec_bytes);
     assert(s_rec_dropped_events == 2 && s_rec_dropped_bytes == 49);
+#ifdef SLIME_CAP_DB_ACTIVE
+    check_snapshots();
+#endif
 
     slime_runtime_record_init(3, args);
     assert(s_rec_enabled);
