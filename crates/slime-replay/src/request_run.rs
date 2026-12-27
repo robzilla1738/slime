@@ -788,6 +788,7 @@ impl RequestArchive {
         let mut gaps = Vec::new();
         let mut seen_reqs = BTreeSet::new();
         let mut intents = BTreeSet::new();
+        let mut pending = BTreeMap::new();
         let mut outcomes: BTreeMap<String, String> = BTreeMap::new();
         let mut replies = BTreeSet::new();
         let mut open_handles = BTreeSet::new();
@@ -819,14 +820,24 @@ impl RequestArchive {
             match ev.kind {
                 RunEventKind::TxCommitIntent => {
                     intents.insert(ev.request_id.clone());
+                    if let Some(handle) = ev.handle {
+                        pending.insert(handle, &ev.request_id);
+                    }
                 }
                 RunEventKind::TxOutcome => {
+                    if let Some(handle) = ev.handle {
+                        pending.remove(&handle);
+                    }
                     let st = ev
                         .payload
                         .get("outcome")
                         .and_then(Json::as_str)
                         .unwrap_or("uncertain");
-                    outcomes.insert(ev.request_id.clone(), st.to_owned());
+                    // One request can cover several transactions. A later
+                    // success cannot clear an earlier uncertain commit.
+                    if outcomes.get(&ev.request_id).map(String::as_str) != Some("uncertain") {
+                        outcomes.insert(ev.request_id.clone(), st.to_owned());
+                    }
                 }
                 RunEventKind::ResponseSent => {
                     replies.insert(ev.request_id.clone());
@@ -862,6 +873,14 @@ impl RequestArchive {
             }
         }
 
+        // A crash can leave the last intent unanswered after another
+        // transaction for the same request already reported success.
+        for request in pending.into_values() {
+            outcomes.insert(request.clone(), "uncertain".to_owned());
+        }
+        if outcomes.get("").map(String::as_str) == Some("uncertain") {
+            gaps.push("ambiguous_commit:unattributed".to_owned());
+        }
         let (ownership_gap, shared) = self.shared_db_requests();
         if ownership_gap {
             gaps.push("missing_input:transaction_ownership".to_owned());

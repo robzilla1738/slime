@@ -1078,10 +1078,18 @@ fn apply_event_to_state(
             }
         }
         RunEventKind::TxCommitIntent => {
+            // History applies native snapshots and deltas by transaction
+            // handle. Staging those rows here as well would turn deletes
+            // into upserts and duplicate the table on every commit.
+            let writes = ev.payload.get("writes").and_then(Json::as_arr);
+            let legacy = ev.payload.get("tables").filter(|_| ev.handle.is_none()).and_then(Json::as_arr);
+            if writes.is_none() && legacy.is_none() {
+                return;
+            }
             if db.active_tx.is_none() {
                 let _ = db.begin_tx();
             }
-            if let Some(writes) = ev.payload.get("writes").and_then(Json::as_arr) {
+            if let Some(writes) = writes {
                 for wj in writes {
                     if let Ok(w) = StagedWrite::from_json(wj) {
                         if let Err(e) = db.stage(w) {
@@ -1092,9 +1100,7 @@ fn apply_event_to_state(
                     }
                 }
             }
-            // When recorded from real SQLite (native_http_sql_v1), staged table snapshots
-            // reflect exact row state at the commit boundary; stage via MemDb tx so rollback works.
-            if let Some(tables) = ev.payload.get("tables").and_then(Json::as_arr) {
+            if let Some(tables) = legacy {
                 for tj in tables {
                     if let Ok(tp) = TablePrestate::from_json(tj) {
                         for row in tp.rows {

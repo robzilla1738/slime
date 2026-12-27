@@ -42,11 +42,18 @@ struct Pending<'a> {
     writes: BTreeMap<i64, Option<&'a Json>>,
 }
 
+// Delta chains belong to connections, but rewind presents a single image
+// per table name. Select that image in event order, never by handle value.
+enum Image<'a> {
+    Delta(u64),
+    Full(&'a Json),
+}
+
 #[derive(Default)]
 pub(crate) struct History<'a> {
     tables: BTreeMap<Key<'a>, Table<'a>>,
     transactions: BTreeMap<u64, BTreeMap<Key<'a>, Pending<'a>>>,
-    fallback: BTreeMap<&'a str, &'a Json>,
+    visible: BTreeMap<&'a str, Image<'a>>,
 }
 
 fn rowid(row: &Json, table: &Json) -> Result<i64, String> {
@@ -87,6 +94,10 @@ impl<'a> History<'a> {
         match ev.payload.get("outcome").and_then(Json::as_str) {
             Some("committed") => {}
             Some("rolled_back") => return Ok(()),
+            // An old full-only recording has no delta chain to invalidate.
+            // Preserve its last known prestate and let reconciliation report
+            // the uncertain commit as inconclusive.
+            Some("uncertain") if pending.keys().all(|key| key.0 == 0) => return Ok(()),
             _ => return Err("ambiguous native table outcome".into()),
         }
         for (key, changes) in pending {
@@ -95,9 +106,10 @@ impl<'a> History<'a> {
             }
             if let Some(snapshot) = changes.fallback {
                 self.tables.remove(&key);
-                self.fallback.insert(key.1, snapshot);
+                self.visible.insert(key.1, Image::Full(snapshot));
                 continue;
             }
+            self.visible.insert(key.1, Image::Delta(key.0));
             let table = self.tables.get_mut(&key).ok_or("lost delta base")?;
             for (id, value) in changes.writes {
                 if let Some(row) = value {
@@ -120,37 +132,33 @@ impl<'a> History<'a> {
             .iter()
             .all(|k| t.get(k).is_none())
         {
-            // A savepoint before the first table access can force both
-            // prestate and intent back to v1. Keep it authoritative over
-            // any earlier v2 history, but only once the outcome commits.
+            // Handle-free prestates seed the portable recorder's write log.
+            // Native full snapshots are exact replacements, including when
+            // an empty image follows a DELETE on a table that never used v2.
+            let Some(handle) = ev.handle else {
+                return Ok(None);
+            };
             if pre {
-                let prior = self
-                    .tables
-                    .keys()
-                    .find(|key| key.1 == name)
-                    .copied()
-                    .or_else(|| self.fallback.contains_key(name).then_some((0, name)));
-                if let Some(key) = prior {
-                    self.transactions
-                        .entry(tx(ev)?)
-                        .or_default()
-                        .entry(key)
-                        .or_default();
-                }
+                // v1 carries no connection identity. Only a v2 prestate
+                // on this transaction can invalidate an existing chain.
+                self.visible.insert(name, Image::Full(t));
                 return Ok(None);
             }
-            let pending = ev
-                .handle
-                .and_then(|h| self.transactions.get_mut(&h.pack()))
-                .and_then(|tx| tx.iter_mut().find(|(key, _)| key.1 == name));
-            if let Some((_, pending)) = pending {
-                if pending.intent {
-                    return Err("duplicate fallback intent".into());
-                }
-                TablePrestate::from_json(t)?;
-                pending.intent = true;
-                pending.fallback = Some(t);
+            let transaction = self.transactions.entry(handle.pack()).or_default();
+            // An existing v2 prestate can fall back to a full intent after
+            // a failed statement. A v1-only snapshot carries no connection.
+            let key = transaction
+                .keys()
+                .find(|key| key.1 == name)
+                .copied()
+                .unwrap_or((0, name));
+            let pending = transaction.entry(key).or_default();
+            if pending.intent {
+                return Err("duplicate fallback intent".into());
             }
+            TablePrestate::from_json(t)?;
+            pending.intent = true;
+            pending.fallback = Some(t);
             return Ok(None);
         }
         if t.get("delta_version").and_then(Json::as_u64) != Some(1) {
@@ -183,7 +191,6 @@ impl<'a> History<'a> {
                             return Err("invalid baseline row".into());
                         }
                     }
-                    self.fallback.remove(name);
                     self.tables.insert(key, Table { base: t, rows });
                 }
                 "ref"
@@ -197,6 +204,7 @@ impl<'a> History<'a> {
                 .insert(key, Pending::default());
             let table = self.tables.get(&key).ok_or("missing table baseline")?;
             table.check_schema(t)?;
+            self.visible.insert(name, Image::Delta(conn));
             return Ok(Some(table));
         }
         let pending = self
@@ -273,7 +281,14 @@ impl<'a> History<'a> {
                 _ => {}
             }
         }
-        if complete && !history.transactions.is_empty() {
+        // Legacy full snapshots can end at a commit intent. Reconciliation
+        // already reports this as an ambiguous commit for old recordings.
+        if complete
+            && history
+                .transactions
+                .values()
+                .any(|tx| tx.keys().any(|key| key.0 != 0))
+        {
             return Err("missing delta outcome".into());
         }
         Ok(history)
@@ -283,12 +298,15 @@ impl<'a> History<'a> {
         self,
         target: &mut BTreeMap<String, TablePrestate>,
     ) -> Result<(), String> {
-        for table in self.tables.values() {
-            let snapshot = table.materialize()?;
-            target.insert(snapshot.table.clone(), snapshot);
-        }
-        for table in self.fallback.values() {
-            let snapshot = TablePrestate::from_json(table)?;
+        for (name, image) in self.visible {
+            let snapshot = match image {
+                Image::Delta(conn) => self
+                    .tables
+                    .get(&(conn, name))
+                    .ok_or("lost visible delta base")?
+                    .materialize()?,
+                Image::Full(table) => TablePrestate::from_json(table)?,
+            };
             target.insert(snapshot.table.clone(), snapshot);
         }
         Ok(())
