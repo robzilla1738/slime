@@ -3,6 +3,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from hashlib import sha256
 import http.client
 import json
 import os
@@ -36,6 +37,15 @@ def environment(db):
                 SLIME_GRANT_DB=str(db), SLIME_RECORD_OUT=str(db.with_suffix(".slimerun")))
 
 
+def trace(stderr):
+    return [line.removeprefix("slime-startup ") for line in stderr.splitlines() if line.startswith("slime-startup ")]
+
+
+def rejection(result):
+    events = [json.loads(line) for line in result.stderr.splitlines() if line.startswith("{")]
+    return dict(exit=result.returncode, stdout=result.stdout, steps=trace(result.stderr), events=events)
+
+
 def rejected(binary, event, steps, port=0):
     database = binary.parent / "rejected.sqlite"
     result = subprocess.run([binary, "--db", database, "--port", str(port)], env=environment(database),
@@ -43,8 +53,9 @@ def rejected(binary, event, steps, port=0):
     assert result.returncode == 1 and not result.stdout, result
     lines = result.stderr.splitlines()
     assert json.dumps({"event": event}, separators=(",", ":")) in lines, lines
-    assert [line.removeprefix("slime-startup ") for line in lines if line.startswith("slime-startup ")] == steps, lines
+    assert trace(result.stderr) == steps, lines
     print(binary.parent.name, event, "exit 1 before serving")
+    return rejection(result)
 
 
 def healthy(binary, trial):
@@ -61,7 +72,8 @@ def healthy(binary, trial):
                                {"Content-Type": "application/json"})
                 response = client.getresponse()
                 assert response.status == 200
-                assert json.load(response) == dict(req_id="A", decisions=[1], total_cents="7")
+                receipt = json.load(response)
+                assert receipt == dict(req_id="A", decisions=[1], total_cents="7")
         finally:
             child.terminate()
             try:
@@ -72,6 +84,7 @@ def healthy(binary, trial):
     assert child.returncode == 0, stderr
     assert stderr.index("slime-startup writer_ready") < stderr.index("slime-startup listening")
     print("healthy", trial, "committed receipt and clean shutdown")
+    return dict(exit=child.returncode, status=response.status, receipt=receipt, steps=trace(stderr))
 
 
 def verify(slime, out):
@@ -86,18 +99,23 @@ def verify(slime, out):
     with ThreadPoolExecutor(max_workers=2) as workers:
         builds = {name: workers.submit(build, slime, out / name, text) for name, text in variants.items()}
     startup = ["main", "worker", "db_open", "db_ready", "writer_ready"]
-    rejected(builds["config"].result(), "config_send_failed", ["main"])
-    rejected(builds["ready"].result(), "writer_not_ready", startup)
+    results = {}
+    results["config"] = rejected(builds["config"].result(), "config_send_failed", ["main"])
+    results["ready"] = rejected(builds["ready"].result(), "writer_not_ready", startup)
     binary = builds["service"].result()
     missing = subprocess.run([binary, "--db", ""], env=environment(out / "missing.sqlite"),
                              capture_output=True, text=True, timeout=5)
     assert missing.returncode == 1 and not missing.stdout and "missing_db_arg" in missing.stderr, missing
+    results["missing"] = rejection(missing)
     with socket.socket() as occupied:
         occupied.bind(("127.0.0.1", 0))
         occupied.listen()
-        rejected(binary, "listen_failed", [*startup, "listen"], occupied.getsockname()[1])
-    healthy(binary, "initial")
-    healthy(binary, "restart")
+        results["occupied"] = rejected(binary, "listen_failed", [*startup, "listen"], occupied.getsockname()[1])
+    for trial in ("initial", "restart"):
+        results[trial] = healthy(binary, trial)
+    binaries = {name: sha256(job.result().read_bytes()).hexdigest() for name, job in builds.items()}
+    report = dict(schema=1, compiler=sha256(slime.read_bytes()).hexdigest(), binaries=binaries, results=results)
+    (out / "startup.json").write_text(json.dumps(report, indent=2) + "\n")
 
 
 if __name__ == "__main__":

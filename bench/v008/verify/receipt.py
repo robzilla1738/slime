@@ -214,6 +214,59 @@ def editor_coverage(path, n, compiler):
             "adapter coverage mismatch")
 
 
+def handoff_results(results):
+    writer = ["main", "worker", "db_open", "db_ready", "writer_ready"]
+    expected = {}
+    for key, steps, event in (
+        ("config", ["main"], {"event": "config_send_failed"}),
+        ("ready", writer, {"event": "writer_not_ready"}),
+        ("missing", ["main"], {"error": "missing_db_arg"}),
+        ("occupied", [*writer, "listen"], {"event": "listen_failed"}),
+    ):
+        expected[key] = dict(exit=1, stdout="", steps=steps, events=[event])
+    receipt = dict(req_id="A", total_cents="7", decisions=[1])
+    for key in ("initial", "restart"):
+        expected[key] = dict(exit=0, steps=[*writer, "listen", "listening"], status=200, receipt=receipt)
+    transaction_evidence.expect(results, expected, "W5 startup outcomes")
+
+
+def handoff(folder, compiler):
+    report = read(folder / "startup.json")
+    require(report["schema"] == 1 and report["compiler"] == compiler, "wrong W5 startup input")
+    handoff_results(report["results"])
+    binaries = {name: digest(folder / name / "main") for name in ("config", "ready", "service")}
+    require(report["binaries"] == binaries and len(set(binaries.values())) == 3, "wrong W5 startup binaries")
+    source = (ROOT / "apps/order_service/slime_native/src/main.slime").read_text()
+    config = "    match db_cfg_ch.try_send_owned(cfg_db) {"
+    ready = "    let mut running = match ready_ch.try_send_owned(1u32) {"
+    failure = """    let rejected: Chan<u32> = Chan.bounded(1usize)
+    rejected.close()
+    let mut running = match rejected.try_send_owned(1u32) {"""
+    require(source.count(config) == source.count(ready) == 1, "W5 startup mutation sites")
+    for name, code in (("service", source), ("config", source.replace(config, "    db_cfg_ch.close()\n" + config)),
+                       ("ready", source.replace(ready, failure))):
+        require((folder / name / "main.slime").read_text() == code, f"wrong W5 {name} source")
+    for path in ("config/rejected", "ready/rejected", "missing", "service/rejected",
+                 "service/healthy-initial", "service/healthy-restart"):
+        data = (folder / (path + ".slimerun")).read_bytes()
+        count = 1 if path.startswith("service/healthy-") else 0
+        end = 20 + int.from_bytes(data[8:12], "little")
+        require(data.startswith(b"SLMRUN02") and end <= len(data), f"W5 startup recording at {path}")
+        header = json.loads(data[20:end], object_pairs_hook=unique)
+        require(header["complete"] is True and header["dropped_events"] == 0
+                and header["schema_id"] == ("native_http_sql_v1" if count else "native_v1")
+                and data.count(b'"kind_name":"RequestStart"') == count
+                and data.count(b'"kind_name":"ResponseSent"') == count, f"W5 startup traffic at {path}")
+    db = folder / "service/healthy.sqlite"
+    with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
+        require(conn.execute("SELECT id, cents FROM orders").fetchall() == [("1", 7)]
+                and conn.execute("SELECT id, total FROM ledger").fetchall() == [(1, 7)], "W5 startup ledger")
+        rows = conn.execute("SELECT req_id, outcome FROM requests").fetchall()
+        require(len(rows) == 1 and rows[0][0] == "A", "W5 startup request")
+        transaction_evidence.expect(json.loads(rows[0][1], object_pairs_hook=unique),
+                                    report["results"]["restart"]["receipt"], "W5 startup durable receipt")
+
+
 def audit(out, binary, mode):
     compiler = digest(binary)
     purchases(out / "purchases", compiler)
@@ -279,6 +332,7 @@ def audit(out, binary, mode):
         transaction_evidence.dispatch(read(out / "history.json"))
         require("Stalled W5 writer correctly inconclusive." in (out / "startup.log").read_text(),
                 "missing startup observation")
+        handoff(out / "w5-handoff", compiler)
         heap_evidence.dispatch(read(out / "heap.json"), compiler)
         heap_evidence.shop(read(out / "shop-heap.json"), compiler)
         for seed in range(8401, 8411):

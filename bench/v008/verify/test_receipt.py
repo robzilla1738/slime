@@ -124,6 +124,32 @@ class Evidence(unittest.TestCase):
                     verify(data, "fixture")
                 row[key] += 1
 
+    def test_w5_startup(self):
+        writer = ["main", "worker", "db_open", "db_ready", "writer_ready"]
+        ready = [*writer, "listen", "listening"]
+        body = dict(req_id="A", total_cents="7", decisions=[1])
+        success = dict(exit=0, status=200, steps=ready, receipt=body)
+        results = dict(
+            config=dict(exit=1, stdout="", steps=["main"], events=[{"event": "config_send_failed"}]),
+            missing=dict(exit=1, stdout="", steps=["main"], events=[{"error": "missing_db_arg"}]),
+            ready=dict(exit=1, stdout="", steps=writer, events=[{"event": "writer_not_ready"}]),
+            occupied=dict(exit=1, stdout="", steps=ready[:-1], events=[{"event": "listen_failed"}]),
+            initial=success, restart=success,
+        )
+        receipt.handoff_results(results)
+        for key, change in (
+            ("config", dict(exit=0, stdout="1\n")),
+            ("missing", dict(events=[])),
+            ("ready", dict(steps=ready)),
+            ("occupied", dict(exit=True)),
+            ("initial", dict(steps=ready[::-1])),
+            ("restart", dict(receipt=dict(body, total_cents="14"))),
+        ):
+            with self.subTest(case=key), self.assertRaises(ValueError):
+                receipt.handoff_results({**results, key: dict(results[key], **change)})
+        with self.assertRaises(ValueError):
+            receipt.handoff_results({key: row for key, row in results.items() if key != "config"})
+
     def test_content_and_duplicate_fields(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)

@@ -84,6 +84,7 @@ services() {
     python3 -B bench/v008/cases/shop_heap.py --slime "$slime" --out "$out/shop-heap.json"
     python3 -B bench/v008/cases/shop_schedule.py --slime "$slime" --out "$out/shop-schedule.json"
     python3 -B bench/v008/cases/startup.py --slime "$slime" | tee "$out/startup.log"
+    python3 -B apps/order_service/slime_native/verify_startup.py --slime "$slime" --out "$out/w5-handoff"
     python3 -B bench/v008/cases/interrupted.py --slime "$slime" | tee "$out/interrupted.log"
     python3 -B bench/v008/cases/history.py --slime "$slime" --out "$out/history.json"
     python3 -B bench/v008/packages/verify.py "$slime"
