@@ -245,7 +245,10 @@ fn v02_asteroids_dual_target_release_and_rule_change() {
     let wx_b: f64 = parse_json_py(&web_b, "d['ship_x']").parse().expect("f64");
     assert!((nx_a - nx_b).abs() > 1.0, "native inputs must move ship: {nx_a} vs {nx_b}");
     assert!((wx_a - wx_b).abs() > 1.0, "web inputs must move ship: {wx_a} vs {wx_b}");
-    assert_ne!(parse_json_py(&nat_a, "d['fb_hash']"), parse_json_py(&nat_b, "d['fb_hash']"));
+    // AppKit and X11 must draw the same playfield for each input.
+    // Compare the shared raster buffer before host display scaling.
+    assert_eq!(parse_json_py(&nat_a, "d['fb_hash']"), "0xe2fa7f66abd8e9de");
+    assert_eq!(parse_json_py(&nat_b, "d['fb_hash']"), "0xece8239ae52deaad");
     assert_ne!(parse_json_py(&web_a, "d['hash']"), parse_json_py(&web_b, "d['hash']"));
     assert_eq!(parse_json_py(&web_a, "d['backend']"), "canvas2d");
 
