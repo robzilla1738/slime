@@ -340,6 +340,11 @@ int slime_store_v1_set_fault(
     bool sticky
 );
 int slime_store_v1_clear_faults(slime_store_handle_t conn);
+#ifdef SLIME_STORE_RECORDING
+/* Deny the next schema_version (false) or user_version (true) read through
+ * the SQLite authorizer on this recording connection only. */
+int slime_store_v1_deny_next_version_read(slime_store_handle_t conn, bool user_version);
+#endif
 int slime_store_v1_set_barrier(
     slime_store_handle_t conn,
     slime_store_barrier_cb_t cb,

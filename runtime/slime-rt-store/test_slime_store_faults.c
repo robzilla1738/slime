@@ -355,29 +355,6 @@ static void test_fresh_snapshots(void) {
     assert(slime_store_v1_close_cleanup(conn, NULL, NULL) == SLIME_DB_OK);
 }
 
-/* Intercept a single SQLite connection in this serial control, without
- * exposing the store's private connection or introducing production hooks. */
-static sqlite3 *version_db;
-static int remember_version_db(sqlite3 *db, char **err, const sqlite3_api_routines *api) {
-    (void)err;
-    (void)api;
-    version_db = db;
-    return SQLITE_OK;
-}
-
-static int deny_version(void *ctx, int action, const char *name, const char *value,
-                        const char *db, const char *trigger) {
-    (void)value;
-    (void)db;
-    (void)trigger;
-    const char **target = ctx;
-    if (*target && action == SQLITE_PRAGMA && !strcmp(name, *target)) {
-        *target = NULL;
-        return SQLITE_DENY;
-    }
-    return SQLITE_OK;
-}
-
 typedef struct {
     unsigned gaps, prestates, intents, outcomes;
     const char *reason;
@@ -414,40 +391,37 @@ static void on_version_event(void *ctx, const slime_store_record_event_t *ev) {
 
 static void test_version_read_failure(void) {
     slime_store_handle_t conn = 0, tx = 0, stmt = 0;
-    assert(sqlite3_auto_extension((void (*)(void))remember_version_db) == SQLITE_OK);
     assert(slime_store_v1_open(":memory:", 0, &conn) == SLIME_DB_OK);
-    assert(sqlite3_cancel_auto_extension((void (*)(void))remember_version_db));
-    assert(version_db);
     assert(slime_store_v1_exec_sql(conn,
         "CREATE TABLE a(n); INSERT INTO a VALUES(0); PRAGMA user_version=3;", 0, NULL) == SLIME_DB_OK);
     version_log_t log = {0};
+    assert(slime_store_v1_deny_next_version_read(conn, false) == SLIME_DB_ERR_OTHER);
     assert(slime_store_v1_set_recorder(conn, on_version_event, &log, 4096) == SLIME_DB_OK);
     /* Let the real authorizer capture touched tables before installing the
      * one-shot denial. Force reprepare even if SQLite cached this pragma. */
     assert(slime_store_v1_prepare(conn, "UPDATE a SET n=n+1;", &stmt) == SLIME_DB_OK);
-    const char *target = NULL;
     for (unsigned i = 0; i < 4; ++i) {
         log = (version_log_t){.before = i};
         if (i == 0) {
-            target = "schema_version";
             log.reason = "begin_schema_version_unavailable";
-            assert(sqlite3_set_authorizer(version_db, deny_version, &target) == SQLITE_OK);
+            assert(slime_store_v1_deny_next_version_read(conn, false) == SLIME_DB_OK);
+        } else if (i == 3) {
+            assert(slime_store_v1_deny_next_version_read(conn, true) == SLIME_DB_OK);
+            assert(slime_store_v1_clear_faults(conn) == SLIME_DB_OK);
         }
         assert(slime_store_v1_begin_immediate(conn, 0, &tx) == SLIME_DB_OK);
         if (i == 1 || i == 2) {
-            target = i == 1 ? "schema_version" : "user_version";
             log.reason = "prestate_version_unavailable";
-            assert(sqlite3_set_authorizer(version_db, deny_version, &target) == SQLITE_OK);
+            assert(slime_store_v1_deny_next_version_read(conn, i == 2) == SLIME_DB_OK);
         }
         uint64_t changes;
         assert(slime_store_v1_stmt_exec(stmt, 0, &changes) == SLIME_DB_OK && changes == 1);
-        assert(!target && log.gaps == (i < 3) && log.prestates == (i == 0 || i == 3));
+        assert(log.gaps == (i < 3) && log.prestates == (i == 0 || i == 3));
         assert(slime_store_v1_commit(tx) == SLIME_DB_OK);
         assert(log.intents == 1 && log.outcomes == 1 && log.gaps == (i < 3));
     }
     assert(slime_store_v1_finalize(stmt) == SLIME_DB_OK);
     assert(slime_store_v1_close(conn) == SLIME_DB_OK);
-    version_db = NULL;
 }
 
 /* Independent SLMP wire bytes for all cell types, including empty and

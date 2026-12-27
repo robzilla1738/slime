@@ -510,6 +510,9 @@ struct v1_conn {
     uint32_t fault_target_op;
     uint32_t fault_countdown;
     bool fault_sticky;
+#ifdef SLIME_STORE_RECORDING
+    const char *deny_version_once;
+#endif
     slime_store_barrier_cb_t barrier_cb;
     void *barrier_ctx;
 #endif
@@ -1228,6 +1231,13 @@ static int slime_authorizer_cb(
     (void)arg2;
     (void)trigger;
     v1_conn_t *conn = (v1_conn_t *)ctx;
+#ifdef SLIME_STORE_FAULT_INJECT
+    if (conn && conn->deny_version_once && action == SQLITE_PRAGMA && !arg2 &&
+        arg1 && ascii_eq_ci(arg1, conn->deny_version_once)) {
+        conn->deny_version_once = NULL;
+        return SQLITE_DENY;
+    }
+#endif
     if (!conn || conn->in_prestate || !conn->preparing_stmt) return SQLITE_OK;
     /* A SAVEPOINT or RELEASE inside BEGIN IMMEDIATE does not undo any
      * preupdate callbacks. Only a rollback can discard earlier row changes.
@@ -1781,6 +1791,9 @@ int slime_store_v1_set_native_recorder(
         sqlite3_preupdate_hook(conn->raw, conn->queries.delta_enabled ? record_change : NULL, conn);
     }
 #endif
+#ifdef SLIME_STORE_FAULT_INJECT
+    conn->deny_version_once = NULL;
+#endif
     conn->record_full = full;
     conn->public_column = public_column;
     conn->recorder_cb = cb;
@@ -1874,10 +1887,35 @@ int slime_store_v1_set_fault(
     conn->fault_target_op = target_op;
     conn->fault_countdown = after_n;
     conn->fault_sticky = sticky;
+#ifdef SLIME_STORE_RECORDING
+    if (fault == SLIME_STORE_FAULT_NONE) conn->deny_version_once = NULL;
+#endif
     pthread_mutex_unlock(&conn->mu);
     handle_release(conn_h);
     return SLIME_DB_OK;
 }
+
+#ifdef SLIME_STORE_RECORDING
+int slime_store_v1_deny_next_version_read(slime_store_handle_t conn_h, bool user_version) {
+    void *p = NULL;
+    int rc = handle_acquire(conn_h, HK_CONN, &p);
+    if (rc != SLIME_DB_OK) return rc;
+    v1_conn_t *conn = (v1_conn_t *)p;
+    pthread_mutex_lock(&conn->mu);
+    if (!conn->recorder_cb) {
+        rc = SLIME_DB_ERR_OTHER;
+    } else {
+        /* Reinstall the same authorizer so SQLite expires cached pragmas.
+         * No global extension or access to a raw handle is required. */
+        rc = map_sqlite_err(sqlite3_set_authorizer(conn->raw, slime_authorizer_cb, conn), false, false);
+        if (rc == SLIME_DB_OK)
+            conn->deny_version_once = user_version ? "user_version" : "schema_version";
+    }
+    pthread_mutex_unlock(&conn->mu);
+    handle_release(conn_h);
+    return rc;
+}
+#endif
 
 int slime_store_v1_clear_faults(slime_store_handle_t conn_h) {
     return slime_store_v1_set_fault(conn_h, SLIME_STORE_FAULT_NONE, 0u, 0u, false);
