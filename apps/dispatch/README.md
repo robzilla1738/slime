@@ -31,12 +31,13 @@ For a self-contained demo, open `target/dispatch/index.html` from disk. No serve
 
 ## Reproduce the claims in a checkout
 
-From a clean checkout with the release CLI, run the commands below. The browser integration test requires Playwright and Chrome. The device checks require real WebGPU. The database inspector uses Python 3.11+ and the standard library.
+From a clean checkout with the release CLI, run the commands below. The browser integration test requires Playwright and sandboxed Chrome. Set `SLIME_TEST_CHROME` to an absolute Chrome or Chromium executable path to override the default Chrome channel. Leave loopback ports 8790 and 8791 free. The device checks require real WebGPU. The database inspector uses Python 3.11+ and the standard library.
 
 ```fish
 bash apps/dispatch/server/build.sh
 bash apps/dispatch/compute/build.sh
 node apps/dispatch/bundle.mjs
+node --test apps/dispatch/web/runner.test.cjs
 node apps/dispatch/web/test.cjs
 python3 -B apps/dispatch/server/verify.py
 python3 -B bench/v008/cases/dispatch.py --slime target/release/slime

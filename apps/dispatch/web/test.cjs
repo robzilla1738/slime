@@ -1,23 +1,23 @@
 const { chromium } = require("playwright");
 const assert = require("node:assert/strict");
-const { spawn } = require("node:child_process");
+const { withDispatch } = require("./runner.cjs");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dispatch-web-"));
-const server = spawn(
-  process.execPath,
-  [path.resolve(__dirname, "../run.mjs")],
-  { env: { ...process.env, DISPATCH_DATA: tmp }, stdio: "inherit" },
-);
-(async () => {
-  const browser = await chromium.launch({ channel: "chrome", headless: true });
+withDispatch(tmp, async (url) => {
+  const executablePath = process.env.SLIME_TEST_CHROME;
+  const browser = await chromium.launch({
+    ...(executablePath ? { executablePath } : { channel: "chrome" }),
+    chromiumSandbox: true,
+    headless: true,
+  });
   try {
     const page = await browser.newPage({ reducedMotion: "reduce" });
     page.setDefaultTimeout(4500);
     const errors = [];
     page.on("pageerror", (e) => errors.push(e.message));
-    await page.goto("http://127.0.0.1:8790/");
+    await page.goto(url);
     await page.getByText("Point #7", { exact: true }).waitFor();
     for (const width of [1100, 390, 320]) {
       await page.setViewportSize({ width, height: 1420 });
@@ -146,13 +146,12 @@ const server = spawn(
         .screenshot({ path: path.join(tmp, "replay.png") });
     }
     assert.deepEqual(errors, []);
-    console.log("Dispatch web passed", tmp);
   } finally {
     await browser.close();
   }
-})()
+})
+  .then(() => console.log("Dispatch web passed", tmp))
   .catch((e) => {
     console.error(e, tmp);
     process.exitCode = 1;
-  })
-  .finally(() => server.kill());
+  });
