@@ -787,7 +787,11 @@ struct CrashMeta {
 
 fn load_slimerun_session(path: &str) -> Result<(SlimerunArchive, SessionTrace, Option<CrashMeta>), String> {
     let bytes = fs::read(path).map_err(|e| format!("failed to read `{path}`: {e}"))?;
-    let archive = decode_slimerun_bin(&bytes).map_err(|e| format!("invalid `.slimerun` `{path}`: {e}"))?;
+    decode_session(path, &bytes)
+}
+
+fn decode_session(path: &str, bytes: &[u8]) -> Result<(SlimerunArchive, SessionTrace, Option<CrashMeta>), String> {
+    let archive = decode_slimerun_bin(bytes).map_err(|e| format!("invalid `.slimerun` `{path}`: {e}"))?;
 
     let crash_meta = archive.payloads.first().and_then(|p| {
         let s = std::str::from_utf8(p).ok()?;
@@ -932,7 +936,11 @@ fn load_slimerun_session(path: &str) -> Result<(SlimerunArchive, SessionTrace, O
 }
 
 pub(crate) fn cmd_open(path: &str, json: bool) -> Result<i32, String> {
-    let (_archive, session, meta) = load_slimerun_session(path)?;
+    let bytes = fs::read(path).map_err(|e| format!("failed to read `{path}`: {e}"))?;
+    if slime_replay::RequestArchive::is_slimerun02(&bytes) {
+        return crate::portable_case::inspect_request(&bytes, &bytes, None, json);
+    }
+    let (_archive, session, meta) = decode_session(path, &bytes)?;
     let out = execute_query(&session, &QueryKind::Timeline, None);
     let coverage = meta.as_ref().map_or("unavailable", |m| m.coverage.as_str());
     if json {

@@ -125,6 +125,35 @@ slime test regression.slimecase --offline --candidate ./candidate --json
 
 The inspector reads ordered event metadata without invoking a candidate or printing request bodies. In VS Code use **Slime: Inspect Retained Case**. MCP exposes the same data as `slime_inspect_case` and uses `slime_prove` for candidate evaluation. The case embeds the reviewed contract. Passing another contract is rejected.
 
+### Inspect a recording before keeping it
+
+```fish
+slime open incident.slimerun --json
+slime open regression.slimecase --json
+```
+
+For SLMRUN02 HTTP recordings the CLI and the `slime_inspect_case` MCP
+tool return the same timeline of event names, request IDs, source spans
+and sequence numbers. They omit bodies and SQL values. Treat identifiers
+and paths as sensitive. Raw recordings have no case or contract digest.
+Earlier SLMRUN01 files retain their session timeline.
+
+Check both `complete` and `reconciled`. A recording can contain every
+observed frame while leaving the owner of a database write uncertain.
+Neither flag proves a repair. Use `slime prove` with an independent contract
+to check a candidate.
+
+The native HTTP recorder supports successive length-delimited exchanges
+on one connection. Each exchange starts fresh counters and a fresh
+request identity. Pipelined or ambiguous framing marks evidence incomplete.
+When requests on separate connections overlap, the recorder labels shared
+database effects with `request_scope = "overlap"` and an empty request ID
+until the last response. Heap counters still measure the entire process
+during each request window. For a shared transaction, serial replay returns
+`missing_input:transaction_ownership` instead of assigning a commit to the
+last arrival. The [W5 batch audit](../bench/v008/cases/record_perf.md)
+can independently check which receipts appeared in each committed snapshot.
+
 ### Choose what may reach disk
 
 A native service built with `--record-runtime` starts recording when given

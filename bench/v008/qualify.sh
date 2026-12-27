@@ -35,6 +35,8 @@ python3 -B bench/v008/verify/test_receipt.py
 python3 -B bench/v008/agents/test_trial.py
 python3 -B bench/v008/ci/test_audit.py
 python3 -B bench/v008/cases/test_w5_peers.py
+python3 -B bench/v008/cases/test_w5_tuples.py
+python3 -B bench/v008/cases/record_perf_test.py
 python3 -B bench/v008/verify/test_w5.py
 python3 -B bench/v008/verify/test_w5_imports.py
 python3 -B apps/order_service/slime_native/test_verify_startup.py

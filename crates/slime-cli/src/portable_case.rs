@@ -77,18 +77,43 @@ pub fn decode(input: &[u8]) -> Result<(&[u8], &str), String> {
 pub fn inspect(path: &str, json: bool) -> Result<i32, String> {
     let input = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let (run, policy) = decode(&input)?;
+    inspect_request(&input, run, Some(policy), json)
+}
+
+pub(crate) fn inspect_request(
+    input: &[u8],
+    run: &[u8],
+    policy: Option<&str>,
+    json: bool,
+) -> Result<i32, String> {
     let archive = RequestArchive::decode(run)?;
     let digest = |bytes: &[u8]| slime_pkg::encode_hex(&slime_pkg::sha256(bytes));
     if json {
-        println!("{}", inspection(&input, run, policy, &archive));
+        println!("{}", inspection(input, run, policy, &archive));
     } else {
         println!(
-            "SLMCASE1  {} events  SHA-256 {}",
+            "{}  {} events  SHA-256 {}",
+            if policy.is_some() {
+                "SLMCASE1"
+            } else {
+                "SLMRUN02"
+            },
             archive.events.len(),
-            digest(&input)
+            digest(input)
         );
         if archive.truncated_tail {
             println!("Recording ends with an incomplete event");
+        }
+        let report = archive.reconcile();
+        if !report.complete {
+            println!("Incomplete evidence ({} gaps)", report.gaps.len());
+        }
+        if report
+            .gaps
+            .iter()
+            .any(|g| g == "missing_input:transaction_ownership")
+        {
+            println!("Overlapping requests have shared database events with no verified owner");
         }
         for event in archive.events {
             println!(
@@ -168,13 +193,19 @@ fn reduce(original: Vec<u8>, input: &str, text: &str, candidate: &str) -> Result
 
 pub fn inspect_json(path: &str) -> Result<String, String> {
     let input = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    let (run, policy) = decode(&input)?;
+    let (run, policy) = if !path.ends_with(".slimecase") && RequestArchive::is_slimerun02(&input) {
+        (input.as_slice(), None)
+    } else {
+        let (run, contract) = decode(&input)?;
+        (run, Some(contract))
+    };
     let archive = RequestArchive::decode(run)?;
     Ok(inspection(&input, run, policy, &archive))
 }
-fn inspection(input: &[u8], run: &[u8], policy: &str, archive: &RequestArchive) -> String {
+fn inspection(input: &[u8], run: &[u8], policy: Option<&str>, archive: &RequestArchive) -> String {
     use slime_replay::mini_json::Json;
     let digest = |bytes: &[u8]| slime_pkg::encode_hex(&slime_pkg::sha256(bytes));
+    let report = archive.reconcile();
     let timeline = archive
         .events
         .iter()
@@ -183,15 +214,45 @@ fn inspection(input: &[u8], run: &[u8], policy: &str, archive: &RequestArchive) 
                 ("sequence", Json::Uint(event.seq)),
                 ("request_id", Json::s(&event.request_id)),
                 ("kind", Json::s(event.kind.as_str())),
-                ("span", event.span.as_ref().map_or(Json::Null, |site| site.to_json())),
+                (
+                    "span",
+                    event
+                        .span
+                        .as_ref()
+                        .map_or(Json::Null, |site| site.to_json()),
+                ),
             ])
         })
         .collect();
     Json::obj([
-        ("format", Json::s("SLMCASE1")),
-        ("case_sha256", Json::s(digest(input))),
+        (
+            "format",
+            Json::s(if policy.is_some() {
+                "SLMCASE1"
+            } else {
+                "SLMRUN02"
+            }),
+        ),
+        (
+            "case_sha256",
+            policy.map_or(Json::Null, |_| Json::s(digest(input))),
+        ),
+        ("reconciled", Json::Bool(report.complete)),
+        ("gap_count", Json::Uint(report.gaps.len() as u64)),
+        (
+            "ambiguous_transaction_ownership",
+            Json::Bool(
+                report
+                    .gaps
+                    .iter()
+                    .any(|g| g == "missing_input:transaction_ownership"),
+            ),
+        ),
         ("recording_sha256", Json::s(digest(run))),
-        ("contract_sha256", Json::s(digest(policy.as_bytes()))),
+        (
+            "contract_sha256",
+            policy.map_or(Json::Null, |text| Json::s(digest(text.as_bytes()))),
+        ),
         ("compiler", Json::s(&archive.header.compiler_version)),
         ("recorded_abi", Json::s(&archive.header.abi_version)),
         ("source_sha256", Json::s(&archive.header.source_sha256)),

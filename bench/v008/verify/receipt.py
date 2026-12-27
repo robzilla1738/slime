@@ -184,6 +184,15 @@ def redaction(folder, binary):
 
 
 def recording_policy(folder, binary):
+    for name in ("pipeline", "keepalive"):
+        tape = folder / f"{name}.slimerun"
+        info = json.loads(command(binary, "open", tape, "--json"), object_pairs_hook=unique)
+        ok = name == "keepalive"
+        ids = [event["request_id"] for event in info["timeline"] if event["kind"] == "request_start"]
+        require(info["format"] == "SLMRUN02" and info["recording_sha256"] == digest(tape)
+                and info["complete"] is ok and info["reconciled"] is ok
+                and ids == (["alpha", "beta", "req_1"] if ok else ["alpha"]),
+                f"incorrect {name} recording")
     require((folder / "prior.slimerun").read_bytes() == b"prior"
             and not list(folder.glob("*.tmp.*")), "short write damaged prior recording")
     require(not list(folder.glob("disabled-*.slimerun")), "disabled recorder persisted data")

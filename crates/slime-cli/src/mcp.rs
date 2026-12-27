@@ -77,7 +77,7 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "slime_inspect_case",
-        description: "Read .slimecase provenance and event order without executing a candidate or exposing payloads.",
+        description: "Read .slimecase or SLMRUN02 provenance and event order without executing a candidate or exposing payloads.",
         schema_json: r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}"#,
         handler: |args| Ok((crate::portable_case::inspect_json(req_str(args, "path")?)?,false)),
     },

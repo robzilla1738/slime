@@ -54,34 +54,36 @@ static void check_keepalive(const char *output, int pipelined) {
     char *args[] = {"probe", "--record-out", (char *)output};
     slime_runtime_record_init(3, args);
     assert(s_rec_enabled);
+    const uint64_t primary = (UINT64_C(1) << 32) | 101u;
+    const uint64_t other = (UINT64_C(1) << 32) | 102u;
     const char *next = "GET /second HTTP/1.1\r\nHost: local\r\n\r\n";
-    slime_runtime_record_net_accept(101);
-    request_part(101, "POST /first HTTP/1.1\r\nX-Request-Id: alpha\r\nContent-Length: 2\r\n\r\n{");
+    slime_runtime_record_net_accept(primary);
+    request_part(primary, "POST /first HTTP/1.1\r\nX-Request-Id: alpha\r\nContent-Length: 2\r\n\r\n{");
     assert(!s_active_requests);
-    request_part(101, "}");
+    request_part(primary, "}");
     assert(s_active_requests == 1 && !strcmp(s_sole_request, "alpha"));
     if (pipelined) {
-        request_part(101, next);
+        request_part(primary, next);
         assert(!s_rec_complete && s_rec_dropped_events);
     } else {
-        slime_runtime_record_net_accept(102);
-        request_part(102, "GET /parallel HTTP/1.1\r\nX-Request-Id: beta\r\n\r\n");
+        slime_runtime_record_net_accept(other);
+        request_part(other, "GET /parallel HTTP/1.1\r\nX-Request-Id: beta\r\n\r\n");
         assert(s_active_requests == 2 && !s_sole_request);
         slime_runtime_record_http_copy(37);
-        response_parts(102);
+        response_parts(other);
         assert(s_active_requests == 1 && !s_sole_request);
-        slime_runtime_record_net_close(102);
+        slime_runtime_record_net_close(other);
     }
-    response_parts(101);
+    response_parts(primary);
     assert(!s_active_requests && !s_sole_request);
     if (!pipelined) {
-        request_part(101, next);
+        request_part(primary, next);
         assert(s_active_requests == 1 && !strcmp(s_sole_request, "req_1"));
         slime_runtime_record_http_copy(11);
-        response_parts(101);
+        response_parts(primary);
         assert(s_rec_complete && !s_active_requests);
     }
-    slime_runtime_record_net_close(101);
+    slime_runtime_record_net_close(primary);
 }
 
 #endif

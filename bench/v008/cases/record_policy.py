@@ -2,6 +2,8 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
+from hashlib import sha256
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -9,6 +11,21 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent / "purchases"))
 from redaction import MARKER, inconclusive, inspect, send_probe
 from run import HERE, POLICY, REQUEST, ROOT, build, post, receipt, server
+
+
+def inspect_cli(slime, archive):
+    args = dict(name="slime_inspect_case", arguments=dict(path=str(archive)))
+    request = dict(jsonrpc="2.0", id=1, method="tools/call", params=args)
+    reply = subprocess.run([slime, "mcp"], input=json.dumps(request) + "\n", capture_output=True,
+                           check=True, text=True, timeout=15)
+    direct = subprocess.check_output([slime, "open", archive, "--json"], timeout=15)
+    info = json.loads(direct)
+    assert info == json.loads(json.loads(reply.stdout)["result"]["content"][0]["text"])
+    assert info["format"] == "SLMRUN02" and info["case_sha256"] is info["contract_sha256"] is None
+    assert info["recording_sha256"] == sha256(archive.read_bytes()).hexdigest()
+    assert all(set(event) == {"sequence", "kind", "request_id", "span"} for event in info["timeline"])
+    assert b"/first" not in direct and b"/parallel" not in direct and b"/second" not in direct
+    return info
 
 
 def check_retention(binary, out, policy):
@@ -51,9 +68,12 @@ def check(slime, out):
         archive = out / f"{name}.slimerun"
         subprocess.run([test, archive.name], cwd=out, check=True, timeout=10)
         header, frames = inspect(archive)
+        info = inspect_cli(slime, archive)
         if name == "pipeline":
+            assert not info["complete"] and not info["reconciled"] and info["gap_count"]
             assert not header["complete"] and header["incomplete_reason"] == "unsupported_http_overlap"
             continue
+        assert info["complete"] and info["reconciled"] and not info["gap_count"]
         assert header["complete"] and not header["dropped_events"]
         assert [f["path"] for f in frames if "path" in f] == ["/first", "/parallel", "/second"]
         assert [f["http_copies"]["bytes"] for f in frames if "status" in f] == [37, 37, 11]
