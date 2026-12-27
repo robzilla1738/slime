@@ -604,7 +604,7 @@ fn serve(conn: DbConn, listener: TcpListener, origin: str) uses { Process, Net, 
     }
 }
 
-pub fn main() -> i32 uses { Process, Console, Clock, Net, Http, Db } {
+fn run_dispatch() -> i32 uses { Process, Console, Clock, Net, Http, Db } {
     Process.install_shutdown_signals()
     let mut port = 8791u32
     let mut browser = 8790u32
@@ -662,4 +662,11 @@ pub fn main() -> i32 uses { Process, Console, Clock, Net, Http, Db } {
     }
     let _ = conn.close()
     rc
+}
+
+// Native main prints a returned integer. Keep stdout reserved for protocol
+// events and propagate startup failures after run_dispatch closes its handles.
+pub fn main() uses { Process, Console, Clock, Net, Http, Db } {
+    let status = run_dispatch()
+    if status != 0i32 { Process.exit(status) }
 }

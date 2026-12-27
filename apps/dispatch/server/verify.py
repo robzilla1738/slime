@@ -50,6 +50,28 @@ def server(db, binary=BINARY, large=False):
                     raise
 
 
+def startup(tmp, binary=BINARY):
+    db = tmp / "startup.sqlite"
+    env = dict(os.environ, SLIME_GRANT_NET="loopback", SLIME_GRANT_DB=str(db))
+
+    def rejected(status, *args):
+        result = subprocess.run([binary, *args], env=env, capture_output=True, timeout=5)
+        assert result.returncode == status and not result.stdout, result
+
+    rejected(2)
+    rejected(2, "--db", db, "--port", "65536")
+    denied = tmp / "ungranted.sqlite"
+    rejected(13, "--db", denied, "--port", "0")
+    assert not denied.exists()
+    with socket.socket() as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen()
+        rejected(12, "--db", db, "--port", str(occupied.getsockname()[1]))
+    with server(db, binary) as (proc, port):
+        assert request(port, "points")[0] == 200
+    assert proc.returncode == 0
+
+
 def request(port, route, data=None, origin=ORIGIN):
     body = data if data is None or isinstance(data, str) else json.dumps(data)
     with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=8)) as c:
@@ -211,6 +233,8 @@ if __name__ == "__main__":
         raise RuntimeError("Verification requires assertions")
     with tempfile.TemporaryDirectory() as work:
         tmp = Path(work)
+        startup(tmp)
+        print("PASS Dispatch startup exit codes, grants, port conflict and clean restart")
         race(tmp / "race.sqlite")
         print("PASS two-process race, conflicts, strict commands, retry and cancellation")
         crash(tmp)
