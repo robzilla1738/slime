@@ -1,39 +1,24 @@
 """Run and recheck the eight bounded recording comparisons on a clean revision."""
 import argparse
-from hashlib import sha256
 import json
 from pathlib import Path
 import platform
 import subprocess
 import sys
 
-from record_perf_audit import require, unique
-from record_perf_verify import same, verify
+from record_perf import SOURCES
+from record_perf_audit import require
+from record_perf_controls import calibrate
+from record_perf_verify import digest, read, same, save, verify
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-SOURCES = {"w5": "apps/order_service/slime_native/src/main.slime",
-           "shop": "apps/slime_shop/server/main.slime"}
 FLAGS = ["--backend", "native", "--release"]
 LOADS = (1, 4, 16, 32)
 
 
-def read(path):
-    return json.loads(path.read_bytes(), object_pairs_hook=unique)
-
-
-def save(path, data):
-    with path.open("x") as stream:
-        json.dump(data, stream, indent=2, allow_nan=False)
-        stream.write("\n")
-
-
 def command(*args):
     return subprocess.check_output(args, cwd=ROOT, text=True).strip()
-
-
-def digest(path):
-    return sha256(path.read_bytes()).hexdigest()
 
 
 def identity(compiler):
@@ -79,10 +64,14 @@ def cells(service, report, audit, status):
         summary = report["results"][str(clients)]["summary"]
         speed, tail = summary["record_over_default_rps"], summary["record_over_default_p99"]
         passed = speed["low"] >= .90 and tail["high"] <= 1.0
+        proposed = speed["low"] >= .90 and tail["high"] <= 1.10
         require(summary["within_10_percent"] is passed, "inconsistent confidence bounds")
-        rows.append(dict(service=service, clients=clients, throughput=speed, p99=tail, passed=passed))
+        require(summary["within_10_percent_p99_110"] is proposed, "inconsistent 1.10 bounds")
+        rows.append(dict(service=service, clients=clients, throughput=speed, p99=tail, passed=passed,
+                         p99_100=passed, p99_110=proposed))
     passed = all(row["passed"] for row in rows)
     require(audit["within_budget"] is report["passed"] is passed, "inconsistent service verdict")
+    require(audit["p99_110"] is all(row["p99_110"] for row in rows), "inconsistent 1.10 verdict")
     require(type(status) is int and status == (0 if passed else 1), "runner exit disagrees with audit")
     return rows
 
@@ -101,14 +90,32 @@ def audit_matrix(out, compiler):
             same(report[key], inputs[key], f"{service} {key}")
         rows.extend(cells(service, report, audit, exits[service]))
         audits[service] = audit
-    return dict(inputs=inputs, audits=audits, rows=rows, passed=all(r["passed"] for r in rows))
+    strict = all(r["p99_100"] for r in rows)
+    return dict(inputs=inputs, audits=audits, rows=rows, p99_limit=1.00, passed=strict,
+                p99_100=strict, p99_110=all(r["p99_110"] for r in rows))
+
+
+def calibrated(matrix, controls):
+    score = controls["p99_110"]
+    require(controls["verified_arms"] == 3208, "incomplete control evidence")
+    defaults = {s: matrix["audits"][s]["binary_sha256"]["default"] for s in SOURCES}
+    same(controls["inputs"]["binary_sha256"], defaults, "calibration binaries")
+    accepted = 19 <= score["null_passes"] <= 20 and score["slowdown_failures"] == 20
+    require(score["passed"] is accepted, "inconsistent calibration verdict")
+    key = "p99_110" if accepted else "p99_100"
+    rows = [dict(row, passed=row[key]) for row in matrix["rows"]]
+    return dict(matrix, controls=controls, rows=rows, p99_limit=1.10 if accepted else 1.00,
+                passed=all(row["passed"] for row in rows))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["run", "verify"])
+    parser.add_argument("action", choices=["run", "verify", "calibrate"])
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--calibrate", action="store_true", help="also run all controls on the new matrix")
     args = parser.parse_args()
+    if args.calibrate and args.action != "run":
+        parser.error("--calibrate is for a new run. Use the calibrate action for a saved matrix.")
     out = args.directory.resolve()
     compiler = ROOT / "target/release/slime"
     if args.action == "run":
@@ -119,6 +126,17 @@ def main():
         save(out / "matrix.json", summary)
     else:
         same(read(out / "matrix.json"), summary, "saved matrix")
+    measure = args.calibrate or args.action == "calibrate"
+    saved = out / "calibrated.json"
+    if measure or (out / "controls").exists() or saved.exists():
+        binaries = {s: paths(out, s)["default"] for s in SOURCES}
+        controls = calibrate(out / "controls", binaries, measure)
+        same(identity(compiler), summary["inputs"], "inputs after calibration")
+        summary = calibrated(summary, controls)
+        if measure:
+            save(saved, summary)
+        else:
+            same(read(saved), summary, "saved calibrated matrix")
     print(json.dumps(summary, allow_nan=False))
     return 0 if summary["passed"] else 1
 

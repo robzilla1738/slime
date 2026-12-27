@@ -79,7 +79,7 @@ def recording(path, current):
     require(len(rows) == 8 and {(r['service'], r['clients']) for r in rows} ==
             {(app, n) for app in ('w5', 'shop') for n in (1, 4, 16, 32)}, 'incomplete ladder')
     require(report['passed'] is all(r['passed'] is True for r in rows), 'inconsistent matrix verdict')
-    return checked(code, report['passed'], matrix=digest(path / 'matrix.json'),
+    return checked(code, report['passed'], matrix=digest(path / ('calibrated.json' if 'controls' in report else 'matrix.json')),
                    misses=[[r['service'], r['clients']] for r in rows if not r['passed']])
 
 

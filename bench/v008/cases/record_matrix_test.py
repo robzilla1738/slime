@@ -1,18 +1,27 @@
 """A valid capture can still fail the recording budget."""
 from copy import deepcopy
+from contextlib import redirect_stderr
+import io
+import json
 import math
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-from record_matrix import cells
+from record_matrix import calibrated, cells
+from record_perf import drive, request_counts
+import record_perf_controls as controls
+from record_perf_verify import arm_metrics
 
 
 class MatrixTests(unittest.TestCase):
     def setUp(self):
-        self.audit = dict(service="shop", verified_arms=40, within_budget=True)
+        self.audit = dict(service="shop", verified_arms=40, within_budget=True, p99_110=True)
         self.report = dict(service="shop", passed=True, results={str(n): dict(summary=dict(
             record_over_default_rps=dict(low=.90, median=1., high=1.05),
             record_over_default_p99=dict(low=.90, median=.95, high=1.),
-            within_10_percent=True,
+            within_10_percent=True, within_10_percent_p99_110=True,
         )) for n in (1, 4, 16, 32)})
 
     def test_exact_limits(self):
@@ -27,11 +36,13 @@ class MatrixTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cells("shop", report, self.audit, 0)
             report["passed"] = last["within_10_percent"] = False
-            audit = dict(self.audit, within_budget=False)
+            last["within_10_percent_p99_110"] = bound == "high"
+            audit = dict(self.audit, within_budget=False, p99_110=bound == "high")
             with self.assertRaises(ValueError):
                 cells("shop", report, audit, 0)
             result = cells("shop", report, audit, 1)
             self.assertEqual([row["passed"] for row in result], [True, True, True, False])
+            self.assertEqual(result[-1]["p99_110"], bound == "high")
 
     def test_invalid_evidence(self):
         for audit in (dict(self.audit, service="w5"), dict(self.audit, verified_arms=39),
@@ -41,6 +52,139 @@ class MatrixTests(unittest.TestCase):
         del self.report["results"]["16"]
         with self.assertRaises(ValueError):
             cells("shop", self.report, self.audit, 0)
+
+
+class CalibrationTests(unittest.TestCase):
+    def test_full_protocol(self):
+        self.assertEqual(request_counts("w5"), (32, 1000))
+        self.assertEqual(request_counts("shop"), (100, 1000))
+        self.assertEqual(request_counts("w5", smoke=True), (32, 100))
+        self.assertEqual(controls.pilot_delay([99, 103]), 21)
+        self.assertEqual(controls.PAIRS, 5)
+
+    def test_control_thresholds_count_complete_matrices(self):
+        rows = [dict(run=run, control=control, service=s, clients=c, passed=control == "null")
+                for run, control, s, c, _ in controls.schedule()]
+        self.assertEqual(len(rows), 20 * 2 * 8)
+        first = next(r for r in rows if r["run"] == 1 and r["control"] == "null")
+        second = next(r for r in rows if r["run"] == 2 and r["control"] == "null")
+        first["passed"] = False
+        self.assertEqual(controls.score(rows, "passed"),
+                         dict(null_passes=19, slowdown_failures=20, passed=True))
+        second["passed"] = False
+        self.assertFalse(controls.score(rows, "passed")["passed"])
+        second["passed"] = True
+        for row in rows:
+            if row["run"] == 3 and row["control"] == "delay":
+                row["passed"] = True
+        self.assertFalse(controls.score(rows, "passed")["passed"])
+        for incomplete in [rows[:-1], rows[:-1] + [rows[0]]]:
+            with self.assertRaisesRegex(ValueError, "incomplete calibration"):
+                controls.score(incomplete, "passed")
+
+    def test_sensitivity_is_separate(self):
+        def result(rps, p99):
+            row = dict(default=dict(rps=100, p99_ns=100), record=dict(rps=rps, p99_ns=p99))
+            return controls.verdict([row] * 5)
+        self.assertTrue(result(100, 100)["p99_100"])
+        self.assertFalse(result(90, 110)["p99_100"])
+        self.assertTrue(result(90, 110)["p99_110"])
+        self.assertFalse(result(89, 110)["p99_110"])
+        self.assertFalse(result(100, 120)["p99_110"])
+
+    def test_calibration_required_to_apply_margin(self):
+        hashes = {"w5": "w5-hash", "shop": "shop-hash"}
+        matrix = dict(rows=[dict(passed=False, p99_100=False, p99_110=True)] * 8,
+                      audits={s: dict(binary_sha256=dict(default=h)) for s, h in hashes.items()})
+        score = dict(null_passes=19, slowdown_failures=20, passed=True)
+        summary = dict(verified_arms=3208, p99_110=score, inputs=dict(binary_sha256=hashes))
+        result = calibrated(matrix, summary)
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["p99_limit"], 1.10)
+        self.assertTrue(all(row["passed"] and not row["p99_100"] for row in result["rows"]))
+        for bad in [dict(null_passes=18), dict(slowdown_failures=19)]:
+            summary["p99_110"] = score | bad
+            with self.assertRaisesRegex(ValueError, "calibration verdict"):
+                calibrated(matrix, summary)
+            summary["p99_110"]["passed"] = False
+            result = calibrated(matrix, summary)
+            self.assertEqual(result["p99_limit"], 1.00)
+            self.assertFalse(result["passed"])
+        with self.assertRaisesRegex(ValueError, "incomplete control evidence"):
+            calibrated(matrix, dict(summary, verified_arms=3207))
+        with self.assertRaisesRegex(ValueError, "calibration binaries"):
+            calibrated(matrix, dict(summary, inputs=dict(binary_sha256=hashes | {"w5": "other"})))
+
+    def test_injected_time_excludes_warmup_and_is_verified(self):
+        def submit(_, index):
+            return index
+        # No socket operations. A single worker and a fake monotonic clock
+        # let us account for every delay without a scheduling tolerance.
+        with patch("record_perf.perf_counter_ns",
+                   side_effect=[1, 2, 3, 103, 104, 105, 210, 211]), patch("record_perf.sleep") as sleep:
+            observed, data = drive(0, submit, clients=1, warmup=2, measured=2, delay_ns=100)
+        self.assertEqual(observed, [0, 1, 2, 3])
+        self.assertEqual(data["samples_ns"], [101, 106])
+        self.assertEqual(data["delays_ns"], [100, 105])
+        self.assertEqual(sleep.call_count, 2)
+        with TemporaryDirectory() as temp, patch("record_perf_verify.check_receipts"):
+            directory = Path(temp)
+            plan = dict(service="w5", warmup=2, measured=2)
+            (directory / "observed.jsonl").write_text('["",200,""]\n' * 4)
+            path = directory / "metrics.json"
+            data["shutdown_ns"] = 10
+            path.write_text(json.dumps(data))
+            arm_metrics(directory, plan, 1, False, delay_ns=100)
+            with self.assertRaises(ValueError):
+                arm_metrics(directory, plan, 1, False)
+            for invalid in [[99, 105], [100, 106], [100], [True, 105]]:
+                path.write_text(json.dumps(data | dict(delays_ns=invalid)))
+                with self.assertRaisesRegex(ValueError, "injected delay"):
+                    arm_metrics(directory, plan, 1, False, delay_ns=100)
+
+    def test_calibration_binds_pilots_logs_samples_and_default_binary(self):
+        # Miniature timing fixtures exercise the complete evidence layout.
+        index = 0
+
+        def fixture(directory, service, binary, record, clients, delay_ns, **load):
+            nonlocal index
+            index += 1
+            directory.mkdir()
+            self.assertFalse(record)
+            elapsed = 100 + index + delay_ns
+            data = dict(samples_ns=[elapsed], elapsed_ns=elapsed, rps=1e9/elapsed,
+                        shutdown_ns=1, p99_ns=elapsed)
+            if delay_ns:
+                data["delays_ns"] = [delay_ns]
+            (directory / "observed.jsonl").write_text('["",200,""]\n')
+            controls.save(directory / "metrics.json", data)
+            return data
+
+        with (TemporaryDirectory() as temp, redirect_stderr(io.StringIO()),
+              patch.multiple(controls, SOURCES={"w5": ""}, LADDER=(1,), PAIRS=1, RUNS=1,
+                             trial=fixture, request_counts=lambda _: (0, 1)),
+              patch("record_perf_verify.check_receipts")):
+            root = Path(temp) / "controls"
+            binary = Path(temp) / "default"
+            binary.write_bytes(b"default")
+            binaries = {"w5": binary}
+            summary = controls.calibrate(root, binaries, True)
+            self.assertEqual(summary["verified_arms"], 5)
+            self.assertEqual(summary, controls.calibrate(root, binaries, False))
+            for path, replacement in [
+                (root / "delays_ns.json", b'{"w5-c1": 1}'),
+                (root / "arms.jsonl", b"{}\n"),
+                (root / "controls.json", b"{}"),
+                (root / "r01-null-w5-c1-p1-default/metrics.json",
+                 (root / "pilot-w5-c1/metrics.json").read_bytes()),
+                (binary, b"changed"),
+                (binary, b"SLIME_RECORD_OUT"),
+            ]:
+                original = path.read_bytes()
+                path.write_bytes(replacement)
+                with self.assertRaises(ValueError):
+                    controls.calibrate(root, binaries, False)
+                path.write_bytes(original)
 
 
 if __name__ == "__main__":

@@ -17,7 +17,7 @@ from statistics import median
 import subprocess
 import sys
 import threading
-from time import perf_counter_ns
+from time import perf_counter_ns, sleep
 
 from record_perf_audit import audit_http, frames, require
 from record_perf_effects import db_scopes, w5_batches
@@ -25,6 +25,17 @@ from record_perf_effects import db_scopes, w5_batches
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "v007/shop"))
 from http_client import format_request, read_http_response, send_request
 from model import LedgerModel, OPENING_STOCK, SKU, wire
+
+LADDER = (1, 4, 16, 32)
+PAIRS = 5
+SOURCES = {"w5": "apps/order_service/slime_native/src/main.slime",
+           "shop": "apps/slime_shop/server/main.slime"}
+
+
+def request_counts(service, smoke=False):
+    if smoke:
+        return 32, 100
+    return (32 if service == "w5" else 100), 1000
 
 
 @contextmanager
@@ -136,10 +147,11 @@ def check_w5(db, exchanges):
                     for i, (_, _, outcome) in enumerate(rows, 1)), "W5 receipt order")
 
 
-def drive(port, submit, clients, warmup, measured):
+def drive(port, submit, clients, warmup, measured, delay_ns=0):
     # Reuse W5 HTTP connections across the barrier. Shop opens one socket per request.
     exchanges = [None] * (warmup + measured)
     elapsed = [0] * measured
+    delays = [0] * measured if delay_ns else None
     stamps = []
     gate = threading.Barrier(clients, action=lambda: stamps.append(perf_counter_ns()), timeout=15)
     jobs = iter(range(measured))
@@ -158,7 +170,16 @@ def drive(port, submit, clients, warmup, measured):
                         break
                     start = perf_counter_ns()
                     exchanges[warmup+index] = submit(connection, warmup+index)
-                    elapsed[index] = perf_counter_ns() - start
+                    if delays is not None:
+                        # Controls only. Hold this client slot before releasing
+                        # its next request and keep scheduler overshoot visible.
+                        before = perf_counter_ns()
+                        sleep(delay_ns / 1e9)
+                        end = perf_counter_ns()
+                        delays[index] = end - before
+                    else:
+                        end = perf_counter_ns()
+                    elapsed[index] = end - start
                 gate.wait()
         except BaseException:
             gate.abort()
@@ -167,8 +188,11 @@ def drive(port, submit, clients, warmup, measured):
     with ThreadPoolExecutor(max_workers=clients) as pool:
         list(pool.map(worker, range(clients)))
     duration = stamps[1] - stamps[0]
-    return exchanges, dict(elapsed_ns=duration, rps=1e9*measured/duration, samples_ns=elapsed,
-                           p99_ns=sorted(elapsed)[math.ceil(.99*measured)-1])
+    result = dict(elapsed_ns=duration, rps=1e9*measured/duration, samples_ns=elapsed,
+                  p99_ns=sorted(elapsed)[math.ceil(.99*measured)-1])
+    if delays is not None:
+        result["delays_ns"] = delays
+    return exchanges, result
 
 
 def trial(directory, service, binary, record, diagnostic=False, **load):
@@ -225,12 +249,13 @@ def paired_summary(rows):
     matched = tail["high"] <= 1
     return dict(record_over_default_rps=speed, record_over_default_p99=tail,
                 within_10_percent=matched and speed["low"] >= .90,
+                within_10_percent_p99_110=tail["high"] <= 1.10 and speed["low"] >= .90,
                 within_3_percent=matched and speed["low"] >= .97)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--service", required=True, choices=["shop", "w5"])
+    parser.add_argument("--service", required=True, choices=SOURCES)
     parser.add_argument("--default", type=Path, required=True)
     parser.add_argument("--record", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
@@ -251,9 +276,9 @@ def main():
 
     directory = args.out.resolve()
     directory.mkdir(parents=True)
-    pairs = 1 if args.smoke else 5
-    ladder = [4] if diagnostic else [1, 4, 16, 32]
-    warmup, measured = (32, 100) if args.smoke or args.service == "w5" else (100, 1000)
+    pairs = 1 if args.smoke else PAIRS
+    ladder = [4] if diagnostic else list(LADDER)
+    warmup, measured = request_counts(args.service, args.smoke)
     manifest = dict(service=args.service, binary_sha256=hashes, platform=platform.platform(),
                     python=platform.python_version(), pairs=pairs, ladder=ladder, warmup=warmup,
                     measured=measured, smoke=args.smoke, shop_phases=args.shop_phases)

@@ -15,6 +15,20 @@ def decode(raw):
     return json.loads(raw, object_pairs_hook=unique)
 
 
+def read(path):
+    return decode(path.read_bytes())
+
+
+def save(path, data):
+    with path.open("x") as stream:
+        json.dump(data, stream, indent=2, allow_nan=False)
+        stream.write("\n")
+
+
+def digest(path):
+    return sha256(path.read_bytes()).hexdigest()
+
+
 def canonical(value):
     return json.dumps(value, sort_keys=True, allow_nan=False).encode()
 
@@ -69,8 +83,8 @@ def check_archive(directory, service, exchanges):
     return info
 
 
-def arm_metrics(directory, plan, clients, record):
-    metrics = decode((directory / "metrics.json").read_bytes())
+def arm_metrics(directory, plan, clients, record, *, delay_ns=0):
+    metrics = read(directory / "metrics.json")
     timing(metrics, plan["measured"], clients)
     exchanges = []
     for line in (directory / "observed.jsonl").read_bytes().splitlines():
@@ -82,6 +96,11 @@ def arm_metrics(directory, plan, clients, record):
     require(len(exchanges) == seeds + plan["warmup"] + plan["measured"], "receipt count")
     check_receipts(directory / "service.db", service, exchanges)
     expected = {k: metrics[k] for k in ("elapsed_ns", "rps", "p99_ns", "shutdown_ns")}
+    if delay_ns:
+        delays = metrics.pop("delays_ns")
+        require(not record and isinstance(delays, list) and len(delays) == plan["measured"] and
+                all(type(d) is int and delay_ns <= d < s for d, s in zip(delays, metrics["samples_ns"])),
+                "invalid injected delay")
     if record:
         expected["archive"] = check_archive(directory, service, exchanges)
     else:
@@ -92,11 +111,11 @@ def arm_metrics(directory, plan, clients, record):
 
 
 def verify(root, binaries, log):
-    plan = decode((root / "plan.json").read_bytes())
+    plan = read(root / "plan.json")
     service = plan["service"]
     require(service in {"w5", "shop"} and plan["smoke"] is False and plan.get("shop_phases", False) is False,
             "full W5 or Shop report required")
-    warmup, measured = (32, 100) if service == "w5" else (100, 1000)
+    warmup, measured = (32 if service == "w5" else 100), 1000
     ladder = [1, 4, 16, 32]
     same([plan["pairs"], plan["ladder"], plan["warmup"], plan["measured"]],
          [5, ladder, warmup, measured], "paired protocol")
@@ -130,8 +149,10 @@ def verify(root, binaries, log):
     same([list(row) for row in original], [list(row) for row in entries], "arm order")
     report = (root / "report.json").read_bytes()
     same(decode(report), dict(**plan, results=results, passed=passed), "report")
-    return dict(service=service, report_sha256=sha256(report).hexdigest(), verified_arms=len(entries)*2,
-                within_budget=passed)
+    return dict(service=service, binary_sha256=hashes, report_sha256=sha256(report).hexdigest(),
+                verified_arms=len(entries)*2,
+                within_budget=passed, p99_110=all(cell["summary"]["within_10_percent_p99_110"]
+                                                 for cell in results.values()))
 
 
 if __name__ == "__main__":
