@@ -1,4 +1,4 @@
-//! Explicit watch requests group related saves into one observable generation.
+//! Explicit and filesystem-triggered watches must reconcile related saves.
 use slime_lsp::json::{parse_json, JsonValue};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -51,8 +51,11 @@ struct Watch {
 
 impl Watch {
     fn start(root: &Path, flags: &[&str]) -> Self {
-        let mut child = check(root)
-            .args(flags)
+        Self::spawn(check(root).args(flags))
+    }
+
+    fn spawn(command: &mut Command) -> Self {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -238,4 +241,68 @@ fn stdin_requires_both_json_and_watch() {
         let message = Watch::start(&root, flags).finish(false);
         assert!(message.contains("--stdin"), "{message}");
     }
+}
+
+#[test]
+fn disk_test_watch_reconciles_renamed_entry_with_its_manifest() {
+    let root = project();
+    let manifest = root.join("slime.toml");
+    let stage = root.join("slime.toml.pending");
+    let first = root.join("src/lib.slime");
+    let next = root.join("src/moved.slime");
+    let config = fs::read_to_string(&manifest).expect("read manifest");
+    let moved = format!("{config}[lib]\npath = \"src/moved.slime\"\n");
+    fs::write(&first, "test \"ok\" { assert true }\n").expect("write test");
+    let watch = Watch::spawn(
+        Command::new(env!("CARGO_BIN_EXE_slime"))
+            .current_dir(&root)
+            .env("SLIME_CACHE_DIR", root.join(".cache"))
+            .args(["test", ".", "--watch", "--reuse", "--json", "--no-record"]),
+    );
+    let expect = |generation, kind: &str| {
+        let line = watch.lines.recv_timeout(TIMEOUT).expect("watch event");
+        let event = parse_json(&line).expect("valid watch JSON");
+        assert_eq!(
+            event.get("generation").and_then(JsonValue::as_usize),
+            Some(generation),
+            "{line}"
+        );
+        assert_eq!(
+            event.get("event").and_then(JsonValue::as_str),
+            Some(kind),
+            "{line}"
+        );
+        if kind == "tests" {
+            assert_eq!(
+                event.get("failed").and_then(JsonValue::as_usize),
+                Some(0),
+                "{line}"
+            );
+            assert_eq!(
+                event
+                    .get("tests")
+                    .and_then(JsonValue::as_array)
+                    .expect("tests in watch reply")
+                    .len(),
+                1
+            );
+        }
+    };
+    expect(1, "tests");
+    // Break a publication into two notifications, first source-first and
+    // then manifest-first. A lasting deletion must still emit a diagnostic.
+    fs::write(&stage, moved).expect("stage moved entry");
+    fs::rename(&first, &next).expect("move source");
+    std::thread::sleep(Duration::from_millis(9));
+    fs::rename(&stage, &manifest).expect("publish new entry");
+    expect(2, "tests");
+    fs::write(&stage, config).expect("stage original entry");
+    fs::rename(&stage, &manifest).expect("restore manifest");
+    std::thread::sleep(Duration::from_millis(9));
+    fs::rename(&next, &first).expect("restore source");
+    expect(3, "tests");
+    fs::remove_file(&first).expect("delete entry");
+    expect(4, "error");
+    drop(watch);
+    fs::remove_dir_all(root).expect("remove watch fixture");
 }

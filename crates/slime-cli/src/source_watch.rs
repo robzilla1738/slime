@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 pub(crate) type Snapshot = BTreeMap<PathBuf, Option<blake3::Hash>>;
 pub(crate) const SETTLE_TIME: Duration = Duration::from_millis(1);
 const TRUNCATE_SETTLE_TIME: Duration = Duration::from_millis(12);
+const GRAPH_SETTLE_TIME: Duration = Duration::from_millis(50);
 
 #[derive(Default)]
 pub(crate) struct Inputs {
@@ -423,6 +424,34 @@ impl Inputs {
         files
     }
 
+    fn settle_time(&self, files: &Snapshot) -> Duration {
+        // The manifest and its new entry are published by separate renames.
+        // Either can arrive first. Confirm the entire graph after a quiet
+        // interval even if a move left the number of paths unchanged.
+        if files.len() != self.files.len() {
+            return GRAPH_SETTLE_TIME;
+        }
+        let empty = Some(blake3::hash(b""));
+        let mut interval = SETTLE_TIME;
+        for ((path, hash), (previous, old)) in files.iter().zip(&self.files) {
+            if path != previous {
+                return GRAPH_SETTLE_TIME;
+            }
+            if hash == old {
+                continue;
+            }
+            if hash.is_none() || path.ends_with("slime.toml") {
+                return GRAPH_SETTLE_TIME;
+            }
+            // In-place saves can briefly expose an empty source. A persistent
+            // truncation must still reach the compiler.
+            if *hash == empty && self.patchable.contains_key(path) {
+                interval = TRUNCATE_SETTLE_TIME;
+            }
+        }
+        interval
+    }
+
     pub(crate) fn snapshot(&self) -> Snapshot {
         let mut files = self.tracked_files();
         let mut remaining: HashMap<&Path, &Path> = self
@@ -775,21 +804,7 @@ impl Notifications {
 
     fn settle(&mut self, inputs: &Inputs, mut files: Snapshot, check_only: bool) -> Option<Snapshot> {
         while files != inputs.files {
-            // An in-place save briefly exposes an empty source. Confirm
-            // it over a longer interval before discarding the live program.
-            // A genuinely empty edit must still reach the compiler.
-            let empty = Some(blake3::hash(b""));
-            let truncated = files.iter().any(|(path, hash)| {
-                *hash == empty
-                    && inputs.files.get(path) != Some(hash)
-                    && inputs.patchable.contains_key(path)
-            });
-            let interval = if truncated {
-                TRUNCATE_SETTLE_TIME
-            } else {
-                SETTLE_TIME
-            };
-            std::thread::sleep(interval);
+            std::thread::sleep(inputs.settle_time(&files));
             if self.stable(inputs, &files, check_only) {
                 return Some(files);
             }
@@ -842,6 +857,28 @@ impl Notifications {
 pub(crate) fn identity(file: &Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata(file).ok().map(|m| (m.dev(), m.ino()))
+}
+
+#[test]
+fn package_publication_settles_in_either_order() {
+    let mut inputs = Inputs::default();
+    let manifest = PathBuf::from("pricing/slime.toml");
+    let source = PathBuf::from("pricing/lib.slime");
+    let bytes = Some(blake3::hash(b"fn price() {}"));
+    inputs.files.insert(manifest.clone(), Some(blake3::hash(b"lib.slime")));
+    inputs.files.insert(source.clone(), bytes);
+    let mut changed = inputs.files.clone();
+    changed.insert(source.clone(), Some(blake3::hash(b"fn price() { }")));
+    assert_eq!(inputs.settle_time(&changed), SETTLE_TIME);
+    changed.insert(source.clone(), None);
+    assert_eq!(inputs.settle_time(&changed), GRAPH_SETTLE_TIME);
+    changed.remove(&source);
+    assert_eq!(inputs.settle_time(&changed), GRAPH_SETTLE_TIME);
+    changed.insert("pricing/published.slime".into(), bytes);
+    assert_eq!(inputs.settle_time(&changed), GRAPH_SETTLE_TIME);
+    let mut first = inputs.files.clone();
+    first.insert(manifest, Some(blake3::hash(b"published.slime")));
+    assert_eq!(inputs.settle_time(&first), GRAPH_SETTLE_TIME);
 }
 
 #[test]
