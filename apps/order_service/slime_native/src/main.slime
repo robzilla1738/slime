@@ -949,6 +949,48 @@ fn exec_simple(conn: DbConn, sql: str, dl: u64) -> Result<u64, DbError> uses { D
     }
 }
 
+fn configure_writer(conn: DbConn, busy_ms: u32, max_dl: u64) -> Result<u64, DbError> uses { Db } {
+    let mut busy_pragma = String.from("PRAGMA busy_timeout=")
+    push_u64_dec(mut busy_pragma, busy_ms.to_u64())
+    let _ = exec_simple(conn, busy_pragma.as_str(), max_dl)?
+    let _ = exec_simple(conn, "PRAGMA journal_mode=WAL", max_dl)?
+    let _ = exec_simple(conn, "PRAGMA synchronous=FULL", max_dl)?
+    let _ = exec_simple(conn, "CREATE TABLE IF NOT EXISTS orders (id TEXT PRIMARY KEY, cents INTEGER NOT NULL) STRICT", max_dl)?
+    let _ = exec_simple(conn, "CREATE TABLE IF NOT EXISTS requests (req_id TEXT PRIMARY KEY, payload_hash TEXT NOT NULL, outcome TEXT NOT NULL) STRICT", max_dl)?
+    let _ = exec_simple(conn, "CREATE TABLE IF NOT EXISTS ledger (id INTEGER PRIMARY KEY CHECK(id=1), total INTEGER NOT NULL) STRICT", max_dl)?
+    exec_simple(conn, "INSERT OR IGNORE INTO ledger VALUES(1,0)", max_dl)
+}
+
+// A prepared statement keeps its old parameters after reset. Never step it
+// when a bind failed, even if the previous key still points to a valid row.
+fn query_key(stmt: DbStmt, key: str, dl: u64) -> Result<DbRows, DbError> uses { Db } {
+    let _ = stmt.bind_text(1i32, key)?
+    stmt.query(dl)
+}
+
+fn balance(stmt: DbStmt, dl: u64) -> Option<i64> uses { Db } {
+    match stmt.query(dl) {
+        Ok(rows) => {
+            let total = if rows.row_count() == 1u32 {
+                match rows.cell_i64(0u32, 0u32) { Ok(v) => Some(v), Err(_) => None }
+            } else { None }
+            let _ = rows.free()
+            total
+        },
+        Err(_) => None,
+    }
+}
+
+// SQLite may return success with zero changes, e.g. RAISE(IGNORE).
+// Execute at each call site to preserve distinct recorded write locations.
+fn wrote_one(result: Result<u64, DbError>) -> bool {
+    match result { Ok(n) => n == 1u64, Err(_) => false }
+}
+
+fn savepoint_ok(stmt: DbStmt, dl: u64) -> bool uses { Db } {
+    match stmt.exec(dl) { Ok(_) => true, Err(_) => false }
+}
+
 fn query_page_count(conn: DbConn, dl: u64) -> i64 uses { Db } {
     match conn.prepare("PRAGMA page_count") {
         Ok(st) => {
@@ -993,8 +1035,7 @@ fn apply_import_in_tx(
         return 3u32
     }
     // 1. Check existing request_id idempotency.
-    let _ = stmt_get_req.bind_text(1i32, job.key.as_str())
-    let prev = match stmt_get_req.query(dl) {
+    let prev = match query_key(stmt_get_req, job.key.as_str(), dl) {
         Ok(rows) => {
             if rows.row_count() > 0u32 {
                 let p_hash = db_cell_string(rows, 0u32, 0u32)
@@ -1024,20 +1065,9 @@ fn apply_import_in_tx(
     let _ = prev
 
     // 2. Read current ledger balance.
-    let mut total = match stmt_get_bal.query(dl) {
-        Ok(rows) => {
-            let v = if rows.row_count() > 0u32 {
-                match rows.cell_i64(0u32, 0u32) { Ok(x) => x, Err(_) => 0i64 }
-            } else { 0i64 }
-            let _ = rows.free()
-            v
-        },
-        Err(e) => {
-            if is_storage_db_err(e) { return 2u32 }
-            out_status[0] = 500u32
-            let _ = out_body.pop(); out_body.push(err_body("internal"))
-            return 1u32
-        },
+    let mut total = match balance(stmt_get_bal, dl) {
+        Some(v) => v,
+        None => { return 2u32 },
     }
 
     // 3. Apply canonical CSV rows.
@@ -1061,14 +1091,16 @@ fn apply_import_in_tx(
             Some(v) => v,
             None => { out_status[0] = 400u32; let _ = out_body.pop(); out_body.push(err_body("invalid_csv")); return 1u32 },
         }
-        let _ = stmt_get_ord.bind_text(1i32, id_str.as_str())
         let mut has_ex = false
         let mut ex_cents = 0i64
-        match stmt_get_ord.query(dl) {
+        match query_key(stmt_get_ord, id_str.as_str(), dl) {
             Ok(rows) => {
                 if rows.row_count() > 0u32 {
                     has_ex = true
-                    ex_cents = match rows.cell_i64(0u32, 0u32) { Ok(x) => x, Err(_) => 0i64 }
+                    ex_cents = match rows.cell_i64(0u32, 0u32) {
+                        Ok(x) => x,
+                        Err(_) => { let _ = rows.free(); return 2u32 },
+                    }
                 }
                 let _ = rows.free()
             },
@@ -1086,17 +1118,9 @@ fn apply_import_in_tx(
             match checked_add_i64(total, cents) {
                 Some(next_t) => {
                     total = next_t
-                    let _ = stmt_ins_ord.bind_text(1i32, id_str.as_str())
-                    let _ = stmt_ins_ord.bind_i64(2i32, cents)
-                    match stmt_ins_ord.exec(dl) {
-                        Ok(_) => {},
-                        Err(e) => {
-                            if is_storage_db_err(e) { return 2u32 }
-                            out_status[0] = 500u32
-                            let _ = out_body.pop(); out_body.push(err_body("internal"))
-                            return 1u32
-                        },
-                    }
+                    match stmt_ins_ord.bind_text(1i32, id_str.as_str()) { Ok(_) => {}, Err(_) => { return 2u32 } }
+                    match stmt_ins_ord.bind_i64(2i32, cents) { Ok(_) => {}, Err(_) => { return 2u32 } }
+                    if !wrote_one(stmt_ins_ord.exec(dl)) { return 2u32 }
                     inserted = inserted + 1u64
                     dcode = 1u32
                 },
@@ -1126,16 +1150,8 @@ fn apply_import_in_tx(
     outcome.push_str("\"}")
 
     if inserted > 0u64 {
-        let _ = stmt_upd_bal.bind_i64(1i32, total)
-        match stmt_upd_bal.exec(dl) {
-            Ok(_) => {},
-            Err(e) => {
-                if is_storage_db_err(e) { return 2u32 }
-                out_status[0] = 500u32
-                let _ = out_body.pop(); out_body.push(err_body("internal"))
-                return 1u32
-            },
-        }
+        match stmt_upd_bal.bind_i64(1i32, total) { Ok(_) => {}, Err(_) => { return 2u32 } }
+        if !wrote_one(stmt_upd_bal.exec(dl)) { return 2u32 }
     }
 
     // Split-transaction mutation control (fault_mode == 5): deliberately skip requests insert!
@@ -1145,18 +1161,10 @@ fn apply_import_in_tx(
         return 0u32
     }
 
-    let _ = stmt_ins_req.bind_text(1i32, job.key.as_str())
-    let _ = stmt_ins_req.bind_text(2i32, job.hash.as_str())
-    let _ = stmt_ins_req.bind_text(3i32, outcome.as_str())
-    match stmt_ins_req.exec(dl) {
-        Ok(_) => {},
-        Err(e) => {
-            if is_storage_db_err(e) { return 2u32 }
-            out_status[0] = 500u32
-            let _ = out_body.pop(); out_body.push(err_body("internal"))
-            return 1u32
-        },
-    }
+    match stmt_ins_req.bind_text(1i32, job.key.as_str()) { Ok(_) => {}, Err(_) => { return 2u32 } }
+    match stmt_ins_req.bind_text(2i32, job.hash.as_str()) { Ok(_) => {}, Err(_) => { return 2u32 } }
+    match stmt_ins_req.bind_text(3i32, outcome.as_str()) { Ok(_) => {}, Err(_) => { return 2u32 } }
+    if !wrote_one(stmt_ins_req.exec(dl)) { return 2u32 }
     let _ = db_base
     out_status[0] = 200u32
     let _ = out_body.pop(); out_body.push(outcome)
@@ -1186,21 +1194,35 @@ fn run_writer(
         },
     }
     if trace_startup { Console.eprintln("slime-startup db_ready") }
-    let mut busy_pragma = String.from("PRAGMA busy_timeout=")
-    push_u64_dec(mut busy_pragma, busy_ms.to_u64())
-    let _ = exec_simple(conn, busy_pragma.as_str(), max_dl)
-    let _ = exec_simple(conn, "PRAGMA journal_mode=WAL", max_dl)
-    let _ = exec_simple(conn, "PRAGMA synchronous=FULL", max_dl)
-    let _ = exec_simple(conn, "CREATE TABLE IF NOT EXISTS orders (id TEXT PRIMARY KEY, cents INTEGER NOT NULL) STRICT", max_dl)
-    let _ = exec_simple(conn, "CREATE TABLE IF NOT EXISTS requests (req_id TEXT PRIMARY KEY, payload_hash TEXT NOT NULL, outcome TEXT NOT NULL) STRICT", max_dl)
-    let _ = exec_simple(conn, "CREATE TABLE IF NOT EXISTS ledger (id INTEGER PRIMARY KEY CHECK(id=1), total INTEGER NOT NULL) STRICT", max_dl)
-    let _ = exec_simple(conn, "INSERT OR IGNORE INTO ledger VALUES(1,0)", max_dl)
+    match configure_writer(conn, busy_ms, max_dl) {
+        Ok(_) => {},
+        Err(_) => {
+            let _ = conn.close()
+            let _ = ready_ch.send_wait(0u32, max_dl)
+            return
+        },
+    }
 
     let stmt_get_req = match conn.prepare("SELECT payload_hash, outcome FROM requests WHERE req_id=?") { Ok(s) => s, Err(_) => { let _ = conn.close(); let _ = ready_ch.send_wait(0u32, max_dl); return } }
     let stmt_ins_req = match conn.prepare("INSERT INTO requests VALUES(?,?,?)") { Ok(s) => s, Err(_) => { let _ = stmt_get_req.finalize(); let _ = conn.close(); let _ = ready_ch.send_wait(0u32, max_dl); return } }
     let stmt_get_ord = match conn.prepare("SELECT cents FROM orders WHERE id=?") { Ok(s) => s, Err(_) => { let _ = stmt_ins_req.finalize(); let _ = stmt_get_req.finalize(); let _ = conn.close(); let _ = ready_ch.send_wait(0u32, max_dl); return } }
     let stmt_ins_ord = match conn.prepare("INSERT INTO orders VALUES(?,?)") { Ok(s) => s, Err(_) => { let _ = stmt_get_ord.finalize(); let _ = stmt_ins_req.finalize(); let _ = stmt_get_req.finalize(); let _ = conn.close(); let _ = ready_ch.send_wait(0u32, max_dl); return } }
     let stmt_get_bal = match conn.prepare("SELECT total FROM ledger WHERE id=1") { Ok(s) => s, Err(_) => { let _ = stmt_ins_ord.finalize(); let _ = stmt_get_ord.finalize(); let _ = stmt_ins_req.finalize(); let _ = stmt_get_req.finalize(); let _ = conn.close(); let _ = ready_ch.send_wait(0u32, max_dl); return } }
+    // A pre-existing ledger makes the initialization insert a valid no-op.
+    // Require the row itself before advertising readiness.
+    match balance(stmt_get_bal, max_dl) {
+        Some(_) => {},
+        None => {
+            let _ = stmt_get_bal.finalize()
+            let _ = stmt_ins_ord.finalize()
+            let _ = stmt_get_ord.finalize()
+            let _ = stmt_ins_req.finalize()
+            let _ = stmt_get_req.finalize()
+            let _ = conn.close()
+            let _ = ready_ch.send_wait(0u32, max_dl)
+            return
+        },
+    }
     let stmt_upd_bal = match conn.prepare("UPDATE ledger SET total=? WHERE id=1") { Ok(s) => s, Err(_) => { let _ = stmt_get_bal.finalize(); let _ = stmt_ins_ord.finalize(); let _ = stmt_get_ord.finalize(); let _ = stmt_ins_req.finalize(); let _ = stmt_get_req.finalize(); let _ = conn.close(); let _ = ready_ch.send_wait(0u32, max_dl); return } }
     let stmt_sp_begin = match conn.prepare("SAVEPOINT job") { Ok(s) => s, Err(_) => { let _ = stmt_upd_bal.finalize(); let _ = stmt_get_bal.finalize(); let _ = stmt_ins_ord.finalize(); let _ = stmt_get_ord.finalize(); let _ = stmt_ins_req.finalize(); let _ = stmt_get_req.finalize(); let _ = conn.close(); let _ = ready_ch.send_wait(0u32, max_dl); return } }
     let stmt_sp_rel = match conn.prepare("RELEASE job") { Ok(s) => s, Err(_) => { let _ = stmt_sp_begin.finalize(); let _ = stmt_upd_bal.finalize(); let _ = stmt_get_bal.finalize(); let _ = stmt_ins_ord.finalize(); let _ = stmt_get_ord.finalize(); let _ = stmt_ins_req.finalize(); let _ = stmt_get_req.finalize(); let _ = conn.close(); let _ = ready_ch.send_wait(0u32, max_dl); return } }
@@ -1227,8 +1249,7 @@ fn run_writer(
             if is_job_cancelled(cancel_mask, first.job_slot) || Clock.is_expired(first.deadline_ns) {
                 let _ = reply_ch.send_wait(WriterReply { conn_slot: first.conn_slot, conn_gen: first.conn_gen, job_slot: first.job_slot, status: 504u32, body: err_body("deadline"), close_after: true }, max_dl)
             } else {
-                let _ = stmt_get_ord.bind_text(1i32, first.key.as_str())
-                match stmt_get_ord.query(first.deadline_ns) {
+                match query_key(stmt_get_ord, first.key.as_str(), first.deadline_ns) {
                     Ok(rows) => {
                         if rows.row_count() > 0u32 {
                             let c = match rows.cell_i64(0u32, 0u32) { Ok(x) => x, Err(_) => 0i64 }
@@ -1256,8 +1277,7 @@ fn run_writer(
             if is_job_cancelled(cancel_mask, first.job_slot) || Clock.is_expired(first.deadline_ns) {
                 let _ = reply_ch.send_wait(WriterReply { conn_slot: first.conn_slot, conn_gen: first.conn_gen, job_slot: first.job_slot, status: 504u32, body: err_body("deadline"), close_after: true }, max_dl)
             } else {
-                let _ = stmt_get_req.bind_text(1i32, first.key.as_str())
-                match stmt_get_req.query(first.deadline_ns) {
+                match query_key(stmt_get_req, first.key.as_str(), first.deadline_ns) {
                     Ok(rows) => {
                         if rows.row_count() > 0u32 {
                             let oc = db_cell_string(rows, 0u32, 1u32)
@@ -1349,7 +1369,11 @@ fn run_writer(
                                     } else if cur.kind != 1u32 {
                                         deferred_read = Some(cur)
                                     } else {
-                                        if use_sp { let _ = stmt_sp_begin.exec(max_dl) }
+                                        if use_sp && !savepoint_ok(stmt_sp_begin, max_dl) {
+                                            batch_failed_storage = true
+                                            pending_replies.push(WriterReply { conn_slot: cur.conn_slot, conn_gen: cur.conn_gen, job_slot: cur.job_slot, status: 503u32, body: err_body("storage_unavailable"), close_after: true })
+                                            continue
+                                        }
                                         let rcode = apply_import_in_tx(conn, stmt_get_req, stmt_ins_req, stmt_get_ord, stmt_ins_ord, stmt_get_bal, stmt_upd_bal, cur, cancel_mask, fault_mode, db_base.as_str(), mut out_status, mut out_body)
                                         let st_v = out_status[0]
                                         let bd_copy = match out_body.pop() { Some(x) => x, None => String.new() }
@@ -1357,13 +1381,12 @@ fn run_writer(
                                         let mut rep_close = cur.close_after
                                         if st_v >= 400u32 { rep_close = true }
                                         if rcode == 0u32 {
-                                            if use_sp { let _ = stmt_sp_rel.exec(max_dl) }
+                                            if use_sp && !savepoint_ok(stmt_sp_rel, max_dl) { batch_failed_storage = true }
                                             staged = staged + 1u32
                                             pending_replies.push(WriterReply { conn_slot: cur.conn_slot, conn_gen: cur.conn_gen, job_slot: cur.job_slot, status: st_v, body: bd_copy, close_after: rep_close })
                                         } else if rcode == 1u32 || rcode == 3u32 {
-                                            if use_sp {
-                                                let _ = stmt_sp_rb.exec(max_dl)
-                                                let _ = stmt_sp_rel.exec(max_dl)
+                                            if use_sp && (!savepoint_ok(stmt_sp_rb, max_dl) || !savepoint_ok(stmt_sp_rel, max_dl)) {
+                                                batch_failed_storage = true
                                             }
                                             pending_replies.push(WriterReply { conn_slot: cur.conn_slot, conn_gen: cur.conn_gen, job_slot: cur.job_slot, status: st_v, body: bd_copy, close_after: true })
                                         } else {
@@ -1380,7 +1403,7 @@ fn run_writer(
                         }
                         let _ = conn.set_busy_deadline(first_dl)
                         if batch_failed_storage || staged == 0u32 {
-                            let _ = tx.rollback()
+                            match tx.rollback() { Ok(_) => {}, Err(_) => { batch_failed_storage = true } }
                             if batch_failed_storage {
                                 while pending_replies.len() > 0usize {
                                     match pending_replies.pop() {
@@ -1430,8 +1453,7 @@ fn run_writer(
                         match deferred_read {
                             Some(rd) => {
                                 if rd.kind == 2u32 {
-                                    let _ = stmt_get_ord.bind_text(1i32, rd.key.as_str())
-                                    match stmt_get_ord.query(rd.deadline_ns) {
+                                    match query_key(stmt_get_ord, rd.key.as_str(), rd.deadline_ns) {
                                         Ok(rows) => {
                                             if rows.row_count() > 0u32 {
                                                 let c = match rows.cell_i64(0u32, 0u32) { Ok(x) => x, Err(_) => 0i64 }
@@ -1450,8 +1472,7 @@ fn run_writer(
                                         Err(_) => { let _ = reply_ch.send_wait(WriterReply { conn_slot: rd.conn_slot, conn_gen: rd.conn_gen, job_slot: rd.job_slot, status: 503u32, body: err_body("storage_unavailable"), close_after: true }, max_dl) },
                                     }
                                 } else {
-                                    let _ = stmt_get_req.bind_text(1i32, rd.key.as_str())
-                                    match stmt_get_req.query(rd.deadline_ns) {
+                                    match query_key(stmt_get_req, rd.key.as_str(), rd.deadline_ns) {
                                         Ok(rows) => {
                                             if rows.row_count() > 0u32 {
                                                 let oc = db_cell_string(rows, 0u32, 1u32)
