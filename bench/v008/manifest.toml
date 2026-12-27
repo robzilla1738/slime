@@ -1,0 +1,23 @@
+version = 1
+baseline = "6346d06ea879b2c658ed53d3e499438ebda2d901"
+
+[workloads.dispatch_resident]
+profile = "discrete-gpu-01"
+backend = "gpu"
+input_points = 100003
+observations = 1000
+limits = { result_readback_bytes = 64, steady_p99_ms = 16.67 }
+
+[workloads.dispatch_cpu]
+profile = "cpu-local"
+backend = "cpu"
+input_points = 100003
+observations = 100
+limits = { result_readback_bytes = 0, upload_bytes = 0 }
+
+[workloads.dispatch_apple]
+profile = "apple-m5-max"
+backend = "gpu"
+input_points = 100003
+observations = 1000
+limits = { result_readback_bytes = 64, steady_p99_ms = 16.67 }

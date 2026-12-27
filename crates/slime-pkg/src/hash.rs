@@ -119,7 +119,22 @@ fn stream_package<'a>(
 }
 
 pub(crate) fn collect_slime_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), String> {
-    walk_sources(root, dir, out, &mut |_| {})
+    walk_sources(root, dir, out, &mut |_| {}, &mut |_| None)
+}
+
+/// Directory-entry classifications used by package source discovery.
+/// A symlink is always Other, even when its target is a regular file.
+pub enum SourceKind {
+    /// Recurse into this directory.
+    Directory,
+    /// Readable as a regular file.
+    File,
+    /// Symlink or another non-regular entry.
+    Other,
+}
+
+fn ignored(name: &std::ffi::OsStr) -> bool {
+    name == "target" || name.as_encoded_bytes().starts_with(b".")
 }
 
 pub(crate) fn walk_sources(
@@ -127,22 +142,17 @@ pub(crate) fn walk_sources(
     dir: &Path,
     out: &mut Vec<String>,
     visited: &mut impl FnMut(&Path),
+    list: &mut impl FnMut(&Path) -> Option<Vec<(std::ffi::OsString, SourceKind)>>,
 ) -> Result<(), String> {
-    let rd = fs::read_dir(dir)
-        .map_err(|e| format!("failed to read directory {}: {e}", dir.display()))?;
-    for entry in rd {
-        let entry = entry.map_err(|e| format!("dir entry error in {}: {e}", dir.display()))?;
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name == "target" || name == ".git" || name.starts_with('.') {
-            continue;
-        }
-        let kind = entry.file_type().map_err(|e| format!("cannot inspect {name}: {e}"))?;
-        if kind.is_dir() {
-            walk_sources(root, &path, out, visited)?;
+    let entries = list(dir);
+    let mut accept = |file: std::ffi::OsString, kind: SourceKind| -> Result<(), String> {
+        let name = file.to_string_lossy();
+        let path = dir.join(&file);
+        if matches!(kind, SourceKind::Directory) {
+            walk_sources(root, &path, out, visited, list)?;
             visited(&path);
         } else if path.extension().and_then(|e| e.to_str()) == Some("slime") {
-            if !kind.is_file() {
+            if !matches!(kind, SourceKind::File) {
                 return Err(format!("source `{name}` must be a regular file"));
             }
             if cfg!(unix) && name.contains('\\') {
@@ -154,6 +164,33 @@ pub(crate) fn walk_sources(
                 .to_str().ok_or_else(|| format!("non-UTF-8 source path: {}", path.display()))?
                 .replace('\\', "/");
             out.push(rel);
+        }
+        Ok(())
+    };
+    if let Some(entries) = entries {
+        for (file, kind) in entries {
+            if !ignored(&file) {
+                accept(file, kind)?;
+            }
+        }
+    } else {
+        let rd = fs::read_dir(dir)
+            .map_err(|e| format!("failed to read directory {}: {e}", dir.display()))?;
+        for entry in rd {
+            let entry = entry.map_err(|e| format!("dir entry error in {}: {e}", dir.display()))?;
+            let file = entry.file_name();
+            if ignored(&file) {
+                continue;
+            }
+            let kind = entry.file_type().map_err(|e| format!("cannot inspect {file:?}: {e}"))?;
+            let kind = if kind.is_dir() {
+                SourceKind::Directory
+            } else if kind.is_file() {
+                SourceKind::File
+            } else {
+                SourceKind::Other
+            };
+            accept(file, kind)?;
         }
     }
     Ok(())

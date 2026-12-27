@@ -577,10 +577,10 @@ fn structured_uniform_layout_matches_cpu_and_metal() {
 
     // Poison every std140 padding byte to confirm shaders never read padding.
     let mut poisoned_params = gpu_params.clone();
-    for i in 0..poisoned_params.len() {
+    for (i, byte) in poisoned_params.iter_mut().enumerate() {
         let live = params_layout.live_ranges.iter().any(|r| r.contains(&(i as u32)));
         if !live {
-            poisoned_params[i] = 0xff;
+            *byte = 0xff;
         }
     }
 
@@ -608,10 +608,10 @@ fn structured_uniform_layout_matches_cpu_and_metal() {
     }
     let mut gpu_nested = nested_layout.pack(&packed_nested).expect("pack nested");
     assert_eq!(nested_layout.unpack(&gpu_nested).expect("unpack nested"), packed_nested);
-    for i in 0..gpu_nested.len() {
+    for (i, byte) in gpu_nested.iter_mut().enumerate() {
         let live = nested_layout.live_ranges.iter().any(|r| r.contains(&(i as u32)));
         if !live {
-            gpu_nested[i] = 0xff;
+            *byte = 0xff;
         }
     }
 

@@ -144,3 +144,55 @@ impl Notifications {
         (wakeup, hint, detected)
     }
 }
+
+// Keep directory streams open alongside source readers. Re-enumerate every
+// entry on every scan, including scans without any vnode notifications.
+#[derive(Default)]
+pub(super) struct Directories(std::sync::Mutex<std::collections::HashMap<PathBuf, Directory>>);
+
+struct Directory {
+    stream: nix::dir::Dir,
+    identity: (u64, u64),
+}
+
+impl Directories {
+    pub(super) fn read(
+        &self,
+        path: &std::path::Path,
+        files: usize,
+    ) -> Option<Vec<(std::ffi::OsString, slime_pkg::SourceKind)>> {
+        use nix::dir::{Dir, Type};
+        use nix::fcntl::OFlag;
+        use nix::sys::stat::Mode;
+        use slime_pkg::SourceKind;
+        use std::os::unix::ffi::OsStrExt;
+
+        let mut cache = self.0.lock().ok()?;
+        let current = identity(path)?;
+        if cache.get(path).is_none_or(|entry| entry.identity != current) {
+            cache.remove(path);
+            if cache.len() >= file_budget().saturating_sub(files).min(128) {
+                return None;
+            }
+            let flags = OFlag::O_DIRECTORY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW;
+            let stream = Dir::open(path, flags, Mode::empty()).ok()?;
+            let meta = nix::sys::stat::fstat(&stream).ok()?;
+            if (meta.st_dev as u64, meta.st_ino) != current {
+                return None;
+            }
+            cache.insert(path.to_owned(), Directory { stream, identity: current });
+        }
+        let mut entries = Vec::new();
+        for item in cache.get_mut(path)?.stream.iter() {
+            let item = item.ok()?;
+            let name = std::ffi::OsStr::from_bytes(item.file_name().to_bytes());
+            let kind = match item.file_type()? {
+                Type::File => SourceKind::File,
+                Type::Directory => SourceKind::Directory,
+                _ => SourceKind::Other,
+            };
+            entries.push((name.to_owned(), kind));
+        }
+        (identity(path) == Some(current)).then_some(entries)
+    }
+}

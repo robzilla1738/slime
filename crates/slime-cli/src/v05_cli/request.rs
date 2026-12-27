@@ -770,12 +770,17 @@ fn extract_outcome(mir: &MirModule, val: &Value) -> Option<OutcomeFields> {
     })
 }
 
+/// Recording mode and output paths shared by success and failure paths.
+pub(crate) struct ServiceRecording<'a> {
+    pub(crate) mode: RecordMode,
+    pub(crate) policy_path: Option<&'a str>,
+    pub(crate) out_path: Option<&'a str>,
+}
+
 /// Record a `SLMRUN02` archive from `slime run <pkg> --record failed|all --record-policy ... --record-out ...`.
 /// Returns `Ok(None)` when recording is `Off` (zero events, zero files).
 pub(crate) fn record_service_run_if_enabled(
-    mode: RecordMode,
-    policy_path: Option<&str>,
-    out_path: Option<&str>,
+    ServiceRecording { mode, policy_path, out_path }: ServiceRecording<'_>,
     target_path: &str,
     handler_name: &str,
     mir: &MirModule,
@@ -1184,7 +1189,16 @@ pub(crate) fn prove_v007_render(
 ) -> Result<(i32, String), String> {
     let bytes = fs::read(archive_path)
         .map_err(|e| format!("failed to read `{archive_path}`: {e}"))?;
-    let archive = match RequestArchive::decode(&bytes) {
+    let (run, embedded) = if archive_path.ends_with(".slimecase") {
+        if expect_opt.is_some() || emit_test_opt.is_some() {
+            return Err("a retained case already contains its contract".into());
+        }
+        let (run, text) = crate::portable_case::decode(&bytes)?;
+        (run, Some(text))
+    } else {
+        (bytes.as_slice(), None)
+    };
+    let archive = match RequestArchive::decode(run) {
         Ok(a) => a,
         Err(e) if e.contains("format_version") || e.contains("schema") => {
             let r = unknown_schema_report("prove", archive_path, e);
@@ -1245,6 +1259,7 @@ pub(crate) fn prove_v007_render(
     // Load optional independent contract (`.contract` TOML) before checking protected emit paths
     // so `contract.readonly_digests` fixtures are also protected against overwrite/tampering!
     let contract = match expect_opt {
+        None if embedded.is_some() => embedded.map(ProofContract::parse_toml).transpose()?,
         Some(p) if Path::new(p).is_file() => {
             let txt = fs::read_to_string(p)
                 .map_err(|e| format!("failed to read contract `{p}`: {e}"))?;
@@ -1405,6 +1420,9 @@ pub(crate) fn prove_v007_render(
 
     let cand_run = execute_candidate_offline(&cand_mir, &archive, contract.as_ref());
     let mut report = judge_request_proof(&archive, archive_path, &cand_run, contract.as_ref());
+    if embedded.is_some() {
+        report.next_command = format!("slime test {archive_path} --offline --candidate {candidate_path} --json");
+    }
     report
         .extra_fields
         .insert("candidate_sha256".into(), Json::s(cand_sha));
@@ -1602,8 +1620,12 @@ fn read_sqlite_snapshot(db_path: &Path) -> Result<MemDb, String> {
     let list_out = std::process::Command::new("sqlite3")
         .args([
             "-readonly",
+            "-json",
             db_path.to_str().ok_or("non-utf8 db path")?,
-            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name;",
+            "SELECT m.name AS tbl, p.name AS col FROM sqlite_master AS m
+             LEFT JOIN pragma_table_info(m.name) AS p ON p.pk > 0
+             WHERE m.type='table' AND m.name NOT LIKE 'sqlite_%'
+             ORDER BY m.name, p.pk;",
         ])
         .output()
         .map_err(|e| format!("failed to run sqlite3 snapshot: {e}"))?;
@@ -1614,11 +1636,20 @@ fn read_sqlite_snapshot(db_path: &Path) -> Result<MemDb, String> {
         ));
     }
     let mut tables = Vec::new();
-    for tname in String::from_utf8_lossy(&list_out.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    let schema = String::from_utf8(list_out.stdout).map_err(|e| e.to_string())?;
+    let mut keys = BTreeMap::<String, Vec<String>>::new();
+    if !schema.trim().is_empty() {
+        let parsed = slime_replay::mini_json::parse(&schema)?;
+        for row in parsed.as_arr().ok_or("expected SQLite schema rows")? {
+            let table = row.get("tbl").and_then(Json::as_str).ok_or("missing SQLite table name")?;
+            let cols = keys.entry(table.to_owned()).or_default();
+            if let Some(col) = row.get("col").and_then(Json::as_str) {
+                cols.push(col.to_owned());
+            }
+        }
+    }
+    for (table, pk_columns) in keys {
+        let tname = table.as_str();
         let q = format!("SELECT * FROM {};", quote_sql_ident(tname));
         let out = std::process::Command::new("sqlite3")
             .args([
@@ -1648,17 +1679,16 @@ fn read_sqlite_snapshot(db_path: &Path) -> Result<MemDb, String> {
                         if cols_seen.is_empty() {
                             cols_seen = obj.keys().cloned().collect();
                         }
-                        let pk = obj
-                            .get("id")
-                            .or_else(|| obj.get("singleton"))
-                            .or_else(|| obj.values().next())
-                            .map(|v| match v {
-                                Json::Int(n) => n.to_string(),
-                                Json::Uint(n) => n.to_string(),
-                                Json::Str(s) => s.clone(),
-                                _ => idx.to_string(),
-                            })
-                            .unwrap_or_else(|| idx.to_string());
+                        let values = pk_columns.iter().map(|name| {
+                            obj.get(name).cloned().ok_or_else(|| format!("missing key column {tname}.{name}"))
+                        }).collect::<Result<Vec<_>, _>>()?;
+                        let pk = match values.as_slice() {
+                            [Json::Int(n)] => n.to_string(),
+                            [Json::Uint(n)] => n.to_string(),
+                            [Json::Str(s)] => s.clone(),
+                            [] => format!("<unkeyed row {idx}>"),
+                            _ => Json::Arr(values).to_compact(),
+                        };
                         let mut cols = BTreeMap::new();
                         for (k, v) in obj {
                             let cell = match v {
@@ -1683,7 +1713,7 @@ fn read_sqlite_snapshot(db_path: &Path) -> Result<MemDb, String> {
         tables.push(slime_replay::request_run::TablePrestate {
             table: tname.to_owned(),
             columns: cols_seen,
-            pk_column: "id".to_owned(),
+            pk_column: pk_columns.join(","),
             ddl: None,
             rows,
         });
@@ -1693,6 +1723,7 @@ fn read_sqlite_snapshot(db_path: &Path) -> Result<MemDb, String> {
 
 fn send_http_request(
     port: u16,
+    ready: Option<std::net::TcpStream>,
     method: &str,
     path: &str,
     req_id: &str,
@@ -1700,8 +1731,11 @@ fn send_http_request(
 ) -> Result<(i64, String), String> {
     use std::io::{Read as _, Write as _};
     let addr = format!("127.0.0.1:{port}");
-    let mut stream = std::net::TcpStream::connect(&addr)
-        .map_err(|e| format!("failed to connect to isolated candidate on {addr}: {e}"))?;
+    let mut stream = match ready {
+        Some(stream) => stream,
+        None => std::net::TcpStream::connect(&addr)
+            .map_err(|e| format!("failed to connect to isolated candidate on {addr}: {e}"))?,
+    };
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
     let req = format!(
@@ -1735,15 +1769,15 @@ fn pick_free_port() -> Result<u16, String> {
         .map_err(|e| format!("failed to read local_addr: {e}"))
 }
 
-fn wait_port_ready(port: u16, child: &mut std::process::Child) -> Result<(), String> {
+fn wait_port_ready(port: u16, child: &mut std::process::Child) -> Result<std::net::TcpStream, String> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().expect("loopback");
     while std::time::Instant::now() < deadline {
         if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
             return Err(format!("isolated candidate server exited early with {st}"));
         }
-        if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(50)).is_ok() {
-            return Ok(());
+        if let Ok(stream) = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(50)) {
+            return Ok(stream);
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
@@ -1767,10 +1801,76 @@ fn py_repr_str(s: &str) -> String {
     out
 }
 
+type NativeRequest = (String, String, String, String);
+
+/// Bind selectors before starting the candidate. Both native proof and exported
+/// tests consume this plan so an absent ID cannot make an assertion vacuous.
+#[derive(Debug, PartialEq)]
+struct RequestCheck {
+    status: Option<i64>,
+    retry_of: Option<usize>,
+    receipt: Option<String>,
+}
+
+fn native_plan(reqs: &[NativeRequest], c: &ProofContract) -> Result<Vec<RequestCheck>, String> {
+    let mut seen = BTreeMap::<&String, usize>::new();
+    let mut legacy = BTreeMap::new();
+    let mut plan = Vec::new();
+    for (idx, (id, method, path, body)) in reqs.iter().enumerate() {
+        if id.is_empty() || seen.contains_key(id) {
+            return Err(format!("empty or ambiguous request ID {id:?}"));
+        }
+        let (status, retry_of) = if c.contract_version == 1 {
+            let first = *legacy.entry((method, path, body)).or_insert(idx);
+            (c.expected_response_status, (first != idx).then_some(first))
+        } else {
+            let status = c.response_status.get(id)
+                .ok_or_else(|| format!("missing expected status for {id}"))?;
+            let retry_of = c.retry_of.get(id).map(|prior| {
+                seen.get(prior).copied().ok_or_else(|| format!("{id} must retry an earlier request, got {prior}"))
+            }).transpose()?;
+            if let (Some(prior), Some(field)) = (retry_of, c.identity_field.get(id)) {
+                let (_, original_method, original_path, original_body) = &reqs[prior];
+                let identity = |raw: &str| {
+                    let parsed = slime_replay::mini_json::parse(raw)?;
+                    match parsed.get(field) {
+                        Some(value @ (Json::Str(_) | Json::Int(_) | Json::Uint(_))) => Ok(value.clone()),
+                        _ => Err(format!("missing or invalid retry identity {field} for {id}")),
+                    }
+                };
+                if (method, path) != (original_method, original_path)
+                    || identity(body)? != identity(original_body)? {
+                    return Err(format!("retry route or identity {field} changed for {id}"));
+                }
+            }
+            (Some(*status), retry_of)
+        };
+        seen.insert(id, idx);
+        plan.push(RequestCheck { status, retry_of, receipt: c.response_body.get(id).cloned() });
+    }
+    for id in c.response_status.keys().chain(c.response_body.keys()).chain(c.retry_of.keys()).chain(c.after_i64.keys()) {
+        if !seen.contains_key(id) {
+            return Err(format!("request selector {id} missing from recording"));
+        }
+    }
+    Ok(plan)
+}
+
+fn unknown_native_ownership() -> Json {
+    Json::obj([
+        ("opened", Json::Null),
+        ("closed", Json::Null),
+        ("leaked", Json::Null),
+        ("violations", Json::Null),
+        ("complete", Json::Bool(false)),
+    ])
+}
+
 fn emit_native_http_sql_test(
     archive: &RequestArchive,
     prestate: &[slime_replay::request_run::TablePrestate],
-    reqs: &[(String, String, String, String)],
+    reqs: &[NativeRequest],
+    plan: &[RequestCheck],
     contract: &ProofContract,
     target_path: &str,
 ) -> Result<(String, String), String> {
@@ -1833,23 +1933,35 @@ fn emit_native_http_sql_test(
     }
     reqs_py.push(']');
 
-    let mut exp_i64_py = String::from("{");
-    for (k, v) in &contract.expected_i64 {
-        let _ = write!(exp_i64_py, "{}: {v}, ", py_repr_str(k));
-    }
-    exp_i64_py.push('}');
-
+    let format_fields = |fields: &BTreeMap<String, i64>| {
+        let mut values = String::from("{");
+        for (k, v) in fields {
+            let _ = write!(values, "{}: {v}, ", py_repr_str(k));
+        }
+        values.push('}');
+        values
+    };
+    let exp_i64_py = format_fields(&contract.expected_i64);
+    let after = contract.after_i64.iter().map(|(id, fields)| {
+        format!("{}: {}", py_repr_str(id), format_fields(fields))
+    }).collect::<Vec<_>>().join(", ");
     let mut exp_rows_py = String::from("{");
     for (k, v) in &contract.expected_row_counts {
         let _ = write!(exp_rows_py, "{}: {v}, ", py_repr_str(k));
     }
     exp_rows_py.push('}');
 
-    let want_status_py = contract
-        .expected_response_status
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| "None".to_owned());
-    let probe_py = if contract.check_validation_probe { "True" } else { "False" };
+    let checks = plan.iter().map(|check| {
+        let status = check.status.map_or_else(|| "None".into(), |x| x.to_string());
+        let retry = check.retry_of.map_or_else(|| "None".into(), |x| x.to_string());
+        let receipt = check.receipt.as_deref().map_or_else(|| "None".into(), py_repr_str);
+        format!("({status}, {retry}, {receipt})")
+    }).collect::<Vec<_>>().join(", ");
+    let probe_py = contract.validation_probe.as_ref().map_or_else(|| "None".into(), |p| {
+        format!("({}, {}, {}, {})", py_repr_str(&p.method), py_repr_str(&p.path), py_repr_str(&p.body),
+            p.status.map_or_else(|| "None".into(), |x| x.to_string()))
+    });
+    let fragments = contract.expected_response_contains.iter().map(|s| py_repr_str(s)).collect::<Vec<_>>().join(", ");
     let invs_py = format!(
         "[{}]",
         contract
@@ -1869,9 +1981,11 @@ from pathlib import Path
 PRESTATE_SQL = {prestate_sql}
 REQUESTS = {reqs_py}
 EXPECTED_I64 = {exp_i64_py}
+AFTER_I64 = {{{after}}}
 EXPECTED_ROW_COUNTS = {exp_rows_py}
-EXPECTED_STATUS = {want_status_py}
-CHECK_PROBE = {probe_py}
+CHECKS = [{checks}]
+PROBE = {probe_py}
+FRAGMENTS = [{fragments}]
 INVARIANTS = {invs_py}
 
 def free_port() -> int:
@@ -1897,6 +2011,19 @@ def send_http(port: int, method: str, path: str, req_id: str, body: str) -> tupl
     head, _, resp_body = text.partition("\r\n\r\n")
     return int(head.splitlines()[0].split()[1]), resp_body
 
+def check_fields(ro, fields):
+    for path, want in fields.items():
+        table, pk, col = path.split(".", 2)
+        rows = [dict(r) for r in ro.execute(f'SELECT * FROM "{{table}}"').fetchall()]
+        keys = [r[0] for r in ro.execute("SELECT name FROM pragma_table_info(?) WHERE pk > 0 ORDER BY pk", (table,))]
+        def identity(row):
+            parts = [row[k] for k in keys]
+            return str(parts[0]) if len(parts) == 1 else json.dumps(parts, separators=(",", ":"), ensure_ascii=False)
+        matched = [r for r in rows if identity(r) == pk]
+        got = matched[0][col] if matched else None
+        if got != want:
+            raise AssertionError(f"durable mismatch at {{path}}: {{got}} != {{want}}")
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--server-bin", required=True)
@@ -1912,7 +2039,7 @@ def main() -> None:
         port = free_port()
         env = {{"PATH": os.environ.get("PATH", ""), "SLIME_GRANT_NET": "loopback", "SLIME_GRANT_DB": str(db)}}
         proc = subprocess.Popen(
-            [args.server_bin, "--db", str(db), "--port", str(port), "--timeout", "3.0"],
+            [args.server_bin, "--db", str(db), "--port", str(port)],
             cwd=cwd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         try:
@@ -1924,20 +2051,30 @@ def main() -> None:
                         break
                 except OSError:
                     time.sleep(0.02)
-            first_seen = {{}}
-            for rid, method, path, body in REQUESTS:
+            responses = []
+            for (rid, method, path, body), (expected, prior, receipt) in zip(REQUESTS, CHECKS, strict=True):
                 status, resp = send_http(port, method, path, rid, body)
-                if EXPECTED_STATUS is not None and status != EXPECTED_STATUS:
-                    raise AssertionError(f"status mismatch on {{rid}}: {{status}} != {{EXPECTED_STATUS}}")
-                key = (method, path, body)
-                if key in first_seen:
-                    if (status, resp) != first_seen[key]:
-                        raise AssertionError(f"retry receipt mismatch on {{rid}}: {{(status, resp)}} != {{first_seen[key]}}")
-                else:
-                    first_seen[key] = (status, resp)
-            if CHECK_PROBE:
-                pst, _ = send_http(port, "POST", "/orders", "probe_invalid", '{{"id":99999,"sku":101,"qty":9999}}')
-                if pst < 400:
+                if expected is not None and status != expected:
+                    raise AssertionError(f"status mismatch on {{rid}}: {{status}} != {{expected}}")
+                if receipt is not None and resp != receipt:
+                    raise AssertionError(f"response body mismatch on {{rid}}")
+                if prior is not None and (status, resp) != responses[prior]:
+                    raise AssertionError(f"retry receipt mismatch on {{rid}}")
+                responses.append((status, resp))
+                if rid in AFTER_I64:
+                    snapshot = sqlite3.connect(f"file:{{db}}?mode=ro", uri=True)
+                    snapshot.row_factory = sqlite3.Row
+                    try:
+                        check_fields(snapshot, AFTER_I64[rid])
+                    finally:
+                        snapshot.close()
+            for fragment in FRAGMENTS:
+                if not any(fragment in body for _, body in responses):
+                    raise AssertionError(f"missing response fragment {{fragment}}")
+            if PROBE is not None:
+                method, path, body, expected = PROBE
+                pst, _ = send_http(port, method, path, "probe_invalid", body)
+                if not 400 <= pst < 500 or (expected is not None and expected != pst):
                     raise AssertionError(f"validation probe bypassed: HTTP {{pst}}")
         finally:
             proc.terminate()
@@ -1949,13 +2086,7 @@ def main() -> None:
         ro = sqlite3.connect(f"file:{{db}}?mode=ro", uri=True)
         ro.row_factory = sqlite3.Row
         try:
-            for path, want in EXPECTED_I64.items():
-                table, pk, col = path.split(".", 2)
-                rows = [dict(r) for r in ro.execute(f'SELECT * FROM "{{table}}"').fetchall()]
-                matched = [r for r in rows if str(r.get("id", r.get("singleton", ""))) == pk]
-                got = matched[0][col] if matched else None
-                if got != want:
-                    raise AssertionError(f"durable mismatch at {{path}}: {{got}} != {{want}}")
+            check_fields(ro, EXPECTED_I64)
             for table, want in EXPECTED_ROW_COUNTS.items():
                 got = ro.execute(f'SELECT COUNT(*) FROM "{{table}}"').fetchone()[0]
                 if got != want:
@@ -1991,7 +2122,6 @@ if __name__ == "__main__":
         reqs_py = reqs_py,
         exp_i64_py = exp_i64_py,
         exp_rows_py = exp_rows_py,
-        want_status_py = want_status_py,
         probe_py = probe_py,
         invs_py = invs_py,
     );
@@ -2017,7 +2147,10 @@ fn prove_native_http_sql(
 ) -> Result<(i32, String), String> {
     let rec = archive.reconcile();
     let covered_reqs: Vec<String> = rec.per_request.keys().cloned().collect();
-    let emit_rep = |r: DiagnosisReport| -> Result<(i32, String), String> {
+    let emit_rep = |mut r: DiagnosisReport| -> Result<(i32, String), String> {
+        if archive_path.ends_with(".slimecase") {
+            r.next_command = format!("slime test {archive_path} --offline --candidate {candidate_path} --json");
+        }
         verify_readonly(ro_before)?;
         Ok((
             r.exit_code,
@@ -2036,13 +2169,7 @@ fn prove_native_http_sql(
         first_wrong_effect: None,
         expected: None,
         actual: None,
-        ownership: Json::obj([
-            ("opened", Json::Uint(0)),
-            ("closed", Json::Uint(0)),
-            ("leaked", Json::Arr(Vec::new())),
-            ("violations", Json::Arr(Vec::new())),
-            ("complete", Json::Bool(false)),
-        ]),
+        ownership: unknown_native_ownership(),
         missing_evidence: vec![gap],
         confidence_scope: Json::obj([
             ("covered_requests", Json::Arr(covered_reqs.iter().map(Json::s).collect())),
@@ -2100,7 +2227,7 @@ fn prove_native_http_sql(
             }
         }
     }
-    if !rec.complete {
+    if !rec.complete || !rec.gaps.is_empty() {
         return emit_rep(make_inconclusive(
             "E_INCONCLUSIVE_TRUNCATED",
             format!("recording is incomplete/inconclusive: {}", rec.gaps.join(", ")),
@@ -2117,14 +2244,19 @@ fn prove_native_http_sql(
         ));
     }
 
-    let mut reqs: Vec<(String, String, String, String)> = Vec::new();
+    let mut reqs: Vec<NativeRequest> = Vec::new();
     for ev in &archive.events {
         if ev.kind != RunEventKind::RequestStart {
             continue;
         }
-        let method = ev.payload.get("method").and_then(Json::as_str).unwrap_or("POST").to_owned();
-        let path = ev.payload.get("path").and_then(Json::as_str).unwrap_or("/").to_owned();
-        let body = ev.payload.get("body").and_then(Json::as_str).unwrap_or("").to_owned();
+        let input = |field| ev.payload.get(field).and_then(Json::as_str).map(str::to_owned);
+        let (Some(method), Some(path), Some(body)) = (input("method"), input("path"), input("body")) else {
+            return emit_rep(make_inconclusive(
+                "E_INCONCLUSIVE_MISSING_INPUT",
+                format!("request {} lacks method, path or body", ev.request_id),
+                "missing_input:request".into(),
+            ));
+        };
         if body.contains("<REDACTED>") {
             return emit_rep(make_inconclusive(
                 "E_INCONCLUSIVE_REDACTION_GAP",
@@ -2142,6 +2274,20 @@ fn prove_native_http_sql(
         ));
     }
 
+    let Some(contract) = contract else {
+        return emit_rep(make_inconclusive(
+            "E_INCONCLUSIVE_MISSING_INPUT",
+            "native proof requires an independent contract".into(),
+            "missing_input:contract".into(),
+        ));
+    };
+    let plan = match native_plan(&reqs, contract) {
+        Ok(plan) => plan,
+        Err(reason) => return emit_rep(make_inconclusive(
+            "E_INCONCLUSIVE_MISSING_INPUT", reason, "request_selectors".into(),
+        )),
+    };
+
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -2157,14 +2303,20 @@ fn prove_native_http_sql(
     }
     let _cleanup = TmpCleanup(work_dir.clone());
 
+    let verify_atomicity = contract.contract_version == 2 && contract.require_tx_atomicity;
+    let needs_recording = contract.require_handle_cleanup || verify_atomicity;
     let cand_path_buf = Path::new(candidate_path);
     let server_bin = if cand_path_buf.extension().and_then(|s| s.to_str()) == Some("slime") {
         let out_dir = work_dir.join("build");
         fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let bout = std::process::Command::new(exe)
-            .args(["build", candidate_path, "--backend", "native", "--release", "-o"])
-            .arg(&out_dir)
+        let mut build = std::process::Command::new(exe);
+        build.args(["build", candidate_path, "--backend", "native", "--release", "-o"])
+            .arg(&out_dir);
+        if needs_recording {
+            build.arg("--record-runtime");
+        }
+        let bout = build
             .output()
             .map_err(|e| format!("failed to compile native candidate: {e}"))?;
         if !bout.status.success() {
@@ -2187,41 +2339,49 @@ fn prove_native_http_sql(
 
     let db_path = work_dir.join("replay.db");
     build_sqlite_from_prestate(&db_path, &prestate)?;
+    let mut prev_db = read_sqlite_snapshot(&db_path)?;
     let port = pick_free_port()?;
     let mut cmd = std::process::Command::new(&server_bin);
     cmd.env_clear();
     if let Ok(path_env) = std::env::var("PATH") {
         cmd.env("PATH", path_env);
     }
+    let lifecycle_path = work_dir.join("candidate.slimerun");
+    if needs_recording {
+        cmd.env("SLIME_RECORD_OUT", &lifecycle_path);
+    }
     cmd.env("SLIME_GRANT_NET", "loopback")
         .env("SLIME_GRANT_DB", &db_path)
         .current_dir(&cwd_dir)
         .args(["--db"])
         .arg(&db_path)
-        .args(["--port", &port.to_string(), "--timeout", "3.0"])
+        .args(["--port", &port.to_string()])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     let mut child = ChildGuard(
         cmd.spawn()
             .map_err(|e| format!("failed to launch isolated native candidate: {e}"))?,
     );
-    if let Err(e) = wait_port_ready(port, &mut child.0) {
-        child.stop_gracefully();
-        return emit_rep(make_inconclusive(
-            "E_INCONCLUSIVE_UNSUPPORTED_EFFECT",
-            e,
-            "candidate_launch_failed".into(),
-        ));
-    }
+    // Closing an empty readiness connection can cause a server to record a
+    // spurious HTTP error. Send the first real request over this connection.
+    let mut ready = match wait_port_ready(port, &mut child.0) {
+        Ok(stream) => Some(stream),
+        Err(e) => {
+            child.stop_gracefully();
+            return emit_rep(make_inconclusive(
+                "E_INCONCLUSIVE_UNSUPPORTED_EFFECT",
+                e,
+                "candidate_launch_failed".into(),
+            ));
+        }
+    };
 
-    let mut prev_db = read_sqlite_snapshot(&db_path)?;
-    let mut responses: Vec<(String, String, String, String, i64, String)> = Vec::new();
-    let mut overshoot: Option<(String, String, i64, i64, i64)> = None;
-    let mut first_receipt: BTreeMap<(String, String, String), (i64, String)> = BTreeMap::new();
-    let mut retry_mismatch: Option<(String, i64, String, i64, String)> = None;
+    let mut changed = std::collections::BTreeSet::new();
+    let mut responses: Vec<(String, i64, String)> = Vec::new();
+    let mut divergence = None;
 
-    for (rid, method, path, body) in &reqs {
-        let (status, resp_body) = match send_http_request(port, method, path, rid, body) {
+    for ((rid, method, path, body), check) in reqs.iter().zip(&plan) {
+        let (status, resp_body) = match send_http_request(port, ready.take(), method, path, rid, body) {
             Ok(x) => x,
             Err(e) => {
                 child.stop_gracefully();
@@ -2232,68 +2392,133 @@ fn prove_native_http_sql(
                 ));
             }
         };
-        let key = (method.clone(), path.clone(), body.clone());
-        if let Some((orig_st, orig_body)) = first_receipt.get(&key) {
-            if (*orig_st, orig_body.as_str()) != (status, resp_body.as_str()) && retry_mismatch.is_none() {
-                retry_mismatch = Some((rid.clone(), *orig_st, orig_body.clone(), status, resp_body.clone()));
-            }
-        } else {
-            first_receipt.insert(key, (status, resp_body.clone()));
-        }
-        responses.push((rid.clone(), method.clone(), path.clone(), body.clone(), status, resp_body));
-
         let cur_db = read_sqlite_snapshot(&db_path)?;
-        if overshoot.is_none() {
-            if let Some(c) = contract {
-                for (p, &want) in &c.expected_i64 {
-                    let mut parts = p.splitn(3, '.');
-                    if let (Some(t), Some(pk), Some(col)) = (parts.next(), parts.next(), parts.next()) {
-                        let prev = prev_db.get_i64(t, pk, col);
-                        let got = cur_db.get_i64(t, pk, col);
-                        if let (Some(pv), Some(gv)) = (prev, got) {
-                            if gv > want && pv <= want {
-                                overshoot = Some((rid.clone(), p.clone(), pv, gv, want));
-                                break;
-                            }
-                        }
-                    }
+        if prev_db != cur_db {
+            changed.insert(rid.clone());
+        }
+        // V1 identified an extra debit by crossing a final-state ceiling. V2
+        // supplies explicit boundary values, so legitimate decreases and
+        // increases are both possible without inventing intermediate limits.
+        let legacy = contract.contract_version == 1;
+        let fields = if legacy { Some(&contract.expected_i64) } else { contract.after_i64.get(rid) };
+        if divergence.is_none() {
+            for (field, &expected) in fields.into_iter().flatten() {
+                let mut parts = field.splitn(3, '.');
+                let (Some(t), Some(pk), Some(col)) = (parts.next(), parts.next(), parts.next()) else {
+                    return Err(format!("invalid field path {field}"));
+                };
+                let before = prev_db.get_i64(t, pk, col);
+                let got = cur_db.get_i64(t, pk, col);
+                let wrong = if legacy {
+                    got.is_some_and(|v| v > expected) && before.is_some_and(|v| v <= expected)
+                } else {
+                    got != Some(expected)
+                };
+                if wrong {
+                    divergence = Some(("E_DURABLE_MISMATCH", rid.clone(), Json::obj([
+                        ("request_id", Json::s(rid)), ("boundary", Json::s("after_response")),
+                        ("table", Json::s(t)), ("pk", Json::s(pk)), ("column", Json::s(col)),
+                        ("before", before.map_or(Json::Null, Json::Int)),
+                        ("actual", got.map_or(Json::Null, Json::Int)),
+                        ("expected", Json::Int(expected)),
+                    ]), Json::Int(expected), got.map_or(Json::Null, Json::Int),
+                    format!("durable mismatch at {field} after {rid}: {got:?}, expected {expected}")));
+                    break;
                 }
             }
         }
+        if divergence.is_none() {
+            for inv in &contract.invariants {
+                if let Some((code, msg)) = slime_replay::request_proof::check_invariant_with_code(inv, &cur_db) {
+                    divergence = Some((code, rid.clone(), Json::obj([("kind", Json::s("invariant_failed"))]),
+                        Json::s(inv), Json::s(&msg), format!("invariant {inv} failed after {rid}: {msg}")));
+                    break;
+                }
+            }
+        }
+        if let Some(want) = check.status.filter(|want| status != *want && divergence.is_none()) {
+            divergence = Some(("E_RESPONSE_MISMATCH", rid.clone(),
+                Json::obj([("kind", Json::s("response_status")), ("request_id", Json::s(rid))]),
+                Json::Int(want), Json::Int(status), format!("response status mismatch on {rid}: {status}, expected {want}")));
+        }
+        if let Some(want) = check.receipt.as_deref().filter(|want| *want != resp_body && divergence.is_none()) {
+            divergence = Some(("E_RESPONSE_MISMATCH", rid.clone(),
+                Json::obj([("kind", Json::s("response_body")), ("request_id", Json::s(rid))]),
+                Json::s(want), Json::s(&resp_body), format!("response body mismatch on {rid}")));
+        }
+        if let Some(prior) = check.retry_of.filter(|_| divergence.is_none()) {
+            let (_, orig_st, orig_body) = &responses[prior];
+            if (*orig_st, orig_body.as_str()) != (status, resp_body.as_str()) {
+                divergence = Some(("E_RESPONSE_MISMATCH", rid.clone(),
+                    Json::obj([("kind", Json::s("retry_receipt_mismatch")), ("request_id", Json::s(rid))]),
+                    Json::obj([("status", Json::Int(*orig_st)), ("body", Json::s(orig_body))]),
+                    Json::obj([("status", Json::Int(status)), ("body", Json::s(&resp_body))]),
+                    format!("retry {rid} differed from original receipt")));
+            }
+        }
+        responses.push((rid.clone(), status, resp_body));
         prev_db = cur_db;
     }
 
-    let probe_rejected = if contract.is_some_and(|c| c.check_validation_probe) {
-        send_http_request(
-            port,
-            "POST",
-            "/orders",
-            "probe_invalid",
-            "{\"id\":99999,\"sku\":101,\"qty\":9999}",
-        )
-        .ok()
-        .map(|(st, _)| st >= 400)
+    let rejected_probe_status = if let Some(p) = &contract.validation_probe {
+        match send_http_request(port, None, &p.method, &p.path, "probe_invalid", &p.body) {
+            Ok((st, _)) => (!(400..500).contains(&st) || p.status.is_some_and(|want| want != st)).then_some(st),
+            Err(e) => {
+                child.stop_gracefully();
+                return emit_rep(make_inconclusive(
+                    "E_INCONCLUSIVE_UNSUPPORTED_EFFECT", e, "validation_probe_unavailable".into(),
+                ));
+            }
+        }
     } else {
         None
     };
     child.stop_gracefully();
     let reopened = read_sqlite_snapshot(&db_path)?;
 
+    let mut effects = vec![Json::s("Http"), Json::s("Db")];
+    let mut ownership = unknown_native_ownership();
+    let mut evidence_gap = None;
+    let mut cleanup_failed = false;
+    let mut split_commit = None;
+    if needs_recording {
+        let mut expected: Vec<&str> = reqs.iter().map(|r| r.0.as_str()).collect();
+        if contract.validation_probe.is_some() {
+            expected.push("probe_invalid");
+        }
+        let result = fs::read(&lifecycle_path)
+            .map_err(|_| "candidate cannot produce handle events, rebuild with --record-runtime".to_string())
+            .and_then(|bytes| RequestArchive::decode(&bytes))
+            .and_then(|capture| {
+                let stats = slime_replay::native_lifecycle::inspect(&capture, &expected)?;
+                if verify_atomicity {
+                    match slime_replay::native_lifecycle::check_atomicity(&capture, &changed) {
+                        Ok(split) => {
+                            split_commit = split;
+                            effects.push(Json::s("TxOutcome"));
+                        }
+                        Err(reason) => evidence_gap = Some(reason),
+                    }
+                }
+                Ok(stats)
+            });
+        match result {
+            Ok(stats) => {
+                effects.push(Json::s("Handle"));
+                cleanup_failed = contract.require_handle_cleanup && !stats.valid();
+                ownership = stats.report();
+            }
+            Err(reason) => evidence_gap = Some(reason),
+        }
+    }
     let scope = Json::obj([
         ("covered_requests", Json::Arr(reqs.iter().map(|r| Json::s(&r.0)).collect())),
-        ("covered_effects", Json::Arr(vec![Json::s("Http"), Json::s("Db"), Json::s("Handle")])),
-        ("contract_checked", Json::Bool(contract.is_some())),
+        ("covered_effects", Json::Arr(effects)),
+        ("contract_checked", Json::Bool(true)),
         ("live_io", Json::Bool(false)),
         ("replay_mode", Json::s("isolated_loopback_sqlite")),
         ("schema_id", Json::s(&archive.header.schema_id)),
         ("schema_version", Json::Uint(u64::from(archive.header.schema_version))),
-    ]);
-    let ownership = Json::obj([
-        ("opened", Json::Uint(reqs.len() as u64)),
-        ("closed", Json::Uint(reqs.len() as u64)),
-        ("leaked", Json::Arr(Vec::new())),
-        ("violations", Json::Arr(Vec::new())),
-        ("complete", Json::Bool(true)),
     ]);
     let make_fail = |code: &str, req_id: Option<String>, eff: Json, exp: Json, act: Json, detail: String| -> DiagnosisReport {
         DiagnosisReport {
@@ -2319,42 +2544,19 @@ fn prove_native_http_sql(
         }
     };
 
-    let mut report = None;
-    if let Some((rid, path, before, actual, want)) = overshoot {
-        let mut parts = path.splitn(3, '.');
-        let (tbl, pk, col) = (
-            parts.next().unwrap_or(""),
-            parts.next().unwrap_or(""),
-            parts.next().unwrap_or(""),
-        );
-        report = Some(make_fail(
-            "E_DURABLE_MISMATCH",
-            Some(rid.clone()),
-            Json::obj([
-                ("request_id", Json::s(&rid)),
-                ("boundary", Json::s("tx_commit")),
-                ("table", Json::s(tbl)),
-                ("pk", Json::s(pk)),
-                ("column", Json::s(col)),
-                ("before", Json::Int(before)),
-                ("actual", Json::Int(actual)),
-                ("expected", Json::Int(want)),
-            ]),
-            Json::Int(want),
-            Json::Int(actual),
-            format!("extra durable write to `{path}` on request `{rid}`: got {actual}, expected {want} (before {before})"),
-        ));
-    }
+    let mut report = divergence.map(|(code, rid, eff, expected, actual, detail)| {
+        make_fail(code, Some(rid), eff, expected, actual, detail)
+    });
     if report.is_none() {
-        if let Some(c) = contract {
-            if c.check_validation_probe && probe_rejected == Some(false) {
+            let c = contract;
+            if let Some(status) = rejected_probe_status {
                 report = Some(make_fail(
                     "E_VALIDATION_BYPASS",
-                    reqs.first().map(|r| r.0.clone()),
+                    Some("probe_invalid".into()),
                     Json::obj([("kind", Json::s("validation_bypass"))]),
-                    Json::obj([("invalid_qty_rejected", Json::Bool(true))]),
-                    Json::obj([("invalid_qty_rejected", Json::Bool(false))]),
-                    "candidate accepted invalid oversell probe".into(),
+                    c.validation_probe.as_ref().and_then(|probe| probe.status).map_or_else(|| Json::s("4xx"), Json::Int),
+                    Json::Int(status),
+                    "candidate did not return the required validation error".into(),
                 ));
             }
             if report.is_none() {
@@ -2386,45 +2588,28 @@ fn prove_native_http_sql(
             if report.is_none() {
                 for (table, &want) in &c.expected_row_counts {
                     let got = reopened.row_count(table);
-                    if got != want {
+                    if !reopened.tables.contains_key(table) || got != want {
                         report = Some(make_fail(
                             "E_DURABLE_MISMATCH",
                             reqs.last().map(|r| r.0.clone()),
                             Json::obj([("boundary", Json::s("reopen")), ("table", Json::s(table))]),
                             Json::Uint(want as u64),
-                            Json::Uint(got as u64),
-                            format!("row count mismatch in `{table}`: actual {got}, expected {want}"),
+                            if reopened.tables.contains_key(table) { Json::Uint(got as u64) } else { Json::Null },
+                            format!("missing table or row count mismatch in `{table}`: expected {want}"),
                         ));
                         break;
                     }
                 }
             }
             if report.is_none() {
-                if let Some(want_st) = c.expected_response_status {
-                    for (rid, _, _, _, st, _) in &responses {
-                        if *st != want_st {
-                            report = Some(make_fail(
-                                "E_RESPONSE_MISMATCH",
-                                Some(rid.clone()),
-                                Json::obj([("kind", Json::s("response_status")), ("request_id", Json::s(rid))]),
-                                Json::Int(want_st),
-                                Json::Int(*st),
-                                format!("response status mismatch on request `{rid}`: actual {st}, expected {want_st}"),
-                            ));
-                            break;
-                        }
-                    }
-                }
-            }
-            if report.is_none() {
                 for needle in &c.expected_response_contains {
-                    if !responses.iter().any(|(_, _, _, _, _, b)| b.contains(needle)) {
+                    if !responses.iter().any(|(_, _, b)| b.contains(needle)) {
                         report = Some(make_fail(
                             "E_RESPONSE_MISMATCH",
                             reqs.last().map(|r| r.0.clone()),
                             Json::obj([("kind", Json::s("response_body")), ("missing", Json::s(needle))]),
                             Json::s(needle),
-                            Json::s(responses.last().map(|x| x.5.as_str()).unwrap_or("")),
+                            Json::s(responses.last().map(|x| x.2.as_str()).unwrap_or("")),
                             format!("expected response fragment `{needle}` not found"),
                         ));
                         break;
@@ -2446,17 +2631,34 @@ fn prove_native_http_sql(
                     }
                 }
             }
-        }
     }
     if report.is_none() {
-        if let Some((rid, orig_st, orig_body, got_st, got_body)) = retry_mismatch {
+        if let Some(rid) = split_commit {
             report = Some(make_fail(
-                "E_RESPONSE_MISMATCH",
-                Some(rid.clone()),
-                Json::obj([("kind", Json::s("retry_receipt_mismatch")), ("request_id", Json::s(&rid))]),
-                Json::obj([("status", Json::Int(orig_st)), ("body", Json::s(&orig_body))]),
-                Json::obj([("status", Json::Int(got_st)), ("body", Json::s(&got_body))]),
-                format!("retry request `{rid}` receipt differed from original receipt"),
+                "E_TX_ATOMICITY", Some(rid), Json::obj([("kind", Json::s("split_commit"))]),
+                Json::s("at most one commit per request"), Json::s("multiple commits"),
+                "candidate committed multiple transactions within one request".into(),
+            ));
+        }
+    }
+    if report.is_none() && cleanup_failed {
+        report = Some(make_fail(
+            "E_HANDLE_CLEANUP", None, Json::obj([("kind", Json::s("handle_cleanup"))]),
+            Json::s("all observed handles closed exactly once"), ownership.clone(),
+            "candidate leaked or misused an observed native handle".into(),
+        ));
+    }
+    if report.is_none() {
+        if let Some(reason) = evidence_gap {
+            return emit_rep(make_inconclusive(
+                "E_INCONCLUSIVE_MISSING_INPUT", reason, "missing_input:handle_lifecycle".into(),
+            ));
+        }
+        if needs_recording && emit_test_opt.is_some() {
+            return emit_rep(make_inconclusive(
+                "E_INCONCLUSIVE_UNSUPPORTED_EFFECT",
+                "Python export lacks lifecycle accounting, retain the case with the Slime toolchain".into(),
+                "unsupported_effect:python_handle_lifecycle".into(),
             ));
         }
     }
@@ -2471,21 +2673,28 @@ fn prove_native_http_sql(
         span: None,
         callers: Vec::new(),
         first_wrong_effect: None,
-        expected: Some(reopened.summary_json()),
+        expected: Some(Json::obj([
+            ("expected_i64", Json::Obj(contract.expected_i64.iter().map(|(k,v)| (k.clone(), Json::Int(*v))).collect())),
+            ("expected_row_counts", Json::Obj(contract.expected_row_counts.iter().map(|(k,v)| (k.clone(), Json::Uint(*v as u64))).collect())),
+        ])),
         actual: Some(reopened.summary_json()),
         ownership,
         missing_evidence: Vec::new(),
         confidence_scope: scope,
-        next_command: format!("slime prove {archive_path} --candidate <bin> --expect <contract> --emit-test tests/repro.py"),
-        detail: "all contract assertions, retry receipts, reopened SQLite durable state, and invariants passed".into(),
+        next_command: if archive_path.ends_with(".slimecase") {
+            format!("slime test {archive_path} --offline --candidate {candidate_path} --json")
+        } else {
+            format!("slime keep {archive_path} --expect <contract> --out tests/repro.slimecase")
+        },
+        detail: "checked native HTTP and reopened SQLite assertions passed".into(),
         diff_preview: None,
         emitted_test: None,
         extra_fields: BTreeMap::from([("candidate_sha256".into(), Json::s(&cand_sha))]),
     });
 
-    if let (Some(emit_p), Some(c)) = (emit_test_opt, contract) {
-        if final_report.verdict != "inconclusive" {
-            let (test_src, diff) = emit_native_http_sql_test(archive, &prestate, &reqs, c, emit_p)?;
+    if let Some(emit_p) = emit_test_opt {
+        if !needs_recording {
+            let (test_src, diff) = emit_native_http_sql_test(archive, &prestate, &reqs, &plan, contract, emit_p)?;
             let dest = Path::new(emit_p);
             if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
                 fs::create_dir_all(parent)

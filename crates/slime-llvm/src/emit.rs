@@ -8856,7 +8856,8 @@ fn emit_function(
     };
     if let Some(intr) = &f.intrinsic {
         let _ = writeln!(out, "define internal {ret_hdr} @{name}({}) nounwind #0 {{", params.join(", "));
-        emit_intrinsic_function(out, m, f, options, intr, ret_hdr, worker, all_workers);
+        let workers = IntrinsicWorkers { current: worker, all: all_workers };
+        emit_intrinsic_function(out, m, f, options, intr, ret_hdr, workers);
         return Ok(());
     }
 
@@ -9096,6 +9097,14 @@ fn emit_function(
     Ok(())
 }
 
+// Worker-specialized calls use the active scope. Parallel reductions must
+// also know which callbacks may enter a worker from an ordinary caller.
+#[derive(Clone, Copy)]
+struct IntrinsicWorkers<'a> {
+    current: Option<&'a task_failure::Workers>,
+    all: &'a task_failure::Workers,
+}
+
 fn emit_intrinsic_function(
     out: &mut String,
     m: &Module,
@@ -9103,13 +9112,12 @@ fn emit_intrinsic_function(
     options: &CodegenOptions,
     intr: &slime_mir::MirIntrinsic,
     ret_hdr: &str,
-    worker: Option<&task_failure::Workers>,
-    all_workers: &task_failure::Workers,
+    workers: IntrinsicWorkers<'_>,
 ) {
     use slime_mir::MirIntrinsic;
     let target = options.target;
     let is_wasm = target == Target::Wasm32;
-    if conc::emit_conc_intrinsic(out, m, f, options, intr, ret_hdr, all_workers, worker.is_some()) {
+    if conc::emit_conc_intrinsic(out, m, f, options, intr, ret_hdr, workers) {
         let _ = writeln!(out, "}}\n");
         return;
     }
@@ -9275,7 +9283,7 @@ fn emit_intrinsic_function(
                 abi::method_arguments(out, m, options, f, mf_fn, vt.id.0, &mut call_args);
                 // A consumed closure must release its environment on both paths.
                 // Its caller checks the flag after this dispatch stub returns.
-                let method = if worker.is_some_and(|w| w.contains(*mf)) {
+                let method = if workers.current.is_some_and(|w| w.contains(*mf)) {
                     call_args.push("ptr %worker_failed".to_owned());
                     format!("__slime.worker.{mf}")
                 } else {

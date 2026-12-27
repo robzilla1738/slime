@@ -16,6 +16,13 @@
   ],
   "main": "./src/extension.js",
   "contributes": {
+    "commands": [
+      {
+        "command": "slime.compareCase",
+        "title": "Slime: Compare Saved File Against Baseline",
+        "enablement": "editorLangId == slime && isWorkspaceTrusted"
+      }
+    ],
     "languages": [
       {
         "id": "slime",
@@ -39,6 +46,12 @@
     "configuration": {
       "title": "Slime",
       "properties": {
+        "slime.cli.path": {
+          "type": "string",
+          "scope": "machine",
+          "default": "slime",
+          "description": "Slime command for comparing saved files."
+        },
         "slime.lsp.enabled": {
           "type": "boolean",
           "default": true,

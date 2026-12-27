@@ -410,12 +410,9 @@ fn single_worker_both_creation_orders_nested_joins_and_cancel_while_parked() {
     scope.join_all().expect("cancelled scope joins");
     assert_eq!(ch.waiter_counts(), (0, 0));
     // Verify cancelled waiter payload was removed from queue (drop happens on explicit collect/drop).
-    match ch.take_send_wait_outcome(sender_id) {
-        Some(SendWaitOutcome::Cancelled(m)) => {
-            assert_eq!(m.id, 2);
-            drop(m);
-        }
-        _ => {}
+    if let Some(SendWaitOutcome::Cancelled(m)) = ch.take_send_wait_outcome(sender_id) {
+        assert_eq!(m.id, 2);
+        drop(m);
     }
     assert_eq!(drops.load(Ordering::Relaxed), 1);
     drop(ch);
@@ -454,7 +451,7 @@ fn rendezvous_zero_capacity_direct_handoff_and_cancel_preservation() {
         |_| {},
         Box::new(move |f| match c_r.poll_recv_wait(f.id, None, 0, f.cancelled) {
             RecvWaitState::Item(m) => {
-                got_r.lock().unwrap().push(m.id);
+                got_r.lock().expect("receiver results").push(m.id);
                 drop(m);
                 TaskPoll::Completed
             }

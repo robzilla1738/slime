@@ -407,6 +407,20 @@ impl CapabilityProvider for OfflineReplayCaps {
     }
 }
 
+/// A side-effect-free HTTP negative control. Only a declared client error counts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidationProbe {
+    pub method: String,
+    pub path: String,
+    pub body: String,
+    pub status: Option<i64>,
+}
+
+fn http_status(value: &str, line: usize) -> Result<i64, String> {
+    value.parse().ok().filter(|n| (100..=599).contains(n))
+        .ok_or_else(|| format!("contract:{line}: invalid HTTP status {value}"))
+}
+
 /// Independent expected contract (`*.contract` TOML) checked at durable boundaries.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProofContract {
@@ -418,6 +432,14 @@ pub struct ProofContract {
     pub require_tx_atomicity: bool,
     pub required_fields: Vec<String>,
     pub expected_response_status: Option<i64>,
+    /// Contract v2 names each recorded request and its expected response.
+    pub response_status: BTreeMap<String, i64>,
+    pub retry_of: BTreeMap<String, String>,
+    pub identity_field: BTreeMap<String, String>,
+    pub response_body: BTreeMap<String, String>,
+    /// Durable assertions at a named HTTP boundary, before the next request.
+    pub after_i64: BTreeMap<String, BTreeMap<String, i64>>,
+    pub validation_probe: Option<ValidationProbe>,
     pub expected_response_contains: Vec<String>,
     /// Key format: `table.pk.col` -> expected integer value.
     pub expected_i64: BTreeMap<String, i64>,
@@ -441,6 +463,9 @@ impl ProofContract {
             ..Self::default()
         };
         let mut section = String::new();
+        let mut sections = BTreeSet::new();
+        let mut keys = BTreeSet::new();
+        let (mut method, mut path, mut body, mut status) = (None, None, None, None);
         for (idx, raw) in src.lines().enumerate() {
             let line_no = idx + 1;
             let line = raw.split('#').next().unwrap_or("").trim();
@@ -449,6 +474,13 @@ impl ProofContract {
             }
             if let Some(sec) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
                 section = sec.trim().to_owned();
+                if !matches!(section.as_str(), "contract" | "expected_i64" | "expected_row_counts" |
+                    "readonly_digests" | "response_status" | "retry_of" | "identity_field" | "response_body" | "validation_probe" | "after_i64") {
+                    return Err(format!("contract:{line_no}: unknown section {section}"));
+                }
+                if !sections.insert(section.clone()) {
+                    return Err(format!("contract:{line_no}: repeated section {section}"));
+                }
                 continue;
             }
             let Some((lhs, rhs)) = line.split_once('=') else {
@@ -456,13 +488,46 @@ impl ProofContract {
             };
             let key = lhs.trim();
             let val = rhs.trim();
+            let group = if section.is_empty() { "contract" } else { &section };
+            let id = key.trim_matches('"');
+            if id.is_empty() || !keys.insert((group.to_owned(), id.to_owned())) {
+                return Err(format!("contract:{line_no}: empty or duplicate key {key}"));
+            }
             match section.as_str() {
-                "expected_i64" => {
-                    let clean_key = key.trim_matches('"').to_owned();
+                "response_status" => {
+                    c.response_status.insert(id.to_owned(), http_status(val, line_no)?);
+                }
+                "response_body" => {
+                    c.response_body.insert(id.to_owned(), parse_toml_str(val, line_no)?);
+                }
+                "identity_field" => {
+                    c.identity_field.insert(id.to_owned(), parse_toml_str(val, line_no)?);
+                }
+                "retry_of" => {
+                    c.retry_of.insert(id.to_owned(), parse_toml_str(val, line_no)?);
+                }
+                "validation_probe" => match key {
+                    "method" => method = Some(parse_toml_str(val, line_no)?),
+                    "path" => path = Some(parse_toml_str(val, line_no)?),
+                    "body" => body = Some(parse_toml_str(val, line_no)?),
+                    "status" => status = Some(http_status(val, line_no)?),
+                    _ => return Err(format!("contract:{line_no}: unknown probe key {key}")),
+                },
+                "expected_i64" | "after_i64" => {
+                    let (target, clean_key) = if section == "after_i64" {
+                        let (request, field) = id.split_once('.').filter(|(r, _)| !r.is_empty())
+                            .ok_or_else(|| format!("contract:{line_no}: expected request.table.pk.column"))?;
+                        (c.after_i64.entry(request.into()).or_default(), field.to_owned())
+                    } else {
+                        (&mut c.expected_i64, id.to_owned())
+                    };
                     let n = val
                         .parse::<i64>()
                         .map_err(|_| format!("contract:{line_no}: expected integer for `{key}`"))?;
-                    c.expected_i64.insert(clean_key, n);
+                    if clean_key.split('.').count() != 3 || clean_key.split('.').any(str::is_empty) {
+                        return Err(format!("contract:{line_no}: expected table.pk.column, got {key}"));
+                    }
+                    target.insert(clean_key, n);
                 }
                 "expected_row_counts" => {
                     let clean_key = key.trim_matches('"').to_owned();
@@ -474,26 +539,27 @@ impl ProofContract {
                         .insert(key.trim_matches('"').to_owned(), parse_toml_str(val, line_no)?);
                 }
                 "" | "contract" => match key {
-                    "contract_version" => c.contract_version = parse_toml_usize(val, line_no)? as u32,
+                    "contract_version" => c.contract_version = u32::try_from(parse_toml_usize(val, line_no)?).map_err(|_| format!("contract:{line_no}: version overflow"))?,
                     "schema_id" => c.schema_id = Some(parse_toml_str(val, line_no)?),
-                    "schema_version" => c.schema_version = Some(parse_toml_usize(val, line_no)? as u32),
+                    "schema_version" => c.schema_version = Some(u32::try_from(parse_toml_usize(val, line_no)?).map_err(|_| format!("contract:{line_no}: version overflow"))?),
                     "require_all_requests" => c.require_all_requests = parse_toml_bool(val, line_no)?,
                     "require_handle_cleanup" => c.require_handle_cleanup = parse_toml_bool(val, line_no)?,
                     "require_tx_atomicity" => c.require_tx_atomicity = parse_toml_bool(val, line_no)?,
                     "check_validation_probe" => c.check_validation_probe = parse_toml_bool(val, line_no)?,
                     "required_fields" => c.required_fields = parse_toml_str_list(val, line_no)?,
                     "expected_response_status" => {
-                        c.expected_response_status = Some(
-                            val.parse::<i64>()
-                                .map_err(|_| format!("contract:{line_no}: bad status `{val}`"))?,
-                        );
+                        c.expected_response_status = Some(http_status(val, line_no)?);
                     }
                     "expected_response_contains" => {
                         c.expected_response_contains = parse_toml_str_list(val, line_no)?;
                     }
                     "invariants" => {
                         let invs = parse_toml_str_list(val, line_no)?;
+                        let mut seen = BTreeSet::new();
                         for inv in &invs {
+                            if !seen.insert(inv.replace(' ', "")) {
+                                return Err(format!("contract:{line_no}: duplicate invariant {inv}"));
+                            }
                             validate_invariant(inv)
                                 .map_err(|e| format!("contract:{line_no}: {e}"))?;
                         }
@@ -507,6 +573,45 @@ impl ProofContract {
                     return Err(format!("contract:{line_no}: unknown section `[{other}]`"));
                 }
             }
+        }
+        match c.contract_version {
+            1 => {
+                if sections.iter().any(|s| matches!(s.as_str(), "response_status" | "retry_of" | "identity_field" | "response_body" | "validation_probe" | "after_i64")) {
+                    return Err("request-specific assertions require contract_version = 2".into());
+                }
+                // The legacy Shop contract used a boolean to name this built-in fixture.
+                if c.check_validation_probe && c.schema_id.as_deref().is_none_or(|s| s == "native_http_sql_v1") {
+                    c.validation_probe = Some(ValidationProbe {
+                        method: "POST".into(),
+                        path: "/orders".into(),
+                        body: r#"{"id":99999,"sku":101,"qty":9999}"#.into(),
+                        status: None,
+                    });
+                }
+            }
+            2 => {
+                if c.schema_id.as_deref() != Some("native_http_sql_v1") || c.response_status.is_empty()
+                    || c.expected_response_status.is_some() || c.check_validation_probe {
+                    return Err("contract v2 requires native_http_sql_v1 and [response_status] instead of global status/probe flags".into());
+                }
+                for (retry, field) in &c.identity_field {
+                    if field.trim().is_empty() || !c.retry_of.contains_key(retry) {
+                        return Err(format!("identity_field requires a named retry and a nonempty field for {retry}"));
+                    }
+                }
+                if sections.contains("validation_probe") {
+                    let (Some(method), Some(path), Some(body), Some(status)) = (method, path, body, status) else {
+                        return Err("validation_probe requires method, path, body and status".into());
+                    };
+                    if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "DELETE" | "PATCH")
+                        || !path.starts_with('/') || path.bytes().any(|b| b <= 32 || b == 127)
+                        || !(400..500).contains(&status) {
+                        return Err("invalid validation_probe method, path or expected 4xx status".into());
+                    }
+                    c.validation_probe = Some(ValidationProbe { method, path, body, status: Some(status) });
+                }
+            }
+            n => return Err(format!("unsupported contract version {n}")),
         }
         Ok(c)
     }

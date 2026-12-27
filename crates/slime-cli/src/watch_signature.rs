@@ -316,15 +316,29 @@ impl Overlay {
         const MULTI_FILE: Duration = Duration::from_millis(250);
         let mut callers = 0;
         let mut adding = None;
-        let mut deadline = Instant::now() + SINGLE_FILE;
+        let mut quiet_since = Instant::now();
+        let mut deadline = quiet_since + SINGLE_FILE;
         while files != inputs.files {
             let Some(batch) = self.validate_batch(inputs, sources, &files) else {
                 // A file may have been truncated between hashing and reading.
                 // Retry a newer snapshot only. Never accept stale bytes.
+                let writing = watcher.is_some() && self.short_caller(inputs, sources, &files);
+                if writing && callers < 2 {
+                    // A snapshot can include both the first complete caller
+                    // and the next caller mid-write. No batch has advanced yet,
+                    // but this is already a multi-file edit. Keep the original
+                    // start time so repeated truncations cannot prolong it.
+                    let pending = inputs.patchable.iter().filter(|(path, (file, _))| {
+                        self.by_file.contains_key(file)
+                            && files.get(*path) != inputs.files.get(*path)
+                    });
+                    if pending.take(2 - callers).count() + callers >= 2 {
+                        deadline = quiet_since + MULTI_FILE;
+                    }
+                }
                 if Instant::now() >= deadline {
                     return None;
                 }
-                let writing = watcher.is_some() && self.short_caller(inputs, sources, &files);
                 let mut latest = inputs.snapshot();
                 if writing && latest == files {
                     latest = wait_for_change(inputs, &files, watcher.as_deref_mut()?, deadline)?;
@@ -348,7 +362,8 @@ impl Overlay {
             // second file advances the same rewrite, allow one full watcher
             // polling interval for a stalled writer. Completion never waits.
             callers += advanced;
-            deadline = Instant::now() + if callers > 1 { MULTI_FILE } else { SINGLE_FILE };
+            quiet_since = Instant::now();
+            deadline = quiet_since + if callers > 1 { MULTI_FILE } else { SINGLE_FILE };
             // The first hint may cover only one of several completed writes.
             // Reconcile immediately, then wake on writes instead of repeatedly
             // hashing the project while the editor is idle.

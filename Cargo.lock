@@ -746,11 +746,11 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "slime-app"
-version = "0.0.7"
+version = "0.0.8"
 
 [[package]]
 name = "slime-check"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "slime-diagnostics",
  "slime-gpu",
@@ -760,7 +760,7 @@ dependencies = [
 
 [[package]]
 name = "slime-cli"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "blake3",
  "gimli",
@@ -789,7 +789,7 @@ dependencies = [
 
 [[package]]
 name = "slime-cranelift"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -805,7 +805,7 @@ dependencies = [
 
 [[package]]
 name = "slime-db"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "slime-check",
  "slime-diagnostics",
@@ -820,25 +820,25 @@ dependencies = [
 
 [[package]]
 name = "slime-debug"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "slime-replay",
 ]
 
 [[package]]
 name = "slime-diagnostics"
-version = "0.0.7"
+version = "0.0.8"
 
 [[package]]
 name = "slime-gpu"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "naga",
 ]
 
 [[package]]
 name = "slime-hir"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "slime-diagnostics",
  "slime-stdlib",
@@ -847,7 +847,7 @@ dependencies = [
 
 [[package]]
 name = "slime-interop"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "flate2",
  "slime-diagnostics",
@@ -857,11 +857,11 @@ dependencies = [
 
 [[package]]
 name = "slime-io"
-version = "0.0.7"
+version = "0.0.8"
 
 [[package]]
 name = "slime-llvm"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "slime-diagnostics",
  "slime-mir",
@@ -870,7 +870,7 @@ dependencies = [
 
 [[package]]
 name = "slime-lower"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "slime-check",
  "slime-cranelift",
@@ -887,7 +887,7 @@ dependencies = [
 
 [[package]]
 name = "slime-lsp"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "slime-db",
  "slime-diagnostics",
@@ -897,19 +897,19 @@ dependencies = [
 
 [[package]]
 name = "slime-math"
-version = "0.0.7"
+version = "0.0.8"
 
 [[package]]
 name = "slime-mir"
-version = "0.0.7"
+version = "0.0.8"
 
 [[package]]
 name = "slime-net"
-version = "0.0.7"
+version = "0.0.8"
 
 [[package]]
 name = "slime-pkg"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "semver",
  "sha2",
@@ -926,7 +926,7 @@ dependencies = [
 
 [[package]]
 name = "slime-replay"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "slime-llvm",
  "slime-mir",
@@ -935,7 +935,7 @@ dependencies = [
 
 [[package]]
 name = "slime-stdlib"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "slime-check",
  "slime-diagnostics",
@@ -949,25 +949,25 @@ dependencies = [
 
 [[package]]
 name = "slime-store"
-version = "0.0.7"
+version = "0.0.8"
 
 [[package]]
 name = "slime-syntax"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "slime-diagnostics",
 ]
 
 [[package]]
 name = "slime-tasks"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "slime-io",
 ]
 
 [[package]]
 name = "slime-vm"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "slime-gpu",
  "slime-math",

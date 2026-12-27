@@ -486,7 +486,7 @@ static void flush_archive_locked(void) {
     const char *mode_s = (s_rec_mode == 2) ? "all" : "failed";
     fprintf(hmem,
         "{\"abi_version\":\"0.0.7-v1\",\"build_options\":\"record\",\"capability_grants\":[],"
-        "\"complete\":%s,\"compiler_version\":\"0.0.7\",\"dropped_bytes\":%llu,\"dropped_events\":%llu,"
+        "\"complete\":%s,\"compiler_version\":\"0.0.8\",\"dropped_bytes\":%llu,\"dropped_events\":%llu,"
         "\"excluded_requests\":0,\"fidelity\":\"exact\",\"format_version\":2,"
         "\"handle_abi\":\"u64((generation_u32 << 32) | slot_u32)\",\"handler_fn\":\"main\","
         "\"incomplete_reason\":",
@@ -688,12 +688,12 @@ static long parse_content_length(const uint8_t *buf, size_t hdr_len) {
     return 0;
 }
 
-static void emit_simple_net_event_locked(
+static void emit_handle_event_locked(
     uint16_t kind, const char *kname, uint64_t handle, const char *req_id, const char *payload_json) {
     char *buf = NULL;
     size_t blen = 0u;
     FILE *mem = open_memstream(&buf, &blen);
-    if (!mem) return;
+    if (!mem) { s_rec_complete = 0; s_rec_dropped_events++; return; }
     fprintf(mem, "{\"callers\":[],\"handle\":{\"gen\":%u,\"packed\":%llu,\"slot\":%u},"
         "\"kind\":%u,\"kind_name\":\"%s\",\"monotonic_ns\":%llu,\"payload\":%s,\"request_id\":",
         (unsigned)(handle >> 32), (unsigned long long)handle, (unsigned)(handle & 0xffffffffu),
@@ -764,7 +764,7 @@ void slime_runtime_record_net_accept(uint64_t handle) {
     pthread_mutex_lock(&s_rec_mu);
     if (!s_rec_enabled) { pthread_mutex_unlock(&s_rec_mu); return; }
     (void)find_or_alloc_conn_locked(handle, 1);
-    emit_simple_net_event_locked(SLIME_EV_HANDLE_OPEN, "HandleOpen", handle, "", "{\"handle_kind\":\"NetConn\"}");
+    emit_handle_event_locked(SLIME_EV_HANDLE_OPEN, "HandleOpen", handle, "", "{\"handle_kind\":\"NetConn\"}");
     pthread_mutex_unlock(&s_rec_mu);
 }
 
@@ -779,7 +779,7 @@ void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n
         s_rec_complete = 0;
         s_rec_dropped_events++;
         strncpy(s_incomplete_reason, "http_rx_limit_exceeded", sizeof(s_incomplete_reason) - 1u);
-        emit_simple_net_event_locked(SLIME_EV_RECORD_GAP, "RecordGap", handle, "", "{\"gap_kind\":\"http_rx_limit_exceeded\",\"required_field\":\"body\"}");
+        emit_handle_event_locked(SLIME_EV_RECORD_GAP, "RecordGap", handle, "", "{\"gap_kind\":\"http_rx_limit_exceeded\",\"required_field\":\"body\"}");
         pthread_mutex_unlock(&s_rec_mu);
         return;
     }
@@ -858,7 +858,7 @@ void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n
     strncpy(s_active_req_id, c->req_id, sizeof(s_active_req_id) - 1u);
     s_active_req_id[sizeof(s_active_req_id) - 1u] = '\0';
     if (pbuf) {
-        emit_simple_net_event_locked(SLIME_EV_REQUEST_START, "RequestStart", handle, c->req_id, pbuf);
+        emit_handle_event_locked(SLIME_EV_REQUEST_START, "RequestStart", handle, c->req_id, pbuf);
         free(pbuf);
     }
     pthread_mutex_unlock(&s_rec_mu);
@@ -900,7 +900,7 @@ void slime_runtime_record_net_write(uint64_t handle, const uint8_t *buf, size_t 
     }
     c->resp_emitted = 1;
     if (pbuf) {
-        emit_simple_net_event_locked(SLIME_EV_RESPONSE_SENT, "ResponseSent", handle, c->req_id, pbuf);
+        emit_handle_event_locked(SLIME_EV_RESPONSE_SENT, "ResponseSent", handle, c->req_id, pbuf);
         free(pbuf);
     }
     pthread_mutex_unlock(&s_rec_mu);
@@ -912,9 +912,9 @@ void slime_runtime_record_net_close(uint64_t handle) {
     rec_conn_t *c = find_or_alloc_conn_locked(handle, 0);
     const char *rid = c ? c->req_id : "";
     if (c && c->req_emitted && !c->resp_emitted) {
-        emit_simple_net_event_locked(SLIME_EV_CLIENT_DISCONNECT, "ClientDisconnect", handle, rid, "{\"reason\":\"close_before_response\"}");
+        emit_handle_event_locked(SLIME_EV_CLIENT_DISCONNECT, "ClientDisconnect", handle, rid, "{\"reason\":\"close_before_response\"}");
     }
-    emit_simple_net_event_locked(SLIME_EV_HANDLE_CLOSE, "HandleClose", handle, rid, "{\"handle_kind\":\"NetConn\"}");
+    emit_handle_event_locked(SLIME_EV_HANDLE_CLOSE, "HandleClose", handle, rid, "{\"handle_kind\":\"NetConn\"}");
     if (c) {
         if (s_active_req_id[0] != '\0' && strcmp(s_active_req_id, c->req_id) == 0) {
             s_active_req_id[0] = '\0';
@@ -956,7 +956,7 @@ static void on_store_event(void *ctx, const slime_store_record_event_t *ev) {
 
     uint64_t seq = s_rec_seq;
     uint64_t ns = mono_ns();
-    uint64_t handle = ev->tx ? ev->tx : ev->conn;
+    uint64_t handle = ev->stmt ? ev->stmt : (ev->tx ? ev->tx : ev->conn);
     const char *kname = (ev->event_kind == SLIME_EV_TX_PRESTATE) ? "TxPrestate"
         : (ev->event_kind == SLIME_EV_TX_COMMIT_INTENT) ? "TxCommitIntent"
         : (ev->event_kind == SLIME_EV_TX_OUTCOME) ? "TxOutcome"
@@ -989,6 +989,10 @@ static void on_store_event(void *ctx, const slime_store_record_event_t *ev) {
     }
     fprintf(mem, ",\"kind\":%u,\"kind_name\":\"%s\",\"monotonic_ns\":%llu,\"payload\":{",
         (unsigned)ev->event_kind, kname, (unsigned long long)ns);
+    if (ev->event_kind == SLIME_EV_HANDLE_OPEN || ev->event_kind == SLIME_EV_HANDLE_CLOSE) {
+        const char *resource = ev->stmt ? "DbStmt" : (ev->tx ? "DbTx" : "DbConn");
+        fprintf(mem, "\"handle_kind\":\"%s\",", resource);
+    }
     if (ev->event_kind == SLIME_EV_TX_PRESTATE) {
         write_prestate_payload_json_locked(mem, ev->payload, ev->payload_len, safe_detail);
     } else if (ev->event_kind == SLIME_EV_RECORD_GAP) {
@@ -1029,7 +1033,16 @@ void slime_runtime_record_attach_db(uint64_t conn) {
     int enabled = s_rec_enabled;
     pthread_mutex_unlock(&s_rec_mu);
     if (enabled) {
-        (void)slime_store_v1_set_recorder(conn, on_store_event, NULL, 1024u * 1024u);
+        /* The connection was opened before we could install its callback. */
+        int rc = slime_store_v1_set_recorder(conn, on_store_event, NULL, 1024u * 1024u);
+        pthread_mutex_lock(&s_rec_mu);
+        if (rc == SLIME_DB_OK) {
+            emit_handle_event_locked(SLIME_EV_HANDLE_OPEN, "HandleOpen", conn, "native", "{\"handle_kind\":\"DbConn\"}");
+        } else {
+            s_rec_complete = 0;
+            s_rec_dropped_events++;
+        }
+        pthread_mutex_unlock(&s_rec_mu);
     }
 }
 #endif

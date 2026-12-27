@@ -153,6 +153,31 @@ try {
 - Await each call before reusing the kernel or changing its arrays. The runner reuses scratch space, divides large jobs into chunks and returns GPU results through readback. A failed job can leave partial results in caller-owned output. Use `bindGPU` or `runStepsGPU` below to keep results on the device.
 - For Node or another asset loader, pass Wasm bytes or a compiled module as `wasm`, imports as `imports`, and WGSL text as `wgsl` when needed. Call `destroy()` when finished.
 
+### Choosing a backend by measured cost
+
+For host arrays, `--emit-compute` also writes a separate adaptive module and declaration file. Ship the additional module only when importing it. The original loader and explicit CPU, GPU and capability-based auto modes are unchanged.
+
+```js
+import { loadAdaptiveCompute } from "./dist/07_cpu_gpu.compute.auto.mjs"
+
+const simulation = await loadAdaptiveCompute("advance", {
+  minGpuCount: 4096,
+  maxReadbackBytes: 2 * 1024 * 1024,
+})
+try {
+  const stars = new Float32Array(100003 * 4)
+  const updated = await simulation.run(100003, stars, new Float32Array([0.25]))
+  console.log(simulation.lastDecision, updated.byteLength)
+} finally {
+  simulation.destroy()
+}
+```
+
+- The adaptive instance starts with Wasm. Small jobs and jobs whose output alone exceeds the readback ceiling stay on the CPU. The default minimum is 4,096 elements. The default ceiling imposes no effective limit.
+- In each eligible power-of-two count and step bucket, the first call measures CPU and the next tries GPU. Each call runs the work once. Subsequent calls track a moving average with weight 0.25 for new samples, a 10% switching margin and a drift probe every 32 observations. Timing covers uploads, dispatch, synchronization and readback. Device acquisition and shader compilation appear in total elapsed time separately from the steady estimate.
+- Use `run` or `runSteps` as above. `lastDecision` records backend, reason, prior CPU/GPU estimates (null before measurement), elapsed and kernel-path milliseconds, and readback bytes. An unavailable adapter or unsupported device limits produce an explicit CPU decision. Execution failures propagate. On device loss, discard the failed output and recreate the instance to recalibrate.
+- Use this policy only for workloads whose numerical contract permits either implementation. It cannot infer tolerance, predict unseen workloads or select a CPU SIMD width. For device-resident chains keep using the explicit GPU APIs below. [Dispatch](../../apps/dispatch/compute/README.md) measures a full resident search including its reduction.
+
 ### Keeping simulation state on the GPU
 
 To draw the results directly, give the loader your renderer's device and bind GPU buffers once. In this example `a` and `b` each hold `count` particles, with 16 bytes per particle. Initialize `a` before the first frame. Use `STORAGE | VERTEX | COPY_DST` for both buffers and `UNIFORM | COPY_DST` for the four-byte time step.

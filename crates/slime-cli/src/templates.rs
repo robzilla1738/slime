@@ -1,6 +1,22 @@
 //! Project scaffolding templates for `slime new`.
 
-/// Supported `slime new --template` kinds.
+/// Multi-package examples preserve the layout of their published source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scaffold {
+    Project(ProjectTemplate),
+    Dispatch,
+}
+
+impl Scaffold {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "dispatch" => Some(Self::Dispatch),
+            _ => ProjectTemplate::parse(raw).map(Self::Project),
+        }
+    }
+}
+
+/// Single-package templates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProjectTemplate {
     /// Minimal native/web app with structs, `Result`, and tests.

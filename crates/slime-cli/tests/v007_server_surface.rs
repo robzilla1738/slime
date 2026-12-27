@@ -38,36 +38,61 @@ fn temp_dir(label: &str) -> PathBuf {
 
 fn nm_symbols(bin: &Path) -> String {
     let out = Command::new("nm").arg(bin).output().expect("nm");
-    assert!(out.status.success(), "nm failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "nm failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 fn stripped_gzip_bytes(bin: &Path, dir: &Path) -> (u64, u64) {
-    let stripped = dir.join(format!("{}.stripped", bin.file_name().unwrap().to_string_lossy()));
+    let stripped = dir.join(format!(
+        "{}.stripped",
+        bin.file_name()
+            .expect("server binary has a filename")
+            .to_string_lossy()
+    ));
     fs::copy(bin, &stripped).expect("copy bin");
-    let st = Command::new("/usr/bin/strip").arg(&stripped).output().expect("strip");
-    assert!(st.status.success(), "strip failed: {}", String::from_utf8_lossy(&st.stderr));
+    let st = Command::new("/usr/bin/strip")
+        .arg(&stripped)
+        .output()
+        .expect("strip");
+    assert!(
+        st.status.success(),
+        "strip failed: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
     let raw_sz = fs::metadata(&stripped).expect("stat stripped").len();
-    let gz = Command::new("gzip").args(["-9", "-c"]).arg(&stripped).output().expect("gzip");
+    let gz = Command::new("gzip")
+        .args(["-9", "-c"])
+        .arg(&stripped)
+        .output()
+        .expect("gzip");
     assert!(gz.status.success(), "gzip failed");
     (raw_sz, gz.stdout.len() as u64)
 }
 
 #[cfg(target_os = "macos")]
 fn linked_dylibs(bin: &Path) -> Vec<String> {
-    let out = Command::new("otool").args(["-L"]).arg(bin).output().expect("otool -L");
+    let out = Command::new("otool")
+        .args(["-L"])
+        .arg(bin)
+        .output()
+        .expect("otool -L");
     assert!(out.status.success(), "otool -L failed");
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .skip(1)
-        .map(|l| l.trim().split_whitespace().next().unwrap_or("").to_owned())
+        .map(|l| l.split_whitespace().next().unwrap_or("").to_owned())
         .filter(|s| !s.is_empty())
         .collect()
 }
 
 fn http_request(port: u16, req: &str) -> String {
     let mut sock = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-    sock.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+    sock.set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("timeout");
     sock.write_all(req.as_bytes()).expect("write");
     sock.flush().expect("flush");
     let mut resp = String::new();
@@ -219,7 +244,14 @@ fn server_surface_http_db_process_tasks_concurrent_sigterm_and_hygiene() {
 
     let out_dir = dir.join("out");
     let build = Command::new(slime_bin())
-        .args(["build", src.to_str().unwrap(), "--backend", "native", "--release", "-o"])
+        .args([
+            "build",
+            src.to_str().expect("UTF-8 test path"),
+            "--backend",
+            "native",
+            "--release",
+            "-o",
+        ])
         .arg(&out_dir)
         .output()
         .expect("build srv");
@@ -234,7 +266,10 @@ fn server_surface_http_db_process_tasks_concurrent_sigterm_and_hygiene() {
     // Verify binary hygiene & stripped+gzip size (< 1 MiB).
     let (raw_sz, gz_sz) = stripped_gzip_bytes(&bin, &dir);
     eprintln!("[Stage-2B size] http+db+process+tasks srv: stripped={raw_sz} B, gzip9={gz_sz} B");
-    assert!(gz_sz < 1_048_576, "stripped+gzip binary must be < 1 MiB, got {gz_sz} B");
+    assert!(
+        gz_sz < 1_048_576,
+        "stripped+gzip binary must be < 1 MiB, got {gz_sz} B"
+    );
 
     let syms = nm_symbols(&bin);
     for forbidden in [
@@ -251,13 +286,19 @@ fn server_surface_http_db_process_tasks_concurrent_sigterm_and_hygiene() {
         "slime_cap_db_barrier",
         "slime_store_v1_set_fault",
     ] {
-        assert!(!syms.contains(forbidden), "HTTP server binary leaked forbidden symbol `{forbidden}`");
+        assert!(
+            !syms.contains(forbidden),
+            "HTTP server binary leaked forbidden symbol `{forbidden}`"
+        );
     }
     #[cfg(target_os = "macos")]
     {
         let libs = linked_dylibs(&bin);
         for lib in &libs {
-            assert!(!lib.contains("libssl") && !lib.contains("libcrypto"), "unexpected TLS dylib: {lib}");
+            assert!(
+                !lib.contains("libssl") && !lib.contains("libcrypto"),
+                "unexpected TLS dylib: {lib}"
+            );
         }
     }
 
@@ -265,7 +306,10 @@ fn server_surface_http_db_process_tasks_concurrent_sigterm_and_hygiene() {
     let mut child = Command::new(&bin)
         .current_dir(&dir)
         .env("SLIME_TEST_MODE", "1")
-        .env("SLIME_TEST_DB_PATH", db_path.to_str().unwrap())
+        .env(
+            "SLIME_TEST_DB_PATH",
+            db_path.to_str().expect("UTF-8 test path"),
+        )
         .env("SLIME_GRANT_FS_ROOT", &fs_root)
         .env("SLIME_GRANT_NET", "loopback")
         .env("SLIME_GRANT_DB", &db_path)
@@ -299,9 +343,18 @@ fn server_surface_http_db_process_tasks_concurrent_sigterm_and_hygiene() {
         .collect();
     for h in handles {
         let resp = h.join().expect("client join");
-        assert!(resp.starts_with("HTTP/1.1 200 OK"), "unexpected HTTP resp: {resp:?}");
-        assert!(resp.contains("{\"a\":1,\"b\":2}"), "expected canonical JSON body in {resp:?}");
-        assert!(resp.contains("X-Slime: 1") || resp.contains("x-slime: 1"), "missing header in {resp:?}");
+        assert!(
+            resp.starts_with("HTTP/1.1 200 OK"),
+            "unexpected HTTP resp: {resp:?}"
+        );
+        assert!(
+            resp.contains("{\"a\":1,\"b\":2}"),
+            "expected canonical JSON body in {resp:?}"
+        );
+        assert!(
+            resp.contains("X-Slime: 1") || resp.contains("x-slime: 1"),
+            "missing header in {resp:?}"
+        );
     }
 
     // Deliver SIGTERM and confirm graceful shutdown.
@@ -313,14 +366,38 @@ fn server_surface_http_db_process_tasks_concurrent_sigterm_and_hygiene() {
     let mut rest = String::new();
     reader.read_to_string(&mut rest).expect("read rest");
     let mut err_buf = String::new();
-    child.stderr.take().expect("stderr").read_to_string(&mut err_buf).expect("read stderr");
+    child
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut err_buf)
+        .expect("read stderr");
     let status = child.wait().expect("wait");
-    assert!(status.success(), "server exited non-zero: {status:?}, stdout={rest:?}, stderr={err_buf:?}");
-    assert_eq!(rest.trim(), "0", "expected return code 0, got {rest:?}, stderr={err_buf:?}");
-    assert!(err_buf.contains("\"event\":\"listening\""), "missing listening log: {err_buf:?}");
-    assert!(err_buf.contains("\"event\":\"shutdown\""), "missing shutdown log: {err_buf:?}");
-    assert!(err_buf.contains("\"event\":\"task_a\""), "missing task_a log: {err_buf:?}");
-    assert!(err_buf.contains("\"event\":\"task_b\""), "missing task_b log: {err_buf:?}");
+    assert!(
+        status.success(),
+        "server exited non-zero: {status:?}, stdout={rest:?}, stderr={err_buf:?}"
+    );
+    assert_eq!(
+        rest.trim(),
+        "0",
+        "expected return code 0, got {rest:?}, stderr={err_buf:?}"
+    );
+    assert!(
+        err_buf.contains("\"event\":\"listening\""),
+        "missing listening log: {err_buf:?}"
+    );
+    assert!(
+        err_buf.contains("\"event\":\"shutdown\""),
+        "missing shutdown log: {err_buf:?}"
+    );
+    assert!(
+        err_buf.contains("\"event\":\"task_a\""),
+        "missing task_a log: {err_buf:?}"
+    );
+    assert!(
+        err_buf.contains("\"event\":\"task_b\""),
+        "missing task_b log: {err_buf:?}"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -411,45 +488,105 @@ fn server_surface_opt_in_record_emits_slmrun02_and_default_has_zero_recorder_sym
 
     let def_out = dir.join("def_out");
     let b_def = Command::new(slime_bin())
-        .args(["build", src.to_str().unwrap(), "--backend", "native", "--release", "-o"])
+        .args([
+            "build",
+            src.to_str().expect("UTF-8 test path"),
+            "--backend",
+            "native",
+            "--release",
+            "-o",
+        ])
         .arg(&def_out)
         .output()
         .expect("build default");
-    assert!(b_def.status.success(), "default build failed:\n{}", String::from_utf8_lossy(&b_def.stderr));
+    assert!(
+        b_def.status.success(),
+        "default build failed:\n{}",
+        String::from_utf8_lossy(&b_def.stderr)
+    );
     let def_syms = nm_symbols(&def_out.join("rec_app"));
-    for forbidden in ["slime_record_", "slime_runtime_record_", "slime_store_v1_set_recorder"] {
-        assert!(!def_syms.contains(forbidden), "default build leaked `{forbidden}`");
+    for forbidden in [
+        "slime_record_",
+        "slime_runtime_record_",
+        "slime_store_v1_set_recorder",
+    ] {
+        assert!(
+            !def_syms.contains(forbidden),
+            "default build leaked `{forbidden}`"
+        );
     }
 
     let rec_out = dir.join("rec_out");
     let b_rec = Command::new(slime_bin())
         .args([
-            "build", src.to_str().unwrap(), "--backend", "native", "--release", "--record-runtime", "-o",
+            "build",
+            src.to_str().expect("UTF-8 test path"),
+            "--backend",
+            "native",
+            "--release",
+            "--record-runtime",
+            "-o",
         ])
         .arg(&rec_out)
         .output()
         .expect("build recorded");
-    assert!(b_rec.status.success(), "record build failed:\n{}", String::from_utf8_lossy(&b_rec.stderr));
+    assert!(
+        b_rec.status.success(),
+        "record build failed:\n{}",
+        String::from_utf8_lossy(&b_rec.stderr)
+    );
 
     let run = Command::new(rec_out.join("rec_app"))
-        .env("SLIME_TEST_DB_PATH", db_path.to_str().unwrap())
+        .env(
+            "SLIME_TEST_DB_PATH",
+            db_path.to_str().expect("UTF-8 test path"),
+        )
         .env("SLIME_GRANT_DB", &db_path)
-        .args(["--record-policy", policy.to_str().unwrap(), "--record-out", capture.to_str().unwrap()])
+        .args([
+            "--record-policy",
+            policy.to_str().expect("UTF-8 test path"),
+            "--record-out",
+            capture.to_str().expect("UTF-8 test path"),
+        ])
         .output()
         .expect("run recorded");
-    assert!(run.status.success(), "run failed: {}", String::from_utf8_lossy(&run.stderr));
+    assert!(
+        run.status.success(),
+        "run failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
     assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "0");
 
     let bytes = fs::read(&capture).expect("read capture");
-    assert!(bytes.starts_with(b"SLMRUN02"), "expected SLMRUN02 magic, got {:?}", &bytes[..bytes.len().min(16)]);
-    let raw_text = String::from_utf8_lossy(&bytes);
-    assert!(!raw_text.contains("sk_live_secret_value"), "mandatory secret leaked into capture");
-    assert!(!raw_text.contains("my_custom_secret_val"), "custom denied secret leaked into capture");
-    assert!(raw_text.contains("<REDACTED>"), "expected redaction marker in capture");
-    let arch = slime_replay::RequestArchive::decode(&bytes).expect("decode SLMRUN02 from native binary");
-    assert!(!arch.events.is_empty(), "expected recorded DB events in native SLMRUN02 capture");
     assert!(
-        arch.header.redacted_fields.iter().any(|f| f == "my_custom_secret"),
+        bytes.starts_with(b"SLMRUN02"),
+        "expected SLMRUN02 magic, got {:?}",
+        &bytes[..bytes.len().min(16)]
+    );
+    let raw_text = String::from_utf8_lossy(&bytes);
+    assert!(
+        !raw_text.contains("sk_live_secret_value"),
+        "mandatory secret leaked into capture"
+    );
+    assert!(
+        !raw_text.contains("my_custom_secret_val"),
+        "custom denied secret leaked into capture"
+    );
+    assert!(
+        raw_text.contains("<REDACTED>"),
+        "expected redaction marker in capture"
+    );
+    let arch =
+        slime_replay::RequestArchive::decode(&bytes).expect("decode SLMRUN02 from native binary");
+    assert!(
+        !arch.events.is_empty(),
+        "expected recorded DB events in native SLMRUN02 capture"
+    );
+    assert!(
+        arch.header
+            .redacted_fields
+            .iter()
+            .any(|f| f == "my_custom_secret"),
         "expected my_custom_secret in redacted_fields, got {:?}",
         arch.header.redacted_fields
     );
@@ -458,8 +595,13 @@ fn server_surface_opt_in_record_emits_slmrun02_and_default_has_zero_recorder_sym
         "expected api_key in redacted_fields, got {:?}",
         arch.header.redacted_fields
     );
-    let tables = arch.prestate_tables().expect("parse SLMP tables in SLMRUN02");
-    assert!(!tables.is_empty(), "expected non-empty prestate tables from tx2 UPDATE");
+    let tables = arch
+        .prestate_tables()
+        .expect("parse SLMP tables in SLMRUN02");
+    assert!(
+        !tables.is_empty(),
+        "expected non-empty prestate tables from tx2 UPDATE"
+    );
     let t_tbl = tables
         .iter()
         .find(|t| t.table == "t" && !t.rows.is_empty())
@@ -485,7 +627,7 @@ fn server_surface_opt_in_record_emits_slmrun02_and_default_has_zero_recorder_sym
         rec.gaps
     );
     let rewind = Command::new(slime_bin())
-        .args(["rewind", capture.to_str().unwrap()])
+        .args(["rewind", capture.to_str().expect("UTF-8 test path")])
         .output()
         .expect("run slime rewind");
     let rw_txt = format!(
@@ -501,13 +643,16 @@ fn server_surface_opt_in_record_emits_slmrun02_and_default_has_zero_recorder_sym
     // mode = "failed" with success (ret 0) must emit NO archive file.
     let db_ok = dir.join("rec_ok.db");
     let run_ok = Command::new(rec_out.join("rec_app"))
-        .env("SLIME_TEST_DB_PATH", db_ok.to_str().unwrap())
+        .env(
+            "SLIME_TEST_DB_PATH",
+            db_ok.to_str().expect("UTF-8 test path"),
+        )
         .env("SLIME_GRANT_DB", &db_ok)
         .args([
             "--record-policy",
-            policy_failed.to_str().unwrap(),
+            policy_failed.to_str().expect("UTF-8 test path"),
             "--record-out",
-            capture_ok_suppressed.to_str().unwrap(),
+            capture_ok_suppressed.to_str().expect("UTF-8 test path"),
         ])
         .output()
         .expect("run ok mode=failed");
@@ -521,14 +666,17 @@ fn server_surface_opt_in_record_emits_slmrun02_and_default_has_zero_recorder_sym
     // mode = "failed" with failure (ret 1) must flush the redacted SLMRUN02 capture.
     let db_fail = dir.join("rec_fail.db");
     let run_fail = Command::new(rec_out.join("rec_app"))
-        .env("SLIME_TEST_DB_PATH", db_fail.to_str().unwrap())
+        .env(
+            "SLIME_TEST_DB_PATH",
+            db_fail.to_str().expect("UTF-8 test path"),
+        )
         .env("SLIME_GRANT_DB", &db_fail)
         .env("SLIME_FORCE_FAIL", "1")
         .args([
             "--record-policy",
-            policy_failed.to_str().unwrap(),
+            policy_failed.to_str().expect("UTF-8 test path"),
             "--record-out",
-            capture_failed.to_str().unwrap(),
+            capture_failed.to_str().expect("UTF-8 test path"),
         ])
         .output()
         .expect("run fail mode=failed");
@@ -539,7 +687,8 @@ fn server_surface_opt_in_record_emits_slmrun02_and_default_has_zero_recorder_sym
     assert!(fail_bytes.starts_with(b"SLMRUN02"));
     assert!(!fail_text.contains("sk_live_secret_value"));
     assert!(!fail_text.contains("my_custom_secret_val"));
-    let fail_arch = slime_replay::RequestArchive::decode(&fail_bytes).expect("decode failed SLMRUN02");
+    let fail_arch =
+        slime_replay::RequestArchive::decode(&fail_bytes).expect("decode failed SLMRUN02");
     assert!(!fail_arch.events.is_empty());
 
     let _ = fs::remove_dir_all(&dir);
@@ -555,31 +704,66 @@ fn server_surface_tls_and_ws_echo() {
         let srv_csr = dir.join(format!("{srv_prefix}.csr"));
         let srv_crt = dir.join(format!("{srv_prefix}.crt"));
         let ext = dir.join(format!("{srv_prefix}.ext"));
-        fs::write(&ext, "subjectAltName=IP:127.0.0.1,DNS:localhost\nbasicConstraints=CA:FALSE\n").expect("ext");
+        fs::write(
+            &ext,
+            "subjectAltName=IP:127.0.0.1,DNS:localhost\nbasicConstraints=CA:FALSE\n",
+        )
+        .expect("ext");
         let run_ossl = |args: &[&str]| {
-            let out = Command::new("openssl").args(args).output().expect("openssl");
-            assert!(out.status.success(), "openssl {:?} failed:\n{}", args, String::from_utf8_lossy(&out.stderr));
+            let out = Command::new("openssl")
+                .args(args)
+                .output()
+                .expect("openssl");
+            assert!(
+                out.status.success(),
+                "openssl {:?} failed:\n{}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
         };
         run_ossl(&[
-            "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-            "-keyout", ca_key.to_str().unwrap(),
-            "-out", ca_crt.to_str().unwrap(),
-            "-days", "1", "-subj", &format!("/CN={cn}-CA"),
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            ca_key.to_str().expect("UTF-8 test path"),
+            "-out",
+            ca_crt.to_str().expect("UTF-8 test path"),
+            "-days",
+            "1",
+            "-subj",
+            &format!("/CN={cn}-CA"),
         ]);
         run_ossl(&[
-            "req", "-newkey", "rsa:2048", "-nodes",
-            "-keyout", srv_key.to_str().unwrap(),
-            "-out", srv_csr.to_str().unwrap(),
-            "-subj", &format!("/CN={cn}"),
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            srv_key.to_str().expect("UTF-8 test path"),
+            "-out",
+            srv_csr.to_str().expect("UTF-8 test path"),
+            "-subj",
+            &format!("/CN={cn}"),
         ]);
         run_ossl(&[
-            "x509", "-req", "-in", srv_csr.to_str().unwrap(),
-            "-CA", ca_crt.to_str().unwrap(),
-            "-CAkey", ca_key.to_str().unwrap(),
+            "x509",
+            "-req",
+            "-in",
+            srv_csr.to_str().expect("UTF-8 test path"),
+            "-CA",
+            ca_crt.to_str().expect("UTF-8 test path"),
+            "-CAkey",
+            ca_key.to_str().expect("UTF-8 test path"),
             "-CAcreateserial",
-            "-out", srv_crt.to_str().unwrap(),
-            "-days", "1",
-            "-extfile", ext.to_str().unwrap(),
+            "-out",
+            srv_crt.to_str().expect("UTF-8 test path"),
+            "-days",
+            "1",
+            "-extfile",
+            ext.to_str().expect("UTF-8 test path"),
         ]);
         (ca_crt, srv_crt, srv_key)
     };
@@ -822,11 +1006,22 @@ fn server_surface_tls_and_ws_echo() {
     let cli_out = dir.join("cli_out");
     for (s, o, name) in [(&srv_src, &srv_out, "srv"), (&cli_src, &cli_out, "cli")] {
         let b = Command::new(slime_bin())
-            .args(["build", s.to_str().unwrap(), "--backend", "native", "--release", "-o"])
+            .args([
+                "build",
+                s.to_str().expect("UTF-8 test path"),
+                "--backend",
+                "native",
+                "--release",
+                "-o",
+            ])
             .arg(o)
             .output()
             .expect("build tls_ws");
-        assert!(b.status.success(), "{name} build failed:\n{}", String::from_utf8_lossy(&b.stderr));
+        assert!(
+            b.status.success(),
+            "{name} build failed:\n{}",
+            String::from_utf8_lossy(&b.stderr)
+        );
     }
 
     let mut srv = Command::new(srv_out.join("tlsws_srv"))
@@ -915,11 +1110,16 @@ fn server_surface_ops_vm_jit_native_parity() {
     for backend in ["vm", "jit", "native"] {
         let out = Command::new(slime_bin())
             .args([
-                "run", src.to_str().unwrap(),
-                "--backend", backend,
-                "--io-mode", "os",
-                "--grant-fs", fs_root.to_str().unwrap(),
-                "--grant-db", ":memory:",
+                "run",
+                src.to_str().expect("UTF-8 test path"),
+                "--backend",
+                backend,
+                "--io-mode",
+                "os",
+                "--grant-fs",
+                fs_root.to_str().expect("UTF-8 test path"),
+                "--grant-db",
+                ":memory:",
             ])
             .env("SLIME_PARITY_ENV", "yes")
             .output()
@@ -969,7 +1169,14 @@ fn server_surface_stdin_readline_poll_ready_zero_and_fault_inject_flag() {
     .expect("write rl.slime");
     for backend in ["vm", "jit", "native"] {
         let mut child = Command::new(slime_bin())
-            .args(["run", rl_src.to_str().unwrap(), "--backend", backend, "--io-mode", "os"])
+            .args([
+                "run",
+                rl_src.to_str().expect("UTF-8 test path"),
+                "--backend",
+                backend,
+                "--io-mode",
+                "os",
+            ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1035,11 +1242,22 @@ fn server_surface_stdin_readline_poll_ready_zero_and_fault_inject_flag() {
     .expect("write pr.slime");
     let pr_out = dir.join("pr_out");
     let b_pr = Command::new(slime_bin())
-        .args(["build", pr_src.to_str().unwrap(), "--backend", "native", "--release", "-o"])
+        .args([
+            "build",
+            pr_src.to_str().expect("UTF-8 test path"),
+            "--backend",
+            "native",
+            "--release",
+            "-o",
+        ])
         .arg(&pr_out)
         .output()
         .expect("build pr");
-    assert!(b_pr.status.success(), "pr build failed:\n{}", String::from_utf8_lossy(&b_pr.stderr));
+    assert!(
+        b_pr.status.success(),
+        "pr build failed:\n{}",
+        String::from_utf8_lossy(&b_pr.stderr)
+    );
     let r_pr = Command::new(pr_out.join("pr"))
         .env("SLIME_GRANT_NET", "loopback")
         .output()
@@ -1073,28 +1291,62 @@ fn server_surface_stdin_readline_poll_ready_zero_and_fault_inject_flag() {
     .expect("write fi.slime");
     let def_out = dir.join("fi_def");
     let b_def = Command::new(slime_bin())
-        .args(["build", fi_src.to_str().unwrap(), "--backend", "native", "--release", "-o"])
+        .args([
+            "build",
+            fi_src.to_str().expect("UTF-8 test path"),
+            "--backend",
+            "native",
+            "--release",
+            "-o",
+        ])
         .arg(&def_out)
         .output()
         .expect("build fi def");
-    assert!(b_def.status.success(), "fi def failed:\n{}", String::from_utf8_lossy(&b_def.stderr));
+    assert!(
+        b_def.status.success(),
+        "fi def failed:\n{}",
+        String::from_utf8_lossy(&b_def.stderr)
+    );
     let def_syms = nm_symbols(&def_out.join("fi"));
-    for forbidden in ["slime_cap_db_barrier", "slime_store_v1_barrier", "slime_store_v1_set_fault"] {
-        assert!(!def_syms.contains(forbidden), "default build leaked `{forbidden}`");
+    for forbidden in [
+        "slime_cap_db_barrier",
+        "slime_store_v1_barrier",
+        "slime_store_v1_set_fault",
+    ] {
+        assert!(
+            !def_syms.contains(forbidden),
+            "default build leaked `{forbidden}`"
+        );
     }
 
     let fi_out = dir.join("fi_on");
     let b_fi = Command::new(slime_bin())
         .args([
-            "build", fi_src.to_str().unwrap(), "--backend", "native", "--release", "--fault-inject", "-o",
+            "build",
+            fi_src.to_str().expect("UTF-8 test path"),
+            "--backend",
+            "native",
+            "--release",
+            "--fault-inject",
+            "-o",
         ])
         .arg(&fi_out)
         .output()
         .expect("build fi on");
-    assert!(b_fi.status.success(), "fi on failed:\n{}", String::from_utf8_lossy(&b_fi.stderr));
+    assert!(
+        b_fi.status.success(),
+        "fi on failed:\n{}",
+        String::from_utf8_lossy(&b_fi.stderr)
+    );
     let fi_syms = nm_symbols(&fi_out.join("fi"));
-    assert!(fi_syms.contains("slime_cap_db_barrier"), "expected slime_cap_db_barrier with --fault-inject");
-    assert!(fi_syms.contains("slime_store_v1_barrier"), "expected slime_store_v1_barrier with --fault-inject");
+    assert!(
+        fi_syms.contains("slime_cap_db_barrier"),
+        "expected slime_cap_db_barrier with --fault-inject"
+    );
+    assert!(
+        fi_syms.contains("slime_store_v1_barrier"),
+        "expected slime_store_v1_barrier with --fault-inject"
+    );
     let r_fi = Command::new(fi_out.join("fi"))
         .env("SLIME_GRANT_DB", ":memory:")
         .output()
@@ -1107,10 +1359,19 @@ fn server_surface_stdin_readline_poll_ready_zero_and_fault_inject_flag() {
     );
 
     let bad_web = Command::new(slime_bin())
-        .args(["build", fi_src.to_str().unwrap(), "--target", "web", "--fault-inject"])
+        .args([
+            "build",
+            fi_src.to_str().expect("UTF-8 test path"),
+            "--target",
+            "web",
+            "--fault-inject",
+        ])
         .output()
         .expect("build web fault-inject");
-    assert!(!bad_web.status.success(), "--fault-inject must be rejected on --target web");
+    assert!(
+        !bad_web.status.success(),
+        "--fault-inject must be rejected on --target web"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

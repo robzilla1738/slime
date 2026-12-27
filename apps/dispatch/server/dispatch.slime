@@ -1,0 +1,595 @@
+//! Dispatch loopback API. All capacity changes, historical receipts and outbox
+//! entries belong to one transaction. Response writes happen only after commit.
+
+use dispatch_score.{Point, Query, Rank, score, best}
+
+@copy
+struct Command {
+    id: u32,
+    point: u32,
+    version: u32,
+    x: u32,
+    y: u32,
+    radius: u32,
+}
+
+struct HttpReply {
+    status: u32,
+    body: Vec<u8>,
+}
+
+const MAX_DL: u64 = 18446744073709551615u64
+const MAX_HEADER_COUNT: u32 = 32u32
+const MAX_HEADER_BYTES: u32 = 8192u32
+const MAX_BODY_BYTES: u32 = 4096u32
+
+fn push_u64_dec(mut out: String, val: u64) {
+    if val == 0u64 {
+        out.push_str("0")
+        return
+    }
+    let mut digits: Vec<u8> = Vec.new()
+    let mut n = val
+    while n > 0u64 {
+        digits.push(48u8 + (n % 10u64).to_u32().to_u8())
+        n = n / 10u64
+    }
+    let mut i = digits.len()
+    while i > 0usize {
+        i = i - 1usize
+        let _ = out.push_scalar(digits[i].to_u32())
+    }
+}
+
+fn str_to_bytes(s: str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec.new()
+    let b = s.as_bytes()
+    let mut i = 0usize
+    while i < b.len() {
+        out.push(b[i])
+        i = i + 1usize
+    }
+    out
+}
+
+fn err_reply(status: u32) -> HttpReply {
+    let mut s = String.new()
+    s.push_str("{\"status\":")
+    push_u64_dec(mut s, status.to_u64())
+    s.push_str("}")
+    HttpReply { status, body: str_to_bytes(s.as_str()) }
+}
+
+fn parse_u32_str(s: str) -> Option<u32> {
+    let b = s.as_bytes()
+    if b.len() == 0usize { return None }
+    let mut acc: u64 = 0u64
+    let mut i = 0usize
+    while i < b.len() {
+        let ch = b[i]
+        if ch < 48u8 || ch > 57u8 { return None }
+        acc = acc * 10u64 + (ch - 48u8).to_u64()
+        if acc > 4294967295u64 { return None }
+        i = i + 1usize
+    }
+    Some(acc.to_u32())
+}
+
+fn is_ws(ch: u8) -> bool {
+    ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8
+}
+
+fn skip_ws(b: [u8], pos: usize) -> usize {
+    let mut i = pos
+    while i < b.len() && is_ws(b[i]) {
+        i = i + 1usize
+    }
+    i
+}
+
+fn ascii_eq_slice(b: [u8], start: usize, end: usize, lit: str) -> bool {
+    let lb = lit.as_bytes()
+    if end < start || (end - start) != lb.len() { return false }
+    let mut i = 0usize
+    while i < lb.len() {
+        if b[start + i] != lb[i] { return false }
+        i = i + 1usize
+    }
+    true
+}
+
+fn to_lower_ascii(ch: u8) -> u8 {
+    if ch >= 65u8 && ch <= 90u8 { ch + 32u8 } else { ch }
+}
+
+fn has_duplicate_content_length(raw: [u8]) -> bool {
+    let mut count = 0u32
+    let mut i = 0usize
+    while i < raw.len() && raw[i] != 10u8 {
+        i = i + 1usize
+    }
+    if i < raw.len() { i = i + 1usize }
+    let name = "content-length".as_bytes()
+    while i < raw.len() {
+        if raw[i] == 10u8 { break }
+        if raw[i] == 13u8 && i + 1usize < raw.len() && raw[i + 1usize] == 10u8 { break }
+        let line_start = i
+        while i < raw.len() && raw[i] != 10u8 {
+            i = i + 1usize
+        }
+        let line_end = i
+        if i < raw.len() { i = i + 1usize }
+        let mut colon = line_start
+        while colon < line_end && raw[colon] != 58u8 {
+            colon = colon + 1usize
+        }
+        let mut hlen = colon - line_start
+        while hlen > 0usize && (raw[line_start + hlen - 1usize] == 32u8 || raw[line_start + hlen - 1usize] == 9u8) {
+            hlen = hlen - 1usize
+        }
+        if hlen == name.len() {
+            let mut matched = true
+            let mut k = 0usize
+            while k < name.len() {
+                if to_lower_ascii(raw[line_start + k]) != name[k] {
+                    matched = false
+                    break
+                }
+                k = k + 1usize
+            }
+            if matched {
+                count = count + 1u32
+                if count > 1u32 { return true }
+            }
+        }
+    }
+    false
+}
+fn status_reason(status: u32) -> str {
+    if status == 200u32 { return "OK" }
+    if status == 201u32 { return "Created" }
+    if status == 400u32 { return "Bad Request" }
+    if status == 403u32 { return "Forbidden" }
+    if status == 404u32 { return "Not Found" }
+    if status == 405u32 { return "Method Not Allowed" }
+    if status == 409u32 { return "Conflict" }
+    if status == 413u32 { return "Payload Too Large" }
+    if status == 429u32 { return "Too Many Requests" }
+    if status == 499u32 { return "Client Closed Request" }
+    if status == 503u32 { return "Service Unavailable" }
+    if status == 504u32 { return "Gateway Timeout" }
+    "Error"
+}
+fn write_all_stream(mut stream: TcpStream, data: [u8], dl: u64) uses { Net } {
+    let mut off = 0usize
+    while off < data.len() {
+        match stream.write(data[off..data.len()], dl) {
+            Ok(0usize) => { return }
+            Ok(n) => { off = off + n }
+            Err(_) => { return }
+        }
+    }
+}
+
+fn exec_sql(conn: DbConn, sql: str, dl: u64) -> bool uses { Db } {
+    match conn.prepare(sql) {
+        Ok(stmt) => {
+            let res = stmt.exec(dl)
+            let _ = stmt.finalize()
+            match res {
+                Ok(_) => true,
+                Err(_) => false,
+            }
+        }
+        Err(_) => false,
+    }
+}
+
+// Only accept unambiguous, unsigned integer commands. Unknown or duplicate
+// fields cannot silently disappear from a subsequent idempotency comparison.
+fn field_index(b: [u8], start: usize, end: usize) -> usize {
+    if ascii_eq_slice(b, start, end, "id") { return 0usize }
+    if ascii_eq_slice(b, start, end, "point") { return 1usize }
+    if ascii_eq_slice(b, start, end, "version") { return 2usize }
+    if ascii_eq_slice(b, start, end, "x") { return 3usize }
+    if ascii_eq_slice(b, start, end, "y") { return 4usize }
+    if ascii_eq_slice(b, start, end, "radius") { return 5usize }
+    6usize
+}
+
+fn parse_command(b: [u8], cancel: bool) -> Option<Command> {
+    let mut values = [0u32; 6]
+    let mut seen = [false; 6]
+    let fields = if cancel { 1usize } else { 6usize }
+    let mut i = skip_ws(b, 0usize)
+    if i >= b.len() || b[i] != 123u8 { return None }
+    let mut n = 0usize
+    while n < fields {
+        i = skip_ws(b, i + 1usize)
+        if i >= b.len() || b[i] != 34u8 { return None }
+        let start = i + 1usize
+        i = start
+        while i < b.len() && b[i] != 34u8 { i = i + 1usize }
+        if i >= b.len() { return None }
+        let k = field_index(b, start, i)
+        if k >= fields || seen[k] { return None }
+        seen[k] = true
+        i = skip_ws(b, i + 1usize)
+        if i >= b.len() || b[i] != 58u8 { return None }
+        i = skip_ws(b, i + 1usize)
+        let digits = i
+        let mut v = 0u64
+        while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 {
+            v = v * 10u64 + (b[i] - 48u8).to_u64()
+            if v > 4294967295u64 { return None }
+            i = i + 1usize
+        }
+        if i == digits || (i > digits + 1usize && b[digits] == 48u8) { return None }
+        values[k] = v.to_u32()
+        i = skip_ws(b, i)
+        n = n + 1usize
+        let delimiter = if n == fields { 125u8 } else { 44u8 }
+        if i >= b.len() || b[i] != delimiter { return None }
+    }
+    if skip_ws(b, i + 1usize) != b.len() || values[0] == 0u32 { return None }
+    if !cancel && (values[1] == 0u32 || values[3] > 32767u32 || values[4] > 32767u32 || values[5] > 65535u32) { return None }
+    Some(Command { id: values[0], point: values[1], version: values[2], x: values[3], y: values[4], radius: values[5] })
+}
+
+fn schema(conn: DbConn, dl: u64, large: bool) -> bool uses { Db } {
+    let tx = match conn.begin_tx(dl) { Ok(t) => t, Err(_) => { return false } }
+    let mut ok = exec_sql(conn, "CREATE TABLE IF NOT EXISTS points(id INTEGER PRIMARY KEY, x INTEGER NOT NULL CHECK(x BETWEEN 0 AND 32767), y INTEGER NOT NULL CHECK(y BETWEEN 0 AND 32767), capacity INTEGER NOT NULL CHECK(capacity>=0), version INTEGER NOT NULL CHECK(version>=0))", dl)
+    ok = ok && exec_sql(conn, "CREATE TABLE IF NOT EXISTS reservations(id INTEGER PRIMARY KEY, point INTEGER NOT NULL, version INTEGER NOT NULL, x INTEGER NOT NULL, y INTEGER NOT NULL, radius INTEGER NOT NULL, cancelled INTEGER NOT NULL DEFAULT 0 CHECK(cancelled IN(0,1)), response BLOB NOT NULL)", dl)
+    ok = ok && exec_sql(conn, "CREATE TABLE IF NOT EXISTS outbox(reservation INTEGER NOT NULL, kind TEXT NOT NULL, PRIMARY KEY(reservation,kind))", dl)
+    ok = ok && exec_sql(conn, "INSERT OR IGNORE INTO points VALUES(7,9,10,1,0),(11,11,10,1,0),(3,10,10,0,0)", dl)
+    if ok && large {
+        // Deterministic synthetic dataset. The base three points remain the
+        // only candidates for the local (10,10) microfixture.
+        ok = exec_sql(conn, "WITH RECURSIVE ids(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM ids WHERE n<99999) INSERT OR IGNORE INTO points SELECT 100+n,32+((n*1777+11)%32736),32+((n*2347+n/32736)%32736),1,0 FROM ids", dl)
+    }
+    if ok {
+        match tx.commit() { Ok(_) => true, Err(_) => false }
+    } else {
+        let _ = tx.rollback()
+        false
+    }
+}
+
+fn bind_values(stmt: DbStmt, values: [i64]) -> bool uses { Db } {
+    let mut i = 0usize
+    while i < values.len() {
+        match stmt.bind_i64((i + 1usize).to_u32().to_i32(), values[i]) {
+            Ok(_) => {}
+            Err(_) => { return false }
+        }
+        i = i + 1usize
+    }
+    true
+}
+
+fn change_one(conn: DbConn, sql: str, values: [i64], dl: u64) -> bool uses { Db } {
+    let stmt = match conn.prepare(sql) { Ok(s) => s, Err(_) => { return false } }
+    let mut ok = bind_values(stmt, values)
+    if ok {
+        ok = match stmt.exec(dl) { Ok(n) => n == 1u64, Err(_) => false }
+    }
+    let _ = stmt.finalize()
+    ok
+}
+
+fn cell(rows: DbRows, row: u32, col: u32) -> i64 uses { Db } {
+    // All numeric columns selected by this service are constrained nonnegative.
+    match rows.cell_i64(row, col) { Ok(v) => v, Err(_) => -1i64 }
+}
+
+fn points(conn: DbConn, dl: u64) -> HttpReply uses { Db } {
+    let stmt = match conn.prepare("SELECT id,x,y,capacity,version FROM points ORDER BY id") {
+        Ok(s) => s,
+        Err(_) => { return err_reply(503u32) }
+    }
+    let result = stmt.query(dl)
+    let _ = stmt.finalize()
+    let rows = match result { Ok(r) => r, Err(_) => { return err_reply(503u32) } }
+    let mut json = String.from("{\"points\":[")
+    let mut i = 0u32
+    let mut ok = true
+    while i < rows.row_count() && ok {
+        if i > 0u32 { json.push_str(",") }
+        let mut col = 0u32
+        while col < 5u32 {
+            let v = cell(rows, i, col)
+            if v < 0i64 { ok = false; break }
+            if col == 0u32 { json.push_str("{\"id\":") }
+            if col == 1u32 { json.push_str(",\"x\":") }
+            if col == 2u32 { json.push_str(",\"y\":") }
+            if col == 3u32 { json.push_str(",\"capacity\":") }
+            if col == 4u32 { json.push_str(",\"version\":") }
+            push_u64_dec(mut json, v.to_u64())
+            col = col + 1u32
+        }
+        json.push_str("}")
+        i = i + 1u32
+    }
+    let _ = rows.free()
+    if !ok { return err_reply(503u32) }
+    json.push_str("]}")
+    HttpReply { status: 200u32, body: str_to_bytes(json.as_str()) }
+}
+
+// Bound the scan by the query square. The shared CPU/GPU function still
+// decides circular eligibility and the total order among candidates.
+fn winner(conn: DbConn, cmd: Command, dl: u64) -> Option<u32> uses { Db } {
+    let stmt = match conn.prepare("SELECT id,x,y FROM points WHERE capacity>0 AND x BETWEEN ? AND ? AND y BETWEEN ? AND ?") {
+        Ok(s) => s,
+        Err(_) => { return None }
+    }
+    let x = cmd.x.to_u64().to_i64()
+    let y = cmd.y.to_u64().to_i64()
+    let r = cmd.radius.to_u64().to_i64()
+    let values = [x-r, x+r, y-r, y+r]
+    let ok = bind_values(stmt, values.as_slice())
+    let result = stmt.query(dl)
+    let _ = stmt.finalize()
+    let rows = match result { Ok(rs) => rs, Err(_) => { return None } }
+    let query = Query { x: cmd.x, y: cmd.y, radiusSquared: cmd.radius * cmd.radius }
+    let mut rank = Rank { distance: 4294967295u32, id: 0u32 }
+    let mut valid = ok
+    let mut i = 0u32
+    while i < rows.row_count() && valid {
+        let id = cell(rows, i, 0u32)
+        let px = cell(rows, i, 1u32)
+        let py = cell(rows, i, 2u32)
+        if id <= 0i64 || id > 4294967295i64 || px < 0i64 || py < 0i64 {
+            valid = false
+        } else {
+            let point = Point { id: id.to_u64().to_u32(), x: px.to_u64().to_u32(), y: py.to_u64().to_u32(), capacity: 1u32, closed: 0u32 }
+            rank = best(rank, score(point, query))
+        }
+        i = i + 1u32
+    }
+    let _ = rows.free()
+    if valid { Some(rank.id) } else { None }
+}
+
+fn insert_receipt(conn: DbConn, cmd: Command, body: str, dl: u64) -> bool uses { Db } {
+    let values = [cmd.id.to_u64().to_i64(), cmd.point.to_u64().to_i64(), cmd.version.to_u64().to_i64(), cmd.x.to_u64().to_i64(), cmd.y.to_u64().to_i64(), cmd.radius.to_u64().to_i64()]
+    let stmt = match conn.prepare("INSERT INTO reservations(id,point,version,x,y,radius,response) VALUES(?,?,?,?,?,?,?)") {
+        Ok(s) => s,
+        Err(_) => { return false }
+    }
+    let mut ok = bind_values(stmt, values.as_slice())
+    match stmt.bind_blob(7i32, body.as_bytes()) { Ok(_) => {}, Err(_) => { ok = false } }
+    if ok {
+        ok = match stmt.exec(dl) { Ok(n) => n == 1u64, Err(_) => false }
+    }
+    let _ = stmt.finalize()
+    ok
+}
+
+fn reserve(conn: DbConn, cmd: Command, dl: u64) -> HttpReply uses { Db } {
+    match winner(conn, cmd, dl) {
+        Some(id) => { if id != cmd.point { return err_reply(409u32) } }
+        None => { return err_reply(503u32) }
+    }
+    let values = [cmd.point.to_u64().to_i64(), cmd.version.to_u64().to_i64()]
+    let stmt = match conn.prepare("UPDATE points SET capacity=capacity-1, version=version+1 WHERE id=? AND version=? AND capacity>0") {
+        Ok(s) => s,
+        Err(_) => { return err_reply(503u32) }
+    }
+    let bound = bind_values(stmt, values.as_slice())
+    let updated = stmt.exec(dl)
+    let _ = stmt.finalize()
+    if !bound { return err_reply(503u32) }
+    match updated {
+        Ok(0u64) => { return err_reply(409u32) }
+        Ok(1u64) => {}
+        _ => { return err_reply(503u32) }
+    }
+    let mut json = String.from("{\"id\":")
+    push_u64_dec(mut json, cmd.id.to_u64())
+    json.push_str(",\"point\":")
+    push_u64_dec(mut json, cmd.point.to_u64())
+    json.push_str(",\"version\":")
+    push_u64_dec(mut json, cmd.version.to_u64() + 1u64)
+    json.push_str("}")
+    if !insert_receipt(conn, cmd, json.as_str(), dl) { return err_reply(503u32) }
+    let key = [cmd.id.to_u64().to_i64()]
+    if !change_one(conn, "INSERT INTO outbox VALUES(?,'reserved')", key.as_slice(), dl) { return err_reply(503u32) }
+    HttpReply { status: 201u32, body: str_to_bytes(json.as_str()) }
+}
+
+fn transact(conn: DbConn, cmd: Command, cancel: bool, dl: u64) -> HttpReply uses { Db } {
+    let key = [cmd.id.to_u64().to_i64()]
+    let stmt = match conn.prepare("SELECT point,version,x,y,radius,cancelled,response FROM reservations WHERE id=?") {
+        Ok(s) => s,
+        Err(_) => { return err_reply(503u32) }
+    }
+    let ok = bind_values(stmt, key.as_slice())
+    let result = stmt.query(dl)
+    let _ = stmt.finalize()
+    let rows = match result { Ok(r) => r, Err(_) => { return err_reply(503u32) } }
+    let found = rows.row_count() == 1u32
+    let mut cancelled = 0i64
+    let mut matches = true
+    let mut prior = err_reply(503u32)
+    if found {
+        cancelled = cell(rows, 0u32, 5u32)
+        let values = [cmd.point, cmd.version, cmd.x, cmd.y, cmd.radius]
+        let mut i = 0u32
+        while i < 5u32 {
+            if values[i.to_usize()].to_u64().to_i64() != cell(rows, 0u32, i) { matches = false }
+            i = i + 1u32
+        }
+        match rows.cell_bytes(0u32, 6u32) {
+            Ok(bytes) => { prior = HttpReply { status: 201u32, body: bytes } }
+            Err(_) => {}
+        }
+    }
+    let _ = rows.free()
+    if !ok || cancelled < 0i64 { return err_reply(503u32) }
+    if cancel {
+        if !found { return err_reply(404u32) }
+        if cancelled == 0i64 {
+            if !change_one(conn, "UPDATE reservations SET cancelled=1 WHERE id=? AND cancelled=0", key.as_slice(), dl) { return err_reply(503u32) }
+            if !change_one(conn, "UPDATE points SET capacity=capacity+1, version=version+1 WHERE id=(SELECT point FROM reservations WHERE id=?)", key.as_slice(), dl) { return err_reply(503u32) }
+            if !change_one(conn, "INSERT INTO outbox VALUES(?,'cancelled')", key.as_slice(), dl) { return err_reply(503u32) }
+        }
+        return HttpReply { status: 200u32, body: str_to_bytes("{\"cancelled\":true}") }
+    }
+    if found {
+        if !matches { return err_reply(409u32) }
+        return prior
+    }
+    reserve(conn, cmd, dl)
+}
+
+fn route(conn: DbConn, method: str, path: str, body: [u8], dl: u64) -> HttpReply uses { Db, Clock } {
+    if method == "OPTIONS" { return err_reply(200u32) }
+    if method == "GET" && path == "/health" { return err_reply(200u32) }
+    if method == "GET" && path == "/points" { return points(conn, dl) }
+    if path != "/cancel" && path != "/reserve" { return err_reply(404u32) }
+    if method != "POST" { return err_reply(405u32) }
+    let cancel = path == "/cancel"
+    let cmd = match parse_command(body, cancel) {
+        Some(c) => c,
+        None => { return err_reply(400u32) }
+    }
+    let tx = match conn.begin_tx(dl) {
+        Ok(t) => t,
+        Err(_) => { return err_reply(503u32) }
+    }
+    let reply = transact(conn, cmd, cancel, dl)
+    if reply.status >= 400u32 || Clock.is_expired(dl) {
+        let _ = tx.rollback()
+        if Clock.is_expired(dl) { return err_reply(504u32) }
+        reply
+    } else {
+        match tx.commit() {
+            Ok(_) => reply,
+            Err(_) => err_reply(503u32),
+        }
+    }
+}
+
+fn receive(conn: DbConn, mut stream: TcpStream, origin: str, dl: u64) -> HttpReply uses { Net, Http, Clock, Db } {
+    let mut raw: Vec<u8> = Vec.new()
+    while !Clock.is_expired(dl) {
+        let mut chunk = [0u8; 4096]
+        let n = match stream.read(chunk.as_slice(), dl) {
+            Ok(0usize) => { return err_reply(400u32) }
+            Ok(v) => v,
+            Err(_) => { return err_reply(504u32) }
+        }
+        if raw.len() + n > (MAX_HEADER_BYTES + MAX_BODY_BYTES + 16u32).to_usize() { return err_reply(413u32) }
+        let mut i = 0usize
+        while i < n {
+            raw.push(chunk[i])
+            i = i + 1usize
+        }
+        match Http.parse_request(raw.as_slice(), MAX_HEADER_COUNT, MAX_HEADER_BYTES, MAX_BODY_BYTES) {
+            Ok(req) => {
+                let allowed = match req.header("origin") {
+                    Some(v) => v.as_str() == origin,
+                    None => true,
+                }
+                let method = req.method()
+                let path = req.path()
+                let body = req.body()
+                let te = match req.header("transfer-encoding") { Some(_) => true, None => false }
+                let _ = req.free()
+                if !allowed { return err_reply(403u32) }
+                if te || has_duplicate_content_length(raw.as_slice()) { return err_reply(400u32) }
+                return route(conn, method.as_str(), path.as_str(), body.as_slice(), dl)
+            }
+            Err(e) => {
+                if e == -3i32 || e == -4i32 { return err_reply(413u32) }
+                if e != -1i32 { return err_reply(400u32) }
+            }
+        }
+    }
+    err_reply(504u32)
+}
+
+fn serve(conn: DbConn, listener: TcpListener, origin: str) uses { Process, Net, Http, Clock, Db } {
+    let mut headers = String.from("Cache-Control: no-store\r\nAccess-Control-Allow-Origin: ")
+    headers.push_str(origin)
+    headers.push_str("\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type")
+    while !Process.shutdown_requested() {
+        match listener.accept(Clock.deadline_after_ns(50000000u64)) {
+            Ok(pair) => {
+                let (s, _peer) = pair
+                let mut stream = s
+                let reply = receive(conn, mut stream, origin, Clock.deadline_after_ns(3000000000u64))
+                match Http.encode_response(reply.status, status_reason(reply.status), "application/json", headers.as_str(), reply.body.as_slice(), false) {
+                    Ok(resp) => {
+                        write_all_stream(mut stream, resp.as_slice(), Clock.deadline_after_ns(1000000000u64))
+                        let _ = stream.shutdown_write()
+                    }
+                    Err(_) => {}
+                }
+                let _ = stream.close()
+            }
+            Err(e) => { if e != IoError.TimedOut { break } }
+        }
+    }
+}
+
+pub fn main() -> i32 uses { Process, Console, Clock, Net, Http, Db } {
+    Process.install_shutdown_signals()
+    let mut port = 8791u32
+    let mut browser = 8790u32
+    let mut large = false
+    let mut db = String.new()
+    let mut i = 1u32
+    while i < Process.arg_count() {
+        let flag = Process.arg(i)
+        if flag == "--large" {
+            large = true
+            i = i + 1u32
+            continue
+        }
+        if i + 1u32 >= Process.arg_count() { return 2i32 }
+        let value = Process.arg(i + 1u32)
+        if flag == "--db" {
+            db = value
+        } else if flag == "--port" || flag == "--origin-port" {
+            let v = match parse_u32_str(value.as_str()) { Some(p) if p <= 65535u32 => p, _ => { return 2i32 } }
+            if flag == "--port" { port = v } else { browser = v }
+        } else if flag != "--record-policy" && flag != "--record-out" {
+            return 2i32
+        }
+        i = i + 2u32
+    }
+    if db.as_str() == "" {
+        Console.eprintln("usage: dispatch --db FILE [--port PORT] [--origin-port PORT] [--large]")
+        return 2i32
+    }
+    let mut origin = String.from("http://127.0.0.1:")
+    push_u64_dec(mut origin, browser.to_u64())
+    let conn = match Db.open(db.as_str(), MAX_DL) {
+        Ok(c) => c,
+        Err(e) => {
+            Console.eprintln("dispatch: cannot open database. Check SLIME_GRANT_DB and --db")
+            return if e == DbError.PermissionDenied { 13i32 } else { 10i32 }
+        }
+    }
+    let mut rc = 11i32
+    if schema(conn, MAX_DL, large) {
+        match Net.tcp_listen(SockAddr.loopback(port)) {
+            Ok(listener) => {
+                match listener.local_addr() {
+                    Ok(addr) => {
+                        println(addr.port())
+                        serve(conn, listener, origin.as_str())
+                        rc = 0i32
+                    }
+                    Err(_) => { rc = 14i32 }
+                }
+                let _ = listener.close()
+            }
+            Err(_) => { rc = 12i32 }
+        }
+    }
+    let _ = conn.close()
+    rc
+}

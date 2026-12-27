@@ -35,15 +35,27 @@ fn find_openssl_prefix() -> Option<String> {
 }
 
 fn ensure_net_ffi_staticlib() -> Result<PathBuf, CodegenError> {
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../slime-net/ffi/Cargo.toml");
-    let lib = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../slime-net/ffi/target/release/libslime_net_ffi.a");
-    if lib.exists() {
-        return Ok(lib);
+    const LIB: &str = "libslime_net_ffi.a";
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(prefix) = exe.parent().and_then(Path::parent) {
+            let data = prefix.join("share/slime");
+            if data.is_dir() {
+                let path = data.join("lib").join(LIB);
+                return path.is_file().then_some(path).ok_or_else(|| {
+                    CodegenError::new("installed Slime HTTP library is missing, reinstall the matching SDK")
+                });
+            }
+        }
     }
+    // Only source builds use Cargo. Let it validate fingerprints instead of
+    // accepting any preexisting archive from a previous checkout.
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../slime-net/ffi");
+    let target = root.join("target");
+    let lib = target.join("release").join(LIB);
     let out = Command::new("cargo")
-        .args(["build", "--locked", "--release", "--manifest-path"])
-        .arg(&manifest)
+        .current_dir(&root)
+        .args(["build", "--offline", "--locked", "--release", "--target-dir"])
+        .arg(target)
         .output()
         .map_err(|e| CodegenError::new(format!("failed to invoke cargo for slime-net-ffi: {e}")))?;
     if !out.status.success() {

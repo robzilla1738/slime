@@ -1,13 +1,15 @@
 # Slime
 
 > [!WARNING]
-> **Very early preview · v0.0.6**
+> **Very early preview · 0.0.8 in development**
 >
 > Slime can generate incorrect code. Expect breaking changes to syntax, libraries, packages and the native ABI. Use trusted code and keep production workloads and important data on established tools.
 
 Slime is a systems programming language for small native and WebAssembly programs. Write a simulation once, test it on the CPU and run it on the GPU. Ownership and scoped views manage memory without a garbage collector.
 
 **[Open the playground](https://robzilla1738.github.io/slime/playground.html)** · **[Download five offline demos](https://github.com/robzilla1738/slime/releases/download/v0.0.6/Slime-offline-demos.zip)** · [Install the preview](docs/v0.0.6-release.md) · [Language reference](docs/spec/00-overview.md)
+
+On this development branch, [try Dispatch](apps/dispatch/) to search 100,003 pickup points on CPU or GPU, reserve a slot and reproduce a lost reply. [Read the 0.0.8 plan](docs/v0.0.8-roadmap.md) and [check qualification status](docs/v0.0.8-report.md). The public preview links above refer to 0.0.6.
 
 | [Apex Vela](apps/apex_vela/) | [Studio](apps/slime_studio/) | [Undertow](apps/fluid/) |
 |:---:|:---:|:---:|

@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Dispatch · Slime</title>
+  <link rel="stylesheet" href="style.css" />
+  <header>
+    <b><i aria-hidden="true">↗</i> Dispatch</b
+    ><span id="network">Connecting…</span>
+  </header>
+  <main>
+    <section>
+      <h1>Pickup points</h1>
+      <form id="query">
+        <label
+          >East<input
+            type="number"
+            id="x"
+            min="0"
+            max="32767"
+            value="10"
+            required
+        /></label>
+        <label
+          >North<input
+            type="number"
+            id="y"
+            min="0"
+            max="32767"
+            value="10"
+            required
+        /></label>
+        <label
+          >Radius<input
+            type="number"
+            id="radius"
+            min="0"
+            max="65535"
+            value="1"
+            required
+        /></label>
+        <button>Find nearest</button>
+      </form>
+      <article>
+        <div class="bar">
+          <b id="count">Local map</b
+          ><select id="dataset" aria-label="Data source">
+            <option value="local">Local service</option>
+            <option value="large">100,003 · synthetic</option>
+          </select>
+        </div>
+        <canvas
+          width="1080"
+          height="580"
+          aria-label="Pickup point map. Use the list below for individual locations."
+        ></canvas>
+        <div class="bar legend">
+          <span>● Available</span><span>× Full</span><span>◉ Nearest</span>
+        </div>
+      </article>
+    </section>
+    <aside>
+      <h2>Reservation</h2>
+      <article class="card">
+        <strong id="winner">Searching…</strong>
+        <p id="details"></p>
+        <button id="reserve" disabled>Reserve slot</button>
+        <p role="status" id="notice"></p>
+        <button hidden id="cancel">Cancel reservation</button>
+      </article>
+      <div class="bar">
+        <h2>Execution</h2>
+        <select id="mode" aria-label="Processor">
+          <option value="auto">Automatic</option>
+          <option value="cpu">CPU</option>
+          <option value="gpu">GPU</option>
+        </select>
+      </div>
+      <article class="card">
+        <b id="timing">Waiting for results</b>
+        <p id="reason"></p>
+        <small id="bytes"></small>
+      </article>
+      <div class="bar">
+        <h2>Locations</h2>
+        <button id="sync">Refresh</button>
+      </div>
+      <label
+        >Find by ID<input id="filter" type="search" inputmode="numeric"
+      /></label>
+      <ul id="list"></ul>
+      <button id="more" hidden>Show more</button>
+    </aside>
+  </main>
+  <script type="module" src="client.mjs"></script>
+</html>

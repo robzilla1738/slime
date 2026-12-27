@@ -320,8 +320,7 @@ pub(super) fn emit_conc_intrinsic(
     options: &CodegenOptions,
     intr: &MirIntrinsic,
     ret_hdr: &str,
-    all_workers: &super::task_failure::Workers,
-    in_worker: bool,
+    workers: super::IntrinsicWorkers<'_>,
 ) -> bool {
     let target = options.target;
     let is_wasm = target == Target::Wasm32;
@@ -720,7 +719,7 @@ pub(super) fn emit_conc_intrinsic(
                 let _ = writeln!(out, "held:");
             }
             let _ = writeln!(out, "  %pay = getelementptr i8, ptr %blk, i64 {pay_off}");
-            let use_worker_cb = !is_wasm && in_worker && all_workers.contains(*callback);
+            let use_worker_cb = !is_wasm && workers.current.is_some() && workers.all.contains(*callback);
             if ret_hdr == "void" {
                 if use_worker_cb {
                     let _ = writeln!(out, "  call void @__slime.worker.{}(ptr %pay, i64 %p1, ptr %worker_failed)", callback.0);
@@ -888,7 +887,7 @@ pub(super) fn emit_conc_intrinsic(
                 );
                 let _ = writeln!(out, "  %res = load {lty}, ptr %outp, align {al}");
                 let _ = writeln!(out, "  ret {ret_hdr} %res");
-            } else if all_workers.contains(*map_leaf) || all_workers.contains(*merge) {
+            } else if workers.all.contains(*map_leaf) || workers.all.contains(*merge) {
                 let _ = writeln!(out, "  %pf_ctx = alloca {{ i64, i32 }}, align 8");
                 let _ = writeln!(out, "  store i64 %p4, ptr %pf_ctx, align 8");
                 let _ = writeln!(out, "  %pf_err_p = getelementptr i8, ptr %pf_ctx, i64 8");
@@ -904,7 +903,7 @@ pub(super) fn emit_conc_intrinsic(
                 let _ = writeln!(out, "  %pf_bad = icmp ne i32 %pf_ec, 0");
                 let _ = writeln!(out, "  br i1 %pf_bad, label %pf_fail, label %pf_ok");
                 let _ = writeln!(out, "pf_fail:");
-                if in_worker {
+                if workers.current.is_some() {
                     let _ = writeln!(out, "  store i32 %pf_ec, ptr %worker_failed");
                     if ret_hdr == "void" {
                         let _ = writeln!(out, "  ret void");

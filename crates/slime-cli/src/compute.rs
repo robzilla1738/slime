@@ -126,7 +126,21 @@ impl Compute {
             .collect::<Vec<_>>()
             .join(" | ");
         let declarations = format!("export type KernelName = {names};\n{types}");
-        for (ext, code) in [("mjs", loader), ("d.mts", declarations)] {
+        // A separate import keeps existing fixed-backend bundles byte-identical.
+        let adaptive = format!(
+            "import {{ loadCompute }} from \"./{js_stem}.compute.mjs\";\n{}",
+            include_str!("../../../runtime/slime-rt-web/slime_adaptive.mjs")
+        );
+        let adaptive_types = format!(
+            "import type {{ KernelName, ComputeOptions }} from \"./{js_stem}.compute.mjs\";\n{}",
+            include_str!("../../../runtime/slime-rt-web/slime_adaptive.d.mts")
+        );
+        for (ext, code) in [
+            ("mjs", loader),
+            ("d.mts", declarations),
+            ("auto.mjs", adaptive),
+            ("auto.d.mts", adaptive_types),
+        ] {
             let path = dir.join(format!("{stem}.compute.{ext}"));
             std::fs::write(&path, code)
                 .map_err(|e| format!("failed to write {}: {e}", path.display()))?;

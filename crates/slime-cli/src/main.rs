@@ -27,6 +27,7 @@ mod native_reuse;
 mod native_values;
 mod native_views;
 mod program_inputs;
+mod portable_case;
 mod prop_test;
 mod replay;
 mod specializations;
@@ -52,6 +53,11 @@ fn main() {
         0
     };
     let res = match cmd {
+        Command::KeepCase { path, expect, out } => portable_case::keep(&path, &expect, &out),
+        Command::TestCase { path, candidate, json } => {
+            v05_cli::request::prove_v007_render(&path, &candidate, None, None, json)
+                .map(|(code, text)| { println!("{text}"); code })
+        }
         Command::Layout {
             file,
             name,

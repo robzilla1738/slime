@@ -182,6 +182,7 @@ impl<'a> Case<'a> {
     }
 }
 
+mod impact;
 mod regression;
 use crate::program_inputs::Source;
 
@@ -618,6 +619,7 @@ impl DiffArgs {
             ("case", text(case.name)),
             ("verdict", text(verdict)),
             ("backend", text("vm")),
+            ("impact", impact::report(&base, &candidate)),
             ("baseline_blake3", text(&base_hash)),
             ("candidate_blake3", text(&candidate_hash)),
             (

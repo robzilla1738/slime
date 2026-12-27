@@ -1,0 +1,27 @@
+# Dispatch scoring and measurement
+
+The [shared Slime package](../../../packages/dispatch_score/src/lib.slime) maps points to integer ranks and compares pairs. Both WebAssembly and WebGPU use those same functions. The GPU scheduler groups 128 ranks at a time, pads the last workgroup by repeating its last valid rank, then reduces group winners until a single 8-byte answer remains. The CPU schedule pairs halves and carries an odd tail unchanged. Both handle an empty input explicitly. The distance sentinel is larger than any valid squared distance, leaving every unsigned 32-bit ID available.
+
+## Run from the repository root
+
+```sh
+apps/dispatch/compute/build.sh
+node apps/dispatch/compute/verify.mjs --gpu
+python3 -B apps/dispatch/compute/measure.py dispatch_cpu target/dispatch-cpu-run
+python3 -B apps/dispatch/compute/measure.py dispatch_apple target/dispatch-apple-run
+node apps/dispatch/compute/compare.mjs target/selection-smoke.json --smoke
+```
+
+Use Node 22+, Python 3.11+ and a built Slime compiler. Set `SLIME_BIN` for a path other than `target/release/slime`. Set `SLIME_TEST_CHROME` outside the default macOS Chrome installation. Omit `--gpu` for CPU-only checks. Each measurement needs a new destination. The Apple profile requires an Apple M5 Max and Chrome WebGPU. Discrete hardware qualification is separate.
+
+## Interface
+
+`createDispatch()` returns a private scheduler. Call `prepare(points)` to pack a validated snapshot, then `await search(snapshot, {x,y,radius}, mode)` on that instance. Replace the snapshot after any point change. Passing a raw array validates and packs on every call. Points have unique unsigned integer IDs, coordinates from 0 to 32767, unsigned capacity and an optional boolean closed flag. Version belongs to the durable reservation protocol. Radius is an integer from 0 to 65535.
+
+The forced modes `cpu` and `gpu` propagate failures. Automatic mode measures each eligible path on real queries, distinguishes uploaded from resident work, and retains an in-memory history per batch size. It uses the CPU for small batches. The reported elapsed time includes waiting, initialization and any fallback. The separate compute time excludes queue delay and setup. Test `loseDevice()` with a real active GPU. A failed forced search rejects. An automatic search can recover on the CPU with its original snapshot. Always call `await destroy()` on completion.
+
+## What the reports cover
+
+The raw benchmark measures prepared snapshots, including the winning rank readback. It records preparation and first-use costs separately, warms 16 searches, then runs the manifest sample count over 16 deterministic queries. The checker independently calculates expected winners and checks the manifest, input and exact bundled module hashes. Keep the full output directory, including the unmodified sample sequence.
+
+The selector comparison uses three independent instances. Forced results never train automatic decisions. The resident case repeats a single snapshot. Streaming alternates two distinct point buffers. Query order is paired by block with randomized backend order. Full mode omits `--smoke` and runs 30 blocks per cell after eight warmups. A separate scalar oracle checks every result, including warmups. Report cells below the 0.025 ms timing floor individually and exclude them from the slowdown ratio gate. A smoke result cannot establish a performance win. These are Dispatch-specific CPU/Wasm and GPU trials. They do not establish native SIMD, multicore, device-energy or cross-hardware results.

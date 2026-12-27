@@ -46,7 +46,7 @@ fn linked_dylibs(bin: &Path) -> Vec<String> {
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .skip(1)
-        .map(|l| l.trim().split_whitespace().next().unwrap_or("").to_owned())
+        .map(|l| l.split_whitespace().next().unwrap_or("").to_owned())
         .filter(|s| !s.is_empty())
         .collect()
 }
@@ -62,7 +62,7 @@ fn merge3_empty_and_cpu_binary_hygiene() {
     .expect("write calc");
     let out_dir = dir.join("out");
     let build = Command::new(slime_bin())
-        .args(["build", src.to_str().unwrap(), "--target", "native", "--release", "--out"])
+        .args(["build", src.to_str().expect("UTF-8 test path"), "--target", "native", "--release", "--out"])
         .arg(&out_dir)
         .output()
         .expect("build calc");
@@ -170,7 +170,7 @@ fn merge3_standalone_native_tcp_server_fragmented_http_and_hygiene() {
     .expect("write http_once.slime");
     let out_dir = dir.join("out");
     let build = Command::new(slime_bin())
-        .args(["build", src.to_str().unwrap(), "--target", "native", "--release", "--out"])
+        .args(["build", src.to_str().expect("UTF-8 test path"), "--target", "native", "--release", "--out"])
         .arg(&out_dir)
         .output()
         .expect("build http_once");
@@ -301,11 +301,11 @@ fn merge3_same_handler_runs_on_memory_and_recorded_offline() {
     // Memory mode + record transcript on VM
     let vm_mem = Command::new(slime_bin())
         .args([
-            "run", src.to_str().unwrap(),
+            "run", src.to_str().expect("UTF-8 test path"),
             "--fn", "handle_once",
             "--backend", "vm",
             "--io-mode", "memory",
-            "--record-io", transcript.to_str().unwrap(),
+            "--record-io", transcript.to_str().expect("UTF-8 test path"),
             "--no-record", "--json",
         ])
         .output()
@@ -317,7 +317,7 @@ fn merge3_same_handler_runs_on_memory_and_recorded_offline() {
     // Same handler on Cranelift JIT in memory mode
     let jit_mem = Command::new(slime_bin())
         .args([
-            "run", src.to_str().unwrap(),
+            "run", src.to_str().expect("UTF-8 test path"),
             "--fn", "handle_once",
             "--backend", "jit",
             "--io-mode", "memory",
@@ -333,11 +333,11 @@ fn merge3_same_handler_runs_on_memory_and_recorded_offline() {
     for backend in ["vm", "jit"] {
         let rec = Command::new(slime_bin())
             .args([
-                "run", src.to_str().unwrap(),
+                "run", src.to_str().expect("UTF-8 test path"),
                 "--fn", "handle_once",
                 "--backend", backend,
                 "--io-mode", "recorded",
-                "--replay-io", transcript.to_str().unwrap(),
+                "--replay-io", transcript.to_str().expect("UTF-8 test path"),
                 "--no-record", "--json",
             ])
             .output()
@@ -350,7 +350,7 @@ fn merge3_same_handler_runs_on_memory_and_recorded_offline() {
     // Same handler under OS mode with NO grants must return PermissionDenied (3 -> 1003)
     let denied = Command::new(slime_bin())
         .args([
-            "run", src.to_str().unwrap(),
+            "run", src.to_str().expect("UTF-8 test path"),
             "--fn", "handle_once",
             "--backend", "vm",
             "--io-mode", "os",
@@ -369,7 +369,7 @@ fn merge3_same_handler_runs_on_memory_and_recorded_offline() {
 fn merge3_native_db_wal_sigkill_durability() {
     let dir = temp_dir("db_kill");
     let db_path = dir.join("durable.db");
-    let db_str = db_path.to_str().unwrap().replace('\\', "/");
+    let db_str = db_path.to_str().expect("UTF-8 test path").replace('\\', "/");
     let writer_src = dir.join("db_writer.slime");
     let reader_src = dir.join("db_reader.slime");
     fs::write(
@@ -457,7 +457,7 @@ fn merge3_native_db_wal_sigkill_durability() {
     let out_dir = dir.join("out");
     for src in [&writer_src, &reader_src] {
         let build = Command::new(slime_bin())
-            .args(["build", src.to_str().unwrap(), "--target", "native", "--release", "--out"])
+            .args(["build", src.to_str().expect("UTF-8 test path"), "--target", "native", "--release", "--out"])
             .arg(&out_dir)
             .output()
             .expect("build db bin");
@@ -543,7 +543,7 @@ fn merge3_net_accept_deadline_parity_vm_jit_native() {
     for backend in ["vm", "jit", "native"] {
         let out = Command::new(slime_bin())
             .args([
-                "run", src.to_str().unwrap(),
+                "run", src.to_str().expect("UTF-8 test path"),
                 "--backend", backend,
                 "--grant-net", "loopback",
                 "--no-record", "--json",
@@ -564,7 +564,7 @@ fn merge3_net_accept_deadline_parity_vm_jit_native() {
 fn merge3_db_deadline_epoch_parity_vm_jit_native() {
     let dir = temp_dir("db_dl");
     let db_path = dir.join("busy.db");
-    let db_str = db_path.to_str().unwrap().replace('\\', "/");
+    let db_str = db_path.to_str().expect("UTF-8 test path").replace('\\', "/");
     let src = dir.join("db_dl.slime");
     fs::write(
         &src,
@@ -609,7 +609,7 @@ fn merge3_db_deadline_epoch_parity_vm_jit_native() {
     for backend in ["vm", "jit", "native"] {
         let out = Command::new(slime_bin())
             .args([
-                "run", src.to_str().unwrap(),
+                "run", src.to_str().expect("UTF-8 test path"),
                 "--backend", backend,
                 "--grant-db", &db_str,
                 "--no-record", "--json",
@@ -624,7 +624,7 @@ fn merge3_db_deadline_epoch_parity_vm_jit_native() {
         );
     }
 
-    let _ = locker.stdin.as_mut().unwrap().write_all(b"\n");
+    let _ = locker.stdin.as_mut().expect("piped lock holder stdin").write_all(b"\n");
     let _ = locker.wait();
     let _ = fs::remove_dir_all(&dir);
 }
@@ -640,7 +640,7 @@ fn merge3_missing_capability_diagnostics() {
         let p = dir.join(name);
         fs::write(&p, src).expect("write");
         let out = Command::new(slime_bin())
-            .args(["check", p.to_str().unwrap(), "--json"])
+            .args(["check", p.to_str().expect("UTF-8 test path"), "--json"])
             .output()
             .expect("check");
         assert!(!out.status.success(), "{name} must fail check");

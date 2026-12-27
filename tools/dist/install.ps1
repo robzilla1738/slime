@@ -1,6 +1,6 @@
 # 1-command Windows PowerShell installer for Slime.
 param(
-    [string]$Version = "0.0.7",
+    [string]$Version = "0.0.8",
     [string]$InstallDir = "$env:LOCALAPPDATA\Slime",
     [string]$BaseUrl = "https://github.com/robzilla1738/slime/releases/download/v$Version"
 )

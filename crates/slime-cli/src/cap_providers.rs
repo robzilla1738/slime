@@ -114,17 +114,22 @@ pub(crate) struct RecordedCaps {
     trace: Vec<RecordedCapCall>,
 }
 
+/// OS resources exist only for a real host.
+pub(crate) struct OsProviders {
+    fs: RootedOsFs,
+    net: OsNet,
+    clock: OsClock,
+    rng: Option<OsRandom>,
+    env: OsEnv,
+    args: OsArgs,
+    db: DbRpcClient,
+}
+
 /// Active runtime host provider suite.
 pub(crate) enum HostCapabilities {
     /// OS providers with explicit narrow grants (ambient `Fs`/`Net`/`Db` denied by default).
     RealOs {
-        fs: RootedOsFs,
-        net: OsNet,
-        clock: OsClock,
-        rng: Option<OsRandom>,
-        env: OsEnv,
-        args: OsArgs,
-        db: DbRpcClient,
+        providers: Box<OsProviders>,
         trace: Vec<RecordedCapCall>,
         io_log: Option<Vec<String>>,
     },
@@ -144,13 +149,15 @@ impl HostCapabilities {
     #[cfg(test)]
     pub(crate) fn real_os() -> Self {
         Self::RealOs {
-            fs: RootedOsFs::denied(),
-            net: OsNet::denied(),
-            clock: OsClock::new(),
-            rng: OsRandom::open().ok(),
-            env: OsEnv,
-            args: OsArgs,
-            db: DbRpcClient::denied(),
+            providers: Box::new(OsProviders {
+                fs: RootedOsFs::denied(),
+                net: OsNet::denied(),
+                clock: OsClock::new(),
+                rng: OsRandom::open().ok(),
+                env: OsEnv,
+                args: OsArgs,
+                db: DbRpcClient::denied(),
+            }),
             trace: Vec::new(),
             io_log: None,
         }
@@ -174,13 +181,15 @@ impl HostCapabilities {
                     None => DbRpcClient::denied(),
                 };
                 Ok(Self::RealOs {
-                    fs,
-                    net,
-                    clock: OsClock::new(),
-                    rng: OsRandom::open().ok(),
-                    env: OsEnv,
-                    args: OsArgs,
-                    db,
+                    providers: Box::new(OsProviders {
+                        fs,
+                        net,
+                        clock: OsClock::new(),
+                        rng: OsRandom::open().ok(),
+                        env: OsEnv,
+                        args: OsArgs,
+                        db,
+                    }),
                     trace: Vec::new(),
                     io_log,
                 })
@@ -321,18 +330,21 @@ impl CapabilityProvider for HostCapabilities {
                     _ => Err(TrapCode::MissingCapability),
                 },
             },
-            Self::RealOs { fs, net, clock, rng, env, args: os_args, db, .. } => match cap {
-                "Fs" => call_fs_handle(fs, method, args),
-                "Net" => call_net_handle(net, clock, true, method, args),
-                "Clock" => call_clock(clock, method, args),
-                "Db" => call_db(db, true, method, args),
-                "Random" => rng.as_mut().map_or(Err(TrapCode::MissingCapability), |r| call_random(r, method)),
-                "Env" => call_env(env, method, args),
-                "Args" => call_args(os_args, method),
-                "Console" => call_console_os(method, args),
-                "Process" => call_process_os(method, args),
-                _ => Err(TrapCode::MissingCapability),
-            },
+            Self::RealOs { providers, .. } => {
+                let OsProviders { fs, net, clock, rng, env, args: os_args, db } = providers.as_mut();
+                match cap {
+                    "Fs" => call_fs_handle(fs, method, args),
+                    "Net" => call_net_handle(net, clock, true, method, args),
+                    "Clock" => call_clock(clock, method, args),
+                    "Db" => call_db(db, true, method, args),
+                    "Random" => rng.as_mut().map_or(Err(TrapCode::MissingCapability), |r| call_random(r, method)),
+                    "Env" => call_env(env, method, args),
+                    "Args" => call_args(os_args, method),
+                    "Console" => call_console_os(method, args),
+                    "Process" => call_process_os(method, args),
+                    _ => Err(TrapCode::MissingCapability),
+                }
+            }
             Self::Memory(m) => match cap {
                 "Fs" => call_fs_mem(&mut m.fs, method, args),
                 "Net" => call_net_mem(&mut m.net, &mut m.clock, method, args),
@@ -648,53 +660,45 @@ fn call_db(db: &mut DbRpcClient, translate_dl: bool, method: &str, args: &[Value
     let push_i32 = |buf: &mut Vec<u8>, v: i32| buf.extend_from_slice(&v.to_le_bytes());
     let rd_u64 = |b: &[u8]| u64::from_le_bytes(b[0..8].try_into().unwrap_or([0; 8]));
     let rd_u32 = |b: &[u8]| u32::from_le_bytes(b[0..4].try_into().unwrap_or([0; 4]));
-    let call_op = |db: &mut DbRpcClient, op: u8, pay: &[u8]| -> Result<(u32, Vec<u8>), Value> {
-        db.call(op, pay).map_err(db_res_err)
-    };
     let res = match method {
         "open" => {
             let p = val_to_bytes(args.first())?;
             push_u64(&mut pay, dl_of(args.get(1))?);
             pay.extend_from_slice(&p);
-            match call_op(db, 1, &pay) {
+            match db.call(1, &pay) {
                 Ok((0, b)) => res_ok(Value::U64(rd_u64(&b))),
-                Ok((rc, _)) => db_res_err(rc),
-                Err(v) => v,
+                Ok((rc, _)) | Err(rc) => db_res_err(rc),
             }
         }
         "dbconn_prepare" => {
             push_u64(&mut pay, val_to_u64(args.first())?);
             pay.extend_from_slice(&val_to_bytes(args.get(1))?);
-            match call_op(db, 2, &pay) {
+            match db.call(2, &pay) {
                 Ok((0, b)) => res_ok(Value::U64(rd_u64(&b))),
-                Ok((rc, _)) => db_res_err(rc),
-                Err(v) => v,
+                Ok((rc, _)) | Err(rc) => db_res_err(rc),
             }
         }
         "dbconn_begin_tx" => {
             push_u64(&mut pay, val_to_u64(args.first())?);
             push_u64(&mut pay, dl_of(args.get(1))?);
-            match call_op(db, 3, &pay) {
+            match db.call(3, &pay) {
                 Ok((0, b)) => res_ok(Value::U64(rd_u64(&b))),
-                Ok((rc, _)) => db_res_err(rc),
-                Err(v) => v,
+                Ok((rc, _)) | Err(rc) => db_res_err(rc),
             }
         }
         "dbconn_set_busy_deadline" => {
             push_u64(&mut pay, val_to_u64(args.first())?);
             push_u64(&mut pay, dl_of(args.get(1))?);
-            match call_op(db, 4, &pay) {
+            match db.call(4, &pay) {
                 Ok((0, _)) => res_ok(Value::Unit),
-                Ok((rc, _)) => db_res_err(rc),
-                Err(v) => v,
+                Ok((rc, _)) | Err(rc) => db_res_err(rc),
             }
         }
         "dbconn_schema_version" => {
             push_u64(&mut pay, val_to_u64(args.first())?);
-            match call_op(db, 5, &pay) {
+            match db.call(5, &pay) {
                 Ok((0, b)) => res_ok(Value::U64(rd_u64(&b))),
-                Ok((rc, _)) => db_res_err(rc),
-                Err(v) => v,
+                Ok((rc, _)) | Err(rc) => db_res_err(rc),
             }
         }
         "dbconn_close" | "dbstmt_finalize" | "dbtx_commit" | "dbtx_rollback" | "dbrows_free" => {
@@ -706,20 +710,18 @@ fn call_db(db: &mut DbRpcClient, translate_dl: bool, method: &str, args: &[Value
                 _ => 24,
             };
             push_u64(&mut pay, val_to_u64(args.first())?);
-            match call_op(db, op, &pay) {
+            match db.call(op, &pay) {
                 Ok((0, _)) => res_ok(Value::Unit),
-                Ok((rc, _)) => db_res_err(rc),
-                Err(v) => v,
+                Ok((rc, _)) | Err(rc) => db_res_err(rc),
             }
         }
         "dbstmt_bind_i64" => {
             push_u64(&mut pay, val_to_u64(args.first())?);
             push_i32(&mut pay, val_to_i64(args.get(1))? as i32);
             pay.extend_from_slice(&val_to_i64(args.get(2))?.to_le_bytes());
-            match call_op(db, 7, &pay) {
+            match db.call(7, &pay) {
                 Ok((0, _)) => res_ok(Value::Unit),
-                Ok((rc, _)) => db_res_err(rc),
-                Err(v) => v,
+                Ok((rc, _)) | Err(rc) => db_res_err(rc),
             }
         }
         "dbstmt_bind_f64" => {
@@ -727,10 +729,9 @@ fn call_db(db: &mut DbRpcClient, translate_dl: bool, method: &str, args: &[Value
             push_i32(&mut pay, val_to_i64(args.get(1))? as i32);
             let Some(Value::F64(f)) = args.get(2) else { return Err(TrapCode::Panic); };
             pay.extend_from_slice(&f.to_le_bytes());
-            match call_op(db, 8, &pay) {
+            match db.call(8, &pay) {
                 Ok((0, _)) => res_ok(Value::Unit),
-                Ok((rc, _)) => db_res_err(rc),
-                Err(v) => v,
+                Ok((rc, _)) | Err(rc) => db_res_err(rc),
             }
         }
         "dbstmt_bind_text" | "dbstmt_bind_blob" => {
@@ -738,35 +739,32 @@ fn call_db(db: &mut DbRpcClient, translate_dl: bool, method: &str, args: &[Value
             push_u64(&mut pay, val_to_u64(args.first())?);
             push_i32(&mut pay, val_to_i64(args.get(1))? as i32);
             pay.extend_from_slice(&val_to_bytes(args.get(2))?);
-            match call_op(db, op, &pay) {
+            match db.call(op, &pay) {
                 Ok((0, _)) => res_ok(Value::Unit),
-                Ok((rc, _)) => db_res_err(rc),
-                Err(v) => v,
+                Ok((rc, _)) | Err(rc) => db_res_err(rc),
             }
         }
         "dbstmt_bind_null" => {
             push_u64(&mut pay, val_to_u64(args.first())?);
             push_i32(&mut pay, val_to_i64(args.get(1))? as i32);
-            match call_op(db, 11, &pay) {
+            match db.call(11, &pay) {
                 Ok((0, _)) => res_ok(Value::Unit),
-                Ok((rc, _)) => db_res_err(rc),
-                Err(v) => v,
+                Ok((rc, _)) | Err(rc) => db_res_err(rc),
             }
         }
         "dbstmt_query" | "dbstmt_exec" => {
             let op = if method == "dbstmt_query" { 12 } else { 13 };
             push_u64(&mut pay, val_to_u64(args.first())?);
             push_u64(&mut pay, dl_of(args.get(1))?);
-            match call_op(db, op, &pay) {
+            match db.call(op, &pay) {
                 Ok((0, b)) => res_ok(Value::U64(rd_u64(&b))),
-                Ok((rc, _)) => db_res_err(rc),
-                Err(v) => v,
+                Ok((rc, _)) | Err(rc) => db_res_err(rc),
             }
         }
         "dbrows_col_count" | "dbrows_row_count" => {
             let op = if method == "dbrows_col_count" { 17 } else { 18 };
             push_u64(&mut pay, val_to_u64(args.first())?);
-            match call_op(db, op, &pay) {
+            match db.call(op, &pay) {
                 Ok((0, b)) => Value::U32(rd_u32(&b)),
                 _ => Value::U32(0),
             }
@@ -774,64 +772,58 @@ fn call_db(db: &mut DbRpcClient, translate_dl: bool, method: &str, args: &[Value
         "dbrows_col_name" => {
             push_u64(&mut pay, val_to_u64(args.first())?);
             push_u32(&mut pay, val_to_u64(args.get(1))? as u32);
-            match call_op(db, 19, &pay) {
+            match db.call(19, &pay) {
                 Ok((0, b)) => res_ok(bytes_to_val(&b)),
-                Ok((rc, _)) => db_res_err(rc),
-                Err(v) => v,
+                Ok((rc, _)) | Err(rc) => db_res_err(rc),
             }
         }
         "dbrows_cell_type" => {
             push_u64(&mut pay, val_to_u64(args.first())?);
             push_u32(&mut pay, val_to_u64(args.get(1))? as u32);
             push_u32(&mut pay, val_to_u64(args.get(2))? as u32);
-            match call_op(db, 20, &pay) {
+            match db.call(20, &pay) {
                 Ok((0, b)) => res_ok(Value::U32(rd_u32(&b))),
-                Ok((rc, _)) => db_res_err(rc),
-                Err(v) => v,
+                Ok((rc, _)) | Err(rc) => db_res_err(rc),
             }
         }
         "dbrows_cell_i64" => {
             push_u64(&mut pay, val_to_u64(args.first())?);
             push_u32(&mut pay, val_to_u64(args.get(1))? as u32);
             push_u32(&mut pay, val_to_u64(args.get(2))? as u32);
-            match call_op(db, 21, &pay) {
+            match db.call(21, &pay) {
                 Ok((0, b)) => res_ok(Value::I64(rd_u64(&b) as i64)),
-                Ok((rc, _)) => db_res_err(rc),
-                Err(v) => v,
+                Ok((rc, _)) | Err(rc) => db_res_err(rc),
             }
         }
         "dbrows_cell_f64" => {
             push_u64(&mut pay, val_to_u64(args.first())?);
             push_u32(&mut pay, val_to_u64(args.get(1))? as u32);
             push_u32(&mut pay, val_to_u64(args.get(2))? as u32);
-            match call_op(db, 22, &pay) {
+            match db.call(22, &pay) {
                 Ok((0, b)) => res_ok(Value::F64(f64::from_bits(rd_u64(&b)))),
-                Ok((rc, _)) => db_res_err(rc),
-                Err(v) => v,
+                Ok((rc, _)) | Err(rc) => db_res_err(rc),
             }
         }
         "dbrows_cell_bytes" => {
             push_u64(&mut pay, val_to_u64(args.first())?);
             push_u32(&mut pay, val_to_u64(args.get(1))? as u32);
             push_u32(&mut pay, val_to_u64(args.get(2))? as u32);
-            match call_op(db, 23, &pay) {
+            match db.call(23, &pay) {
                 Ok((0, b)) => res_ok(bytes_to_val(&b)),
-                Ok((rc, _)) => db_res_err(rc),
-                Err(v) => v,
+                Ok((rc, _)) | Err(rc) => db_res_err(rc),
             }
         }
         "canon_json" => {
             pay.extend_from_slice(&val_to_bytes(args.first())?);
-            match call_op(db, 25, &pay) {
+            match db.call(25, &pay) {
                 Ok((0, b)) => res_ok(bytes_to_val(&b)),
-                Ok((rc, _)) => db_res_err(rc),
-                Err(v) => v,
+                Ok((rc, _)) | Err(rc) => db_res_err(rc),
             }
         }
         "barrier" => res_ok(Value::Unit),
         "dbconn_last_error_detail" => {
             push_u64(&mut pay, val_to_u64(args.first())?);
-            match call_op(db, 26, &pay) {
+            match db.call(26, &pay) {
                 Ok((0, b)) => bytes_to_val(&b),
                 _ => bytes_to_val(b""),
             }
@@ -1100,7 +1092,7 @@ fn to_hex(bytes: &[u8]) -> String {
 }
 
 fn from_hex(s: &str) -> Result<Vec<u8>, String> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return Err("odd hex length in replay transcript".to_owned());
     }
     (0..s.len())
@@ -1301,7 +1293,7 @@ mod tests {
             else { panic!("expected Ok file handle"); };
             let h = p[0].clone();
             assert_eq!(provider.call("Fs", "file_write", &[h.clone(), bytes_to_val(payload)]), Ok(res_ok(Value::U64(payload.len() as u64))));
-            assert_eq!(provider.call("Fs", "file_sync", &[h.clone()]), Ok(res_ok(Value::Unit)));
+            assert_eq!(provider.call("Fs", "file_sync", std::slice::from_ref(&h)), Ok(res_ok(Value::Unit)));
             assert_eq!(provider.call("Fs", "file_close", &[h]), Ok(res_ok(Value::Unit)));
             let Value::Enum { variant: 0, payload: p2, .. } =
                 provider.call("Fs", "open", &[bytes_to_val(b"src.txt"), Value::U32(1)]).expect("reopen")

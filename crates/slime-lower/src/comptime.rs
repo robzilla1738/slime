@@ -62,73 +62,71 @@ impl MirLowerCtx<'_> {
         ) = (kind, &target.kind)
         {
             if args.is_empty() {
-                if let Some(ComptimeValue::Variant { ty: enum_ty, index: vi, .. }) =
+                if let Some(ComptimeValue::Variant { ty: Ty::Named(enum_did, ref enum_args), index: vi, .. }) =
                     self.comptime_bindings.get(parent_lid).cloned()
                 {
-                    if let Ty::Named(enum_did, ref enum_args) = enum_ty {
-                        if let Some(vdef) = self
-                            .hir
-                            .enums
-                            .get(&enum_did)
-                            .and_then(|e| e.variants.get(vi as usize))
-                        {
-                            let items: Vec<ComptimeValue> = match &vdef.kind {
-                                HirVariantKind::Unit => Vec::new(),
-                                HirVariantKind::Tuple(ts) => ts
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(i, t)| {
-                                        let fty = slime_check::ty::subst_ty(
-                                            &slime_check::resolve_hir_type(self.hir, t),
-                                            enum_args,
-                                        );
-                                        self.make_field_item(i.to_string(), i, Some(vi), &fty, Vec::new())
-                                    })
-                                    .collect(),
-                                HirVariantKind::Struct(fs) => fs
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(i, f)| {
-                                        let fty = slime_check::ty::subst_ty(
-                                            &slime_check::resolve_hir_type(self.hir, &f.ty),
-                                            enum_args,
-                                        );
-                                        self.make_field_item(
-                                            f.name.clone(),
-                                            i,
-                                            Some(vi),
-                                            &fty,
-                                            collect_attrs(&f.attrs),
-                                        )
-                                    })
-                                    .collect(),
-                            };
-                            self.comptime_fuel_used = self.comptime_fuel_used.saturating_add(items.len());
-                            if self.comptime_fuel_used > COMPTIME_FUEL {
-                                self.diagnostics.push(
-                                    Diagnostic::error(format!(
-                                        "comptime reflection exceeded fuel limit ({COMPTIME_FUEL} steps)"
-                                    ))
-                                    .with_code("E0313")
-                                    .with_primary(target.span, "too many reflected fields/variants"),
-                                );
-                                return Operand::Const(ConstValue::Unit);
-                            }
-                            let prev = self.comptime_bindings.remove(&binder);
-                            for item in items {
-                                self.comptime_bindings.insert(binder, item);
-                                let _ = self.lower_block(bc, body);
-                                if bc.terminated {
-                                    break;
-                                }
-                            }
-                            if let Some(old) = prev {
-                                self.comptime_bindings.insert(binder, old);
-                            } else {
-                                self.comptime_bindings.remove(&binder);
-                            }
+                    if let Some(vdef) = self
+                        .hir
+                        .enums
+                        .get(&enum_did)
+                        .and_then(|e| e.variants.get(vi as usize))
+                    {
+                        let items: Vec<ComptimeValue> = match &vdef.kind {
+                            HirVariantKind::Unit => Vec::new(),
+                            HirVariantKind::Tuple(ts) => ts
+                                .iter()
+                                .enumerate()
+                                .map(|(i, t)| {
+                                    let fty = slime_check::ty::subst_ty(
+                                        &slime_check::resolve_hir_type(self.hir, t),
+                                        enum_args,
+                                    );
+                                    self.make_field_item(i.to_string(), i, Some(vi), &fty, Vec::new())
+                                })
+                                .collect(),
+                            HirVariantKind::Struct(fs) => fs
+                                .iter()
+                                .enumerate()
+                                .map(|(i, f)| {
+                                    let fty = slime_check::ty::subst_ty(
+                                        &slime_check::resolve_hir_type(self.hir, &f.ty),
+                                        enum_args,
+                                    );
+                                    self.make_field_item(
+                                        f.name.clone(),
+                                        i,
+                                        Some(vi),
+                                        &fty,
+                                        collect_attrs(&f.attrs),
+                                    )
+                                })
+                                .collect(),
+                        };
+                        self.comptime_fuel_used = self.comptime_fuel_used.saturating_add(items.len());
+                        if self.comptime_fuel_used > COMPTIME_FUEL {
+                            self.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "comptime reflection exceeded fuel limit ({COMPTIME_FUEL} steps)"
+                                ))
+                                .with_code("E0313")
+                                .with_primary(target.span, "too many reflected fields/variants"),
+                            );
                             return Operand::Const(ConstValue::Unit);
                         }
+                        let prev = self.comptime_bindings.remove(&binder);
+                        for item in items {
+                            self.comptime_bindings.insert(binder, item);
+                            let _ = self.lower_block(bc, body);
+                            if bc.terminated {
+                                break;
+                            }
+                        }
+                        if let Some(old) = prev {
+                            self.comptime_bindings.insert(binder, old);
+                        } else {
+                            self.comptime_bindings.remove(&binder);
+                        }
+                        return Operand::Const(ConstValue::Unit);
                     }
                 }
             }
@@ -537,7 +535,7 @@ impl MirLowerCtx<'_> {
             }
             Ty::Array(elem, Some(slime_check::ConstLen::Value(len))) => {
                 let m_elem = self.lower_checked_ty(elem);
-                let mut ops = Vec::with_capacity(*len as usize);
+                let mut ops = Vec::with_capacity(*len);
                 for _ in 0..*len {
                     ops.push(self.build_default_operand(bc, elem, span, seen)?);
                 }

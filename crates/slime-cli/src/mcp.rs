@@ -83,7 +83,7 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "slime_prove",
-        description: "Check a candidate offline against a .slimerun recording and optional contract/expectation. Refuses live I/O self-grants and contract edits.",
+        description: "Check a candidate offline against a .slimerun recording or a .slimecase containing a reviewed contract. Refuses live I/O self-grants and contract edits.",
         schema_json: r#"{"type":"object","properties":{"path":{"type":"string"},"candidate":{"type":"string"},"source":{"type":"string"},"original":{"type":"string"},"expect":{"type":"string"},"emit_test":{"type":"string"},"sims":{"type":"integer","minimum":0},"continue_sim":{"type":"boolean"}},"required":["path"]}"#,
         handler: tool_prove,
     },
@@ -463,6 +463,14 @@ fn tool_prove(args: &JsonValue) -> Result<(String, bool), String> {
         return Ok(refused);
     }
     let path = req_str(args, "path")?;
+    if path.ends_with(".slimecase") {
+        let candidate = req_str(args, "candidate")?;
+        if args.get("expect").is_some() || args.get("emit_test").is_some() {
+            return Err("a retained case already contains its contract".into());
+        }
+        let (code, text) = crate::v05_cli::request::prove_v007_render(path, candidate, None, None, true)?;
+        return Ok((text, code != 0));
+    }
     if crate::v05_cli::request::is_slimerun02_file(path) {
         let candidate = args
             .get("candidate")

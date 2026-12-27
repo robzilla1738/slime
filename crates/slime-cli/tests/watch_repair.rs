@@ -1,7 +1,7 @@
 //! A resident package checker must agree with a fresh check after caller repairs.
 use slime_lsp::json::{parse_json, JsonValue};
 use std::fs;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -465,26 +465,41 @@ fn check_staggered_callers(name: &str, split: bool) {
         ("repair", ", 4i32", &[][..]),
         ("undo", "", &missing[..]),
     ] {
+        // Keep unrelated disk I/O out of the timed writer. Opening a file or
+        // writing the cold oracle can itself exceed the single-file quiet
+        // period under heavy load. No live bytes change during preparation.
+        let mut edits = Vec::new();
         for i in 0..CALLERS {
-            if split && (i == 0 || i == CALLERS / 2) {
-                let path = checks.root.join(format!("watch/app/src/item_{i}.slime"));
+            let path = format!("app/src/item_{i}.slime");
+            let text = caller(i, suffix);
+            fs::write(checks.root.join("cold").join(&path), &text).expect("cold caller");
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .open(checks.root.join("watch").join(path))
+                .expect("open live caller");
+            edits.push((file, text));
+        }
+        for (i, (file, text)) in edits.iter_mut().enumerate() {
+            if split && (i <= 1 || i == CALLERS / 2) {
+                file.set_len(0).expect("truncate caller");
                 if i == 0 {
-                    fs::write(path, "").expect("truncate first caller");
                     std::thread::sleep(Duration::from_millis(20));
                 } else {
-                    fs::write(path, "use rates.*\n").expect("start staggered write");
+                    file.write_all(b"use rates.*\n").expect("start staggered write");
                 }
             }
             // One longer write stalls an established stream of edits.
             // The complete rewrite spans more than one polling interval.
             if i != 0 {
-                let gap = if i == CALLERS / 2 { 185 } else { 22 };
+                // The split second caller may share a snapshot with the
+                // first complete one. Exercise both that boundary and a
+                // later stall after multiple callers have advanced.
+                let gap = if i == CALLERS / 2 || (split && i == 1) { 185 } else { 22 };
                 std::thread::sleep(Duration::from_millis(gap));
             }
-            for dir in ["cold", "watch"] {
-                let path = checks.root.join(format!("{dir}/app/src/item_{i}.slime"));
-                fs::write(path, caller(i, suffix)).expect("staggered edit");
-            }
+            file.rewind().expect("rewind caller");
+            file.set_len(0).expect("truncate before rewrite");
+            file.write_all(text.as_bytes()).expect("staggered edit");
         }
         let (revision, incremental) = checks.check(step, None, codes);
         assert!(incremental, "{step}");

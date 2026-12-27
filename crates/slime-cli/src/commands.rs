@@ -43,7 +43,7 @@ use crate::cartridge::{
     build_web_worklet_cartridge, build_windows_msvc_cartridge, load_size_report_any,
     rewrite_weak_trap_ir,
 };
-use crate::templates::ProjectTemplate;
+use crate::templates::{ProjectTemplate, Scaffold};
 
 /// Parameters passed to [`cmd_build`].
 pub struct BuildRequest<'a> {
@@ -576,7 +576,7 @@ fn find_repo_bundler() -> Option<PathBuf> {
 }
 
 /// `slime new <name> [--template app|game|lib]`
-pub fn cmd_new(name: &str, template: ProjectTemplate) -> Result<i32, String> {
+pub fn cmd_new(name: &str, scaffold: Scaffold) -> Result<i32, String> {
     if name.trim().is_empty() || name.contains('/') || name.contains('\\') || name == ".." {
         return Err(format!("invalid project name `{name}`"));
     }
@@ -584,6 +584,26 @@ pub fn cmd_new(name: &str, template: ProjectTemplate) -> Result<i32, String> {
     if dir.exists() {
         return Err(format!("directory `{name}` already exists"));
     }
+    let Scaffold::Project(template) = scaffold else {
+        let root = resource_root();
+        let files = include_str!("../../../apps/dispatch/example.files");
+        let sources = files.lines().map(|rel| {
+            let content = fs::read(root.join(rel))
+                .map_err(|e| format!("missing Dispatch resource {rel}: {e}"))?;
+            Ok((dir.join(rel), content))
+        }).collect::<Result<Vec<_>, String>>()?;
+        fs::create_dir(dir).map_err(|e| format!("cannot create {name}: {e}"))?;
+        for (path, bytes) in sources {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        fs::write(dir.join(".gitignore"), "/target/\n/apps/dispatch/compute/generated/\n")
+            .map_err(|e| e.to_string())?;
+        println!("Created {name}. Run bash apps/dispatch/start.sh from that directory.");
+        return Ok(0);
+    };
     fs::create_dir_all(dir).map_err(|e| format!("failed to create `{name}`: {e}"))?;
     fs::write(dir.join("slime.toml"), template.manifest(name))
         .map_err(|e| format!("failed to write slime.toml: {e}"))?;
@@ -1005,9 +1025,11 @@ pub fn cmd_run(
                             &target_name
                         };
                         match crate::v05_cli::request::record_service_run_if_enabled(
-                            mode,
-                            record_policy_opt,
-                            record_out_opt,
+                            crate::v05_cli::request::ServiceRecording {
+                                mode,
+                                policy_path: record_policy_opt,
+                                out_path: record_out_opt,
+                            },
                             file,
                             handler_fn,
                             &mir,
@@ -1153,9 +1175,11 @@ pub fn cmd_run(
         };
         let is_failed = val_str != "0" && target_name == "main" && ret_ty == MirType::I32;
         crate::v05_cli::request::record_service_run_if_enabled(
-            mode,
-            record_policy_opt,
-            record_out_opt,
+            crate::v05_cli::request::ServiceRecording {
+                mode,
+                policy_path: record_policy_opt,
+                out_path: record_out_opt,
+            },
             file,
             handler_fn,
             &mir,

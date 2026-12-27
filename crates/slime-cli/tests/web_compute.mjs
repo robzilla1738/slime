@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { loadMaps } from "./maps.mjs";
 import { loadCompute } from "./maps.compute.mjs";
+import { loadAdaptiveCompute } from "./maps.compute.auto.mjs";
 
 const wasm = readFileSync("maps.wasm");
 const { instance } = await WebAssembly.instantiate(readFileSync("plain/maps.wasm"));
@@ -42,6 +43,30 @@ await assert.rejects(scale.run(1, x), /input views/);
 await assert.rejects(loadCompute("missing", { wasm }), /Unknown/);
 await assert.rejects(loadCompute("scale", { backend: "gpu", wasm }), /unavailable/);
 scale.destroy();
+await assert.rejects(loadAdaptiveCompute("scale", { wasm, maxReadbackBytes:-1 }), /limit/);
+const capped = await loadAdaptiveCompute("scale", { wasm, minGpuCount:0, maxReadbackBytes:11 });
+const beforeRequests = requests;
+for (let i = 0; i < 2; i++) {
+  const output = await capped.run(3, x, y);
+  assert.deepEqual([...new Float32Array(output.buffer)], [-4,15,12]);
+  assert.equal(capped.lastDecision.reason, "readback limit");
+  assert.equal(capped.lastDecision.readbackBytes, 0);
+}
+assert.equal(requests, beforeRequests);
+capped.destroy();
+const adaptive = await loadAdaptiveCompute("scale", { wasm, minGpuCount:1 });
+assert.equal(adaptive.lastDecision, null);
+const firstRun = adaptive.run(3, x, y);
+await assert.rejects(adaptive.run(3, x, y), /busy/);
+await firstRun;
+assert.equal(adaptive.lastDecision.reason,"CPU calibration");
+await adaptive.run(3, x, y);
+assert.match(adaptive.lastDecision.reason,/unavailable/);
+assert.equal(adaptive.lastDecision.backend,"cpu");
+await assert.rejects(adaptive.run(3, x), /input views/);
+assert.equal(adaptive.lastDecision, null);
+adaptive.destroy();
+await assert.rejects(adaptive.run(3,x,y), /destroyed/);
 await assert.rejects(scale.run(1, x, y), /destroyed/);
 
 const adjust = await loadCompute("adjust", { wasm: await WebAssembly.compile(wasm) });
@@ -470,6 +495,17 @@ async function browserTest() {
   const device = kernel.device;
   if (kernel.backend !== "gpu") throw Error("expected WebGPU");
   await checkRecords(kernel);
+  const { loadAdaptiveCompute } = await import("./maps.compute.auto.mjs");
+  const chooser = await loadAdaptiveCompute("scale", {device,minGpuCount:1});
+  for (const reason of ["CPU calibration", "GPU calibration", "measured cost"]) {
+    const out = await chooser.runSteps(3, 2, new Float32Array([1,2,3]), new Float32Array([2,3,4]));
+    const decision = chooser.lastDecision;
+    if (String(new Float32Array(out.buffer)) !== "4,18,48" || decision.reason !== reason
+        || decision.readbackBytes !== (decision.backend === "gpu" ? 12 : 0)) {
+      throw Error("adaptive steps " + JSON.stringify(decision));
+    }
+  }
+  chooser.destroy();
   const integers = await checkIntegerLanes(loadCompute,{backend:"gpu",device});
   const lanes = await checkLanes(loadCompute,{backend:"gpu",device});
   const division = await checkDivision(loadCompute,{backend:"gpu",device});
@@ -564,6 +600,8 @@ if (process.env.SLIME_TEST_CHROME) {
   const files = new Map([
     ["/", ["text/html", html]],
     ["/maps.compute.mjs", ["text/javascript", readFileSync("maps.compute.mjs")]],
+    ["/maps.compute.auto.mjs", ["text/javascript", readFileSync("maps.compute.auto.mjs")]],
+    ["/maps.wasm", ["application/wasm", wasm]],
     ["/maps.wgsl", ["text/plain", readFileSync("maps.wgsl")]],
   ]);
   const { promise, resolve, reject } = Promise.withResolvers();

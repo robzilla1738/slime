@@ -600,7 +600,6 @@ impl ClockFlow {
         rvalue: &Rvalue,
         tail: &[u32],
         dest: &Place,
-        ty: &Type,
     ) -> Option<Rvalue> {
         // A shared borrow freezes the selected callbacks for its lifetime.
         // A mutable borrow reborrows the shadow slot so writes update the owner.
@@ -620,7 +619,7 @@ impl ClockFlow {
         if !matches!(rvalue, Rvalue::Aggregate { kind: AggregateKind::Array(_), .. }) {
             return Some(Rvalue::Use(shadow(values.first()?)?));
         }
-        let mut array = ty;
+        let mut array = &module.functions[caller.index()].locals[dest.local.index()].ty;
         for _ in &dest.projections {
             let Type::Array(element, _) = array else { return None };
             array = element;
@@ -716,9 +715,8 @@ impl ClockFlow {
         }
         for i in 0..module.functions.len() {
             let fid = module.functions[i].id;
-            let block_count = module.functions[i].blocks.len();
-            for bi in 0..block_count {
-                let stmts = std::mem::take(&mut module.functions[i].blocks[bi].stmts);
+            for block in &mut module.functions[i].blocks {
+                let stmts = std::mem::take(&mut block.stmts);
                 let mut new_stmts = Vec::with_capacity(stmts.len());
                 for stmt in stmts {
                     if let Statement::Assign { place, rvalue, span } = &stmt {
@@ -755,7 +753,7 @@ impl ClockFlow {
                     }
                     new_stmts.push(stmt);
                 }
-                module.functions[i].blocks[bi].stmts = new_stmts;
+                block.stmts = new_stmts;
             }
         }
         for i in 0..module.functions.len() {
@@ -928,11 +926,11 @@ impl ClockFlow {
                             let prefix = route(place, &[]).ok_or(*span)?;
                             for (fields, &dst) in routes {
                                 let Some(tail) = fields.strip_prefix(prefix.as_slice()) else { continue };
-                                let dst_ty = module.functions[fi].locals[dst.index()].ty.clone();
+                                let dst_ty = &module.functions[fi].locals[dst.index()].ty;
                                 let keep_deref = matches!(dst_ty, Type::Ref { mutable: true, .. });
                                 let dest = indexed(dst, place, keep_deref);
                                 let value = self.shadow_value(
-                                    &shadows, module, fid, rvalue, tail, &dest, &dst_ty,
+                                    &shadows, module, fid, rvalue, tail, &dest,
                                 ).ok_or(*span)?;
                                 new_stmts.push(Statement::Assign { place: dest, rvalue: value, span: *span });
                             }

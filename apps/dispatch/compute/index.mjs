@@ -1,0 +1,326 @@
+import { loadCompute, wasm, wgsl } from "./generated/kernel.mjs";
+
+const INVALID = 0xffffffff;
+function uint(value, max, name) {
+  if (!Number.isInteger(value) || value < 0 || value > max)
+    throw new RangeError(name);
+  return value;
+}
+
+// Snapshot before yielding so mutation or device loss cannot change the query.
+function pack(points) {
+  const packed = new Uint32Array(points.length * 5);
+  const ids = new Set();
+  let i = 0;
+  for (const p of points) {
+    if (ids.has(p.id)) throw new RangeError("Duplicate point ID");
+    ids.add(p.id);
+    packed[i++] = uint(p.id, INVALID, "id");
+    packed[i++] = uint(p.x, 32767, "point.x");
+    packed[i++] = uint(p.y, 32767, "point.y");
+    packed[i++] = uint(p.capacity, INVALID, "capacity");
+    if (p.closed !== undefined && typeof p.closed !== "boolean")
+      throw new TypeError("closed");
+    packed[i++] = p.closed ? 1 : 0;
+  }
+  return packed;
+}
+
+async function reduceCPU(score, best, points, uniform) {
+  let n = points.length / 5;
+  let input = new Uint32Array(n * 2);
+  let output = new Uint32Array(Math.ceil(n / 2) * 2);
+  await score.runInto(input, n, points, uniform);
+  while (n > 1) {
+    const pairs = Math.floor(n / 2);
+    await best.runInto(output, pairs, input, input.subarray(2 * pairs));
+    if (n % 2) output.set(input.subarray(2 * (n - 1), 2 * n), 2 * pairs);
+    [input, output] = [output, input];
+    n = Math.ceil(n / 2);
+  }
+  return input.subarray(0, 2);
+}
+
+// The generated Slime function owns the ordering. The workgroup only
+// schedules pairs. Repeating the first rank to pad a tail is idempotent.
+const tree = `
+@group(0) @binding(0) var<storage, read> ranks: array<Rank>;
+@group(0) @binding(1) var<storage, read_write> winners: array<Rank>;
+var<workgroup> scratch: array<Rank, 128>;
+@compute @workgroup_size(128)
+fn reduce(@builtin(local_invocation_index) lane: u32,
+          @builtin(global_invocation_id) gid: vec3u,
+          @builtin(workgroup_id) group: vec3u) {
+    scratch[lane] = ranks[min(gid.x, arrayLength(&ranks) - 1u)];
+    for (var stride = 64u; stride > 0u; stride >>= 1u) {
+        workgroupBarrier();
+        if (lane < stride) {
+            scratch[lane] = best_element(scratch[lane], scratch[lane + stride]);
+        }
+    }
+    if (lane == 0u) { winners[group.x] = scratch[0]; }
+}`;
+
+async function createGPU() {
+  const score = await loadCompute("score", { backend: "gpu", wgsl });
+  const device = score.device;
+  let pipeline;
+  try {
+    pipeline = await device.createComputePipelineAsync({
+      layout: "auto",
+      compute: {
+        module: device.createShaderModule({ code: wgsl + tree }),
+        entryPoint: "reduce",
+      },
+    });
+  } catch (error) {
+    score.destroy();
+    throw error;
+  }
+  const usage = GPUBufferUsage;
+  let resident = null;
+  let lost = false;
+  device.lost.then(() => {
+    lost = true;
+  });
+  function contains(data) {
+    return (
+      !lost &&
+      resident?.snapshot?.length === data.length &&
+      (resident.snapshot === data ||
+        data.every((v, i) => v === resident.snapshot[i]))
+    );
+  }
+  function allocate(n) {
+    const buffers = [];
+    function makeBuffer(size, flags) {
+      const buffer = device.createBuffer({ size, usage: flags });
+      buffers.push(buffer);
+      return buffer;
+    }
+    const points = makeBuffer(n * 20, usage.STORAGE | usage.COPY_DST);
+    const query = makeBuffer(16, usage.UNIFORM | usage.COPY_DST);
+    const readback = makeBuffer(8, usage.MAP_READ | usage.COPY_DST);
+    let ranks = makeBuffer(n * 8, usage.STORAGE | usage.COPY_SRC);
+    const map = score.bindGPU(n, ranks, points, query);
+    const passes = [];
+    while (n > 1) {
+      n = Math.ceil(n / 128);
+      const winners = makeBuffer(n * 8, usage.STORAGE | usage.COPY_SRC);
+      const group = device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: ranks } },
+          { binding: 1, resource: { buffer: winners } },
+        ],
+      });
+      passes.push({ group, n });
+      ranks = winners;
+    }
+    return {
+      points,
+      query,
+      readback,
+      map,
+      passes,
+      ranks,
+      destroy() {
+        map.destroy();
+        for (const buffer of buffers) buffer.destroy();
+      },
+    };
+  }
+  async function run(data, uniform, transfers) {
+    const fresh = resident?.points.size !== data.byteLength;
+    if (fresh) {
+      resident?.destroy();
+      resident = allocate(data.length / 5);
+      transfers.uploadBytes += 4; // bindGPU initializes the element count.
+    }
+    const { points, query, map, passes, ranks, readback } = resident;
+    if (fresh || !contains(data)) {
+      device.queue.writeBuffer(points, 0, data);
+      transfers.uploadBytes += data.byteLength;
+      resident.snapshot = data;
+    }
+    device.queue.writeBuffer(query, 0, uniform);
+    transfers.uploadBytes += uniform.byteLength;
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginComputePass();
+    map.dispatch(pass);
+    pass.setPipeline(pipeline);
+    for (const { group, n } of passes) {
+      pass.setBindGroup(0, group);
+      pass.dispatchWorkgroups(n);
+    }
+    pass.end();
+    encoder.copyBufferToBuffer(ranks, 0, readback, 0, 8);
+    device.queue.submit([encoder.finish()]);
+    await readback.mapAsync(GPUMapMode.READ);
+    transfers.readbackBytes += 8;
+    try {
+      return new Uint32Array(readback.getMappedRange().slice(0));
+    } finally {
+      readback.unmap();
+    }
+  }
+  return {
+    contains,
+    loseDevice() {
+      lost = true;
+      device.destroy();
+    },
+    async run(data, uniform, transfers) {
+      if (lost) throw Error("WebGPU device lost");
+      device.pushErrorScope("validation");
+      try {
+        return await run(data, uniform, transfers);
+      } finally {
+        const issue = await device.popErrorScope();
+        if (issue) throw Error(issue.message);
+        if (lost) throw Error("WebGPU device lost");
+      }
+    },
+    destroy() {
+      resident?.destroy();
+      score.destroy();
+    },
+  };
+}
+
+export async function createDispatch() {
+  const score = await loadCompute("score", { backend: "cpu", wasm });
+  const best = await loadCompute("best", { backend: "cpu", wasm });
+  let gpu,
+    destroyed = false,
+    queue = Promise.resolve();
+  const snapshots = new WeakMap();
+  const timings = new Map();
+  let retryAfter = 0;
+  async function execute(data, uniform, mode, start) {
+    if (destroyed) throw Error("Dispatch destroyed");
+    const transfers = { uploadBytes: 0, readbackBytes: 0 };
+    const n = data.length / 5;
+    const bucket =
+      Math.ceil(Math.log2(n)) + (gpu?.contains(data) ? ":resident" : ":upload");
+    if (!timings.has(bucket)) timings.set(bucket, {});
+    const samples = timings.get(bucket);
+    const prediction = {
+      cpuMs: samples.cpu ?? null,
+      gpuMs: samples.gpu ?? null,
+      bucket,
+    };
+    let reason = "forced";
+    let backend = mode;
+    if (mode === "auto") {
+      if (!globalThis.navigator?.gpu || n < 4096) {
+        backend = "cpu";
+        reason = n < 4096 ? "small batch" : "WebGPU unavailable";
+      } else if (performance.now() < retryAfter) {
+        backend = "cpu";
+        reason = "GPU recovery cooldown";
+      } else if (samples.cpu === undefined || samples.gpu === undefined) {
+        backend = samples.cpu === undefined ? "cpu" : "gpu";
+        reason = "calibration";
+      } else {
+        const threshold = samples.last === "gpu" ? 1.1 : 0.9;
+        backend = samples.gpu < samples.cpu * threshold ? "gpu" : "cpu";
+        reason = "measured batch cost";
+      }
+    }
+    let rank;
+    let started = performance.now();
+    let calibrating = false;
+    if (backend === "gpu") {
+      try {
+        if (!gpu) {
+          gpu = await createGPU();
+          // Device setup is reported to users, but costs only the first call.
+          started = performance.now();
+          calibrating = true;
+        }
+        rank = await gpu.run(data, uniform, transfers);
+        retryAfter = 0;
+      } catch (error) {
+        gpu?.destroy();
+        gpu = null;
+        timings.clear();
+        retryAfter = performance.now() + 1000;
+        started = performance.now();
+        if (mode === "gpu") throw error;
+        backend = "cpu";
+        reason = "GPU fallback: " + error.message;
+      }
+    }
+    if (backend === "cpu") rank = await reduceCPU(score, best, data, uniform);
+    if (destroyed) throw Error("Dispatch destroyed");
+    const elapsedMs = performance.now() - start;
+    const computeMs = performance.now() - started;
+    samples[backend] =
+      samples[backend] === undefined
+        ? computeMs
+        : samples[backend] * 0.75 + computeMs * 0.25;
+    samples.last = backend;
+    const [distance, id] = rank;
+    return {
+      id: distance === INVALID ? null : id,
+      distanceSquared: distance === INVALID ? null : distance,
+      backend,
+      elapsedMs,
+      computeMs,
+      initializedGPU: calibrating,
+      prediction,
+      reason,
+      ...transfers,
+    };
+  }
+  return {
+    prepare(points) {
+      if (destroyed) throw Error("Dispatch destroyed");
+      const handle = Object.freeze({ length: points.length });
+      snapshots.set(handle, pack(points));
+      return handle;
+    },
+    loseDevice() {
+      if (destroyed || !gpu) return false;
+      gpu.loseDevice();
+      timings.clear();
+      return true;
+    },
+    async search(points, query, mode = "auto") {
+      if (!["auto", "cpu", "gpu"].includes(mode))
+        throw Error("Unsupported mode");
+      const start = performance.now();
+      const uniform = new Uint32Array([
+        uint(query.x, 32767, "x"),
+        uint(query.y, 32767, "y"),
+        uint(query.radius, 65535, "radius") ** 2,
+        0,
+      ]);
+      const data = snapshots.get(points) ?? pack(points);
+      if (!data.length) {
+        if (destroyed) throw Error("Dispatch destroyed");
+        return {
+          id: null,
+          distanceSquared: null,
+          backend: "none",
+          elapsedMs: performance.now() - start,
+          reason: "empty input",
+          uploadBytes: 0,
+          readbackBytes: 0,
+        };
+      }
+      const result = queue.then(() => execute(data, uniform, mode, start));
+      queue = result.catch(() => {});
+      return result;
+    },
+    destroy() {
+      destroyed = true;
+      return queue.then(() => {
+        gpu?.destroy();
+        score.destroy();
+        best.destroy();
+      });
+    },
+  };
+}

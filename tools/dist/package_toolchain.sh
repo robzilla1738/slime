@@ -154,6 +154,7 @@ JS
     echo "ISOLATED_COMPUTE: PASS"
   fi
   if [ "$mode" = "--verify-preview" ]; then
+    bash "$repo/tools/dist/verify-dispatch.sh" "$bin"
     node "$repo/bench/v06/test-plan.mjs" "$bin"
     for check in editions replay w7; do
       node "$repo/tools/dist/verify_$check.mjs" "$bin"

@@ -162,7 +162,7 @@ fn unified_v007_service_template_cli_mcp_and_full_proof_contract_matrix() {
     let prove_case = |name: &str, src: &str, expect_arg: Option<&str>, exit: i32, verdict: &str, code: &str| -> JsonValue {
         let f = dir.path().join(format!("{name}.slime"));
         fs::write(&f, src).expect("write candidate");
-        let mut args = vec!["prove", "retry.slimerun", "--candidate", f.to_str().unwrap(), "--json"];
+        let mut args = vec!["prove", "retry.slimerun", "--candidate", f.to_str().expect("UTF-8 test path"), "--json"];
         if let Some(exp) = expect_arg {
             args.extend(["--expect", exp]);
         }
@@ -185,6 +185,23 @@ fn unified_v007_service_template_cli_mcp_and_full_proof_contract_matrix() {
     );
     assert_ne!(extra_charge_src, good_src);
     let extra_j = prove_case("extra_charge", &extra_charge_src, Some("shop/order.contract"), 1, "fail", "E_DURABLE_MISMATCH");
+    let keep = ["keep", "retry.slimerun", "--expect", "shop/order.contract", "--out", "retry.slimecase"];
+    run_cli(dir.path(), &keep, 0);
+    // A second export must never overwrite a reviewed regression.
+    run_cli(dir.path(), &keep, 1);
+    for (candidate, status, verdict) in [
+        ("self_with_contract.slime", 0, "pass"),
+        ("extra_charge.slime", 1, "fail"),
+    ] {
+        let (text, _) = run_cli(dir.path(), &["test", "retry.slimecase", "--offline", "--candidate", candidate, "--json"], status);
+        assert_eq!(parse_json(&text).expect("case JSON").get("verdict").and_then(JsonValue::as_str), Some(verdict));
+    }
+    let mut corrupt = fs::read(dir.path().join("retry.slimecase")).expect("case");
+    corrupt[50] ^= 1;
+    fs::write(dir.path().join("broken.slimecase"), corrupt).expect("corrupt fixture");
+    let (_, error) = run_cli(dir.path(), &["test", "broken.slimecase", "--offline", "--candidate", "self_with_contract.slime"], 1);
+    assert!(error.contains("integrity check failed"));
+
     let extra_str = format!("{extra_j:?}");
     assert!(extra_str.contains("12000") && extra_str.contains("7500"), "must pinpoint 12000 vs 7500: {extra_str}");
     assert_eq!(extra_j.get("request_id").and_then(JsonValue::as_str), Some("A_retry"));
@@ -228,7 +245,7 @@ fn unified_v007_service_template_cli_mcp_and_full_proof_contract_matrix() {
     // 6a: Unknown schema in contract.
     let bad_schema = dir.path().join("bad_schema.contract");
     fs::write(&bad_schema, "schema_id = \"unknown_v99\"\nschema_version = 99\n").expect("write");
-    prove_case("bad_schema_case", &good_src, Some(bad_schema.to_str().unwrap()), 4, "inconclusive", "E_INCONCLUSIVE_UNKNOWN_SCHEMA");
+    prove_case("bad_schema_case", &good_src, Some(bad_schema.to_str().expect("UTF-8 test path")), 4, "inconclusive", "E_INCONCLUSIVE_UNKNOWN_SCHEMA");
 
     // 6b: Unsupported effect (wrong handler signature).
     prove_case(
@@ -247,7 +264,7 @@ fn unified_v007_service_template_cli_mcp_and_full_proof_contract_matrix() {
     fs::write(&red_path, red_arch.encode().expect("encode red")).expect("write red");
     let (red_out, _) = run_cli(
         dir.path(),
-        &["prove", red_path.to_str().unwrap(), "--candidate", "shop", "--expect", "shop/order.contract", "--json"],
+        &["prove", red_path.to_str().expect("UTF-8 test path"), "--candidate", "shop", "--expect", "shop/order.contract", "--json"],
         4,
     );
     assert!(red_out.contains("E_INCONCLUSIVE_REDACTION_GAP"), "{red_out}");
@@ -261,7 +278,7 @@ fn unified_v007_service_template_cli_mcp_and_full_proof_contract_matrix() {
     fs::write(&miss_path, miss_arch.encode().expect("encode miss")).expect("write miss");
     let (miss_out, _) = run_cli(
         dir.path(),
-        &["prove", miss_path.to_str().unwrap(), "--candidate", "shop", "--expect", "shop/order.contract", "--json"],
+        &["prove", miss_path.to_str().expect("UTF-8 test path"), "--candidate", "shop", "--expect", "shop/order.contract", "--json"],
         4,
     );
     assert!(miss_out.contains("E_INCONCLUSIVE_MISSING_INPUT"), "{miss_out}");
@@ -287,7 +304,7 @@ fn unified_v007_service_template_cli_mcp_and_full_proof_contract_matrix() {
     fs::write(&gap_path, gap_rec.finish().encode().expect("encode gap")).expect("write gap");
     let (gap_out, _) = run_cli(
         dir.path(),
-        &["prove", gap_path.to_str().unwrap(), "--candidate", "shop", "--expect", "shop/order.contract", "--json"],
+        &["prove", gap_path.to_str().expect("UTF-8 test path"), "--candidate", "shop", "--expect", "shop/order.contract", "--json"],
         4,
     );
     assert!(gap_out.contains("E_INCONCLUSIVE_SCHEDULE_GAP"), "{gap_out}");
@@ -323,7 +340,7 @@ fn unified_v007_service_template_cli_mcp_and_full_proof_contract_matrix() {
             "--expect",
             "shop/order.contract",
             "--emit-test",
-            emitted.to_str().unwrap(),
+            emitted.to_str().expect("UTF-8 test path"),
             "--json",
         ],
         0,
@@ -361,11 +378,11 @@ fn unified_v007_service_template_cli_mcp_and_full_proof_contract_matrix() {
             "prove",
             "retry.slimerun",
             "--candidate",
-            dir.path().join("extra_charge.slime").to_str().unwrap(),
+            dir.path().join("extra_charge.slime").to_str().expect("UTF-8 test path"),
             "--expect",
             "shop/order.contract",
             "--emit-test",
-            emitted_bad.to_str().unwrap(),
+            emitted_bad.to_str().expect("UTF-8 test path"),
             "--json",
         ],
         1,
@@ -380,7 +397,7 @@ fn unified_v007_service_template_cli_mcp_and_full_proof_contract_matrix() {
     let no_exp_emit = dir.path().join("should_not_exist_no_exp.slime");
     let (ne_out, _) = run_cli(
         dir.path(),
-        &["prove", "retry.slimerun", "--candidate", "shop", "--emit-test", no_exp_emit.to_str().unwrap(), "--json"],
+        &["prove", "retry.slimerun", "--candidate", "shop", "--emit-test", no_exp_emit.to_str().expect("UTF-8 test path"), "--json"],
         4,
     );
     assert!(ne_out.contains("E_INCONCLUSIVE_MISSING_INPUT"), "{ne_out}");
@@ -388,7 +405,7 @@ fn unified_v007_service_template_cli_mcp_and_full_proof_contract_matrix() {
     let inc_emit = dir.path().join("should_not_exist_inc.slime");
     run_cli(
         dir.path(),
-        &["prove", miss_path.to_str().unwrap(), "--candidate", "shop", "--expect", "shop/order.contract", "--emit-test", inc_emit.to_str().unwrap(), "--json"],
+        &["prove", miss_path.to_str().expect("UTF-8 test path"), "--candidate", "shop", "--expect", "shop/order.contract", "--emit-test", inc_emit.to_str().expect("UTF-8 test path"), "--json"],
         4,
     );
     assert!(!inc_emit.exists(), "inconclusive prove must NOT emit a fabricated test");
@@ -398,8 +415,8 @@ fn unified_v007_service_template_cli_mcp_and_full_proof_contract_matrix() {
     let red_pol = dir.path().join("narrow.toml");
     fs::write(&red_pol, "mode = \"all\"\n[redaction]\nallow_fields = [\"qty\", \"unit_cents\", \"company\", \"discard\"]\n").expect("write");
     let narrow_run = dir.path().join("narrow.slimerun");
-    run_cli(dir.path(), &["run", "shop", "--record", "all", "--record-policy", red_pol.to_str().unwrap(), "--record-out", narrow_run.to_str().unwrap()], 0);
-    let (nr_out, _) = run_cli(dir.path(), &["prove", narrow_run.to_str().unwrap(), "--candidate", "shop", "--expect", "shop/order.contract", "--json"], 4);
+    run_cli(dir.path(), &["run", "shop", "--record", "all", "--record-policy", red_pol.to_str().expect("UTF-8 test path"), "--record-out", narrow_run.to_str().expect("UTF-8 test path")], 0);
+    let (nr_out, _) = run_cli(dir.path(), &["prove", narrow_run.to_str().expect("UTF-8 test path"), "--candidate", "shop", "--expect", "shop/order.contract", "--json"], 4);
     assert!(nr_out.contains("E_INCONCLUSIVE_REDACTION_GAP"), "{nr_out}");
 
     // - Non-integer `qty` -> exit 4 E_INCONCLUSIVE_MISSING_INPUT
@@ -409,7 +426,7 @@ fn unified_v007_service_template_cli_mcp_and_full_proof_contract_matrix() {
     }
     let bad_qty_path = dir.path().join("bad_qty.slimerun");
     fs::write(&bad_qty_path, bad_qty_arch.encode().expect("encode")).expect("write");
-    let (bq_out, _) = run_cli(dir.path(), &["prove", bad_qty_path.to_str().unwrap(), "--candidate", "shop", "--expect", "shop/order.contract", "--json"], 4);
+    let (bq_out, _) = run_cli(dir.path(), &["prove", bad_qty_path.to_str().expect("UTF-8 test path"), "--candidate", "shop", "--expect", "shop/order.contract", "--json"], 4);
     assert!(bq_out.contains("E_INCONCLUSIVE_MISSING_INPUT"), "{bq_out}");
 
     // - Wrong `receipt_stock` on retry (`replay_stock = stock`, 5 instead of 7) -> exit 1 E_RESPONSE_MISMATCH
@@ -429,7 +446,7 @@ fn unified_v007_service_template_cli_mcp_and_full_proof_contract_matrix() {
     assert_ne!(imp_c, base_c);
     let imp_path = dir.path().join("impossible.contract");
     fs::write(&imp_path, &imp_c).expect("write impossible.contract");
-    prove_case("impossible_invariant", &good_src, Some(imp_path.to_str().unwrap()), 1, "fail", "E_DURABLE_MISMATCH");
+    prove_case("impossible_invariant", &good_src, Some(imp_path.to_str().expect("UTF-8 test path")), 1, "fail", "E_DURABLE_MISMATCH");
 
     // - Unsupported invariant syntax MUST fail strictly at parse time (never silently skipped)!
     let unk_c = base_c.replace("\"stock >= 0\"", "\"magic_unicorn_holds\"");
@@ -437,7 +454,7 @@ fn unified_v007_service_template_cli_mcp_and_full_proof_contract_matrix() {
     fs::write(&unk_path, &unk_c).expect("write unknown_inv.contract");
     let (_, unk_err) = run_cli(
         dir.path(),
-        &["prove", "retry.slimerun", "--candidate", "shop", "--expect", unk_path.to_str().unwrap(), "--json"],
+        &["prove", "retry.slimerun", "--candidate", "shop", "--expect", unk_path.to_str().expect("UTF-8 test path"), "--json"],
         1,
     );
     assert!(unk_err.contains("unsupported invariant"), "{unk_err}");
@@ -464,12 +481,12 @@ fn unified_v007_service_template_cli_mcp_and_full_proof_contract_matrix() {
     torn_bytes.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef, 0x00]);
     let torn_path = dir.path().join("torn.slimerun");
     fs::write(&torn_path, torn_bytes).expect("write torn");
-    run_cli(dir.path(), &["prove", torn_path.to_str().unwrap(), "--candidate", "shop", "--expect", "shop/order.contract", "--json"], 4);
-    run_cli(dir.path(), &["rewind", torn_path.to_str().unwrap(), "--at", "end", "--json"], 4);
+    run_cli(dir.path(), &["prove", torn_path.to_str().expect("UTF-8 test path"), "--candidate", "shop", "--expect", "shop/order.contract", "--json"], 4);
+    run_cli(dir.path(), &["rewind", torn_path.to_str().expect("UTF-8 test path"), "--at", "end", "--json"], 4);
 
     // - Unknown `format_version: 99` -> exit 4 JSON `E_INCONCLUSIVE_UNKNOWN_SCHEMA` on prove & rewind!
-    let hdr_len = u32::from_le_bytes(raw_arch[8..12].try_into().unwrap()) as usize;
-    let hdr_str = std::str::from_utf8(&raw_arch[20..20 + hdr_len]).unwrap().replace("\"format_version\":2", "\"format_version\":99");
+    let hdr_len = u32::from_le_bytes(raw_arch[8..12].try_into().expect("recording header length")) as usize;
+    let hdr_str = std::str::from_utf8(&raw_arch[20..20 + hdr_len]).expect("UTF-8 recording header").replace("\"format_version\":2", "\"format_version\":99");
     let hdr_b = hdr_str.as_bytes();
     let mut fnv = 0xcbf29ce484222325u64;
     for &b in hdr_b {
@@ -483,17 +500,16 @@ fn unified_v007_service_template_cli_mcp_and_full_proof_contract_matrix() {
     v99.extend_from_slice(hdr_b);
     let v99_path = dir.path().join("v99.slimerun");
     fs::write(&v99_path, v99).expect("write v99");
-    let (v99p, _) = run_cli(dir.path(), &["prove", v99_path.to_str().unwrap(), "--candidate", "shop", "--json"], 4);
+    let (v99p, _) = run_cli(dir.path(), &["prove", v99_path.to_str().expect("UTF-8 test path"), "--candidate", "shop", "--json"], 4);
     assert!(v99p.contains("E_INCONCLUSIVE_UNKNOWN_SCHEMA"), "{v99p}");
-    let (v99r, _) = run_cli(dir.path(), &["rewind", v99_path.to_str().unwrap(), "--json"], 4);
+    let (v99r, _) = run_cli(dir.path(), &["rewind", v99_path.to_str().expect("UTF-8 test path"), "--json"], 4);
     assert!(v99r.contains("E_INCONCLUSIVE_UNKNOWN_SCHEMA"), "{v99r}");
 
     // - Double-close (`1, 2`) and close-without-open (`0, 1`) -> exit 1 E_LEAKED_HANDLE!
     let dbl_close = good_src.replace("handles_closed: 1i64,", "handles_closed: 2i64,");
     prove_case("dbl_close", &dbl_close, Some("shop/order.contract"), 1, "fail", "E_LEAKED_HANDLE");
     let close_unopened = good_src
-        .replace("handles_opened: 1i64,", "handles_opened: 0i64,")
-        .replace("handles_closed: 1i64,", "handles_closed: 1i64,");
+        .replace("handles_opened: 1i64,", "handles_opened: 0i64,");
     prove_case("close_unopened", &close_unopened, Some("shop/order.contract"), 1, "fail", "E_LEAKED_HANDLE");
 
     // - `--emit-test` MUST refuse overwriting `contract.readonly_digests` fixtures!
@@ -507,7 +523,7 @@ fn unified_v007_service_template_cli_mcp_and_full_proof_contract_matrix() {
     let ro_contract = dir.path().join("ro.contract");
     fs::write(
         &ro_contract,
-        format!("{base_contract}\n[readonly_digests]\n\"{}\" = \"{fix_sha}\"\n", esc(fixture.to_str().unwrap())),
+        format!("{base_contract}\n[readonly_digests]\n\"{}\" = \"{fix_sha}\"\n", esc(fixture.to_str().expect("UTF-8 test path"))),
     )
     .expect("write ro contract");
     let (ro_out, _) = run_cli(
@@ -518,9 +534,9 @@ fn unified_v007_service_template_cli_mcp_and_full_proof_contract_matrix() {
             "--candidate",
             "shop",
             "--expect",
-            ro_contract.to_str().unwrap(),
+            ro_contract.to_str().expect("UTF-8 test path"),
             "--emit-test",
-            fixture.to_str().unwrap(),
+            fixture.to_str().expect("UTF-8 test path"),
             "--json",
         ],
         1,
@@ -532,15 +548,15 @@ fn unified_v007_service_template_cli_mcp_and_full_proof_contract_matrix() {
     let calc = dir.path().join("calc.slime");
     fs::write(&calc, "pub fn add(a: i32, b: i32) -> i32 { a + b }\npub fn main() -> i32 { add(1, 2) }\n").expect("write calc");
     let calc_run = dir.path().join("calc.slimerun");
-    let (_, calc_err) = run_cli(dir.path(), &["run", calc.to_str().unwrap(), "--record", "all", "--record-out", calc_run.to_str().unwrap()], 1);
+    let (_, calc_err) = run_cli(dir.path(), &["run", calc.to_str().expect("UTF-8 test path"), "--record", "all", "--record-out", calc_run.to_str().expect("UTF-8 test path")], 1);
     assert!(calc_err.contains("E_INCONCLUSIVE_UNSUPPORTED_EFFECT"), "{calc_err}");
     assert!(!calc_run.exists());
 
     // 7. MCP parity & hard refusal checks (EXACT same engine as CLI, incl. non-bool forbidden flags!).
-    let retry_s = esc(retry_path.to_str().unwrap());
-    let shop_s = esc(shop.to_str().unwrap());
-    let contract_s = esc(shop.join("order.contract").to_str().unwrap());
-    let extra_s = esc(dir.path().join("extra_charge.slime").to_str().unwrap());
+    let retry_s = esc(retry_path.to_str().expect("UTF-8 test path"));
+    let shop_s = esc(shop.to_str().expect("UTF-8 test path"));
+    let contract_s = esc(shop.join("order.contract").to_str().expect("UTF-8 test path"));
+    let extra_s = esc(dir.path().join("extra_charge.slime").to_str().expect("UTF-8 test path"));
     let replies = mcp_call(&[
         r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#.into(),
         format!(r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"slime_rewind","arguments":{{"path":"{retry_s}","request":"A","at":"commit","step_back":1}}}}}}"#),
@@ -558,7 +574,7 @@ fn unified_v007_service_template_cli_mcp_and_full_proof_contract_matrix() {
     let get_text = |r: &JsonValue| -> (bool, String) {
         let res = r.get("result").expect("result");
         let err = matches!(res.get("isError"), Some(JsonValue::Bool(true)));
-        let txt = res.get("content").unwrap().as_array().unwrap()[0].get("text").unwrap().as_str().unwrap().to_owned();
+        let txt = res.get("content").and_then(JsonValue::as_array).and_then(|items| items.first()).and_then(|item| item.get("text")).and_then(JsonValue::as_str).expect("MCP text response").to_owned();
         (err, txt)
     };
     let (e2, t2) = get_text(&replies[1]);

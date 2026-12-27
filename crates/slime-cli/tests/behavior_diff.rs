@@ -293,3 +293,14 @@ fn reduction_retains_approved_transitions_and_the_first_unapproved_observation()
     let replay = fixture.check(&saved, &[], 1, "needs_review");
     assert_eq!(report.get("first_review"), replay.get("first_review"));
 }
+
+#[test]
+fn impact_tracks_callers_even_when_observed_result_is_unchanged() {
+    let base = "pub fn inner() -> u32 { 1u32 }
+pub fn outer() -> u32 { inner() }";
+    let f = Fixture::new("impact", base, &base.replace("1u32", "1u32 + 0u32"));
+    let report = f.check("case v1 impact\nwatch result\nstep check outer\n", &[], 0, "equivalent_observations");
+    let impact = report.get("impact").expect("impact");
+    assert!(impact.get("affected").expect("callers").to_json_string().contains("outer"));
+    assert_eq!(impact.get("can_skip_tests"), Some(&Json::Bool(false)));
+}

@@ -7,6 +7,7 @@ pub mod clock;
 pub mod codec;
 pub mod error;
 pub mod mini_json;
+pub mod native_lifecycle;
 pub mod policy;
 pub mod prop;
 pub mod provider;

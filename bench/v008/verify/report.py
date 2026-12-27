@@ -1,0 +1,111 @@
+"""Check raw Dispatch measurements against the pinned profile and independent oracle."""
+import argparse
+import hashlib
+import json
+import math
+from pathlib import Path
+import sys
+import tomllib
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from oracle.dispatch import winner, uint
+
+MANIFEST = Path(__file__).resolve().parents[1] / "manifest.toml"
+
+
+def unique(items):
+    result = {}
+    for key, value in items:
+        if key in result:
+            raise ValueError(f"duplicate field {key}")
+        result[key] = value
+    return result
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def evaluate(config, evidence, points):
+    if set(config) != {"profile", "backend", "input_points", "observations", "limits"}:
+        raise ValueError("invalid workload")
+    limits = config["limits"]
+    if not limits or limits.keys() - {"steady_p99_ms", "result_readback_bytes", "upload_bytes"}:
+        raise ValueError("unknown or empty budget")
+    for limit in limits.values():
+        if type(limit) not in (float, int) or not math.isfinite(limit) or limit < 0:
+            raise ValueError("invalid budget")
+    if evidence["profile"] != config["profile"] or len(points) != config["input_points"]:
+        raise ValueError("profile or input size mismatch")
+    samples = evidence["samples"]
+    if type(samples) is not list or len(samples) != uint(config["observations"]) or not samples:
+        raise ValueError("incomplete measurement series")
+    missing, failures, durations = set(), [], []
+    metrics = {}
+    expected = {}
+    for i, row in enumerate(samples):
+        if uint(row["sequence"]) != i:
+            raise ValueError("reordered or duplicate observation")
+        if row["backend"] != config["backend"]:
+            failures.append(f"sample {i} ran on {row['backend']}")
+        q = row["query"]
+        key = tuple(uint(q[k], 65535 if k == "radius" else 32767) for k in ("x", "y", "radius"))
+        if key not in expected:
+            expected[key] = winner(points, q)
+        actual = row["id"]
+        if actual is not None:
+            uint(actual)
+        if actual != expected[key]:
+            failures.append(f"sample {i} expected {expected[key]}, got {actual}")
+        for name in limits:
+            field = "elapsed_ms" if name == "steady_p99_ms" else name
+            value = row.get(field)
+            if value is None:
+                missing.add(field)
+            elif field == "elapsed_ms":
+                if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+                    raise ValueError("invalid duration")
+                durations.append(value)
+            else:
+                metrics[name] = max(metrics.get(name, 0), uint(value, 2**53-1))
+    if len(durations) == len(samples):
+        metrics["steady_p99_ms"] = sorted(durations)[math.ceil(.99 * len(samples))-1]
+    for name, observed in metrics.items():
+        if observed > limits[name]:
+            failures.append(f"{name} {observed} exceeds {limits[name]}")
+    return dict(verdict="fail" if failures else "inconclusive" if missing else "pass",
+                samples=len(samples), metrics=metrics, missing=sorted(missing), failures=failures)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("workload")
+    for name in ("points", "artifact", "evidence"):
+        parser.add_argument(name, type=Path)
+    parser.add_argument("--revision", required=True)
+    args = parser.parse_args()
+    try:
+        manifest = MANIFEST.read_bytes()
+        policy = tomllib.loads(manifest.decode())
+        if policy["version"] != 1:
+            raise ValueError("unsupported budget version")
+        raw = args.evidence.read_bytes()
+        data = json.loads(raw, object_pairs_hook=unique)
+        points = args.points.read_bytes()
+        pins = dict(revision=args.revision, workload=args.workload,
+                    manifest_sha256=digest(manifest), input_sha256=digest(points),
+                    artifact_sha256=digest(args.artifact.read_bytes()))
+        for k, v in pins.items():
+            if data[k] != v:
+                raise ValueError(f"stale or mismatched {k}")
+        report = evaluate(policy["workloads"][args.workload], data,
+                          json.loads(points, object_pairs_hook=unique))
+        report.update(**pins, evidence_sha256=digest(raw))
+    except (ValueError, TypeError, KeyError, OSError, OverflowError) as exc:
+        report = dict(verdict="error", detail=str(exc))
+    print(json.dumps(report, indent=2, allow_nan=False))
+    return {"pass": 0, "fail": 1, "error": 2, "inconclusive": 4}[report["verdict"]]
+
+
+if __name__ == "__main__":
+    sys.exit(main())

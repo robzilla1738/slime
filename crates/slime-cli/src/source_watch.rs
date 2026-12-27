@@ -20,6 +20,8 @@ pub(crate) const SETTLE_TIME: Duration = Duration::from_millis(1);
 pub(crate) struct Inputs {
     pub(crate) files: Snapshot,
     pub(crate) source_workers: usize,
+    #[cfg(target_os = "macos")]
+    directories: macos::Directories,
     #[cfg(unix)]
     handles: BTreeMap<PathBuf, std::sync::Mutex<Arc<SourceHandle>>>,
     assets: BTreeMap<PathBuf, slime_check::EmbedRequest>,
@@ -362,8 +364,13 @@ impl Inputs {
             .iter()
             .map(|(path, root)| (path.as_path(), root.as_ref()))
             .collect();
-        slime_pkg::ResolvedPackage::visit_source_roots(
+        #[cfg(target_os = "macos")]
+        let list = |path: &Path| self.directories.read(path, self.files.len());
+        #[cfg(not(target_os = "macos"))]
+        let list = |_: &Path| None;
+        slime_pkg::ResolvedPackage::visit_source_roots_with(
             self.roots.values().map(PathBuf::as_path),
+            list,
             |root, result| match result {
                 // Descendant directories were reached without following
                 // symlinks. Only the starting directory needs resolution.
@@ -916,5 +923,23 @@ fn parallel_snapshot_matches_disk_across_replacements_and_membership_changes() {
     let manifest = root.join("pkg4/slime.toml");
     fs::write(&manifest, "[package]\n# changed\n").expect("manifest edit");
     expected.insert(manifest, Some(blake3::hash(b"[package]\n# changed\n")));
+    compare(&mut inputs, &expected);
+
+    // Replace the directory itself while its old file and directory handles
+    // remain live. No pre-existing name changed contents. Only a fresh
+    // enumeration of the new directory can observe this extra module.
+    let current = root.join("pkg2");
+    let old = root.join(".old-pkg2");
+    fs::rename(&current, &old).expect("detach old package");
+    fs::create_dir_all(current.join("src")).expect("replacement directory");
+    for file in ["lib.slime", "slime.toml"] {
+        fs::copy(old.join(file), current.join(file)).expect("same bytes");
+    }
+    let new = current.join("src/new.slime");
+    fs::write(&new, "// new module").expect("nested source");
+    expected.insert(new.clone(), Some(blake3::hash(b"// new module")));
+    compare(&mut inputs, &expected);
+    fs::rename(&new, current.join(".hidden.slime")).expect("hide module");
+    expected.remove(&new);
     compare(&mut inputs, &expected);
 }

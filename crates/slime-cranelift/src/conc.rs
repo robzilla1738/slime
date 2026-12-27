@@ -454,7 +454,7 @@ pub(super) extern "C" fn rt_chan_try_send_owned(
             if n > 0 && with_bytes_mut(rej_ptr, n, |dst| dst.copy_from_slice(&item[..n])).is_none() {
                 return TrapCode::Panic as u32;
             }
-            return write_raw_u32(out, (-1i32) as u32).then_some(0).unwrap_or(TrapCode::Panic as u32);
+            return if write_raw_u32(out, (-1i32) as u32) { 0 } else { TrapCode::Panic as u32 };
         }
         let entry = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
         let Some((ch, notify)) = entry else { return TrapCode::StaleHandle as u32 };

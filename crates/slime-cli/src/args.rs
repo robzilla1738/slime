@@ -1,6 +1,6 @@
 //! Zero-dependency CLI argument parsing for the `slime` toolchain binary.
 
-use crate::templates::ProjectTemplate;
+use crate::templates::{ProjectTemplate, Scaffold};
 use crate::test_plan::Mode;
 
 /// Execution backend selected for `slime run`.
@@ -47,6 +47,10 @@ pub enum BuildTarget {
 /// Parsed top-level CLI command.
 #[derive(Clone, Debug)]
 pub enum Command {
+    /// Bundle an explicit contract and a request recording.
+    KeepCase { path: String, expect: String, out: String },
+    /// Evaluate a retained case with an explicitly chosen candidate.
+    TestCase { path: String, candidate: String, json: bool },
     /// Plan required CI checks without executing any job.
     Ci(crate::ci::CiArgs),
     /// Inspect a source type.
@@ -83,12 +87,12 @@ pub enum Command {
         /// Client package directory.
         client: String,
     },
-    /// `slime new <name> [--template app|game|lib|service]`
+    /// `slime new <name> [--template app|game|lib|service|dispatch]`
     New {
         /// Project directory and package name.
         name: String,
         /// Scaffold template kind.
-        template: ProjectTemplate,
+        template: Scaffold,
     },
     /// `slime check <file|pkg> [--locked] [--offline] [--watch [--stdin]] [--json]`
     Check {
@@ -474,6 +478,24 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         return Ok(Command::Help);
     };
     let rest = &args[1..];
+    if sub == "keep" && rest.windows(2).any(|p| p[0] == "--out" && p[1].ends_with(".slimecase")) {
+        return match rest {
+            [path, exp, expect, flag, out] if exp == "--expect" && flag == "--out" && path.ends_with(".slimerun") =>
+                Ok(Command::KeepCase { path: path.clone(), expect: expect.clone(), out: out.clone() }),
+            _ => Err("usage: slime keep RUN.slimerun --expect CONTRACT --out TEST.slimecase".into()),
+        };
+    }
+    if sub == "test" && rest.first().is_some_and(|s| s.ends_with(".slimecase")) {
+        let (opts, json) = match rest.split_last() {
+            Some((last, opts)) if last == "--json" => (opts, true),
+            _ => (rest, false),
+        };
+        return match opts {
+            [path, offline, flag, candidate] if offline == "--offline" && flag == "--candidate" =>
+                Ok(Command::TestCase { path: path.clone(), candidate: candidate.clone(), json }),
+            _ => Err("usage: slime test TEST.slimecase --offline --candidate PATH [--json]".into()),
+        };
+    }
 
     if matches!(rest, [flag] if flag == "-h" || flag == "--help") {
         let prefix = format!("  {sub} ");
@@ -541,14 +563,14 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
 
 fn parse_new(args: &[String]) -> Result<Command, String> {
     let mut name = None;
-    let mut template = ProjectTemplate::App;
+    let mut template = Scaffold::Project(ProjectTemplate::App);
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--template" | "-t" => {
                 let raw = next_arg(args, &mut i, "--template")?;
-                template = ProjectTemplate::parse(&raw)
-                    .ok_or_else(|| format!("unknown template `{raw}` (expected app|game|lib|service)"))?;
+                template = Scaffold::parse(&raw)
+                    .ok_or_else(|| format!("unknown template `{raw}` (expected app|game|lib|service|dispatch)"))?;
             }
             a if a.starts_with('-') => return Err(format!("unknown option `{a}` for `slime new`")),
             pos => {
@@ -1527,7 +1549,7 @@ Usage: slime <command> [options]
 
 Commands:
   vendor <package> --into <client>               Install a pinned source package offline
-  new <name> [--template app|game|lib|service]   Scaffold a new Slime project
+  new <name> [--template app|game|lib|service|dispatch]   Scaffold a new Slime project
   map [--sig] [--path DIR] [glob] [--json]       List packages, files, AST items, and signatures
   explain <E0xxx|E_*|topic> [--json]             Explain a compiler error code or language topic
   explain --list [--json]                        List all error codes and documentation topics
@@ -1552,6 +1574,7 @@ Commands:
   fmt <file|dir|slime.toml> [--check] [--json]   Format file or package canonically (or verify)
   run <file|pkg> [--record off|failed|all] [--record-policy TOML] [--record-out PATH] [--record-clock] [--fn F] [--arg T:V] [--backend vm|jit|native] [--jit-verify] [--json]
                                                  Compile and execute a Slime function (recording defaults to off)
+  test TEST.slimecase --offline --candidate PATH [--json]
   test <file|pkg> [--sims N] [--watch] [--plan|--reuse|--all [--fresh]] [--filter PAT] [--backend vm|jit] [--jit-verify] [--gpu-oracle]
                   [--fuzz-cases N] [--seed S] [--locked] [--offline] [--json]
                                                  Run tests in VM/JIT, GPU oracle, and `forall` properties
@@ -1586,6 +1609,7 @@ Commands:
                                                  Branch from tick N onto edited code & trace diff
   compare <orig> <edited> --tape T [--after N] [--observe F] [--json]
                                                  Diff baseline vs edited outcome over a `.tape`
+  keep RUN.slimerun --expect CONTRACT --out TEST.slimecase
   keep <orig> --tape T --candidate C --after N --out OUT.slime [--observe F]
                                                  Emit a runnable `.slime` regression test
   keep --replay <token> [--file PATH] [--name NAME] [--out OUT.slime | --stdout]

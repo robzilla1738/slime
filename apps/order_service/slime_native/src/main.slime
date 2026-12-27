@@ -1661,18 +1661,17 @@ fn step_conn(
         if shutting_down {
             should_close = true
         } else {
-            let mut rtmp = [0u8; 4096]
-            let avail = in_stride - in_len[slot]
+            // Limit each read to the free tail of this connection's input slot.
+            let cur = in_len[slot]
+            let avail = in_stride - cur
             if avail > 0usize {
                 let cap = if avail < 4096usize { avail } else { 4096usize }
-                match st.read(rtmp[0usize..cap], 0u64) {
+                let start = ibase + cur
+                match st.read(in_buf[start..(start + cap)], 0u64) {
                     Ok(n) => {
                         if n == 0usize {
                             should_close = true
                         } else {
-                            let cur = in_len[slot]
-                            let mut i = 0usize
-                            while i < n { in_buf[ibase + cur + i] = rtmp[i]; i = i + 1usize }
                             in_len[slot] = cur + n
                             progress[0] = 1u32
                         }

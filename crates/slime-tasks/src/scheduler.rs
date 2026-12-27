@@ -58,6 +58,8 @@ struct ScopeState {
     tasks: Vec<TaskId>,
 }
 
+type TimerCallback = Arc<dyn Fn(u64) + Send + Sync>;
+
 struct PoolShared {
     next_task_id: AtomicU64,
     next_scope_id: AtomicU64,
@@ -69,7 +71,7 @@ struct PoolShared {
     next_worker: AtomicU64,
     tasks: Vec<Mutex<BTreeMap<u64, TaskEntry>>>,
     scopes: Mutex<BTreeMap<u64, ScopeState>>,
-    timers: Mutex<std::collections::BTreeMap<(u64, u64), Arc<dyn Fn(u64) + Send + Sync>>>,
+    timers: Mutex<BTreeMap<(u64, u64), TimerCallback>>,
     timer_index: Mutex<std::collections::HashMap<u64, u64>>,
     notify_gen: AtomicU64,
     waiters: AtomicUsize,
@@ -121,7 +123,7 @@ impl PoolShared {
         }
     }
 
-    fn register_timer(&self, deadline_ns: u64, cb: Arc<dyn Fn(u64) + Send + Sync>) -> u64 {
+    fn register_timer(&self, deadline_ns: u64, cb: TimerCallback) -> u64 {
         let id = self.next_timer_id.fetch_add(1, Ordering::Relaxed);
         {
             let mut idx = self.timer_index.lock().unwrap_or_else(|e| e.into_inner());
@@ -142,7 +144,7 @@ impl PoolShared {
     }
 
     fn fire_expired_timers(&self, now_ns: u64) -> usize {
-        let due: Vec<(u64, Arc<dyn Fn(u64) + Send + Sync>)> = {
+        let due: Vec<(u64, TimerCallback)> = {
             let mut idx = self.timer_index.lock().unwrap_or_else(|e| e.into_inner());
             let mut timers = self.timers.lock().unwrap_or_else(|e| e.into_inner());
             let mut due = Vec::new();

@@ -77,6 +77,16 @@ impl ResolvedPackage {
     /// hidden directory, a symlink or target still needs its own traversal.
     pub fn visit_source_roots<'a>(
         roots: impl IntoIterator<Item = &'a Path>,
+        visit: impl FnMut(&'a Path, Result<Vec<PathBuf>, String>),
+    ) {
+        Self::visit_source_roots_with(roots, |_| None, visit)
+    }
+
+    /// Use a resident directory reader when available. Returning None at
+    /// any directory falls back to ordinary filesystem enumeration.
+    pub fn visit_source_roots_with<'a>(
+        roots: impl IntoIterator<Item = &'a Path>,
+        mut list: impl FnMut(&Path) -> Option<Vec<(std::ffi::OsString, crate::SourceKind)>>,
         mut visit: impl FnMut(&'a Path, Result<Vec<PathBuf>, String>),
     ) {
         let mut pending: BTreeSet<_> = roots.into_iter().collect();
@@ -87,7 +97,7 @@ impl ResolvedPackage {
                 if let Some(&nested) = pending.get(dir) {
                     covered.push(nested);
                 }
-            });
+            }, &mut list);
             visit(root, result.map(|()| {
                 for nested in covered {
                     pending.remove(nested);

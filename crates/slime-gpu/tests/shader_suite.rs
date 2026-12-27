@@ -1730,10 +1730,10 @@ fn structured_uniform_layout_pack_unpack_and_mat2_ranges() {
         layout.live_ranges,
         [0..4, 16..20, 32..36, 48..52, 64..76, 80..88, 96..104, 112..116]
     );
-    assert_eq!(bundle.element_ranges(0, 0).unwrap(), layout.live_ranges);
+    assert_eq!(bundle.element_ranges(0, 0).expect("first element ranges"), layout.live_ranges);
     let packed: Vec<u8> = (1u32..=12).flat_map(|v| (v as f32).to_ne_bytes()).collect();
-    let gpu = layout.pack(&packed).unwrap();
+    let gpu = layout.pack(&packed).expect("pack fixture");
     assert_eq!(gpu.len(), 128);
-    assert_eq!(layout.unpack(&gpu).unwrap(), packed);
+    assert_eq!(layout.unpack(&gpu).expect("unpack GPU layout"), packed);
     assert_eq!(bundle.shaders.spirv_words[0], 0x0723_0203);
 }

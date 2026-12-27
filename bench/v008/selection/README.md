@@ -1,0 +1,16 @@
+# Generated watch and selection differential
+
+From the repository root, use a fixed CLI binary throughout the run.
+
+```fish
+cargo build --locked --release -p slime-cli
+node bench/v008/selection/run.mjs target/release/slime 1000 8401 > target/selection-8401.jsonl
+```
+
+Arguments are the executable, edit count and unsigned 32-bit seed. The first record is a baseline, so 1,000 edits yield 1,001 comparisons. Each line identifies the edit and SHA-256 of the changed file. The final record includes the executable digest, number of restarts, expected failing test results, diagnostic generations, test executions and reused results. A mismatch exits nonzero and reports a temporary directory, seed and revision for reproduction.
+
+Each generated package has a changing graph of 6–12 function calls rooted in a dependency, an embedded data file and an independent constant test. The driver computes each expected value and the set of descendants affected by a changed private function. It changes the input and dependency while failures are present, restores them in stages, introduces a type error, shifts source locations and undoes edits. All saves replace an actual file. A forced watcher restart between selected edits checks the next generation against the same staged inputs.
+
+The resident `test --watch --reuse` process and a separate `test --fresh --all` process use distinct working directories and cache roots. Every generation must agree on ordered test names, pass/fail results and errors, or on the complete diagnostic array. The runner also checks the predicted failure set and rejects any reused failed result.
+
+This extends the [selection campaign](../../v06/selection/README.md). The restart occurs between completed generations. Keep the existing interruption and corruption checks for writes in progress, and run full CI for release qualification.

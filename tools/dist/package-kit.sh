@@ -189,5 +189,6 @@ check="$(mktemp -d "${TMPDIR:-/tmp}/slime-kit-check.XXXXXX")"
 trap 'rm -rf "$work" "$check"' EXIT
 tar xzf "$work/$name.tar.gz" -C "$check"
 "$check/$name/bin/slime-smoke"
+bash tools/dist/verify-dispatch.sh "$check/$name/bin/slime"
 cp "$work/$name.tar.gz" "$work/$name.tar.gz.sha256" "$out/"
 echo "$out/$name.tar.gz"
