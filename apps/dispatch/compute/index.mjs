@@ -126,7 +126,7 @@ export async function searchOnce(
 // larger than the budget, carry the previous tile winner in the first slot.
 function cpuReducer(score, best, bytes) {
   const maxRanks = 2 * Math.floor(bytes / 24);
-  let input, output;
+  let input, output, fullReduction, plannedWidth;
   return async (points, uniform) => {
     const n = points.length / 5;
     const width = Math.min(n, maxRanks);
@@ -134,9 +134,13 @@ function cpuReducer(score, best, bytes) {
       input = new Uint32Array(width * 2);
       output = new Uint32Array(Math.ceil(width / 2) * 2);
     }
+    if (plannedWidth !== width) {
+      plannedWidth = width;
+      fullReduction = rankReduction(best, input, output, width);
+    }
     if (width === n) {
       await score.runInto(input, n, points, uniform);
-      return reduceRanks(best, input, n, output);
+      return fullReduction();
     }
     let winner;
     for (let start = 0; start < n;) {
@@ -149,27 +153,38 @@ function cpuReducer(score, best, bytes) {
         points.subarray(5 * start, 5 * (start + count)),
         uniform,
       );
-      winner = await reduceRanks(best, input, count + carry, output);
+      const reduce = count + carry === width
+        ? fullReduction
+        : rankReduction(best, input, output, count + carry);
+      winner = await reduce();
       start += count;
     }
     return winner;
   };
 }
 
-async function reduceRanks(
-  best,
-  input,
-  n = input.length / 2,
-  output = new Uint32Array(Math.ceil(n / 2) * 2),
-) {
+// The input and output arrays stay fixed for a prepared tile or worker pool.
+// Make the reduction views once so repeated queries can reuse them.
+function rankReduction(best, input, output, n) {
+  const stages = [];
   while (n > 1) {
     const pairs = Math.floor(n / 2);
-    await best.runInto(output, pairs, input, input.subarray(2 * pairs));
-    if (n % 2) output.set(input.subarray(2 * (n - 1), 2 * n), 2 * pairs);
+    stages.push({
+      input, output, pairs,
+      second: input.subarray(2 * pairs),
+      tail: n % 2 ? input.subarray(2 * (n - 1), 2 * n) : null,
+    });
     [input, output] = [output, input];
     n = Math.ceil(n / 2);
   }
-  return input.subarray(0, 2);
+  const winner = input.subarray(0, 2);
+  return async () => {
+    for (const {input, output, pairs, second, tail} of stages) {
+      await best.runInto(output, pairs, input, second);
+      if (tail) output.set(tail, 2 * pairs);
+    }
+    return winner;
+  };
 }
 
 // Each worker imports this same module, including the bundled Slime kernels.
@@ -271,9 +286,10 @@ async function createLane(rankBytes) {
 
 function workerPool(limit, best, rankBytes) {
   const lanes = [];
-  let resident;
+  let resident, winners, merge;
   async function clear() {
     resident = null;
+    winners = merge = undefined;
     await Promise.all(lanes.splice(0).map((lane) => lane.destroy()));
   }
   return {
@@ -299,9 +315,13 @@ function workerPool(limit, best, rankBytes) {
           }),
         );
         resident = data;
-        const winners = new Uint32Array(count * 2);
+        if (winners?.length !== count * 2) {
+          winners = new Uint32Array(count * 2);
+          const scratch = new Uint32Array(Math.ceil(count / 2) * 2);
+          merge = rankReduction(best, winners, scratch, count);
+        }
         ranks.forEach((rank, i) => winners.set(rank, i * 2));
-        return await reduceRanks(best, winners);
+        return await merge();
       } catch (error) {
         await clear();
         throw error;
