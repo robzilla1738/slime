@@ -39,6 +39,8 @@ fn inputs(module: &Module, files: &SourceMap) -> Json {
         .map(|file| {
             object([
                 ("file", text(file.name())),
+                // Native editor hosts can check this without a third-party digest package.
+                ("sha256", text(&slime_pkg::sha256_hex(file.source().as_bytes()))),
                 (
                     "digest",
                     text(&blake3::hash(file.source().as_bytes()).to_string()),

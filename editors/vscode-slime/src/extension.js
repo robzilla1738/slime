@@ -197,6 +197,14 @@ function toVsSymbols(items) {
 let activeClient = null;
 
 async function activate(context) {
+  context.subscriptions.push(vscode.commands.registerCommand("slime.reviewChange", async () => {
+    if (!vscode.workspace.isTrusted) return;
+    try {
+      await require("./review").review(vscode);
+    } catch (e) {
+      vscode.window.showErrorMessage(e.message);
+    }
+  }));
   context.subscriptions.push(vscode.commands.registerCommand("slime.inspectCase", async () => {
     if (!vscode.workspace.isTrusted) return;
     const [fixture] = await vscode.window.showOpenDialog({

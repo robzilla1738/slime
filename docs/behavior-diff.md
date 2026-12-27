@@ -118,3 +118,7 @@ The CLI checks the SHA-256 of the companion and the generated test form before s
 Omit `--max-opens` to check the contract alone. A limit requires a contract with handle cleanup enabled. The count covers the whole execution, including startup, probes and shutdown. A higher count fails even if the durable result is correct. Missing measurements leave the test inconclusive unless a violation is already known. The outer verdict includes the budget, while `proof` contains the original contract result. Exit codes are 0 for pass, 1 for failure and 4 for inconclusive.
 
 MCP `slime_prove` accepts the companion `.slime` path and an explicit candidate. It returns the same structured verdict, with `isError` set for failures and inconclusive results. For budgets inside the reviewed policy, see [per-request allocation and live-byte checks](../bench/v008/cases/README.md#request-heap-limits).
+
+## Jump to the affected source
+
+Run **Slime: Review Package or File Changes** with the matching development extension. Choose the two files or package manifests and an observation case. Search for a caller, a changed record or a capability. Select a result to open the checked source, or open the full JSON. A layout can change even when all watched values agree. The [importer example and verification steps](../bench/v008/editor/) demonstrate the difference.

@@ -8,6 +8,26 @@ import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { compare, inspect } from "../../../editors/vscode-slime/src/compare.js";
 
+import { choices, offset } from "../../../editors/vscode-slime/src/review.js";
+import { createHash } from "node:crypto";
+
+const unicode = "/// Water 水💧\r\nfn sample() {}";
+const prefix = unicode.slice(0, unicode.indexOf("fn"));
+const cursor = {
+  sha256: createHash("sha256").update(unicode).digest("hex"),
+  loc: { start_byte: Buffer.byteLength(prefix) },
+};
+assert.equal(offset(unicode, cursor), prefix.length);
+assert.throws(
+  () =>
+    offset(unicode, {
+      ...cursor,
+      loc: { start_byte: cursor.loc.start_byte - 3 },
+    }),
+  /Invalid source/,
+);
+assert.throws(() => offset(unicode + " ", cursor), /Source changed/);
+
 const slime = resolve(process.argv[2] ?? "target/release/slime");
 const count = Number(process.argv[3] ?? 1000);
 assert(Number.isSafeInteger(count) && count > 0);
@@ -35,7 +55,10 @@ function packagePair(id, delta) {
         'unused = { path = "unused", capabilities = [] }\n',
     );
     writeFileSync(join(spare, "slime.toml"), manifest("unused", "lib.slime"));
-    writeFileSync(join(spare, "lib.slime"), "pub fn price() -> u32 { 999u32 }\n");
+    writeFileSync(
+      join(spare, "lib.slime"),
+      "pub fn price() -> u32 { 999u32 }\n",
+    );
     writeFileSync(join(lib, "slime.toml"), manifest("pricing", entry));
     const width = side && id % 4 !== 0 ? "u64" : "u32";
     writeFileSync(
@@ -67,15 +90,22 @@ function checkConsumers(abi, id) {
     const data = abi[side];
     assert.equal(data.state, "ran");
     assert.equal(data.unresolved, 0);
-    assert.deepEqual(data.packages.map((p) => p.name), ["pricing", "rates", "unused"]);
+    assert.deepEqual(
+      data.packages.map((p) => p.name),
+      ["pricing", "rates", "unused"],
+    );
     for (const pkg of data.packages) {
       assert.equal(pkg.version, "0.1.0");
       assert.match(pkg.sha256, /^[a-f0-9]{64}$/);
     }
     const entry = side === "after" && id % 3 === 0 ? "revised" : "generated";
     assert.equal(data.direct_calls.length, 2);
-    const price = data.direct_calls.find((c) => c.callee === "__pkg_pricing__price");
-    const quote = data.direct_calls.find((c) => c.callee === "__pkg_pricing__quote");
+    const price = data.direct_calls.find(
+      (c) => c.callee === "__pkg_pricing__price",
+    );
+    const quote = data.direct_calls.find(
+      (c) => c.callee === "__pkg_pricing__quote",
+    );
     for (const call of [price, quote]) {
       assert.equal(call.provider, "pricing");
       assert.equal(call.consumer, "rates");
@@ -106,7 +136,10 @@ function checkConsumers(abi, id) {
   }
   assert.deepEqual(abi.before.packages[2], abi.after.packages[2]);
   if (changed.length) {
-    assert.notEqual(abi.before.packages[0].sha256, abi.after.packages[0].sha256);
+    assert.notEqual(
+      abi.before.packages[0].sha256,
+      abi.after.packages[0].sha256,
+    );
   }
 }
 
@@ -116,8 +149,7 @@ async function compareAll(id, base, candidate, casePath, delta) {
     arguments: { base, candidate, case: casePath },
   };
   mcp.stdin.write(
-    JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params }) +
-      "\n",
+    JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params }) + "\n",
   );
   const [cli, editor, reply] = await Promise.all([
     promisify(execFile)(slime, [
@@ -153,14 +185,21 @@ async function compareAll(id, base, candidate, casePath, delta) {
 async function realImporter() {
   const [base, candidate] = ["old", "new"].map((side) => {
     const tree = join(root, "importer", side);
-    for (const [pkg, file] of [["apps/slime_importer", "src/main.slime"], ["packages/order_policy", "src/lib.slime"]]) {
+    for (const [pkg, file] of [
+      ["apps/slime_importer", "src/main.slime"],
+      ["packages/order_policy", "src/lib.slime"],
+    ]) {
       mkdirSync(join(tree, pkg, "src"), { recursive: true });
       for (const name of ["slime.toml", file]) {
         let bytes = readFileSync(join(pkg, name), "utf8");
         if (side === "new" && name === "src/lib.slime") {
-          const fields = "pub struct Order {\n    pub id: u64,\n    pub cents: i64,";
+          const fields =
+            "pub struct Order {\n    pub id: u64,\n    pub cents: i64,";
           assert(bytes.includes(fields));
-          bytes = bytes.replace(fields, "pub struct Order {\n    pub cents: i64,\n    pub id: u64,");
+          bytes = bytes.replace(
+            fields,
+            "pub struct Order {\n    pub cents: i64,\n    pub id: u64,",
+          );
         }
         writeFileSync(join(tree, pkg, name), bytes);
       }
@@ -168,19 +207,69 @@ async function realImporter() {
     return join(tree, "apps/slime_importer");
   });
   const projectCase = join(root, "importer.case");
-  writeFileSync(projectCase, "case v1 importer\nwatch result.total_cents result.policy_changes\nstep import run_section6_fixture\n");
+  writeFileSync(
+    projectCase,
+    "case v1 importer\nwatch result.total_cents result.policy_changes\nstep import run_section6_fixture\n",
+  );
   const report = await compareAll("importer", base, candidate, projectCase, 0);
+  const options = choices(report);
+  for (const [root, side] of [
+    [base, "before"],
+    [candidate, "after"],
+  ]) {
+    const row = options.find(
+      (r) =>
+        r.label === "apply_row" &&
+        r.side === side &&
+        r.detail.includes("uses changed"),
+    );
+    const code = readFileSync(join(root, "src/main.slime"), "utf8");
+    assert.match(
+      code.slice(offset(code, row), offset(code, row) + 64),
+      /fn apply_row/,
+    );
+    const decl = options.find(
+      (r) =>
+        r.detail === "Record declaration in order_policy" && r.side === side,
+    );
+    const source = readFileSync(
+      resolve(root, "../../packages/order_policy/src/lib.slime"),
+      "utf8",
+    );
+    assert.match(
+      source.slice(offset(source, decl), offset(source, decl) + 64),
+      /struct Order/,
+    );
+  }
   const abi = report.impact.abi_consumers;
   for (const side of [abi.before, abi.after]) {
-    assert(side.direct_calls.some((c) => c.consumer === "slime_importer" &&
-      c.provider === "order_policy" && c.caller === "apply_row" &&
-      c.callee === "__pkg_order_policy__decide" && c.changed_records.includes("__pkg_order_policy__Order")));
-    assert(side.changed_layout_users.some((u) => u.function === "run_section6_fixture" &&
-      u.record === "__pkg_order_policy__Order"));
+    assert(
+      side.direct_calls.some(
+        (c) =>
+          c.consumer === "slime_importer" &&
+          c.provider === "order_policy" &&
+          c.caller === "apply_row" &&
+          c.callee === "__pkg_order_policy__decide" &&
+          c.changed_records.includes("__pkg_order_policy__Order"),
+      ),
+    );
+    assert(
+      side.changed_layout_users.some(
+        (u) =>
+          u.function === "run_section6_fixture" &&
+          u.record === "__pkg_order_policy__Order",
+      ),
+    );
   }
   const pin = (side, name) => side.packages.find((p) => p.name === name).sha256;
-  assert.equal(pin(abi.before, "slime_importer"), pin(abi.after, "slime_importer"));
-  assert.notEqual(pin(abi.before, "order_policy"), pin(abi.after, "order_policy"));
+  assert.equal(
+    pin(abi.before, "slime_importer"),
+    pin(abi.after, "slime_importer"),
+  );
+  assert.notEqual(
+    pin(abi.before, "order_policy"),
+    pin(abi.after, "order_policy"),
+  );
   assert.equal(report.impact.can_skip_tests, false);
 }
 
@@ -246,4 +335,11 @@ try {
 } finally {
   mcp.stdin.end();
 }
-console.log(JSON.stringify({ count: 2 * count, planted: failures, realImporter: true, root }));
+console.log(
+  JSON.stringify({
+    count: 2 * count,
+    planted: failures,
+    realImporter: true,
+    root,
+  }),
+);
