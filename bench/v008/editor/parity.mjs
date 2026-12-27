@@ -10,6 +10,7 @@ import { compare, inspect } from "../../../editors/vscode-slime/src/compare.js";
 
 import { choices, offset } from "../../../editors/vscode-slime/src/review.js";
 import { createHash } from "node:crypto";
+import { layoutControls } from "./layout.mjs";
 import { diskControls } from "../selection/multifile.mjs";
 
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -33,6 +34,7 @@ assert.throws(() => offset(unicode + " ", cursor), /Source changed/);
 const slime = resolve(process.argv[2] ?? "target/release/slime");
 const compilerSha256 = sha256(readFileSync(slime));
 const focused = new Map([
+  ["--layout", ["layout", layoutHistory]],
   ["--disk", ["disk", diskHistory]],
   ["--gpu", ["gpu", gpuControls]],
   ["--allocations", ["allocations", allocationControls]],
@@ -1002,6 +1004,17 @@ async function realImporter() {
   assert.equal(report.impact.can_skip_tests, false);
 }
 
+function layoutHistory() {
+  return layoutControls({
+    root,
+    fixture,
+    manifest,
+    compareAll,
+    expectDiffError,
+    webResult,
+  });
+}
+
 function diskHistory() {
   return diskControls({
     slime,
@@ -1040,6 +1053,7 @@ async function main() {
   const embedded = await embeddedControls();
   const transitive = await transitiveControls();
   const disk = await diskHistory();
+  const layout = await layoutHistory();
   const allocations = await allocationControls();
   const gpu = await gpuControls();
   for (let id = 1; id <= 2 * count; id++) {
@@ -1094,6 +1108,7 @@ async function main() {
       embedded,
       transitive,
       disk,
+      layout,
       allocations,
       gpu,
       compilerSha256,

@@ -96,6 +96,26 @@ to embedded bytes, follow affected callers and verify editor jumps on
 both sides. The normal parity run records these cases under `transitive`,
 separately from the 13 direct `embedded` comparisons.
 
+## Follow nested record layouts across targets
+
+```sh
+node bench/v008/editor/parity.mjs target/release/slime --layout
+```
+
+The `rates` package consumes a `pricing.Quote` containing a `units.Stamp`.
+Only `pricing` selects the native or web implementation of `units`.
+Widening the stamp’s `bits` field from `u32` to `u64` leaves the observed
+price unchanged. The stamp grows from 8 to 16 bytes and the quote grows
+from 12 to 24. Checks cover both reported ABI and Wasm layouts, call edges,
+a typed consumer without a provider call, editor jumps and stale text.
+
+For each target, the same session then references an absent asset,
+creates it without changing the Slime code and restores the original
+source. The selected graph must report the error and recover with the new
+price. The other graph must stay unchanged. The normal run records these
+16 comparisons (including two expected errors) under `layout`. Seven fresh
+web builds execute `outer()` in Node. The native projection runs in the VM.
+
 ## Find an allocation that changes no results
 
 ```sh
