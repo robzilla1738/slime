@@ -250,3 +250,41 @@ identity, byte and package checks determine the result in both modes.
 The small macOS CI test requires every changed file to use the channel
 with `--require-handoff`. Missing acquisition falls back safely for users
 but fails that specific test. CI retains the standalone save test.
+
+## Sustained F100 sessions
+
+Run sequentially on a quiet host with the editor bindings and the release CLI
+from the same revision. Preserve both logs on failure. Each command should
+use the same checkout and compiler.
+
+```sh
+bin="$PWD/target/release/slime"
+out=$(mktemp -d "$PWD/target/sustained.XXXXXX")
+"$bin" build apps/slime_editor/highlight.slime --release --lib --target web --out target/slime_editor
+node bench/v06/watch.mjs "$bin" 1000 10000 --trace > "$out/tests.jsonl"
+node bench/v06/editor-save.mjs "$bin" 1000 2500 > "$out/disk.jsonl"
+node bench/v008/editor/verify-save.test.mjs "$bin" "$out/disk.jsonl"
+node bench/v008/editor/sustained.test.mjs "$bin" "$out/tests.jsonl" "$out/disk.jsonl"
+node bench/v008/editor/sustained.mjs "$bin" "$out/tests.jsonl" "$out/disk.jsonl" > "$out/report.json"
+```
+
+The first session checks 1,000 tests on each of 10,000 alternating edits,
+then checks the historical controls and a newly added file. The second
+session performs 10,000 real changes and 2,500 unchanged saves through the
+editor. It checks stale writes, cold revisions, a diagnostic and its repair.
+The two workloads repeat a small set of revisions. A distinct-content history
+and a language server session require separate evidence.
+
+Every 100 changes, after the source returns to the same state, sample RSS
+outside the timer. Compare the upper median of the first ten warm samples
+to the last ten. Retain the historical watcher RSS samples and report
+simultaneous process totals separately. Linux also reports each process's
+high-water RSS. Samples can miss short peaks and short-lived children.
+Summed RSS can include shared pages more than once. The driver and cold
+reference processes are outside the measured tree.
+
+Inspect the slowest five events per operation and their component timings.
+The clocks overlap. A p95 over 20 ms for comment changes, 30 ms for private
+diagnostics or 250 ms through the watched test result fails the check.
+The verifier also flags a 2 GiB excess or growth of 10% or more. These are
+within-session quantiles. A single session cannot show run-to-run variance.

@@ -1,4 +1,5 @@
 // Measure the real editor save endpoint alongside the standalone CLI watcher.
+import {sample} from "./f100/memory.mjs";
 import assert from "node:assert/strict";
 import {execFileSync, spawn, spawnSync} from "node:child_process";
 import {once} from "node:events";
@@ -183,8 +184,11 @@ try {
     }
     const ms = Math.max(response.elapsed, observed?.elapsed ?? 0);
     times[kind].push(ms);
+    // After exactly 100 changed saves the leaf has returned to baseline.
+    const processes = count >= 2500 && step === baseline && round % 25 === 0
+      ? sample({editor: children[0].child.pid, watcher: children[1].child.pid}) : undefined;
     console.log(JSON.stringify({
-      round, kind, edit: step.name, source: step.id, generation: observed ? generation : undefined,
+      round, kind, processes, edit: step.name, source: step.id, generation: observed ? generation : undefined,
       version, observed: observed?.revision, incremental: observed?.incremental, wakeup: observed?.wakeup,
       adopted: observed?.adopted, ms, httpMs: response.elapsed, checkMs: observed?.elapsed, phasesMs: observed?.phases, refreshedPaths: observed?.replacements,
     }));
