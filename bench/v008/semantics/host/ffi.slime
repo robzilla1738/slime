@@ -1,0 +1,6 @@
+@!trusted
+extern "c" fn toupper(x: i32) -> i32
+@export("probe")
+pub fn probe() -> i32 {
+    toupper(97i32)
+}

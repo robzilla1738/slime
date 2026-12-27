@@ -10,6 +10,7 @@ import subprocess
 import sys
 
 import heap_evidence
+import semantic_evidence
 
 ROOT = Path(__file__).resolve().parents[3]
 BENCH = ROOT / "bench/v008"
@@ -97,7 +98,8 @@ def audit(out, binary, mode):
     sources = {str(p.relative_to(BENCH / "semantics").with_suffix("")): digest(p)
                for p in (BENCH / "semantics").rglob("*.slime")}
     require(semantic["compiler"] == compiler and semantic["sources"] == sources
-            and len(semantic["checks"]) >= 88 and semantic["verdict"] == "PASS", "semantic fixture mismatch")
+            and len(semantic["checks"]) == 109 and semantic["verdict"] == "PASS", "semantic fixture mismatch")
+    semantic_evidence.audit(semantic)
     editor = json.loads((out / "editor.log").read_text().splitlines()[-1], object_pairs_hook=unique)
     require(editor["compilerSha256"] == compiler and editor["count"] == 2*n
             and editor["planted"] == n and editor["realImporter"] is True

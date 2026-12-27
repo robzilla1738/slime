@@ -37,10 +37,11 @@ copyFileSync(process.argv[2], bin);
 const digest = (path) =>
   createHash("sha256").update(readFileSync(path)).digest("hex");
 const report = { compiler: digest(bin), sources: {}, checks: [] };
-function execute(program, args, expected = 0) {
+function execute(program, args, expected = 0, env = process.env) {
   const child = spawnSync(program, args, {
     encoding: "utf8",
     cwd: out,
+    env,
     timeout: 30000,
     killSignal: "SIGKILL",
   });
@@ -71,6 +72,8 @@ function check(name, expected = []) {
   report.checks.push({ name, backend: "check", diagnostics: messages });
 }
 const rejected = {
+  closed: ["E0407@4"],
+  trust: ["E0221@1", "E0221@2"],
   lock: ["E_ALLOC_IN_NO_ALLOC@1", "E_ALLOC_IN_NO_ALLOC@1"],
   foreign: ["E_INDIRECT_IN_NO_ALLOC@2"],
   provider: ["E_INDIRECT_IN_NO_ALLOC@1"],
@@ -104,6 +107,7 @@ const traps = {
   cancel: ["Panic"],
 };
 for (const [group, cases] of Object.entries({
+  host: { file: true, ffi: true },
   pass: values,
   reject: rejected,
   trap: traps,
@@ -299,6 +303,78 @@ for (const key of [...Object.keys(values), ...Object.keys(traps)]) {
   report.checks.push(row);
   console.log("PASS", name);
 }
+// A real capability boundary. Start each process without inherited grants.
+// Native uses the OS provider, while VM and JIT also support memory/replay.
+const cleanEnv = Object.fromEntries(
+  Object.entries(process.env).filter(([key]) => !key.startsWith("SLIME_GRANT_")),
+);
+function host(name, backend, mode, expected, args = [], env = cleanEnv) {
+  const refused = expected instanceof RegExp;
+  const { stdout, stderr } = execute(bin, [
+    "run", source(name), "--no-record", "--backend", backend, "--fn", "probe", "--json", ...args,
+  ], refused ? 1 : 0, env);
+  if (refused) {
+    assert.match(stderr.trim(), expected);
+    report.checks.push({ name, backend, mode, refusal: stderr.trim() });
+  } else {
+    const result = JSON.parse(stdout);
+    assert.equal(result.backend, backend);
+    assert.equal(result.fn, "probe");
+    assert.equal(result.stdout, "");
+    assert.equal(result.result, expected);
+    report.checks.push({ name, backend, mode, result: result.result });
+  }
+}
+check("host/file");
+check("host/ffi");
+for (const backend of ["vm", "jit", "native"]) {
+  host("host/file", backend, "denied", 403, ["--io-mode", "os"]);
+  assert(!readdirSync(out).includes("entry.txt"));
+  const root = join(out, "grant-" + backend);
+  mkdirSync(root);
+  host("host/file", backend, "granted", 123, ["--io-mode", "os", "--grant-fs", root],
+    { ...cleanEnv, SLIME_GRANT_FS_ROOT: root });
+  assert.deepEqual(readdirSync(root), ["entry.txt"]);
+  assert.deepEqual(readFileSync(join(root,"entry.txt")), Buffer.from("abc"));
+}
+
+// Two opens reuse slot one with a new generation. Each handle closes
+// exactly once. Replaying altered input must affect the computed result.
+const transcript = [
+  "Fs\topen\tE6:4294967297", "Fs\tfile_write\tE6:3", "Fs\tfile_close\tEU",
+  "Fs\topen\tE6:8589934593", "Fs\tfile_read_into\tEB:616263", "Fs\tfile_close\tEU", "",
+].join("\n");
+for (const backend of ["vm", "jit"]) {
+  const log = join(out, backend + ".tsv");
+  host("host/file", backend, "memory", 123, ["--io-mode", "memory", "--record-io", log]);
+  assert.equal(readFileSync(log,"utf8"), transcript);
+  for (const [mode, data, expected] of [
+    ["recorded", transcript, 123],
+    ["mutated", transcript.replace("616263","616264"), -6],
+  ]) {
+    const path = join(out, mode + ".tsv");
+    writeFileSync(path, data);
+    host("host/file", backend, mode, expected, ["--io-mode", "recorded", "--replay-io", path]);
+  }
+}
+host("host/ffi", "native", "libc", 65);
+host("host/ffi", "vm", "libc", /^error: vm error: unresolved extern "c" symbol `toupper`$/);
+host("host/ffi", "jit", "libc", /^error: cranelift error: extern "c" symbol `toupper` requires a shared library path for Cranelift JIT$/);
+for (const key of ["file","ffi"]) {
+  const name = "host/" + key;
+  const build = join(out, key);
+  const { stderr } = execute(bin, ["build", source(name), "--target", "web", "--lib", "--release", "--out", build],
+    key === "ffi" ? 1 : 0);
+  if (key === "ffi") {
+    assert.match(stderr, /wasm-ld: error: .*undefined symbol: toupper/);
+    report.checks.push({ name, backend: "wasm", refusal: "undefined symbol: toupper" });
+  } else {
+    const args = [fileURLToPath(import.meta.url), "--wasm", join(build, "file.wasm")];
+    assert.deepEqual(JSON.parse(execute(process.execPath, args).stdout), { trap: "unreachable" });
+    report.checks.push({ name, backend: "wasm", trap: "unreachable" });
+  }
+}
+
 report.verdict = "PASS";
 writeFileSync(join(out, "report.json"), JSON.stringify(report, null, 2) + "\n");
 console.log(
