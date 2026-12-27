@@ -1,6 +1,7 @@
 // Usage: node bench/v06/conformance/geometry-map.mjs path/to/slime [path/to/chrome]
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
+import { chromeResult } from "../../../tools/chrome-result.mjs";
 import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -143,16 +144,10 @@ const result = new Promise((finish, fail) => {
   });
 });
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-const chromeProcess = spawn(chrome, ["--headless=new", "--enable-unsafe-webgpu", "--ignore-gpu-blocklist",
+const gpu = await chromeResult(chrome, ["--headless=new", "--enable-unsafe-webgpu", "--ignore-gpu-blocklist",
   "--no-first-run", "--no-default-browser-check", `--user-data-dir=${join(scratch, "chrome")}`,
-  `http://127.0.0.1:${server.address().port}/`], { stdio: "ignore" });
-let timeout;
-try {
-  const gpu = await Promise.race([result, new Promise((_, reject) => {
-    chromeProcess.once("error", reject);
-    chromeProcess.once("exit", code => reject(Error(`Chrome exited before reporting: ${code}`)));
-    timeout = setTimeout(() => reject(Error("WebGPU verification timed out")), 30_000);
-  })]);
+  `http://127.0.0.1:${server.address().port}/`], server, result, 30_000);
+{
   assert.deepEqual(gpu.coverage, cpu.coverage);
 
   const uniformScratch = mkdtempSync(join(tmpdir(), "slime-uniform-layout-"));
@@ -306,27 +301,10 @@ try {
     });
   });
   await new Promise(r => uniformServer.listen(0, "127.0.0.1", r));
-  const uniformChrome = spawn(chrome, ["--headless=new", "--enable-unsafe-webgpu", "--ignore-gpu-blocklist",
+  const uniformGpu = await chromeResult(chrome, ["--headless=new", "--enable-unsafe-webgpu", "--ignore-gpu-blocklist",
     "--no-first-run", "--no-default-browser-check", `--user-data-dir=${join(uniformScratch, "chrome")}`,
-    `http://127.0.0.1:${uniformServer.address().port}/`], { stdio: "ignore" });
-  let uniformTimeout;
-  let uniformGpu;
-  try {
-    uniformGpu = await Promise.race([uniformResult, new Promise((_, reject) => {
-      uniformChrome.once("error", reject);
-      uniformChrome.once("exit", code => reject(Error(`Chrome exited before reporting: ${code}`)));
-      uniformTimeout = setTimeout(() => reject(Error("Uniform WebGPU verification timed out")), 30_000);
-    })]);
-  } finally {
-    clearTimeout(uniformTimeout);
-    uniformChrome.kill();
-    uniformServer.close();
-  }
+    `http://127.0.0.1:${uniformServer.address().port}/`], uniformServer, uniformResult, 30_000);
   assert.equal(uniformManifest.uniforms.find(u => u.name === "apply_params_input_params").byte_size, 80);
   assert.equal(uniformManifest.uniforms.find(u => u.name === "apply_nested_input_cfg").byte_size, 240);
   console.log(JSON.stringify({ cpu, gpu, uniformCpu, uniformGpu }));
-} finally {
-  clearTimeout(timeout);
-  chromeProcess.kill();
-  server.close();
 }

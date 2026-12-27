@@ -6,6 +6,7 @@ import { resourceBudget, resourceFixture } from "./resource-fixture.mjs";
 
 const schema = "slime.dispatch.webgpu-resources.v1";
 const sourceNames = [
+  "../../../tools/chrome-result.mjs",
   "browser.mjs", "verify.mjs", "resource-checks.mjs", "resource-fixture.mjs",
   "index.mjs", "generated/kernel.mjs",
 ];

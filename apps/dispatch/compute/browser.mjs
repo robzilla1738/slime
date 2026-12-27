@@ -2,10 +2,10 @@ import { createServer } from "node:http";
 import { readFileSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { spawn } from "node:child_process";
+import { chromeResult } from "../../../tools/chrome-result.mjs";
 
 export async function browser(page, files) {
-  const { promise, resolve, reject } = Promise.withResolvers();
+  const { promise, resolve } = Promise.withResolvers();
   const server = createServer((req, res) => {
     res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
     res.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
@@ -26,7 +26,7 @@ export async function browser(page, files) {
     else res.writeHead(404).end();
   });
   await new Promise((done) => server.listen(0, "127.0.0.1", done));
-  const chrome = spawn(
+  const body = await chromeResult(
     process.env.SLIME_TEST_CHROME ??
       "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     [
@@ -38,19 +38,11 @@ export async function browser(page, files) {
       "--user-data-dir=" + mkdtempSync(join(tmpdir(), "dispatch-test-")),
       "http://127.0.0.1:" + server.address().port,
     ],
-    { stdio: "ignore" },
+    server,
+    promise,
+    90000,
   );
-  const timeout = setTimeout(() => reject(Error("GPU test timed out")), 90000);
-  chrome
-    .on("error", reject)
-    .once("exit", () => reject(Error("Browser exited early")));
-  try {
-    const result = JSON.parse(await promise);
-    if (result.error) throw Error(JSON.stringify(result));
-    return result;
-  } finally {
-    clearTimeout(timeout);
-    chrome.kill();
-    server.close();
-  }
+  const result = JSON.parse(body);
+  if (result.error) throw Error(JSON.stringify(result));
+  return result;
 }

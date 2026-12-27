@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { chromeResult } from "./chrome-result.mjs";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { loadMaps } from "./maps.mjs";
@@ -777,7 +777,7 @@ if (process.env.SLIME_TEST_CHROME) {
   for (const asset of ["maps.compute.mjs","maps.compute.auto.mjs","maps.compute.workers.mjs","maps.compute.worker.mjs","maps.wasm","maps.wgsl"]) {
     files.set("/vector/"+asset,[files.get("/"+asset)[0],readFileSync("vector/"+asset)]);
   }
-  const { promise, resolve, reject } = Promise.withResolvers();
+  const { promise, resolve } = Promise.withResolvers();
   const server = createServer(async (req, res) => {
     if (req.method === "POST" && req.url === "/result") {
       let body = "";
@@ -791,22 +791,11 @@ if (process.env.SLIME_TEST_CHROME) {
     res.writeHead(200, { "Content-Type": file[0] }).end(file[1]);
   });
   await new Promise(done => server.listen(0, "127.0.0.1", done));
-  const chrome = spawn(process.env.SLIME_TEST_CHROME, [
+  const result = await chromeResult(process.env.SLIME_TEST_CHROME, [
     "--headless=new", "--no-first-run", "--user-data-dir=" + process.cwd() + "/chrome",
     "http://127.0.0.1:" + server.address().port,
-  ], { stdio: "ignore" });
-  chrome.once("error", reject);
-  chrome.once("exit", () => reject(Error("browser exited before reporting WebGPU results")));
-  const timeout = setTimeout(() => reject(Error("WebGPU timeout")), 30000);
-  try {
-    const result = await promise;
-    assert.ok(result.startsWith("{"), result);
-    assert.equal(JSON.parse(result).maps, 1);
-    console.log(result);
-  } finally {
-    clearTimeout(timeout);
-    chrome.kill();
-    server.close();
-    server.closeAllConnections();
-  }
+  ], server, promise, 30000);
+  assert.ok(result.startsWith("{"), result);
+  assert.equal(JSON.parse(result).maps, 1);
+  console.log(result);
 }

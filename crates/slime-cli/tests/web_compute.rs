@@ -14,6 +14,13 @@ fn success(command: &mut Command) {
 }
 
 #[test]
+fn chrome_result_handles_launch_failures() {
+    let tests = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/chrome-result.test.mjs");
+    success(Command::new("node").arg("--test").arg(tests));
+}
+
+#[test]
 fn compute_loader_is_opt_in_and_preserves_library_exports() {
     let dir = std::env::temp_dir().join(format!("slime-compute-{}", std::process::id()));
     fs::create_dir_all(&dir).expect("compute test directory");
@@ -115,6 +122,8 @@ pub fn scale(x: f32, y: f32) -> f32 { x * y }
     }
     fs::write(dir.join("workers.mjs"), include_str!("web_workers.mjs")).expect("worker tests");
     success(Command::new("node").current_dir(&dir).arg("workers.mjs"));
+    fs::write(dir.join("chrome-result.mjs"), include_str!("../../../tools/chrome-result.mjs"))
+        .expect("write browser launcher");
     fs::write(dir.join("check.mjs"), include_str!("web_compute.mjs")).expect("write JS test");
     success(Command::new("node").current_dir(&dir).arg("check.mjs"));
 }
