@@ -15,7 +15,8 @@ concurrency:
 
 jobs:
   qualify:
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'qualify-linux: ')
+    if: >-
+      github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'qualify-linux: ')
     runs-on: ubuntu-24.04
     timeout-minutes: 330
     env:
