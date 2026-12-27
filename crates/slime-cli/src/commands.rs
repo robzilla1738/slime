@@ -1985,7 +1985,8 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
     match build(req) {
         Err(CompileError::Diagnostics(diagnostics)) => {
             if json {
-                println!("{diagnostics}");
+                // Build stdout is reserved for the artifact and size report.
+                eprintln!("{diagnostics}");
             } else {
                 eprint!("{diagnostics}");
             }

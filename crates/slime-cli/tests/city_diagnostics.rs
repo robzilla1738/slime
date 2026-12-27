@@ -20,7 +20,16 @@ impl Project {
         let stderr = String::from_utf8(out.stderr).expect("UTF-8 errors");
         assert_eq!(out.status.success(), ok, "{args:?}\n{stdout}\n{stderr}");
         if args.contains(&"--json") {
-            parse_json(&stdout).unwrap_or_else(|_| panic!("{args:?}\n{stdout}\n{stderr}"));
+            let report = if args[0] == "build" && !ok {
+                assert!(
+                    stdout.is_empty(),
+                    "failed builds must not publish an artifact report"
+                );
+                &stderr
+            } else {
+                &stdout
+            };
+            parse_json(report).unwrap_or_else(|_| panic!("{args:?}\n{stdout}\n{stderr}"));
         }
         format!("{stdout}{stderr}")
     }
