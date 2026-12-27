@@ -305,7 +305,7 @@ static void parse_policy_file(const char *path) {
 static int matches_deny_rule(const char *text, size_t len) {
     if (!text || len == 0u) return 0;
     char *low = (char *)malloc(len + 1u);
-    if (!low) return 0;
+    if (!low) return 1;
     for (size_t i = 0; i < len; i++) low[i] = (char)tolower((unsigned char)text[i]);
     low[len] = '\0';
     int hit = 0;
@@ -816,7 +816,109 @@ static void emit_handle_event_locked(
     if (buf) push_frame_locked(kind, buf, blen);
 }
 
-/* Redact deny-listed string/number values in flat JSON bodies before persistence. */
+/* Decode escapes only for matching field names. Keep original spelling in
+ * the captured JSON. Decoded UTF-8 never exceeds the encoded key length. */
+static int decode_json_key(const uint8_t *key, size_t len, char *decoded, size_t *written) {
+    size_t n = 0;
+    uint32_t high = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (high && (key[i] != '\\' || i + 1 >= len || key[i + 1] != 'u')) return 0;
+        if (key[i] != '\\') {
+            if (key[i] < 0x20) return 0;
+            decoded[n++] = (char)key[i];
+            continue;
+        }
+        if (++i == len) return 0;
+        if (key[i] != 'u') {
+            static const char codes[] = "\"\\/bfnrt";
+            const char *code = strchr(codes, key[i]);
+            if (!key[i] || !code) return 0;
+            decoded[n++] = "\"\\/\b\f\n\r\t"[code - codes];
+            continue;
+        }
+        if (len - i < 5u) return 0;
+        uint32_t cp = 0;
+        for (int digit = 0; digit < 4; digit++) {
+            int c = tolower(key[++i]);
+            if (!isxdigit(c)) return 0;
+            cp = 16u * cp + (unsigned)(c <= '9' ? c - '0' : c - 'a' + 10);
+        }
+        if (high) {
+            if (cp < 0xdc00u || cp > 0xdfffu) return 0;
+            cp = 0x10000u + ((high - 0xd800u) << 10) + (cp - 0xdc00u);
+            high = 0;
+        } else if (cp >= 0xd800u && cp <= 0xdbffu) {
+            high = cp;
+            continue;
+        } else if (!cp || (cp >= 0xdc00u && cp <= 0xdfffu)) {
+            return 0;
+        }
+        if (cp <= 0x7fu) {
+            decoded[n++] = (char)cp;
+            continue;
+        }
+        if (cp <= 0x7ffu) {
+            decoded[n++] = (char)(0xc0u | (cp >> 6));
+        } else {
+            if (cp <= 0xffffu) {
+                decoded[n++] = (char)(0xe0u | (cp >> 12));
+            } else {
+                decoded[n++] = (char)(0xf0u | (cp >> 18));
+                decoded[n++] = (char)(0x80u | ((cp >> 12) & 63u));
+            }
+            decoded[n++] = (char)(0x80u | ((cp >> 6) & 63u));
+        }
+        decoded[n++] = (char)(0x80u | (cp & 63u));
+    }
+    *written = n;
+    return !high;
+}
+
+static int redact_key_locked(const uint8_t *key, size_t len) {
+    const char *name = (const char *)key;
+    char *decoded = NULL;
+    if (memchr(key, '\\', len) || memchr(key, 0, len)) {
+        decoded = malloc(len);
+        if (!decoded || !decode_json_key(key, len, decoded, &len)) {
+            free(decoded);
+            record_redacted_field_locked("escaped_key", 11u);
+            return 1;
+        }
+        name = decoded;
+    }
+    int denied = matches_deny_rule(name, len);
+    if (denied) record_redacted_field_locked(name, len);
+    free(decoded);
+    return denied;
+}
+
+/* Return the offset after the closing quote, or len for a truncated string. */
+static size_t string_end(const uint8_t *body, size_t len, size_t i) {
+    for (i++; i < len; i++) {
+        if (body[i] == '"') return i + 1;
+        if (body[i] == '\\' && i + 1 < len) i++;
+    }
+    return len;
+}
+
+/* A denied key covers its entire value, including all container children.
+ * Strings may contain punctuation, so only count structural delimiters. */
+static size_t redacted_value_end(const uint8_t *body, size_t len, size_t i) {
+    size_t depth = 0;
+    while (i < len) {
+        uint8_t c = body[i];
+        if (c == '"') {
+            i = string_end(body, len, i);
+            continue;
+        }
+        if (!depth && (c == ',' || c == '}' || c == ']')) break;
+        if (c == '{' || c == '[') depth++;
+        if (c == '}' || c == ']') depth--;
+        i++;
+    }
+    return i;
+}
+
 static void write_redacted_body_locked(FILE *mem, const uint8_t *body, size_t body_len) {
     if (body_len == 0u) {
         fputs("\"\"", mem);
@@ -825,51 +927,30 @@ static void write_redacted_body_locked(FILE *mem, const uint8_t *body, size_t bo
     char *out = NULL;
     size_t olen = 0u;
     FILE *b = open_memstream(&out, &olen);
-    if (!b) { fputs("\"\"", mem); return; }
-    size_t i = 0u;
+    if (!b) { fputs("\"<REDACTED>\"", mem); return; }
+    size_t i = 0u, copy_from = 0u;
     while (i < body_len) {
-        if (body[i] == '"') {
-            size_t ks = ++i;
-            while (i < body_len && body[i] != '"') {
-                if (body[i] == '\\' && i + 1u < body_len) i++;
-                i++;
-            }
-            size_t ke = i;
-            if (i < body_len) i++;
-            fputc('"', b);
-            fwrite(body + ks, 1, ke - ks, b);
-            fputc('"', b);
-            size_t p = i;
-            while (p < body_len && isspace(body[p])) p++;
-            if (p < body_len && body[p] == ':' && matches_deny_rule((const char *)(body + ks), ke - ks)) {
-                record_redacted_field_locked((const char *)(body + ks), ke - ks);
-                fwrite(body + i, 1, (p + 1u) - i, b);
-                i = p + 1u;
-                while (i < body_len && isspace(body[i])) { fputc((int)body[i], b); i++; }
-                if (i < body_len && body[i] == '"') {
-                    i++;
-                    while (i < body_len && body[i] != '"') {
-                        if (body[i] == '\\' && i + 1u < body_len) i++;
-                        i++;
-                    }
-                    if (i < body_len) i++;
-                } else {
-                    while (i < body_len && body[i] != ',' && body[i] != '}' && body[i] != ']') i++;
-                }
-                fputs("\"<REDACTED>\"", b);
-            }
-        } else {
-            fputc((int)body[i], b);
-            i++;
-        }
+        if (body[i] != '"') { i++; continue; }
+        size_t key = i + 1;
+        i = string_end(body, body_len, i);
+        size_t colon = i;
+        while (colon < body_len && isspace(body[colon])) colon++;
+        if (colon == body_len || body[colon] != ':' || !redact_key_locked(body + key, i - key - 1)) continue;
+        i = colon + 1;
+        while (i < body_len && isspace(body[i])) i++;
+        fwrite(body + copy_from, 1, i - copy_from, b);
+        fputs("\"<REDACTED>\"", b);
+        i = redacted_value_end(body, body_len, i);
+        copy_from = i;
     }
-    fclose(b);
-    if (out) {
-        json_escape_append(mem, out, olen);
-        free(out);
+    fwrite(body + copy_from, 1, body_len - copy_from, b);
+    int failed = ferror(b);
+    if (fclose(b) != 0 || failed || !out) {
+        fputs("\"<REDACTED>\"", mem);
     } else {
-        fputs("\"\"", mem);
+        json_escape_append(mem, out, olen);
     }
+    free(out);
 }
 
 void slime_runtime_record_net_accept(uint64_t handle) {
@@ -950,7 +1031,13 @@ void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n
             while (vs < le && (c->rx[vs] == ' ' || c->rx[vs] == '\t')) vs++;
             const char *hv = (const char *)(c->rx + vs);
             size_t hvl = le - vs;
-            if (hnl == 12u && strncasecmp(hn, "X-Request-Id", 12u) == 0 && hvl > 0u) {
+            int denied = matches_deny_rule(hn, hnl);
+            int identity = hnl == 12u && strncasecmp(hn, "X-Request-Id", 12u) == 0 && hvl > 0u;
+            if (identity && denied) {
+                /* A generated ID cannot verify assertions about the original request. */
+                s_rec_complete = 0;
+                strcpy(s_incomplete_reason, "redacted_request_id");
+            } else if (identity) {
                 size_t copy = (hvl < sizeof(c->req_id) - 1u) ? hvl : (sizeof(c->req_id) - 1u);
                 memcpy(c->req_id, hv, copy);
                 c->req_id[copy] = '\0';
@@ -959,7 +1046,7 @@ void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n
             first_h = 0;
             json_escape_append(mem, hn, hnl);
             fputc(':', mem);
-            if (matches_deny_rule(hn, hnl)) {
+            if (denied) {
                 record_redacted_field_locked(hn, hnl);
                 fputs("\"<REDACTED>\"", mem);
             } else {

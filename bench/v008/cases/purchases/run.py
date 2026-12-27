@@ -32,10 +32,12 @@ def build(slime, folder, source):
 
 
 @contextmanager
-def server(binary, db, archive=None):
+def server(binary, db, archive=None, policy=None):
     env = {"PATH": os.environ["PATH"], "SLIME_GRANT_DB": str(db), "SLIME_GRANT_NET": "loopback"}
     if archive:
         env["SLIME_RECORD_OUT"] = str(archive)
+    if policy:
+        env["SLIME_RECORD_POLICY"] = str(policy)
     with subprocess.Popen([binary, "--db", db, "--port", "0"], env=env, cwd=db.parent,
                           text=True, stdout=subprocess.PIPE) as child:
         try:

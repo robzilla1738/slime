@@ -61,3 +61,21 @@ other recorded effect. It preserves the named probe, a 400 negative control,
 the database write and both purchases. It drops two unselected readiness
 probes and rechecks the failure signature against the supplied candidate.
 Keep the original recording for testing future behavior on the omitted routes.
+
+## Check recording redaction
+
+```fish
+python3 -B bench/v008/cases/purchases/redaction.py --slime target/debug/slime --out target/purchases-redaction
+```
+
+The synthetic client puts a marker in a cookie, an escaped JSON key's value
+and nested objects and arrays. The server also replies with a marked array.
+The check scans raw recording and retained case bytes, verifies that adjacent
+public values survive and requires both replay paths to report missing evidence.
+Explicitly denying `X-Request-Id` also removes its value from event metadata
+and marks the capture incomplete. A generated ID cannot establish the original
+request identity.
+
+This tests field-based scrubbing. Treat all captures as private. Arbitrary
+paths, unstructured text and a service copying private data into a public
+field remain outside this test.
