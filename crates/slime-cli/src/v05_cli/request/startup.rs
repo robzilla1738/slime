@@ -38,12 +38,16 @@ pub(super) fn progress(reader: &UnixStream) -> String {
     }
     let mut seen = Vec::new();
     for line in buffer[..bytes].split_inclusive(|b| *b == b'\n') {
-        if let Some(step) = line
+        let Some(step) = line
             .strip_prefix(b"slime-startup ")
             .and_then(|v| v.strip_suffix(b"\n"))
-            && let Some(name) = STEPS.iter().find(|name| name.as_bytes() == step)
-            && !seen.contains(name)
-        {
+        else {
+            continue;
+        };
+        let Some(name) = STEPS.iter().find(|name| name.as_bytes() == step) else {
+            continue;
+        };
+        if !seen.contains(name) {
             seen.push(*name);
         }
     }

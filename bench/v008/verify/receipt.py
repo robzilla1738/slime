@@ -165,7 +165,9 @@ def audit(out, binary, mode):
             and editor["planted"] == n and editor["realImporter"] is True
             and editor["targetEvidence"]["count"] == 10 and editor["targetEvidence"]["webBuilds"] == 6
             and editor["targetEvidence"]["diffTargets"] == ["native", "web"]
-            and editor["gpu"]["count"] == 4, "adapter coverage mismatch")
+            and editor["gpu"]["count"] == 4
+            and editor["allocations"] == {"count": 4, "site": "ColumnsNew", "compilerAnalysis": "static"},
+            "adapter coverage mismatch")
     history(out / "selection.jsonl", n, 8401, compiler)
     report = read(out / "conformance/report.json")
     require(report["compiler"] == compiler and report["smoke"] is smoke
