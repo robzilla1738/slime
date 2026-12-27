@@ -447,9 +447,9 @@ fn write_all_stream(mut stream: TcpStream, data: [u8], dl: u64) uses { Net } {
     }
 }
 
-fn client_disconnected(mut stream: TcpStream) -> bool uses { Net } {
+fn client_disconnected(mut stream: TcpStream, until: u64) -> bool uses { Net } {
     let mut peek = [0u8; 1]
-    match stream.read(peek.as_slice(), 0u64) {
+    match stream.read(peek.as_slice(), until) {
         Ok(0usize) => true,
         Err(e) => e != IoError.WouldBlock && e != IoError.TimedOut,
         Ok(_) => false,
@@ -470,12 +470,16 @@ fn exec_sql(conn: DbConn, sql: str, dl: u64) -> bool uses { Db } {
     }
 }
 
-fn pause_at(stop_stage: str, stage: str) uses { Db, Process } {
+fn pause_at(stop_stage: str, stage: str) -> bool uses { Db, Process } {
     let _ = Db.barrier(stage)
     if stop_stage == stage {
         println(stage)
-        let _ = Process.stdin_readline()
+        return match Process.stdin_readline() {
+            Some(command) => command.as_str() == "await_eof",
+            None => false,
+        }
     }
+    false
 }
 
 fn init_schema(conn: DbConn, dl: u64, recovery_stop: str) -> bool uses { Db, Process } {
@@ -503,7 +507,7 @@ fn init_schema(conn: DbConn, dl: u64, recovery_stop: str) -> bool uses { Db, Pro
         false
     }
     if ok3 {
-        pause_at(recovery_stop, "recovery_before_commit")
+        let _ = pause_at(recovery_stop, "recovery_before_commit")
         match tx.commit() { Ok(_) => true, Err(_) => false }
     } else {
         let _ = tx.rollback()
@@ -610,7 +614,7 @@ fn apply_checkout_in_tx(
     stop_stage: str,
     mut m: Metrics,
 ) -> (bool, HttpReply, String) uses { Db, Net, Clock, Console, Process } {
-    if client_disconnected(mut stream) {
+    if client_disconnected(mut stream, 0u64) {
         m.abandoned = m.abandoned + 1u64
         log_event("abandoned", req_trace_id, tx_id, 499u32, "client_disconnect")
         return (false, err_reply(499u32), String.new())
@@ -719,7 +723,7 @@ fn apply_checkout_in_tx(
         m.abandoned = m.abandoned + 1u64
         return (false, err_reply(st), String.new())
     }
-    pause_at(stop_stage, "after_receipt")
+    let _ = pause_at(stop_stage, "after_receipt")
 
     match conn.prepare("UPDATE balance SET stock=?, reserved=?, ledger=? WHERE singleton=1") {
         Ok(upd) => {
@@ -737,8 +741,12 @@ fn apply_checkout_in_tx(
         return (false, err_reply(st), String.new())
     }
 
-    pause_at(stop_stage, "before_commit")
-    if client_disconnected(mut stream) {
+    // The recorder can release this explicit barrier before the peer's FIN
+    // reaches the socket. Wait for real EOF, bounded by the request deadline.
+    // Ordinary service requests and "go" retain their nonblocking check.
+    let wait_eof = pause_at(stop_stage, "before_commit")
+    let until = if wait_eof { dl } else { 0u64 }
+    if client_disconnected(mut stream, until) {
         m.abandoned = m.abandoned + 1u64
         log_event("abandoned", req_trace_id, tx_id, 499u32, "client_disconnect")
         return (false, err_reply(499u32), String.new())
@@ -762,7 +770,7 @@ fn execute_checkout(
 ) -> HttpReply uses { Db, Net, Clock, Console, Process } {
     m.tx_seq = m.tx_seq + 1u64
     let tx_id = m.tx_seq
-    pause_at(stop_stage, "before_begin")
+    let _ = pause_at(stop_stage, "before_begin")
     let tx = match conn.begin_tx(dl) {
         Ok(t) => t,
         Err(_) => {
@@ -772,12 +780,12 @@ fn execute_checkout(
             return err_reply(st)
         }
     }
-    pause_at(stop_stage, "after_begin")
+    let _ = pause_at(stop_stage, "after_begin")
     let (should_commit, reply, receipt) = apply_checkout_in_tx(conn, mut stream, order, req_trace_id, tx_id, dl, stop_stage, mut m)
     if should_commit {
         match tx.commit() {
             Ok(_) => {
-                pause_at(stop_stage, "after_commit")
+                let _ = pause_at(stop_stage, "after_commit")
                 m.committed = m.committed + 1u64
                 log_event("committed", req_trace_id, tx_id, 201u32, "ok")
                 HttpReply { status: 201u32, body: str_to_bytes(receipt.as_str()) }

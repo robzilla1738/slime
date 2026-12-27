@@ -119,7 +119,8 @@ uint32_t slime_cap_net_tcpstream_read(
     slime_io_err_t rc = slime_net_v1_tcp_read(cap_net(), h, buf, (size_t)cap, dl, &n);
     if (out_n) *out_n = (uint64_t)n;
 #ifdef SLIME_STORE_RECORDING
-    if (rc == SLIME_IO_OK && n > 0u) slime_runtime_record_net_read(h, buf, n);
+    /* Only a positive-length read can distinguish peer EOF from an empty buffer. */
+    if (rc == SLIME_IO_OK && cap > 0u) slime_runtime_record_net_read(h, buf, n);
 #endif
     return (uint32_t)rc;
 }

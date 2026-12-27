@@ -115,6 +115,7 @@ typedef struct {
     size_t rx_cap;
     int rx_overflow;
     int req_emitted;
+    int peer_eof;
     uint8_t *tx;
     size_t tx_len;
     size_t tx_cap;
@@ -770,8 +771,17 @@ void slime_runtime_record_net_accept(uint64_t handle) {
 
 void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n) {
     pthread_mutex_lock(&s_rec_mu);
-    if (!s_rec_enabled || n == 0u || !buf) { pthread_mutex_unlock(&s_rec_mu); return; }
-    rec_conn_t *c = find_or_alloc_conn_locked(handle, 1);
+    if (!s_rec_enabled || !buf) { pthread_mutex_unlock(&s_rec_mu); return; }
+    rec_conn_t *c = find_or_alloc_conn_locked(handle, n > 0u);
+    if (n == 0u) {
+        if (c && c->req_emitted && !c->resp_emitted && !c->peer_eof) {
+            c->peer_eof = 1;
+            emit_handle_event_locked(SLIME_EV_CLIENT_DISCONNECT, "ClientDisconnect", handle,
+                                     c->req_id, "{\"reason\":\"peer_write_eof\"}");
+        }
+        pthread_mutex_unlock(&s_rec_mu);
+        return;
+    }
     if (!c || c->req_emitted) { pthread_mutex_unlock(&s_rec_mu); return; }
     conn_append_buf_locked(&c->rx, &c->rx_len, &c->rx_cap, &c->rx_overflow, buf, n);
     if (c->rx_overflow) {

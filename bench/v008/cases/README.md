@@ -92,3 +92,18 @@ env SLIME_ORDER_BIN="$PWD/target/order-check/slime_order" node --test apps/order
 ```
 
 The separate 30-second stress test in `verify_extras.mjs` treats a reset of any measured request as unexpected, including fresh connections during bursts. The deliberate partial disconnects remain a separate workload. Record errors by phase, socket reuse and timing. Descriptor and resident memory samples are independent of allocation leak analysis. No leak result is implied by missing data.
+
+## Shop overlapping clients and cancellation
+
+```fish
+python3 -B bench/v008/cases/shop_schedule.py --out target/v008-shop-schedule.json
+```
+
+The harness builds three native development binaries sequentially. Two faults are compiled into separate copies of Shop. The unmodified service is the repair. For each incident the harness retains the faulty recording and contract, reads the requests back from the resulting `.slimecase`, and replays them against both binaries. A separate schedule binds the case, contract and recording digests to the client actions at Shop’s existing `before_commit` barrier. Wrong half-close targets and mismatched archive hashes must be rejected before replay.
+
+- **Overlapping requests.** B arrives while A is waiting to commit. A retry arrives while B is waiting to commit. The faulty server returns identical receipts but debits A twice. SQLite shows 12,000 cents instead of 7,500. Both `prove` and retained `test --offline` reproduce the defect at `A_retry` in admitted order and accept the unmodified service.
+- **Cancellation before commit.** A retry is already queued, with its last byte withheld. The first client closes its write half after the server stages the receipt and debit. A separate SQLite reader observes the result of the 499 before releasing the retry. The fault commits 4,500 cents. The repair rolls back to zero. Both end with identical 499 and 201 replies, one receipt and 4,500 cents after retry. Checking only the final rows would miss the error.
+
+The JSON report includes exact SQLite observations, transaction outcomes, receipts, first divergent ledger values, serial CLI verdicts and digests. Temporary recordings and executables stay local to the run. Shop serializes its handlers. This exercises overlapping TCP clients and a controlled disconnect, without proving parallel database execution or arbitrary task scheduling.
+
+The CLI and retained test also replay the first-request cancellation. The v2 contract names the request under `[half_close]` with `A = "before_commit"`. Shop announces the barrier before commit. The CLI half-closes the stream and signals `await_eof`. Shop waits for a real socket result under the original deadline. The recorder must observe EOF on the request connection inside the transaction, followed by its outcome and the 499 response. A committed cancellation fails even if later data looks right. Without evidence the CLI cannot certify the repair. The CLI sends the retry serially. The separate harness still verifies queueing and partial sends.

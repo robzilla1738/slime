@@ -1737,7 +1737,10 @@ fn read_sqlite_snapshot(db_path: &Path) -> Result<MemDb, String> {
     Ok(MemDb::from_prestate(tables))
 }
 
+mod cancellation;
+
 fn send_http_request(
+    interrupt: Option<&mut std::process::Child>,
     port: u16,
     ready: Option<std::net::TcpStream>,
     method: &str,
@@ -1761,6 +1764,7 @@ fn send_http_request(
     stream
         .write_all(req.as_bytes())
         .map_err(|e| format!("HTTP write failed for `{req_id}`: {e}"))?;
+    if let Some(child) = interrupt { cancellation::interrupt(child, &stream)?; }
     let mut raw = Vec::new();
     stream
         .read_to_end(&mut raw)
@@ -2304,6 +2308,13 @@ fn prove_native_http_sql(
             "missing_input:contract".into(),
         ));
     };
+    if let Some(id) = &contract.half_close {
+        if reqs.first().map(|r| &r.0) != Some(id) || cancellation::evidence(archive, id).is_err() {
+            return emit_rep(make_inconclusive("E_INCONCLUSIVE_MISSING_INPUT",
+                format!("expected first request {id} to record an in-transaction peer EOF and 499"),
+                "half_close_evidence".into()));
+        }
+    }
     let plan = match native_plan(&reqs, contract) {
         Ok(plan) => plan,
         Err(reason) => return emit_rep(make_inconclusive(
@@ -2381,6 +2392,11 @@ fn prove_native_http_sql(
         .args(["--port", &port.to_string()])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    if contract.half_close.is_some() {
+        cmd.args(["--stop", "before_commit"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped());
+    }
     let mut child = ChildGuard(
         cmd.spawn()
             .map_err(|e| format!("failed to launch isolated native candidate: {e}"))?,
@@ -2405,7 +2421,8 @@ fn prove_native_http_sql(
     let mut invariant_gap = None;
 
     for ((rid, method, path, body), check) in reqs.iter().zip(&plan) {
-        let (status, resp_body) = match send_http_request(port, ready.take(), method, path, rid, body) {
+        let interrupt = (contract.half_close.as_ref() == Some(rid)).then_some(&mut child.0);
+        let (status, resp_body) = match send_http_request(interrupt, port, ready.take(), method, path, rid, body) {
             Ok(x) => x,
             Err(e) => {
                 child.stop_gracefully();
@@ -2489,7 +2506,7 @@ fn prove_native_http_sql(
     }
 
     let rejected_probe_status = if let Some(p) = &contract.validation_probe {
-        match send_http_request(port, None, &p.method, &p.path, "probe_invalid", &p.body) {
+        match send_http_request(None, port, None, &p.method, &p.path, "probe_invalid", &p.body) {
             Ok((st, _)) => (!(400..500).contains(&st) || p.status.is_some_and(|want| want != st)).then_some(st),
             Err(e) => {
                 child.stop_gracefully();
@@ -2509,6 +2526,7 @@ fn prove_native_http_sql(
     let mut evidence_gap = None;
     let mut cleanup_failed = false;
     let mut split_commit = None;
+    let mut cancelled_commit = None;
     if needs_recording {
         let mut expected: Vec<&str> = reqs.iter().map(|r| r.0.as_str()).collect();
         if contract.validation_probe.is_some() {
@@ -2519,6 +2537,12 @@ fn prove_native_http_sql(
             .and_then(|bytes| RequestArchive::decode(&bytes))
             .and_then(|capture| {
                 let stats = slime_replay::native_lifecycle::inspect(&capture, &expected)?;
+                if let Some(id) = &contract.half_close {
+                    if cancellation::evidence(&capture, id)? == cancellation::Outcome::Committed {
+                        cancelled_commit = Some(id.clone());
+                    }
+                    effects.push(Json::s("ClientDisconnect"));
+                }
                 if verify_atomicity {
                     match slime_replay::native_lifecycle::check_atomicity(&capture, &changed) {
                         Ok(split) => {
@@ -2670,6 +2694,15 @@ fn prove_native_http_sql(
                 "E_TX_ATOMICITY", Some(rid), Json::obj([("kind", Json::s("split_commit"))]),
                 Json::s("at most one commit per request"), Json::s("multiple commits"),
                 "candidate committed multiple transactions within one request".into(),
+            ));
+        }
+    }
+    if report.is_none() {
+        if let Some(id) = cancelled_commit {
+            report = Some(make_fail(
+                "E_CANCELLED_COMMIT", Some(id), Json::obj([("kind", Json::s("TxOutcome"))]),
+                Json::s("rolled_back"), Json::s("committed"),
+                "candidate committed a cancelled request".into(),
             ));
         }
     }

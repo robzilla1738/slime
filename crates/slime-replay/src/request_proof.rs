@@ -434,6 +434,8 @@ pub struct ProofContract {
     pub expected_response_status: Option<i64>,
     /// Contract v2 names each recorded request and its expected response.
     pub response_status: BTreeMap<String, i64>,
+    /// A single TCP write half-close at the named pre-commit barrier.
+    pub half_close: Option<String>,
     pub retry_of: BTreeMap<String, String>,
     pub identity_field: BTreeMap<String, String>,
     pub response_body: BTreeMap<String, String>,
@@ -501,7 +503,7 @@ impl ProofContract {
             if let Some(sec) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
                 section = sec.trim().to_owned();
                 if !matches!(section.as_str(), "contract" | "expected_i64" | "expected_row_counts" |
-                    "readonly_digests" | "response_status" | "retry_of" | "identity_field" | "response_body" | "validation_probe" | "after_i64") {
+                    "readonly_digests" | "response_status" | "half_close" | "retry_of" | "identity_field" | "response_body" | "validation_probe" | "after_i64") {
                     return Err(format!("contract:{line_no}: unknown section {section}"));
                 }
                 if !sections.insert(section.clone()) {
@@ -537,6 +539,12 @@ impl ProofContract {
                 }
                 "identity_field" => {
                     c.identity_field.insert(id.to_owned(), parse_toml_str(val, line_no)?);
+                }
+                "half_close" => {
+                    if parse_toml_str(val, line_no)? != "before_commit" || c.half_close.is_some() {
+                        return Err(format!("contract:{line_no}: expected one half_close at before_commit"));
+                    }
+                    c.half_close = Some(id.to_owned());
                 }
                 "retry_of" => {
                     c.retry_of.insert(id.to_owned(), parse_toml_str(val, line_no)?);
@@ -617,7 +625,7 @@ impl ProofContract {
         }
         match c.contract_version {
             1 => {
-                if sections.iter().any(|s| matches!(s.as_str(), "response_status" | "retry_of" | "identity_field" | "response_body" | "validation_probe" | "after_i64")) {
+                if sections.iter().any(|s| matches!(s.as_str(), "response_status" | "half_close" | "retry_of" | "identity_field" | "response_body" | "validation_probe" | "after_i64")) {
                     return Err("request-specific assertions require contract_version = 2".into());
                 }
                 // The legacy Shop contract used a boolean to name this built-in fixture.
@@ -634,6 +642,15 @@ impl ProofContract {
                 if c.schema_id.as_deref() != Some("native_http_sql_v1") || c.response_status.is_empty()
                     || c.expected_response_status.is_some() || c.check_validation_probe {
                     return Err("contract v2 requires native_http_sql_v1 and [response_status] instead of global status/probe flags".into());
+                }
+                if sections.contains("half_close") {
+                    let Some(id) = &c.half_close else {
+                        return Err("half_close requires one request selector".into());
+                    };
+                    if c.response_status.get(id) != Some(&499) || !c.after_i64.contains_key(id)
+                        || !c.require_tx_atomicity || !c.require_handle_cleanup || !c.require_all_requests {
+                        return Err("half_close requires status 499, after_i64, all requests, transaction and cleanup evidence".into());
+                    }
                 }
                 for (retry, field) in &c.identity_field {
                     if field.trim().is_empty() || !c.retry_of.contains_key(retry) {
@@ -2230,6 +2247,7 @@ fn preserve_typed_requests(archive: &RequestArchive, contract: &ProofContract) -
         .keys()
         .chain(contract.response_body.keys())
         .chain(contract.after_i64.keys())
+        .chain(contract.half_close.iter())
         .chain(contract.retry_of.keys())
         .chain(contract.retry_of.values())
         .chain(contract.identity_field.keys())
