@@ -221,6 +221,7 @@ fn eval_case(
     param_mir_tys: &[MirType],
     args: &[PropValue],
     trace_edges: bool,
+    max_steps: u64,
 ) -> (Option<String>, Vec<BranchEdge>) {
     let mir = image.module();
     let mut vm_args = Vec::with_capacity(args.len());
@@ -231,6 +232,7 @@ fn eval_case(
         }
     }
     let mut vm = image.instantiate();
+    vm.config.max_steps = max_steps;
     if trace_edges {
         vm.set_edge_tracing(true);
     }
@@ -279,6 +281,7 @@ pub(crate) fn run_forall_test(
     params: &[ForallParam],
     fuzz_cases: usize,
     seed: u64,
+    max_steps: u64,
 ) -> ForallTestOutcome {
     let Some(func) = image.module().func_by_name(fn_name) else {
         return ForallTestOutcome {
@@ -303,13 +306,13 @@ pub(crate) fn run_forall_test(
 
     for case_idx in 0..fuzz_cases {
         let (case_seed, args) = scheduler.next_input(&prop_types, max_len);
-        let (err_opt, edges) = eval_case(image, sources, func.id, &param_mir_tys, &args, true);
+        let (err_opt, edges) = eval_case(image, sources, func.id, &param_mir_tys, &args, true, max_steps);
         scheduler.record_execution(case_seed, args.clone(), &edges);
 
         if let Some(first_err) = err_opt {
             let mut last_err = first_err;
             let shrunk = shrink_args(&args, ShrinkConfig::default(), |cand| {
-                let (e, _) = eval_case(image, sources, func.id, &param_mir_tys, cand, false);
+                let (e, _) = eval_case(image, sources, func.id, &param_mir_tys, cand, false, max_steps);
                 if let Some(msg) = e {
                     last_err = msg;
                     true

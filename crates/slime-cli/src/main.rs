@@ -7,6 +7,7 @@ mod cartridge;
 mod ci;
 mod codegen_explain;
 mod commands;
+mod jit_tests;
 mod compute;
 mod context;
 mod db_rpc;
@@ -170,6 +171,8 @@ fn main() {
             sims,
             file,
             filter,
+            max_steps,
+            jobs,
             backend,
             jit_verify,
             gpu_oracle,
@@ -185,7 +188,9 @@ fn main() {
         } => commands::cmd_test(
             sims,
             &file,
-            filter.as_deref(),
+            &filter,
+            max_steps,
+            jobs,
             backend,
             jit_verify,
             gpu_oracle,
@@ -208,6 +213,7 @@ fn main() {
             record,
             fault_inject,
             opt,
+            codegen_units,
             target_cpu,
             simd128,
             host_allocator,
@@ -219,6 +225,8 @@ fn main() {
             out,
             emit_llvm,
             emit_shaders,
+            spirv_y_up,
+            spirv_combined_samplers,
             emit_compute,
             bundle_html,
             budget_bytes,
@@ -235,6 +243,7 @@ fn main() {
             record,
             fault_inject,
             opt,
+            codegen_units,
             target_cpu,
             simd128,
             host_allocator,
@@ -246,6 +255,8 @@ fn main() {
             out: out.as_deref(),
             emit_llvm,
             emit_shaders,
+            spirv_y_up,
+            spirv_combined_samplers,
             emit_compute,
             bundle_html,
             budget_bytes,

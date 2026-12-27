@@ -172,6 +172,7 @@ impl Checker<'_> {
                     method == "split_at_mut",
                 ),
                 "pop" => (vec![], Ty::Option(t.clone()), true),
+                "remove" | "swap_remove" => (vec![index], Ty::Option(t.clone()), true),
                 "retain_mut" => (
                     vec![Ty::Fn {
                         params: vec![(ParamMode::Mut, (**t).clone())],

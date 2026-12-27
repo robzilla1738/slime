@@ -21,6 +21,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -536,4 +537,56 @@ slime_io_err_t slime_io_v1_fs_read_dir(slime_io_v1_fs_t *fs, const char *rel_dir
     *out_names = names;
     *out_count = count;
     return SLIME_IO_OK;
+}
+
+/* Commit only by rename within the opened parent. The destination is never
+ * opened for writing and a collision cannot truncate a pre-existing file. */
+slime_io_err_t slime_io_v1_fs_write_atomic(
+    slime_io_v1_fs_t *fs, const char *rel_path, const uint8_t *data, uint64_t len) {
+    if (!fs || (len && !data)) return SLIME_IO_ERR_INVALID_INPUT;
+    if (!fs->granted || fs->readonly) return SLIME_IO_ERR_PERMISSION_DENIED;
+    if (len > 16u * 1024u * 1024u) return SLIME_IO_ERR_NO_SPACE;
+    char buf[1024];
+    const char *segs[64];
+    size_t n = 0;
+    slime_io_err_t rc = validate_rel_path(rel_path, buf, sizeof(buf), segs, 64, &n);
+    if (rc != SLIME_IO_OK) return rc;
+    if (!n) return SLIME_IO_ERR_INVALID_INPUT;
+    int parent = -1, owned = 0;
+    rc = open_parent_dirat(fs->root_fd, segs, n, &parent, &owned);
+    if (rc != SLIME_IO_OK) return rc;
+    const char *dest = segs[n - 1];
+    struct stat st;
+    if (fstatat(parent, dest, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (S_ISLNK(st.st_mode)) rc = SLIME_IO_ERR_PATH_ESCAPE;
+        else if (!S_ISREG(st.st_mode)) rc = SLIME_IO_ERR_INVALID_INPUT;
+    } else if (errno != ENOENT) rc = map_errno_v1(errno);
+    if (rc != SLIME_IO_OK) goto done;
+    static atomic_uint serial;
+    char tmp[64];
+    int fd = -1;
+    for (unsigned i = 0; i < 128; ++i) {
+        snprintf(tmp, sizeof(tmp), ".slime-%ld-%u.tmp", (long)getpid(),
+            atomic_fetch_add_explicit(&serial, 1, memory_order_relaxed));
+        if (!strcmp(tmp, dest)) continue;
+        fd = openat(parent, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0) break;
+        if (errno != EEXIST) { rc = map_errno_v1(errno); goto done; }
+    }
+    if (fd < 0) { rc = SLIME_IO_ERR_ALREADY_EXISTS; goto done; }
+    size_t pos = 0;
+    while (pos < len) {
+        ssize_t count = write(fd, data + pos, (size_t)len - pos);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) { rc = count ? map_errno_v1(errno) : SLIME_IO_ERR_IO; break; }
+        pos += (size_t)count;
+    }
+    if (rc == SLIME_IO_OK && fsync(fd) != 0) rc = map_errno_v1(errno);
+    if (close(fd) != 0 && rc == SLIME_IO_OK) rc = map_errno_v1(errno);
+    if (rc == SLIME_IO_OK && renameat(parent, tmp, parent, dest) != 0) rc = map_errno_v1(errno);
+    if (rc != SLIME_IO_OK) unlinkat(parent, tmp, 0);
+    else if (fsync(parent) != 0) rc = map_errno_v1(errno);
+done:
+    if (owned) close(parent);
+    return rc;
 }

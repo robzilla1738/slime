@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::time::Instant;
 
-use slime_cranelift::{CraneliftError, JitOptions, LiveSession, VerifyMode};
+use slime_cranelift::{JitOptions, LiveSession, VerifyMode};
 use slime_db::SlimeDb;
 use slime_diagnostics::{
     render_diagnostics_human, render_diagnostics_json, ColorMode, Diagnostic, FileId, RenderConfig,
@@ -25,7 +25,7 @@ use slime_interop::size_report::{
     format_ledger_json_with_checks, format_size_diff_json_with_checks, format_size_json_with_checks,
     format_size_table_with_checks,
 };
-use slime_llvm::driver::compile_native_staged;
+use slime_llvm::driver::{compile_native_with_units, NativeUnits};
 use slime_llvm::{compile_native, emit_module, CodegenOptions, OptLevel, Target};
 use slime_lower::{
     compile_source_with_edition, compile_to_mir_for_target_with_edition, BuildProfile,
@@ -62,6 +62,7 @@ pub struct BuildRequest<'a> {
     /// Opt-in fault-injection barrier linking for `--target native` (`0 B` linked when omitted).
     pub fault_inject: bool,
     pub opt: Option<OptLevel>,
+    pub codegen_units: usize,
     pub target_cpu: slime_llvm::TargetCpu,
     pub simd128: Option<bool>,
     pub host_allocator: bool,
@@ -80,6 +81,10 @@ pub struct BuildRequest<'a> {
     pub emit_llvm: bool,
     /// Write Naga shaders (`.wgsl`, `.spv`, `.msl`, `.hlsl`, `.manifest.json`).
     pub emit_shaders: bool,
+    /// Use Y-up with a positive-height Vulkan viewport.
+    pub spirv_y_up: bool,
+    /// Bind paired Vulkan textures and samplers as combined descriptors.
+    pub spirv_combined_samplers: bool,
     /// Generate a WebGPU and batched Wasm runner for pointwise maps.
     pub emit_compute: bool,
     /// Bundle web output into a single self-contained `.html` app via `tools/bundle_web.mjs`.
@@ -440,6 +445,7 @@ fn build_native_harness(
     vals: &[Value],
     has_print: bool,
     split_result: bool,
+    binary_main: bool,
 ) -> Result<String, String> {
     let ret_c = c_type_for_mir(ret)
         .ok_or_else(|| format!("native CLI harness does not yet print return type `{ret:?}`"))?;
@@ -470,6 +476,8 @@ fn build_native_harness(
     let call_expr = format!("{fn_name}({})", call_args.join(", "));
     let out_stream = if split_result { "rf" } else { "stdout" };
     let body = match ret {
+        MirType::I32 if binary_main => format!("  return (int)({call_expr});\n"),
+        _ if binary_main => format!("  (void){call_expr};\n"),
         MirType::Unit if has_print => format!("  {call_expr};\n"),
         MirType::Unit => format!("  {call_expr};\n  puts(\"()\");\n"),
         MirType::Bool => format!("  fprintf({out_stream}, \"%s\\n\", {call_expr} ? \"true\" : \"false\");\n"),
@@ -940,7 +948,19 @@ pub fn cmd_run(
         vals.push(parse_typed_arg(spec, ty)?);
     }
 
-    let has_print = mir.functions.iter().any(|f| {
+    let has_stdio = func.needs.contains("Stdio");
+    if has_stdio && backend == RunBackend::Native && io_cfg.mode != crate::cap_providers::IoMode::Os {
+        return Err("native Stdio requires --io-mode os".into());
+    }
+    let binary_stdout = has_stdio && io_cfg.mode == crate::cap_providers::IoMode::Os && mir.functions.iter().any(|f| {
+        f.blocks.iter().any(|b| b.stmts.iter().any(|s| matches!(s,
+            slime_mir::Statement::CapabilityCall { cap, method, .. }
+                if cap == "Stdio" && method == "write_bytes")))
+    });
+    if binary_stdout && json {
+        return Err("Stdio.write_bytes needs exclusive access to stdout. Remove --json".into());
+    }
+    let has_print = binary_stdout || mir.functions.iter().any(|f| {
         f.blocks
             .iter()
             .any(|b| b.stmts.iter().any(|s| matches!(s, slime_mir::Statement::Print { .. })))
@@ -1095,7 +1115,7 @@ pub fn cmd_run(
                 emitted.llvm_ir
             };
             let split_result = has_print && ret_ty != MirType::Unit;
-            let harness = build_native_harness(entry_sym, &param_tys, &ret_ty, &vals, has_print, split_result)?;
+            let harness = build_native_harness(entry_sym, &param_tys, &ret_ty, &vals, has_print, split_result, false)?;
             let harness = inject_native_runtime_init(harness, &ir_owned, false);
             let bin = std::env::temp_dir().join(format!(
                 "slime_run_{}_{}",
@@ -1111,6 +1131,9 @@ pub fn cmd_run(
                 .map_err(|e| e.to_string())?;
             let mut proc = ProcessCommand::new(&bin);
             proc.stdin(std::process::Stdio::inherit());
+            if binary_stdout {
+                proc.stdout(std::process::Stdio::inherit());
+            }
             io_cfg.apply_native_env(&mut proc);
             if split_result {
                 proc.arg(&res_file);
@@ -1204,6 +1227,10 @@ pub fn cmd_run(
             json_escape(&target_name),
             json_escape(&printed)
         );
+    } else if binary_stdout {
+        // The stream belongs to the program. Appending a formatted return
+        // value (including Unit) would silently corrupt a binary protocol.
+        print!("{printed}");
     } else if !printed.is_empty() {
         print!("{printed}");
         if ret_ty != MirType::Unit {
@@ -1240,7 +1267,9 @@ pub(crate) fn test_plan_render(file: &str, offline: bool) -> Result<(i32, String
         0,
         &mut program,
         file,
+        &[],
         None,
+        1,
         TestBackend::Vm,
         false,
         false,
@@ -1261,7 +1290,9 @@ pub(crate) fn test_plan_render(file: &str, offline: bool) -> Result<(i32, String
 pub fn cmd_test(
     sims: usize,
     file: &str,
-    filter: Option<&str>,
+    filter: &[String],
+    max_steps: Option<u64>,
+    jobs: usize,
     backend: TestBackend,
     jit_verify: bool,
     gpu_oracle: bool,
@@ -1276,7 +1307,7 @@ pub fn cmd_test(
     json: bool,
 ) -> Result<i32, String> {
     let execute = |program: &mut TestProgram, start, summary: &mut String| {
-        run_tests(sims, program, file, filter, backend, jit_verify, gpu_oracle, fuzz_cases,
+        run_tests(sims, program, file, filter, max_steps, jobs, backend, jit_verify, gpu_oracle, fuzz_cases,
                   seed, save_run, no_record, plan, json, start, summary)
     };
     let compile = || compile_tests(file, locked, offline, json, watch, gpu_oracle);
@@ -1311,7 +1342,7 @@ pub(crate) struct TestProgram {
     pub inputs: crate::source_watch::Inputs,
     pub bodies: crate::test_plan::BodyCache,
     pub(crate) pending_empty: Option<(u64, usize)>,
-    ast_names: Vec<String>,
+    ast_names: Vec<(String, Option<u64>)>,
     pub(crate) gpu: Option<slime_gpu::GpuModule>,
     #[cfg(unix)]
     _loaded_libs: Vec<slime_cranelift::trampoline::DynamicLib>,
@@ -1349,7 +1380,7 @@ fn compile_tests(
     let mut inputs = crate::source_watch::Inputs::default();
     let mut sources = SourceMap::new();
     let mut lockfile = None;
-    let (ast_names, mir, gpu, _loaded_libs): (Vec<String>, _, _, Vec<_>) = if let Some(pkg_dir) = resolve_package_dir(file) {
+    let (ast_names, mir, gpu, _loaded_libs): (Vec<_>, _, _, Vec<_>) = if let Some(pkg_dir) = resolve_package_dir(file) {
         let pkg = compile_package_with_sources(
             &pkg_dir,
             &CompilePkgOptions {
@@ -1366,7 +1397,7 @@ fn compile_tests(
             inputs = crate::source_watch::Inputs::package(&pkg, locked)?;
         }
         lockfile = Some(pkg.lockfile);
-        (pkg.hir.tests.into_iter().map(|t| t.name).collect(), pkg.mir, pkg.gpu, libs)
+        (pkg.hir.tests.iter().map(|t| (t.name.clone(), pkg.hir.def(t.def_id).and_then(|d| d.attrs.max_steps))).collect(), pkg.mir, pkg.gpu, libs)
     } else {
         let source = if watch {
             crate::source_watch::read_watched_text(file)?
@@ -1391,7 +1422,7 @@ fn compile_tests(
         let gpu = gpu_oracle.then(|| {
             slime_lower::lower_to_gpu(&module_stem(file), &hir, &check).map_err(render)
         }).transpose()?;
-        let names = hir.tests.into_iter().map(|test| test.name).collect();
+        let names = hir.tests.iter().map(|t| (t.name.clone(), hir.def(t.def_id).and_then(|d| d.attrs.max_steps))).collect();
         sources.add_file(file, source);
         (names, mir, gpu, Vec::new())
     };
@@ -1403,7 +1434,9 @@ fn run_tests(
     sims: usize,
     program: &mut TestProgram,
     file: &str,
-    filter: Option<&str>,
+    filter: &[String],
+    max_steps: Option<u64>,
+    jobs: usize,
     backend: TestBackend,
     jit_verify: bool,
     gpu_oracle: bool,
@@ -1419,6 +1452,7 @@ fn run_tests(
     let bodies = &mut program.bodies;
     let (ast_names, mir, sources, lockfile) = (&program.ast_names, &program.mir, &program.sources, &program.lockfile);
     let mut tests = Vec::new();
+    let mut budgets = Vec::new();
     for f in &mir.functions {
         if !f.name.starts_with("__test_") {
             continue;
@@ -1428,14 +1462,15 @@ fn run_tests(
             .strip_prefix("__test_")
             .and_then(|s| s.split('_').next())
             .and_then(|n| n.parse::<usize>().ok());
-        let label = idx
-            .and_then(|i| ast_names.get(i).cloned())
-            .unwrap_or_else(|| f.name.clone());
-        if let Some(pat) = filter {
-            if !label.contains(pat) {
-                continue;
-            }
+        let (label, attr) = idx.and_then(|i| ast_names.get(i).cloned())
+            .unwrap_or_else(|| (f.name.clone(), None));
+        if !filter.is_empty() && !filter.iter().any(|pat| label.contains(pat)) {
+            continue;
         }
+        budgets.push(match max_steps.or(attr).unwrap_or(100_000_000) {
+            0 => u64::MAX,
+            n => n,
+        });
         tests.push((label, f.name.clone(), f.id));
     }
 
@@ -1468,7 +1503,7 @@ fn run_tests(
 
     use crate::test_plan::{Mode, Plan};
     let can_plan = sims == 0 && plan != Mode::Full && backend == TestBackend::Vm
-        && !gpu_oracle && filter.is_none() && save_run.is_none();
+        && !gpu_oracle && filter.is_empty() && save_run.is_none();
     // Opening the store invalidates prior verdicts before execution. An
     // empty watched suite executes nothing, so defer eviction to publication.
     let mut cache = if can_plan && tests.is_empty() && !program.inputs.files.is_empty() {
@@ -1495,9 +1530,18 @@ fn run_tests(
     let mut results_json = String::from("[");
 
     let image = std::cell::LazyCell::new(|| slime_vm::VmImage::new(mir));
+    // A package is lowered and compiled once, even for repeated --filter.
+    // FFI may carry process-global state, so keep those suites serial.
+    if backend == TestBackend::Jit && jobs > 1 && !mir.extern_fns.is_empty() {
+        return Err("--jobs > 1 requires a module without foreign calls".into());
+    }
+    let jit = std::cell::LazyCell::new(|| LiveSession::new(mir.clone(), jit_opts)
+        .map(LiveSession::into_image).map_err(|e| e.to_string()));
+    let mut batch = std::collections::VecDeque::new();
     for (i, (test_name, fn_name, fid)) in tests.iter().enumerate() {
         let t0 = Instant::now();
-        let decision = cache.as_mut().map(|store| store.decide(mir, *fid, fn_name));
+        let max_steps = budgets[i];
+        let decision = cache.as_mut().map(|store| store.decide(mir, *fid, fn_name, max_steps));
         let predicted = decision.as_ref().is_some_and(|d| d.hit());
         let reuse = predicted && plan == Mode::Reuse;
         let mut observed = crate::v05_cli::VmRecording::new(mir, sources, seed);
@@ -1505,31 +1549,38 @@ fn run_tests(
         let mut test_output = String::new();
         let mut test_trap = None;
         let mut alternative_failed = false;
-        let releases = mir.release_tests.get(fn_name)
+        let mut jit_ms = None;
+        let is_jit = backend == TestBackend::Jit && !mir.forall_tests.contains_key(fn_name);
+        let releases = (!is_jit).then(|| mir.release_tests.get(fn_name)).flatten()
             .map(|text| slime_replay::releases::ReleaseGuard::decode(text)).transpose();
-        let (err_msg, mut extra_json) = if let Err(message) = &releases {
+        let (err_msg, mut extra_json) = if is_jit {
+            if batch.is_empty() {
+                let count = tests[i..].iter().take(jobs)
+                    .take_while(|(_, name, _)| !mir.forall_tests.contains_key(name)).count();
+                batch = crate::jit_tests::batch(&jit, &image, sources, &tests[i..i + count])?;
+            }
+            let result = batch.pop_front().ok_or("missing JIT test result")?;
+            jit_ms = Some(result.ms);
+            if !json && !result.stdout.is_empty() {
+                print!("{}", result.stdout);
+            }
+            test_trap = result.trap;
+            test_output = result.stdout;
+            (result.message, String::new())
+        } else if let Err(message) = &releases {
             (Some(message.clone()), String::new())
         } else if reuse {
             reused += 1;
             (None, String::new())
         } else if let Some(params) = mir.forall_tests.get(fn_name) {
             let outcome = crate::prop_test::run_forall_test(
-                &image, sources, file, test_name, fn_name, params, fuzz_cases, seed,
+                &image, sources, file, test_name, fn_name, params, fuzz_cases, seed, max_steps,
             );
             let fields = crate::prop_test::forall_outcome_json_fields(&outcome);
             (outcome.error, fields)
         } else {
             let releases = releases?;
-            let fixture = mir.provider_tests.get(fn_name)
-                .map(|text| slime_replay::clock::ClockTape::decode(text)).transpose()?;
-            if let Some(tape) = &fixture {
-                if !mir.extern_fns.is_empty() || mir.contains_secrets || mir.functions.iter().any(|f| f.is_fast_math) {
-                    return Err("clock fixture requires a secret-free, deterministic module without foreign calls".into());
-                }
-                if backend == TestBackend::Jit && tape.task_ids().any(|id| id != 0) {
-                    return Err("JIT cannot replay VM child task identities".into());
-                }
-            }
+            let fixture = crate::jit_tests::fixture(mir, fn_name)?;
             let mut replay = fixture.as_ref().map(|tape| tape.replay());
             let mut sandbox = TestCaps {
                 replay: slime_replay::ReplayCapabilityProvider::from_image(&image),
@@ -1540,77 +1591,54 @@ fn run_tests(
                 None => &mut sandbox,
             };
             let mut simulation = (sims > 0).then(|| crate::v05_cli::Exploration::new(sims));
-            let msg = match backend {
-                TestBackend::Vm => {
-                    let mut vm = image.instantiate();
-                    if releases.is_some() || simulation.is_some() {
-                        vm.trace_collections();
-                    }
-                    let hook = observed.trace.hook(!no_record);
-                    let res = match simulation.as_mut().and_then(|s| s.reference()) {
-                        Some(schedule) => {
-                            vm.call_scheduled_with_caps(fn_name, Vec::new(), schedule, caps, hook)
-                        }
-                        None => vm.call(*fid, Vec::new(), caps, hook),
-                    };
-                    let stdout = vm.take_stdout();
-                    if !json && !stdout.is_empty() {
-                        print!("{stdout}");
-                    }
-                    match res {
-                        Ok(_) => {
-                            let error = releases.as_ref().and_then(|guard| {
-                                guard.check(vm.collection_releases()).err()
-                            });
-                            if error.is_some() {
-                                test_output = stdout;
-                                error
-                            } else {
-                                simulation.as_mut().and_then(|orders| {
-                                    let error = orders.check_test(&vm, fn_name, &stdout).err();
-                                    alternative_failed = error.is_some();
-                                    if !json { println!("  {test_name}{}", orders.summary()); }
-                                    error
-                                })
-                            }
-                        }
-                        Err(VmError::Trap { code, message, span }) => {
-                            test_trap = Some(code);
-                            observed.trap(&vm, span, fn_name);
-                            test_output = stdout;
-                            Some(format_located_trap(sources, span, code, &message))
-                        }
-                        Err(e) => Some(e.to_string()),
-                    }
+            let msg = {
+                let mut vm = image.instantiate();
+                vm.config.max_steps = max_steps;
+                if releases.is_some() || simulation.is_some() {
+                    vm.trace_collections();
                 }
-                TestBackend::Jit => match LiveSession::new(mir.clone(), jit_opts.clone()) {
-                    Ok(mut session) => {
-                        if releases.is_some() {
-                            session.trace_collections();
+                let hook = observed.trace.hook(!no_record);
+                let res = match simulation.as_mut().and_then(|s| s.reference()) {
+                    Some(schedule) => {
+                        vm.call_scheduled_with_caps(fn_name, Vec::new(), schedule, caps, hook)
+                    }
+                    None => vm.call(*fid, Vec::new(), caps, hook),
+                };
+                let stdout = vm.take_stdout();
+                if !json && !stdout.is_empty() {
+                    print!("{stdout}");
+                }
+                match res {
+                    Ok(_) => {
+                        let error = releases.as_ref().and_then(|guard| {
+                            guard.check(vm.collection_releases()).err()
+                        });
+                        if error.is_some() {
+                            test_output = stdout;
+                            error
+                        } else {
+                            simulation.as_mut().and_then(|orders| {
+                                let error = orders.check_test(&vm, fn_name, &stdout).err();
+                                alternative_failed = error.is_some();
+                                if !json { println!("  {test_name}{}", orders.summary()); }
+                                error
+                            })
                         }
-                        let res = session.call_by_name_with_caps(fn_name, Vec::new(), caps);
-                        let stdout = session.take_stdout();
-                        if !json && !stdout.is_empty() {
-                            print!("{stdout}");
-                        }
-                        match res {
-                            Ok(_) => releases.as_ref().and_then(|guard| guard.check(session.collection_releases()).err()),
-                            Err(CraneliftError::Trap { code, message, span }) => {
-                                test_trap = Some(code);
-                                test_output = stdout;
-                                Some(format_located_trap(sources, span, code, &message))
-                            }
-                            Err(e) => Some(e.to_string()),
-                        }
+                    }
+                    Err(VmError::Trap { code, message, span }) => {
+                        test_trap = Some(code);
+                        observed.trap(&vm, span, fn_name);
+                        test_output = stdout;
+                        Some(format_located_trap(sources, span, code, &message))
                     }
                     Err(e) => Some(e.to_string()),
-                },
+                }
             };
             let msg = replay.as_ref().and_then(|provider| provider.finish().err()).or(msg);
             let fields = simulation.map(|orders| format!(",{}", orders.fields())).unwrap_or_default();
             (msg, fields)
         };
-        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let ms = jit_ms.unwrap_or_else(|| t0.elapsed().as_secs_f64() * 1000.0);
         let ok = err_msg.is_none();
         if plan != Mode::Full {
             let reason = decision.as_ref().map_or("full_execution", |d| d.reason);
@@ -1747,7 +1775,7 @@ fn run_gpu_oracle(
     gpu_mod: &slime_gpu::GpuModule,
     passed: &mut usize,
     failed: &mut usize,
-    filter: Option<&str>,
+    filter: &[String],
     json: bool,
     results_json: &mut String,
     need_comma_first: bool,
@@ -1762,10 +1790,8 @@ fn run_gpu_oracle(
             continue;
         };
         let label = format!("gpu_oracle::{}", func.name);
-        if let Some(pat) = filter {
-            if !label.contains(pat) && !func.name.contains(pat) {
-                continue;
-            }
+        if !filter.is_empty() && !filter.iter().any(|pat| label.contains(pat)) {
+            continue;
         }
         let t0 = Instant::now();
         let mut coverage = None;
@@ -1881,12 +1907,12 @@ pub(crate) fn compile_gpu_source(file: &str, source: &str, json: bool) -> Result
         .map_err(|diags| render_diags(file, source, &diags, json))
 }
 
-pub(crate) fn try_compile_shaders(file: &str, source: &str) -> Result<Option<slime_gpu::CompiledGpuBundle>, String> {
+fn try_compile_shaders(file: &str, source: &str, options: &CompileOptions) -> Result<Option<slime_gpu::CompiledGpuBundle>, String> {
     let gpu_mod = compile_gpu_source(file, source, false)?;
     if !gpu_mod.functions.iter().any(|f| f.stage.is_some()) {
         return Ok(None);
     }
-    compile_gpu_module(&gpu_mod, &BackendLimits::default(), &CompileOptions::default())
+    compile_gpu_module(&gpu_mod, &BackendLimits::default(), options)
         .map(Some)
         .map_err(|e| format!("shader compile failed: {e}"))
 }
@@ -2148,6 +2174,11 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
         budget.max_gzip_kb = Some(g);
     }
 
+    let shader_options = CompileOptions {
+        spv_adjust_coordinate_space: req.spirv_y_up,
+        spv_combined_samplers: req.spirv_combined_samplers,
+        ..CompileOptions::default()
+    };
     let shaders = if req.emit_shaders
         || req.emit_compute
         || req.bundle_html
@@ -2161,10 +2192,10 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
         )
     {
         if let Some(src) = &source {
-            try_compile_shaders(req.file, src)?
+            try_compile_shaders(req.file, src, &shader_options)?
         } else {
             package_gpu.as_ref().map(|gpu| {
-                compile_gpu_module(gpu, &BackendLimits::default(), &CompileOptions::default())
+                compile_gpu_module(gpu, &BackendLimits::default(), &shader_options)
                     .map_err(|e| format!("shader compile failed: {e}"))
             }).transpose()?
         }
@@ -2231,6 +2262,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
     // Keep MIR unused warnings quiet for mut.
     let _ = &mut mir;
 
+    let units = (req.codegen_units > 1).then(|| crate::native_reuse::Units::new(&req, &mir));
     let mut reuse_slot = None;
     let mut reused = false;
     let mut reused_ir = None;
@@ -2667,7 +2699,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             if let Some(flag) = opts.target_cpu.clang_flag(&opts.native_triple) {
                 cmd.arg(flag);
             }
-            cmd.arg(if req.release { opt.as_flag() } else if req.debug { "-O0" } else { "-O2" })
+            cmd.arg(if req.release || req.opt.is_some() || req.debug { opt.as_flag() } else { "-O2" })
                 .args(["-ffunction-sections", "-fdata-sections"])
                 .arg(format!("-I{}", rt_dir.join("slime-rt-native").display()));
             if has_obs {
@@ -2779,7 +2811,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 if let Some(flag) = opts.target_cpu.clang_flag(&opts.native_triple) {
                     cmd.arg(flag);
                 }
-                cmd.arg(if req.release { opt.as_flag() } else if req.debug { "-O0" } else { "-O2" })
+                cmd.arg(if req.release || req.opt.is_some() || req.debug { opt.as_flag() } else { "-O2" })
                     .args(["-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"])
                     .arg(format!("-I{}", rt_dir.join("slime-rt-native").display()))
                     .arg(format!("-I{}", rt_dir.join("slime-rt-c").display()));
@@ -2790,7 +2822,12 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                         let _ = fs::remove_dir_all(&cr_dir);
                         e.to_string()
                     })?;
-                cmd.args(["-x", "ir"]).arg(&ll);
+                if let Some(units) = &units {
+                    let objects = units.compile(&cmd, &ll, &cr_dir).map_err(|e| e.to_string())?;
+                    cmd.args(["-x", "none"]).args(objects);
+                } else {
+                    cmd.args(["-x", "ir"]).arg(&ll);
+                }
                 if !cr_objs.is_empty() {
                     cmd.args(["-x", "none"]);
                     for cr in &cr_objs {
@@ -2852,7 +2889,11 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                         });
                         (
                             rename_llvm_main(&emitted.llvm_ir),
-                            build_native_harness("__slime_user_main", &ptys, &main_fn.ret_ty, &[], has_print, false)?,
+                            build_native_harness(
+                                "__slime_user_main", &ptys, &main_fn.ret_ty, &[], has_print, false,
+                                main_fn.needs.contains("Stdio")
+                                    && emitted.llvm_ir.contains("@slime_cap_process_write_bytes("),
+                            )?,
                         )
                     } else if main_fn.ret_ty == MirType::I32
                         && main_fn.param_locals().iter().map(|p| &p.ty)
@@ -2872,8 +2913,9 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 };
                 let harness = inject_native_runtime_init(harness, &ir_for_link, req.record);
                 let published = publication.as_ref().expect("native staging directory").root().join(&stem);
-                let compiled = compile_native_staged(
+                let compiled = compile_native_with_units(
                     &ir_for_link, &bin_out, &opts, Some(&harness), req.record, &pkg_links, &published,
+                    units.as_ref().map(|u| u as &dyn NativeUnits),
                 ).map_err(|e| if pkg_links.is_empty() { e.to_string() } else { format!("native link failed:\n{e}") })?;
                 if let Some(source) = compiled.debug_harness {
                     debug_bytes += source.metadata().map_err(|e| e.to_string())?.len();
@@ -2929,7 +2971,9 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
     }
     let reuse = if reused { "hit" } else if reuse_slot.is_some() { "miss" } else { "bypass" };
     if req.json {
-        let reuse_json = if req.reuse && is_web {
+        let reuse_json = if let Some(units) = &units {
+            format!(r#","codegen_units":{},"reused_units":{}"#, req.codegen_units, units.hits())
+        } else if req.reuse && is_web {
             format!(r#","wasm_reuse":"{}""#, wasm_backend.status)
         } else if req.reuse {
             let basis = match (reused, reused_ir.is_some()) {
@@ -2976,7 +3020,9 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             size_rep.raw_bytes
         );
     } else {
-        if req.reuse && is_web {
+        if let Some(units) = &units {
+            println!("{} LLVM units ({} reused)", req.codegen_units, units.hits());
+        } else if req.reuse && is_web {
             println!("Wasm backend reuse: {}", wasm_backend.status);
         } else if req.reuse { println!("Native library reuse: {reuse}"); }
         println!("Built {} artifact(s) ({}):", artifacts.len(), profile_name);
@@ -3138,7 +3184,7 @@ fn dev_revision(
     source: &str,
 ) -> Result<(MirModule, Option<slime_gpu::CompiledGpuBundle>), String> {
     let (Some(mir), Some(hir), Some(check)) = (db.verified_mir(id), db.hir(id), db.check_result(id)) else {
-        return Ok((compile_verified_mir(file, source)?, try_compile_shaders(file, source)?));
+        return Ok((compile_verified_mir(file, source)?, try_compile_shaders(file, source, &CompileOptions::default())?));
     };
     let gpu = if hir.fns.values().any(|f| f.attrs.gpu_stage.is_some() || f.attrs.is_cpu_gpu) {
         let module = slime_lower::lower_to_gpu(&module_stem(file), hir, check)

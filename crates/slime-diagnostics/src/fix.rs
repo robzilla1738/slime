@@ -434,7 +434,7 @@ fn synthesize_one(
             "/* consume handle */ ",
         )],
         "E_MOVE_OUT_OF_BORROW" => vec![Suggestion::needs_review(
-            "borrow by read view or change the parameter to `take`",
+            "borrow by read view, accept `take`, or use `swap(mut a, mut b)` or `replace(mut a, take b)` on mutable storage",
             span,
             format!("take {snippet}"),
         )],

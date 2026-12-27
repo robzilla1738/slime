@@ -580,6 +580,8 @@ pub enum GpuMathFn {
     Dpdy,
     /// `fwidth(x)` (fragment stage only)
     Fwidth,
+    /// `fma(a, b, c)` (componentwise fused multiply-add).
+    Fma,
 }
 
 /// Pure GPU expression tree node.

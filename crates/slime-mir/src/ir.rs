@@ -1455,7 +1455,7 @@ pub enum Rvalue {
     Cast { kind: CastKind, operand: Operand },
     Aggregate { kind: AggregateKind, operands: Vec<Operand> },
     EnumTag(Place),
-    /// Immutable module-lifetime UTF-8. Each element uses the U32 register carrier.
+    /// Immutable UTF-8 or raw `embed` data. Each byte uses the U32 register carrier.
     StaticBytes(Vec<u8>),
     /// Checked, non-owning half-open view. Both bounds are u64 on every backend.
     Subslice { place: Place, start: Operand, end: Operand, mutable: bool },

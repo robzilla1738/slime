@@ -249,3 +249,132 @@ impl MirLowerCtx<'_> {
         )
     }
 }
+
+/// Convert between the four MIR carriers and preserve narrow source-level widths.
+pub(super) fn integer_cast(
+    bc: &mut BodyCtx,
+    mut value: Operand,
+    src: Type,
+    target: Type,
+    dst: IntTy,
+    mode: slime_check::ty::IntConversion,
+    span: MirSpan,
+) -> Operand {
+    use slime_check::ty::IntConversion::{Checked, Saturating, Wrapping};
+    use CastKind::*;
+    let ty = Ty::Int(dst);
+    if mode == Saturating {
+        // Intersect the destination limits with the source range *before*
+        // changing signedness. In particular u64::MAX cannot pass via i64.
+        let limits = |signed: bool, bits: u32| {
+            let top = 1i128 << (bits - u32::from(signed));
+            (if signed { -top } else { 0 }, top - 1)
+        };
+        let source = limits(
+            src.is_signed_int(),
+            src.int_bit_width().expect("integer source"),
+        );
+        let width = narrow_width(Some(&ty))
+            .unwrap_or_else(|| target.int_bit_width().expect("integer target"));
+        let (lo, hi) = limits(dst.is_signed(), width);
+        if lo > source.0 || hi < source.1 {
+            let bound = |n: i128| {
+                Operand::Const(match src {
+                    Type::I32 => ConstValue::I32(n as i32),
+                    Type::U32 => ConstValue::U32(n as u32),
+                    Type::I64 => ConstValue::I64(n as i64),
+                    Type::U64 => ConstValue::U64(n as u64),
+                    _ => unreachable!("integer carrier"),
+                })
+            };
+            value = emit_clamp(
+                bc,
+                src.clone(),
+                value,
+                bound(lo.max(source.0)),
+                bound(hi.min(source.1)),
+                span,
+            );
+        }
+    }
+    let wrap = mode == Wrapping;
+    let carrier = match (&src, &target) {
+        (s, t) if s == t => value,
+        (Type::I32, Type::I64) => emit_cast(bc, I32ToI64, value, target, span),
+        (Type::U32, Type::I64) => emit_cast(bc, U32ToI64, value, target, span),
+        (Type::U32, Type::U64) => emit_cast(bc, U32ToU64, value, target, span),
+        (Type::I32, Type::U64) => {
+            let wide = emit_cast(bc, I32ToI64, value, Type::I64, span);
+            emit_cast(
+                bc,
+                if wrap { I64ToU64Wrap } else { I64ToU64Checked },
+                wide,
+                target,
+                span,
+            )
+        }
+        (Type::U64, Type::I64) => emit_cast(
+            bc,
+            if wrap { U64ToI64Wrap } else { U64ToI64Checked },
+            value,
+            target,
+            span,
+        ),
+        (Type::I64, Type::U64) => emit_cast(
+            bc,
+            if wrap { I64ToU64Wrap } else { I64ToU64Checked },
+            value,
+            target,
+            span,
+        ),
+        (Type::U32, Type::I32) => emit_cast(
+            bc,
+            if wrap { U32ToI32Wrap } else { U32ToI32Checked },
+            value,
+            target,
+            span,
+        ),
+        (Type::I32, Type::U32) => emit_cast(
+            bc,
+            if wrap { I32ToU32Wrap } else { I32ToU32Checked },
+            value,
+            target,
+            span,
+        ),
+        (Type::I64 | Type::U64, Type::I32 | Type::U32) if wrap => {
+            let signed = if src == Type::U64 {
+                emit_cast(bc, U64ToI64Wrap, value, Type::I64, span)
+            } else {
+                value
+            };
+            let low = emit_cast(bc, I64ToI32Trunc, signed, Type::I32, span);
+            if target == Type::U32 {
+                emit_cast(bc, I32ToU32Wrap, low, target, span)
+            } else {
+                low
+            }
+        }
+        (Type::I64 | Type::U64, Type::I32) => {
+            let signed = if src == Type::U64 {
+                emit_cast(bc, U64ToI64Checked, value, Type::I64, span)
+            } else {
+                value
+            };
+            emit_cast(bc, I64ToI32Checked, signed, target, span)
+        }
+        (Type::I64 | Type::U64, Type::U32) => {
+            let unsigned = if src == Type::I64 {
+                emit_cast(bc, I64ToU64Checked, value, Type::U64, span)
+            } else {
+                value
+            };
+            emit_cast(bc, U64ToU32Checked, unsigned, target, span)
+        }
+        _ => unreachable!("integer carriers"),
+    };
+    match mode {
+        Checked => check_source_width(bc, Some(&ty), carrier, span),
+        Wrapping => wrap_to_source_width(bc, Some(&ty), carrier, span),
+        Saturating => carrier,
+    }
+}

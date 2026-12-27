@@ -430,6 +430,10 @@ impl PreparedCallback {
     }
 }
 
+#[path = "session_image.rs"]
+mod image;
+pub use image::{JitImage, JitInstance};
+
 impl LiveSession {
     /// Prepares a standalone zero-allocation callback runner for `func_id`.
     pub fn prepare_callback(&self, func_id: FuncId) -> Result<PreparedCallback, CraneliftError> {

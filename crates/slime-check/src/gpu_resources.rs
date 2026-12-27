@@ -46,33 +46,40 @@ impl Checker<'_> {
         true
     }
 
-    pub(super) fn check_fragment_builtin(
+    pub(super) fn check_gpu_builtin(
         &mut self,
         sym: BuiltinSym,
         type_args: &[HirType],
         args: &[HirCallArg],
         span: Span,
     ) -> Ty {
-        if !self.gpu_arguments(
-            type_args,
-            args,
-            usize::from(sym != BuiltinSym::Discard),
-            span,
-        ) {
+        let count = match sym {
+            BuiltinSym::Discard => 0,
+            BuiltinSym::Fma => 3,
+            _ => 1,
+        };
+        if !self.gpu_arguments(type_args, args, count, span) {
             return Ty::Error;
         }
         if sym == BuiltinSym::Discard {
             return Ty::Unit;
         }
         let value = self.check_expr(&args[0].value, None);
-        match self.tctx.resolve(&value) {
+        let ty = match self.tctx.resolve(&value) {
             Ty::Vec(VecElem::F32, _) => value,
             _ if self.tctx.unify(&value, &Ty::Float(FloatTy::F32)) => Ty::Float(FloatTy::F32),
             _ => {
-                self.gpu_error(args[0].span, "a derivative requires f32 or a vector of f32");
-                Ty::Error
+                self.gpu_error(args[0].span, "shader math requires f32 or a vector of f32");
+                return Ty::Error;
+            }
+        };
+        for arg in &args[1..] {
+            let got = self.check_expr(&arg.value, Some(&ty));
+            if !self.tctx.unify(&got, &ty) {
+                self.type_mismatch(arg.span, &ty, &got);
             }
         }
+        ty
     }
 
     pub(super) fn check_gpu_method(

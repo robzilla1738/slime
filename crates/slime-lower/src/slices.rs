@@ -168,6 +168,17 @@ impl MirLowerCtx<'_> {
         self.materialize_place(bc, base, false, span)
     }
 
+    /// Collection storage may be behind an implicit parameter borrow and
+    /// explicit views. Project every layer once, retaining the original root.
+    pub(super) fn storage_place(&self, func: &Function, mut place: Place) -> (Place, Type) {
+        let mut ty = self.place_ty(func, &place);
+        while let Type::Ref { inner, .. } = ty {
+            place = place.deref();
+            ty = *inner;
+        }
+        (place, ty)
+    }
+
     /// Build a shared view in the block that owns the selected storage. The
     /// merge point receives a slice header, never an array of the wrong size.
     pub(super) fn shared_slice_operand(
@@ -180,13 +191,12 @@ impl MirLowerCtx<'_> {
         if !matches!(expected, Type::Slice { mutable: false, .. }) {
             return value;
         }
-        let source = self.operand_ty(&bc.func, &value);
-        let place = match &value {
-            Operand::Move(p) | Operand::Copy(p) => p.clone(),
+        let (place, source) = match &value {
+            Operand::Move(p) | Operand::Copy(p) => self.storage_place(&bc.func, p.clone()),
             _ => return value,
         };
         match source {
-            Type::Array(..) | Type::Slice { mutable: true, .. } => self.full_slice(bc, place, &source, false, span),
+            Type::Array(..) | Type::Slice { .. } => self.full_slice(bc, place, &source, false, span),
             Type::Table(_) => Operand::copy_local(self.buffer_view(bc, place, false, span)),
             _ => value,
         }

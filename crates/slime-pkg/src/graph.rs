@@ -52,6 +52,8 @@ pub struct ResolvedPackage {
     pub deps: BTreeMap<String, String>,
     /// Publicly exported top-level item names declared in this package.
     pub public_items: BTreeSet<String>,
+    /// Public path to canonical symbol, including transitive re-exports.
+    pub(crate) public_symbols: BTreeMap<String, String>,
     /// Private top-level item names declared in this package.
     pub private_items: BTreeSet<String>,
     /// Parsed `use` import declarations in this package.
@@ -435,6 +437,7 @@ fn load_recursive(
         deps: BTreeMap::new(),
         sources: sources.into(),
         public_items: BTreeSet::new(),
+        public_symbols: BTreeMap::new(),
         private_items: BTreeSet::new(),
         imports: Vec::new(),
     };

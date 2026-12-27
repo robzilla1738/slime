@@ -1,0 +1,9 @@
+pub fn save(data: [u8]) -> Result<Vec<u8>, IoError> uses { Fs } {
+    Fs.mkdir_p("cache/shaders")?
+    let path = "cache/shaders/scene.spv"
+    Fs.write_atomic(path, data)?
+    if Fs.exists(path)? {
+        return Fs.read_bytes(path)
+    }
+    Err(IoError.NotFound)
+}

@@ -52,7 +52,30 @@ pub enum IntTy {
     Usize,
 }
 
+/// Overflow behavior selected by an integer conversion method.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntConversion {
+    /// Reject a value outside the destination range.
+    Checked,
+    /// Keep the low bits of the two's-complement representation.
+    Wrapping,
+    /// Clamp to the closest destination value.
+    Saturating,
+}
+
 impl IntTy {
+    /// Parse the integer conversion matrix shared by type checking and MIR lowering.
+    pub fn conversion(method: &str) -> Option<(Self, IntConversion)> {
+        let (name, mode) = if let Some(suffix) = method.strip_prefix("to_") {
+            (suffix, IntConversion::Checked)
+        } else if let Some(suffix) = method.strip_prefix("wrapping_to_") {
+            (suffix, IntConversion::Wrapping)
+        } else {
+            (method.strip_prefix("saturating_to_")?, IntConversion::Saturating)
+        };
+        Some((Self::from_suffix(name)?, mode))
+    }
+
     pub(crate) fn bits(self, pointer_width: slime_hir::PointerWidth) -> u32 {
         match self {
             IntTy::I8 | IntTy::U8 => 8,

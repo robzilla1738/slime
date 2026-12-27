@@ -356,6 +356,43 @@ impl FsHandleCap for RootedOsFs {
         Ok(Self::meta_from_os(&resolved, &meta))
     }
 
+    fn write_atomic_rooted(&mut self, path: &str, data: &[u8]) -> IoResult<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let (dest, max) = self.resolve(path, true)?;
+        if max != 0 && data.len() > max {
+            return Err(IoError::new(IoErrorKind::NoSpace, "write exceeds grant"));
+        }
+        if dest.is_dir() {
+            return Err(IoError::new(IoErrorKind::InvalidInput, "expected a file"));
+        }
+        let parent = dest.parent().ok_or_else(|| IoError::new(IoErrorKind::InvalidInput, "missing parent"))?;
+        for _ in 0..128 {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let tmp = parent.join(format!(".slime-{}-{id}.tmp", std::process::id()));
+            if tmp == dest { continue; }
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let mut file = match options.open(&tmp) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(map_io_err(e)),
+            };
+            let result = file.write_all(data).and_then(|()| file.sync_all());
+            drop(file);
+            if let Err(e) = result.and_then(|()| fs::rename(&tmp, &dest)) {
+                let _ = fs::remove_file(&tmp);
+                return Err(map_io_err(e));
+            }
+            #[cfg(unix)]
+            File::open(parent).and_then(|dir| dir.sync_all()).map_err(map_io_err)?;
+            return Ok(());
+        }
+        Err(IoError::new(IoErrorKind::AlreadyExists, "temporary names exhausted"))
+    }
+
     fn rename_rooted(&mut self, from: &str, to: &str) -> IoResult<()> {
         let (rf, _) = self.resolve(from, true)?;
         let (rt, _) = self.resolve(to, true)?;

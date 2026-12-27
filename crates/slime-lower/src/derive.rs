@@ -1,0 +1,100 @@
+//! Structural Clone lowering for checker-approved shapes. Read through a
+//! place so the original owner and every nested collection remain live.
+use super::*;
+
+impl MirLowerCtx<'_> {
+    pub(super) fn lower_derived_clone(
+        &mut self,
+        b: &mut BodyCtx,
+        base: &HirExpr,
+        span: MirSpan,
+    ) -> Option<Operand> {
+        let ty = self.effective_expr_ty(base)?;
+        let inner = match &ty {
+            Ty::View(t) | Ty::MutView(t) => t.as_ref(),
+            t => t,
+        };
+        match inner {
+            Ty::VecList(_) | Ty::String => {}
+            Ty::Named(id, _)
+                if self
+                    .hir
+                    .def(*id)?
+                    .attrs
+                    .derives
+                    .iter()
+                    .any(|d| d == "Clone") => {}
+            _ => return None,
+        }
+        let place = self.materialize_place(b, base, false, span);
+        let (place, ty) = self.storage_place(&b.func, place);
+        Some(self.clone_place(b, place, &ty, span))
+    }
+
+    pub(super) fn clone_place(
+        &self,
+        b: &mut BodyCtx,
+        source: Place,
+        ty: &Type,
+        span: MirSpan,
+    ) -> Operand {
+        if self.module.is_type_copy(ty) {
+            return Operand::Copy(source);
+        }
+        let out = b.new_temp(ty.clone(), span);
+        let aggregate = |b: &mut BodyCtx, place: Place, kind, types: &[Type]| {
+            let operands = types
+                .iter()
+                .enumerate()
+                .map(|(i, field)| self.clone_place(b, place.clone().field(i as u32), field, span))
+                .collect();
+            b.emit(Statement::Assign {
+                place: Place::local(out),
+                rvalue: Rvalue::Aggregate { kind, operands },
+                span,
+            });
+        };
+        match ty {
+            Type::Table(id) => self.clone_buffer(b, source, *id, out, span),
+            Type::Struct(id) => {
+                let fields: Vec<_> = self.module.structs[id.index()]
+                    .fields
+                    .iter()
+                    .map(|f| f.ty.clone())
+                    .collect();
+                aggregate(b, source, AggregateKind::Struct(*id), &fields);
+            }
+            Type::Tuple(fields) => aggregate(b, source, AggregateKind::Tuple, fields),
+            Type::Enum(id) => {
+                let tag = b.value(Type::U32, Rvalue::EnumTag(source.clone()), span);
+                let dispatch = b.cur_block;
+                let done = b.func.add_block();
+                let invalid = b.func.add_block();
+                b.func.block_mut(invalid).set_term(Terminator::Trap {
+                    code: TrapCode::Panic,
+                    span,
+                });
+                let mut targets = Vec::new();
+                for (i, variant) in self.module.enums[id.index()].variants.iter().enumerate() {
+                    b.cur_block = b.func.add_block();
+                    targets.push((i as u64, b.cur_block));
+                    let kind = AggregateKind::Enum {
+                        enum_id: *id,
+                        variant: i as u32,
+                    };
+                    aggregate(b, source.clone().downcast(i as u32), kind, &variant.payload);
+                    b.jumps(done);
+                }
+                b.func.block_mut(dispatch).set_term(Terminator::SwitchInt {
+                    discr: tag,
+                    targets,
+                    otherwise: invalid,
+                    span,
+                });
+                b.cur_block = done;
+            }
+            _ => unreachable!("checked Clone shape"),
+        }
+        Operand::move_local(out)
+    }
+}

@@ -9,6 +9,8 @@ mod compute;
 pub mod ir;
 pub mod layout;
 pub mod naga_emit;
+mod spirv;
+pub use spirv::SpirvCombinedSampler;
 pub mod uniformity;
 pub mod validate;
 
@@ -103,6 +105,7 @@ pub fn compile_gpu_module(
                     "resource references an unknown shader entry point"))?;
         }
     }
+    manifest.spirv_combined_samplers.clone_from(&shaders.spirv_combined_samplers);
     manifest.metal_bindings = shaders.msl_bindings.clone();
     for binding in &mut manifest.metal_bindings {
         binding.entry = metal_names.get(&binding.entry).cloned().ok_or_else(||

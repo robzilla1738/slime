@@ -284,6 +284,8 @@ pub enum BuiltinSym {
     CapDb,
     /// `Console`
     CapConsole,
+    /// `Stdio`
+    CapStdio,
     /// `Process`
     CapProcess,
     /// `Http`
@@ -296,6 +298,10 @@ pub enum BuiltinSym {
     // Built-in math & simulation prelude functions
     /// `min(a, b)`
     FnMin,
+    /// Exchange two mutable places.
+    FnSwap,
+    /// Put an owned value into a mutable place and return its old value.
+    FnReplace,
     /// `max(a, b)`
     FnMax,
     /// `clamp(x, lo, hi)`
@@ -368,6 +374,8 @@ pub enum BuiltinSym {
     FnDbg,
     /// `fmt_into(mut buf: [u8], format_str) -> Result<str, FmtError>` (`@no_alloc`)
     FnFmtInto,
+    /// GPU fused multiply-add.
+    Fma,
 }
 
 impl BuiltinSym {
@@ -410,6 +418,7 @@ impl BuiltinSym {
             "dpdx" => Self::Dpdx,
             "dpdy" => Self::Dpdy,
             "fwidth" => Self::Fwidth,
+            "fma" => Self::Fma,
             "discard" => Self::Discard,
             "Range" => Self::Range,
             "Option" => Self::Option,
@@ -493,11 +502,14 @@ impl BuiltinSym {
             "Args" => Self::CapArgs,
             "Db" => Self::CapDb,
             "Console" => Self::CapConsole,
+            "Stdio" => Self::CapStdio,
             "Process" => Self::CapProcess,
             "Http" => Self::CapHttp,
             "Ws" => Self::CapWs,
             "Tls" => Self::CapTls,
             "min" => Self::FnMin,
+            "swap" => Self::FnSwap,
+            "replace" => Self::FnReplace,
             "max" => Self::FnMax,
             "clamp" => Self::FnClamp,
             "abs" => Self::FnAbs,
@@ -553,6 +565,7 @@ impl BuiltinSym {
             Self::CapArgs => Some("Args"),
             Self::CapDb => Some("Db"),
             Self::CapConsole => Some("Console"),
+            Self::CapStdio => Some("Stdio"),
             Self::CapProcess => Some("Process"),
             Self::CapHttp => Some("Http"),
             Self::CapWs => Some("Ws"),

@@ -5,6 +5,7 @@
 
 pub(crate) mod buffer;
 pub(crate) mod linked;
+mod names;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -203,15 +204,20 @@ fn compile_graph_inner(
             f.attrs.export = None;
         }
     }
-    let mut mir = lower_to_mir_with_profile(&graph.root_name, &hir, &check, options.profile)?;
-    slime_lower::verify_mir(&mut mir)?;
+    let present = |mut diagnostics: Vec<Diagnostic>| {
+        names::present(&graph, &mut diagnostics);
+        diagnostics
+    };
+    let mut mir = lower_to_mir_with_profile(&graph.root_name, &hir, &check, options.profile)
+        .map_err(present)?;
+    slime_lower::verify_mir(&mut mir).map_err(present)?;
     let has_gpu = hir.fns.values().any(|f| f.attrs.gpu_stage.is_some() || f.attrs.is_cpu_gpu);
     let gpu = if has_gpu {
-        Some(lower_to_gpu(&graph.root_name, &hir, &check)?)
+        Some(lower_to_gpu(&graph.root_name, &hir, &check).map_err(present)?)
     } else {
         None
     };
-    let interop = lower_to_interop(&graph.root_name, &hir, &check)?;
+    let interop = lower_to_interop(&graph.root_name, &hir, &check).map_err(present)?;
 
     Ok(CompiledPackage {
         graph,
@@ -279,6 +285,7 @@ fn check_graph(
     drop(linked.scopes);
     hir.source_editions = linked.source_editions;
     hir.source_roots = linked.source_roots;
+    names::present(graph, hir.diagnostics.as_mut_slice());
     if hir.diagnostics.has_errors() {
         return Err(hir.diagnostics.into_vec());
     }
@@ -294,7 +301,7 @@ fn check_graph(
         .values()
         .any(|p| p.manifest.package.as_ref().is_some_and(|m| m.trusted));
     let embed_root = graph.packages[&graph.root_name].root.clone();
-    let check = slime_check::check_module_tracking_calls(
+    let mut check = slime_check::check_module_tracking_calls(
         &hir,
         width,
         hir.edition,
@@ -302,6 +309,7 @@ fn check_graph(
         any_trusted,
         calls,
     );
+    names::present(graph, check.diagnostics.as_mut_slice());
     if check.diagnostics.has_errors() {
         let mut diagnostics = hir.diagnostics.into_vec();
         diagnostics.extend(check.diagnostics.into_vec());

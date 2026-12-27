@@ -34,6 +34,28 @@ use slime_io::{
 };
 
 fn run_fs_conformance(fs: &mut impl FsHandleCap, label: &str) {
+    fs.mkdir_p_rooted("atomic/nested").expect("create directory");
+    let path = "atomic/nested/data.bin";
+    assert!(!fs.exists_rooted(path).expect("missing"));
+    let bytes = (0..=255u8).cycle().take(16_385).collect::<Vec<_>>();
+    fs.write_atomic_rooted(path, &bytes).expect("initial binary write");
+    assert!(fs.exists_rooted(path).expect("present"));
+    {
+        let mut faults = FaultInjectFs::new(fs);
+        faults.max_read_chunk = Some(4093);
+        assert_eq!(faults.read_bytes_rooted(path).expect("short reads"), bytes);
+        faults.next_close_err = Some(IoErrorKind::Io);
+        assert_eq!(faults.read_bytes_rooted(path).expect_err("close").kind, IoErrorKind::Io);
+        faults.next_sync_err = Some(IoErrorKind::NoSpace);
+        assert_eq!(faults.write_atomic_rooted(path, b"failed").expect_err("sync").kind, IoErrorKind::NoSpace);
+    }
+    assert_eq!(fs.read_bytes_rooted(path).expect("original intact"), bytes);
+    fs.write_atomic_rooted(path, b"").expect("replace with empty file");
+    assert!(fs.read_bytes_rooted(path).expect("empty file").is_empty());
+    assert_eq!(fs.live_file_handles(), 0);
+    fs.remove_rooted(path).expect("remove file");
+    fs.remove_rooted("atomic/nested").expect("remove nested directory");
+    fs.remove_rooted("atomic").expect("remove directory");
     // 1. Path traversal & absolute escape blocked.
     for bad in ["../escape", "sub/../../escape", "/etc/passwd", ""] {
         let err = fs
@@ -439,6 +461,9 @@ fn identical_fs_conformance_across_memory_os_and_recorded() {
     {
         let mut rec_mem = RecordedFs::new(&mut mem_inner, &mut mem_sink);
         run_fs_conformance(&mut rec_mem, "Recorded(Memory)");
+    }
+    for op in [trace_op::FS_READ_BYTES, trace_op::FS_WRITE_ATOMIC, trace_op::FS_EXISTS, trace_op::FS_MKDIR_P] {
+        assert!(mem_sink.entries().iter().any(|e| e.event.op == op));
     }
     assert!(mem_sink.entries().iter().any(|e| e.event.op == trace_op::FS_OPEN));
     assert!(mem_sink.entries().iter().any(|e| e.event.op == trace_op::FS_SYNC_DIR));

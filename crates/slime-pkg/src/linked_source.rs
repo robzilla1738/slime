@@ -72,6 +72,10 @@ impl LinkedSource {
         if linker.diagnostics.iter().any(Diagnostic::is_error) {
             return Err(linker.diagnostics);
         }
+        // Transfer the already resolved symbol tables to interface generation.
+        for (name, exports) in linker.exports {
+            graph.packages.get_mut(&name).expect("resolved package").public_symbols = exports;
+        }
         dependency_files.extend(linker.std_files);
         module.items = linker.items;
         // Retain a human-readable listing for API consumers. It is never
@@ -117,12 +121,15 @@ impl Resolver {
             sources,
             linker: self,
         };
-        let exports = unit.resolve(
+        let mut scopes = BTreeMap::new();
+        unit.collect(
             std::mem::take(&mut parsed.items),
             parsed.span,
             &directory,
             "",
+            &mut scopes,
         );
+        let exports = unit.bind(scopes);
         unit.pkg.public_items.extend(exports.keys().cloned());
         (parsed, exports)
     }
@@ -166,19 +173,89 @@ fn declaration(item: &mut Item) -> Option<&mut Ident> {
     }
 }
 
+struct Scope {
+    span: Span,
+    names: Names,
+    exports: Names,
+    modules: BTreeMap<String, bool>,
+    imports: Vec<PendingImport>,
+}
+
+struct PendingImport {
+    decl: ImportDecl,
+    span: Span,
+    public: bool,
+    local: Option<String>,
+}
+
+// Prefixes are empty at the root and end in a dot elsewhere. An explicit
+// anchor never falls through to a dependency with a coincidentally similar name.
+fn local_module(
+    prefix: &str,
+    scope: &Scope,
+    path: &[String],
+    scopes: &BTreeMap<String, Scope>,
+) -> Result<Option<String>, (&'static str, String)> {
+    let Some(first) = path.first() else {
+        return Ok(None);
+    };
+    let mut rest = path;
+    let mut base = prefix;
+    match first.as_str() {
+        "crate" => {
+            rest = &rest[1..];
+            base = "";
+        }
+        "super" => {
+            while rest.first().is_some_and(|s| s == "super") {
+                let parent = base
+                    .strip_suffix('.')
+                    .ok_or_else(|| ("E0203", "cannot import above the package root".to_owned()))?;
+                base = &base[..parent.rfind('.').map_or(0, |i| i + 1)];
+                rest = &rest[1..];
+            }
+        }
+        _ if scope.modules.contains_key(first) => {}
+        _ => return Ok(None),
+    }
+    let mut target = base.to_owned();
+    for segment in rest {
+        let Some(&public) = scopes.get(&target).and_then(|s| s.modules.get(segment)) else {
+            return Err(("E0203", format!("cannot find module `{target}{segment}`")));
+        };
+        // Private child modules are visible to their parent and its descendants.
+        if !public && !prefix.starts_with(&target) {
+            return Err((
+                "E0210",
+                format!("cannot import through private module `{target}{segment}`"),
+            ));
+        }
+        target.push_str(segment);
+        target.push('.');
+    }
+    Ok(Some(target))
+}
+
 impl Unit<'_> {
-    fn resolve(&mut self, items: Vec<Item>, span: Span, directory: &Path, prefix: &str) -> Names {
+    fn collect(
+        &mut self,
+        items: Vec<Item>,
+        span: Span,
+        directory: &Path,
+        prefix: &str,
+        scopes: &mut BTreeMap<String, Scope>,
+    ) {
         crate::trust::record_items_stats(self.pkg, &items);
         let mut names = Names::new();
         let mut exports = Names::new();
-        let mut modules = BTreeSet::new();
+        let mut modules = BTreeMap::new();
         let mut imports = Vec::new();
         for mut item in items {
             let public = item.vis.is_pub();
             match item.kind {
                 ItemKind::Mod(m) => {
                     let child = m.name.name;
-                    if names.contains_key(&child) || !modules.insert(child.clone()) {
+                    if names.contains_key(&child) || modules.contains_key(&child) {
                         self.error(item.span, "E0211", format!("duplicate module `{child}`"));
                         continue;
                     }
@@ -215,17 +292,14 @@ impl Unit<'_> {
                         let parsed = self.linker.parse_file(self.pkg, path, source, self.sources);
                         (parsed.items, parsed.span)
                     };
-                    let children =
-                        self.resolve(body, child_span, &child_dir, &format!("{prefix}{child}."));
-                    for (name, target) in children {
-                        let key = format!("{child}.{name}");
-                        names.insert(key.clone(), target.clone());
-                        if public {
-                            exports.insert(key, target);
-                        } else {
-                            self.pkg.private_items.insert(format!("{prefix}{key}"));
-                        }
-                    }
+                    modules.insert(child.clone(), public);
+                    self.collect(
+                        body,
+                        child_span,
+                        &child_dir,
+                        &format!("{prefix}{child}."),
+                        scopes,
+                    );
                     continue;
                 }
                 ItemKind::Use(import) => {
@@ -251,7 +325,12 @@ impl Unit<'_> {
                         if prefix.is_empty() {
                             self.pkg.imports.push(imp.clone());
                         }
-                        imports.push((imp, item.span));
+                        imports.push(PendingImport {
+                            decl: imp,
+                            span: item.span,
+                            public,
+                            local: None,
+                        });
                     }
                     continue;
                 }
@@ -260,7 +339,7 @@ impl Unit<'_> {
             }
             if let Some(ident) = declaration(&mut item) {
                 let original = ident.name.clone();
-                if modules.contains(&original) {
+                if modules.contains_key(&original) {
                     self.error(
                         ident.span,
                         "E0211",
@@ -293,19 +372,113 @@ impl Unit<'_> {
             }
             self.linker.items.push(item);
         }
-        for (imp, span) in imports {
-            self.import(&imp, span, &modules, &mut names);
+        scopes.insert(
+            prefix.to_owned(),
+            Scope {
+                span,
+                names,
+                exports,
+                modules,
+                imports,
+            },
+        );
+    }
+
+    // Bind imports only after every module has a declaration table. Dependencies
+    // are imports, not containment: two siblings can share a parent regardless
+    // of the order of their declarations. Re-exports follow the same graph.
+    fn bind(&mut self, mut scopes: BTreeMap<String, Scope>) -> Names {
+        let mut edges = BTreeMap::new();
+        let paths: Vec<_> = scopes.keys().cloned().collect();
+        for path in paths {
+            let mut deps = BTreeSet::new();
+            let mut imports = std::mem::take(&mut scopes.get_mut(&path).expect("collected scope").imports);
+            imports.retain_mut(|import| {
+                match local_module(&path, &scopes[&path], &import.decl.path, &scopes) {
+                    Ok(target) => {
+                        if let Some(dep) = &target {
+                            deps.insert(dep.clone());
+                        }
+                        import.local = target;
+                        true
+                    }
+                    Err((code, message)) => {
+                        self.error(import.span, code, message);
+                        false
+                    }
+                }
+            });
+            scopes.get_mut(&path).expect("collected scope").imports = imports;
+            edges.insert(path, deps.into_iter().collect());
         }
-        self.linker.scopes.insert(span, names);
-        exports
+        let mut bound = BTreeSet::new();
+        for path in crate::graph::topo_sort(&edges) {
+            if edges[&path].iter().any(|dep| !bound.contains(dep)) {
+                let cycle = crate::graph::find_shortest_cycle(&edges).expect("back edge");
+                let origin = &scopes[&cycle[0]];
+                let span = origin
+                    .imports
+                    .iter()
+                    .find(|i| i.local.as_ref() == Some(&cycle[1]))
+                    .map_or(origin.span, |i| i.span);
+                let names: Vec<_> = cycle
+                    .iter()
+                    .map(|p| {
+                        if p.is_empty() {
+                            "crate"
+                        } else {
+                            p.trim_end_matches('.')
+                        }
+                    })
+                    .collect();
+                self.error(
+                    span,
+                    "E0212",
+                    format!("module import cycle: {}", names.join(" -> ")),
+                );
+                return Names::new();
+            }
+            let mut scope = scopes.remove(&path).expect("collected scope");
+            for import in std::mem::take(&mut scope.imports) {
+                let local = import
+                    .local
+                    .as_ref()
+                    .map(|target| (target.as_str(), &scopes[target].exports));
+                self.import(&import.decl, import.span, import.public, local, &mut scope);
+            }
+            bound.insert(path.clone());
+            scopes.insert(path, scope);
+        }
+
+        // Child prefixes sort after their parents. Publish qualified names
+        // bottom-up, retaining private declarations in their original scope.
+        while let Some((prefix, scope)) = scopes.pop_last() {
+            self.linker.scopes.insert(scope.span, scope.names);
+            let Some(path) = prefix.strip_suffix('.') else {
+                return scope.exports;
+            };
+            let (parent, child) = path.split_at(path.rfind('.').map_or(0, |i| i + 1));
+            let outer = scopes.get_mut(parent).expect("collected parent");
+            for (name, target) in scope.exports {
+                let key = format!("{child}.{name}");
+                outer.names.insert(key.clone(), target.clone());
+                if outer.modules[child] {
+                    outer.exports.insert(key, target);
+                } else {
+                    self.pkg.private_items.insert(format!("{parent}{key}"));
+                }
+            }
+        }
+        unreachable!("every package has a root module")
     }
 
     fn import(
         &mut self,
         imp: &ImportDecl,
         span: Span,
-        modules: &BTreeSet<String>,
-        names: &mut Names,
+        public: bool,
+        local: Option<(&str, &Names)>,
+        scope: &mut Scope,
     ) {
         let Some((first, rest)) = imp.path.split_first() else {
             return self.error(
@@ -314,8 +487,8 @@ impl Unit<'_> {
                 format!("import `{}` requires a module or dependency", imp.item),
             );
         };
-        let (table, path) = if modules.contains(first) {
-            (&*names, imp.path.join("."))
+        let (table, path) = if let Some((_, exports)) = local {
+            (exports, String::new())
         } else if let Some(dep) = self.pkg.deps.get(first) {
             let Some(exports) = self.linker.exports.get(dep) else {
                 return self.error(span, "E0202", format!("unresolved dependency `{first}`"));
@@ -385,8 +558,8 @@ impl Unit<'_> {
         } else {
             let key = format!("{prefix}{}", imp.item);
             let Some(target) = table.get(&key) else {
-                let private = if modules.contains(first) {
-                    self.pkg.private_items.contains(&key)
+                let private = if let Some((path, _)) = local {
+                    self.pkg.private_items.contains(&format!("{path}{key}"))
                 } else {
                     self.pkg
                         .deps
@@ -410,7 +583,7 @@ impl Unit<'_> {
             };
             vec![(imp.alias.clone(), target.clone())]
         };
-        if imported.is_empty() && !prefix.is_empty() {
+        if imported.is_empty() && (!prefix.is_empty() || local.is_some()) {
             return self.error(
                 span,
                 "E0203",
@@ -418,8 +591,11 @@ impl Unit<'_> {
             );
         }
         for (name, target) in imported {
-            if modules.contains(&name)
-                || names.get(&name).is_some_and(|existing| *existing != target)
+            if scope.modules.contains_key(&name)
+                || scope
+                    .names
+                    .get(&name)
+                    .is_some_and(|existing| *existing != target)
             {
                 self.error(
                     span,
@@ -427,7 +603,10 @@ impl Unit<'_> {
                     format!("ambiguous import `{name}` in `{}`", self.pkg.name),
                 );
             } else {
-                names.insert(name, target);
+                if public {
+                    scope.exports.insert(name.clone(), target.clone());
+                }
+                scope.names.insert(name, target);
             }
         }
     }

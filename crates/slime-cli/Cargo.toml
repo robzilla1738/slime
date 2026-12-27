@@ -43,5 +43,8 @@ nix = { version = "0.32", default-features = false, features = ["dir", "event", 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 notify = { version = "8", default-features = false }
 
+[dev-dependencies]
+spirv = "0.3"
+
 [lints]
 workspace = true

@@ -822,6 +822,11 @@ pub enum BinaryOp {
 }
 
 impl BinaryOp {
+    /// Comparisons cannot be chained without explicit grouping.
+    pub(crate) const fn is_comparison(self) -> bool {
+        matches!(self, Self::Eq | Self::Ne | Self::Lt | Self::Le | Self::Gt | Self::Ge)
+    }
+
     /// Source operator spelling.
     pub const fn as_str(self) -> &'static str {
         match self {

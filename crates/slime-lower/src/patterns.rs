@@ -266,9 +266,10 @@ impl MirLowerCtx<'_> {
         place: Place,
         ty: &Type,
         pat: &HirPattern,
-        alts: &[HirPattern],
+        borrowed: bool,
         span: MirSpan,
     ) {
+        let HirPatternKind::Or(alts) = &pat.kind else { return };
         // Plain let skips the match test, but an exhaustive union can still
         // bind the same name from different projections on each branch.
         if !bc.selectors.contains_key(&pat.id) {
@@ -292,7 +293,11 @@ impl MirLowerCtx<'_> {
         for (i, alt) in alts.iter().enumerate() {
             bc.cur_block = bc.func.add_block();
             targets.push((i as u64, bc.cur_block));
-            self.bind_pattern_mir(bc, place.clone(), ty, alt, span);
+            if borrowed {
+                self.bind_pattern_by_ref(bc, place.clone(), ty, alt, span);
+            } else {
+                self.bind_pattern_mir(bc, place.clone(), ty, alt, span);
+            }
             let mut ids = Vec::new();
             collect_pattern_locals(alt, &mut ids);
             let mut seen = std::collections::HashSet::new();
@@ -320,6 +325,9 @@ impl MirLowerCtx<'_> {
                         span,
                     });
                 }
+                if bc.is_ref_param.get(&src).copied().unwrap_or(false) {
+                    bc.is_ref_param.insert(dest, true);
+                }
                 bc.locals.insert(id, dest);
             }
             if seen.len() != shared.len() {
@@ -345,6 +353,32 @@ impl MirLowerCtx<'_> {
 }
 
 impl MirLowerCtx<'_> {
+    // Layout validation permits recursion through a Vec. Structural comparison
+    // emits inline loops, so such a back edge needs a diagnostic rather than
+    // another expansion (also for an inferred or generic nested type).
+    pub(super) fn recursive_comparison(&self, ty: &Type, path: &mut Vec<ElemTypeId>) -> bool {
+        match ty {
+            Type::Table(id) if self.module.table_types[id.index()].buffer.is_some() => {
+                if path.contains(id) {
+                    return true;
+                }
+                path.push(*id);
+                let item = &self.module.table_types[id.index()].elem_ty;
+                let recursive = self.recursive_comparison(item, path);
+                path.pop();
+                recursive
+            }
+            Type::Struct(id) => self.module.structs[id.index()].fields.iter()
+                .any(|f| self.recursive_comparison(&f.ty, path)),
+            Type::Enum(id) => self.module.enums[id.index()].variants.iter()
+                .flat_map(|v| &v.payload)
+                .any(|t| self.recursive_comparison(t, path)),
+            Type::Array(t, _) | Type::Slice { elem: t, .. } => self.recursive_comparison(t, path),
+            Type::Tuple(items) => items.iter().any(|t| self.recursive_comparison(t, path)),
+            _ => false,
+        }
+    }
+
     pub(super) fn aggregate_eq(
         &self,
         bc: &mut BodyCtx,
@@ -354,24 +388,16 @@ impl MirLowerCtx<'_> {
         equal: bool,
         span: MirSpan,
     ) -> Operand {
-        let lhs = bc.new_temp(ty.clone(), span);
-        let rhs = bc.new_temp(ty.clone(), span);
-        for (id, value) in [(lhs, l), (rhs, r)] {
-            if let Operand::Copy(p) | Operand::Move(p) = &value {
-                if let Some(&bits) = bc.func.narrow_views.get(&p.local) {
-                    bc.func.narrow_views.insert(id, bits);
-                }
-            }
-            bc.emit(Statement::Assign {
-                place: Place::local(id),
-                rvalue: Rvalue::Use(value),
-                span,
-            });
-        }
+        // Equality observes both operands. Moving a non-copy aggregate
+        // into a temporary would also transfer all of its buffer owners.
+        let [lhs, rhs] = [l, r].map(|value| match value {
+            Operand::Copy(place) | Operand::Move(place) => place,
+            value => Place::local(bc.value_local(value, ty.clone(), span)),
+        });
         let fail = bc.func.add_block();
         let join = bc.func.add_block();
         let result = bc.new_temp(Type::Bool, span);
-        self.require_equal(bc, Place::local(lhs), Place::local(rhs), ty, fail, span);
+        self.require_equal(bc, lhs, rhs, ty, fail, span);
         for (block, value) in [(bc.cur_block, equal), (fail, !equal)] {
             bc.cur_block = block;
             bc.emit(Statement::Assign {
@@ -434,6 +460,12 @@ impl MirLowerCtx<'_> {
                     span,
                 });
                 bc.cur_block = pass;
+            }
+            Type::Table(id) if self.module.table_types[id.index()].buffer.is_some() => {
+                let lhs = Place::local(self.buffer_view(bc, l, false, span));
+                let rhs = Place::local(self.buffer_view(bc, r, false, span));
+                let view_ty = self.place_ty(&bc.func, &lhs);
+                self.require_equal(bc, lhs, rhs, &view_ty, fail, span);
             }
             Type::Array(elem, _) | Type::Slice { elem, .. } => {
                 let length = match ty {

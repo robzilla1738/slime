@@ -6,6 +6,7 @@ use super::*;
 struct Uses {
     calls: Vec<DefId>,
     fragment: Vec<Span>,
+    gpu_math: Vec<Span>,
     handles: Vec<Span>,
     captured: bool,
 }
@@ -66,6 +67,9 @@ pub(super) fn validate(
             scan.expr(expr);
         }
     }
+    for span in cpu.gpu_math {
+        error(diagnostics, span, "`fma` requires a GPU shader");
+    }
     for span in cpu.fragment {
         error(
             diagnostics,
@@ -103,11 +107,14 @@ pub(super) fn validate(
         for &callee in &uses.calls {
             callers.entry(callee).or_default().push(f.def_id);
         }
-        if !uses.fragment.is_empty() || !uses.handles.is_empty() {
+        if !uses.fragment.is_empty() || !uses.handles.is_empty() || !uses.gpu_math.is_empty() {
             required.push(f.def_id);
         }
         let stages = &reached[&f.def_id];
         if stages.contains(&None) {
+            for &span in &uses.gpu_math {
+                error(diagnostics, span, "`fma` requires a GPU shader on every call path");
+            }
             for &span in &uses.handles {
                 error(
                     diagnostics,
@@ -226,6 +233,10 @@ impl Scan<'_> {
             } => {
                 self.uses.fragment.push(e.span);
             }
+            Path {
+                res: Resolution::Builtin(BuiltinSym::Fma),
+                ..
+            } => self.uses.gpu_math.push(e.span),
             Path { .. } if self.handle(e) => {
                 error(
                     self.diagnostics,

@@ -1296,7 +1296,14 @@ impl<'a> MirLowerCtx<'a> {
         let env_ty = Type::Struct(env_sid);
         let sh_sid = self.ensure_shared_struct(env_ty.clone());
         let sh_ty = Type::Struct(sh_sid);
-        let fields: Vec<(Option<HirLocal>, Type)> = caps.iter().map(|c| (c.hl, c.ty.clone())).collect();
+        // A lexical binding and its storage can differ: non-copy read
+        // parameters are implicit references. Carry that distinction through
+        // the environment so field projection and reborrowing start at the
+        // referent in the worker, including for nested spawns.
+        let fields = caps.iter().map(|c| {
+            let implicit_ref = c.hl.is_some_and(|hl| bc.is_ref_param.get(&bc.locals[&hl]).copied().unwrap_or(false));
+            EnvField { hl: c.hl, ty: c.ty.clone(), implicit_ref }
+        }).collect();
         let ops: Vec<Operand> = caps.into_iter().map(|c| c.op).collect();
         let env_local = bc.new_temp(env_ty.clone(), span);
         bc.emit(Statement::Assign {
@@ -1380,7 +1387,8 @@ impl<'a> MirLowerCtx<'a> {
         });
         bc.cur_block = next_bb;
         let mut synth_slot = None;
-        for (fi, (hl_opt, fty)) in env.fields.iter().enumerate() {
+        for (fi, field) in env.fields.iter().enumerate() {
+            let fty = &field.ty;
             let fp = Place::local(env_val).field(fi as u32);
             let op = match fty {
                 Type::Struct(sid) if self.module.shared_structs.contains_key(sid) => {
@@ -1392,8 +1400,11 @@ impl<'a> MirLowerCtx<'a> {
             if env.clock_field == Some(fi) {
                 bc.fixed_clock = Some(ml);
                 bc.func.needs.caps.remove("Clock");
-            } else if let Some(hl) = hl_opt {
-                bc.locals.insert(*hl, ml);
+            } else if let Some(hl) = field.hl {
+                bc.locals.insert(hl, ml);
+                if field.implicit_ref {
+                    bc.is_ref_param.insert(ml, true);
+                }
             } else {
                 synth_slot = Some(ml);
             }
@@ -1421,6 +1432,12 @@ struct EnvCap {
     op: Operand,
 }
 
+struct EnvField {
+    hl: Option<HirLocal>,
+    ty: Type,
+    implicit_ref: bool,
+}
+
 struct PackedEnv {
     env_sid: StructId,
     sh_sid: StructId,
@@ -1428,7 +1445,7 @@ struct PackedEnv {
     ctx_u64: Operand,
     get_fid: FuncId,
     drop_fid: FuncId,
-    fields: Vec<(Option<HirLocal>, Type)>,
+    fields: Vec<EnvField>,
     clock_field: Option<usize>,
 }
 

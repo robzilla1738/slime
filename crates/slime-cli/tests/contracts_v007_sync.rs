@@ -186,6 +186,10 @@ fn contract_ids_handles_matrix_and_compiler_signatures_are_synced() {
     assert_eq!(c.cap_kinds.get("Db"), Some(&9));
     assert_eq!(c.cap_kinds.get("Chan"), Some(&10));
     assert_eq!(c.cap_kinds.get("Task"), Some(&11));
+    assert_eq!(c.cap_kinds.get("Stdio"), Some(&14));
+    for (id, method) in [(601, "read_bytes"), (602, "write_bytes"), (603, "flush")] {
+        assert!(c.ops.iter().any(|op| op.id == id && op.cap == "Stdio" && op.method == method));
+    }
     assert_eq!(c.run_event_kinds.get("ChanSend"), Some(&16));
     assert_eq!(c.run_event_kinds.get("ChanRecv"), Some(&17));
     assert_eq!(c.trap_codes.get("GenerationExhausted"), Some(&12));
@@ -200,7 +204,17 @@ fn contract_ids_handles_matrix_and_compiler_signatures_are_synced() {
         .expect("read checker.rs");
     let t12_src = fs::read_to_string(root.join("crates/slime-check/src/t12.rs"))
         .expect("read t12.rs");
-    assert!(!checker_src.contains("\"exists\"") || !checker_src.contains("(\"Fs\", \"exists\")"));
+    for (id, signature) in [
+        (slime_io::trace_op::FS_READ_BYTES, "Fs.read_bytes(path: str) -> Result<Vec<u8>, IoError>"),
+        (slime_io::trace_op::FS_WRITE_ATOMIC, "Fs.write_atomic(path: str, data: [u8]) -> Result<(), IoError>"),
+        (slime_io::trace_op::FS_EXISTS, "Fs.exists(path: str) -> Result<bool, IoError>"),
+        (slime_io::trace_op::FS_MKDIR_P, "Fs.mkdir_p(path: str) -> Result<(), IoError>"),
+    ] {
+        let op = c.ops.iter().find(|op| op.id == u32::from(id)).expect("Fs operation");
+        assert_eq!(op.cap, "Fs");
+        assert_eq!(op.signature, signature);
+        assert_eq!(op.status, "active");
+    }
     assert!(!checker_src.contains("(\"Net\", \"dns_resolve\")"));
 
     let mut seen_ids = BTreeSet::new();
@@ -237,7 +251,7 @@ fn contract_ids_handles_matrix_and_compiler_signatures_are_synced() {
         }
         // Check compiler source contains each declared method name.
         match op.cap.as_str() {
-            "Clock" | "Fs" | "Net" | "Db" => {
+            "Clock" | "Fs" | "Net" | "Db" | "Stdio" => {
                 assert!(
                     checker_src.contains(&format!("\"{}\"", op.method)),
                     "checker.rs missing method `{}` from contract op {} ({})",
@@ -274,6 +288,7 @@ fn contract_examples_positive_negative_and_wasm_diagnostics() {
         "contracts/examples/pos_clock_fixed.slime",
         "contracts/examples/pos_clock_time.slime",
         "contracts/examples/pos_fs_handle.slime",
+        "contracts/examples/pos_fs_bytes.slime",
         "contracts/examples/pos_net_handle.slime",
         "contracts/examples/pos_db_tx.slime",
         "contracts/examples/pos_chan_v006.slime",

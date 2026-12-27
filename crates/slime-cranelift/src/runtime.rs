@@ -67,6 +67,7 @@ pub struct JitHostState {
     /// Live SoA table instances keyed by non-zero handle IDs.
     tables: HashMap<u64, HostTable>,
     buffers: HashMap<u64, Buffer>,
+    parent_inputs: Option<Arc<conc::ScopedInputs>>,
     next_table_handle: u64,
     /// Live handle-free `columns<T>` instances keyed by non-zero handle IDs.
     columns: HashMap<u64, HostColumns>,
@@ -131,6 +132,7 @@ impl JitHostState {
             type_intern: HashMap::new(),
             tables: HashMap::new(),
             buffers: HashMap::new(),
+            parent_inputs: None,
             next_table_handle: 1,
             columns: HashMap::new(),
             next_columns_handle: 1,
@@ -1035,7 +1037,7 @@ extern "C" fn rt_f64_max(a: f64, b: f64) -> f64 {
 
 extern "C" fn rt_alloc(ctx: *mut JitContext, type_idx: u32, count: u32, out_ptr: *mut u8) -> u32 {
     with_host_mut(ctx, |host| {
-        let Some(ty) = host.type_pool.get(type_idx as usize).cloned() else {
+        let Some(ty) = host.read_type(type_idx as usize).cloned() else {
             return err_code(TrapCode::Panic);
         };
         let Ok(elem_size) = type_size_abi(&host.module, &ty) else {
@@ -1185,7 +1187,7 @@ extern "C" fn rt_table_len(ctx: *mut JitContext, tbl_handle: u64, out_len: *mut 
         if let Err(st) = host.shadow_check_write(out_len, 4) {
             return st;
         }
-        if let Some(buf) = host.buffers.get_mut(&tbl_handle) {
+        if let Some(buf) = host.read_buffer(tbl_handle) {
             return if write_raw_u32(out_len, buf.len) { ok() } else { err_code(TrapCode::Panic) };
         }
         if let Err(code) = host.flush_table_borrows(Some(tbl_handle)) {
@@ -1587,7 +1589,7 @@ extern "C" fn rt_table_get_at(
         if let Err(st) = host.shadow_check_write(out_val_ptr, out_val_len as usize) {
             return st;
         }
-        if let Some(buf) = host.buffers.get_mut(&tbl_handle) {
+        if let Some(buf) = host.read_buffer(tbl_handle) {
             return buf.read(dense_idx, out_val_ptr, out_val_len).map_or_else(err_code, |()| ok());
         }
         if let Err(code) = host.flush_table_borrows(Some(tbl_handle)) {
@@ -1653,7 +1655,7 @@ extern "C" fn rt_table_handle_at(
         if let Err(st) = host.shadow_check_write(out_h_ptr, 12) {
             return st;
         }
-        if let Some(buf) = host.buffers.get_mut(&tbl_handle) {
+        if let Some(buf) = host.read_buffer(tbl_handle) {
             return buf.handle(dense_idx, out_h_ptr).map_or_else(err_code, |()| ok());
         }
         let Some(tbl) = host.tables.get(&tbl_handle) else {
@@ -2535,7 +2537,7 @@ extern "C" fn rt_capability_call(
         let mut vals = Vec::with_capacity(arg_count as usize);
         let mut slice_ptrs: Vec<Option<(*mut u8, usize, usize)>> = Vec::with_capacity(arg_count as usize);
         for (&tid, &raw) in arg_type_ids.iter().zip(arg_raws.iter()) {
-            let Some(ty) = host.type_pool.get(tid as usize).cloned() else {
+            let Some(ty) = host.read_type(tid as usize).cloned() else {
                 return err_code(TrapCode::Panic);
             };
             let mut sptr = None;
@@ -2700,7 +2702,7 @@ extern "C" fn rt_capability_call(
             if let Err(st) = host.shadow_check_write(out_ptr, out_len as usize) {
                 return st;
             }
-            let Some(ret_ty) = host.type_pool.get(ret_type_idx as usize).cloned() else {
+            let Some(ret_ty) = host.read_type(ret_type_idx as usize).cloned() else {
                 return err_code(TrapCode::Panic);
             };
             slime_vm::normalize_cap_value(&host.module, &ret_ty, &mut val);
@@ -2885,7 +2887,7 @@ extern "C" fn rt_print_string(
     newline: u32,
 ) -> u32 {
     with_host_mut(ctx, |host| {
-        let Some(buf) = host.buffers.get(&tbl_handle) else {
+        let Some(buf) = host.read_buffer(tbl_handle) else {
             return TrapCode::WrongTable as u32;
         };
         let used = buf.len as usize * 4;

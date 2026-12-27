@@ -399,17 +399,22 @@ pub(super) fn is_buffer(module: &Module, table_id: u32) -> bool {
         .is_some_and(|tt| tt.buffer.is_some())
 }
 
-pub(super) extern "C" fn rt_buffer_view(ctx: *mut JitContext, handle: u64, out: *mut u8) -> u32 {
+pub(super) extern "C" fn rt_buffer_view(ctx: *mut JitContext, handle: u64, mutable: u32, out: *mut u8) -> u32 {
     with_host_mut(ctx, |host| {
         if let Err(st) = host.shadow_check_write(out, 16) {
             return st;
         }
-        let Some(buffer) = host.buffers.get_mut(&handle) else {
+        let view = if mutable != 0 {
+            host.buffers.get_mut(&handle).map(|b| (b.data.as_mut_ptr() as u64, b.len))
+        } else {
+            host.read_buffer(handle).map(|b| (b.data.as_bytes().as_ptr() as u64, b.len))
+        };
+        let Some((ptr, len)) = view else {
             return err_code(TrapCode::StaleHandle);
         };
         with_bytes_mut(out, 16, |header| {
-            header[..8].copy_from_slice(&(buffer.data.as_mut_ptr() as u64).to_ne_bytes());
-            header[8..].copy_from_slice(&u64::from(buffer.len).to_ne_bytes());
+            header[..8].copy_from_slice(&ptr.to_ne_bytes());
+            header[8..].copy_from_slice(&u64::from(len).to_ne_bytes());
             ok()
         })
         .unwrap_or_else(|| err_code(TrapCode::Panic))

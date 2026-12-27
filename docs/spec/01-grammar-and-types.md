@@ -92,9 +92,9 @@ Item          = Attr* 'pub'? (ModDecl | UseDecl | ConstDecl | TypeAlias
               | StructDecl | EnumDecl | TraitDecl | ImplBlock
               | CapabilityDecl | ExternFnDecl | FnDecl | TestDecl) ;
 
-ModDecl       = 'mod' IDENT ';'? ;
-UseDecl       = 'use' Path ('.' '{' UseTree (',' UseTree)* ','? '}' | '.*')? ';'? ;
-UseTree       = IDENT ('.' UseTree)? ;
+ModDecl       = 'mod' IDENT ('{' Item* '}' | ';'?) ;
+UseDecl       = 'use' UseTree ';'? ;
+UseTree       = Path ('as' IDENT | '.' '{' UseTree (',' UseTree)* ','? '}' | '.*')? ;
 Path          = IDENT ('.' IDENT)* ;
 ConstDecl     = 'const' IDENT ':' Type '=' Expr ';'? ;
 TypeAlias     = 'type' IDENT GenericParams? '=' Type ';'? ;
@@ -192,6 +192,12 @@ Disambiguation rules:
 
 ---
 
+### 2.1 Package imports and aliases
+
+Within a package, `crate` starts at its root and each leading `super` climbs one module. For example, if the root declares `mod a` and `mod b`, code in `b` may write `use crate.a.*` or `use super.a.{Point as P}`. Module declaration order is immaterial. Imports select public items. A private child module is accessible from its parent and the parent's descendants. Import cycles produce `E0212` with the module path.
+
+A facade can write `pub use core_pkg.{Point, Cmd, amount as weight}`. Its clients need only the facade as a direct dependency. The exported names refer to the original definitions. A plain type alias such as `pub type Point = CorePoint` also preserves nominal identity for construction, method calls, and patterns. Cyclic aliases are rejected.
+
 ## 3. Core Type System
 
 ### 3.1 Scalars & Math Types
@@ -229,7 +235,8 @@ On the CPU, integer vector negation and bitwise complement evaluate the operand 
 | `Tape<I>` / `Run<W, I>` / `Branch<W, I, P>` | Opt-in deterministic replay types (see [04](04-capabilities-and-worlds.md)) |
 
 ### 3.3 Numeric Conversions & Checked Arithmetic
-- No implicit widening/narrowing. `.to_i32()`, `.to_u32()`, `.to_i64()`, `.to_u64()`, `.to_usize()` trap with `OVERFLOW` if out of range; `T.try_from(x)` returns `Option<T>`. `.to_bits()` exposes IEEE-754 bits (`u32` for `f32`, `u64` for `f64`), and `f32.from_bits(u32)` / `f64.from_bits(u64)` bitcast back losslessly (preserving `-0.0`, subnormals, infinities, and NaN payloads). Bit helpers: `.count_ones()`, `.leading_zeros()`, `.trailing_zeros()`, `.rotate_left(n)`, `.rotate_right(n)`.
+- Integer conversions are explicit. Each source and destination can be `i8`, `i16`, `i32`, `i64`, `isize`, `u8`, `u16`, `u32`, `u64`, or `usize`. For example, `300u32.to_u8()` traps on overflow, `300u32.wrapping_to_u8()` produces `44u8`, and `300u32.saturating_to_u8()` produces `255u8`. Use `T.try_from(x)` for an `Option<T>` result. Pointer-sized conversions use the target width.
+- `.to_bits()` exposes IEEE-754 bits (`u32` for `f32`, `u64` for `f64`), and `f32.from_bits(u32)` / `f64.from_bits(u64)` bitcast back losslessly (preserving `-0.0`, subnormals, infinities, and NaN payloads). Bit helpers: `.count_ones()`, `.leading_zeros()`, `.trailing_zeros()`, `.rotate_left(n)`, `.rotate_right(n)`.
 - `+ - * / %`, unary `-`, and compound assignments **trap on overflow/div-zero in debug and release**. Shifts `<<`/`>>` trap if shift `>= bit_width`.
 - Explicit alternatives: `.wrapping_add/sub/mul/neg/shl/shr`, `.saturating_add/sub/mul`, `.checked_add/sub/mul/div/rem -> Option<T>`.
 - Indexing `a[i]` traps with `BOUNDS` if out of range unless LLVM `ScalarEvolution` proves safety; `.get(i)` returns `Option<T>`.
@@ -272,7 +279,11 @@ fn narrow() -> u8 {
 
 **Native executable status.** A native `main() -> i32` prints its result on standard output and exits successfully on normal return. To report failure to a shell or supervisor, call `Process.exit(code)` with an `i32` in a function declaring the `Process` effect. This terminates the process immediately. Release resources before calling it. If standard output carries protocol data, use a unit-returning `main` and write diagnostics to standard error. See [Dispatch](../../apps/dispatch/server/dispatch.slime) and its [process tests](../../apps/dispatch/server/verify.py).
 
+Use `s.as_bytes()[i]` for a byte of an owned `String` or `s.as_str()[i..j]` for a UTF-8 slice.
+
 ### 3.6 Exhaustive `match`, Single Error Channel & Refinements
+
+`Option<T>.is_some()`, `.is_none()`, `Result<T, E>.is_ok()`, and `.is_err()` inspect the variant without consuming its payload. Comparing an option with `None` via `==` or `!=` also checks only its tag.
 - `match` is exhaustive (`E0312`); guards (`if cond`) do not count toward coverage. Contextual `.Variant` shorthand works whenever the enum type is expected.
 - Postfix `?` unwraps `Ok`/`Some` or returns `Err`/`None` (matching `From` error conversion; `E0313` on mismatch). `test` blocks provide an implicit `?` context.
 - `where` refinements (`E0501` if non-`bool`) are proved statically where possible and checked dynamically otherwise; untrusted values validate via `T.check(value) -> Result<T, CheckError>`.

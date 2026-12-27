@@ -13,6 +13,8 @@ use slime_syntax::ast::{ArgMode, AssignOp, BinaryOp, Literal, ParamMode, UnaryOp
 
 #[path = "collections.rs"]
 mod collections;
+#[path = "derive.rs"]
+mod derive;
 #[path = "gpu_resources.rs"]
 mod gpu_resources;
 #[path = "layout_cycles.rs"]
@@ -1602,6 +1604,7 @@ impl<'a> Checker<'a> {
         }
         let structs: Vec<_> = self.hir.structs.values().cloned().collect();
         for s in &structs {
+            self.validate_derives(s.def_id);
             for field in &s.fields {
                 let fty = resolve_hir_type(self.hir, &field.ty);
                 self.check_ptr_ty_trusted(&fty, field.span);
@@ -1713,6 +1716,7 @@ impl<'a> Checker<'a> {
 
         let enums: Vec<_> = self.hir.enums.values().cloned().collect();
         for e in &enums {
+            self.validate_derives(e.def_id);
             if e.attrs.is_linear && e.attrs.is_copy {
                 self.diagnostics.push(
                     Diagnostic::error(format!(
@@ -3278,6 +3282,15 @@ impl<'a> Checker<'a> {
                 match bty_unwrapped {
                     Ty::Vec(elem, _) => elem.scalar_ty(),
                     Ty::Str => Ty::Int(IntTy::U8),
+                    Ty::String => {
+                        self.diagnostics.push(
+                            Diagnostic::error("cannot index value of type `String`")
+                                .with_code("E0304")
+                                .with_primary(expr.span, "choose a byte or a string slice")
+                                .with_help("use `s.as_bytes()[i]` for a byte or `s.as_str()[i..j]` for a UTF-8 slice"),
+                        );
+                        Ty::Error
+                    }
                     Ty::VecList(elem) => {
                         let elem_ty = self.tctx.zonk(&elem, true);
                         if !matches!(elem_ty, Ty::Infer(_) | Ty::TypeParam(..))
@@ -3770,7 +3783,7 @@ impl<'a> Checker<'a> {
                 }
                 match b {
                     BuiltinSym::GpuResource(_) | BuiltinSym::Dpdx | BuiltinSym::Dpdy
-                    | BuiltinSym::Fwidth | BuiltinSym::Discard => {
+                    | BuiltinSym::Fwidth | BuiltinSym::Discard | BuiltinSym::Fma => {
                         self.gpu_error(span, "GPU types and operations cannot be used as values");
                         Ty::Error
                     }
@@ -4041,6 +4054,33 @@ impl<'a> Checker<'a> {
     fn check_binary_types(&mut self, op: BinaryOp, lhs: &Ty, rhs: &Ty, span: Span) -> Ty {
         let l = self.tctx.resolve(lhs);
         let r = self.tctx.resolve(rhs);
+        // Operator traits have already been dispatched by the caller. A
+        // matching pair of nominal types alone does not authorize arithmetic.
+        if let Ty::Named(id, _) = &l {
+            let equality = matches!(op, BinaryOp::Eq | BinaryOp::Ne);
+            let is_struct = self.hir.structs.contains_key(id);
+            let unsupported = if equality {
+                is_struct && !derive::supports_partial_eq(self.hir, &l)
+            } else {
+                is_struct || self.hir.enums.contains_key(id)
+            };
+            if unsupported {
+                let name = l.display(self.hir);
+                let op = op.as_str();
+                let help = if equality {
+                    "add `@derive(PartialEq)` when all fields support equality, or compare the relevant fields"
+                } else {
+                    "apply the operator to the relevant fields or define a method for this type"
+                };
+                self.diagnostics.push(
+                    Diagnostic::error(format!("cannot apply `{op}` to type `{name}`"))
+                        .with_code("E0302")
+                        .with_primary(span, format!("`{name}` does not support `{op}`"))
+                        .with_help(help),
+                );
+                return Ty::Error;
+            }
+        }
         if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div) {
             match (&l, &r) {
                 (Ty::Vec(elem, width), scalar) | (scalar, Ty::Vec(elem, width))
@@ -4395,10 +4435,13 @@ impl<'a> Checker<'a> {
             ..
         } = &callee.kind
         {
-            if matches!(sym, BuiltinSym::Dpdx | BuiltinSym::Dpdy | BuiltinSym::Fwidth | BuiltinSym::Discard) {
-                return self.check_fragment_builtin(*sym, type_args, args, call_span);
+            if matches!(sym, BuiltinSym::Dpdx | BuiltinSym::Dpdy | BuiltinSym::Fwidth | BuiltinSym::Discard | BuiltinSym::Fma) {
+                return self.check_gpu_builtin(*sym, type_args, args, call_span);
             }
             match sym {
+                BuiltinSym::FnSwap | BuiltinSym::FnReplace => {
+                    return self.check_exchange(*sym, args, type_args, call_span);
+                }
                 BuiltinSym::FnEmbed => return self.check_embed_call(args, call_span),
                 BuiltinSym::FnSqlCheck => return self.check_sql_check_call(type_args, args, call_span),
                 BuiltinSym::FnTasks => {
@@ -4703,6 +4746,50 @@ impl<'a> Checker<'a> {
                 self.diagnostics.push(missing_argument(fn_name, pname, call_span));
             }
         }
+    }
+
+    fn check_exchange(
+        &mut self,
+        sym: BuiltinSym,
+        args: &[HirCallArg],
+        type_args: &[HirType],
+        span: Span,
+    ) -> Ty {
+        let replace = sym == BuiltinSym::FnReplace;
+        let usage = if replace { "replace(mut place, take value)" } else { "swap(mut left, mut right)" };
+        if args.len() != 2 || !type_args.is_empty() || args.iter().any(|a| a.label.is_some()) {
+            self.diagnostics.push(Diagnostic::error(format!("expected `{usage}`"))
+                .with_code("E0309").with_primary(span, "use two positional arguments"));
+            return Ty::Error;
+        }
+        let mut ty = self.tctx.fresh(InferKind::General);
+        for (index, arg) in args.iter().enumerate() {
+            let mode = if replace && index == 1 { ParamMode::Take } else { ParamMode::Mut };
+            if mode == ParamMode::Mut {
+                // Dynamic collection access has its own removal/swap APIs.
+                // Only stable addresses are valid across evaluation of the RHS.
+                let stable = self.extract_place_path(&arg.value).is_some_and(|p|
+                    p.projs.iter().all(|projection| matches!(projection, PlaceProj::Field(_))));
+                if !stable {
+                    self.diagnostics.push(Diagnostic::error(format!("expected `{usage}`"))
+                        .with_code("E0405").with_primary(arg.span, "use a mutable variable or field"));
+                }
+            } else if arg.mode != ArgMode::Take {
+                self.diagnostics.push(Diagnostic::error(format!("expected `{usage}`"))
+                    .with_code("E0406").with_primary(arg.span, "write `take` before the replacement"));
+            }
+            let prior = self.diagnostics.len();
+            self.check_call_argument(arg, args, mode, &ty, None);
+            if let Some(actual) = self.expr_types.get(&arg.value.id).cloned() {
+                if index == 0 {
+                    ty = self.tctx.resolve(&actual);
+                } else if self.diagnostics.len() == prior && !self.tctx.unify(&ty, &actual) {
+                    // Ordinary calls permit coercions. An exchange requires identical storage.
+                    self.type_mismatch(arg.span, &ty, &actual);
+                }
+            }
+        }
+        if replace { ty } else { Ty::Unit }
     }
 
     fn check_builtin_call(
@@ -5155,6 +5242,11 @@ impl<'a> Checker<'a> {
         if let Ty::Secret(ref inner) = resolved {
             if method == "expose_secret" && args.is_empty() {
                 return inner.as_ref().clone();
+            }
+        }
+        if method == "clone" && args.is_empty() && type_args.is_empty() {
+            if let Some(ret) = self.derived_clone(&resolved, call_span) {
+                return ret;
             }
         }
         if let Some(ret) = self.check_t12_instance_method(&resolved, method, args, call_span) {
@@ -5864,6 +5956,21 @@ impl<'a> Checker<'a> {
             }
         }
 
+        // Integer literals may still acquire a narrower source type from
+        // later constraints. Resolve only the destination here.
+        if matches!(resolved, Ty::Int(_) | Ty::Infer(crate::ty::InferVar { kind: InferKind::Int, .. })) {
+            if let Some((dst, _)) = IntTy::conversion(method) {
+                if !args.is_empty() || !type_args.is_empty() {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!("`{method}()` takes no arguments"))
+                            .with_code("E0309")
+                            .with_primary(call_span, "expected no type or value arguments"),
+                    );
+                }
+                return Ty::Int(dst);
+            }
+        }
+
         // Built-in instance methods.
         if let Some(ret) = self.check_builtin_method(&resolved, method, args) {
             return ret;
@@ -5937,7 +6044,7 @@ impl<'a> Checker<'a> {
                 }
                 Some((**t).clone())
             }
-            (Ty::Option(_), "is_some" | "is_none") => Some(Ty::Bool),
+            (Ty::Option(_), "is_some" | "is_none") if args.is_empty() => Some(Ty::Bool),
 
             // Result<T, E>
             (Ty::Result(t, _), "expect" | "unwrap") => {
@@ -5952,7 +6059,7 @@ impl<'a> Checker<'a> {
                 }
                 Some((**t).clone())
             }
-            (Ty::Result(_, _), "is_ok" | "is_err") => Some(Ty::Bool),
+            (Ty::Result(_, _), "is_ok" | "is_err") if args.is_empty() => Some(Ty::Bool),
 
             (Ty::Bool | Ty::Char, "to_u32") if args.is_empty() => Some(Ty::Int(IntTy::U32)),
             (Ty::Named(id, _), "to_u32") if args.is_empty() && self.hir.enums.get(id)
@@ -5964,12 +6071,6 @@ impl<'a> Checker<'a> {
             (Ty::Float(FloatTy::F64), "to_bits") if args.is_empty() => Some(Ty::Int(IntTy::U64)),
 
             // Integer conversions
-            (Ty::Int(_), "to_u8") if args.is_empty() => Some(Ty::Int(IntTy::U8)),
-            (Ty::Int(_), "to_i64") => Some(Ty::Int(IntTy::I64)),
-            (Ty::Int(_), "to_u64") => Some(Ty::Int(IntTy::U64)),
-            (Ty::Int(_), "to_i32") => Some(Ty::Int(IntTy::I32)),
-            (Ty::Int(_), "to_u32") => Some(Ty::Int(IntTy::U32)),
-            (Ty::Int(_), "to_usize") => Some(Ty::Int(IntTy::Usize)),
             (Ty::Int(_), "to_f32") => Some(Ty::Float(FloatTy::F32)),
             (Ty::Int(_), "to_f64") => Some(Ty::Float(FloatTy::F64)),
 
@@ -6228,6 +6329,11 @@ impl<'a> Checker<'a> {
         expected: Option<&Ty>,
         match_span: Span,
     ) -> Ty {
+        // Indexed patterns inspect an element in place. Non-copy payloads
+        // are shared borrows, which MIR verifies cannot escape as owners.
+        if matches!(scrutinee.kind, HirExprKind::Index { .. }) {
+            self.borrowed_place_exprs.insert(scrutinee.id);
+        }
         let previous = self.split_scrutinee.replace(scrutinee.id);
         let sc_ty = self.check_expr(scrutinee, None);
         self.split_scrutinee = previous;
@@ -6938,12 +7044,14 @@ impl<'a> Checker<'a> {
             ("Clock", "delta_secs" | "now_ns" | "unix_ms" | "poll_ready_timers") => Some(0),
             ("Clock", "sleep_until_ns" | "deadline_after_ns" | "is_expired") => Some(1),
             ("Input", "pressed" | "held" | "released") => Some(1),
-            ("Fs", "open" | "rename") => Some(2),
-            ("Fs", "stat" | "sync_dir" | "remove" | "mkdir_all" | "read_dir") => Some(1),
+            ("Fs", "open" | "rename" | "write_atomic") => Some(2),
+            ("Fs", "stat" | "sync_dir" | "remove" | "mkdir_all" | "mkdir_p" | "read_dir" | "read_bytes" | "exists") => Some(1),
             ("Net", "tcp_listen") => Some(1),
             ("Net", "tcp_connect") => Some(2),
             ("Db", "open") => Some(2),
             ("Db", "canon_json" | "barrier") => Some(1),
+            ("Stdio", "read_bytes" | "write_bytes") => Some(1),
+            ("Stdio", "flush") => Some(0),
             ("Console", "eprintln") => Some(1),
             ("Process", "arg_count" | "install_shutdown_signals" | "shutdown_requested" | "stdin_readline") => Some(0),
             ("Process", "arg" | "env" | "exit") => Some(1),
@@ -6986,11 +7094,15 @@ impl<'a> Checker<'a> {
                 check_arg(self, 1, &Ty::Int(IntTy::U32));
                 self.module_has_linear = true;
             }
+            ("Fs", "write_atomic") => {
+                check_arg(self, 0, &Ty::Str);
+                check_arg(self, 1, &Ty::Slice(Box::new(Ty::Int(IntTy::U8))));
+            }
             ("Fs", "rename") => {
                 check_arg(self, 0, &Ty::Str);
                 check_arg(self, 1, &Ty::Str);
             }
-            ("Fs", "stat" | "sync_dir" | "remove" | "mkdir_all" | "read_dir") => {
+            ("Fs", "stat" | "sync_dir" | "remove" | "mkdir_all" | "mkdir_p" | "read_dir" | "read_bytes" | "exists") => {
                 check_arg(self, 0, &Ty::Str);
             }
             ("Net", "tcp_listen") => {
@@ -7020,6 +7132,8 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
+            ("Stdio", "read_bytes") => check_arg(self, 0, &Ty::Int(IntTy::Usize)),
+            ("Stdio", "write_bytes") => check_arg(self, 0, &Ty::Slice(Box::new(Ty::Int(IntTy::U8)))),
             ("Process", "arg") => {
                 check_arg(self, 0, &Ty::Int(IntTy::U32));
             }
@@ -7100,13 +7214,23 @@ impl<'a> Checker<'a> {
             ("Clock", "is_expired") => Ty::Bool,
             ("Fs", "open") => Ty::Result(Box::new(Ty::BuiltinHandle(crate::ty::HandleKind::File)), Box::new(Ty::IoError)),
             ("Fs", "stat") => Ty::Result(Box::new(Ty::FsMeta), Box::new(Ty::IoError)),
-            ("Fs", "rename" | "sync_dir" | "remove" | "mkdir_all") => Ty::Result(Box::new(Ty::Unit), Box::new(Ty::IoError)),
+            ("Fs", "exists") => Ty::Result(Box::new(Ty::Bool), Box::new(Ty::IoError)),
+            ("Fs", "read_bytes") => Ty::Result(
+                Box::new(Ty::VecList(Box::new(Ty::Int(IntTy::U8)))),
+                Box::new(Ty::IoError),
+            ),
+            ("Fs", "rename" | "sync_dir" | "remove" | "mkdir_all" | "mkdir_p" | "write_atomic") => Ty::Result(Box::new(Ty::Unit), Box::new(Ty::IoError)),
             ("Fs", "read_dir") => Ty::Result(Box::new(Ty::VecList(Box::new(Ty::String))), Box::new(Ty::IoError)),
             ("Net", "tcp_listen") => Ty::Result(Box::new(Ty::BuiltinHandle(crate::ty::HandleKind::TcpListener)), Box::new(Ty::IoError)),
             ("Net", "tcp_connect") => Ty::Result(Box::new(Ty::BuiltinHandle(crate::ty::HandleKind::TcpStream)), Box::new(Ty::IoError)),
             ("Db", "open") => Ty::Result(Box::new(Ty::BuiltinHandle(crate::ty::HandleKind::DbConn)), Box::new(Ty::DbError)),
             ("Db", "canon_json") => Ty::Result(Box::new(Ty::String), Box::new(Ty::DbError)),
             ("Db", "barrier") => Ty::Result(Box::new(Ty::Unit), Box::new(Ty::DbError)),
+            ("Stdio", "read_bytes") => Ty::Result(
+                Box::new(Ty::VecList(Box::new(Ty::Int(IntTy::U8)))),
+                Box::new(Ty::IoError),
+            ),
+            ("Stdio", "write_bytes" | "flush") => Ty::Result(Box::new(Ty::Unit), Box::new(Ty::IoError)),
             ("Console", "eprintln") => Ty::Unit,
             ("Process", "arg_count") => Ty::Int(IntTy::U32),
             ("Process", "arg") => Ty::String,
@@ -9875,7 +9999,8 @@ const BUILTIN_CAP_SPECS: &[BuiltinCapSpec] = &[
     },
     BuiltinCapSpec {
         name: "Fs",
-        methods: &["open", "stat", "rename", "sync_dir", "remove", "mkdir_all", "read_dir"],
+        methods: &["open", "stat", "rename", "sync_dir", "remove", "mkdir_all", "read_dir",
+            "read_bytes", "write_atomic", "exists", "mkdir_p"],
         provider_ctors: &["Memory"],
         provider_values: &["Memory"],
         runtime_active: true,
@@ -9897,6 +10022,13 @@ const BUILTIN_CAP_SPECS: &[BuiltinCapSpec] = &[
     BuiltinCapSpec {
         name: "Console",
         methods: &["eprintln"],
+        provider_ctors: &[],
+        provider_values: &[],
+        runtime_active: true,
+    },
+    BuiltinCapSpec {
+        name: "Stdio",
+        methods: &["read_bytes", "write_bytes", "flush"],
         provider_ctors: &[],
         provider_values: &[],
         runtime_active: true,

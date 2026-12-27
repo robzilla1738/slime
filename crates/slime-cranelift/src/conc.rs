@@ -52,6 +52,55 @@ use super::JitHostState;
 
 type ScopeItem = (FuncId, Option<FuncId>, u64);
 
+/// A task can follow read-only handles in a borrowed parameter, including
+/// nested vectors. Transfer the map once per scope, never the payload bytes.
+/// Workers allocate above the parent's IDs and cannot free or mutate them.
+pub(super) struct ScopedInputs {
+    types: Vec<slime_mir::Type>,
+    buffers: HashMap<u64, super::Buffer>,
+    parent: Option<Arc<ScopedInputs>>,
+    next_handle: u64,
+}
+
+impl JitHostState {
+    pub(super) fn read_buffer(&self, id: u64) -> Option<&super::Buffer> {
+        if let Some(buf) = self.buffers.get(&id) {
+            return Some(buf);
+        }
+        let mut scope = self.parent_inputs.as_deref();
+        while let Some(layer) = scope {
+            if let Some(buf) = layer.buffers.get(&id) {
+                return Some(buf);
+            }
+            scope = layer.parent.as_deref();
+        }
+        None
+    }
+
+    // Compiled allocation and capability helpers embed indices into the
+    // parent session's type pool. Child hosts do not re-intern those IDs.
+    pub(super) fn read_type(&self, index: usize) -> Option<&slime_mir::Type> {
+        if let Some(ty) = self.type_pool.get(index) {
+            return Some(ty);
+        }
+        let mut scope = self.parent_inputs.as_deref();
+        while let Some(layer) = scope {
+            if let Some(ty) = layer.types.get(index) {
+                return Some(ty);
+            }
+            scope = layer.parent.as_deref();
+        }
+        None
+    }
+
+    fn inherit_inputs(&mut self, parent: Option<Arc<ScopedInputs>>) {
+        if let Some(scope) = &parent {
+            self.next_table_handle = scope.next_handle;
+        }
+        self.parent_inputs = parent;
+    }
+}
+
 /// Shared synchronization table across scoped worker threads spawned inside a `LiveSession`.
 pub(crate) struct JitSyncState {
     next_id: AtomicU64,
@@ -863,7 +912,29 @@ pub(super) extern "C" fn rt_task_scope_join(ctx: *mut JitContext, scope_id: u64,
         Some((None, _, _)) => return TrapCode::StaleHandle as u32,
         None => return TrapCode::Panic as u32,
     };
-    let trap_rc = run_tasks_on_pool(hdr, module, sync, &items);
+    let inputs = with_host_mut(ctx, |host| {
+        if host.buffers.is_empty() && host.type_pool.is_empty() && host.parent_inputs.is_none() {
+            return None;
+        }
+        Some(Arc::new(ScopedInputs {
+            types: std::mem::take(&mut host.type_pool),
+            buffers: std::mem::take(&mut host.buffers),
+            parent: host.parent_inputs.clone(),
+            next_handle: host.next_table_handle,
+        }))
+    }).flatten();
+    let trap_rc = run_tasks_on_pool(hdr, module, sync, &items, inputs.as_ref());
+    if let Some(shared) = inputs {
+        // join releases callback captures on all outcomes before the parent
+        // can use its buffers again, including cancellation and child traps.
+        let Ok(layer) = Arc::try_unwrap(shared) else {
+            return TrapCode::Panic as u32;
+        };
+        with_host_mut(ctx, |host| {
+            host.buffers = layer.buffers;
+            host.type_pool = layer.types;
+        });
+    }
     if write_raw_u32(out, trap_rc as u32) { 0 } else { TrapCode::Panic as u32 }
 }
 
@@ -872,6 +943,7 @@ fn run_tasks_on_pool(
     module: Arc<Module>,
     sync: Arc<JitSyncState>,
     items: &[ScopeItem],
+    inputs: Option<&Arc<ScopedInputs>>,
 ) -> i32 {
     if items.is_empty() {
         return 0;
@@ -881,6 +953,7 @@ fn run_tasks_on_pool(
     let cancel_scope = scope.cancel_callback();
     let first_trap = Arc::new(std::sync::atomic::AtomicI32::new(0));
     for &(tf, _, ctx_arg) in items {
+        let parent_inputs = inputs.cloned();
         let mod_c = Arc::clone(&module);
         let sync_c = Arc::clone(&sync);
         let trap_c = Arc::clone(&first_trap);
@@ -890,6 +963,7 @@ fn run_tasks_on_pool(
             let fib = match fiber.as_mut() {
                 Some(f) => f,
                 None => {
+                    let inputs = parent_inputs.clone();
                     let mod_f = Arc::clone(&mod_c);
                     let sync_f = Arc::clone(&sync_c);
                     let trap_f = Arc::clone(&trap_c);
@@ -897,6 +971,7 @@ fn run_tasks_on_pool(
                     let created = crate::trampoline::fiber::TaskFiber::new(frame.id, Box::new(move |handle| {
                         let mut ret = [0u8; 4];
                         let mut child = spawn_child_host(mod_f, sync_f);
+                        child.inherit_inputs(inputs);
                         child.scope_failure = Some(Arc::clone(&trap_f));
                         child.fiber = Some(handle);
                         let st = call_dispatch_with_child(hdr, &mut child, tf.0, &[ctx_arg], &mut ret);
@@ -942,6 +1017,7 @@ fn run_tasks_on_pool(
             let Some(cf) = cleanup else { continue };
             let mut ret = [0u8; 4];
             let mut child = spawn_child_host(Arc::clone(&module), Arc::clone(&sync));
+            child.inherit_inputs(inputs.cloned());
             let _ = call_dispatch_with_child(hdr, &mut child, cf.0, &[ctx_arg], &mut ret);
         }
     }

@@ -166,6 +166,10 @@ pub fn verify_mir_reusing(
             let mut diagnostic = Diagnostic::error(error.message)
                 .with_code(error.code)
                 .with_primary(location, context);
+            for (span, label) in error.secondary {
+                let location = slime_diagnostics::Span::new(FileId(span.file), span.start, span.end);
+                diagnostic = diagnostic.with_secondary(location, label);
+            }
             diagnostic.notes = error.notes;
             diagnostic
         }).collect()

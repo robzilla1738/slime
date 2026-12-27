@@ -612,6 +612,8 @@ pub struct BindingManifest {
     pub entry_points: Vec<ShaderEntryName>,
     /// Per-entry Metal binding map used by native hosts.
     pub metal_bindings: Vec<MetalBindingEntry>,
+    /// Physical Vulkan descriptor overrides for logical texture/sampler pairs.
+    pub spirv_combined_samplers: Vec<crate::SpirvCombinedSampler>,
     /// Vertex-stage SoA table columns (pruned + active).
     pub vertex_columns: Vec<VertexColumnEntry>,
     /// Total `std430` bytes declared in `@workgroup_var` shared memory.
@@ -776,6 +778,16 @@ impl BindingManifest {
             out.push('}');
         }
         out.push(']');
+
+        if !self.spirv_combined_samplers.is_empty() {
+            out.push_str(",\"spirv_combined_samplers\":[");
+            for (i, pair) in self.spirv_combined_samplers.iter().enumerate() {
+                if i > 0 { out.push(','); }
+                let _ = write!(out, "{{\"group\":{},\"binding\":{},\"sampler_group\":{},\"sampler_binding\":{}}}",
+                    pair.group, pair.binding, pair.sampler_group, pair.sampler_binding);
+            }
+            out.push(']');
+        }
 
         let _ = write!(out, ",\"metal_bindings\":[");
         for (i, binding) in self.metal_bindings.iter().enumerate() {
@@ -1245,6 +1257,7 @@ pub fn build_binding_manifest(module: &GpuModule) -> Result<BindingManifest, Gpu
                 GpuStage::Compute => "compute" },
         })).collect(),
         metal_bindings: Vec::new(),
+        spirv_combined_samplers: Vec::new(),
         vertex_columns,
         workgroup_storage_bytes,
         buffer_layouts,

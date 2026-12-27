@@ -567,6 +567,7 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
     let mut out = Module::new(module.name.clone());
     out.adapted_slice_elements = module.adapted_slice_elements.iter().map(remap_ty).collect();
     out.assertion_messages = module.assertion_messages.clone();
+    out.embedded_assets = module.embedded_assets.clone();
     out.budget_binary_kb = module.budget_binary_kb;
     out.budget_frame_ms = module.budget_frame_ms;
     for (&(sid, field), &width) in &module.narrow_fields {

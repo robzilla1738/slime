@@ -31,7 +31,10 @@ pub(crate) fn native_cap_symbol(cap: &str, method: &str) -> Option<&'static str>
         ("Fs", "rename") => "slime_cap_fs_rename",
         ("Fs", "sync_dir") => "slime_cap_fs_sync_dir",
         ("Fs", "remove") => "slime_cap_fs_remove",
-        ("Fs", "mkdir_all") => "slime_cap_fs_mkdir_all",
+        ("Fs", "mkdir_all" | "mkdir_p") => "slime_cap_fs_mkdir_all",
+        ("Fs", "read_bytes") => "slime_cap_fs_read_bytes",
+        ("Fs", "write_atomic") => "slime_cap_fs_write_atomic",
+        ("Fs", "exists") => "slime_cap_fs_exists",
         ("Fs", "read_dir") => "slime_cap_fs_read_dir",
 
         ("Net", "tcp_listen") => "slime_cap_net_tcp_listen",
@@ -72,6 +75,9 @@ pub(crate) fn native_cap_symbol(cap: &str, method: &str) -> Option<&'static str>
         ("Db", "dbrows_cell_bytes") => "slime_cap_db_dbrows_cell_bytes_ptr",
         ("Db", "dbrows_free") => "slime_cap_db_dbrows_free",
 
+        ("Stdio", "read_bytes") => "slime_cap_process_read_bytes",
+        ("Stdio", "write_bytes") => "slime_cap_process_write_bytes",
+        ("Stdio", "flush") => "slime_cap_process_flush",
         ("Process", "arg_count") => "slime_cap_process_arg_count",
         ("Process", "arg") => "slime_cap_process_arg",
         ("Process", "env") => "slime_cap_process_env",
@@ -143,6 +149,9 @@ pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target, fa
                     if let Some(sym) = native_cap_symbol(cap, method) {
                         syms.insert(sym);
                         match sym {
+                            "slime_cap_fs_read_bytes" => {
+                                syms.insert("slime_cap_fs_free_buf");
+                            }
                             "slime_cap_fs_read_dir" => {
                                 syms.insert("slime_cap_fs_free_names");
                                 syms.insert("strlen");
@@ -150,7 +159,7 @@ pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target, fa
                             "slime_cap_db_canon_json" => {
                                 syms.insert("slime_cap_db_free_buf");
                             }
-                            "slime_cap_process_stdin_readline" => {
+                            "slime_cap_process_read_bytes" | "slime_cap_process_stdin_readline" => {
                                 syms.insert("slime_cap_process_free_buf");
                             }
                             "slime_cap_http_encode_response" => {
@@ -190,12 +199,13 @@ pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target, fa
             "slime_cap_fs_file_sync" | "slime_cap_fs_file_close" => {
                 format!("declare i32 @{sym}(i64) nounwind")
             }
-            "slime_cap_fs_stat" => format!("declare i32 @{sym}(ptr, i64, ptr) nounwind"),
-            "slime_cap_fs_rename" => format!("declare i32 @{sym}(ptr, i64, ptr, i64) nounwind"),
+            "slime_cap_fs_stat" | "slime_cap_fs_exists" => format!("declare i32 @{sym}(ptr, i64, ptr) nounwind"),
+            "slime_cap_fs_rename" | "slime_cap_fs_write_atomic" => format!("declare i32 @{sym}(ptr, i64, ptr, i64) nounwind"),
             "slime_cap_fs_sync_dir" | "slime_cap_fs_remove" | "slime_cap_fs_mkdir_all" => {
                 format!("declare i32 @{sym}(ptr, i64) nounwind")
             }
-            "slime_cap_fs_read_dir" => format!("declare i32 @{sym}(ptr, i64, ptr, ptr) nounwind"),
+            "slime_cap_fs_free_buf" => format!("declare void @{sym}(ptr) nounwind"),
+            "slime_cap_fs_read_dir" | "slime_cap_fs_read_bytes" => format!("declare i32 @{sym}(ptr, i64, ptr, ptr) nounwind"),
             "slime_cap_fs_free_names" => format!("declare void @{sym}(ptr, i64) nounwind"),
             "strlen" => "declare i64 @strlen(ptr) nounwind".to_owned(),
 
@@ -250,6 +260,9 @@ pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target, fa
                 format!("declare void @{sym}(i64, ptr, i64, ptr) nounwind")
             }
 
+            "slime_cap_process_read_bytes" => format!("declare i32 @{sym}(i64, ptr, ptr) nounwind"),
+            "slime_cap_process_write_bytes" => format!("declare i32 @{sym}(ptr, i64) nounwind"),
+            "slime_cap_process_flush" => format!("declare i32 @{sym}() nounwind"),
             "slime_cap_process_arg_count" => format!("declare i32 @{sym}() nounwind"),
             "slime_cap_process_arg" => format!("declare i32 @{sym}(i32, ptr, ptr) nounwind"),
             "slime_cap_process_env" => format!("declare i32 @{sym}(ptr, i64, ptr, ptr) nounwind"),
@@ -892,7 +905,30 @@ impl<'a> FnEmitter<'a> {
                     })?;
                 }
             }
-            ("Fs", "rename") => {
+            ("Fs", "exists") => {
+                let (pp, pl) = self.cap_slice_parts(&args[0])?;
+                let out = self.cap_alloc_slot("i32");
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(ptr {pp}, i64 {pl}, ptr {out})");
+                if let Some(d) = dst {
+                    self.cap_store_result_scalar(d, &rc, &out, "i32")?;
+                }
+            }
+            ("Fs", "read_bytes") => {
+                let (pp, pl) = self.cap_slice_parts(&args[0])?;
+                let out_p = self.cap_alloc_slot("ptr");
+                let out_l = self.cap_alloc_slot("i64");
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(ptr {pp}, i64 {pl}, ptr {out_p}, ptr {out_l})");
+                if let Some(d) = dst {
+                    self.cap_store_result_bytes_free(d, &rc, &out_p, &out_l, "slime_cap_fs_free_buf")?;
+                } else {
+                    let buf = self.next_tmp();
+                    let _ = writeln!(self.out, "  {buf} = load ptr, ptr {out_p}");
+                    let _ = writeln!(self.out, "  call void @slime_cap_fs_free_buf(ptr {buf})");
+                }
+            }
+            ("Fs", "rename" | "write_atomic") => {
                 let (ap, al) = self.cap_slice_parts(&args[0])?;
                 let (bp, bl) = self.cap_slice_parts(&args[1])?;
                 let rc = self.next_tmp();
@@ -901,7 +937,7 @@ impl<'a> FnEmitter<'a> {
                     self.cap_store_result_unit(d, &rc)?;
                 }
             }
-            ("Fs", "sync_dir" | "remove" | "mkdir_all") => {
+            ("Fs", "sync_dir" | "remove" | "mkdir_all" | "mkdir_p") => {
                 let (pp, pl) = self.cap_slice_parts(&args[0])?;
                 let rc = self.next_tmp();
                 let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(ptr {pp}, i64 {pl})");
@@ -1265,6 +1301,32 @@ impl<'a> FnEmitter<'a> {
                 if let Some(d) = dst {
                     let (dp, dty) = self.place_address(d, super::view::Access::Write)?;
                     self.store_place(d, &dp, &dty, &r1);
+                }
+            }
+            ("Stdio", "read_bytes") => {
+                let (limit, _) = self.eval_operand(&args[0])?;
+                let out_p = self.cap_alloc_slot("ptr");
+                let out_l = self.cap_alloc_slot("i64");
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {limit}, ptr {out_p}, ptr {out_l})");
+                if let Some(d) = dst {
+                    self.cap_store_result_bytes_free(d, &rc, &out_p, &out_l, "slime_cap_process_free_buf")?;
+                } else {
+                    let buf = self.next_tmp();
+                    let _ = writeln!(self.out, "  {buf} = load ptr, ptr {out_p}");
+                    let _ = writeln!(self.out, "  call void @slime_cap_process_free_buf(ptr {buf})");
+                }
+            }
+            ("Stdio", "write_bytes" | "flush") => {
+                let rc = self.next_tmp();
+                if method == "write_bytes" {
+                    let (ptr, len) = self.cap_slice_parts(&args[0])?;
+                    let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(ptr {ptr}, i64 {len})");
+                } else {
+                    let _ = writeln!(self.out, "  {rc} = call i32 @{sym}()");
+                }
+                if let Some(d) = dst {
+                    self.cap_store_result_unit(d, &rc)?;
                 }
             }
             ("Process", "stdin_readline") => {

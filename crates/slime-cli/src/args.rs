@@ -154,7 +154,9 @@ pub enum Command {
         /// Additional VM sibling dispatch orders per selected test.
         sims: usize,
         /// Substring filter for test names.
-        filter: Option<String>,
+        filter: Vec<String>,
+        max_steps: Option<u64>,
+        jobs: usize,
         /// Execution backend.
         backend: TestBackend,
         /// Enable Cranelift shadow/epoch memory verifier (requires `--backend jit`).
@@ -197,6 +199,7 @@ pub enum Command {
         /// Opt-in fault-injection barrier linking for `--target native` (`0 B` linked when omitted).
         fault_inject: bool,
         opt: Option<slime_llvm::OptLevel>,
+        codegen_units: usize,
         target_cpu: slime_llvm::TargetCpu,
         simd128: Option<bool>,
         host_allocator: bool,
@@ -215,6 +218,10 @@ pub enum Command {
         emit_llvm: bool,
         /// Emit Naga shaders (`.wgsl`, `.spv`, `.msl`, `.hlsl`, `.manifest.json`).
         emit_shaders: bool,
+        /// Use Y-up with a positive-height Vulkan viewport.
+        spirv_y_up: bool,
+        /// Emit Vulkan combined image samplers.
+        spirv_combined_samplers: bool,
         emit_compute: bool,
         /// Bundle freestanding `.wasm` + WGSL + manifest + descriptor into a single `.html` app.
         bundle_html: bool,
@@ -808,7 +815,9 @@ fn parse_sims(args: &[String], i: &mut usize) -> Result<usize, String> {
 
 fn parse_test(args: &[String]) -> Result<Command, String> {
     let mut file = None;
-    let mut filter = None;
+    let mut filter = Vec::new();
+    let mut max_steps = None;
+    let mut jobs = None;
     let mut backend = TestBackend::Vm;
     let mut jit_verify = false;
     let mut gpu_oracle = false;
@@ -828,7 +837,16 @@ fn parse_test(args: &[String]) -> Result<Command, String> {
     while i < args.len() {
         match args[i].as_str() {
             "--sims" => sims = parse_sims(args, &mut i)?,
-            "--filter" => filter = Some(next_arg(args, &mut i, "--filter")?),
+            "--filter" => filter.push(next_arg(args, &mut i, "--filter")?),
+            "--max-steps" => {
+                let value = next_arg(args, &mut i, "--max-steps")?;
+                max_steps = Some(value.parse::<u64>().map_err(|_| "expected --max-steps N (0 disables the limit)")?);
+            }
+            "--jobs" => {
+                let value = next_arg(args, &mut i, "--jobs")?;
+                jobs = Some(value.parse::<usize>().ok().filter(|n| (1..=256).contains(n))
+                    .ok_or("--jobs must be in 1..=256")?);
+            }
             "--fuzz-cases" => {
                 let raw = next_arg(args, &mut i, "--fuzz-cases")?;
                 fuzz_cases = raw
@@ -889,7 +907,20 @@ fn parse_test(args: &[String]) -> Result<Command, String> {
     if jit_verify && backend != TestBackend::Jit {
         return Err("--jit-verify requires --backend jit".to_owned());
     }
-    if (all || fresh) && (filter.is_some() || plan != Mode::Full) {
+    if backend == TestBackend::Vm {
+        if jobs.is_some() {
+            return Err("--jobs requires --backend jit".into());
+        }
+        if max_steps.is_none() {
+            if let Some(value) = std::env::var_os("SLIME_VM_MAX_STEPS") {
+                max_steps = Some(value.to_str().and_then(|s| s.parse().ok())
+                    .ok_or("SLIME_VM_MAX_STEPS must be an unsigned integer")?);
+            }
+        }
+    } else if max_steps.is_some() {
+        return Err("--max-steps requires --backend vm".into());
+    }
+    if (all || fresh) && (!filter.is_empty() || plan != Mode::Full) {
         return Err("--all and --fresh require a full suite without --filter, --plan or --reuse".into());
     }
     if fresh && watch {
@@ -902,6 +933,8 @@ fn parse_test(args: &[String]) -> Result<Command, String> {
         sims,
         file: file.ok_or_else(|| "missing <file|pkg> for `slime test`".to_owned())?,
         filter,
+        max_steps,
+        jobs: jobs.unwrap_or(1),
         backend,
         jit_verify,
         gpu_oracle,
@@ -923,9 +956,12 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
     let mut lib = false;
     let mut window = false;
     let mut release = false;
+    let mut dev = false;
     let mut record = false;
     let mut fault_inject = false;
     let mut opt = None;
+    let mut codegen_units = None;
+    let mut auto_units = false;
     let mut target_cpu = None;
     let mut simd128 = None;
     let mut host_allocator = false;
@@ -937,6 +973,8 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
     let mut out = None;
     let mut emit_llvm = false;
     let mut emit_shaders = false;
+    let mut spirv_y_up = None;
+    let mut spirv_combined_samplers = false;
     let mut emit_compute = false;
     let mut bundle_html = false;
     let mut budget_bytes = None;
@@ -971,6 +1009,15 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
             "--release" => release = true,
             "--record" | "--record-runtime" => record = true,
             "--fault-inject" => fault_inject = true,
+            "--codegen-units" => {
+                let raw = next_arg(args, &mut i, "--codegen-units")?;
+                auto_units = raw == "auto";
+                codegen_units = Some(match raw.as_str() {
+                    "auto" => std::thread::available_parallelism().map_or(1, usize::from).min(16),
+                    _ => raw.parse::<usize>().ok().filter(|n| (1..=64).contains(n))
+                        .ok_or("--codegen-units must be auto or 1..=64")?,
+                });
+            }
             "--target-cpu" => {
                 let value = next_arg(args, &mut i, "--target-cpu")?;
                 target_cpu = Some(slime_llvm::TargetCpu::parse(&value).map_err(|e| e.message)?);
@@ -987,7 +1034,7 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
                 });
             }
             "--debug" => debug = true,
-            "--dev" => release = false,
+            "--dev" => dev = true,
             "--locked" => locked = true,
             "--offline" => offline = true,
             "--emit-iface" => emit_iface = true,
@@ -995,6 +1042,13 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
             "--out" | "-o" => out = Some(next_arg(args, &mut i, "--out")?),
             "--emit-llvm" => emit_llvm = true,
             "--emit-shaders" => emit_shaders = true,
+            "--spirv-y-up" | "--spirv-y-down" => {
+                let up = args[i] == "--spirv-y-up";
+                if spirv_y_up.replace(up).is_some_and(|old| old != up) {
+                    return Err("--spirv-y-up and --spirv-y-down are mutually exclusive".into());
+                }
+            }
+            "--spirv-combined-samplers" => spirv_combined_samplers = true,
             "--emit-compute" => emit_compute = true,
             "--bundle-html" => bundle_html = true,
             "--budget-bytes" => {
@@ -1026,6 +1080,9 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
     }
     let native_map = emit_compute && lib && simd128 == Some(true)
         && matches!(target, BuildTarget::Native | BuildTarget::C | BuildTarget::WindowsX86_64Msvc);
+    if !emit_shaders && (spirv_y_up.is_some() || spirv_combined_samplers) {
+        return Err("SPIR-V options require --emit-shaders".into());
+    }
     if emit_compute && !native_map && (!lib || target != BuildTarget::Web) {
         return Err("--emit-compute requires --lib --target web or --lib --target native|c|windows-x86_64-msvc --simd128".into());
     }
@@ -1047,7 +1104,20 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
     if bundle_html && target == BuildTarget::WebWorklet {
         return Err("--bundle-html is not supported with --target web-worklet".into());
     }
-    if opt.is_some() && !release {
+    if codegen_units.is_some() && (target != BuildTarget::Native || lib || window) {
+        return Err("--codegen-units requires a native executable without --window".into());
+    }
+    let codegen_units = codegen_units.unwrap_or(1);
+    // A portable --codegen-units auto --reuse command also works on one CPU.
+    if auto_units && codegen_units == 1 {
+        reuse = false;
+    }
+    if dev && release {
+        return Err("choose either --dev or --release".into());
+    }
+    if dev && target == BuildTarget::Native && opt.is_none() {
+        opt = Some(slime_llvm::OptLevel::O0);
+    } else if opt.is_some() && !release {
         return Err("--opt requires --release".into());
     }
     if record && target != BuildTarget::Native {
@@ -1056,11 +1126,12 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
     if fault_inject && target != BuildTarget::Native {
         return Err("--fault-inject requires --target native".into());
     }
-    if reuse && !(matches!(target, BuildTarget::C | BuildTarget::Rust | BuildTarget::Web | BuildTarget::WebWorklet) || (target == BuildTarget::Native && lib)) {
-        return Err("build --reuse requires --target web, web-worklet, c, rust or native --lib".into());
+    if reuse && !(matches!(target, BuildTarget::C | BuildTarget::Rust | BuildTarget::Web | BuildTarget::WebWorklet) || (target == BuildTarget::Native && (lib || codegen_units > 1))) {
+        return Err("build --reuse requires --target web, web-worklet, c, rust or native --lib or --codegen-units > 1".into());
     }
     Ok(Command::Build {
         opt,
+        codegen_units,
         target_cpu,
         simd128,
         host_allocator,
@@ -1079,6 +1150,8 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
         out,
         emit_llvm,
         emit_shaders,
+        spirv_y_up: spirv_y_up.unwrap_or(true),
+        spirv_combined_samplers,
         emit_compute,
         bundle_html,
         budget_bytes,
@@ -1622,18 +1695,19 @@ Commands:
   test TEST.slimecase --offline --candidate PATH [--json]
   test TEST.slime --offline --candidate PATH [--json]
   keep TEST.slimecase --out TEST.slime [--max-opens N]
-  test <file|pkg> [--sims N] [--watch] [--plan|--reuse|--all [--fresh]] [--filter PAT] [--backend vm|jit] [--jit-verify] [--gpu-oracle]
+  test <file|pkg> [--sims N] [--watch] [--plan|--reuse|--all [--fresh]] [--filter PAT]... [--backend vm|jit] [--max-steps N] [--jobs N] [--jit-verify] [--gpu-oracle]
                   [--fuzz-cases N] [--seed S] [--locked] [--offline] [--json]
                                                  Run tests in VM/JIT, GPU oracle, and `forall` properties
                                                  --sims N requires N additional sibling orders per selected plain VM test
                                                  --plan predicts reuse and runs all requested tests
                                                  --reuse accepts eligible local VM passes
   build <file|pkg> [--target native|web|web-worklet|clap|c|swift|rust|windows-x86_64-msvc] [--lib] [--window]
-                   [--release|--dev] [--debug] [--opt size|speed]
+                   [--release|--dev] [--debug] [--opt size|speed] [--codegen-units auto|N]
                    [--target-cpu generic|x86-64-v3|apple-m1|native]
                    [--simd128|--no-simd128 (web|web-worklet)] [--simd128 (native|c|windows-x86_64-msvc with --emit-compute)]
                    [--host-allocator (web)] [--record-runtime] [--fault-inject] [--locked] [--offline] [--emit-iface] [--reuse] [--out DIR]
                    [--emit-llvm] [--emit-shaders] [--emit-compute] [--bundle-html] [--budget-bytes N]
+                   [--spirv-y-up|--spirv-y-down] [--spirv-combined-samplers]
                    [--gzip-budget-bytes N] [--budget-kib N] [--gzip-budget-kib N] [--json]
                                                  Build native (AppKit/X11), Web, AudioWorklet, CLAP, C/MSVC, Swift, or Rust cartridge
                                                  --reuse verifies local native, C, Rust or Wasm backend results

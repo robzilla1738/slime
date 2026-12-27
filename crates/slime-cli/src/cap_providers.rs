@@ -321,6 +321,7 @@ impl CapabilityProvider for HostCapabilities {
         let res = match self {
             Self::TestSandbox { console, .. } => match cap {
                 "Console" => call_console_mem(console, method, args),
+                "Stdio" => call_stdio(method, args, false),
                 _ => Err(TrapCode::MissingCapability),
             },
             Self::Recorded(r) => match cap {
@@ -341,6 +342,7 @@ impl CapabilityProvider for HostCapabilities {
                     "Env" => call_env(env, method, args),
                     "Args" => call_args(os_args, method),
                     "Console" => call_console_os(method, args),
+                    "Stdio" => call_stdio(method, args, true),
                     "Process" => call_process_os(method, args),
                     _ => Err(TrapCode::MissingCapability),
                 }
@@ -354,6 +356,7 @@ impl CapabilityProvider for HostCapabilities {
                 "Env" => call_env(&m.env, method, args),
                 "Args" => call_args(&m.args, method),
                 "Console" => call_console_mem(&mut m.console, method, args),
+                "Stdio" => call_stdio(method, args, false),
                 "Process" => call_process_mem(&m.args, &m.env, method, args),
                 _ => Err(TrapCode::MissingCapability),
             },
@@ -405,6 +408,28 @@ fn open_mode_from_bits(bits: u32) -> OpenMode {
 
 fn call_fs_handle<F: FsHandleCap>(fs: &mut F, method: &str, args: &[Value]) -> Result<Value, TrapCode> {
     match method {
+        "exists" => {
+            let path = val_to_string(args.first())?;
+            Ok(match fs.exists_rooted(&path) {
+                Ok(found) => res_ok(Value::Bool(found)),
+                Err(e) => res_err(e.kind),
+            })
+        }
+        "read_bytes" => {
+            let path = val_to_string(args.first())?;
+            Ok(match fs.read_bytes_rooted(&path) {
+                Ok(data) => res_ok(bytes_to_val(&data)),
+                Err(e) => res_err(e.kind),
+            })
+        }
+        "write_atomic" => {
+            let path = val_to_string(args.first())?;
+            let data = val_to_bytes(args.get(1))?;
+            Ok(match fs.write_atomic_rooted(&path, &data) {
+                Ok(()) => res_ok(Value::Unit),
+                Err(e) => res_err(e.kind),
+            })
+        }
         "open" => {
             let path = val_to_string(args.first())?;
             let mode = open_mode_from_bits(val_to_u64(args.get(1))? as u32);
@@ -478,9 +503,10 @@ fn call_fs_handle<F: FsHandleCap>(fs: &mut F, method: &str, args: &[Value]) -> R
                 Err(e) => res_err(e.kind),
             })
         }
-        "mkdir_all" => {
+        "mkdir_all" | "mkdir_p" => {
             let path = val_to_string(args.first())?;
-            Ok(match fs.mkdir_all_rooted(&path) {
+            let result = if method == "mkdir_p" { fs.mkdir_p_rooted(&path) } else { fs.mkdir_all_rooted(&path) };
+            Ok(match result {
                 Ok(()) => res_ok(Value::Unit),
                 Err(e) => res_err(e.kind),
             })
@@ -501,7 +527,8 @@ fn call_fs_handle<F: FsHandleCap>(fs: &mut F, method: &str, args: &[Value]) -> R
 fn call_fs_mem(fs: &mut MemFs, method: &str, args: &[Value]) -> Result<Value, TrapCode> {
     match method {
         "open" | "file_read_into" | "file_write" | "file_sync" | "file_close"
-        | "stat" | "rename" | "sync_dir" | "remove" | "mkdir_all" | "read_dir" => {
+        | "stat" | "rename" | "sync_dir" | "remove" | "mkdir_all" | "read_dir"
+        | "exists" | "read_bytes" | "write_atomic" | "mkdir_p" => {
             call_fs_handle(fs, method, args)
         }
         _ => call_fs_legacy(fs, method, args),
@@ -969,6 +996,38 @@ fn opt_none() -> Value {
     Value::Enum { id: EnumId(0), variant: 0, payload: Vec::new() }
 }
 
+// Never touch process streams from the deterministic memory/test providers.
+fn call_stdio(method: &str, args: &[Value], os: bool) -> Result<Value, TrapCode> {
+    use std::io::{self, Read, Write};
+    let result = match method {
+        "read_bytes" => {
+            let n = val_to_u64(args.first())?;
+            if n > 1_048_576 {
+                return Ok(res_err(IoErrorKind::LimitExceeded));
+            }
+            if !os || n == 0 {
+                return Ok(res_ok(bytes_to_val(&[])));
+            }
+            let mut buf = vec![0; n as usize];
+            let mut input = io::stdin().lock();
+            loop {
+                match input.read(&mut buf) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    result => break result.map(|len| bytes_to_val(&buf[..len])),
+                }
+            }
+        }
+        "write_bytes" if os => io::stdout().lock().write_all(&val_to_bytes(args.first())?).map(|_| Value::Unit),
+        "flush" if os => io::stdout().lock().flush().map(|_| Value::Unit),
+        "write_bytes" | "flush" => Ok(Value::Unit),
+        _ => return Err(TrapCode::MissingCapability),
+    };
+    Ok(match result {
+        Ok(v) => res_ok(v),
+        Err(_) => res_err(IoErrorKind::Io),
+    })
+}
+
 fn call_process_os(method: &str, args: &[Value]) -> Result<Value, TrapCode> {
     match method {
         "arg_count" => Ok(Value::U32(std::env::args().count() as u32)),
@@ -1119,6 +1178,7 @@ fn encode_io_entry(cap: &str, method: &str, v: &Value) -> Option<String> {
         },
         Value::Enum { variant: 0, payload, .. } => match payload.first() {
             Some(Value::Unit) => "EU".to_owned(),
+            Some(Value::Bool(b)) => format!("EBOOL:{b}"),
             Some(Value::U64(n)) => format!("E6:{n}"),
             Some(Value::U32(n)) => format!("E3:{n}"),
             Some(Value::I64(n)) => format!("EI:{n}"),
@@ -1182,6 +1242,8 @@ fn parse_io_transcript(text: &str) -> Result<VecDeque<(String, String, Value)>, 
             Value::F64(f64::from_bits(s.parse().map_err(|e| format!("{e}"))?))
         } else if let Some(s) = raw.strip_prefix("SB:") {
             Value::Bool(s.parse().map_err(|e| format!("{e}"))?)
+        } else if let Some(s) = raw.strip_prefix("EBOOL:") {
+            res_ok(Value::Bool(s.parse().map_err(|e| format!("{e}"))?))
         } else if let Some(s) = raw.strip_prefix("ER:") {
             db_res_err(s.parse().map_err(|e| format!("{e}"))?)
         } else if let Some(s) = raw.strip_prefix("E6:") {

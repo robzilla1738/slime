@@ -26,6 +26,10 @@ static void on_shutdown_signal(int sig) {
 }
 
 void slime_cap_process_init(int argc, char **argv) {
+#ifdef SLIME_BINARY_STDIO
+    /* Avoid getline consuming data intended for a later binary read. */
+    setvbuf(stdin, NULL, _IONBF, 0);
+#endif
     s_argc = (argc > 0) ? argc : 0;
     s_argv = argv;
 }
@@ -112,3 +116,38 @@ uint32_t slime_cap_process_stdin_readline(uint8_t **out_ptr, uint64_t *out_len) 
 void slime_cap_process_free_buf(uint8_t *buf) {
     free(buf);
 }
+
+#ifdef SLIME_BINARY_STDIO
+#include <errno.h>
+#include <unistd.h>
+
+/* Read once. Waiting for a full buffer would deadlock request/response pipes. */
+uint32_t slime_cap_process_read_bytes(uint64_t limit, uint8_t **data, uint64_t *len) {
+    *data = NULL;
+    *len = 0;
+    if (limit > 1048576) return 14; /* LimitExceeded */
+    if (!limit) return 0;
+    uint8_t *buf = malloc((size_t)limit);
+    if (!buf) return 14;
+    ssize_t n;
+    do {
+        n = read(STDIN_FILENO, buf, (size_t)limit);
+    } while (n < 0 && errno == EINTR);
+    if (n <= 0) {
+        free(buf);
+        return n < 0 ? 8 : 0;
+    }
+    *data = buf;
+    *len = (uint64_t)n;
+    return 0;
+}
+
+uint32_t slime_cap_process_write_bytes(const uint8_t *data, uint64_t len) {
+    if (len == 0) return 0;
+    return fwrite(data, 1, (size_t)len, stdout) == len ? 0 : 8;
+}
+
+uint32_t slime_cap_process_flush(void) {
+    return fflush(stdout) == 0 ? 0 : 8;
+}
+#endif

@@ -39,7 +39,7 @@ static slime_io_v1_fs_t *cap_fs(void) {
 }
 
 static char *dup_cstr(const uint8_t *ptr, uint64_t len) {
-    if (len > 0 && !ptr) return NULL;
+    if (!ptr || len == 0 || len >= 1024 || memchr(ptr, 0, (size_t)len)) return NULL;
     char *s = (char *)malloc((size_t)len + 1u);
     if (!s) return NULL;
     if (len > 0) memcpy(s, ptr, (size_t)len);
@@ -147,4 +147,53 @@ uint32_t slime_cap_fs_read_dir(
 
 void slime_cap_fs_free_names(char **names, uint64_t count) {
     if (names) slime_io_free_names(names, (size_t)count);
+}
+
+uint32_t slime_cap_fs_exists(const uint8_t *path, uint64_t len, uint32_t *out) {
+    uint32_t rc = slime_cap_fs_stat(path, len, NULL);
+    *out = rc == SLIME_IO_OK;
+    return rc == SLIME_IO_ERR_NOT_FOUND ? SLIME_IO_OK : rc;
+}
+
+uint32_t slime_cap_fs_write_atomic(
+    const uint8_t *path, uint64_t len, const uint8_t *data, uint64_t size) {
+    char *p = dup_cstr(path, len);
+    if (!p) return SLIME_IO_ERR_INVALID_INPUT;
+    slime_io_err_t rc = slime_io_v1_fs_write_atomic(cap_fs(), p, data, size);
+    free(p);
+    return (uint32_t)rc;
+}
+
+void slime_cap_fs_free_buf(uint8_t *data) { free(data); }
+
+uint32_t slime_cap_fs_read_bytes(
+    const uint8_t *path, uint64_t len, uint8_t **out, uint64_t *out_len) {
+    *out = NULL;
+    *out_len = 0;
+    uint64_t h;
+    uint32_t rc = slime_cap_fs_open(path, len, SLIME_FS_OPEN_READ, &h);
+    if (rc != SLIME_IO_OK) return rc;
+    const size_t limit = 16u * 1024u * 1024u;
+    uint8_t *data = NULL;
+    size_t size = 0, capacity = 0;
+    for (;;) {
+        if (size == capacity) {
+            capacity = capacity ? capacity * 2 : 8192;
+            if (capacity > limit) capacity = limit + 1;
+            uint8_t *grown = realloc(data, capacity);
+            if (!grown) { rc = SLIME_IO_ERR_NO_SPACE; break; }
+            data = grown;
+        }
+        size_t n = 0;
+        rc = slime_io_v1_fs_file_read(cap_fs(), h, data + size, capacity - size, &n);
+        if (rc != SLIME_IO_OK || n == 0) break;
+        size += n;
+        if (size > limit) { rc = SLIME_IO_ERR_LIMIT_EXCEEDED; break; }
+    }
+    uint32_t closed = slime_cap_fs_file_close(h);
+    if (rc == SLIME_IO_OK) rc = closed;
+    if (rc != SLIME_IO_OK) { free(data); return rc; }
+    *out = data;
+    *out_len = size;
+    return SLIME_IO_OK;
 }

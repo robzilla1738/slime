@@ -362,6 +362,18 @@ pub(crate) fn compile_body(
         temp_slots: Vec::new(),
     };
 
+    // Failure returns skip the normal successor and its drops. Use the
+    // verified ownership state *after* argument moves, excluding the result.
+    let failures = if mir_func.locals.iter().any(|l| mir_module.type_needs_drop(&l.ty)
+        || matches!(l.ty, Type::Ref { mutable: true, .. }))
+    {
+        let calls = mir_func.blocks.iter().filter_map(|bb| {
+            matches!(bb.terminator, Terminator::Call { .. }).then_some(bb.id)
+        }).collect();
+        slime_mir::ownership::call_failure_drops(mir_module, mir_func, &calls)
+    } else {
+        Default::default()
+    };
     for (bi, bb) in mir_func.blocks.iter().enumerate() {
         let cl_bb = lowerer.mir_blocks[bi];
         lowerer.builder.switch_to_block(cl_bb);
@@ -377,7 +389,8 @@ pub(crate) fn compile_body(
             }
         }
         if !terminated {
-            lowerer.lower_terminator(&bb.terminator)?;
+            let drops = failures.get(&bb.id).map_or(&[][..], Vec::as_slice);
+            lowerer.lower_terminator(bb, drops)?;
         }
     }
 
@@ -445,7 +458,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             &[self.ctx_ptr, addr, sz_v, al_v, md_v, sf_v, ss_v, se_v],
         )?;
         let status = self.builder.inst_results(call)[0];
-        self.emit_check_callee_status(status)?;
+        self.emit_check_callee_status(status, &[], &[])?;
         Ok(())
     }
 
@@ -735,12 +748,36 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
         Ok(())
     }
 
-    fn emit_check_callee_status(&mut self, status: ClValue) -> Result<(), String> {
+    fn emit_check_callee_status(
+        &mut self,
+        status: ClValue,
+        glue: &[(LocalId, slime_mir::FuncId)],
+        drops: &[LocalId],
+    ) -> Result<(), String> {
         let is_err = self.builder.ins().icmp_imm_s(IntCC::NotEqual, status, 0);
         let trap_blk = self.builder.create_block();
         let ok_blk = self.builder.create_block();
         self.builder.ins().brif(is_err, trap_blk, &[], ok_blk, &[]);
         self.builder.switch_to_block(trap_blk);
+        // The original failure remains the observable status. Run lexical
+        // cleanup of scalar handles before dropping collection storage.
+        for &(local, fid) in glue {
+            let slot = self.builder.ins().stack_addr(self.ptr_ty, self.local_slots[local.index()], 0);
+            let arg = if self.module.functions[fid.index()].intrinsic.is_some() {
+                slot
+            } else {
+                let (_, addr) = self.temp_slot(8);
+                self.emit_shadow_check(addr, 8, 8, AccessMode::Write)?;
+                self.builder.ins().store(MemFlagsData::new(), slot, addr, 0);
+                addr
+            };
+            let (_, ret) = self.temp_slot(8);
+            emit_stub_dispatch_fid(&mut self.builder, self.ptr_ty, self.indirect_sig_ref, self.ctx_ptr, fid, arg, ret);
+        }
+        for &local in drops {
+            let slot = self.builder.ins().stack_addr(self.ptr_ty, self.local_slots[local.index()], 0);
+            self.emit_drop_at(slot, &self.func.locals[local.index()].ty, self.current_span)?;
+        }
         self.emit_return_code(status)?;
         self.builder.switch_to_block(ok_blk);
         Ok(())
@@ -1775,7 +1812,8 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
         Ok((buf_addr, len))
     }
 
-    fn lower_terminator(&mut self, term: &Terminator) -> Result<(), String> {
+    fn lower_terminator(&mut self, block: &slime_mir::BasicBlock, drops: &[LocalId]) -> Result<(), String> {
+        let term = &block.terminator;
         match term {
             Terminator::Goto(b) => {
                 self.builder.ins().jump(self.mir_blocks[b.index()], &[]);
@@ -1873,7 +1911,8 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     &[self.ctx_ptr, args_ptr, ret_addr],
                 );
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_callee_status(status)?;
+                let glue = self.func.call_cleanup.get(&block.id).map_or(&[][..], Vec::as_slice);
+                self.emit_check_callee_status(status, glue, drops)?;
 
                 if let Some((d, sz, align)) = dst_info {
                     let (dst_addr, _) = self.compute_place_addr(&d, *span)?;
@@ -2144,7 +2183,9 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             Rvalue::FreezeBuffer { table }
             | Rvalue::BufferView { table, .. } => {
                 let th = self.load_table_handle(table, span)?;
-                let call = self.runtime_call(Helper::BufferView, &[self.ctx_ptr, th, dst_addr])?;
+                let mutable = matches!(rv, Rvalue::BufferView { mutable: true, .. });
+                let write = self.builder.ins().iconst(types::I32, i64::from(mutable));
+                let call = self.runtime_call(Helper::BufferView, &[self.ctx_ptr, th, write, dst_addr])?;
                 let status = self.builder.inst_results(call)[0];
                 self.emit_check_status(status, span)?;
                 Ok(())

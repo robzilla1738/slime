@@ -32,6 +32,10 @@ pub struct CompileOptions {
     pub verify_wgsl_roundtrip: bool,
     /// SPIR-V target version `(major, minor)`. Default: `(1, 3)`.
     pub spv_version: (u8, u8),
+    /// Negate vertex position.y for Y-up with positive-height Vulkan viewports.
+    pub spv_adjust_coordinate_space: bool,
+    /// Emit Vulkan combined image samplers at the texture bindings.
+    pub spv_combined_samplers: bool,
     /// Metal Shading Language version `(major, minor)`. Default: `(2, 1)`.
     pub msl_version: (u8, u8),
     /// HLSL Shader Model. Default: `V5_1`.
@@ -44,6 +48,8 @@ impl Default for CompileOptions {
             capabilities: Capabilities::default(),
             verify_wgsl_roundtrip: true,
             spv_version: (1, 3),
+            spv_adjust_coordinate_space: true,
+            spv_combined_samplers: false,
             msl_version: (2, 1),
             hlsl_shader_model: naga::back::hlsl::ShaderModel::V5_1,
         }
@@ -61,6 +67,8 @@ pub struct EmittedShaders {
     pub wgsl: String,
     /// Emitted SPIR-V binary word stream (`u32`).
     pub spirv_words: Vec<u32>,
+    /// Physical combined descriptors, empty for separate sampler output.
+    pub spirv_combined_samplers: Vec<crate::SpirvCombinedSampler>,
     /// Emitted Metal Shading Language source.
     pub msl: String,
     /// Actual Metal entry symbols, ordered like `naga_module.entry_points`.
@@ -2157,6 +2165,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         let function = self.lowerer.normalize_helper(self.infer_expr_type(&args[0])?)?;
                         return Ok(self.emit_value_call(block, function, vec![arg]));
                     }
+                    GpuMathFn::Fma => (MathFunction::Fma, pick(0)?, Some(pick(1)?), Some(pick(2)?), None),
                     GpuMathFn::Mix => (
                         MathFunction::Mix,
                         pick(0)?,
@@ -2522,12 +2531,22 @@ pub fn lower_and_emit(
         verify_wgsl_struct_layouts(&naga_module, &reparsed, &std140_aligned_structs)?;
     }
 
-    let spv_opts = naga::back::spv::Options {
+    let mut spv_opts = naga::back::spv::Options {
         lang_version: options.spv_version,
         ..Default::default()
     };
-    let spirv_words = naga::back::spv::write_vec(&naga_module, &module_info, &spv_opts, None)
+    spv_opts.flags.set(
+        naga::back::spv::WriterFlags::ADJUST_COORDINATE_SPACE,
+        options.spv_adjust_coordinate_space,
+    );
+    let mut spirv_words = naga::back::spv::write_vec(&naga_module, &module_info, &spv_opts, None)
         .map_err(|e| GpuError::with_context(GpuErrorKind::BackendEmit, "spirv", e.to_string()))?;
+
+    let spirv_combined_samplers = if options.spv_combined_samplers {
+        crate::spirv::combine_samplers(&mut spirv_words)?
+    } else {
+        Vec::new()
+    };
 
     // Metal has separate buffer, texture and sampler namespaces. Pack the
     // resources actually reached by each entry, including helper calls.
@@ -2631,6 +2650,7 @@ pub fn lower_and_emit(
         module_info,
         wgsl,
         spirv_words,
+        spirv_combined_samplers,
         msl,
         msl_entry_names,
         msl_bindings,

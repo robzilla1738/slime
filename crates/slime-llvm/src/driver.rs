@@ -186,6 +186,29 @@ pub fn compile_native_staged(
     extra_link_libs: &[String],
     published_path: &Path,
 ) -> Result<CompileArtifact, CodegenError> {
+    compile_native_with_units(
+        llvm_ir, out_path, options, harness_c, record_enabled, extra_link_libs, published_path, None,
+    )
+}
+
+/// Compile the staged native IR into private objects, preserving the driver's
+/// full set of target, debug and floating-point options.
+pub trait NativeUnits {
+    fn compile(&self, clang: &Command, ir: &Path, dir: &Path) -> Result<Vec<PathBuf>, CodegenError>;
+}
+
+/// Like [`compile_native_staged`], with optional parallel LLVM code generation.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_native_with_units(
+    llvm_ir: &str,
+    out_path: &Path,
+    options: &CodegenOptions,
+    harness_c: Option<&str>,
+    record_enabled: bool,
+    extra_link_libs: &[String],
+    published_path: &Path,
+    units: Option<&dyn NativeUnits>,
+) -> Result<CompileArtifact, CodegenError> {
     if options.target != Target::Native {
         return Err(CodegenError::new("compile_native requires Target::Native"));
     }
@@ -288,6 +311,9 @@ pub fn compile_native_staged(
         )?;
     }
     if uses_cap_process {
+        if ["read_bytes", "write_bytes", "flush"].iter().any(|name| llvm_ir.contains(&format!("@slime_cap_process_{name}("))) {
+            cap_cflags.push("-DSLIME_BINARY_STDIO".to_owned());
+        }
         stage_c(
             "slime_cap_process.c",
             include_str!("../../../runtime/slime-rt-io/slime_cap_process.c"),
@@ -437,11 +463,15 @@ pub fn compile_native_staged(
     if let Some(cpu_flag) = options.target_cpu.clang_flag(&options.native_triple) {
         cmd.arg(cpu_flag);
     }
-    cmd.arg("-ffp-contract=off")
-        .arg(options.opt_level.as_flag())
-        .arg("-x")
-        .arg("ir")
-        .arg(&ll_path);
+    cmd.arg("-ffp-contract=off").arg(options.opt_level.as_flag());
+    if let Some(units) = units {
+        let objects = units.compile(&cmd, &ll_path, &tmp).inspect_err(|_| {
+            let _ = fs::remove_dir_all(&tmp);
+        })?;
+        cmd.args(["-x", "none"]).args(objects);
+    } else {
+        cmd.args(["-x", "ir"]).arg(&ll_path);
+    }
     if !cr_objs.is_empty() {
         cmd.arg("-x").arg("none");
         for obj in &cr_objs {

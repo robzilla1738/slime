@@ -2017,6 +2017,7 @@ fn eval_math(func: GpuMathFn, args: &[OracleValue]) -> Result<OracleValue, Oracl
             }
             _ => Err(OracleError::Execution("invalid clamp args".into())),
         },
+        Fma => Ok(OracleValue::F32(args[0].as_f32()?.mul_add(args[1].as_f32()?, args[2].as_f32()?))),
         Pow => Ok(OracleValue::F32(args[0].as_f32()?.powf(args[1].as_f32()?))),
         Atan2 => Ok(OracleValue::F32(args[0].as_f32()?.atan2(args[1].as_f32()?))),
         Step => {

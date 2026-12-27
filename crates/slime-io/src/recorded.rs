@@ -70,7 +70,7 @@ impl CapRecordSink for CaptureSink {
 }
 
 /// Wraps any [`FsCap`] or [`FsHandleCap`] implementation and emits trace events
-/// aligned with `contracts/v007_ops.toml` (`Fs` op IDs `101..=111`).
+/// aligned with `contracts/v007_ops.toml` (`Fs` op IDs `101..=115`).
 pub struct RecordedFs<'a, F, S> {
     inner: &'a mut F,
     sink: &'a mut S,
@@ -359,6 +359,37 @@ impl<F: FsHandleCap, S: CapRecordSink> FsHandleCap for RecordedFs<'_, F, S> {
                 Err(e)
             }
         }
+    }
+
+    fn read_bytes_rooted(&mut self, path: &str) -> IoResult<Vec<u8>> {
+        let result = self.inner.read_bytes_rooted(path);
+        let (status, size) = match &result {
+            Ok(data) => (0, data.len() as u64),
+            Err(e) => (err_status(&e.kind), 0),
+        };
+        self.emit(trace_op::FS_READ_BYTES, fnv1a64(path.as_bytes()), status, None, size);
+        result
+    }
+
+    fn write_atomic_rooted(&mut self, path: &str, data: &[u8]) -> IoResult<()> {
+        let result = self.inner.write_atomic_rooted(path, data);
+        let status = result.as_ref().err().map_or(0, |e| err_status(&e.kind));
+        self.emit(trace_op::FS_WRITE_ATOMIC, fnv1a64(path.as_bytes()), status, None, data.len() as u64);
+        result
+    }
+
+    fn exists_rooted(&mut self, path: &str) -> IoResult<bool> {
+        let result = self.inner.exists_rooted(path);
+        let status = result.as_ref().err().map_or(0, |e| err_status(&e.kind));
+        self.emit(trace_op::FS_EXISTS, fnv1a64(path.as_bytes()), status, None, u64::from(result == Ok(true)));
+        result
+    }
+
+    fn mkdir_p_rooted(&mut self, path: &str) -> IoResult<()> {
+        let result = self.inner.mkdir_p_rooted(path);
+        let status = result.as_ref().err().map_or(0, |e| err_status(&e.kind));
+        self.emit(trace_op::FS_MKDIR_P, fnv1a64(path.as_bytes()), status, None, 0);
+        result
     }
 
     fn rename_rooted(&mut self, from: &str, to: &str) -> IoResult<()> {
@@ -789,6 +820,17 @@ impl<F: FsHandleCap> FsHandleCap for FaultInjectFs<'_, F> {
 
     fn stat_path(&mut self, path: &str) -> IoResult<FileMeta> {
         self.inner.stat_path(path)
+    }
+
+    fn write_atomic_rooted(&mut self, path: &str, data: &[u8]) -> IoResult<()> {
+        if let Some(kind) = self.next_open_err.take()
+            .or_else(|| self.next_write_err.take())
+            .or_else(|| self.next_sync_err.take())
+            .or_else(|| self.next_close_err.take())
+        {
+            return Err(IoError::new(kind, "injected atomic replacement fault"));
+        }
+        self.inner.write_atomic_rooted(path, data)
     }
 
     fn rename_rooted(&mut self, from: &str, to: &str) -> IoResult<()> {

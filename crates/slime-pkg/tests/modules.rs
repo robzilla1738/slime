@@ -331,3 +331,286 @@ pub fn calculate() -> i32 {
         }
     }
 }
+
+fn facade(case: &str, library: &str) -> PathBuf {
+    let root = app(
+        case,
+        r#"
+        use dep.{Cmd, Point, weight}
+        fn score(cmd: Cmd) -> u32 {
+            match cmd {
+                Cmd.Ping => 1u32,
+                Cmd.Pong(x) => x,
+                Cmd.Move { delta, .. } => delta,
+            }
+        }
+        pub fn run() -> u32 {
+            let p = Point { x: 3u32 }
+            let q: Point = Point.origin()
+            score(Cmd.Ping) + score(Cmd.Pong(p.value())) + score(Cmd.Move { delta: q.x }) + weight()
+        }
+        "#,
+        library,
+    );
+    let core = root.join("../core_pkg");
+    fs::create_dir_all(core.join("src")).expect("core source directory");
+    fs::write(core.join("slime.toml"), "[package]\nname = \"core_pkg\"\n").expect("core manifest");
+    fs::write(
+        core.join("src/lib.slime"),
+        r#"
+        @copy
+        pub enum Cmd { Ping, Pong(u32), Move { delta: u32 } }
+        pub struct Point { pub x: u32 }
+        impl Point {
+            pub fn origin() -> Point { Point { x: 5u32 } }
+            pub fn value(self) -> u32 { self.x }
+        }
+        pub fn amount() -> u32 { 7u32 }
+        "#,
+    )
+    .expect("core source");
+    fs::write(
+        root.join("../dep/slime.toml"),
+        "[package]\nname = \"dep\"\n[dependencies]\ncore_pkg = \"../core_pkg\"\n",
+    )
+    .expect("facade manifest");
+    root
+}
+
+#[test]
+fn facade_type_aliases_resolve_constructors_methods_and_patterns() {
+    let root = facade(
+        "aliases",
+        r#"
+        use core_pkg.{Cmd as CoreCmd, Point as CorePoint}
+        pub type Cmd = Forward
+        pub type Point = CorePoint
+        type Forward = CoreCmd
+        pub fn weight() -> u32 { 7u32 }
+        "#,
+    );
+    let pkg = compile_package(&root, &CompilePkgOptions::default()).expect("link aliases");
+    assert_eq!(
+        Vm::new(&pkg.mir).call_by_name("run", vec![]),
+        Ok(Value::U32(16))
+    );
+}
+
+#[test]
+fn facade_reexports_retain_definition_identity_and_public_names() {
+    let root = facade(
+        "reexports",
+        "pub use core_pkg.{Cmd, Point, amount as weight}",
+    );
+    let pkg = compile_package(&root, &CompilePkgOptions::default()).expect("link pub use");
+    assert_eq!(
+        Vm::new(&pkg.mir).call_by_name("run", vec![]),
+        Ok(Value::U32(16))
+    );
+    let iface = &pkg.interfaces["dep"];
+    assert!(iface.functions.iter().any(|f| f.name == "weight"));
+    assert!(iface.functions.iter().any(|f| f.name == "Point.origin"));
+    assert!(!iface.functions.iter().any(|f| f.name == "amount"));
+    assert!(pkg.interfaces["core_pkg"]
+        .functions
+        .iter()
+        .any(|f| f.name == "amount"));
+}
+
+#[test]
+fn sibling_imports_resolve_forward_files_and_nested_reexports() {
+    let root = app(
+        "siblings",
+        "mod b\nmod a\nmod c { pub use crate.a.{double as twice} }\npub fn f() -> u32 { b.run() }",
+        "",
+    );
+    fs::write(
+        root.join("src/a.slime"),
+        "pub fn double(n: u32) -> u32 { n + n }",
+    )
+    .expect("sibling a");
+    fs::write(
+        root.join("src/b.slime"),
+        "use crate.c.*\nuse super.a.{double as two}\npub fn run() -> u32 { twice(two(3u32)) }",
+    )
+    .expect("sibling b");
+    let pkg = compile_package(&root, &CompilePkgOptions::default()).expect("link siblings");
+    assert_eq!(
+        Vm::new(&pkg.mir).call_by_name("f", vec![]),
+        Ok(Value::U32(12))
+    );
+}
+
+#[test]
+fn sibling_and_reexport_errors_have_actionable_diagnostics() {
+    for (case, source, message) in [
+        (
+            "private_sibling",
+            "mod a { fn hidden() {} }\nmod b { use super.a.hidden }",
+            "private",
+        ),
+        (
+            "missing_sibling",
+            "mod missing\nmod b { use crate.missing.* }",
+            "cannot find module",
+        ),
+        (
+            "private_nested",
+            "mod a { mod secret { pub fn f() {} } }\nmod b { use crate.a.secret.f }",
+            "private module",
+        ),
+        ("private_reexport", "pub use dep.hidden", "private"),
+        ("bad_parent", "mod a { use super.super.b.* }", "root"),
+        (
+            "module_cycle",
+            "mod a { use super.b.*\npub fn x() {} }\nmod b { use crate.a.*\npub fn y() {} }",
+            "cycle",
+        ),
+        ("alias_cycle", "type A = B\ntype B = A", "cycle"),
+        (
+            "nested_alias_cycle",
+            "type A = Option<B>\ntype B = A",
+            "cycle",
+        ),
+    ] {
+        let root = app(case, source, "fn hidden() {}");
+        let errors = compile_package(&root, &CompilePkgOptions::default()).expect_err(case);
+        assert!(
+            errors.iter().any(|e| e.message.contains(message)),
+            "{case}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn generic_aliases_forward_parameters_without_erasing_specializations() {
+    let root = app(
+        "generic_aliases",
+        r#"
+        use dep.Item
+        type Alias<T> = Forward<T>
+        type Forward<T> = Item<T>
+        type Id = Alias<u32>
+        pub fn read() -> u32 {
+            let p: Id = Alias { value: 3u32 }
+            p.value
+        }
+        "#,
+        "pub struct Item<T> { pub value: T }",
+    );
+    let pkg = compile_package(&root, &CompilePkgOptions::default()).expect("generic rename");
+    assert_eq!(
+        Vm::new(&pkg.mir).call_by_name("read", vec![]),
+        Ok(Value::U32(3))
+    );
+}
+
+#[test]
+fn long_forward_alias_chains_resolve_without_recursing() {
+    let mut source = "pub fn read() -> u32 { A0 { x: 7u32 }.x }\n".to_owned();
+    for i in 0..2048 {
+        source.push_str(&format!("type A{i} = A{}\n", i + 1));
+    }
+    source.push_str("struct A2048 { x: u32 }");
+    let root = app("long_alias_chain", &source, "");
+    let pkg = compile_package(&root, &CompilePkgOptions::default()).expect("long alias chain");
+    assert_eq!(
+        Vm::new(&pkg.mir).call_by_name("read", vec![]),
+        Ok(Value::U32(7))
+    );
+}
+
+#[test]
+fn package_diagnostics_preserve_source_types_and_operator_errors() {
+    for (kind, op, ret) in [
+        ("equality", "==", "bool"),
+        ("product", "*", "Point"),
+        ("ordering", "<", "bool"),
+    ] {
+        let root = app(kind,
+            "use dep.model.Point",
+            &format!("pub mod model {{ pub struct Point {{ pub x: f32 }}\npub fn compare(a: Point, b: Point) -> {ret} {{ a {op} b }} }}"),
+        );
+        let mut sources = SourceMap::new();
+        let errors =
+            compile_package_with_sources(&root, &CompilePkgOptions::default(), &mut sources)
+                .expect_err("unsupported struct operator");
+        let d = errors
+            .iter()
+            .find(|d| d.code.is_some_and(|c| c.as_str() == "E0302"))
+            .expect("source operator diagnostic");
+        assert!(
+            d.message.contains(&format!("`{op}`")) && d.message.contains("`Point`"),
+            "{d:?}"
+        );
+        let output = slime_diagnostics::render_diagnostic_json(d, &sources);
+        assert!(
+            !output.contains("__module_") && !output.contains("StructId"),
+            "{output}"
+        );
+        let (file, start, _) = sources
+            .locate(d.primary_span().expect("operator span"))
+            .expect("original module");
+        assert_eq!(file.name(), "dep/src/lib.slime");
+        assert_eq!(start.line, 2);
+    }
+}
+
+#[test]
+fn nested_generic_names_display_the_original_types() {
+    let root = app(
+        "names",
+        "use dep.model.Row\nuse dep.Record\nfn f(x: Vec<Row>) -> Vec<Record> { x }",
+        "pub mod model { pub struct Row { pub id: u32 } }\npub struct Record { pub n: u32 }",
+    );
+    let errors =
+        compile_package(&root, &CompilePkgOptions::default()).expect_err("different types");
+    let mismatch = errors
+        .iter()
+        .find(|e| e.message.contains("Vec<Row>"))
+        .expect("source row name");
+    assert!(mismatch.message.contains("Vec<Record>"));
+    assert!(!format!("{mismatch:?}").contains("__pkg_"));
+}
+
+#[test]
+fn ownership_diagnostics_keep_the_original_borrow_location() {
+    let root = app("borrow_labels", "mod properties", "");
+    fs::write(
+        root.join("src/properties.slime"),
+        r#"fn first(a: [u32], n: u32) -> u32 { a[0usize] + n }
+fn grow(mut v: Vec<u32>) -> u32 { v.push(9u32); 0u32 }
+fn draw_properties() -> u32 {
+    let mut v: Vec<u32> = Vec.new()
+    v.push(7u32)
+    first(v, grow(mut v))
+}
+"#,
+    )
+    .expect("properties source");
+    let mut sources = SourceMap::new();
+    let errors = compile_package_with_sources(&root, &CompilePkgOptions::default(), &mut sources)
+        .expect_err("borrow overlaps mutation");
+    let diagnostic = errors
+        .iter()
+        .find(|e| e.code.is_some_and(|c| c.as_str() == "E_ALIAS_CONFLICT"))
+        .expect("loan conflict");
+    let label = diagnostic
+        .labels
+        .iter()
+        .find(|l| l.message.contains("borrow created"))
+        .expect("borrow label");
+    let (file, start, _) = sources.locate(label.span).expect("borrow source");
+    assert_eq!(file.name(), "client/src/properties.slime");
+    assert_eq!(start.line, 6);
+    let message =
+        slime_diagnostics::render_diagnostic_human(diagnostic, &sources, Default::default());
+    assert!(
+        message.contains("in function `draw_properties`"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("file#") && !message.contains("__module_"),
+        "{message}"
+    );
+}

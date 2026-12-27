@@ -38,6 +38,7 @@ Chan = 10
 Task = 11
 Http = 12
 Tls = 13
+Stdio = 14
 
 [run_event_kinds]
 # Existing v0.0.6 event kinds (immutable).
@@ -690,6 +691,102 @@ replay_rule = "record_input"
 since = "0.0.7"
 status = "active"
 backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "memory_only" }
+
+[[ops]]
+id = 112
+cap = "Fs"
+cap_id = 2
+op_code = 112
+receiver = "cap"
+method = "read_bytes"
+c_abi_symbol = "slime_cap_fs_read_bytes"
+signature = "Fs.read_bytes(path: str) -> Result<Vec<u8>, IoError>"
+args = ["path: str"]
+returns = "Result<Vec<u8>, IoError>"
+borrow_mode = "borrow_buf"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "blocking"
+close_rollback_linearity = "n/a"
+replay_rule = "record_input"
+since = "0.0.8"
+status = "active"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+positive_example = "contracts/examples/pos_fs_bytes.slime"
+negative_example = "contracts/examples/neg_fs_missing_cap.slime"
+
+[[ops]]
+id = 113
+cap = "Fs"
+cap_id = 2
+op_code = 113
+receiver = "cap"
+method = "write_atomic"
+c_abi_symbol = "slime_cap_fs_write_atomic"
+signature = "Fs.write_atomic(path: str, data: [u8]) -> Result<(), IoError>"
+args = ["path: str", "data: [u8]"]
+returns = "Result<(), IoError>"
+borrow_mode = "borrow_buf"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "blocking"
+close_rollback_linearity = "n/a"
+replay_rule = "record_input"
+since = "0.0.8"
+status = "active"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+positive_example = "contracts/examples/pos_fs_bytes.slime"
+negative_example = "contracts/examples/neg_fs_missing_cap.slime"
+
+[[ops]]
+id = 114
+cap = "Fs"
+cap_id = 2
+op_code = 114
+receiver = "cap"
+method = "exists"
+c_abi_symbol = "slime_cap_fs_exists"
+signature = "Fs.exists(path: str) -> Result<bool, IoError>"
+args = ["path: str"]
+returns = "Result<bool, IoError>"
+borrow_mode = "borrow_buf"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "blocking"
+close_rollback_linearity = "n/a"
+replay_rule = "record_input"
+since = "0.0.8"
+status = "active"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+positive_example = "contracts/examples/pos_fs_bytes.slime"
+negative_example = "contracts/examples/neg_fs_missing_cap.slime"
+
+[[ops]]
+id = 115
+cap = "Fs"
+cap_id = 2
+op_code = 115
+receiver = "cap"
+method = "mkdir_p"
+c_abi_symbol = "slime_cap_fs_mkdir_all"
+signature = "Fs.mkdir_p(path: str) -> Result<(), IoError>"
+args = ["path: str"]
+returns = "Result<(), IoError>"
+borrow_mode = "borrow_buf"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "blocking"
+close_rollback_linearity = "n/a"
+replay_rule = "record_input"
+since = "0.0.8"
+status = "active"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+positive_example = "contracts/examples/pos_fs_bytes.slime"
+negative_example = "contracts/examples/neg_fs_missing_cap.slime"
 
 # ============================================================================
 # NETWORK OPERATIONS (IDs 201..=299; narrow bind/connect grants)
@@ -1771,3 +1868,71 @@ replay_rule = "record_order"
 since = "0.0.6"
 status = "active"
 backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "supported" }
+
+# BINARY STREAM OPERATIONS (v0.0.8)
+
+[[ops]]
+id = 601
+cap = "Stdio"
+cap_id = 14
+op_code = 601
+receiver = "cap"
+method = "read_bytes"
+c_abi_symbol = "slime_cap_process_read_bytes"
+signature = "Stdio.read_bytes(limit: usize) -> Result<Vec<u8>, IoError>"
+args = ["limit: usize"]
+returns = "Result<Vec<u8>, IoError>"
+borrow_mode = "none"
+partial_io = "short_read"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "blocking"
+close_rollback_linearity = "n/a"
+replay_rule = "record_input"
+since = "0.0.8"
+status = "active"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 602
+cap = "Stdio"
+cap_id = 14
+op_code = 602
+receiver = "cap"
+method = "write_bytes"
+c_abi_symbol = "slime_cap_process_write_bytes"
+signature = "Stdio.write_bytes(bytes: [u8]) -> Result<(), IoError>"
+args = ["bytes: [u8]"]
+returns = "Result<(), IoError>"
+borrow_mode = "borrow_buf"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "blocking"
+close_rollback_linearity = "n/a"
+replay_rule = "suppress_output"
+since = "0.0.8"
+status = "active"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 603
+cap = "Stdio"
+cap_id = 14
+op_code = 603
+receiver = "cap"
+method = "flush"
+c_abi_symbol = "slime_cap_process_flush"
+signature = "Stdio.flush() -> Result<(), IoError>"
+args = []
+returns = "Result<(), IoError>"
+borrow_mode = "none"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "blocking"
+close_rollback_linearity = "n/a"
+replay_rule = "suppress_output"
+since = "0.0.8"
+status = "active"
+backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }

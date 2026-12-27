@@ -29,6 +29,8 @@ mod numeric;
 mod slices;
 #[path = "collections.rs"]
 mod collections;
+#[path = "derive.rs"]
+mod derive;
 #[path = "owned.rs"]
 mod owned;
 #[path = "comptime.rs"]
@@ -297,7 +299,15 @@ pub fn lower_to_mir_in_place_same_bindings(
     let pure = fn_index.unique_names
         && hir.traits.is_empty()
         && hir.impls.is_empty()
-        && hir.type_aliases.is_empty()
+        // Same-binding edits cannot change declarations. Plain renames
+        // resolve to an existing struct/enum map and need no extra MIR state.
+        && hir.type_aliases.values().all(|alias| {
+            alias.generics.is_empty() && matches!(
+                alias.target.as_ref().map(|ty| &ty.kind),
+                Some(HirTypeKind::Named { res: Resolution::Def(id), args, .. })
+                    if args.is_empty() && (hir.structs.contains_key(id) || hir.enums.contains_key(id))
+            )
+        })
         && hir.consts.is_empty()
         && hir.capabilities.is_empty()
         && !previous.has_linear_types()
@@ -1987,6 +1997,7 @@ impl<'a> MirLowerCtx<'a> {
                     && !matches!(base_ty, Type::Ref { .. }))
                 || (p.mode == ParamMode::Read && !self.module.is_type_copy(&base_ty)
                     && (matches!(base_ty, Type::Struct(_))
+                        || (matches!(base_ty, Type::Enum(_)) && self.module.type_needs_drop(&base_ty))
                         || self.module.is_type_linear(&base_ty)
                         || p.ty.as_ref().is_some_and(|t|
                             self.read_by_reference(&slime_check::resolve_hir_type(self.hir, t)))))
@@ -2901,6 +2912,25 @@ impl<'a> MirLowerCtx<'a> {
                 };
                 let init_ty = ann_ty.unwrap_or_else(|| self.operand_ty(&bc.func, &init_op));
                 let init_op = self.shared_slice_operand(bc, init_op, &init_ty, span);
+                // An irrefutable pattern can inspect a borrowed enum without
+                // materializing (and consuming) the complete discriminated value.
+                if let Operand::Move(place) = &init_op {
+                    if place.projections.contains(&Projection::Deref)
+                        && !matches!(pattern.kind, HirPatternKind::Binding { subpattern: None, .. })
+                    {
+                        if let Some(fallback) = else_branch {
+                            let fail = bc.func.add_block();
+                            self.require_pattern(bc, place.clone(), &init_ty, pattern, fail);
+                            let matched = bc.cur_block;
+                            bc.cur_block = fail;
+                            let _ = self.lower_block(bc, fallback);
+                            bc.cur_block = matched;
+                            bc.terminated = false;
+                        }
+                        self.bind_pattern_by_ref(bc, place.clone(), &init_ty, pattern, span);
+                        return;
+                    }
+                }
                 if let Some(fallback) = else_branch {
                     let tmp = bc.new_temp(init_ty.clone(), span);
                     if self.module.is_type_linear(&init_ty) {
@@ -3890,6 +3920,24 @@ impl<'a> MirLowerCtx<'a> {
                 }
                 let l_chk = self.effective_expr_ty(lhs);
                 let r_chk = self.effective_expr_ty(rhs);
+                if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
+                    // Comparing against None only observes the discriminant.
+                    // Never clone, move or compare the possibly owned payload.
+                    let none = |expr: &HirExpr| matches!(expr.kind, HirExprKind::Path {
+                        res: Resolution::Builtin(BuiltinSym::None), ..
+                    });
+                    let option = if none(rhs) && matches!(l_chk, Some(Ty::Option(_))) {
+                        Some(lhs)
+                    } else if none(lhs) && matches!(r_chk, Some(Ty::Option(_))) {
+                        Some(rhs)
+                    } else {
+                        None
+                    };
+                    if let Some(option) = option {
+                        let value = self.lower_expr(bc, option);
+                        return enum_tag_is(bc, value, u32::from(*op == BinaryOp::Ne), span);
+                    }
+                }
                 if matches!(op, BinaryOp::Eq | BinaryOp::Ne)
                     && matches!(
                         (l_chk.as_ref(), r_chk.as_ref()),
@@ -3935,6 +3983,9 @@ impl<'a> MirLowerCtx<'a> {
                             && lty == rty
                             && matches!(lty, Type::Enum(_) | Type::Struct(_) | Type::Tuple(_) | Type::Array(..) | Type::Slice { mutable: false, .. })
                         {
+                            if self.recursive_comparison(&lty, &mut Vec::new()) {
+                                return self.unsupported_value(span, "recursive collection equality needs a comparison function");
+                            }
                             return self.aggregate_eq(bc, l, r, &lty, *op == BinaryOp::Eq, span);
                         }
                         let b = match op {
@@ -4633,10 +4684,12 @@ impl<'a> MirLowerCtx<'a> {
     ) -> Operand {
         let sc_op = self.lower_expr(bc, scrutinee);
         let sc_ty = self.operand_ty(&bc.func, &sc_op);
-        // Matching a read-mode parameter inspects its discriminant in place.
+        // Read parameters and indexed elements stay in their original storage.
         // Only an owned scrutinee can transfer ownership into an arm.
         let (scrutinee_place, borrowed) = match sc_op {
-            Operand::Move(place) if place.projections.contains(&Projection::Deref) => (place, true),
+            Operand::Move(place) if place.projections.iter().any(|p| {
+                matches!(p, Projection::Deref | Projection::Index(_))
+            }) => (place, true),
             op => {
                 let tmp = bc.new_temp(sc_ty.clone(), span);
                 if self.module.is_type_linear(&sc_ty) {
@@ -4977,8 +5030,8 @@ impl<'a> MirLowerCtx<'a> {
                     }
                 }
             }
-            HirPatternKind::Or(_)
-            | HirPatternKind::Wildcard
+            HirPatternKind::Or(_) => self.bind_alternatives(bc, place, ty, pat, true, span),
+            HirPatternKind::Wildcard
             | HirPatternKind::Range { .. }
             | HirPatternKind::Literal { .. }
             | HirPatternKind::Path(..)
@@ -5011,7 +5064,7 @@ impl<'a> MirLowerCtx<'a> {
                     self.bind_pattern_mir(bc, Place::local(ml), ty, inner, span);
                 }
             }
-            HirPatternKind::Or(alts) => self.bind_alternatives(bc, place, ty, pat, alts, span),
+            HirPatternKind::Or(_) => self.bind_alternatives(bc, place, ty, pat, false, span),
             HirPatternKind::Slice(items) => {
                 if let Type::Array(elem, _) | Type::Slice { elem, .. } = ty {
                     for (i, item) in items.iter().enumerate() {
@@ -5711,6 +5764,28 @@ impl<'a> MirLowerCtx<'a> {
             ..
         } = &callee.kind
         {
+            if matches!(sym, BuiltinSym::FnSwap | BuiltinSym::FnReplace) {
+                let Some(left) = self.place_for_access(bc, &args[0].value, true) else {
+                    return self.unsupported_value(span, "expected mutable storage");
+                };
+                if *sym == BuiltinSym::FnReplace {
+                    // Evaluate the new owner before touching the destination.
+                    // A trapping RHS leaves the old value initialized.
+                    let value = self.lower_expr(bc, &args[1].value);
+                    let tmp = bc.new_temp(self.place_ty(&bc.func, &left), span);
+                    let slot = Place::local(tmp);
+                    bc.emit(Statement::Assign {
+                        place: slot.clone(), rvalue: Rvalue::Use(value), span,
+                    });
+                    bc.emit(Statement::Swap { a: left, b: slot.clone(), span });
+                    return self.read_place_op(&bc.func, slot);
+                }
+                let Some(right) = self.place_for_access(bc, &args[1].value, true) else {
+                    return self.unsupported_value(span, "expected mutable storage");
+                };
+                bc.emit(Statement::Swap { a: left, b: right, span });
+                return Operand::Const(ConstValue::Unit);
+            }
             if matches!(sym,
                 BuiltinSym::FnEmbed | BuiltinSym::FnSqlCheck | BuiltinSym::FnTasks | BuiltinSym::FnParFor | BuiltinSym::FnSpawn
             ) {
@@ -6618,6 +6693,11 @@ impl<'a> MirLowerCtx<'a> {
         call_hir_id: HirId,
         span: MirSpan,
     ) -> Operand {
+        if method == "clone" && args.is_empty() {
+            if let Some(value) = self.lower_derived_clone(bc, base, span) {
+                return value;
+            }
+        }
         if let Some(value) = self.lower_secret_method(bc, base, method, args) {
             return value;
         }
@@ -8065,11 +8145,12 @@ impl<'a> MirLowerCtx<'a> {
                 return bc.value(rty, Rvalue::UnaryOp { op, operand: recv }, span);
             }
         }
-        let method = match (method, self.check.pointer_width) {
-            ("to_usize", PointerWidth::W32) => "to_u32",
-            ("to_usize", PointerWidth::W64) => "to_u64",
-            _ => method,
-        };
+        if rty.is_int() && args.is_empty() {
+            if let Some((dst, mode)) = IntTy::conversion(method) {
+                let target = self.lower_checked_ty(&Ty::Int(dst));
+                return numeric::integer_cast(bc, recv, rty, target, dst, mode, span);
+            }
+        }
         match (method, &rty) {
             ("to_u32", Type::F32) => return emit_cast(bc, CastKind::F32ToU32Checked, recv, Type::U32, span),
             ("to_u32", Type::F64) => return emit_cast(bc, CastKind::F64ToU32Checked, recv, Type::U32, span),
@@ -8218,19 +8299,14 @@ impl<'a> MirLowerCtx<'a> {
                 let hi = self.lower_expr(bc, &args[1].value);
                 return emit_clamp(bc, rty.clone(), recv, lo, hi, span);
             }
-            ("to_f32", Type::F32) | ("to_f64", Type::F64)
-            | ("to_i64", Type::I64) | ("to_u64", Type::U64) => return recv,
+            ("to_f32", Type::F32) | ("to_f64", Type::F64) => return recv,
             ("to_f64", Type::I32) => return emit_cast(bc, CastKind::I32ToF64, recv, Type::F64, span),
             ("to_f32", Type::I64) => return emit_cast(bc, CastKind::I64ToF32, recv, Type::F32, span),
             ("to_f32", Type::U64) => return emit_cast(bc, CastKind::U64ToF32, recv, Type::F32, span),
             ("to_f64", Type::U64) => return emit_cast(bc, CastKind::U64ToF64, recv, Type::F64, span),
             ("to_f64", Type::I64) => return emit_cast(bc, CastKind::I64ToF64, recv, Type::F64, span),
             ("to_f64", Type::U32) => return emit_cast(bc, CastKind::U32ToF64, recv, Type::F64, span),
-            ("to_i32", Type::I64) => return emit_cast(bc, CastKind::I64ToI32Checked, recv, Type::I32, span),
-            ("to_u32", Type::U64) => return emit_cast(bc, CastKind::U64ToU32Checked, recv, Type::U32, span),
             ("to_i64" | "trunc_i64", Type::F64) => return emit_cast(bc, CastKind::F64ToI64Checked, recv, Type::I64, span),
-            ("to_i64", Type::I32) => return emit_cast(bc, CastKind::I32ToI64, recv, Type::I64, span),
-            ("to_i64", Type::U32) => return emit_cast(bc, CastKind::U32ToI64, recv, Type::I64, span),
             ("trunc_i64" | "to_i64", Type::F32) => {
                 let wide = emit_cast(bc, CastKind::F32ToF64, recv, Type::F64, span);
                 return emit_cast(bc, CastKind::F64ToI64Checked, wide, Type::I64, span);
@@ -8241,53 +8317,6 @@ impl<'a> MirLowerCtx<'a> {
                 } else { recv };
                 let wide = emit_cast(bc, CastKind::F64ToI64Checked, recv, Type::I64, span);
                 return emit_cast(bc, CastKind::I64ToI32Checked, wide, Type::I32, span);
-            }
-            ("to_u8", Type::I32 | Type::U32 | Type::I64 | Type::U64) => {
-                // Byte values use the U32 carrier in MIR. Check before returning it.
-                let carrier = match rty {
-                    Type::I64 => {
-                        let i = emit_cast(bc, CastKind::I64ToI32Checked, recv, Type::I32, span);
-                        emit_cast(bc, CastKind::I32ToU32Checked, i, Type::U32, span)
-                    }
-                    Type::I32 => emit_cast(bc, CastKind::I32ToU32Checked, recv, Type::U32, span),
-                    Type::U64 => emit_cast(bc, CastKind::U64ToU32Checked, recv, Type::U32, span),
-                    _ => recv,
-                };
-                let valid = bc.new_temp(Type::Bool, span);
-                bc.emit(Statement::Assign {
-                    place: Place::local(valid),
-                    rvalue: Rvalue::BinaryOp {
-                        op: BinOp::Le,
-                        lhs: carrier.clone(),
-                        rhs: Operand::Const(ConstValue::U32(u32::from(u8::MAX))),
-                    },
-                    span,
-                });
-                bc.emit(Statement::Assert {
-                    cond: Operand::copy_local(valid),
-                    code: TrapCode::IntegerOverflow,
-                    span,
-                });
-                return carrier;
-            }
-            ("to_u64", Type::U32) => return emit_cast(bc, CastKind::U32ToU64, recv, Type::U64, span),
-            ("to_u64", Type::I32) => {
-                let u = emit_cast(bc, CastKind::I32ToU32Checked, recv, Type::U32, span);
-                return emit_cast(bc, CastKind::U32ToU64, u, Type::U64, span);
-            }
-            ("to_i32", Type::U32) => return emit_cast(bc, CastKind::U32ToI32Checked, recv, Type::I32, span),
-            ("to_i32", Type::I32) => return recv,
-            ("to_u32", Type::I32) => return emit_cast(bc, CastKind::I32ToU32Checked, recv, Type::U32, span),
-            ("to_u32", Type::U32) => return recv,
-            ("to_u64", Type::I64) => return emit_cast(bc, CastKind::I64ToU64Checked, recv, Type::U64, span),
-            ("to_i64", Type::U64) => return emit_cast(bc, CastKind::U64ToI64Checked, recv, Type::I64, span),
-            ("to_u32", Type::I64) => {
-                let unsigned = emit_cast(bc, CastKind::I64ToU64Checked, recv, Type::U64, span);
-                return emit_cast(bc, CastKind::U64ToU32Checked, unsigned, Type::U32, span);
-            }
-            ("to_i32", Type::U64) => {
-                let signed = emit_cast(bc, CastKind::U64ToI64Checked, recv, Type::I64, span);
-                return emit_cast(bc, CastKind::I64ToI32Checked, signed, Type::I32, span);
             }
             ("to_f32", Type::I32) => return emit_cast(bc, CastKind::I32ToF32, recv, Type::F32, span),
             ("to_f32", Type::U32) => return emit_cast(bc, CastKind::U32ToF32, recv, Type::F32, span),
@@ -8300,13 +8329,8 @@ impl<'a> MirLowerCtx<'a> {
                 return emit_cast(bc, CastKind::F32ToI32Checked, recv, Type::I32, span);
             }
             ("is_some" | "is_none" | "is_ok" | "is_err", Type::Enum(_)) if args.is_empty() => {
-                let tmp = bc.new_temp(rty, span);
-                bc.emit(Statement::Assign { place: Place::local(tmp), rvalue: Rvalue::Use(recv), span });
-                let lhs = bc.value(Type::U32, Rvalue::EnumTag(Place::local(tmp)), span);
                 let tag = u32::from(matches!(method, "is_some" | "is_err"));
-                return bc.value(Type::Bool, Rvalue::BinaryOp {
-                    lhs, op: BinOp::Eq, rhs: Operand::Const(ConstValue::U32(tag)),
-                }, span);
+                return enum_tag_is(bc, recv, tag, span);
             }
             ("unwrap_or", Type::Enum(eid)) if args.len() == 1 => {
                 let success = u32::from(matches!(self.check.expr_types.get(&base.id), Some(Ty::Option(_))));
@@ -9325,6 +9349,17 @@ fn emit_int_abs(bc: &mut BodyCtx, ty: Type, source: Option<&Ty>, x: Operand, spa
     check_source_width(bc, source, Operand::copy_local(out), span)
 }
 
+fn enum_tag_is(bc: &mut BodyCtx, value: Operand, expected: u32, span: MirSpan) -> Operand {
+    let place = match value {
+        Operand::Copy(place) | Operand::Move(place) => place,
+        _ => unreachable!("enum values are always stored in places"),
+    };
+    let lhs = bc.value(Type::U32, Rvalue::EnumTag(place), span);
+    bc.value(Type::Bool, Rvalue::BinaryOp {
+        lhs, op: BinOp::Eq, rhs: Operand::Const(ConstValue::U32(expected)),
+    }, span)
+}
+
 fn emit_clamp(bc: &mut BodyCtx, ty: Type, x: Operand, lo: Operand, hi: Operand, span: MirSpan) -> Operand {
     if ty.is_float() {
         let t1 = bc.new_temp(ty.clone(), span);
@@ -10303,6 +10338,32 @@ pub fn main() -> f32 {
             );
             assert!(matches!(outcome, InPlaceMirOutcome::Fallback(_)), "{name}");
         }
+    }
+
+    #[test]
+    fn editing_alias_constructors_reuses_the_existing_nominal_maps() {
+        let src = "@copy struct Point { x: u32 }\ntype P = Point\nfn read() -> u32 { P { x: 3u32 }.x }\n";
+        let edited = src.replace("3u32", "4u32");
+        let (h0, c0) = crate::compile_source(src).expect("initial alias source");
+        let (previous, _) = lower_to_mir_reusing_owned("m", &h0, &c0, BuildProfile::Dev, None).expect("initial MIR");
+        let index = build_mir_fn_index(&h0, &c0.shader_only, true).expect("function index");
+        let read = h0.fns.values().find(|f| f.name == "read").expect("read function");
+        let same = MirSameBindings {
+            previous,
+            definitions: &BTreeSet::new(),
+            edit_old_range: read.span.start..read.span.end,
+            byte_delta: 0,
+            unique_names: true,
+        };
+        let (hir, check) = crate::compile_source(&edited).expect("edited alias source");
+        let InPlaceMirOutcome::Updated(actual, _) =
+            lower_to_mir_in_place_same_bindings("m", &hir, &check, same, &index, &[read.def_id])
+        else {
+            panic!("unchanged nominal aliases should permit incremental lowering");
+        };
+        let (clean, _) = lower_to_mir_reusing_owned("m", &hir, &check, BuildProfile::Dev, None).expect("clean MIR");
+        assert_eq!(actual.functions, clean.functions);
+        assert_eq!(actual.structs, clean.structs);
     }
 
     #[test]

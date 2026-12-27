@@ -8,12 +8,13 @@ Slime keeps side effects explicit through statically specialized capabilities (`
 
 Ordinary functions have no ambient access to hardware, clocks, files, sockets, or OS entropy. Side effects declare `uses { ... }` and bind concrete providers at composition boundaries via `with { ... } { ... }`:
 
-| Capability | Checked Built-in Operations | Provider Syntax | Runtime status (`0.0.6`) |
+| Capability | Checked Built-in Operations | Provider Syntax | Runtime status |
 | :--- | :--- | :--- | :--- |
 | `Gpu` | `draw_instanced`, `dispatch`, `workgroup_barrier`, `storage_barrier` | `Gpu.Null`, `Gpu.Headless` | Active (`Gpu.Null` in `slime test`/`slime-vm`; barriers in `@gpu(compute)` and `--gpu-oracle`) |
 | `Clock` | `delta_secs() -> f32`, `now_ns()`, `unix_ms()`, `sleep_until_ns(u64)`, `poll_ready_timers()` (last four return `u64`) | `Clock.Fixed(...)` | **Active** (`runtime_active: true`; real OS in `slime run`, sandboxed in `slime test`) |
-| `Fs` | None | `Fs.Memory` | File operations exist in the Rust host only. |
-| `Net` | None | `Net.Mock` | TCP, DNS and loopback support are host APIs. |
+| `Fs` | `open`, `stat`, `rename`, `remove`, `sync_dir`, `mkdir_all`, `read_dir`, `read_bytes`, `write_atomic`, `exists`, `mkdir_p` | `--grant-fs DIR` or `--io-mode memory` | Rooted files. Binary convenience methods added in 0.0.8. |
+| `Stdio` | `read_bytes`, `write_bytes`, `flush` | OS streams | Binary input and output in 0.0.8. |
+| `Net` | `tcp_listen`, `tcp_connect` | `Net.Mock` | TCP requires a grant. DNS is a host API. |
 | `Random` | None | `Random.Seeded(seed: u64)` | The host supplies randomness. No source methods are registered. |
 | `Env` / `Args` | `slime-io` env/CLI access | `MemEnv` / `MemArgs` | **Active** (`runtime_active: true`; real OS in `slime run`, sandboxed in `slime test`) |
 | `Input` | `pressed(key)`, `held(key)`, `released(key) -> bool` | `Input.Scripted([(tick, ev), ...])` | Type-checked in library `uses { Input }` functions; `E0315` in `main`/`test` until host input wiring |
@@ -21,13 +22,19 @@ Ordinary functions have no ambient access to hardware, clocks, files, sockets, o
 
 Private helpers infer `uses`. Public functions declare their required capabilities explicitly (`E0315`). The CLI supplies OS providers to `slime run` and limits `slime test` to `Console` by default. An ungranted runtime call traps with `MissingCapability`.
 
-A provider can exist without a callable Slime operation. The [host implementations](../../crates/slime-cli/src/cap_providers.rs) support files and networking, but the [source checker](../../crates/slime-check/src/checker.rs) registers no methods for `Fs`, `Net` or `Random`. Neither `uses` nor a provider binding adds those methods.
+### Rooted files in 0.0.8
 
-```slime,compile_fail(E0310)
-pub fn has_config() uses { Fs } {
-    let _ = Fs.exists("config.txt")
+Use `slime run app.slime --io-mode os --grant-fs ./data` for a writable directory. Add `--grant-fs-ro` for read-only access. Native executables take `SLIME_GRANT_FS_ROOT` and optional `SLIME_GRANT_FS_RO=1`. An OS provider without a grant returns `IoError.PermissionDenied`. For deterministic tests, use `--io-mode memory`. Capture calls with `--record-io FILE` and replay them offline with `--io-mode recorded --replay-io FILE`.
+
+```slime
+pub fn has_config() -> Result<bool, IoError> uses { Fs } {
+    Fs.exists("config.txt")
 }
 ```
+
+`Fs.exists` returns `Ok(false)` only for a missing entry. `Fs.mkdir_p` creates missing parents. `Fs.read_bytes` returns the complete file as `Vec<u8>` up to 16 MiB, then reports `IoError.LimitExceeded`. For larger inputs use `Fs.open` and stream chunks. `Fs.write_atomic` writes a complete replacement up to the grant limit (16 MiB by default). On Unix, Slime flushes a temporary sibling, renames it into place, then syncs the directory. An error before rename leaves the existing file intact. A directory sync error after rename can leave the replacement visible with durability uncertain. See the [binary file example](../../contracts/examples/pos_fs_bytes.slime).
+
+The source checker rejects operations outside the [capability catalog](../v0.0.7-api-reference.md), including direct DNS resolution.
 
 ```slime,compile_fail(E0310)
 pub fn resolve_name() uses { Net } {

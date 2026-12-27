@@ -323,36 +323,30 @@ fn contracts(pkg: &CompiledPackage) -> Result<Contracts, String> {
             format!("{}{} {{ {} }}", ty.kind, ty.generics, members.join(", ")),
         );
     }
-    let names: BTreeMap<_,_> = root.public_items.iter()
-        .map(|name| (pkg.graph.symbol(&root.name, name),name)).collect();
-    let public = |name: &String| names.contains_key(name);
-    for alias in pkg.hir.type_aliases.values().filter(|a| public(&a.name)) {
-        let ty = alias
-            .target
-            .as_ref()
-            .map(format_hir_ty)
-            .unwrap_or_else(|| "opaque".into());
-        out.insert(
-            (names[&alias.name].clone(), "alias"),
-            format!("{} = {ty}", format_generics(&alias.generics)),
-        );
-    }
-    for tr in pkg.hir.traits.values().filter(|t| public(&t.name)) {
-        out.insert(
-            (names[&tr.name].clone(), "trait"),
-            format!("trait {}", format_generics(&tr.generics)),
-        );
-    }
-    for c in pkg.hir.consts.values().filter(|c| public(&c.name)) {
-        let value = c
-            .value
-            .as_ref()
-            .and_then(|v| pkg.sources.get(v.span.file)?.source().get(v.span.start as usize..v.span.end as usize))
-            .unwrap_or("");
-        out.insert(
-            (names[&c.name].clone(), "constant"),
-            format!("{} = {value}", format_hir_ty(&c.ty)),
-        );
+    // Check each public spelling separately. Re-exports can rename a
+    // dependency item or expose the same declaration along multiple paths.
+    for (path, symbol) in &root.public_symbols {
+        let Some(id) = pkg.hir.symbols.get(symbol) else { continue };
+        if let Some(alias) = pkg.hir.type_aliases.get(id) {
+            let ty = alias.target.as_ref().map(format_hir_ty).unwrap_or_else(|| "opaque".into());
+            out.insert(
+                (path.clone(), "alias"),
+                format!("{} = {ty}", format_generics(&alias.generics)),
+            );
+        } else if let Some(tr) = pkg.hir.traits.get(id) {
+            out.insert(
+                (path.clone(), "trait"),
+                format!("trait {}", format_generics(&tr.generics)),
+            );
+        } else if let Some(c) = pkg.hir.consts.get(id) {
+            let value = c.value.as_ref()
+                .and_then(|v| pkg.sources.get(v.span.file)?.source().get(v.span.start as usize..v.span.end as usize))
+                .unwrap_or("");
+            out.insert(
+                (path.clone(), "constant"),
+                format!("{} = {value}", format_hir_ty(&c.ty)),
+            );
+        }
     }
 
     // Physical layouts come from the ABI emitter, including private fields observable via FFI.

@@ -61,7 +61,7 @@ runtime_api! {
     DropHeapPtr => drop_heap_ptr(ptr, I64) -> I32,
     TableNew => table_new(ptr, I32, I32, ptr) -> I32,
     TableLen => table_len(ptr, I64, ptr) -> I32,
-    BufferView => buffer_view(ptr, I64, ptr) -> I32,
+    BufferView => buffer_view(ptr, I64, I32, ptr) -> I32,
     TableReserve => table_reserve(ptr, I64, I32) -> I32,
     TableContains => table_contains(ptr, I64, ptr, ptr) -> I32,
     TableInsert => table_insert(ptr, I64, ptr, I32, ptr) -> I32,

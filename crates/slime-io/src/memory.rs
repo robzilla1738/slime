@@ -405,6 +405,19 @@ impl FsHandleCap for MemFs {
         self.meta_for(&norm)
     }
 
+    fn write_atomic_rooted(&mut self, path: &str, data: &[u8]) -> IoResult<()> {
+        let (norm, max) = self.resolve_rooted(path, true)?;
+        if self.dir_exists(&norm) {
+            return Err(IoError::new(IoErrorKind::InvalidInput, "expected a file"));
+        }
+        if max != 0 && data.len() > max {
+            return Err(IoError::new(IoErrorKind::NoSpace, "write exceeds grant"));
+        }
+        // No intermediate version is visible to a memory client.
+        self.write(&norm, data)?;
+        self.sync(&norm)
+    }
+
     fn rename_rooted(&mut self, from: &str, to: &str) -> IoResult<()> {
         let (nf, _) = self.resolve_rooted(from, true)?;
         let (nt, _) = self.resolve_rooted(to, true)?;
@@ -604,6 +617,9 @@ impl FsCap for MemFs {
         for seg in norm.split('/').filter(|s| !s.is_empty()) {
             acc.push('/');
             acc.push_str(seg);
+            if self.lookup_file(&acc).is_some() {
+                return Err(IoError::new(IoErrorKind::AlreadyExists, "expected a directory"));
+            }
             self.pending_removed.remove(&acc);
             if !self.committed_dirs.contains(&acc) {
                 self.pending_dirs.insert(acc.clone());

@@ -33,6 +33,8 @@ slime_io_err_t slime_io_v1_fs_create_rooted(
 void slime_io_v1_fs_destroy(slime_io_v1_fs_t *fs);
 size_t slime_io_v1_fs_live_handles(const slime_io_v1_fs_t *fs);
 
+slime_io_err_t slime_io_v1_fs_write_atomic(
+    slime_io_v1_fs_t *fs, const char *rel_path, const uint8_t *data, uint64_t len);
 slime_io_err_t slime_io_v1_fs_open(
     slime_io_v1_fs_t *fs,
     const char *rel_path,

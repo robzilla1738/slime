@@ -45,10 +45,14 @@ typedef enum {
     SLIME_CAP_CHAN = 10,
     SLIME_CAP_TASK = 11,
     SLIME_CAP_HTTP = 12,
-    SLIME_CAP_TLS = 13
+    SLIME_CAP_TLS = 13,
+    SLIME_CAP_STDIO = 14
 } slime_cap_kind_t;
 
 /* Canonical v0.0.7 trace op IDs matching contracts/v007_ops.toml. */
+#define SLIME_OP_STDIO_READ_BYTES  601u
+#define SLIME_OP_STDIO_WRITE_BYTES 602u
+#define SLIME_OP_STDIO_FLUSH       603u
 #define SLIME_OP_CLOCK_DELTA_SECS        1u
 #define SLIME_OP_CLOCK_NOW_NS            2u
 #define SLIME_OP_CLOCK_UNIX_MS           3u
@@ -68,6 +72,10 @@ typedef enum {
 #define SLIME_OP_FS_REMOVE    109u
 #define SLIME_OP_FS_MKDIR_ALL 110u
 #define SLIME_OP_FS_READ_DIR  111u
+#define SLIME_OP_FS_READ_BYTES 112u
+#define SLIME_OP_FS_WRITE_ATOMIC 113u
+#define SLIME_OP_FS_EXISTS 114u
+#define SLIME_OP_FS_MKDIR_P 115u
 
 #define SLIME_OP_NET_TCP_LISTEN     201u
 #define SLIME_OP_NET_LOCAL_ADDR     202u

@@ -63,3 +63,54 @@ test "imported" { assert weight() == 3usize }
         "{second:?}"
     );
 }
+
+#[test]
+fn embed_preserves_every_byte_on_vm_verified_jit_and_native() {
+    let root = std::env::temp_dir().join(format!("slime-binary-asset-{}", std::process::id()));
+    fs::create_dir_all(root.join("src")).expect("create binary package");
+    fs::write(
+        root.join("slime.toml"),
+        "[package]\nname = \"ramp\"\nedition = \"0.5\"\n",
+    )
+    .expect("write manifest");
+    fs::write(root.join("shader.spv"), (0..=255u8).collect::<Vec<_>>()).expect("write binary");
+    fs::write(
+        root.join("src/main.slime"),
+        r#"
+fn verify() -> bool {
+    let data = embed("shader.spv")
+    if data.len() != 256usize { return false }
+    let mut i = 0usize
+    while i < data.len() {
+        if data[i].to_usize() != i { return false }
+        i += 1usize
+    }
+    true
+}
+fn main() -> bool { verify() }
+test "raw bytes" { assert verify() }
+"#,
+    )
+    .expect("write source");
+    for args in [
+        &["test", ".", "--backend", "vm", "--no-record"][..],
+        &["test", ".", "--backend", "jit", "--jit-verify", "--no-record"],
+        &["build", ".", "--target", "native", "--release", "--out", "out"],
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_slime"))
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .expect("run slime");
+        assert!(result.status.success(), "{args:?}: {result:?}");
+        if args[0] == "test" {
+            assert!(String::from_utf8_lossy(&result.stdout).contains("raw bytes ... ok"), "{result:?}");
+        }
+    }
+    fs::remove_file(root.join("shader.spv")).expect("unlink build input before running");
+    let exe = root.join("out").join(format!("ramp{}", std::env::consts::EXE_SUFFIX));
+    let result = Command::new(exe).current_dir(&root).output().expect("run native binary");
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "true");
+    fs::remove_dir_all(root).expect("remove binary package");
+}

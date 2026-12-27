@@ -1410,6 +1410,7 @@ fn map_math_fn(name: &str) -> Option<GpuMathFn> {
         "normalize" => GpuMathFn::Normalize,
         "mix" | "lerp" => GpuMathFn::Mix,
         "smoothstep" => GpuMathFn::Smoothstep,
+        "fma" => GpuMathFn::Fma,
         "step" => GpuMathFn::Step,
         "sin" => GpuMathFn::Sin,
         "cos" => GpuMathFn::Cos,

@@ -412,6 +412,8 @@ pub enum CapKind {
     Http = 12,
     /// `Tls` capability.
     Tls = 13,
+    /// Binary standard streams.
+    Stdio = 14,
 }
 
 /// Recording event kind tags matching `contracts/v007_ops.toml` (`run_event_kinds`).
@@ -461,6 +463,13 @@ pub mod trace_op {
     /// `Clock.is_expired`.
     pub const CLOCK_IS_EXPIRED: u16 = 7;
 
+    /// `Stdio.read_bytes`.
+    pub const STDIO_READ_BYTES: u16 = 601;
+    /// `Stdio.write_bytes`.
+    pub const STDIO_WRITE_BYTES: u16 = 602;
+    /// `Stdio.flush`.
+    pub const STDIO_FLUSH: u16 = 603;
+
     /// `Fs.open`.
     pub const FS_OPEN: u16 = 101;
     /// `File.read`.
@@ -483,6 +492,14 @@ pub mod trace_op {
     pub const FS_MKDIR_ALL: u16 = 110;
     /// `Fs.read_dir`.
     pub const FS_READ_DIR: u16 = 111;
+    /// `Fs.read_bytes`.
+    pub const FS_READ_BYTES: u16 = 112;
+    /// `Fs.write_atomic`.
+    pub const FS_WRITE_ATOMIC: u16 = 113;
+    /// `Fs.exists`.
+    pub const FS_EXISTS: u16 = 114;
+    /// `Fs.mkdir_p`.
+    pub const FS_MKDIR_P: u16 = 115;
 
     /// `Net.tcp_listen`.
     pub const NET_TCP_LISTEN: u16 = 201;
@@ -584,6 +601,42 @@ pub trait FsHandleCap {
     fn close_file(&mut self, handle: FileHandle) -> IoResult<()>;
     /// Returns metadata for `path` strictly inside the configured root.
     fn stat_path(&mut self, path: &str) -> IoResult<FileMeta>;
+    /// Return false only for a missing entry. Preserve denial and I/O errors.
+    fn exists_rooted(&mut self, path: &str) -> IoResult<bool> {
+        match self.stat_path(path) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind == IoErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+    /// Create all missing parent directories.
+    fn mkdir_p_rooted(&mut self, path: &str) -> IoResult<()> {
+        self.mkdir_all_rooted(path)
+    }
+    /// Read a complete binary file. Stream larger files via `Fs.open`.
+    fn read_bytes_rooted(&mut self, path: &str) -> IoResult<Vec<u8>> {
+        const LIMIT: usize = 16 * 1024 * 1024;
+        let handle = self.open_file(path, OpenMode::read_only())?;
+        let result = (|| {
+            let mut data = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                let n = self.read_file(handle, &mut chunk)?;
+                if n == 0 { return Ok(data); }
+                if data.len() + n > LIMIT {
+                    return Err(IoError::new(IoErrorKind::LimitExceeded, "use Fs.open for large files"));
+                }
+                data.extend_from_slice(&chunk[..n]);
+            }
+        })();
+        let close = self.close_file(handle);
+        result.and_then(|data| close.map(|()| data))
+    }
+    /// Replace a file with a complete payload or leave the original in place
+    /// on pre-commit failure. Providers must never emulate this by truncating.
+    fn write_atomic_rooted(&mut self, _path: &str, _data: &[u8]) -> IoResult<()> {
+        Err(IoError::new(IoErrorKind::NotSupported, "atomic replacement unavailable"))
+    }
     /// Atomically renames `from` to `to` strictly inside the configured root.
     fn rename_rooted(&mut self, from: &str, to: &str) -> IoResult<()>;
     /// Explicitly fsyncs a directory inside the configured root where supported.
