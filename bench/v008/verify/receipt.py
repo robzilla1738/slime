@@ -225,7 +225,76 @@ def recording_event_limits(folder, binary):
 
 
 def recording_policy(folder, binary):
-    command(sys.executable, "-B", BENCH / "cases/record_windows.py", folder / "windows.slimerun")
+    command(sys.executable, "-B", BENCH / "cases/record_windows.py",
+            folder / "windows.slimerun", folder / "fifo.slimerun")
+
+    # Reopen each distinct control. A missing tail or a different incomplete
+    # capture must not satisfy a negative expectation by returning non-pass.
+    start = ("handle_open", ""), ("request_start", "A")
+    pair = [*start, ("request_start", "B")]
+    first = ("response_sent", "A")
+    second = ("response_sent", "B")
+    end = ("handle_close", "B")
+    abort = [("client_disconnect", "A"), ("handle_close", "A")]
+    pending = [("request_start", f"id-{i}") for i in range(64)]
+    tests = {
+        "fifo": (None, 0, [*pair, ("request_start", "C"), first, second, ("response_sent", "C"),
+                           ("request_start", "D"), ("response_sent", "D"), ("handle_close", "D")]),
+        "fifo-store": (None, 0, [*pair, first, ("tx_outcome", ""), second, end]),
+        "fifo-private": ("redacted_query", 0, [*pair, first, second, end]),
+        "fifo-duplicate": ("unsupported_http_overlap", 1, [*start, *abort]),
+        "fifo-limit": ("http_pipeline_limit_exceeded", 2, [*start, *pending, *abort]),
+        "fifo-framing": ("ambiguous_response_framing", 1, [*pair, first, ("handle_close", "A")]),
+        "fifo-close": ("incomplete_http_pipeline", 1, [*pair, first, ("client_disconnect", "B"), end]),
+        # 103 request bytes and 89 response bytes, varying one cut at a time.
+        "splits": (None, 0, [*pair, first, second, end] * 191),
+    }
+    for name, (reason, dropped, expected) in tests.items():
+        tape = folder / f"{name}.slimerun"
+        raw = tape.read_bytes()
+        pos = 20 + int.from_bytes(raw[8:12], "little")
+        header = json.loads(raw[20:pos], object_pairs_hook=unique)
+        info = json.loads(command(binary, "open", tape, "--json"), object_pairs_hook=unique)
+        actual = [(e["kind"], e["request_id"]) for e in info["timeline"]]
+        reconciled = name in {"fifo", "splits"}
+        require(info["format"] == "SLMRUN02" and info["recording_sha256"] == digest(tape)
+                and info["truncated"] is False and actual == expected
+                and info["complete"] is header["complete"] is (reason is None)
+                and info["reconciled"] is reconciled
+                and info["ambiguous_transaction_ownership"] is (name == "fifo-store")
+                and (info["gap_count"] == 0) is reconciled
+                and header["incomplete_reason"] == reason
+                and info["dropped_events"] == header["dropped_events"] == dropped
+                and b"SYNTHETIC_FIELD_7359" not in raw, f"invalid pipeline evidence {name}")
+        data = []
+        for i, (_, rid) in enumerate(expected):
+            stop = pos + 22 + int.from_bytes(raw[pos:pos+4], "little")
+            event = json.loads(raw[pos+22:stop], object_pairs_hook=unique)
+            require(event["seq"] == i+1 and event["request_id"] == rid,
+                    f"incorrect {name} frame {i+1}")
+            if name == "splits":
+                gen = i // 6 + 1
+                require(event["handle"] == dict(slot=1, gen=gen, packed=gen << 32 | 1),
+                        f"incorrect connection at split {gen}")
+            data.append(event["payload"])
+            pos = stop
+        require(pos == len(raw), f"unexpected trailing data in {name}")
+        if name == "fifo-store":
+            require(data[4]["request_scope"] == "overlap" and data[4]["outcome"] == "committed"
+                    and data[4]["tx"] == (1 << 32 | 77), "missing shared transaction")
+        elif name == "fifo-private":
+            require(set(header["redacted_fields"]) == {"query", "raw_body"}
+                    and data[2]["path"] == data[4]["body"] == "<REDACTED>"
+                    and data[3]["body"] == "a", "incorrect pipeline redaction")
+        elif name == "fifo-framing":
+            require(data[3] == {"status": 200, "body": "a"}, "unexpected ambiguous reply evidence")
+        elif name == "splits":
+            for i in range(0, len(data), 6):
+                a, b, x, y = data[i+1:i+5]
+                require((a["path"], b["path"], b["body"]) == ("/first", "/second", "{}")
+                        and (x["status"], x["body"], y["status"], y["body"]) == (201, "a", 202, "b"),
+                        f"incorrect exchange at split {i//6+1}")
+
     for name in ("pipeline", "keepalive"):
         tape = folder / f"{name}.slimerun"
         info = json.loads(command(binary, "open", tape, "--json"), object_pairs_hook=unique)
