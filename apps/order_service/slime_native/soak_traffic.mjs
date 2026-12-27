@@ -16,6 +16,8 @@ export class SoakTraffic {
 
   constructor(port, onResponse, onFailure, burstPorts) {
     this.burstPorts = burstPorts;
+    // Only the explicit accept diagnostic retains client socket metadata.
+    if (burstPorts) this.history = new ConnectionHistory();
     this.port = port;
     this.onResponse = onResponse;
     this.onFailure = onFailure;
@@ -27,7 +29,8 @@ export class SoakTraffic {
       const body = { req_id: id, csv: `${id},1` };
       let response;
       try {
-        response = await httpCall(this.port, "/import", body, options);
+        const trace = this.history?.observer(phase, this.cycles, id);
+        response = await httpCall(this.port, "/import", body, trace ? { ...options, onConnected: trace } : options);
       } catch (error) {
         this.onFailure(phase, id, error);
         return;
@@ -41,10 +44,11 @@ export class SoakTraffic {
     await this.batch("steady", 16, { agent: this.agent });
     if (this.cycles % 5 === 0) {
       for (let d = 0; d < 8; d++) {
-        await disconnectPartial(this.port);
+        await disconnectPartial(this.port, this.history?.observer("partial", this.cycles));
         this.partialWrites++;
       }
-      const [status] = await httpCall(this.port, "/health");
+      const trace = this.history?.observer("health", this.cycles);
+      const [status] = await httpCall(this.port, "/health", undefined, trace && { onConnected: trace });
       assert.equal(status, 200);
     }
     if (this.cycles % 10 === 0) {
@@ -62,8 +66,10 @@ export class SoakTraffic {
 // A five-millisecond timer alone can expire before connect, silently
 // discarding the buffered request. Keep the original timer and require the
 // partial write to reach the local TCP stack before cutting the connection.
-async function disconnectPartial(port) {
+async function disconnectPartial(port, onConnected) {
+  const started = onConnected && performance.now();
   const socket = connect(port, "127.0.0.1");
+  if (onConnected) socket.once("connect", () => onConnected(socket, started, performance.now()));
   const timeout = setTimeout(() => socket.destroy(new Error("partial write timeout")), 5000);
   try {
     const written = new Promise((resolve, reject) => {
@@ -92,4 +98,19 @@ export async function runLoadChecks(shutdown, soak) {
   }
   if (failures.length) throw new AggregateError(failures, "W5 load checks failed");
   return results;
+}
+
+// One entry per connected socket, even if a pool serves many requests on it.
+// The endpoint is fixed at 127.0.0.1 on both sides for this single-server run.
+export class ConnectionHistory {
+  #seen = new WeakSet();
+  entries = [];
+
+  observer(phase, cycle, id = null) {
+    return (socket, startedMs, connectedMs) => {
+      if (this.#seen.has(socket)) return;
+      this.#seen.add(socket);
+      this.entries.push({ phase, cycle, id, localPort: socket.localPort, startedMs, connectedMs });
+    };
+  }
 }

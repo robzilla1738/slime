@@ -301,6 +301,30 @@ The script preserves the workload's exit status on load failures. A
 diagnostic run cannot supply paired benchmark results. Repeat the normal
 unmodified service check separately for release qualification.
 
+### Check for earlier client port use
+
+Read the saved trace without connecting to the service.
+
+```fish
+python3 -B bench/v008/cases/test_w5_tuples.py
+python3 -B bench/v008/cases/w5_tuples.py target/w5-peers/trace.json
+```
+
+The accept diagnostic also records local ports and monotonic times for
+new client sockets, including partial writes and health checks. Repeated
+requests on one pooled socket count once. The loopback addresses and
+server port stay fixed within a trial. A prior use means another socket
+on that local port finished connecting before the current request started.
+The phase counts can overlap. Earlier traces without client history report
+`prior_client_connections` as null.
+
+Compare resets and other burst requests, the zero-based submission position
+and the last connection time of each wave. Slow connections can also
+succeed. Neither a repeated port nor a delayed connection proves what
+caused a reset. The report cannot account for sockets outside this run,
+failed connects without a client port, or packets in transit. The audit
+does not change the original workload verdict.
+
 ### Independent W5 receipt audit
 
 Use Node 24 and a fresh output directory. When `EXTRAS_JSON` is set,

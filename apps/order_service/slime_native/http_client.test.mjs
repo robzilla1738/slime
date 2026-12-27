@@ -2,8 +2,20 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import test from "node:test";
-import { SoakTraffic, runLoadChecks } from "./soak_traffic.mjs";
+import { ConnectionHistory, SoakTraffic, runLoadChecks } from "./soak_traffic.mjs";
 import { httpCall } from "./http_client.mjs";
+
+test("client history distinguishes pooled sockets from a repeated local port", () => {
+  const log = new ConnectionHistory();
+  const socket = { localPort: 50123 };
+  log.observer("steady", 1, "1")(socket, 20, 21);
+  log.observer("steady", 2, "17")(socket, 24, 24);
+  log.observer("partial", 5)({ localPort: 50123 }, 30, 31);
+  log.observer("burst", 10, "161")({ localPort: 50123 }, 50, 52);
+  assert.deepEqual(log.entries.map(row => [row.phase, row.localPort, row.id]), [
+    ["steady", 50123, "1"], ["partial", 50123, null], ["burst", 50123, "161"],
+  ]);
+});
 
 test("fresh connections keep their diagnostics across early and partial HTTP failures", async t => {
   const ports = [];
@@ -79,6 +91,11 @@ test("W5 exercises the full traffic mix and reports a failed burst request exact
   assert.equal(traffic.bursts[0].firstId, 161);
   assert.equal(ports.size, 80);
   assert.equal(ports.get("170"), resetPeer);
+  const history = traffic.history.entries;
+  assert.equal(history.filter(row => row.phase === "partial").length, 16);
+  assert.equal(history.filter(row => row.phase === "health").length, 2);
+  assert.equal(history.filter(row => row.phase === "burst").length, 80);
+  assert.equal(history.find(row => row.id === "170").localPort, resetPeer);
   for (let id = 161; id <= 240; id++) assert.ok(ports.get(String(id)) > 0);
 });
 

@@ -407,7 +407,10 @@ async function runSoak(work, durationS = 30) {
       if (tracePath) {
         const lines = (await srv.drainedStderr()).split("\n").filter(line => /^accept (slot|full|wait) [0-9]+$/.test(line));
         assert(lines.length > 0, "missing diagnostic accept trace");
-        writeFileSync(tracePath, JSON.stringify({ accepts: lines, ports: [...burstPorts], bursts, failures }), { flag: "wx" });
+        writeFileSync(tracePath, JSON.stringify({
+          accepts: lines, ports: [...burstPorts], bursts, failures,
+          endpoint: srv.port, cycles: traffic.cycles, connections: traffic.history.entries,
+        }), { flag: "wx" });
       }
       const med = (arr) => {
         if (!arr.length) return 0;
