@@ -366,7 +366,9 @@ for (const key of ["file","ffi"]) {
   const { stderr } = execute(bin, ["build", source(name), "--target", "web", "--lib", "--release", "--out", build],
     key === "ffi" ? 1 : 0);
   if (key === "ffi") {
-    assert.match(stderr, /wasm-ld: error: .*undefined symbol: toupper/);
+    // Debian Clang invokes the versioned linker. Require the exact unresolved
+    // symbol for either spelling, including the end of its diagnostic line.
+    assert.match(stderr, /(?:^|[\/\s])wasm-ld(?:-23)?: error: .*undefined symbol: toupper$/m);
     report.checks.push({ name, backend: "wasm", refusal: "undefined symbol: toupper" });
   } else {
     const args = [fileURLToPath(import.meta.url), "--wasm", join(build, "file.wasm")];
