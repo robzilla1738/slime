@@ -327,7 +327,7 @@ fn tool_check(args: &JsonValue) -> Result<(String, bool), String> {
                 false,
             )),
             Err(diags) => Ok((
-                slime_diagnostics::render_diagnostics_json(&diags, &sources),
+                crate::commands::render_mapped_diags(&sources, &diags, true),
                 true,
             )),
         };
@@ -341,7 +341,7 @@ fn tool_check(args: &JsonValue) -> Result<(String, bool), String> {
         Ok((format!(r#"{{"ok":true,"file":"{}"}}"#, json_escape(path)), false))
     } else {
         Ok((
-            slime_diagnostics::render_diagnostics_json(&diags, &sources),
+            crate::commands::render_mapped_diags(&sources, &diags, true),
             has_errors,
         ))
     }
