@@ -173,3 +173,36 @@ To run a real extension-host check, provide a local VS Code compatible executabl
 ```fish
 bash bench/v008/editor/host.sh /path/to/editor target/debug/slime
 ```
+
+## F100 disk saves
+
+Use Node 24 on an otherwise idle host. Run the editor and an independent
+`slime check --watch` process against the same workspace. Choose a new log.
+
+```fish
+set bin target/release/slime
+set log target/editor-f100.jsonl
+node bench/v06/editor-save.mjs $bin 1000 50 > $log
+node bench/v008/editor/verify-save.test.mjs $bin $log
+node bench/v008/editor/verify-save.mjs $bin $log
+```
+
+A round covers a comment, an identical save, a private edit, its repair
+and removal of the comment. The wall time ends when both the editor
+response and watcher result have arrived. Identical saves have no watcher
+event. The editor refuses a stale write. After timing, the driver saves
+an invalid reference and checks the entire diagnostic against a fresh
+compiler. Restoring the source must clear the error.
+
+Fresh watchers then read all three distinct valid states in the original
+directory, each with its own cache. Paths contribute to watcher revisions.
+The log includes these independently obtained revisions and the initial
+watcher's revision. The verifier regenerates the pinned fixture and checks
+the source and file hashes, edit order, observed revisions, timings and
+nearest-rank percentiles. It checks consistency of the evidence. It cannot
+attest to the host or detect a fabricated but internally consistent log.
+
+For the 1,000-route fixture with at least 50 rounds, a missed 20 ms comment
+or 30 ms private-edit p95 exits nonzero. Shorter checks and the 40-route
+development fixture report a null budget verdict. A single run cannot
+satisfy the roadmap's independent observations or confidence intervals.

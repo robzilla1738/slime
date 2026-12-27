@@ -1,6 +1,6 @@
 // Measure the real editor save endpoint alongside the standalone CLI watcher.
 import assert from "node:assert/strict";
-import {execFileSync, spawn} from "node:child_process";
+import {execFileSync, spawn, spawnSync} from "node:child_process";
 import {once} from "node:events";
 import {mkdtempSync, readFileSync} from "node:fs";
 import {tmpdir} from "node:os";
@@ -64,6 +64,12 @@ async function line(pending, label) {
   } finally {
     clearTimeout(timeout);
   }
+}
+
+async function stopChildren() {
+  for (const {child} of children) child.kill();
+  await Promise.all(children.map(({closed}) => closed));
+  children.length = 0;
 }
 
 try {
@@ -132,7 +138,7 @@ try {
   console.log(JSON.stringify({
     compiler, editor, driver: digest(readFileSync(import.meta.filename)),
     platform: process.platform, arch: process.arch, n, rounds: count, startRevision: baseline.id,
-    startupMs: initialCheck.elapsed,
+    startupMs: initialCheck.elapsed, startupObserved: initialCheck.revision,
   }));
   let current = baseline;
   let version = baseVersion;
@@ -185,6 +191,49 @@ try {
   }
   assert.equal(version, baseVersion, "source was not restored");
   assert.equal(generation, 1 + count * 4);
+  // Every timed edit type checks. Exercise a genuine diagnostic through
+  // the same atomic save endpoint, then verify recovery outside the sample.
+  const timedGenerations = generation;
+  const invalid = baseText.replace("gross + 32\n", "gross + zz\n");
+  assert.notEqual(invalid, baseText);
+  const invalidSave = await post("/save", {id, version, text: invalid});
+  assert.equal(invalidSave.status, 200);
+  assert.equal(invalidSave.body.version, digest(invalid));
+  const error = JSON.parse(await line(pending, "invalid leaf"));
+  assert.equal(error.event, "error");
+  assert.equal(error.generation, ++generation);
+  const cold = spawnSync(bin, ["check", ".", "--offline", "--json"], {
+    cwd: live, env: {...process.env, SLIME_CACHE_DIR: join(root, "invalid-cache")},
+    encoding: "utf8", timeout: 60_000,
+  });
+  assert.equal(cold.status, 1, cold.stderr);
+  const diagnostics = JSON.parse(cold.stdout);
+  assert.deepEqual(diagnostics.map(d => [d.code, d.primary_span.file]), [["E0211", leaf]]);
+  assert.deepEqual(error.diagnostics, diagnostics);
+  pending = events.next();
+  const restored = await post("/save", {id, version: digest(invalid), text: baseText});
+  assert.equal(restored.status, 200);
+  assert.equal(restored.body.version, baseVersion);
+  await check(baseline, performance.now());
+  await stopChildren();
+
+  // The watcher includes absolute paths in its revision. Rebuild each
+  // distinct workspace at the original path with a fresh process and cache.
+  const coldRevisions = {};
+  for (const step of [fault, comment, baseline]) {
+    materialize(live, step.files);
+    const options = buildOptions(live);
+    options.env.SLIME_CACHE_DIR = join(root, "verify-" + step.name);
+    const fresh = start(bin, ["check", ".", "--watch", "--offline", "--json"], options);
+    const first = JSON.parse(await line(fresh.next(), "cold " + step.name));
+    assert.equal(first.generation, 1);
+    assert.equal(first.event, "check");
+    assert.equal(first.revision, revisions.get(step.id), "wrong revision for " + step.name);
+    coldRevisions[step.id] = first.revision;
+    await stopChildren();
+  }
+  assert.equal(Object.keys(coldRevisions).length, revisions.size);
+  assert.equal(readFileSync(join(live, leaf), "utf8"), baseText);
   assert.equal(digest(readFileSync(bin)), compiler, "compiler changed during run");
   assert.equal(digest(readFileSync(server)), editor, "editor changed during run");
   const summary = Object.fromEntries(Object.entries(times).map(([kind, values]) => {
@@ -193,8 +242,8 @@ try {
     return [kind, {count: sorted.length, p50: q(.5), p95: q(.95), max: q(1)}];
   }));
   assert.equal(wakeups.notification + wakeups.poll, saves - repeated);
-  console.log(JSON.stringify({verified: generation, saves, repeated, staleConflicts: 1, wakeups, incremental, ...summary}));
+  console.log(JSON.stringify({verified: timedGenerations, saves, repeated, staleConflicts: 1, wakeups, incremental,
+    controls: {diagnostic: diagnostics[0].code, recovered: true, coldRevisions}, ...summary}));
 } finally {
-  for (const {child} of children) child.kill();
-  await Promise.all(children.map(({closed}) => closed));
+  await stopChildren();
 }
