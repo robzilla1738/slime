@@ -1175,6 +1175,8 @@ fn run_writer(
     let max_dl = 18446744073709551615u64
     let fs_root = match Process.env("SLIME_GRANT_FS_ROOT") { Some(v) => v, None => String.new() }
     let db_base = rel_to_fs_root(db_path.as_str(), fs_root.as_str())
+    let trace_startup = match Process.env("SLIME_TRACE_STARTUP") { Some(v) => v.as_str() == "1", None => false }
+    if trace_startup { Console.eprintln("slime-startup db_open") }
     let conn = match Db.open(db_path.as_str(), max_dl) {
         Ok(c) => c,
         Err(_) => {
@@ -1183,6 +1185,7 @@ fn run_writer(
             return
         },
     }
+    if trace_startup { Console.eprintln("slime-startup db_ready") }
     let mut busy_pragma = String.from("PRAGMA busy_timeout=")
     push_u64_dec(mut busy_pragma, busy_ms.to_u64())
     let _ = exec_simple(conn, busy_pragma.as_str(), max_dl)
@@ -1203,6 +1206,7 @@ fn run_writer(
     let stmt_sp_rel = match conn.prepare("RELEASE job") { Ok(s) => s, Err(_) => { let _ = stmt_sp_begin.finalize(); let _ = stmt_upd_bal.finalize(); let _ = stmt_get_bal.finalize(); let _ = stmt_ins_ord.finalize(); let _ = stmt_get_ord.finalize(); let _ = stmt_ins_req.finalize(); let _ = stmt_get_req.finalize(); let _ = conn.close(); let _ = ready_ch.send_wait(0u32, max_dl); return } }
     let stmt_sp_rb = match conn.prepare("ROLLBACK TO job") { Ok(s) => s, Err(_) => { let _ = stmt_sp_rel.finalize(); let _ = stmt_sp_begin.finalize(); let _ = stmt_upd_bal.finalize(); let _ = stmt_get_bal.finalize(); let _ = stmt_ins_ord.finalize(); let _ = stmt_get_ord.finalize(); let _ = stmt_ins_req.finalize(); let _ = stmt_get_req.finalize(); let _ = conn.close(); let _ = ready_ch.send_wait(0u32, max_dl); return } }
 
+    if trace_startup { Console.eprintln("slime-startup writer_ready") }
     let _ = ready_ch.send_wait(1u32, max_dl)
 
     let mut running = true
@@ -1967,6 +1971,8 @@ fn parse_fault_mode(s: str) -> u32 {
 
 pub fn main() -> i32 uses { Net, Http, Db, Fs, Clock, Process, Console } {
     Process.install_shutdown_signals()
+    let trace_startup = match Process.env("SLIME_TRACE_STARTUP") { Some(v) => v.as_str() == "1", None => false }
+    if trace_startup { Console.eprintln("slime-startup main") }
     let mut db_path = match Process.env("SLIME_W5_DB") { Some(v) => v, None => String.new() }
     let mut port = match Process.env("SLIME_W5_PORT") { Some(v) => parse_u32_str(v.as_str(), 0u32), None => 0u32 }
     let mut fault_mode = match Process.env("SLIME_W5_FAULT") { Some(v) => parse_fault_mode(v.as_str()), None => 0u32 }
@@ -2027,6 +2033,7 @@ pub fn main() -> i32 uses { Net, Http, Db, Fs, Clock, Process, Console } {
 
     tasks {
         spawn {
+            if trace_startup { Console.eprintln("slime-startup worker") }
             let db_p = match db_cfg_ch.recv_wait(18446744073709551615u64) {
                 RecvWaitResult.Item(s) => s,
                 _ => String.new(),
@@ -2042,6 +2049,7 @@ pub fn main() -> i32 uses { Net, Http, Db, Fs, Clock, Process, Console } {
                 Process.exit(1)
                 return
             }
+            if trace_startup { Console.eprintln("slime-startup listen") }
             let listener = match Net.tcp_listen(SockAddr.loopback(cfg_port)) {
                 Ok(l) => l,
                 Err(_) => {
@@ -2051,6 +2059,7 @@ pub fn main() -> i32 uses { Net, Http, Db, Fs, Clock, Process, Console } {
                     return
                 },
             }
+            if trace_startup { Console.eprintln("slime-startup listening") }
             let local = match listener.local_addr() {
                 Ok(a) => a,
                 Err(_) => {

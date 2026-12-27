@@ -1741,6 +1741,8 @@ mod cancellation;
 mod heap;
 mod response;
 mod sites;
+#[cfg(unix)]
+mod startup;
 
 fn send_http_request(
     interrupt: Option<&mut std::process::Child>,
@@ -1785,18 +1787,28 @@ fn pick_free_port() -> Result<u16, String> {
 }
 
 fn wait_port_ready(port: u16, child: &mut std::process::Child) -> Result<std::net::TcpStream, String> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().expect("loopback");
-    while std::time::Instant::now() < deadline {
+    use std::time::{Duration, Instant};
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(5);
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let mut attempts = 0;
+    let mut last = None;
+    while Instant::now() < deadline {
         if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
-            return Err(format!("isolated candidate server exited early with {st}"));
+            return Err(format!("isolated candidate server exited early with {st} after {} ms ({attempts} attempts)", started.elapsed().as_millis()));
         }
-        if let Ok(stream) = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(50)) {
-            return Ok(stream);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() { break; }
+        attempts += 1;
+        match std::net::TcpStream::connect_timeout(&addr, remaining.min(Duration::from_millis(50))) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last = Some(err.kind()),
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(20)));
     }
-    Err(format!("timed out waiting for candidate server on 127.0.0.1:{port}"))
+    let state = child.try_wait().map_err(|e| e.to_string())?
+        .map_or_else(|| "running".to_owned(), |s| s.to_string());
+    Err(format!("timed out waiting for candidate server on {addr} after {} ms ({attempts} attempts, last={last:?}, child={state})", started.elapsed().as_millis()))
 }
 
 fn py_repr_str(s: &str) -> String {
@@ -2394,6 +2406,9 @@ fn prove_native_http_sql(
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped());
     }
+    #[cfg(unix)]
+    let startup_reader = startup::observe(&mut cmd)
+        .map_err(|e| format!("cannot observe candidate startup: {e}"))?;
     let mut child = ChildGuard(
         cmd.spawn()
             .map_err(|e| format!("failed to launch isolated native candidate: {e}"))?,
@@ -2403,6 +2418,11 @@ fn prove_native_http_sql(
     let mut ready = match wait_port_ready(port, &mut child.0) {
         Ok(stream) => Some(stream),
         Err(e) => {
+            #[cfg(unix)]
+            let e = match &startup_reader {
+                Some(reader) => format!("{e} (candidate-reported startup steps: {})", startup::progress(reader)),
+                None => e,
+            };
             child.stop_gracefully();
             return emit_rep(make_inconclusive(
                 "E_INCONCLUSIVE_UNSUPPORTED_EFFECT",
