@@ -331,3 +331,35 @@ pub fn first(v: Vec<R>) -> R { v[0usize] }
         assert!(diagnostic.contains(part), "{diagnostic}");
     }
 }
+
+#[test]
+fn by_value_options_preserve_payload_transfer_across_matches() {
+    let m = checked(
+        r#"
+struct Profile { data: Vec<u32> }
+fn profile(n: u32) -> Profile {
+    let mut v: Vec<u32> = Vec.new()
+    v.push(n)
+    Profile { data: v }
+}
+fn select(p: Option<Profile>) -> Profile {
+    match p { Some(item) => item, None => profile(11u32) }
+}
+fn inspect(p: Option<Profile>) -> u32 {
+    match p {
+        Some(item) => {
+            assert !item.data.is_empty()
+            let q = select(Some(item))
+            q.data[0usize]
+        },
+        None => 0u32,
+    }
+}
+pub fn sample(n: u32) -> u32 {
+    let q = select(None)
+    inspect(Some(profile(n))) + q.data[0usize]
+}
+"#,
+    );
+    parity(&m, "sample", &[(0, 11), (31, 42)]);
+}
