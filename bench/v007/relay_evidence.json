@@ -1,0 +1,155 @@
+{
+  "schema_version": 1,
+  "workload": "relay_ws_native",
+  "host": {
+    "platform": "darwin",
+    "arch": "arm64",
+    "node": "v26.15.1"
+  },
+  "binary": {
+    "path": "apps/relay/native/out/relay_server",
+    "rawBytes": 534296,
+    "strippedBytes": 405784,
+    "gzip9Bytes": 188233,
+    "dylibs": [
+      "/usr/lib/libSystem.B.dylib"
+    ],
+    "forbiddenLeaked": []
+  },
+  "checks": {
+    "rfc6455_upgrade_two_clients": true,
+    "fragmented_12kib_text_4_frames": true,
+    "interleaved_ping_pong": true,
+    "fragmented_binary_3_frames": true,
+    "backpressure_flow_control": true,
+    "clean_close_code": 1000,
+    "abrupt_disconnect_detected": true,
+    "reconnect_restored_state": {
+      "type": "state",
+      "room": "main",
+      "seq": 8,
+      "counter": 42,
+      "clients": 2,
+      "last_client": 3,
+      "last_payload_len": 6,
+      "last_payload_hash": "86176ac5720e0084"
+    },
+    "sigterm_close_code": 1001,
+    "sigterm_exit": {
+      "code": 0,
+      "sig": null
+    },
+    "offline_slimerun_capture_source": "encoded from live Relay stderr client_disconnect event into SLMRUN02 (slime_runtime_record.c currently hooks Db events only)",
+    "offline_slimerun_rewind": {
+      "actual": {
+        "client_id": 1,
+        "clients_remaining": 1,
+        "counter": 12,
+        "event": "client_disconnect",
+        "monotonic_ns": 264958369167000,
+        "reason": "eof",
+        "seq": 6
+      },
+      "at_kind": "client_disconnect",
+      "at_seq": 2,
+      "callers": [],
+      "command": "rewind",
+      "confidence_scope": {
+        "abi_version": "0.0.7-v1",
+        "compiler_version": "0.0.7",
+        "contract_checked": false,
+        "covered_effects": [
+          "Db",
+          "Clock",
+          "Handle"
+        ],
+        "covered_requests": [
+          "ws-disconnect-1"
+        ],
+        "invalidated_by": [
+          "compiler_version",
+          "abi_version",
+          "provider_id",
+          "schema_id",
+          "schema_version",
+          "build_options"
+        ],
+        "live_io": false,
+        "provider_id": "relay_ws_native_v1",
+        "schema_id": "relay_ws_v1",
+        "schema_version": 1
+      },
+      "db_state": {},
+      "detail": "rewound to seq 2 (client_disconnect, request `ws-disconnect-1`), restored checkpoint index 0",
+      "diff_preview": null,
+      "emitted_test": null,
+      "error_code": "OK",
+      "event_index": 1,
+      "exit_code": 0,
+      "expected": null,
+      "first_wrong_effect": null,
+      "last_clock_ns": 264958369167000,
+      "last_response": null,
+      "missing_evidence": [],
+      "next_command": "slime rewind /var/folders/98/j36zgdnd0h507whjl16gxl780000gp/T/slime-relay-ws-iFezFx/offline_rewind/relay_disconnect.slimerun --at 2 --step-back 1 --json",
+      "ownership": {
+        "closed": 0,
+        "complete": true,
+        "leaked": [],
+        "opened": 0
+      },
+      "reconciled_requests": {
+        "ws-disconnect-1": "incomplete"
+      },
+      "request_id": "ws-disconnect-1",
+      "restored_checkpoint_index": 0,
+      "schema_version": 1,
+      "sim_runs_passed": 0,
+      "span": null,
+      "step_back": 0,
+      "total_events": 3,
+      "truncated_tail": false,
+      "verdict": "ok"
+    }
+  },
+  "events": {
+    "state_before_disconnect": {
+      "type": "state",
+      "room": "main",
+      "seq": 4,
+      "counter": 12,
+      "clients": 2,
+      "last_client": 2,
+      "last_payload_len": 5,
+      "last_payload_hash": "495bcceaaddf0c90"
+    },
+    "disconnect_event": {
+      "event": "client_disconnect",
+      "client_id": 1,
+      "reason": "eof",
+      "seq": 6,
+      "counter": 12,
+      "clients_remaining": 1,
+      "monotonic_ns": 264958369167000
+    },
+    "state_after_reconnect": {
+      "type": "state",
+      "room": "main",
+      "seq": 8,
+      "counter": 42,
+      "clients": 2,
+      "last_client": 3,
+      "last_payload_len": 6,
+      "last_payload_hash": "86176ac5720e0084"
+    },
+    "backpressure_event": {
+      "event": "client_disconnect",
+      "client_id": 1,
+      "reason": "backpressure",
+      "seq": 3,
+      "counter": 0,
+      "clients_remaining": 1,
+      "monotonic_ns": 264958406296000
+    }
+  }
+}

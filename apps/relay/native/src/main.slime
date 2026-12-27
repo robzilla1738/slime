@@ -1,0 +1,1072 @@
+//! Standalone native Slime WebSocket Relay Server (RFC 6455).
+//! Uses ONLY public `Net`, `Ws`, `Clock`, `Process`, `Console`, and `tasks`/`Chan`.
+//! ZERO SQLite/Db, ZERO GPU, ZERO TLS (default build), ZERO Shop/Order logic.
+
+@copy
+struct RoomCmd {
+    kind: u32,      // 0=stop, 1=sync, 2=inc, 3=set, 4=join, 5=leave, 6=msg_echo
+    client_id: u32,
+    arg: i64,
+    payload_len: u64,
+    payload_hash: u64,
+}
+
+@copy
+struct RoomState {
+    seq: u64,
+    counter: i64,
+    active_clients: u32,
+    last_client: u32,
+    last_payload_len: u64,
+    last_payload_hash: u64,
+}
+
+fn parse_u32_str(s: str, fallback: u32) -> u32 {
+    let b = s.as_bytes()
+    if b.len() == 0usize {
+        return fallback
+    }
+    let mut acc = 0u64
+    let mut i = 0usize
+    while i < b.len() {
+        let ch = b[i]
+        if ch < 48u8 || ch > 57u8 {
+            return fallback
+        }
+        acc = acc * 10u64 + (ch - 48u8).to_u64()
+        if acc > 4294967295u64 {
+            return fallback
+        }
+        i = i + 1usize
+    }
+    acc.to_u32()
+}
+
+fn parse_i64_slice(b: [u8], start: usize, end: usize, fallback: i64) -> i64 {
+    if start >= end {
+        return fallback
+    }
+    let mut i = start
+    let mut neg = false
+    if b[i] == 45u8 {
+        neg = true
+        i = i + 1usize
+    }
+    if i >= end {
+        return fallback
+    }
+    let mut acc = 0i64
+    let max_i64 = 9223372036854775807i64
+    while i < end {
+        let ch = b[i]
+        if ch < 48u8 || ch > 57u8 {
+            return fallback
+        }
+        let d = (ch - 48u8).to_i64()
+        if neg {
+            if acc < (-max_i64 - 1i64 + d) / 10i64 {
+                return fallback
+            }
+            acc = acc * 10i64 - d
+        } else {
+            if acc > (max_i64 - d) / 10i64 {
+                return fallback
+            }
+            acc = acc * 10i64 + d
+        }
+        i = i + 1usize
+    }
+    acc
+}
+
+fn eq_prefix(b: [u8], prefix: str) -> bool {
+    let p = prefix.as_bytes()
+    if b.len() < p.len() {
+        return false
+    }
+    let mut i = 0usize
+    while i < p.len() {
+        if b[i] != p[i] {
+            return false
+        }
+        i = i + 1usize
+    }
+    true
+}
+
+fn eq_exact(b: [u8], s: str) -> bool {
+    let p = s.as_bytes()
+    if b.len() != p.len() {
+        return false
+    }
+    let mut i = 0usize
+    while i < p.len() {
+        if b[i] != p[i] {
+            return false
+        }
+        i = i + 1usize
+    }
+    true
+}
+
+fn push_u64_dec(mut out: String, val: u64) {
+    if val == 0u64 {
+        out.push_str("0")
+        return
+    }
+    let mut tmp: Vec<u8> = Vec.new()
+    let mut v = val
+    while v > 0u64 {
+        let d = (v % 10u64).to_u8()
+        tmp.push(48u8 + d)
+        v = v / 10u64
+    }
+    let mut i = tmp.len()
+    while i > 0usize {
+        i = i - 1usize
+        let _ = out.push_scalar(tmp[i].to_u32())
+    }
+}
+
+fn push_i64_dec(mut out: String, val: i64) {
+    if val < 0i64 {
+        out.push_str("-")
+        if val == -9223372036854775807i64 - 1i64 {
+            out.push_str("9223372036854775808")
+            return
+        }
+        push_u64_dec(mut out, (0i64 - val).to_u64())
+    } else {
+        push_u64_dec(mut out, val.to_u64())
+    }
+}
+
+fn push_u64_hex(mut out: String, val: u64) {
+    let mut shift = 60u32
+    let mut done = false
+    while !done {
+        let nib = ((val >> shift) & 15u64).to_u32()
+        if nib < 10u32 {
+            let _ = out.push_scalar(48u32 + nib)
+        } else {
+            let _ = out.push_scalar(87u32 + nib)
+        }
+        if shift == 0u32 {
+            done = true
+        } else {
+            shift = shift - 4u32
+        }
+    }
+}
+
+fn fnv1a64(b: [u8]) -> u64 {
+    let mut h = 14695981039346656037u64
+    let mut i = 0usize
+    while i < b.len() {
+        h = (h ^ b[i].to_u64()).wrapping_mul(1099511628211u64)
+        i = i + 1usize
+    }
+    h
+}
+
+fn push_json_str(mut out: String, b: [u8]) {
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        if c == 34u8 {
+            out.push_str("\\\"")
+        } else if c == 92u8 {
+            out.push_str("\\\\")
+        } else if c == 10u8 {
+            out.push_str("\\n")
+        } else if c == 13u8 {
+            out.push_str("\\r")
+        } else if c == 9u8 {
+            out.push_str("\\t")
+        } else if c >= 32u8 && c <= 126u8 {
+            let _ = out.push_scalar(c.to_u32())
+        } else {
+            let _ = out.push_scalar(63u32)
+        }
+        i = i + 1usize
+    }
+}
+
+fn format_state_json(st: RoomState) -> String {
+    let mut s = String.from("{\"type\":\"state\",\"room\":\"main\",\"seq\":")
+    push_u64_dec(mut s, st.seq)
+    s.push_str(",\"counter\":")
+    push_i64_dec(mut s, st.counter)
+    s.push_str(",\"clients\":")
+    push_u64_dec(mut s, st.active_clients.to_u64())
+    s.push_str(",\"last_client\":")
+    push_u64_dec(mut s, st.last_client.to_u64())
+    s.push_str(",\"last_payload_len\":")
+    push_u64_dec(mut s, st.last_payload_len)
+    s.push_str(",\"last_payload_hash\":\"")
+    push_u64_hex(mut s, st.last_payload_hash)
+    s.push_str("\"}")
+    s
+}
+
+fn format_echo_json(payload: [u8], h: u64, st: RoomState) -> String {
+    let mut s = String.from("{\"type\":\"echo\",\"seq\":")
+    push_u64_dec(mut s, st.seq)
+    s.push_str(",\"len\":")
+    push_u64_dec(mut s, payload.len().to_u64())
+    s.push_str(",\"fnv\":\"")
+    push_u64_hex(mut s, h)
+    s.push_str("\",\"data\":\"")
+    push_json_str(mut s, payload)
+    s.push_str("\"}")
+    s
+}
+
+fn log_disconnect(client_id: u32, reason: str, st: RoomState, now_ns: u64) uses { Console } {
+    let mut s = String.from("{\"event\":\"client_disconnect\",\"client_id\":")
+    push_u64_dec(mut s, client_id.to_u64())
+    s.push_str(",\"reason\":\"")
+    s.push_str(reason)
+    s.push_str("\",\"seq\":")
+    push_u64_dec(mut s, st.seq)
+    s.push_str(",\"counter\":")
+    push_i64_dec(mut s, st.counter)
+    s.push_str(",\"clients_remaining\":")
+    push_u64_dec(mut s, st.active_clients.to_u64())
+    s.push_str(",\"monotonic_ns\":")
+    push_u64_dec(mut s, now_ns)
+    s.push_str("}")
+    Console.eprintln(s.as_str())
+}
+
+fn log_event(event: str, client_id: u32, detail: str, now_ns: u64) uses { Console } {
+    let mut s = String.from("{\"event\":\"")
+    s.push_str(event)
+    s.push_str("\",\"client_id\":")
+    push_u64_dec(mut s, client_id.to_u64())
+    s.push_str(",\"detail\":\"")
+    s.push_str(detail)
+    s.push_str("\",\"monotonic_ns\":")
+    push_u64_dec(mut s, now_ns)
+    s.push_str("}")
+    Console.eprintln(s.as_str())
+}
+
+fn find_header_end(buf: [u8]) -> usize {
+    let n = buf.len()
+    if n < 4usize {
+        return 0usize
+    }
+    let mut i = 0usize
+    while i + 3usize < n {
+        if buf[i] == 13u8 && buf[i + 1usize] == 10u8 && buf[i + 2usize] == 13u8 && buf[i + 3usize] == 10u8 {
+            return i + 4usize
+        }
+        i = i + 1usize
+    }
+    0usize
+}
+
+fn queue_frame(
+    slot: usize,
+    opcode: u32,
+    payload: [u8],
+    max_queue_bytes: usize,
+    mut out_buf: Vec<u8>,
+    mut out_len: Vec<usize>,
+    mut phases: Vec<u32>,
+    out_stride: usize,
+) -> bool uses { Ws } {
+    match Ws.encode_frame(true, opcode, payload, false, 0u32) {
+        Ok(frame) => {
+            let cur = out_len[slot]
+            if cur + frame.len() > max_queue_bytes || cur + frame.len() > out_stride {
+                // Flow-control backpressure threshold hit: mark for clean close / drop.
+                return false
+            }
+            let base = slot * out_stride
+            let mut i = 0usize
+            while i < frame.len() {
+                out_buf[base + cur + i] = frame[i]
+                i = i + 1usize
+            }
+            out_len[slot] = cur + frame.len()
+            true
+        },
+        Err(_) => false,
+    }
+}
+
+fn queue_close_frame(
+    slot: usize,
+    code: u32,
+    max_queue_bytes: usize,
+    mut out_buf: Vec<u8>,
+    mut out_len: Vec<usize>,
+    out_stride: usize,
+) uses { Ws } {
+    let mut pay = [0u8; 2]
+    pay[0] = ((code >> 8u32) & 255u32).to_u8()
+    pay[1] = (code & 255u32).to_u8()
+    match Ws.encode_frame(true, 8u32, pay.as_slice(), false, 0u32) {
+        Ok(frame) => {
+            let cur = out_len[slot]
+            if cur + frame.len() <= max_queue_bytes && cur + frame.len() <= out_stride {
+                let base = slot * out_stride
+                let mut i = 0usize
+                while i < frame.len() {
+                    out_buf[base + cur + i] = frame[i]
+                    i = i + 1usize
+                }
+                out_len[slot] = cur + frame.len()
+            }
+        },
+        Err(_) => {},
+    }
+}
+
+fn room_call(cmd_ch: Chan<RoomCmd>, resp_ch: Chan<RoomState>, cmd: RoomCmd) -> RoomState {
+    let max_dl = 18446744073709551615u64
+    match cmd_ch.send_wait(cmd, max_dl) {
+        SendWaitResult.Ok => {
+            match resp_ch.recv_wait(max_dl) {
+                RecvWaitResult.Item(st) => st,
+                _ => RoomState { seq: 0u64, counter: 0i64, active_clients: 0u32, last_client: 0u32, last_payload_len: 0u64, last_payload_hash: 0u64 },
+            }
+        },
+        _ => RoomState { seq: 0u64, counter: 0i64, active_clients: 0u32, last_client: 0u32, last_payload_len: 0u64, last_payload_hash: 0u64 },
+    }
+}
+
+fn broadcast_state(
+    st: RoomState,
+    max_clients: usize,
+    max_queue_bytes: usize,
+    mut phases: Vec<u32>,
+    mut out_buf: Vec<u8>,
+    mut out_len: Vec<usize>,
+    out_stride: usize,
+    mut close_flags: Vec<u32>,
+) uses { Ws, Console, Clock } {
+    let json = format_state_json(st)
+    let bytes = json.as_bytes()
+    let mut s = 0usize
+    while s < max_clients {
+        if phases[s] == 2u32 && close_flags[s] == 0u32 {
+            let ok = queue_frame(s, 1u32, bytes, max_queue_bytes, mut out_buf, mut out_len, mut phases, out_stride)
+            if !ok {
+                log_event("flow_control_backpressure", s.to_u32() + 1u32, "queue_full_close_1008", Clock.now_ns())
+                close_flags[s] = 1008u32
+            }
+        }
+        s = s + 1usize
+    }
+}
+
+fn reset_slot_meta(
+    slot: usize,
+    mut phases: Vec<u32>,
+    mut ids: Vec<u32>,
+    mut in_len: Vec<usize>,
+    mut out_len: Vec<usize>,
+    mut frag_active: Vec<u32>,
+    mut frag_opcode: Vec<u32>,
+    mut frag_len: Vec<usize>,
+    mut close_flags: Vec<u32>,
+    mut disc_reason: Vec<u32>,
+) {
+    phases[slot] = 0u32
+    ids[slot] = 0u32
+    in_len[slot] = 0usize
+    out_len[slot] = 0usize
+    frag_active[slot] = 0u32
+    frag_opcode[slot] = 0u32
+    frag_len[slot] = 0usize
+    close_flags[slot] = 0u32
+    disc_reason[slot] = 0u32
+}
+
+fn handle_complete_message(
+    slot: usize,
+    opcode: u32,
+    msg: [u8],
+    max_clients: usize,
+    max_queue_bytes: usize,
+    cmd_ch: Chan<RoomCmd>,
+    resp_ch: Chan<RoomState>,
+    mut phases: Vec<u32>,
+    ids: Vec<u32>,
+    mut out_buf: Vec<u8>,
+    mut out_len: Vec<usize>,
+    out_stride: usize,
+    mut close_flags: Vec<u32>,
+) uses { Ws, Console, Clock } {
+    let cid = ids[slot]
+    if opcode == 2u32 {
+        // Binary echo for fragmentation/binary frame qualification.
+        let ok = queue_frame(slot, 2u32, msg, max_queue_bytes, mut out_buf, mut out_len, mut phases, out_stride)
+        if !ok {
+            log_event("flow_control_backpressure", cid, "binary_echo_queue_full", Clock.now_ns())
+            close_flags[slot] = 1008u32
+        }
+        return
+    }
+    if eq_exact(msg, "SYNC") || eq_exact(msg, "PING_STATE") {
+        let st = room_call(cmd_ch, resp_ch, RoomCmd { kind: 1u32, client_id: cid, arg: 0i64, payload_len: 0u64, payload_hash: 0u64 })
+        let j = format_state_json(st)
+        let ok = queue_frame(slot, 1u32, j.as_bytes(), max_queue_bytes, mut out_buf, mut out_len, mut phases, out_stride)
+        if !ok {
+            close_flags[slot] = 1008u32
+        }
+    } else if eq_exact(msg, "INC") {
+        let st = room_call(cmd_ch, resp_ch, RoomCmd { kind: 2u32, client_id: cid, arg: 1i64, payload_len: 0u64, payload_hash: 0u64 })
+        broadcast_state(st, max_clients, max_queue_bytes, mut phases, mut out_buf, mut out_len, out_stride, mut close_flags)
+    } else if eq_prefix(msg, "INC:") {
+        let delta = parse_i64_slice(msg, 4usize, msg.len(), 1i64)
+        let st = room_call(cmd_ch, resp_ch, RoomCmd { kind: 2u32, client_id: cid, arg: delta, payload_len: msg.len().to_u64(), payload_hash: fnv1a64(msg) })
+        broadcast_state(st, max_clients, max_queue_bytes, mut phases, mut out_buf, mut out_len, out_stride, mut close_flags)
+    } else if eq_prefix(msg, "SET:") {
+        let val = parse_i64_slice(msg, 4usize, msg.len(), 0i64)
+        let st = room_call(cmd_ch, resp_ch, RoomCmd { kind: 3u32, client_id: cid, arg: val, payload_len: msg.len().to_u64(), payload_hash: fnv1a64(msg) })
+        broadcast_state(st, max_clients, max_queue_bytes, mut phases, mut out_buf, mut out_len, out_stride, mut close_flags)
+    } else if eq_prefix(msg, "ECHO:") {
+        let payload = msg[5usize..msg.len()]
+        let h = fnv1a64(payload)
+        let st = room_call(cmd_ch, resp_ch, RoomCmd { kind: 6u32, client_id: cid, arg: 0i64, payload_len: payload.len().to_u64(), payload_hash: h })
+        let ej = format_echo_json(payload, h, st)
+        let ok = queue_frame(slot, 1u32, ej.as_bytes(), max_queue_bytes, mut out_buf, mut out_len, mut phases, out_stride)
+        if !ok {
+            log_event("flow_control_backpressure", cid, "echo_queue_full", Clock.now_ns())
+            close_flags[slot] = 1008u32
+        }
+        broadcast_state(st, max_clients, max_queue_bytes, mut phases, mut out_buf, mut out_len, out_stride, mut close_flags)
+    } else if eq_exact(msg, "LEAVE") {
+        queue_close_frame(slot, 1000u32, max_queue_bytes, mut out_buf, mut out_len, out_stride)
+        close_flags[slot] = 1000u32
+    } else {
+        let h = fnv1a64(msg)
+        let st = room_call(cmd_ch, resp_ch, RoomCmd { kind: 6u32, client_id: cid, arg: 0i64, payload_len: msg.len().to_u64(), payload_hash: h })
+        let ej = format_echo_json(msg, h, st)
+        let ok = queue_frame(slot, 1u32, ej.as_bytes(), max_queue_bytes, mut out_buf, mut out_len, mut phases, out_stride)
+        if !ok {
+            close_flags[slot] = 1008u32
+        }
+    }
+}
+
+fn step_client(
+    take st: TcpStream,
+    slot: usize,
+    max_clients: usize,
+    max_msg_bytes: usize,
+    max_queue_bytes: usize,
+    in_stride: usize,
+    out_stride: usize,
+    frag_stride: usize,
+    cmd_ch: Chan<RoomCmd>,
+    resp_ch: Chan<RoomState>,
+    mut phases: Vec<u32>,
+    mut ids: Vec<u32>,
+    mut in_buf: Vec<u8>,
+    mut in_len: Vec<usize>,
+    mut out_buf: Vec<u8>,
+    mut out_len: Vec<usize>,
+    mut frag_buf: Vec<u8>,
+    mut frag_active: Vec<u32>,
+    mut frag_opcode: Vec<u32>,
+    mut frag_len: Vec<usize>,
+    mut close_flags: Vec<u32>,
+    mut disc_reason: Vec<u32>,
+    mut progress: Vec<u32>,
+) -> Option<TcpStream> uses { Net, Ws, Clock, Console } {
+    let ibase = slot * in_stride
+    let obase = slot * out_stride
+    let fbase = slot * frag_stride
+    let mut dropped = false
+    let mut reason_code = 0u32 // 1=eof, 2=reset, 3=close_1000, 4=protocol, 5=backpressure, 6=shutdown
+
+    // 1. Read available bytes non-blockingly into slot read buffer.
+    let mut tmp = [0u8; 4096]
+    let avail = in_stride - in_len[slot]
+    if avail > 0usize && close_flags[slot] == 0u32 {
+        let cap = if avail < 4096usize { avail } else { 4096usize }
+        match st.read(tmp[0usize..cap], 0u64) {
+            Ok(n) => {
+                if n == 0usize {
+                    dropped = true
+                    reason_code = 1u32
+                } else {
+                    let cur = in_len[slot]
+                    let mut i = 0usize
+                    while i < n {
+                        in_buf[ibase + cur + i] = tmp[i]
+                        i = i + 1usize
+                    }
+                    in_len[slot] = cur + n
+                    progress[0] = 1u32
+                }
+            },
+            Err(e) => {
+                if e != IoError.WouldBlock {
+                    dropped = true
+                    reason_code = 2u32
+                }
+            },
+        }
+    }
+
+    // 2. Process HTTP upgrade (phase == 1) or WebSocket frames (phase == 2).
+    if !dropped && phases[slot] == 1u32 && in_len[slot] > 0usize {
+        let cur_in = in_len[slot]
+        let hend = find_header_end(in_buf[ibase..(ibase + cur_in)])
+        if hend > 0usize {
+            match Ws.server_upgrade(in_buf[ibase..(ibase + hend)], 8192u32) {
+                Ok(resp) => {
+                    if out_len[slot] + resp.len() <= out_stride {
+                        let oc = out_len[slot]
+                        let mut j = 0usize
+                        while j < resp.len() {
+                            out_buf[obase + oc + j] = resp[j]
+                            j = j + 1usize
+                        }
+                        out_len[slot] = oc + resp.len()
+                        // Compact any bytes that arrived right after upgrade headers.
+                        let rem = cur_in - hend
+                        let mut k = 0usize
+                        while k < rem {
+                            in_buf[ibase + k] = in_buf[ibase + hend + k]
+                            k = k + 1usize
+                        }
+                        in_len[slot] = rem
+                        phases[slot] = 2u32
+                        progress[0] = 1u32
+                        let st_join = room_call(cmd_ch, resp_ch, RoomCmd { kind: 4u32, client_id: ids[slot], arg: 0i64, payload_len: 0u64, payload_hash: 0u64 })
+                        log_event("client_connected", ids[slot], "ws_upgrade_101", Clock.now_ns())
+                        broadcast_state(st_join, max_clients, max_queue_bytes, mut phases, mut out_buf, mut out_len, out_stride, mut close_flags)
+                    } else {
+                        dropped = true
+                        reason_code = 5u32
+                    }
+                },
+                Err(_) => {
+                    dropped = true
+                    reason_code = 4u32
+                },
+            }
+        } else if cur_in >= 8192usize {
+            dropped = true
+            reason_code = 4u32
+        }
+    }
+
+    if !dropped && phases[slot] == 2u32 && close_flags[slot] == 0u32 {
+        let mut decoding = true
+        while decoding && in_len[slot] > 0usize && close_flags[slot] == 0u32 {
+            let cur_in = in_len[slot]
+            match Ws.decode_frame(in_buf[ibase..(ibase + cur_in)], true, max_msg_bytes.to_u32()) {
+                Ok(fr) => {
+                    let fin = fr.fin()
+                    let op = fr.opcode()
+                    let ccode = fr.close_code()
+                    let cons = fr.consumed().to_usize()
+                    let pay = fr.payload()
+                    let _ = fr.free()
+                    if cons == 0usize || cons > cur_in {
+                        decoding = false
+                        dropped = true
+                        reason_code = 4u32
+                    } else {
+                        let rem = cur_in - cons
+                        let mut k = 0usize
+                        while k < rem {
+                            in_buf[ibase + k] = in_buf[ibase + cons + k]
+                            k = k + 1usize
+                        }
+                        in_len[slot] = rem
+                        progress[0] = 1u32
+
+                        if op == 9u32 {
+                            // Ping -> immediate Pong echoing payload (allowed mid-fragment).
+                            let ok = queue_frame(slot, 10u32, pay.as_slice(), max_queue_bytes, mut out_buf, mut out_len, mut phases, out_stride)
+                            if !ok {
+                                close_flags[slot] = 1008u32
+                            }
+                        } else if op == 10u32 {
+                            // Pong accepted.
+                        } else if op == 8u32 {
+                            // Clean close handshake.
+                            let reply_code = if ccode == 1000u32 || ccode == 1001u32 { ccode } else { 1000u32 }
+                            queue_close_frame(slot, reply_code, max_queue_bytes, mut out_buf, mut out_len, out_stride)
+                            close_flags[slot] = reply_code
+                            disc_reason[slot] = 3u32
+                            decoding = false
+                        } else if op == 0u32 {
+                            // Continuation frame.
+                            if frag_active[slot] == 0u32 {
+                                queue_close_frame(slot, 1002u32, max_queue_bytes, mut out_buf, mut out_len, out_stride)
+                                close_flags[slot] = 1002u32
+                                disc_reason[slot] = 4u32
+                                decoding = false
+                            } else {
+                                let fl = frag_len[slot]
+                                if fl + pay.len() > max_msg_bytes || fl + pay.len() > frag_stride {
+                                    queue_close_frame(slot, 1009u32, max_queue_bytes, mut out_buf, mut out_len, out_stride)
+                                    close_flags[slot] = 1009u32
+                                    disc_reason[slot] = 4u32
+                                    decoding = false
+                                } else {
+                                    let mut m = 0usize
+                                    while m < pay.len() {
+                                        frag_buf[fbase + fl + m] = pay[m]
+                                        m = m + 1usize
+                                    }
+                                    let next_fl = fl + pay.len()
+                                    frag_len[slot] = next_fl
+                                    if fin {
+                                        let fop = frag_opcode[slot]
+                                        frag_active[slot] = 0u32
+                                        frag_opcode[slot] = 0u32
+                                        frag_len[slot] = 0usize
+                                        handle_complete_message(
+                                            slot,
+                                            fop,
+                                            frag_buf[fbase..(fbase + next_fl)],
+                                            max_clients,
+                                            max_queue_bytes,
+                                            cmd_ch,
+                                            resp_ch,
+                                            mut phases,
+                                            ids,
+                                            mut out_buf,
+                                            mut out_len,
+                                            out_stride,
+                                            mut close_flags,
+                                        )
+                                    }
+                                }
+                            }
+                        } else if op == 1u32 || op == 2u32 {
+                            if frag_active[slot] != 0u32 {
+                                queue_close_frame(slot, 1002u32, max_queue_bytes, mut out_buf, mut out_len, out_stride)
+                                close_flags[slot] = 1002u32
+                                disc_reason[slot] = 4u32
+                                decoding = false
+                            } else if fin {
+                                handle_complete_message(
+                                    slot,
+                                    op,
+                                    pay.as_slice(),
+                                    max_clients,
+                                    max_queue_bytes,
+                                    cmd_ch,
+                                    resp_ch,
+                                    mut phases,
+                                    ids,
+                                    mut out_buf,
+                                    mut out_len,
+                                    out_stride,
+                                    mut close_flags,
+                                )
+                            } else {
+                                if pay.len() > max_msg_bytes || pay.len() > frag_stride {
+                                    queue_close_frame(slot, 1009u32, max_queue_bytes, mut out_buf, mut out_len, out_stride)
+                                    close_flags[slot] = 1009u32
+                                    disc_reason[slot] = 4u32
+                                    decoding = false
+                                } else {
+                                    let mut m = 0usize
+                                    while m < pay.len() {
+                                        frag_buf[fbase + m] = pay[m]
+                                        m = m + 1usize
+                                    }
+                                    frag_active[slot] = 1u32
+                                    frag_opcode[slot] = op
+                                    frag_len[slot] = pay.len()
+                                }
+                            }
+                        } else {
+                            queue_close_frame(slot, 1002u32, max_queue_bytes, mut out_buf, mut out_len, out_stride)
+                            close_flags[slot] = 1002u32
+                            disc_reason[slot] = 4u32
+                            decoding = false
+                        }
+                    }
+                },
+                Err(code) => {
+                    if code == -1i32 {
+                        // Incomplete frame; wait for more TCP bytes.
+                        decoding = false
+                    } else if code == -4i32 || code == -11i32 {
+                        queue_close_frame(slot, 1009u32, max_queue_bytes, mut out_buf, mut out_len, out_stride)
+                        close_flags[slot] = 1009u32
+                        disc_reason[slot] = 4u32
+                        decoding = false
+                    } else {
+                        queue_close_frame(slot, 1002u32, max_queue_bytes, mut out_buf, mut out_len, out_stride)
+                        close_flags[slot] = 1002u32
+                        disc_reason[slot] = 4u32
+                        decoding = false
+                    }
+                },
+            }
+        }
+    }
+
+    // 3. Flush queued outbound bytes non-blockingly.
+    if !dropped && out_len[slot] > 0usize {
+        let cur_out = out_len[slot]
+        match st.write(out_buf[obase..(obase + cur_out)], 0u64) {
+            Ok(w) => {
+                if w > 0usize {
+                    let rem = cur_out - w
+                    let mut k = 0usize
+                    while k < rem {
+                        out_buf[obase + k] = out_buf[obase + w + k]
+                        k = k + 1usize
+                    }
+                    out_len[slot] = rem
+                    progress[0] = 1u32
+                }
+            },
+            Err(e) => {
+                if e != IoError.WouldBlock {
+                    dropped = true
+                    reason_code = 2u32
+                }
+            },
+        }
+    }
+
+    // 4. Close once outbound close frame flushed or socket dropped.
+    if !dropped && close_flags[slot] != 0u32 && out_len[slot] == 0usize {
+        dropped = true
+        if disc_reason[slot] != 0u32 {
+            reason_code = disc_reason[slot]
+        } else if close_flags[slot] == 1008u32 {
+            reason_code = 5u32
+        } else if close_flags[slot] == 1001u32 {
+            reason_code = 6u32
+        } else {
+            reason_code = 3u32
+        }
+    }
+
+    if dropped {
+        let was_ws = phases[slot] == 2u32
+        let cid = ids[slot]
+        if reason_code == 3u32 || reason_code == 5u32 || reason_code == 6u32 {
+            let _ = st.shutdown_write()
+        }
+        let _ = st.close()
+        reset_slot_meta(slot, mut phases, mut ids, mut in_len, mut out_len, mut frag_active, mut frag_opcode, mut frag_len, mut close_flags, mut disc_reason)
+        if was_ws {
+            let st_left = room_call(cmd_ch, resp_ch, RoomCmd { kind: 5u32, client_id: cid, arg: 0i64, payload_len: 0u64, payload_hash: 0u64 })
+            let rstr = if reason_code == 1u32 { "eof" }
+                else if reason_code == 2u32 { "reset" }
+                else if reason_code == 3u32 { "close_1000" }
+                else if reason_code == 4u32 { "protocol" }
+                else if reason_code == 5u32 { "backpressure" }
+                else { "shutdown" }
+            log_disconnect(cid, rstr, st_left, Clock.now_ns())
+            broadcast_state(st_left, max_clients, max_queue_bytes, mut phases, mut out_buf, mut out_len, out_stride, mut close_flags)
+        }
+        None
+    } else {
+        Some(st)
+    }
+}
+
+fn try_accept_slot(
+    listener: TcpListener,
+    slot: usize,
+    mut phases: Vec<u32>,
+    mut ids: Vec<u32>,
+    mut next_id: Vec<u32>,
+    mut in_len: Vec<usize>,
+    mut out_len: Vec<usize>,
+    mut frag_active: Vec<u32>,
+    mut frag_opcode: Vec<u32>,
+    mut frag_len: Vec<usize>,
+    mut close_flags: Vec<u32>,
+    mut disc_reason: Vec<u32>,
+    mut progress: Vec<u32>,
+) -> Option<TcpStream> uses { Net } {
+    match listener.accept(0u64) {
+        Ok(pair) => {
+            let (s, _peer) = pair
+            let cid = next_id[0]
+            next_id[0] = cid + 1u32
+            reset_slot_meta(slot, mut phases, mut ids, mut in_len, mut out_len, mut frag_active, mut frag_opcode, mut frag_len, mut close_flags, mut disc_reason)
+            phases[slot] = 1u32
+            ids[slot] = cid
+            progress[0] = 1u32
+            Some(s)
+        },
+        Err(_) => None,
+    }
+}
+
+fn send_shutdown_close(
+    take st: TcpStream,
+    slot: usize,
+    max_queue_bytes: usize,
+    out_stride: usize,
+    mut out_buf: Vec<u8>,
+    mut out_len: Vec<usize>,
+) uses { Net, Ws, Clock } {
+    queue_close_frame(slot, 1001u32, max_queue_bytes, mut out_buf, mut out_len, out_stride)
+    let obase = slot * out_stride
+    let dl = Clock.deadline_after_ns(200000000u64)
+    if out_len[slot] > 0usize {
+        let _ = st.write(out_buf[obase..(obase + out_len[slot])], dl)
+    }
+    let _ = st.shutdown_write()
+    let _ = st.close()
+}
+
+pub fn main() -> i32 uses { Net, Ws, Clock, Process, Console } {
+    Process.install_shutdown_signals()
+    let mut port = 0u32
+    let mut max_msg_bytes = 65536usize
+    let mut max_queue_bytes = 131072usize
+    let argc = Process.arg_count()
+    let mut ai = 1u32
+    while ai < argc {
+        let a = Process.arg(ai)
+        if a == "--port" && ai + 1u32 < argc {
+            port = parse_u32_str(Process.arg(ai + 1u32).as_str(), 0u32)
+            ai = ai + 2u32
+        } else if a == "--max-msg-bytes" && ai + 1u32 < argc {
+            let v = parse_u32_str(Process.arg(ai + 1u32).as_str(), 65536u32)
+            if v >= 256u32 && v <= 262144u32 { max_msg_bytes = v.to_usize() }
+            ai = ai + 2u32
+        } else if a == "--max-queue-bytes" && ai + 1u32 < argc {
+            let v = parse_u32_str(Process.arg(ai + 1u32).as_str(), 131072u32)
+            if v >= 128u32 && v <= 1048576u32 { max_queue_bytes = v.to_usize() }
+            ai = ai + 2u32
+        } else {
+            ai = ai + 1u32
+        }
+    }
+
+    let cmd_ch: Chan<RoomCmd> = Chan.bounded(32usize)
+    let resp_ch: Chan<RoomState> = Chan.bounded(32usize)
+    let cfg_port = port
+    let cfg_max_msg = max_msg_bytes
+    let cfg_max_queue = max_queue_bytes
+
+    // Single authoritative room-state actor + event-driven RFC 6455 reactor.
+    tasks {
+        spawn {
+            let max_dl = 18446744073709551615u64
+            let mut st = RoomState {
+                seq: 0u64,
+                counter: 0i64,
+                active_clients: 0u32,
+                last_client: 0u32,
+                last_payload_len: 0u64,
+                last_payload_hash: 0u64,
+            }
+            let mut running = true
+            while running {
+                match cmd_ch.recv_wait(max_dl) {
+                    RecvWaitResult.Item(cmd) => {
+                        if cmd.kind == 0u32 {
+                            running = false
+                        } else if cmd.kind == 1u32 {
+                            let _ = resp_ch.send_wait(st, max_dl)
+                        } else if cmd.kind == 2u32 {
+                            st.seq = st.seq + 1u64
+                            st.counter = st.counter + cmd.arg
+                            st.last_client = cmd.client_id
+                            st.last_payload_len = cmd.payload_len
+                            st.last_payload_hash = cmd.payload_hash
+                            let _ = resp_ch.send_wait(st, max_dl)
+                        } else if cmd.kind == 3u32 {
+                            st.seq = st.seq + 1u64
+                            st.counter = cmd.arg
+                            st.last_client = cmd.client_id
+                            st.last_payload_len = cmd.payload_len
+                            st.last_payload_hash = cmd.payload_hash
+                            let _ = resp_ch.send_wait(st, max_dl)
+                        } else if cmd.kind == 4u32 {
+                            st.seq = st.seq + 1u64
+                            st.active_clients = st.active_clients + 1u32
+                            st.last_client = cmd.client_id
+                            let _ = resp_ch.send_wait(st, max_dl)
+                        } else if cmd.kind == 5u32 {
+                            st.seq = st.seq + 1u64
+                            if st.active_clients > 0u32 {
+                                st.active_clients = st.active_clients - 1u32
+                            }
+                            st.last_client = cmd.client_id
+                            let _ = resp_ch.send_wait(st, max_dl)
+                        } else if cmd.kind == 6u32 {
+                            st.seq = st.seq + 1u64
+                            st.last_client = cmd.client_id
+                            st.last_payload_len = cmd.payload_len
+                            st.last_payload_hash = cmd.payload_hash
+                            let _ = resp_ch.send_wait(st, max_dl)
+                        }
+                    },
+                    _ => { running = false },
+                }
+            }
+        }
+        spawn {
+            let listener = match Net.tcp_listen(SockAddr.loopback(cfg_port)) {
+                Ok(l) => l,
+                Err(_) => {
+                    Console.eprintln("{\"event\":\"listen_failed\"}")
+                    let _ = cmd_ch.send_wait(RoomCmd { kind: 0u32, client_id: 0u32, arg: 0i64, payload_len: 0u64, payload_hash: 0u64 }, 18446744073709551615u64)
+                    cmd_ch.close()
+                    Process.exit(1)
+                    return
+                },
+            }
+            let local = match listener.local_addr() {
+                Ok(a) => a,
+                Err(_) => {
+                    let _ = listener.close()
+                    let _ = cmd_ch.send_wait(RoomCmd { kind: 0u32, client_id: 0u32, arg: 0i64, payload_len: 0u64, payload_hash: 0u64 }, 18446744073709551615u64)
+                    cmd_ch.close()
+                    Process.exit(2)
+                    return
+                },
+            }
+            let ws_sess = match Ws.session_open(cfg_max_msg.to_u32(), cfg_max_queue.to_u32()) {
+                Ok(s) => s,
+                Err(_) => {
+                    let _ = listener.close()
+                    let _ = cmd_ch.send_wait(RoomCmd { kind: 0u32, client_id: 0u32, arg: 0i64, payload_len: 0u64, payload_hash: 0u64 }, 18446744073709551615u64)
+                    cmd_ch.close()
+                    Process.exit(3)
+                    return
+                },
+            }
+
+            let max_clients = 8usize
+            let in_stride = cfg_max_msg + 8192usize
+            let out_stride = cfg_max_queue
+            let frag_stride = cfg_max_msg
+
+            let mut phases: Vec<u32> = Vec.new()
+            let mut ids: Vec<u32> = Vec.new()
+            let mut in_len: Vec<usize> = Vec.new()
+            let mut out_len: Vec<usize> = Vec.new()
+            let mut frag_active: Vec<u32> = Vec.new()
+            let mut frag_opcode: Vec<u32> = Vec.new()
+            let mut frag_len: Vec<usize> = Vec.new()
+            let mut close_flags: Vec<u32> = Vec.new()
+            let mut disc_reason: Vec<u32> = Vec.new()
+            let mut s = 0usize
+            while s < max_clients {
+                phases.push(0u32)
+                ids.push(0u32)
+                in_len.push(0usize)
+                out_len.push(0usize)
+                frag_active.push(0u32)
+                frag_opcode.push(0u32)
+                frag_len.push(0usize)
+                close_flags.push(0u32)
+                disc_reason.push(0u32)
+                s = s + 1usize
+            }
+
+            let mut in_buf: Vec<u8> = Vec.new()
+            let mut i = 0usize
+            let total_in = max_clients * in_stride
+            while i < total_in {
+                in_buf.push(0u8)
+                i = i + 1usize
+            }
+            let mut out_buf: Vec<u8> = Vec.new()
+            i = 0usize
+            let total_out = max_clients * out_stride
+            while i < total_out {
+                out_buf.push(0u8)
+                i = i + 1usize
+            }
+            let mut frag_buf: Vec<u8> = Vec.new()
+            i = 0usize
+            let total_frag = max_clients * frag_stride
+            while i < total_frag {
+                frag_buf.push(0u8)
+                i = i + 1usize
+            }
+
+            let mut next_id: Vec<u32> = Vec.new()
+            next_id.push(1u32)
+            let mut progress: Vec<u32> = Vec.new()
+            progress.push(0u32)
+
+            let mut ready_line = String.from("{\"port\":")
+            push_u64_dec(mut ready_line, local.port().to_u64())
+            ready_line.push_str("}")
+            println(ready_line.as_str())
+            log_event("listening", 0u32, "relay_ws_ready", Clock.now_ns())
+
+            let mut c0: Option<TcpStream> = None
+            let mut c1: Option<TcpStream> = None
+            let mut c2: Option<TcpStream> = None
+            let mut c3: Option<TcpStream> = None
+            let mut c4: Option<TcpStream> = None
+            let mut c5: Option<TcpStream> = None
+            let mut c6: Option<TcpStream> = None
+            let mut c7: Option<TcpStream> = None
+
+            while !Process.shutdown_requested() {
+                progress[0] = 0u32
+                match c0 { Some(st) => { c0 = step_client(st, 0usize, max_clients, cfg_max_msg, cfg_max_queue, in_stride, out_stride, frag_stride, cmd_ch, resp_ch, mut phases, mut ids, mut in_buf, mut in_len, mut out_buf, mut out_len, mut frag_buf, mut frag_active, mut frag_opcode, mut frag_len, mut close_flags, mut disc_reason, mut progress) }, None => { c0 = try_accept_slot(listener, 0usize, mut phases, mut ids, mut next_id, mut in_len, mut out_len, mut frag_active, mut frag_opcode, mut frag_len, mut close_flags, mut disc_reason, mut progress) } }
+                match c1 { Some(st) => { c1 = step_client(st, 1usize, max_clients, cfg_max_msg, cfg_max_queue, in_stride, out_stride, frag_stride, cmd_ch, resp_ch, mut phases, mut ids, mut in_buf, mut in_len, mut out_buf, mut out_len, mut frag_buf, mut frag_active, mut frag_opcode, mut frag_len, mut close_flags, mut disc_reason, mut progress) }, None => { c1 = try_accept_slot(listener, 1usize, mut phases, mut ids, mut next_id, mut in_len, mut out_len, mut frag_active, mut frag_opcode, mut frag_len, mut close_flags, mut disc_reason, mut progress) } }
+                match c2 { Some(st) => { c2 = step_client(st, 2usize, max_clients, cfg_max_msg, cfg_max_queue, in_stride, out_stride, frag_stride, cmd_ch, resp_ch, mut phases, mut ids, mut in_buf, mut in_len, mut out_buf, mut out_len, mut frag_buf, mut frag_active, mut frag_opcode, mut frag_len, mut close_flags, mut disc_reason, mut progress) }, None => { c2 = try_accept_slot(listener, 2usize, mut phases, mut ids, mut next_id, mut in_len, mut out_len, mut frag_active, mut frag_opcode, mut frag_len, mut close_flags, mut disc_reason, mut progress) } }
+                match c3 { Some(st) => { c3 = step_client(st, 3usize, max_clients, cfg_max_msg, cfg_max_queue, in_stride, out_stride, frag_stride, cmd_ch, resp_ch, mut phases, mut ids, mut in_buf, mut in_len, mut out_buf, mut out_len, mut frag_buf, mut frag_active, mut frag_opcode, mut frag_len, mut close_flags, mut disc_reason, mut progress) }, None => { c3 = try_accept_slot(listener, 3usize, mut phases, mut ids, mut next_id, mut in_len, mut out_len, mut frag_active, mut frag_opcode, mut frag_len, mut close_flags, mut disc_reason, mut progress) } }
+                match c4 { Some(st) => { c4 = step_client(st, 4usize, max_clients, cfg_max_msg, cfg_max_queue, in_stride, out_stride, frag_stride, cmd_ch, resp_ch, mut phases, mut ids, mut in_buf, mut in_len, mut out_buf, mut out_len, mut frag_buf, mut frag_active, mut frag_opcode, mut frag_len, mut close_flags, mut disc_reason, mut progress) }, None => { c4 = try_accept_slot(listener, 4usize, mut phases, mut ids, mut next_id, mut in_len, mut out_len, mut frag_active, mut frag_opcode, mut frag_len, mut close_flags, mut disc_reason, mut progress) } }
+                match c5 { Some(st) => { c5 = step_client(st, 5usize, max_clients, cfg_max_msg, cfg_max_queue, in_stride, out_stride, frag_stride, cmd_ch, resp_ch, mut phases, mut ids, mut in_buf, mut in_len, mut out_buf, mut out_len, mut frag_buf, mut frag_active, mut frag_opcode, mut frag_len, mut close_flags, mut disc_reason, mut progress) }, None => { c5 = try_accept_slot(listener, 5usize, mut phases, mut ids, mut next_id, mut in_len, mut out_len, mut frag_active, mut frag_opcode, mut frag_len, mut close_flags, mut disc_reason, mut progress) } }
+                match c6 { Some(st) => { c6 = step_client(st, 6usize, max_clients, cfg_max_msg, cfg_max_queue, in_stride, out_stride, frag_stride, cmd_ch, resp_ch, mut phases, mut ids, mut in_buf, mut in_len, mut out_buf, mut out_len, mut frag_buf, mut frag_active, mut frag_opcode, mut frag_len, mut close_flags, mut disc_reason, mut progress) }, None => { c6 = try_accept_slot(listener, 6usize, mut phases, mut ids, mut next_id, mut in_len, mut out_len, mut frag_active, mut frag_opcode, mut frag_len, mut close_flags, mut disc_reason, mut progress) } }
+                match c7 { Some(st) => { c7 = step_client(st, 7usize, max_clients, cfg_max_msg, cfg_max_queue, in_stride, out_stride, frag_stride, cmd_ch, resp_ch, mut phases, mut ids, mut in_buf, mut in_len, mut out_buf, mut out_len, mut frag_buf, mut frag_active, mut frag_opcode, mut frag_len, mut close_flags, mut disc_reason, mut progress) }, None => { c7 = try_accept_slot(listener, 7usize, mut phases, mut ids, mut next_id, mut in_len, mut out_len, mut frag_active, mut frag_opcode, mut frag_len, mut close_flags, mut disc_reason, mut progress) } }
+
+                if progress[0] == 0u32 {
+                    match listener.accept(Clock.deadline_after_ns(1000000u64)) {
+                        Ok(pair) => {
+                            let (extra, _) = pair
+                            let mut slot_opt: Option<TcpStream> = Some(extra)
+                            match c0 { Some(x) => { c0 = Some(x) }, None => { match slot_opt { Some(e) => { reset_slot_meta(0usize, mut phases, mut ids, mut in_len, mut out_len, mut frag_active, mut frag_opcode, mut frag_len, mut close_flags, mut disc_reason); phases[0] = 1u32; ids[0] = next_id[0]; next_id[0] = next_id[0] + 1u32; c0 = Some(e); slot_opt = None }, None => { c0 = None; slot_opt = None } } } }
+                            match c1 { Some(x) => { c1 = Some(x) }, None => { match slot_opt { Some(e) => { reset_slot_meta(1usize, mut phases, mut ids, mut in_len, mut out_len, mut frag_active, mut frag_opcode, mut frag_len, mut close_flags, mut disc_reason); phases[1] = 1u32; ids[1] = next_id[0]; next_id[0] = next_id[0] + 1u32; c1 = Some(e); slot_opt = None }, None => { c1 = None; slot_opt = None } } } }
+                            match c2 { Some(x) => { c2 = Some(x) }, None => { match slot_opt { Some(e) => { reset_slot_meta(2usize, mut phases, mut ids, mut in_len, mut out_len, mut frag_active, mut frag_opcode, mut frag_len, mut close_flags, mut disc_reason); phases[2] = 1u32; ids[2] = next_id[0]; next_id[0] = next_id[0] + 1u32; c2 = Some(e); slot_opt = None }, None => { c2 = None; slot_opt = None } } } }
+                            match c3 { Some(x) => { c3 = Some(x) }, None => { match slot_opt { Some(e) => { reset_slot_meta(3usize, mut phases, mut ids, mut in_len, mut out_len, mut frag_active, mut frag_opcode, mut frag_len, mut close_flags, mut disc_reason); phases[3] = 1u32; ids[3] = next_id[0]; next_id[0] = next_id[0] + 1u32; c3 = Some(e); slot_opt = None }, None => { c3 = None; slot_opt = None } } } }
+                            match c4 { Some(x) => { c4 = Some(x) }, None => { match slot_opt { Some(e) => { reset_slot_meta(4usize, mut phases, mut ids, mut in_len, mut out_len, mut frag_active, mut frag_opcode, mut frag_len, mut close_flags, mut disc_reason); phases[4] = 1u32; ids[4] = next_id[0]; next_id[0] = next_id[0] + 1u32; c4 = Some(e); slot_opt = None }, None => { c4 = None; slot_opt = None } } } }
+                            match c5 { Some(x) => { c5 = Some(x) }, None => { match slot_opt { Some(e) => { reset_slot_meta(5usize, mut phases, mut ids, mut in_len, mut out_len, mut frag_active, mut frag_opcode, mut frag_len, mut close_flags, mut disc_reason); phases[5] = 1u32; ids[5] = next_id[0]; next_id[0] = next_id[0] + 1u32; c5 = Some(e); slot_opt = None }, None => { c5 = None; slot_opt = None } } } }
+                            match c6 { Some(x) => { c6 = Some(x) }, None => { match slot_opt { Some(e) => { reset_slot_meta(6usize, mut phases, mut ids, mut in_len, mut out_len, mut frag_active, mut frag_opcode, mut frag_len, mut close_flags, mut disc_reason); phases[6] = 1u32; ids[6] = next_id[0]; next_id[0] = next_id[0] + 1u32; c6 = Some(e); slot_opt = None }, None => { c6 = None; slot_opt = None } } } }
+                            match c7 { Some(x) => { c7 = Some(x) }, None => { match slot_opt { Some(e) => { reset_slot_meta(7usize, mut phases, mut ids, mut in_len, mut out_len, mut frag_active, mut frag_opcode, mut frag_len, mut close_flags, mut disc_reason); phases[7] = 1u32; ids[7] = next_id[0]; next_id[0] = next_id[0] + 1u32; c7 = Some(e); slot_opt = None }, None => { c7 = None; slot_opt = None } } } }
+                            match slot_opt {
+                                Some(leftover) => { let _ = leftover.close() },
+                                None => {},
+                            }
+                        },
+                        Err(_) => {},
+                    }
+                }
+            }
+
+            // Graceful shutdown: close all active clients with status 1001.
+            match c0 { Some(st) => { send_shutdown_close(st, 0usize, cfg_max_queue, out_stride, mut out_buf, mut out_len) }, None => {} }
+            match c1 { Some(st) => { send_shutdown_close(st, 1usize, cfg_max_queue, out_stride, mut out_buf, mut out_len) }, None => {} }
+            match c2 { Some(st) => { send_shutdown_close(st, 2usize, cfg_max_queue, out_stride, mut out_buf, mut out_len) }, None => {} }
+            match c3 { Some(st) => { send_shutdown_close(st, 3usize, cfg_max_queue, out_stride, mut out_buf, mut out_len) }, None => {} }
+            match c4 { Some(st) => { send_shutdown_close(st, 4usize, cfg_max_queue, out_stride, mut out_buf, mut out_len) }, None => {} }
+            match c5 { Some(st) => { send_shutdown_close(st, 5usize, cfg_max_queue, out_stride, mut out_buf, mut out_len) }, None => {} }
+            match c6 { Some(st) => { send_shutdown_close(st, 6usize, cfg_max_queue, out_stride, mut out_buf, mut out_len) }, None => {} }
+            match c7 { Some(st) => { send_shutdown_close(st, 7usize, cfg_max_queue, out_stride, mut out_buf, mut out_len) }, None => {} }
+
+            let _ = cmd_ch.send_wait(RoomCmd { kind: 0u32, client_id: 0u32, arg: 0i64, payload_len: 0u64, payload_hash: 0u64 }, 18446744073709551615u64)
+            cmd_ch.close()
+            let _ = ws_sess.close()
+            let _ = listener.close()
+        }
+    }
+
+    log_event("shutdown", 0u32, "graceful_complete", Clock.now_ns())
+    Process.exit(0)
+    0
+}
