@@ -140,6 +140,16 @@ def check(slime, out):
 
     subprocess.run([test, "windows.slimerun"], cwd=out, check=True, timeout=10)
     subprocess.run([test, "pool.slimerun"], cwd=out, check=True, timeout=10)
+    # Keep the single-message fast path separate from the 191 split points.
+    # Each tape starts with a fresh recorder and sequence number one.
+    subprocess.run([test, "whole.slimerun"], cwd=out, check=True, timeout=10)
+    whole = inspect_cli(slime, out / "whole.slimerun")
+    assert whole["complete"] and not whole["truncated"] and whole["dropped_events"] == 0
+    assert [(e["kind"], e["request_id"]) for e in whole["timeline"]] == [
+        ("handle_open", ""),
+        *([("request_start", "sample"), ("response_sent", "sample")] * 3),
+        ("handle_close", "sample"),
+    ]
     subprocess.run([test, "splits.slimerun"], cwd=out, check=True, timeout=10)
     subprocess.run([test, "fifo.slimerun"], cwd=out, check=True, timeout=10)
     pipeline = out / "fifo.slimerun"

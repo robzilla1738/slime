@@ -413,7 +413,10 @@ static void check_saturated(const char *output) {
 /* The same keep-alive exchange arrives whole, fragmented, then whole
  * again. Compare payloads including redaction, request identity and heap
  * evidence. Only timestamps and sequence numbers should advance. */
-static void check_whole_messages(void) {
+static void check_whole_messages(const char *output) {
+    char *args[] = {"probe", "--record-out", (char *)output};
+    slime_runtime_record_init(3, args);
+    assert(s_rec_enabled);
     const uint64_t h = (UINT64_C(1) << 32) | 91u;
     const char *rx = "POST /one HTTP/1.1\r\nX-Request-Id: sample\r\nContent-Length: 13\r\n\r\n{\"token\":\"A\"}";
     const char *tx = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
@@ -478,7 +481,6 @@ static void check_splits(const char *output) {
     char *args[] = {"probe", "--record-out", (char *)output};
     slime_runtime_record_init(3, args);
     assert(s_rec_enabled);
-    check_whole_messages();
     for (size_t i = 1; i < strlen(rx) + strlen(tx); ++i) {
         uint64_t h = (uint64_t)i << 32 | 1u;
         size_t r = i <= strlen(rx) ? i : strlen(rx);
@@ -651,6 +653,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[1], "saturated.slimerun")) check_saturated(argv[1]);
         else if (!strcmp(argv[1], "windows.slimerun")) check_heap_windows();
         else if (!strcmp(argv[1], "pool.slimerun")) check_reuse();
+        else if (!strcmp(argv[1], "whole.slimerun")) check_whole_messages(argv[1]);
         else if (!strcmp(argv[1], "splits.slimerun")) check_splits(argv[1]);
         else if (!strncmp(argv[1], "fifo", 4)) check_pipeline(argv[1]);
         else check_keepalive(argv[1], !strcmp(argv[1], "pipeline.slimerun"));
