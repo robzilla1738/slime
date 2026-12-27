@@ -473,6 +473,7 @@ struct v1_conn {
     void *recorder_ctx;
     size_t max_prestate_bytes;
     uint64_t event_seq;
+    bool (*record_full)(void);
     bool in_prestate;
     record_queries_t queries;
     v1_stmt_t *preparing_stmt;
@@ -1334,6 +1335,14 @@ static int serialize_table_slmp(
 static void capture_table_prestate(v1_conn_t *conn, v1_tx_t *tx, const char *table, bool is_ddl) {
     if (!conn->recorder_cb || str_list_contains(&tx->captured_tables, table)) return;
 
+    if (conn->record_full && conn->record_full()) {
+        /* Preserve one dropped prestate event per touched table, without
+         * running any SQL or copying any cell data. */
+        if (str_list_add_unique(&tx->captured_tables, table))
+            emit_event(conn, SLIME_STORE_EV_TX_PRESTATE, SLIME_DB_OP_EXEC, tx->self_h, 0,
+                       SLIME_DB_OK, SQLITE_OK, 0, false, 0, 0, 0, table, NULL, 0);
+        return;
+    }
     conn->in_prestate = true;
     /* Read the DDL anew for each prestate. Keep its SQLite-owned bytes
      * valid through serialization and clear the borrowed binding on reset. */
@@ -1442,6 +1451,7 @@ static int write_commit_batch(v1_conn_t *conn, const v1_tx_t *tx, byte_buf_t *ba
 
 static void capture_tx_commit_snapshot(v1_conn_t *conn, v1_tx_t *tx, byte_buf_t *batch) {
     if (!conn->recorder_cb || tx->captured_tables.count == 0u) return;
+    if (conn->record_full && conn->record_full()) return;
     conn->in_prestate = true;
     batch->limit = conn->max_prestate_bytes;
     uint64_t schema_ver = 0, user_ver = 0;
@@ -1495,12 +1505,23 @@ int slime_store_v1_set_recorder(
     void *ctx,
     size_t max_prestate_bytes
 ) {
+    return slime_store_v1_set_native_recorder(conn_h, cb, ctx, max_prestate_bytes, NULL);
+}
+
+int slime_store_v1_set_native_recorder(
+    slime_store_handle_t conn_h,
+    slime_store_record_cb_t cb,
+    void *ctx,
+    size_t max_prestate_bytes,
+    bool (*full)(void)
+) {
     void *p = NULL;
     int rc = handle_acquire(conn_h, HK_CONN, &p);
     if (rc != SLIME_DB_OK) return rc;
     v1_conn_t *conn = (v1_conn_t *)p;
     pthread_mutex_lock(&conn->mu);
     release_record_queries(conn);
+    conn->record_full = full;
     conn->recorder_cb = cb;
     conn->recorder_ctx = ctx;
     conn->max_prestate_bytes = max_prestate_bytes;

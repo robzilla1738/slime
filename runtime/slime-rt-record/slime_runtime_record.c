@@ -23,6 +23,8 @@
 #include <inttypes.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdatomic.h>
+#include <stdbool.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -199,7 +201,12 @@ static uint64_t s_rec_seq = 1u;
 static size_t s_rec_bytes = 0u;
 static int s_retention_enabled = 0;
 static size_t s_retention_limit = 0;
-static int s_frame_full = 0;
+/* Also probed by the heap observer and store while holding their own
+ * locks. Never acquire the recorder mutex from a preupdate hook. */
+static atomic_bool s_frame_full;
+static bool recording_full(void) {
+    return atomic_load_explicit(&s_frame_full, memory_order_relaxed);
+}
 static size_t s_frame_budget = SLIME_REC_MAX_BYTES;
 static size_t s_event_budget = SIZE_MAX;
 static char s_out_path[1024];
@@ -311,6 +318,7 @@ static void heap_clear_locked(void) {
 }
 
 void slime_runtime_record_alloc(const void *ptr, uint64_t bytes) {
+    if (recording_full()) return;
     pthread_mutex_lock(&s_heap_mu);
     if (!s_rec_enabled || s_heap_invalid) goto done;
     heap_entry_t **slot = heap_slot(ptr);
@@ -349,6 +357,7 @@ done:
 }
 
 void slime_runtime_record_free(const void *ptr) {
+    if (recording_full()) return;
     pthread_mutex_lock(&s_heap_mu);
     if (s_rec_enabled && !s_heap_invalid) {
         heap_entry_t **slot = heap_slot(ptr);
@@ -379,6 +388,7 @@ void slime_runtime_record_free(const void *ptr) {
 /* Only successful, nonempty copies into Http.parse_request owned fields.
  * These are transfer bytes, not allocations, and must never be added to RSS. */
 void slime_runtime_record_http_copy(uint64_t bytes) {
+    if (recording_full()) return;
     pthread_mutex_lock(&s_heap_mu);
     if (s_rec_enabled && bytes) {
         for (size_t i = s_window_count; i > 0; --i) {
@@ -944,6 +954,11 @@ static void push_frame_locked(uint16_t kind, const json_buf *frame) {
             s_frame_full = 1;
             s_rec_complete = 0;
             strcpy(s_incomplete_reason, reason);
+            int ring = s_frames_len >= s_event_budget;
+            fprintf(stderr, "slime: recording incomplete, %s limit reached (%zu). "
+                    "Raise [limits] %s in --record-policy or SLIME_RECORD_POLICY.\n",
+                    ring ? "event" : "byte", ring ? s_event_budget : s_frame_budget,
+                    ring ? "max_ring_events" : "max_bytes");
         }
     }
     if (s_frame_full) {
@@ -961,6 +976,7 @@ static void push_frame_locked(uint16_t kind, const json_buf *frame) {
             s_rec_complete = 0;
             s_rec_dropped_events++;
             s_rec_dropped_bytes += (uint64_t)frame_bytes;
+            fputs("slime: recording incomplete, recorder allocation failed\n", stderr);
             strncpy(s_incomplete_reason, "recorder_oom", sizeof(s_incomplete_reason) - 1u);
             if (!frame->borrowed) free(frame->data);
             return;
@@ -2012,6 +2028,14 @@ static void on_store_event(void *ctx, const slime_store_record_event_t *ev) {
         || ev->event_kind == SLIME_EV_RECORD_GAP) {
         s_rec_failed = 1;
     }
+    if (recording_full()) {
+        /* After saturation count DB events and their frame headers. Do
+         * not fabricate a payload size for a snapshot never captured. */
+        s_rec_dropped_events++;
+        s_rec_dropped_bytes += 22u;
+        pthread_mutex_unlock(&s_rec_mu);
+        return;
+    }
     uint64_t seq = s_rec_seq;
     uint64_t ns = mono_ns();
     uint64_t handle = ev->stmt ? ev->stmt : (ev->tx ? ev->tx : ev->conn);
@@ -2099,7 +2123,7 @@ void slime_runtime_record_attach_db(uint64_t conn) {
     pthread_mutex_unlock(&s_rec_mu);
     if (enabled) {
         /* The connection was opened before we could install its callback. */
-        int rc = slime_store_v1_set_recorder(conn, on_store_event, NULL, 1024u * 1024u);
+        int rc = slime_store_v1_set_native_recorder(conn, on_store_event, NULL, 1024u * 1024u, recording_full);
         pthread_mutex_lock(&s_rec_mu);
         if (rc == SLIME_DB_OK) {
             emit_handle_event_locked(SLIME_EV_HANDLE_OPEN, "HandleOpen", conn, "native", "{\"handle_kind\":\"DbConn\"}");

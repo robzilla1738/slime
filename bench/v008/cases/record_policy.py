@@ -53,8 +53,16 @@ def check_event_limits(slime, binary, out):
         archive = out / f"ring-{name}.slimerun"
         policy = archive.with_suffix(".toml")
         policy.write_text('mode = "all"\n' if limit is None else f"[limits]\nmax_ring_events = {limit}\n")
-        with server(binary, archive.with_suffix(".db"), archive, policy) as port:
+        log = archive.with_suffix(".stderr")
+        with log.open("w") as stderr, server(binary, archive.with_suffix(".db"), archive,
+                                            policy, stderr=stderr) as port:
             assert post(port, 4101, REQUEST) == (201, receipt(4101))
+        warning = log.read_text()
+        if name in ("short", "zero"):
+            assert warning.count("recording incomplete") == 1
+            assert f"event limit reached ({limit})" in warning and "max_ring_events" in warning
+        else:
+            assert "recording incomplete" not in warning
         header, _ = inspect(archive)
         info = inspect_cli(slime, archive)
         count = len(info["timeline"])
@@ -208,10 +216,16 @@ def check(slime, out):
     for budget in (0, 4096):
         policy.write_text(f"[limits]\nmax_bytes = {budget}\n")
         archive = out / f"limit-{budget}.slimerun"
-        with server(binary, out / f"limit-{budget}.db", archive, policy) as port:
+        log = archive.with_suffix(".stderr")
+        with log.open("w") as stderr, server(binary, out / f"limit-{budget}.db", archive,
+                                            policy, stderr=stderr) as port:
             for key in (4101, 4102):
                 assert post(port, key, REQUEST) == (201, receipt(key))
         header, _ = inspect(archive)
+        warning = log.read_text()
+        assert warning.count("recording incomplete") == 1
+        assert f"byte limit reached ({budget})" in warning
+        assert "max_bytes" in warning and "--record-policy" in warning
         assert not header["complete"] and header["incomplete_reason"] == "byte_limit_exceeded"
         assert header["dropped_events"] and header["dropped_bytes"]
         raw = archive.read_bytes()

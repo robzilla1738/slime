@@ -288,6 +288,15 @@ typedef struct {
 
 typedef void (*slime_store_record_cb_t)(void *ctx, const slime_store_record_event_t *event);
 
+/* Native bridge opts into versioned row changes and a nonblocking budget probe.
+ * Standalone callback consumers continue to receive full SLMP v1 snapshots. */
+int slime_store_v1_set_native_recorder(
+    slime_store_handle_t conn_h,
+    slime_store_record_cb_t cb,
+    void *ctx,
+    size_t max_prestate_bytes,
+    bool (*full)(void)
+);
 int slime_store_v1_set_recorder(
     slime_store_handle_t conn,
     slime_store_record_cb_t cb,
