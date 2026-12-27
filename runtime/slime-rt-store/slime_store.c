@@ -429,7 +429,7 @@ struct v1_stmt {
     v1_stmt_t *prev;
 #ifdef SLIME_STORE_RECORDING
     str_list_t touched_tables;
-    char *sql_copy;
+    bool tables_incomplete;
     bool saw_ddl;
 #endif
 };
@@ -1080,7 +1080,8 @@ static bool str_list_contains(const str_list_t *list, const char *s) {
 }
 
 static bool str_list_add_unique(str_list_t *list, const char *s) {
-    if (!s || s[0] == '\0' || str_list_contains(list, s)) return true;
+    if (!s || s[0] == '\0') return false;
+    if (str_list_contains(list, s)) return true;
     if (list->count == list->cap) {
         size_t next = list->cap == 0u ? 4u : list->cap * 2u;
         char **grown = (char **)realloc(list->items, next * sizeof(char *));
@@ -1150,7 +1151,8 @@ static int slime_authorizer_cb(
     if (!conn || conn->in_prestate || !conn->preparing_stmt) return SQLITE_OK;
     if (action == SQLITE_READ || action == SQLITE_INSERT || action == SQLITE_UPDATE || action == SQLITE_DELETE) {
         if (arg1 && strncmp(arg1, "sqlite_", 7) != 0 && (!db_name || strcmp(db_name, "main") == 0)) {
-            str_list_add_unique(&conn->preparing_stmt->touched_tables, arg1);
+            if (!str_list_add_unique(&conn->preparing_stmt->touched_tables, arg1))
+                conn->preparing_stmt->tables_incomplete = true;
         }
     } else if (action == SQLITE_CREATE_TABLE || action == SQLITE_DROP_TABLE || action == SQLITE_ALTER_TABLE ||
                action == SQLITE_CREATE_INDEX || action == SQLITE_DROP_INDEX ||
@@ -1449,6 +1451,14 @@ static void capture_tx_commit_snapshot(v1_conn_t *conn, v1_tx_t *tx, byte_buf_t 
 
 static void capture_stmt_prestate(v1_conn_t *conn, v1_stmt_t *stmt) {
     if (!conn->recorder_cb || !conn->active_tx) return;
+    if (stmt->tables_incomplete) {
+        /* Never deny the application's SQL on a recorder allocation failure.
+         * Keep collecting any tables that were identified successfully. */
+        conn->active_tx->prestate_incomplete = true;
+        emit_event(conn, SLIME_STORE_EV_RECORD_GAP, 0u, conn->active_tx_h, stmt->self_h,
+                   SLIME_DB_OK, SQLITE_OK, 0u, true, conn->active_tx->schema_version, 0ULL, 0ULL,
+                   "prestate_tables_unavailable", NULL, 0u);
+    }
     for (size_t i = 0u; i < stmt->touched_tables.count; ++i) {
         capture_table_prestate(conn, conn->active_tx, stmt->touched_tables.items[i], stmt->saw_ddl);
     }
@@ -1685,8 +1695,6 @@ static int finalize_stmt_inner(v1_conn_t *conn, v1_stmt_t *stmt) {
     stmt_list_remove(conn, stmt);
 #ifdef SLIME_STORE_RECORDING
     str_list_free(&stmt->touched_tables);
-    free(stmt->sql_copy);
-    stmt->sql_copy = NULL;
 #endif
     return rc;
 }
@@ -2180,6 +2188,9 @@ int slime_store_v1_prepare(slime_store_handle_t conn_h, const char *sql, slime_s
     stmt->conn_h = conn_h;
     stmt->tx_h = conn->active_tx_h;
 #ifdef SLIME_STORE_RECORDING
+    /* The authorizer only observes tables at prepare time. A statement
+     * prepared before recording can outlive attachment of the recorder. */
+    stmt->tables_incomplete = !conn->recorder_cb;
     conn->preparing_stmt = stmt;
 #endif
     const char *tail = NULL;
@@ -2211,18 +2222,11 @@ int slime_store_v1_prepare(slime_store_handle_t conn_h, const char *sql, slime_s
         return SLIME_DB_ERR_INVALID_SQL;
     }
 
-#ifdef SLIME_STORE_RECORDING
-    size_t slen = strlen(sql);
-    stmt->sql_copy = (char *)malloc(slen + 1u);
-    if (stmt->sql_copy) memcpy(stmt->sql_copy, sql, slen + 1u);
-#endif
-
     rc = handle_alloc(HK_STMT, stmt, &stmt->self_h);
     if (rc != SLIME_DB_OK) {
         sqlite3_finalize(stmt->raw);
 #ifdef SLIME_STORE_RECORDING
         str_list_free(&stmt->touched_tables);
-        free(stmt->sql_copy);
 #endif
         free(stmt);
         pthread_mutex_unlock(&conn->mu);

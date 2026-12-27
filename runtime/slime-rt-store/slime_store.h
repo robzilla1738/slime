@@ -245,6 +245,10 @@ int slime_store_v1_canon_json(
  * unavailable or the complete batch cannot be written, a commit RecordGap
  * precedes an intent with no payload. TxOutcome still reports SQLite's result.
  *
+ * A statement prepared without an attached recorder remains executable.
+ * Using it in a recorded transaction emits a RecordGap because its tables
+ * were not observed at prepare time. Reprepare it to collect its prestate.
+ *
  * Prestate binary format (`SLIME_STORE_EV_TX_PRESTATE` payload):
  *   magic "SLMP" (4B)
  *   version u32 LE (1)

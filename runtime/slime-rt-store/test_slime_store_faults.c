@@ -566,6 +566,50 @@ static void test_commit_evidence(size_t limit, bool drop) {
     assert(slime_store_v1_close(conn) == SLIME_DB_OK);
 }
 
+static void check_table_discovery(void *ctx, const slime_store_record_event_t *ev) {
+    if (ev->event_kind == SLIME_STORE_EV_RECORD_GAP) {
+        assert(ev->incomplete && !strcmp(ev->detail, "prestate_tables_unavailable"));
+    }
+    if (ev->event_kind == SLIME_STORE_EV_TX_PRESTATE) assert(!strcmp(ev->detail, "a"));
+    on_record(ctx, ev);
+}
+
+static void test_table_discovery(void) {
+    slime_store_handle_t conn = 0, tx = 0, old = 0, current = 0, rows = 0;
+    assert(slime_store_v1_open(":memory:", 0, &conn) == SLIME_DB_OK);
+    assert(slime_store_v1_exec_sql(conn,
+        "CREATE TABLE a(n); CREATE TABLE \"\"(n); INSERT INTO \"\" VALUES(7);", 0, NULL) == SLIME_DB_OK);
+    const char *sql = "INSERT INTO a VALUES(1);";
+    assert(slime_store_v1_prepare(conn, sql, &old) == SLIME_DB_OK);
+    rec_log_t log = {0};
+    assert(slime_store_v1_set_recorder(conn, check_table_discovery, &log, 4096) == SLIME_DB_OK);
+    assert(slime_store_v1_prepare(conn, sql, &current) == SLIME_DB_OK);
+    for (unsigned i = 0; i < 4; ++i) {
+        log = (rec_log_t){0};
+        assert(slime_store_v1_begin_immediate(conn, 0, &tx) == SLIME_DB_OK);
+        if (i == 2) {
+            /* SQLite permits an empty table name. Its failed list insertion
+             * must leave a gap without losing the other table's evidence. */
+            assert(slime_store_v1_exec_sql(conn,
+                "INSERT INTO a SELECT n FROM \"\";", 0, NULL) == SLIME_DB_OK);
+        } else {
+            assert(slime_store_v1_stmt_exec(i == 3 ? current : old, 0, NULL) == SLIME_DB_OK);
+        }
+        assert(slime_store_v1_commit(tx) == SLIME_DB_OK);
+        assert(log.saw_record_gap == (i < 3) && log.saw_prestate == (i >= 2));
+        assert(log.outcomes[log.commit_outcome_idx] == SLIME_DB_OUTCOME_COMMITTED);
+    }
+    assert(slime_store_v1_finalize(old) == SLIME_DB_OK);
+    assert(slime_store_v1_finalize(current) == SLIME_DB_OK);
+    assert(slime_store_v1_prepare(conn, "SELECT sum(n) FROM a;", &current) == SLIME_DB_OK);
+    assert(slime_store_v1_query_owned(current, 0, &rows) == SLIME_DB_OK);
+    int64_t value;
+    assert(slime_store_v1_rows_cell_i64(rows, 0, 0, &value) == SLIME_DB_OK && value == 10);
+    assert(slime_store_v1_rows_free(rows) == SLIME_DB_OK);
+    assert(slime_store_v1_finalize(current) == SLIME_DB_OK);
+    assert(slime_store_v1_close(conn) == SLIME_DB_OK);
+}
+
 static void test_exec_sql_recording_and_gap(void) {
     slime_store_handle_t conn = 0, tx = 0;
     assert(slime_store_v1_open(":memory:", 0, &conn) == SLIME_DB_OK);
@@ -857,6 +901,7 @@ int main(int argc, char **argv) {
     test_commit_evidence(160, false);
     test_commit_evidence(0, false);
     test_commit_evidence(0, true);
+    test_table_discovery();
     test_exec_sql_recording_and_gap();
     test_concurrent_close_cleanup_and_cancel_interrupt();
     test_five_barrier_crash_reopen(argv[0]);
