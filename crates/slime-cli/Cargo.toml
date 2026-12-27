@@ -34,6 +34,7 @@ slime-lsp = { path = "../slime-lsp" }
 blake3 = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+rustix = { version = "1.1.7", features = ["net", "fs"] }
 nix = { version = "0.32", default-features = false, features = ["dir", "event", "resource"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]

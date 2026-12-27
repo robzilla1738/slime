@@ -91,8 +91,8 @@ fn refresh_fields(refresh: &Refresh) -> String {
     let mut fields = format!(r#""refresh_ms":{:.3}"#, ms(refresh.elapsed));
     if let Some(v) = &refresh.vnodes {
         fields.push_str(&format!(
-            r#","vnode_refresh":{{"changed":{},"identity_ms":{:.6},"acquire_ms":{:.6},"register_ms":{:.6}}}"#,
-            v.changed, ms(v.identity), ms(v.acquire), ms(v.register)
+            r#","vnode_refresh":{{"changed":{},"adopted":{},"identity_ms":{:.6},"acquire_ms":{:.6},"register_ms":{:.6}}}"#,
+            v.changed, v.adopted, ms(v.identity), ms(v.acquire), ms(v.register)
         ));
     }
     fields
@@ -191,6 +191,12 @@ pub(crate) fn run<P: Revision>(
         previous = None;
         if !incremental {
             notifications = (mode != Mode::Stdin).then(|| Notifications::new(program.inputs()));
+            #[cfg(target_os = "macos")]
+            if mode == Mode::Check {
+                if let Some(watcher) = &mut notifications {
+                    watcher.enable_editor_channel();
+                }
+            }
             // Error recovery bypasses Notifications::wait because the graph
             // may have changed. Give newly discovered inputs the same settling
             // interval before accepting the repair, including an empty suite.

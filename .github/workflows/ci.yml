@@ -298,6 +298,11 @@ jobs:
           node tools/build_showcase.mjs
           node --test apps/slime_editor/save.test.mjs apps/slime_editor/diagnostics.test.mjs
           node bench/v06/editor-save.mjs target/release/slime 40 2
+          node apps/slime_editor/build-descriptor.mjs
+          node bench/v008/editor/descriptor.test.mjs target/release/slime
+          node bench/v06/editor-save.mjs target/release/slime 40 2 --handoff > target/editor-handoff.jsonl
+          node bench/v008/editor/verify-save.mjs target/release/slime target/editor-handoff.jsonl --require-handoff
+          node bench/v008/editor/verify-save.test.mjs target/release/slime target/editor-handoff.jsonl
           node bench/v06/editor-buffer.mjs target/release/slime 40 2
           node bench/v06/editor-buffer.mjs target/release/slime 40 2 --combined
           node bench/v06/selection/asset-watch.mjs target/release/slime

@@ -34,6 +34,9 @@ impl VnodeReaders {
     }
 }
 
+#[path = "watch_descriptors.rs"]
+mod descriptors;
+
 const OPEN_WIDTH: usize = 4;
 type Replacement = (usize, Option<(u64, u64)>);
 
@@ -45,6 +48,7 @@ struct Entry {
 pub(crate) struct Notifications {
     pub(super) watcher: Option<Kqueue>,
     files: Vec<Entry>,
+    editor: bool,
 }
 
 fn registration(fd: i32, index: usize, flags: EvFlags) -> KEvent {
@@ -68,6 +72,7 @@ impl Notifications {
     pub(crate) fn new(inputs: &Inputs) -> Self {
         let mut notifications = Self {
             watcher: Kqueue::new().ok(),
+            editor: false,
             files: inputs
                 .files
                 .keys()
@@ -94,6 +99,10 @@ impl Notifications {
         )
     }
 
+    pub(crate) fn enable_editor_channel(&mut self) {
+        self.editor = descriptors::enabled();
+    }
+
     fn disable(&mut self) {
         self.watcher = None;
         self.files.clear();
@@ -103,11 +112,23 @@ impl Notifications {
         &self,
         inputs: &Inputs,
         group: &[Replacement],
+        offers: &[Arc<SourceHandle>],
     ) -> [Option<Arc<SourceHandle>>; OPEN_WIDTH] {
         let files = &self.files;
         let acquire = |&(index, current): &Replacement| {
             let id = current?;
             let path = &files[index].path;
+            if !offers.is_empty()
+                && inputs.patchable.contains_key(path)
+                && !inputs.assets.contains_key(path)
+            {
+                if let Some(handle) = descriptors::matching(offers, path, id) {
+                    if let Some(slot) = inputs.handles.get(path) {
+                        *slot.lock().ok()? = Arc::clone(&handle);
+                    }
+                    return Some(handle);
+                }
+            }
             // The scan just resolved this path. A new descriptor must
             // still match that identity, and every read checks it again.
             if let Some(slot) = inputs.handles.get(path) {
@@ -155,11 +176,22 @@ impl Notifications {
         stats.identity = scan.elapsed();
         stats.changed = changes.len();
 
+        // Offers are advisory. Read only when the scan observed a replacement,
+        // before locking any resident readers. Stale or unused offers drop here.
+        let offers = if self.editor && !changes.is_empty() {
+            let start = Instant::now();
+            let handles = descriptors::drain();
+            stats.acquire += start.elapsed();
+            handles
+        } else {
+            Vec::new()
+        };
+
         // Independent replacements can block on the first open. Keep the
         // single-save path inline and bound extra descriptors and workers.
         for group in changes.chunks(OPEN_WIDTH) {
             let start = Instant::now();
-            let handles = self.acquire(inputs, group);
+            let handles = self.acquire(inputs, group, &offers);
             stats.acquire += start.elapsed();
             let register = Instant::now();
             for (&(index, _), handle) in group.iter().zip(handles) {
@@ -169,6 +201,9 @@ impl Notifications {
                     let _ = queue.kevent(&[remove], &mut [], None);
                 }
                 let Some(handle) = handle else { continue };
+                if offers.iter().any(|offer| Arc::ptr_eq(offer, &handle)) {
+                    stats.adopted += 1;
+                }
                 let add = registration(
                     handle.file.as_raw_fd(),
                     index,

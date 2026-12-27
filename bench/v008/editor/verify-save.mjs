@@ -25,7 +25,12 @@ export function verify(lines, compiler) {
   assert.equal(header.compiler, compiler);
   assert.equal(header.driver, digest(read("../../v06/editor-save.mjs")));
   assert.equal(header.editor, digest(read("../../../apps/slime_editor/server.mjs")));
-  const {n, rounds} = header;
+  const {n, rounds, handoff} = header;
+  assert.equal(typeof handoff, "boolean");
+  if (handoff) assert.equal(header.platform, "darwin");
+  assert.equal(header.launcherHash, handoff ? digest(read("../../../apps/slime_editor/watch.mjs")) : null);
+  assert.equal(header.bridge, handoff ? digest(read("../../../target/slime_editor/descriptor.node")) : null);
+  let adopted = 0;
   assert([40, 1000].includes(n) && Number.isSafeInteger(rounds) && rounds > 0);
   assert.equal(lines.length, rounds * 5 + 2);
   duration(header.startupMs);
@@ -54,7 +59,7 @@ export function verify(lines, compiler) {
     duration(row.httpMs);
     if (kind === "identical") {
       assert.equal(row.ms, row.httpMs);
-      for (const key of ["generation", "observed", "checkMs", "incremental", "wakeup", "phasesMs", "refreshedPaths"])
+      for (const key of ["generation", "observed", "checkMs", "incremental", "wakeup", "phasesMs", "refreshedPaths", "adopted"])
         assert(!Object.hasOwn(row, key));
     } else {
       assert.equal(row.generation, ++generation);
@@ -66,8 +71,11 @@ export function verify(lines, compiler) {
       if (row.incremental) incremental++;
       const p = row.phasesMs;
       for (const phase of ["settle", "refresh", "patch", "execute", "reconcile"]) duration(p[phase]);
+      if (!Object.hasOwn(row, "refreshedPaths")) assert(!Object.hasOwn(row, "adopted"));
       if (Object.hasOwn(row, "refreshedPaths")) {
         assert(Number.isSafeInteger(row.refreshedPaths) && row.refreshedPaths >= 0);
+        assert(row.adopted === 0 || (handoff && row.adopted === 1 && row.refreshedPaths >= 1));
+        adopted += row.adopted;
         assert(duration(p.identity) + duration(p.acquire) + duration(p.register) <= p.refresh + .001);
       }
     }
@@ -81,14 +89,19 @@ export function verify(lines, compiler) {
   assert.equal(summary.staleConflicts, 1);
   for (const [kind, values] of Object.entries(timings)) assert.deepEqual(summary[kind], stats(values));
   return {n, rounds, compiler, saves: summary.saves, comment: summary.comment, leaf: summary.leaf,
-    withinBudget: n === 1000 && rounds >= 50 ? summary.comment.p95 <= 20 && summary.leaf.p95 <= 30 : null};
+    handoff, adopted, withinBudget: n === 1000 && rounds >= 50 ? summary.comment.p95 <= 20 && summary.leaf.p95 <= 30 : null};
 }
 
 if (import.meta.main) {
-  const [binary, log, ...extra] = process.argv.slice(2);
-  assert(binary && log && !extra.length, "usage: node verify-save.mjs COMPILER LOG");
+  const [binary, log, option, ...extra] = process.argv.slice(2);
+  assert(binary && log && !extra.length && (option === undefined || option === "--require-handoff"),
+    "usage: node verify-save.mjs COMPILER LOG [--require-handoff]");
   const lines = readFileSync(log, "utf8").trimEnd().split("\n").map(line => JSON.parse(line));
   const report = verify(lines, digest(readFileSync(binary)));
+  if (option === "--require-handoff") {
+    assert(report.handoff && report.adopted === 4 * report.rounds,
+      "not every changed file was acquired via its editor descriptor");
+  }
   console.log(JSON.stringify(report));
   if (report.withinBudget === false) process.exitCode = 1;
 }

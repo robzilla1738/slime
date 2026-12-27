@@ -12,10 +12,13 @@ import {digest, materialize} from "./f100/fixture.mjs";
 import {sources} from "./f100/pin.mjs";
 import {trace} from "./f100/trace.mjs";
 
-const [binary, size = "1000", rounds = "50", ...extra] = process.argv.slice(2);
+const args = process.argv.slice(2);
+const handoff = args.at(-1) === "--handoff";
+if (handoff) args.pop();
+const [binary, size = "1000", rounds = "50", ...extra] = args;
 const n = Number(size), count = Number(rounds);
 assert(binary && [40, 1000].includes(n) && Number.isSafeInteger(count) && count > 0 && !extra.length,
-  "usage: node bench/v06/editor-save.mjs COMPILER [40|1000] [ROUNDS]");
+  "usage: node bench/v06/editor-save.mjs COMPILER [40|1000] [ROUNDS] [--handoff]");
 const bin = resolve(binary);
 const compiler = digest(readFileSync(bin));
 const server = fileURLToPath(new URL("../../apps/slime_editor/server.mjs", import.meta.url));
@@ -43,9 +46,14 @@ for (const step of [baseline, comment, fault, repair]) {
 }
 materialize(live, baseline.files);
 
+const launcher = new URL("../../apps/slime_editor/watch.mjs", import.meta.url);
+const transport = handoff ? await import(launcher) : null;
+const launcherHash = handoff ? digest(readFileSync(launcher)) : null;
+const bridge = handoff ? digest(readFileSync(transport.bridge)) : null;
+const link = transport?.channel();
 const children = [];
 function start(command, args, options) {
-  const child = spawn(command, args, {...options, stdio: ["ignore", "pipe", "inherit"]});
+  const child = spawn(command, args, {stdio: ["ignore", "pipe", "inherit"], ...options});
   children.push({child, closed: once(child, "close")});
   return createInterface({input: child.stdout})[Symbol.asyncIterator]();
 }
@@ -74,7 +82,9 @@ async function stopChildren() {
 
 try {
   // Do not use fork(): the editor enables per-request accounting with IPC.
-  const messages = start(process.execPath, [server, live], buildOptions(live));
+  const editorOptions = buildOptions(live);
+  if (link) editorOptions.stdio = link.editor;
+  const messages = start(process.execPath, [server, live, ...(link ? ["--offer-fd3", bin] : [])], editorOptions);
   assert.match(await line(messages.next(), "editor banner"), /^Slime editor • /);
   const address = await line(messages.next(), "editor address");
   assert.match(address, /^http:\/\/127\.0\.0\.1:\d+\/$/);
@@ -101,7 +111,13 @@ try {
   }
 
   const started = performance.now();
-  const events = start(bin, ["check", ".", "--watch", "--offline", "--json"], buildOptions(live));
+  const watcherOptions = buildOptions(live);
+  if (link) {
+    watcherOptions.stdio = link.watcher;
+    watcherOptions.env.SLIME_WATCH_DESCRIPTORS = "1";
+  }
+  const events = start(bin, ["check", ".", "--watch", "--offline", "--json"], watcherOptions);
+  link?.close();
   let pending = events.next();
   let generation = 0;
   const revisions = new Map();
@@ -131,12 +147,12 @@ try {
       assert(identity_ms + acquire_ms + register_ms <= phases.refresh + .001);
       Object.assign(phases, {identity: identity_ms, acquire: acquire_ms, register: register_ms});
     }
-    return {elapsed, phases, replacements: event.vnode_refresh?.changed, incremental: !!event.incremental, wakeup: event.wakeup, revision: event.revision};
+    return {elapsed, phases, adopted: event.vnode_refresh?.adopted, replacements: event.vnode_refresh?.changed, incremental: !!event.incremental, wakeup: event.wakeup, revision: event.revision};
   }
 
   const initialCheck = await check(baseline, started);
   console.log(JSON.stringify({
-    compiler, editor, driver: digest(readFileSync(import.meta.filename)),
+    compiler, editor, handoff, bridge, launcherHash, driver: digest(readFileSync(import.meta.filename)),
     platform: process.platform, arch: process.arch, n, rounds: count, startRevision: baseline.id,
     startupMs: initialCheck.elapsed, startupObserved: initialCheck.revision,
   }));
@@ -170,7 +186,7 @@ try {
     console.log(JSON.stringify({
       round, kind, edit: step.name, source: step.id, generation: observed ? generation : undefined,
       version, observed: observed?.revision, incremental: observed?.incremental, wakeup: observed?.wakeup,
-      ms, httpMs: response.elapsed, checkMs: observed?.elapsed, phasesMs: observed?.phases, refreshedPaths: observed?.replacements,
+      adopted: observed?.adopted, ms, httpMs: response.elapsed, checkMs: observed?.elapsed, phasesMs: observed?.phases, refreshedPaths: observed?.replacements,
     }));
   }
 
@@ -234,6 +250,10 @@ try {
   }
   assert.equal(Object.keys(coldRevisions).length, revisions.size);
   assert.equal(readFileSync(join(live, leaf), "utf8"), baseText);
+  if (handoff) {
+    assert.equal(digest(readFileSync(transport.bridge)), bridge);
+    assert.equal(digest(readFileSync(launcher)), launcherHash);
+  }
   assert.equal(digest(readFileSync(bin)), compiler, "compiler changed during run");
   assert.equal(digest(readFileSync(server)), editor, "editor changed during run");
   const summary = Object.fromEntries(Object.entries(times).map(([kind, values]) => {
@@ -245,5 +265,6 @@ try {
   console.log(JSON.stringify({verified: timedGenerations, saves, repeated, staleConflicts: 1, wakeups, incremental,
     controls: {diagnostic: diagnostics[0].code, recovered: true, coldRevisions}, ...summary}));
 } finally {
+  link?.close();
   await stopChildren();
 }

@@ -4,6 +4,7 @@ import {spawn} from "node:child_process";
 import {createHash, randomUUID} from "node:crypto";
 import {accessSync, constants, closeSync, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, readSync,
   readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync} from "node:fs";
+import {createRequire} from "node:module";
 import {createServer} from "node:http";
 import {basename, dirname, join, resolve} from "node:path";
 import {pathToFileURL} from "node:url";
@@ -11,7 +12,10 @@ import {gzipSync, brotliCompressSync} from "node:zlib";
 
 const here = import.meta.dirname;
 const build = resolve(here, "../../target/slime_editor");
-const slime = resolve(here, "../../target/release/slime");
+// Only the trusted local launcher can supply this private inherited channel.
+const offers = process.argv[3] === "--offer-fd3";
+const slime = offers ? resolve(process.argv[4]) : resolve(here, "../../target/release/slime");
+const transport = offers ? createRequire(import.meta.url)(join(build, "descriptor.node")) : null;
 const limit = 256 * 1024;
 const utf8 = new TextDecoder("utf-8", {fatal:true, ignoreBOM:true});
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
@@ -126,6 +130,10 @@ function save(path, previous, text) {
         || !readBytes(fd, entry.size).equals(bytes)) {
       throw new Problem(409, "Staging file changed during save. Copy your edits before reopening.");
     }
+    // Queue before rename triggers the vnode event. A missed offer only
+    // costs an open. Even a failed rename cannot make the watcher accept
+    // bytes from a staging file that does not match the watched path.
+    transport?.offer(3,fd);
     renameSync(stage,path);
     const old = published;
     published = {path, fd};
@@ -351,5 +359,5 @@ function start(root) {
   });
 }
 
-if (process.argv.length !== 3) throw Error("Usage: node apps/slime_editor/server.mjs <trusted project directory>");
+if (process.argv.length !== (offers ? 5 : 3)) throw Error("Usage: node apps/slime_editor/server.mjs <trusted project directory>");
 start(realpathSync(process.argv[2]));

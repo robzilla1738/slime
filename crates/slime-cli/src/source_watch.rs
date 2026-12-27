@@ -470,6 +470,7 @@ pub(crate) struct Refresh {
 #[derive(Default)]
 pub(crate) struct VnodeRefresh {
     pub changed: usize,
+    pub adopted: usize,
     pub identity: Duration,
     pub acquire: Duration,
     pub register: Duration,

@@ -9,6 +9,8 @@ const lines = readFileSync(log, "utf8").trimEnd().split("\n").map(line => JSON.p
 const compiler = digest(readFileSync(binary));
 verify(lines, compiler);
 const changes = {
+  wrongTransport: rows => { rows[0].handoff = !rows[0].handoff; },
+  impossibleAdoption: rows => { rows[1].adopted = 2; },
   missingEdit: rows => rows.splice(2, 1),
   staleRevision: rows => { rows[1].observed = rows[0].startupObserved; },
   staleFile: rows => { rows[3].version = rows[1].version; },
