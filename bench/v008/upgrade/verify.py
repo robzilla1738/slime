@@ -4,9 +4,11 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import tomllib
 
@@ -31,28 +33,116 @@ def run(*argv, code=0, **kwargs):
     return result
 
 
-def install(source, version, work):
+def verify_payload(prefix, version, manifest_digest):
+    """Cover exactly the Slime payload, independent of order in historical manifests."""
+    manifest = prefix / "SHA256SUMS"
+    if manifest.is_symlink() or digest(manifest) != manifest_digest:
+        raise ValueError("installed manifest differs from supplied toolchain")
+    listed = {}
+    for line in manifest.read_text().splitlines():
+        match = re.fullmatch(r"([0-9a-fA-F]{64}) [ *]\./([^\\]+)", line)
+        if not match or match[2] in listed:
+            raise ValueError(f"invalid or duplicate manifest entry {line!r}")
+        listed[match[2]] = match[1].lower()
+
+    # Distribution staging owns these paths only. User links and other
+    # programs in the parent bin and share directories are outside the test.
+    for name in ("bin", "share", "share/slime"):
+        if (prefix / name).is_symlink() or not (prefix / name).is_dir():
+            raise ValueError(f"expected installed directory {name}")
+    files = {}
+    for path in (prefix / "bin/slime", prefix / "LICENSE", *(prefix / "share/slime").rglob("*")):
+        if path.is_symlink() or not (path.is_file() or path.is_dir()):
+            raise ValueError(f"expected ordinary installed member {path}")
+        if path.is_file():
+            files[path.relative_to(prefix).as_posix()] = digest(path)
+    if files != listed:
+        changed = min(name for name in files.keys() | listed.keys() if files.get(name) != listed.get(name))
+        raise ValueError(f"installed manifest mismatch at {changed}")
+    required = ["bin/slime", "LICENSE", "share/slime/skills/slime/SKILL.md",
+                "share/slime/runtime/slime-rt-record/slime_record.c"]
+    if version == "0.0.8":
+        required.extend(["share/slime/lib/libslime_net_ffi.a",
+                         "share/slime/runtime/slime-rt-record/slime_runtime_record.c"])
+    for name in required:
+        if name not in files or not (prefix / name).stat().st_size:
+            raise ValueError(f"missing or empty installed member {name}")
+    if not os.access(prefix / "bin/slime", os.X_OK):
+        raise ValueError("installed bin/slime is not executable")
+    return len(files)
+
+
+def host_target():
+    machine = os.uname()
+    system = {"Linux": "linux", "Darwin": "macos"}[machine.sysname]
+    architecture = "arm64" if machine.machine == "aarch64" else machine.machine
+    return f"{system}-{architecture}"
+
+
+def recorded_v007():
+    record = json.loads((ROOT / "bench/v007/packaging_audit.json").read_bytes())
+    target = host_target().replace("-", "_")
+    return record["platforms"].get(target, {}).get("toolchain_archive")
+
+
+def archive_identity(source, version):
+    # Older archives predate normalized metadata and sorted Python manifests.
+    # Bind the precise archive and its original manifest without imposing the
+    # 0.0.8 archiver format on them.
+    root = f"slime-{version}-{host_target()}"
+    if source.name != root + ".tar.gz":
+        raise ValueError(f"expected toolchain {root}.tar.gz")
+    actual = digest(source)
+    if source.with_name(source.name + ".sha256").read_text().split() != [actual, source.name]:
+        raise ValueError("supplied archive checksum mismatch")
+    with tarfile.open(source, "r:gz") as archive:
+        entries = [entry for entry in archive if entry.name == root + "/SHA256SUMS"]
+        if len(entries) != 1 or not entries[0].isfile():
+            raise ValueError("missing or duplicate archive manifest")
+        with archive.extractfile(entries[0]) as file:
+            return actual, sha256(file.read()).hexdigest()
+
+
+def install(source, version, work, *, require_release=False):
     prefix = work / version
     actual = None
+    pin = recorded_v007() if version == "0.0.7" else None
+    if require_release and (not pin or source.is_dir()):
+        raise ValueError("the recorded 0.0.7 release archive is required")
     if source.is_dir():
-        # A previous install may include a bin-links directory pointing at a live prefix.
-        for name in ("bin", "share"):
-            shutil.copytree(source / name, prefix / name)
+        manifest = digest(source / "SHA256SUMS")
+        verify_payload(source, version, manifest)
+        (prefix / "bin").mkdir(parents=True)
+        shutil.copy2(source / "bin/slime", prefix / "bin")
+        shutil.copytree(source / "share/slime", prefix / "share/slime")
         for name in ("LICENSE", "SHA256SUMS"):
             shutil.copy2(source / name, prefix)
     else:
-        actual = digest(source)
-        assert source.with_name(source.name + ".sha256").read_text().split() == [actual, source.name]
+        actual, manifest = archive_identity(source, version)
+        if require_release and (source.name != pin["file"] or actual != pin["sha256"]):
+            raise ValueError("0.0.7 archive differs from the recorded release")
         env = dict(os.environ, SLIME_VERSION=version, SLIME_DOWNLOAD_BASE=source.parent.as_uri(),
                    SLIME_INSTALL_DIR=str(prefix), SLIME_BIN_DIR=str(work / f"links-{version}"))
         output = run("sh", ROOT / "tools/dist/install.sh", env=env)
-        assert source.as_uri() in output.stdout, output
-        assert (work / f"links-{version}/slime").resolve() == prefix / "bin/slime"
+        downloads = [line for line in output.stdout.splitlines() if line.startswith("Downloading ")]
+        assert downloads == [f"Downloading {source.as_uri()} ..."], output
+        link = work / f"links-{version}/slime"
+        assert link.is_symlink() and link.resolve(strict=True) == prefix / "bin/slime"
+    members = verify_payload(prefix, version, manifest)
     run("shasum", "-a", "256", "--check", "--quiet", "SHA256SUMS", cwd=prefix)
     cli = prefix / "bin/slime"
+    installed = digest(cli)
+    recorded = {}
+    if pin:
+        recorded["matches_v007_archive"] = actual == pin["sha256"] if actual else None
+        recorded["matches_v007_install"] = (
+            installed == pin["installed_binary_sha256"] and manifest == pin["files_sha256"]
+        )
+        if require_release and not recorded["matches_v007_install"]:
+            raise ValueError("0.0.7 installed bytes differ from the recorded release")
     assert run(cli, "--version").stdout.strip() == "slime " + version
-    print(json.dumps(dict(version=version, archive=actual,
-                          installed_sha256=digest(cli), manifest_sha256=digest(prefix / "SHA256SUMS"))))
+    print(json.dumps(dict(version=version, archive=actual, members=members,
+                          installed_sha256=installed, manifest_sha256=manifest, **recorded)))
     return cli
 
 
@@ -169,8 +259,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("v006", "v007", "candidate"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--require-v007-release", action="store_true",
+                        help="require the original recorded 0.0.7 archive and installed bytes")
     args = parser.parse_args()
-    sources = [path.resolve(strict=True) for path in vars(args).values()]
+    sources = [path.resolve(strict=True) for path in (args.v006, args.v007, args.candidate)]
     work = Path(tempfile.mkdtemp(prefix="slime-archive-upgrade-")).resolve()
     print(work)
     os.chdir(work)
@@ -179,7 +271,9 @@ def main():
     os.environ.update(HOME=str(work), TMPDIR=str(work), PATH=path,
                       RUSTUP_AUTO_INSTALL="0", CARGO_NET_OFFLINE="true")
     versions = ("0.0.6", "0.0.7", "0.0.8")
-    compilers = {version: install(source, version, work) for version, source in zip(versions, sources)}
+    compilers = {version: install(source, version, work,
+                                  require_release=args.require_v007_release and version == "0.0.7")
+                 for version, source in zip(versions, sources, strict=True)}
     old, previous, current = compilers.values()
     package_upgrade(compilers, work)
     verify_legacy(previous, current, legacy(old, work))

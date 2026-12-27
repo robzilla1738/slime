@@ -43,6 +43,21 @@ echo "Downloading ${BASE_URL}/${archive} ..."
 curl -fsSL "${BASE_URL}/${archive}" -o "${tmp}/${archive}"
 curl -fsSL "${BASE_URL}/${archive}.sha256" -o "${tmp}/${archive}.sha256"
 
+# A general checksum reader checks whichever names a list supplies. Require
+# one entry for the downloaded file, including the exact version and target.
+if ! awk -v archive="$archive" '
+    NR != 1 || NF != 2 { exit 1 }
+    {
+        name = $2
+        sub(/^\*/, "", name)
+        sub(/^\.\//, "", name)
+        if (name != archive) exit 1
+    }
+    END { if (NR != 1) exit 1 }
+' "${tmp}/${archive}.sha256"; then
+  echo "Expected one checksum for $archive" >&2
+  exit 1
+fi
 if command -v sha256sum >/dev/null 2>&1; then
   (cd "$tmp" && sha256sum -c "${archive}.sha256")
 elif command -v shasum >/dev/null 2>&1; then

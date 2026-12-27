@@ -15,7 +15,10 @@ python3 -Bu bench/v008/upgrade/verify.py \
 
 Each argument accepts a toolchain tarball with its adjacent `.sha256` file
 or an extracted prefix containing `bin/slime`, `share`, `LICENSE` and
-`SHA256SUMS`. The harness copies extracted prefixes without user links.
+`SHA256SUMS`. The harness checks every file under `share/slime` plus
+`bin/slime` and `LICENSE` against the original manifest. It rejects missing,
+unlisted, changed or linked payload files. Unrelated tools and user links
+outside those paths stay in the source prefix.
 A copied prefix exercises installed contents only. It cannot verify the
 original compressed archive or its installer.
 
@@ -24,6 +27,19 @@ compiler must reject a stale locked check with E0221, preserve the lock,
 then regenerate it on an explicit offline build. The test compares the
 package records across versions and checks the original compiler against
 each relocated snapshot.
+
+For the original 0.0.7 archive gate, add `--require-v007-release`. This
+requires the matching macOS ARM64 or Linux x86-64 tarball and checks the
+download, installed compiler and manifest against the
+[recorded release](../../v007/packaging_audit.json). A fresh local rebuild
+with the same version can exercise compatibility without that flag.
+`matches_v007_archive` is null for a copied prefix. Other versions still
+need independent artifact provenance. An adjacent checksum alone cannot
+identify a published release.
+
+Run `python3 -B bench/v008/upgrade/test_install.py` for the small local
+fixtures. They test the actual shell installer with synthetic files and
+a version-printing script. They provide no compiler compatibility result.
 
 ## Recording provenance
 

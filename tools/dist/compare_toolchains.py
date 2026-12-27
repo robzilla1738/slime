@@ -6,6 +6,7 @@ import io
 import json
 import re
 import tarfile
+import tomllib
 import zlib
 from pathlib import Path, PurePosixPath
 
@@ -79,7 +80,31 @@ def inspect(path, profile):
     return report, {key: (mode, files.get(key)) for key, mode in modes.items()}
 
 
-def compare(standard, compact):
+def dispatch_sources(checkout, payload):
+    """Check the installed example against the same source list used by staging."""
+    listed = (checkout / "apps/dispatch/example.files").read_text().splitlines()
+    if not listed or len(set(listed)) != len(listed):
+        raise ValueError("empty or duplicate Dispatch source list")
+    expected = {}
+    for name in listed:
+        rel = PurePosixPath(name)
+        if (not name.startswith(("apps/dispatch/", "packages/dispatch_score/"))
+                or str(rel) != name or ".." in rel.parts):
+            raise ValueError(f"unexpected Dispatch source {name!r}")
+        path = checkout / name
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"missing Dispatch source {name}")
+        mode = 0o755 if path.stat().st_mode & 0o111 else 0o644
+        expected["share/slime/" + name] = (mode, hashlib.sha256(path.read_bytes()).hexdigest())
+    actual = {key: value for key, value in payload.items() if value[1] is not None
+              and key.startswith(("share/slime/apps/dispatch/", "share/slime/packages/dispatch_score/"))}
+    for key in sorted(expected.keys() | actual.keys()):
+        if actual.get(key) != expected.get(key):
+            raise ValueError(f"Dispatch checkout mismatch at {key}")
+    return len(expected)
+
+
+def compare(standard, compact, *, checkout=None):
     if standard.name != compact.name:
         raise ValueError("toolchain filenames must match")
     normal, before = inspect(standard, "standard")
@@ -96,16 +121,23 @@ def compare(standard, compact):
         raise ValueError("compact payload differs\n" + "\n".join(changes))
     if small["compiler_bytes"] >= normal["compiler_bytes"]:
         raise ValueError("compact installed compiler is not smaller")
-    return dict(name=standard.name, standard=normal, compact=small, members=len(before),
-                identical_payload_files=sum(digest is not None for _, digest in before.values()))
+    report = dict(name=standard.name, standard=normal, compact=small, members=len(before),
+                  identical_payload_files=sum(digest is not None for _, digest in before.values()))
+    if checkout is not None:
+        version = tomllib.loads((checkout / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+        if not re.fullmatch(r"slime-" + re.escape(version) + r"-(linux|macos)-(arm64|x86_64)\.tar\.gz", standard.name):
+            raise ValueError("archive version differs from checkout")
+        report["dispatch_checkout_files"] = dispatch_sources(checkout, before)
+    return report
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("standard", type=Path)
     parser.add_argument("compact", type=Path)
+    parser.add_argument("--checkout", type=Path, help="also match version and all installed Dispatch sources")
     args = parser.parse_args()
     try:
-        print(json.dumps(compare(args.standard, args.compact), indent=2))
+        print(json.dumps(compare(args.standard, args.compact, checkout=args.checkout), indent=2))
     except (ValueError, OSError, EOFError, tarfile.TarError, zlib.error) as error:
         parser.exit(1, f"toolchain comparison failed: {error}\n")

@@ -13,12 +13,14 @@ MODULE = "share/slime/demo.slime"
 
 
 def package(folder, compiler=b"small", *, omit=None, data=b"source", mode=0o644,
-            stale=False, extra=None):
+            stale=False, extra=None, dispatch=None):
     folder.mkdir(exist_ok=True)
     path = folder / f"{ROOT}.tar.gz"
     files = {key: b"example" for key in REQUIRED - {MANIFEST}}
     files[COMPILER] = compiler
     files[MODULE] = data
+    if dispatch:
+        files.update({"share/slime/" + key: value for key, value in dispatch.items()})
     if omit:
         del files[omit]
     manifest = "".join(f"{hashlib.sha256(files[key]).hexdigest()}  ./{key}\n"
@@ -58,6 +60,36 @@ class Comparison(unittest.TestCase):
         self.assertEqual(report["standard"]["compiler_bytes"], 8)
         self.assertEqual(report["compact"]["compiler_sha256"], hashlib.sha256(b"small").hexdigest())
         self.assertEqual(report["identical_payload_files"], len(REQUIRED) - 1)
+
+    def test_common_drift_against_checkout(self):
+        checkout = self.compact.parent / "checkout"
+        client = "apps/dispatch/start.sh"
+        score = "packages/dispatch_score/src/lib.slime"
+        sources = {client: b"launch", score: b"rule"}
+        for name, data in sources.items():
+            path = checkout / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        (checkout / "apps/dispatch/example.files").write_text(f"{client}\n{score}\n")
+        cargo = checkout / "Cargo.toml"
+        cargo.write_text('[workspace.package]\nversion="0.0.8"\n')
+
+        def pair(payload):
+            normal = package(self.standard.parent, b"standard", dispatch=payload)
+            small = package(self.compact, dispatch=payload)
+            return compare(normal, small, checkout=checkout)
+
+        self.assertEqual(pair(sources)["dispatch_checkout_files"], 2)
+        for data in [{client: b"launch"}, {client: b"launch", score: b"old"},
+                     {**sources, "apps/dispatch/stale": b"leftover"}]:
+            with self.subTest(data=data), self.assertRaisesRegex(ValueError, "Dispatch checkout"):
+                pair(data)
+        (checkout / client).chmod(0o755)
+        with self.assertRaisesRegex(ValueError, "Dispatch checkout"):
+            pair(sources)
+        cargo.write_text('[workspace.package]\nversion="0.0.9"\n')
+        with self.assertRaisesRegex(ValueError, "archive version"):
+            pair(sources)
 
     def test_payload_drift_even_when_both_manifests_pass(self):
         for changes, reason in [({"omit": MODULE}, "missing"), ({"data": b"modified"}, "changed"),

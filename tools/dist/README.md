@@ -68,12 +68,16 @@ filename for both profiles. Run these from the same source revision.
 ```fish
 env SLIME_DIST_OUT=dist/standard bash tools/dist/package_toolchain.sh --verify-preview
 env SLIME_DIST_OUT=dist/compact bash tools/dist/package_toolchain.sh --compact --verify-preview
-python3 -B tools/dist/compare_toolchains.py dist/standard/slime-*.tar.gz dist/compact/slime-*.tar.gz
+python3 -B tools/dist/compare_toolchains.py --checkout . dist/standard/slime-*.tar.gz dist/compact/slime-*.tar.gz
 ```
 
 The comparison reads both archives without executing them. It checks
 the checksum sidecars, manifests, modes and identical runtime payloads.
-The compiler and its manifest may differ. Use the preview checks above
+The compiler and its manifest may differ. With `--checkout .` it also checks
+the workspace version and matches the mode and content of each staged
+Dispatch file against `apps/dispatch/example.files` and its source. This
+catches equally stale examples in both profiles. Omit this option only for
+a payload comparison independent of a checkout. Use the preview checks above
 for behavior. On Linux the compact build also needs `libdeflate-dev`.
 
 To retain the archive for `tools/dist/install.sh`, set `SLIME_DIST_OUT` to
