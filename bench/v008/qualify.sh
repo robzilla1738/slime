@@ -38,6 +38,7 @@ python3 -B tools/dist/test_compare_toolchains.py
 python3 -B bench/v008/upgrade/test_install.py
 python3 -B bench/v008/verify/test_report.py
 python3 -B bench/v008/verify/test_receipt.py
+python3 -B bench/v008/verify/test_local.py
 python3 -B bench/v008/verify/test_controls.py
 python3 -B bench/v008/agents/test_trial.py
 python3 -B bench/v008/ci/test_audit.py

@@ -5,6 +5,10 @@
 """Boundary controls for independently audited resource reports."""
 from copy import deepcopy
 import unittest
+from unittest.mock import patch
+import json
+
+import audit
 
 import compare
 
@@ -29,6 +33,19 @@ class Delta(unittest.TestCase):
         self.assertEqual(result["native_section_delta_bytes"], {"text": 51})
         self.b["summary"]["metrics"]["native_download_bytes"] += 1
         self.assertEqual(compare.compare(self.a, self.b, self.pin)["verdict"], "REVIEW")
+
+    def test_resource_verdict_must_match_the_recomputed_summary(self):
+        summary = {"verdict": "FAIL", "observations": 1}
+        report = {"build": {}, "run": {}, "verdict": "FAIL", "summary": summary.copy()}
+        with patch.object(audit.ledger, "evaluate", return_value=summary):
+            self.assertEqual(audit.check_summary(report), summary)
+            with self.assertRaisesRegex(AssertionError, "verdict"):
+                audit.check_summary(dict(report, verdict="PASS"))
+            report["summary"]["observations"] = True
+            with self.assertRaisesRegex(AssertionError, "summary"):
+                audit.check_summary(report)
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            json.loads('{"run":{"cpu":1,"cpu":2}}', object_pairs_hook=audit.unique)
 
     def test_static_sqlite(self):
         ledger = compare.ledger

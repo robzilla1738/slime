@@ -28,12 +28,29 @@ def verify_file(path, row):
     )
 
 
-def audit(out):
-    evidence = json.loads((out / "report.json").read_text())
+def unique(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate resource evidence field")
+    return obj
+
+
+def check_summary(evidence):
+    summary = ledger.evaluate(evidence["build"], evidence["run"])
+    assert evidence["verdict"] == summary["verdict"], "verdict disagrees with measurements"
+    assert json.dumps(evidence["summary"], sort_keys=True, allow_nan=False) == json.dumps(
+        summary, sort_keys=True, allow_nan=False
+    ), "resource summary differs from measurements"
+    return summary
+
+
+def verify_evidence(out):
+    if not __debug__:
+        raise RuntimeError("audit requires assertions")
+    evidence = json.loads((out / "report.json").read_text(), object_pairs_hook=unique)
     assert evidence["profile"] == ledger.PROFILE
-    assert evidence["verdict"] == "PASS"
-    build, run, summary = evidence["build"], evidence["run"], evidence["summary"]
-    assert summary == ledger.evaluate(build, run)
+    build, run = evidence["build"], evidence["run"]
+    summary = check_summary(evidence)
     assert evidence["compiler_sha256"] == build["compiler_build_only"]["sha256"]
     if "proof.json" in build["inputs"]:
         assert (
@@ -95,6 +112,12 @@ def audit(out):
         }
         assert row["receipt"] == {"id": key, "point": pid, "version": 1}
         winner["capacity"] -= 1
+    return build, run, summary
+
+
+def audit(out):
+    build, run, summary = verify_evidence(out)
+    assert summary["verdict"] == "PASS", summary["failures"]
     return build, run
 
 
@@ -160,7 +183,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
-    controls(*audit(args.output))
+    try:
+        build, run, summary = verify_evidence(args.output)
+    except (AssertionError, ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+        print(f"Invalid resource evidence: {exc}", file=sys.stderr)
+        sys.exit(2)
+    if summary["verdict"] != "PASS":
+        print(json.dumps(summary, allow_nan=False))
+        sys.exit(1)
+    controls(build, run)
     print(
         "PASS artifact ledger, 100003 points, exact receipts, process-tree scope and failure controls"
     )

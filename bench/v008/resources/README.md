@@ -40,3 +40,9 @@ incomparable input returns INCONCLUSIVE (exit 2). Underlying absolute-limit
 failures still block the release. Inspect the original reports for those failures.
 A clean comparison describes two observations. Establish reproducibility before
 assigning a cause. Platform strings alone cannot establish the physical host.
+
+The standalone audit verifies the stored verdict against the raw measurements.
+A verified resource miss prints the recomputed failure summary and exits 1.
+An inconsistent summary or unsupported input exits 2. Only a pass can enter
+the baseline comparison. See the [local review](../verify/local.md) for
+combining these results with other checks on the same revision.
