@@ -398,7 +398,7 @@ typedef struct str_list {
     size_t cap;
 } str_list_t;
 
-/* Only compiled queries and bounded capacity hints survive a capture. Never cache rows, DDL, column
+/* Only compiled queries, capacity hints and cleared scratch space survive a capture. Never cache rows, DDL, column
  * metadata or version values. All access is serialized by the connection. */
 enum { RECORD_SCAN_SLOTS = 8 };
 typedef struct {
@@ -410,6 +410,7 @@ typedef struct {
         sqlite3_stmt *stmt;
         size_t prestate_hint;
     } scans[RECORD_SCAN_SLOTS];
+    byte_buf_t scratch;
     size_t commit_hint;
     size_t next;
 } record_queries_t;
@@ -956,6 +957,7 @@ static bool sql_tail_is_empty(const char *tail) {
 #ifdef SLIME_STORE_RECORDING
 static void release_record_queries(v1_conn_t *conn) {
     record_queries_t *q = &conn->queries;
+    free(q->scratch.data);
     sqlite3_finalize(q->schema);
     sqlite3_finalize(q->user);
     sqlite3_finalize(q->ddl);
@@ -1166,10 +1168,33 @@ static int slime_authorizer_cb(
  * Keep no snapshot bytes. If the hint cannot be satisfied, incremental
  * growth still gets a chance. A size hint must never trigger truncation. */
 enum { RECORD_HINT_MAX = 16 * 1024 };
-static void reserve_snapshot(byte_buf_t *empty, size_t hint) {
+static void reserve_snapshot(v1_conn_t *conn, byte_buf_t *empty, size_t hint) {
+    /* Borrow exactly once, after validating the schema. The connection
+     * mutex covers serialization and the synchronous recorder callback.
+     * buf_reserve checks the current limit before using spare capacity. */
+    empty->data = conn->queries.scratch.data;
+    empty->cap = conn->queries.scratch.cap;
+    conn->queries.scratch = (byte_buf_t){0};
+    if (empty->limit && empty->cap > empty->limit) {
+        free(empty->data);
+        empty->data = NULL;
+        empty->cap = 0;
+    }
     if (hint > RECORD_HINT_MAX) hint = RECORD_HINT_MAX;
     if (empty->limit && hint > empty->limit) hint = empty->limit;
     if (hint > 128u) (void)buf_reserve(empty, hint);
+}
+
+static void release_snapshot(v1_conn_t *conn, byte_buf_t *buf) {
+    /* Never pin a large snapshot or reuse partially serialized data.
+     * A later small observation can start again at the normal minimum. */
+    if (buf->data && buf->cap <= RECORD_HINT_MAX && !buf->truncated) {
+        memset(buf->data, 0, buf->len);
+        conn->queries.scratch = (byte_buf_t){.data = buf->data, .cap = buf->cap};
+    } else {
+        free(buf->data);
+    }
+    *buf = (byte_buf_t){0};
 }
 
 static int record_scan(v1_conn_t *conn, const char *table, sqlite3_stmt **out, size_t **hint) {
@@ -1226,7 +1251,7 @@ static int serialize_table_slmp(
         return SQLITE_TOOBIG;
     }
     bool prestate = out_buf->len == 0u; /* A commit already has an SLMB header. */
-    if (prestate) reserve_snapshot(out_buf, *hint);
+    if (prestate) reserve_snapshot(conn, out_buf, *hint);
     bool ok = buf_push(out_buf, "SLMP", 4u);
     ok = ok && buf_push_u32_le(out_buf, 1u);
     ok = ok && buf_push_u64_le(out_buf, schema_ver);
@@ -1389,7 +1414,7 @@ static void capture_table_prestate(v1_conn_t *conn, v1_tx_t *tx, const char *tab
     emit_event(conn, SLIME_STORE_EV_TX_PRESTATE, SLIME_DB_OP_EXEC, tx->self_h, 0ULL,
                SLIME_DB_OK, SQLITE_OK, 0u, false, schema_ver, user_ver, row_count,
                table, buf.data, buf.len);
-    free(buf.data);
+    release_snapshot(conn, &buf);
 }
 
 /* Serialize directly into the bounded SLMB so the header and every table
@@ -1425,7 +1450,7 @@ static void capture_tx_commit_snapshot(v1_conn_t *conn, v1_tx_t *tx, byte_buf_t 
     int rc = conn->last_sqlite_ext_err;
     const char *reason = "commit_snapshot_version_unavailable";
     if (err == SLIME_DB_OK) {
-        reserve_snapshot(batch, conn->queries.commit_hint);
+        reserve_snapshot(conn, batch, conn->queries.commit_hint);
         rc = write_commit_batch(conn, tx, batch, schema_ver, user_ver);
         if (rc == SQLITE_OK) conn->queries.commit_hint = batch->len;
         err = map_sqlite_err(rc, false, false);
@@ -2913,7 +2938,7 @@ int slime_store_v1_commit(slime_store_handle_t tx_h) {
     emit_event(conn, SLIME_STORE_EV_TX_COMMIT_INTENT, SLIME_DB_OP_COMMIT, tx_h, 0ULL,
                SLIME_DB_OK, SQLITE_OK, 0u, false, tx->schema_version, 0ULL, changes,
                "commit_intent", commit_snap.data, commit_snap.len);
-    free(commit_snap.data);
+    release_snapshot(conn, &commit_snap);
 #endif
 
 #ifdef SLIME_STORE_FAULT_INJECT

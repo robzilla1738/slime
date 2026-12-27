@@ -59,6 +59,26 @@ int main(void) {
     assert(calls > 2);
     fail_at = 0;
     free(scan(&conn, cold.len - 1, SQLITE_TOOBIG, 0).data);
+    /* Retain the cleared allocation, never its rows. Require a fresh
+     * scan even when a competing edit preserves the row count. */
+    byte_buf_t reusable = scan(&conn, 0, SQLITE_OK, 700);
+    size_t bytes = reusable.len;
+    release_snapshot(&conn, &reusable);
+    assert(!reusable.data && conn.queries.scratch.cap >= bytes);
+    for (size_t i = 0; i < bytes; ++i) assert(!conn.queries.scratch.data[i]);
+    for (unsigned i = 0; i < 64; ++i) {
+        reusable = scan(&conn, 0, SQLITE_OK, 700);
+        assert(!calls && reusable.len == cold.len);
+        assert(!memcmp(reusable.data, cold.data, cold.len));
+        release_snapshot(&conn, &reusable);
+    }
+    assert(sqlite3_exec(conn.raw, "UPDATE a SET n=10 WHERE n=5;", NULL, NULL, NULL) == SQLITE_OK);
+    reusable = scan(&conn, 0, SQLITE_OK, 700);
+    assert(!calls && reusable.len == cold.len && memcmp(reusable.data, cold.data, cold.len));
+    release_snapshot(&conn, &reusable);
+    /* Revalidate a smaller byte budget before using previously large storage. */
+    free(scan(&conn, cold.len - 1, SQLITE_TOOBIG, 0).data);
+    assert(!conn.queries.scratch.data);
     free(cold.data);
 
     char *tables[] = {"a"};
@@ -70,6 +90,11 @@ int main(void) {
     calls = 0;
     capture_tx_commit_snapshot(&conn, &tx, &second);
     assert(calls == 1);
+    assert(first.len == second.len && !memcmp(first.data, second.data, first.len));
+    release_snapshot(&conn, &second);
+    calls = 0;
+    capture_tx_commit_snapshot(&conn, &tx, &second);
+    assert(!calls);
     same(&first, second);
     free(first.data);
 
@@ -79,10 +104,24 @@ int main(void) {
     assert(small.len == 59);
     free(small.data);
     byte_buf_t bounded = {0};
-    reserve_snapshot(&bounded, SIZE_MAX);
+    reserve_snapshot(&conn, &bounded, SIZE_MAX);
     assert(!bounded.len && bounded.cap == 16384 && !bounded.truncated);
-    free(bounded.data);
+    release_snapshot(&conn, &bounded);
+    reserve_snapshot(&conn, &bounded, 0);
+    assert(bounded.cap == RECORD_HINT_MAX);
+    assert(buf_reserve(&bounded, RECORD_HINT_MAX + 1));
+    release_snapshot(&conn, &bounded);
+    assert(!conn.queries.scratch.data);
+    reserve_snapshot(&conn, &bounded, 0);
+    assert(buf_push(&bounded, "x", 1));
+    fail_at = calls + 1;
+    assert(!buf_reserve(&bounded, 1024) && !bounded.truncated);
+    assert(bounded.len == 1 && bounded.data[0] == 'x');
+    fail_at = 0;
+    release_snapshot(&conn, &bounded);
+    assert(conn.queries.scratch.cap == 128);
     release_record_queries(&conn);
+    assert(!conn.queries.scratch.data);
     assert(sqlite3_close(conn.raw) == SQLITE_OK);
     puts("Verified fresh SQLite snapshot bytes, growth, fallback and limits.");
     return 0;
