@@ -1,5 +1,5 @@
 //! Ordered, projection-scoped comparison of two independently compiled VM sessions.
-use crate::commands::{compile_verified_mir, parse_typed_arg, read_source, resolve_package_dir};
+use crate::commands::{module_stem, parse_typed_arg, read_source, resolve_package_dir};
 use slime_lower::BuildProfile;
 use slime_lsp::json::JsonValue as Json;
 use slime_mir::{Module, Type};
@@ -183,6 +183,7 @@ impl<'a> Case<'a> {
 
 mod consumers;
 mod impact;
+mod shaders;
 mod regression;
 use crate::program_inputs::Source;
 
@@ -206,6 +207,7 @@ fn load(path: &str, context: &mut consumers::Context) -> Result<(Module, String,
                 .join("\n")
         })?;
         context.bind(&pkg);
+        context.gpu = pkg.gpu;
         let hash = blake3::hash(&crate::program_inputs::identity(
             &pkg.mir,
             pkg.lockfile.to_toml().as_bytes(),
@@ -213,7 +215,20 @@ fn load(path: &str, context: &mut consumers::Context) -> Result<(Module, String,
         Ok((pkg.mir, hash.to_string(), Source::Package(pkg.graph)))
     } else {
         let text = read_source(path)?;
-        let mir = compile_verified_mir(path, &text)?;
+        let edition = slime_pkg::Manifest::source_edition(std::path::Path::new(path))?;
+        let render = |errors: Vec<slime_diagnostics::Diagnostic>| {
+            crate::commands::render_diags(path, &text, &errors, false)
+        };
+        let (hir, check) = slime_lower::compile_source_for_target_with_edition(
+            &text, TargetKind::Native.pointer_width(), edition,
+        ).map_err(render)?;
+        let name = module_stem(path);
+        let mut mir = slime_lower::lower_to_mir_with_profile(&name, &hir, &check, BuildProfile::Dev)
+            .map_err(render)?;
+        slime_lower::verify_mir(&mut mir).map_err(render)?;
+        if hir.fns.values().any(|f| f.attrs.gpu_stage.is_some() || f.attrs.is_cpu_gpu) {
+            context.gpu = Some(slime_lower::lower_to_gpu(&name, &hir, &check).map_err(render)?);
+        }
         context.files.add_file("input.slime", text.clone());
         let hash = blake3::hash(&crate::program_inputs::identity(&mir, text.as_bytes()));
         Ok((mir, hash.to_string(), Source::File(path.to_owned(), text)))

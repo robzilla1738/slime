@@ -249,16 +249,17 @@ pub(super) fn report(
         }
     }
     let names = |set: BTreeSet<&str>| Json::Array(set.into_iter().map(text).collect());
-    let kernels = after
-        .functions
-        .iter()
-        .filter(|f| f.gpu_stage.is_some() && affected.contains(f.name.as_str()))
-        .map(|f| text(&f.name))
-        .collect();
+    let mut kernels = super::shaders::compare(old_context, new_context, &mut changed);
+    for f in &after.functions {
+        if f.gpu_stage.is_some() && affected.contains(f.name.as_str()) {
+            kernels.insert(&f.name);
+        }
+    }
+    affected.extend(&kernels);
     object([
         (
             "scope",
-            text("advisory MIR changes and direct-call closure only"),
+            text("advisory MIR and shader changes with static caller impact"),
         ),
         ("inputs_before", inputs(before, original)),
         ("inputs_after", inputs(after, proposed)),
@@ -269,7 +270,7 @@ pub(super) fn report(
         ("abi_consumers", consumers),
         ("changed", Json::Array(changed)),
         ("affected", names(affected)),
-        ("affected_kernels", Json::Array(kernels)),
+        ("affected_kernels", names(kernels)),
         ("indirect_callers", names(indirect)),
         ("ambiguous_symbols", names(ambiguous)),
         ("tests", text("not run by diff")),

@@ -11,10 +11,11 @@ import { compare, inspect } from "../../../editors/vscode-slime/src/compare.js";
 import { choices, offset } from "../../../editors/vscode-slime/src/review.js";
 import { createHash } from "node:crypto";
 
+const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const unicode = "/// Water 水💧\r\nfn sample() {}";
 const prefix = unicode.slice(0, unicode.indexOf("fn"));
 const cursor = {
-  sha256: createHash("sha256").update(unicode).digest("hex"),
+  sha256: sha256(unicode),
   loc: { start_byte: Buffer.byteLength(prefix) },
 };
 assert.equal(offset(unicode, cursor), prefix.length);
@@ -29,13 +30,18 @@ assert.throws(
 assert.throws(() => offset(unicode + " ", cursor), /Source changed/);
 
 const slime = resolve(process.argv[2] ?? "target/release/slime");
-const count = Number(process.argv[3] ?? 1000);
+const compilerSha256 = sha256(readFileSync(slime));
+const gpuOnly = process.argv[3] === "--gpu";
+const count = gpuOnly ? 1 : Number(process.argv[3] ?? 1000);
 assert(Number.isSafeInteger(count) && count > 0);
 const root = mkdtempSync(join(tmpdir(), "slime parity "));
 const fixture = join(root, "result.case");
 writeFileSync(fixture, "case v1 impact\nwatch result\nstep check outer\n");
 const mcp = spawn(slime, ["mcp"], { stdio: ["pipe", "pipe", "inherit"] });
 const lines = createInterface({ input: mcp.stdout })[Symbol.asyncIterator]();
+const manifest = (pkg, entry) =>
+  `[package]\nname = "${pkg}"\nversion = "0.1.0"\nedition = "2026"\n[lib]\npath = "${entry}"\n`;
+
 // Change a generated library and its consumer together. Keep the same paths
 // across iterations to expose stale snapshots in long-lived MCP sessions.
 function packagePair(id, delta) {
@@ -45,8 +51,6 @@ function packagePair(id, delta) {
     const spare = join(dir, "unused");
     mkdirSync(lib, { recursive: true });
     mkdirSync(spare, { recursive: true });
-    const manifest = (pkg, entry) =>
-      `[package]\nname = "${pkg}"\nversion = "0.1.0"\nedition = "2026"\n[lib]\npath = "${entry}"\n`;
     const entry = side && id % 3 === 0 ? "revised.slime" : "generated.slime";
     writeFileSync(
       join(dir, "slime.toml"),
@@ -180,6 +184,259 @@ async function compareAll(id, base, candidate, casePath, delta) {
   return report;
 }
 
+// Both targets import the same package and function names. The manifest
+// determines which implementation is actually compiled. Sibling packages
+// keep the inactive dependency out of the root's own source tree.
+function platformTree(side, entry, native, web) {
+  const dir = join(root, "platform", side);
+  const files = {
+    "app/slime.toml":
+      manifest("rates", "rates.slime") +
+      '[target.native.dependencies]\npricing = { path = "../native", capabilities = [] }\n' +
+      '[target.web.dependencies]\npricing = { path = "../web", capabilities = [] }\n',
+    "app/rates.slime":
+      'use pricing.{price}\n@export("outer")\npub fn outer() -> u32 { price() }\n',
+    "native/slime.toml": manifest("pricing", entry),
+    ["native/" + entry]:
+      `// Price 水\npub fn price() -> u32 { ${native}u32 }\n`,
+    "web/slime.toml": manifest("pricing", "generated.slime"),
+    "web/generated.slime": `// Price 水\npub fn price() -> u32 { ${web}u32 }\n`,
+  };
+  for (const pkg of ["app", "native", "web"])
+    mkdirSync(join(dir, pkg), { recursive: true });
+  for (const [file, text] of Object.entries(files))
+    writeFileSync(join(dir, file), text);
+  return { dir: join(dir, "app"), files, entry };
+}
+
+function checkPlatform(impact, side, tree) {
+  const provider = "pricing/" + tree.entry;
+  const code = tree.files["native/" + tree.entry];
+  const rows = impact["inputs_" + side].sources;
+  assert.deepEqual(rows.map((r) => r.file).sort(), [
+    provider,
+    "rates/rates.slime",
+  ]);
+  const source = rows.find((r) => r.file === provider);
+  assert.equal(source.sha256, sha256(code));
+  assert.notEqual(source.sha256, sha256(tree.files["web/generated.slime"]));
+  assert.equal(
+    rows.find((r) => r.file !== provider).sha256,
+    sha256(tree.files["app/rates.slime"]),
+  );
+  assert.match(source.digest, /^[0-9a-f]{64}$/);
+  const graph = impact.abi_consumers[side];
+  assert.equal(graph.state, "ran");
+  assert.deepEqual(
+    graph.packages.map((p) => p.name),
+    ["pricing", "rates"],
+  );
+  assert.equal(graph.direct_calls.length, 1);
+  const [edge] = graph.direct_calls;
+  assert.equal(edge.caller, "outer");
+  assert.equal(edge.definition.file, provider);
+  assert.equal(edge.callee, "__pkg_pricing__price");
+  const declaration = choices({ impact }).find(
+    (row) =>
+      row.side === side &&
+      row.label === edge.callee &&
+      row.loc.file === provider,
+  );
+  assert.match(code.slice(offset(code, declaration)), /^pub fn price/);
+  assert.throws(
+    () => offset(tree.files["web/generated.slime"], declaration),
+    /Source changed/,
+  );
+  return { digest: source.digest, pin: graph.packages[0].sha256 };
+}
+
+// A web-only change must actually affect a web build, even though diff
+// currently runs only the native package graph.
+async function webResult(tree, name, expected) {
+  const out = join(root, "wasm-" + name);
+  await promisify(execFile)(slime, [
+    "build",
+    tree.dir,
+    "--offline",
+    "--target",
+    "web",
+    "--lib",
+    "--release",
+    "--out",
+    out,
+  ]);
+  const { instance } = await WebAssembly.instantiate(
+    readFileSync(join(out, "rates.wasm")),
+  );
+  assert.equal(instance.exports.outer(), expected);
+}
+
+async function targetControls() {
+  const digest = createHash("sha256").update(readFileSync(fixture));
+  const before = platformTree("base", "generated.slime", 10, 70);
+  const controls = [
+    // name, native entry, expected native value, expected web value
+    ["rename", "published.slime", 10, 70],
+    ["native", "generated.slime", 11, 70],
+    ["web", "generated.slime", 10, 71],
+    ["both", "generated.slime", 12, 72],
+    ["restored", "generated.slime", 10, 70],
+  ];
+  await webResult(before, "base", 70);
+  for (const [name, entry, native, web] of controls) {
+    const after = platformTree(
+      name === "rename" ? name : "candidate",
+      entry,
+      native,
+      web,
+    );
+    digest.update(
+      JSON.stringify([name, before.files, after.files, native, web]),
+    );
+    const changed = native !== 10;
+    const { impact } = await compareAll(
+      "target-" + name,
+      before.dir,
+      after.dir,
+      fixture,
+      Number(changed),
+    );
+    assert.equal(impact.can_skip_tests, false);
+    assert.equal(impact.affected.includes("outer"), changed, name);
+    const base = checkPlatform(impact, "before", before);
+    const candidate = checkPlatform(impact, "after", after);
+    assert.equal(base.digest === candidate.digest, !changed);
+    assert.equal(base.pin === candidate.pin, !changed && name !== "rename");
+    await webResult(after, name, web);
+  }
+  return {
+    count: controls.length,
+    corpusSha256: digest.digest("hex"),
+    diffTarget: "native",
+    webBuilds: controls.length + 1,
+  };
+}
+
+// Keep the CPU observation, workgroup attribute and dependency body
+// independently editable. Equal-width changes preserve all unrelated spans.
+function gpuTree(side, group, value, shared) {
+  const entry = "generated.slime";
+  const dir = join(root, "compute", side);
+  const lib = join(dir, "pricing");
+  mkdirSync(lib, { recursive: true });
+  const files = {
+    "slime.toml":
+      manifest("rates", "rates.slime") +
+      '[dependencies]\npricing = { path = "pricing", capabilities = [] }\n',
+    "pricing/slime.toml": manifest("pricing", entry),
+    ["pricing/" + entry]: `pub fn price() -> u32 { ${value}u32 }\n`,
+    "rates.slime": `use pricing.{price}
+pub fn outer() -> u32 { ${shared ? "price()" : "10u32"} }
+@gpu(compute)
+@workgroup_size(${group})
+pub fn scale(@builtin(global_invocation_id) gid: vec3u, @storage(read_write) out: gpu_buf<u32>) {
+    out[gid.x] = price()
+}
+@gpu(compute)
+@workgroup_size(32)
+pub fn untouched(@builtin(global_invocation_id) gid: vec3u, @storage(read_write) out: gpu_buf<u32>) {
+    out[gid.x] = 10u32
+}
+`,
+  };
+  for (const [path, text] of Object.entries(files))
+    writeFileSync(join(dir, path), text);
+  return { dir, files, entry };
+}
+
+async function gpuControls() {
+  const digest = createHash("sha256").update(readFileSync(fixture));
+  const controls = [
+    // name, group width, helper value, CPU calls helper
+    ["workgroup", 64, 10, false],
+    ["shader-helper", 32, 11, false],
+    ["shared-helper", 32, 11, true],
+    ["restored", 32, 10, false],
+  ];
+  for (const [name, group, value, shared] of controls) {
+    const before = gpuTree("base", 32, 10, shared);
+    const after = gpuTree("candidate", group, value, shared);
+    digest.update(JSON.stringify([name, before.files, after.files, shared]));
+    const { impact } = await compareAll(
+      name,
+      before.dir,
+      after.dir,
+      fixture,
+      Number(shared),
+    );
+    const kernelChanged = group !== 32 || value !== 10;
+    assert.deepEqual(
+      impact.affected_kernels,
+      kernelChanged ? ["scale"] : [],
+      name,
+    );
+    assert.equal(impact.affected.includes("outer"), shared, name);
+    assert(!impact.affected.includes("untouched"), name);
+    assert.equal(impact.can_skip_tests, false);
+    assert.equal(impact.tests, "not run by diff");
+    assert.equal(impact.resources, "unmeasured");
+    const inputs = [];
+    for (const [side, tree] of [
+      ["before", before],
+      ["after", after],
+    ]) {
+      const rows = impact["inputs_" + side].sources;
+      const provider = "pricing/" + tree.entry;
+      assert.deepEqual(rows.map((row) => row.file).sort(), [
+        provider,
+        "rates/rates.slime",
+      ]);
+      for (const row of rows) {
+        assert.equal(
+          row.sha256,
+          sha256(tree.files[row.file === provider ? provider : "rates.slime"]),
+        );
+        assert.match(row.digest, /^[0-9a-f]{64}$/);
+      }
+      inputs.push(rows.find((row) => row.file === provider));
+      const graph = impact.abi_consumers[side];
+      assert.equal(graph.state, "ran");
+      assert.deepEqual(
+        graph.direct_calls.map((call) => call.caller),
+        shared ? ["outer"] : [],
+      );
+      if (name === "workgroup") {
+        const kernel = impact.changed.find((row) => row.symbol === "scale");
+        assert.equal(kernel?.[side]?.gpu, true, side);
+        const jump = choices({ impact }).find(
+          (row) =>
+            row.side === side &&
+            row.label === "scale" &&
+            row.detail.includes("GPU"),
+        );
+        const text = tree.files["rates.slime"];
+        const width = side === "before" ? 32 : 64;
+        assert.equal(
+          offset(text, jump),
+          text.indexOf(
+            `@gpu(compute)\n@workgroup_size(${width})\npub fn scale`,
+          ),
+        );
+      }
+    }
+    assert.equal(inputs[0].digest === inputs[1].digest, value === 10);
+    const pin = (side) =>
+      impact.abi_consumers[side].packages.find((p) => p.name === "pricing")
+        .sha256;
+    assert.equal(pin("before") === pin("after"), value === 10, name);
+  }
+  return {
+    count: controls.length,
+    corpusSha256: digest.digest("hex"),
+    gpuExecution: "unmeasured",
+  };
+}
+
 // The importer source is byte-identical in the two copies. Reordering
 // Order fields in its dependency changes the ABI but preserves named reads.
 async function realImporter() {
@@ -273,8 +530,14 @@ async function realImporter() {
   assert.equal(report.impact.can_skip_tests, false);
 }
 
-let failures = 0;
-try {
+async function main() {
+  if (gpuOnly) {
+    console.log(
+      JSON.stringify({ compilerSha256, gpu: await gpuControls(), root }),
+    );
+    return;
+  }
+  let failures = 0;
   const path = resolve("apps/dispatch/replay/incident.slimecase");
   const params = { name: "slime_inspect_case", arguments: { path } };
   mcp.stdin.write(
@@ -289,6 +552,8 @@ try {
   assert(metadata.timeline.every((event) => !("payload" in event)));
   assert(metadata.complete);
   await realImporter();
+  const targetEvidence = await targetControls();
+  const gpu = await gpuControls();
   for (let id = 1; id <= 2 * count; id++) {
     let base = join(root, "base.slime");
     let candidate = join(root, "candidate " + (id % 7) + ".slime");
@@ -332,14 +597,20 @@ try {
     failures += delta;
     if (id % 100 === 0) console.log(id, "comparisons passed");
   }
+  console.log(
+    JSON.stringify({
+      count: 2 * count,
+      planted: failures,
+      realImporter: true,
+      targetEvidence,
+      gpu,
+      compilerSha256,
+      root,
+    }),
+  );
+}
+try {
+  await main();
 } finally {
   mcp.stdin.end();
 }
-console.log(
-  JSON.stringify({
-    count: 2 * count,
-    planted: failures,
-    realImporter: true,
-    root,
-  }),
-);

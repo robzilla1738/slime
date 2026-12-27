@@ -87,6 +87,22 @@ Use `inputs_before` and `inputs_after` to check BLAKE3 digests of the source sna
 
 Inspect `layout_changes` when named records change. Each side describes native, Wasm32, std140 and std430 sizes, alignment and field offsets. A null layout means the representation is unavailable. If a layout changes, the advisory set includes every local function. Function bodies may refer to unchanged type IDs even when a field moves. Duplicate display names and ambiguous edges are reported conservatively. A matching observation is not a compatibility guarantee. The impact report never authorizes test reuse.
 
+### Follow shader dependencies
+
+`affected_kernels` includes changed shader entry points and their transitive
+callers in either compiled shader graph. For example, a change to a shared
+pricing helper can change the compute shader even when the observed CPU
+function returns the same value. Direct entry edits carry the source location,
+stage and workgroup dimensions. Shader dependencies are separate from native
+ABI consumers. A change to shared bindings, constants or storage layout can
+mark every entry. Reordered IDs can also overestimate impact.
+
+Package comparison resolves the native dependency graph. A Web-only provider
+can therefore change the emitted Wasm without appearing in this report.
+[The adapter controls](../bench/v008/editor/) build that target independently.
+A static impact report cannot establish rendered output, frame cost or device
+compatibility. It never authorizes skipping a test.
+
 ## Keeping an HTTP incident
 
 Capture only synthetic or approved inputs. Review the expected contract independently of the candidate. With a trusted recording, a matching contract and a previously built instrumented candidate, run the following from the directory containing them.
@@ -99,6 +115,26 @@ slime test regression.slimecase --offline --candidate ./candidate --json
 ```
 
 The inspector reads ordered event metadata without invoking a candidate or printing request bodies. In VS Code use **Slime: Inspect Retained Case**. MCP exposes the same data as `slime_inspect_case` and uses `slime_prove` for candidate evaluation. The case embeds the reviewed contract. Passing another contract is rejected.
+
+### Locate the transaction in a candidate
+
+With `--record-runtime`, native database events can include a source basename,
+function, line and column. `slime open` shows the recorded program's locations.
+The JSON from a new failed proof can also contain `candidate_source`. Match
+`candidate_sha256` to the executable you are investigating before using those
+locations. The candidate may have moved or renamed functions since capture.
+
+For a mismatch observed immediately after a response, or a commit despite
+cancellation, the report points to the sole transaction outcome when available.
+For a request with multiple outcomes it leaves the primary location empty.
+Inspect `candidate_source.writes` for up to 16 prepared executions with changed
+rows, in request order. Each carries a sequence number, row count and location.
+`omitted_writes` counts additional or unlocated qualifying executions. Writes may
+have rolled back. These locations guide investigation. An independent database
+read determines the observed difference. Missing source information leaves the
+verdict unchanged. Older recordings can have no locations at all.
+
+### Reduce a regression
 
 To attempt a smaller regression, add `--reduce-with ./broken` to the keep command and choose a fresh output name. This runs the supplied program more than once. The reducer must reproduce the initial failure with the same request, expected and observed values, first wrong effect and candidate digest. It reports before/after request counts and recording bytes. A contract requiring every request can preclude any reduction. Confirm the result against a known repair too.
 

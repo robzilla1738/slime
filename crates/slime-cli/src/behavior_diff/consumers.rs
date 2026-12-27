@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 #[derive(Default)]
 pub(super) struct Context {
     pub files: SourceMap,
+    pub gpu: Option<slime_gpu::GpuModule>,
     owners: BTreeMap<FileId, String>,
     packages: Vec<Json>,
 }

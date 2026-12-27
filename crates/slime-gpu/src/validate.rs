@@ -1329,6 +1329,13 @@ fn direct_callees_expr(expr: &GpuExpr, out: &mut Vec<GpuFuncId>) {
     }
 }
 
+/// Reuse the validator's complete expression walk for impact analysis.
+pub fn direct_callees(function: &crate::ir::GpuFunction) -> Vec<GpuFuncId> {
+    let mut result = Vec::new();
+    direct_callees_stmts(&function.body, &mut result);
+    result
+}
+
 fn direct_callees_stmts(stmts: &[GpuStmt], out: &mut Vec<GpuFuncId>) {
     for stmt in stmts {
         match stmt {
