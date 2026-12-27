@@ -633,17 +633,17 @@ impl Writes {
         }
     }
 
-    fn settle(&self, path: &Path) {
+    fn settle(&self, affected: impl Fn(&Path) -> bool) {
         // Editors may retain a writable descriptor indefinitely. A lost
         // close or a writer that stays open must never block the next check.
         let active = self.active.lock().expect("write paths");
         let (mut active, _) = self
             .closed
             .wait_timeout_while(active, Duration::from_millis(75), |paths| {
-                paths.contains(path)
+                paths.iter().any(|path| affected(path))
             })
             .expect("write close");
-        active.remove(path);
+        active.retain(|path| !affected(path));
     }
 }
 
@@ -802,9 +802,19 @@ impl Notifications {
         inputs.snapshot() == *before
     }
 
-    fn settle(&mut self, inputs: &Inputs, mut files: Snapshot, check_only: bool) -> Option<Snapshot> {
+    pub(crate) fn settle(
+        &mut self,
+        inputs: &Inputs,
+        mut files: Snapshot,
+        check_only: bool,
+    ) -> Option<Snapshot> {
         while files != inputs.files {
             std::thread::sleep(inputs.settle_time(&files));
+            // Polls have no hint, and another path's notification can occupy
+            // the one-slot channel. Check writes that started during the scan
+            // too, sharing one timeout across all changed paths.
+            #[cfg(target_os = "linux")]
+            self.writes.settle(|path| files.get(path) != inputs.files.get(path));
             if self.stable(inputs, &files, check_only) {
                 return Some(files);
             }
@@ -819,15 +829,13 @@ impl Notifications {
         loop {
             let timeout = if self.watcher.is_some() { 250 } else { 120 };
             let (wakeup, hint, detected, refresh) = self.receive(inputs, Duration::from_millis(timeout));
-            #[cfg(target_os = "linux")]
-            if let Some(path) = &hint {
-                self.writes.settle(path);
-            }
             // Only diagnostics may speculate on one source. Tests and live
             // reload always settle the complete snapshot before execution.
-            let check = hint
-                .filter(|_| check_only)
-                .and_then(|path| PendingCheck::from_hint(inputs, path));
+            let check = hint.filter(|_| check_only).and_then(|path| {
+                #[cfg(target_os = "linux")]
+                self.writes.settle(|active| active == path);
+                PendingCheck::from_hint(inputs, path)
+            });
             if let Some(check) = check {
                 let mut files = inputs.files.clone();
                 files.insert(check.path.clone(), Some(check.hash));
@@ -918,6 +926,31 @@ fn a_superseded_wakeup_settles_without_another_event() {
     );
     fs::write(&path, "original").expect("undo edit");
     assert_eq!(watcher.settle(&inputs, partial, true), None);
+    fs::remove_file(path).expect("clean fixture");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn polling_settles_a_changed_writer_without_consuming_unrelated_writes() {
+    use notify::event::{DataChange, ModifyKind};
+
+    let path = std::env::temp_dir().join(format!("slime-poll-save-{}.slime", std::process::id()));
+    fs::write(&path, "// original").expect("original");
+    let mut inputs = Inputs::default();
+    inputs.track(path.clone());
+    let other = path.with_extension("unrelated");
+    // Simulate a poll after IN_MODIFY with no hint. Withhold CLOSE_WRITE
+    // to exercise the bounded timeout without relying on kernel scheduling.
+    let mut watcher = Notifications::new(&Inputs::default());
+    fs::write(&path, "// replacement").expect("edit");
+    let event = notify::Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+        .add_path(path.clone())
+        .add_path(other.clone());
+    watcher.writes.observe(&event);
+    let changed = inputs.snapshot();
+    assert_eq!(watcher.settle(&inputs, changed.clone(), false), Some(changed));
+    let active = watcher.writes.active.lock().expect("write paths");
+    assert_eq!(active.iter().collect::<Vec<_>>(), vec![&other]);
     fs::remove_file(path).expect("clean fixture");
 }
 

@@ -35,11 +35,11 @@ impl Revision for TestProgram {
     fn inputs(&self) -> &Inputs {
         &self.inputs
     }
-    fn patch(&mut self, files: Snapshot, _: Option<&mut Notifications>) -> Option<()> {
+    fn patch(&mut self, files: Snapshot, watcher: Option<&mut Notifications>) -> Option<()> {
         if self.gpu.is_some() || self.mir.contains_secrets {
             return None;
         }
-        let edit = VerifiedEdit::read(&self.inputs, files)?;
+        let edit = VerifiedEdit::read(&self.inputs, files, watcher)?;
         let (id, path) = patch_revision(
             &mut self.inputs,
             &mut self.sources,
@@ -466,7 +466,7 @@ struct VerifiedEdit {
 }
 
 impl VerifiedEdit {
-    fn read(inputs: &Inputs, files: Snapshot) -> Option<Self> {
+    fn read(inputs: &Inputs, files: Snapshot, retry: Option<&mut Notifications>) -> Option<Self> {
         if inputs.locked || files.len() != inputs.files.len() {
             return None;
         }
@@ -480,10 +480,15 @@ impl VerifiedEdit {
             return None;
         }
         let &(id, edition) = inputs.patchable.get(path)?;
-        let text = String::from_utf8(inputs.read(path)?).ok()?;
-        if blake3::hash(text.as_bytes()) != hash {
-            return None;
+        let bytes = inputs.read(path)?;
+        if blake3::hash(&bytes) != hash {
+            // A test watcher may have settled a partial in-place write.
+            // No program state has changed yet. Settle the entire graph once
+            // more and require a single, digest-matched leaf on that snapshot.
+            let files = retry?.settle(inputs, inputs.snapshot(), false)?;
+            return Self::read(inputs, files, None);
         }
+        let text = String::from_utf8(bytes).ok()?;
         Some(Self {
             path: path.clone(),
             files,
@@ -790,7 +795,7 @@ impl Revision for Checked {
                 return Some(());
             }
         }
-        let edit = VerifiedEdit::read(&self.inputs, files)?;
+        let edit = VerifiedEdit::read(&self.inputs, files, None)?;
         let id = edit.id;
         let old = self.sources.get(id)?.source();
         let new = edit.text.as_str();
@@ -850,6 +855,49 @@ impl Revision for Checked {
 mod leaf_tests;
 
 #[test]
+fn test_leaf_resettles_a_write_completed_between_snapshot_and_patch() {
+    use std::fs;
+    use std::io::Write;
+
+    let root = std::env::temp_dir().join(format!("slime-watch-resettle-{}", std::process::id()));
+    fs::create_dir_all(root.join("src")).expect("fixture");
+    let root = root.canonicalize().expect("canonical package");
+    fs::write(root.join("slime.toml"), "[package]\nname = \"leaf\"\n").expect("manifest");
+    let path = root.join("src/lib.slime");
+    fs::write(&path, "pub fn price() -> i32 { 1 }").expect("initial source");
+    let mut pkg = slime_pkg::compile_package(&root, &Default::default()).expect("compile");
+    let mut inputs = Inputs::package(&pkg, false).expect("inputs");
+    let mut watcher = Notifications::new(&inputs);
+
+    // Reproduce an in-place truncate, partial save, and close after the
+    // watcher's stability scan but before the test patch reads the file.
+    let mut writer = fs::File::create(&path).expect("truncate");
+    let empty = inputs.snapshot();
+    writer.write_all(b"pub fn price() -> i32 { ").expect("prefix");
+    let partial = inputs.snapshot();
+    writer.write_all(b"2 }").expect("finish");
+    drop(writer);
+    let complete = inputs.snapshot();
+    let edit = VerifiedEdit::read(&inputs, empty, Some(&mut watcher)).expect("retry truncation");
+    assert_eq!(edit.files, complete);
+    let edit = VerifiedEdit::read(&inputs, partial.clone(), Some(&mut watcher)).expect("retry draft");
+    assert_eq!(edit.files, complete);
+
+    // A second changed input invalidates the one-file patch, even when the
+    // hint and the completed file on their own describe a supported edit.
+    let extra = root.join("src/extra.slime");
+    fs::write(&extra, "fn extra() {}").expect("second input");
+    assert!(VerifiedEdit::read(&inputs, partial, Some(&mut watcher)).is_none());
+    fs::remove_file(extra).expect("remove second input");
+    let id = edit.id;
+    patch_revision(&mut inputs, &mut pkg.sources, &mut pkg.mir, edit, WatchMode::Test)
+        .expect("incremental test patch");
+    assert_eq!(pkg.sources.get(id).expect("price").source(), "pub fn price() -> i32 { 2 }");
+    assert_eq!(inputs.files, inputs.snapshot());
+    fs::remove_dir_all(root).expect("clean fixture");
+}
+
+#[test]
 fn leaf_patch_uses_verified_bytes_and_reconciliation_rejects_a_later_save() {
     use std::fs;
 
@@ -872,8 +920,8 @@ fn leaf_patch_uses_verified_bytes_and_reconciliation_rejects_a_later_save() {
     let stale = inputs.snapshot();
     let verified = "pub fn price() -> i32 { 3 }";
     fs::write(&path, verified).expect("second save");
-    assert!(VerifiedEdit::read(&inputs, stale).is_none());
-    let edit = VerifiedEdit::read(&inputs, inputs.snapshot()).expect("matching digest");
+    assert!(VerifiedEdit::read(&inputs, stale, None).is_none());
+    let edit = VerifiedEdit::read(&inputs, inputs.snapshot(), None).expect("matching digest");
     let id = edit.id;
     fs::write(&path, "pub fn price() -> i32 { 4 }").expect("concurrent save");
     patch_revision(
