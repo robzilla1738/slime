@@ -24,6 +24,56 @@ class Evidence(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     check(altered)
 
+    @staticmethod
+    def heap(service, source, ids):
+        return dict(schema=f"slime-{service}-heap/1", compiler_sha256="fixture",
+                    source_sha256=receipt.digest(receipt.ROOT / source),
+                    baseline=[dict(request_id=rid, allocations=5, allocated_bytes=100,
+                                   live_start_bytes=8, live_end_bytes=32, peak_live_bytes=60)
+                              for rid in ids])
+
+    def test_dispatch_heap(self):
+        data = self.heap("dispatch", "apps/dispatch/server/dispatch.slime",
+                         ["reserve", "rival", "retry", "cancel", "repeat", "probe_invalid"])
+        data["additional_copy"] = [dict(r, allocations=6, allocated_bytes=269,
+                                          live_end_bytes=201, peak_live_bytes=201)
+                                   for r in data["baseline"]]
+        verify = receipt.heap_evidence.dispatch
+        verify(data, "fixture")
+        with self.assertRaises(ValueError):
+            verify(data, "other")
+        for change in (dict(allocated_bytes=268), dict(allocations=True),
+                       dict(live_end_bytes=202), dict(request_id="cancel")):
+            row = dict(data["additional_copy"][0], **change)
+            with self.assertRaises(ValueError):
+                verify(dict(data, additional_copy=[row, *data["additional_copy"][1:]]), "fixture")
+
+    def test_shop_heap(self):
+        data = self.heap("shop", "apps/slime_shop/server/main.slime",
+                         ["A", "B", "A_retry", "probe_invalid"])
+        data["limits"] = dict(allocations=5, allocated_bytes=100, peak_live_bytes=60)
+        data["controls"] = {}
+        for rid, transient, held, allocs, total, end, peak in (
+            ("A_retry", 8191, range(11, 34), 29, 8797, 538, 8223),
+            ("probe_invalid", 4093, range(37, 54), 23, 4958, 797, 4125),
+        ):
+            rows = [r.copy() for r in data["baseline"]]
+            next(r for r in rows if r["request_id"] == rid).update(
+                allocations=allocs, allocated_bytes=total, live_end_bytes=end, peak_live_bytes=peak)
+            data["controls"][rid] = dict(transient_bytes=transient, held_lengths=list(held),
+                                          verified_rows=rows)
+        verify = receipt.heap_evidence.shop
+        verify(data, "fixture")
+        for change in (dict(controls={}), dict(limits={}), dict(source_sha256="stale")):
+            with self.assertRaises(ValueError):
+                verify(dict(data, **change), "fixture")
+        for i in (0, 2):
+            row = data["controls"]["A_retry"]["verified_rows"][i]
+            row["peak_live_bytes"] -= 1
+            with self.assertRaises(ValueError):
+                verify(data, "fixture")
+            row["peak_live_bytes"] += 1
+
     def test_content_and_duplicate_fields(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)

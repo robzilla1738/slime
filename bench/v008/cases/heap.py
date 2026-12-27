@@ -1,5 +1,6 @@
 """Direct and retained proof must catch an unnecessary generated heap allocation."""
 import argparse
+from hashlib import sha256
 import json
 from pathlib import Path
 import subprocess
@@ -85,7 +86,8 @@ def run(slime, work, legacy=None):
         assert report["first_wrong_effect"]["metric"] == metric
         assert report["expected"] == limit - 1 and report["actual"] == limit
         assert report["request_id"] == next(r["request_id"] for r in baseline if r[metric] == limit)
-    return dict(baseline=baseline, additional_copy=copy)
+    return dict(schema="slime-dispatch-heap/1", compiler_sha256=sha256(slime.read_bytes()).hexdigest(),
+                source_sha256=sha256(source.encode()).hexdigest(), baseline=baseline, additional_copy=copy)
 
 
 if __name__ == "__main__":

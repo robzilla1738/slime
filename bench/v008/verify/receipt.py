@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import sys
 
+import heap_evidence
+
 ROOT = Path(__file__).resolve().parents[3]
 BENCH = ROOT / "bench/v008"
 
@@ -110,6 +112,8 @@ def audit(out, binary, mode):
     command(sys.executable, "-B", BENCH / "conformance/audit.py", out / "conformance",
             *(["--smoke"] if smoke else []))
     if not smoke:
+        heap_evidence.dispatch(read(out / "heap.json"), compiler)
+        heap_evidence.shop(read(out / "shop-heap.json"), compiler)
         for seed in range(8401, 8411):
             history(out / f"mixed/{seed}.jsonl", 10000, seed, compiler)
         command(sys.executable, "-B", BENCH / "cases/audit.py", "--slime", binary,
