@@ -9,14 +9,14 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: linux-qualification-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   qualify:
     if: >-
       github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'qualify-linux: ')
+    # An ordinary push that skips this job must not replace a queued campaign.
+    concurrency:
+      group: linux-qualification-${{ github.ref }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 330
     env:
@@ -83,13 +83,22 @@ jobs:
           git rev-parse HEAD > "$out/revision"
           git status --porcelain >> "$out/revision"
           "$bin" build apps/slime_editor/highlight.slime --release --lib --target web --out target/slime_editor
-          node bench/v06/editor-save.mjs "$bin" 1000 2500 > "$out/saves.jsonl"
-          node bench/v06/watch.mjs "$bin" 1000 10000 --trace > "$out/watch.jsonl"
-          node bench/v008/editor/verify-save.test.mjs "$bin" "$out/saves.jsonl"
-          node bench/v008/editor/verify-save.mjs "$bin" "$out/saves.jsonl"
-          node bench/v008/editor/sustained.test.mjs "$bin" "$out/watch.jsonl" "$out/saves.jsonl"
-          node bench/v008/editor/sustained.mjs "$bin" "$out/watch.jsonl" "$out/saves.jsonl" | tee "$out/summary.json"
+          # Keep independent checks and the combined report after a miss.
+          # Retain the first failure even if later checks succeed.
+          editor_rc=0
+          editor_failure() {
+            echo "::error::$2 exited $1" >&2
+            if [[ "$editor_rc" == 0 ]]; then editor_rc=$1; fi
+          }
+          node bench/v06/editor-save.mjs "$bin" 1000 2500 > "$out/saves.jsonl" || editor_failure "$?" editor-save
+          node bench/v06/watch.mjs "$bin" 1000 10000 --trace > "$out/watch.jsonl" || editor_failure "$?" watch
+          node bench/v008/editor/verify-save.test.mjs "$bin" "$out/saves.jsonl" || editor_failure "$?" verify-save.test
+          node bench/v008/editor/verify-save.mjs "$bin" "$out/saves.jsonl" || editor_failure "$?" verify-save
+          node bench/v008/editor/sustained.test.mjs "$bin" "$out/watch.jsonl" "$out/saves.jsonl" || editor_failure "$?" sustained.test
+          node bench/v008/editor/sustained.mjs "$bin" "$out/watch.jsonl" "$out/saves.jsonl" | tee "$out/summary.json" || editor_failure "$?" sustained
+          exit "$editor_rc"
       - name: Check the eight recording comparisons
+        id: matrix
         if: "!cancelled() && steps.compiler.outcome == 'success'"
         run: |
           set -euo pipefail
@@ -99,7 +108,7 @@ jobs:
           test "$rc" -le 1
           test -s target/linux-recording/matrix.json
       - name: Check 2,000-order growth and recording saturation
-        if: "!cancelled() && hashFiles('target/linux-recording/matrix.json') != ''"
+        if: "!cancelled() && steps.matrix.outcome == 'success'"
         run: |
           python3 -B bench/v008/cases/record_growth.py \
             --default target/linux-recording/w5-default/main \
@@ -113,7 +122,7 @@ jobs:
           export SLIME_BIN="$PWD/target/release/slime"
           python3 -B bench/v008/verify/receipt.py verify full "$SLIME_BIN" target/qualification-full.*
       - name: Run independent null and delayed controls
-        if: "!cancelled() && hashFiles('target/linux-recording/matrix.json') != ''"
+        if: "!cancelled() && steps.matrix.outcome == 'success'"
         run: |
           set -euo pipefail
           python3 -B bench/v008/cases/record_matrix.py calibrate target/linux-recording > /dev/null
@@ -122,11 +131,12 @@ jobs:
         run: |
           set -euo pipefail
           sha256sum --check target/compiler.sha256
-          test -s target/linux-recording/calibrated.json
           export SLIME_BIN="$PWD/target/release/slime"
           python3 -B bench/v008/verify/local.py --qualification target/qualification-full.* \
-            --recording target/linux-recording --editor target/linux-editor \
-            --resources target/linux-resources | tee target/review.json
+            --recording target/linux-recording --growth target/linux-growth \
+            --editor target/linux-editor --resources target/linux-resources | tee target/review.json
+          test -s target/linux-recording/calibrated.json
+          test -s target/linux-growth/report.json
       - name: Retain summaries without raw request or database contents
         if: "!cancelled() && steps.compiler.outcome == 'success'"
         uses: actions/upload-artifact@v4

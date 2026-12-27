@@ -93,7 +93,12 @@ try {
     const early = median(memory.slice(1,11)), late = median(memory.slice(-10));
     const growth = late/early - 1, peakKiB = Math.max(...memory);
     console.log(JSON.stringify({earlyKiB:early,lateKiB:late,growth,peakKiB}));
-    assert(peakKiB <= 2 * 1024 * 1024 && growth < .10);
+    // A budget miss still needs the trailing trace controls so the offline
+    // verifier can distinguish a complete failed run from truncated evidence.
+    if (!(peakKiB <= 2 * 1024 * 1024 && growth < .10)) {
+      console.error("Watcher memory budget missed", {peakKiB, growth});
+      process.exitCode = 1;
+    }
   }
   if (process.argv.includes("--trace")) {
     let previous = count % 2 ? bug : clean;
