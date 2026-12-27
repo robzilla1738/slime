@@ -674,43 +674,54 @@ pub fn emit_module_with_record_sites(
         max_cols, uses_tables || uses_columns, column_loops, debug.as_mut(),
     );
 
-    let mut drop_tbl_ids = Vec::new();
-    let mut drop_col_ids = Vec::new();
-    if uses_tables {
-        emit_table_runtime_common(&mut out, options.trap_mode);
-        let mut used_elem_types = table_conv_types.clone();
+    let mut drop_tbl_ids = table_conv_types.clone();
+    let mut drop_col_ids = table_conv_types.clone();
+    if uses_tables || uses_columns {
         for f in &m.functions {
             for b in &f.blocks {
-                for s in &b.stmts {
-                    collect_used_table_elem_types(m, f, s, &mut used_elem_types);
+                for stmt in &b.stmts {
+                    if uses_tables {
+                        collect_used_table_elem_types(m, f, stmt, &mut drop_tbl_ids);
+                    }
+                    if uses_columns {
+                        collect_used_columns_elem_types(m, f, stmt, &mut drop_col_ids);
+                    }
                 }
             }
         }
-        used_elem_types.sort();
-        used_elem_types.dedup();
-        for etid in &used_elem_types {
+        // Even a returned container with no local Drop gets a destructor.
+        // Every nested owning buffer it visits needs its own row helpers.
+        let mut roots = drop_tbl_ids.clone();
+        roots.extend_from_slice(&drop_col_ids);
+        roots.sort_unstable();
+        roots.dedup();
+        let mut tables_seen = Vec::new();
+        let mut columns_seen = Vec::new();
+        for id in roots {
+            let row = &m.table_types[id as usize].elem_ty;
+            if m.type_needs_drop(row) {
+                collect_table_elem_types_in_ty(m, row, &mut drop_tbl_ids, &mut tables_seen);
+                collect_columns_elem_types_in_ty(m, row, &mut drop_col_ids, &mut columns_seen);
+            }
+        }
+    }
+    if uses_tables {
+        emit_table_runtime_common(&mut out, options.trap_mode);
+        drop_tbl_ids.sort_unstable();
+        drop_tbl_ids.dedup();
+        for etid in &drop_tbl_ids {
             emit_table_helpers_for_type(&mut out, m, *etid, options.target, &tbaa, &layouts, options.trap_mode)?;
         }
-        drop_tbl_ids = used_elem_types;
     }
 
     if uses_columns {
         columns::emit_common(&mut out);
-        let mut used_col_types = table_conv_types.clone();
-        for f in &m.functions {
-            for b in &f.blocks {
-                for s in &b.stmts {
-                    collect_used_columns_elem_types(m, f, s, &mut used_col_types);
-                }
-            }
-        }
-        used_col_types.sort();
-        used_col_types.dedup();
-        for etid in &used_col_types {
+        drop_col_ids.sort_unstable();
+        drop_col_ids.dedup();
+        for etid in &drop_col_ids {
             let emit_conv = table_conv_types.binary_search(etid).is_ok();
             columns::emit_helpers_for_type(&mut out, m, *etid, options.target, &tbaa, emit_conv, options.trap_mode, &layouts.columns(m, *etid, options.target))?;
         }
-        drop_col_ids = used_col_types;
     }
 
     emit_drop_helpers(&mut out, m, options.target, &drop_tbl_ids, &drop_col_ids, &layouts)?;
@@ -1226,7 +1237,7 @@ fn collect_table_elem_types_in_ty(
         Type::Table(etid) => {
             out.push(etid.0);
             if let Some(def) = m.table_types.get(etid.index()) {
-                if def.buffer.is_none() && m.type_needs_drop(&def.elem_ty) {
+                if m.type_needs_drop(&def.elem_ty) {
                     collect_table_elem_types_in_ty(m, &def.elem_ty, out, seen);
                 }
             }
@@ -1330,7 +1341,7 @@ fn collect_columns_elem_types_in_ty(
         }
         Type::Table(etid) => {
             if let Some(def) = m.table_types.get(etid.index()) {
-                if def.buffer.is_none() && m.type_needs_drop(&def.elem_ty) {
+                if m.type_needs_drop(&def.elem_ty) {
                     collect_columns_elem_types_in_ty(m, &def.elem_ty, out, seen);
                 }
             }

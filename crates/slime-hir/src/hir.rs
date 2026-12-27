@@ -1078,6 +1078,8 @@ pub struct HirTypeAlias {
     pub generics: Vec<HirGenericParam>,
     /// Target type.
     pub target: Option<HirType>,
+    /// Immediate alias qualifier retained when a rename chain is compressed.
+    pub namespace_parent: Option<DefId>,
     /// Span.
     pub span: Span,
 }

@@ -170,7 +170,7 @@ class SyntheticAudit(unittest.TestCase):
         def unresolved(path):
             data = read_manifest(path)
             if path == "crates/slime-cli/Cargo.toml":
-                data += b'\n[dev-dependencies]\nmissing = {path="../missing"}\n'
+                data += b'\n[dev-dependencies.missing]\npath = "../missing"\n'
             return data
         with self.assertRaisesRegex(ValueError, "unknown Cargo"):
             audit.candidate_inputs(policy, unresolved)
