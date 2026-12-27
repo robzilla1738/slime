@@ -17,6 +17,7 @@
 #endif
 
 #include <ctype.h>
+#include <inttypes.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -122,9 +123,101 @@ typedef struct {
     int tx_overflow;
     int resp_emitted;
     char req_id[128];
+#ifdef SLIME_RECORD_HEAP
+    int heap_window;
+    uint64_t heap_start, heap_peak, heap_count, heap_bytes;
+#endif
 } rec_conn_t;
 
 static rec_conn_t s_conns[SLIME_REC_MAX_CONNS];
+
+#ifdef SLIME_RECORD_HEAP
+/* Requested bytes between LLVM __slime_alloc and __slime_free events.
+ * No malloc headers or offsets: an owned buffer from a foreign allocator
+ * compatible with free() can still be dropped by Slime. Recorder metadata,
+ * C runtime allocations and allocator padding are outside this scope.
+ * Serialize events with the network recorder. Each overlapping interval sees
+ * all process-wide events, without attempting to attribute them to a task. */
+typedef struct heap_entry {
+    const void *ptr;
+    uint64_t bytes;
+    struct heap_entry *next;
+} heap_entry_t;
+
+#define HEAP_BUCKETS 4096u
+static heap_entry_t *s_heap[HEAP_BUCKETS];
+static uint64_t s_heap_live;
+static int s_heap_invalid;
+
+static heap_entry_t **heap_slot(const void *ptr) {
+    uintptr_t key = (uintptr_t)ptr >> 3;
+    heap_entry_t **slot = &s_heap[(key ^ (key >> 12)) % HEAP_BUCKETS];
+    while (*slot && (*slot)->ptr != ptr) slot = &(*slot)->next;
+    return slot;
+}
+
+static void heap_clear_locked(void) {
+    for (size_t i = 0; i < HEAP_BUCKETS; ++i) {
+        while (s_heap[i]) {
+            heap_entry_t *entry = s_heap[i];
+            s_heap[i] = entry->next;
+            free(entry);
+        }
+    }
+}
+
+void slime_runtime_record_alloc(const void *ptr, uint64_t bytes) {
+    pthread_mutex_lock(&s_rec_mu);
+    if (!s_rec_enabled || s_heap_invalid) goto done;
+    heap_entry_t **slot = heap_slot(ptr);
+    /* Reuse of an outstanding address means a free escaped the observer.
+     * Never guess its size or keep reporting after metadata loss. */
+    if (!ptr || *slot || bytes > UINT64_MAX - s_heap_live) goto invalid;
+    *slot = malloc(sizeof(**slot));
+    if (!*slot) goto invalid;
+    **slot = (heap_entry_t){ptr, bytes, NULL};
+    s_heap_live += bytes;
+    for (size_t i = 0; i < SLIME_REC_MAX_CONNS; ++i) {
+        rec_conn_t *c = &s_conns[i];
+        if (!c->heap_window) continue;
+        if (c->heap_count == UINT64_MAX || bytes > UINT64_MAX - c->heap_bytes) {
+            c->heap_window = 0;
+            continue;
+        }
+        c->heap_count++;
+        c->heap_bytes += bytes;
+        if (c->heap_peak < s_heap_live) c->heap_peak = s_heap_live;
+    }
+    goto done;
+invalid:
+    s_heap_invalid = 1;
+    heap_clear_locked();
+done:
+    pthread_mutex_unlock(&s_rec_mu);
+}
+
+void slime_runtime_record_free(const void *ptr) {
+    pthread_mutex_lock(&s_rec_mu);
+    if (s_rec_enabled && !s_heap_invalid) {
+        heap_entry_t **slot = heap_slot(ptr);
+        heap_entry_t *entry = *slot;
+        if (entry) {
+            s_heap_live -= entry->bytes;
+            *slot = entry->next;
+            free(entry);
+        }
+    }
+    pthread_mutex_unlock(&s_rec_mu);
+}
+
+static void heap_write_locked(FILE *mem, const rec_conn_t *c) {
+    if (s_heap_invalid || !c->heap_window) return;
+    fprintf(mem, ",\"slime_heap\":{\"allocations\":%" PRIu64
+            ",\"allocated_bytes\":%" PRIu64 ",\"peak_live_bytes\":%" PRIu64
+            ",\"live_start_bytes\":%" PRIu64 ",\"live_end_bytes\":%" PRIu64 "}",
+            c->heap_count, c->heap_bytes, c->heap_peak, c->heap_start, s_heap_live);
+}
+#endif
 
 static char **s_extra_deny = NULL;
 static size_t s_extra_deny_len = 0u;
@@ -561,6 +654,9 @@ static void on_exit_flush(void) {
         free(s_conns[i].tx);
         memset(&s_conns[i], 0, sizeof(s_conns[i]));
     }
+#ifdef SLIME_RECORD_HEAP
+    heap_clear_locked();
+#endif
     s_rec_enabled = 0;
     pthread_mutex_unlock(&s_rec_mu);
 }
@@ -664,7 +760,12 @@ static const uint8_t *find_hdr_end(const uint8_t *buf, size_t len) {
     return NULL;
 }
 
-static long parse_content_length(const uint8_t *buf, size_t hdr_len) {
+/* Keep the historical body's first Content-Length for replay. A heap
+ * interval additionally needs unambiguous framing, never a chunked prefix. */
+static long parse_content_length(const uint8_t *buf, size_t hdr_len, int response, int *exact) {
+    int found = 0;
+    long length = 0;
+    *exact = 1;
     size_t i = 0u;
     while (i < hdr_len && buf[i] != '\n') i++;
     if (i < hdr_len) i++;
@@ -674,7 +775,9 @@ static long parse_content_length(const uint8_t *buf, size_t hdr_len) {
         size_t le = i;
         if (le > ls && buf[le - 1u] == '\r') le--;
         if (i < hdr_len) i++;
-        if (le - ls > 15u && strncasecmp((const char *)(buf + ls), "Content-Length:", 15u) == 0) {
+        if (le - ls >= 18u && strncasecmp((const char *)(buf + ls), "Transfer-Encoding:", 18u) == 0)
+            *exact = 0;
+        if (le - ls >= 15u && strncasecmp((const char *)(buf + ls), "Content-Length:", 15u) == 0) {
             size_t p = ls + 15u;
             while (p < le && (buf[p] == ' ' || buf[p] == '\t')) p++;
             char tmp[32];
@@ -683,10 +786,18 @@ static long parse_content_length(const uint8_t *buf, size_t hdr_len) {
             tmp[tl] = '\0';
             char *end = NULL;
             long v = strtol(tmp, &end, 10);
-            if (end && end != tmp && v >= 0) return v;
+            if (found || p == le || !isdigit(buf[p]) || le - p != tl || v > SLIME_REC_HTTP_CAP)
+                *exact = 0;
+            if (!found && end != tmp && v >= 0) {
+                found = 1;
+                length = v;
+            }
+            while (*end == ' ' || *end == '\t') ++end;
+            if (end != tmp + tl) *exact = 0;
         }
     }
-    return 0;
+    if (response && !found) *exact = 0;
+    return length;
 }
 
 static void emit_handle_event_locked(
@@ -796,7 +907,8 @@ void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n
     const uint8_t *hend = find_hdr_end(c->rx, c->rx_len);
     if (!hend) { pthread_mutex_unlock(&s_rec_mu); return; }
     size_t hlen = (size_t)(hend - c->rx);
-    long clen = parse_content_length(c->rx, hlen);
+    int exact;
+    long clen = parse_content_length(c->rx, hlen, 0, &exact);
     if (c->rx_len < hlen + (size_t)clen) { pthread_mutex_unlock(&s_rec_mu); return; }
 
     /* Parse request line: METHOD SP PATH SP HTTP/... */
@@ -868,6 +980,10 @@ void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n
     strncpy(s_active_req_id, c->req_id, sizeof(s_active_req_id) - 1u);
     s_active_req_id[sizeof(s_active_req_id) - 1u] = '\0';
     if (pbuf) {
+#ifdef SLIME_RECORD_HEAP
+        c->heap_window = exact && c->rx_len == hlen + (size_t)clen && !c->resp_emitted;
+        c->heap_start = c->heap_peak = s_heap_live;
+#endif
         emit_handle_event_locked(SLIME_EV_REQUEST_START, "RequestStart", handle, c->req_id, pbuf);
         free(pbuf);
     }
@@ -881,6 +997,9 @@ void slime_runtime_record_net_write(uint64_t handle, const uint8_t *buf, size_t 
     if (!c || c->resp_emitted) { pthread_mutex_unlock(&s_rec_mu); return; }
     conn_append_buf_locked(&c->tx, &c->tx_len, &c->tx_cap, &c->tx_overflow, buf, n);
     if (c->tx_overflow) {
+#ifdef SLIME_RECORD_HEAP
+        c->heap_window = 0;
+#endif
         c->resp_emitted = 1;
         s_rec_complete = 0;
         s_rec_dropped_events++;
@@ -891,7 +1010,8 @@ void slime_runtime_record_net_write(uint64_t handle, const uint8_t *buf, size_t 
     const uint8_t *hend = find_hdr_end(c->tx, c->tx_len);
     if (!hend) { pthread_mutex_unlock(&s_rec_mu); return; }
     size_t hlen = (size_t)(hend - c->tx);
-    long clen = parse_content_length(c->tx, hlen);
+    int exact;
+    long clen = parse_content_length(c->tx, hlen, 1, &exact);
     if (c->tx_len < hlen + (size_t)clen) { pthread_mutex_unlock(&s_rec_mu); return; }
 
     int status = 0;
@@ -905,9 +1025,16 @@ void slime_runtime_record_net_write(uint64_t handle, const uint8_t *buf, size_t 
     if (mem) {
         fprintf(mem, "{\"status\":%d,\"body\":", status);
         write_redacted_body_locked(mem, c->tx + hlen, (size_t)clen);
+#ifdef SLIME_RECORD_HEAP
+        if (exact && c->tx_len == hlen + (size_t)clen && status >= 200 && status <= 599)
+            heap_write_locked(mem, c);
+#endif
         fputc('}', mem);
         fclose(mem);
     }
+#ifdef SLIME_RECORD_HEAP
+    c->heap_window = 0;
+#endif
     c->resp_emitted = 1;
     if (pbuf) {
         emit_handle_event_locked(SLIME_EV_RESPONSE_SENT, "ResponseSent", handle, c->req_id, pbuf);

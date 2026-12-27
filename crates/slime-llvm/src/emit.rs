@@ -1370,33 +1370,69 @@ oom:
 "#, alignment = TrapCode::Alignment as u32, oom = TrapCode::OutOfMemory as u32);
             out.push_str(&include_str!("wasm_heap.ir").replace("OOM_CODE", &(TrapCode::OutOfMemory as u32).to_string()));
         }
-        Target::Native => {
-            let _ = writeln!(out, "declare ptr @malloc(i64)");
-            let _ = writeln!(out, "declare void @free(ptr)");
-            let _ = writeln!(out, "define internal ptr @__slime_alloc(i64 %bytes) nounwind #0 {{");
-            let _ = writeln!(out, "  %sz_is_z = icmp eq i64 %bytes, 0");
-            let _ = writeln!(out, "  %sz = select i1 %sz_is_z, i64 8, i64 %bytes");
-            let _ = writeln!(out, "  %p = call ptr @malloc(i64 %sz)");
-            let _ = writeln!(out, "  %null = icmp eq ptr %p, null");
-            let _ = writeln!(out, "  br i1 %null, label %oom, label %ok");
-            let _ = writeln!(out, "ok:");
-            let _ = writeln!(out, "  ret ptr %p");
-            let _ = writeln!(out, "oom:");
-            let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::OutOfMemory as u32);
-            let _ = writeln!(out, "  unreachable");
-            let _ = writeln!(out, "}}");
-            let _ = writeln!(out, "define internal void @__slime_free(ptr %p) nounwind #0 {{");
-            let _ = writeln!(out, "  %null = icmp eq ptr %p, null");
-            let _ = writeln!(out, "  br i1 %null, label %done, label %do_free");
-            let _ = writeln!(out, "do_free:");
-            let _ = writeln!(out, "  call void @free(ptr %p)");
-            let _ = writeln!(out, "  br label %done");
-            let _ = writeln!(out, "done:");
-            let _ = writeln!(out, "  ret void");
-            let _ = writeln!(out, "}}");
-            let _ = writeln!(out);
-        }
+        Target::Native => emit_native_allocator(out, false),
     }
+}
+
+pub(super) fn emit_native_allocator(out: &mut String, record: bool) {
+    let _ = writeln!(out, "declare ptr @malloc(i64)");
+    let _ = writeln!(out, "declare void @free(ptr)");
+    if record {
+        out.push_str("declare void @slime_runtime_record_alloc(ptr, i64)\n");
+        out.push_str("declare void @slime_runtime_record_free(ptr)\n");
+    }
+    let _ = writeln!(out, "define internal ptr @__slime_alloc(i64 %bytes) nounwind #0 {{");
+    let _ = writeln!(out, "  %sz_is_z = icmp eq i64 %bytes, 0");
+    let _ = writeln!(out, "  %sz = select i1 %sz_is_z, i64 8, i64 %bytes");
+    let _ = writeln!(out, "  %p = call ptr @malloc(i64 %sz)");
+    let _ = writeln!(out, "  %null = icmp eq ptr %p, null");
+    let _ = writeln!(out, "  br i1 %null, label %oom, label %ok");
+    let _ = writeln!(out, "ok:");
+    if record {
+        out.push_str("  call void @slime_runtime_record_alloc(ptr %p, i64 %bytes)\n");
+    }
+    let _ = writeln!(out, "  ret ptr %p");
+    let _ = writeln!(out, "oom:");
+    let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::OutOfMemory as u32);
+    let _ = writeln!(out, "  unreachable");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out, "define internal void @__slime_free(ptr %p) nounwind #0 {{");
+    let _ = writeln!(out, "  %null = icmp eq ptr %p, null");
+    let _ = writeln!(out, "  br i1 %null, label %done, label %do_free");
+    let _ = writeln!(out, "do_free:");
+    if record {
+        out.push_str("  call void @slime_runtime_record_free(ptr %p)\n");
+    }
+    let _ = writeln!(out, "  call void @free(ptr %p)");
+    let _ = writeln!(out, "  br label %done");
+    let _ = writeln!(out, "done:");
+    let _ = writeln!(out, "  ret void");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
+}
+
+// Recording is selected at native link time, after the caller has obtained
+// the ordinary IR. Substitute only our own complete allocator definition.
+// Never instrument unrelated user/FFI malloc calls or report partial counts.
+pub(crate) fn recording_ir(ir: &str) -> Result<std::borrow::Cow<'_, str>, CodegenError> {
+    let has_allocator = ir.lines().any(|line| {
+        let line = line.trim_start();
+        (line.starts_with("define ") || line.starts_with("declare "))
+            && (line.contains("@__slime_alloc(") || line.contains("@__slime_free("))
+    });
+    if !has_allocator {
+        return Ok(ir.into());
+    }
+    let mut ordinary = String::new();
+    emit_native_allocator(&mut ordinary, false);
+    let (before, after) = ir.split_once(&ordinary).ok_or_else(|| {
+        CodegenError::new("cannot instrument an unrecognized native Slime allocator")
+    })?;
+    let mut result = String::with_capacity(ir.len() + 256);
+    result.push_str(before);
+    emit_native_allocator(&mut result, true);
+    result.push_str(after);
+    Ok(result.into())
 }
 
 /// Self-contained `memset`/`memcpy` for freestanding `wasm32` (`-nostdlib`).

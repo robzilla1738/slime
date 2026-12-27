@@ -198,7 +198,12 @@ pub fn compile_native_staged(
     } else {
         tmp.join("shim.c")
     };
-    fs::write(&ll_path, llvm_ir)
+    let staged_ir = if record_enabled {
+        crate::emit::recording_ir(llvm_ir)?
+    } else {
+        llvm_ir.into()
+    };
+    fs::write(&ll_path, staged_ir.as_bytes())
         .map_err(|e| CodegenError::new(format!("failed to write {}: {}", ll_path.display(), e)))?;
 
     let mut shim = String::new();
@@ -442,7 +447,8 @@ pub fn compile_native_staged(
             cmd.arg(flag);
         }
         if record_enabled {
-            cmd.arg(&rec_c_path).arg(&rt_rec_c_path).arg(&ckpt_c_path);
+            cmd.arg("-DSLIME_RECORD_HEAP=1")
+                .arg(&rec_c_path).arg(&rt_rec_c_path).arg(&ckpt_c_path);
         }
         if uses_tasks {
             cmd.arg(&tasks_c_path);
@@ -1074,6 +1080,10 @@ pub fn link_c_entries_for_cpu(
     let _ = fs::remove_dir_all(tmp);
     result
 }
+
+#[cfg(all(test, unix))]
+#[path = "recorded_heap_test.rs"]
+mod recorded_heap_test;
 
 #[cfg(test)]
 mod tests {
