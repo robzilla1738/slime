@@ -51,7 +51,7 @@ static slime_task_poll_t step(slime_task_frame_t *frame, void *ctx) {
     return SLIME_POLL_COMPLETED;
 }
 
-int main(void) {
+static void test_ready_queue(void) {
     slime_task_pool_t *pool = slime_task_pool_create(0, deny_after_admission, NULL);
     assert(pool);
     slime_task_scope_t *scope = slime_task_scope_create(pool);
@@ -90,4 +90,136 @@ int main(void) {
     slime_task_scope_destroy(scope);
     slime_task_pool_destroy(pool);
     puts("PASS ready queue: no allocations after admission");
+}
+
+typedef struct {
+    slime_chan_t *channel;
+    bool send;
+    int outcome;
+    unsigned done;
+} waiter_group_t;
+
+static slime_task_poll_t poll_waiter(slime_task_frame_t *frame, void *ctx) {
+    waiter_group_t *g = ctx;
+    uint64_t item = frame->id, rejected = 0;
+    if (!frame->state_tag++) {
+        int rc = g->send
+            ? slime_chan_poll_send_wait(g->channel, item, &item, true, 100, 0, false, NULL)
+            : slime_chan_poll_recv_wait(g->channel, item, true, 100, 0, false, &item);
+        assert(rc == 0);
+        return SLIME_POLL_PENDING;
+    }
+    /* Do not pass the deadline again. Expiry must already be recorded. */
+    if (g->send) {
+        assert(slime_chan_take_send_wait_result(g->channel, item, &rejected) == g->outcome);
+        assert(rejected == item);
+    } else {
+        assert(slime_chan_poll_recv(g->channel, frame->id, &item) == g->outcome);
+    }
+    g->done++;
+    return SLIME_POLL_COMPLETED;
+}
+
+#if ST_HAS_FIBERS
+static slime_task_poll_t fiber_waiter(slime_task_frame_t *frame, void *ctx) {
+    waiter_group_t *g = ctx;
+    uint64_t item = frame->id, rejected = 0;
+    if (g->send) {
+        assert(slime_chan_send_wait_blocking(g->channel, &item, UINT64_MAX - 1, &rejected) == g->outcome);
+        assert(rejected == frame->id);
+    } else {
+        assert(slime_chan_recv_wait_blocking(g->channel, UINT64_MAX - 1, &item) == g->outcome);
+    }
+    g->done++;
+    return SLIME_POLL_COMPLETED;
+}
+#endif
+
+static void test_waiters(bool send, bool fiber, bool close_channel) {
+    deny = false;
+    slime_task_pool_t *pool = slime_task_pool_create(0, NULL, NULL);
+    slime_task_scope_t *scope = slime_task_scope_create(pool);
+    waiter_group_t group = {slime_chan_create_rendezvous(pool, sizeof(uint64_t), "ready"),
+                            send, close_channel ? -1 : -2, 0};
+    assert(group.channel && scope);
+    for (unsigned i = 1; i <= TASKS; i++) {
+        slime_task_id_t id;
+#if ST_HAS_FIBERS
+        if (fiber) {
+            id = slime_task_scope_spawn_fiber(scope, 0, "fiber", fiber_waiter, &group);
+        } else
+#endif
+        {
+            assert(!fiber);
+            id = slime_task_scope_spawn(scope, 0, "poll", poll_waiter, &group);
+        }
+        assert(id && slime_task_pool_step_specific(pool, id));
+    }
+    assert(slime_task_pool_parked_count(pool) == TASKS);
+    deny = true;
+    if (!fiber && !send) {
+        /* Failed rendezvous copies must not detach a parked receiver. */
+        uint64_t item = 42, rejected = 0;
+        assert(slime_chan_try_send_owned(group.channel, &item, &rejected) == -1);
+        assert(rejected == item);
+        rejected = 0;
+        assert(slime_chan_poll_send_wait(group.channel, 0, &item, false, 0, 0, false, &rejected) == -1);
+        assert(rejected == item && denied == 2);
+        assert(slime_chan_waiter_count(group.channel) == TASKS);
+        denied = 0;
+    }
+    if (close_channel) slime_chan_close(group.channel, 0);
+    else assert(slime_chan_expire_waiters(group.channel, UINT64_MAX) == TASKS);
+    assert(!slime_task_pool_parked_count(pool));
+    assert(slime_task_scope_join_all(scope, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+    assert(group.done == TASKS && !denied && !slime_chan_waiter_count(group.channel));
+    slime_task_scope_destroy(scope);
+    slime_chan_destroy(group.channel);
+    slime_task_pool_destroy(pool);
+}
+
+static void test_timer_batches(void) {
+    deny = false;
+    slime_task_pool_t *pool = slime_task_pool_create(0, NULL, NULL);
+    slime_task_scope_t *scope = slime_task_scope_create(pool);
+    waiter_group_t groups[TASKS] = {0};
+    for (unsigned i = 0; i < TASKS; ++i) {
+        groups[i].channel = slime_chan_create_rendezvous(pool, sizeof(uint64_t), "timer");
+        groups[i].outcome = -2;
+        assert(groups[i].channel);
+    }
+
+    /* Leave the first wave's results unclaimed as the next wave parks. */
+    for (unsigned round = 0; round < 2; ++round) {
+        deny = false;
+        for (unsigned i = 0; i < TASKS; ++i) {
+            slime_task_id_t id = slime_task_scope_spawn(scope, 0, "timer", poll_waiter, &groups[i]);
+            assert(id && slime_task_pool_step_specific(pool, id));
+        }
+        deny = true;
+        slime_task_pool_fire_expired_timers(pool, 99);
+        assert(slime_task_pool_parked_count(pool) == TASKS);
+        slime_task_pool_fire_expired_timers(pool, 100);
+        assert(!denied && !slime_task_pool_parked_count(pool));
+    }
+    assert(slime_task_scope_join_all(scope, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+    assert(!scope->remaining && !denied);
+    for (unsigned i = 0; i < TASKS; ++i) {
+        assert(groups[i].done == 2);
+        slime_chan_destroy(groups[i].channel);
+    }
+    slime_task_scope_destroy(scope);
+    slime_task_pool_destroy(pool);
+}
+
+int main(void) {
+    test_ready_queue();
+    test_timer_batches();
+    for (int fiber = ST_HAS_FIBERS; fiber >= 0; --fiber) {
+        for (int send = 0; send <= 1; ++send) {
+            test_waiters(send, fiber, true);
+            test_waiters(send, fiber, false);
+        }
+    }
+    puts("PASS close and expiry without allocations for all admitted waiters");
 }
