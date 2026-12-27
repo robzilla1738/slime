@@ -1,6 +1,6 @@
 # Offline package upgrade checks
 
-Run from the repository root with Python 3.11+, OpenSSL 3 or newer, a built Slime CLI, LLVM 23 and a native linker.
+Run from the repository root with Python 3.11+, OpenSSL 3 or newer, a built Slime CLI, LLVM 23, a native linker, a C++17 compiler and Cargo with stable Rust.
 
 ```fish
 python3 -B bench/v008/packages/verify.py target/release/slime
@@ -45,3 +45,26 @@ slime check . --locked --offline
 - **Existing clients** can continue checking their cached signed version offline. The registry is consulted at installation and restoration. A bare cache copy without a matching signed lock cannot authorize a new registry dependency.
 - **Recovery** requires a direct registry dependency and an existing matching signed lock. `slime restore NAME` reads the registry specified by the manifest, verifies the exact package, version, digest, signing key and signature, and populates a missing cache without changing the manifest or lockfile. A divergent cache is rejected. An unavailable registry requires an archived copy for recovery.
 - **Scope** is a local static directory. Access to its files controls who can withdraw a release. Withdrawal prevents new selection and does not revoke signatures or disable existing clients. The separate missing-version test covers source disappearance. Remote publication, external adoption and cross-toolchain reproducibility remain outside these checks.
+
+## Two libraries in one process
+
+Run the mixed-language checks independently from the repository root with the command below. This path uses local source files and Rust path dependencies only. It needs neither loopback nor a registry. Set `CXX` to the C++ driver executable when `c++` is unavailable.
+
+```fish
+python3 -B bench/v008/packages/verify.py target/debug/slime --foreign-only
+```
+
+The [C++17 program](client.cpp) includes both generated C headers. The [Rust program](client.rs) forbids unsafe code and uses both generated safe Rust crates. Each final executable links both Slime libraries. The two programs independently report the conflict, unchanged and negative-order decisions followed by the winning point ID and squared distance. The closed point and the point without capacity must both lose.
+
+The harness keeps one build tree per language and makes changes only to temporary copies. These are development edits at the same package version. A normal run includes this campaign before the Slime application checks.
+
+| Revision | Expected output | Required evidence |
+| --- | --- | --- |
+| Original | `4 2 3 7 1` | Both hosts link and execute |
+| Change conflict decision code | `9 2 3 7 1` | Same C++ object, unchanged generated headers and Rust wrappers |
+| Reverse the tie rule | `9 2 3 11 1` | Both executables pick up the new implementation |
+| Rename each exported operation in turn | `9 2 3 11 1` after each migration | Stale C++ source, retained object link and Rust consumer each fail for the removed name before migration |
+| Restore policy | `4 2 3 11 1` | Original policy digest, bindings and object recovered |
+| Restore scoring | `4 2 3 7 1` | Original scoring digest, bindings and object recovered |
+
+Every transition also reruns the previously linked executables and requires their original outputs. Cargo uses a frozen lockfile after initial offline resolution. The JSON line records the per-stage consumer and object digests, observed outcomes and rejected APIs. The hosts are repository fixtures and do not establish external adoption or cross-host binary reproducibility.

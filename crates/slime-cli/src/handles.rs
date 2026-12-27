@@ -94,7 +94,10 @@ pub fn bind(
             func.ret_ty.clone()
         };
         let name = if c_entry {
-            let symbol = format!("__slime_record_{}", func.id.0);
+            // The C adapter and MIR object link through this symbol. MIR
+            // ordinals restart in every library, while exported C symbols
+            // already have to be unique across a final executable.
+            let symbol = format!("__slime_record_{}", export.export_symbol);
             if mir.func_by_name(&symbol).is_some()
                 || api.functions.iter().any(|f| f.export_symbol == symbol)
             {

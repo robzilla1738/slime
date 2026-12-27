@@ -288,14 +288,21 @@ def main():
         raise RuntimeError("Assertions are required")
     parser = argparse.ArgumentParser()
     parser.add_argument("compiler", type=Path, nargs="?", default=ROOT / "target/release/slime")
-    parser.add_argument("--registry-only", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--registry-only", action="store_true")
+    mode.add_argument("--foreign-only", action="store_true")
     args = parser.parse_args()
     binary = args.compiler.resolve(strict=True)
     compiler_hash = digest(binary)
     with tempfile.TemporaryDirectory(prefix="slime-offline-") as base:
         root = Path(base)
         print(json.dumps({"compiler": compiler_hash, "version": cli(binary, root, "--version")}), flush=True)
-        for case in (IMPORTER, DISPATCH):
+        if not args.registry_only:
+            from foreign import verify_links
+            hosts = verify_links(binary, root / "foreign", cli=cli, digest=digest,
+                                 stage_release=stage_release, cases=(IMPORTER, DISPATCH), version=BASE)
+            print(json.dumps(hosts, sort_keys=True), flush=True)
+        for case in (() if args.foreign_only else (IMPORTER, DISPATCH)):
             path = root / case.dependency
             report = registry_yank(binary, case, path / "signed")
             if not args.registry_only:
