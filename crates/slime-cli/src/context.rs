@@ -482,8 +482,14 @@ pub(crate) fn gather_context(
     let by_key: BTreeMap<&str, &ItemSlice> = items.iter().filter(|it| compile_target.is_none() || it.file == chosen.file).map(|it| (it.key.as_str(), it)).collect();
 
     // (a) Active diagnostics overlapping the chosen item (+ safe fixes).
-    let mut diags = db.diagnostics(chosen.file);
-    diags.extend(db.cross_pkg_diagnostics_for_file(chosen.file));
+    let linked = compile_target.and_then(|_| db.linked_entry(chosen.file));
+    let diags = if let Some(entry) = &linked {
+        entry.diagnostics.clone()
+    } else {
+        let mut diags = db.diagnostics(chosen.file);
+        diags.extend(db.cross_pkg_diagnostics_for_file(chosen.file));
+        diags
+    };
     let active: Vec<_> = diags
         .iter()
         .filter(|d| {
@@ -583,7 +589,7 @@ pub(crate) fn gather_context(
     // Never truncate a signature or an authored example into a different
     // program. An explicit null indicates that the whole record did not fit.
     let api = compile_target.map(|kind| {
-        let facts = facts::describe(&db, &fids, chosen, &items, kind);
+        let facts = facts::describe(&db, &fids, chosen, &items, kind, linked.as_ref());
         let cost = estimate_tokens(&facts.to_json_string()) + 1;
         if cost <= remaining {
             remaining -= cost;

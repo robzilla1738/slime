@@ -68,13 +68,30 @@ def check(binary):
             failed = subprocess.run([binary, "context", "shared", "--path", app, "--target", target],
                                     capture_output=True, text=True, timeout=10)
             assert failed.returncode and all(s in failed.stderr for s in ("ambiguous", "rates.shared", "pricing.shared"))
-        native = lookup(binary, app, "outer", "native")["api"]
+        outer = lookup(binary, app, "outer", "native")
+        assert not outer["diagnostics"], outer
+        native = outer["api"]
         web = lookup(binary, app, "outer", "web")["api"]
         assert native["graph_blake3"] != web["graph_blake3"]
         with (d / "web/lib.slime").open("a") as src:
             src.write("fn other() -> u32 { 7u32 }\n")
         assert web["graph_blake3"] != lookup(binary, app, "outer", "web")["api"]["graph_blake3"]
         assert native == lookup(binary, app, "outer", "native")["api"]
+        code = (app / "lib.slime").read_text()
+        (app / "lib.slime").write_text(code.replace("{ price() }", "{ typo() }"))
+        errors = lookup(binary, app, "outer", "native")["diagnostics"]
+        assert any("E0211" in diag and "typo" in diag for diag in errors), errors
+        (app / "lib.slime").write_text(code)
+        asset = app / "weights.bin"
+        asset.write_bytes(bytes([1]))
+        (app / "lib.slime").write_text(code.replace("{ price() }",
+            '{ let data = embed("weights.bin")\n price() + data[0usize].to_u32() }'))
+        first = lookup(binary, app, "outer", "web")
+        assert not first["diagnostics"], first
+        asset.write_bytes(bytes([2]))
+        second = lookup(binary, app, "outer", "web")
+        assert first["api"]["source_sha256"] == second["api"]["source_sha256"]
+        assert first["api"]["graph_blake3"] != second["api"]["graph_blake3"]
         src = d / "clock.slime"
         src.write_text("fn now() -> u64 { Clock.now_ns() }\n"
                        "pub fn sample() -> u64 uses { Clock } { now() }\n")

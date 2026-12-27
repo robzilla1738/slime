@@ -28,6 +28,7 @@ pub use trust::{
 };
 pub use vendor::vendor_package;
 
+pub use compile::linked::{check_linked_entry, LinkedEntry};
 pub use compile::buffer::{check_buffer, BufferSession, BufferReport, BufferOutline};
 pub use compile::{compile_package_tracking_calls, compile_package_with_sources, compile_package, compile_workspace, mangle_sym, CompilePkgOptions, CompiledPackage};
 pub use graph::{

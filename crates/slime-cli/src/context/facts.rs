@@ -18,7 +18,12 @@ fn package<'a>(db: &'a SlimeDb, path: &str) -> Option<&'a str> {
 
 /// Hash the selected graph's inputs, including private changes in dependencies.
 /// Lengths delimit variable fields even when a source contains embedded NULs.
-fn graph_digest(db: &SlimeDb, fids: &[FileId], target: TargetKind) -> String {
+fn graph_digest(
+    db: &SlimeDb,
+    fids: &[FileId],
+    target: TargetKind,
+    linked: Option<&slime_pkg::LinkedEntry>,
+) -> Option<String> {
     let mut hash = blake3::Hasher::new();
     let mut push = |s: &str| {
         hash.update(&(s.len() as u64).to_le_bytes());
@@ -29,6 +34,7 @@ fn graph_digest(db: &SlimeDb, fids: &[FileId], target: TargetKind) -> String {
         for pkg in ws.packages.values() {
             push(&pkg.name);
             push(&pkg.version);
+            push(pkg.snapshot_digest());
             push(&pkg.deps.len().to_string());
             for (alias, name) in &pkg.deps {
                 push(alias);
@@ -40,7 +46,37 @@ fn graph_digest(db: &SlimeDb, fids: &[FileId], target: TargetKind) -> String {
         push(db.file_path(fid).unwrap_or_default());
         push(db.source(fid).unwrap_or_default());
     }
-    hash.finalize().to_hex().to_string()
+    // Materialize only paths validated by the checker against their own
+    // package root. Do not cache a positive answer on a missing asset.
+    let mut assets = std::collections::BTreeSet::new();
+    if let Some(entry) = linked {
+        for request in &entry.embeds {
+            let path = request.resolve().ok()?;
+            if !path.is_file() {
+                return None;
+            }
+            let (_, digest) = slime_pkg::sha256_reader(std::fs::File::open(&path).ok()?).ok()?;
+            assets.insert((request.logical_path()?, path, digest));
+        }
+    } else {
+        for &fid in fids {
+            if let Some(mir) = db.verified_mir(fid) {
+                for (_, path, data) in mir.asset_inputs() {
+                    assets.insert((
+                        path.to_owned(),
+                        path.to_owned(),
+                        slime_pkg::sha256_hex(data),
+                    ));
+                }
+            }
+        }
+    }
+    for (logical, path, digest) in assets {
+        push(logical.to_str()?);
+        push(path.to_str()?);
+        push(&digest);
+    }
+    Some(hash.finalize().to_hex().to_string())
 }
 
 pub(super) fn choose<'a>(
@@ -101,14 +137,21 @@ pub(super) fn choose<'a>(
     }
 }
 
-fn function(db: &SlimeDb, item: &ItemSlice) -> Option<Json> {
+fn function(
+    db: &SlimeDb,
+    item: &ItemSlice,
+    linked: Option<&slime_pkg::LinkedEntry>,
+) -> Option<Json> {
     let hir = db.hir(item.file)?;
     let f = hir.fns.values().find(|f| {
         f.span.file == item.file
             && f.span.start as usize == item.byte_start
             && f.span.end as usize == item.byte_end
     })?;
-    let inferred = db.check_result(item.file)?.inferred_caps.get(&f.def_id);
+    let inferred = match linked {
+        Some(graph) => graph.inferred_caps.get(&(f.span.start, f.span.end)),
+        None => db.check_result(item.file)?.inferred_caps.get(&f.def_id),
+    };
     let params = f
         .params
         .iter()
@@ -148,6 +191,7 @@ pub(super) fn describe(
     item: &ItemSlice,
     items: &[ItemSlice],
     target: TargetKind,
+    linked: Option<&slime_pkg::LinkedEntry>,
 ) -> Json {
     let src = db.source(item.file).expect("collected source");
     // An example must be a real test referring to this definition in the
@@ -170,12 +214,17 @@ pub(super) fn describe(
             "source_sha256",
             text(&slime_pkg::sha256_hex(src.as_bytes())),
         ),
-        ("graph_blake3", text(&graph_digest(db, fids, target))),
+        (
+            "graph_blake3",
+            graph_digest(db, fids, target, linked)
+                .as_deref()
+                .map_or(Json::Null, text),
+        ),
         ("byte_start", Json::Number(item.byte_start as f64)),
         ("byte_end", Json::Number(item.byte_end as f64)),
         ("signature", text(&item.signature)),
         ("attributes", strings(&item.attributes)),
-        ("function", function(db, item).unwrap_or(Json::Null)),
+        ("function", function(db, item, linked).unwrap_or(Json::Null)),
         (
             "docs",
             if item.docs.is_empty() {

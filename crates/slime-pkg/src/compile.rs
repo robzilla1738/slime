@@ -4,6 +4,7 @@
 //! and lowers the linked graph into verified MIR, GPU IR, Interop ABI, and Package Interfaces.
 
 pub(crate) mod buffer;
+pub(crate) mod linked;
 
 use std::collections::BTreeMap;
 use std::path::Path;

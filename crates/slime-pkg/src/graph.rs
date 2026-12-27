@@ -658,7 +658,7 @@ pub fn find_shortest_cycle(edges: &BTreeMap<String, Vec<String>>) -> Option<Vec<
     best
 }
 
-fn topo_sort(edges: &BTreeMap<String, Vec<String>>) -> Vec<String> {
+pub(crate) fn topo_sort(edges: &BTreeMap<String, Vec<String>>) -> Vec<String> {
     let mut visited = BTreeSet::new();
     let mut order = Vec::new();
     for node in edges.keys() {

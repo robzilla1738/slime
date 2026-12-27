@@ -54,6 +54,13 @@ Run `python3 -B bench/v06/diff/run.py target/release/slime` to try the [Shop and
 
 For a package you are editing, try `slime test PATH --plan --json`. It runs every test and reports the dependencies it found. Use `slime test PATH --watch --reuse --json` to opt into reusing eligible passes. Compare with `slime test PATH --fresh --all` before relying on the result. See the [test planner measurements](v0.6-report.md#test-planning-preview).
 
+When a workspace selects different dependencies for web and native, set
+`initializationOptions.slimeCompileTarget` to `"web"` or `"native"` when
+starting the language server. The default is native. Restart the session
+to switch graphs. Match that choice with `slime context --target` or
+the MCP tool's `compile_target`. Save changes before comparing tools.
+The language server also sees open buffers. The CLI reads the files on disk.
+
 For a compiler error, run `slime context path/to/file.slime:42 --json` or call `slime_context` over MCP. Follow `diagnostic_sites` from the failing expression to the operation that imposed the requirement. For example, Slime can point from an aliased callback to a channel send inside the helper. [See the tested cases and limits](v0.6-report.md#higher-order-aliases-capability-inference-and-agent-diagnostics).
 
 ## Look up a declaration for the target you build

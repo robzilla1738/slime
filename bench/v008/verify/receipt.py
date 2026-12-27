@@ -483,6 +483,9 @@ def audit(out, binary, mode):
     command(sys.executable, "-B", BENCH / "cases/purchases/audit_cancellation.py",
             "--slime", binary, "--out", out / "purchases-cancel")
     smoke = mode == "smoke"
+    require((out / "context-history.log").read_text().splitlines() == [
+        f"{target} {6 if smoke else 500} distinct CLI, MCP and definition checks passed"
+        for target in ("native", "web")], "incomplete target-specific context history")
     command(sys.executable, "-B", BENCH / "cases/purchases/cancel_precedence.py",
             "--slime", binary, "--out", out / "cancel-precedence", "--verify",
             "--capture", out / "purchases-cancel/commit/register.slimerun")

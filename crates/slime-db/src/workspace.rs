@@ -93,6 +93,14 @@ pub struct LoadedPackage {
     pub cross_diagnostics: Vec<Diagnostic>,
 }
 
+impl LoadedPackage {
+    /// Digest of the manifest and all source files at workspace load time.
+    /// Include live overlay contents separately in any cache key.
+    pub fn snapshot_digest(&self) -> &str {
+        &self.snapshot.sha256
+    }
+}
+
 /// Multi-package workspace graph stored inside [`SlimeDb`].
 #[derive(Clone, Debug, Default)]
 pub struct WorkspaceState {
@@ -564,6 +572,22 @@ impl SlimeDb {
     /// Returns the loaded [`WorkspaceState`], if any.
     pub fn workspace(&self) -> Option<&WorkspaceState> {
         self.workspace.as_ref()
+    }
+
+    /// File-local analysis cannot type imported functions. Run the same
+    /// resolver as a package build, using live entry texts for all packages.
+    pub fn linked_entry(&self, file: FileId) -> Option<slime_pkg::LinkedEntry> {
+        let ws = self.workspace()?;
+        let name = ws.path_to_pkg.get(self.file_path(file)?)?;
+        let package = ws.packages.get(name)?;
+        if package.single_file_pkg && package.deps.is_empty() && self.check_result(file)?.embed_requests.is_empty() {
+            return None;
+        }
+        slime_pkg::check_linked_entry(name, file, ws.target, |dep| {
+            let pkg = ws.packages.get(dep)?;
+            let id = self.file_id(&canonical_path_string(&pkg.entry_file))?;
+            Some((&pkg.snapshot, self.source(id)?))
+        })
     }
 
     /// Returns combined diagnostics across every package in the loaded workspace.

@@ -26,6 +26,7 @@ pub struct LspServer {
     uri_cache: std::cell::RefCell<BTreeMap<String, CachedUriEntry>>,
     // Opt-in for a single-buffer client without filesystem notifications.
     single_buffer: bool,
+    target: TargetKind,
     buffer: slime_pkg::BufferSession,
     initialized: bool,
     shutdown_requested: bool,
@@ -46,6 +47,7 @@ impl LspServer {
             line_indexes: std::cell::RefCell::new(BTreeMap::new()),
             uri_cache: std::cell::RefCell::new(BTreeMap::new()),
             single_buffer: false,
+            target: TargetKind::Native,
             buffer: slime_pkg::BufferSession::default(),
             initialized: false,
             shutdown_requested: false,
@@ -122,6 +124,25 @@ impl LspServer {
 
         match method {
             "initialize" => {
+                if self.initialized {
+                    return (
+                        vec![rpc_error(id.unwrap_or(JsonValue::Null), -32600, "Already initialized")],
+                        false,
+                    );
+                }
+                // Pin one target per session. Changing it requires a new
+                // workspace so cached definitions cannot cross target graphs.
+                self.target = match params.and_then(|p| p.get("initializationOptions"))
+                    .and_then(|options| options.get("slimeCompileTarget"))
+                {
+                    None => TargetKind::Native,
+                    Some(JsonValue::String(s)) if s == "native" => TargetKind::Native,
+                    Some(JsonValue::String(s)) if s == "web" => TargetKind::Web,
+                    Some(_) => {
+                        let msg = "slimeCompileTarget must be native or web";
+                        return (vec![rpc_error(id.unwrap_or(JsonValue::Null), -32602, msg)], false);
+                    }
+                };
                 self.initialized = true;
                 if let Some(root_path) = extract_workspace_root(params) {
                     if params.and_then(|p| p.get("initializationOptions"))
@@ -129,7 +150,7 @@ impl LspServer {
                     {
                         self.single_buffer = true;
                     } else if root_path.join("slime.toml").is_file() {
-                        let _ = self.db.load_workspace(&root_path, TargetKind::Native);
+                        let _ = self.db.load_workspace(&root_path, self.target);
                         self.uri_cache.borrow_mut().clear();
                     }
                 }
@@ -392,7 +413,7 @@ impl LspServer {
         let edition = file_uri_to_path(uri)
             .and_then(|path| slime_pkg::Manifest::source_edition(&path).ok())
             .unwrap_or_default();
-        let rep = self.db.set_file_with_edition(uri, text, TargetKind::Native, edition);
+        let rep = self.db.set_file_with_edition(uri, text, self.target, edition);
         update_index(self.line_indexes.get_mut(), rep.file);
         vec![self.publish_diagnostics_for_uri(uri)]
     }
@@ -597,7 +618,7 @@ impl LspServer {
             Some(JsonValue::String(format)) if format == "lines" => symbol_line,
             Some(_) => return Err("invalid symbolFormat"),
         };
-        let report = self.buffer.check(&path, text, TargetKind::Native);
+        let report = self.buffer.check(&path, text, self.target);
         let outline = report.as_ref().and_then(|r| r.outline.as_ref());
         let reused = outline.is_some_and(|o| o.reused);
         let (diagnostics, symbols) = if let Some(outline) = outline {
@@ -607,7 +628,7 @@ impl LspServer {
             // Loose files and recovered syntax still need a local outline.
             let mut db = SlimeDb::new();
             let edition = slime_pkg::Manifest::source_edition(&path).unwrap_or_default();
-            let file = db.set_file_with_edition(uri, text, TargetKind::Native, edition).file;
+            let file = db.set_file_with_edition(uri, text, self.target, edition).file;
             let diagnostics = report.map_or_else(|| db.diagnostics(file), |r| r.diagnostics);
             (diagnostics, db.document_symbols(file))
         };
@@ -848,9 +869,16 @@ impl LspServer {
             let src = self.db.source(fid).unwrap_or("");
             let package = file_uri_to_path(uri)
                 .filter(|_| self.single_buffer)
-                .and_then(|path| slime_pkg::check_buffer(&path, src, TargetKind::Native));
+                .and_then(|path| slime_pkg::check_buffer(&path, src, self.target));
             let all = package.unwrap_or_else(|| {
                 let mut local = self.db.diagnostics(fid);
+                // In particular, a valid imported name can look unbound
+                // in isolation. Recheck the live graph before publishing it.
+                if local.iter().any(slime_diagnostics::Diagnostic::is_error) {
+                    if let Some(linked) = self.db.linked_entry(fid) {
+                        return linked.diagnostics;
+                    }
+                }
                 local.extend(self.db.cross_pkg_diagnostics_for_file(fid));
                 local
             });
