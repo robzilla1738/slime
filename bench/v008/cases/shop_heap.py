@@ -58,7 +58,7 @@ def run(slime, work):
     assert source.count(demo.RETRY_ORIG) == 1
     broken = demo._build_native_variant(slime, source.replace(demo.RETRY_ORIG, demo.BROKEN_BODY),
                                         work / "broken", "shop", True)
-    archive = demo.step_2_capture_faulty_native(broken, APP / "record.toml", work)
+    archive = demo.step_2_capture_faulty_native(broken, APP / "record-native.toml", work)
     incident = retain(slime, archive, contract, work)
     check(slime, archive, contract, incident, broken, 1, "A_retry", 12000)
     healthy = demo._build_native_variant(slime, source, work / "healthy", "shop", True)

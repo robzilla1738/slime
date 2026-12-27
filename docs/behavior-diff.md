@@ -183,9 +183,21 @@ directory, an existing destination or a filesystem without directory
 locking and hard links prevents publication. Explicitly exported cases
 and other directories are outside this limit.
 
-The native reader accepts the portable recorder's event count, sharing,
-request selection and field allowlist keys for compatibility.
-They do **not** filter or limit native output. Do not rely on them for privacy.
+Set `max_ring_events` to bound the number of native frames, including
+startup and SQL events. The first frame over that limit marks the run
+incomplete with `ring_overflow`. The recorder counts omitted frames and
+bytes. Zero keeps only the archive header. A retained case made from a
+partial run still cannot prove a fix.
+
+Native recording covers the process, including shared SQLite state.
+The portable controls `target_requests`, `capture_unrelated`, `allow_fields`
+and `allow_share` disable native recording with a diagnostic whenever
+present, even with an empty list or a false value. The service continues.
+Check the diagnostic and confirm a fresh recording exists before relying
+on it. Use [the synthetic native Shop policy](../apps/slime_shop/record-native.toml)
+only for synthetic trials. Its 320 frames cover the 20-exchange trial.
+The [portable Shop policy](../apps/slime_shop/record.toml) keeps its
+64-event limit and request selectors. Keep both kinds of recordings private.
 
 Native HTTP capture masks denied JSON values, including nested containers,
 before writing them. A denied URL query masks the request target or affected

@@ -40,7 +40,7 @@ def capture(name, slime, work):
     assert src.count(shop.demo.RETRY_ORIG) == 1
     broken = src.replace(shop.demo.RETRY_ORIG, shop.demo.BROKEN_BODY)
     binary = shop.demo._build_native_variant(slime, broken, work / "broken", "broken", True)
-    return shop.demo.step_2_capture_faulty_native(binary, shop.APP / "record.toml", work)
+    return shop.demo.step_2_capture_faulty_native(binary, shop.APP / "record-native.toml", work)
 
 
 def variants(seed, groups):

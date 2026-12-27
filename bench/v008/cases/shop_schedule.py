@@ -120,7 +120,7 @@ def exercise(binary, archive, requests, cancel, late=False):
     db = archive.with_suffix(".sqlite")
     spec = demo.ServerSpec(("env", "SLIME_GRANT_NET=loopback", "SLIME_GRANT_DB={db}", *selector,
                             str(binary), "--db", "{db}", "--port", "{port}",
-                            "--stop", "{stop}", "--record-policy", str(APP / "record.toml"),
+                            "--stop", "{stop}", "--record-policy", str(APP / "record-native.toml"),
                             "--record-out", str(archive)))
     states = {}
     replies = {}

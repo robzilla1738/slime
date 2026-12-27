@@ -183,6 +183,47 @@ def redaction(folder, binary):
                 and info["case_sha256"] == digest(case), f"mismatched redaction evidence for {stem}")
 
 
+def check_purchase(path):
+    db = path.resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(db, uri=True)) as conn:
+        require(list(conn.execute("SELECT id,cents FROM purchases")) == [(4101, 379)],
+                f"expected one committed purchase in {path}")
+
+
+def recording_event_limits(folder, binary):
+    full = []
+    for name in ("full", "exact", "short", "zero"):
+        tape = folder / f"ring-{name}.slimerun"
+        check_purchase(tape.with_suffix(".db"))
+        raw = tape.read_bytes()
+        end = 20 + int.from_bytes(raw[8:12], "little")
+        header = json.loads(raw[20:end], object_pairs_hook=unique)
+        info = json.loads(command(binary, "open", tape, "--json"), object_pairs_hook=unique)
+        if name == "full":
+            full = info["timeline"]
+            ids = [e["request_id"] for e in full if e["kind"] == "request_start"]
+            require(ids == ["4101"] and [e["sequence"] for e in full] == list(range(1, len(full) + 1)),
+                    "incorrect baseline sequence")
+        count = {"full": len(full), "exact": len(full), "short": len(full) - 1, "zero": 0}[name]
+        policy = 'mode = "all"\n' if name == "full" else f"[limits]\nmax_ring_events = {count}\n"
+        dropped = len(full) - count
+        require(tape.with_suffix(".toml").read_text() == policy
+                and info["format"] == "SLMRUN02" and info["recording_sha256"] == digest(tape)
+                and info["truncated"] is False and info["timeline"] == full[:count]
+                and info["complete"] is header["complete"] is (dropped == 0)
+                and header["incomplete_reason"] == ("ring_overflow" if dropped else None)
+                and info["dropped_events"] == header["dropped_events"] == dropped
+                and (header["dropped_bytes"] > 22 * dropped if dropped else header["dropped_bytes"] == 0),
+                f"invalid event-limit recording {name}")
+        if dropped:
+            case = tape.with_suffix(".slimecase")
+            kept = json.loads(command(binary, "open", case, "--json"), object_pairs_hook=unique)
+            require(kept["complete"] is False and kept["dropped_events"] == dropped
+                    and kept["timeline"] == full[:count] and kept["recording_sha256"] == digest(tape)
+                    and kept["contract_sha256"] == digest(BENCH / "cases/purchases/purchases.contract")
+                    and kept["case_sha256"] == digest(case), f"invalid retained event-limit case {name}")
+
+
 def recording_policy(folder, binary):
     for name in ("pipeline", "keepalive"):
         tape = folder / f"{name}.slimerun"
@@ -197,10 +238,20 @@ def recording_policy(folder, binary):
             and not list(folder.glob("*.tmp.*")), "short write damaged prior recording")
     require(not list(folder.glob("disabled-*.slimerun")), "disabled recorder persisted data")
     for i in range(13):
-        db = (folder / f"disabled-{i}.db").resolve().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(db, uri=True)) as conn:
-            require(list(conn.execute("SELECT id,cents FROM purchases")) == [(4101, 379)],
-                    f"policy control {i} did not serve the purchase")
+        check_purchase(folder / f"disabled-{i}.db")
+    for key, values in {
+        "capture_unrelated": ("false", "true"),
+        "allow_share": ("false", "true"),
+        "target_requests": ("[]", '["4101"]'),
+        "allow_fields": ("[]", '["cents"]'),
+    }.items():
+        for i, value in enumerate(values):
+            stem = folder / f"disabled-{key}-{i}"
+            check_purchase(stem.with_suffix(".db"))
+            require(stem.with_suffix(".toml").read_text() == f'mode = "all"\n{key} = {value}\n'
+                    and f"unsupported native recording policy key {key}" in stem.with_suffix(".stderr").read_text(),
+                    f"missing rejection for {key} = {value}")
+    recording_event_limits(folder, binary)
     retained = folder / "retained"
     winners = list(retained.glob("[0-4].slimerun"))
     require(len(winners) == 1 and winners[0].read_bytes().startswith(b"SLMRUN02")
@@ -208,10 +259,7 @@ def recording_policy(folder, binary):
             and not (retained / "other.bin").exists() and not (folder / "zero.slimerun").exists()
             and not list(retained.glob("*.tmp.*")), "retention count or preservation mismatch")
     for i in range(5):
-        db = (retained / f"{i}.db").resolve().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(db, uri=True)) as conn:
-            require(list(conn.execute("SELECT id,cents FROM purchases")) == [(4101, 379)],
-                    f"retention contender {i} did not commit")
+        check_purchase(retained / f"{i}.db")
     private = folder / "private.slimerun"
     data = private.read_bytes()
     require(data.startswith(b"SLMRUN02") and b"SYNTHETIC_FIELD_7359" not in data

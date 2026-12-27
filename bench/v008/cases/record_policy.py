@@ -28,6 +28,54 @@ def inspect_cli(slime, archive):
     return info
 
 
+def check_portable_controls(binary, out):
+    for key, values in {
+        "capture_unrelated": ("false", "true"),
+        "allow_share": ("false", "true"),
+        "target_requests": ("[]", '["4101"]'),
+        "allow_fields": ("[]", '["cents"]'),
+    }.items():
+        for i, value in enumerate(values):
+            stem = out / f"disabled-{key}-{i}"
+            policy = stem.with_suffix(".toml")
+            policy.write_text(f'mode = "all"\n{key} = {value}\n')
+            archive = stem.with_suffix(".slimerun")
+            log = stem.with_suffix(".stderr")
+            with log.open("w") as stderr, server(binary, stem.with_suffix(".db"), archive,
+                                                policy, stderr=stderr) as port:
+                assert post(port, 4101, REQUEST) == (201, receipt(4101))
+            assert not archive.exists(), (key, value)
+            assert f"unsupported native recording policy key {key}" in log.read_text()
+
+
+def check_event_limits(slime, binary, out):
+    def capture(name, limit=None):
+        archive = out / f"ring-{name}.slimerun"
+        policy = archive.with_suffix(".toml")
+        policy.write_text('mode = "all"\n' if limit is None else f"[limits]\nmax_ring_events = {limit}\n")
+        with server(binary, archive.with_suffix(".db"), archive, policy) as port:
+            assert post(port, 4101, REQUEST) == (201, receipt(4101))
+        header, _ = inspect(archive)
+        info = inspect_cli(slime, archive)
+        count = len(info["timeline"])
+        assert [e["sequence"] for e in info["timeline"]] == list(range(1, count + 1))
+        assert info["dropped_events"] == header["dropped_events"]
+        return archive, header, info["timeline"]
+
+    _, header, full = capture("full")
+    assert header["complete"] and len(full) > 1
+    _, header, exact = capture("exact", len(full))
+    assert header["complete"] and not header["dropped_events"] and not header["dropped_bytes"]
+    assert exact == full
+    for name, limit in (("short", len(full) - 1), ("zero", 0)):
+        archive, header, timeline = capture(name, limit)
+        assert timeline == full[:limit]
+        assert not header["complete"] and header["incomplete_reason"] == "ring_overflow"
+        assert header["dropped_events"] == len(full) - limit
+        assert header["dropped_bytes"] > 22 * header["dropped_events"]
+        inconclusive(slime, binary, archive, POLICY)
+
+
 def check_retention(binary, out, policy):
     folder = out / "retained"
     folder.mkdir()
@@ -121,6 +169,8 @@ def check(slime, out):
         used = len(raw) - 20 - int.from_bytes(raw[8:12], "little")
         assert 0 <= used <= budget and (used > 0) == bool(budget)
         inconclusive(slime, binary, archive, POLICY)
+    check_portable_controls(binary, out)
+    check_event_limits(slime, binary, out)
     check_retention(binary, out, policy)
     print("Native policy, retention, truncation and publication checks passed")
 

@@ -189,6 +189,7 @@ static int s_retention_enabled = 0;
 static size_t s_retention_limit = 0;
 static int s_frame_full = 0;
 static size_t s_frame_budget = SLIME_REC_MAX_BYTES;
+static size_t s_event_budget = SIZE_MAX;
 static char s_out_path[1024];
 static char s_incomplete_reason[128];
 /* A synchronous database callback has no connection ID. If requests
@@ -401,7 +402,7 @@ static const char *policy_space(const char *p, int multiline) {
     }
 }
 
-static const char *policy_list(const char *p, int deny) {
+static const char *policy_deny_list(const char *p) {
     if (*p != '[') return NULL;
     p = policy_space(p + 1, 1);
     while (*p != ']') {
@@ -412,7 +413,7 @@ static const char *policy_list(const char *p, int deny) {
             p++;
         }
         if (p == start) return NULL;
-        if (deny && !add_unique_str(&s_extra_deny, &s_extra_deny_len, &s_extra_deny_cap,
+        if (!add_unique_str(&s_extra_deny, &s_extra_deny_len, &s_extra_deny_cap,
                                     start, (size_t)(p - start))) return NULL;
         p = policy_space(p + 1, 1);
         if (*p == ']') break;
@@ -482,13 +483,15 @@ static int parse_policy(const char *p) {
                 p = policy_number(p, &n);
                 if (!p) return 0;
                 if (i == BYTES && n < s_frame_budget) s_frame_budget = n;
+                if (i == EVENTS) s_event_budget = n;
                 if (i == RETAINED) { s_retention_enabled = 1; s_retention_limit = n; }
-            } else if (i <= SHARE) {
-                if (!strncmp(p, "true", 4)) p += 4;
-                else if (!strncmp(p, "false", 5)) p += 5;
-                else return 0;
+            } else if (i != DENY) {
+                /* Native frames include process-wide state and arbitrary bytes.
+                 * Never promise portable request or field isolation here. */
+                fprintf(stderr, "slime: unsupported native recording policy key %s\n", keys[i]);
+                return 0;
             } else {
-                p = policy_list(p, i == DENY);
+                p = policy_deny_list(p);
                 if (!p) return 0;
             }
         }
@@ -843,19 +846,28 @@ static void push_frame_locked(uint16_t kind, char *json, size_t len) {
     /* Match the portable recorder: payload plus the 22-byte frame header.
      * Once over budget, retain only the contiguous prefix of the history. */
     size_t frame_bytes = len + 22u;
-    if (s_frame_full || frame_bytes > s_frame_budget - s_rec_bytes) {
-        s_frame_full = 1;
-        s_rec_complete = 0;
+    if (!s_frame_full) {
+        const char *reason = NULL;
+        if (s_frames_len >= s_event_budget) reason = "ring_overflow";
+        else if (frame_bytes > s_frame_budget - s_rec_bytes) reason = "byte_limit_exceeded";
+        if (reason) {
+            s_frame_full = 1;
+            s_rec_complete = 0;
+            strcpy(s_incomplete_reason, reason);
+        }
+    }
+    if (s_frame_full) {
         s_rec_dropped_events++;
         s_rec_dropped_bytes += (uint64_t)frame_bytes;
-        strncpy(s_incomplete_reason, "byte_limit_exceeded", sizeof(s_incomplete_reason) - 1u);
         free(json);
         return;
     }
     if (s_frames_len == s_frames_cap) {
         size_t ncap = s_frames_cap ? (s_frames_cap * 2u) : 64u;
+        if (ncap > s_event_budget) ncap = s_event_budget;
         rec_frame_t *nf = (rec_frame_t *)realloc(s_frames, ncap * sizeof(rec_frame_t));
         if (!nf) {
+            s_frame_full = 1;
             s_rec_complete = 0;
             s_rec_dropped_events++;
             s_rec_dropped_bytes += (uint64_t)frame_bytes;
@@ -1075,6 +1087,7 @@ void slime_runtime_record_init(int argc, char **argv) {
         return;
     }
     s_frame_budget = SLIME_REC_MAX_BYTES;
+    s_event_budget = SIZE_MAX;
     memset(s_public_labels, 0, sizeof(s_public_labels));
     s_retention_enabled = 0;
     s_frame_full = 0;

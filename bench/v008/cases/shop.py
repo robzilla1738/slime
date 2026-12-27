@@ -20,7 +20,7 @@ def run(slime, work):
     cosmetic_src = source.replace(demo.RETRY_ORIG, demo.PATCH1_BODY).replace(
         demo.COMMIT_ORIG, demo.COMMIT_PATCH1)
     broken = demo._build_native_variant(slime, broken_src, work / "broken", "broken", True)
-    archive = demo.step_2_capture_faulty_native(broken, APP / "record.toml", work)
+    archive = demo.step_2_capture_faulty_native(broken, APP / "record-native.toml", work)
     cosmetic = demo._build_native_variant(slime, cosmetic_src, work / "cosmetic", "cosmetic", True)
     good = demo._build_native_variant(slime, source, work / "good", "good", True)
     verify(slime, archive, HERE / "shop.contract", good,

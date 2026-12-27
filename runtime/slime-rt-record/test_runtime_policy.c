@@ -167,6 +167,16 @@ int main(int argc, char **argv) {
     char *repeated[] = {"probe", "--record-out", args[2], "--record-out", args[2]};
     slime_runtime_record_init(5, repeated);
     assert(!s_rec_enabled);
+    /* A zero-event policy stores no payload, but still counts every
+     * omitted frame, including its 22-byte prefix. A fresh initialization
+     * below must restore both budgets and clear the overflow state. */
+    assert(parse_policy("max_ring_events = 0"));
+    push_frame_locked(1, strdup("{}"), 2);
+    push_frame_locked(1, strdup("[1]"), 3);
+    assert(s_frame_full && !s_rec_complete && !strcmp(s_incomplete_reason, "ring_overflow"));
+    assert(!s_frames_len && !s_frames_cap && !s_rec_bytes);
+    assert(s_rec_dropped_events == 2 && s_rec_dropped_bytes == 49);
+
     slime_runtime_record_init(3, args);
     assert(s_rec_enabled);
     assert(parse_policy("max_bytes = 48"));

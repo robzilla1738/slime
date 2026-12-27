@@ -218,7 +218,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Slime v0.0.7 real native Shop faulty-capture offline rewind demo")
     parser.add_argument("--slime", type=Path, default=ROOT / "target/release/slime")
     parser.add_argument("--server-bin", type=Path, default=ROOT / "target/shop_fault/slime_shop")
-    parser.add_argument("--policy", type=Path, default=ROOT / "apps/slime_shop/record.toml")
+    parser.add_argument("--policy", type=Path, default=ROOT / "apps/slime_shop/record-native.toml")
     parser.add_argument("--contract", type=Path, default=HERE / "native_order.contract")
     parser.add_argument("--model-contract", type=Path, default=HERE / "order.contract")
     args = parser.parse_args()

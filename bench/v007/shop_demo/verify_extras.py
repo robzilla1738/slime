@@ -2,7 +2,7 @@
 1. Endpoints (/health, /ready, /metrics, /state, GET /orders/<id>, POST /orders),
    structured JSON stderr logs (request_id, tx_id), and deny-by-default grants.
 2. Graceful SIGTERM shutdown under active 32-client burst -> restart -> DB integrity.
-3. Opt-in recording overhead (--record-runtime + record.toml) vs default release build.
+3. Opt-in recording overhead (--record-runtime + record-native.toml) vs default release build.
 4. Native TLS 1.2/1.3 interop against independent curl, openssl s_client, and Python ssl
    (valid CA passes, untrusted CA rejected, wrong hostname rejected) + TLS vs loopback latency.
 """
@@ -391,7 +391,7 @@ def main() -> None:
     parser.add_argument("--default-bin", type=Path, default=ROOT / "target/shop_native/slime_shop")
     parser.add_argument("--record-bin", type=Path, default=ROOT / "target/shop_record/slime_shop")
     parser.add_argument("--tls-bin", type=Path, default=ROOT / "target/shop_tls/slime_shop")
-    parser.add_argument("--policy", type=Path, default=ROOT / "apps/slime_shop/record.toml")
+    parser.add_argument("--policy", type=Path, default=ROOT / "apps/slime_shop/record-native.toml")
     parser.add_argument("--out", type=Path, default=ROOT / "bench/v007/shop_demo/extras_evidence.json")
     args = parser.parse_args()
 
