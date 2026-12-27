@@ -1535,8 +1535,7 @@ fn run_tests(
     if backend == TestBackend::Jit && jobs > 1 && !mir.extern_fns.is_empty() {
         return Err("--jobs > 1 requires a module without foreign calls".into());
     }
-    let jit = std::cell::LazyCell::new(|| LiveSession::new(mir.clone(), jit_opts)
-        .map(LiveSession::into_image).map_err(|e| e.to_string()));
+    let jit = std::cell::LazyCell::new(|| crate::jit_tests::compile(mir, &tests, jit_opts));
     let mut batch = std::collections::VecDeque::new();
     for (i, (test_name, fn_name, fid)) in tests.iter().enumerate() {
         let t0 = Instant::now();
