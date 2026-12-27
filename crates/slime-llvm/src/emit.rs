@@ -903,6 +903,10 @@ pub fn emit_module_with_record_sites(
             }
             compute::append_simd(&mut out, &batch.symbol, &plan, options.target);
             exported.push(vector);
+            if native_maps {
+                compute::append_auto(&mut out, &batch.symbol);
+                exported.push(format!("{}_auto", batch.symbol));
+            }
         }
     }
 

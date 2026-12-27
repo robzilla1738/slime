@@ -121,6 +121,7 @@ pub fn prepare(
             reserve(&vector)?;
             if native {
                 reserve(&format!("{symbol}_scalar"))?;
+                reserve(&format!("{symbol}_auto"))?;
             } else {
                 exports.push(vector);
             }
@@ -157,6 +158,7 @@ extern "C" {
 /* Supply count floats per array, with output disjoint from both inputs.
    _simd returns count / 4 groups after writing all results including the tail.
    _scalar returns count. Minimum counts are 4 and 1 respectively.
+   _auto returns count and selects SIMD when at least one group fits.
    Zero means rejected with no writes. Maximum count is INT32_MAX. */
 "#,
         );
@@ -164,7 +166,8 @@ extern "C" {
             let _ = writeln!(
                 header,
                 "uint32_t {0}_simd(uint32_t count, const float *a, const float *b, float *out);\n\
-                 uint32_t {0}_scalar(uint32_t count, const float *a, const float *b, float *out);",
+                 uint32_t {0}_scalar(uint32_t count, const float *a, const float *b, float *out);\n\
+                 uint32_t {0}_auto(uint32_t count, const float *a, const float *b, float *out);",
                 batch.symbol
             );
         }

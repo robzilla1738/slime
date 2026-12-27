@@ -24,6 +24,10 @@ int main(void) {
     Map scalar[] = {slime_map_plus_scalar, slime_map_minus_scalar,
                     slime_map_times_scalar, slime_map_quotient_scalar,
                     slime_map_chain_scalar, slime_map_reverse_scalar, slime_map_blend_scalar};
+    Map automatic[] = {slime_map_plus_auto, slime_map_minus_auto,
+                       slime_map_times_auto, slime_map_quotient_auto,
+                       slime_map_chain_auto, slime_map_reverse_auto, slime_map_blend_auto};
+    static float selected[1000002];
     const uint32_t sizes[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 37, 63, 64, 65, 4096, 100003, 1000000};
     static float lhs[1000002], rhs[1000002], result[1000002];
     float *a = lhs + 1, *b = rhs + 1, *out = result + 1;
@@ -51,6 +55,12 @@ int main(void) {
                 assert(memcmp(&out[i], &expected, sizeof expected) == 0);
                 out[i] = 9999;
             }
+            /* The mutant changes the packed prefix only. This catches an
+               auto implementation that always invokes the scalar loop. */
+            memset(selected, 0, sizeof(float) * (n + 2));
+            selected[0] = selected[n + 1] = 9999;
+            assert(automatic[op](n, a, b, selected + 1) == n);
+            assert(selected[0] == 9999 && selected[n + 1] == 9999);
             uint32_t groups = map(n, a, b, out);
             assert(groups == n / 4 && out[-1] == 9999 && out[n] == 9999);
             for (uint32_t i = 0; i < n; ++i) {
@@ -64,6 +74,8 @@ int main(void) {
                 }
 #endif
                 assert(memcmp(&out[i], &expected, sizeof expected) == 0);
+                float chosen = groups ? expected : reference(op, a[i], b[i]);
+                assert(memcmp(&selected[1+i], &chosen, sizeof chosen) == 0);
             }
             if (n == 100003) printf("operation=%d groups=%u tail=%u\n", op, groups, n % 4);
         }
@@ -86,6 +98,12 @@ int main(void) {
         assert(!scalar[op](1, a, b, bad));
         assert(!map(7, a, b, bad));
         assert(!scalar[op](UINT32_MAX, b, b, a));
+        assert(!automatic[op](1, a, b, a));
+        assert(!automatic[op](3, NULL, b, a));
+        assert(!automatic[op](7, a, b, a + 1));
+        assert(!automatic[op](7, b, a + 1, a));
+        assert(!automatic[op](7, a, b, bad));
+        assert(!automatic[op](UINT32_MAX, b, b, a));
         assert(memcmp(before, a, sizeof before) == 0);
     }
 }

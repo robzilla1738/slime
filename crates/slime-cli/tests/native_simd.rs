@@ -149,7 +149,8 @@ fn forced_native_simd_runs_vectors_preserves_tails_and_rejects_unsupported_maps(
 int main() {
     const float a[] = {1, 2, 3, 4, 5};
     float out[5];
-    return slime_map_times_simd(5, a, a, out) != 1 || out[0] != 1 || out[4] != 25;
+    if (slime_map_times_simd(5, a, a, out) != 1 || out[0] != 1 || out[4] != 25) return 1;
+    return slime_map_times_auto(3, a, a, out) != 3 || out[2] != 9;
 }
 "#,
     )?;
@@ -313,6 +314,12 @@ fn x86_maps_preserve_cpu_and_bindings_in_elf_and_coff() -> std::io::Result<()> {
         for (name, _) in OPS {
             assert!(
                 symbols.contains(&format!(" T slime_map_{name}_scalar")),
+                "{symbols}"
+            );
+        }
+        for (name, _) in OPS {
+            assert!(
+                symbols.contains(&format!(" T slime_map_{name}_auto")),
                 "{symbols}"
             );
         }

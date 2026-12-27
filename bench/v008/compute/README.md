@@ -297,8 +297,14 @@ capacity and pointer validity.
   after processing any final one to three elements with the scalar helper.
 * `_scalar` forces the scalar loop and returns the number of elements.
   Use it for short inputs or a scalar reference. Both entry points return
-  zero without writes for counts below their minimum. Choose the entry
-  point explicitly. A rejected SIMD call does not dispatch another path.
+  zero without writes for counts below their minimum. A rejected SIMD
+  call does not dispatch another path.
+* `_auto` opts in to native lane selection. It calls the scalar entry
+  for one to three elements and SIMD for four or more. It returns the
+  element count on success, including the tail. Zero means no writes.
+  The same alignment, length and overlap rules apply. It never retries
+  a rejected call. This threshold is the width of one SIMD group.
+  It makes no claim about the fastest path on a particular CPU.
 
 Run the [native integration test](../../../crates/slime-cli/tests/native_simd.rs)
 with LLVM 23 tools (Clang, Clang++, llc, llvm-objdump, llvm-nm and llvm-lib or llvm-ar) on the path.

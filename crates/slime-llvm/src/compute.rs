@@ -340,6 +340,29 @@ entry:
     );
 }
 
+/// Choose an eligible native loop once. Use the checked forced entry
+/// points so the validation and rejection behavior cannot diverge.
+/// Keep both bodies out of line to avoid duplicating the vector kernel.
+pub(super) fn append_auto(ir: &mut String, batch: &str) {
+    let _ = writeln!(
+        ir,
+        r#"
+define i32 @{batch}_auto(i32 %count, ptr %a, ptr %b, ptr %out) nounwind #0 {{
+entry:
+  %short = icmp ult i32 %count, 4
+  br i1 %short, label %scalar, label %simd
+scalar:
+  %elements = tail call i32 @{batch}_scalar(i32 %count, ptr %a, ptr %b, ptr %out) noinline
+  ret i32 %elements
+simd:
+  %groups = call i32 @{batch}_simd(i32 %count, ptr %a, ptr %b, ptr %out) noinline
+  %ok = icmp ne i32 %groups, 0
+  %processed = select i1 %ok, i32 %count, i32 0
+  ret i32 %processed
+}}"#
+    );
+}
+
 // Signed GEP indices require a positive i32 count. Reject overlaps before
 // the first write, including partial overlaps in either direction. The two
 // read-only arrays may alias. Array capacity remains a C caller obligation.
