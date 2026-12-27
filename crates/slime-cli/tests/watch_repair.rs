@@ -134,7 +134,7 @@ impl WatchChecks {
             assert_eq!(
                 actual.get("event").and_then(JsonValue::as_str),
                 Some("check"),
-                "{step}"
+                "{step}: {actual:?}"
             );
             assert_eq!(
                 actual.get("diagnostics").and_then(JsonValue::as_array),
@@ -460,7 +460,8 @@ fn check_staggered_callers(name: &str, split: bool) {
     });
     checks.check("start", None, &[]);
     let missing = ["E0309"; CALLERS];
-    let (broken, _) = checks.check("append parameter", Some((RATES, REQUIRED_RATE)), &missing);
+    let (broken, incremental) = checks.check("append parameter", Some((RATES, REQUIRED_RATE)), &missing);
+    assert!(incremental, "the signature edit must retain the caller overlay");
     for (step, suffix, codes) in [
         ("repair", ", 4i32", &[][..]),
         ("undo", "", &missing[..]),

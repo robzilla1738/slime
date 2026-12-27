@@ -182,11 +182,17 @@ fn wait_for_change(
     deadline: Instant,
 ) -> Option<Snapshot> {
     loop {
-        let remaining = deadline.checked_duration_since(Instant::now())?;
-        events.receive(inputs, remaining);
+        if let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            events.receive(inputs, remaining);
+        }
+        // A coalesced write can finish during validation or as the wait
+        // expires. Even an expired wait owes the caller one final snapshot.
         let files = inputs.snapshot();
         if files != *before {
             return Some(files);
+        }
+        if Instant::now() >= deadline {
+            return None;
         }
     }
 }
@@ -327,7 +333,7 @@ impl Overlay {
         const MULTI_FILE: Duration = Duration::from_millis(250);
         let mut callers = 0;
         let mut adding = None;
-        let mut retried = false;
+        let mut final_read = false;
         let mut deadline = quiet_since + SINGLE_FILE;
         while files != inputs.files {
             let Some(batch) = self.validate_batch(inputs, sources, &files) else {
@@ -347,15 +353,16 @@ impl Overlay {
                         deadline = quiet_since + MULTI_FILE;
                     }
                 }
-                // Opening a replacement can consume the whole quiet period.
-                // Always reconcile one failed validation, even then. Waiting
-                // and further retries stay bounded by the original deadline.
-                if retried && Instant::now() >= deadline {
+                // Several notifications can describe the same partial save
+                // (truncate, prefix, complete file). A retry for a prefix must
+                // not consume the last read of the completed caller. Allow
+                // exactly one last reconciliation once the deadline expires.
+                if final_read {
                     return None;
                 }
-                retried = true;
+                final_read = Instant::now() >= deadline;
                 let mut latest = inputs.snapshot();
-                if writing && latest == files {
+                if writing && !final_read && latest == files {
                     latest = wait_for_change(inputs, &files, watcher.as_deref_mut()?, deadline)?;
                 }
                 if latest == files || latest == inputs.files {
@@ -378,7 +385,7 @@ impl Overlay {
             // polling interval for a stalled writer. Completion never waits.
             callers += advanced;
             quiet_since = Instant::now();
-            retried = false;
+            final_read = false;
             deadline = quiet_since + if callers > 1 { MULTI_FILE } else { SINGLE_FILE };
             // The first hint may cover only one of several completed writes.
             // Reconcile immediately, then wake on writes instead of repeatedly
@@ -662,7 +669,15 @@ fn retry_superseded_caller_bytes_but_reject_stable_unrelated_edits() {
     // finished its write by the time the worker reads the caller.
     fs::File::create_new(&path).expect("create empty fixture");
     let stale = inputs.snapshot();
+    let mut events = Notifications::new(&inputs);
     fs::write(&path, fixed).expect("finish save");
+    // No time remains to wait for the final notification. The complete
+    // caller is already on disk, and must be returned exactly once.
+    let expired = Instant::now() - Duration::from_millis(300);
+    let finished = wait_for_change(&inputs, &stale, &mut events, expired).expect("final caller");
+    assert_eq!(finished[&path], Some(blake3::hash(fixed.as_bytes())));
+    assert!(wait_for_change(&inputs, &finished, &mut events, expired).is_none());
+    drop(events);
     // Simulate a slow first read without sleeping or changing the deadlines.
     let started = Instant::now() - Duration::from_millis(300);
     overlay
