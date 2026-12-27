@@ -21,5 +21,5 @@ dependencies = []
 name = "slime_shop"
 version = "0.6.0"
 source = "path:slime_shop"
-sha256 = "c3e7f395c920b1cf4dd869271d8ed8708286d6d5f7d5f86928a855a36f106043"
+sha256 = "4130033adae19cd5c2507c90d8727e4a83e7f6b178f4ef8b901e3fa93ed9536e"
 dependencies = ["shop_catalog", "shop_payments"]
