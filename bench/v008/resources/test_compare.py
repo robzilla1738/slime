@@ -1,0 +1,50 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["psutil==7.2.2"]
+# ///
+"""Boundary controls for independently audited resource reports."""
+from copy import deepcopy
+import unittest
+
+import compare
+
+
+class Delta(unittest.TestCase):
+    def setUp(self):
+        self.pin = "a" * 40
+        self.a = {
+            "profile": compare.ledger.PROFILE, "platform": "test", "revision": self.pin,
+            "build": {"stripped_sections": [{"section": "text", "bytes": 9}], "inputs": {}},
+            "run": {"data": {"sha256": "points"}},
+            "summary": {"metrics": dict.fromkeys(compare.ledger.PROFILE["stretch"], 1000)},
+        }
+        self.b = deepcopy(self.a)
+        self.b["revision"] = "b" * 40
+
+    def test_strict_boundary_and_attribution(self):
+        self.b["build"]["stripped_sections"].append({"section": "text", "bytes": 51})
+        self.b["summary"]["metrics"]["native_download_bytes"] = 1050
+        result = compare.compare(self.a, self.b, self.pin)
+        self.assertEqual(result["verdict"], "PASS")
+        self.assertEqual(result["native_section_delta_bytes"], {"text": 51})
+        self.b["summary"]["metrics"]["native_download_bytes"] += 1
+        self.assertEqual(compare.compare(self.a, self.b, self.pin)["verdict"], "REVIEW")
+
+    def test_mismatched_inputs(self):
+        with self.assertRaises(ValueError):
+            compare.compare(self.a, self.b, self.b["revision"])
+        for path, value in [
+            (["profile"], {}), (["platform"], "other"), (["build", "inputs"], {"proof.json": "proof"}),
+            (["run", "data"], {}), (["summary", "metrics", "tree_rss_bytes"], None),
+        ]:
+            candidate = deepcopy(self.b)
+            obj = candidate
+            for key in path[:-1]:
+                obj = obj[key]
+            obj[path[-1]] = value
+            with self.assertRaises(ValueError):
+                compare.compare(self.a, candidate, self.pin)
+
+
+if __name__ == "__main__":
+    unittest.main()

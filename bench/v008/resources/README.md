@@ -19,3 +19,24 @@ The [profile](profile.toml) defines two download ceilings, stretch targets and a
 - Required missing counters, excessive sample gaps, changing tree membership and incomplete workloads prevent a pass. Measurement errors leave an inconclusive report when possible. Known violations fail. Stretch misses remain visible independently. The audit recomputes sizes, validates contiguous section ranges, checks receipts and real child discovery and injects missing data, a busy worker, an oversized download, an unbudgeted dependency and a TLS symbol.
 
 This local check cannot qualify a quiet host, establish a pinned baseline delta or measure scoped allocations, energy, device memory or browser RSS. Preserve the evidence with any published figures.
+
+## Compare two audited runs
+
+Supply two complete output directories built from clean checkouts and the full
+Git revision you picked as a baseline. Use the same host, system version, dataset
+and profile. Include proof in both bundles or neither. For a feature introduced
+in 0.0.8, pin an earlier working Dispatch build and identify it explicitly.
+The 0.0.7 repository baseline predates this workload.
+
+```fish
+uv run --script bench/v008/resources/compare.py target/baseline target/candidate --pin (git rev-parse 8937260)
+uv run --script bench/v008/resources/test_compare.py
+```
+
+The comparator checks both ledgers and the saved input files, reports compressed
+download and process-tree RSS deltas, and breaks native file changes down by
+section. A rise greater than 5% returns REVIEW (exit 1). A failed audit or
+incomparable input returns INCONCLUSIVE (exit 2). Underlying absolute-limit
+failures still block the release. Inspect the original reports for those failures.
+A clean comparison describes two observations. Establish reproducibility before
+assigning a cause. Platform strings alone cannot establish the physical host.
