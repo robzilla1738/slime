@@ -895,8 +895,13 @@ impl<T: Send + 'static> Chan<T> {
         let mut wake_recv_cancel = None;
         {
             let mut st = self.lock_state();
+            // Expiry already unlinked the waiter and cleared its wait edge.
+            // Deliver that outcome once, even if data or EOF arrived before
+            // rescheduling. Fresh polls still prefer immediate readiness.
+            if st.recv_timed_out.remove(&task_id) {
+                return (RecvWaitState::TimedOut, 0);
+            }
             if let Some(v) = st.recv_handoff.remove(&task_id) {
-                st.recv_timed_out.remove(&task_id);
                 st.seq = st.seq.saturating_add(1);
                 seq = st.seq;
                 st.recv_total = st.recv_total.saturating_add(1);
@@ -915,7 +920,6 @@ impl<T: Send + 'static> Chan<T> {
             }
             if let Some(v) = st.buf.pop_front() {
                 item = v;
-                st.recv_timed_out.remove(&task_id);
                 st.seq = st.seq.saturating_add(1);
                 seq = st.seq;
                 st.recv_total = st.recv_total.saturating_add(1);
@@ -949,7 +953,6 @@ impl<T: Send + 'static> Chan<T> {
                 let sw = st.send_waiters.pop_front().expect("checked non-empty");
                 cancel_tid = sw.timer_id;
                 item = sw.value;
-                st.recv_timed_out.remove(&task_id);
                 st.seq = st.seq.saturating_add(1);
                 let sseq = st.seq;
                 st.seq = st.seq.saturating_add(1);
@@ -963,21 +966,17 @@ impl<T: Send + 'static> Chan<T> {
                 }
                 sender_event = Some((sw.task_id, sseq));
             } else if st.closed {
-                st.recv_timed_out.remove(&task_id);
                 if let Some(wg) = &self.wait_graph {
                     wg.clear_waiting(task_id);
                 }
                 return (RecvWaitState::Closed, 0);
             } else if cancelled {
-                st.recv_timed_out.remove(&task_id);
                 st.recv_waiters.retain(|w| w.task_id != task_id);
                 if let Some(wg) = &self.wait_graph {
                     wg.clear_waiting(task_id);
                 }
                 return (RecvWaitState::Cancelled, 0);
-            } else if st.recv_timed_out.remove(&task_id)
-                || deadline_ns.is_some_and(|dl| now_ns >= dl)
-            {
+            } else if deadline_ns.is_some_and(|dl| now_ns >= dl) {
                 st.recv_waiters.retain(|w| w.task_id != task_id);
                 if let Some(wg) = &self.wait_graph {
                     wg.clear_waiting(task_id);
