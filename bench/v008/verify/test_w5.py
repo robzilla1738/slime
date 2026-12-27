@@ -8,6 +8,10 @@ def sample():
     return dict(binary=dict(sha256="a"*64, forbiddenLeaked=[]), split=dict(detected=True),
                 caps=dict(capacity_1_429=True, max_connections_128_enforced_and_recovered=True),
                 shutdown=dict(submitted=320, ackedBeforeSignal=17, pendingAtSignal=16,
+                              signal=dict(delayMs=40, elapsedMs=41, pending=16, connected=30,
+                                          acknowledged=17, submitted=33,
+                                          initial=[dict(id=str(i), startedMs=1, connectedMs=2,
+                                                        completedMs=3, status=200) for i in range(1, 17)]),
                               clean_sigterm_exit=0, acked=20, committed=21,
                               receipts=dict(checked=20, committed=21, unacknowledged=1)),
                 soak=dict(duration_s=30, warmup_s=5, prewarm_rows=50000, prewarm_attempts=50000, prewarm_ok=50000,
@@ -40,10 +44,23 @@ ok 4 - W5 refuses to start without a ledger row and can recover
 
     def test_fast_shutdown(self):
         report = sample()
+        report["shutdown"]["signal"].update(connected=327, submitted=336, acknowledged=320)
         report["shutdown"].update(submitted=337, ackedBeforeSignal=320, acked=321, committed=322,
                                   receipts=dict(checked=321, committed=322, unacknowledged=1))
         w5.audit(report, "a"*64)
         report["shutdown"]["submitted"] = 335
+        with self.assertRaises(ValueError):
+            w5.audit(report, "a"*64)
+
+    def test_signal_observations(self):
+        for edit in (dict(delayMs=80), dict(connected=16), dict(pending=0), dict(initial=[]),
+                     dict(submitted=321), dict(acknowledged=0), dict(elapsedMs=float("nan"))):
+            report = sample()
+            report["shutdown"]["signal"].update(edit)
+            with self.assertRaises(ValueError):
+                w5.audit(report, "a"*64)
+        report = sample()
+        report["shutdown"]["signal"]["initial"][0]["connectedMs"] = 4
         with self.assertRaises(ValueError):
             w5.audit(report, "a"*64)
 

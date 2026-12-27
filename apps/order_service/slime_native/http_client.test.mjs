@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import test from "node:test";
-import { SoakTraffic } from "./soak_traffic.mjs";
+import { SoakTraffic, runLoadChecks } from "./soak_traffic.mjs";
 import { httpCall } from "./http_client.mjs";
 
 test("fresh connections keep their diagnostics across early and partial HTTP failures", async t => {
@@ -19,7 +19,9 @@ test("fresh connections keep their diagnostics across early and partial HTTP fai
 
   const burst = { fresh: new Set(), start: performance.now(), lastConnectMs: 0 };
   for (const path of ["/early", "/partial"]) {
-    await assert.rejects(httpCall(server.address().port, path, {}, { burst }), error => {
+    const timing = {};
+    await assert.rejects(httpCall(server.address().port, path, {}, { burst, timing }), error => {
+      assert(timing.startedMs >= 0 && timing.connectedMs >= timing.startedMs);
       assert.equal(error.code, "ECONNRESET");
       assert.equal(error.localPort, ports.at(-1));
       assert.equal(error.reusedSocket, false);
@@ -96,4 +98,26 @@ test("reopening W5 checks acknowledged IDs and both receipts even when totals ba
   assert.throws(() => auditUnitImports(snap, 3, new Map([["1", receipt("1", "1")]])), /wrong HTTP/);
   assert.throws(() => auditUnitImports({ ...snap, receipts: snap.receipts.toReversed() }, 3, replies), /wrong stored/);
   assert.throws(() => auditUnitImports({ ...snap, orders: [["1", 2], ["3", 0]] }, 3, replies), /altered order/);
+});
+
+test("independent shutdown and soak checks both run once and preserve failures", async () => {
+  for (const mask of [0, 1, 2, 3]) {
+    const order = [];
+    const phase = bit => async () => {
+      order.push(bit);
+      if (mask & bit) throw new Error(String(bit));
+      return bit;
+    };
+    const trial = runLoadChecks(phase(1), phase(2));
+    if (mask) {
+      await assert.rejects(trial, error => {
+        assert(error instanceof AggregateError);
+        assert.deepEqual(error.errors.map(e => Number(e.cause.message)), [1, 2].filter(bit => mask & bit));
+        return true;
+      });
+    } else {
+      assert.deepEqual(await trial, { shutdown: 1, soak: 2 });
+    }
+    assert.deepEqual(order, [1, 2]);
+  }
 });

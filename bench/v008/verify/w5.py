@@ -1,6 +1,9 @@
 """Audit native W5 short-load evidence independently of the JS workload."""
 
 
+import math
+
+
 def require(condition, name):
     if not condition:
         raise ValueError(f"W5 evidence mismatch for {name}")
@@ -33,6 +36,38 @@ def writes(log):
             "ignored writes and ledger bootstrap")
 
 
+def verify_signal(drain):
+    signal = drain["signal"]
+    before = signal["submitted"]
+    connected = signal["connected"]
+    elapsed = signal["elapsedMs"]
+
+    def milliseconds(value):
+        return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+    require(signal["delayMs"] == 40 and milliseconds(elapsed), "signal timer")
+    require(count(before) and count(connected) and before <= drain["submitted"]
+            and connected <= before and signal["pending"] == drain["pendingAtSignal"]
+            and signal["acknowledged"] == drain["ackedBeforeSignal"]
+            and drain["ackedBeforeSignal"] <= connected
+            and before - drain["pendingAtSignal"] <= connected, "signal progress")
+    rows = signal["initial"]
+    require(len(rows) == 16 and before >= 16, "first wave")
+    for i, row in enumerate(rows, 1):
+        start, finish = row["startedMs"], row["completedMs"]
+        require(row["id"] == str(i) and milliseconds(start) and milliseconds(finish)
+                and start <= elapsed and start <= finish, "client timeline")
+        if "connectedMs" in row:
+            at = row["connectedMs"]
+            require(milliseconds(at) and start <= at <= finish, "connection timeline")
+        if "status" in row:
+            require("error" not in row and row["status"] in (200, 429, 503)
+                    and "connectedMs" in row, "client status")
+        else:
+            require(finish >= elapsed and row.get("error") in ("ECONNRESET", "ECONNREFUSED", "EPIPE"),
+                    "client disconnect")
+
+
 def audit(report, binary_hash):
     binary = report["binary"]
     require(binary["sha256"] == binary_hash and binary["forbiddenLeaked"] == [], "executable")
@@ -45,6 +80,7 @@ def audit(report, binary_hash):
             and count(before_signal) and 0 < before_signal <= drain["acked"]
             and before_signal + pending <= submitted
             and drain["clean_sigterm_exit"] == 0, "shutdown")
+    verify_signal(drain)
     receipts(drain["receipts"], drain["acked"], drain["committed"], drain["submitted"])
 
     run = report["soak"]

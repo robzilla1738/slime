@@ -11,7 +11,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { auditUnitImports } from "./receipt_audit.mjs";
-import { SoakTraffic } from "./soak_traffic.mjs";
+import { SoakTraffic, runLoadChecks } from "./soak_traffic.mjs";
 import { BURST_SIZE, httpCall } from "./http_client.mjs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
@@ -65,7 +65,7 @@ const extrasPath = process.env.EXTRAS_JSON ? resolve(process.env.EXTRAS_JSON) : 
 
 // Preserve the completed WAL view after shutdown. Capture both client and
 // database facts before checking them, including on a failed load trial.
-async function retainImports(phase, database, issued, replies, other) {
+async function retainImports(phase, database, issued, replies, other, signal) {
   if (!extrasPath) return;
   const prefix = join(extrasPath + ".imports", phase);
   const snapshot = prefix + ".sqlite";
@@ -79,7 +79,7 @@ async function retainImports(phase, database, issued, replies, other) {
   for (const [id, body] of replies) clients.push([id, 200, body]);
   const sha = path => createHash("sha256").update(readFileSync(path)).digest("hex");
   writeFileSync(prefix + ".json", JSON.stringify({
-    schema: "slime-w5-imports/1", phase, issued, clients,
+    schema: "slime-w5-imports/1", phase, issued, clients, signal,
     binary: sha(BIN), database: sha(snapshot),
   }) + "\n", { flag: "wx" });
 }
@@ -222,7 +222,8 @@ async function testCapacityAndMaxConns(work) {
       const closed = once(freed, "close");
       freed.destroy();
       await closed;
-      await sleep(40);
+      const delayMs = 40;
+    await sleep(delayMs);
       assert.deepEqual(await httpCall(cSrv.port, "/health"), [200, '{"ok":true}']);
     } finally {
       for (const s of idle) s.destroy();
@@ -249,14 +250,19 @@ async function testShutdownUnderBurst(work) {
     const errors = [];
     let stopping = false;
     let pending = 0;
+    const initial = [];
+    const burst = { start: performance.now(), fresh: new Set() };
     const workers = Array.from({ length: 16 }, async () => {
       // Retain at least 320 submissions. Fast servers must still have
       // active clients when the 40 ms signal timer fires.
       for (let k = 0; k < 20 || !stopping; k++) {
         const id = String(++seq);
+        const timing = seq <= 16 ? { id } : null;
+        if (timing) initial.push(timing);
         pending++;
         try {
-          const [st, body] = await httpCall(srv.port, "/import", { req_id: id, csv: `${id},1` }, { timeoutMs: 2500 });
+          const [st, body] = await httpCall(srv.port, "/import", { req_id: id, csv: `${id},1` }, { timeoutMs: 2500, burst, timing });
+          if (timing) timing.status = st;
           if (st === 200) replies.set(id, body);
           else {
             other.push([id, st]);
@@ -264,16 +270,23 @@ async function testShutdownUnderBurst(work) {
             else errors.push({ id, status: st });
           }
         } catch (error) {
+          if (timing) timing.error = error.code;
           other.push([id, (stopping ? "after-signal/" : "error/") + error.code]);
           if (!stopping || !["ECONNRESET", "ECONNREFUSED", "EPIPE"].includes(error.code)) {
             errors.push({ id, error: error.message });
           }
         } finally {
+          if (timing) timing.completedMs = performance.now() - burst.start;
           pending--;
         }
       }
     });
-    await sleep(40);
+    const delayMs = 40;
+    await sleep(delayMs);
+    const signal = {
+      submitted: seq, connected: burst.fresh.size, pending, acknowledged: replies.size,
+      elapsedMs: performance.now() - burst.start, delayMs, initial,
+    };
     const pendingAtSignal = pending;
     const ackedBeforeSignal = replies.size;
     stopping = true;
@@ -282,7 +295,8 @@ async function testShutdownUnderBurst(work) {
     } finally {
       await Promise.all(workers);
     }
-    await retainImports("shutdown", db, seq, replies, other);
+    console.log("Shutdown at signal", JSON.stringify(signal));
+    await retainImports("shutdown", db, seq, replies, other, signal);
     assert.deepEqual(errors, [], "unexpected shutdown responses or transport failures");
     assert(ackedBeforeSignal > 0 && pendingAtSignal > 0, "missing successful or outstanding work before SIGTERM");
     const snap = inspectOrderDb(db);
@@ -292,7 +306,7 @@ async function testShutdownUnderBurst(work) {
     assert.equal(snap.orders.length, snap.total);
     assert.equal(snap.requests.length, snap.total);
     console.log(`PASS shutdown_under_burst: acked=${acked} committed=${snap.total} submitted=${seq}`);
-    return { acked, ackedBeforeSignal, pendingAtSignal, receipts, committed: snap.total, submitted: seq, clean_sigterm_exit: 0 };
+    return { acked, ackedBeforeSignal, pendingAtSignal, signal, receipts, committed: snap.total, submitted: seq, clean_sigterm_exit: 0 };
   } finally {
     process.env = prevEnv;
   }
@@ -493,8 +507,10 @@ async function main() {
     const audit = auditBinary(BIN, work);
     const split = await testNativeSplitMutation(work);
     const caps = await testCapacityAndMaxConns(work);
-    const shutdown = await testShutdownUnderBurst(work);
-    const soak = await runSoak(work, 30);
+    const { shutdown, soak } = await runLoadChecks(
+      () => testShutdownUnderBurst(work),
+      () => runSoak(work, 30),
+    );
     process.chdir(origCwd);
     // Instrumented binaries must never supply paired performance evidence.
     if (process.env.SLIME_W5_ACCEPT_TRACE) return;

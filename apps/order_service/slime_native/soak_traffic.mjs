@@ -77,3 +77,19 @@ async function disconnectPartial(port) {
     socket.destroy();
   }
 }
+
+// Each workload owns its own server and database. Collect both outcomes
+// sequentially and never publish a combined result after either failure.
+export async function runLoadChecks(shutdown, soak) {
+  const results = {};
+  const failures = [];
+  for (const [phase, run] of Object.entries({ shutdown, soak })) {
+    try {
+      results[phase] = await run();
+    } catch (error) {
+      failures.push(new Error("W5 " + phase + " failed", { cause: error }));
+    }
+  }
+  if (failures.length) throw new AggregateError(failures, "W5 load checks failed");
+  return results;
+}

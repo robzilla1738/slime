@@ -308,6 +308,17 @@ Use Node 24 and a fresh output directory. When `EXTRAS_JSON` is set,
 `.imports`. It keeps the client results and a SQLite backup for both the
 shutdown and short load trials. The server has stopped before each backup.
 The full verifier requires these records, even when every total agrees.
+The shutdown and 30-second load checks run sequentially on separate
+databases. Both must pass. A failure in either prevents a combined report.
+The standalone audit checks both and exits nonzero on missing evidence.
+
+In `shutdown.json`, `signal` records the request counts just before SIGTERM
+and the first 16 clients' start, connection (if observed) and completion
+times. Times are milliseconds relative to the first wave's start. The
+40 ms timer starts after the first wave is submitted. A socket error
+observed after SIGTERM may belong to an earlier connection attempt.
+Require at least one acknowledged and one outstanding request at the
+signal. Preserve all 320 or more submissions when diagnosing a failure.
 
 To investigate one run in fish, set `order` to its order directory.
 

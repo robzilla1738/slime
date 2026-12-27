@@ -158,16 +158,22 @@ class ImportEvidence(unittest.TestCase):
         self.save(self.clients)
         report = {"receipts": {"checked": 1, "committed": 1, "unacknowledged": 0}}
         load = {
-            "shutdown": dict(report, submitted=2),
+            "shutdown": dict(report, submitted=2, signal={"initial": [
+                {"id": "1", "status": 200}, {"id": "2", "error": "EPIPE"}
+            ]}),
             "soak": dict(report, prewarm_attempts=2, bursts={"cycles": 0, "attempted": 0}),
         }
         with self.assertRaises(FileNotFoundError):
             audit(self.folder, "a" * 64, load)
         doc = json.loads((self.folder / "soak.json").read_text())
-        doc.update(phase="shutdown", clients=[self.clients[0], ["2", "after-signal/EPIPE"]])
+        doc.update(phase="shutdown", signal=load["shutdown"]["signal"], clients=[self.clients[0], ["2", "after-signal/EPIPE"]])
         (self.folder / "shutdown.json").write_text(json.dumps(doc))
         (self.folder / "shutdown.sqlite").write_bytes(self.db.read_bytes())
         audit(self.folder, "a"*64, load)
+        with self.assertRaisesRegex(ValueError, "signal mismatch"):
+            load["shutdown"]["signal"]["initial"][0]["status"] = 429
+            audit(self.folder, "a"*64, load)
+        load["shutdown"]["signal"]["initial"][0]["status"] = 200
         with self.assertRaises(ValueError):
             audit(self.folder, "b"*64, load)
         self.save([self.clients[0], ["2", "error/burst/ECONNRESET/fresh"]])

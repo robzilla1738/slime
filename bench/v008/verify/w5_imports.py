@@ -90,6 +90,14 @@ def audit(folder, binary, report):
         sent = (row["submitted"] if phase == "shutdown" else
                 row["prewarm_attempts"] + row["bursts"]["cycles"] * 16 + row["bursts"]["attempted"])
         observed = inspect(folder, phase, binary)
+        if phase == "shutdown":
+            raw = json.loads((folder / "shutdown.json").read_bytes(), object_pairs_hook=unique)
+            signal = row["signal"]
+            check(raw.get("signal") == signal, "shutdown signal mismatch")
+            outcomes = {key: status for key, status, *_ in raw["clients"]}
+            for client in signal["initial"]:
+                status = client.get("status") or "after-signal/" + client["error"]
+                check(outcomes.get(client["id"]) == status, "shutdown first wave")
         check(observed == {**row["receipts"], "issued": sent, "unexpected": 0}
               and observed["checked"] > 0, f"{phase} outcomes")
 

@@ -2,7 +2,7 @@ import http from "node:http";
 
 export const BURST_SIZE = 80;
 
-export function httpCall(port, path, body, { method, agent = false, timeoutMs = 5000, burst } = {}) {
+export function httpCall(port, path, body, { method, agent = false, timeoutMs = 5000, burst, timing } = {}) {
   const payload = body === undefined ? undefined : JSON.stringify(body);
   const headers = payload === undefined ? {} : {
     "Content-Type": "application/json",
@@ -10,6 +10,7 @@ export function httpCall(port, path, body, { method, agent = false, timeoutMs = 
   };
   return new Promise((resolve, reject) => {
     const started = performance.now();
+    if (timing) timing.startedMs = started - burst.start;
     let connectedAt, localPort;
     const req = http.request({
       host: "127.0.0.1",
@@ -28,6 +29,7 @@ export function httpCall(port, path, body, { method, agent = false, timeoutMs = 
       function connected() {
         localPort = socket.localPort;
         connectedAt = performance.now();
+        if (timing) timing.connectedMs = connectedAt - burst.start;
         if (burst) {
           if (!req.reusedSocket) burst.fresh.add(socket);
           burst.ports?.set(body.req_id, localPort);
