@@ -5,10 +5,11 @@ import subprocess
 import sys
 import unittest
 from contextlib import closing
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from w5_imports import audit, inspect, sha
+from w5_imports import audit, batch_number, inspect, sha
 
 
 class ImportEvidence(unittest.TestCase):
@@ -75,6 +76,44 @@ class ImportEvidence(unittest.TestCase):
                     self.observe()
             self.db.write_bytes(backup)
 
+    def test_awaited_batches(self):
+        lanes = [16] * 2 + ([16] * 10 + [80]) * 2
+        expected = [i for i, size in enumerate(lanes) for _ in range(size)]
+        self.assertEqual([batch_number(str(i+1), 32) for i in range(sum(lanes))], expected)
+        # Isolate the import verifier on two 16-request batches. The full
+        # load audit separately enforces the 50,000-success prewarm.
+        load = dict(prewarm_attempts=16, prewarm_ok=1)
+        with closing(sqlite3.connect(self.db)) as db:
+            body = json.dumps(dict(req_id="17", decisions=[1], total_cents="2"))
+            db.execute("INSERT INTO requests VALUES('17', ?, ?)", (sha256(b"17,1\n").hexdigest(), body))
+            db.execute("INSERT INTO orders VALUES('17', 1)")
+            db.execute("UPDATE ledger SET total=2")
+            db.commit()
+        clients = [[str(i), 429] for i in range(1, 33) if i not in (1, 17)]
+        clients.extend([["1", 200, self.body], ["17", 200, body]])
+
+        def check(observed):
+            self.prepare_phase("soak", observed)
+            return inspect(self.folder, "soak", sha(self.db), load=load)
+
+        self.assertEqual(check(clients)["checked"], 2)
+        # Replies within the same group can be reordered freely.
+        self.assertEqual(check([clients[1], clients[0], *clients[2:]])["checked"], 2)
+        for i, j in [(0, 15), (-2, -1)]:
+            altered = clients.copy()
+            altered[i], altered[j] = altered[j], altered[i]
+            with self.assertRaisesRegex(ValueError, "client batch"):
+                check(altered)
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("UPDATE requests SET rowid=-rowid")
+            for key, total in [("17", "1"), ("1", "2")]:
+                reply = json.dumps(dict(req_id=key, decisions=[1], total_cents=total))
+                db.execute("UPDATE requests SET outcome=? WHERE req_id=?", (reply, key))
+                clients[-1 if key == "17" else -2][2] = reply
+            db.commit()
+        with self.assertRaisesRegex(ValueError, "durable batch"):
+            check(clients)
+
     def test_lost_reply(self):
         self.save([["1", 504], ["2", 503]])
         self.assertEqual(self.observe()["unacknowledged"], 1)
@@ -90,7 +129,7 @@ class ImportEvidence(unittest.TestCase):
         report = {
             "schema": "slime-w5-imports/1",
             "phase": phase,
-            "issued": 2,
+            "issued": len(clients if clients is not None else self.clients),
             "clients": clients if clients is not None else self.clients,
             "binary": sha(self.db),
             "database": sha(snapshot),

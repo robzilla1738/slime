@@ -1,6 +1,7 @@
 """Audit native W5 short-load evidence independently of the JS workload."""
 
 
+from decimal import Decimal, ROUND_HALF_UP
 import math
 
 
@@ -14,7 +15,7 @@ def count(value):
 
 
 def receipts(row, checked, committed, issued):
-    require(all(map(count, (checked, committed, issued))) and 0 < checked <= committed <= issued
+    require(all(map(count, row.values())) and all(map(count, (checked, committed, issued))) and 0 < checked <= committed <= issued
             and row == dict(checked=checked, committed=committed,
                             unacknowledged=committed - checked), "reopened receipts")
 
@@ -46,7 +47,8 @@ def verify_signal(drain):
         return type(value) in (int, float) and math.isfinite(value) and value >= 0
 
     require(signal["delayMs"] == 40 and milliseconds(elapsed), "signal timer")
-    require(count(before) and count(connected) and before <= drain["submitted"]
+    require(count(signal["pending"]) and count(signal["acknowledged"])
+            and count(before) and count(connected) and before <= drain["submitted"]
             and connected <= before and signal["pending"] == drain["pendingAtSignal"]
             and signal["acknowledged"] == drain["ackedBeforeSignal"]
             and drain["ackedBeforeSignal"] <= connected
@@ -58,10 +60,12 @@ def verify_signal(drain):
             and sum(lanes) == before and sum(max(20, n) for n in lanes) == drain["submitted"],
             "per-client submissions")
     early_ok = early_rejected = connected_pending = late_connections = 0
+    previous_start = 0
     for i, row in enumerate(rows, 1):
         start, finish = row["startedMs"], row["completedMs"]
         require(row["id"] == str(i) and milliseconds(start) and milliseconds(finish)
-                and start <= elapsed and start <= finish, "client timeline")
+                and previous_start <= start <= elapsed and start <= finish, "client timeline")
+        previous_start = start
         if "connectedMs" in row:
             at = row["connectedMs"]
             require(milliseconds(at) and start <= at <= finish, "connection timeline")
@@ -101,13 +105,13 @@ def audit(report, binary_hash):
     require(count(submitted) and submitted >= 320 and count(pending) and pending == 16
             and count(before_signal) and 0 < before_signal <= drain["acked"]
             and before_signal + pending <= submitted
-            and drain["clean_sigterm_exit"] == 0, "shutdown")
+            and count(drain["clean_sigterm_exit"]) and drain["clean_sigterm_exit"] == 0, "shutdown")
     verify_signal(drain)
     receipts(drain["receipts"], drain["acked"], drain["committed"], drain["submitted"])
 
     run = report["soak"]
     require(run["duration_s"] == 30 and run["warmup_s"] == 5 and run["prewarm_rows"] == 50000
-            and run["unexpected"] == 0, "load protocol")
+            and count(run["unexpected"]) and run["unexpected"] == 0, "load protocol")
     burst = run["bursts"]
     cycles = burst["cycles"]
     require(all(count(burst[k]) for k in ("cycles", "waves", "partialWrites", "connected",
@@ -134,7 +138,16 @@ def audit(report, binary_hash):
     receipts(run["receipts"], run["ok"], run["db_total"], issued)
 
     before, after = (run[f"rss_win{i}_median_bytes"] for i in (1, 2))
-    require(before > 0 and 0 < 10 * after < 11 * before, "memory growth")
+    require(count(before) and count(after) and before > 0 and 0 < 10 * after < 11 * before,
+            "memory growth")
+    # The producer samples ps RSS in KiB, then reports bytes. Reproduce
+    # Number(growthPct.toFixed(3)) including halfway cases on binary64.
+    pct = Decimal.from_float((after - before) / before * 100)
+    rounded = float(pct.quantize(Decimal("0.001"), rounding=ROUND_HALF_UP))
+    require(type(run.get("rss_growth_pct")) in (int, float) and run["rss_growth_pct"] == rounded
+            and all(count(run.get(k)) and run[k] > 0 and run[k] % 1024 == 0
+                    for k in ("rss_after_prewarm_bytes", "rss_final_bytes")),
+            "RSS summary")
     for i, median in enumerate((before, after), 1):
         samples = sorted(run[f"rss_win{i}_kib"])
         require(samples and samples[0] > 0 and all(map(count, samples))
@@ -156,6 +169,9 @@ def audit(report, binary_hash):
     require(sum(w["lastConnectMs"] for w in waves) <= fds[-1]["ms"] + (len(waves) + 1) / 2,
             "burst durations exceed elapsed load time")
     start = fds[warm]["fds"]
-    require(start == run["fd_post_warmup"] and start > 0 and fds[-1]["ms"] >= 35000
+    require(count(run.get("fd_max")) and run["fd_max"] == max(s["fds"] for s in fds)
+            and count(run["fd_post_warmup"]) and count(run["fd_final"])
+            and type(run["fd_leak_delta"]) is int
+            and start == run["fd_post_warmup"] and start > 0 and fds[-1]["ms"] >= 35000
             and 0 < fds[-1]["fds"] == run["fd_final"] <= start
             and run["fd_leak_delta"] == run["fd_final"] - start, "descriptors")

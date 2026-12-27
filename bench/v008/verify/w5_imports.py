@@ -29,6 +29,15 @@ def receipt(text, key, position):
           and type(data["decisions"][0]) is int, f"receipt {key}")
 
 
+def batch_number(key, end):
+    """The load client awaits each 16-request group, then an 80-request burst every tenth cycle."""
+    offset = int(key) - 1
+    if offset < end:
+        return offset // 16
+    block, within = divmod(offset - end, 10 * 16 + 80)
+    return end // 16 + block * 11 + min(within // 16, 10)
+
+
 def inspect(folder, phase, binary, *, load=None):
     snapshot = folder / f"{phase}.sqlite"
     report = json.loads((folder / f"{phase}.json").read_bytes(), object_pairs_hook=unique)
@@ -59,6 +68,14 @@ def inspect(folder, phase, binary, *, load=None):
         # IDs are assigned before issuing each batch. A total across the
         # entire run cannot establish when the prewarm target was reached.
         end = load["prewarm_attempts"]
+        # retainImports stores failures and successes separately. Completion
+        # order within either list cannot cross an awaited batch boundary.
+        latest = {False: -1, True: -1}
+        for key, status, *_ in report["clients"]:
+            group = batch_number(key, end)
+            ok = status == 200
+            check(group >= latest[ok], "out-of-order client batch")
+            latest[ok] = group
         acknowledged = sum(int(key) <= end for key in replies)
         previous = sum(int(key) <= end - 16 for key in replies)
         check(acknowledged == load["prewarm_ok"] and previous < 50000, "prewarm acknowledgements")
@@ -72,6 +89,7 @@ def inspect(folder, phase, binary, *, load=None):
         check(db.execute("SELECT count(*) FROM orders").fetchone() == (total,), "duplicate order")
         check(db.execute("SELECT id, total FROM ledger").fetchall() == [(1, total)], "ledger")
         rows = db.execute("SELECT req_id, payload_hash, outcome FROM requests ORDER BY rowid")
+        previous_batch = -1
         missing = set(replies)
         for pos, (key, payload, outcome) in enumerate(rows, 1):
             check(key in seen and key not in rejected and orders.pop(key, None) == 1,
@@ -79,6 +97,12 @@ def inspect(folder, phase, binary, *, load=None):
             check(hashlib.sha256(f"{key},1\n".encode()).hexdigest() == payload, f"payload {key}")
             receipt(outcome, key, pos)
             if key in replies:
+                if load is not None:
+                    # Only acknowledged imports must have committed before
+                    # a later batch was issued. A 504 may race the writer.
+                    group = batch_number(key, end)
+                    check(group >= previous_batch, "out-of-order durable batch")
+                    previous_batch = group
                 receipt(replies[key], key, pos)
                 missing.remove(key)
         check(not missing and not orders, "missing durable receipt")

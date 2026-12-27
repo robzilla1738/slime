@@ -19,11 +19,12 @@ def sample():
                           receipts=dict(checked=50239, committed=50239, unacknowledged=0),
                           bursts=dict(waves=1, cycles=10, partialWrites=16, attempted=80, connected=80, maxConnectMs=3),
                           burst_waves=[dict(firstId=50161, fresh=80, lastConnectMs=3)],
+                          rss_after_prewarm_bytes=98304, rss_final_bytes=106496, rss_growth_pct=9,
                           rss_win1_median_bytes=102400, rss_win2_median_bytes=111616,
                           rss_warm_kib=[99], rss_win1_kib=[100], rss_win2_kib=[109],
                           fd_samples=[dict(ms=1100, fds=18, ok=50001), dict(ms=5050, fds=18, ok=50010), dict(ms=20100, fds=18, ok=50100),
                                       dict(ms=35100, fds=9, ok=50239)],
-                          fd_post_warmup=18, fd_final=9, fd_leak_delta=-9))
+                          fd_max=18, fd_post_warmup=18, fd_final=9, fd_leak_delta=-9))
 
 
 class LoadEvidence(unittest.TestCase):
@@ -131,6 +132,21 @@ ok 4 - W5 refuses to start without a ledger row and can recover
             with self.subTest(change=change), self.assertRaises(ValueError):
                 w5.audit(report, "a"*64)
 
+    def test_process_summary(self):
+        for key in ("rss_after_prewarm_bytes", "rss_final_bytes", "rss_growth_pct", "fd_max"):
+            report = sample()
+            del report["soak"][key]
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                w5.audit(report, "a"*64)
+        report = sample()
+        # Include exact halfway cases in both directions.
+        for difference, expected in ((1, 0.781), (2, 1.563), (-2, -1.563)):
+            report["soak"].update(rss_win1_kib=[128], rss_win2_kib=[128+difference],
+                                  rss_win1_median_bytes=128*1024,
+                                  rss_win2_median_bytes=(128+difference)*1024,
+                                  rss_growth_pct=expected)
+            w5.audit(report, "a"*64)
+
     def test_mutations(self):
         report = sample()
         w5.audit(report, "a"*64)
@@ -139,7 +155,10 @@ ok 4 - W5 refuses to start without a ledger row and can recover
             ("caps.capacity_1_429", False), ("shutdown.pendingAtSignal", 0),
             ("shutdown.submitted", 319), ("shutdown.pendingAtSignal", 17),
             ("shutdown.receipts.unacknowledged", 0), ("soak.receipts.checked", 50238),
-            ("soak.unexpected", 1), ("soak.bursts.connected", 79),
+            ("shutdown.receipts.unacknowledged", True), ("shutdown.clean_sigterm_exit", False),
+            ("soak.fd_max", 19), ("soak.rss_after_prewarm_bytes", 0),
+            ("soak.rss_final_bytes", 1025), ("soak.rss_growth_pct", 8.99),
+            ("soak.unexpected", False), ("soak.unexpected", 1), ("soak.bursts.connected", 79),
             ("soak.bursts.partialWrites", 15), ("soak.duration_s", 29),
             ("soak.prewarm_attempts", 50016), ("soak.fd_final", 19),
             ("soak.rss_win1_kib", []), ("soak.rss_win2_median_bytes", 112640),
