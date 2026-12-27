@@ -350,3 +350,39 @@ Chrome on Apple WebGPU exercised all four paths on the same map. A separate
 actual choice against measured costs on a 256-step map, kills a worker,
 checks recovery after caller input mutation and verifies kernel errors,
 cancellation and exact transfer limits. No hardware speedup is assumed.
+
+## Device loss after the first tile returns
+
+Run the [standalone check](recovery.mjs) from the repository root with
+Node 24, a release compiler and Chrome on a hardware WebGPU adapter.
+
+```fish
+env SLIME="$PWD/target/release/slime" SLIME_TEST_CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" node bench/v008/compute/recovery.mjs
+```
+
+Each run builds [a padded particle map](recovery.slime) and writes a
+`report.json` beside the generated files under `target/compute-recovery-*`.
+The report includes the compiler and Wasm SHA-256 digests. Missing hardware
+or a fallback adapter fails the check.
+
+The [browser check](check.mjs) runs 262,151 particles through 65 steps.
+Seven records spill into the second tile. The last step in each tile
+needs a second submission. The check corrupts the first 8 MiB mapped
+readback before the loader copies it, changes the caller's particle and
+uniform views, then destroys the device after the third submission.
+The CPU must reconstruct the entire result from the snapshot. A separate
+JavaScript calculation checks all 8,388,832 bytes, including padding.
+Calibration uses different inputs to rule out a stale result.
+
+On Chrome with Apple WebGPU, the frozen `cce9e1d` compiler passed. Recovery
+used 257 CPU tiles with a 65,536-byte Wasm scratch reservation. The runtime
+reported unknown transfer totals on loss. Chrome received a fourth submit
+call after destruction, but only the first readback completed. The report
+counts queue requests separately from completed reads.
+
+On a replacement device, cancelling at the same boundary returned
+`AbortError` and published no result or decision. A fresh input on that
+same device reused the buffers and matched every output byte. The observed
+8,389,360 upload bytes and 8,388,832 readback bytes matched the exact
+ceilings. This covers deliberate device destruction on one integrated GPU.
+Physical unplug, driver failure and discrete GPU behavior remain unverified.

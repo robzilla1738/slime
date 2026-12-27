@@ -1,0 +1,12 @@
+// Nonzero input padding must not survive an interrupted feedback sequence.
+@copy
+struct Particle {
+    energy: f32,
+    velocity: vec3,
+    mass: f32,
+}
+
+@cpu_gpu
+fn advance(p: Particle, @uniform gain: f32) -> Particle {
+    Particle { energy: p.energy + p.mass, velocity: p.velocity * gain, mass: p.mass }
+}
