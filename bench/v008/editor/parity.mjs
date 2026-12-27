@@ -10,6 +10,7 @@ import { compare, inspect } from "../../../editors/vscode-slime/src/compare.js";
 
 import { choices, offset } from "../../../editors/vscode-slime/src/review.js";
 import { createHash } from "node:crypto";
+import { diskControls } from "../selection/multifile.mjs";
 
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const unicode = "/// Water 水💧\r\nfn sample() {}";
@@ -32,6 +33,7 @@ assert.throws(() => offset(unicode + " ", cursor), /Source changed/);
 const slime = resolve(process.argv[2] ?? "target/release/slime");
 const compilerSha256 = sha256(readFileSync(slime));
 const focused = new Map([
+  ["--disk", ["disk", diskHistory]],
   ["--gpu", ["gpu", gpuControls]],
   ["--allocations", ["allocations", allocationControls]],
   ["--embedded", ["embedded", embeddedControls]],
@@ -494,7 +496,13 @@ async function embeddedControls() {
     0,
   );
   assert.equal(native.baseline_blake3, native.candidate_blake3);
-  await missingInput(base.dir, edit.dir, web);
+  await expectDiffError(
+    "absent-web",
+    base.dir,
+    edit.dir,
+    web,
+    /cannot read embedded asset `missing.bin`/,
+  );
   writeFileSync(generated, "\n" + source);
   const moved = await compareAll("moved-site", base.dir, edit.dir, web, 0);
   for (const side of ["before", "after"]) {
@@ -653,8 +661,7 @@ function checkTransitiveSide(report, side, sources, changed, unit) {
   }
 }
 
-async function missingInput(base, candidate, file) {
-  const id = "absent-web";
+async function expectDiffError(id, base, candidate, file, expected) {
   const params = {
     name: "slime_diff",
     arguments: { base, candidate, case: file },
@@ -666,7 +673,7 @@ async function missingInput(base, candidate, file) {
   assert.equal(rpc.id, id);
   assert.equal(rpc.result.isError, true);
   const error = JSON.parse(rpc.result.content[0].text);
-  assert.match(error.error, /cannot read embedded asset `missing.bin`/);
+  assert.match(error.error, expected);
   assert(!("verdict" in error));
   const message = "error: " + error.error;
   await assert.rejects(
@@ -995,6 +1002,17 @@ async function realImporter() {
   assert.equal(report.impact.can_skip_tests, false);
 }
 
+function diskHistory() {
+  return diskControls({
+    slime,
+    root,
+    fixture,
+    manifest,
+    compareAll,
+    expectDiffError,
+  });
+}
+
 async function main() {
   if (focused) {
     const [name, controls] = focused;
@@ -1021,6 +1039,7 @@ async function main() {
   const targetEvidence = await targetControls();
   const embedded = await embeddedControls();
   const transitive = await transitiveControls();
+  const disk = await diskHistory();
   const allocations = await allocationControls();
   const gpu = await gpuControls();
   for (let id = 1; id <= 2 * count; id++) {
@@ -1074,6 +1093,7 @@ async function main() {
       targetEvidence,
       embedded,
       transitive,
+      disk,
       allocations,
       gpu,
       compilerSha256,

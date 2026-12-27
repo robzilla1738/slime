@@ -10,6 +10,18 @@ Use `1000` for 1,000 single-file edits and 1,000 generated package edits. Both m
 
 The importer experiment reorders `Order.id` and `Order.cents` in its real `order_policy` dependency. The importer remains byte-identical. Named field access preserves the watched results, while the layout change still reaches `apply_row` and `run_section6_fixture`. The harness checks the complete JSON result through the CLI, the editor adapter and a persistent MCP session. It also checks CLI exit status and MCP error state.
 
+## Live multi-package saves
+
+```sh
+node bench/v008/editor/parity.mjs target/release/slime --disk
+```
+
+The normal run includes this history under `disk`. A billing package imports pricing and tax. Eleven batches follow the baseline. Each batch stages at least two changes and submits the renames concurrently. Four batches move the pricing file itself and update its manifest. The history also changes three packages together, breaks and repairs the renamed provider, repeats a prior failure and restores the original files.
+
+The test watcher uses filesystem notifications and `--reuse`. The check watcher receives a `--stdin` request once the writes finish. Both must match fresh CLI runs in a new directory at every step. The same files must produce the same revision on a revert. The CLI, editor adapter and persistent MCP session must agree on impact and on the type error.
+
+One batch raises price and lowers tax by the same amount. The observed bill stays at 13, but the price and tax tests must both fail. The report must still identify both providers, both tests, the caller and the bill test. No failed test may be reused. These are correctness checks. They do not measure save latency.
+
 ## Target selection and renames
 
 Each normal run also checks five edits against both dependency graphs selected by `[target.native.dependencies]` and `[target.web.dependencies]`. Both providers use the same package name, function name and initial source label. The changed native and web values are chosen independently. A baseline and five fresh WebAssembly builds run the exported `outer()` in Node.
