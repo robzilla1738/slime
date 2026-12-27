@@ -54,6 +54,25 @@ for (let i = 0; i < 2; i++) {
 }
 assert.equal(requests, beforeRequests);
 capped.destroy();
+// Hard limits run before device acquisition or any recovery copy.
+for (const [limit, exact, reason] of [
+  ["maxSnapshotBytes",24,"snapshot limit"],
+  ["maxUploadBytes",28,"upload limit"],
+  ["maxGpuBufferBytes",52,"GPU buffer limit"],
+]) {
+  await assert.rejects(loadAdaptiveCompute("scale", {wasm,[limit]:1.5}), /limit/);
+  const bounded = await loadAdaptiveCompute("scale", {wasm,minGpuCount:1,[limit]:exact - 1});
+  for (let i = 0; i < 2; i++) {
+    assert.deepEqual([...new Float32Array((await bounded.run(3,x,y)).buffer)], [-4,15,12]);
+    const d = bounded.lastDecision;
+    assert.equal(d.reason,reason);
+    assert.equal(d.gpuEstimate.rejected,reason);
+    assert.equal(d.snapshotBytes + d.uploadBytes + d.readbackBytes,0);
+    assert.equal(d.setupMs,0);
+  }
+  bounded.destroy();
+}
+assert.equal(requests,beforeRequests);
 const adaptive = await loadAdaptiveCompute("scale", { wasm, minGpuCount:1 });
 assert.equal(adaptive.lastDecision, null);
 const firstRun = adaptive.run(3, x, y);
@@ -507,6 +526,69 @@ async function browserTest() {
   }
   chooser.destroy();
 
+  // Compare the adaptive sidecar's price to actual WebGPU requests. Step 65
+  // uploads another uniform set but must reuse the first 64 buffers.
+  const limited = await loadAdaptiveCompute("drive", {device,minGpuCount:1,
+    maxGpuBufferBytes:1332, maxSnapshotBytes:1324, maxUploadBytes:1328, maxReadbackBytes:268});
+  async function drive(n, steps, backend, reason) {
+    const values = new Float32Array(n).fill(2);
+    const result = await limited.runSteps(n, steps, values, new Float32Array(steps).fill(1),
+      values, new Float32Array(4*steps).fill(1));
+    const d = limited.lastDecision;
+    if (!new Float32Array(result.buffer).every(x => x === 2 + steps*3)
+        || d.backend !== backend || d.reason !== reason) throw Error("drive " + JSON.stringify(d));
+  }
+  await drive(67,1,"cpu","CPU calibration");
+  await drive(67,1,"gpu","GPU calibration");
+  // A fresh pool fits, but adding 63 uniform sets to the old one would not.
+  await drive(3,65,"cpu","GPU buffer limit");
+  if (limited.lastDecision.gpuEstimate.bufferBytes !== 2356) throw Error("retained capacity");
+  limited.resetDevice(device);
+  await drive(3,65,"cpu","CPU calibration");
+  let allocated = 0, writes = 0;
+  const createBuffer = device.createBuffer;
+  const writeBuffer = device.queue.writeBuffer;
+  device.createBuffer = function(desc) {
+    allocated += desc.size;
+    return createBuffer.call(this,desc);
+  };
+  device.queue.writeBuffer = function(...args) {
+    writes += args[4] ?? args[2].byteLength;
+    return writeBuffer.apply(this,args);
+  };
+  try {
+    await drive(3,65,"gpu","GPU calibration");
+    const d = limited.lastDecision;
+    if (allocated !== 1332 || writes !== 1328 || d.gpuEstimate.bufferBytes !== allocated ||
+        d.uploadBytes !== writes || d.snapshotBytes !== 1324 || d.readbackBytes !== 12 ||
+        d.runMs !== d.snapshotMs + d.synchronizedMs || d.elapsedMs < d.runMs) {
+      throw Error("adaptive accounting " + JSON.stringify({allocated,writes,d}));
+    }
+    const n = 262145; // Two 16 MiB chunks at 64 bytes per element.
+    const big = await loadAdaptiveCompute("adjust", {device,minGpuCount:1,maxUploadBytes:n*32 + 16});
+    try {
+      const values = new Float32Array(n*8);
+      values[8*n - 1] = 5;
+      const gain = new Float32Array([2]);
+      const cpu = await big.run(n, values, gain);
+      writes = allocated = 0;
+      const gpu = await big.run(n, values, gain);
+      const chosen = big.lastDecision;
+      if (chosen.backend !== "gpu" || chosen.gpuEstimate.chunks !== 2 ||
+          writes !== n*32 + 16 || chosen.uploadBytes !== writes ||
+          chosen.gpuEstimate.bufferBytes !== allocated || !gpu.every((v,i) => v === cpu[i])) {
+        throw Error("adaptive chunk accounting " + JSON.stringify({allocated,writes,chosen}));
+      }
+    } finally {
+      big.destroy();
+    }
+  } finally {
+    // Restore prototype lookup so later instrumentation sees every call.
+    delete device.createBuffer;
+    delete device.queue.writeBuffer;
+    limited.destroy();
+  }
+
   // Lose a separate real device immediately after submitting the first GPU
   // calibration. The successful CPU retry must use the original arguments.
   const disposable = await (await navigator.gpu.requestAdapter()).requestDevice();
@@ -526,7 +608,7 @@ async function browserTest() {
   const afterLoss = resilient.lastDecision;
   if (!submitted || String(new Float32Array(replayed.buffer)) !== "4,18,48" ||
       afterLoss.backend !== "cpu" || !afterLoss.interrupted ||
-      afterLoss.readbackBytes !== null || afterLoss.snapshotBytes !== 24) {
+      afterLoss.readbackBytes !== null || afterLoss.uploadBytes !== null || afterLoss.snapshotBytes !== 24) {
     throw Error("adaptive recovery " + JSON.stringify(afterLoss));
   }
   resilient.resetDevice(device);

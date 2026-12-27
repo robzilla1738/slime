@@ -1,13 +1,45 @@
 // Imported by the optional auto sidecar only. Each plan is private to one
 // compiled kernel and device. No cached timings survive a reload or loss.
 export async function loadAdaptiveCompute(name, options = {}) {
-  const { minGpuCount = 4096, maxReadbackBytes = Number.MAX_SAFE_INTEGER } = options;
-  for (const n of [minGpuCount, maxReadbackBytes]) {
+  const unlimited = Number.MAX_SAFE_INTEGER;
+  const { minGpuCount = 4096, maxReadbackBytes = unlimited, maxSnapshotBytes = unlimited,
+    maxUploadBytes = unlimited, maxGpuBufferBytes = unlimited } = options;
+  for (const n of [minGpuCount, maxReadbackBytes, maxSnapshotBytes, maxUploadBytes, maxGpuBufferBytes]) {
     if (!Number.isSafeInteger(n) || n < 0) throw new RangeError("Invalid compute policy limit");
   }
   if (options.backend !== undefined) throw new TypeError("Use loadCompute to force a backend");
   const cpu = await loadCompute(name, { ...options, backend: "cpu" });
-  const inputs = plans.get(name).slots.slice(0, -2);
+  const {slots, width} = plans.get(name);
+  const inputs = slots.slice(0, -2);
+  const countBytes = slots.at(-1).bytes;
+  const inputStride = inputs.reduce((n,s) => n + (s.uniform ? 0 : s.bytes), 0);
+  const uniformStride = inputs.reduce((n,s) => n + (s.uniform ? s.bytes : 0), 0);
+  const stride = inputStride + cpu.outputStride;
+  let capacity = 0, groups = 0;
+
+  // Mirror the host dispatcher's 16 MiB chunks and 64-step batches.
+  // Only successful GPU submissions grow the retained pool. A larger
+  // chunk replaces that pool, while a smaller one can add uniform sets.
+  function price(count, steps, device) {
+    const limit = Math.min(Math.max(1, Math.floor((16 << 20) / stride)),
+      device ? device.limits.maxComputeWorkgroupsPerDimension * width : 0xffffffff);
+    const chunks = Math.ceil(count / limit);
+    const chunk = Math.min(count, limit);
+    const nextCapacity = Math.max(capacity, chunk);
+    const nextGroups = Math.max(chunk > capacity ? 0 : groups, count ? Math.min(64, steps) : 0);
+    const controls = count ? uniformStride * steps : 0;
+    const snapshotBytes = inputStride * count + controls;
+    const uploadBytes = inputStride * count + (countBytes + controls) * chunks;
+    const bufferBytes = nextCapacity * (stride + cpu.outputStride)
+      + (nextCapacity ? countBytes : 0) + nextGroups * uniformStride;
+    const readbackBytes = count * cpu.outputStride;
+    const rejected = readbackBytes > maxReadbackBytes ? "readback limit"
+      : snapshotBytes > maxSnapshotBytes ? "snapshot limit"
+      : uploadBytes > maxUploadBytes ? "upload limit"
+      : bufferBytes > maxGpuBufferBytes ? "GPU buffer limit" : null;
+    return Object.freeze({snapshotBytes, uploadBytes, bufferBytes, readbackBytes, chunks,
+      deviceKnown: !!device, rejected, nextCapacity, nextGroups});
+  }
   const history = new Map();
   let device = options.device;
   // Stage only the active part of each view. A lost GPU operation must
@@ -32,7 +64,7 @@ export async function loadAdaptiveCompute(name, options = {}) {
     if (!Number.isInteger(count) || count < 0 || count > 0xffffffff) throw new RangeError("Expected u32 count");
     if (!Number.isInteger(steps) || steps < 1 || steps > 0xffffffff) throw new RangeError("Expected positive u32 steps");
     if (steps > 1 && !cpu.canStep) throw new Error("First storage input must match the result type");
-    const bytes = count * cpu.outputStride;
+    let estimate = price(count, steps, gpu?.device ?? device);
     const key = Math.ceil(Math.log2(count || 1)) + "/" + Math.ceil(Math.log2(steps));
     const times = history.get(key) ?? {};
     const predicted = {cpuMs: times.cpu ?? null, gpuMs: times.gpu ?? null};
@@ -41,11 +73,17 @@ export async function loadAdaptiveCompute(name, options = {}) {
     try {
       let selected = cpu;
       let staged = null;
+      let setupMs = 0, snapshotMs = 0;
+      function stage() {
+        const start = performance.now();
+        staged = snapshot(views, count, steps);
+        snapshotMs = performance.now() - start;
+      }
       let reason;
       if (!count || count < minGpuCount) {
         reason = "small batch";
-      } else if (bytes > maxReadbackBytes) {
-        reason = "readback limit";
+      } else if (estimate.rejected) {
+        reason = estimate.rejected;
       } else if (unavailable) {
         reason = unavailable;
       } else if (times.cpu === undefined) {
@@ -54,13 +92,17 @@ export async function loadAdaptiveCompute(name, options = {}) {
         // Existing loadCompute falls back for absent capabilities only.
         // Shader, contract, IO and execution errors always propagate.
         if (!gpu) {
-          staged = snapshot(views, count, steps);
+          stage();
+          const setupStart = performance.now();
           const candidate = await loadCompute(name, { ...options, device, backend: "auto" });
+          setupMs = performance.now() - setupStart;
           if (candidate.backend === "cpu") {
             unavailable = candidate.fallbackReason;
             candidate.destroy();
           } else {
             gpu = candidate;
+            // Adapter limits may impose more chunks than the preflight.
+            estimate = price(count, steps, gpu.device);
             gpu.device.lost.then(() => {
               if (destroyed || gpu !== candidate) return;
               unavailable = "WebGPU device lost";
@@ -68,8 +110,8 @@ export async function loadAdaptiveCompute(name, options = {}) {
             });
           }
         }
-        if (unavailable) {
-          reason = unavailable;
+        if (unavailable || estimate.rejected) {
+          reason = unavailable || estimate.rejected;
         } else if (times.gpu === undefined) {
           reason = "GPU calibration";
           selected = gpu;
@@ -84,8 +126,8 @@ export async function loadAdaptiveCompute(name, options = {}) {
           reason = probe ? "drift probe" : "measured cost";
         }
       }
+      if (selected === gpu && !staged) stage();
       const ready = performance.now();
-      if (selected === gpu && !staged) staged = snapshot(views, count, steps);
       let output;
       let interrupted = false;
       try {
@@ -104,17 +146,26 @@ export async function loadAdaptiveCompute(name, options = {}) {
       }
       const finished = performance.now();
       const backend = selected.backend;
-      const runMs = finished - ready;
-      if (count && count >= minGpuCount && bytes <= maxReadbackBytes && !unavailable) {
+      const synchronizedMs = finished - ready;
+      // Include the active input copy on BOTH the first and subsequent
+      // GPU samples. One-time acquisition/compilation stays separate.
+      const runMs = synchronizedMs + snapshotMs;
+      if (backend === "gpu") {
+        capacity = estimate.nextCapacity;
+        groups = estimate.nextGroups;
+      }
+      if (count && count >= minGpuCount && !estimate.rejected && !unavailable) {
         times[backend] = times[backend] === undefined ? runMs : times[backend]*0.75 + runMs*0.25;
         times.runs = (times.runs ?? 0) + 1;
         if (reason !== "drift probe") times.last = backend;
         history.set(key, times);
       }
       report = Object.freeze({backend, count, steps, reason, ...predicted, runMs,
-        elapsedMs: finished-started, interrupted,
-        snapshotBytes: staged?.reduce((total,view) => total+view.byteLength,0) ?? 0,
-        readbackBytes: interrupted ? null : backend === "gpu" ? bytes : 0});
+        elapsedMs: finished-started, setupMs, snapshotMs, synchronizedMs, interrupted,
+        gpuEstimate: estimate,
+        snapshotBytes: staged ? estimate.snapshotBytes : 0,
+        uploadBytes: interrupted ? null : backend === "gpu" ? estimate.uploadBytes : 0,
+        readbackBytes: interrupted ? null : backend === "gpu" ? estimate.readbackBytes : 0});
       return output;
     } finally {
       busy = false;
@@ -129,6 +180,7 @@ export async function loadAdaptiveCompute(name, options = {}) {
       const old = gpu;
       gpu = undefined;
       device = replacement;
+      capacity = groups = 0;
       unavailable = undefined;
       history.clear();
       old?.destroy();
