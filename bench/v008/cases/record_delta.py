@@ -71,9 +71,9 @@ def check(slime, out, store):
         assert final["t"] == [dict(pk="9", version=1,
             cols=dict(id=9, n=3, s="moved", r=1.25, b="0x00ff"))]
         assert final["copies"] == [dict(pk="5", version=1, cols=dict(id=5, n=4))]
-        intent = next(e for e in events if e["kind_name"] == "TxCommitIntent")
+        intent = next(e for e in events if e["kind_name"] == "TxCommitIntent" and e["payload"].get("tables"))
         rolled = next(e for e in events if e["kind_name"] == "TxOutcome"
-                      and e["payload"]["outcome"] == "rolled_back")
+                      and e["seq"] > intent["seq"] and e["payload"]["outcome"] == "rolled_back")
         before = rewind(slime, archive, "--at", str(intent["seq"]))
         after = rewind(slime, archive, "--at", str(rolled["seq"]))
         assert [r["pk"] for r in before["t"]] == ["-7"] and not before["copies"]

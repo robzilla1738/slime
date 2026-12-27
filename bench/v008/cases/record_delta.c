@@ -33,6 +33,16 @@ int main(int argc, char **argv) {
                       "CREATE TRIGGER copy AFTER INSERT ON t BEGIN INSERT INTO copies VALUES(new.id,new.n); END;");
         slime_runtime_record_init(argc, argv);
         slime_runtime_record_attach_db(conn);
+        /* No data statement in either transaction. Only the committed
+         * schema cookie can be reused by the following BEGIN. */
+        for (int i = 0; i < 2; ++i) {
+            uint64_t tx, statement;
+            assert(slime_store_v1_begin_immediate(conn, 0, &tx) == SLIME_DB_OK);
+            assert(slime_store_v1_prepare(conn, "CREATE TABLE extra(id INTEGER)", &statement) == SLIME_DB_OK);
+            assert(slime_store_v1_stmt_exec(statement, 0, NULL) == SLIME_DB_OK);
+            assert(slime_store_v1_finalize(statement) == SLIME_DB_OK);
+            assert((i ? slime_store_v1_commit(tx) : slime_store_v1_rollback(tx)) == SLIME_DB_OK);
+        }
         transaction(conn, "UPDATE t SET n=3 WHERE id=-7; INSERT INTO t VALUES(5,4,NULL,2.75,x'');", false);
         transaction(conn, "DELETE FROM t; INSERT INTO t VALUES(8,6,'undone',1.0,x'01');", true);
         transaction(conn, "UPDATE t SET id=9, s='moved' WHERE id=-7; DELETE FROM t WHERE id=5;", false);
