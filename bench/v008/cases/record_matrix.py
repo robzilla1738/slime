@@ -105,7 +105,7 @@ def calibrated(matrix, controls):
     key = "p99_110" if accepted else "p99_100"
     rows = [dict(row, passed=row[key]) for row in matrix["rows"]]
     return dict(matrix, controls=controls, rows=rows, p99_limit=1.10 if accepted else 1.00,
-                passed=all(row["passed"] for row in rows))
+                passed=accepted and all(row["passed"] for row in rows))
 
 
 def main():

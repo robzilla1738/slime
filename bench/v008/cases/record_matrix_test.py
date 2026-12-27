@@ -110,6 +110,12 @@ class CalibrationTests(unittest.TestCase):
             result = calibrated(matrix, summary)
             self.assertEqual(result["p99_limit"], 1.00)
             self.assertFalse(result["passed"])
+            # A failed null or sensitivity control invalidates the release
+            # decision even if the recorded workload passes both limits.
+            strict = dict(matrix, rows=[dict(row, p99_100=True) for row in matrix["rows"]])
+            result = calibrated(strict, summary)
+            self.assertTrue(all(row["passed"] for row in result["rows"]))
+            self.assertFalse(result["passed"])
         with self.assertRaisesRegex(ValueError, "incomplete control evidence"):
             calibrated(matrix, dict(summary, verified_arms=3207))
         with self.assertRaisesRegex(ValueError, "calibration binaries"):

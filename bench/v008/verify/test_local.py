@@ -31,6 +31,18 @@ class Local(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'different'):
                 verify(1)
             report['inputs']['platform'] = 'test'
+            for cell in report['rows']:
+                cell['passed'] = True
+            report['passed'] = True
+            self.assertEqual(verify(0)['status'], 'incomplete')
+            (path / 'calibrated.json').write_text('{}')
+            report['controls'] = dict(p99_110=dict(passed=False))
+            with self.assertRaisesRegex(ValueError, 'inconsistent'):
+                verify(0)
+            report['passed'] = False
+            self.assertEqual(verify(1)['status'], 'fail')
+            report['controls']['p99_110']['passed'] = report['passed'] = True
+            self.assertEqual(verify(0)['status'], 'pass')
             report['rows'][0] = report['rows'][2]
             with self.assertRaisesRegex(ValueError, 'incomplete'):
                 verify(1)

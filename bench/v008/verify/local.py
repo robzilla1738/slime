@@ -78,9 +78,19 @@ def recording(path, current):
     rows = report['rows']
     require(len(rows) == 8 and {(r['service'], r['clients']) for r in rows} ==
             {(app, n) for app in ('w5', 'shop') for n in (1, 4, 16, 32)}, 'incomplete ladder')
-    require(report['passed'] is all(r['passed'] is True for r in rows), 'inconsistent matrix verdict')
-    return checked(code, report['passed'], matrix=digest(path / ('calibrated.json' if 'controls' in report else 'matrix.json')),
-                   misses=[[r['service'], r['clients']] for r in rows if not r['passed']])
+    calibration = None
+    if 'controls' in report:
+        calibration = report['controls']['p99_110']
+        require(type(calibration['passed']) is bool, 'invalid calibration')
+    within = all(r['passed'] is True for r in rows)
+    require(report['passed'] is (within and (calibration is None or calibration['passed'])),
+            'inconsistent matrix verdict')
+    filename = 'matrix.json' if calibration is None else 'calibrated.json'
+    result = checked(code, report['passed'], matrix=digest(path / filename), calibration=calibration,
+                     misses=[[r['service'], r['clients']] for r in rows if not r['passed']])
+    if within and calibration is None:
+        result['status'] = 'incomplete'
+    return result
 
 
 def editor(path, current):

@@ -112,8 +112,9 @@ repetitions.
   concurrency can affect the observed ratio. Inspect `delays_ns` in each
   delayed arm and `mean_actual_delay_ns` in the cell to see actual costs.
 
-If either control misses, the matrix retains the 1.00 limit. The calibration
-verdict remains visible separately. Review `controls/controls.json` for the
+If either control misses, each cell retains the 1.00 limit and the calibrated
+matrix fails even when all eight strict cells pass. Without controls, a strict
+pass counts as incomplete in the local qualification report. Review `controls/controls.json` for the
 control counts, per-cell bounds and both limits. To investigate a pair of
 default builds independently, use the standalone commands below. Standalone
 results cannot qualify a recording matrix.
