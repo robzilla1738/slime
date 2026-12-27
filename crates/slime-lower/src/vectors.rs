@@ -78,14 +78,15 @@ impl MirLowerCtx<'_> {
         &mut self,
         bc: &mut BodyCtx,
         sym: BuiltinSym,
+        first: &HirExpr,
         args: &[HirCallArg],
         span: MirSpan,
     ) -> Operand {
-        let values: Vec<_> = args
-            .iter()
-            .map(|a| self.components(bc, &a.value, span))
+        let values: Vec<_> = std::iter::once(first)
+            .chain(args.iter().map(|a| &a.value))
+            .map(|expr| self.components(bc, expr, span))
             .collect();
-        let source = self.check.expr_types.get(&args[0].value.id);
+        let source = self.check.expr_types.get(&first.id);
         let elem = self.operand_ty(&bc.func, &values[0][0]);
         let n = values[0].len();
         let mut operands = Vec::with_capacity(n);

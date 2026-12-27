@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Bind a combined image sampler at the texture's original group and binding.
 /// The sampler coordinates identify the logical sampler supplied by the host.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpirvCombinedSampler {
     /// Vulkan descriptor set of the source texture.
     pub group: u32,
@@ -18,6 +18,9 @@ pub struct SpirvCombinedSampler {
     pub sampler_group: u32,
     /// Original sampler binding.
     pub sampler_binding: u32,
+    /// Exact SPIR-V entry names when the image slot is reused across entries.
+    /// Empty for module-wide, unambiguous assignments.
+    pub entries: Vec<String>,
 }
 
 fn error(message: impl Into<String>) -> GpuError {
@@ -26,6 +29,52 @@ fn error(message: impl Into<String>) -> GpuError {
         "spirv combined samplers",
         message,
     )
+}
+
+/// SPIR-V before 1.4 omits descriptor globals from OpEntryPoint. Follow the
+/// actual loads, including those in helpers, to distinguish aliased slots.
+fn image_entries(
+    instructions: &[(Op, &[u32])],
+    images: &BTreeMap<u32, (u32, u32)>,
+) -> Result<HashMap<u32, Vec<String>>, GpuError> {
+    let mut roots = Vec::new();
+    let mut function = 0;
+    let mut calls: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut reads: HashMap<u32, Vec<u32>> = HashMap::new();
+    for &(op, w) in instructions {
+        match op {
+            Op::EntryPoint => {
+                let bytes = w[3..]
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes())
+                    .take_while(|b| *b != 0)
+                    .collect();
+                let name =
+                    String::from_utf8(bytes).map_err(|_| error("invalid entry point name"))?;
+                roots.push((w[2], name));
+            }
+            Op::Function => function = w[2],
+            Op::FunctionCall => calls.entry(function).or_default().push(w[3]),
+            Op::Load if images.contains_key(&w[3]) => reads.entry(function).or_default().push(w[3]),
+            _ => {}
+        }
+    }
+    let mut names: HashMap<u32, Vec<String>> = HashMap::new();
+    for (root, name) in roots {
+        let mut pending = vec![root];
+        let mut seen = HashSet::new();
+        let mut used = HashSet::new();
+        while let Some(id) = pending.pop() {
+            if seen.insert(id) {
+                pending.extend(calls.get(&id).into_iter().flatten().copied());
+                used.extend(reads.get(&id).into_iter().flatten().copied());
+            }
+        }
+        for image in used {
+            names.entry(image).or_default().push(name.clone());
+        }
+    }
+    Ok(names)
 }
 
 pub(crate) fn combine_samplers(
@@ -86,6 +135,20 @@ pub(crate) fn combine_samplers(
         return Ok(Vec::new());
     }
 
+    let mut slots = HashSet::new();
+    let mut aliased = HashSet::new();
+    for (&id, &binding) in &bindings {
+        if let Some(&set) = sets.get(&id) {
+            if !slots.insert((set, binding)) {
+                aliased.insert((set, binding));
+            }
+        }
+    }
+    let mut entry_names = if aliased.is_empty() {
+        HashMap::new()
+    } else {
+        image_entries(&instructions, &images)?
+    };
     let mut entries = Vec::new();
     let mut next = words[3];
     let mut pointers = HashMap::new();
@@ -98,7 +161,13 @@ pub(crate) fn combine_samplers(
         };
         let (group, binding) = coords(image)?;
         let (sampler_group, sampler_binding) = coords(sampler)?;
+        let users = if aliased.contains(&(group, binding)) {
+            entry_names.remove(&image).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         entries.push(SpirvCombinedSampler {
+            entries: users,
             group,
             binding,
             sampler_group,

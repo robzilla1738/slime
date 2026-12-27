@@ -1146,8 +1146,11 @@ impl<'a, 'm> ExecCtx<'a, 'm> {
         params: &[OracleValue],
         locals: &HashMap<u32, OracleValue>,
     ) -> Result<OracleValue, OracleError> {
-        self.tick()?;
+        if !matches!(expr, GpuExpr::Located { .. }) {
+            self.tick()?;
+        }
         match expr {
+            GpuExpr::Located { expr, .. } => self.eval(expr, params, locals),
             GpuExpr::Literal(lit) => Ok(literal_to_value(*lit)),
             GpuExpr::Const(cid) => {
                 let c = self

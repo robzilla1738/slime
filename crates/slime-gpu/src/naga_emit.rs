@@ -940,6 +940,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
 
     fn infer_expr_type(&self, expr: &GpuExpr) -> Result<GpuType, GpuError> {
         match expr {
+            GpuExpr::Located { expr, .. } => self.infer_expr_type(expr),
             GpuExpr::Literal(l) => Ok(match l {
                 GpuLiteral::Bool(_) => GpuType::bool(),
                 GpuLiteral::I32(_) => GpuType::i32(),
@@ -1833,6 +1834,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
 
     fn lower_expr_val(&mut self, expr: &GpuExpr, block: &mut Block) -> Result<Handle<Expression>, GpuError> {
         match expr {
+            GpuExpr::Located { expr, .. } => self.lower_expr_val(expr, block),
             GpuExpr::Literal(l) => {
                 let nl = match *l {
                     GpuLiteral::Bool(v) => Literal::Bool(v),
@@ -2439,6 +2441,7 @@ fn collect_callees_expr(expr: &GpuExpr, out: &mut Vec<GpuFuncId>) {
         GpuExpr::Field { base, .. }
         | GpuExpr::Swizzle { base, .. }
         | GpuExpr::Unary { expr: base, .. }
+        | GpuExpr::Located { expr: base, .. }
         | GpuExpr::Cast { expr: base, .. } => collect_callees_expr(base, out),
         GpuExpr::Index { base, index } => {
             collect_callees_expr(base, out);

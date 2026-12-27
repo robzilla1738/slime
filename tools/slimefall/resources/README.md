@@ -19,3 +19,19 @@ bindings deliberately interleave two groups and use noncontiguous slots.
 
 The native Metal and Dawn readbacks both matched on Apple M5 Max during
 the v0.3 development run. This probe exercises offscreen rendering.
+
+## WebGL2
+
+With Playwright installed for Node and Chrome available, run these commands
+from the repository root. To use Chromium, set `SLIME_TEST_CHROME` to its
+executable path. Set `NODE_PATH` if Playwright is installed separately.
+
+```sh
+slime build tools/slimefall/resources/typed.slime --lib --target web --release \
+  --emit-shaders --emit-glsl-es --out target/typed-resource-readback
+node tools/slimefall/resources/webgl2.cjs target/typed-resource-readback
+```
+
+This probe resolves the combined texture uniforms through the
+[GLSL ES manifest](../../../docs/v0.0.8-webgl2.md) and checks the same two
+pixels as Dawn and Metal. A second row detects any vertex Y flip.

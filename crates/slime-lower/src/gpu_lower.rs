@@ -123,46 +123,39 @@ pub fn lower_to_gpu(
     if !lower.diagnostics.is_empty() {
         return Err(lower.diagnostics);
     }
-    if let Err(err) = slime_gpu::validate_barrier_uniformity(&lower.module) {
-        let code = err.code().unwrap_or("E_GPU_DIVERGENT_BARRIER");
-        let span = err
-            .span
-            .map(|s| Span::new(slime_diagnostics::FileId(s.file), s.start, s.end))
-            .or_else(|| {
-                hir.fns
-                    .values()
-                    .find(|f| err.context.as_deref() == Some(f.name.as_str()))
-                    .map(|f| f.span)
-            })
-            .unwrap_or(Span::DUMMY);
-        lower.diagnostics.push(
-            Diagnostic::error(err.message)
-                .with_code(code)
-                .with_primary(span, "barrier executed in non-uniform control flow"),
-        );
-        return Err(lower.diagnostics);
-    }
-    if let Err(err) = slime_gpu::validate_derivative_uniformity(&lower.module) {
-        let code = err.code().unwrap_or("E_GPU_DIVERGENT_DERIVATIVE");
-        let span = err
-            .span
-            .map(|s| Span::new(slime_diagnostics::FileId(s.file), s.start, s.end))
-            .or_else(|| {
-                hir.fns
-                    .values()
-                    .find(|f| err.context.as_deref() == Some(f.name.as_str()))
-                    .map(|f| f.span)
-            })
-            .unwrap_or(Span::DUMMY);
-        lower.diagnostics.push(
-            Diagnostic::error(err.message)
-                .with_code(code)
-                .with_primary(span, "derivative or implicit-LOD sample executed in non-uniform control flow")
-                .with_help("hoist derivative/sample above the branch or use explicit-LOD sample_level"),
-        );
-        return Err(lower.diagnostics);
+    // All consumers, including single-file and package checks, must see
+    // the same structural, stage, binding and uniformity errors before emit.
+    if let Err(err) = slime_gpu::validate_gpu_module(&lower.module, &slime_gpu::BackendLimits::default()) {
+        let fallback = hir.fns.values()
+            .find(|f| err.context.as_deref() == Some(f.name.as_str()))
+            .map(|f| f.span);
+        return Err(vec![gpu_diagnostic(err, fallback)]);
     }
     Ok(lower.module)
+}
+
+/// Preserve the source span and stable diagnostic code across GPU passes.
+pub fn gpu_diagnostic(err: slime_gpu::GpuError, fallback: Option<Span>) -> Diagnostic {
+    use slime_gpu::GpuErrorKind;
+    let code = err.code().unwrap_or("E_GPU_VALIDATION");
+    let span = err.span
+        .map(|s| Span::new(slime_diagnostics::FileId(s.file), s.start, s.end))
+        .or(fallback);
+    let mut diagnostic = Diagnostic::error(err.message.clone()).with_code(code);
+    if let Some(span) = span {
+        let label = match err.kind {
+            GpuErrorKind::DivergentBarrier => "barrier executed in non-uniform control flow",
+            GpuErrorKind::DivergentDerivative => "derivative or implicit-LOD sample executed in non-uniform control flow",
+            _ => err.context.as_deref().unwrap_or("invalid shader"),
+        };
+        diagnostic = diagnostic.with_primary(span, label);
+    } else if let Some(context) = err.context {
+        diagnostic = diagnostic.with_note(context);
+    }
+    if err.kind == GpuErrorKind::DivergentDerivative {
+        diagnostic = diagnostic.with_help("hoist derivative/sample above the branch or use explicit-LOD sample_level");
+    }
+    diagnostic
 }
 
 struct GpuLowerer<'a> {
@@ -421,26 +414,9 @@ impl<'a> GpuLowerer<'a> {
                     }
                     continue;
                 }
-                let (group, binding) = if let Some(explicit) = p.attrs.binding {
-                    if let Some(conflict) = self
-                        .module
-                        .globals
-                        .iter()
-                        .find(|g| g.group == explicit.0 && g.binding == explicit.1)
-                    {
-                        self.unsupported(
-                            p.span,
-                            &format!(
-                                "explicit @binding({}, {}) collides with resource `{}`",
-                                explicit.0, explicit.1, conflict.name
-                            ),
-                        );
-                        continue;
-                    }
-                    explicit
-                } else {
-                    self.auto_binding()
-                };
+                // Explicit slots are local to the entry. The checker rejects duplicate
+                // parameters, and IR validation checks transitive uses through helpers.
+                let (group, binding) = p.attrs.binding.unwrap_or_else(|| self.auto_binding());
                 let gid = self.module.add_global(GpuGlobalVar {
                     name: p.name.clone(),
                     group,
@@ -910,6 +886,21 @@ impl<'a> GpuLowerer<'a> {
     }
 
     fn lower_expr(&mut self, expr: &HirExpr, ctx: &mut FnCtx) -> GpuExpr {
+        let value = self.lower_expr_inner(expr, ctx);
+        match value {
+            GpuExpr::Sample { .. }
+            | GpuExpr::Math { func: GpuMathFn::Dpdx | GpuMathFn::Dpdy | GpuMathFn::Fwidth, .. } => {
+                let span = expr.span;
+                GpuExpr::Located {
+                    span: GpuSpan { file: span.file.0, start: span.start, end: span.end },
+                    expr: Box::new(value),
+                }
+            }
+            _ => value,
+        }
+    }
+
+    fn lower_expr_inner(&mut self, expr: &HirExpr, ctx: &mut FnCtx) -> GpuExpr {
         match &expr.kind {
             HirExprKind::If { cond, then_branch, else_branch } => {
                 let Some(ty) = self.check.expr_types.get(&expr.id)
@@ -1551,7 +1542,9 @@ fn remap_expr_param_to_local(expr: &mut GpuExpr, param_idx: u32, local_id: u32) 
             remap_expr_param_to_local(base, param_idx, local_id);
             remap_expr_param_to_local(index, param_idx, local_id);
         }
-        GpuExpr::Unary { expr: e, .. } | GpuExpr::Cast { expr: e, .. } => {
+        GpuExpr::Located { expr: e, .. }
+        | GpuExpr::Unary { expr: e, .. }
+        | GpuExpr::Cast { expr: e, .. } => {
             remap_expr_param_to_local(e, param_idx, local_id)
         }
         GpuExpr::Binary { lhs, rhs, .. } => {
@@ -1672,7 +1665,9 @@ fn remap_params_expr(expr: &mut GpuExpr, map: &HashMap<u32, u32>) {
             remap_params_expr(base, map);
             remap_params_expr(index, map);
         }
-        GpuExpr::Unary { expr: e, .. } | GpuExpr::Cast { expr: e, .. } => remap_params_expr(e, map),
+        GpuExpr::Located { expr: e, .. }
+        | GpuExpr::Unary { expr: e, .. }
+        | GpuExpr::Cast { expr: e, .. } => remap_params_expr(e, map),
         GpuExpr::Binary { lhs, rhs, .. } => {
             remap_params_expr(lhs, map);
             remap_params_expr(rhs, map);

@@ -5804,7 +5804,7 @@ impl<'a> MirLowerCtx<'a> {
                 | BuiltinSym::FnAsin | BuiltinSym::FnAcos | BuiltinSym::FnSign
                 | BuiltinSym::FnSmoothstep | BuiltinSym::FnStep)
             {
-                return self.lower_math(bc, *sym, args, span);
+                return self.lower_math(bc, *sym, &args[0].value, &args[1..], span);
             }
             match sym {
                 BuiltinSym::FnRefract => {
@@ -8127,6 +8127,13 @@ impl<'a> MirLowerCtx<'a> {
         }
 
         // Vector, wrapping, saturating, checked, math, and Option/Result instance methods.
+        // Share comparison semantics and left-to-right evaluation with the
+        // free functions, including when a later argument mutates the receiver.
+        if matches!(self.check.expr_types.get(&base.id), Some(Ty::Int(_) | Ty::Float(_))) {
+            if let Some(sym @ (BuiltinSym::FnMin | BuiltinSym::FnMax | BuiltinSym::FnClamp)) = BuiltinSym::from_name(method) {
+                return self.lower_math(bc, sym, base, args, span);
+            }
+        }
         let recv = self.lower_expr(bc, base);
         let rty = self.operand_ty(&bc.func, &recv);
         if rty.is_float() && args.is_empty() {
@@ -8283,11 +8290,6 @@ impl<'a> MirLowerCtx<'a> {
                     }, span));
             }
             ("abs", ty) if ty.is_int() => return emit_int_abs(bc, rty, self.check.expr_types.get(&base.id), recv, span),
-            ("clamp", _) if args.len() == 2 => {
-                let lo = self.lower_expr(bc, &args[0].value);
-                let hi = self.lower_expr(bc, &args[1].value);
-                return emit_clamp(bc, rty.clone(), recv, lo, hi, span);
-            }
             ("to_f32", Type::F32) | ("to_f64", Type::F64) => return recv,
             ("to_f64", Type::I32) => return emit_cast(bc, CastKind::I32ToF64, recv, Type::F64, span),
             ("to_f32", Type::I64) => return emit_cast(bc, CastKind::I64ToF32, recv, Type::F32, span),

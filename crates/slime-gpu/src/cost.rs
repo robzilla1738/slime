@@ -621,6 +621,7 @@ fn walk_expr(
         GpuExpr::Field { base, .. }
         | GpuExpr::Swizzle { base, .. }
         | GpuExpr::Unary { expr: base, .. }
+        | GpuExpr::Located { expr: base, .. }
         | GpuExpr::Cast { expr: base, .. } => {
             walk_expr(module, fid, func, base, loop_trip, mult, acc, visited, local_types, depth);
             if matches!(expr, GpuExpr::Unary { .. } | GpuExpr::Cast { .. }) {

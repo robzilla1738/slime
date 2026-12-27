@@ -164,8 +164,9 @@ pub(super) fn validate(hir: &HirModule, diagnostics: &mut DiagnosticBag) -> Hash
     let mut functions: Vec<_> = hir.fns.values().collect();
     functions.sort_unstable_by_key(|f| f.def_id);
     let mut names = HashMap::new();
-    let mut slots = HashMap::new();
     for f in &functions {
+        // Different entry points may independently bind different resources to a slot.
+        let mut slots = HashMap::new();
         let mut entry_names = HashSet::new();
         let (mut textures, mut samplers) = (0, 0);
         let (mut uniforms, mut storage) = (0, 0);
@@ -235,12 +236,16 @@ pub(super) fn validate(hir: &HirModule, diagnostics: &mut DiagnosticBag) -> Hash
                 error(diagnostics, p.span, "resource name is reused with an incompatible type, access or binding. Use the same type, access and binding across entries");
             }
             if let Some(slot) = a.binding {
-                if *slots.entry(slot).or_insert(&p.name) != &p.name {
-                    error(
-                        diagnostics,
-                        p.span,
-                        "duplicate shader binding slot in this group",
-                    );
+                use std::collections::hash_map::Entry;
+                match slots.entry(slot) {
+                    Entry::Vacant(free) => { free.insert(p.span); }
+                    Entry::Occupied(first) => diagnostics.push(
+                        Diagnostic::error("duplicate shader binding slot in this group")
+                            .with_code("E0331")
+                            .with_primary(p.span, "slot already used by this entry point")
+                            .with_secondary(*first.get(), "first binding here")
+                            .with_help("choose a different binding in this entry point. Separate entry points may reuse a slot"),
+                    ),
                 }
             }
         }

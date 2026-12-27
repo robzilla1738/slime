@@ -81,6 +81,7 @@ pub struct BuildRequest<'a> {
     pub emit_llvm: bool,
     /// Write Naga shaders (`.wgsl`, `.spv`, `.msl`, `.hlsl`, `.manifest.json`).
     pub emit_shaders: bool,
+    pub emit_glsl_es: bool,
     /// Use Y-up with a positive-height Vulkan viewport.
     pub spirv_y_up: bool,
     /// Bind paired Vulkan textures and samplers as combined descriptors.
@@ -148,6 +149,10 @@ pub(crate) fn render_diags(file: &str, source: &str, diags: &[Diagnostic], json:
 }
 
 pub(crate) fn render_mapped_diags(sm: &SourceMap, diags: &[Diagnostic], json: bool) -> String {
+    // Standalone builds and tests skip the incremental database's suggestion pass.
+    let mut enriched = diags.to_vec();
+    slime_diagnostics::synthesize_suggestions(&mut enriched, sm, &slime_diagnostics::FixContext::default());
+    let diags = &enriched;
     if json {
         render_diagnostics_json(diags, sm)
     } else {
@@ -172,12 +177,22 @@ pub(crate) fn compile_verified_mir_with_profile(
     profile: BuildProfile,
     target: TargetKind,
 ) -> Result<MirModule, String> {
+    compile_build_mir(file, source, profile, target, false).map_err(CompileError::into_message)
+}
+
+fn compile_build_mir(
+    file: &str,
+    source: &str,
+    profile: BuildProfile,
+    target: TargetKind,
+    json: bool,
+) -> Result<MirModule, CompileError> {
     let stem = module_stem(file);
     let edition = Manifest::source_edition(Path::new(file))?;
     let mut mir = compile_to_mir_for_target_with_edition(&stem, source, profile, target.pointer_width(), edition)
-        .map_err(|diags| render_diags(file, source, &diags, false))?;
+        .map_err(|diags| CompileError::Diagnostics(render_diags(file, source, &diags, json)))?;
     slime_lower::verify_mir(&mut mir)
-        .map_err(|diags| render_diags(file, source, &diags, false))?;
+        .map_err(|diags| CompileError::Diagnostics(render_diags(file, source, &diags, json)))?;
     Ok(mir)
 }
 
@@ -1265,7 +1280,7 @@ pub(crate) fn test_plan_render(file: &str, offline: bool) -> Result<(i32, String
     let start = Instant::now();
     let mut program = match compile_tests(file, false, offline, true, false, false) {
         Ok(program) => program,
-        Err(TestCompileError::Diagnostics(diagnostics)) => return Ok((1, diagnostics)),
+        Err(CompileError::Diagnostics(diagnostics)) => return Ok((1, diagnostics)),
         Err(error) => return Err(error.into_message()),
     };
     let mut summary = String::new();
@@ -1322,14 +1337,14 @@ pub fn cmd_test(
             file,
             json,
             crate::test_watch::Mode::Tests,
-            || compile().map_err(TestCompileError::into_message),
+            || compile().map_err(CompileError::into_message),
             execute,
         );
     }
     let start = Instant::now();
     let mut program = match compile() {
         Ok(program) => program,
-        Err(TestCompileError::Diagnostics(diagnostics)) if json => {
+        Err(CompileError::Diagnostics(diagnostics)) if json => {
             println!("{diagnostics}");
             return Ok(1);
         }
@@ -1356,12 +1371,12 @@ pub(crate) struct TestProgram {
     _loaded_libs: Vec<()>,
 }
 
-enum TestCompileError {
+enum CompileError {
     Diagnostics(String),
     Other(String),
 }
 
-impl TestCompileError {
+impl CompileError {
     fn into_message(self) -> String {
         match self {
             Self::Diagnostics(message) | Self::Other(message) => message,
@@ -1369,7 +1384,13 @@ impl TestCompileError {
     }
 }
 
-impl From<String> for TestCompileError {
+impl From<&str> for CompileError {
+    fn from(message: &str) -> Self {
+        Self::Other(message.to_owned())
+    }
+}
+
+impl From<String> for CompileError {
     fn from(message: String) -> Self {
         Self::Other(message)
     }
@@ -1382,7 +1403,7 @@ fn compile_tests(
     json: bool,
     watch: bool,
     gpu_oracle: bool,
-) -> Result<TestProgram, TestCompileError> {
+) -> Result<TestProgram, CompileError> {
     let mut inputs = crate::source_watch::Inputs::default();
     let mut sources = SourceMap::new();
     let mut lockfile = None;
@@ -1397,7 +1418,7 @@ fn compile_tests(
             },
             &mut sources,
         )
-        .map_err(|diags| TestCompileError::Diagnostics(render_mapped_diags(&sources, &diags, json)))?;
+        .map_err(|diags| CompileError::Diagnostics(render_mapped_diags(&sources, &diags, json)))?;
         let libs = crate::ffi_links::preload_trusted_links(&pkg.graph)?;
         if watch {
             inputs = crate::source_watch::Inputs::package(&pkg, locked)?;
@@ -1412,7 +1433,7 @@ fn compile_tests(
         };
         let edition = Manifest::source_edition(Path::new(file))?;
         let render = |diags: Vec<Diagnostic>| {
-            TestCompileError::Diagnostics(render_diags(file, &source, &diags, json))
+            CompileError::Diagnostics(render_diags(file, &source, &diags, json))
         };
         let (hir, check) = slime_lower::compile_source_for_target_with_edition(
             &source, TargetKind::Native.pointer_width(), edition,
@@ -1906,20 +1927,24 @@ pub(crate) fn format_located_trap(
 }
 
 pub(crate) fn compile_gpu_source(file: &str, source: &str, json: bool) -> Result<slime_gpu::GpuModule, String> {
+    compile_shader_module(file, source, json).map_err(CompileError::into_message)
+}
+
+fn compile_shader_module(file: &str, source: &str, json: bool) -> Result<slime_gpu::GpuModule, CompileError> {
     let edition = Manifest::source_edition(Path::new(file))?;
     compile_source_with_edition(source, edition)
         .and_then(|(hir, check)| slime_lower::lower_to_gpu(&module_stem(file), &hir, &check))
-        .map_err(|diags| render_diags(file, source, &diags, json))
+        .map_err(|diags| CompileError::Diagnostics(render_diags(file, source, &diags, json)))
 }
 
-fn try_compile_shaders(file: &str, source: &str, options: &CompileOptions) -> Result<Option<slime_gpu::CompiledGpuBundle>, String> {
-    let gpu_mod = compile_gpu_source(file, source, false)?;
+fn try_compile_shaders(file: &str, source: &str, options: &CompileOptions, json: bool) -> Result<Option<slime_gpu::CompiledGpuBundle>, CompileError> {
+    let gpu_mod = compile_shader_module(file, source, json)?;
     if !gpu_mod.functions.iter().any(|f| f.stage.is_some()) {
         return Ok(None);
     }
     compile_gpu_module(&gpu_mod, &BackendLimits::default(), options)
         .map(Some)
-        .map_err(|e| format!("shader compile failed: {e}"))
+        .map_err(|e| CompileError::Diagnostics(render_diags(file, source, &[slime_lower::gpu_diagnostic(e, None)], json)))
 }
 
 fn interop_module_name(stem: &str) -> String {
@@ -1956,6 +1981,21 @@ pub(crate) fn try_compile_interop(file: &str, source: &str) -> Result<Option<sli
 
 /// `slime build <file|pkg> ...`
 pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
+    let json = req.json;
+    match build(req) {
+        Err(CompileError::Diagnostics(diagnostics)) => {
+            if json {
+                println!("{diagnostics}");
+            } else {
+                eprint!("{diagnostics}");
+            }
+            Ok(1)
+        }
+        result => result.map_err(CompileError::into_message),
+    }
+}
+
+fn build(req: BuildRequest<'_>) -> Result<i32, CompileError> {
     let profile = if req.release {
         BuildProfile::Release
     } else {
@@ -2000,7 +2040,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 },
                 &mut sources,
             )
-            .map_err(|diags| render_mapped_diags(&sources, &diags, req.json))?;
+            .map_err(|diags| CompileError::Diagnostics(render_mapped_diags(&sources, &diags, req.json)))?;
             if req.debug { sources = crate::debugging::package_sources(&sources, &pkg.graph); }
             let pkg_links = if target_kind == TargetKind::Native {
                 crate::ffi_links::collect_trusted_links(&pkg.graph)?
@@ -2041,7 +2081,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             let src = read_source(req.file)?;
             sources.add_file(req.file, src.clone());
             let stem = module_stem(req.file);
-            let m = compile_verified_mir_with_profile(req.file, &src, profile, target_kind)?;
+            let m = compile_build_mir(req.file, &src, profile, target_kind, req.json)?;
             let interop = try_compile_interop(req.file, &src)?;
             (stem, Some(src), None, m, interop, None, Vec::new())
         };
@@ -2106,7 +2146,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             let lowered = mir.functions.iter().find(|func| func.name == f.name)
                 .ok_or_else(|| format!("missing lowered export `{}`", f.name))?;
             if lowered.param_locals().len() != f.params.len() {
-                return Err(format!("parameter count mismatch for export `{}`", f.name));
+                return Err(format!("parameter count mismatch for export `{}`", f.name).into());
             }
             let parameters: Vec<_> = lowered.param_locals().iter().zip(&f.params).map(|(p, abi)| match &p.ty {
                 MirType::Ref { mutable: true, .. } => slime_interop::Passing::MutRef,
@@ -2184,7 +2224,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
         spv_combined_samplers: req.spirv_combined_samplers,
         ..CompileOptions::default()
     };
-    let shaders = if req.emit_shaders
+    let mut shaders = if req.emit_shaders
         || req.emit_compute
         || req.bundle_html
         || matches!(
@@ -2197,16 +2237,28 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
         )
     {
         if let Some(src) = &source {
-            try_compile_shaders(req.file, src, &shader_options)?
+            try_compile_shaders(req.file, src, &shader_options, req.json)?
         } else {
             package_gpu.as_ref().map(|gpu| {
                 compile_gpu_module(gpu, &BackendLimits::default(), &shader_options)
-                    .map_err(|e| format!("shader compile failed: {e}"))
+                    .map_err(|e| CompileError::Diagnostics(render_mapped_diags(&sources, &[slime_lower::gpu_diagnostic(e, None)], req.json)))
             }).transpose()?
         }
     } else {
         None
     };
+
+    if req.emit_glsl_es {
+        let bundle = shaders.as_mut().ok_or("--emit-glsl-es requires a vertex or fragment shader")?;
+        let entries = bundle.emit_glsl_es(&stem)
+            .map_err(|e| CompileError::Diagnostics(render_mapped_diags(&sources, &[slime_lower::gpu_diagnostic(e, None)], req.json)))?;
+        for shader in entries {
+            let path = out_dir.join(&shader.file);
+            fs::write(&path, shader.source)
+                .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+            artifacts.push(path.display().to_string());
+        }
+    }
 
     let mut wgsl_path: Option<PathBuf> = None;
     let mut manifest_path: Option<PathBuf> = None;
@@ -2430,7 +2482,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                     return Err(format!(
                         "bundle_web.mjs failed:\n{}",
                         String::from_utf8_lossy(&status.stderr)
-                    ));
+                    ).into());
                 }
                 artifacts.push(html_out.display().to_string());
             }
@@ -2605,7 +2657,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                         return Err(format!(
                             "clang object build failed:\n{}",
                             String::from_utf8_lossy(&clang_result.stderr)
-                        ));
+                        ).into());
                     }
                     if !req.emit_llvm {
                         let _ = fs::remove_file(&ll);
@@ -2632,7 +2684,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                         return Err(format!(
                             "`ar` failed:\n{}",
                             String::from_utf8_lossy(&ar_out.stderr)
-                        ));
+                        ).into());
                     }
                     artifacts.push(archive_out.display().to_string());
 
@@ -2745,7 +2797,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 return Err(format!(
                     "native window build failed:\n{}",
                     String::from_utf8_lossy(&output.stderr)
-                ));
+                ).into());
             }
             if req.release && !req.debug {
                 let _ = ProcessCommand::new("strip").arg(&bin_out).output();
@@ -2865,7 +2917,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                     return Err(format!(
                         "native CLI host build failed:\n{}",
                         String::from_utf8_lossy(&output.stderr)
-                    ));
+                    ).into());
                 }
                 if req.release && !req.debug {
                     let _ = ProcessCommand::new("strip").arg(&bin_out).output();
@@ -3189,7 +3241,7 @@ fn dev_revision(
     source: &str,
 ) -> Result<(MirModule, Option<slime_gpu::CompiledGpuBundle>), String> {
     let (Some(mir), Some(hir), Some(check)) = (db.verified_mir(id), db.hir(id), db.check_result(id)) else {
-        return Ok((compile_verified_mir(file, source)?, try_compile_shaders(file, source, &CompileOptions::default())?));
+        return Ok((compile_verified_mir(file, source)?, try_compile_shaders(file, source, &CompileOptions::default(), false).map_err(CompileError::into_message)?));
     };
     let gpu = if hir.fns.values().any(|f| f.attrs.gpu_stage.is_some() || f.attrs.is_cpu_gpu) {
         let module = slime_lower::lower_to_gpu(&module_stem(file), hir, check)

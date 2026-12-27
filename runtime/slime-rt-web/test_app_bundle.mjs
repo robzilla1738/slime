@@ -308,9 +308,14 @@ async function testPackedRenderer(wasm) {
     vertex_shader_entry: "glow_vert", fragment_shader_entry: "glow_frag",
   };
   const manifest = {
-    uniforms: [{ name: "cam", group: 0, binding: 0, byte_size: 80,
+    uniforms: [
+      { name: "otherCam", group: 0, binding: 0, byte_size: 16, entries: ["other_vert"] },
+      { name: "cam", group: 0, binding: 0, byte_size: 80, entries: ["glow_vert"],
       struct_layout: { fields: [{ name: "view_proj", size: 64, offset: 0 }, { name: "time", size: 4, offset: 64 }] } }],
-    storage_columns: [{ name: "tint", column_name: "color", referenced: true, elem_stride: 16, group: 1, binding: 0 }],
+    storage_columns: [
+      { name: "otherTint", column_name: "color", referenced: true, elem_stride: 16, group: 1, binding: 0, entries: ["other_frag"] },
+      { name: "tint", column_name: "color", referenced: true, elem_stride: 16, group: 1, binding: 0, entries: ["glow_frag"] },
+    ],
     vertex_columns: [
       ...PARTICLE_MANIFEST.vertex_columns,
       { column_name: "size", location: 3, format: "float32", active: true, stride_bytes: 4 },
@@ -354,6 +359,7 @@ async function testPackedRenderer(wasm) {
       assert.equal(app.activeBackend ?? app.backend, "webgpu");
       assert.equal(pipeline.vertex.entryPoint, "glow_vert");
       assert.equal(pipeline.fragment.entryPoint, "glow_frag");
+      assert.deepEqual(pipeline.layout.bindGroupLayouts.map(g => g.entries.map(e => e.binding)), [[0], [0]]);
       assert.deepEqual(pipeline.vertex.buffers.map(b => b.arrayStride), [8, 4, 16, 4]);
       if (app.seek) {
         app.step(1 / 60, { keys: ["Space"] });

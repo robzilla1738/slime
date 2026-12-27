@@ -2,6 +2,8 @@
 
 Slime keeps GPU compute explicit and hardware-sympathetic while making CPU/GPU data hazards impossible in safe code. Pure, `@no_alloc` functions compile through **Naga 24** to **WGSL** (WebGPU), **SPIR-V 1.3** (Vulkan), **MSL 2.1** (Metal), and **HLSL SM 6.0** (Direct3D 12), sharing `@copy` structs, math helpers, and `table<T>`/`columns<T>` layouts with CPU code.
 
+For a WebGL2 host, see [GLSL ES 3.00 output and reflected binding names](../v0.0.8-webgl2.md).
+
 ---
 
 ## 1. Shader Entry Points
@@ -236,6 +238,14 @@ Before Naga lowering, `slime-mir` and `slime-gpu` enforce:
 3. **Legal types (`E_GPU_ILLEGAL_TYPE` / `E0510`):** `bool`, `i32`, `u32`, `f32`, `vec2/3/4*`, `mat2/3/4`, `[T; N]`, legal `@copy` structs, `@storage` slices/`gpu_buf<T>`/`gpu_columns<T>`, and opaque handles (`texture2d<f32>`, `texturecube<f32>`, `depth_texture2d`, `sampler`, `comparison_sampler`) restricted to `@binding(group, slot)` parameters (`E0330`). Rejects `String`, `Vec`, `Map`, `Set`, `table`, `columns`, `usize`/`isize`, `i64`/`u64`/`f64`, closures, and non-POD enums.
 4. **Stage interfaces:** Vertex `@location(n)` outputs must match fragment `@location(n)` inputs. Fragment-only ops (`discard`, `dpdx`/`dpdy`/`fwidth`, implicit-derivative `sample`) are rejected in vertex/compute stages and helpers reachable from them.
 5. **Backend limits:** Duplicate entry names, binding slots (`group 0..=3`, `slot 0..=999`, `E0215`), workgroup sizes, and buffer alignments validate against WebGPU baseline limits.
+
+### Resource slots and derivative diagnostics
+
+Each entry point has its own `@binding(group, slot)` assignments. Two fragment passes can use `scene` and `other` at `@binding(0, 0)` in the same module. A single entry cannot declare two resources at that slot (`E0331`) or reach both through helpers. When reusing a resource name across entries, keep its type, access and binding identical.
+
+A vertex and fragment pair in one render pipeline share a bind group layout. Give different resources different slots in that pair. To share one buffer across both stages, use the same parameter name, type, access and binding. The manifest lists the emitted WGSL entry names using each uniform, storage buffer, texture and sampler in `entries`. Hosts should select bindings for the active pipeline. Rust hosts can call `buffer_layout_for_entry(source_name, group, slot)` to resolve a reused buffer slot.
+
+`E_GPU_DIVERGENT_DERIVATIVE` highlights the offending `sample`, `dpdx`, `dpdy` or `fwidth` call, including calls inside helpers. Compute derivatives before branching. For a texture lookup that must stay in a branch, supply an explicit level with `sample_level` or calculate gradients before the branch and pass them to `sample_grad`.
 
 ---
 

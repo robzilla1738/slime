@@ -137,3 +137,170 @@ pub fn shade(@location(0) uv: vec2) -> @location(0) vec4 {
     let helper = entry_body.find("tap(").expect("helper call");
     assert!(branch < helper, "{entry_body}");
 }
+
+#[test]
+fn disjoint_entries_can_reuse_slots_but_helpers_cannot_introduce_aliases() {
+    use slime_gpu::{validate_gpu_module, GpuExpr, GpuGlobalId, GpuStmt};
+    let source = r#"
+fn lookup(tex: texture2d<f32>, smp: sampler, uv: vec2) -> vec4 {
+    tex.sample(smp, uv)
+}
+@gpu(fragment)
+pub fn one(@location(0) uv: vec2, @binding(0, 0) scene: texture2d<f32>,
+    @binding(1, 0) edge: sampler) -> @location(0) vec4 { scene.sample(edge, uv) }
+@gpu(fragment)
+pub fn two(@location(0) uv: vec2, @binding(0, 0) other: texture2d<f32>,
+    @binding(1, 0) edge: sampler) -> @location(0) vec4 { lookup(other, edge, uv) }
+"#;
+    let mut module = compile_to_gpu("entry_slots", source).expect("independent fragment bindings");
+    let bundle = compile_gpu_module(
+        &module,
+        &BackendLimits::default(),
+        &CompileOptions::default(),
+    )
+    .expect("disjoint resource slots are legal in all targets");
+    assert_eq!(bundle.shaders.wgsl.matches("@fragment").count(), 2);
+    assert_eq!(bundle.shaders.msl_entry_names.len(), 2);
+    assert_eq!(bundle.shaders.hlsl_entry_names.len(), 2);
+    assert!(!bundle.shaders.spirv_words.is_empty());
+    let names = |resource: &str| {
+        &bundle
+            .manifest
+            .resources
+            .iter()
+            .find(|r| r.name == resource)
+            .expect("resource in manifest")
+            .entries
+    };
+    let entries = &bundle.manifest.entry_points;
+    assert_eq!(names("scene"), &[entries[0].shader_name.clone()]);
+    assert_eq!(names("other"), &[entries[1].shader_name.clone()]);
+    assert_eq!(names("edge").len(), 2);
+    assert_eq!(bundle.manifest.metal_bindings.len(), 4);
+
+    // Direct IR consumers can bypass the source checker. Inject a helper read
+    // of scene on the path that already uses other and require validation to fail.
+    let scene = GpuGlobalId(
+        module
+            .globals
+            .iter()
+            .position(|g| g.name == "scene")
+            .expect("scene texture") as u32,
+    );
+    let helper = module
+        .functions
+        .iter()
+        .position(|f| f.stage.is_none())
+        .expect("lookup helper");
+    module.functions[helper]
+        .body
+        .insert(0, GpuStmt::Expr(GpuExpr::Global(scene)));
+    let err = validate_gpu_module(&module, &BackendLimits::default())
+        .expect_err("overlapping helper resource");
+    assert!(
+        err.message.contains("duplicate @group(0) @binding(0)"),
+        "{err:?}"
+    );
+    let other = GpuGlobalId(
+        module
+            .globals
+            .iter()
+            .position(|g| g.name == "other")
+            .expect("other texture") as u32,
+    );
+    assert_eq!(err.span, module.global_span(other));
+    assert!(err.span.is_some());
+}
+
+#[test]
+fn reused_buffer_slots_preserve_per_entry_layouts() {
+    let source = r#"
+@gpu(fragment)
+fn narrow(@uniform @binding(0, 2) scalar: f32) -> @location(0) vec4 {
+    vec4(scalar, scalar, scalar, 1.0)
+}
+@gpu(fragment)
+fn wide(@uniform @binding(0, 2) tint: vec4) -> @location(0) vec4 { tint }
+"#;
+    let module = compile_to_gpu("buffer_slots", source).expect("two uniform layouts");
+    let bundle = compile_gpu_module(
+        &module,
+        &BackendLimits::default(),
+        &CompileOptions::default(),
+    )
+    .expect("entry-local buffer layouts");
+    assert!(bundle.buffer_layout(0, 2).is_err());
+    let narrow = bundle
+        .buffer_layout_for_entry("narrow", 0, 2)
+        .expect("scalar layout");
+    let wide = bundle
+        .buffer_layout_for_entry("wide", 0, 2)
+        .expect("vector layout");
+    assert_eq!(narrow.live_ranges.len(), 1);
+    assert_eq!(narrow.live_ranges[0], 0..4);
+    assert_eq!(wide.live_ranges.len(), 1);
+    assert_eq!(wide.live_ranges[0], 0..16);
+    assert!(bundle.buffer_layout_for_entry("missing", 0, 2).is_err());
+    for (buffer, entry) in bundle
+        .manifest
+        .uniforms
+        .iter()
+        .zip(&bundle.manifest.entry_points)
+    {
+        assert_eq!(buffer.entries, vec![entry.shader_name.clone()]);
+    }
+}
+
+fn assert_divergent_span(source: &str, operation: &str) {
+    let errors = compile_to_gpu("derivatives", source).expect_err("divergent derivative");
+    let error = errors
+        .iter()
+        .find(|d| d.code.map(|c| c.0) == Some("E_GPU_DIVERGENT_DERIVATIVE"))
+        .unwrap_or_else(|| panic!("expected divergent derivative in {errors:?}"));
+    let span = error.primary_span().expect("operation source span");
+    let start = source.rfind(operation).expect("operation in source");
+    assert_eq!(span.start as usize, start);
+    assert_eq!(span.end as usize, start + operation.len());
+    assert!(!error.helps.is_empty());
+}
+
+#[test]
+fn divergent_sample_and_derivative_spans_select_the_offending_call() {
+    let source = r#"
+@gpu(fragment)
+pub fn shade(@location(0) uv: vec2, @binding(0, 0) scene: texture2d<f32>,
+    @binding(1, 0) edge: sampler) -> @location(0) vec4 {
+    let mut c = scene.sample(edge, uv)
+    if uv.y > 0.5 {
+        c = scene.sample(edge, uv)
+    }
+    c
+}
+"#;
+    assert_divergent_span(source, "scene.sample(edge, uv)");
+    for op in ["dpdx(uv.x)", "dpdy(uv.y)", "fwidth(uv.x)"] {
+        let derivative = source.replace(
+            "c = scene.sample(edge, uv)",
+            &format!("c = vec4({op}, 0.0, 0.0, 1.0)"),
+        );
+        assert_divergent_span(&derivative, op);
+    }
+}
+
+#[test]
+fn helper_derivative_span_depends_on_which_argument_diverges() {
+    let source = r#"
+fn gradient(a: f32, b: f32) -> f32 {
+    let mut x = dpdx(a)
+    if a > 0.5 { x = dpdy(b) }
+    if b > 0.5 { x = fwidth(b) }
+    x
+}
+@gpu(fragment)
+fn shade(@location(0) uv: vec2) -> @location(0) vec4 {
+    vec4(gradient(0.0, uv.y), 0.0, 0.0, 1.0)
+}
+"#;
+    assert_divergent_span(source, "fwidth(b)");
+    assert_divergent_span(&source.replace("0.0, uv.y", "uv.x, 0.0"), "dpdy(b)");
+}

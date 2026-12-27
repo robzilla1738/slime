@@ -1,10 +1,12 @@
 //! Slime unified CPU/GPU shader IR, `std140`/`std430` layout engine,
 //! zero-copy SoA binding manifest generator, and Naga multi-backend emitter
-//! targeting **WGSL**, **SPIR-V**, **MSL**, and **HLSL**.
+//! targeting **WGSL**, **GLSL ES**, **SPIR-V**, **MSL**, and **HLSL**.
 
 pub mod cost;
 pub mod error;
 pub mod exclusivity;
+mod glsl_es;
+pub use glsl_es::{GlslEsBinding, GlslEsEntry, GlslEsShader};
 mod compute;
 pub mod ir;
 pub mod layout;
@@ -98,8 +100,11 @@ pub fn compile_gpu_module(
         }
         metal_names.insert(entry.source_name.clone(), entry.msl_name.clone());
     }
-    for resource in &mut manifest.resources {
-        for name in &mut resource.entries {
+    let binding_entries = manifest.resources.iter_mut().map(|r| &mut r.entries)
+        .chain(manifest.uniforms.iter_mut().map(|u| &mut u.entries))
+        .chain(manifest.storage_columns.iter_mut().map(|s| &mut s.entries));
+    for entries in binding_entries {
+        for name in entries {
             *name = names.get(name).cloned().ok_or_else(||
                 GpuError::with_context(GpuErrorKind::BackendEmit, &module.name,
                     "resource references an unknown shader entry point"))?;

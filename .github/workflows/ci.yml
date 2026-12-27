@@ -88,6 +88,8 @@ jobs:
           python3 -B apps/dispatch/replay/reproduce.py --slime target/release/slime --report "$work/incident.json"
           node apps/dispatch/bundle.mjs "$work/incident.json"
           NODE_PATH="$work/node_modules" SLIME_TEST_CHROME="$chrome" node apps/dispatch/web/test.cjs --incident
+          target/release/slime build tools/slimefall/resources/typed.slime --lib --target web --release --emit-shaders --emit-glsl-es --out "$work/webgl2"
+          NODE_PATH="$work/node_modules" SLIME_TEST_CHROME="$chrome" node tools/slimefall/resources/webgl2.cjs "$work/webgl2"
       - name: Build the Linux showcase and enforce client budgets
         env:
           SLIME_DIST_OUT: ${{ env.SLIME_SOURCE_CAMPAIGN == 'full' && 'dist/toolchain' || '' }}

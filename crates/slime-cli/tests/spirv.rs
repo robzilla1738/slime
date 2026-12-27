@@ -261,3 +261,37 @@ pub fn shade(@location(0) c: vec4) -> @location(0) vec4 {
         assert!(compile_source(invalid).is_err(), "{invalid}");
     }
 }
+
+#[test]
+fn combined_descriptors_keep_distinct_entry_bindings() {
+    let src = r#"
+fn lookup(tex: texture2d<f32>, s: sampler, uv: vec2) -> vec4 { tex.sample(s, uv) }
+@gpu(fragment)
+fn day(@location(0) uv: vec2, @binding(0, 0) scene: texture2d<f32>,
+       @binding(1, 0) edge: sampler) -> @location(0) vec4 { scene.sample(edge, uv) }
+@gpu(fragment)
+fn night(@location(0) uv: vec2, @binding(0, 0) other: texture2d<f32>,
+         @binding(1, 1) repeat_tex: sampler) -> @location(0) vec4 { lookup(other, repeat_tex, uv) }
+"#;
+    let gpu = compile_to_gpu("aliased", src).expect("aliased fragment bindings");
+    for (version, env) in [((1, 3), "vulkan1.1"), ((1, 5), "vulkan1.2")] {
+        let opts = CompileOptions {
+            spv_combined_samplers: true,
+            spv_version: version,
+            ..Default::default()
+        };
+        let bundle =
+            compile_gpu_module(&gpu, &BackendLimits::default(), &opts).expect("combined samplers");
+        validate(&bundle.shaders.spirv_bytes(), env);
+        let pairs = &bundle.manifest.spirv_combined_samplers;
+        assert_eq!(pairs.len(), 2);
+        for (slot, entry) in [(0, "day"), (1, "night")] {
+            let pair = pairs
+                .iter()
+                .find(|p| p.sampler_binding == slot)
+                .expect("aliased pair");
+            assert_eq!((pair.group, pair.binding, pair.sampler_group), (0, 0, 1));
+            assert_eq!(pair.entries, [entry]);
+        }
+    }
+}

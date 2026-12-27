@@ -243,6 +243,8 @@ On the CPU, integer vector negation and bitwise complement evaluate the operand 
 
 An unsuffixed numeric literal can take its type from a later use, including a function return reached through generic calls. Unconstrained integers default to `i32` and floats to `f32`. A suffix fixes the type immediately. Range checks use the inferred type and the target pointer width.
 
+Integer methods such as `i.to_f32()` work on unsuffixed counters and range variables without fixing their width early. For scalar integers and floats, `x.min(y)`, `x.max(y)` and `x.clamp(lo, hi)` evaluate the receiver and arguments once in order and have the same behavior as `min(x, y)`, `max(x, y)` and `clamp(x, lo, hi)`. All operands must have the same type.
+
 ```slime,run
 fn identity<T>(value: T) -> T { value }
 fn wide() -> u64 {

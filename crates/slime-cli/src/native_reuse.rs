@@ -212,6 +212,7 @@ impl Slot {
             req.emit_llvm,
             req.emit_iface,
             req.emit_shaders,
+            req.emit_glsl_es,
             req.spirv_y_up,
             req.spirv_combined_samplers,
             adapters,

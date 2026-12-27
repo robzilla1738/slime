@@ -2694,8 +2694,7 @@ impl<'a> Checker<'a> {
                     other => other,
                 };
                 let is_shift = matches!(op, AssignOp::ShlAssign | AssignOp::ShrAssign);
-                let count = Ty::Int(IntTy::U32);
-                let v_ty = self.check_expr(value, Some(if is_shift { &count } else { &t_ty }));
+                let v_ty = self.check_binary_rhs(op_to_bin(*op), &t_ty, value);
                 if *op == AssignOp::Assign {
                     self.check_task_move(value, &t_ty);
                 }
@@ -3004,9 +3003,7 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
-                let count = Ty::Int(IntTy::U32);
-                let expected = if matches!(op, BinaryOp::Shl | BinaryOp::Shr) { &count } else { &l_ty };
-                let r_ty = self.check_expr(rhs, Some(expected));
+                let r_ty = self.check_binary_rhs(*op, &l_resolved, rhs);
                 self.check_binary_types(*op, &l_ty, &r_ty, expr.span)
             }
             HirExprKind::Range { start, end, .. } => {
@@ -4042,6 +4039,25 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn check_binary_rhs(&mut self, op: BinaryOp, lhs: &Ty, rhs: &HirExpr) -> Ty {
+        // A match unifies all arms with its expected type. Infer the RHS
+        // independently for vector broadcasts and matrix products, then
+        // let check_binary_types enforce the element type and dimensions.
+        let broadcast = match lhs {
+            Ty::Vec(..) => true,
+            Ty::Int(_) | Ty::Float(_) | Ty::Infer(_) => matches!(rhs.kind, HirExprKind::Match { .. }),
+            _ => false,
+        };
+        let count = Ty::Int(IntTy::U32);
+        let expected = match op {
+            BinaryOp::Shl | BinaryOp::Shr => Some(&count),
+            BinaryOp::Mul if matches!(lhs, Ty::Mat(_)) => None,
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div if broadcast => None,
+            _ => Some(lhs),
+        };
+        self.check_expr(rhs, expected)
+    }
+
     fn check_binary_types(&mut self, op: BinaryOp, lhs: &Ty, rhs: &Ty, span: Span) -> Ty {
         let l = self.tctx.resolve(lhs);
         let r = self.tctx.resolve(rhs);
@@ -4556,17 +4572,25 @@ impl<'a> Checker<'a> {
                 Ty::Error
             }
             other => {
-                for a in args {
-                    let _ = self.check_expr(&a.value, None);
-                }
-                self.diagnostics.push(
-                    Diagnostic::error(format!(
-                        "cannot call value of type `{}`",
-                        other.display(self.hir)
-                    ))
-                    .with_code("E0308")
-                    .with_primary(callee.span, "not callable"),
+                let i32_cast = args.len() == 1 && type_args.is_empty() && matches!(
+                    &callee.kind,
+                    HirExprKind::Path { res: Resolution::Builtin(BuiltinSym::I32), .. }
                 );
+                let mut diag = Diagnostic::error(format!(
+                    "cannot call value of type `{}`",
+                    other.display(self.hir)
+                ))
+                .with_code("E0308")
+                .with_primary(callee.span, "not callable");
+                for a in args {
+                    let arg = self.check_expr(&a.value, None);
+                    if i32_cast && matches!(self.tctx.resolve(&arg),
+                        Ty::Float(_) | Ty::Infer(crate::ty::InferVar { kind: InferKind::Float, .. })
+                    ) {
+                        diag = diag.with_help("convert a float to `i32` with `x.trunc_i32()` to truncate toward zero");
+                    }
+                }
+                self.diagnostics.push(diag);
                 Ty::Error
             }
         }
@@ -5813,14 +5837,23 @@ impl<'a> Checker<'a> {
         }
 
         // The method and free-function forms must agree on operand precision.
-        let float_method = matches!(method, "pow" | "exp" | "log" | "log2" | "tan" | "sin" | "cos" | "abs" | "sqrt"
+        let float_method = matches!(method, "pow" | "exp" | "log" | "log2" | "tan" | "sin" | "cos" | "sqrt"
             | "floor" | "ceil" | "round" | "round_i32" | "trunc_i32" | "to_u32");
         let float_receiver = matches!(resolved, Ty::Float(_) | Ty::Infer(crate::ty::InferVar { kind: InferKind::Float, .. }));
         let integer_receiver = matches!(resolved, Ty::Int(_) | Ty::Infer(crate::ty::InferVar { kind: InferKind::Int, .. }));
-        if (float_method && float_receiver) || (method == "abs" && integer_receiver) {
-            let arity = usize::from(method == "pow");
-            if args.len() != arity {
-                self.diagnostics.push(Diagnostic::error(format!("{method} expects {arity} arguments"))
+        let scalar_method = matches!(method, "abs" | "min" | "max" | "clamp" | "to_f32" | "to_f64");
+        if (float_method && float_receiver) || (scalar_method && (integer_receiver || float_receiver)) {
+            let arity = match method {
+                "pow" | "min" | "max" => 1,
+                "clamp" => 2,
+                _ => 0,
+            };
+            if !type_args.is_empty() {
+                self.diagnostics.push(Diagnostic::error(format!("{method} takes no type arguments"))
+                    .with_code("E0309").with_primary(call_span, "remove the type arguments"));
+            } else if args.len() != arity {
+                let noun = if arity == 1 { "argument" } else { "arguments" };
+                self.diagnostics.push(Diagnostic::error(format!("{method} expects {arity} {noun}"))
                     .with_code("E0309").with_primary(call_span, "incorrect argument count"));
             }
             for a in args {
@@ -5832,6 +5865,8 @@ impl<'a> Checker<'a> {
             return match method {
                 "round_i32" | "trunc_i32" => Ty::Int(IntTy::I32),
                 "to_u32" => Ty::Int(IntTy::U32),
+                "to_f32" => Ty::Float(FloatTy::F32),
+                "to_f64" => Ty::Float(FloatTy::F64),
                 _ => resolved,
             };
         }
@@ -5904,7 +5939,7 @@ impl<'a> Checker<'a> {
 
         // Integer literals may still acquire a narrower source type from
         // later constraints. Resolve only the destination here.
-        if matches!(resolved, Ty::Int(_) | Ty::Infer(crate::ty::InferVar { kind: InferKind::Int, .. })) {
+        if integer_receiver {
             if let Some((dst, _)) = IntTy::conversion(method) {
                 if !args.is_empty() || !type_args.is_empty() {
                     self.diagnostics.push(
@@ -5917,7 +5952,13 @@ impl<'a> Checker<'a> {
             }
         }
 
-        // Built-in instance methods.
+        // Use the integer default for lookup only. Later constraints can
+        // still determine the source width, e.g. for count_ones().
+        let resolved = if integer_receiver && matches!(resolved, Ty::Infer(_)) {
+            self.tctx.zonk(&resolved, true)
+        } else {
+            resolved
+        };
         if let Some(ret) = self.check_builtin_method(&resolved, method, args) {
             return ret;
         }
@@ -6016,21 +6057,8 @@ impl<'a> Checker<'a> {
             (Ty::Float(FloatTy::F32), "to_bits") if args.is_empty() => Some(Ty::Int(IntTy::U32)),
             (Ty::Float(FloatTy::F64), "to_bits") if args.is_empty() => Some(Ty::Int(IntTy::U64)),
 
-            // Integer conversions
-            (Ty::Int(_), "to_f32") => Some(Ty::Float(FloatTy::F32)),
-            (Ty::Int(_), "to_f64") => Some(Ty::Float(FloatTy::F64)),
-
-            // Float methods
-            (Ty::Float(fty), "min" | "max" | "clamp") => {
-                for a in args {
-                    let _ = self.check_expr(&a.value, Some(&Ty::Float(*fty)));
-                }
-                Some(Ty::Float(*fty))
-            }
             (Ty::Float(_), "trunc_i64" | "to_i64") if args.is_empty() => Some(Ty::Int(IntTy::I64)),
             (Ty::Int(_) | Ty::Float(_), "clamp_u8" | "wrap_u8") if args.is_empty() => Some(Ty::Int(IntTy::U8)),
-            (Ty::Float(_), "to_f32") => Some(Ty::Float(FloatTy::F32)),
-            (Ty::Float(_), "to_f64") => Some(Ty::Float(FloatTy::F64)),
 
             // Vector methods
             (Ty::Vec(VecElem::F32, _), "len" | "len_sq") => Some(Ty::Float(FloatTy::F32)),

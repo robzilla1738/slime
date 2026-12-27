@@ -53,6 +53,8 @@ test "particle step" {
 }
 ```
 
+For browser games, [export WebGL2 vertex and fragment shaders](docs/v0.0.8-webgl2.md) with `--emit-shaders --emit-glsl-es`. Each entry has its own file and a manifest that maps uniform names to Slime bindings. [WebAssembly host conventions](docs/v0.3-wasm-memory.md) cover slices and trap codes.
+
 ## Install
 
 For 0.0.8, [build the development branch](#try-slime-from-source) and check the version with `slime --version`. The [development report](docs/v0.0.8-report.md) tracks outstanding release checks. The [archived 0.0.6 installation guide](docs/v0.0.6-release.md) applies to the older binaries and offline demos.

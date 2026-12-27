@@ -587,6 +587,14 @@ pub enum GpuMathFn {
 /// Pure GPU expression tree node.
 #[derive(Clone, Debug, PartialEq)]
 pub enum GpuExpr {
+    /// Optional source location for a derivative or sampling operation. Transparent
+    /// to evaluation and emission, including when the expression is moved or cloned.
+    Located {
+        /// Span of this operation, excluding any enclosing expression.
+        span: GpuSpan,
+        /// Operation at this location.
+        expr: Box<GpuExpr>,
+    },
     /// Constant literal.
     Literal(GpuLiteral),
     /// Reference to function parameter at index `param_idx`.

@@ -218,6 +218,7 @@ pub enum Command {
         emit_llvm: bool,
         /// Emit Naga shaders (`.wgsl`, `.spv`, `.msl`, `.hlsl`, `.manifest.json`).
         emit_shaders: bool,
+        emit_glsl_es: bool,
         /// Use Y-up with a positive-height Vulkan viewport.
         spirv_y_up: bool,
         /// Emit Vulkan combined image samplers.
@@ -1022,6 +1023,7 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
     let mut out = None;
     let mut emit_llvm = false;
     let mut emit_shaders = false;
+    let mut emit_glsl_es = false;
     let mut spirv_y_up = None;
     let mut spirv_combined_samplers = false;
     let mut emit_compute = false;
@@ -1091,6 +1093,7 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
             "--out" | "-o" => out = Some(next_arg(args, &mut i, "--out")?),
             "--emit-llvm" => emit_llvm = true,
             "--emit-shaders" => emit_shaders = true,
+            "--emit-glsl-es" => emit_glsl_es = true,
             "--spirv-y-up" | "--spirv-y-down" => {
                 let up = args[i] == "--spirv-y-up";
                 if spirv_y_up.replace(up).is_some_and(|old| old != up) {
@@ -1129,6 +1132,9 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
     }
     let native_map = emit_compute && lib && simd128 == Some(true)
         && matches!(target, BuildTarget::Native | BuildTarget::C | BuildTarget::WindowsX86_64Msvc);
+    if emit_glsl_es && !emit_shaders {
+        return Err("--emit-glsl-es requires --emit-shaders".into());
+    }
     if !emit_shaders && (spirv_y_up.is_some() || spirv_combined_samplers) {
         return Err("SPIR-V options require --emit-shaders".into());
     }
@@ -1199,6 +1205,7 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
         out,
         emit_llvm,
         emit_shaders,
+        emit_glsl_es,
         spirv_y_up: spirv_y_up.unwrap_or(true),
         spirv_combined_samplers,
         emit_compute,
@@ -1777,10 +1784,13 @@ Commands:
                    [--target-cpu generic|x86-64-v3|apple-m1|native]
                    [--simd128|--no-simd128 (web|web-worklet)] [--simd128 (native|c|windows-x86_64-msvc with --emit-compute)]
                    [--host-allocator (web)] [--record-runtime] [--fault-inject] [--locked] [--offline] [--emit-iface] [--reuse] [--out DIR]
-                   [--emit-llvm] [--emit-shaders] [--emit-compute] [--bundle-html] [--budget-bytes N]
+                   [--emit-llvm] [--emit-shaders [--emit-glsl-es]] [--emit-compute] [--bundle-html] [--budget-bytes N]
                    [--spirv-y-up|--spirv-y-down] [--spirv-combined-samplers]
                    [--gzip-budget-bytes N] [--budget-kib N] [--gzip-budget-kib N] [--json]
                                                  Build native (AppKit/X11), Web, AudioWorklet, CLAP, C/MSVC, Swift, or Rust cartridge
+                                                 --emit-glsl-es adds WebGL2 GLSL ES 3.00 and manifest bindings to --emit-shaders
+                                                 --host-allocator raw exports take read-only slices as (ptr, len) and mut slices by reference
+                                                 See docs/v0.3-wasm-memory.md for the ABI and __slime_trap_code
                                                  --reuse verifies local native, C, Rust or Wasm backend results
                                                  --emit-compute adds WebGPU/Wasm map bindings for --lib --target web
                                                  --emit-compute --simd128 adds native f32 maps for --lib --target native|c|windows-x86_64-msvc

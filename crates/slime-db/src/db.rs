@@ -1406,7 +1406,7 @@ impl SlimeDb {
                             mir_reused_functions = reused.len();
                             Ok(mir)
                         });
-                        if hir.fns.values().any(|f| f.attrs.gpu_stage.is_some()) {
+                        if hir.fns.values().any(|f| f.attrs.gpu_stage.is_some() || f.attrs.is_cpu_gpu) {
                             if signatures.is_empty()
                                 && !old_gpu.is_empty()
                                 && old_gpu.is_subset(&reuse.keys)
@@ -1727,7 +1727,7 @@ impl SlimeDb {
                         let rebuilt_gpu = if rebuilt_hir
                             .fns
                             .values()
-                            .any(|f| f.attrs.gpu_stage.is_some())
+                            .any(|f| f.attrs.gpu_stage.is_some() || f.attrs.is_cpu_gpu)
                         {
                             slime_lower::lower_to_gpu(&path, &rebuilt_hir, &rebuilt_check)
                                 .ok()
@@ -2268,7 +2268,7 @@ impl SlimeDb {
                             .map_or(&old.gpu_functions, |s| &s.gpu_functions)
                     })
                 });
-            if hir.fns.values().any(|f| f.attrs.gpu_stage.is_some()) {
+            if hir.fns.values().any(|f| f.attrs.gpu_stage.is_some() || f.attrs.is_cpu_gpu) {
                 // Successful GPU lowering enumerates all transitive helpers.
                 // Reuse its clean verdict only when the checker reused each
                 // of these bodies and no interface or layout changed.
