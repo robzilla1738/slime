@@ -5,11 +5,15 @@ import itertools
 import json
 import sqlite3
 import struct
+import sys
 from contextlib import closing
 from pathlib import Path
 
 from cancel_variant import POLICY, variant
 from run import digest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from record_perf_audit import frames
 
 INSERT_SQL = "INSERT INTO purchases(id,cents) VALUES(?,?)"
 
@@ -24,37 +28,15 @@ def expected_rows(first, cents):
     return prior, [*prior, (first + 1, cents)]
 
 
-def checksum(data):
-    value = 0xCBF29CE484222325
-    for byte in data:
-        value = (value ^ byte) * 0x100000001B3 & 0xFFFFFFFFFFFFFFFF
-    return value
-
-
 def events(path):
     data = path.read_bytes()
-    assert data[:8] == b"SLMRUN02"
-    size, expected = struct.unpack_from("<IQ", data, 8)
-    offset = 20 + size
-    assert checksum(data[20:offset]) == expected
-    header = json.loads(data[20:offset])
-    assert (
-        header["complete"] and header["fidelity"] == "exact" and header["schema_id"] == "native_http_sql_v1"
-    )
-    assert not any(
-        header[k] for k in ("dropped_bytes", "dropped_events", "excluded_requests", "redacted_fields")
-    )
-    result = []
-    while offset < len(data):
-        size, seq, kind, expected = struct.unpack_from("<IQHQ", data, offset)
-        payload = data[offset + 22 : offset + 22 + size]
-        assert checksum(data[offset + 4 : offset + 14] + payload) == expected
-        event = json.loads(payload)
-        assert event["seq"] == seq == len(result) + 1 and event["kind"] == kind
-        assert not result or result[-1]["monotonic_ns"] <= event["monotonic_ns"]
-        result.append(event)
-        offset += 22 + size
-    assert offset == len(data)
+    # Validate the complete stream before grouping requests. A later
+    # prestate can refer to rows committed by an earlier request.
+    result = list(frames(data))
+    size, = struct.unpack_from("<I", data, 8)
+    header = json.loads(data[20:20 + size])
+    assert header["schema_id"] == "native_http_sql_v1"
+    assert all(a["monotonic_ns"] <= b["monotonic_ns"] for a, b in itertools.pairwise(result))
     return result
 
 
