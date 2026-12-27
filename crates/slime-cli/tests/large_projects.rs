@@ -296,3 +296,37 @@ pub fn main() uses { Stdio, Process } {
     .expect("source");
     assert!(!f.command("check").output().expect("check").status.success());
 }
+
+#[test]
+fn native_nested_buffer_destructors_have_all_row_helpers() {
+    // The inner vector never has a standalone constructor in this program.
+    let f = Fixture::new(
+        r#"
+struct Leaf { data: Vec<u8> }
+struct Branch { values: Vec<Leaf> }
+pub fn main() -> i32 {
+    let xs: Vec<Branch> = Vec.new()
+    xs.len().to_i32()
+}
+"#,
+    );
+    let mut profiles = vec![vec!["--dev"]];
+    if Command::new("llvm-split").arg("--version").output().is_ok() {
+        profiles.push(vec!["--release", "--codegen-units", "2"]);
+    }
+    for flags in profiles {
+        let out = f
+            .command("build")
+            .args(["--out", "out"])
+            .args(flags)
+            .output()
+            .expect("build");
+        assert!(out.status.success(), "{out:?}");
+        let exe =
+            f.0.join("out/case")
+                .with_extension(std::env::consts::EXE_EXTENSION);
+        let run = Command::new(exe).output().expect("run");
+        assert!(run.status.success(), "{run:?}");
+        assert_eq!(run.stdout, b"0\n");
+    }
+}
