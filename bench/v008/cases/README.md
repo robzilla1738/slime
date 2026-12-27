@@ -1,5 +1,7 @@
 # Native repair qualification
 
+For recording costs, follow the [paired protocol](record_perf.md) and [verify the results offline](record_perf_verify.md).
+
 Run from the repository root after building the release CLI. Use a normal Python 3 interpreter with assertions enabled. These tests also need the native compiler, the SQLite CLI and local loopback. They build and launch trusted local candidates.
 
 ```sh
