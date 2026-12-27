@@ -45,7 +45,6 @@ build=(cargo build --target-dir "$target" --release --locked --offline -p slime-
 if [[ "$platform" == "linux-x86_64" ]]; then
   # Tune the distributed compiler executable only. Slime's generated
   # programs retain their normal target, optimizer and runtime flags.
-  export CARGO_PROFILE_RELEASE_OPT_LEVEL=z
   build+=(--config tools/dist/linux-x86-kit.toml)
   encoder="$work/kit-gzip"
   cc -std=c11 -Wall -Wextra -Werror -O2 tools/dist/kit-gzip.c -ldeflate -o "$encoder"

@@ -1,3 +1,8 @@
+# Applied only to the SDK compiler build, never the separately staged
+# native networking archive or downstream application builds.
+[profile.release]
+opt-level = "z"
+
 # Prioritize the interactive paths in the size-constrained offline SDK.
 # Keep the VM, numeric kernels and task scheduler at release speed.
 [profile.release.package]
