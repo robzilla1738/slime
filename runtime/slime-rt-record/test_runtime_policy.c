@@ -8,14 +8,32 @@ static void check_json(void) {
     const char bytes[] = "text\0API_KEY";
     assert(matches_deny_rule(bytes, sizeof(bytes) - 1u));
     const char *payload = "{\"password\":{\"user\":\"abc\"},\"text\":\"a\\n界\"}";
-    char *out = NULL;
-    size_t len = 0;
-    FILE *m = open_memstream(&out, &len);
-    assert(m);
-    write_redacted_body_locked(m, (const uint8_t *)payload, strlen(payload), 0);
-    assert(!fclose(m));
+    json_buf body = {0};
+    write_redacted_body_locked(&body, (const uint8_t *)payload, strlen(payload), 0);
+    char *out = json_finish(&body);
+    assert(out);
     assert(!strcmp(out, "\"{\\\"password\\\":\\\"<REDACTED>\\\",\\\"text\\\":\\\"a\\\\n界\\\"}\""));
     free(out);
+
+    json_buf numbers = {0};
+    json_int(&numbers, INT64_MIN);
+    json_char(&numbers, ',');
+    json_uint(&numbers, UINT64_MAX);
+    json_format(&numbers, ":%0600u", 12u);
+    out = json_finish(&numbers);
+    assert(out && !strncmp(out, "-9223372036854775808,18446744073709551615:", 42));
+    assert(numbers.len == 642 && !strcmp(out + 640, "12"));
+    free(out);
+    json_buf failed = {0};
+    json_text(&failed, "{}");
+    assert(!json_reserve(&failed, SIZE_MAX) && !json_finish(&failed));
+
+    assert(!denied_label_locked("label", 5));
+    assert(parse_policy("deny_fields = [\"label\"]"));
+    assert(denied_label_locked("label", 5));
+    assert(!denied_label_locked("other", 5));
+    assert(denied_label_locked("LABEL", 5));
+    clear_strings(&s_extra_deny, &s_extra_deny_len, &s_extra_deny_cap);
 }
 
 int main(void) {

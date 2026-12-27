@@ -23,6 +23,7 @@
 #include <inttypes.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,6 +35,83 @@
 #define SLIME_REC_MAX_BYTES (16u * 1024u * 1024u)
 #define SLIME_REC_MAX_CONNS 64u
 #define SLIME_REC_HTTP_CAP (64u * 1024u)
+
+/* One private JSON buffer per frame. No stdio stream or per-field locking.
+ * A failed append poisons the entire frame, never a shorter valid history. */
+typedef struct {
+    char *data;
+    size_t len, cap;
+    int failed;
+} json_buf;
+
+static int json_reserve(json_buf *b, size_t n) {
+    if (b->failed) return 0;
+    if (n >= SIZE_MAX - b->len) { b->failed = 1; return 0; }
+    size_t need = b->len + n + 1;
+    if (need <= b->cap) return 1;
+    size_t cap = b->cap ? b->cap : 512;
+    while (cap < need && cap <= SIZE_MAX / 2) cap *= 2;
+    if (cap < need) cap = need;
+    char *data = realloc(b->data, cap);
+    if (!data) { b->failed = 1; return 0; }
+    b->data = data;
+    b->cap = cap;
+    return 1;
+}
+
+static void json_bytes(json_buf *b, const char *s, size_t n) {
+    if (!n || !json_reserve(b, n)) return;
+    memcpy(b->data + b->len, s, n);
+    b->len += n;
+}
+
+static void json_text(json_buf *b, const char *s) {
+    json_bytes(b, s, strlen(s));
+}
+
+static void json_char(json_buf *b, char c) {
+    if (json_reserve(b, 1)) b->data[b->len++] = c;
+}
+
+static void json_uint(json_buf *b, uint64_t x) {
+    char digits[20], *end = digits + sizeof(digits), *p = end;
+    do {
+        *--p = (char)('0' + x % 10);
+        x /= 10;
+    } while (x);
+    json_bytes(b, p, (size_t)(end - p));
+}
+
+static void json_int(json_buf *b, int64_t x) {
+    if (x < 0) json_char(b, '-');
+    json_uint(b, x < 0 ? 0u - (uint64_t)x : (uint64_t)x);
+}
+
+static void json_format(json_buf *b, const char *format, ...)
+    __attribute__((format(printf, 2, 3)));
+
+static void json_format(json_buf *b, const char *format, ...) {
+    if (!json_reserve(b, 64)) return;
+    for (;;) {
+        size_t available = b->cap - b->len;
+        va_list args;
+        va_start(args, format);
+        int n = vsnprintf(b->data + b->len, available, format, args);
+        va_end(args);
+        if (n < 0) { b->failed = 1; return; }
+        if ((size_t)n < available) { b->len += (size_t)n; return; }
+        if (!json_reserve(b, (size_t)n)) return;
+    }
+}
+
+static char *json_finish(json_buf *b) {
+    if (!json_reserve(b, 0)) {
+        free(b->data);
+        return NULL;
+    }
+    b->data[b->len] = '\0';
+    return b->data;
+}
 
 static uint64_t fnv1a64(const uint8_t *data, size_t len) {
     uint64_t h = 0xcbf29ce484222325ULL;
@@ -254,13 +332,13 @@ void slime_runtime_record_http_copy(uint64_t bytes) {
     pthread_mutex_unlock(&s_rec_mu);
 }
 
-static void heap_write_locked(FILE *mem, const rec_conn_t *c) {
+static void heap_write_locked(json_buf *mem, const rec_conn_t *c) {
     if (c->heap_window && !c->http_copy_invalid) {
-        fprintf(mem, ",\"http_copies\":{\"operations\":%" PRIu64 ",\"bytes\":%" PRIu64 "}",
+        json_format(mem, ",\"http_copies\":{\"operations\":%" PRIu64 ",\"bytes\":%" PRIu64 "}",
                 c->http_copy_count, c->http_copy_bytes);
     }
     if (s_heap_invalid || !c->heap_window) return;
-    fprintf(mem, ",\"slime_heap\":{\"allocations\":%" PRIu64
+    json_format(mem, ",\"slime_heap\":{\"allocations\":%" PRIu64
             ",\"allocated_bytes\":%" PRIu64 ",\"peak_live_bytes\":%" PRIu64
             ",\"live_start_bytes\":%" PRIu64 ",\"live_end_bytes\":%" PRIu64
             ",\"peak_new_live_bytes\":%" PRIu64 ",\"new_live_end_bytes\":%" PRIu64 "}",
@@ -356,7 +434,14 @@ static const char *policy_number(const char *p, size_t *value) {
     return p;
 }
 
+/* The policy is immutable while recording. Only memoize public labels,
+ * never a request body, field value or denied string. Compare every byte
+ * on a hit so a hash collision cannot change the redaction decision. */
+typedef struct { size_t len; char text[96]; } rec_label_t;
+static rec_label_t s_public_labels[64];
+
 static int parse_policy(const char *p) {
+    memset(s_public_labels, 0, sizeof(s_public_labels));
     enum { MODE, BYTES, EVENTS, RETAINED, UNRELATED, SHARE, ALLOW, TARGET, DENY };
     static const char *const keys[] = {
         "mode", "max_bytes", "max_ring_events", "max_retained", "capture_unrelated",
@@ -455,36 +540,48 @@ static int matches_deny_rule(const char *text, size_t len) {
     return hit;
 }
 
+static int denied_label_locked(const char *text, size_t len) {
+    if (!len) return 0;
+    if (len > sizeof(s_public_labels[0].text)) return matches_deny_rule(text, len);
+    size_t index = fnv1a64((const uint8_t *)text, len) % 64;
+    rec_label_t *entry = &s_public_labels[index];
+    if (entry->len == len && !memcmp(entry->text, text, len)) return 0;
+    if (matches_deny_rule(text, len)) return 1;
+    memcpy(entry->text, text, len);
+    entry->len = len;
+    return 0;
+}
+
 static void record_redacted_field_locked(const char *name, size_t len) {
     if (!name || len == 0u) return;
     add_unique_str(&s_redacted_fields, &s_redacted_len, &s_redacted_cap, name, len);
 }
 
-static void json_string_content(FILE *fp, const char *s, size_t len) {
+static void json_string_content(json_buf *fp, const char *s, size_t len) {
     size_t start = 0;
     for (size_t i = 0; i < len; i++) {
         unsigned char c = (unsigned char)s[i];
         if (c >= 0x20u && c != '"' && c != '\\') continue;
-        if (i > start) fwrite(s + start, 1, i - start, fp);
-        if (c == '"' || c == '\\') { fputc('\\', fp); fputc((int)c, fp); }
-        else if (c == '\n') fputs("\\n", fp);
-        else if (c == '\r') fputs("\\r", fp);
-        else if (c == '\t') fputs("\\t", fp);
-        else fprintf(fp, "\\u%04x", (unsigned)c);
+        if (i > start) json_bytes(fp, s + start, i - start);
+        if (c == '"' || c == '\\') { json_char(fp, '\\'); json_char(fp, (int)c); }
+        else if (c == '\n') json_text(fp, "\\n");
+        else if (c == '\r') json_text(fp, "\\r");
+        else if (c == '\t') json_text(fp, "\\t");
+        else json_format(fp, "\\u%04x", (unsigned)c);
         start = i + 1;
     }
-    if (len > start) fwrite(s + start, 1, len - start, fp);
+    if (len > start) json_bytes(fp, s + start, len - start);
 }
 
-static void json_escape_append(FILE *fp, const char *s, size_t len) {
-    fputc('"', fp);
+static void json_escape_append(json_buf *fp, const char *s, size_t len) {
+    json_char(fp, '"');
     json_string_content(fp, s, len);
-    fputc('"', fp);
+    json_char(fp, '"');
 }
 
 #ifdef SLIME_CAP_DB_ACTIVE
 static void write_single_slmp_table_locked(
-    FILE *mem, const uint8_t *p, size_t len) {
+    json_buf *mem, const uint8_t *p, size_t len) {
     if (!p || len < 30u || memcmp(p, "SLMP", 4) != 0) {
         return;
     }
@@ -507,19 +604,20 @@ static void write_single_slmp_table_locked(
     size_t *clens = (col_count > 0u) ? (size_t *)calloc(col_count, sizeof(size_t)) : NULL;
     int *creacted = (col_count > 0u) ? (int *)calloc(col_count, sizeof(int)) : NULL;
     if (col_count > 0u && (!cols || !clens || !creacted)) {
+        mem->failed = 1;
         free(cols); free(clens); free(creacted);
         return;
     }
     uint32_t pk_col_idx = 0u;
     int has_id_col = 0;
     uint32_t parsed_cols = 0u;
-    fputs("{\"table\":", mem);
+    json_text(mem, "{\"table\":");
     json_escape_append(mem, tname, tlen);
     if (ddl_len > 0u) {
-        fputs(",\"ddl\":", mem);
+        json_text(mem, ",\"ddl\":");
         json_escape_append(mem, ddl, ddl_len);
     }
-    fprintf(mem, ",\"schema_version\":%llu,\"user_version\":%llu,\"columns\":[",
+    json_format(mem, ",\"schema_version\":%llu,\"user_version\":%llu,\"columns\":[",
         (unsigned long long)schema_v, (unsigned long long)user_v);
     for (uint32_t c = 0; c < col_count; c++) {
         if (pos + 2u > len) break;
@@ -527,26 +625,26 @@ static void write_single_slmp_table_locked(
         if (pos + cl > len) break;
         cols[c] = (const char *)(p + pos);
         clens[c] = cl;
-        creacted[c] = matches_deny_rule(cols[c], cl);
+        creacted[c] = denied_label_locked(cols[c], cl);
         if (!has_id_col && ((cl == 2u && memcmp(cols[c], "id", 2) == 0)
             || (cl == 9u && memcmp(cols[c], "singleton", 9) == 0))) {
             pk_col_idx = c;
             has_id_col = 1;
         }
-        if (c > 0u) fputc(',', mem);
+        if (c > 0u) json_char(mem, ',');
         json_escape_append(mem, cols[c], cl);
         pos += cl;
         parsed_cols++;
     }
-    fputs("],\"pk_column\":", mem);
+    json_text(mem, "],\"pk_column\":");
     if (parsed_cols > 0u) {
         json_escape_append(mem, cols[pk_col_idx], clens[pk_col_idx]);
     } else {
-        fputs("\"id\"", mem);
+        json_text(mem, "\"id\"");
     }
-    fputs(",\"rows\":[", mem);
+    json_text(mem, ",\"rows\":[");
     for (uint32_t r = 0; r < row_count && parsed_cols == col_count; r++) {
-        if (r > 0u) fputc(',', mem);
+        if (r > 0u) json_char(mem, ',');
         size_t r_pos = pos;
         char pk_buf[64];
         const char *pk_ptr = NULL;
@@ -588,91 +686,100 @@ static void write_single_slmp_table_locked(
             pk_ptr = pk_buf;
             pk_len = (n > 0) ? (size_t)n : 0u;
         }
-        fputs("{\"pk\":", mem);
+        json_text(mem, "{\"pk\":");
         json_escape_append(mem, pk_ptr, pk_len);
-        fputs(",\"version\":1,\"cols\":{", mem);
+        json_text(mem, ",\"version\":1,\"cols\":{");
         for (uint32_t c = 0; c < col_count; c++) {
-            if (pos >= len) { fputs("}}", mem); goto end_rows; }
+            if (pos >= len) { json_text(mem, "}}"); goto end_rows; }
             uint8_t tag = p[pos++];
-            if (c > 0u) fputc(',', mem);
+            if (c > 0u) json_char(mem, ',');
             json_escape_append(mem, cols[c], clens[c]);
-            fputc(':', mem);
+            json_char(mem, ':');
             if (tag == 0u) {
-                fputs("{\"t\":\"null\"}", mem);
+                json_text(mem, "{\"t\":\"null\"}");
             } else if (tag == 1u && pos + 8u <= len) {
                 int64_t iv = (int64_t)rd_u64_le(p + pos); pos += 8u;
                 if (creacted[c]) {
                     record_redacted_field_locked(cols[c], clens[c]);
-                    fputs("{\"t\":\"text\",\"v\":\"<REDACTED>\"}", mem);
+                    json_text(mem, "{\"t\":\"text\",\"v\":\"<REDACTED>\"}");
                 } else {
-                    fprintf(mem, "{\"t\":\"i64\",\"v\":%lld}", (long long)iv);
+                    json_text(mem, "{\"t\":\"i64\",\"v\":");
+                    json_int(mem, iv);
+                    json_char(mem, '}');
                 }
             } else if (tag == 2u && pos + 8u <= len) {
                 uint64_t bits = rd_u64_le(p + pos); pos += 8u;
                 if (creacted[c]) {
                     record_redacted_field_locked(cols[c], clens[c]);
-                    fputs("{\"t\":\"text\",\"v\":\"<REDACTED>\"}", mem);
+                    json_text(mem, "{\"t\":\"text\",\"v\":\"<REDACTED>\"}");
                 } else {
-                    fprintf(mem, "{\"t\":\"f64\",\"v\":%llu}", (unsigned long long)bits);
+                    json_text(mem, "{\"t\":\"f64\",\"v\":");
+                    json_uint(mem, bits);
+                    json_char(mem, '}');
                 }
             } else if ((tag == 3u || tag == 4u) && pos + 4u <= len) {
                 uint32_t vlen = rd_u32_le(p + pos); pos += 4u;
-                if (pos + vlen > len) { fputs("{\"t\":\"null\"}}}", mem); goto end_rows; }
+                if (pos + vlen > len) { json_text(mem, "{\"t\":\"null\"}}}"); goto end_rows; }
                 const char *vp = (const char *)(p + pos);
                 pos += vlen;
                 if (creacted[c] || matches_deny_rule(vp, vlen)) {
                     record_redacted_field_locked(creacted[c] ? cols[c] : "value", creacted[c] ? clens[c] : 5u);
-                    fputs("{\"t\":\"text\",\"v\":\"<REDACTED>\"}", mem);
+                    json_text(mem, "{\"t\":\"text\",\"v\":\"<REDACTED>\"}");
                 } else if (tag == 3u) {
-                    fputs("{\"t\":\"text\",\"v\":", mem);
+                    json_text(mem, "{\"t\":\"text\",\"v\":");
                     json_escape_append(mem, vp, vlen);
-                    fputc('}', mem);
+                    json_char(mem, '}');
                 } else {
-                    fputs("{\"t\":\"blob\",\"v\":\"", mem);
-                    for (uint32_t b = 0; b < vlen; b++) fprintf(mem, "%02x", (unsigned char)vp[b]);
-                    fputs("\"}", mem);
+                    json_text(mem, "{\"t\":\"blob\",\"v\":\"");
+                    static const char hex[] = "0123456789abcdef";
+                    for (uint32_t b = 0; b < vlen; b++) {
+                        unsigned byte = (unsigned char)vp[b];
+                        json_char(mem, hex[byte >> 4]);
+                        json_char(mem, hex[byte & 15]);
+                    }
+                    json_text(mem, "\"}");
                 }
             } else {
-                fputs("{\"t\":\"null\"}", mem);
+                json_text(mem, "{\"t\":\"null\"}");
             }
         }
-        fputs("}}", mem);
+        json_text(mem, "}}");
     }
 end_rows:
-    fputs("]}", mem);
+    json_text(mem, "]}");
     free(cols);
     free(clens);
     free(creacted);
 }
 
 static void write_prestate_payload_json_locked(
-    FILE *mem, const uint8_t *p, size_t len, const char *fallback_table) {
+    json_buf *mem, const uint8_t *p, size_t len, const char *fallback_table) {
     (void)fallback_table;
     if (!p || len < 30u || memcmp(p, "SLMP", 4) != 0) {
-        fputs("\"tables\":[]", mem);
+        json_text(mem, "\"tables\":[]");
         return;
     }
-    fputs("\"tables\":[", mem);
+    json_text(mem, "\"tables\":[");
     write_single_slmp_table_locked(mem, p, len);
-    fputc(']', mem);
+    json_char(mem, ']');
 }
 
-static void write_slmb_tables_json_locked(FILE *mem, const uint8_t *p, size_t len) {
+static void write_slmb_tables_json_locked(json_buf *mem, const uint8_t *p, size_t len) {
     if (!p || len < 8u || memcmp(p, "SLMB", 4) != 0) return;
     uint32_t count = rd_u32_le(p + 4u);
     size_t pos = 8u;
-    fputs(",\"tables\":[", mem);
+    json_text(mem, ",\"tables\":[");
     uint32_t emitted = 0u;
     for (uint32_t i = 0u; i < count && pos + 4u <= len; i++) {
         uint32_t tlen = rd_u32_le(p + pos);
         pos += 4u;
         if (pos + tlen > len) break;
-        if (emitted > 0u) fputc(',', mem);
+        if (emitted > 0u) json_char(mem, ',');
         write_single_slmp_table_locked(mem, p + pos, tlen);
         emitted++;
         pos += tlen;
     }
-    fputc(']', mem);
+    json_char(mem, ']');
 }
 #endif
 
@@ -768,12 +875,9 @@ static void flush_archive_locked(void) {
         return;
     }
 
-    char *hdr = NULL;
-    size_t hlen = 0u;
-    FILE *hmem = open_memstream(&hdr, &hlen);
-    if (!hmem) return;
+    json_buf header = {0}, *hmem = &header;
     const char *mode_s = (s_rec_mode == 2) ? "all" : "failed";
-    fprintf(hmem,
+    json_format(hmem,
         "{\"abi_version\":\"0.0.7-v1\",\"build_options\":\"record\",\"capability_grants\":[],"
         "\"complete\":%s,\"compiler_version\":\"0.0.8\",\"dropped_bytes\":%llu,\"dropped_events\":%llu,"
         "\"excluded_requests\":0,\"fidelity\":\"exact\",\"format_version\":2,"
@@ -785,21 +889,22 @@ static void flush_archive_locked(void) {
     if (!s_rec_complete && s_incomplete_reason[0] != '\0') {
         json_escape_append(hmem, s_incomplete_reason, strlen(s_incomplete_reason));
     } else {
-        fputs("null", hmem);
+        json_text(hmem, "null");
     }
-    fprintf(hmem,
+    json_format(hmem,
         ",\"package_sha256\":\"\",\"policy\":{\"mode\":\"%s\"},"
         "\"provider_id\":\"native_sqlite_v1\",\"readonly_digests\":{},\"redacted_fields\":[",
         mode_s);
     for (size_t i = 0; i < s_redacted_len; i++) {
-        if (i > 0u) fputc(',', hmem);
+        if (i > 0u) json_char(hmem, ',');
         json_escape_append(hmem, s_redacted_fields[i], strlen(s_redacted_fields[i]));
     }
-    fputs("],\"schema_id\":\"", hmem);
-    fputs(s_saw_http ? "native_http_sql_v1" : "native_v1", hmem);
-    fputs("\",\"schema_version\":1,\"seed\":0,\"source_sha256\":\"\"}", hmem);
-    int header_ok = !ferror(hmem);
-    if (fclose(hmem) != 0 || !header_ok || !hdr) { free(hdr); return; }
+    json_text(hmem, "],\"schema_id\":\"");
+    json_text(hmem, s_saw_http ? "native_http_sql_v1" : "native_v1");
+    json_text(hmem, "\",\"schema_version\":1,\"seed\":0,\"source_sha256\":\"\"}");
+    char *hdr = json_finish(hmem);
+    size_t hlen = hmem->len;
+    if (!hdr || hlen > UINT32_MAX) { free(hdr); return; }
 
     char temp[sizeof(s_out_path) + sizeof(".tmp.XXXXXX")];
     snprintf(temp, sizeof(temp), "%s.tmp.XXXXXX", s_out_path);
@@ -911,6 +1016,7 @@ void slime_runtime_record_init(int argc, char **argv) {
         return;
     }
     s_frame_budget = SLIME_REC_MAX_BYTES;
+    memset(s_public_labels, 0, sizeof(s_public_labels));
     s_retention_enabled = 0;
     s_frame_full = 0;
     s_rec_mode = 2; /* default all when --record-out supplied */
@@ -1027,20 +1133,51 @@ static long parse_content_length(const uint8_t *buf, size_t hdr_len, int respons
     return length;
 }
 
+static char *finish_event_locked(json_buf *mem) {
+    char *json = json_finish(mem);
+    if (!json) {
+        s_rec_complete = 0;
+        s_rec_dropped_events++;
+        strcpy(s_incomplete_reason, "recorder_oom");
+    }
+    return json;
+}
+
+static void begin_event(json_buf *mem, uint16_t kind, const char *name,
+                        uint64_t handle, int present, uint64_t ns) {
+    json_text(mem, "{\"callers\":[],\"handle\":");
+    if (present) {
+        json_text(mem, "{\"gen\":");
+        json_uint(mem, handle >> 32);
+        json_text(mem, ",\"packed\":");
+        json_uint(mem, handle);
+        json_text(mem, ",\"slot\":");
+        json_uint(mem, (uint32_t)handle);
+        json_char(mem, '}');
+    } else {
+        json_text(mem, "null");
+    }
+    json_text(mem, ",\"kind\":");
+    json_uint(mem, kind);
+    json_text(mem, ",\"kind_name\":\"");
+    json_text(mem, name);
+    json_text(mem, "\",\"monotonic_ns\":");
+    json_uint(mem, ns);
+    json_text(mem, ",\"payload\":");
+}
+
 static void emit_handle_event_locked(
     uint16_t kind, const char *kname, uint64_t handle, const char *req_id, const char *payload_json) {
-    char *buf = NULL;
-    size_t blen = 0u;
-    FILE *mem = open_memstream(&buf, &blen);
-    if (!mem) { s_rec_complete = 0; s_rec_dropped_events++; return; }
-    fprintf(mem, "{\"callers\":[],\"handle\":{\"gen\":%u,\"packed\":%llu,\"slot\":%u},"
-        "\"kind\":%u,\"kind_name\":\"%s\",\"monotonic_ns\":%llu,\"payload\":%s,\"request_id\":",
-        (unsigned)(handle >> 32), (unsigned long long)handle, (unsigned)(handle & 0xffffffffu),
-        (unsigned)kind, kname, (unsigned long long)mono_ns(), payload_json);
+    json_buf frame = {0}, *mem = &frame;
+    begin_event(mem, kind, kname, handle, 1, mono_ns());
+    json_text(mem, payload_json);
+    json_text(mem, ",\"request_id\":");
     json_escape_append(mem, req_id ? req_id : "", req_id ? strlen(req_id) : 0u);
-    fprintf(mem, ",\"seq\":%llu,\"span\":null,\"task_id\":0}", (unsigned long long)s_rec_seq);
-    fclose(mem);
-    if (buf) push_frame_locked(kind, buf, blen);
+    json_text(mem, ",\"seq\":");
+    json_uint(mem, s_rec_seq);
+    json_text(mem, ",\"span\":null,\"task_id\":0}");
+    char *buf = finish_event_locked(mem);
+    if (buf) push_frame_locked(kind, buf, mem->len);
 }
 
 /* Decode escapes only for matching field names. Keep original spelling in
@@ -1113,7 +1250,7 @@ static int redact_key_locked(const uint8_t *key, size_t len) {
         }
         name = decoded;
     }
-    int denied = matches_deny_rule(name, len);
+    int denied = denied_label_locked(name, len);
     if (denied) record_redacted_field_locked(name, len);
     free(decoded);
     return denied;
@@ -1171,7 +1308,7 @@ static int private_query(const char *text, size_t len) {
             if (n == sizeof(name)) return 1;
             name[n++] = (char)c;
         }
-        if (matches_deny_rule(name, n)) return 1;
+        if (denied_label_locked(name, n)) return 1;
         while (p < end && *p != '&' && *p != ';') p++;
         if (p < end) p++;
     }
@@ -1186,20 +1323,20 @@ static void hide_query_locked(rec_conn_t *conn) {
     strcpy(s_incomplete_reason, "redacted_query");
 }
 
-static void write_redacted_body_locked(FILE *mem, const uint8_t *body, size_t body_len, int hide) {
+static void write_redacted_body_locked(json_buf *mem, const uint8_t *body, size_t body_len, int hide) {
     if (body_len == 0u) {
-        fputs("\"\"", mem);
+        json_text(mem, "\"\"");
         return;
     }
     if (hide || denies_field("raw_body")) {
         record_redacted_field_locked("raw_body", 8u);
         if (s_rec_complete) strcpy(s_incomplete_reason, "redacted_body");
         s_rec_complete = 0;
-        fputs("\"<REDACTED>\"", mem);
+        json_text(mem, "\"<REDACTED>\"");
         return;
     }
     /* Stream only approved spans, escaping once for the containing frame. */
-    fputc('"', mem);
+    json_char(mem, '"');
     size_t i = 0u, copy_from = 0u;
     while (i < body_len) {
         if (body[i] != '"') { i++; continue; }
@@ -1211,12 +1348,12 @@ static void write_redacted_body_locked(FILE *mem, const uint8_t *body, size_t bo
         i = colon + 1;
         while (i < body_len && isspace(body[i])) i++;
         json_string_content(mem, (const char *)body + copy_from, i - copy_from);
-        fputs("\\\"<REDACTED>\\\"", mem);
+        json_text(mem, "\\\"<REDACTED>\\\"");
         i = redacted_value_end(body, body_len, i);
         copy_from = i;
     }
     json_string_content(mem, (const char *)body + copy_from, body_len - copy_from);
-    fputc('"', mem);
+    json_char(mem, '"');
 }
 
 void slime_runtime_record_net_accept(uint64_t handle) {
@@ -1270,13 +1407,12 @@ void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n
 
     /* Extract optional X-Request-Id header and emit sanitized RequestStart. */
     c->req_id[0] = '\0';
-    char *pbuf = NULL;
-    size_t plen = 0u;
-    FILE *mem = open_memstream(&pbuf, &plen);
-    if (mem) {
-        fputs("{\"method\":", mem);
+    json_buf payload = {0};
+    {
+        json_buf *mem = &payload;
+        json_text(mem, "{\"method\":");
         json_escape_append(mem, m_ptr, m_len);
-        fputs(",\"path\":", mem);
+        json_text(mem, ",\"path\":");
         const char *path = (const char *)c->rx + p_start;
         size_t path_len = p_end - p_start;
         /* A path can recur in forwarded URLs, custom headers and identities.
@@ -1289,14 +1425,14 @@ void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n
             strcpy(s_incomplete_reason, "redacted_path");
             record_redacted_field_locked("path", 4u);
             record_redacted_field_locked("headers", 7u);
-            fputs("\"<REDACTED>\"", mem);
+            json_text(mem, "\"<REDACTED>\"");
         } else if (private_query(path, path_len)) {
             hide_query_locked(c);
-            fputs("\"<REDACTED>\"", mem);
+            json_text(mem, "\"<REDACTED>\"");
         } else {
             json_escape_append(mem, path, path_len);
         }
-        fputs(",\"headers\":{", mem);
+        json_text(mem, ",\"headers\":{");
         size_t hi = (rl_end < hlen && c->rx[rl_end] == '\r') ? rl_end + 2u : rl_end + 1u;
         int first_h = 1;
         while (!hide_path && hi < hlen) {
@@ -1317,7 +1453,7 @@ void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n
             size_t hvl = le - vs;
             int hide_url = private_query(hv, hvl);
             if (hide_url) hide_query_locked(c);
-            int denied = hide_url || matches_deny_rule(hn, hnl);
+            int denied = hide_url || denied_label_locked(hn, hnl);
             int identity = hnl == 12u && strncasecmp(hn, "X-Request-Id", 12u) == 0 && hvl > 0u;
             if (identity && denied) {
                 /* A generated ID cannot verify assertions about the original request. */
@@ -1328,22 +1464,22 @@ void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n
                 memcpy(c->req_id, hv, copy);
                 c->req_id[copy] = '\0';
             }
-            if (!first_h) fputc(',', mem);
+            if (!first_h) json_char(mem, ',');
             first_h = 0;
             json_escape_append(mem, hn, hnl);
-            fputc(':', mem);
+            json_char(mem, ':');
             if (denied) {
                 record_redacted_field_locked(hn, hnl);
-                fputs("\"<REDACTED>\"", mem);
+                json_text(mem, "\"<REDACTED>\"");
             } else {
                 json_escape_append(mem, hv, hvl);
             }
         }
-        fputs("},\"body\":", mem);
+        json_text(mem, "},\"body\":");
         write_redacted_body_locked(mem, c->rx + hlen, (size_t)clen, c->private_target);
-        fprintf(mem, ",\"raw_len\":%zu}", hlen + (size_t)clen);
-        fclose(mem);
+        json_format(mem, ",\"raw_len\":%zu}", hlen + (size_t)clen);
     }
+    char *pbuf = finish_event_locked(&payload);
     if (c->req_id[0] == '\0') {
         s_http_req_counter++;
         snprintf(c->req_id, sizeof(c->req_id), "req_%llu", (unsigned long long)s_http_req_counter);
@@ -1393,19 +1529,20 @@ void slime_runtime_record_net_write(uint64_t handle, const uint8_t *buf, size_t 
     if (sp && (size_t)(sp + 4 - c->tx) <= hlen) {
         status = atoi((const char *)(sp + 1));
     }
-    char *pbuf = NULL;
-    size_t plen = 0u;
-    FILE *mem = open_memstream(&pbuf, &plen);
-    if (mem) {
-        fprintf(mem, "{\"status\":%d,\"body\":", status);
+    json_buf payload = {0};
+    {
+        json_buf *mem = &payload;
+        json_text(mem, "{\"status\":");
+        json_int(mem, status);
+        json_text(mem, ",\"body\":");
         write_redacted_body_locked(mem, c->tx + hlen, (size_t)clen, c->private_target || denies_field("path"));
 #ifdef SLIME_RECORD_HEAP
         if (exact && c->tx_len == hlen + (size_t)clen && status >= 200 && status <= 599)
             heap_write_locked(mem, c);
 #endif
-        fputc('}', mem);
-        fclose(mem);
+        json_char(mem, '}');
     }
+    char *pbuf = finish_event_locked(&payload);
 #ifdef SLIME_RECORD_HEAP
     c->heap_window = 0;
 #endif
@@ -1456,19 +1593,23 @@ void slime_runtime_db_site(const char *file, const char *func, uint32_t line, ui
     s_db_site = (db_site_t){file, func, line, col};
 }
 
-static void write_db_site_locked(FILE *mem) {
+static void write_db_site_locked(json_buf *mem) {
     const db_site_t site = s_db_site;
     if (!site.file || !site.func || !site.line || !site.col ||
-        matches_deny_rule(site.file, strlen(site.file)) ||
-        matches_deny_rule(site.func, strlen(site.func))) {
-        fputs("null", mem);
+        denied_label_locked(site.file, strlen(site.file)) ||
+        denied_label_locked(site.func, strlen(site.func))) {
+        json_text(mem, "null");
         return;
     }
-    fprintf(mem, "{\"line\":%u,\"col\":%u,\"file\":", site.line, site.col);
+    json_text(mem, "{\"line\":");
+    json_uint(mem, site.line);
+    json_text(mem, ",\"col\":");
+    json_uint(mem, site.col);
+    json_text(mem, ",\"file\":");
     json_escape_append(mem, site.file, strlen(site.file));
-    fputs(",\"func\":", mem);
+    json_text(mem, ",\"func\":");
     json_escape_append(mem, site.func, strlen(site.func));
-    fputc('}', mem);
+    json_char(mem, '}');
 }
 
 static void on_store_event(void *ctx, const slime_store_record_event_t *ev) {
@@ -1502,65 +1643,60 @@ static void on_store_event(void *ctx, const slime_store_record_event_t *ev) {
 
     const char *safe_detail = ev->detail ? ev->detail : "";
     size_t dlen = strlen(safe_detail);
-    if (matches_deny_rule(safe_detail, dlen)) {
+    if (denied_label_locked(safe_detail, dlen)) {
         record_redacted_field_locked("detail", 6u);
         safe_detail = "<REDACTED>";
         dlen = strlen(safe_detail);
     }
 
-    char *buf = NULL;
-    size_t blen = 0u;
-    FILE *mem = open_memstream(&buf, &blen);
-    if (!mem) {
-        pthread_mutex_unlock(&s_rec_mu);
-        return;
-    }
-    fprintf(mem, "{\"callers\":[],\"handle\":");
-    if (handle != 0u) {
-        fprintf(mem, "{\"gen\":%u,\"packed\":%llu,\"slot\":%u}",
-            (unsigned)(handle >> 32), (unsigned long long)handle, (unsigned)(handle & 0xffffffffu));
-    } else {
-        fputs("null", mem);
-    }
-    fprintf(mem, ",\"kind\":%u,\"kind_name\":\"%s\",\"monotonic_ns\":%llu,\"payload\":{",
-        (unsigned)ev->event_kind, kname, (unsigned long long)ns);
+    json_buf frame = {0}, *mem = &frame;
+    begin_event(mem, ev->event_kind, kname, handle, handle != 0, ns);
+    json_char(mem, '{');
     if (ev->event_kind == SLIME_EV_HANDLE_OPEN || ev->event_kind == SLIME_EV_HANDLE_CLOSE) {
         const char *resource = ev->stmt ? "DbStmt" : (ev->tx ? "DbTx" : "DbConn");
-        fprintf(mem, "\"handle_kind\":\"%s\",", resource);
+        json_format(mem, "\"handle_kind\":\"%s\",", resource);
     }
     if (ev->event_kind == SLIME_EV_TX_PRESTATE) {
         write_prestate_payload_json_locked(mem, ev->payload, ev->payload_len, safe_detail);
     } else if (ev->event_kind == SLIME_EV_RECORD_GAP) {
-        fputs("\"gap_kind\":", mem);
+        json_text(mem, "\"gap_kind\":");
         json_escape_append(mem, safe_detail, dlen);
-        fputs(",\"required_field\":\"\"", mem);
+        json_text(mem, ",\"required_field\":\"\"");
     } else {
-        fprintf(mem,
-            "\"changes\":%llu,\"db_err\":%d,\"detail\":",
-            (unsigned long long)ev->changes, (int)ev->db_err);
+        json_text(mem, "\"changes\":");
+        json_uint(mem, ev->changes);
+        json_text(mem, ",\"db_err\":");
+        json_int(mem, ev->db_err);
+        json_text(mem, ",\"detail\":");
         json_escape_append(mem, safe_detail, dlen);
-        fprintf(mem,
-            ",\"incomplete\":%s,\"outcome\":\"%s\",\"schema_version\":%llu,"
-            "\"sqlite_ext_err\":%d,\"stmt\":%llu,\"tx\":%llu,\"user_version\":%llu",
-            ev->incomplete ? "true" : "false",
-            outcome_name(ev->outcome),
-            (unsigned long long)ev->schema_version,
-            (int)ev->sqlite_ext_err,
-            (unsigned long long)ev->stmt,
-            (unsigned long long)ev->tx,
-            (unsigned long long)ev->user_version);
+        json_text(mem, ",\"incomplete\":");
+        json_text(mem, ev->incomplete ? "true" : "false");
+        json_text(mem, ",\"outcome\":\"");
+        json_text(mem, outcome_name(ev->outcome));
+        json_text(mem, "\",\"schema_version\":");
+        json_uint(mem, ev->schema_version);
+        json_text(mem, ",\"sqlite_ext_err\":");
+        json_int(mem, ev->sqlite_ext_err);
+        json_text(mem, ",\"stmt\":");
+        json_uint(mem, ev->stmt);
+        json_text(mem, ",\"tx\":");
+        json_uint(mem, ev->tx);
+        json_text(mem, ",\"user_version\":");
+        json_uint(mem, ev->user_version);
         if (ev->event_kind == SLIME_EV_TX_COMMIT_INTENT && ev->payload && ev->payload_len >= 8u) {
             write_slmb_tables_json_locked(mem, ev->payload, ev->payload_len);
         }
     }
-    fputs("},\"request_id\":", mem);
+    json_text(mem, "},\"request_id\":");
     const char *rid = (s_active_req_id[0] != '\0') ? s_active_req_id : "native";
     json_escape_append(mem, rid, strlen(rid));
-    fprintf(mem, ",\"seq\":%llu,\"span\":", (unsigned long long)seq);
+    json_text(mem, ",\"seq\":");
+    json_uint(mem, seq);
+    json_text(mem, ",\"span\":");
     write_db_site_locked(mem);
-    fputs(",\"task_id\":0}", mem);
-    fclose(mem);
-    if (buf) push_frame_locked(ev->event_kind, buf, blen);
+    json_text(mem, ",\"task_id\":0}");
+    char *buf = finish_event_locked(mem);
+    if (buf) push_frame_locked(ev->event_kind, buf, mem->len);
     pthread_mutex_unlock(&s_rec_mu);
 }
 
