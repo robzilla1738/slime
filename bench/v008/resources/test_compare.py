@@ -30,6 +30,21 @@ class Delta(unittest.TestCase):
         self.b["summary"]["metrics"]["native_download_bytes"] += 1
         self.assertEqual(compare.compare(self.a, self.b, self.pin)["verdict"], "REVIEW")
 
+    def test_static_sqlite(self):
+        ledger = compare.ledger
+        defined = "00000012 T sqlite3_open_v2"
+        ledger.check_sqlite(defined, ["libc.so.6"])
+        for symbols, deps in [("", []), ("    U sqlite3_open_v2", []),
+                              (defined, ["libsqlite3.so.0"])]:
+            with self.assertRaises(ValueError):
+                ledger.check_sqlite(symbols, deps)
+        self.a["build"]["inputs"][ledger.SQLITE] = "a" * 64
+        with self.assertRaisesRegex(ValueError, "SQLite"):
+            compare.compare(self.a, self.b, self.pin)
+        self.b["build"]["inputs"][ledger.SQLITE] = "b" * 64
+        with self.assertRaisesRegex(ValueError, "SQLite"):
+            compare.compare(self.a, self.b, self.pin)
+
     def test_mismatched_inputs(self):
         with self.assertRaises(ValueError):
             compare.compare(self.a, self.b, self.b["revision"])

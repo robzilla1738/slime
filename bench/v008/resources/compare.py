@@ -27,10 +27,6 @@ def read(directory):
         path = (directory / "stage" / name).resolve()
         if not path.is_relative_to((directory / "stage").resolve()) or ledger.digest(path) != digest:
             raise ValueError(f"changed input {name}")
-    if ledger.command("nm", directory / "stage/target/dispatch/dispatch") != (
-        directory / "symbols.txt"
-    ).read_text().strip():
-        raise ValueError("stale symbol inventory")
     return record
 
 
@@ -51,6 +47,8 @@ def compare(base, candidate, revision):
         raise ValueError("different input datasets")
     if ("proof.json" in base["build"]["inputs"]) != ("proof.json" in candidate["build"]["inputs"]):
         raise ValueError("proof-enabled and plain bundles cannot be compared")
+    if base["build"]["inputs"].get(ledger.SQLITE) != candidate["build"]["inputs"].get(ledger.SQLITE):
+        raise ValueError("different SQLite archives")
     old, new = section_bytes(base), section_bytes(candidate)
     metrics = {}
     for name in ledger.PROFILE["stretch"]:

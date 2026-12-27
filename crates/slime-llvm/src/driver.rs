@@ -340,7 +340,21 @@ pub fn compile_native_staged(
         if llvm_ir.contains("@slime_cap_db_barrier(") {
             cap_cflags.push("-DSLIME_STORE_FAULT_INJECT".to_owned());
         }
-        cap_link_args.push("-lsqlite3".to_owned());
+        // An explicit archive makes Linux distribution size include SQLite
+        // even when clang finds the host shared library first.
+        if let Some(archive) = std::env::var_os("SLIME_SQLITE_ARCHIVE") {
+            let path = Path::new(&archive);
+            if !path.is_absolute() || !path.is_file() || path.extension().is_none_or(|e| e != "a") {
+                return Err(CodegenError::new(
+                    "SLIME_SQLITE_ARCHIVE must be an absolute path to a SQLite .a file",
+                ));
+            }
+            cap_link_args.push(archive.into_string().map_err(|_| {
+                CodegenError::new("SLIME_SQLITE_ARCHIVE must be a UTF-8 path")
+            })?);
+        } else {
+            cap_link_args.push("-lsqlite3".to_owned());
+        }
     }
     if uses_cap_tls {
         stage_c("slime_tls.h", include_str!("../../../runtime/slime-rt-tls/slime_tls.h"))?;

@@ -58,7 +58,14 @@ def audit(out):
         assert part["offset"] == cursor
         cursor += part["bytes"]
     assert cursor == build["installed_native_bytes"] == build["stripped"]["bytes"]
-    assert not ledger.forbidden_symbols((out / "symbols.txt").read_text())
+    symbols = ledger.command("nm", built / "dispatch")
+    assert symbols == (out / "symbols.txt").read_text().strip()
+    assert not ledger.forbidden_symbols(symbols)
+    archive = out / "stage" / ledger.SQLITE
+    assert archive.exists() == (ledger.SQLITE in build["inputs"])
+    if archive.exists():
+        assert ledger.digest(archive) == build["inputs"][ledger.SQLITE]
+        ledger.check_sqlite(symbols, build["native_dependencies"])
     for phase in ("idle", "active"):
         rows = run[phase]
         assert len(rows) == summary[phase]["observations"]
@@ -115,6 +122,9 @@ def controls(build, run):
         lambda b, r: b["native_dependencies"].append("/opt/extra.so"),
         lambda b, r: b.update(
             unexpected_symbols=ledger.forbidden_symbols("0000 T _slime_tls_client")
+        ),
+        lambda b, r: b.update(
+            unexpected_symbols=ledger.forbidden_symbols("0000 T slime_runtime_record_alloc")
         ),
         lambda b, r: b["browser"].update(gzip9_bytes=1048577),
         lambda b, r: r["idle"][-1]["members"][0].update(cpu_s=100),

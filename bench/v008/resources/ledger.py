@@ -106,14 +106,27 @@ def forbidden_symbols(symbols):
         line
         for line in symbols.splitlines()
         if re.search(
-            r"\b_?slime_(?:record|recorder|replay|planner|profile|profiler|gpu|tls)(?:_|$)",
+            r"\b_?slime_(?:runtime_record|record|recorder|replay|planner|profile|profiler|gpu|tls)(?:_|$)",
             line,
             re.IGNORECASE,
         )
     ]
 
 
-def build(out, compiler, proof):
+SQLITE = "link/libsqlite3.a"
+
+
+def check_sqlite(symbols, deps):
+    if any("sqlite" in name.lower() for name in deps) or not re.search(
+        r"^[\da-fA-F]+ [Tt] sqlite3_open_v2$", symbols, re.MULTILINE
+    ):
+        raise ValueError(
+            "SQLite archive requested but not linked into the executable. "
+            "Use a compiler with SLIME_SQLITE_ARCHIVE support."
+        )
+
+
+def build(out, compiler, proof, sqlite_archive=None):
     # Both build scripts and generated assets stay in a private directory.
     stage = out / "stage"
     for directory in ("apps/dispatch", "packages/dispatch_score"):
@@ -124,6 +137,12 @@ def build(out, compiler, proof):
                 "generated", "__pycache__", "node_modules", "target"
             ),
         )
+    if sqlite_archive is not None:
+        if OS != "Linux":
+            raise ValueError("--sqlite-archive requires Linux")
+        archive = stage / SQLITE
+        archive.parent.mkdir()
+        shutil.copyfile(sqlite_archive, archive)
     inputs = {
         str(p.relative_to(stage)): digest(p)
         for p in sorted(stage.rglob("*"))
@@ -132,6 +151,9 @@ def build(out, compiler, proof):
     env = dict(
         os.environ, SLIME_BIN=str(compiler), DISPATCH_OUT=str(stage / "target/dispatch")
     )
+    env.pop("SLIME_SQLITE_ARCHIVE", None)
+    if sqlite_archive is not None:
+        env["SLIME_SQLITE_ARCHIVE"] = str(archive)
     for task in ("server", "compute"):
         command("bash", f"apps/dispatch/{task}/build.sh", cwd=stage, env=env)
     bundle = ["node", "apps/dispatch/bundle.mjs"]
@@ -148,6 +170,8 @@ def build(out, compiler, proof):
     if OS == "Darwin":
         command("codesign", "--force", "--sign", "-", native)
     symbols = command("nm", binary)
+    if sqlite_archive is not None:
+        check_sqlite(symbols, dependencies(native))
     (out / "symbols.txt").write_text(symbols + "\n")
     raw = size(binary)
     packed = size(native)
@@ -480,6 +504,10 @@ def main():
     parser.add_argument(
         "--proof", type=Path, help="embed the reviewed synthetic replay evidence"
     )
+    parser.add_argument(
+        "--sqlite-archive", type=Path,
+        help="Linux static libsqlite3.a to include in the measured executable",
+    )
     args = parser.parse_args()
     out = args.output.resolve()
     out.mkdir()
@@ -496,7 +524,7 @@ def main():
         "verdict": "INCONCLUSIVE",
     }
     try:
-        report["build"] = build(out, compiler, args.proof)
+        report["build"] = build(out, compiler, args.proof, args.sqlite_archive)
         report["run"] = run_native(out)
         report["summary"] = evaluate(report["build"], report["run"])
         report["verdict"] = report["summary"]["verdict"]
