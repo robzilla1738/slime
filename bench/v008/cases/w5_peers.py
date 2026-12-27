@@ -9,7 +9,7 @@ import subprocess
 from w5 import APP, ROOT
 
 
-def instrument():
+def instrument(*, admission=False):
     src = APP.read_text()
     start = src.index("fn accept_into_slot(")
     src = src[:start] + src[start:].replace(
@@ -27,6 +27,13 @@ def instrument():
         trace = f'let ({stream}, peer) = pair; let mut msg = String.from("accept {site} "); '
         trace += "push_u64_dec(mut msg, peer.port().to_u64()); Console.eprintln(msg.as_str());"
         src = src.replace(old, trace)
+    if admission:
+        # Only split the waits in the admission regression. Burst attribution
+        # still uses the original "accept wait <port>" diagnostic protocol.
+        for delay, site in [(10000000, "idle"), (1000000, "busy")]:
+            start = src.index(f"match listener.accept(Clock.deadline_after_ns({delay}u64))")
+            src = src[:start] + src[start:].replace('"accept wait "', f'"accept {site} "', 1)
+        assert '"accept wait "' not in src
     return src
 
 
@@ -77,15 +84,21 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--slime", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--admission-only", action="store_true",
+                        help="Check both blocking accept paths and all 128 sockets without the load run")
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True)
     source = out / "slime_order.slime"
-    source.write_text(instrument())
+    source.write_text(instrument(admission=args.admission_only))
     subprocess.run([args.slime.resolve(), "build", source, "--backend", "native", "--release",
                     "--fault-inject", "-o", out], check=True, timeout=600)
     env = dict(os.environ, SLIME_ORDER_BIN=str(out / "slime_order"),
                EXTRAS_JSON=str(out / "run.json"), SLIME_W5_ACCEPT_TRACE=str(out / "trace.json"))
+    if args.admission_only:
+        subprocess.run(["node", "--test", ROOT / "apps/order_service/slime_native/verify_connections.mjs"],
+                       env=dict(env, SLIME_W5_WAIT_TRACE="1"), cwd=ROOT, check=True)
+        raise SystemExit(0)
     result = subprocess.run(["node", ROOT / "apps/order_service/slime_native/verify_extras.mjs"],
                             env=env, cwd=ROOT)
     trace = out / "trace.json"

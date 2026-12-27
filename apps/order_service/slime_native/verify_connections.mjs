@@ -4,6 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { Agent, request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { externalCmdSpec, launchW5 } from "../../../bench/v007/w5/launcher.mjs";
@@ -13,11 +14,15 @@ const capacity = 8;
 
 function call(port, id, agent = false) {
   const body = JSON.stringify({ req_id: String(id), csv: `${id},1` });
+  return send(port, agent, {
+    path: "/import", method: "POST",
+    headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) },
+  }, body);
+}
+
+function send(port, agent, options, body) {
   return new Promise((resolve, reject) => {
-    const req = request({
-      host: "127.0.0.1", port, agent, path: "/import", method: "POST",
-      headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) },
-    }, async res => {
+    const req = request({ host: "127.0.0.1", port, agent, ...options }, async res => {
       try {
         const socket = res.socket;
         let text = "";
@@ -52,7 +57,7 @@ async function group(db, port, start, expectedStatus) {
   }
 }
 
-test("W5 releases the entire batch after a storage failure and honors the keep-alive limit", async t => {
+async function start(t, options) {
   const work = await mkdtemp(join(tmpdir(), "slime-w5-http-"));
   let server;
   t.after(async () => {
@@ -69,8 +74,13 @@ test("W5 releases the entire batch after a storage failure and honors the keep-a
   process.env.SLIME_GRANT_NET = "loopback";
   process.env.SLIME_GRANT_DB = work + "/";
   process.env.SLIME_GRANT_FS_ROOT = work;
-  const spec = externalCmdSpec(`"${binary}" --db {db} --port {port} --capacity ${capacity} --busy-timeout-ms 1500`);
+  const spec = externalCmdSpec(`"${binary}" --db {db} --port {port} ${options}`);
   server = await launchW5(spec, { database });
+  return { server, database };
+}
+
+test("W5 releases the entire batch after a storage failure and honors the keep-alive limit", async t => {
+  const { server, database } = await start(t, `--capacity ${capacity} --busy-timeout-ms 1500`);
   const agent = new Agent({ keepAlive: true, maxSockets: 1 });
   const db = new DatabaseSync(database);
   try {
@@ -103,5 +113,39 @@ test("W5 releases the entire batch after a storage failure and honors the keep-a
   } finally {
     db.close();
     agent.destroy();
+  }
+});
+
+test("W5 accepts from idle and with live sockets, then serves all 128 owners", async t => {
+  const { server } = await start(t, "--max-connections 128 --timeout-ms 15000");
+  const agents = Array.from({ length: 128 }, () => new Agent({ keepAlive: true, maxSockets: 1 }));
+  const sockets = [];
+  async function health(agent) {
+    const reply = await send(server.port, agent, { path: "/health" });
+    assert.equal(reply.status, 200);
+    assert.deepEqual(reply.body, { ok: true });
+    return reply.socket;
+  }
+  try {
+    // Allow idle accept, then the shorter wait after quiet polls with a
+    // live connection. Independent agents keep every owner occupied.
+    await delay(30);
+    for (const agent of agents) {
+      if (sockets.length === 1) await delay(100);
+      sockets.push(await health(agent));
+    }
+    assert.equal(new Set(sockets).size, 128);
+    for (const [i, agent] of agents.entries()) {
+      assert.equal(await health(agent) === sockets[i], true, `connection ${i} replaced`);
+    }
+    if (process.env.SLIME_W5_WAIT_TRACE === "1") {
+      const trace = server.stderr();
+      assert.match(trace, /^accept idle [0-9]+$/m, "10 ms idle accept was not exercised");
+      assert.match(trace, /^accept busy [0-9]+$/m, "1 ms live accept was not exercised");
+      const ports = Array.from(trace.matchAll(/^accept (?:idle|busy|slot) ([0-9]+)$/gm), m => Number(m[1]));
+      assert.deepEqual(ports, sockets.map(socket => socket.localPort));
+    }
+  } finally {
+    for (const agent of agents) agent.destroy();
   }
 });
