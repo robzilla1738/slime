@@ -83,7 +83,11 @@ fn forced_native_simd_runs_vectors_preserves_tails_and_rejects_unsupported_maps(
     for (name, _) in OPS {
         let symbol = format!("slime_map_{name}_scalar>:");
         let (_, rest) = assembly.split_once(&symbol).expect("missing scalar export");
-        let body = rest.split("\n\n").next().unwrap();
+        let body = rest
+            .split("\n\n")
+            .next()
+            .filter(|body| !body.trim().is_empty())
+            .expect("empty scalar disassembly");
         assert!(
             !body.contains(".4s")
                 && !["addps", "subps", "mulps", "divps"]
@@ -214,7 +218,10 @@ fn x86_maps_preserve_cpu_and_bindings_in_elf_and_coff() -> std::io::Result<()> {
             })
             .collect(),
     });
-    let mut chain = mir.func_by_name("chain").unwrap().clone();
+    let mut chain = mir
+        .func_by_name("chain")
+        .expect("missing chain fixture")
+        .clone();
     assert!(supports_native_simd(&chain, &batches[0].buffers));
     chain.is_fast_math = true;
     assert!(!supports_native_simd(&chain, &batches[0].buffers));
