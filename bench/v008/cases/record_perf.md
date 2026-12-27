@@ -40,3 +40,24 @@ also compares running totals to request insertion order. The audit checks every 
 ## Locating Shop stalls
 
 Add `--shop-phases` to the Shop command for a non-qualifying diagnostic. It runs five alternating pairs at four clients and writes `passed: null`. Each arm's `phases_ns.json` aligns with `observed.jsonl` in request-index order. The first ten entries are purchases, the next 100 are warmup retries and the final 1,000 correspond to `samples_ns`. Each entry separates TCP connection creation, socket option setup, sending, reading the complete response and socket close. The outer latency also includes formatting and receipt checks. The phase summaries cover only the measured retries. Connection creation includes any address lookup and client scheduling while blocked, so a large value alone cannot establish a kernel or server cause.
+
+## Both services in one run
+
+Use a clean checkout, a new ignored directory under target and an idle host.
+The runner builds the release compiler and all four binaries before timing.
+It finishes both services even when a budget is missed. Keep the raw data.
+
+```sh
+python3 -B bench/v008/cases/record_matrix_test.py
+python3 -B bench/v008/cases/record_matrix.py run target/cost-008
+python3 -B bench/v008/cases/record_matrix.py verify target/cost-008
+```
+
+Exit 0 requires all eight cells. Exit 1 means a verified budget miss. Exit 2
+indicates missing, inconsistent or unusable evidence. Read `matrix.json`
+for both confidence intervals per load and the individual arm logs and
+reports for raw observations. Verification recomputes both service reports,
+compares the original command exits and checks the same local revision,
+host software and compiler. Preserve the unrounded bounds. The local
+identity checks cannot attest physical hardware or establish independent
+operator review. Keep timing separate from parallel qualification jobs.
