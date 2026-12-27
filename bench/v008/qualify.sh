@@ -34,6 +34,7 @@ python3 -B tools/dist/test_compare_toolchains.py
 python3 -B bench/v008/upgrade/test_install.py
 python3 -B bench/v008/verify/test_report.py
 python3 -B bench/v008/verify/test_receipt.py
+python3 -B bench/v008/verify/test_controls.py
 python3 -B bench/v008/agents/test_trial.py
 python3 -B bench/v008/ci/test_audit.py
 python3 -B bench/v008/cases/test_w5_peers.py
@@ -92,7 +93,8 @@ services() {
   if [[ "$mode" == full ]]; then
     python3 -B bench/v007/agent_bench/run.py --cli "$slime" --mode self-test --out "$out/decoys.json"
     SLIME="$slime" SLIME_ORDER_FAULT_INJECT=1 bash apps/order_service/slime_native/build.sh "$out/order"
-    SLIME_ORDER_BIN="$out/order/slime_order" node --test apps/order_service/slime_native/verify_connections.mjs
+    SLIME_ORDER_BIN="$out/order/slime_order" node --test --test-reporter=tap \
+      apps/order_service/slime_native/verify_connections.mjs | tee "$out/order/connections.log"
     SLIME_ORDER_BIN="$out/order/slime_order" node --test --test-reporter=tap \
       apps/order_service/slime_native/verify_writes.mjs | tee "$out/order/writes.log"
     bash apps/slime_shop/build_native.sh "$out/shop-http" default
@@ -110,9 +112,9 @@ services() {
     python3 -B bench/v008/cases/shop_schedule.py --slime "$slime" --out "$out/shop-schedule.json"
     python3 -B bench/v008/cases/startup.py --slime "$slime" | tee "$out/startup.log"
     python3 -B apps/order_service/slime_native/verify_startup.py --slime "$slime" --out "$out/w5-handoff"
-    python3 -B bench/v008/cases/interrupted.py --slime "$slime" | tee "$out/interrupted.log"
+    python3 -B bench/v008/cases/interrupted.py --slime "$slime" --out "$out/interrupted.json" | tee "$out/interrupted.log"
     python3 -B bench/v008/cases/history.py --slime "$slime" --out "$out/history.json"
-    python3 -B bench/v008/packages/verify.py "$slime"
+    python3 -B bench/v008/packages/verify.py "$slime" | tee "$out/packages.jsonl"
     python3 -B bench/v008/peers/dispatch.py --slime "$slime" --out "$out/peer"
     if [[ "$parallel" == 0 ]]; then mixed_edits; fi
     # Correctness trials only. Neither observation setting applies to the load test.

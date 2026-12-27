@@ -247,6 +247,7 @@ def verify_schedule(slime, binaries, work, cancel, late=False):
     inputs = [(rid, json.dumps(order)) for rid, order in orders]
     captured = exercise(binaries[fault], source, inputs, cancel, late)
     case = retain(slime, source, contract, work)
+    missing_eof = None
     if late:
         assert source.read_bytes().count(b"peer_write_eof") == 1
         wrong = work / "wrong_request.contract"
@@ -264,7 +265,12 @@ def verify_schedule(slime, binaries, work, cancel, late=False):
         result = subprocess.run([slime, "prove", without, "--expect", contract,
                                  "--candidate", binaries["healthy"], "--json"],
                                 text=True, stdout=subprocess.PIPE, timeout=30)
-        assert result.returncode == 4 and "half_close_evidence" in json.loads(result.stdout)["missing_evidence"], result
+        assert result.returncode == 4, result
+        result = json.loads(result.stdout)
+        assert "half_close_evidence" in result["missing_evidence"], result
+    if cancel:
+        missing_eof = {key: result[key] for key in
+                       ("verdict", "error_code", "exit_code", "request_id", "missing_evidence")}
     # The exact queue and fragmentation schedule remains independently checked.
     schedule = dict(schema=1, archive_sha256=digest(source), contract_sha256=digest(contract),
                     case_sha256=digest(case), stop="before_commit", queued="A_retry" if cancel else "B",
@@ -317,11 +323,14 @@ def verify_schedule(slime, binaries, work, cancel, late=False):
                 mismatch = ("A_retry", 7500, 12000)
             assert (report["request_id"], report["expected"], report["actual"]) == mismatch, report
         assert report["candidate_sha256"] == digest(binary)
-        serial[candidate] = dict(verdict=report["verdict"], detail=report["detail"])
+        serial[candidate] = {key: report[key] for key in (
+            "verdict", "detail", "exit_code", "error_code", "first_wrong_effect", "candidate_sha256")}
+        if code:
+            serial[candidate].update({key: report[key] for key in ("request_id", "expected", "actual")})
     assert digest(source) == schedule["archive_sha256"]
     assert digest(contract) == schedule["contract_sha256"] and digest(case) == schedule["case_sha256"]
     return dict(schedule=schedule, capture=captured, scheduled_replay=observations,
-                serial_cli=serial, serial_supports_schedule=False, cli_half_close=cancel)
+                serial_cli=serial, serial_supports_schedule=False, cli_half_close=cancel, missing_eof=missing_eof)
 
 
 def run(slime, work):

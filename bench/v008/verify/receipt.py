@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 
+import controls
 import heap_evidence
 import selection_evidence
 import semantic_evidence
@@ -534,6 +535,11 @@ def audit(out, binary, mode):
             "--slime", binary, "--out", out / "channels", *(["--smoke"] if smoke else []))
     if not smoke:
         require(not (out / "launch-failures").exists(), "candidate launch failed")
+        controls.decoys(read(out / "decoys.json"))
+        controls.packages([json.loads(line, object_pairs_hook=unique)
+                           for line in (out / "packages.jsonl").read_bytes().splitlines()], compiler)
+        controls.interrupted(read(out / "interrupted.json"), (out / "interrupted.log").read_text(), compiler)
+        w5.connections((out / "order/connections.log").read_text())
         w5.protocol((out / "order/protocol.log").read_text())
         require((out / "shop-startup.log").read_text().splitlines() == [
             f"PASS {mode} startup failures, health, SIGTERM and restart" for mode in ("HTTP", "TLS")

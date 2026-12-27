@@ -1,5 +1,7 @@
 """A missing reply cannot erase an earlier observed durable mismatch."""
 import argparse
+from hashlib import sha256
+import json
 from pathlib import Path
 import tempfile
 
@@ -19,6 +21,7 @@ def run(slime, work):
     marker = "    match Http.encode_response(reply.status,"
     assert src.count(marker) == 1
     manifest = (APP / "slime.toml").read_text().replace("../../../packages", str(ROOT / "packages"))
+    results = []
     for status, interrupted, gap, covered in [
         (409, "rival", "candidate_http_error", ["reserve"]),
         (400, "probe_invalid", "validation_probe_unavailable", ["reserve", "rival", "retry", "cancel", "repeat"]),
@@ -43,6 +46,15 @@ def run(slime, work):
                 assert report["first_wrong_effect"]["column"] == "version"
             else:
                 assert report["request_id"] == interrupted and report["verdict"] == "inconclusive"
+            assert report["candidate_sha256"] == sha256(binary.read_bytes()).hexdigest()
+            row = {key: report[key] for key in (
+                "verdict", "error_code", "exit_code", "interrupted_request", "missing_evidence",
+                "request_id", "expected", "actual", "first_wrong_effect", "candidate_sha256")}
+            row.update(covered=report["confidence_scope"]["covered_requests"],
+                       contract_checked=report["confidence_scope"]["contract_checked"])
+            results.append(row)
+    return dict(compiler=sha256(slime.read_bytes()).hexdigest(), case=sha256(fixture).hexdigest(),
+                results=results)
 
 
 if __name__ == "__main__":
@@ -50,7 +62,11 @@ if __name__ == "__main__":
         raise RuntimeError("Run with assertions enabled")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--slime", type=Path, default=ROOT / "target/release/slime")
+    parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="interrupted-replay-") as tmp:
-        run(args.slime.resolve(), Path(tmp))
+        evidence = run(args.slime.resolve(), Path(tmp))
+    if args.out:
+        with args.out.open("x") as out:
+            json.dump(evidence, out, indent=2)
     print("Verified first failures survive missing later replies and missing validation probes")

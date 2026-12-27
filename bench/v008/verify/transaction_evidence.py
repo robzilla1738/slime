@@ -18,6 +18,20 @@ def hashes(values, count):
         raise ValueError("missing or duplicated transaction identities")
 
 
+def shop_serial(row, digest, failed, cancel):
+    wanted = dict(candidate_sha256=digest, exit_code=int(failed), verdict="fail" if failed else "pass",
+                  error_code="OK", first_wrong_effect=None)
+    if failed and cancel:
+        wanted.update(error_code="E_CANCELLED_COMMIT", request_id="A", expected="rolled_back",
+                      actual="committed", first_wrong_effect={"kind": "TxOutcome"})
+    elif failed:
+        wanted.update(error_code="E_DURABLE_MISMATCH", request_id="A_retry", expected=7500, actual=12000,
+                      first_wrong_effect=dict(boundary="after_response", request_id="A_retry",
+                                              table="balance", pk="1", column="ledger", before=7500,
+                                              expected=7500, actual=12000))
+    expect({k: v for k, v in row.items() if k != "detail"}, wanted, "Shop first CLI divergence")
+
+
 def shop(report, compiler):
     expect(report["compiler_sha256"], compiler, "Shop compiler")
     expect(sorted(report["binaries"]), ["charge_cancelled", "charge_retry", "healthy"], "builds")
@@ -43,6 +57,10 @@ def shop(report, compiler):
                               retry_tail_bytes=int(cancel)), name)
         expect(data["serial_supports_schedule"], False, "serial scope")
         expect(data["cli_half_close"], cancel, "half close")
+        missing = dict(verdict="inconclusive", error_code="E_INCONCLUSIVE_MISSING_INPUT", exit_code=4,
+                       request_id="B" if late else "A", missing_evidence=["half_close_evidence"])
+        expect(data["missing_eof"], missing if cancel else None, "missing peer EOF")
+        expect(sorted(data["serial_cli"]), [fault, "healthy"], "Shop candidates")
         hashes([schedule["case_sha256"], schedule["archive_sha256"]], 2)
         response = [201, rows[0][-1]]
         replies = dict(A=[499, '{"status":499}'] if cancel else response, A_retry=response)
@@ -78,7 +96,7 @@ def shop(report, compiler):
             expect(obs["transactions"], {k: "committed" if k in committed else "rolled_back"
                                          for k in replies}, key)
             if not raw:
-                expect(data["serial_cli"][key]["verdict"], "fail" if failed else "pass", key)
+                shop_serial(data["serial_cli"][key], report["binaries"][key], failed, cancel)
                 wrong = dict(request="A" if cancel else "A_retry", column="balance.1.ledger",
                              expected=0 if cancel else 7500, actual=4500 if cancel else 12000)
                 if late:

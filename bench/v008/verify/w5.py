@@ -26,15 +26,29 @@ def protocol(log):
                       "PASS lost_reply_and_kill"], "protocol and crash controls")
 
 
-def writes(log):
+def tap(log, cases, label):
     lines = log.splitlines()
+    size = len(cases)
+    counts = [f"# tests {size}", f"# pass {size}", "# fail 0", "# cancelled 0", "# skipped 0", "# todo 0"]
+    require([line for line in lines if line.startswith(("ok ", "not ok "))]
+            == [f"ok {i} - {name}" for i, name in enumerate(cases, 1)]
+            and [line for line in lines if line.startswith("1..")] == [f"1..{size}"]
+            and [line for line in lines if line.startswith(("# tests ", "# pass ", "# fail ",
+                                                              "# cancelled ", "# skipped ", "# todo "))] == counts,
+            label)
+
+
+def connections(log):
+    tap(log, ["W5 releases the entire batch after a storage failure and honors the keep-alive limit",
+              "W5 accepts from idle and with live sockets, then serves all 128 owners"],
+        "storage failure and socket reuse")
+
+
+def writes(log):
     cases = [f"W5 rolls back ignored {target} and retries exactly once"
              for target in ("INSERT ON orders WHEN NEW.id = '3'", "UPDATE ON ledger", "INSERT ON requests")]
     cases.append("W5 refuses to start without a ledger row and can recover")
-    require([line for line in lines if line.startswith(("ok ", "not ok "))]
-            == [f"ok {i} - {name}" for i, name in enumerate(cases, 1)]
-            and {"# tests 4", "# pass 4", "# fail 0", "# skipped 0"} <= set(lines),
-            "ignored writes and ledger bootstrap")
+    tap(log, cases, "ignored writes and ledger bootstrap")
 
 
 def verify_signal(drain):
