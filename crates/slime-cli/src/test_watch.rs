@@ -474,6 +474,45 @@ impl VerifiedEdit {
     }
 }
 
+// A trivia-only save moves MIR locations immediately, but may never be
+// followed by a code edit. Defer syntax relocation until the next leaf.
+// Preserve just the first pre-edit text across a burst of comment changes.
+pub(crate) struct LeafSyntax {
+    module: slime_syntax::ast::Module,
+    digest: blake3::Hash,
+    before_comments: Option<String>,
+}
+
+impl LeafSyntax {
+    fn defer_comment(&mut self, id: FileId, old: &str) {
+        if self.module.span.file == id {
+            self.before_comments.get_or_insert_with(|| old.to_owned());
+        }
+    }
+
+    fn resume(
+        mut self,
+        id: FileId,
+        edition: slime_pkg::Edition,
+        current: &str,
+    ) -> Option<slime_syntax::ast::Module> {
+        if self.module.span.file != id || self.module.edition != edition {
+            return None;
+        }
+        if blake3::hash(current.as_bytes()) == self.digest {
+            return Some(self.module);
+        }
+        let previous = self.before_comments?;
+        if blake3::hash(previous.as_bytes()) != self.digest
+            || leading_line(&previous, current).is_none()
+            || !slime_syntax::reparse_module(&mut self.module, &previous, current)
+        {
+            return None;
+        }
+        Some(self.module)
+    }
+}
+
 fn patch_revision(
     inputs: &mut Inputs,
     sources: &mut slime_diagnostics::SourceMap,
@@ -490,7 +529,7 @@ fn patch_revision(
         id,
         edition,
         text: new,
-        ..
+        hash,
     } = edit;
     let old = sources.get(id)?.source();
     let first = old.bytes().zip(new.bytes()).position(|(a, b)| a != b)?;
@@ -550,15 +589,20 @@ fn patch_revision(
             return None;
         }
     }
-    let syntax = &mut inputs.syntax;
-    if syntax.as_ref().is_none_or(|ast| ast.span.file != id) {
+    let mut module = if let Some(cached) = inputs
+        .syntax
+        .take()
+        .and_then(|cache| cache.resume(id, edition, old))
+    {
+        cached
+    } else {
         let parsed = slime_syntax::parse_with_edition(id, old, edition);
         if parsed.diagnostics.has_errors() {
             return None;
         }
-        *syntax = Some(parsed.module);
-    }
-    let syntax = syntax.as_mut()?;
+        parsed.module
+    };
+    let syntax = &mut module;
     let isolated = |module: &slime_syntax::ast::Module, item_end: u32, change_end: usize| {
         let item = module
             .items
@@ -629,6 +673,11 @@ fn patch_revision(
         }
     }
     sources.replace_source(id, new)?;
+    inputs.syntax = Some(LeafSyntax {
+        module,
+        digest: hash,
+        before_comments: None,
+    });
     inputs.files = files;
     Some((fid, path))
 }
@@ -722,8 +771,10 @@ impl Revision for Checked {
             self.report.shift(id, start, end)?;
         }
         if leading.is_some() || trailing_comment(id, old, new) {
+            if let Some(cache) = self.inputs.syntax.as_mut() {
+                cache.defer_comment(id, old);
+            }
             self.sources.replace_source(id, edit.text)?;
-            self.inputs.syntax = None;
             self.inputs.files = edit.files;
             return Some(());
         }
@@ -763,6 +814,10 @@ impl Revision for Checked {
         .map(|_| ())
     }
 }
+
+#[cfg(test)]
+#[path = "watch_leaf_tests.rs"]
+mod leaf_tests;
 
 #[test]
 fn leaf_patch_uses_verified_bytes_and_reconciliation_rejects_a_later_save() {

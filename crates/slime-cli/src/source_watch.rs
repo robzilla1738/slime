@@ -36,7 +36,7 @@ pub(crate) struct Inputs {
     aliases: Vec<(PathBuf, Arc<Path>)>,
     pub(crate) locked: bool,
     // Bound resident syntax storage to the most recently edited source.
-    pub(crate) syntax: Option<slime_syntax::ast::Module>,
+    pub(crate) syntax: Option<crate::test_watch::LeafSyntax>,
 }
 
 #[cfg(unix)]
