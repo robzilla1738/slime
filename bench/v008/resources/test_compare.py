@@ -47,6 +47,29 @@ class Delta(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate"):
             json.loads('{"run":{"cpu":1,"cpu":2}}', object_pairs_hook=audit.unique)
 
+    def test_static_pie_requires_positive_evidence(self):
+        ledger = compare.ledger
+        header = "Type: DYN\n  LOAD 0x00\n"
+        dynamic = "(FLAGS_1) Flags: PIE"
+        symbols = "  0: 000 NOTYPE LOCAL DEFAULT UND "
+        with patch.object(ledger, "OS", "Linux"), patch.object(ledger, "digest", return_value="a" * 64):
+            for bad in [
+                ("", dynamic, symbols),
+                (header + " INTERP 0x04\n", dynamic, symbols),
+                (header, "", symbols),
+                (header, dynamic + "\n (NEEDED) Shared library: [libfoo.so]", symbols),
+                (header, dynamic, ""),
+                (header, dynamic, symbols + "\n 1: 000 FUNC GLOBAL DEFAULT UND imported"),
+            ]:
+                with patch.object(ledger, "command", side_effect=bad):
+                    with self.assertRaisesRegex(ValueError, "self-contained ELF"):
+                        ledger.static_pie_evidence("fixture")
+            with patch.object(ledger, "command", side_effect=[header, dynamic, symbols]):
+                self.assertEqual(ledger.static_pie_evidence("fixture")["sha256"], "a" * 64)
+        self.b["build"]["static_pie"] = {"sha256": "a" * 64}
+        with self.assertRaisesRegex(ValueError, "link modes"):
+            compare.compare(self.a, self.b, self.pin)
+
     def test_static_sqlite(self):
         ledger = compare.ledger
         defined = "00000012 T sqlite3_open_v2"

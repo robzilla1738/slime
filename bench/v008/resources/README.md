@@ -46,3 +46,26 @@ A verified resource miss prints the recomputed failure summary and exits 1.
 An inconsistent summary or unsupported input exits 2. Only a pass can enter
 the baseline comparison. See the [local review](../verify/local.md) for
 combining these results with other checks on the same revision.
+
+## Self-contained Linux build
+
+The dynamic profile still requires every linked library to be on the
+profile's system list. On Linux x86-64, a fully provisioned alternative is
+a static position-independent executable. Supply the target's SQLite archive
+and a toolchain with static libc, libm, compiler support libraries and
+static PIE startup objects.
+
+```sh
+python3 -B bench/v008/resources/ledger.py target/release/slime target/dispatch-static \
+  --static-pie --sqlite-archive /usr/lib/x86_64-linux-gnu/libsqlite3.a
+python3 -B bench/v008/resources/audit.py target/dispatch-static
+```
+
+The ledger retains the Clang invocation in the output's `native-link`
+directory. Only the server receives the static link settings. All linked
+code counts toward the existing download budget. SQLite must define
+`sqlite3_open_v2` inside the program. An empty dependency list requires
+an ELF inspection tied to the exact shipped bytes. The audit repeats the
+inspection on both files and rejects an interpreter, dynamic library
+dependencies or unresolved dynamic imports. It also reruns the existing
+failure controls. Compare only builds made with the same link mode.

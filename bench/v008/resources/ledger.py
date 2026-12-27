@@ -16,6 +16,7 @@ import platform
 import re
 import select
 import shutil
+import shlex
 import sqlite3
 import subprocess
 import threading
@@ -101,6 +102,24 @@ def dependencies(binary):
     return re.findall(r"\(NEEDED\).*?\[(.*?)\]", command("readelf", "-d", binary))
 
 
+def static_pie_evidence(binary):
+    """Empty DT_NEEDED is insufficient. Check the actual ELF and bind the inspection to its bytes."""
+    if OS != "Linux":
+        raise ValueError("static PIE requires Linux")
+    env = dict(os.environ, LC_ALL="C")
+    headers = command("readelf", "-Whl", binary, env=env)
+    dynamic = command("readelf", "-Wd", binary, env=env)
+    symbols = command("readelf", "--dyn-syms", "-W", binary, env=env)
+    if (not re.search(r"Type:\s+DYN\b", headers) or not re.search(r"^\s*LOAD\s+", headers, re.M)
+            or re.search(r"^\s*INTERP\s+", headers, re.M)
+            or not re.search(r"\(FLAGS_1\).*\bPIE\b", dynamic)
+            or re.search(r"\((NEEDED|FILTER|AUXILIARY|AUDIT|DEPAUDIT)\)", dynamic)
+            or not re.search(r"^\s*0:.*\bUND\s*$", symbols, re.M)
+            or re.search(r"^\s*[1-9]\d*:.*\bUND\b", symbols, re.M)):
+        raise ValueError("static PIE requires a self-contained ELF without an interpreter or imports")
+    return {"format": "linux-static-pie-v1", "sha256": digest(binary)}
+
+
 def forbidden_symbols(symbols):
     return [
         line
@@ -126,7 +145,7 @@ def check_sqlite(symbols, deps):
         )
 
 
-def build(out, compiler, proof, sqlite_archive=None):
+def build(out, compiler, proof, sqlite_archive=None, static_pie=False):
     # Both build scripts and generated assets stay in a private directory.
     stage = out / "stage"
     for directory in ("apps/dispatch", "packages/dispatch_score"):
@@ -154,8 +173,24 @@ def build(out, compiler, proof, sqlite_archive=None):
     env.pop("SLIME_SQLITE_ARCHIVE", None)
     if sqlite_archive is not None:
         env["SLIME_SQLITE_ARCHIVE"] = str(archive)
-    for task in ("server", "compute"):
-        command("bash", f"apps/dispatch/{task}/build.sh", cwd=stage, env=env)
+    server_env = env.copy()
+    if static_pie:
+        if OS != "Linux" or sqlite_archive is None:
+            raise ValueError("--static-pie requires Linux and --sqlite-archive")
+        # Limit the link settings to the server build. The compute and
+        # browser workflows retain the original toolchain.
+        clang = shutil.which("clang")
+        if not clang:
+            raise ValueError("clang is required")
+        link = out / "native-link"
+        link.mkdir()
+        wrapper = link / "clang"
+        wrapper.write_text("#!/bin/sh\nexec " + shlex.quote(str(Path(clang).absolute()))
+                           + ' -static-pie -Wl,--start-group "$@" -lm -Wl,--end-group\n')
+        wrapper.chmod(0o700)
+        server_env["PATH"] = str(link) + os.pathsep + env["PATH"]
+    command("bash", "apps/dispatch/server/build.sh", cwd=stage, env=server_env)
+    command("bash", "apps/dispatch/compute/build.sh", cwd=stage, env=env)
     bundle = ["node", "apps/dispatch/bundle.mjs"]
     if proof is not None:
         evidence = out / "proof.json"
@@ -188,6 +223,7 @@ def build(out, compiler, proof, sqlite_archive=None):
         "installed_native_bytes": packed["bytes"],
         "stripped_sections": attribution(native),
         "native_dependencies": dependencies(native),
+        "static_pie": static_pie_evidence(native) if static_pie else None,
         "unexpected_symbols": forbidden_symbols(symbols),
         "symbol_inventory": size(out / "symbols.txt"),
         "browser": html,
@@ -426,7 +462,15 @@ def summarize(rows, root):
 
 
 def evaluate(build, run):
-    if not build["native_dependencies"] or not build["symbol_inventory"]["bytes"]:
+    # Require an explicit inventory even when it contains zero libraries.
+    # The independent audit repeats the ELF checks against the shipped binary.
+    proof = build.get("static_pie")
+    if proof is not None and (OS != "Linux" or SQLITE not in build["inputs"] or proof != {
+        "format": "linux-static-pie-v1", "sha256": build["stripped"]["sha256"]
+    }):
+        raise ValueError("invalid static PIE evidence")
+    if (not isinstance(build["native_dependencies"], list)
+            or (not build["native_dependencies"] and not proof) or not build["symbol_inventory"]["bytes"]):
         raise ValueError("absent dependency or symbol evidence")
     deps = sorted(set(build["native_dependencies"]) - set(PROFILE["system"][OS]))
     failures = []
@@ -508,6 +552,8 @@ def main():
         "--sqlite-archive", type=Path,
         help="Linux static libsqlite3.a to include in the measured executable",
     )
+    parser.add_argument("--static-pie", action="store_true",
+                        help="link a self-contained Linux static PIE and verify its ELF metadata")
     args = parser.parse_args()
     out = args.output.resolve()
     out.mkdir()
@@ -524,7 +570,7 @@ def main():
         "verdict": "INCONCLUSIVE",
     }
     try:
-        report["build"] = build(out, compiler, args.proof, args.sqlite_archive)
+        report["build"] = build(out, compiler, args.proof, args.sqlite_archive, args.static_pie)
         report["run"] = run_native(out)
         report["summary"] = evaluate(report["build"], report["run"])
         report["verdict"] = report["summary"]["verdict"]

@@ -49,6 +49,8 @@ def compare(base, candidate, revision):
         raise ValueError("proof-enabled and plain bundles cannot be compared")
     if base["build"]["inputs"].get(ledger.SQLITE) != candidate["build"]["inputs"].get(ledger.SQLITE):
         raise ValueError("different SQLite archives")
+    if bool(base["build"].get("static_pie")) != bool(candidate["build"].get("static_pie")):
+        raise ValueError("different native link modes")
     old, new = section_bytes(base), section_bytes(candidate)
     metrics = {}
     for name in ledger.PROFILE["stretch"]:

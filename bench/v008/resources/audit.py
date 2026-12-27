@@ -69,6 +69,10 @@ def verify_evidence(out):
     for name, row in build["generated_build_only"].items():
         verify_file(built / name, row)
     assert ledger.dependencies(out / "dispatch") == build["native_dependencies"]
+    if build.get("static_pie") is not None:
+        assert not build["native_dependencies"]
+        assert ledger.static_pie_evidence(out / "dispatch") == build["static_pie"]
+        ledger.static_pie_evidence(built / "dispatch")
     assert ledger.attribution(out / "dispatch") == build["stripped_sections"]
     cursor = 0
     for part in build["stripped_sections"]:
@@ -131,7 +135,10 @@ def controls(build, run):
         ("absent startup", lambda b, r: r.update(startup_ms=None)),
         ("no samples", lambda b, r: r.update(active=[])),
         ("missing request", lambda b, r: r["results"].pop()),
-        ("missing dependencies", lambda b, r: b.update(native_dependencies=[])),
+        ("missing inventory", lambda b, r: b.pop("native_dependencies")),
+        ("missing dependencies", lambda b, r: b.update(native_dependencies=[], static_pie=None)),
+        ("wrong static binary", lambda b, r: b.update(native_dependencies=[],
+            static_pie={"format": "linux-static-pie-v1", "sha256": "0" * 64})),
         ("missing symbols", lambda b, r: b["symbol_inventory"].update(bytes=0)),
     ]:
         b, r = deepcopy((build, run))
