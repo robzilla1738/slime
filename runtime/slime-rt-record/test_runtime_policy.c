@@ -410,6 +410,64 @@ static void check_saturated(const char *output) {
     assert(!strcmp(s_incomplete_reason, "ring_overflow"));
 }
 
+/* The same keep-alive exchange arrives whole, fragmented, then whole
+ * again. Compare payloads including redaction, request identity and heap
+ * evidence. Only timestamps and sequence numbers should advance. */
+static void check_whole_messages(void) {
+    const uint64_t h = (UINT64_C(1) << 32) | 91u;
+    const char *rx = "POST /one HTTP/1.1\r\nX-Request-Id: sample\r\nContent-Length: 13\r\n\r\n{\"token\":\"A\"}";
+    const char *tx = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+    slime_runtime_record_net_accept(h);
+    const rec_conn_t *c = find_or_alloc_conn_locked(h, 0);
+    assert(c);
+    /* A five-digit Content-Length can be valid even when the complete
+     * callback is over the cap. That case must reach the overflow path. */
+    uint8_t bytes[SLIME_REC_HTTP_CAP + 1];
+    size_t hlen = strlen("POST /one HTTP/1.1\r\nContent-Length: 00000\r\n\r\n");
+    for (size_t n = SLIME_REC_HTTP_CAP; n <= sizeof(bytes); ++n) {
+        int written = snprintf((char *)bytes, sizeof(bytes),
+                               "POST /one HTTP/1.1\r\nContent-Length: %zu\r\n\r\n", n - hlen);
+        assert(written > 0 && (size_t)written == hlen);
+        memset(bytes + hlen, 'a', n - hlen);
+        assert(whole_http_header(c, bytes, n, 0) == (n <= SLIME_REC_HTTP_CAP ? hlen : 0));
+    }
+    size_t base = s_frames_len;
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        if (pass == 1) {
+            slime_runtime_record_net_read(h, (const uint8_t *)rx, 9);
+            assert(c->rx_len == 9 && !c->active);
+            request_part(h, rx + 9);
+        } else {
+            request_part(h, rx);
+        }
+        assert(c->active && s_window_count == 1 && !c->rx_len);
+        slime_runtime_record_http_copy(13);
+        if (pass == 1) response_parts(h);
+        else reply_chunk(h, tx);
+        assert(!c->active && !s_window_count && !c->tx_len);
+        assert(s_rec_complete && s_frames_len == base + 2 * (pass + 1));
+        if (!pass) {
+            assert(!c->rx && !c->tx && !c->rx_cap && !c->tx_cap);
+            assert(strstr(s_frames[base].json, "<REDACTED>"));
+            assert(strstr(s_frames[base + 1].json, "\"http_copies\":{\"operations\":1,\"bytes\":13}"));
+            continue;
+        }
+        for (size_t i = 0; i < 2; ++i) {
+            const rec_frame_t *first = &s_frames[base + i], *now = first + 2 * pass;
+            assert(now->kind == first->kind && now->seq == first->seq + 2 * pass);
+            const char *a = strstr(first->json, "\"payload\":"), *b = strstr(now->json, "\"payload\":");
+            assert(a && b);
+            const char *ae = strstr(a, ",\"seq\":"), *be = strstr(b, ",\"seq\":");
+            assert(ae && be && ae - a == be - b && !memcmp(a, b, (size_t)(ae - a)));
+        }
+        /* Retained buffers from fragmented I/O need no refill on pass 3. */
+        assert(c->rx && c->tx);
+        if (pass == 1) c->rx[0] = c->tx[0] = 0;
+        else assert(!c->rx[0] && !c->tx[0]);
+    }
+    slime_runtime_record_net_close(h);
+}
+
 /* Independently vary every possible two-chunk boundary in each direction,
  * including an exact header end or a split inside a body. */
 static void check_splits(const char *output) {
@@ -420,6 +478,7 @@ static void check_splits(const char *output) {
     char *args[] = {"probe", "--record-out", (char *)output};
     slime_runtime_record_init(3, args);
     assert(s_rec_enabled);
+    check_whole_messages();
     for (size_t i = 1; i < strlen(rx) + strlen(tx); ++i) {
         uint64_t h = (uint64_t)i << 32 | 1u;
         size_t r = i <= strlen(rx) ? i : strlen(rx);

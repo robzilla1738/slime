@@ -1409,6 +1409,21 @@ static long parse_content_length(const uint8_t *buf, size_t hdr_len, int respons
     return length;
 }
 
+/* Borrow callback bytes only for a single, exactly framed message with
+ * no buffered or overlapping exchange. Keep the same size limit as the
+ * assembly buffers. Partial messages and pipelines still use their FIFO. */
+static size_t whole_http_header(const rec_conn_t *c, const uint8_t *buf, size_t n, int response) {
+    if (n > SLIME_REC_HTTP_CAP || c->rx_len || c->tx_len || c->rx_overflow || c->tx_overflow ||
+        c->next || c->pipelined || c->overlapping_tail || c->req_emitted != response ||
+        (response && !c->reusable)) return 0;
+    const uint8_t *end = find_hdr_end(buf, n);
+    if (!end) return 0;
+    size_t hlen = (size_t)(end - buf);
+    int exact;
+    size_t clen = (size_t)parse_content_length(buf, hlen, response, &exact);
+    return exact && clen == n - hlen ? hlen : 0;
+}
+
 static char *finish_event_locked(json_buf *mem) {
     char *json = json_finish(mem);
     if (!json) {
@@ -1905,6 +1920,12 @@ void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n
         return;
     }
     if (c->resp_emitted) next_request_locked(c);
+    size_t hlen = whole_http_header(c, buf, n, 0);
+    if (hlen) {
+        record_request_locked(c, c, buf, hlen, n - hlen, 1);
+        unlock_windows();
+        return;
+    }
     conn_append_buf_locked(&c->rx, &c->rx_len, &c->rx_cap, &c->rx_overflow, buf, n);
     if (c->rx_overflow) {
         c->req_emitted = 1;
@@ -2004,6 +2025,12 @@ void slime_runtime_record_net_write(uint64_t handle, const uint8_t *buf, size_t 
     rec_conn_t *c = find_or_alloc_conn_locked(handle, 1);
     if (!c || c->resp_emitted) {
         http_gap_locked(c ? "unsupported_response_overlap" : "connection_limit_exceeded");
+        unlock_windows();
+        return;
+    }
+    size_t hlen = whole_http_header(c, buf, n, 1);
+    if (hlen) {
+        record_response_locked(c, buf, hlen, n - hlen, 1);
         unlock_windows();
         return;
     }
