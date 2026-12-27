@@ -45,6 +45,7 @@ python3 -B bench/v008/ci/test_audit.py
 python3 -B bench/v008/cases/test_w5_peers.py
 python3 -B bench/v008/cases/test_w5_tuples.py
 python3 -B bench/v008/cases/record_perf_test.py
+python3 -B bench/v008/cases/record_growth_test.py
 python3 -B bench/v008/cases/record_matrix_test.py
 python3 -B bench/v008/cases/record_perf_verify_test.py
 python3 -B bench/v008/verify/test_w5.py

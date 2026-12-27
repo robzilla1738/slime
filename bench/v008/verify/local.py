@@ -87,10 +87,27 @@ def recording(path, current):
             'inconsistent matrix verdict')
     filename = 'matrix.json' if calibration is None else 'calibrated.json'
     result = checked(code, report['passed'], matrix=digest(path / filename), calibration=calibration,
+                     w5_binary_sha256=report['audits']['w5']['binary_sha256'],
                      misses=[[r['service'], r['clients']] for r in rows if not r['passed']])
     if within and calibration is None:
         result['status'] = 'incomplete'
     return result
+
+
+def growth(path, current, matrix, hashes):
+    code, raw = invoke(sys.executable, '-B', BENCH / 'cases/record_growth.py', '--verify',
+                       '--default', matrix / 'w5-default/main', '--record', matrix / 'w5-record/main',
+                       '--out', path)
+    report = decode(raw)
+    require(report['smoke'] is False and report['pairs'] == 5 and report['orders'] == 2000
+            and report['platform'] == current['host'], 'incomplete or different growth inputs')
+    require(report['binary_sha256'] == hashes, 'growth and recording W5 binaries differ')
+    summary = report['summary']
+    passed = summary['median_growth_latency_ratio'] <= 1.10 and summary['median_full_rps_ratio'] >= .90
+    require(report['passed'] is summary['passed'] is passed, 'inconsistent growth verdict')
+    return checked(code, passed, report=digest(path / 'report.json'), w5_binary_sha256=hashes,
+                   latency_ratio=summary['median_growth_latency_ratio'],
+                   saturated_rps_ratio=summary['median_full_rps_ratio'])
 
 
 def editor(path, current):
@@ -123,25 +140,33 @@ def resources(path, current):
                    failures=report['summary']['failures'])
 
 
-CHECKS = dict(qualification=qualification, recording=recording, editor=editor, resources=resources)
+CHECKS = dict(qualification=qualification, recording=recording, growth=growth,
+              editor=editor, resources=resources)
 
 
 def review(paths):
     current = identity()
     results = {}
     for name, check in CHECKS.items():
-        path = paths[name]
+        path = paths.get(name)
         if path is None:
             results[name] = dict(status='missing')
             continue
         try:
-            results[name] = check(path.resolve(), current)
+            if name == 'growth':
+                hashes = results['recording'].get('w5_binary_sha256')
+                if hashes is None:
+                    results[name] = dict(status='incomplete', detail='requires verified recording binaries')
+                    continue
+                results[name] = check(path.resolve(), current, paths['recording'].resolve(), hashes)
+            else:
+                results[name] = check(path.resolve(), current)
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
             results[name] = dict(status='invalid', detail=str(exc))
     require(current == identity(), 'candidate changed during review')
     states = {r['status'] for r in results.values()}
     code = 2 if 'invalid' in states else 1 if 'fail' in states else 0 if states == {'pass'} else 4
-    return code, dict(scope='Local compiler, services, recording, F100 and Dispatch resources',
+    return code, dict(scope='Local compiler, services, recording, growth, saturation, F100 and Dispatch resources',
                       inputs=current, checks=results, release_authorized=False)
 
 

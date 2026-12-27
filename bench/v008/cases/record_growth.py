@@ -15,21 +15,24 @@ from pathlib import Path
 import platform
 import select
 from statistics import median
+import sqlite3
 import struct
 import subprocess
+import sys
 from time import perf_counter_ns
 
-from record_perf import check_w5, w5
+from record_perf import w5
 from record_perf_audit import audit_http, checksum, frames, require, unique
 from record_perf_effects import db_scopes, w5_batches
+from record_perf_verify import canonical, check_receipts, decode, digest, read, same, save
 
 WINDOW = 100
 BUDGETS = {"growth": 48 << 20, "full": 64 << 10}
 TABLES = ("orders", "requests", "ledger")
 
 
-def save(path, data):
-    path.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n")
+def policy_text(arm):
+    return f'[record]\nmode = "all"\n[limits]\nmax_bytes = {BUDGETS[arm]}\n'
 
 
 @contextmanager
@@ -39,7 +42,7 @@ def server(binary, run, arm):
     env.update(SLIME_GRANT_NET="loopback", SLIME_GRANT_DB=str(db))
     if arm in BUDGETS:
         policy = run / "policy.toml"
-        policy.write_text(f'[record]\nmode = "all"\n[limits]\nmax_bytes = {BUDGETS[arm]}\n')
+        policy.write_text(policy_text(arm))
         env.update(SLIME_RECORD_OUT=str(run / "capture.slimerun"), SLIME_RECORD_POLICY=str(policy))
     with (run / "service.stderr").open("xb") as log, subprocess.Popen(
         [binary, "--db", db, "--port", "0"], stdout=subprocess.PIPE, stderr=log, env=env
@@ -85,11 +88,8 @@ def trial(binary, run, arm, orders):
     with (run / "observed.jsonl").open("x") as out:
         for body, status, reply in exchanges:
             print(json.dumps([body.decode(), status, reply.decode()]), file=out)
-    save(run / "metrics.json", dict(windows=windows, samples_ns=samples))
-    check_w5(run / "service.db", exchanges)
-    return exchanges, dict(windows=windows, orders=len(exchanges), connections=connections,
-                           post_window_rps=(orders-WINDOW)*1e9/sum(w["elapsed_ns"] for w in windows[1:]),
-                           median_post_window_rps=median(w["rps"] for w in windows[1:]))
+    save(run / "metrics.json", dict(windows=windows, samples_ns=samples, connections=connections))
+    return exchanges
 
 
 def full_prefix(raw, pos, exchanges):
@@ -158,8 +158,9 @@ def audit(run, arm, exchanges):
         require("recording incomplete" not in warning, f"unexpected recorder warning in {run}")
     archive = run / "capture.slimerun"
     if arm == "default":
-        require(not archive.exists(), "unexpected recording in default arm")
+        require(not archive.exists() and not (run / "policy.toml").exists(), "unexpected recording in default arm")
         return None
+    require((run / "policy.toml").read_text() == policy_text(arm), f"wrong recording policy in {run}")
     raw = archive.read_bytes()
     require(raw[:8] == b"SLMRUN02" and len(raw) >= 20, "bad recording magic")
     size, digest = struct.unpack_from("<IQ", raw, 8)
@@ -201,27 +202,21 @@ def summarize(blocks, smoke):
                 full_passed=None if smoke else full_ok, passed=None if smoke else growth_ok and full_ok)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("default", "record", "out"):
-        parser.add_argument(f"--{name}", type=Path, required=True)
-    parser.add_argument("--smoke", action="store_true", help="one 200-order block, no performance verdict")
-    args = parser.parse_args()
-    out = args.out.resolve()
-    out.mkdir(parents=True)
-    binaries = {"default": args.default.resolve(), "record": args.record.resolve()}
+def plan_for(binaries, smoke):
     hashes = {}
     for arm, path in binaries.items():
         data = path.read_bytes()
         require((b"SLIME_RECORD_OUT" in data) == (arm == "record"), f"wrong {arm} binary")
         hashes[arm] = sha256(data).hexdigest()
-    pairs, orders = (1, 200) if args.smoke else (5, 2000)
-    plan = dict(binary_sha256=hashes, pairs=pairs, orders=orders, window=WINDOW, budgets=BUDGETS,
-                clients=1, smoke=args.smoke, platform=platform.platform(), python=platform.python_version())
+    pairs, orders = (1, 200) if smoke else (5, 2000)
+    return dict(binary_sha256=hashes, pairs=pairs, orders=orders, window=WINDOW, budgets=BUDGETS,
+                clients=1, smoke=smoke, platform=platform.platform(), python=platform.python_version())
+
+
+def measure(out, binaries, plan):
+    out.mkdir(parents=True)
     save(out / "plan.json", plan)
-    blocks = []
-    for pair in range(1, pairs+1):
-        block = {}
+    for pair in range(1, plan["pairs"] + 1):
         arms = ["default", "growth", "full"]
         if pair % 2 == 0:
             arms.reverse()
@@ -229,26 +224,101 @@ def main():
         for arm in arms:
             build = "default" if arm == "default" else "record"
             binary = binaries[build]
-            require(sha256(binary.read_bytes()).hexdigest() == hashes[build], f"changed {build} binary")
-            exchanges, block[arm] = trial(binary, out / f"p{pair}-{arm}", arm, orders)
+            require(digest(binary) == plan["binary_sha256"][build], f"changed {build} binary")
+            exchanges = trial(binary, out / f"p{pair}-{arm}", arm, plan["orders"])
             require(reference is None or reference == exchanges, f"different W5 responses for {arm}")
             reference = exchanges
-        blocks.append(block)
-        print(f"Completed W5 block {pair}/{pairs}: {', '.join(arms)}", flush=True)
+        print(f"Completed W5 block {pair}/{plan['pairs']}: {', '.join(arms)}", flush=True)
 
-    # Keep archive reconstruction and checksum work outside the timed blocks.
-    for pair, block in enumerate(blocks, 1):
-        for arm, result in block.items():
+
+def timing(metrics, orders, seen, legacy_connections=None):
+    samples = metrics["samples_ns"]
+    require(isinstance(samples, list) and len(samples) == orders and
+            all(type(n) is int and n > 0 for n in samples), "invalid growth samples")
+    token = sha256(canonical(samples)).digest()
+    require(token not in seen, "reused growth timing samples")
+    seen.add(token)
+    # Older runs retained the reconnect count only in the report. It is
+    # descriptive and never used to calculate either performance verdict.
+    connections = metrics.get("connections", legacy_connections)
+    require(type(connections) is int and 1 <= connections <= orders, "invalid connection count")
+    windows = []
+    for i, window in enumerate(metrics["windows"]):
+        times = samples[i * WINDOW:(i + 1) * WINDOW]
+        elapsed = window["elapsed_ns"]
+        require(len(times) == WINDOW and type(elapsed) is int and elapsed >= sum(times),
+                "invalid sequential window duration")
+        windows.append(dict(end_order=(i + 1) * WINDOW, median_ns=median(times),
+                            elapsed_ns=elapsed, rps=WINDOW * 1e9 / elapsed))
+    require(len(windows) * WINDOW == orders, "incomplete growth windows")
+    same(metrics["windows"], windows, "growth windows")
+    return dict(windows=windows, orders=orders, connections=connections,
+                post_window_rps=(orders-WINDOW)*1e9/sum(w["elapsed_ns"] for w in windows[1:]),
+                median_post_window_rps=median(w["rps"] for w in windows[1:]))
+
+
+def recompute(out, plan, saved=None):
+    # Reopen observations, SQLite copies and archives outside the timed blocks.
+    same(read(out / "plan.json"), plan, "growth protocol, binaries or platform")
+    blocks, samples, captures = [], set(), set()
+    for pair in range(1, plan["pairs"] + 1):
+        block = {}
+        reference = None
+        for arm in ("default", "growth", "full"):
             run = out / f"p{pair}-{arm}"
+            legacy = saved["blocks"][pair-1][arm]["connections"] if saved is not None else None
+            row = timing(read(run / "metrics.json"), plan["orders"], samples, legacy)
+            exchanges = []
             with (run / "observed.jsonl").open() as log:
-                exchanges = [(b.encode(), s, r.encode()) for b, s, r in map(json.loads, log)]
-            result["archive"] = audit(run, arm, exchanges)
-    summary = summarize(blocks, args.smoke)
-    save(out / "report.json", dict(**plan, blocks=blocks, summary=summary, passed=summary["passed"]))
-    print(json.dumps(summary))
-    if summary["passed"] is False:
-        raise SystemExit("W5 growth or post-limit speed outside the 10% budget")
+                for line in log:
+                    body, status, reply = decode(line)
+                    require(type(status) is int and isinstance(body, str) and isinstance(reply, str),
+                            "invalid growth receipt")
+                    exchanges.append((body.encode(), status, reply.encode()))
+            require(len(exchanges) == plan["orders"], "wrong growth order count")
+            require(reference is None or reference == exchanges, f"different W5 responses for {arm}")
+            reference = exchanges
+            check_receipts(run / "service.db", "w5", exchanges)
+            row["archive"] = audit(run, arm, exchanges)
+            if row["archive"]:
+                token = row["archive"]["sha256"]
+                require(token not in captures, "reused growth recording")
+                captures.add(token)
+            block[arm] = row
+        blocks.append(block)
+    summary = summarize(blocks, plan["smoke"])
+    report = dict(**plan, blocks=blocks, summary=summary, passed=summary["passed"])
+    if saved is not None:
+        same(saved, report, "growth report")
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("default", "record", "out"):
+        parser.add_argument(f"--{name}", type=Path, required=True)
+    parser.add_argument("--smoke", action="store_true", help="one 200-order block, no performance verdict")
+    parser.add_argument("--verify", action="store_true", help="recheck existing evidence without timing")
+    args = parser.parse_args()
+    out = args.out.resolve()
+    binaries = {"default": args.default.resolve(), "record": args.record.resolve()}
+    plan = plan_for(binaries, args.smoke)
+    path = out / "report.json"
+    if not args.verify:
+        measure(out, binaries, plan)
+    saved = read(path) if args.verify else None
+    require(not args.verify or isinstance(saved, dict), "missing growth report")
+    report = recompute(out, plan, saved)
+    same(plan_for(binaries, args.smoke), plan, "inputs after growth audit")
+    if not args.verify:
+        save(path, report)
+    print(json.dumps(report if args.verify else report["summary"], allow_nan=False))
+    return 1 if report["passed"] is False else 0
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        sys.exit(main())
+    except (ValueError, KeyError, TypeError, IndexError, OverflowError, OSError, sqlite3.Error) as exc:
+        print(f"Invalid growth evidence: {exc}", file=sys.stderr)
+        sys.exit(2)
