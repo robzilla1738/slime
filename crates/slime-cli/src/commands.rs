@@ -2248,6 +2248,21 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
     let compute = req.emit_compute.then(|| {
         crate::compute::prepare(shaders.as_ref(), &mir, &mut wasm_exports, &export_aliases, req.simd128 == Some(true), !is_web)
     }).transpose()?;
+    let native_header = || -> Result<String, String> {
+        let mut hdr = if let Some(ref em) = interop_opt {
+            emit_slime_c_header(em, &CEmitOptions::default(), passing, |name| {
+                mir.structs.iter().find(|s| s.name == name).map(|s| {
+                    slime_llvm::emit::llvm_type_size_align(&mir, &MirType::Struct(s.id), Target::Native)
+                })
+            }).map_err(|e| e.to_string())?
+        } else {
+            String::new()
+        };
+        if let Some(ref compute) = compute {
+            compute.append_native_header(&mut hdr);
+        }
+        Ok(hdr)
+    };
     let mut emit_build = |options: &CodegenOptions| {
         let batches = compute.as_ref().map_or(&[][..], |c| c.batches.as_slice());
         let mut emitted = slime_llvm::emit::emit_module_with_record_sites(
@@ -2445,9 +2460,8 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             build_windows_msvc_cartridge(
                 &stem,
                 &out_dir,
-                &mir,
-                interop_opt.as_ref(),
-                passing,
+                &native_header()?,
+                simd128,
                 &c_entries,
                 opt,
                 req.target_cpu,
@@ -2471,18 +2485,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 simd128,
                 ..CodegenOptions::default()
             };
-            let mut hdr = if let Some(ref em) = interop_opt {
-                emit_slime_c_header(em, &CEmitOptions::default(), passing, |name| {
-                    mir.structs.iter().find(|s| s.name == name).map(|s| {
-                        slime_llvm::emit::llvm_type_size_align(&mir, &MirType::Struct(s.id), Target::Native)
-                    })
-                }).map_err(|e| e.to_string())?
-            } else {
-                String::new()
-            };
-            if let Some(ref compute) = compute {
-                compute.append_native_header(&mut hdr);
-            }
+            let hdr = native_header()?;
             let adapter_source = if !hdr.is_empty() {
                 let hdr_path = out_dir.join(format!("{stem}.h"));
                 fs::write(&hdr_path, &hdr)

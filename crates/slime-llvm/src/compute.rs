@@ -60,22 +60,24 @@ pub(super) fn append_batch(
     if buffers.len() != out + 1 {
         return Err(format!("invalid compute signature for {}", func.name));
     }
-    let linkage = if opts.target == Target::Native {
+    // Native adapters must keep the same CPU features as their scalar
+    // helper even when exported IR is compiled without driver flags.
+    let (linkage, attrs) = if opts.target == Target::Native {
         if !(is_aarch64_native(opts) || is_x86_64_native(opts)) {
             return Err(format!(
                 "native SIMD requires an ARM64 or x86-64 binary f32 map for {}",
                 func.name
             ));
         }
-        "internal "
+        ("internal ", " #0")
     } else {
-        ""
+        ("", "")
     };
     let _ = write!(ir, "\ndefine {linkage}void @{symbol}(i32 %count");
     for i in 0..buffers.len() {
         let _ = write!(ir, ", ptr %buf{i}");
     }
-    let _ = writeln!(ir, ") nounwind {{\nentry:");
+    let _ = writeln!(ir, ") nounwind{attrs} {{\nentry:");
     let types = func
         .param_locals()
         .iter()
@@ -208,15 +210,15 @@ pub(super) fn append_simd(ir: &mut String, batch: &str, op: &str, target: Target
             "%groups = lshr i32 %count, 2\n  ret i32 %groups",
         ),
     };
-    let vector_entry = if target == Target::Native {
-        "start"
+    let (vector_entry, attrs) = if target == Target::Native {
+        ("start", " #0")
     } else {
-        "entry"
+        ("entry", "")
     };
     let _ = writeln!(
         ir,
         r#"
-define {result} @{batch}_simd(i32 %count, ptr %a, ptr %b, ptr %out) nounwind {{
+define {result} @{batch}_simd(i32 %count, ptr %a, ptr %b, ptr %out) nounwind{attrs} {{
 entry:
 {guard}  %end = and i32 %count, -4
   %short = icmp eq i32 %end, 0

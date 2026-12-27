@@ -1,7 +1,23 @@
 //! Exercise the native ABI and prove the four-lane body actually produced the prefix.
 #![cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
 
-use std::{fs, process::Command};
+use slime_llvm::emit::compute::{Batch, Buffer};
+use slime_llvm::{CodegenOptions, TargetCpu};
+use std::{fs, path::Path, process::Command};
+
+const MAPS: &str = r#"
+@cpu_gpu fn plus(x:f32, y:f32) -> f32 { x+y }
+@cpu_gpu fn minus(x:f32, y:f32) -> f32 { x-y }
+@export("product")
+@cpu_gpu pub fn times(x:f32, y:f32) -> f32 { x*y }
+@cpu_gpu fn quotient(x:f32, y:f32) -> f32 { x/y }
+"#;
+const OPS: [(&str, &str); 4] = [
+    ("plus", "add"),
+    ("minus", "sub"),
+    ("times", "mul"),
+    ("quotient", "div"),
+];
 
 fn success(command: &mut Command) -> String {
     let output = command.output().expect("run command");
@@ -37,16 +53,7 @@ fn forced_native_simd_runs_vectors_preserves_tails_and_rejects_unsupported_maps(
         cmd
     };
     let src = dir.join("maps.slime");
-    fs::write(
-        &src,
-        r#"
-@cpu_gpu fn plus(x:f32, y:f32) -> f32 { x+y }
-@cpu_gpu fn minus(x:f32, y:f32) -> f32 { x-y }
-@export("product")
-@cpu_gpu pub fn times(x:f32, y:f32) -> f32 { x*y }
-@cpu_gpu fn quotient(x:f32, y:f32) -> f32 { x/y }
-"#,
-    )?;
+    fs::write(&src, MAPS)?;
     success(&mut build("native"));
     let out = dir.join("out");
     let assembly = success(
@@ -135,6 +142,151 @@ int main() {
         assert!(!failure.status.success());
         assert!(String::from_utf8_lossy(&failure.stderr).contains("native SIMD requires"));
         assert_eq!(fs::read(out.join("libmaps.a"))?, previous);
+    }
+    Ok(())
+}
+
+// Require a packed XMM instruction in the specific exported function. A
+// vectorized neighbor or a scalar instruction elsewhere cannot satisfy this.
+fn check_x86_object(file: &Path, format: &str, cpu: TargetCpu) {
+    let asm = success(
+        Command::new("llvm-objdump")
+            .args(["-d", "--no-show-raw-insn"])
+            .arg(file),
+    );
+    assert!(asm.contains(format), "wrong object format: {asm}");
+    let prefix = if cpu == TargetCpu::Generic { "" } else { "v" };
+    for (name, op) in OPS {
+        let symbol = format!("<slime_map_{name}_simd>:");
+        let (_, rest) = asm.split_once(&symbol).expect("missing SIMD export");
+        let body = rest.split("\n\n").next().expect("missing function body");
+        let packed = format!("{prefix}{op}ps");
+        let line = body
+            .lines()
+            .find(|line| line.split_whitespace().nth(1) == Some(&packed) && line.contains("%xmm"))
+            .unwrap_or_else(|| panic!("missing {packed} in {symbol}{body}"));
+        println!("{} {format} {} {name} {line}", file.display(), cpu.as_str());
+    }
+}
+
+#[test]
+fn x86_maps_preserve_cpu_and_bindings_in_elf_and_coff() -> std::io::Result<()> {
+    let dir = std::env::temp_dir().join(format!("slime-x86-maps-{}", std::process::id()));
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("maps.slime"), MAPS)?;
+    let mir =
+        slime_lower::compile_to_mir_with_profile("maps", MAPS, slime_lower::BuildProfile::Release)
+            .expect("lower native maps");
+    let batches = OPS.map(|(name, _)| Batch {
+        function: name.to_owned(),
+        symbol: format!("slime_map_{name}"),
+        simd: true,
+        buffers: (0..3)
+            .map(|_| Buffer {
+                stride: 4,
+                fields: std::iter::once(0..4).collect(),
+            })
+            .collect(),
+    });
+    let windows_build = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_slime"));
+        command.current_dir(&dir).args([
+            "build",
+            "maps.slime",
+            "--lib",
+            "--target",
+            "windows-x86_64-msvc",
+            "--release",
+            "--emit-llvm",
+        ]);
+        command
+    };
+    success(windows_build().args(["--out", "plain"]));
+    let header = fs::read_to_string(dir.join("plain/maps.h"))?;
+    assert!(header.contains("product") && !header.contains("slime_map_"));
+    for unsupported in ["apple-m1", "native"] {
+        let failure = windows_build()
+            .args([
+                "--emit-compute",
+                "--simd128",
+                "--target-cpu",
+                unsupported,
+                "--out",
+                "bad",
+            ])
+            .output()?;
+        assert!(!failure.status.success());
+        assert!(String::from_utf8_lossy(&failure.stderr).contains("Windows SIMD requires"));
+        assert!(!dir.join("bad/maps.obj").exists());
+    }
+    for cpu in [TargetCpu::Generic, TargetCpu::X86_64V3] {
+        let out = dir.join(cpu.as_str());
+        success(
+            windows_build()
+                .args([
+                    "--emit-compute",
+                    "--simd128",
+                    "--target-cpu",
+                    cpu.as_str(),
+                    "--out",
+                ])
+                .arg(&out),
+        );
+        check_x86_object(&out.join("maps.obj"), "coff-x86-64", cpu);
+
+        let opts = CodegenOptions {
+            native_triple: "x86_64-unknown-linux-gnu".into(),
+            target_cpu: cpu,
+            simd128: true,
+            profile: slime_mir::BuildProfile::Release,
+            export_aliases: vec![("times".into(), "product".into())],
+            ..CodegenOptions::default()
+        };
+        let module = slime_llvm::emit::emit_module_with_compute(&mir, &opts, None, &batches)
+            .expect("emit Linux SIMD");
+        fs::write(out.join("linux.ll"), module.llvm_ir)?;
+        // llc gets no architecture or CPU flags: the emitted IR must carry them.
+        for (ir, object, format) in [
+            ("linux.ll", "linux.o", "elf64-x86-64"),
+            ("maps.ll", "win.obj", "coff-x86-64"),
+        ] {
+            success(Command::new("llc").current_dir(&out).args([
+                "-filetype=obj",
+                ir,
+                "-o",
+                object,
+            ]));
+            check_x86_object(&out.join(object), format, cpu);
+        }
+        let symbols = success(Command::new("llvm-nm").current_dir(&out).args([
+            "-g",
+            "--defined-only",
+            "maps.lib",
+        ]));
+        for (name, _) in OPS {
+            assert!(
+                symbols.contains(&format!(" T slime_map_{name}_simd")),
+                "{symbols}"
+            );
+        }
+        assert!(symbols.contains(" T product"));
+        fs::write(
+            out.join("consumer.c"),
+            r#"#include "maps.h"
+uint32_t probe(const float *a, const float *b, float *out) {
+    return slime_map_times_simd(7, a, b, out);
+}
+"#,
+        )?;
+        success(Command::new("clang").current_dir(&out).args([
+            "-target",
+            "x86_64-pc-windows-msvc",
+            "-ffreestanding",
+            "-std=c11",
+            "-Werror",
+            "-c",
+            "consumer.c",
+        ]));
     }
     Ok(())
 }

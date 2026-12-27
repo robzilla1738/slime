@@ -585,9 +585,8 @@ pub(crate) fn stage_rust_wrapper(
 pub(crate) fn build_windows_msvc_cartridge(
     stem: &str,
     out_dir: &Path,
-    mir: &MirModule,
-    interop: Option<&ExportModule>,
-    passing: impl Fn(&str, usize) -> Passing,
+    hdr: &str,
+    simd128: bool,
     c_entries: &str,
     opt: OptLevel,
     target_cpu: slime_llvm::TargetCpu,
@@ -606,6 +605,7 @@ pub(crate) fn build_windows_msvc_cartridge(
     let opts = CodegenOptions {
         target: Target::Native,
         target_cpu: win_cpu,
+        simd128,
         opt_level: opt,
         profile: mir_profile,
         native_triple: TRIPLE.to_owned(),
@@ -614,19 +614,13 @@ pub(crate) fn build_windows_msvc_cartridge(
     };
     let emitted = emit_module_ir(&opts)?;
     let mut lib_ir = rewrite_weak_trap_ir(&emitted.llvm_ir);
-    if let Some(em) = interop {
-        let hdr = emit_slime_c_header(em, &CEmitOptions::default(), &passing, |name| {
-            mir.structs.iter().find(|s| s.name == name).map(|s| {
-                slime_llvm::emit::llvm_type_size_align(mir, &MirType::Struct(s.id), Target::Native)
-            })
-        })
-        .map_err(|e| e.to_string())?;
+    if !hdr.is_empty() {
         if !c_entries.is_empty() {
             let source = format!("{hdr}\n{c_entries}");
             lib_ir = link_c_entries_for_target(&lib_ir, &source, Some(TRIPLE), None, false, win_cpu)?;
         }
         let hdr_path = out_dir.join(format!("{stem}.h"));
-        fs::write(&hdr_path, &hdr)
+        fs::write(&hdr_path, hdr)
             .map_err(|e| format!("failed to write {}: {e}", hdr_path.display()))?;
         artifacts.push(hdr_path.display().to_string());
     }

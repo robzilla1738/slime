@@ -146,7 +146,7 @@ for capacity and pointer validity. Success returns `count / 4` groups after
 the scalar helper has handled any final one to three elements.
 
 Run the [native integration test](../../../crates/slime-cli/tests/native_simd.rs)
-with Clang and llvm-objdump on the path.
+with LLVM 23 tools (Clang, Clang++, llc, llvm-objdump, llvm-nm and llvm-lib or llvm-ar) on the path.
 
 ```fish
 cargo test -p slime-cli --test native_simd -- --nocapture
@@ -159,6 +159,26 @@ A separate C++ consumer covers a map with no explicit scalar export. The
 macOS ARM64 run observed four NEON arithmetic instructions and verified
 counts through 1,000,000. Independent x86-64 execution remains outstanding.
 This test measures correctness only.
+
+### Check Linux and Windows x86-64 output
+
+Use the Windows cartridge to build a C header, COFF object and static
+library from the same Slime kernel. The default CPU is generic x86-64.
+Select `--target-cpu x86-64-v3` only when every target supports that tier.
+The cross-build rejects `native` and `apple-m1` for these maps.
+
+```fish
+slime build pair.slime --lib --target windows-x86_64-msvc --release --emit-compute --simd128 --emit-llvm --out win
+llvm-objdump -d win/pair.obj
+```
+
+The second native integration test compiles the map IR directly for Linux
+ELF and Windows COFF with `llc`, without passing CPU flags again. For each
+export it requires the corresponding packed XMM operation, such as
+`mulps` for generic x86-64 and `vmulps` for x86-64-v3. It also compiles
+a Windows C caller and checks the library's public symbols. This verifies
+code generation. To exercise the Linux ABI, run the same test command
+above on Linux x86-64. The Windows cross-build does not run a Windows app.
 
 ## Force a web worker pool
 
