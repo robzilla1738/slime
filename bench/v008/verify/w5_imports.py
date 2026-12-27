@@ -1,10 +1,10 @@
 """Reconstruct one-cent imports from HTTP observations and a closed SQLite snapshot."""
 import argparse
-from contextlib import closing
 import hashlib
 import json
-from pathlib import Path
 import sqlite3
+from contextlib import closing
+from pathlib import Path
 
 
 def check(ok, detail):
@@ -25,7 +25,7 @@ def sha(path):
 
 def receipt(text, key, position):
     data = json.loads(text, object_pairs_hook=unique)
-    check(data == dict(req_id=key, decisions=[1], total_cents=str(position))
+    check(data == {"req_id": key, "decisions": [1], "total_cents": str(position)}
           and type(data["decisions"][0]) is int, f"receipt {key}")
 
 
@@ -75,8 +75,13 @@ def inspect(folder, phase, binary):
                 receipt(replies[key], key, pos)
                 missing.remove(key)
         check(not missing and not orders, "missing durable receipt")
-    return dict(issued=sent, checked=len(replies), committed=total,
-                unacknowledged=total-len(replies), unexpected=len(errors))
+    return {
+        "issued": sent,
+        "checked": len(replies),
+        "committed": total,
+        "unacknowledged": total - len(replies),
+        "unexpected": len(errors),
+    }
 
 
 def audit(folder, binary, report):
@@ -89,6 +94,26 @@ def audit(folder, binary, report):
               and observed["checked"] > 0, f"{phase} outcomes")
 
 
+def phase_summary(folder, phase, binary):
+    """Keep partial workload evidence useful without counting it as a pass."""
+    required = [binary, folder / f"{phase}.json", folder / f"{phase}.sqlite"]
+    try:
+        missing = [path.name for path in required if not path.is_file()]
+        if missing:
+            return {"failure": "missing evidence", "missing": missing}
+        summary = inspect(folder, phase, sha(binary))
+    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, IndexError, RecursionError) as error:
+        return {"failure": f"{type(error).__name__}: {error}"}
+    reasons = []
+    if summary["unexpected"] > 0:
+        reasons.append("unexpected client outcomes")
+    if summary["checked"] == 0:
+        reasons.append("no acknowledged imports")
+    if reasons:
+        summary["failure"] = ", ".join(reasons)
+    return summary
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path)
@@ -96,7 +121,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     failed = False
     for phase in ("shutdown", "soak"):
-        summary = inspect(args.folder, phase, sha(args.binary))
+        summary = phase_summary(args.folder, phase, args.binary)
         print(phase, json.dumps(summary))
-        failed |= summary["unexpected"] > 0 or summary["checked"] == 0
+        failed |= "failure" in summary
     raise SystemExit(int(failed))

@@ -1,10 +1,12 @@
 """Even when totals agree, every acknowledged W5 request must be durable."""
-from contextlib import closing
 import json
-from pathlib import Path
 import sqlite3
-from tempfile import TemporaryDirectory
+import subprocess
+import sys
 import unittest
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from w5_imports import audit, inspect, sha
 
@@ -30,17 +32,24 @@ class ImportEvidence(unittest.TestCase):
             db.commit()
 
     def save(self, clients):
-        report = dict(schema="slime-w5-imports/1", phase="soak", issued=2,
-                      clients=clients, binary="a"*64, database=sha(self.db))
+        report = {
+            "schema": "slime-w5-imports/1",
+            "phase": "soak",
+            "issued": 2,
+            "clients": clients,
+            "binary": "a" * 64,
+            "database": sha(self.db),
+        }
         (self.folder / "soak.json").write_text(json.dumps(report))
 
     def observe(self):
-        return inspect(self.folder, "soak", "a"*64)
+        return inspect(self.folder, "soak", "a" * 64)
 
     def test_http(self):
         self.save(self.clients)
-        self.assertEqual(self.observe(), dict(issued=2, checked=1, committed=1,
-                                              unacknowledged=0, unexpected=0))
+        self.assertEqual(
+            self.observe(), {"issued": 2, "checked": 1, "committed": 1, "unacknowledged": 0, "unexpected": 0}
+        )
         for clients in (
             [["2", 200, self.body], ["1", 429]],
             [["1", 200, self.body], ["1", 503]],
@@ -74,13 +83,86 @@ class ImportEvidence(unittest.TestCase):
         self.save([["1", 200, self.body], ["2", "after-signal/EPIPE"]])
         self.assertEqual(self.observe()["unexpected"], 1)
 
+    def prepare_phase(self, phase, clients=None):
+        snapshot = self.folder / f"{phase}.sqlite"
+        if snapshot != self.db:
+            snapshot.write_bytes(self.db.read_bytes())
+        report = {
+            "schema": "slime-w5-imports/1",
+            "phase": phase,
+            "issued": 2,
+            "clients": clients if clients is not None else self.clients,
+            "binary": sha(self.db),
+            "database": sha(snapshot),
+        }
+        (self.folder / f"{phase}.json").write_text(json.dumps(report))
+
+    def standalone(self, status):
+        # Reuse the fixture as the binary hash input. The audit never executes it.
+        command = [sys.executable, "-B", Path(__file__).with_name("w5_imports.py"), self.folder, self.db]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=5, check=False)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(result.returncode, status)
+        lines = [line.split(" ", 1) for line in result.stdout.splitlines()]
+        self.assertEqual([phase for phase, _ in lines], ["shutdown", "soak"])
+        return [json.loads(text) for _, text in lines]
+
+    def test_standalone_partial(self):
+        self.prepare_phase("soak")
+        shutdown, soak = self.standalone(1)
+        self.assertEqual(shutdown["missing"], ["shutdown.json", "shutdown.sqlite"])
+        self.assertEqual(soak["checked"], 1)
+        (self.folder / "shutdown.json").write_text("{}")
+        self.assertEqual(self.standalone(1)[0]["missing"], ["shutdown.sqlite"])
+
+    def test_standalone_missing_soak(self):
+        self.prepare_phase("shutdown")
+        shutdown, soak = self.standalone(1)
+        self.assertEqual(shutdown["checked"], 1)
+        self.assertEqual(soak["missing"], ["soak.json"])
+
+    def test_standalone_bad_snapshot(self):
+        self.prepare_phase("shutdown")
+        self.prepare_phase("soak")
+        snapshot = self.folder / "shutdown.sqlite"
+        snapshot.write_bytes(b"broken snapshot")
+        path = self.folder / "shutdown.json"
+        report = json.loads(path.read_bytes())
+        report["database"] = sha(snapshot)
+        path.write_text(json.dumps(report))
+        shutdown, soak = self.standalone(1)
+        self.assertIn("DatabaseError", shutdown["failure"])
+        self.assertEqual(soak["checked"], 1)
+
+    def test_standalone_failed_and_success(self):
+        self.prepare_phase("shutdown")
+        self.prepare_phase("soak")
+        shutdown, soak = self.standalone(0)
+        self.assertEqual(shutdown, soak)
+        self.assertEqual(soak["checked"], 1)
+        (self.folder / "shutdown.json").write_text("{")
+        self.prepare_phase("soak", [["1", 504], ["2", "error/burst/ECONNRESET/fresh"]])
+        shutdown, soak = self.standalone(1)
+        self.assertIn("JSONDecodeError", shutdown["failure"])
+        self.assertIn("unexpected client outcomes", soak["failure"])
+        self.assertIn("no acknowledged imports", soak["failure"])
+        self.assertEqual(soak["committed"], 1)
+        self.assertEqual(soak["unexpected"], 1)
+        self.prepare_phase("shutdown", [["1", 429], ["2", 503]])
+        self.prepare_phase("soak")
+        shutdown, soak = self.standalone(1)
+        self.assertIn("order 1", shutdown["failure"])
+        self.assertEqual(soak["checked"], 1)
+
     def test_both_phases_required(self):
         self.save(self.clients)
-        report = dict(receipts=dict(checked=1, committed=1, unacknowledged=0))
-        load = dict(shutdown=dict(report, submitted=2),
-                    soak=dict(report, prewarm_attempts=2, bursts=dict(cycles=0, attempted=0)))
+        report = {"receipts": {"checked": 1, "committed": 1, "unacknowledged": 0}}
+        load = {
+            "shutdown": dict(report, submitted=2),
+            "soak": dict(report, prewarm_attempts=2, bursts={"cycles": 0, "attempted": 0}),
+        }
         with self.assertRaises(FileNotFoundError):
-            audit(self.folder, "a"*64, load)
+            audit(self.folder, "a" * 64, load)
         doc = json.loads((self.folder / "soak.json").read_text())
         doc.update(phase="shutdown", clients=[self.clients[0], ["2", "after-signal/EPIPE"]])
         (self.folder / "shutdown.json").write_text(json.dumps(doc))
