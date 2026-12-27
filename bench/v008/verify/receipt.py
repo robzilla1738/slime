@@ -244,6 +244,7 @@ def audit(out, binary, mode):
     command(sys.executable, "-B", BENCH / "conformance/mixed_audit.py", mixed,
             *(["--smoke"] if smoke else []))
     if not smoke:
+        require(not (out / "launch-failures").exists(), "candidate launch failed")
         w5.protocol((out / "order/protocol.log").read_text())
         for service in ("shop-http", "shop-tls"):
             proof = (out / service / "writes.log").read_text()

@@ -261,6 +261,16 @@ teardown. A missing marker cannot establish where a child stopped. A
 marker is self-reported and never affects the verdict. This mode routes
 candidate stderr through a nonblocking socket. Leave it off for timing.
 
+The full qualification script enables startup markers only within the
+three-service correctness matrix. It sets `SLIME_LAUNCH_EVIDENCE` to a
+fresh subdirectory. When a matrix candidate cannot launch, the harness
+keeps a non-executable copy of the exact binary, synthetic recording,
+contract and retained case alongside `launch.json`. This file lists their
+digests, the attempted command and the bounded launch diagnostic. A failed
+launch always fails the matrix, including for a variant expected to lack
+coverage. Preserve that directory for diagnosis. Never execute a candidate
+from an untrusted artifact. The separate load test keeps its normal I/O.
+
 Run `python3 -B bench/v008/cases/startup.py --slime target/release/slime`
 to reproduce a writer that cannot announce readiness. The program must
 stay inconclusive after the five-second deadline. No arbitrary stderr may

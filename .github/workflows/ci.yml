@@ -210,6 +210,7 @@ jobs:
             target/qualification-full.*/order/protocol.log
             target/qualification-full.*/order/slime_order
             target/qualification-full.*/shop-*/writes.log
+            target/qualification-full.*/launch-failures/**
           if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         with:
@@ -444,6 +445,7 @@ jobs:
             target/qualification-full.*/order/protocol.log
             target/qualification-full.*/order/slime_order
             target/qualification-full.*/shop-*/writes.log
+            target/qualification-full.*/launch-failures/**
           if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         with:

@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 
 import w5
+from native_matrix import retain, retain_launch_failure
 
 
 def run(slime, work):
@@ -34,6 +35,16 @@ def run(slime, work):
     assert elapsed and int(elapsed[1]) >= 5000, detail
     assert "child=running" in detail, detail
     assert "steps: main,worker,db_open,db_ready,writer_ready)" in detail, detail
+    contract = w5.HERE / "w5.contract"
+    case = retain(slime, archive, contract, work)
+    evidence = work / "failures"
+    retain_launch_failure(evidence, archive, contract, case, work / "stalled", "prove", report)
+    folder, = evidence.iterdir()
+    assert (folder / "candidate").read_bytes() == (work / "stalled").read_bytes()
+    assert not os.access(folder / "candidate", os.X_OK)
+    assert (folder / "test.slimecase").read_bytes() == case.read_bytes()
+    observed = (folder / "launch.json").read_text()
+    assert "private-payload" not in observed and json.loads(observed)["detail"] == detail
     print("Stalled W5 writer correctly inconclusive.", detail)
 
 

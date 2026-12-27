@@ -1,7 +1,28 @@
 """Compare native proof with retained-case replay for independent contract controls."""
+from hashlib import sha256
 import json
+import os
+from pathlib import Path
 import re
+import shutil
 import subprocess
+import tempfile
+
+
+def retain_launch_failure(folder, archive, contract, case, binary, command, report):
+    """Preserve the exact synthetic failure before the candidate directory goes away."""
+    folder.mkdir(parents=True, exist_ok=True)
+    out = Path(tempfile.mkdtemp(dir=folder, prefix="launch-"))
+    files = {}
+    for name, source in (("capture.slimerun", archive), ("expect.contract", contract),
+                         ("test.slimecase", case), ("candidate", binary)):
+        shutil.copyfile(source, out / name)
+        files[name] = sha256((out / name).read_bytes()).hexdigest()
+    # Do not ship an executable bit or copy arbitrary stderr/process data.
+    info = dict(command=command, detail=report["detail"], verdict=report["verdict"],
+                missing=report["missing_evidence"], files=files)
+    (out / "launch.json").write_text(json.dumps(info, indent=2) + "\n")
+    print("Retained failed launch", out, flush=True)
 
 
 def check(slime, archive, contract, case, binary, code, request=None, actual=None):
@@ -10,6 +31,10 @@ def check(slime, archive, contract, case, binary, code, request=None, actual=Non
         result = subprocess.run([slime, *args, "--candidate", binary, "--json"],
                                 stdout=subprocess.PIPE, text=True, timeout=30)
         report = json.loads(result.stdout)
+        if "candidate_launch_failed" in (report.get("missing_evidence") or []):
+            if folder := os.environ.get("SLIME_LAUNCH_EVIDENCE"):
+                retain_launch_failure(Path(folder), archive, contract, case, binary, args[0], report)
+            raise AssertionError(report)
         assert result.returncode == code == report["exit_code"], report
         if request is not None:
             assert report["request_id"] == request and report["actual"] == actual, report

@@ -89,6 +89,9 @@ services() {
     python3 -B bench/v008/packages/verify.py "$slime"
     python3 -B bench/v008/peers/dispatch.py --slime "$slime" --out "$out/peer"
     if [[ "$parallel" == 0 ]]; then mixed_edits; fi
+    # Correctness trials only. Neither observation setting applies to the load test.
+    local SLIME_LAUNCH_EVIDENCE="$out/launch-failures" SLIME_TRACE_STARTUP=1
+    export SLIME_LAUNCH_EVIDENCE SLIME_TRACE_STARTUP
     for service in shop w5 dispatch; do
       python3 -B "bench/v008/cases/$service.py" --slime "$slime"
       python3 -B bench/v008/cases/campaign.py "$service" --slime "$slime" --jobs "$candidate_jobs" --out "$out/$service.json"
