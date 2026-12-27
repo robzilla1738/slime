@@ -30,9 +30,11 @@ def shop(report, compiler):
         rows.append([key, 101, quantity, json.dumps(receipt, separators=(",", ":"))])
     first = [7, 0, 4500, rows[:1]]
     for name, fault, policy in [("overlap", "charge_retry", "shop.contract"),
-                                ("cancelled", "charge_cancelled", "shop_cancel.contract")]:
+                                ("cancelled", "charge_cancelled", "shop_cancel.contract"),
+                                ("late_cancelled", "charge_cancelled", "shop_cancel_late.contract")]:
         data = report[name]
-        cancel = name == "cancelled"
+        cancel = name != "overlap"
+        late = name == "late_cancelled"
         schedule = data["schedule"]
         expect(schedule, dict(schema=1, archive_sha256=data["capture"]["archive_sha256"],
                               contract_sha256=sha256((CASES / policy).read_bytes()).hexdigest(),
@@ -46,17 +48,31 @@ def shop(report, compiler):
         replies = dict(A=[499, '{"status":499}'] if cancel else response, A_retry=response)
         if not cancel:
             replies["B"] = [201, rows[1][-1]]
+        if late:
+            reverse = []
+            for order, qty, stock, ledger in [(2, 2, 8, 3000), (1, 3, 5, 7500)]:
+                receipt = dict(order=dict(id=order, sku=101, qty=qty), amount=1500 * qty,
+                               balance=dict(stock=stock, reserved=0, ledger=ledger))
+                reverse.insert(0, [order, 101, qty, json.dumps(receipt, separators=(",", ":"))])
+            replies.update(B=[201, reverse[1][-1]], A_retry=[201, reverse[0][-1]])
         for key in ("capture", fault, "healthy"):
             raw = key == "capture"
             failed = key != "healthy"
             obs = data["capture"] if raw else data["scheduled_replay"][key]
             after = empty if cancel and not failed else first
             final = first if cancel else [5, 0, 12000 if failed else 7500, rows]
-            expect(obs["states"], dict(staged=empty, A=after, final=final), key)
+            staged = empty
+            if late:
+                staged = [8, 0, 3000, reverse[1:]]
+                final = [5, 0, 7500, reverse]
+                after = final if failed else staged
+            expect(obs["states"], dict(staged=staged, A=after, final=final), key)
             expect(obs["replies"], replies, key)
             committed = {"A"} if cancel else {"A", "B"}
             if cancel and not failed:
                 committed = {"A_retry"}
+            if late:
+                committed.add("B")
             if not cancel and failed:
                 committed.add("A_retry")
             expect(obs["transactions"], {k: "committed" if k in committed else "rolled_back"
@@ -65,6 +81,8 @@ def shop(report, compiler):
                 expect(data["serial_cli"][key]["verdict"], "fail" if failed else "pass", key)
                 wrong = dict(request="A" if cancel else "A_retry", column="balance.1.ledger",
                              expected=0 if cancel else 7500, actual=4500 if cancel else 12000)
+                if late:
+                    wrong.update(expected=3000, actual=7500)
                 expect(obs.get("first_divergence"), wrong if failed else None, key)
 
 

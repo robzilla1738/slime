@@ -956,6 +956,17 @@ fn read_and_handle_conn(
                                 let chunked = req.chunked()
                                 let te = req.header("transfer-encoding")
                                 let has_te = match te { Some(_) => true, None => false }
+                                // Scope a cooperative replay barrier to one wire request.
+                                // Ordinary service traffic does not look up a selector.
+                                let selected = if stop_stage == "before_commit" {
+                                    match Process.env("SLIME_STOP_REQUEST") {
+                                        Some(id) => match req.header("x-request-id") {
+                                            Some(v) => v.as_str() == id.as_str(),
+                                            None => false,
+                                        },
+                                        None => true,
+                                    }
+                                } else { true }
                                 let body = req.body()
                                 let _ = req.free()
                                 reply = route_request(
@@ -969,7 +980,7 @@ fn read_and_handle_conn(
                                     chunked,
                                     has_te,
                                     dl,
-                                    stop_stage,
+                                    if selected { stop_stage } else { "none" },
                                     mut m,
                                     stopping,
                                 )

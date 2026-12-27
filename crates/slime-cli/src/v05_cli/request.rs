@@ -2317,9 +2317,9 @@ fn prove_native_http_sql(
         ));
     };
     if let Some(id) = &contract.half_close {
-        if reqs.first().map(|r| &r.0) != Some(id) || cancellation::evidence(archive, id).is_err() {
+        if cancellation::evidence(archive, id).is_err() {
             return emit_rep(make_inconclusive("E_INCONCLUSIVE_MISSING_INPUT",
-                format!("expected first request {id} to record an in-transaction peer EOF and 499"),
+                format!("expected request {id} to record an in-transaction peer EOF and 499"),
                 "half_close_evidence".into()));
         }
     }
@@ -2402,7 +2402,13 @@ fn prove_native_http_sql(
         .args(["--port", &port.to_string()])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    if contract.half_close.is_some() {
+    if let Some(id) = &contract.half_close {
+        // Earlier transactions must be able to complete without consuming
+        // the selected request's single barrier. Keep the original protocol
+        // for candidates that support only first-request cancellation.
+        if reqs.first().map(|r| &r.0) != Some(id) {
+            cmd.env("SLIME_STOP_REQUEST", id);
+        }
         cmd.args(["--stop", "before_commit"])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped());

@@ -114,9 +114,11 @@ def half_close(sock):
         time.sleep(0.001)
 
 
-def exercise(binary, archive, requests, cancel):
+def exercise(binary, archive, requests, cancel, late=False):
+    all_requests = requests
+    selector = ["SLIME_STOP_REQUEST=A"] if late else []
     db = archive.with_suffix(".sqlite")
-    spec = demo.ServerSpec(("env", "SLIME_GRANT_NET=loopback", "SLIME_GRANT_DB={db}",
+    spec = demo.ServerSpec(("env", "SLIME_GRANT_NET=loopback", "SLIME_GRANT_DB={db}", *selector,
                             str(binary), "--db", "{db}", "--port", "{port}",
                             "--stop", "{stop}", "--record-policy", str(APP / "record.toml"),
                             "--record-out", str(archive)))
@@ -124,6 +126,11 @@ def exercise(binary, archive, requests, cancel):
     replies = {}
     with demo.launch_server(spec, db, stop="before_commit") as server:
         addr = ("127.0.0.1", server.port)
+        if late:
+            with socket.create_connection(addr, timeout=5) as prior:
+                prior.sendall(wire(*requests[0]))
+                replies["B"] = response(prior)
+            requests = requests[1:]
         with socket.create_connection(addr, timeout=5) as first:
             first.sendall(wire(*requests[0]))
             assert server.wait_event() == "before_commit"
@@ -165,17 +172,19 @@ def exercise(binary, archive, requests, cancel):
         assert server.proc.wait(timeout=5) == 0
     assert snapshot(db) == states["final"]
     trace = recorded(archive.read_bytes())
-    assert [(rid, body) for name, rid, body in trace if name == "RequestStart"] == requests, trace
+    assert [(rid, body) for name, rid, body in trace if name == "RequestStart"] == all_requests, trace
     assert [(rid, r) for name, rid, r in trace if name == "ResponseSent"] == list(replies.items())
     assert [(name, rid) for name, rid, _ in trace] == [
-        (kind, rid) for rid, _ in requests for kind in ("RequestStart", "TxOutcome", "ResponseSent")]
+        (kind, rid) for rid, _ in all_requests for kind in ("RequestStart", "TxOutcome", "ResponseSent")]
     outcomes = {rid: value for kind, rid, value in trace if kind == "TxOutcome"}
     return dict(states=states, replies=replies, transactions=outcomes,
                 archive_sha256=sha256(archive.read_bytes()).hexdigest())
 
 
-def expected(cancel, faulty):
+def expected(cancel, faulty, late=False):
     model = demo.LedgerModel()
+    if late:
+        _, earlier = model.post(demo.ORDER_B)
     _, receipt_a = model.post(demo.ORDER_A)
     a = (201, receipt_a.decode())
     rows = [(1, 101, 3, a[1])]
@@ -186,6 +195,13 @@ def expected(cancel, faulty):
         states = dict(staged=empty, A=purchased if faulty else empty, final=purchased)
         tx = dict(A="committed", A_retry="rolled_back") if faulty else dict(
             A="rolled_back", A_retry="committed")
+        if late:
+            prior = [(2, 101, 2, earlier.decode())]
+            staged = (8, 0, 3000, prior)
+            final = (5, 0, 7500, rows + prior)
+            states = dict(staged=staged, A=final if faulty else staged, final=final)
+            replies["B"] = (201, earlier.decode())
+            tx["B"] = "committed"
     else:
         _, receipt_b = model.post(demo.ORDER_B)
         replies = dict(A=a, B=(201, receipt_b.decode()), A_retry=a)
@@ -212,21 +228,34 @@ def replay_inputs(case, contract, schedule):
     mode = schedule["queued"], schedule["half_close"], schedule["retry_tail_bytes"]
     assert mode in [("B", None, 0), ("A_retry", "A", 1)], mode
     cancel = schedule["half_close"] == "A"
-    assert cancel == (contract.name == "shop_cancel.contract")
+    assert cancel == (contract.name in ("shop_cancel.contract", "shop_cancel_late.contract"))
     return [(rid, body) for kind, rid, body in recorded(data[end:]) if kind == "RequestStart"], cancel
 
 
-def verify_schedule(slime, binaries, work, cancel):
+def verify_schedule(slime, binaries, work, cancel, late=False):
     fault = "charge_cancelled" if cancel else "charge_retry"
     contract = HERE / ("shop_cancel.contract" if cancel else "shop.contract")
-    source = work / (fault + ".slimerun")
+    if late:
+        contract = HERE / "shop_cancel_late.contract"
+    stem = fault + ("_late" if late else "")
+    source = work / (stem + ".slimerun")
     orders = [("A", demo.ORDER_A), ("A_retry", demo.ORDER_A)]
-    if not cancel:
+    if late:
+        orders.insert(0, ("B", demo.ORDER_B))
+    elif not cancel:
         orders.insert(1, ("B", demo.ORDER_B))
     inputs = [(rid, json.dumps(order)) for rid, order in orders]
-    captured = exercise(binaries[fault], source, inputs, cancel)
+    captured = exercise(binaries[fault], source, inputs, cancel, late)
     case = retain(slime, source, contract, work)
-    if cancel:
+    if late:
+        assert source.read_bytes().count(b"peer_write_eof") == 1
+        wrong = work / "wrong_request.contract"
+        wrong.write_text(contract.read_text().replace('A = "before_commit"', 'B = "before_commit"')
+                         .replace("B = 201", "B = 499").replace("A = 499", "A = 201"))
+        wrong_case = retain(slime, source, wrong, work)
+        result = check(slime, source, wrong, wrong_case, binaries["healthy"], 4)
+        assert "half_close_evidence" in result["missing_evidence"], result
+    elif cancel:
         # An intact recording of the same first order without EOF cannot certify a cancellation.
         raw = source.read_bytes()
         assert raw.count(b"peer_write_eof") == 1
@@ -254,13 +283,13 @@ def verify_schedule(slime, binaries, work, cancel):
     serial = {}
     for candidate in (fault, "healthy"):
         binary = binaries[candidate]
-        replay = exercise(binary, work / f"{fault}-{candidate}.slimerun", recorded_inputs, half_close)
-        oracle = expected(cancel, candidate == fault)
+        replay = exercise(binary, work / f"{stem}-{candidate}.slimerun", recorded_inputs, half_close, late)
+        oracle = expected(cancel, candidate == fault, late)
         for field, value in oracle.items():
             assert replay[field] == value, (candidate, field, replay[field], value)
             if candidate == fault:
                 assert captured[field] == value, (field, captured[field], value)
-        correct = expected(cancel, False)
+        correct = expected(cancel, False, late)
         first_wrong = next((step for step, state in correct["states"].items()
                             if replay["states"][step] != state), None)
         if candidate == fault:
@@ -276,6 +305,8 @@ def verify_schedule(slime, binaries, work, cancel):
         report = check(slime, source, contract, case, binary, code)
         if code:
             mismatch = ("A", 0, 4500) if cancel else ("A_retry", 7500, 12000)
+            if late:
+                mismatch = ("A", 3000, 7500)
             assert report["error_code"] == "E_DURABLE_MISMATCH", report
             assert (report["request_id"], report["expected"], report["actual"]) == mismatch, report
         assert report["candidate_sha256"] == digest(binary)
@@ -293,8 +324,9 @@ def run(slime, work):
     assert len(set(hashes.values())) == len(hashes)
     overlap = verify_schedule(slime, binaries, work, False)
     cancelled = verify_schedule(slime, binaries, work, True)
+    late = verify_schedule(slime, binaries, work, True, late=True)
     assert digest(slime) == compiler
-    return dict(compiler_sha256=compiler, binaries=hashes, overlap=overlap, cancelled=cancelled)
+    return dict(compiler_sha256=compiler, binaries=hashes, overlap=overlap, cancelled=cancelled, late_cancelled=late)
 
 
 if __name__ == "__main__":
