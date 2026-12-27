@@ -536,6 +536,8 @@ def audit(out, binary, mode):
     require(read(out / "text/text.json")["compiler"] == compiler, "text conformance compiler mismatch")
     command(sys.executable, "-B", BENCH / "conformance/text_audit.py", out / "text")
     command(sys.executable, "-B", BENCH / "conformance/float_audit.py", binary, out / "float")
+    command(sys.executable, "-B", BENCH / "conformance/boundary.py", binary, out / "boundary",
+            "--verify", *(["--smoke"] if smoke else []))
     mixed = out / "mixed-values"
     require(read(mixed / "mixed.json")["compiler"] == compiler, "mixed conformance compiler mismatch")
     command(sys.executable, "-B", BENCH / "conformance/mixed_audit.py", mixed,
@@ -550,6 +552,8 @@ def audit(out, binary, mode):
         controls.interrupted(read(out / "interrupted.json"), (out / "interrupted.log").read_text(), compiler)
         command(sys.executable, "-B", BENCH / "cases/pipeline.py", "--verify",
                 binary, out / "order-record/slime_order", out / "pipeline")
+        command(sys.executable, "-B", BENCH / "cases/close.py", "--verify",
+                out / "shop-http/slime_shop", out / "dispatch-server", out / "close")
         w5.connections((out / "order/connections.log").read_text())
         w5.protocol((out / "order/protocol.log").read_text())
         require((out / "shop-startup.log").read_text().splitlines() == [

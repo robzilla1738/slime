@@ -28,6 +28,7 @@ export SLIME_BIN="$slime"
 out="$(mktemp -d "$PWD/target/qualification-$mode.XXXXXX")"
 echo "Evidence directory $out"
 python3 -B bench/v008/verify/receipt.py start "$mode" "$slime" "$out"
+python3 -B bench/v008/editor/context_test.py "$slime"
 python3 -B tools/dist/check-version.py "$slime"
 python3 -B tools/dist/test_pack_archive.py
 python3 -B tools/dist/test_compare_toolchains.py
@@ -58,6 +59,9 @@ conformance() {
   python3 -B bench/v008/conformance/text_audit.py "$out/text"
   python3 -B bench/v008/conformance/float_oracle.py "$slime" "$out/float"
   python3 -B bench/v008/conformance/float_audit.py "$slime" "$out/float"
+  python3 -B bench/v008/conformance/boundary_test.py
+  python3 -B bench/v008/conformance/boundary.py "$slime" "$out/boundary" ${extra[@]+"${extra[@]}"}
+  python3 -B bench/v008/conformance/boundary.py "$slime" "$out/boundary" --verify ${extra[@]+"${extra[@]}"}
   node bench/v008/conformance/mixed.mjs "$slime" "$out/mixed-values" ${extra[@]+"${extra[@]}"}
   python3 -B bench/v008/conformance/mixed_audit.py "$out/mixed-values" ${extra[@]+"${extra[@]}"}
   python3 -B bench/v008/conformance/channels.py --slime "$slime" --out "$out/channels" ${extra[@]+"${extra[@]}"}
@@ -103,6 +107,8 @@ services() {
     SLIME_ORDER_BIN="$out/order/slime_order" node --test --test-reporter=tap \
       apps/order_service/slime_native/verify_writes.mjs | tee "$out/order/writes.log"
     bash apps/slime_shop/build_native.sh "$out/shop-http" default
+    cp target/dispatch/dispatch "$out/dispatch-server"
+    python3 -B bench/v008/cases/close.py "$out/shop-http/slime_shop" "$out/dispatch-server" "$out/close"
     python3 -B apps/slime_shop/tests/checkout_reuse.py "$out/shop-http/slime_shop" | tee "$out/shop-http/writes.log"
     bash apps/slime_shop/build_native.sh "$out/shop-tls" tls
     python3 -B apps/slime_shop/tests/checkout_reuse.py "$out/shop-tls/slime_shop" --tls | tee "$out/shop-tls/writes.log"

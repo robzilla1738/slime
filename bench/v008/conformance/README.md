@@ -117,3 +117,24 @@ pairs per program. Each pass increments the surviving rows and removes
 any value reaching 10,001. Every invocation must print 9,991. The report
 records all observations, including warmups. This local scaling diagnostic
 has no release threshold.
+
+## Generated boundary cases with multiple inputs
+
+Run this independent addition to the fixed corpus on one release CLI.
+
+```sh
+python3 -B bench/v008/conformance/boundary_test.py
+python3 -B bench/v008/conformance/boundary.py target/release/slime target/boundary
+python3 -B bench/v008/conformance/boundary.py target/release/slime target/boundary --verify
+```
+
+The full run uses two fixed seeds and 16 generated programs. Each program
+has 48 calls split among signed division and remainder on nested records,
+bounded shifts, slices including the empty prefix, and binary32 halving
+including signed zero, subnormals, infinity and NaN classification.
+The reference uses integer arithmetic and Python binary packing. Native,
+Wasm, VM and JIT must match all 3,072 results. Each program has a companion
+with an immutable accumulator. Require E0405 at the compound assignment.
+Smoke keeps the first program of each seed and 384 results. The verifier
+regenerates the sources, call order and expectations, and checks the
+compiler digest. These are finite cases and do not establish trap reasons.

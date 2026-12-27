@@ -44,7 +44,7 @@ def receive(reader, name, expected, code=200):
     # One buffered reader per socket so coalesced replies retain their tail.
     status = reader.readline(4096)
     require(status.startswith(f"HTTP/1.1 {code} ".encode()), f"{name} status {status!r}")
-    lengths = []
+    lengths, connections = [], []
     for _ in range(64):
         line = reader.readline(4096)
         if line == b"\r\n":
@@ -53,11 +53,14 @@ def receive(reader, name, expected, code=200):
         field, value = line.split(b":", 1)
         if field.lower() == b"content-length":
             lengths.append(int(value))
+        if field.lower() == b"connection":
+            connections.append(value.strip().lower())
     else:
         raise ValueError("too many response headers")
     require(lengths == [len(expected)], f"wrong content length for {name}: {lengths}")
     actual = reader.read(len(expected))
     require(actual == expected, f"wrong receipt for {name}: {actual!r}, expected {expected!r}")
+    return connections
 
 
 def receipt(reader, item):
@@ -130,6 +133,28 @@ def advance(port, count):
         for _ in range(count):
             probe.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
             receive(reader, "health", b'{"ok":true}')
+
+
+def connection_limit(binary, folder):
+    # Keep pipelining below the recorder's separate FIFO bound. The final
+    # coalesced pair crosses the service's connection lifetime boundary.
+    db = folder / "limit.sqlite"
+    with service(binary, db, "none", slots=1) as (_, port):
+        with connect(port) as sock, sock.makefile("rb") as reader:
+            for start in range(0, 255, 15):
+                sock.sendall(b"".join(
+                    f"GET /health HTTP/1.1\r\nHost: localhost\r\nX-Request-Id: h{i}\r\n\r\n".encode()
+                    for i in range(start, start + 15)))
+                for i in range(start, start + 15):
+                    require(b"close" not in receive(reader, f"health {i}", b'{"ok":true}'),
+                            "premature close")
+            sock.sendall(request(A) + request(B))
+            require(receive(reader, A[0], exchange(A)[2]) == [b"close"], "missing close at 256")
+            require(reader.read(1) == b"", "reply after connection limit")
+        with connect(port) as sock, sock.makefile("rb") as reader:
+            sock.sendall(request(RETRY))
+            receipt(reader, RETRY)
+    durable(db, [A])
 
 
 def pressure(binary, folder):
@@ -309,6 +334,7 @@ def verify(slime, binary, folder):
     archive = folder / "pipeline.slimerun"
     verify_archive(archive)
     durable(folder / "queued.sqlite", [A])
+    durable(folder / "limit.sqlite", [A])
     require(json.loads((folder / "inputs.json").read_bytes(), object_pairs_hook=unique) ==
             identities(slime, binary), "different pipeline inputs")
     for name in ("pipeline", "duplicate", "missing", "pressure", "pause", "lost", "uncommitted"):
@@ -340,6 +366,7 @@ def run(slime, binary, folder):
         ambiguous(binary, folder, duplicate)
     for fault in ("pause", "uncommitted", "lost"):
         recovery(binary, folder, fault)
+    connection_limit(binary, folder)
     pressure(binary, folder)
     queued(binary, folder)
     for fault in ("pause", "uncommitted"):
