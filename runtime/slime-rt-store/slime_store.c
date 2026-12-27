@@ -429,7 +429,7 @@ typedef struct {
     sqlite3_stmt *user;
     sqlite3_stmt *ddl;
     sqlite3_stmt *data;
-    bool delta_enabled, observed, stale;
+    bool delta_enabled, observed, stale, has_history;
     uint64_t schema_version, data_version;
     record_scan_t scans[RECORD_SCAN_SLOTS];
     byte_buf_t scratch;
@@ -990,6 +990,11 @@ static void release_scan(record_scan_t *scan) {
     *scan = (record_scan_t){0};
 }
 
+static void clear_record_scans(record_queries_t *q) {
+    for (size_t i = 0; i < RECORD_SCAN_SLOTS; ++i) release_scan(&q->scans[i]);
+    q->next = 0;
+}
+
 static void release_record_queries(v1_conn_t *conn) {
     record_queries_t *q = &conn->queries;
     free(q->scratch.data);
@@ -997,7 +1002,7 @@ static void release_record_queries(v1_conn_t *conn) {
     sqlite3_finalize(q->user);
     sqlite3_finalize(q->ddl);
     sqlite3_finalize(q->data);
-    for (size_t i = 0; i < RECORD_SCAN_SLOTS; ++i) release_scan(&q->scans[i]);
+    clear_record_scans(q);
     memset(q, 0, sizeof(*q));
 }
 #else
@@ -1175,6 +1180,43 @@ static void emit_event(
     conn->recorder_cb(conn->recorder_ctx, &ev);
 }
 
+/* Each terminal outcome consumes its handle, including cancellations,
+ * injected faults and forced cleanup. Failed attempts that leave a handle
+ * open (for example, an active statement) never reach this function. */
+static void emit_tx_end(v1_conn_t *conn, v1_tx_t *tx, uint32_t op, int err, int ext,
+                        uint8_t outcome, uint64_t changes, const char *detail) {
+    emit_event(conn, SLIME_STORE_EV_TX_OUTCOME, op, tx->self_h, 0, err, ext, outcome,
+               outcome == SLIME_DB_OUTCOME_UNCERTAIN, tx->schema_version, 0, changes,
+               detail, NULL, 0);
+    emit_event(conn, SLIME_STORE_EV_HANDLE_CLOSE, op, tx->self_h, 0, err, ext, outcome,
+               false, tx->schema_version, 0, 0, "tx", NULL, 0);
+}
+
+/* Bootstrap writes precede the first table baseline. After that, any
+ * mutation outside a managed transaction can invalidate rewind, even
+ * when there is no later BEGIN. Count actual changes, including triggers,
+ * rather than reporting maintenance PRAGMAs or a no-op UPDATE as a gap. */
+static sqlite3_int64 changes_before_statement(v1_conn_t *conn) {
+    return !conn->active_tx && conn->record_full && conn->queries.has_history &&
+           !conn->record_full() ? sqlite3_total_changes64(conn->raw) : -1;
+}
+
+static void check_unmanaged_write(v1_conn_t *conn, const v1_stmt_t *stmt,
+                                  sqlite3_int64 before, int step_rc) {
+    if (before < 0) return;
+    bool ddl = stmt->destructive_ddl && step_rc == SQLITE_DONE;
+    if (ddl || sqlite3_total_changes64(conn->raw) != before) {
+        emit_event(conn, SLIME_STORE_EV_RECORD_GAP, SLIME_DB_OP_EXEC, 0, stmt->self_h,
+                   SLIME_DB_OK, SQLITE_OK, 0, true, 0, 0, 0,
+                   ddl ? "schema_changed" : "untracked_table_write", NULL, 0);
+        /* The gap invalidates cached scans. Do not report it a second time
+         * as a different writer on the next BEGIN. */
+        conn->queries.observed = false;
+        conn->queries.has_history = false;
+        clear_record_scans(&conn->queries);
+    }
+}
+
 static int slime_authorizer_cb(
     void *ctx,
     int action,
@@ -1187,7 +1229,12 @@ static int slime_authorizer_cb(
     (void)trigger;
     v1_conn_t *conn = (v1_conn_t *)ctx;
     if (!conn || conn->in_prestate || !conn->preparing_stmt) return SQLITE_OK;
-    if (action == SQLITE_SAVEPOINT || action == SQLITE_TRANSACTION)
+    /* A SAVEPOINT or RELEASE inside BEGIN IMMEDIATE does not undo any
+     * preupdate callbacks. Only a rollback can discard earlier row changes.
+     * Unknown controls and failed statements still require reconciliation. */
+    if (action == SQLITE_TRANSACTION ||
+        (action == SQLITE_SAVEPOINT &&
+         (!arg1 || (!ascii_eq_ci(arg1, "BEGIN") && !ascii_eq_ci(arg1, "RELEASE")))))
         conn->preparing_stmt->tx_control = true;
     if (action == SQLITE_READ || action == SQLITE_INSERT || action == SQLITE_UPDATE || action == SQLITE_DELETE) {
         if (arg1 && strncmp(arg1, "sqlite_", 7) != 0 && (!db_name || strcmp(db_name, "main") == 0)) {
@@ -1271,7 +1318,7 @@ static void begin_delta(v1_conn_t *conn, v1_tx_t *tx) {
     bool external = q->observed && version != q->data_version;
     bool ddl = q->observed && tx->schema_version != q->schema_version;
     if (external || ddl || rc != SLIME_DB_OK || q->stale) {
-        for (size_t i = 0; i < RECORD_SCAN_SLOTS; ++i) release_scan(&q->scans[i]);
+        clear_record_scans(q);
         if (external || ddl || rc != SLIME_DB_OK) {
             emit_event(conn, SLIME_STORE_EV_RECORD_GAP, SLIME_DB_OP_BEGIN_TX, tx->self_h, 0,
                        rc, conn->last_sqlite_ext_err, 0, true, tx->schema_version, 0, 0,
@@ -1600,6 +1647,7 @@ static void capture_table_prestate(v1_conn_t *conn, v1_tx_t *tx, const char *tab
         return;
     }
 
+    conn->queries.has_history = true;
     tx->prestate_bytes_used += buf.len;
     emit_event(conn, SLIME_STORE_EV_TX_PRESTATE, SLIME_DB_OP_EXEC, tx->self_h, 0ULL,
                SLIME_DB_OK, SQLITE_OK, 0u, false, schema_ver, user_ver, row_count,
@@ -1745,6 +1793,7 @@ int slime_store_v1_set_native_recorder(
 }
 #else
 #define emit_event(...) ((void)0)
+#define emit_tx_end(...) ((void)0)
 #define capture_stmt_prestate(c, s) ((void)0)
 #endif
 
@@ -1958,6 +2007,13 @@ static int finalize_stmt_inner(v1_conn_t *conn, v1_stmt_t *stmt) {
     return rc;
 }
 
+static int cleanup_stmt_locked(v1_conn_t *conn, v1_stmt_t *stmt) {
+    int rc = finalize_stmt_inner(conn, stmt);
+    emit_event(conn, SLIME_STORE_EV_HANDLE_CLOSE, SLIME_DB_OP_FINALIZE, stmt->tx_h, stmt->self_h,
+               rc, conn->last_sqlite_ext_err, 0, false, 0, 0, 0, "stmt", NULL, 0);
+    return rc;
+}
+
 static void rows_free_inner(v1_rows_t *r) {
     if (!r) return;
     if (r->rows) {
@@ -2108,7 +2164,7 @@ int slime_store_v1_close_cleanup(
         void *sp = NULL;
         if (handle_begin_close(sh, HK_STMT, &sp) == SLIME_DB_OK) {
             pthread_mutex_lock(&conn->mu);
-            int frc = finalize_stmt_inner(conn, (v1_stmt_t *)sp);
+            int frc = cleanup_stmt_locked(conn, (v1_stmt_t *)sp);
             if (frc != SLIME_DB_OK && first_err == SLIME_DB_OK) first_err = frc;
             fin_count += 1u;
             pthread_mutex_unlock(&conn->mu);
@@ -2126,15 +2182,15 @@ int slime_store_v1_close_cleanup(
         if (handle_begin_close(tx_h, HK_TX, &tp) == SLIME_DB_OK) {
             v1_tx_t *tx = (v1_tx_t *)tp;
             pthread_mutex_lock(&conn->mu);
+            int rrc = SLIME_DB_OK;
             if (conn->raw && !sqlite3_get_autocommit(conn->raw)) {
-                int rrc = exec_pragma_checked(conn, "ROLLBACK;");
+                rrc = exec_pragma_checked(conn, "ROLLBACK;");
                 did_rollback = (rrc == SLIME_DB_OK);
                 if (rrc != SLIME_DB_OK && first_err == SLIME_DB_OK) first_err = rrc;
-                emit_event(conn, SLIME_STORE_EV_TX_OUTCOME, SLIME_DB_OP_ROLLBACK, tx_h, 0ULL,
-                           rrc, conn->last_sqlite_ext_err,
-                           rrc == SLIME_DB_OK ? (uint8_t)SLIME_DB_OUTCOME_ROLLED_BACK : (uint8_t)SLIME_DB_OUTCOME_UNCERTAIN,
-                           false, tx->schema_version, 0ULL, 0ULL, "cleanup_rollback", NULL, 0u);
             }
+            emit_tx_end(conn, tx, SLIME_DB_OP_ROLLBACK, rrc, conn->last_sqlite_ext_err,
+                        did_rollback ? SLIME_DB_OUTCOME_ROLLED_BACK : SLIME_DB_OUTCOME_UNCERTAIN,
+                        0, "cleanup_rollback");
             conn->active_tx = NULL;
             conn->active_tx_h = SLIME_STORE_HANDLE_INVALID;
             tx->closed = true;
@@ -2356,10 +2412,12 @@ static int exec_sql_recorded_locked(v1_conn_t *conn, const char *sql, uint64_t *
             }
         }
         bool is_ro = sqlite3_stmt_readonly(tmp.raw) != 0;
+        sqlite3_int64 before = changes_before_statement(conn);
         int src;
         do {
             src = sqlite3_step(tmp.raw);
         } while (src == SQLITE_ROW);
+        check_unmanaged_write(conn, &tmp, before, src);
         int frc = sqlite3_finalize(tmp.raw);
         tmp.raw = NULL;
         str_list_free(&tmp.touched_tables);
@@ -2691,6 +2749,9 @@ int slime_store_v1_stmt_exec(slime_store_handle_t stmt_h, uint64_t deadline_ns, 
     }
 
     capture_stmt_prestate(conn, stmt);
+#ifdef SLIME_STORE_RECORDING
+    sqlite3_int64 before = changes_before_statement(conn);
+#endif
 
     int step_rc;
     do {
@@ -2707,6 +2768,7 @@ int slime_store_v1_stmt_exec(slime_store_handle_t stmt_h, uint64_t deadline_ns, 
         sqlite3_reset(stmt->raw);
     }
 #ifdef SLIME_STORE_RECORDING
+    check_unmanaged_write(conn, stmt, before, step_rc);
     if (rc != SLIME_DB_OK && conn->active_tx) conn->active_tx->reconcile = true;
 #endif
     if (rc == SLIME_DB_OK && out_changes) *out_changes = changes;
@@ -2736,6 +2798,9 @@ int slime_store_v1_query_owned(slime_store_handle_t stmt_h, uint64_t deadline_ns
     }
 
     capture_stmt_prestate(conn, stmt);
+#ifdef SLIME_STORE_RECORDING
+    sqlite3_int64 before = changes_before_statement(conn);
+#endif
 
     int col_count_i = sqlite3_column_count(stmt->raw);
     if (col_count_i < 0) col_count_i = 0;
@@ -2842,6 +2907,7 @@ int slime_store_v1_query_owned(slime_store_handle_t stmt_h, uint64_t deadline_ns
     }
     sqlite3_reset(stmt->raw);
 #ifdef SLIME_STORE_RECORDING
+    check_unmanaged_write(conn, stmt, before, step_rc);
     if (rc != SLIME_DB_OK && conn->active_tx) conn->active_tx->reconcile = true;
 #endif
 
@@ -3027,7 +3093,7 @@ static int finalize_tx_stmts_locked(v1_conn_t *conn, slime_store_handle_t tx_h) 
         int brc = handle_begin_close(sh, HK_STMT, &sp);
         pthread_mutex_lock(&conn->mu);
         if (brc == SLIME_DB_OK) {
-            int frc = finalize_stmt_inner(conn, (v1_stmt_t *)sp);
+            int frc = cleanup_stmt_locked(conn, (v1_stmt_t *)sp);
             if (frc != SLIME_DB_OK && first_err == SLIME_DB_OK) first_err = frc;
             handle_finish_close(sh);
             free(sp);
@@ -3148,9 +3214,8 @@ int slime_store_v1_commit(slime_store_handle_t tx_h) {
         int rrc = sqlite3_get_autocommit(conn->raw) ? SLIME_DB_OK : exec_pragma_checked(conn, "ROLLBACK;");
 #ifdef SLIME_STORE_RECORDING
         uint8_t outcome = rrc == SLIME_DB_OK ? (uint8_t)SLIME_DB_OUTCOME_ROLLED_BACK : (uint8_t)SLIME_DB_OUTCOME_UNCERTAIN;
-        emit_event(conn, SLIME_STORE_EV_TX_OUTCOME, SLIME_DB_OP_COMMIT, tx_h, 0ULL,
-                   pre_rc, conn->last_sqlite_ext_err, outcome, false, tx->schema_version, 0ULL, 0ULL,
-                   "aborted_before_commit", NULL, 0u);
+        emit_tx_end(conn, tx, SLIME_DB_OP_COMMIT, pre_rc, conn->last_sqlite_ext_err,
+                    outcome, 0, "aborted_before_commit");
 #endif
         conn->active_tx = NULL;
         conn->active_tx_h = SLIME_STORE_HANDLE_INVALID;
@@ -3193,10 +3258,8 @@ int slime_store_v1_commit(slime_store_handle_t tx_h) {
             (void)crc;
             set_conn_err(conn, SLIME_DB_ERR_COMMIT_UNCERTAIN, SQLITE_IOERR_FSYNC,
                          "injected ambiguous commit outcome (committed)");
-            emit_event(conn, SLIME_STORE_EV_TX_OUTCOME, SLIME_DB_OP_COMMIT, tx_h, 0ULL,
-                       SLIME_DB_ERR_COMMIT_UNCERTAIN, SQLITE_IOERR_FSYNC,
-                       (uint8_t)SLIME_DB_OUTCOME_UNCERTAIN, true, tx->schema_version, 0ULL, changes,
-                       "commit_uncertain", NULL, 0u);
+            emit_tx_end(conn, tx, SLIME_DB_OP_COMMIT, SLIME_DB_ERR_COMMIT_UNCERTAIN,
+                        SQLITE_IOERR_FSYNC, SLIME_DB_OUTCOME_UNCERTAIN, changes, "commit_uncertain");
             conn->active_tx = NULL;
             conn->active_tx_h = SLIME_STORE_HANDLE_INVALID;
             tx->closed = true;
@@ -3213,10 +3276,8 @@ int slime_store_v1_commit(slime_store_handle_t tx_h) {
             (void)exec_pragma_checked(conn, "ROLLBACK;");
             set_conn_err(conn, SLIME_DB_ERR_COMMIT_UNCERTAIN, SQLITE_IOERR_FSYNC,
                          "injected ambiguous commit outcome (rolled back)");
-            emit_event(conn, SLIME_STORE_EV_TX_OUTCOME, SLIME_DB_OP_COMMIT, tx_h, 0ULL,
-                       SLIME_DB_ERR_COMMIT_UNCERTAIN, SQLITE_IOERR_FSYNC,
-                       (uint8_t)SLIME_DB_OUTCOME_UNCERTAIN, true, tx->schema_version, 0ULL, changes,
-                       "commit_uncertain", NULL, 0u);
+            emit_tx_end(conn, tx, SLIME_DB_OP_COMMIT, SLIME_DB_ERR_COMMIT_UNCERTAIN,
+                        SQLITE_IOERR_FSYNC, SLIME_DB_OUTCOME_UNCERTAIN, changes, "commit_uncertain");
             conn->active_tx = NULL;
             conn->active_tx_h = SLIME_STORE_HANDLE_INVALID;
             tx->closed = true;
@@ -3237,11 +3298,14 @@ int slime_store_v1_commit(slime_store_handle_t tx_h) {
         else if (f == SLIME_STORE_FAULT_IOERR) { ferr = SLIME_DB_ERR_IO; fext = SQLITE_IOERR_FSYNC; }
         else if (f == SLIME_STORE_FAULT_SCHEMA_MISMATCH) { ferr = SLIME_DB_ERR_SCHEMA_MISMATCH; fext = SQLITE_SCHEMA; }
         int rrc = sqlite3_get_autocommit(conn->raw) ? SLIME_DB_OK : exec_pragma_checked(conn, "ROLLBACK;");
+        if (rrc != SLIME_DB_OK) {
+            ferr = SLIME_DB_ERR_COMMIT_UNCERTAIN;
+            fext = conn->last_sqlite_ext_err;
+        }
         set_conn_err(conn, ferr, fext, "injected commit failure");
-        emit_event(conn, SLIME_STORE_EV_TX_OUTCOME, SLIME_DB_OP_COMMIT, tx_h, 0ULL,
-                   ferr, fext,
-                   rrc == SLIME_DB_OK ? (uint8_t)SLIME_DB_OUTCOME_ROLLED_BACK : (uint8_t)SLIME_DB_OUTCOME_UNCERTAIN,
-                   false, tx->schema_version, 0ULL, changes, "commit_fault_rollback", NULL, 0u);
+        emit_tx_end(conn, tx, SLIME_DB_OP_COMMIT, ferr, fext,
+                    rrc == SLIME_DB_OK ? SLIME_DB_OUTCOME_ROLLED_BACK : SLIME_DB_OUTCOME_UNCERTAIN,
+                    changes, "commit_fault_rollback");
         conn->active_tx = NULL;
         conn->active_tx_h = SLIME_STORE_HANDLE_INVALID;
         tx->closed = true;
@@ -3288,14 +3352,9 @@ int slime_store_v1_commit(slime_store_handle_t tx_h) {
         conn->queries.stale = true;
     }
 #endif
-    emit_event(conn, SLIME_STORE_EV_TX_OUTCOME, SLIME_DB_OP_COMMIT, tx_h, 0ULL,
-               rc, conn->last_sqlite_ext_err, outcome, outcome == SLIME_DB_OUTCOME_UNCERTAIN,
-               tx->schema_version, 0ULL, changes,
-               outcome == SLIME_DB_OUTCOME_COMMITTED ? "committed" :
-               (outcome == SLIME_DB_OUTCOME_ROLLED_BACK ? "rolled_back" : "uncertain"),
-               NULL, 0u);
-    emit_event(conn, SLIME_STORE_EV_HANDLE_CLOSE, SLIME_DB_OP_COMMIT, tx_h, 0ULL,
-               rc, conn->last_sqlite_ext_err, outcome, false, tx->schema_version, 0ULL, 0ULL, "tx", NULL, 0u);
+    emit_tx_end(conn, tx, SLIME_DB_OP_COMMIT, rc, conn->last_sqlite_ext_err, outcome, changes,
+                outcome == SLIME_DB_OUTCOME_COMMITTED ? "committed" :
+                (outcome == SLIME_DB_OUTCOME_ROLLED_BACK ? "rolled_back" : "uncertain"));
 
     conn->active_tx = NULL;
     conn->active_tx_h = SLIME_STORE_HANDLE_INVALID;
@@ -3327,11 +3386,8 @@ int slime_store_v1_rollback(slime_store_handle_t tx_h) {
     int rrc = sqlite3_get_autocommit(conn->raw) ? SLIME_DB_OK : exec_pragma_checked(conn, "ROLLBACK;");
 #ifdef SLIME_STORE_RECORDING
     uint8_t outcome = rrc == SLIME_DB_OK ? (uint8_t)SLIME_DB_OUTCOME_ROLLED_BACK : (uint8_t)SLIME_DB_OUTCOME_UNCERTAIN;
-    emit_event(conn, SLIME_STORE_EV_TX_OUTCOME, SLIME_DB_OP_ROLLBACK, tx_h, 0ULL,
-               rrc, conn->last_sqlite_ext_err, outcome, outcome == SLIME_DB_OUTCOME_UNCERTAIN,
-               tx->schema_version, 0ULL, 0ULL, "rollback", NULL, 0u);
-    emit_event(conn, SLIME_STORE_EV_HANDLE_CLOSE, SLIME_DB_OP_ROLLBACK, tx_h, 0ULL,
-               rrc, conn->last_sqlite_ext_err, outcome, false, tx->schema_version, 0ULL, 0ULL, "tx", NULL, 0u);
+    emit_tx_end(conn, tx, SLIME_DB_OP_ROLLBACK, rrc, conn->last_sqlite_ext_err,
+                outcome, 0, "rollback");
 #endif
     conn->active_tx = NULL;
     conn->active_tx_h = SLIME_STORE_HANDLE_INVALID;

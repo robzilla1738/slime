@@ -257,6 +257,9 @@ def verify_shared(folder):
     tx, before, snapshot = transactions[0]
     compare_tables(before, [], False)
     require(len(snapshot) == 3, "wrong batch snapshot table count")
+    if os.uname().sysname == "Linux":
+        require(all(t.get("snapshot") == "changes" for t in snapshot),
+                "released W5 savepoints must preserve row recording")
     compare_tables({t["table"]: rows(t) for t in snapshot}, [A, B], False)
     intent, = [e for e in events if e["kind_name"] == "TxCommitIntent"]
     require(packed(intent) == tx and intent["request_id"] == ""

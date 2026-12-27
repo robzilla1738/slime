@@ -824,6 +824,7 @@ static void write_single_slmp_table_locked(
     for (uint32_t r = reused; r < row_count; r++) {
         if (r > 0u) json_char(mem, ',');
         json_char(mem, '{');
+        int64_t rowid = 0;
         if (ver == 2) {
             if (len - pos < 9 || mode == 1) goto invalid;
             uint8_t op = p[pos++];
@@ -831,7 +832,8 @@ static void write_single_slmp_table_locked(
             if (op) json_text(mem, op == 1 ? "\"op\":\"remove\"," : "\"op\":\"put\",");
             if (private_id) goto invalid;
             json_text(mem, "\"rowid\":");
-            json_int(mem, (int64_t)rd_u64_le(p + pos));
+            rowid = (int64_t)rd_u64_le(p + pos);
+            json_int(mem, rowid);
             json_char(mem, ',');
             pos += 8;
         }
@@ -873,7 +875,11 @@ static void write_single_slmp_table_locked(
             pk_ptr = "<REDACTED>";
             pk_len = 10u;
         } else if (!pk_ptr) {
-            int n = snprintf(pk_buf, sizeof(pk_buf), "%u", (unsigned)r);
+            /* BLOB display keys have no textual label. A change's position
+             * is unrelated to the row's position in a baseline. Only the
+             * legacy full-snapshot format uses a frame-local ordinal. */
+            int n = ver == 2 ? snprintf(pk_buf, sizeof(pk_buf), "%lld", (long long)rowid)
+                             : snprintf(pk_buf, sizeof(pk_buf), "%u", (unsigned)r);
             pk_ptr = pk_buf;
             pk_len = (n > 0) ? (size_t)n : 0u;
         }
