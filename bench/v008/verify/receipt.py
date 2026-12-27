@@ -13,6 +13,7 @@ import subprocess
 import sys
 
 import heap_evidence
+import selection_evidence
 import semantic_evidence
 import transaction_evidence
 import w5
@@ -47,11 +48,17 @@ def command(*args):
 
 
 def inputs(binary, mode):
+    require(__debug__, "qualification requires Python assertions")
     tools = {}
     for name in ("node", "rustc", "clang", "wasm-ld"):
         path = shutil.which(name)
         require(path, f"missing {name}")
         tools[name] = {"version": command(path, "--version").splitlines()[0], "sha256": digest(Path(path))}
+    # A rustup proxy may remain identical when the compiler changes.
+    sysroot = Path(command("rustc", "--print", "sysroot"))
+    resolved = sysroot / "bin" / "rustc"
+    if resolved.is_file():
+        tools["rustc"]["compiler_sha256"] = digest(resolved)
     tools["python"] = {"version": platform.python_version(), "sha256": digest(Path(sys.executable))}
     return {
         "parallel": os.environ.get("SLIME_QUALIFY_PARALLEL", "0"),
@@ -66,20 +73,31 @@ def inputs(binary, mode):
         "compiler": digest(binary), "tools": tools,
         "checks": {str(p.relative_to(ROOT)): digest(p)
                    for p in sorted(BENCH.rglob("*")) if p.is_file()
-                   and p.suffix in {".py", ".sh", ".mjs", ".slime", ".toml", ".contract"}},
+                   and p.suffix in {".py", ".sh", ".mjs", ".slime", ".toml", ".contract", ".c", ".in"}},
     }
+
+
+TLS_CHECKS = (
+    "[tls-interop] 1. VALID cert (openssl, curl, python ssl, slime_tls): PASS (epoch=1, serial=11)",
+    "[tls-interop] TLSv1_2 peer disconnect and recovery: PASS",
+    "[tls-interop] TLSv1_3 peer disconnect and recovery: PASS",
+    "[tls-interop] 2. WRONG hostname rejected (openssl, curl, python ssl, slime_tls): PASS",
+    "[tls-interop] 3. UNTRUSTED CA rejected (openssl, curl, python ssl, slime_tls): PASS",
+    "[tls-interop] 4. LIVE cert rotation (same PID/port, openssl/curl/python/slime): PASS (epoch=2, serial=22)",
+    "[tls-interop] 5. FAILED rotation keeps active cert live (epoch=1, serial=11): PASS",
+    "[tls-interop] 6. EXPIRED cert rejected (openssl, curl, python ssl, slime_tls): PASS",
+    "ALL TLS INTEROP CHECKS PASSED.",
+)
+
+
+def tls_coverage(log):
+    require(tuple(log.splitlines()) == TLS_CHECKS, "TLS interop and recovery checks missing or inconsistent")
 
 
 def history(path, count, seed, compiler):
     with path.open() as f:
-        for index in range(count + 1):
-            row = json.loads(f.readline(), object_pairs_hook=unique)
-            require(row["i"] == index and len(row["hash"]) == 64, f"missing transition {seed}/{index}")
-        summary = json.loads(f.readline(), object_pairs_hook=unique)
-        require(not f.read(), "trailing selection data")
-    require(summary["edits"] == count and summary["matched"] == count + 1
-            and summary["seed"] == seed and summary["compiler"] == compiler,
-            "selection compiler, seed or coverage mismatch")
+        rows = (json.loads(line, object_pairs_hook=unique) for line in f)
+        return selection_evidence.audit(rows, count, seed, compiler)
 
 
 def reduction(folder, binary):
@@ -406,7 +424,8 @@ def audit(out, binary, mode):
                 and row["correct"] is (verdict == "pass") and row["within_budget"] is budget
                 and handles["complete"] is True and handles["opened"] == handles["closed"] == row["opened"]
                 and (0 < row["opened"] <= 30) is budget, f"incident mismatch {kind}")
-    for filename in ("server.log", "tls.log", "compute.log"):
+    tls_coverage((out / "tls.log").read_text())
+    for filename in ("server.log", "compute.log"):
         require((out / filename).stat().st_size > 0, f"empty {filename}")
     require("PASS Dispatch startup exit codes, grants, port conflict and clean restart"
             in (out / "server.log").read_text().splitlines(), "missing Dispatch startup evidence")
@@ -459,8 +478,12 @@ def audit(out, binary, mode):
         handoff(out / "w5-handoff", compiler)
         heap_evidence.dispatch(read(out / "heap.json"), compiler)
         heap_evidence.shop(read(out / "shop-heap.json"), compiler)
+        mixed = []
         for seed in range(8401, 8411):
-            history(out / f"mixed/{seed}.jsonl", 10000, seed, compiler)
+            trace = out / f"mixed/{seed}.jsonl"
+            stats = history(trace, 10000, seed, compiler)
+            mixed.append(dict(stats, trace_sha256=digest(trace)))
+        require(read(out / "mixed/report.json") == mixed, "mixed campaign summary mismatch")
         command(sys.executable, "-B", BENCH / "cases/audit.py", "--slime", binary,
                 *(out / f"{service}.json" for service in ("shop", "w5", "dispatch")))
 

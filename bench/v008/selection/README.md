@@ -22,3 +22,14 @@ Run ten independent 10,000-edit sessions from the repository root. Adjust concur
 ```fish
 python3 -B bench/v008/selection/campaign.py target/release/slime target/mixed-history --jobs 3
 ```
+
+### Rechecking saved observations
+
+Each edit records the fresh and selected failure names, the complete test
+name set and the reused names. For a diagnostic it records both lists of
+diagnostic codes. During receipt verification the Python checker regenerates
+the files from the seed, walks each dependency path, and recomputes their
+hashes, failing tests, restart generations and execution totals. It checks
+each mixed-history report entry against its underlying trace. The live
+driver still compares complete errors and diagnostic objects. The saved
+summary alone cannot establish their contents.

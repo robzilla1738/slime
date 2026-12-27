@@ -135,10 +135,12 @@ try {
     assert(!line.done, "watch ended before publishing " + kind);
     const selected = JSON.parse(line.value);
     assert.equal(selected.generation, ++generation);
+    let observed;
     if (failures === null) {
       assert(Array.isArray(fresh) && fresh.length > 0);
       assert.equal(selected.event, "error");
       assert.deepEqual(selected.diagnostics, fresh);
+      observed = {fresh: fresh.map(d => d.code), selected: selected.diagnostics.map(d => d.code)};
       summary.diagnostics++;
     } else {
       assert.equal(selected.event, "tests");
@@ -150,11 +152,15 @@ try {
       assert.equal(selected.executed + selected.reused, fresh.tests.length);
       assert.equal(selected.reused, selected.tests.filter(t => t.reused).length);
       assert(!selected.tests.some(t => !t.passed && (t.reused || t.would_reuse)));
+      const failed = result => result.tests.filter(t => !t.passed).map(t => t.name).sort();
+      observed = {fresh: failed(fresh), selected: failed(selected),
+        tests: fresh.tests.map(t => t.name).sort(),
+        reused: selected.tests.filter(t => t.reused).map(t => t.name).sort()};
       summary.failures += failures.length;
       summary.reused += selected.reused;
       summary.executed += selected.executed;
     }
-    console.log(JSON.stringify({i, kind, path, hash: hash(bytes), generation, failures}));
+    console.log(JSON.stringify({i, kind, path, hash: hash(bytes), generation, failures, observed}));
     if (i++ === count) break;
   }
   assert.equal(hash(readFileSync(binary)), compiler);

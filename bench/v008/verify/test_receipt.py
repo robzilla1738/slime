@@ -44,19 +44,46 @@ class Evidence(unittest.TestCase):
                 with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "multi-file"):
                     check(disk=invalid)
 
+    def test_tls(self):
+        lines = list(receipt.TLS_CHECKS)
+        receipt.tls_coverage("\n".join(lines))
+        for i in range(len(lines)):
+            with self.subTest(i=i), self.assertRaisesRegex(ValueError, "TLS interop"):
+                receipt.tls_coverage("\n".join(lines[:i] + lines[i+1:]))
+        with self.assertRaisesRegex(ValueError, "TLS interop"):
+            receipt.tls_coverage("\n".join(lines).replace("TLSv1_3", "TLSv1_2"))
+
     def test_history(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "selection.jsonl"
-            rows = [{"i": n, "hash": "a"*64} for n in range(3)]
-            stats = dict(edits=2, matched=3, seed=8401, compiler="binary")
+            rows = []
+            for i, (kind, path_name, digest, failures) in enumerate([
+                ("graph", "src/lib.slime",
+                 "f08c4d898b7cfee4847b062f1d9d9d9243b88a5b04fa9bb6391c41fac48c6f76", []),
+                ("transitive private edit", "src/lib.slime",
+                 "df00b3e9614d76d62fb260ce9e555a5cd884e95be42400221a08dfd3aacaab8c", ["price 4"]),
+                ("asset while failing", "policy.bin",
+                 "df7e70e5021544f4834bbee64a9e3789febc4be81470df629cad6ddb03320a5c", ["input", "price 4"]),
+            ]):
+                observed = dict(fresh=failures, selected=failures, reused=["constant"] if i else [],
+                                tests=["constant", "input"] + [f"price {j}" for j in range(9)])
+                rows.append(dict(i=i, generation=i+1, kind=kind, path=path_name, hash=digest,
+                                 failures=failures, observed=observed))
+            stats = dict(edits=2, matched=3, seed=8401, compiler="binary", restarts=0,
+                         diagnostics=0, failures=3, executed=31, reused=2)
 
             def check(data):
                 path.write_text("".join(json.dumps(item) + "\n" for item in data))
                 receipt.history(path, 2, 8401, "binary")
 
             check(rows + [stats])
+            for edit in (dict(hash="a"*64), dict(i=True), dict(generation=1), dict(failures=[]),
+                         dict(observed=dict(rows[1]["observed"], selected=[])),
+                         dict(observed=dict(rows[1]["observed"], reused=["price 4"]))):
+                with self.subTest(edit=edit), self.assertRaises(ValueError):
+                    check([rows[0], dict(rows[1], **edit), rows[2], stats])
             for altered in (rows, rows[::-1] + [stats], rows + [stats, stats],
-                            rows + [dict(stats, matched=2)], rows + [dict(stats, compiler="other")]):
+                            rows + [dict(stats, reused=1)], rows + [dict(stats, matched=2)], rows + [dict(stats, compiler="other")]):
                 with self.assertRaises(ValueError):
                     check(altered)
 
