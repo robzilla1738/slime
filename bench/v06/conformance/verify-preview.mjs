@@ -130,12 +130,14 @@ function verify(file) {
     assert(Number.isSafeInteger(total) && passed > 0 && total === passed + skipped, "CLAP validator test counts");
     validator = {total, passed, skipped};
   }
-  const audioCount = version === "0.0.8" ? 3 : 2;
+  const audioCount = version === "0.0.8" ? 4 : 2;
   const audio = match(new RegExp("^running " + audioCount + " tests$")).index;
   const denied = match(/^test rejects_non_no_alloc_audio_entrypoints \.\.\. ok$/).index;
   const audioResult = match(/^test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in [\d.]+s$/);
   assert.equal(Number(audioResult.captures[1]), audioCount);
-  if (audioCount === 3) {
+  if (audioCount === 4) {
+    const startup = match(/^test chrome_failure_reports_only_the_bounded_stderr_tail \.\.\. ok$/).index;
+    assert(audio < startup && startup < chrome.index);
     const preconnect = match(/^test speculative_audio_connection_can_serve_a_later_module \.\.\. ok$/).index;
     assert(denied < preconnect && preconnect < audioResult.index);
   }
