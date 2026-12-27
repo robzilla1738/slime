@@ -164,22 +164,23 @@ pub(crate) fn run(path: &str, candidate: &str, json: bool) -> Result<i32, String
 mod tests {
     use super::*;
     #[test]
-    fn binds_exact_case_and_runs_both_assertions() {
+    fn binds_exact_case_and_runs_both_assertions() -> Result<(), String> {
         let source = render(b"first", Some(30));
-        assert_eq!(verify(&source, b"first").unwrap(), Some(30));
+        assert_eq!(verify(&source, b"first")?, Some(30));
         assert!(verify(&source, b"second").is_err());
         assert!(verify(
             &source.replace("assert contract_passed()", "assert true"),
             b"first"
         )
         .is_err());
-        assert!(evaluate(&source, true, Some(30)).unwrap());
-        assert!(!evaluate(&source, true, Some(31)).unwrap());
-        assert!(!evaluate(&source, false, Some(29)).unwrap());
-        assert!(evaluate(&render(b"first", None), true, None).unwrap());
+        assert!(evaluate(&source, true, Some(30))?);
+        assert!(!evaluate(&source, true, Some(31))?);
+        assert!(!evaluate(&source, false, Some(29))?);
+        assert!(evaluate(&render(b"first", None), true, None)?);
         assert_eq!(
-            measured(&parse(r#"{"ownership":{"complete":false,"opened":0}}"#).unwrap()),
+            measured(&parse(r#"{"ownership":{"complete":false,"opened":0}}"#)?),
             None
         );
+        Ok(())
     }
 }
