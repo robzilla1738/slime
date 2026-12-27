@@ -7732,6 +7732,36 @@ impl<'a> FnEmitter<'a> {
                     }
                     arg_strs.push("ptr %worker_failed".to_owned());
                 }
+                // Release dummy owned buffers in write-only Chan out-slots before
+                // the channel runtime overwrites them via memcpy.
+                if let Some(fid) = direct_fid {
+                    let chan_out = match &self.m.functions[fid.index()].intrinsic {
+                        Some(
+                            slime_mir::MirIntrinsic::ChanRecv { elem_ty }
+                            | slime_mir::MirIntrinsic::ChanTryRecv { elem_ty }
+                            | slime_mir::MirIntrinsic::ChanRecvState { elem_ty },
+                        ) => Some((1usize, elem_ty)),
+                        Some(
+                            slime_mir::MirIntrinsic::ChanTrySendOwned { elem_ty }
+                            | slime_mir::MirIntrinsic::ChanRecvWait { elem_ty },
+                        ) => Some((2usize, elem_ty)),
+                        Some(slime_mir::MirIntrinsic::ChanSendWait { elem_ty }) => {
+                            Some((3usize, elem_ty))
+                        }
+                        _ => None,
+                    };
+                    if let Some((out_idx, elem_ty)) = chan_out {
+                        if self.m.type_needs_drop(elem_ty) {
+                            if let Some(ptr) =
+                                arg_strs.get(out_idx).and_then(|s| s.strip_prefix("ptr "))
+                            {
+                                let ptr = ptr.to_owned();
+                                let elem_ty = elem_ty.clone();
+                                self.emit_table_drops(&ptr, &elem_ty);
+                            }
+                        }
+                    }
+                }
                 let _ = writeln!(self.out, "  {assign}call {result_ty} {callee_str}({})", arg_strs.join(", "));
                 for borrow in writebacks {
                     self.transfer_borrow(&borrow, true);
