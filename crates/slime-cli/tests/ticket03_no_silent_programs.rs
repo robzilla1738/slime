@@ -147,3 +147,37 @@ fn trap_free_minimal_native_binary_emits_no_trap_reporting_symbols() {
     assert!(!ir.contains("@__slime_trap_report"), "trap-free binary pulled in trap reporter");
     assert!(!ir.contains("@write("), "trap-free binary pulled in write()");
 }
+
+#[test]
+fn method_and_trait_impl_named_main_remain_allowed() {
+    let src = r#"struct App { n: i32 }
+trait Run { fn main(self, x: i32) -> i32 }
+impl App {
+    fn main(self, x: i32) -> i32 { self.n + x }
+}
+impl Run for App {
+    fn main(self, x: i32) -> i32 { self.n + x + 1 }
+}
+pub fn main() -> i32 {
+    let a = App { n: 40 }
+    a.main(2) - 42
+}
+"#;
+    let dir = pkg("method_main", src);
+    let check = Command::new(slime_bin())
+        .current_dir(&dir)
+        .args(["check", "."])
+        .output()
+        .expect("slime check");
+    assert!(check.status.success(), "{}", String::from_utf8_lossy(&check.stderr));
+    for backend in ["vm", "jit", "native"] {
+        let run = Command::new(slime_bin())
+            .current_dir(&dir)
+            .args(["run", ".", "--backend", backend, "--no-record"])
+            .output()
+            .expect("slime run");
+        assert!(run.status.success(), "{backend}: {}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "0", "{backend}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

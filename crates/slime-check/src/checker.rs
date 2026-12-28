@@ -2252,7 +2252,7 @@ impl<'a> Checker<'a> {
             }
         }
         self.in_test = false;
-        self.in_entry_point = f.name == "main";
+        self.in_entry_point = f.name == "main" && f.owner.is_none() && f.trait_id.is_none();
         if self.in_entry_point && f.attrs.gpu_stage.is_none() && !f.params.is_empty() {
             let valid_c_main = sig.as_ref().is_some_and(|s| {
                 s.params.len() == 2
