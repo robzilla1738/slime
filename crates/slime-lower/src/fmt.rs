@@ -532,24 +532,7 @@ impl MirLowerCtx<'_> {
         span: MirSpan,
     ) -> Operand {
         if let Some(arg) = args.first() {
-            let raw_ty = self
-                .check
-                .expr_types
-                .get(&arg.value.id)
-                .cloned()
-                .unwrap_or(Ty::Error);
-            let arg_ty = slime_check::ty::subst_ty(&raw_ty, &self.type_args);
-            let arg_ty = match arg_ty {
-                Ty::ComptimeProj => match &arg.value.kind {
-                    HirExprKind::FieldProject { base, field_local, .. } => {
-                        self.resolve_comptime_proj(base, *field_local)
-                            .map(|(_, _, t)| t)
-                            .unwrap_or(Ty::Error)
-                    }
-                    _ => Ty::Error,
-                },
-                other => other,
-            };
+            let arg_ty = self.resolve_fmt_ty(&arg.value);
             // Keep fast direct Statement::Print path for primitives (0 B overhead).
             match arg_ty {
                 Ty::String => {
@@ -643,16 +626,9 @@ impl MirLowerCtx<'_> {
                     return Operand::Const(ConstValue::Unit);
                 }
                 _ => {
-                    let val = self.lower_expr(bc, &arg.value);
-                    let mir_ty = self.operand_ty(&bc.func, &val);
-                    let tmp = bc.new_temp(mir_ty, span);
-                    bc.emit(Statement::Assign {
-                        place: Place::local(tmp),
-                        rvalue: Rvalue::Use(val),
-                        span,
-                    });
+                    let place = self.materialize_place(bc, &arg.value, false, span);
                     let mut sink = ByteSink::Print;
-                    self.emit_fmt_place(bc, &Place::local(tmp), &arg_ty, FmtSpec::parse(None), &mut sink, span, 0);
+                    self.emit_fmt_place(bc, &place, &arg_ty, FmtSpec::parse(None), &mut sink, span, 0);
                     if newline {
                         bc.emit(Statement::Print {
                             format: slime_mir::PrintFormat::Empty,
@@ -745,44 +721,49 @@ impl MirLowerCtx<'_> {
             table_id: ids.1,
             span,
         };
+        self.emit_format_parts(bc, parts, &mut sink, span);
+        Operand::Move(Place::local(buf_local))
+    }
+
+    fn resolve_fmt_ty(&self, expr: &HirExpr) -> Ty {
+        let raw_ty = self.check.expr_types.get(&expr.id).cloned().unwrap_or(Ty::Error);
+        match slime_check::ty::subst_ty(&raw_ty, &self.type_args) {
+            Ty::ComptimeProj => match &expr.kind {
+                HirExprKind::FieldProject { base, field_local, .. } => self
+                    .resolve_comptime_proj(base, *field_local)
+                    .map(|(_, _, t)| t)
+                    .unwrap_or(Ty::Error),
+                _ => Ty::Error,
+            },
+            other => other,
+        }
+    }
+
+    fn emit_format_parts(
+        &mut self,
+        bc: &mut BodyCtx,
+        parts: &[slime_hir::HirFormatPart],
+        sink: &mut ByteSink,
+        span: MirSpan,
+    ) {
         for part in parts {
             match part {
                 slime_hir::HirFormatPart::Literal(s) => sink.push_lit(bc, s, span),
                 slime_hir::HirFormatPart::Expr { expr, spec, .. } => {
-                    let raw_ty = self.check.expr_types.get(&expr.id).cloned().unwrap_or(Ty::Error);
-                    let ty = slime_check::ty::subst_ty(&raw_ty, &self.type_args);
-                    let ty = match ty {
-                        Ty::ComptimeProj => match &expr.kind {
-                            HirExprKind::FieldProject { base, field_local, .. } => {
-                                self.resolve_comptime_proj(base, *field_local)
-                                    .map(|(_, _, t)| t)
-                                    .unwrap_or(Ty::Error)
-                            }
-                            _ => Ty::Error,
-                        },
-                        other => other,
-                    };
-                    let val = self.lower_expr(bc, expr);
-                    let mty = self.operand_ty(&bc.func, &val);
-                    let tmp = bc.new_temp(mty, span);
-                    bc.emit(Statement::Assign {
-                        place: Place::local(tmp),
-                        rvalue: Rvalue::Use(val),
-                        span,
-                    });
+                    let ty = self.resolve_fmt_ty(expr);
+                    let place = self.materialize_place(bc, expr, false, span);
                     self.emit_fmt_place(
                         bc,
-                        &Place::local(tmp),
+                        &place,
                         &ty,
                         FmtSpec::parse(spec.as_deref()),
-                        &mut sink,
+                        sink,
                         span,
                         0,
                     );
                 }
             }
         }
-        Operand::Move(Place::local(buf_local))
     }
 
     pub(super) fn lower_fmt_into(
@@ -825,43 +806,7 @@ impl MirLowerCtx<'_> {
         };
         match &args[1].value.kind {
             HirExprKind::FormatString { parts } => {
-                for part in parts {
-                    match part {
-                        slime_hir::HirFormatPart::Literal(s) => sink.push_lit(bc, s, span),
-                        slime_hir::HirFormatPart::Expr { expr, spec, .. } => {
-                            let raw_ty = self.check.expr_types.get(&expr.id).cloned().unwrap_or(Ty::Error);
-                            let ty = slime_check::ty::subst_ty(&raw_ty, &self.type_args);
-                            let ty = match ty {
-                                Ty::ComptimeProj => match &expr.kind {
-                                    HirExprKind::FieldProject { base, field_local, .. } => {
-                                        self.resolve_comptime_proj(base, *field_local)
-                                            .map(|(_, _, t)| t)
-                                            .unwrap_or(Ty::Error)
-                                    }
-                                    _ => Ty::Error,
-                                },
-                                other => other,
-                            };
-                            let val = self.lower_expr(bc, expr);
-                            let mty = self.operand_ty(&bc.func, &val);
-                            let tmp = bc.new_temp(mty, span);
-                            bc.emit(Statement::Assign {
-                                place: Place::local(tmp),
-                                rvalue: Rvalue::Use(val),
-                                span,
-                            });
-                            self.emit_fmt_place(
-                                bc,
-                                &Place::local(tmp),
-                                &ty,
-                                FmtSpec::parse(spec.as_deref()),
-                                &mut sink,
-                                span,
-                                0,
-                            );
-                        }
-                    }
-                }
+                self.emit_format_parts(bc, parts, &mut sink, span);
             }
             HirExprKind::Literal(Literal::String(s) | Literal::RawString { value: s, .. }) => {
                 sink.push_lit(bc, s, span);
