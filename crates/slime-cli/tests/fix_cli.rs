@@ -163,19 +163,37 @@ test "check edition" { assert main() == 42i32 }
 }
 
 #[test]
-fn slime_fix_leaves_atan_untouched_and_displays_hint() {
-    let root = std::env::temp_dir().join(format!("slime_fix_atan_{}", std::process::id()));
+fn slime_fix_leaves_xtan_untouched_and_displays_hint() {
+    let root = std::env::temp_dir().join(format!("slime_fix_xtan_{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(root.join("src")).expect("create package");
     fs::write(
         root.join("slime.toml"),
-        "[package]\nname = \"atan_test\"\nedition = \"0.5\"\n",
+        "[package]\nname = \"xtan_test\"\nedition = \"0.5\"\n",
     )
     .expect("write manifest");
     let main_path = root.join("src/main.slime");
-    let orig = "fn main() -> i32 {\n    let a = atan(0.5)\n    println(\"{a}\")\n    0\n}\n";
-    fs::write(&main_path, orig).expect("write main.slime");
 
+    // Ticket 15 added `atan` as a real builtin; verify it checks cleanly.
+    fs::write(
+        &main_path,
+        "fn main() -> i32 {\n    let a = atan(0.5)\n    println(\"{a}\")\n    0\n}\n",
+    )
+    .expect("write atan main.slime");
+    let atan_check = Command::new(slime_bin())
+        .current_dir(&root)
+        .args(["check", "."])
+        .output()
+        .expect("check atan");
+    assert!(
+        atan_check.status.success(),
+        "expected atan(0.5) to compile:\nstderr: {}",
+        String::from_utf8_lossy(&atan_check.stderr)
+    );
+
+    // Nonexistent `xtan` (edit distance 1 from `tan`) must be left untouched with a hint.
+    let orig = "fn main() -> i32 {\n    let a = xtan(0.5)\n    println(\"{a}\")\n    0\n}\n";
+    fs::write(&main_path, orig).expect("write main.slime");
     let out = Command::new(slime_bin())
         .current_dir(&root)
         .args(["fix", "."])
@@ -185,7 +203,7 @@ fn slime_fix_leaves_atan_untouched_and_displays_hint() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let after = fs::read_to_string(&main_path).expect("read main.slime");
     let _ = fs::remove_dir_all(&root);
-    assert_eq!(after, orig, "slime fix rewrote atan!\nstdout:\n{stdout}");
+    assert_eq!(after, orig, "slime fix rewrote xtan!\nstdout:\n{stdout}");
     assert!(stdout.contains("did you mean `tan`?"), "expected hint in stdout:\n{stdout}");
 }
 
