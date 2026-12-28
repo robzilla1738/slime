@@ -64,6 +64,7 @@ pub struct BuildRequest<'a> {
     pub opt: Option<OptLevel>,
     pub codegen_units: usize,
     pub target_cpu: slime_llvm::TargetCpu,
+    pub target_triple: Option<&'a str>,
     pub simd128: Option<bool>,
     pub host_allocator: bool,
     /// Attach native symbols or emit a WebAssembly source map.
@@ -2144,6 +2145,7 @@ fn build(req: BuildRequest<'_>) -> Result<i32, CompileError> {
         BuildTarget::Web | BuildTarget::WebWorklet => Some(Product::Wasm),
         _ if native_library => Some(Product::Library),
         BuildTarget::Native => Some(Product::Executable),
+        BuildTarget::WindowsX86_64Msvc if !req.lib => Some(Product::Executable),
         _ => None,
     };
     let mut pending_lock = None;
@@ -2482,6 +2484,12 @@ fn build(req: BuildRequest<'_>) -> Result<i32, CompileError> {
         publication.as_ref().filter(|_| is_web && req.reuse), &stem,
     );
     let simd128 = req.simd128.unwrap_or(is_web && req.release && opt == OptLevel::O3);
+    let default_opts = CodegenOptions::default();
+    let effective_triple = match req.target {
+        BuildTarget::WindowsX86_64Msvc => "x86_64-pc-windows-msvc",
+        _ => req.target_triple.unwrap_or(default_opts.native_triple.as_str()),
+    };
+    let is_cross_target = slime_llvm::driver::is_cross_triple(effective_triple);
     let mut resolved_cpu_info: Option<slime_llvm::ResolvedCpu> = None;
     let mut costs = crate::specializations::BuildCosts::default();
     let compute = req.emit_compute.then(|| {
@@ -2695,7 +2703,7 @@ fn build(req: BuildRequest<'_>) -> Result<i32, CompileError> {
                 &mut artifacts,
             )?
         }
-        (BuildTarget::WindowsX86_64Msvc, _, _) => {
+        (BuildTarget::WindowsX86_64Msvc, true, _) => {
             export_aliases.extend(wasm_exports.into_iter().map(|name| (name.clone(), name)));
             build_windows_msvc_cartridge(
                 &stem,
@@ -2721,6 +2729,7 @@ fn build(req: BuildRequest<'_>) -> Result<i32, CompileError> {
                 target_cpu: req.target_cpu,
                 opt_level: opt,
                 profile: mir_profile,
+                native_triple: effective_triple.to_owned(),
                 export_aliases,
                 simd128,
                 ..CodegenOptions::default()
@@ -2790,6 +2799,9 @@ fn build(req: BuildRequest<'_>) -> Result<i32, CompileError> {
                         .map_err(|e| format!("failed to write {}: {e}", ll.display()))?;
                     let obj_out = out_dir.join(format!("lib{stem}.o"));
                     let mut clang_cmd = ProcessCommand::new("clang");
+                    if is_cross_target {
+                        clang_cmd.args(["-target", &opts.native_triple]);
+                    }
                     if let Some(flag) = opts.target_cpu.clang_flag(&opts.native_triple) {
                         clang_cmd.arg(flag);
                     }
@@ -2958,7 +2970,10 @@ fn build(req: BuildRequest<'_>) -> Result<i32, CompileError> {
             artifacts.push(bin_out.display().to_string());
             bin_out
         }
-        (BuildTarget::Native, false, false) => {
+        (BuildTarget::WindowsX86_64Msvc, false, true) => {
+            return Err("--window requires --target native".to_owned().into());
+        }
+        (BuildTarget::Native | BuildTarget::WindowsX86_64Msvc, false, false) => {
             // The C shim calls the language entry point even when the
             // module also defines explicitly named foreign exports.
             if mir.func_by_name("main").is_some() {
@@ -2969,13 +2984,19 @@ fn build(req: BuildRequest<'_>) -> Result<i32, CompileError> {
                 target_cpu: req.target_cpu,
                 opt_level: opt,
                 profile: mir_profile,
+                native_triple: effective_triple.to_owned(),
                 wasm_exports,
                 export_aliases,
                 app_adapter,
                 ..CodegenOptions::default()
             };
             let emitted = emit_build(&opts)?;
-            let bin_out = out_dir.join(&stem);
+            let exe_name = if slime_llvm::driver::is_windows_triple(effective_triple) {
+                format!("{stem}.exe")
+            } else {
+                stem.clone()
+            };
+            let bin_out = out_dir.join(&exe_name);
 
             let cli_main = pkg_dir_opt
                 .as_ref()
@@ -3012,6 +3033,9 @@ fn build(req: BuildRequest<'_>) -> Result<i32, CompileError> {
                 fs::write(&ll, &ir_final)
                     .map_err(|e| format!("failed to write {}: {e}", ll.display()))?;
                 let mut cmd = ProcessCommand::new("clang");
+                if is_cross_target {
+                    cmd.args(["-target", &opts.native_triple]);
+                }
                 if req.debug { cmd.arg("-g"); }
                 if let Some(flag) = opts.target_cpu.clang_flag(&opts.native_triple) {
                     cmd.arg(flag);
@@ -3022,7 +3046,12 @@ fn build(req: BuildRequest<'_>) -> Result<i32, CompileError> {
                     .arg(format!("-I{}", rt_dir.join("slime-rt-c").display()));
                 let cr_dir = out_dir.join(".slime_cr_tmp");
                 let _ = fs::create_dir_all(&cr_dir);
-                let cr_objs = slime_llvm::compile_cr_math_objects(&cr_dir, &ir_final, None, &[])
+                let cr_objs = slime_llvm::compile_cr_math_objects(
+                    &cr_dir,
+                    &ir_final,
+                    is_cross_target.then_some(opts.native_triple.as_str()),
+                    &[],
+                )
                     .map_err(|e| {
                         let _ = fs::remove_dir_all(&cr_dir);
                         e.to_string()
@@ -3119,7 +3148,7 @@ fn build(req: BuildRequest<'_>) -> Result<i32, CompileError> {
                     (emitted.llvm_ir, "int main(void) { return 0; }\n".to_owned())
                 };
                 let harness = inject_native_runtime_init(harness, &ir_for_link, req.record);
-                let published = publication.as_ref().expect("native staging directory").root().join(&stem);
+                let published = publication.as_ref().expect("native staging directory").root().join(&exe_name);
                 let compiled = compile_native_with_units(
                     &ir_for_link, &bin_out, &opts, Some(&harness), req.record, &pkg_links, &published,
                     units.as_ref().map(|u| u as &dyn NativeUnits),
@@ -3209,12 +3238,11 @@ fn build(req: BuildRequest<'_>) -> Result<i32, CompileError> {
             .map(|a| format!("\"{}\"", json_escape(a)))
             .collect::<Vec<_>>()
             .join(",");
-        let default_cpu = CodegenOptions::default();
         let cpu_info = resolved_cpu_info.unwrap_or_else(|| {
             slime_llvm::resolve_target_cpu(
                 if is_web { Target::Wasm32 } else { Target::Native },
                 if is_web { slime_llvm::TargetCpu::Generic } else { req.target_cpu },
-                if is_web { "wasm32-unknown-unknown" } else { default_cpu.native_triple.as_str() },
+                if is_web { "wasm32-unknown-unknown" } else { effective_triple },
                 simd128,
             )
         });

@@ -317,15 +317,16 @@ impl<'a> InteropLowerer<'a> {
             if let Some(pos) = self.module.handles.iter().position(|h| h.name == name) {
                 return AbiType::Handle(slime_interop::HandleId(pos));
             }
+            let c_name = slime_interop::c_symbol_name(&name).into_owned();
             let hid = self.module.add_handle(slime_interop::OpaqueHandle {
-                destroy_symbol: format!("slime_{}_destroy", name.to_lowercase()),
+                destroy_symbol: format!("slime_{}_destroy", c_name.to_lowercase()),
                 name,
                 doc: None,
             });
             let handle = &self.module.handles[hid.0];
-            self.module.c_name_spans.insert(("C/C++ reserved handle", handle.name.clone()), sdef.span);
+            self.module.c_name_spans.insert(("C/C++ reserved handle", c_name.clone()), sdef.span);
             self.module.c_name_spans.insert(("C/C++ reserved destructor", handle.destroy_symbol.clone()), sdef.span);
-            self.module.c_name_spans.insert(("C/C++ emitted identifier", handle.name.clone()), sdef.span);
+            self.module.c_name_spans.insert(("C/C++ emitted identifier", c_name), sdef.span);
             self.module.c_name_spans.insert(("C/C++ emitted identifier", handle.destroy_symbol.clone()), sdef.span);
             return AbiType::Handle(hid);
         }
@@ -336,8 +337,9 @@ impl<'a> InteropLowerer<'a> {
             doc: None,
         });
         self.struct_map.insert(def_id, placeholder);
-        self.module.c_name_spans.insert(("C/C++ reserved type", sdef.name.clone()), sdef.span);
-        self.module.c_name_spans.insert(("C/C++ emitted identifier", sdef.name.clone()), sdef.span);
+        let c_name = slime_interop::c_symbol_name(&sdef.name).into_owned();
+        self.module.c_name_spans.insert(("C/C++ reserved type", c_name.clone()), sdef.span);
+        self.module.c_name_spans.insert(("C/C++ emitted identifier", c_name), sdef.span);
         self.visiting.insert(def_id);
         let mut fields = Vec::new();
         for f in &sdef.fields {
@@ -365,17 +367,18 @@ impl<'a> InteropLowerer<'a> {
             doc: None,
         });
         self.enum_map.insert(def_id, placeholder);
-        self.module.c_name_spans.insert(("C/C++ reserved enum", edef.name.clone()), edef.span);
-        self.module.c_name_spans.insert(("C/C++ emitted identifier", edef.name.clone()), edef.span);
+        let e_c_name = slime_interop::c_symbol_name(&edef.name).into_owned();
+        self.module.c_name_spans.insert(("C/C++ reserved enum", e_c_name.clone()), edef.span);
+        self.module.c_name_spans.insert(("C/C++ emitted identifier", e_c_name.clone()), edef.span);
         let mut variants = Vec::new();
         for (idx, v) in edef.variants.iter().enumerate() {
             let c_name = if matches!(&v.kind, HirVariantKind::Unit) {
-                format!("{}_{}", edef.name, v.name)
+                format!("{e_c_name}_{}", v.name)
             } else {
                 v.name.clone()
             };
             self.module.c_name_spans.insert(("C/C++ reserved variant", c_name), v.span);
-            self.module.c_name_spans.insert(("C/C++ emitted identifier", format!("{}_{}", edef.name, v.name)), v.span);
+            self.module.c_name_spans.insert(("C/C++ emitted identifier", format!("{e_c_name}_{}", v.name)), v.span);
             let payload = match &v.kind {
                 HirVariantKind::Unit => None,
                 HirVariantKind::Tuple(ts) if ts.len() == 1 => {

@@ -86,6 +86,17 @@ pub struct CodegenOptions {
     pub app_adapter: Option<AppAdapterSpec>,
 }
 
+/// Canonical default LLVM triple for the current host platform.
+pub fn host_triple() -> &'static str {
+    match (std::env::consts::ARCH, std::env::consts::OS) {
+        ("aarch64", "macos") => "arm64-apple-darwin",
+        ("aarch64", "linux") => "aarch64-unknown-linux-gnu",
+        ("x86_64", "macos") => "x86_64-apple-darwin",
+        ("x86_64", "windows") => "x86_64-pc-windows-msvc",
+        _ => "x86_64-pc-linux-gnu",
+    }
+}
+
 impl Default for CodegenOptions {
     fn default() -> Self {
         Self {
@@ -97,13 +108,7 @@ impl Default for CodegenOptions {
             tree_shake: true,
             strip_wasm: true,
             host_allocator: false,
-            native_triple: match (std::env::consts::ARCH, std::env::consts::OS) {
-                ("aarch64", "macos") => "arm64-apple-darwin",
-                ("aarch64", "linux") => "aarch64-unknown-linux-gnu",
-                ("x86_64", "macos") => "x86_64-apple-darwin",
-                ("x86_64", "windows") => "x86_64-pc-windows-msvc",
-                _ => "x86_64-pc-linux-gnu",
-            }.to_string(),
+            native_triple: host_triple().to_string(),
             wasm_exports: Vec::new(),
             export_aliases: Vec::new(),
             profile: BuildProfile::Dev,

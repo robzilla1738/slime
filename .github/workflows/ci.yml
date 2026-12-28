@@ -719,3 +719,46 @@ jobs:
           cl.exe /nologo /std:c11 /W4 /WX /Itarget/msvc-cartridge /c `
             target/msvc-cartridge/abi_probe.c /Fotarget/msvc-cartridge/probe_msvc.obj
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  cross-targets:
+    name: Cross-compile (Linux x86-64, Linux arm64, Windows x86-64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install LLVM 23 and cross toolchains
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binutils build-essential curl gnupg lsb-release \
+            gcc-aarch64-linux-gnu gcc-mingw-w64-x86-64
+          CODENAME="$(lsb_release -cs)"
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/llvm-23.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-23.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-23 main" | sudo tee /etc/apt/sources.list.d/llvm-23.list
+          sudo apt-get update
+          sudo apt-get install -y llvm-23 clang-23 lld-23 libclang-rt-23-dev
+          echo "/usr/lib/llvm-23/bin" >> "$GITHUB_PATH"
+      - name: Build slime-cli
+        run: cargo build --release --locked -p slime-cli
+      - name: Verify cross-compile test and all 3 targets
+        run: |
+          set -euo pipefail
+          cargo test --release --locked -p slime-cli --test ticket24_cross_compile
+          work="$(mktemp -d "$RUNNER_TEMP/slime-cross.XXXXXX")"
+          trap 'rm -rf "$work"' EXIT
+          cat > "$work/app.slime" <<'EOF'
+          fn to_i32_checked(x: f32) -> i32 { x.trunc_i32() }
+          fn to_i64_checked(y: f64) -> i64 { y.trunc_i64() }
+          fn main() -> i32 {
+              let a = to_i32_checked(40.7)
+              let b = to_i64_checked(2.9)
+              if a + b.to_i32() == 42 { 0 } else { 1 }
+          }
+          EOF
+          target/release/slime build "$work/app.slime" --target native --target-triple x86_64-unknown-linux-gnu --release --out "$work/x64"
+          "$work/x64/app"
+          target/release/slime build "$work/app.slime" --target native --target-triple aarch64-unknown-linux-gnu --release --emit-llvm --out "$work/arm64"
+          file "$work/arm64/app" | grep -q "ARM aarch64"
+          ! grep -q "llvm\.x86\." "$work/arm64/app.ll"
+          grep -q "llvm\.fptosi\.sat\." "$work/arm64/app.ll"
+          target/release/slime build "$work/app.slime" --target native --target-triple x86_64-pc-windows-gnu --release --out "$work/win"
+          file "$work/win/app.exe" | grep -q "PE32+"

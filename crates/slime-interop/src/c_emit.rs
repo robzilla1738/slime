@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use crate::abi::{AbiEnum, AbiError, AbiType, ExportModule, LayoutContext, TargetAbi};
+use crate::abi::{c_symbol_name, AbiEnum, AbiError, AbiType, ExportModule, LayoutContext, TargetAbi};
 
 /// Configuration options for [`emit_c_header`].
 #[derive(Debug, Clone)]
@@ -133,10 +133,11 @@ fn emit_header(
 
     // 1. Opaque owned handles.
     for (id, h) in module.handles.iter().enumerate() {
+        let h_name = c_symbol_name(&h.name);
         if let Some(doc) = &h.doc {
             let _ = writeln!(out, "/* {} */", c_comment(doc));
         }
-        let _ = writeln!(out, "typedef struct {} {{", h.name);
+        let _ = writeln!(out, "typedef struct {h_name} {{");
         let (size, align) = if let Some(&(size, align)) = handles.get(id) {
             let _ = writeln!(out, "    /* Unique owner. Do not copy. Destroy or transfer exactly once. */");
             let _ = writeln!(out, "#ifdef __cplusplus");
@@ -150,9 +151,9 @@ fn emit_header(
             let _ = writeln!(out, "    uint32_t id;");
             (4, 4)
         };
-        let _ = writeln!(out, "}} {};", h.name);
+        let _ = writeln!(out, "}} {h_name};");
         if options.emit_static_asserts {
-            emit_assert_size_align(&mut out, &h.name, size, align);
+            emit_assert_size_align(&mut out, &h_name, size, align);
         }
         let _ = writeln!(out);
     }
@@ -167,11 +168,13 @@ fn emit_header(
     // 2b. Forward-declare structs and tagged enums so pointer-based slice structs
     // can precede structs that embed slice fields (including self-referential slices).
     for s in &module.structs {
-        let _ = writeln!(out, "typedef struct {} {};", s.name, s.name);
+        let s_name = c_symbol_name(&s.name);
+        let _ = writeln!(out, "typedef struct {s_name} {s_name};");
     }
     for e in &module.enums {
         if !e.is_unit_only() {
-            let _ = writeln!(out, "typedef struct {} {};", e.name, e.name);
+            let e_name = c_symbol_name(&e.name);
+            let _ = writeln!(out, "typedef struct {e_name} {e_name};");
         }
     }
     if !module.structs.is_empty() || module.enums.iter().any(|e| !e.is_unit_only()) {
@@ -264,13 +267,13 @@ fn emit_header(
         .collect();
     for h in &module.handles {
         if !declared_syms.contains(h.destroy_symbol.as_str()) {
+            let h_name = c_symbol_name(&h.name);
             let _ = writeln!(
                 out,
-                "/* Release resources owned by `{}`. */",
-                h.name
+                "/* Release resources owned by `{h_name}`. */",
             );
             let ptr = if native_records { "*" } else { "" };
-            let _ = writeln!(out, "void {}({} {ptr}handle);", h.destroy_symbol, h.name);
+            let _ = writeln!(out, "void {}({h_name} {ptr}handle);", h.destroy_symbol);
             let _ = writeln!(out);
         }
     }
@@ -337,23 +340,26 @@ pub fn validate_c_names(module: &ExportModule) -> Result<(), AbiError> {
         }
     };
     for record in &module.structs {
-        check("C/C++ reserved type", &record.name, true)?;
+        let name = c_symbol_name(&record.name);
+        check("C/C++ reserved type", &name, true)?;
         for field in &record.fields {
             check("C/C++ reserved field", &field.name, false)?;
         }
     }
     for enumeration in &module.enums {
-        check("C/C++ reserved enum", &enumeration.name, true)?;
+        let e_name = c_symbol_name(&enumeration.name);
+        check("C/C++ reserved enum", &e_name, true)?;
         for variant in &enumeration.variants {
             if variant.payload.is_none() {
-                check("C/C++ reserved variant", &format!("{}_{}", enumeration.name, variant.name), true)?;
+                check("C/C++ reserved variant", &format!("{e_name}_{}", variant.name), true)?;
             } else {
                 check("C/C++ reserved variant", &variant.name, false)?;
             }
         }
     }
     for handle in &module.handles {
-        check("C/C++ reserved handle", &handle.name, true)?;
+        let h_name = c_symbol_name(&handle.name);
+        check("C/C++ reserved handle", &h_name, true)?;
         check("C/C++ reserved destructor", &handle.destroy_symbol, true)?;
     }
     for function in &module.functions {
@@ -390,14 +396,15 @@ pub fn validate_c_names(module: &ExportModule) -> Result<(), AbiError> {
             Ok(())
         }
     };
-    for record in &module.structs { add(record.name.clone())?; }
+    for record in &module.structs { add(c_symbol_name(&record.name).into_owned())?; }
     for enumeration in &module.enums {
-        add(enumeration.name.clone())?;
+        let e_name = c_symbol_name(&enumeration.name);
+        add(e_name.clone().into_owned())?;
         for variant in &enumeration.variants {
-            add(format!("{}_{}", enumeration.name, variant.name))?;
+            add(format!("{e_name}_{}", variant.name))?;
         }
     }
-    for handle in &module.handles { add(handle.name.clone())?; }
+    for handle in &module.handles { add(c_symbol_name(&handle.name).into_owned())?; }
     for (elem, mutable) in collect_slice_types(module) {
         let name = format!("Slime{}", module.mangle_type_name(&AbiType::Slice { elem: Box::new(elem), mutable }));
         add(name.clone())?;
@@ -477,18 +484,19 @@ fn emit_core_runtime_defs(out: &mut String) {
 }
 
 fn emit_unit_enum(out: &mut String, e: &AbiEnum, static_asserts: bool) {
+    let e_name = c_symbol_name(&e.name);
     if let Some(doc) = &e.doc {
         let _ = writeln!(out, "/* {} */", c_comment(doc));
     }
-    let _ = writeln!(out, "typedef int32_t {};", e.name);
+    let _ = writeln!(out, "typedef int32_t {e_name};");
     let _ = writeln!(out, "enum {{");
     for (i, v) in e.variants.iter().enumerate() {
         let comma = if i + 1 < e.variants.len() { "," } else { "" };
-        let _ = writeln!(out, "    {}_{} = {}{comma}", e.name, v.name, v.tag);
+        let _ = writeln!(out, "    {e_name}_{} = {}{comma}", v.name, v.tag);
     }
     let _ = writeln!(out, "}};");
     if static_asserts {
-        emit_assert_size_align(out, &e.name, 4, 4);
+        emit_assert_size_align(out, &e_name, 4, 4);
     }
     let _ = writeln!(out);
 }
@@ -505,13 +513,14 @@ fn emit_struct_deps(
         return Ok(());
     }
     let s = &module.structs[idx];
+    let s_name = c_symbol_name(&s.name);
     for f in &s.fields {
         emit_type_deps(layouts, &f.ty, options, emitted, out)?;
     }
     if let Some(doc) = &s.doc {
         let _ = writeln!(out, "/* {} */", c_comment(doc));
     }
-    let _ = writeln!(out, "typedef struct {} {{", s.name);
+    let _ = writeln!(out, "typedef struct {s_name} {{");
     for f in &s.fields {
         if let Some(doc) = &f.doc {
             let _ = writeln!(out, "    /* {} */", c_comment(doc));
@@ -524,15 +533,15 @@ fn emit_struct_deps(
         }
         let _ = writeln!(out, "    {} {name};", c_type_name(module, field));
     }
-    let _ = writeln!(out, "}} {};", s.name);
+    let _ = writeln!(out, "}} {s_name};");
     if options.emit_static_asserts {
         let l = layouts.of(&AbiType::Struct(crate::abi::StructId(idx)), options.target);
-        emit_assert_size_align(out, &s.name, l.size, l.align);
+        emit_assert_size_align(out, &s_name, l.size, l.align);
         for fl in &l.fields {
             let _ = writeln!(
                 out,
-                "SLIME_ABI_STATIC_ASSERT(offsetof({}, {}) == {}, \"{}::{} offset mismatch\");",
-                s.name, fl.name, fl.offset, s.name, fl.name
+                "SLIME_ABI_STATIC_ASSERT(offsetof({s_name}, {}) == {}, \"{s_name}::{} offset mismatch\");",
+                fl.name, fl.offset, fl.name
             );
         }
     }
@@ -552,6 +561,7 @@ fn emit_enum_deps(
         return Ok(());
     }
     let e = &module.enums[idx];
+    let e_name = c_symbol_name(&e.name);
     for v in &e.variants {
         if let Some(payload) = &v.payload {
             emit_type_deps(layouts, payload, options, emitted, out)?;
@@ -560,13 +570,13 @@ fn emit_enum_deps(
     let _ = writeln!(out, "enum {{");
     for (i, v) in e.variants.iter().enumerate() {
         let comma = if i + 1 < e.variants.len() { "," } else { "" };
-        let _ = writeln!(out, "    {}_{} = {}{comma}", e.name, v.name, v.tag);
+        let _ = writeln!(out, "    {e_name}_{} = {}{comma}", v.name, v.tag);
     }
     let _ = writeln!(out, "}};");
     if let Some(doc) = &e.doc {
         let _ = writeln!(out, "/* {} */", c_comment(doc));
     }
-    let _ = writeln!(out, "typedef struct {} {{", e.name);
+    let _ = writeln!(out, "typedef struct {e_name} {{");
     let _ = writeln!(out, "    int32_t tag;");
     let _ = writeln!(out, "    union {{");
     for v in &e.variants {
@@ -575,15 +585,15 @@ fn emit_enum_deps(
         }
     }
     let _ = writeln!(out, "    }} payload;");
-    let _ = writeln!(out, "}} {};", e.name);
+    let _ = writeln!(out, "}} {e_name};");
     if options.emit_static_asserts {
         let l = layouts.of(&AbiType::Enum(crate::abi::EnumId(idx)), options.target);
-        emit_assert_size_align(out, &e.name, l.size, l.align);
+        emit_assert_size_align(out, &e_name, l.size, l.align);
         if let Some(poff) = l.payload_offset {
             let _ = writeln!(
                 out,
-                "SLIME_ABI_STATIC_ASSERT(offsetof({}, payload) == {}, \"{} payload offset mismatch\");",
-                e.name, poff, e.name
+                "SLIME_ABI_STATIC_ASSERT(offsetof({e_name}, payload) == {}, \"{e_name} payload offset mismatch\");",
+                poff
             );
         }
     }
@@ -752,9 +762,9 @@ pub fn c_type_name(module: &ExportModule, ty: &AbiType) -> String {
         AbiType::Mat4 => "SlimeMat4".to_string(),
         AbiType::Str => "SlimeStr".to_string(),
         AbiType::Slice { .. } => format!("Slime{}", module.mangle_type_name(ty)),
-        AbiType::Struct(id) => module.structs[id.0].name.clone(),
-        AbiType::Enum(id) => module.enums[id.0].name.clone(),
-        AbiType::Handle(id) => module.handles[id.0].name.clone(),
+        AbiType::Struct(id) => c_symbol_name(&module.structs[id.0].name).into_owned(),
+        AbiType::Enum(id) => c_symbol_name(&module.enums[id.0].name).into_owned(),
+        AbiType::Handle(id) => c_symbol_name(&module.handles[id.0].name).into_owned(),
         AbiType::Array(_, _) | AbiType::Tuple(_) | AbiType::Option(_) | AbiType::Result { .. } => {
             format!("Slime{}", module.mangle_type_name(ty))
         }

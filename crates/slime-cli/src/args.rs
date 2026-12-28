@@ -201,6 +201,7 @@ pub enum Command {
         opt: Option<slime_llvm::OptLevel>,
         codegen_units: usize,
         target_cpu: slime_llvm::TargetCpu,
+        target_triple: Option<String>,
         simd128: Option<bool>,
         host_allocator: bool,
         /// Emit native DWARF or a WebAssembly source map.
@@ -1037,6 +1038,7 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
     let mut codegen_units = None;
     let mut auto_units = false;
     let mut target_cpu = None;
+    let mut target_triple: Option<String> = None;
     let mut simd128 = None;
     let mut host_allocator = false;
     let mut debug = false;
@@ -1097,6 +1099,16 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
             "--target-cpu" => {
                 let value = next_arg(args, &mut i, "--target-cpu")?;
                 target_cpu = Some(slime_llvm::TargetCpu::parse(&value).map_err(|e| e.message)?);
+            }
+            "--target-triple" => {
+                let value = next_arg(args, &mut i, "--target-triple")?;
+                if value.is_empty()
+                    || !value.contains('-')
+                    || !value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                {
+                    return Err(format!("invalid target triple `{value}`"));
+                }
+                target_triple = Some(value);
             }
             "--simd128" => simd128 = Some(true),
             "--no-simd128" => simd128 = Some(false),
@@ -1177,6 +1189,18 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
         return Err("--target-cpu is only supported on native targets (use --simd128 for web)".into());
     }
     let target_cpu = target_cpu.unwrap_or_default();
+    if window && target != BuildTarget::Native {
+        return Err("--window requires --target native".into());
+    }
+    if let Some(ref triple) = target_triple {
+        if target != BuildTarget::Native {
+            return Err("--target-triple requires --target native".into());
+        }
+        if window && slime_llvm::driver::is_cross_triple(triple) {
+            return Err("--window requires the host target triple".into());
+        }
+        target_cpu.validate_for_triple(triple).map_err(|e| e.message)?;
+    }
     if native_map && target == BuildTarget::WindowsX86_64Msvc
         && !matches!(target_cpu, slime_llvm::TargetCpu::Generic | slime_llvm::TargetCpu::X86_64V3)
     {
@@ -1228,6 +1252,7 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
         opt,
         codegen_units,
         target_cpu,
+        target_triple,
         simd128,
         host_allocator,
         file: file.ok_or_else(|| "missing <file|pkg> for `slime build`".to_owned())?,
@@ -1822,7 +1847,7 @@ Commands:
                                                  --reuse accepts eligible local VM passes
   build <file|pkg> [--target native|web|web-worklet|clap|c|swift|rust|windows-x86_64-msvc] [--lib] [--window]
                    [--release|--dev] [--debug] [--no-strip] [--opt size|speed] [--codegen-units auto|N]
-                   [--target-cpu generic|x86-64-v3|apple-m1|native]
+                   [--target-cpu generic|x86-64-v3|apple-m1|native] [--target-triple TRIPLE]
                    [--simd128|--no-simd128 (web|web-worklet)] [--simd128 (native|c|windows-x86_64-msvc with --emit-compute)]
                    [--host-allocator (web)] [--record-runtime] [--fault-inject] [--locked] [--offline] [--emit-iface] [--reuse] [--out DIR]
                    [--emit-llvm] [--emit-shaders [--emit-glsl-es]] [--emit-compute] [--bundle-html] [--budget-bytes N]
