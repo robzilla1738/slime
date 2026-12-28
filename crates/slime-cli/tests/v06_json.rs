@@ -81,16 +81,6 @@ fn reflection_checks_enum_identity_and_optional_loan_lifetime() {
             "enum A { One, Two }\nenum B { Red, Green }\npub fn main() { comptime for v in A.variants { assert v.matches(B.Red) } }",
         ),
         (
-            "E0318",
-            r#"use std.serde.{json_decode_struct}
-            struct Line { qty: u32 }
-            struct Order { lines: Vec<Line> }
-            pub fn main() {
-                let mut order = Order { lines: Vec.new() }
-                let _ = json_decode_struct("{}", mut order)
-            }"#,
-        ),
-        (
             "E0404",
             r#"pub fn main() {
                 let mut saved = Some(String.from("old"))

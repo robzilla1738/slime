@@ -4245,15 +4245,15 @@ impl<'a> Checker<'a> {
                 _ => Ty::Error,
             },
             Ty::ComptimeField => match field {
-                "name" | "ty" | "element_ty" => Ty::Str,
+                "name" | "ty" | "element_ty" | "key_ty" => Ty::Str,
                 "index" => Ty::Int(IntTy::Usize),
                 "attrs" => Ty::Slice(Box::new(Ty::Str)),
-                "is_copy" | "is_struct" | "is_enum" | "is_option" | "is_vector" | "is_array" => Ty::Bool,
+                "is_copy" | "is_struct" | "is_enum" | "is_option" | "is_vector" | "is_array" | "is_map" => Ty::Bool,
                 _ => {
                     self.diagnostics.push(
                         Diagnostic::error(format!("comptime field descriptor has no property `{field}`"))
                             .with_code("E0306")
-                            .with_primary(field_span, "expected `name`, `ty`, `element_ty`, `index`, `attrs`, `is_copy`, `is_struct`, `is_enum`, `is_option`, `is_vector`, or `is_array`"),
+                            .with_primary(field_span, "expected `name`, `ty`, `element_ty`, `key_ty`, `index`, `attrs`, `is_copy`, `is_struct`, `is_enum`, `is_option`, `is_vector`, `is_array`, or `is_map`"),
                     );
                     Ty::Error
                 }
@@ -5289,6 +5289,18 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
+        }
+        if resolved == Ty::ComptimeField && method == "make_default" {
+            if !args.is_empty() || type_args.len() != 1 {
+                self.diagnostics.push(
+                    Diagnostic::error("`make_default` on a comptime field expects one type argument and no runtime arguments (e.g. `f.make_default.<T>()`)")
+                        .with_code("E0309")
+                        .with_primary(call_span, "expected `.make_default.<T>()`"),
+                );
+                return Ty::Error;
+            }
+            let target = self.lower_hir_type(&type_args[0]);
+            return Ty::Option(Box::new(target));
         }
         if let Ty::ComptimeField | Ty::ComptimeVariant = resolved {
             if method == "has_attr" && args.len() == 1 {

@@ -7,9 +7,11 @@ pub(super) const COMPTIME_FUEL: usize = 1024;
 #[derive(Clone, Debug)]
 pub(super) enum ComptimeValue {
     Field {
+        ty: Ty,
         name: String,
         ty_name: String,
         element_ty: String,
+        key_ty: String,
         index: usize,
         variant_index: Option<u32>,
         attrs: Vec<String>,
@@ -19,6 +21,7 @@ pub(super) enum ComptimeValue {
         is_option: bool,
         is_vector: bool,
         is_array: bool,
+        is_map: bool,
     },
     Variant {
         ty: Ty,
@@ -261,6 +264,9 @@ impl MirLowerCtx<'_> {
             (ComptimeValue::Field { element_ty, .. }, "element_ty") => {
                 Some(bc.value(text_type(), Rvalue::StaticBytes(element_ty.into_bytes()), span))
             }
+            (ComptimeValue::Field { key_ty, .. }, "key_ty") => {
+                Some(bc.value(text_type(), Rvalue::StaticBytes(key_ty.into_bytes()), span))
+            }
             (ComptimeValue::Field { ty_name, .. }, "ty") => {
                 Some(bc.value(text_type(), Rvalue::StaticBytes(ty_name.into_bytes()), span))
             }
@@ -275,6 +281,7 @@ impl MirLowerCtx<'_> {
             (ComptimeValue::Field { is_option, .. }, "is_option") => Some(Operand::Const(ConstValue::Bool(is_option))),
             (ComptimeValue::Field { is_vector, .. }, "is_vector") => Some(Operand::Const(ConstValue::Bool(is_vector))),
             (ComptimeValue::Field { is_array, .. }, "is_array") => Some(Operand::Const(ConstValue::Bool(is_array))),
+            (ComptimeValue::Field { is_map, .. }, "is_map") => Some(Operand::Const(ConstValue::Bool(is_map))),
             (ComptimeValue::Variant { is_struct, .. }, "is_struct") => Some(Operand::Const(ConstValue::Bool(is_struct))),
             (ComptimeValue::Variant { is_tuple, .. }, "is_tuple") => Some(Operand::Const(ConstValue::Bool(is_tuple))),
             (ComptimeValue::Field { attrs, .. }, "attrs") => {
@@ -449,6 +456,55 @@ impl MirLowerCtx<'_> {
         }
     }
 
+    pub(super) fn comptime_field_method(
+        &mut self,
+        bc: &mut BodyCtx,
+        base: &HirExpr,
+        method: &str,
+        args: &[HirCallArg],
+        call_hir_id: HirId,
+        span: MirSpan,
+    ) -> Option<Operand> {
+        if method != "make_default" || !args.is_empty() {
+            return None;
+        }
+        let HirExprKind::Path { res: Resolution::Local(lid), .. } = &base.kind else {
+            return None;
+        };
+        let ComptimeValue::Field { ty, .. } = self.comptime_bindings.get(lid)?.clone() else {
+            return None;
+        };
+        let concrete_field = slime_check::ty::subst_ty(&ty, &self.type_args);
+        let ret_ty = self.check.expr_types.get(&call_hir_id)?;
+        let Ty::Option(target) = slime_check::ty::subst_ty(ret_ty, &self.type_args) else {
+            return None;
+        };
+        let concrete_target = *target;
+        let Type::Enum(option) = self.lower_checked_ty(&Ty::Option(Box::new(concrete_target.clone()))) else {
+            return None;
+        };
+        let mut seen = std::collections::HashSet::new();
+        let built = if concrete_field == concrete_target {
+            self.build_default_operand(bc, &concrete_field, span, &mut seen)
+        } else {
+            None
+        };
+        let (tag, operands) = match built {
+            Some(v) => (1u32, vec![v]),
+            None => (0u32, Vec::new()),
+        };
+        let result = bc.new_temp(Type::Enum(option), span);
+        bc.emit(Statement::Assign {
+            place: Place::local(result),
+            rvalue: Rvalue::Aggregate {
+                kind: AggregateKind::Enum { enum_id: option, variant: tag },
+                operands,
+            },
+            span,
+        });
+        Some(self.read_place_op(&bc.func, Place::local(result)))
+    }
+
     fn make_field_item(
         &self,
         name: String,
@@ -464,16 +520,23 @@ impl MirLowerCtx<'_> {
             ),
             _ => (false, false),
         };
+        let (element_ty, key_ty) = match fty {
+            Ty::VecList(t) | Ty::Option(t) | Ty::Array(t, _) | Ty::Slice(t) => {
+                (t.display(self.hir), String::new())
+            }
+            Ty::Map(k, v) => (v.display(self.hir), k.display(self.hir)),
+            _ => (String::new(), String::new()),
+        };
         ComptimeValue::Field {
+            ty: fty.clone(),
             name,
             ty_name: fty.display(self.hir),
-            element_ty: match fty {
-                Ty::VecList(t) | Ty::Option(t) | Ty::Array(t, _) | Ty::Slice(t) => t.display(self.hir),
-                _ => String::new(),
-            },
+            element_ty,
+            key_ty,
             is_option: matches!(fty, Ty::Option(_)),
             is_vector: matches!(fty, Ty::VecList(_)),
             is_array: matches!(fty, Ty::Array(..)),
+            is_map: matches!(fty, Ty::Map(..)),
             is_copy: fty.is_copy(self.hir),
             is_struct,
             is_enum,
@@ -507,6 +570,7 @@ impl MirLowerCtx<'_> {
                 _ => None,
             },
             Ty::Str => Some(bc.value(text_type(), Rvalue::StaticBytes(Vec::new()), span)),
+            Ty::Map(..) => Some(self.collection_new(bc, &concrete, "new", &[], span)),
             Ty::String | Ty::VecList(_) => {
                 let (etid, table_id) = self.buffer_type(&concrete);
                 let tmp = bc.new_temp(Type::Table(etid), span);
@@ -857,6 +921,7 @@ impl MirLowerCtx<'_> {
                     (ComptimeValue::Field { is_option, .. }, "is_option") => Some(*is_option),
                     (ComptimeValue::Field { is_vector, .. }, "is_vector") => Some(*is_vector),
                     (ComptimeValue::Field { is_array, .. }, "is_array") => Some(*is_array),
+                    (ComptimeValue::Field { is_map, .. }, "is_map") => Some(*is_map),
                     (ComptimeValue::Variant { is_struct, .. }, "is_struct") => Some(*is_struct),
                     (ComptimeValue::Variant { is_tuple, .. }, "is_tuple") => Some(*is_tuple),
                     _ => None,

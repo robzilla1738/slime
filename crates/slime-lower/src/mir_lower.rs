@@ -5331,7 +5331,13 @@ impl<'a> MirLowerCtx<'a> {
                 bc.emit(Statement::Assign { place: Place::local(tmp), rvalue: Rvalue::Use(value), span });
                 Place::local(tmp)
             });
-            let source = match self.check.expr_types.get(&iter.id).cloned().unwrap_or(Ty::Unit) {
+            let source = match self
+                .check
+                .expr_types
+                .get(&iter.id)
+                .map(|t| slime_check::ty::subst_ty(t, &self.type_args))
+                .unwrap_or(Ty::Unit)
+            {
                 Ty::View(inner) | Ty::MutView(inner) => *inner,
                 other => other,
             };
@@ -6441,13 +6447,25 @@ impl<'a> MirLowerCtx<'a> {
                 if let Some(actual) = actual {
                     let declared = slime_check::resolve_hir_type(self.hir, declared);
                     let (mut param, mut field) = (&declared, &actual);
-                    while let (Ty::VecList(p), Ty::VecList(a))
-                        | (Ty::Option(p), Ty::Option(a))
-                        | (Ty::View(p), Ty::View(a))
-                        | (Ty::MutView(p), Ty::MutView(a))
-                        | (Ty::Slice(p), Ty::Array(a, _) | Ty::VecList(a) | Ty::Slice(a)) = (param, field)
-                    {
-                        (param, field) = (p.as_ref(), a.as_ref());
+                    loop {
+                        match (param, field) {
+                            (Ty::VecList(p), Ty::VecList(a))
+                            | (Ty::Option(p), Ty::Option(a))
+                            | (Ty::Slice(p), Ty::Array(a, _) | Ty::VecList(a) | Ty::Slice(a)) => {
+                                (param, field) = (p.as_ref(), a.as_ref());
+                            }
+                            (Ty::View(p), a) | (Ty::MutView(p), a) => {
+                                param = p.as_ref();
+                                field = match a {
+                                    Ty::View(inner) | Ty::MutView(inner) => inner.as_ref(),
+                                    other => other,
+                                };
+                            }
+                            (Ty::Map(pk, p), Ty::Map(ak, a)) if pk == ak => {
+                                (param, field) = (p.as_ref(), a.as_ref());
+                            }
+                            _ => break,
+                        }
                     }
                     if let Ty::TypeParam(index, _) = param {
                         let index = *index as usize;
@@ -6457,7 +6475,7 @@ impl<'a> MirLowerCtx<'a> {
                             }
                         }
                         if let Some(slot) = callee_type_args.get_mut(index) {
-                            if matches!(slot, Ty::Infer(_) | Ty::ComptimeProj) {
+                            if matches!(slot, Ty::Infer(_) | Ty::ComptimeProj | Ty::Error) {
                                 *slot = field.clone();
                             } else if slot != field && *slot != Ty::Error {
                                 self.diagnostics.push(
@@ -6702,6 +6720,9 @@ impl<'a> MirLowerCtx<'a> {
             }
         }
         if let Some(value) = self.comptime_variant_method(bc, base, method, args, span) {
+            return value;
+        }
+        if let Some(value) = self.comptime_field_method(bc, base, method, args, call_hir_id, span) {
             return value;
         }
         if let Some(value) = self.comptime_has_attr(base, method, args) {
