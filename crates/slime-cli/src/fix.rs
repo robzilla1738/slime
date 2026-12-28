@@ -35,6 +35,7 @@ pub(crate) struct FixFileReport {
     #[cfg(test)]
     pub had_suggestions: bool,
     pub applied: Vec<Suggestion>,
+    pub hints: Vec<Suggestion>,
     pub skipped: usize,
     pub edition_edits: usize,
 }
@@ -368,6 +369,13 @@ fn fix_with_checker(
         }
     }
 
+    let hints: Vec<Suggestion> = current_diags
+        .iter()
+        .flat_map(|d| d.suggestions.iter())
+        .filter(|s| !s.is_safe())
+        .cloned()
+        .collect();
+
     FixFileReport {
         file: file_name.to_owned(),
         original: source.to_owned(),
@@ -377,6 +385,7 @@ fn fix_with_checker(
         #[cfg(test)]
         had_suggestions,
         applied,
+        hints,
         skipped,
         edition_edits,
     }
@@ -442,6 +451,12 @@ fn render_human(reports: &[FixFileReport], plan: bool) -> String {
                     r.file, r.errors_after, r.skipped
                 ));
             }
+            for hint in &r.hints {
+                out.push_str(&format!(
+                    "  hint: [{}..{}] {} => {:?} (not applied)\n",
+                    hint.span.start, hint.span.end, hint.message, hint.replacement
+                ));
+            }
             continue;
         }
         let verb = if plan { "plan" } else { "fixed" };
@@ -457,6 +472,12 @@ fn render_human(reports: &[FixFileReport], plan: bool) -> String {
             out.push_str(&format!(
                 "  - [{}..{}] {} => {:?}\n",
                 edit.span.start, edit.span.end, edit.message, edit.replacement
+            ));
+        }
+        for hint in &r.hints {
+            out.push_str(&format!(
+                "  hint: [{}..{}] {} => {:?} (not applied)\n",
+                hint.span.start, hint.span.end, hint.message, hint.replacement
             ));
         }
     }
@@ -674,6 +695,7 @@ mod tests {
         let corpus = build_300_broken_corpus();
         let total = corpus.len();
         let mut with_suggestions = 0usize;
+        let mut deterministic_total = 0usize;
         let mut clean_after_fix = 0usize;
         let mut unfixed_samples = Vec::new();
         let mut no_sugg_samples = Vec::new();
@@ -691,6 +713,15 @@ mod tests {
                 let info: Vec<_> = ds.iter().map(|d| format!("{:?}: {}", d.code, d.message)).collect();
                 no_sugg_samples.push(format!("{name}: {info:?}"));
             }
+            let is_fuzzy_typo = ["e0211_", "e0305_", "e0306_", "e0310_"]
+                .iter()
+                .any(|p| name.starts_with(p));
+            if is_fuzzy_typo {
+                assert_eq!(rep.rewritten, *src, "fuzzy typo {name} must not be auto-rewritten");
+                assert!(!rep.hints.is_empty(), "fuzzy typo {name} should keep its hint");
+                continue;
+            }
+            deterministic_total += 1;
             if rep.errors_after == 0 {
                 clean_after_fix += 1;
             } else if unfixed_samples.len() < 12 {
@@ -699,15 +730,15 @@ mod tests {
         }
 
         let sugg_pct = with_suggestions * 100 / total;
-        let clean_pct = clean_after_fix * 100 / total;
+        let clean_pct = clean_after_fix * 100 / deterministic_total;
         assert!(
             with_suggestions * 10 >= total * 9,
             "suggestions {with_suggestions}/{total} ({sugg_pct}%) < 90%; samples:\n{}",
             no_sugg_samples.join("\n")
         );
         assert!(
-            clean_after_fix * 10 >= total * 8,
-            "clean after fix {clean_after_fix}/{total} ({clean_pct}%) < 80%; samples:\n{}",
+            clean_after_fix >= 196,
+            "clean after fix {clean_after_fix}/{deterministic_total} ({clean_pct}%) < baseline 196 deterministic repairs; samples:\n{}",
             unfixed_samples.join("\n")
         );
     }

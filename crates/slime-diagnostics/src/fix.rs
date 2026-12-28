@@ -141,52 +141,8 @@ pub fn nearest_match<'a>(
     best.map(|(_, c)| c)
 }
 
-/// Finds the closest candidate within `max_dist`, reporting whether it is strictly unique.
-fn unique_nearest_match<'a>(
-    needle: &str,
-    candidates: impl IntoIterator<Item = &'a str>,
-    max_dist: usize,
-) -> Option<(&'a str, usize, bool)> {
-    let mut best: Option<(usize, &'a str)> = None;
-    let mut tied = false;
-    for cand in candidates {
-        if cand == needle || cand.is_empty() {
-            continue;
-        }
-        let d = levenshtein(needle, cand);
-        if d <= max_dist {
-            match best {
-                None => {
-                    best = Some((d, cand));
-                    tied = false;
-                }
-                Some((bd, _)) if d < bd => {
-                    best = Some((d, cand));
-                    tied = false;
-                }
-                Some((bd, bc)) if d == bd && cand != bc => {
-                    tied = true;
-                    if cand < bc {
-                        best = Some((d, cand));
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    best.map(|(d, c)| (c, d, !tied))
-}
-
-fn typo_suggestion(
-    needle: &str,
-    cand: &str,
-    dist: usize,
-    is_unique: bool,
-    message: String,
-    span: Span,
-) -> Suggestion {
-    let safe = cand.eq_ignore_ascii_case(needle) || (is_unique && dist <= 2 && needle.len() >= 4);
-    if safe {
+fn typo_suggestion(needle: &str, cand: &str, message: String, span: Span) -> Suggestion {
+    if cand.eq_ignore_ascii_case(needle) {
         Suggestion::safe(message, span, cand)
     } else {
         Suggestion::needs_review(message, span, cand)
@@ -720,18 +676,17 @@ fn fix_e0200(span: Span, src: &str) -> Vec<Suggestion> {
 }
 
 fn fix_e0201(span: Span, snippet: &str) -> Vec<Suggestion> {
-    let repl = match snippet {
+    let curated = match snippet {
         "vert" | "vs" | "v" => Some("vertex"),
         "frag" | "fs" | "f" | "pixel" => Some("fragment"),
         "comp" | "cs" | "c" => Some("compute"),
-        _ => nearest_match(snippet, ["vertex", "fragment", "compute"], 2),
+        _ => None,
     };
-    if let Some(r) = repl {
-        return vec![Suggestion::safe(
-            format!("use GPU stage `{r}`"),
-            span,
-            r,
-        )];
+    if let Some(r) = curated {
+        return vec![Suggestion::safe(format!("use GPU stage `{r}`"), span, r)];
+    }
+    if let Some(r) = nearest_match(snippet, ["vertex", "fragment", "compute"], 2) {
+        return vec![typo_suggestion(snippet, r, format!("use GPU stage `{r}`"), span)];
     }
     Vec::new()
 }
@@ -759,16 +714,24 @@ fn fix_e0204(span: Span, snippet: &str) -> Vec<Suggestion> {
 }
 
 fn fix_e0205(span: Span, snippet: &str) -> Vec<Suggestion> {
-    let repl = match snippet {
+    let curated = match snippet {
         "ro" | "readonly" | "r" => Some("read"),
         "rw" | "write" | "mut" => Some("read_write"),
-        _ => nearest_match(snippet, ["read", "read_write"], 3),
+        _ => None,
     };
-    if let Some(r) = repl {
+    if let Some(r) = curated {
         return vec![Suggestion::safe(
             format!("use storage access mode `{r}`"),
             span,
             r,
+        )];
+    }
+    if let Some(r) = nearest_match(snippet, ["read", "read_write"], 3) {
+        return vec![typo_suggestion(
+            snippet,
+            r,
+            format!("use storage access mode `{r}`"),
+            span,
         )];
     }
     Vec::new()
@@ -817,7 +780,6 @@ fn fix_e0207(span: Span, snippet: &str) -> Vec<Suggestion> {
 fn fix_e0209(span: Span, snippet: &str) -> Vec<Suggestion> {
     let bare = snippet.trim_start_matches('@').trim_start_matches('!');
     if let Some(m) = nearest_match(bare, KNOWN_ATTRS.iter().copied(), 2) {
-        let dist = levenshtein(bare, m);
         let repl = if snippet.starts_with("@!") {
             format!("@!{m}")
         } else if snippet.starts_with('@') {
@@ -826,7 +788,7 @@ fn fix_e0209(span: Span, snippet: &str) -> Vec<Suggestion> {
             m.to_owned()
         };
         let msg = format!("did you mean `{repl}`?");
-        return vec![if dist == 1 {
+        return vec![if bare.eq_ignore_ascii_case(m) {
             Suggestion::safe(msg, span, repl)
         } else {
             Suggestion::needs_review(msg, span, repl)
@@ -881,9 +843,7 @@ fn fix_e0211(span: Span, file: &SourceFile, msg: &str, ctx: &FixContext) -> Vec<
         .chain(ctx.capabilities.iter().map(String::as_str))
         .chain(KNOWN_TYPES.iter().copied())
         .chain(KNOWN_BUILTINS_CAPS.iter().copied());
-    if let Some((cand, dist, is_unique)) =
-        unique_nearest_match(name, candidates, max_typo_dist(name.len()))
-    {
+    if let Some(cand) = nearest_match(name, candidates, max_typo_dist(name.len())) {
         // When replacing a qualified `a.b`, only replace the final segment span if matched.
         let repl_span = if raw_name.contains('.') {
             let seg_len = name.len() as u32;
@@ -891,14 +851,7 @@ fn fix_e0211(span: Span, file: &SourceFile, msg: &str, ctx: &FixContext) -> Vec<
         } else {
             span
         };
-        return vec![typo_suggestion(
-            name,
-            cand,
-            dist,
-            is_unique,
-            format!("did you mean `{cand}`?"),
-            repl_span,
-        )];
+        return vec![typo_suggestion(name, cand, format!("did you mean `{cand}`?"), repl_span)];
     }
     Vec::new()
 }
@@ -1171,8 +1124,8 @@ fn fix_e0305(span: Span, snippet: &str, msg: &str, ctx: &FixContext) -> Vec<Sugg
     let variant_name = extract_backtick_after(msg, "variant `").map(|v| v.trim_start_matches('.'));
     if let (Some(ename), Some(vname)) = (enum_name, variant_name) {
         if let Some(variants) = ctx.enum_variants.get(ename) {
-            if let Some((m, dist, is_unique)) =
-                unique_nearest_match(vname, variants.iter().map(String::as_str), max_typo_dist(vname.len()))
+            if let Some(m) =
+                nearest_match(vname, variants.iter().map(String::as_str), max_typo_dist(vname.len()))
             {
                 let repl_span = if snippet.ends_with(vname) {
                     Span::new(span.file, span.end.saturating_sub(vname.len() as u32), span.end)
@@ -1182,8 +1135,6 @@ fn fix_e0305(span: Span, snippet: &str, msg: &str, ctx: &FixContext) -> Vec<Sugg
                 return vec![typo_suggestion(
                     vname,
                     m,
-                    dist,
-                    is_unique,
                     format!("did you mean `{ename}.{m}`?"),
                     repl_span,
                 )];
@@ -1228,14 +1179,12 @@ fn fix_e0306(span: Span, snippet: &str, msg: &str, ctx: &FixContext) -> Vec<Sugg
     if let (Some(fname), Some(oname)) = (field_name, owner_name) {
         let base = oname.split('<').next().unwrap_or(oname);
         if let Some(fields) = ctx.struct_fields.get(base) {
-            if let Some((m, dist, is_unique)) =
-                unique_nearest_match(fname, fields.iter().map(String::as_str), max_typo_dist(fname.len()))
+            if let Some(m) =
+                nearest_match(fname, fields.iter().map(String::as_str), max_typo_dist(fname.len()))
             {
                 return vec![typo_suggestion(
                     fname,
                     m,
-                    dist,
-                    is_unique,
                     format!("did you mean field `{m}`?"),
                     span,
                 )];
@@ -1385,17 +1334,8 @@ fn fix_e0310(span: Span, snippet: &str, msg: &str, ctx: &FixContext) -> Vec<Sugg
         }
     }
 
-    if let Some((m, dist, is_unique)) =
-        unique_nearest_match(method, cands, max_typo_dist(method.len()))
-    {
-        return vec![typo_suggestion(
-            method,
-            m,
-            dist,
-            is_unique,
-            format!("did you mean `{m}`?"),
-            span,
-        )];
+    if let Some(m) = nearest_match(method, cands, max_typo_dist(method.len())) {
+        return vec![typo_suggestion(method, m, format!("did you mean `{m}`?"), span)];
     }
     Vec::new()
 }
@@ -2146,5 +2086,143 @@ mod tests {
         );
         let second = synthesize_edition_05_brace_edits(&once, fid);
         assert!(second.is_empty(), "expected idempotent migration, got {second:?}");
+    }
+
+    const ALL_BUILTINS: &[&str] = &[
+        "bool", "i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize",
+        "f32", "f64", "char", "str", "String", "vec2", "vec2f", "vec3", "vec3f", "vec4",
+        "vec4f", "vec2i", "vec3i", "vec4i", "vec2u", "vec3u", "vec4u", "mat2", "mat3", "mat4",
+        "texture2d", "texturecube", "depth_texture2d", "sampler", "comparison_sampler",
+        "dpdx", "dpdy", "fwidth", "fma", "discard", "Range", "Option", "Result", "Vec",
+        "table", "columns", "gpu_buf", "gpu_columns", "Id", "Map", "Set", "StrSpan",
+        "ByteSpan", "StrSpan64", "Owned", "FmtError", "Shared", "Box", "Fn", "FnMut", "FnOnce",
+        "Ptr", "MutPtr", "Secret", "Chan", "RecvState", "SendOwnedResult", "RecvWaitResult",
+        "SendWaitResult", "IoError", "DbError", "FsMeta", "SockAddr", "File", "TcpListener",
+        "TcpStream", "DbConn", "DbStmt", "DbTx", "DbRows", "HttpReq", "WsSession", "WsFrame",
+        "TlsServerCtx", "TlsClientCtx", "TlsStream", "Lock", "AtomicU64", "AtomicBool",
+        "embed", "sql_check", "Tape", "Run", "Branch", "DiffWitness", "TableStats",
+        "CapacityError", "HistoryError", "TapeError", "CheckError", "Some", "None", "Ok",
+        "Err", "Copy", "Eq", "Ord", "Hash", "Default", "Display", "Debug", "Sized",
+        "Gpu", "Window", "Input", "Audio", "Clock", "Fs", "Net", "Random", "Env", "Args",
+        "Db", "Console", "Stdio", "Process", "Http", "Ws", "Tls", "min", "swap", "replace",
+        "max", "clamp", "abs", "sqrt", "sin", "cos", "tan", "atan2", "asin", "acos", "sign",
+        "exp2", "refract", "floor", "fract", "reflect", "ceil", "round", "div_rn", "pow",
+        "exp", "log", "log2", "normalize", "dot", "cross", "lerp", "mix", "smoothstep",
+        "step", "simulate", "replay", "load_tape", "print", "println", "dbg", "fmt_into",
+        "true", "false", "length",
+    ];
+
+    fn one_edit_variants(word: &str) -> Vec<String> {
+        let chars: Vec<char> = word.chars().collect();
+        let mut out = Vec::new();
+        for i in 0..chars.len() {
+            let mut del = chars.clone();
+            del.remove(i);
+            if !del.is_empty() {
+                out.push(del.into_iter().collect());
+            }
+            for ch in ['a', 'x', 'z'] {
+                if chars[i] != ch {
+                    let mut sub = chars.clone();
+                    sub[i] = ch;
+                    out.push(sub.into_iter().collect());
+                }
+            }
+            if i + 1 < chars.len() && chars[i] != chars[i + 1] {
+                let mut swp = chars.clone();
+                swp.swap(i, i + 1);
+                out.push(swp.into_iter().collect());
+            }
+        }
+        for i in 0..=chars.len() {
+            for ch in ['a', 'x'] {
+                let mut ins = chars.clone();
+                ins.insert(i, ch);
+                out.push(ins.into_iter().collect());
+            }
+        }
+        out
+    }
+
+    fn two_edit_samples(word: &str) -> Vec<String> {
+        let chars: Vec<char> = word.chars().collect();
+        let mut out = Vec::new();
+        if chars.len() >= 3 {
+            let mut del2 = chars.clone();
+            del2.remove(0);
+            del2.remove(0);
+            out.push(del2.into_iter().collect());
+            let mut sub2 = chars.clone();
+            let last = sub2.len() - 1;
+            sub2[0] = if sub2[0] == 'q' { 'w' } else { 'q' };
+            sub2[last] = if sub2[last] == 'z' { 'y' } else { 'z' };
+            out.push(sub2.into_iter().collect());
+        }
+        for prefix in ["a", "x"] {
+            let mut s = String::from(prefix);
+            s.push_str(word);
+            s.push('z');
+            out.push(s);
+        }
+        if chars.len() >= 2 {
+            let mut swp = chars;
+            let last = swp.len() - 1;
+            swp.swap(0, last);
+            if swp.iter().collect::<String>() != word {
+                out.push(swp.into_iter().collect());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn fuzzy_typo_fixes_never_rewrite_misspelled_builtins_to_another_builtin() {
+        let builtin_set: BTreeSet<&str> = ALL_BUILTINS.iter().copied().collect();
+        let mut ctx = FixContext::default();
+        for &b in ALL_BUILTINS {
+            ctx.symbols.insert(b.to_owned());
+        }
+        let mut violations = Vec::new();
+        for &b in ALL_BUILTINS {
+            let mut variants = one_edit_variants(b);
+            variants.extend(two_edit_samples(b));
+            for typo in variants {
+                if builtin_set.contains(typo.as_str()) || typo.eq_ignore_ascii_case(b) {
+                    continue;
+                }
+                let mut sm = SourceMap::new();
+                let src = format!("fn f() {{ {typo}() }}\n");
+                let fid = sm.add_file("t.slime", &src);
+                let start = src.find(&typo).expect("typo present") as u32;
+                let span = Span::new(fid, start, start + typo.len() as u32);
+                let mut diags = vec![
+                    Diagnostic::error(format!("cannot find value `{typo}` in this scope"))
+                        .with_code("E0211")
+                        .with_primary(span, "not found"),
+                ];
+                synthesize_suggestions(&mut diags, &sm, &ctx);
+                for s in &diags[0].suggestions {
+                    if s.is_safe()
+                        && builtin_set.contains(s.replacement.as_str())
+                        && !s.replacement.eq_ignore_ascii_case(&typo)
+                    {
+                        violations.push(format!("{b} -> {typo} auto-rewritten to {}", s.replacement));
+                    }
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "unsafe builtin typo auto-fixes ({}):\n{}",
+            violations.len(),
+            violations.iter().take(20).cloned().collect::<Vec<_>>().join("\n")
+        );
+    }
+
+    #[test]
+    fn typo_suggestion_allows_only_pure_case_changes_as_safe() {
+        let sp = Span::new(FileId(0), 0, 4);
+        assert!(typo_suggestion("ATAN", "atan", "did you mean `atan`?".into(), sp).is_safe());
+        assert!(!typo_suggestion("atan", "tan", "did you mean `tan`?".into(), sp).is_safe());
     }
 }
