@@ -126,21 +126,30 @@ def verify(root, binaries, log):
     require(service in {"w5", "shop"} and plan["smoke"] is False and plan.get("shop_phases", False) is False,
             "full W5 or Shop report required")
     ladder = [1, 4, 16, 32]
-    w5_loads = {str(c): dict(warmup=128, measured=2000 if c in (16, 32) else 1000) for c in ladder}
-    shop_loads = {str(c): dict(warmup=100, measured=1000) for c in ladder}
+    w5_loads_15 = {str(c): dict(warmup=128, measured=2000 if c in (16, 32) else 1000) for c in ladder}
+    shop_loads_15 = {str(c): dict(warmup=100, measured=1000) for c in ladder}
+    w5_loads = {str(c): dict(warmup=128, measured=2000 if c in (16, 32) else (1500 if c == 4 else 1000)) for c in ladder}
+    shop_loads = {str(c): dict(warmup=100, measured=2000 if c in (1, 32) else 1000) for c in ladder}
     pairs, warmup, measured = plan["pairs"], plan["warmup"], plan["measured"]
     legacy = (pairs, warmup, measured) in {
         (5, 32 if service == "w5" else 100, 1000),
         (15, 32 if service == "w5" else 100, 1000),
     } and "loads" not in plan
-    current = (
+    prior_15 = (
         pairs == 15
+        and warmup == (128 if service == "w5" else 100)
+        and measured == 1000
+        and "loads" in plan
+        and canonical(plan["loads"]) == canonical(w5_loads_15 if service == "w5" else shop_loads_15)
+    )
+    current = (
+        pairs == 30
         and warmup == (128 if service == "w5" else 100)
         and measured == 1000
         and "loads" in plan
         and canonical(plan["loads"]) == canonical(w5_loads if service == "w5" else shop_loads)
     )
-    require(plan["ladder"] == ladder and (legacy or current), "paired protocol")
+    require(plan["ladder"] == ladder and (legacy or prior_15 or current), "paired protocol")
     hashes = {}
     for arm in ("default", "record"):
         raw = binaries[arm].read_bytes()

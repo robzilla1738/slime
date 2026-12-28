@@ -133,14 +133,52 @@ class MatrixTests(unittest.TestCase):
 class CalibrationTests(unittest.TestCase):
     def test_full_protocol(self):
         self.assertEqual(request_counts("w5"), (128, 1000))
-        self.assertEqual(request_counts("w5", clients=4), (128, 1000))
+        self.assertEqual(request_counts("w5", clients=4), (128, 1500))
         self.assertEqual(request_counts("w5", clients=16), (128, 2000))
         self.assertEqual(request_counts("w5", clients=32), (128, 2000))
         self.assertEqual(request_counts("shop"), (100, 1000))
-        self.assertEqual(request_counts("shop", clients=32), (100, 1000))
+        self.assertEqual(request_counts("shop", clients=1), (100, 2000))
+        self.assertEqual(request_counts("shop", clients=4), (100, 1000))
+        self.assertEqual(request_counts("shop", clients=16), (100, 1000))
+        self.assertEqual(request_counts("shop", clients=32), (100, 2000))
         self.assertEqual(request_counts("w5", smoke=True), (32, 100))
         self.assertEqual(controls.pilot_delay([99, 103]), 21)
-        self.assertEqual(controls.PAIRS, 15)
+        self.assertEqual(controls.PAIRS, 30)
+
+    def test_schedule_interleaves_services_at_each_client_count(self):
+        first_eight = [(s, c) for _, _, s, c, _ in list(controls.schedule())[:8]]
+        self.assertEqual(first_eight, [
+            ("w5", 1), ("shop", 1), ("w5", 4), ("shop", 4),
+            ("w5", 16), ("shop", 16), ("w5", 32), ("shop", 32),
+        ])
+
+    def test_timewait_drain_guard(self):
+        slept = []
+        # Non-shop services skip polling completely.
+        controls._wait_timewait_drain("w5", read_tw=lambda: self.fail("should not read"), sleep=slept.append)
+        # Below 0.65 threshold returns without sleeping.
+        controls._wait_timewait_drain("shop", read_tw=lambda: (40000, 65536), sleep=slept.append)
+        self.assertEqual(slept, [])
+        # At >= 0.65 threshold, sleeps 0.5s increments until tw < 0.50 * max_tw.
+        readings = iter([(50000, 65536), (35000, 65536), (32000, 65536)])
+        clock = iter([0.0, 0.0, 0.5, 1.0])
+        with redirect_stderr(io.StringIO()) as err:
+            controls._wait_timewait_drain(
+                "shop", read_tw=lambda: next(readings), sleep=slept.append, monotonic=lambda: next(clock),
+            )
+        self.assertEqual(slept, [0.5, 0.5])
+        self.assertIn("tw_drain service=shop tw=32000/65536", err.getvalue())
+        # Respects the 70s cap when tw never drains.
+        slept.clear()
+        now = [0.0]
+        def advance(dt):
+            slept.append(dt)
+            now[0] += dt
+        with redirect_stderr(io.StringIO()):
+            controls._wait_timewait_drain(
+                "shop", read_tw=lambda: (60000, 65536), sleep=advance, monotonic=lambda: now[0],
+            )
+        self.assertAlmostEqual(sum(slept), 70.0)
 
     def test_control_thresholds_count_complete_matrices(self):
         rows = [dict(run=run, control=control, service=s, clients=c, passed=control == "null")
@@ -236,6 +274,26 @@ class CalibrationTests(unittest.TestCase):
         ))
         with self.assertRaisesRegex(ValueError, "per-concurrency loads"):
             calibrated(bound_matrix, bad_per_c)
+        # Current n=30 protocol (19,208 control arms) with tuned per-concurrency loads.
+        per_c30 = {
+            "w5": {str(c): dict(warmup=128, measured=2000 if c >= 16 else (1500 if c == 4 else 1000)) for c in (1, 4, 16, 32)},
+            "shop": {str(c): dict(warmup=100, measured=2000 if c in (1, 32) else 1000) for c in (1, 4, 16, 32)},
+        }
+        matrix30 = dict(
+            rows=matrix["rows"],
+            audits={s: dict(binary_sha256=dict(default=h), pairs=30, warmup=128 if s == "w5" else 100,
+                            measured=1000, client="c", loads=per_c30[s])
+                    for s, h in hashes.items()},
+        )
+        summary30 = dict(
+            verified_arms=19208, p99_110=score | dict(passed=True),
+            inputs=dict(binary_sha256=hashes, pairs=30, client="c",
+                        loads=dict(w5=dict(warmup=128, measured=1000), shop=dict(warmup=100, measured=1000)),
+                        loads_by_clients=per_c30),
+        )
+        self.assertTrue(calibrated(matrix30, summary30)["passed"])
+        with self.assertRaisesRegex(ValueError, "incomplete control evidence"):
+            calibrated(matrix30, dict(summary30, verified_arms=19207))
 
     def test_injected_time_excludes_warmup_and_is_verified(self):
         def submit(_, index):
@@ -366,11 +424,24 @@ class StatsTests(unittest.TestCase):
     def test_t_critical_and_wilcoxon_indices(self):
         from record_perf_stats import t_critical_95_1s, wilcoxon_lower_index
         self.assertAlmostEqual(t_critical_95_1s(14), 1.7613101358, places=8)
+        self.assertAlmostEqual(t_critical_95_1s(29), 1.6991270265, places=8)
         self.assertAlmostEqual(t_critical_95_1s(30), 1.6972608866, places=8)
         self.assertAlmostEqual(t_critical_95_1s(100), 1.6602343261, places=6)
         self.assertEqual(wilcoxon_lower_index(5), 0)
         self.assertEqual(wilcoxon_lower_index(15), 30)
         self.assertEqual(wilcoxon_lower_index(20), 60)
+        idx30 = wilcoxon_lower_index(30)
+        self.assertEqual(idx30, 151)
+        # Verify exact Wilcoxon signed-rank tail probability at n=30: P(W+ <= 151) <= 0.05 < P(W+ <= 152).
+        max_s = 30 * 31 // 2
+        dp = [0] * (max_s + 1)
+        dp[0] = 1
+        for k in range(1, 31):
+            for s in range(max_s, k - 1, -1):
+                dp[s] += dp[s - k]
+        total = 1 << 30
+        self.assertLessEqual(sum(dp[: idx30 + 1]) / total, 0.05)
+        self.assertGreater(sum(dp[: idx30 + 2]) / total, 0.05)
 
     def test_n15_preserves_legacy_n5_and_resists_single_outlier(self):
         from record_perf_stats import paired_summary

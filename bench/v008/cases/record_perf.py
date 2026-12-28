@@ -29,7 +29,7 @@ from http_client import format_request, read_http_response, send_request
 from model import LedgerModel, OPENING_STOCK, SKU, wire
 
 LADDER = (1, 4, 16, 32)
-PAIRS = 15
+PAIRS = 30
 SPIN_TAIL_NS = 150_000
 LOAD_CLIENT_SRC = Path(__file__).resolve().parent / "record_load_client.c"
 SOURCES = {"w5": "apps/order_service/slime_native/src/main.slime",
@@ -39,14 +39,16 @@ SOURCES = {"w5": "apps/order_service/slime_native/src/main.slime",
 def request_counts(service, smoke=False, clients=None):
     if smoke:
         return 32, 100
-    # Run Shop at 1,000 (~4.2 MiB / ~4.5 MB for 1,110 reqs at ~4,007 B/req,
-    # ~11.8 MiB headroom under 16 MiB cap, 3x less Linux TIME_WAIT churn).
+    # Run Shop at 2,000 for c=1/32 (~8.2 MiB < 16 MiB cap) and 1,000 for c=4/16
+    # (~4.2 MiB < 16 MiB cap) to keep Linux TIME_WAIT churn bounded.
     if service == "shop":
-        return 100, 1000
-    # Warm W5 with 128 imports (4 reqs/client at c=32) and run 2,000 timed
-    # imports at c=16/32 (~11.5 MB < 16 MiB) for more commit batches in p99.
+        return (100, 2000) if clients in (1, 32) else (100, 1000)
+    # Warm W5 with 128 imports (4 reqs/client at c=32); time 1,000 at c=1,
+    # 1,500 at c=4 (~12 MiB < 16 MiB), and 2,000 at c=16/32 (batched commits).
     if clients in (16, 32):
         return 128, 2000
+    if clients == 4:
+        return 128, 1500
     return 128, 1000
 
 
@@ -422,7 +424,7 @@ def main():
     parser.add_argument("--default", type=Path, required=True)
     parser.add_argument("--record", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--pairs", type=int, default=PAIRS, help="paired runs per concurrency (default 15)")
+    parser.add_argument("--pairs", type=int, default=PAIRS, help="paired runs per concurrency (default 30)")
     parser.add_argument("--client", choices=("c", "python"), default="c")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--smoke", action="store_true")
@@ -431,8 +433,8 @@ def main():
     args = parser.parse_args()
     if args.shop_phases and args.service != "shop":
         parser.error("--shop-phases requires --service shop")
-    if not args.smoke and args.pairs not in (5, 15):
-        parser.error("--pairs must be 5 (legacy) or 15")
+    if not args.smoke and args.pairs not in (5, 15, 30):
+        parser.error("--pairs must be 5 (legacy), 15, or 30")
     diagnostic = args.shop_phases or args.smoke
     binaries = {"default": args.default.resolve(), "record": args.record.resolve()}
     hashes = {}

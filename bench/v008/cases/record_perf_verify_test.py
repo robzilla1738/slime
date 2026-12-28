@@ -81,13 +81,19 @@ class VerifyControls(unittest.TestCase):
             binaries["default"].write_bytes(b"stub")
             binaries["record"].write_bytes(b"SLIME_RECORD_OUT")
             hashes = {arm: sha256(path.read_bytes()).hexdigest() for arm, path in binaries.items()}
-            w5_loads = {str(c): dict(warmup=128, measured=2000 if c in (16, 32) else 1000) for c in (1, 4, 16, 32)}
+            w5_loads_15 = {str(c): dict(warmup=128, measured=2000 if c in (16, 32) else 1000) for c in (1, 4, 16, 32)}
+            w5_loads_30 = {str(c): dict(warmup=128, measured=2000 if c in (16, 32) else (1500 if c == 4 else 1000))
+                           for c in (1, 4, 16, 32)}
+            shop_loads_30 = {str(c): dict(warmup=100, measured=2000 if c in (1, 32) else 1000)
+                             for c in (1, 4, 16, 32)}
             base = dict(service="w5", ladder=[1, 4, 16, 32], smoke=False, binary_sha256=hashes)
-            # Legacy n=5 and prior n=15 (no loads key) pass protocol check and fail only at missing arm.
+            # Legacy n=5, prior n=15 (with or without loads), and current n=30 pass protocol check.
             for plan in (
                 base | dict(pairs=5, warmup=32, measured=1000),
                 base | dict(pairs=15, warmup=32, measured=1000),
-                base | dict(pairs=15, warmup=128, measured=1000, loads=w5_loads),
+                base | dict(pairs=15, warmup=128, measured=1000, loads=w5_loads_15),
+                base | dict(pairs=30, warmup=128, measured=1000, loads=w5_loads_30),
+                base | dict(service="shop", pairs=30, warmup=100, measured=1000, loads=shop_loads_30),
             ):
                 (root / "plan.json").write_text(json.dumps(plan))
                 with self.assertRaisesRegex(ValueError, "missing .*c1-p1-"):
@@ -95,7 +101,9 @@ class VerifyControls(unittest.TestCase):
             # Mixed/tampered loads keys or legacy counts with loads present are rejected.
             for bad in (
                 base | dict(pairs=15, warmup=32, measured=1000, loads=None),
-                base | dict(pairs=15, warmup=128, measured=1000, loads=w5_loads | {"32": dict(warmup=128, measured=1000)}),
+                base | dict(pairs=15, warmup=128, measured=1000, loads=w5_loads_15 | {"32": dict(warmup=128, measured=1000)}),
+                base | dict(pairs=30, warmup=128, measured=1000, loads=w5_loads_15),
+                base | dict(pairs=30, warmup=128, measured=1000, loads=w5_loads_30 | {"4": dict(warmup=128, measured=1000)}),
             ):
                 (root / "plan.json").write_text(json.dumps(bad))
                 with self.assertRaisesRegex(ValueError, "paired protocol"):

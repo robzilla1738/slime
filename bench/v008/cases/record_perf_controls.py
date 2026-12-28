@@ -6,6 +6,7 @@ from pathlib import Path
 import platform
 import subprocess
 import sys
+import time
 
 from record_perf import (
     LADDER, LOAD_CLIENT_SRC, OPENING_STOCK, PAIRS, SOURCES, WorkerFailure, paired_summary, request_counts, trial,
@@ -50,12 +51,52 @@ def inputs(binaries, client="c"):
     return meta
 
 
+def _read_linux_tw():
+    max_path = Path("/proc/sys/net/ipv4/tcp_max_tw_buckets")
+    sockstat_path = Path("/proc/net/sockstat")
+    if not (max_path.is_file() and sockstat_path.is_file()):
+        return None
+    max_tw = int(max_path.read_text().strip())
+    for line in sockstat_path.read_text().splitlines():
+        if line.startswith("TCP:"):
+            parts = line.split()
+            if "tw" in parts:
+                idx = parts.index("tw")
+                if idx + 1 < len(parts):
+                    return int(parts[idx + 1]), max_tw
+    return None
+
+
+def _wait_timewait_drain(service, *, read_tw=_read_linux_tw, sleep=time.sleep,
+                         monotonic=time.monotonic, max_wait_s=70.0):
+    if service != "shop":
+        return
+    reading = read_tw()
+    if reading is None:
+        return
+    tw, max_tw = reading
+    if max_tw <= 0 or tw < 0.65 * max_tw:
+        return
+    start = monotonic()
+    target = 0.50 * max_tw
+    while tw >= target and monotonic() - start < max_wait_s:
+        sleep(0.5)
+        reading = read_tw()
+        if reading is None:
+            return
+        tw, max_tw = reading
+        target = 0.50 * max_tw
+    print(f"tw_drain service={service} tw={tw}/{max_tw} waited_s={monotonic() - start:.1f}",
+          file=sys.stderr, flush=True)
+
+
 def schedule():
-    # Reverse the order between repetitions so neither control always goes first.
+    # Reverse the order between repetitions so neither control always goes first,
+    # and interleave w5/shop at each client count to reduce back-to-back TIME_WAIT churn.
     for run in range(1, RUNS + 1):
         for control in CONTROLS if run % 2 else reversed(CONTROLS):
-            for service in SOURCES:
-                for offset, clients in enumerate(LADDER):
+            for offset, clients in enumerate(LADDER):
+                for service in SOURCES:
                     yield run, control, service, clients, offset
 
 
@@ -114,6 +155,7 @@ def campaign(root, binaries, measure, client="c"):
         expected_receipts = (OPENING_STOCK if service == "shop" else 0) + load["warmup"] + load["measured"]
         if measure:
             same(digest(binaries[service]), config["binary_sha256"][service], "control binary")
+            _wait_timewait_drain(service)
             try:
                 trial(directory, service, binaries[service], False, client=client,
                       clients=clients, delay_ns=delay_ns, **load)
