@@ -7,6 +7,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import { cpus, loadavg, platform, arch, totalmem, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { createHistogram } from "node:perf_hooks";
@@ -112,6 +113,131 @@ function submitImport(agent, port, id) {
     req.on("error", reject);
     req.end(body);
   });
+}
+
+const CLK_TCK = (() => {
+  try {
+    const v = Number(execFileSync("getconf", ["CLK_TCK"], { encoding: "utf8" }).trim());
+    return Number.isFinite(v) && v > 0 ? v : 100;
+  } catch {
+    return 100;
+  }
+})();
+
+function parsePsCpuTimeMs(text) {
+  const s = text.trim();
+  if (!s) return 0;
+  let days = 0;
+  let rest = s;
+  if (rest.includes("-")) {
+    const [d, r] = rest.split("-");
+    days = Number(d);
+    rest = r;
+  }
+  const parts = rest.split(":").map(Number);
+  if (parts.some((x) => !Number.isFinite(x))) return 0;
+  let secs = days * 86400;
+  if (parts.length === 3) secs += parts[0] * 3600 + parts[1] * 60 + parts[2];
+  else if (parts.length === 2) secs += parts[0] * 60 + parts[1];
+  else if (parts.length === 1) secs += parts[0];
+  return secs * 1000;
+}
+
+function sampleProcessCpuMs(rootPid) {
+  const procStat = `/proc/${rootPid}/stat`;
+  if (existsSync(procStat)) {
+    try {
+      const raw = readFileSync(procStat, "utf8");
+      const closeParen = raw.lastIndexOf(")");
+      if (closeParen !== -1) {
+        const fields = raw.slice(closeParen + 2).trim().split(/\s+/);
+        // After ") ", field[0] is state (field 3), so utime (14) = fields[11], stime (15) = fields[12].
+        const utime = Number(fields[11]);
+        const stime = Number(fields[12]);
+        if (Number.isFinite(utime) && Number.isFinite(stime)) {
+          return ((utime + stime) / CLK_TCK) * 1000;
+        }
+      }
+    } catch {
+      return 0;
+    }
+  }
+  try {
+    const out = execFileSync("ps", ["-o", "cputime=", "-p", String(rootPid)], { encoding: "utf8" });
+    return parsePsCpuTimeMs(out);
+  } catch {
+    return 0;
+  }
+}
+
+async function measureIdleCpu(entry, { quietVisitors, idleS, work }) {
+  const database = join(work, `idle-${entry.label}.sqlite`);
+  const prevGrants = {
+    SLIME_GRANT_NET: process.env.SLIME_GRANT_NET,
+    SLIME_GRANT_DB: process.env.SLIME_GRANT_DB,
+    SLIME_GRANT_FS_ROOT: process.env.SLIME_GRANT_FS_ROOT,
+  };
+  if (entry.grantEnv) {
+    process.env.SLIME_GRANT_NET = "loopback";
+    process.env.SLIME_GRANT_DB = work + "/";
+    process.env.SLIME_GRANT_FS_ROOT = work;
+  }
+  let server;
+  try {
+    const argvTemplate = entry.spec.argvTemplate ? [...entry.spec.argvTemplate] : undefined;
+    if (argvTemplate) {
+      for (let i = 0; i < argvTemplate.length - 1; i++) {
+        if (argvTemplate[i] === "--timeout-ms") {
+          argvTemplate[i + 1] = "30000";
+        }
+      }
+    }
+    const idleSpec = argvTemplate ? { ...entry.spec, argvTemplate } : entry.spec;
+    server = await launchW5(idleSpec, { database });
+  } finally {
+    for (const [k, v] of Object.entries(prevGrants)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+  const sockets = [];
+  let cpuMs = 0;
+  let elapsedS = idleS;
+  try {
+    await Promise.all(
+      Array.from({ length: quietVisitors }, () => new Promise((res, rej) => {
+        const sock = net.createConnection({ host: "127.0.0.1", port: server.port });
+        sock.setNoDelay(true);
+        sock.once("connect", () => { sockets.push(sock); res(); });
+        sock.once("error", rej);
+      })),
+    );
+    await new Promise((res) => setTimeout(res, 500));
+    const cpu0 = sampleProcessCpuMs(server.pid);
+    const t0 = performance.now();
+    await new Promise((res) => setTimeout(res, idleS * 1000));
+    const t1 = performance.now();
+    const cpu1 = sampleProcessCpuMs(server.pid);
+    cpuMs = Math.max(0, cpu1 - cpu0);
+    elapsedS = Math.max(0.001, (t1 - t0) / 1000);
+  } finally {
+    for (const sock of sockets) sock.destroy();
+    await server.stop("SIGTERM");
+    rmSync(database, { force: true });
+    rmSync(database + "-wal", { force: true });
+    rmSync(database + "-shm", { force: true });
+  }
+  const cpuPctOfCore = Number(((cpuMs / (elapsedS * 1000)) * 100).toFixed(4));
+  const rec = {
+    label: entry.label,
+    quiet_visitors: quietVisitors,
+    idle_s: Number(elapsedS.toFixed(3)),
+    cpu_ms: Number(cpuMs.toFixed(3)),
+    cpu_pct_of_core: cpuPctOfCore,
+    pass_under_0_5_pct: cpuPctOfCore < 0.5,
+  };
+  console.log(JSON.stringify({ idle: rec }));
+  return rec;
 }
 
 function sampleProcessTreeRssBytes(rootPid) {
@@ -324,11 +450,14 @@ async function runCell({ entry, concurrency, trial, order, warmupS, steadyS, wor
     };
   }
 
-  let warm, measured, load1, fdsEnd;
+  let warm, measured, load1, fdsEnd, cpuMs = 0;
   try {
     warm = await load(warmupS);
     load1 = Number(loadavg()[0].toFixed(2));
+    const cpu0 = sampleProcessCpuMs(server.pid);
     measured = await load(steadyS);
+    const cpu1 = sampleProcessCpuMs(server.pid);
+    cpuMs = Math.max(0, cpu1 - cpu0);
     fdsEnd = sampleFdCount(server.pid);
   } finally {
     clearInterval(timer);
@@ -359,6 +488,9 @@ async function runCell({ entry, concurrency, trial, order, warmupS, steadyS, wor
     unacknowledged: committed - warm.completed - measured.completed,
     warm,
     ...measured,
+    cpu_ms: Number(cpuMs.toFixed(3)),
+    cpu_ms_per_req: measured.completed > 0 ? Number((cpuMs / measured.completed).toFixed(5)) : null,
+    cpu_cores_used: Number((cpuMs / (measured.elapsed_s * 1000)).toFixed(4)),
     unexpected_errors: unexpectedErrors,
     peak_rss_bytes: peakRssBytes,
     peak_rss_mib: Number((peakRssBytes / (1024 * 1024)).toFixed(3)),
@@ -387,6 +519,18 @@ function buildPairedComparisons(labels, ladder, rows) {
         p50_ms: pairedStats(a.map((r) => r.p50_ms), b.map((r) => r.p50_ms), "ms", c + 20),
         p95_ms: pairedStats(a.map((r) => r.p95_ms), b.map((r) => r.p95_ms), "ms", c + 30),
         p99_ms: pairedStats(a.map((r) => r.p99_ms), b.map((r) => r.p99_ms), "ms", c + 40),
+        cpu_ms_per_req: pairedStats(
+          a.map((r) => r.cpu_ms_per_req ?? 0),
+          b.map((r) => r.cpu_ms_per_req ?? 0),
+          "ms/req",
+          c + 45,
+        ),
+        cpu_cores_used: pairedStats(
+          a.map((r) => r.cpu_cores_used ?? 0),
+          b.map((r) => r.cpu_cores_used ?? 0),
+          "cores",
+          c + 47,
+        ),
         peak_rss_mib: pairedStats(a.map((r) => r.peak_rss_mib), b.map((r) => r.peak_rss_mib), "MiB", c + 50),
         eligible_pairs: a.filter((r, i) => r.eligible && b[i].eligible).length,
       };
@@ -417,6 +561,9 @@ async function main() {
       "warmup-s": { type: "string", default: String(CONTRACT.benchmark.warmup_seconds) },
       "steady-s": { type: "string", default: String(CONTRACT.benchmark.steady_state_seconds) },
       ladder: { type: "string", default: CONTRACT.benchmark.concurrency_ladder.join(",") },
+      "idle-visitors": { type: "string", default: "100" },
+      "idle-s": { type: "string", default: "5" },
+      "skip-idle": { type: "boolean", default: false },
       quick: { type: "boolean", default: false },
       out: { type: "string", default: "target/v007-paired/w5_paired.json" },
     },
@@ -425,6 +572,8 @@ async function main() {
   const trials = values.quick ? 1 : Number(values.trials);
   const warmupS = values.quick ? 1 : Number(values["warmup-s"]);
   const steadyS = values.quick ? 2 : Number(values["steady-s"]);
+  const idleVisitors = Number(values["idle-visitors"]);
+  const idleS = values.quick ? 2 : Number(values["idle-s"]);
   const ladder = (values.quick ? "1,4" : values.ladder).split(",").map(Number);
   const onlySet = values.only ? new Set(values.only.split(",").map((s) => s.trim())) : null;
 
@@ -498,11 +647,39 @@ async function main() {
       }
     }
 
+    const idle = {};
+    if (!values["skip-idle"] && idleVisitors > 0 && idleS > 0) {
+      for (const entry of candidates) {
+        if (entry.kind === "native") {
+          idle[entry.label] = await measureIdleCpu(entry, { quietVisitors: idleVisitors, idleS, work });
+        }
+      }
+    }
+
     const labels = candidates.map((e) => e.label);
     const comparisons = buildPairedComparisons(labels, ladder, rows);
     const allEligible = rows.length > 0 && rows.every((r) => r.eligible);
+    const rustCmp = comparisons.slime_native_minus_rust_native;
+    const gates = {
+      all_eligible: allEligible,
+      rps_ge_rust: rustCmp
+        ? ladder.every((c) => {
+            const r = rustCmp[String(c)]?.req_per_sec?.ratio_a_over_b;
+            return typeof r === "number" && r >= 1.0;
+          })
+        : null,
+      cpu_per_req_le_1_2x_rust: rustCmp
+        ? ladder.every((c) => {
+            const r = rustCmp[String(c)]?.cpu_ms_per_req?.ratio_a_over_b;
+            return typeof r === "number" && r <= 1.2;
+          })
+        : null,
+      idle_cpu_lt_0_5_pct: idle.slime_native ? idle.slime_native.pass_under_0_5_pct : null,
+    };
+    const gateValues = Object.values(gates).filter((v) => v !== null);
+    const allGatesPass = gateValues.every(Boolean);
     const report = {
-      schema_version: 2,
+      schema_version: 3,
       workload: "W5_paired_roadmap",
       host: {
         timestamp_utc: new Date().toISOString(),
@@ -523,6 +700,10 @@ async function main() {
         trials,
         warmup_s: warmupS,
         steady_s: steadyS,
+        idle_visitors: idleVisitors,
+        idle_s: idleS,
+        cpu_ratio_max: 1.2,
+        idle_cpu_pct_max: 0.5,
         bootstrap_iters: BOOTSTRAP_ITERS,
         bootstrap_seed: BOOTSTRAP_SEED,
         quick: values.quick,
@@ -531,12 +712,14 @@ async function main() {
       },
       artifacts,
       runs: rows,
+      idle,
       paired_comparisons: comparisons,
+      gates,
       all_eligible: allEligible,
-      verdict: allEligible ? "pass" : "fail",
+      verdict: allGatesPass ? "pass" : "fail",
     };
     writeFileSync(outPath, JSON.stringify(report, null, 2) + "\n");
-    console.log(JSON.stringify({ verdict: report.verdict, all_eligible: report.all_eligible, paired_comparisons: comparisons }, null, 2));
+    console.log(JSON.stringify({ verdict: report.verdict, gates, idle, paired_comparisons: comparisons }, null, 2));
     console.log(`report: ${outPath}`);
   } finally {
     rmSync(work, { recursive: true, force: true });

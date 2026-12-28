@@ -205,7 +205,8 @@ impl MirLowerCtx<'_> {
                                 BuiltinSym::RecvState
                                 | BuiltinSym::SendOwnedResult
                                 | BuiltinSym::RecvWaitResult
-                                | BuiltinSym::SendWaitResult,
+                                | BuiltinSym::SendWaitResult
+                                | BuiltinSym::WaitEvent,
                             ) => path
                                 .get(1)
                                 .and_then(|name| variants.iter().position(|v| &v.name == name)),

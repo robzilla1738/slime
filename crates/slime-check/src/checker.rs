@@ -1019,6 +1019,7 @@ fn remap_nominal_ty(ty: &Ty, definitions: &HashMap<DefId, DefId>) -> Option<Ty> 
         Ty::SendOwnedResult(inner) => Ty::SendOwnedResult(map(inner)?),
         Ty::RecvWaitResult(inner) => Ty::RecvWaitResult(map(inner)?),
         Ty::SendWaitResult(inner) => Ty::SendWaitResult(map(inner)?),
+        Ty::WaitEvent(inner) => Ty::WaitEvent(map(inner)?),
         Ty::Lock(inner) => Ty::Lock(map(inner)?),
         Ty::AtomicU64 => Ty::AtomicU64,
         Ty::AtomicBool => Ty::AtomicBool,
@@ -4431,6 +4432,9 @@ impl<'a> Checker<'a> {
                     Ty::SendWaitResult(elem) if field == "Ok" => {
                         return Ty::SendWaitResult(elem.clone());
                     }
+                    Ty::WaitEvent(elem) if field == "TimeUp" => {
+                        return Ty::WaitEvent(elem.clone());
+                    }
                     _ => {}
                 }
                 if let Ty::Named(enum_id, _) = *inner {
@@ -7408,6 +7412,9 @@ impl<'a> Checker<'a> {
 
         self.require_capabilities(&[cap_name.to_owned()], call_span);
         self.record_unavailable_cap_call(cap_name, call_span);
+        if (cap_name, method) == ("Net", "wait") {
+            return self.check_net_wait_call(args, call_span);
+        }
         if let Some(ret) = self.check_table_cap_call(cap_name, method, args, call_span) {
             return ret;
         }
@@ -7419,6 +7426,37 @@ impl<'a> Checker<'a> {
             ("Gpu", "draw_instanced" | "dispatch") => Ty::Unit,
             _ => Ty::Error,
         }
+    }
+
+    fn check_net_wait_call(&mut self, args: &[HirCallArg], call_span: Span) -> Ty {
+        let elem = Box::new(self.tctx.fresh(InferKind::General));
+        if args.len() != 4 {
+            self.diagnostics.push(
+                Diagnostic::error(format!(
+                    "`Net.wait` expects 4 argument(s), found {}",
+                    args.len()
+                ))
+                .with_code("E0309")
+                .with_primary(call_span, "incorrect argument count"),
+            );
+            for a in args {
+                let _ = self.check_expr(&a.value, None);
+            }
+            return Ty::WaitEvent(elem);
+        }
+        let expected = [
+            Ty::BuiltinHandle(crate::ty::HandleKind::TcpListener),
+            Ty::VecList(Box::new(Ty::BuiltinHandle(crate::ty::HandleKind::TcpStream))),
+            Ty::Chan(elem.clone()),
+            Ty::Int(IntTy::U64),
+        ];
+        for (a, want) in args.iter().zip(expected.iter()) {
+            let got = self.check_expr(&a.value, Some(want));
+            if !self.tctx.unify_coerce(&got, want) {
+                self.type_mismatch(a.span, want, &got);
+            }
+        }
+        Ty::WaitEvent(elem)
     }
 
     fn check_builtin_enum_ctor(
@@ -7434,7 +7472,8 @@ impl<'a> Checker<'a> {
                 Some(Ty::RecvState(e))
                 | Some(Ty::SendOwnedResult(e))
                 | Some(Ty::RecvWaitResult(e))
-                | Some(Ty::SendWaitResult(e)) => *e,
+                | Some(Ty::SendWaitResult(e))
+                | Some(Ty::WaitEvent(e)) => *e,
                 _ => this.tctx.fresh(InferKind::General),
             };
             if let Some(a) = args.first() {
@@ -7456,6 +7495,27 @@ impl<'a> Checker<'a> {
             }
             (Ty::SendWaitResult(_), "Closed" | "TimedOut" | "Cancelled") if args.len() == 1 => {
                 Some(mk(self, Ty::SendWaitResult, expected))
+            }
+            (Ty::WaitEvent(_), "Message") if args.len() == 1 => {
+                Some(mk(self, Ty::WaitEvent, expected))
+            }
+            (Ty::WaitEvent(_), "Visitor" | "Ready") if args.len() == 1 => {
+                let elem = match expected.map(|e| self.tctx.resolve(e)) {
+                    Some(Ty::WaitEvent(e)) => *e,
+                    _ => self.tctx.fresh(InferKind::General),
+                };
+                let payload_ty = if method == "Visitor" {
+                    Ty::BuiltinHandle(crate::ty::HandleKind::TcpStream)
+                } else {
+                    Ty::VecList(Box::new(Ty::Int(IntTy::Usize)))
+                };
+                let a = &args[0];
+                let got = self.check_expr(&a.value, Some(&payload_ty));
+                if !self.tctx.unify_coerce(&got, &payload_ty) {
+                    self.type_mismatch(a.span, &payload_ty, &got);
+                }
+                self.mark_moved_if_non_copy(&a.value, &payload_ty);
+                Some(Ty::WaitEvent(Box::new(elem)))
             }
             _ => {
                 let _ = call_span;

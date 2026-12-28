@@ -597,6 +597,9 @@ pub enum MirIntrinsic {
     ChanRecvWait { elem_ty: Type },
     /// v0.0.7: Deadline owned send (`(chan: u64, item: T, deadline_ns: u64) -> i32`: 1=ok, -1=closed, -2=timeout, -3=cancelled).
     ChanSendWait { elem_ty: Type },
+    /// v0.0.9 (Ticket 27): Multiplexed reactor wait on listener + conns + chan + deadline.
+    /// `(listener: u64, conns: &Vec<u64>, chan: u64, dl: u64, out_stream: &mut u64, out_ready: &mut Vec<usize>, out_msg: &mut T) -> u32`.
+    NetWait { elem_ty: Type },
     /// T12b: Close channel (`(chan: u64) -> ()`).
     ChanClose,
     /// T12b: Destroy channel (`(chan: u64) -> ()`).

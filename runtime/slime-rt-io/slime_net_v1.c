@@ -21,6 +21,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -32,6 +33,13 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+#include <sys/event.h>
+#define SLIME_NET_KQUEUE 1
+#elif defined(__linux__)
+#include <sys/epoll.h>
+#define SLIME_NET_EPOLL 1
+#endif
 
 #define SLIME_MAX_GRANT_RULES 1024u
 #define SLIME_MAX_ADDR_LEN 320u
@@ -387,23 +395,45 @@ typedef struct {
     int any_port;
 } net_rule_t;
 
+#define SLIME_NET_TAG_CHAN        0u
+#define SLIME_NET_TAG_LISTENER    1u
+#define SLIME_NET_TAG_STREAM_BASE 2u
+
 typedef struct {
+    pthread_mutex_t mu;
     int used;
     int exhausted;
     uint32_t gen;
     int fd;
     int write_closed;
+    _Atomic uint8_t want_write;
+    uint8_t watched_events;
+    int watched_fd;
 } net_slot_t;
 
 struct slime_net_v1 {
     pthread_mutex_t mu;
+    pthread_mutex_t reactor_mu;
+    int reactor_fd;
+    const void *reactor_chan_ptr;
+    int reactor_chan_fd;
+    uint64_t reactor_listener_handle;
+    int reactor_listener_fd;
+    uint32_t *slot_to_vec;
+    uint64_t *slot_wait_gen;
+    uint64_t *slot_seen_gen;
+    uint64_t cur_wait_gen;
+    uint64_t cur_seen_gen;
+    uint8_t wait_prio;
+    size_t next_listener_hint;
+    size_t next_stream_hint;
     net_rule_t *listen_rules;
     size_t listen_count;
     net_rule_t *connect_rules;
     size_t connect_count;
     size_t max_conns;
-    size_t live_listeners;
-    size_t live_streams;
+    _Atomic size_t live_listeners;
+    _Atomic size_t live_streams;
     net_slot_t *listeners;
     net_slot_t *streams;
 };
@@ -531,34 +561,27 @@ static int rules_match_host(
     return 0;
 }
 
-static net_slot_t *lookup_net(net_slot_t *arr, size_t cap, uint64_t handle) {
-    if (!arr || !slime_handle_valid(handle)) return NULL;
-    uint32_t slot = slime_handle_slot(handle);
-    if (slot > cap) return NULL;
-    net_slot_t *s = &arr[slot - 1u];
-    if (!s->used || s->exhausted || s->gen != slime_handle_gen(handle)) return NULL;
-    return s;
-}
-
-static const net_slot_t *lookup_net_const(const net_slot_t *arr, size_t cap, uint64_t handle) {
-    if (!arr || !slime_handle_valid(handle)) return NULL;
-    uint32_t slot = slime_handle_slot(handle);
-    if (slot > cap) return NULL;
-    const net_slot_t *s = &arr[slot - 1u];
-    if (!s->used || s->exhausted || s->gen != slime_handle_gen(handle)) return NULL;
-    return s;
-}
-
-static int alloc_net_slot(net_slot_t *arr, size_t cap, int fd, uint64_t *out_handle) {
-    for (size_t i = 0; i < cap; i++) {
-        if (!arr[i].used && !arr[i].exhausted) {
-            if (arr[i].gen == 0) arr[i].gen = 1;
-            arr[i].used = 1;
-            arr[i].fd = fd;
-            arr[i].write_closed = 0;
-            *out_handle = slime_handle_pack((uint32_t)(i + 1), arr[i].gen);
+static int alloc_net_slot(net_slot_t *arr, size_t cap, size_t *hint, int fd, uint64_t *out_handle) {
+    size_t start = hint ? (*hint % cap) : 0;
+    for (size_t off = 0; off < cap; off++) {
+        size_t i = (start + off) % cap;
+        net_slot_t *s = &arr[i];
+        pthread_mutex_lock(&s->mu);
+        if (!s->used && !s->exhausted) {
+            if (s->gen == 0) s->gen = 1;
+            s->used = 1;
+            s->fd = fd;
+            s->write_closed = 0;
+            atomic_store_explicit(&s->want_write, 0, memory_order_relaxed);
+            s->watched_events = 0;
+            s->watched_fd = -1;
+            uint64_t h = slime_handle_pack((uint32_t)(i + 1), s->gen);
+            pthread_mutex_unlock(&s->mu);
+            if (hint) *hint = (i + 1) % cap;
+            *out_handle = h;
             return 1;
         }
+        pthread_mutex_unlock(&s->mu);
     }
     return 0;
 }
@@ -567,6 +590,92 @@ static _Atomic(slime_net_wait_fn) g_wait_hook = NULL;
 
 void slime_net_v1_set_wait_hook(slime_net_wait_fn hook) {
     atomic_store_explicit(&g_wait_hook, hook, memory_order_release);
+}
+
+static void reactor_watch_fd_locked(slime_net_v1_t *n, int fd, uint8_t prev_events, uint8_t events, uint64_t tag) {
+    if (n->reactor_fd < 0 || fd < 0) return;
+#if defined(SLIME_NET_KQUEUE)
+    struct kevent kev[2];
+    int k = 0;
+    if ((events & SLIME_EV_READ) && !(prev_events & SLIME_EV_READ)) {
+        EV_SET(&kev[k++], (uintptr_t)fd, EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, (void *)(uintptr_t)tag);
+    } else if (!(events & SLIME_EV_READ) && (prev_events & SLIME_EV_READ)) {
+        EV_SET(&kev[k++], (uintptr_t)fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+    }
+    if ((events & SLIME_EV_WRITE) && !(prev_events & SLIME_EV_WRITE)) {
+        EV_SET(&kev[k++], (uintptr_t)fd, EVFILT_WRITE, EV_ADD | EV_ENABLE, 0, 0, (void *)(uintptr_t)tag);
+    } else if (!(events & SLIME_EV_WRITE) && (prev_events & SLIME_EV_WRITE)) {
+        EV_SET(&kev[k++], (uintptr_t)fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+    }
+    if (k > 0) (void)kevent(n->reactor_fd, kev, k, NULL, 0, NULL);
+#elif defined(SLIME_NET_EPOLL)
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    if (events & SLIME_EV_READ) ev.events |= EPOLLIN | EPOLLRDHUP;
+    if (events & SLIME_EV_WRITE) ev.events |= EPOLLOUT;
+    ev.data.u64 = tag;
+    int op = (prev_events == 0) ? EPOLL_CTL_ADD : EPOLL_CTL_MOD;
+    if (epoll_ctl(n->reactor_fd, op, fd, &ev) != 0) {
+        if (op == EPOLL_CTL_ADD && errno == EEXIST) {
+            (void)epoll_ctl(n->reactor_fd, EPOLL_CTL_MOD, fd, &ev);
+        } else if (op == EPOLL_CTL_MOD && errno == ENOENT) {
+            (void)epoll_ctl(n->reactor_fd, EPOLL_CTL_ADD, fd, &ev);
+        }
+    }
+#else
+    (void)prev_events; (void)events; (void)tag;
+#endif
+}
+
+static void reactor_detach_fd_locked(slime_net_v1_t *n, int fd, uint8_t prev_events) {
+    if (n->reactor_fd < 0 || fd < 0 || prev_events == 0) return;
+#if defined(SLIME_NET_KQUEUE)
+    struct kevent kev[2];
+    int k = 0;
+    if (prev_events & SLIME_EV_READ) {
+        EV_SET(&kev[k++], (uintptr_t)fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+    }
+    if (prev_events & SLIME_EV_WRITE) {
+        EV_SET(&kev[k++], (uintptr_t)fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+    }
+    if (k > 0) (void)kevent(n->reactor_fd, kev, k, NULL, 0, NULL);
+#elif defined(SLIME_NET_EPOLL)
+    (void)epoll_ctl(n->reactor_fd, EPOLL_CTL_DEL, fd, NULL);
+#endif
+}
+
+static int ensure_reactor_locked(slime_net_v1_t *n) {
+#if defined(SLIME_NET_KQUEUE) || defined(SLIME_NET_EPOLL)
+    if (n->reactor_fd >= 0) return 0;
+#if defined(SLIME_NET_KQUEUE)
+    int fd = kqueue();
+    if (fd >= 0) {
+        int fl = fcntl(fd, F_GETFD, 0);
+        if (fl >= 0) (void)fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+    }
+#else
+    int fd = epoll_create1(EPOLL_CLOEXEC);
+#endif
+    if (fd < 0) return -1;
+    n->reactor_fd = fd;
+    n->reactor_chan_fd = -1;
+    n->reactor_listener_fd = -1;
+    n->slot_to_vec = (uint32_t *)calloc(n->max_conns ? n->max_conns : 1u, sizeof(uint32_t));
+    n->slot_wait_gen = (uint64_t *)calloc(n->max_conns ? n->max_conns : 1u, sizeof(uint64_t));
+    n->slot_seen_gen = (uint64_t *)calloc(n->max_conns ? n->max_conns : 1u, sizeof(uint64_t));
+    if (!n->slot_to_vec || !n->slot_wait_gen || !n->slot_seen_gen) {
+        free(n->slot_to_vec); n->slot_to_vec = NULL;
+        free(n->slot_wait_gen); n->slot_wait_gen = NULL;
+        free(n->slot_seen_gen); n->slot_seen_gen = NULL;
+        close(fd);
+        n->reactor_fd = -1;
+        return -1;
+    }
+    return 0;
+#else
+    (void)n;
+    return -1;
+#endif
 }
 
 static int wait_fd(int fd, short events, uint64_t deadline_ns, short *out_revents) {
@@ -609,12 +718,23 @@ slime_io_err_t slime_net_v1_create_denied(slime_net_v1_t **out_net) {
     if (!out_net) return SLIME_IO_ERR_INVALID_INPUT;
     slime_net_v1_t *n = (slime_net_v1_t *)calloc(1, sizeof(*n));
     if (!n) return SLIME_IO_ERR_OTHER;
+    n->reactor_fd = -1;
+    n->reactor_chan_fd = -1;
+    n->reactor_listener_fd = -1;
     if (pthread_mutex_init(&n->mu, NULL) != 0) { free(n); return SLIME_IO_ERR_OTHER; }
+    if (pthread_mutex_init(&n->reactor_mu, NULL) != 0) {
+        pthread_mutex_destroy(&n->mu);
+        free(n);
+        return SLIME_IO_ERR_OTHER;
+    }
     *out_net = n;
     return SLIME_IO_OK;
 }
 
 static slime_io_err_t alloc_net_tables(slime_net_v1_t *n, size_t max_connections) {
+    n->reactor_fd = -1;
+    n->reactor_chan_fd = -1;
+    n->reactor_listener_fd = -1;
     n->listeners = (net_slot_t *)calloc(max_connections, sizeof(net_slot_t));
     n->streams = (net_slot_t *)calloc(max_connections, sizeof(net_slot_t));
     if (!n->listeners || !n->streams) {
@@ -630,6 +750,22 @@ static slime_io_err_t alloc_net_tables(slime_net_v1_t *n, size_t max_connections
         n->listeners = NULL;
         n->streams = NULL;
         return SLIME_IO_ERR_OTHER;
+    }
+    if (pthread_mutex_init(&n->reactor_mu, NULL) != 0) {
+        pthread_mutex_destroy(&n->mu);
+        free(n->listeners);
+        free(n->streams);
+        n->listeners = NULL;
+        n->streams = NULL;
+        return SLIME_IO_ERR_OTHER;
+    }
+    for (size_t i = 0; i < max_connections; i++) {
+        (void)pthread_mutex_init(&n->listeners[i].mu, NULL);
+        n->listeners[i].fd = -1;
+        n->listeners[i].watched_fd = -1;
+        (void)pthread_mutex_init(&n->streams[i].mu, NULL);
+        n->streams[i].fd = -1;
+        n->streams[i].watched_fd = -1;
     }
     n->max_conns = max_connections;
     return SLIME_IO_OK;
@@ -681,47 +817,50 @@ slime_io_err_t slime_net_v1_create_with_grant(
 
 void slime_net_v1_destroy(slime_net_v1_t *net) {
     if (!net) return;
+    if (net->reactor_fd >= 0) close(net->reactor_fd);
+    free(net->slot_to_vec);
+    free(net->slot_wait_gen);
+    free(net->slot_seen_gen);
     if (net->listeners) {
         for (size_t i = 0; i < net->max_conns; i++) {
             if (net->listeners[i].used && net->listeners[i].fd >= 0) close(net->listeners[i].fd);
+            pthread_mutex_destroy(&net->listeners[i].mu);
         }
         free(net->listeners);
     }
     if (net->streams) {
         for (size_t i = 0; i < net->max_conns; i++) {
             if (net->streams[i].used && net->streams[i].fd >= 0) close(net->streams[i].fd);
+            pthread_mutex_destroy(&net->streams[i].mu);
         }
         free(net->streams);
     }
     free_rules(net->listen_rules, net->listen_count);
     free_rules(net->connect_rules, net->connect_count);
+    pthread_mutex_destroy(&net->reactor_mu);
     pthread_mutex_destroy(&net->mu);
     free(net);
 }
 
 size_t slime_net_v1_live_listeners(const slime_net_v1_t *net) {
     if (!net) return 0;
-    pthread_mutex_lock(&((slime_net_v1_t *)net)->mu);
-    size_t n = net->live_listeners;
-    pthread_mutex_unlock(&((slime_net_v1_t *)net)->mu);
-    return n;
+    return atomic_load_explicit(&net->live_listeners, memory_order_acquire);
 }
 
 size_t slime_net_v1_live_streams(const slime_net_v1_t *net) {
     if (!net) return 0;
-    pthread_mutex_lock(&((slime_net_v1_t *)net)->mu);
-    size_t n = net->live_streams;
-    pthread_mutex_unlock(&((slime_net_v1_t *)net)->mu);
-    return n;
+    return atomic_load_explicit(&net->live_streams, memory_order_acquire);
 }
 
 /* C-internal FD lookup used solely by slime_cap_tls.c (never exposed to Slime source). */
 int slime_net_v1_internal_stream_fd(slime_net_v1_t *net, uint64_t stream) {
-    if (!net) return -1;
-    pthread_mutex_lock(&net->mu);
-    net_slot_t *s = lookup_net(net->streams, net->max_conns, stream);
-    int fd = s ? s->fd : -1;
-    pthread_mutex_unlock(&net->mu);
+    if (!net || !net->streams || !slime_handle_valid(stream)) return -1;
+    uint32_t slot = slime_handle_slot(stream);
+    if (slot > net->max_conns) return -1;
+    net_slot_t *s = &net->streams[slot - 1u];
+    pthread_mutex_lock(&s->mu);
+    int fd = (s->used && !s->exhausted && s->gen == slime_handle_gen(stream)) ? s->fd : -1;
+    pthread_mutex_unlock(&s->mu);
     return fd;
 }
 
@@ -735,10 +874,9 @@ static slime_io_err_t listen_ss(
     if (!rules_match_ip(net->listen_rules, net->listen_count, is_v6, ip, port)) {
         return SLIME_IO_ERR_PERMISSION_DENIED;
     }
-    pthread_mutex_lock(&net->mu);
-    int full = (net->live_listeners >= net->max_conns);
-    pthread_mutex_unlock(&net->mu);
-    if (full) return SLIME_IO_ERR_LIMIT_EXCEEDED;
+    if (atomic_load_explicit(&net->live_listeners, memory_order_relaxed) >= net->max_conns) {
+        return SLIME_IO_ERR_LIMIT_EXCEEDED;
+    }
     int fd = socket(is_v6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return map_net_errno(errno);
     int yes = 1;
@@ -761,12 +899,13 @@ static slime_io_err_t listen_ss(
         *out_bound = from_ss(&bound_ss);
     }
     pthread_mutex_lock(&net->mu);
-    if (net->live_listeners >= net->max_conns || !alloc_net_slot(net->listeners, net->max_conns, fd, out_listener)) {
+    if (atomic_load_explicit(&net->live_listeners, memory_order_relaxed) >= net->max_conns
+        || !alloc_net_slot(net->listeners, net->max_conns, &net->next_listener_hint, fd, out_listener)) {
         pthread_mutex_unlock(&net->mu);
         close(fd);
         return SLIME_IO_ERR_LIMIT_EXCEEDED;
     }
-    net->live_listeners++;
+    atomic_fetch_add_explicit(&net->live_listeners, 1, memory_order_release);
     pthread_mutex_unlock(&net->mu);
     return SLIME_IO_OK;
 }
@@ -804,10 +943,13 @@ slime_io_err_t slime_net_v1_tcp_local_addr(
     uint64_t listener,
     slime_sockaddr_t *out_addr) {
     if (!net || !out_addr) return SLIME_IO_ERR_INVALID_INPUT;
-    pthread_mutex_lock(&((slime_net_v1_t *)net)->mu);
-    const net_slot_t *l = lookup_net_const(net->listeners, net->max_conns, listener);
-    int fd = l ? l->fd : -1;
-    pthread_mutex_unlock(&((slime_net_v1_t *)net)->mu);
+    if (!net->listeners || !slime_handle_valid(listener)) return SLIME_IO_ERR_STALE_HANDLE;
+    uint32_t slot = slime_handle_slot(listener);
+    if (slot > net->max_conns) return SLIME_IO_ERR_STALE_HANDLE;
+    net_slot_t *l = &((slime_net_v1_t *)net)->listeners[slot - 1u];
+    pthread_mutex_lock(&l->mu);
+    int fd = (l->used && !l->exhausted && l->gen == slime_handle_gen(listener)) ? l->fd : -1;
+    pthread_mutex_unlock(&l->mu);
     if (fd < 0) return SLIME_IO_ERR_STALE_HANDLE;
     struct sockaddr_storage ss;
     socklen_t slen = sizeof(ss);
@@ -823,13 +965,17 @@ slime_io_err_t slime_net_v1_tcp_accept(
     uint64_t *out_stream,
     slime_sockaddr_t *out_peer) {
     if (!net || !out_stream) return SLIME_IO_ERR_INVALID_INPUT;
-    pthread_mutex_lock(&net->mu);
-    net_slot_t *l = lookup_net(net->listeners, net->max_conns, listener);
-    int lfd = l ? l->fd : -1;
-    int full = (net->live_streams >= net->max_conns);
-    pthread_mutex_unlock(&net->mu);
+    if (!net->listeners || !slime_handle_valid(listener)) return SLIME_IO_ERR_STALE_HANDLE;
+    uint32_t lslot = slime_handle_slot(listener);
+    if (lslot > net->max_conns) return SLIME_IO_ERR_STALE_HANDLE;
+    net_slot_t *l = &net->listeners[lslot - 1u];
+    pthread_mutex_lock(&l->mu);
+    int lfd = (l->used && !l->exhausted && l->gen == slime_handle_gen(listener)) ? l->fd : -1;
+    pthread_mutex_unlock(&l->mu);
     if (lfd < 0) return SLIME_IO_ERR_STALE_HANDLE;
-    if (full) return SLIME_IO_ERR_LIMIT_EXCEEDED;
+    if (atomic_load_explicit(&net->live_streams, memory_order_relaxed) >= net->max_conns) {
+        return SLIME_IO_ERR_LIMIT_EXCEEDED;
+    }
     unsigned retries = 0;
     for (;;) {
         struct sockaddr_storage ss;
@@ -841,12 +987,13 @@ slime_io_err_t slime_net_v1_tcp_accept(
             (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, (socklen_t)sizeof(yes));
             if (set_nonblock(fd) != 0) { int e = errno; close(fd); return map_net_errno(e); }
             pthread_mutex_lock(&net->mu);
-            if (net->live_streams >= net->max_conns || !alloc_net_slot(net->streams, net->max_conns, fd, out_stream)) {
+            if (atomic_load_explicit(&net->live_streams, memory_order_relaxed) >= net->max_conns
+                || !alloc_net_slot(net->streams, net->max_conns, &net->next_stream_hint, fd, out_stream)) {
                 pthread_mutex_unlock(&net->mu);
                 close(fd);
                 return SLIME_IO_ERR_LIMIT_EXCEEDED;
             }
-            net->live_streams++;
+            atomic_fetch_add_explicit(&net->live_streams, 1, memory_order_release);
             pthread_mutex_unlock(&net->mu);
             if (out_peer) *out_peer = from_ss(&ss);
             return SLIME_IO_OK;
@@ -878,10 +1025,9 @@ static slime_io_err_t connect_one_ss(
     socklen_t slen,
     uint64_t deadline_ns,
     uint64_t *out_stream) {
-    pthread_mutex_lock(&net->mu);
-    int full = (net->live_streams >= net->max_conns);
-    pthread_mutex_unlock(&net->mu);
-    if (full) return SLIME_IO_ERR_LIMIT_EXCEEDED;
+    if (atomic_load_explicit(&net->live_streams, memory_order_relaxed) >= net->max_conns) {
+        return SLIME_IO_ERR_LIMIT_EXCEEDED;
+    }
     int fd = socket(ss->ss_family, SOCK_STREAM, 0);
     if (fd < 0) return map_net_errno(errno);
     disable_sigpipe(fd);
@@ -909,12 +1055,13 @@ static slime_io_err_t connect_one_ss(
         }
     }
     pthread_mutex_lock(&net->mu);
-    if (net->live_streams >= net->max_conns || !alloc_net_slot(net->streams, net->max_conns, fd, out_stream)) {
+    if (atomic_load_explicit(&net->live_streams, memory_order_relaxed) >= net->max_conns
+        || !alloc_net_slot(net->streams, net->max_conns, &net->next_stream_hint, fd, out_stream)) {
         pthread_mutex_unlock(&net->mu);
         close(fd);
         return SLIME_IO_ERR_LIMIT_EXCEEDED;
     }
-    net->live_streams++;
+    atomic_fetch_add_explicit(&net->live_streams, 1, memory_order_release);
     pthread_mutex_unlock(&net->mu);
     return SLIME_IO_OK;
 }
@@ -1077,10 +1224,13 @@ slime_io_err_t slime_net_v1_tcp_read(
     uint64_t deadline_ns,
     size_t *out_read) {
     if (!net || !out_read || (cap > 0 && !buf)) return SLIME_IO_ERR_INVALID_INPUT;
-    pthread_mutex_lock(&net->mu);
-    net_slot_t *s = lookup_net(net->streams, net->max_conns, stream);
-    int fd = s ? s->fd : -1;
-    pthread_mutex_unlock(&net->mu);
+    if (!net->streams || !slime_handle_valid(stream)) return SLIME_IO_ERR_STALE_HANDLE;
+    uint32_t slot = slime_handle_slot(stream);
+    if (slot > net->max_conns) return SLIME_IO_ERR_STALE_HANDLE;
+    net_slot_t *s = &net->streams[slot - 1u];
+    pthread_mutex_lock(&s->mu);
+    int fd = (s->used && !s->exhausted && s->gen == slime_handle_gen(stream)) ? s->fd : -1;
+    pthread_mutex_unlock(&s->mu);
     if (fd < 0) return SLIME_IO_ERR_STALE_HANDLE;
     for (;;) {
         ssize_t n = recv(fd, buf, cap, 0);
@@ -1103,11 +1253,15 @@ slime_io_err_t slime_net_v1_tcp_write(
     uint64_t deadline_ns,
     size_t *out_written) {
     if (!net || !out_written || (len > 0 && !buf)) return SLIME_IO_ERR_INVALID_INPUT;
-    pthread_mutex_lock(&net->mu);
-    net_slot_t *s = lookup_net(net->streams, net->max_conns, stream);
-    int fd = s ? s->fd : -1;
-    int wclosed = s ? s->write_closed : 0;
-    pthread_mutex_unlock(&net->mu);
+    if (!net->streams || !slime_handle_valid(stream)) return SLIME_IO_ERR_STALE_HANDLE;
+    uint32_t slot = slime_handle_slot(stream);
+    if (slot > net->max_conns) return SLIME_IO_ERR_STALE_HANDLE;
+    net_slot_t *s = &net->streams[slot - 1u];
+    pthread_mutex_lock(&s->mu);
+    int valid = (s->used && !s->exhausted && s->gen == slime_handle_gen(stream));
+    int fd = valid ? s->fd : -1;
+    int wclosed = valid ? s->write_closed : 0;
+    pthread_mutex_unlock(&s->mu);
     if (fd < 0) return SLIME_IO_ERR_STALE_HANDLE;
     if (wclosed) return SLIME_IO_ERR_CLOSED;
     int flags = 0;
@@ -1116,10 +1270,19 @@ slime_io_err_t slime_net_v1_tcp_write(
 #endif
     for (;;) {
         ssize_t n = send(fd, buf, len, flags);
-        if (n >= 0) { *out_written = (size_t)n; return SLIME_IO_OK; }
+        if (n >= 0) {
+            if ((size_t)n < len) {
+                atomic_store_explicit(&s->want_write, 1, memory_order_release);
+            } else if (atomic_load_explicit(&s->want_write, memory_order_relaxed) != 0) {
+                atomic_store_explicit(&s->want_write, 0, memory_order_release);
+            }
+            *out_written = (size_t)n;
+            return SLIME_IO_OK;
+        }
         int e = errno;
         if (e == EINTR) continue;
         if (e != EAGAIN && e != EWOULDBLOCK) return map_net_errno(e);
+        atomic_store_explicit(&s->want_write, 1, memory_order_release);
         if (deadline_ns == 0) return SLIME_IO_ERR_WOULD_BLOCK;
         int w = wait_fd(fd, POLLOUT, deadline_ns, NULL);
         if (w == -2) return SLIME_IO_ERR_TIMED_OUT;
@@ -1134,10 +1297,13 @@ slime_io_err_t slime_net_v1_tcp_poll_ready(
     uint64_t deadline_ns,
     uint32_t *out_events) {
     if (!net || !out_events) return SLIME_IO_ERR_INVALID_INPUT;
-    pthread_mutex_lock(&net->mu);
-    net_slot_t *s = lookup_net(net->streams, net->max_conns, stream);
-    int fd = s ? s->fd : -1;
-    pthread_mutex_unlock(&net->mu);
+    if (!net->streams || !slime_handle_valid(stream)) return SLIME_IO_ERR_STALE_HANDLE;
+    uint32_t slot = slime_handle_slot(stream);
+    if (slot > net->max_conns) return SLIME_IO_ERR_STALE_HANDLE;
+    net_slot_t *s = &net->streams[slot - 1u];
+    pthread_mutex_lock(&s->mu);
+    int fd = (s->used && !s->exhausted && s->gen == slime_handle_gen(stream)) ? s->fd : -1;
+    pthread_mutex_unlock(&s->mu);
     if (fd < 0) return SLIME_IO_ERR_STALE_HANDLE;
     short pe = 0;
     if (interest & (SLIME_READY_READ | SLIME_READY_HUP)) pe |= POLLIN;
@@ -1157,72 +1323,471 @@ slime_io_err_t slime_net_v1_tcp_poll_ready(
 
 slime_io_err_t slime_net_v1_tcp_shutdown_write(slime_net_v1_t *net, uint64_t stream) {
     if (!net) return SLIME_IO_ERR_INVALID_INPUT;
-    pthread_mutex_lock(&net->mu);
-    net_slot_t *s = lookup_net(net->streams, net->max_conns, stream);
-    if (!s) {
-        pthread_mutex_unlock(&net->mu);
+    if (!net->streams || !slime_handle_valid(stream)) return SLIME_IO_ERR_STALE_HANDLE;
+    uint32_t slot = slime_handle_slot(stream);
+    if (slot > net->max_conns) return SLIME_IO_ERR_STALE_HANDLE;
+    net_slot_t *s = &net->streams[slot - 1u];
+    pthread_mutex_lock(&s->mu);
+    if (!s->used || s->exhausted || s->gen != slime_handle_gen(stream)) {
+        pthread_mutex_unlock(&s->mu);
         return SLIME_IO_ERR_STALE_HANDLE;
     }
     int fd = s->fd;
     s->write_closed = 1;
-    pthread_mutex_unlock(&net->mu);
+    pthread_mutex_unlock(&s->mu);
     return (shutdown(fd, SHUT_WR) == 0) ? SLIME_IO_OK : map_net_errno(errno);
 }
 
-slime_io_err_t slime_net_v1_tcp_reset(slime_net_v1_t *net, uint64_t stream) {
+static slime_io_err_t close_stream_internal(slime_net_v1_t *net, uint64_t stream, int send_rst) {
     if (!net) return SLIME_IO_ERR_INVALID_INPUT;
+    if (!net->streams || !slime_handle_valid(stream)) return SLIME_IO_ERR_STALE_HANDLE;
+    uint32_t slot = slime_handle_slot(stream);
+    if (slot > net->max_conns) return SLIME_IO_ERR_STALE_HANDLE;
+    net_slot_t *s = &net->streams[slot - 1u];
     pthread_mutex_lock(&net->mu);
-    net_slot_t *s = lookup_net(net->streams, net->max_conns, stream);
-    if (!s) {
+    pthread_mutex_lock(&s->mu);
+    if (!s->used || s->exhausted || s->gen != slime_handle_gen(stream)) {
+        pthread_mutex_unlock(&s->mu);
         pthread_mutex_unlock(&net->mu);
         return SLIME_IO_ERR_STALE_HANDLE;
     }
-    struct linger lin;
-    lin.l_onoff = 1;
-    lin.l_linger = 0;
-    (void)setsockopt(s->fd, SOL_SOCKET, SO_LINGER, &lin, (socklen_t)sizeof(lin));
     int fd = s->fd;
+    if (send_rst) {
+        struct linger lin = { 1, 0 };
+        (void)setsockopt(fd, SOL_SOCKET, SO_LINGER, &lin, (socklen_t)sizeof(lin));
+    }
+    if (s->watched_events != 0 && s->watched_fd == fd) {
+        pthread_mutex_lock(&net->reactor_mu);
+        reactor_detach_fd_locked(net, fd, s->watched_events);
+        pthread_mutex_unlock(&net->reactor_mu);
+    }
+    s->watched_events = 0;
+    s->watched_fd = -1;
     s->fd = -1;
     s->used = 0;
+    atomic_store_explicit(&s->want_write, 0, memory_order_relaxed);
     if (s->gen == UINT32_MAX) s->exhausted = 1;
     else s->gen++;
-    net->live_streams--;
+    atomic_fetch_sub_explicit(&net->live_streams, 1, memory_order_release);
+    pthread_mutex_unlock(&s->mu);
     pthread_mutex_unlock(&net->mu);
     return (close(fd) == 0) ? SLIME_IO_OK : map_net_errno(errno);
 }
 
+slime_io_err_t slime_net_v1_tcp_reset(slime_net_v1_t *net, uint64_t stream) {
+    return close_stream_internal(net, stream, 1);
+}
+
 slime_io_err_t slime_net_v1_tcp_close(slime_net_v1_t *net, uint64_t stream) {
-    if (!net) return SLIME_IO_ERR_INVALID_INPUT;
-    pthread_mutex_lock(&net->mu);
-    net_slot_t *s = lookup_net(net->streams, net->max_conns, stream);
-    if (!s) {
-        pthread_mutex_unlock(&net->mu);
-        return SLIME_IO_ERR_STALE_HANDLE;
-    }
-    int fd = s->fd;
-    s->fd = -1;
-    s->used = 0;
-    if (s->gen == UINT32_MAX) s->exhausted = 1;
-    else s->gen++;
-    net->live_streams--;
-    pthread_mutex_unlock(&net->mu);
-    return (close(fd) == 0) ? SLIME_IO_OK : map_net_errno(errno);
+    return close_stream_internal(net, stream, 0);
 }
 
 slime_io_err_t slime_net_v1_listener_close(slime_net_v1_t *net, uint64_t listener) {
     if (!net) return SLIME_IO_ERR_INVALID_INPUT;
+    if (!net->listeners || !slime_handle_valid(listener)) return SLIME_IO_ERR_STALE_HANDLE;
+    uint32_t slot = slime_handle_slot(listener);
+    if (slot > net->max_conns) return SLIME_IO_ERR_STALE_HANDLE;
+    net_slot_t *l = &net->listeners[slot - 1u];
     pthread_mutex_lock(&net->mu);
-    net_slot_t *l = lookup_net(net->listeners, net->max_conns, listener);
-    if (!l) {
+    pthread_mutex_lock(&l->mu);
+    if (!l->used || l->exhausted || l->gen != slime_handle_gen(listener)) {
+        pthread_mutex_unlock(&l->mu);
         pthread_mutex_unlock(&net->mu);
         return SLIME_IO_ERR_STALE_HANDLE;
     }
     int fd = l->fd;
+    if (l->watched_events != 0 && l->watched_fd == fd) {
+        pthread_mutex_lock(&net->reactor_mu);
+        reactor_detach_fd_locked(net, fd, l->watched_events);
+        if (net->reactor_listener_handle == listener) {
+            net->reactor_listener_handle = 0;
+            net->reactor_listener_fd = -1;
+        }
+        pthread_mutex_unlock(&net->reactor_mu);
+    }
+    l->watched_events = 0;
+    l->watched_fd = -1;
     l->fd = -1;
     l->used = 0;
     if (l->gen == UINT32_MAX) l->exhausted = 1;
     else l->gen++;
-    net->live_listeners--;
+    atomic_fetch_sub_explicit(&net->live_listeners, 1, memory_order_release);
+    pthread_mutex_unlock(&l->mu);
     pthread_mutex_unlock(&net->mu);
     return (close(fd) == 0) ? SLIME_IO_OK : map_net_errno(errno);
+}
+
+slime_io_err_t slime_net_v1_wait(
+    slime_net_v1_t *net,
+    uint64_t listener,
+    const uint64_t *conns,
+    size_t conn_count,
+    const slime_wait_chan_t *chan,
+    uint64_t deadline_ns,
+    uint32_t *out_kind,
+    uint64_t *out_stream,
+    uint64_t *out_ready_indices,
+    size_t ready_cap,
+    size_t *out_ready_count,
+    void *out_msg) {
+    if (!net || !out_kind || (conn_count > 0 && !conns)) {
+        return SLIME_IO_ERR_INVALID_INPUT;
+    }
+    if (out_ready_count) *out_ready_count = 0;
+    if (out_stream) *out_stream = 0;
+    *out_kind = SLIME_WAIT_TIME_UP;
+
+    int lfd = -1;
+    net_slot_t *lslot = NULL;
+    if (listener != 0 && atomic_load_explicit(&net->live_streams, memory_order_relaxed) < net->max_conns) {
+        if (!net->listeners || !slime_handle_valid(listener)) return SLIME_IO_ERR_STALE_HANDLE;
+        uint32_t idx = slime_handle_slot(listener);
+        if (idx > net->max_conns) return SLIME_IO_ERR_STALE_HANDLE;
+        lslot = &net->listeners[idx - 1u];
+        pthread_mutex_lock(&lslot->mu);
+        lfd = (lslot->used && !lslot->exhausted && lslot->gen == slime_handle_gen(listener)) ? lslot->fd : -1;
+        pthread_mutex_unlock(&lslot->mu);
+        if (lfd < 0) return SLIME_IO_ERR_STALE_HANDLE;
+    }
+
+    int chan_wfd = -1;
+    int chan_active = 0;
+    if (chan && chan->chan && chan->try_recv && chan->wake_fd && chan->wake_arm && chan->wake_disarm) {
+        chan_wfd = chan->wake_fd(chan->chan);
+        if (chan_wfd >= 0) {
+            chan_active = 1;
+            chan->wake_arm(chan->chan);
+            int crc = chan->try_recv(chan->chan, out_msg);
+            if (crc == 1) {
+                chan->wake_disarm(chan->chan);
+                *out_kind = SLIME_WAIT_MESSAGE;
+                return SLIME_IO_OK;
+            }
+            if (crc == -1) {
+                /* Channel is closed and drained: keep waiting on sockets/listener without waking on wake_fd. */
+                chan->wake_disarm(chan->chan);
+                chan_active = 0;
+            }
+        }
+    }
+
+#if defined(SLIME_NET_KQUEUE) || defined(SLIME_NET_EPOLL)
+    pthread_mutex_lock(&net->reactor_mu);
+    if (ensure_reactor_locked(net) != 0) {
+        pthread_mutex_unlock(&net->reactor_mu);
+        if (chan_active) chan->wake_disarm(chan->chan);
+        return SLIME_IO_ERR_IO;
+    }
+    int rfd = net->reactor_fd;
+
+    int want_chan_fd = chan_active ? chan_wfd : -1;
+    const void *want_chan_ptr = chan_active ? chan->chan : NULL;
+    if (net->reactor_chan_fd != want_chan_fd || net->reactor_chan_ptr != want_chan_ptr) {
+        if (net->reactor_chan_fd >= 0 && net->reactor_chan_fd != want_chan_fd) {
+            reactor_detach_fd_locked(net, net->reactor_chan_fd, SLIME_EV_READ);
+        }
+        if (want_chan_fd >= 0) {
+            reactor_watch_fd_locked(net, want_chan_fd, 0, SLIME_EV_READ, SLIME_NET_TAG_CHAN);
+        }
+        net->reactor_chan_fd = want_chan_fd;
+        net->reactor_chan_ptr = want_chan_ptr;
+    }
+
+    if (lslot && (net->reactor_listener_handle != listener || net->reactor_listener_fd != lfd)) {
+        pthread_mutex_unlock(&net->reactor_mu);
+        pthread_mutex_lock(&lslot->mu);
+        pthread_mutex_lock(&net->reactor_mu);
+        if (lslot->used && !lslot->exhausted && lslot->gen == slime_handle_gen(listener)) {
+            if (net->reactor_listener_handle != listener || net->reactor_listener_fd != lslot->fd) {
+                if (net->reactor_listener_fd >= 0) {
+                    reactor_detach_fd_locked(net, net->reactor_listener_fd, SLIME_EV_READ);
+                }
+                net->reactor_listener_handle = listener;
+                net->reactor_listener_fd = lslot->fd;
+            }
+            if (lslot->watched_fd != lslot->fd || lslot->watched_events != SLIME_EV_READ) {
+                uint8_t prev = (lslot->watched_fd == lslot->fd) ? lslot->watched_events : 0;
+                reactor_watch_fd_locked(net, lslot->fd, prev, SLIME_EV_READ, SLIME_NET_TAG_LISTENER);
+                lslot->watched_fd = lslot->fd;
+                lslot->watched_events = SLIME_EV_READ;
+            }
+        }
+        pthread_mutex_unlock(&net->reactor_mu);
+        pthread_mutex_unlock(&lslot->mu);
+        pthread_mutex_lock(&net->reactor_mu);
+    }
+
+    uint64_t wait_gen = ++net->cur_wait_gen;
+    if (wait_gen == 0) {
+        memset(net->slot_wait_gen, 0, net->max_conns * sizeof(uint64_t));
+        wait_gen = ++net->cur_wait_gen;
+    }
+    pthread_mutex_unlock(&net->reactor_mu);
+
+    uint32_t stack_idxs[128];
+    uint32_t stack_vecs[128];
+    uint32_t *reg_idxs = (conn_count <= 128u) ? stack_idxs : (uint32_t *)malloc(conn_count * sizeof(uint32_t));
+    uint32_t *reg_vecs = (conn_count <= 128u) ? stack_vecs : (uint32_t *)malloc(conn_count * sizeof(uint32_t));
+    size_t reg_n = 0;
+    if (!reg_idxs || !reg_vecs) {
+        if (reg_idxs != stack_idxs) free(reg_idxs);
+        if (reg_vecs != stack_vecs) free(reg_vecs);
+        if (chan_active) chan->wake_disarm(chan->chan);
+        return SLIME_IO_ERR_OTHER;
+    }
+    for (size_t i = 0; i < conn_count; i++) {
+        uint64_t h = conns[i];
+        if (!slime_handle_valid(h)) continue;
+        uint32_t slot = slime_handle_slot(h);
+        if (slot > net->max_conns) continue;
+        uint32_t idx = slot - 1u;
+        net_slot_t *s = &net->streams[idx];
+        pthread_mutex_lock(&s->mu);
+        if (s->used && !s->exhausted && s->gen == slime_handle_gen(h) && s->fd >= 0) {
+            uint8_t want = SLIME_EV_READ
+                | (atomic_load_explicit(&s->want_write, memory_order_relaxed) ? SLIME_EV_WRITE : 0);
+            int fd = s->fd;
+            if (s->watched_fd != fd || s->watched_events != want) {
+                uint8_t prev = (s->watched_fd == fd) ? s->watched_events : 0;
+                pthread_mutex_lock(&net->reactor_mu);
+                reactor_watch_fd_locked(net, fd, prev, want, SLIME_NET_TAG_STREAM_BASE + (uint64_t)idx);
+                pthread_mutex_unlock(&net->reactor_mu);
+                s->watched_fd = fd;
+                s->watched_events = want;
+            }
+            reg_idxs[reg_n] = idx;
+            reg_vecs[reg_n] = (uint32_t)i;
+            reg_n++;
+        }
+        pthread_mutex_unlock(&s->mu);
+    }
+    if (reg_n > 0) {
+        pthread_mutex_lock(&net->reactor_mu);
+        for (size_t k = 0; k < reg_n; k++) {
+            uint32_t idx = reg_idxs[k];
+            net->slot_to_vec[idx] = reg_vecs[k];
+            net->slot_wait_gen[idx] = wait_gen;
+        }
+        pthread_mutex_unlock(&net->reactor_mu);
+    }
+    if (reg_idxs != stack_idxs) free(reg_idxs);
+    if (reg_vecs != stack_vecs) free(reg_vecs);
+
+    slime_io_err_t rc = SLIME_IO_OK;
+    for (;;) {
+        int timeout_ms = -1;
+        uint64_t rem_ns = 0;
+        if (deadline_ns == 0) {
+            timeout_ms = 0;
+        } else if (deadline_ns != UINT64_MAX) {
+            uint64_t now = net_now_ns();
+            if (now >= deadline_ns) {
+                *out_kind = SLIME_WAIT_TIME_UP;
+                break;
+            }
+            rem_ns = deadline_ns - now;
+            uint64_t ms = (rem_ns + 999999ULL) / 1000000ULL;
+            timeout_ms = (ms > (uint64_t)INT_MAX) ? INT_MAX : (int)ms;
+        }
+
+        int chan_fired = 0;
+        int listen_fired = 0;
+        size_t ready_n = 0;
+        uint64_t seen_gen = ++net->cur_seen_gen;
+        if (seen_gen == 0) {
+            memset(net->slot_seen_gen, 0, net->max_conns * sizeof(uint64_t));
+            seen_gen = ++net->cur_seen_gen;
+        }
+
+#if defined(SLIME_NET_KQUEUE)
+        struct kevent evs[128];
+        struct timespec ts;
+        const struct timespec *tsp = NULL;
+        if (deadline_ns == 0) {
+            ts.tv_sec = 0; ts.tv_nsec = 0; tsp = &ts;
+        } else if (deadline_ns != UINT64_MAX) {
+            ts.tv_sec = (time_t)(rem_ns / 1000000000ULL);
+            ts.tv_nsec = (long)(rem_ns % 1000000000ULL);
+            tsp = &ts;
+        }
+        int n = kevent(rfd, NULL, 0, evs, 128, tsp);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            rc = map_net_errno(errno);
+            break;
+        }
+        for (int i = 0; i < n; i++) {
+            uint64_t tag = (uint64_t)(uintptr_t)evs[i].udata;
+            if (tag == SLIME_NET_TAG_CHAN) {
+                chan_fired = 1;
+            } else if (tag == SLIME_NET_TAG_LISTENER) {
+                listen_fired = 1;
+            } else if (tag >= SLIME_NET_TAG_STREAM_BASE) {
+                uint64_t idx = tag - SLIME_NET_TAG_STREAM_BASE;
+                if (idx < net->max_conns
+                    && net->slot_wait_gen[idx] == wait_gen
+                    && net->slot_seen_gen[idx] != seen_gen) {
+                    net->slot_seen_gen[idx] = seen_gen;
+                    if (out_ready_indices && ready_n < ready_cap) {
+                        out_ready_indices[ready_n++] = (uint64_t)net->slot_to_vec[idx];
+                    }
+                }
+            }
+        }
+#else
+        struct epoll_event evs[128];
+        int n = epoll_wait(rfd, evs, 128, timeout_ms);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            rc = map_net_errno(errno);
+            break;
+        }
+        for (int i = 0; i < n; i++) {
+            uint64_t tag = evs[i].data.u64;
+            if (tag == SLIME_NET_TAG_CHAN) {
+                chan_fired = 1;
+            } else if (tag == SLIME_NET_TAG_LISTENER) {
+                listen_fired = 1;
+            } else if (tag >= SLIME_NET_TAG_STREAM_BASE) {
+                uint64_t idx = tag - SLIME_NET_TAG_STREAM_BASE;
+                if (idx < net->max_conns
+                    && net->slot_wait_gen[idx] == wait_gen
+                    && net->slot_seen_gen[idx] != seen_gen) {
+                    net->slot_seen_gen[idx] = seen_gen;
+                    if (out_ready_indices && ready_n < ready_cap) {
+                        out_ready_indices[ready_n++] = (uint64_t)net->slot_to_vec[idx];
+                    }
+                }
+            }
+        }
+#endif
+        (void)timeout_ms;
+        if (n == 0) {
+            *out_kind = SLIME_WAIT_TIME_UP;
+            break;
+        }
+
+        /* Rotate tie-break order across Message, Ready, and Visitor to prevent starvation. */
+        uint8_t start_p = net->wait_prio;
+        net->wait_prio = (uint8_t)((start_p + 1u) % 3u);
+        int decided = 0;
+        for (uint8_t step = 0; step < 3u && !decided; step++) {
+            uint8_t p = (uint8_t)((start_p + step) % 3u);
+            if (p == 0u && chan_fired && chan_active) {
+                int crc = chan->try_recv(chan->chan, out_msg);
+                if (crc == 1) {
+                    *out_kind = SLIME_WAIT_MESSAGE;
+                    decided = 1;
+                } else if (crc == -1) {
+                    chan_active = 0;
+                }
+            } else if (p == 1u && ready_n > 0) {
+                *out_kind = SLIME_WAIT_READY;
+                if (out_ready_count) *out_ready_count = ready_n;
+                decided = 1;
+            } else if (p == 2u && listen_fired && out_stream) {
+                slime_sockaddr_t peer;
+                memset(&peer, 0, sizeof(peer));
+                slime_io_err_t arc = slime_net_v1_tcp_accept(net, listener, 0, out_stream, &peer);
+                if (arc == SLIME_IO_OK) {
+                    *out_kind = SLIME_WAIT_VISITOR;
+                    decided = 1;
+                } else if (arc != SLIME_IO_ERR_WOULD_BLOCK) {
+                    rc = arc;
+                    decided = 1;
+                }
+            }
+        }
+        if (decided) break;
+    }
+    if (chan_active) chan->wake_disarm(chan->chan);
+    return rc;
+#else
+    /* Portable poll(2) fallback for targets without epoll/kqueue. */
+    size_t extra = (lfd >= 0 ? 1u : 0u) + (chan_active ? 1u : 0u);
+    size_t total = extra + conn_count;
+    struct pollfd stack_pfds[64];
+    uint64_t stack_tags[64];
+    struct pollfd *pfds = (total <= 64u) ? stack_pfds : (struct pollfd *)malloc(total * sizeof(*pfds));
+    uint64_t *tags = (total <= 64u) ? stack_tags : (uint64_t *)malloc(total * sizeof(*tags));
+    if (!pfds || !tags) {
+        if (pfds != stack_pfds) free(pfds);
+        if (tags != stack_tags) free(tags);
+        if (chan_active) chan->wake_disarm(chan->chan);
+        return SLIME_IO_ERR_OTHER;
+    }
+    slime_io_err_t rc = SLIME_IO_OK;
+    for (;;) {
+        size_t m = 0;
+        if (chan_active) {
+            pfds[m].fd = chan_wfd; pfds[m].events = POLLIN; pfds[m].revents = 0;
+            tags[m++] = SLIME_NET_TAG_CHAN;
+        }
+        if (lfd >= 0) {
+            pfds[m].fd = lfd; pfds[m].events = POLLIN; pfds[m].revents = 0;
+            tags[m++] = SLIME_NET_TAG_LISTENER;
+        }
+        for (size_t i = 0; i < conn_count; i++) {
+            uint64_t h = conns[i];
+            if (!slime_handle_valid(h)) continue;
+            uint32_t slot = slime_handle_slot(h);
+            if (slot > net->max_conns) continue;
+            net_slot_t *s = &net->streams[slot - 1u];
+            pthread_mutex_lock(&s->mu);
+            if (s->used && !s->exhausted && s->gen == slime_handle_gen(h) && s->fd >= 0) {
+                pfds[m].fd = s->fd;
+                pfds[m].events = (short)(POLLIN | (atomic_load_explicit(&s->want_write, memory_order_relaxed) ? POLLOUT : 0));
+                pfds[m].revents = 0;
+                tags[m++] = SLIME_NET_TAG_STREAM_BASE + i;
+            }
+            pthread_mutex_unlock(&s->mu);
+        }
+        int timeout_ms = -1;
+        if (deadline_ns == 0) {
+            timeout_ms = 0;
+        } else if (deadline_ns != UINT64_MAX) {
+            uint64_t now = net_now_ns();
+            if (now >= deadline_ns) { *out_kind = SLIME_WAIT_TIME_UP; break; }
+            uint64_t ms = (deadline_ns - now + 999999ULL) / 1000000ULL;
+            timeout_ms = (ms > (uint64_t)INT_MAX) ? INT_MAX : (int)ms;
+        }
+        int pr = poll(pfds, (nfds_t)m, timeout_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            rc = map_net_errno(errno);
+            break;
+        }
+        if (pr == 0) { *out_kind = SLIME_WAIT_TIME_UP; break; }
+        size_t ready_n = 0;
+        int decided = 0;
+        for (size_t i = 0; i < m; i++) {
+            if (pfds[i].revents == 0) continue;
+            if (tags[i] == SLIME_NET_TAG_CHAN && chan_active) {
+                int crc = chan->try_recv(chan->chan, out_msg);
+                if (crc == 1) { *out_kind = SLIME_WAIT_MESSAGE; decided = 1; break; }
+                if (crc == -1) chan_active = 0;
+            } else if (tags[i] == SLIME_NET_TAG_LISTENER && out_stream) {
+                slime_sockaddr_t peer;
+                memset(&peer, 0, sizeof(peer));
+                slime_io_err_t arc = slime_net_v1_tcp_accept(net, listener, 0, out_stream, &peer);
+                if (arc == SLIME_IO_OK) { *out_kind = SLIME_WAIT_VISITOR; decided = 1; break; }
+                if (arc != SLIME_IO_ERR_WOULD_BLOCK) { rc = arc; decided = 1; break; }
+            } else if (tags[i] >= SLIME_NET_TAG_STREAM_BASE) {
+                if (out_ready_indices && ready_n < ready_cap) {
+                    out_ready_indices[ready_n++] = tags[i] - SLIME_NET_TAG_STREAM_BASE;
+                }
+            }
+        }
+        if (decided) break;
+        if (ready_n > 0) {
+            *out_kind = SLIME_WAIT_READY;
+            if (out_ready_count) *out_ready_count = ready_n;
+            break;
+        }
+    }
+    if (pfds != stack_pfds) free(pfds);
+    if (tags != stack_tags) free(tags);
+    if (chan_active) chan->wake_disarm(chan->chan);
+    return rc;
+#endif
 }

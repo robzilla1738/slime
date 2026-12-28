@@ -6186,6 +6186,18 @@ targets = ["vm", "jit", "native"]
 doc = "Resolves a granted hostname once, blocks private/non-global IPs, and connects directly to a validated IP."
 
 [[builtins]]
+receiver = "Net"
+method = "wait"
+kind = "cap"
+cap = "Net"
+signature = "Net.wait(listener: TcpListener, conns: Vec<TcpStream>, replies: Chan<T>, deadline_ns: u64) -> WaitEvent<T>"
+params = ["TcpListener", "Vec<TcpStream>", "Chan<T>", "U64"]
+returns = "WaitEvent<T>"
+example = "pub fn main() uses { Net, Chan, Clock } { if false { let (tx, rx) = Chan.bounded.<i32>(1usize); if let Ok(l) = Net.tcp_listen_addr(\"127.0.0.1:0\") { let cs: Vec<TcpStream> = Vec.new(); match Net.wait(l, cs, rx, Clock.now_ns()) { .Visitor(s) => { let _ = s.close() }, .Ready(_) => {}, .Message(_) => {}, .TimeUp => {} }; for s in cs { let _ = s.close() }; let _ = l.close() }; tx.close(); rx.close() } }"
+targets = ["vm", "jit", "native"]
+doc = "Sleeps until a connection arrives, a tracked socket is ready, a channel message arrives, or deadline_ns expires."
+
+[[builtins]]
 receiver = "Db"
 method = "canon_json"
 kind = "cap"

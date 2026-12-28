@@ -243,6 +243,14 @@ void slime_chan_get_stats(slime_chan_t *chan, slime_chan_stats_t *out_stats);
 size_t slime_chan_waiter_count(slime_chan_t *chan);
 void slime_chan_close(slime_chan_t *chan, slime_task_id_t by_task);
 
+/* Lazily creates and returns a non-blocking readiness fd for Net.wait
+ * (eventfd on Linux, pipe read end on macOS/BSD; -1 on unsupported/error).
+ * Call wake_arm before draining with slime_chan_recv_state, and wake_disarm
+ * after the reactor poll returns. Sends coalesce to at most one write per arm. */
+int slime_chan_wake_fd(slime_chan_t *chan);
+void slime_chan_wake_arm(slime_chan_t *chan);
+void slime_chan_wake_disarm(slime_chan_t *chan);
+
 /* Fair FIFO ticket lock. */
 slime_lock_t *slime_lock_create(slime_task_pool_t *pool, const char *label);
 void slime_lock_destroy(slime_lock_t *lock);

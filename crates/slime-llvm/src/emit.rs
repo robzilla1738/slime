@@ -8023,6 +8023,9 @@ impl<'a> FnEmitter<'a> {
                         Some(slime_mir::MirIntrinsic::ChanSendWait { elem_ty }) => {
                             Some((3usize, elem_ty))
                         }
+                        Some(slime_mir::MirIntrinsic::NetWait { elem_ty }) => {
+                            Some((6usize, elem_ty))
+                        }
                         _ => None,
                     };
                     if let Some((out_idx, elem_ty)) = chan_out {

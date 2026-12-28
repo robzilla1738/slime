@@ -175,6 +175,7 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                 | MirIntrinsic::ChanRecvState { elem_ty }
                 | MirIntrinsic::ChanRecvWait { elem_ty }
                 | MirIntrinsic::ChanSendWait { elem_ty }
+                | MirIntrinsic::NetWait { elem_ty }
                 | MirIntrinsic::LockNew { elem_ty } => {
                     mark_type(module, elem_ty, &mut live_structs, &mut live_enums, &mut live_table_types, &mut live_tables, &mut live_sigs);
                 }
@@ -792,6 +793,7 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                 MirIntrinsic::ChanRecvState { elem_ty } => MirIntrinsic::ChanRecvState { elem_ty: remap_ty(elem_ty) },
                 MirIntrinsic::ChanRecvWait { elem_ty } => MirIntrinsic::ChanRecvWait { elem_ty: remap_ty(elem_ty) },
                 MirIntrinsic::ChanSendWait { elem_ty } => MirIntrinsic::ChanSendWait { elem_ty: remap_ty(elem_ty) },
+                MirIntrinsic::NetWait { elem_ty } => MirIntrinsic::NetWait { elem_ty: remap_ty(elem_ty) },
                 MirIntrinsic::LockNew { elem_ty } => MirIntrinsic::LockNew { elem_ty: remap_ty(elem_ty) },
                 MirIntrinsic::LockWith { elem_ty, callback } => MirIntrinsic::LockWith {
                     elem_ty: remap_ty(elem_ty),

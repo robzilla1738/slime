@@ -47,6 +47,7 @@ pub(super) fn transfer_error(
         Ty::RecvState(t) | Ty::SendOwnedResult(t) | Ty::RecvWaitResult(t) | Ty::SendWaitResult(t) => {
             transfer_error(hir, t, boundary, visited, require)
         }
+        Ty::WaitEvent(_) => Some("`@linear` handle"),
         Ty::BuiltinHandle(hk) if !hk.is_send() => {
             Some("handle is not Send across threads or channels")
         }

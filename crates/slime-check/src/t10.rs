@@ -28,6 +28,7 @@ fn interior_mut_inner(hir: &HirModule, ty: &Ty, visited: &mut HashSet<DefId>) ->
         Ty::RecvState(t) | Ty::SendOwnedResult(t) | Ty::RecvWaitResult(t) | Ty::SendWaitResult(t) => {
             interior_mut_inner(hir, t, visited)
         }
+        Ty::WaitEvent(_) => Some("`@linear` handle `TcpStream`".to_owned()),
         Ty::AtomicU64 | Ty::AtomicBool => Some("atomic cell".to_owned()),
         Ty::Named(did, args) => {
             if let Some(s) = hir.structs.get(did) {

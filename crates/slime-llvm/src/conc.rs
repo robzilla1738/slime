@@ -9,7 +9,7 @@
 
 use std::fmt::Write as _;
 
-use slime_mir::{Function, MirIntrinsic, Module};
+use slime_mir::{Function, MirIntrinsic, Module, Type};
 
 use super::{abi, llvm_type, llvm_type_size_align, CodegenOptions, Target};
 
@@ -27,6 +27,7 @@ pub(super) fn module_uses_tasks(m: &Module) -> bool {
                     | MirIntrinsic::ChanRecvState { .. }
                     | MirIntrinsic::ChanRecvWait { .. }
                     | MirIntrinsic::ChanSendWait { .. }
+                    | MirIntrinsic::NetWait { .. }
                     | MirIntrinsic::ChanClose
                     | MirIntrinsic::ChanDrop
                     | MirIntrinsic::LockNew { .. }
@@ -66,6 +67,16 @@ pub(super) fn module_uses_conc_alloc(m: &Module) -> bool {
 pub(super) fn emit_task_decls(out: &mut String, m: &Module, target: Target) {
     if !module_uses_tasks(m) || target != Target::Native {
         return;
+    }
+    if m.functions.iter().any(|f| matches!(f.intrinsic, Some(MirIntrinsic::NetWait { .. }))) {
+        out.push_str(
+            r#"
+declare i32 @slime_chan_wake_fd(ptr)
+declare void @slime_chan_wake_arm(ptr)
+declare void @slime_chan_wake_disarm(ptr)
+declare i32 @slime_cap_net_wait(i64, ptr, i64, ptr, ptr, ptr, ptr, ptr, i64, ptr, ptr, ptr, i64, ptr, ptr) nounwind
+"#,
+        );
     }
     out.push_str(
         r#"
@@ -621,6 +632,73 @@ pub(super) fn emit_conc_intrinsic(
                 };
                 let _ = writeln!(out, "  %rc = call i32 @slime_chan_send_wait_blocking(ptr %ch, ptr {item_ptr}, i64 %p2, ptr %p3)");
                 let _ = writeln!(out, "  ret i32 %rc");
+            }
+        }
+        MirIntrinsic::NetWait { .. } => {
+            if is_wasm {
+                let _ = writeln!(out, "  unreachable");
+            } else {
+                let ready_etid = match f.param_locals().get(5).map(|p| &p.ty) {
+                    Some(Type::Ref { inner, .. }) => match inner.as_ref() {
+                        Type::Table(etid) => etid.0,
+                        other => panic!("NetWait param 5 inner must be Table, got {other:?}"),
+                    },
+                    other => panic!("NetWait param 5 must be &mut Table, got {other:?}"),
+                };
+                let _ = writeln!(out, "  br label %nw_entry");
+                let _ = writeln!(out, "nw_entry:");
+                let _ = writeln!(out, "  %conns_ptr = load ptr, ptr %p1");
+                let _ = writeln!(out, "  %conns_len_p = getelementptr %slime.Table, ptr %p1, i32 0, i32 1");
+                let _ = writeln!(out, "  %conns_len32 = load i32, ptr %conns_len_p");
+                let _ = writeln!(out, "  %conns_len = zext i32 %conns_len32 to i64");
+                let _ = writeln!(out, "  %stk_buf = alloca [128 x i64], align 8");
+                let _ = writeln!(out, "  %use_heap = icmp ugt i64 %conns_len, 128");
+                let _ = writeln!(out, "  br i1 %use_heap, label %alloc_rb, label %have_rb");
+                let _ = writeln!(out, "alloc_rb:");
+                let _ = writeln!(out, "  %rbytes = mul i64 %conns_len, 8");
+                let _ = writeln!(out, "  %hp_buf = call ptr @malloc(i64 %rbytes)");
+                let _ = writeln!(out, "  br label %have_rb");
+                let _ = writeln!(out, "have_rb:");
+                let _ = writeln!(out, "  %rbuf = phi ptr [ %stk_buf, %nw_entry ], [ %hp_buf, %alloc_rb ]");
+                let _ = writeln!(out, "  %kind_p = alloca i32, align 4");
+                let _ = writeln!(out, "  %rcnt_p = alloca i64, align 8");
+                let _ = writeln!(out, "  %ch = inttoptr i64 %p2 to ptr");
+                let _ = writeln!(out, "  %rc = call i32 @slime_cap_net_wait(i64 %p0, ptr %conns_ptr, i64 %conns_len, ptr %ch, ptr @slime_chan_wake_fd, ptr @slime_chan_wake_arm, ptr @slime_chan_wake_disarm, ptr @slime_chan_recv_state, i64 %p3, ptr %kind_p, ptr %p4, ptr %rbuf, i64 %conns_len, ptr %rcnt_p, ptr %p6)");
+                let _ = writeln!(out, "  %is_perm = icmp eq i32 %rc, 3");
+                let _ = writeln!(out, "  %is_stale = icmp eq i32 %rc, 16");
+                let _ = writeln!(out, "  %bad_rc = or i1 %is_perm, %is_stale");
+                let _ = writeln!(out, "  br i1 %bad_rc, label %wait_trap, label %wait_ok");
+                let _ = writeln!(out, "wait_trap:");
+                let _ = writeln!(out, "  %tcode = select i1 %is_perm, i32 14, i32 4");
+                let _ = writeln!(out, "  call void @__slime_trap(i32 %tcode)");
+                let _ = writeln!(out, "  unreachable");
+                let _ = writeln!(out, "wait_ok:");
+                let _ = writeln!(out, "  %kind = load i32, ptr %kind_p, align 4");
+                let _ = writeln!(out, "  %is_ready = icmp eq i32 %kind, 1");
+                let _ = writeln!(out, "  br i1 %is_ready, label %fill_ready, label %maybe_free");
+                let _ = writeln!(out, "fill_ready:");
+                let _ = writeln!(out, "  %rcnt = load i64, ptr %rcnt_p, align 8");
+                let _ = writeln!(out, "  %has_any = icmp ugt i64 %rcnt, 0");
+                let _ = writeln!(out, "  br i1 %has_any, label %res_ready, label %maybe_free");
+                let _ = writeln!(out, "res_ready:");
+                let _ = writeln!(out, "  %rcnt32 = trunc i64 %rcnt to i32");
+                let _ = writeln!(out, "  call void @__slime_tbl{ready_etid}_reserve(ptr %p5, i32 %rcnt32)");
+                let _ = writeln!(out, "  br label %fill_loop");
+                let _ = writeln!(out, "fill_loop:");
+                let _ = writeln!(out, "  %i = phi i64 [ 0, %res_ready ], [ %i1, %fill_loop ]");
+                let _ = writeln!(out, "  %ep = getelementptr i64, ptr %rbuf, i64 %i");
+                let _ = writeln!(out, "  %idx = load i64, ptr %ep, align 8");
+                let _ = writeln!(out, "  %ins_h = call %slime.Handle @__slime_tbl{ready_etid}_insert(ptr %p5, i64 %idx)");
+                let _ = writeln!(out, "  %i1 = add i64 %i, 1");
+                let _ = writeln!(out, "  %more = icmp ult i64 %i1, %rcnt");
+                let _ = writeln!(out, "  br i1 %more, label %fill_loop, label %maybe_free");
+                let _ = writeln!(out, "maybe_free:");
+                let _ = writeln!(out, "  br i1 %use_heap, label %do_free, label %done");
+                let _ = writeln!(out, "do_free:");
+                let _ = writeln!(out, "  call void @free(ptr %rbuf)");
+                let _ = writeln!(out, "  br label %done");
+                let _ = writeln!(out, "done:");
+                let _ = writeln!(out, "  ret i32 %kind");
             }
         }
         MirIntrinsic::ChanClose => {

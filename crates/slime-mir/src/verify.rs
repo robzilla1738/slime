@@ -931,6 +931,7 @@ fn verify_function(module: &Module, func: &Function, diags: &mut Vec<MirDiagnost
             | crate::ir::MirIntrinsic::ChanRecvState { .. }
             | crate::ir::MirIntrinsic::ChanRecvWait { .. }
             | crate::ir::MirIntrinsic::ChanSendWait { .. }
+            | crate::ir::MirIntrinsic::NetWait { .. }
             | crate::ir::MirIntrinsic::ChanClose
             | crate::ir::MirIntrinsic::ChanDrop
             | crate::ir::MirIntrinsic::LockNew { .. }

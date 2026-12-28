@@ -399,6 +399,8 @@ pub enum Ty {
     RecvWaitResult(Box<Ty>),
     /// Cancellable wait send result `SendWaitResult<T>` (`Ok | Closed(T) | TimedOut(T) | Cancelled(T)`).
     SendWaitResult(Box<Ty>),
+    /// Multiplexed reactor result `WaitEvent<T>` (`Visitor(TcpStream) | Ready(Vec<usize>) | Message(T) | TimeUp`).
+    WaitEvent(Box<Ty>),
     /// `@copy` filesystem/network error enum matching `contracts/v007_ops.toml`.
     IoError,
     /// `@copy` database error enum matching `contracts/v007_ops.toml`.
@@ -597,6 +599,7 @@ impl Ty {
             BuiltinSym::SendOwnedResult => Self::SendOwnedResult(Box::new(arg0(Self::Error))),
             BuiltinSym::RecvWaitResult => Self::RecvWaitResult(Box::new(arg0(Self::Error))),
             BuiltinSym::SendWaitResult => Self::SendWaitResult(Box::new(arg0(Self::Error))),
+            BuiltinSym::WaitEvent => Self::WaitEvent(Box::new(arg0(Self::Error))),
             BuiltinSym::IoError => Self::IoError,
             BuiltinSym::DbError => Self::DbError,
             BuiltinSym::FsMeta => Self::FsMeta,
@@ -718,6 +721,7 @@ impl Ty {
             Self::SendOwnedResult(t) => format!("SendOwnedResult<{}>", t.display(hir)),
             Self::RecvWaitResult(t) => format!("RecvWaitResult<{}>", t.display(hir)),
             Self::SendWaitResult(t) => format!("SendWaitResult<{}>", t.display(hir)),
+            Self::WaitEvent(t) => format!("WaitEvent<{}>", t.display(hir)),
             Self::IoError => "IoError".to_owned(),
             Self::DbError => "DbError".to_owned(),
             Self::FsMeta => "FsMeta".to_owned(),
@@ -858,6 +862,7 @@ impl Ty {
             | Self::Secret(_)
             | Self::Chan(_)
             | Self::BuiltinHandle(_)
+            | Self::WaitEvent(_)
             | Self::Lock(_)
             | Self::AtomicU64
             | Self::AtomicBool
@@ -889,7 +894,7 @@ impl Ty {
 
     fn is_linear_inner(&self, hir: &HirModule, visiting: &mut HashSet<DefId>) -> bool {
         match self {
-            Self::BuiltinHandle(_) => true,
+            Self::BuiltinHandle(_) | Self::WaitEvent(_) => true,
             Self::Option(t)
             | Self::RecvState(t)
             | Self::SendOwnedResult(t)
@@ -1088,6 +1093,7 @@ impl TypeCtx {
             | Ty::SendOwnedResult(t)
             | Ty::RecvWaitResult(t)
             | Ty::SendWaitResult(t)
+            | Ty::WaitEvent(t)
             | Ty::Lock(t)
             | Ty::Iter(t)
             | Ty::Tape(t)
@@ -1177,6 +1183,7 @@ impl TypeCtx {
             (Ty::SendOwnedResult(a), Ty::SendOwnedResult(b)) => self.unify(&a, &b),
             (Ty::RecvWaitResult(a), Ty::RecvWaitResult(b)) => self.unify(&a, &b),
             (Ty::SendWaitResult(a), Ty::SendWaitResult(b)) => self.unify(&a, &b),
+            (Ty::WaitEvent(a), Ty::WaitEvent(b)) => self.unify(&a, &b),
             (Ty::Lock(a), Ty::Lock(b)) => self.unify(&a, &b),
             (Ty::DynTrait(a), Ty::DynTrait(b)) => a == b,
             (Ty::BoxDyn(a), Ty::BoxDyn(b)) => a == b,
@@ -1345,6 +1352,7 @@ impl TypeCtx {
             | Ty::SendOwnedResult(t)
             | Ty::RecvWaitResult(t)
             | Ty::SendWaitResult(t)
+            | Ty::WaitEvent(t)
             | Ty::Lock(t)
             | Ty::Iter(t)
             | Ty::Slice(t)
@@ -1415,6 +1423,7 @@ pub fn subst_ty(ty: &Ty, args: &[Ty]) -> Ty {
         Ty::SendOwnedResult(t) => Ty::SendOwnedResult(Box::new(subst_ty(t, args))),
         Ty::RecvWaitResult(t) => Ty::RecvWaitResult(Box::new(subst_ty(t, args))),
         Ty::SendWaitResult(t) => Ty::SendWaitResult(Box::new(subst_ty(t, args))),
+        Ty::WaitEvent(t) => Ty::WaitEvent(Box::new(subst_ty(t, args))),
         Ty::Lock(t) => Ty::Lock(Box::new(subst_ty(t, args))),
         Ty::Iter(e) => Ty::Iter(Box::new(subst_ty(e, args))),
         Ty::Closure { kind, params, ret } => Ty::Closure {

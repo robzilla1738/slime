@@ -150,6 +150,246 @@ impl<'a> MirLowerCtx<'a> {
     }
 
     /// Lowers static constructors & instance methods on `AtomicU64`, `AtomicBool`, `Chan<T>`, and `Lock<T>`.
+    pub(super) fn lower_net_wait(
+        &mut self,
+        bc: &mut BodyCtx,
+        args: &[HirCallArg],
+        span: MirSpan,
+    ) -> Operand {
+        let listener = self.lower_expr(bc, &args[0].value);
+        let conns_chk = self
+            .check
+            .expr_types
+            .get(&args[1].value.id)
+            .map(|t| slime_check::ty::subst_ty(t, &self.type_args))
+            .unwrap_or_else(|| {
+                Ty::VecList(Box::new(Ty::BuiltinHandle(
+                    slime_check::ty::HandleKind::TcpStream,
+                )))
+            });
+        let conns_ty = self.lower_checked_ty(&conns_chk);
+        let conns_place = self.lower_place(bc, &args[1].value).unwrap_or_else(|| {
+            let v = self.lower_expr(bc, &args[1].value);
+            let t = bc.new_temp(conns_ty.clone(), span);
+            bc.emit(Statement::Assign {
+                place: Place::local(t),
+                rvalue: Rvalue::Use(v),
+                span,
+            });
+            Place::local(t)
+        });
+        let conns_ref_ty = Type::Ref {
+            mutable: false,
+            inner: Box::new(conns_ty),
+        };
+        let conns_rp = bc.new_temp(conns_ref_ty.clone(), span);
+        bc.emit(Statement::Assign {
+            place: Place::local(conns_rp),
+            rvalue: Rvalue::Borrow {
+                mutable: false,
+                place: conns_place,
+            },
+            span,
+        });
+        let chan_h = self.lower_expr(bc, &args[2].value);
+        let elem_chk = match self
+            .check
+            .expr_types
+            .get(&args[2].value.id)
+            .map(|t| slime_check::ty::subst_ty(t, &self.type_args))
+        {
+            Some(Ty::Chan(inner)) => *inner,
+            _ => Ty::Unit,
+        };
+        let elem_ty = self.lower_checked_ty(&elem_chk);
+        let raw_dl = self.lower_expr(bc, &args[3].value);
+        let dl = self.coerce_u64(bc, raw_dl, span);
+
+        let stream_slot = bc.new_temp(Type::U64, span);
+        bc.emit(Statement::Assign {
+            place: Place::local(stream_slot),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::U64(0))),
+            span,
+        });
+        let stream_ref_ty = Type::Ref {
+            mutable: true,
+            inner: Box::new(Type::U64),
+        };
+        let stream_rp = bc.new_temp(stream_ref_ty.clone(), span);
+        bc.emit(Statement::Assign {
+            place: Place::local(stream_rp),
+            rvalue: Rvalue::Borrow {
+                mutable: true,
+                place: Place::local(stream_slot),
+            },
+            span,
+        });
+
+        let usize_ty = self.lower_checked_ty(&Ty::Int(slime_check::ty::IntTy::Usize));
+        let (ready_etid, ready_tbl_id) = self.buffer_for_elem(usize_ty);
+        let ready_ty = Type::Table(ready_etid);
+        let ready_slot = bc.new_temp(ready_ty.clone(), span);
+        bc.emit(Statement::Assign {
+            place: Place::local(ready_slot),
+            rvalue: Rvalue::TableNew {
+                table_id: ready_tbl_id,
+                capacity: Operand::Const(ConstValue::U32(0)),
+            },
+            span,
+        });
+        let ready_ref_ty = Type::Ref {
+            mutable: true,
+            inner: Box::new(ready_ty),
+        };
+        let ready_rp = bc.new_temp(ready_ref_ty.clone(), span);
+        bc.emit(Statement::Assign {
+            place: Place::local(ready_rp),
+            rvalue: Rvalue::Borrow {
+                mutable: true,
+                place: Place::local(ready_slot),
+            },
+            span,
+        });
+
+        let msg_slot = self.alloc_chan_slot(bc, &elem_chk, &elem_ty, span);
+        let msg_ref_ty = Type::Ref {
+            mutable: true,
+            inner: Box::new(elem_ty.clone()),
+        };
+        let msg_rp = bc.new_temp(msg_ref_ty.clone(), span);
+        bc.emit(Statement::Assign {
+            place: Place::local(msg_rp),
+            rvalue: Rvalue::Borrow {
+                mutable: true,
+                place: Place::local(msg_slot),
+            },
+            span,
+        });
+
+        let key = format!("__conc_net_wait_{}", Self::chan_stub_suffix(&elem_ty));
+        let fid = self.get_or_add_conc_stub(
+            key,
+            vec![
+                ("l", Type::U64, false),
+                ("cs", conns_ref_ty, false),
+                ("ch", Type::U64, false),
+                ("dl", Type::U64, false),
+                ("os", stream_ref_ty, true),
+                ("or", ready_ref_ty, true),
+                ("om", msg_ref_ty, true),
+            ],
+            Type::U32,
+            MirIntrinsic::NetWait { elem_ty: elem_ty.clone() },
+            span,
+        );
+        let code = self.call_stub(
+            bc,
+            fid,
+            vec![
+                listener,
+                Operand::Move(Place::local(conns_rp)),
+                chan_h,
+                dl,
+                Operand::Move(Place::local(stream_rp)),
+                Operand::Move(Place::local(ready_rp)),
+                Operand::Move(Place::local(msg_rp)),
+            ],
+            Type::U32,
+            span,
+        );
+        let eid = self.ensure_chan_enum(4, elem_ty);
+        let out = bc.new_temp(Type::Enum(eid), span);
+        let is_vis = bc.value(
+            Type::Bool,
+            Rvalue::BinaryOp {
+                op: BinOp::Eq,
+                lhs: code.clone(),
+                rhs: Operand::Const(ConstValue::U32(0)),
+            },
+            span,
+        );
+        let is_rdy = bc.value(
+            Type::Bool,
+            Rvalue::BinaryOp {
+                op: BinOp::Eq,
+                lhs: code.clone(),
+                rhs: Operand::Const(ConstValue::U32(1)),
+            },
+            span,
+        );
+        let is_msg = bc.value(
+            Type::Bool,
+            Rvalue::BinaryOp {
+                op: BinOp::Eq,
+                lhs: code,
+                rhs: Operand::Const(ConstValue::U32(2)),
+            },
+            span,
+        );
+        let vis_bb = bc.func.add_block();
+        let chk_rdy_bb = bc.func.add_block();
+        let rdy_bb = bc.func.add_block();
+        let chk_msg_bb = bc.func.add_block();
+        let msg_bb = bc.func.add_block();
+        let tu_bb = bc.func.add_block();
+        let join_bb = bc.func.add_block();
+
+        bc.fork(is_vis, vis_bb, chk_rdy_bb, span);
+        bc.cur_block = vis_bb;
+        bc.emit(Statement::Drop { place: Place::local(ready_slot), span });
+        bc.emit(Statement::Assign {
+            place: Place::local(out),
+            rvalue: Rvalue::Aggregate {
+                kind: AggregateKind::Enum { enum_id: eid, variant: 0 },
+                operands: vec![Operand::Move(Place::local(stream_slot))],
+            },
+            span,
+        });
+        bc.jumps(join_bb);
+
+        bc.cur_block = chk_rdy_bb;
+        bc.fork(is_rdy, rdy_bb, chk_msg_bb, span);
+        bc.cur_block = rdy_bb;
+        bc.emit(Statement::Assign {
+            place: Place::local(out),
+            rvalue: Rvalue::Aggregate {
+                kind: AggregateKind::Enum { enum_id: eid, variant: 1 },
+                operands: vec![Operand::Move(Place::local(ready_slot))],
+            },
+            span,
+        });
+        bc.jumps(join_bb);
+
+        bc.cur_block = chk_msg_bb;
+        bc.fork(is_msg, msg_bb, tu_bb, span);
+        bc.cur_block = msg_bb;
+        bc.emit(Statement::Drop { place: Place::local(ready_slot), span });
+        bc.emit(Statement::Assign {
+            place: Place::local(out),
+            rvalue: Rvalue::Aggregate {
+                kind: AggregateKind::Enum { enum_id: eid, variant: 2 },
+                operands: vec![Operand::Move(Place::local(msg_slot))],
+            },
+            span,
+        });
+        bc.jumps(join_bb);
+
+        bc.cur_block = tu_bb;
+        bc.emit(Statement::Drop { place: Place::local(ready_slot), span });
+        bc.emit(Statement::Assign {
+            place: Place::local(out),
+            rvalue: Rvalue::Aggregate {
+                kind: AggregateKind::Enum { enum_id: eid, variant: 3 },
+                operands: Vec::new(),
+            },
+            span,
+        });
+        bc.jumps(join_bb);
+
+        bc.cur_block = join_bb;
+        self.read_place_op(&bc.func, Place::local(out))
+    }
+
     pub(super) fn lower_t12_method(
         &mut self,
         bc: &mut BodyCtx,
