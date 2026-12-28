@@ -190,7 +190,12 @@ def campaign(root, binaries, measure, client="c"):
                         **verdict(rows))
             cells.append(cell)
             if measure:
-                print(prefix, f"1.00={cell['p99_100']} 1.10={cell['p99_110']}", file=sys.stderr, flush=True)
+                spd, tail = cell["throughput"], cell["p99"]
+                print(prefix,
+                      f"1.00={cell['p99_100']} 1.10={cell['p99_110']} "
+                      f"rps=[{spd['low']:.4f},{spd['high']:.4f}] "
+                      f"p99=[{tail['low']:.4f},{tail['high']:.4f}]",
+                      file=sys.stderr, flush=True)
         if not measure:
             require(not log.read(), "unexpected control arms")
     same(inputs(binaries, client=client), config, "inputs after controls")

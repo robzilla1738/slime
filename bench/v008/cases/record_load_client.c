@@ -152,9 +152,31 @@ static void record_failure(
     barrier_abort(&c->gate);
 }
 
-static int connect_loopback(int port, int timeout_sec) {
+static int connect_loopback(int port, int timeout_sec, int slot, int index) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
+#ifdef __linux__
+    /* Spread short-lived client sockets across 127.0.0.2..201 so back-to-back
+     * Shop cells never exhaust the 28k ephemeral port pool on 127.0.0.1
+     * (slime_net_v1_tcp_accept does not restrict peer IP). */
+    struct sockaddr_in src;
+    memset(&src, 0, sizeof(src));
+    src.sin_family = AF_INET;
+    src.sin_port = 0;
+    uint32_t seed = (uint32_t)getpid() * 31u + (uint32_t)port * 37u;
+    uint32_t idx = (uint32_t)(slot >= 0 ? slot : 0) * 7u + (uint32_t)(index >= 0 ? index : 0);
+    uint32_t octet = 2u + ((seed + idx) % 200u);
+    src.sin_addr.s_addr = htonl(0x7f000000u | octet);
+    if (bind(fd, (struct sockaddr *)&src, sizeof(src)) != 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+#else
+    (void)slot;
+    (void)index;
+#endif
     /* Allow Linux tcp_syn_retries backoff (1+2+4+8+16=31s) to complete before
      * SO_SNDTIMEO aborts connect() with EINPROGRESS (errno=115), then restore
      * the per-request send/recv timeout right after the handshake. Slow
@@ -384,7 +406,7 @@ static int do_shop_request(cfg_t *c, int index, int arrival, int slot, const cha
         "Content-Length: %d\r\n"
         "Connection: close\r\n\r\n%s",
         blen, body);
-    int fd = connect_loopback(c->port, 6);
+    int fd = connect_loopback(c->port, 6, slot, index);
     if (fd < 0) {
         record_failure(c, slot, phase, index, "connect", "OSError", errno);
         return -1;
@@ -461,7 +483,7 @@ static int do_w5_request(
     for (int attempt = 0; attempt < 2; attempt++) {
         int reused = (*fd_io >= 0);
         if (!reused) {
-            *fd_io = connect_loopback(c->port, 5);
+            *fd_io = connect_loopback(c->port, 5, slot, index);
             if (*fd_io < 0) {
                 record_failure(c, slot, phase, index, "connect", "OSError", errno);
                 return -1;
