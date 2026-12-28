@@ -226,8 +226,8 @@ pub fn fast_acos_f64(x: f64) -> f64 { acos(x) }
 
     let opts = CodegenOptions { target: Target::Native, opt_level: OptLevel::O3, ..Default::default() };
     let ir = emit_module(&mir64, &opts).expect("emit native");
-    assert!(ir.llvm_ir.contains("call fast float @llvm.asin.f32"), "expected fast llvm.asin.f32:\n{}", ir.llvm_ir);
-    assert!(ir.llvm_ir.contains("call fast double @llvm.acos.f64"), "expected fast llvm.acos.f64:\n{}", ir.llvm_ir);
+    assert!(ir.llvm_ir.contains("call fast float @__slime_cr_asinf"), "expected fast __slime_cr_asinf:\n{}", ir.llvm_ir);
+    assert!(ir.llvm_ir.contains("call fast double @__slime_cr_acos"), "expected fast __slime_cr_acos:\n{}", ir.llvm_ir);
     assert!(ir.llvm_ir.contains("@__slime_cr_asinf"), "precise asin_f32 must use 0-ULP __slime_cr_asinf");
     assert!(ir.llvm_ir.contains("@__slime_cr_acos"), "precise acos_f64 must use 0-ULP __slime_cr_acos");
 
