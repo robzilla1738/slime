@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{
-    Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs, UdpSocket,
+    IpAddr, Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs, UdpSocket,
 };
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -13,10 +13,11 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::{
-    fnv1a64, ready, resolve_os_rooted_path, ArgsCap, CancelToken, ClockCap, ConsoleCap, Deadline,
-    EnvCap, FileHandle, FileMeta, FsCap, FsGrant, FsHandleCap, FsMetaToken, HandleTable,
-    IoError, IoErrorKind, IoResult, ListenerHandle, ListenerId, NetCap, NetGrant, NetHandleCap,
-    OpenMode, ProcessCap, ProcessOutput, SocketAddr, StreamHandle, StreamId, TimerId, UdpId,
+    fnv1a64, is_forbidden_resolved_ip, normalize_hostname, parse_host_ip_literal, parse_ip_port,
+    ready, resolve_os_rooted_path, ArgsCap, CancelToken, ClockCap, ConsoleCap, Deadline, EnvCap,
+    FileHandle, FileMeta, FsCap, FsGrant, FsHandleCap, FsMetaToken, HandleTable, IoError,
+    IoErrorKind, IoResult, ListenerHandle, ListenerId, NetCap, NetGrant, NetHandleCap, OpenMode,
+    ProcessCap, ProcessOutput, SocketAddr, StreamHandle, StreamId, TimerId, UdpId,
 };
 
 fn map_io_err(err: io::Error) -> IoError {
@@ -43,10 +44,10 @@ fn to_std_addr(addr: SocketAddr) -> SocketAddrV4 {
 fn from_std_addr(addr: std::net::SocketAddr) -> IoResult<SocketAddr> {
     match addr {
         std::net::SocketAddr::V4(v4) => Ok(SocketAddr::new(v4.ip().octets(), v4.port())),
-        std::net::SocketAddr::V6(_) => Err(IoError::new(
-            IoErrorKind::NotSupported,
-            "IPv6 address not supported by IPv4 SocketAddr",
-        )),
+        std::net::SocketAddr::V6(v6) => {
+            let ip = v6.ip().to_ipv4_mapped().map_or([0; 4], |v4| v4.octets());
+            Ok(SocketAddr::new(ip, v6.port()))
+        }
     }
 }
 
@@ -492,12 +493,163 @@ impl OsNet {
         self.next_id += 1;
         id
     }
+
+    fn connect_std_addrs(
+        &mut self,
+        addrs: &[std::net::SocketAddr],
+        deadline: Deadline,
+        clock: &mut impl ClockCap,
+    ) -> IoResult<StreamHandle> {
+        let mut last_err = IoError::new(IoErrorKind::NotFound, "no resolved addresses");
+        for &target in addrs {
+            if deadline.is_expired(clock) {
+                return Err(IoError::new(IoErrorKind::TimedOut, "deadline exceeded"));
+            }
+            let res = if deadline.at_ns == u64::MAX {
+                TcpStream::connect(target)
+            } else {
+                let rem_ns = deadline.remaining_ns(clock).max(1);
+                TcpStream::connect_timeout(&target, Duration::from_nanos(rem_ns))
+            };
+            match res {
+                Ok(stream) => {
+                    stream.set_nonblocking(true).map_err(map_io_err)?;
+                    let _ = stream.set_nodelay(true);
+                    let id = self.stream_handles.insert(OsStreamEntry {
+                        stream,
+                        write_closed: false,
+                    })?;
+                    return Ok(StreamHandle(id));
+                }
+                Err(e) => {
+                    last_err = map_io_err(e);
+                    if last_err.kind == IoErrorKind::TimedOut {
+                        return Err(last_err);
+                    }
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    /// Connects to an IP literal or granted hostname using a caller-supplied resolver
+    /// invoked at most once. Returns `(result, recorded_dns_ips)` so callers can log
+    /// DNS lookups deterministically without re-resolving.
+    pub fn connect_tcp_host_with_resolver<F>(
+        &mut self,
+        host: &str,
+        port: u16,
+        deadline: Deadline,
+        clock: &mut impl ClockCap,
+        resolve: F,
+    ) -> (IoResult<StreamHandle>, Option<Vec<IpAddr>>)
+    where
+        F: FnOnce(&str, u16) -> IoResult<Vec<IpAddr>>,
+    {
+        if port == 0 || host.is_empty() || host.bytes().any(|b| b == 0) {
+            return (
+                Err(IoError::new(
+                    IoErrorKind::InvalidInput,
+                    "invalid host or port",
+                )),
+                None,
+            );
+        }
+        if let Some(ip) = parse_host_ip_literal(host) {
+            let target = std::net::SocketAddr::new(ip, port);
+            if let Err(e) = self.grant.check_connect_std(target) {
+                return (Err(e), None);
+            }
+            if self.stream_handles.live_count() >= self.grant.max_connections {
+                return (
+                    Err(IoError::new(
+                        IoErrorKind::LimitExceeded,
+                        format!("connection limit {} reached", self.grant.max_connections),
+                    )),
+                    None,
+                );
+            }
+            return (self.connect_std_addrs(&[target], deadline, clock), None);
+        }
+        let normalized = match normalize_hostname(host) {
+            Ok(h) => h,
+            Err(e) => return (Err(e), None),
+        };
+        // Check the grant BEFORE calling the resolver so ungranted hosts leak zero DNS queries.
+        if let Err(e) = self.grant.check_connect_host(&normalized, port) {
+            return (Err(e), None);
+        }
+        if self.stream_handles.live_count() >= self.grant.max_connections {
+            return (
+                Err(IoError::new(
+                    IoErrorKind::LimitExceeded,
+                    format!("connection limit {} reached", self.grant.max_connections),
+                )),
+                None,
+            );
+        }
+        let ips = match resolve(&normalized, port) {
+            Ok(list) => list,
+            Err(e) => return (Err(e), None),
+        };
+        if ips.is_empty() {
+            return (
+                Err(IoError::new(
+                    IoErrorKind::NotFound,
+                    format!("no DNS records for {normalized}"),
+                )),
+                Some(ips),
+            );
+        }
+        if let Some(bad) = ips.iter().copied().find(|&ip| is_forbidden_resolved_ip(ip)) {
+            return (
+                Err(IoError::new(
+                    IoErrorKind::PermissionDenied,
+                    format!("DNS resolution for {normalized} returned forbidden address {bad}"),
+                )),
+                Some(ips),
+            );
+        }
+        let targets: Vec<std::net::SocketAddr> =
+            ips.iter().map(|&ip| std::net::SocketAddr::new(ip, port)).collect();
+        (self.connect_std_addrs(&targets, deadline, clock), Some(ips))
+    }
+
+    /// Connects via the OS resolver once, returning any DNS lookup results for recording.
+    pub fn connect_tcp_host_recorded(
+        &mut self,
+        host: &str,
+        port: u16,
+        deadline: Deadline,
+        clock: &mut impl ClockCap,
+    ) -> (IoResult<StreamHandle>, Option<Vec<IpAddr>>) {
+        self.connect_tcp_host_with_resolver(host, port, deadline, clock, |h, p| {
+            let addrs = (h, p).to_socket_addrs().map_err(map_io_err)?;
+            let mut out = Vec::new();
+            for a in addrs {
+                let ip = a.ip();
+                if !out.contains(&ip) {
+                    out.push(ip);
+                }
+            }
+            Ok(out)
+        })
+    }
 }
 
 impl NetHandleCap for OsNet {
     fn bind_tcp(&mut self, addr: SocketAddr) -> IoResult<ListenerHandle> {
         self.grant.check_bind(addr)?;
         let listener = TcpListener::bind(to_std_addr(addr)).map_err(map_io_err)?;
+        listener.set_nonblocking(true).map_err(map_io_err)?;
+        let id = self.listener_handles.insert(listener)?;
+        Ok(ListenerHandle(id))
+    }
+
+    fn bind_tcp_addr(&mut self, addr: &str) -> IoResult<ListenerHandle> {
+        let parsed = parse_ip_port(addr)?;
+        self.grant.check_listen_std(parsed)?;
+        let listener = TcpListener::bind(parsed).map_err(map_io_err)?;
         listener.set_nonblocking(true).map_err(map_io_err)?;
         let id = self.listener_handles.insert(listener)?;
         Ok(ListenerHandle(id))
@@ -542,6 +694,16 @@ impl NetHandleCap for OsNet {
             write_closed: false,
         })?;
         Ok(StreamHandle(id))
+    }
+
+    fn connect_tcp_host(
+        &mut self,
+        host: &str,
+        port: u16,
+        deadline: Deadline,
+        clock: &mut impl ClockCap,
+    ) -> IoResult<StreamHandle> {
+        self.connect_tcp_host_recorded(host, port, deadline, clock).0
     }
 
     fn read_stream(&mut self, stream: StreamHandle, buf: &mut [u8]) -> IoResult<usize> {

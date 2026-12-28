@@ -74,6 +74,13 @@ slime_io_err_t slime_io_v1_fs_read_dir(
 /* --- Grant-enforced TCP Net (separate object file slime_net_v1.c) --- */
 slime_io_err_t slime_net_v1_create_denied(slime_net_v1_t **out_net);
 slime_io_err_t slime_net_v1_create_loopback(size_t max_connections, slime_net_v1_t **out_net);
+/* Parses comma-separated grant rules:
+ *   loopback | 127.0.0.1:PORT | listen:IP:PORT|* | connect:HOST_OR_IP:PORT|*
+ * Fails closed with SLIME_IO_ERR_INVALID_INPUT if empty or any rule is malformed. */
+slime_io_err_t slime_net_v1_create_with_grant(
+    const char *grant_spec,
+    size_t max_connections,
+    slime_net_v1_t **out_net);
 void slime_net_v1_destroy(slime_net_v1_t *net);
 size_t slime_net_v1_live_listeners(const slime_net_v1_t *net);
 size_t slime_net_v1_live_streams(const slime_net_v1_t *net);
@@ -81,6 +88,12 @@ size_t slime_net_v1_live_streams(const slime_net_v1_t *net);
 slime_io_err_t slime_net_v1_tcp_listen(
     slime_net_v1_t *net,
     slime_sockaddr_t addr,
+    uint64_t *out_listener,
+    slime_sockaddr_t *out_bound);
+slime_io_err_t slime_net_v1_tcp_listen_addr(
+    slime_net_v1_t *net,
+    const char *addr_str,
+    size_t addr_len,
     uint64_t *out_listener,
     slime_sockaddr_t *out_bound);
 slime_io_err_t slime_net_v1_tcp_local_addr(
@@ -98,6 +111,13 @@ slime_io_err_t slime_net_v1_tcp_accept(
 slime_io_err_t slime_net_v1_tcp_connect(
     slime_net_v1_t *net,
     slime_sockaddr_t addr,
+    uint64_t deadline_ns,
+    uint64_t *out_stream);
+slime_io_err_t slime_net_v1_tcp_connect_host(
+    slime_net_v1_t *net,
+    const char *host,
+    size_t host_len,
+    uint32_t port,
     uint64_t deadline_ns,
     uint64_t *out_stream);
 slime_io_err_t slime_net_v1_tcp_read(

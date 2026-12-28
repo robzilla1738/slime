@@ -769,7 +769,7 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
                     return Err("--grant-fs-ro requires --grant-fs <dir>".to_owned());
                 }
             }
-            "--grant-net" => io_cfg.net_grant = Some(next_arg(args, &mut i, "--grant-net")?),
+            "--grant-net" => io_cfg.net_grant.push(next_arg(args, &mut i, "--grant-net")?),
             "--grant-db" => io_cfg.db_grant = Some(next_arg(args, &mut i, "--grant-db")?),
             "--record-io" => io_cfg.record_io = Some(std::path::PathBuf::from(next_arg(args, &mut i, "--record-io")?)),
             "--replay-io" => io_cfg.replay_io = Some(std::path::PathBuf::from(next_arg(args, &mut i, "--replay-io")?)),
@@ -799,7 +799,7 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
     if io_cfg.mode == crate::cap_providers::IoMode::Recorded && io_cfg.record_io.is_some() {
         return Err("--record-io requires --io-mode os or memory".into());
     }
-    if io_cfg.mode != crate::cap_providers::IoMode::Recorded && io_cfg.net_grant.is_some() {
+    if io_cfg.mode != crate::cap_providers::IoMode::Recorded && !io_cfg.net_grant.is_empty() {
         io_cfg.net_grant()?;
     }
     if jit_verify && backend != RunBackend::Jit {
@@ -1794,7 +1794,7 @@ Commands:
     Host files, TCP and SQLite need explicit grants, even with uses { Fs, Net, Db }.
       --grant-fs DIR              Read and write beneath an existing directory
       --grant-fs-ro               Make the preceding --grant-fs read-only
-      --grant-net ADDR            Allow loopback or one 127.0.0.1:PORT
+      --grant-net SPEC            Allow loopback, 127.0.0.1:PORT, listen:IP:PORT|*, or connect:HOST:PORT|* (repeatable)
       --grant-db PATH             Allow one database, a directory ending in / or :memory:
       --io-mode os|memory|recorded   OS by default. Memory and replay require VM or JIT.
       --record-io PATH            Save provider responses for offline replay (VM or JIT)

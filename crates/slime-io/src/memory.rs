@@ -3,11 +3,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use std::net::{IpAddr, Ipv4Addr};
+
 use crate::{
-    fnv1a64, validate_rooted_relative, ArgsCap, CancelToken, ClockCap, ConsoleCap, Deadline,
-    EnvCap, FileHandle, FileMeta, FsCap, FsGrant, FsHandleCap, FsMetaToken, HandleTable,
-    IoError, IoErrorKind, IoResult, ListenerHandle, ListenerId, NetCap, NetGrant, NetHandleCap,
-    OpenMode, ProcessCap, ProcessOutput, SocketAddr, StreamHandle, StreamId, TimerId, UdpId,
+    fnv1a64, is_forbidden_resolved_ip, normalize_hostname, parse_host_ip_literal, parse_ip_port,
+    validate_rooted_relative, ArgsCap, CancelToken, ClockCap, ConsoleCap, Deadline, EnvCap,
+    FileHandle, FileMeta, FsCap, FsGrant, FsHandleCap, FsMetaToken, HandleTable, IoError,
+    IoErrorKind, IoResult, ListenerHandle, ListenerId, NetCap, NetGrant, NetHandleCap, OpenMode,
+    ProcessCap, ProcessOutput, SocketAddr, StreamHandle, StreamId, TimerId, UdpId,
 };
 
 #[derive(Clone, Debug)]
@@ -731,6 +734,7 @@ struct LoopbackStream {
 #[derive(Clone, Debug)]
 struct LoopbackListener {
     addr: SocketAddr,
+    std_addr: std::net::SocketAddr,
     backlog: VecDeque<(StreamId, SocketAddr)>,
 }
 
@@ -746,11 +750,11 @@ struct LoopbackUdp {
 pub struct LoopbackNet {
     grant: NetGrant,
     listeners: BTreeMap<ListenerId, LoopbackListener>,
-    listener_by_addr: BTreeMap<SocketAddr, ListenerId>,
+    listener_by_addr: BTreeMap<std::net::SocketAddr, ListenerId>,
     streams: BTreeMap<StreamId, LoopbackStream>,
     udp_sockets: BTreeMap<UdpId, LoopbackUdp>,
     udp_by_addr: BTreeMap<SocketAddr, UdpId>,
-    dns: BTreeMap<String, Vec<[u8; 4]>>,
+    dns: BTreeMap<String, Vec<IpAddr>>,
     partitions: BTreeSet<([u8; 4], [u8; 4])>,
     listener_handles: HandleTable<ListenerId>,
     stream_handles: HandleTable<StreamId>,
@@ -785,7 +789,10 @@ impl LoopbackNet {
     pub fn with_grant(grant: NetGrant) -> Self {
         let max_conns = grant.max_connections.max(1);
         let mut dns = BTreeMap::new();
-        dns.insert("localhost".to_owned(), vec![[127, 0, 0, 1]]);
+        dns.insert(
+            "localhost".to_owned(),
+            vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        );
         Self {
             grant,
             listeners: BTreeMap::new(),
@@ -824,8 +831,13 @@ impl LoopbackNet {
         Ok(())
     }
 
-    /// Adds a deterministic DNS record.
+    /// Adds a deterministic IPv4 DNS record.
     pub fn add_dns_record(&mut self, host: &str, ip: [u8; 4]) {
+        self.add_dns_ip(host, IpAddr::V4(Ipv4Addr::from(ip)));
+    }
+
+    /// Adds a deterministic IPv4 or IPv6 DNS record.
+    pub fn add_dns_ip(&mut self, host: &str, ip: IpAddr) {
         let entry = self.dns.entry(host.to_ascii_lowercase()).or_default();
         entry.push(ip);
         entry.sort();
@@ -868,6 +880,141 @@ impl LoopbackNet {
         self.partitions.contains(&(a, b))
     }
 
+    fn resolve_std_port(&mut self, addr: std::net::SocketAddr) -> std::net::SocketAddr {
+        if addr.port() != 0 {
+            return addr;
+        }
+        let port = self.next_ephemeral_port;
+        self.next_ephemeral_port = self.next_ephemeral_port.wrapping_add(1).max(49_152);
+        std::net::SocketAddr::new(addr.ip(), port)
+    }
+
+    fn legacy_of(addr: std::net::SocketAddr) -> SocketAddr {
+        match addr {
+            std::net::SocketAddr::V4(v4) => SocketAddr::new(v4.ip().octets(), v4.port()),
+            std::net::SocketAddr::V6(v6) => {
+                let ip = v6.ip().to_ipv4_mapped().map_or([0; 4], |v4| v4.octets());
+                SocketAddr::new(ip, v6.port())
+            }
+        }
+    }
+
+    fn to_std_v4(addr: SocketAddr) -> std::net::SocketAddr {
+        std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::from(addr.ip)), addr.port)
+    }
+
+    fn connect_std_raw(&mut self, target: std::net::SocketAddr) -> IoResult<StreamHandle> {
+        if self.stream_handles.live_count() >= self.grant.max_connections {
+            return Err(IoError::new(
+                IoErrorKind::LimitExceeded,
+                format!("connection limit {} reached", self.grant.max_connections),
+            ));
+        }
+        let client_addr = self.resolve_port(SocketAddr::new([127, 0, 0, 1], 0));
+        let legacy_target = Self::legacy_of(target);
+        if self.is_partitioned(client_addr.ip, legacy_target.ip) {
+            return Err(IoError::new(
+                IoErrorKind::ConnectionRefused,
+                "network partitioned",
+            ));
+        }
+        let &lid = self
+            .listener_by_addr
+            .get(&target)
+            .ok_or_else(|| IoError::new(IoErrorKind::ConnectionRefused, "no listener"))?;
+        let cid = StreamId(self.alloc_id());
+        let sid = StreamId(self.alloc_id());
+        self.streams.insert(
+            cid,
+            LoopbackStream {
+                local: client_addr,
+                peer: Some(sid),
+                rx: VecDeque::new(),
+                peer_eof: false,
+                write_closed: false,
+                rst: false,
+            },
+        );
+        self.streams.insert(
+            sid,
+            LoopbackStream {
+                local: legacy_target,
+                peer: Some(cid),
+                rx: VecDeque::new(),
+                peer_eof: false,
+                write_closed: false,
+                rst: false,
+            },
+        );
+        if let Some(l) = self.listeners.get_mut(&lid) {
+            l.backlog.push_back((sid, client_addr));
+        }
+        match self.stream_handles.insert(cid) {
+            Ok(id) => Ok(StreamHandle(id)),
+            Err(e) => {
+                self.close_raw_stream(cid);
+                Err(e)
+            }
+        }
+    }
+
+    /// Connects via the deterministic DNS map, returning any resolved IPs for recording.
+    pub fn connect_tcp_host_recorded(
+        &mut self,
+        host: &str,
+        port: u16,
+    ) -> (IoResult<StreamHandle>, Option<Vec<IpAddr>>) {
+        if port == 0 || host.is_empty() || host.bytes().any(|b| b == 0) {
+            return (
+                Err(IoError::new(
+                    IoErrorKind::InvalidInput,
+                    "invalid host or port",
+                )),
+                None,
+            );
+        }
+        if let Some(ip) = parse_host_ip_literal(host) {
+            let target = std::net::SocketAddr::new(ip, port);
+            if let Err(e) = self.grant.check_connect_std(target) {
+                return (Err(e), None);
+            }
+            return (self.connect_std_raw(target), None);
+        }
+        let normalized = match normalize_hostname(host) {
+            Ok(h) => h,
+            Err(e) => return (Err(e), None),
+        };
+        if let Err(e) = self.grant.check_connect_host(&normalized, port) {
+            return (Err(e), None);
+        }
+        let Some(ips) = self.dns.get(&normalized).cloned() else {
+            return (
+                Err(IoError::new(
+                    IoErrorKind::NotFound,
+                    format!("unknown host {normalized}"),
+                )),
+                None,
+            );
+        };
+        if let Some(bad) = ips.iter().copied().find(|&ip| is_forbidden_resolved_ip(ip)) {
+            return (
+                Err(IoError::new(
+                    IoErrorKind::PermissionDenied,
+                    format!("DNS resolution for {normalized} returned forbidden address {bad}"),
+                )),
+                Some(ips),
+            );
+        }
+        let mut last_err = IoError::new(IoErrorKind::NotFound, "no resolved addresses");
+        for &ip in &ips {
+            match self.connect_std_raw(std::net::SocketAddr::new(ip, port)) {
+                Ok(h) => return (Ok(h), Some(ips)),
+                Err(e) => last_err = e,
+            }
+        }
+        (Err(last_err), Some(ips))
+    }
+
     fn close_raw_stream(&mut self, stream: StreamId) {
         if let Some(s) = self.streams.remove(&stream) {
             if let Some(pid) = s.peer {
@@ -883,7 +1030,8 @@ impl LoopbackNet {
 impl NetCap for LoopbackNet {
     fn tcp_listen(&mut self, addr: SocketAddr) -> IoResult<ListenerId> {
         let bound = self.resolve_port(addr);
-        if self.listener_by_addr.contains_key(&bound) {
+        let std_bound = Self::to_std_v4(bound);
+        if self.listener_by_addr.contains_key(&std_bound) {
             return Err(IoError::new(
                 IoErrorKind::AlreadyExists,
                 format!("address already bound: {:?}", bound),
@@ -894,10 +1042,11 @@ impl NetCap for LoopbackNet {
             id,
             LoopbackListener {
                 addr: bound,
+                std_addr: std_bound,
                 backlog: VecDeque::new(),
             },
         );
-        self.listener_by_addr.insert(bound, id);
+        self.listener_by_addr.insert(std_bound, id);
         Ok(id)
     }
 
@@ -926,9 +1075,10 @@ impl NetCap for LoopbackNet {
                 "network partitioned",
             ));
         }
+        let std_addr = Self::to_std_v4(addr);
         let &lid = self
             .listener_by_addr
-            .get(&addr)
+            .get(&std_addr)
             .ok_or_else(|| IoError::new(IoErrorKind::ConnectionRefused, "no listener"))?;
         let cid = StreamId(self.alloc_id());
         let sid = StreamId(self.alloc_id());
@@ -1047,7 +1197,7 @@ impl NetCap for LoopbackNet {
 
     fn listener_close(&mut self, listener: ListenerId) {
         if let Some(l) = self.listeners.remove(&listener) {
-            self.listener_by_addr.remove(&l.addr);
+            self.listener_by_addr.remove(&l.std_addr);
         }
     }
 
@@ -1120,10 +1270,24 @@ impl NetCap for LoopbackNet {
     }
 
     fn dns_resolve(&mut self, host: &str) -> IoResult<Vec<[u8; 4]>> {
-        self.dns
+        let ips = self
+            .dns
             .get(&host.to_ascii_lowercase())
-            .cloned()
-            .ok_or_else(|| IoError::new(IoErrorKind::NotFound, format!("unknown host {host}")))
+            .ok_or_else(|| IoError::new(IoErrorKind::NotFound, format!("unknown host {host}")))?;
+        let out: Vec<[u8; 4]> = ips
+            .iter()
+            .filter_map(|ip| match ip {
+                IpAddr::V4(v4) => Some(v4.octets()),
+                IpAddr::V6(_) => None,
+            })
+            .collect();
+        if out.is_empty() {
+            return Err(IoError::new(
+                IoErrorKind::NotFound,
+                format!("no IPv4 record for {host}"),
+            ));
+        }
+        Ok(out)
     }
 }
 
@@ -1131,6 +1295,35 @@ impl NetHandleCap for LoopbackNet {
     fn bind_tcp(&mut self, addr: SocketAddr) -> IoResult<ListenerHandle> {
         self.grant.check_bind(addr)?;
         let lid = self.tcp_listen(addr)?;
+        match self.listener_handles.insert(lid) {
+            Ok(id) => Ok(ListenerHandle(id)),
+            Err(e) => {
+                self.listener_close(lid);
+                Err(e)
+            }
+        }
+    }
+
+    fn bind_tcp_addr(&mut self, addr: &str) -> IoResult<ListenerHandle> {
+        let parsed = parse_ip_port(addr)?;
+        self.grant.check_listen_std(parsed)?;
+        let bound = self.resolve_std_port(parsed);
+        if self.listener_by_addr.contains_key(&bound) {
+            return Err(IoError::new(
+                IoErrorKind::AlreadyExists,
+                format!("address already bound: {bound}"),
+            ));
+        }
+        let lid = ListenerId(self.alloc_id());
+        self.listeners.insert(
+            lid,
+            LoopbackListener {
+                addr: Self::legacy_of(bound),
+                std_addr: bound,
+                backlog: VecDeque::new(),
+            },
+        );
+        self.listener_by_addr.insert(bound, lid);
         match self.listener_handles.insert(lid) {
             Ok(id) => Ok(ListenerHandle(id)),
             Err(e) => {
@@ -1179,6 +1372,16 @@ impl NetHandleCap for LoopbackNet {
                 Err(e)
             }
         }
+    }
+
+    fn connect_tcp_host(
+        &mut self,
+        host: &str,
+        port: u16,
+        _deadline: Deadline,
+        _clock: &mut impl ClockCap,
+    ) -> IoResult<StreamHandle> {
+        self.connect_tcp_host_recorded(host, port).0
     }
 
     fn read_stream(&mut self, stream: StreamHandle, buf: &mut [u8]) -> IoResult<usize> {

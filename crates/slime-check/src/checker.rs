@@ -7020,8 +7020,9 @@ impl<'a> Checker<'a> {
             ("Input", "pressed" | "held" | "released") => Some(1),
             ("Fs", "open" | "rename" | "write_atomic") => Some(2),
             ("Fs", "stat" | "sync_dir" | "remove" | "mkdir_all" | "mkdir_p" | "read_dir" | "read_bytes" | "exists") => Some(1),
-            ("Net", "tcp_listen") => Some(1),
+            ("Net", "tcp_listen" | "tcp_listen_addr") => Some(1),
             ("Net", "tcp_connect") => Some(2),
+            ("Net", "tcp_connect_host") => Some(3),
             ("Db", "open") => Some(2),
             ("Db", "canon_json" | "barrier") => Some(1),
             ("Stdio", "read_bytes" | "write_bytes") => Some(1),
@@ -7083,9 +7084,19 @@ impl<'a> Checker<'a> {
                 check_arg(self, 0, &Ty::SockAddr);
                 self.module_has_linear = true;
             }
+            ("Net", "tcp_listen_addr") => {
+                check_arg(self, 0, &Ty::Str);
+                self.module_has_linear = true;
+            }
             ("Net", "tcp_connect") => {
                 check_arg(self, 0, &Ty::SockAddr);
                 check_arg(self, 1, &Ty::Int(IntTy::U64));
+                self.module_has_linear = true;
+            }
+            ("Net", "tcp_connect_host") => {
+                check_arg(self, 0, &Ty::Str);
+                check_arg(self, 1, &Ty::Int(IntTy::U32));
+                check_arg(self, 2, &Ty::Int(IntTy::U64));
                 self.module_has_linear = true;
             }
             ("Db", "open") => {
@@ -7195,8 +7206,8 @@ impl<'a> Checker<'a> {
             ),
             ("Fs", "rename" | "sync_dir" | "remove" | "mkdir_all" | "mkdir_p" | "write_atomic") => Ty::Result(Box::new(Ty::Unit), Box::new(Ty::IoError)),
             ("Fs", "read_dir") => Ty::Result(Box::new(Ty::VecList(Box::new(Ty::String))), Box::new(Ty::IoError)),
-            ("Net", "tcp_listen") => Ty::Result(Box::new(Ty::BuiltinHandle(crate::ty::HandleKind::TcpListener)), Box::new(Ty::IoError)),
-            ("Net", "tcp_connect") => Ty::Result(Box::new(Ty::BuiltinHandle(crate::ty::HandleKind::TcpStream)), Box::new(Ty::IoError)),
+            ("Net", "tcp_listen" | "tcp_listen_addr") => Ty::Result(Box::new(Ty::BuiltinHandle(crate::ty::HandleKind::TcpListener)), Box::new(Ty::IoError)),
+            ("Net", "tcp_connect" | "tcp_connect_host") => Ty::Result(Box::new(Ty::BuiltinHandle(crate::ty::HandleKind::TcpStream)), Box::new(Ty::IoError)),
             ("Db", "open") => Ty::Result(Box::new(Ty::BuiltinHandle(crate::ty::HandleKind::DbConn)), Box::new(Ty::DbError)),
             ("Db", "canon_json") => Ty::Result(Box::new(Ty::String), Box::new(Ty::DbError)),
             ("Db", "barrier") => Ty::Result(Box::new(Ty::Unit), Box::new(Ty::DbError)),
@@ -9981,7 +9992,7 @@ const BUILTIN_CAP_SPECS: &[BuiltinCapSpec] = &[
     },
     BuiltinCapSpec {
         name: "Net",
-        methods: &["tcp_listen", "tcp_connect"],
+        methods: &["tcp_listen", "tcp_listen_addr", "tcp_connect", "tcp_connect_host"],
         provider_ctors: &["Mock"],
         provider_values: &["Mock"],
         runtime_active: true,

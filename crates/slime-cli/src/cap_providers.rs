@@ -39,7 +39,7 @@ pub(crate) enum IoMode {
 pub(crate) struct RunIoConfig {
     pub mode: IoMode,
     pub fs_root: Option<(PathBuf, bool)>,
-    pub net_grant: Option<String>,
+    pub net_grant: Vec<String>,
     pub db_grant: Option<String>,
     pub record_io: Option<PathBuf>,
     pub replay_io: Option<PathBuf>,
@@ -47,27 +47,7 @@ pub(crate) struct RunIoConfig {
 
 impl RunIoConfig {
     pub(crate) fn net_grant(&self) -> Result<NetGrant, String> {
-        let Some(raw) = self.net_grant.as_deref() else {
-            return Ok(NetGrant::denied());
-        };
-        if raw == "loopback" {
-            return Ok(NetGrant::loopback(256));
-        }
-        if let Some(port_s) = raw.strip_prefix("127.0.0.1:") {
-            let port: u16 = port_s
-                .parse()
-                .map_err(|_| format!("invalid `--grant-net` port in `{raw}`"))?;
-            if port == 0 {
-                return Err(format!(
-                    "invalid `--grant-net` port `0` in `{raw}` (use `loopback` for ephemeral ports or a port in 1..=65535)"
-                ));
-            }
-            let mut g = NetGrant::loopback(256);
-            g.bind_addrs = vec![SocketAddr::loopback(port)];
-            g.connect_addrs = vec![SocketAddr::loopback(port)];
-            return Ok(g);
-        }
-        Err(format!("invalid `--grant-net` `{raw}` (expected loopback|127.0.0.1:PORT)"))
+        NetGrant::parse_many(&self.net_grant, 256).map_err(|e| e.message)
     }
 
     pub(crate) fn apply_native_env(&self, cmd: &mut std::process::Command) {
@@ -81,8 +61,8 @@ impl RunIoConfig {
                 cmd.env("SLIME_GRANT_FS_RO", "1");
             }
         }
-        if let Some(net) = &self.net_grant {
-            cmd.env("SLIME_GRANT_NET", net);
+        if !self.net_grant.is_empty() {
+            cmd.env("SLIME_GRANT_NET", self.net_grant.join(","));
         }
         if let Some(db) = &self.db_grant {
             cmd.env("SLIME_GRANT_DB", db);
@@ -210,7 +190,7 @@ impl HostCapabilities {
                     Some((root, true)) => FsGrant::rooted_ro(root),
                     None => FsGrant::rooted_rw("/"),
                 };
-                let net_grant = if cfg.net_grant.is_some() {
+                let net_grant = if !cfg.net_grant.is_empty() {
                     cfg.net_grant()?
                 } else {
                     NetGrant::loopback(256)
@@ -356,15 +336,38 @@ impl CapabilityProvider for HostCapabilities {
             },
             Self::Recorded(r) => match cap {
                 "Console" => call_console_mem(&mut r.console, method, args),
+                "Net" if method == "tcp_connect_host" => {
+                    let recorded_dns = match r.entries.front() {
+                        Some((rcap, rmethod, _)) if rcap == "Net" && rmethod == "dns_lookup" => {
+                            r.entries.pop_front().map(|(_, _, v)| v)
+                        }
+                        _ => None,
+                    };
+                    let val = match r.entries.pop_front() {
+                        Some((rcap, rmethod, val)) if rcap == "Net" && rmethod == "tcp_connect_host" => val,
+                        _ => return Err(TrapCode::MissingCapability),
+                    };
+                    if let (Some(dns_val), Value::Enum { variant: 0, .. }) = (recorded_dns, &val) {
+                        verify_recorded_dns_public(&dns_val)?;
+                    }
+                    Ok(val)
+                }
                 _ => match r.entries.pop_front() {
                     Some((rcap, rmethod, val)) if rcap == cap && rmethod == method => Ok(val),
                     _ => Err(TrapCode::MissingCapability),
                 },
             },
-            Self::RealOs { providers, .. } => {
+            Self::RealOs { providers, io_log, .. } => {
                 let OsProviders { fs, net, clock, rng, env, args: os_args, db, .. } = providers.as_mut();
                 match cap {
                     "Fs" => call_fs_handle(fs, method, args),
+                    "Net" if method == "tcp_connect_host" => {
+                        let (res, dns_ips) = call_net_connect_host_os(net, clock, args);
+                        if let (Some(log), Some(ips)) = (io_log.as_mut(), dns_ips) {
+                            log.push(encode_dns_lookup(&ips));
+                        }
+                        res
+                    }
                     "Net" => call_net_handle(net, clock, true, method, args),
                     "Clock" => call_clock(clock, method, args),
                     "Db" => call_db(db, true, method, args),
@@ -379,6 +382,13 @@ impl CapabilityProvider for HostCapabilities {
             }
             Self::Memory(m) => match cap {
                 "Fs" => call_fs_mem(&mut m.fs, method, args),
+                "Net" if method == "tcp_connect_host" => {
+                    let (res, dns_ips) = call_net_connect_host_mem(&mut m.net, args);
+                    if let (Some(log), Some(ips)) = (m.io_log.as_mut(), dns_ips) {
+                        log.push(encode_dns_lookup(&ips));
+                    }
+                    res
+                }
                 "Net" => call_net_mem(&mut m.net, &mut m.clock, method, args),
                 "Clock" => call_clock(&mut m.clock, method, args),
                 "Db" => call_db(&mut m.db, false, method, args),
@@ -397,7 +407,7 @@ impl CapabilityProvider for HostCapabilities {
                     "Fs" if *code == IoErrorKind::PermissionDenied as u32 =>
                         Some("Fs returned IoError.PermissionDenied. Check --grant-fs DIR and whether --grant-fs-ro blocks writes."),
                     "Net" if *code == IoErrorKind::PermissionDenied as u32 =>
-                        Some("Net returned IoError.PermissionDenied. Check --grant-net 127.0.0.1:PORT or --grant-net loopback."),
+                        Some("Net returned IoError.PermissionDenied. Check --grant-net listen:IP:PORT, connect:HOST:PORT, 127.0.0.1:PORT, or loopback."),
                     "Db" if slime_check::Ty::DbError.error_code("PermissionDenied") == Some(*code) =>
                         Some("Db returned DbError.PermissionDenied. Check --grant-db PATH."),
                     _ => None,
@@ -614,6 +624,84 @@ fn wait_until_deadline<T, C: ClockCap>(
     }
 }
 
+fn encode_dns_lookup(ips: &[std::net::IpAddr]) -> String {
+    let text = ips
+        .iter()
+        .map(|ip| ip.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("Net\tdns_lookup\tEB:{}", to_hex(text.as_bytes()))
+}
+
+fn verify_recorded_dns_public(dns_val: &Value) -> Result<(), TrapCode> {
+    let Value::Enum { variant: 0, payload, .. } = dns_val else {
+        return Err(TrapCode::MissingCapability);
+    };
+    let text = val_to_string(payload.first())?;
+    let mut saw_ip = false;
+    for part in text.split(',').filter(|s| !s.is_empty()) {
+        let ip: std::net::IpAddr = part.parse().map_err(|_| TrapCode::MissingCapability)?;
+        if slime_io::is_forbidden_resolved_ip(ip) {
+            return Err(TrapCode::MissingCapability);
+        }
+        saw_ip = true;
+    }
+    if saw_ip { Ok(()) } else { Err(TrapCode::MissingCapability) }
+}
+
+fn parse_host_port_dl(args: &[Value]) -> Result<(String, Result<u16, IoErrorKind>, u64), TrapCode> {
+    let host = val_to_string(args.first())?;
+    let port_u64 = val_to_u64(args.get(1))?;
+    let dl = val_to_u64(args.get(2))?;
+    let port = if port_u64 == 0 || port_u64 > 65535 {
+        Err(IoErrorKind::InvalidInput)
+    } else {
+        Ok(port_u64 as u16)
+    };
+    Ok((host, port, dl))
+}
+
+fn call_net_connect_host_os(
+    net: &mut OsNet,
+    clock: &mut OsClock,
+    args: &[Value],
+) -> (Result<Value, TrapCode>, Option<Vec<std::net::IpAddr>>) {
+    let (host, port_res, dl) = match parse_host_port_dl(args) {
+        Ok(t) => t,
+        Err(e) => return (Err(e), None),
+    };
+    let port = match port_res {
+        Ok(p) => p,
+        Err(kind) => return (Ok(res_err(kind)), None),
+    };
+    let (res, ips) = net.connect_tcp_host_recorded(&host, port, Deadline::at_ns(dl), clock);
+    let val = match res {
+        Ok(h) => res_ok(Value::U64(h.0.raw())),
+        Err(e) => res_err(e.kind),
+    };
+    (Ok(val), ips)
+}
+
+fn call_net_connect_host_mem(
+    net: &mut LoopbackNet,
+    args: &[Value],
+) -> (Result<Value, TrapCode>, Option<Vec<std::net::IpAddr>>) {
+    let (host, port_res, _) = match parse_host_port_dl(args) {
+        Ok(t) => t,
+        Err(e) => return (Err(e), None),
+    };
+    let port = match port_res {
+        Ok(p) => p,
+        Err(kind) => return (Ok(res_err(kind)), None),
+    };
+    let (res, ips) = net.connect_tcp_host_recorded(&host, port);
+    let val = match res {
+        Ok(h) => res_ok(Value::U64(h.0.raw())),
+        Err(e) => res_err(e.kind),
+    };
+    (Ok(val), ips)
+}
+
 fn call_net_handle<N: NetHandleCap, C: ClockCap>(
     net: &mut N,
     clock: &mut C,
@@ -625,6 +713,13 @@ fn call_net_handle<N: NetHandleCap, C: ClockCap>(
         "tcp_listen" => {
             let addr = parse_sockaddr_val(args.first())?;
             Ok(match net.bind_tcp(addr) {
+                Ok(h) => res_ok(Value::U64(h.0.raw())),
+                Err(e) => res_err(e.kind),
+            })
+        }
+        "tcp_listen_addr" => {
+            let addr = val_to_string(args.first())?;
+            Ok(match net.bind_tcp_addr(&addr) {
                 Ok(h) => res_ok(Value::U64(h.0.raw())),
                 Err(e) => res_err(e.kind),
             })
@@ -713,9 +808,10 @@ fn call_net_mem<C: ClockCap>(
     args: &[Value],
 ) -> Result<Value, TrapCode> {
     match method {
-        "tcp_listen" | "tcp_connect" | "tcplistener_local_addr" | "tcplistener_accept"
-        | "tcplistener_close" | "tcpstream_read_into" | "tcpstream_write"
-        | "tcpstream_poll_ready" | "tcpstream_shutdown_write" | "tcpstream_close" => {
+        "tcp_listen" | "tcp_listen_addr" | "tcp_connect" | "tcplistener_local_addr"
+        | "tcplistener_accept" | "tcplistener_close" | "tcpstream_read_into"
+        | "tcpstream_write" | "tcpstream_poll_ready" | "tcpstream_shutdown_write"
+        | "tcpstream_close" => {
             call_net_handle(net, clock, false, method, args)
         }
         _ => call_net(net, method, args),
@@ -1469,24 +1565,33 @@ mod tests {
     #[test]
     fn net_grant_rejects_port_zero_and_memory_mode_rejects_file_db_grant() {
         let zero = RunIoConfig {
-            net_grant: Some("127.0.0.1:0".to_owned()),
+            net_grant: vec!["127.0.0.1:0".to_owned()],
             ..RunIoConfig::default()
         };
         assert!(zero.net_grant().is_err());
 
         let exact = RunIoConfig {
-            net_grant: Some("127.0.0.1:8080".to_owned()),
+            net_grant: vec!["127.0.0.1:8080".to_owned()],
             ..RunIoConfig::default()
         };
         let g = exact.net_grant().expect("port 8080");
         assert_eq!(g.bind_addrs, vec![SocketAddr::loopback(8080)]);
 
         assert!(RunIoConfig {
-            net_grant: Some("loopback".to_owned()),
+            net_grant: vec!["loopback".to_owned()],
             ..RunIoConfig::default()
         }
         .net_grant()
         .is_ok());
+
+        let multi = RunIoConfig {
+            net_grant: vec![
+                "listen:[::]:8080".to_owned(),
+                "connect:api.example.com:443".to_owned(),
+            ],
+            ..RunIoConfig::default()
+        };
+        assert!(multi.net_grant().is_ok());
 
         let mem_default = RunIoConfig {
             mode: IoMode::Memory,

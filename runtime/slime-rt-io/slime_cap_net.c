@@ -1,7 +1,9 @@
 /*
- * Generic C11 grant-enforced TCP Net capability bridge matching `contracts/v007_ops.toml`.
- * Ambient networking is DENIED by default unless `SLIME_GRANT_NET` is set to
- * `"loopback"` or `"127.0.0.1:<port>"` (port 1-65535).
+ * Generic C11 grant-enforced TCP Net capability bridge matching `contracts/v007_ops.toml`
+ * plus IPv6/hostname extensions (`tcp_listen_addr`, `tcp_connect_host`).
+ * Ambient networking is DENIED by default unless `SLIME_GRANT_NET` contains valid
+ * comma-separated rules:
+ *   loopback | 127.0.0.1:PORT | listen:IP:PORT|* | connect:HOST_OR_IP:PORT|*
  * Zero Fs, Store, TLS, or Recorder dependencies.
  */
 #if defined(__APPLE__)
@@ -28,22 +30,12 @@ extern void slime_runtime_record_net_close(uint64_t handle);
 #endif
 
 static slime_net_v1_t *s_net = NULL;
-static int s_net_port_restricted = 0;
-static uint16_t s_net_allowed_port = 0;
 static pthread_once_t s_net_once = PTHREAD_ONCE_INIT;
 
 static void init_net(void) {
     const char *grant = getenv("SLIME_GRANT_NET");
-    if (grant && strcmp(grant, "loopback") == 0) {
-        if (slime_net_v1_create_loopback(256u, &s_net) == SLIME_IO_OK) return;
-    } else if (grant && strncmp(grant, "127.0.0.1:", 10) == 0) {
-        char *end = NULL;
-        long p = strtol(grant + 10, &end, 10);
-        if (grant[10] >= '0' && grant[10] <= '9' && end && *end == '\0' && p >= 1 && p <= 65535) {
-            s_net_port_restricted = 1;
-            s_net_allowed_port = (uint16_t)p;
-            if (slime_net_v1_create_loopback(256u, &s_net) == SLIME_IO_OK) return;
-        }
+    if (grant && grant[0] != '\0' && slime_net_v1_create_with_grant(grant, 256u, &s_net) == SLIME_IO_OK) {
+        return;
     }
     (void)slime_net_v1_create_denied(&s_net);
 }
@@ -70,23 +62,29 @@ static void pack_addr(slime_sockaddr_t a, uint32_t out[2]) {
     out[1] = (uint32_t)a.port;
 }
 
-static int addr_allowed(uint32_t port) {
-    if (port > 65535u) return 0;
-    (void)cap_net();
-    if (s_net_port_restricted && (uint16_t)port != s_net_allowed_port) return 0;
-    return 1;
-}
-
 uint32_t slime_cap_net_tcp_listen(uint32_t ip_be, uint32_t port, uint64_t *out_h) {
-    if (!addr_allowed(port)) return (uint32_t)SLIME_IO_ERR_PERMISSION_DENIED;
+    if (port > 65535u) return (uint32_t)SLIME_IO_ERR_PERMISSION_DENIED;
     slime_sockaddr_t bound;
     memset(&bound, 0, sizeof(bound));
     return (uint32_t)slime_net_v1_tcp_listen(cap_net(), unpack_addr(ip_be, port), out_h, &bound);
 }
 
+uint32_t slime_cap_net_tcp_listen_addr(const uint8_t *addr, uint64_t len, uint64_t *out_h) {
+    slime_sockaddr_t bound;
+    memset(&bound, 0, sizeof(bound));
+    return (uint32_t)slime_net_v1_tcp_listen_addr(
+        cap_net(), (const char *)addr, (size_t)len, out_h, &bound);
+}
+
 uint32_t slime_cap_net_tcp_connect(uint32_t ip_be, uint32_t port, uint64_t dl, uint64_t *out_h) {
-    if (!addr_allowed(port)) return (uint32_t)SLIME_IO_ERR_PERMISSION_DENIED;
+    if (port > 65535u) return (uint32_t)SLIME_IO_ERR_PERMISSION_DENIED;
     return (uint32_t)slime_net_v1_tcp_connect(cap_net(), unpack_addr(ip_be, port), dl, out_h);
+}
+
+uint32_t slime_cap_net_tcp_connect_host(
+    const uint8_t *host, uint64_t host_len, uint32_t port, uint64_t dl, uint64_t *out_h) {
+    return (uint32_t)slime_net_v1_tcp_connect_host(
+        cap_net(), (const char *)host, (size_t)host_len, port, dl, out_h);
 }
 
 uint32_t slime_cap_net_tcplistener_local_addr(uint64_t h, uint32_t out_addr[2]) {
