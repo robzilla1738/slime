@@ -418,6 +418,8 @@ pub enum CapKind {
     Tls = 13,
     /// Binary standard streams.
     Stdio = 14,
+    /// Native desktop windows, input, drawing, clipboard, and scoped file picker.
+    Desktop = 15,
 }
 
 /// Recording event kind tags matching `contracts/v007_ops.toml` (`run_event_kinds`).
@@ -473,6 +475,57 @@ pub mod trace_op {
     pub const STDIO_WRITE_BYTES: u16 = 602;
     /// `Stdio.flush`.
     pub const STDIO_FLUSH: u16 = 603;
+
+    /// `Desktop.open`.
+    pub const DESKTOP_OPEN: u16 = 701;
+    /// `Desktop.close`.
+    pub const DESKTOP_CLOSE: u16 = 702;
+    /// `Desktop.next_event`.
+    pub const DESKTOP_NEXT_EVENT: u16 = 703;
+    /// `Desktop.begin_frame`.
+    pub const DESKTOP_BEGIN_FRAME: u16 = 704;
+    /// `Desktop.end_frame`.
+    pub const DESKTOP_END_FRAME: u16 = 705;
+    /// `Desktop.clipboard_get`.
+    pub const DESKTOP_CLIPBOARD_GET: u16 = 706;
+    /// `Desktop.clipboard_set`.
+    pub const DESKTOP_CLIPBOARD_SET: u16 = 707;
+    /// `Desktop.open_file_dialog`.
+    pub const DESKTOP_OPEN_FILE_DIALOG: u16 = 708;
+    /// `Desktop.save_file_dialog`.
+    pub const DESKTOP_SAVE_FILE_DIALOG: u16 = 709;
+    /// `Desktop.file_read`.
+    pub const DESKTOP_FILE_READ: u16 = 710;
+    /// `Desktop.file_write`.
+    pub const DESKTOP_FILE_WRITE: u16 = 711;
+    /// `Desktop.file_close`.
+    pub const DESKTOP_FILE_CLOSE: u16 = 712;
+    /// `Desktop.clear`.
+    pub const DESKTOP_CLEAR: u16 = 713;
+    /// `Desktop.fill_rect`.
+    pub const DESKTOP_FILL_RECT: u16 = 714;
+    /// `Desktop.stroke_rect`.
+    pub const DESKTOP_STROKE_RECT: u16 = 715;
+    /// `Desktop.draw_line`.
+    pub const DESKTOP_DRAW_LINE: u16 = 716;
+    /// `Desktop.draw_image`.
+    pub const DESKTOP_DRAW_IMAGE: u16 = 717;
+    /// `Desktop.push_clip`.
+    pub const DESKTOP_PUSH_CLIP: u16 = 718;
+    /// `Desktop.pop_clip`.
+    pub const DESKTOP_POP_CLIP: u16 = 719;
+    /// `Desktop.draw_text`.
+    pub const DESKTOP_DRAW_TEXT: u16 = 720;
+    /// `Desktop.measure_text`.
+    pub const DESKTOP_MEASURE_TEXT: u16 = 721;
+    /// `Desktop.a11y_commit`.
+    pub const DESKTOP_A11Y_COMMIT: u16 = 722;
+    /// `Desktop.menu_set`.
+    pub const DESKTOP_MENU_SET: u16 = 723;
+    /// `Desktop.text_input_start`.
+    pub const DESKTOP_TEXT_INPUT_START: u16 = 724;
+    /// `Desktop.text_input_stop`.
+    pub const DESKTOP_TEXT_INPUT_STOP: u16 = 725;
 
     /// `Fs.open`.
     pub const FS_OPEN: u16 = 101;

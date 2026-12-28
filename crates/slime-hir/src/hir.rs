@@ -288,6 +288,8 @@ pub enum BuiltinSym {
     CapConsole,
     /// `Stdio`
     CapStdio,
+    /// `Desktop`
+    CapDesktop,
     /// `Process`
     CapProcess,
     /// `Http`
@@ -514,6 +516,7 @@ impl BuiltinSym {
             "Db" => Self::CapDb,
             "Console" => Self::CapConsole,
             "Stdio" => Self::CapStdio,
+            "Desktop" => Self::CapDesktop,
             "Process" => Self::CapProcess,
             "Http" => Self::CapHttp,
             "Ws" => Self::CapWs,
@@ -581,6 +584,7 @@ impl BuiltinSym {
             Self::CapDb => Some("Db"),
             Self::CapConsole => Some("Console"),
             Self::CapStdio => Some("Stdio"),
+            Self::CapDesktop => Some("Desktop"),
             Self::CapProcess => Some("Process"),
             Self::CapHttp => Some("Http"),
             Self::CapWs => Some("Ws"),

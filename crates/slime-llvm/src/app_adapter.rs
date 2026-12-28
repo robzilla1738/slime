@@ -16,7 +16,7 @@ pub struct AppAdapterObserver {
 /// Specification for emitting a single-owner static `@world` host adapter directly in LLVM IR.
 ///
 /// Generates zero-boilerplate flat exports matching `AppDescriptor`, `slime_app_release.mjs`,
-/// and `slime_window_x11.c`:
+/// and `slime_window_sdl.c`:
 /// - `slime_app_init(i32 seed) -> i32`
 /// - `slime_app_step(i32 input_bits, float dt) -> i32`
 /// - `slime_app_dispose()`

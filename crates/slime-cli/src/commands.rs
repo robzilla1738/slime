@@ -2973,8 +2973,50 @@ fn build(req: BuildRequest<'_>) -> Result<i32, CompileError> {
                     .arg(rt_dir.join("slime-rt-native/slime_window_appkit.m"))
                     .args(["-framework", "AppKit", "-framework", "CoreGraphics", "-Wl,-dead_strip"]);
             } else {
-                cmd.arg(rt_dir.join("slime-rt-native/slime_window_x11.c"))
-                    .args(["-lX11", "-lm", "-Wl,--gc-sections"]);
+                cmd.arg(format!("-I{}", rt_dir.join("slime-rt-desktop").display()))
+                    .arg(rt_dir.join("slime-rt-desktop/slime_desktop_v1.c"))
+                    .arg(rt_dir.join("slime-rt-desktop/slime_window_sdl.c"));
+                let mut pc = ProcessCommand::new("pkg-config");
+                if std::env::var_os("PKG_CONFIG_PATH").is_none()
+                    && Path::new("/opt/slime-desktop/prefix/lib/pkgconfig").is_dir()
+                {
+                    pc.env("PKG_CONFIG_PATH", "/opt/slime-desktop/prefix/lib/pkgconfig");
+                }
+                let pc_ttf = {
+                    let mut p = ProcessCommand::new("pkg-config");
+                    if std::env::var_os("PKG_CONFIG_PATH").is_none()
+                        && Path::new("/opt/slime-desktop/prefix/lib/pkgconfig").is_dir()
+                    {
+                        p.env("PKG_CONFIG_PATH", "/opt/slime-desktop/prefix/lib/pkgconfig");
+                    }
+                    p.args(["--cflags", "--libs", "sdl3", "sdl3-ttf"]).output()
+                };
+                let (pc_out, has_ttf) = match pc_ttf {
+                    Ok(o) if o.status.success() => (Ok(o), true),
+                    _ => (pc.args(["--cflags", "--libs", "sdl3"]).output(), false),
+                };
+                match pc_out {
+                    Ok(o) if o.status.success() => {
+                        cmd.arg("-DSLIME_HAS_SDL3");
+                        if has_ttf {
+                            cmd.arg("-DSLIME_HAS_SDL3_TTF");
+                        }
+                        for tok in String::from_utf8_lossy(&o.stdout).split_whitespace() {
+                            cmd.arg(tok);
+                        }
+                        if Path::new("/opt/slime-desktop/prefix/lib").is_dir() {
+                            cmd.arg("-Wl,-rpath,/opt/slime-desktop/prefix/lib");
+                        }
+                    }
+                    _ => {
+                        return Err(
+                            "native --window build requires SDL3 (install libsdl3-dev or set PKG_CONFIG_PATH)"
+                                .to_owned()
+                                .into(),
+                        );
+                    }
+                }
+                cmd.args(["-lm", "-Wl,--gc-sections"]);
             }
             let output = cmd.arg("-o").arg(&bin_out)
                 .output()

@@ -35,13 +35,13 @@ static void copy_cstr(char *dst, size_t cap, const char *src) {
 
 const char *slime_app_platform_name(void) {
 #if defined(SLIME_APP_PLATFORM_MACOS)
-    return "macos-cocoa-metal";
+    return "macos";
 #elif defined(SLIME_APP_PLATFORM_WINDOWS)
-    return "windows-win32-d3d12";
+    return "windows";
 #elif defined(SLIME_APP_PLATFORM_LINUX)
-    return "linux-wayland-vulkan";
+    return "linux";
 #else
-    return "virtual-headless";
+    return "headless";
 #endif
 }
 
