@@ -598,7 +598,6 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::Notifications;
 
-#[cfg(not(target_os = "macos"))]
 const NOTIFICATION_POLL: Duration = Duration::from_millis(250);
 #[cfg(target_os = "linux")]
 const WRITE_CLOSE_WAIT: Duration = Duration::from_millis(75);
