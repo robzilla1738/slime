@@ -764,3 +764,94 @@ jobs:
           grep -q "llvm\.fptosi\.sat\." "$work/arm64/app.ll"
           target/release/slime build "$work/app.slime" --target native --target-triple x86_64-pc-windows-gnu --release --out "$work/win"
           file "$work/win/app.exe" | grep -q "PE32+"
+
+  desktop-package:
+    name: Desktop packaging (.deb, AppImage, NSIS installer)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install packaging and cross tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binutils build-essential curl dpkg gnupg lsb-release \
+            gcc-mingw-w64-x86-64 nsis squashfs-tools
+          CODENAME="$(lsb_release -cs)"
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/llvm-23.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-23.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-23 main" | sudo tee /etc/apt/sources.list.d/llvm-23.list
+          sudo apt-get update
+          sudo apt-get install -y llvm-23 clang-23 lld-23 libclang-rt-23-dev
+          echo "/usr/lib/llvm-23/bin" >> "$GITHUB_PATH"
+          curl -fsSL -o /tmp/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool
+          sudo mv /tmp/appimagetool /usr/local/bin/appimagetool
+      - name: Build slime-cli
+        run: cargo build --release --locked -p slime-cli
+      - name: Verify slime package (.deb, AppImage, NSIS, .app)
+        env:
+          SLIME_REQUIRE_MAKENSIS: "1"
+        run: |
+          set -euo pipefail
+          cargo test --release --locked -p slime-cli --bin slime package::tests
+          cargo test --release --locked -p slime-cli --test ticket28_package
+          work="$(mktemp -d "$RUNNER_TEMP/slime-pkg.XXXXXX")"
+          trap 'rm -rf "$work"' EXIT
+          cat > "$work/hello_desk.slime" <<'EOF'
+          pub fn main() -> i32 {
+              println("packaged ok")
+              0
+          }
+          EOF
+          target/release/slime package "$work/hello_desk.slime" --no-window \
+            --name "Hello Desk" --id "dev.slime.hello-desk" --version "0.9.0" \
+            --format deb,appimage --out "$work/out"
+          sudo dpkg -i "$work/out/hello-desk_0.9.0_amd64.deb"
+          test -f /usr/share/applications/dev.slime.hello-desk.desktop
+          test -f /usr/share/icons/hicolor/256x256/apps/hello-desk.png
+          /usr/bin/hello-desk | grep -qx "packaged ok"
+          sudo dpkg -r hello-desk
+          test ! -e /usr/bin/hello-desk
+          APPIMAGE_EXTRACT_AND_RUN=1 "$work/out/hello-desk-0.9.0-x86_64.AppImage" | grep -qx "packaged ok"
+          target/release/slime build "$work/hello_desk.slime" --target native \
+            --target-triple x86_64-pc-windows-gnu --release --out "$work/win"
+          target/release/slime package "$work/hello_desk.slime" \
+            --binary "$work/win/hello_desk.exe" \
+            --name "Hello Desk" --id "dev.slime.hello-desk" --version "0.9.0" \
+            --triple x86_64-pc-windows-gnu --format nsis --out "$work/out-win"
+          file "$work/out-win/hello-desk-0.9.0-amd64-setup.exe" | grep -q "Nullsoft Installer"
+
+  windows-installer-verify:
+    name: Windows clean-machine install, launch, and uninstall
+    needs: desktop-package
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install NSIS and LLVM
+        run: |
+          choco install -y nsis llvm
+          Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files (x86)\NSIS"
+          Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files\LLVM\bin"
+      - name: Build and verify silent NSIS install, run, and uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --release --locked -p slime-cli
+          $work = Join-Path $env:RUNNER_TEMP "slime-win-pkg"
+          if (Test-Path $work) { Remove-Item -Recurse -Force $work }
+          New-Item -ItemType Directory -Path $work -Force | Out-Null
+          Set-Content -Path "$work\hello_desk.slime" -Value 'pub fn main() -> i32 { println("win pkg ok"); 0 }'
+          .\target\release\slime.exe package "$work\hello_desk.slime" --no-window `
+            --name "Hello Desk" --id "dev.slime.hello-desk" --version "0.9.0" `
+            --format nsis --out "$work\out"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $setup = Get-Item "$work\out\hello-desk-0.9.0-amd64-setup.exe"
+          Start-Process -FilePath $setup.FullName -ArgumentList "/S" -Wait
+          $installed = "$env:LOCALAPPDATA\Programs\Hello Desk\hello-desk.exe"
+          if (-not (Test-Path $installed)) { throw "Installed exe missing: $installed" }
+          $out = & $installed
+          if ($out -ne "win pkg ok") { throw "Unexpected stdout: $out" }
+          $uninst = "$env:LOCALAPPDATA\Programs\Hello Desk\Uninstall.exe"
+          Start-Process -FilePath $uninst -ArgumentList "/S" -Wait
+          Start-Sleep -Seconds 2
+          if (Test-Path $installed) { throw "Uninstall left exe behind: $installed" }
