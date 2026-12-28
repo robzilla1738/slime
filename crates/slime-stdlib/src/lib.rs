@@ -98,6 +98,8 @@ pub const VEC_SLIME: &str = include_str!("../../../std/vec.slime");
 pub const STR_SLIME: &str = include_str!("../../../std/str.slime");
 /// Layer 1 reusable `@no_alloc` state-machine iterators (`RangeIter`, `RepeatIter`).
 pub const ITER_SLIME: &str = include_str!("../../../std/iter.slime");
+/// Layer 4 accessibility tree validation and programmatic name-based queries (`app.find("Save").click()`).
+pub const A11Y_SLIME: &str = include_str!("../../../std/a11y.slime");
 
 /// All bundled Slime standard library modules in canonical order.
 pub const ALL_MODULES: &[StdModule] = &[
@@ -262,6 +264,12 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/iter.slime",
         layer: StdLayer::Freestanding,
         source: ITER_SLIME,
+    },
+    StdModule {
+        name: "a11y",
+        path: "std/a11y.slime",
+        layer: StdLayer::Domain,
+        source: A11Y_SLIME,
     },
 ];
 
