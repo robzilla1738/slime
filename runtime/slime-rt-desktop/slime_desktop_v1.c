@@ -19,6 +19,12 @@
 #endif
 
 #include "slime_desktop_v1.h"
+#if defined(SLIME_HAS_A11Y)
+#include "slime_a11y_v1.h"
+#endif
+#if defined(__APPLE__) && defined(SLIME_HAS_MACOS_MENU)
+#include "slime_menu_macos.h"
+#endif
 
 #include <limits.h>
 #include <math.h>
@@ -96,6 +102,9 @@ typedef struct {
     SDL_Surface  *sdl_surf;
     int           owns_surf;
 #endif
+#if defined(SLIME_HAS_A11Y)
+    slime_a11y_v1_t *a11y;
+#endif
 } win_slot_t;
 
 #if defined(SLIME_HAS_SDL3_TTF)
@@ -145,6 +154,9 @@ struct slime_desktop_v1 {
     int          ttf_ready;
     font_entry_t fonts[MAX_FONTS];
     size_t       font_count;
+#endif
+#if defined(__APPLE__) && defined(SLIME_HAS_MACOS_MENU)
+    int          owns_macos_menu;
 #endif
 };
 
@@ -561,6 +573,11 @@ static void translate_sdl_event(win_slot_t *w, const SDL_Event *sev, slime_deskt
             out->pixel_w = w->pixel_w;
             out->pixel_h = w->pixel_h;
             w->stats.resize_events++;
+#if defined(SLIME_HAS_A11Y)
+            if (w->a11y) {
+                (void)slime_a11y_set_root_bounds(w->a11y, 0.0, 0.0, (double)w->logical_w, (double)w->logical_h);
+            }
+#endif
             break;
         }
         case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED: {
@@ -572,9 +589,15 @@ static void translate_sdl_event(win_slot_t *w, const SDL_Event *sev, slime_deskt
         }
         case SDL_EVENT_WINDOW_FOCUS_GAINED:
             out->kind = SLIME_DESKTOP_EV_FOCUS_GAINED;
+#if defined(SLIME_HAS_A11Y)
+            if (w->a11y) (void)slime_a11y_set_focus_state(w->a11y, 1);
+#endif
             break;
         case SDL_EVENT_WINDOW_FOCUS_LOST:
             out->kind = SLIME_DESKTOP_EV_FOCUS_LOST;
+#if defined(SLIME_HAS_A11Y)
+            if (w->a11y) (void)slime_a11y_set_focus_state(w->a11y, 0);
+#endif
             break;
         case SDL_EVENT_CLIPBOARD_UPDATE:
             out->kind = SLIME_DESKTOP_EV_CLIPBOARD;
@@ -779,6 +802,12 @@ slime_io_err_t slime_desktop_create_sdl(uint32_t options, slime_desktop_v1_t **o
 
 void slime_desktop_destroy(slime_desktop_v1_t *ctx) {
     if (!ctx) return;
+#if defined(__APPLE__) && defined(SLIME_HAS_MACOS_MENU)
+    if (ctx->owns_macos_menu) {
+        slime_menu_macos_clear();
+        ctx->owns_macos_menu = 0;
+    }
+#endif
     for (uint32_t i = 0; i < MAX_WINDOWS; i++) {
         if (ctx->wins[i].alive) {
             (void)slime_desktop_close(ctx, make_handle(i, ctx->wins[i].gen));
@@ -935,6 +964,12 @@ slime_io_err_t slime_desktop_open(
     }
     if (ctx->kind == SLIME_DESKTOP_BACKEND_DENIED) return SLIME_IO_ERR_PERMISSION_DENIED;
     uint32_t slot = MAX_WINDOWS;
+#if defined(__APPLE__) && defined(SLIME_HAS_MACOS_MENU)
+    if (ctx->owns_macos_menu) {
+        slime_menu_macos_clear();
+        ctx->owns_macos_menu = 0;
+    }
+#endif
     for (uint32_t i = 0; i < MAX_WINDOWS; i++) {
         if (!ctx->wins[i].alive) { slot = i; break; }
     }
@@ -998,6 +1033,24 @@ slime_io_err_t slime_desktop_open(
     w->stats.software_renderer = w->software;
     w->last_frame_ns = mono_now_ns();
     w->next_frame_ns = w->last_frame_ns;
+#if defined(SLIME_HAS_A11Y)
+    if (slime_a11y_create(&w->a11y) == SLIME_IO_OK && w->a11y) {
+        (void)slime_a11y_set_window_title(w->a11y, title_utf8 ? title_utf8 : "Slime");
+        (void)slime_a11y_set_root_bounds(w->a11y, 0.0, 0.0, (double)w->logical_w, (double)w->logical_h);
+#if defined(SLIME_HAS_SDL3) && defined(__linux__)
+        if (w->sdl_win) (void)slime_a11y_attach_linux(w->a11y);
+#elif defined(SLIME_HAS_SDL3) && defined(__APPLE__) && defined(SLIME_HAS_MACOS_MENU)
+        if (w->sdl_win) {
+            void *ns_win = SDL_GetPointerProperty(
+                SDL_GetWindowProperties(w->sdl_win), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, NULL);
+            if (ns_win) {
+                const char *cls = slime_macos_window_class_if_needs_forwarder(ns_win);
+                (void)slime_a11y_attach_macos_window(w->a11y, ns_win, cls);
+            }
+        }
+#endif
+    }
+#endif
     w->alive = 1;
     *out_win = make_handle(slot, w->gen);
     return SLIME_IO_OK;
@@ -1015,6 +1068,12 @@ slime_io_err_t slime_desktop_close(slime_desktop_v1_t *ctx, uint64_t win) {
             w->images[i].alive = 0;
         }
     }
+#if defined(SLIME_HAS_A11Y)
+    if (w->a11y) {
+        slime_a11y_destroy(w->a11y);
+        w->a11y = NULL;
+    }
+#endif
 #if defined(SLIME_HAS_SDL3)
     if (w->sdl_win) (void)SDL_StopTextInput(w->sdl_win);
     if (w->sdl_ren) { SDL_DestroyRenderer(w->sdl_ren); w->sdl_ren = NULL; }
@@ -1032,6 +1091,9 @@ slime_io_err_t slime_desktop_set_title(slime_desktop_v1_t *ctx, uint64_t win, co
     if (!w || !title_utf8) return w ? SLIME_IO_ERR_INVALID_INPUT : SLIME_IO_ERR_STALE_HANDLE;
 #if defined(SLIME_HAS_SDL3)
     if (w->sdl_win) SDL_SetWindowTitle(w->sdl_win, title_utf8);
+#endif
+#if defined(SLIME_HAS_A11Y)
+    if (w->a11y) (void)slime_a11y_set_window_title(w->a11y, title_utf8);
 #endif
     return SLIME_IO_OK;
 }
@@ -1117,6 +1179,13 @@ slime_io_err_t slime_desktop_next_event(
         record_event_if_on(ctx, out_ev);
         return SLIME_IO_OK;
     }
+#if defined(SLIME_HAS_A11Y)
+    if (w->a11y && slime_a11y_pop_action(w->a11y, out_ev)) {
+        w->stats.events_delivered++;
+        record_event_if_on(ctx, out_ev);
+        return SLIME_IO_OK;
+    }
+#endif
 #if defined(SLIME_HAS_SDL3)
     if (ctx->sdl_ready) {
         SDL_Event sev;
@@ -1875,22 +1944,47 @@ slime_io_err_t slime_desktop_capture_rgba(
     return SLIME_IO_OK;
 }
 
-/* ---------- Stage D & F Hooks (wired cleanly by @stdlib-arch) ---------- */
+/* ---------- Stage D & F Hooks ---------- */
+
+#if defined(__APPLE__) && defined(SLIME_HAS_MACOS_MENU)
+static void on_macos_menu_action(uint64_t item_id, void *userdata) {
+    slime_desktop_v1_t *ctx = (slime_desktop_v1_t *)userdata;
+    if (!ctx) return;
+    slime_desktop_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = SLIME_DESKTOP_EV_MENU_ACTION;
+    ev.node_id = item_id;
+    (void)queue_push(ctx, &ev);
+}
+#endif
 
 slime_io_err_t slime_desktop_a11y_commit(
     slime_desktop_v1_t *ctx, uint64_t win,
     const slime_desktop_a11y_node_t *nodes, size_t count, uint64_t focus_id
 ) {
+    win_slot_t *w = get_win(ctx, win);
+    if (!w) return SLIME_IO_ERR_STALE_HANDLE;
+#if defined(SLIME_HAS_A11Y)
+    if (!w->a11y) return SLIME_IO_ERR_NOT_SUPPORTED;
+    return slime_a11y_commit(w->a11y, nodes, count, focus_id);
+#else
     (void)nodes; (void)count; (void)focus_id;
-    if (!get_win(ctx, win)) return SLIME_IO_ERR_STALE_HANDLE;
     return SLIME_IO_ERR_NOT_SUPPORTED;
+#endif
 }
 
 slime_io_err_t slime_desktop_menu_set(
     slime_desktop_v1_t *ctx, uint64_t win,
     const slime_desktop_menu_item_t *items, size_t count
 ) {
+    win_slot_t *w = get_win(ctx, win);
+    if (!w) return SLIME_IO_ERR_STALE_HANDLE;
+#if defined(__APPLE__) && defined(SLIME_HAS_MACOS_MENU)
+    slime_io_err_t err = slime_menu_macos_set(items, count, on_macos_menu_action, ctx);
+    if (err == SLIME_IO_OK) ctx->owns_macos_menu = (count > 0);
+    return err;
+#else
     (void)items; (void)count;
-    if (!get_win(ctx, win)) return SLIME_IO_ERR_STALE_HANDLE;
     return SLIME_IO_OK;
+#endif
 }

@@ -1,0 +1,334 @@
+//! Stage D accessibility tree, required name/role validation, and programmatic
+//! name-based test/agent queries (`app.find("Save").click()`) with zero
+//! screenshots and zero coordinates.
+
+@copy
+pub enum A11yRole {
+    Window,
+    Label,
+    Button,
+    TextBox,
+    MultiLineText,
+    Checkbox,
+    Dropdown,
+    List,
+    ListItem,
+    Table,
+    Tab,
+    Menu,
+    MenuItem,
+    Dialog,
+}
+
+impl A11yRole {
+    @no_alloc
+    pub fn code(self) -> u32 {
+        match self {
+            .Window => 1u32,
+            .Label => 2u32,
+            .Button => 3u32,
+            .TextBox => 4u32,
+            .MultiLineText => 4u32,
+            .Checkbox => 5u32,
+            .Dropdown => 6u32,
+            .List => 7u32,
+            .ListItem => 8u32,
+            .Table => 9u32,
+            .Tab => 10u32,
+            .Menu => 11u32,
+            .MenuItem => 12u32,
+            .Dialog => 13u32,
+        }
+    }
+}
+
+@copy
+pub enum A11yError {
+    MissingName,
+    InvalidId,
+    DuplicateId,
+    MissingParent,
+    Cycle,
+    NotFound,
+    Disabled,
+    UnsupportedAction,
+}
+
+@copy
+pub enum A11yActionKind {
+    Click,
+    Focus,
+    SetValue,
+    Toggle,
+}
+
+pub struct A11yAction {
+    pub node_id: u64,
+    pub kind: A11yActionKind,
+    pub value: String,
+}
+
+pub struct A11yNode {
+    pub id: u64,
+    pub parent_id: u64,
+    pub role: A11yRole,
+    pub name: String,
+    pub value: String,
+    pub focused: bool,
+    pub disabled: bool,
+    pub checked: bool,
+    pub selected: bool,
+    pub expanded: bool,
+    pub text_sel_start: i32,
+    pub text_sel_end: i32,
+}
+
+impl A11yNode {
+    pub fn new(id: u64, parent_id: u64, role: A11yRole, name: str) -> A11yNode {
+        A11yNode {
+            id,
+            parent_id,
+            role,
+            name: String.from(name),
+            value: String.new(),
+            focused: false,
+            disabled: false,
+            checked: false,
+            selected: false,
+            expanded: false,
+            text_sel_start: -1,
+            text_sel_end: -1,
+        }
+    }
+
+    @no_alloc
+    pub fn flags(self) -> u32 {
+        let mut f = 0u32
+        if self.focused { f = f | 1u32 }
+        if self.disabled { f = f | 2u32 }
+        if self.checked { f = f | 4u32 }
+        if self.selected { f = f | 8u32 }
+        if self.expanded { f = f | 16u32 }
+        let is_ml = match self.role { A11yRole.MultiLineText => true, _ => false }
+        if is_ml { f = f | 32u32 }
+        f
+    }
+}
+
+@no_alloc
+fn is_blank(text: str) -> bool {
+    let bytes = text.as_bytes()
+    let mut i = 0usize
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+            return false
+        }
+        i = i + 1usize
+    }
+    true
+}
+
+pub struct A11yTree {
+    pub nodes: Vec<A11yNode>,
+    pub focus_id: u64,
+}
+
+impl A11yTree {
+    pub fn new() -> A11yTree {
+        A11yTree { nodes: Vec.new(), focus_id: 0u64 }
+    }
+
+    pub fn push(mut self, take node: A11yNode) -> Result<(), A11yError> {
+        if node.id == 0u64 {
+            return Err(A11yError.InvalidId)
+        }
+        if is_blank(node.name.as_str()) {
+            return Err(A11yError.MissingName)
+        }
+        let mut i = 0usize
+        while i < self.nodes.len() {
+            if self.nodes[i].id == node.id {
+                return Err(A11yError.DuplicateId)
+            }
+            i = i + 1usize
+        }
+        self.nodes.push(take node)
+        Ok(())
+    }
+
+    pub fn validate(self) -> Result<(), A11yError> {
+        let n = self.nodes.len()
+        let mut i = 0usize
+        let mut focus_ok = self.focus_id == 0u64
+        while i < n {
+            if self.nodes[i].id == 0u64 {
+                return Err(A11yError.InvalidId)
+            }
+            if is_blank(self.nodes[i].name.as_str()) {
+                return Err(A11yError.MissingName)
+            }
+            if self.nodes[i].id == self.focus_id {
+                focus_ok = true
+            }
+            let pid = self.nodes[i].parent_id
+            if pid != 0u64 {
+                let mut cur = pid
+                let mut hops = 0usize
+                while cur != 0u64 {
+                    if cur == self.nodes[i].id || hops >= n {
+                        return Err(A11yError.Cycle)
+                    }
+                    let mut found = false
+                    let mut next_pid = 0u64
+                    let mut j = 0usize
+                    while j < n {
+                        if self.nodes[j].id == cur {
+                            found = true
+                            next_pid = self.nodes[j].parent_id
+                            break
+                        }
+                        j = j + 1usize
+                    }
+                    if !found {
+                        return Err(A11yError.MissingParent)
+                    }
+                    cur = next_pid
+                    hops = hops + 1usize
+                }
+            }
+            i = i + 1usize
+        }
+        if !focus_ok {
+            return Err(A11yError.NotFound)
+        }
+        Ok(())
+    }
+
+    /// Look up a control solely by its accessible name (no screenshots, no coordinates).
+    pub fn find(self, name: str) -> Result<A11yHandle, A11yError> {
+        let mut i = 0usize
+        while i < self.nodes.len() {
+            if self.nodes[i].name.as_str() == name {
+                return Ok(A11yHandle {
+                    node_id: self.nodes[i].id,
+                    role: self.nodes[i].role,
+                    disabled: self.nodes[i].disabled,
+                })
+            }
+            i = i + 1usize
+        }
+        Err(A11yError.NotFound)
+    }
+
+    /// Look up a control by both accessible name and role.
+    pub fn find_role(self, name: str, role: A11yRole) -> Result<A11yHandle, A11yError> {
+        let want = role.code()
+        let mut i = 0usize
+        while i < self.nodes.len() {
+            if self.nodes[i].name.as_str() == name && self.nodes[i].role.code() == want {
+                return Ok(A11yHandle {
+                    node_id: self.nodes[i].id,
+                    role: self.nodes[i].role,
+                    disabled: self.nodes[i].disabled,
+                })
+            }
+            i = i + 1usize
+        }
+        Err(A11yError.NotFound)
+    }
+}
+
+@copy
+pub struct A11yHandle {
+    pub node_id: u64,
+    pub role: A11yRole,
+    pub disabled: bool,
+}
+
+impl A11yHandle {
+    @no_alloc
+    pub fn click(self) -> Result<A11yAction, A11yError> {
+        if self.disabled { return Err(A11yError.Disabled) }
+        Ok(A11yAction { node_id: self.node_id, kind: A11yActionKind.Click, value: String.new() })
+    }
+
+    @no_alloc
+    pub fn focus(self) -> Result<A11yAction, A11yError> {
+        if self.disabled { return Err(A11yError.Disabled) }
+        Ok(A11yAction { node_id: self.node_id, kind: A11yActionKind.Focus, value: String.new() })
+    }
+
+    pub fn set_value(self, value: str) -> Result<A11yAction, A11yError> {
+        if self.disabled { return Err(A11yError.Disabled) }
+        let ok = match self.role {
+            A11yRole.TextBox => true,
+            A11yRole.MultiLineText => true,
+            A11yRole.Dropdown => true,
+            _ => false,
+        }
+        if !ok { return Err(A11yError.UnsupportedAction) }
+        Ok(A11yAction {
+            node_id: self.node_id,
+            kind: A11yActionKind.SetValue,
+            value: String.from(value),
+        })
+    }
+
+    @no_alloc
+    pub fn toggle(self) -> Result<A11yAction, A11yError> {
+        if self.disabled { return Err(A11yError.Disabled) }
+        let ok = match self.role { A11yRole.Checkbox => true, _ => false }
+        if !ok { return Err(A11yError.UnsupportedAction) }
+        Ok(A11yAction { node_id: self.node_id, kind: A11yActionKind.Toggle, value: String.new() })
+    }
+}
+
+test "a11y_rejects_unnamed_and_invalid_trees" {
+    let mut t = A11yTree.new()
+    assert(t.push(A11yNode.new(1u64, 0u64, A11yRole.Window, "Notes")).is_ok())
+    assert(t.push(A11yNode.new(2u64, 1u64, A11yRole.Button, "")).is_err())
+    assert(t.push(A11yNode.new(3u64, 1u64, A11yRole.Button, "   \t ")).is_err())
+    assert(t.push(A11yNode.new(0u64, 1u64, A11yRole.Button, "Zero")).is_err())
+    assert(t.push(A11yNode.new(1u64, 0u64, A11yRole.Button, "Dup")).is_err())
+    assert(t.validate().is_ok())
+
+    let mut bad_parent = A11yTree.new()
+    assert(bad_parent.push(A11yNode.new(2u64, 99u64, A11yRole.Button, "Save")).is_ok())
+    assert(bad_parent.validate().is_err())
+
+    let mut cyclic = A11yTree.new()
+    assert(cyclic.push(A11yNode.new(1u64, 2u64, A11yRole.List, "A")).is_ok())
+    assert(cyclic.push(A11yNode.new(2u64, 1u64, A11yRole.ListItem, "B")).is_ok())
+    assert(cyclic.validate().is_err())
+}
+
+test "a11y_find_and_dispatch_actions" {
+    let mut t = A11yTree.new()
+    assert(t.push(A11yNode.new(1u64, 0u64, A11yRole.Window, "Notes")).is_ok())
+    assert(t.push(A11yNode.new(2u64, 1u64, A11yRole.MultiLineText, "Note")).is_ok())
+    assert(t.push(A11yNode.new(3u64, 1u64, A11yRole.Checkbox, "Word wrap")).is_ok())
+    assert(t.push(A11yNode.new(4u64, 1u64, A11yRole.Button, "Save")).is_ok())
+    let mut del = A11yNode.new(5u64, 1u64, A11yRole.Button, "Delete")
+    del.disabled = true
+    assert(t.push(take del).is_ok())
+    t.focus_id = 2u64
+    assert(t.validate().is_ok())
+
+    let save = t.find("Save").unwrap()
+    assert(save.node_id == 4u64)
+    assert(save.click().is_ok())
+    assert(save.set_value("bad").is_err())
+    assert(save.toggle().is_err())
+
+    let note = t.find_role("Note", A11yRole.MultiLineText).unwrap()
+    assert(note.set_value("Zoë, 東京").is_ok())
+    assert(note.focus().is_ok())
+
+    let wrap = t.find("Word wrap").unwrap()
+    assert(wrap.toggle().is_ok())
+
+    let del_h = t.find("Delete").unwrap()
+    assert(del_h.click().is_err())
+    assert(t.find("Missing").is_err())
+}

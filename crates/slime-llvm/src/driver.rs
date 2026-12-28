@@ -380,6 +380,7 @@ pub fn compile_native_with_units(
     let uses_http_ffi =
         uses_cap_http || uses_cap_ws || llvm_ir.contains("@slime_http_v1_") || llvm_ir.contains("@slime_ws_v1_");
     let mut cap_c_srcs: Vec<PathBuf> = Vec::new();
+    let mut cap_objc_srcs: Vec<PathBuf> = Vec::new();
     let mut cap_cflags: Vec<String> = Vec::new();
     let mut cap_link_args: Vec<String> = Vec::new();
     let mut stage_c = |name: &str, content: &str| -> Result<PathBuf, CodegenError> {
@@ -479,6 +480,9 @@ pub fn compile_native_with_units(
             stage_c("slime_cap_tls.c", include_str!("../../../runtime/slime-rt-tls/slime_cap_tls.c"))?;
         }
     }
+    let triple = options.native_triple.as_str();
+    let is_cross = is_cross_triple(triple);
+    let is_apple = triple.contains("apple") || (triple.is_empty() && cfg!(target_os = "macos"));
     if uses_cap_desktop {
         let io_dir = tmp.join("slime-rt-io");
         let desk_dir = tmp.join("slime-rt-desktop");
@@ -496,12 +500,23 @@ pub fn compile_native_with_units(
             include_str!("../../../runtime/slime-rt-desktop/slime_desktop_v1.h"),
         )
         .map_err(|e| CodegenError::new(format!("failed to stage slime_desktop_v1.h: {e}")))?;
+        fs::write(
+            desk_dir.join("slime_a11y_v1.h"),
+            include_str!("../../../runtime/slime-rt-desktop/slime_a11y_v1.h"),
+        )
+        .map_err(|e| CodegenError::new(format!("failed to stage slime_a11y_v1.h: {e}")))?;
         let d_v1 = desk_dir.join("slime_desktop_v1.c");
         fs::write(
             &d_v1,
             include_str!("../../../runtime/slime-rt-desktop/slime_desktop_v1.c"),
         )
         .map_err(|e| CodegenError::new(format!("failed to stage slime_desktop_v1.c: {e}")))?;
+        let d_a11y = desk_dir.join("slime_a11y_v1.c");
+        fs::write(
+            &d_a11y,
+            include_str!("../../../runtime/slime-rt-desktop/slime_a11y_v1.c"),
+        )
+        .map_err(|e| CodegenError::new(format!("failed to stage slime_a11y_v1.c: {e}")))?;
         let d_cap = desk_dir.join("slime_cap_desktop.c");
         fs::write(
             &d_cap,
@@ -509,12 +524,26 @@ pub fn compile_native_with_units(
         )
         .map_err(|e| CodegenError::new(format!("failed to stage slime_cap_desktop.c: {e}")))?;
         cap_c_srcs.push(d_v1);
+        cap_c_srcs.push(d_a11y);
         cap_c_srcs.push(d_cap);
         cap_cflags.push(format!("-I{}", desk_dir.display()));
+        cap_cflags.push("-DSLIME_HAS_A11Y".to_owned());
+        if is_apple && !is_cross {
+            fs::write(
+                desk_dir.join("slime_menu_macos.h"),
+                include_str!("../../../runtime/slime-rt-desktop/slime_menu_macos.h"),
+            )
+            .map_err(|e| CodegenError::new(format!("failed to stage slime_menu_macos.h: {e}")))?;
+            let d_menu = desk_dir.join("slime_menu_macos.m");
+            fs::write(
+                &d_menu,
+                include_str!("../../../runtime/slime-rt-desktop/slime_menu_macos.m"),
+            )
+            .map_err(|e| CodegenError::new(format!("failed to stage slime_menu_macos.m: {e}")))?;
+            cap_objc_srcs.push(d_menu);
+            cap_cflags.push("-DSLIME_HAS_MACOS_MENU".to_owned());
+        }
     }
-    let triple = options.native_triple.as_str();
-    let is_cross = is_cross_triple(triple);
-    let is_apple = triple.contains("apple") || (triple.is_empty() && cfg!(target_os = "macos"));
     let is_win = is_windows_triple(triple);
     let is_msvc = is_win && triple.contains("msvc");
     let uses_threads = uses_tasks
@@ -540,10 +569,25 @@ pub fn compile_native_with_units(
     if uses_cap_desktop && !is_cross {
         let pc_args = |pkgs: &[&str]| {
             let mut p = Command::new("pkg-config");
-            if std::env::var_os("PKG_CONFIG_PATH").is_none()
-                && Path::new("/opt/slime-desktop/prefix/lib/pkgconfig").is_dir()
-            {
-                p.env("PKG_CONFIG_PATH", "/opt/slime-desktop/prefix/lib/pkgconfig");
+            if std::env::var_os("PKG_CONFIG_PATH").is_none() {
+                let extra = if is_apple {
+                    let found: Vec<&str> = [
+                        "/opt/homebrew/lib/pkgconfig",
+                        "/opt/homebrew/opt/sdl3/lib/pkgconfig",
+                        "/opt/homebrew/opt/sdl3_ttf/lib/pkgconfig",
+                    ]
+                    .into_iter()
+                    .filter(|d| Path::new(d).is_dir())
+                    .collect();
+                    if found.is_empty() { None } else { Some(found.join(":")) }
+                } else if Path::new("/opt/slime-desktop/prefix/lib/pkgconfig").is_dir() {
+                    Some("/opt/slime-desktop/prefix/lib/pkgconfig".to_owned())
+                } else {
+                    None
+                };
+                if let Some(val) = extra {
+                    p.env("PKG_CONFIG_PATH", val);
+                }
             }
             p.args(["--cflags", "--libs"]).args(pkgs).output()
         };
@@ -559,15 +603,62 @@ pub fn compile_native_with_units(
             if has_ttf {
                 cap_cflags.push("-DSLIME_HAS_SDL3_TTF".to_owned());
             }
-            for tok in String::from_utf8_lossy(&o.stdout).split_whitespace() {
+            let pc_stdout = String::from_utf8_lossy(&o.stdout);
+            for tok in pc_stdout.split_whitespace() {
                 if tok.starts_with("-I") || tok.starts_with("-D") {
                     cap_cflags.push(tok.to_owned());
                 } else {
                     cap_link_args.push(tok.to_owned());
                 }
             }
-            if !is_apple && Path::new("/opt/slime-desktop/prefix/lib").is_dir() {
+            if is_apple {
+                if Path::new("/opt/homebrew/lib").is_dir()
+                    && !pc_stdout.contains("/opt/homebrew/lib")
+                {
+                    cap_link_args.push("-Wl,-rpath,/opt/homebrew/lib".to_owned());
+                }
+            } else if Path::new("/opt/slime-desktop/prefix/lib").is_dir()
+                && !pc_stdout.contains("/opt/slime-desktop/prefix/lib")
+            {
                 cap_link_args.push("-Wl,-rpath,/opt/slime-desktop/prefix/lib".to_owned());
+            }
+        }
+        let mut ak_candidates: Vec<(PathBuf, PathBuf)> = Vec::new();
+        if let Some(dir) = std::env::var_os("SLIME_ACCESSKIT_DIR") {
+            let root = PathBuf::from(dir);
+            ak_candidates.push((root.join("include"), root.join("lib")));
+            if is_apple && cfg!(target_arch = "aarch64") {
+                ak_candidates.push((root.join("include"), root.join("lib/macos/arm64/static")));
+            }
+        }
+        if is_apple && cfg!(target_arch = "aarch64") {
+            if let Some(home) = std::env::var_os("HOME") {
+                let root = PathBuf::from(home).join(".cache/slime-desktop/accesskit-c-0.24.0");
+                ak_candidates.push((root.join("include"), root.join("lib/macos/arm64/static")));
+            }
+        }
+        ak_candidates.push((
+            PathBuf::from("/opt/slime-desktop/prefix/include"),
+            PathBuf::from("/opt/slime-desktop/prefix/lib"),
+        ));
+        if let Some((ak_inc, ak_lib)) = ak_candidates.into_iter().find(|(inc, lib)| {
+            inc.join("accesskit.h").is_file()
+                && (lib.join("libaccesskit.a").is_file() || lib.join("libaccesskit.so").is_file())
+        }) {
+            cap_cflags.push("-DSLIME_HAS_ACCESSKIT".to_owned());
+            cap_cflags.push(format!("-I{}", ak_inc.display()));
+            if is_apple && ak_lib.join("libaccesskit.a").is_file() {
+                cap_link_args.push(ak_lib.join("libaccesskit.a").display().to_string());
+            } else {
+                cap_link_args.push(format!("-L{}", ak_lib.display()));
+                cap_link_args.push(format!("-Wl,-rpath,{}", ak_lib.display()));
+                cap_link_args.push("-laccesskit".to_owned());
+            }
+        }
+        if is_apple {
+            for fw in ["AppKit", "Foundation", "CoreGraphics"] {
+                cap_link_args.push("-framework".to_owned());
+                cap_link_args.push(fw.to_owned());
             }
         }
     }
@@ -786,6 +877,12 @@ pub fn compile_native_with_units(
             }
             if has_shim {
                 cmd.arg(&shim_path);
+            }
+            if !cap_objc_srcs.is_empty() {
+                cmd.args(["-x", "objective-c", "-fobjc-arc"]);
+                for src in &cap_objc_srcs {
+                    cmd.arg(src);
+                }
             }
             cmd.arg("-x").arg("none");
         }

@@ -221,7 +221,14 @@ impl PackageArgs {
                     build_nsis(&self.out, &meta, &binary_path, &binary_bytes, &icons.ico()?, &self.includes)?
                 }
                 PackageFormat::App => {
-                    build_macos_app(&self.out, &meta, &binary_bytes, &icons.icns()?)?
+                    build_macos_app(
+                        &self.out,
+                        &meta,
+                        &binary_bytes,
+                        &icons.icns()?,
+                        &self.includes,
+                        self.sign_cmd.is_none(),
+                    )?
                 }
             };
             if let Some(cmd) = self.sign_cmd.as_deref() {
@@ -1032,10 +1039,17 @@ SectionEnd
 }
 
 // ---------------------------------------------------------------------------
-// macOS `.app` bundle (ready for Stage F)
+// macOS `.app` bundle (Stage F)
 // ---------------------------------------------------------------------------
 
-fn build_macos_app(out_dir: &Path, meta: &AppMeta, bin: &[u8], icns: &[u8]) -> Result<ProducedArtifact, String> {
+fn build_macos_app(
+    out_dir: &Path,
+    meta: &AppMeta,
+    bin: &[u8],
+    icns: &[u8],
+    includes: &[PathBuf],
+    ad_hoc_sign: bool,
+) -> Result<ProducedArtifact, String> {
     let app_dir = out_dir.join(format!("{}.app", meta.name));
     let _ = fs::remove_dir_all(&app_dir);
     let macos_dir = app_dir.join("Contents/MacOS");
@@ -1044,7 +1058,64 @@ fn build_macos_app(out_dir: &Path, meta: &AppMeta, bin: &[u8], icns: &[u8]) -> R
         .map_err(|e| format!("failed to create `{}`: {e}", macos_dir.display()))?;
     fs::create_dir_all(&res_dir)
         .map_err(|e| format!("failed to create `{}`: {e}", res_dir.display()))?;
-    write_file_mode(&macos_dir.join(&meta.slug), bin, 0o755)?;
+    let exe_path = macos_dir.join(&meta.slug);
+    write_file_mode(&exe_path, bin, 0o755)?;
+    let dylibs: Vec<&PathBuf> = includes
+        .iter()
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("dylib"))
+        .collect();
+    if !dylibs.is_empty() {
+        let fw_dir = app_dir.join("Contents/Frameworks");
+        fs::create_dir_all(&fw_dir)
+            .map_err(|e| format!("failed to create `{}`: {e}", fw_dir.display()))?;
+        let has_int = cfg!(target_os = "macos") && find_on_path("install_name_tool").is_some();
+        let has_otool = cfg!(target_os = "macos") && find_on_path("otool").is_some();
+        let mut staged_dylibs: Vec<(String, PathBuf)> = Vec::new();
+        for lib in &dylibs {
+            if !lib.is_file() {
+                return Err(format!("--include dylib `{}` does not exist", lib.display()));
+            }
+            let base = lib
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| format!("invalid dylib filename `{}`", lib.display()))?;
+            let dst = fw_dir.join(base);
+            let bytes = fs::read(lib)
+                .map_err(|e| format!("failed to read dylib `{}`: {e}", lib.display()))?;
+            write_file_mode(&dst, &bytes, 0o755)?;
+            if has_int {
+                run_install_name_tool(&["-id", &format!("@rpath/{base}")], &dst)?;
+            }
+            staged_dylibs.push((base.to_owned(), dst));
+        }
+        if has_int {
+            let bundled: std::collections::BTreeSet<&str> =
+                staged_dylibs.iter().map(|(b, _)| b.as_str()).collect();
+            let mut rewrite_targets: Vec<PathBuf> = vec![exe_path.clone()];
+            for (_, dst) in &staged_dylibs {
+                rewrite_targets.push(dst.clone());
+            }
+            if has_otool {
+                for target in &rewrite_targets {
+                    for dep in macos_macho_deps(target)? {
+                        if let Some(base) = Path::new(&dep).file_name().and_then(|n| n.to_str()) {
+                            let wanted = format!("@rpath/{base}");
+                            if bundled.contains(base) && dep != wanted {
+                                run_install_name_tool(&["-change", &dep, &wanted], target)?;
+                            }
+                        }
+                    }
+                }
+            }
+            let rpaths = if has_otool { macos_macho_rpaths(&exe_path)? } else { Vec::new() };
+            if !rpaths.iter().any(|r| r == "@executable_path/../Frameworks") {
+                run_install_name_tool(
+                    &["-add_rpath", "@executable_path/../Frameworks"],
+                    &exe_path,
+                )?;
+            }
+        }
+    }
     fs::write(res_dir.join(format!("{}.icns", meta.slug)), icns)
         .map_err(|e| format!("failed to write .icns: {e}"))?;
     fs::write(app_dir.join("Contents/PkgInfo"), b"APPL????")
@@ -1062,7 +1133,7 @@ fn build_macos_app(out_dir: &Path, meta: &AppMeta, bin: &[u8], icns: &[u8]) -> R
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>{ver}</string>
   <key>CFBundleVersion</key><string>{ver}</string>
-  <key>LSMinimumSystemVersion</key><string>12.0</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>
@@ -1074,7 +1145,94 @@ fn build_macos_app(out_dir: &Path, meta: &AppMeta, bin: &[u8], icns: &[u8]) -> R
     );
     fs::write(app_dir.join("Contents/Info.plist"), plist)
         .map_err(|e| format!("failed to write Info.plist: {e}"))?;
+    if ad_hoc_sign && cfg!(target_os = "macos") && find_on_path("codesign").is_some() {
+        let out = Command::new("codesign")
+            .args(["--force", "--deep", "--sign", "-"])
+            .arg(&app_dir)
+            .output()
+            .map_err(|e| format!("failed to run ad-hoc codesign: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "ad-hoc codesign failed ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+    }
     Ok(ProducedArtifact::new(PackageFormat::App, app_dir))
+}
+
+fn run_install_name_tool(args: &[&str], target: &Path) -> Result<(), String> {
+    let out = Command::new("install_name_tool")
+        .args(args)
+        .arg(target)
+        .output()
+        .map_err(|e| format!("failed to invoke install_name_tool: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "install_name_tool {} `{}` failed ({}): {}",
+            args.join(" "),
+            target.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+fn macos_macho_deps(path: &Path) -> Result<Vec<String>, String> {
+    let out = Command::new("otool")
+        .args(["-L"])
+        .arg(path)
+        .output()
+        .map_err(|e| format!("failed to invoke otool -L: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "otool -L `{}` failed ({}): {}",
+            path.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut deps = Vec::new();
+    for line in text.lines().skip(1) {
+        if let Some(tok) = line.split_whitespace().next() {
+            deps.push(tok.to_owned());
+        }
+    }
+    Ok(deps)
+}
+
+fn macos_macho_rpaths(path: &Path) -> Result<Vec<String>, String> {
+    let out = Command::new("otool")
+        .args(["-l"])
+        .arg(path)
+        .output()
+        .map_err(|e| format!("failed to invoke otool -l: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "otool -l `{}` failed ({}): {}",
+            path.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut rpaths = Vec::new();
+    let mut in_rpath = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed == "cmd LC_RPATH" {
+            in_rpath = true;
+        } else if in_rpath && trimmed.starts_with("path ") {
+            if let Some(p) = trimmed.strip_prefix("path ").and_then(|s| s.split(" (offset").next()) {
+                rpaths.push(p.to_owned());
+            }
+            in_rpath = false;
+        }
+    }
+    Ok(rpaths)
 }
 
 // ---------------------------------------------------------------------------
