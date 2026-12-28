@@ -83,9 +83,16 @@ def check_archive(directory, service, exchanges):
     return info
 
 
+def cell_load(plan, clients):
+    if "loads" in plan:
+        return plan["loads"][str(clients)]
+    return dict(warmup=plan["warmup"], measured=plan["measured"])
+
+
 def arm_metrics(directory, plan, clients, record, *, delay_ns=0, verify_receipts=True):
     metrics = read(directory / "metrics.json")
-    timing(metrics, plan["measured"], clients)
+    load = cell_load(plan, clients)
+    timing(metrics, load["measured"], clients)
     if verify_receipts:
         exchanges = []
         for line in (directory / "observed.jsonl").read_bytes().splitlines():
@@ -94,14 +101,14 @@ def arm_metrics(directory, plan, clients, record, *, delay_ns=0, verify_receipts
             exchanges.append((body.encode(), status, reply.encode()))
         service = plan["service"]
         seeds = OPENING_STOCK if service == "shop" else 0
-        require(len(exchanges) == seeds + plan["warmup"] + plan["measured"], "receipt count")
+        require(len(exchanges) == seeds + load["warmup"] + load["measured"], "receipt count")
         check_receipts(directory / "service.db", service, exchanges)
     else:
         require(not record, "cannot skip receipts on recorded arm")
     expected = {k: metrics[k] for k in ("elapsed_ns", "rps", "p99_ns", "shutdown_ns")}
     if delay_ns:
         delays = metrics.pop("delays_ns")
-        require(not record and isinstance(delays, list) and len(delays) == plan["measured"] and
+        require(not record and isinstance(delays, list) and len(delays) == load["measured"] and
                 all(type(d) is int and delay_ns <= d < s for d, s in zip(delays, metrics["samples_ns"])),
                 "invalid injected delay")
     if record:
@@ -119,12 +126,21 @@ def verify(root, binaries, log):
     require(service in {"w5", "shop"} and plan["smoke"] is False and plan.get("shop_phases", False) is False,
             "full W5 or Shop report required")
     ladder = [1, 4, 16, 32]
-    allowed = {
+    w5_loads = {str(c): dict(warmup=128, measured=2000 if c in (16, 32) else 1000) for c in ladder}
+    shop_loads = {str(c): dict(warmup=100, measured=1000) for c in ladder}
+    pairs, warmup, measured = plan["pairs"], plan["warmup"], plan["measured"]
+    legacy = (pairs, warmup, measured) in {
         (5, 32 if service == "w5" else 100, 1000),
         (15, 32 if service == "w5" else 100, 1000),
-    }
-    pairs, warmup, measured = plan["pairs"], plan["warmup"], plan["measured"]
-    require(plan["ladder"] == ladder and (pairs, warmup, measured) in allowed, "paired protocol")
+    } and "loads" not in plan
+    current = (
+        pairs == 15
+        and warmup == (128 if service == "w5" else 100)
+        and measured == 1000
+        and "loads" in plan
+        and canonical(plan["loads"]) == canonical(w5_loads if service == "w5" else shop_loads)
+    )
+    require(plan["ladder"] == ladder and (legacy or current), "paired protocol")
     hashes = {}
     for arm in ("default", "record"):
         raw = binaries[arm].read_bytes()
@@ -155,11 +171,14 @@ def verify(root, binaries, log):
     same([list(row) for row in original], [list(row) for row in entries], "arm order")
     report = (root / "report.json").read_bytes()
     same(decode(report), dict(**plan, results=results, passed=passed), "report")
-    return dict(service=service, binary_sha256=hashes, report_sha256=sha256(report).hexdigest(),
-                verified_arms=len(entries)*2, pairs=pairs, warmup=warmup, measured=measured,
-                client=plan.get("client", "python"),
-                within_budget=passed, p99_110=all(cell["summary"]["within_10_percent_p99_110"]
-                                                 for cell in results.values()))
+    out = dict(service=service, binary_sha256=hashes, report_sha256=sha256(report).hexdigest(),
+               verified_arms=len(entries)*2, pairs=pairs, warmup=warmup, measured=measured,
+               client=plan.get("client", "python"),
+               within_budget=passed, p99_110=all(cell["summary"]["within_10_percent_p99_110"]
+                                                for cell in results.values()))
+    if "loads" in plan:
+        out["loads"] = plan["loads"]
+    return out
 
 
 if __name__ == "__main__":

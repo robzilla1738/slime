@@ -129,6 +129,8 @@ def calibrated(matrix, controls):
         if "warmup" in audit and "measured" in audit and "loads" in cinputs:
             same(cinputs["loads"][s], dict(warmup=audit["warmup"], measured=audit["measured"]),
                  f"{s} calibration loads")
+        if "loads" in audit and "loads_by_clients" in cinputs:
+            same(cinputs["loads_by_clients"][s], audit["loads"], f"{s} calibration per-concurrency loads")
         if "client" in audit:
             same(cclient, audit["client"], f"{s} calibration client")
     accepted = 19 <= score["null_passes"] <= 20 and score["slowdown_failures"] == 20

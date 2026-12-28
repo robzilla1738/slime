@@ -67,7 +67,7 @@ class MatrixTests(unittest.TestCase):
 
         with (TemporaryDirectory() as temp, patch("socket.create_connection") as create,
               patch.multiple(controls, SOURCES={"shop": ""}, LADDER=(1,),
-                             trial=fixture, request_counts=lambda _: (1, 1)),
+                             trial=fixture, request_counts=lambda *_: (1, 1)),
               patch("record_perf_verify.check_receipts")):
             root = Path(temp) / "controls"
             binary = Path(temp) / "default"
@@ -132,8 +132,12 @@ class MatrixTests(unittest.TestCase):
 
 class CalibrationTests(unittest.TestCase):
     def test_full_protocol(self):
-        self.assertEqual(request_counts("w5"), (32, 1000))
+        self.assertEqual(request_counts("w5"), (128, 1000))
+        self.assertEqual(request_counts("w5", clients=4), (128, 1000))
+        self.assertEqual(request_counts("w5", clients=16), (128, 2000))
+        self.assertEqual(request_counts("w5", clients=32), (128, 2000))
         self.assertEqual(request_counts("shop"), (100, 1000))
+        self.assertEqual(request_counts("shop", clients=32), (100, 1000))
         self.assertEqual(request_counts("w5", smoke=True), (32, 100))
         self.assertEqual(controls.pilot_delay([99, 103]), 21)
         self.assertEqual(controls.PAIRS, 15)
@@ -218,6 +222,20 @@ class CalibrationTests(unittest.TestCase):
             bad_ctrl = dict(good_ctrl, verified_arms=bad_arms, inputs=good_ctrl["inputs"] | bad_inputs)
             with self.assertRaisesRegex(ValueError, pattern):
                 calibrated(bound_matrix, bad_ctrl)
+        per_c = {s: {str(c): dict(warmup=128 if s == "w5" else 100, measured=2000 if (s == "w5" and c >= 16) else 1000)
+                     for c in (1, 4, 16, 32)} for s in hashes}
+        bound_matrix["audits"]["w5"] |= dict(warmup=128, loads=per_c["w5"])
+        bound_matrix["audits"]["shop"] |= dict(loads=per_c["shop"])
+        good_per_c = dict(good_ctrl, inputs=good_ctrl["inputs"] | dict(
+            loads=dict(w5=dict(warmup=128, measured=1000), shop=dict(warmup=100, measured=1000)),
+            loads_by_clients=per_c,
+        ))
+        self.assertTrue(calibrated(bound_matrix, good_per_c)["passed"])
+        bad_per_c = dict(good_per_c, inputs=good_per_c["inputs"] | dict(
+            loads_by_clients=per_c | dict(w5=per_c["w5"] | {"32": dict(warmup=128, measured=1000)})
+        ))
+        with self.assertRaisesRegex(ValueError, "per-concurrency loads"):
+            calibrated(bound_matrix, bad_per_c)
 
     def test_injected_time_excludes_warmup_and_is_verified(self):
         def submit(_, index):
@@ -276,7 +294,7 @@ class CalibrationTests(unittest.TestCase):
 
         with (TemporaryDirectory() as temp, redirect_stderr(io.StringIO()),
               patch.multiple(controls, SOURCES={"w5": ""}, LADDER=(1,), PAIRS=1, RUNS=1,
-                             trial=fixture, request_counts=lambda _: (0, 1)),
+                             trial=fixture, request_counts=lambda *_: (0, 1)),
               patch("record_perf_verify.check_receipts")):
             root = Path(temp) / "controls"
             binary = Path(temp) / "default"

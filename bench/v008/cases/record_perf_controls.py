@@ -37,7 +37,11 @@ def inputs(binaries, client="c"):
         hashes[service] = sha256(raw).hexdigest()
     meta = dict(platform=platform.platform(), python=platform.python_version(),
                 binary_sha256=hashes, runs=RUNS, pairs=PAIRS, ladder=list(LADDER),
-                loads={s: dict(zip(("warmup", "measured"), request_counts(s))) for s in SOURCES})
+                loads={s: dict(zip(("warmup", "measured"), request_counts(s))) for s in SOURCES},
+                loads_by_clients={
+                    s: {str(c): dict(zip(("warmup", "measured"), request_counts(s, False, c))) for c in LADDER}
+                    for s in SOURCES
+                })
     if client == "c":
         meta["client"] = "c"
         meta["load_client_sha256"] = digest(LOAD_CLIENT_SRC)
@@ -104,7 +108,8 @@ def campaign(root, binaries, measure, client="c"):
 
     def arm(name, service, clients, delay_ns=0):
         directory = root / name
-        load = config["loads"][service]
+        load = (config["loads_by_clients"][service][str(clients)]
+                if "loads_by_clients" in config else config["loads"][service])
         plan = dict(service=service, **load)
         expected_receipts = (OPENING_STOCK if service == "shop" else 0) + load["warmup"] + load["measured"]
         if measure:

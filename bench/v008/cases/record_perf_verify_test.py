@@ -74,6 +74,33 @@ class VerifyControls(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "binary hashes"):
                 verify(root, binaries, root / "log")
 
+    def test_protocol_loads_compatibility(self):
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            binaries = {name: root / name for name in ("default", "record")}
+            binaries["default"].write_bytes(b"stub")
+            binaries["record"].write_bytes(b"SLIME_RECORD_OUT")
+            hashes = {arm: sha256(path.read_bytes()).hexdigest() for arm, path in binaries.items()}
+            w5_loads = {str(c): dict(warmup=128, measured=2000 if c in (16, 32) else 1000) for c in (1, 4, 16, 32)}
+            base = dict(service="w5", ladder=[1, 4, 16, 32], smoke=False, binary_sha256=hashes)
+            # Legacy n=5 and prior n=15 (no loads key) pass protocol check and fail only at missing arm.
+            for plan in (
+                base | dict(pairs=5, warmup=32, measured=1000),
+                base | dict(pairs=15, warmup=32, measured=1000),
+                base | dict(pairs=15, warmup=128, measured=1000, loads=w5_loads),
+            ):
+                (root / "plan.json").write_text(json.dumps(plan))
+                with self.assertRaisesRegex(ValueError, "missing .*c1-p1-"):
+                    verify(root, binaries, root / "log")
+            # Mixed/tampered loads keys or legacy counts with loads present are rejected.
+            for bad in (
+                base | dict(pairs=15, warmup=32, measured=1000, loads=None),
+                base | dict(pairs=15, warmup=128, measured=1000, loads=w5_loads | {"32": dict(warmup=128, measured=1000)}),
+            ):
+                (root / "plan.json").write_text(json.dumps(bad))
+                with self.assertRaisesRegex(ValueError, "paired protocol"):
+                    verify(root, binaries, root / "log")
+
 
 if __name__ == "__main__":
     unittest.main()

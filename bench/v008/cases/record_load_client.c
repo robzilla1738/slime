@@ -378,8 +378,29 @@ static int read_response(
     return 0;
 }
 
-static void precise_delay(uint64_t delay_ns) {
+static void precise_delay(uint64_t delay_ns, int clients) {
     uint64_t target = mono_ns() + delay_ns;
+    if (clients > 1) {
+        /* Avoid multi-thread busy-spinning starving low-vCPU hosts on c=16/32. */
+#if defined(__linux__)
+        struct timespec ts = {
+            .tv_sec = (time_t)(target / 1000000000ULL),
+            .tv_nsec = (long)(target % 1000000000ULL),
+        };
+        while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) {
+        }
+#else
+        struct timespec req = {
+            .tv_sec = (time_t)(delay_ns / 1000000000ULL),
+            .tv_nsec = (long)(delay_ns % 1000000000ULL),
+        };
+        struct timespec rem;
+        while (nanosleep(&req, &rem) == -1 && errno == EINTR) {
+            req = rem;
+        }
+#endif
+        return;
+    }
     if (delay_ns > SPIN_TAIL_NS + 50000ULL) {
         uint64_t sleep_ns = delay_ns - SPIN_TAIL_NS;
         struct timespec ts = {
@@ -389,7 +410,7 @@ static void precise_delay(uint64_t delay_ns) {
         nanosleep(&ts, NULL);
     }
     while (mono_ns() < target) {
-        /* Precise sub-millisecond tail for honest 20% delay controls. */
+        /* Precise sub-millisecond tail for single-client 20% delay controls. */
     }
 }
 
@@ -561,7 +582,7 @@ static void *worker_main(void *arg) {
         uint64_t end;
         if (c->delay_ns > 0) {
             uint64_t before = mono_ns();
-            precise_delay(c->delay_ns);
+            precise_delay(c->delay_ns, c->clients);
             end = mono_ns();
             c->delays_ns[idx] = end - before;
         } else {

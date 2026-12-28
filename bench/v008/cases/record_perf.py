@@ -36,13 +36,18 @@ SOURCES = {"w5": "apps/order_service/slime_native/src/main.slime",
            "shop": "apps/slime_shop/server/main.slime"}
 
 
-def request_counts(service, smoke=False):
+def request_counts(service, smoke=False, clients=None):
     if smoke:
         return 32, 100
-    # Keep W5 at 1,000 (9.57 MiB < 16 MiB default cap at ~9,723 B/order);
-    # run Shop at 1,000 (~4.2 MiB / ~4.5 MB for 1,110 reqs at ~4,007 B/req,
+    # Run Shop at 1,000 (~4.2 MiB / ~4.5 MB for 1,110 reqs at ~4,007 B/req,
     # ~11.8 MiB headroom under 16 MiB cap, 3x less Linux TIME_WAIT churn).
-    return (32, 1000) if service == "w5" else (100, 1000)
+    if service == "shop":
+        return 100, 1000
+    # Warm W5 with 128 imports (4 reqs/client at c=32) and run 2,000 timed
+    # imports at c=16/32 (~11.5 MB < 16 MiB) for more commit batches in p99.
+    if clients in (16, 32):
+        return 128, 2000
+    return 128, 1000
 
 
 def compile_load_client():
@@ -441,13 +446,16 @@ def main():
     pairs = 1 if args.smoke else args.pairs
     ladder = [4] if diagnostic else list(LADDER)
     warmup, measured = request_counts(args.service, args.smoke)
+    loads = {str(c): dict(zip(("warmup", "measured"), request_counts(args.service, args.smoke, c)))
+             for c in ladder}
     client = "python" if args.shop_phases else args.client
     manifest = dict(service=args.service, binary_sha256=hashes, platform=platform.platform(),
                     python=platform.python_version(), pairs=pairs, ladder=ladder, warmup=warmup,
-                    measured=measured, smoke=args.smoke, shop_phases=args.shop_phases, client=client)
+                    measured=measured, loads=loads, smoke=args.smoke, shop_phases=args.shop_phases, client=client)
     (directory / "plan.json").write_text(json.dumps(manifest, indent=2) + "\n")
     results = {}
     for offset, clients in enumerate(ladder):
+        cell_load = loads[str(clients)]
         rows = []
         for pair in range(pairs):
             row = {}
@@ -461,7 +469,7 @@ def main():
                 try:
                     metrics = trial(run, args.service, binaries[arm], arm == "record",
                                     diagnostic=args.shop_phases, client=client,
-                                    clients=clients, warmup=warmup, measured=measured)
+                                    clients=clients, warmup=cell_load["warmup"], measured=cell_load["measured"])
                 except (WorkerFailure, ValueError) as exc:
                     parser.exit(2, f"service={args.service} arm={run.name} {exc}\n")
                 row[arm] = {k: v for k, v in metrics.items() if k != "samples_ns"}
