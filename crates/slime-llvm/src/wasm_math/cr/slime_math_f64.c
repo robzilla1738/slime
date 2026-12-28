@@ -355,13 +355,74 @@ static inline dd_t cos_poly_stage1(double r) {
     return fast_two_sum(h.hi, h.lo + tail);
 }
 
-static void reduce_small_f64(double x, int64_t *q_out, dd_t *r_out) {
-    double q = round_nearest(x * TWO_OVER_PI_HI);
-    dd_t p1 = two_prod(q, PI_2_HI);
-    dd_t p2 = two_prod(q, PI_2_LO);
-    dd_t s = two_sum(x - p1.hi, -p2.hi);
-    *q_out = (int64_t)q;
-    *r_out = fast_two_sum(s.hi, s.lo - p1.lo - p2.lo - q * PI_2_TAIL);
+static inline void ph_mul64(uint64_t a, uint64_t b, uint64_t *hi_out, uint64_t *lo_out) {
+    uint64_t al = a & 0xffffffffULL, ah = a >> 32;
+    uint64_t bl = b & 0xffffffffULL, bh = b >> 32;
+    uint64_t p0 = al * bl, p1 = al * bh, p2 = ah * bl, p3 = ah * bh;
+    uint64_t mid = (p0 >> 32) + (p1 & 0xffffffffULL) + (p2 & 0xffffffffULL);
+    *lo_out = (p0 & 0xffffffffULL) | (mid << 32);
+    *hi_out = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
+}
+
+static inline int reduce_pio2_f64(double x, double ax, int64_t *q_out, dd_t *r_out) {
+    if (ax <= 65536.0) {
+        double q = round_nearest(x * TWO_OVER_PI_HI);
+        dd_t p1 = two_prod(q, PI_2_HI);
+        dd_t p2 = two_prod(q, PI_2_LO);
+        dd_t s = two_sum(x - p1.hi, -p2.hi);
+        *q_out = (int64_t)q;
+        *r_out = fast_two_sum(s.hi, s.lo - p1.lo - p2.lo - q * PI_2_TAIL);
+        return 1;
+    }
+    uint64_t bits = slime_f64_to_u64(ax);
+    int64_t e_raw = (int64_t)((bits >> 52) & 0x7ffULL);
+    int64_t e_lsb = e_raw - 1023 - 52;
+    uint64_t mant = (bits & 0x000fffffffffffffULL) | (1ULL << 52);
+    int start = (e_lsb >= 62) ? (int)((e_lsb + 2) / 64) : 0;
+    uint64_t acc[5];
+    uint64_t carry = 0ULL;
+    for (int i = 3; i >= 0; i--) {
+        uint64_t hi, lo;
+        ph_mul64(mant, TWO_OVER_PI_WORDS[start + i], &hi, &lo);
+        uint64_t s = lo + carry;
+        acc[i + 1] = s;
+        carry = hi + (s < lo ? 1ULL : 0ULL);
+    }
+    acc[0] = carry;
+    int bit_pos_0 = (int)(e_lsb + 67 - 64 * (int64_t)start);
+    int q_wi1 = (bit_pos_0 - 1) / 64, q_bi1 = 63 - ((bit_pos_0 - 1) % 64);
+    int q_wi0 = bit_pos_0 / 64, q_bi0 = 63 - (bit_pos_0 % 64);
+    int64_t quad = (int64_t)((((acc[q_wi1] >> q_bi1) & 1ULL) << 1) | ((acc[q_wi0] >> q_bi0) & 1ULL));
+    int fb = bit_pos_0 + 1;
+    int fwi = fb / 64, fbi = fb % 64;
+    uint64_t f0, f1;
+    if (fbi == 0) {
+        f0 = acc[fwi];
+        f1 = acc[fwi + 1];
+    } else {
+        f0 = (acc[fwi] << fbi) | (acc[fwi + 1] >> (64 - fbi));
+        f1 = (acc[fwi + 1] << fbi) | (acc[fwi + 2] >> (64 - fbi));
+    }
+    int f_neg = (int)(f0 >> 63);
+    if (f_neg) {
+        quad = (quad + 1) & 3;
+        f1 = (~f1) + 1ULL;
+        f0 = (~f0) + (f1 == 0ULL ? 1ULL : 0ULL);
+    }
+    if (f0 == 0ULL && f1 == 0ULL) return 0;
+    int lz = (f0 != 0ULL) ? __builtin_clzll(f0) : (64 + __builtin_clzll(f1));
+    if (lz > 20) return 0;
+    uint64_t top = (lz == 0) ? f0 : ((f0 << lz) | (f1 >> (64 - lz)));
+    uint64_t bot = (lz == 0) ? f1 : (f1 << lz);
+    double f_hi = (double)(top >> 11) * slime_u64_to_f64((uint64_t)(1023 - 53 - lz) << 52);
+    uint64_t lo_u64 = ((top & 0x7ffULL) << 42) | (bot >> 22);
+    double f_lo = (double)lo_u64 * slime_u64_to_f64((uint64_t)(1023 - 106 - lz) << 52);
+    if (f_neg ^ (x < 0.0)) { f_hi = -f_hi; f_lo = -f_lo; }
+    if (x < 0.0) quad = (-quad) & 3;
+    dd_t p1 = two_prod(f_hi, PI_2_HI);
+    *q_out = quad;
+    *r_out = fast_two_sum(p1.hi, p1.lo + f_hi * PI_2_LO + f_lo * PI_2_HI);
+    return 1;
 }
 
 static void sincos_reduced_dd(dd_t r, dd_t *s_out, dd_t *c_out) {
@@ -432,7 +493,7 @@ double __slime_cr_sin(double x) {
         dd_t s = sin_poly_stage1(x);
         if (round_f64_fast(s.hi, s.lo, ax * 1e-17, &res)) return res;
         dd_t ss, cc; sincos_reduced_dd((dd_t){ x, 0.0 }, &ss, &cc);
-        if (__builtin_fabs(ss.hi) > 1e-5 && round_f64_fast(ss.hi, ss.lo, __builtin_fabs(ss.hi) * 2e-20, &res)) return res;
+        if (__builtin_fabs(ss.hi) > 1e-5 && round_f64_fast(ss.hi, ss.lo, __builtin_fabs(ss.hi) * 1e-19, &res)) return res;
         return trig_slow(x, 0);
     }
     if (ax <= FRAC_PI_2_D) {
@@ -442,9 +503,19 @@ double __slime_cr_sin(double x) {
         double hi = (x < 0.0) ? -c.hi : c.hi, rlo = (x < 0.0) ? -lo : lo;
         if (round_f64_fast(hi, rlo, __builtin_fabs(hi) * 1e-17, &res)) return res;
     }
-    if (ax <= 1024.0) {
-        int64_t q; dd_t r; reduce_small_f64(x, &q, &r);
+    int64_t q; dd_t r;
+    if (reduce_pio2_f64(x, ax, &q, &r)) {
         if (__builtin_fabs(r.hi) > 1e-6) {
+            dd_t v1;
+            if ((q & 1) == 0) {
+                v1 = sin_poly_stage1(r.hi);
+                v1.lo += (1.0 - 0.5 * r.hi * r.hi) * r.lo;
+            } else {
+                v1 = cos_poly_stage1(r.hi);
+                v1.lo -= r.hi * (1.0 - r.hi * r.hi * (1.0 / 6.0)) * r.lo;
+            }
+            if ((q & 2) != 0) { v1.hi = -v1.hi; v1.lo = -v1.lo; }
+            if (__builtin_fabs(v1.hi) > 1e-5 && round_f64_fast(v1.hi, v1.lo, __builtin_fabs(v1.hi) * 2e-17, &res)) return res;
             dd_t s, c; sincos_reduced_dd(r, &s, &c);
             dd_t v;
             switch (q & 3) {
@@ -453,7 +524,7 @@ double __slime_cr_sin(double x) {
                 case 2: v = (dd_t){ -s.hi, -s.lo }; break;
                 default: v = (dd_t){ -c.hi, -c.lo }; break;
             }
-            if (__builtin_fabs(v.hi) > 1e-5 && round_f64_fast(v.hi, v.lo, __builtin_fabs(v.hi) * 2e-20, &res)) return res;
+            if (__builtin_fabs(v.hi) > 1e-5 && round_f64_fast(v.hi, v.lo, __builtin_fabs(v.hi) * 1e-19, &res)) return res;
         }
     }
     return trig_slow(x, 0);
@@ -466,7 +537,7 @@ double __slime_cr_cos(double x) {
         dd_t c = cos_poly_stage1(x);
         if (round_f64_fast(c.hi, c.lo, 1e-17, &res)) return res;
         dd_t ss, cc; sincos_reduced_dd((dd_t){ x, 0.0 }, &ss, &cc);
-        if (__builtin_fabs(cc.hi) > 1e-5 && round_f64_fast(cc.hi, cc.lo, __builtin_fabs(cc.hi) * 2e-20, &res)) return res;
+        if (__builtin_fabs(cc.hi) > 1e-5 && round_f64_fast(cc.hi, cc.lo, __builtin_fabs(cc.hi) * 1e-19, &res)) return res;
         return trig_slow(x, 1);
     }
     if (ax <= FRAC_PI_2_D) {
@@ -474,8 +545,8 @@ double __slime_cr_cos(double x) {
         dd_t s = sin_poly_stage1(r.hi);
         if (__builtin_fabs(s.hi) > 1e-5 && round_f64_fast(s.hi, s.lo + (1.0 - 0.5 * r.hi * r.hi) * (r.lo + PI_2_LO), __builtin_fabs(s.hi) * 2e-17, &res)) return res;
     }
-    if (ax <= 1024.0) {
-        int64_t q; dd_t r; reduce_small_f64(x, &q, &r);
+    int64_t q; dd_t r;
+    if (reduce_pio2_f64(x, ax, &q, &r)) {
         dd_t s, c; sincos_reduced_dd(r, &s, &c);
         dd_t v;
         switch (q & 3) {
@@ -484,7 +555,7 @@ double __slime_cr_cos(double x) {
             case 2: v = (dd_t){ -c.hi, -c.lo }; break;
             default: v = s; break;
         }
-        if (__builtin_fabs(v.hi) > 1e-5 && round_f64_fast(v.hi, v.lo, __builtin_fabs(v.hi) * 2e-20, &res)) return res;
+        if (__builtin_fabs(v.hi) > 1e-5 && round_f64_fast(v.hi, v.lo, __builtin_fabs(v.hi) * 1e-19, &res)) return res;
     }
     return trig_slow(x, 1);
 }
@@ -499,7 +570,7 @@ double __slime_cr_tan(double x) {
         dd_t s2, c2; sincos_reduced_dd((dd_t){ x, 0.0 }, &s2, &c2);
         if (__builtin_fabs(s2.hi) > 1e-5 && __builtin_fabs(c2.hi) > 1e-5) {
             dd_t v2 = dd_div_fast(s2, c2);
-            if (round_f64_fast(v2.hi, v2.lo, __builtin_fabs(v2.hi) * 3e-20, &res)) return res;
+            if (round_f64_fast(v2.hi, v2.lo, __builtin_fabs(v2.hi) * 2e-19, &res)) return res;
         }
         return trig_slow(x, 2);
     }
@@ -513,14 +584,14 @@ double __slime_cr_tan(double x) {
             if (round_f64_fast(hi, lo, __builtin_fabs(hi) * 2e-17, &res)) return res;
         }
     }
-    if (ax <= 1024.0) {
-        int64_t q; dd_t r; reduce_small_f64(x, &q, &r);
+    int64_t q; dd_t r;
+    if (reduce_pio2_f64(x, ax, &q, &r)) {
         dd_t s, c; sincos_reduced_dd(r, &s, &c);
         dd_t num = ((q & 1) == 0) ? s : (dd_t){ -c.hi, -c.lo };
         dd_t den = ((q & 1) == 0) ? c : s;
         if (__builtin_fabs(num.hi) > 1e-5 && __builtin_fabs(den.hi) > 1e-5) {
             dd_t v = dd_div_fast(num, den);
-            if (round_f64_fast(v.hi, v.lo, __builtin_fabs(v.hi) * 3e-20, &res)) return res;
+            if (round_f64_fast(v.hi, v.lo, __builtin_fabs(v.hi) * 2e-19, &res)) return res;
         }
     }
     return trig_slow(x, 2);

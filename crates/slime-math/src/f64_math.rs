@@ -9,7 +9,7 @@
 
 use crate::bf::{
     bf_atan, bf_exp, bf_ln2, bf_log, bf_pi, bf_pow_ziv_f64, bf_reduce_pio2, bf_sincos,
-    exact_pow_int_f64, Bf,
+    exact_pow_int_f64, ph_reduce_pio2_frac, Bf,
 };
 use crate::dd::{dd_add, dd_add_d, dd_mul, dd_mul_d, dd_sqrt, fast_two_sum, two_prod, two_sum, Dd};
 use crate::fma::fma;
@@ -452,17 +452,23 @@ fn cos_poly_stage1(r: f64) -> (f64, f64) {
     fast_two_sum(hi, e1 + tail)
 }
 
-/// Fast Cody-Waite reduction for `|x| <= 1024.0` returning `(quadrant, r_hi, r_lo)`.
+/// Fast Cody-Waite reduction for `|x| <= 65536.0` and fixed-size Payne-Hanek for `|x| > 65536.0`.
 #[inline(always)]
-fn reduce_small_f64(x: f64) -> (i64, Dd) {
-    let q = round_nearest(x * TWO_OVER_PI_HI);
-    let (p1_hi, p1_lo) = two_prod(q, PI_2_HI);
-    let r1 = x - p1_hi;
-    let (p2_hi, p2_lo) = two_prod(q, PI_2_LO);
-    let (s, e) = two_sum(r1, -p2_hi);
-    let lo = e - p1_lo - p2_lo - q * PI_2_TAIL;
-    let (r_hi, r_lo) = fast_two_sum(s, lo);
-    (q as i64, Dd::new(r_hi, r_lo))
+fn reduce_pio2_f64(x: f64, ax: f64) -> Option<(i64, Dd)> {
+    if ax <= 65_536.0 {
+        let q = round_nearest(x * TWO_OVER_PI_HI);
+        let (p1_hi, p1_lo) = two_prod(q, PI_2_HI);
+        let r1 = x - p1_hi;
+        let (p2_hi, p2_lo) = two_prod(q, PI_2_LO);
+        let (s, e) = two_sum(r1, -p2_hi);
+        let lo = e - p1_lo - p2_lo - q * PI_2_TAIL;
+        let (r_hi, r_lo) = fast_two_sum(s, lo);
+        return Some((q as i64, Dd::new(r_hi, r_lo)));
+    }
+    let (q, f_hi, f_lo) = ph_reduce_pio2_frac(x, 20)?;
+    let (p1_hi, p1_lo) = two_prod(f_hi, PI_2_HI);
+    let (r_hi, r_lo) = fast_two_sum(p1_hi, p1_lo + f_hi * PI_2_LO + f_lo * PI_2_HI);
+    Some((q, Dd::new(r_hi, r_lo)))
 }
 
 #[inline(always)]
@@ -509,7 +515,7 @@ pub fn sin(x: f64) -> f64 {
         }
         let (s, _) = sincos_reduced_dd(Dd::from_f64(x));
         if s.hi.abs() > 1e-5 {
-            if let Some(res) = round_f64_fast(s.hi, s.lo, s.hi.abs() * 2e-20) {
+            if let Some(res) = round_f64_fast(s.hi, s.lo, s.hi.abs() * 1e-19) {
                 return res;
             }
         }
@@ -525,9 +531,23 @@ pub fn sin(x: f64) -> f64 {
             return res;
         }
     }
-    if ax <= 1024.0 {
-        let (q, r) = reduce_small_f64(x);
+    if let Some((q, r)) = reduce_pio2_f64(x, ax) {
         if r.hi.abs() > 1e-6 {
+            let neg_q = (q & 2) != 0;
+            let (sh, sl) = if (q & 1) == 0 {
+                let (h, l) = sin_poly_stage1(r.hi);
+                let l = l + (1.0 - 0.5 * r.hi * r.hi) * r.lo;
+                if neg_q { (-h, -l) } else { (h, l) }
+            } else {
+                let (h, l) = cos_poly_stage1(r.hi);
+                let l = l - r.hi * (1.0 - r.hi * r.hi * (1.0 / 6.0)) * r.lo;
+                if neg_q { (-h, -l) } else { (h, l) }
+            };
+            if sh.abs() > 1e-5 {
+                if let Some(res) = round_f64_fast(sh, sl, sh.abs() * 2e-17) {
+                    return res;
+                }
+            }
             let (s, c) = sincos_reduced_dd(r);
             let v = match q & 3 {
                 0 => s,
@@ -536,7 +556,7 @@ pub fn sin(x: f64) -> f64 {
                 _ => Dd::new(-c.hi, -c.lo),
             };
             if v.hi.abs() > 1e-5 {
-                if let Some(res) = round_f64_fast(v.hi, v.lo, v.hi.abs() * 2e-20) {
+                if let Some(res) = round_f64_fast(v.hi, v.lo, v.hi.abs() * 1e-19) {
                     return res;
                 }
             }
@@ -559,7 +579,7 @@ pub fn cos(x: f64) -> f64 {
         }
         let (_, c) = sincos_reduced_dd(Dd::from_f64(x));
         if c.hi.abs() > 1e-5 {
-            if let Some(res) = round_f64_fast(c.hi, c.lo, c.hi.abs() * 2e-20) {
+            if let Some(res) = round_f64_fast(c.hi, c.lo, c.hi.abs() * 1e-19) {
                 return res;
             }
         }
@@ -575,8 +595,7 @@ pub fn cos(x: f64) -> f64 {
             }
         }
     }
-    if ax <= 1024.0 {
-        let (q, r) = reduce_small_f64(x);
+    if let Some((q, r)) = reduce_pio2_f64(x, ax) {
         let (s, c) = sincos_reduced_dd(r);
         let v = match q & 3 {
             0 => c,
@@ -585,7 +604,7 @@ pub fn cos(x: f64) -> f64 {
             _ => s,
         };
         if v.hi.abs() > 1e-5 {
-            if let Some(res) = round_f64_fast(v.hi, v.lo, v.hi.abs() * 2e-20) {
+            if let Some(res) = round_f64_fast(v.hi, v.lo, v.hi.abs() * 1e-19) {
                 return res;
             }
         }
@@ -622,7 +641,7 @@ pub fn tan(x: f64) -> f64 {
         let (s2, c2) = sincos_reduced_dd(Dd::from_f64(x));
         if s2.hi.abs() > 1e-5 && c2.hi.abs() > 1e-5 {
             let v2 = dd_div_fast(s2, c2);
-            if let Some(res) = round_f64_fast(v2.hi, v2.lo, v2.hi.abs() * 3e-20) {
+            if let Some(res) = round_f64_fast(v2.hi, v2.lo, v2.hi.abs() * 2e-19) {
                 return res;
             }
         }
@@ -642,8 +661,7 @@ pub fn tan(x: f64) -> f64 {
             }
         }
     }
-    if ax <= 1024.0 {
-        let (q, r) = reduce_small_f64(x);
+    if let Some((q, r)) = reduce_pio2_f64(x, ax) {
         let (s, c) = sincos_reduced_dd(r);
         let (num, den) = if (q & 1) == 0 {
             (s, c)
@@ -652,7 +670,7 @@ pub fn tan(x: f64) -> f64 {
         };
         if num.hi.abs() > 1e-5 && den.hi.abs() > 1e-5 {
             let v = dd_div_fast(num, den);
-            if let Some(res) = round_f64_fast(v.hi, v.lo, v.hi.abs() * 3e-20) {
+            if let Some(res) = round_f64_fast(v.hi, v.lo, v.hi.abs() * 2e-19) {
                 return res;
             }
         }

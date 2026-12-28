@@ -232,6 +232,9 @@ fn t18_math_is_bit_exact_across_all_four_backends() {
         2.5f32.to_bits(),
         (-3.25f32).to_bits(),
         1000.0f32.to_bits(),
+        2000.0f32.to_bits(),
+        1.0e20f32.to_bits(),
+        f32::MAX.to_bits(),
         f32::MIN_POSITIVE.to_bits(),
         1u32, // smallest subnormal
         f32::INFINITY.to_bits(),
@@ -249,6 +252,9 @@ fn t18_math_is_bit_exact_across_all_four_backends() {
         2.5f64.to_bits(),
         (-3.25f64).to_bits(),
         1.0e20f64.to_bits(),
+        2000.0f64.to_bits(),
+        1.0e100f64.to_bits(),
+        f64::MAX.to_bits(),
         f64::MIN_POSITIVE.to_bits(),
         1u64, // smallest subnormal
         f64::INFINITY.to_bits(),
@@ -423,5 +429,120 @@ for (const op of ['atan2','pow']) {{
     assert_eq!(jit_lines, vm_lines, "Cranelift JIT != VM");
     assert_eq!(native_lines, vm_lines, "Native LLVM != VM");
     assert_eq!(wasm_lines, vm_lines, "Wasm32 != VM");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fast_math_links_and_runs_all_math_functions() {
+    let dir = temp_dir("slime_fast_math");
+    let mut m = Module::new("fast_math");
+    let unops = [
+        ("sin", UnOp::FSin),
+        ("cos", UnOp::FCos),
+        ("tan", UnOp::FTan),
+        ("exp", UnOp::FExp),
+        ("log", UnOp::FLog),
+        ("log2", UnOp::FLog2),
+        ("sqrt", UnOp::FSqrt),
+        ("round", UnOp::FRound),
+    ];
+    let binops = [("atan2", BinOp::FAtan2), ("pow", BinOp::FPow)];
+    for &(label, op) in &unops {
+        push_unop(&mut m, &format!("{label}_f32"), op, Type::F32, Type::U32, CastKind::F32ToBits);
+        push_unop(&mut m, &format!("{label}_f64"), op, Type::F64, Type::U64, CastKind::F64ToBits);
+    }
+    for &(label, op) in &binops {
+        push_binop(&mut m, &format!("{label}_f32"), op, Type::F32, Type::U32, CastKind::F32ToBits);
+        push_binop(&mut m, &format!("{label}_f64"), op, Type::F64, Type::U64, CastKind::F64ToBits);
+    }
+    for (label, intr, fty, bty, to_bits) in [
+        ("asin_f32", slime_mir::MirIntrinsic::FAsinF32, Type::F32, Type::U32, CastKind::F32ToBits),
+        ("acos_f32", slime_mir::MirIntrinsic::FAcosF32, Type::F32, Type::U32, CastKind::F32ToBits),
+        ("asin_f64", slime_mir::MirIntrinsic::FAsinF64, Type::F64, Type::U64, CastKind::F64ToBits),
+        ("acos_f64", slime_mir::MirIntrinsic::FAcosF64, Type::F64, Type::U64, CastKind::F64ToBits),
+    ] {
+        let s = Span::synthetic();
+        let mut f = Function::new(label.to_owned(), fty.clone(), s);
+        f.add_param("x", fty.clone(), false, s);
+        f.is_fast_math = true;
+        f.intrinsic = Some(intr);
+        let intr_id = m.add_function(f);
+        let mut w = Function::new(format!("{label}_bits"), bty.clone(), s);
+        w.is_pub = true;
+        w.is_fast_math = true;
+        let x = w.add_param("x", bty.clone(), false, s);
+        let bb = w.add_block();
+        w.entry_block = bb;
+        let xf = LocalId(w.locals.len() as u32);
+        w.locals.push(local(xf.0, fty.clone(), "xf", s));
+        let yf = LocalId(w.locals.len() as u32);
+        w.locals.push(local(yf.0, fty.clone(), "yf", s));
+        let yb = LocalId(w.locals.len() as u32);
+        w.locals.push(local(yb.0, bty.clone(), "yb", s));
+        let from_bits = if fty == Type::F32 { CastKind::BitsToF32 } else { CastKind::BitsToF64 };
+        w.block_mut(bb).push(Statement::Assign {
+            place: Place::local(xf),
+            rvalue: Rvalue::Cast { kind: from_bits, operand: Operand::copy_local(x) },
+            span: s,
+        });
+        let cont = w.add_block();
+        w.block_mut(bb).set_term(Terminator::Call {
+            callee: Operand::FuncRef(intr_id),
+            args: vec![Operand::copy_local(xf)],
+            dst: Some(Place::local(yf)),
+            next: cont,
+            span: s,
+        });
+        w.block_mut(cont).push(Statement::Assign {
+            place: Place::local(yb),
+            rvalue: Rvalue::Cast { kind: to_bits, operand: Operand::copy_local(yf) },
+            span: s,
+        });
+        w.block_mut(cont).set_term(Terminator::Return { value: Operand::copy_local(yb), span: s });
+        m.add_function(w);
+    }
+    for f in &mut m.functions {
+        f.is_fast_math = true;
+    }
+    let opts = CodegenOptions { target: Target::Native, opt_level: OptLevel::O3, ..Default::default() };
+    let ir = emit_module(&m, &opts).expect("emit @fast_math LLVM IR");
+    let mut c = String::from("#include <math.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n");
+    c.push_str("static float bf32(uint32_t b){float x;memcpy(&x,&b,4);return x;}\n");
+    c.push_str("static double bf64(uint64_t b){double x;memcpy(&x,&b,8);return x;}\n");
+    for &(label, _) in &unops {
+        c.push_str(&format!("extern uint32_t {label}_f32(uint32_t); extern uint64_t {label}_f64(uint64_t);\n"));
+    }
+    for &(label, _) in &binops {
+        c.push_str(&format!("extern uint32_t {label}_f32(uint32_t,uint32_t); extern uint64_t {label}_f64(uint64_t,uint64_t);\n"));
+    }
+    c.push_str("extern uint32_t asin_f32_bits(uint32_t); extern uint32_t acos_f32_bits(uint32_t);\n");
+    c.push_str("extern uint64_t asin_f64_bits(uint64_t); extern uint64_t acos_f64_bits(uint64_t);\n");
+    c.push_str("int main(void) {\n");
+    c.push_str("  uint32_t x32 = 0x3ecccccdU, y32 = 0x3fa66666U, a32 = 0x44fa0000U;\n");
+    c.push_str("  uint64_t x64 = 0x3fd999999999999aULL, y64 = 0x3ff4cccccccccccdULL, a64 = 0x409f400000000000ULL;\n");
+    c.push_str("  int ok = 1;\n");
+    for &(label, _) in &unops {
+        c.push_str(&format!("  ok &= isfinite(bf32({label}_f32(x32))) && isfinite(bf64({label}_f64(x64)));\n"));
+    }
+    c.push_str("  ok &= isfinite(bf32(sin_f32(a32))) && isfinite(bf64(sin_f64(a64)));\n");
+    for &(label, _) in &binops {
+        c.push_str(&format!("  ok &= isfinite(bf32({label}_f32(x32,y32))) && isfinite(bf64({label}_f64(x64,y64)));\n"));
+    }
+    c.push_str("  ok &= isfinite(bf32(asin_f32_bits(x32))) && isfinite(bf32(acos_f32_bits(x32)));\n");
+    c.push_str("  ok &= isfinite(bf64(asin_f64_bits(x64))) && isfinite(bf64(acos_f64_bits(x64)));\n");
+    c.push_str("  return ok ? 0 : 1;\n}\n");
+    let bin = compile_native(&ir.llvm_ir, &dir.join("fast_math_bin"), &opts, Some(&c))
+        .expect("@fast_math native link must succeed for all math functions");
+    let st = Command::new(&bin.path).status().expect("run fast_math binary");
+    assert!(st.success(), "@fast_math math results must all be finite");
+    let wasm_opts = CodegenOptions {
+        target: Target::Wasm32,
+        opt_level: OptLevel::O3,
+        wasm_exports: m.functions.iter().filter(|f| f.is_pub).map(|f| f.name.clone()).collect(),
+        ..Default::default()
+    };
+    let wasm_ir = emit_module(&m, &wasm_opts).expect("emit @fast_math wasm IR");
+    compile_wasm(&wasm_ir.llvm_ir, &dir.join("fast_math.wasm"), &wasm_opts)
+        .expect("@fast_math wasm32 link must succeed for all math functions");
     let _ = fs::remove_dir_all(&dir);
 }
