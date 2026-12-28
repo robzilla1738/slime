@@ -1120,9 +1120,15 @@ pub trait HttpHandler {
     fn handle(self, req: HttpServerReq) -> HttpServerResp
 }
 
-fn write_err_fast(mut stream: TcpStream, status: u32, write_timeout_ms: u64) uses { Net, Http, Clock } {
-    let cap_ms = if write_timeout_ms < 50u64 { write_timeout_ms } else { 50u64 }
-    write_error_to_stream(mut stream, status, cap_ms)
+fn write_err_nonblock(mut stream: TcpStream, status: u32) uses { Net, Http } {
+    let empty: Vec<u8> = Vec.new()
+    match Http.encode_response(status, status_reason_str(status), "text/plain", "", empty.as_slice(), false) {
+        Ok(wire) => {
+            let _ = stream.write(wire.as_slice(), 0u64)
+            let _ = stream.shutdown_write()
+        }
+        Err(_) => {}
+    }
 }
 
 fn close_http_slot(
@@ -1132,6 +1138,9 @@ fn close_http_slot(
     mut slot_to_conn: Vec<i32>,
     mut free_slots: Vec<usize>,
     mut bufs: Vec<Vec<u8>>,
+    mut out_bufs: Vec<Vec<u8>>,
+    mut out_offs: Vec<usize>,
+    mut out_close: Vec<bool>,
     mut started: Vec<bool>,
     mut deadlines: Vec<u64>,
 ) uses { Net } {
@@ -1147,9 +1156,95 @@ fn close_http_slot(
         slot_to_conn[moved] = ci.to_i32()
     }
     bufs[slot] = Vec.new()
+    out_bufs[slot] = Vec.new()
+    out_offs[slot] = 0usize
+    out_close[slot] = false
     started[slot] = false
     deadlines[slot] = 0u64
     free_slots.push(slot)
+}
+
+fn flush_http_out_slot(
+    slot: usize,
+    ci: usize,
+    mut conns: Vec<TcpStream>,
+    bufs: Vec<Vec<u8>>,
+    mut out_bufs: Vec<Vec<u8>>,
+    mut out_offs: Vec<usize>,
+    mut out_close: Vec<bool>,
+    mut started: Vec<bool>,
+    mut deadlines: Vec<u64>,
+    opts: HttpServerOptions,
+) -> bool uses { Net, Clock } {
+    let total = out_bufs[slot].len()
+    while out_offs[slot] < total {
+        let off = out_offs[slot]
+        let slice = out_bufs[slot].as_slice()
+        match conns[ci].write(slice[off..total], 0u64) {
+            Ok(0usize) => { return true }
+            Ok(n) => { out_offs[slot] = off + n }
+            Err(e) => {
+                if e == IoError.WouldBlock { return false }
+                return true
+            }
+        }
+    }
+    let should_close = out_close[slot]
+    out_bufs[slot] = Vec.new()
+    out_offs[slot] = 0usize
+    out_close[slot] = false
+    if should_close {
+        let _ = conns[ci].shutdown_write()
+        return true
+    }
+    if bufs[slot].len() == 0usize {
+        started[slot] = false
+        deadlines[slot] = Clock.deadline_after_ns(opts.idle_timeout_ms * 1000000u64)
+    } else {
+        started[slot] = true
+        deadlines[slot] = Clock.deadline_after_ns(opts.read_timeout_ms * 1000000u64)
+    }
+    false
+}
+
+fn queue_http_error(
+    slot: usize,
+    ci: usize,
+    status: u32,
+    mut conns: Vec<TcpStream>,
+    bufs: Vec<Vec<u8>>,
+    mut out_bufs: Vec<Vec<u8>>,
+    mut out_offs: Vec<usize>,
+    mut out_close: Vec<bool>,
+    mut started: Vec<bool>,
+    mut deadlines: Vec<u64>,
+    opts: HttpServerOptions,
+) -> bool uses { Net, Http, Clock } {
+    let empty: Vec<u8> = Vec.new()
+    match Http.encode_response(status, status_reason_str(status), "text/plain", "", empty.as_slice(), false) {
+        Ok(wire) => {
+            out_bufs[slot] = wire
+            out_offs[slot] = 0usize
+            out_close[slot] = true
+            deadlines[slot] = Clock.deadline_after_ns(opts.write_timeout_ms * 1000000u64)
+            flush_http_out_slot(slot, ci, mut conns, bufs, mut out_bufs, mut out_offs, mut out_close, mut started, mut deadlines, opts)
+        }
+        Err(_) => true,
+    }
+}
+
+fn copy_server_opts(opts: HttpServerOptions, max_c: u32) -> HttpServerOptions {
+    HttpServerOptions {
+        max_connections: max_c,
+        read_timeout_ms: opts.read_timeout_ms,
+        write_timeout_ms: opts.write_timeout_ms,
+        idle_timeout_ms: opts.idle_timeout_ms,
+        max_headers: opts.max_headers,
+        max_header_bytes: opts.max_header_bytes,
+        max_body_bytes: opts.max_body_bytes,
+        timeout_status: opts.timeout_status,
+        keep_alive: opts.keep_alive,
+    }
 }
 
 fn service_http_slot<H: HttpHandler>(
@@ -1157,6 +1252,9 @@ fn service_http_slot<H: HttpHandler>(
     mut conns: Vec<TcpStream>,
     slot_to_conn: Vec<i32>,
     mut bufs: Vec<Vec<u8>>,
+    mut out_bufs: Vec<Vec<u8>>,
+    mut out_offs: Vec<usize>,
+    mut out_close: Vec<bool>,
     mut started: Vec<bool>,
     mut deadlines: Vec<u64>,
     opts: HttpServerOptions,
@@ -1166,6 +1264,9 @@ fn service_http_slot<H: HttpHandler>(
     let ci_i = slot_to_conn[slot]
     if ci_i < 0i32 { return false }
     let ci = ci_i.to_usize()
+    if out_bufs[slot].len() > 0usize {
+        return flush_http_out_slot(slot, ci, mut conns, bufs, mut out_bufs, mut out_offs, mut out_close, mut started, mut deadlines, opts)
+    }
     let mut close_now = false
     let mut chunk = [0u8; 4096]
     let mut reads = 0u32
@@ -1175,9 +1276,11 @@ fn service_http_slot<H: HttpHandler>(
         match conns[ci].read(chunk.as_slice(), 0u64) {
             Ok(0usize) => {
                 if bufs[slot].len() > 0usize {
-                    write_err_fast(mut conns[ci], 400u32, opts.write_timeout_ms)
+                    close_now = queue_http_error(slot, ci, 400u32, mut conns, bufs, mut out_bufs, mut out_offs, mut out_close, mut started, mut deadlines, opts)
+                } else {
+                    close_now = true
                 }
-                close_now = true
+                break
             }
             Ok(n) => {
                 if !started[slot] {
@@ -1190,8 +1293,8 @@ fn service_http_slot<H: HttpHandler>(
                     i = i + 1usize
                 }
                 if bufs[slot].len() > max_raw {
-                    write_err_fast(mut conns[ci], 413u32, opts.write_timeout_ms)
-                    close_now = true
+                    close_now = queue_http_error(slot, ci, 413u32, mut conns, bufs, mut out_bufs, mut out_offs, mut out_close, mut started, mut deadlines, opts)
+                    break
                 }
                 if n < 4096usize {
                     break
@@ -1205,7 +1308,7 @@ fn service_http_slot<H: HttpHandler>(
             }
         }
     }
-    while !close_now && bufs[slot].len() > 0usize {
+    while !close_now && out_bufs[slot].len() == 0usize && bufs[slot].len() > 0usize {
         match Http.parse_request(bufs[slot].as_slice(), opts.max_headers, opts.max_header_bytes, opts.max_body_bytes) {
             Ok(req) => {
                 let dup_cl = has_duplicate_content_length(bufs[slot].as_slice())
@@ -1220,8 +1323,7 @@ fn service_http_slot<H: HttpHandler>(
                 let transfer_encoding = match req.header("transfer-encoding") { Some(v) => v, None => String.new() }
                 let _ = req.free()
                 if dup_cl {
-                    write_err_fast(mut conns[ci], 400u32, opts.write_timeout_ms)
-                    close_now = true
+                    close_now = queue_http_error(slot, ci, 400u32, mut conns, bufs, mut out_bufs, mut out_offs, mut out_close, mut started, mut deadlines, opts)
                     break
                 }
                 let mut rem: Vec<u8> = Vec.new()
@@ -1242,39 +1344,36 @@ fn service_http_slot<H: HttpHandler>(
                     keep_alive: keep,
                     chunked,
                 })
-                match write_response_to_stream(mut conns[ci], resp, keep, opts.write_timeout_ms) {
-                    Ok(_) => {}
+                match Http.encode_response(
+                    resp.status,
+                    status_reason_str(resp.status),
+                    resp.content_type.as_str(),
+                    resp.extra_headers.as_str(),
+                    resp.body.as_slice(),
+                    keep,
+                ) {
+                    Ok(wire) => {
+                        out_bufs[slot] = wire
+                        out_offs[slot] = 0usize
+                        out_close[slot] = !keep
+                        deadlines[slot] = Clock.deadline_after_ns(opts.write_timeout_ms * 1000000u64)
+                        close_now = flush_http_out_slot(slot, ci, mut conns, bufs, mut out_bufs, mut out_offs, mut out_close, mut started, mut deadlines, opts)
+                    }
                     Err(_) => {
                         close_now = true
                         break
                     }
                 }
-                if !keep {
-                    let _ = conns[ci].shutdown_write()
-                    close_now = true
-                    break
-                }
-                if bufs[slot].len() == 0usize {
-                    started[slot] = false
-                    deadlines[slot] = Clock.deadline_after_ns(opts.idle_timeout_ms * 1000000u64)
-                } else {
-                    started[slot] = true
-                    deadlines[slot] = Clock.deadline_after_ns(opts.read_timeout_ms * 1000000u64)
-                }
             }
             Err(code) => {
                 if code == HTTP_V1_ERR_HEADER_LIMIT {
-                    write_err_fast(mut conns[ci], 431u32, opts.write_timeout_ms)
-                    close_now = true
+                    close_now = queue_http_error(slot, ci, 431u32, mut conns, bufs, mut out_bufs, mut out_offs, mut out_close, mut started, mut deadlines, opts)
                 } else if code == HTTP_V1_ERR_BODY_LIMIT {
-                    write_err_fast(mut conns[ci], 413u32, opts.write_timeout_ms)
-                    close_now = true
+                    close_now = queue_http_error(slot, ci, 413u32, mut conns, bufs, mut out_bufs, mut out_offs, mut out_close, mut started, mut deadlines, opts)
                 } else if code == HTTP_V1_ERR_DEADLINE {
-                    write_err_fast(mut conns[ci], opts.timeout_status, opts.write_timeout_ms)
-                    close_now = true
+                    close_now = queue_http_error(slot, ci, opts.timeout_status, mut conns, bufs, mut out_bufs, mut out_offs, mut out_close, mut started, mut deadlines, opts)
                 } else if code != HTTP_V1_ERR_INCOMPLETE {
-                    write_err_fast(mut conns[ci], 400u32, opts.write_timeout_ms)
-                    close_now = true
+                    close_now = queue_http_error(slot, ci, 400u32, mut conns, bufs, mut out_bufs, mut out_offs, mut out_close, mut started, mut deadlines, opts)
                 }
                 break
             }
@@ -1284,8 +1383,9 @@ fn service_http_slot<H: HttpHandler>(
 }
 
 /// Runs a concurrent HTTP/1.1 keep-alive server multiplexed over `Net.wait`
-/// with explicit bounded concurrency, per-connection timeouts, header/body limits,
-/// zero per-connection fiber stacks, and clean SIGTERM shutdown.
+/// with explicit bounded concurrency, non-blocking read/write buffers,
+/// per-connection timeouts, header/body limits, zero per-connection fiber stacks,
+/// and clean SIGTERM shutdown.
 @on_cancel
 pub fn serve<H: HttpHandler>(
     addr: str,
@@ -1305,6 +1405,9 @@ pub fn serve<H: HttpHandler>(
     let mut slot_to_conn: Vec<i32> = Vec.new()
     let mut free_slots: Vec<usize> = Vec.new()
     let mut bufs: Vec<Vec<u8>> = Vec.new()
+    let mut out_bufs: Vec<Vec<u8>> = Vec.new()
+    let mut out_offs: Vec<usize> = Vec.new()
+    let mut out_close: Vec<bool> = Vec.new()
     let mut started: Vec<bool> = Vec.new()
     let mut deadlines: Vec<u64> = Vec.new()
     let mut ready_slots: Vec<usize> = Vec.new()
@@ -1322,7 +1425,7 @@ pub fn serve<H: HttpHandler>(
         match Net.wait(listener, conns, wake_ch, next_dl) {
             WaitEvent.Visitor(mut stream) => {
                 if conns.len() >= max_cu {
-                    write_err_fast(mut stream, 503u32, opts.write_timeout_ms)
+                    write_err_nonblock(mut stream, 503u32)
                     let _ = stream.close()
                 } else {
                     let slot = match free_slots.pop() {
@@ -1331,6 +1434,9 @@ pub fn serve<H: HttpHandler>(
                             let idx = slot_to_conn.len()
                             slot_to_conn.push(-1i32)
                             bufs.push(Vec.new())
+                            out_bufs.push(Vec.new())
+                            out_offs.push(0usize)
+                            out_close.push(false)
                             started.push(false)
                             deadlines.push(0u64)
                             idx
@@ -1361,19 +1467,12 @@ pub fn serve<H: HttpHandler>(
                         mut conns,
                         slot_to_conn,
                         mut bufs,
+                        mut out_bufs,
+                        mut out_offs,
+                        mut out_close,
                         mut started,
                         mut deadlines,
-                        HttpServerOptions {
-                            max_connections: max_c,
-                            read_timeout_ms: opts.read_timeout_ms,
-                            write_timeout_ms: opts.write_timeout_ms,
-                            idle_timeout_ms: opts.idle_timeout_ms,
-                            max_headers: opts.max_headers,
-                            max_header_bytes: opts.max_header_bytes,
-                            max_body_bytes: opts.max_body_bytes,
-                            timeout_status: opts.timeout_status,
-                            keep_alive: opts.keep_alive,
-                        },
+                        copy_server_opts(opts, max_c),
                         max_raw,
                         handler,
                     ) {
@@ -1386,6 +1485,9 @@ pub fn serve<H: HttpHandler>(
                                 mut slot_to_conn,
                                 mut free_slots,
                                 mut bufs,
+                                mut out_bufs,
+                                mut out_offs,
+                                mut out_close,
                                 mut started,
                                 mut deadlines,
                             )
@@ -1405,8 +1507,8 @@ pub fn serve<H: HttpHandler>(
             let ts = conn_slots[ti]
             let t_dl = deadlines[ts]
             if t_dl > 0u64 && now >= t_dl {
-                if started[ts] {
-                    write_err_fast(mut conns[ti], opts.timeout_status, opts.write_timeout_ms)
+                if out_bufs[ts].len() == 0usize && started[ts] {
+                    write_err_nonblock(mut conns[ti], opts.timeout_status)
                 }
                 close_http_slot(
                     ti,
@@ -1415,6 +1517,9 @@ pub fn serve<H: HttpHandler>(
                     mut slot_to_conn,
                     mut free_slots,
                     mut bufs,
+                    mut out_bufs,
+                    mut out_offs,
+                    mut out_close,
                     mut started,
                     mut deadlines,
                 )

@@ -753,6 +753,98 @@ pub fn main() -> i32 uses {{ Net, Http, Clock, Process }} {{
 }
 
 #[test]
+fn slow_response_reader_does_not_head_of_line_block() {
+    let dir = temp_dir("slow_reader_hol");
+    let tmp_l = TcpListener::bind("127.0.0.1:0").expect("pick port");
+    let port = tmp_l.local_addr().unwrap().port();
+    drop(tmp_l);
+
+    let srv_src = format!(
+        r#"
+use std.http.{{serve, default_server_options, HttpHandler, HttpServerReq, HttpServerResp}}
+
+@copy
+struct BigOrFast {{}}
+impl HttpHandler for BigOrFast {{
+    fn handle(self, req: HttpServerReq) -> HttpServerResp {{
+        let mut body: Vec<u8> = Vec.new()
+        if req.path.as_str() == "/big" {{
+            let mut i = 0u32
+            while i < 4194304u32 {{ body.push(65u8); i = i + 1u32 }}
+        }} else {{
+            body.push(102u8); body.push(97u8); body.push(115u8); body.push(116u8)
+        }}
+        HttpServerResp {{ status: 200u32, content_type: String.from("text/plain"), extra_headers: String.new(), body }}
+    }}
+}}
+
+pub fn main() -> i32 uses {{ Net, Http, Clock, Process }} {{
+    Process.install_shutdown_signals()
+    let mut opts = default_server_options()
+    opts.max_connections = 64u32
+    opts.write_timeout_ms = 1200u64
+    opts.read_timeout_ms = 500u64
+    match serve("127.0.0.1:{port}", opts, BigOrFast {{}}) {{
+        Ok(_) => 0i32,
+        Err(_) => 1i32,
+    }}
+}}
+"#
+    );
+    let srv_pkg = write_pkg(&dir, "srv_hol", &srv_src);
+    let srv_bin = build_native(&srv_pkg, &dir.join("out"), "srv_hol");
+    let mut child = Command::new(&srv_bin)
+        .env("SLIME_GRANT_NET", format!("listen:127.0.0.1:{port}"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn srv_hol");
+
+    let start_dl = Instant::now() + Duration::from_secs(5);
+    loop {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        assert!(Instant::now() < start_dl, "srv_hol failed to start");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // Open a client requesting 4 MiB and stop reading so the kernel socket buffer fills up.
+    let mut slow = TcpStream::connect(("127.0.0.1", port)).expect("slow connect");
+    slow.write_all(b"GET /big HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").unwrap();
+    thread::sleep(Duration::from_millis(50));
+
+    let t0 = Instant::now();
+    let mut fast = TcpStream::connect(("127.0.0.1", port)).expect("fast connect");
+    fast.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    fast.write_all(b"GET /fast HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").unwrap();
+    let mut fresp = String::new();
+    fast.read_to_string(&mut fresp).expect("fast read");
+    let fast_ms = t0.elapsed().as_millis();
+    assert!(fresp.ends_with("fast"), "bad fast response: {fresp:?}");
+    assert!(
+        fast_ms < 250,
+        "slow response reader head-of-line blocked /fast for {fast_ms}ms (write_timeout_ms=1200)"
+    );
+
+    // Ensure the stalled writer is dropped cleanly without injecting 408 mid-response.
+    thread::sleep(Duration::from_millis(1300));
+    slow.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    let mut sbuf = Vec::new();
+    let _ = slow.read_to_end(&mut sbuf);
+    assert!(
+        !sbuf.windows(19).any(|w| w == b"408 Request Timeout"),
+        "server injected 408 mid-write"
+    );
+    drop(slow);
+
+    let _ = Command::new("kill").args(["-TERM", &child.id().to_string()]).status();
+    let status = child.wait().expect("wait srv_hol");
+    assert!(status.success(), "srv_hol exited abnormally: {status:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn slime_forall_http_fuzz_and_1m_native_parse_never_crash_or_hang() {
     let dir = temp_dir("http_fuzz");
     // 1. Real Slime `forall` property test exercising `std.http.parse_url` + validators.
