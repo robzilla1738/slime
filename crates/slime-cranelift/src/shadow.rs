@@ -4,7 +4,7 @@
 //! Zero `unsafe` code lives in this module; guarded buffer canary bytes are
 //! inspected through [`crate::trampoline::AlignedBuf::verify_canary`].
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use slime_mir::{BlockId, FuncId, Module, Span};
 
@@ -192,6 +192,13 @@ enum HeapInit {
     Bits(Vec<u8>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IndexState {
+    Empty,
+    Indexed,
+    Overlap,
+}
+
 #[derive(Clone, Debug)]
 struct StackRegion {
     id: u64,
@@ -200,6 +207,7 @@ struct StackRegion {
     epoch: u64,
     kind: RegionKind,
     writable: bool,
+    indexed: bool,
     /// `None` means all bytes initialized; `Some((byte_off, bit_count))` indexes `init_bytes`.
     init_arena: Option<(usize, usize)>,
 }
@@ -212,6 +220,7 @@ struct HeapRegion {
     epoch: u64,
     kind: RegionKind,
     writable: bool,
+    index_state: IndexState,
     init: HeapInit,
 }
 
@@ -241,6 +250,12 @@ pub(crate) struct ShadowVerifier {
     next_region_id: u64,
     stack_regions: Vec<StackRegion>,
     heap_regions: Vec<HeapRegion>,
+    stack_index: BTreeMap<usize, usize>,
+    heap_index: BTreeMap<usize, usize>,
+    stack_overlaps: usize,
+    heap_overlaps: usize,
+    last_stack_idx: usize,
+    last_heap_idx: usize,
     frames: Vec<FrameEntry>,
     init_bytes: Vec<u8>,
     retired: VecDeque<RetiredRegion>,
@@ -265,6 +280,12 @@ impl ShadowVerifier {
             } else {
                 Vec::new()
             },
+            stack_index: BTreeMap::new(),
+            heap_index: BTreeMap::new(),
+            stack_overlaps: 0,
+            heap_overlaps: 0,
+            last_stack_idx: 0,
+            last_heap_idx: 0,
             frames: if enabled {
                 Vec::with_capacity(16)
             } else {
@@ -418,6 +439,11 @@ impl ShadowVerifier {
             while idx > stack_mark {
                 idx -= 1;
                 if let Some(region) = self.stack_regions.pop() {
+                    if region.indexed {
+                        self.stack_index.remove(&region.base);
+                    } else {
+                        self.stack_overlaps = self.stack_overlaps.saturating_sub(1);
+                    }
                     if region.len > 0 {
                         self.push_retired(RetiredRegion {
                             base: region.base,
@@ -465,6 +491,16 @@ impl ShadowVerifier {
             Some((off, len))
         };
         let id = self.alloc_id();
+        let idx = self.stack_regions.len();
+        let indexed = self.stack_overlaps == 0
+            && !index_overlaps(&self.stack_index, base, len, |i| {
+                (self.stack_regions[i].base, self.stack_regions[i].len)
+            });
+        if indexed {
+            self.stack_index.insert(base, idx);
+        } else {
+            self.stack_overlaps += 1;
+        }
         self.stack_regions.push(StackRegion {
             id,
             base,
@@ -472,8 +508,10 @@ impl ShadowVerifier {
             epoch: self.current_epoch,
             kind,
             writable,
+            indexed,
             init_arena,
         });
+        self.last_stack_idx = idx;
     }
 
     /// Registers a heap/host/explicit region and returns `(region_id, epoch)`.
@@ -496,6 +534,20 @@ impl ShadowVerifier {
         } else {
             HeapInit::Bits(vec![0u8; len.div_ceil(8)])
         };
+        let idx = self.heap_regions.len();
+        let index_state = if len == 0 {
+            IndexState::Empty
+        } else if self.heap_overlaps == 0
+            && !index_overlaps(&self.heap_index, base, len, |i| {
+                (self.heap_regions[i].base, self.heap_regions[i].len)
+            })
+        {
+            self.heap_index.insert(base, idx);
+            IndexState::Indexed
+        } else {
+            self.heap_overlaps += 1;
+            IndexState::Overlap
+        };
         self.heap_regions.push(HeapRegion {
             id,
             base,
@@ -503,8 +555,12 @@ impl ShadowVerifier {
             epoch,
             kind,
             writable,
+            index_state,
             init,
         });
+        if index_state == IndexState::Indexed {
+            self.last_heap_idx = idx;
+        }
         (id, epoch)
     }
 
@@ -539,6 +595,23 @@ impl ShadowVerifier {
                     set_bits(bits, old_len, new_len);
                 }
             }
+            if self.heap_regions[pos].index_state == IndexState::Indexed {
+                self.heap_index.remove(&base);
+                self.heap_regions[pos].index_state = IndexState::Empty;
+            }
+            if self.heap_regions[pos].index_state == IndexState::Empty {
+                if self.heap_overlaps == 0
+                    && !index_overlaps(&self.heap_index, base, new_len, |i| {
+                        (self.heap_regions[i].base, self.heap_regions[i].len)
+                    })
+                {
+                    self.heap_index.insert(base, pos);
+                    self.heap_regions[pos].index_state = IndexState::Indexed;
+                } else {
+                    self.heap_overlaps += 1;
+                    self.heap_regions[pos].index_state = IndexState::Overlap;
+                }
+            }
         }
         self.heap_regions[pos].len = new_len;
     }
@@ -551,6 +624,20 @@ impl ShadowVerifier {
             return;
         };
         let region = self.heap_regions.swap_remove(pos);
+        match region.index_state {
+            IndexState::Empty => {}
+            IndexState::Indexed => {
+                self.heap_index.remove(&region.base);
+            }
+            IndexState::Overlap => {
+                self.heap_overlaps = self.heap_overlaps.saturating_sub(1);
+            }
+        }
+        if let Some(swapped) = self.heap_regions.get(pos) {
+            if swapped.index_state == IndexState::Indexed {
+                self.heap_index.insert(swapped.base, pos);
+            }
+        }
         let retired_epoch = self.bump_epoch();
         if region.len > 0 {
             self.push_retired(RetiredRegion {
@@ -576,6 +663,20 @@ impl ShadowVerifier {
             }
             if let Some(pos) = self.heap_regions.iter().position(|r| r.id == id) {
                 let region = self.heap_regions.swap_remove(pos);
+                match region.index_state {
+                    IndexState::Empty => {}
+                    IndexState::Indexed => {
+                        self.heap_index.remove(&region.base);
+                    }
+                    IndexState::Overlap => {
+                        self.heap_overlaps = self.heap_overlaps.saturating_sub(1);
+                    }
+                }
+                if let Some(swapped) = self.heap_regions.get(pos) {
+                    if swapped.index_state == IndexState::Indexed {
+                        self.heap_index.insert(swapped.base, pos);
+                    }
+                }
                 retired_any = true;
                 if region.len > 0 {
                     self.push_retired(RetiredRegion {
@@ -1058,16 +1159,46 @@ impl ShadowVerifier {
         0
     }
 
-    fn find_stack_containing(&self, addr: usize) -> Option<usize> {
-        self.stack_regions
-            .iter()
-            .rposition(|r| addr >= r.base && addr < r.base.saturating_add(r.len))
+    fn find_stack_containing(&mut self, addr: usize) -> Option<usize> {
+        let idx = if self.stack_overlaps == 0 {
+            if let Some(r) = self.stack_regions.get(self.last_stack_idx) {
+                if addr >= r.base && addr < r.base.saturating_add(r.len) {
+                    return Some(self.last_stack_idx);
+                }
+            }
+            let (&_, &idx) = self.stack_index.range(..=addr).next_back()?;
+            let r = self.stack_regions.get(idx)?;
+            (addr >= r.base && addr < r.base.saturating_add(r.len)).then_some(idx)
+        } else {
+            self.stack_regions
+                .iter()
+                .rposition(|r| addr >= r.base && addr < r.base.saturating_add(r.len))
+        };
+        if let Some(i) = idx {
+            self.last_stack_idx = i;
+        }
+        idx
     }
 
-    fn find_heap_containing(&self, addr: usize) -> Option<usize> {
-        self.heap_regions
-            .iter()
-            .rposition(|r| addr >= r.base && addr < r.base.saturating_add(r.len))
+    fn find_heap_containing(&mut self, addr: usize) -> Option<usize> {
+        let idx = if self.heap_overlaps == 0 {
+            if let Some(r) = self.heap_regions.get(self.last_heap_idx) {
+                if addr >= r.base && addr < r.base.saturating_add(r.len) {
+                    return Some(self.last_heap_idx);
+                }
+            }
+            let (&_, &idx) = self.heap_index.range(..=addr).next_back()?;
+            let r = self.heap_regions.get(idx)?;
+            (addr >= r.base && addr < r.base.saturating_add(r.len)).then_some(idx)
+        } else {
+            self.heap_regions
+                .iter()
+                .rposition(|r| addr >= r.base && addr < r.base.saturating_add(r.len))
+        };
+        if let Some(i) = idx {
+            self.last_heap_idx = i;
+        }
+        idx
     }
 
     fn find_retired_overlapping(&self, addr: usize, end: usize) -> Option<RetiredRegion> {
@@ -1101,32 +1232,95 @@ impl ShadowVerifier {
     }
 }
 
-fn set_bits(bits: &mut [u8], start: usize, end: usize) {
-    for idx in start..end {
-        let byte = idx / 8;
-        let mask = 1u8 << (idx % 8);
-        if let Some(slot) = bits.get_mut(byte) {
-            *slot |= mask;
+fn index_overlaps(
+    index: &BTreeMap<usize, usize>,
+    base: usize,
+    len: usize,
+    bounds: impl Fn(usize) -> (usize, usize),
+) -> bool {
+    let end = base.saturating_add(len);
+    if let Some((&_, &prev_idx)) = index.range(..=base).next_back() {
+        let (pb, pl) = bounds(prev_idx);
+        if pb.saturating_add(pl) > base {
+            return true;
         }
+    }
+    if let Some((&next_base, _)) = index.range(base..).next() {
+        if next_base < end {
+            return true;
+        }
+    }
+    false
+}
+
+fn set_bits(bits: &mut [u8], start: usize, end: usize) {
+    if start >= end {
+        return;
+    }
+    let first = start / 8;
+    let last = (end - 1) / 8;
+    let lo_mask = 0xFFu8 << (start % 8);
+    let hi_mask = 0xFFu8 >> (7 - (end - 1) % 8);
+    if first == last {
+        if let Some(slot) = bits.get_mut(first) {
+            *slot |= lo_mask & hi_mask;
+        }
+        return;
+    }
+    if let Some(slot) = bits.get_mut(first) {
+        *slot |= lo_mask;
+    }
+    if let Some(mid) = bits.get_mut(first + 1..last) {
+        mid.fill(0xFF);
+    }
+    if let Some(slot) = bits.get_mut(last) {
+        *slot |= hi_mask;
     }
 }
 
 fn clear_bits(bits: &mut [u8], start: usize, end: usize) {
-    for idx in start..end {
-        let byte = idx / 8;
-        let mask = !(1u8 << (idx % 8));
-        if let Some(slot) = bits.get_mut(byte) {
-            *slot &= mask;
+    if start >= end {
+        return;
+    }
+    let first = start / 8;
+    let last = (end - 1) / 8;
+    let lo_mask = 0xFFu8 << (start % 8);
+    let hi_mask = 0xFFu8 >> (7 - (end - 1) % 8);
+    if first == last {
+        if let Some(slot) = bits.get_mut(first) {
+            *slot &= !(lo_mask & hi_mask);
         }
+        return;
+    }
+    if let Some(slot) = bits.get_mut(first) {
+        *slot &= !lo_mask;
+    }
+    if let Some(mid) = bits.get_mut(first + 1..last) {
+        mid.fill(0x00);
+    }
+    if let Some(slot) = bits.get_mut(last) {
+        *slot &= !hi_mask;
     }
 }
 
 fn first_unset_bit(bits: &[u8], start: usize, end: usize) -> Option<usize> {
-    for idx in start..end {
-        let byte = idx / 8;
-        let mask = 1u8 << (idx % 8);
-        if bits.get(byte).is_none_or(|b| b & mask == 0) {
-            return Some(idx);
+    if start >= end {
+        return None;
+    }
+    let first = start / 8;
+    let last = (end - 1) / 8;
+    let lo_mask = 0xFFu8 << (start % 8);
+    let hi_mask = 0xFFu8 >> (7 - (end - 1) % 8);
+    for byte in first..=last {
+        let mask = match (byte == first, byte == last) {
+            (true, true) => lo_mask & hi_mask,
+            (true, false) => lo_mask,
+            (false, true) => hi_mask,
+            (false, false) => 0xFF,
+        };
+        let missing = !bits.get(byte).copied().unwrap_or(0) & mask;
+        if missing != 0 {
+            return Some(byte * 8 + missing.trailing_zeros() as usize);
         }
     }
     None
