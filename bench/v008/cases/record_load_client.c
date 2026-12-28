@@ -155,10 +155,11 @@ static void record_failure(
 static int connect_loopback(int port, int timeout_sec) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
-    /* Allow Linux tcp_syn_retries backoff (1+2+4+8=15s) to complete before
+    /* Allow Linux tcp_syn_retries backoff (1+2+4+8+16=31s) to complete before
      * SO_SNDTIMEO aborts connect() with EINPROGRESS (errno=115), then restore
-     * the per-request send/recv timeout right after the handshake. */
-    struct timeval connect_tv = {.tv_sec = timeout_sec > 20 ? timeout_sec : 20, .tv_usec = 0};
+     * the per-request send/recv timeout right after the handshake. Slow
+     * connects remain honestly included in samples_ns. */
+    struct timeval connect_tv = {.tv_sec = timeout_sec > 35 ? timeout_sec : 35, .tv_usec = 0};
     struct timeval tv = {.tv_sec = timeout_sec, .tv_usec = 0};
     if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &connect_tv, sizeof(connect_tv)) != 0 ||
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &connect_tv, sizeof(connect_tv)) != 0) {

@@ -40,8 +40,9 @@ def request_counts(service, smoke=False):
     if smoke:
         return 32, 100
     # Keep W5 at 1,000 (9.57 MiB < 16 MiB default cap at ~9,723 B/order);
-    # run Shop at 3,000 (~11.9 MiB / ~12.5 MB for 3,110 reqs, ~4.1 MiB headroom under 16 MiB cap, 3x tail stability).
-    return (32, 1000) if service == "w5" else (100, 3000)
+    # run Shop at 1,000 (~4.2 MiB / ~4.5 MB for 1,110 reqs at ~4,007 B/req,
+    # ~11.8 MiB headroom under 16 MiB cap, 3x less Linux TIME_WAIT churn).
+    return (32, 1000) if service == "w5" else (100, 1000)
 
 
 def compile_load_client():
@@ -305,6 +306,20 @@ def drive(port, submit, clients, warmup, measured, delay_ns=0):
     return exchanges, result
 
 
+def _log_socket_diagnostics():
+    for cmd in (
+        ["sysctl", "net.ipv4.tcp_max_tw_buckets", "net.ipv4.ip_local_port_range", "net.ipv4.tcp_tw_reuse"],
+        ["ss", "-s"],
+    ):
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+            out = ((proc.stdout or "") + (proc.stderr or "")).strip()
+            if out:
+                print(f"[sockdiag] {' '.join(cmd)}:\n{out}", file=sys.stderr, flush=True)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            print(f"[sockdiag] {' '.join(cmd)}: unavailable ({exc})", file=sys.stderr, flush=True)
+
+
 def drive_c(service, port, clients, warmup, measured, observed_path, metrics_path, delay_ns=0):
     binary = compile_load_client()
     proc = subprocess.run(
@@ -316,6 +331,8 @@ def drive_c(service, port, clients, warmup, measured, observed_path, metrics_pat
     if proc.returncode != 0:
         lines = (proc.stderr or "").strip().splitlines()
         msg = lines[0] if lines else f"load client exited {proc.returncode}"
+        if "operation=connect" in (proc.stderr or ""):
+            _log_socket_diagnostics()
         raise WorkerFailure(None, "client", None, RuntimeError(msg)) if "slot=" not in msg else RuntimeError(msg)
     result = json.loads(metrics_path.read_text())
     result["rps"] = measured * 1e9 / result["elapsed_ns"]
@@ -424,8 +441,6 @@ def main():
     pairs = 1 if args.smoke else args.pairs
     ladder = [4] if diagnostic else list(LADDER)
     warmup, measured = request_counts(args.service, args.smoke)
-    if args.pairs == 5 and args.service == "shop" and not args.smoke:
-        measured = 1000
     client = "python" if args.shop_phases else args.client
     manifest = dict(service=args.service, binary_sha256=hashes, platform=platform.platform(),
                     python=platform.python_version(), pairs=pairs, ladder=ladder, warmup=warmup,

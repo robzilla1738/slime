@@ -133,7 +133,7 @@ class MatrixTests(unittest.TestCase):
 class CalibrationTests(unittest.TestCase):
     def test_full_protocol(self):
         self.assertEqual(request_counts("w5"), (32, 1000))
-        self.assertEqual(request_counts("shop"), (100, 3000))
+        self.assertEqual(request_counts("shop"), (100, 1000))
         self.assertEqual(request_counts("w5", smoke=True), (32, 100))
         self.assertEqual(controls.pilot_delay([99, 103]), 21)
         self.assertEqual(controls.PAIRS, 15)
@@ -203,17 +203,17 @@ class CalibrationTests(unittest.TestCase):
         bound_matrix = dict(
             rows=matrix["rows"],
             audits={s: dict(binary_sha256=dict(default=h), pairs=15, warmup=32 if s == "w5" else 100,
-                            measured=1000 if s == "w5" else 3000, client="c")
+                            measured=1000, client="c")
                     for s, h in hashes.items()},
         )
-        loads = dict(w5=dict(warmup=32, measured=1000), shop=dict(warmup=100, measured=3000))
+        loads = dict(w5=dict(warmup=32, measured=1000), shop=dict(warmup=100, measured=1000))
         good_ctrl = dict(verified_arms=9608, p99_110=score | dict(passed=True),
                          inputs=dict(binary_sha256=hashes, pairs=15, loads=loads, client="c"))
         self.assertTrue(calibrated(bound_matrix, good_ctrl)["passed"])
         for bad_inputs, bad_arms, pattern in [
             (dict(pairs=5), 3208, "calibration pairs"),
             (dict(client="python"), 9608, "calibration client"),
-            (dict(loads=loads | dict(shop=dict(warmup=100, measured=1000))), 9608, "calibration loads"),
+            (dict(loads=loads | dict(shop=dict(warmup=100, measured=3000))), 9608, "calibration loads"),
         ]:
             bad_ctrl = dict(good_ctrl, verified_arms=bad_arms, inputs=good_ctrl["inputs"] | bad_inputs)
             with self.assertRaisesRegex(ValueError, pattern):
