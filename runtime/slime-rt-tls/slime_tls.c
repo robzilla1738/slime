@@ -20,6 +20,7 @@
 #endif
 
 #if defined(SLIME_USE_OPENSSL) && !defined(_WIN32)
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
@@ -1085,6 +1086,7 @@ int slime_tls_conn_read(slime_tls_conn_t *conn, uint8_t *buf, size_t cap, size_t
     }
     int req = (cap > (size_t)0x7fffffffU) ? 0x7fffffff : (int)cap;
     errno = 0;
+    ERR_clear_error();
     int n = SSL_read(conn->ssl, buf, req);
     if (n > 0) {
         *out_read = (size_t)n;
@@ -1096,6 +1098,17 @@ int slime_tls_conn_read(slime_tls_conn_t *conn, uint8_t *buf, size_t cap, size_t
         *out_read = 0;
         return SLIME_TLS_OK;
     }
+#ifdef SSL_R_UNEXPECTED_EOF_WHILE_READING
+    /* OpenSSL 3 reports peers closing TCP FIN without close_notify as SSL_R_UNEXPECTED_EOF_WHILE_READING.
+     * Surface EOF (0 bytes) so Http.parse_response_eof accepts close-delimited responses while still
+     * rejecting truncated Content-Length / chunked bodies as Malformed. */
+    if (err == SSL_ERROR_SSL
+        && ERR_GET_REASON(ERR_peek_last_error()) == SSL_R_UNEXPECTED_EOF_WHILE_READING) {
+        ERR_clear_error();
+        *out_read = 0;
+        return SLIME_TLS_OK;
+    }
+#endif
     if ((err == SSL_ERROR_SYSCALL || err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)
         && (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK || saved_errno == ETIMEDOUT)) {
         return SLIME_TLS_ERR_TIMEOUT;

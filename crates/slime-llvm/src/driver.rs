@@ -17,7 +17,7 @@ pub struct CompileArtifact {
 
 static NEXT_TEMP_DIR: AtomicU64 = AtomicU64::new(0);
 
-fn find_openssl_prefix() -> Option<String> {
+pub fn find_openssl_prefix() -> Option<String> {
     for candidate in [
         "/opt/homebrew/opt/openssl@4",
         "/opt/homebrew/opt/openssl",

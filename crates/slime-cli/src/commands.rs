@@ -1179,13 +1179,25 @@ pub fn cmd_run(
         }
         Ok(Some(0))
     };
+    let uses_tls = mir.functions.iter().any(|f| {
+        f.blocks.iter().any(|b| {
+            b.stmts.iter().any(|s| {
+                matches!(s, slime_mir::Statement::CapabilityCall { cap, .. } if cap == "Tls")
+            })
+        })
+    });
+    let mut run_io_cfg = io_cfg.clone();
+    run_io_cfg.use_native_net_tls = uses_tls && io_cfg.mode == crate::cap_providers::IoMode::Os;
     let start = Instant::now();
     let (backend_name, val_str, val_json, printed) = match backend {
         RunBackend::Vm => {
             let mut vm = Vm::new(&mir);
+            // `slime run` should not truncate real-world programs (e.g. large HTTP bodies)
+            // at the unit-test default step budget; JIT and native have no step limit.
+            vm.config.max_steps = u64::MAX;
             #[cfg(unix)]
             crate::ffi_links::register_mir_externs_for_vm(&mut vm, &mir, &loaded_libs)?;
-            let mut host_caps = crate::cap_providers::HostCapabilities::from_config(io_cfg)?;
+            let mut host_caps = crate::cap_providers::HostCapabilities::from_config(&run_io_cfg)?;
             let mut observed = crate::v05_cli::VmRecording::new(&mir, &sources, 0);
             observed.lockfile = lockfile.as_ref();
             observed.record_clock = record_clock;
@@ -1303,7 +1315,7 @@ pub fn cmd_run(
             let mut mir_jit = mir.clone();
             #[cfg(unix)]
             crate::ffi_links::assign_mir_extern_libs(&mut mir_jit, &loaded_libs);
-            let mut host_caps = crate::cap_providers::HostCapabilities::from_config(io_cfg)?;
+            let mut host_caps = crate::cap_providers::HostCapabilities::from_config(&run_io_cfg)?;
             let mut session = LiveSession::new(mir_jit, jit_opts).map_err(|e| e.to_string())?;
             match session.call_by_name_with_caps(&target_name, vals, &mut host_caps) {
                 Ok(v) => {

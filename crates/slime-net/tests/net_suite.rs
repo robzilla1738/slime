@@ -1211,6 +1211,86 @@ fn loopback_tcp_http1_and_http2_throughput_benchmark() {
     assert!(h2_rps > 1_000.0);
 }
 
+#[test]
+fn http1_response_eof_trailers_and_transfer_encoding_cases() {
+    let cfg = Http1Config {
+        max_headers: 8,
+        max_header_bytes: 512,
+        max_body_bytes: 128 * 1024,
+        ..Http1Config::default()
+    };
+
+    // EOF-delimited HTTP/1.1 Connection: close and HTTP/1.0 without CL/TE.
+    let eof_v11 = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhello from eof";
+    assert_eq!(Http1Response::parse(eof_v11, &cfg), Err(Http1Error::Incomplete));
+    let (r, used) = Http1Response::parse_with_eof(eof_v11, &cfg, true).expect("eof v11");
+    assert_eq!(r.status, 200);
+    assert_eq!(r.body, b"hello from eof");
+    assert_eq!(used, eof_v11.len());
+
+    let eof_v10 = b"HTTP/1.0 200 OK\r\ncontent-type: text/plain\r\n\r\nlegacy-body";
+    let (r10, _) = Http1Response::parse_with_eof(eof_v10, &cfg, true).expect("eof v10");
+    assert_eq!(r10.body, b"legacy-body");
+    assert!(!r10.keep_alive);
+
+    // 1xx / 204 / 304 terminate immediately without EOF, even with CL or TE headers (RFC 9112 §6.3 rule 1).
+    for raw in [
+        &b"HTTP/1.1 204 No Content\r\n\r\n"[..],
+        &b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
+        &b"HTTP/1.1 304 Not Modified\r\n\r\n"[..],
+        &b"HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\n\r\n"[..],
+        &b"HTTP/1.1 100 Continue\r\n\r\n"[..],
+    ] {
+        let (rn, n) = Http1Response::parse(raw, &cfg).expect("no-body status");
+        assert!(rn.body.is_empty());
+        assert_eq!(n, raw.len());
+        let (rne, ne) = Http1Response::parse_with_eof(raw, &cfg, true).expect("no-body status eof");
+        assert!(rne.body.is_empty());
+        assert_eq!(ne, raw.len());
+    }
+
+    // Chunked with RFC 9112 trailers and `identity, chunked` (lowercase header).
+    let chunked_tr = b"HTTP/1.1 200 OK\r\ntransfer-encoding: identity, chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\nX-Digest: abc\r\nX-End: 1\r\n\r\n";
+    let (rc, used_c) = Http1Response::parse(chunked_tr, &cfg).expect("chunked trailers");
+    assert_eq!(rc.body, b"hello world");
+    assert!(rc.chunked);
+    assert_eq!(used_c, chunked_tr.len());
+
+    // Partial chunked / CL / headers return Incomplete mid-stream and Malformed at EOF.
+    for trunc in [
+        &b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n1234"[..],
+        &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhi"[..],
+        &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n"[..],
+        &b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"[..],
+    ] {
+        assert_eq!(Http1Response::parse(trunc, &cfg), Err(Http1Error::Incomplete));
+        assert!(matches!(
+            Http1Response::parse_with_eof(trunc, &cfg, true),
+            Err(Http1Error::Malformed(_))
+        ));
+    }
+
+    // Reject invalid Transfer-Encoding orderings / duplicates / bad trailers.
+    for bad in [
+        &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, identity\r\n\r\n0\r\n\r\n"[..],
+        &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n"[..],
+        &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: \r\n\r\n0\r\n\r\n"[..],
+        &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nBad Trailer\r\n\r\n"[..],
+    ] {
+        assert!(matches!(
+            Http1Response::parse_with_eof(bad, &cfg, true),
+            Err(Http1Error::Malformed(_))
+        ));
+    }
+
+    // Oversized EOF-delimited body obeys max_body_bytes.
+    let small_cfg = Http1Config { max_body_bytes: 4, ..cfg };
+    assert_eq!(
+        Http1Response::parse_with_eof(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n12345", &small_cfg, true),
+        Err(Http1Error::BodyLimit)
+    );
+}
+
 fn read_h2_frame(stream: &mut TcpStream, max_frame_size: usize) -> H2Frame {
     let mut hdr = [0u8; 9];
     stream.read_exact(&mut hdr).expect("read h2 hdr");

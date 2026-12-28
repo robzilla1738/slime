@@ -2429,6 +2429,7 @@ impl<'m> Vm<'m> {
                 }
                 let slice_target = if (cap == "Fs" && method == "file_read")
                     || (cap == "Net" && method == "tcpstream_read")
+                    || (cap == "Tls" && method == "tlsstream_read")
                 {
                     match eval_args.get(1) {
                         Some(Value::Slice { target, start, len }) => {
@@ -2446,7 +2447,11 @@ impl<'m> Vm<'m> {
                             cargs.push(dl.clone());
                         }
                     }
-                    let mname = if cap == "Fs" { "file_read_into" } else { "tcpstream_read_into" };
+                    let mname = match cap.as_str() {
+                        "Fs" => "file_read_into",
+                        "Net" => "tcpstream_read_into",
+                        _ => "tlsstream_read_into",
+                    };
                     (mname, cargs)
                 } else {
                     let mut norm_args = Vec::with_capacity(eval_args.len());

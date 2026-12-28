@@ -305,13 +305,23 @@ impl Http1Response {
         out
     }
 
-    /// Parse an HTTP/1.1 response from `buf`.
+    /// Parse an HTTP/1.1 response from `buf` (returns `Incomplete` until framed end).
     pub fn parse(buf: &[u8], cfg: &Http1Config) -> Result<(Self, usize), Http1Error> {
+        Self::parse_with_eof(buf, cfg, false)
+    }
+
+    /// Parse an HTTP/1.1 response from `buf`, accepting EOF-delimited bodies when `eof` is true.
+    /// Truncated `Content-Length` or `chunked` bodies are rejected as `Malformed` at EOF.
+    pub fn parse_with_eof(buf: &[u8], cfg: &Http1Config, eof: bool) -> Result<(Self, usize), Http1Error> {
         let Some(head_end) = find_subslice(buf, b"\r\n\r\n") else {
             if buf.len() > cfg.max_header_bytes {
                 return Err(Http1Error::HeaderLimit);
             }
-            return Err(Http1Error::Incomplete);
+            return Err(if eof {
+                Http1Error::Malformed("truncated response headers")
+            } else {
+                Http1Error::Incomplete
+            });
         };
         if head_end > cfg.max_header_bytes {
             return Err(Http1Error::HeaderLimit);
@@ -363,10 +373,26 @@ impl Http1Response {
                 }
                 content_length = Some(n);
             } else if k.eq_ignore_ascii_case("transfer-encoding") {
-                if val.eq_ignore_ascii_case("chunked") {
-                    chunked = true;
-                } else {
-                    return Err(Http1Error::Malformed("unsupported Transfer-Encoding"));
+                let mut saw_coding = false;
+                let mut chunked_before_last = false;
+                for tok in val.split(',').map(str::trim) {
+                    if tok.is_empty() {
+                        return Err(Http1Error::Malformed("empty Transfer-Encoding token"));
+                    }
+                    saw_coding = true;
+                    if chunked {
+                        chunked_before_last = true;
+                    }
+                    if tok.eq_ignore_ascii_case("identity") {
+                        continue;
+                    } else if tok.eq_ignore_ascii_case("chunked") {
+                        chunked = true;
+                    } else {
+                        return Err(Http1Error::Malformed("unsupported Transfer-Encoding"));
+                    }
+                }
+                if !saw_coding || chunked_before_last {
+                    return Err(Http1Error::Malformed("invalid Transfer-Encoding"));
                 }
             } else if k.eq_ignore_ascii_case("connection")
                 && val.split(',').any(|t| t.trim().eq_ignore_ascii_case("close"))
@@ -379,17 +405,40 @@ impl Http1Response {
             return Err(Http1Error::Malformed("both Transfer-Encoding and Content-Length"));
         }
         let body_start = head_end + 4;
-        let (body, consumed) = if chunked {
-            let (b, used) = decode_chunked(&buf[body_start..], cfg.max_body_bytes)?;
-            (b, body_start + used)
+        let (body, consumed) = if matches!(status, 100..=199 | 204 | 304) {
+            // RFC 9112 §6.3 rule 1: 1xx/204/304 responses never carry a message body.
+            (Vec::new(), body_start)
+        } else if chunked {
+            match decode_chunked_with_limits(
+                &buf[body_start..],
+                cfg.max_body_bytes,
+                cfg.max_headers,
+                cfg.max_header_bytes,
+            ) {
+                Ok((b, used)) => (b, body_start + used),
+                Err(Http1Error::Incomplete) if eof => {
+                    return Err(Http1Error::Malformed("truncated chunked body"));
+                }
+                Err(e) => return Err(e),
+            }
         } else if let Some(n) = content_length {
             let end = body_start.checked_add(n).ok_or(Http1Error::BodyLimit)?;
             if buf.len() < end {
-                return Err(Http1Error::Incomplete);
+                return Err(if eof {
+                    Http1Error::Malformed("truncated Content-Length body")
+                } else {
+                    Http1Error::Incomplete
+                });
             }
             (buf[body_start..end].to_vec(), end)
+        } else if eof {
+            let body = &buf[body_start..];
+            if body.len() > cfg.max_body_bytes {
+                return Err(Http1Error::BodyLimit);
+            }
+            (body.to_vec(), buf.len())
         } else {
-            (Vec::new(), body_start)
+            return Err(Http1Error::Incomplete);
         };
         Ok((
             Self {
@@ -420,6 +469,17 @@ pub fn encode_chunked(payload: &[u8], chunk_size: usize) -> Vec<u8> {
 
 /// Decode chunked transfer coding from `input`, returning `(body, bytes_consumed)`.
 pub fn decode_chunked(input: &[u8], max_body_bytes: usize) -> Result<(Vec<u8>, usize), Http1Error> {
+    let d = Http1Config::default();
+    decode_chunked_with_limits(input, max_body_bytes, d.max_headers, d.max_header_bytes)
+}
+
+/// Decode chunked transfer coding with explicit body and RFC 9112 trailer header limits.
+pub fn decode_chunked_with_limits(
+    input: &[u8],
+    max_body_bytes: usize,
+    max_headers: usize,
+    max_header_bytes: usize,
+) -> Result<(Vec<u8>, usize), Http1Error> {
     let mut pos = 0usize;
     let mut out = Vec::new();
     loop {
@@ -433,13 +493,38 @@ pub fn decode_chunked(input: &[u8], max_body_bytes: usize) -> Result<(Vec<u8>, u
             parse_strict_hex(hex).ok_or(Http1Error::Malformed("invalid hex chunk size"))?;
         pos += crlf + 2;
         if size == 0 {
-            if input.len() < pos + 2 {
-                return Err(Http1Error::Incomplete);
+            let mut trailer_count = 0usize;
+            let mut trailer_bytes = 0usize;
+            loop {
+                let Some(line_end) = find_subslice(&input[pos..], b"\r\n") else {
+                    if input.len().saturating_sub(pos) > max_header_bytes.saturating_sub(trailer_bytes) {
+                        return Err(Http1Error::HeaderLimit);
+                    }
+                    return Err(Http1Error::Incomplete);
+                };
+                if line_end == 0 {
+                    return Ok((out, pos + 2));
+                }
+                trailer_count += 1;
+                trailer_bytes = trailer_bytes
+                    .checked_add(line_end + 2)
+                    .ok_or(Http1Error::HeaderLimit)?;
+                if trailer_count > max_headers || trailer_bytes > max_header_bytes {
+                    return Err(Http1Error::HeaderLimit);
+                }
+                let line = std::str::from_utf8(&input[pos..pos + line_end])
+                    .map_err(|_| Http1Error::Malformed("non-UTF8 chunk trailer"))?;
+                if has_ctl_or_nul(line) {
+                    return Err(Http1Error::Malformed("control byte in chunk trailer"));
+                }
+                let (k, _) = line
+                    .split_once(':')
+                    .ok_or(Http1Error::Malformed("chunk trailer missing ':'"))?;
+                if !is_valid_header_name(k) {
+                    return Err(Http1Error::Malformed("invalid chunk trailer name"));
+                }
+                pos += line_end + 2;
             }
-            if &input[pos..pos + 2] != b"\r\n" {
-                return Err(Http1Error::Malformed("missing final CRLF after 0-chunk"));
-            }
-            return Ok((out, pos + 2));
         }
         if out.len().checked_add(size).map_or(true, |n| n > max_body_bytes) {
             return Err(Http1Error::BodyLimit);

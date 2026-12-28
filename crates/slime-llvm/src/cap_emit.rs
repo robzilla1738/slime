@@ -91,6 +91,7 @@ pub(crate) fn native_cap_symbol(cap: &str, method: &str) -> Option<&'static str>
 
         ("Http", "parse_request") => "slime_cap_http_parse_request",
         ("Http", "parse_response") => "slime_cap_http_parse_response",
+        ("Http", "parse_response_eof") => "slime_cap_http_parse_response_eof",
         ("Http", "httpreq_status") => "slime_cap_http_httpreq_status",
         ("Http", "encode_response") => "slime_cap_http_encode_response",
         ("Http", "httpreq_method") => "slime_cap_http_httpreq_method",
@@ -322,7 +323,9 @@ pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target, fa
             }
             "slime_cap_process_exit" => format!("declare void @{sym}(i32) nounwind"),
 
-            "slime_cap_http_parse_request" | "slime_cap_http_parse_response" => {
+            "slime_cap_http_parse_request"
+            | "slime_cap_http_parse_response"
+            | "slime_cap_http_parse_response_eof" => {
                 format!("declare i32 @{sym}(ptr, i64, i32, i32, i32, ptr) nounwind")
             }
             "slime_cap_http_encode_response" => {
@@ -1479,7 +1482,7 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  call void @{sym}(i32 {code})");
             }
 
-            ("Http", "parse_request" | "parse_response") => {
+            ("Http", "parse_request" | "parse_response" | "parse_response_eof") => {
                 let (rp, rl) = self.cap_slice_parts(&args[0])?;
                 let (mh, _) = self.eval_operand(&args[1])?;
                 let (mhb, _) = self.eval_operand(&args[2])?;

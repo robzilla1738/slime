@@ -346,6 +346,8 @@ pub struct HttpClientOptions {
     pub ca_pem_path: String,
     /// Optional extra `Name: value\r\n` request headers.
     pub headers: String,
+    /// Follow HTTP 301/302/303/307/308 redirects safely (default true).
+    pub follow_redirects: bool,
 }
 
 pub struct HttpServerOptions {
@@ -388,6 +390,7 @@ pub fn default_client_options() -> HttpClientOptions {
         max_body_bytes: 16777216u32,
         ca_pem_path: String.new(),
         headers: String.new(),
+        follow_redirects: true,
     }
 }
 
@@ -647,6 +650,162 @@ fn push_u64_dec(b_in: u64) -> String {
     out
 }
 
+fn has_header_ci(eh: str, target_lower: str) -> bool {
+    let b = eh.as_bytes()
+    let t = target_lower.as_bytes()
+    let mut pos = 0usize
+    while pos < b.len() {
+        let mut end = pos
+        while end < b.len() && b[end] != 13u8 && b[end] != 10u8 {
+            end = end + 1usize
+        }
+        let mut colon = pos
+        while colon < end && b[colon] != 58u8 {
+            colon = colon + 1usize
+        }
+        if colon - pos == t.len() {
+            let mut matched = true
+            let mut k = 0usize
+            while k < t.len() {
+                if to_lower_ascii(b[pos + k]) != t[k] {
+                    matched = false
+                    break
+                }
+                k = k + 1usize
+            }
+            if matched { return true }
+        }
+        if end < b.len() && b[end] == 13u8 && end + 1usize < b.len() && b[end + 1usize] == 10u8 {
+            pos = end + 2usize
+        } else {
+            pos = end + 1usize
+        }
+    }
+    false
+}
+
+fn strip_sensitive_headers(eh: str) -> String {
+    let b = eh.as_bytes()
+    let mut out = String.new()
+    let mut pos = 0usize
+    while pos < b.len() {
+        let mut end = pos
+        while end < b.len() && b[end] != 13u8 && b[end] != 10u8 {
+            end = end + 1usize
+        }
+        let mut colon = pos
+        while colon < end && b[colon] != 58u8 {
+            colon = colon + 1usize
+        }
+        let drop_hdr = if colon > pos {
+            let name = push_ascii_slice(b, pos, colon)
+            let nb = name.as_bytes()
+            header_name_eq(nb, "authorization".as_bytes())
+                || header_name_eq(nb, "proxy-authorization".as_bytes())
+                || header_name_eq(nb, "cookie".as_bytes())
+        } else {
+            false
+        }
+        if !drop_hdr && end > pos {
+            let line = push_ascii_slice(b, pos, end)
+            out.push_str(line.as_str())
+            out.push_str("\r\n")
+        }
+        if end < b.len() && b[end] == 13u8 && end + 1usize < b.len() && b[end + 1usize] == 10u8 {
+            pos = end + 2usize
+        } else {
+            pos = end + 1usize
+        }
+    }
+    out
+}
+
+fn same_origin(a: ParsedUrl, b: ParsedUrl) -> bool {
+    a.is_https == b.is_https && a.port == b.port && header_name_eq(a.host.as_bytes(), b.host.as_bytes())
+}
+
+fn normalize_scheme_prefix(loc: str) -> String {
+    let b = loc.as_bytes()
+    if b.len() >= 8usize && header_name_eq(b[0..8], "https://".as_bytes()) {
+        let mut out = String.from("https://")
+        let rest = push_ascii_slice(b, 8usize, b.len())
+        out.push_str(rest.as_str())
+        return out
+    }
+    if b.len() >= 7usize && header_name_eq(b[0..7], "http://".as_bytes()) {
+        let mut out = String.from("http://")
+        let rest = push_ascii_slice(b, 7usize, b.len())
+        out.push_str(rest.as_str())
+        return out
+    }
+    String.from(loc)
+}
+
+fn resolve_redirect_url(base: ParsedUrl, location: str) -> Result<String, HttpError> {
+    let lb = location.as_bytes()
+    if lb.len() == 0usize { return Err(HttpError.Malformed) }
+    let mut j = 0usize
+    while j < lb.len() {
+        if lb[j] <= 32u8 || lb[j] == 127u8 { return Err(HttpError.InvalidUrl) }
+        j = j + 1usize
+    }
+    if (lb.len() >= 8usize && header_name_eq(lb[0..8], "https://".as_bytes()))
+        || (lb.len() >= 7usize && header_name_eq(lb[0..7], "http://".as_bytes()))
+    {
+        return Ok(normalize_scheme_prefix(location))
+    }
+    let mut out = String.new()
+    if lb.len() >= 2usize && lb[0] == 47u8 && lb[1] == 47u8 {
+        out.push_str(if base.is_https { "https:" } else { "http:" })
+        out.push_str(location)
+        return Ok(out)
+    }
+    out.push_str(if base.is_https { "https://" } else { "http://" })
+    out.push_str(base.host.as_str())
+    let def_port = if base.is_https { 443u32 } else { 80u32 }
+    if base.port != def_port {
+        out.push_str(":")
+        let ps = push_u64_dec(base.port.to_u64())
+        out.push_str(ps.as_str())
+    }
+    if lb[0] == 47u8 {
+        out.push_str(location)
+        return Ok(out)
+    }
+    let pb = base.path.as_bytes()
+    if lb[0] == 35u8 {
+        out.push_str(base.path.as_str())
+        out.push_str(location)
+        return Ok(out)
+    }
+    if lb[0] == 63u8 {
+        let mut qpos = pb.len()
+        let mut k = 0usize
+        while k < pb.len() {
+            if pb[k] == 63u8 { qpos = k; break }
+            k = k + 1usize
+        }
+        let stem = push_ascii_slice(pb, 0usize, qpos)
+        out.push_str(stem.as_str())
+        out.push_str(location)
+        return Ok(out)
+    }
+    let mut slash = 0usize
+    let mut k = 0usize
+    while k < pb.len() && pb[k] != 63u8 {
+        if pb[k] == 47u8 { slash = k + 1usize }
+        k = k + 1usize
+    }
+    if slash == 0usize {
+        out.push_str("/")
+    } else {
+        let dir = push_ascii_slice(pb, 0usize, slash)
+        out.push_str(dir.as_str())
+    }
+    out.push_str(location)
+    Ok(out)
+}
+
 fn build_http_request(
     method: str,
     u: ParsedUrl,
@@ -668,7 +827,11 @@ fn build_http_request(
         let ps = push_u64_dec(u.port.to_u64())
         req.push_str(ps.as_str())
     }
-    req.push_str("\r\nUser-Agent: slime-http/0.1\r\nConnection: close\r\n")
+    req.push_str("\r\nUser-Agent: slime-http/0.1\r\n")
+    if !has_header_ci(extra_headers, "accept-encoding") {
+        req.push_str("Accept-Encoding: identity\r\n")
+    }
+    req.push_str("Connection: close\r\n")
     if content_type.len() > 0usize {
         req.push_str("Content-Type: ")
         req.push_str(content_type)
@@ -692,17 +855,26 @@ fn build_http_request(
     Ok(req)
 }
 
-fn finish_parsed_response(take res: HttpReq) -> Result<HttpPage, HttpError> uses { Http } {
+struct RawHttpResponse {
+    page: HttpPage,
+    location: String,
+}
+
+fn finish_parsed_response_raw(take res: HttpReq) -> Result<RawHttpResponse, HttpError> uses { Http } {
     let status = res.status()
     let keep_alive = res.keep_alive()
     let ct = match res.header("content-type") {
         Some(v) => v,
         None => String.new(),
     }
+    let location = match res.header("location") {
+        Some(v) => v,
+        None => String.new(),
+    }
     let body_bytes = res.body()
     let _ = res.free()
     match bytes_to_utf8_strict(body_bytes.as_slice()) {
-        Some(body) => Ok(HttpPage { status, body, content_type: ct, keep_alive }),
+        Some(body) => Ok(RawHttpResponse { page: HttpPage { status, body, content_type: ct, keep_alive }, location }),
         None => Err(HttpError.Malformed),
     }
 }
@@ -753,10 +925,12 @@ fn write_all_tls(mut stream: TlsStream, data: [u8], write_dl: u64) -> Result<(),
 
 fn read_plain_response(
     mut stream: TcpStream,
-    opts: HttpClientOptions,
+    max_headers: u32,
+    max_header_bytes: u32,
+    max_body_bytes: u32,
     read_dl: u64,
     max_raw: usize,
-) -> Result<HttpPage, HttpError> uses { Net, Http, Clock } {
+) -> Result<RawHttpResponse, HttpError> uses { Net, Http, Clock } {
     let mut raw: Vec<u8> = Vec.new()
     let mut chunk = [0u8; 8192]
     loop {
@@ -766,8 +940,8 @@ fn read_plain_response(
         match stream.read(chunk.as_slice(), read_dl) {
             Ok(0usize) => {
                 if raw.len() == 0usize { return Err(HttpError.Malformed) }
-                return match Http.parse_response(raw.as_slice(), opts.max_headers, opts.max_header_bytes, opts.max_body_bytes) {
-                    Ok(res) => finish_parsed_response(take res),
+                return match Http.parse_response_eof(raw.as_slice(), max_headers, max_header_bytes, max_body_bytes) {
+                    Ok(res) => finish_parsed_response_raw(take res),
                     Err(code) => Err(map_parse_err(code)),
                 }
             }
@@ -780,9 +954,9 @@ fn read_plain_response(
                 if raw.len() > max_raw {
                     return Err(HttpError.BodyLimit)
                 }
-                match Http.parse_response(raw.as_slice(), opts.max_headers, opts.max_header_bytes, opts.max_body_bytes) {
+                match Http.parse_response(raw.as_slice(), max_headers, max_header_bytes, max_body_bytes) {
                     Ok(res) => {
-                        return finish_parsed_response(take res)
+                        return finish_parsed_response_raw(take res)
                     }
                     Err(code) => {
                         if code != HTTP_V1_ERR_INCOMPLETE {
@@ -798,18 +972,31 @@ fn read_plain_response(
     }
 }
 
-fn request_plain(u: ParsedUrl, wire: [u8], opts: HttpClientOptions) -> Result<HttpPage, HttpError> uses { Net, Http, Clock } {
-    let conn_dl = Clock.deadline_after_ns(opts.connect_timeout_ms * 1000000u64)
+fn request_plain_raw(
+    u: ParsedUrl,
+    wire: [u8],
+    connect_timeout_ms: u64,
+    read_timeout_ms: u64,
+    write_timeout_ms: u64,
+    max_headers: u32,
+    max_header_bytes: u32,
+    max_body_bytes: u32,
+) -> Result<RawHttpResponse, HttpError> uses { Net, Http, Clock } {
+    let conn_dl = if connect_timeout_ms == 0u64 {
+        18446744073709551615u64
+    } else {
+        Clock.deadline_after_ns(connect_timeout_ms * 1000000u64)
+    }
     let mut stream = match Net.tcp_connect_host(u.host.as_str(), u.port, conn_dl) {
         Ok(s) => s,
         Err(e) => { return Err(map_net_err(e)) }
     }
-    let write_dl = Clock.deadline_after_ns(opts.write_timeout_ms * 1000000u64)
+    let write_dl = Clock.deadline_after_ns(write_timeout_ms * 1000000u64)
     let out = match write_all_tcp(mut stream, wire, write_dl) {
         Ok(_) => {
-            let read_dl = Clock.deadline_after_ns(opts.read_timeout_ms * 1000000u64)
-            let max_raw = opts.max_header_bytes.to_usize() + opts.max_body_bytes.to_usize() + 4096usize
-            read_plain_response(mut stream, opts, read_dl, max_raw)
+            let read_dl = Clock.deadline_after_ns(read_timeout_ms * 1000000u64)
+            let max_raw = max_header_bytes.to_usize() + max_body_bytes.to_usize() + 4096usize
+            read_plain_response(mut stream, max_headers, max_header_bytes, max_body_bytes, read_dl, max_raw)
         }
         Err(e) => Err(e),
     }
@@ -819,10 +1006,12 @@ fn request_plain(u: ParsedUrl, wire: [u8], opts: HttpClientOptions) -> Result<Ht
 
 fn read_tls_response(
     mut tstream: TlsStream,
-    opts: HttpClientOptions,
+    max_headers: u32,
+    max_header_bytes: u32,
+    max_body_bytes: u32,
     read_dl: u64,
     max_raw: usize,
-) -> Result<HttpPage, HttpError> uses { Http, Tls, Clock } {
+) -> Result<RawHttpResponse, HttpError> uses { Http, Tls, Clock } {
     let mut raw: Vec<u8> = Vec.new()
     let mut chunk = [0u8; 8192]
     loop {
@@ -831,8 +1020,8 @@ fn read_tls_response(
         match tstream.read(chunk.as_slice()) {
             Ok(0usize) => {
                 if raw.len() == 0usize { return Err(HttpError.Malformed) }
-                return match Http.parse_response(raw.as_slice(), opts.max_headers, opts.max_header_bytes, opts.max_body_bytes) {
-                    Ok(res) => finish_parsed_response(take res),
+                return match Http.parse_response_eof(raw.as_slice(), max_headers, max_header_bytes, max_body_bytes) {
+                    Ok(res) => finish_parsed_response_raw(take res),
                     Err(code) => Err(map_parse_err(code)),
                 }
             }
@@ -845,9 +1034,9 @@ fn read_tls_response(
                 if raw.len() > max_raw {
                     return Err(HttpError.BodyLimit)
                 }
-                match Http.parse_response(raw.as_slice(), opts.max_headers, opts.max_header_bytes, opts.max_body_bytes) {
+                match Http.parse_response(raw.as_slice(), max_headers, max_header_bytes, max_body_bytes) {
                     Ok(res) => {
-                        return finish_parsed_response(take res)
+                        return finish_parsed_response_raw(take res)
                     }
                     Err(code) => {
                         if code != HTTP_V1_ERR_INCOMPLETE {
@@ -864,25 +1053,35 @@ fn read_tls_response(
     }
 }
 
-fn request_tls(u: ParsedUrl, wire: [u8], opts: HttpClientOptions) -> Result<HttpPage, HttpError> uses { Net, Http, Tls, Clock } {
-    let conn_dl = if opts.connect_timeout_ms == 0u64 {
+fn request_tls_raw(
+    u: ParsedUrl,
+    wire: [u8],
+    connect_timeout_ms: u64,
+    read_timeout_ms: u64,
+    write_timeout_ms: u64,
+    max_headers: u32,
+    max_header_bytes: u32,
+    max_body_bytes: u32,
+    ca_pem_path: str,
+) -> Result<RawHttpResponse, HttpError> uses { Net, Http, Tls, Clock } {
+    let conn_dl = if connect_timeout_ms == 0u64 {
         18446744073709551615u64
     } else {
-        Clock.deadline_after_ns(opts.connect_timeout_ms * 1000000u64)
+        Clock.deadline_after_ns(connect_timeout_ms * 1000000u64)
     }
     let raw_stream = match Net.tcp_connect_host(u.host.as_str(), u.port, conn_dl) {
         Ok(s) => s,
         Err(e) => { return Err(map_net_err(e)) }
     }
-    let use_sys = opts.ca_pem_path.len() == 0usize
-    let ctx = match Tls.client_ctx(opts.ca_pem_path.as_str(), use_sys, 0x0303u32, "http/1.1") {
+    let use_sys = ca_pem_path.len() == 0usize
+    let ctx = match Tls.client_ctx(ca_pem_path, use_sys, 0x0303u32, "http/1.1") {
         Ok(c) => c,
         Err(_) => {
             let _ = raw_stream.close()
             return Err(HttpError.TlsVerifyFailed)
         }
     }
-    let mut tstream = match ctx.connect(take raw_stream, u.host.as_str(), opts.connect_timeout_ms.to_u32()) {
+    let mut tstream = match ctx.connect(take raw_stream, u.host.as_str(), connect_timeout_ms.to_u32()) {
         Ok(s) => s,
         Err(_) => {
             let _ = ctx.free()
@@ -890,12 +1089,12 @@ fn request_tls(u: ParsedUrl, wire: [u8], opts: HttpClientOptions) -> Result<Http
         }
     }
     let _ = ctx.free()
-    let write_dl = Clock.deadline_after_ns(opts.write_timeout_ms * 1000000u64)
+    let write_dl = Clock.deadline_after_ns(write_timeout_ms * 1000000u64)
     let out = match write_all_tls(mut tstream, wire, write_dl) {
         Ok(_) => {
-            let read_dl = Clock.deadline_after_ns(opts.read_timeout_ms * 1000000u64)
-            let max_raw = opts.max_header_bytes.to_usize() + opts.max_body_bytes.to_usize() + 4096usize
-            read_tls_response(mut tstream, opts, read_dl, max_raw)
+            let read_dl = Clock.deadline_after_ns(read_timeout_ms * 1000000u64)
+            let max_raw = max_header_bytes.to_usize() + max_body_bytes.to_usize() + 4096usize
+            read_tls_response(mut tstream, max_headers, max_header_bytes, max_body_bytes, read_dl, max_raw)
         }
         Err(e) => Err(e),
     }
@@ -903,14 +1102,98 @@ fn request_tls(u: ParsedUrl, wire: [u8], opts: HttpClientOptions) -> Result<Http
     out
 }
 
-pub fn get_with(url: str, opts: HttpClientOptions) -> Result<HttpPage, HttpError> uses { Net, Http, Tls, Clock } {
-    let u = parse_url(url)?
-    let wire = build_http_request("GET", ParsedUrl { is_https: u.is_https, host: u.host.clone(), port: u.port, path: u.path.clone() }, "", "", opts.headers.as_str())?
-    if u.is_https {
-        request_tls(u, wire.as_bytes(), opts)
-    } else {
-        request_plain(u, wire.as_bytes(), opts)
+fn do_request(method_in: str, url: str, content_type: str, body: str, opts: HttpClientOptions) -> Result<HttpPage, HttpError> uses { Net, Http, Tls, Clock } {
+    let mut cur_method = String.from(method_in)
+    let mut cur_ct = String.from(content_type)
+    let mut cur_body = String.from(body)
+    let mut cur_headers = String.from(opts.headers.as_str())
+    let ca_pem = String.from(opts.ca_pem_path.as_str())
+    let mut cur_url = parse_url(url)?
+    let mut hops = 0u32
+    loop {
+        let req_u = ParsedUrl {
+            is_https: cur_url.is_https,
+            host: cur_url.host.clone(),
+            port: cur_url.port,
+            path: cur_url.path.clone(),
+        }
+        let wire = build_http_request(cur_method.as_str(), req_u, cur_ct.as_str(), cur_body.as_str(), cur_headers.as_str())?
+        let hop_u = ParsedUrl {
+            is_https: cur_url.is_https,
+            host: cur_url.host.clone(),
+            port: cur_url.port,
+            path: cur_url.path.clone(),
+        }
+        let resp = if hop_u.is_https {
+            request_tls_raw(
+                hop_u,
+                wire.as_bytes(),
+                opts.connect_timeout_ms,
+                opts.read_timeout_ms,
+                opts.write_timeout_ms,
+                opts.max_headers,
+                opts.max_header_bytes,
+                opts.max_body_bytes,
+                ca_pem.as_str(),
+            )?
+        } else {
+            request_plain_raw(
+                hop_u,
+                wire.as_bytes(),
+                opts.connect_timeout_ms,
+                opts.read_timeout_ms,
+                opts.write_timeout_ms,
+                opts.max_headers,
+                opts.max_header_bytes,
+                opts.max_body_bytes,
+            )?
+        }
+        let st = resp.page.status
+        let is_redir = st == 301u32 || st == 302u32 || st == 303u32 || st == 307u32 || st == 308u32
+        if !opts.follow_redirects || !is_redir || resp.location.len() == 0usize {
+            return Ok(resp.page)
+        }
+        if hops >= 10u32 {
+            return Err(HttpError.Malformed)
+        }
+        hops = hops + 1u32
+        let base_u = ParsedUrl {
+            is_https: cur_url.is_https,
+            host: cur_url.host.clone(),
+            port: cur_url.port,
+            path: cur_url.path.clone(),
+        }
+        let next_url_str = resolve_redirect_url(base_u, resp.location.as_str())?
+        let next_u = parse_url(next_url_str.as_str())?
+        if cur_url.is_https && !next_u.is_https {
+            return Err(HttpError.Denied)
+        }
+        let prev_origin = ParsedUrl {
+            is_https: cur_url.is_https,
+            host: cur_url.host.clone(),
+            port: cur_url.port,
+            path: String.new(),
+        }
+        let next_origin = ParsedUrl {
+            is_https: next_u.is_https,
+            host: next_u.host.clone(),
+            port: next_u.port,
+            path: String.new(),
+        }
+        if !same_origin(prev_origin, next_origin) {
+            cur_headers = strip_sensitive_headers(cur_headers.as_str())
+        }
+        if st == 303u32 || ((st == 301u32 || st == 302u32) && cur_method.as_str() == "POST") {
+            cur_method = String.from("GET")
+            cur_ct = String.new()
+            cur_body = String.new()
+        }
+        cur_url = next_u
     }
+}
+
+pub fn get_with(url: str, opts: HttpClientOptions) -> Result<HttpPage, HttpError> uses { Net, Http, Tls, Clock } {
+    do_request("GET", url, "", "", opts)
 }
 
 pub fn get(url: str) -> Result<HttpPage, HttpError> uses { Net, Http, Tls, Clock } {
@@ -918,13 +1201,7 @@ pub fn get(url: str) -> Result<HttpPage, HttpError> uses { Net, Http, Tls, Clock
 }
 
 pub fn post_with(url: str, content_type: str, body: str, opts: HttpClientOptions) -> Result<HttpPage, HttpError> uses { Net, Http, Tls, Clock } {
-    let u = parse_url(url)?
-    let wire = build_http_request("POST", ParsedUrl { is_https: u.is_https, host: u.host.clone(), port: u.port, path: u.path.clone() }, content_type, body, opts.headers.as_str())?
-    if u.is_https {
-        request_tls(u, wire.as_bytes(), opts)
-    } else {
-        request_plain(u, wire.as_bytes(), opts)
-    }
+    do_request("POST", url, content_type, body, opts)
 }
 
 pub fn post(url: str, content_type: str, body: str) -> Result<HttpPage, HttpError> uses { Net, Http, Tls, Clock } {

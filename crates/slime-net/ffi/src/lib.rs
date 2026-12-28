@@ -331,13 +331,8 @@ pub unsafe extern "C" fn slime_http_v1_encode_response(
     })
 }
 
-/// Parses one HTTP/1.1 response from caller-owned `in_buf`.
-///
-/// # Safety
-/// Non-null pointers must reference valid readable/writable buffers of the stated lengths.
-#[no_mangle]
-#[allow(unsafe_code)]
-pub unsafe extern "C" fn slime_http_v1_parse_response(
+#[allow(unsafe_code, clippy::too_many_arguments)]
+fn parse_response_impl(
     cfg: *const SlimeHttpConfigV1,
     in_buf: *const u8,
     in_len: usize,
@@ -350,6 +345,7 @@ pub unsafe extern "C" fn slime_http_v1_parse_response(
     out_body: *mut u8,
     body_cap: usize,
     out_body_len: *mut usize,
+    eof: bool,
 ) -> i32 {
     guard(|| {
         if out_status.is_null()
@@ -380,7 +376,7 @@ pub unsafe extern "C" fn slime_http_v1_parse_response(
         } else {
             unsafe { slice::from_raw_parts(in_buf, in_len) }
         };
-        let (resp, consumed) = match Http1Response::parse(input, &parsed_cfg) {
+        let (resp, consumed) = match Http1Response::parse_with_eof(input, &parsed_cfg, eof) {
             Ok(v) => v,
             Err(e) => return map_h1_err(e),
         };
@@ -437,6 +433,59 @@ pub unsafe extern "C" fn slime_http_v1_parse_response(
         }
         SLIME_HTTP_V1_OK
     })
+}
+
+/// Parses one HTTP/1.1 response from caller-owned `in_buf`.
+///
+/// # Safety
+/// Non-null pointers must reference valid readable/writable buffers of the stated lengths.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn slime_http_v1_parse_response(
+    cfg: *const SlimeHttpConfigV1,
+    in_buf: *const u8,
+    in_len: usize,
+    out_status: *mut u16,
+    out_flags: *mut u32,
+    out_consumed: *mut usize,
+    out_headers: *mut SlimeHttpHeaderSpanV1,
+    max_headers_out: usize,
+    out_header_count: *mut usize,
+    out_body: *mut u8,
+    body_cap: usize,
+    out_body_len: *mut usize,
+) -> i32 {
+    parse_response_impl(
+        cfg, in_buf, in_len, out_status, out_flags, out_consumed, out_headers, max_headers_out,
+        out_header_count, out_body, body_cap, out_body_len, false,
+    )
+}
+
+/// Parses one HTTP/1.1 response at connection EOF (accepting close-delimited bodies while
+/// still rejecting truncated `Content-Length` or `chunked` bodies).
+///
+/// # Safety
+/// Non-null pointers must reference valid readable/writable buffers of the stated lengths.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn slime_http_v1_parse_response_eof(
+    cfg: *const SlimeHttpConfigV1,
+    in_buf: *const u8,
+    in_len: usize,
+    out_status: *mut u16,
+    out_flags: *mut u32,
+    out_consumed: *mut usize,
+    out_headers: *mut SlimeHttpHeaderSpanV1,
+    max_headers_out: usize,
+    out_header_count: *mut usize,
+    out_body: *mut u8,
+    body_cap: usize,
+    out_body_len: *mut usize,
+) -> i32 {
+    parse_response_impl(
+        cfg, in_buf, in_len, out_status, out_flags, out_consumed, out_headers, max_headers_out,
+        out_header_count, out_body, body_cap, out_body_len, true,
+    )
 }
 
 /// Computes RFC 6455 `Sec-WebSocket-Accept` into caller-owned `out_buf`.
