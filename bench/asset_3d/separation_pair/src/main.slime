@@ -1,0 +1,19 @@
+use asset_3d.{Transform3, scene_new, add_cuboid_part, emit_asset_json, validate_scene}
+
+pub fn main() {
+    let mut scene = scene_new("separation-pair", "mm", 1u32)
+    add_cuboid_part(
+        mut scene, "part_a", "pair_offset",
+        vec3(0.0f32, 0.0f32, 0.0f32), vec3(30.0f32, 20.0f32, 20.0f32),
+        Transform3.identity(), 0u32, 0u32, -1,
+    )
+    add_cuboid_part(
+        mut scene, "part_b", "pair_offset",
+        vec3(20.0f32, 0.0f32, 0.0f32), vec3(50.0f32, 20.0f32, 20.0f32),
+        Transform3.identity(), 1u32, 0u32, -1,
+    )
+    match validate_scene(scene) {
+        Ok(_) => println(emit_asset_json(scene)),
+        Err(_) => println("{{\"error\":\"invalid_scene\"}}"),
+    }
+}

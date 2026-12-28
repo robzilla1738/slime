@@ -1,0 +1,14 @@
+{
+  "project": "separation-allow-overlap",
+  "rules": [
+    {
+      "id": "pair-allow-overlap",
+      "kind": "allow_overlap",
+      "part_a": "part_a",
+      "part_b": "part_b",
+      "units": "pairs",
+      "parameter": "pair_offset",
+      "description": "Intentional overlap permitted by this project."
+    }
+  ]
+}

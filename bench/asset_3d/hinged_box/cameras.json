@@ -1,0 +1,6 @@
+{
+  "cameras": [
+    { "name": "hero", "dir": [1.0, 0.7, 1.2] },
+    { "name": "hinge_side", "dir": [1.0, 0.2, 0.0] }
+  ]
+}

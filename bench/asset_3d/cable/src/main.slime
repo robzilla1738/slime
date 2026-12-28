@@ -1,0 +1,80 @@
+use asset_3d.{AssetScene, Transform3, scene_new, add_cuboid_part, add_tube_part, add_metric, emit_asset_json, validate_scene}
+
+fn min_curvature_radius(pts: Vec<vec3>) -> f64 {
+    let mut min_r = 1.0e9f64
+    let n = pts.len()
+    for i in 1usize..(n - 1usize) {
+        let a = pts[i] - pts[i - 1usize]
+        let b = pts[i + 1usize] - pts[i]
+        let c = pts[i + 1usize] - pts[i - 1usize]
+        let la = sqrt(a.x * a.x + a.y * a.y + a.z * a.z).to_f64()
+        let lb = sqrt(b.x * b.x + b.y * b.y + b.z * b.z).to_f64()
+        let lc = sqrt(c.x * c.x + c.y * c.y + c.z * c.z).to_f64()
+        let cx = a.y * b.z - a.z * b.y
+        let cy = a.z * b.x - a.x * b.z
+        let cz = a.x * b.y - a.y * b.x
+        let twice_area = sqrt(cx * cx + cy * cy + cz * cz).to_f64()
+        if twice_area > 0.0001f64 {
+            let r = (la * lb * lc) / (2.0f64 * twice_area)
+            if r < min_r { min_r = r }
+        }
+    }
+    min_r
+}
+
+fn build_scene(end_x: f32, arch_y: f32, flip_anchor_tri: i32) -> AssetScene {
+    let mut scene = scene_new("cable", "mm", 1u32)
+    add_cuboid_part(
+        mut scene, "anchor_a", "anchor_span",
+        vec3(-8.0f32, -8.0f32, -8.0f32), vec3(0.0f32, 8.0f32, 8.0f32),
+        Transform3.identity(), 0u32, 0u32, flip_anchor_tri,
+    )
+    add_cuboid_part(
+        mut scene, "anchor_b", "anchor_span",
+        vec3(100.0f32, -8.0f32, -8.0f32), vec3(108.0f32, 8.0f32, 8.0f32),
+        Transform3.identity(), 0u32, 0u32, -1,
+    )
+    add_cuboid_part(
+        mut scene, "obstacle", "obstacle_clearance",
+        vec3(40.0f32, -10.0f32, -10.0f32), vec3(60.0f32, 10.0f32, 10.0f32),
+        Transform3.identity(), 2u32, 0u32, -1,
+    )
+
+    let mut centers: Vec<vec3> = Vec.new()
+    let segs = 12usize
+    let mid_x = end_x * 0.5f32
+    for i in 0usize..=segs {
+        let t = i.to_f32() / segs.to_f32()
+        let omt = 1.0f32 - t
+        let x = 2.0f32 * omt * t * mid_x + t * t * end_x
+        let y = 2.0f32 * omt * t * arch_y
+        centers.push(vec3(x, y, 0.0f32))
+    }
+    let bend_r = min_curvature_radius(centers)
+    add_tube_part(mut scene, "tube", "arch_height", centers, 3.0f32, 8u32, true, 1u32, 0u32)
+    add_metric(mut scene, "min_bend_radius", "tube", bend_r, "mm", "arch_height")
+    scene
+}
+
+fn emit(scene: AssetScene) {
+    match validate_scene(scene) {
+        Ok(_) => println(emit_asset_json(scene)),
+        Err(_) => println("{{\"error\":\"invalid_scene\"}}"),
+    }
+}
+
+pub fn main() {
+    emit(build_scene(100.0f32, 42.0f32, -1))
+}
+
+pub fn emit_gap() {
+    emit(build_scene(88.0f32, 42.0f32, -1))
+}
+
+pub fn emit_flipped_face() {
+    emit(build_scene(100.0f32, 42.0f32, 2))
+}
+
+pub fn emit_collision() {
+    emit(build_scene(100.0f32, 4.0f32, -1))
+}
