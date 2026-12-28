@@ -1449,3 +1449,46 @@ pub fn subst_ty(ty: &Ty, args: &[Ty]) -> Ty {
         other => other.clone(),
     }
 }
+
+/// Maps a semantic type (unwrapping `view`/`mut` wrappers) to its built-in method owner symbol
+/// and generic type arguments, matching `std/` inherent `impl` blocks.
+pub fn builtin_method_owner(ty: &Ty) -> Option<(BuiltinSym, Vec<Ty>)> {
+    let inner = match ty {
+        Ty::View(t) | Ty::MutView(t) => t.as_ref(),
+        other => other,
+    };
+    Some(match inner {
+        Ty::Option(t) => (BuiltinSym::Option, vec![t.as_ref().clone()]),
+        Ty::Result(t, e) => (BuiltinSym::Result, vec![t.as_ref().clone(), e.as_ref().clone()]),
+        Ty::VecList(t) => (BuiltinSym::Vec, vec![t.as_ref().clone()]),
+        Ty::Map(k, v) => (BuiltinSym::Map, vec![k.as_ref().clone(), v.as_ref().clone()]),
+        Ty::Set(t) => (BuiltinSym::Set, vec![t.as_ref().clone()]),
+        Ty::Iter(t) => (BuiltinSym::Iter, vec![t.as_ref().clone()]),
+        Ty::Range(t) => (BuiltinSym::Range, vec![t.as_ref().clone()]),
+        Ty::String => (BuiltinSym::String, Vec::new()),
+        Ty::Str => (BuiltinSym::Str, Vec::new()),
+        Ty::Bool => (BuiltinSym::Bool, Vec::new()),
+        Ty::Char => (BuiltinSym::Char, Vec::new()),
+        Ty::Int(i) => (
+            match i {
+                IntTy::I8 => BuiltinSym::I8,
+                IntTy::I16 => BuiltinSym::I16,
+                IntTy::I32 => BuiltinSym::I32,
+                IntTy::I64 => BuiltinSym::I64,
+                IntTy::Isize => BuiltinSym::Isize,
+                IntTy::U8 => BuiltinSym::U8,
+                IntTy::U16 => BuiltinSym::U16,
+                IntTy::U32 => BuiltinSym::U32,
+                IntTy::U64 => BuiltinSym::U64,
+                IntTy::Usize => BuiltinSym::Usize,
+            },
+            Vec::new(),
+        ),
+        Ty::Float(FloatTy::F32) => (BuiltinSym::F32, Vec::new()),
+        Ty::Float(FloatTy::F64) => (BuiltinSym::F64, Vec::new()),
+        Ty::Vec(VecElem::F32, 2) => (BuiltinSym::Vec2f, Vec::new()),
+        Ty::Vec(VecElem::F32, 3) => (BuiltinSym::Vec3f, Vec::new()),
+        Ty::Vec(VecElem::F32, 4) => (BuiltinSym::Vec4f, Vec::new()),
+        _ => return None,
+    })
+}

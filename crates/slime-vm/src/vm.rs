@@ -3054,45 +3054,68 @@ impl<'m> Vm<'m> {
                 &decl.ty, place.projections.as_slice()),
         };
         let mut tail = self.eval_steps(frame_idx, projections, span)?;
-        if ty.is_slice() {
-            if let Some(RefStep::Index(index)) = tail.first_mut() {
-                if let (Some(storage), start, len) = self.slice_window(&target, span)? {
-                    if *index >= len {
-                        return Err(trap(
-                            TrapCode::OutOfBounds,
-                            &format_trap_detail(
-                                TrapOperandKind::Bounds,
-                                *index as u64,
-                                len as u64,
-                                TrapCode::OutOfBounds,
-                                "",
-                            ),
-                            span,
-                        ));
-                    }
-                    *index += start;
-                    if !matches!(
-                        storage,
-                        RefTarget::StaticBytes { .. } | RefTarget::ColumnSlice { .. }
-                    ) {
-                        let slot = self.inspect_target(&storage, span, |root, path| {
-                            let Value::Table(t) = step_ref(root, path, span)? else {
-                                return Ok(None);
-                            };
-                            t.handle_at(*index as u32)
-                                .map(|h| Some(h.slot))
-                                .map_err(|code| trap(code, "invalid buffer index", span))
-                        })?;
-                        if let Some(slot) = slot {
-                            return Ok(RefTarget::TableRow {
-                                owner: Box::new(storage),
-                                slot,
-                                row_steps: tail[1..].to_vec(),
-                            });
-                        }
-                    }
-                    target = storage;
+        let slice_index_pos = if ty.is_slice() && matches!(tail.first(), Some(RefStep::Index(_))) {
+            Some(0)
+        } else if tail.len() > 1 {
+            tail.iter().position(|s| matches!(s, RefStep::Index(_)))
+        } else {
+            None
+        };
+        if let Some(pos) = slice_index_pos {
+            let prefix_target = if pos == 0 {
+                target.clone()
+            } else {
+                let mut pt = target.clone();
+                match &mut pt {
+                    RefTarget::StaticBytes { steps, .. }
+                    | RefTarget::Local { steps, .. }
+                    | RefTarget::TableRow { row_steps: steps, .. }
+                    | RefTarget::Temp { steps, .. }
+                    | RefTarget::Heap { steps, .. }
+                    | RefTarget::ColumnSlice { steps, .. } => steps.extend_from_slice(&tail[..pos]),
                 }
+                pt
+            };
+            if let (Some(storage), start, len) = self.slice_window(&prefix_target, span)? {
+                let RefStep::Index(index) = &mut tail[pos] else {
+                    unreachable!("checked index step");
+                };
+                if *index >= len {
+                    return Err(trap(
+                        TrapCode::OutOfBounds,
+                        &format_trap_detail(
+                            TrapOperandKind::Bounds,
+                            *index as u64,
+                            len as u64,
+                            TrapCode::OutOfBounds,
+                            "",
+                        ),
+                        span,
+                    ));
+                }
+                *index += start;
+                if !matches!(
+                    storage,
+                    RefTarget::StaticBytes { .. } | RefTarget::ColumnSlice { .. }
+                ) {
+                    let slot = self.inspect_target(&storage, span, |root, path| {
+                        let Value::Table(t) = step_ref(root, path, span)? else {
+                            return Ok(None);
+                        };
+                        t.handle_at(*index as u32)
+                            .map(|h| Some(h.slot))
+                            .map_err(|code| trap(code, "invalid buffer index", span))
+                    })?;
+                    if let Some(slot) = slot {
+                        return Ok(RefTarget::TableRow {
+                            owner: Box::new(storage),
+                            slot,
+                            row_steps: tail[pos + 1..].to_vec(),
+                        });
+                    }
+                }
+                target = storage;
+                tail.drain(..pos);
             }
         }
         match &mut target {

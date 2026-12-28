@@ -5743,63 +5743,47 @@ impl<'a> Checker<'a> {
                 None
             };
             if let Some(mid) = resolved_mid {
-                if let Some(sig) = self.fn_sigs.get(&mid).cloned() {
-                    self.record_call_edge(mid);
-                    if sig.params.first().is_some_and(|p| p.1 == ParamMode::Mut) {
-                        if recv_view_mut == Some(false) {
-                            self.diagnostics.push(
-                                Diagnostic::error(format!(
-                                    "cannot call `mut self` method `{method}` on a read-only `view`"
-                                ))
-                                .with_code("E0405")
-                                .with_primary(call_span, "receiver is a read-only `view`")
-                                .with_help("use `mut` instead of `view` for the receiver"),
-                            );
-                        }
-                        self.mut_access_exprs.insert(base.id);
-                        self.check_receiver_mut_exclusivity(base, args, call_span);
-                        if let Some(root) = self.place_root_local(base) {
-                            self.invalidate_place_views(root, base, None, call_span);
-                        }
-                    } else if sig.params.first().is_some_and(|p| p.1 == ParamMode::Take) {
-                        if recv_view_mut.is_some() {
-                            self.diagnostics.push(
-                                Diagnostic::error(format!(
-                                    "cannot call `take self` method `{method}` on a borrowed view"
-                                ))
-                                .with_code("E0405")
-                                .with_primary(call_span, "cannot move out of a borrowed view")
-                                .with_help("pass an owned value or use a read/`mut` method"),
-                            );
-                        }
-                        self.mark_moved_if_non_copy(base, &resolved);
-                    }
-                    self.require_capabilities(&sig.needs, call_span);
-                    let mut g_vars: Vec<Ty> = Vec::with_capacity(sig.num_generics);
-                    for i in 0..sig.impl_generics_count {
-                        g_vars.push(
-                            recv_args
-                                .get(i)
-                                .cloned()
-                                .unwrap_or_else(|| self.tctx.fresh(InferKind::General)),
-                        );
-                    }
-                    for i in sig.impl_generics_count..sig.num_generics {
-                        let m_idx = i - sig.impl_generics_count;
-                        g_vars.push(
-                            type_args
-                                .get(m_idx)
-                                .map(|t| self.lower_hir_type(t))
-                                .unwrap_or_else(|| self.tctx.fresh(InferKind::General)),
-                        );
-                    }
-                    self.check_call_against_sig(method, &sig, &g_vars, args, true, call_span);
-                    self.verify_trait_bounds(method, &sig.generic_bounds, &g_vars, call_span);
-                    if !g_vars.is_empty() {
-                        self.generic_call(call_id, mid, call_span, g_vars.clone());
-                    }
-                    let ret = subst_ty(&sig.ret, &g_vars);
-                    self.reject_t10_in_restricted_fn(&ret, call_span);
+                if let Some(ret) = self.check_resolved_inherent_method(
+                    base,
+                    &resolved,
+                    recv_view_mut,
+                    &recv_args,
+                    method,
+                    type_args,
+                    args,
+                    call_id,
+                    call_span,
+                    mid,
+                ) {
+                    return ret;
+                }
+            }
+        }
+
+        // Embedded `std/` inherent methods attached to built-in types.
+        if let Some((sym, recv_args)) = crate::ty::builtin_method_owner(&resolved) {
+            if let Some(&mid) = self
+                .hir
+                .builtin_inherent_methods
+                .get(&(sym, method.to_owned()))
+            {
+                let view_mut = match &resolved {
+                    Ty::View(_) => Some(false),
+                    Ty::MutView(_) => Some(true),
+                    _ => None,
+                };
+                if let Some(ret) = self.check_resolved_inherent_method(
+                    base,
+                    &resolved,
+                    view_mut,
+                    &recv_args,
+                    method,
+                    type_args,
+                    args,
+                    call_id,
+                    call_span,
+                    mid,
+                ) {
                     return ret;
                 }
             }
@@ -6007,6 +5991,80 @@ impl<'a> Checker<'a> {
             );
         }
         Ty::Error
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_resolved_inherent_method(
+        &mut self,
+        base: &HirExpr,
+        resolved: &Ty,
+        recv_view_mut: Option<bool>,
+        recv_args: &[Ty],
+        method: &str,
+        type_args: &[HirType],
+        args: &[HirCallArg],
+        call_id: HirId,
+        call_span: Span,
+        mid: DefId,
+    ) -> Option<Ty> {
+        let sig = self.fn_sigs.get(&mid).cloned()?;
+        self.record_call_edge(mid);
+        if sig.params.first().is_some_and(|p| p.1 == ParamMode::Mut) {
+            if recv_view_mut == Some(false) {
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "cannot call `mut self` method `{method}` on a read-only `view`"
+                    ))
+                    .with_code("E0405")
+                    .with_primary(call_span, "receiver is a read-only `view`")
+                    .with_help("use `mut` instead of `view` for the receiver"),
+                );
+            }
+            self.mut_access_exprs.insert(base.id);
+            self.check_receiver_mut_exclusivity(base, args, call_span);
+            if let Some(root) = self.place_root_local(base) {
+                self.invalidate_place_views(root, base, None, call_span);
+            }
+        } else if sig.params.first().is_some_and(|p| p.1 == ParamMode::Take) {
+            if recv_view_mut.is_some() {
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "cannot call `take self` method `{method}` on a borrowed view"
+                    ))
+                    .with_code("E0405")
+                    .with_primary(call_span, "cannot move out of a borrowed view")
+                    .with_help("pass an owned value or use a read/`mut` method"),
+                );
+            }
+            self.mark_moved_if_non_copy(base, resolved);
+        }
+        self.require_capabilities(&sig.needs, call_span);
+        let mut g_vars: Vec<Ty> = Vec::with_capacity(sig.num_generics);
+        for i in 0..sig.impl_generics_count {
+            g_vars.push(
+                recv_args
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| self.tctx.fresh(InferKind::General)),
+            );
+        }
+        for i in sig.impl_generics_count..sig.num_generics {
+            let m_idx = i - sig.impl_generics_count;
+            g_vars.push(
+                type_args
+                    .get(m_idx)
+                    .map(|t| self.lower_hir_type(t))
+                    .unwrap_or_else(|| self.tctx.fresh(InferKind::General)),
+            );
+        }
+        self.check_call_against_sig(method, &sig, &g_vars, args, true, call_span);
+        self.verify_trait_bounds(method, &sig.generic_bounds, &g_vars, call_span);
+        if !g_vars.is_empty() {
+            self.generic_call(call_id, mid, call_span, g_vars.clone());
+        }
+        let ret = subst_ty(&sig.ret, &g_vars);
+        self.reject_t10_in_restricted_fn(&ret, call_span);
+        Some(ret)
     }
 
     fn check_builtin_method(&mut self, recv: &Ty, method: &str, args: &[HirCallArg], call_span: Span) -> Option<Ty> {

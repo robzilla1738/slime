@@ -88,6 +88,16 @@ pub const WIRE_SLIME: &str = include_str!("../../../std/wire.slime");
 pub const CLI_SLIME: &str = include_str!("../../../std/cli.slime");
 /// Layer 2 generic JSON codec, structural `Eq`/`Hash`, and SQL row scanner built on `T.fields`.
 pub const SERDE_SLIME: &str = include_str!("../../../std/serde.slime");
+/// Layer 1 built-in inherent combinator methods for `Option<T>`.
+pub const OPTION_SLIME: &str = include_str!("../../../std/option.slime");
+/// Layer 1 built-in inherent combinator methods for `Result<T, E>`.
+pub const RESULT_SLIME: &str = include_str!("../../../std/result.slime");
+/// Layer 2 built-in inherent methods for `Vec<T>`.
+pub const VEC_SLIME: &str = include_str!("../../../std/vec.slime");
+/// Layer 3 built-in inherent methods for `String` and `str`.
+pub const STR_SLIME: &str = include_str!("../../../std/str.slime");
+/// Layer 1 reusable `@no_alloc` state-machine iterators (`RangeIter`, `RepeatIter`).
+pub const ITER_SLIME: &str = include_str!("../../../std/iter.slime");
 
 /// All bundled Slime standard library modules in canonical order.
 pub const ALL_MODULES: &[StdModule] = &[
@@ -222,6 +232,36 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/serde.slime",
         layer: StdLayer::Collections,
         source: SERDE_SLIME,
+    },
+    StdModule {
+        name: "option",
+        path: "std/option.slime",
+        layer: StdLayer::Freestanding,
+        source: OPTION_SLIME,
+    },
+    StdModule {
+        name: "result",
+        path: "std/result.slime",
+        layer: StdLayer::Freestanding,
+        source: RESULT_SLIME,
+    },
+    StdModule {
+        name: "vec",
+        path: "std/vec.slime",
+        layer: StdLayer::Collections,
+        source: VEC_SLIME,
+    },
+    StdModule {
+        name: "str",
+        path: "std/str.slime",
+        layer: StdLayer::Collections,
+        source: STR_SLIME,
+    },
+    StdModule {
+        name: "iter",
+        path: "std/iter.slime",
+        layer: StdLayer::Freestanding,
+        source: ITER_SLIME,
     },
 ];
 

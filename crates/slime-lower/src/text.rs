@@ -858,6 +858,8 @@ impl MirLowerCtx<'_> {
     pub(super) fn str_eq_operand(&mut self, bc: &mut BodyCtx, lhs: Operand, rhs: Operand, span: MirSpan) -> Operand {
         let lp = bc.new_temp(text_type(), span);
         let rp = bc.new_temp(text_type(), span);
+        bc.func.narrow_views.insert(lp, 8);
+        bc.func.narrow_views.insert(rp, 8);
         bc.emit(Statement::Assign { place: Place::local(lp), rvalue: Rvalue::Use(lhs), span });
         bc.emit(Statement::Assign { place: Place::local(rp), rvalue: Rvalue::Use(rhs), span });
         let ll = bc.value(Type::U32, Rvalue::Len(Place::local(lp)), span);

@@ -47,6 +47,20 @@ pub fn lower_module_for_target(
     lower_scoped_module(id, module, width, &crate::ModuleScopes::default())
 }
 
+/// Lowers an embedded `std/` module with permission to attach inherent methods to built-in types.
+pub fn lower_std_module(id: ModuleId, module: &Module) -> crate::hir::HirModule {
+    lower_std_module_for_target(id, module, PointerWidth::W64)
+}
+
+/// Lowers an embedded `std/` module for `width` with built-in inherent `impl` permission.
+pub fn lower_std_module_for_target(
+    id: ModuleId,
+    module: &Module,
+    width: PointerWidth,
+) -> crate::hir::HirModule {
+    lower_scoped_module_inner(id, module, width, &crate::ModuleScopes::default(), true)
+}
+
 /// Summary of an incremental AST -> HIR update returned by [`relower_module`].
 #[derive(Clone, Debug)]
 pub struct RelowerSummary {
@@ -187,6 +201,16 @@ pub fn relower_module(
             _ => return Err(RelowerFallback),
         }
     }
+    let mut new_method_names = HashSet::new();
+    for item in &module.items[first..new_end] {
+        collect_method_names_in_item(item, &mut new_method_names);
+    }
+    if new_method_names
+        .iter()
+        .any(|m| !slime_diagnostics::builtins::std_modules_for_method(m).is_empty())
+    {
+        return Err(RelowerFallback);
+    }
     for item in &module.items[first..new_end] {
         if !matches!(item.kind, ItemKind::Fn(_) | ItemKind::Test(_)) {
             return Err(RelowerFallback);
@@ -227,6 +251,7 @@ pub fn relower_module(
             || !hir.capabilities.is_empty()
             || !hir.type_aliases.is_empty()
             || !hir.consts.is_empty()
+            || !hir.builtin_inherent_methods.is_empty()
             || !hir.duplicate_inherent_methods.is_empty()
             || hir
                 .items
@@ -327,7 +352,7 @@ pub fn relower_module(
             }
             let mut seen_new_fn_names = HashSet::new();
             let mut added = HashSet::new();
-            for item in &module.items[first..new_end] {
+    for item in &module.items[first..new_end] {
                 if let ItemKind::Fn(f) = &item.kind {
                     if !seen_new_fn_names.insert(f.name.name.as_str())
                         || symbols.contains_key(&f.name.name)
@@ -358,7 +383,7 @@ pub fn relower_module(
             }
             // 2. Replaced Fns.
             let mut new_fn_ids = Vec::with_capacity(new_fns_in);
-            for item in &module.items[first..new_end] {
+    for item in &module.items[first..new_end] {
                 if let ItemKind::Fn(f) = &item.kind {
                     let new_id = DefId(defs.len() as u32);
                     let attrs = validate_attrs(&item.attrs, false, &mut diag_tmp);
@@ -419,7 +444,7 @@ pub fn relower_module(
             }
             // 5. Replaced Tests.
             let mut new_test_ids = Vec::with_capacity(new_tests_in);
-            for item in &module.items[first..new_end] {
+    for item in &module.items[first..new_end] {
                 if let ItemKind::Test(t) = &item.kind {
                     let new_id = DefId(defs.len() as u32);
                     let attrs = crate::attrs::validate_test_attrs(&item.attrs, &mut diag_tmp);
@@ -498,6 +523,7 @@ pub fn relower_module(
         consts: HashMap::new(),
         tests: Vec::new(),
         inherent_methods: std::mem::take(&mut hir.inherent_methods),
+        builtin_inherent_methods: std::mem::take(&mut hir.builtin_inherent_methods),
         trait_impl_methods: HashMap::new(),
         all_trait_impl_methods: HashMap::new(),
         trait_impls_by_pair: HashMap::new(),
@@ -525,9 +551,12 @@ pub fn relower_module(
         array_const_exprs: HashMap::new(),
         const_generic_args: HashMap::new(),
         self_type_stack: Vec::new(),
+        self_builtin_target: Vec::new(),
+        in_self_builtin_expansion: false,
         next_hir_id: old_hir_start,
         pending_std_uses: Vec::new(),
         has_local_std_mod: false,
+        is_std_source: false,
         diagnostics: DiagnosticBag::new(),
     };
     // Shift local IDs produced by `alloc_local` so they start at `old_local_start`.
@@ -552,7 +581,7 @@ pub fn relower_module(
                 if same_bindings {
                     new_fn_meta.push((def_id, item.vis, attrs.clone(), item.span, hash_item(item)));
                 }
-                let hir_fn = ctx.lower_fn(def_id, f, item.vis, attrs, None, None, &[], item.span);
+                let hir_fn = ctx.lower_fn(def_id, f, item.vis, attrs, None, None, None, &[], item.span);
                 changed_defs.push(def_id);
                 new_fns.push((def_id, hir_fn));
                 new_hir_items.push(HirItem::Fn(def_id));
@@ -612,6 +641,7 @@ pub fn relower_module(
     hir.has_secrets = ctx.has_secrets;
     hir.type_aliases = ctx.type_aliases;
     hir.inherent_methods = ctx.inherent_methods;
+    hir.builtin_inherent_methods = ctx.builtin_inherent_methods;
 
     if !ctx.array_const_params.is_empty()
         || !ctx.array_const_exprs.is_empty()
@@ -967,9 +997,20 @@ pub fn lower_scoped_module(
     width: PointerWidth,
     names: &crate::ModuleScopes,
 ) -> crate::hir::HirModule {
+    lower_scoped_module_inner(id, module, width, names, false)
+}
+
+fn lower_scoped_module_inner(
+    id: ModuleId,
+    module: &Module,
+    width: PointerWidth,
+    names: &crate::ModuleScopes,
+    is_std_source: bool,
+) -> crate::hir::HirModule {
     let mut ctx = LowerCtx::new(id, module, width, names);
+    ctx.is_std_source = is_std_source;
     ctx.register_top_level(module);
-    ctx.resolve_pending_std_uses(width);
+    ctx.resolve_pending_std_uses(module, width);
     ctx.lower_all(module);
     ctx.finish(module.edition)
 }
@@ -995,6 +1036,7 @@ struct LowerCtx<'a> {
     consts: HashMap<DefId, HirConst>,
     tests: Vec<HirTest>,
     inherent_methods: HashMap<(DefId, String), DefId>,
+    builtin_inherent_methods: HashMap<(BuiltinSym, String), DefId>,
     trait_impl_methods: HashMap<(DefId, String), (DefId, DefId)>,
     all_trait_impl_methods: HashMap<(DefId, String), Vec<TraitMethodCandidate>>,
     trait_impls_by_pair: HashMap<(DefId, DefId), Vec<Span>>,
@@ -1009,9 +1051,12 @@ struct LowerCtx<'a> {
     array_const_exprs: HashMap<HirId, ConstLenExpr>,
     const_generic_args: HashMap<HirId, HirConstArg>,
     self_type_stack: Vec<Option<DefId>>,
+    self_builtin_target: Vec<Option<TypeExpr>>,
+    in_self_builtin_expansion: bool,
     next_hir_id: u32,
     pending_std_uses: Vec<(crate::std_imports::StdUseTarget, Span)>,
     has_local_std_mod: bool,
+    is_std_source: bool,
     diagnostics: DiagnosticBag,
 }
 
@@ -1047,6 +1092,7 @@ impl<'a> LowerCtx<'a> {
             consts: HashMap::new(),
             tests: Vec::new(),
             inherent_methods: HashMap::new(),
+            builtin_inherent_methods: HashMap::new(),
             trait_impl_methods: HashMap::new(),
             all_trait_impl_methods: HashMap::new(),
             trait_impls_by_pair: HashMap::new(),
@@ -1061,9 +1107,12 @@ impl<'a> LowerCtx<'a> {
             array_const_exprs: HashMap::new(),
             const_generic_args: HashMap::new(),
             self_type_stack: Vec::new(),
+            self_builtin_target: Vec::new(),
+            in_self_builtin_expansion: false,
             next_hir_id: 0,
             pending_std_uses: Vec::new(),
             has_local_std_mod,
+            is_std_source: false,
             diagnostics,
         }
     }
@@ -1355,123 +1404,161 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    fn resolve_pending_std_uses(&mut self, width: PointerWidth) {
-        let pending = std::mem::take(&mut self.pending_std_uses);
-        if pending.is_empty() {
-            return;
+    fn load_std_module_into(
+        &mut self,
+        mod_name: &str,
+        file: slime_diagnostics::FileId,
+        span: Span,
+        width: PointerWidth,
+        missing_diag: bool,
+        loaded: &mut HashMap<String, Option<HashMap<String, DefId>>>,
+        pending_methods: &mut Vec<String>,
+    ) -> Option<HashMap<String, DefId>> {
+        if let Some(cached) = loaded.get(mod_name) {
+            return cached.clone();
         }
         let empty_scopes = crate::ModuleScopes::default();
+        let Some(parsed) = crate::std_imports::resolve_std_module(mod_name, file) else {
+            if missing_diag {
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "cannot find standard library module `std.{mod_name}`"
+                    ))
+                    .with_code("E0211")
+                    .with_primary(span, "unknown stdlib module"),
+                );
+            }
+            loaded.insert(mod_name.to_owned(), None);
+            return None;
+        };
+        if parsed.diagnostics.has_errors() {
+            self.diagnostics.extend(parsed.diagnostics.into_vec());
+            loaded.insert(mod_name.to_owned(), None);
+            return None;
+        }
+        let mut transitive_methods = std::collections::HashSet::new();
+        for item in &parsed.module.items {
+            collect_method_names_in_item(item, &mut transitive_methods);
+        }
+        pending_methods.extend(transitive_methods);
+
+        let def_start = self.defs.len();
+        let mut std_ctx = LowerCtx::new(self.module_id, &parsed.module, width, &empty_scopes);
+        std_ctx.defs = std::mem::take(&mut self.defs);
+        std_ctx.items = std::mem::take(&mut self.items);
+        std_ctx.structs = std::mem::take(&mut self.structs);
+        std_ctx.enums = std::mem::take(&mut self.enums);
+        std_ctx.fns = std::mem::take(&mut self.fns);
+        std_ctx.traits = std::mem::take(&mut self.traits);
+        std_ctx.impls = std::mem::take(&mut self.impls);
+        std_ctx.capabilities = std::mem::take(&mut self.capabilities);
+        std_ctx.type_aliases = std::mem::take(&mut self.type_aliases);
+        std_ctx.consts = std::mem::take(&mut self.consts);
+        std_ctx.inherent_methods = std::mem::take(&mut self.inherent_methods);
+        std_ctx.builtin_inherent_methods = std::mem::take(&mut self.builtin_inherent_methods);
+        std_ctx.trait_impl_methods = std::mem::take(&mut self.trait_impl_methods);
+        std_ctx.all_trait_impl_methods = std::mem::take(&mut self.all_trait_impl_methods);
+        std_ctx.trait_impls_by_pair = std::mem::take(&mut self.trait_impls_by_pair);
+        std_ctx.duplicate_inherent_methods = std::mem::take(&mut self.duplicate_inherent_methods);
+        std_ctx.enum_variant_ids = std::mem::take(&mut self.enum_variant_ids);
+        std_ctx.enum_arity = std::mem::take(&mut self.enum_arity);
+        std_ctx.locals = std::mem::take(&mut self.locals);
+        std_ctx.array_const_params = std::mem::take(&mut self.array_const_params);
+        std_ctx.array_const_exprs = std::mem::take(&mut self.array_const_exprs);
+        std_ctx.const_generic_args = std::mem::take(&mut self.const_generic_args);
+        std_ctx.next_hir_id = self.next_hir_id;
+        std_ctx.has_local_std_mod = true;
+        std_ctx.is_std_source = true;
+
+        std_ctx.register_top_level(&parsed.module);
+        let mut exports = HashMap::new();
+        for info in &std_ctx.defs[def_start..] {
+            if info.vis.is_pub() && std_ctx.symbols.get(&info.name) == Some(&info.id) {
+                exports.insert(info.name.clone(), info.id);
+            }
+        }
+        std_ctx.lower_all(&parsed.module);
+        // Prefix free stdlib function names to prevent VM/LLVM collisions with user helpers.
+        for (&did, hfn) in &mut std_ctx.fns {
+            // Trait bounds are consumed after this module's private
+            // symbol table goes away. Keep their defining scope even
+            // when the user imports only one free function.
+            if did.0 as usize >= def_start {
+                for bound in hfn.generics.iter_mut().flat_map(|gp| &mut gp.bounds) {
+                    if let Some(&id) = std_ctx.symbols.get(bound) {
+                        if std_ctx.traits.contains_key(&id) {
+                            *bound = format!("std.{mod_name}.{bound}");
+                            self.symbols.insert(bound.clone(), id);
+                        }
+                    }
+                }
+            }
+            if did.0 as usize >= def_start
+                && hfn.owner.is_none()
+                && hfn.builtin_owner.is_none()
+                && hfn.trait_id.is_none()
+            {
+                let mangled = format!("std__{mod_name}__{}", hfn.name);
+                hfn.name.clone_from(&mangled);
+                if let Some(info) = std_ctx.defs.get_mut(did.0 as usize) {
+                    info.name = mangled;
+                }
+            }
+        }
+
+        self.defs = std_ctx.defs;
+        self.items = std_ctx.items;
+        self.structs = std_ctx.structs;
+        self.enums = std_ctx.enums;
+        self.fns = std_ctx.fns;
+        self.traits = std_ctx.traits;
+        self.impls = std_ctx.impls;
+        self.capabilities = std_ctx.capabilities;
+        self.type_aliases = std_ctx.type_aliases;
+        self.consts = std_ctx.consts;
+        self.inherent_methods = std_ctx.inherent_methods;
+        self.builtin_inherent_methods = std_ctx.builtin_inherent_methods;
+        self.trait_impl_methods = std_ctx.trait_impl_methods;
+        self.all_trait_impl_methods = std_ctx.all_trait_impl_methods;
+        self.trait_impls_by_pair = std_ctx.trait_impls_by_pair;
+        self.duplicate_inherent_methods = std_ctx.duplicate_inherent_methods;
+        self.enum_variant_ids = std_ctx.enum_variant_ids;
+        self.enum_arity = std_ctx.enum_arity;
+        self.locals = std_ctx.locals;
+        self.array_const_params = std_ctx.array_const_params;
+        self.array_const_exprs = std_ctx.array_const_exprs;
+        self.const_generic_args = std_ctx.const_generic_args;
+        self.next_hir_id = std_ctx.next_hir_id;
+        self.has_shader_operations |= std_ctx.has_shader_operations;
+        self.has_secrets |= std_ctx.has_secrets;
+        self.diagnostics.extend(std_ctx.diagnostics.into_vec());
+        loaded.insert(mod_name.to_owned(), Some(exports.clone()));
+        Some(exports)
+    }
+
+    fn resolve_pending_std_uses(&mut self, module: &Module, width: PointerWidth) {
+        let pending = std::mem::take(&mut self.pending_std_uses);
         let mut loaded: HashMap<String, Option<HashMap<String, DefId>>> = HashMap::new();
+        let mut method_set = std::collections::HashSet::new();
+        for item in &module.items {
+            collect_method_names_in_item(item, &mut method_set);
+        }
+        let mut pending_methods: Vec<String> = method_set.into_iter().collect();
+
         for (target, span) in pending {
             let mod_name = match &target {
                 crate::std_imports::StdUseTarget::Glob { module }
                 | crate::std_imports::StdUseTarget::Items { module, .. } => module.clone(),
             };
-            let exports = loaded.entry(mod_name.clone()).or_insert_with(|| {
-                let Some(parsed) = crate::std_imports::resolve_std_module(&mod_name, span.file)
-                else {
-                    self.diagnostics.push(
-                        Diagnostic::error(format!(
-                            "cannot find standard library module `std.{mod_name}`"
-                        ))
-                        .with_code("E0211")
-                        .with_primary(span, "unknown stdlib module"),
-                    );
-                    return None;
-                };
-                if parsed.diagnostics.has_errors() {
-                    self.diagnostics.extend(parsed.diagnostics.into_vec());
-                    return None;
-                }
-                let def_start = self.defs.len();
-                let mut std_ctx = LowerCtx::new(self.module_id, &parsed.module, width, &empty_scopes);
-                std_ctx.defs = std::mem::take(&mut self.defs);
-                std_ctx.items = std::mem::take(&mut self.items);
-                std_ctx.structs = std::mem::take(&mut self.structs);
-                std_ctx.enums = std::mem::take(&mut self.enums);
-                std_ctx.fns = std::mem::take(&mut self.fns);
-                std_ctx.traits = std::mem::take(&mut self.traits);
-                std_ctx.impls = std::mem::take(&mut self.impls);
-                std_ctx.capabilities = std::mem::take(&mut self.capabilities);
-                std_ctx.type_aliases = std::mem::take(&mut self.type_aliases);
-                std_ctx.consts = std::mem::take(&mut self.consts);
-                std_ctx.inherent_methods = std::mem::take(&mut self.inherent_methods);
-                std_ctx.trait_impl_methods = std::mem::take(&mut self.trait_impl_methods);
-                std_ctx.all_trait_impl_methods = std::mem::take(&mut self.all_trait_impl_methods);
-                std_ctx.trait_impls_by_pair = std::mem::take(&mut self.trait_impls_by_pair);
-                std_ctx.duplicate_inherent_methods = std::mem::take(&mut self.duplicate_inherent_methods);
-                std_ctx.enum_variant_ids = std::mem::take(&mut self.enum_variant_ids);
-                std_ctx.enum_arity = std::mem::take(&mut self.enum_arity);
-                std_ctx.locals = std::mem::take(&mut self.locals);
-                std_ctx.array_const_params = std::mem::take(&mut self.array_const_params);
-                std_ctx.array_const_exprs = std::mem::take(&mut self.array_const_exprs);
-                std_ctx.const_generic_args = std::mem::take(&mut self.const_generic_args);
-                std_ctx.next_hir_id = self.next_hir_id;
-                std_ctx.has_local_std_mod = true;
-
-                std_ctx.register_top_level(&parsed.module);
-                let mut exports = HashMap::new();
-                for info in &std_ctx.defs[def_start..] {
-                    if info.vis.is_pub() && std_ctx.symbols.get(&info.name) == Some(&info.id) {
-                        exports.insert(info.name.clone(), info.id);
-                    }
-                }
-                std_ctx.lower_all(&parsed.module);
-                // Prefix free stdlib function names to prevent VM/LLVM collisions with user helpers.
-                for (&did, hfn) in &mut std_ctx.fns {
-                    // Trait bounds are consumed after this module's private
-                    // symbol table goes away. Keep their defining scope even
-                    // when the user imports only one free function.
-                    if did.0 as usize >= def_start {
-                        for bound in hfn.generics.iter_mut().flat_map(|gp| &mut gp.bounds) {
-                            if let Some(&id) = std_ctx.symbols.get(bound) {
-                                if std_ctx.traits.contains_key(&id) {
-                                    *bound = format!("std.{mod_name}.{bound}");
-                                    self.symbols.insert(bound.clone(), id);
-                                }
-                            }
-                        }
-                    }
-                    if did.0 as usize >= def_start
-                        && hfn.owner.is_none()
-                        && hfn.trait_id.is_none()
-                    {
-                        let mangled = format!("std__{mod_name}__{}", hfn.name);
-                        hfn.name.clone_from(&mangled);
-                        if let Some(info) = std_ctx.defs.get_mut(did.0 as usize) {
-                            info.name = mangled;
-                        }
-                    }
-                }
-
-                self.defs = std_ctx.defs;
-                self.items = std_ctx.items;
-                self.structs = std_ctx.structs;
-                self.enums = std_ctx.enums;
-                self.fns = std_ctx.fns;
-                self.traits = std_ctx.traits;
-                self.impls = std_ctx.impls;
-                self.capabilities = std_ctx.capabilities;
-                self.type_aliases = std_ctx.type_aliases;
-                self.consts = std_ctx.consts;
-                self.inherent_methods = std_ctx.inherent_methods;
-                self.trait_impl_methods = std_ctx.trait_impl_methods;
-                self.all_trait_impl_methods = std_ctx.all_trait_impl_methods;
-                self.trait_impls_by_pair = std_ctx.trait_impls_by_pair;
-                self.duplicate_inherent_methods = std_ctx.duplicate_inherent_methods;
-                self.enum_variant_ids = std_ctx.enum_variant_ids;
-                self.enum_arity = std_ctx.enum_arity;
-                self.locals = std_ctx.locals;
-                self.array_const_params = std_ctx.array_const_params;
-                self.array_const_exprs = std_ctx.array_const_exprs;
-                self.const_generic_args = std_ctx.const_generic_args;
-                self.next_hir_id = std_ctx.next_hir_id;
-                self.has_shader_operations |= std_ctx.has_shader_operations;
-                self.has_secrets |= std_ctx.has_secrets;
-                self.diagnostics.extend(std_ctx.diagnostics.into_vec());
-                Some(exports)
-            });
-            let Some(exports) = exports.as_ref() else {
+            let Some(exports) = self.load_std_module_into(
+                &mod_name,
+                span.file,
+                span,
+                width,
+                true,
+                &mut loaded,
+                &mut pending_methods,
+            ) else {
                 continue;
             };
             match target {
@@ -1498,6 +1585,32 @@ impl<'a> LowerCtx<'a> {
                         }
                     }
                 }
+            }
+        }
+
+        if self.is_std_source {
+            return;
+        }
+        let file = module
+            .items
+            .first()
+            .map(|i| i.span.file)
+            .unwrap_or(slime_diagnostics::FileId(0));
+        let mut seen_methods = std::collections::HashSet::new();
+        while let Some(method) = pending_methods.pop() {
+            if !seen_methods.insert(method.clone()) {
+                continue;
+            }
+            for &mod_name in slime_diagnostics::builtins::std_modules_for_method(&method) {
+                let _ = self.load_std_module_into(
+                    mod_name,
+                    file,
+                    Span::new(file, 0, 0),
+                    width,
+                    false,
+                    &mut loaded,
+                    &mut pending_methods,
+                );
             }
         }
     }
@@ -1574,16 +1687,33 @@ impl<'a> LowerCtx<'a> {
                     }
                 }
                 ItemKind::Impl(imp) => {
-                    let declared = match &imp.target.kind {
+                    let (declared, builtin_target, builtin_name) = match &imp.target.kind {
                         TypeKind::Path(p) => {
                             let path: Vec<_> = p.segments.iter().map(|s| s.ident.name.clone()).collect();
                             match self.resolve_type_path(&path, p.span) {
-                                Resolution::Def(id) => Some(id),
-                                _ => None,
+                                Resolution::Def(id) => (Some(id), None, None),
+                                Resolution::Builtin(sym) if imp.trait_ref.is_none() => {
+                                    (None, Some(sym), Some(path.join(".")))
+                                }
+                                _ => (None, None, None),
                             }
                         }
-                        _ => None,
+                        _ => (None, None, None),
                     };
+                    if let (Some(_), Some(bname)) = (builtin_target, builtin_name.as_deref()) {
+                        if !self.is_std_source {
+                            self.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "cannot define inherent `impl` on built-in type `{bname}`"
+                                ))
+                                .with_code("E0316")
+                                .with_primary(
+                                    imp.target.span,
+                                    "only `std/` may attach inherent methods to built-in types",
+                                ),
+                            );
+                        }
+                    }
                     let target_def = declared.map(|id| self.constructor_def(id));
                     let trait_id = imp.trait_ref.as_ref().and_then(|tr| match &tr.kind {
                         TypeKind::Path(p) => p
@@ -1610,7 +1740,27 @@ impl<'a> LowerCtx<'a> {
                                 ii.span,
                                 hash_item(ii),
                             );
-                            if let Some(owner) = declared {
+                            if let Some(sym) = builtin_target.filter(|_| self.is_std_source) {
+                                if let Some(prev_mid) = self
+                                    .builtin_inherent_methods
+                                    .insert((sym, f.name.name.clone()), mid)
+                                {
+                                    let prev_span = self
+                                        .defs
+                                        .get(prev_mid.0 as usize)
+                                        .map(|d| d.span)
+                                        .unwrap_or(ii.span);
+                                    self.diagnostics.push(
+                                        Diagnostic::error(format!(
+                                            "conflicting built-in inherent method `{}` in `std/`",
+                                            f.name.name
+                                        ))
+                                        .with_code("E0316")
+                                        .with_primary(ii.span, "duplicate method definition here")
+                                        .with_secondary(prev_span, "first method definition here"),
+                                    );
+                                }
+                            } else if let Some(owner) = declared {
                                 let tdef = self.method_owner(owner, trait_id, f);
                                 // Two declarations on the same alias conflict
                                 // even if only one takes a receiver.
@@ -1666,6 +1816,30 @@ impl<'a> LowerCtx<'a> {
         for (item_idx, item) in module.items.iter().enumerate() {
             match &item.kind {
                 ItemKind::Mod(m) => {
+                    if let Some(items) = &m.body {
+                        for sub in items {
+                            if let ItemKind::Impl(imp) = &sub.kind {
+                                if imp.trait_ref.is_none() {
+                                    if let TypeKind::Path(p) = &imp.target.kind {
+                                        let path: Vec<_> = p.segments.iter().map(|s| s.ident.name.clone()).collect();
+                                        if matches!(self.resolve_type_path(&path, p.span), Resolution::Builtin(_)) {
+                                            self.diagnostics.push(
+                                                Diagnostic::error(format!(
+                                                    "cannot define inherent `impl` on built-in type `{}`",
+                                                    path.join(".")
+                                                ))
+                                                .with_code("E0316")
+                                                .with_primary(
+                                                    imp.target.span,
+                                                    "only `std/` may attach inherent methods to built-in types",
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if let Some(&id) = self.symbols.get(&m.name.name) {
                         self.items.push(HirItem::Mod(id));
                     }
@@ -1750,7 +1924,7 @@ impl<'a> LowerCtx<'a> {
                     if let Some(&def_id) = self.symbols.get(&f.name.name) {
                         let attrs = self.def_attrs(def_id);
                         let hir_fn =
-                            self.lower_fn(def_id, f, item.vis, attrs, None, None, &[], item.span);
+                            self.lower_fn(def_id, f, item.vis, attrs, None, None, None, &[], item.span);
                         self.fns.insert(def_id, hir_fn);
                         self.items.push(HirItem::Fn(def_id));
                     }
@@ -1780,6 +1954,7 @@ impl<'a> LowerCtx<'a> {
                                         f,
                                         ti.vis,
                                         mattrs,
+                                        None,
                                         None,
                                         Some(def_id),
                                         &generics,
@@ -1811,12 +1986,16 @@ impl<'a> LowerCtx<'a> {
                     apply_where_clause(&mut impl_generics, imp.where_clause.as_ref());
                     self.type_param_scopes.push(tp_map);
                     let target = self.lower_type(&imp.target);
-                    let declared = match &target.kind {
+                    let (declared, builtin_owner) = match &target.kind {
                         HirTypeKind::Named {
                             res: Resolution::Def(d),
                             ..
-                        } => Some(*d),
-                        _ => None,
+                        } => (Some(*d), None),
+                        HirTypeKind::Named {
+                            res: Resolution::Builtin(sym),
+                            ..
+                        } if imp.trait_ref.is_none() && self.is_std_source => (None, Some(*sym)),
+                        _ => (None, None),
                     };
                     let target_def = declared.map(|id| self.constructor_def(id));
                     let trait_id = imp.trait_ref.as_ref().and_then(|tr| {
@@ -1830,6 +2009,8 @@ impl<'a> LowerCtx<'a> {
                         }
                     });
                     self.self_type_stack.push(declared);
+                    self.self_builtin_target
+                        .push(builtin_owner.map(|_| imp.target.clone()));
 
                     let mids = impl_method_ids
                         .get(impl_cursor)
@@ -1849,6 +2030,7 @@ impl<'a> LowerCtx<'a> {
                                     ii.vis,
                                     mattrs,
                                     declared.map(|owner| self.method_owner(owner, trait_id, f)),
+                                    builtin_owner,
                                     trait_id,
                                     &impl_generics,
                                     ii.span,
@@ -1859,6 +2041,7 @@ impl<'a> LowerCtx<'a> {
                         }
                     }
 
+                    self.self_builtin_target.pop();
                     self.self_type_stack.pop();
                     self.type_param_scopes.pop();
                     let impl_idx = self.impls.len();
@@ -1891,6 +2074,7 @@ impl<'a> LowerCtx<'a> {
                                     f,
                                     ci.vis,
                                     attrs,
+                                    None,
                                     None,
                                     None,
                                     &[],
@@ -1932,6 +2116,7 @@ impl<'a> LowerCtx<'a> {
                                     f,
                                     item.vis,
                                     attrs,
+                                    None,
                                     None,
                                     None,
                                     &[],
@@ -2116,6 +2301,7 @@ impl<'a> LowerCtx<'a> {
         vis: slime_syntax::ast::Visibility,
         attrs: ValidatedAttrs,
         owner: Option<DefId>,
+        builtin_owner: Option<BuiltinSym>,
         trait_id: Option<DefId>,
         impl_generics: &[HirGenericParam],
         span: Span,
@@ -2134,7 +2320,18 @@ impl<'a> LowerCtx<'a> {
         for p in &f.params {
             let pattrs = crate::attrs::validate_param_attrs(&p.attrs, &mut self.diagnostics);
             self.has_shader_operations |= pattrs.binding.is_some();
-            let ty = p.ty.as_ref().map(|t| self.lower_type_at(t, true));
+            let ty = p
+                .ty
+                .as_ref()
+                .map(|t| self.lower_type_at(t, true))
+                .or_else(|| {
+                    if p.is_self && builtin_owner.is_some() {
+                        let target_ast = self.self_builtin_target.last()?.clone()?;
+                        Some(self.lower_type_at(&target_ast, true))
+                    } else {
+                        None
+                    }
+                });
             let local = self.alloc_local(
                 p.name.name.clone(),
                 p.mode == ParamMode::Mut
@@ -2212,6 +2409,7 @@ impl<'a> LowerCtx<'a> {
             return_from,
             needs,
             owner,
+            builtin_owner,
             trait_id,
             body,
             span,
@@ -2437,6 +2635,23 @@ impl<'a> LowerCtx<'a> {
             TypeKind::Path(path) => {
                 let segments: Vec<String> =
                     path.segments.iter().map(|s| s.ident.name.clone()).collect();
+                if segments.len() == 1
+                    && segments[0] == "Self"
+                    && path.segments[0].generics.is_empty()
+                    && !self.in_self_builtin_expansion
+                {
+                    if let Some(target_ast) = self.self_builtin_target.last().and_then(|t| t.clone()) {
+                        self.in_self_builtin_expansion = true;
+                        let expanded = self.lower_type_at(&target_ast, parameter);
+                        self.in_self_builtin_expansion = false;
+                        return HirType {
+                            id,
+                            kind: expanded.kind,
+                            attrs: expanded.attrs,
+                            span: ty.span,
+                        };
+                    }
+                }
                 let res = if segments.len() == 1
                     && path.segments[0].generics.len() == 1
                     && segments[0] == "mut"
@@ -2847,7 +3062,7 @@ impl<'a> LowerCtx<'a> {
             ItemKind::Fn(f) => {
                 let attrs = self.def_attrs(did);
                 let mut function =
-                    self.lower_fn(did, f, item.vis, attrs, None, None, &[], item.span);
+                    self.lower_fn(did, f, item.vis, attrs, None, None, None, &[], item.span);
                 function.name = self.defs[did.0 as usize].name.clone();
                 self.fns.insert(did, function);
                 self.items.push(HirItem::Fn(did));
@@ -3616,6 +3831,7 @@ impl<'a> LowerCtx<'a> {
             constant_scopes,
             tests: self.tests,
             inherent_methods: self.inherent_methods,
+            builtin_inherent_methods: self.builtin_inherent_methods,
             trait_impl_methods: self.trait_impl_methods,
             all_trait_impl_methods: self.all_trait_impl_methods,
             trait_impls_by_pair: self.trait_impls_by_pair,
@@ -3899,5 +4115,196 @@ fn apply_where_clause(generics: &mut [HirGenericParam], where_clause: Option<&sl
                 }
             }
         }
+    }
+}
+
+fn collect_method_names_in_item(item: &Item, out: &mut std::collections::HashSet<String>) {
+    match &item.kind {
+        ItemKind::Mod(m) => {
+            if let Some(items) = &m.body {
+                for sub in items {
+                    collect_method_names_in_item(sub, out);
+                }
+            }
+        }
+        ItemKind::Fn(f) => {
+            if let Some(body) = &f.body {
+                collect_method_names_in_block(body, out);
+            }
+        }
+        ItemKind::Impl(imp) => {
+            for sub in &imp.items {
+                collect_method_names_in_item(sub, out);
+            }
+        }
+        ItemKind::Trait(tr) => {
+            for sub in &tr.items {
+                collect_method_names_in_item(sub, out);
+            }
+        }
+        ItemKind::Const(c) => {
+            if let Some(val) = &c.value {
+                collect_method_names_in_expr(val, out);
+            }
+        }
+        ItemKind::Test(t) => collect_method_names_in_block(&t.body, out),
+        ItemKind::Use(_)
+        | ItemKind::Struct(_)
+        | ItemKind::Enum(_)
+        | ItemKind::Capability(_)
+        | ItemKind::TypeAlias(_)
+        | ItemKind::Extern(_)
+        | ItemKind::Error(_) => {}
+    }
+}
+
+fn collect_method_names_in_block(block: &Block, out: &mut std::collections::HashSet<String>) {
+    for stmt in &block.stmts {
+        match &stmt.kind {
+            StmtKind::Let { init, else_branch, .. } => {
+                collect_method_names_in_expr(init, out);
+                if let Some(eb) = else_branch {
+                    collect_method_names_in_block(eb, out);
+                }
+            }
+            StmtKind::Assign { target, value, .. } => {
+                collect_method_names_in_expr(target, out);
+                collect_method_names_in_expr(value, out);
+            }
+            StmtKind::Expr { expr, .. } => collect_method_names_in_expr(expr, out),
+            StmtKind::Item(item) => collect_method_names_in_item(item, out),
+            StmtKind::WorkgroupVar { .. } | StmtKind::Empty => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        collect_method_names_in_expr(tail, out);
+    }
+}
+
+fn collect_method_names_in_expr(expr: &Expr, out: &mut std::collections::HashSet<String>) {
+    match &expr.kind {
+        ExprKind::MethodCall { base, method, args, .. } => {
+            out.insert(method.name.clone());
+            collect_method_names_in_expr(base, out);
+            for a in args {
+                collect_method_names_in_expr(&a.value, out);
+            }
+        }
+        ExprKind::Call { callee, args, .. } => {
+            collect_method_names_in_expr(callee, out);
+            for a in args {
+                collect_method_names_in_expr(&a.value, out);
+            }
+        }
+        ExprKind::EnumShorthand { args: Some(args), .. } => {
+            for a in args {
+                collect_method_names_in_expr(&a.value, out);
+            }
+        }
+        ExprKind::Tuple(es) | ExprKind::Array(es) => {
+            for e in es {
+                collect_method_names_in_expr(e, out);
+            }
+        }
+        ExprKind::ArrayRepeat { value, count } => {
+            collect_method_names_in_expr(value, out);
+            collect_method_names_in_expr(count, out);
+        }
+        ExprKind::MapLit(entries) => {
+            for e in entries {
+                collect_method_names_in_expr(&e.key, out);
+                collect_method_names_in_expr(&e.value, out);
+            }
+        }
+        ExprKind::StructLit { fields, rest, .. } => {
+            for f in fields {
+                if let Some(v) = &f.value {
+                    collect_method_names_in_expr(v, out);
+                }
+            }
+            if let Some(r) = rest {
+                collect_method_names_in_expr(r, out);
+            }
+        }
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Try { expr: inner }
+        | ExprKind::Field { base: inner, .. }
+        | ExprKind::FieldProject { base: inner, .. }
+        | ExprKind::TypeApply { expr: inner, .. } => collect_method_names_in_expr(inner, out),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            collect_method_names_in_expr(lhs, out);
+            collect_method_names_in_expr(rhs, out);
+        }
+        ExprKind::Range { start, end, .. } => {
+            if let Some(s) = start {
+                collect_method_names_in_expr(s, out);
+            }
+            if let Some(e) = end {
+                collect_method_names_in_expr(e, out);
+            }
+        }
+        ExprKind::Index { base, index } => {
+            collect_method_names_in_expr(base, out);
+            collect_method_names_in_expr(index, out);
+        }
+        ExprKind::Block(b) | ExprKind::Loop { body: b } | ExprKind::ComptimeFor { body: b, .. } => {
+            collect_method_names_in_block(b, out);
+        }
+        ExprKind::If { cond, then_branch, else_branch, .. } => {
+            collect_method_names_in_expr(cond, out);
+            collect_method_names_in_block(then_branch, out);
+            match else_branch {
+                Some(slime_syntax::ast::ElseBranch::Block(b)) => collect_method_names_in_block(b, out),
+                Some(slime_syntax::ast::ElseBranch::If(e)) => collect_method_names_in_expr(e, out),
+                None => {}
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            collect_method_names_in_expr(scrutinee, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_method_names_in_expr(g, out);
+                }
+                collect_method_names_in_expr(&arm.body, out);
+            }
+        }
+        ExprKind::For { iter, body, .. } => {
+            collect_method_names_in_expr(iter, out);
+            collect_method_names_in_block(body, out);
+        }
+        ExprKind::While { cond, body, .. } => {
+            collect_method_names_in_expr(cond, out);
+            collect_method_names_in_block(body, out);
+        }
+        ExprKind::Break { value } | ExprKind::Return { value } => {
+            if let Some(v) = value {
+                collect_method_names_in_expr(v, out);
+            }
+        }
+        ExprKind::Assert { cond, message } => {
+            collect_method_names_in_expr(cond, out);
+            if let Some(m) = message {
+                collect_method_names_in_expr(m, out);
+            }
+        }
+        ExprKind::Closure { body, .. } => collect_method_names_in_expr(body, out),
+        ExprKind::Provide { providers, body } => {
+            for p in providers {
+                collect_method_names_in_expr(p, out);
+            }
+            collect_method_names_in_block(body, out);
+        }
+        ExprKind::FormatString { parts } => {
+            for p in parts {
+                if let slime_syntax::ast::FormatPart::Expr { expr, .. } = p {
+                    collect_method_names_in_expr(expr, out);
+                }
+            }
+        }
+        ExprKind::Literal(_)
+        | ExprKind::Path(_)
+        | ExprKind::EnumShorthand { args: None, .. }
+        | ExprKind::Continue
+        | ExprKind::Error => {}
     }
 }

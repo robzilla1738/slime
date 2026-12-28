@@ -99,7 +99,7 @@ impl MirLowerCtx<'_> {
                     rvalue: Rvalue::StaticBytes(value.as_bytes().to_vec()),
                     span,
                 });
-                self.require_equal(bc, place, Place::local(id), ty, fail, span);
+                self.require_equal(bc, place, Place::local(id), ty, Some(&Ty::Str), fail, span);
             }
             P::Literal { lit, negated } => {
                 let value = self.lower_literal(lit, pat.id, pat.span, *negated);
@@ -385,6 +385,7 @@ impl MirLowerCtx<'_> {
         l: Operand,
         r: Operand,
         ty: &Type,
+        chk_ty: Option<&Ty>,
         equal: bool,
         span: MirSpan,
     ) -> Operand {
@@ -397,7 +398,7 @@ impl MirLowerCtx<'_> {
         let fail = bc.func.add_block();
         let join = bc.func.add_block();
         let result = bc.new_temp(Type::Bool, span);
-        self.require_equal(bc, lhs, rhs, ty, fail, span);
+        self.require_equal(bc, lhs, rhs, ty, chk_ty, fail, span);
         for (block, value) in [(bc.cur_block, equal), (fail, !equal)] {
             bc.cur_block = block;
             bc.emit(Statement::Assign {
@@ -417,9 +418,14 @@ impl MirLowerCtx<'_> {
         l: Place,
         r: Place,
         ty: &Type,
+        chk_ty: Option<&Ty>,
         fail: BlockId,
         span: MirSpan,
     ) {
+        let chk_ty = match chk_ty {
+            Some(Ty::View(inner) | Ty::MutView(inner)) => Some(inner.as_ref()),
+            other => other,
+        };
         match ty {
             Type::Enum(id) => {
                 let left = bc.value(Type::U32, Rvalue::EnumTag(l.clone()), span);
@@ -440,11 +446,19 @@ impl MirLowerCtx<'_> {
                     targets.push((i as u64, bc.cur_block));
                     for (j, t) in v.payload.iter().enumerate() {
                         let project = |p: Place| p.downcast(i as u32).field(j as u32);
+                        let payload_chk = match chk_ty {
+                            Some(Ty::Option(inner)) if j == 0 => Some(inner.as_ref()),
+                            Some(Ty::Result(ok, err)) if j == 0 => {
+                                Some(if i == 0 { ok.as_ref() } else { err.as_ref() })
+                            }
+                            _ => None,
+                        };
                         self.require_equal(
                             bc,
                             project(l.clone()),
                             project(r.clone()),
                             t,
+                            payload_chk,
                             fail,
                             span,
                         );
@@ -465,9 +479,32 @@ impl MirLowerCtx<'_> {
                 let lhs = Place::local(self.buffer_view(bc, l, false, span));
                 let rhs = Place::local(self.buffer_view(bc, r, false, span));
                 let view_ty = self.place_ty(&bc.func, &lhs);
-                self.require_equal(bc, lhs, rhs, &view_ty, fail, span);
+                self.require_equal(bc, lhs, rhs, &view_ty, chk_ty, fail, span);
             }
             Type::Array(elem, _) | Type::Slice { elem, .. } => {
+                // Narrow byte slices (`str`, `String`, `[u8]`) projected from aggregates
+                // lose `narrow_views` on the root local, so bind them to byte-typed temps.
+                let is_byte_slice = matches!(ty, Type::Slice { .. })
+                    && matches!(chk_ty, Some(Ty::Str | Ty::String))
+                    || matches!(chk_ty, Some(Ty::Slice(e)) if matches!(e.as_ref(), Ty::Int(IntTy::U8)));
+                let (l, r) = if is_byte_slice {
+                    let bind = |bc: &mut BodyCtx, p: Place| {
+                        if p.is_plain_local() && bc.func.narrow_views.get(&p.local) == Some(&8) {
+                            return p;
+                        }
+                        let tmp = bc.new_temp(ty.clone(), span);
+                        bc.func.narrow_views.insert(tmp, 8);
+                        bc.emit(Statement::Assign {
+                            place: Place::local(tmp),
+                            rvalue: Rvalue::Use(Operand::Copy(p)),
+                            span,
+                        });
+                        Place::local(tmp)
+                    };
+                    (bind(bc, l), bind(bc, r))
+                } else {
+                    (l, r)
+                };
                 let length = match ty {
                     Type::Array(_, len) => Operand::Const(ConstValue::U32(*len)),
                     _ => {
@@ -491,7 +528,11 @@ impl MirLowerCtx<'_> {
                     done,
                     span,
                 );
-                self.require_equal(bc, l.index(index), r.index(index), elem, fail, span);
+                let elem_chk = match chk_ty {
+                    Some(Ty::Array(e, _) | Ty::Slice(e) | Ty::VecList(e)) => Some(e.as_ref()),
+                    _ => None,
+                };
+                self.require_equal(bc, l.index(index), r.index(index), elem, elem_chk, fail, span);
                 bc.emit(Statement::Assign {
                     place: Place::local(index),
                     rvalue: Rvalue::BinaryOp {
@@ -513,6 +554,7 @@ impl MirLowerCtx<'_> {
                         l.clone().field(i as u32),
                         r.clone().field(i as u32),
                         &f.ty,
+                        None,
                         fail,
                         span,
                     );
@@ -520,11 +562,16 @@ impl MirLowerCtx<'_> {
             }
             Type::Tuple(types) => {
                 for (i, t) in types.iter().enumerate() {
+                    let elem_chk = match chk_ty {
+                        Some(Ty::Tuple(ts)) => ts.get(i),
+                        _ => None,
+                    };
                     self.require_equal(
                         bc,
                         l.clone().field(i as u32),
                         r.clone().field(i as u32),
                         t,
+                        elem_chk,
                         fail,
                         span,
                     );

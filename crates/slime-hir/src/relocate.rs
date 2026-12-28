@@ -84,6 +84,7 @@ impl Relocator<'_> {
             return_from,
             needs: _,
             owner,
+            builtin_owner: _,
             trait_id,
             body,
             span,

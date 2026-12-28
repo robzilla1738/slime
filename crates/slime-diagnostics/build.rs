@@ -78,6 +78,7 @@ struct BuiltinRow {
     example: String,
     targets: Vec<String>,
     doc: String,
+    std_mod: String,
     op_id: u32,
 }
 
@@ -380,6 +381,7 @@ fn validate_and_collect_rows(parsed: &ParsedContract) -> Vec<BuiltinRow> {
             example,
             targets,
             doc: String::new(),
+            std_mod: String::new(),
             op_id,
         });
     }
@@ -463,6 +465,11 @@ fn validate_and_collect_rows(parsed: &ParsedContract) -> Vec<BuiltinRow> {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
+        let std_mod = item
+            .get("std_mod")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
 
         for receiver in receivers {
             let expand = |s: &str| s.replace("{R}", &receiver);
@@ -487,6 +494,7 @@ fn validate_and_collect_rows(parsed: &ParsedContract) -> Vec<BuiltinRow> {
                 cap: cap.clone(),
                 targets: targets.clone(),
                 doc: doc.clone(),
+                std_mod: std_mod.clone(),
                 op_id: 0,
             });
         }
@@ -527,7 +535,7 @@ fn generate_code(parsed: &ParsedContract, rows: &[BuiltinRow]) -> String {
         };
         let _ = writeln!(
             out,
-            "    BuiltinEntry {{ receiver: {}, method: {}, kind: {kind_variant}, signature: {}, params: {}, returns: {}, min_args: {}, max_args: {}, type_arity: {}, mutates: {}, consumes: {}, cap: {}, example: {}, targets: {}, doc: {}, op_id: {} }},",
+            "    BuiltinEntry {{ receiver: {}, method: {}, kind: {kind_variant}, signature: {}, params: {}, returns: {}, min_args: {}, max_args: {}, type_arity: {}, mutates: {}, consumes: {}, cap: {}, example: {}, targets: {}, doc: {}, std_mod: {}, op_id: {} }},",
             rust_str(&row.receiver),
             rust_str(&row.method),
             rust_str(&row.signature),
@@ -542,12 +550,14 @@ fn generate_code(parsed: &ParsedContract, rows: &[BuiltinRow]) -> String {
             rust_str(&row.example),
             rust_str_slice(&row.targets),
             rust_str(&row.doc),
+            rust_str(&row.std_mod),
             row.op_id,
         );
     }
     out.push_str("];\n\n");
 
     let mut methods_by_type: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut std_mods_by_method: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     let mut mutating_methods = BTreeSet::new();
     let mut consuming_handle_methods = BTreeSet::new();
     let mut cap_methods: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -557,6 +567,12 @@ fn generate_code(parsed: &ParsedContract, rows: &[BuiltinRow]) -> String {
             if !list.contains(&row.method.as_str()) {
                 list.push(row.method.as_str());
             }
+        }
+        if !row.std_mod.is_empty() && row.kind == "method" {
+            std_mods_by_method
+                .entry(row.method.as_str())
+                .or_default()
+                .insert(row.std_mod.as_str());
         }
         if row.mutates && row.kind != "cap" && row.kind != "static" {
             mutating_methods.insert(row.method.as_str());
@@ -585,6 +601,22 @@ fn generate_code(parsed: &ParsedContract, rows: &[BuiltinRow]) -> String {
     }
     out.push_str("        _ => &[],\n");
     out.push_str("    }\n}\n\n");
+    out.push_str("/// Returns embedded `std/` module names defining built-in inherent methods named `method`.\n");
+    out.push_str("pub fn std_modules_for_method(method: &str) -> &'static [&'static str] {\n");
+    if std_mods_by_method.is_empty() {
+        out.push_str("    let _ = method;\n    &[]\n}\n\n");
+    } else {
+        out.push_str("    match method {\n");
+        for (method, mods) in &std_mods_by_method {
+            let joined = mods
+                .iter()
+                .map(|m| rust_str(m))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(out, "        {} => &[{joined}],", rust_str(method));
+        }
+        out.push_str("        _ => &[],\n    }\n}\n\n");
+    }
 
     out.push_str("/// Generated handle specifications from `[handles.*]`.\n");
     out.push_str("pub const BUILTIN_HANDLES: &[HandleSpec] = &[\n");

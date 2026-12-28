@@ -2013,6 +2013,102 @@ example = "let s: Option<String> = Some(String.from(\"hi\"))\nassert s.as_view()
 targets = ["vm", "jit", "native", "wasm"]
 doc = "Borrows the inner value as Option<view T>."
 
+[[builtins]]
+receiver = "Option"
+method = "map"
+kind = "method"
+signature = "Option<T>.map<U>(self, f: fn(T) -> U) -> Option<U>"
+params = ["Fn(T)->U"]
+returns = "Option<U>"
+example = "let a: Option<i32> = Some(3)\nassert a.map(|x| x + 2) == Some(5)"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Transforms the contained Some value with f."
+std_mod = "option"
+
+[[builtins]]
+receiver = "Option"
+method = "and_then"
+kind = "method"
+signature = "Option<T>.and_then<U>(self, f: fn(T) -> Option<U>) -> Option<U>"
+params = ["Fn(T)->Option<U>"]
+returns = "Option<U>"
+example = "let a: Option<i32> = Some(3)\nassert a.and_then(|x| Some(x * 2)) == Some(6)"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Calls f on Some and flattens the returned Option."
+std_mod = "option"
+
+[[builtins]]
+receiver = "Option"
+method = "unwrap_or_else"
+kind = "method"
+signature = "Option<T>.unwrap_or_else(self, f: fn() -> T) -> T"
+params = ["Fn()->T"]
+returns = "T"
+example = "let a: Option<i32> = None\nassert a.unwrap_or_else(|| 9) == 9"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns the contained value or computes a fallback with f."
+std_mod = "option"
+
+[[builtins]]
+receiver = "Option"
+method = "ok_or"
+kind = "method"
+signature = "Option<T>.ok_or<E>(self, err: E) -> Result<T, E>"
+params = ["E"]
+returns = "Result<T, E>"
+example = "let a: Option<i32> = Some(5)\nassert a.ok_or(1).is_ok()"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Converts Some(v) to Ok(v) and None to Err(err)."
+std_mod = "option"
+
+[[builtins]]
+receiver = "Option"
+method = "ok_or_else"
+kind = "method"
+signature = "Option<T>.ok_or_else<E>(self, f: fn() -> E) -> Result<T, E>"
+params = ["Fn()->E"]
+returns = "Result<T, E>"
+example = "let a: Option<i32> = None\nassert a.ok_or_else(|| 7).is_err()"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Converts Some(v) to Ok(v) and None to Err(f())."
+std_mod = "option"
+
+[[builtins]]
+receiver = "Option"
+method = "filter"
+kind = "method"
+signature = "Option<T>.filter(self, pred: fn(T) -> bool) -> Option<T>"
+params = ["Fn(T)->Bool"]
+returns = "Option<T>"
+example = "let a: Option<i32> = Some(4)\nassert a.filter(|x| x > 2) == Some(4)"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns None if pred returns false for the contained value."
+std_mod = "option"
+
+[[builtins]]
+receiver = "Option"
+method = "or"
+kind = "method"
+signature = "Option<T>.or(self, other: Option<T>) -> Option<T>"
+params = ["Option<T>"]
+returns = "Option<T>"
+example = "let a: Option<i32> = None\nassert a.or(Some(8)) == Some(8)"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns self if Some, otherwise returns other."
+std_mod = "option"
+
+[[builtins]]
+receiver = "Option"
+method = "or_else"
+kind = "method"
+signature = "Option<T>.or_else(self, f: fn() -> Option<T>) -> Option<T>"
+params = ["Fn()->Option<T>"]
+returns = "Option<T>"
+example = "let a: Option<i32> = None\nassert a.or_else(|| Some(8)) == Some(8)"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns self if Some, otherwise calls f."
+std_mod = "option"
+
 # ============================================================================
 # BUILT-IN CAPABILITY METADATA (replaces BUILTIN_CAP_SPECS in slime-check)
 # ============================================================================
@@ -2208,6 +2304,78 @@ returns = "T"
 example = "let a: Result<i32, str> = Ok(4)\nlet b: Result<i32, str> = Err(\"x\")\nassert a.unwrap_or(9) == 4\nassert b.unwrap_or(9) == 9"
 targets = ["vm", "jit", "native", "wasm"]
 doc = "Returns the Ok value or default when Err."
+
+[[builtins]]
+receiver = "Result"
+method = "map"
+kind = "method"
+signature = "Result<T, E>.map<U>(self, f: fn(T) -> U) -> Result<U, E>"
+params = ["Fn(T)->U"]
+returns = "Result<U, E>"
+example = "let a: Result<i32, i32> = Ok(4)\nassert a.map(|x| x + 3).unwrap() == 7"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Transforms the Ok value with f, leaving Err unchanged."
+std_mod = "result"
+
+[[builtins]]
+receiver = "Result"
+method = "map_err"
+kind = "method"
+signature = "Result<T, E>.map_err<F>(self, f: fn(E) -> F) -> Result<T, F>"
+params = ["Fn(E)->F"]
+returns = "Result<T, F>"
+example = "let a: Result<i32, i32> = Err(2)\nassert a.map_err(|e| e * 5).err() == Some(10)"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Transforms the Err value with f, leaving Ok unchanged."
+std_mod = "result"
+
+[[builtins]]
+receiver = "Result"
+method = "and_then"
+kind = "method"
+signature = "Result<T, E>.and_then<U>(self, f: fn(T) -> Result<U, E>) -> Result<U, E>"
+params = ["Fn(T)->Result<U, E>"]
+returns = "Result<U, E>"
+example = "let a: Result<i32, i32> = Ok(4)\nassert a.and_then(|x| Ok(x * 2)).unwrap() == 8"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Calls f on Ok and flattens the returned Result."
+std_mod = "result"
+
+[[builtins]]
+receiver = "Result"
+method = "unwrap_or_else"
+kind = "method"
+signature = "Result<T, E>.unwrap_or_else(self, f: fn(E) -> T) -> T"
+params = ["Fn(E)->T"]
+returns = "T"
+example = "let a: Result<i32, i32> = Err(3)\nassert a.unwrap_or_else(|e| e + 10) == 13"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns the Ok value or computes a fallback from Err with f."
+std_mod = "result"
+
+[[builtins]]
+receiver = "Result"
+method = "ok"
+kind = "method"
+signature = "Result<T, E>.ok(self) -> Option<T>"
+params = []
+returns = "Option<T>"
+example = "let a: Result<i32, i32> = Ok(9)\nassert a.ok() == Some(9)"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Converts Ok(v) to Some(v) and Err(_) to None."
+std_mod = "result"
+
+[[builtins]]
+receiver = "Result"
+method = "err"
+kind = "method"
+signature = "Result<T, E>.err(self) -> Option<E>"
+params = []
+returns = "Option<E>"
+example = "let a: Result<i32, i32> = Err(9)\nassert a.err() == Some(9)"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Converts Err(e) to Some(e) and Ok(_) to None."
+std_mod = "result"
 
 # --- Vec<T> ---
 
@@ -2407,6 +2575,71 @@ mutates = true
 example = "let mut v: Vec<i32> = Vec.new()\nv.push(1)\nv.push(2)\nv.swap(0usize, 1usize)\nassert v[0] == 2"
 targets = ["vm", "jit", "native", "wasm"]
 doc = "Swaps the elements at indices i and j."
+
+[[builtins]]
+receiver = "Vec"
+method = "reverse"
+kind = "method"
+signature = "Vec<T>.reverse(mut self)"
+params = []
+returns = "Unit"
+mutates = true
+example = "let mut v: Vec<i32> = Vec.new()\nv.push(1)\nv.push(2)\nv.reverse()\nassert v[0] == 2"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Reverses the list elements in place."
+std_mod = "vec"
+
+[[builtins]]
+receiver = "Vec"
+method = "truncate"
+kind = "method"
+signature = "Vec<T>.truncate(mut self, new_len: usize)"
+params = ["Usize"]
+returns = "Unit"
+mutates = true
+example = "let mut v: Vec<i32> = Vec.new()\nv.push(1)\nv.push(2)\nv.truncate(1usize)\nassert v.len() == 1usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Shortens the list to at most new_len elements."
+std_mod = "vec"
+
+[[builtins]]
+receiver = "Vec"
+method = "insert"
+kind = "method"
+signature = "Vec<T>.insert(mut self, index: usize, value: T)"
+params = ["Usize", "T"]
+returns = "Unit"
+mutates = true
+example = "let mut v: Vec<i32> = Vec.new()\nv.push(1)\nv.push(3)\nv.insert(1usize, 2)\nassert v[1] == 2"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Inserts value at index, shifting subsequent elements right."
+std_mod = "vec"
+
+[[builtins]]
+receiver = "Vec"
+method = "extend"
+kind = "method"
+signature = "Vec<T>.extend(mut self, take other: Vec<T>)"
+params = ["Vec<T>"]
+returns = "Unit"
+mutates = true
+example = "let mut a: Vec<i32> = Vec.new()\nlet mut b: Vec<i32> = Vec.new()\nb.push(4)\na.extend(take b)\nassert a.len() == 1usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Appends all elements from other in order."
+std_mod = "vec"
+
+[[builtins]]
+receiver = "Vec"
+method = "drain"
+kind = "method"
+signature = "Vec<T>.drain(mut self, start: usize, end: usize) -> Vec<T>"
+params = ["Usize", "Usize"]
+returns = "Vec<T>"
+mutates = true
+example = "let mut v: Vec<i32> = Vec.new()\nv.push(1)\nv.push(2)\nv.push(3)\nlet d = v.drain(1usize, 2usize)\nassert d.len() == 1usize && v.len() == 2usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Removes and returns elements in start..end."
+std_mod = "vec"
 
 [[builtins]]
 receiver = "Vec"
@@ -2882,6 +3115,91 @@ returns = "Self"
 example = "let s = String.from(\"ok\")\nlet c = s.clone()\nassert c.as_str() == \"ok\""
 targets = ["vm", "jit", "native", "wasm"]
 doc = "Allocates an independent copy of the string."
+
+[[builtins]]
+receivers = ["String", "str"]
+method = "strip_prefix"
+kind = "method"
+signature = "{R}.strip_prefix(self, prefix: str) -> Option<str>"
+params = ["Str"]
+returns = "Option<Str>"
+example = "assert \"hello world\".strip_prefix(\"hello \") == Some(\"world\")"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns the slice after prefix, or None if prefix does not match."
+std_mod = "str"
+
+[[builtins]]
+receivers = ["String", "str"]
+method = "strip_suffix"
+kind = "method"
+signature = "{R}.strip_suffix(self, suffix: str) -> Option<str>"
+params = ["Str"]
+returns = "Option<Str>"
+example = "assert \"file.slime\".strip_suffix(\".slime\") == Some(\"file\")"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns the slice before suffix, or None if suffix does not match."
+std_mod = "str"
+
+[[builtins]]
+receivers = ["String", "str"]
+method = "split_whitespace"
+kind = "method"
+signature = "{R}.split_whitespace(self) -> Vec<String>"
+params = []
+returns = "Vec<String>"
+example = "let parts = \" a  b\\tc \".split_whitespace()\nassert parts.len() == 3usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Splits on ASCII whitespace, skipping empty runs."
+std_mod = "str"
+
+[[builtins]]
+receivers = ["String", "str"]
+method = "to_lowercase"
+kind = "method"
+signature = "{R}.to_lowercase(self) -> String"
+params = []
+returns = "String"
+example = "assert \"AbC\".to_lowercase().as_str() == \"abc\""
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns a new String with ASCII uppercase letters converted to lowercase."
+std_mod = "str"
+
+[[builtins]]
+receivers = ["String", "str"]
+method = "to_uppercase"
+kind = "method"
+signature = "{R}.to_uppercase(self) -> String"
+params = []
+returns = "String"
+example = "assert \"aBc\".to_uppercase().as_str() == \"ABC\""
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns a new String with ASCII lowercase letters converted to uppercase."
+std_mod = "str"
+
+[[builtins]]
+receivers = ["String", "str"]
+method = "repeat"
+kind = "method"
+signature = "{R}.repeat(self, count: usize) -> String"
+params = ["Usize"]
+returns = "String"
+example = "assert \"ha\".repeat(3usize).as_str() == \"hahaha\""
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns a new String containing self repeated count times."
+std_mod = "str"
+
+[[builtins]]
+receiver = "String"
+method = "push_u64_dec"
+kind = "method"
+signature = "String.push_u64_dec(mut self, val: u64)"
+params = ["U64"]
+returns = "Unit"
+mutates = true
+example = "let mut s = String.new()\ns.push_u64_dec(42u64)\nassert s.as_str() == \"42\""
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Appends the base-10 decimal digits of val."
+std_mod = "str"
 
 [[builtins]]
 receivers = ["String", "str"]

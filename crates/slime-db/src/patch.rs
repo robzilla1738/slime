@@ -932,6 +932,7 @@ fn make_error_outcome(
         consts: HashMap::new(),
         tests: Vec::new(),
         inherent_methods: HashMap::new(),
+        builtin_inherent_methods: HashMap::new(),
         trait_impl_methods: HashMap::new(),
         all_trait_impl_methods: HashMap::new(),
         trait_impls_by_pair: HashMap::new(),

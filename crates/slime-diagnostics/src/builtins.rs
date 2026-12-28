@@ -65,6 +65,8 @@ pub struct BuiltinEntry {
     pub targets: &'static [&'static str],
     /// Short one-line description.
     pub doc: &'static str,
+    /// Embedded `std/<mod>.slime` implementing this built-in method, or empty string when lowered directly.
+    pub std_mod: &'static str,
     /// Stable numeric contract trace ID (`0` for non-trace language built-ins).
     pub op_id: u32,
 }

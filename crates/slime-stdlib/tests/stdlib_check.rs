@@ -11,8 +11,8 @@ use std::path::PathBuf;
 
 use slime_check::{check_module, PointerWidth};
 use slime_diagnostics::{render_diagnostics_human, RenderConfig, SourceMap};
-use slime_hir::{lower_module, ModuleId};
-use slime_lower::{compile_to_mir, compile_to_mir_for_target, BuildProfile};
+use slime_hir::{lower_std_module, ModuleId};
+use slime_lower::{compile_to_mir_for_target, lower_to_mir, BuildProfile};
 use slime_stdlib::{get_module, modules_in_layer, StdLayer, ALL_MODULES};
 use slime_syntax::{format_module, parse};
 use slime_vm::{Value, Vm};
@@ -26,7 +26,7 @@ fn repo_std_dir() -> PathBuf {
 
 #[test]
 fn all_std_modules_parse_format_roundtrip_and_type_check() {
-    assert_eq!(ALL_MODULES.len(), 22, "expected 22 std modules");
+    assert_eq!(ALL_MODULES.len(), 27, "expected 27 std modules");
     assert!(get_module("math").is_some());
     assert!(get_module("utf8").is_some());
     assert!(get_module("io").is_some());
@@ -47,8 +47,8 @@ fn all_std_modules_parse_format_roundtrip_and_type_check() {
     assert!(get_module("serde").is_some());
     assert!(get_module("nonexistent").is_none());
 
-    assert_eq!(modules_in_layer(StdLayer::Freestanding).count(), 3);
-    assert_eq!(modules_in_layer(StdLayer::Collections).count(), 4);
+    assert_eq!(modules_in_layer(StdLayer::Freestanding).count(), 6);
+    assert_eq!(modules_in_layer(StdLayer::Collections).count(), 6);
     assert_eq!(modules_in_layer(StdLayer::TextData).count(), 4);
     assert_eq!(modules_in_layer(StdLayer::Domain).count(), 3);
     assert_eq!(modules_in_layer(StdLayer::Simulation).count(), 1);
@@ -81,17 +81,22 @@ fn all_std_modules_parse_format_roundtrip_and_type_check() {
             "csv.slime",
             "http.slime",
             "io.slime",
+            "iter.slime",
             "json.slime",
             "math.slime",
+            "option.slime",
             "physics2d.slime",
             "render.slime",
+            "result.slime",
             "rpc.slime",
             "serde.slime",
             "sim.slime",
             "sql.slime",
             "store.slime",
+            "str.slime",
             "ui.slime",
             "utf8.slime",
+            "vec.slime",
             "verify.slime",
             "wire.slime",
             "ws.slime",
@@ -132,7 +137,7 @@ fn all_std_modules_parse_format_roundtrip_and_type_check() {
         assert_eq!(fmt1, fmt2, "formatter not idempotent on {}", m.path);
 
         // 3. HIR lowering + type/ownership/exclusivity/capability/refinement check.
-        let hir = lower_module(ModuleId(idx as u32), &parsed.module);
+        let hir = lower_std_module(ModuleId(idx as u32), &parsed.module);
         let checked = check_module(&hir);
         let mut all_diags = hir.diagnostics.into_vec();
         all_diags.extend(checked.diagnostics.into_vec());
@@ -328,7 +333,13 @@ fn check_utf8(width: PointerWidth) {
 fn execute_all_bundled_tests() {
     let mut failures = Vec::new();
     for module in ALL_MODULES {
-        let mir = compile_to_mir(module.name, module.source).expect("lower bundled module");
+        let parsed = parse(slime_diagnostics::FileId(0), module.source);
+        assert!(!parsed.diagnostics.has_errors(), "parse {}", module.name);
+        let hir = lower_std_module(ModuleId(0), &parsed.module);
+        assert!(!hir.diagnostics.has_errors(), "lower {}", module.name);
+        let checked = check_module(&hir);
+        assert!(!checked.diagnostics.has_errors(), "check {}", module.name);
+        let mir = lower_to_mir(module.name, &hir, &checked).expect("lower bundled module");
         let tests: Vec<_> = mir.functions.iter().filter(|f| f.name.starts_with("__test_")).collect();
         let expected = module.source.lines().filter(|s| s.trim_start().starts_with("test \"")).count();
         assert!(expected > 0, "no tests in {}", module.name);

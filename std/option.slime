@@ -1,0 +1,91 @@
+//! Built-in inherent methods for `Option<T>`.
+
+impl<T> Option<T> {
+    @no_alloc
+    pub fn map<U>(take self, f: fn(T) -> U) -> Option<U> {
+        match self {
+            Some(v) => Some(f(v)),
+            None => None,
+        }
+    }
+
+    @no_alloc
+    pub fn and_then<U>(take self, f: fn(T) -> Option<U>) -> Option<U> {
+        match self {
+            Some(v) => f(v),
+            None => None,
+        }
+    }
+
+    @no_alloc
+    pub fn unwrap_or_else(take self, f: fn() -> T) -> T {
+        match self {
+            Some(v) => v,
+            None => f(),
+        }
+    }
+
+    @no_alloc
+    pub fn ok_or<E>(take self, err: E) -> Result<T, E> {
+        match self {
+            Some(v) => Ok(v),
+            None => Err(err),
+        }
+    }
+
+    @no_alloc
+    pub fn ok_or_else<E>(take self, f: fn() -> E) -> Result<T, E> {
+        match self {
+            Some(v) => Ok(v),
+            None => Err(f()),
+        }
+    }
+
+    @no_alloc
+    pub fn filter(take self, pred: fn(T) -> bool) -> Option<T> {
+        match self {
+            Some(v) => if pred(v) { Some(v) } else { None },
+            None => None,
+        }
+    }
+
+    @no_alloc
+    pub fn or(take self, other: Option<T>) -> Option<T> {
+        match self {
+            Some(v) => Some(v),
+            None => other,
+        }
+    }
+
+    @no_alloc
+    pub fn or_else(take self, f: fn() -> Option<T>) -> Option<T> {
+        match self {
+            Some(v) => Some(v),
+            None => f(),
+        }
+    }
+}
+
+test "option std combinators" {
+    let a: Option<i32> = Some(10)
+    let b: Option<i32> = None
+    assert a.map(|x| x + 5) == Some(15)
+    assert b.map(|x| x + 5) == None
+    assert a.and_then(|x| if x > 5 { Some(x * 2) } else { None }) == Some(20)
+    assert b.and_then(|x| Some(x * 2)) == None
+    assert a.unwrap_or_else(|| 99) == 10
+    assert b.unwrap_or_else(|| 99) == 99
+    assert a.filter(|x| x > 5) == Some(10)
+    assert a.filter(|x| x > 20) == None
+    assert b.or(Some(7)) == Some(7)
+    assert a.or_else(|| Some(7)) == Some(10)
+    assert b.or_else(|| Some(7)) == Some(7)
+    match a.ok_or(1) {
+        Ok(v) => { assert v == 10 },
+        Err(_) => { assert false },
+    }
+    match b.ok_or_else(|| 42) {
+        Ok(_) => { assert false },
+        Err(e) => { assert e == 42 },
+    }
+}

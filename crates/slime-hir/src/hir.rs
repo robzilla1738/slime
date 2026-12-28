@@ -120,6 +120,8 @@ pub enum BuiltinSym {
     // Built-in generic & collection types
     /// `Range<T>`
     Range,
+    /// `Iter<T>`
+    Iter,
     /// `Option<T>`
     Option,
     /// `Result<T, E>`
@@ -421,6 +423,7 @@ impl BuiltinSym {
             "fma" => Self::Fma,
             "discard" => Self::Discard,
             "Range" => Self::Range,
+            "Iter" => Self::Iter,
             "Option" => Self::Option,
             "Result" => Self::Result,
             "Vec" => Self::Vec,
@@ -690,6 +693,8 @@ pub struct HirModule {
     pub tests: Vec<HirTest>,
     /// Inherent methods indexed by `(target_def_id, method_name) -> fn_def_id`.
     pub inherent_methods: HashMap<(DefId, String), DefId>,
+    /// Inherent methods attached by embedded `std/` modules to built-in types.
+    pub builtin_inherent_methods: HashMap<(BuiltinSym, String), DefId>,
     /// Trait impl methods indexed by `(target_def_id, method_name) -> (trait_def_id, fn_def_id)`.
     pub trait_impl_methods: HashMap<(DefId, String), (DefId, DefId)>,
     /// All trait impl candidates indexed by `(target_def_id, method_name)`
@@ -987,6 +992,8 @@ pub struct HirFn {
     pub needs: Vec<String>,
     /// Owning struct/enum `DefId` if defined inside an `impl` block.
     pub owner: Option<DefId>,
+    /// Owning built-in type if defined inside a `std/` inherent `impl` block.
+    pub builtin_owner: Option<BuiltinSym>,
     /// Owning trait `DefId` if part of a trait or trait `impl`.
     pub trait_id: Option<DefId>,
     /// Optional function body (`None` for extern/trait signatures).

@@ -416,7 +416,7 @@ impl OrderedIndex {
         });
         let kv = ctx.buffer_view(b, Place::local(keys_view).index(idx), false, s);
         let view_ty = text_type();
-        let equal = ctx.aggregate_eq(b, Operand::copy_local(kv), Operand::Copy(view.clone()), &view_ty, true, s);
+        let equal = ctx.aggregate_eq(b, Operand::copy_local(kv), Operand::Copy(view.clone()), &view_ty, Some(&Ty::Str), true, s);
         b.fork(equal, done, advance, s);
         b.cur_block = advance;
         let next = b.word_op(BinOp::WrapAdd, slot.clone(), word(1), s);
