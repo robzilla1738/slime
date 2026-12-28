@@ -145,6 +145,41 @@ def render_ops(ops: list[dict[str, object]]) -> list[str]:
     return lines
 
 
+def render_builtins(builtins: list[dict[str, object]]) -> list[str]:
+    if not builtins:
+        return []
+    by_recv: dict[str, list[dict[str, object]]] = defaultdict(list)
+    for item in builtins:
+        receivers = item.get("receivers") or [item["receiver"]]
+        for recv in receivers:
+            expanded = dict(item)
+            expanded["receiver"] = str(recv)
+            expanded["signature"] = str(item["signature"]).replace("{R}", str(recv))
+            by_recv[str(recv)].append(expanded)
+    total = sum(len(v) for v in by_recv.values())
+    lines = [
+        "## Built-in Types, Methods, and Functions",
+        "",
+        f"Total built-in entries: **{total}** across **{len(by_recv)}** types/namespaces.",
+        "",
+    ]
+    for recv in sorted(by_recv):
+        lines.extend([
+            f"### {recv}",
+            "",
+            "| Signature | Kind | Targets | Summary |",
+            "|---|---|---|---|",
+        ])
+        for item in sorted(by_recv[recv], key=lambda x: (str(x["method"]), str(x["kind"]))):
+            targets = ", ".join(f"`{t}`" for t in item["targets"])
+            doc = md_escape(item.get("doc", ""))
+            lines.append(
+                f"| `{md_escape(item['signature'])}` | `{item['kind']}` | {targets} | {doc} |"
+            )
+        lines.append("")
+    return lines
+
+
 def render_doc(data: dict[str, object]) -> str:
     contract = data["contract"]
     lines = [
@@ -183,6 +218,7 @@ def render_doc(data: dict[str, object]) -> str:
     lines.extend(render_kv_table("IoError Discriminants", data["io_errors"], "Variant", "Discriminant"))
     lines.extend(render_kv_table("DbError Discriminants", data["db_errors"], "Variant", "Discriminant"))
     lines.extend(render_ops(data["ops"]))
+    lines.extend(render_builtins(data.get("builtins", [])))
     return "\n".join(lines)
 
 

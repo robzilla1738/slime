@@ -295,22 +295,7 @@ impl HandleKind {
 
     /// Whether `method` linearly consumes `self` (`take self`).
     pub fn is_consuming_method(self, method: &str) -> bool {
-        matches!(
-            (self, method),
-            (Self::File, "close")
-                | (Self::TcpListener, "close")
-                | (Self::TcpStream, "close")
-                | (Self::DbConn, "close")
-                | (Self::DbStmt, "finalize")
-                | (Self::DbTx, "commit" | "rollback")
-                | (Self::DbRows, "free")
-                | (Self::HttpReq, "free")
-                | (Self::WsSession, "close")
-                | (Self::WsFrame, "free")
-                | (Self::TlsServerCtx, "free")
-                | (Self::TlsClientCtx, "free")
-                | (Self::TlsStream, "close")
-        )
+        slime_diagnostics::builtins::is_consuming_handle_method(self.name(), method)
     }
 }
 

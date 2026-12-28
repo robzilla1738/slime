@@ -3,6 +3,7 @@
 //! This crate intentionally has zero external dependencies so frontend, analysis,
 //! tooling, and CLI crates share one lightweight, auditable diagnostic model.
 
+pub mod builtins;
 mod diagnostic;
 mod fix;
 mod render;

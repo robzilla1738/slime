@@ -316,15 +316,20 @@ fn contract_ids_handles_matrix_and_compiler_signatures_are_synced() {
         if let Some(ref n) = op.negative_example {
             assert!(root.join(n).is_file(), "missing negative example {n}");
         }
-        // Check compiler source contains each declared method name.
+        // Check compiler generated registry contains each declared method from the single table.
         match op.cap.as_str() {
             "Clock" | "Fs" | "Net" | "Db" | "Stdio" => {
+                let (owner, _) = op.signature.split_once('.').expect("owner");
+                let kind = if op.receiver == "cap" {
+                    slime_diagnostics::builtins::BuiltinKind::Cap
+                } else {
+                    slime_diagnostics::builtins::BuiltinKind::Handle
+                };
                 assert!(
-                    checker_src.contains(&format!("\"{}\"", op.method)),
-                    "checker.rs missing method `{}` from contract op {} ({})",
+                    slime_diagnostics::builtins::find_entry(owner, &op.method, kind).is_some(),
+                    "generated builtins registry missing `{owner}.{}` ({kind:?}) from contract op {}",
                     op.method,
-                    op.id,
-                    op.signature
+                    op.id
                 );
             }
             "Chan" => {
