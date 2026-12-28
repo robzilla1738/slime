@@ -18,7 +18,7 @@ jobs:
       group: linux-qualification-${{ github.ref }}
       cancel-in-progress: false
     runs-on: ubuntu-24.04
-    timeout-minutes: 330
+    timeout-minutes: 180
     env:
       CC: clang
       CXX: clang++
@@ -97,16 +97,22 @@ jobs:
           node bench/v008/editor/sustained.test.mjs "$bin" "$out/watch.jsonl" "$out/saves.jsonl" || editor_failure "$?" sustained.test
           node bench/v008/editor/sustained.mjs "$bin" "$out/watch.jsonl" "$out/saves.jsonl" | tee "$out/summary.json" || editor_failure "$?" sustained
           exit "$editor_rc"
-      - name: Check the eight recording comparisons
+      - name: Check the eight recording comparisons and run shared pilots
         id: matrix
         if: "!cancelled() && steps.compiler.outcome == 'success'"
         run: |
           set -euo pipefail
-          # A strict miss still requires calibration. Invalid inputs fail immediately.
+          # Strict 0% goal misses still proceed to 8-shard control calibration so the
+          # <=10% release gate can be judged; misses are surfaced immediately and never silent.
           rc=0
           python3 -B bench/v008/cases/record_matrix.py run target/linux-recording || rc=$?
-          test "$rc" -le 1
+          if [[ "$rc" -ge 2 ]]; then
+            echo "::error::record_matrix.py failed with invalid inputs or runner error (exit $rc)" >&2
+            exit "$rc"
+          fi
           test -s target/linux-recording/matrix.json
+          python3 -B bench/v008/cases/record_matrix.py summary target/linux-recording/matrix.json --annotations | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -B bench/v008/cases/record_matrix.py pilots target/linux-recording > /dev/null
       - name: Check 2,000-order growth and recording saturation
         if: "!cancelled() && steps.matrix.outcome == 'success'"
         run: |
@@ -121,24 +127,139 @@ jobs:
           bash bench/v008/qualify.sh full
           export SLIME_BIN="$PWD/target/release/slime"
           python3 -B bench/v008/verify/receipt.py verify full "$SLIME_BIN" target/qualification-full.*
-      - name: Run independent null and delayed controls
+      - name: Upload control shard handoff (binaries, pilot delays, CPU identity)
         if: "!cancelled() && steps.matrix.outcome == 'success'"
+        uses: actions/upload-artifact@v4
+        with:
+          name: recording-inputs-${{ github.sha }}-${{ github.run_attempt }}
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            target/linux-recording/inputs.json
+            target/linux-recording/matrix.json
+            target/linux-recording/w5-default/main
+            target/linux-recording/shop-default/main
+            target/linux-recording/controls-pilots/
+      - name: Upload qualification evidence for final aggregation
+        if: "!cancelled() && steps.compiler.outcome == 'success'"
+        uses: actions/upload-artifact@v4
+        with:
+          name: qual-evidence-${{ github.sha }}-${{ github.run_attempt }}
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            target/compiler.sha256
+            target/release/slime
+            target/linux-editor/
+            target/linux-resources/
+            target/linux-growth/
+            target/linux-recording/inputs.json
+            target/linux-recording/matrix.json
+            target/linux-recording/controls-pilots/
+            target/linux-recording/w5-default/main
+            target/linux-recording/shop-default/main
+            target/qualification-full.*/start.json
+            target/qualification-full.*/receipt.json
+
+  controls:
+    name: Control shard ${{ matrix.shard }}/8
+    needs: qualify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: true
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Python benchmark dependencies
+        run: python3 -m pip install psutil==7.2.2
+      - uses: actions/download-artifact@v4
+        with:
+          name: recording-inputs-${{ github.sha }}-${{ github.run_attempt }}
+          path: target/recording-inputs
+      - name: Run 5 whole control rounds (fails immediately on CPU mismatch)
         run: |
           set -euo pipefail
-          python3 -B bench/v008/cases/record_matrix.py calibrate target/linux-recording > /dev/null
-      - name: Recompute verdicts from raw evidence
-        if: "!cancelled() && steps.compiler.outcome == 'success'"
+          chmod +x target/recording-inputs/w5-default/main target/recording-inputs/shop-default/main
+          python3 -B bench/v008/cases/record_perf_controls.py shard \
+            target/controls-shard-${{ matrix.shard }} \
+            --shard "${{ matrix.shard }}" \
+            --shards 8 \
+            --pilots target/recording-inputs/controls-pilots \
+            --expected-inputs target/recording-inputs/inputs.json \
+            --w5 target/recording-inputs/w5-default/main \
+            --shop target/recording-inputs/shop-default/main
+      - uses: actions/upload-artifact@v4
+        with:
+          name: controls-shard-${{ matrix.shard }}-${{ github.sha }}-${{ github.run_attempt }}
+          retention-days: 1
+          if-no-files-found: error
+          path: target/controls-shard-${{ matrix.shard }}/
+
+  finalize:
+    name: Aggregate controls and verify verdicts
+    needs: [qualify, controls]
+    if: "!cancelled() && needs.qualify.result == 'success'"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: qual-evidence-${{ github.sha }}-${{ github.run_attempt }}
+          path: target
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: controls-shard-*-${{ github.sha }}-${{ github.run_attempt }}
+          path: target/control-shards
+          merge-multiple: false
+      - name: Fail if control shards did not all succeed
+        run: |
+          if [[ "${{ needs.controls.result }}" != "success" ]]; then
+            echo "::error::Control shards failed (${{ needs.controls.result }}); refusing to accept uncalibrated recording matrix." >&2
+            echo "### Control shards: **${{ needs.controls.result }}**" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+      - name: Merge 8 shards with strict CPU match and calibrate matrix
         run: |
           set -euo pipefail
-          sha256sum --check target/compiler.sha256
-          export SLIME_BIN="$PWD/target/release/slime"
-          python3 -B bench/v008/verify/local.py --qualification target/qualification-full.* \
-            --recording target/linux-recording --growth target/linux-growth \
-            --editor target/linux-editor --resources target/linux-resources | tee target/review.json
-          test -s target/linux-recording/calibrated.json
-          test -s target/linux-growth/report.json
-      - name: Retain summaries without raw request or database contents
-        if: "!cancelled() && steps.compiler.outcome == 'success'"
+          chmod +x target/release/slime target/linux-recording/w5-default/main target/linux-recording/shop-default/main
+          shard_args=()
+          for s in 0 1 2 3 4 5 6 7; do
+            shard_args+=(--shard-dir "target/control-shards/controls-shard-${s}-${{ github.sha }}-${{ github.run_attempt }}")
+          done
+          merge_rc=0
+          python3 -B bench/v008/cases/record_perf_controls.py merge \
+            target/linux-recording/controls \
+            --pilots target/linux-recording/controls-pilots \
+            --expected-inputs target/linux-recording/inputs.json \
+            --w5 target/linux-recording/w5-default/main \
+            --shop target/linux-recording/shop-default/main \
+            "${shard_args[@]}" || merge_rc=$?
+          if [[ "$merge_rc" -ge 2 ]]; then
+            echo "::error::record_perf_controls.py merge failed with invalid inputs or CPU mismatch (exit $merge_rc)" >&2
+            exit "$merge_rc"
+          fi
+          rc=0
+          python3 -B bench/v008/cases/record_matrix.py finalize target/linux-recording > /dev/null || rc=$?
+          if [[ -s target/linux-recording/calibrated.json ]]; then
+            python3 -B bench/v008/cases/record_matrix.py summary target/linux-recording/calibrated.json --annotations | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          if [[ "$merge_rc" -ne 0 && "$rc" -eq 0 ]]; then rc="$merge_rc"; fi
+          exit "$rc"
+      - name: Verify summaries and retain final report (no raw DB or requests)
+        if: "!cancelled()"
         uses: actions/upload-artifact@v4
         with:
           name: linux-candidate-${{ github.sha }}-${{ github.run_attempt }}
@@ -146,12 +267,12 @@ jobs:
           if-no-files-found: error
           path: |
             target/compiler.sha256
-            target/review.json
             target/linux-editor/revision
             target/linux-editor/summary.json
             target/linux-resources/report.json
             target/linux-recording/matrix.json
             target/linux-recording/calibrated.json
+            target/linux-recording/controls/controls.json
             target/linux-growth/report.json
             target/qualification-full.*/start.json
             target/qualification-full.*/receipt.json

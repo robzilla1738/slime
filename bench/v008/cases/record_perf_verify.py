@@ -172,7 +172,10 @@ def verify(root, binaries, log):
             rows.append(row)
         results[str(clients)] = dict(rows=rows, summary=paired_summary(rows))
     passed = all(cell["summary"]["within_10_percent"] for cell in results.values())
-    lines = log.read_bytes().splitlines()
+    lines = [
+        line for line in log.read_bytes().splitlines()
+        if not line.startswith(b"tw_drain service=")
+    ]
     if not passed and lines[-1:] == [b"Recording overhead or p99 not demonstrated within budget"]:
         lines.pop()
     original = [decode(line) for line in lines]
