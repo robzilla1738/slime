@@ -281,6 +281,38 @@ fn builds_windows_nsis_installer_when_makensis_present_and_rejects_bad_inputs() 
         assert!(nsi.contains("WriteUninstaller"), "uninstaller missing from NSIS script");
         assert!(nsi.contains("CreateShortcut"), "Start Menu shortcut missing from NSIS script");
         assert!(nsi.contains("CurrentVersion\\Uninstall\\dev.slime.notes"), "ARP key missing");
+
+        // Regression test: relative `--out` must resolve `nsi_name` inside `stage`, not twice.
+        let rel_run = Command::new(slime_bin())
+            .current_dir(&work)
+            .args([
+                "package",
+                "main.slime",
+                "--binary",
+                "notes.exe",
+                "--name",
+                "Rel Test",
+                "--id",
+                "dev.slime.rel-test",
+                "--version",
+                "0.9.0",
+                "--triple",
+                "x86_64-pc-windows-gnu",
+                "--format",
+                "nsis",
+                "--out",
+                "rel_out",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            rel_run.status.success(),
+            "relative --out nsis failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&rel_run.stdout),
+            String::from_utf8_lossy(&rel_run.stderr)
+        );
+        let rel_setup = work.join("rel_out/rel-test-0.9.0-amd64-setup.exe");
+        assert!(rel_setup.is_file(), "missing relative setup exe: {}", rel_setup.display());
     }
 
     // Signing hook test (verifies SLIME_PACKAGE_ARTIFACT env and signed=true in JSON).

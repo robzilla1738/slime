@@ -926,7 +926,8 @@ fn build_nsis(
     let installer_path = out_dir.join(&installer_name);
     let rel_out = format!("../{installer_name}");
     let nsi_text = render_nsis_script(meta, &exe_name, &ico_name, &extra_files, &rel_out);
-    let nsi_path = stage.join(format!("{}.nsi", meta.slug));
+    let nsi_name = format!("{}.nsi", meta.slug);
+    let nsi_path = stage.join(&nsi_name);
     fs::write(&nsi_path, nsi_text)
         .map_err(|e| format!("failed to write `{}`: {e}", nsi_path.display()))?;
 
@@ -934,7 +935,7 @@ fn build_nsis(
         .ok_or_else(|| format!("Windows installer requires `makensis` (NSIS); generated `{}`", nsi_path.display()))?;
     let output = Command::new(makensis)
         .current_dir(&stage)
-        .arg(&nsi_path)
+        .arg(&nsi_name)
         .output()
         .map_err(|e| format!("failed to run makensis: {e}"))?;
     if !output.status.success() {
@@ -1226,13 +1227,39 @@ fn write_file_mode(path: &Path, data: &[u8], mode: u32) -> Result<(), String> {
 
 fn find_on_path(bin: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
+    let dirs: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
+    find_in_dirs(&dirs, bin, std::env::consts::EXE_SUFFIX)
+}
+
+fn find_in_dirs(dirs: &[PathBuf], bin: &str, exe_suffix: &str) -> Option<PathBuf> {
+    for dir in dirs {
         let cand = dir.join(bin);
-        if cand.is_file() {
+        if is_executable_file(&cand) {
             return Some(cand);
+        }
+        if !exe_suffix.is_empty() && Path::new(bin).extension().is_none() {
+            let with_ext = dir.join(format!("{bin}{exe_suffix}"));
+            if with_ext.is_file() {
+                return Some(with_ext);
+            }
         }
     }
     None
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 fn escape_desktop(s: &str) -> String {
@@ -1294,5 +1321,25 @@ mod tests {
         let icns = encode_png_icns(&png);
         assert_eq!(&icns[..4], b"icns");
         assert_eq!(&icns[8..12], b"ic08");
+    }
+
+    #[test]
+    fn find_in_dirs_resolves_exe_suffix_and_exec_bit() {
+        let dir = std::env::temp_dir().join(format!("slime_pkg_find_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let win_bin = dir.join("makensis.exe");
+        fs::write(&win_bin, b"MZ").unwrap();
+        assert_eq!(find_in_dirs(&[dir.clone()], "makensis", ".exe"), Some(win_bin));
+        assert_eq!(find_in_dirs(&[dir.clone()], "makensis", ""), None);
+        #[cfg(unix)]
+        {
+            let non_exec = dir.join("tool");
+            write_file_mode(&non_exec, b"#!/bin/sh\n", 0o644).unwrap();
+            assert_eq!(find_in_dirs(&[dir.clone()], "tool", ""), None);
+            write_file_mode(&non_exec, b"#!/bin/sh\n", 0o755).unwrap();
+            assert_eq!(find_in_dirs(&[dir.clone()], "tool", ""), Some(non_exec));
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }
