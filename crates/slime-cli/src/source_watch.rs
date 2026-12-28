@@ -608,8 +608,17 @@ const WRITE_CLOSE_WAIT: Duration = Duration::from_millis(75);
 // we choose between a leaf patch and recompiling the entire package.
 #[cfg(target_os = "linux")]
 #[derive(Default)]
+struct WriteState {
+    active: std::collections::BTreeSet<PathBuf>,
+    // Monotonic per-path close counter so an empty snapshot observed on a poll
+    // before notify delivers IN_MODIFY still waits for the matching close.
+    closed: BTreeMap<PathBuf, u64>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
 struct Writes {
-    active: std::sync::Mutex<std::collections::BTreeSet<PathBuf>>,
+    state: std::sync::Mutex<WriteState>,
     closed: std::sync::Condvar,
 }
 
@@ -619,17 +628,20 @@ impl Writes {
         use notify::event::{AccessKind, AccessMode, ModifyKind};
         match event.kind {
             EventKind::Modify(ModifyKind::Data(_)) => {
-                self.active
+                self.state
                     .lock()
                     .expect("write paths")
+                    .active
                     .extend(event.paths.iter().cloned());
             }
             EventKind::Access(AccessKind::Close(AccessMode::Write))
             | EventKind::Remove(_)
             | EventKind::Modify(ModifyKind::Name(_)) => {
-                let mut active = self.active.lock().expect("write paths");
+                let mut state = self.state.lock().expect("write paths");
                 for path in &event.paths {
-                    active.remove(path);
+                    state.active.remove(path);
+                    let count = state.closed.entry(path.clone()).or_default();
+                    *count = count.wrapping_add(1);
                 }
                 self.closed.notify_all();
             }
@@ -637,17 +649,44 @@ impl Writes {
         }
     }
 
+    fn closed_snapshot(&self) -> BTreeMap<PathBuf, u64> {
+        self.state.lock().expect("write paths").closed.clone()
+    }
+
     fn settle(&self, timeout: Duration, affected: impl Fn(&Path) -> bool) {
         // Editors may retain a writable descriptor indefinitely. A lost
         // close or a writer that stays open must never block the next check.
-        let active = self.active.lock().expect("write paths");
-        let (mut active, _) = self
+        let state = self.state.lock().expect("write paths");
+        let (mut state, _) = self
             .closed
-            .wait_timeout_while(active, timeout, |paths| {
-                paths.iter().any(|path| affected(path))
+            .wait_timeout_while(state, timeout, |s| {
+                s.active.iter().any(|path| affected(path))
             })
             .expect("write close");
-        active.retain(|path| !affected(path));
+        state.active.retain(|path| !affected(path));
+    }
+
+    fn settle_empty(
+        &self,
+        timeout: Duration,
+        before_closed: &BTreeMap<PathBuf, u64>,
+        targets: &[PathBuf],
+        affected: impl Fn(&Path) -> bool,
+    ) {
+        // Wait for every changed active writer as well as a close on each
+        // truncated file, even if a poll raced ahead of IN_MODIFY.
+        let state = self.state.lock().expect("write paths");
+        let (mut state, _) = self
+            .closed
+            .wait_timeout_while(state, timeout, |s| {
+                s.active.iter().any(|path| affected(path))
+                    || targets.iter().any(|path| {
+                        s.closed.get(path).copied().unwrap_or(0)
+                            == before_closed.get(path).copied().unwrap_or(0)
+                    })
+            })
+            .expect("write close");
+        state.active.retain(|path| !affected(path));
     }
 }
 
@@ -809,8 +848,23 @@ impl Notifications {
     pub(crate) fn settle(
         &mut self,
         inputs: &Inputs,
+        files: Snapshot,
+        check_only: bool,
+    ) -> Option<Snapshot> {
+        #[cfg(target_os = "linux")]
+        let before_closed = self.writes.closed_snapshot();
+        #[cfg(not(target_os = "linux"))]
+        let before_closed = ();
+        self.settle_from(inputs, files, check_only, before_closed)
+    }
+
+    fn settle_from(
+        &mut self,
+        inputs: &Inputs,
         mut files: Snapshot,
         check_only: bool,
+        #[cfg(target_os = "linux")] mut before_closed: BTreeMap<PathBuf, u64>,
+        #[cfg(not(target_os = "linux"))] _before_closed: (),
     ) -> Option<Snapshot> {
         while files != inputs.files {
             let interval = inputs.settle_time(&files);
@@ -820,22 +874,37 @@ impl Notifications {
             // too, sharing one timeout across all changed paths.
             #[cfg(target_os = "linux")]
             {
-                // An empty source cannot be leaf-patched. While an in-place
-                // writer is still active, give it the remainder of one poll
-                // interval to finish. A close wakes us immediately. Normal
-                // saves, diagnostics and graph changes keep the shorter wait.
-                let timeout = if !check_only && interval == TRUNCATE_SETTLE_TIME {
-                    NOTIFICATION_POLL - interval
+                if !check_only && interval == TRUNCATE_SETTLE_TIME {
+                    let empty = Some(blake3::hash(b""));
+                    let targets: Vec<PathBuf> = files
+                        .iter()
+                        .filter(|&(path, hash)| {
+                            *hash == empty
+                                && inputs.files.get(path) != Some(hash)
+                                && inputs.patchable.contains_key(path)
+                        })
+                        .map(|(path, _)| path.clone())
+                        .collect();
+                    self.writes.settle_empty(
+                        NOTIFICATION_POLL - interval,
+                        &before_closed,
+                        &targets,
+                        |path| files.get(path) != inputs.files.get(path),
+                    );
                 } else {
-                    WRITE_CLOSE_WAIT
-                };
-                self.writes.settle(timeout, |path| files.get(path) != inputs.files.get(path));
+                    self.writes
+                        .settle(WRITE_CLOSE_WAIT, |path| files.get(path) != inputs.files.get(path));
+                }
             }
             if self.stable(inputs, &files, check_only) {
                 return Some(files);
             }
             // We already observed another edit. Its notification may have
             // coalesced with this one, so rescan before blocking again.
+            #[cfg(target_os = "linux")]
+            {
+                before_closed = self.writes.closed_snapshot();
+            }
             files = inputs.snapshot();
         }
         None
@@ -867,8 +936,12 @@ impl Notifications {
                     settle_ms: detected.elapsed().as_secs_f64() * 1000.0,
                 };
             }
+            #[cfg(target_os = "linux")]
+            let before_closed = self.writes.closed_snapshot();
+            #[cfg(not(target_os = "linux"))]
+            let before_closed = ();
             let before = inputs.snapshot();
-            if let Some(files) = self.settle(inputs, before, check_only) {
+            if let Some(files) = self.settle_from(inputs, before, check_only, before_closed) {
                 return Change {
                     pending: None,
                     files,
@@ -969,8 +1042,43 @@ fn polling_settles_a_changed_writer_without_consuming_unrelated_writes() {
     watcher.writes.observe(&event);
     let changed = inputs.snapshot();
     assert_eq!(watcher.settle(&inputs, changed.clone(), false), Some(changed));
-    let active = watcher.writes.active.lock().expect("write paths");
-    assert_eq!(active.iter().collect::<Vec<_>>(), vec![&other]);
+    let active = watcher.writes.state.lock().expect("write paths");
+    assert_eq!(active.active.iter().collect::<Vec<_>>(), vec![&other]);
+    fs::remove_file(path).expect("clean fixture");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn poll_before_modify_waits_for_delayed_close_on_empty_source() {
+    use std::io::Write;
+    let path = std::env::temp_dir().join(format!("slime-poll-empty-{}.slime", std::process::id()));
+    fs::write(&path, "// original").expect("original");
+    let inputs = Inputs::single(
+        path.to_str().expect("source path"),
+        "// original",
+        Manifest::source_edition(&path).expect("source edition"),
+        None,
+    )
+    .expect("single-file inputs");
+    let mut watcher = Notifications::new(&inputs);
+    let before_closed = watcher.writes.closed_snapshot();
+    let mut writer = fs::File::create(&path).expect("truncate");
+    let empty = inputs.snapshot();
+    assert_eq!(empty[&path], Some(blake3::hash(b"")));
+    // Simulate a poll snapshotting zero bytes before notify delivers IN_MODIFY.
+    watcher.writes.state.lock().expect("write paths").active.clear();
+    let mut expected = inputs.files.clone();
+    expected.insert(path.clone(), Some(blake3::hash(b"// finished")));
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            writer.write_all(b"// finished").expect("finish write");
+        });
+        assert_eq!(
+            watcher.settle_from(&inputs, empty, false, before_closed),
+            Some(expected)
+        );
+    });
     fs::remove_file(path).expect("clean fixture");
 }
 

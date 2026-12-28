@@ -189,38 +189,67 @@ impl Notifications {
 
         // Independent replacements can block on the first open. Keep the
         // single-save path inline and bound extra descriptors and workers.
-        for group in changes.chunks(OPEN_WIDTH) {
-            let start = Instant::now();
-            let handles = self.acquire(inputs, group, &offers);
-            stats.acquire += start.elapsed();
-            let register = Instant::now();
-            for (&(index, _), handle) in group.iter().zip(handles) {
-                let entry = &mut self.files[index];
-                if let Some(old) = entry.handle.take() {
-                    let remove = registration(old.file.as_raw_fd(), index, EvFlags::EV_DELETE);
-                    let _ = queue.kevent(&[remove], &mut [], None);
+        // Retry once if another atomic save lands between scanning and EV_ADD
+        // so the subscription does not stay detached until the next poll.
+        for attempt in 0..2 {
+            let group_offers = if attempt == 0 { offers.as_slice() } else { &[] };
+            let mut retry = Vec::new();
+            for group in changes.chunks(OPEN_WIDTH) {
+                let start = Instant::now();
+                let handles = self.acquire(inputs, group, group_offers);
+                stats.acquire += start.elapsed();
+                let register = Instant::now();
+                let mut recheck = Duration::ZERO;
+                for (&(index, current), handle) in group.iter().zip(handles) {
+                    let entry = &mut self.files[index];
+                    if let Some(old) = entry.handle.take() {
+                        let remove = registration(old.file.as_raw_fd(), index, EvFlags::EV_DELETE);
+                        let _ = queue.kevent(&[remove], &mut [], None);
+                    }
+                    let Some(handle) = handle else {
+                        if attempt == 0 && current.is_some() {
+                            if let Some(latest) = identity(&entry.path) {
+                                retry.push((index, Some(latest)));
+                            }
+                        }
+                        continue;
+                    };
+                    if group_offers.iter().any(|offer| Arc::ptr_eq(offer, &handle)) {
+                        stats.adopted += 1;
+                    }
+                    let add = registration(
+                        handle.file.as_raw_fd(),
+                        index,
+                        EvFlags::EV_ADD | EvFlags::EV_CLEAR,
+                    );
+                    if queue.kevent(&[add], &mut [], None).is_err() {
+                        self.disable();
+                        return None;
+                    }
+                    if !inputs.handles.contains_key(&entry.path)
+                        && !inputs.assets.contains_key(&entry.path)
+                    {
+                        inputs.vnode_readers.remember(&entry.path, &handle);
+                    }
+                    let installed = handle.identity;
+                    entry.handle = Some(handle);
+                    if attempt == 0 {
+                        let check = Instant::now();
+                        let latest = identity(&entry.path);
+                        let elapsed = check.elapsed();
+                        stats.identity += elapsed;
+                        recheck += elapsed;
+                        if latest != Some(installed) {
+                            retry.push((index, latest));
+                        }
+                    }
                 }
-                let Some(handle) = handle else { continue };
-                if offers.iter().any(|offer| Arc::ptr_eq(offer, &handle)) {
-                    stats.adopted += 1;
-                }
-                let add = registration(
-                    handle.file.as_raw_fd(),
-                    index,
-                    EvFlags::EV_ADD | EvFlags::EV_CLEAR,
-                );
-                if queue.kevent(&[add], &mut [], None).is_err() {
-                    self.disable();
-                    return None;
-                }
-                if !inputs.handles.contains_key(&entry.path)
-                    && !inputs.assets.contains_key(&entry.path)
-                {
-                    inputs.vnode_readers.remember(&entry.path, &handle);
-                }
-                entry.handle = Some(handle);
+                stats.register += register.elapsed().saturating_sub(recheck);
             }
-            stats.register += register.elapsed();
+            if retry.is_empty() {
+                break;
+            }
+            changes = retry;
         }
         Some(stats)
     }

@@ -35,11 +35,20 @@ impl Revision for TestProgram {
     fn inputs(&self) -> &Inputs {
         &self.inputs
     }
-    fn patch(&mut self, files: Snapshot, watcher: Option<&mut Notifications>) -> Option<()> {
+    fn patch(&mut self, files: Snapshot, mut watcher: Option<&mut Notifications>) -> Option<()> {
         if self.gpu.is_some() || self.mir.contains_secrets {
             return None;
         }
-        let edit = VerifiedEdit::read(&self.inputs, files, watcher)?;
+        let mut edit = VerifiedEdit::read(&self.inputs, files, watcher.as_deref_mut())?;
+        // If an empty in-place save finished right after settle() returned,
+        // retry the newer snapshot once before discarding the resident suite.
+        if edit.text.is_empty() && watcher.is_some() {
+            let latest = self.inputs.snapshot();
+            if latest != edit.files {
+                let settled = watcher?.settle(&self.inputs, latest, false)?;
+                edit = VerifiedEdit::read(&self.inputs, settled, None)?;
+            }
+        }
         let (id, path) = patch_revision(
             &mut self.inputs,
             &mut self.sources,
