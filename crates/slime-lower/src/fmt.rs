@@ -969,7 +969,8 @@ impl MirLowerCtx<'_> {
                 .with_primary(
                     SrcSpan::new(slime_diagnostics::FileId(span.file), span.start, span.end),
                     "select a printable field or convert the value to a string",
-                ),
+                )
+                .with_help("if this is literal text containing braces, escape them as `{{` and `}}`"),
         );
     }
 

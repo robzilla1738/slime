@@ -2788,9 +2788,14 @@ impl<'a> MirLowerCtx<'a> {
             return op;
         }
 
-        if matches!(target_ty, Type::Slice { mutable: false, .. })
-            && matches!(self.check.expr_types.get(&expr.id), Some(Ty::VecList(_) | Ty::String))
-        {
+        let needs_buf_view = match self.check.expr_types.get(&expr.id) {
+            Some(Ty::VecList(_) | Ty::String) => true,
+            Some(Ty::View(inner) | Ty::MutView(inner)) => {
+                matches!(inner.as_ref(), Ty::VecList(_) | Ty::String)
+            }
+            _ => false,
+        };
+        if matches!(target_ty, Type::Slice { mutable: false, .. }) && needs_buf_view {
             return Operand::Copy(self.as_view(bc, expr, false, span));
         }
 
