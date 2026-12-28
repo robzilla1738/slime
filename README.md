@@ -1,7 +1,7 @@
 # Slime
 
 > [!WARNING]
-> **Very early preview · 0.0.8 in development**
+> **Very early preview · 0.0.8 candidate (`dff72063`)**
 >
 > Slime can generate incorrect code. Expect breaking changes to syntax, libraries, packages and the native ABI. Use trusted code and keep production workloads and important data on established tools.
 
@@ -9,7 +9,7 @@ Slime is a systems programming language for small native and WebAssembly program
 
 **[Open the playground](https://robzilla1738.github.io/slime/playground.html)** · **[Download five 0.0.6 offline demos](https://github.com/robzilla1738/slime/releases/download/v0.0.6/Slime-offline-demos.zip)** · [Build 0.0.8](#try-slime-from-source) · [Language reference](docs/spec/00-overview.md)
 
-**In 0.0.8 development** · [Remote session handoff](docs/v0.0.8-handoff.md#start-here-for-the-remote-session) · [Run Dispatch](apps/dispatch/) to search 100,003 pickup points, race for the last slot and retry a lost reply. [Replay a real reservation error](apps/dispatch/replay/) that returned the right receipt and wrote the wrong value. Compare the [current evidence](docs/v0.0.8-report.md) with the [release criteria](docs/v0.0.8-roadmap.md).
+**0.0.8 status (`dff72063`)** · [0.0.8 report & gate matrix](docs/v0.0.8-report.md#final-008-status-at-dff72063) · [Run Dispatch](apps/dispatch/) to search 100,003 pickup points, race for the last slot and retry a lost reply. [Replay a real reservation error](apps/dispatch/replay/) that returned the right receipt and wrote the wrong value. Compare the [current evidence](docs/v0.0.8-report.md) with the [release criteria](docs/v0.0.8-roadmap.md#release-decision).
 
 With a locally built or extracted 0.0.8 CLI on your path, create a writable example. The [prerequisites](apps/dispatch/README.md) include Node, SQLite and the native build toolchain. GPU support is optional.
 
@@ -82,7 +82,9 @@ The build puts a Wasm module and separate [shader and JavaScript bindings](docs/
 
 ## File, TCP and database access
 
-Slime 0.0.8 includes built-in file, loopback TCP and SQLite operations. Declare effects in your code with `uses { Fs }`, `uses { Net }` or `uses { Db }`. Choose the resources each program can access at launch. For example, `slime run read.slime --grant-fs ./data --grant-fs-ro` gives a reader access to one directory. Without a grant, OS access to these resources is denied.
+Slime 0.0.8 includes built-in file, loopback TCP, SQLite and process operations (including `Process.current_dir()`). Declare effects in your code with `uses { Fs }`, `uses { Net }`, `uses { Db }` or `uses { Process }`. Choose the resources each program can access at launch. For example, `slime run read.slime --grant-fs ./data --grant-fs-ro` gives a reader access to one directory (subsequent `--grant-fs` flags reset read-only mode, and unrecognized non-zero `SLIME_GRANT_FS_RO` values fail closed to read-only). Without a grant, OS access to these resources is denied.
+
+Native `--release` executables are stripped by default (pass `--no-strip` to retain symbols). Packages may declare `[package] slime = ">=0.0.8"` for minimum compiler version checks, and `slime check` warns on unknown `slime.toml` keys and stale `slime.lock` files. See the [large-project guide](docs/v0.0.8-slime3d.md) for `--codegen-units auto` fallback when `llvm-split` is absent and `--jit-verify` phase timing.
 
 [Write a file with the CLI and a native executable](docs/v0.0.7-tutorial.md#write-a-file-with-slime-008) · [Runtime grants](docs/spec/04-capabilities-and-worlds.md#runtime-grants) · [API reference](docs/v0.0.7-api-reference.md)
 
@@ -117,7 +119,7 @@ Run `node tools/build_showcase.mjs` after building the release CLI. The [showcas
 
 ## Where the preview stands
 
-**0.0.8 is in development.** See the [0.0.8 report](docs/v0.0.8-report.md), [Linux measurements](docs/v0.0.8-linux-development.md) and [release checklist](docs/v0.0.8-roadmap.md#release-decision). Replay checks the recorded case and the supplied expectations. [How replay checks cleanup](docs/workflows.md#rewind-and-slime-prove). Review recordings for sensitive data before sharing them.
+**0.0.8 preview candidate is frozen at `dff72063` (pending final hosted `qualify-linux` Step 13 controls and release sign-off).** See the [0.0.8 report](docs/v0.0.8-report.md#final-008-status-at-dff72063), [historical Linux measurements](docs/v0.0.8-linux-development.md) and [release checklist](docs/v0.0.8-roadmap.md#release-decision). Replay checks the recorded case and the supplied expectations. [How replay checks cleanup](docs/workflows.md#rewind-and-slime-prove). Review recordings for sensitive data before sharing them.
 
 - [0.0.8 engineering handoff](docs/v0.0.8-handoff.md) · [0.0.8 semantics](docs/v0.0.8-semantics.md)
 - [Compiler architecture and contributor handoff](HANDOFF.md), [distribution](tools/dist/README.md) and [historical benchmarks and design influences](https://github.com/robzilla1738/slime/blob/00f71b1fbb836e10e5a1606d7d5edb51bec4d4f9/README.md#historical-v05-benchmarks)

@@ -77,3 +77,12 @@ against the recording, retains a case and tests it offline over loopback and
 private SQLite state. Broken candidates must fail at the specified request
 and value. Repaired candidates must pass with complete handle accounting.
 Each recording is also truncated in a private copy to test rejection.
+
+## Verified Linux result at `dff72063`
+
+Strict `--require-v007-release` (`0.0.6 → original 0.0.7 → 0.0.8`) **PASSED (`exit 0`)** on exact frozen `dff720638aa560f9c1ffd439f069a47becc9ad0e` inside a Rosetta 2 `linux/amd64` Ubuntu 24.04 container (`Clang 23.1.8`, `SQLite 3.45.1`; not physical x86-64 hardware):
+
+- **`0.0.6`:** `slime-0.0.6-linux-x86_64.tar.gz` (`11,130,964 B`, SHA-256 `8447c24605a332cb1a3a4090b9fb8d1b5203af40b5a0a12467f24d2a4b7bb1ae`, `110` members, installed `c38c9f4f...`, manifest `e2a52367...`).
+- **Original `0.0.7`:** `slime-0.0.7-linux-x86_64.tar.gz` (`12,029,151 B`, SHA-256 `0f7a9723a92c5d08c81f4fe08df6d75f56cab3a5083db87dff5cf1cbb50c34e2`, `129` members, installed `6771c393...`, manifest `b0ad68b6...`) — **`matches_v007_archive: true`, `matches_v007_install: true`**.
+- **`0.0.8` (`dff72063`):** `slime-0.0.8-linux-x86_64.tar.gz` (`13,426,044 B`, `12.80 MiB`, SHA-256 `37ccd2dcfb980e6ed924e36426bba120ce28ae03ebb94586fe22f5741ddccefc`, `159` members, installed `52e94f9e...`, manifest `357e5654...`).
+- Verified native builds, stale lock refusal (`E0221`), explicit regeneration/rollback, `debit.slimerun` (`0.0.6` underflow/decoy/repair), `shop-v007.slimerun` (with the documented `f181e70a` row-version fix pinned above), and `orders.slimerun` (`SLMP v2` reverse rewind pinning `0.0.7` empty `db_state`, broken `8` vs `7` fail, good pass).
