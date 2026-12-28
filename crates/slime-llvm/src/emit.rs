@@ -211,7 +211,99 @@ pub fn emit_module_with_record_sites(
     fault_inject: bool,
     record_files: Option<&slime_diagnostics::SourceMap>,
 ) -> Result<EmittedModule, CodegenError> {
+    emit_module_inner(module, options, sources, batches, fault_inject, record_files, sources)
+}
+
+/// Emits IR with trap-site source labels without enabling DWARF debug info.
+pub fn emit_module_with_trap_sources(
+    module: &Module,
+    options: &CodegenOptions,
+    sources: Option<&slime_diagnostics::SourceMap>,
+    trap_sources: Option<&slime_diagnostics::SourceMap>,
+) -> Result<EmittedModule, CodegenError> {
+    emit_module_inner(module, options, sources, &[], false, None, trap_sources)
+}
+
+/// Full build emission keeping DWARF debug info separate from trap-site labels.
+pub fn emit_module_with_build_sources(
+    module: &Module,
+    options: &CodegenOptions,
+    sources: Option<&slime_diagnostics::SourceMap>,
+    batches: &[compute::Batch],
+    fault_inject: bool,
+    record_files: Option<&slime_diagnostics::SourceMap>,
+    trap_sources: Option<&slime_diagnostics::SourceMap>,
+) -> Result<EmittedModule, CodegenError> {
+    emit_module_inner(module, options, sources, batches, fault_inject, record_files, trap_sources)
+}
+
+#[derive(Default)]
+struct TrapMsgs {
+    msgs: Vec<String>,
+    ids: std::collections::HashMap<String, usize>,
+}
+
+impl TrapMsgs {
+    fn intern(&mut self, msg: String) -> (usize, usize) {
+        let len = msg.len();
+        if let Some(&id) = self.ids.get(&msg) {
+            return (id, len);
+        }
+        let id = self.msgs.len();
+        self.ids.insert(msg.clone(), id);
+        self.msgs.push(msg);
+        (id, len)
+    }
+
+    fn emit_ir(&self, out: &mut String) {
+        if self.msgs.is_empty() {
+            return;
+        }
+        if !out.contains("@write(") {
+            let _ = writeln!(out, "declare i64 @write(i32, ptr, i64)");
+        }
+        for (id, msg) in self.msgs.iter().enumerate() {
+            let bytes = msg.as_bytes();
+            let mut esc = String::with_capacity(bytes.len());
+            for &b in bytes {
+                if (0x20..=0x7E).contains(&b) && b != b'"' && b != b'\\' {
+                    esc.push(b as char);
+                } else {
+                    let _ = write!(esc, "\\{b:02X}");
+                }
+            }
+            let _ = writeln!(
+                out,
+                "@.slime.trap.{id} = private unnamed_addr constant [{} x i8] c\"{esc}\", align 1",
+                bytes.len()
+            );
+        }
+        let _ = writeln!(
+            out,
+            "define internal void @__slime_trap_report(i32 %code, ptr %msg, i64 %len) cold noreturn nounwind #0 {{"
+        );
+        let _ = writeln!(out, "  %ignored = call i64 @write(i32 2, ptr %msg, i64 %len)");
+        let _ = writeln!(out, "  call void @__slime_trap(i32 %code)");
+        let _ = writeln!(out, "  unreachable");
+        let _ = writeln!(out, "}}");
+    }
+}
+
+fn emit_module_inner(
+    module: &Module,
+    options: &CodegenOptions,
+    sources: Option<&slime_diagnostics::SourceMap>,
+    batches: &[compute::Batch],
+    fault_inject: bool,
+    record_files: Option<&slime_diagnostics::SourceMap>,
+    trap_sources: Option<&slime_diagnostics::SourceMap>,
+) -> Result<EmittedModule, CodegenError> {
     let record_files = record_files.filter(|_| options.target == Target::Native);
+    let trap_sources = trap_sources.or(sources);
+    let emit_trap_reports = options.target == Target::Native
+        && options.trap_mode == TrapMode::TrapCode
+        && !options.native_triple.contains("windows");
+    let mut trap_msgs = TrapMsgs::default();
     let mut explicit_roots: Vec<_> = options
         .wasm_exports
         .iter()
@@ -824,6 +916,8 @@ pub fn emit_module_with_record_sites(
                 func_table_ids[fi],
                 &mut trap_table,
                 sources,
+                trap_sources,
+                emit_trap_reports.then_some(&mut trap_msgs),
                 worker,
                 &workers,
                 fault_inject,
@@ -957,6 +1051,7 @@ pub fn emit_module_with_record_sites(
     } else {
         tbaa.finish(&mut out);
     }
+    trap_msgs.emit_ir(&mut out);
     let feat_attr = resolved_cpu.llvm_features_attr();
     if feat_attr.is_empty() {
         let _ = writeln!(out, "attributes #0 = {{ \"target-cpu\"=\"{}\" }}", resolved_cpu.cpu);
@@ -3409,6 +3504,8 @@ struct FnEmitter<'a> {
     layouts: &'a SoaLayouts,
     trap_table: &'a mut TrapTable,
     sources: Option<&'a slime_diagnostics::SourceMap>,
+    trap_sources: Option<&'a slime_diagnostics::SourceMap>,
+    trap_msgs: Option<&'a mut TrapMsgs>,
     cur_span: Span,
     saved_depth: Option<String>,
     // Fixed-size operation scratch belongs in the entry block. An alloca
@@ -3467,6 +3564,8 @@ impl<'a> FnEmitter<'a> {
         layouts: &'a SoaLayouts,
         trap_table: &'a mut TrapTable,
         sources: Option<&'a slime_diagnostics::SourceMap>,
+        trap_sources: Option<&'a slime_diagnostics::SourceMap>,
+        trap_msgs: Option<&'a mut TrapMsgs>,
     ) -> Self {
         Self {
             worker: None,
@@ -3480,6 +3579,8 @@ impl<'a> FnEmitter<'a> {
             layouts,
             trap_table,
             sources,
+            trap_sources,
+            trap_msgs,
             cur_span: f.span,
             saved_depth: None,
             scratch: String::new(),
@@ -3667,6 +3768,28 @@ impl<'a> FnEmitter<'a> {
         }
     }
 
+    fn emit_trap_call(&mut self, code: TrapCode) {
+        if let Some(trap_msgs) = self.trap_msgs.as_deref_mut() {
+            let loc_span = if self.cur_span.is_synthetic() { self.f.span } else { self.cur_span };
+            let (file, line, col, _) = resolve_site_loc(self.trap_sources, loc_span);
+            let msg = if line > 0 {
+                format!("trap {code:?} ({}): {file}:{line}:{col}\n", code as u32)
+            } else if !file.is_empty() {
+                format!("trap {code:?} ({}): {file}\n", code as u32)
+            } else {
+                format!("trap {code:?} ({})\n", code as u32)
+            };
+            let (id, len) = trap_msgs.intern(msg);
+            let _ = writeln!(
+                self.out,
+                "  call void @__slime_trap_report(i32 {}, ptr @.slime.trap.{id}, i64 {len})",
+                code as u32
+            );
+        } else {
+            let _ = writeln!(self.out, "  call void @__slime_trap(i32 {})", code as u32);
+        }
+    }
+
     fn emit_trap_ops(
         &mut self,
         code: TrapCode,
@@ -3688,7 +3811,7 @@ impl<'a> FnEmitter<'a> {
                 code as u32
             );
         } else {
-            let _ = writeln!(self.out, "  call void @__slime_trap(i32 {})", code as u32);
+            self.emit_trap_call(code);
         }
         let _ = writeln!(self.out, "  unreachable");
     }
@@ -3707,7 +3830,7 @@ impl<'a> FnEmitter<'a> {
                 .unwrap_or_default();
             self.emit_trap_ops(code, TrapOperandKind::None, "0", "0", &detail, "");
         } else {
-            let _ = writeln!(self.out, "  call void @__slime_trap(i32 {})", code as u32);
+            self.emit_trap_call(code);
             let _ = writeln!(self.out, "  unreachable");
         }
     }
@@ -8388,6 +8511,8 @@ impl<'a> FnEmitter<'a> {
             self.layouts,
             self.trap_table,
             self.sources,
+            self.trap_sources,
+            self.trap_msgs.as_deref_mut(),
         );
         helper.fault_inject = self.fault_inject;
         helper.record_files = self.record_files;
@@ -8925,6 +9050,8 @@ fn emit_function(
     func_table_id: u32,
     trap_table: &mut TrapTable,
     sources: Option<&slime_diagnostics::SourceMap>,
+    trap_sources: Option<&slime_diagnostics::SourceMap>,
+    trap_msgs: Option<&mut TrapMsgs>,
     worker: Option<&task_failure::Workers>,
     all_workers: &task_failure::Workers,
     fault_inject: bool,
@@ -9043,6 +9170,8 @@ fn emit_function(
         layouts,
         trap_table,
         sources,
+        trap_sources,
+        trap_msgs,
     );
     em.worker = cleanup.as_ref();
     em.fault_inject = fault_inject;
