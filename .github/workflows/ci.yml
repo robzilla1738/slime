@@ -774,8 +774,9 @@ jobs:
       - name: Install packaging and cross tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y binutils build-essential curl dpkg gnupg lsb-release \
-            gcc-mingw-w64-x86-64 nsis squashfs-tools
+          sudo apt-get install -y binutils build-essential cmake curl dpkg gnupg lsb-release \
+            gcc-mingw-w64-x86-64 ninja-build nsis squashfs-tools xvfb xauth \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libwayland-dev libxkbcommon-dev libdecor-0-dev
           CODENAME="$(lsb_release -cs)"
           curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/llvm-23.gpg
           echo "deb [signed-by=/usr/share/keyrings/llvm-23.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-23 main" | sudo tee /etc/apt/sources.list.d/llvm-23.list
@@ -785,39 +786,96 @@ jobs:
           curl -fsSL -o /tmp/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x /tmp/appimagetool
           sudo mv /tmp/appimagetool /usr/local/bin/appimagetool
+      - name: Build SDL3 3.4.22 (Linux + Windows MinGW)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/sdl3.tar.gz https://github.com/libsdl-org/SDL/archive/refs/tags/release-3.4.22.tar.gz
+          mkdir -p /tmp/sdl3-src
+          tar -xzf /tmp/sdl3.tar.gz -C /tmp/sdl3-src --strip-components=1
+          sudo mkdir -p /opt/slime-desktop/prefix /opt/slime-desktop/win-prefix
+          sudo chown -R "$(id -u):$(id -g)" /opt/slime-desktop
+          cmake -S /tmp/sdl3-src -B /tmp/sdl3-linux -G Ninja \
+            -DCMAKE_INSTALL_PREFIX=/opt/slime-desktop/prefix -DCMAKE_BUILD_TYPE=Release \
+            -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF
+          cmake --build /tmp/sdl3-linux && cmake --install /tmp/sdl3-linux
+          cat > /tmp/mingw.cmake <<'EOF'
+          set(CMAKE_SYSTEM_NAME Windows)
+          set(CMAKE_SYSTEM_PROCESSOR x86_64)
+          set(CMAKE_C_COMPILER x86_64-w64-mingw32-gcc-posix)
+          set(CMAKE_CXX_COMPILER x86_64-w64-mingw32-g++-posix)
+          set(CMAKE_RC_COMPILER x86_64-w64-mingw32-windres)
+          set(CMAKE_FIND_ROOT_PATH /usr/x86_64-w64-mingw32 /opt/slime-desktop/win-prefix)
+          set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+          set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+          EOF
+          cmake -S /tmp/sdl3-src -B /tmp/sdl3-win -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE=/tmp/mingw.cmake \
+            -DCMAKE_INSTALL_PREFIX=/opt/slime-desktop/win-prefix -DCMAKE_BUILD_TYPE=Release \
+            -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_SHARED=ON -DSDL_STATIC=OFF
+          cmake --build /tmp/sdl3-win && cmake --install /tmp/sdl3-win
+          rm -rf /tmp/sdl3.tar.gz /tmp/sdl3-src /tmp/sdl3-linux /tmp/sdl3-win
       - name: Build slime-cli
         run: cargo build --release --locked -p slime-cli
-      - name: Verify slime package (.deb, AppImage, NSIS, .app)
+      - name: Verify slime package and Notes/Dispatch (.deb, AppImage, NSIS)
         env:
           SLIME_REQUIRE_MAKENSIS: "1"
+          LD_LIBRARY_PATH: /opt/slime-desktop/prefix/lib
         run: |
           set -euo pipefail
           cargo test --release --locked -p slime-cli --bin slime package::tests
           cargo test --release --locked -p slime-cli --test ticket28_package
-          work="$(mktemp -d "$RUNNER_TEMP/slime-pkg.XXXXXX")"
-          trap 'rm -rf "$work"' EXIT
-          cat > "$work/hello_desk.slime" <<'EOF'
-          pub fn main() {
-              println("packaged ok")
-          }
-          EOF
-          target/release/slime package "$work/hello_desk.slime" --no-window \
-            --name "Hello Desk" --id "dev.slime.hello-desk" --version "0.9.0" \
-            --format deb,appimage --out "$work/out"
-          sudo dpkg -i "$work/out/hello-desk_0.9.0_amd64.deb"
-          test -f /usr/share/applications/dev.slime.hello-desk.desktop
-          test -f /usr/share/icons/hicolor/256x256/apps/hello-desk.png
-          /usr/bin/hello-desk | grep -qx "packaged ok"
-          sudo dpkg -r hello-desk
-          test ! -e /usr/bin/hello-desk
-          APPIMAGE_EXTRACT_AND_RUN=1 "$work/out/hello-desk-0.9.0-x86_64.AppImage" | grep -qx "packaged ok"
-          target/release/slime build "$work/hello_desk.slime" --target native \
-            --target-triple x86_64-pc-windows-gnu --release --out "$work/win"
-          target/release/slime package "$work/hello_desk.slime" \
-            --binary "$work/win/hello_desk.exe" \
-            --name "Hello Desk" --id "dev.slime.hello-desk" --version "0.9.0" \
-            --triple x86_64-pc-windows-gnu --format nsis --out "$work/out-win"
-          file "$work/out-win/hello-desk-0.9.0-amd64-setup.exe" | grep -q "Nullsoft Installer"
+          work="$RUNNER_TEMP/slime-pkg-artifacts"
+          rm -rf "$work" && mkdir -p "$work/win-installers"
+          # Notes: Linux .deb + AppImage
+          target/release/slime package apps/notes --no-window \
+            --name "Notes" --id "dev.slime.notes" --version "0.1.0" \
+            --categories "Utility;TextEditor;" --format deb,appimage --out "$work/notes-linux"
+          sudo dpkg -i "$work/notes-linux/notes_0.1.0_amd64.deb"
+          test -f /usr/share/applications/dev.slime.notes.desktop
+          test -f /usr/share/icons/hicolor/256x256/apps/notes.png
+          /usr/bin/notes --self-test
+          SLIME_GRANT_DESKTOP=1 xvfb-run -a /usr/bin/notes --window-test
+          sudo dpkg -r notes
+          test ! -e /usr/bin/notes
+          APPIMAGE_EXTRACT_AND_RUN=1 "$work/notes-linux/notes-0.1.0-x86_64.AppImage" --self-test
+          # Dispatch: Linux .deb + AppImage
+          target/release/slime package apps/dispatch/desktop/linux --no-window \
+            --name "Dispatch" --id "dev.slime.dispatch" --version "0.1.0" \
+            --categories "Utility;" --format deb,appimage --out "$work/dispatch-linux"
+          sudo dpkg -i "$work/dispatch-linux/dispatch_0.1.0_amd64.deb"
+          test -f /usr/share/applications/dev.slime.dispatch.desktop
+          test -f /usr/share/icons/hicolor/256x256/apps/dispatch.png
+          /usr/bin/dispatch --self-test
+          SLIME_GRANT_DESKTOP=1 xvfb-run -a /usr/bin/dispatch --window-test
+          sudo dpkg -r dispatch
+          test ! -e /usr/bin/dispatch
+          APPIMAGE_EXTRACT_AND_RUN=1 "$work/dispatch-linux/dispatch-0.1.0-x86_64.AppImage" --self-test
+          # Notes + Dispatch: Windows x86_64 cross-compile + NSIS installers
+          target/release/slime build apps/notes --target native \
+            --target-triple x86_64-pc-windows-gnu --release --out "$work/notes-win"
+          x86_64-w64-mingw32-objdump -p "$work/notes-win/notes.exe" | grep -q "DLL Name: SDL3.dll"
+          ! x86_64-w64-mingw32-objdump -p "$work/notes-win/notes.exe" | grep -q "libwinpthread"
+          target/release/slime package apps/notes \
+            --binary "$work/notes-win/notes.exe" \
+            --include /opt/slime-desktop/win-prefix/bin/SDL3.dll \
+            --name "Notes" --id "dev.slime.notes" --version "0.1.0" \
+            --triple x86_64-pc-windows-gnu --format nsis --out "$work/win-installers"
+          file "$work/win-installers/notes-0.1.0-amd64-setup.exe" | grep -q "Nullsoft Installer"
+          target/release/slime build apps/dispatch/desktop/linux --target native \
+            --target-triple x86_64-pc-windows-gnu --release --out "$work/dispatch-win"
+          x86_64-w64-mingw32-objdump -p "$work/dispatch-win/dispatch_viewer.exe" | grep -q "DLL Name: SDL3.dll"
+          ! x86_64-w64-mingw32-objdump -p "$work/dispatch-win/dispatch_viewer.exe" | grep -q "libwinpthread"
+          target/release/slime package apps/dispatch/desktop/linux \
+            --binary "$work/dispatch-win/dispatch_viewer.exe" \
+            --include /opt/slime-desktop/win-prefix/bin/SDL3.dll \
+            --name "Dispatch" --id "dev.slime.dispatch" --version "0.1.0" \
+            --triple x86_64-pc-windows-gnu --format nsis --out "$work/win-installers"
+          file "$work/win-installers/dispatch-0.1.0-amd64-setup.exe" | grep -q "Nullsoft Installer"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-desktop-installers
+          path: ${{ runner.temp }}/slime-pkg-artifacts/win-installers/*-setup.exe
 
   windows-installer-verify:
     name: Windows clean-machine install, launch, and uninstall
@@ -825,32 +883,30 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install NSIS and LLVM
-        run: |
-          choco install -y nsis llvm
-          Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files (x86)\NSIS"
-          Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files\LLVM\bin"
-      - name: Build and verify silent NSIS install, run, and uninstall
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-desktop-installers
+          path: ${{ runner.temp }}/win-installers
+      - name: Verify silent NSIS install, launch, and uninstall (Notes + Dispatch)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          cargo build --release --locked -p slime-cli
-          $work = Join-Path $env:RUNNER_TEMP "slime-win-pkg"
-          if (Test-Path $work) { Remove-Item -Recurse -Force $work }
-          New-Item -ItemType Directory -Path $work -Force | Out-Null
-          Set-Content -Path "$work\hello_desk.slime" -Value 'pub fn main() { println("win pkg ok") }'
-          .\target\release\slime.exe package "$work\hello_desk.slime" --no-window `
-            --name "Hello Desk" --id "dev.slime.hello-desk" --version "0.9.0" `
-            --format nsis --out "$work\out"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $setup = Get-Item "$work\out\hello-desk-0.9.0-amd64-setup.exe"
-          Start-Process -FilePath $setup.FullName -ArgumentList "/S" -Wait
-          $installed = "$env:LOCALAPPDATA\Programs\Hello Desk\hello-desk.exe"
-          if (-not (Test-Path $installed)) { throw "Installed exe missing: $installed" }
-          $out = & $installed
-          if ($out -ne "win pkg ok") { throw "Unexpected stdout: $out" }
-          $uninst = "$env:LOCALAPPDATA\Programs\Hello Desk\Uninstall.exe"
-          Start-Process -FilePath $uninst -ArgumentList "/S" -Wait
-          Start-Sleep -Seconds 2
-          if (Test-Path $installed) { throw "Uninstall left exe behind: $installed" }
+          foreach ($app in @(
+            @{ Setup = "notes-0.1.0-amd64-setup.exe"; Dir = "Notes"; Exe = "notes.exe"; Id = "dev.slime.notes" },
+            @{ Setup = "dispatch-0.1.0-amd64-setup.exe"; Dir = "Dispatch"; Exe = "dispatch.exe"; Id = "dev.slime.dispatch" }
+          )) {
+            $setupPath = Join-Path "$env:RUNNER_TEMP\win-installers" $app.Setup
+            Start-Process -FilePath $setupPath -ArgumentList "/S" -Wait
+            $exePath = "$env:LOCALAPPDATA\Programs\$($app.Dir)\$($app.Exe)"
+            $dllPath = "$env:LOCALAPPDATA\Programs\$($app.Dir)\SDL3.dll"
+            $lnkPath = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\$($app.Dir)\$($app.Dir).lnk"
+            if (-not (Test-Path $exePath)) { throw "Installed exe missing: $exePath" }
+            if (-not (Test-Path $dllPath)) { throw "Bundled SDL3.dll missing: $dllPath" }
+            if (-not (Test-Path $lnkPath)) { throw "Start Menu shortcut missing: $lnkPath" }
+            & $exePath --self-test
+            if ($LASTEXITCODE -ne 0) { throw "$($app.Exe) --self-test failed with $LASTEXITCODE" }
+            $uninst = "$env:LOCALAPPDATA\Programs\$($app.Dir)\Uninstall.exe"
+            Start-Process -FilePath $uninst -ArgumentList "/S" -Wait
+            Start-Sleep -Seconds 2
+            if (Test-Path $exePath) { throw "Uninstall left exe behind: $exePath" }
+          }

@@ -661,6 +661,24 @@ pub fn compile_native_with_units(
                 cap_link_args.push(fw.to_owned());
             }
         }
+    } else if uses_cap_desktop && is_win && is_cross {
+        let win_prefix = std::env::var_os("SLIME_WINDOWS_SDL3_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.join("include/SDL3/SDL.h").is_file())
+            .or_else(|| {
+                let p = PathBuf::from("/opt/slime-desktop/win-prefix");
+                p.join("include/SDL3/SDL.h").is_file().then_some(p)
+            });
+        if let Some(prefix) = win_prefix {
+            cap_cflags.push("-DSLIME_HAS_SDL3".to_owned());
+            cap_cflags.push(format!("-I{}", prefix.join("include").display()));
+            cap_link_args.push(format!("-L{}", prefix.join("lib").display()));
+            cap_link_args.push("-lSDL3".to_owned());
+            if prefix.join("include/SDL3_ttf/SDL_ttf.h").is_file() {
+                cap_cflags.push("-DSLIME_HAS_SDL3_TTF".to_owned());
+                cap_link_args.push("-lSDL3_ttf".to_owned());
+            }
+        }
     }
     if uses_http_ffi {
         if is_cross {
@@ -821,7 +839,11 @@ pub fn compile_native_with_units(
             }
         }
         if uses_threads && gcc_has_pthread {
-            cmd.arg("-pthread");
+            if is_win {
+                cmd.args(["-Wl,-Bstatic", "-lwinpthread", "-Wl,-Bdynamic"]);
+            } else {
+                cmd.arg("-pthread");
+            }
         }
         for arg in &cap_link_args {
             cmd.arg(arg);

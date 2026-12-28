@@ -72,6 +72,10 @@ uint32_t slime_cap_process_env(
 }
 
 void slime_cap_process_install_shutdown_signals(void) {
+#if defined(_WIN32)
+    (void)signal(SIGINT, on_shutdown_signal);
+    (void)signal(SIGTERM, on_shutdown_signal);
+#else
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_shutdown_signal;
@@ -79,6 +83,7 @@ void slime_cap_process_install_shutdown_signals(void) {
     sa.sa_flags = 0;
     (void)sigaction(SIGINT, &sa, NULL);
     (void)sigaction(SIGTERM, &sa, NULL);
+#endif
 }
 
 uint8_t slime_cap_process_shutdown_requested(void) {
@@ -99,6 +104,46 @@ void slime_cap_process_exit(int32_t code) {
 uint32_t slime_cap_process_stdin_readline(uint8_t **out_ptr, uint64_t *out_len) {
     if (out_ptr) *out_ptr = NULL;
     if (out_len) *out_len = 0u;
+#if defined(_WIN32)
+    size_t cap = 256u;
+    size_t len = 0u;
+    char *line = (char *)malloc(cap);
+    if (!line) return 1u;
+    for (;;) {
+        int ch = fgetc(stdin);
+        if (ch == EOF) {
+            if (len == 0u) {
+                free(line);
+                return 1u;
+            }
+            break;
+        }
+        if (len + 1u >= cap) {
+            if (cap >= (1u << 24)) {
+                free(line);
+                return 1u;
+            }
+            size_t next_cap = cap * 2u;
+            char *grown = (char *)realloc(line, next_cap);
+            if (!grown) {
+                free(line);
+                return 1u;
+            }
+            line = grown;
+            cap = next_cap;
+        }
+        line[len++] = (char)ch;
+        if (ch == '\n') break;
+    }
+    while (len > 0u && (line[len - 1u] == '\n' || line[len - 1u] == '\r')) {
+        len--;
+    }
+    line[len] = '\0';
+    if (out_ptr) *out_ptr = (uint8_t *)line;
+    else free(line);
+    if (out_len) *out_len = (uint64_t)len;
+    return 0u;
+#else
     char *line = NULL;
     size_t cap = 0u;
     ssize_t n = getline(&line, &cap, stdin);
@@ -113,6 +158,7 @@ uint32_t slime_cap_process_stdin_readline(uint8_t **out_ptr, uint64_t *out_len) 
     else free(line);
     if (out_len) *out_len = (uint64_t)n;
     return 0u;
+#endif
 }
 
 uint32_t slime_cap_process_current_dir(uint8_t **out_ptr, uint64_t *out_len) {
