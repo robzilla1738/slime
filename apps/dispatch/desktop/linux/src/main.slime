@@ -193,9 +193,16 @@ fn handle_dialogs(mut win: DesktopWindow, mut v: DispatchViewer, mut frame: UiFr
         match win.save_file_dialog("points.json", "*.json") {
             Ok(mut f) => {
                 let raw = v.export_snapshot_json()
-                let _ = f.write(raw.as_bytes())
+                match f.write(raw.as_bytes()) {
+                    Ok(n) if n == raw.len() => {
+                        v.pending_save = false
+                    },
+                    _ => {
+                        v.pending_save = false
+                        v.error_box.show("Export failed", "Could not write snapshot.")
+                    },
+                }
                 let _ = f.close()
-                v.pending_save = false
             },
             Err(_) => { v.pending_save = false },
         }

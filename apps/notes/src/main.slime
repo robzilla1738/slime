@@ -7,7 +7,7 @@
 //!   commits named `a11y` nodes + `menu` items, processes events until `EV_NONE`/`EV_CLOSE`.
 
 mod notes
-use notes.{ID_NOTE_EDITOR, ID_OPEN_BTN, ID_SAVE_BTN, ID_THEME_CHK, NotesApp}
+use notes.{ID_NOTE_EDITOR, ID_OPEN_BTN, ID_SAVE_BTN, ID_THEME_CHK, MENU_EDIT_PASTE, NotesApp}
 use std.ui.{
     KeyModifiers,
     UiDrawCmd,
@@ -185,9 +185,17 @@ fn handle_dialogs(mut win: DesktopWindow, mut app: NotesApp, mut frame: UiFrame)
     if frame.has_save_file_request() {
         match win.save_file_dialog(app.filename.as_str(), "*.txt") {
             Ok(mut f) => {
+                let raw = app.editor.text.clone()
                 let fname = app.filename.clone()
-                let text = app.complete_save(fname.as_str())
-                let _ = f.write(text.as_bytes())
+                match f.write(raw.as_bytes()) {
+                    Ok(n) if n == raw.len() => {
+                        let _ = app.complete_save(fname.as_str())
+                    },
+                    _ => {
+                        app.pending_save = false
+                        app.dialog.show("Save failed", "Could not write file.")
+                    },
+                }
                 let _ = f.close()
             },
             Err(_) => { app.pending_save = false },
@@ -309,7 +317,9 @@ fn run_window(test_mode: bool) -> i32 uses { Desktop, Stdio } {
         if kind == 3u32 {
             frame.mods = map_sdl_mods(win.event_u32(0u32))
             frame.key = map_sdl_key(win.event_u32(1u32))
-            if frame.mods.command() && match frame.key { UiKey.KeyV => true, _ => false } {
+            let is_v = match frame.key { UiKey.KeyV => true, _ => false }
+            let is_enter = match frame.key { UiKey.Enter => true, _ => false }
+            if (frame.mods.command() && is_v) || (app.ctx_menu.open && is_enter) {
                 if let Ok(clip) = win.clipboard_get() {
                     frame.clipboard = clip
                 }
@@ -328,13 +338,24 @@ fn run_window(test_mode: bool) -> i32 uses { Desktop, Stdio } {
             let btn = win.event_u32(3u32)
             frame.pointer_pressed = btn == 1u32
             frame.right_pressed = btn == 3u32
+            if btn == 1u32 && (app.open_menu >= 0 || app.ctx_menu.open) {
+                if let Ok(clip) = win.clipboard_get() {
+                    frame.clipboard = clip
+                }
+            }
         } else if kind == 10u32 {
             frame.scroll_delta = -win.event_f32(3u32) * 24.0
         } else if kind == 11u32 {
             width = max(320.0, win.event_u32(5u32).to_f32())
             height = max(240.0, win.event_u32(6u32).to_f32())
         } else if kind == 17u32 {
-            app.apply_menu_action(win.event_u32(11u32), mut frame)
+            let act = win.event_u32(11u32)
+            if act == MENU_EDIT_PASTE {
+                if let Ok(clip) = win.clipboard_get() {
+                    frame.clipboard = clip
+                }
+            }
+            app.apply_menu_action(act, mut frame)
         } else if kind == 18u32 {
             let target = win.event_u32(11u32)
             let act = win.event_u32(3u32)
