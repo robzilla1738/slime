@@ -393,11 +393,53 @@ impl<'a> Parser<'a> {
     }
 
     #[inline]
+    fn is_unconditional_binary_continuation(&self) -> bool {
+        matches!(
+            self.cur_kind(),
+            TokenKind::AmpAmp
+                | TokenKind::Plus
+                | TokenKind::Star
+                | TokenKind::Slash
+                | TokenKind::Percent
+                | TokenKind::EqEq
+                | TokenKind::BangEq
+                | TokenKind::Lt
+                | TokenKind::LtEq
+                | TokenKind::Gt
+                | TokenKind::GtEq
+                | TokenKind::Shl
+                | TokenKind::Shr
+                | TokenKind::Caret
+                | TokenKind::Amp
+        )
+    }
+
+    fn line_indent(&self, offset: u32) -> usize {
+        let bytes = self.source.as_bytes();
+        let pos = (offset as usize).min(bytes.len());
+        let line_start = bytes[..pos].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        bytes[line_start..]
+            .iter()
+            .take_while(|&&b| b == b' ' || b == b'\t')
+            .count()
+    }
+
+    #[inline]
+    fn is_leading_binary_continuation(&self, lhs_start: u32) -> bool {
+        if self.is_unconditional_binary_continuation() {
+            return true;
+        }
+        matches!(self.cur_kind(), TokenKind::Minus | TokenKind::PipePipe)
+            && self.line_indent(self.cur_span().start) > self.line_indent(lhs_start)
+    }
+
+    #[inline]
     fn at_stmt_terminator(&self) -> bool {
         matches!(self.cur_kind(), TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof)
             || (self.cur_has_newline()
                 && self.last_ended_stmt
-                && (!self.cur_kind().is_continuation() || self.is_newline_enum_shorthand()))
+                && (!self.cur_kind().is_continuation() || self.is_newline_enum_shorthand())
+                && !self.is_unconditional_binary_continuation())
     }
 
     fn eat_term(&mut self) {
@@ -2241,6 +2283,7 @@ impl<'a> Parser<'a> {
                 && self.cur_has_newline()
                 && self.last_ended_stmt
                 && !self.is_dot_continuation()
+                && !self.is_leading_binary_continuation(lhs.span.start)
             {
                 break;
             }
@@ -3415,6 +3458,23 @@ impl<'a> Parser<'a> {
                     };
                     let inner = &value[expr_start..end_idx];
                     let (raw_expr_src, spec) = split_format_expr_and_spec(inner);
+                    if let Some(ref s) = spec {
+                        let valid_spec = matches!(s.as_str(), "x" | "X" | "b")
+                            || s.strip_prefix('.')
+                                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
+                        if !valid_spec {
+                            self.diagnostics.push(
+                                Diagnostic::error(format!("invalid format specifier `{s}` in string interpolation"))
+                                    .with_code("E0102")
+                                    .with_primary(span, "expected `:x`, `:X`, `:b`, or `:.N`")
+                                    .with_help("if this is literal text (such as JSON), escape literal braces as `{{` and `}}`"),
+                            );
+                            return Expr {
+                                kind: ExprKind::Error,
+                                span,
+                            };
+                        }
+                    }
                     let expr_src = raw_expr_src.trim();
                     if expr_src.is_empty() {
                         self.diagnostics.push(

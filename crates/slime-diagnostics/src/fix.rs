@@ -151,8 +151,8 @@ fn typo_suggestion(needle: &str, cand: &str, message: String, span: Span) -> Sug
 
 fn max_typo_dist(len: usize) -> usize {
     match len {
-        0..=2 => 1,
-        3..=5 => 2,
+        0..=4 => 1,
+        5 => 2,
         _ => 3,
     }
 }
@@ -401,11 +401,7 @@ fn synthesize_one(
             snippet,
             false,
         ),
-        "E_LINEAR_UNCONSUMED" => vec![Suggestion::needs_review(
-            "consume the `@linear` handle before this point",
-            span.shrink_to_start(),
-            "/* consume handle */ ",
-        )],
+        "E_LINEAR_UNCONSUMED" => Vec::new(),
         "E_MOVE_OUT_OF_BORROW" => vec![Suggestion::needs_review(
             "borrow by read view, accept `take`, or use `swap(mut a, mut b)` or `replace(mut a, take b)` on mutable storage",
             span,
@@ -673,7 +669,7 @@ fn fix_syntax(span: Span, file: &SourceFile, msg: &str) -> Vec<Suggestion> {
         return vec![Suggestion::safe("insert `=`", span.shrink_to_start(), "= ")];
     }
     if msg.contains("expected `{`") {
-        return vec![Suggestion::safe("insert `{`", span.shrink_to_start(), "{ ")];
+        return vec![Suggestion::needs_review("insert `{`", span.shrink_to_start(), "{ ")];
     }
     // Missing field/method after `.` when followed by non-digit (wait: check trailing float already handled).
     Vec::new()
@@ -1674,15 +1670,13 @@ fn fix_mutability(
         }
     }
     // Source fallback: look for `let <name>` before `span.start`.
+    // Never rewrite `for <name> in ...` to `for mut <name>` because that mutates the collection.
     let before = &src[..file.clamp_offset(span.start)];
-    let needle = format!("let {name}");
-    if let Some(pos) = before.rfind(&needle) {
-        let after = pos + needle.len();
-        let next_is_ident = src
-            .as_bytes()
-            .get(after)
-            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
-        if !next_is_ident {
+    let is_ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    if let Some(pos) = before.rfind(&format!("let {name}")) {
+        let prev_ok = pos == 0 || !is_ident_byte(src.as_bytes()[pos - 1]);
+        let after = pos + 4 + name.len();
+        if prev_ok && !src.as_bytes().get(after).is_some_and(|&b| is_ident_byte(b)) {
             let insert_at = (pos + 4) as u32;
             return vec![Suggestion::safe(
                 format!("declare `{name}` as `let mut {name}`"),

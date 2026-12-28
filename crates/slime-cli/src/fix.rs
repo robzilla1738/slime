@@ -459,7 +459,13 @@ fn render_human(reports: &[FixFileReport], plan: bool) -> String {
             }
             continue;
         }
-        let verb = if plan { "plan" } else { "fixed" };
+        let verb = if plan {
+            "plan"
+        } else if r.errors_after == 0 {
+            "fixed"
+        } else {
+            "partial"
+        };
         out.push_str(&format!(
             "{verb}: {} ({} edit(s), {} -> {} error(s), {} skipped)\n",
             r.file,

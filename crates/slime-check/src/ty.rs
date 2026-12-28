@@ -1278,6 +1278,11 @@ impl TypeCtx {
         if let (Ty::String, Ty::Str) = (&a, &e) {
             return true;
         }
+        if let (Ty::View(inner) | Ty::MutView(inner), Ty::Str) = (&a, &e) {
+            if self.resolve(inner) == Ty::String {
+                return true;
+            }
+        }
         // Prevent mutability escalation (`view T` -> `mut T`).
         if matches!((&a, &e), (Ty::View(_), Ty::MutView(_))) {
             return false;

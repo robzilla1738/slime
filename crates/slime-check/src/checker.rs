@@ -2690,12 +2690,15 @@ impl<'a> Checker<'a> {
                 self.record_escaping_closure_let(pattern, init);
                 self.record_closure_captures_let(pattern, init);
                 if self.temp_row_view_ids.contains(&init.id) {
-                    self.diagnostics.push(
-                        Diagnostic::error("borrowed view of non-Copy Vec element cannot outlive the expression")
-                            .with_code("E0409")
-                            .with_primary(init.span, "view derived from temporary row borrow")
-                            .with_help("use `v[i].field.as_str()` inline (e.g. in `==`, `println`, or a function call)"),
-                    );
+                    let backed_by_local = !is_mut && !self.view_sources(init).is_empty();
+                    if !backed_by_local {
+                        self.diagnostics.push(
+                            Diagnostic::error("borrowed view of non-Copy Vec element cannot outlive the expression")
+                                .with_code("E0409")
+                                .with_primary(init.span, "view derived from temporary row borrow")
+                                .with_help("use `v[i].field.as_str()` inline (e.g. in `==`, `println`, or a function call)"),
+                        );
+                    }
                 }
             }
             HirStmtKind::Assign { target, op, value } => {
@@ -6284,14 +6287,22 @@ impl<'a> Checker<'a> {
             let _ = self.check_expr(&a.value, None);
         }
         if !matches!(resolved, Ty::Error | Ty::Never) {
-            self.diagnostics.push(
-                Diagnostic::error(format!(
-                    "no method named `{method}` found for type `{}`",
-                    resolved.display(self.hir)
-                ))
-                .with_code("E0310")
-                .with_primary(method_span, "unknown method"),
-            );
+            let mut diag = Diagnostic::error(format!(
+                "no method named `{method}` found for type `{}`",
+                resolved.display(self.hir)
+            ))
+            .with_code("E0310")
+            .with_primary(method_span, "unknown method");
+            if method == "next" && matches!(&resolved, Ty::VecList(_)) {
+                diag = diag.with_help("`Vec<T>` is indexed with `v[i]` or `v.get(i)`; call `v.iter()` to iterate");
+            } else if matches!(method, "as_ptr" | "as_mut_ptr")
+                && matches!(&resolved, Ty::VecList(_) | Ty::Slice(_) | Ty::Array(..))
+            {
+                diag = diag.with_help(
+                    "pass the slice or `Vec` directly to `extern \"c\"` functions taking `[u8]` / `mut [u8]` instead of raw pointers",
+                );
+            }
+            self.diagnostics.push(diag);
         }
         Ty::Error
     }
@@ -6711,7 +6722,19 @@ impl<'a> Checker<'a> {
                 }
             }
             if !self.tctx.unify(&out_ty, &bty) {
-                self.type_mismatch(arm.body.span, &out_ty, &bty);
+                let out_r = self.tctx.resolve(&out_ty);
+                let bty_r = self.tctx.resolve(&bty);
+                let view_str_pair = |x: &Ty, y: &Ty| {
+                    matches!((x, y), (Ty::View(inner) | Ty::MutView(inner), Ty::Str)
+                        if self.tctx.resolve(inner) == Ty::String)
+                };
+                if expected.is_none() && view_str_pair(&out_r, &bty_r) {
+                    out_ty = Ty::Str;
+                } else if view_str_pair(&bty_r, &out_r) {
+                    // `view String` coerces to `str` during MIR lowering.
+                } else {
+                    self.type_mismatch(arm.body.span, &out_ty, &bty);
+                }
             }
             if matches!(self.tctx.resolve(&out_ty), Ty::Infer(_)) && !matches!(bty, Ty::Never) {
                 out_ty = bty;
@@ -7528,7 +7551,10 @@ impl<'a> Checker<'a> {
         } else {
             methods
         };
-        let help = if !is_field && methods.is_empty() && !providers.is_empty() {
+        let help = if !is_field && cap_name == "Env" && matches!(member, "get" | "var") {
+            "to read environment variables, use `Process.env(\"NAME\")` (with `uses { Process }`)"
+                .to_owned()
+        } else if !is_field && methods.is_empty() && !providers.is_empty() {
             format!(
                 "`{cap_name}.{}` is a provider. Binding it does not add methods.",
                 providers[0]

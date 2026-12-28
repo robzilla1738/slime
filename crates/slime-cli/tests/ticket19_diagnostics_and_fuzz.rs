@@ -79,9 +79,9 @@ fn diagnostics_for_utf8_mut_addr_plus_length_and_alias_are_accurate() {
     assert!(o2.status.success(), "{}", String::from_utf8_lossy(&o2.stderr));
     let _ = fs::remove_dir_all(&d2);
 
-    // 3. Leading `+` on a new line suggests moving operator to previous line.
+    // 3. Orphan leading `+` after `;` on a new line still suggests moving operator to previous line.
     let d3 = pkg("plus");
-    fs::write(d3.join("src/main.slime"), "fn main() -> i32 {\n    let x = 1\n    + 2\n}\n").unwrap();
+    fs::write(d3.join("src/main.slime"), "fn main() -> i32 {\n    let x = 1;\n    + 2\n}\n").unwrap();
     let o3 = Command::new(slime_bin()).current_dir(&d3).args(["check", "."]).output().unwrap();
     let e3 = String::from_utf8_lossy(&o3.stderr);
     assert!(!o3.status.success());
