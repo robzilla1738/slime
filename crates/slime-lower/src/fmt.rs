@@ -921,7 +921,7 @@ impl MirLowerCtx<'_> {
             table_id: ids.1,
             span,
         };
-        self.emit_fmt_place(bc, &Place::local(tmp), ty, FmtSpec::parse(None), &mut sink, span, 0);
+        self.emit_fmt_place(bc, &Place::local(tmp), ty, FormatSpec::default(), &mut sink, span, 0);
         Operand::Move(Place::local(buf_local))
     }
 
