@@ -14,6 +14,6 @@ dependencies = []
 name = "dispatch_viewer"
 version = "0.1.0"
 source = "path:dispatch_viewer"
-sha256 = "6421a6352ee369bbef63a326b0ddb2d68ca7fb3ce82d753cf72902313fe5fd68"
+sha256 = "d7039bf79032e6b48f32f6383481245ec2072b60004fc37c3fe3c79cf88f0fe8"
 dependencies = ["dispatch_score"]
 capabilities = ["Desktop", "Process", "Stdio"]
