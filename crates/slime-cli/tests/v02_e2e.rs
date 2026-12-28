@@ -147,8 +147,12 @@ fn run_native_window(bin: &Path, input_bits: u32, frames: u32) -> String {
         String::from_utf8_lossy(&out.stderr)
     );
     let report = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    let expected = if cfg!(target_os = "macos") { "appkit" } else { "x11" };
-    assert_eq!(parse_json_py(&report, "d['backend']"), expected);
+    let backend = parse_json_py(&report, "d['backend']");
+    if cfg!(target_os = "macos") {
+        assert_eq!(backend, "appkit");
+    } else {
+        assert!(backend == "sdl-x11" || backend == "sdl-wayland", "unexpected backend: {backend}");
+    }
     assert_eq!(parse_json_py(&report, "d['presented']"), frames.to_string());
     assert_eq!(parse_json_py(&report, "d['frames']"), frames.to_string());
     report
