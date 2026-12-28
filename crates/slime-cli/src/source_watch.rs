@@ -601,6 +601,8 @@ pub(crate) use macos::Notifications;
 const NOTIFICATION_POLL: Duration = Duration::from_millis(250);
 #[cfg(target_os = "linux")]
 const WRITE_CLOSE_WAIT: Duration = Duration::from_millis(75);
+#[cfg(target_os = "linux")]
+const EMPTY_CLOSE_WAIT: Duration = Duration::from_millis(1000);
 
 // Linux reports IN_MODIFY for truncation and for each partial write.
 // A close can arrive while the one-slot notification channel is full.
@@ -886,7 +888,7 @@ impl Notifications {
                         .map(|(path, _)| path.clone())
                         .collect();
                     self.writes.settle_empty(
-                        NOTIFICATION_POLL - interval,
+                        EMPTY_CLOSE_WAIT - interval,
                         &before_closed,
                         &targets,
                         |path| files.get(path) != inputs.files.get(path),
@@ -1071,7 +1073,8 @@ fn poll_before_modify_waits_for_delayed_close_on_empty_source() {
     expected.insert(path.clone(), Some(blake3::hash(b"// finished")));
     std::thread::scope(|scope| {
         scope.spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
+            // Exceed NOTIFICATION_POLL (250 ms) to verify EMPTY_CLOSE_WAIT.
+            std::thread::sleep(Duration::from_millis(300));
             writer.write_all(b"// finished").expect("finish write");
         });
         assert_eq!(

@@ -1441,6 +1441,11 @@ impl From<String> for CompileError {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn compile_tests_for_watch(file: &str) -> Result<TestProgram, String> {
+    compile_tests(file, false, true, true, true, false).map_err(CompileError::into_message)
+}
+
 fn compile_tests(
     file: &str,
     locked: bool,
