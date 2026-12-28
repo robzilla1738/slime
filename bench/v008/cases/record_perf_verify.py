@@ -118,7 +118,7 @@ def verify(root, binaries, log):
     ladder = [1, 4, 16, 32]
     allowed = {
         (5, 32 if service == "w5" else 100, 1000),
-        (15, 32 if service == "w5" else 100, 1000 if service == "w5" else 5000),
+        (15, 32 if service == "w5" else 100, 1000 if service == "w5" else 4000),
     }
     pairs, warmup, measured = plan["pairs"], plan["warmup"], plan["measured"]
     require(plan["ladder"] == ladder and (pairs, warmup, measured) in allowed, "paired protocol")

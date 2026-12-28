@@ -40,19 +40,21 @@ def request_counts(service, smoke=False):
     if smoke:
         return 32, 100
     # Keep W5 at 1,000 (9.57 MiB < 16 MiB default cap at ~9,723 B/order);
-    # raise Shop to 5,000 for 5x p99 tail stability.
-    return (32, 1000) if service == "w5" else (100, 5000)
+    # run Shop at 4,000 (~13.6 MiB for 4,110 reqs < 16 MiB default cap, 4x tail stability).
+    return (32, 1000) if service == "w5" else (100, 4000)
 
 
 def compile_load_client():
-    digest = sha256(LOAD_CLIENT_SRC.read_bytes()).hexdigest()[:16]
+    cc = os.environ.get("CC", "cc")
+    source = LOAD_CLIENT_SRC.read_bytes()
+    digest = sha256(source + b"\0" + cc.encode()).hexdigest()[:16]
     binary = Path(tempfile.gettempdir()) / f"slime-record-load-client-{digest}"
     if binary.is_file():
         return binary
     tmp = binary.with_name(f"{binary.name}.{os.getpid()}.tmp")
     try:
         subprocess.run(
-            ["cc", "-std=c11", "-O2", "-pthread", "-Wall", "-Wextra", "-Werror",
+            [cc, "-std=c11", "-O2", "-pthread", "-Wall", "-Wextra", "-Werror",
              str(LOAD_CLIENT_SRC), "-o", str(tmp)],
             check=True,
         )
