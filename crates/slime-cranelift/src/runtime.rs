@@ -2654,9 +2654,73 @@ extern "C" fn rt_capability_call(
             (method.as_str(), vals)
         };
 
-        let call_res = host
-            .caps_slot
-            .call_provider(|caps| caps.call(&cap, call_method, &call_vals));
+        let net_dl_idx = if host.fiber.is_some() && cap == "Net" {
+            match call_method {
+                "tcplistener_accept" | "tcp_connect" => Some(1),
+                "tcpstream_read_into" | "tcpstream_write" => Some(2),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let call_res = if let Some(dl_idx) = net_dl_idx {
+            let orig_dl = match call_vals.get(dl_idx) {
+                Some(Value::U64(dl)) => *dl,
+                _ => 0,
+            };
+            if orig_dl == 0 {
+                host.caps_slot
+                    .call_provider(|caps| caps.call(&cap, call_method, &call_vals))
+            } else {
+                // Poll with deadline 0 so worker threads never hold `caps_slot`'s mutex
+                // across blocking `accept`/`connect`/`read`/`write` waits (prevents deadlock).
+                let mut poll_vals = call_vals;
+                poll_vals[dl_idx] = Value::U64(0);
+                loop {
+                    let res = host
+                        .caps_slot
+                        .call_provider(|caps| caps.call(&cap, call_method, &poll_vals));
+                    let is_would_block = matches!(
+                        res,
+                        Some(Ok(Value::Enum { variant: 1, ref payload, .. }))
+                            if payload.first() == Some(&Value::U32(4))
+                    );
+                    if !is_would_block {
+                        break res;
+                    }
+                    if host.task_cancelled() {
+                        break Some(Ok(Value::Enum {
+                            id: slime_mir::EnumId(0),
+                            variant: 1,
+                            payload: vec![Value::U32(11)],
+                        }));
+                    }
+                    if orig_dl != u64::MAX {
+                        let now = match host
+                            .caps_slot
+                            .call_provider(|caps| caps.call("Clock", "now_ns", &[]))
+                        {
+                            Some(Ok(Value::U64(t))) => t,
+                            _ => break res,
+                        };
+                        if now >= orig_dl {
+                            break Some(Ok(Value::Enum {
+                                id: slime_mir::EnumId(0),
+                                variant: 1,
+                                payload: vec![Value::U32(11)],
+                            }));
+                        }
+                        let rem = orig_dl - now;
+                        std::thread::sleep(std::time::Duration::from_nanos(rem.min(1_000_000)));
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+            }
+        } else {
+            host.caps_slot
+                .call_provider(|caps| caps.call(&cap, call_method, &call_vals))
+        };
         let mut val = match call_res {
             Some(Ok(v)) => v,
             Some(Err(code)) => {
