@@ -797,9 +797,8 @@ jobs:
           work="$(mktemp -d "$RUNNER_TEMP/slime-pkg.XXXXXX")"
           trap 'rm -rf "$work"' EXIT
           cat > "$work/hello_desk.slime" <<'EOF'
-          pub fn main() -> i32 {
+          pub fn main() {
               println("packaged ok")
-              0
           }
           EOF
           target/release/slime package "$work/hello_desk.slime" --no-window \
@@ -840,7 +839,7 @@ jobs:
           $work = Join-Path $env:RUNNER_TEMP "slime-win-pkg"
           if (Test-Path $work) { Remove-Item -Recurse -Force $work }
           New-Item -ItemType Directory -Path $work -Force | Out-Null
-          Set-Content -Path "$work\hello_desk.slime" -Value 'pub fn main() -> i32 { println("win pkg ok"); 0 }'
+          Set-Content -Path "$work\hello_desk.slime" -Value 'pub fn main() { println("win pkg ok") }'
           .\target\release\slime.exe package "$work\hello_desk.slime" --no-window `
             --name "Hello Desk" --id "dev.slime.hello-desk" --version "0.9.0" `
             --format nsis --out "$work\out"
