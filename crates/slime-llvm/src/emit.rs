@@ -1561,7 +1561,8 @@ pub(super) fn emit_native_allocator(out: &mut String, record: bool) {
         out.push_str("declare void @slime_runtime_record_alloc(ptr, i64)\n");
         out.push_str("declare void @slime_runtime_record_free_release(ptr)\n");
     }
-    let _ = writeln!(out, "define internal ptr @__slime_alloc(i64 %bytes) nounwind #0 {{");
+    let attrs = if record { "nounwind noinline" } else { "nounwind #0" };
+    let _ = writeln!(out, "define internal ptr @__slime_alloc(i64 %bytes) {attrs} {{");
     let _ = writeln!(out, "  %sz_is_z = icmp eq i64 %bytes, 0");
     let _ = writeln!(out, "  %sz = select i1 %sz_is_z, i64 8, i64 %bytes");
     let _ = writeln!(out, "  %p = call ptr @malloc(i64 %sz)");
@@ -1582,7 +1583,7 @@ pub(super) fn emit_native_allocator(out: &mut String, record: bool) {
     let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::OutOfMemory as u32);
     let _ = writeln!(out, "  unreachable");
     let _ = writeln!(out, "}}");
-    let _ = writeln!(out, "define internal void @__slime_free(ptr %p) nounwind #0 {{");
+    let _ = writeln!(out, "define internal void @__slime_free(ptr %p) {attrs} {{");
     let _ = writeln!(out, "  %null = icmp eq ptr %p, null");
     let _ = writeln!(out, "  br i1 %null, label %done, label %do_free");
     let _ = writeln!(out, "do_free:");
@@ -5629,8 +5630,22 @@ impl<'a> FnEmitter<'a> {
             }
             Statement::CapabilityCall { cap, method, args, dst, span, .. } => {
                 if self.opts.target == Target::Native {
-                    let site = cap == "Db" && (method != "barrier" || self.fault_inject)
-                        && self.begin_db_site(*span);
+                    let emits_record = cap == "Db"
+                        && (matches!(
+                            method.as_str(),
+                            "open"
+                                | "dbconn_prepare"
+                                | "dbconn_begin_tx"
+                                | "dbconn_set_busy_deadline"
+                                | "dbconn_schema_version"
+                                | "dbconn_close"
+                                | "dbstmt_query"
+                                | "dbstmt_exec"
+                                | "dbstmt_finalize"
+                                | "dbtx_commit"
+                                | "dbtx_rollback"
+                        ) || (self.fault_inject && method == "barrier"));
+                    let site = emits_record && self.begin_db_site(*span);
                     let emitted = self.emit_native_cap_call(cap, method, args, dst.as_ref())?;
                     if site { self.end_db_site(); }
                     if emitted { return Ok(()); }

@@ -2431,7 +2431,6 @@ int slime_chan_recv_state(slime_chan_t *chan, void *out_item) {
     slime_task_id_t wake_sender = 0;
     uint64_t rseq = 0;
     uint64_t sseq = 0;
-    SLIME_REC_TLS_FLUSH();
     st_mutex_lock(&chan->mu);
     if (chan->len == 0) {
         if (chan->cap == 0 && chan->blk_send_head) {
