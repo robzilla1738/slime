@@ -849,10 +849,12 @@ fn slow_first_caller_renews_batch_window_once_while_second_is_truncated() {
         (overlay, inputs, first_id, second_id)
     };
     let pause = |duration: Duration| {
-        let start = Instant::now();
         #[cfg(target_os = "macos")]
-        while start.elapsed() < duration {
-            std::thread::yield_now();
+        {
+            let start = Instant::now();
+            while start.elapsed() < duration {
+                std::thread::yield_now();
+            }
         }
         #[cfg(not(target_os = "macos"))]
         std::thread::sleep(duration);
