@@ -3,13 +3,16 @@ set -eu
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 root=$(CDPATH='' cd -- "$here/../../../.." && pwd)
 cd "$here"
-pkg-config --exists 'gtk+-3.0 >= 3.24' 'sqlite3 >= 3.38'
 mkdir -p .build
-"${SLIME_BIN:-$root/target/release/slime}" build "$root/packages/dispatch_score" \
-    --lib --release --target c --locked --out "$here/.build"
-${CC:-cc} -std=c11 -O2 -Wall -Wextra -Werror -I.build \
-    viewer.c .build/libdispatch_score.a $(pkg-config --cflags --libs gtk+-3.0 sqlite3) -lm \
-    -o .build/dispatch
+slime_bin="${SLIME_BIN:-$root/target/release/slime}"
+if [ ! -x "$slime_bin" ] && [ -x "$root/target/debug/slime" ]; then
+    slime_bin="$root/target/debug/slime"
+fi
+"$slime_bin" build "$here" --release --locked --out "$here/.build"
 if [ "${1:-}" = --test ]; then
-    G_DEBUG=fatal-warnings .build/dispatch --self-test
+    if [ -n "${SLIME_GRANT_DESKTOP:-}" ] || [ -n "${SLIME_DESKTOP_HEADLESS:-}" ] || [ -n "${SLIME_DESKTOP_REPLAY:-}" ]; then
+        "$here/.build/dispatch_viewer" --window-test
+    else
+        SLIME_DESKTOP_HEADLESS=1 "$here/.build/dispatch_viewer" --window-test
+    fi
 fi

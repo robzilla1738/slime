@@ -2012,6 +2012,53 @@ impl UiFrame {
     }
 }
 
+@no_alloc
+pub fn rgba_u32(c: vec4) -> u32 {
+    let r = clamp(c.x * 255.0 + 0.5, 0.0, 255.0).trunc_i32().to_u32()
+    let g = clamp(c.y * 255.0 + 0.5, 0.0, 255.0).trunc_i32().to_u32()
+    let b = clamp(c.z * 255.0 + 0.5, 0.0, 255.0).trunc_i32().to_u32()
+    let a = clamp(c.w * 255.0 + 0.5, 0.0, 255.0).trunc_i32().to_u32()
+    (r << 24u32) | (g << 16u32) | (b << 8u32) | a
+}
+
+@no_alloc
+pub fn map_sdl_mods(mods: u32) -> KeyModifiers {
+    KeyModifiers {
+        shift: (mods & 1u32) != 0u32,
+        ctrl: (mods & 2u32) != 0u32,
+        alt: (mods & 4u32) != 0u32,
+        super_key: (mods & 8u32) != 0u32,
+    }
+}
+
+@no_alloc
+pub fn map_sdl_key(keycode: u32) -> UiKey {
+    if keycode == 13u32 { return UiKey.Enter }
+    if keycode == 27u32 { return UiKey.Escape }
+    if keycode == 8u32 { return UiKey.Backspace }
+    if keycode == 127u32 { return UiKey.Delete }
+    if keycode == 9u32 { return UiKey.Tab }
+    if keycode == 32u32 { return UiKey.Space }
+    if keycode == 97u32 { return UiKey.KeyA }
+    if keycode == 99u32 { return UiKey.KeyC }
+    if keycode == 102u32 { return UiKey.KeyF }
+    if keycode == 111u32 { return UiKey.KeyO }
+    if keycode == 115u32 { return UiKey.KeyS }
+    if keycode == 118u32 { return UiKey.KeyV }
+    if keycode == 120u32 { return UiKey.KeyX }
+    if keycode == 121u32 { return UiKey.KeyY }
+    if keycode == 122u32 { return UiKey.KeyZ }
+    if keycode == 1073741903u32 { return UiKey.Right }
+    if keycode == 1073741904u32 { return UiKey.Left }
+    if keycode == 1073741905u32 { return UiKey.Down }
+    if keycode == 1073741906u32 { return UiKey.Up }
+    if keycode == 1073741898u32 { return UiKey.Home }
+    if keycode == 1073741901u32 { return UiKey.End }
+    if keycode == 1073741899u32 { return UiKey.PageUp }
+    if keycode == 1073741902u32 { return UiKey.PageDown }
+    UiKey.None
+}
+
 test "text box handles utf8, french, arabic rtl, japanese ime, undo, selection, and clipboard" {
     let mut tb = TextBoxState.new(false)
     tb.insert_text("Zoë, ")

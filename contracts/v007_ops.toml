@@ -1948,9 +1948,9 @@ op_code = 701
 receiver = "cap"
 method = "open"
 c_abi_symbol = "slime_desktop_open"
-signature = "Desktop.open(title: str, width: u32, height: u32) -> Result<Window, DesktopError>"
+signature = "Desktop.open(title: str, width: u32, height: u32) -> Result<DesktopWindow, IoError>"
 args = ["title: str", "width: u32", "height: u32"]
-returns = "Result<Window, DesktopError>"
+returns = "Result<DesktopWindow, IoError>"
 borrow_mode = "borrow_buf"
 partial_io = "all_or_error"
 deadline_unit = "none"
@@ -2146,9 +2146,9 @@ op_code = 710
 receiver = "handle"
 method = "read"
 c_abi_symbol = "slime_desktop_file_read"
-signature = "PickedFile.read(self, offset: u64, limit: usize) -> Result<Vec<u8>, DesktopError>"
+signature = "PickedFile.read(self, offset: u64, limit: usize) -> Result<Vec<u8>, IoError>"
 args = ["offset: u64", "limit: usize"]
-returns = "Result<Vec<u8>, DesktopError>"
+returns = "Result<Vec<u8>, IoError>"
 borrow_mode = "none"
 partial_io = "short_read"
 deadline_unit = "none"
@@ -2168,9 +2168,9 @@ op_code = 711
 receiver = "handle"
 method = "write"
 c_abi_symbol = "slime_desktop_file_write"
-signature = "PickedFile.write(mut self, data: [u8]) -> Result<usize, DesktopError>"
+signature = "PickedFile.write(mut self, data: [u8]) -> Result<usize, IoError>"
 args = ["data: [u8]"]
-returns = "Result<usize, DesktopError>"
+returns = "Result<usize, IoError>"
 borrow_mode = "borrow_buf"
 partial_io = "all_or_error"
 deadline_unit = "none"
@@ -2190,9 +2190,9 @@ op_code = 712
 receiver = "handle"
 method = "close"
 c_abi_symbol = "slime_desktop_file_close"
-signature = "PickedFile.close(take self) -> Result<(), DesktopError>"
+signature = "PickedFile.close(take self) -> Result<(), IoError>"
 args = []
-returns = "Result<(), DesktopError>"
+returns = "Result<(), IoError>"
 borrow_mode = "none"
 partial_io = "all_or_error"
 deadline_unit = "none"
@@ -6855,6 +6855,365 @@ returns = "String"
 example = "pub fn main() uses { Tls, Net } { if false { match Tls.client_ctx(\"\", true, 771u32, \"\") { Ok(ctx) => { match Net.tcp_connect(SockAddr.loopback(1u32), 0u64) { Ok(s) => { match ctx.connect(s, \"localhost\", 100u32) { Ok(ts) => { let _ = ts.alpn(); let _ = ts.close() }, Err(_) => {} } }, Err(_) => {} }; let _ = ctx.free() }, Err(_) => {} } } }"
 targets = ["native"]
 doc = "Returns the negotiated ALPN protocol string."
+
+[[builtins]]
+receiver = "DesktopWindow"
+method = "close"
+kind = "handle"
+cap = "Desktop"
+signature = "DesktopWindow.close(take self) -> Result<(), IoError>"
+params = []
+returns = "Result<Unit, IoError>"
+consumes = true
+example = "pub fn main() uses { Desktop } { if false { match Desktop.open(\"App\", 640u32, 480u32) { Ok(w) => { let _ = w.close() }, Err(_) => {} } } }"
+targets = ["vm", "jit", "native"]
+doc = "Closes and frees the desktop window handle."
+
+[[builtins]]
+receiver = "DesktopWindow"
+method = "next_event"
+kind = "handle"
+cap = "Desktop"
+signature = "DesktopWindow.next_event(mut self, timeout_ms: i32) -> Result<u32, IoError>"
+params = ["i32"]
+returns = "Result<U32, IoError>"
+mutates = true
+example = "pub fn main() uses { Desktop } { if false { match Desktop.open(\"App\", 640u32, 480u32) { Ok(mut w) => { let _ = w.next_event(0); let _ = w.close() }, Err(_) => {} } } }"
+targets = ["vm", "jit", "native"]
+doc = "Waits up to timeout_ms for the next desktop event and returns its event kind code."
+
+[[builtins]]
+receiver = "DesktopWindow"
+method = "event_u32"
+kind = "handle"
+cap = "Desktop"
+signature = "DesktopWindow.event_u32(self, field: u32) -> u32"
+params = ["u32"]
+returns = "U32"
+example = "pub fn main() uses { Desktop } { if false { match Desktop.open(\"App\", 640u32, 480u32) { Ok(w) => { let _ = w.event_u32(0u32); let _ = w.close() }, Err(_) => {} } } }"
+targets = ["vm", "jit", "native"]
+doc = "Reads an integer field from the last event returned by next_event."
+
+[[builtins]]
+receiver = "DesktopWindow"
+method = "event_f32"
+kind = "handle"
+cap = "Desktop"
+signature = "DesktopWindow.event_f32(self, field: u32) -> f32"
+params = ["u32"]
+returns = "F32"
+example = "pub fn main() uses { Desktop } { if false { match Desktop.open(\"App\", 640u32, 480u32) { Ok(w) => { let _ = w.event_f32(0u32); let _ = w.close() }, Err(_) => {} } } }"
+targets = ["vm", "jit", "native"]
+doc = "Reads a float field from the last event returned by next_event."
+
+[[builtins]]
+receiver = "DesktopWindow"
+method = "event_text"
+kind = "handle"
+cap = "Desktop"
+signature = "DesktopWindow.event_text(self) -> String"
+params = []
+returns = "String"
+example = "pub fn main() uses { Desktop } { if false { match Desktop.open(\"App\", 640u32, 480u32) { Ok(w) => { let _ = w.event_text(); let _ = w.close() }, Err(_) => {} } } }"
+targets = ["vm", "jit", "native"]
+doc = "Reads the UTF-8 text payload (typed text, IME preedit, drop path) of the last event."
+
+[[builtins]]
+receiver = "DesktopWindow"
+method = "get_size"
+kind = "handle"
+cap = "Desktop"
+signature = "DesktopWindow.get_size(self) -> Result<u64, IoError>"
+params = []
+returns = "Result<U64, IoError>"
+example = "pub fn main() uses { Desktop } { if false { match Desktop.open(\"App\", 640u32, 480u32) { Ok(w) => { let _ = w.get_size(); let _ = w.close() }, Err(_) => {} } } }"
+targets = ["vm", "jit", "native"]
+doc = "Returns logical window size packed as (width << 32) | height."
+
+[[builtins]]
+receiver = "DesktopWindow"
+method = "begin_frame"
+kind = "handle"
+cap = "Desktop"
+signature = "DesktopWindow.begin_frame(mut self) -> Result<u64, IoError>"
+params = []
+returns = "Result<U64, IoError>"
+mutates = true
+example = "pub fn main() uses { Desktop } { if false { match Desktop.open(\"App\", 640u32, 480u32) { Ok(mut w) => { let _ = w.begin_frame(); let _ = w.close() }, Err(_) => {} } } }"
+targets = ["vm", "jit", "native"]
+doc = "Begins a frame and returns elapsed monotonic nanoseconds."
+
+[[builtins]]
+receiver = "DesktopWindow"
+method = "end_frame"
+kind = "handle"
+cap = "Desktop"
+signature = "DesktopWindow.end_frame(mut self) -> Result<(), IoError>"
+params = []
+returns = "Result<Unit, IoError>"
+mutates = true
+example = "pub fn main() uses { Desktop } { if false { match Desktop.open(\"App\", 640u32, 480u32) { Ok(mut w) => { let _ = w.end_frame(); let _ = w.close() }, Err(_) => {} } } }"
+targets = ["vm", "jit", "native"]
+doc = "Presents the current frame with refresh-rate pacing."
+
+[[builtins]]
+receiver = "DesktopWindow"
+method = "clipboard_get"
+kind = "handle"
+cap = "Desktop"
+signature = "DesktopWindow.clipboard_get(self) -> Result<String, IoError>"
+params = []
+returns = "Result<String, IoError>"
+example = "pub fn main() uses { Desktop } { if false { match Desktop.open(\"App\", 640u32, 480u32) { Ok(w) => { let _ = w.clipboard_get(); let _ = w.close() }, Err(_) => {} } } }"
+targets = ["vm", "jit", "native"]
+doc = "Reads UTF-8 text from the clipboard."
+
+[[builtins]]
+receiver = "DesktopWindow"
+method = "clipboard_set"
+kind = "handle"
+cap = "Desktop"
+signature = "DesktopWindow.clipboard_set(mut self, text: str) -> Result<(), IoError>"
+params = ["str"]
+returns = "Result<Unit, IoError>"
+mutates = true
+example = "pub fn main() uses { Desktop } { if false { match Desktop.open(\"App\", 640u32, 480u32) { Ok(mut w) => { let _ = w.clipboard_set(\"hi\"); let _ = w.close() }, Err(_) => {} } } }"
+targets = ["vm", "jit", "native"]
+doc = "Writes UTF-8 text to the clipboard."
+
+[[builtins]]
+receiver = "DesktopWindow"
+method = "open_file_dialog"
+kind = "handle"
+cap = "Desktop"
+signature = "DesktopWindow.open_file_dialog(mut self, default_name: str, filter: str) -> Result<PickedFile, IoError>"
+params = ["str", "str"]
+returns = "Result<PickedFile, IoError>"
+mutates = true
+example = "pub fn main() uses { Desktop } { if false { match Desktop.open(\"App\", 640u32, 480u32) { Ok(mut w) => { match w.open_file_dialog(\"a.txt\", \"*.txt\") { Ok(f) => { let _ = f.close() }, Err(_) => {} }; let _ = w.close() }, Err(_) => {} } } }"
+targets = ["vm", "jit", "native"]
+doc = "Shows a native open-file dialog returning a capability handle scoped strictly to the picked file."
+
+[[builtins]]
+receiver = "DesktopWindow"
+method = "save_file_dialog"
+kind = "handle"
+cap = "Desktop"
+signature = "DesktopWindow.save_file_dialog(mut self, default_name: str, filter: str) -> Result<PickedFile, IoError>"
+params = ["str", "str"]
+returns = "Result<PickedFile, IoError>"
+mutates = true
+example = "pub fn main() uses { Desktop } { if false { match Desktop.open(\"App\", 640u32, 480u32) { Ok(mut w) => { match w.save_file_dialog(\"a.txt\", \"*.txt\") { Ok(f) => { let _ = f.close() }, Err(_) => {} }; let _ = w.close() }, Err(_) => {} } } }"
+targets = ["vm", "jit", "native"]
+doc = "Shows a native save-file dialog returning a capability handle scoped strictly to the picked file."
+
+[[builtins]]
+receiver = "DesktopWindow"
+method = "clear_color"
+kind = "handle"
+cap = "Desktop"
+signature = "DesktopWindow.clear_color(mut self, color: u32) -> Result<(), IoError>"
+params = ["u32"]
+returns = "Result<Unit, IoError>"
+mutates = true
+example = "pub fn main() uses { Desktop } { if false { match Desktop.open(\"App\", 640u32, 480u32) { Ok(mut w) => { let _ = w.clear_color(0u32); let _ = w.close() }, Err(_) => {} } } }"
+targets = ["vm", "jit", "native"]
+doc = "Clears the window framebuffer to RGBA8888 color."
+
+[[builtins]]
+receiver = "DesktopWindow"
+method = "fill_rect"
+kind = "handle"
+cap = "Desktop"
+signature = "DesktopWindow.fill_rect(mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: u32) -> Result<(), IoError>"
+params = ["f32", "f32", "f32", "f32", "f32", "u32"]
+returns = "Result<Unit, IoError>"
+mutates = true
+example = "pub fn main() uses { Desktop } { if false { match Desktop.open(\"App\", 640u32, 480u32) { Ok(mut w) => { let _ = w.fill_rect(0.0, 0.0, 10.0, 10.0, 0.0, 0u32); let _ = w.close() }, Err(_) => {} } } }"
+targets = ["vm", "jit", "native"]
+doc = "Draws a filled (optionally rounded) rectangle."
+
+[[builtins]]
+receiver = "DesktopWindow"
+method = "stroke_rect"
+kind = "handle"
+cap = "Desktop"
+signature = "DesktopWindow.stroke_rect(mut self, x: f32, y: f32, w: f32, h: f32, thickness: f32, radius: f32, color: u32) -> Result<(), IoError>"
+params = ["f32", "f32", "f32", "f32", "f32", "f32", "u32"]
+returns = "Result<Unit, IoError>"
+mutates = true
+example = "pub fn main() uses { Desktop } { if false { match Desktop.open(\"App\", 640u32, 480u32) { Ok(mut w) => { let _ = w.stroke_rect(0.0, 0.0, 10.0, 10.0, 1.0, 0.0, 0u32); let _ = w.close() }, Err(_) => {} } } }"
+targets = ["vm", "jit", "native"]
+doc = "Draws a stroked rectangle outline."
+
+[[builtins]]
+receiver = "DesktopWindow"
+method = "draw_line"
+kind = "handle"
+cap = "Desktop"
+signature = "DesktopWindow.draw_line(mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: u32) -> Result<(), IoError>"
+params = ["f32", "f32", "f32", "f32", "f32", "u32"]
+returns = "Result<Unit, IoError>"
+mutates = true
+example = "pub fn main() uses { Desktop } { if false { match Desktop.open(\"App\", 640u32, 480u32) { Ok(mut w) => { let _ = w.draw_line(0.0, 0.0, 10.0, 10.0, 1.0, 0u32); let _ = w.close() }, Err(_) => {} } } }"
+targets = ["vm", "jit", "native"]
+doc = "Draws a line segment."
+
+[[builtins]]
+receiver = "DesktopWindow"
+method = "fill_circle"
+kind = "handle"
+cap = "Desktop"
+signature = "DesktopWindow.fill_circle(mut self, cx: f32, cy: f32, radius: f32, color: u32) -> Result<(), IoError>"
+params = ["f32", "f32", "f32", "u32"]
+returns = "Result<Unit, IoError>"
+mutates = true
+example = "pub fn main() uses { Desktop } { if false { match Desktop.open(\"App\", 640u32, 480u32) { Ok(mut w) => { let _ = w.fill_circle(10.0, 10.0, 5.0, 0u32); let _ = w.close() }, Err(_) => {} } } }"
+targets = ["vm", "jit", "native"]
+doc = "Draws a filled circle."
+
+[[builtins]]
+receiver = "DesktopWindow"
+method = "push_clip"
+kind = "handle"
+cap = "Desktop"
+signature = "DesktopWindow.push_clip(mut self, x: f32, y: f32, w: f32, h: f32) -> Result<(), IoError>"
+params = ["f32", "f32", "f32", "f32"]
+returns = "Result<Unit, IoError>"
+mutates = true
+example = "pub fn main() uses { Desktop } { if false { match Desktop.open(\"App\", 640u32, 480u32) { Ok(mut w) => { let _ = w.push_clip(0.0, 0.0, 10.0, 10.0); let _ = w.close() }, Err(_) => {} } } }"
+targets = ["vm", "jit", "native"]
+doc = "Pushes a clipping rectangle."
+
+[[builtins]]
+receiver = "DesktopWindow"
+method = "pop_clip"
+kind = "handle"
+cap = "Desktop"
+signature = "DesktopWindow.pop_clip(mut self) -> Result<(), IoError>"
+params = []
+returns = "Result<Unit, IoError>"
+mutates = true
+example = "pub fn main() uses { Desktop } { if false { match Desktop.open(\"App\", 640u32, 480u32) { Ok(mut w) => { let _ = w.pop_clip(); let _ = w.close() }, Err(_) => {} } } }"
+targets = ["vm", "jit", "native"]
+doc = "Pops the most recent clipping rectangle."
+
+[[builtins]]
+receiver = "DesktopWindow"
+method = "draw_text"
+kind = "handle"
+cap = "Desktop"
+signature = "DesktopWindow.draw_text(mut self, text: str, x: f32, y: f32, font_px: f32, color: u32, flags: u32) -> Result<(), IoError>"
+params = ["str", "f32", "f32", "f32", "u32", "u32"]
+returns = "Result<Unit, IoError>"
+mutates = true
+example = "pub fn main() uses { Desktop } { if false { match Desktop.open(\"App\", 640u32, 480u32) { Ok(mut w) => { let _ = w.draw_text(\"hi\", 0.0, 0.0, 14.0, 0u32, 0u32); let _ = w.close() }, Err(_) => {} } } }"
+targets = ["vm", "jit", "native"]
+doc = "Draws shaped UTF-8 text (including RTL, CJK, and emoji) at logical coordinates."
+
+[[builtins]]
+receiver = "DesktopWindow"
+method = "text_input_start"
+kind = "handle"
+cap = "Desktop"
+signature = "DesktopWindow.text_input_start(mut self, x: f32, y: f32, w: f32, h: f32) -> Result<(), IoError>"
+params = ["f32", "f32", "f32", "f32"]
+returns = "Result<Unit, IoError>"
+mutates = true
+example = "pub fn main() uses { Desktop } { if false { match Desktop.open(\"App\", 640u32, 480u32) { Ok(mut w) => { let _ = w.text_input_start(0.0, 0.0, 100.0, 24.0); let _ = w.close() }, Err(_) => {} } } }"
+targets = ["vm", "jit", "native"]
+doc = "Enables OS IME text input positioned at the active text box rectangle."
+
+[[builtins]]
+receiver = "DesktopWindow"
+method = "text_input_stop"
+kind = "handle"
+cap = "Desktop"
+signature = "DesktopWindow.text_input_stop(mut self) -> Result<(), IoError>"
+params = []
+returns = "Result<Unit, IoError>"
+mutates = true
+example = "pub fn main() uses { Desktop } { if false { match Desktop.open(\"App\", 640u32, 480u32) { Ok(mut w) => { let _ = w.text_input_stop(); let _ = w.close() }, Err(_) => {} } } }"
+targets = ["vm", "jit", "native"]
+doc = "Disables OS IME text input."
+
+[[builtins]]
+receiver = "DesktopWindow"
+method = "a11y_begin"
+kind = "handle"
+cap = "Desktop"
+signature = "DesktopWindow.a11y_begin(mut self)"
+params = []
+returns = "Unit"
+mutates = true
+example = "pub fn main() uses { Desktop } { if false { match Desktop.open(\"App\", 640u32, 480u32) { Ok(mut w) => { w.a11y_begin(); let _ = w.close() }, Err(_) => {} } } }"
+targets = ["vm", "jit", "native"]
+doc = "Clears the staged accessibility tree for the current frame."
+
+[[builtins]]
+receiver = "DesktopWindow"
+method = "a11y_push"
+kind = "handle"
+cap = "Desktop"
+signature = "DesktopWindow.a11y_push(mut self, id: u64, parent_id: u64, role: u32, flags: u32, name: str, value: str, x: f32, y: f32, w: f32, h: f32, sel_start: i32, sel_end: i32)"
+params = ["u64", "u64", "u32", "u32", "str", "str", "f32", "f32", "f32", "f32", "i32", "i32"]
+returns = "Unit"
+mutates = true
+example = "pub fn main() uses { Desktop } { if false { match Desktop.open(\"App\", 640u32, 480u32) { Ok(mut w) => { w.a11y_push(1u64, 0u64, 3u32, 0u32, \"Save\", \"\", 0.0, 0.0, 80.0, 30.0, -1, -1); let _ = w.close() }, Err(_) => {} } } }"
+targets = ["vm", "jit", "native"]
+doc = "Appends one named accessibility node to the staged frame tree."
+
+[[builtins]]
+receiver = "DesktopWindow"
+method = "a11y_commit"
+kind = "handle"
+cap = "Desktop"
+signature = "DesktopWindow.a11y_commit(mut self, focus_id: u64) -> Result<(), IoError>"
+params = ["u64"]
+returns = "Result<Unit, IoError>"
+mutates = true
+example = "pub fn main() uses { Desktop } { if false { match Desktop.open(\"App\", 640u32, 480u32) { Ok(mut w) => { let _ = w.a11y_commit(0u64); let _ = w.close() }, Err(_) => {} } } }"
+targets = ["vm", "jit", "native"]
+doc = "Commits the staged accessibility tree to the platform screen reader hook."
+
+[[builtins]]
+receiver = "DesktopWindow"
+method = "menu_begin"
+kind = "handle"
+cap = "Desktop"
+signature = "DesktopWindow.menu_begin(mut self)"
+params = []
+returns = "Unit"
+mutates = true
+example = "pub fn main() uses { Desktop } { if false { match Desktop.open(\"App\", 640u32, 480u32) { Ok(mut w) => { w.menu_begin(); let _ = w.close() }, Err(_) => {} } } }"
+targets = ["vm", "jit", "native"]
+doc = "Clears the staged native menu bar items."
+
+[[builtins]]
+receiver = "DesktopWindow"
+method = "menu_push"
+kind = "handle"
+cap = "Desktop"
+signature = "DesktopWindow.menu_push(mut self, id: u64, parent_id: u64, label: str, shortcut: str, flags: u32)"
+params = ["u64", "u64", "str", "str", "u32"]
+returns = "Unit"
+mutates = true
+example = "pub fn main() uses { Desktop } { if false { match Desktop.open(\"App\", 640u32, 480u32) { Ok(mut w) => { w.menu_push(1u64, 0u64, \"File\", \"\", 0u32); let _ = w.close() }, Err(_) => {} } } }"
+targets = ["vm", "jit", "native"]
+doc = "Appends one menu bar item to the staged native menu."
+
+[[builtins]]
+receiver = "DesktopWindow"
+method = "menu_commit"
+kind = "handle"
+cap = "Desktop"
+signature = "DesktopWindow.menu_commit(mut self) -> Result<(), IoError>"
+params = []
+returns = "Result<Unit, IoError>"
+mutates = true
+example = "pub fn main() uses { Desktop } { if false { match Desktop.open(\"App\", 640u32, 480u32) { Ok(mut w) => { let _ = w.menu_commit(); let _ = w.close() }, Err(_) => {} } } }"
+targets = ["vm", "jit", "native"]
+doc = "Commits the staged menu bar to the platform menu hook (NSMenu on macOS)."
 
 [[builtins]]
 receiver = "Gpu"

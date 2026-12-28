@@ -1,12 +1,25 @@
 //! Notes desktop app entrypoint.
-//! Currently drives the headless deterministic self-test verifying keyboard-only
-//! open, typing, Japanese IME preedit/commit, undo/redo, copy/cut/paste, save,
-//! light/dark theme, menu bar, context menu, and named accessibility nodes.
-//! Stage A/B live `Desktop` window loop connects directly to `NotesApp.render`.
+//! Modes:
+//! - Default (interactive): opens a live `Desktop` window (requires `SLIME_GRANT_DESKTOP=1`,
+//!   `SLIME_DESKTOP_HEADLESS=1`, or `SLIME_DESKTOP_REPLAY=<path>`).
+//! - `--self-test`: runs deterministic keyboard-only open/type/IME/undo/paste/save tests.
+//! - `--window-test`: runs `--self-test` plus opens a `Desktop` window, draws frames,
+//!   commits named `a11y` nodes + `menu` items, processes events until `EV_NONE`/`EV_CLOSE`.
 
 mod notes
-use notes.{ID_NOTE_EDITOR, NotesApp}
-use std.ui.{KeyModifiers, UiFrame, UiKey, UiTheme}
+use notes.{ID_NOTE_EDITOR, ID_OPEN_BTN, ID_SAVE_BTN, ID_THEME_CHK, NotesApp}
+use std.ui.{
+    KeyModifiers,
+    UiDrawCmd,
+    UiFrame,
+    UiKey,
+    UiTheme,
+    a11y_flags,
+    a11y_role_code,
+    map_sdl_key,
+    map_sdl_mods,
+    rgba_u32,
+}
 
 fn reset_event(mut frame: UiFrame) {
     frame.key = UiKey.None
@@ -17,22 +30,184 @@ fn reset_event(mut frame: UiFrame) {
     frame.scroll_delta = 0.0
 }
 
+fn flush_frame(mut win: DesktopWindow, frame: UiFrame) uses { Desktop } {
+    let mut i = 0usize
+    while i < frame.draw_cmds.len() {
+        match frame.draw_cmds[i] {
+            UiDrawCmd.Clear { color } => {
+                let _ = win.clear_color(rgba_u32(color))
+            },
+            UiDrawCmd.Box { rect, fill, border, radius, border_width } => {
+                if fill.w > 0.0 {
+                    let _ = win.fill_rect(rect.x, rect.y, rect.w, rect.h, radius, rgba_u32(fill))
+                }
+                if border_width > 0.0 && border.w > 0.0 {
+                    let _ = win.stroke_rect(rect.x, rect.y, rect.w, rect.h, border_width, radius, rgba_u32(border))
+                }
+            },
+            UiDrawCmd.Line { p0, p1, color, width } => {
+                let _ = win.draw_line(p0.x, p0.y, p1.x, p1.y, width, rgba_u32(color))
+            },
+            UiDrawCmd.Circle { center, radius, fill, stroke, stroke_width } => {
+                if fill.w > 0.0 {
+                    let _ = win.fill_circle(center.x, center.y, radius, rgba_u32(fill))
+                }
+                if stroke_width > 0.0 && stroke.w > 0.0 {
+                    let d = radius * 2.0
+                    let _ = win.stroke_rect(center.x - radius, center.y - radius, d, d, stroke_width, radius, rgba_u32(stroke))
+                }
+            },
+            UiDrawCmd.Text { rect, text, color, font_size, rtl } => {
+                let flags = if rtl { 1u32 } else { 0u32 }
+                let _ = win.draw_text(text.as_str(), rect.x, rect.y, font_size, rgba_u32(color), flags)
+            },
+            UiDrawCmd.ClipPush { rect } => {
+                let _ = win.push_clip(rect.x, rect.y, rect.w, rect.h)
+            },
+            UiDrawCmd.ClipPop => {
+                let _ = win.pop_clip()
+            },
+        }
+        i = i + 1usize
+    }
+    win.a11y_begin()
+    let mut n = 0usize
+    while n < frame.nodes.len() {
+        let role = a11y_role_code(frame.nodes[n].role)
+        let flags = a11y_flags(frame.nodes[n])
+        let b = frame.nodes[n].bounds
+        win.a11y_push(
+            frame.nodes[n].id.to_u64(),
+            frame.nodes[n].parent_id.to_u64(),
+            role,
+            flags,
+            frame.nodes[n].name.as_str(),
+            frame.nodes[n].value.as_str(),
+            b.x,
+            b.y,
+            b.w,
+            b.h,
+            frame.nodes[n].text_sel_start,
+            frame.nodes[n].text_sel_end,
+        )
+        n = n + 1usize
+    }
+    let _ = win.a11y_commit(frame.focused_id.to_u64())
+    let _ = win.end_frame()
+}
+
+fn push_menus(mut win: DesktopWindow, app: NotesApp) uses { Desktop } {
+    let menus = app.build_menus()
+    win.menu_begin()
+    let mut i = 0usize
+    while i < menus.len() {
+        let top_id = 1000u64 + i.to_u64()
+        win.menu_push(top_id, 0u64, menus[i].title.as_str(), "", 0u32)
+        let mut j = 0usize
+        while j < menus[i].items.len() {
+            let mut flags = 0u32
+            if !menus[i].items[j].enabled { flags = flags | 1u32 }
+            if menus[i].items[j].checked { flags = flags | 2u32 }
+            win.menu_push(
+                menus[i].items[j].id.to_u64(),
+                top_id,
+                menus[i].items[j].label.as_str(),
+                menus[i].items[j].shortcut.as_str(),
+                flags,
+            )
+            j = j + 1usize
+        }
+        i = i + 1usize
+    }
+    let _ = win.menu_commit()
+}
+
+fn bytes_to_utf8_string(bytes: [u8]) -> Option<String> {
+    let n = bytes.len()
+    let mut out = String.with_capacity(n)
+    let mut i = 0usize
+    while i < n {
+        let b0 = bytes[i].to_u32()
+        if b0 < 128u32 {
+            if !out.push_scalar(b0) { return None }
+            i = i + 1usize
+        } else if (b0 & 224u32) == 192u32 && i + 1usize < n && b0 >= 194u32 {
+            let b1 = bytes[i + 1usize].to_u32()
+            if (b1 & 192u32) != 128u32 { return None }
+            if !out.push_scalar(((b0 & 31u32) << 6u32) | (b1 & 63u32)) { return None }
+            i = i + 2usize
+        } else if (b0 & 240u32) == 224u32 && i + 2usize < n {
+            let b1 = bytes[i + 1usize].to_u32()
+            let b2 = bytes[i + 2usize].to_u32()
+            if (b1 & 192u32) != 128u32 || (b2 & 192u32) != 128u32 { return None }
+            let cp = ((b0 & 15u32) << 12u32) | ((b1 & 63u32) << 6u32) | (b2 & 63u32)
+            if cp < 2048u32 || (cp >= 55296u32 && cp <= 57343u32) { return None }
+            if !out.push_scalar(cp) { return None }
+            i = i + 3usize
+        } else if (b0 & 248u32) == 240u32 && i + 3usize < n && b0 <= 244u32 {
+            let b1 = bytes[i + 1usize].to_u32()
+            let b2 = bytes[i + 2usize].to_u32()
+            let b3 = bytes[i + 3usize].to_u32()
+            if (b1 & 192u32) != 128u32 || (b2 & 192u32) != 128u32 || (b3 & 192u32) != 128u32 { return None }
+            let cp = ((b0 & 7u32) << 18u32) | ((b1 & 63u32) << 12u32) | ((b2 & 63u32) << 6u32) | (b3 & 63u32)
+            if cp < 65536u32 || cp > 1114111u32 { return None }
+            if !out.push_scalar(cp) { return None }
+            i = i + 4usize
+        } else {
+            return None
+        }
+    }
+    Some(out)
+}
+
+fn handle_dialogs(mut win: DesktopWindow, mut app: NotesApp, mut frame: UiFrame) uses { Desktop } {
+    if frame.last_copied.len() > 0usize {
+        let _ = win.clipboard_set(frame.last_copied.as_str())
+        frame.last_copied = String.new()
+    }
+    if frame.has_open_file_request() {
+        match win.open_file_dialog(app.filename.as_str(), "*.txt") {
+            Ok(f) => {
+                match f.read(0u64, 4194304usize) {
+                    Ok(bytes) => {
+                        match bytes_to_utf8_string(bytes.as_slice()) {
+                            Some(txt) => app.load_file("note.txt", txt.as_str()),
+                            None => app.dialog.show("Open failed", "File is not valid UTF-8."),
+                        }
+                    },
+                    Err(_) => app.dialog.show("Open failed", "Could not read file."),
+                }
+                let _ = f.close()
+            },
+            Err(_) => { app.pending_open = false },
+        }
+    }
+    if frame.has_save_file_request() {
+        match win.save_file_dialog(app.filename.as_str(), "*.txt") {
+            Ok(mut f) => {
+                let fname = app.filename.clone()
+                let text = app.complete_save(fname.as_str())
+                let _ = f.write(text.as_bytes())
+                let _ = f.close()
+            },
+            Err(_) => { app.pending_save = false },
+        }
+    }
+}
+
 pub fn run_self_test() -> bool {
     let mut app = NotesApp.new()
     let mut frame = UiFrame.new(UiTheme.light())
     let cmd = KeyModifiers { shift: false, ctrl: true, alt: false, super_key: false }
     let none = KeyModifiers.none()
 
-    // 1. Open via Ctrl+O (keyboard only) and load initial note.
     reset_event(mut frame)
     frame.key = UiKey.KeyO
     frame.mods = cmd
     app.render(mut frame, 800.0, 600.0)
-    let opened_dialog = frame.has_open_file_request()
-    if !opened_dialog { return false }
+    if !frame.has_open_file_request() { return false }
     app.load_file("note.txt", "Hello ")
 
-    // 2. Focus editor via keyboard and type text + Japanese IME preedit/commit.
     frame.focused_id = ID_NOTE_EDITOR
     reset_event(mut frame)
     frame.key = UiKey.Char
@@ -48,7 +223,6 @@ pub fn run_self_test() -> bool {
     app.editor.commit_preedit("東京")
     if app.editor.text.as_str() != "Hello Slime 東京" { return false }
 
-    // 3. Undo removes the committed Japanese text; redo restores it.
     reset_event(mut frame)
     frame.key = UiKey.KeyZ
     frame.mods = cmd
@@ -60,7 +234,6 @@ pub fn run_self_test() -> bool {
     app.render(mut frame, 800.0, 600.0)
     if app.editor.text.as_str() != "Hello Slime 東京" { return false }
 
-    // 4. Select all, copy, paste via keyboard.
     reset_event(mut frame)
     frame.key = UiKey.KeyA
     frame.mods = cmd
@@ -78,37 +251,141 @@ pub fn run_self_test() -> bool {
     app.render(mut frame, 800.0, 600.0)
     if app.editor.text.as_str() != "Hello Slime 東京!" { return false }
 
-    // 5. Save via Ctrl+S (keyboard only).
     reset_event(mut frame)
     frame.key = UiKey.KeyS
     frame.mods = cmd
     app.render(mut frame, 800.0, 600.0)
-    let saved_dialog = frame.has_save_file_request()
-    if !saved_dialog { return false }
+    if !frame.has_save_file_request() { return false }
     let written = app.complete_save("note.txt")
     if written.as_str() != "Hello Slime 東京!" || app.dirty { return false }
 
-    // 6. Toggle theme and ensure every rendered accessibility node has a name.
     app.toggle_theme()
     reset_event(mut frame)
     app.render(mut frame, 800.0, 600.0)
     if frame.theme.bg.x > 0.2 { return false }
     let mut i = 0usize
     while i < frame.nodes.len() {
-        if frame.nodes[i].name.len() == 0usize {
-            return false
-        }
+        if frame.nodes[i].name.len() == 0usize { return false }
         i = i + 1usize
     }
     true
 }
 
-pub fn main() -> i32 uses { Stdio } {
-    if run_self_test() {
-        println("PASS notes keyboard open/type/ime/undo/paste/save + named controls")
-        0
-    } else {
-        println("FAIL notes self-test")
-        1
+fn run_window(test_mode: bool) -> i32 uses { Desktop, Stdio } {
+    let mut win = match Desktop.open("Notes", 800u32, 600u32) {
+        Ok(w) => w,
+        Err(_) => {
+            println("ERROR: Desktop permission denied (set SLIME_GRANT_DESKTOP=1 or SLIME_DESKTOP_HEADLESS=1)")
+            return 1
+        },
     }
+    let mut app = NotesApp.new()
+    let mut frame = UiFrame.new(UiTheme.light())
+    frame.focused_id = ID_NOTE_EDITOR
+    let mut width = 800.0
+    let mut height = 600.0
+    let _ = win.text_input_start(12.0, 74.0, 776.0, 486.0)
+    push_menus(mut win, app)
+    let _ = win.begin_frame()
+    app.render(mut frame, width, height)
+    flush_frame(mut win, frame)
+
+    let mut running = true
+    while running {
+        let timeout = if test_mode { 0 } else { -1 }
+        let kind = match win.next_event(timeout) {
+            Ok(k) => k,
+            Err(_) => { break },
+        }
+        if kind == 0u32 {
+            if test_mode { break }
+            continue
+        }
+        if kind == 2u32 {
+            running = false
+            break
+        }
+        reset_event(mut frame)
+        if kind == 3u32 {
+            frame.mods = map_sdl_mods(win.event_u32(0u32))
+            frame.key = map_sdl_key(win.event_u32(1u32))
+            if frame.mods.command() && match frame.key { UiKey.KeyV => true, _ => false } {
+                if let Ok(clip) = win.clipboard_get() {
+                    frame.clipboard = clip
+                }
+            }
+        } else if kind == 5u32 {
+            frame.key = UiKey.Char
+            frame.text_input = win.event_text()
+        } else if kind == 6u32 {
+            let pre = win.event_text()
+            let cur = win.event_u32(9u32).to_usize()
+            app.editor.set_preedit(pre.as_str(), cur)
+        } else if kind == 7u32 {
+            frame.pointer = vec2(win.event_f32(0u32), win.event_f32(1u32))
+        } else if kind == 8u32 {
+            frame.pointer = vec2(win.event_f32(0u32), win.event_f32(1u32))
+            let btn = win.event_u32(3u32)
+            frame.pointer_pressed = btn == 1u32
+            frame.right_pressed = btn == 3u32
+        } else if kind == 10u32 {
+            frame.scroll_delta = -win.event_f32(3u32) * 24.0
+        } else if kind == 11u32 {
+            width = max(320.0, win.event_u32(5u32).to_f32())
+            height = max(240.0, win.event_u32(6u32).to_f32())
+        } else if kind == 17u32 {
+            app.apply_menu_action(win.event_u32(11u32), mut frame)
+        } else if kind == 18u32 {
+            let target = win.event_u32(11u32)
+            let act = win.event_u32(3u32)
+            if act == 2u32 {
+                frame.focused_id = target
+            } else if target == ID_SAVE_BTN && act == 1u32 {
+                frame.request_save_file("Save note", app.filename.as_str(), "*.txt")
+            } else if target == ID_OPEN_BTN && act == 1u32 {
+                frame.request_open_file("Open note", "*.txt")
+            } else if target == ID_THEME_CHK && (act == 1u32 || act == 4u32) {
+                app.toggle_theme()
+            } else if target == ID_NOTE_EDITOR && act == 3u32 {
+                let txt = win.event_text()
+                app.editor.set_text(txt.as_str())
+                app.dirty = true
+            }
+        }
+        let _ = win.begin_frame()
+        app.render(mut frame, width, height)
+        handle_dialogs(mut win, mut app, mut frame)
+        flush_frame(mut win, frame)
+    }
+
+    let _ = win.text_input_stop()
+    let _ = win.close()
+    0
+}
+
+pub fn main() -> i32 uses { Desktop, Process, Stdio } {
+    let argc = Process.arg_count()
+    let mut self_test = false
+    let mut window_test = false
+    let mut i = 1u32
+    while i < argc {
+        let a = Process.arg(i)
+        if a == "--self-test" { self_test = true }
+        if a == "--window-test" { window_test = true }
+        i = i + 1u32
+    }
+    if self_test || window_test {
+        if !run_self_test() {
+            println("FAIL notes self-test")
+            return 1
+        }
+        println("PASS notes keyboard open/type/ime/undo/paste/save + named controls")
+        if window_test {
+            let rc = run_window(true)
+            if rc != 0 { return rc }
+            println("PASS notes desktop window draw/a11y/menu/close")
+        }
+        return 0
+    }
+    run_window(false)
 }

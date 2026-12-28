@@ -183,6 +183,8 @@ impl Checker<'_> {
             "TlsServerCtx" => Ty::BuiltinHandle(crate::ty::HandleKind::TlsServerCtx),
             "TlsClientCtx" => Ty::BuiltinHandle(crate::ty::HandleKind::TlsClientCtx),
             "TlsStream" => Ty::BuiltinHandle(crate::ty::HandleKind::TlsStream),
+            "DesktopWindow" => Ty::BuiltinHandle(crate::ty::HandleKind::DesktopWindow),
+            "PickedFile" => Ty::BuiltinHandle(crate::ty::HandleKind::PickedFile),
             "vec2" => Ty::Vec(VecElem::F32, 2),
             "vec3" => Ty::Vec(VecElem::F32, 3),
             "vec4" => Ty::Vec(VecElem::F32, 4),
