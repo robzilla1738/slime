@@ -5,7 +5,7 @@ import struct
 import unittest
 from unittest.mock import patch
 
-from record_perf import paired_summary, send_request, timed_checkout
+from record_perf import _next_server_port, paired_summary, send_request, timed_checkout
 from record_perf_audit import audit_http, checksum, frames
 from record_perf_effects import db_scopes, w5_batches
 
@@ -143,6 +143,11 @@ class Controls(unittest.TestCase):
             self.assertEqual(create.mock_calls, calls)
         self.assertEqual(set(phases[0]), {"connect", "setup", "send", "read", "close"})
         self.assertTrue(all(ns >= 0 for ns in phases[0].values()))
+
+    def test_server_ports_rotate_outside_ephemeral_ranges(self):
+        ports = [_next_server_port() for _ in range(32)]
+        self.assertEqual(len(set(ports)), 32)
+        self.assertTrue(all(10000 <= p < 30000 for p in ports))
 
     def test_paired_budget(self):
         def result(speed, p99):

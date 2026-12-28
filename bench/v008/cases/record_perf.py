@@ -73,14 +73,37 @@ def precise_delay(delay_ns):
     return perf_counter_ns()
 
 
+# Rotate server ports outside Linux (32768..60999) and macOS (49152..65535)
+# ephemeral client pools so back-to-back arms avoid cross-arm TIME_WAIT collisions.
+_SERVER_PORT_MIN = 10000
+_SERVER_PORT_SPAN = 20000
+_server_port_cursor = _SERVER_PORT_MIN + (os.getpid() * 997) % _SERVER_PORT_SPAN
+
+
+def _next_server_port():
+    global _server_port_cursor
+    for _ in range(_SERVER_PORT_SPAN):
+        port = _server_port_cursor
+        _server_port_cursor = _SERVER_PORT_MIN + ((_server_port_cursor - _SERVER_PORT_MIN + 1) % _SERVER_PORT_SPAN)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                probe.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                continue
+    return 0
+
+
 @contextmanager
 def server(binary, db, recording):
     env = {k: v for k, v in os.environ.items() if not k.startswith("SLIME_")}
     env.update(SLIME_GRANT_NET="loopback", SLIME_GRANT_DB=str(db))
     if recording:
         env["SLIME_RECORD_OUT"] = str(recording)
+    port = _next_server_port()
     with db.with_suffix(".stderr").open("xb") as log, subprocess.Popen(
-        [binary, "--db", db, "--port", "0"], stdout=subprocess.PIPE, stderr=log, env=env
+        [binary, "--db", db, "--port", str(port)], stdout=subprocess.PIPE, stderr=log, env=env
     ) as proc:
         try:
             if not select.select([proc.stdout], [], [], 10)[0]:

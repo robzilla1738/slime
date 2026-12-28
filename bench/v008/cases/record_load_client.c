@@ -155,9 +155,13 @@ static void record_failure(
 static int connect_loopback(int port, int timeout_sec) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
+    /* Allow Linux tcp_syn_retries backoff (1+2+4+8=15s) to complete before
+     * SO_SNDTIMEO aborts connect() with EINPROGRESS (errno=115), then restore
+     * the per-request send/recv timeout right after the handshake. */
+    struct timeval connect_tv = {.tv_sec = timeout_sec > 20 ? timeout_sec : 20, .tv_usec = 0};
     struct timeval tv = {.tv_sec = timeout_sec, .tv_usec = 0};
-    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0 ||
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0) {
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &connect_tv, sizeof(connect_tv)) != 0 ||
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &connect_tv, sizeof(connect_tv)) != 0) {
         int saved = errno;
         close(fd);
         errno = saved;
@@ -171,6 +175,13 @@ static int connect_loopback(int port, int timeout_sec) {
     addr.sin_port = htons((uint16_t)port);
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0 ||
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0) {
         int saved = errno;
         close(fd);
         errno = saved;
@@ -392,6 +403,16 @@ static int do_shop_request(cfg_t *c, int index, int arrival, int slot, const cha
         close(fd);
         record_failure(c, slot, phase, index, "read", "OSError", en);
         return -1;
+    }
+    /* Drain Shop's FIN (server calls shutdown_write before close) so the
+     * peer closes first instead of racing client close() into RST or
+     * client-side TIME_WAIT. */
+    char drain[64];
+    while (1) {
+        ssize_t dn = recv(fd, drain, sizeof(drain), 0);
+        if (dn > 0) continue;
+        if (dn < 0 && errno == EINTR) continue;
+        break;
     }
     close(fd);
 
