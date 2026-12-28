@@ -22,6 +22,7 @@
 #include <sys/file.h>
 #include <inttypes.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -233,6 +234,19 @@ static atomic_bool s_frame_full;
  * 1 iff recording is enabled, not saturated, and heap tracking is valid. */
 _Atomic uint8_t slime_record_heap_active = 0;
 static atomic_bool s_rec_enabled_atomic;
+static _Atomic size_t s_rec_readers = 0u;
+static int rec_policy_enter(void) {
+    if (!atomic_load_explicit(&s_rec_enabled_atomic, memory_order_acquire)) return 0;
+    atomic_fetch_add_explicit(&s_rec_readers, 1u, memory_order_seq_cst);
+    if (!atomic_load_explicit(&s_rec_enabled_atomic, memory_order_seq_cst)) {
+        atomic_fetch_sub_explicit(&s_rec_readers, 1u, memory_order_release);
+        return 0;
+    }
+    return 1;
+}
+static void rec_policy_leave(void) {
+    atomic_fetch_sub_explicit(&s_rec_readers, 1u, memory_order_release);
+}
 static bool recording_full(void) {
     return atomic_load_explicit(&s_frame_full, memory_order_relaxed);
 }
@@ -688,11 +702,15 @@ static void init_deny_matcher_once(void) {
     rebuild_deny_matcher();
 }
 
-static void clear_strings(char ***arr, size_t *len, size_t *cap) {
+static void clear_strings_raw(char ***arr, size_t *len, size_t *cap) {
     for (size_t i = 0; i < *len; i++) free((*arr)[i]);
     free(*arr);
     *arr = NULL;
     *len = *cap = 0;
+}
+
+static void clear_strings(char ***arr, size_t *len, size_t *cap) {
+    clear_strings_raw(arr, len, cap);
     if (arr == &s_extra_deny) rebuild_deny_matcher();
 }
 
@@ -926,8 +944,7 @@ typedef struct {
     size_t extra_len, extra_cap;
     int incomplete;
     int ambiguous_id;
-    int hide_query;
-    int hide_path;
+    int force_reason;
     char reason[128];
 } rec_notes_t;
 
@@ -977,7 +994,7 @@ static void notes_commit_locked(rec_notes_t *notes) {
     for (size_t i = 0; i < notes->extra_len; i++)
         record_redacted_field_locked(notes->extra[i], notes->extra_lens[i]);
     if (notes->incomplete) {
-        if (s_rec_complete || notes->hide_query)
+        if (s_rec_complete || notes->force_reason)
             snprintf(s_incomplete_reason, sizeof(s_incomplete_reason), "%s", notes->reason);
         s_rec_complete = 0;
     }
@@ -1302,8 +1319,8 @@ static void write_single_slmp_table(
                                 dst[b * 2u] = hex[byte >> 4];
                                 dst[b * 2u + 1u] = hex[byte & 15u];
                             }
-                            dst[vlen * 2u] = '"';
-                            dst[vlen * 2u + 1u] = '}';
+                            dst[vlen_sz * 2u] = '"';
+                            dst[vlen_sz * 2u + 1u] = '}';
                             mem->len += need;
                         }
                     } else {
@@ -1585,12 +1602,20 @@ static void unlock_windows(void) {
 
 static void on_exit_flush(void) {
     lock_windows();
+    /* Block new lock-free policy readers and wait for in-flight readers to
+     * exit before flushing or freeing deny-rule storage. Keep s_rec_enabled
+     * set until flush_archive_locked() returns because it gates flushing. */
+    atomic_store_explicit(&s_rec_enabled_atomic, 0, memory_order_seq_cst);
+    sync_heap_active_locked(0, recording_full(), 0);
+    while (atomic_load_explicit(&s_rec_readers, memory_order_seq_cst) != 0u) {
+        sched_yield();
+    }
     flush_archive_locked();
     s_tail = (json_buf){0};
     for (size_t i = 0; i < s_frames_len; i++)
         if (!s_frames[i].borrowed) free(s_frames[i].json);
-    clear_strings(&s_extra_deny, &s_extra_deny_len, &s_extra_deny_cap);
-    clear_strings(&s_redacted_fields, &s_redacted_len, &s_redacted_cap);
+    clear_strings_raw(&s_extra_deny, &s_extra_deny_len, &s_extra_deny_cap);
+    clear_strings_raw(&s_redacted_fields, &s_redacted_len, &s_redacted_cap);
     clear_deny_matcher(&s_deny_matcher);
 #ifdef SLIME_CAP_DB_ACTIVE
     clear_prefixes_locked();
@@ -1609,8 +1634,6 @@ static void on_exit_flush(void) {
     heap_clear_locked();
 #endif
     s_rec_enabled = 0;
-    atomic_store_explicit(&s_rec_enabled_atomic, 0, memory_order_release);
-    sync_heap_active_locked(0, recording_full(), 0);
     unlock_windows();
 }
 
@@ -1683,7 +1706,7 @@ void slime_runtime_record_init(int argc, char **argv) {
     }
     memcpy(s_out_path, out, strlen(out) + 1u);
     s_rec_enabled = 1;
-    atomic_store_explicit(&s_rec_enabled_atomic, 1, memory_order_release);
+    atomic_store_explicit(&s_rec_enabled_atomic, 1, memory_order_seq_cst);
 #ifdef SLIME_RECORD_HEAP
     s_heap_epoch = s_heap_live = 0;
     s_global_alloc_count = 0u;
@@ -2165,7 +2188,7 @@ static void build_request_payload(
     if (hide_path) {
         priv = 1;
         if (notes) {
-            notes->hide_path = 1;
+            notes->force_reason = 1;
             notes->incomplete = 1;
             strcpy(notes->reason, "redacted_path");
             notes_redact(notes, "path", 4u);
@@ -2180,7 +2203,7 @@ static void build_request_payload(
     } else if (private_query_ex(path, path_len, notes)) {
         priv = 1;
         if (notes) {
-            notes->hide_query = 1;
+            notes->force_reason = 1;
             notes->incomplete = 1;
             strcpy(notes->reason, "redacted_query");
             notes_redact(notes, "query", 5u);
@@ -2216,7 +2239,7 @@ static void build_request_payload(
         if (hide_url) {
             priv = 1;
             if (notes) {
-                notes->hide_query = 1;
+                notes->force_reason = 1;
                 notes->incomplete = 1;
                 strcpy(notes->reason, "redacted_query");
                 notes_redact(notes, "query", 5u);
@@ -2235,6 +2258,7 @@ static void build_request_payload(
         }
         if (identity && denied) {
             if (notes) {
+                notes->force_reason = 1;
                 notes->incomplete = 1;
                 strcpy(notes->reason, "redacted_request_id");
             } else {
@@ -2395,7 +2419,7 @@ static void consume_requests_locked(rec_conn_t *head) {
 }
 
 void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n) {
-    if (!atomic_load_explicit(&s_rec_enabled_atomic, memory_order_relaxed) || !buf) return;
+    if (!buf || !rec_policy_enter()) return;
     /* Pre-serialize whole HTTP requests outside s_rec_mu to keep the lock hold tiny. */
     json_buf pre = {0};
     rec_notes_t notes = {0};
@@ -2407,14 +2431,15 @@ void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n
         if (end) {
             size_t hlen = (size_t)(end - buf);
             int exact = 0;
-            size_t clen = (size_t)parse_content_length(buf, hlen, 0, &exact);
-            if (exact && clen == n - hlen) {
+            uint64_t clen = (uint64_t)parse_content_length(buf, hlen, 0, &exact);
+            if (exact && clen == (uint64_t)(n - hlen)) {
                 pre_hlen = hlen;
-                build_request_payload(&pre, buf, hlen, clen, 1, pre_rid, &pre_pipe_ok, &pre_priv, &notes);
+                build_request_payload(&pre, buf, hlen, (size_t)clen, 1, pre_rid, &pre_pipe_ok, &pre_priv, &notes);
                 if (!pre.failed) pre_ok = 1;
             }
         }
     }
+    rec_policy_leave();
     pthread_mutex_lock(&s_rec_mu);
     if (!s_rec_enabled) {
         pthread_mutex_unlock(&s_rec_mu);
@@ -2605,7 +2630,7 @@ static void consume_responses_locked(rec_conn_t *head) {
 }
 
 void slime_runtime_record_net_write(uint64_t handle, const uint8_t *buf, size_t n) {
-    if (!atomic_load_explicit(&s_rec_enabled_atomic, memory_order_relaxed) || n == 0u || !buf) return;
+    if (n == 0u || !buf || !rec_policy_enter()) return;
     /* Pre-redact whole response bodies outside s_rec_mu. Discarded cleanly if private_target is set. */
     json_buf pre_body = {0};
     rec_notes_t pre_notes = {0};
@@ -2615,13 +2640,14 @@ void slime_runtime_record_net_write(uint64_t handle, const uint8_t *buf, size_t 
         if (end) {
             size_t hlen = (size_t)(end - buf);
             int exact = 0;
-            size_t clen = (size_t)parse_content_length(buf, hlen, 1, &exact);
-            if (exact && clen == n - hlen) {
-                write_redacted_body_ex(&pre_body, buf + hlen, clen, 0, &pre_notes);
+            uint64_t clen = (uint64_t)parse_content_length(buf, hlen, 1, &exact);
+            if (exact && clen == (uint64_t)(n - hlen)) {
+                write_redacted_body_ex(&pre_body, buf + hlen, (size_t)clen, 0, &pre_notes);
                 if (!pre_body.failed) pre_ok = 1;
             }
         }
     }
+    rec_policy_leave();
     pthread_mutex_lock(&s_rec_mu);
     if (!s_rec_enabled) {
         pthread_mutex_unlock(&s_rec_mu);
@@ -2665,7 +2691,7 @@ void slime_runtime_record_net_write(uint64_t handle, const uint8_t *buf, size_t 
 }
 
 void slime_runtime_record_net_close(uint64_t handle) {
-    if (!atomic_load_explicit(&s_rec_enabled_atomic, memory_order_relaxed)) return;
+    if (!atomic_load_explicit(&s_rec_enabled_atomic, memory_order_acquire)) return;
     pthread_mutex_lock(&s_rec_mu);
     if (!s_rec_enabled) { pthread_mutex_unlock(&s_rec_mu); return; }
     rec_conn_t *c = find_or_alloc_conn_locked(handle, 0);
@@ -2731,8 +2757,7 @@ static void write_db_site(json_buf *mem, rec_notes_t *notes) {
 
 static void on_store_event(void *ctx, const slime_store_record_event_t *ev) {
     (void)ctx;
-    if (!ev) return;
-    if (!atomic_load_explicit(&s_rec_enabled_atomic, memory_order_relaxed)) return;
+    if (!ev || !rec_policy_enter()) return;
     if (ev->db_err != 0 || ev->incomplete || ev->outcome == SLIME_DB_OUTCOME_UNCERTAIN
         || ev->event_kind == SLIME_EV_RECORD_GAP) {
         atomic_store_explicit(&s_rec_failed, 1, memory_order_relaxed);
@@ -2740,6 +2765,7 @@ static void on_store_event(void *ctx, const slime_store_record_event_t *ev) {
     /* Lock-free fast path after saturation: avoids s_rec_mu on every DB op. */
     if (atomic_load_explicit(&s_frame_full, memory_order_acquire)) {
         drop_unbuilt_frame_locked();
+        rec_policy_leave();
         return;
     }
     /* Build payload and span JSON completely outside s_rec_mu so heavy SLMB
@@ -2801,6 +2827,7 @@ static void on_store_event(void *ctx, const slime_store_record_event_t *ev) {
         }
     }
     write_db_site(&span, &notes);
+    rec_policy_leave();
 
     pthread_mutex_lock(&s_rec_mu);
     if (!s_rec_enabled) {

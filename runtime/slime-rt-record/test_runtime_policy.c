@@ -731,6 +731,127 @@ static void check_keepalive(const char *output, int pipelined) {
     slime_runtime_record_net_close(primary);
 }
 
+#ifdef SLIME_RECORD_HEAP
+typedef struct {
+    unsigned id;
+    _Atomic int *stop;
+    _Atomic int *started;
+} tsan_worker_t;
+
+static void *tsan_worker_main(void *arg) {
+    tsan_worker_t *w = (tsan_worker_t *)arg;
+    const uint64_t h = (UINT64_C(1) << 32) | (w->id + 1u);
+    const char *req =
+        "POST /tsan?secret_custom_tok=SENSITIVE_TSAN_991 HTTP/1.1\r\n"
+        "X-Request-Id: t-req\r\nContent-Length: 42\r\n\r\n"
+        "{\"secret_custom_tok\":\"SENSITIVE_TSAN_991\"}";
+    const char *resp =
+        "HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n"
+        "{\"secret_custom_tok\":\"SENSITIVE_TSAN_991\"}";
+    atomic_fetch_add_explicit(w->started, 1, memory_order_release);
+    for (int i = 0; !atomic_load_explicit(w->stop, memory_order_acquire) && i < 2000; i++) {
+        slime_runtime_record_net_read(h, (const uint8_t *)req, strlen(req));
+        slime_runtime_record_net_write(h, (const uint8_t *)resp, strlen(resp));
+#ifdef SLIME_CAP_DB_ACTIVE
+        slime_store_record_event_t ev = {
+            .event_kind = SLIME_EV_TX_OUTCOME,
+            .tx = (UINT64_C(1) << 32) | (w->id + 10u),
+            .outcome = SLIME_DB_OUTCOME_COMMITTED,
+            .detail = "secret_custom_tok_SENSITIVE_TSAN_991",
+        };
+        on_store_event(NULL, &ev);
+#endif
+    }
+    return NULL;
+}
+
+static void check_notes_precedence(void) {
+    rec_notes_t n = {0};
+    int pipe_ok = 0, priv = 0;
+    char rid[128];
+    json_buf buf = {0};
+    /* hide_path overwrites prior incomplete reason, matching locked path. */
+    assert(parse_policy("deny_fields = [\"path\", \"x-request-id\"]"));
+    s_rec_complete = 0;
+    strcpy(s_incomplete_reason, "prior_reason");
+    const char *req_path = "GET /p HTTP/1.1\r\nHost: x\r\n\r\n";
+    build_request_payload(&buf, (const uint8_t *)req_path, strlen(req_path), 0, 1, rid, &pipe_ok, &priv, &n);
+    notes_commit_locked(&n);
+    assert(!strcmp(s_incomplete_reason, "redacted_path"));
+    free(buf.data);
+
+    /* hide_query followed by redacted_request_id keeps redacted_request_id unconditionally. */
+    clear_strings(&s_extra_deny, &s_extra_deny_len, &s_extra_deny_cap);
+    assert(parse_policy("deny_fields = [\"x-request-id\"]"));
+    s_rec_complete = 0;
+    strcpy(s_incomplete_reason, "prior_reason");
+    buf = (json_buf){0};
+    n = (rec_notes_t){0};
+    const char *req_both = "GET /p?token=1 HTTP/1.1\r\nX-Request-Id: r1\r\n\r\n";
+    build_request_payload(&buf, (const uint8_t *)req_both, strlen(req_both), 0, 1, rid, &pipe_ok, &priv, &n);
+    notes_commit_locked(&n);
+    assert(!strcmp(s_incomplete_reason, "redacted_request_id"));
+    free(buf.data);
+
+    /* raw_body redaction alone does not overwrite prior incomplete reason. */
+    clear_strings(&s_extra_deny, &s_extra_deny_len, &s_extra_deny_cap);
+    assert(parse_policy("deny_fields = [\"raw_body\"]"));
+    s_rec_complete = 0;
+    strcpy(s_incomplete_reason, "prior_reason");
+    buf = (json_buf){0};
+    n = (rec_notes_t){0};
+    write_redacted_body_ex(&buf, (const uint8_t *)"{\"a\":1}", 7, 0, &n);
+    notes_commit_locked(&n);
+    assert(!strcmp(s_incomplete_reason, "prior_reason"));
+    free(buf.data);
+    clear_strings(&s_extra_deny, &s_extra_deny_len, &s_extra_deny_cap);
+    s_rec_complete = 1;
+    s_incomplete_reason[0] = '\0';
+}
+
+static void check_concurrent_teardown(const char *output) {
+    char policy_path[256];
+    snprintf(policy_path, sizeof(policy_path), "%s.policy.toml", output);
+    FILE *pf = fopen(policy_path, "wb");
+    assert(pf && fputs("deny_fields = [\"secret_custom_tok\"]\n", pf) >= 0 && fclose(pf) == 0);
+    for (int round = 0; round < 5; round++) {
+        unlink(output);
+        char *args[] = {"probe", "--record-out", (char *)output, "--record-policy", policy_path};
+        slime_runtime_record_init(5, args);
+        assert(s_rec_enabled);
+        _Atomic int stop = 0, started = 0;
+        pthread_t threads[4];
+        tsan_worker_t workers[4];
+        for (unsigned i = 0; i < 4; i++) {
+            workers[i] = (tsan_worker_t){.id = i, .stop = &stop, .started = &started};
+            assert(pthread_create(&threads[i], NULL, tsan_worker_main, &workers[i]) == 0);
+        }
+        while (atomic_load_explicit(&started, memory_order_acquire) < 4) sched_yield();
+        struct timespec pause = {0, 2000000};
+        nanosleep(&pause, NULL);
+        on_exit_flush();
+        atomic_store_explicit(&stop, 1, memory_order_release);
+        for (unsigned i = 0; i < 4; i++) assert(pthread_join(threads[i], NULL) == 0);
+        FILE *fp = fopen(output, "rb");
+        if (fp) {
+            assert(fseek(fp, 0, SEEK_END) == 0);
+            long sz = ftell(fp);
+            assert(sz >= 0 && fseek(fp, 0, SEEK_SET) == 0);
+            char *raw = (char *)malloc((size_t)sz + 1u);
+            assert(raw && fread(raw, 1, (size_t)sz, fp) == (size_t)sz);
+            fclose(fp);
+            raw[sz] = '\0';
+            for (long i = 0; i + 18 <= sz; i++) {
+                assert(memcmp(raw + i, "SENSITIVE_TSAN_991", 18) != 0);
+            }
+            free(raw);
+        }
+    }
+    unlink(policy_path);
+    unlink(output);
+}
+
+#endif
 #endif
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "frame-storage")) {
@@ -761,6 +882,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[1], "pool.slimerun")) check_reuse();
         else if (!strcmp(argv[1], "whole.slimerun")) check_whole_messages(argv[1]);
         else if (!strcmp(argv[1], "splits.slimerun")) check_splits(argv[1]);
+        else if (!strcmp(argv[1], "tsan-teardown.slimerun")) {
+            check_notes_precedence();
+            check_concurrent_teardown(argv[1]);
+        }
         else if (!strncmp(argv[1], "fifo", 4)) check_pipeline(argv[1]);
         else check_keepalive(argv[1], !strcmp(argv[1], "pipeline.slimerun"));
         return 0;
