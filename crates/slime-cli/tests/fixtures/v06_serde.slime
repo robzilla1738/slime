@@ -1,4 +1,4 @@
-use std.serde.{JsonRecord, try_json_decode, json_decode_struct, json_encode_struct, try_json_decode_struct, try_json_encode_struct, JsonDecodeKind, sql_scan_row}
+use std.serde.{JsonRecord, try_json_decode, json_decode_struct, json_decode_struct_strict, json_encode_struct, try_json_decode_struct, try_json_decode_struct_strict, try_json_encode_struct, JsonDecodeKind, sql_scan_row}
 
 struct Item { qty: u32, price: f64 }
 struct Receipt { id: String, item: Item, tax: f32 }
@@ -110,7 +110,7 @@ fn verify_enums_and_limits() -> i32 {
         "{\"event\":{\"Missing\":[]},\"events\":[],\"opt_event\":null,\"opt_item\":null,\"opt_nums\":null,\"matrix\":[]}",
     ]
     for i in 0usize..bad_events.len() {
-        if let Ok(_) = try_json_decode_struct(bad_events[i], mut env_dec) { return 44 }
+        if let Ok(_) = try_json_decode_struct_strict(bad_events[i], mut env_dec) { return 44 }
         if json_encode_struct(env_dec) != env_wire { return 45 }
     }
     // Depth limit guard on deeply nested arrays.
@@ -139,7 +139,7 @@ fn verify_batch() -> i32 {
 }
 
 fn rejects(s: str, mut item: Item) -> bool {
-    match json_decode_struct(s, mut item) {
+    match json_decode_struct_strict(s, mut item) {
         Err(_) => true,
         Ok(_) => false,
     }

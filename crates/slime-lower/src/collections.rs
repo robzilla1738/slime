@@ -836,7 +836,7 @@ impl MirLowerCtx<'_> {
         }
     }
 
-    fn collection_new(
+    pub(super) fn collection_new(
         &mut self,
         b: &mut BodyCtx,
         ty: &Ty,
@@ -2130,7 +2130,24 @@ impl MirLowerCtx<'_> {
                 Ty::Map(k, _) | Ty::Set(k) => is_text_ty(k),
                 _ => false,
             };
-            let row_ty = self.index_row(source);
+            let row_ty = match (source, self.place_ty(&b.func, &container)) {
+                (Ty::Map(..), Type::Tuple(parts)) if parts.len() == 3 => {
+                    let (Type::Table(vt), Type::Table(kt)) = (&parts[0], &parts[2]) else {
+                        unreachable!("split map storage")
+                    };
+                    Type::Tuple(vec![
+                        self.module.table_types[kt.index()].elem_ty.clone(),
+                        self.module.table_types[vt.index()].elem_ty.clone(),
+                    ])
+                }
+                (Ty::Map(..), Type::Tuple(parts)) if parts.len() == 2 => {
+                    let Type::Table(rt) = &parts[0] else {
+                        unreachable!("map storage")
+                    };
+                    self.module.table_types[rt.index()].elem_ty.clone()
+                }
+                _ => self.index_row(source),
+            };
             let map = OrderedIndex::new(self, container, row_ty.clone(), text_key);
             if let Some(ref keys) = map.keys {
                 let Type::Tuple(fields) = row_ty else {
