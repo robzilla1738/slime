@@ -46,11 +46,15 @@ impl<'a> MirLowerCtx<'a> {
         let (root_src, mut stages) = collect_iter_chain(base)?;
         stages.reverse();
 
-        let src_chk = self
+        let src_chk = match self
             .check
             .expr_types
             .get(&root_src.id)
-            .map(|t| slime_check::ty::subst_ty(t, &self.type_args))?;
+            .map(|t| slime_check::ty::subst_ty(t, &self.type_args))?
+        {
+            Ty::View(inner) | Ty::MutView(inner) => *inner,
+            other => other,
+        };
         let elem_chk = match &src_chk {
             Ty::Array(e, _) | Ty::Slice(e) | Ty::VecList(e) => e.as_ref().clone(),
             _ => return None,
@@ -167,9 +171,37 @@ impl<'a> MirLowerCtx<'a> {
         bc.fork(cond, body, done, span);
 
         bc.cur_block = body;
-        let mut cur_val = self.read_place_op(&bc.func, Place::local(storage).index(i_ml));
-        let mut cur_ty = src_elem_ty;
+        let (mut cur_val, mut cur_ty) = if !self.module.is_type_copy(&src_elem_ty) {
+            let ref_ty = Type::Ref {
+                mutable: false,
+                inner: Box::new(src_elem_ty.clone()),
+            };
+            let val = bc.value(
+                ref_ty.clone(),
+                Rvalue::Borrow {
+                    mutable: false,
+                    place: Place::local(storage).index(i_ml),
+                },
+                span,
+            );
+            (val, ref_ty)
+        } else {
+            (self.read_place_op(&bc.func, Place::local(storage).index(i_ml)), src_elem_ty)
+        };
         let mut saved_locals: Vec<(slime_hir::LocalId, Option<LocalId>)> = Vec::new();
+        let bind_item = |bc: &mut BodyCtx,
+                         saved: &mut Vec<(slime_hir::LocalId, Option<LocalId>)>,
+                         pat: &slime_hir::HirPattern,
+                         val: Operand,
+                         ty: Type| {
+            let ml = bc.value_local(val, ty.clone(), span);
+            if matches!(ty, Type::Ref { .. }) {
+                bc.is_ref_param.insert(ml, true);
+            }
+            if let HirPatternKind::Binding { local, .. } = &pat.kind {
+                saved.push((*local, bc.locals.insert(*local, ml)));
+            }
+        };
 
         for stage in stages {
             match stage {
@@ -177,11 +209,8 @@ impl<'a> MirLowerCtx<'a> {
                     let HirExprKind::Closure { params, body: pbody, .. } = &pred_expr.kind else {
                         return None;
                     };
-                    let item_ml = bc.value_local(cur_val.clone(), cur_ty.clone(), span);
                     if let Some((_, pat, _)) = params.first() {
-                        if let HirPatternKind::Binding { local, .. } = &pat.kind {
-                            saved_locals.push((*local, bc.locals.insert(*local, item_ml)));
-                        }
+                        bind_item(bc, &mut saved_locals, pat, cur_val.clone(), cur_ty.clone());
                     }
                     let keep = self.lower_expr(bc, pbody);
                     let next_bb = bc.func.add_block();
@@ -192,11 +221,8 @@ impl<'a> MirLowerCtx<'a> {
                     let HirExprKind::Closure { params, body: mbody, .. } = &map_expr.kind else {
                         return None;
                     };
-                    let item_ml = bc.value_local(cur_val, cur_ty.clone(), span);
                     if let Some((_, pat, _)) = params.first() {
-                        if let HirPatternKind::Binding { local, .. } = &pat.kind {
-                            saved_locals.push((*local, bc.locals.insert(*local, item_ml)));
-                        }
+                        bind_item(bc, &mut saved_locals, pat, cur_val, cur_ty.clone());
                     }
                     cur_val = self.lower_expr(bc, mbody);
                     cur_ty = self.operand_ty(&bc.func, &cur_val);
@@ -215,11 +241,8 @@ impl<'a> MirLowerCtx<'a> {
                         saved_locals.push((*local, bc.locals.insert(*local, res_ml)));
                     }
                 }
-                let item_ml = bc.value_local(cur_val, cur_ty, span);
                 if let Some((_, pat, _)) = params.get(1) {
-                    if let HirPatternKind::Binding { local, .. } = &pat.kind {
-                        saved_locals.push((*local, bc.locals.insert(*local, item_ml)));
-                    }
+                    bind_item(bc, &mut saved_locals, pat, cur_val, cur_ty);
                 }
                 let next_acc = self.lower_expr_coerced(bc, fbody, &out_ty, span);
                 bc.emit(Statement::Assign {
@@ -268,11 +291,8 @@ impl<'a> MirLowerCtx<'a> {
                 let HirExprKind::Closure { params, body: pbody, .. } = &pred_expr.kind else {
                     return None;
                 };
-                let item_ml = bc.value_local(cur_val, cur_ty, span);
                 if let Some((_, pat, _)) = params.first() {
-                    if let HirPatternKind::Binding { local, .. } = &pat.kind {
-                        saved_locals.push((*local, bc.locals.insert(*local, item_ml)));
-                    }
+                    bind_item(bc, &mut saved_locals, pat, cur_val, cur_ty);
                 }
                 let hit = self.lower_expr(bc, pbody);
                 let found_bb = bc.func.add_block();
@@ -289,11 +309,8 @@ impl<'a> MirLowerCtx<'a> {
                 let HirExprKind::Closure { params, body: pbody, .. } = &pred_expr.kind else {
                     return None;
                 };
-                let item_ml = bc.value_local(cur_val, cur_ty, span);
                 if let Some((_, pat, _)) = params.first() {
-                    if let HirPatternKind::Binding { local, .. } = &pat.kind {
-                        saved_locals.push((*local, bc.locals.insert(*local, item_ml)));
-                    }
+                    bind_item(bc, &mut saved_locals, pat, cur_val, cur_ty);
                 }
                 let ok = self.lower_expr(bc, pbody);
                 let fail_bb = bc.func.add_block();

@@ -314,18 +314,20 @@ fn synthesize_one(
         // Cloning a write target would redirect the write to a temporary.
         // The paired use diagnostic can instead snapshot a string at its origin.
         "E0404" if msg.contains("holds an active") => Vec::new(),
-        "E0404" | "E_ALIAS_CONFLICT" => vec![Suggestion::needs_review(
+        "E0404" | "E_ALIAS_CONFLICT" => clone_suggestion(
             "copy or clone the overlapping argument, or separate the accesses sequentially",
             span,
-            format!("{snippet}.clone()"),
-        )],
+            snippet,
+            true,
+        ),
         "E0405" | "E_MUTABILITY" => fix_mutability(span, file, msg, ctx),
         "E0406" => fix_e0406(span, src),
-        "E0407" | "E_USE_AFTER_MOVE" => vec![Suggestion::needs_review(
+        "E0407" | "E_USE_AFTER_MOVE" => clone_suggestion(
             "clone the value or pass by read view instead of moving",
-            span.shrink_to_end(),
-            ".clone()",
-        )],
+            span,
+            snippet,
+            false,
+        ),
         "E0408" => vec![Suggestion::needs_review(
             "break the value-type cycle using `Id<T>`",
             span,
@@ -379,11 +381,12 @@ fn synthesize_one(
             snippet,
         )],
         "E_ALLOC_IN_NO_ALLOC" => fix_no_alloc(span, snippet),
-        "E_COPY_NON_COPY" => vec![Suggestion::needs_review(
+        "E_COPY_NON_COPY" => clone_suggestion(
             "pass a read view or call `.clone()` explicitly",
-            span.shrink_to_end(),
-            ".clone()",
-        )],
+            span,
+            snippet,
+            false,
+        ),
         "E_LINEAR_UNCONSUMED" => vec![Suggestion::needs_review(
             "consume the `@linear` handle before this point",
             span.shrink_to_start(),
@@ -1667,6 +1670,35 @@ fn fix_mutability(
     Vec::new()
 }
 
+fn can_append_clone(snippet: &str) -> bool {
+    let trimmed = snippet.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.ends_with(['}', ';']) {
+        return false;
+    }
+    let mut depth = 0i32;
+    for ch in trimmed.chars() {
+        match ch {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            '{' | '}' => return false,
+            _ if depth == 0 && (ch.is_whitespace() || "+-*/%<>=&|^!,".contains(ch)) => return false,
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+fn clone_suggestion(msg: &str, span: Span, snippet: &str, replace_span: bool) -> Vec<Suggestion> {
+    if !can_append_clone(snippet) {
+        return Vec::new();
+    }
+    if replace_span {
+        vec![Suggestion::needs_review(msg, span, format!("{snippet}.clone()"))]
+    } else {
+        vec![Suggestion::needs_review(msg, span.shrink_to_end(), ".clone()")]
+    }
+}
+
 fn fix_e0406(span: Span, src: &str) -> Vec<Suggestion> {
     let before = &src[..span.start as usize];
     if before.trim_end().ends_with("mut") {
@@ -2177,5 +2209,18 @@ mod tests {
         let sp = Span::new(FileId(0), 0, 4);
         assert!(typo_suggestion("ATAN", "atan", "did you mean `atan`?".into(), sp).is_safe());
         assert!(!typo_suggestion("atan", "tan", "did you mean `tan`?".into(), sp).is_safe());
+    }
+
+    #[test]
+    fn clone_suggestion_skips_blocks_braces_and_binary_expressions() {
+        let sp = Span::new(FileId(0), 0, 5);
+        for bad in ["}", "for x in y { x }", "if a { b } else { c }", "p.top + 1", "a\nb", ""] {
+            assert!(clone_suggestion("m", sp, bad, true).is_empty(), "should reject {bad:?}");
+            assert!(clone_suggestion("m", sp, bad, false).is_empty(), "should reject {bad:?}");
+        }
+        for good in ["items[0]", "user.name", "f(a, b)", "x"] {
+            assert_eq!(clone_suggestion("m", sp, good, true)[0].replacement, format!("{good}.clone()"));
+            assert_eq!(clone_suggestion("m", sp, good, false)[0].replacement, ".clone()");
+        }
     }
 }
