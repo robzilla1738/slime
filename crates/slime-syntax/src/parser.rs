@@ -4445,16 +4445,28 @@ fn is_raw_json_object(raw: &str, open_brace: usize) -> bool {
     }
     i += 2;
     let mut closed = false;
+    let mut escaped_json = false;
     while i < bytes.len() {
         if bytes[i] == b'\\' {
+            if bytes.get(i + 1) == Some(&b'\\') {
+                escaped_json = !escaped_json;
+                i += 2;
+                continue;
+            }
             if bytes.get(i + 1) == Some(&b'"') {
                 i += 2;
-                closed = true;
-                break;
+                if !escaped_json {
+                    closed = true;
+                    break;
+                }
+                escaped_json = false;
+                continue;
             }
+            escaped_json = false;
             skip_raw_escape(bytes, &mut i);
             continue;
         }
+        escaped_json = false;
         i += 1;
     }
     if !closed {
@@ -4471,23 +4483,35 @@ fn scan_raw_json_object(raw: &str, open_brace: usize) -> Result<usize, &'static 
     let mut i = open_brace + 1;
     let mut depth = 1usize;
     let mut in_quote = false;
+    let mut escaped_json = false;
     while i < bytes.len() {
         if in_quote {
             if bytes[i] == b'\\' {
-                if bytes.get(i + 1) == Some(&b'"') {
-                    in_quote = false;
+                if bytes.get(i + 1) == Some(&b'\\') {
+                    escaped_json = !escaped_json;
                     i += 2;
                     continue;
                 }
+                if bytes.get(i + 1) == Some(&b'"') {
+                    if !escaped_json {
+                        in_quote = false;
+                    }
+                    escaped_json = false;
+                    i += 2;
+                    continue;
+                }
+                escaped_json = false;
                 skip_raw_escape(bytes, &mut i);
                 continue;
             }
+            escaped_json = false;
             i += 1;
             continue;
         }
         match bytes[i] {
             b'\\' if bytes.get(i + 1) == Some(&b'"') => {
                 in_quote = true;
+                escaped_json = false;
                 i += 2;
             }
             b'\\' => skip_raw_escape(bytes, &mut i),
@@ -4515,25 +4539,32 @@ fn find_raw_placeholder_end(raw: &str, open_brace: usize) -> Option<usize> {
     let bytes = raw.as_bytes();
     let mut i = open_brace + 1;
     let mut depth = 1usize;
-    let mut in_quote = false;
+    let mut in_quote: Option<u8> = None;
     while i < bytes.len() {
-        if in_quote {
+        if let Some(q) = in_quote {
             if bytes[i] == b'\\' {
-                if bytes.get(i + 1) == Some(&b'"') {
-                    in_quote = false;
+                if q == b'"' && bytes.get(i + 1) == Some(&b'"') {
+                    in_quote = None;
                     i += 2;
                     continue;
                 }
                 skip_raw_escape(bytes, &mut i);
                 continue;
             }
+            if q == b'\'' && bytes[i] == b'\'' {
+                in_quote = None;
+            }
             i += 1;
             continue;
         }
         match bytes[i] {
             b'\\' if bytes.get(i + 1) == Some(&b'"') => {
-                in_quote = true;
+                in_quote = Some(b'"');
                 i += 2;
+            }
+            b'\'' => {
+                in_quote = Some(b'\'');
+                i += 1;
             }
             b'\\' => skip_raw_escape(bytes, &mut i),
             b'{' => {
