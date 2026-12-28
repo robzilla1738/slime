@@ -239,18 +239,24 @@ jobs:
           for s in 0 1 2 3 4 5 6 7; do
             shard_args+=(--shard-dir "target/control-shards/controls-shard-${s}-${{ github.sha }}-${{ github.run_attempt }}")
           done
+          merge_rc=0
           python3 -B bench/v008/cases/record_perf_controls.py merge \
             target/linux-recording/controls \
             --pilots target/linux-recording/controls-pilots \
             --expected-inputs target/linux-recording/inputs.json \
             --w5 target/linux-recording/w5-default/main \
             --shop target/linux-recording/shop-default/main \
-            "${shard_args[@]}"
+            "${shard_args[@]}" || merge_rc=$?
+          if [[ "$merge_rc" -ge 2 ]]; then
+            echo "::error::record_perf_controls.py merge failed with invalid inputs or CPU mismatch (exit $merge_rc)" >&2
+            exit "$merge_rc"
+          fi
           rc=0
           python3 -B bench/v008/cases/record_matrix.py finalize target/linux-recording > /dev/null || rc=$?
           if [[ -s target/linux-recording/calibrated.json ]]; then
             python3 -B bench/v008/cases/record_matrix.py summary target/linux-recording/calibrated.json --annotations | tee -a "$GITHUB_STEP_SUMMARY"
           fi
+          if [[ "$merge_rc" -ne 0 && "$rc" -eq 0 ]]; then rc="$merge_rc"; fi
           exit "$rc"
       - name: Verify summaries and retain final report (no raw DB or requests)
         if: "!cancelled()"
