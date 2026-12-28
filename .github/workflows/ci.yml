@@ -775,7 +775,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y binutils build-essential cmake curl dpkg gnupg lsb-release \
-            gcc-mingw-w64-x86-64 ninja-build nsis squashfs-tools xvfb xauth \
+            gcc-mingw-w64-x86-64 ninja-build nsis squashfs-tools unzip xvfb xauth \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libwayland-dev libxkbcommon-dev libdecor-0-dev
           CODENAME="$(lsb_release -cs)"
           curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/llvm-23.gpg
@@ -815,6 +815,24 @@ jobs:
             -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_SHARED=ON -DSDL_STATIC=OFF
           cmake --build /tmp/sdl3-win && cmake --install /tmp/sdl3-win
           rm -rf /tmp/sdl3.tar.gz /tmp/sdl3-src /tmp/sdl3-linux /tmp/sdl3-win
+      - name: Install Windows SDL3_ttf 3.2.2 and AccessKit 0.24.0 (MinGW)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/sdl3_ttf.tar.gz https://github.com/libsdl-org/SDL_ttf/releases/download/release-3.2.2/SDL3_ttf-devel-3.2.2-mingw.tar.gz
+          echo "bb57f26787d6a2e108158562feb061fcdf6f68a110f9c8cf9af42ff343d4e41c  /tmp/sdl3_ttf.tar.gz" | sha256sum -c -
+          mkdir -p /tmp/sdl3_ttf-src
+          tar -xzf /tmp/sdl3_ttf.tar.gz -C /tmp/sdl3_ttf-src --strip-components=1
+          cp -a /tmp/sdl3_ttf-src/x86_64-w64-mingw32/bin/SDL3_ttf.dll /opt/slime-desktop/win-prefix/bin/
+          cp -a /tmp/sdl3_ttf-src/x86_64-w64-mingw32/include/SDL3_ttf /opt/slime-desktop/win-prefix/include/
+          cp -a /tmp/sdl3_ttf-src/x86_64-w64-mingw32/lib/libSDL3_ttf.dll.a /opt/slime-desktop/win-prefix/lib/
+          curl -fsSL -o /tmp/accesskit-c.zip https://github.com/AccessKit/accesskit-c/releases/download/0.24.0/accesskit-c-0.24.0.zip
+          echo "648da01c966ad94aef91d15b3af3ffb1f988c137368608b441e3ca4e949cc186  /tmp/accesskit-c.zip" | sha256sum -c -
+          mkdir -p /tmp/accesskit-c-src
+          unzip -q /tmp/accesskit-c.zip -d /tmp/accesskit-c-src
+          cp -a /tmp/accesskit-c-src/accesskit-c-0.24.0/include/accesskit.h /opt/slime-desktop/win-prefix/include/
+          cp -a /tmp/accesskit-c-src/accesskit-c-0.24.0/lib/windows/x86_64/mingw/shared/libaccesskit.a /opt/slime-desktop/win-prefix/lib/
+          cp -a /tmp/accesskit-c-src/accesskit-c-0.24.0/lib/windows/x86_64/mingw/shared/accesskit.dll /opt/slime-desktop/win-prefix/bin/
+          rm -rf /tmp/sdl3_ttf.tar.gz /tmp/sdl3_ttf-src /tmp/accesskit-c.zip /tmp/accesskit-c-src
       - name: Build slime-cli
         run: cargo build --release --locked -p slime-cli
       - name: Verify slime package and Notes/Dispatch (.deb, AppImage, NSIS)
@@ -854,21 +872,31 @@ jobs:
           # Notes + Dispatch: Windows x86_64 cross-compile + NSIS installers
           target/release/slime build apps/notes --target native \
             --target-triple x86_64-pc-windows-gnu --release --out "$work/notes-win"
-          x86_64-w64-mingw32-objdump -p "$work/notes-win/notes.exe" | grep -q "DLL Name: SDL3.dll"
-          ! x86_64-w64-mingw32-objdump -p "$work/notes-win/notes.exe" | grep -q "libwinpthread"
+          notes_imports="$(x86_64-w64-mingw32-objdump -p "$work/notes-win/notes.exe")"
+          for dll in SDL3.dll SDL3_ttf.dll accesskit.dll; do
+            grep -q "DLL Name: $dll" <<<"$notes_imports"
+          done
+          ! grep -q "libwinpthread" <<<"$notes_imports"
           target/release/slime package apps/notes \
             --binary "$work/notes-win/notes.exe" \
             --include /opt/slime-desktop/win-prefix/bin/SDL3.dll \
+            --include /opt/slime-desktop/win-prefix/bin/SDL3_ttf.dll \
+            --include /opt/slime-desktop/win-prefix/bin/accesskit.dll \
             --name "Notes" --id "dev.slime.notes" --version "0.1.0" \
             --triple x86_64-pc-windows-gnu --format nsis --out "$work/win-installers"
           file "$work/win-installers/notes-0.1.0-amd64-setup.exe" | grep -q "Nullsoft Installer"
           target/release/slime build apps/dispatch/desktop/linux --target native \
             --target-triple x86_64-pc-windows-gnu --release --out "$work/dispatch-win"
-          x86_64-w64-mingw32-objdump -p "$work/dispatch-win/dispatch_viewer.exe" | grep -q "DLL Name: SDL3.dll"
-          ! x86_64-w64-mingw32-objdump -p "$work/dispatch-win/dispatch_viewer.exe" | grep -q "libwinpthread"
+          dispatch_imports="$(x86_64-w64-mingw32-objdump -p "$work/dispatch-win/dispatch_viewer.exe")"
+          for dll in SDL3.dll SDL3_ttf.dll accesskit.dll; do
+            grep -q "DLL Name: $dll" <<<"$dispatch_imports"
+          done
+          ! grep -q "libwinpthread" <<<"$dispatch_imports"
           target/release/slime package apps/dispatch/desktop/linux \
             --binary "$work/dispatch-win/dispatch_viewer.exe" \
             --include /opt/slime-desktop/win-prefix/bin/SDL3.dll \
+            --include /opt/slime-desktop/win-prefix/bin/SDL3_ttf.dll \
+            --include /opt/slime-desktop/win-prefix/bin/accesskit.dll \
             --name "Dispatch" --id "dev.slime.dispatch" --version "0.1.0" \
             --triple x86_64-pc-windows-gnu --format nsis --out "$work/win-installers"
           file "$work/win-installers/dispatch-0.1.0-amd64-setup.exe" | grep -q "Nullsoft Installer"
@@ -898,10 +926,12 @@ jobs:
             $setupPath = Join-Path "$env:RUNNER_TEMP\win-installers" $app.Setup
             Start-Process -FilePath $setupPath -ArgumentList "/S" -Wait
             $exePath = "$env:LOCALAPPDATA\Programs\$($app.Dir)\$($app.Exe)"
-            $dllPath = "$env:LOCALAPPDATA\Programs\$($app.Dir)\SDL3.dll"
             $lnkPath = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\$($app.Dir)\$($app.Dir).lnk"
             if (-not (Test-Path $exePath)) { throw "Installed exe missing: $exePath" }
-            if (-not (Test-Path $dllPath)) { throw "Bundled SDL3.dll missing: $dllPath" }
+            foreach ($dll in @("SDL3.dll", "SDL3_ttf.dll", "accesskit.dll")) {
+              $dllPath = "$env:LOCALAPPDATA\Programs\$($app.Dir)\$dll"
+              if (-not (Test-Path $dllPath)) { throw "Bundled $dll missing: $dllPath" }
+            }
             if (-not (Test-Path $lnkPath)) { throw "Start Menu shortcut missing: $lnkPath" }
             & $exePath --self-test
             if ($LASTEXITCODE -ne 0) { throw "$($app.Exe) --self-test failed with $LASTEXITCODE" }

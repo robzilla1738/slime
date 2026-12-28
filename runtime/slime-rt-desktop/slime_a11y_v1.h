@@ -1,6 +1,7 @@
 /*
  * Stage D: Accessibility tree validation, programmatic name-based queries/actions,
- * and AccessKit C 0.24.0 platform bridge (AT-SPI2/Orca on Linux, NSAccessibility on macOS).
+ * and AccessKit C 0.24.0 platform bridge (AT-SPI2/Orca on Linux, NSAccessibility on macOS,
+ * UI Automation on Windows).
  *
  * Zero AccessKit headers leak from this header.
  */
@@ -57,6 +58,7 @@ slime_io_err_t slime_a11y_attach_macos_window(
     void *ns_window,
     const char *window_class_name);
 slime_io_err_t slime_a11y_attach_macos_view(slime_a11y_v1_t *a11y, void *ns_view);
+slime_io_err_t slime_a11y_attach_windows_hwnd(slime_a11y_v1_t *a11y, void *hwnd);
 int            slime_a11y_has_platform_adapter(const slime_a11y_v1_t *a11y);
 
 /*

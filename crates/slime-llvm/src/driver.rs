@@ -99,6 +99,29 @@ pub fn is_windows_triple(triple: &str) -> bool {
     triple.contains("windows") || (triple.is_empty() && cfg!(target_os = "windows"))
 }
 
+fn find_windows_accesskit(triple: &str, roots: &[PathBuf]) -> Option<(PathBuf, PathBuf)> {
+    let arch_sub = triple
+        .starts_with("x86_64-")
+        .then_some("lib/windows/x86_64/mingw/shared");
+    for root in roots {
+        let inc = root.join("include");
+        if !inc.join("accesskit.h").is_file() {
+            continue;
+        }
+        let flat_lib = root.join("lib");
+        if flat_lib.join("libaccesskit.a").is_file() {
+            return Some((inc, flat_lib));
+        }
+        if let Some(sub) = arch_sub {
+            let sub_lib = root.join(sub);
+            if sub_lib.join("libaccesskit.a").is_file() {
+                return Some((inc, sub_lib));
+            }
+        }
+    }
+    None
+}
+
 fn triple_arch_os(triple: &str) -> (&str, &str) {
     let arch = match triple.split('-').next().unwrap_or("") {
         "arm64" | "aarch64" => "aarch64",
@@ -669,7 +692,7 @@ pub fn compile_native_with_units(
                 let p = PathBuf::from("/opt/slime-desktop/win-prefix");
                 p.join("include/SDL3/SDL.h").is_file().then_some(p)
             });
-        if let Some(prefix) = win_prefix {
+        if let Some(ref prefix) = win_prefix {
             cap_cflags.push("-DSLIME_HAS_SDL3".to_owned());
             cap_cflags.push(format!("-I{}", prefix.join("include").display()));
             cap_link_args.push(format!("-L{}", prefix.join("lib").display()));
@@ -678,6 +701,25 @@ pub fn compile_native_with_units(
                 cap_cflags.push("-DSLIME_HAS_SDL3_TTF".to_owned());
                 cap_link_args.push("-lSDL3_ttf".to_owned());
             }
+        }
+        let mut ak_roots = Vec::new();
+        for var in ["SLIME_WINDOWS_ACCESSKIT_DIR", "SLIME_ACCESSKIT_DIR"] {
+            if let Some(dir) = std::env::var_os(var) {
+                ak_roots.push(PathBuf::from(dir));
+            }
+        }
+        if let Some(ref prefix) = win_prefix {
+            ak_roots.push(prefix.clone());
+        }
+        ak_roots.push(PathBuf::from("/opt/slime-desktop/win-prefix"));
+        ak_roots.push(PathBuf::from(
+            "/opt/slime-desktop/src/accesskit-c/accesskit-c-0.24.0",
+        ));
+        if let Some((ak_inc, ak_lib)) = find_windows_accesskit(triple, &ak_roots) {
+            cap_cflags.push("-DSLIME_HAS_ACCESSKIT".to_owned());
+            cap_cflags.push(format!("-I{}", ak_inc.display()));
+            cap_link_args.push(format!("-L{}", ak_lib.display()));
+            cap_link_args.push("-laccesskit".to_owned());
         }
     }
     if uses_http_ffi {
@@ -1715,5 +1757,35 @@ mod tests {
         assert!(super::is_windows_triple("x86_64-pc-windows-gnu"));
         assert!(super::is_windows_triple("x86_64-pc-windows-msvc"));
         assert!(!super::is_windows_triple("aarch64-unknown-linux-gnu"));
+    }
+
+    #[test]
+    fn find_windows_accesskit_prefers_flat_prefix_and_handles_release_layout() {
+        let base = unique_temp_dir("slime_ak_win_test");
+        let flat = base.join("flat");
+        fs::create_dir_all(flat.join("include")).unwrap();
+        fs::create_dir_all(flat.join("lib")).unwrap();
+        fs::write(flat.join("include/accesskit.h"), "").unwrap();
+        fs::write(flat.join("lib/libaccesskit.a"), "").unwrap();
+
+        let rel = base.join("release");
+        fs::create_dir_all(rel.join("include")).unwrap();
+        fs::create_dir_all(rel.join("lib/windows/x86_64/mingw/shared")).unwrap();
+        fs::write(rel.join("include/accesskit.h"), "").unwrap();
+        fs::write(rel.join("lib/windows/x86_64/mingw/shared/libaccesskit.a"), "").unwrap();
+
+        assert_eq!(
+            super::find_windows_accesskit("x86_64-pc-windows-gnu", &[flat.clone(), rel.clone()]),
+            Some((flat.join("include"), flat.join("lib")))
+        );
+        assert_eq!(
+            super::find_windows_accesskit("x86_64-pc-windows-gnu", &[rel.clone()]),
+            Some((rel.join("include"), rel.join("lib/windows/x86_64/mingw/shared")))
+        );
+        assert_eq!(
+            super::find_windows_accesskit("aarch64-pc-windows-gnu", &[rel]),
+            None
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }

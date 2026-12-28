@@ -13,7 +13,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <pthread.h>
 #endif
 
@@ -42,7 +47,9 @@ typedef struct {
 } slime_a11y_owned_node_t;
 
 struct slime_a11y_v1 {
-#if !defined(_WIN32)
+#if defined(_WIN32)
+    SRWLOCK                  mu;
+#else
     pthread_mutex_t          mu;
     int                      mu_init;
 #endif
@@ -65,30 +72,32 @@ struct slime_a11y_v1 {
     char                     last_error[SLIME_A11Y_ERR_CAP];
 #ifdef SLIME_HAS_ACCESSKIT
 #if defined(__linux__)
-    accesskit_unix_adapter              *unix_adapter;
+    accesskit_unix_adapter                *unix_adapter;
 #elif defined(__APPLE__) && defined(ACCESSKIT_MACOS)
-    accesskit_macos_subclassing_adapter *macos_adapter;
+    accesskit_macos_subclassing_adapter   *macos_adapter;
+#elif defined(_WIN32)
+    accesskit_windows_subclassing_adapter *win_adapter;
 #endif
 #endif
 };
 
 static void a11y_lock(slime_a11y_v1_t *a11y) {
-#if !defined(_WIN32)
+#if defined(_WIN32)
+    if (a11y) AcquireSRWLockExclusive(&a11y->mu);
+#else
     if (a11y && a11y->mu_init) {
         pthread_mutex_lock(&a11y->mu);
     }
-#else
-    (void)a11y;
 #endif
 }
 
 static void a11y_unlock(slime_a11y_v1_t *a11y) {
-#if !defined(_WIN32)
+#if defined(_WIN32)
+    if (a11y) ReleaseSRWLockExclusive(&a11y->mu);
+#else
     if (a11y && a11y->mu_init) {
         pthread_mutex_unlock(&a11y->mu);
     }
-#else
-    (void)a11y;
 #endif
 }
 
@@ -546,6 +555,13 @@ static void push_platform_update(slime_a11y_v1_t *a11y) {
                 a11y->macos_adapter, ak_update_factory, a11y);
         if (ev) accesskit_macos_queued_events_raise(ev);
     }
+#elif defined(_WIN32)
+    if (a11y->win_adapter) {
+        struct accesskit_windows_queued_events *ev =
+            accesskit_windows_subclassing_adapter_update_if_active(
+                a11y->win_adapter, ak_update_factory, a11y);
+        if (ev) accesskit_windows_queued_events_raise(ev);
+    }
 #endif
 }
 
@@ -577,7 +593,9 @@ slime_io_err_t slime_a11y_create(slime_a11y_v1_t **out_a11y) {
     *out_a11y = NULL;
     slime_a11y_v1_t *a11y = (slime_a11y_v1_t *)calloc(1, sizeof(*a11y));
     if (!a11y) return SLIME_IO_ERR_NO_SPACE;
-#if !defined(_WIN32)
+#if defined(_WIN32)
+    InitializeSRWLock(&a11y->mu);
+#else
     if (pthread_mutex_init(&a11y->mu, NULL) != 0) {
         free(a11y);
         return SLIME_IO_ERR_IO;
@@ -602,6 +620,11 @@ void slime_a11y_destroy(slime_a11y_v1_t *a11y) {
     if (a11y->macos_adapter) {
         accesskit_macos_subclassing_adapter_free(a11y->macos_adapter);
         a11y->macos_adapter = NULL;
+    }
+#elif defined(_WIN32)
+    if (a11y->win_adapter) {
+        accesskit_windows_subclassing_adapter_free(a11y->win_adapter);
+        a11y->win_adapter = NULL;
     }
 #endif
 #endif
@@ -946,6 +969,26 @@ slime_io_err_t slime_a11y_attach_macos_view(slime_a11y_v1_t *a11y, void *ns_view
 #endif
 }
 
+slime_io_err_t slime_a11y_attach_windows_hwnd(slime_a11y_v1_t *a11y, void *hwnd) {
+    if (!a11y || !hwnd) return SLIME_IO_ERR_INVALID_INPUT;
+#if defined(SLIME_HAS_ACCESSKIT) && defined(_WIN32)
+    if (a11y->win_adapter) return SLIME_IO_OK;
+    /* Caller must invoke before the HWND is shown or focused (AccessKit panics otherwise). */
+    a11y->win_adapter = accesskit_windows_subclassing_adapter_new(
+        (HWND)hwnd, ak_on_activate, a11y, ak_on_action, a11y);
+    if (!a11y->win_adapter) {
+        a11y_lock(a11y);
+        a11y_set_err(a11y, "accesskit_windows_subclassing_adapter_new failed");
+        a11y_unlock(a11y);
+        return SLIME_IO_ERR_NOT_SUPPORTED;
+    }
+    return SLIME_IO_OK;
+#else
+    (void)hwnd;
+    return SLIME_IO_ERR_NOT_SUPPORTED;
+#endif
+}
+
 int slime_a11y_has_platform_adapter(const slime_a11y_v1_t *a11y) {
     if (!a11y) return 0;
 #ifdef SLIME_HAS_ACCESSKIT
@@ -953,6 +996,8 @@ int slime_a11y_has_platform_adapter(const slime_a11y_v1_t *a11y) {
     return a11y->unix_adapter != NULL;
 #elif defined(__APPLE__) && defined(ACCESSKIT_MACOS)
     return a11y->macos_adapter != NULL;
+#elif defined(_WIN32)
+    return a11y->win_adapter != NULL;
 #endif
 #endif
     return 0;
