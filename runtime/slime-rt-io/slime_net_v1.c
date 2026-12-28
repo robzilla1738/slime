@@ -414,6 +414,7 @@ typedef struct {
 struct slime_net_v1 {
     pthread_mutex_t mu;
     pthread_mutex_t reactor_mu;
+    _Atomic uint8_t reactor_busy;
     int reactor_fd;
     const void *reactor_chan_ptr;
     int reactor_chan_fd;
@@ -721,6 +722,7 @@ slime_io_err_t slime_net_v1_create_denied(slime_net_v1_t **out_net) {
     n->reactor_fd = -1;
     n->reactor_chan_fd = -1;
     n->reactor_listener_fd = -1;
+    atomic_init(&n->reactor_busy, 0u);
     if (pthread_mutex_init(&n->mu, NULL) != 0) { free(n); return SLIME_IO_ERR_OTHER; }
     if (pthread_mutex_init(&n->reactor_mu, NULL) != 0) {
         pthread_mutex_destroy(&n->mu);
@@ -735,6 +737,7 @@ static slime_io_err_t alloc_net_tables(slime_net_v1_t *n, size_t max_connections
     n->reactor_fd = -1;
     n->reactor_chan_fd = -1;
     n->reactor_listener_fd = -1;
+    atomic_init(&n->reactor_busy, 0u);
     n->listeners = (net_slot_t *)calloc(max_connections, sizeof(net_slot_t));
     n->streams = (net_slot_t *)calloc(max_connections, sizeof(net_slot_t));
     if (!n->listeners || !n->streams) {
@@ -1472,10 +1475,15 @@ slime_io_err_t slime_net_v1_wait(
     }
 
 #if defined(SLIME_NET_KQUEUE) || defined(SLIME_NET_EPOLL)
+    /* Only one thread may drive the persistent reactor at a time; concurrent
+     * waiters fall through to the stateless poll(2) path below without touching
+     * shared reactor_*, slot_*, cur_*, wait_prio, or s/l->watched_* fields. */
+    if (atomic_exchange_explicit(&net->reactor_busy, 1u, memory_order_acq_rel) == 0u) {
     pthread_mutex_lock(&net->reactor_mu);
     if (ensure_reactor_locked(net) != 0) {
         pthread_mutex_unlock(&net->reactor_mu);
         if (chan_active) chan->wake_disarm(chan->chan);
+        atomic_store_explicit(&net->reactor_busy, 0u, memory_order_release);
         return SLIME_IO_ERR_IO;
     }
     int rfd = net->reactor_fd;
@@ -1533,6 +1541,7 @@ slime_io_err_t slime_net_v1_wait(
         if (reg_idxs != stack_idxs) free(reg_idxs);
         if (reg_vecs != stack_vecs) free(reg_vecs);
         if (chan_active) chan->wake_disarm(chan->chan);
+        atomic_store_explicit(&net->reactor_busy, 0u, memory_order_release);
         return SLIME_IO_ERR_OTHER;
     }
     for (size_t i = 0; i < conn_count; i++) {
@@ -1701,9 +1710,11 @@ slime_io_err_t slime_net_v1_wait(
         if (decided) break;
     }
     if (chan_active) chan->wake_disarm(chan->chan);
+    atomic_store_explicit(&net->reactor_busy, 0u, memory_order_release);
     return rc;
-#else
-    /* Portable poll(2) fallback for targets without epoll/kqueue. */
+    }
+#endif
+    /* Portable poll(2) fallback (also used when another thread owns the shared reactor). */
     size_t extra = (lfd >= 0 ? 1u : 0u) + (chan_active ? 1u : 0u);
     size_t total = extra + conn_count;
     struct pollfd stack_pfds[64];
@@ -1789,5 +1800,4 @@ slime_io_err_t slime_net_v1_wait(
     if (tags != stack_tags) free(tags);
     if (chan_active) chan->wake_disarm(chan->chan);
     return rc;
-#endif
 }
